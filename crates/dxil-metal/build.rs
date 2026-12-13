@@ -44,21 +44,24 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
             .enumerate()
             .any(|(i, &(key, _))| key == "PF_SHARED_ELLIPSE" && enabled(i));
         let mut text = String::with_capacity(source.len());
-        let mut selected: Option<(bool, bool)> = None;
+        // Every enclosing condition must be active. A shared cube
+        // footprint is only available in the weighted implementation.
+        let mut selected: Vec<(bool, bool)> = Vec::new();
         for line in source.split_inclusive('\n') {
             match line.trim() {
                 "#else" => {
-                    let Some((active, false)) = selected else {
+                    let Some(branch) = selected.last_mut() else {
                         panic!("unexpected #else in {name}");
                     };
-                    selected = Some((!active, true));
+                    assert!(!branch.1, "duplicate #else in {name}");
+                    *branch = (!branch.0, true);
                 }
                 "#endif" => {
-                    assert!(selected.take().is_some(), "unexpected #endif in {name}");
+                    assert!(selected.pop().is_some(), "unexpected #endif in {name}");
                 }
                 // Use identical axis arithmetic in both footprint filters
                 // while keeping ordinary libraries byte-for-byte stable.
-                "#include \"ellipse.metal\"" if selected.is_none() => {
+                "#include \"ellipse.metal\"" if selected.is_empty() => {
                     if shared_ellipse {
                         text.push_str(include_str!("src/native_dxil/texture/ellipse_call.metal"));
                     } else {
@@ -66,7 +69,6 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
                     }
                 }
                 directive if directive.starts_with('#') => {
-                    assert_eq!(selected, None, "nested filter variant in {name}");
                     let flag = directive
                         .strip_prefix("#if defined(")
                         .and_then(|s| s.strip_suffix(')'));
@@ -74,13 +76,13 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
                         .iter()
                         .position(|&(key, _)| Some(key) == flag)
                         .unwrap_or_else(|| panic!("unexpected directive in {name}: {directive}"));
-                    selected = Some((enabled(index), false));
+                    selected.push((enabled(index), false));
                 }
-                _ if !matches!(selected, Some((false, _))) => text.push_str(line),
+                _ if selected.iter().all(|&(active, _)| active) => text.push_str(line),
                 _ => {}
             }
         }
-        assert!(selected.is_none(), "unterminated filter variant in {name}");
+        assert!(selected.is_empty(), "unterminated filter variant in {name}");
         fs::write(Path::new(&out).join(format!("{name}{suffix}.metal")), text).unwrap();
     }
 }
@@ -88,7 +90,13 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
 fn main() {
     let rgb = ("PF_RGB_WORDS", "_rgb");
     filter_headers("cube", &[rgb]);
-    filter_headers("cube_centers", &[("PF_CUBE_WEIGHTS", "_weighted")]);
+    filter_headers(
+        "cube_centers",
+        &[
+            ("PF_CUBE_WEIGHTS", "_weighted"),
+            ("PF_SHARED_CUBE_TAPS", "_shared"),
+        ],
+    );
     filter_headers("volume_weights", &[("PF_VOLUME_FMA", "_fma")]);
     filter_headers(
         "square",

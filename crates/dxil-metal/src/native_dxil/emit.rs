@@ -233,7 +233,12 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
             });
             if plan.cube_centers {
                 s.push('\n');
-                s.push_str(if plan.cube_weights {
+                s.push_str(if plan.shared_cube_taps {
+                    include_str!(concat!(
+                        env!("OUT_DIR"),
+                        "/cube_centers_weighted_shared.metal"
+                    ))
+                } else if plan.cube_weights {
                     include_str!(concat!(env!("OUT_DIR"), "/cube_centers_weighted.metal"))
                 } else {
                     include_str!(concat!(env!("OUT_DIR"), "/cube_centers.metal"))

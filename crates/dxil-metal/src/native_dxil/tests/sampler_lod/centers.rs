@@ -136,6 +136,110 @@ fn dyadic_centers_survive_seam_rotation_and_half_coordinates() {
 }
 
 #[test]
+fn share_only_the_selected_cube_footprint_and_keep_both_accumulators() {
+    assert!(!Passes::NONE.shared_cube_taps);
+    assert_eq!(
+        Passes::default().shared_cube_taps,
+        cfg!(feature = "experimental-shared-cube-taps")
+    );
+    let opts = CompileOptions::default();
+    let weighted = Passes {
+        cube_weights: true,
+        cube_centers: true,
+        ..RGB_WORDS
+    };
+    for (code, rs, level_calls) in [
+        (CUBES, image_root(1), false),
+        (LAYERS, image_root(3), false),
+        (level_calls::CODE, level_calls::layout(), true),
+    ] {
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        let translate = |passes| translate_with_passes(&req, passes).unwrap();
+        let shared = |passes| {
+            translate(Passes {
+                shared_cube_taps: true,
+                ..passes
+            })
+        };
+        for incomplete in [
+            Passes {
+                rgb_words: false,
+                ..weighted
+            },
+            Passes {
+                cube_centers: false,
+                ..weighted
+            },
+            Passes {
+                cube_weights: false,
+                ..weighted
+            },
+        ] {
+            assert_eq!(shared(incomplete), translate(incomplete));
+        }
+        for rgb_split in [false, true] {
+            let passes = Passes {
+                rgb_split,
+                level_calls,
+                ..weighted
+            };
+            let before = translate(passes);
+            let after = shared(passes);
+            if code == LAYERS {
+                assert_eq!(before, after);
+                continue;
+            }
+            assert_eq!(
+                after
+                    .optimizations
+                    .iter()
+                    .filter(|c| c.pass == "shared_cube_taps")
+                    .count(),
+                before
+                    .optimizations
+                    .iter()
+                    .filter(|c| c.pass == "cube_weights")
+                    .count()
+            );
+            assert_eq!(after.msl.matches("return pf_center_filter<").count(), 1);
+            assert!(after.msl.contains(
+                "pf_center_supported(t.meta, linear, pf_side), (pf_image & 255u) == 26u)"
+            ));
+            assert!(after.msl.contains("if (packed_rgb && use_centers)"));
+            assert!(!before.msl.contains("if (!packed_rgb)"));
+            let header = include_str!(concat!(
+                env!("OUT_DIR"),
+                "/cube_centers_weighted_shared.metal"
+            ));
+            assert_eq!(after.msl.matches(header).count(), 1);
+            let (common, narrow) = header.split_once("    // Inactive channels").unwrap();
+            assert!(common.contains("PFPlaneSum wide = {}"));
+            assert!(
+                common.contains("return corner ? pf_packed_thirds(wide) : pf_packed_result(wide)")
+            );
+            assert!(narrow.contains("high <= min(e + (corner ? 7u : 9u), 142u)"));
+            assert_eq!(
+                before.msl.matches("return pf_cube_spatial(").count(),
+                after.msl.matches("return pf_cube_spatial(").count() + 1
+            );
+            for needle in [
+                "is_null_texture(",
+                "pf_packed_filter(",
+                "pf_level_color,",
+                "pf_cube_project(",
+                "pf_center_supported(",
+            ] {
+                assert_eq!(
+                    before.msl.matches(needle).count(),
+                    after.msl.matches(needle).count(),
+                    "{needle}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn bound_weights_only_after_authentication_and_keep_the_live_read_fallback() {
     assert!(!Passes::NONE.cube_weights);
     assert_eq!(
@@ -228,14 +332,20 @@ fn compile_centers_with_inline_and_shared_cube_levels() {
         (level_calls::CODE, level_calls::layout(), true),
     ] {
         let req = CompileRequest::new(code, Some(&rs), &opts);
-        for (rgb_split, cube_weights) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
+        for (rgb_split, cube_weights, shared_cube_taps) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
             let t = translate_with_passes(
                 &req,
                 Passes {
                     cube_centers: true,
                     cube_weights,
+                    shared_cube_taps,
                     level_calls,
                     rgb_split,
                     ..RGB_WORDS

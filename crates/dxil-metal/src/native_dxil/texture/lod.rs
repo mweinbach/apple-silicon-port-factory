@@ -797,6 +797,8 @@ fn lower(
             sum,
             cube: if !dim.cube || dim.array || !plan.cube_centers {
                 CubeTaps::Read
+            } else if plan.shared_cube_taps {
+                CubeTaps::Shared
             } else if plan.cube_weights {
                 CubeTaps::Weighted
             } else {
@@ -1108,6 +1110,7 @@ enum CubeTaps {
     Read,
     Centers,
     Weighted,
+    Shared,
 }
 
 impl Shape {
@@ -1129,6 +1132,19 @@ impl Shape {
                 "          auto pf_level_color = [&](uint m, bool linear, float4) {{"
             )
             .unwrap();
+            if let Some(RgbPlane {
+                sum,
+                cube: CubeTaps::Shared,
+            }) = rgb_plane
+            {
+                // One coordinate calculation and one set of reads. The format
+                // word guards the narrow sum, while the stricter metadata and
+                // selected mip checks independently guard center sampling.
+                writeln!(s, "            uint pf_side = pf_tex.get_width(m);").unwrap();
+                writeln!(s, "            return pf_center_filter<{sum}>(pf_tex, m, pf_cube.face, pf_cube.uv, int(pf_side), linear, pf_center_supported(t.meta, linear, pf_side), (pf_image & 255u) == 26u);").unwrap();
+                writeln!(s, "          }};").unwrap();
+                return;
+            }
             writeln!(s, "            auto read_texel = [&](uint2 p, uint f) {{ return pf_tex.read(p, f{extra}, m); }};").unwrap();
             let mut args = "pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel";
             if let Some(RgbPlane { sum, cube }) = rgb_plane {

@@ -265,6 +265,8 @@ pub struct Passes {
     pub cube_centers: bool,
     /// Use a bounded binary32 plane or a single-word corner numerator.
     pub cube_weights: bool,
+    /// Snap and fetch once for both the narrow RGB and wide cube filters.
+    pub shared_cube_taps: bool,
     /// Specialize compact mip limits from the live compute sampler and view.
     pub live_sampler: bool,
     /// Split signed planar accumulation into two words on compute filters.
@@ -421,6 +423,7 @@ impl Passes {
         rgb_split: false,
         cube_centers: false,
         cube_weights: false,
+        shared_cube_taps: false,
         live_sampler: false,
         plane_words: false,
         fixed_axis: false,
@@ -564,6 +567,7 @@ impl Default for Passes {
             rgb_split: cfg!(feature = "experimental-rgb-split"),
             cube_centers: cfg!(feature = "experimental-cube-centers"),
             cube_weights: cfg!(feature = "experimental-cube-weights"),
+            shared_cube_taps: cfg!(feature = "experimental-shared-cube-taps"),
             live_sampler: cfg!(feature = "experimental-live-sampler"),
             plane_words: cfg!(feature = "experimental-plane-words"),
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
@@ -1008,6 +1012,14 @@ pub(super) fn rgb_words(
                         i,
                         "reduce packed cube taps only when each channel fits its exact bound",
                     ));
+                    if passes.shared_cube_taps {
+                        plan.shared_cube_taps = true;
+                        changes.push(Optimization::inst(
+                            "shared_cube_taps",
+                            i,
+                            "share the snapped cube footprint before choosing the exact accumulator",
+                        ));
+                    }
                 }
             }
             if passes.volume_weights

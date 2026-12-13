@@ -23,7 +23,11 @@ inline bool pf_center_supported(ulong meta, bool linear, uint side) {
 #if defined(PF_CUBE_WEIGHTS)
 template<class Sum>
 inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
+#if defined(PF_SHARED_CUBE_TAPS)
+                               uint face, float2 uv, int side, bool linear, bool use_centers, bool packed_rgb) {
+#else
                                uint face, float2 uv, int side, bool linear, bool use_centers) {
+#endif
     constexpr sampler point(coord::normalized, address::clamp_to_edge,
                             filter::nearest, mip_filter::nearest);
     float2 p = fma(uv, float2(0.5f * side), float2(0.5f * (side - 1)));
@@ -53,7 +57,11 @@ inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
 
     float4 first;
     float4 taps_x, taps_y, taps_xy;
+#if defined(PF_SHARED_CUBE_TAPS)
+    if (packed_rgb && use_centers) {
+#else
     if (use_centers) {
+#endif
         // The edge tap's crossing minor becomes the adjacent face's major.
         // Reduce the old major by 1 to land exactly at that face's first
         // or last texel. Its other minor remains the along-edge center.
@@ -85,6 +93,19 @@ inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
         }
         if (diagonal_weight) taps_xy = read(next);
     }
+#if defined(PF_SHARED_CUBE_TAPS)
+    // Reuse the snapped footprint across formats. A signed half or
+    // shared-exponent view still needs its complete signed accumulator.
+    // Consume only the same positive-weight taps as pf_cube_spatial.
+    if (!packed_rgb) {
+        PFPlaneSum wide = {};
+        pf_packed_add(wide, first, primary_weight);
+        if (weights.x) pf_packed_add(wide, taps_x, weights.x);
+        if (weights.y) pf_packed_add(wide, taps_y, weights.y);
+        if (diagonal_weight) pf_packed_add(wide, taps_xy, diagonal_weight);
+        return corner ? pf_packed_thirds(wide) : pf_packed_result(wide);
+    }
+#endif
     // Inactive channels have no arithmetic contribution. Keep their
     // storage unobserved by testing the original positive tap weights.
     float4 x = weights.x ? taps_x : first;
