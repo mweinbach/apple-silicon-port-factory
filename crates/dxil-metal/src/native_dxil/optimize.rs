@@ -9,6 +9,7 @@ mod adjacent_tests;
 mod bounded;
 mod coordinates;
 mod direct_phi_edges;
+mod guarded_floors;
 mod guarded_roots;
 mod identities;
 mod joined_arithmetic;
@@ -19,6 +20,7 @@ pub(super) mod repeated_texels;
 mod threaded_joins;
 mod wave_predicates;
 pub(super) use coordinates::{derive as coordinate_bounds, CoordinateCast};
+pub(super) use guarded_floors::GuardedFloors;
 
 /// Passes run in field order. Repeated rounds expose simplifications after
 /// constant branches and phi edges disappear. Each changed pass is verified.
@@ -250,6 +252,8 @@ pub struct Passes {
     pub shared_vectors: bool,
     /// Use a verified loop induction variable for private table addresses.
     pub private_loop_bounds: bool,
+    /// Remove conversion guards only within proven compute intervals.
+    pub guarded_floors: bool,
     pub dead_values: bool,
     /// Omit unobserved words of ordinary read-only table and inline loads.
     pub narrow_reads: bool,
@@ -425,6 +429,7 @@ impl Passes {
         static_fields: false,
         shared_vectors: false,
         private_loop_bounds: false,
+        guarded_floors: false,
         dead_values: false,
         narrow_reads: false,
         terminal_texture_writes: false,
@@ -574,6 +579,7 @@ impl Default for Passes {
             static_fields: cfg!(feature = "experimental-static-fields"),
             shared_vectors: cfg!(feature = "experimental-shared-vectors"),
             private_loop_bounds: cfg!(feature = "experimental-private-loop-bounds"),
+            guarded_floors: cfg!(feature = "experimental-guarded-floors"),
             dead_values: true,
             narrow_reads: true,
             terminal_texture_writes: true,
@@ -1388,8 +1394,9 @@ pub(super) fn predicate_scalars(
                 "guard the fractional part of nonfinite inputs",
             ),
             Op::Cast(3)
-                if i.result
-                    .is_some_and(|id| plan.coordinate_casts.contains_key(&id)) =>
+                if i.result.is_some_and(|id| {
+                    plan.coordinate_casts.contains_key(&id) || plan.guarded_floors.direct(id)
+                }) =>
             {
                 continue
             }

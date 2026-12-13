@@ -236,7 +236,13 @@ fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result
 fn checked_module(
     dxil: &[u8],
     expected_stage: Option<ShaderStage>,
-) -> Result<(dxbc::Container<'_>, dxbc::ProgramInfo, ShaderStage, &'static str, stream::Block)> {
+) -> Result<(
+    dxbc::Container<'_>,
+    dxbc::ProgramInfo,
+    ShaderStage,
+    &'static str,
+    stream::Block,
+)> {
     let c = dxbc::Container::parse(dxil).map_err(|e| invalid(e.to_string()))?;
     request::container(dxil, &c, expected_stage)?;
     if c.is_sm4_bytecode() {
@@ -633,6 +639,9 @@ fn plan_emission(
     {
         optimize::coordinate_bounds(ir, plan, passes, optimizations);
     }
+    if passes.guarded_floors && stage == ShaderStage::Compute {
+        plan.guarded_floors = optimize::GuardedFloors::derive(ir, plan, optimizations);
+    }
     if passes.predicated_scalars
         && !ir.disable_optimizations
         && (stage == ShaderStage::Compute || (stage == ShaderStage::Fragment && ordinary_draw))
@@ -654,10 +663,14 @@ fn plan_emission(
         optimize::share_filters(ir, plan, optimizations);
         if passes.share_levels {
             optimize::share_levels(ir, plan, optimizations, passes.level_endpoints);
-            if passes.packed_taps && plan.short_gradient_lines && !plan.shared_gradients.is_empty() {
-                if let Some(first) = ir.blocks.iter().flat_map(|b| &b.code).find(|i| {
-                    i.result.is_some_and(|id| plan.shared_levels.contains(&id))
-                }) {
+            if passes.packed_taps && plan.short_gradient_lines && !plan.shared_gradients.is_empty()
+            {
+                if let Some(first) = ir
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.code)
+                    .find(|i| i.result.is_some_and(|id| plan.shared_levels.contains(&id)))
+                {
                     plan.packed_taps = true;
                     optimizations.push(Optimization::inst(
                         "packed_taps",
@@ -689,7 +702,8 @@ fn plan_emission(
         plan.sample_guards = texture::SampleGuards::derive(ir, plan, &passes, optimizations);
     }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.repeat_levels {
-        plan.level_runs = indexed::draw::LevelRuns::derive(ir, plan, passes.inert_channels, optimizations);
+        plan.level_runs =
+            indexed::draw::LevelRuns::derive(ir, plan, passes.inert_channels, optimizations);
     }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.null_regions {
         ir.null_regions = emit::NullRegions::derive(ir, plan, passes.mip_pairs, optimizations);

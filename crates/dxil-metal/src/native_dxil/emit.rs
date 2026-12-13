@@ -470,6 +470,7 @@ pub(super) fn body_with(
     plan.entry_words.verify(ir, plan)?;
     plan.constant_rows.verify(ir, plan)?;
     plan.checked_cbv.verify(ir, plan)?;
+    plan.guarded_floors.verify(ir, plan)?;
     plan.texture_updates.verify(ir, plan)?;
     plan.memory.verify_private_tables(ir)?;
     plan.output_vectors.declare(s, ir)?;
@@ -936,6 +937,14 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             Some(expr) => expr,
             None => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
         },
+        Op::Binary { code: 10, .. }
+            if i.result.is_some_and(|id| plan.guarded_floors.omit_mask(id)) =>
+        {
+            v(0)?
+        }
+        Op::Cast(3) if i.result.is_some_and(|id| plan.guarded_floors.direct(id)) => {
+            format!("uint({})", v(0)?)
+        }
         Op::Binary { code, .. } => match i.result.and_then(|id| plan.fusions.get(&id)) {
             Some(super::fused::Action::Sum(sum)) => sum.expression(ir)?,
             Some(super::fused::Action::Product) => {

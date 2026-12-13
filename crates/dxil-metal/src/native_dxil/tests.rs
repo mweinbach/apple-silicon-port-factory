@@ -11,6 +11,7 @@ mod threaded_joins;
 mod compute_root_rows;
 mod convergence;
 mod fused;
+mod guarded_floors;
 mod identities;
 mod reciprocal;
 mod corpus;
