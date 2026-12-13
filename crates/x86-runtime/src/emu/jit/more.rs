@@ -1584,6 +1584,100 @@ impl Tr<'_> {
         Some(if op.w == 32 { value as u32 as u64 } else { value })
     }
 
+    /// Group full forward transfers into aligned, page-contained pairs.
+    /// The x86 fast-string rules (Intel SDM 3A, "Fast-String Operation and
+    /// Out-of-Order Stores") permit a precise interrupt between groups.
+    /// LSE2 makes each aligned LDP/STP of two X registers single-copy
+    /// atomic on normal cacheable memory (Arm ARM B2.2). Keep a barrier
+    /// between every load and store, and bracket the whole instruction.
+    /// Thus loads stay ordered with loads and stores with stores, even
+    /// though fast strings can allow weaker ordering within the string.
+    fn paired_rep(&mut self, k: usize, copy: bool, bits: u32) -> Option<usize> {
+        use crate::emu::features::{host, HostFeatures};
+        if !self.aot
+            || !aot_opt_enabled()
+            || !host().has(HostFeatures::LSE2)
+            || !hw_range_enabled()
+            || lse2_trap_enabled()
+            || self.is_explicit_volatile(k)
+            || !self.memcpy_tso(k)
+        {
+            return None;
+        }
+        let count = self.rep_constant(k, 1)?;
+        let bytes = count.checked_mul(u64::from(bits / 8))?;
+        if count <= 16 || bytes % 16 != 0 || bytes > u64::from(u32::MAX) {
+            return None;
+        }
+
+        // T5 still holds DF. The existing element loop handles all rejected
+        // cases. Nothing up to the first pair changes any architectural state.
+        let backward = self.a.cbnz(false, T5);
+        let ptr = if copy {
+            self.a.logic_rr(true, 1, T0, g(6), g(7), 0, 0);
+            T0
+        } else {
+            g(7)
+        };
+        self.a
+            .logic_ri(true, 0, T0, ptr, enc_logic_imm(15, true).unwrap());
+        let misaligned = self.a.cbnz(true, T0);
+        let overlap = if copy {
+            // A wrapping distance in [-(bytes-1), bytes-1] means overlap.
+            // MOVS preserves flags, including a live comparison in NZCV.
+            self.a.addsub_rr(true, true, false, T0, g(7), g(6), 0);
+            self.a.add_imm(true, T0, T0, (bytes - 1) as i64);
+            self.a.mov_imm(true, T1, 2 * bytes - 1);
+            if self.fs.host != 0 {
+                self.a.mrs_nzcv(T3);
+            }
+            self.a.addsub_rr(true, true, true, ZR, T0, T1, 0);
+            self.a.cset(T0, LO);
+            if self.fs.host != 0 {
+                self.a.msr_nzcv(T3);
+            }
+            Some(self.a.cbnz(false, T0))
+        } else {
+            if bits == 64 {
+                self.a.mov_rr(true, T0, g(0));
+            } else {
+                self.a.ubfx(T0, g(0), 0, bits);
+                let mut shift = bits;
+                while shift < 64 {
+                    self.a.logic_rr(true, 1, T0, T0, T0, 0, shift);
+                    shift *= 2;
+                }
+            }
+            self.a.mov_rr(true, T1, T0);
+            None
+        };
+        self.a.dmb_ish();
+        let top = self.a.pos;
+        if copy {
+            self.a.ldp_x(T0, T1, g(6), 0);
+        }
+        self.a.dmb_ish();
+        self.a.stp_x(T0, T1, g(7), 0);
+        // Both accesses lie inside one aligned 16-byte granule each. A
+        // synchronous fault on either leaves the exact completed prefix.
+        if copy {
+            self.a.addsub_ri(true, false, false, g(6), g(6), 16, false);
+        }
+        self.a.addsub_ri(true, false, false, g(7), g(7), 16, false);
+        self.a
+            .addsub_ri(true, true, false, g(1), g(1), 128 / bits, false);
+        let more = self.a.cbnz(true, g(1));
+        self.a.patch(more, top);
+        self.a.dmb_ish();
+        let done = self.a.b();
+        if let Some(branch) = overlap {
+            self.a.bind(branch);
+        }
+        self.a.bind(misaligned);
+        self.a.bind(backward);
+        Some(done)
+    }
+
     pub(super) fn emit_string_op(&mut self, k: usize, op: &FastOp) {
         let wb = op.w as u32;
         let step_bytes = wb / 8;
@@ -1600,6 +1694,11 @@ impl Tr<'_> {
         self.a.addsub_rr(true, true, false, T4, ZR, T4, 0);
         self.a.bind(df_clear);
 
+        let paired_done = if rep_mode != 0 && op_k <= 1 {
+            self.paired_rep(k, op_k == 0, wb)
+        } else {
+            None
+        };
         let aligned_rep = rep_mode != 0 && op_k <= 1 && wb > 8
             && hw_range_enabled() && !lse2_trap_enabled() && self.memcpy_tso(k);
         // Spend at most 16 elements of code space on a short constant REP
@@ -1660,6 +1759,9 @@ impl Tr<'_> {
             } else {
                 // Both pointers are provably aligned. No second loop is needed.
                 self.set_lb(1, 64);
+                if let Some(done) = paired_done {
+                    self.a.bind(done);
+                }
                 if let Some(zero) = skip_rep {
                     self.a.bind(zero);
                 }
@@ -1759,6 +1861,9 @@ impl Tr<'_> {
                 self.a.patch(br, loop_top);
             }
             self.set_lb(1, 64);
+        }
+        if let Some(done) = paired_done {
+            self.a.bind(done);
         }
         if let Some(done) = aligned_done {
             self.a.bind(done);
