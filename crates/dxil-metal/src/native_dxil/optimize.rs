@@ -15,6 +15,7 @@ mod joined_arithmetic;
 mod observed;
 mod pixel_outputs;
 pub(super) mod repeated_texels;
+mod threaded_joins;
 mod wave_predicates;
 pub(super) use coordinates::{derive as coordinate_bounds, CoordinateCast};
 
@@ -26,6 +27,8 @@ pub struct Passes {
     pub repeated_texels: bool,
     /// Fold WaveGetLaneCount under the final compute pipeline width check.
     pub checked_wave_width: bool,
+    /// Reuse the same compute branch decision on both sides of a phi-only join.
+    pub threaded_joins: bool,
     pub simplify: bool,
     /// Fold compute predicates implied by a vote of the same active lanes.
     pub wave_predicates: bool,
@@ -295,6 +298,7 @@ impl Passes {
     pub const NONE: Self = Self {
         repeated_texels: false,
         checked_wave_width: false,
+        threaded_joins: false,
         simplify: false,
         wave_predicates: false,
         scalar_identities: false,
@@ -436,6 +440,7 @@ impl Default for Passes {
         Self {
             repeated_texels: cfg!(feature = "experimental-repeated-texels"),
             checked_wave_width: cfg!(feature = "experimental-checked-wave-width"),
+            threaded_joins: cfg!(feature = "experimental-threaded-joins"),
             simplify: true,
             wave_predicates: cfg!(feature = "experimental-wave-predicates"),
             scalar_identities: cfg!(feature = "experimental-scalar-identities"),
@@ -633,6 +638,7 @@ pub(super) fn run_with(
     // point can leave work for Metal, without changing the result.
     for round in 0..4 {
         let mut checked = changes.len();
+        let thread_joins = passes.threaded_joins && plan.memory.masked_sync.is_none();
         if round == 0 && passes.repeated_texels {
             let pairs = repeated_texels::derive(ir, plan)?;
             if !pairs.is_empty() {
@@ -657,6 +663,10 @@ pub(super) fn run_with(
             specialize_width(ir, &mut changes);
             specialized = changes.len() != start;
             validate("checked_wave_width", ir, &changes)?;
+        }
+        if thread_joins && threaded_joins::fold(ir, &original, &mut changes)? {
+            prune(ir, &mut original, &mut changes)?;
+            validate("threaded_joins", ir, &changes)?;
         }
         if passes.simplify {
             rewrite(ir, Rewrite::Simplify { specialized }, &mut changes)?;
