@@ -110,7 +110,10 @@ impl Native {
         // FastOp checks the actual bits. The entire vector was checked above.
         let written = ops
             .iter()
-            .filter(|op| op.kind == K_VFP_RR && op.w & 3 == VM_V256)
+            .filter(|op| {
+                matches!(op.kind, K_VFP_RR | K_VINT_RR | K_VSHUF_RR) && op.w & 3 == VM_V256
+                    || op.kind == K_YMM_LANE && op.x & 63 == 2
+            })
             .fold(0u16, |mask, op| mask | (1 << op.r0));
         assert_eq!(got.jx.ymm_dirty, expected.jx.ymm_dirty | written);
         assert_eq!(got.jx.zmm_hi_dirty, expected.jx.zmm_hi_dirty);

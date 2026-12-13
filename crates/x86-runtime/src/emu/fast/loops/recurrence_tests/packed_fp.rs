@@ -157,3 +157,69 @@ fn strict_packed_arithmetic_replays_every_lane_and_respects_the_budget() {
         }
     }
 }
+
+#[test]
+fn packed_powers_handle_lane_overflow_zero_selectors_and_aliases() {
+    let _reset = Reset;
+    jit::test_set_knobs(jit::TestKnobs {
+        xmm_pin: Some(true),
+        xmmreg: Some(true),
+        aot_opt: Some(true),
+        memchk: Some(15),
+        ..jit::TestKnobs::NONE
+    });
+    for case in 0..13 {
+        let bytes = loop_bytes(case % 2 == 0, |a| {
+            match case {
+                0 => a.pmulld(xmm0, xmm1),
+                1 => a.pmullw(xmm0, xmm1),
+                2 => a.vpmulld(xmm0, xmm0, xmm1),
+                3 => a.vpmulld(ymm0, ymm0, ymm1),
+                4 => a.pshufb(xmm0, xmm1),
+                5 => a.vpshufb(xmm0, xmm0, xmm1),
+                6 => a.vpshufb(ymm0, ymm0, ymm1),
+                7 => a.vperm2f128(ymm0, ymm0, ymm0, 1),
+                8 => a.vperm2i128(ymm0, ymm0, ymm0, 0x22),
+                9 => a.vperm2f128(ymm0, ymm0, ymm0, 0x08),
+                10 => a.vpshufb(xmm0, xmm1, xmm0),
+                11 => a.pshufb(xmm0, xmm0),
+                _ => a.pmulld(xmm0, xmm0),
+            }
+            .unwrap();
+        });
+        let mut native = Native::compile(&bytes);
+        // SAFETY: Both entries refer to the same live, immutable guest code.
+        let mut batch = unsafe { VerifyAotBatch::build(&[native.ip], 1) }.unwrap();
+        let emitted = batch
+            .hot_words(native.ip)
+            .iter()
+            .any(|word| word & 0x7fff_fc1f == 0x7104_001f);
+        assert_eq!(emitted, case < 9, "window for case {case}");
+        unsafe { batch.apply_intra_links() };
+        let (enter, entry) = batch.block_entry(native.ip).unwrap();
+        for (stub, code) in [(None, native.code), (Some(enter), entry)] {
+            native.enter = stub;
+            native.code = code;
+            vector_tests::with_upper_state(|mut cpu| {
+                cpu.xmm[0] = 0x2736_fe0f_9685_0a68_7504_ba40_8108_7fed;
+                cpu.ymm_hi[0] = !cpu.xmm[0];
+                for mask in [
+                    0x807e_ff0d_640b_7c08_1706_25f4_3382_1101u128,
+                    0x000f_0e0d_0c0b_0a09_0807_0605_0403_0201,
+                    0xf009_0705_8003_8511_0b01_097f_0701_f37b,
+                ] {
+                    cpu.xmm[1] = mask;
+                    cpu.ymm_hi[1] = mask.rotate_right(32);
+                    for n in [1u32, 255, 256, 257, 258, 513, 1029] {
+                        cpu.gpr[9] = n.into();
+                        native.check(&cpu, n);
+                    }
+                    cpu.gpr[9] = u64::MAX;
+                    for extra in [-1, 0, 1] {
+                        native.check_partial(&cpu, 257 * native.ops.len() as i64 + extra);
+                    }
+                }
+            });
+        }
+    }
+}

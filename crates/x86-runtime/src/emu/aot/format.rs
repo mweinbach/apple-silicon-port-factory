@@ -118,6 +118,7 @@ pub(in crate::emu) fn codegen_hash() -> u64 {
             include_bytes!("../jit/translate/integer.rs"),
             include_bytes!("../jit/translate/integer/series.rs"),
             include_bytes!("../jit/translate/packed_fp.rs"),
+            include_bytes!("../jit/translate/packed_power.rs"),
             include_bytes!("../jit/translate/recurrence.rs"),
             include_bytes!("../jit/translate/unroll.rs"),
             include_bytes!("../jit/translate/recurrence/bits.rs"),

@@ -2,6 +2,7 @@
 
 mod integer;
 mod packed_fp;
+mod packed_power;
 mod recurrence;
 mod unroll;
 
