@@ -3,6 +3,8 @@
 use super::super::sample_run::{layout, CODE};
 use super::*;
 
+mod projected;
+
 const THREADS: usize = 32;
 const BYTES: usize = THREADS * 4 * 16;
 const PACKED: MTLPixelFormat = MTLPixelFormat::RG11B10Float;
@@ -188,7 +190,10 @@ fn volume_runs() {
         assert_eq!(t.msl.contains("pf_batch"), sample_runs && rgb_words);
         assert_eq!(
             t.msl.contains("return fma(b - a, fz, a);"),
-            rgb_words && base.volume_weights && base.volume_fma
+            rgb_words
+                && base.volume_weights
+                && base.volume_fma
+                && !(base.projected_planes && base.volume_planes)
         );
         check(&g, &g.native(&t), &rs);
     }
@@ -201,13 +206,15 @@ fn volume_interior_with_both_language_versions() {
     let opts = CompileOptions::default();
     let rs = layout();
     let req = CompileRequest::new(CODE, Some(&rs), &opts);
-    for (sample_runs, volume_fma, volume_planes) in [
-        (false, false, false),
-        (false, true, false),
-        (true, true, false),
-        (false, false, true),
-        (false, true, true),
-        (true, true, true),
+    for (sample_runs, volume_fma, volume_planes, projected_planes) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, true, true, false),
+        (true, true, true, false),
+        (false, true, true, true),
+        (true, true, true, true),
     ] {
         let t = translate_with_passes(
             &req,
@@ -215,6 +222,7 @@ fn volume_interior_with_both_language_versions() {
                 sample_runs,
                 volume_fma,
                 volume_planes,
+                projected_planes,
                 volume_interior: true,
                 volume_offsets: true,
                 fixed_axis: true,
@@ -226,6 +234,7 @@ fn volume_interior_with_both_language_versions() {
         .unwrap();
         assert!(t.msl.contains("return pf_dense_volume("));
         assert_eq!(t.msl.contains("plane_add(t111,"), volume_planes);
+        assert_eq!(t.msl.contains("uint4 n = uint4(a * inv)"), projected_planes);
         // Check the selected language in the same compilation as the
         // generated body. These readbacks never spawn offline tools.
         for (version, expected) in [(4 << 16, 400), ((4 << 16) + 1, 410)] {

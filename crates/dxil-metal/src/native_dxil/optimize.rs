@@ -332,6 +332,8 @@ pub struct Passes {
     pub volume_terms: bool,
     /// Use exact XY products and combine the fixed-point planes once in Z.
     pub volume_planes: bool,
+    /// Prove exact XY planes from the interpolated values and combine in integer units.
+    pub projected_planes: bool,
     /// Prove all eight in-bounds taps at once on linear clamp volumes.
     pub volume_interior: bool,
     /// Use the integer offset read overload where Metal 4.1 is available.
@@ -515,6 +517,7 @@ impl Passes {
         volume_fma: false,
         volume_terms: false,
         volume_planes: false,
+        projected_planes: false,
         volume_interior: false,
         volume_offsets: false,
         plane_fma: false,
@@ -686,6 +689,7 @@ impl Default for Passes {
             volume_fma: cfg!(feature = "experimental-volume-fma"),
             volume_terms: cfg!(feature = "experimental-volume-terms"),
             volume_planes: cfg!(feature = "experimental-volume-planes"),
+            projected_planes: cfg!(feature = "experimental-projected-planes"),
             volume_interior: cfg!(feature = "experimental-volume-interior"),
             volume_offsets: cfg!(feature = "experimental-volume-offsets"),
             plane_fma: cfg!(feature = "experimental-plane-fma"),
@@ -1269,6 +1273,14 @@ pub(super) fn rgb_words(
                         i,
                         "fuse exact RGB volume planes when all active taps fit in binary32",
                     ));
+                    if passes.volume_planes && passes.projected_planes {
+                        plan.projected_planes = true;
+                        changes.push(Optimization::inst(
+                            "projected_planes",
+                            i,
+                            "bound both computed planes before blending exact integer units in Z",
+                        ));
+                    }
                 }
             }
         }

@@ -161,6 +161,7 @@ fn main() {
             ("PF_VOLUME_INTERIOR", "_interior"),
             ("PF_VOLUME_TERMS", "_terms"),
             ("PF_VOLUME_PLANES", "_planes"),
+            ("PF_VOLUME_PROJECTED", "_projected"),
         ],
     );
     filter_headers("volume_interior", &[("PF_VOLUME_OFFSETS", "_offsets")]);

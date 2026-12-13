@@ -2,6 +2,7 @@ use super::*;
 
 mod interior;
 mod planes;
+mod projected;
 mod terms;
 
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/sample_run.dxil");
@@ -133,7 +134,9 @@ fn fused_volume_planes_need_both_checked_accumulator_passes() {
     let ordinary = include_str!(concat!(env!("OUT_DIR"), "/volume_weights.metal")).to_string();
     let special = include_str!(concat!(env!("OUT_DIR"), "/volume_weights_fma.metal")).to_string();
     assert!(start.contains("PF_VOLUME_INTERIOR"));
-    let planes = end.strip_prefix("#if defined(PF_VOLUME_PLANES)\n").unwrap();
+    let planes = end
+        .strip_prefix("#endif\n#if defined(PF_VOLUME_PLANES)\n")
+        .unwrap();
     let (_, whole) = planes.split_once("#else\n").unwrap();
     let (prefix, arms) = whole.split_once("#if defined(PF_VOLUME_TERMS)\n").unwrap();
     let (options, suffix) = arms.split_once("#endif\n#endif\n").unwrap();

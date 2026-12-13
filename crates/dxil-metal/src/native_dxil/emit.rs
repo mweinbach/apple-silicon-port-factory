@@ -237,7 +237,14 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
                         ))
                     };
                 }
-                if plan.volume_planes {
+                if plan.projected_planes {
+                    debug_assert!(plan.volume_fma && plan.volume_planes);
+                    if plan.volume_interior {
+                        header!("_fma_interior_planes_projected")
+                    } else {
+                        header!("_fma_planes_projected")
+                    }
+                } else if plan.volume_planes {
                     match (plan.volume_fma, plan.volume_interior) {
                         (false, false) => header!("_planes"),
                         (true, false) => header!("_fma_planes"),

@@ -34,6 +34,46 @@ inline float4 pf_volume_color(PFRgbSum<44> sum, Axis x, Axis y, Axis z,
                               float4 t001, float4 t101, float4 t011, float4 t111) {
     uint2 wx(256u - x.f, x.f), wy(256u - y.f, y.f), wz(256u - z.f, z.f);
 #endif
+#if defined(PF_VOLUME_PROJECTED)
+    // RG11B10Float only. First establish the lattice from all active values.
+    // Every dormant position contains t000, which has positive weight.
+    uint4 smallest = min(
+        min(min(as_type<uint4>(t000), as_type<uint4>(t100)), min(as_type<uint4>(t010), as_type<uint4>(t110))),
+        min(min(as_type<uint4>(t001), as_type<uint4>(t101)), min(as_type<uint4>(t011), as_type<uint4>(t111))));
+    uint4 e = max(smallest >> 23, 113u);
+    uint allowance = 1u + ctz((x.f | 256u) * (y.f | 256u));
+    float4 fx = float4(float(x.f) * 0x1p-8f);
+    float4 fy = float4(float(y.f) * 0x1p-8f);
+    float4 x00 = fma(t100 - t000, fx, t000);
+    float4 x10 = fma(t110 - t010, fx, t010);
+    float4 x01 = fma(t101 - t001, fx, t001);
+    float4 x11 = fma(t111 - t011, fx, t011);
+    float4 a = fma(x10 - x00, fy, x00);
+    float4 b = fma(x11 - x01, fy, x01);
+
+    // In one component let U = 2^(e-133) and g_i = 2^(ctz(i|256)-8).
+    // Source values lie on U. A rounded mix r = a + (i/256)*round(b-a)
+    // lies on U*g_i. For T = 2^24 U, any active input >= T forces the
+    // result >= g_i*T even after rounding. For a >= T the rounded
+    // difference is >= -a. For b >= T > a it is >= T-a, representable
+    // exactly. Each positive weight is >= g_i and g_i*T is exact.
+    //
+    // Apply this twice. A plane STRICTLY below 2^24 U*g_x*g_y proves
+    // the same bound in row units for every contributing row and in
+    // source units for every active tap. All differences and XY mixes
+    // then fit in 24 bits. At equality we could have lost a low bit.
+    // Unsigned max rejects a nonfinite result in either plane.
+    uint4 p = e + allowance;
+    uint4 high = max(as_type<uint4>(a), as_type<uint4>(b)) >> 23;
+    if (all(high <= min(p, 142u))) {
+        // The plane unit is 2^(p-150). Exact inverse scaling gives two
+        // integers below 2^24. The Z weights sum to 256, so n fits uint.
+        // Use the same final integer conversion as pf_packed_result.
+        float4 inv = as_type<float4>((277u - p) << 23);
+        uint4 n = uint4(a * inv) * (256u - z.f) + uint4(b * inv) * z.f;
+        return float4(n) * as_type<float4>((p - 31u) << 23);
+    }
+#else
 #if !defined(PF_VOLUME_PLANES) || defined(PF_VOLUME_FMA)
     // Only DXGI 26 reaches this overload. For each channel choose units of
     // 2^(e-127-6). E5M6 subnormals and E5M5 are exact at the floor e=113.
@@ -66,6 +106,7 @@ inline float4 pf_volume_color(PFRgbSum<44> sum, Axis x, Axis y, Axis z,
         // lattice. This explicit FMA supplies the only rounding.
         return fma(b - a, fz, a);
     }
+#endif
 #endif
 #if defined(PF_VOLUME_PLANES)
     // Split each exact XY product before weighting in Z. At most
