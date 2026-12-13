@@ -1,5 +1,9 @@
 # Signed AOT across 100 x86-64 loops
 
+See the [follow-up run](SIGNED_AOT_FOLLOWUP.md) for the same 100 operations
+after the REP transfer, packed floating-point and memory exchange changes.
+The results below describe the earlier build used for comparison.
+
 On December 12, 2026, we compared four execution modes on an Apple M3 Ultra running
 macOS 27.3 (26C5047e). The ARM64 and x86-64 runners came from
 [`1148ad24ac`](https://github.com/mweinbach/apple-silicon-port-factory/commit/1148ad24ac6275f9a4d940145cb153d987692ca6).

@@ -55,6 +55,13 @@ covers signed AOT, warm JIT, the loop interpreter and Rosetta 2. Across the two
 one tick of the guest clock. The comparison keeps those original readings separate
 from measurements with repeated calls.
 
+The [follow-up on REP MOVSQ, VADDPS and XCHG](SIGNED_AOT_FOLLOWUP.md)
+repeats all 100 operations on the M3 Ultra. Every operation met the 5% warm JIT
+limit in both 40-round series. The 64-byte copy was faster than warm JIT.
+Both engines improved on packed addition and memory exchange. Each signed ARM64
+module now starts on a 128-byte boundary to keep the position of guest loops
+within a cache line stable when host code changes.
+
 ## Try it
 
 For standalone JIT and disk AOT, the experimental settings below default to zero.
