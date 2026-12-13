@@ -1314,6 +1314,62 @@ recorded library took about 42 µs in both sets. Every timed result was
 checked against that version's full output. The native versions still
 disagree with the recording.
 
+#### Where the lighting work goes
+
+These two captured compute entries consume lighting data. Neither
+original DXIL module contains a traversal instruction, an inline ray
+query or an acceleration structure. Shading reads ray counts, ray
+records and hit distances. Measure the pass that produces those buffers
+separately. Changing the x86 CPU memory ordering cannot simplify the
+Metal instructions in these kernels.
+
+The following counts come from the archived AIR for the same two
+recipes. The native control and the experimental build used
+`metalfe-32023.925.10`. The latter combines the checked compute wave
+width, structured reads, branch regions, packed filters and arithmetic
+simplifications. The recorded column of the timing table above refers
+to the captured library. Those timings do not measure the combined
+experimental build.
+
+| Dispatch | Library | AIR operations | All `br` | Conditional `br` | `select` | Cube sample sites | Cube read sites |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct lighting | Recorded | 4,325 | 272 | 124 | 18 | 1 | 0 |
+| Direct lighting | Native control | 34,244 | 2,700 | 1,333 | 2,897 | 5 | 5 |
+| Direct lighting | Experimental | 8,115 | 727 | 347 | 264 | 5 | 10 |
+| Shading | Recorded | 1,876 | 66 | 35 | 9 | 2 | 0 |
+| Shading | Native control | 9,506 | 977 | 481 | 677 | 10 | 10 |
+| Shading | Experimental | 8,012 | 798 | 389 | 407 | 10 | 20 |
+
+Use the `reachable` section of
+[the AIR analyzer](../../tools/shader-promotion/air_branches.py).
+Each reachable function body counts once. The conditional column is
+a subset of all `br` instructions. Switches are counted separately.
+Mutually exclusive paths both appear in the table. For instance, direct
+lighting has separate paths for 64 lanes and other wave widths. Preserve
+both barrier schedules until the width is known. The checked specialization requires
+the original DXIL and admission of the final pipeline width, including
+on an archive hit. The separate fragment measurements have a different
+entry point and different work.
+
+The packed cube tests distinguish two uses of the texture unit.
+
+* At 1,053,889 direct-lighting coordinates and 76,888 shading
+  coordinates, the guarded point-sample experiment agreed with the
+  independent packed-filter reference on all 3,392,331 RGB components.
+  Unrestricted hardware interpolation differed on 3,106,294 returned words.
+  Reversing the edge direction changed 2,045,275 returned words.
+  Both negative controls compare all four output words per sample. These are
+  isolated samples from captured data. Both full dispatches still fail
+  strict output comparison.
+* [Explicit mip pair reads](../../tools/shader-promotion/cube-reads/README.md)
+  passed 41,472 position checks across the original cube and three
+  rebased views with validation on and off. Letting a pair cross the
+  face boundary under hardware clamp failed 2,364 checks. Omitting
+  nearest mip filtering failed 10,362. Keep pair reads inside the
+  addressed face and preserve the original mip and tap weights.
+
+No default or whole-frame speed claim follows from these tests.
+
 ## Vulkan
 
 Use the [public inventory and commands](../../crates/dxil-metal/examples/vulkan-coverage/README.md#reproduce-the-public-inventory).
