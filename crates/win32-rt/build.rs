@@ -235,6 +235,11 @@ fn rs_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn main() {
+    if std::env::var("TARGET").as_deref() == Ok("x86_64-apple-darwin") {
+        // The Intel CoreMedia overlay uses @rpath/libswiftCoreMedia.dylib.
+        // Unit test binaries link independently of the port-loader host.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    }
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");

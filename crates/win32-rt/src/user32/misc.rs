@@ -4995,16 +4995,24 @@ pub(super) mod tests {
     #[test]
     fn wsprintf_a_and_w_format_varargs_and_cap_at_1023() {
         unsafe {
+            // The x86-64 variadic entry is a naked thunk with no Rust
+            // parameters. Call both exports using this fixture's Win64 slots.
+            type Printf = unsafe extern "win64" fn(
+                u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            ) -> i32;
+            let print_a: Printf = std::mem::transmute(crate::lookup("user32.dll", "wsprintfA").unwrap());
+            let print_w: Printf = std::mem::transmute(crate::lookup("user32.dll", "wsprintfW").unwrap());
+
             let mut abuf = [0u8; 1040];
             let fmt_a = c"val=%d hex=%x str=%s".as_ptr() as u64;
             let s_arg = c"ok".as_ptr() as u64;
-            let n = wsprintfA(abuf.as_mut_ptr() as u64, fmt_a, 42, 0xAB, s_arg, 0, 0, 0, 0, 0, 0, 0);
+            let n = print_a(abuf.as_mut_ptr() as u64, fmt_a, 42, 0xAB, s_arg, 0, 0, 0, 0, 0, 0, 0);
             assert_eq!(n, 20);
             assert_eq!(crate::strings::from_ansi(abuf.as_ptr()), "val=42 hex=ab str=ok");
 
             // 1024-char cap (max 1023 formatted chars + NUL).
             let long_str = format!("{}\0", "X".repeat(1200));
-            let n_cap = wsprintfA(
+            let n_cap = print_a(
                 abuf.as_mut_ptr() as u64,
                 c"%s".as_ptr() as u64,
                 long_str.as_ptr() as u64,
@@ -5016,7 +5024,7 @@ pub(super) mod tests {
             let mut wbuf = [0u16; 1040];
             let fmt_w = crate::strings::to_wide_z("val=%d hex=%X str=%s");
             let ws_arg = crate::strings::to_wide_z("wide");
-            let wn = wsprintfW(
+            let wn = print_w(
                 wbuf.as_mut_ptr() as u64,
                 fmt_w.as_ptr() as u64,
                 42,
@@ -5029,7 +5037,7 @@ pub(super) mod tests {
 
             let long_w = crate::strings::to_wide_z(&"Y".repeat(1200));
             let fmt_ws = crate::strings::to_wide_z("%s");
-            let wn_cap = wsprintfW(
+            let wn_cap = print_w(
                 wbuf.as_mut_ptr() as u64,
                 fmt_ws.as_ptr() as u64,
                 long_w.as_ptr() as u64,
@@ -5056,7 +5064,7 @@ pub(super) mod tests {
             for (k, &ch) in fmt_odd_w.iter().enumerate() {
                 std::ptr::write_unaligned(odd_fmt.add(k), ch);
             }
-            let wn_odd = wsprintfW(
+            let wn_odd = print_w(
                 odd_out as u64,
                 odd_fmt as u64,
                 odd_arg as u64,
@@ -5070,7 +5078,7 @@ pub(super) mod tests {
             assert_eq!(raw[0], 0xA5);
 
             let mut abuf_odd = [0u8; 64];
-            let na_odd = wsprintfA(
+            let na_odd = print_a(
                 abuf_odd.as_mut_ptr() as u64,
                 c"S=%S ls=%ls p=%.2S".as_ptr() as u64,
                 odd_arg as u64,
@@ -5084,30 +5092,30 @@ pub(super) mod tests {
             // %c / %C with 0 argument must emit an embedded NUL, count it in the return length,
             // and continue formatting subsequent characters rather than terminating early.
             let mut nul_a = [0xFFu8; 16];
-            let n_c = wsprintfA(nul_a.as_mut_ptr() as u64, c"a%cb".as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let n_c = print_a(nul_a.as_mut_ptr() as u64, c"a%cb".as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             assert_eq!(n_c, 3);
             assert_eq!(&nul_a[..4], &[b'a', 0, b'b', 0]);
 
             let mut nul_a_upper = [0xFFu8; 16];
-            let n_cu = wsprintfA(nul_a_upper.as_mut_ptr() as u64, c"a%Cb".as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let n_cu = print_a(nul_a_upper.as_mut_ptr() as u64, c"a%Cb".as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             assert_eq!(n_cu, 3);
             assert_eq!(&nul_a_upper[..4], &[b'a', 0, b'b', 0]);
 
             let mut nul_w = [0xFFFFu16; 16];
             let fmt_wc0 = crate::strings::to_wide_z("a%cb");
-            let nw_c = wsprintfW(nul_w.as_mut_ptr() as u64, fmt_wc0.as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let nw_c = print_w(nul_w.as_mut_ptr() as u64, fmt_wc0.as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             assert_eq!(nw_c, 3);
             assert_eq!(&nul_w[..4], &[b'a' as u16, 0, b'b' as u16, 0]);
 
             let mut nul_w_upper = [0xFFFFu16; 16];
             let fmt_wcu0 = crate::strings::to_wide_z("a%Cb");
-            let nw_cu = wsprintfW(nul_w_upper.as_mut_ptr() as u64, fmt_wcu0.as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let nw_cu = print_w(nul_w_upper.as_mut_ptr() as u64, fmt_wcu0.as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             assert_eq!(nw_cu, 3);
             assert_eq!(&nul_w_upper[..4], &[b'a' as u16, 0, b'b' as u16, 0]);
 
             // Precision must not limit %c / %C output.
             let mut prec_a = [0u8; 32];
-            let n_prec_a = wsprintfA(
+            let n_prec_a = print_a(
                 prec_a.as_mut_ptr() as u64,
                 c"%.0c|%.0C|%4.0c|%-4.0C".as_ptr() as u64,
                 b'X' as u64,
@@ -5121,7 +5129,7 @@ pub(super) mod tests {
 
             let mut prec_w = [0u16; 32];
             let fmt_wprec = crate::strings::to_wide_z("%.0c|%.0C|%4.0c|%-4.0C");
-            let n_prec_w = wsprintfW(
+            let n_prec_w = print_w(
                 prec_w.as_mut_ptr() as u64,
                 fmt_wprec.as_ptr() as u64,
                 b'X' as u64,
