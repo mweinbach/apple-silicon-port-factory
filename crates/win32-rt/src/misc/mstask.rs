@@ -19,6 +19,10 @@ use crate::types::*;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export {
+        name: "_ConvertAtJobsToTasks@0",
+        ptr: crate::Ptr(ConvertAtJobsToTasks as *const ()),
+    },
+    crate::Export {
         name: "_DllCanUnloadNow@0",
         ptr: crate::Ptr(DllCanUnloadNow as *const ()),
     },
@@ -1578,6 +1582,32 @@ pub unsafe extern "win64" fn NetrJobGetInfo(
 }
 
 pub unsafe extern "win64" fn ConvertAtJobsToTasks() -> HRESULT {
+    let mut st = mstask_store().lock().unwrap_or_else(|e| e.into_inner());
+    let jobs: Vec<AtJobRecord> = st.at_jobs.values().cloned().collect();
+    for job in jobs {
+        let name = format!("At{}.job", job.job_id);
+        let key = name.to_ascii_lowercase();
+        let total_mins = (job.job_time / 60_000) % (24 * 60);
+        let trigger = TASK_TRIGGER {
+            wStartHour: (total_mins / 60) as u16,
+            wStartMinute: (total_mins % 60) as u16,
+            TriggerType: if job.days_of_month != 0 {
+                3 // TASK_TIME_TRIGGER_MONTHLYDATE
+            } else if job.days_of_week != 0 {
+                2 // TASK_TIME_TRIGGER_WEEKLY
+            } else if job.flags & 0x01 != 0 {
+                1 // TASK_TIME_TRIGGER_DAILY (JOB_RUN_PERIODICALLY)
+            } else {
+                0 // TASK_TIME_TRIGGER_ONCE
+            },
+            ..TASK_TRIGGER::default()
+        };
+        let mut data = TaskData::new(name);
+        data.application_name = job.command;
+        data.comment = format!("Converted from guest AT job {}", job.job_id);
+        data.triggers.push(trigger);
+        st.tasks.entry(key).or_insert_with(|| Arc::new(Mutex::new(data)));
+    }
     S_OK
 }
 
@@ -1740,6 +1770,63 @@ mod tests {
 
             assert_eq!(NetrJobDel(std::ptr::null(), jid, jid), ERROR_SUCCESS);
             assert_eq!(NetrJobDel(std::ptr::null(), jid, jid), APE_AT_ID_NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn convert_at_jobs_to_tasks_migrates_guest_jobs_and_account_exports_stay_stubs() {
+        let ptr = crate::lookup("mstask.dll", "_ConvertAtJobsToTasks@0")
+            .expect("missing _ConvertAtJobsToTasks@0");
+        assert_eq!(ptr, ConvertAtJobsToTasks as *const ());
+        assert!(!crate::is_wine_stub(ptr));
+
+        for blocked in [
+            "_GetNetScheduleAccountInformation@12",
+            "_SAGetAccountInformation@16",
+            "_SAGetNSAccountInformation@12",
+            "_SASetAccountInformation@20",
+            "_SASetNSAccountInformation@12",
+            "_SetNetScheduleAccountInformation@12",
+        ] {
+            let stub = crate::lookup("mstask.dll", blocked).expect(blocked);
+            assert!(crate::is_wine_stub(stub), "{blocked} must remain wine stub");
+        }
+
+        unsafe {
+            let cmd = to_wide_z("C:\\Guest\\sync.exe");
+            let info = AT_INFO {
+                JobTime: (9 * 60 + 30) * 60_000, // 09:30
+                DaysOfMonth: 0,
+                DaysOfWeek: 0x02,
+                Flags: 0x01,
+                _pad: 0,
+                Command: cmd.as_ptr() as *mut u16,
+            };
+            let mut jid = 0u32;
+            assert_eq!(NetrJobAdd(std::ptr::null(), &info, &mut jid), ERROR_SUCCESS);
+            assert_eq!(ConvertAtJobsToTasks(), S_OK);
+
+            let key = format!("at{jid}.job");
+            let task = {
+                let st = mstask_store().lock().unwrap_or_else(|e| e.into_inner());
+                st.tasks.get(&key).cloned().expect("converted task missing")
+            };
+            {
+                let d = task.lock().unwrap_or_else(|e| e.into_inner());
+                assert_eq!(d.application_name, "C:\\Guest\\sync.exe");
+                assert_eq!(d.triggers.len(), 1);
+                assert_eq!(d.triggers[0].wStartHour, 9);
+                assert_eq!(d.triggers[0].wStartMinute, 30);
+                assert_eq!(d.triggers[0].TriggerType, 2);
+            }
+
+            // Cleanup guest state.
+            let _ = NetrJobDel(std::ptr::null(), jid, jid);
+            mstask_store()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tasks
+                .remove(&key);
         }
     }
 }

@@ -572,11 +572,11 @@ fn check_catalogs(
         );
         catalog_errors.extend(check_status_counts(doc, &counts, fix)?);
     }
-    let mut items = vec![ops_item, win_item, shader_item, gp_item, stub_item];
+    let items = vec![ops_item, win_item, shader_item, gp_item, stub_item];
 
     // 6. Exhaustive x86-64 ISA Coverage Ledger (Apple Silicon macOS lowerer)
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    {
+    let items = {
         let isa_rep = crate::isa_coverage::analyze_isa_coverage();
         let isa_expected = crate::isa_coverage::format_isa_coverage_tsv(&isa_rep);
         let isa_item = check_or_fix_single(
@@ -595,8 +595,10 @@ fn check_catalogs(
             &isa_expected,
             fix,
         )?;
+        let mut items = items;
         items.push(isa_item);
-    }
+        items
+    };
 
     Ok(DoctorDbReport {
         catalog_errors,
@@ -688,6 +690,27 @@ pub fn TestOnly() {}
         let errors = catalog_source_errors(tmp.path(), std::iter::empty(), paths.iter().map(String::as_str));
         assert_eq!(errors.len(), 5, "{errors:?}");
         for name in ["Target", "Private", "TestOnly", "Invented", "NotDeclared"] {
+            assert!(errors.iter().any(|error| error.ends_with(name)), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn catalog_follows_nested_globs_through_a_parent_visible_module() {
+        let tmp = make_temp_db_dir("nested_glob");
+        let dir = tmp.path().join("crates/win32-rt/src/example");
+        fs::create_dir_all(dir.join("api")).unwrap();
+        fs::write(dir.join("mod.rs"), "mod api;\npub use api::*;").unwrap();
+        fs::write(dir.join("api.rs"), "pub(super) mod engine;\npub use engine::*;").unwrap();
+        fs::write(
+            dir.join("api/engine.rs"),
+            "pub fn Draw() {}\npub(super) fn Helper() {}\n#[cfg(test)]\npub fn TestOnly() {}",
+        ).unwrap();
+        let paths = ["Draw", "Helper", "TestOnly"].map(|n| format!("win32_rt::example::{n}"));
+        let errors = catalog_source_errors(
+            tmp.path(), std::iter::empty(), paths.iter().map(String::as_str),
+        );
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        for name in ["Helper", "TestOnly"] {
             assert!(errors.iter().any(|error| error.ends_with(name)), "{errors:?}");
         }
     }

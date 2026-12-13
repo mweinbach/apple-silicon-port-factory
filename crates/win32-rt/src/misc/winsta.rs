@@ -161,6 +161,44 @@ const _: () = assert!(std::mem::size_of::<WINSTATIONUSERTOKEN>() == 24);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct TS_COUNTER_HEADER {
+    pub CounterID: ULONG,
+    pub Result: u8,
+    pub _pad: [u8; 3],
+}
+const _: () = assert!(std::mem::size_of::<TS_COUNTER_HEADER>() == 8);
+
+/// Terminal Services counter entry (`winsta.h` / `[MS-TSTS]`, Win64 24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TS_COUNTER {
+    pub CounterHead: TS_COUNTER_HEADER,
+    pub Value: ULONG,
+    pub _pad: [u8; 4],
+    pub StartTime: i64,
+}
+const _: () = {
+    assert!(std::mem::size_of::<TS_COUNTER>() == 24);
+    assert!(std::mem::offset_of!(TS_COUNTER, Value) == 8);
+    assert!(std::mem::offset_of!(TS_COUNTER, StartTime) == 16);
+};
+
+// Documented TermSrv counter IDs ([MS-TSTS] / phnt winsta.h).
+pub const TERMSRV_TOTAL_SESSIONS: ULONG = 1;
+pub const TERMSRV_DISC_SESSIONS: ULONG = 2;
+pub const TERMSRV_RECON_SESSIONS: ULONG = 3;
+pub const TERMSRV_CURRENT_ACTIVE_SESSIONS: ULONG = 4;
+pub const TERMSRV_CURRENT_DISC_SESSIONS: ULONG = 5;
+pub const TERMSRV_PENDING_SESSIONS: ULONG = 6;
+pub const TERMSRV_SUCC_TOTAL_LOGONS: ULONG = 7;
+pub const TERMSRV_SUCC_LOCAL_LOGONS: ULONG = 8;
+pub const TERMSRV_SUCC_REMOTE_LOGONS: ULONG = 9;
+pub const TERMSRV_SUCC_SESSION0_LOGONS: ULONG = 10;
+pub const TERMSRV_CURRENT_TERMINATING_SESSIONS: ULONG = 11;
+pub const TERMSRV_CURRENT_LOGGEDON_SESSIONS: ULONG = 12;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct UNICODE_STRING_WINSTA {
     pub Length: WORD,
     pub MaximumLength: WORD,
@@ -1013,6 +1051,144 @@ pub unsafe extern "win64" fn WinStationGetAllProcesses(
     TRUE
 }
 
+/// Enumerates synthetic guest-local processes (`winsta.h` / System Informer `phnt`).
+/// Returns a `WinStationFreeMemory`-owned `TS_SYS_PROCESS_INFORMATION` list describing
+/// only the current guest process (no host process or remote session enumeration).
+pub unsafe extern "win64" fn WinStationEnumerateProcesses(
+    h_server: HANDLE,
+    pp_processes: *mut LPVOID,
+) -> BOOL {
+    if pp_processes.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::ptr::write_unaligned(pp_processes, std::ptr::null_mut());
+    if let Err(e) = validate_server(h_server) {
+        set_last_error(e);
+        return FALSE;
+    }
+
+    let pid = crate::kernel32::process::GetCurrentProcessId();
+    let sid_id = current_session_id();
+    let proc_name = to_wide(&current_process_basename());
+    let proc_size = std::mem::size_of::<TS_SYS_PROCESS_INFORMATION>();
+    let name_off = (proc_size + 7) & !7;
+    let name_bytes = (proc_name.len() + 1) * 2;
+    let total = name_off + name_bytes;
+
+    let base = crate::heap::alloc(total, true) as *mut u8;
+    if base.is_null() {
+        set_last_error(ERROR_OUTOFMEMORY);
+        return FALSE;
+    }
+
+    let name_ptr = base.add(name_off) as *mut u16;
+    if !proc_name.is_empty() {
+        std::ptr::copy_nonoverlapping(
+            proc_name.as_ptr() as *const u8,
+            name_ptr as *mut u8,
+            proc_name.len() * 2,
+        );
+    }
+    std::ptr::write_unaligned(name_ptr.add(proc_name.len()), 0);
+
+    let boot_ft = winsta_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .boot_filetime as i64;
+    let mut sys_proc: TS_SYS_PROCESS_INFORMATION = std::mem::zeroed();
+    sys_proc.NextEntryOffset = 0;
+    sys_proc.NumberOfThreads = 1;
+    sys_proc.CreateTime = boot_ft;
+    sys_proc.ImageName = UNICODE_STRING_WINSTA {
+        Length: (proc_name.len() * 2) as WORD,
+        MaximumLength: ((proc_name.len() + 1) * 2) as WORD,
+        Buffer: name_ptr,
+    };
+    sys_proc.BasePriority = 8;
+    sys_proc.UniqueProcessId = pid;
+    sys_proc.SessionId = sid_id;
+    std::ptr::write_unaligned(base as *mut TS_SYS_PROCESS_INFORMATION, sys_proc);
+
+    std::ptr::write_unaligned(pp_processes, base as LPVOID);
+    TRUE
+}
+
+/// Populates synthetic guest-local Terminal Services counters (`[MS-TSTS]` / `phnt` `winsta.h`).
+/// Reflects the guest-local session model (`Services` session 0 + active `Console` session);
+/// never queries host sessions or remote servers.
+pub unsafe extern "win64" fn WinStationGetTermSrvCountersValue(
+    h_server: HANDLE,
+    count: ULONG,
+    p_counters: *mut TS_COUNTER,
+) -> BOOL {
+    if count > 0 && p_counters.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if let Err(e) = validate_server(h_server) {
+        set_last_error(e);
+        return FALSE;
+    }
+    if count == 0 {
+        return TRUE;
+    }
+    let byte_len = match (count as usize).checked_mul(std::mem::size_of::<TS_COUNTER>()) {
+        Some(n) => n,
+        None => {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    };
+    if !crate::user32::guest::valid(p_counters as usize, byte_len, true) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    let console_id = current_session_id();
+    let has_services = console_id != 0;
+    let boot_ft = winsta_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .boot_filetime as i64;
+
+    for i in 0..count as usize {
+        let slot = p_counters.add(i);
+        let mut entry = std::ptr::read_unaligned(slot);
+        let mapped = match entry.CounterHead.CounterID {
+            TERMSRV_TOTAL_SESSIONS => Some(if has_services { 2 } else { 1 }),
+            TERMSRV_DISC_SESSIONS => Some(if has_services { 1 } else { 0 }),
+            TERMSRV_RECON_SESSIONS => Some(0),
+            TERMSRV_CURRENT_ACTIVE_SESSIONS => Some(1),
+            TERMSRV_CURRENT_DISC_SESSIONS => Some(if has_services { 1 } else { 0 }),
+            TERMSRV_PENDING_SESSIONS => Some(0),
+            TERMSRV_SUCC_TOTAL_LOGONS => Some(if has_services { 2 } else { 1 }),
+            TERMSRV_SUCC_LOCAL_LOGONS => Some(1),
+            TERMSRV_SUCC_REMOTE_LOGONS => Some(0),
+            TERMSRV_SUCC_SESSION0_LOGONS => Some(1),
+            TERMSRV_CURRENT_TERMINATING_SESSIONS => Some(0),
+            TERMSRV_CURRENT_LOGGEDON_SESSIONS => Some(1),
+            _ => None,
+        };
+        entry.CounterHead._pad = [0; 3];
+        entry._pad = [0; 4];
+        match mapped {
+            Some(val) => {
+                entry.CounterHead.Result = 1;
+                entry.Value = val;
+                entry.StartTime = boot_ft;
+            }
+            None => {
+                entry.CounterHead.Result = 0;
+                entry.Value = 0;
+                entry.StartTime = 0;
+            }
+        }
+        std::ptr::write_unaligned(slot, entry);
+    }
+    TRUE
+}
+
 pub unsafe extern "win64" fn WinStationRegisterConsoleNotification(
     h_server: HANDLE,
     hwnd: HWND,
@@ -1527,6 +1703,96 @@ mod tests {
             assert_eq!(&raw_a[37..40], &[0u8; 3]);
             assert_eq!(&raw_a[44..48], &[0u8; 4]);
             assert_eq!(&raw_a[1135..1136], &[0u8; 1]);
+        }
+    }
+
+    #[test]
+    fn enumerate_processes_and_termsrv_counters_work_and_blocked_stay_stubs() {
+        for (name, expected) in [
+            (
+                "WinStationEnumerateProcesses",
+                WinStationEnumerateProcesses as *const (),
+            ),
+            (
+                "WinStationGetTermSrvCountersValue",
+                WinStationGetTermSrvCountersValue as *const (),
+            ),
+        ] {
+            let ptr = crate::lookup("winsta.dll", name).expect(name);
+            assert_eq!(ptr, expected, "{name}");
+            assert!(!crate::is_wine_stub(ptr), "{name} must not be wine stub");
+        }
+
+        for blocked in [
+            "RemoteAssistancePrepareSystemRestore",
+            "ServerLicensingOpenW",
+            "WinStationShadow",
+            "WinStationQueryLogonCredentialsW",
+            "WinStationRenameW",
+            "_WinStationNotifyLogon",
+        ] {
+            let stub = crate::lookup("winsta.dll", blocked).expect(blocked);
+            assert!(crate::is_wine_stub(stub), "{blocked} must remain wine stub");
+        }
+
+        unsafe {
+            // Invalid args and invalid server handle
+            assert_eq!(WinStationEnumerateProcesses(SERVERNAME_CURRENT, std::ptr::null_mut()), FALSE);
+            let mut proc_buf: LPVOID = 0x1234usize as LPVOID;
+            assert_eq!(
+                WinStationEnumerateProcesses(0xdead_beefusize as HANDLE, &mut proc_buf),
+                FALSE
+            );
+            assert!(proc_buf.is_null());
+
+            // Unaligned output pointer for WinStationEnumerateProcesses
+            let mut raw_ptr = [0x55u8; 16];
+            let unaligned_out = raw_ptr.as_mut_ptr().add(1).cast::<LPVOID>();
+            assert_eq!(WinStationEnumerateProcesses(SERVERNAME_CURRENT, unaligned_out), TRUE);
+            let p = unaligned_out.read_unaligned();
+            assert!(!p.is_null());
+            let info = std::ptr::read_unaligned(p as *const TS_SYS_PROCESS_INFORMATION);
+            assert_eq!(info.NextEntryOffset, 0);
+            assert_eq!(info.UniqueProcessId, crate::kernel32::process::GetCurrentProcessId());
+            assert_eq!(info.SessionId, current_session_id());
+            assert!(!info.ImageName.Buffer.is_null());
+            assert!(info.ImageName.Length > 0);
+            assert_eq!(WinStationFreeMemory(p), TRUE);
+
+            // WinStationGetTermSrvCountersValue with unaligned buffer
+            assert_eq!(
+                WinStationGetTermSrvCountersValue(SERVERNAME_CURRENT, 1, std::ptr::null_mut()),
+                FALSE
+            );
+            assert_eq!(
+                WinStationGetTermSrvCountersValue(SERVERNAME_CURRENT, 0, std::ptr::null_mut()),
+                TRUE
+            );
+            let mut raw_cnt = [0x77u8; 3 * std::mem::size_of::<TS_COUNTER>() + 4];
+            let cptr = raw_cnt.as_mut_ptr().add(1).cast::<TS_COUNTER>();
+            for (idx, id) in [
+                TERMSRV_TOTAL_SESSIONS,
+                TERMSRV_CURRENT_ACTIVE_SESSIONS,
+                999, // unknown counter ID -> Result = 0
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut c = std::mem::zeroed::<TS_COUNTER>();
+                c.CounterHead.CounterID = id;
+                std::ptr::write_unaligned(cptr.add(idx), c);
+            }
+            assert_eq!(WinStationGetTermSrvCountersValue(SERVERNAME_CURRENT, 3, cptr), TRUE);
+            let c0 = std::ptr::read_unaligned(cptr.add(0));
+            let c1 = std::ptr::read_unaligned(cptr.add(1));
+            let c2 = std::ptr::read_unaligned(cptr.add(2));
+            assert_eq!(c0.CounterHead.Result, 1);
+            assert!(c0.Value >= 1);
+            assert!(c0.StartTime > 0);
+            assert_eq!(c1.CounterHead.Result, 1);
+            assert_eq!(c1.Value, 1);
+            assert_eq!(c2.CounterHead.Result, 0);
+            assert_eq!(c2.Value, 0);
         }
     }
 }

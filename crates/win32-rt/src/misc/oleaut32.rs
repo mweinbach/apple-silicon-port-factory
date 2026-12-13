@@ -47,12 +47,12 @@ pub use active::{GetActiveObject, RegisterActiveObject, RevokeActiveObject};
 mod typelib;
 pub(in crate::misc) use typelib::with_rpc_type_info;
 pub use typelib::{
-    CreateDispTypeInfo, CreateTypeLib, CreateTypeLib2, GetRecordInfoFromGuids,
-    GetRecordInfoFromTypeInfo, LHashValOfNameSys, LHashValOfNameSysA, LoadRegTypeLib, LoadTypeLib,
-    LoadTypeLibEx, QueryPathOfRegTypeLib, RegisterTypeLib, RegisterTypeLibForUser,
-    UnRegisterTypeLib, UnRegisterTypeLibForUser,
+    CreateDispTypeInfo, CreateTypeLib, CreateTypeLib2, CreateTypeLib2 as OACreateTypeLib2,
+    GetRecordInfoFromGuids, GetRecordInfoFromTypeInfo, LHashValOfNameSys, LHashValOfNameSysA,
+    LoadRegTypeLib, LoadTypeLib, LoadTypeLibEx, QueryPathOfRegTypeLib, RegisterTypeLib,
+    RegisterTypeLibForUser, UnRegisterTypeLib, UnRegisterTypeLibForUser,
 };
-// @exports CreateDispTypeInfo CreateTypeLib CreateTypeLib2 GetRecordInfoFromGuids
+// @exports CreateDispTypeInfo CreateTypeLib CreateTypeLib2 OACreateTypeLib2 GetRecordInfoFromGuids
 // @exports GetRecordInfoFromTypeInfo LHashValOfNameSys LHashValOfNameSysA LoadRegTypeLib LoadTypeLib
 // @exports LoadTypeLibEx QueryPathOfRegTypeLib RegisterTypeLib RegisterTypeLibForUser UnRegisterTypeLib
 // @exports UnRegisterTypeLibForUser
@@ -274,6 +274,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (141, "VarAdd"),
     (142, "VarAnd"),
     (143, "VarDiv"),
+    (144, "OACreateTypeLib2"),
     (146, "DispCallFunc"),
     (147, "VariantChangeTypeEx"),
     (148, "SafeArrayPtrOfIndex"),
@@ -7428,6 +7429,7 @@ mod tests {
                 (40, "SafeArrayRedim"),
                 (41, "SafeArrayAllocDescriptorEx"),
                 (77, "SafeArrayGetVartype"),
+                (144, "OACreateTypeLib2"),
                 (412, "SafeArrayCopyData"),
                 (413, "VectorFromBstr"),
                 (414, "BstrFromVector"),

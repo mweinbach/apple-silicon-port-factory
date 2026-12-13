@@ -10,7 +10,9 @@
 
 mod cluster;
 mod compressed;
+mod engine;
 pub use cluster::{D3DXSHPRTCompSplitMeshSC, D3DXSHPRTCompSuperCluster};
+pub use engine::D3DXCreatePRTEngine;
 mod files;
 mod pca;
 use super::mesh_object::Interface as GutterHelper;

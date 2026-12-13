@@ -269,6 +269,101 @@ pub unsafe extern "win64" fn CoInstall(
     }
 }
 
+// Windows SDK urlmon.h: GetComponentIDFromCLSSPEC(uCLSSPEC*, LPSTR*)
+pub unsafe extern "win64" fn GetComponentIDFromCLSSPEC(
+    spec: *const c_void,
+    out: *mut LPSTR,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    write_unaligned(out, null_mut());
+    if !valid_spec(spec) {
+        return E_INVALIDARG;
+    }
+    let id = match active::spec_class(spec) {
+        Ok(Some(id)) if id != CLSID_NULL => id,
+        Ok(Some(_)) => return E_INVALIDARG,
+        Ok(None) => return S_FALSE,
+        Err(hr) => return hr,
+    };
+    let name = match active::component_id(id) {
+        Ok(Some(text)) => text,
+        Ok(None) => return S_FALSE,
+        Err(hr) => return hr,
+    };
+    let units = strings::to_wide(&name);
+    let Ok((bytes, _)) = crate::kernel32::string::wide_to_mb(0, 0, &units, None) else {
+        return E_FAIL;
+    };
+    let mem = CoTaskMemAlloc(bytes.len() + 1).cast::<u8>();
+    if mem.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem, bytes.len());
+    write_unaligned(mem.add(bytes.len()), 0u8);
+    write_unaligned(out, mem);
+    S_OK
+}
+
+// Wine 12.0-rc2 include/objidl.idl (IUrlMon::AsyncGetClassBits) and urlmon.spec.
+pub unsafe extern "win64" fn AsyncGetClassBits(
+    rclsid: *const Guid,
+    psz_type: LPCWSTR,
+    psz_ext: LPCWSTR,
+    version_ms: u32,
+    version_ls: u32,
+    code_base: LPCWSTR,
+    pbc: *mut c_void,
+    clsctx: u32,
+    riid: *const Guid,
+    _flags: u32,
+) -> HRESULT {
+    let Some(iid) = read_guid(riid) else {
+        return E_INVALIDARG;
+    };
+    let mut class = read_guid(rclsid).unwrap_or(CLSID_NULL);
+    if class == CLSID_NULL {
+        if psz_type.is_null() && psz_ext.is_null() {
+            return E_INVALIDARG;
+        }
+        let mut resolved = CLSID_NULL;
+        let hr = GetClassFileOrMime(pbc, psz_ext, std::ptr::null(), 0, psz_type, 0, &mut resolved);
+        if hr == S_OK {
+            class = resolved;
+        } else if hr == E_INVALIDARG {
+            return E_INVALIDARG;
+        }
+    }
+    if class != CLSID_NULL && clsctx != 0 {
+        if let Some(factory) =
+            crate::misc::ole32::find_registered_class_object(&class.to_bytes(), clsctx)
+        {
+            let version_ok = if (version_ms, version_ls) == (0, 0) {
+                true
+            } else {
+                match active::component(class) {
+                    Ok(active::Component::Installed(Some(found))) => {
+                        found >= (version_ms, version_ls)
+                    }
+                    Err(error) => return error,
+                    _ => false,
+                }
+            };
+            if version_ok {
+                return match factory.query_interface(&iid) {
+                    Ok(_) => S_OK,
+                    Err(error) => error,
+                };
+            }
+        }
+    }
+    if code_base.is_null() {
+        return CS_E_PACKAGE_NOTFOUND;
+    }
+    install_location(code_base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +470,131 @@ mod tests {
                 CoInstall(null_mut(), 0, word.cast(), null(), null_mut()),
                 E_INVALIDARG
             );
+        }
+    }
+
+    #[test]
+    fn component_id_and_async_get_class_bits_use_local_registry_and_policy() {
+        let id = guid("2c541f4e-9269-4bc5-88c1-3f93684b9d12");
+        let reg = format!(r"Software\Microsoft\Active Setup\Installed Components\{id:?}");
+        let key = strings::to_wide_z(&reg);
+        let comp_field = strings::to_wide_z("ComponentID");
+        let comp_val = strings::to_wide_z("PortTestComponent");
+        unsafe {
+            let mut odd_spec = [0x33u8; 42];
+            let spec = odd_spec.as_mut_ptr().add(1);
+            spec.cast::<u32>().write_unaligned(0); // TYSPEC_CLSID
+            spec.add(8).cast::<Guid>().write_unaligned(id);
+
+            let mut odd_out = [0x77u8; 16];
+            let out_ptr = odd_out.as_mut_ptr().add(1).cast::<LPSTR>();
+            assert_eq!(GetComponentIDFromCLSSPEC(spec.cast(), null_mut()), E_POINTER);
+            assert_eq!(GetComponentIDFromCLSSPEC(null(), out_ptr), E_INVALIDARG);
+            assert!(read_unaligned(out_ptr).is_null());
+            assert_eq!(GetComponentIDFromCLSSPEC(spec.cast(), out_ptr), S_FALSE);
+
+            assert_eq!(
+                crate::advapi32::RegSetKeyValueW(
+                    zones::HKLM,
+                    key.as_ptr(),
+                    comp_field.as_ptr(),
+                    1,
+                    comp_val.as_ptr().cast(),
+                    (comp_val.len() * 2) as u32
+                ),
+                0
+            );
+            assert_eq!(GetComponentIDFromCLSSPEC(spec.cast(), out_ptr), S_OK);
+            let allocated = read_unaligned(out_ptr);
+            assert!(!allocated.is_null());
+            assert_eq!(strings::from_ansi(allocated), "PortTestComponent");
+            crate::misc::ole32::CoTaskMemFree(allocated.cast());
+            assert_eq!((odd_out[0], odd_out[9]), (0x77, 0x77));
+
+            // AsyncGetClassBits validates args, rejects downloads offline, and checks URLs.
+            let url = strings::to_wide_z("https://site.invalid/control.cab");
+            let bad_url = strings::to_wide_z("not-a-url");
+            assert_eq!(
+                AsyncGetClassBits(
+                    &id,
+                    null(),
+                    null(),
+                    0,
+                    0,
+                    url.as_ptr(),
+                    null_mut(),
+                    1,
+                    null(),
+                    0
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                AsyncGetClassBits(
+                    null(),
+                    null(),
+                    null(),
+                    0,
+                    0,
+                    url.as_ptr(),
+                    null_mut(),
+                    1,
+                    &IID_IClassFactory,
+                    0
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                AsyncGetClassBits(
+                    &id,
+                    null(),
+                    null(),
+                    0,
+                    0,
+                    null(),
+                    null_mut(),
+                    1,
+                    &IID_IClassFactory,
+                    0
+                ),
+                CS_E_PACKAGE_NOTFOUND
+            );
+            assert_eq!(
+                AsyncGetClassBits(
+                    &id,
+                    null(),
+                    null(),
+                    0,
+                    0,
+                    bad_url.as_ptr(),
+                    null_mut(),
+                    1,
+                    &IID_IClassFactory,
+                    0
+                ),
+                INET_E_INVALID_URL
+            );
+            assert_eq!(
+                AsyncGetClassBits(
+                    &id,
+                    null(),
+                    null(),
+                    0,
+                    0,
+                    url.as_ptr(),
+                    null_mut(),
+                    1,
+                    &IID_IClassFactory,
+                    0
+                ),
+                media::INET_E_CODE_INSTALL_SUPPRESSED
+            );
+
+            assert_eq!(
+                crate::advapi32::RegDeleteKeyValueW(zones::HKLM, key.as_ptr(), comp_field.as_ptr()),
+                0
+            );
+            assert_eq!(crate::advapi32::RegDeleteKeyW(zones::HKLM, key.as_ptr()), 0);
         }
     }
 }

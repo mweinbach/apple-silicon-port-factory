@@ -198,6 +198,9 @@ pub(crate) fn keyboard(vk: u16, scan: u16, flags: u32, time: u32, extra: usize) 
         return true;
     }
     set_async_key(&key, down);
+    if !unicode {
+        on_key_tooltip_dismiss(key.vk, down);
+    }
     crate::misc::gameinput::on_keyboard_changed();
     if !unicode {
         raw_keyboard_extra(&key, down, code, extra as u32);
@@ -234,10 +237,14 @@ fn mouse_target(pt: POINT, wheel: bool) -> usize {
     if captured != 0 {
         return captured;
     }
-    if wheel && focus_window() != 0 {
+    if wheel && wheel_routing_mode() == 0 && focus_window() != 0 {
         return focus_window();
     }
-    unsafe { window::WindowFromPoint(pt) as usize }
+    let under = unsafe { window::WindowFromPoint(pt) as usize };
+    if wheel && under == 0 {
+        return focus_window();
+    }
+    under
 }
 
 fn normalize(v: i32, origin: i32, extent: i32) -> i32 {

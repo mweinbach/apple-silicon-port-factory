@@ -7,9 +7,14 @@
 
 mod enumeration;
 pub use enumeration::{
-    PdhEnumMachinesA, PdhEnumMachinesW, PdhEnumObjectItemsA, PdhEnumObjectItemsW, PdhEnumObjectsA,
-    PdhEnumObjectsW, PdhExpandCounterPathA, PdhExpandCounterPathW, PdhExpandWildCardPathA,
-    PdhExpandWildCardPathW,
+    PdhEnumMachinesA, PdhEnumMachinesHA, PdhEnumMachinesHW, PdhEnumMachinesW,
+    PdhEnumObjectItemsA, PdhEnumObjectItemsHA, PdhEnumObjectItemsHW, PdhEnumObjectItemsW,
+    PdhEnumObjectsA, PdhEnumObjectsHA, PdhEnumObjectsHW, PdhEnumObjectsW, PdhExpandCounterPathA,
+    PdhExpandCounterPathW, PdhExpandWildCardPathA, PdhExpandWildCardPathHA,
+    PdhExpandWildCardPathHW, PdhExpandWildCardPathW, PdhGetDefaultPerfCounterA,
+    PdhGetDefaultPerfCounterHA, PdhGetDefaultPerfCounterHW, PdhGetDefaultPerfCounterW,
+    PdhGetDefaultPerfObjectA, PdhGetDefaultPerfObjectHA, PdhGetDefaultPerfObjectHW,
+    PdhGetDefaultPerfObjectW,
 };
 
 use super::*;
@@ -57,6 +62,9 @@ unsafe fn write_string<T: Unit>(text: &str, output: *mut T, size: *mut u32) -> i
     let data = T::terminated(text);
     let capacity = size.read_unaligned();
     if !output.is_null() && capacity as usize >= data.len() {
+        if !sources::out(output as usize, std::mem::size_of_val(data.as_slice())) {
+            return PDH_INVALID_ARGUMENT;
+        }
         copy_units(&data, output.cast());
         size.write_unaligned(data.len() as u32);
         ERROR_SUCCESS
@@ -161,6 +169,30 @@ impl<'a> Path<'a> {
     }
 }
 
+pub(super) fn same_counter_path(existing: &str, incoming: &str) -> bool {
+    let (Some(a), Some(b)) = (Path::parse(existing), Path::parse(incoming)) else {
+        return existing.eq_ignore_ascii_case(incoming);
+    };
+    let machine_ok = match (a.machine, b.machine) {
+        (Some(am), Some(bm)) => {
+            am.eq_ignore_ascii_case(bm) || (is_local_machine(am) && is_local_machine(bm))
+        }
+        (Some(m), None) | (None, Some(m)) => is_local_machine(m),
+        (None, None) => true,
+    };
+    let opt_ci = |x: Option<&str>, y: Option<&str>| match (x, y) {
+        (Some(xs), Some(ys)) => xs.eq_ignore_ascii_case(ys),
+        (None, None) => true,
+        _ => false,
+    };
+    machine_ok
+        && a.object.eq_ignore_ascii_case(b.object)
+        && a.counter.eq_ignore_ascii_case(b.counter)
+        && opt_ci(a.instance.name, b.instance.name)
+        && opt_ci(a.instance.parent, b.instance.parent)
+        && a.instance.index == b.instance.index
+}
+
 // Both Win64 structures have pointer slots followed by inline strings.
 // Compute every byte before touching guest memory, including the size probe.
 unsafe fn write_packed<T: Unit>(
@@ -233,6 +265,54 @@ pub unsafe extern "win64" fn PdhParseCounterPathW(
     flags: u32,
 ) -> i32 {
     split_path(input, output, bytes, flags)
+}
+
+/// Visual Basic counter-path splitter (`pdhvbgetcounterpathelements.md`).
+/// Validates all non-null caller buffers and checks uniform `buffer_size` before
+/// writing any output element.
+pub unsafe extern "win64" fn PdhVbGetCounterPathElements(
+    path_string: LPCSTR,
+    machine_name: LPSTR,
+    object_name: LPSTR,
+    instance_name: LPSTR,
+    parent_instance: LPSTR,
+    counter_name: LPSTR,
+    buffer_size: u32,
+) -> i32 {
+    if path_string.is_null() || buffer_size == 0 {
+        return PDH_INVALID_ARGUMENT;
+    }
+    let Ok(text) = sources::text(path_string, false) else {
+        return PDH_INVALID_ARGUMENT;
+    };
+    let Some(path) = Path::parse(&text) else {
+        return PDH_INVALID_PATH;
+    };
+    let cap = buffer_size as usize;
+    let slots: [(*mut u8, &str); 5] = [
+        (machine_name, path.machine.unwrap_or("")),
+        (object_name, path.object),
+        (instance_name, path.instance.name.unwrap_or("")),
+        (parent_instance, path.instance.parent.unwrap_or("")),
+        (counter_name, path.counter),
+    ];
+    for &(buf, val) in &slots {
+        if !buf.is_null() {
+            if !sources::out(buf as usize, cap) {
+                return PDH_INVALID_ARGUMENT;
+            }
+            if val.len() + 1 > cap {
+                return PDH_MORE_DATA;
+            }
+        }
+    }
+    for &(buf, val) in &slots {
+        if !buf.is_null() {
+            let bytes = u8::terminated(val);
+            copy_units(&bytes, buf);
+        }
+    }
+    ERROR_SUCCESS
 }
 
 unsafe fn split_instance<T: Unit>(
@@ -700,6 +780,73 @@ mod tests {
                 PDH_STRING_NOT_FOUND
             );
             assert_eq!(index, 674);
+        }
+    }
+
+    #[test]
+    fn vb_counter_path_elements_validates_all_buffers_before_writing() {
+        unsafe {
+            let path = c"\\\\box\\Process(parent/app#2)\\Working Set".as_ptr().cast();
+            let mut m = [0xccu8; 16];
+            let mut o = [0xccu8; 16];
+            let mut i = [0xccu8; 16];
+            let mut p = [0xccu8; 16];
+            let mut c = [0xccu8; 16];
+            // Too small for "Working Set" (12 bytes): no output buffer may be modified.
+            assert_eq!(
+                PdhVbGetCounterPathElements(
+                    path,
+                    m.as_mut_ptr(),
+                    o.as_mut_ptr(),
+                    i.as_mut_ptr(),
+                    p.as_mut_ptr(),
+                    c.as_mut_ptr(),
+                    10
+                ),
+                PDH_MORE_DATA
+            );
+            assert!(m.iter().all(|&b| b == 0xcc));
+            assert_eq!(
+                PdhVbGetCounterPathElements(
+                    path,
+                    m.as_mut_ptr(),
+                    o.as_mut_ptr(),
+                    i.as_mut_ptr(),
+                    p.as_mut_ptr(),
+                    c.as_mut_ptr(),
+                    16
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(from_ansi(m.as_ptr()), "box");
+            assert_eq!(from_ansi(o.as_ptr()), "Process");
+            assert_eq!(from_ansi(i.as_ptr()), "app");
+            assert_eq!(from_ansi(p.as_ptr()), "parent");
+            assert_eq!(from_ansi(c.as_ptr()), "Working Set");
+            assert_eq!(
+                PdhVbGetCounterPathElements(
+                    c"bad".as_ptr().cast(),
+                    m.as_mut_ptr(),
+                    o.as_mut_ptr(),
+                    i.as_mut_ptr(),
+                    p.as_mut_ptr(),
+                    c.as_mut_ptr(),
+                    16
+                ),
+                PDH_INVALID_PATH
+            );
+            assert_eq!(
+                PdhVbGetCounterPathElements(
+                    path,
+                    m.as_mut_ptr(),
+                    o.as_mut_ptr(),
+                    i.as_mut_ptr(),
+                    p.as_mut_ptr(),
+                    c.as_mut_ptr(),
+                    0
+                ),
+                PDH_INVALID_ARGUMENT
+            );
         }
     }
 }

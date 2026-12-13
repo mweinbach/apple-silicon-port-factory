@@ -129,6 +129,13 @@ fn provider_registry_win64_signatures_size_and_null_contract() {
             42,
         ),
         (
+            "SpcMinimalCriteriaInfo",
+            WVTAsn1SpcMinimalCriteriaInfoEncode,
+            WVTAsn1SpcMinimalCriteriaInfoDecode,
+            &[1, 1, 0],
+            4,
+        ),
+        (
             "SpcPeImageData",
             WVTAsn1SpcPeImageDataEncode,
             WVTAsn1SpcPeImageDataDecode,
@@ -232,6 +239,32 @@ fn financial_criteria_canonical_booleans_and_structural_errors() {
         (&[0x30, 6, 2, 1, 0, 1, 1, 0], CRYPT_E_ASN1_BADTAG),
         (&[0x30, 5, 1, 0, 1, 1, 0], CRYPT_E_ASN1_CORRUPT),
         (&[0x30, 7, 1, 1, 0, 1, 1, 0, 1], CRYPT_E_ASN1_CORRUPT),
+    ] {
+        malformed(dec, der, error);
+    }
+}
+
+#[test]
+fn minimal_criteria_canonical_boolean_and_structural_errors() {
+    let enc = WVTAsn1SpcMinimalCriteriaInfoEncode;
+    let dec = WVTAsn1SpcMinimalCriteriaInfoDecode;
+    assert_eq!(encoded(enc, &[0, 0, 0, 0]), [1, 1, 0]);
+    assert_eq!(encoded(enc, &[1, 0, 0, 0]), [1, 1, 0xff]);
+    assert_eq!(encoded(enc, &[0x2a, 0, 0, 0]), [1, 1, 0xff]);
+    assert_eq!(encoded(enc, &[0xff; 4]), [1, 1, 0xff]);
+    assert_eq!(word(&decoded(dec, &[1, 1, 0], 0), 1), 0);
+    assert_eq!(word(&decoded(dec, &[1, 1, 1], 0), 1), 1);
+    assert_eq!(word(&decoded(dec, &[1, 1, 0xff], 0), 1), 1);
+    for (der, error) in [
+        (&[][..], CRYPT_E_ASN1_CORRUPT),
+        (&[2, 1, 0], CRYPT_E_ASN1_BADTAG),
+        (&[0x30, 3, 1, 1, 0], CRYPT_E_ASN1_BADTAG),
+        (&[1, 0], CRYPT_E_ASN1_CORRUPT),
+        (&[1, 1], CRYPT_E_ASN1_EOD),
+        (&[1, 2, 0, 0], CRYPT_E_ASN1_CORRUPT),
+        (&[1, 1, 0, 0], CRYPT_E_ASN1_CORRUPT),
+        (&[1, 0x80], CRYPT_E_ASN1_CORRUPT),
+        (&[1, 0x85], CRYPT_E_ASN1_LARGE),
     ] {
         malformed(dec, der, error);
     }

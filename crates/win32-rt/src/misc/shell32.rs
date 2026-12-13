@@ -355,6 +355,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (174, "SHCreateShellFolderViewEx"),
     (175, "SHGetSpecialFolderPath"),
     (176, "SHSetInstanceExplorer"),
+    (177, "DAD_SetDragImageFromListView"),
     (178, "SHObjectProperties"),
     (179, "SHGetNewLinkInfoA"),
     (180, "SHGetNewLinkInfoW"),
@@ -373,6 +374,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (195, "SHFree"),
     (196, "SHAlloc"),
     (198, "#198"),
+    (200, "SHLocalAlloc"),
+    (201, "SHLocalFree"),
+    (202, "SHLocalReAlloc"),
     (203, "AddCommasW"),
     (204, "ShortSizeFormatW"),
     (205, "Printer_LoadIconsW"),
@@ -1111,8 +1115,10 @@ mod filemenu;
 
 
 mod wine_legacy;
-pub use wine_legacy::{SHFlushSFCache, SHLoadInProc, SHRegDeleteKeyW};
-// @exports SHFlushSFCache SHLoadInProc SHRegDeleteKeyW
+pub use wine_legacy::{
+    SHFlushSFCache, SHLoadInProc, SHLocalAlloc, SHLocalFree, SHLocalReAlloc, SHRegDeleteKeyW,
+};
+// @exports SHFlushSFCache SHLoadInProc SHLocalAlloc SHLocalFree SHLocalReAlloc SHRegDeleteKeyW
 
 
 mod wine_open;
@@ -1174,7 +1180,8 @@ pub(crate) use wine_icons::{builtin_icon_index, extract_builtin_icons};
 pub use wine_icons::{
     DuplicateIcon, ExtractAssociatedIconA, ExtractAssociatedIconExA, ExtractAssociatedIconExW,
     ExtractAssociatedIconW, ExtractIconA, ExtractIconExA, ExtractIconExW, ExtractIconW,
-    DAD_AutoScroll, DAD_DragEnterEx, DAD_DragLeave, DAD_DragMove, DAD_SetDragImage, DAD_ShowDragImage,
+    DAD_AutoScroll, DAD_DragEnterEx, DAD_DragLeave, DAD_DragMove, DAD_SetDragImage,
+    DAD_SetDragImageFromListView, DAD_ShowDragImage,
     PickIconDlg, Printer_LoadIconsW, SHCreateFileExtractIconW, SHDefExtractIconA, SHDefExtractIconW,
     SHGetIconOverlayIndexA, SHGetIconOverlayIndexW, SHGetImageList, SHGetStockIconInfo,
     SHHandleUpdateImage, SHLoadNonloadedIconOverlayIdentifiers, SHMapPIDLToSystemImageListIndex,
@@ -1182,7 +1189,7 @@ pub use wine_icons::{
     Shell_GetCachedImageIndexA, Shell_GetCachedImageIndexW, Shell_GetImageLists,
 };
 // @exports PickIconDlg
-// @exports DAD_AutoScroll DAD_DragEnterEx DAD_DragLeave DAD_DragMove DAD_SetDragImage DAD_ShowDragImage
+// @exports DAD_AutoScroll DAD_DragEnterEx DAD_DragLeave DAD_DragMove DAD_SetDragImage DAD_SetDragImageFromListView DAD_ShowDragImage
 // @exports SHCreateFileExtractIconW SHGetIconOverlayIndexA SHGetIconOverlayIndexW SHHandleUpdateImage
 // @exports SHLoadNonloadedIconOverlayIdentifiers SHMapPIDLToSystemImageListIndex SHUpdateImageA SHUpdateImageW
 // @exports DuplicateIcon ExtractAssociatedIconA ExtractAssociatedIconExA ExtractAssociatedIconExW
@@ -1207,13 +1214,14 @@ pub use wine_paths::{
     CheckEscapesA, CheckEscapesW, DriveType, IsNetDrive, PathGetShortPath, PathQualify, PathResolve,
     RealDriveType, SHValidateUNC,
     SHGetNewLinkInfoA, SHGetNewLinkInfoW, SHPathPrepareForWriteA, SHPathPrepareForWriteW,
-    SheChangeDirA, SheChangeDirW, SheGetDirA, SheGetDirW, Win32DeleteFile,
+    SheChangeDirA, SheChangeDirExA, SheChangeDirExW, SheChangeDirW, SheGetDirA, SheGetDirW,
+    Win32DeleteFile,
 };
 // @exports FindExecutableA FindExecutableW SHEvaluateSystemCommandTemplate
 // @exports CheckEscapesA CheckEscapesW DriveType IsNetDrive PathGetShortPath PathQualify PathResolve
 // @exports RealDriveType SHValidateUNC
 // @exports SHGetNewLinkInfoA SHGetNewLinkInfoW SHPathPrepareForWriteA SHPathPrepareForWriteW
-// @exports SheChangeDirA SheChangeDirW SheGetDirA SheGetDirW Win32DeleteFile
+// @exports SheChangeDirA SheChangeDirExA SheChangeDirExW SheChangeDirW SheGetDirA SheGetDirW Win32DeleteFile
 
 mod dataobject;
 mod dropfiles;

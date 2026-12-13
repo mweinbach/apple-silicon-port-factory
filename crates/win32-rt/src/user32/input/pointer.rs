@@ -7,7 +7,7 @@
 //! 2001 Eric Pouech, 2008 Maarten Lankhorst, 2019 Micah N Gorrell for
 //! CodeWeavers. LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
 
-use crate::types::{err, BOOL, FALSE, HANDLE, INVALID_HANDLE_VALUE, TRUE};
+use crate::types::{err, BOOL, FALSE, HANDLE, HWND, INVALID_HANDLE_VALUE, TRUE};
 use crate::user32::{guest, make_long, message, misc, window, wm, MSG, POINT, RECT};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
@@ -282,6 +282,23 @@ pub unsafe extern "win64" fn IsMouseInPointerEnabled() -> BOOL {
     enabled() as BOOL
 }
 
+// user32.spec #2656 (NONAME), NtUserEnableMouseInPointerForWindow.
+// Per-window opt-in so mouse packets routed to `hwnd` promote to WM_POINTER*
+// without enabling process-wide mouse-in-pointer.
+pub(crate) unsafe extern "win64" fn enable_mouse_in_pointer_for_window(
+    hwnd: HWND,
+    enable: BOOL,
+) -> BOOL {
+    let Some(w) = window::get(hwnd as usize) else {
+        return fail(err::ERROR_INVALID_WINDOW_HANDLE);
+    };
+    if w.tid != crate::teb::thread_id() {
+        return fail(err::ERROR_ACCESS_DENIED);
+    }
+    w.data().mouse_in_pointer = enable != FALSE;
+    TRUE
+}
+
 pub(super) fn next_frame() -> u32 {
     loop {
         let frame = NEXT_FRAME.fetch_add(1, Ordering::Relaxed);
@@ -381,7 +398,10 @@ fn mouse_frame(m: &MSG, previous: u32) -> Option<(u32, usize, PointerInfo)> {
 /// Called once for an accepted mouse packet removed by the owning thread,
 /// outside the wait lock and before returning the legacy mouse message.
 pub(super) fn promote(m: &MSG) {
-    if !enabled() || m.hwnd == 0 {
+    if m.hwnd == 0 {
+        return;
+    }
+    if !enabled() && !window::get(m.hwnd).is_some_and(|w| w.data().mouse_in_pointer) {
         return;
     }
     // Do not turn a compatibility mouse message generated for existing
@@ -516,8 +536,7 @@ pub unsafe extern "win64" fn GetPointerFrameInfoHistory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::HWND;
-    use crate::user32::{cursor, input, LPARAM, LRESULT, WPARAM};
+    use crate::user32::{cursor, input, ws, LPARAM, LRESULT, WPARAM};
     use std::ptr::{null, null_mut};
 
     macro_rules! bound {
@@ -844,5 +863,48 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn per_window_mouse_in_pointer_validates_owner_and_promotes_only_target() {
+        let _guard = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            assert_eq!(enable_mouse_in_pointer_for_window(std::ptr::null_mut(), TRUE), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_WINDOW_HANDLE);
+
+            let class = [83u16, 84, 65, 84, 73, 67, 0];
+            let hwnd = window::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                ws::POPUP,
+                0,
+                0,
+                80,
+                40,
+                window::HWND_MESSAGE as HWND,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let raw_hwnd = hwnd as usize;
+            let cross = std::thread::spawn(move || {
+                (
+                    enable_mouse_in_pointer_for_window(raw_hwnd as HWND, TRUE),
+                    crate::teb::last_error(),
+                )
+            })
+            .join()
+            .unwrap();
+            assert_eq!(cross, (FALSE, err::ERROR_ACCESS_DENIED));
+            assert_eq!(enable_mouse_in_pointer_for_window(hwnd, TRUE), TRUE);
+            assert!(window::get(raw_hwnd).unwrap().data().mouse_in_pointer);
+            assert_eq!(enable_mouse_in_pointer_for_window(hwnd, FALSE), TRUE);
+            assert!(!window::get(raw_hwnd).unwrap().data().mouse_in_pointer);
+            assert_eq!(window::DestroyWindow(hwnd), TRUE);
+        }
     }
 }

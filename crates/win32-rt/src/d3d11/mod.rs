@@ -8,6 +8,7 @@ pub mod com;
 pub mod context;
 pub mod device;
 pub mod interop;
+mod kmt;
 pub mod resources;
 pub mod sm5;
 pub mod state;
@@ -69,6 +70,7 @@ pub use crate::misc::win32u::{
 };
 
 pub use crate::dxgi::layers::{D3D11CoreCreateDevice, D3D11CoreRegisterLayers};
+pub use kmt::D3DKMTSetDisplayPrivateDriverFormat;
 
 pub static EXPORTS: &[crate::Export] = exports![
     D3D11CoreCreateDevice,
@@ -107,6 +109,7 @@ pub static EXPORTS: &[crate::Export] = exports![
     D3DKMTGetSharedPrimaryHandle,
     D3DKMTPresent,
     D3DKMTSetDisplayMode,
+    D3DKMTSetDisplayPrivateDriverFormat,
     D3DKMTSetGammaRamp,
     D3DKMTUnlock,
     D3DKMTWaitForSynchronizationObject,

@@ -32,6 +32,7 @@ pub type SCARDHANDLE = ULONG_PTR;
 // Constants & error codes (winscard.h, winsmcrd.h, scarderr.h)
 // ---------------------------------------------------------------------------
 
+const ERROR_FILE_NOT_FOUND: LONG = 2;
 const ERROR_INVALID_HANDLE: LONG = 6;
 
 const SCARD_S_SUCCESS: LONG = 0;
@@ -72,6 +73,15 @@ const SCARD_STATE_IGNORE: DWORD = 0x0000_0001;
 const SCARD_STATE_CHANGED: DWORD = 0x0000_0002;
 const SCARD_STATE_UNKNOWN: DWORD = 0x0000_0004;
 const SCARD_STATE_EMPTY: DWORD = 0x0000_0010;
+const SCARD_STATE_PRESENT: DWORD = 0x0000_0020;
+const SCARD_STATE_ATRMATCH: DWORD = 0x0000_0040;
+
+const SCARD_PROVIDER_PRIMARY: DWORD = 1;
+const SCARD_PROVIDER_CSP: DWORD = 2;
+const SCARD_PROVIDER_KSP: DWORD = 3;
+const SCARD_PROVIDER_CARD_MODULE: DWORD = 0x8000_0001;
+
+const MAX_ATR_SIZE: usize = 36;
 
 const SCARD_ATTR_VENDOR_NAME: DWORD = (1 << 16) | 0x0100;
 const SCARD_ATTR_DEVICE_FRIENDLY_NAME_A: DWORD = (0x7FFF << 16) | 0x0003;
@@ -112,6 +122,15 @@ pub struct SCARD_READERSTATEW {
     pub cbAtr: DWORD,
     pub rgbAtr: [BYTE; 36],
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SCARD_ATRMASK {
+    pub cbAtr: DWORD,
+    pub rgbAtr: [BYTE; 36],
+    pub rgbMask: [BYTE; 36],
+}
+const _: () = assert!(std::mem::size_of::<SCARD_ATRMASK>() == 76);
 
 pub static g_rgSCardT0Pci: SCARD_IO_REQUEST =
     SCARD_IO_REQUEST { dwProtocol: SCARD_PROTOCOL_T0, cbPciLength: 8 };
@@ -162,15 +181,26 @@ struct CardConnection {
     attrs: HashMap<DWORD, Vec<u8>>,
 }
 
+#[derive(Clone)]
+struct CardTypeEntry {
+    primary_provider: Option<GUID>,
+    interfaces: Vec<GUID>,
+    atr: Vec<u8>,
+    atr_mask: Vec<u8>,
+    providers: BTreeMap<DWORD, String>,
+}
+
 struct ScardState {
     contexts: HashMap<SCARDCONTEXT, ContextEntry>,
     connections: HashMap<SCARDHANDLE, CardConnection>,
     /// Reader name -> set of groups it belongs to.
     readers: BTreeMap<String, BTreeSet<String>>,
+    /// Synthetic card ATR currently seated in a virtual reader (if any).
+    reader_cards: HashMap<String, Vec<u8>>,
     /// Known reader groups (always includes `SCard$DefaultReaders`).
     groups: BTreeSet<String>,
-    /// Known card types (name -> ATR).
-    cards: BTreeMap<String, Vec<u8>>,
+    /// Known card types (name -> card type metadata).
+    cards: BTreeMap<String, CardTypeEntry>,
     started_event: usize,
 }
 
@@ -182,11 +212,184 @@ impl Default for ScardState {
             contexts: HashMap::new(),
             connections: HashMap::new(),
             readers: BTreeMap::new(),
+            reader_cards: HashMap::new(),
             groups,
             cards: BTreeMap::new(),
             started_event: 0,
         }
     }
+}
+
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+fn format_guid(g: &GUID) -> String {
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    )
+}
+
+fn valid_provider_id(id: DWORD) -> bool {
+    matches!(
+        id,
+        SCARD_PROVIDER_PRIMARY
+            | SCARD_PROVIDER_CSP
+            | SCARD_PROVIDER_KSP
+            | SCARD_PROVIDER_CARD_MODULE
+    )
+}
+
+fn atr_matches_masked(candidate: &[u8], pattern: &[u8], mask: &[u8]) -> bool {
+    if candidate.len() != pattern.len() || pattern.len() != mask.len() {
+        return false;
+    }
+    for i in 0..pattern.len() {
+        if (candidate[i] & mask[i]) != (pattern[i] & mask[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compute the ISO 7816-3 ATR byte length from a raw guest pointer when `TS` is valid.
+/// Returns `None` if `pb_atr` does not start with a standard TS byte (`0x3B`/`0x3F`).
+unsafe fn iso7816_atr_len(pb_atr: *const BYTE) -> Option<usize> {
+    let ts = ptr::read_unaligned(pb_atr);
+    if ts != 0x3B && ts != 0x3F {
+        return None;
+    }
+    let t0 = ptr::read_unaligned(pb_atr.add(1));
+    let hist_len = (t0 & 0x0F) as usize;
+    let mut y = t0 >> 4;
+    let mut pos = 2usize;
+    let mut has_tck = false;
+    let mut first_td = true;
+    while y != 0 && pos < MAX_ATR_SIZE {
+        if (y & 0x01) != 0 {
+            pos += 1;
+        }
+        if (y & 0x02) != 0 {
+            pos += 1;
+        }
+        if (y & 0x04) != 0 {
+            pos += 1;
+        }
+        if (y & 0x08) != 0 {
+            if pos >= MAX_ATR_SIZE {
+                return None;
+            }
+            let td = ptr::read_unaligned(pb_atr.add(pos));
+            pos += 1;
+            if (td & 0x0F) != 0 {
+                has_tck = true;
+            } else if !first_td {
+                has_tck = true;
+            }
+            first_td = false;
+            y = td >> 4;
+        } else {
+            break;
+        }
+    }
+    let total = pos + hist_len + usize::from(has_tck);
+    (total <= MAX_ATR_SIZE).then_some(total)
+}
+
+unsafe fn write_string_a(
+    ctx: SCARDCONTEXT,
+    value: &str,
+    dst: LPSTR,
+    dst_len: *mut DWORD,
+) -> LONG {
+    let mut buf = value.as_bytes().to_vec();
+    buf.push(0);
+    let needed = buf.len() as DWORD;
+    let cur_len = ptr::read_unaligned(dst_len);
+    if cur_len == SCARD_AUTOALLOCATE {
+        if dst.is_null() {
+            return SCARD_E_INVALID_PARAMETER;
+        }
+        let mem = HeapAlloc(process_heap(), 0, buf.len());
+        if mem.is_null() {
+            return SCARD_E_NO_MEMORY;
+        }
+        ptr::copy_nonoverlapping(buf.as_ptr(), mem as *mut u8, buf.len());
+        {
+            let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = st.contexts.get_mut(&ctx) {
+                c.auto_allocs.insert(mem as usize);
+            }
+        }
+        ptr::write_unaligned(dst as *mut LPSTR, mem as LPSTR);
+        ptr::write_unaligned(dst_len, needed);
+        return SCARD_S_SUCCESS;
+    }
+    if dst.is_null() {
+        ptr::write_unaligned(dst_len, needed);
+        return SCARD_S_SUCCESS;
+    }
+    if cur_len < needed {
+        ptr::write_unaligned(dst_len, needed);
+        return SCARD_E_INSUFFICIENT_BUFFER;
+    }
+    ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len());
+    ptr::write_unaligned(dst_len, needed);
+    SCARD_S_SUCCESS
+}
+
+unsafe fn write_string_w(
+    ctx: SCARDCONTEXT,
+    value: &str,
+    dst: LPWSTR,
+    dst_len: *mut DWORD,
+) -> LONG {
+    let mut units: Vec<u16> = value.encode_utf16().collect();
+    units.push(0);
+    let needed_chars = units.len() as DWORD;
+    let byte_len = units.len() * 2;
+    let cur_len = ptr::read_unaligned(dst_len);
+    if cur_len == SCARD_AUTOALLOCATE {
+        if dst.is_null() {
+            return SCARD_E_INVALID_PARAMETER;
+        }
+        let mem = HeapAlloc(process_heap(), 0, byte_len);
+        if mem.is_null() {
+            return SCARD_E_NO_MEMORY;
+        }
+        ptr::copy_nonoverlapping(units.as_ptr() as *const u8, mem as *mut u8, byte_len);
+        {
+            let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = st.contexts.get_mut(&ctx) {
+                c.auto_allocs.insert(mem as usize);
+            }
+        }
+        ptr::write_unaligned(dst as *mut LPWSTR, mem as LPWSTR);
+        ptr::write_unaligned(dst_len, needed_chars);
+        return SCARD_S_SUCCESS;
+    }
+    if dst.is_null() {
+        ptr::write_unaligned(dst_len, needed_chars);
+        return SCARD_S_SUCCESS;
+    }
+    if cur_len < needed_chars {
+        ptr::write_unaligned(dst_len, needed_chars);
+        return SCARD_E_INSUFFICIENT_BUFFER;
+    }
+    ptr::copy_nonoverlapping(units.as_ptr() as *const u8, dst as *mut u8, byte_len);
+    ptr::write_unaligned(dst_len, needed_chars);
+    SCARD_S_SUCCESS
 }
 
 fn scard_state() -> &'static Mutex<ScardState> {
@@ -743,11 +946,53 @@ pub unsafe extern "win64" fn SCardRemoveReaderFromGroupW(
     SCARD_S_SUCCESS
 }
 
+unsafe fn filter_cards(
+    st: &ScardState,
+    pb_atr: *const BYTE,
+    rgguid_interfaces: *const GUID,
+    cguid_interface_count: DWORD,
+) -> Result<Vec<String>, LONG> {
+    if cguid_interface_count > 0 && rgguid_interfaces.is_null() {
+        return Err(SCARD_E_INVALID_PARAMETER);
+    }
+    let mut required_ifaces = Vec::with_capacity(cguid_interface_count as usize);
+    for i in 0..(cguid_interface_count as usize) {
+        required_ifaces.push(ptr::read_unaligned(rgguid_interfaces.add(i)));
+    }
+    let parsed_atr = if pb_atr.is_null() {
+        None
+    } else {
+        iso7816_atr_len(pb_atr).map(|len| std::slice::from_raw_parts(pb_atr, len).to_vec())
+    };
+    let mut matched = Vec::new();
+    for (name, entry) in &st.cards {
+        if !pb_atr.is_null() {
+            let atr_ok = if let Some(ref atr) = parsed_atr {
+                atr_matches_masked(atr, &entry.atr, &entry.atr_mask)
+            } else {
+                let raw = std::slice::from_raw_parts(pb_atr, entry.atr.len());
+                atr_matches_masked(raw, &entry.atr, &entry.atr_mask)
+            };
+            if !atr_ok {
+                continue;
+            }
+        }
+        if !required_ifaces
+            .iter()
+            .all(|req| entry.interfaces.iter().any(|g| guid_eq(g, req)))
+        {
+            continue;
+        }
+        matched.push(name.clone());
+    }
+    Ok(matched)
+}
+
 pub unsafe extern "win64" fn SCardListCardsA(
     h_context: SCARDCONTEXT,
-    _pb_atr: *const BYTE,
-    _rgguid_interfaces: *const GUID,
-    _cguid_interface_count: DWORD,
+    pb_atr: *const BYTE,
+    rgguid_interfaces: *const GUID,
+    cguid_interface_count: DWORD,
     msz_cards: LPSTR,
     pcch_cards: *mut DWORD,
 ) -> LONG {
@@ -759,16 +1004,19 @@ pub unsafe extern "win64" fn SCardListCardsA(
         if h_context != 0 && !st.contexts.contains_key(&h_context) {
             return ERROR_INVALID_HANDLE;
         }
-        st.cards.keys().cloned().collect()
+        match filter_cards(&st, pb_atr, rgguid_interfaces, cguid_interface_count) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
     };
     write_multisz_a(h_context, &cards, msz_cards, pcch_cards)
 }
 
 pub unsafe extern "win64" fn SCardListCardsW(
     h_context: SCARDCONTEXT,
-    _pb_atr: *const BYTE,
-    _rgguid_interfaces: *const GUID,
-    _cguid_interface_count: DWORD,
+    pb_atr: *const BYTE,
+    rgguid_interfaces: *const GUID,
+    cguid_interface_count: DWORD,
     msz_cards: LPWSTR,
     pcch_cards: *mut DWORD,
 ) -> LONG {
@@ -780,9 +1028,625 @@ pub unsafe extern "win64" fn SCardListCardsW(
         if h_context != 0 && !st.contexts.contains_key(&h_context) {
             return ERROR_INVALID_HANDLE;
         }
-        st.cards.keys().cloned().collect()
+        match filter_cards(&st, pb_atr, rgguid_interfaces, cguid_interface_count) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
     };
     write_multisz_w(h_context, &cards, msz_cards, pcch_cards)
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Card type database & card location (winscard.h)
+// ---------------------------------------------------------------------------
+
+unsafe fn introduce_card_type_common(
+    h_context: SCARDCONTEXT,
+    card_name: String,
+    pguid_primary_provider: *const GUID,
+    rgguid_interfaces: *const GUID,
+    dw_interface_count: DWORD,
+    pb_atr: *const BYTE,
+    pb_atr_mask: *const BYTE,
+    cb_atr_len: DWORD,
+) -> LONG {
+    if card_name.is_empty() || pb_atr.is_null() || cb_atr_len == 0 {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    if (cb_atr_len as usize) > MAX_ATR_SIZE {
+        return SCARD_E_INVALID_VALUE;
+    }
+    if dw_interface_count > 0 && rgguid_interfaces.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let primary_provider = if pguid_primary_provider.is_null() {
+        None
+    } else {
+        Some(ptr::read_unaligned(pguid_primary_provider))
+    };
+    let mut interfaces = Vec::with_capacity(dw_interface_count as usize);
+    for i in 0..(dw_interface_count as usize) {
+        interfaces.push(ptr::read_unaligned(rgguid_interfaces.add(i)));
+    }
+    let len = cb_atr_len as usize;
+    let atr = std::slice::from_raw_parts(pb_atr, len).to_vec();
+    let atr_mask = if pb_atr_mask.is_null() {
+        vec![0xFFu8; len]
+    } else {
+        std::slice::from_raw_parts(pb_atr_mask, len).to_vec()
+    };
+    let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+    if h_context != 0 && !st.contexts.contains_key(&h_context) {
+        return ERROR_INVALID_HANDLE;
+    }
+    st.cards.insert(
+        card_name,
+        CardTypeEntry {
+            primary_provider,
+            interfaces,
+            atr,
+            atr_mask,
+            providers: BTreeMap::new(),
+        },
+    );
+    SCARD_S_SUCCESS
+}
+
+pub unsafe extern "win64" fn SCardIntroduceCardTypeA(
+    h_context: SCARDCONTEXT,
+    sz_card_name: LPCSTR,
+    pguid_primary_provider: *const GUID,
+    rgguid_interfaces: *const GUID,
+    dw_interface_count: DWORD,
+    pb_atr: *const BYTE,
+    pb_atr_mask: *const BYTE,
+    cb_atr_len: DWORD,
+) -> LONG {
+    if sz_card_name.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    introduce_card_type_common(
+        h_context,
+        strings::from_ansi(sz_card_name),
+        pguid_primary_provider,
+        rgguid_interfaces,
+        dw_interface_count,
+        pb_atr,
+        pb_atr_mask,
+        cb_atr_len,
+    )
+}
+
+pub unsafe extern "win64" fn SCardIntroduceCardTypeW(
+    h_context: SCARDCONTEXT,
+    sz_card_name: LPCWSTR,
+    pguid_primary_provider: *const GUID,
+    rgguid_interfaces: *const GUID,
+    dw_interface_count: DWORD,
+    pb_atr: *const BYTE,
+    pb_atr_mask: *const BYTE,
+    cb_atr_len: DWORD,
+) -> LONG {
+    if sz_card_name.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    introduce_card_type_common(
+        h_context,
+        strings::from_wide(sz_card_name),
+        pguid_primary_provider,
+        rgguid_interfaces,
+        dw_interface_count,
+        pb_atr,
+        pb_atr_mask,
+        cb_atr_len,
+    )
+}
+
+fn forget_card_type_common(h_context: SCARDCONTEXT, card_name: &str) -> LONG {
+    if card_name.is_empty() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+    if h_context != 0 && !st.contexts.contains_key(&h_context) {
+        return ERROR_INVALID_HANDLE;
+    }
+    if st.cards.remove(card_name).is_some() {
+        SCARD_S_SUCCESS
+    } else {
+        SCARD_E_UNKNOWN_CARD
+    }
+}
+
+pub unsafe extern "win64" fn SCardForgetCardTypeA(
+    h_context: SCARDCONTEXT,
+    sz_card_name: LPCSTR,
+) -> LONG {
+    if sz_card_name.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    forget_card_type_common(h_context, &strings::from_ansi(sz_card_name))
+}
+
+pub unsafe extern "win64" fn SCardForgetCardTypeW(
+    h_context: SCARDCONTEXT,
+    sz_card_name: LPCWSTR,
+) -> LONG {
+    if sz_card_name.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    forget_card_type_common(h_context, &strings::from_wide(sz_card_name))
+}
+
+unsafe fn get_provider_id_common(
+    h_context: SCARDCONTEXT,
+    card_name: &str,
+    pguid_provider_id: *mut GUID,
+) -> LONG {
+    if card_name.is_empty() || pguid_provider_id.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+    if h_context != 0 && !st.contexts.contains_key(&h_context) {
+        return ERROR_INVALID_HANDLE;
+    }
+    let Some(entry) = st.cards.get(card_name) else {
+        return SCARD_E_UNKNOWN_CARD;
+    };
+    let Some(guid) = entry.primary_provider else {
+        return SCARD_E_INVALID_VALUE;
+    };
+    ptr::write_unaligned(pguid_provider_id, guid);
+    SCARD_S_SUCCESS
+}
+
+pub unsafe extern "win64" fn SCardGetProviderIdA(
+    h_context: SCARDCONTEXT,
+    sz_card: LPCSTR,
+    pguid_provider_id: *mut GUID,
+) -> LONG {
+    if sz_card.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    get_provider_id_common(h_context, &strings::from_ansi(sz_card), pguid_provider_id)
+}
+
+pub unsafe extern "win64" fn SCardGetProviderIdW(
+    h_context: SCARDCONTEXT,
+    sz_card: LPCWSTR,
+    pguid_provider_id: *mut GUID,
+) -> LONG {
+    if sz_card.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    get_provider_id_common(h_context, &strings::from_wide(sz_card), pguid_provider_id)
+}
+
+unsafe fn list_interfaces_common(
+    h_context: SCARDCONTEXT,
+    card_name: &str,
+    pguid_interfaces: *mut GUID,
+    pcguid_interfaces: *mut DWORD,
+) -> LONG {
+    if card_name.is_empty() || pcguid_interfaces.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let interfaces = {
+        let st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+        if h_context != 0 && !st.contexts.contains_key(&h_context) {
+            return ERROR_INVALID_HANDLE;
+        }
+        let Some(entry) = st.cards.get(card_name) else {
+            return SCARD_E_UNKNOWN_CARD;
+        };
+        entry.interfaces.clone()
+    };
+    let needed = interfaces.len() as DWORD;
+    let cur_len = ptr::read_unaligned(pcguid_interfaces);
+    if cur_len == SCARD_AUTOALLOCATE {
+        if pguid_interfaces.is_null() {
+            return SCARD_E_INVALID_PARAMETER;
+        }
+        let byte_len = interfaces.len() * std::mem::size_of::<GUID>();
+        let mem = HeapAlloc(process_heap(), 0, byte_len.max(1));
+        if mem.is_null() {
+            return SCARD_E_NO_MEMORY;
+        }
+        let out_ptr = mem as *mut GUID;
+        for (i, g) in interfaces.iter().enumerate() {
+            ptr::write_unaligned(out_ptr.add(i), *g);
+        }
+        {
+            let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = st.contexts.get_mut(&h_context) {
+                c.auto_allocs.insert(mem as usize);
+            }
+        }
+        ptr::write_unaligned(pguid_interfaces as *mut *mut GUID, out_ptr);
+        ptr::write_unaligned(pcguid_interfaces, needed);
+        return SCARD_S_SUCCESS;
+    }
+    if pguid_interfaces.is_null() {
+        ptr::write_unaligned(pcguid_interfaces, needed);
+        return SCARD_S_SUCCESS;
+    }
+    if cur_len < needed {
+        ptr::write_unaligned(pcguid_interfaces, needed);
+        return SCARD_E_INSUFFICIENT_BUFFER;
+    }
+    for (i, g) in interfaces.iter().enumerate() {
+        ptr::write_unaligned(pguid_interfaces.add(i), *g);
+    }
+    ptr::write_unaligned(pcguid_interfaces, needed);
+    SCARD_S_SUCCESS
+}
+
+pub unsafe extern "win64" fn SCardListInterfacesA(
+    h_context: SCARDCONTEXT,
+    sz_card: LPCSTR,
+    pguid_interfaces: *mut GUID,
+    pcguid_interfaces: *mut DWORD,
+) -> LONG {
+    if sz_card.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    list_interfaces_common(
+        h_context,
+        &strings::from_ansi(sz_card),
+        pguid_interfaces,
+        pcguid_interfaces,
+    )
+}
+
+pub unsafe extern "win64" fn SCardListInterfacesW(
+    h_context: SCARDCONTEXT,
+    sz_card: LPCWSTR,
+    pguid_interfaces: *mut GUID,
+    pcguid_interfaces: *mut DWORD,
+) -> LONG {
+    if sz_card.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    list_interfaces_common(
+        h_context,
+        &strings::from_wide(sz_card),
+        pguid_interfaces,
+        pcguid_interfaces,
+    )
+}
+
+fn lookup_provider_name(
+    h_context: SCARDCONTEXT,
+    card_name: &str,
+    dw_provider_id: DWORD,
+) -> Result<String, LONG> {
+    if card_name.is_empty() || !valid_provider_id(dw_provider_id) {
+        return Err(SCARD_E_INVALID_PARAMETER);
+    }
+    let st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+    if h_context != 0 && !st.contexts.contains_key(&h_context) {
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    let Some(entry) = st.cards.get(card_name) else {
+        return Err(SCARD_E_UNKNOWN_CARD);
+    };
+    if let Some(name) = entry.providers.get(&dw_provider_id) {
+        return Ok(name.clone());
+    }
+    if dw_provider_id == SCARD_PROVIDER_PRIMARY {
+        if let Some(ref g) = entry.primary_provider {
+            return Ok(format_guid(g));
+        }
+    }
+    Err(ERROR_FILE_NOT_FOUND)
+}
+
+pub unsafe extern "win64" fn SCardGetCardTypeProviderNameA(
+    h_context: SCARDCONTEXT,
+    sz_card_name: LPCSTR,
+    dw_provider_id: DWORD,
+    sz_provider: LPSTR,
+    pcch_provider: *mut DWORD,
+) -> LONG {
+    if sz_card_name.is_null() || pcch_provider.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let name = match lookup_provider_name(h_context, &strings::from_ansi(sz_card_name), dw_provider_id) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    write_string_a(h_context, &name, sz_provider, pcch_provider)
+}
+
+pub unsafe extern "win64" fn SCardGetCardTypeProviderNameW(
+    h_context: SCARDCONTEXT,
+    sz_card_name: LPCWSTR,
+    dw_provider_id: DWORD,
+    sz_provider: LPWSTR,
+    pcch_provider: *mut DWORD,
+) -> LONG {
+    if sz_card_name.is_null() || pcch_provider.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let name = match lookup_provider_name(h_context, &strings::from_wide(sz_card_name), dw_provider_id) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    write_string_w(h_context, &name, sz_provider, pcch_provider)
+}
+
+fn set_provider_name_common(
+    h_context: SCARDCONTEXT,
+    card_name: &str,
+    dw_provider_id: DWORD,
+    provider: Option<String>,
+) -> LONG {
+    if card_name.is_empty() || !valid_provider_id(dw_provider_id) {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+    if h_context != 0 && !st.contexts.contains_key(&h_context) {
+        return ERROR_INVALID_HANDLE;
+    }
+    let Some(entry) = st.cards.get_mut(card_name) else {
+        return SCARD_E_UNKNOWN_CARD;
+    };
+    match provider {
+        Some(name) => {
+            entry.providers.insert(dw_provider_id, name);
+        }
+        None => {
+            entry.providers.remove(&dw_provider_id);
+        }
+    }
+    SCARD_S_SUCCESS
+}
+
+pub unsafe extern "win64" fn SCardSetCardTypeProviderNameA(
+    h_context: SCARDCONTEXT,
+    sz_card_name: LPCSTR,
+    dw_provider_id: DWORD,
+    sz_provider: LPCSTR,
+) -> LONG {
+    if sz_card_name.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let provider = if sz_provider.is_null() {
+        None
+    } else {
+        Some(strings::from_ansi(sz_provider))
+    };
+    set_provider_name_common(
+        h_context,
+        &strings::from_ansi(sz_card_name),
+        dw_provider_id,
+        provider,
+    )
+}
+
+pub unsafe extern "win64" fn SCardSetCardTypeProviderNameW(
+    h_context: SCARDCONTEXT,
+    sz_card_name: LPCWSTR,
+    dw_provider_id: DWORD,
+    sz_provider: LPCWSTR,
+) -> LONG {
+    if sz_card_name.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let provider = if sz_provider.is_null() {
+        None
+    } else {
+        Some(strings::from_wide(sz_provider))
+    };
+    set_provider_name_common(
+        h_context,
+        &strings::from_wide(sz_card_name),
+        dw_provider_id,
+        provider,
+    )
+}
+
+fn evaluate_locate_state(
+    st: &ScardState,
+    reader_name: Option<String>,
+    cur_state: DWORD,
+    targets: &[(Vec<u8>, Vec<u8>)],
+) -> (DWORD, Vec<u8>) {
+    if (cur_state & SCARD_STATE_IGNORE) != 0 {
+        return (SCARD_STATE_IGNORE, Vec::new());
+    }
+    let Some(name) = reader_name else {
+        return (SCARD_STATE_UNKNOWN | SCARD_STATE_CHANGED, Vec::new());
+    };
+    if !st.readers.contains_key(&name) {
+        let changed = (cur_state & !SCARD_STATE_CHANGED) != SCARD_STATE_UNKNOWN;
+        return (
+            SCARD_STATE_UNKNOWN | if changed { SCARD_STATE_CHANGED } else { 0 },
+            Vec::new(),
+        );
+    }
+    if let Some(atr) = st.reader_cards.get(&name) {
+        let matched = targets
+            .iter()
+            .any(|(pat, mask)| atr_matches_masked(atr, pat, mask));
+        let new_state = SCARD_STATE_PRESENT | if matched { SCARD_STATE_ATRMATCH } else { 0 };
+        let changed = (cur_state & !SCARD_STATE_CHANGED) != new_state;
+        return (
+            new_state | if changed { SCARD_STATE_CHANGED } else { 0 },
+            atr.clone(),
+        );
+    }
+    let changed = (cur_state & !SCARD_STATE_CHANGED) != SCARD_STATE_EMPTY;
+    (
+        SCARD_STATE_EMPTY | if changed { SCARD_STATE_CHANGED } else { 0 },
+        Vec::new(),
+    )
+}
+
+unsafe fn apply_locate_a(
+    st: &ScardState,
+    targets: &[(Vec<u8>, Vec<u8>)],
+    rg_reader_states: *mut SCARD_READERSTATEA,
+    c_readers: DWORD,
+) {
+    for i in 0..(c_readers as usize) {
+        let p = rg_reader_states.add(i);
+        let mut rs = ptr::read_unaligned(p);
+        let name = if rs.szReader.is_null() {
+            None
+        } else {
+            Some(strings::from_ansi(rs.szReader))
+        };
+        let (ev, atr) = evaluate_locate_state(st, name, rs.dwCurrentState, targets);
+        rs.dwEventState = ev;
+        rs.rgbAtr = [0u8; 36];
+        let copy_len = atr.len().min(MAX_ATR_SIZE);
+        rs.cbAtr = copy_len as DWORD;
+        rs.rgbAtr[..copy_len].copy_from_slice(&atr[..copy_len]);
+        ptr::write_unaligned(p, rs);
+    }
+}
+
+unsafe fn apply_locate_w(
+    st: &ScardState,
+    targets: &[(Vec<u8>, Vec<u8>)],
+    rg_reader_states: *mut SCARD_READERSTATEW,
+    c_readers: DWORD,
+) {
+    for i in 0..(c_readers as usize) {
+        let p = rg_reader_states.add(i);
+        let mut rs = ptr::read_unaligned(p);
+        let name = if rs.szReader.is_null() {
+            None
+        } else {
+            Some(strings::from_wide(rs.szReader))
+        };
+        let (ev, atr) = evaluate_locate_state(st, name, rs.dwCurrentState, targets);
+        rs.dwEventState = ev;
+        rs.rgbAtr = [0u8; 36];
+        let copy_len = atr.len().min(MAX_ATR_SIZE);
+        rs.cbAtr = copy_len as DWORD;
+        rs.rgbAtr[..copy_len].copy_from_slice(&atr[..copy_len]);
+        ptr::write_unaligned(p, rs);
+    }
+}
+
+pub unsafe extern "win64" fn SCardLocateCardsA(
+    h_context: SCARDCONTEXT,
+    msz_cards: LPCSTR,
+    rg_reader_states: *mut SCARD_READERSTATEA,
+    c_readers: DWORD,
+) -> LONG {
+    if msz_cards.is_null() || (c_readers > 0 && rg_reader_states.is_null()) {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let card_names = parse_multisz_a(msz_cards);
+    let st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+    if !st.contexts.contains_key(&h_context) {
+        return ERROR_INVALID_HANDLE;
+    }
+    if c_readers == 0 {
+        return SCARD_S_SUCCESS;
+    }
+    let targets: Vec<(Vec<u8>, Vec<u8>)> = card_names
+        .iter()
+        .filter_map(|n| st.cards.get(n).map(|c| (c.atr.clone(), c.atr_mask.clone())))
+        .collect();
+    apply_locate_a(&st, &targets, rg_reader_states, c_readers);
+    SCARD_S_SUCCESS
+}
+
+pub unsafe extern "win64" fn SCardLocateCardsW(
+    h_context: SCARDCONTEXT,
+    msz_cards: LPCWSTR,
+    rg_reader_states: *mut SCARD_READERSTATEW,
+    c_readers: DWORD,
+) -> LONG {
+    if msz_cards.is_null() || (c_readers > 0 && rg_reader_states.is_null()) {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let card_names = parse_multisz_w(msz_cards);
+    let st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+    if !st.contexts.contains_key(&h_context) {
+        return ERROR_INVALID_HANDLE;
+    }
+    if c_readers == 0 {
+        return SCARD_S_SUCCESS;
+    }
+    let targets: Vec<(Vec<u8>, Vec<u8>)> = card_names
+        .iter()
+        .filter_map(|n| st.cards.get(n).map(|c| (c.atr.clone(), c.atr_mask.clone())))
+        .collect();
+    apply_locate_w(&st, &targets, rg_reader_states, c_readers);
+    SCARD_S_SUCCESS
+}
+
+unsafe fn collect_atr_masks(
+    rg_atr_masks: *const SCARD_ATRMASK,
+    c_atrs: DWORD,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, LONG> {
+    if c_atrs > 0 && rg_atr_masks.is_null() {
+        return Err(SCARD_E_INVALID_PARAMETER);
+    }
+    let mut targets = Vec::with_capacity(c_atrs as usize);
+    for i in 0..(c_atrs as usize) {
+        let m = ptr::read_unaligned(rg_atr_masks.add(i));
+        let len = m.cbAtr as usize;
+        if len == 0 || len > MAX_ATR_SIZE {
+            return Err(SCARD_E_INVALID_VALUE);
+        }
+        targets.push((m.rgbAtr[..len].to_vec(), m.rgbMask[..len].to_vec()));
+    }
+    Ok(targets)
+}
+
+pub unsafe extern "win64" fn SCardLocateCardsByATRA(
+    h_context: SCARDCONTEXT,
+    rg_atr_masks: *const SCARD_ATRMASK,
+    c_atrs: DWORD,
+    rg_reader_states: *mut SCARD_READERSTATEA,
+    c_readers: DWORD,
+) -> LONG {
+    if c_readers > 0 && rg_reader_states.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let targets = match collect_atr_masks(rg_atr_masks, c_atrs) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+    if !st.contexts.contains_key(&h_context) {
+        return ERROR_INVALID_HANDLE;
+    }
+    if c_readers == 0 {
+        return SCARD_S_SUCCESS;
+    }
+    apply_locate_a(&st, &targets, rg_reader_states, c_readers);
+    SCARD_S_SUCCESS
+}
+
+pub unsafe extern "win64" fn SCardLocateCardsByATRW(
+    h_context: SCARDCONTEXT,
+    rg_atr_masks: *const SCARD_ATRMASK,
+    c_atrs: DWORD,
+    rg_reader_states: *mut SCARD_READERSTATEW,
+    c_readers: DWORD,
+) -> LONG {
+    if c_readers > 0 && rg_reader_states.is_null() {
+        return SCARD_E_INVALID_PARAMETER;
+    }
+    let targets = match collect_atr_masks(rg_atr_masks, c_atrs) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+    if !st.contexts.contains_key(&h_context) {
+        return ERROR_INVALID_HANDLE;
+    }
+    if c_readers == 0 {
+        return SCARD_S_SUCCESS;
+    }
+    apply_locate_w(&st, &targets, rg_reader_states, c_readers);
+    SCARD_S_SUCCESS
 }
 
 // ---------------------------------------------------------------------------
@@ -1408,6 +2272,236 @@ mod tests {
             let parsed_w = parse_multisz_w(multi_w.as_ptr());
             assert_eq!(parsed_w.len(), 2);
             assert_eq!(parsed_w[1], "B");
+        }
+    }
+
+    #[test]
+    fn card_type_database_providers_interfaces_and_locate() {
+        unsafe {
+            let mut ctx: SCARDCONTEXT = 0;
+            assert_eq!(
+                SCardEstablishContext(SCARD_SCOPE_USER, ptr::null(), ptr::null(), &mut ctx),
+                SCARD_S_SUCCESS
+            );
+            let card_a = b"SyntheticTestCardA\0";
+            let card_w: Vec<u16> = "SyntheticTestCardW\0".encode_utf16().collect();
+            let primary = GUID {
+                data1: 0x1122_3344,
+                data2: 0x5566,
+                data3: 0x7788,
+                data4: [0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01],
+            };
+            let ifaces = [
+                GUID { data1: 1, data2: 2, data3: 3, data4: [4, 5, 6, 7, 8, 9, 10, 11] },
+                GUID { data1: 2, data2: 3, data3: 4, data4: [5, 6, 7, 8, 9, 10, 11, 12] },
+            ];
+            // Valid ISO 7816-3 ATR: TS=0x3B, T0=0x03 (3 historical bytes), hist=[0xAA, 0xBB, 0xCC]
+            let atr = [0x3Bu8, 0x03, 0xAA, 0xBB, 0xCC];
+            let mask = [0xFFu8, 0xFF, 0xFF, 0xF0, 0xFF];
+
+            assert_eq!(
+                SCardIntroduceCardTypeA(
+                    ctx,
+                    card_a.as_ptr(),
+                    &primary,
+                    ifaces.as_ptr(),
+                    2,
+                    atr.as_ptr(),
+                    mask.as_ptr(),
+                    atr.len() as DWORD,
+                ),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(
+                SCardIntroduceCardTypeW(
+                    ctx,
+                    card_w.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    atr.as_ptr(),
+                    ptr::null(),
+                    atr.len() as DWORD,
+                ),
+                SCARD_S_SUCCESS
+            );
+
+            // Unaligned GUID readback via SCardGetProviderIdA
+            let mut raw_guid = [0u8; 20];
+            let unaligned_guid = raw_guid.as_mut_ptr().add(1) as *mut GUID;
+            assert_eq!(SCardGetProviderIdA(ctx, card_a.as_ptr(), unaligned_guid), SCARD_S_SUCCESS);
+            assert!(guid_eq(&ptr::read_unaligned(unaligned_guid), &primary));
+            assert_eq!(
+                SCardGetProviderIdW(ctx, card_w.as_ptr(), unaligned_guid),
+                SCARD_E_INVALID_VALUE
+            );
+
+            // SCardListInterfacesA: size query, insufficient buffer, and SCARD_AUTOALLOCATE
+            let mut iface_count: DWORD = 0;
+            assert_eq!(
+                SCardListInterfacesA(ctx, card_a.as_ptr(), ptr::null_mut(), &mut iface_count),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(iface_count, 2);
+            let mut one_guid = [primary];
+            iface_count = 1;
+            assert_eq!(
+                SCardListInterfacesA(ctx, card_a.as_ptr(), one_guid.as_mut_ptr(), &mut iface_count),
+                SCARD_E_INSUFFICIENT_BUFFER
+            );
+            assert_eq!(iface_count, 2);
+            let mut auto_ifaces: *mut GUID = ptr::null_mut();
+            iface_count = SCARD_AUTOALLOCATE;
+            assert_eq!(
+                SCardListInterfacesW(
+                    ctx,
+                    "SyntheticTestCardA\0".encode_utf16().collect::<Vec<u16>>().as_ptr(),
+                    (&mut auto_ifaces) as *mut *mut GUID as *mut GUID,
+                    &mut iface_count
+                ),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(iface_count, 2);
+            assert!(guid_eq(&ptr::read_unaligned(auto_ifaces.add(1)), &ifaces[1]));
+            assert_eq!(SCardFreeMemory(ctx, auto_ifaces as LPCVOID), SCARD_S_SUCCESS);
+
+            // Primary provider name falls back to formatted GUID; CSP/KSP set/get round-trip
+            let mut prov_a = [0u8; 64];
+            let mut prov_len = prov_a.len() as DWORD;
+            assert_eq!(
+                SCardGetCardTypeProviderNameA(
+                    ctx,
+                    card_a.as_ptr(),
+                    SCARD_PROVIDER_PRIMARY,
+                    prov_a.as_mut_ptr(),
+                    &mut prov_len
+                ),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(
+                strings::from_ansi(prov_a.as_ptr()),
+                "{11223344-5566-7788-99AA-BBCCDDEEFF01}"
+            );
+            let csp_a = b"Synthetic CSP\0";
+            assert_eq!(
+                SCardSetCardTypeProviderNameA(ctx, card_a.as_ptr(), SCARD_PROVIDER_CSP, csp_a.as_ptr()),
+                SCARD_S_SUCCESS
+            );
+            let mut auto_prov: LPWSTR = ptr::null_mut();
+            let mut auto_len = SCARD_AUTOALLOCATE;
+            assert_eq!(
+                SCardGetCardTypeProviderNameW(
+                    ctx,
+                    "SyntheticTestCardA\0".encode_utf16().collect::<Vec<u16>>().as_ptr(),
+                    SCARD_PROVIDER_CSP,
+                    (&mut auto_prov) as *mut LPWSTR as LPWSTR,
+                    &mut auto_len
+                ),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(strings::from_wide(auto_prov), "Synthetic CSP");
+            assert_eq!(SCardFreeMemory(ctx, auto_prov as LPCVOID), SCARD_S_SUCCESS);
+            // Delete CSP name via NULL
+            assert_eq!(
+                SCardSetCardTypeProviderNameW(
+                    ctx,
+                    "SyntheticTestCardA\0".encode_utf16().collect::<Vec<u16>>().as_ptr(),
+                    SCARD_PROVIDER_CSP,
+                    ptr::null()
+                ),
+                SCARD_S_SUCCESS
+            );
+            prov_len = prov_a.len() as DWORD;
+            assert_eq!(
+                SCardGetCardTypeProviderNameA(
+                    ctx,
+                    card_a.as_ptr(),
+                    SCARD_PROVIDER_CSP,
+                    prov_a.as_mut_ptr(),
+                    &mut prov_len
+                ),
+                ERROR_FILE_NOT_FOUND
+            );
+
+            // SCardListCardsA filters by masked ATR and interface GUID
+            let query_atr = [0x3Bu8, 0x03, 0xAA, 0xB5, 0xCC];
+            let mut list_buf = [0u8; 128];
+            let mut list_len = list_buf.len() as DWORD;
+            assert_eq!(
+                SCardListCardsA(ctx, query_atr.as_ptr(), &ifaces[0], 1, list_buf.as_mut_ptr(), &mut list_len),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(parse_multisz_a(list_buf.as_ptr()), vec!["SyntheticTestCardA"]);
+
+            // SCardLocateCardsA/W & SCardLocateCardsByATRA/W with synthetic seated card + empty reader
+            let r_seated = b"Synthetic Seated Reader\0";
+            let r_empty = b"Synthetic Empty Reader\0";
+            assert_eq!(SCardIntroduceReaderA(ctx, r_seated.as_ptr(), ptr::null()), SCARD_S_SUCCESS);
+            assert_eq!(SCardIntroduceReaderA(ctx, r_empty.as_ptr(), ptr::null()), SCARD_S_SUCCESS);
+            {
+                let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+                st.reader_cards
+                    .insert("Synthetic Seated Reader".to_string(), query_atr.to_vec());
+            }
+            let mut states = [
+                SCARD_READERSTATEA {
+                    szReader: r_seated.as_ptr(),
+                    pvUserData: ptr::null_mut(),
+                    dwCurrentState: 0,
+                    dwEventState: 0,
+                    cbAtr: 0,
+                    rgbAtr: [0; 36],
+                },
+                SCARD_READERSTATEA {
+                    szReader: r_empty.as_ptr(),
+                    pvUserData: ptr::null_mut(),
+                    dwCurrentState: 0,
+                    dwEventState: 0,
+                    cbAtr: 0,
+                    rgbAtr: [0; 36],
+                },
+            ];
+            let msz = b"SyntheticTestCardA\0\0";
+            assert_eq!(
+                SCardLocateCardsA(ctx, msz.as_ptr(), states.as_mut_ptr(), 2),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(
+                states[0].dwEventState,
+                SCARD_STATE_PRESENT | SCARD_STATE_ATRMATCH | SCARD_STATE_CHANGED
+            );
+            assert_eq!(states[0].cbAtr, query_atr.len() as DWORD);
+            assert_eq!(states[1].dwEventState, SCARD_STATE_EMPTY | SCARD_STATE_CHANGED);
+
+            let mut mask_entry = SCARD_ATRMASK {
+                cbAtr: atr.len() as DWORD,
+                rgbAtr: [0; 36],
+                rgbMask: [0; 36],
+            };
+            mask_entry.rgbAtr[..atr.len()].copy_from_slice(&atr);
+            mask_entry.rgbMask[..mask.len()].copy_from_slice(&mask);
+            states[0].dwCurrentState = 0;
+            states[0].dwEventState = 0;
+            assert_eq!(
+                SCardLocateCardsByATRA(ctx, &mask_entry, 1, states.as_mut_ptr(), 2),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(
+                states[0].dwEventState,
+                SCARD_STATE_PRESENT | SCARD_STATE_ATRMATCH | SCARD_STATE_CHANGED
+            );
+
+            // Cleanup synthetic readers & card types
+            {
+                let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+                st.reader_cards.remove("Synthetic Seated Reader");
+            }
+            assert_eq!(SCardForgetReaderA(ctx, r_seated.as_ptr()), SCARD_S_SUCCESS);
+            assert_eq!(SCardForgetReaderA(ctx, r_empty.as_ptr()), SCARD_S_SUCCESS);
+            assert_eq!(SCardForgetCardTypeA(ctx, card_a.as_ptr()), SCARD_S_SUCCESS);
+            assert_eq!(SCardForgetCardTypeW(ctx, card_w.as_ptr()), SCARD_S_SUCCESS);
+            assert_eq!(SCardForgetCardTypeA(ctx, card_a.as_ptr()), SCARD_E_UNKNOWN_CARD);
+            assert_eq!(SCardReleaseContext(ctx), SCARD_S_SUCCESS);
         }
     }
 }

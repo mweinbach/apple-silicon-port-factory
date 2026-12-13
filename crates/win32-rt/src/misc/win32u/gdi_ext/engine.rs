@@ -49,6 +49,7 @@ struct Entry {
     exposed: Box<UnsafeCell<Surface>>,
     _storage: Option<Vec<u32>>,
     locks: u32,
+    banding: bool,
 }
 
 type Surfaces = HashMap<usize, Entry>;
@@ -73,6 +74,7 @@ fn register(mut layout: Surface, storage: Option<Vec<u32>>) -> usize {
             exposed: Box::new(UnsafeCell::new(layout)),
             _storage: storage,
             locks: 0,
+            banding: false,
         },
     );
     handle
@@ -211,6 +213,34 @@ pub unsafe extern "win64" fn NtGdiEngUnlockSurface(object: *mut u8) {
     {
         entry.locks = entry.locks.saturating_sub(1);
     }
+}
+
+pub(crate) fn mark_banding_surface(handle: usize) -> BOOL {
+    let mut all = surfaces();
+    let Some(entry) = all.get_mut(&handle) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    if entry.layout.kind != STYPE_BITMAP {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    entry.banding = true;
+    TRUE
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn is_banding_surface(handle: usize) -> bool {
+    surfaces().get(&handle).is_some_and(|e| e.banding)
+}
+
+pub(crate) unsafe fn surface_mark_changed(object: *mut u8) -> bool {
+    let mut all = surfaces();
+    let Some(s) = bitmap(&all, object, true) else {
+        return false;
+    };
+    changed(&mut all, s);
+    true
 }
 
 pub unsafe extern "win64" fn NtGdiEngDeleteSurface(handle: usize) -> BOOL {

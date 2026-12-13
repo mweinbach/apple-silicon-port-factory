@@ -44,13 +44,15 @@ pub use advisory::{
 
 pub(in crate::misc) mod ole_storage;
 pub use ole_storage::{
-    OleConvertIStorageToOLESTREAM, OleConvertIStorageToOLESTREAMEx,
+    GetDocumentBitStg, OleConvertIStorageToOLESTREAM, OleConvertIStorageToOLESTREAMEx,
     OleConvertOLESTREAMToIStorage, OleConvertOLESTREAMToIStorageEx, OleCreate, OleLoad,
-    ReadFmtUserTypeStg, SetConvertStg, WriteFmtUserTypeStg,
+    OpenOrCreateStream, ReadFmtUserTypeStg, ReadStringStream, SetConvertStg, SetDocumentBitStg,
+    WriteFmtUserTypeStg, WriteStringStream,
 };
-// @exports OleConvertIStorageToOLESTREAM OleConvertIStorageToOLESTREAMEx
+// @exports GetDocumentBitStg OleConvertIStorageToOLESTREAM OleConvertIStorageToOLESTREAMEx
 // @exports OleConvertOLESTREAMToIStorage OleConvertOLESTREAMToIStorageEx OleCreate OleLoad
-// @exports ReadFmtUserTypeStg SetConvertStg WriteFmtUserTypeStg
+// @exports OpenOrCreateStream ReadFmtUserTypeStg ReadStringStream SetConvertStg SetDocumentBitStg
+// @exports WriteFmtUserTypeStg WriteStringStream
 
 pub(in crate::misc) mod registry;
 pub use registry::{
@@ -135,13 +137,13 @@ pub(super) mod moniker;
 pub use moniker::{
     BindMoniker, CoGetObject, CreateAntiMoniker, CreateBindCtx, CreateClassMoniker, CreateFileMoniker,
     CreateGenericComposite, CreateItemMoniker, CreateObjrefMoniker, CreatePointerMoniker, DestroyRunningObjectTable,
-    GetRunningObjectTable, IsValidInterface, MkParseDisplayName, MonikerCommonPrefixWith,
-    MonikerRelativePathTo,
+    GetRunningObjectTable, IsValidIid, IsValidInterface, IsValidPtrIn, IsValidPtrOut,
+    MkParseDisplayName, MonikerCommonPrefixWith, MonikerRelativePathTo,
 };
 // @exports BindMoniker CoGetObject CreateAntiMoniker CreateBindCtx CreateClassMoniker
 // @exports CreateFileMoniker CreateGenericComposite CreateItemMoniker CreateObjrefMoniker CreatePointerMoniker
-// @exports DestroyRunningObjectTable GetRunningObjectTable IsValidInterface MkParseDisplayName
-// @exports MonikerCommonPrefixWith MonikerRelativePathTo
+// @exports DestroyRunningObjectTable GetRunningObjectTable IsValidIid IsValidInterface IsValidPtrIn
+// @exports IsValidPtrOut MkParseDisplayName MonikerCommonPrefixWith MonikerRelativePathTo
 
 pub(crate) mod marshal;
 pub use marshal::{

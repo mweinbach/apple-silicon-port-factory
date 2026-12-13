@@ -722,6 +722,35 @@ pub unsafe extern "win64" fn EnumServiceGroupW(
     )
 }
 
+pub unsafe extern "win64" fn EnumServiceGroupA(
+    manager: HANDLE,
+    types: u32,
+    states: u32,
+    buffer: *mut u8,
+    capacity: u32,
+    needed: *mut u32,
+    returned: *mut u32,
+    resume: *mut u32,
+    group: LPCSTR,
+) -> BOOL {
+    enumerate(
+        manager,
+        0,
+        types,
+        states,
+        Page {
+            buffer,
+            capacity,
+            needed,
+            returned,
+            resume,
+            kind: Enumeration::Group,
+        },
+        group,
+        false,
+    )
+}
+
 pub unsafe extern "win64" fn EnumServicesStatusExA(
     manager: HANDLE,
     level: u32,
@@ -1526,6 +1555,69 @@ mod tests {
                 dependent_entries(&root, &[root.clone(), other]),
                 Ok(vec![1])
             );
+        }
+    }
+
+    #[test]
+    fn enum_service_group_ansi_filters_and_handles_unaligned_output() {
+        unsafe {
+            let f = Fixture::new();
+            let (mut needed, mut returned) = (0u32, 0u32);
+            let grp = encode(&GROUP.to_ascii_lowercase(), false);
+            assert_eq!(
+                EnumServiceGroupA(
+                    f.manager,
+                    0x30,
+                    2, // SERVICE_INACTIVE selects just ROOT.
+                    null_mut(),
+                    0,
+                    &mut needed,
+                    &mut returned,
+                    null_mut(),
+                    grp.as_ptr(),
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), ERROR_MORE_DATA);
+            assert!(needed >= 48);
+            let mut raw = vec![0xa5u8; needed as usize + 2];
+            let p = raw.as_mut_ptr().add(1);
+            assert_eq!(
+                EnumServiceGroupA(
+                    f.manager,
+                    0x30,
+                    2, // SERVICE_INACTIVE selects just ROOT.
+                    p,
+                    needed,
+                    &mut needed,
+                    &mut returned,
+                    null_mut(),
+                    grp.as_ptr(),
+                ),
+                TRUE
+            );
+            assert_eq!(returned, 1);
+            assert_eq!(
+                crate::strings::from_ansi(p.cast::<LPCSTR>().read_unaligned()),
+                ROOT
+            );
+            assert_eq!(raw[needed as usize + 1], 0xa5);
+            let missing = b"NoSuchGroup\0";
+            assert_eq!(
+                EnumServiceGroupA(
+                    f.manager,
+                    0x30,
+                    2, // SERVICE_INACTIVE selects just ROOT.
+                    p,
+                    needed,
+                    &mut needed,
+                    &mut returned,
+                    null_mut(),
+                    missing.as_ptr(),
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), ERROR_SERVICE_DOES_NOT_EXIST);
         }
     }
 }

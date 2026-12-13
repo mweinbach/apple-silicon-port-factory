@@ -184,6 +184,19 @@ fn current(id: u32) -> Result<Arc<Frame>, u32> {
     Ok(frame)
 }
 
+/// SkipPointerFrameMessages operates on the last retrieved frame, including
+/// siblings with different pointer IDs. The caller may still read its history.
+pub(crate) fn discard_pointer_frame(id: u32) -> BOOL {
+    let frame = match current(id) {
+        Ok(frame) => frame,
+        Err(code) => return fail(code),
+    };
+    if frame.contacts.len() > 1 {
+        message::current_queue().discard_pointer_frame(&frame);
+    }
+    TRUE
+}
+
 pub(super) unsafe fn pointer_type(id: u32, out: *mut u32) -> BOOL {
     if out.is_null() {
         return fail(INVALID);

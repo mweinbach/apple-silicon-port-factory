@@ -17,7 +17,33 @@ use crate::types::err::*;
 use crate::types::*;
 use crate::va::{win64_varargs_thunk, VaList};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+mod timers;
+pub use timers::{
+    CreateWaitEvent, CreateWaitEventBinding, CreateWaitTimer, DeRegisterWaitEventBinding,
+    DeRegisterWaitEventBindingSelf, DeRegisterWaitEventsTimers, DeRegisterWaitEventsTimersSelf,
+    DebugPrintWaitWorkerThreads, ListEntry, MprSetupProtocolEnum, MprSetupProtocolFree,
+    QueueWorkItem, RegisterWaitEventBinding, RegisterWaitEventsTimers, SetIoCompletionProc,
+    UpdateWaitTimer, WTFreeEvent, WTFreeTimer, WtEventEntry, WtTimerEntry, WtWorkItem,
+    MPR_PROTOCOL_0,
+};
+// @exports CreateWaitEventBinding CreateWaitTimer DeRegisterWaitEventBinding
+// @exports DeRegisterWaitEventBindingSelf DeRegisterWaitEventsTimers DeRegisterWaitEventsTimersSelf
+// @exports DebugPrintWaitWorkerThreads MprSetupProtocolEnum MprSetupProtocolFree QueueWorkItem
+// @exports RegisterWaitEventBinding RegisterWaitEventsTimers SetIoCompletionProc UpdateWaitTimer
+// @exports WTFreeEvent WTFreeTimer
+
+// CreateWaitEvent takes 10 parameters (2 stack slots past x7); bridge it on aarch64.
+crate::win64_bridge!(fn CreateWaitEvent(
+    HANDLE, *mut c_void, BOOL, BOOL, LPCSTR, BOOL, usize, LPVOID, DWORD, BOOL
+) -> *mut WtEventEntry);
+const CREATE_WAIT_EVENT_ENTRY: crate::Ptr = crate::Ptr(crate::bridge_entry!(CreateWaitEvent));
+
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "CreateWaitEvent",
+        ptr: CREATE_WAIT_EVENT_ENTRY,
+    },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 // ---------------------------------------------------------------------------

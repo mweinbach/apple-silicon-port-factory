@@ -70,7 +70,7 @@ pub unsafe extern "win64" fn DwmModifyPreviousDxFrameDuration(
     E_NOTIMPL
 }
 
-static SCHEDULE: AtomicBool = AtomicBool::new(false);
+pub(super) static SCHEDULE: AtomicBool = AtomicBool::new(false);
 
 /// Guest DWM work runs synchronously. Give *only* that work the same
 /// priority as AVRT's Window Manager class, even if another guest thread
@@ -94,7 +94,7 @@ extern "C" {
     fn pthread_override_qos_class_end_np(override_obj: *mut std::ffi::c_void) -> libc::c_int;
 }
 
-pub(super) struct Override {
+pub(crate) struct Override {
     #[cfg(target_vendor = "apple")]
     handle: std::ptr::NonNull<std::ffi::c_void>,
 }
@@ -121,7 +121,7 @@ impl Override {
     }
 
     pub(super) fn enter() -> Option<Self> {
-        if !SCHEDULE.load(Ordering::Acquire) {
+        if !super::mmcss_enabled() {
             return None;
         }
         let guard = Self::start();

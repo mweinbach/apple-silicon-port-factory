@@ -6,7 +6,7 @@ use super::{ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
 use crate::strings::{read_wide_units_z, wupper};
 use crate::types::{DWORD, LPCWSTR};
 
-const UNC: DWORD = 4096;
+pub(super) const UNC: DWORD = 4096;
 const UNC_WITH_WILDCARD: DWORD = UNC | WILDCARD;
 pub(super) const UNC_COMPUTER: DWORD = 4144;
 const UNC_WILDCARD: DWORD = 4145;

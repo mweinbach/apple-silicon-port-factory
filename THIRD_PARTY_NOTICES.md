@@ -64,9 +64,12 @@ public-domain SQLite 3.54.1 ABI structures in Wine's `include/winsqlite/winsqlit
 The NT file, process, thread and environment providers also use Wine's
 `dlls/ntdll/` and `server/` as behavior references. WineD3D dispatch follows
 `include/wine/wined3d.h` and `dlls/wined3d/{cs,device}.c`. Event Log declarations
-were checked against `include/winevt.h`.
+were checked against `include/winevt.h`. The exception replacement pass also
+uses Wine's `include/d3dx9mesh.h`, DirectShow IDL, service definitions and
+`dlls/{ntdll,win32u,user32,gdi32,setupapi,quartz,rpcrt4}` for API behavior
+and layout. File-level notices identify the relevant upstream contributors.
 
-### ReactOS (adapted shell helper behaviors)
+### ReactOS (shell helpers and runtime references)
 
 - **Upstream:** https://github.com/reactos/reactos
 - **Copyright:** Copyright (c) 2023–2026 Katayama Hirofumi MZ (`LGPL-2.0-or-later`) and
@@ -78,15 +81,25 @@ were checked against `include/winevt.h`.
   `crates/win32-rt/src/misc/shlwapi/{assoc/compat.rs,assoc/source.rs,client.rs,context.rs,description.rs,folder.rs,legacy.rs,property.rs,property/profile.rs,wine_msgbox.rs,zones.rs}`
   and `crates/win32-rt/src/misc/shcore/policies.rs` are adapted from ReactOS's
   `dll/win32/shlwapi/{appcompat.c,querysrc.cpp,propbag.cpp,policy.cpp,utils.cpp,zonechk.c,ordinal.c,assoc.c}`
-  and `sdk/include/reactos/*` into Rust. In other modules (such as `gdi32/`, `imm32/`,
-  `msctf/`, `shell32/`, `uxtheme/`, `win32u/`, `imagehlp/`, and `ntdll/`), ReactOS and
-  System Informer (`phnt`) headers/tests were consulted for Windows ABI declarations only,
-  with no upstream code copied.
+  and `sdk/include/reactos/*` into Rust.
+- Other ABI and behavior references include ReactOS `sdk/lib/rtl`,
+  `dll/win32/kernel32/client`, `sdk/lib/dnslib` and `win32ss` for the NT
+  range and stream APIs, file identity, console, DNS string conversion, IME
+  and window handling. System Informer [phnt](https://github.com/winsiderss/systeminformer/tree/master/phnt/include)
+  and DynamoRIO [Dr. Memory](https://github.com/DynamoRIO/drmemory/tree/master/drsyscall)
+  provide additional signature references. The implementations use the guest's
+  own object, file and message models.
 - For `crates/win32-rt/src/ntdll/extra_local.rs`, the CSR capture layout, Unicode
   transform and heap validation also use ReactOS
   `subsystems/csr/csrlib/capture.c` and `sdk/lib/rtl/{encode,heap}.c` as behavior
   references, alongside System Informer `phnt/include/{ntcsr,ntrtl}.h` and
   Geoff Chappell’s notes on the CSR capture header.
+
+The local registry transaction implementation in `crates/win32-rt/src/ntdll/rxact.rs`
+and `advapi32/registry_native_write.rs` follows the layouts and transaction
+protocol in [ReactOS rxact.c](https://github.com/reactos/reactos/blob/master/sdk/lib/rtl/rxact.c).
+Copyright 2014 Timo Kreuzer. The [MIT permission notice and disclaimer](LICENSE-MIT)
+apply to that upstream work.
 
 ### Khronos Vulkan Registry declarations (via Wine 12)
 

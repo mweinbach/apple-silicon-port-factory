@@ -76,7 +76,7 @@ pub unsafe extern "win64" fn SdbGetDatabaseInformation(pdb: HANDLE, info: *mut u
     }
     let meta = apphelp_state()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .pdbs
         .get(&(pdb as usize))
         .and_then(PdbData::metadata);
@@ -86,7 +86,41 @@ pub unsafe extern "win64" fn SdbGetDatabaseInformation(pdb: HANDLE, info: *mut u
     if let Some(text) = description {
         descriptions()
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(text.as_ptr() as usize, text);
+    }
+    std::ptr::copy_nonoverlapping(prefix.as_ptr(), info, prefix.len());
+    TRUE
+}
+
+pub unsafe extern "win64" fn SdbGetDatabaseInformationByName(
+    path: LPCWSTR,
+    info: *mut u8,
+) -> BOOL {
+    if inaccessible(info as usize, 40, true).is_some() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let Ok(win_path) = crate::kernel32::memory::read_terminated_text(path as usize, true, 32768)
+    else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    let pdb = match read_sdb(&win_path, 0) {
+        Ok(db) => db,
+        Err(code) => {
+            set_last_error(code);
+            return FALSE;
+        }
+    };
+    let Some((prefix, description)) = pdb.metadata() else {
+        set_last_error(ERROR_INVALID_DATA);
+        return FALSE;
+    };
+    if let Some(text) = description {
+        descriptions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(text.as_ptr() as usize, text);
     }
     std::ptr::copy_nonoverlapping(prefix.as_ptr(), info, prefix.len());
@@ -100,12 +134,121 @@ pub unsafe extern "win64" fn SdbFreeDatabaseInformation(info: *mut u8) {
     let string = info.add(16).cast::<usize>();
     if descriptions()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .remove(&string.read_unaligned())
         .is_some()
     {
         string.write_unaligned(0);
     }
+}
+
+// Win64 APPHELP_DATA layout per Microsoft Learn (tagAPPHELP_DATA / SdbReadApphelpDetailsData).
+#[allow(dead_code)]
+#[repr(C)]
+struct ApphelpData {
+    dw_flags: u32,
+    dw_severity: u32,
+    dw_html_help_id: u32,
+    sz_app_name: *const u16,
+    tr_exe: u32,
+    sz_url: *const u16,
+    sz_link: *const u16,
+    sz_app_title: *const u16,
+    sz_contact: *const u16,
+    sz_details: *const u16,
+    dw_data: u32,
+    b_sp_entry: BOOL,
+}
+const _: () = assert!(std::mem::size_of::<ApphelpData>() == 80);
+const _: () = assert!(std::mem::offset_of!(ApphelpData, dw_html_help_id) == 8);
+const _: () = assert!(std::mem::offset_of!(ApphelpData, sz_app_name) == 16);
+const _: () = assert!(std::mem::offset_of!(ApphelpData, tr_exe) == 24);
+const _: () = assert!(std::mem::offset_of!(ApphelpData, sz_url) == 32);
+const _: () = assert!(std::mem::offset_of!(ApphelpData, sz_details) == 64);
+const _: () = assert!(std::mem::offset_of!(ApphelpData, b_sp_entry) == 76);
+
+impl PdbData {
+    fn find_apphelp_entry(&self, html_help_id: u32) -> Option<u32> {
+        let root = self.find_child(TAGID_ROOT, TAG_DATABASE)?;
+        let scan = |parent: u32| -> Option<u32> {
+            let mut cur = self.first_child(parent);
+            while cur != TAGID_NULL {
+                if self.tag_at(cur) == TAG_APPHELP
+                    && self
+                        .find_child(cur, TAG_HTMLHELPID)
+                        .is_some_and(|id| self.read_dword(id, !html_help_id) == html_help_id)
+                {
+                    return Some(cur);
+                }
+                cur = self.next_child(parent, cur);
+            }
+            None
+        };
+        if let Some(found) = scan(root) {
+            return Some(found);
+        }
+        let lib = self.find_child(root, TAG_LIBRARY)?;
+        scan(lib)
+    }
+}
+
+// Microsoft Learn SdbReadApphelpDetailsData: looks up the TAG_APPHELP record
+// matching pData->dwHTMLHelpID in an open Apphelp details PDB. Returned wide
+// string pointers borrow from the open PDB cache until SdbCloseDatabase.
+pub unsafe extern "win64" fn SdbReadApphelpDetailsData(pdb: HANDLE, data: *mut u8) -> BOOL {
+    if pdb.is_null()
+        || inaccessible(data as usize, 80, false).is_some()
+        || inaccessible(data as usize, 80, true).is_some()
+    {
+        return FALSE;
+    }
+    let mut raw = [0u8; 80];
+    std::ptr::copy_nonoverlapping(data, raw.as_mut_ptr(), 80);
+    let html_help_id = le_u32(&raw, 8).unwrap();
+    if html_help_id == 0 {
+        return FALSE;
+    }
+    let mut state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(db) = state.pdbs.get_mut(&(pdb as usize)) else {
+        return FALSE;
+    };
+    let Some(entry) = db.find_apphelp_entry(html_help_id) else {
+        return FALSE;
+    };
+    if let Some(tag) = db.find_child(entry, TAG_FLAGS) {
+        let flags = db.read_dword(tag, 0);
+        raw[0..4].copy_from_slice(&flags.to_le_bytes());
+    }
+    if let Some(tag) = db.find_child(entry, TAG_PROBLEMSEVERITY) {
+        let severity = db.read_dword(tag, 0);
+        raw[4..8].copy_from_slice(&severity.to_le_bytes());
+    }
+    if let Some(tag) = db.find_child(entry, TAG_APP_NAME) {
+        let ptr = db.get_string_ptr(tag) as usize;
+        raw[16..24].copy_from_slice(&ptr.to_le_bytes());
+    }
+    let link_node = db.find_child(entry, TAG_LINK);
+    let url_tag = link_node
+        .and_then(|l| db.find_child(l, TAG_LINK_URL))
+        .or_else(|| db.find_child(entry, TAG_LINK_URL));
+    let link_tag = link_node
+        .and_then(|l| db.find_child(l, TAG_LINK_TEXT))
+        .or_else(|| db.find_child(entry, TAG_LINK_TEXT));
+    let title_tag = db.find_child(entry, TAG_APPHELP_TITLE);
+    let contact_tag = db.find_child(entry, TAG_APPHELP_CONTACT);
+    let details_tag = db.find_child(entry, TAG_APPHELP_DETAILS);
+    for (slot, tag) in [
+        (32usize, url_tag),
+        (40, link_tag),
+        (48, title_tag),
+        (56, contact_tag),
+        (64, details_tag),
+    ] {
+        let ptr = tag.map_or(0usize, |t| db.get_string_ptr(t) as usize);
+        raw[slot..slot + 8].copy_from_slice(&ptr.to_le_bytes());
+    }
+    std::ptr::copy_nonoverlapping(raw.as_ptr(), data, 80);
+    TRUE
 }
 
 #[cfg(test)]
@@ -171,5 +314,146 @@ mod tests {
             assert_eq!(le_u64(&buf, 17), Some(0));
             SdbFreeDatabaseInformation(out);
         }
+    }
+
+    #[test]
+    fn database_info_by_name_and_apphelp_details_validate_and_read() {
+        let dir = std::env::temp_dir().join(format!("apphelp_info_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _mount = crate::path::tests::scoped_mount_for_test(r"Q:\apphelp-info", &dir);
+
+        // Build an Apphelp details SDB with TAG_DATABASE -> TAG_NAME, TAG_DATABASE_ID,
+        // and TAG_APPHELP (HTMLHELPID=77, FLAGS=3, PROBLEMSEVERITY=5, APP_NAME,
+        // APPHELP_TITLE, APPHELP_CONTACT, APPHELP_DETAILS, TAG_LINK(URL, TEXT)).
+        let mut st_items = Vec::new();
+        let mut add_str = |s: &str| -> u32 {
+            let rel = (st_items.len() as u32) + 6;
+            let mut raw = Vec::new();
+            for u in to_wide_z(s) {
+                raw.extend_from_slice(&u.to_le_bytes());
+            }
+            st_items.extend_from_slice(&TAG_STRINGTABLE_ITEM.to_le_bytes());
+            st_items.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            st_items.extend_from_slice(&raw);
+            rel
+        };
+        let s_db = add_str("ApphelpDetailsDB");
+        let s_app = add_str("OldApp");
+        let s_title = add_str("Known Compatibility Issue");
+        let s_contact = add_str("Vendor Support");
+        let s_details = add_str("Please update to version 2.");
+        let s_url = add_str("https://example.invalid/help");
+        let s_link = add_str("More information");
+
+        let mut link_body = Vec::new();
+        link_body.extend_from_slice(&TAG_LINK_URL.to_le_bytes());
+        link_body.extend_from_slice(&s_url.to_le_bytes());
+        link_body.extend_from_slice(&TAG_LINK_TEXT.to_le_bytes());
+        link_body.extend_from_slice(&s_link.to_le_bytes());
+
+        let mut ah_body = Vec::new();
+        ah_body.extend_from_slice(&TAG_HTMLHELPID.to_le_bytes());
+        ah_body.extend_from_slice(&77u32.to_le_bytes());
+        ah_body.extend_from_slice(&TAG_FLAGS.to_le_bytes());
+        ah_body.extend_from_slice(&3u32.to_le_bytes());
+        ah_body.extend_from_slice(&TAG_PROBLEMSEVERITY.to_le_bytes());
+        ah_body.extend_from_slice(&5u32.to_le_bytes());
+        ah_body.extend_from_slice(&TAG_APP_NAME.to_le_bytes());
+        ah_body.extend_from_slice(&s_app.to_le_bytes());
+        ah_body.extend_from_slice(&TAG_APPHELP_TITLE.to_le_bytes());
+        ah_body.extend_from_slice(&s_title.to_le_bytes());
+        ah_body.extend_from_slice(&TAG_APPHELP_CONTACT.to_le_bytes());
+        ah_body.extend_from_slice(&s_contact.to_le_bytes());
+        ah_body.extend_from_slice(&TAG_APPHELP_DETAILS.to_le_bytes());
+        ah_body.extend_from_slice(&s_details.to_le_bytes());
+        ah_body.extend_from_slice(&TAG_LINK.to_le_bytes());
+        ah_body.extend_from_slice(&(link_body.len() as u32).to_le_bytes());
+        ah_body.extend_from_slice(&link_body);
+
+        let mut db_body = Vec::new();
+        db_body.extend_from_slice(&TAG_NAME.to_le_bytes());
+        db_body.extend_from_slice(&s_db.to_le_bytes());
+        db_body.extend_from_slice(&TAG_DATABASE_ID.to_le_bytes());
+        db_body.extend_from_slice(&16u32.to_le_bytes());
+        db_body.extend_from_slice(&[0x42; 16]);
+        db_body.extend_from_slice(&TAG_APPHELP.to_le_bytes());
+        db_body.extend_from_slice(&(ah_body.len() as u32).to_le_bytes());
+        db_body.extend_from_slice(&ah_body);
+
+        let mut bytes = PdbData::empty().bytes;
+        bytes.extend_from_slice(&TAG_DATABASE.to_le_bytes());
+        bytes.extend_from_slice(&(db_body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&db_body);
+        bytes.extend_from_slice(&TAG_STRINGTABLE.to_le_bytes());
+        bytes.extend_from_slice(&(st_items.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&st_items);
+
+        let file = dir.join("details.sdb");
+        std::fs::write(&file, &bytes).unwrap();
+        let wpath = to_wide_z(r"Q:\apphelp-info\details.sdb");
+        let missing = to_wide_z(r"Q:\apphelp-info\missing.sdb");
+
+        unsafe {
+            let mut meta = [0x66u8; 46];
+            let out = meta.as_mut_ptr().add(1);
+            assert_eq!(SdbGetDatabaseInformationByName(missing.as_ptr(), out), FALSE);
+            assert_eq!(meta, [0x66; 46]);
+            assert_eq!(SdbGetDatabaseInformationByName(wpath.as_ptr(), out), TRUE);
+            assert_eq!(le_u32(&meta, 1), Some(1));
+            assert_eq!(le_u32(&meta, 5), Some(2));
+            assert_eq!(le_u32(&meta, 9), Some(1));
+            assert_eq!(&meta[25..41], &[0x42; 16]);
+            assert_eq!((meta[0], meta[41]), (0x66, 0x66));
+            let name_ptr = le_u64(&meta, 17).unwrap() as LPCWSTR;
+            assert_eq!(crate::strings::read_wide_z(name_ptr, 32), "ApphelpDetailsDB");
+            SdbFreeDatabaseInformation(out);
+            assert_eq!(le_u64(&meta, 17), Some(0));
+
+            let pdb = SdbOpenApphelpDetailsDatabase(wpath.as_ptr());
+            assert!(!pdb.is_null());
+            let mut detail_buf = [0u8; 82];
+            detail_buf[0] = 0xAA;
+            detail_buf[81] = 0xBB;
+            let data = detail_buf.as_mut_ptr().add(1);
+            // Missing id (0 or 99) leaves buffer untouched.
+            assert_eq!(SdbReadApphelpDetailsData(pdb, data), FALSE);
+            detail_buf[9..13].copy_from_slice(&99u32.to_le_bytes());
+            assert_eq!(SdbReadApphelpDetailsData(pdb, data), FALSE);
+            // Matching id (77) populates pointers.
+            detail_buf[9..13].copy_from_slice(&77u32.to_le_bytes());
+            assert_eq!(SdbReadApphelpDetailsData(pdb, data), TRUE);
+            assert_eq!(le_u32(&detail_buf, 1), Some(3));
+            assert_eq!(le_u32(&detail_buf, 5), Some(5));
+            assert_eq!(
+                crate::strings::read_wide_z(le_u64(&detail_buf, 17).unwrap() as LPCWSTR, 32),
+                "OldApp"
+            );
+            assert_eq!(
+                crate::strings::read_wide_z(le_u64(&detail_buf, 33).unwrap() as LPCWSTR, 64),
+                "https://example.invalid/help"
+            );
+            assert_eq!(
+                crate::strings::read_wide_z(le_u64(&detail_buf, 41).unwrap() as LPCWSTR, 32),
+                "More information"
+            );
+            assert_eq!(
+                crate::strings::read_wide_z(le_u64(&detail_buf, 49).unwrap() as LPCWSTR, 64),
+                "Known Compatibility Issue"
+            );
+            assert_eq!(
+                crate::strings::read_wide_z(le_u64(&detail_buf, 57).unwrap() as LPCWSTR, 32),
+                "Vendor Support"
+            );
+            assert_eq!(
+                crate::strings::read_wide_z(le_u64(&detail_buf, 65).unwrap() as LPCWSTR, 64),
+                "Please update to version 2."
+            );
+            assert_eq!((detail_buf[0], detail_buf[81]), (0xAA, 0xBB));
+            assert_eq!(SdbReadApphelpDetailsData(NULL, data), FALSE);
+            SdbCloseDatabase(pdb);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

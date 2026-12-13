@@ -1792,20 +1792,30 @@ impl Drop for Incoming {
     }
 }
 
-unsafe fn window(
+unsafe fn window_aligned(
     flags: *const u32,
     buffer: *mut u8,
     write: bool,
+    align: usize,
     size: usize,
 ) -> WireResult<*mut u8> {
     let available = buffer_limit(flags, buffer, write)?;
-    let pad = buffer.align_offset(4);
+    let pad = buffer.align_offset(align);
     if pad + size > available {
         return Err(INVALID_BOUND);
     }
     let at = buffer.wrapping_add(pad);
     check(at, size, write)?;
     Ok(at)
+}
+
+unsafe fn window(
+    flags: *const u32,
+    buffer: *mut u8,
+    write: bool,
+    size: usize,
+) -> WireResult<*mut u8> {
+    window_aligned(flags, buffer, write, 4, size)
 }
 
 unsafe fn marshal_bytes(
@@ -1935,6 +1945,120 @@ pub unsafe extern "win64" fn WdtpInterfacePointer_UserUnmarshal(
         WdtpInterfacePointer_UserUnmarshal,
         buffer,
         unmarshal_bytes(flags, buffer, out, iid)
+    )
+}
+
+// NDR64 conformant MInterfacePointer: 8-byte aligned u64 max_count followed by
+// u32 ulCntData and the serialized OBJREF payload ([MS-RPCE] 2.2.5.3.4).
+unsafe fn marshal_bytes64(
+    flags: *const u32,
+    context: u32,
+    buffer: *mut u8,
+    object: *mut c_void,
+    iid: *const Guid,
+) -> WireResult<*mut u8> {
+    if object.is_null() {
+        return Ok(buffer);
+    }
+    let Ok(iid) = iid_at(iid) else {
+        return Ok(buffer);
+    };
+    let Ok((record, packet)) =
+        Record::prepare(iid, object, context, null_mut(), 0, Marshaler::Automatic)
+    else {
+        return Ok(buffer);
+    };
+    let mut bytes = [0u8; MAX_RECORD_BYTES];
+    let len = record.encode(&mut bytes);
+    let at = window_aligned(flags, buffer, true, 8, 12 + len)?;
+    packet.publish().map_err(|hr| hr as u32)?;
+    at.cast::<u64>().write_unaligned(len as u64);
+    at.add(8).cast::<u32>().write_unaligned(len as u32);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.add(12), len);
+    Ok(at.add(12 + len))
+}
+
+unsafe fn unmarshal_bytes64(
+    flags: *const u32,
+    buffer: *mut u8,
+    out: *mut *mut c_void,
+    iid: *const Guid,
+) -> WireResult<*mut u8> {
+    let at = window_aligned(flags, buffer, false, 8, 12)?;
+    let max_count = at.cast::<u64>().read_unaligned();
+    let len = at.add(8).cast::<u32>().read_unaligned();
+    if max_count != u64::from(len)
+        || !matches!(
+            len as usize,
+            OBJREF_BYTES | FTM_BYTES | MONIKER_BYTES | MAX_RECORD_BYTES
+        )
+    {
+        return Err(BAD_STUB);
+    }
+    let len = len as usize;
+    window_aligned(flags, buffer, false, 8, 12 + len)?;
+    validate(out, true).map_err(|hr| hr as u32)?;
+    let previous = out.read_unaligned();
+    if !previous.is_null() {
+        method(previous, 2).map_err(|hr| hr as u32)?;
+    }
+    let iid = iid_at(iid).map_err(|hr| hr as u32)?;
+    let object = Record::decode(std::slice::from_raw_parts(at.add(12), len))
+        .and_then(|record| record.unmarshal(iid))
+        .map_err(|hr| hr as u32)?;
+    validate(out, true).map_err(|hr| hr as u32)?;
+    if out.read_unaligned() != previous {
+        return Err(BAD_STUB);
+    }
+    out.write_unaligned(object.into_raw());
+    if !previous.is_null() {
+        com_call_release(previous);
+    }
+    Ok(at.add(12 + len))
+}
+
+pub unsafe extern "win64" fn WdtpInterfacePointer_UserSize64(
+    _flags: *const u32,
+    real_flags: u32,
+    start: u32,
+    object: *mut c_void,
+    iid: *const Guid,
+) -> u32 {
+    let mut bytes = 0;
+    if CoGetMarshalSizeMax(&mut bytes, iid, object, real_flags & 0xffff, null_mut(), 0) != S_OK {
+        return start;
+    }
+    let size = start
+        .checked_next_multiple_of(8)
+        .and_then(|n| n.checked_add(12 + bytes))
+        .ok_or(INVALID_BOUND);
+    checked!(WdtpInterfacePointer_UserSize64, start, size)
+}
+
+pub unsafe extern "win64" fn WdtpInterfacePointer_UserMarshal64(
+    flags: *const u32,
+    real_flags: u32,
+    buffer: *mut u8,
+    object: *mut c_void,
+    iid: *const Guid,
+) -> *mut u8 {
+    checked!(
+        WdtpInterfacePointer_UserMarshal64,
+        buffer,
+        marshal_bytes64(flags, real_flags & 0xffff, buffer, object, iid)
+    )
+}
+
+pub unsafe extern "win64" fn WdtpInterfacePointer_UserUnmarshal64(
+    flags: *const u32,
+    buffer: *mut u8,
+    out: *mut *mut c_void,
+    iid: *const Guid,
+) -> *mut u8 {
+    checked!(
+        WdtpInterfacePointer_UserUnmarshal64,
+        buffer,
+        unmarshal_bytes64(flags, buffer, out, iid)
     )
 }
 
@@ -3440,6 +3564,60 @@ mod tests {
             assert_eq!(com_call_release(no_marshal), 0);
             assert_eq!(com_call_release(object), 0);
             assert_eq!(com_call_release(stream), 0);
+        });
+    }
+
+    #[test]
+    fn wdtp_interface_pointer_64_roundtrips_and_validates_ndr64_header() {
+        apartment(2, || unsafe {
+            let object = test_object(false, false);
+            let flags = MSHCTX_INPROC;
+            let size = WdtpInterfacePointer_UserSize64(&flags, MSHCTX_INPROC, 1, object, &OTHER);
+            assert_eq!(size, 8 + 12 + OBJREF_BYTES as u32);
+            assert_eq!(
+                WdtpInterfacePointer_UserSize64(&flags, MSHCTX_INPROC, 5, null_mut(), &OTHER),
+                5
+            );
+            let mut storage = [0xccu64; 32];
+            let base = storage.as_mut_ptr().cast::<u8>();
+            let end = WdtpInterfacePointer_UserMarshal64(
+                &flags,
+                MSHCTX_INPROC,
+                base.add(1),
+                object,
+                &OTHER,
+            );
+            assert_eq!(end, base.add(8 + 12 + OBJREF_BYTES));
+            assert_eq!(base.add(8).cast::<u64>().read_unaligned(), OBJREF_BYTES as u64);
+            assert_eq!(base.add(16).cast::<u32>().read_unaligned(), OBJREF_BYTES as u32);
+            let mut slot = [0xa5u8; 10];
+            let out = slot.as_mut_ptr().add(1).cast::<*mut c_void>();
+            out.write_unaligned(null_mut());
+            let end2 = WdtpInterfacePointer_UserUnmarshal64(&flags, base.add(1), out, &OTHER);
+            assert_eq!(end2, end);
+            let returned = out.read_unaligned();
+            assert_eq!(returned, object);
+            assert_eq!((slot[0], slot[9]), (0xa5, 0xa5));
+            WdtpInterfacePointer_UserFree(returned);
+            // Mismatched max_count vs ulCntData must fail cleanly.
+            base.add(8).cast::<u64>().write_unaligned((OBJREF_BYTES + 1) as u64);
+            let mut bad_out = 0x123usize as *mut c_void;
+            assert_eq!(
+                unmarshal_bytes64(&flags, base.add(1), &mut bad_out, &OTHER),
+                Err(BAD_STUB)
+            );
+            assert_eq!(bad_out as usize, 0x123);
+            assert_eq!(
+                WdtpInterfacePointer_UserMarshal64(
+                    &flags,
+                    MSHCTX_INPROC,
+                    base.add(1),
+                    null_mut(),
+                    &OTHER
+                ),
+                base.add(1)
+            );
+            assert_eq!(com_call_release(object), 0);
         });
     }
 }

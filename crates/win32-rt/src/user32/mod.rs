@@ -96,6 +96,72 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         name: "#2582",
         ptr: crate::Ptr(crate::misc::win32u::NtUserScheduleDispatchNotification as *const ()),
     },
+    crate::Export {
+        name: "#2005",
+        ptr: crate::Ptr(window::set_child_window_no_activate as *const ()),
+    },
+    crate::Export {
+        name: "#2512",
+        ptr: crate::Ptr(misc::get_display_auto_rotation_preferences_by_process_id as *const ()),
+    },
+    crate::Export {
+        name: "#2541",
+        ptr: crate::Ptr(message::get_queue_status_readonly as *const ()),
+    },
+    crate::Export {
+        name: "#2656",
+        ptr: crate::Ptr(input::enable_mouse_in_pointer_for_window as *const ()),
+    },
+    crate::Export {
+        name: "#2703",
+        ptr: crate::Ptr(input::is_non_client_dpi_scaling_enabled as *const ()),
+    },
+    crate::Export {
+        name: "#2706",
+        ptr: crate::Ptr(input::is_window_broadcasting_dpi_to_children as *const ()),
+    },
+    crate::Export {
+        name: "#2709",
+        ptr: crate::Ptr(input::enable_window_gdi_scaled_dpi_message as *const ()),
+    },
+    crate::Export {
+        name: "#2710",
+        ptr: crate::Ptr(input::is_window_gdi_scaled_dpi_message_enabled as *const ()),
+    },
+    crate::Export {
+        name: "#2715",
+        ptr: crate::Ptr(window::logical_to_physical_dpi_point_for_window as *const ()),
+    },
+    crate::Export {
+        name: "#2716",
+        ptr: crate::Ptr(window::physical_to_logical_dpi_point_for_window as *const ()),
+    },
+];
+
+/// Fixed Wine 12 `user32.dll` ordinal slots for implemented exports (existing +
+/// desktop pass). Parent wires `ordinals: user32::ORDINALS` in `src/lib.rs`.
+pub static ORDINALS: &[(u16, &str)] = &[
+    (2005, "#2005"),
+    (2503, "DelegateInput"),
+    (2504, "UndelegateInput"),
+    (2512, "#2512"),
+    (2521, "GetProcessUIContextInformation"),
+    (2528, "IsThreadMessageQueueAttached"),
+    (2541, "#2541"),
+    (2546, "#2546"),
+    (2561, "#2561"),
+    (2582, "#2582"),
+    (2656, "#2656"),
+    (2665, "SetAdditionalForegroundBoostProcesses"),
+    (2689, "RegisterPrecisionTouchpadWindow"),
+    (2703, "#2703"),
+    (2704, "#2704"),
+    (2705, "#2705"),
+    (2706, "#2706"),
+    (2709, "#2709"),
+    (2710, "#2710"),
+    (2715, "#2715"),
+    (2716, "#2716"),
 ];
 const AUTO_EXPORTS: &[crate::Export] = include!(concat!(env!("OUT_DIR"), "/user32_exports.rs"));
 pub static EXPORTS: &[crate::Export] =
@@ -428,6 +494,7 @@ pub mod wm {
     pub const EXITSIZEMOVE: u32 = 0x0232;
     pub const DPICHANGED: u32 = 0x02E0;
     pub const HOTKEY: u32 = 0x0312;
+    pub const TOOLTIPDISMISS: u32 = 0x0345;
     pub const USER: u32 = 0x0400;
     pub const APP: u32 = 0x8000;
 }

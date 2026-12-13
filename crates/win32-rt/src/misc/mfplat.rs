@@ -32,6 +32,7 @@ mod dxgi_buffer;
 mod dxgi_manager;
 mod events;
 pub(crate) mod format_helpers;
+mod merit;
 pub(crate) mod mft_enum;
 mod presentation;
 pub(crate) mod representations;
@@ -72,6 +73,9 @@ pub use format_helpers::{
     MFCalculateBitmapImageSize, MFCreateVideoMediaTypeFromBitMapInfoHeaderEx, MFValidateMediaTypeSize,
 };
 // @exports MFCalculateBitmapImageSize MFCreateVideoMediaTypeFromBitMapInfoHeaderEx MFValidateMediaTypeSize
+
+pub use merit::MFGetMFTMerit;
+// @exports MFGetMFTMerit
 
 use std::ffi::c_void;
 

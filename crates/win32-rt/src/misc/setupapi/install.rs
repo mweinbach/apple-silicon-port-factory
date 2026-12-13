@@ -36,6 +36,19 @@ impl InstallParams {
             ..Default::default()
         }
     }
+
+    pub(super) fn fixed_class_params(&self, expected_function: u32) -> Result<&[u8], u32> {
+        let class = self.class.as_ref().ok_or(ERROR_NO_CLASSINSTALL_PARAMS)?;
+        match class {
+            ClassParams::Fixed(bytes)
+                if bytes.len() >= CLASS_HEADER
+                    && u32::from_le_bytes(bytes[4..8].try_into().unwrap()) == expected_function =>
+            {
+                Ok(bytes.as_slice())
+            }
+            _ => Err(ERROR_INVALID_PARAMETER),
+        }
+    }
 }
 
 // An embedded fixed-size field must terminate inside its own array. Preserve

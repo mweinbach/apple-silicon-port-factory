@@ -426,6 +426,131 @@ pub unsafe extern "win64" fn RtlValidateProcessHeaps() -> u8 {
     u8::from(status == STATUS_SUCCESS)
 }
 
+/// Reserve a 4-byte-aligned slice inside a `CSR_CAPTURE_BUFFER` without
+/// consuming a `PointerOffsetsArray` slot (NT 4 / Geoff Chappell
+/// `CsrAllocateCapturePointer`).
+pub unsafe extern "win64" fn CsrAllocateCapturePointer(
+    capture_buffer: *mut c_void,
+    length: u32,
+    pointer: *mut *mut c_void,
+) -> *mut c_void {
+    if !pointer.is_null() && writable(pointer.cast(), PTR_SIZE).is_ok() {
+        let _ = write(pointer.cast(), &0usize.to_le_bytes());
+    }
+    if capture_buffer.is_null() || length == 0 || writable(capture_buffer.cast(), HEADER_SIZE).is_err()
+    {
+        return null_mut();
+    }
+    let Ok(hdr) = read::<HEADER_SIZE>(capture_buffer.cast()) else {
+        return null_mut();
+    };
+    let header_size = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+    let buffer_end = usize::from_le_bytes(hdr[24..32].try_into().unwrap());
+    let Some(aligned) = length.checked_add(3).map(|v| v & !3) else {
+        return null_mut();
+    };
+    let base = capture_buffer as usize;
+    if let Some(meta) = capture_meta(base) {
+        let min_data = match (meta.max_pointers as usize)
+            .checked_mul(PTR_SIZE)
+            .and_then(|v| HEADER_SIZE.checked_add(v))
+            .and_then(|v| base.checked_add(v))
+        {
+            Some(v) => v,
+            None => return null_mut(),
+        };
+        if header_size > meta.total_size || buffer_end < min_data {
+            return null_mut();
+        }
+    }
+    let Some(end_limit) = base.checked_add(header_size) else {
+        return null_mut();
+    };
+    let Some(new_end) = buffer_end.checked_add(aligned as usize) else {
+        return null_mut();
+    };
+    if header_size < HEADER_SIZE
+        || buffer_end < base + HEADER_SIZE
+        || new_end > end_limit
+        || writable(buffer_end as *mut u8, aligned as usize).is_err()
+    {
+        return null_mut();
+    }
+    if write((base + 24) as *mut u8, &new_end.to_le_bytes()).is_err() {
+        return null_mut();
+    }
+    if !pointer.is_null() && writable(pointer.cast(), PTR_SIZE).is_ok() {
+        let _ = write(pointer.cast(), &buffer_end.to_le_bytes());
+    }
+    buffer_end as *mut c_void
+}
+
+unsafe fn csr_probe_common(
+    host: usize,
+    name: &str,
+    address: *mut c_void,
+    length: u32,
+    alignment: u32,
+    for_write: bool,
+) {
+    const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+    const STATUS_ACCESS_VIOLATION_U32: u32 = 0xC000_0005;
+    if length == 0 {
+        return;
+    }
+    let addr = address as usize;
+    let align = alignment as usize;
+    if align == 0 || !align.is_power_of_two() || (addr & (align - 1)) != 0 {
+        crate::unwind::raise_export_exception(
+            host,
+            "ntdll.dll",
+            name,
+            STATUS_DATATYPE_MISALIGNMENT,
+            &[],
+        );
+        return;
+    }
+    if addr == 0 || !memory::guest_io_accessible(addr, length as usize, for_write) {
+        crate::unwind::raise_export_exception(
+            host,
+            "ntdll.dll",
+            name,
+            STATUS_ACCESS_VIOLATION_U32,
+            &[u64::from(for_write), addr as u64],
+        );
+    }
+}
+
+pub unsafe extern "win64" fn CsrProbeForRead(
+    address: *mut c_void,
+    length: u32,
+    alignment: u32,
+) {
+    csr_probe_common(
+        CsrProbeForRead as *const () as usize,
+        "CsrProbeForRead",
+        address,
+        length,
+        alignment,
+        false,
+    );
+}
+
+pub unsafe extern "win64" fn CsrProbeForWrite(
+    address: *mut c_void,
+    length: u32,
+    alignment: u32,
+) {
+    csr_probe_common(
+        CsrProbeForWrite as *const () as usize,
+        "CsrProbeForWrite",
+        address,
+        length,
+        alignment,
+        true,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,6 +801,36 @@ mod tests {
             assert!(heap::free(block));
             assert!(RtlDestroyHeap(h).is_null());
             assert_eq!(RtlValidateProcessHeaps(), 1);
+        }
+    }
+
+    #[test]
+    fn csr_allocate_capture_pointer_and_probes_behave_safely() {
+        unsafe {
+            let _: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> *mut c_void =
+                CsrAllocateCapturePointer;
+            let _: unsafe extern "win64" fn(*mut c_void, u32, u32) = CsrProbeForRead;
+            let _: unsafe extern "win64" fn(*mut c_void, u32, u32) = CsrProbeForWrite;
+
+            let cap = CsrAllocateCaptureBuffer(0, 16);
+            assert!(!cap.is_null());
+            let mut out: *mut c_void = null_mut();
+            let p1 = CsrAllocateCapturePointer(cap, 5, &mut out);
+            assert!(!p1.is_null());
+            assert_eq!(p1, out);
+            // 5 bytes rounds to 8, leaving 8 bytes in the 16-byte buffer.
+            let p2 = CsrAllocateCapturePointer(cap, 8, null_mut());
+            assert_eq!(p2 as usize, p1 as usize + 8);
+            // Further allocation overflows and returns NULL.
+            assert!(CsrAllocateCapturePointer(cap, 4, &mut out).is_null());
+            assert!(out.is_null());
+            CsrFreeCaptureBuffer(cap);
+
+            // Aligned valid stack buffer probes succeed cleanly.
+            let mut buf = [0u64; 2];
+            CsrProbeForRead(buf.as_mut_ptr().cast(), 16, 8);
+            CsrProbeForWrite(buf.as_mut_ptr().cast(), 16, 8);
+            CsrProbeForRead(null_mut(), 0, 1);
         }
     }
 }

@@ -29,6 +29,9 @@ mod cache;
 pub use cache::{
     WNetCachePassword, WNetEnumCachedPasswords, WNetGetCachedPassword, WNetRemoveCachedPassword,
 };
+mod format;
+// @exports WNetFormatNetworkNameA WNetFormatNetworkNameW
+pub use format::{WNetFormatNetworkNameA, WNetFormatNetworkNameW};
 mod notify;
 // @exports NPSNotifyRegisterA NPSNotifyGetContextA
 pub use notify::{NPSNotifyGetContextA, NPSNotifyRegisterA};

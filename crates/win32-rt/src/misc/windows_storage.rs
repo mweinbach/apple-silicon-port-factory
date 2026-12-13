@@ -18,6 +18,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod shell_ordinals;
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "DragQueryFileW", ptr: crate::Ptr(shell32::DragQueryFileW as *const ()) },
     crate::Export { name: "ILClone", ptr: crate::Ptr(shell32::ILClone as *const ()) },
@@ -68,6 +70,13 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "SHChangeNotifyRegisterThread", ptr: crate::Ptr(shell32::wine_storage::SHChangeNotifyRegisterThread as *const ()) },
     crate::Export { name: "SHResolveLibrary", ptr: crate::Ptr(shell32::wine_storage::SHResolveLibrary as *const ()) },
     crate::Export { name: "SHChangeNotifySuspendResume", ptr: crate::Ptr(shell32::SHChangeNotifySuspendResume as *const ()) },
+    crate::Export { name: "#77", ptr: crate::Ptr(shell32::SHMapPIDLToSystemImageListIndex as *const ()) },
+    crate::Export { name: "#95", ptr: crate::Ptr(shell_ordinals::sh_log_il_from_fsil as *const ()) },
+    crate::Export { name: "#172", ptr: crate::Ptr(shell_ordinals::sh_create_links as *const ()) },
+    crate::Export { name: "#244", ptr: crate::Ptr(shell_ordinals::sh_init_restricted as *const ()) },
+    crate::Export { name: "#660", ptr: crate::Ptr(shell_ordinals::file_icon_init as *const ()) },
+    crate::Export { name: "#740", ptr: crate::Ptr(shell_ordinals::sh_create_file_data_object as *const ()) },
+    crate::Export { name: "#750", ptr: crate::Ptr(shell_ordinals::sh_get_attributes_from_data_object as *const ()) },
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
@@ -79,13 +88,20 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (68, "SHGetSetSettings"),
     (74, "SHCreateStdEnumFmtEtc"),
     (75, "PathYetAnotherMakeUniqueName"),
+    (77, "#77"),
     (90, "SHFindFiles"),
+    (95, "#95"),
     (100, "SHRestricted"),
     (147, "SHCLSIDFromString"),
+    (172, "#172"),
+    (244, "#244"),
     (245, "SHTestTokenMembership"),
     (644, "SHChangeNotification_Lock"),
     (645, "SHChangeNotification_Unlock"),
+    (660, "#660"),
     (680, "IsUserAnAdmin"),
+    (740, "#740"),
+    (750, "#750"),
     (846, "ILLoadFromStreamEx"),
     (946, "SHChangeNotifySuspendResume"),
 ];

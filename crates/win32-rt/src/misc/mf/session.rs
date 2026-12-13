@@ -2502,6 +2502,7 @@ struct MediaSessionState {
     queued_topologies: VecDeque<LoadedTopology>,
     pump: Option<PumpHandle>,
     retiring_pumps: Vec<PumpHandle>,
+    pmp_server: Option<Arc<ComPtr>>,
 }
 
 fn take_all_pumps(st: &mut MediaSessionState) -> Vec<PumpHandle> {
@@ -4042,7 +4043,7 @@ unsafe extern "win64" fn session_shutdown(this: usize) -> HRESULT {
     };
     let state_ptr = Arc::as_ptr(&obj.state) as usize;
     let on_pump = current_pump_ctrl_for(state_ptr);
-    let (pumps, eq, clk, topos) = {
+    let (pumps, eq, clk, topos, pmp_server) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return S_OK;
@@ -4050,6 +4051,7 @@ unsafe extern "win64" fn session_shutdown(this: usize) -> HRESULT {
         st.shutdown = true;
         st.run_state = SessionRunState::Closed;
         st.op_gen = st.op_gen.wrapping_add(1);
+        let pmp_server = st.pmp_server.take();
         let eq = st.event_queue;
         if eq != 0 {
             com_call_add_ref(eq as *mut c_void);
@@ -4066,6 +4068,7 @@ unsafe extern "win64" fn session_shutdown(this: usize) -> HRESULT {
         if let Some(ctrl) = on_pump {
             retire_active_pump(&mut st);
             drop(st);
+            drop(pmp_server);
             enqueue_deferred_action(
                 &ctrl,
                 DeferredPumpAction::Shutdown {
@@ -4077,8 +4080,9 @@ unsafe extern "win64" fn session_shutdown(this: usize) -> HRESULT {
             return S_OK;
         }
         let pumps = take_all_pumps(&mut st);
-        (pumps, eq, clk, topos)
+        (pumps, eq, clk, topos, pmp_server)
     };
+    drop(pmp_server);
     for p in pumps {
         p.stop_and_wait();
     }
@@ -4255,6 +4259,20 @@ unsafe extern "win64" fn session_get_service(
         return E_INVALIDARG;
     };
 
+    if svc == super::pmp::MF_PMP_SERVER_CONTEXT {
+        let server = {
+            let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.shutdown {
+                return MF_E_SHUTDOWN;
+            }
+            match st.pmp_server.as_ref() {
+                Some(srv) => Arc::clone(srv),
+                None => return MF_E_UNSUPPORTED_SERVICE,
+            }
+        };
+        return com_call_qi(server.as_ptr(), &iid, ppv);
+    }
+
     let is_video_svc = svc == crate::misc::evr::MR_VIDEO_RENDER_SERVICE
         || svc == crate::misc::evr::MR_VIDEO_MIXER_SERVICE
         || svc == crate::misc::evr::MR_VIDEO_ACCELERATION_SERVICE;
@@ -4362,7 +4380,15 @@ fn session_service_vtable() -> &'static [usize; 4] {
 }
 
 pub(super) unsafe fn create_media_session(
+    p_configuration: *mut c_void,
+    pp_media_session: *mut *mut c_void,
+) -> HRESULT {
+    create_media_session_with_pmp(p_configuration, None, pp_media_session)
+}
+
+pub(super) unsafe fn create_media_session_with_pmp(
     _p_configuration: *mut c_void,
+    pmp_server: Option<ComPtr>,
     pp_media_session: *mut *mut c_void,
 ) -> HRESULT {
     if pp_media_session.is_null() {
@@ -4391,6 +4417,7 @@ pub(super) unsafe fn create_media_session(
             queued_topologies: VecDeque::new(),
             pump: None,
             retiring_pumps: Vec::new(),
+            pmp_server: pmp_server.map(Arc::new),
         })),
     });
     std::ptr::write_unaligned(pp_media_session, Box::into_raw(obj) as *mut c_void);

@@ -11,6 +11,8 @@ fn catalog_names_and_ordinals_resolve_to_the_same_exports() {
     .unwrap();
     let mut names = BTreeSet::new();
     let mut runtime_names = BTreeSet::new();
+    let mut catalog_exceptions = BTreeSet::new();
+    let mut runtime_exceptions = BTreeSet::new();
     let mut errors = BTreeSet::new();
     let mut catalog_ordinals = BTreeSet::new();
     let mut runtime_ordinals = BTreeSet::new();
@@ -20,6 +22,12 @@ fn catalog_names_and_ordinals_resolve_to_the_same_exports() {
         let dll = columns.next().unwrap();
         let name = columns.next().unwrap();
         let ordinal = columns.next().unwrap();
+        let kind = columns.nth(1).unwrap();
+        let provider = columns.next().unwrap();
+        if provider == "win32_rt::wine_unavailable::raise" {
+            assert_eq!(kind, "stub", "wrong exception classification for {dll}!{name}");
+            catalog_exceptions.insert((dll, name));
+        }
         names.insert((dll, name));
         if let Ok(slot) = ordinal.parse::<u16>() {
             if port_manifest::dll_map::ordinal_only_key(name, Some(slot)) {
@@ -53,6 +61,11 @@ fn catalog_names_and_ordinals_resolve_to_the_same_exports() {
             if !runtime_names.insert((dll.name, export.name)) {
                 errors.insert(format!("duplicate entry {}!{}", dll.name, export.name));
             }
+            // A removed declaration can still resolve through a forward or
+            // an anonymous slot. Check its final address against the catalog.
+            if win32_rt::is_wine_stub(export.ptr.0) {
+                runtime_exceptions.insert((dll.name, export.name));
+            }
             let resolved = if dll.is_ordinal_only(export.name) {
                 let slot = export.name[1..].parse::<u16>().unwrap();
                 lookup_ordinal(dll.name, slot)
@@ -69,6 +82,9 @@ fn catalog_names_and_ordinals_resolve_to_the_same_exports() {
     #[cfg(feature = "wine-extensions")]
     for &pair in port_manifest::wine::EXTENSIONS {
         assert!(names.insert(pair), "optional extension in default catalog {pair:?}");
+    }
+    for &(dll, name) in catalog_exceptions.symmetric_difference(&runtime_exceptions) {
+        errors.insert(format!("Wine exception route mismatch {dll}!{name}"));
     }
     for &(dll, name) in names.symmetric_difference(&runtime_names) {
         errors.insert(format!("name table mismatch {dll}!{name}"));
@@ -309,6 +325,29 @@ fn desktop_ordinals_match_named_exports_and_stay_in_their_own_dll() {
 
 #[test]
 fn wine_forwarders_reuse_the_provider_entry_points() {
+    // Guest DLLs can have distinct PE thunks for a shared host provider.
+    // Check address equality here, and name/ordinal identity in each guest.
+    for (source, provider, names) in [
+        ("mscorwks.dll", "mscoree.dll", &[
+            "StrongNameKeyGen", "StrongNameKeyGenEx", "StrongNameKeyInstall",
+            "StrongNameKeyDelete", "StrongNameGetPublicKey",
+            "StrongNameSignatureGeneration", "StrongNameSignatureGenerationEx",
+        ][..]),
+        ("mscorwks.dll", "fusion.dll", &[
+            "InitializeFusion", "ClearDownloadCache", "NukeDownloadedCache",
+        ][..]),
+        ("mapistub.dll", "mapi32.dll", &[
+            "BuildDisplayTable@40", "HrSzFromEntryID@12", "HrEntryIDFromSz@12",
+            "HrDecomposeEID@28", "HrComposeMsgID@24", "HrDecomposeMsgID@24",
+            "HrValidateIPMSubtree@20",
+        ][..]),
+    ] {
+        for &name in names {
+            let ptr = lookup(provider, name).expect(name);
+            assert!(!win32_rt::is_wine_stub(ptr), "{provider}!{name}");
+            assert_eq!(lookup(source, name), Some(ptr), "{source}!{name}");
+        }
+    }
     for (source, name, provider, target) in [
         ("advapi32", "EventWrite", "ntdll", "EtwEventWrite"),
         ("advapi32", "RegisterTraceGuidsW", "ntdll", "EtwRegisterTraceGuidsW"),

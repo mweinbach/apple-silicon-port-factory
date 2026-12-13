@@ -507,8 +507,9 @@ fn cert_subject_key_id(cert_der: &[u8]) -> Option<Vec<u8>> {
     Some(Digest::Sha1.hash(parts.spki_key_bits))
 }
 
-fn verify_signed_bytes_with_cert_der(
-    signer_cert_der: &[u8],
+fn verify_signed_bytes_with_spki_parts(
+    spki_alg_inner: &[u8],
+    spki_key_bits: &[u8],
     si_digest: Digest,
     to_verify: &[u8],
     signature: &[u8],
@@ -516,10 +517,7 @@ fn verify_signed_bytes_with_cert_der(
     if signature.is_empty() {
         return false;
     }
-    let Some(parts) = parse_cert_der_parts(signer_cert_der) else {
-        return false;
-    };
-    let Some((spki_alg_oid_item, _)) = parse_der_item(parts.spki_alg_inner) else {
+    let Some((spki_alg_oid_item, _)) = parse_der_item(spki_alg_inner) else {
         return false;
     };
     let spki_alg_oid = if spki_alg_oid_item.tag == 0x06 {
@@ -530,7 +528,7 @@ fn verify_signed_bytes_with_cert_der(
 
     // 1. RSA PKCS#1 v1.5 verification
     if spki_alg_oid == OID_RSA_ENCRYPTION {
-        let Some((pub_seq, _)) = parse_der_item(parts.spki_key_bits) else {
+        let Some((pub_seq, _)) = parse_der_item(spki_key_bits) else {
             return false;
         };
         if pub_seq.tag != 0x30 {
@@ -568,10 +566,10 @@ fn verify_signed_bytes_with_cert_der(
     if let Some(sig_alg_inner) = sig_alg_der {
         let provider = crate::net_tls::crypto_provider();
         for alg in provider.signature_verification_algorithms.all {
-            if alg.public_key_alg_id().as_ref() == parts.spki_alg_inner
+            if alg.public_key_alg_id().as_ref() == spki_alg_inner
                 && alg.signature_alg_id().as_ref() == sig_alg_inner.as_slice()
                 && alg
-                    .verify_signature(parts.spki_key_bits, to_verify, signature)
+                    .verify_signature(spki_key_bits, to_verify, signature)
                     .is_ok()
             {
                 return true;
@@ -579,6 +577,24 @@ fn verify_signed_bytes_with_cert_der(
         }
     }
     false
+}
+
+fn verify_signed_bytes_with_cert_der(
+    signer_cert_der: &[u8],
+    si_digest: Digest,
+    to_verify: &[u8],
+    signature: &[u8],
+) -> bool {
+    let Some(parts) = parse_cert_der_parts(signer_cert_der) else {
+        return false;
+    };
+    verify_signed_bytes_with_spki_parts(
+        parts.spki_alg_inner,
+        parts.spki_key_bits,
+        si_digest,
+        to_verify,
+        signature,
+    )
 }
 
 /// Cryptographically verify a Win32 `CMSG_SIGNER_INFO` (used by `WinVerifyTrust(WTD_CHOICE_SIGNER)`)
@@ -676,28 +692,19 @@ pub(crate) unsafe fn verify_cmsg_signer_info_signature(
     false
 }
 
-/// Verify a CMS `SignerInfo` signature against `signer_cert_der`, `content_bytes`, and
-/// `expected_content_type_oid_der` (enforcing RFC 5652 §5.6 signed `content-type` + `message-digest`).
-pub(super) fn verify_cms_signer_signature(
+fn cms_signer_to_verify_bytes(
     signer: &CmsSigner,
-    signer_cert_der: &[u8],
     content_bytes: &[u8],
     expected_content_type_oid_der: &[u8],
-) -> bool {
-    let Some(si_digest) = digest_from_oid(&signer.hash_alg_oid) else {
-        return false;
-    };
+) -> Option<(Digest, Vec<u8>)> {
+    let si_digest = digest_from_oid(&signer.hash_alg_oid)?;
 
     // Determine the bytes that are actually signed (SET-retagged signedAttrs or raw content).
     let to_verify: Vec<u8> = if let Some(ref aa_raw) = signer.auth_attrs_raw {
         // Per RFC 5652 §5.3 & §5.6: signedAttrs MUST include exactly one content-type attribute
         // matching encapContentInfo.eContentType and exactly one message-digest matching hash(content).
-        let Some((aa, _)) = parse_der_item(aa_raw) else {
-            return false;
-        };
-        let Some(attrs) = der_item_children_bounded(aa.val, 128) else {
-            return false;
-        };
+        let (aa, _) = parse_der_item(aa_raw)?;
+        let attrs = der_item_children_bounded(aa.val, 128)?;
         let mut md_count = 0usize;
         let mut ct_count = 0usize;
         let expected_md = si_digest.hash(content_bytes);
@@ -705,31 +712,31 @@ pub(super) fn verify_cms_signer_signature(
             if attr.tag != 0x30 {
                 continue;
             }
-            let Some(ak) = der_item_children_bounded(attr.val, 8) else {
-                return false;
-            };
+            let ak = der_item_children_bounded(attr.val, 8)?;
             if ak.len() >= 2 && ak[0].tag == 0x06 && ak[1].tag == 0x31 {
                 if ak[0].val == OID_MESSAGE_DIGEST {
-                    let Some(vals) = der_item_children_bounded(ak[1].val, 8) else {
-                        return false;
-                    };
-                    if vals.len() != 1 || vals[0].tag != 0x04 || vals[0].val != expected_md.as_slice() {
-                        return false;
+                    let vals = der_item_children_bounded(ak[1].val, 8)?;
+                    if vals.len() != 1
+                        || vals[0].tag != 0x04
+                        || vals[0].val != expected_md.as_slice()
+                    {
+                        return None;
                     }
                     md_count += 1;
                 } else if ak[0].val == OID_CONTENT_TYPE {
-                    let Some(vals) = der_item_children_bounded(ak[1].val, 8) else {
-                        return false;
-                    };
-                    if vals.len() != 1 || vals[0].tag != 0x06 || vals[0].val != expected_content_type_oid_der {
-                        return false;
+                    let vals = der_item_children_bounded(ak[1].val, 8)?;
+                    if vals.len() != 1
+                        || vals[0].tag != 0x06
+                        || vals[0].val != expected_content_type_oid_der
+                    {
+                        return None;
                     }
                     ct_count += 1;
                 }
             }
         }
         if md_count != 1 || ct_count != 1 {
-            return false;
+            return None;
         }
         let mut set_der = Vec::with_capacity(aa_raw.len());
         set_der.push(0x31); // EXPLICIT SET tag per RFC 5652 §5.4
@@ -738,12 +745,64 @@ pub(super) fn verify_cms_signer_signature(
     } else {
         // Per RFC 5652 §5.3, signedAttrs MUST be present whenever eContentType != id-data.
         if expected_content_type_oid_der != OID_DATA {
-            return false;
+            return None;
         }
         content_bytes.to_vec()
     };
 
+    Some((si_digest, to_verify))
+}
+
+/// Verify a CMS `SignerInfo` signature against `signer_cert_der`, `content_bytes`, and
+/// `expected_content_type_oid_der` (enforcing RFC 5652 §5.6 signed `content-type` + `message-digest`).
+pub(super) fn verify_cms_signer_signature(
+    signer: &CmsSigner,
+    signer_cert_der: &[u8],
+    content_bytes: &[u8],
+    expected_content_type_oid_der: &[u8],
+) -> bool {
+    let Some((si_digest, to_verify)) =
+        cms_signer_to_verify_bytes(signer, content_bytes, expected_content_type_oid_der)
+    else {
+        return false;
+    };
     verify_signed_bytes_with_cert_der(signer_cert_der, si_digest, &to_verify, &signer.encrypted_hash)
+}
+
+/// Verify a CMS `SignerInfo` signature directly against a DER-encoded `SubjectPublicKeyInfo`.
+pub(super) fn verify_cms_signer_with_spki_der(
+    signer: &CmsSigner,
+    spki_der: &[u8],
+    content_bytes: &[u8],
+    expected_content_type_oid_der: &[u8],
+) -> bool {
+    let Some((si_digest, to_verify)) =
+        cms_signer_to_verify_bytes(signer, content_bytes, expected_content_type_oid_der)
+    else {
+        return false;
+    };
+    let Some((spki_seq, rest)) = parse_der_item(spki_der) else {
+        return false;
+    };
+    if spki_seq.tag != 0x30 || !rest.is_empty() {
+        return false;
+    }
+    let Some(parts) = super::asn1::strict_der_children(spki_seq.val, 2) else {
+        return false;
+    };
+    let [alg, bits] = parts.as_slice() else {
+        return false;
+    };
+    if alg.tag != 0x30 || bits.tag != 0x03 || bits.val.len() < 2 || bits.val[0] != 0 {
+        return false;
+    }
+    verify_signed_bytes_with_spki_parts(
+        alg.val,
+        &bits.val[1..],
+        si_digest,
+        &to_verify,
+        &signer.encrypted_hash,
+    )
 }
 
 // ---------------------------------------------------------------------------

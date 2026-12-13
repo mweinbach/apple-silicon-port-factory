@@ -8,8 +8,9 @@ pin both revisions and keep the optional reference checkout outside version cont
 
 ## Local Wine 12 follow-up
 
-The published refresh ended at `c3fa2124e`. This local follow-up uses the same pinned
-source revision. Counts below describe the default ARM64 runtime unless explicitly marked.
+This pass starts at `93e1fea99`, which exposed explicit exceptions for 4,554
+Wine declarations. Counts below describe the default ARM64 runtime unless marked
+otherwise. The older refresh at `c3fa2124e` supplies the 12,040-key comparison set.
 
 ### Classification of the 12,040 original gaps
 
@@ -19,8 +20,8 @@ ordinal. The priority row is a subset of the first two rows.
 
 | Original gap set | Provider or forward (route) | Wine stub exception | Feature-gated (`wine-extensions`) | Still absent |
 |---|---:|---:|---:|---:|
-| 11,213 public names | 7,212 | 3,986 | 15 | 0 |
-| 827 anonymous slots | 259 | 568 | 0 | 0 |
+| 11,213 public names | 7,910 | 3,288 | 15 | 0 |
+| 827 anonymous slots | 304 | 523 | 0 | 0 |
 | 263 priority nonstub ordinals (subset of above) | 263 | 0 | 0 | 0 |
 
 Across all 71,805 public names, 15 do not resolve by default. No slot is vacant among
@@ -29,8 +30,8 @@ Across all 71,805 public names, 15 do not resolve by default. No slot is vacant 
 [ODBC32 slot 86](../crates/win32-rt/src/misc/odbc32.rs).
 
 **A route establishes linkage only.** A provider may accept a subset of requests or
-report an absent service. Of 7,935 Wine stub declarations, 3,381 route to providers or
-forwards. The remaining 4,554 invoke [the exception handler](../crates/win32-rt/src/wine_unavailable.rs).
+report an absent service. Of 7,935 Wine stub declarations, 4,124 route to providers or
+forwards. The remaining 3,811 invoke [the exception handler](../crates/win32-rt/src/wine_unavailable.rs).
 Each thunk records a failing hit and raises noncontinuable `EXCEPTION_WINE_STUB`
 (`0x80000100`). An illegal continuation raises `STATUS_NONCONTINUABLE_EXCEPTION`
 (`0xc0000025`). Repeated attempts terminate the process. Exposing these names may
@@ -38,13 +39,38 @@ change feature detection. None of the exception paths count as working implement
 
 The [opt-in feature](../crates/win32-rt/src/wine_extensions.rs) exposes two Kernel32 and
 13 NTDLL Wine markers. The feature build resolves all 71,805 public names, with the
-same set of 4,554 exception targets and no vacant or mismatched ordinals. No Wine server
+same set of 3,811 exception targets and no vacant or mismatched ordinals. No Wine server
 or host descriptor bridge is provided.
+
+### Replacing exception paths
+
+Of the 4,554 previously exception-backed keys, 743 across 72 DLLs now reach a
+provider. They include 698 public names and 45 anonymous ordinals. The catalog
+classifies 511 as `partial` and 232 as `real`. The latter label indicates no
+declared restriction in the source scan. The tests exercise selected behavior.
+Multiple DLL versions can share one implementation.
+
+| Area | Behavior exercised | Remaining boundary |
+|---|---|---|
+| NT and Kernel | Registry transactions, heap tags, file identity, memory streams and lock snapshots | The registry is process-local. Identity transfer requires the non-trackable option and two existing regular guest files. |
+| Windows and GDI | Shared window state, same-frame pointer message removal, drawing, palette and font queries | Native driver surfaces and remote displays need separate providers. |
+| Data and services | Guest ESENT backup and restore, transaction notifications, PDH and ODBC counters, service state | The local backup format cannot read Windows EDB files. Incremental log replay is unavailable. ODBC title indices come from guest registry configuration. |
+| Graphics | CPU precomputed radiance transfer for `D3DXCreatePRTEngine` in SDKs 24–43 | Hardware acceleration, compressed animation sets and the legacy fragment compiler remain unavailable. |
+| Shell and runtime libraries | Ordinal-only storage and stream helpers, OLE, MAPI, RPC and media operations | Support varies by data format and local provider. No new remote transport or protected media service is implied. |
+
+The [runtime catalog check](../crates/win32-rt/tests/export_catalog.rs) compares
+the exact set of exception addresses against the provider classification. The
+[exception guest](../crates/port-loader/tests/wine_stub_exceptions.rs) checks
+each outstanding declaration through a Win64 exception handler. It verifies
+the exception code, noncontinuable flag, address and module and target arguments.
+An ordinary provider must have an established Win64 signature and positive
+behavior tests before it replaces an exception. Event Log archive metadata,
+for example, still requires a compatible localized archive writer.
 
 ### Newly routed operations
 
-The 23 NTDLL and two WineD3D names previously missing in both builds now have
-providers. The catalog marks 24 partial. Only `RtlFreeUserStack` has no declared
+At `93e1fea99`, providers for 23 NTDLL and two WineD3D operations closed the last
+non-feature lookup gaps. The catalog marks 24 partial. Only `RtlFreeUserStack` has no declared
 limitation in this group. The [provider limits](../crates/win32-rt/src/provider_limits.tsv) record
 which calls are partial. The following bounds matter when interpreting the guest tests.
 
@@ -66,7 +92,7 @@ writes and discards them on failure. It limits a dispatch to 1,048,576 invocatio
 and each lane to 1,000,000 steps. Unsupported cases include texture sampling, global
 barriers and SM5.1 register spaces.
 
-Another 76 keys moved off the Wine exception path. The catalog classifies 41
+In that prior pass, another 76 keys moved off the Wine exception path. The catalog classifies 41
 as `real`, 32 as `partial` and three as `failing`. These include 45 Win32u adapters,
 nine NTDLL capture, string and heap helpers, twelve Kernel32 and KernelBase entries,
 eight Event Log operations and two Propsys storage ordinals. Propsys slots 409 and
@@ -95,15 +121,16 @@ lookup-only fallback for unrepresentable RVAs.
 On the ARM64 build, the explicitly enabled
 [wine_pe_data](../crates/port-loader/tests/wine_pe_data.rs) guest and raw readback check agreed
 across live JIT, prewarmed AOT, and interpreter loops over 625 synthetic modules, 75,110 PE
-names, 5,459 fixed slots, 1,029 anonymous keys, and 2,133 data exports backed by 990 distinct
+names, 5,459 fixed slots, 1,029 anonymous keys, and 2,134 data exports backed by 991 distinct
 host objects. All 14 fixed data slots matched the provider addresses. The check also
 covered the original 1,881 data exports.
-The device build was link-checked only. A separate simulator launch ran the same
-synthetic x64 executable against the previous and updated Swift hosts. The previous
-host returned 2 at the missing `RtlSetCurrentEnvironment` lookup. The updated host
-swapped and restored a guest environment, confirmed `wine_server_call` stayed
-hidden by default and returned 0 with no stub hits. This probe covers one guest
-under the default iOS execution policy.
+
+The NTDLL `_fltused` export now points to a read-only data object. A synthetic x64
+guest verified that it contained the MSVC sentinel `0x9875` on the iOS simulator,
+then checked UTF-16 list conversion and rejection of an odd byte length. The
+same executable exited at the sentinel check on the previous host. These checks
+cover one guest under the default iOS execution policy. Only the simulator was
+launched.
 
 ### Partial implementations and real limits
 
@@ -151,8 +178,8 @@ Resolved providers remain bounded by host-OS isolation and unverified Windows pa
 
 ### Catalog and runtime limits
 
-The 75 diagnostic sites reviewed in this pass spanned shared helpers, public entry
-points and opt-in extensions. Their count is independent of the 4,554 exceptions and
+The 75 diagnostic sites reviewed at `93e1fea99` spanned shared helpers, public entry
+points and opt-in extensions. Their count is independent of the 3,811 exceptions and
 the number of DLL names. The [provider limits](../crates/win32-rt/src/provider_limits.tsv)
 record restrictions that the source scanner cannot infer from wrappers. `partial`
 identifies supported subsets. `failing` identifies unavailable operations with an
@@ -175,20 +202,29 @@ cover invalid transient away mode, explicit semaphore access and locale table ma
 
 | Check | Result | Scope |
 |---|---|---|
-| Default guest corpus | 987 passed | Live JIT, prewarmed AOT and interpreter loops for every fixture |
+| Default guest corpus | 1,027 passed | Live JIT, prewarmed AOT and interpreter loops for every fixture |
+| Explicit exception sweep | 3,811 of 3,811 | The Win64 handler checked every remaining exception in all three modes |
 | Compiler-generated C++ and exception guests | 25 passed | Same three execution modes |
 | Feature-only LDAP guest | Passed | Separate runner and harness with `wine-extensions` |
-| Serial Win32 unit tests | 9,485 passed, 1 ignored | Audible default-device tone excluded |
-| Factory library suites | 2,198 passed, 289 ignored | Nine packages, one test thread |
+| Serial Win32 unit tests | 9,667 passed, 1 ignored | Audible default-device tone excluded |
+| Factory library suites | 2,219 passed, 298 ignored | Nine packages, one test thread |
 | Additional CI integration tests | 33 passed | 24 OS guests, six worker lifecycle tests and three multi-module AOT checks |
 | Export catalog and Wine reference | 10 catalog and 2 reference tests passed | Public and private name routing, versioned SDK forwards and ordinal identity |
-| Raw PE and data | 625 modules and 75,110 names | All 2,133 data exports and all 14 fixed data slots matched |
+| Raw PE and data | 625 modules and 75,110 names | All 2,134 data exports and all 14 fixed data slots matched |
 | ARM64 iOS and simulator | Both linked, simulator guest passed | Swift host, 16 MiB RW reserve and read-only constants. No physical device launch |
 
 MSI source lists, RPC registration, SetupAPI device keys and shell keys now inherit
 the lifetime of the parent on implicit creation. Explicit requests for nonvolatile
 children of a volatile key still fail. The installer and RPC rollback paths receive
 the creation disposition from the same locked operation.
+
+On x86-64 macOS, the Bink row converter starts scalar work at pixel zero.
+ARM64 can consume eight-pixel groups with NEON and converts the remaining
+pixels using the same scalar code. A rectangle test compares the two paths
+on odd offsets, short rows and widths with a scalar tail. The x86-64 unit
+test host links the Swift CoreMedia overlay using the system Swift path.
+The USER32 formatter tests exercise the variadic thunks with typed Win64
+arguments on both architectures.
 
 The OS services fixture verifies that UxTheme ordinal 17 resolves to an exception
 thunk and that neither `OpenThemeFileFromData` nor `#17` is exported by name.
@@ -369,7 +405,8 @@ return an error. Tests on a memory DC do not establish display driver or hardwar
 4. Exercise the [Windows guests](../crates/port-loader/tests/wine_guest_corpus.rs)
    (including `--features wine-extensions` for the opt-in Wine extension probe),
    [compiler-generated ABI fixtures](../crates/port-loader/tests/wine_abi_guests.rs),
-   and the ignored [synthetic PE data check](../crates/port-loader/tests/wine_pe_data.rs).
+   the [complete exception sweep](../crates/port-loader/tests/wine_stub_exceptions.rs),
+   and the [synthetic PE data check](../crates/port-loader/tests/wine_pe_data.rs).
    They check selected results, ownership, callbacks, error paths, PE data
    addressability, and calling conventions through the loader. Differential
    results on Windows, hardware behavior and game boots require separate evidence.

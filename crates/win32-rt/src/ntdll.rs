@@ -81,15 +81,15 @@ pub use self::compression::{
 mod context;
 // @exports RtlCopyContext RtlCopyExtendedContext RtlGetEnabledExtendedFeatures
 // @exports RtlGetExtendedContextLength RtlGetExtendedContextLength2 RtlGetExtendedFeaturesMask
-// @exports RtlInitializeExtendedContext RtlInitializeExtendedContext2 RtlLocateExtendedFeature
-// @exports RtlLocateExtendedFeature2 RtlLocateLegacyContext RtlSetExtendedFeaturesMask
-// @exports RtlWow64GetCpuAreaInfo
+// @exports RtlInitializeContext RtlInitializeExtendedContext RtlInitializeExtendedContext2
+// @exports RtlLocateExtendedFeature RtlLocateExtendedFeature2 RtlLocateLegacyContext
+// @exports RtlSetExtendedFeaturesMask RtlWow64GetCpuAreaInfo
 pub use self::context::{
     RtlCopyContext, RtlCopyExtendedContext, RtlGetEnabledExtendedFeatures,
     RtlGetExtendedContextLength, RtlGetExtendedContextLength2, RtlGetExtendedFeaturesMask,
-    RtlInitializeExtendedContext, RtlInitializeExtendedContext2, RtlLocateExtendedFeature,
-    RtlLocateExtendedFeature2, RtlLocateLegacyContext, RtlSetExtendedFeaturesMask,
-    RtlWow64GetCpuAreaInfo,
+    RtlInitializeContext, RtlInitializeExtendedContext, RtlInitializeExtendedContext2,
+    RtlLocateExtendedFeature, RtlLocateExtendedFeature2, RtlLocateLegacyContext,
+    RtlSetExtendedFeaturesMask, RtlWow64GetCpuAreaInfo,
 };
 
 #[path = "ntdll/counted_cp.rs"]
@@ -286,13 +286,60 @@ pub use self::user_process::{
 
 #[path = "ntdll/extra_local.rs"]
 mod extra_local;
-// @exports CsrAllocateCaptureBuffer CsrAllocateMessagePointer CsrCaptureMessageBuffer
-// @exports CsrCaptureMessageString CsrCaptureTimeout CsrFreeCaptureBuffer
-// @exports RtlRunDecodeUnicodeString RtlRunEncodeUnicodeString RtlValidateProcessHeaps
+// @exports CsrAllocateCaptureBuffer CsrAllocateCapturePointer CsrAllocateMessagePointer
+// @exports CsrCaptureMessageBuffer CsrCaptureMessageString CsrCaptureTimeout CsrFreeCaptureBuffer
+// @exports CsrProbeForRead CsrProbeForWrite RtlRunDecodeUnicodeString RtlRunEncodeUnicodeString
+// @exports RtlValidateProcessHeaps
 pub use self::extra_local::{
-    CsrAllocateCaptureBuffer, CsrAllocateMessagePointer, CsrCaptureMessageBuffer,
-    CsrCaptureMessageString, CsrCaptureTimeout, CsrFreeCaptureBuffer, RtlRunDecodeUnicodeString,
-    RtlRunEncodeUnicodeString, RtlValidateProcessHeaps,
+    CsrAllocateCaptureBuffer, CsrAllocateCapturePointer, CsrAllocateMessagePointer,
+    CsrCaptureMessageBuffer, CsrCaptureMessageString, CsrCaptureTimeout, CsrFreeCaptureBuffer,
+    CsrProbeForRead, CsrProbeForWrite, RtlRunDecodeUnicodeString, RtlRunEncodeUnicodeString,
+    RtlValidateProcessHeaps,
+};
+
+#[path = "ntdll/range_list.rs"]
+mod range_list;
+// @exports RtlDeleteOwnersRanges RtlDeleteRange RtlFindRange
+pub use self::range_list::{RtlDeleteOwnersRanges, RtlDeleteRange, RtlFindRange};
+
+#[path = "ntdll/mem_stream.rs"]
+mod mem_stream;
+// @exports RtlFinalReleaseOutOfProcessMemoryStream RtlQueryInterfaceMemoryStream
+// @exports RtlReadMemoryStream RtlReadOutOfProcessMemoryStream RtlReleaseMemoryStream
+pub use self::mem_stream::{
+    RtlFinalReleaseOutOfProcessMemoryStream, RtlQueryInterfaceMemoryStream, RtlReadMemoryStream,
+    RtlReadOutOfProcessMemoryStream, RtlReleaseMemoryStream,
+};
+
+#[path = "ntdll/rtl_heap_ext.rs"]
+pub(crate) mod rtl_heap_ext;
+// @exports RtlCreateTagHeap RtlQueryTagHeap RtlUsageHeap RtlZeroHeap
+pub use self::rtl_heap_ext::{RtlCreateTagHeap, RtlQueryTagHeap, RtlUsageHeap, RtlZeroHeap};
+
+#[path = "ntdll/ui_list.rs"]
+mod ui_list;
+// @exports RtlConvertUiListToApiList
+pub use self::ui_list::RtlConvertUiListToApiList;
+
+#[path = "ntdll/rxact.rs"]
+mod rxact;
+// @exports RtlAbortRXact RtlAddActionToRXact RtlAddAttributeActionToRXact RtlApplyRXact
+// @exports RtlApplyRXactNoFlush RtlInitializeRXact RtlStartRXact
+pub use self::rxact::{
+    RtlAbortRXact, RtlAddActionToRXact, RtlAddAttributeActionToRXact, RtlApplyRXact,
+    RtlApplyRXactNoFlush, RtlInitializeRXact, RtlStartRXact,
+};
+
+#[path = "ntdll/ldr_checksum.rs"]
+mod ldr_checksum;
+// @exports LdrVerifyImageMatchesChecksum
+pub use self::ldr_checksum::LdrVerifyImageMatchesChecksum;
+
+#[path = "ntdll/security_ext.rs"]
+mod security_ext;
+// @exports RtlCreateAndSetSD RtlCreateUserSecurityObject RtlNewSecurityGrantedAccess
+pub use self::security_ext::{
+    RtlCreateAndSetSD, RtlCreateUserSecurityObject, RtlNewSecurityGrantedAccess,
 };
 
 #[path = "ntdll/user_thread.rs"]
@@ -351,10 +398,10 @@ pub use self::loader_path::{
 
 #[path = "ntdll/module_snapshot.rs"]
 mod module_snapshot;
-// @exports RtlQueryProcessHeapInformation
+// @exports RtlQueryProcessHeapInformation RtlQueryProcessLockInformation
 // @exports RtlCreateQueryDebugBuffer RtlDestroyQueryDebugBuffer RtlQueryProcessDebugInformation
 pub use self::module_snapshot::{
-    RtlQueryProcessHeapInformation,
+    RtlQueryProcessHeapInformation, RtlQueryProcessLockInformation,
     RtlCreateQueryDebugBuffer, RtlDestroyQueryDebugBuffer, RtlQueryProcessDebugInformation,
 };
 
@@ -1012,11 +1059,13 @@ static SYSTEM_DLL_BLOCK: [u64; 0xf0 / 8] = {
     block[0] = 0xf0;
     block
 };
+static FLTUSED_DATA: u32 = 0x9875;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "LdrSystemDllInitBlock", ptr: crate::Ptr(SYSTEM_DLL_BLOCK.as_ptr().cast()) },
     crate::Export { name: "NlsAnsiCodePage", ptr: crate::Ptr(custom_cp::NLS_ANSI.as_ptr().cast()) },
     crate::Export { name: "NlsMbCodePageTag", ptr: crate::Ptr(custom_cp::NLS_ANSI_DBCS.as_ptr().cast()) },
     crate::Export { name: "NlsMbOemCodePageTag", ptr: crate::Ptr(custom_cp::NLS_OEM_DBCS.as_ptr().cast()) },
+    crate::Export { name: "_fltused", ptr: crate::Ptr((&FLTUSED_DATA as *const u32).cast()) },
 ];
 const AUTO_EXPORTS: &[crate::Export] = include!(concat!(env!("OUT_DIR"), "/ntdll_exports.rs"));
 pub static EXPORTS: &[crate::Export] =

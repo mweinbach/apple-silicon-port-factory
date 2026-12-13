@@ -1767,6 +1767,10 @@ pub(crate) unsafe fn nt_get_scroll_info(hwnd: HWND, bar: i32, info: *mut u8) -> 
     scroll::nt_get_info(hwnd, bar, info)
 }
 
+pub(crate) unsafe fn sb_get_parms(hwnd: HWND, bar: i32, sb_data: *mut u8, info: *mut u8) -> BOOL {
+    scroll::sb_get_parms(hwnd, bar, sb_data, info)
+}
+
 pub unsafe extern "win64" fn GetScrollInfo(hwnd: HWND, bar: i32, info: *mut u8) -> BOOL {
     scroll::get_info(hwnd, bar, info)
 }

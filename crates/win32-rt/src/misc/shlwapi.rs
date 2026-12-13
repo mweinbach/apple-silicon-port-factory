@@ -136,8 +136,8 @@ pub(super) use system::{SHGetValueGoodBootA, SHGetValueGoodBootW};
 pub(super) use wine_strings::{SHAnsiToUnicodeCP, SHLoadRegUIStringW, SHUnicodeToAnsiCP};
 pub(super) use wine_alloc::SHQueueUserWorkItem;
 pub(super) use wine_com::{
-    IUnknown_GetClassID, IUnknown_ProfferService, SHGetObjectCompatFlags, SHIsEmptyStream,
-    SHLockSharedEx, SHMapHandle,
+    IUnknown_GetClassID, IUnknown_ProfferService, SHGetObjectCompatFlags, SHGetSizeShared,
+    SHIsEmptyStream, SHLockSharedEx, SHMapHandle,
 };
 
 mod canonical;
@@ -513,7 +513,10 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (256, "IUnknown_GetSite"),
     (257, "#257"),
     (260, "#260"),
+    (261, "#261"),
+    (262, "#262"),
     (263, "#263"),
+    (264, "#264"),
     (265, "#265"),
     (266, "#266"),
     (267, "#267"),
@@ -704,6 +707,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (481, "#481"),
     (484, "#484"),
     (485, "#485"),
+    (486, "#486"),
     (487, "SHLoadIndirectString"),
     (489, "GlobalAddAtomWrapW"),
     (490, "GlobalFindAtomWrapW"),
@@ -917,7 +921,10 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#252", ptr: Ptr(stopwatch::StopWatch_SetMsgLastLocation as *const ()) },
     Export { name: "#257", ptr: Ptr(ui::SHCreateWorkerWindowA as *const ()) },
     Export { name: "#260", ptr: Ptr(wine_alloc::SHQueueUserWorkItem as *const ()) },
+    Export { name: "#261", ptr: Ptr(wine_alloc::SHCreateTimerQueue as *const ()) },
+    Export { name: "#262", ptr: Ptr(wine_alloc::SHDeleteTimerQueue as *const ()) },
     Export { name: "#263", ptr: Ptr(wine_alloc::SHSetTimerQueueTimer as *const ()) },
+    Export { name: "#264", ptr: Ptr(wine_alloc::SHChangeTimerQueueTimer as *const ()) },
     Export { name: "#265", ptr: Ptr(wine_alloc::SHCancelTimerQueueTimer as *const ()) },
     Export { name: "#266", ptr: Ptr(super::shell32::SHRestrictionLookup as *const ()) },
     Export { name: "#267", ptr: Ptr(wine_com::SHWeakQueryInterface as *const ()) },
@@ -1036,6 +1043,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#481", ptr: Ptr(wine_com::IUnknown_HasFocusIO as *const ()) },
     Export { name: "#484", ptr: Ptr(wine_com::IUnknown_QueryServiceExec as *const ()) },
     Export { name: "#485", ptr: Ptr(legacy::MapWin32ErrorToSTG as *const ()) },
+    Export { name: "#486", ptr: Ptr(super::shcore::ModeToCreateFileFlags as *const ()) },
     Export { name: "#491", ptr: Ptr(wine_shell_key::SHGetShellKey as *const ()) },
     Export { name: "#492", ptr: Ptr(description::PrettifyFileDescriptionW as *const ()) },
     Export { name: "#493", ptr: Ptr(property::SHPropertyBag_ReadType as *const ()) },

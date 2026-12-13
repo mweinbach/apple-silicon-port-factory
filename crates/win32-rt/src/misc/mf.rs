@@ -19,8 +19,10 @@ mod asf_index;
 mod asf_selector;
 mod audio_renderer;
 pub(crate) mod compressed_audio;
+mod credential_cache;
 mod device_source;
 mod media_helpers;
+mod pmp;
 mod proxy;
 mod quality;
 mod sample_copier;
@@ -56,8 +58,12 @@ pub use asf_selector::MFCreateASFStreamSelector;
 // @exports MFCreateASFStreamSelector
 pub use audio_renderer::{MFCreateAudioRenderer, MFCreateAudioRendererActivate};
 // @exports MFCreateAudioRenderer MFCreateAudioRendererActivate
+pub use credential_cache::MFCreateCredentialCache;
+// @exports MFCreateCredentialCache
 pub use device_source::{MFCreateDeviceSource, MFCreateDeviceSourceActivate, MFEnumDeviceSources};
 // @exports MFCreateDeviceSource MFCreateDeviceSourceActivate MFEnumDeviceSources
+pub use pmp::{MFCreatePMPMediaSession, MFCreatePMPServer};
+// @exports MFCreatePMPMediaSession MFCreatePMPServer
 
 // The Windows SDK exposes these factories through mf.dll. Keep the exact
 // entry points used by the split sink DLLs (mfidl.h and wmcontainer.h).

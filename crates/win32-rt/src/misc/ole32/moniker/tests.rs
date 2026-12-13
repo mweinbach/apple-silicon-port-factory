@@ -78,6 +78,19 @@ fn item_comparison_and_rot_data_cover_unaligned_input_and_output() {
         assert_eq!(hash, ((65u32 * 3 ^ 66) * 3) ^ 67);
         assert_eq!(IsValidInterface(obj.as_ptr()), TRUE);
         assert_eq!(IsValidInterface(1usize as Interface), FALSE);
+        let mut buf = [0u8; 20];
+        let unaligned_iid = buf.as_ptr().add(1).cast::<Guid>();
+        assert_eq!(IsValidPtrIn(std::ptr::null(), 0), TRUE);
+        assert_eq!(IsValidPtrIn(std::ptr::null(), 1), FALSE);
+        assert_eq!(IsValidPtrIn(buf.as_ptr().cast(), 20), TRUE);
+        assert_eq!(IsValidPtrIn(1usize as *const c_void, 4), FALSE);
+        assert_eq!(IsValidPtrOut(null_mut(), 0), FALSE);
+        assert_eq!(IsValidPtrOut(null_mut(), 4), FALSE);
+        assert_eq!(IsValidPtrOut(buf.as_mut_ptr().add(1).cast(), 16), TRUE);
+        assert_eq!(IsValidPtrOut(1usize as *mut c_void, 4), FALSE);
+        assert_eq!(IsValidIid(std::ptr::null()), FALSE);
+        assert_eq!(IsValidIid(1usize as *const Guid), FALSE);
+        assert_eq!(IsValidIid(unaligned_iid), TRUE);
     }
 }
 

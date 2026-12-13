@@ -217,7 +217,7 @@ const USER_POWER_CFG: &str = r"Control Panel\PowerCfg";
 // Group each policy read or update across the two hives. As with Wine's
 // PowerProfileRegistrySemaphore, this only serializes power API callers.
 // Direct edits through the registry APIs can still occur independently.
-fn with_records<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn with_records<T>(f: impl FnOnce() -> T) -> T {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     f()
@@ -497,6 +497,77 @@ impl Hives {
             Ok(key) => key.set(name, REG_DWORD, &value.to_le_bytes()),
             Err(rc) => rc,
         }
+    }
+
+    pub(super) fn machine_id(&self) -> usize {
+        self.machine as usize
+    }
+
+    pub(super) fn machine_key_exists(&self, path: &str) -> Result<bool, u32> {
+        match Key::open(self.machine, path, KEY_READ) {
+            Ok(_) => Ok(true),
+            Err(err::ERROR_FILE_NOT_FOUND) => Ok(false),
+            Err(rc) => Err(rc),
+        }
+    }
+
+    pub(super) fn create_machine_key(&self, path: &str) -> u32 {
+        Key::create(self.machine, path).err().unwrap_or(0)
+    }
+
+    pub(super) fn machine_text(&self, path: &str, name: &str) -> Result<Option<Vec<u16>>, u32> {
+        match Key::open(self.machine, path, KEY_READ).and_then(|key| key.text(name)) {
+            Ok(wide) => Ok(Some(wide)),
+            Err(err::ERROR_FILE_NOT_FOUND) => Ok(None),
+            Err(rc) => Err(rc),
+        }
+    }
+
+    pub(super) fn set_machine_text(&self, path: &str, name: &str, wide_z_bytes: &[u8]) -> u32 {
+        match Key::create(self.machine, path) {
+            Ok(key) => key.set(name, 1 /* REG_SZ */, wide_z_bytes),
+            Err(rc) => rc,
+        }
+    }
+
+    pub(super) fn machine_subkeys(&self, path: &str) -> Result<Vec<String>, u32> {
+        let key = match Key::open(self.machine, path, KEY_READ) {
+            Ok(k) => k,
+            Err(err::ERROR_FILE_NOT_FOUND) => return Ok(Vec::new()),
+            Err(rc) => return Err(rc),
+        };
+        let mut names = Vec::new();
+        for index in 0..=u32::MAX {
+            let mut buf = [0u16; 256];
+            let mut chars = buf.len() as u32;
+            let rc = unsafe {
+                advapi32::RegEnumKeyExW(
+                    key.0,
+                    index,
+                    buf.as_mut_ptr(),
+                    &mut chars,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            match rc {
+                err::ERROR_NO_MORE_ITEMS => break,
+                err::ERROR_MORE_DATA => continue,
+                0 => {
+                    if let Ok(s) = String::from_utf16(&buf[..chars as usize]) {
+                        names.push(s);
+                    }
+                }
+                error => return Err(error),
+            }
+        }
+        Ok(names)
+    }
+
+    pub(super) fn delete_machine_tree(&self, path: &str) -> u32 {
+        unsafe { advapi32::RegDeleteTreeW(self.machine, to_wide_z(path).as_ptr()) }
     }
 
     fn open(&self) -> Result<PowerCfg, u32> {

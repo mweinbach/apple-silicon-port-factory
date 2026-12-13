@@ -14,6 +14,9 @@ use crate::teb::last_error;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+mod helpers;
+pub use helpers::*;
+
 static GLOBAL_FLAGS: AtomicU32 = AtomicU32::new(0);
 
 pub extern "win64" fn pSetupGetGlobalFlags() -> u32 {

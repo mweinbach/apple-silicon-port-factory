@@ -14,11 +14,79 @@ use crate::com::Guid;
 use crate::misc::oleaut32::marshal::check;
 use crate::misc::rpcrt4::registered_proxy_connected;
 use crate::types::*;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::{LazyLock, Mutex};
 
 const E_ACCESSDENIED: HRESULT = 0x8007_0005u32 as HRESULT;
 const RPC_E_INVALID_IPID: HRESULT = 0x8001_0113u32 as HRESULT;
+
+static ALLOWED_UNMARSHALERS: LazyLock<Mutex<HashSet<Guid>>> = LazyLock::new(Default::default);
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn is_unmarshaler_allowed(clsid: &Guid) -> bool {
+    ALLOWED_UNMARSHALERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(clsid)
+}
+
+// combaseapi.h / Microsoft Learn CoAllowUnmarshalerCLSID.
+// Tracks process-local allowed unmarshaler CLSIDs without accessing host policy.
+pub unsafe extern "win64" fn CoAllowUnmarshalerCLSID(clsid: *const Guid) -> HRESULT {
+    if check(clsid.cast(), 16, false).is_err() {
+        return E_INVALIDARG;
+    }
+    let id = clsid.read_unaligned();
+    let mut allowed = ALLOWED_UNMARSHALERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if allowed.try_reserve(1).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    allowed.insert(id);
+    S_OK
+}
+
+// objbase.h / Microsoft Learn CoGetSystemSecurityPermissions.
+// Synthesizes a valid self-relative local SECURITY_DESCRIPTOR allocated via
+// LocalAlloc (caller frees with LocalFree) for COMSD 0..=3 without reading host
+// machine DCOM registry keys.
+pub unsafe extern "win64" fn CoGetSystemSecurityPermissions(
+    com_sd_type: u32,
+    pp_sd: *mut *mut c_void,
+) -> HRESULT {
+    if check(pp_sd.cast(), 8, true).is_err() {
+        return E_INVALIDARG;
+    }
+    pp_sd.write_unaligned(null_mut());
+    let sddl = match com_sd_type {
+        // SD_LAUNCHPERMISSIONS: COM_RIGHTS_EXECUTE | EXECUTE_LOCAL | ACTIVATE_LOCAL (0xb)
+        0 => "O:BAG:BAD:(A;;0xb;;;BA)(A;;0xb;;;SY)(A;;0xb;;;IU)",
+        // SD_ACCESSPERMISSIONS: COM_RIGHTS_EXECUTE | EXECUTE_LOCAL (0x3)
+        1 => "O:BAG:BAD:(A;;0x3;;;PS)(A;;0x3;;;SY)(A;;0x3;;;BA)",
+        // SD_LAUNCHRESTRICTIONS
+        2 => "O:BAG:BAD:(A;;0xb;;;WD)(A;;0x1f;;;BA)",
+        // SD_ACCESSRESTRICTIONS
+        3 => "O:BAG:BAD:(A;;0x3;;;WD)(A;;0x7;;;BA)",
+        _ => return E_INVALIDARG,
+    };
+    let wide = crate::strings::to_wide_z(sddl);
+    let mut sd = null_mut();
+    if crate::advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        wide.as_ptr(),
+        1,
+        &mut sd,
+        null_mut(),
+    ) == FALSE
+        || sd.is_null()
+    {
+        return E_OUTOFMEMORY;
+    }
+    pp_sd.write_unaligned(sd);
+    S_OK
+}
 
 pub unsafe extern "win64" fn CoGetCallerTID(thread: *mut u32) -> HRESULT {
     if check(thread.cast(), 4, true).is_err() {
@@ -193,6 +261,16 @@ pub unsafe extern "win64" fn RoFailFastWithErrorContext(hr: HRESULT) -> ! {
     crate::kernel32::process::RaiseFailFastException(null_mut(), null_mut(), 0)
 }
 
+pub unsafe extern "win64" fn RoFailFastWithErrorContextInternal(
+    hr: HRESULT,
+    exception_count: u32,
+    _information: *const c_void,
+) -> ! {
+    log::error!("RoFailFastWithErrorContextInternal({hr:#x}, {exception_count} exceptions)");
+    super::error::report_capture(hr);
+    crate::kernel32::process::RaiseFailFastException(null_mut(), null_mut(), 0)
+}
+
 pub unsafe extern "win64" fn RoFailFastWithErrorContextInternal2(
     hr: HRESULT,
     exception_count: u32,
@@ -358,12 +436,15 @@ mod tests {
                 if mode == "direct" {
                     RoFailFastWithErrorContext(E_INVALIDARG)
                 }
+                if mode == "internal" {
+                    RoFailFastWithErrorContextInternal(E_INVALIDARG, 0, null())
+                }
                 RoFailFastWithErrorContextInternal2(E_INVALIDARG, 0, null())
             }
         }
         let exe = std::env::current_exe().unwrap();
         let test = std::thread::current().name().unwrap().to_owned();
-        for mode in ["direct", "extended"] {
+        for mode in ["direct", "internal", "extended"] {
             let child = std::process::Command::new(&exe)
                 .arg("--exact")
                 .arg(&test)
@@ -414,5 +495,35 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn allow_unmarshaler_and_system_security_permissions_validate_inputs() {
+        unsafe {
+            assert_eq!(CoAllowUnmarshalerCLSID(null()), E_INVALIDARG);
+            let mut raw_guid = [0x55u8; 18];
+            let id = guid("11223344-5566-7788-99aa-bbccddeeff00");
+            let slot = raw_guid.as_mut_ptr().add(1).cast::<Guid>();
+            slot.write_unaligned(id);
+            assert_eq!(CoAllowUnmarshalerCLSID(slot), S_OK);
+            assert!(is_unmarshaler_allowed(&id));
+            assert_eq!(CoAllowUnmarshalerCLSID(slot), S_OK);
+            assert_eq!((raw_guid[0], raw_guid[17]), (0x55, 0x55));
+
+            assert_eq!(CoGetSystemSecurityPermissions(0, null_mut()), E_INVALIDARG);
+            let mut raw_sd = [0xa5u8; 10];
+            let sd_out = raw_sd.as_mut_ptr().add(1).cast::<*mut c_void>();
+            sd_out.write_unaligned(0x123usize as *mut c_void);
+            assert_eq!(CoGetSystemSecurityPermissions(4, sd_out), E_INVALIDARG);
+            assert!(sd_out.read_unaligned().is_null());
+            for kind in 0..=3u32 {
+                assert_eq!(CoGetSystemSecurityPermissions(kind, sd_out), S_OK);
+                let sd = sd_out.read_unaligned();
+                assert!(!sd.is_null());
+                assert_eq!(crate::advapi32::IsValidSecurityDescriptor(sd.cast()), TRUE);
+                assert!(crate::kernel32::memory::LocalFree(sd).is_null());
+            }
+            assert_eq!((raw_sd[0], raw_sd[9]), (0xa5, 0xa5));
+        }
     }
 }

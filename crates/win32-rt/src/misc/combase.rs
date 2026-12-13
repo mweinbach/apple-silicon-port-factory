@@ -23,14 +23,16 @@ pub use interface::{
     CoDisconnectObject, CoGetInterfaceAndReleaseStream, CoGetMarshalSizeMax, CoGetStandardMarshal,
     CoGetStdMarshalEx, CoMarshalInterThreadInterfaceInStream, CoMarshalInterface, CoReleaseMarshalData,
     CoUnmarshalInterface, InternalCoStdMarshalObject, WdtpInterfacePointer_UserFree,
-    WdtpInterfacePointer_UserMarshal, WdtpInterfacePointer_UserSize,
-    WdtpInterfacePointer_UserUnmarshal,
+    WdtpInterfacePointer_UserMarshal, WdtpInterfacePointer_UserMarshal64,
+    WdtpInterfacePointer_UserSize, WdtpInterfacePointer_UserSize64,
+    WdtpInterfacePointer_UserUnmarshal, WdtpInterfacePointer_UserUnmarshal64,
 };
 // @exports CoDisconnectObject CoGetInterfaceAndReleaseStream CoGetMarshalSizeMax CoGetStandardMarshal
 // @exports CoGetStdMarshalEx CoMarshalInterThreadInterfaceInStream CoMarshalInterface CoReleaseMarshalData
 // @exports CoUnmarshalInterface InternalCoStdMarshalObject WdtpInterfacePointer_UserFree
-// @exports WdtpInterfacePointer_UserMarshal WdtpInterfacePointer_UserSize
-// @exports WdtpInterfacePointer_UserUnmarshal
+// @exports WdtpInterfacePointer_UserMarshal WdtpInterfacePointer_UserMarshal64
+// @exports WdtpInterfacePointer_UserSize WdtpInterfacePointer_UserSize64
+// @exports WdtpInterfacePointer_UserUnmarshal WdtpInterfacePointer_UserUnmarshal64
 
 // This Win64 release helper has no packet argument. The two Windows
 // exports share one entry point and take the transferred IUnknown.
@@ -78,15 +80,19 @@ pub use registration::RoGetActivatableClassRegistration;
 
 pub(super) mod runtime;
 pub use runtime::{
-    CoDecodeProxy, CoDisconnectContext, CoGetActivationState, CoGetCallState, CoGetCallerTID,
-    CoInitializeWOW, CoInvalidateRemoteMachineBindings, CoQueryAuthenticationServices,
-    CoIsHandlerConnected, CoIsOle1Class, DllGetActivationFactory, RoFailFastWithErrorContext,
-    RoFailFastWithErrorContextInternal2, RoGetServerActivatableClasses,
+    CoAllowUnmarshalerCLSID, CoDecodeProxy, CoDisconnectContext, CoGetActivationState,
+    CoGetCallState, CoGetCallerTID, CoGetSystemSecurityPermissions, CoInitializeWOW,
+    CoInvalidateRemoteMachineBindings, CoIsHandlerConnected, CoIsOle1Class,
+    CoQueryAuthenticationServices, DllGetActivationFactory, RoFailFastWithErrorContext,
+    RoFailFastWithErrorContextInternal, RoFailFastWithErrorContextInternal2,
+    RoGetServerActivatableClasses,
 };
-// @exports CoDecodeProxy CoGetActivationState CoGetCallState CoGetCallerTID CoInitializeWOW
-// @exports CoDisconnectContext CoInvalidateRemoteMachineBindings CoQueryAuthenticationServices
-// @exports CoIsHandlerConnected CoIsOle1Class DllGetActivationFactory RoFailFastWithErrorContext
-// @exports RoFailFastWithErrorContextInternal2 RoGetServerActivatableClasses
+// @exports CoAllowUnmarshalerCLSID CoDecodeProxy CoGetActivationState CoGetCallState CoGetCallerTID
+// @exports CoGetSystemSecurityPermissions CoInitializeWOW CoDisconnectContext
+// @exports CoInvalidateRemoteMachineBindings CoQueryAuthenticationServices CoIsHandlerConnected
+// @exports CoIsOle1Class DllGetActivationFactory RoFailFastWithErrorContext
+// @exports RoFailFastWithErrorContextInternal RoFailFastWithErrorContextInternal2
+// @exports RoGetServerActivatableClasses
 
 mod irot;
 pub use irot::{

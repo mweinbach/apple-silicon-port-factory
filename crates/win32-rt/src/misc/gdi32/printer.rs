@@ -173,7 +173,7 @@ pub(super) unsafe fn create_device_context(
                     .is_some_and(|p| p.eq_ignore_ascii_case(r"\\.\DISPLAY"))
         })
     {
-        return dc_ext::create_display_dc(driver, device, wide);
+        return dc_ext::create_display_dc(driver, device, wide, information_only);
     }
     let Some(port) = dc_ext::context_name(output, wide) else {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
@@ -202,6 +202,7 @@ pub(super) unsafe fn create_device_context(
     let mut dc = DcData::new(0);
     dc.bitmap = 0;
     dc.printer = Some(Arc::new(info));
+    dc.info_dc = information_only;
     if !information_only {
         dc.print_queue = Some(Arc::new(crate::strings::to_wide_z(&name)));
     }

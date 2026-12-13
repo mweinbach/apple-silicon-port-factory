@@ -7,6 +7,8 @@ pub(super) mod bytecount;
 pub(super) mod convert;
 pub(super) mod full_pointer;
 pub(super) mod legacy;
+pub(super) mod ndr1;
+pub(super) mod partial_ignore;
 pub(super) mod stub;
 pub(super) mod tables;
 pub(super) mod types;

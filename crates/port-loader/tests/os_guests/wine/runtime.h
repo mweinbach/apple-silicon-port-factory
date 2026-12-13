@@ -6,7 +6,12 @@ static inline BOOL is_port_builtin(HMODULE module) {
         return FALSE;
     const IMAGE_NT_HEADERS64 *nt = (const void *)((const BYTE *)module + dos->e_lfanew);
     const IMAGE_SECTION_HEADER *sections = IMAGE_FIRST_SECTION(nt);
-    return nt->Signature == IMAGE_NT_SIGNATURE && nt->FileHeader.NumberOfSections == 2 &&
+    /* Only the synthetic NTDLL has a third section for its exception slot. */
+    BOOL layout = nt->FileHeader.NumberOfSections == 2 ||
+                  (nt->FileHeader.NumberOfSections == 3 &&
+                   module == GetModuleHandleA("ntdll.dll") &&
+                   !memcmp(sections[2].Name, ".mrdata", 8));
+    return nt->Signature == IMAGE_NT_SIGNATURE && layout &&
            nt->OptionalHeader.FileAlignment == 4096 && nt->OptionalHeader.AddressOfEntryPoint == 0 &&
            !memcmp(sections[0].Name, ".rdata", 6) && !memcmp(sections[1].Name, ".text", 5);
 }

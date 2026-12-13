@@ -52,6 +52,7 @@ enum Codec {
     Member,
     NameValue,
     Financial,
+    MinimalCriteria,
     Indirect,
     Link,
     PeImage,
@@ -386,6 +387,15 @@ unsafe fn encode(codec: Codec, src: Guest) -> Result<Encoded> {
         Codec::Financial => {
             let flag = |v| Encoded::bytes(vec![1, 1, if v != 0 { 0xff } else { 0 }]);
             tlv(0x30, [flag(src.dword(0)?), flag(src.dword(4)?)])
+        }
+        Codec::MinimalCriteria => {
+            // Wine register.c binds SPC_MINIMAL_CRITERIA_OBJID (1.3.6.1.4.1.311.2.1.26)
+            // and SPC_MINIMAL_CRITERIA_STRUCT (2001) to this provider for a bare BOOLEAN.
+            Ok(Encoded::bytes(vec![
+                1,
+                1,
+                if src.dword(0)? != 0 { 0xff } else { 0 },
+            ]))
         }
         Codec::Indirect => {
             // CRYPT_ATTRIBUTE_TYPE_VALUE and CRYPT_ALGORITHM_IDENTIFIER have
@@ -827,7 +837,7 @@ impl Decoded {
                     self.oid(16 + 8 * i, oid)?;
                 }
             }
-            Codec::Link => return Err(CRYPT_E_ASN1_BADTAG),
+            Codec::Link | Codec::MinimalCriteria => return Err(CRYPT_E_ASN1_BADTAG),
         }
         fields.finish()
     }
@@ -892,6 +902,7 @@ unsafe fn decode(
         Codec::Member | Codec::Statement => 16,
         Codec::NameValue => 32,
         Codec::Financial => 8,
+        Codec::MinimalCriteria => 4,
         Codec::Indirect => 64,
         Codec::Link => LINK_SIZE,
         Codec::PeImage | Codec::Agency => 32,
@@ -909,6 +920,9 @@ unsafe fn decode(
     let mut root = Fields(input);
     if matches!(codec, Codec::Link) {
         decoded.link(0, root.take()?)?;
+    } else if matches!(codec, Codec::MinimalCriteria) {
+        decoded.dword(0, root.boolean()?);
+        root.finish()?;
     } else {
         if input.first().is_some_and(|&tag| tag != 0x30) {
             return Err(CRYPT_E_ASN1_BADTAG);
@@ -985,6 +999,11 @@ codec!(
     Financial,
     WVTAsn1SpcFinancialCriteriaInfoEncode,
     WVTAsn1SpcFinancialCriteriaInfoDecode
+);
+codec!(
+    MinimalCriteria,
+    WVTAsn1SpcMinimalCriteriaInfoEncode,
+    WVTAsn1SpcMinimalCriteriaInfoDecode
 );
 codec!(
     Indirect,

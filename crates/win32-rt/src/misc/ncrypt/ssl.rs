@@ -5,10 +5,12 @@
 //! cannot be used as storage providers, key handles or live connections.
 
 use super::{
-    NCryptProviderName, ERROR_SUCCESS, NTE_BAD_FLAGS, NTE_BAD_PROVIDER, NTE_INVALID_HANDLE,
-    NTE_INVALID_PARAMETER, NTE_NOT_FOUND, NTE_NOT_SUPPORTED, NTE_NO_MEMORY, NTE_NO_MORE_ITEMS,
-    SECURITY_STATUS, STATE,
+    NCryptProviderName, ERROR_SUCCESS, NTE_BAD_FLAGS, NTE_BAD_PROVIDER, NTE_BUFFER_TOO_SMALL,
+    NTE_INVALID_HANDLE, NTE_INVALID_PARAMETER, NTE_NOT_FOUND, NTE_NOT_SUPPORTED, NTE_NO_MEMORY,
+    NTE_NO_MORE_ITEMS, SECURITY_STATUS, STATE,
 };
+use crate::kernel32::memory::inaccessible;
+use crate::misc::bcrypt::Digest;
 use crate::thread::defer_lock;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -42,6 +44,44 @@ const _: () = {
     assert!(std::mem::offset_of!(NCryptSslCipherSuite, key_type) == 672);
 };
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NCryptSslCipherLengths {
+    pub cb_length: u32,
+    pub dw_header_len: u32,
+    pub dw_fixed_trailer_len: u32,
+    pub dw_max_variable_trailer_len: u32,
+    pub dw_flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<NCryptSslCipherLengths>() == 20);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NCryptSslEccCurve {
+    pub sz_curve_name: [u16; 255],
+    pub sz_oid: [u8; 255],
+    pub dw_public_key_length: u32,
+    pub dw_curve_type: u32,
+    pub dw_flags: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<NCryptSslEccCurve>() == 780);
+    assert!(std::mem::offset_of!(NCryptSslEccCurve, sz_oid) == 510);
+    assert!(std::mem::offset_of!(NCryptSslEccCurve, dw_public_key_length) == 768);
+};
+
+const MAX_HANDSHAKE_TRANSCRIPT: usize = 16 * 1024 * 1024;
+const NCRYPT_IMPL_SOFTWARE_FLAG: u32 = 2;
+
+pub(super) struct HandshakeHash {
+    provider: usize,
+    protocol: u32,
+    digest: Digest,
+    transcript: Vec<u8>,
+}
+
 // Allocate IDs in NCrypt's existing handle namespace, but keep distinct
 // ownership for SslFreeObject and SslFreeBuffer, including enumeration state.
 #[derive(Default)]
@@ -49,15 +89,59 @@ pub(super) struct ProtocolState {
     providers: HashMap<usize, u32>,          // reference counts
     cursors: HashMap<usize, (usize, usize)>, // provider, next suite index
     buffers: HashSet<usize>,
+    hashes: HashMap<usize, HandshakeHash>,
 }
 
-fn field(name: &str) -> Option<[u16; 64]> {
-    let mut result = [0; 64];
+fn wide_field<const N: usize>(name: &str) -> Option<[u16; N]> {
+    let mut result = [0; N];
     for (i, unit) in name.encode_utf16().chain([0]).enumerate() {
         *result.get_mut(i)? = unit;
     }
     Some(result)
 }
+
+fn ascii_field<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let bytes = text.as_bytes();
+    if bytes.len() >= N {
+        return None;
+    }
+    let mut result = [0; N];
+    result[..bytes.len()].copy_from_slice(bytes);
+    Some(result)
+}
+
+fn field(name: &str) -> Option<[u16; 64]> {
+    wide_field(name)
+}
+
+static CURVES: LazyLock<Vec<NCryptSslEccCurve>> = LazyLock::new(|| {
+    let provider = crate::net_tls::crypto_provider();
+    let mut seen = HashSet::new();
+    provider
+        .kx_groups
+        .iter()
+        .filter_map(|group| {
+            let id = group.name();
+            if !seen.insert(u16::from(id)) {
+                return None;
+            }
+            let (name, oid, bits, curve_type) = match id {
+                rustls::NamedGroup::secp256r1 => ("nistP256", "1.2.840.10045.3.1.7", 256, 1),
+                rustls::NamedGroup::secp384r1 => ("nistP384", "1.3.132.0.34", 384, 1),
+                rustls::NamedGroup::secp521r1 => ("nistP521", "1.3.132.0.35", 521, 1),
+                rustls::NamedGroup::X25519 => ("curve25519", "1.3.101.110", 255, 3),
+                _ => return None,
+            };
+            Some(NCryptSslEccCurve {
+                sz_curve_name: wide_field(name)?,
+                sz_oid: ascii_field(oid)?,
+                dw_public_key_length: bits,
+                dw_curve_type: curve_type,
+                dw_flags: 0,
+            })
+        })
+        .collect()
+});
 
 struct Suite {
     name: &'static str,
@@ -140,9 +224,16 @@ pub(in crate::misc) fn schannel_suite_names() -> impl ExactSizeIterator<Item = &
 // A pointer result and its companion count or cursor must survive the same
 // call. Reject even partially overlapping output slots on unaligned guests.
 fn overlapping<T, U>(a: *mut T, b: *mut U) -> bool {
-    let a = a as usize;
-    let b = b as usize;
-    a < b.saturating_add(std::mem::size_of::<U>()) && b < a.saturating_add(std::mem::size_of::<T>())
+    overlapping_span(
+        a as usize,
+        std::mem::size_of::<T>(),
+        b as usize,
+        std::mem::size_of::<U>(),
+    )
+}
+
+fn overlapping_span(a: usize, a_len: usize, b: usize, b_len: usize) -> bool {
+    a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
 }
 
 pub unsafe extern "win64" fn SslEnumProtocolProviders(
@@ -225,6 +316,12 @@ pub unsafe extern "win64" fn SslOpenProvider(
 pub unsafe extern "win64" fn SslFreeObject(handle: usize, flags: u32) -> SECURITY_STATUS {
     if flags != 0 {
         return NTE_BAD_FLAGS;
+    }
+    {
+        let mut state = defer_lock(&STATE);
+        if state.ssl.hashes.remove(&handle).is_some() {
+            return ERROR_SUCCESS;
+        }
     }
     SslDecrementProviderReferenceCount(handle)
 }
@@ -395,6 +492,276 @@ pub unsafe extern "win64" fn SslGetCipherSuitePRFHashAlgorithm(
     ERROR_SUCCESS
 }
 
+pub unsafe extern "win64" fn SslLookupCipherLengths(
+    provider: usize,
+    protocol: u32,
+    suite: u32,
+    key_type: u32,
+    out: *mut NCryptSslCipherLengths,
+    out_len: u32,
+    flags: u32,
+) -> SECURITY_STATUS {
+    if out.is_null() {
+        return NTE_INVALID_PARAMETER;
+    }
+    let entry = match lookup_suite(provider, protocol, suite, key_type, flags) {
+        Ok(entry) => entry,
+        Err(status) => return status,
+    };
+    if (out_len as usize) < std::mem::size_of::<NCryptSslCipherLengths>() {
+        return NTE_BUFFER_TOO_SMALL;
+    }
+    // AEAD record overhead per RFC 5288 §3 (TLS 1.2 AES-GCM: 8-byte explicit
+    // nonce + 16-byte tag), RFC 7905 §2 (TLS 1.2 ChaCha20-Poly1305: 16-byte
+    // tag), and RFC 8446 §5.2 (TLS 1.3: 1-byte inner content type + 16-byte tag).
+    let (dw_header_len, dw_fixed_trailer_len) = match entry.row.protocol {
+        0x0304 => (0, 17),
+        0x0303 if entry.name.contains("_GCM_") => (8, 16),
+        0x0303 if entry.name.contains("_CHACHA20_POLY1305_") => (0, 16),
+        _ => return NTE_NOT_SUPPORTED,
+    };
+    out.write_unaligned(NCryptSslCipherLengths {
+        cb_length: std::mem::size_of::<NCryptSslCipherLengths>() as u32,
+        dw_header_len,
+        dw_fixed_trailer_len,
+        dw_max_variable_trailer_len: 0,
+        dw_flags: 0,
+    });
+    ERROR_SUCCESS
+}
+
+pub unsafe extern "win64" fn SslEnumEccCurves(
+    provider: usize,
+    count: *mut u32,
+    out: *mut *mut NCryptSslEccCurve,
+    flags: u32,
+) -> SECURITY_STATUS {
+    if count.is_null() || out.is_null() || overlapping(count, out) {
+        return NTE_INVALID_PARAMETER;
+    }
+    if flags != 0 {
+        return NTE_BAD_FLAGS;
+    }
+    if !defer_lock(&STATE).ssl.providers.contains_key(&provider) {
+        return NTE_INVALID_HANDLE;
+    }
+    if CURVES.is_empty() {
+        return NTE_NOT_SUPPORTED;
+    }
+    let Some(bytes) = CURVES
+        .len()
+        .checked_mul(std::mem::size_of::<NCryptSslEccCurve>())
+    else {
+        return NTE_NO_MEMORY;
+    };
+    let buf = crate::heap::alloc(bytes, false).cast::<NCryptSslEccCurve>();
+    if buf.is_null() {
+        return NTE_NO_MEMORY;
+    }
+    for (i, curve) in CURVES.iter().enumerate() {
+        buf.add(i).write_unaligned(*curve);
+    }
+    {
+        let mut state = defer_lock(&STATE);
+        if state.ssl.buffers.try_reserve(1).is_err() {
+            drop(state);
+            crate::heap::free(buf.cast());
+            return NTE_NO_MEMORY;
+        }
+        state.ssl.buffers.insert(buf as usize);
+    }
+    count.write_unaligned(CURVES.len() as u32);
+    out.write_unaligned(buf);
+    ERROR_SUCCESS
+}
+
+pub unsafe extern "win64" fn SslGetProviderProperty(
+    provider: usize,
+    property: *const u16,
+    output: *mut *mut u8,
+    output_len: *mut u32,
+    enum_state: *mut *mut c_void,
+    flags: u32,
+) -> SECURITY_STATUS {
+    if property.is_null()
+        || output.is_null()
+        || output_len.is_null()
+        || overlapping(output, output_len)
+        || (!enum_state.is_null()
+            && (overlapping(output, enum_state) || overlapping(output_len, enum_state)))
+    {
+        return NTE_INVALID_PARAMETER;
+    }
+    if flags != 0 {
+        return NTE_BAD_FLAGS;
+    }
+    if !defer_lock(&STATE).ssl.providers.contains_key(&provider) {
+        return NTE_INVALID_HANDLE;
+    }
+    if !enum_state.is_null() && !enum_state.read_unaligned().is_null() {
+        return NTE_INVALID_PARAMETER;
+    }
+    let prop = crate::strings::read_wide_z(property, 256);
+    let data: Vec<u8> = match prop.as_str() {
+        "Name" => super::wide_bytes(MS_SCHANNEL_PROVIDER),
+        "Impl Type" => NCRYPT_IMPL_SOFTWARE_FLAG.to_le_bytes().to_vec(),
+        "Version" => 0x0001_0000u32.to_le_bytes().to_vec(),
+        _ => return NTE_NOT_SUPPORTED,
+    };
+    let buf = crate::heap::alloc(data.len(), false).cast::<u8>();
+    if buf.is_null() {
+        return NTE_NO_MEMORY;
+    }
+    ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
+    {
+        let mut state = defer_lock(&STATE);
+        if state.ssl.buffers.try_reserve(1).is_err() {
+            drop(state);
+            crate::heap::free(buf.cast());
+            return NTE_NO_MEMORY;
+        }
+        state.ssl.buffers.insert(buf as usize);
+    }
+    output.write_unaligned(buf);
+    output_len.write_unaligned(data.len() as u32);
+    ERROR_SUCCESS
+}
+
+pub unsafe extern "win64" fn SslCreateHandshakeHash(
+    provider: usize,
+    out: *mut usize,
+    protocol: u32,
+    suite: u32,
+    flags: u32,
+) -> SECURITY_STATUS {
+    if out.is_null() {
+        return NTE_INVALID_PARAMETER;
+    }
+    out.write_unaligned(0);
+    let entry = match lookup_suite(provider, protocol, suite, 0, flags) {
+        Ok(entry) => entry,
+        Err(status) => return status,
+    };
+    let digest = match entry.prf {
+        "SHA256" => Digest::Sha256,
+        "SHA384" => Digest::Sha384,
+        _ => return NTE_NOT_SUPPORTED,
+    };
+    let handle = {
+        let mut state = defer_lock(&STATE);
+        if !state.ssl.providers.contains_key(&provider) {
+            return NTE_INVALID_HANDLE;
+        }
+        if state.ssl.hashes.try_reserve(1).is_err() {
+            return NTE_NO_MEMORY;
+        }
+        let handle = state.alloc_handle();
+        state.ssl.hashes.insert(
+            handle,
+            HandshakeHash {
+                provider,
+                protocol,
+                digest,
+                transcript: Vec::new(),
+            },
+        );
+        handle
+    };
+    out.write_unaligned(handle);
+    ERROR_SUCCESS
+}
+
+pub unsafe extern "win64" fn SslHashHandshake(
+    provider: usize,
+    hash: usize,
+    input: *const u8,
+    input_len: u32,
+    flags: u32,
+) -> SECURITY_STATUS {
+    if flags != 0 {
+        return NTE_BAD_FLAGS;
+    }
+    let len = input_len as usize;
+    if len != 0 && (input.is_null() || inaccessible(input as usize, len, false).is_some()) {
+        return NTE_INVALID_PARAMETER;
+    }
+    let mut state = defer_lock(&STATE);
+    if !state.ssl.providers.contains_key(&provider) {
+        return NTE_INVALID_HANDLE;
+    }
+    let Some(entry) = state.ssl.hashes.get_mut(&hash) else {
+        return NTE_INVALID_HANDLE;
+    };
+    if entry.provider != provider {
+        return NTE_INVALID_HANDLE;
+    }
+    if len != 0 {
+        let Some(total) = entry.transcript.len().checked_add(len) else {
+            return NTE_NO_MEMORY;
+        };
+        if total > MAX_HANDSHAKE_TRANSCRIPT || entry.transcript.try_reserve(len).is_err() {
+            return NTE_NO_MEMORY;
+        }
+        entry
+            .transcript
+            .extend_from_slice(std::slice::from_raw_parts(input, len));
+    }
+    ERROR_SUCCESS
+}
+
+pub unsafe extern "win64" fn SslComputeSessionHash(
+    provider: usize,
+    hash: usize,
+    protocol: u32,
+    output: *mut u8,
+    output_len: u32,
+    result_len: *mut u32,
+    flags: u32,
+) -> SECURITY_STATUS {
+    if result_len.is_null()
+        || (!output.is_null()
+            && output_len != 0
+            && overlapping_span(output as usize, output_len as usize, result_len as usize, 4))
+    {
+        return NTE_INVALID_PARAMETER;
+    }
+    if flags != 0 {
+        return NTE_BAD_FLAGS;
+    }
+    let state = defer_lock(&STATE);
+    if !state.ssl.providers.contains_key(&provider) {
+        return NTE_INVALID_HANDLE;
+    }
+    let Some(entry) = state.ssl.hashes.get(&hash) else {
+        return NTE_INVALID_HANDLE;
+    };
+    if entry.provider != provider {
+        return NTE_INVALID_HANDLE;
+    }
+    if protocol != entry.protocol {
+        return NTE_INVALID_PARAMETER;
+    }
+    let need = entry.digest.len() as u32;
+    if output.is_null() {
+        drop(state);
+        result_len.write_unaligned(need);
+        return ERROR_SUCCESS;
+    }
+    if output_len < need {
+        drop(state);
+        result_len.write_unaligned(need);
+        return NTE_BUFFER_TOO_SMALL;
+    }
+    if inaccessible(output as usize, need as usize, true).is_some() {
+        return NTE_INVALID_PARAMETER;
+    }
+    let digest = entry.digest.hash(&entry.transcript);
+    drop(state);
+    ptr::copy_nonoverlapping(digest.as_ptr(), output, digest.len());
+    result_len.write_unaligned(need);
+    ERROR_SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,6 +815,44 @@ mod tests {
             u32,
             u32,
             *mut u16,
+            u32
+        );
+        check!(
+            SslLookupCipherLengths,
+            usize,
+            u32,
+            u32,
+            u32,
+            *mut NCryptSslCipherLengths,
+            u32,
+            u32
+        );
+        check!(
+            SslEnumEccCurves,
+            usize,
+            *mut u32,
+            *mut *mut NCryptSslEccCurve,
+            u32
+        );
+        check!(
+            SslGetProviderProperty,
+            usize,
+            *const u16,
+            *mut *mut u8,
+            *mut u32,
+            *mut *mut c_void,
+            u32
+        );
+        check!(SslCreateHandshakeHash, usize, *mut usize, u32, u32, u32);
+        check!(SslHashHandshake, usize, usize, *const u8, u32, u32);
+        check!(
+            SslComputeSessionHash,
+            usize,
+            usize,
+            u32,
+            *mut u8,
+            u32,
+            *mut u32,
             u32
         );
     }
@@ -720,6 +1125,293 @@ mod tests {
                 NTE_INVALID_HANDLE
             );
             assert_eq!((raw[0], raw[9], raw[10], raw[19]), (0x5a, 0x5a, 0x5a, 0x5a));
+        }
+    }
+
+    #[test]
+    fn cipher_lengths_ecc_curves_provider_properties_and_handshake_hash() {
+        unsafe {
+            let (mut provider, mut other) = (0usize, 0usize);
+            assert_eq!(
+                SslOpenProvider(&mut provider, ptr::null(), 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!(SslOpenProvider(&mut other, ptr::null(), 0), ERROR_SUCCESS);
+
+            // SslLookupCipherLengths with unaligned buffer and guard bytes.
+            let mut len_buf = [0xa5u8; 22];
+            let lengths = len_buf.as_mut_ptr().add(1).cast::<NCryptSslCipherLengths>();
+            assert_eq!(
+                SslLookupCipherLengths(provider, 0x0303, 0xC02F, 0, ptr::null_mut(), 20, 0),
+                NTE_INVALID_PARAMETER
+            );
+            assert_eq!(
+                SslLookupCipherLengths(provider, 0x0303, 0xC02F, 0, lengths, 19, 0),
+                NTE_BUFFER_TOO_SMALL
+            );
+            assert_eq!(
+                SslLookupCipherLengths(provider, 0x0303, 0xC02F, 0, lengths, 20, 1),
+                NTE_BAD_FLAGS
+            );
+            assert_eq!(
+                SslLookupCipherLengths(provider, 0x0303, 0x1301, 0, lengths, 20, 0),
+                NTE_NOT_FOUND
+            );
+            assert_eq!(len_buf, [0xa5; 22]);
+
+            assert_eq!(
+                SslLookupCipherLengths(provider, 0x0303, 0xC02F, 0, lengths, 20, 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                lengths.read_unaligned(),
+                NCryptSslCipherLengths {
+                    cb_length: 20,
+                    dw_header_len: 8,
+                    dw_fixed_trailer_len: 16,
+                    dw_max_variable_trailer_len: 0,
+                    dw_flags: 0,
+                }
+            );
+            assert_eq!(
+                SslLookupCipherLengths(provider, 0x0303, 0xCCA8, 0, lengths, 20, 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                lengths.read_unaligned(),
+                NCryptSslCipherLengths {
+                    cb_length: 20,
+                    dw_header_len: 0,
+                    dw_fixed_trailer_len: 16,
+                    dw_max_variable_trailer_len: 0,
+                    dw_flags: 0,
+                }
+            );
+            assert_eq!(
+                SslLookupCipherLengths(provider, 0x0304, 0x1301, 0, lengths, 20, 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                lengths.read_unaligned(),
+                NCryptSslCipherLengths {
+                    cb_length: 20,
+                    dw_header_len: 0,
+                    dw_fixed_trailer_len: 17,
+                    dw_max_variable_trailer_len: 0,
+                    dw_flags: 0,
+                }
+            );
+            assert_eq!((len_buf[0], len_buf[21]), (0xa5, 0xa5));
+
+            // SslEnumEccCurves with unaligned outputs, overlap rejection, and SslFreeBuffer ownership.
+            let mut curve_raw = [0x55u8; 16];
+            let ccount = curve_raw.as_mut_ptr().add(1).cast::<u32>();
+            let clist = curve_raw
+                .as_mut_ptr()
+                .add(7)
+                .cast::<*mut NCryptSslEccCurve>();
+            assert_eq!(
+                SslEnumEccCurves(provider, ccount, curve_raw.as_mut_ptr().add(4).cast(), 0),
+                NTE_INVALID_PARAMETER
+            );
+            assert_eq!(SslEnumEccCurves(0, ccount, clist, 0), NTE_INVALID_HANDLE);
+            assert_eq!(SslEnumEccCurves(provider, ccount, clist, 1), NTE_BAD_FLAGS);
+            assert_eq!(curve_raw, [0x55; 16]);
+            assert_eq!(SslEnumEccCurves(provider, ccount, clist, 0), ERROR_SUCCESS);
+            let n_curves = ccount.read_unaligned() as usize;
+            assert!(n_curves >= 2);
+            let arr = clist.read_unaligned();
+            let mut names = Vec::new();
+            for i in 0..n_curves {
+                let item = arr.add(i).read_unaligned();
+                names.push(from_wide(item.sz_curve_name.as_ptr()));
+                assert_ne!(item.sz_oid[0], 0);
+                assert!(matches!(item.dw_curve_type, 1 | 3));
+            }
+            assert!(names.iter().any(|n| n == "nistP256"));
+            assert!(names.iter().any(|n| n == "nistP384"));
+            assert_eq!(NCryptFreeBuffer(arr.cast()), NTE_INVALID_PARAMETER);
+            assert_eq!(SslFreeBuffer(arr.cast()), ERROR_SUCCESS);
+            assert_eq!(SslFreeBuffer(arr.cast()), NTE_INVALID_PARAMETER);
+            assert_eq!((curve_raw[0], curve_raw[5], curve_raw[6], curve_raw[15]), (0x55, 0x55, 0x55, 0x55));
+
+            // SslGetProviderProperty for Name, Impl Type, Version, and unknown property.
+            let mut prop_raw = [0x5au8; 16];
+            let p_out = prop_raw.as_mut_ptr().add(1).cast::<*mut u8>();
+            let p_len = prop_raw.as_mut_ptr().add(11).cast::<u32>();
+            let mut enum_state: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                SslGetProviderProperty(
+                    provider,
+                    w("Name").as_ptr(),
+                    p_out,
+                    p_len,
+                    &mut enum_state,
+                    0
+                ),
+                ERROR_SUCCESS
+            );
+            let name_ptr = p_out.read_unaligned();
+            let name_len = p_len.read_unaligned() as usize;
+            assert_eq!(from_wide(name_ptr.cast()), MS_SCHANNEL_PROVIDER);
+            assert_eq!(name_len, (MS_SCHANNEL_PROVIDER.len() + 1) * 2);
+            assert_eq!(SslFreeBuffer(name_ptr.cast()), ERROR_SUCCESS);
+
+            assert_eq!(
+                SslGetProviderProperty(
+                    provider,
+                    w("Impl Type").as_ptr(),
+                    p_out,
+                    p_len,
+                    ptr::null_mut(),
+                    0
+                ),
+                ERROR_SUCCESS
+            );
+            let impl_ptr = p_out.read_unaligned();
+            assert_eq!(p_len.read_unaligned(), 4);
+            assert_eq!(impl_ptr.cast::<u32>().read_unaligned(), NCRYPT_IMPL_SOFTWARE_FLAG);
+            assert_eq!(SslFreeBuffer(impl_ptr.cast()), ERROR_SUCCESS);
+
+            assert_eq!(
+                SslGetProviderProperty(
+                    provider,
+                    w("Version").as_ptr(),
+                    p_out,
+                    p_len,
+                    ptr::null_mut(),
+                    0
+                ),
+                ERROR_SUCCESS
+            );
+            let ver_ptr = p_out.read_unaligned();
+            assert_eq!(p_len.read_unaligned(), 4);
+            assert_eq!(ver_ptr.cast::<u32>().read_unaligned(), 0x0001_0000);
+            assert_eq!(SslFreeBuffer(ver_ptr.cast()), ERROR_SUCCESS);
+
+            assert_eq!(
+                SslGetProviderProperty(
+                    provider,
+                    w("UnsupportedProperty").as_ptr(),
+                    p_out,
+                    p_len,
+                    ptr::null_mut(),
+                    0
+                ),
+                NTE_NOT_SUPPORTED
+            );
+            assert_eq!((prop_raw[0], prop_raw[9], prop_raw[10], prop_raw[15]), (0x5a, 0x5a, 0x5a, 0x5a));
+
+            // SslCreateHandshakeHash + SslHashHandshake + SslComputeSessionHash (SHA-256 & SHA-384).
+            let mut h_sha256 = 0usize;
+            assert_eq!(
+                SslCreateHandshakeHash(provider, &mut h_sha256, 0x0303, 0xC02F, 0),
+                ERROR_SUCCESS
+            );
+            assert_ne!(h_sha256, 0);
+            assert_eq!(
+                SslIncrementProviderReferenceCount(h_sha256),
+                NTE_INVALID_HANDLE
+            );
+            assert_eq!(NCryptFreeObject(h_sha256), NTE_INVALID_HANDLE);
+            assert_eq!(
+                SslHashHandshake(other, h_sha256, b"abc".as_ptr(), 3, 0),
+                NTE_INVALID_HANDLE
+            );
+            assert_eq!(
+                SslHashHandshake(provider, h_sha256, b"a".as_ptr(), 1, 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                SslHashHandshake(provider, h_sha256, b"bc".as_ptr(), 2, 0),
+                ERROR_SUCCESS
+            );
+
+            let mut out_len = 0u32;
+            assert_eq!(
+                SslComputeSessionHash(provider, h_sha256, 0x0304, ptr::null_mut(), 0, &mut out_len, 0),
+                NTE_INVALID_PARAMETER
+            );
+            assert_eq!(
+                SslComputeSessionHash(provider, h_sha256, 0x0303, ptr::null_mut(), 0, &mut out_len, 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!(out_len, 32);
+
+            let mut digest_buf = [0xa5u8; 34];
+            assert_eq!(
+                SslComputeSessionHash(
+                    provider,
+                    h_sha256,
+                    0x0303,
+                    digest_buf.as_mut_ptr().add(1),
+                    31,
+                    &mut out_len,
+                    0
+                ),
+                NTE_BUFFER_TOO_SMALL
+            );
+            assert_eq!(out_len, 32);
+            assert_eq!(digest_buf, [0xa5; 34]);
+
+            assert_eq!(
+                SslComputeSessionHash(
+                    provider,
+                    h_sha256,
+                    0x0303,
+                    digest_buf.as_mut_ptr().add(1),
+                    32,
+                    &mut out_len,
+                    0
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(out_len, 32);
+            assert_eq!(&digest_buf[1..33], Digest::Sha256.hash(b"abc").as_slice());
+            assert_eq!((digest_buf[0], digest_buf[33]), (0xa5, 0xa5));
+
+            // Non-destructive: hashing more bytes updates the transcript hash.
+            assert_eq!(
+                SslHashHandshake(provider, h_sha256, b"d".as_ptr(), 1, 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                SslComputeSessionHash(
+                    provider,
+                    h_sha256,
+                    0x0303,
+                    digest_buf.as_mut_ptr().add(1),
+                    32,
+                    &mut out_len,
+                    0
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(&digest_buf[1..33], Digest::Sha256.hash(b"abcd").as_slice());
+
+            assert_eq!(SslFreeObject(h_sha256, 0), ERROR_SUCCESS);
+            assert_eq!(SslFreeObject(h_sha256, 0), NTE_INVALID_HANDLE);
+
+            let mut h_sha384 = 0usize;
+            assert_eq!(
+                SslCreateHandshakeHash(provider, &mut h_sha384, 0x0304, 0x1302, 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                SslHashHandshake(provider, h_sha384, b"tls13".as_ptr(), 5, 0),
+                ERROR_SUCCESS
+            );
+            let mut d384 = [0u8; 48];
+            assert_eq!(
+                SslComputeSessionHash(provider, h_sha384, 0x0304, d384.as_mut_ptr(), 48, &mut out_len, 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!(out_len, 48);
+            assert_eq!(d384.as_slice(), Digest::Sha384.hash(b"tls13").as_slice());
+            assert_eq!(SslFreeObject(h_sha384, 0), ERROR_SUCCESS);
+
+            assert_eq!(SslFreeObject(provider, 0), ERROR_SUCCESS);
+            assert_eq!(SslFreeObject(other, 0), ERROR_SUCCESS);
         }
     }
 }

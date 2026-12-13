@@ -33,19 +33,19 @@ const STG_E_FILENOTFOUND: HRESULT = 0x8003_0002u32 as i32;
 const STG_E_WRITEFAULT: HRESULT = 0x8003_001du32 as i32;
 const STG_E_READFAULT: HRESULT = 0x8003_001eu32 as i32;
 const STG_E_INVALIDHEADER: HRESULT = 0x8003_00fbu32 as i32;
+const STG_E_INVALIDNAME: HRESULT = 0x8003_00fcu32 as i32;
 const DV_E_CLIPFORMAT: HRESULT = 0x8004_006au32 as i32;
 const OLE_CONVERT: u32 = 4;
+const OLE_DOCUMENT: u32 = 8;
 const OLE_VERSION: u32 = 0x0200_0001;
 const OLE: &str = "\u{1}Ole";
 const COMP_OBJ: &str = "\u{1}CompObj";
 const COMP_HEADER: [u8; 12] = [1, 0, 0xfe, 0xff, 3, 10, 0, 0, 0xff, 0xff, 0xff, 0xff];
 const COMP_FOOTER: [u8; 16] = [0xf4, 0x39, 0xb2, 0x71, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-/// OpenStream and CreateStream both take five parameters after this, with
-/// the mode at different positions. The storage may be a guest implementation.
-pub(super) unsafe fn storage_stream(
+unsafe fn storage_stream_wide(
     storage: *mut c_void,
-    name: &str,
+    name: &[u16],
     mode: u32,
     create: bool,
 ) -> Result<ComPtr, HRESULT> {
@@ -53,7 +53,6 @@ pub(super) unsafe fn storage_stream(
         return Err(E_INVALIDARG);
     }
     combase::interface::method(storage, if create { 3 } else { 4 })?;
-    let name = crate::strings::to_wide_z(name);
     let mut stream = null_mut::<c_void>();
     let mode = (mode | STGM_SHARE_EXCLUSIVE) as u64;
     let out = &mut stream as *mut _ as u64;
@@ -74,11 +73,26 @@ pub(super) unsafe fn storage_stream(
     ComPtr::from_raw(stream).ok_or(E_FAIL)
 }
 
-pub(super) unsafe fn read_exact(stream: &ComPtr, bytes: &mut [u8]) -> Result<(), HRESULT> {
-    combase::interface::method(stream.as_ptr(), 3)?;
+/// OpenStream and CreateStream both take five parameters after this, with
+/// the mode at different positions. The storage may be a guest implementation.
+pub(super) unsafe fn storage_stream(
+    storage: *mut c_void,
+    name: &str,
+    mode: u32,
+    create: bool,
+) -> Result<ComPtr, HRESULT> {
+    let name = crate::strings::to_wide_z(name);
+    storage_stream_wide(storage, &name, mode, create)
+}
+
+unsafe fn read_stream_exact(stream: *mut c_void, bytes: &mut [u8]) -> Result<(), HRESULT> {
+    if stream.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    combase::interface::method(stream, 3)?;
     let count = u32::try_from(bytes.len()).map_err(|_| E_OUTOFMEMORY)?;
     let mut read = 0;
-    let hr = com_stream_read(stream.as_ptr(), bytes.as_mut_ptr().cast(), count, &mut read);
+    let hr = com_stream_read(stream, bytes.as_mut_ptr().cast(), count, &mut read);
     if hr < 0 {
         return Err(hr);
     }
@@ -88,11 +102,14 @@ pub(super) unsafe fn read_exact(stream: &ComPtr, bytes: &mut [u8]) -> Result<(),
     Ok(())
 }
 
-pub(super) unsafe fn write_exact(stream: &ComPtr, bytes: &[u8]) -> Result<(), HRESULT> {
-    combase::interface::method(stream.as_ptr(), 4)?;
+unsafe fn write_stream_exact(stream: *mut c_void, bytes: &[u8]) -> Result<(), HRESULT> {
+    if stream.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    combase::interface::method(stream, 4)?;
     let count = u32::try_from(bytes.len()).map_err(|_| E_OUTOFMEMORY)?;
     let mut written = 0;
-    let hr = com_stream_write(stream.as_ptr(), bytes.as_ptr().cast(), count, &mut written);
+    let hr = com_stream_write(stream, bytes.as_ptr().cast(), count, &mut written);
     if hr < 0 {
         return Err(hr);
     }
@@ -100,6 +117,14 @@ pub(super) unsafe fn write_exact(stream: &ComPtr, bytes: &[u8]) -> Result<(), HR
         return Err(STG_E_WRITEFAULT);
     }
     Ok(())
+}
+
+pub(super) unsafe fn read_exact(stream: &ComPtr, bytes: &mut [u8]) -> Result<(), HRESULT> {
+    read_stream_exact(stream.as_ptr(), bytes)
+}
+
+pub(super) unsafe fn write_exact(stream: &ComPtr, bytes: &[u8]) -> Result<(), HRESULT> {
+    write_stream_exact(stream.as_ptr(), bytes)
 }
 
 pub(super) unsafe fn create_ole_stream(storage: *mut c_void, flags: u32) -> Result<(), HRESULT> {
@@ -111,8 +136,8 @@ pub(super) unsafe fn create_ole_stream(storage: *mut c_void, flags: u32) -> Resu
     write_exact(&stream, &header)
 }
 
-unsafe fn set_convert(storage: *mut c_void, convert: bool) -> Result<(), HRESULT> {
-    let bit = if convert { OLE_CONVERT } else { 0 };
+unsafe fn set_ole_bit(storage: *mut c_void, mask: u32, enabled: bool) -> Result<(), HRESULT> {
+    let bit = if enabled { mask } else { 0 };
     let stream = match storage_stream(storage, OLE, STGM_READWRITE, false) {
         Ok(stream) => stream,
         Err(STG_E_FILENOTFOUND) => return create_ole_stream(storage, bit),
@@ -121,7 +146,7 @@ unsafe fn set_convert(storage: *mut c_void, convert: bool) -> Result<(), HRESULT
     let mut header = [0u8; 8];
     read_exact(&stream, &mut header)?;
     let flags = u32::from_le_bytes(header[4..].try_into().unwrap());
-    if flags & OLE_CONVERT == bit {
+    if flags & mask == bit {
         return Ok(());
     }
     // Preserve all other flags and any serialized moniker or extension data.
@@ -130,11 +155,151 @@ unsafe fn set_convert(storage: *mut c_void, convert: bool) -> Result<(), HRESULT
     if hr < 0 {
         return Err(hr);
     }
-    write_exact(&stream, &((flags & !OLE_CONVERT) | bit).to_le_bytes())
+    write_exact(&stream, &((flags & !mask) | bit).to_le_bytes())
 }
 
 pub unsafe extern "win64" fn SetConvertStg(storage: *mut c_void, convert: BOOL) -> HRESULT {
-    set_convert(storage, convert != 0).map_or_else(|hr| hr, |()| S_OK)
+    set_ole_bit(storage, OLE_CONVERT, convert != 0).map_or_else(|hr| hr, |()| S_OK)
+}
+
+// MS-OLEDS 2.3.3 OleStream OBJFLAGS_DOCUMENT (0x00000008).
+pub unsafe extern "win64" fn SetDocumentBitStg(storage: *mut c_void, document: BOOL) -> HRESULT {
+    set_ole_bit(storage, OLE_DOCUMENT, document != 0).map_or_else(|hr| hr, |()| S_OK)
+}
+
+pub unsafe extern "win64" fn GetDocumentBitStg(storage: *mut c_void) -> HRESULT {
+    let stream = match storage_stream(storage, OLE, 0, false) {
+        Ok(stream) => stream,
+        Err(STG_E_FILENOTFOUND) => return S_FALSE,
+        Err(hr) => return hr,
+    };
+    let mut header = [0u8; 8];
+    if let Err(hr) = read_exact(&stream, &mut header) {
+        return hr;
+    }
+    let flags = u32::from_le_bytes(header[4..].try_into().unwrap());
+    if flags & OLE_DOCUMENT != 0 { S_OK } else { S_FALSE }
+}
+
+unsafe fn read_wide_z(ptr: *const u16) -> Result<Vec<u16>, HRESULT> {
+    if ptr.is_null() {
+        return Err(STG_E_INVALIDNAME);
+    }
+    let mut out = Vec::new();
+    for i in 0..=DEFAULT_MAX_STR_LEN {
+        let addr = (ptr as usize).checked_add(i * 2).ok_or(E_POINTER)?;
+        if inaccessible(addr, 2, false).is_some() {
+            return Err(E_POINTER);
+        }
+        let ch = (addr as *const u16).read_unaligned();
+        out.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+        out.push(ch);
+        if ch == 0 {
+            return Ok(out);
+        }
+    }
+    Err(E_INVALIDARG)
+}
+
+pub unsafe extern "win64" fn OpenOrCreateStream(
+    storage: *mut c_void,
+    name: *const u16,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() || inaccessible(out as usize, size_of::<*mut c_void>(), true).is_some() {
+        return E_POINTER;
+    }
+    out.write_unaligned(null_mut());
+    if storage.is_null() {
+        return E_INVALIDARG;
+    }
+    let wide = match read_wide_z(name) {
+        Ok(wide) if wide.len() > 1 => wide,
+        Ok(_) => return STG_E_INVALIDNAME,
+        Err(hr) => return hr,
+    };
+    let stream = match storage_stream_wide(storage, &wide, STGM_READWRITE, false) {
+        Ok(stream) => stream,
+        Err(STG_E_FILENOTFOUND) => {
+            match storage_stream_wide(storage, &wide, STGM_READWRITE | STGM_CREATE, true) {
+                Ok(stream) => stream,
+                Err(hr) => return hr,
+            }
+        }
+        Err(hr) => return hr,
+    };
+    out.write_unaligned(stream.into_raw());
+    S_OK
+}
+
+// OLE2 length-prefixed UTF-16LE stream string helpers: 4-byte byte count
+// including NUL (0 for a null string) followed by UTF-16LE units.
+pub unsafe extern "win64" fn WriteStringStream(
+    stream: *mut c_void,
+    text: *const u16,
+) -> HRESULT {
+    if stream.is_null() {
+        return E_INVALIDARG;
+    }
+    if text.is_null() {
+        return write_stream_exact(stream, &0u32.to_le_bytes()).map_or_else(|hr| hr, |()| S_OK);
+    }
+    let wide = match read_wide_z(text) {
+        Ok(wide) => wide,
+        Err(hr) => return hr,
+    };
+    let byte_len = match u32::try_from(wide.len() * 2) {
+        Ok(n) => n,
+        Err(_) => return E_OUTOFMEMORY,
+    };
+    let mut payload = Vec::new();
+    if payload.try_reserve_exact(4 + byte_len as usize).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    payload.extend_from_slice(&byte_len.to_le_bytes());
+    for unit in wide {
+        payload.extend_from_slice(&unit.to_le_bytes());
+    }
+    write_stream_exact(stream, &payload).map_or_else(|hr| hr, |()| S_OK)
+}
+
+pub unsafe extern "win64" fn ReadStringStream(
+    stream: *mut c_void,
+    out: *mut *mut u16,
+) -> HRESULT {
+    if out.is_null() || inaccessible(out as usize, size_of::<*mut u16>(), true).is_some() {
+        return E_POINTER;
+    }
+    out.write_unaligned(null_mut());
+    if stream.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut len_bytes = [0u8; 4];
+    if let Err(hr) = read_stream_exact(stream, &mut len_bytes) {
+        return hr;
+    }
+    let byte_len = u32::from_le_bytes(len_bytes) as usize;
+    if byte_len == 0 {
+        return S_OK;
+    }
+    if byte_len < 2 || byte_len & 1 != 0 || byte_len > (DEFAULT_MAX_STR_LEN + 1) * 2 {
+        return STG_E_INVALIDHEADER;
+    }
+    let raw = CoTaskMemAlloc(byte_len).cast::<u8>();
+    if raw.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    let buf = std::slice::from_raw_parts_mut(raw, byte_len);
+    if let Err(hr) = read_stream_exact(stream, buf) {
+        CoTaskMemFree(raw.cast());
+        return hr;
+    }
+    if buf[byte_len - 2] != 0 || buf[byte_len - 1] != 0 {
+        CoTaskMemFree(raw.cast());
+        return STG_E_INVALIDHEADER;
+    }
+    out.write_unaligned(raw.cast());
+    S_OK
 }
 
 // MS-OLEDS 2.3.8. Preserve the classic ANSI prefix for older applications.
@@ -1389,6 +1554,53 @@ pub(super) mod tests {
                 [Init(stg.as_usize(), class), Run]
             );
             assert_eq!(com_call_release(out.read_unaligned()), 1);
+        }
+    }
+
+    #[test]
+    fn document_bit_open_or_create_and_string_stream_roundtrip() {
+        unsafe {
+            let (_backing, stg) = storage();
+            assert_eq!(GetDocumentBitStg(null_mut()), E_INVALIDARG);
+            assert_eq!(GetDocumentBitStg(stg.as_ptr()), S_FALSE);
+            assert_eq!(SetConvertStg(stg.as_ptr(), TRUE), S_OK);
+            assert_eq!(GetDocumentBitStg(stg.as_ptr()), S_FALSE);
+            assert_eq!(SetDocumentBitStg(stg.as_ptr(), TRUE), S_OK);
+            assert_eq!(GetDocumentBitStg(stg.as_ptr()), S_OK);
+            assert_eq!(coml2::GetConvertStg(stg.as_ptr()), S_OK);
+            assert_eq!(SetDocumentBitStg(stg.as_ptr(), FALSE), S_OK);
+            assert_eq!(GetDocumentBitStg(stg.as_ptr()), S_FALSE);
+            assert_eq!(coml2::GetConvertStg(stg.as_ptr()), S_OK);
+
+            let mut raw_stm = [0x55u8; 10];
+            let out_stm = raw_stm.as_mut_ptr().add(1).cast::<*mut c_void>();
+            let name = crate::strings::to_wide_z("Strings");
+            assert_eq!(OpenOrCreateStream(null_mut(), name.as_ptr(), out_stm), E_INVALIDARG);
+            assert_eq!(OpenOrCreateStream(stg.as_ptr(), std::ptr::null(), out_stm), STG_E_INVALIDNAME);
+            assert_eq!(OpenOrCreateStream(stg.as_ptr(), name.as_ptr(), null_mut()), E_POINTER);
+            assert_eq!(OpenOrCreateStream(stg.as_ptr(), name.as_ptr(), out_stm), S_OK);
+            let stm1 = ComPtr::from_raw(out_stm.read_unaligned()).unwrap();
+            let text = crate::strings::to_wide_z("Hello OLE");
+            assert_eq!(WriteStringStream(stm1.as_ptr(), text.as_ptr()), S_OK);
+            assert_eq!(WriteStringStream(stm1.as_ptr(), std::ptr::null()), S_OK);
+            drop(stm1);
+
+            // Re-opening existing stream preserves written string payloads.
+            assert_eq!(OpenOrCreateStream(stg.as_ptr(), name.as_ptr(), out_stm), S_OK);
+            let stm2 = ComPtr::from_raw(out_stm.read_unaligned()).unwrap();
+            let mut raw_str = [0xa5u8; 10];
+            let out_str = raw_str.as_mut_ptr().add(1).cast::<*mut u16>();
+            assert_eq!(ReadStringStream(stm2.as_ptr(), out_str), S_OK);
+            let ptr = out_str.read_unaligned();
+            assert!(!ptr.is_null());
+            let read_back = read_wide_z(ptr).unwrap();
+            assert_eq!(read_back, text);
+            CoTaskMemFree(ptr.cast());
+            assert_eq!(ReadStringStream(stm2.as_ptr(), out_str), S_OK);
+            assert!(out_str.read_unaligned().is_null());
+            assert_eq!(ReadStringStream(stm2.as_ptr(), out_str), STG_E_READFAULT);
+            assert_eq!((raw_stm[0], raw_stm[9]), (0x55, 0x55));
+            assert_eq!((raw_str[0], raw_str[9]), (0xa5, 0xa5));
         }
     }
 }

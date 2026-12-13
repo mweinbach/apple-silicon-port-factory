@@ -65,7 +65,13 @@ pub use desktop::{
     DeregisterShellHookWindow, GetProgmanWindow, GetShellWindow, GetTaskmanWindow, PaintDesktop,
     RegisterShellHookWindow, SetProgmanWindow, SetShellWindow, SetShellWindowEx, SetTaskmanWindow,
 };
-pub(super) use desktop::{last_active_popup, notify_shell_activation, remember_active_popup};
+pub(super) use desktop::{
+    last_active_popup, notify_shell_activation, remember_active_popup,
+};
+pub(crate) use desktop::{
+    ghost_window_from_hung, hung_window_from_ghost, register_ghost_window,
+    set_child_window_no_activate,
+};
 
 mod drawing;
 // @exports IsWindowRedirectedForPrint LockWindowUpdate PrintWindow
@@ -74,6 +80,9 @@ pub(super) use drawing::{default_nc_paint, default_print, paint_minimized};
 
 mod hit;
 pub(super) use hit::default_hit_test;
+pub(crate) use hit::{
+    logical_to_physical_dpi_point_for_window, physical_to_logical_dpi_point_for_window,
+};
 // @exports ChildWindowFromPoint ChildWindowFromPointEx RealChildWindowFromPoint WindowFromPhysicalPoint
 // @exports LogicalToPhysicalPointForPerMonitorDPI PhysicalToLogicalPointForPerMonitorDPI
 pub use hit::{
@@ -214,7 +223,7 @@ pub struct WinData {
     hidden_by_owner: bool,
     shell_announced: bool,
     shell_flashing: bool,
-    flash_serial: u64,
+    pub(crate) flash_serial: u64,
     pressed_caption: usize,
     gesture: Option<nonclient::Gesture>,
     // A snapped window keeps its target through minimize and maximize.
@@ -250,6 +259,20 @@ pub struct WinData {
     pub(crate) touchpad_capable: bool,
     /// Only the already foreground-eligible owning process is supported.
     pub(crate) foreground_self: bool,
+    /// Ordinal #2005 (`SetChildWindowNoActivate`): suppress mouse activation.
+    pub(crate) child_no_activate: bool,
+    /// Per-window non-client DPI scaling state (`EnableNonClientDpiScaling` / `#2703`).
+    pub(crate) nc_dpi_scaling: bool,
+    /// Ordinal #2709/#2710 (`EnableWindowGDIScaledDpiMessage`) opt-in flag.
+    pub(crate) gdi_scaled_dpi_message: bool,
+    /// Ordinal #2656 (`EnableMouseInPointerForWindow`) per-window mouse-in-pointer flag.
+    pub(crate) mouse_in_pointer: bool,
+    /// Inherited `HMONITOR` override set by `NtUserInheritWindowMonitor`, cleared on move or reset.
+    pub(crate) inherited_monitor: Option<usize>,
+    /// Suppresses `WM_DISPLAYCHANGE` delivery (`NtUserSuppressWindowDisplayChange`).
+    pub(crate) suppress_display_change: bool,
+    /// Per-window application IME compatibility level (`NtUserGetAppImeLevel` / `NtUserSetAppImeLevel`).
+    pub(crate) app_ime_level: u32,
 }
 
 pub struct Window {
@@ -311,6 +334,26 @@ pub fn get(hwnd: usize) -> Option<Arc<Window>> {
 
 pub fn exists(hwnd: usize) -> bool {
     table().read().unwrap().map.contains_key(&hwnd)
+}
+
+pub(super) fn is_child_no_activate(mut hwnd: usize) -> bool {
+    for _ in 0..64 {
+        let Some(w) = get(hwnd) else {
+            return false;
+        };
+        let d = w.data();
+        if d.style & ws::CHILD == 0 {
+            return false;
+        }
+        if d.child_no_activate {
+            return true;
+        }
+        if d.parent == 0 || d.parent == hwnd {
+            return false;
+        }
+        hwnd = d.parent;
+    }
+    false
 }
 
 pub(super) fn caption_button_pressed(hwnd: usize, index: usize) -> bool {
@@ -699,7 +742,9 @@ unsafe fn handle_native_event(hwnd: usize, ev: NativeEvent) {
             let initial_suggested = window_from_client_for_scale(&client, style, exstyle, s);
             let mut suggested = initial_suggested;
             let wp = ((new_dpi & 0xFFFF) | ((new_dpi & 0xFFFF) << 16)) as WPARAM;
-            dpi_changes::notify(&w, wp, &mut suggested);
+            if !dpi_changes::notify(&w, wp, &mut suggested) {
+                return;
+            }
             if !exists(hwnd) {
                 return;
             }
@@ -720,7 +765,9 @@ unsafe fn handle_native_event(hwnd: usize, ev: NativeEvent) {
             }
         }
         NativeEvent::DisplayChanged { bpp, width, height } => {
-            send_message(hwnd, wm::DISPLAYCHANGE, bpp as WPARAM, make_long(width, height));
+            if !w.data().suppress_display_change {
+                send_message(hwnd, wm::DISPLAYCHANGE, bpp as WPARAM, make_long(width, height));
+            }
         }
         NativeEvent::CloseRequested => {
             send_message(hwnd, wm::SYSCOMMAND, super::defproc::SC_CLOSE, 0);
@@ -974,12 +1021,13 @@ pub unsafe fn create_window(mut a: CreateArgs) -> usize {
     let (x, y, w, h) = (rect.left, rect.top, rect.width(), rect.height());
     let client = client_from_window(&rect, style, exstyle);
     let topmost = exstyle & ws::EX_TOPMOST != 0;
+    let dpi_context = super::misc::thread_dpi_context();
     let win = Arc::new(Window {
         hwnd,
         tid,
         print_depth: AtomicUsize::new(0),
         outer_dc: AtomicUsize::new(0),
-        dpi_context: super::misc::thread_dpi_context(),
+        dpi_context,
         dpi_hosting: super::misc::thread_dpi_hosting(),
         class: cls.clone(),
         d: Mutex::new(WinData {
@@ -1029,6 +1077,13 @@ pub unsafe fn create_window(mut a: CreateArgs) -> usize {
             builtin_class: None,
             touchpad_capable: false,
             foreground_self: false,
+            child_no_activate: false,
+            nc_dpi_scaling: (dpi_context & 0x7fff_ffff) == 0x22 && (style & ws::CHILD == 0),
+            gdi_scaled_dpi_message: false,
+            mouse_in_pointer: false,
+            inherited_monitor: None,
+            suppress_display_change: false,
+            app_ime_level: 0,
         }),
     });
     {
@@ -1683,6 +1738,9 @@ unsafe fn set_window_pos_core(
         if !d.minimized && !d.maximized && d.arranged != Some(new_rect) {
             d.arranged = None;
         }
+        if new_rect.left != old_rect.left || new_rect.top != old_rect.top {
+            d.inherited_monitor = None;
+        }
         d.rect = new_rect;
         d.client = new_client;
         d.style_dirty = false;
@@ -1767,14 +1825,37 @@ pub fn broadcast_display_change(bpp: u32, width: i32, height: i32) {
     let lp = make_long(width, height);
     for hwnd in top_level_windows() {
         let Some(w) = get(hwnd) else { continue };
+        if w.data().suppress_display_change {
+            continue;
+        }
         if cur_tid != 0 && w.tid == cur_tid {
             send_message(hwnd, wm::DISPLAYCHANGE, bpp as WPARAM, lp);
         } else if let Some(q) = message::queue_of(w.tid) {
             q.call(move || {
-                send_message(hwnd, wm::DISPLAYCHANGE, bpp as WPARAM, lp);
+                if get(hwnd).is_some_and(|w| !w.data().suppress_display_change) {
+                    send_message(hwnd, wm::DISPLAYCHANGE, bpp as WPARAM, lp);
+                }
             });
         }
     }
+}
+
+pub(crate) unsafe fn suppress_display_change(hwnd: HWND, suppress: i32) -> BOOL {
+    let Some(w) = get(hwnd as usize) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    w.data().suppress_display_change = suppress != 0;
+    TRUE
+}
+
+pub(crate) unsafe fn is_display_change_suppressed(hwnd: HWND) -> BOOL {
+    let Some(w) = get(hwnd as usize) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    let suppressed = w.data().suppress_display_change;
+    suppressed as BOOL
 }
 
 /// Apply a DXGI fullscreen or fullscreen-`ResizeTarget` geometry transition to `hwnd`:
@@ -1797,6 +1878,9 @@ pub unsafe fn apply_dxgi_geometry(
         let mut d = w.data();
         let old = (d.rect, d.client);
         d.arranged = None;
+        if new_rect.left != old.0.left || new_rect.top != old.0.top {
+            d.inherited_monitor = None;
+        }
         d.rect = new_rect;
         d.client = new_client;
         old
@@ -1811,7 +1895,9 @@ pub unsafe fn apply_dxgi_geometry(
     }
     let deliver = move || {
         if let Some((bpp, dw, dh)) = display_change {
-            send_message(hwnd, wm::DISPLAYCHANGE, bpp as WPARAM, make_long(dw, dh));
+            if get(hwnd).is_some_and(|w| !w.data().suppress_display_change) {
+                send_message(hwnd, wm::DISPLAYCHANGE, bpp as WPARAM, make_long(dw, dh));
+            }
         }
         let mut wp = WINDOWPOS {
             hwnd,
@@ -3595,12 +3681,13 @@ pub(crate) fn create_virtual_dialog_hwnd(
     let hwnd = NEXT_HWND.fetch_add(4, Ordering::Relaxed);
     let style = ws::POPUP | ws::CAPTION;
     let rect = RECT::new(0, 0, 320, 160);
+    let dpi_context = super::misc::thread_dpi_context();
     let win = Arc::new(Window {
         hwnd,
         tid,
         print_depth: AtomicUsize::new(0),
         outer_dc: AtomicUsize::new(0),
-        dpi_context: super::misc::thread_dpi_context(),
+        dpi_context,
         dpi_hosting: super::misc::thread_dpi_hosting(),
         class: cls,
         d: Mutex::new(WinData {
@@ -3650,6 +3737,13 @@ pub(crate) fn create_virtual_dialog_hwnd(
             builtin_class: None,
             touchpad_capable: false,
             foreground_self: false,
+            child_no_activate: false,
+            nc_dpi_scaling: (dpi_context & 0x7fff_ffff) == 0x22,
+            gdi_scaled_dpi_message: false,
+            mouse_in_pointer: false,
+            inherited_monitor: None,
+            suppress_display_change: false,
+            app_ime_level: 0,
         }),
     });
     table().write().unwrap().map.insert(hwnd, win);

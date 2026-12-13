@@ -116,10 +116,23 @@ int main(void) {
     DWORD other = GET_POINTERID_WPARAM(msg.wParam);
     CHECK(other != id && pGetPointerInfo(other, pointers));
     CHECK(pointers[0].pointerId == other && pointers[0].ptPixelLocation.x == 80);
+    HMODULE nt = LoadLibraryW(L"win32u.dll");
+    CHECK(nt && is_port_builtin(nt));
+    BOOL (WINAPI *discard)(UINT32) = (void *)GetProcAddress(nt, "NtUserDiscardPointerFrameMessages");
+    CHECK(discard);
+    t[0].pointerInfo.pointerFlags = t[1].pointerInfo.pointerFlags =
+        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+    CHECK(pInjectTouchInput(2, t));
+    POP(WM_POINTERUPDATE);
+    CHECK(!discard(0xffffffffu) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pPeekMessageW(&msg, h, WM_POINTERUPDATE, WM_POINTERUPDATE, PM_NOREMOVE));
     t[0].pointerInfo.pointerFlags = t[1].pointerInfo.pointerFlags = POINTER_FLAG_UP;
     CHECK(pInjectTouchInput(2, t));
+    CHECK(discard(id) && discard(id));
+    CHECK(!pPeekMessageW(&msg, h, WM_POINTERUPDATE, WM_POINTERUPDATE, PM_REMOVE));
     POP(WM_POINTERUP);
     POP(WM_POINTERUP);
+    CHECK(FreeLibrary(nt));
 
     CHECK(pRegisterTouchWindow(h, TWF_FINETOUCH));
     ULONG flags = 0;

@@ -36,6 +36,9 @@ struct Groups {
     owner: BTreeMap<u32, u32>,
     state: BTreeMap<u32, State>,
     links: BTreeMap<(u32, u32), u32>,
+    // Threads marked TIF_DONTATTACHQUEUE via NtUserRegisterSystemThread or
+    // NtUserSetThreadQueueMergeSetting cannot attach input queues.
+    no_merge: BTreeSet<u32>,
 }
 
 impl Groups {
@@ -51,6 +54,9 @@ impl Groups {
     fn change(&mut self, from: u32, to: u32, attach: bool) -> Result<(), u32> {
         let pair = (from.min(to), from.max(to));
         if attach {
+            if self.no_merge.contains(&from) || self.no_merge.contains(&to) {
+                return Err(err::ERROR_ACCESS_DENIED);
+            }
             let references = self.links.entry(pair).or_default();
             *references = references
                 .checked_add(1)
@@ -120,6 +126,7 @@ impl Groups {
     }
 
     fn retire(&mut self, tid: u32) {
+        self.no_merge.remove(&tid);
         if let Some(root) = self.owner.remove(&tid) {
             let before = self.links.len();
             self.links.retain(|&(a, b), _| a != tid && b != tid);
@@ -259,6 +266,32 @@ pub(super) fn injection_blocked() -> bool {
     owner != 0 && owner != crate::teb::current_tid()
 }
 
+pub(crate) fn set_thread_queue_merge(tid: u32, disable: bool) {
+    let mut g = groups();
+    if disable {
+        g.no_merge.insert(tid);
+    } else {
+        g.no_merge.remove(&tid);
+    }
+}
+
+pub(crate) fn register_system_thread_no_merge(tid: u32) {
+    groups().no_merge.insert(tid);
+}
+
+// user32.spec #2528, NtUserThreadMessageQueueAttached.
+// Reports whether `tid` (or the calling thread when 0) currently shares
+// input state with another thread via AttachThreadInput.
+pub unsafe extern "win64" fn IsThreadMessageQueueAttached(tid: u32) -> BOOL {
+    let target = if tid == 0 {
+        crate::teb::thread_id()
+    } else {
+        tid
+    };
+    let g = groups();
+    g.links.keys().any(|&(a, b)| a == target || b == target) as BOOL
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,12 +353,18 @@ mod tests {
             assert_eq!(AttachThreadInput(caller, u32::MAX, TRUE), FALSE);
             assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
             assert_eq!(AttachThreadInput(caller, other, TRUE), TRUE);
+            assert_eq!(IsThreadMessageQueueAttached(0), TRUE);
+            assert_eq!(IsThreadMessageQueueAttached(caller), TRUE);
+            assert_eq!(IsThreadMessageQueueAttached(other), TRUE);
+            assert_eq!(IsThreadMessageQueueAttached(u32::MAX), FALSE);
             let mut state = [0u8; 256];
             state[0xa2] = 0x81;
             assert_eq!(SetKeyboardState(state.as_ptr()), TRUE);
             go.send(()).unwrap();
             assert_eq!(rx.recv().unwrap(), 0x8001);
             assert_eq!(AttachThreadInput(other, caller, FALSE), TRUE);
+            assert_eq!(IsThreadMessageQueueAttached(0), FALSE);
+            assert_eq!(IsThreadMessageQueueAttached(other), FALSE);
             assert_eq!(GetKeyState(0xa2), 0);
             assert_eq!(SetKeyboardState(state.as_ptr()), TRUE);
             go.send(()).unwrap();
@@ -334,6 +373,41 @@ mod tests {
             assert_eq!(AttachThreadInput(caller, other, FALSE), FALSE);
             state[0xa2] = 0;
             assert_eq!(SetKeyboardState(state.as_ptr()), TRUE);
+        }
+    }
+
+    #[test]
+    fn queue_merge_prohibition_blocks_attach_until_reenabled() {
+        let _guard = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let caller = message::current_queue().tid;
+            let (tx, rx) = mpsc::channel();
+            let (stop, stopped) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                tx.send(message::current_queue().tid).unwrap();
+                stopped.recv().unwrap();
+            });
+            let other = rx.recv().unwrap();
+
+            register_system_thread_no_merge(caller);
+            assert_eq!(AttachThreadInput(caller, other, TRUE), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_ACCESS_DENIED);
+            assert_eq!(AttachThreadInput(other, caller, TRUE), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_ACCESS_DENIED);
+
+            set_thread_queue_merge(caller, false);
+            assert_eq!(AttachThreadInput(caller, other, TRUE), TRUE);
+            assert_eq!(AttachThreadInput(caller, other, FALSE), TRUE);
+
+            set_thread_queue_merge(other, true);
+            assert_eq!(AttachThreadInput(caller, other, TRUE), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_ACCESS_DENIED);
+            set_thread_queue_merge(other, false);
+
+            stop.send(()).unwrap();
+            worker.join().unwrap();
         }
     }
 

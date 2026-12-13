@@ -7,7 +7,7 @@
 use super::{
     host_computer_name, make_user_sid, wstr_bytes, NetBufPacker, UserInfo0, UserInfo1, UserInfo10,
     UserInfo11, UserInfo2, UserInfo20, UserInfo23, UserInfo24, UserInfo3, UserInfo4, UserRecord,
-    DOMAIN_GROUP_RID_USERS, ERROR_INVALID_LEVEL,
+    ERROR_INVALID_LEVEL,
 };
 use crate::types::DWORD;
 use std::mem::size_of;
@@ -39,12 +39,13 @@ impl From<&UserRecord> for User {
             usr_comment: record.usr_comment.clone(),
             home_dir: record.home_dir.clone(),
             script_path: record.script_path.clone(),
+            profile: record.profile.clone(),
+            home_drive: record.home_drive.clone(),
             priv_level: record.priv_level,
             flags: record.flags,
             password_age: record.password_age,
             rid: record.rid,
-            primary_group: DOMAIN_GROUP_RID_USERS,
-            ..Self::default()
+            primary_group: record.primary_group,
         }
     }
 }

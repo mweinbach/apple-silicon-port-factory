@@ -60,6 +60,26 @@ impl Space {
         self.max = max;
         Ok(())
     }
+    pub(super) fn from_saved(page_size: u32, max: u32, reserved: u32) -> Result<Self, i32> {
+        if !matches!(page_size, 2048 | 4096 | 8192 | 16384 | 32768) {
+            return Err(JET_errInvalidParameter);
+        }
+        let mut space = Self::new(page_size, max)?;
+        if reserved > MIN_PAGES {
+            space.grow(reserved)?;
+        }
+        Ok(space)
+    }
+
+    pub(super) fn compact(&mut self, payload_bytes: u64) {
+        let needed = (payload_bytes.div_ceil(self.page_size as u64) as u32).max(MIN_PAGES);
+        let pages = Arc::make_mut(&mut self.ends);
+        pages.clear();
+        for n in 1..=needed as usize {
+            pages.push(n as u64 * self.page_size as u64);
+        }
+    }
+
     pub(super) fn reserved(&self) -> u32 {
         self.ends.len() as u32
     }
@@ -77,7 +97,7 @@ fn bytes(row: &JetRow) -> u64 {
 }
 
 impl JetDatabase {
-    fn payload_size(&self) -> u64 {
+    pub(super) fn payload_size(&self) -> u64 {
         self.tables
             .values()
             .flat_map(|table| table.records.values())
@@ -127,7 +147,7 @@ impl EsentState {
         self.reserve_payload(sid, tid, bytes(next).saturating_sub(old))
     }
 
-    fn in_use(&self, instance: usize, key: &str) -> bool {
+    pub(super) fn in_use(&self, instance: usize, key: &str) -> bool {
         self.sessions
             .values()
             .any(|s| s.instance_id == instance && s.open_dbs.values().any(|k| k == key))
@@ -143,7 +163,7 @@ impl EsentState {
     }
 }
 
-fn filename(ptr: *const u8, wide: bool) -> Result<String, i32> {
+pub(super) fn filename(ptr: *const u8, wide: bool) -> Result<String, i32> {
     crate::kernel32::memory::read_terminated_text(ptr as usize, wide, 4096)
         .ok()
         .filter(|p| !p.is_empty())
@@ -246,10 +266,20 @@ pub(super) fn attach(sid: usize, name: *const u8, max: u32, flags: u32, wide: bo
     if flags & !1 != 0 {
         return JET_errInvalidGrbit;
     }
-    let key = jet_try!(filename(name, wide)).to_ascii_uppercase();
+    let path = jet_try!(filename(name, wide));
+    let key = path.to_ascii_uppercase();
     let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
     if jet_try!(st.session(sid)).depth() > 0 {
         return JET_errInTransaction;
+    }
+    if !jet_try!(st.catalog(sid)).contains_key(&key) {
+        let mut next_id = st.next_tableid;
+        let Some(loaded) = storage::try_load_from_vfs(&path, &mut next_id) else {
+            return JET_errFileNotFound;
+        };
+        let db = jet_try!(loaded);
+        st.next_tableid = next_id;
+        jet_try!(st.catalog_mut(sid)).insert(key.clone(), db);
     }
     let db = jet_try!(jet_try!(st.catalog(sid))
         .get(&key)

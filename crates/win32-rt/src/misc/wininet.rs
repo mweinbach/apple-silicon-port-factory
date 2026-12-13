@@ -35,6 +35,26 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         ptr: crate::Ptr(super::winhttp::check_dav_w as *const ()),
     },
     crate::Export {
+        name: "#108",
+        ptr: crate::Ptr(cookies::import_cookie_file_a as *const ()),
+    },
+    crate::Export {
+        name: "#109",
+        ptr: crate::Ptr(cookies::export_cookie_file_a as *const ()),
+    },
+    crate::Export {
+        name: "#110",
+        ptr: crate::Ptr(cookies::import_cookie_file_w as *const ()),
+    },
+    crate::Export {
+        name: "#111",
+        ptr: crate::Ptr(cookies::export_cookie_file_w as *const ()),
+    },
+    crate::Export {
+        name: "HttpCheckDavCompliance",
+        ptr: crate::Ptr(super::winhttp::check_dav_a as *const ()),
+    },
+    crate::Export {
         name: "#112",
         ptr: crate::Ptr(connect::profiles_enabled as *const ()),
     },
@@ -49,7 +69,8 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
 ];
 pub static ORDINALS: &[(u16, &str)] = &[
     (101, "#101"), (102, "#102"), (103, "#103"), (104, "#104"),
-    (105, "#105"), (112, "#112"), (116, "#116"), (117, "#117"),
+    (105, "#105"), (108, "#108"), (109, "#109"), (110, "#110"),
+    (111, "#111"), (112, "#112"), (116, "#116"), (117, "#117"),
 ];
 
 mod cache;
@@ -1039,12 +1060,22 @@ mod tests {
             cookies::is_domain_legal_cookie_domain_w;
         let ansi_domain: unsafe extern "win64" fn(LPCSTR, LPCSTR) -> BOOL =
             cookies::is_domain_legal_cookie_domain_a;
+        let import_a: unsafe extern "win64" fn(LPCSTR) -> BOOL = cookies::import_cookie_file_a;
+        let export_a: unsafe extern "win64" fn(LPCSTR, BOOL) -> BOOL =
+            cookies::export_cookie_file_a;
+        let import_w: unsafe extern "win64" fn(LPCWSTR) -> BOOL = cookies::import_cookie_file_w;
+        let export_w: unsafe extern "win64" fn(LPCWSTR, BOOL) -> BOOL =
+            cookies::export_cookie_file_w;
         for (slot, key, name, target) in [
             (101, "#101", "DoConnectoidsExist", ras as *const ()),
             (102, "#102", "GetDiskInfoA", disk as *const ()),
             (103, "#103", "PerformOperationOverUrlCacheA", visit as *const ()),
             (104, "#104", "HttpCheckDavComplianceA", dav_a as *const ()),
             (105, "#105", "HttpCheckDavComplianceW", dav_w as *const ()),
+            (108, "#108", "ImportCookieFileA", import_a as *const ()),
+            (109, "#109", "ExportCookieFileA", export_a as *const ()),
+            (110, "#110", "ImportCookieFileW", import_w as *const ()),
+            (111, "#111", "ExportCookieFileW", export_w as *const ()),
             (112, "#112", "IsProfilesEnabled", profiles as *const ()),
             (116, "#116", "IsDomainLegalCookieDomainA", ansi_domain as *const ()),
             (117, "#117", "IsDomainLegalCookieDomainW", domain as *const ()),
@@ -1054,6 +1085,10 @@ mod tests {
             assert_eq!(crate::lookup("wininet.dll", key), None);
             assert_ne!(crate::lookup_ordinal("winhttp.dll", slot), Some(target));
         }
+        assert_eq!(
+            crate::lookup("wininet.dll", "HttpCheckDavCompliance"),
+            Some(dav_a as *const ())
+        );
         assert_eq!(crate::lookup("wininet.dll", "IsDomainlegalCookieDomainA"), None);
         unsafe {
             let profiles: unsafe extern "win64" fn() -> BOOL =

@@ -835,6 +835,10 @@ pub(crate) fn composition_clock() -> Option<(u64, u64)> {
     })
 }
 
+pub(crate) fn enter_mmcss_override() -> Option<presentation::Override> {
+    presentation::Override::enter()
+}
+
 fn ticks_until_vblank(now: u64, period: u64) -> u64 {
     (period - now % period) % period
 }
@@ -927,6 +931,10 @@ pub unsafe extern "win64" fn DwmGetCompositionTimingInfo(
     };
     timing_info.cast::<DWM_TIMING_INFO>().write_unaligned(info);
     S_OK
+}
+
+pub(crate) fn mmcss_enabled() -> bool {
+    presentation::SCHEDULE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[cfg(test)]

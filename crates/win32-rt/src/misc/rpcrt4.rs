@@ -61,6 +61,10 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "SimpleTypeBufferSize", ptr: crate::Ptr(ndr::tables::WIRE_BYTES.as_ptr().cast()) },
     crate::Export { name: "SimpleTypeMemorySize", ptr: crate::Ptr(ndr::tables::MEMORY_BYTES.as_ptr().cast()) },
     crate::Export { name: "I_RpcAbortAsyncCall", ptr: crate::Ptr(I_RpcAsyncAbortCall as *const ()) },
+    crate::Export { name: "I_RpcSetAsyncHandle", ptr: crate::Ptr(I_RpcAsyncSetHandle as *const ()) },
+    crate::Export { name: "I_RpcBindingInqDynamicEndPoint", ptr: crate::Ptr(I_RpcBindingInqDynamicEndPointA as *const ()) },
+    crate::Export { name: "I_RpcNsBindingSetEntryName", ptr: crate::Ptr(I_RpcNsBindingSetEntryNameA as *const ()) },
+    crate::Export { name: "RpcErrorNumberOfRecords", ptr: crate::Ptr(RpcErrorGetNumberOfRecords as *const ()) },
     crate::Export { name: "RpcAbortAsyncCall", ptr: crate::Ptr(RpcAsyncAbortCall as *const ()) },
     crate::Export { name: "RpcCancelAsyncCall", ptr: crate::Ptr(RpcAsyncCancelCall as *const ()) },
     crate::Export { name: "RpcCompleteAsyncCall", ptr: crate::Ptr(RpcAsyncCompleteCall as *const ()) },
@@ -246,6 +250,14 @@ pub unsafe extern "win64" fn I_RpcFree(block: *mut c_void) {
     crate::heap::free(block);
 }
 
+pub unsafe extern "win64" fn I_RpcBCacheAllocate(size: u32) -> *mut c_void {
+    crate::heap::alloc(size as usize, false)
+}
+
+pub unsafe extern "win64" fn I_RpcBCacheFree(block: *mut c_void) {
+    crate::heap::free(block);
+}
+
 pub unsafe extern "win64" fn NdrOleAllocate(size: usize) -> *mut c_void {
     super::ole32::CoTaskMemAlloc(size)
 }
@@ -354,6 +366,14 @@ pub unsafe extern "win64" fn I_RpcClearMutex(id: usize) {
 }
 pub unsafe extern "win64" fn I_RpcDeleteMutex(id: usize) {
     ndr_checked!(I_RpcDeleteMutex, mutex::delete(id))
+}
+
+pub unsafe extern "win64" fn GlobalMutexRequestExternal() {
+    ndr_checked!(GlobalMutexRequestExternal, mutex::request_global())
+}
+
+pub unsafe extern "win64" fn GlobalMutexClearExternal() {
+    ndr_checked!(GlobalMutexClearExternal, mutex::clear_global())
 }
 
 pub unsafe extern "win64" fn NdrMesSimpleTypeAlignSize(handle: usize) -> usize {
@@ -2462,6 +2482,163 @@ pub unsafe extern "win64" fn I_RpcServerInqAddressChangeFn() -> usize {
     server::address_change()
 }
 
+pub unsafe extern "win64" fn I_RpcServerRegisterForwardFunction(callback: usize) -> i32 {
+    server::register_forward(callback)
+}
+
+pub unsafe extern "win64" fn NDRcopy(target: *mut c_void, source: *const c_void, size: u32) {
+    ndr_checked!(NDRcopy, ndr::ndr1::copy(target as usize, source as usize, size))
+}
+
+pub unsafe extern "win64" fn MIDL_wchar_strlen(source: *const u16) -> usize {
+    ndr_checked!(MIDL_wchar_strlen, ndr::ndr1::wchar_strlen(source as usize))
+}
+
+pub unsafe extern "win64" fn MIDL_wchar_strcpy(target: *mut c_void, source: *const u16) {
+    ndr_checked!(
+        MIDL_wchar_strcpy,
+        ndr::ndr1::wchar_strcpy(target as usize, source as usize)
+    )
+}
+
+pub unsafe extern "win64" fn char_from_ndr(msg: usize, target: *mut u8) {
+    ndr_checked!(char_from_ndr, ndr::ndr1::char_from_ndr(msg, target as usize))
+}
+
+pub unsafe extern "win64" fn char_array_from_ndr(
+    msg: usize,
+    lower: u32,
+    upper: u32,
+    target: *mut u8,
+) {
+    ndr_checked!(
+        char_array_from_ndr,
+        ndr::ndr1::char_array_from_ndr(msg, lower, upper, target as usize)
+    )
+}
+
+pub unsafe extern "win64" fn short_from_ndr(msg: usize, target: *mut u16) {
+    ndr_checked!(short_from_ndr, ndr::ndr1::short_from_ndr(msg, target as usize))
+}
+
+pub unsafe extern "win64" fn short_from_ndr_temp(
+    source: *mut *mut u8,
+    target: *mut u16,
+    format: u32,
+) {
+    ndr_checked!(
+        short_from_ndr_temp,
+        ndr::ndr1::short_from_ndr_temp(source as usize, target as usize, format)
+    )
+}
+
+pub unsafe extern "win64" fn short_array_from_ndr(
+    msg: usize,
+    lower: u32,
+    upper: u32,
+    target: *mut u16,
+) {
+    ndr_checked!(
+        short_array_from_ndr,
+        ndr::ndr1::short_array_from_ndr(msg, lower, upper, target as usize)
+    )
+}
+
+pub unsafe extern "win64" fn long_from_ndr(msg: usize, target: *mut u32) {
+    ndr_checked!(long_from_ndr, ndr::ndr1::long_from_ndr(msg, target as usize))
+}
+
+pub unsafe extern "win64" fn long_from_ndr_temp(
+    source: *mut *mut u8,
+    target: *mut u32,
+    format: u32,
+) {
+    ndr_checked!(
+        long_from_ndr_temp,
+        ndr::ndr1::long_from_ndr_temp(source as usize, target as usize, format)
+    )
+}
+
+pub unsafe extern "win64" fn long_array_from_ndr(
+    msg: usize,
+    lower: u32,
+    upper: u32,
+    target: *mut u32,
+) {
+    ndr_checked!(
+        long_array_from_ndr,
+        ndr::ndr1::long_array_from_ndr(msg, lower, upper, target as usize)
+    )
+}
+
+pub unsafe extern "win64" fn enum_from_ndr(msg: usize, target: *mut u32) {
+    ndr_checked!(enum_from_ndr, ndr::ndr1::enum_from_ndr(msg, target as usize))
+}
+
+pub unsafe extern "win64" fn float_from_ndr(msg: usize, target: *mut u32) {
+    ndr_checked!(float_from_ndr, ndr::ndr1::float_from_ndr(msg, target as usize))
+}
+
+pub unsafe extern "win64" fn float_array_from_ndr(
+    msg: usize,
+    lower: u32,
+    upper: u32,
+    target: *mut u32,
+) {
+    ndr_checked!(
+        float_array_from_ndr,
+        ndr::ndr1::float_array_from_ndr(msg, lower, upper, target as usize)
+    )
+}
+
+pub unsafe extern "win64" fn double_from_ndr(msg: usize, target: *mut u64) {
+    ndr_checked!(double_from_ndr, ndr::ndr1::double_from_ndr(msg, target as usize))
+}
+
+pub unsafe extern "win64" fn double_array_from_ndr(
+    msg: usize,
+    lower: u32,
+    upper: u32,
+    target: *mut u64,
+) {
+    ndr_checked!(
+        double_array_from_ndr,
+        ndr::ndr1::double_array_from_ndr(msg, lower, upper, target as usize)
+    )
+}
+
+pub unsafe extern "win64" fn NdrPartialIgnoreClientBufferSize(stub: usize, memory: usize) {
+    ndr_checked!(
+        NdrPartialIgnoreClientBufferSize,
+        ndr::partial_ignore::client_buffer_size(stub, memory)
+    )
+}
+
+pub unsafe extern "win64" fn NdrPartialIgnoreClientMarshall(stub: usize, memory: usize) {
+    ndr_checked!(
+        NdrPartialIgnoreClientMarshall,
+        ndr::partial_ignore::client_marshall(stub, memory)
+    )
+}
+
+pub unsafe extern "win64" fn NdrPartialIgnoreServerUnmarshall(stub: usize, memory_slot: usize) {
+    ndr_checked!(
+        NdrPartialIgnoreServerUnmarshall,
+        ndr::partial_ignore::server_unmarshall(stub, memory_slot)
+    )
+}
+
+pub unsafe extern "win64" fn NdrPartialIgnoreServerInitialize(
+    stub: usize,
+    memory_slot: usize,
+    format: usize,
+) {
+    ndr_checked!(
+        NdrPartialIgnoreServerInitialize,
+        ndr::partial_ignore::server_initialize(stub, memory_slot, format)
+    )
+}
+
 pub unsafe extern "win64" fn RpcServerInqCallAttributesA(binding: usize, attrs: usize) -> i32 {
     calls::attributes(binding, attrs)
 }
@@ -3509,6 +3686,60 @@ mod window_proc_tests {
             assert_eq!(I_RpcWindowProc(0, 0x0400, 0, 0), 0);
             assert_eq!(I_RpcWindowProc(0x1234, 0x0401, 1, 2), 0);
             assert_eq!(crate::teb::last_error(), 0x2468);
+        }
+    }
+
+    #[test]
+    fn bcache_and_legacy_aliases_resolve_and_allocate() {
+        unsafe {
+            let block = I_RpcBCacheAllocate(48);
+            assert!(!block.is_null());
+            ptr::write_bytes(block.cast::<u8>(), 0x5a, 48);
+            I_RpcBCacheFree(block);
+            I_RpcBCacheFree(ptr::null_mut());
+
+            for (alias, target) in [
+                ("I_RpcSetAsyncHandle", "I_RpcAsyncSetHandle"),
+                ("I_RpcBindingInqDynamicEndPoint", "I_RpcBindingInqDynamicEndPointA"),
+                ("I_RpcNsBindingSetEntryName", "I_RpcNsBindingSetEntryNameA"),
+                ("RpcErrorNumberOfRecords", "RpcErrorGetNumberOfRecords"),
+            ] {
+                assert_eq!(
+                    crate::lookup("rpcrt4.dll", alias),
+                    crate::lookup("rpcrt4.dll", target),
+                    "{alias}"
+                );
+                assert!(crate::lookup("rpcrt4.dll", alias).is_some(), "{alias}");
+            }
+            for sym in [
+                "GlobalMutexRequestExternal",
+                "GlobalMutexClearExternal",
+                "I_RpcBCacheAllocate",
+                "I_RpcBCacheFree",
+                "I_RpcServerRegisterForwardFunction",
+                "NDRcopy",
+                "MIDL_wchar_strlen",
+                "MIDL_wchar_strcpy",
+                "char_from_ndr",
+                "char_array_from_ndr",
+                "short_from_ndr",
+                "short_from_ndr_temp",
+                "short_array_from_ndr",
+                "long_from_ndr",
+                "long_from_ndr_temp",
+                "long_array_from_ndr",
+                "enum_from_ndr",
+                "float_from_ndr",
+                "float_array_from_ndr",
+                "double_from_ndr",
+                "double_array_from_ndr",
+                "NdrPartialIgnoreClientBufferSize",
+                "NdrPartialIgnoreClientMarshall",
+                "NdrPartialIgnoreServerUnmarshall",
+                "NdrPartialIgnoreServerInitialize",
+            ] {
+                assert!(crate::lookup("rpcrt4.dll", sym).is_some(), "{sym}");
+            }
         }
     }
 }

@@ -35,6 +35,24 @@ struct Registry {
 }
 
 static MUTEXES: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
+static GLOBAL_EXTERNAL: LazyLock<Arc<MutexObj>> =
+    LazyLock::new(|| Arc::new(MutexObj::new(0, 0, None)));
+
+pub(super) fn request_global() -> Result<()> {
+    crate::thread::ensure_current_thread_object();
+    match handles::wait_for(&[GLOBAL_EXTERNAL.clone()], false, u32::MAX, false) {
+        WaitResult::Object(0) | WaitResult::Abandoned(0) => Ok(()),
+        WaitResult::Failed(e) => Err(e as i32),
+        _ => Err(INVALID_ARG),
+    }
+}
+
+pub(super) fn clear_global() -> Result<()> {
+    GLOBAL_EXTERNAL
+        .release(crate::teb::thread_id())
+        .then_some(())
+        .ok_or(NOT_OWNER)
+}
 
 unsafe fn acquire_slot(slot: *mut usize) -> Result<Arc<Entry>> {
     if !readable_slot(slot) || !writable_slot(slot) {
@@ -151,5 +169,26 @@ mod tests {
         assert_eq!(recv.recv_timeout(Duration::from_secs(2)), Ok(1));
         waiter.join().unwrap();
         delete(id).unwrap();
+    }
+
+    #[test]
+    fn global_external_mutex_is_recursive_and_blocks_other_threads() {
+        request_global().unwrap();
+        request_global().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            crate::thread::ensure_current_thread_object();
+            assert_eq!(clear_global(), Err(NOT_OWNER));
+            tx.send(0).unwrap();
+            request_global().unwrap();
+            tx.send(1).unwrap();
+            clear_global().unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(0));
+        clear_global().unwrap();
+        assert!(rx.try_recv().is_err());
+        clear_global().unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(1));
+        other.join().unwrap();
     }
 }

@@ -505,7 +505,7 @@ unsafe fn get_object(
             } else {
                 0
             },
-            pages: 0, // this store allocates no disk pages
+            pages: if level == 0 { table.stats_pages } else { 0 },
         },
     )
 }

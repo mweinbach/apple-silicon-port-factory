@@ -54,6 +54,31 @@ pub unsafe extern "win64" fn SetDisplayAutoRotationPreferences(orientation: u32)
     TRUE
 }
 
+// Microsoft Learn winuser.h GetDisplayAutoRotationPreferencesByProcessId
+// (user32.spec #2512 -noname). Supports the current guest process; cross-process
+// lookups return ERROR_ACCESS_DENIED and fRotateScreen is FALSE because no
+// auto-rotation sensor rotates the emulated display.
+pub(crate) unsafe extern "win64" fn get_display_auto_rotation_preferences_by_process_id(
+    pid: u32,
+    orientation: *mut u32,
+    rotate_screen: *mut BOOL,
+) -> BOOL {
+    if orientation.is_null() || rotate_screen.is_null() || pid == 0 {
+        return failed(err::ERROR_INVALID_PARAMETER);
+    }
+    if !guest::valid(orientation as usize, 4, true)
+        || !guest::valid(rotate_screen as usize, 4, true)
+    {
+        return failed(err::ERROR_NOACCESS);
+    }
+    if pid != crate::kernel32::process::GetCurrentProcessId() {
+        return failed(err::ERROR_ACCESS_DENIED);
+    }
+    orientation.write_unaligned(PREFERENCE.load(Ordering::Acquire));
+    rotate_screen.write_unaligned(FALSE);
+    TRUE
+}
+
 fn owner(hwnd: HWND) -> Result<usize, u32> {
     let id = hwnd as usize;
     let w = window::get(id).ok_or(e::INVALID_WINDOW_HANDLE)?;
@@ -205,6 +230,28 @@ mod tests {
             assert_eq!(SetDisplayAutoRotationPreferences(16), FALSE);
             assert_eq!(GetDisplayAutoRotationPreferences(value), TRUE);
             assert_eq!(value.read_unaligned(), 5);
+            let rot = buf.as_mut_ptr().add(5).cast::<BOOL>();
+            rot.write_unaligned(TRUE);
+            let self_pid = crate::kernel32::process::GetCurrentProcessId();
+            assert_eq!(
+                get_display_auto_rotation_preferences_by_process_id(self_pid, value, rot),
+                TRUE
+            );
+            assert_eq!((value.read_unaligned(), rot.read_unaligned()), (5, FALSE));
+            assert_eq!(
+                get_display_auto_rotation_preferences_by_process_id(0, value, rot),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                get_display_auto_rotation_preferences_by_process_id(self_pid.wrapping_add(1), value, rot),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_ACCESS_DENIED);
+            assert_eq!(
+                get_display_auto_rotation_preferences_by_process_id(self_pid, null_mut(), rot),
+                FALSE
+            );
             assert_eq!(SetDisplayAutoRotationPreferences(old), TRUE);
             assert_eq!(GetDisplayAutoRotationPreferences(null_mut()), FALSE);
 
@@ -224,7 +271,8 @@ mod tests {
             assert_eq!(wrong.join().unwrap(), (FALSE, err::ERROR_ACCESS_DENIED));
             assert_eq!(ShutdownBlockReasonQuery(h, null_mut(), value), TRUE);
             assert_eq!(value.read_unaligned(), 4);
-            let dst = buf.as_mut_ptr().add(7).cast::<u16>();
+            let mut output = [0xa5u8; 10];
+            let dst = output.as_mut_ptr().add(1).cast::<u16>();
             value.write_unaligned(3);
             assert_eq!(ShutdownBlockReasonQuery(h, dst, value), FALSE);
             assert_eq!(value.read_unaligned(), 3);

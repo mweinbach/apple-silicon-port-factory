@@ -44,6 +44,7 @@ pub(super) struct Index {
     pub(super) max: u16,
     pub(super) max_segment: u16,
     pub(super) locale: u32,
+    pub(super) stats_pages: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -412,6 +413,7 @@ unsafe fn definition(
         },
         density: if req.density == 0 { 80 } else { req.density },
         locale: req.locale as u32,
+        stats_pages: 0,
     };
     let mut keys = std::collections::HashSet::new();
     for row in table.records.values() {

@@ -42,8 +42,15 @@ crate::win64_bridge!(fn OpenIMsgOnIStg(
 ) -> HRESULT);
 pub(super) const MESSAGE_ENTRY: crate::Ptr = crate::Ptr(crate::bridge_entry!(OpenIMsgOnIStg));
 pub(crate) use message::{OpenIMsgSession, CloseIMsgSession, MapStorageSCode, OpenIMsgOnIStg, GetAttribIMsgOnIStg, SetAttribIMsgOnIStg};
+mod display_table;
+pub(crate) use display_table::BuildDisplayTable;
+mod subtree;
+pub(crate) use subtree::HrValidateIPMSubtree;
 mod utility;
-pub(crate) use utility::{ScUNCFromLocalPath, ScLocalPathFromUNC, HrComposeEID};
+pub(crate) use utility::{
+    HrComposeEID, HrComposeMsgID, HrDecomposeEID, HrDecomposeMsgID, HrEntryIDFromSz,
+    HrSzFromEntryID, ScLocalPathFromUNC, ScUNCFromLocalPath,
+};
 mod table;
 pub(crate) use table::{CreateTable};
 mod rtf;
@@ -574,7 +581,14 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "RTFSync@12", ptr: crate::Ptr(RTFSync as *const ()) },
     crate::Export { name: "RTFSync", ptr: crate::Ptr(RTFSync as *const ()) },
     crate::Export { name: "CreateTable@36", ptr: crate::Ptr(CreateTable as *const ()) },
+    crate::Export { name: "BuildDisplayTable@40", ptr: crate::Ptr(BuildDisplayTable as *const ()) },
+    crate::Export { name: "HrSzFromEntryID@12", ptr: crate::Ptr(HrSzFromEntryID as *const ()) },
+    crate::Export { name: "HrEntryIDFromSz@12", ptr: crate::Ptr(HrEntryIDFromSz as *const ()) },
     crate::Export { name: "HrComposeEID@28", ptr: crate::Ptr(HrComposeEID as *const ()) },
+    crate::Export { name: "HrDecomposeEID@28", ptr: crate::Ptr(HrDecomposeEID as *const ()) },
+    crate::Export { name: "HrComposeMsgID@24", ptr: crate::Ptr(HrComposeMsgID as *const ()) },
+    crate::Export { name: "HrDecomposeMsgID@24", ptr: crate::Ptr(HrDecomposeMsgID as *const ()) },
+    crate::Export { name: "HrValidateIPMSubtree@20", ptr: crate::Ptr(HrValidateIPMSubtree as *const ()) },
     crate::Export { name: "ScUNCFromLocalPath@12", ptr: crate::Ptr(ScUNCFromLocalPath as *const ()) },
     crate::Export { name: "ScLocalPathFromUNC@12", ptr: crate::Ptr(ScLocalPathFromUNC as *const ()) },
     crate::Export { name: "OpenIMsgSession@12", ptr: crate::Ptr(OpenIMsgSession as *const ()) },
@@ -754,6 +768,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (43, "ScBinFromHexBounded@12"),
     (44, "FBinFromHex@8"),
     (45, "HexFromBin@12"),
+    (46, "BuildDisplayTable@40"),
     (47, "SwapPlong@8"),
     (48, "SwapPword@8"),
     (49, "MAPIInitIdle@4"),
@@ -801,7 +816,12 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (138, "PpropFindProp@12"),
     (139, "FreePadrlist@4"),
     (140, "FreeProws@4"),
+    (141, "HrSzFromEntryID@12"),
+    (142, "HrEntryIDFromSz@12"),
     (143, "HrComposeEID@28"),
+    (144, "HrDecomposeEID@28"),
+    (145, "HrComposeMsgID@24"),
+    (146, "HrDecomposeMsgID@24"),
     (147, "OpenStreamOnFile@24"),
     (148, "OpenStreamOnFile"),
     (149, "OpenTnefStream@28"),
@@ -837,6 +857,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (192, "ScUNCFromLocalPath@12"),
     (193, "ScLocalPathFromUNC@12"),
     (194, "HrIStorageFromStream@16"),
+    (195, "HrValidateIPMSubtree@20"),
     (196, "OpenIMsgSession@12"),
     (197, "CloseIMsgSession@4"),
     (198, "OpenIMsgOnIStg@44"),

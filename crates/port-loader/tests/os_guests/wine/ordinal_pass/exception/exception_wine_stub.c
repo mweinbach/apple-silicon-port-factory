@@ -56,6 +56,44 @@ static int probe(FARPROC slot, const char *module, const char *target, BOOL sysc
     return 0;
 }
 
+#ifdef CHECK_ALL_WINE_STUBS
+struct expected_stub {
+    const char *dll, *key, *module, *target;
+    WORD ordinal;
+    BOOL syscall;
+};
+static const struct expected_stub expected[] = {
+#include "wine-stubs.h"
+};
+
+int main(void) {
+    CHECK(is_port_builtin(GetModuleHandleA("kernel32.dll")));
+    HMODULE vc = LoadLibraryA("vcruntime140.dll");
+    CHECK(vc && is_port_builtin(vc));
+    c_handler = (void *)GetProcAddress(vc, "__C_specific_handler");
+    CHECK(c_handler);
+    HMODULE dll = NULL;
+    const char *last = NULL;
+    unsigned total = sizeof(expected) / sizeof(*expected);
+    for (unsigned i = 0; i < total; ++i) {
+        const struct expected_stub *s = expected + i;
+        if (!last || strcmp(last, s->dll)) {
+            last = s->dll;
+            dll = LoadLibraryA(last);
+            CHECK(dll && is_port_builtin(dll));
+        }
+        FARPROC address = GetProcAddress(dll, s->key ? s->key : MAKEINTRESOURCEA(s->ordinal));
+        if (!address || (s->ordinal && address != GetProcAddress(dll, MAKEINTRESOURCEA(s->ordinal)))
+                || probe(address, s->module, s->target, s->syscall)) {
+            printf("FAIL: %s!%s (ordinal %u)\n", s->dll, s->key ? s->key : "-", s->ordinal);
+            return 1;
+        }
+    }
+    CHECK(seen == total);
+    printf("PASS wine_stub_exceptions %u\n", total);
+    return 0;
+}
+#else
 int main(void) {
     CHECK(is_port_builtin(GetModuleHandleA("kernel32.dll")));
     HMODULE vc = LoadLibraryA("vcruntime140.dll"), gdi = LoadLibraryA("gdi32.dll");
@@ -83,3 +121,4 @@ int main(void) {
     puts("PASS exception_wine_stub");
     return 0;
 }
+#endif

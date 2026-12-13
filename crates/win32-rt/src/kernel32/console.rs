@@ -25,6 +25,14 @@ pub use pseudo::{
     CreatePseudoConsole, ResizePseudoConsole, ClosePseudoConsole,
 };
 
+mod ext;
+// @exports GetConsoleNlsMode SetConsoleMaximumWindowSize SetConsoleNlsMode SetConsolePalette
+// @exports ShowConsoleCursor
+pub use ext::{
+    GetConsoleNlsMode, SetConsoleMaximumWindowSize, SetConsoleNlsMode, SetConsolePalette,
+    ShowConsoleCursor,
+};
+
 const ERROR_INVALID_ACCESS: u32 = 12;
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const MAX_PATH: usize = 260;
@@ -60,6 +68,7 @@ pub(super) struct Console {
     batch_running: bool,
     icon: Option<crate::user32::cursor::IconPayload>,
     aliases: BTreeMap<Vec<u16>, AliasTable>,
+    nls_mode: u32,
 }
 
 // Legacy console notifications live on the attachment and are discarded
@@ -1091,6 +1100,7 @@ impl Screen {
             next.cursor_info = self.cursor_info;
             next.cursor_blink = self.cursor_blink;
             next.cursor_double = self.cursor_double;
+            next.cursor_show_count = self.cursor_show_count;
             next.vt.application_cursor = self.vt.application_cursor;
             next.default_attributes = self.default_attributes;
             next.attributes = self.attributes & 0xff;
@@ -1115,6 +1125,7 @@ impl Screen {
             main.cursor_info = self.cursor_info;
             main.cursor_blink = self.cursor_blink;
             main.cursor_double = self.cursor_double;
+            main.cursor_show_count = self.cursor_show_count;
             main.mode = self.mode;
             main.vt.application_cursor = self.vt.application_cursor;
             main.utf8 = self.utf8;
@@ -1384,6 +1395,7 @@ pub(super) struct Screen {
     // of the requested cursor height and visibility.
     cursor_blink: bool,
     cursor_double: bool,
+    cursor_show_count: i32,
     attributes: u16,
     default_attributes: u16,
     vt: Vt,
@@ -1417,6 +1429,7 @@ impl Screen {
             cursor_info: [25, 1],
             cursor_blink: true,
             cursor_double: false,
+            cursor_show_count: 0,
             attributes: 7,
             default_attributes: 7,
             vt: Vt::default(),

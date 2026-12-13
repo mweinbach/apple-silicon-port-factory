@@ -8,6 +8,7 @@ pub(super) type Catalog = HashMap<String, JetDatabase>;
 const WRITE_CONFLICT: i32 = -1102;
 const TRANS_READ_ONLY: i32 = -1110;
 const TRANS_TOO_DEEP: i32 = -1103;
+const OS_SNAPSHOT_NOT_ALLOWED: i32 = -2403;
 const MAX_DEPTH: u32 = 7;
 const INSERT_COPY: u32 = 5;
 const INVALID_OPERATION: i32 = -1906;
@@ -41,11 +42,8 @@ impl EsentState {
         })
     }
 
-    pub(super) fn writable(&self, sid: usize) -> Result<(), i32> {
+    pub(super) fn write_conflict(&self, sid: usize) -> Result<(), i32> {
         let session = self.session(sid)?;
-        if session.read_only() {
-            return Err(TRANS_READ_ONLY);
-        }
         let instance = &self.instances[&session.instance_id];
         if session
             .transactions
@@ -60,6 +58,18 @@ impl EsentState {
             return Err(WRITE_CONFLICT);
         }
         Ok(())
+    }
+
+    pub(super) fn writable(&self, sid: usize) -> Result<(), i32> {
+        let session = self.session(sid)?;
+        if session.read_only() {
+            return Err(TRANS_READ_ONLY);
+        }
+        let instance = &self.instances[&session.instance_id];
+        if instance.frozen_by_snapshot.is_some() {
+            return Err(OS_SNAPSHOT_NOT_ALLOWED);
+        }
+        self.write_conflict(sid)
     }
 
     pub(super) fn catalog_mut(&mut self, sid: usize) -> Result<&mut Catalog, i32> {
@@ -226,7 +236,11 @@ pub(super) fn commit(sid: usize, flags: u32) -> i32 {
         let instance = st.instances.get_mut(&instance_id).unwrap();
         instance.databases = tx.catalog;
         instance.revision = instance.revision.wrapping_add(1);
+        instance.log_gen_high = instance.log_gen_high.saturating_add(1);
         published = true;
+    }
+    if published {
+        maintenance::record_log(1, 256);
     }
     st.reconcile(sid, false);
     if published {

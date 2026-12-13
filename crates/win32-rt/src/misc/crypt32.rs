@@ -57,12 +57,13 @@ pub use oid::registry::{
 };
 mod pkcs;
 // @exports CryptEncryptMessage CryptMsgEncodeAndSignCTL CryptMsgSignCTL
-// @exports CryptSignMessage CryptVerifyDetachedMessageSignature CryptMsgGetAndVerifySigner
-// @exports CryptMsgVerifyCountersignatureEncoded CryptMsgVerifyCountersignatureEncodedEx
+// @exports CryptSignMessage CryptVerifyDetachedMessageSignature CryptVerifyMessageSignatureWithKey
+// @exports CryptMsgGetAndVerifySigner CryptMsgVerifyCountersignatureEncoded
+// @exports CryptMsgVerifyCountersignatureEncodedEx
 pub use pkcs::cms::{
-    CryptEncryptMessage, CryptMsgEncodeAndSignCTL, CryptMsgSignCTL,
-    CryptMsgGetAndVerifySigner, CryptMsgVerifyCountersignatureEncoded,
-    CryptMsgVerifyCountersignatureEncodedEx, CryptSignMessage, CryptVerifyDetachedMessageSignature,
+    CryptEncryptMessage, CryptMsgEncodeAndSignCTL, CryptMsgGetAndVerifySigner, CryptMsgSignCTL,
+    CryptMsgVerifyCountersignatureEncoded, CryptMsgVerifyCountersignatureEncodedEx,
+    CryptSignMessage, CryptVerifyDetachedMessageSignature, CryptVerifyMessageSignatureWithKey,
 };
 // @exports PFXExportCertStore PFXExportCertStoreEx PFXVerifyPassword
 pub use pkcs::pfx::{PFXExportCertStore, PFXExportCertStoreEx, PFXVerifyPassword};

@@ -29,8 +29,15 @@ mod profiles;
 mod mlng;
 // @exports TF_InitMlngInfo TF_MlngInfoCount TF_GetMlngHKL
 pub use mlng::{TF_InitMlngInfo, TF_MlngInfoCount, TF_GetMlngHKL};
+mod system;
+// @exports TF_GetGlobalCompartment TF_GetInputScope TF_InvalidAssemblyListCache
+// @exports TF_CreateCicLoadMutex TF_InitSystem TF_IsCtfmonRunning
+pub use system::{
+    TF_CreateCicLoadMutex, TF_GetGlobalCompartment, TF_GetInputScope, TF_InitSystem,
+    TF_InvalidAssemblyListCache, TF_IsCtfmonRunning,
+};
 pub(crate) use profiles::{hide_language_bar, restore_language_bar};
-pub(crate) use thread_mgr::text_services_started;
+pub(crate) use thread_mgr::{activate_text_services, deactivate_text_services, text_services_started};
 mod range;
 mod thread_mgr;
 

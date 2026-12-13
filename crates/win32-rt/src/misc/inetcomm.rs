@@ -30,12 +30,28 @@ mod data;
 use data::parts::{get_body as msg_get_body, with_body};
 mod dates;
 mod headers;
+mod helpers;
 mod parameters;
 mod properties;
+mod range_list;
 mod schema;
 mod table;
 // @exports MimeOleCreateHeaderTable
 pub use table::MimeOleCreateHeaderTable;
+// @exports CreateRangeList
+pub use range_list::CreateRangeList;
+// @exports GetDllMajorVersion MimeOleConvertEnrichedToHTML MimeOleGenerateFileName
+// @exports MimeOleGetCertsFromThumbprints MimeOleGetContentTypeExt MimeOleGetExtContentType
+// @exports MimeOleGetFileExtension MimeOleGetFileInfo MimeOleGetFileInfoW
+// @exports MimeOleGetRelatedSection MimeOleOpenFileStream MimeOleParseMhtmlUrl
+// @exports MimeOleParseRfc822Address MimeOleParseRfc822AddressW MimeOleStripHeaders
+pub use helpers::{
+    GetDllMajorVersion, MimeOleConvertEnrichedToHTML, MimeOleGenerateFileName,
+    MimeOleGetCertsFromThumbprints, MimeOleGetContentTypeExt, MimeOleGetExtContentType,
+    MimeOleGetFileExtension, MimeOleGetFileInfo, MimeOleGetFileInfoW, MimeOleGetRelatedSection,
+    MimeOleOpenFileStream, MimeOleParseMhtmlUrl, MimeOleParseRfc822Address,
+    MimeOleParseRfc822AddressW, MimeOleStripHeaders,
+};
 // @exports MimeOleEncodeHeader MimeOleDecodeHeader
 pub use headers::{MimeOleDecodeHeader, MimeOleEncodeHeader, Rfc1522Info};
 // @exports MimeOleGetPropA MimeOleGetPropW MimeOleSetPropA MimeOleSetPropW
@@ -870,10 +886,6 @@ unsafe extern "win64" fn alloc_did_alloc(_this: LPVOID, _pv: LPVOID) -> INT {
 
 unsafe extern "win64" fn alloc_heap_minimize(_this: LPVOID) {}
 
-unsafe extern "win64" fn alloc_free_stub1(_this: LPVOID, _p: LPVOID) -> HRESULT {
-    S_OK
-}
-
 unsafe extern "win64" fn alloc_release_objects(
     _this: LPVOID,
     c_objects: ULONG,
@@ -913,12 +925,12 @@ fn alloc_vtbl() -> *const usize {
             alloc_did_alloc as *const () as usize,
             alloc_heap_minimize as *const () as usize,
             parameters::free as *const () as usize, // FreeParamInfoArray
-            alloc_free_stub1 as *const () as usize, // FreeAddressList
-            alloc_free_stub1 as *const () as usize, // FreeAddressProps
+            helpers::alloc_free_address_list as *const () as usize, // FreeAddressList
+            helpers::alloc_free_address_props as *const () as usize, // FreeAddressProps
             alloc_release_objects as *const () as usize,
             table::free_rows as *const () as usize,
             table::free_properties as *const () as usize, // FreeEnumPropertyArray
-            alloc_free_stub1 as *const () as usize, // FreeThumbprint
+            helpers::alloc_free_thumbprint as *const () as usize, // FreeThumbprint
             alloc_prop_variant_clear as *const () as usize,
         ]
     })

@@ -1429,6 +1429,119 @@ pub unsafe extern "win64" fn TraceSetInformation(
     notify(t, notifications, u32::MAX)
 }
 
+const TRACE_GUID_QUERY_LIST: u32 = 0;
+const TRACE_GUID_QUERY_PROCESS: u32 = 2;
+const TRACE_VERSION_INFO_CLASS: u32 = 11;
+const TRACE_GROUP_QUERY_LIST: u32 = 12;
+const TRACE_DISALLOW_LIST_QUERY: u32 = 14;
+const ETW_QUERY_PARTITION_INFORMATION: u32 = 1;
+
+pub(crate) unsafe fn trace_query_information(
+    handle: u64,
+    class: u32,
+    info: *mut u8,
+    len: u32,
+    ret_len: *mut u32,
+) -> u32 {
+    if (!ret_len.is_null() && inaccessible(ret_len as usize, 4, true).is_some())
+        || (len != 0 && (info.is_null() || inaccessible(info as usize, len as usize, true).is_some()))
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let t = state();
+    let result: Vec<u8> = match class {
+        TRACE_GUID_QUERY_LIST | TRACE_GUID_QUERY_PROCESS => t
+            .registered(class == TRACE_GUID_QUERY_LIST)
+            .into_iter()
+            .flatten()
+            .collect(),
+        TRACE_VERSION_INFO_CLASS => {
+            // TRACE_VERSION_INFO { UINT EtwTraceProcessingVersion; UINT Reserved; } (8 bytes)
+            let mut v = [0u8; 8];
+            v[0..4].copy_from_slice(&1u32.to_le_bytes());
+            v.to_vec()
+        }
+        TRACE_GROUP_QUERY_LIST => {
+            let groups: BTreeSet<_> = t.providers.values().filter_map(|p| p.group).collect();
+            groups.into_iter().flatten().collect()
+        }
+        TRACE_DISALLOW_LIST_QUERY => {
+            let Some(session) = t.sessions.get(&handle) else {
+                return ERROR_INVALID_HANDLE;
+            };
+            session.disallowed.iter().copied().flatten().collect()
+        }
+        _ => return ERROR_NOT_SUPPORTED,
+    };
+    drop(t);
+    if !ret_len.is_null() {
+        ret_len.write_unaligned(result.len() as u32);
+    }
+    if (len as usize) < result.len() {
+        return ERROR_BAD_LENGTH;
+    }
+    if !result.is_empty() {
+        ptr::copy_nonoverlapping(result.as_ptr(), info, result.len());
+    }
+    0
+}
+
+pub(crate) unsafe fn query_trace_processing_handle(
+    handle: u64,
+    class: u32,
+    in_buf: *const u8,
+    in_len: u32,
+    out_buf: *mut u8,
+    out_len: u32,
+    ret_len: *mut u32,
+) -> u32 {
+    if (!ret_len.is_null() && inaccessible(ret_len as usize, 4, true).is_some())
+        || (in_len != 0
+            && (in_buf.is_null() || inaccessible(in_buf as usize, in_len as usize, false).is_some()))
+        || (out_len != 0
+            && (out_buf.is_null()
+                || inaccessible(out_buf as usize, out_len as usize, true).is_some()))
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if handle == 0 || handle == u64::MAX {
+        return ERROR_INVALID_HANDLE;
+    }
+    {
+        let t = state();
+        let Some(consumer) = t.consumers.get(&handle) else {
+            return ERROR_INVALID_HANDLE;
+        };
+        if consumer.closing {
+            return ERROR_INVALID_HANDLE;
+        }
+    }
+    if class != ETW_QUERY_PARTITION_INFORMATION || in_len != 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    // ETW_TRACE_PARTITION_INFORMATION (48 bytes on Win64):
+    //   [0..16]  GUID PartitionId
+    //   [16..32] GUID ParentId (zero for host/local partition)
+    //   [32..40] LONG64 QpcOffsetFromRoot (0)
+    //   [40..44] ULONG PartitionType (1 = host/local partition)
+    //   [44..48] padding
+    const SIZE: usize = 48;
+    if !ret_len.is_null() {
+        ret_len.write_unaligned(SIZE as u32);
+    }
+    if (out_len as usize) < SIZE || out_buf.is_null() {
+        return ERROR_BAD_LENGTH;
+    }
+    let mut part = [0u8; SIZE];
+    part[0..16].copy_from_slice(&[
+        0x50, 0x46, 0x45, 0x54, 0x57, 0x4c, 0x4f, 0x43, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01,
+    ]);
+    part[40..44].copy_from_slice(&1u32.to_le_bytes());
+    ptr::copy_nonoverlapping(part.as_ptr(), out_buf, SIZE);
+    0
+}
+
 unsafe fn configure(
     handle: u64,
     provider: *const u8,
@@ -2686,6 +2799,140 @@ mod tests {
             assert_eq!(StopTraceA(session, null(), props), 0);
             assert_eq!(OpenTraceA(log), u64::MAX);
             assert_eq!(crate::teb::last_error(), ERROR_WMI_INSTANCE_NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn trace_query_information_and_processing_handle_partition_info() {
+        unsafe extern "win64" fn noop_cb(
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) -> u64 {
+            1
+        }
+        unsafe {
+            let mut block = [0u8; 258];
+            let props = properties(&mut block, 64);
+            let name = b"ETW-local-query-info\0";
+            let mut session = 0u64;
+            assert_eq!(StartTraceA(&mut session, name.as_ptr(), props), 0);
+
+            // TraceVersionInfo (11): 8 bytes, EtwTraceProcessingVersion == 1.
+            let mut ver = [0xaa_u8; 10];
+            let mut ret = 0u32;
+            assert_eq!(
+                trace_query_information(0, TRACE_VERSION_INFO_CLASS, ver.as_mut_ptr(), 4, &mut ret),
+                ERROR_BAD_LENGTH
+            );
+            assert_eq!(ret, 8);
+            assert_eq!(
+                trace_query_information(
+                    0,
+                    TRACE_VERSION_INFO_CLASS,
+                    ver.as_mut_ptr().add(1),
+                    8,
+                    &mut ret
+                ),
+                0
+            );
+            assert_eq!(ret, 8);
+            assert_eq!(u32::from_le_bytes(ver[1..5].try_into().unwrap()), 1);
+            assert_eq!(u32::from_le_bytes(ver[5..9].try_into().unwrap()), 0);
+            assert_eq!(ver[9], 0xaa);
+
+            // TraceSetInformation + TraceDisallowListQuery round-trip.
+            let g1 = crate::misc::new_guid();
+            assert_eq!(
+                TraceSetInformation(session, TRACE_SET_DISALLOW_LIST, g1.as_ptr(), 16),
+                0
+            );
+            let mut got = [0u8; 18];
+            assert_eq!(
+                trace_query_information(
+                    session,
+                    TRACE_DISALLOW_LIST_QUERY,
+                    got.as_mut_ptr().add(1),
+                    16,
+                    &mut ret
+                ),
+                0
+            );
+            assert_eq!(ret, 16);
+            assert_eq!(&got[1..17], &g1);
+            assert_eq!(
+                trace_query_information(0, TRACE_DISALLOW_LIST_QUERY, got.as_mut_ptr(), 16, &mut ret),
+                ERROR_INVALID_HANDLE
+            );
+
+            // QueryTraceProcessingHandle(EtwQueryPartitionInformation) on open consumer.
+            let mut logfile = [0u8; 448];
+            let log = logfile.as_mut_ptr();
+            write(log, 8, name.as_ptr());
+            write(log, 28, TRACE_REALTIME);
+            write(log, 400, noop_cb as *const ());
+            let consumer = OpenTraceA(log);
+            assert_ne!(consumer, u64::MAX);
+            let mut part = [0xbb_u8; 50];
+            assert_eq!(
+                query_trace_processing_handle(
+                    consumer,
+                    ETW_QUERY_PARTITION_INFORMATION,
+                    null(),
+                    0,
+                    part.as_mut_ptr().add(1),
+                    16,
+                    &mut ret
+                ),
+                ERROR_BAD_LENGTH
+            );
+            assert_eq!(ret, 48);
+            assert_eq!(
+                query_trace_processing_handle(
+                    consumer,
+                    ETW_QUERY_PARTITION_INFORMATION,
+                    null(),
+                    0,
+                    part.as_mut_ptr().add(1),
+                    48,
+                    &mut ret
+                ),
+                0
+            );
+            assert_eq!(ret, 48);
+            assert_eq!(u32::from_le_bytes(part[41..45].try_into().unwrap()), 1);
+            assert_eq!(part[49], 0xbb);
+            assert_eq!(
+                query_trace_processing_handle(
+                    consumer,
+                    99,
+                    null(),
+                    0,
+                    part.as_mut_ptr(),
+                    48,
+                    &mut ret
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(CloseTrace(consumer), 0);
+            assert_eq!(
+                query_trace_processing_handle(
+                    consumer,
+                    ETW_QUERY_PARTITION_INFORMATION,
+                    null(),
+                    0,
+                    part.as_mut_ptr(),
+                    48,
+                    &mut ret
+                ),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(StopTraceA(session, null(), props), 0);
         }
     }
 }

@@ -5,15 +5,21 @@
 //! touch atomics/mutexes and queue messages — no TEB, no guest code.
 
 pub(super) mod groups;
-// @exports AttachThreadInput BlockInput
-pub use groups::{AttachThreadInput, BlockInput};
+// @exports AttachThreadInput BlockInput IsThreadMessageQueueAttached
+pub use groups::{AttachThreadInput, BlockInput, IsThreadMessageQueueAttached};
+pub(crate) use groups::{register_system_thread_no_merge, set_thread_queue_merge};
 mod foreground;
 // @exports LockSetForegroundWindow SetProcessLaunchForegroundPolicy
 pub use foreground::{LockSetForegroundWindow, SetProcessLaunchForegroundPolicy};
+pub(crate) use foreground::allow_set_foreground_window;
 mod delegation;
-// @exports DelegateInput UndelegateInput
-pub use delegation::{DelegateInput, UndelegateInput, is_child_window_dpi_message_enabled};
+// @exports CliImmSetHotKey DelegateInput UndelegateInput
+pub use delegation::{CliImmSetHotKey, DelegateInput, UndelegateInput, is_child_window_dpi_message_enabled};
 pub use delegation::enable_child_window_dpi_message;
+pub(crate) use delegation::{
+    enable_window_gdi_scaled_dpi_message, is_non_client_dpi_scaling_enabled,
+    is_window_broadcasting_dpi_to_children, is_window_gdi_scaled_dpi_message_enabled,
+};
 pub(crate) mod inject;
 
 pub(crate) fn soft_key_blocked() -> bool {
@@ -22,6 +28,7 @@ pub(crate) fn soft_key_blocked() -> bool {
 mod layout;
 pub(crate) use layout::active as layout_in_use;
 pub(super) mod touch;
+pub(crate) use touch::discard_pointer_frame;
 // @exports RegisterTouchWindow UnregisterTouchWindow IsTouchWindow GetGestureConfig SetGestureConfig
 // @exports InitializeTouchInjection InjectTouchInput CreateSyntheticPointerDevice
 // @exports DestroySyntheticPointerDevice InjectSyntheticPointerInput
@@ -49,15 +56,34 @@ pub use pointer::{
     GetPointerFrameInfoHistory, GetPointerInfo, GetPointerInfoHistory, GetPointerType,
     IsMouseInPointerEnabled,
 };
-pub(crate) use pointer::{enable_mouse_in_pointer_for_thread, pointer_info_list, record_mouse_move};
+pub(crate) use pointer::{
+    enable_mouse_in_pointer_for_thread, enable_mouse_in_pointer_for_window, pointer_info_list,
+    record_mouse_move,
+};
 
 use super::keymap::{self, *};
 use super::message::{self, InputMsg};
 use super::window;
 use super::*;
 use crate::types::*;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+/// Process mousewheel routing mode (0 = FOCUS, 1 = HYBRID, 2 = MOUSE_POS).
+static WHEEL_ROUTING_MODE: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn wheel_routing_mode() -> u32 {
+    WHEEL_ROUTING_MODE.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_wheel_routing_mode(mode: u32) -> BOOL {
+    if mode > 2 {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    WHEEL_ROUTING_MODE.store(mode, Ordering::Release);
+    TRUE
+}
 
 /// Last hardware input tick timestamp (bit 32 set once recorded so tick `0` is distinguishable).
 static LAST_INPUT_TICK: AtomicU64 = AtomicU64::new(0);
@@ -382,12 +408,108 @@ pub fn window_hidden(hwnd: usize) {
 /// Forget a freed window everywhere.
 pub fn forget_window(hwnd: usize) {
     groups::forget(hwnd);
+    if let Some(td) = TOOLTIP_DISMISS.get() {
+        td.lock().unwrap_or_else(|e| e.into_inner()).windows.remove(&hwnd);
+    }
     clear_pressed_targets_for(hwnd);
     for a in [&ACTIVE, &FOCUS] {
         let _ = a.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
     }
     clear_capture_if(|c, top| c == hwnd || top == hwnd);
     RAW_REGS.lock().unwrap().retain(|r| r.target != hwnd);
+}
+
+#[derive(Default)]
+struct TooltipDismiss {
+    windows: std::collections::HashSet<usize>,
+    ctrl_solo: bool,
+}
+
+static TOOLTIP_DISMISS: OnceLock<Mutex<TooltipDismiss>> = OnceLock::new();
+
+fn tooltip_dismiss_state() -> std::sync::MutexGuard<'static, TooltipDismiss> {
+    TOOLTIP_DISMISS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Registers or unregisters `hwnd` for `WM_TOOLTIPDISMISS` (`0x0345`) on
+/// solitary Ctrl release or Ctrl+Shift+F10, auto-unregistering upon delivery.
+pub(crate) unsafe fn register_tooltip_dismiss(hwnd: HWND, td_flags: u32) -> BOOL {
+    const TDF_REGISTER: u32 = 0;
+    const TDF_UNREGISTER: u32 = 1;
+    let h = hwnd as usize;
+    if !window::exists(h) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if !matches!(td_flags, TDF_REGISTER | TDF_UNREGISTER) {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    let mut st = tooltip_dismiss_state();
+    st.windows.retain(|&id| window::exists(id));
+    if td_flags == TDF_REGISTER {
+        st.windows.insert(h);
+    } else {
+        st.windows.remove(&h);
+    }
+    TRUE
+}
+
+pub(super) fn on_key_tooltip_dismiss(vk: u8, down: bool) {
+    let targets = {
+        let mut st = tooltip_dismiss_state();
+        let is_ctrl = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
+        let fire = if is_ctrl {
+            if down {
+                st.ctrl_solo = true;
+                false
+            } else {
+                std::mem::take(&mut st.ctrl_solo)
+            }
+        } else if down {
+            st.ctrl_solo = false;
+            vk == VK_F10 && async_down(VK_CONTROL) && async_down(VK_SHIFT)
+        } else {
+            false
+        };
+        if fire && !st.windows.is_empty() {
+            st.windows.drain().collect::<Vec<_>>()
+        } else {
+            return;
+        }
+    };
+    let time = tick_ms();
+    let pt = cursor_screen();
+    for hwnd in targets {
+        let Some(w) = window::get(hwnd) else { continue };
+        if let Some(q) = message::queue_of(w.tid) {
+            q.post(MSG {
+                hwnd,
+                message: wm::TOOLTIPDISMISS,
+                wparam: 0,
+                lparam: 0,
+                time,
+                pt,
+                l_private: 0,
+            });
+        }
+    }
+}
+
+/// Clear just the calling input group. A different group may currently
+/// own the global selection, which must then be left alone.
+pub(crate) fn zap_active_and_focus() {
+    let tid = crate::teb::thread_id();
+    for (focus, global) in [(true, &FOCUS), (false, &ACTIVE)] {
+        let previous = groups::selection(tid, focus);
+        if previous != 0 {
+            groups::select(0, previous, focus);
+            let _ = global.compare_exchange(previous, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
 }
 
 pub unsafe extern "win64" fn GetActiveWindow() -> HWND {
@@ -1560,6 +1682,7 @@ fn native_key_with_target(k: NativeKey, target_override: Option<usize>) {
         false
     };
     set_async_key(key, k.down);
+    on_key_tooltip_dismiss(key.vk, k.down);
     crate::misc::gameinput::on_keyboard_changed();
     let alt = async_down(VK_MENU);
     // Registered hotkeys (RegisterHotKey) intercept keydown before WM_KEYDOWN,
@@ -2152,7 +2275,13 @@ pub fn native_mouse(ev: NativeMouse) {
                 if horizontal { delta as i64 } else { 0 },
                 if horizontal { 0 } else { delta as i64 },
             );
-            let target = FOCUS.load(Ordering::Acquire);
+            let focus = FOCUS.load(Ordering::Acquire);
+            let target = if wheel_routing_mode() != 0 {
+                let under = unsafe { window::WindowFromPoint(pos) as usize };
+                if under != 0 { under } else { focus }
+            } else {
+                focus
+            };
             if raw_nolegacy_active(1, 2) {
                 if !ll_checked {
                     defer_mouse_ll_hook(target, msg, pos, mouse_data, time);

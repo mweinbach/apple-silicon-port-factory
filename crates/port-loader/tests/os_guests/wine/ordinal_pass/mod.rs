@@ -14,6 +14,49 @@ macro_rules! guest {
     };
 }
 
+mod providers {
+    guest!(providers, clr);
+    guest!(providers, com);
+    guest!(providers, compat);
+    guest!(providers, composition_local);
+    guest!(providers, counters);
+    guest!(providers, crypto);
+    guest!(providers, d3dx);
+    guest!(providers, data);
+    guest!(providers, database);
+    guest!(providers, desktop);
+    guest!(providers, devices);
+    guest!(providers, dns);
+    guest!(providers, gdi_objects, "gdi32");
+    guest!(providers, graphics);
+    guest!(providers, input);
+    guest!(providers, interfaces);
+    guest!(providers, internet);
+    guest!(providers, kernel);
+    guest!(providers, legacy_checks);
+    guest!(providers, mail);
+    guest!(providers, media);
+    guest!(providers, netconfig);
+    guest!(providers, network);
+    guest!(providers, nt);
+    guest!(providers, ntgdi);
+    guest!(providers, ntgpu);
+    guest!(providers, ntuser_a);
+    guest!(providers, ntuser_b);
+    guest!(providers, powercfg);
+    guest!(providers, properties);
+    guest!(providers, replstate);
+    guest!(providers, rpc);
+    guest!(providers, rxact);
+    guest!(providers, services);
+    guest!(providers, sessions);
+    guest!(providers, setup);
+    guest!(providers, shell);
+    guest!(providers, storage);
+    guest!(providers, transactions);
+    guest!(providers, wndops, "gdi32");
+}
+
 mod aux {
     guest!(aux, aux_bind);
     guest!(aux, aux_dbghelp);

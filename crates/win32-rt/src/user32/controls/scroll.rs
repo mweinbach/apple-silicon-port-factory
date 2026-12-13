@@ -261,6 +261,35 @@ unsafe fn header(info: *const u8) -> Option<(u32, u32)> {
     None
 }
 
+const SBDATA_SIZE: usize = 16;
+
+unsafe fn write_scroll_info(
+    info: *mut u8,
+    size: u32,
+    mask: u32,
+    min: i32,
+    max: i32,
+    page: i32,
+    pos: i32,
+    track_pos: i32,
+) -> BOOL {
+    let p = info.cast::<i32>();
+    if mask & SIF_RANGE != 0 {
+        p.add(2).write_unaligned(min);
+        p.add(3).write_unaligned(max);
+    }
+    if mask & SIF_PAGE != 0 {
+        p.add(4).write_unaligned(page);
+    }
+    if mask & SIF_POS != 0 {
+        p.add(5).write_unaligned(pos);
+    }
+    if mask & SIF_TRACKPOS != 0 && size == SI_SIZE {
+        p.add(6).write_unaligned(track_pos);
+    }
+    (mask & SIF_ALL != 0) as BOOL
+}
+
 unsafe fn read_info(hwnd: HWND, bar: i32, info: *mut u8) -> BOOL {
     let Some((size, mask)) = header(info) else {
         return FALSE;
@@ -272,21 +301,68 @@ unsafe fn read_info(hwnd: HWND, bar: i32, info: *mut u8) -> BOOL {
     let Some(b) = with_bar(hwnd, bar, false, |b| *b) else {
         return FALSE;
     };
-    let p = info.cast::<i32>();
-    if mask & SIF_RANGE != 0 {
-        p.add(2).write_unaligned(b.min);
-        p.add(3).write_unaligned(b.max);
+    write_scroll_info(info, size, mask, b.min, b.max, b.page, b.pos, b.tracking_pos())
+}
+
+/// ReactOS `win32ss/user/ntuser/scrollbar.c` `NtUserSBGetParms`:
+/// - `SB_CTL` with null `sb_data` sends `SBM_GETSCROLLINFO`.
+/// - `SB_CTL` with non-null `sb_data` consumes the caller's 16-byte `SBDATA`
+///   (`posMin`, `posMax`, `page`, `pos`) to populate `info` (using live thumb
+///   tracking when active).
+/// - `SB_HORZ`/`SB_VERT` reads the window's standard scrollbar state, populates
+///   `info`, and writes `SBDATA` into `sb_data` when non-null.
+pub(super) unsafe fn sb_get_parms(
+    hwnd: HWND,
+    bar: i32,
+    sb_data: *mut u8,
+    info: *mut u8,
+) -> BOOL {
+    if !valid(hwnd, bar, false) {
+        return FALSE;
     }
-    if mask & SIF_PAGE != 0 {
-        p.add(4).write_unaligned(b.page);
+    if bar == SB_CTL && sb_data.is_null() {
+        return send_message(hwnd as usize, SBM_GETSCROLLINFO, 0, info as LPARAM) as BOOL;
     }
-    if mask & SIF_POS != 0 {
-        p.add(5).write_unaligned(b.pos);
+    let Some((size, mask)) = header(info) else {
+        return FALSE;
+    };
+    if !guest::valid(info as usize, size as usize, true) {
+        set_error(e::NOACCESS);
+        return FALSE;
     }
-    if mask & SIF_TRACKPOS != 0 && size == SI_SIZE {
-        p.add(6).write_unaligned(b.tracking_pos());
+    if bar == SB_CTL {
+        if !guest::valid(sb_data as usize, SBDATA_SIZE, false) {
+            set_error(e::NOACCESS);
+            return FALSE;
+        }
+        let s = sb_data.cast::<i32>();
+        let min = s.add(0).read_unaligned();
+        let max = s.add(1).read_unaligned();
+        let page = s.add(2).read_unaligned();
+        let pos = s.add(3).read_unaligned();
+        let track_pos = with_bar(hwnd, SB_CTL, false, |b| {
+            b.tracking
+                .filter(|t| t.part == THUMB)
+                .map_or(pos, |t| t.pos)
+        })
+        .unwrap_or(pos);
+        return write_scroll_info(info, size, mask, min, max, page, pos, track_pos);
     }
-    (mask & SIF_ALL != 0) as BOOL
+    let Some(b) = with_bar(hwnd, bar, false, |b| *b) else {
+        return FALSE;
+    };
+    if !sb_data.is_null() {
+        if !guest::valid(sb_data as usize, SBDATA_SIZE, true) {
+            set_error(e::NOACCESS);
+            return FALSE;
+        }
+        let s = sb_data.cast::<i32>();
+        s.add(0).write_unaligned(b.min);
+        s.add(1).write_unaligned(b.max);
+        s.add(2).write_unaligned(b.page);
+        s.add(3).write_unaligned(b.pos);
+    }
+    write_scroll_info(info, size, mask, b.min, b.max, b.page, b.pos, b.tracking_pos())
 }
 
 /// The win32u query targets stored scrollbar state directly, even for

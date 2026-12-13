@@ -30,3 +30,6 @@ pub use super::d3dx9_43::effects::sdk25::{
 // @exports D3DXCreateEffectFromFileExA D3DXCreateEffectFromFileExW D3DXCreateEffectFromFileW
 // @exports D3DXCreateEffectFromResourceA D3DXCreateEffectFromResourceExA D3DXCreateEffectFromResourceExW
 // @exports D3DXCreateEffectFromResourceW
+
+// @exports D3DXCreatePRTEngine
+pub use super::d3dx9_43::D3DXCreatePRTEngine;

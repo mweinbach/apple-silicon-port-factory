@@ -8,7 +8,7 @@
 //! are not IUnknown methods, and their DWORD results are exact byte counts.
 
 use super::{
-    append_string, read_comp_obj_details, read_exact, read_word, set_convert, storage_stream,
+    append_string, read_comp_obj_details, read_exact, read_word, set_ole_bit, storage_stream,
     write_exact, COMP_FOOTER, COMP_HEADER, COMP_OBJ, OLE, STGM_CREATE, STGM_READWRITE,
     STGM_SHARE_EXCLUSIVE, STGM_WRITE, STG_E_FILENOTFOUND,
 };
@@ -1007,7 +1007,7 @@ impl Embedded {
             create_comp_obj(storage, &self.name)?;
         }
         if missing(storage, OLE)? {
-            set_convert(storage, false)?;
+            set_ole_bit(storage, super::OLE_CONVERT, false)?;
         }
         Ok(())
     }

@@ -130,7 +130,7 @@ pub unsafe extern "win64" fn SetVirtualResolution(
     })
 }
 
-pub(super) unsafe fn create_display_dc(driver: *const u8, device: *const u8, wide: bool) -> usize {
+pub(super) unsafe fn create_display_dc(driver: *const u8, device: *const u8, wide: bool, info_dc: bool) -> usize {
     let (Some(driver), Some(device)) = (context_name(driver, wide), context_name(device, wide))
     else {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
@@ -170,6 +170,7 @@ pub(super) unsafe fn create_display_dc(driver: *const u8, device: *const u8, wid
     };
     let mut dc = DcData::new(0);
     dc.display_source = Some(source);
+    dc.info_dc = info_dc;
     let hdc = NEXT.fetch_add(4, Ordering::Relaxed);
     objs().lock().unwrap().insert(hdc, Obj::Dc(dc));
     hdc

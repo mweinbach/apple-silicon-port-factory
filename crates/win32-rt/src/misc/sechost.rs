@@ -6,6 +6,19 @@
 
 use crate::kernel32::{memory, threadpool};
 use crate::Export;
+use std::ffi::c_void;
+
+mod audit_catalog;
+// @exports AuditEnumerateCategories AuditEnumerateSubCategories AuditFree
+// @exports AuditLookupCategoryNameW AuditLookupSubCategoryNameW
+pub use self::audit_catalog::{
+    AuditEnumerateCategories, AuditEnumerateSubCategories, AuditFree, AuditLookupCategoryNameW,
+    AuditLookupSubCategoryNameW,
+};
+
+mod etw_security;
+// @exports EventAccessControl EventAccessQuery EventAccessRemove
+pub use self::etw_security::{EventAccessControl, EventAccessQuery, EventAccessRemove};
 
 pub static EXTRA_EXPORTS: &[Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -254,6 +267,174 @@ pub unsafe extern "win64" fn NotifyServiceStatusChangeA(
     crate::advapi32::NotifyServiceStatusChangeW(handle, mask, buffer)
 }
 
+pub unsafe extern "win64" fn ControlServiceExA(
+    service: HANDLE,
+    control: u32,
+    info_level: u32,
+    params: *mut u8,
+) -> BOOL {
+    crate::advapi32::control_service_ex(service, control, info_level, params, false)
+}
+
+pub unsafe extern "win64" fn ControlServiceExW(
+    service: HANDLE,
+    control: u32,
+    info_level: u32,
+    params: *mut u8,
+) -> BOOL {
+    crate::advapi32::control_service_ex(service, control, info_level, params, true)
+}
+
+pub unsafe extern "win64" fn QueryServiceDynamicInformation(
+    status_handle: HANDLE,
+    info_level: u32,
+    dynamic_info: *mut *mut c_void,
+) -> BOOL {
+    crate::advapi32::query_service_dynamic_information(status_handle, info_level, dynamic_info)
+}
+
+pub unsafe extern "win64" fn GetServiceDirectory(
+    status_handle: HANDLE,
+    dir_type: u32,
+    path_buffer: *mut u16,
+    path_buffer_len: u32,
+    required_len: *mut u32,
+) -> u32 {
+    crate::advapi32::get_service_directory(
+        status_handle,
+        dir_type,
+        path_buffer,
+        path_buffer_len,
+        required_len,
+    )
+}
+
+pub unsafe extern "win64" fn GetServiceRegistryStateKey(
+    status_handle: HANDLE,
+    state_type: u32,
+    access_mask: u32,
+    out_key: *mut HANDLE,
+) -> u32 {
+    crate::advapi32::get_service_registry_state_key(status_handle, state_type, access_mask, out_key)
+}
+
+pub unsafe extern "win64" fn SubscribeServiceChangeNotifications(
+    service: HANDLE,
+    event_type: u32,
+    callback: usize,
+    context: usize,
+    subscription: *mut HANDLE,
+) -> u32 {
+    crate::advapi32::subscribe_service_change_notifications(
+        service,
+        event_type,
+        callback,
+        context,
+        subscription,
+    )
+}
+
+pub unsafe extern "win64" fn UnsubscribeServiceChangeNotifications(subscription: HANDLE) {
+    crate::advapi32::unsubscribe_service_change_notifications(subscription);
+}
+
+pub unsafe extern "win64" fn TraceQueryInformation(
+    session_handle: u64,
+    info_class: u32,
+    trace_info: *mut u8,
+    info_len: u32,
+    return_len: *mut u32,
+) -> u32 {
+    crate::advapi32::trace_query_information(
+        session_handle,
+        info_class,
+        trace_info,
+        info_len,
+        return_len,
+    )
+}
+
+pub unsafe extern "win64" fn QueryTraceProcessingHandle(
+    processing_handle: u64,
+    info_class: u32,
+    in_buf: *const u8,
+    in_len: u32,
+    out_buf: *mut u8,
+    out_len: u32,
+    return_len: *mut u32,
+) -> u32 {
+    crate::advapi32::query_trace_processing_handle(
+        processing_handle,
+        info_class,
+        in_buf,
+        in_len,
+        out_buf,
+        out_len,
+        return_len,
+    )
+}
+
+pub unsafe extern "win64" fn LsaLookupOpenLocalPolicy(
+    object_attributes: *const u8,
+    access_mask: u32,
+    policy_handle: *mut HANDLE,
+) -> NTSTATUS {
+    crate::advapi32::LsaOpenPolicy(null(), object_attributes, access_mask, policy_handle)
+}
+
+pub unsafe extern "win64" fn LsaLookupClose(object_handle: HANDLE) -> NTSTATUS {
+    crate::advapi32::LsaClose(object_handle)
+}
+
+pub unsafe extern "win64" fn LsaLookupFreeMemory(buffer: *mut u8) -> NTSTATUS {
+    crate::advapi32::LsaFreeMemory(buffer)
+}
+
+pub unsafe extern "win64" fn LsaLookupGetDomainInfo(
+    policy_handle: HANDLE,
+    domain_info_class: u32,
+    domain_info: *mut *mut u8,
+) -> NTSTATUS {
+    // lsalookup.h LSA_LOOKUP_DOMAIN_INFO_CLASS defines only AccountDomainInformation (5)
+    // and DnsDomainInformation (12).
+    if domain_info.is_null() || memory::inaccessible(domain_info as usize, 8, true).is_some() {
+        return crate::ntdll::STATUS_INVALID_PARAMETER;
+    }
+    if !matches!(domain_info_class, 5 | 12) {
+        domain_info.write_unaligned(null_mut());
+        return crate::ntdll::STATUS_INVALID_PARAMETER;
+    }
+    crate::advapi32::LsaQueryInformationPolicy(policy_handle, domain_info_class, domain_info)
+}
+
+pub unsafe extern "win64" fn LsaLookupTranslateNames(
+    policy_handle: HANDLE,
+    flags: u32,
+    count: u32,
+    names: *const u8,
+    referenced_domains: *mut *mut u8,
+    sids: *mut *mut u8,
+) -> NTSTATUS {
+    crate::advapi32::LsaLookupNames2(
+        policy_handle,
+        flags,
+        count,
+        names,
+        referenced_domains,
+        sids,
+    )
+}
+
+pub unsafe extern "win64" fn LsaLookupTranslateSids(
+    policy_handle: HANDLE,
+    count: u32,
+    sids: *const *const u8,
+    referenced_domains: *mut *mut u8,
+    names: *mut *mut u8,
+) -> NTSTATUS {
+    crate::advapi32::LsaLookupSids(policy_handle, count, sids, referenced_domains, names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +539,224 @@ mod tests {
             );
             assert_eq!(&domain, b"BUILTIN\0");
             assert_eq!(u32::from_le_bytes(sid[12..].try_into().unwrap()), 545);
+        }
+    }
+
+    #[test]
+    fn audit_catalog_enumerates_and_looks_up_names() {
+        unsafe {
+            let mut cats: *mut u8 = null_mut();
+            let mut count = 0u32;
+            assert_eq!(AuditEnumerateCategories(&mut cats, &mut count), 1);
+            assert_eq!(count, 9);
+            assert!(!cats.is_null());
+
+            let mut name: *mut u16 = null_mut();
+            assert_eq!(AuditLookupCategoryNameW(cats, &mut name), 1);
+            assert_eq!(crate::strings::from_wide(name), "System");
+            AuditFree(name.cast());
+
+            let mut subs: *mut u8 = null_mut();
+            let mut sub_count = 0u32;
+            assert_eq!(AuditEnumerateSubCategories(cats, 0, &mut subs, &mut sub_count), 1);
+            assert_eq!(sub_count, 5);
+            let mut sub_name: *mut u16 = null_mut();
+            assert_eq!(AuditLookupSubCategoryNameW(subs, &mut sub_name), 1);
+            assert_eq!(crate::strings::from_wide(sub_name), "Security State Change");
+            AuditFree(sub_name.cast());
+            AuditFree(subs.cast());
+
+            let mut all_subs: *mut u8 = null_mut();
+            let mut all_count = 0u32;
+            assert_eq!(
+                AuditEnumerateSubCategories(null(), 1, &mut all_subs, &mut all_count),
+                1
+            );
+            assert_eq!(all_count, 59);
+            AuditFree(all_subs.cast());
+            AuditFree(cats.cast());
+            AuditFree(null_mut());
+
+            let unknown = [0xffu8; 16];
+            assert_eq!(AuditLookupCategoryNameW(unknown.as_ptr(), &mut name), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_FILE_NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn event_access_control_query_and_remove_round_trip() {
+        unsafe {
+            let guid = crate::misc::new_guid();
+            let mut size = 0u32;
+            assert_eq!(EventAccessQuery(guid.as_ptr(), null_mut(), &mut size), ERROR_MORE_DATA);
+            assert!(size >= 20);
+            let mut buf = vec![0u8; size as usize + 1];
+            let mut cap = size;
+            assert_eq!(
+                EventAccessQuery(guid.as_ptr(), buf.as_mut_ptr().add(1), &mut cap),
+                ERROR_SUCCESS
+            );
+            assert_eq!(crate::advapi32::IsValidSecurityDescriptor(buf.as_ptr().add(1)), TRUE);
+
+            let everyone = crate::advapi32::build_well_known_sid(1, &[0]);
+            assert_eq!(
+                EventAccessControl(guid.as_ptr(), 0, everyone.as_ptr(), 0x0800, 1),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                EventAccessControl(guid.as_ptr(), 2, everyone.as_ptr(), 0x0001, 0),
+                ERROR_SUCCESS
+            );
+            let mut custom_size = 0u32;
+            assert_eq!(
+                EventAccessQuery(guid.as_ptr(), null_mut(), &mut custom_size),
+                ERROR_MORE_DATA
+            );
+            let mut custom = vec![0u8; custom_size as usize];
+            assert_eq!(
+                EventAccessQuery(guid.as_ptr(), custom.as_mut_ptr(), &mut custom_size),
+                ERROR_SUCCESS
+            );
+            assert_eq!(crate::advapi32::IsValidSecurityDescriptor(custom.as_ptr()), TRUE);
+            assert_eq!(EventAccessRemove(guid.as_ptr()), ERROR_SUCCESS);
+            assert_eq!(EventAccessControl(guid.as_ptr(), 9, everyone.as_ptr(), 1, 1), ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn lsa_lookup_local_policy_domain_and_sid_translation() {
+        unsafe {
+            let attrs = [0u8; 48];
+            let mut policy: HANDLE = null_mut();
+            // POLICY_VIEW_LOCAL_INFORMATION (1) | POLICY_LOOKUP_NAMES (0x800)
+            assert_eq!(LsaLookupOpenLocalPolicy(attrs.as_ptr(), 0x801, &mut policy), 0);
+            assert!(!policy.is_null());
+
+            let mut info: *mut u8 = null_mut();
+            assert_eq!(LsaLookupGetDomainInfo(policy, 5, &mut info), 0);
+            assert!(!info.is_null());
+            assert_eq!(LsaLookupFreeMemory(info), 0);
+
+            let mut bad_info: *mut u8 = 1usize as *mut u8;
+            assert_eq!(
+                LsaLookupGetDomainInfo(policy, 99, &mut bad_info),
+                crate::ntdll::STATUS_INVALID_PARAMETER
+            );
+            assert!(bad_info.is_null());
+
+            let everyone = crate::advapi32::build_well_known_sid(1, &[0]);
+            let sids = [everyone.as_ptr()];
+            let mut domains: *mut u8 = null_mut();
+            let mut names: *mut u8 = null_mut();
+            assert_eq!(
+                LsaLookupTranslateSids(policy, 1, sids.as_ptr(), &mut domains, &mut names),
+                0
+            );
+            assert!(!domains.is_null() && !names.is_null());
+            assert_eq!(LsaLookupFreeMemory(domains), 0);
+            assert_eq!(LsaLookupFreeMemory(names), 0);
+            assert_eq!(LsaLookupClose(policy), 0);
+        }
+    }
+
+    #[test]
+    fn service_ex_dynamic_info_state_and_subscriptions() {
+        let _mount = crate::path::tests::temp_mount(r"C:\ProgramData\Services");
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LAST_NOTIFY: AtomicU32 = AtomicU32::new(0);
+        static LAST_CTRL: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "win64" fn ctrl_handler(ctrl: u32, _ev: u32, _data: usize, _ctx: usize) -> u32 {
+            LAST_CTRL.store(ctrl, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "win64" fn sub_cb(notify: u32, _ctx: usize) {
+            LAST_NOTIFY.fetch_or(notify, Ordering::SeqCst);
+        }
+
+        unsafe {
+            let scm = crate::advapi32::OpenSCManagerA(null(), null(), 0xF003F);
+            assert!(!scm.is_null());
+            let name = b"SechostUnitSvc\0";
+            let svc = crate::advapi32::CreateServiceA(
+                scm,
+                name.as_ptr(),
+                name.as_ptr(),
+                0xF01FF,
+                0x10,
+                2, // SERVICE_AUTO_START
+                1,
+                b"C:\\Local\\svc.exe\0".as_ptr(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+            );
+            assert!(!svc.is_null());
+            let sh = crate::advapi32::RegisterServiceCtrlHandlerExA(
+                name.as_ptr(),
+                ctrl_handler as *const () as *const c_void,
+                null_mut(),
+            );
+            assert!(!sh.is_null());
+
+            // Subscribe to status changes.
+            LAST_NOTIFY.store(0, Ordering::SeqCst);
+            let mut sub: HANDLE = null_mut();
+            assert_eq!(
+                SubscribeServiceChangeNotifications(
+                    svc,
+                    2, // SC_EVENT_STATUS_CHANGE
+                    sub_cb as *const () as usize,
+                    0,
+                    &mut sub,
+                ),
+                ERROR_SUCCESS
+            );
+            assert!(!sub.is_null());
+
+            let running = crate::advapi32::SERVICE_STATUS {
+                dwServiceType: 0x10,
+                dwCurrentState: 4, // SERVICE_RUNNING
+                dwControlsAccepted: 1, // SERVICE_ACCEPT_STOP
+                ..Default::default()
+            };
+            assert_eq!(crate::advapi32::SetServiceStatus(sh, &running), TRUE);
+
+            // ControlServiceExA with stop reason + comment.
+            let mut params = [0u8; 57];
+            let p = params.as_mut_ptr().add(1);
+            let comment = b"planned test\0";
+            p.add(8).cast::<usize>().write_unaligned(comment.as_ptr() as usize);
+            assert_eq!(ControlServiceExA(svc, 1, 1, p), TRUE);
+            assert_eq!(LAST_CTRL.load(Ordering::SeqCst), 1);
+            assert_eq!(p.add(16 + 4).cast::<u32>().read_unaligned(), 4);
+
+            // QueryServiceDynamicInformation returns SERVICE_START_REASON_AUTO (2).
+            let mut dyn_ptr: *mut c_void = null_mut();
+            assert_eq!(QueryServiceDynamicInformation(sh, 1, &mut dyn_ptr), TRUE);
+            assert!(!dyn_ptr.is_null());
+            assert_eq!(dyn_ptr.cast::<u32>().read_unaligned(), 2);
+            assert!(crate::kernel32::memory::LocalFree(dyn_ptr).is_null());
+
+            // GetServiceDirectory & GetServiceRegistryStateKey.
+            let mut req = 0u32;
+            assert_eq!(GetServiceDirectory(sh, 0, null_mut(), 0, &mut req), ERROR_INSUFFICIENT_BUFFER);
+            assert!(req > 10);
+            let mut dir_buf = vec![0u16; req as usize];
+            assert_eq!(GetServiceDirectory(sh, 0, dir_buf.as_mut_ptr(), req, &mut req), ERROR_SUCCESS);
+            assert!(crate::strings::from_wide(dir_buf.as_ptr()).contains("SechostUnitSvc"));
+
+            let mut key: HANDLE = null_mut();
+            assert_eq!(GetServiceRegistryStateKey(sh, 1, 0x2001F, &mut key), ERROR_SUCCESS);
+            assert!(!key.is_null());
+            assert_eq!(crate::advapi32::RegCloseKey(key), ERROR_SUCCESS);
+
+            UnsubscribeServiceChangeNotifications(sub);
+            assert_eq!(crate::advapi32::DeleteService(svc), TRUE);
+            assert_eq!(crate::advapi32::CloseServiceHandle(svc), TRUE);
+            assert_eq!(crate::advapi32::CloseServiceHandle(scm), TRUE);
         }
     }
 }

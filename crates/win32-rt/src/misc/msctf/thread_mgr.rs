@@ -1331,6 +1331,43 @@ pub(crate) fn text_services_started() -> bool {
     }
 }
 
+pub(crate) unsafe fn activate_text_services() -> HRESULT {
+    let manager = get_or_create_thread_mgr();
+    let mut client_id: TfClientId = 0;
+    let hr = tm_activate_impl(manager, &mut client_id, 0);
+    tm_release_common(manager);
+    hr
+}
+
+pub(crate) unsafe fn deactivate_text_services() -> HRESULT {
+    let Some(manager) = get_existing_thread_mgr() else {
+        return S_OK;
+    };
+    let active = (*manager)
+        .state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .activation_count
+        != 0;
+    let hr = if active {
+        tm_deactivate_impl(manager)
+    } else {
+        S_OK
+    };
+    tm_release_common(manager);
+    hr
+}
+
+pub(super) unsafe fn global_compartment_mgr(pp_comp_mgr: *mut *mut c_void) -> HRESULT {
+    if !valid_output(pp_comp_mgr) {
+        return E_INVALIDARG;
+    }
+    write_null_out(pp_comp_mgr);
+    let mgr = new_compartment_mgr_obj(Arc::clone(&*GLOBAL_COMPARTMENTS));
+    std::ptr::write_unaligned(pp_comp_mgr, mgr as *mut c_void);
+    S_OK
+}
+
 /// Returns an `AddRef`'d `ThreadMgrObj` for the calling Win32 thread, creating
 /// one if none is currently alive on that thread.
 pub(super) unsafe fn get_or_create_thread_mgr() -> *mut ThreadMgrObj {

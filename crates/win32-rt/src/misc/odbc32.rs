@@ -47,6 +47,8 @@ pub use catalog::*;
 // @exports SQLProcedures SQLProceduresA SQLProceduresW
 // @exports SQLTablePrivileges SQLTablePrivilegesA SQLTablePrivilegesW
 
+mod perf;
+
 // Wine 12 spells #86 without the C in ODBC. Keep the Windows name as
 // the ordinal owner and share its exact address with the spec spelling.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[crate::Export {
@@ -133,6 +135,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (76, "SQLSetStmtAttr"),
     (77, "SQLAllocHandleStd"),
     (78, "SQLBulkOperations"),
+    (79, "CloseODBCPerfData"),
+    (80, "CollectODBCPerfData"),
     (84, "ODBCGetTryWaitValue"),
     (86, "ODBCSetTryWaitValue"),
     (106, "SQLColAttributesW"),
@@ -235,6 +239,25 @@ pub unsafe extern "win64" fn ODBCGetTryWaitValue() -> u32 {
 pub unsafe extern "win64" fn ODBCSetTryWaitValue(seconds: u32) -> crate::types::BOOL {
     odbccp32::set_retry_wait_seconds(seconds);
     crate::types::TRUE
+}
+
+// Win32 Extensible Performance Counter provider exports (winperf.h:
+// PM_OPEN_PROC, PM_COLLECT_PROC, PM_CLOSE_PROC; ordinals #79 and #80).
+pub unsafe extern "win64" fn OpenODBCPerfData(lp_device_names: crate::types::LPCWSTR) -> u32 {
+    perf::open(lp_device_names)
+}
+
+pub unsafe extern "win64" fn CollectODBCPerfData(
+    lp_value_name: crate::types::LPCWSTR,
+    lpp_data: *mut *mut c_void,
+    lpcb_total_bytes: *mut u32,
+    lp_num_object_types: *mut u32,
+) -> u32 {
+    perf::collect(lp_value_name, lpp_data, lpcb_total_bytes, lp_num_object_types)
+}
+
+pub unsafe extern "win64" fn CloseODBCPerfData() -> u32 {
+    perf::close()
 }
 
 pub const SQL_SUCCESS: SQLRETURN = 0;
@@ -2458,6 +2481,7 @@ unsafe fn connect_with_params(
     };
     dbc.diag.clear();
     dbc.browse_driver = None;
+    let was_connected = dbc.connected;
     if dbc.sqlite_db != 0 {
         let old = dbc.sqlite_db;
         dbc.sqlite_db = raw_db as usize;
@@ -2471,6 +2495,9 @@ unsafe fn connect_with_params(
         dbc.connected = true;
         dbc.conn_str = full_conn_str;
         dbc.driver_name = drv.to_string();
+    }
+    if !was_connected {
+        perf::record_connect();
     }
     SQL_SUCCESS
 }
@@ -2795,6 +2822,7 @@ pub unsafe extern "win64" fn SQLDisconnect(hdbc: SQLHANDLE) -> SQLRETURN {
     }
     dbc.connected = false;
     dbc.sqlite_db = 0;
+    perf::record_disconnect();
     // SQLDisconnect frees child statements and explicit descriptors. No
     // cursor, bookmark or guest binding may survive a later reconnection.
     st.handles.retain(|_, child| match child {
@@ -6551,6 +6579,356 @@ pub(super) mod tests {
                     }
                 }
             });
+        }
+    }
+
+    #[test]
+    fn odbc_perf_data_ordinals_and_live_connection_counters() {
+        use crate::advapi32::{
+            RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegSetValueExW,
+        };
+        use crate::strings::to_wide_z;
+        use crate::types::err::{
+            ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+            ERROR_SUCCESS,
+        };
+        use crate::types::HANDLE;
+
+        const HKLM: HANDLE = 0x8000_0002usize as HANDLE;
+        const KEY_ALL_ACCESS: u32 = 0x000F_003F;
+        const REG_SZ: u32 = 1;
+        const REG_DWORD: u32 = 4;
+        const PERF_COUNTER_COUNTER: u32 = 0x1041_0400;
+        const PERF_COUNTER_RAWCOUNT: u32 = 0x0001_0000;
+
+        let open_p = crate::lookup("odbc32.dll", "OpenODBCPerfData").unwrap();
+        let close_p = crate::lookup("odbc32.dll", "CloseODBCPerfData").unwrap();
+        let collect_p = crate::lookup("odbc32.dll", "CollectODBCPerfData").unwrap();
+        assert!(!crate::is_wine_stub(open_p));
+        assert!(!crate::is_wine_stub(close_p));
+        assert!(!crate::is_wine_stub(collect_p));
+        assert_eq!(crate::lookup_ordinal("odbc32.dll", 79), Some(close_p));
+        assert_eq!(crate::lookup_ordinal("odbc32.dll", 80), Some(collect_p));
+
+        // Guard against leaking open count or registry keys if any assertion panics.
+        struct PerfCleanup {
+            opens: u32,
+        }
+        impl Drop for PerfCleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    for _ in 0..self.opens {
+                        CloseODBCPerfData();
+                    }
+                    let sub = to_wide_z(perf::PERF_REG_SUBKEY);
+                    let _ = RegDeleteKeyW(HKLM, sub.as_ptr());
+                }
+            }
+        }
+
+        unsafe {
+            let sub = to_wide_z(perf::PERF_REG_SUBKEY);
+            let _ = RegDeleteKeyW(HKLM, sub.as_ptr());
+            let mut cleanup = PerfCleanup { opens: 0 };
+
+            // Null output pointers must fail cleanly.
+            assert_eq!(
+                CollectODBCPerfData(
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+
+            // Without configured First Counter/First Help in HKLM, Open must fail honestly.
+            assert_eq!(OpenODBCPerfData(std::ptr::null()), ERROR_FILE_NOT_FOUND);
+
+            // Closed/unopened provider yields 0 bytes and 0 objects with ERROR_SUCCESS.
+            let mut raw = [0xAAu8; 768];
+            let mut ptr_out: *mut c_void = raw.as_mut_ptr().add(1).cast();
+            let mut bytes = 700u32;
+            let mut objs = 99u32;
+            assert_eq!(
+                CollectODBCPerfData(std::ptr::null(), &mut ptr_out, &mut bytes, &mut objs),
+                ERROR_SUCCESS
+            );
+            assert_eq!(bytes, 0);
+            assert_eq!(objs, 0);
+
+            // Configure invalid registry values and verify honest ERROR_INVALID_DATA rejection.
+            let mut hkey: HANDLE = std::ptr::null_mut();
+            assert_eq!(
+                RegCreateKeyExW(
+                    HKLM,
+                    sub.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    KEY_ALL_ACCESS,
+                    std::ptr::null_mut(),
+                    &mut hkey,
+                    std::ptr::null_mut(),
+                ),
+                ERROR_SUCCESS
+            );
+            let fc_name = to_wide_z("First Counter");
+            let fh_name = to_wide_z("First Help");
+            let lc_name = to_wide_z("Last Counter");
+            let lh_name = to_wide_z("Last Help");
+
+            // Wrong type (REG_SZ instead of REG_DWORD) -> ERROR_INVALID_DATA.
+            let bad_str = to_wide_z("4200");
+            assert_eq!(
+                RegSetValueExW(
+                    hkey,
+                    fc_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    bad_str.as_ptr().cast(),
+                    (bad_str.len() * 2) as u32,
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(OpenODBCPerfData(std::ptr::null()), ERROR_INVALID_DATA);
+
+            // Zero index -> ERROR_INVALID_DATA.
+            let zero = 0u32.to_le_bytes();
+            let fh_val = 4201u32.to_le_bytes();
+            assert_eq!(
+                RegSetValueExW(hkey, fc_name.as_ptr(), 0, REG_DWORD, zero.as_ptr(), 4),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                RegSetValueExW(hkey, fh_name.as_ptr(), 0, REG_DWORD, fh_val.as_ptr(), 4),
+                ERROR_SUCCESS
+            );
+            assert_eq!(OpenODBCPerfData(std::ptr::null()), ERROR_INVALID_DATA);
+
+            // Last Counter too small for 6 counters (< First Counter + 12) -> ERROR_INVALID_DATA.
+            let fc_val = 4200u32.to_le_bytes();
+            let bad_lc = 4210u32.to_le_bytes();
+            assert_eq!(
+                RegSetValueExW(hkey, fc_name.as_ptr(), 0, REG_DWORD, fc_val.as_ptr(), 4),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                RegSetValueExW(hkey, lc_name.as_ptr(), 0, REG_DWORD, bad_lc.as_ptr(), 4),
+                ERROR_SUCCESS
+            );
+            assert_eq!(OpenODBCPerfData(std::ptr::null()), ERROR_INVALID_DATA);
+
+            // Valid configured indices: First Counter = 4200, First Help = 4201, Last = +12.
+            let ok_lc = 4212u32.to_le_bytes();
+            let ok_lh = 4213u32.to_le_bytes();
+            assert_eq!(
+                RegSetValueExW(hkey, lc_name.as_ptr(), 0, REG_DWORD, ok_lc.as_ptr(), 4),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                RegSetValueExW(hkey, lh_name.as_ptr(), 0, REG_DWORD, ok_lh.as_ptr(), 4),
+                ERROR_SUCCESS
+            );
+            assert_eq!(RegCloseKey(hkey), ERROR_SUCCESS);
+
+            assert_eq!(OpenODBCPerfData(std::ptr::null()), ERROR_SUCCESS);
+            cleanup.opens += 1;
+
+            // Too-small buffer returns ERROR_MORE_DATA and zeros out lengths.
+            bytes = 64;
+            objs = 99;
+            assert_eq!(
+                CollectODBCPerfData(std::ptr::null(), &mut ptr_out, &mut bytes, &mut objs),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(bytes, 0);
+            assert_eq!(objs, 0);
+
+            // Foreign / Costly / unconfigured index (including legacy 2000) return 0 objects.
+            for query in ["Foreign \\\\REMOTE", "Costly", "2000", "99999"] {
+                let wq = to_wide_z(query);
+                bytes = 700;
+                objs = 77;
+                assert_eq!(
+                    CollectODBCPerfData(wq.as_ptr(), &mut ptr_out, &mut bytes, &mut objs),
+                    ERROR_SUCCESS
+                );
+                assert_eq!(bytes, 0);
+                assert_eq!(objs, 0);
+            }
+
+            let read_counters = |query: Option<&str>| -> (
+                perf::PERF_OBJECT_TYPE,
+                [perf::PERF_COUNTER_DEFINITION; 6],
+                perf::PERF_INSTANCE_DEFINITION,
+                String,
+                [u32; 6],
+            ) {
+                let wq = query.map(to_wide_z);
+                let qptr = wq.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+                let mut buf = [0xA5u8; 1024];
+                let start = buf.as_mut_ptr().add(1);
+                let mut cur: *mut c_void = start.cast();
+                let mut cb = 960u32;
+                let mut count = 0u32;
+                assert_eq!(
+                    CollectODBCPerfData(qptr, &mut cur, &mut cb, &mut count),
+                    ERROR_SUCCESS
+                );
+                assert_eq!(count, 1);
+                assert_eq!(cb % 8, 0);
+                assert_eq!(cur as usize, start as usize + cb as usize);
+                assert_eq!(buf[0], 0xA5);
+                assert_eq!(buf[1 + cb as usize], 0xA5);
+
+                let obj = std::ptr::read_unaligned(start as *const perf::PERF_OBJECT_TYPE);
+                assert_eq!(obj.TotalByteLength, cb);
+                assert_eq!(obj.DefinitionLength as usize, perf::PERF_DEFINITION_BYTES);
+                assert_eq!(obj.HeaderLength, 64);
+                assert_eq!(obj.NumCounters, 6);
+                assert_eq!(obj.NumInstances, 1);
+                assert_eq!(obj.CodePage, 0);
+
+                let mut defs = [std::mem::zeroed::<perf::PERF_COUNTER_DEFINITION>(); 6];
+                for i in 0..6 {
+                    defs[i] = std::ptr::read_unaligned(
+                        start.add(64 + i * 40) as *const perf::PERF_COUNTER_DEFINITION
+                    );
+                }
+
+                let inst_ptr = start.add(perf::PERF_DEFINITION_BYTES);
+                let inst = std::ptr::read_unaligned(inst_ptr as *const perf::PERF_INSTANCE_DEFINITION);
+                assert_eq!(inst.NameOffset, 24);
+                assert_eq!(inst.UniqueID, -1);
+                assert_eq!(inst.ByteLength % 8, 0);
+                assert!(inst.NameLength >= 4 && inst.NameLength % 2 == 0);
+                let name_ptr = inst_ptr.add(inst.NameOffset as usize);
+                let unit_count = (inst.NameLength as usize) / 2;
+                let mut units = Vec::with_capacity(unit_count);
+                for u in 0..unit_count {
+                    units.push(std::ptr::read_unaligned(name_ptr.add(u * 2) as *const u16));
+                }
+                assert_eq!(*units.last().unwrap(), 0);
+                let inst_name = String::from_utf16(&units[..units.len() - 1]).unwrap();
+                assert!(!inst_name.is_empty());
+                let pad_start = (inst.NameOffset + inst.NameLength) as usize;
+                for p in pad_start..inst.ByteLength as usize {
+                    assert_eq!(*inst_ptr.add(p), 0);
+                }
+
+                let block_ptr = inst_ptr.add(inst.ByteLength as usize);
+                let block_len = std::ptr::read_unaligned(block_ptr as *const u32);
+                assert_eq!(block_len, 32);
+                assert_eq!(
+                    perf::PERF_DEFINITION_BYTES + inst.ByteLength as usize + 32,
+                    cb as usize
+                );
+                let mut vals = [0u32; 6];
+                for i in 0..6 {
+                    vals[i] = std::ptr::read_unaligned(block_ptr.add(4 + i * 4) as *const u32);
+                }
+                (obj, defs, inst, inst_name, vals)
+            };
+
+            let (obj0, defs0, _, _, base) = read_counters(Some("Global"));
+            assert_eq!(obj0.ObjectNameTitleIndex, 4200);
+            assert_eq!(obj0.ObjectHelpTitleIndex, 4201);
+            for i in 0..6 {
+                assert_eq!(defs0[i].CounterNameTitleIndex, 4200 + ((i + 1) * 2) as u32);
+                assert_eq!(defs0[i].CounterHelpTitleIndex, 4201 + ((i + 1) * 2) as u32);
+                let expected_type = if i < 4 {
+                    PERF_COUNTER_COUNTER
+                } else {
+                    PERF_COUNTER_RAWCOUNT
+                };
+                assert_eq!(defs0[i].CounterType, expected_type);
+                assert_eq!(defs0[i].CounterSize, 4);
+                assert_eq!(defs0[i].CounterOffset, (4 + i * 4) as u32);
+            }
+            assert_eq!(base[1], 0);
+            assert_eq!(base[3], 0);
+            assert_eq!(base[5], 0);
+
+            // Allocate ENV + DBC -> unconnected DBC is NOT a pooled free connection; free stays 0.
+            let mut env: SQLHANDLE = std::ptr::null_mut();
+            let mut dbc: SQLHANDLE = std::ptr::null_mut();
+            assert_eq!(
+                SQLAllocHandle(SQL_HANDLE_ENV, std::ptr::null_mut(), &mut env),
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                SQLSetEnvAttr(env, SQL_ATTR_ODBC_VERSION, SQL_OV_ODBC3 as SQLPOINTER, 0),
+                SQL_SUCCESS
+            );
+            assert_eq!(SQLAllocHandle(SQL_HANDLE_DBC, env, &mut dbc), SQL_SUCCESS);
+            let (_, _, _, _, after_alloc) = read_counters(Some("100 4200 900"));
+            assert_eq!(after_alloc[4], base[4]);
+            assert_eq!(after_alloc[5], 0);
+
+            // Connect -> hard_connects +1, active +1, soft/free remain 0.
+            let conn = b"Driver={SQLite3 ODBC Driver};Database=:memory:\0";
+            assert_eq!(
+                SQLDriverConnect(
+                    dbc,
+                    std::ptr::null_mut(),
+                    conn.as_ptr(),
+                    SQL_NTS as SQLSMALLINT,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0
+                ),
+                SQL_SUCCESS
+            );
+            let (_, _, _, _, after_conn) = read_counters(None);
+            assert_eq!(after_conn[0], base[0] + 1);
+            assert_eq!(after_conn[1], 0);
+            assert_eq!(after_conn[4], base[4] + 1);
+            assert_eq!(after_conn[5], 0);
+
+            // Disconnect -> hard_disconnects +1, active back to baseline, soft/free remain 0.
+            assert_eq!(SQLDisconnect(dbc), SQL_SUCCESS);
+            let (_, _, _, _, after_disc) = read_counters(None);
+            assert_eq!(after_disc[2], base[2] + 1);
+            assert_eq!(after_disc[3], 0);
+            assert_eq!(after_disc[4], base[4]);
+            assert_eq!(after_disc[5], 0);
+
+            assert_eq!(SQLFreeHandle(SQL_HANDLE_DBC, dbc), SQL_SUCCESS);
+            assert_eq!(SQLFreeHandle(SQL_HANDLE_ENV, env), SQL_SUCCESS);
+
+            // Close and verify collect returns 0 objects, and deleting First Counter makes re-open fail.
+            assert_eq!(CloseODBCPerfData(), ERROR_SUCCESS);
+            cleanup.opens -= 1;
+            bytes = 700;
+            objs = 11;
+            let q_global = to_wide_z("Global");
+            assert_eq!(
+                CollectODBCPerfData(q_global.as_ptr(), &mut ptr_out, &mut bytes, &mut objs),
+                ERROR_SUCCESS
+            );
+            assert_eq!(bytes, 0);
+            assert_eq!(objs, 0);
+
+            let mut del_key: HANDLE = std::ptr::null_mut();
+            assert_eq!(
+                RegCreateKeyExW(
+                    HKLM,
+                    sub.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    KEY_ALL_ACCESS,
+                    std::ptr::null_mut(),
+                    &mut del_key,
+                    std::ptr::null_mut(),
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(RegDeleteValueW(del_key, fc_name.as_ptr()), ERROR_SUCCESS);
+            assert_eq!(RegCloseKey(del_key), ERROR_SUCCESS);
+            assert_eq!(OpenODBCPerfData(std::ptr::null()), ERROR_FILE_NOT_FOUND);
         }
     }
 }

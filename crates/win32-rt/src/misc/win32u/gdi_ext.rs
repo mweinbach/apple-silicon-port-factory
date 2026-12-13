@@ -5,7 +5,7 @@
 use crate::misc::gdi32::{self, guest_buffer};
 use crate::types::{err, BOOL, FALSE, LPCWSTR, TRUE};
 
-mod engine;
+pub(super) mod engine;
 pub use engine::*;
 mod objects;
 pub use objects::*;

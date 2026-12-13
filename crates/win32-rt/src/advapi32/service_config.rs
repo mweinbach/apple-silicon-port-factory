@@ -217,6 +217,8 @@ unsafe fn change(
         }
     }
     *entry.config.lock().unwrap() = cfg;
+    drop(table);
+    super::service_notify::notify_property_change(&entry);
     Ok(())
 }
 
@@ -289,6 +291,9 @@ unsafe fn change2(handle: HANDLE, level: u32, info: *const c_void, wide: bool) -
         // automatic-start settings. Other level IDs have no local schema.
         _ => return Err(124), // ERROR_INVALID_LEVEL
     }
+    drop(cfg);
+    drop(table);
+    super::service_notify::notify_property_change(&entry);
     Ok(())
 }
 

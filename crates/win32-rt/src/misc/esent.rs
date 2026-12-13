@@ -14,7 +14,7 @@
 //! `JetMove`, `JetDelete`, `JetBeginTransaction*`, `JetCommitTransaction`,
 //! `JetRollback`, etc.).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::AtomicU64;
@@ -171,6 +171,84 @@ pub use callbacks::{
     JetSetLS,
 };
 
+mod storage;
+
+mod backup;
+// @exports JetBackup JetBackupA JetBackupW
+// @exports JetBackupInstance JetBackupInstanceA JetBackupInstanceW
+// @exports JetStopBackup JetStopBackupInstance
+// @exports JetRestore JetRestoreA JetRestoreW
+// @exports JetRestore2 JetRestore2A JetRestore2W
+// @exports JetRestoreInstance JetRestoreInstanceA JetRestoreInstanceW
+// @exports JetBeginExternalBackup JetBeginExternalBackupInstance
+// @exports JetEndExternalBackup JetEndExternalBackupInstance JetEndExternalBackupInstance2
+// @exports JetGetAttachInfo JetGetAttachInfoA JetGetAttachInfoW
+// @exports JetGetAttachInfoInstance JetGetAttachInfoInstanceA JetGetAttachInfoInstanceW
+// @exports JetGetLogInfo JetGetLogInfoA JetGetLogInfoW
+// @exports JetGetLogInfoInstance JetGetLogInfoInstanceA JetGetLogInfoInstanceW
+// @exports JetGetLogInfoInstance2 JetGetLogInfoInstance2A JetGetLogInfoInstance2W
+// @exports JetGetTruncateLogInfoInstance JetGetTruncateLogInfoInstanceA JetGetTruncateLogInfoInstanceW
+// @exports JetTruncateLog JetTruncateLogInstance
+// @exports JetOpenFile JetOpenFileA JetOpenFileW
+// @exports JetOpenFileInstance JetOpenFileInstanceA JetOpenFileInstanceW
+// @exports JetReadFile JetReadFileInstance
+// @exports JetCloseFile JetCloseFileInstance
+// @exports JetExternalRestore JetExternalRestoreA JetExternalRestoreW
+// @exports JetExternalRestore2 JetExternalRestore2A JetExternalRestore2W
+pub use backup::{
+    JetBackup, JetBackupA, JetBackupW,
+    JetBackupInstance, JetBackupInstanceA, JetBackupInstanceW,
+    JetStopBackup, JetStopBackupInstance,
+    JetRestore, JetRestoreA, JetRestoreW,
+    JetRestore2, JetRestore2A, JetRestore2W,
+    JetRestoreInstance, JetRestoreInstanceA, JetRestoreInstanceW,
+    JetBeginExternalBackup, JetBeginExternalBackupInstance,
+    JetEndExternalBackup, JetEndExternalBackupInstance, JetEndExternalBackupInstance2,
+    JetGetAttachInfo, JetGetAttachInfoA, JetGetAttachInfoW,
+    JetGetAttachInfoInstance, JetGetAttachInfoInstanceA, JetGetAttachInfoInstanceW,
+    JetGetLogInfo, JetGetLogInfoA, JetGetLogInfoW,
+    JetGetLogInfoInstance, JetGetLogInfoInstanceA, JetGetLogInfoInstanceW,
+    JetGetLogInfoInstance2, JetGetLogInfoInstance2A, JetGetLogInfoInstance2W,
+    JetGetTruncateLogInfoInstance, JetGetTruncateLogInfoInstanceA, JetGetTruncateLogInfoInstanceW,
+    JetTruncateLog, JetTruncateLogInstance,
+    JetOpenFile, JetOpenFileA, JetOpenFileW,
+    JetOpenFileInstance, JetOpenFileInstanceA, JetOpenFileInstanceW,
+    JetReadFile, JetReadFileInstance,
+    JetCloseFile, JetCloseFileInstance,
+    JetExternalRestore, JetExternalRestoreA, JetExternalRestoreW,
+    JetExternalRestore2, JetExternalRestore2A, JetExternalRestore2W,
+};
+
+mod snapshot;
+// @exports JetOSSnapshotPrepare JetOSSnapshotPrepareInstance
+// @exports JetOSSnapshotFreeze JetOSSnapshotFreezeA JetOSSnapshotFreezeW
+// @exports JetOSSnapshotGetFreezeInfo JetOSSnapshotGetFreezeInfoA JetOSSnapshotGetFreezeInfoW
+// @exports JetOSSnapshotThaw JetOSSnapshotTruncateLog JetOSSnapshotTruncateLogInstance
+// @exports JetOSSnapshotEnd JetOSSnapshotAbort
+pub use snapshot::{
+    JetOSSnapshotPrepare, JetOSSnapshotPrepareInstance,
+    JetOSSnapshotFreeze, JetOSSnapshotFreezeA, JetOSSnapshotFreezeW,
+    JetOSSnapshotGetFreezeInfo, JetOSSnapshotGetFreezeInfoA, JetOSSnapshotGetFreezeInfoW,
+    JetOSSnapshotThaw, JetOSSnapshotTruncateLog, JetOSSnapshotTruncateLogInstance,
+    JetOSSnapshotEnd, JetOSSnapshotAbort,
+};
+
+mod maintenance;
+// @exports JetCompact JetCompactA JetCompactW
+// @exports JetDefragment JetDefragmentA JetDefragmentW
+// @exports JetDefragment2 JetDefragment2A JetDefragment2W
+// @exports JetDefragment3 JetDefragment3A JetDefragment3W
+// @exports JetComputeStats JetGetCursorInfo JetGetInstanceMiscInfo
+// @exports JetGetThreadStats
+pub use maintenance::{
+    JetCompact, JetCompactA, JetCompactW,
+    JetDefragment, JetDefragmentA, JetDefragmentW,
+    JetDefragment2, JetDefragment2A, JetDefragment2W,
+    JetDefragment3, JetDefragment3A, JetDefragment3W,
+    JetComputeStats, JetGetCursorInfo, JetGetInstanceMiscInfo,
+    JetGetThreadStats,
+};
+
 // Win64 assigns a slot each to cbDataMost and grbit. Darwin would
 // otherwise pack these two DWORDs into the same stack slot.
 crate::win64_bridge!(fn JetEnumerateColumns(
@@ -323,6 +401,7 @@ struct JetTable {
     auto_increment: Arc<AtomicU64>,
     next_index: u32,
     indexes: Vec<index::Index>,
+    stats_pages: u32,
     revision: u64,
 }
 
@@ -346,6 +425,7 @@ impl JetTable {
             auto_increment: Arc::new(AtomicU64::new(1)),
             next_index: 1,
             indexes: Vec::new(),
+            stats_pages: 0,
             revision: 0,
         }
     }
@@ -369,6 +449,14 @@ struct JetInstance {
     params_str: HashMap<u32, String>,
     revision: u64,
     databases: Arc<transaction::Catalog>, // uppercased path -> db
+    signature: [u8; 28],
+    log_gen_low: u32,
+    log_gen_high: u32,
+    backup_active: bool,
+    backup_abort: bool,
+    ext_backup: Option<backup::ExternalBackup>,
+    defrag_active: HashSet<String>,
+    frozen_by_snapshot: Option<usize>,
 }
 
 struct JetSession {
@@ -393,11 +481,14 @@ struct JetCursor {
 
 struct EsentState {
     callbacks: callbacks::Callbacks,
+    snapshots: snapshot::SnapshotState,
     next_instance: JET_INSTANCE,
     next_sesid: JET_SESID,
     next_dbid: JET_DBID,
     next_tx: u32,
     next_tableid: JET_TABLEID,
+    next_file_handle: usize,
+    next_sig_seed: u32,
     default_instance: Option<JET_INSTANCE>,
     global_params_num: HashMap<u32, usize>,
     global_params_str: HashMap<u32, String>,
@@ -410,11 +501,14 @@ impl EsentState {
     fn new() -> Self {
         Self {
             callbacks: callbacks::Callbacks::default(),
+            snapshots: snapshot::SnapshotState::default(),
             next_instance: 0xE5E0_0001,
             next_sesid: 0xE5E1_0001,
             next_dbid: 1,
             next_tx: 1,
             next_tableid: 0xE5E2_0001,
+            next_file_handle: 0xE5E3_0001,
+            next_sig_seed: 1,
             default_instance: None,
             global_params_num: HashMap::new(),
             global_params_str: HashMap::new(),
@@ -422,6 +516,37 @@ impl EsentState {
             sessions: HashMap::new(),
             cursors: HashMap::new(),
         }
+    }
+
+    fn alloc_instance(&mut self, name: String, display_name: String) -> JET_INSTANCE {
+        let id = self.next_instance;
+        self.next_instance = self.next_instance.wrapping_add(1).max(1);
+        let seed = self.next_sig_seed;
+        self.next_sig_seed = seed.wrapping_add(1).max(1);
+        self.instances.insert(
+            id,
+            JetInstance {
+                name,
+                display_name,
+                initialized: false,
+                params_num: HashMap::new(),
+                params_str: HashMap::new(),
+                revision: 0,
+                databases: Arc::new(HashMap::new()),
+                signature: maintenance::make_instance_signature(seed),
+                log_gen_low: 1,
+                log_gen_high: 1,
+                backup_active: false,
+                backup_abort: false,
+                ext_backup: None,
+                defrag_active: HashSet::new(),
+                frozen_by_snapshot: None,
+            },
+        );
+        if self.default_instance.is_none() {
+            self.default_instance = Some(id);
+        }
+        id
     }
 
     fn resolve_instance(&self, inst: JET_INSTANCE) -> Option<JET_INSTANCE> {
@@ -506,23 +631,7 @@ fn create_instance_inner(
     {
         return Err(JET_errInstanceNameInUse);
     }
-    let id = st.next_instance;
-    st.next_instance = st.next_instance.wrapping_add(1).max(1);
-    st.instances.insert(
-        id,
-        JetInstance {
-            name,
-            display_name: display,
-            initialized: false,
-            params_num: HashMap::new(),
-            params_str: HashMap::new(),
-            revision: 0,
-            databases: Arc::new(HashMap::new()),
-        },
-    );
-    if st.default_instance.is_none() {
-        st.default_instance = Some(id);
-    }
+    let id = st.alloc_instance(name, display);
     Ok(id)
 }
 
@@ -617,22 +726,7 @@ pub unsafe extern "win64" fn JetInit3W(
     let inst_id = if let Some(existing) = st.resolve_instance(req) {
         existing
     } else {
-        let id = st.next_instance;
-        st.next_instance = st.next_instance.wrapping_add(1).max(1);
-        st.instances.insert(
-            id,
-            JetInstance {
-                name: "default".to_string(),
-                display_name: "default".to_string(),
-                initialized: false,
-                params_num: HashMap::new(),
-                params_str: HashMap::new(),
-                revision: 0,
-                databases: Arc::new(HashMap::new()),
-            },
-        );
-        st.default_instance = Some(id);
-        id
+        st.alloc_instance("default".to_string(), "default".to_string())
     };
     if let Some(inst) = st.instances.get_mut(&inst_id) {
         inst.initialized = true;
@@ -676,6 +770,7 @@ pub unsafe extern "win64" fn JetTerm2(instance: JET_INSTANCE, _grbit: JET_GRBIT)
         return JET_errSuccess;
     };
     st.instances.remove(&id);
+    st.snapshots.on_instance_terminated(id);
     let dead_sessions: Vec<JET_SESID> = st
         .sessions
         .iter()
@@ -1431,7 +1526,7 @@ unsafe fn table_info(
             grbit: u32::from(!c.read_only), // JET_bitTableInfoUpdatable
             flags: 0,
             records: tbl.records.len() as u32,
-            pages: 0,
+            pages: tbl.stats_pages,
         }),
         1 => jet_name_out(out, cb, &tbl.name, wide), // JET_TblInfoName
         2 => jet_info_out(out, cb, [c.dbid, c.dbid]), // JET_TblInfoDbid
@@ -1648,7 +1743,11 @@ pub unsafe extern "win64" fn JetUpdate(
     cb_bookmark: u32,
     pcb_actual: *mut u32,
 ) -> JET_ERR {
-    navigation::update(sesid, tableid, pv_bookmark, cb_bookmark, pcb_actual)
+    let rc = navigation::update(sesid, tableid, pv_bookmark, cb_bookmark, pcb_actual);
+    if rc >= 0 {
+        maintenance::record_dirty(1);
+    }
+    rc
 }
 
 pub unsafe extern "win64" fn JetUpdate2(
@@ -1672,7 +1771,11 @@ pub unsafe extern "win64" fn JetRetrieveColumn(
     grbit: JET_GRBIT,
     pretinfo: *mut c_void,
 ) -> JET_ERR {
-    columns::get_one(sesid, tableid, columnid, pv_data, cb_data, pcb_actual, grbit, pretinfo)
+    let rc = columns::get_one(sesid, tableid, columnid, pv_data, cb_data, pcb_actual, grbit, pretinfo);
+    if rc >= 0 {
+        maintenance::record_read(1);
+    }
+    rc
 }
 
 pub unsafe extern "win64" fn JetMove(
@@ -1681,11 +1784,19 @@ pub unsafe extern "win64" fn JetMove(
     c_row: i32,
     grbit: JET_GRBIT,
 ) -> JET_ERR {
-    navigation::move_cursor(sesid, tableid, c_row, grbit)
+    let rc = navigation::move_cursor(sesid, tableid, c_row, grbit);
+    if rc >= 0 {
+        maintenance::record_read(1);
+    }
+    rc
 }
 
 pub unsafe extern "win64" fn JetDelete(sesid: JET_SESID, tableid: JET_TABLEID) -> JET_ERR {
-    navigation::delete(sesid, tableid)
+    let rc = navigation::delete(sesid, tableid);
+    if rc >= 0 {
+        maintenance::record_dirty(1);
+    }
+    rc
 }
 
 pub unsafe extern "win64" fn JetMakeKey(
@@ -2035,4 +2146,5 @@ mod tests {
     }
 
     include!("esent/store_tests.rs");
+    include!("esent/backup_tests.rs");
 }

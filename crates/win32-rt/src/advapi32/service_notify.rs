@@ -13,11 +13,12 @@ use super::{
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, SERVICE_STATUS,
     SERVICE_STATUS_PROCESS,
 };
-use crate::kernel32::{memory::inaccessible, threadpool::valid_callback};
+use crate::kernel32::{memory::inaccessible, threadpool::{self, valid_callback}};
 use crate::thread::{self, ThreadObj};
-use crate::types::{err::ERROR_NOT_SUPPORTED, HANDLE};
+use crate::types::err::{ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED};
+use crate::types::HANDLE;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::thread::ThreadId;
 
 const SERVICE_QUERY_STATUS: u32 = 4;
@@ -138,7 +139,12 @@ pub(super) fn update(entry: &ServiceEntry, status: SERVICE_STATUS) {
         std::mem::replace(&mut *current, status)
     };
     if !all.removed && status.dwCurrentState != old.dwCurrentState {
-        broadcast(&mut all, status, state_bit(status.dwCurrentState));
+        let bit = state_bit(status.dwCurrentState);
+        broadcast(&mut all, status, bit);
+        drop(all);
+        if bit != 0 {
+            notify_change(SC_EVENT_STATUS_CHANGE, Some(entry.sequence), bit);
+        }
     }
 }
 
@@ -147,6 +153,188 @@ pub(super) fn removed(entry: &ServiceEntry) {
     all.removed = true;
     let status = *entry.status.lock().unwrap();
     broadcast(&mut all, status, SERVICE_NOTIFY_DELETE_PENDING);
+    drop(all);
+    notify_change(
+        SC_EVENT_STATUS_CHANGE,
+        Some(entry.sequence),
+        SERVICE_NOTIFY_DELETE_PENDING,
+    );
+}
+
+// SubscribeServiceChangeNotifications / UnsubscribeServiceChangeNotifications
+// (winsvc.h / sechost.dll, Win8+): process-local subscriptions for database,
+// property, and status changes delivered via the guest threadpool.
+const SC_EVENT_DATABASE_CHANGE: u32 = 0;
+const SC_EVENT_PROPERTY_CHANGE: u32 = 1;
+const SC_EVENT_STATUS_CHANGE: u32 = 2;
+const SERVICE_QUERY_CONFIG: u32 = 1;
+
+struct ChangeSubState {
+    active: bool,
+    running: Vec<ThreadId>,
+}
+
+struct ChangeSub {
+    event_type: u32,
+    target_sequence: Option<u32>,
+    callback: usize,
+    context: usize,
+    state: Mutex<ChangeSubState>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct ChangeRegistry {
+    next: usize,
+    subs: BTreeMap<usize, Arc<ChangeSub>>,
+}
+
+static CHANGE_SUBS: LazyLock<Mutex<ChangeRegistry>> = LazyLock::new(Mutex::default);
+
+pub(super) fn notify_database_change(dw_notify: u32) {
+    notify_change(SC_EVENT_DATABASE_CHANGE, None, dw_notify);
+}
+
+pub(super) fn notify_property_change(entry: &ServiceEntry) {
+    notify_change(SC_EVENT_PROPERTY_CHANGE, Some(entry.sequence), 0);
+}
+
+fn notify_change(event_type: u32, target_sequence: Option<u32>, dw_notify: u32) {
+    let matched: Vec<Arc<ChangeSub>> = {
+        let reg = CHANGE_SUBS.lock().unwrap();
+        reg.subs
+            .values()
+            .filter(|sub| sub.event_type == event_type && sub.target_sequence == target_sequence)
+            .cloned()
+            .collect()
+    };
+    for sub in matched {
+        if !sub.state.lock().unwrap().active {
+            continue;
+        }
+        threadpool::submit(Box::new(move || {
+            let tid = std::thread::current().id();
+            {
+                let mut st = sub.state.lock().unwrap();
+                if !st.active {
+                    return;
+                }
+                st.running.push(tid);
+            }
+            struct Guard(Arc<ChangeSub>, ThreadId);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    let mut st = self.0.state.lock().unwrap();
+                    if let Some(pos) = st.running.iter().position(|&id| id == self.1) {
+                        st.running.swap_remove(pos);
+                    }
+                    self.0.done.notify_all();
+                }
+            }
+            let _guard = Guard(Arc::clone(&sub), tid);
+            if valid_callback(sub.callback) {
+                unsafe {
+                    crate::call_guest8(
+                        sub.callback,
+                        dw_notify as u64,
+                        sub.context as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+            }
+        }));
+    }
+}
+
+pub(crate) unsafe fn subscribe_change(
+    handle: HANDLE,
+    event_type: u32,
+    callback: usize,
+    context: usize,
+    subscription_out: *mut HANDLE,
+) -> u32 {
+    if subscription_out.is_null()
+        || inaccessible(subscription_out as usize, 8, true).is_some()
+        || !valid_callback(callback)
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let target_sequence = match event_type {
+        SC_EVENT_DATABASE_CHANGE => {
+            let Some(scm) = handles::get_as::<ScmObj>(handle) else {
+                return ERROR_INVALID_HANDLE;
+            };
+            if !super::service_query::may_read(scm.access, SC_MANAGER_ENUMERATE_SERVICE) {
+                return ERROR_ACCESS_DENIED;
+            }
+            None
+        }
+        SC_EVENT_PROPERTY_CHANGE => {
+            let Some(svc) = handles::get_as::<ServiceHandleObj>(handle) else {
+                return ERROR_INVALID_HANDLE;
+            };
+            if !super::service_query::may_read(svc.access, SERVICE_QUERY_CONFIG) {
+                return ERROR_ACCESS_DENIED;
+            }
+            Some(svc.entry.sequence)
+        }
+        SC_EVENT_STATUS_CHANGE => {
+            let Some(svc) = handles::get_as::<ServiceHandleObj>(handle) else {
+                return ERROR_INVALID_HANDLE;
+            };
+            if !super::service_query::may_read(svc.access, SERVICE_QUERY_STATUS) {
+                return ERROR_ACCESS_DENIED;
+            }
+            Some(svc.entry.sequence)
+        }
+        _ => return ERROR_INVALID_PARAMETER,
+    };
+    let mut reg = CHANGE_SUBS.lock().unwrap();
+    if reg.subs.len() >= 4096 {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    let Some(id) = reg.next.checked_add(1) else {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    };
+    reg.next = id;
+    let key = 0x5343_0000_0000usize | id;
+    reg.subs.insert(
+        key,
+        Arc::new(ChangeSub {
+            event_type,
+            target_sequence,
+            callback,
+            context,
+            state: Mutex::new(ChangeSubState {
+                active: true,
+                running: Vec::new(),
+            }),
+            done: Condvar::new(),
+        }),
+    );
+    drop(reg);
+    subscription_out.write_unaligned(key as HANDLE);
+    ERROR_SUCCESS
+}
+
+pub(crate) unsafe fn unsubscribe_change(subscription: HANDLE) {
+    if subscription.is_null() {
+        return;
+    }
+    let sub = CHANGE_SUBS.lock().unwrap().subs.remove(&(subscription as usize));
+    if let Some(sub) = sub {
+        let current = std::thread::current().id();
+        let mut st = sub.state.lock().unwrap();
+        st.active = false;
+        while st.running.iter().any(|&id| id != current) {
+            st = sub.done.wait(st).unwrap();
+        }
+    }
 }
 
 pub(super) fn close(handle: HANDLE, svc: &ServiceHandleObj) -> bool {
