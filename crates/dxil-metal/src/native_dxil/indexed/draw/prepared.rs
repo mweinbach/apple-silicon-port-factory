@@ -381,7 +381,15 @@ pub(in crate::native_dxil) fn emit(
     }
     plan.prepared_single_lines = filters.single_lines;
     plan.prepared_gradients = true;
+    let last_indices = if passes.coordinate_clamps {
+        plan.prepare_last_indices(ir, changes)
+    } else {
+        Vec::new()
+    };
     let emitted = graphics.emit(s, ir, plan, &entries.fragment, false);
+    for id in last_indices {
+        plan.coordinate_clamps.remove(&id);
+    }
     plan.prepared_gradients = false;
     plan.quad_read_loops.clear_prepared();
     plan.prepared_regions.clear();
