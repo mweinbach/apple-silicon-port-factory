@@ -188,7 +188,7 @@ impl Tr<'_> {
     /// least one ordinary iteration to publish flags, destinations and VEX
     /// side effects. Reject zero before c - 1 can wrap. The three low bits
     /// of XBUD carry register state and survive the exact multiple-of-8 debit.
-    fn reduction_span(&mut self, wide: bool, c: u32) -> usize {
+    pub(super) fn reduction_span(&mut self, wide: bool, c: u32) -> usize {
         let cost = self.budget_len as u64 * 8;
         self.a.mov_imm(true, T0, cost);
         self.a.addsub_rr(true, true, true, ZR, XBUD, T0, 0);

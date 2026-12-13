@@ -386,3 +386,106 @@ fn packed_progressions_require_every_lane_to_agree_with_real_roundings() {
         }
     }
 }
+
+#[test]
+fn packed_series_require_invariant_operands_and_exact_conversions() {
+    let _reset = Reset;
+    jit::test_set_knobs(jit::TestKnobs {
+        fast_nan: Some(false),
+        xmm_pin: Some(true),
+        xmmreg: Some(true),
+        aot_opt: Some(true),
+        ..jit::TestKnobs::NONE
+    });
+    let pack = |words: [u32; 4]| {
+        words
+            .into_iter()
+            .rev()
+            .fold(0u128, |v, x| v << 32 | u128::from(x))
+    };
+    let floats = |xs: [f32; 4]| pack(xs.map(f32::to_bits));
+    for case in 0..10 {
+        let bytes = loop_bytes(case & 1 == 0, |a| match case {
+            0..=4 => {
+                a.movaps(xmm0, if case == 4 { xmm3 } else { xmm1 }).unwrap();
+                match case {
+                    0 => a.dpps(xmm0, xmm2, 0xff),
+                    1 => a.dpps(xmm0, xmm2, 0x6a),
+                    2 => a.haddps(xmm0, xmm2),
+                    _ => a.hsubps(xmm0, xmm2),
+                }
+                .unwrap();
+                a.addps(xmm3, xmm0).unwrap();
+                if case != 3 {
+                    a.movaps(xmm0, xmm3).unwrap();
+                }
+            }
+            5 | 6 => {
+                a.addps(xmm0, xmm3).unwrap();
+                a.maxps(xmm0, xmm1).unwrap();
+                a.minps(xmm0, if case == 5 { xmm2 } else { xmm0 }).unwrap();
+            }
+            _ => {
+                a.cvtdq2ps(xmm0, xmm0).unwrap();
+                if case == 8 {
+                    a.subps(xmm0, xmm1).unwrap();
+                    a.cvtps2dq(xmm0, xmm0).unwrap();
+                } else {
+                    a.addps(xmm0, if case == 7 { xmm1 } else { xmm0 }).unwrap();
+                    a.cvttps2dq(xmm0, xmm0).unwrap();
+                }
+            }
+        });
+        let mut native = Native::compile(&bytes);
+        // SAFETY: Batch and guest code outlive the JIT and AOT runs.
+        let mut batch = unsafe { VerifyAotBatch::build(&[native.ip], 1) }.unwrap();
+        unsafe { batch.apply_intra_links() };
+        let (enter, entry) = batch.block_entry(native.ip).unwrap();
+        for (stub, code) in [(None, native.code), (Some(enter), entry)] {
+            native.enter = stub;
+            native.code = code;
+            vector_tests::with_upper_state(|mut cpu| {
+                for rc in 0..4 {
+                    for flush in [0, 0x8040] {
+                        cpu.jx.mxcsr = 0x1f80 | (rc << 13) | flush;
+                        let _guard = unsafe { GuestFpcrGuard::enter(&raw const cpu.jx.mxcsr) };
+                        for i in 0..8 {
+                            cpu.xmm[0] = if case < 7 {
+                                floats([-11., 0., 0.75, 11.])
+                            } else {
+                                pack([0xffff_ffee, 0, 3, 1539])
+                            };
+                            cpu.xmm[1] = floats([1., 2., -3., 4.]);
+                            cpu.xmm[2] = floats([3., 5., 0.25, 10.]);
+                            cpu.xmm[3] = floats([0.125, -0.25, 0.5, 1.]);
+                            match i {
+                                1 => cpu.xmm[1] = floats([0.5, -2.25, 0., 0.0625]),
+                                2 => cpu.xmm[1] = floats([65536., -65535., -1., 1.]),
+                                3 => {
+                                    cpu.xmm[0] =
+                                        pack([0x100_0000, 0xff00_0001, 0x7fff_ffff, 0x8000_0000])
+                                }
+                                4 => cpu.xmm[1] = pack([1, 0x8000_0000, 0x7fc0_4567, 0]),
+                                5 => cpu.xmm[3] = pack([0xff80_0999, 0x8000_0000, 0, 0x7f80_0000]),
+                                6 => {
+                                    cpu.xmm[0] =
+                                        pack([0xffff_f000, 0xff00_0001, 0x00ff_fffe, 0x7fff_fff0])
+                                }
+                                7 => {
+                                    cpu.xmm[2] = floats([0., -0., f32::NEG_INFINITY, f32::INFINITY])
+                                }
+                                _ => {}
+                            }
+                            for n in [1u32, 7, 255, 257, 259, 527] {
+                                cpu.gpr[9] = n.into();
+                                native.check(&cpu, n);
+                            }
+                            cpu.gpr[9] = u64::MAX;
+                            native.check_partial(&cpu, 257 * native.ops.len() as i64 + 1);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}

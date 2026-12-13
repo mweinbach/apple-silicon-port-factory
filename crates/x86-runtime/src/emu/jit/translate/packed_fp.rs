@@ -1,6 +1,8 @@
 //! Strict packed arithmetic in a bounded register loop. Every lane goes
 //! through every guest operation, in order, under the current FPCR.
 
+mod series;
+
 use super::*;
 use crate::emu::jit::xmm::{xh, yh};
 
@@ -8,7 +10,13 @@ impl Tr<'_> {
     pub(super) fn batch_packed_fp(&mut self, end: usize, wide: bool, count: u32) -> bool {
         use fast::*;
         let ops = &self.ops[..end];
-        if self.fast_nan || ops[0].kind != K_VFP_RR || self.live[0] != 0 {
+        if self.fast_nan || self.live[0] != 0 {
+            return false;
+        }
+        if self.packed_series(end, wide, count) {
+            return true;
+        }
+        if ops[0].kind != K_VFP_RR {
             return false;
         }
         let mode = ops[0].w & 3;
