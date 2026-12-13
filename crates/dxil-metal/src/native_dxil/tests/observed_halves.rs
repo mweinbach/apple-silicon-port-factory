@@ -1,0 +1,154 @@
+use super::*;
+use ir::{Op, Shader};
+
+pub(super) const CODE: &[u8] = include_bytes!("../fixtures/observed_halves.dxil");
+
+#[test]
+fn only_discard_unobservable_nan_payloads() {
+    assert!(!Passes::NONE.observed_halves);
+    assert_eq!(
+        Passes::default().observed_halves,
+        cfg!(feature = "experimental-observed-halves")
+    );
+    let opts = CompileOptions::default();
+    for addresses in [false, true] {
+        let rs = numeric_root(addresses);
+        let req = CompileRequest::new(CODE, Some(&rs), &opts);
+        for base in [Passes::NONE, Passes::default()] {
+            let compile = |observed_halves| {
+                inspect(
+                    &req,
+                    Passes {
+                        observed_halves,
+                        ..base
+                    },
+                )
+                .unwrap()
+            };
+            let mut trial = compile(true);
+            let control = compile(false);
+            assert_eq!(
+                trial
+                    .translation
+                    .msl
+                    .matches(" = pf_observed_half(")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                trial.translation.msl.matches(" = pf_unpack_half(").count(),
+                1
+            );
+            let proof: Vec<_> = trial
+                .translation
+                .optimizations
+                .iter()
+                .filter(|o| o.pass == "observed_halves")
+                .collect();
+            assert_eq!(proof.len(), 1);
+            let id = proof[0].value.unwrap();
+            let at = format!("v{id} = pf_observed_half(");
+            assert_eq!(trial.translation.msl.matches(&at).count(), 1);
+            trial.translation.msl = trial
+                .translation
+                .msl
+                .replace(math::OBSERVED_HALF, "")
+                .replace(&at, &format!("v{id} = pf_unpack_half("));
+            trial
+                .translation
+                .optimizations
+                .retain(|o| o.pass != "observed_halves");
+            assert_eq!(trial, control);
+        }
+        let req = CompileRequest::new(NUMERIC, Some(&rs), &opts);
+        assert_eq!(
+            translate_unoptimized(&req).unwrap(),
+            translate_with_passes(
+                &req,
+                Passes {
+                    observed_halves: true,
+                    ..Passes::NONE
+                }
+            )
+            .unwrap()
+        );
+    }
+}
+
+fn alter(change: impl FnOnce(&mut Shader, &mut bindings::Plan)) {
+    let rs = numeric_root(false);
+    let mut ir = imported(CODE);
+    let mut plan = verify::prepare(&mut ir, Some(&rs)).unwrap();
+    link_access(&mut ir, Some(&rs), &mut plan, Some(Passes::NONE)).unwrap();
+    compute_guards(&ir, &mut plan);
+    let mut log = Vec::new();
+    plan.observed_halves = optimize::ObservedHalves::derive(&ir, &plan, &mut log);
+    assert_eq!(log.len(), 1);
+    assert!(plan.observed_halves.verify(&ir, &plan).is_ok());
+    change(&mut ir, &mut plan);
+    assert!(!optimize::ObservedHalves::derive(&ir, &plan, &mut Vec::new()).active());
+    assert!(plan.observed_halves.verify(&ir, &plan).is_err());
+    assert!(emit::source(&ir, &plan, "changed").is_err());
+}
+
+#[test]
+fn recheck_escaping_uses_and_ordered_half_sinks() {
+    alter(|ir, _| ir.disable_optimizations = true);
+    alter(|ir, _| {
+        let op = ir
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.code)
+            .find(|i| {
+                matches!(i.op, Op::Binary { code: 2, .. })
+                    && ir.values[i.result.unwrap()].ty == ir::FLOAT
+            })
+            .unwrap();
+        op.op = Op::Binary { code: 3, flags: 0 };
+    });
+    alter(|ir, _| {
+        let mut maxima = ir
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.code)
+            .filter(|i| matches!(i.op, Op::Dx { opcode: 35, .. }));
+        let first = maxima.next().unwrap().args[0];
+        maxima.next().unwrap().args[0] = first;
+    });
+    for mode in 0..3 {
+        alter(|ir, plan| {
+            let i = ir
+                .blocks
+                .iter_mut()
+                .flat_map(|b| &mut b.code)
+                .find(|i| matches!(i.op, Op::Dx { opcode: 35, .. }))
+                .unwrap();
+            let id = i.result.unwrap();
+            match mode {
+                0 => i.args.swap(0, 1),
+                1 => {
+                    plan.numeric_extrema.insert(id);
+                }
+                _ => {
+                    plan.coordinate_clamps.insert(id, 0);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn quiet_bit_excludes_both_infinities_and_all_finite_halves() {
+    let mut changes = 0;
+    for h in 0..=u16::MAX as u32 {
+        let quiet = ((h & 0x7fff) + 0x03ff) & 0x8000;
+        let result = h | (quiet >> 6);
+        if h & 0x7fff > 0x7c00 {
+            assert_eq!(result, h | 0x200);
+        } else {
+            assert_eq!(result, h);
+        }
+        changes += usize::from(h != result);
+    }
+    assert_eq!(changes, 1022);
+}

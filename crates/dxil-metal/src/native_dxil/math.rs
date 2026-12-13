@@ -147,6 +147,15 @@ const CARRY_HALF: &str = r#"inline float pf_unpack_half(uint h) {
 }
 "#;
 
+pub(super) const OBSERVED_HALF: &str = r#"// MSL 8.1 has no signaling NaN semantics. Carry into bit 15 exactly
+// when the magnitude is greater than 0x7c00. Set the quiet bit before
+// conversion. Infinities, both zeros and every finite bit are unchanged.
+inline float pf_observed_half(uint h) {
+    uint quiet = ((h & 0x7fffu) + 0x03ffu) & 0x8000u;
+    return float(as_type<half>(ushort(h | (quiet >> 6u))));
+}
+"#;
+
 const INTEGER_HALF: &str = r#"inline float pf_unpack_half(uint h) {
     uint sign = (h & 0x8000u) << 16;
     uint e = (h >> 10) & 31u, m = h & 1023u;

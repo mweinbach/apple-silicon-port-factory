@@ -439,3 +439,159 @@ fn division_and_multiply_add_at_half_texture_boundaries() {
         );
     }
 }
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn observed_halves_preserve_all_visible_words() {
+    use crate::native_dxil::math;
+
+    let g = Gpu::new();
+    let mut source = String::from(
+        "#include <metal_stdlib>\nusing namespace metal;\n#pragma clang fp contract(off)\n",
+    );
+    math::append_helpers(&mut source, math::HalfWiden::Carry, None);
+    source.push_str(math::OBSERVED_HALF);
+    source.push_str(
+        r#"
+struct HalfProbe { device const uint4* inputs; device uint4* outputs; };
+kernel void probe(constant HalfProbe& root [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint4 q = root.inputs[i];
+    float a = as_type<float>(q.y), b = as_type<float>(q.z), c = as_type<float>(q.w);
+    float x = pf_unpack_half(q.x);
+    float y = pf_observed_half(q.x);
+    uint wrong = ((q.x & 0x7fffu) + 0x0400u) & 0x8000u;
+    float z = float(as_type<half>(ushort(q.x | (wrong >> 6u))));
+    root.outputs[1 + 3 * i] = uint4(as_type<uint>(x), as_type<uint>(y),
+        as_type<uint>(pf_max(x * a, 0.0f)), as_type<uint>(pf_max(y * a, 0.0f)));
+    root.outputs[2 + 3 * i] = uint4(
+        as_type<uint>(pf_max((x * a + b) - c, 0.0f)),
+        as_type<uint>(pf_max((y * a + b) - c, 0.0f)),
+        as_type<uint>(pf_max(x * b, 0.0f)), as_type<uint>(pf_max(y * b, 0.0f)));
+    root.outputs[3 + 3 * i] = uint4(as_type<uint>(pf_max(z * a, 0.0f)), q.x, i, 0xabcddcbau);
+}
+"#,
+    );
+    let k = g.probe(source);
+    let mut bad = vec![];
+    for (high, a, b, c) in [
+        (0u32, 2f32, 0.25f32, 0.5f32),
+        (0xa5a5, -1., -0., 0.),
+        (0xffff, 0., -2., -0.25),
+        (0x7fff, f32::INFINITY, 0., 1.),
+    ] {
+        let inputs: Vec<_> = (0..65536)
+            .map(|h| [h | (high << 16), a.to_bits(), b.to_bits(), c.to_bits()])
+            .collect();
+        let src = g.buffer(&bytes(inputs.as_flattened()));
+        let dst = g.buffer(&vec![0xae; (inputs.len() * 3 + 2) * 16]);
+        let root: Vec<_> = [src.gpuAddress(), dst.gpuAddress()]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        g.dispatch(&k, &root, &[&src, &dst], &[], [65536 / 32, 1, 1]);
+        let got = read(&dst);
+        assert_eq!(&got[..4], &[0xaeaeaeae; 4]);
+        assert_eq!(&got[got.len() - 4..], &[0xaeaeaeae; 4]);
+        for (i, words) in got[4..got.len() - 4].chunks_exact(12).enumerate() {
+            let h = i as u32;
+            assert_eq!(&words[9..], &[inputs[i][0], h, 0xabcddcba]);
+            if words[8] != words[2] {
+                bad.push((high, h));
+            }
+            let x = unpack(h);
+            if x.is_nan() {
+                let exact = ((h & 0x8000) << 16) | 0x7f80_0000 | ((h & 0x3ff) << 13);
+                assert_eq!(words[0], exact, "carry input {h:#06x}");
+                // Diagnostic only. The proof rejects observing the raw
+                // native payload. All post-comparison words are bit-exact.
+                assert!(f32::from_bits(words[1]).is_nan(), "native input {h:#06x}");
+            } else {
+                assert_eq!(&words[..2], &[x.to_bits(); 2], "input {h:#06x}");
+            }
+            for (j, v) in [x * a, (x * a + b) - c, x * b].into_iter().enumerate() {
+                let expected = if v >= 0. { v.to_bits() } else { 0 };
+                let start = 2 + 2 * j;
+                assert_eq!(
+                    &words[start..start + 2],
+                    &[expected; 2],
+                    "input {:#010x}, chain {j}",
+                    inputs[i][0]
+                );
+            }
+        }
+    }
+    // An extra one in the carry threshold corrupts precisely the two
+    // infinities. The negative scale exposes the negative input too.
+    assert_eq!(bad, [(0, 0x7c00), (0xa5a5, 0xfc00), (0x7fff, 0x7c00)]);
+}
+
+fn half_observation_dispatch(reference: bool) {
+    use crate::native_dxil::tests::observed_halves::CODE;
+    let g = Gpu::new();
+    let options = CompileOptions::default();
+    for addresses in [false, true] {
+        let rs = numeric_root(addresses);
+        let req = CompileRequest::new(CODE, Some(&rs), &options);
+        let inputs: Vec<_> = (0u32..=65535)
+            .map(|h| {
+                // The independent converter comparison uses finite operands
+                // and keeps the separately stored half strictly positive.
+                let y = if reference {
+                    0x3c00 | (h & 1023)
+                } else {
+                    h ^ 0x1234_5678
+                };
+                let x = if reference && h & 0x7fff >= 0x7c00 {
+                    0x4000
+                } else {
+                    h
+                };
+                [x | 0x5a5a0000, y]
+            })
+            .collect();
+        let actual = translate_with_passes(
+            &req,
+            Passes {
+                observed_halves: true,
+                half_widen: true,
+                half_carry: true,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(actual.msl.matches(" = pf_observed_half(").count(), 1);
+        let run = |kernel: Kernel| dispatch_numeric(&g, &kernel, &rs, addresses, &inputs);
+        let out = run(g.native(&actual));
+        let baseline = if reference {
+            run(g.reference(&req))
+        } else {
+            run(g.native(&translate_unoptimized(&req).unwrap()))
+        };
+        assert_eq!(out.len(), inputs.len() * 16 + 4);
+        assert_eq!(out.len(), baseline.len());
+        for (n, &[x, y]) in inputs.iter().enumerate() {
+            let at = n * 16;
+            let a = unpack(x & 0xffff) * 2.0 - 0.25;
+            let b = -unpack(y & 0xffff);
+            let clamp = |v: f32| if v >= 0.0 { v.to_bits() } else { 0 };
+            assert_eq!(out[at], clamp(a), "first conversion at {n}");
+            assert_eq!(out[at + 2], clamp(b), "second maximum at {n}");
+            assert_eq!(out[at + 3], x);
+            assert_eq!(&out[at..at + 16], &baseline[at..at + 16], "lane {n}");
+            assert!(out[at + 4..at + 16].iter().all(|&v| v == 0xcdcdcdcd));
+        }
+        assert_eq!(&out[inputs.len() * 16..], &[0xcdcdcdcd; 4]);
+        assert_eq!(&baseline[inputs.len() * 16..], &[0xcdcdcdcd; 4]);
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn preserve_observed_half_dispatch() {
+    half_observation_dispatch(false);
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the reference converter"]
+fn reference_observed_half_dispatch() {
+    half_observation_dispatch(true);
+}

@@ -18,6 +18,8 @@ mod joined_arithmetic;
 mod loop_values;
 pub(super) use loop_values::LoopValues;
 mod observed;
+mod observed_halves;
+pub(super) use observed_halves::ObservedHalves;
 mod pixel_outputs;
 mod repeated_saturates;
 pub(super) mod repeated_texels;
@@ -67,6 +69,8 @@ pub struct Passes {
     pub half_widen: bool,
     /// Repair exponent-31 bits after finite widening when half_widen is enabled.
     pub half_carry: bool,
+    /// Use native half conversion on compute chains that discard NaN bits.
+    pub observed_halves: bool,
     pub prune_control_flow: bool,
     /// Compute equivalent terminal pixel arms once, selecting only differing stores.
     pub shared_pixel_outputs: bool,
@@ -354,6 +358,7 @@ impl Passes {
         complement_comparisons: false,
         half_widen: false,
         half_carry: false,
+        observed_halves: false,
         prune_control_flow: false,
         shared_pixel_outputs: false,
         output_vectors: false,
@@ -512,6 +517,7 @@ impl Default for Passes {
             complement_comparisons: cfg!(feature = "experimental-complement-comparisons"),
             half_widen: cfg!(feature = "experimental-half-widen"),
             half_carry: cfg!(feature = "experimental-half-carry"),
+            observed_halves: cfg!(feature = "experimental-observed-halves"),
             prune_control_flow: true,
             shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
             output_vectors: cfg!(feature = "experimental-output-vectors"),

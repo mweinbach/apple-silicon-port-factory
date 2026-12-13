@@ -634,6 +634,7 @@ pub(super) struct Plan {
     pub numeric_extrema: std::collections::BTreeSet<super::ir::Id>,
     pub complement_comparisons: bool,
     pub half_widen: super::math::HalfWiden,
+    pub observed_halves: super::optimize::ObservedHalves,
     pub predicated_scalars: Option<super::math::Predicated>,
     pub fuse_mad: bool,
     /// Specialize the unsigned volume accumulator when its eight taps fit.
@@ -758,6 +759,7 @@ impl Plan {
             positive_roots: Default::default(),
             complement_comparisons: false,
             half_widen: super::math::HalfWiden::Integer,
+            observed_halves: Default::default(),
             predicated_scalars: None,
             fuse_mad: false,
             volume_weights: false,

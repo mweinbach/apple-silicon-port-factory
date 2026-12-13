@@ -147,6 +147,9 @@ pub(super) fn preamble() -> String {
 
 pub(super) fn preamble_for(plan: &Plan) -> String {
     let mut s = common_preamble(plan.half_widen, plan.predicated_scalars);
+    if plan.observed_halves.active() {
+        s.push_str(super::math::OBSERVED_HALF);
+    }
     if !plan.constant_cbv.is_empty() {
         s.push_str(CONSTANT_CBV);
     }
@@ -485,6 +488,7 @@ pub(super) fn body_with(
     plan.constant_rows.verify(ir, plan)?;
     plan.checked_cbv.verify(ir, plan)?;
     plan.guarded_floors.verify(ir, plan)?;
+    plan.observed_halves.verify(ir, plan)?;
     plan.loop_values.declare(s, ir, plan, masked)?;
     plan.texture_updates.verify(ir, plan)?;
     plan.memory.verify_private_tables(ir)?;
@@ -1080,6 +1084,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         }
         Op::Dx { opcode: 46, .. } if plan.fuse_mad => {
             format!("fma({}, {}, {})", v(0)?, v(1)?, v(2)?)
+        }
+        Op::Dx { opcode: 131, .. } if plan.observed_halves.contains(i.result) => {
+            format!("pf_observed_half({})", v(0)?)
         }
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
             if let Some(&keep) = i.result.and_then(|id| plan.coordinate_clamps.get(&id)) {

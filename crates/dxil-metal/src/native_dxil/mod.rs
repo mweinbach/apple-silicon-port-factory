@@ -645,6 +645,9 @@ fn plan_emission(
     {
         optimize::coordinate_bounds(ir, plan, passes, optimizations);
     }
+    if passes.observed_halves && stage == ShaderStage::Compute {
+        plan.observed_halves = optimize::ObservedHalves::derive(ir, plan, optimizations);
+    }
     if passes.guarded_floors && stage == ShaderStage::Compute {
         plan.guarded_floors = optimize::GuardedFloors::derive(ir, plan, optimizations);
     }
