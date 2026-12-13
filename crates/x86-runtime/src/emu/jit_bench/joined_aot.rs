@@ -701,3 +701,53 @@ fn forward_register_leaf_rejects_stack_aliases_effects_and_adjusted_returns() {
         assert_eq!(size(&pair.optimized), size(&pair.baseline));
     }
 }
+
+#[test]
+fn predicated_sign_updates_charge_only_executed_ops_and_keep_untouched_upper_bits() {
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for (wide, branch, mul, add) in [
+        (false, 0x78, 0xf9, 127), // js / imul -7
+        (true, 0x79, 31, 0x95),   // jns / negative offset
+        (false, 0x79, 0, 1),      // no accumulator writes
+        (true, 0x78, 1, 0),       // sign can remain invariant
+    ] {
+        let mut code = Vec::new();
+        if wide {
+            code.push(0x48);
+        }
+        code.extend([0x6b, 0xd2, mul]); // imul (r|e)dx,(r|e)dx,k
+        if wide {
+            code.push(0x48);
+        }
+        code.extend([0x83, 0xc2, add, branch, 6]); // add (r|e)dx,n / js or jns
+        let body = code.len();
+        code.extend([0x83, 0xe8, 5, 0x83, 0xc0, 3]); // sub eax,5 / add eax,3
+        let tail = code.len();
+        code.extend([0x48, 0x83, 0xe9, 1, 0x75, 0]); // sub rcx,1 / jne
+        let dist = 0u8.wrapping_sub(code.len() as u8);
+        *code.last_mut().unwrap() = dist;
+        code.push(0xcc);
+        for light in [false, true] {
+            for lazy in [false, true] {
+                let pair = Pair::build(&code, &[0, body, tail], [3, 3], light, lazy);
+                let size = |a: &aot::VerifyAotBatch| a.hot_words(pair.base).len();
+                assert!(size(&pair.optimized) > size(&pair.baseline));
+                let mut cpu = Cpu::new_zeroed();
+                cpu.rip = pair.base;
+                cpu.jx.lb_on = 1;
+                cpu.last_bits.fill(16);
+                cpu.gpr[0] = 0xaaaa_bbbb_0000_0001;
+                for input in [0x1_8000_0000, 0, 1, 0x8991_2233_4455_6677, u64::MAX] {
+                    cpu.gpr[2] = input;
+                    for count in [1, 15, 16, 17, 31, 132, u64::MAX] {
+                        cpu.gpr[1] = count;
+                        for budget in [1, 3, 62, 69, 70, 115, 118, 119, 120, 133, 2000] {
+                            pair.check(&mut bc, &mut cache, &cpu, budget);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
