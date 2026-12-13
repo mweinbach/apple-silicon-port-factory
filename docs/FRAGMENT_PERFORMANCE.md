@@ -627,6 +627,23 @@ The gather saved 0.794 ms in the forest and cost 0.784 ms on the
 shore in this replay. Keep it experimental. These comparisons do not
 establish a whole-frame improvement or a speedup over the converter.
 
+### Moving a neighbor offset into the sampler
+
+`experimental-offset-loads` on `dxil-metal` admits a Metal 4.1 sampler
+offset only when the [coordinate proof](../crates/dxil-metal/src/native_dxil/optimize/coordinates/clamps/offsets.rs)
+identifies the same view, mip and axis as the load. A neighbor clamped
+to the last texel and one allowed to reach the first position outside
+the mip require different address modes. Each axis keeps its own rule.
+The read and its guard stay in place. Older Metal language targets use
+the existing explicit coordinates.
+
+Run `indexed_draw::offsets` in the compiler tests and the
+[paired texture probe](../tools/shader-promotion/texel-pairs/README.md)
+on the device. On M3 Ultra the probe checked 261 views and 14,914,962
+rim cases in each validation mode. All four rim comparisons had zero
+differences. These are address and readback checks. A performance claim
+also needs the original draws and the whole-frame comparison.
+
 ### Reusing host descriptor work
 
 Two opt-in Cargo features on `d3d12-metal` affect CPU submission.

@@ -33,6 +33,14 @@ no eligible sites.
 * `experimental-loop-values` can retain a closed scalar expression from
   a texel defined outside every cycle. Its first evaluation stays inside
   the original loop. Measure the cost of keeping those values live.
+* `experimental-rotated-exits` carries the already rounded scalar
+  products used to form a ray across a verified loop. At an early exit
+  the same projection can consume the current products. The
+  [rotation proof](../../crates/dxil-metal/src/native_dxil/optimize/exit_tails/rotate.rs)
+  checks the incoming values, the exit edges and the original rounding
+  points. It declines a conflicting product contraction, a new side
+  exit or an intervening collective. The compiler rechecks the rewritten
+  graph and the saved proof before emitting code.
 
 Specializing a guest shader requires device evidence. An x86 ordering
 setting governs the host code that submits the work. It cannot justify
@@ -81,6 +89,40 @@ The [cube read tests](../../tools/shader-promotion/cube-reads/README.md)
 include swapped neighbors and incorrect mip selection. A guard that only
 works on constant-color images cannot pass those controls. A whole
 dispatch must also preserve its output and every resource side effect.
+
+### Sharing code for explicit levels
+
+`experimental-compute-level-calls` lets fixed compute sites share a
+[filter function](../../crates/dxil-metal/src/native_dxil/texture/lod/level_calls.rs).
+`experimental-shared-zero-lod` handles repeated level-zero calls. Each
+caller still performs its own sample under its original guard.
+
+* `experimental-sample-components` limits the return value of either
+  shared function to the shortest leading vector that covers **all**
+  uses at **all** its call sites. Red plus blue requires RGB. Any use of
+  alpha keeps RGBA. The filter still computes the full value internally
+  for range checks and fallback decisions. An unproved use or an
+  incompatible call keeps the ordinary signature.
+* `experimental-ordered-levels` uses ordered comparisons for packed
+  cube and volume `SampleLevel` calls that have a verified constant
+  selection, no instruction clamp and a zero view floor. The
+  [level selector](../../crates/dxil-metal/src/native_dxil/texture/ordinary_levels.metal)
+  receives the biased LOD. A NaN request selects the upper bound. The
+  lower bound wins a tie at that endpoint. The emitter preserves the
+  distinction between nearest and linear mip filtering.
+* `experimental-cube-width` derives the selected side from the bound
+  cube view in the packed path. The compiler checks every member of a
+  [shared group](../../crates/dxil-metal/src/native_dxil/texture/lod/level_calls/ordinary.rs).
+  Rebind the texture and sampler after recording to test the runtime
+  contract. A changed base level, a null descriptor or a nonfinite
+  limit must never inherit another binding's proof.
+
+Check `exit_tails::rotate::tests`, `level_calls::ordinary` and
+`level_calls::components` with and without the corresponding features.
+The component tests include a cube sampled only for red and a group
+of 2D sites with different component masks. Run the device comparisons with the same
+original inputs and fresh caches for each compiler. Compare against
+both the unoptimized native output and the independent reference.
 
 ## Run focused checks
 
