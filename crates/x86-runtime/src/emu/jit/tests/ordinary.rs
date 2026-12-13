@@ -324,3 +324,72 @@ fn pack_and_blend_keep_aliases_high_halves_and_unaligned_sources() {
     }
     test_set_knobs(TestKnobs::NONE);
 }
+
+#[test]
+fn two_digit_division_preserves_quotient_remainder_and_the_wide_fallback() {
+    let mut memory = [0u8; 16];
+    let addr = memory.as_mut_ptr().wrapping_add(1) as usize;
+    for signed in [false, true] {
+        for operand in 0..3 {
+            differential(
+                2048,
+                |a| match (signed, operand) {
+                    (false, 0) => a.div(r8).unwrap(),
+                    (true, 0) => a.idiv(r8).unwrap(),
+                    (false, 1) => a.div(qword_ptr(r8)).unwrap(),
+                    (true, 1) => a.idiv(qword_ptr(r8)).unwrap(),
+                    (false, _) => a.div(rax).unwrap(),
+                    (true, _) => a.idiv(rax).unwrap(),
+                },
+                |cpu, i| {
+                    let base = (i as u64).wrapping_mul(0xd863_3c1b_189c_2167);
+                    let d = match i % 13 {
+                        0 => 1,
+                        1 => 2,
+                        2 => 3,
+                        3 => 0xffff,
+                        4 => 1 << 16,
+                        5 => 1 << 31,
+                        6 => 0xffff_ffff,
+                        7 => 1 << 32,
+                        8 => (1 << 32) + 1,
+                        9 => (1 << 63) - 1,
+                        _ => 1 | (base >> 32),
+                    };
+                    let hi = match (i / 13) % 5 {
+                        0 => 0,
+                        1 => 1 % d,
+                        2 => (d - 1) / 2,
+                        3 if !signed => d - 1,
+                        _ => base % d / 2,
+                    };
+                    let lo = if operand == 2 {
+                        d
+                    } else {
+                        base.rotate_left(25)
+                    };
+                    let magnitude = u128::from(hi) << 64 | u128::from(lo);
+                    let num = if signed && i & 1 != 0 {
+                        magnitude.wrapping_neg()
+                    } else {
+                        magnitude
+                    };
+                    let den = if signed && i & 2 != 0 {
+                        d.wrapping_neg()
+                    } else {
+                        d
+                    };
+                    cpu.gpr[0] = num as u64;
+                    cpu.gpr[2] = (num >> 64) as u64;
+                    cpu.gpr[8] = if operand == 1 {
+                        // SAFETY: The unaligned word fits in the live array.
+                        unsafe { core::ptr::write_unaligned(addr as *mut u64, den) };
+                        addr as u64
+                    } else {
+                        den
+                    };
+                },
+            );
+        }
+    }
+}

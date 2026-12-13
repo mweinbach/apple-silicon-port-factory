@@ -2370,6 +2370,26 @@ impl Tr<'_> {
                         self.a.addsub_rr(true, true, false, T0, ZR, T0, 0);
                         self.a.bind(div_pos);
                     }
+                    // Divide the magnitude in base 2^32 if the divisor
+                    // fits one digit and the high half is already reduced.
+                    // Each partial dividend is (remainder << 32) | digit.
+                    // Since remainder < divisor, both quotients fit u32.
+                    self.a.lsr_i(true, T1, T0, 32);
+                    let wide_divisor = self.a.cbnz(true, T1);
+                    self.a.addsub_rr(true, true, true, ZR, T3, T0, 0);
+                    let unreduced = self.a.bcond(HS);
+                    self.a.lsr_i(true, T1, T2, 32);
+                    self.a.logic_rr(true, 1, T1, T1, T3, 0, 32);
+                    self.a.udiv(true, T4, T1, T0);
+                    self.a.msub(true, T1, T4, T0, T1);
+                    self.a.ubfm(true, T2, T2, 0, 31);
+                    self.a.logic_rr(true, 1, T2, T2, T1, 0, 32);
+                    self.a.udiv(true, T1, T2, T0);
+                    self.a.msub(true, T3, T1, T0, T2);
+                    self.a.logic_rr(true, 1, T2, T1, T4, 0, 32);
+                    let digits_done = self.a.b();
+                    self.a.bind(wide_divisor);
+                    self.a.bind(unreduced);
                     self.a.udiv(true, T4, T3, T0);
                     self.a.msub(true, T3, T4, T0, T3);
                     self.a.movz(false, T4, 64, 0);
@@ -2389,6 +2409,7 @@ impl Tr<'_> {
                     self.a.addsub_ri(false, true, false, T4, T4, 1, false);
                     let back = self.a.cbnz(false, T4);
                     self.a.patch(back, div_loop);
+                    self.a.bind(digits_done);
                     if signed {
                         let q_ok = self.a.cbz(false, T5);
                         self.a.addsub_rr(true, true, false, T2, ZR, T2, 0);
