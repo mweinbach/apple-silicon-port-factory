@@ -159,6 +159,32 @@ separate. Exercise the [cube reads](../tools/shader-promotion/cube-reads/README.
 and [packed accumulator](../tools/shader-promotion/packed-accumulator/README.md)
 with their negative controls before timing any new route.
 
+### Point transport and volume filtering
+
+The [paired volume test](../tools/shader-promotion/filter-grid/README.md)
+uses the same finite RG11B10Float values in a packed texture and an
+exact expansion to RGBA32Float. Coordinates are representable on a
+1/256 texel grid. The reference accumulates integer products and
+rounds once to binary32. Each cell below counts different RGB
+components out of 786,432 in one M3 Ultra run.
+
+| Operation | RG11B10Float | RGBA32Float |
+| --- | ---: | ---: |
+| Read, nearest at center, linear at center, or adjacent read | 0 each | 0 each |
+| Linear on X | 681,576 | 17,939 |
+| Linear on X and Y | 779,158 | 16,134 |
+| Linear on X, Y and Z | 781,206 | 567,704 |
+
+The raw results repeated byte for byte with Metal validation enabled.
+A second CPU implementation using successive exact integer differences
+reproduced every count. On the midpoint above, red was `0x3f000000`
+for the packed sample and `0x3f000008` for the expanded sample. Even
+the expanded texture differed by one binary32 step at some other
+one-axis positions. Changing storage alone cannot guarantee exact
+interpolation. Use the point reads with explicit weights where the
+proof requires that precision. These counts measure a synthetic grid
+and do not estimate the fraction of affected game pixels.
+
 ## Execution gate
 
 Each mode replayed the original dispatch and compared the same resource
