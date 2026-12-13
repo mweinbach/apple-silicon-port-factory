@@ -24,7 +24,7 @@ pub(super) use sample_guards::SampleGuards;
 pub(super) use load_groups::{capped_mips, LoadGroups};
 mod gather;
 mod lod;
-pub(super) use lod::{shared_filters, shared_gradients, shared_levels, shared_zero_lod};
+pub(super) use lod::{shared_filters, shared_gradients, shared_levels, shared_zero_lod, LevelCalls};
 pub(super) use explicit::check_sampling;
 pub(super) use gather::declarations as gather_declarations;
 
@@ -522,6 +522,10 @@ fn emit_slot(
         writeln!(s, "    constant auto& t = pf_project ? pf_mips->views[pf_level] : {slot};").unwrap();
     } else {
         writeln!(s, "    constant auto& t = {slot};").unwrap();
+    }
+    if op == 62 && selected.is_none() && plan.level_calls.emit(s, ir, plan, i)? {
+        s.push_str("  }\n");
+        return Ok(());
     }
     let shared_guard = plan.sample_guards.contains(i);
     if shared_guard {

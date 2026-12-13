@@ -539,6 +539,9 @@ fn plan_emission(
         if passes.share_zero_lod {
             optimize::share_zero_lod(ir, plan, optimizations);
         }
+        if passes.level_calls {
+            plan.level_calls = texture::LevelCalls::derive(ir, plan, optimizations);
+        }
     } else {
         if ordinary_draw {
             indexed::draw::derive(stage, ir, plan);

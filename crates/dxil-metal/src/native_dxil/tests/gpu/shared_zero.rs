@@ -167,17 +167,29 @@ fn repeated_planes() {
     let opts = CompileOptions::default();
     let root = layout();
     let req = CompileRequest::new(CODE, Some(&root), &opts);
-    for (share_zero_lod, rgb_words) in [(false, false), (true, false), (true, true)] {
+    for (share_zero_lod, rgb_words, level_calls) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
         let tr = translate_with_passes(
             &req,
             Passes {
                 share_zero_lod,
+                level_calls,
                 rgb_words,
                 ..Passes::default()
             },
         )
         .unwrap();
         assert_eq!(tr.msl.contains("= pf_zero_view("), share_zero_lod);
+        assert_eq!(
+            tr.msl.matches("= pf_compute_level").count(),
+            if level_calls && !share_zero_lod { 4 } else { 0 }
+        );
         check(&g, &g.native(&tr), &root);
     }
 }

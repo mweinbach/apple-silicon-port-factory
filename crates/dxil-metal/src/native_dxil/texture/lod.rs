@@ -3,6 +3,9 @@
 //! a neighbor from an implicit derivative.
 use super::*;
 
+mod level_calls;
+pub(in crate::native_dxil) use level_calls::LevelCalls;
+
 impl Shape {
     fn metal_gradient(self) -> &'static str {
         match (self.cube, self.axes) {

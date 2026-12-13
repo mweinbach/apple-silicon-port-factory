@@ -596,6 +596,7 @@ pub(super) struct Plan {
     pub packed_taps: bool,
     /// Result to whether the 2D explicit-zero helper must apply a view floor.
     pub shared_zero_lod: BTreeMap<super::ir::Id, bool>,
+    pub level_calls: super::texture::LevelCalls,
     /// Use paired 32-bit words on an authenticated unsigned view.
     pub rgb_words: bool,
     /// Use two unsigned words for signed planar and cube sums.
@@ -706,6 +707,7 @@ impl Plan {
             short_gradient_lines: false,
             packed_taps: false,
             shared_zero_lod: Default::default(),
+            level_calls: Default::default(),
             rgb_words: false,
             plane_words: false,
             fixed_axis: false,

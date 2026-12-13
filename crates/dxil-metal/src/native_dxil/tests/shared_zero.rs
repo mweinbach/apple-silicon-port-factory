@@ -13,6 +13,7 @@ fn share_four_lookups_and_preserve_offsets_levels_and_guards() {
                     &req,
                     Passes {
                         share_zero_lod,
+                        level_calls: false,
                         rgb_words,
                         ..base
                     },

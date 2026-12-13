@@ -7,7 +7,14 @@ fn shares_only_explicit_samples_and_preserves_links() {
     let opts = CompileOptions::default();
     let root = image_root(1);
     let req = CompileRequest::new(CODE, Some(&root), &opts);
-    for passes in [Passes::NONE, Passes::default()] {
+    for passes in [
+        Passes::NONE,
+        Passes::default(),
+        Passes {
+            level_calls: true,
+            ..Passes::NONE
+        },
+    ] {
         let base = inspect(
             &req,
             Passes {
@@ -26,7 +33,7 @@ fn shares_only_explicit_samples_and_preserves_links() {
         .unwrap();
         assert_eq!(base.input_ir, opt.input_ir);
         assert_eq!(base.output_ir, opt.output_ir);
-        let a = base.translation;
+        let mut a = base.translation;
         let mut b = opt.translation;
         assert_eq!(a.msl.matches("threadgroup_barrier(").count(), 1);
         assert_eq!(b.msl.matches("threadgroup_barrier(").count(), 1);
@@ -42,6 +49,15 @@ fn shares_only_explicit_samples_and_preserves_links() {
             2
         );
         assert_eq!(b.optimizations.pop().unwrap().pass, "sample_join");
+        // Without a join, the two original arms can share one
+        // explicit-level filter. Joining leaves a single sample.
+        let calls = if passes.level_calls { 2 } else { 0 };
+        assert_eq!(a.msl.matches("= pf_compute_level").count(), calls);
+        assert_eq!(a.msl.matches("float4 pf_compute_level").count(), calls / 2);
+        assert!(!b.msl.contains("pf_compute_level"));
+        let before = a.optimizations.len();
+        a.optimizations.retain(|p| p.pass != "level_calls");
+        assert_eq!(before - a.optimizations.len(), calls);
         b.msl = a.msl.clone();
         assert_eq!(a, b);
     }

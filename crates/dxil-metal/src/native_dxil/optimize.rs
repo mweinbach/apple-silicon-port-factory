@@ -249,6 +249,8 @@ pub struct Passes {
     pub sample_runs: bool,
     /// Outline repeated guarded 2D level-zero samples in compute.
     pub share_zero_lod: bool,
+    /// Share repeated compute SampleLevel code including each texture null check.
+    pub level_calls: bool,
     /// Contract a single-use fast multiply and fast add or subtract.
     pub fuse_products: bool,
     /// Lower non-precise binary32 dx.op.tertiary FMad to one fused operation.
@@ -375,6 +377,7 @@ impl Passes {
         sample_join: false,
         sample_runs: false,
         share_zero_lod: false,
+        level_calls: false,
         fuse_products: false,
         fuse_mad: false,
         reciprocal: false,
@@ -500,6 +503,7 @@ impl Default for Passes {
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
+            level_calls: cfg!(feature = "experimental-compute-level-calls"),
             fuse_products: cfg!(feature = "experimental-fused-products"),
             fuse_mad: cfg!(feature = "experimental-fused-mad"),
             reciprocal: cfg!(feature = "experimental-reciprocal"),

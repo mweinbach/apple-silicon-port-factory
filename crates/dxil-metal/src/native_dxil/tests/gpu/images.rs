@@ -2,6 +2,8 @@
 //! offsets, gather order and mip choice. All pixels are exactly representable.
 use super::*;
 
+mod level_calls;
+
 fn image(g: &Gpu, ty: MTLTextureType, write: bool, mips: usize) -> Texture {
     let d = MTLTextureDescriptor::new();
     let cube = ty == MTLTextureType::TypeCube || ty == MTLTextureType::TypeCubeArray;

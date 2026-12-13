@@ -28,7 +28,7 @@ pub(super) fn symbolic(ir: &Shader, i: &Inst) -> bool {
     ) && i.result.is_some_and(|v| ir.values[v].ty == Ty::Handle)
 }
 
-pub(super) struct Level<'a> {
+pub(in crate::native_dxil) struct Level<'a> {
     pub slot: u32,
     pub image: &'a ResourceAccess,
     pub sampler: usize,

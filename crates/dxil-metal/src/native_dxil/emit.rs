@@ -22,6 +22,7 @@ mod structured_words;
 pub(super) use constant_rows::ConstantRows;
 pub(super) use constant_srv::ConstantSrvs;
 pub(super) use entry_words::EntryWords;
+pub(super) use fixed_level::Level as FixedLevel;
 pub(super) use flow::{FragmentTail, QuadReadLoops};
 pub(super) use null_regions::NullRegions;
 pub(super) use record_reads::RecordReads;
@@ -243,6 +244,7 @@ pub(super) fn source_with_gradients(
     super::texture::shared_gradients(&mut s, ir, plan)?;
     super::texture::shared_levels(&mut s, ir, plan)?;
     super::texture::shared_zero_lod(&mut s, ir, plan)?;
+    plan.level_calls.definitions(&mut s, ir, plan)?;
     if ir.values.iter().any(|v| v.ty == DOUBLE) {
         s.push_str(include_str!("binary64.metal"));
     }

@@ -1,0 +1,154 @@
+//! Mip and face colors are dyadic. A single pixel anywhere on the
+//! selected face identifies its image, face, mip pair and mip fraction.
+use super::*;
+use crate::native_dxil::tests::level_calls::{layout, CODE};
+
+const BYTES: usize = 32 * 3 * 16;
+
+fn color_for(image: usize, face: usize, mip: f32) -> [u32; 4] {
+    let value = 16. * image as f32 + 2. * face as f32 + mip;
+    [1. + value, 32. - value, 2. * value + 2., 0.5 + mip].map(f32::to_bits)
+}
+
+fn check_calls(g: &Gpu, k: &Kernel, rs: &RootSignature) {
+    let cubes = [0, 1].map(|j| {
+        let tex = image(g, MTLTextureType::TypeCube, false, 2);
+        for face in 0..6 {
+            for mip in 0..2 {
+                put(
+                    &tex,
+                    face,
+                    mip,
+                    &vec![color_for(j, face, mip as f32); 16 >> (2 * mip)],
+                );
+            }
+        }
+        tex
+    });
+    let desc = MTLSamplerDescriptor::new();
+    desc.setSupportArgumentBuffers(true);
+    desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
+    desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
+    desc.setMipFilter(MTLSamplerMipFilter::Linear);
+    // The cube plan has no linked resource floor. Each physical
+    // sampler supplies its own MinLOD, including on a shared image.
+    // A separate 2D test checks linked fractional image floors.
+    for (bias, minimum, missing) in [
+        ([0., 0.], [0., 0.], None),
+        ([0., 0.], [0.5, 0.25], None),
+        ([-0.25, 0.5], [0., 0.], None),
+        ([0.25, -0.5], [0.5, 0.25], None),
+        ([0., 0.], [0., 0.], Some(0)),
+        ([0., 0.], [0., 0.], Some(1)),
+    ] {
+        if k.reference && (missing.is_some() || bias != [0., 0.]) {
+            continue;
+        }
+        let states = minimum.map(|lod| {
+            desc.setLodMinClamp(lod);
+            g.device.newSamplerStateWithDescriptor(&desc).unwrap()
+        });
+        let mut samplers = [Slot::NULL; 5];
+        for (j, state) in states.iter().enumerate() {
+            let mut slot = Slot::sampler(rid(state.gpuResourceID()), bias[j]);
+            if !k.reference {
+                let limits = sampler::limits(0x15, 1, minimum[j], f32::MAX).unwrap();
+                slot.texture_view_id = packed_filter::LINEAR;
+                slot.metadata |= u64::from(limits) << 32;
+            }
+            samplers[3 + j] = slot;
+        }
+        let samplers = g.table(&samplers);
+        let report = g.buffer(&[0xcd; BYTES + 16]);
+        let mut slots = [Slot::NULL; 4];
+        for j in 0..2 {
+            if missing != Some(j) {
+                slots[j + 1] = Slot::texture(rid(cubes[j].gpuResourceID()), 0., 0);
+            }
+        }
+        slots[3] = Slot::buffer(report.gpuAddress(), BYTES as u64);
+        let heap = g.table(&slots);
+        let layout = rs.layout();
+        let mut root = layout.new_argument_buffer();
+        root.set_descriptor_table(layout, 0, heap.gpuAddress());
+        root.set_descriptor_table(layout, 1, samplers.gpuAddress());
+        g.dispatch(
+            k,
+            &root.bytes,
+            &[&report, &heap, &samplers],
+            &[&cubes[0], &cubes[1]],
+            [1, 1, 1],
+        );
+        let words = read(&report);
+        assert_eq!(&words[BYTES / 4..], &[0xcdcd_cdcd; 4]);
+        for i in 0..32 {
+            let face = i % 6;
+            let mip = (i % 5) as f32 * 0.25;
+            let expected = |view: usize, sampler: usize, face, level: f32| {
+                if missing == Some(view) {
+                    [0; 4]
+                } else {
+                    color_for(
+                        view,
+                        face,
+                        (level + bias[sampler]).clamp(minimum[sampler], 1.),
+                    )
+                }
+            };
+            for (j, rgba) in [
+                expected(0, 0, face, mip),
+                expected(1, 1, face ^ 1, 1. - mip),
+                if i & 1 == 1 {
+                    expected(0, 1, face ^ 1, mip)
+                } else {
+                    [3., -4., 5., -6.].map(f32::to_bits)
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let start = (3 * i + j) * 4;
+                assert_eq!(
+                    &words[start..start + 4],
+                    &rgba,
+                    "lane {i} site {j} bias {bias:?} minimum {minimum:?} missing {missing:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn repeated_cube_levels() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(CODE, Some(&rs), &opts);
+    for (level_calls, rgb_words) in [(false, false), (true, false), (true, true)] {
+        let tr = translate_with_passes(
+            &req,
+            Passes {
+                level_calls,
+                rgb_words,
+                ..Passes::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tr.msl.matches("= pf_compute_level").count(),
+            if level_calls { 3 } else { 0 }
+        );
+        check_calls(&g, &g.native(&tr), &rs);
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and the reference converter"]
+fn reference_repeated_cube_levels() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(CODE, Some(&rs), &opts);
+    check_calls(&g, &g.reference(&req), &rs);
+}

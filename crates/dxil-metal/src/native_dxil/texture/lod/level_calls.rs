@@ -1,0 +1,202 @@
+//! Reuse the static code for repeated compute SampleLevel operations.
+//! Each edge still selects its own texture and calls the filter there.
+//! No samples, descriptors or coordinates are cached across calls.
+use super::*;
+use crate::native_dxil::{arrays, emit::FixedLevel, optimize, Optimization};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Layout {
+    cube: bool,
+    view_floor: bool,
+    table: u32,
+    zero_lod: bool,
+}
+
+impl Layout {
+    fn at(ir: &Shader, plan: &Plan, i: &Inst) -> Option<(Self, u32)> {
+        let level = FixedLevel::fixed(ir, plan, i)?;
+        let id = i.result?;
+        let r = level.image;
+        let smp = &plan.access[level.sampler];
+        if !r.float16_filter
+            || r.comparison
+            || r.globally_coherent
+            || r.raster_ordered
+            || smp.comparison
+            || plan.ordered.typed(smp)
+            || plan.direct_zero_lod == Some(id)
+            || plan.shared_zero_lod.contains_key(&id)
+            || !i.args[6..9]
+                .iter()
+                .all(|&arg| ir.undef(arg) || optimize::bits(&ir.values, arg) == Some(0))
+        {
+            return None;
+        }
+        // No layer, comparison, coordinate offset or implicit derivative.
+        // Volume runs have a separate schedule.
+        let cube = match r.kind {
+            Kind::Texture2d { component: 9 } => false,
+            Kind::TextureCube { component: 9 } => true,
+            _ => return None,
+        };
+        let (Binding::Table { offset, index } | Binding::StaticSampler { offset, index }) =
+            smp.binding
+        else {
+            return None;
+        };
+        Some((
+            Self {
+                cube,
+                view_floor: !r.heap_lod_samplers.is_empty(),
+                table: offset,
+                // Only +0 can use a literal throughout this call group.
+                zero_lod: optimize::bits(&ir.values, i.args[9]) == Some(0),
+            },
+            index,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Call {
+    leader: Id,
+    layout: Layout,
+}
+
+#[derive(Default, Debug)]
+pub(in crate::native_dxil) struct LevelCalls(BTreeMap<Id, Call>);
+
+impl LevelCalls {
+    pub(in crate::native_dxil) fn derive(
+        ir: &Shader,
+        plan: &Plan,
+        changes: &mut Vec<Optimization>,
+    ) -> Self {
+        let mut calls = Self::default();
+        if ir.disable_optimizations || !crate::native_dxil::wave::is_compute(ir) {
+            return calls;
+        }
+        let mut groups = BTreeMap::<Layout, Vec<&Inst>>::new();
+        for (b, block) in ir.blocks.iter().enumerate() {
+            // Joined arms select a slot on the incoming edge. Only count
+            // and rewrite ordinary, individually emitted calls.
+            if ir.sample_joins.skip_arm(b) {
+                continue;
+            }
+            for i in &block.code {
+                if let Some((layout, _)) = Layout::at(ir, plan, i) {
+                    groups.entry(layout).or_default().push(i);
+                }
+            }
+        }
+        for (layout, group) in groups {
+            if group.len() < 2 {
+                continue;
+            }
+            let leader = group[0].result.unwrap();
+            for i in group {
+                calls.0.insert(i.result.unwrap(), Call { leader, layout });
+                changes.push(Optimization::inst(
+                    "level_calls",
+                    i,
+                    "share an explicit filter while keeping the checked lookup on its original edge",
+                ));
+            }
+        }
+        calls
+    }
+
+    pub(in crate::native_dxil) fn definitions(
+        &self,
+        s: &mut String,
+        ir: &Shader,
+        plan: &Plan,
+    ) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut seen = 0;
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            let Some(call) = i.result.and_then(|id| self.0.get(&id)) else {
+                continue;
+            };
+            if Layout::at(ir, plan, i).map(|(layout, _)| layout) != Some(call.layout) {
+                return Err(invalid("shared compute level changed after verification"));
+            }
+            seen += 1;
+            if i.result != Some(call.leader) {
+                continue;
+            }
+            let r = &plan.access[plan.handles[&i.args[0]]];
+            let texture = descriptor_type(r, false)?;
+            let leader = call.leader;
+            let coords = if call.layout.cube { "float3" } else { "float2" };
+            let (extra, level) = if call.layout.zero_lod {
+                ("", value(ir, i.args[9])?)
+            } else {
+                (", float pf_input_level", "pf_input_level".to_owned())
+            };
+            // Keep even the root-table pointer arithmetic after the null
+            // check. A null image cannot cause an access to its sampler.
+            let sampler = arrays::table_slot(call.layout.table, "PFSampler", "pf_slot");
+            writeln!(
+                s,
+                "
+static __attribute__((noinline)) float4 pf_compute_level{leader}(
+    constant {texture}& t, constant uint* root, uint pf_slot, {coords} pf_pos{extra}) {{
+  if (is_null_texture(t.tex)) return float4(0);
+  constant auto& smp = {sampler};
+  float4 pf_out;"
+            )
+            .unwrap();
+            lower(
+                s,
+                ir,
+                i,
+                plan,
+                Sample {
+                    reference: None,
+                    op: Operation::Level(format!("{level} + pf_bias")),
+                    minimum: None,
+                },
+                true,
+            )?;
+            s.push_str("  return pf_out;\n}\n");
+        }
+        if seen != self.0.len() {
+            return Err(invalid("missing compute level call"));
+        }
+        Ok(())
+    }
+
+    pub(in crate::native_dxil) fn emit(
+        &self,
+        s: &mut String,
+        ir: &Shader,
+        plan: &Plan,
+        i: &Inst,
+    ) -> Result<bool> {
+        let Some(&call) = i.result.and_then(|id| self.0.get(&id)) else {
+            return Ok(false);
+        };
+        let id = i.result.unwrap();
+        let (_, slot) = Layout::at(ir, plan, i)
+            .filter(|(layout, _)| *layout == call.layout)
+            .ok_or_else(|| invalid("incompatible compute level slot"))?;
+        let r = &plan.access[plan.handles[&i.args[0]]];
+        let pos = shape(r.kind)?.sample_spatial(ir, &i.args[2..6])?;
+        let extra = if call.layout.zero_lod {
+            String::new()
+        } else {
+            format!(", {}", value(ir, i.args[9])?)
+        };
+        writeln!(
+            s,
+            "    v{id} = pf_compute_level{}(t, root, {slot}u, {pos}{extra});",
+            call.leader
+        )
+        .unwrap();
+        Ok(true)
+    }
+}
