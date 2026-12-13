@@ -22,9 +22,16 @@ pub(super) fn signature(op: u32) -> Option<(&'static str, Ty, &'static [Ty])> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HalfWiden {
+    Integer,
+    Finite,
+    Carry,
+}
+
 pub(super) fn append_helpers(
     out: &mut String,
-    half_widen: bool,
+    half_widen: HalfWiden,
     predicated: bool,
     compact_ftou: bool,
 ) {
@@ -40,10 +47,10 @@ pub(super) fn append_helpers(
         out.push_str(CHECKED);
     }
     out.push_str(BEFORE_HALF);
-    out.push_str(if half_widen {
-        NATIVE_HALF
-    } else {
-        INTEGER_HALF
+    out.push_str(match half_widen {
+        HalfWiden::Integer => INTEGER_HALF,
+        HalfWiden::Finite => NATIVE_HALF,
+        HalfWiden::Carry => CARRY_HALF,
     });
     out.push_str(AFTER_HALF);
 }
@@ -111,6 +118,20 @@ inline uint pf_pack_half(float x) {
 const NATIVE_HALF: &str = r#"inline float pf_unpack_half(uint h) {
     uint special = ((h & 0x8000u) << 16) | 0x7f800000u | ((h & 1023u) << 13);
     return (h & 0x7c00u) == 0x7c00u ? as_type<float>(special) : float(as_type<half>(ushort(h)));
+}
+"#;
+
+// Adding one to the isolated five-bit exponent carries into bit 15
+// exactly for exponent 31. In that case, flip exponent bit 14 to make
+// exponent 15. Exact finite widening turns it into exponent 127 and
+// preserves all ten fraction bits, including a signaling NaN payload.
+// Restoring bit 30 produces exponent 255 without converting a NaN.
+// Finite inputs, including both signed zeros, never see either bit flip.
+const CARRY_HALF: &str = r#"inline float pf_unpack_half(uint h) {
+    uint carry = ((h & 0x7c00u) + 0x0400u) & 0x8000u;
+    ushort safe_bits = ushort(h ^ (carry >> 1));
+    float finite_value = float(as_type<half>(safe_bits));
+    return as_type<float>(as_type<uint>(finite_value) | (carry << 15));
 }
 "#;
 

@@ -229,35 +229,38 @@ fn half_widen_preserves_every_encoding() {
     for addresses in [false, true] {
         let rs = numeric_root(addresses);
         let req = CompileRequest::new(NUMERIC, Some(&rs), &opts);
-        let run = |half_widen| {
+        let run = |half_widen, half_carry| {
             let passes = Passes {
                 half_widen,
+                half_carry,
                 ..Passes::NONE
             };
             let translation = translate_with_passes(&req, passes).unwrap();
             let kernel = g.native(&translation);
             dispatch_numeric(&g, &kernel, &rs, addresses, &inputs)
         };
-        let original = run(false);
-        let trial = run(true);
-        assert_eq!(trial.len(), inputs.len() * 16 + 4);
-        assert_eq!(original.len(), trial.len());
-        for (lane, input) in inputs.iter().enumerate() {
-            let h = input[1] & 0xffff;
-            // For NaNs, retain the sign and all ten fraction bits exactly as
-            // the integer implementation does, including signaling payloads.
-            let expected = if h & 0x7fff > 0x7c00 {
-                ((h & 0x8000) << 16) | 0x7f80_0000 | ((h & 0x3ff) << 13)
-            } else {
-                unpack(h).to_bits()
-            };
-            let at = lane * 16;
-            assert_eq!(trial[at + 1], expected, "half input {:#010x}", input[1]);
-            assert_eq!(&trial[at..at + 16], &original[at..at + 16], "lane {lane}");
-            assert_eq!(&trial[at + 12..at + 16], &[0xcdcdcdcd; 4]);
-        }
-        for allocation in [&original, &trial] {
-            assert_eq!(&allocation[inputs.len() * 16..], &[0xcdcdcdcd; 4]);
+        let original = run(false, false);
+        for half_carry in [false, true] {
+            let trial = run(true, half_carry);
+            assert_eq!(trial.len(), inputs.len() * 16 + 4);
+            assert_eq!(original.len(), trial.len());
+            for (lane, input) in inputs.iter().enumerate() {
+                let h = input[1] & 0xffff;
+                // For NaNs, retain the sign and all ten fraction bits exactly as
+                // the integer implementation does, including signaling payloads.
+                let expected = if h & 0x7fff > 0x7c00 {
+                    ((h & 0x8000) << 16) | 0x7f80_0000 | ((h & 0x3ff) << 13)
+                } else {
+                    unpack(h).to_bits()
+                };
+                let at = lane * 16;
+                assert_eq!(trial[at + 1], expected, "half input {:#010x}", input[1]);
+                assert_eq!(&trial[at..at + 16], &original[at..at + 16], "lane {lane}");
+                assert_eq!(&trial[at + 12..at + 16], &[0xcdcdcdcd; 4]);
+            }
+            for allocation in [&original, &trial] {
+                assert_eq!(&allocation[inputs.len() * 16..], &[0xcdcdcdcd; 4]);
+            }
         }
     }
 }

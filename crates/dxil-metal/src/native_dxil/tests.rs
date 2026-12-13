@@ -571,7 +571,11 @@ fn predicated_scalars_guard_operands_and_leave_bindings_unchanged() {
 #[test]
 fn half_widen_changes_only_the_selected_compute_helper() {
     let opts = CompileOptions::default();
-    assert!(!Passes::NONE.half_widen);
+    assert!(!Passes::NONE.half_widen && !Passes::NONE.half_carry);
+    assert_eq!(
+        Passes::default().half_carry,
+        cfg!(feature = "experimental-half-carry")
+    );
     assert_eq!(
         Passes::default().half_widen,
         cfg!(feature = "experimental-half-widen")
@@ -580,10 +584,21 @@ fn half_widen_changes_only_the_selected_compute_helper() {
         let rs = numeric_root(addresses);
         let req = CompileRequest::new(NUMERIC, Some(&rs), &opts);
         for base in [Passes::NONE, Passes::default()] {
-            let convert =
-                |half_widen| translate_with_passes(&req, Passes { half_widen, ..base }).unwrap();
-            let control = convert(false);
-            let mut trial = convert(true);
+            let convert = |half_widen, half_carry| {
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        half_widen,
+                        half_carry,
+                        ..base
+                    },
+                )
+                .unwrap()
+            };
+            let control = convert(false, false);
+            assert_eq!(control, convert(false, true));
+            let mut trial = convert(true, false);
+            let mut carry = convert(true, true);
             let uses = trial
                 .optimizations
                 .iter()
@@ -604,6 +619,22 @@ fn half_widen_changes_only_the_selected_compute_helper() {
             assert!(control.msl[a..b].contains("clz(m)"));
             assert!(!trial.msl[c..d].contains("clz(m)"));
             assert!(trial.msl[c..d].contains("float(as_type<half>(ushort(h)))"));
+            let (e, f) = split(&carry.msl);
+            assert_eq!(&control.msl[..a], &carry.msl[..e]);
+            assert_eq!(&control.msl[b..], &carry.msl[f..]);
+            assert!(carry.msl[e..f].contains("ushort(h ^ (carry >> 1))"));
+            assert!(carry.msl[e..f].contains("as_type<uint>(finite_value) | (carry << 15)"));
+            assert!(!carry.msl[e..f].contains('?'));
+            let selected = carry
+                .optimizations
+                .iter()
+                .filter(|o| o.pass == "half_carry")
+                .map(|o| o.value.unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(selected, sites);
+            carry.optimizations.retain(|o| o.pass != "half_carry");
+            carry.msl.clone_from(&control.msl);
+            assert_eq!(carry, control);
             trial.optimizations.retain(|o| o.pass != "half_widen");
             trial.msl = control.msl.clone();
             assert_eq!(trial, control);
@@ -613,23 +644,84 @@ fn half_widen_changes_only_the_selected_compute_helper() {
         let mut plan = verify::check(&ir, Some(&rs)).unwrap();
         let passes = Passes {
             half_widen: true,
+            half_carry: true,
             ..Passes::NONE
         };
         assert!(optimize::run(&mut ir, Some(&rs), &mut plan, passes)
             .unwrap()
             .is_empty());
-        assert!(!plan.half_widen);
+        assert_eq!(plan.half_widen, math::HalfWiden::Integer);
     }
     let rs = waves::two_buffers(RootDescriptorKind::Srv);
     let req = CompileRequest::new(fused::FAST, Some(&rs), &opts);
     let passes = Passes {
         half_widen: true,
+        half_carry: true,
         ..Passes::NONE
     };
     assert_eq!(
         translate_with_passes(&req, passes).unwrap(),
         translate_unoptimized(&req).unwrap()
     );
+}
+
+#[test]
+#[ignore = "requires the offline Metal toolchain"]
+fn compile_half_carry_for_apple_targets() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let opts = CompileOptions::default();
+    for addresses in [false, true] {
+        let rs = numeric_root(addresses);
+        let req = CompileRequest::new(NUMERIC, Some(&rs), &opts);
+        let t = translate_with_passes(
+            &req,
+            Passes {
+                half_widen: true,
+                half_carry: true,
+                ..Passes::default()
+            },
+        )
+        .unwrap();
+        assert!(t.msl.contains("float(as_type<half>(safe_bits))"));
+        for target in [
+            MetalTarget::macos(26, 0),
+            MetalTarget::ios(26, 0),
+            MetalTarget::ios_simulator(26, 0),
+        ] {
+            let tools = MetalToolchain::discover(target).unwrap();
+            assert!(tools.compile(&t.msl).unwrap().starts_with(b"MTLB"));
+        }
+    }
+}
+
+#[test]
+fn half_carry_preserves_every_low_word_and_ignores_the_high_word() {
+    // Model finite conversion with exact powers of two. Construct
+    // exponent-31 bits directly so no floating operation can quiet them.
+    let finite = |h: u32| {
+        let e = (h >> 10) & 31;
+        let m = (h & 1023) as f32;
+        assert!(e < 31);
+        let x = if e == 0 {
+            m * 2f32.powi(-24)
+        } else {
+            (1024.0 + m) * 2f32.powi(e as i32 - 25)
+        };
+        x.to_bits() | ((h & 0x8000) << 16)
+    };
+    for h in 0..=65535u32 {
+        let expected = if h & 0x7c00 == 0x7c00 {
+            ((h & 0x8000) << 16) | 0x7f80_0000 | ((h & 1023) << 13)
+        } else {
+            finite(h)
+        };
+        for upper in [0u32, 0xa5a5, 0x7fff, 0xffff] {
+            let input = h | (upper << 16);
+            let carry = ((input & 0x7c00) + 0x0400) & 0x8000;
+            let safe = (input ^ (carry >> 1)) & 0xffff;
+            assert_eq!(finite(safe) | (carry << 15), expected, "{input:#010x}");
+        }
+    }
 }
 
 #[test]

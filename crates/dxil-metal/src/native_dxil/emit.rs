@@ -121,7 +121,11 @@ inline uint pf_const_load(constant uint* p, ulong size, ulong offset) {
 }
 "#;
 
-fn common_preamble(half_widen: bool, predicated_scalars: bool, compact_ftou: bool) -> String {
+fn common_preamble(
+    half_widen: super::math::HalfWiden,
+    predicated_scalars: bool,
+    compact_ftou: bool,
+) -> String {
     let mut s = String::from(HEADER);
     super::math::append_helpers(&mut s, half_widen, predicated_scalars, compact_ftou);
     s.push_str(super::memory::atomic::HELPERS);
@@ -130,7 +134,7 @@ fn common_preamble(half_widen: bool, predicated_scalars: bool, compact_ftou: boo
 
 /// Includes helpers for linked stages whose plans may differ.
 pub(super) fn preamble() -> String {
-    let mut s = common_preamble(false, false, false);
+    let mut s = common_preamble(super::math::HalfWiden::Integer, false, false);
     s.push_str(super::typed_buffer::preamble());
     s.push_str(super::packed_filter::LOD_MSL);
     s.push_str(super::packed_filter::CUBE_MSL);

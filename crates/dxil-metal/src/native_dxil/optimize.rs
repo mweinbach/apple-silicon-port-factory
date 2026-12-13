@@ -45,6 +45,8 @@ pub struct Passes {
     pub complement_comparisons: bool,
     /// Widen finite legacy half operands in hardware on compute stages.
     pub half_widen: bool,
+    /// Repair exponent-31 bits after finite widening when half_widen is enabled.
+    pub half_carry: bool,
     pub prune_control_flow: bool,
     /// Compute equivalent terminal pixel arms once, selecting only differing stores.
     pub shared_pixel_outputs: bool,
@@ -278,6 +280,7 @@ impl Passes {
         falling_ramps: false,
         complement_comparisons: false,
         half_widen: false,
+        half_carry: false,
         prune_control_flow: false,
         shared_pixel_outputs: false,
         output_vectors: false,
@@ -406,6 +409,7 @@ impl Default for Passes {
             falling_ramps: cfg!(feature = "experimental-falling-ramps"),
             complement_comparisons: cfg!(feature = "experimental-complement-comparisons"),
             half_widen: cfg!(feature = "experimental-half-widen"),
+            half_carry: cfg!(feature = "experimental-half-carry"),
             prune_control_flow: true,
             shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
             output_vectors: cfg!(feature = "experimental-output-vectors"),
@@ -771,14 +775,24 @@ pub(super) fn run_with(
         observed::derive(ir, plan, passes, &mut changes)?;
     }
     if passes.half_widen && super::wave::is_compute(ir) {
+        use super::math::HalfWiden;
+        let (mode, pass, reason) = if passes.half_carry {
+            (
+                HalfWiden::Carry,
+                "half_carry",
+                "widen a finite half and restore the original exponent-31 sign and payload",
+            )
+        } else {
+            (
+                HalfWiden::Finite,
+                "half_widen",
+                "widen finite legacy halves and preserve every exponent-31 bit",
+            )
+        };
         for i in ir.blocks.iter().flat_map(|b| &b.code) {
             if matches!(i.op, Op::Dx { opcode: 131, .. }) {
-                plan.half_widen = true;
-                changes.push(Optimization::inst(
-                    "half_widen",
-                    i,
-                    "widen finite legacy halves and preserve every exponent-31 bit",
-                ));
+                plan.half_widen = mode;
+                changes.push(Optimization::inst(pass, i, reason));
             }
         }
     }

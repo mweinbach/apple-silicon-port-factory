@@ -614,7 +614,7 @@ pub(super) struct Plan {
     // Literal bounds, closed mip calculations or verified insensitive uses.
     pub numeric_extrema: std::collections::BTreeSet<super::ir::Id>,
     pub complement_comparisons: bool,
-    pub half_widen: bool,
+    pub half_widen: super::math::HalfWiden,
     pub predicated_scalars: bool,
     pub compact_ftou: bool,
     pub fuse_mad: bool,
@@ -718,7 +718,7 @@ impl Plan {
             numeric_extrema: Default::default(),
             positive_roots: Default::default(),
             complement_comparisons: false,
-            half_widen: false,
+            half_widen: super::math::HalfWiden::Integer,
             predicated_scalars: false,
             compact_ftou: false,
             fuse_mad: false,
