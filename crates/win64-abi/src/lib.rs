@@ -18,10 +18,17 @@ fn is_ident_char(b: u8) -> bool {
 }
 
 fn is_narrow_int_type(ty: &str) -> bool {
-    matches!(
-        ty,
-        "u8" | "i8" | "u16" | "i16" | "BYTE" | "BOOLEAN" | "UCHAR" | "USHORT" | "WORD" | "WCHAR" | "SHORT"
-    )
+    // Only whole scalar paths qualify. Looking at the last component alone
+    // would incorrectly shrink pointers such as *const crate::types::WORD.
+    let mut components = ty.rsplit("::");
+    let name = components.next().unwrap_or_default();
+    components.all(|part| !part.is_empty() && part.bytes().all(is_ident_char))
+        && matches!(
+            name,
+            "u8" | "i8" | "u16" | "i16" | "BYTE" | "BOOLEAN" | "UCHAR" | "USHORT"
+                | "WORD" | "WCHAR" | "SHORT" | "ATOM" | "SQLRETURN" | "SQLSMALLINT"
+                | "SQLUSMALLINT" | "WINBIO_BIOMETRIC_SUBTYPE"
+        )
 }
 
 fn parse_narrow_params(params: &str) -> String {
@@ -35,6 +42,7 @@ fn parse_narrow_params(params: &str) -> String {
         if !at_end {
             match ch {
                 b'<' | b'(' | b'[' => depth += 1,
+                b'>' if i > 0 && bytes[i - 1] == b'-' => {} // callback return type
                 b'>' | b')' | b']' => depth -= 1,
                 _ => {}
             }
@@ -45,7 +53,7 @@ fn parse_narrow_params(params: &str) -> String {
             if let Some(colon) = param.find(':') {
                 let lhs = param[..colon].trim();
                 let ty = param[colon + 1..].trim();
-                let (is_mut, ident) = if let Some(rest) = lhs.strip_prefix("mut") {
+                let (is_mut, ident) = if let Some(rest) = lhs.strip_prefix("mut").filter(|s| s.starts_with(char::is_whitespace)) {
                     let r = rest.trim();
                     if !r.is_empty() && r.bytes().all(is_ident_char) {
                         (true, r)
@@ -142,7 +150,9 @@ fn transform_win64_source(raw: &str) -> String {
                                     b')' | b']' => rdepth -= 1,
                                     b';' if rdepth == 0 => break,
                                     b'{' if rdepth == 0 => {
-                                        out.push_str(&raw[cur..=bscan]);
+                                        // The fast path consumes the whole signature, including
+                                        // any nested callback ABI. Rewrite those declarations too.
+                                        out.push_str(&raw[cur..=bscan].replace(NEEDLE, "extern \"C\""));
                                         out.push_str(&guards);
                                         cur = bscan + 1;
                                         break;
@@ -318,4 +328,42 @@ pub fn win64_mods(input: TokenStream) -> TokenStream {
     }
 
     out.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guards_odbc_and_window_aliases_without_narrowing_pointers() {
+        let guards = parse_narrow_params(
+            "id: SQLUSMALLINT, mut n: SQLSMALLINT, atom: crate::user32::ATOM,
+             selector: WINBIO_BIOMETRIC_SUBTYPE, p: *const crate::types::WORD,
+             q: &mut crate::types::WORD, flags: u32, mutex: WORD",
+        );
+        for binding in [
+            "let id: SQLUSMALLINT",
+            "let mut n: SQLSMALLINT",
+            "let atom: crate::user32::ATOM",
+            "let selector: WINBIO_BIOMETRIC_SUBTYPE",
+            "let mutex: WORD",
+        ] {
+            assert!(guards.contains(binding), "missing {binding} in {guards}");
+        }
+        assert_eq!(guards.matches("core::arch::asm!").count(), 5);
+    }
+
+    #[test]
+    fn callback_return_arrows_do_not_hide_following_scalar_parameters() {
+        let source = r#"pub unsafe extern "win64" fn Query(
+            callback: Option<unsafe extern "win64" fn(u8, u16) -> i32>,
+            value: SQLSMALLINT, output: *mut SQLSMALLINT,
+        ) -> i32 { value as i32 }"#;
+        let transformed = transform_win64_source(source);
+        assert_eq!(transformed.matches("core::arch::asm!").count(), 1);
+        assert!(transformed.contains("let value: SQLSMALLINT"));
+        assert!(transformed.contains(r#"unsafe extern "C" fn(u8, u16) -> i32>"#));
+        assert!(!transformed.contains(r#"extern "win64""#));
+        assert!(!transformed.contains("let output:"));
+    }
 }

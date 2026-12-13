@@ -1,4 +1,4 @@
-//! normaliz.dll: full RFC 3492 Punycode (`xn--...`) and IDNA conversion
+//! normaliz.dll: Unicode normalization, RFC 3492 Punycode (`xn--...`) and IDNA conversion
 //! (`IdnToAscii`, `IdnToUnicode`, `IdnToNameprepUnicode`).
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
@@ -558,9 +558,221 @@ pub unsafe extern "win64" fn IdnToNameprepUnicode(
     idn_dispatch(flags, src, cch, dst, cap, convert_domain_to_nameprep)
 }
 
+// Wine 12.0-rc2, dlls/ntdll/locale.c and locale_private.h (Copyright
+// 2004, 2019, 2022 Alexandre Julliard), dlls/kernelbase/locale.c
+// (Copyright 1995 Martin von Loewis, 1998 David Lee Lambert, 2000 Julio
+// César Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov, 2002, 2019
+// Alexandre Julliard), LGPL-2.1-or-later. Match Wine's UTF-16 sizing and
+// error conventions, using the platform's ICU Unicode tables.
+use super::icu;
+
+fn norm_error(err: u32) -> i32 {
+    crate::teb::set_last_error(err);
+    0
+}
+
+fn norm_icu_error(status: i32) -> u32 {
+    match status {
+        icu::U_MEMORY_ALLOCATION_ERROR => 8, // ERROR_NOT_ENOUGH_MEMORY
+        icu::U_UNSUPPORTED_ERROR => 50,      // ERROR_NOT_SUPPORTED
+        _ => ERROR_NO_UNICODE_TRANSLATION,
+    }
+}
+
+unsafe fn norm_input(
+    form: i32,
+    src: *const u16,
+    len: i32,
+) -> Result<(*const std::ffi::c_void, i32), u32> {
+    if src.is_null() || len < -1 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let mut status = 0;
+    let norm = match form {
+        1 => icu::unorm2_getNFCInstance(&mut status),
+        2 => icu::unorm2_getNFDInstance(&mut status),
+        5 => icu::unorm2_getNFKCInstance(&mut status),
+        6 => icu::unorm2_getNFKDInstance(&mut status),
+        _ => return Err(ERROR_INVALID_PARAMETER),
+    };
+    if norm.is_null() || status > 0 {
+        return Err(norm_icu_error(status));
+    }
+    // Never let the ICU guest adapter's 32 Mi-unit bound truncate a string.
+    const MAX_UNITS: i32 = 32 * 1024 * 1024;
+    if len > MAX_UNITS {
+        return Err(8);
+    }
+    if len >= 0 {
+        return Ok((norm, len));
+    }
+    for pos in 0..MAX_UNITS {
+        if src.add(pos as usize).read_unaligned() == 0 {
+            return Ok((norm, pos + 1));
+        }
+    }
+    Err(8)
+}
+
+// ICU preserves isolated surrogates. Windows reports their UTF-16 position,
+// counting a dangling high surrogate as a failure at the *next* code unit.
+unsafe fn norm_invalid_index(src: *const u16, len: i32) -> Option<i32> {
+    let mut i = 0;
+    while i < len {
+        let c = src.add(i as usize).read_unaligned();
+        match c {
+            0 if i != len - 1 => return Some(i),
+            0xd800..=0xdbff => {
+                if i + 1 == len {
+                    return Some(i + 1);
+                }
+                let low = src.add(i as usize + 1).read_unaligned();
+                if !(0xdc00..=0xdfff).contains(&low) {
+                    return Some(i + 1);
+                }
+                if c & 0x3f == 0x3f && low >= 0xdffe {
+                    return Some(i); // U+nFFFE and U+nFFFF
+                }
+                i += 1;
+            }
+            0xdc00..=0xdfff | 0xfdd0..=0xfdef | 0xfffe..=0xffff => return Some(i),
+            _ => (),
+        }
+        i += 1;
+    }
+    None
+}
+
+pub unsafe extern "win64" fn NormalizeString(
+    form: i32,
+    src: *const u16,
+    src_len: i32,
+    dst: *mut u16,
+    dst_len: i32,
+) -> i32 {
+    if dst_len < 0 {
+        return norm_error(ERROR_INVALID_PARAMETER);
+    }
+    if dst_len != 0 && dst.is_null() {
+        return norm_error(ERROR_INSUFFICIENT_BUFFER);
+    }
+    let (norm, len) = match norm_input(form, src, src_len) {
+        Ok(v) => v,
+        Err(e) => return norm_error(e),
+    };
+    if dst_len == 0 || len == 0 {
+        // The Windows size query estimates without interpreting code units.
+        let estimate = len * if form <= 2 { 3 } else { 18 };
+        crate::teb::set_last_error(0);
+        return if estimate > 64 { (len + len / 8).max(64) } else { estimate };
+    }
+    if let Some(index) = norm_invalid_index(src, len) {
+        crate::teb::set_last_error(ERROR_NO_UNICODE_TRANSLATION);
+        return -index;
+    }
+
+    // Preflight to avoid allocating based on guest capacity. An exact ICU
+    // capacity also prevents appending an extra NUL to a counted input.
+    let mut status = 0;
+    let need = icu::unorm2_normalize(norm, src, len, std::ptr::null_mut(), 0, &mut status);
+    if status > 0 && status != icu::U_BUFFER_OVERFLOW_ERROR {
+        return norm_error(norm_icu_error(status));
+    }
+    if need > dst_len {
+        crate::teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return -need;
+    }
+    status = 0;
+    let written = icu::unorm2_normalize(norm, src, len, dst, need, &mut status);
+    if status > 0 {
+        return norm_error(norm_icu_error(status));
+    }
+    crate::teb::set_last_error(0);
+    written
+}
+
+pub unsafe extern "win64" fn IsNormalizedString(form: i32, src: *const u16, src_len: i32) -> i32 {
+    let (norm, len) = match norm_input(form, src, src_len) {
+        Ok(v) => v,
+        Err(e) => return norm_error(e),
+    };
+    if norm_invalid_index(src, len).is_some() {
+        return norm_error(ERROR_NO_UNICODE_TRANSLATION);
+    }
+    let mut status = 0;
+    let result = icu::unorm2_isNormalized(norm, src, len, &mut status);
+    if status > 0 {
+        return norm_error(norm_icu_error(status));
+    }
+    i32::from(result != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalization_forms_unaligned_and_counted() {
+        unsafe {
+            for (form, input, expected) in [
+                (1, "A\u{30a}한🚀", "Å한🚀"),
+                (2, "Å한", "A\u{30a}한"),
+                (5, "ﬃＡ", "ffiA"),
+                (6, "ﬁÅ", "fiA\u{30a}"),
+            ] {
+                let units = crate::strings::to_wide_z(input);
+                let mut src = [0u8; 48];
+                let s = src.as_mut_ptr().add(1).cast::<u16>();
+                for (i, u) in units.iter().enumerate() {
+                    s.add(i).write_unaligned(*u);
+                }
+                let mut dst = [0xccu8; 48];
+                let d = dst.as_mut_ptr().add(1).cast::<u16>();
+                crate::teb::set_last_error(0);
+                assert_eq!(IsNormalizedString(form, s, -1), 0);
+                assert_eq!(crate::teb::last_error(), 0);
+                let expected = crate::strings::to_wide_z(expected);
+                let n = expected.len() as i32;
+                assert_eq!(NormalizeString(form, s, units.len() as i32 - 1, d, 20), n - 1);
+                assert_eq!(d.add(n as usize - 1).read_unaligned(), 0xcccc);
+                assert_eq!(NormalizeString(form, s, -1, d, n), n);
+                for (i, u) in expected.iter().enumerate() {
+                    assert_eq!(d.add(i).read_unaligned(), *u);
+                }
+                assert_eq!(IsNormalizedString(form, d, n), 1);
+                assert_eq!(dst[0], 0xcc);
+                assert_eq!(dst[1 + n as usize * 2], 0xcc);
+            }
+        }
+    }
+
+    #[test]
+    fn normalization_estimates_malformed_input_and_short_buffers() {
+        unsafe {
+            let s = [0x41u16, 0x42, 0xd800, 0x5a, 0];
+            let mut buf = [0xcccdu16; 8];
+            let d = buf.as_mut_ptr();
+            let null = std::ptr::null_mut();
+            crate::teb::set_last_error(1);
+            assert_eq!(NormalizeString(1, s.as_ptr(), -1, null, 0), 15);
+            assert_eq!(crate::teb::last_error(), 0);
+            assert_eq!(NormalizeString(6, s.as_ptr(), -1, null, 0), 64);
+            assert_eq!(NormalizeString(6, s.as_ptr(), -1, d, 8), -3);
+            assert_eq!(crate::teb::last_error(), ERROR_NO_UNICODE_TRANSLATION);
+            assert_eq!(IsNormalizedString(2, s.as_ptr(), 3), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_NO_UNICODE_TRANSLATION);
+            assert_eq!(NormalizeString(1, [65, 0xdc12].as_ptr(), 2, d, 8), -1);
+            assert_eq!(NormalizeString(1, [65, 0, 66].as_ptr(), 3, d, 8), -1);
+            assert_eq!(NormalizeString(1, s.as_ptr(), 2, d, 1), -2);
+            assert_eq!(crate::teb::last_error(), ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(buf, [0xcccd; 8]);
+            assert_eq!(NormalizeString(0, s.as_ptr(), 2, null, 0), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(NormalizeString(1, s.as_ptr(), 0, d, 8), 0);
+            assert_eq!(crate::teb::last_error(), 0);
+            assert_eq!(IsNormalizedString(1, s.as_ptr(), 0), 1);
+        }
+    }
 
     fn call_idn(
         f: unsafe extern "win64" fn(u32, *const u16, i32, *mut u16, i32) -> i32,

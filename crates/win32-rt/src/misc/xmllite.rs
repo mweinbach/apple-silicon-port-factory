@@ -1,4 +1,7 @@
 // Ported from Wine 11.23 dlls/xmllite/ (LGPL-2.1-or-later)
+// Stream decoding, reader state and value chunks adapted from Wine 12.0-rc2
+// dlls/xmllite/reader.c and dlls/xmllite/tests/reader.c (LGPL-2.1-or-later).
+// Copyright 2010, 2012-2013, 2016-2017 Nikolay Sivov
 //! xmllite.dll: Streaming XML 1.0 pull parser (`IXmlReader`, `IXmlReaderInput`)
 //! and writer (`IXmlWriter`, `IXmlWriterOutput`) supporting UTF-8, UTF-16LE/BE,
 //! US-ASCII, ISO-8859-1, namespaces, attributes, CDATA, comments, processing
@@ -124,6 +127,8 @@ const XML_STANDALONE_YES: u32 = 1;
 const XML_STANDALONE_NO: u32 = 2;
 
 // XmlError HRESULTs
+const E_PENDING: HRESULT = 0x8000_000Au32 as i32;
+const E_ABORT: HRESULT = 0x8000_4004u32 as i32;
 const MX_E_INPUTEND: HRESULT = 0xC00C_EE01u32 as i32;
 const MX_E_ENCODING: HRESULT = 0xC00C_EE02u32 as i32;
 const WC_E_WHITESPACE: HRESULT = 0xC00C_EE21u32 as i32;
@@ -204,74 +209,100 @@ impl XmlEncoding {
     }
 }
 
-fn decode_bytes_to_chars(raw: &[u8], requested: XmlEncoding, hint: bool) -> Result<Vec<char>, HRESULT> {
-    let (enc, data) = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        (XmlEncoding::Utf8, &raw[3..])
-    } else if raw.starts_with(&[0xFF, 0xFE]) {
-        (XmlEncoding::Utf16Le, &raw[2..])
-    } else if raw.starts_with(&[0xFE, 0xFF]) {
-        (XmlEncoding::Utf16Be, &raw[2..])
-    } else if requested != XmlEncoding::Auto {
-        (requested, raw)
-    } else if raw.len() >= 4 && raw[0] == 0x3C && raw[1] == 0x00 && raw[2] != 0x00 && raw[3] == 0x00
-    {
-        (XmlEncoding::Utf16Le, raw)
-    } else if raw.len() >= 4 && raw[0] == 0x00 && raw[1] == 0x3C && raw[2] == 0x00 && raw[3] != 0x00
-    {
-        (XmlEncoding::Utf16Be, raw)
-    } else {
-        (XmlEncoding::Utf8, raw)
-    };
+/// Only an incomplete BOM or code point survives a successful feed. In
+/// particular, don't convert the same UTF-16 block again after a refill.
+struct XmlDecoder {
+    encoding: XmlEncoding,
+    hint: bool,
+    start: bool,
+    raw: Vec<u8>,
+    prev_cr: bool,
+}
 
-    let _ = hint;
-    let decoded: String = match enc {
-        XmlEncoding::Utf8 | XmlEncoding::Auto | XmlEncoding::UsAscii => {
-            match std::str::from_utf8(data) {
-                Ok(s) => s.to_string(),
-                Err(_) => {
-                    if enc == XmlEncoding::UsAscii {
-                        return Err(MX_E_ENCODING);
-                    }
-                    String::from_utf8_lossy(data).into_owned()
-                }
-            }
-        }
-        XmlEncoding::Latin1 => data.iter().map(|&b| b as char).collect(),
-        XmlEncoding::Utf16Le => {
-            let mut u16s = Vec::with_capacity(data.len() / 2);
-            let mut i = 0;
-            while i + 1 < data.len() {
-                u16s.push(u16::from_le_bytes([data[i], data[i + 1]]));
-                i += 2;
-            }
-            String::from_utf16_lossy(&u16s)
-        }
-        XmlEncoding::Utf16Be => {
-            let mut u16s = Vec::with_capacity(data.len() / 2);
-            let mut i = 0;
-            while i + 1 < data.len() {
-                u16s.push(u16::from_be_bytes([data[i], data[i + 1]]));
-                i += 2;
-            }
-            String::from_utf16_lossy(&u16s)
-        }
-        XmlEncoding::Unknown => return Err(MX_E_ENCODING),
-    };
-
-    // Normalize CR-LF and standalone CR to LF per XML 1.0 §2.11.
-    let mut out = Vec::with_capacity(decoded.len());
-    let mut chars = decoded.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(c);
-        }
+impl XmlDecoder {
+    fn new(encoding: XmlEncoding, hint: bool) -> Self {
+        Self { encoding, hint, start: true, raw: Vec::new(), prev_cr: false }
     }
-    Ok(out)
+
+    fn feed(&mut self, bytes: &[u8], end: bool, out: &mut Vec<char>) -> Result<(), HRESULT> {
+        self.raw.try_reserve(bytes.len()).map_err(|_| E_OUTOFMEMORY)?;
+        self.raw.extend_from_slice(bytes);
+        let mut data = self.raw.as_slice();
+        if self.start {
+            // A sequential stream may split even the BOM over several Read calls.
+            if !end && (data.len() < 2 || data == [0xef, 0xbb]) {
+                return Ok(());
+            }
+            self.start = false;
+            let (enc, skip) = match data {
+                [0xef, 0xbb, 0xbf, ..] => (XmlEncoding::Utf8, 3),
+                [0xff, 0xfe, ..] => (XmlEncoding::Utf16Le, 2),
+                [0xfe, 0xff, ..] => (XmlEncoding::Utf16Be, 2),
+                _ if self.encoding != XmlEncoding::Auto && !self.hint => (self.encoding, 0),
+                [b'<', 0, ..] => (XmlEncoding::Utf16Le, 0),
+                [0, b'<', ..] => (XmlEncoding::Utf16Be, 0),
+                _ if self.encoding == XmlEncoding::Auto => (XmlEncoding::Utf8, 0),
+                _ => (self.encoding, 0),
+            };
+            self.encoding = enc;
+            data = &data[skip..];
+        }
+
+        out.try_reserve(data.len()).map_err(|_| E_OUTOFMEMORY)?;
+        let prev_cr = &mut self.prev_cr;
+        let mut push = |c| {
+            // XML 1.0 §2.11 also applies across input buffer boundaries.
+            if !(*prev_cr && c == '\n') {
+                out.push(if c == '\r' { '\n' } else { c });
+            }
+            *prev_cr = c == '\r';
+        };
+        let consumed = match self.encoding {
+            XmlEncoding::Utf8 => {
+                let text = match std::str::from_utf8(data) {
+                    Ok(text) => text,
+                    Err(e) if !end && e.error_len().is_none() => {
+                        std::str::from_utf8(&data[..e.valid_up_to()]).map_err(|_| MX_E_ENCODING)?
+                    }
+                    Err(_) => return Err(MX_E_ENCODING),
+                };
+                text.chars().for_each(push);
+                text.len()
+            }
+            XmlEncoding::Latin1 | XmlEncoding::UsAscii => {
+                if self.encoding == XmlEncoding::UsAscii && !data.is_ascii() {
+                    return Err(MX_E_ENCODING);
+                }
+                data.iter().copied().map(char::from).for_each(push);
+                data.len()
+            }
+            XmlEncoding::Utf16Le | XmlEncoding::Utf16Be => {
+                let le = self.encoding == XmlEncoding::Utf16Le;
+                let unit = |pair: &[u8]| {
+                    if le {
+                        u16::from_le_bytes([pair[0], pair[1]])
+                    } else {
+                        u16::from_be_bytes([pair[0], pair[1]])
+                    }
+                };
+                let mut count = data.len() & !1;
+                if end && count != data.len() {
+                    return Err(MX_E_ENCODING);
+                }
+                if !end && count >= 2 && (0xd800..=0xdbff).contains(&unit(&data[count - 2..])) {
+                    count -= 2;
+                }
+                for c in char::decode_utf16(data[..count].chunks_exact(2).map(unit)) {
+                    push(c.map_err(|_| MX_E_ENCODING)?);
+                }
+                count
+            }
+            XmlEncoding::Auto | XmlEncoding::Unknown => return Err(MX_E_ENCODING),
+        };
+        let remaining = data.len() - consumed;
+        self.raw.drain(..self.raw.len() - remaining);
+        Ok(())
+    }
 }
 
 fn encode_u16_to_bytes(units: &[u16], enc: XmlEncoding) -> Result<Vec<u8>, HRESULT> {
@@ -389,6 +420,65 @@ struct OpenElem {
     ns_mark: usize,
 }
 
+// Keep both references alive while Read runs or re-enters SetInput.
+struct ReaderInput {
+    stream: OwnedComPtr,
+    _owner: OwnedComPtr,
+}
+
+// Look ahead for a complete node before committing changes to the namespace
+// and element stacks. Offsets are relative to the start of the unfinished
+// node so an E_PENDING retry can continue without scanning its prefix again.
+#[derive(Default)]
+struct NodeScan {
+    checked: usize,
+    quote: Option<char>,
+    in_subset: bool,
+}
+
+impl NodeScan {
+    fn ready(&mut self, chars: &[char]) -> bool {
+        let Some(first) = chars.first() else { return false };
+        if *first != '<' {
+            let found = chars[self.checked..].contains(&'<');
+            self.checked = chars.len();
+            return found;
+        }
+
+        // A terminator can straddle successive reads.
+        let (prefix_len, end): (usize, &[char]) = match chars {
+            ['<', '?', ..] => (2, &['?', '>']),
+            ['<', '!', '-', '-', ..] => (4, &['-', '-', '>']),
+            ['<', '!', '[', 'C', 'D', 'A', 'T', 'A', '[', ..] => (9, &[']', ']', '>']),
+            _ => (0, &[]),
+        };
+        if !end.is_empty() {
+            let start = self.checked.saturating_sub(end.len() - 1).max(prefix_len);
+            self.checked = chars.len();
+            return chars[start..].windows(end.len()).any(|w| w == end);
+        }
+
+        let doctype = chars.starts_with(&['<', '!', 'D', 'O', 'C', 'T', 'Y', 'P', 'E']);
+        for &c in &chars[self.checked..] {
+            if let Some(q) = self.quote {
+                if c == q {
+                    self.quote = None;
+                }
+            } else {
+                match c {
+                    '"' | '\'' => self.quote = Some(c),
+                    '[' if doctype => self.in_subset = true,
+                    ']' if doctype => self.in_subset = false,
+                    '>' if !self.in_subset => return true,
+                    _ => (),
+                }
+            }
+        }
+        self.checked = chars.len();
+        false
+    }
+}
+
 struct XmlReaderState {
     read_state: isize,
     error_hr: HRESULT,
@@ -401,11 +491,13 @@ struct XmlReaderState {
     resolver: Option<Arc<OwnedComPtr>>,
 
     // Input buffer
-    stream_obj: Option<Arc<OwnedComPtr>>, // AddRef'd ISequentialStream
-    encoding: XmlEncoding,
-    encoding_hint: bool,
+    input: Option<Arc<ReaderInput>>,
+    generation: u64,
+    decoder: XmlDecoder,
+    scan: NodeScan,
+    reading: bool,
+    stream_end: bool,
     base_uri: Box<[u16]>,
-    loaded: bool,
     chars: Vec<char>,
     pos: usize,
     line: u32,
@@ -422,7 +514,7 @@ struct XmlReaderState {
     prefix: Box<[u16]>,
     ns_uri: Box<[u16]>,
     value: Box<[u16]>,
-    chunk_offset: usize,
+    chunk_offset: isize, // negative after GetValue returns an unread suffix
 
     // Attributes on current element / xmldecl / doctype
     attrs: Vec<ParsedAttr>,
@@ -478,7 +570,7 @@ fn split_qname(qname: &str) -> (&str, &str) {
 impl XmlReaderState {
     fn new() -> Self {
         Self {
-            read_state: XML_READ_STATE_INITIAL,
+            read_state: XML_READ_STATE_CLOSED,
             error_hr: S_OK,
             conformance: XML_CONFORMANCE_DOCUMENT,
             dtd_processing: DTD_PROHIBIT,
@@ -487,11 +579,13 @@ impl XmlReaderState {
             random_access: 0,
             mlang: None,
             resolver: None,
-            stream_obj: None,
-            encoding: XmlEncoding::Auto,
-            encoding_hint: false,
+            input: None,
+            generation: 0,
+            decoder: XmlDecoder::new(XmlEncoding::Auto, false),
+            scan: NodeScan::default(),
+            reading: false,
+            stream_end: false,
             base_uri: empty_wide_box(),
-            loaded: false,
             chars: Vec::new(),
             pos: 0,
             line: 1,
@@ -519,7 +613,12 @@ impl XmlReaderState {
     fn reset_parse_state(&mut self) {
         self.read_state = XML_READ_STATE_INITIAL;
         self.error_hr = S_OK;
-        self.loaded = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.decoder = XmlDecoder::new(XmlEncoding::Auto, false);
+        self.scan = NodeScan::default();
+        self.reading = false;
+        self.stream_end = false;
+        self.base_uri = empty_wide_box();
         self.chars.clear();
         self.pos = 0;
         self.line = 1;
@@ -744,6 +843,10 @@ impl XmlReaderState {
         self.read_state = XML_READ_STATE_ERROR;
         self.error_hr = hr;
         self.node_type = XML_NODE_NONE;
+        self.depth = 0;
+        self.cur_attr = None;
+        self.attrs.clear();
+        self.set_node_strings("", "", "", "", "");
         hr
     }
 
@@ -1182,92 +1285,69 @@ unsafe extern "win64" fn reader_qi(
     qi_helper(this, riid, ppv, &[IID_IXmlReader])
 }
 
-unsafe fn read_all_from_seq_stream(stream: *mut c_void) -> Result<Vec<u8>, HRESULT> {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let mut read_n: u32 = 0;
-        let hr = com_call_slot(
-            stream,
-            3, // ISequentialStream::Read
-            &[
-                chunk.as_mut_ptr() as u64,
-                chunk.len() as u64,
-                (&mut read_n as *mut u32) as u64,
-            ],
-        )
-        .unwrap_or(E_FAIL as u64) as HRESULT;
-        if hr < 0 {
-            return Err(hr);
-        }
-        if read_n == 0 {
-            break;
-        }
-        let n = (read_n as usize).min(chunk.len());
-        out.extend_from_slice(&chunk[..n]);
-        if hr == S_FALSE {
-            break;
-        }
+unsafe fn read_seq_chunk(stream: *mut c_void, buf: &mut [u8]) -> Result<(usize, bool), HRESULT> {
+    let mut count = 0u32;
+    let hr = com_call_slot(
+        stream,
+        3, // ISequentialStream::Read
+        &[buf.as_mut_ptr() as u64, buf.len() as u64, (&mut count as *mut u32) as u64],
+    )
+    .unwrap_or(E_FAIL as u64) as HRESULT;
+    if hr < 0 {
+        return Err(hr);
     }
-    Ok(out)
+    if count as usize > buf.len() {
+        return Err(E_FAIL);
+    }
+    Ok((count as usize, hr == S_FALSE || count == 0))
 }
 
 unsafe extern "win64" fn reader_set_input(
     this: *mut ComObj<XmlReaderInner>,
     input: *mut c_void,
 ) -> HRESULT {
+    let state = &ComObj::inner(this).state;
+    let (old, generation) = {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.reset_parse_state();
+        (st.input.take(), st.generation)
+    };
+    drop(old); // Release can re-enter this reader.
     if input.is_null() {
-        let old_stream = {
-            let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-            let old = st.stream_obj.take();
-            st.reset_parse_state();
-            st.read_state = XML_READ_STATE_CLOSED;
-            old
-        };
-        drop(old_stream);
         return S_OK;
     }
 
-    // Check if input is our IXmlReaderInput or a raw ISequentialStream/IStream.
-    let mut target_stream_unk = input;
-    let mut enc = XmlEncoding::Auto;
-    let mut hint = false;
-    let mut base_uri = empty_wide_box();
+    // The provided IXmlReaderInput owns the underlying IUnknown. For raw
+    // streams keep the same two references Wine's internal wrapper would.
+    let mut ri = std::ptr::null_mut();
+    let (owner, target, enc, hint, base_uri) =
+        if com_call_qi(input, &IID_IXmlReaderInput, &mut ri) == S_OK && !ri.is_null() {
+            let owner = OwnedComPtr(ri);
+            let Some(obj) = ComObj::<XmlReaderInputInner>::from_iface(ri, reader_input_vtbl()) else {
+                return E_FAIL;
+            };
+            let inner = &obj.inner;
+            (owner, inner.stream_unk, inner.encoding, inner.hint, inner.base_uri.clone())
+        } else {
+            com_call_add_ref(input);
+            (OwnedComPtr(input), input, XmlEncoding::Auto, false, empty_wide_box())
+        };
 
-    let mut ri_iface: *mut c_void = std::ptr::null_mut();
-    if com_call_qi(input, &IID_IXmlReaderInput, &mut ri_iface) >= 0 && !ri_iface.is_null() {
-        if let Some(ri_obj) =
-            ComObj::<XmlReaderInputInner>::from_iface(ri_iface, reader_input_vtbl())
-        {
-            target_stream_unk = ri_obj.inner.stream_unk;
-            enc = ri_obj.inner.encoding;
-            hint = ri_obj.inner.hint;
-            base_uri = ri_obj.inner.base_uri.clone();
-        }
-        com_call_release(ri_iface);
-    }
-
-    // Obtain ISequentialStream (try IStream then ISequentialStream).
-    let mut seq_stream: *mut c_void = std::ptr::null_mut();
-    let hr = com_call_qi(target_stream_unk, &IID_ISequentialStream, &mut seq_stream);
-    if hr < 0 || seq_stream.is_null() {
-        let hr2 = com_call_qi(target_stream_unk, &IID_IStream, &mut seq_stream);
-        if hr2 < 0 || seq_stream.is_null() {
-            return E_NOINTERFACE;
+    let mut stream = std::ptr::null_mut();
+    if com_call_qi(target, &IID_IStream, &mut stream) != S_OK || stream.is_null() {
+        let hr = com_call_qi(target, &IID_ISequentialStream, &mut stream);
+        if hr != S_OK || stream.is_null() {
+            return if hr < 0 { hr } else { E_NOINTERFACE };
         }
     }
-
-    let new_stream = Arc::new(OwnedComPtr(seq_stream));
-    let old_stream = {
-        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-        let old = st.stream_obj.replace(new_stream);
-        st.encoding = enc;
-        st.encoding_hint = hint;
-        st.base_uri = base_uri;
-        st.reset_parse_state();
-        old
-    };
-    drop(old_stream);
+    let new_input = Arc::new(ReaderInput { stream: OwnedComPtr(stream), _owner: owner });
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.generation != generation {
+        return E_ABORT; // A callback already installed a new input.
+    }
+    st.input = Some(new_input);
+    st.decoder = XmlDecoder::new(enc, hint);
+    st.base_uri = base_uri;
     S_OK
 }
 
@@ -1388,76 +1468,62 @@ unsafe extern "win64" fn reader_read(
     this: *mut ComObj<XmlReaderInner>,
     node_type: *mut u32,
 ) -> HRESULT {
-    let need_load = {
-        let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref stream_arc) = st.stream_obj else {
-            if !node_type.is_null() {
-                std::ptr::write_unaligned(node_type, XML_NODE_NONE);
-            }
-            return S_FALSE;
-        };
-        if st.read_state == XML_READ_STATE_CLOSED {
-            if !node_type.is_null() {
-                std::ptr::write_unaligned(node_type, XML_NODE_NONE);
-            }
-            return S_FALSE;
-        }
-        if st.read_state == XML_READ_STATE_EOF {
-            if !node_type.is_null() {
-                std::ptr::write_unaligned(node_type, XML_NODE_NONE);
-            }
-            return S_FALSE;
-        }
-        if st.read_state == XML_READ_STATE_ERROR {
-            if !node_type.is_null() {
-                std::ptr::write_unaligned(node_type, XML_NODE_NONE);
-            }
-            return st.error_hr;
-        }
-        if !st.loaded {
-            Some((Arc::clone(stream_arc), st.encoding, st.encoding_hint))
-        } else {
-            None
-        }
-    };
-
-    // Read stream strictly outside the Mutex guard!
-    if let Some((stream_arc, enc, hint)) = need_load {
-        let read_res = read_all_from_seq_stream(stream_arc.0);
-        drop(stream_arc);
-        let raw = match read_res {
-            Ok(b) => b,
-            Err(hr) => {
-                let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-                let fhr = st.fail(hr);
-                if !node_type.is_null() {
-                    std::ptr::write_unaligned(node_type, XML_NODE_NONE);
-                }
-                return fhr;
-            }
-        };
-        let chars = match decode_bytes_to_chars(&raw, enc, hint) {
-            Ok(c) => c,
-            Err(hr) => {
-                let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-                let fhr = st.fail(hr);
-                if !node_type.is_null() {
-                    std::ptr::write_unaligned(node_type, XML_NODE_NONE);
-                }
-                return fhr;
-            }
-        };
-        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.chars = chars;
-        st.loaded = true;
-    }
-
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    let hr = st.parse_next();
     if !node_type.is_null() {
-        std::ptr::write_unaligned(node_type, st.node_type);
+        node_type.write_unaligned(XML_NODE_NONE);
     }
-    hr
+    let state = &ComObj::inner(this).state;
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut buf = [0u8; 4096];
+    loop {
+        match st.read_state {
+            XML_READ_STATE_CLOSED | XML_READ_STATE_EOF => return S_FALSE,
+            XML_READ_STATE_ERROR => return st.error_hr,
+            _ => (),
+        }
+        if st.reading {
+            return E_PENDING;
+        }
+        let s = &mut *st;
+        if s.stream_end
+            || (s.dtd_processing == DTD_PROHIBIT && s.starts_with("<!DOCTYPE"))
+            || s.scan.ready(&s.chars[s.pos..])
+        {
+            s.scan = NodeScan::default();
+            let hr = s.parse_next();
+            if !node_type.is_null() {
+                node_type.write_unaligned(s.node_type);
+            }
+            return hr;
+        }
+        let Some(input) = s.input.clone() else { return S_FALSE };
+        // Compact only at refill boundaries, so many small elements in the
+        // same buffer do not cause a quadratic number of moves.
+        if s.pos != 0 {
+            s.chars.drain(..s.pos);
+            s.pos = 0;
+        }
+        s.reading = true;
+        drop(st);
+        let result = read_seq_chunk(input.stream.0, &mut buf);
+        st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.input.as_ref().is_some_and(|current| Arc::ptr_eq(current, &input)) {
+            drop(st);
+            return E_ABORT; // SetInput ran while the guest stream was reading.
+        }
+        // The reader retains another Arc, so this drop cannot call Release.
+        drop(input);
+        st.reading = false;
+        let (n, end) = match result {
+            Ok(result) => result,
+            Err(E_PENDING) => return E_PENDING,
+            Err(hr) => return st.fail(hr),
+        };
+        let s = &mut *st;
+        if let Err(hr) = s.decoder.feed(&buf[..n], end, &mut s.chars) {
+            return s.fail(hr);
+        }
+        s.stream_end = end;
+    }
 }
 
 unsafe extern "win64" fn reader_get_node_type(
@@ -1474,7 +1540,7 @@ unsafe extern "win64" fn reader_get_node_type(
         st.node_type
     };
     std::ptr::write_unaligned(node_type, nt);
-    S_OK
+    if st.read_state == XML_READ_STATE_CLOSED { S_FALSE } else { S_OK }
 }
 
 unsafe extern "win64" fn reader_move_to_first_attribute(
@@ -1609,12 +1675,19 @@ unsafe extern "win64" fn reader_get_value(
     value: *mut LPCWSTR,
     len: *mut u32,
 ) -> HRESULT {
-    let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    let slice: &[u16] = match st.cur_attr {
+    if value.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+    // Once GetValue exposes a partially read suffix, further chunk reads are
+    // disabled until the cursor moves, but repeated GetValue calls agree.
+    let offset = st.chunk_offset.unsigned_abs();
+    st.chunk_offset = -(offset as isize);
+    let slice = match st.cur_attr {
         Some(i) => &st.attrs[i].value,
         None => &st.value,
     };
-    write_str_out(slice, value, len)
+    write_str_out(&slice[offset..], value, len)
 }
 
 unsafe extern "win64" fn reader_read_value_chunk(
@@ -1623,32 +1696,29 @@ unsafe extern "win64" fn reader_read_value_chunk(
     chunk_size: u32,
     read_out: *mut u32,
 ) -> HRESULT {
+    if !read_out.is_null() {
+        read_out.write_unaligned(0);
+    }
+    if chunk_size == 0 {
+        return S_OK;
+    }
     if buffer.is_null() {
         return E_INVALIDARG;
     }
     let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    let total = match st.cur_attr {
-        Some(i) => st.attrs[i].value.len().saturating_sub(1),
-        None => st.value.len().saturating_sub(1),
-    };
-    if st.chunk_offset >= total {
-        if !read_out.is_null() {
-            std::ptr::write_unaligned(read_out, 0);
-        }
-        return S_FALSE;
-    }
-    let avail = total - st.chunk_offset;
-    let take = avail.min(chunk_size as usize);
-    let src: &[u16] = match st.cur_attr {
+    let Ok(offset) = usize::try_from(st.chunk_offset) else { return S_FALSE };
+    let src = match st.cur_attr {
         Some(i) => &st.attrs[i].value,
         None => &st.value,
     };
-    for i in 0..take {
-        std::ptr::write_unaligned(buffer.add(i), src[st.chunk_offset + i]);
+    let n = (src.len() - 1 - offset).min(chunk_size as usize);
+    if n == 0 {
+        return S_FALSE;
     }
-    st.chunk_offset += take;
+    std::ptr::copy(src.as_ptr().add(offset).cast::<u8>(), buffer.cast::<u8>(), n * 2);
+    st.chunk_offset += n as isize;
     if !read_out.is_null() {
-        std::ptr::write_unaligned(read_out, take as u32);
+        read_out.write_unaligned(n as u32);
     }
     S_OK
 }
@@ -3136,7 +3206,252 @@ mod tests {
         assert_eq!(GetHGlobalFromStream(stm, &mut hglob), S_OK);
         let hr = com_call_slot(stm, 5, &[0, 0, 0]).unwrap() as HRESULT;
         assert_eq!(hr, S_OK);
-        read_all_from_seq_stream(stm).unwrap()
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let (n, end) = read_seq_chunk(stm, &mut buffer).unwrap();
+            bytes.extend_from_slice(&buffer[..n]);
+            if end {
+                return bytes;
+            }
+        }
+    }
+
+    #[test]
+    fn xml_decoder_split_sequences() {
+        let text = "<r>é€🦀\r\n𐐀\rX</r>";
+        let expected = "<r>é€🦀\n𐐀\nX</r>";
+        let le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for bytes in [
+            [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat(),
+            [b"\xff\xfe".as_slice(), le.as_slice()].concat(),
+            [b"\xfe\xff".as_slice(), be.as_slice()].concat(),
+            le,
+            be,
+        ] {
+            for stride in 1..=bytes.len() {
+                let mut decoder = XmlDecoder::new(XmlEncoding::Auto, false);
+                let mut out = Vec::new();
+                for chunk in bytes.chunks(stride) {
+                    decoder.feed(chunk, false, &mut out).unwrap();
+                    assert!(decoder.raw.len() <= 3, "decoder retained a complete scalar");
+                }
+                decoder.feed(&[], true, &mut out).unwrap();
+                assert_eq!(out.into_iter().collect::<String>(), expected, "stride {stride}");
+                assert!(decoder.raw.is_empty());
+            }
+        }
+        for bad in [
+            b"<r>\xe2\x82".as_slice(),
+            b"<r>\x80",
+            b"<r>\xf0\x9f\x80",
+            b"\xff\xfe\x00\xd8",
+            b"\xfe\xff\xdc\x00",
+            b"\xff\xfe<",
+        ] {
+            let mut decoder = XmlDecoder::new(XmlEncoding::Auto, false);
+            assert_eq!(decoder.feed(bad, true, &mut Vec::new()), Err(MX_E_ENCODING));
+        }
+    }
+
+    #[test]
+    fn xml_reader_long_unicode_refills() {
+        unsafe {
+            let mut reader = std::ptr::null_mut();
+            assert_eq!(CreateXmlReader(IID_IXmlReader.to_bytes().as_ptr(), &mut reader, std::ptr::null_mut()), S_OK);
+            let r = reader.cast::<ComObj<XmlReaderInner>>();
+            let mut state = -1;
+            assert_eq!(reader_get_property(r, PROP_READER_READ_STATE, &mut state), S_OK);
+            assert_eq!(state, XML_READ_STATE_CLOSED);
+            let mut nt = 99;
+            assert_eq!(reader_get_node_type(r, &mut nt), S_FALSE);
+            assert_eq!(nt, XML_NODE_NONE);
+
+            // Split UTF-8 just after the lead byte at the first 4096-byte
+            // boundary, then stress many UTF-16 refills with surrogate pairs.
+            let value = format!("{}🦀{}é", "a".repeat(4092), "À𐐀ᚠ".repeat(6701));
+            let xml = format!("<r>{value}</r>");
+            for bytes in [
+                xml.as_bytes().to_vec(),
+                [vec![0xff, 0xfe], xml.encode_utf16().flat_map(u16::to_le_bytes).collect()].concat(),
+                [vec![0xfe, 0xff], xml.encode_utf16().flat_map(u16::to_be_bytes).collect()].concat(),
+            ] {
+                let stm = make_stream(&bytes);
+                assert_eq!(reader_set_input(r, stm), S_OK);
+                com_call_release(stm);
+                assert_eq!(reader_read(r, &mut nt), S_OK);
+                assert_eq!(nt, XML_NODE_ELEMENT);
+                assert_eq!(reader_read(r, &mut nt), S_OK);
+                assert_eq!(nt, XML_NODE_TEXT);
+                let mut ptr = std::ptr::null();
+                let mut len = 0;
+                assert_eq!(reader_get_value(r, &mut ptr, &mut len), S_OK);
+                assert_eq!(len as usize, value.encode_utf16().count());
+                assert_eq!(String::from_utf16(std::slice::from_raw_parts(ptr, len as usize)).unwrap(), value);
+                assert_eq!(reader_read(r, &mut nt), S_OK);
+                assert_eq!(nt, XML_NODE_END_ELEMENT);
+                assert_eq!(reader_read(r, &mut nt), S_FALSE);
+                assert_eq!(nt, XML_NODE_NONE);
+            }
+            com_call_release(reader);
+        }
+    }
+
+    enum ReadStep {
+        Bytes(&'static [u8], HRESULT),
+        Error(HRESULT),
+        Overrun,
+        Replace(usize, usize),
+    }
+
+    type FragmentStream = ComObj<Mutex<std::collections::VecDeque<ReadStep>>>;
+
+    unsafe extern "win64" fn fragment_qi(
+        this: *mut FragmentStream,
+        iid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        qi_helper(this, iid, out, &[IID_ISequentialStream])
+    }
+
+    unsafe extern "win64" fn fragment_read(
+        this: *mut FragmentStream,
+        buf: *mut u8,
+        size: u32,
+        read: *mut u32,
+    ) -> HRESULT {
+        let step = ComObj::inner(this).lock().unwrap().pop_front();
+        read.write_unaligned(0);
+        match step {
+            Some(ReadStep::Bytes(bytes, hr)) if bytes.len() <= size as usize => {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+                read.write_unaligned(bytes.len() as u32);
+                hr
+            }
+            Some(ReadStep::Error(hr)) => hr,
+            Some(ReadStep::Overrun) => {
+                read.write_unaligned(size + 1);
+                S_OK
+            }
+            Some(ReadStep::Replace(reader, replacement)) => {
+                reader_set_input(reader as *mut ComObj<XmlReaderInner>, replacement as *mut c_void)
+            }
+            _ => E_NOTIMPL,
+        }
+    }
+
+    fn fragments(steps: Vec<ReadStep>) -> *mut FragmentStream {
+        type Inner = Mutex<std::collections::VecDeque<ReadStep>>;
+        static VTBL: OnceLock<[usize; 4]> = OnceLock::new();
+        let vtbl = register_vtable_once(&VTBL, || [
+            fragment_qi as *const () as usize,
+            com_add_ref::<Inner> as *const () as usize,
+            com_release::<Inner> as *const () as usize,
+            fragment_read as *const () as usize,
+        ]);
+        ComObj::new(vtbl, Mutex::new(steps.into()))
+    }
+
+    #[test]
+    fn xml_reader_wrapper_and_value_chunks() {
+        use ReadStep::{Bytes, Error};
+        unsafe {
+            let mut reader = std::ptr::null_mut();
+            assert_eq!(CreateXmlReader(IID_IXmlReader.to_bytes().as_ptr(), &mut reader, std::ptr::null_mut()), S_OK);
+            let r = reader.cast::<ComObj<XmlReaderInner>>();
+            let source = fragments(vec![
+                Bytes(b"<r a='>", S_OK), Bytes(b"q'>", S_OK), Error(E_PENDING),
+                Bytes(b"<!-", S_OK), Bytes(b"-a\xe2", S_OK), Error(E_PENDING),
+                Bytes(b"\x82\xac b--", S_OK), Bytes(b"><![CD", S_OK),
+                Bytes(b"ATA[a > b]]", S_OK), Bytes(b"></r>", S_FALSE),
+            ]);
+            let uri = wide_boxed("test.xml");
+            let mut input = std::ptr::null_mut();
+            assert_eq!(CreateXmlReaderInputWithEncodingCodePage(
+                source.cast(), std::ptr::null_mut(), 65001, FALSE, uri.as_ptr(), &mut input,
+            ), S_OK);
+            assert_eq!(reader_set_input(r, input), S_OK);
+            assert_eq!(ComObj::ref_count(input.cast::<ComObj<XmlReaderInputInner>>()), 2);
+            com_call_release(input);
+            assert_eq!(ComObj::ref_count(source), 3);
+            let mut nt = 0;
+            assert_eq!(reader_read(r, &mut nt), S_OK);
+            assert_eq!(nt, XML_NODE_ELEMENT);
+            // The initial read must not consume a pending step after a full node.
+            assert_eq!(reader_read(r, &mut nt), E_PENDING);
+            assert_eq!(nt, XML_NODE_NONE);
+            assert_eq!(reader_read(r, &mut nt), E_PENDING);
+            assert_eq!(reader_read(r, &mut nt), S_OK);
+            assert_eq!(nt, XML_NODE_COMMENT);
+            let mut buf = [0xa5u8; 12];
+            let dst = buf.as_mut_ptr().add(1).cast::<u16>();
+            let count = buf.as_mut_ptr().add(7).cast::<u32>();
+            assert_eq!(reader_read_value_chunk(r, dst, 2, count), S_OK);
+            assert_eq!(count.read_unaligned(), 2);
+            assert_eq!(dst.read_unaligned(), 'a' as u16);
+            assert_eq!(dst.add(1).read_unaligned(), '€' as u16);
+            assert_eq!((buf[0], buf[5], buf[11]), (0xa5, 0xa5, 0xa5));
+            let mut ptr = std::ptr::null();
+            let mut len = 0;
+            for _ in 0..2 {
+                assert_eq!(reader_get_value(r, &mut ptr, &mut len), S_OK);
+                assert_eq!(len, 2);
+                assert_eq!(strings::from_wide(ptr), " b");
+                assert_eq!(reader_read_value_chunk(r, dst, 1, count), S_FALSE);
+                assert_eq!(count.read_unaligned(), 0);
+                assert_eq!(reader_read_value_chunk(r, std::ptr::null_mut(), 0, count), S_OK);
+            }
+            assert_eq!(reader_read(r, &mut nt), S_OK);
+            assert_eq!(nt, XML_NODE_CDATA);
+            assert_eq!(reader_read_value_chunk(r, dst, 2, count), S_OK);
+            assert_eq!(dst.read_unaligned(), 'a' as u16);
+            assert_eq!(reader_read(r, &mut nt), S_OK);
+            assert_eq!(nt, XML_NODE_END_ELEMENT);
+            assert_eq!(reader_read(r, &mut nt), S_FALSE);
+            assert_eq!(reader_set_input(r, std::ptr::null_mut()), S_OK);
+            assert_eq!(ComObj::ref_count(source), 1);
+            com_call_release(source.cast());
+            com_call_release(reader);
+        }
+    }
+
+    #[test]
+    fn xml_reader_reentrant_replacement_and_failed_stream() {
+        unsafe {
+            let mut reader = std::ptr::null_mut();
+            assert_eq!(CreateXmlReader(IID_IXmlReader.to_bytes().as_ptr(), &mut reader, std::ptr::null_mut()), S_OK);
+            let r = reader.cast::<ComObj<XmlReaderInner>>();
+            let replacement = make_stream(b"<fresh/>");
+            let source = fragments(vec![ReadStep::Replace(reader as usize, replacement as usize)]);
+            assert_eq!(reader_set_input(r, source.cast()), S_OK);
+            let mut nt = 0;
+            assert_eq!(reader_read(r, &mut nt), E_ABORT);
+            assert_eq!(nt, XML_NODE_NONE);
+            assert_eq!(ComObj::ref_count(source), 1);
+            assert_eq!(reader_read(r, &mut nt), S_OK);
+            assert_eq!(nt, XML_NODE_ELEMENT);
+            let mut ptr = std::ptr::null();
+            assert_eq!(reader_get_local_name(r, &mut ptr, std::ptr::null_mut()), S_OK);
+            assert_eq!(strings::from_wide(ptr), "fresh");
+            com_call_release(source.cast());
+            com_call_release(replacement);
+
+            for (step, hr) in [
+                (ReadStep::Overrun, E_FAIL),
+                (ReadStep::Error(E_INVALIDARG), E_INVALIDARG),
+                (ReadStep::Bytes(b"<a>\xc2", S_FALSE), MX_E_ENCODING),
+            ] {
+                let broken = fragments(vec![step]);
+                assert_eq!(reader_set_input(r, broken.cast()), S_OK);
+                com_call_release(broken.cast());
+                for _ in 0..2 {
+                    assert_eq!(reader_read(r, &mut nt), hr);
+                    assert_eq!(nt, XML_NODE_NONE);
+                }
+            }
+            com_call_release(reader);
+        }
     }
 
     #[test]

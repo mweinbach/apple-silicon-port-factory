@@ -1,3 +1,8 @@
+// Blob, file and include conformance cases adapted from Wine 12.0-rc2,
+// dlls/d3dcompiler_43/tests/{blob,hlsl_d3d9}.c (LGPL-2.1-or-later).
+// Copyright 2010 Rico Schüller, 2010 Travis Athougies, and
+// 2020 Zebediah Figura for CodeWeavers.
+
 use super::dxbc::{
     build_dxbc_container, dxbc_checksum, strip_dxbc_container, D3DCOMPILER_STRIP_DEBUG_INFO,
     D3DCOMPILER_STRIP_PRIVATE_DATA, D3DCOMPILER_STRIP_REFLECTION_DATA, D3D_BLOB_ALL_SIGNATURE_BLOB,
@@ -319,8 +324,15 @@ fn strip_shader_checksum_handles_both_md5_padding_branches_and_bad_input() {
     unsafe {
         let mut out: *mut c_void = 0x1234usize as *mut c_void;
         let junk = b"NOT_A_DXBC_BLOB";
-        assert_eq!(D3DStripShader(junk.as_ptr(), junk.len(), 0, &mut out), E_FAIL);
-        assert!(out.is_null());
+        assert_eq!(
+            D3DStripShader(junk.as_ptr(), junk.len(), 0, &mut out),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(out as usize, 0x1234);
+        assert_eq!(
+            D3DStripShader(junk.as_ptr(), junk.len(), 0, NULL.cast()),
+            E_FAIL
+        );
 
         // Null args return E_INVALIDARG and clear out pointers.
         let mut code: *mut c_void = 0x1234usize as *mut c_void;
@@ -356,6 +368,11 @@ fn strip_shader_checksum_handles_both_md5_padding_branches_and_bad_input() {
         let data = take_blob_bytes(out_blob);
         assert_eq!(data.len(), 64);
         assert!(data.iter().all(|&b| b == 0));
+        assert_eq!(D3DCreateBlob(0, NULL.cast()), D3DERR_INVALIDCALL);
+        assert_eq!(D3DCreateBlob(0, &mut out_blob), S_OK);
+        assert!(take_blob_bytes(out_blob).is_empty());
+        assert_eq!(D3DCreateBlob(usize::MAX, &mut out), E_OUTOFMEMORY);
+        assert_eq!(out as usize, 0x1234);
     }
 }
 
@@ -792,6 +809,49 @@ fn reflect_sm51_dxbc_com_interfaces_and_d3d11_vs_d3d12_layouts() {
 }
 
 #[test]
+fn shader_arguments_reject_unreadable_strings_descriptors_and_callbacks() {
+    unsafe {
+        let bad = usize::MAX as *mut c_void;
+        let src = b"#include \"test.hlsli\"\n";
+        let mut out = std::ptr::null_mut();
+        let mut err = std::ptr::null_mut();
+        let broken = D3dShaderMacro {
+            name: b"VALUE\0".as_ptr(),
+            definition: bad.cast(),
+        };
+        let null = std::ptr::null_mut();
+        let vtable = [0usize; 2];
+        let mut invalid_table = bad;
+        let mut missing_methods = vtable.as_ptr();
+        for (name, macros) in [
+            (bad.cast(), null),
+            (std::ptr::null_mut(), bad),
+            (std::ptr::null_mut(), std::ptr::addr_of!(broken).cast_mut().cast()),
+        ] {
+            assert_eq!(
+                D3DPreprocess(src.as_ptr().cast(), src.len(), name, macros, null, &mut out, &mut err),
+                E_INVALIDARG
+            );
+            assert!(out.is_null() && err.is_null());
+        }
+        for include in [
+            bad,
+            std::ptr::addr_of_mut!(invalid_table).cast(),
+            std::ptr::addr_of_mut!(missing_methods).cast(),
+        ] {
+            assert_eq!(
+                D3DPreprocess(src.as_ptr().cast(), src.len(), null.cast(), null, include, &mut out, &mut err),
+                E_FAIL
+            );
+            assert!(out.is_null());
+            assert!(String::from_utf8_lossy(&take_blob_bytes(err)).contains("ID3DInclude"));
+        }
+        assert_eq!(D3DReadFileToBlob(bad.cast(), &mut out), E_INVALIDARG);
+        assert_eq!(D3DCreateBlob(8, bad.cast()), D3DERR_INVALIDCALL);
+    }
+}
+
+#[test]
 fn preprocess_macros_conditionals_and_guest_include_callback() {
     #[repr(C)]
     struct TestInclude {
@@ -900,11 +960,14 @@ float eval(float x) { return 0.0f; }
         let tmp_dir = std::env::temp_dir().join(format!("d3dc_pp_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         let hdr_path = tmp_dir.join("common.hlsli");
-        let main_path = tmp_dir.join("main.hlsl");
+        let _mount = crate::path::tests::scoped_mount_for_test(
+            &crate::path::absolute("d3d47-headers"),
+            &tmp_dir,
+        );
         std::fs::write(&hdr_path, "#pragma once\nfloat shared_fn() { return 42.0f; }\n").unwrap();
         let std_src =
             "#include \"common.hlsli\"\n#include \"common.hlsli\"\nfloat main() { return shared_fn(); }\n";
-        let main_c = make_cstring(&main_path.to_string_lossy());
+        let main_c = make_cstring(r"d3d47-headers\main.hlsl");
         let mut std_out: *mut c_void = std::ptr::null_mut();
         let mut std_err: *mut c_void = std::ptr::null_mut();
         assert_eq!(
@@ -921,6 +984,39 @@ float eval(float x) { return 0.0f; }
         );
         let std_text = String::from_utf8_lossy(&take_blob_bytes(std_out)).into_owned();
         assert_eq!(std_text.matches("shared_fn() { return 42.0f; }").count(), 1);
+        let include = D3D_COMPILE_STANDARD_FILE_INCLUDE as *mut c_void;
+        let unnamed = "#include \"d3d47-headers/common.hlsli\"\n";
+        assert_eq!(
+            D3DPreprocess(
+                unnamed.as_ptr().cast(),
+                unnamed.len(),
+                NULL.cast(),
+                NULL,
+                include,
+                &mut std_out,
+                &mut std_err,
+            ),
+            S_OK
+        );
+        assert!(std_err.is_null());
+        assert!(String::from_utf8_lossy(&take_blob_bytes(std_out)).contains("return 42.0f"));
+
+        // Native filenames that happen to exist are not guest include paths.
+        let native = format!("#include \"{}\"\n", hdr_path.display());
+        assert_eq!(
+            D3DPreprocess(
+                native.as_ptr().cast(),
+                native.len(),
+                NULL.cast(),
+                NULL,
+                include,
+                &mut std_out,
+                &mut std_err,
+            ),
+            E_FAIL
+        );
+        assert!(std_out.is_null());
+        assert!(String::from_utf8_lossy(&take_blob_bytes(std_err)).contains("cannot open include"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
         // #error produces diagnostic error blob and E_FAIL
@@ -1142,7 +1238,7 @@ fn get_blob_part_flags_and_composite_signature_requirements() {
     let all_sigs = build_test_dxbc(&[(*b"ISG1", &isg1), (*b"OSG1", &osg1), (*b"PSG1", &psg1)]);
 
     unsafe {
-        // Non-zero flags must be rejected with D3DERR_INVALIDCALL.
+        // A caller may be holding a reference already. Failed calls leave it intact.
         let mut out: *mut c_void = 0x1usize as *mut c_void;
         assert_eq!(
             D3DGetBlobPart(
@@ -1154,7 +1250,7 @@ fn get_blob_part_flags_and_composite_signature_requirements() {
             ),
             D3DERR_INVALIDCALL
         );
-        assert!(out.is_null());
+        assert_eq!(out as usize, 1);
 
         // INPUT_AND_OUTPUT_SIGNATURE_BLOB requires BOTH input and output signatures.
         assert_eq!(
@@ -1167,7 +1263,7 @@ fn get_blob_part_flags_and_composite_signature_requirements() {
             ),
             E_FAIL
         );
-        assert!(out.is_null());
+        assert_eq!(out as usize, 1);
 
         // ALL_SIGNATURE_BLOB requires input, output, AND patch constant signatures.
         assert_eq!(
@@ -1180,7 +1276,7 @@ fn get_blob_part_flags_and_composite_signature_requirements() {
             ),
             E_FAIL
         );
-        assert!(out.is_null());
+        assert_eq!(out as usize, 1);
 
         assert_eq!(
             D3DGetBlobPart(
@@ -1199,4 +1295,475 @@ fn get_blob_part_flags_and_composite_signature_requirements() {
         assert_eq!(chunks[1].0, *b"OSG1");
         assert_eq!(chunks[2].0, *b"PSG1");
     }
+}
+
+#[test]
+fn signature_and_debug_exports_keep_table_order_padding_and_raw_bytes() {
+    // Non-DWORD payloads exercise the inter-section padding, including a
+    // reversed signature table and an odd-sized final chunk.
+    let debug = b"\0\xffdebug\0data";
+    let shader = build_test_dxbc(&[
+        (*b"OSG5", b"odd"),
+        (*b"SPDB", b"separate pdb"),
+        (*b"ISGN", b"fives"),
+        (*b"SDBG", debug),
+    ]);
+    let mut guest = vec![0xcc];
+    guest.extend_from_slice(&shader);
+    let mut slot = [u64::MAX; 2];
+    unsafe {
+        let src = guest.as_ptr().add(1).cast();
+        let out = slot.as_mut_ptr().cast::<u8>().add(1).cast::<*mut c_void>();
+        assert_eq!(D3DGetInputSignatureBlob(src, shader.len(), out), S_OK);
+        let input = take_blob_bytes(out.read_unaligned());
+        assert_eq!(parse_chunk_fourccs(&input), [(*b"ISGN", b"fives".to_vec())]);
+        assert_eq!(D3DGetOutputSignatureBlob(src, shader.len(), out), S_OK);
+        let output = take_blob_bytes(out.read_unaligned());
+        assert_eq!(parse_chunk_fourccs(&output), [(*b"OSG5", b"odd".to_vec())]);
+        assert_eq!(
+            D3DGetInputAndOutputSignatureBlob(src, shader.len(), out),
+            S_OK
+        );
+        let both = take_blob_bytes(out.read_unaligned());
+        assert_eq!(both.len(), 65);
+        assert_eq!(crate::strings::le_u32(&both, 32), Some(40));
+        assert_eq!(crate::strings::le_u32(&both, 36), Some(52));
+        assert_eq!(both[51], 0xab);
+        assert_eq!(
+            parse_chunk_fourccs(&both),
+            [(*b"OSG5", b"odd".to_vec()), (*b"ISGN", b"fives".to_vec())]
+        );
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        for signature in [&input, &output, &both] {
+            assert!(dxil_metal::dxbc::verify_checksum(signature));
+        }
+        assert_eq!(
+            D3DGetInputSignatureBlob(both.as_ptr().cast(), both.len(), out),
+            S_OK
+        );
+        assert_eq!(take_blob_bytes(out.read_unaligned()), input);
+        assert_eq!(
+            D3DGetOutputSignatureBlob(both.as_ptr().cast(), both.len(), out),
+            S_OK
+        );
+        assert_eq!(take_blob_bytes(out.read_unaligned()), output);
+        assert_eq!(D3DGetDebugInfo(src, shader.len(), out), S_OK);
+        assert_eq!(take_blob_bytes(out.read_unaligned()), debug);
+        assert_eq!(slot[0] & 0xff, 0xff);
+        assert_eq!(slot[1] >> 8, u64::MAX >> 8);
+        assert_eq!(&guest[1..], shader);
+    }
+}
+
+#[test]
+fn debug_info_requires_sdbg_and_keeps_pdb_separate() {
+    let pdb = b"pdb bytes";
+    let shader = build_test_dxbc(&[(*b"SPDB", pdb)]);
+    let mut out = NULL;
+    unsafe {
+        let src = shader.as_ptr().cast();
+        assert_eq!(D3DGetDebugInfo(src, shader.len(), &mut out), E_FAIL);
+        assert!(out.is_null());
+        assert_eq!(
+            D3DGetBlobPart(src, shader.len(), dxbc::D3D_BLOB_PDB, 0, &mut out),
+            S_OK
+        );
+        assert_eq!(take_blob_bytes(out), pdb);
+    }
+}
+
+#[test]
+fn blob_part_exports_reject_invalid_or_ambiguous_inputs_without_writing() {
+    type Extract = unsafe extern "win64" fn(*const c_void, usize, *mut *mut c_void) -> HRESULT;
+    let getters: [Extract; 4] = [
+        D3DGetInputSignatureBlob,
+        D3DGetOutputSignatureBlob,
+        D3DGetInputAndOutputSignatureBlob,
+        D3DGetDebugInfo,
+    ];
+    let shader = build_test_dxbc(&[(*b"ISGN", b"in"), (*b"OSGN", b"out"), (*b"SDBG", b"data")]);
+    let duplicates = build_test_dxbc(&[
+        (*b"ISGN", b"in"),
+        (*b"ISG1", b"second input"),
+        (*b"OSGN", b"out"),
+        (*b"OSG5", b"second output"),
+        (*b"SDBG", b"one"),
+        (*b"SDBG", b"two"),
+    ]);
+    let mut corrupt = shader.clone();
+    corrupt[4] ^= 1;
+    let mut bad_offset = shader.clone();
+    bad_offset[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+    let digest = dxbc_checksum(&bad_offset[20..]);
+    bad_offset[4..20].copy_from_slice(&digest);
+    let mut bad_version = shader.clone();
+    bad_version[20] = 2;
+    let digest = dxbc_checksum(&bad_version[20..]);
+    bad_version[4..20].copy_from_slice(&digest);
+    let mut aliased = shader.clone();
+    aliased.copy_within(32..36, 36);
+    let digest = dxbc_checksum(&aliased[20..]);
+    aliased[4..20].copy_from_slice(&digest);
+    let mut out = 0x1234usize as *mut c_void;
+    unsafe {
+        let src = shader.as_ptr().cast();
+        for get in getters {
+            assert_eq!(get(NULL, shader.len(), &mut out), D3DERR_INVALIDCALL);
+            assert_eq!(get(src, shader.len(), NULL.cast()), D3DERR_INVALIDCALL);
+            for size in [0, 28, 32, shader.len() - 1, usize::MAX] {
+                assert_eq!(get(src, size, &mut out), D3DERR_INVALIDCALL);
+            }
+            for broken in [&corrupt, &bad_offset, &bad_version, &duplicates, &aliased] {
+                assert_eq!(get(broken.as_ptr().cast(), broken.len(), &mut out), E_FAIL);
+            }
+            assert_eq!(out as usize, 0x1234);
+        }
+        for part in [13, 0x7fff, 0x8004, u32::MAX] {
+            assert_eq!(
+                D3DGetBlobPart(src, shader.len(), part, 0, &mut out),
+                D3DERR_INVALIDCALL
+            );
+        }
+        assert_eq!(
+            D3DStripShader(corrupt.as_ptr(), corrupt.len(), 0, &mut out),
+            E_FAIL
+        );
+        assert_eq!(
+            D3DStripShader(aliased.as_ptr(), aliased.len(), 0, &mut out),
+            E_FAIL
+        );
+        assert_eq!(out as usize, 0x1234);
+        assert_eq!(
+            D3DSetBlobPart(
+                src,
+                shader.len(),
+                D3D_BLOB_PRIVATE_DATA,
+                0,
+                src,
+                usize::MAX,
+                &mut out
+            ),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+    }
+}
+
+#[test]
+fn blob_apis_preflight_the_entire_guest_mapping() {
+    unsafe {
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let mapping = libc::mmap(
+            NULL,
+            page_size * 3,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_ANON | libc::MAP_PRIVATE,
+            -1,
+            0,
+        );
+        assert_ne!(mapping, libc::MAP_FAILED);
+        let guard = mapping.cast::<u8>().add(page_size);
+        assert_eq!(libc::mprotect(guard.cast(), page_size, libc::PROT_NONE), 0);
+        let sentinel = 0x1234usize as *mut c_void;
+        let mut out = sentinel;
+        for start in [guard.sub(31), guard, (usize::MAX - 8) as *mut u8] {
+            assert_eq!(
+                D3DGetInputSignatureBlob(start.cast(), 32, &mut out),
+                D3DERR_INVALIDCALL
+            );
+            assert_eq!(out, sentinel);
+        }
+        // Both ends of the second range are readable. Its middle is not.
+        let src = guard.sub(33);
+        for size in [34, page_size + 34, u32::MAX as usize] {
+            let mut header = [0u8; 32];
+            header[..4].copy_from_slice(b"DXBC");
+            header[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+            std::ptr::copy_nonoverlapping(header.as_ptr(), src, header.len());
+            assert_eq!(
+                D3DGetInputSignatureBlob(src.cast(), size, &mut out),
+                D3DERR_INVALIDCALL
+            );
+            assert_eq!(
+                D3DStripShader(src, size, 0, &mut out),
+                D3DERR_INVALIDCALL
+            );
+            assert_eq!(out, sentinel);
+        }
+        let shader = build_test_dxbc(&[(*b"ISGN", b"value")]);
+        let start = guard.sub(shader.len());
+        std::ptr::copy_nonoverlapping(shader.as_ptr(), start, shader.len());
+        assert_eq!(
+            D3DGetInputSignatureBlob(start.cast(), shader.len(), &mut out),
+            S_OK
+        );
+        assert_eq!(take_blob_bytes(out), shader);
+        assert_eq!(
+            D3DSetBlobPart(
+                start.cast(),
+                shader.len(),
+                D3D_BLOB_PRIVATE_DATA,
+                0,
+                guard.sub(1).cast(),
+                2,
+                &mut out
+            ),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+        out = sentinel;
+        assert_eq!(
+            D3DDisassemble(guard.cast(), 1, 0, NULL.cast(), &mut out),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+        assert_eq!(libc::munmap(mapping, page_size * 3), 0);
+    }
+}
+
+#[test]
+fn blob_file_apis_roundtrip_guest_com_and_respect_create_disposition() {
+    // A foreign blob does not have our Obj<Blob> layout. Both its vtable and
+    // the object itself start one byte off alignment.
+    unsafe extern "win64" fn get_pointer(this: *const u8) -> *const u8 {
+        this.add(16)
+    }
+    unsafe extern "win64" fn unreadable_pointer(_this: *const u8) -> *const u8 {
+        (usize::MAX - 1) as *const u8
+    }
+    unsafe extern "win64" fn get_size(this: *const u8) -> usize {
+        this.add(8).cast::<usize>().read_unaligned()
+    }
+    let dir = std::env::temp_dir().join(format!("d3d47-blob-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let _mount = crate::path::tests::scoped_mount_for_test(r"Q:\d3d47-blob", &dir);
+    let mut wide = vec![0xff];
+    wide.extend(
+        r"Q:\d3d47-blob\test-α.cso"
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes),
+    );
+    let mut table = [0usize; 6];
+    let mut object = [0u64; 4];
+    let mut slot = [0u64; 2];
+    let payload = b"\0\x80\xff\x31\0";
+    unsafe {
+        let file = wide.as_ptr().add(1).cast();
+        let out = slot.as_mut_ptr().cast::<u8>().add(1).cast::<*mut c_void>();
+        assert_eq!(
+            D3DReadFileToBlob(file, NULL.cast()),
+            0x8007_0002u32 as HRESULT
+        );
+        assert_eq!(D3DReadFileToBlob(file, out), 0x8007_0002u32 as HRESULT);
+        assert!(out.read_unaligned().is_null());
+
+        let vtbl = table.as_mut_ptr().cast::<u8>().add(1).cast::<usize>();
+        let guest = object.as_mut_ptr().cast::<u8>().add(1);
+        for (index, method) in [
+            (3, get_pointer as *const () as usize),
+            (4, get_size as *const () as usize),
+        ] {
+            crate::register_native_va(method as u64, method);
+            vtbl.add(index).write_unaligned(method);
+        }
+        guest.cast::<*const usize>().write_unaligned(vtbl);
+        guest.add(8).cast::<usize>().write_unaligned(payload.len());
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), guest.add(16), payload.len());
+        assert_eq!(D3DWriteBlobToFile(guest.cast(), file, FALSE), S_OK);
+        assert_eq!(D3DReadFileToBlob(file, out), S_OK);
+        assert_eq!(take_blob_bytes(out.read_unaligned()), payload);
+        assert_eq!(D3DReadFileToBlob(file, NULL.cast()), E_INVALIDARG);
+
+        // Invalid arguments and failed CREATE_NEW must leave existing bytes alone.
+        let method = unreadable_pointer as *const () as usize;
+        crate::register_native_va(method as u64, method);
+        vtbl.add(3).write_unaligned(method);
+        assert_eq!(D3DWriteBlobToFile(guest.cast(), file, TRUE), E_INVALIDARG);
+        assert_eq!(std::fs::read(dir.join("test-α.cso")).unwrap(), payload);
+        guest.add(8).cast::<usize>().write_unaligned(usize::MAX);
+        assert_eq!(
+            D3DWriteBlobToFile(guest.cast(), file, TRUE),
+            0x8007_00dfu32 as HRESULT
+        );
+        assert_eq!(D3DWriteBlobToFile(NULL, file, TRUE), E_INVALIDARG);
+        assert_eq!(
+            D3DWriteBlobToFile((usize::MAX - 1) as *mut c_void, file, TRUE),
+            E_INVALIDARG
+        );
+        let empty = blob::new(Vec::new());
+        assert_eq!(
+            D3DWriteBlobToFile(empty, file, FALSE),
+            0x8007_0050u32 as HRESULT
+        );
+        assert_eq!(std::fs::read(dir.join("test-α.cso")).unwrap(), payload);
+        assert_eq!(D3DWriteBlobToFile(empty, file, TRUE), S_OK);
+        assert!(take_blob_bytes(empty).is_empty());
+        assert_eq!(D3DReadFileToBlob(file, out), S_OK);
+        assert!(take_blob_bytes(out.read_unaligned()).is_empty());
+        let native = blob::new(payload.to_vec());
+        let device = crate::strings::to_wide_z(r"\\.\PhysicalDrive177");
+        assert!(D3DWriteBlobToFile(native, device.as_ptr(), TRUE) < 0);
+        out.write_unaligned(native);
+        assert!(D3DReadFileToBlob(device.as_ptr(), out) < 0);
+        assert_eq!(out.read_unaligned(), native);
+        assert_eq!(D3DWriteBlobToFile(native, file, TRUE), S_OK);
+        assert_eq!(take_blob_bytes(native), payload);
+        assert_eq!(std::fs::read(dir.join("test-α.cso")).unwrap(), payload);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn standard_includes_preserve_unc_names_and_nested_mounts() {
+    let dir = std::env::temp_dir().join(format!("d3d47-unc-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let _mount = crate::path::tests::scoped_mount_for_test(r"\\d3d47-test\shaders\include", &dir);
+    std::fs::write(dir.join("common.hlsli"), "#error mounted UNC include\n").unwrap();
+    let src = "#include \"include/common.hlsli\"\n";
+    let name = make_cstring(r"\\d3d47-test\shaders\main.hlsl");
+    unsafe {
+        let mut out = NULL;
+        let mut errors = NULL;
+        assert_eq!(
+            D3DPreprocess(
+                src.as_ptr().cast(),
+                src.len(),
+                name.as_ptr().cast(),
+                NULL,
+                D3D_COMPILE_STANDARD_FILE_INCLUDE as *mut c_void,
+                &mut out,
+                &mut errors,
+            ),
+            E_FAIL
+        );
+        assert!(out.is_null());
+        let diagnostic = take_blob_bytes(errors);
+        let diagnostic = String::from_utf8_lossy(&diagnostic);
+        assert!(diagnostic.contains(r"\\d3d47-test\shaders\include\common.hlsli"), "{diagnostic}");
+        assert!(diagnostic.contains("mounted UNC include"));
+        assert!(!diagnostic.contains(dir.to_string_lossy().as_ref()));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn compile_from_file_routes_guest_paths_includes_and_diagnostics() {
+    let dir = std::env::temp_dir().join(format!("d3d47-source-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let _mount = crate::path::tests::scoped_mount_for_test(r"Q:\d3d47-source", &dir);
+    let source = crate::strings::to_wide_z(r"Q:\d3d47-source\Shader.hlsl");
+    let defines = [
+        D3dShaderMacro {
+            name: b"LEVEL\0".as_ptr(),
+            definition: b"3\0".as_ptr(),
+        },
+        D3dShaderMacro {
+            name: std::ptr::null(),
+            definition: std::ptr::null(),
+        },
+    ];
+    let mut code = NULL;
+    let mut errors = NULL;
+    let compile = |include, code: &mut *mut c_void, errors: &mut *mut c_void| unsafe {
+        D3DCompileFromFile(
+            source.as_ptr(),
+            defines.as_ptr().cast(),
+            include,
+            b"PSMain\0".as_ptr(),
+            b"ps_5_0\0".as_ptr(),
+            0,
+            0,
+            code,
+            errors,
+        )
+    };
+    assert_eq!(
+        compile(NULL, &mut code, &mut errors),
+        0x8007_0002u32 as HRESULT
+    );
+    assert!(code.is_null() && errors.is_null());
+    std::fs::create_dir(dir.join("header-overlay")).unwrap();
+    let _overlay = crate::path::tests::scoped_mount_for_test(
+        r"Q:\d3d47-source\sub",
+        &dir.join("header-overlay"),
+    );
+    std::fs::write(
+        dir.join("Shader.hlsl"),
+        "#include \"sub/header.hlsli\"\nfloat4 PSMain() : SV_Target { return value(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("header-overlay/header.hlsli"),
+        "#include \"config.hlsli\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("header-overlay/config.hlsli"),
+        "#error wrong include directory\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("config.hlsli"),
+        "#if LEVEL == 3\n#error guest diagnostic\n#endif\n",
+    )
+    .unwrap();
+    assert_eq!(compile(NULL, &mut code, &mut errors), E_FAIL);
+    assert!(code.is_null());
+    let diagnostic = unsafe { take_blob_bytes(errors) };
+    let diagnostic = String::from_utf8_lossy(&diagnostic);
+    assert!(diagnostic.contains(r"Q:\d3d47-source\Shader.hlsl"));
+    assert!(diagnostic.contains("sub/header.hlsli"));
+    let standard = D3D_COMPILE_STANDARD_FILE_INCLUDE as *mut c_void;
+    assert_eq!(compile(standard, &mut code, &mut errors), E_FAIL);
+    assert!(code.is_null());
+    let diagnostic = unsafe { take_blob_bytes(errors) };
+    let diagnostic = String::from_utf8_lossy(&diagnostic);
+    assert!(diagnostic.contains(r"Q:\d3d47-source\config.hlsli"));
+    assert!(diagnostic.contains("guest diagnostic"));
+    assert!(!diagnostic.contains("wrong include directory"));
+
+    #[cfg(target_os = "macos")]
+    unsafe {
+        std::fs::write(
+            dir.join("config.hlsli"),
+            "float4 value() { return float4(LEVEL, 0.0f, 0.0f, 1.0f); }\n",
+        )
+        .unwrap();
+        let hr = compile(standard, &mut code, &mut errors);
+        let diagnostics = if errors.is_null() {
+            Vec::new()
+        } else {
+            take_blob_bytes(errors)
+        };
+        assert_eq!(hr, S_OK, "{}", String::from_utf8_lossy(&diagnostics));
+        let compiled = take_blob_bytes(code);
+        assert!(dxil_metal::dxbc::verify_checksum(&compiled));
+        let mut signature = NULL;
+        assert_eq!(
+            D3DGetOutputSignatureBlob(compiled.as_ptr().cast(), compiled.len(), &mut signature),
+            S_OK
+        );
+        let signature = take_blob_bytes(signature);
+        assert!(dxil_metal::dxbc::verify_checksum(&signature));
+        assert_eq!(parse_chunk_fourccs(&signature)[0].0, *b"OSG1");
+
+        // The in-memory DXC path must also retain the Windows filename when
+        // the backend itself, rather than our preprocessor, reports an error.
+        std::fs::write(
+            dir.join("Shader.hlsl"),
+            "float4 PSMain() : SV_Target { return undeclared_value; }\n",
+        )
+        .unwrap();
+        assert_eq!(compile(standard, &mut code, &mut errors), E_FAIL);
+        assert!(code.is_null());
+        let diagnostic = take_blob_bytes(errors);
+        let diagnostic = String::from_utf8_lossy(&diagnostic);
+        assert!(diagnostic.contains("undeclared_value"), "{diagnostic}");
+        assert!(
+            diagnostic.contains(r"Q:\d3d47-source\Shader.hlsl"),
+            "{diagnostic}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

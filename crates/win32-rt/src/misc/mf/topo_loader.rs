@@ -542,54 +542,6 @@ unsafe fn try_direct_connect(
     }
 }
 
-/// Read desired downstream target major/subtype hints from `down_node` (if available).
-unsafe fn get_downstream_hint(down_node: *mut c_void) -> Option<(Guid, Guid)> {
-    let down_type = get_node_type(down_node).ok()?;
-    if down_type != MF_TOPOLOGY_OUTPUT_NODE {
-        return None;
-    }
-    let mut obj: *mut c_void = std::ptr::null_mut();
-    if com_call_slot(down_node, 34, (&mut obj as *mut *mut c_void) as u64, 0, 0) < 0 || obj.is_null()
-    {
-        return None;
-    }
-    let mut ss: *mut c_void = std::ptr::null_mut();
-    let qhr = com_call_qi(obj, &IID_IMFStreamSink, &mut ss);
-    com_call_release(obj);
-    if qhr < 0 || ss.is_null() {
-        return None;
-    }
-    let mut handler: *mut c_void = std::ptr::null_mut();
-    let hhr = com_call_slot(ss, 9, (&mut handler as *mut *mut c_void) as u64, 0, 0);
-    com_call_release(ss);
-    if hhr < 0 || handler.is_null() {
-        return None;
-    }
-    let mut major = Guid::ZERO;
-    let _ = com_call_slot(handler, 8, (&mut major as *mut Guid) as u64, 0, 0);
-    let mut sub = Guid::ZERO;
-    let mut mt: *mut c_void = std::ptr::null_mut();
-    if (com_call_slot(handler, 7, (&mut mt as *mut *mut c_void) as u64, 0, 0) >= 0
-        || com_call_slot(handler, 5, 0, (&mut mt as *mut *mut c_void) as u64, 0) >= 0)
-        && !mt.is_null()
-    {
-        let _ = com_call_slot(
-            mt,
-            10,
-            (&MF_MT_SUBTYPE as *const Guid) as u64,
-            (&mut sub as *mut Guid) as u64,
-            0,
-        );
-        com_call_release(mt);
-    }
-    com_call_release(handler);
-    if major != Guid::ZERO {
-        Some((major, sub))
-    } else {
-        None
-    }
-}
-
 /// Attempt to insert an `MF_TOPOLOGY_TRANSFORM_NODE` via `MFTEnumEx` between `up_node:up_stream`
 /// and `down_node:down_stream` when direct connection failed.
 unsafe fn try_insert_transform(
@@ -637,21 +589,16 @@ unsafe fn try_insert_transform(
         guid_major_type: in_major,
         guid_subtype: in_sub,
     };
-    let out_hint = get_downstream_hint(down_node);
-    let out_info = out_hint.map(|(m, s)| MftRegisterTypeInfo {
-        guid_major_type: m,
-        guid_subtype: s,
-    });
-    let out_ptr: *const MftRegisterTypeInfo = match &out_info {
-        Some(info) => info as *const MftRegisterTypeInfo,
-        None => std::ptr::null(),
-    };
-
+    // Wine 12.0-rc2 dlls/mf/topology_loader.c, Copyright 2017 Nikolay Sivov,
+    // LGPL-2.1-or-later. Enumerate by input, then negotiate each available
+    // output type with the sink below.
+    // A sink's preferred subtype can be absent or just one of many valid
+    // formats. A GUID_NULL subtype is an exact MFTEnumEx filter, not a wildcard.
     let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT;
     for cat in categories {
         let mut activates: *mut *mut c_void = std::ptr::null_mut();
         let mut count: u32 = 0;
-        if MFTEnumEx(cat, flags, &in_info, out_ptr, &mut activates, &mut count) < 0
+        if MFTEnumEx(cat, flags, &in_info, std::ptr::null(), &mut activates, &mut count) < 0
             || activates.is_null()
         {
             continue;

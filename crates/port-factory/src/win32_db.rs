@@ -46,10 +46,9 @@ impl Win32Category {
 
     pub fn for_dll(dll: &str) -> Self {
         match dll {
-            "kernel32.dll" | "ntdll.dll" | "advapi32.dll" | "bcrypt.dll" | "crypt32.dll"
-            | "secur32.dll" | "wintrust.dll" | "version.dll" | "dbghelp.dll" | "normaliz.dll" => {
-                Self::CoreOs
-            }
+            "kernel32.dll" | "ntdll.dll" | "advapi32.dll" | "userenv.dll" | "bcrypt.dll"
+            | "crypt32.dll" | "secur32.dll" | "wintrust.dll" | "version.dll" | "dbghelp.dll"
+            | "normaliz.dll" => Self::CoreOs,
             "ucrtbase.dll"
             | "msvcrt.dll"
             | "vcruntime140.dll"
@@ -60,11 +59,13 @@ impl Win32Category {
             | "mscoree.dll"
             | "hostfxr.dll"
             | "coreclr.dll" => Self::CrtStl,
-            "user32.dll" | "gdi32.dll" | "gdiplus.dll" | "msimg32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll"
-            | "dwmapi.dll" | "hid.dll" | "setupapi.dll" | "xinput1_4.dll" | "dinput8.dll"
-            | "comdlg32.dll" | "uxtheme.dll" | "imm32.dll" => Self::WindowInputCom,
-            "ws2_32.dll" | "winhttp.dll" | "wldap32.dll" | "iphlpapi.dll" | "rpcrt4.dll"
-            | "libcurl.dll" => Self::NetRpc,
+            "user32.dll" | "gdi32.dll" | "gdiplus.dll" | "msimg32.dll" | "shell32.dll"
+            | "shcore.dll" | "shlwapi.dll" | "ole32.dll" | "oleaut32.dll" | "dwmapi.dll" | "hid.dll"
+            | "setupapi.dll" | "xinput1_1.dll" | "xinput1_2.dll" | "xinput1_3.dll"
+            | "xinput1_4.dll" | "xinput9_1_0.dll" | "xinputuap.dll" | "dinput8.dll"
+            | "comctl32.dll" | "comdlg32.dll" | "uxtheme.dll" | "imm32.dll" => Self::WindowInputCom,
+            "ws2_32.dll" | "winhttp.dll" | "wininet.dll" | "wldap32.dll" | "iphlpapi.dll"
+            | "rpcrt4.dll" | "libcurl.dll" => Self::NetRpc,
             "d3d12.dll"
             | "d3d12core.dll"
             | "dxgi.dll"
@@ -241,6 +242,11 @@ impl Win32Database {
             &src_root.join("eossdk.rs"),
             &mut entries,
         );
+
+        // Core DLLs can declare ordinals inline in the runtime registry.
+        if let Ok(registry) = fs::read_to_string(src_root.join("lib.rs")) {
+            scan_builtin_ordinals(&registry, &mut entries);
+        }
 
         // 3. All `src/misc/<stem>.rs` DLLs (including `EXTRA_EXPORTS` and `ORDINALS`).
         for f in rs_files(&src_root.join("misc")) {
@@ -1346,7 +1352,7 @@ fn scan_exports_macro_file(
         .to_string_lossy()
         .into_owned();
     let cat = Win32Category::for_dll(dll_name);
-    let ordinals = parse_ordinals(src);
+    let ordinals = parse_ordinals(file, src);
 
     if let Some((_, after)) = src.split_once("exports![") {
         if let Some((body, _)) = after.split_once(']') {
@@ -1375,14 +1381,10 @@ fn scan_exports_macro_file(
                 if sym.is_empty() {
                     continue;
                 }
-                let ord = ordinals
-                    .iter()
-                    .find(|(_, n)| *n == sym)
-                    .map(|(o, _)| *o);
                 out.push(Win32ApiEntry {
                     dll: dll_name.to_string(),
                     symbol: sym,
-                    ordinal: ord,
+                    ordinal: None,
                     category: cat,
                     impl_kind,
                     rust_path,
@@ -1391,6 +1393,7 @@ fn scan_exports_macro_file(
             }
         }
     }
+    attach_ordinals(dll_name, ordinals, out);
 }
 
 fn scan_extra_exports_and_ordinals(
@@ -1412,7 +1415,7 @@ fn scan_extra_exports_and_ordinals(
         .to_string_lossy()
         .into_owned();
     let cat = Win32Category::for_dll(dll_name);
-    let ordinals = parse_ordinals(src);
+    let ordinals = parse_ordinals(file, src);
 
     for (sym, after_sym) in extra_exports(src) {
         if !out.iter().any(|e| e.dll == dll_name && e.symbol == sym) {
@@ -1433,24 +1436,68 @@ fn scan_extra_exports_and_ordinals(
         }
     }
 
-    // Attach ordinals to already-scanned exports (including EXTRA_EXPORTS) or insert ordinal aliases.
-    for (ord, sym) in &ordinals {
-        if let Some(existing) = out
+    attach_ordinals(dll_name, ordinals, out);
+}
+
+/// Runtime lookup first translates an ordinal to a name, then looks up that export.
+/// Multiple ordinals can share a target, including an EXTRA_EXPORTS alias.
+fn attach_ordinals(dll: &str, ordinals: Vec<(u16, String)>, entries: &mut Vec<Win32ApiEntry>) {
+    let mut seen = BTreeSet::new();
+    for (ord, symbol) in ordinals {
+        // lookup_ordinal uses the first declaration for a given slot.
+        if !seen.insert(ord) {
+            continue;
+        }
+        let Some(entry) = entries
             .iter_mut()
-            .find(|e| e.dll == dll_name && e.symbol == *sym && e.ordinal.is_none())
-        {
-            existing.ordinal = Some(*ord);
-        } else {
-            let impl_kind = file_kinds.get(sym).copied().unwrap_or(ImplKind::Real);
-            out.push(Win32ApiEntry {
-                dll: dll_name.to_string(),
-                symbol: sym.clone(),
-                ordinal: Some(*ord),
-                category: cat,
-                impl_kind,
-                rust_path: format!("{mod_path}::{sym}"),
-                source_file: rel_file.clone(),
-            });
+            .rev()
+            .find(|e| e.dll == dll && e.symbol == symbol)
+        else {
+            continue;
+        };
+        if entry.ordinal.is_none() {
+            entry.ordinal = Some(ord);
+        } else if entry.ordinal != Some(ord) {
+            let mut alias = entry.clone();
+            alias.ordinal = Some(ord);
+            entries.push(alias);
+        }
+    }
+}
+
+/// Inspect literal ordinal lists in builtin_dlls() only. Named ORDINALS tables
+/// are scanned in their defining modules. Test helpers can precede the registry.
+fn scan_builtin_ordinals(src: &str, entries: &mut Vec<Win32ApiEntry>) {
+    let mask = mask_non_code(src);
+    let code = std::str::from_utf8(&mask).unwrap_or("");
+    let Some(open) = code
+        .find("fn builtin_dlls(")
+        .and_then(|i| code[i..].find('{').map(|j| i + j))
+    else {
+        return;
+    };
+    let Some(end) = find_matching_delim(&mask, open, b'{', b'}') else {
+        return;
+    };
+    for (offset, _) in code[open..end].match_indices("BuiltinDll") {
+        let after = open + offset + "BuiltinDll".len();
+        let start = end - code[after..end].trim_start().len();
+        let Some(close) = find_matching_delim(&mask, start, b'{', b'}') else {
+            continue;
+        };
+        let field = |label: &str| {
+            code[start..close]
+                .find(label)
+                .map(|pos| src[start + pos + label.len()..close].trim_start())
+        };
+        let Some((dll, _)) = field("name:")
+            .and_then(|s| s.strip_prefix('"'))
+            .and_then(|s| s.split_once('"'))
+        else {
+            continue;
+        };
+        if let Some(list) = field("ordinals:") {
+            attach_ordinals(dll, parse_ordinal_list(list), entries);
         }
     }
 }
@@ -1460,6 +1507,7 @@ fn extra_exports(src: &str) -> impl Iterator<Item = (&str, &str)> {
     let after = src
         .split_once("pub static EXTRA_EXPORTS")
         .or_else(|| src.split_once("static EXTRA_EXPORTS"))
+        .or_else(|| src.split_once("const EXTRA_EXPORTS"))
         .map_or("", |(_, after)| after);
     let init = after.split_once('=').map_or(after, |(_, rhs)| rhs);
     let body = init
@@ -1471,25 +1519,64 @@ fn extra_exports(src: &str) -> impl Iterator<Item = (&str, &str)> {
         .filter(|(sym, _)| !sym.is_empty())
 }
 
-fn parse_ordinals(src: &str) -> Vec<(u16, String)> {
+/// Follow sibling table references such as mapistub's mapi32::ORDINALS.
+/// Resolve the declaration independently of the order in which DLLs are scanned.
+fn parse_ordinals(file: &Path, src: &str) -> Vec<(u16, String)> {
+    let mut source = std::borrow::Cow::Borrowed(src);
+    let mut seen = BTreeSet::new();
+    loop {
+        let code = source.split("#[cfg(test)]").next().unwrap_or("");
+        let Some((_, init)) = code
+            .split_once("pub static ORDINALS")
+            .or_else(|| code.split_once("static ORDINALS"))
+            .or_else(|| code.split_once("const ORDINALS"))
+            .and_then(|(_, after)| after.split_once('='))
+        else {
+            return Vec::new();
+        };
+        let Some(module) = init
+            .split_once(';')
+            .and_then(|(expr, _)| expr.trim().strip_suffix("::ORDINALS"))
+        else {
+            return parse_ordinal_list(init);
+        };
+        let module = module
+            .strip_prefix("super::")
+            .or_else(|| module.strip_prefix("crate::misc::"))
+            .unwrap_or(module);
+        if module.is_empty()
+            || !module.bytes().all(is_ident_byte)
+            || !seen.insert(module.to_owned())
+        {
+            return Vec::new();
+        }
+        let Ok(shared) = fs::read_to_string(file.with_file_name(format!("{module}.rs"))) else {
+            return Vec::new();
+        };
+        source = std::borrow::Cow::Owned(shared);
+    }
+}
+
+fn parse_ordinal_list(init: &str) -> Vec<(u16, String)> {
     let mut out = Vec::new();
-    let Some((_, after)) = src
-        .split_once("pub static ORDINALS")
-        .or_else(|| src.split_once("static ORDINALS"))
-    else {
+    let Some(list) = init.trim_start().strip_prefix('&').map(str::trim_start) else {
         return out;
     };
-    let init = after.split_once('=').map(|(_, rhs)| rhs).unwrap_or(after);
-    let Some((_, list_body)) = init.split_once("&[") else {
+    if list.starts_with("[]") {
+        return out;
+    }
+    let mask = mask_non_code(list);
+    let Some(end) = find_matching_delim(&mask, 0, b'[', b']') else {
         return out;
     };
-    let Some((body, _)) = list_body.split_once("];") else {
-        return out;
-    };
-    for chunk in body.split('(').skip(1) {
-        let Some((inside, _)) = chunk.split_once(')') else {
+    for (start, &token) in mask[..end].iter().enumerate() {
+        if token != b'(' {
+            continue;
+        }
+        let Some(close) = find_matching_delim(&mask[..end], start, b'(', b')') else {
             continue;
         };
+        let inside = &list[start + 1..close];
         let Some((num_s, name_s)) = inside.split_once(',') else {
             continue;
         };
@@ -1803,6 +1890,29 @@ mod tests {
     }
 
     #[test]
+    fn separate_builtin_tables_keep_their_functional_categories() {
+        for dll in [
+            "comctl32.dll",
+            "shcore.dll",
+            "shlwapi.dll",
+            "xinput1_1.dll",
+            "xinput1_2.dll",
+            "xinput1_3.dll",
+            "xinput1_4.dll",
+            "xinput9_1_0.dll",
+            "xinputuap.dll",
+        ] {
+            assert_eq!(
+                Win32Category::for_dll(dll),
+                Win32Category::WindowInputCom,
+                "{dll}"
+            );
+        }
+        assert_eq!(Win32Category::for_dll("userenv.dll"), Win32Category::CoreOs);
+        assert_eq!(Win32Category::for_dll("wininet.dll"), Win32Category::NetRpc);
+    }
+
+    #[test]
     fn format_audit_report_includes_detected_middleware_and_impl_kind_breakdown() {
         let mut resolved_by_category = BTreeMap::new();
         resolved_by_category.insert(Win32Category::CoreOs, 12);
@@ -1999,6 +2109,113 @@ win64_stubs!(Win64StubMacroFn);
     }
 
     #[test]
+    fn registry_and_module_ordinals_index_only_callable_exports() {
+        let ws = std::env::temp_dir().join(format!("port_factory_ordinals_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        test_pe_fixture::build_synthetic_win32_workspace(&ws);
+        let src = ws.join("crates/win32-rt/src");
+        fs::write(
+            src.join("lib.rs"),
+            r#"
+#[cfg(test)]
+fn helper() { BuiltinDll { name: "kernel32.dll", ordinals: &[(8, "CloseHandle")] }; }
+pub fn builtin_dlls() -> Vec<BuiltinDll> {
+    vec![
+        // BuiltinDll { name: "kernel32.dll", ordinals: &[(9, "CloseHandle")] },
+        BuiltinDll {
+            name: "kernel32.dll",
+            exports: kernel32::EXPORTS,
+            ordinals: &[
+                (10, "CreateFileW"), (11, "CreateFileW"), (10, "CloseHandle"),
+                /* (12, "CloseHandle"), */ (13, "CreateServiceW"),
+            ],
+        },
+        BuiltinDll { name: "d3d12.dll", exports: d3d12::EXPORTS, ordinals: d3d12::ORDINALS },
+    ]
+}
+"#,
+        )
+        .unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(src.join("d3d12/mod.rs"))
+            .unwrap()
+            .write_all(
+                br#"pub static ORDINALS: &[(u16, &str)] = &[
+    (20, "SynthD3D12Stub"), (21, "SynthD3D12Stub"),
+];"#,
+            )
+            .unwrap();
+        fs::write(
+            src.join("misc/example.rs"),
+            r#"
+pub const EXTRA_EXPORTS: &[Export] = &[Export { name: "Alias", ptr: Ptr(example as *const ()) }];
+pub const ORDINALS: &[(u16, &str)] = &[(30, "Alias"), (31, "Alias"), (32, "Absent")];
+pub extern "win64" fn example() -> usize { 1 }
+"#,
+        )
+        .unwrap();
+        let db = Win32Database::from_workspace_src(&ws).unwrap();
+        let _ = fs::remove_dir_all(&ws);
+        let db = Win32Database::from_tsv(&db.format_tsv()).unwrap();
+        let lookup = |dll: &str, ord| db.resolve(dll, &ImportName::Ordinal(ord));
+        for ord in [8, 9, 12, 13] {
+            assert!(lookup("kernel32.dll", ord).is_none());
+        }
+        for ord in [10, 11] {
+            assert_eq!(lookup("kernel32.dll", ord).unwrap().symbol, "CreateFileW");
+        }
+        assert_eq!(
+            db.entries.iter().filter(|e| e.ordinal == Some(10)).count(),
+            1
+        );
+        for ord in [20, 21] {
+            assert_eq!(lookup("d3d12.dll", ord).unwrap().impl_kind, ImplKind::Stub);
+        }
+        for ord in [30, 31] {
+            let alias = lookup("example.dll", ord).unwrap();
+            assert_eq!(alias.symbol, "Alias");
+            assert!(alias.rust_path.ends_with("::EXTRA_EXPORTS[Alias]"));
+        }
+        assert!(lookup("example.dll", 32).is_none());
+        assert!(!db.entries.iter().any(|e| e.symbol == "Absent"));
+    }
+
+    #[test]
+    fn ordinal_slices_follow_siblings_without_copying_their_exports() {
+        let ws = std::env::temp_dir().join(format!(
+            "port_factory_shared_ordinals_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        let misc = ws.join("crates/win32-rt/src/misc");
+        fs::create_dir_all(&misc).unwrap();
+        for (dll, table) in [
+            ("alias", "middle::ORDINALS"),
+            ("middle", "super::provider::ORDINALS"),
+            ("provider", r#"&[(1, "Shared"), (2, "ProviderOnly")]"#),
+            ("cycle", "crate::misc::cycle::ORDINALS"),
+        ] {
+            let mut declarations = format!(
+                r#"pub static ORDINALS: &[(u16, &str)] = {table};
+pub extern "win64" fn Shared() {{}}
+"#
+            );
+            if dll == "provider" {
+                declarations.push_str(r#"pub extern "win64" fn ProviderOnly() {}"#);
+            }
+            fs::write(misc.join(format!("{dll}.rs")), declarations).unwrap();
+        }
+        let db = Win32Database::from_workspace_src(&ws).unwrap();
+        let _ = fs::remove_dir_all(&ws);
+        let alias = db.resolve("alias.dll", &ImportName::Ordinal(1)).unwrap();
+        assert_eq!(alias.rust_path, "win32_rt::misc::alias::Shared");
+        assert!(db.resolve("provider.dll", &ImportName::Ordinal(2)).is_some());
+        assert!(db.resolve("alias.dll", &ImportName::Ordinal(2)).is_none());
+        assert!(db.resolve("cycle.dll", &ImportName::Ordinal(1)).is_none());
+    }
+
+    #[test]
     fn live_workspace_win32_db_invariants_hold_independent_of_stub_counts() {
         let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -2025,6 +2242,16 @@ win64_stubs!(Win64StubMacroFn);
             .impl_kind,
             ImplKind::Real
         );
+
+        for (dll, number, symbol) in [
+            ("user32.dll", 2521, "GetProcessUIContextInformation"),
+            ("uxtheme.dll", 61, "OpenThemeDataEx"),
+        ] {
+            let by_ordinal = db.resolve(dll, &ImportName::Ordinal(number)).unwrap();
+            let by_name = ImportName::Name { hint: 0, name: symbol.to_string() };
+            assert_eq!(by_ordinal.symbol, symbol);
+            assert!(std::ptr::eq(by_ordinal, db.resolve(dll, &by_name).unwrap()));
+        }
 
         let tsv = db.format_tsv();
         let mut lines = tsv.lines();
@@ -2122,7 +2349,19 @@ win64_stubs!(Win64StubMacroFn);
         assert_eq!(mfc_2327.impl_kind, ImplKind::Real);
         assert!(mfc_2327.rust_path.contains("EXTRA_EXPORTS["));
 
+        let mapi_slots = |dll: &str| {
+            db.entries
+                .iter()
+                .filter(|e| e.dll == dll)
+                .filter_map(|e| e.ordinal.map(|o| (o, e.symbol.as_str())))
+                .collect::<BTreeSet<_>>()
+        };
+        let forwarded = mapi_slots("mapistub.dll");
+        assert!(forwarded.contains(&(11, "MAPILogonEx@20")));
+        assert_eq!(forwarded, mapi_slots("mapi32.dll"));
+
         let parsed = parse_ordinals(
+            Path::new("sample.rs"),
             r#"pub static ORDINALS: &[(u16, &str)] = &[
                 (
                     324,

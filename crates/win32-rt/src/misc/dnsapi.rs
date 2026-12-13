@@ -1309,24 +1309,10 @@ fn encode_wire_question(name: &str, qtype: WORD, xid: WORD, recurse: bool) -> Op
 // ---------------------------------------------------------------------------
 
 fn host_short_and_fqdn() -> (String, String, String) {
-    let mut buf = [0u8; 256];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len() - 1) };
-    let raw = if rc == 0 {
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        String::from_utf8_lossy(&buf[..end]).into_owned()
-    } else {
-        crate::config::app_config().computer_name
-    };
-    let fqdn = if raw.is_empty() {
-        "localhost".to_string()
-    } else {
-        raw
-    };
-    if let Some((host, dom)) = fqdn.split_once('.') {
-        (host.to_string(), fqdn.clone(), dom.to_string())
-    } else {
-        (fqdn.clone(), fqdn, String::new())
-    }
+    // The guest is not joined to a DNS domain. Match GetComputerNameEx
+    // even when the host machine has its own name and search domains.
+    let name = crate::config::app_config().computer_name;
+    (name.clone(), name, String::new())
 }
 
 struct ResolvConfig {
@@ -2540,6 +2526,28 @@ pub unsafe extern "win64" fn DnsQuery_UTF8(
     let no_hosts = (options & DNS_QUERY_NO_HOSTS_FILE) != 0;
     let no_wire = (options & DNS_QUERY_NO_WIRE_QUERY) != 0;
 
+    if !wire_only && name_str.trim_end_matches('.').eq_ignore_ascii_case(&crate::config::app_config().computer_name) {
+        let mut head = std::ptr::null_mut();
+        let mut tail = std::ptr::null_mut();
+        for (ip, _) in super::iphlpapi::local_addresses() {
+            let record = match ip {
+                std::net::IpAddr::V4(addr) if matches!(qtype, DNS_TYPE_A | DNS_TYPE_ANY) =>
+                    create_a_record(&name_str, u32::from_ne_bytes(addr.octets()), DEFAULT_TTL_LITERAL, DNS_CHARSET_UTF8, 0),
+                std::net::IpAddr::V6(addr) if matches!(qtype, DNS_TYPE_AAAA | DNS_TYPE_ANY) =>
+                    create_aaaa_record(&name_str, addr.octets(), DEFAULT_TTL_LITERAL, DNS_CHARSET_UTF8, 0),
+                _ => continue,
+            };
+            if record.is_null() {
+                DnsRecordListFree(head, DNS_FREE_RECORD_LIST);
+                return ERROR_NOT_ENOUGH_MEMORY as LONG;
+            }
+            append_record(&mut head, &mut tail, record);
+        }
+        if head.is_null() { return DNS_INFO_NO_RECORDS; }
+        result.write_unaligned(head);
+        return ERROR_SUCCESS as LONG;
+    }
+
     // 1. /etc/hosts lookup for A / AAAA / CNAME.
     if !wire_only && !no_hosts && matches!(qtype, DNS_TYPE_A | DNS_TYPE_AAAA | DNS_TYPE_CNAME) {
         if !bypass_cache {
@@ -2932,6 +2940,28 @@ pub unsafe extern "win64" fn DnsReplaceRecordSetW(
     DNS_ERROR_RCODE_NOT_IMPLEMENTED
 }
 
+// Service-instance ownership follows Wine 12.0-rc2 dlls/dnsapi/main.c
+// (Copyright 2006 Matthew Kehrer and Hans Leidekker, LGPL-2.1-or-later)
+// and include/windns.h. Keep UTF-16 code units intact, including unpaired
+// surrogates. Copying bytes also supports odd addresses in guest buffers.
+unsafe fn service_copy<T: Copy>(source: *const T, count: usize) -> Result<*mut T, u32> {
+    if source.is_null() {
+        return Ok(std::ptr::null_mut());
+    }
+    let bytes = count.checked_mul(std::mem::size_of::<T>()).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+    let dest = crate::heap::alloc(bytes, false).cast::<u8>();
+    if dest.is_null() {
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    std::ptr::copy_nonoverlapping(source.cast::<u8>(), dest, bytes);
+    Ok(dest.cast())
+}
+
+unsafe fn service_name(source: LPCWSTR) -> Result<LPWSTR, u32> {
+    let count = crate::strings::wcslen(source).checked_add(1).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+    service_copy(source, count)
+}
+
 pub unsafe extern "win64" fn DnsServiceConstructInstance(
     name: LPCWSTR,
     host: LPCWSTR,
@@ -2944,79 +2974,71 @@ pub unsafe extern "win64" fn DnsServiceConstructInstance(
     keys: *const LPCWSTR,
     values: *const LPCWSTR,
 ) -> *mut DnsServiceInstance {
-    let inst = alloc_heap_zero(std::mem::size_of::<DnsServiceInstance>()) as *mut DnsServiceInstance;
-    if inst.is_null() {
+    if count != 0 && (keys.is_null() || values.is_null()) {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
-    let mut val = DnsServiceInstance {
-        psz_instance_name: std::ptr::null_mut(),
-        psz_host_name: std::ptr::null_mut(),
-        ip4_address: std::ptr::null_mut(),
-        ip6_address: std::ptr::null_mut(),
-        w_port: port,
-        w_priority: priority,
-        w_weight: weight,
-        dw_property_count: count,
-        keys: std::ptr::null_mut(),
-        values: std::ptr::null_mut(),
-        dw_interface_index: 0,
-    };
-    if !name.is_null() {
-        let s = read_wide_z(name, DEFAULT_MAX_STR_LEN);
-        val.psz_instance_name = alloc_str_charset(&s, DNS_CHARSET_UNICODE) as LPWSTR;
+    let inst = alloc_heap_zero(std::mem::size_of::<DnsServiceInstance>()).cast::<DnsServiceInstance>();
+    if inst.is_null() {
+        crate::teb::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return std::ptr::null_mut();
     }
-    if !host.is_null() {
-        let s = read_wide_z(host, DEFAULT_MAX_STR_LEN);
-        val.psz_host_name = alloc_str_charset(&s, DNS_CHARSET_UNICODE) as LPWSTR;
-    }
-    if !ip4.is_null() {
-        let p = crate::heap::alloc(4, false) as *mut u32;
-        if !p.is_null() {
-            std::ptr::write_unaligned(p, std::ptr::read_unaligned(ip4));
-            val.ip4_address = p;
-        }
-    }
-    if !ip6.is_null() {
-        let p = crate::heap::alloc(16, false) as *mut [u32; 4];
-        if !p.is_null() {
-            std::ptr::write_unaligned(p, std::ptr::read_unaligned(ip6));
-            val.ip6_address = p;
-        }
-    }
-    if count > 0 && !keys.is_null() {
-        let arr = alloc_heap_zero(count as usize * std::mem::size_of::<LPWSTR>()) as *mut LPWSTR;
-        if !arr.is_null() {
-            for i in 0..count as usize {
-                let kp = std::ptr::read_unaligned(keys.add(i));
-                if !kp.is_null() {
-                    let s = read_wide_z(kp, DEFAULT_MAX_STR_LEN);
-                    std::ptr::write_unaligned(
-                        arr.add(i),
-                        alloc_str_charset(&s, DNS_CHARSET_UNICODE) as LPWSTR,
-                    );
-                }
+    let mut val = inst.read_unaligned();
+    val.w_port = port;
+    val.w_priority = priority;
+    val.w_weight = weight;
+    let result = (|| -> Result<(), u32> {
+        val.psz_instance_name = service_name(name)?;
+        val.psz_host_name = service_name(host)?;
+        val.ip4_address = service_copy(ip4, 1)?;
+        val.ip6_address = service_copy(ip6, 1)?;
+        if count != 0 {
+            let bytes = (count as usize).checked_mul(std::mem::size_of::<LPWSTR>())
+                .ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+            if crate::kernel32::memory::inaccessible(keys as usize, bytes, false).is_some()
+                || crate::kernel32::memory::inaccessible(values as usize, bytes, false).is_some()
+            {
+                return Err(ERROR_INVALID_PARAMETER);
             }
-            val.keys = arr;
-        }
-    }
-    if count > 0 && !values.is_null() {
-        let arr = alloc_heap_zero(count as usize * std::mem::size_of::<LPWSTR>()) as *mut LPWSTR;
-        if !arr.is_null() {
-            for i in 0..count as usize {
-                let vp = std::ptr::read_unaligned(values.add(i));
-                if !vp.is_null() {
-                    let s = read_wide_z(vp, DEFAULT_MAX_STR_LEN);
-                    std::ptr::write_unaligned(
-                        arr.add(i),
-                        alloc_str_charset(&s, DNS_CHARSET_UNICODE) as LPWSTR,
-                    );
-                }
+            val.keys = alloc_heap_zero(bytes).cast();
+            val.values = alloc_heap_zero(bytes).cast();
+            if val.keys.is_null() || val.values.is_null() {
+                return Err(ERROR_NOT_ENOUGH_MEMORY);
             }
-            val.values = arr;
+            for i in 0..count as usize {
+                // The arrays are zeroed. On failure, free exactly the slots
+                // visited so far, including a partially copied key/value pair.
+                val.dw_property_count += 1;
+                val.keys.add(i).write_unaligned(service_name(keys.add(i).read_unaligned())?);
+                val.values.add(i).write_unaligned(service_name(values.add(i).read_unaligned())?);
+            }
         }
+        Ok(())
+    })();
+    inst.write_unaligned(val);
+    if let Err(status) = result {
+        DnsServiceFreeInstance(inst);
+        crate::teb::set_last_error(status);
+        return std::ptr::null_mut();
     }
-    std::ptr::write_unaligned(inst, val);
     inst
+}
+
+pub unsafe extern "win64" fn DnsServiceCopyInstance(original: *const DnsServiceInstance) -> *mut DnsServiceInstance {
+    if original.is_null() {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    let src = original.read_unaligned();
+    let copy = DnsServiceConstructInstance(
+        src.psz_instance_name, src.psz_host_name, src.ip4_address, src.ip6_address,
+        src.w_port, src.w_priority, src.w_weight, src.dw_property_count,
+        src.keys.cast(), src.values.cast(),
+    );
+    if !copy.is_null() {
+        std::ptr::addr_of_mut!((*copy).dw_interface_index).write_unaligned(src.dw_interface_index);
+    }
+    copy
 }
 
 pub unsafe extern "win64" fn DnsServiceFreeInstance(instance: *mut DnsServiceInstance) {
@@ -3098,6 +3120,83 @@ pub unsafe extern "win64" fn DnsStopMulticastQuery(handle: LPVOID) -> LONG {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_config_and_local_records_use_the_configured_guest_name() {
+        unsafe {
+            let computer = crate::config::app_config().computer_name;
+            let mut size = 512;
+            let mut buf = [0u8; 512];
+            assert_eq!(DnsQueryConfig(DNS_CONFIG_FULL_HOST_NAME_UTF8, 0, std::ptr::null(),
+                std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size), 0);
+            assert_eq!(crate::strings::from_ansi(buf.as_ptr()), computer);
+            let mut records = std::ptr::null_mut();
+            assert_eq!(DnsQuery_UTF8(buf.as_ptr(), DNS_TYPE_A, DNS_QUERY_NO_WIRE_QUERY,
+                std::ptr::null_mut(), &mut records, std::ptr::null_mut()), 0);
+            let mut rec = records;
+            let mut loopback = false;
+            while !rec.is_null() {
+                let hdr = rd_hdr(rec);
+                assert_eq!(hdr.w_type, DNS_TYPE_A);
+                assert_eq!(crate::strings::from_ansi(hdr.p_name), computer);
+                loopback |= rec.add(DNS_RECORD_HEADER_SIZE).cast::<[u8; 4]>().read_unaligned() == [127, 0, 0, 1];
+                rec = hdr.p_next;
+            }
+            DnsRecordListFree(records, DNS_FREE_RECORD_LIST);
+            assert!(loopback);
+        }
+    }
+
+    #[test]
+    fn service_instance_copy_owns_names_addresses_and_property_pairs() {
+        unsafe {
+            use std::ptr::null;
+            assert!(DnsServiceCopyInstance(null()).is_null());
+            assert!(DnsServiceConstructInstance(null(), null(), null(), null(), 0, 0, 0,
+                1, null(), null()).is_null());
+            let invalid = usize::MAX as *const LPCWSTR;
+            assert!(DnsServiceConstructInstance(null(), null(), null(), null(), 0, 0, 0,
+                u32::MAX, invalid, invalid).is_null());
+            let name = crate::strings::to_wide_z("example._demo._tcp.local");
+            let host = crate::strings::to_wide_z("host.local");
+            let ipv4 = u32::from_ne_bytes([192, 0, 2, 42]);
+            let ipv6 = [1u32, 2, 3, 4];
+            let mut odd = [0u8; 5];
+            let key = odd.as_mut_ptr().add(1).cast::<u16>();
+            key.write_unaligned(0xd800);
+            let value = crate::strings::to_wide_z("one");
+            let keys = [key as LPCWSTR, host.as_ptr()];
+            let values = [value.as_ptr(), null()];
+            let src = DnsServiceConstructInstance(name.as_ptr(), host.as_ptr(), &ipv4, &ipv6,
+                123, 12, 9, 2, keys.as_ptr(), values.as_ptr());
+            assert!(!src.is_null());
+            std::ptr::addr_of_mut!((*src).dw_interface_index).write_unaligned(27);
+            let mut bytes = [0u8; std::mem::size_of::<DnsServiceInstance>() + 1];
+            let odd_src = bytes.as_mut_ptr().add(1).cast::<DnsServiceInstance>();
+            let original = src.read_unaligned();
+            odd_src.write_unaligned(original);
+            let copy = DnsServiceCopyInstance(odd_src);
+            assert!(!copy.is_null());
+            let dst = copy.read_unaligned();
+            assert_ne!(dst.psz_instance_name, original.psz_instance_name);
+            assert_ne!(dst.ip4_address, original.ip4_address);
+            assert_ne!(dst.keys, original.keys);
+            assert_ne!(dst.values.read_unaligned(), original.values.read_unaligned());
+            DnsServiceFreeInstance(src);
+            assert_eq!(dst.dw_interface_index, 27);
+            assert_eq!((dst.w_port, dst.w_priority, dst.w_weight), (123, 12, 9));
+            assert_eq!(dst.ip4_address.read_unaligned(), ipv4);
+            assert_eq!(dst.ip6_address.read_unaligned(), ipv6);
+            assert_eq!(crate::strings::from_wide(dst.psz_instance_name), "example._demo._tcp.local");
+            assert_eq!(crate::strings::from_wide(dst.psz_host_name), "host.local");
+            assert_eq!(dst.dw_property_count, 2);
+            assert_eq!(dst.keys.read_unaligned().read_unaligned(), 0xd800);
+            assert_eq!(crate::strings::from_wide(dst.values.read_unaligned()), "one");
+            assert!(dst.values.add(1).read_unaligned().is_null());
+            DnsServiceFreeInstance(copy);
+        }
+    }
+
     use crate::strings::to_wide_z;
 
     #[test]

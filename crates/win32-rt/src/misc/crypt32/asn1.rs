@@ -432,8 +432,32 @@ unsafe fn encode_spki_from_struct(pv_struct_info: *const c_void) -> Option<Vec<u
     if spki.algorithm.psz_obj_id.is_null() {
         return None;
     }
-    let oid_s = crate::strings::from_ansi(spki.algorithm.psz_obj_id);
-    let oid_val = wintrust::encode_oid_str(&oid_s)?;
+    encode_spki_value(spki)
+}
+
+// CryptHashPublicKeyInfo encodes the caller's current structure verbatim,
+// without synthesizing a NULL parameters field for an absent value.
+pub(super) unsafe fn encode_spki_for_hash(info: *const c_void) -> Option<Vec<u8>> {
+    if !super::guest_readable(info.cast::<CertPublicKeyInfo>(), 1) {
+        return None;
+    }
+    encode_spki_value(info.cast::<CertPublicKeyInfo>().read_unaligned())
+}
+
+unsafe fn encode_spki_value(spki: CertPublicKeyInfo) -> Option<Vec<u8>> {
+    if !super::guest_readable(spki.algorithm.parameters.pb_data, spki.algorithm.parameters.cb_data as usize)
+        || !super::guest_readable(spki.public_key.pb_data, spki.public_key.cb_data as usize)
+        || spki.public_key.c_unused_bits > 7
+        || (spki.public_key.cb_data == 0 && spki.public_key.c_unused_bits != 0)
+    {
+        return None;
+    }
+    let oid_val = if spki.algorithm.psz_obj_id.is_null() {
+        Vec::new()
+    } else {
+        let oid_s = crate::strings::from_ansi(spki.algorithm.psz_obj_id);
+        wintrust::encode_oid_str(&oid_s)?
+    };
     let mut alg_inner = encode_der_tlv(0x06, &oid_val);
     if !spki.algorithm.parameters.pb_data.is_null() && spki.algorithm.parameters.cb_data > 0 {
         let params = std::slice::from_raw_parts(
@@ -1893,18 +1917,87 @@ pub(super) unsafe fn crypt_binary_to_string_w_impl(
 // CertCompareIntegerBlob / CertCompareCertificateName / CertFindExtension
 // ---------------------------------------------------------------------------
 
-unsafe fn read_blob_slice<'a>(blob_ptr: *const c_void) -> Option<&'a [u8]> {
-    if blob_ptr.is_null() {
+pub(super) unsafe fn read_blob_slice<'a>(blob_ptr: *const c_void) -> Option<&'a [u8]> {
+    if !super::guest_readable(blob_ptr.cast::<CryptDataBlob>(), 1) {
         return None;
     }
     let blob = std::ptr::read_unaligned(blob_ptr as *const CryptDataBlob);
     if blob.cb_data == 0 {
         Some(&[])
-    } else if blob.pb_data.is_null() {
+    } else if !super::guest_readable(blob.pb_data, blob.cb_data as usize) {
         None
     } else {
         Some(std::slice::from_raw_parts(blob.pb_data, blob.cb_data as usize))
     }
+}
+
+// Wine 12.0-rc2 dlls/crypt32/{str.c,cert.c}, Copyright 2004-2006 Juan Lang
+// and 2006 Juan Lang for CodeWeavers, LGPL-2.1-or-later.
+pub(super) unsafe fn rdn_value_units(kind: u32, value: *const c_void) -> Vec<u16> {
+    let Some(bytes) = read_blob_slice(value) else {
+        return Vec::new();
+    };
+    match kind {
+        // Numeric, printable, Teletex, Videotex, IA5, graphic, visible and
+        // general string attributes store one octet per character.
+        3..=10 => bytes.iter().map(|b| u16::from(*b)).collect(),
+        // Decoded CERT_RDN_{BMP,UTF8}_STRING values are UTF-16LE in memory.
+        12 | 13 => bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub(super) unsafe fn intended_key_usage(
+    encoding: u32,
+    info: *const c_void,
+    usage: *mut u8,
+    capacity: u32,
+) -> BOOL {
+    if !super::guest_readable(info.cast::<CertInfo>(), 1)
+        || !super::guest_writable(usage, capacity as usize)
+    {
+        return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+    }
+    let ci = info.cast::<CertInfo>();
+    let count = std::ptr::addr_of!((*ci).c_extension).read_unaligned();
+    let entries = std::ptr::addr_of!((*ci).rg_extension).read_unaligned();
+    if count != 0 && entries.is_null() {
+        return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+    }
+    let ext = cert_find_extension_impl(c"2.5.29.15".as_ptr().cast(), count, entries)
+        .cast::<WinCertExtension>();
+    if ext.is_null() {
+        return super::crypt_error(0); // The certificate has no key usage extension.
+    }
+    if encoding & 0xffff != X509_ASN_ENCODING {
+        return super::crypt_error(err::ERROR_FILE_NOT_FOUND);
+    }
+    let Some(raw) = read_blob_slice(std::ptr::addr_of!((*ext).value).cast()) else {
+        return super::crypt_error(err::ERROR_INVALID_DATA);
+    };
+    let Some((item, [])) = parse_der_item(raw) else {
+        return super::crypt_error(0x8009_3103); // CRYPT_E_ASN1_CORRUPT
+    };
+    if item.tag != 3 {
+        return super::crypt_error(0x8009_310b); // CRYPT_E_ASN1_BADTAG
+    }
+    let Some((&unused, bytes)) = item.val.split_first() else {
+        return super::crypt_error(0x8009_3103);
+    };
+    if unused > 7 || (unused != 0 && bytes.last().is_none_or(|v| v & ((1 << unused) - 1) != 0)) {
+        return super::crypt_error(0x8009_3103);
+    }
+    if bytes.len() > capacity as usize {
+        return super::crypt_error(err::ERROR_MORE_DATA);
+    }
+    if capacity != 0 {
+        std::ptr::copy(bytes.as_ptr(), usage, bytes.len());
+        std::ptr::write_bytes(usage.add(bytes.len()), 0, capacity as usize - bytes.len());
+    }
+    TRUE
 }
 
 fn trim_le_signed_int(mut b: &[u8]) -> &[u8] {
@@ -1955,16 +2048,30 @@ pub(super) unsafe fn cert_find_extension_impl(
     c_extensions: u32,
     rg_extensions: *mut c_void,
 ) -> *mut c_void {
-    if psz_obj_id.is_null() || rg_extensions.is_null() || c_extensions == 0 {
+    find_oid_entry(psz_obj_id, c_extensions, rg_extensions, size_of::<WinCertExtension>())
+}
+
+// Wine 12.0-rc2 dlls/crypt32/cert.c, Copyright 2004-2006 Juan Lang,
+// LGPL-2.1-or-later. These Win64 attribute arrays share an OID pointer
+// in the first field, but the size of the remaining fields differs.
+pub(super) unsafe fn find_oid_entry(
+    oid: LPCSTR, count: u32, entries: *mut c_void, stride: usize,
+) -> *mut c_void {
+    if count == 0 {
         return std::ptr::null_mut();
     }
-    let want = crate::strings::from_ansi(psz_obj_id);
-    let base = rg_extensions as *mut WinCertExtension;
-    for i in 0..c_extensions as usize {
-        let ext_ptr = base.add(i);
-        let ext = std::ptr::read_unaligned(ext_ptr);
-        if !ext.psz_obj_id.is_null() && crate::strings::from_ansi(ext.psz_obj_id) == want {
-            return ext_ptr as *mut c_void;
+    if oid.is_null() || (count as usize).checked_mul(stride)
+        .is_none_or(|bytes| !super::guest_readable(entries.cast::<u8>(), bytes))
+    {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    let want = std::ffi::CStr::from_ptr(oid.cast());
+    for i in 0..count as usize {
+        let entry = entries.byte_add(i * stride);
+        let ptr = entry.cast::<LPCSTR>().read_unaligned();
+        if !ptr.is_null() && std::ffi::CStr::from_ptr(ptr.cast()) == want {
+            return entry;
         }
     }
     std::ptr::null_mut()

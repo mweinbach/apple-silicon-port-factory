@@ -5,7 +5,13 @@
 //! Local time uses `localtime_r` (reentrant) — never `localtime()`, whose
 //! TSD key aliases a Windows TEB slot under gs.
 
-use crate::strings::{cstr_slice, wide_slice};
+// Fixed-format strings, timezone queries and calendar conversion adapted
+// from Wine 12.0-rc2 dlls/msvcrt/time.c (LGPL-2.1-or-later).
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+// 1997, 2000 Uwe Bonnes, 2000 Jon Griffiths, 2004 Hans Leidekker.
+
+use super::errno::{self, EINVAL, ERANGE};
+use crate::strings::{cstr_slice, wide_vec_unaligned};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -31,7 +37,10 @@ const MON_ABBR: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "
 const MONS: [&str; 12] =
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
-const MAX_TIME64: i64 = 32535215999; // 3000-12-31 23:59:59 UTC
+// UCRT applies distinct limits to UTC and local calendar conversion.
+const MAX_TIME64: i64 = 0x7_9340_6fff;
+const MIN_GMTIME64: i64 = -43_200;
+const MAX_GMTIME64: i64 = MAX_TIME64 + 1_605_600;
 
 fn host_tm(t: i64, local: bool) -> Option<libc::tm> {
     unsafe {
@@ -88,76 +97,100 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+pub unsafe extern "win64" fn _timespec32_get(out: *mut u8, base: i32) -> i32 {
+    if out.is_null() || base != 1 {
+        return 0;
+    }
+    // The 32-bit CRT layout has two LONG fields. Check for the 2038
+    // overflow before modifying either of the caller's fields.
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) != 0 {
+        return 0;
+    }
+    let Ok(seconds) = i32::try_from(ts.tv_sec) else {
+        return 0;
+    };
+    out.cast::<[i32; 2]>().write_unaligned([seconds, ts.tv_nsec as i32]);
+    base
+}
+
 pub unsafe extern "win64" fn _time64(out: *mut i64) -> i64 {
     let t = now();
     if !out.is_null() {
-        *out = t;
+        out.write_unaligned(t);
     }
     t
 }
 pub unsafe extern "win64" fn _time32(out: *mut i32) -> i32 {
-    let t = now() as i32;
+    let t = i32::try_from(now()).unwrap_or(-1);
     if !out.is_null() {
-        *out = t;
+        out.write_unaligned(t);
     }
     t
 }
 
-fn valid_t(t: i64) -> bool {
-    (0..=MAX_TIME64).contains(&t)
+fn time_error(error: i32) -> i32 {
+    errno::set(error);
+    error
+}
+
+fn bad_parameter(name: &str) -> i32 {
+    errno::set(EINVAL);
+    super::runtime::invalid_parameter(name);
+    EINVAL
+}
+
+unsafe fn calendar_time<T: Copy + Into<i64>>(out: *mut Tm, t: *const T, local: bool) -> i32 {
+    if out.is_null() {
+        return time_error(EINVAL);
+    }
+    if !t.is_null() {
+        let seconds = t.read_unaligned().into();
+        let range = if local { 0..=MAX_TIME64 } else { MIN_GMTIME64..=MAX_GMTIME64 };
+        if range.contains(&seconds) {
+            if let Some(h) = host_tm(seconds, local) {
+                out.write_unaligned(from_host(&h));
+                return 0;
+            }
+        }
+    }
+    // An invalid time initializes all nine i32 members to -1.
+    out.cast::<u8>().write_bytes(0xff, std::mem::size_of::<Tm>());
+    time_error(EINVAL)
 }
 
 pub unsafe extern "win64" fn _gmtime64_s(out: *mut Tm, t: *const i64) -> i32 {
-    if out.is_null() || t.is_null() {
-        super::errno::set(super::errno::EINVAL);
-        return super::errno::EINVAL;
-    }
-    if !valid_t(*t) {
-        *out = Tm { tm_sec: -1, tm_min: -1, tm_hour: -1, tm_mday: -1, tm_mon: -1, tm_year: -1, tm_wday: -1, tm_yday: -1, tm_isdst: -1 };
-        super::errno::set(super::errno::EINVAL);
-        return super::errno::EINVAL;
-    }
-    *out = from_host(&host_tm(*t, false).unwrap());
-    0
+    calendar_time(out, t, false)
 }
-pub unsafe extern "win64" fn _gmtime64(t: *const i64) -> *mut Tm {
-    let mut tm = Tm::default();
-    if _gmtime64_s(&mut tm, t) != 0 {
-        return std::ptr::null_mut();
-    }
-    tls_tm(tm)
+pub unsafe extern "win64" fn _gmtime32_s(out: *mut Tm, t: *const i32) -> i32 {
+    calendar_time(out, t, false)
 }
 pub unsafe extern "win64" fn _localtime64_s(out: *mut Tm, t: *const i64) -> i32 {
-    if out.is_null() || t.is_null() {
-        super::errno::set(super::errno::EINVAL);
-        return super::errno::EINVAL;
-    }
-    if !valid_t(*t) {
-        super::errno::set(super::errno::EINVAL);
-        return super::errno::EINVAL;
-    }
-    match host_tm(*t, true) {
-        Some(h) => {
-            *out = from_host(&h);
-            0
-        }
-        None => super::errno::EINVAL,
-    }
+    calendar_time(out, t, true)
 }
-pub unsafe extern "win64" fn _localtime64(t: *const i64) -> *mut Tm {
+pub unsafe extern "win64" fn _localtime32_s(out: *mut Tm, t: *const i32) -> i32 {
+    calendar_time(out, t, true)
+}
+
+unsafe fn calendar_tls<T: Copy + Into<i64>>(t: *const T, local: bool) -> *mut Tm {
     let mut tm = Tm::default();
-    if _localtime64_s(&mut tm, t) != 0 {
+    if calendar_time(&mut tm, t, local) != 0 {
         return std::ptr::null_mut();
     }
     tls_tm(tm)
 }
+
+pub unsafe extern "win64" fn _gmtime64(t: *const i64) -> *mut Tm {
+    calendar_tls(t, false)
+}
+pub unsafe extern "win64" fn _localtime64(t: *const i64) -> *mut Tm {
+    calendar_tls(t, true)
+}
 pub unsafe extern "win64" fn _gmtime32(t: *const i32) -> *mut Tm {
-    let v = *t as i64;
-    _gmtime64(&v)
+    if t.is_null() { std::ptr::null_mut() } else { calendar_tls(t, false) }
 }
 pub unsafe extern "win64" fn _localtime32(t: *const i32) -> *mut Tm {
-    let v = *t as i64;
-    _localtime64(&v)
+    if t.is_null() { std::ptr::null_mut() } else { calendar_tls(t, true) }
 }
 
 pub unsafe extern "win64" fn _mktime64(tm: *mut Tm) -> i64 {
@@ -165,13 +198,13 @@ pub unsafe extern "win64" fn _mktime64(tm: *mut Tm) -> i64 {
         super::errno::set(super::errno::EINVAL);
         return -1;
     }
-    let mut h = to_host(&*tm);
+    let mut h = to_host(&tm.read_unaligned());
     let t = libc::mktime(&mut h);
     if t < 0 || t > MAX_TIME64 {
         super::errno::set(super::errno::EINVAL);
         return -1;
     }
-    *tm = from_host(&h);
+    tm.write_unaligned(from_host(&h));
     t
 }
 pub unsafe extern "win64" fn _mktime32(tm: *mut Tm) -> i32 {
@@ -186,21 +219,21 @@ pub unsafe extern "win64" fn _mkgmtime64(tm: *mut Tm) -> i64 {
         super::errno::set(super::errno::EINVAL);
         return -1;
     }
-    let mut h = to_host(&*tm);
+    let mut h = to_host(&tm.read_unaligned());
     let t = libc::timegm(&mut h);
     if t < 0 || t > MAX_TIME64 {
         return -1;
     }
-    *tm = from_host(&h);
-    (*tm).tm_isdst = 0;
+    h.tm_isdst = 0;
+    tm.write_unaligned(from_host(&h));
     t
 }
 pub unsafe extern "win64" fn _mkgmtime32(tm: *mut Tm) -> i32 {
-    _mkgmtime64(tm) as i32
+    i32::try_from(_mkgmtime64(tm)).unwrap_or(-1)
 }
 
 pub extern "win64" fn _difftime64(a: i64, b: i64) -> f64 {
-    (a - b) as f64
+    a.wrapping_sub(b) as f64
 }
 pub extern "win64" fn _difftime32(a: i32, b: i32) -> f64 {
     (a as i64 - b as i64) as f64
@@ -221,23 +254,55 @@ pub struct Timeb64 {
     dstflag: i16,
 }
 
-pub unsafe extern "win64" fn _ftime64_s(tb: *mut Timeb64) -> i32 {
-    if tb.is_null() {
-        return super::errno::EINVAL;
-    }
-    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+#[repr(C)]
+pub struct Timeb32 {
+    time: i32,
+    millitm: u16,
+    timezone: i16,
+    dstflag: i16,
+}
+
+const _: () = assert!(std::mem::size_of::<Timeb32>() == 12);
+const _: () = assert!(std::mem::size_of::<Timeb64>() == 16);
+
+unsafe fn current_timeb() -> Option<Timeb64> {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
     _tzset();
-    let h = host_tm(d.as_secs() as i64, true);
-    *tb = Timeb64 {
+    let h = host_tm(d.as_secs() as i64, true)?;
+    Some(Timeb64 {
         time: d.as_secs() as i64,
         millitm: d.subsec_millis() as u16,
         timezone: (TIMEZONE.load(Ordering::Relaxed) / 60) as i16,
-        dstflag: h.map(|h| (h.tm_isdst > 0) as i16).unwrap_or(0),
-    };
+        dstflag: (h.tm_isdst > 0) as i16,
+    })
+}
+
+pub unsafe extern "win64" fn _ftime64_s(tb: *mut Timeb64) -> i32 {
+    if tb.is_null() {
+        return bad_parameter("_ftime64_s");
+    }
+    let Some(value) = current_timeb() else { return time_error(EINVAL) };
+    tb.write_unaligned(value);
     0
 }
 pub unsafe extern "win64" fn _ftime64(tb: *mut Timeb64) {
     _ftime64_s(tb);
+}
+pub unsafe extern "win64" fn _ftime32_s(tb: *mut Timeb32) -> i32 {
+    if tb.is_null() {
+        return bad_parameter("_ftime32_s");
+    }
+    let Some(value) = current_timeb() else { return time_error(EINVAL) };
+    tb.write_unaligned(Timeb32 {
+        time: value.time as i32,
+        millitm: value.millitm,
+        timezone: value.timezone,
+        dstflag: value.dstflag,
+    });
+    0
+}
+pub unsafe extern "win64" fn _ftime32(tb: *mut Timeb32) {
+    _ftime32_s(tb);
 }
 
 // ---------------------------------------------------------------------------
@@ -296,19 +361,42 @@ pub unsafe extern "win64" fn __tzname() -> *mut *mut u8 {
     _tzset();
     TZNAME.0.get() as *mut *mut u8
 }
-pub unsafe extern "win64" fn _get_timezone(p: *mut i32) -> i32 {
+unsafe fn timezone_value(out: *mut i32, value: &AtomicI32, name: &str) -> i32 {
+    if out.is_null() {
+        return bad_parameter(name);
+    }
     _tzset();
-    *p = TIMEZONE.load(Ordering::Relaxed);
+    out.write_unaligned(value.load(Ordering::Relaxed));
     0
+}
+
+pub unsafe extern "win64" fn _get_timezone(p: *mut i32) -> i32 {
+    timezone_value(p, &TIMEZONE, "_get_timezone")
 }
 pub unsafe extern "win64" fn _get_daylight(p: *mut i32) -> i32 {
-    _tzset();
-    *p = DAYLIGHT.load(Ordering::Relaxed);
-    0
+    timezone_value(p, &DAYLIGHT, "_get_daylight")
 }
 pub unsafe extern "win64" fn _get_dstbias(p: *mut i32) -> i32 {
-    _tzset();
-    *p = DSTBIAS.load(Ordering::Relaxed);
+    timezone_value(p, &DSTBIAS, "_get_dstbias")
+}
+
+pub unsafe extern "win64" fn _get_tzname(len: *mut usize, buf: *mut u8, size: usize, index: i32) -> i32 {
+    if !(0..=1).contains(&index) || len.is_null() || buf.is_null() != (size == 0) {
+        return time_error(EINVAL);
+    }
+    let name = __tzname().add(index as usize).read_unaligned();
+    if name.is_null() {
+        return time_error(EINVAL);
+    }
+    let needed = crate::strings::strlen(name) + 1;
+    len.write_unaligned(needed);
+    if !buf.is_null() {
+        if needed > size {
+            buf.write(0);
+            return ERANGE;
+        }
+        std::ptr::copy(name, buf, needed);
+    }
     0
 }
 
@@ -692,8 +780,8 @@ unsafe fn strftime_with_names(
     } else {
         raw.iter().map(|&b| b as u32).collect()
     };
-    let Some(s) = strftime_str_with_names(&f, &*tm, names) else {
-        *buf = 0;
+    let Some(s) = strftime_str_with_names(&f, &tm.read_unaligned(), names) else {
+        buf.write_unaligned(0);
         super::errno::set(super::errno::EINVAL);
         super::runtime::invalid_parameter("strftime: bad format");
         return 0;
@@ -720,9 +808,9 @@ unsafe fn wcsftime_with_names(
         super::errno::set(super::errno::EINVAL);
         return 0;
     }
-    let f: Vec<u32> = String::from_utf16_lossy(wide_slice(fmt)).chars().map(|c| c as u32).collect();
-    let Some(s) = strftime_str_with_names(&f, &*tm, names) else {
-        *buf = 0;
+    let f: Vec<u32> = String::from_utf16_lossy(&wide_vec_unaligned(fmt)).chars().map(|c| c as u32).collect();
+    let Some(s) = strftime_str_with_names(&f, &tm.read_unaligned(), names) else {
+        buf.write_unaligned(0);
         super::errno::set(super::errno::EINVAL);
         return 0;
     };
@@ -766,42 +854,182 @@ pub unsafe extern "win64" fn _Wcsftime(buf: *mut u16, max: usize, fmt: *const u1
     }
 }
 
-pub unsafe extern "win64" fn asctime_s(buf: *mut u8, size: usize, tm: *const Tm) -> i32 {
-    if buf.is_null() || tm.is_null() || size < 26 {
-        return super::errno::EINVAL;
+// These fixed, locale-independent formats always include their terminator.
+// Use byte-sized local storage and widen one unit at a time for odd guest
+// pointers. No host strftime locale or time-zone string is involved.
+unsafe fn write_fixed<T: From<u8>>(out: *mut T, text: &[u8]) {
+    for (i, &b) in text.iter().enumerate() {
+        out.add(i).write_unaligned(T::from(b));
     }
-    let t = &*tm;
-    let s = format!(
-        "{} {} {:2} {:02}:{:02}:{:02} {}\n",
-        DAYS_ABBR[t.tm_wday.clamp(0, 6) as usize],
-        MON_ABBR[t.tm_mon.clamp(0, 11) as usize],
-        t.tm_mday,
-        t.tm_hour,
-        t.tm_min,
-        t.tm_sec,
-        t.tm_year + 1900
-    );
-    crate::strings::write_ansi_trunc(&s, buf, size);
+}
+
+fn digits2(v: i32) -> [u8; 2] {
+    [b'0' + (v / 10 % 10) as u8, b'0' + (v % 10) as u8]
+}
+
+unsafe fn fixed_now<T: From<u8>>(out: *mut T, size: usize, date: bool) -> i32 {
+    if out.is_null() {
+        return time_error(EINVAL);
+    }
+    if size < 9 {
+        if size != 0 {
+            out.write_unaligned(T::from(0));
+        }
+        return time_error(ERANGE);
+    }
+    let Some(local) = host_tm(now(), true) else {
+        out.write_unaligned(T::from(0));
+        return time_error(EINVAL);
+    };
+    let (a, b, c, sep) = if date {
+        (local.tm_mon + 1, local.tm_mday, local.tm_year, b'/')
+    } else {
+        (local.tm_hour, local.tm_min, local.tm_sec, b':')
+    };
+    let mut text = [0u8; 9];
+    text[0..2].copy_from_slice(&digits2(a));
+    text[2] = sep;
+    text[3..5].copy_from_slice(&digits2(b));
+    text[5] = sep;
+    text[6..8].copy_from_slice(&digits2(c));
+    write_fixed(out, &text);
     0
 }
 
-pub unsafe extern "win64" fn asctime(tm: *const Tm) -> *mut u8 {
-    thread_local! {
-        static BUF: std::cell::UnsafeCell<[u8; 32]> = const { std::cell::UnsafeCell::new([0u8; 32]) };
-    }
-    if tm.is_null() {
-        super::errno::set(super::errno::EINVAL);
-        return std::ptr::null_mut();
-    }
-    BUF.with(|b| {
-        let ptr = b.get() as *mut u8;
-        if asctime_s(ptr, 32, tm) != 0 {
-            std::ptr::null_mut()
-        } else {
-            ptr
+macro_rules! fixed_time {
+    ($plain:ident, $secure:ident, $unit:ty, $date:literal) => {
+        pub unsafe extern "win64" fn $plain(out: *mut $unit) -> *mut $unit {
+            if fixed_now(out, 9, $date) == 0 { out } else { std::ptr::null_mut() }
         }
-    })
+        pub unsafe extern "win64" fn $secure(out: *mut $unit, size: usize) -> i32 {
+            fixed_now(out, size, $date)
+        }
+    };
 }
+
+fixed_time!(_strdate, _strdate_s, u8, true);
+fixed_time!(_strtime, _strtime_s, u8, false);
+fixed_time!(_wstrdate, _wstrdate_s, u16, true);
+fixed_time!(_wstrtime, _wstrtime_s, u16, false);
+// @exports _strdate _strdate_s _strtime _strtime_s _wstrdate _wstrdate_s _wstrtime _wstrtime_s
+
+thread_local! {
+    static ASC: std::cell::UnsafeCell<[u8; 26]> = const { std::cell::UnsafeCell::new([0; 26]) };
+    static WASC: std::cell::UnsafeCell<[u16; 26]> = const { std::cell::UnsafeCell::new([0; 26]) };
+}
+
+fn fixed_calendar(tm: Tm, legacy: bool) -> Option<[u8; 26]> {
+    let weekday = DAYS_ABBR.get(tm.tm_wday as usize)?;
+    let month = MON_ABBR.get(tm.tm_mon as usize)?;
+    let year = i64::from(tm.tm_year) + 1900;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [31, 28 + i32::from(leap), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if tm.tm_year < 0 || !(0..=days[tm.tm_mon as usize]).contains(&tm.tm_mday)
+        || !(0..24).contains(&tm.tm_hour) || !(0..60).contains(&tm.tm_min)
+        || !(0..60).contains(&tm.tm_sec)
+    {
+        return None;
+    }
+    let mut text = *b"Sun Jan 00 00:00:00 0000\n\0";
+    text[0..3].copy_from_slice(weekday.as_bytes());
+    text[4..7].copy_from_slice(month.as_bytes());
+    text[8..10].copy_from_slice(&digits2(tm.tm_mday));
+    if !legacy && text[8] == b'0' {
+        text[8] = b' ';
+    }
+    text[11..13].copy_from_slice(&digits2(tm.tm_hour));
+    text[14..16].copy_from_slice(&digits2(tm.tm_min));
+    text[17..19].copy_from_slice(&digits2(tm.tm_sec));
+    // MSVCRT preserves its 26-byte layout even beyond 9999. Wine tests
+    // explicitly exercise both 10000 and 266000, which both yield ":000".
+    text[20] = b'0'.wrapping_add((year / 1000) as u8);
+    text[21] += (year / 100 % 10) as u8;
+    text[22..24].copy_from_slice(&digits2((year % 100) as i32));
+    Some(text)
+}
+
+pub(crate) unsafe fn asctime_into<T: From<u8>>(
+    out: *mut T, size: usize, tm: *const Tm, legacy: bool, secure: bool,
+) -> i32 {
+    if !out.is_null() && size != 0 {
+        out.write_unaligned(T::from(0));
+    }
+    if !out.is_null() && size >= 26 && !tm.is_null() {
+        if let Some(text) = fixed_calendar(tm.read_unaligned(), legacy) {
+            write_fixed(out, &text);
+            return 0;
+        }
+    }
+    if secure { bad_parameter("asctime_s") } else { time_error(EINVAL) }
+}
+
+pub(crate) unsafe fn asctime_narrow(tm: *const Tm, legacy: bool) -> *mut u8 {
+    let out = ASC.with(|cell| cell.get().cast::<u8>());
+    if asctime_into(out, 26, tm, legacy, false) == 0 { out } else { std::ptr::null_mut() }
+}
+
+pub(crate) unsafe fn asctime_wide(tm: *const Tm, legacy: bool) -> *mut u16 {
+    let out = WASC.with(|cell| cell.get().cast::<u16>());
+    if asctime_into(out, 26, tm, legacy, false) == 0 { out } else { std::ptr::null_mut() }
+}
+
+pub unsafe extern "win64" fn asctime_s(buf: *mut u8, size: usize, tm: *const Tm) -> i32 {
+    asctime_into(buf, size, tm, false, true)
+}
+
+pub unsafe extern "win64" fn _wasctime_s(buf: *mut u16, size: usize, tm: *const Tm) -> i32 {
+    asctime_into(buf, size, tm, false, true)
+}
+
+pub unsafe extern "win64" fn asctime(tm: *const Tm) -> *mut u8 {
+    asctime_narrow(tm, false)
+}
+
+pub unsafe extern "win64" fn _wasctime(tm: *const Tm) -> *mut u16 {
+    asctime_wide(tm, false)
+}
+
+pub(crate) unsafe fn ctime_into<T: Copy + Into<i64>, U: From<u8>>(
+    out: *mut U, size: usize, seconds: *const T, legacy: bool,
+) -> i32 {
+    let wide = std::mem::size_of::<U>() == 2;
+    if out.is_null() || size == 0 || (!wide && size < 26) {
+        return bad_parameter("ctime_s");
+    }
+    out.write_unaligned(U::from(0));
+    if seconds.is_null() {
+        return bad_parameter("ctime_s");
+    }
+    let t = seconds.read_unaligned().into();
+    if !(0..=MAX_TIME64).contains(&t) {
+        return if wide { bad_parameter("_wctime_s") } else { time_error(EINVAL) };
+    }
+    let mut tm = Tm::default();
+    let rc = _localtime64_s(&mut tm, &t);
+    if rc != 0 { return rc; }
+    asctime_into(out, size, &tm, legacy, true)
+}
+
+// Win64 ctime aliases use a 64-bit timestamp. The older runtimes use zero
+// padding for single-digit days while UCRT uses the C89 space padding.
+macro_rules! calendar_exports {
+    ($name:ident, $secure:ident, $time:ty, $unit:ty, $local:ident, $fmt:ident, $legacy:literal) => {
+        pub unsafe extern "win64" fn $name(t: *const $time) -> *mut $unit {
+            let tm = $crate::ucrt::time::$local(t);
+            if tm.is_null() { std::ptr::null_mut() } else { $fmt(tm) }
+        }
+        pub unsafe extern "win64" fn $secure(out: *mut $unit, size: usize, t: *const $time) -> i32 {
+            $crate::ucrt::time::ctime_into(out, size, t, $legacy)
+        }
+    };
+}
+pub(crate) use calendar_exports;
+
+calendar_exports!(_ctime32, _ctime32_s, i32, u8, _localtime32, asctime, false);
+calendar_exports!(_ctime64, _ctime64_s, i64, u8, _localtime64, asctime, false);
+calendar_exports!(_wctime32, _wctime32_s, i32, u16, _localtime32, _wasctime, false);
+calendar_exports!(_wctime64, _wctime64_s, i64, u16, _localtime64, _wasctime, false);
+// @exports _ctime32 _ctime32_s _ctime64 _ctime64_s _wctime32 _wctime32_s _wctime64 _wctime64_s
 
 // ---------------------------------------------------------------------------
 // Locale time tables (msvcp140 time_get / time_put)
@@ -933,6 +1161,118 @@ pub unsafe extern "win64" fn _W_Gettnames() -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn narrow_and_wide_fixed_dates_keep_the_win64_layout() {
+        unsafe {
+            let mut raw_tm = [0xccu8; 38];
+            let tm = raw_tm.as_mut_ptr().add(1).cast::<Tm>();
+            let ts = [0u8; 6];
+            assert_eq!(_gmtime32_s(tm, ts.as_ptr().add(1).cast()), 0);
+            let epoch = tm.read_unaligned();
+            assert_eq!((epoch.tm_year, epoch.tm_mon, epoch.tm_mday, epoch.tm_wday), (70, 0, 1, 4));
+            let mut bytes = [0xabu8; 54];
+            let wide = bytes.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(_wasctime_s(wide, 26, tm), 0);
+            for (i, c) in "Thu Jan  1 00:00:00 1970\n\0".encode_utf16().enumerate() {
+                assert_eq!(wide.add(i).read_unaligned(), c);
+            }
+            assert_eq!((bytes[0], bytes[53]), (0xab, 0xab));
+            assert_eq!(cstr_slice(asctime(tm)), b"Thu Jan  1 00:00:00 1970\n");
+            assert_eq!(cstr_slice(crate::msvcrt::asctime(tm)), b"Thu Jan 01 00:00:00 1970\n");
+            for year in [8100, 264100] {
+                tm.write_unaligned(Tm { tm_year: year, ..epoch });
+                assert_eq!(cstr_slice(asctime(tm)), b"Thu Jan  1 00:00:00 :000\n");
+            }
+            tm.write_unaligned(Tm { tm_year: 100, tm_mon: 1, tm_mday: 29, ..epoch });
+            assert!(!asctime(tm).is_null());
+            tm.write_unaligned(Tm { tm_year: 0, tm_mon: 1, tm_mday: 29, ..epoch });
+            assert!(asctime(tm).is_null());
+            assert_eq!(errno::get(), EINVAL);
+            assert_eq!(_localtime32_s(tm, &-1), EINVAL);
+            assert_eq!(&raw_tm[1..37], &[0xff; 36]);
+            assert_eq!((raw_tm[0], raw_tm[37]), (0xcc, 0xcc));
+            assert_eq!(_gmtime64_s(tm, &MIN_GMTIME64), 0);
+            assert_eq!(_gmtime64_s(tm, &(MIN_GMTIME64 - 1)), EINVAL);
+            assert_eq!(_gmtime64_s(tm, &(MAX_GMTIME64 + 1)), EINVAL);
+        }
+    }
+
+    #[test]
+    fn fixed_local_time_uses_local_calendar_and_checks_lengths() {
+        unsafe {
+            let stamp = 1_700_000_000i32;
+            let mut local = Tm::default();
+            assert_eq!(_localtime32_s(&mut local, &stamp), 0);
+            let mut expected = [0u8; 26];
+            assert_eq!(asctime_s(expected.as_mut_ptr(), 26, &local), 0);
+            let mut result = [0xccu8; 27];
+            assert_eq!(_ctime32_s(result.as_mut_ptr(), 26, &stamp), 0);
+            assert_eq!(result[..26], expected);
+            assert_eq!(result[26], 0xcc);
+            let mut wide = [0xccccu16; 27];
+            assert_eq!(_wctime64_s(wide.as_mut_ptr(), 26, &i64::from(stamp)), 0);
+            assert_eq!(wide[..26], expected.map(u16::from));
+            assert_eq!(wide[26], 0xcccc);
+            assert_eq!(_ctime64_s(result.as_mut_ptr(), 26, &-1), EINVAL);
+            assert_eq!(result[0], 0);
+
+            let mut buf = [0xddu8; 10];
+            assert_eq!(_strdate_s(buf.as_mut_ptr(), 8), ERANGE);
+            assert_eq!(buf[0], 0);
+            assert_eq!(_strdate_s(buf.as_mut_ptr(), 9), 0);
+            assert_eq!((buf[2], buf[5], buf[8], buf[9]), (b'/', b'/', 0, 0xdd));
+            let mut raw = [0xccu8; 20];
+            let time = raw.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(_wstrtime_s(time, 9), 0);
+            for i in 0..8 {
+                let c = time.add(i).read_unaligned();
+                if i == 2 || i == 5 {
+                    assert_eq!(c, b':' as u16);
+                } else {
+                    assert!((48..=57).contains(&c));
+                }
+            }
+            assert_eq!(time.add(8).read_unaligned(), 0);
+            assert_eq!((raw[0], raw[19]), (0xcc, 0xcc));
+        }
+    }
+
+    #[test]
+    fn time32_and_timezone_outputs_accept_odd_addresses() {
+        unsafe {
+            let mut raw = [0xaau8; 14];
+            let p = raw.as_mut_ptr().add(1);
+            if now() <= i32::MAX as i64 {
+                assert_eq!(_timespec32_get(p, 0), 0);
+                assert_eq!(raw, [0xaa; 14]);
+                let before = now();
+                assert_eq!(_timespec32_get(p, 1), 1);
+                assert!((before..=now()).contains(&i64::from(p.cast::<i32>().read_unaligned())));
+                assert!((0..1_000_000_000).contains(&p.add(4).cast::<i32>().read_unaligned()));
+                assert_eq!(&raw[9..], &[0xaa; 5]);
+            }
+            assert_eq!(_ftime32_s(p.cast()), 0);
+            assert!(p.add(4).cast::<u16>().read_unaligned() < 1000);
+            assert_eq!((raw[0], raw[13]), (0xaa, 0xaa));
+            let size = p.cast::<usize>();
+            for index in 0..=1 {
+                assert_eq!(_get_tzname(size, std::ptr::null_mut(), 0, index), 0);
+                let name = cstr_slice(__tzname().add(index as usize).read_unaligned());
+                let needed = size.read_unaligned();
+                assert_eq!(needed, name.len() + 1);
+                let mut buf = vec![0xccu8; needed + 1];
+                assert_eq!(_get_tzname(size, buf.as_mut_ptr(), needed, index), 0);
+                assert_eq!(&buf[..name.len()], name);
+                assert_eq!(&buf[name.len()..], &[0, 0xcc]);
+                if needed > 1 {
+                    assert_eq!(_get_tzname(size, buf.as_mut_ptr(), needed - 1, index), ERANGE);
+                    assert_eq!(buf[0], 0);
+                }
+            }
+            assert_eq!(_get_tzname(size, std::ptr::null_mut(), 0, 2), EINVAL);
+        }
+    }
+
     #[test]
     fn gm_and_strftime() {
         unsafe {

@@ -200,8 +200,8 @@ pub unsafe extern "win64" fn FreeLibraryAndExitThread(h: HMODULE, code: u32) {
     crate::thread::exit_current_thread(code);
 }
 
-pub unsafe extern "win64" fn FreeLibraryWhenCallbackReturns(_inst: *mut c_void, h: HMODULE) {
-    FreeLibrary(h);
+pub unsafe extern "win64" fn FreeLibraryWhenCallbackReturns(inst: *mut c_void, h: HMODULE) {
+    super::threadpool::free_library_on_return(inst, h);
 }
 
 pub unsafe extern "win64" fn DisableThreadLibraryCalls(h: HMODULE) -> BOOL {
@@ -779,6 +779,74 @@ unsafe fn find_resource(h: HMODULE, ty: ResId, name: ResId, lang: u16) -> *mut c
     }
 }
 
+mod resources;
+
+pub unsafe extern "win64" fn EnumResourceTypesA(
+    h: HMODULE, callback: usize, param: isize,
+) -> BOOL {
+    EnumResourceTypesExA(h, callback, param, 0, 0)
+}
+pub unsafe extern "win64" fn EnumResourceTypesExA(
+    h: HMODULE, callback: usize, param: isize, flags: u32, _lang: u16,
+) -> BOOL {
+    resources::enumerate(h, resources::Level::Types, false, callback, param, flags)
+}
+
+pub unsafe extern "win64" fn EnumResourceTypesW(
+    h: HMODULE, callback: usize, param: isize,
+) -> BOOL {
+    EnumResourceTypesExW(h, callback, param, 0, 0)
+}
+pub unsafe extern "win64" fn EnumResourceTypesExW(
+    h: HMODULE, callback: usize, param: isize, flags: u32, _lang: u16,
+) -> BOOL {
+    resources::enumerate(h, resources::Level::Types, true, callback, param, flags)
+}
+
+pub unsafe extern "win64" fn EnumResourceNamesA(
+    h: HMODULE, ty: LPCSTR, callback: usize, param: isize,
+) -> BOOL {
+    EnumResourceNamesExA(h, ty, callback, param, 0, 0)
+}
+pub unsafe extern "win64" fn EnumResourceNamesExA(
+    h: HMODULE, ty: LPCSTR, callback: usize, param: isize, flags: u32, _lang: u16,
+) -> BOOL {
+    resources::enumerate(h, resources::Level::Names(ty as usize), false, callback, param, flags)
+}
+
+pub unsafe extern "win64" fn EnumResourceNamesW(
+    h: HMODULE, ty: LPCWSTR, callback: usize, param: isize,
+) -> BOOL {
+    EnumResourceNamesExW(h, ty, callback, param, 0, 0)
+}
+pub unsafe extern "win64" fn EnumResourceNamesExW(
+    h: HMODULE, ty: LPCWSTR, callback: usize, param: isize, flags: u32, _lang: u16,
+) -> BOOL {
+    resources::enumerate(h, resources::Level::Names(ty as usize), true, callback, param, flags)
+}
+
+pub unsafe extern "win64" fn EnumResourceLanguagesA(
+    h: HMODULE, ty: LPCSTR, name: LPCSTR, callback: usize, param: isize,
+) -> BOOL {
+    EnumResourceLanguagesExA(h, ty, name, callback, param, 0, 0)
+}
+pub unsafe extern "win64" fn EnumResourceLanguagesExA(
+    h: HMODULE, ty: LPCSTR, name: LPCSTR, callback: usize, param: isize, flags: u32, _lang: u16,
+) -> BOOL {
+    resources::enumerate(h, resources::Level::Languages(ty as usize, name as usize), false, callback, param, flags)
+}
+
+pub unsafe extern "win64" fn EnumResourceLanguagesW(
+    h: HMODULE, ty: LPCWSTR, name: LPCWSTR, callback: usize, param: isize,
+) -> BOOL {
+    EnumResourceLanguagesExW(h, ty, name, callback, param, 0, 0)
+}
+pub unsafe extern "win64" fn EnumResourceLanguagesExW(
+    h: HMODULE, ty: LPCWSTR, name: LPCWSTR, callback: usize, param: isize, flags: u32, _lang: u16,
+) -> BOOL {
+    resources::enumerate(h, resources::Level::Languages(ty as usize, name as usize), true, callback, param, flags)
+}
+
 pub unsafe extern "win64" fn FindResourceW(h: HMODULE, name: LPCWSTR, ty: LPCWSTR) -> *mut c_void {
     find_resource(h, res_id_w(ty), res_id_w(name), 0)
 }
@@ -816,7 +884,7 @@ pub unsafe extern "win64" fn SizeofResource(_h: HMODULE, res: *mut c_void) -> u3
     if res.is_null() {
         return 0;
     }
-    *((res as usize + 4) as *const u32)
+    res.cast::<u8>().add(4).cast::<u32>().read_unaligned()
 }
 
 // ---------------------------------------------------------------------------

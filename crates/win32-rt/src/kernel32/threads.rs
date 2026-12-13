@@ -1,4 +1,9 @@
 //! Thread, TLS/FLS, synchronization-object and wait APIs.
+//!
+//! Stack limits, stack guarantee and thread API behavior adapted from Wine
+//! 12.0-rc2, dlls/kernelbase/thread.c (Copyright 1996, 2002, 2019 Alexandre
+//! Julliard), dlls/kernel32/kernel32.spec and dlls/kernel32/tests/thread.c.
+//! Adapted portions are licensed under LGPL-2.1-or-later.
 
 use crate::handles::{self, Event, KObject, MutexObj, Semaphore, WaitResult};
 use crate::strings::*;
@@ -91,9 +96,11 @@ pub unsafe extern "win64" fn GetCurrentProcessorNumber() -> u32 {
 }
 
 pub unsafe extern "win64" fn GetCurrentProcessorNumberEx(out: *mut u8) {
-    *(out as *mut u16) = 0;
-    *out.add(2) = GetCurrentProcessorNumber() as u8;
-    *out.add(3) = 0;
+    if !out.is_null() {
+        out.cast::<u16>().write_unaligned(0);
+        *out.add(2) = GetCurrentProcessorNumber() as u8;
+        *out.add(3) = 0;
+    }
 }
 
 pub(crate) fn thread_obj(h: HANDLE) -> Option<Arc<ThreadObj>> {
@@ -115,6 +122,20 @@ pub unsafe extern "win64" fn GetThreadId(h: HANDLE) -> u32 {
     }
     set_err(err::ERROR_INVALID_HANDLE);
     0
+}
+
+pub unsafe extern "win64" fn GetProcessIdOfThread(h: HANDLE) -> u32 {
+    // THREAD_BASIC_INFORMATION.ClientId.UniqueProcess is at offset 16 on x64.
+    // NtQueryInformationThread also knows about ChildThreadObj handles.
+    let mut info = [0u8; 48];
+    let status = crate::ntdll::NtQueryInformationThread(
+        h, 0, info.as_mut_ptr(), info.len() as u32, std::ptr::null_mut(),
+    );
+    if status < 0 {
+        set_err(crate::ntdll::RtlNtStatusToDosError(status));
+        return 0;
+    }
+    info.as_ptr().add(16).cast::<usize>().read_unaligned() as u32
 }
 
 pub unsafe extern "win64" fn OpenThread(_access: u32, inherit: BOOL, tid: u32) -> HANDLE {
@@ -292,7 +313,45 @@ pub unsafe extern "win64" fn GetThreadPriority(h: HANDLE) -> i32 {
     }
 }
 
-pub unsafe extern "win64" fn SetThreadPriorityBoost(_h: HANDLE, _d: BOOL) -> BOOL {
+// A process-wide change supersedes existing thread overrides, including
+// overrides held by adopted threads outside the spawned-thread list. Bit 0 is
+// the guest's DisableBoost value and the remaining bits identify the policy
+// revision. This is Win32 scheduling policy, distinct from Darwin QoS.
+static PROCESS_BOOST_POLICY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
+
+pub(super) fn reset_thread_priority_boosts(disable: bool) {
+    let _ = PROCESS_BOOST_POLICY.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        Some((old & !1).wrapping_add(2) | u64::from(disable))
+    });
+}
+
+pub(super) fn process_priority_boost_disabled() -> bool {
+    PROCESS_BOOST_POLICY.load(Ordering::Acquire) & 1 != 0
+}
+
+pub unsafe extern "win64" fn SetThreadPriorityBoost(h: HANDLE, disable: BOOL) -> BOOL {
+    let Some(t) = thread_obj(h) else {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    let revision = PROCESS_BOOST_POLICY.load(Ordering::Acquire) & !1;
+    t.boost_policy.store(revision | u64::from(disable != 0), Ordering::Release);
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetThreadPriorityBoost(h: HANDLE, disabled: *mut BOOL) -> BOOL {
+    if disabled.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let Some(t) = thread_obj(h) else {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    let local = t.boost_policy.load(Ordering::Acquire);
+    let global = PROCESS_BOOST_POLICY.load(Ordering::Acquire);
+    let policy = if (local ^ global) & !1 == 0 { local } else { global };
+    disabled.write_unaligned((policy & 1) as BOOL);
     TRUE
 }
 
@@ -380,20 +439,100 @@ pub unsafe extern "win64" fn GetThreadGroupAffinity(h: HANDLE, out: *mut u8) -> 
     TRUE
 }
 
-pub unsafe extern "win64" fn SetThreadIdealProcessor(_h: HANDLE, _p: u32) -> u32 {
-    0
+// MAXIMUM_PROCESSORS clears the hint on Win64 (Wine 12.0-rc2
+// dlls/kernel32/tests/thread.c). A hint never changes the allowed CPU mask.
+const NO_IDEAL_PROCESSOR: u32 = 64;
+
+pub unsafe extern "win64" fn SetThreadIdealProcessor(h: HANDLE, processor: u32) -> u32 {
+    if processor != NO_IDEAL_PROCESSOR && processor >= crate::process::num_cpus().min(64) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return u32::MAX;
+    }
+    let Some(t) = thread_obj(h) else {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return u32::MAX;
+    };
+    super::process::with_affinity_lock(|| {
+        let old = t.ideal_processor.swap(processor as u8, Ordering::AcqRel);
+        let inherited = super::process::current_process_affinity_mask();
+        let mask = t.affinity_mask.load(Ordering::Acquire);
+        thread::sched::apply_affinity_mask(&t, mask, inherited);
+        u32::from(old)
+    })
 }
 
-pub unsafe extern "win64" fn SetThreadIdealProcessorEx(_h: HANDLE, _p: *const c_void, prev: *mut u8) -> BOOL {
+pub unsafe extern "win64" fn SetThreadIdealProcessorEx(h: HANDLE, p: *const c_void, prev: *mut u8) -> BOOL {
+    if p.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // PROCESSOR_NUMBER is { WORD Group, BYTE Number, BYTE Reserved }.
+    // Copy the entire input first in case the previous result aliases it.
+    let number = p.cast::<u32>().read_unaligned();
+    if number & !0x00ff_0000 != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let old = SetThreadIdealProcessor(h, number >> 16);
+    if old == u32::MAX {
+        return FALSE;
+    }
     if !prev.is_null() {
-        std::ptr::write_bytes(prev, 0, 4);
+        prev.cast::<u32>().write_unaligned(old << 16);
     }
     TRUE
 }
 
+pub unsafe extern "win64" fn GetThreadIdealProcessorEx(h: HANDLE, out: *mut u8) -> BOOL {
+    if out.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let Some(t) = thread_obj(h) else {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    out.cast::<u32>().write_unaligned(u32::from(t.ideal_processor.load(Ordering::Acquire)) << 16);
+    TRUE
+}
+
+// x64 TEB.GuaranteedStackBytes (Wine include/winternl.h). Guest stacks are
+// backed by a fixed mapping, so this tracks the Windows reservation within
+// that mapping. It does not move the host pthread guard page.
+const GUARANTEED_STACK_BYTES: usize = 0x1748;
+
+pub unsafe extern "win64" fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize) {
+    let t = teb::current();
+    let base = teb::field::<usize>(t, teb::off::STACK_BASE);
+    let allocation = teb::field::<usize>(t, teb::off::DEALLOCATION_STACK);
+    if !low.is_null() {
+        low.write_unaligned(allocation);
+    }
+    if !high.is_null() {
+        high.write_unaligned(base);
+    }
+}
+
 pub unsafe extern "win64" fn SetThreadStackGuarantee(size: *mut u32) -> BOOL {
-    if !size.is_null() {
-        *size = 0;
+    if size.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let t = teb::current();
+    let prev = teb::field::<u32>(t, GUARANTEED_STACK_BYTES);
+    let requested = size.read_unaligned() as usize;
+    size.write_unaligned(prev);
+    // Win64 rounds nonzero requests to 4 KiB guest pages, minimum two.
+    // Widen before rounding so a DWORD close to UINT_MAX cannot wrap to 0.
+    let rounded = if requested == 0 { 0 } else { ((requested + 4095) & !4095).max(8192) };
+    let base = teb::field::<usize>(t, teb::off::STACK_BASE);
+    let allocation = teb::field::<usize>(t, teb::off::DEALLOCATION_STACK);
+    if rounded >= base.saturating_sub(allocation) || rounded > u32::MAX as usize {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if rounded > prev as usize {
+        teb::set_field(t, GUARANTEED_STACK_BYTES, rounded as u32);
     }
     TRUE
 }
@@ -471,6 +610,16 @@ pub unsafe extern "win64" fn TlsAlloc() -> u32 {
     i
 }
 
+// Wine's kernel32.spec forwards both internal entry points to the public
+// TLS operations. They share a bitmap, slot storage and last-error contract.
+pub unsafe extern "win64" fn TlsAllocInternal() -> u32 {
+    TlsAlloc()
+}
+
+pub unsafe extern "win64" fn TlsFreeInternal(i: u32) -> BOOL {
+    TlsFree(i)
+}
+
 pub unsafe extern "win64" fn TlsFree(i: u32) -> BOOL {
     if thread::tls_free(i) {
         TRUE
@@ -485,7 +634,7 @@ pub unsafe extern "win64" fn TlsGetValue(i: u32) -> *mut c_void {
     match thread::tls_slot_ptr(teb::current(), i, false) {
         Some(p) => {
             set_err(0);
-            *p as *mut c_void
+            p.read_unaligned() as *mut c_void
         }
         None if (i as usize) < teb::TLS_MINIMUM_AVAILABLE + teb::TLS_EXPANSION_SLOTS => {
             set_err(0);
@@ -502,7 +651,7 @@ pub unsafe extern "win64" fn TlsGetValue(i: u32) -> *mut c_void {
 pub unsafe extern "win64" fn TlsSetValue(i: u32, v: *mut c_void) -> BOOL {
     match thread::tls_slot_ptr(teb::current(), i, true) {
         Some(p) => {
-            *p = v as usize;
+            p.write_unaligned(v as usize);
             TRUE
         }
         None => {
@@ -621,9 +770,29 @@ struct Fiber {
     pthread: Option<libc::pthread_t>,
     stack_base: usize,
     stack_limit: usize,
+    stack_allocation: usize,
+    stack_guarantee: u32,
     /// Most recent fiber that switched into this one, so returning from a fiber
     /// start routine cleanly resumes the caller instead of deadlocking.
     last_caller: Option<(Arc<FiberSync>, usize)>,
+}
+
+impl Fiber {
+    unsafe fn save_stack(&mut self, t: *mut u8) {
+        self.stack_base = teb::field(t, teb::off::STACK_BASE);
+        self.stack_limit = teb::field(t, teb::off::STACK_LIMIT);
+        self.stack_allocation = teb::field(t, teb::off::DEALLOCATION_STACK);
+        self.stack_guarantee = teb::field(t, GUARANTEED_STACK_BYTES);
+    }
+
+    unsafe fn restore_stack(&self, t: *mut u8) {
+        if self.stack_base != 0 {
+            teb::set_field(t, teb::off::STACK_BASE, self.stack_base);
+            teb::set_field(t, teb::off::STACK_LIMIT, self.stack_limit);
+            teb::set_field(t, teb::off::DEALLOCATION_STACK, self.stack_allocation);
+            teb::set_field(t, GUARANTEED_STACK_BYTES, self.stack_guarantee);
+        }
+    }
 }
 
 struct FiberStart {
@@ -643,10 +812,11 @@ extern "C" fn fiber_thread_main(arg: *mut c_void) -> *mut c_void {
             if !teb.is_null() {
                 teb::set_field(teb, teb::off::STACK_BASE, hi);
                 teb::set_field(teb, teb::off::STACK_LIMIT, lo);
+                teb::set_field(teb, teb::off::DEALLOCATION_STACK, lo);
+                teb::set_field(teb, GUARANTEED_STACK_BYTES, 0u32);
                 let my_fiber = teb::field::<usize>(teb, teb::off::FIBER_DATA) as *mut Fiber;
                 if !my_fiber.is_null() {
-                    (*my_fiber).stack_base = hi;
-                    (*my_fiber).stack_limit = lo;
+                    (*my_fiber).save_stack(teb);
                     (*my_fiber).last_caller = caller;
                 }
                 teb::install(teb);
@@ -672,10 +842,7 @@ extern "C" fn fiber_thread_main(arg: *mut c_void) -> *mut c_void {
             if let Some((caller_sync, caller_ptr)) = resume_caller {
                 if !cur_teb.is_null() {
                     let cp = caller_ptr as *mut Fiber;
-                    if (*cp).stack_base != 0 {
-                        teb::set_field(cur_teb, teb::off::STACK_BASE, (*cp).stack_base);
-                        teb::set_field(cur_teb, teb::off::STACK_LIMIT, (*cp).stack_limit);
-                    }
+                    (*cp).restore_stack(cur_teb);
                     teb::set_fiber_data(cur_teb, caller_ptr);
                 }
                 teb::uninstall();
@@ -711,20 +878,20 @@ pub unsafe extern "win64" fn ConvertThreadToFiberEx(param: *mut c_void, _flags: 
         set_err(err::ERROR_ALREADY_EXISTS);
         return std::ptr::null_mut();
     }
-    let stack_base = if !t.is_null() { teb::field::<usize>(t, teb::off::STACK_BASE) } else { 0 };
-    let stack_limit = if !t.is_null() { teb::field::<usize>(t, teb::off::STACK_LIMIT) } else { 0 };
-    let fiber = Box::into_raw(Box::new(Fiber {
+    let mut fiber = Box::new(Fiber {
         data: param as usize,
         sync: Arc::new(FiberSync::new()),
         pthread: None,
-        stack_base,
-        stack_limit,
+        stack_base: 0,
+        stack_limit: 0,
+        stack_allocation: 0,
+        stack_guarantee: 0,
         last_caller: None,
-    })) as usize;
-    if !t.is_null() {
-        teb::set_fiber_data(t, fiber);
-    }
-    fiber as *mut c_void
+    });
+    fiber.save_stack(t);
+    let fiber = Box::into_raw(fiber);
+    teb::set_fiber_data(t, fiber as usize);
+    fiber.cast()
 }
 
 pub unsafe extern "win64" fn ConvertThreadToFiber(param: *mut c_void) -> *mut c_void {
@@ -783,6 +950,8 @@ pub unsafe extern "win64" fn CreateFiberEx(
         pthread: Some(tid),
         stack_base: 0,
         stack_limit: 0,
+        stack_allocation: 0,
+        stack_guarantee: 0,
         last_caller: None,
     })) as *mut c_void
 }
@@ -805,14 +974,16 @@ pub unsafe extern "win64" fn DeleteFiber(fiber: *mut c_void) {
             let boxed = Box::from_raw(fiber as *mut Fiber);
             if let Some(tid) = boxed.pthread {
                 let caller_teb = teb::current_raw();
-                let (saved_base, saved_limit, saved_fiber) = if !caller_teb.is_null() {
+                let (saved_base, saved_limit, saved_allocation, saved_guarantee, saved_fiber) = if !caller_teb.is_null() {
                     (
                         teb::field::<usize>(caller_teb, teb::off::STACK_BASE),
                         teb::field::<usize>(caller_teb, teb::off::STACK_LIMIT),
+                        teb::field::<usize>(caller_teb, teb::off::DEALLOCATION_STACK),
+                        teb::field::<u32>(caller_teb, GUARANTEED_STACK_BYTES),
                         teb::field::<usize>(caller_teb, teb::off::FIBER_DATA),
                     )
                 } else {
-                    (0, 0, 0)
+                    (0, 0, 0, 0, 0)
                 };
                 let caller_obj = thread::take_current_thread_context();
                 if !caller_teb.is_null() {
@@ -826,6 +997,8 @@ pub unsafe extern "win64" fn DeleteFiber(fiber: *mut c_void) {
                 if !caller_teb.is_null() {
                     teb::set_field(caller_teb, teb::off::STACK_BASE, saved_base);
                     teb::set_field(caller_teb, teb::off::STACK_LIMIT, saved_limit);
+                    teb::set_field(caller_teb, teb::off::DEALLOCATION_STACK, saved_allocation);
+                    teb::set_field(caller_teb, GUARANTEED_STACK_BYTES, saved_guarantee);
                     teb::set_fiber_data(caller_teb, saved_fiber);
                     teb::install(caller_teb);
                 }
@@ -856,12 +1029,8 @@ pub unsafe extern "win64" fn SwitchToFiber(fiber: *mut c_void) {
     };
     let new_ptr = fiber as *mut Fiber;
     if !t.is_null() {
-        (*old_ptr).stack_base = teb::field::<usize>(t, teb::off::STACK_BASE);
-        (*old_ptr).stack_limit = teb::field::<usize>(t, teb::off::STACK_LIMIT);
-        if (*new_ptr).stack_base != 0 {
-            teb::set_field(t, teb::off::STACK_BASE, (*new_ptr).stack_base);
-            teb::set_field(t, teb::off::STACK_LIMIT, (*new_ptr).stack_limit);
-        }
+        (*old_ptr).save_stack(t);
+        (*new_ptr).restore_stack(t);
         teb::set_fiber_data(t, fiber as usize);
     }
     let old_sync = Arc::clone(&(*old_ptr).sync);
@@ -886,10 +1055,7 @@ pub unsafe extern "win64" fn SwitchToFiber(fiber: *mut c_void) {
         }
         FiberCmd::Exit { teb: exit_teb, thread_obj: exit_obj } => {
             if !exit_teb.is_null() {
-                if (*old_ptr).stack_base != 0 {
-                    teb::set_field(exit_teb, teb::off::STACK_BASE, (*old_ptr).stack_base);
-                    teb::set_field(exit_teb, teb::off::STACK_LIMIT, (*old_ptr).stack_limit);
-                }
+                (*old_ptr).restore_stack(exit_teb);
                 teb::set_fiber_data(exit_teb, old_ptr as usize);
                 teb::install(exit_teb);
             }
@@ -1060,8 +1226,17 @@ pub unsafe extern "win64" fn CreateMutexExW(sec: *mut c_void, name: LPCWSTR, fla
         new_mutex(flags & CREATE_MUTEX_INITIAL_OWNER != 0, n)
     })
 }
+// Wine 12.0-rc2 dlls/kernelbase/sync.c and dlls/kernel32/sync.c.
+// ANSI variants share the same named object registry and flag validation.
+pub unsafe extern "win64" fn CreateMutexExA(sec: LPVOID, name: LPCSTR, flags: u32, access: u32) -> HANDLE {
+    let w = from_ansi_opt(name).map(|n| to_wide_z(&n));
+    CreateMutexExW(sec, w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()), flags, access)
+}
 pub unsafe extern "win64" fn OpenMutexW(_a: u32, inherit: BOOL, name: LPCWSTR) -> HANDLE {
     named_open_with_flags::<MutexObj>(from_wide_opt(name), inherit)
+}
+pub unsafe extern "win64" fn OpenMutexA(_a: u32, inherit: BOOL, name: LPCSTR) -> HANDLE {
+    named_open_with_flags::<MutexObj>(from_ansi_opt(name), inherit)
 }
 pub unsafe extern "win64" fn ReleaseMutex(h: HANDLE) -> BOOL {
     match handles::get_as::<MutexObj>(h) {
@@ -1099,8 +1274,17 @@ pub unsafe extern "win64" fn CreateSemaphoreExW(s: *mut c_void, initial: i32, ma
     }
     CreateSemaphoreW(s, initial, max, name)
 }
+pub unsafe extern "win64" fn CreateSemaphoreExA(
+    sec: LPVOID, initial: i32, max: i32, name: LPCSTR, flags: u32, access: u32,
+) -> HANDLE {
+    let w = from_ansi_opt(name).map(|n| to_wide_z(&n));
+    CreateSemaphoreExW(sec, initial, max, w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()), flags, access)
+}
 pub unsafe extern "win64" fn OpenSemaphoreW(_a: u32, inherit: BOOL, name: LPCWSTR) -> HANDLE {
     named_open_with_flags::<Semaphore>(from_wide_opt(name), inherit)
+}
+pub unsafe extern "win64" fn OpenSemaphoreA(_a: u32, inherit: BOOL, name: LPCSTR) -> HANDLE {
+    named_open_with_flags::<Semaphore>(from_ansi_opt(name), inherit)
 }
 pub unsafe extern "win64" fn ReleaseSemaphore(h: HANDLE, n: i32, prev: *mut i32) -> BOOL {
     match handles::with_semaphore(h, |s| {
@@ -1160,6 +1344,9 @@ pub unsafe extern "win64" fn CreateWaitableTimerA(s: *mut c_void, manual: BOOL, 
 
 pub unsafe extern "win64" fn OpenWaitableTimerW(_access: u32, inherit: BOOL, name: LPCWSTR) -> HANDLE {
     named_open_with_flags::<handles::WaitableTimer>(from_wide_opt(name), inherit)
+}
+pub unsafe extern "win64" fn OpenWaitableTimerA(_access: u32, inherit: BOOL, name: LPCSTR) -> HANDLE {
+    named_open_with_flags::<handles::WaitableTimer>(from_ansi_opt(name), inherit)
 }
 
 struct TimerApcData {
@@ -1393,6 +1580,18 @@ pub(crate) unsafe fn duplicate_object_inner(
     handle_flags: u32,
     options: u32,
 ) -> Result<(), DuplicateError> {
+    duplicate_with_access(sp, src, tp, out, handle_flags, options, None)
+}
+
+unsafe fn duplicate_with_access(
+    sp: HANDLE,
+    src: HANDLE,
+    tp: HANDLE,
+    out: *mut HANDLE,
+    handle_flags: u32,
+    options: u32,
+    access: Option<u32>,
+) -> Result<(), DuplicateError> {
     const DUPLICATE_CLOSE_SOURCE: u32 = 1;
     const DUPLICATE_SAME_ACCESS: u32 = 2;
     const DUPLICATE_SAME_ATTRIBUTES: u32 = 4;
@@ -1424,6 +1623,10 @@ pub(crate) unsafe fn duplicate_object_inner(
         return Err(DuplicateError::InvalidHandle);
     };
     if !close_only && !out.is_null() {
+        let obj = match access {
+            Some(mask) if options & DUPLICATE_SAME_ACCESS == 0 => super::file::duplicate_mapping_grant(obj, mask)?,
+            _ => obj,
+        };
         let flags = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
             handles::get_flags(src).unwrap_or(0)
         } else {
@@ -1442,12 +1645,12 @@ pub unsafe extern "win64" fn DuplicateHandle(
     src: HANDLE,
     tp: HANDLE,
     out: *mut HANDLE,
-    _access: u32,
+    access: u32,
     inherit: BOOL,
     options: u32,
 ) -> BOOL {
     let flags = if inherit != 0 { handles::HANDLE_FLAG_INHERIT } else { 0 };
-    match duplicate_object_inner(sp, src, tp, out, flags, options) {
+    match duplicate_with_access(sp, src, tp, out, flags, options, Some(access)) {
         Ok(()) => TRUE,
         Err(e) => {
             set_err(match e {
@@ -1631,6 +1834,85 @@ pub unsafe extern "win64" fn SignalObjectAndWait(sig: HANDLE, wait: HANDLE, ms: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ideal_processor_is_a_hint_and_accepts_unaligned_aliases() {
+        unsafe {
+            let h = GetCurrentThread();
+            let mut storage = [0x5au8; 6];
+            let p = storage.as_mut_ptr().add(1);
+            let old = SetThreadIdealProcessor(h, NO_IDEAL_PROCESSOR);
+            assert_ne!(old, u32::MAX);
+            p.cast::<u32>().write_unaligned(0);
+            assert_eq!(SetThreadIdealProcessorEx(h, p.cast(), p), TRUE);
+            assert_eq!(p.cast::<u32>().read_unaligned(), NO_IDEAL_PROCESSOR << 16);
+            assert_eq!(SetThreadIdealProcessor(h, 65), u32::MAX);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            p.cast::<u32>().write_unaligned(1);
+            assert_eq!(SetThreadIdealProcessorEx(h, p.cast(), p), FALSE);
+            assert_eq!(p.cast::<u32>().read_unaligned(), 1);
+            assert_eq!(GetThreadIdealProcessorEx(h, p), TRUE);
+            assert_eq!(p.cast::<u32>().read_unaligned(), 0);
+            assert_eq!(SetThreadIdealProcessor(h, old), 0);
+            assert_eq!(GetThreadIdealProcessorEx(std::ptr::null_mut(), p), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!((storage[0], storage[5]), (0x5a, 0x5a));
+        }
+    }
+
+    #[test]
+    fn process_boost_policy_supersedes_thread_override() {
+        use crate::kernel32::process::{GetCurrentProcess, GetProcessPriorityBoost, SetProcessPriorityBoost};
+        unsafe {
+            let h = GetCurrentThread();
+            let process = GetCurrentProcess();
+            let mut old = 0;
+            let mut local = 0;
+            assert_eq!(GetProcessPriorityBoost(process, &mut old), TRUE);
+            assert_eq!(GetThreadPriorityBoost(h, &mut local), TRUE);
+            let mut buf = [0x55u8; 6];
+            let value = buf.as_mut_ptr().add(1).cast::<BOOL>();
+            assert_eq!(SetThreadPriorityBoost(h, 1 - old), TRUE);
+            assert_eq!(GetThreadPriorityBoost(h, value), TRUE);
+            assert_eq!(value.read_unaligned(), 1 - old);
+            assert_eq!(SetProcessPriorityBoost(process, old), TRUE);
+            assert_eq!(GetThreadPriorityBoost(h, value), TRUE);
+            assert_eq!(value.read_unaligned(), old);
+            assert_eq!(SetThreadPriorityBoost(h, local), TRUE);
+            assert_eq!((buf[0], buf[5]), (0x55, 0x55));
+        }
+    }
+
+    #[test]
+    fn stack_guarantee_tls_and_thread_owner() {
+        unsafe {
+            let mut bytes = [0u8; 18];
+            let low = bytes.as_mut_ptr().add(1).cast::<usize>();
+            let high = low.add(1);
+            GetCurrentThreadStackLimits(low, high);
+            assert!(high.read_unaligned() > low.read_unaligned() + 8192);
+            let size = low.cast::<u32>();
+            size.write_unaligned(1);
+            assert_eq!(SetThreadStackGuarantee(size), TRUE);
+            let previous = size.read_unaligned();
+            size.write_unaligned(0);
+            assert_eq!(SetThreadStackGuarantee(size), TRUE);
+            assert_eq!(size.read_unaligned(), previous.max(8192));
+            size.write_unaligned(u32::MAX);
+            assert_eq!(SetThreadStackGuarantee(size), FALSE);
+            assert_eq!(size.read_unaligned(), previous.max(8192));
+            teb::set_field(teb::current(), GUARANTEED_STACK_BYTES, previous);
+
+            let i = TlsAllocInternal();
+            assert_ne!(i, u32::MAX);
+            assert_eq!(TlsSetValue(i, size.cast()), TRUE);
+            assert_eq!(TlsGetValue(i), size.cast());
+            assert_eq!(TlsFreeInternal(i), TRUE);
+            assert_eq!(GetProcessIdOfThread(GetCurrentThread()), crate::kernel32::process::GetCurrentProcessId());
+            assert_eq!(GetProcessIdOfThread(std::ptr::null_mut()), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+        }
+    }
 
     struct PingPong {
         main_fiber: *mut c_void,
@@ -1969,6 +2251,9 @@ mod tests {
             let called = AtomicUsize::new(0);
             let idx = FlsAlloc(Some(fls_dtor));
             assert_ne!(idx, thread::FLS_OUT_OF_INDEXES);
+            assert_ne!(idx, 0);
+            assert_eq!(FlsSetValue(0, std::ptr::null_mut()), FALSE);
+            assert_eq!(FlsFree(0), FALSE);
             assert_eq!(FlsSetValue(idx, &called as *const AtomicUsize as *mut c_void), TRUE);
             assert_eq!(FlsGetValue(idx), &called as *const AtomicUsize as *mut c_void);
             assert_eq!(FlsFree(idx), TRUE);
@@ -2581,6 +2866,44 @@ mod tests {
             unsafe {
                 assert_eq!(CloseHandle(ev_u as HANDLE), TRUE);
             }
+        }
+    }
+
+    #[test]
+    fn ansi_named_sync_opens_share_wide_objects_and_honor_inheritance() {
+        let a = b"Local\\PortAnsiNamedSync\0".as_ptr();
+        let w = to_wide_z(r"Local\PortAnsiNamedSync");
+        let null = std::ptr::null_mut();
+        unsafe {
+            assert!(CreateMutexExA(null, a, 2, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            let mutex = CreateMutexExA(null, a, CREATE_MUTEX_INITIAL_OWNER, 0);
+            let wide = OpenMutexW(0, FALSE, w.as_ptr());
+            let other = OpenMutexA(0, TRUE, a);
+            assert!(!mutex.is_null() && !wide.is_null() && !other.is_null());
+            assert_eq!(handles::get_flags(other), Some(handles::HANDLE_FLAG_INHERIT));
+            assert_eq!(ReleaseMutex(wide), TRUE);
+            assert!(OpenSemaphoreA(0, FALSE, a).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+            for h in [mutex, wide, other] { assert_eq!(CloseHandle(h), TRUE); }
+
+            assert!(CreateSemaphoreExA(null, 1, 2, a, 1, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            let sem = CreateSemaphoreExA(null, 0, 2, a, 0, 0);
+            let opened = OpenSemaphoreA(0, FALSE, a);
+            assert_eq!(ReleaseSemaphore(sem, 1, std::ptr::null_mut()), TRUE);
+            assert_eq!(WaitForSingleObject(opened, 0), 0);
+            assert_eq!(WaitForSingleObject(sem, 0), 258);
+            for h in [sem, opened] { assert_eq!(CloseHandle(h), TRUE); }
+
+            let timer = CreateWaitableTimerW(null, FALSE, w.as_ptr());
+            let reopened = OpenWaitableTimerA(0, TRUE, a);
+            assert!(!timer.is_null() && !reopened.is_null());
+            assert!(Arc::ptr_eq(&handles::get(timer).unwrap(), &handles::get(reopened).unwrap()));
+            assert_eq!(handles::get_flags(reopened), Some(handles::HANDLE_FLAG_INHERIT));
+            for h in [timer, reopened] { assert_eq!(CloseHandle(h), TRUE); }
+            assert!(OpenWaitableTimerA(0, FALSE, a).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_FILE_NOT_FOUND);
         }
     }
 

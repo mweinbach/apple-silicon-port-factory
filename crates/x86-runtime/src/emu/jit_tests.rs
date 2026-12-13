@@ -1825,15 +1825,19 @@ fn promoted_plain_leaf_exports_and_heap_inline_variants() {
     let init = vec![0u8; DATA];
     unsafe {
         core::ptr::copy_nonoverlapping(code.as_ptr(), c, code.len());
-        let prev_handler = win32_rt::ucrt::runtime::_set_invalid_parameter_handler(
-            test_inv_param as *const () as usize,
-        );
+        // The CRT dispatches the invalid-parameter callback through call_guest8.
+        // When the guest dispatcher is installed, this native test callback must
+        // resolve as host code just like the other registered targets above.
+        let handler = test_inv_param as *const () as usize;
+        crate::exe::register_native_address(handler as u64, handler);
+        let prev_handler = win32_rt::ucrt::runtime::_set_invalid_parameter_handler(handler);
         INV_PARAM_HITS.store(0, std::sync::atomic::Ordering::SeqCst);
         let interp = run_mode(c, d, &init, 2);
         let jit1 = run_mode(c, d, &init, 1);
         let jit2 = run_mode(c, d, &init, 1);
         let hits = INV_PARAM_HITS.load(std::sync::atomic::Ordering::SeqCst);
         let _ = win32_rt::ucrt::runtime::_set_invalid_parameter_handler(prev_handler);
+        crate::exe::register_native_address(handler as u64, 0);
         for va in registered {
             crate::exe::unregister_native_va(va);
         }
@@ -9455,12 +9459,20 @@ fn xfer_plain_widened_abi_shapes_int_xmm_stack_and_bail() {
         assert_eq!(fl & (DF_PLAIN | DF_PLAIN_XMM), DF_PLAIN | DF_PLAIN_XMM, "sinf must have DF_PLAIN | DF_PLAIN_XMM");
         crate::exe::unregister_native_va(va_sf);
     }
-    if let Some(mb) = win32_rt::lookup("ucrtbase.dll", "mbstowcs_s") {
+    // The checked conversion can run a guest invalid-parameter handler.
+    // Only the unchecked conversion is a pure integer leaf.
+    for (name, expected) in [("mbstowcs", DF_PLAIN), ("mbstowcs_s", 0)] {
+        let mb = win32_rt::lookup("ucrtbase.dll", name).unwrap_or_else(|| panic!("missing {name}"));
         let va_mb = arena_alloc(32, 16) as u64;
         crate::exe::register_native_va(va_mb, mb as usize);
-        let (_, fl) = resolve_dispatch(va_mb);
-        assert_eq!(fl & (DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK), DF_PLAIN, "mbstowcs_s must have DF_PLAIN");
+        let (host, flags) = resolve_dispatch(va_mb);
         crate::exe::unregister_native_va(va_mb);
+        assert_eq!(host, mb as usize, "{name} host target");
+        assert_eq!(
+            flags & (DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK),
+            expected,
+            "{name} callback eligibility",
+        );
     }
     if let Some(rk) = win32_rt::lookup("advapi32.dll", "RegCreateKeyExW") {
         let va_rk = arena_alloc(32, 16) as u64;

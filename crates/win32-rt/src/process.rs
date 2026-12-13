@@ -456,8 +456,8 @@ pub fn runner_exe() -> Option<std::path::PathBuf> {
 /// Replace the entire Windows environment block (used when booting a child process
 /// launched via `CreateProcessW` with a custom or inherited Windows environment).
 pub fn replace_env(mut vars: Vec<(String, String)>) {
-    vars.sort_by_key(|(k, _)| k.to_ascii_uppercase());
-    vars.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    vars.sort_by_cached_key(|(k, _)| env_name_key(k));
+    vars.dedup_by(|a, b| env_name_eq(&a.0, &b.0));
     *INITIAL_ENV.lock().unwrap() = vars.clone();
     *ENV.lock().unwrap() = vars;
     ENV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -863,25 +863,51 @@ pub fn init_env(extra: &[(String, String)]) {
     ];
     vars.extend(trusted.port_env_overrides.iter().cloned());
     vars.extend(extra.iter().cloned());
-    vars.sort_by_key(|(k, _)| k.to_ascii_uppercase());
-    vars.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    vars.sort_by_cached_key(|(k, _)| env_name_key(k));
+    vars.dedup_by(|a, b| env_name_eq(&a.0, &b.0));
     *INITIAL_ENV.lock().unwrap() = vars.clone();
     *ENV.lock().unwrap() = vars;
     ENV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     ENV_INIT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+// Keep environment name comparisons in sync with ntdll's counted
+// WCHAR lookups. Full Unicode expansion would turn a single unit into two.
+fn env_name_key(name: &str) -> Vec<u16> {
+    name.encode_utf16().map(crate::ntdll::upcase_unit).collect()
+}
+
+fn env_name_eq(left: &str, right: &str) -> bool {
+    if left.is_ascii() && right.is_ascii() {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left.encode_utf16().map(crate::ntdll::upcase_unit)
+            .eq(right.encode_utf16().map(crate::ntdll::upcase_unit))
+    }
+}
+
 pub fn get_env(name: &str) -> Option<String> {
-    ENV.lock().unwrap().iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+    ENV.lock().unwrap().iter().find(|(k, _)| env_name_eq(k, name)).map(|(_, v)| v.clone())
 }
 
 pub fn set_env(name: &str, value: Option<&str>) {
     let mut e = ENV.lock().unwrap();
-    e.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+    e.retain(|(k, _)| !env_name_eq(k, name));
     if let Some(v) = value {
         e.push((name.to_string(), v.to_string()));
-        e.sort_by_key(|(k, _)| k.to_ascii_uppercase());
+        e.sort_by_cached_key(|(k, _)| env_name_key(k));
     }
+    ENV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Atomically replace the current guest block without changing the startup
+/// environment captured by the CRT. The last value of a repeated name wins.
+pub(crate) fn set_current_env(mut vars: Vec<(String, String)>) {
+    vars.reverse();
+    vars.sort_by_cached_key(|(name, _)| env_name_key(name));
+    vars.dedup_by(|a, b| env_name_eq(&a.0, &b.0));
+    let mut current = ENV.lock().unwrap();
+    *current = vars;
     ENV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
@@ -902,8 +928,7 @@ pub fn env_init_gen() -> u32 {
     ENV_INIT_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Build a fresh double-NUL-terminated UTF-16 environment block (caller frees with libc::free).
-pub fn env_block_w() -> *mut u16 {
+pub(crate) fn environment_units() -> Vec<u16> {
     let mut v: Vec<u16> = Vec::new();
     for (k, val) in env_vars() {
         v.extend(format!("{k}={val}").encode_utf16());
@@ -913,14 +938,22 @@ pub fn env_block_w() -> *mut u16 {
     if v.len() == 1 {
         v.push(0);
     }
+    v
+}
+
+/// Build a fresh double-NUL-terminated UTF-16 environment block (caller frees with libc::free).
+pub fn env_block_w() -> *mut u16 {
+    let v = environment_units();
     unsafe {
         let p = libc::malloc(v.len() * 2) as *mut u16;
-        std::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len());
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len());
+        }
         p
     }
 }
 
-pub fn env_block_a() -> *mut u8 {
+pub(crate) fn environment_bytes() -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
     for (k, val) in env_vars() {
         v.extend(format!("{k}={val}").bytes());
@@ -930,9 +963,17 @@ pub fn env_block_a() -> *mut u8 {
     if v.len() == 1 {
         v.push(0);
     }
+    v
+}
+
+/// Build an independent UTF-8 environment block (caller frees with libc::free).
+pub fn env_block_a() -> *mut u8 {
+    let v = environment_bytes();
     unsafe {
         let p = libc::malloc(v.len()) as *mut u8;
-        std::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len());
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len());
+        }
         p
     }
 }

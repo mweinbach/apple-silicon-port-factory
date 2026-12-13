@@ -470,9 +470,270 @@ pub unsafe extern "win64" fn VerQueryValueA(block: *const u8, sub: LPCSTR, out: 
     TRUE
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/locale.c, VerLanguageNameA/W.
+// Copyright 1995 Martin von Loewis, 1998 David Lee Lambert, 2000 Julio César
+// Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov, 2002, 2019 Alexandre
+// Julliard. LGPL-2.1-or-later.
+const LOCALE_SENGLANGUAGE: u32 = 0x1001;
+
+pub unsafe extern "win64" fn VerLanguageNameA(lang: u32, dst: LPSTR, cap: u32) -> u32 {
+    crate::kernel32::string::GetLocaleInfoA(lang & 0xffff, LOCALE_SENGLANGUAGE, dst, cap as i32)
+        as u32
+}
+
+pub unsafe extern "win64" fn VerLanguageNameW(lang: u32, dst: LPWSTR, cap: u32) -> u32 {
+    use crate::kernel32::string::GetLocaleInfoW;
+    let lcid = lang & 0xffff;
+    if dst.is_null() || cap == 0 || cap > i32::MAX as u32 {
+        return GetLocaleInfoW(lcid, LOCALE_SENGLANGUAGE, dst, cap as i32) as u32;
+    }
+    // Stage the locale query in aligned storage when the guest output is
+    // packed. The caller's stated capacity need not fit in host memory.
+    let needed = GetLocaleInfoW(lcid, LOCALE_SENGLANGUAGE, std::ptr::null_mut(), 0);
+    if needed <= 0 {
+        return 0;
+    }
+    let capacity = needed.min(cap as i32);
+    let mut tmp = vec![0u16; capacity as usize];
+    let written = GetLocaleInfoW(lcid, LOCALE_SENGLANGUAGE, tmp.as_mut_ptr(), capacity);
+    if written > 0 {
+        std::ptr::copy_nonoverlapping(tmp.as_ptr().cast::<u8>(), dst.cast(), written as usize * 2);
+    }
+    written as u32
+}
+
+// VerFindFile adapted from Wine 12.0-rc2 dlls/kernelbase/version.c.
+// Copyright 1996,1997 Marcus Meissner, 1997 David Cuthbert,
+// 1999 Ulrich Weigand, 2005 Paul Vriens. LGPL-2.1-or-later.
+const VFFF_ISSHAREDFILE: u32 = 1;
+const VFF_CURNEDEST: u32 = 1;
+const VFF_FILEINUSE: u32 = 2;
+const VFF_BUFFTOOSMALL: u32 = 4;
+
+unsafe fn version_file_exists(directory: Option<&str>, filename: &str, exclusive: bool) -> bool {
+    use crate::kernel32::file::{CreateFileW, SearchPathW};
+    use crate::strings::to_wide_z;
+    use std::ptr::{null, null_mut};
+
+    let path = if let Some(dir) = directory {
+        let separator = if dir.is_empty() || dir.ends_with('\\') {
+            ""
+        } else {
+            "\\"
+        };
+        to_wide_z(&format!("{dir}{separator}{filename}"))
+    } else {
+        let name = to_wide_z(filename);
+        let mut buf = vec![0u16; 260];
+        let n = SearchPathW(
+            null(),
+            name.as_ptr(),
+            null(),
+            260,
+            buf.as_mut_ptr(),
+            null_mut(),
+        );
+        if n == 0 || n >= 260 {
+            return false;
+        }
+        buf
+    };
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    let share = if exclusive { 0 } else { 3 }; // FILE_SHARE_READ | FILE_SHARE_WRITE
+    let file = CreateFileW(
+        path.as_ptr(),
+        0,
+        share,
+        null_mut(),
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        null_mut(),
+    );
+    if file == INVALID_HANDLE_VALUE || file.is_null() {
+        return false;
+    }
+    crate::kernel32::threads::CloseHandle(file);
+    true
+}
+
+unsafe fn version_directories(
+    flags: u32,
+    file: Option<&str>,
+    app_dir: Option<&str>,
+    ansi: bool,
+) -> (String, String, u32) {
+    use crate::kernel32::sysinfo::{GetSystemDirectoryW, GetWindowsDirectoryW};
+    let mut sys = [0u16; 260];
+    let mut win = [0u16; 260];
+    GetSystemDirectoryW(sys.as_mut_ptr(), 260);
+    GetWindowsDirectoryW(win.as_mut_ptr(), 260);
+    let system = crate::strings::from_wide(sys.as_ptr());
+    let windows = crate::strings::from_wide(win.as_ptr());
+    let shared = flags & VFFF_ISSHAREDFILE != 0;
+    let dest = if shared {
+        system.as_str()
+    } else {
+        app_dir.unwrap_or_default()
+    };
+    let mut current = "";
+    let mut status = 0;
+    if let Some(file) = file {
+        let exists = |dir: &str| version_file_exists(Some(dir), file, false);
+        let in_dest = exists(dest);
+        if in_dest {
+            current = dest;
+        } else if shared {
+            if let Some(dir) = app_dir.filter(|dir| exists(dir)) {
+                current = dir;
+                status |= VFF_CURNEDEST;
+            }
+        } else if let Some(dir) = [windows.as_str(), system.as_str()]
+            .into_iter()
+            .find(|dir| exists(dir))
+        {
+            current = dir;
+            status |= VFF_CURNEDEST;
+        }
+        // Wine's ANSI entry point tests an absent destination even if no
+        // other copy exists. Its Unicode entry point always tries exclusivity.
+        if ansi {
+            let different = if shared || !dest.is_empty() {
+                !in_dest
+            } else {
+                version_file_exists(None, file, false)
+            };
+            status = if different { VFF_CURNEDEST } else { 0 };
+        }
+        if (!ansi || exists(current)) && !version_file_exists(Some(current), file, true) {
+            status |= VFF_FILEINUSE;
+        }
+    }
+    (current.to_owned(), dest.to_owned(), status)
+}
+
+unsafe fn write_version_dir<T: Copy + Default>(dst: *mut T, size: *mut u32, text: &[T]) -> u32 {
+    if dst.is_null() || size.is_null() {
+        return 0;
+    }
+    let cap = size.read_unaligned() as usize;
+    if cap != 0 {
+        let n = (cap - 1).min(text.len());
+        std::ptr::copy_nonoverlapping(
+            text.as_ptr().cast::<u8>(),
+            dst.cast(),
+            n * std::mem::size_of::<T>(),
+        );
+        dst.add(n).write_unaligned(T::default());
+    }
+    size.write_unaligned((text.len() + 1) as u32);
+    if cap <= text.len() {
+        VFF_BUFFTOOSMALL
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn VerFindFileA(
+    flags: u32,
+    filename: LPCSTR,
+    _win_dir: LPCSTR,
+    app_dir: LPCSTR,
+    current: LPSTR,
+    current_len: *mut u32,
+    dest: LPSTR,
+    dest_len: *mut u32,
+) -> u32 {
+    let filename = crate::strings::from_ansi_opt(filename);
+    let app = crate::strings::from_ansi_opt(app_dir);
+    let (cur, dir, status) = version_directories(flags, filename.as_deref(), app.as_deref(), true);
+    status
+        | write_version_dir(dest, dest_len, dir.as_bytes())
+        | write_version_dir(current, current_len, cur.as_bytes())
+}
+
+pub unsafe extern "win64" fn VerFindFileW(
+    flags: u32,
+    filename: LPCWSTR,
+    _win_dir: LPCWSTR,
+    app_dir: LPCWSTR,
+    current: LPWSTR,
+    current_len: *mut u32,
+    dest: LPWSTR,
+    dest_len: *mut u32,
+) -> u32 {
+    let filename = crate::strings::from_wide_opt(filename);
+    let app = crate::strings::from_wide_opt(app_dir);
+    let (cur, dir, status) = version_directories(flags, filename.as_deref(), app.as_deref(), false);
+    status
+        | write_version_dir(dest, dest_len, &crate::strings::to_wide(&dir))
+        | write_version_dir(current, current_len, &crate::strings::to_wide(&cur))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_names_use_locale_info_and_accept_packed_buffers() {
+        unsafe {
+            let n = VerLanguageNameW(0x0409, std::ptr::null_mut(), 0);
+            assert_eq!(n, 8);
+            let mut packed = [0xcc_u8; 18];
+            let dst = packed.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(VerLanguageNameW(0x0409, dst, n - 1), 0);
+            assert_eq!(VerLanguageNameW(0x1000409, dst, n), n);
+            assert_eq!(crate::strings::from_wide(dst), "English");
+            assert_eq!((packed[0], packed[17]), (0xcc, 0xcc));
+            let mut buf = [0xccu8; 9];
+            assert_eq!(VerLanguageNameA(0x0409, buf.as_mut_ptr(), n), n);
+            assert_eq!(&buf[..8], b"English\0");
+            assert_eq!(buf[8], 0xcc);
+        }
+    }
+
+    #[test]
+    fn find_file_sizes_count_nul_and_truncate_without_overwriting_guards() {
+        use std::ptr::{null, null_mut};
+        unsafe {
+            let app = crate::strings::to_wide_z(r"C:\files");
+            let mut cur_len = 1;
+            let mut cur = [0xccu16; 2];
+            let mut data = [0xccu8; 16];
+            let out = data.as_mut_ptr().add(1).cast::<u16>();
+            let size = data.as_mut_ptr().add(11).cast::<u32>();
+            size.write_unaligned(4);
+            assert_eq!(VerFindFileW(0, null(), null(), app.as_ptr(), cur.as_mut_ptr(), &mut cur_len, out, size), VFF_BUFFTOOSMALL);
+            assert_eq!(size.read_unaligned() as usize, app.len());
+            assert_eq!(cur_len, 1);
+            assert_eq!(cur, [0, 0xcc]);
+            assert_eq!(crate::strings::from_wide(out), "C:\\");
+            assert_eq!((data[0], data[9], data[15]), (0xcc, 0xcc, 0xcc));
+
+            let mut len = 64;
+            let mut buf = [0xccu8; 64];
+            assert_eq!(VerFindFileA(VFFF_ISSHAREDFILE, null(), null(), null(), null_mut(), null_mut(), buf.as_mut_ptr(), &mut len), 0);
+            let sys = crate::strings::from_ansi(buf.as_ptr());
+            assert!(sys.to_ascii_lowercase().ends_with(r"\system32"));
+            assert_eq!(sys.len() + 1, len as usize);
+            let mut untouched = 7;
+            assert_eq!(VerFindFileA(0, null(), null(), null(), null_mut(), &mut untouched, null_mut(), null_mut()), 0);
+            assert_eq!(untouched, 7);
+        }
+    }
+
+    #[test]
+    fn find_file_reports_ansi_and_unicode_missing_file_flags() {
+        use std::ptr::{null, null_mut};
+        unsafe {
+            let missing = b"version-test-absent-23b92a5e.dll\0";
+            let dir = b"C:\\version-test-absent-23b92a5e\0";
+            assert_eq!(VerFindFileA(0, missing.as_ptr(), null(), dir.as_ptr(), null_mut(), null_mut(), null_mut(), null_mut()), VFF_CURNEDEST);
+            let name = crate::strings::to_wide_z("version-test-absent-23b92a5e.dll");
+            let dir = crate::strings::to_wide_z(r"C:\version-test-absent-23b92a5e");
+            assert_eq!(VerFindFileW(0, name.as_ptr(), null(), dir.as_ptr(), null_mut(), null_mut(), null_mut(), null_mut()), VFF_FILEINUSE);
+        }
+    }
 
     fn push_node(out: &mut Vec<u8>, key: &str, value_len_field: u16, w_type: u16, value: &[u8], children: &[u8]) {
         let start = out.len();

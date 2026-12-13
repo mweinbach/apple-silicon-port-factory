@@ -1,13 +1,15 @@
-//! `winhttp.dll` / `wininet.dll` / `sensapi.dll`: real HTTP/1.1 + HTTPS client
-//! (TLS 1.2/1.3 via shared `crate::net_tls`), URL cracking/building,
-//! proxy configuration queries, and POSIX interface network-liveness detection.
+//! WinHTTP and SENSAPI bindings. The separate `wininet.dll` export table
+//! in `misc::wininet` shares this HTTP/1.1 and HTTPS client, including TLS
+//! via `crate::net_tls`, URL parsing, proxy queries and connectivity checks.
 //!
 //! Works identically on macOS (`aarch64-apple-darwin`) and iOS
 //! (`aarch64-apple-ios`) with zero platform-specific UI frameworks.
 
+mod dates;
 mod http;
 mod state;
 mod url;
+pub(super) use url::percent_escape_url;
 
 pub use state::{
     URL_COMPONENTSA, URL_COMPONENTSW, WINHTTP_AUTOPROXY_OPTIONS,
@@ -28,6 +30,46 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 // ---------------------------------------------------------------------------
 // Exported WinHTTP / SENSAPI functions
 // ---------------------------------------------------------------------------
+
+// Wine 12.0-rc2 winhttp and wininet time conversion ABIs. The unsuffixed
+// Internet entry points are ANSI aliases. See dates.rs for attribution.
+pub unsafe extern "win64" fn WinHttpTimeFromSystemTime(time: *const SYSTEMTIME, dst: LPWSTR) -> BOOL {
+    dates::format(time, 0, dst.cast(), 62, true, true)
+}
+
+pub unsafe extern "win64" fn WinHttpTimeToSystemTime(src: LPCWSTR, time: *mut SYSTEMTIME) -> BOOL {
+    dates::parse(src.cast(), time, true, true)
+}
+
+pub unsafe extern "win64" fn InternetTimeFromSystemTimeA(
+    time: *const SYSTEMTIME, format: u32, dst: LPSTR, bytes: u32,
+) -> BOOL {
+    dates::format(time, format, dst, bytes, false, false)
+}
+
+pub unsafe extern "win64" fn InternetTimeFromSystemTimeW(
+    time: *const SYSTEMTIME, format: u32, dst: LPWSTR, bytes: u32,
+) -> BOOL {
+    dates::format(time, format, dst.cast(), bytes, true, false)
+}
+
+pub unsafe extern "win64" fn InternetTimeFromSystemTime(
+    time: *const SYSTEMTIME, format: u32, dst: LPSTR, bytes: u32,
+) -> BOOL {
+    InternetTimeFromSystemTimeA(time, format, dst, bytes)
+}
+
+pub unsafe extern "win64" fn InternetTimeToSystemTimeA(src: LPCSTR, time: *mut SYSTEMTIME, _reserved: u32) -> BOOL {
+    dates::parse(src, time, false, false)
+}
+
+pub unsafe extern "win64" fn InternetTimeToSystemTimeW(src: LPCWSTR, time: *mut SYSTEMTIME, _reserved: u32) -> BOOL {
+    dates::parse(src.cast(), time, true, false)
+}
+
+pub unsafe extern "win64" fn InternetTimeToSystemTime(src: LPCSTR, time: *mut SYSTEMTIME, reserved: u32) -> BOOL {
+    InternetTimeToSystemTimeA(src, time, reserved)
+}
 
 pub unsafe extern "win64" fn WinHttpCheckPlatform() -> BOOL {
     TRUE
@@ -144,12 +186,30 @@ pub unsafe extern "win64" fn IsNetworkAlive(flags: *mut u32) -> BOOL {
 
 pub unsafe extern "win64" fn WinHttpOpen(
     user_agent: LPCWSTR,
-    _access_type: u32,
-    _proxy_name: LPCWSTR,
-    _proxy_bypass: LPCWSTR,
+    access_type: u32,
+    proxy_name: LPCWSTR,
+    proxy_bypass: LPCWSTR,
     _flags: u32,
 ) -> usize {
-    state::open_session_impl(strings::read_wide_z_opt(user_agent, DEFAULT_MAX_STR_LEN))
+    // The runtime only has a direct transport. Never downgrade a request
+    // for a specific proxy or automatic proxy discovery to a direct socket.
+    if access_type == 4 {
+        crate::teb::set_last_error(ERROR_WINHTTP_AUTODETECTION_FAILED);
+        return 0;
+    }
+    if access_type == 3 || !proxy_name.is_null() || !proxy_bypass.is_null() {
+        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+        return 0;
+    }
+    if !matches!(access_type, 0 | WINHTTP_ACCESS_TYPE_NO_PROXY) {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let handle = state::open_session_impl(strings::read_wide_z_opt(user_agent, DEFAULT_MAX_STR_LEN), false);
+    if handle != 0 {
+        crate::teb::set_last_error(0);
+    }
+    handle
 }
 
 pub unsafe extern "win64" fn WinHttpConnect(
@@ -166,7 +226,11 @@ pub unsafe extern "win64" fn WinHttpConnect(
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    state::connect_impl(session, host, server_port, 0)
+    let handle = state::connect_impl(session, host, server_port, None);
+    if handle != 0 {
+        crate::teb::set_last_error(0);
+    }
+    handle
 }
 
 pub unsafe extern "win64" fn WinHttpOpenRequest(
@@ -178,7 +242,7 @@ pub unsafe extern "win64" fn WinHttpOpenRequest(
     accept_types: *const LPCWSTR,
     flags: u32,
 ) -> usize {
-    state::open_request_impl(
+    let handle = state::open_request_impl(
         connect,
         strings::read_wide_z_opt(verb, DEFAULT_MAX_STR_LEN),
         strings::read_wide_z_opt(object_name, DEFAULT_MAX_STR_LEN),
@@ -188,8 +252,12 @@ pub unsafe extern "win64" fn WinHttpOpenRequest(
         flags,
         0,
         0,
-        0,
-    )
+        None,
+    );
+    if handle != 0 {
+        crate::teb::set_last_error(0);
+    }
+    handle
 }
 
 pub unsafe extern "win64" fn WinHttpAddRequestHeaders(
@@ -227,7 +295,11 @@ pub unsafe extern "win64" fn WinHttpSetOption(
     buffer: *const u8,
     buffer_len: u32,
 ) -> BOOL {
-    state::set_option_impl(h_internet, option, buffer, buffer_len, false)
+    let ret = state::set_option_impl(h_internet, option, buffer, buffer_len, false);
+    if ret != FALSE {
+        crate::teb::set_last_error(0);
+    }
+    ret
 }
 
 pub unsafe extern "win64" fn WinHttpQueryOption(
@@ -236,7 +308,11 @@ pub unsafe extern "win64" fn WinHttpQueryOption(
     buffer: *mut u8,
     buffer_len: *mut u32,
 ) -> BOOL {
-    state::query_option_impl(h_internet, option, buffer, buffer_len, false)
+    let ret = state::query_option_impl(h_internet, option, buffer, buffer_len, false);
+    if ret != FALSE {
+        crate::teb::set_last_error(0);
+    }
+    ret
 }
 
 pub unsafe extern "win64" fn WinHttpSetStatusCallback(
@@ -361,10 +437,15 @@ pub unsafe extern "win64" fn WinHttpCloseHandle(h_internet: usize) -> BOOL {
 }
 
 // ---------------------------------------------------------------------------
-// Exported WinINet functions (`wininet.dll` aliases to `winhttp.dll`)
+// Shared WinINet functions, re-exported by the dedicated WININET table.
+// Their legacy WinHTTP names remain available for existing callers.
 // ---------------------------------------------------------------------------
 
-pub unsafe extern "win64" fn InternetGetConnectedState(flags: *mut u32, _reserved: u32) -> BOOL {
+pub unsafe extern "win64" fn InternetGetConnectedState(flags: *mut u32, reserved: u32) -> BOOL {
+    if reserved != 0 {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if state::is_offline_mode() {
         if !flags.is_null() {
             strings::wr(flags, 0);
@@ -384,24 +465,46 @@ pub unsafe extern "win64" fn InternetGetConnectedState(flags: *mut u32, _reserve
     }
 }
 
+fn validate_internet_session(access: u32, proxy: bool, flags: u32) -> bool {
+    // No persistent WinINet response cache, explicit proxy transport, or
+    // asynchronous WinINet session queue exists in this runtime.
+    let error = if flags & 0x0100_0000 != 0 {
+        12163 // ERROR_INTERNET_DISCONNECTED (INTERNET_FLAG_OFFLINE)
+    } else if access == 3 || proxy || flags & 0x1000_0000 != 0 {
+        err::ERROR_NOT_SUPPORTED
+    } else if !matches!(access, 0 | 1 | 4) {
+        ERROR_INVALID_PARAMETER
+    } else {
+        return true;
+    };
+    crate::teb::set_last_error(error);
+    false
+}
+
 pub unsafe extern "win64" fn InternetOpenW(
     agent: LPCWSTR,
-    _access_type: u32,
-    _proxy: LPCWSTR,
-    _proxy_bypass: LPCWSTR,
-    _flags: u32,
+    access_type: u32,
+    proxy: LPCWSTR,
+    bypass: LPCWSTR,
+    flags: u32,
 ) -> usize {
-    state::open_session_impl(strings::read_wide_z_opt(agent, DEFAULT_MAX_STR_LEN))
+    if !validate_internet_session(access_type, !proxy.is_null() || !bypass.is_null(), flags) {
+        return 0;
+    }
+    state::open_session_impl(strings::read_wide_z_opt(agent, DEFAULT_MAX_STR_LEN), true)
 }
 
 pub unsafe extern "win64" fn InternetOpenA(
     agent: LPCSTR,
-    _access_type: u32,
-    _proxy: LPCSTR,
-    _proxy_bypass: LPCSTR,
-    _flags: u32,
+    access_type: u32,
+    proxy: LPCSTR,
+    bypass: LPCSTR,
+    flags: u32,
 ) -> usize {
-    state::open_session_impl(strings::read_ansi_z_opt(agent, DEFAULT_MAX_STR_LEN))
+    if !validate_internet_session(access_type, !proxy.is_null() || !bypass.is_null(), flags) {
+        return 0;
+    }
+    state::open_session_impl(strings::read_ansi_z_opt(agent, DEFAULT_MAX_STR_LEN), true)
 }
 
 pub unsafe extern "win64" fn InternetConnectW(
@@ -410,15 +513,19 @@ pub unsafe extern "win64" fn InternetConnectW(
     server_port: u16,
     _user_name: LPCWSTR,
     _password: LPCWSTR,
-    _service: u32,
+    service: u32,
     _flags: u32,
     context: usize,
 ) -> usize {
+    if service != 3 { // INTERNET_SERVICE_HTTP
+        crate::teb::set_last_error(if matches!(service, 1 | 2) { err::ERROR_NOT_SUPPORTED } else { ERROR_INVALID_PARAMETER });
+        return 0;
+    }
     let Some(host) = strings::read_wide_z_opt(server_name, DEFAULT_MAX_STR_LEN) else {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    state::connect_impl(session, host, server_port, context)
+    state::connect_impl(session, host, server_port, Some(context))
 }
 
 pub unsafe extern "win64" fn InternetConnectA(
@@ -427,15 +534,19 @@ pub unsafe extern "win64" fn InternetConnectA(
     server_port: u16,
     _user_name: LPCSTR,
     _password: LPCSTR,
-    _service: u32,
+    service: u32,
     _flags: u32,
     context: usize,
 ) -> usize {
+    if service != 3 { // INTERNET_SERVICE_HTTP
+        crate::teb::set_last_error(if matches!(service, 1 | 2) { err::ERROR_NOT_SUPPORTED } else { ERROR_INVALID_PARAMETER });
+        return 0;
+    }
     let Some(host) = strings::read_ansi_z_opt(server_name, DEFAULT_MAX_STR_LEN) else {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    state::connect_impl(session, host, server_port, context)
+    state::connect_impl(session, host, server_port, Some(context))
 }
 
 pub unsafe extern "win64" fn HttpOpenRequestW(
@@ -459,7 +570,7 @@ pub unsafe extern "win64" fn HttpOpenRequestW(
         flags,
         disable,
         sec,
-        context,
+        Some(context),
     )
 }
 
@@ -484,7 +595,7 @@ pub unsafe extern "win64" fn HttpOpenRequestA(
         flags,
         disable,
         sec,
-        context,
+        Some(context),
     )
 }
 
@@ -608,6 +719,38 @@ pub unsafe extern "win64" fn InternetOpenUrlA(
     };
     let hdrs = strings::read_ansi_opt_len(headers, headers_len as i32);
     state::internet_open_url_impl(session, &url_str, hdrs, flags, context)
+}
+
+// The response body is already buffered. Seeking must move the ordinary
+// InternetReadFile cursor without reissuing the HTTP request or mutating
+// the already received entity.
+pub(super) fn seek_internet_response(
+    request: usize, offset: i128, method: u32, high_part: bool,
+) -> Result<u64, u32> {
+    const ERROR_INTERNET_INVALID_OPERATION: u32 = 12016;
+    const ERROR_NEGATIVE_SEEK: u32 = 131;
+    const ERROR_ARITHMETIC_OVERFLOW: u32 = 534;
+    HANDLES.with_mut(request, |handle| {
+        let WinHttpHandle::Request(req) = handle else { return Err(ERROR_INVALID_HANDLE); };
+        if req.no_cache_write || !(req.verb.eq_ignore_ascii_case("GET") || req.verb.eq_ignore_ascii_case("HEAD")) {
+            return Err(ERROR_INTERNET_INVALID_OPERATION);
+        }
+        let resp = req.response.as_mut().ok_or(ERROR_INTERNET_INVALID_OPERATION)?;
+        let base = match method {
+            0 => 0,
+            1 => resp.read_pos as i128,
+            2 => resp.body.len() as i128,
+            _ => return Err(ERROR_INVALID_PARAMETER),
+        };
+        let position = base + offset;
+        if position < 0 { return Err(ERROR_NEGATIVE_SEEK); }
+        let position = usize::try_from(position).map_err(|_| ERROR_ARITHMETIC_OVERFLOW)?;
+        if !high_part && position > u32::MAX as usize {
+            return Err(ERROR_ARITHMETIC_OVERFLOW);
+        }
+        resp.read_pos = position;
+        Ok(position as u64)
+    }).unwrap_or(Err(ERROR_INVALID_HANDLE))
 }
 
 pub unsafe extern "win64" fn InternetReadFile(

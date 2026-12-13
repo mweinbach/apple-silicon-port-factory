@@ -780,7 +780,7 @@ unsafe fn raw_sqlite3_user_data(ctx: *mut c_void) -> *mut c_void {
 // Float-bridged exports (Win64 XMM ABI exact on aarch64)
 // ---------------------------------------------------------------------------
 
-unsafe extern "win64" fn sqlite3_bind_double_impl(
+pub(super) unsafe extern "win64" fn sqlite3_bind_double_impl(
     stmt: *mut c_void,
     idx: c_int,
     val: f64,
@@ -795,7 +795,7 @@ unsafe extern "win64" fn sqlite3_bind_double_impl(
 }
 crate::win64_bridge!(fn sqlite3_bind_double_impl(*mut c_void, c_int, f64) -> c_int);
 
-unsafe extern "win64" fn sqlite3_column_double_impl(stmt: *mut c_void, col: c_int) -> f64 {
+pub(super) unsafe extern "win64" fn sqlite3_column_double_impl(stmt: *mut c_void, col: c_int) -> f64 {
     let Some(f) = sql_sym!(
         "sqlite3_column_double",
         unsafe extern "C" fn(*mut c_void, c_int) -> f64
@@ -3158,6 +3158,234 @@ pub unsafe extern "win64" fn sqlite3_deserialize(
     f(db, schema, data, db_size, sz_buf, flags)
 }
 
+// Wine 12.0-rc2 dlls/winsqlite3/winsqlite3.spec (Wine project,
+// LGPL-2.1-or-later) and include/winsqlite/winsqlite3.h (public domain).
+// These are SQLite filename objects with an embedded URI parameter list.
+// They are never opened or translated into host paths by these helpers.
+pub unsafe extern "win64" fn sqlite3_create_filename(
+    database: *const c_char,
+    journal: *const c_char,
+    wal: *const c_char,
+    count: c_int,
+    params: *const *const c_char,
+) -> *const c_char {
+    if database.is_null()
+        || journal.is_null()
+        || wal.is_null()
+        || count < 0
+        || (count != 0 && params.is_null())
+    {
+        return std::ptr::null();
+    }
+    let Some(slots) = count.checked_mul(2) else {
+        return std::ptr::null();
+    };
+    // Count denotes key/value pairs. Verify the *entire* guest pointer
+    // table before trying to reserve a potentially huge aligned copy.
+    let Some(bytes) = (slots as usize).checked_mul(size_of::<*const c_char>()) else {
+        return std::ptr::null();
+    };
+    if crate::kernel32::memory::inaccessible(params as usize, bytes, false).is_some() {
+        return std::ptr::null();
+    }
+    let Some(create) = sql_sym!(
+        "sqlite3_create_filename",
+        unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            c_int,
+            *const *const c_char,
+        ) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    let mut aligned = Vec::new();
+    if aligned.try_reserve_exact(slots as usize).is_err() {
+        return std::ptr::null();
+    }
+    for i in 0..slots as usize {
+        let p = params.add(i).read_unaligned();
+        if p.is_null() || crate::kernel32::memory::inaccessible(p as usize, 1, false).is_some()
+            || (i % 2 == 0 && p.read() == 0)
+        {
+            return std::ptr::null();
+        }
+        aligned.push(p);
+    }
+    create(database, journal, wal, count, aligned.as_ptr())
+}
+
+pub unsafe extern "win64" fn sqlite3_free_filename(filename: *const c_char) {
+    if !filename.is_null() {
+        if let Some(free) = sql_sym!("sqlite3_free_filename", unsafe extern "C" fn(*const c_char)) {
+            free(filename);
+        }
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_filename_database(filename: *const c_char) -> *const c_char {
+    let Some(get) = sql_sym!(
+        "sqlite3_filename_database",
+        unsafe extern "C" fn(*const c_char) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    if filename.is_null() {
+        std::ptr::null()
+    } else {
+        get(filename)
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_filename_journal(filename: *const c_char) -> *const c_char {
+    let Some(get) = sql_sym!(
+        "sqlite3_filename_journal",
+        unsafe extern "C" fn(*const c_char) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    if filename.is_null() {
+        std::ptr::null()
+    } else {
+        get(filename)
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_filename_wal(filename: *const c_char) -> *const c_char {
+    let Some(get) = sql_sym!(
+        "sqlite3_filename_wal",
+        unsafe extern "C" fn(*const c_char) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    if filename.is_null() {
+        std::ptr::null()
+    } else {
+        get(filename)
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_set_errmsg(
+    db: *mut c_void,
+    code: c_int,
+    message: *const c_char,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let Some(set) = sql_sym!(
+        "sqlite3_set_errmsg",
+        unsafe extern "C" fn(*mut c_void, c_int, *const c_char) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    set(db, code, message)
+}
+
+pub unsafe extern "win64" fn sqlite3_setlk_timeout(
+    db: *mut c_void,
+    milliseconds: c_int,
+    flags: c_int,
+) -> c_int {
+    if db.is_null() || milliseconds < -1 {
+        return SQLITE_MISUSE;
+    }
+    let Some(set) = sql_sym!(
+        "sqlite3_setlk_timeout",
+        unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    set(db, milliseconds, flags)
+}
+
+// Keep host extension data separate from guest wrapper contexts. SQLite
+// owns the context after set_clientdata, including deferred close_v2 and
+// allocation-failure paths. Only the guest dispatch bridge calls xDestroy.
+unsafe fn client_data_name(name: *const c_char) -> Vec<u8> {
+    let mut key = b"\x01__pf_winsqlite3_clientdata:".to_vec();
+    key.extend_from_slice(CStr::from_ptr(name).to_bytes_with_nul());
+    key
+}
+
+unsafe extern "C" fn client_data_destroy(raw: *mut c_void) {
+    if !raw.is_null() {
+        let ctx = Box::from_raw(raw.cast::<GuestHook>());
+        if ctx.guest_fn != 0 {
+            let _ = crate::call_guest8(ctx.guest_fn, ctx.guest_arg as u64, 0, 0, 0, 0, 0, 0, 0);
+        }
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_set_clientdata(
+    db: *mut c_void,
+    name: *const c_char,
+    value: *mut c_void,
+    destroy: usize,
+) -> c_int {
+    if db.is_null() || name.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let Some(set) = sql_sym!(
+        "sqlite3_set_clientdata",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let key = client_data_name(name);
+    if value.is_null() {
+        return set(db, key.as_ptr().cast(), std::ptr::null_mut(), None);
+    }
+    let ctx = Box::into_raw(Box::new(GuestHook {
+        guest_fn: destroy,
+        guest_arg: value as usize,
+    }));
+    set(
+        db,
+        key.as_ptr().cast(),
+        ctx.cast(),
+        Some(client_data_destroy),
+    )
+}
+
+pub unsafe extern "win64" fn sqlite3_get_clientdata(
+    db: *mut c_void,
+    name: *const c_char,
+) -> *mut c_void {
+    if db.is_null() || name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(get) = sql_sym!(
+        "sqlite3_get_clientdata",
+        unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    let key = client_data_name(name);
+    // Keep the context alive through the pointer read in serialized mode.
+    // Multi-thread mode already requires callers to serialize connection use.
+    let lock = sqlite3_db_mutex(db);
+    if !lock.is_null() {
+        sqlite3_mutex_enter(lock);
+    }
+    let raw = get(db, key.as_ptr().cast()).cast::<GuestHook>();
+    let result = if raw.is_null() {
+        std::ptr::null_mut()
+    } else {
+        (*raw).guest_arg as *mut c_void
+    };
+    if !lock.is_null() {
+        sqlite3_mutex_leave(lock);
+    }
+    result
+}
+
 pub unsafe extern "win64" fn sqlite3_uri_parameter(
     z_filename: *const c_char,
     z_param: *const c_char,
@@ -3398,162 +3626,274 @@ pub unsafe extern "win64" fn sqlite3_str_value(s: *mut c_void) -> *mut c_char {
     }
 }
 
-/// Safe SQLite-dialect printf formatter supporting `%s`, `%q`, `%Q`, `%w`,
-/// `%d`, `%i`, `%u`, `%lld`, `%llu`, `%x`, `%X`, `%p`, `%c`, `%%` from fixed
-/// Win64 integer/pointer arguments.
-unsafe fn format_sqlite_args(fmt: *const c_char, args: &[u64]) -> String {
-    if fmt.is_null() {
-        return String::new();
-    }
-    let bytes = read_ansi_bytes_z(fmt as *const u8, 1024 * 1024);
-    let mut out = String::with_capacity(bytes.len() + 32);
-    let mut i = 0usize;
-    let mut ai = 0usize;
-    let mut next_arg = || -> u64 {
-        let v = args.get(ai).copied().unwrap_or(0);
-        ai += 1;
-        v
-    };
-    while i < bytes.len() {
-        if bytes[i] != b'%' {
-            out.push(bytes[i] as char);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b'%' {
-            out.push('%');
-            i += 1;
-            continue;
-        }
-        // Skip flags, width, precision, length modifiers
-        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
-            i += 1;
-        }
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b'.' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-        let mut long_count = 0u8;
-        while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z') {
-            if bytes[i] == b'l' {
-                long_count += 1;
-            }
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let spec = bytes[i];
-        i += 1;
-        match spec {
-            b's' => {
-                let p = next_arg() as usize as *const u8;
-                if p.is_null() {
-                    out.push_str("(null)");
-                } else {
-                    out.push_str(&read_ansi_z(p, 1024 * 1024));
-                }
-            }
-            b'q' => {
-                let p = next_arg() as usize as *const u8;
-                if p.is_null() {
-                    out.push_str("(NULL)");
-                } else {
-                    let s = read_ansi_z(p, 1024 * 1024);
-                    for ch in s.chars() {
-                        out.push(ch);
-                        if ch == '\'' {
-                            out.push('\'');
-                        }
-                    }
-                }
-            }
-            b'Q' => {
-                let p = next_arg() as usize as *const u8;
-                if p.is_null() {
-                    out.push_str("NULL");
-                } else {
-                    let s = read_ansi_z(p, 1024 * 1024);
-                    out.push('\'');
-                    for ch in s.chars() {
-                        out.push(ch);
-                        if ch == '\'' {
-                            out.push('\'');
-                        }
-                    }
-                    out.push('\'');
-                }
-            }
-            b'w' => {
-                let p = next_arg() as usize as *const u8;
-                if !p.is_null() {
-                    let s = read_ansi_z(p, 1024 * 1024);
-                    for ch in s.chars() {
-                        out.push(ch);
-                        if ch == '"' {
-                            out.push('"');
-                        }
-                    }
-                }
-            }
-            b'd' | b'i' => {
-                let v = next_arg();
-                if long_count >= 2 {
-                    out.push_str(&(v as i64).to_string());
-                } else {
-                    out.push_str(&(v as i32).to_string());
-                }
-            }
-            b'u' => {
-                let v = next_arg();
-                if long_count >= 2 {
-                    out.push_str(&v.to_string());
-                } else {
-                    out.push_str(&(v as u32).to_string());
-                }
-            }
-            b'x' => {
-                let v = next_arg();
-                if long_count >= 2 {
-                    out.push_str(&format!("{v:x}"));
-                } else {
-                    out.push_str(&format!("{:x}", v as u32));
-                }
-            }
-            b'X' => {
-                let v = next_arg();
-                if long_count >= 2 {
-                    out.push_str(&format!("{v:X}"));
-                } else {
-                    out.push_str(&format!("{:X}", v as u32));
-                }
-            }
-            b'p' => {
-                let v = next_arg();
-                out.push_str(&format!("0x{v:x}"));
-            }
-            b'c' => {
-                let v = next_arg() as u8;
-                out.push(v as char);
-            }
-            _ => {
-                out.push('%');
-                out.push(spec as char);
-            }
-        }
-    }
-    out
+// Wine 12.0-rc2 dlls/winsqlite3/winsqlite3.spec and the public-domain
+// include/winsqlite/winsqlite3.h. Win64 va_list walks eight-byte argument
+// slots. Marshal one conversion at a time into native variadic calls, so
+// the host handles SQLite's quoting, precision and floating-point rules.
+// In particular, a Win64 va_list is never passed to a native va_list API.
+struct PrintSlots {
+    next: *const u64,
+    remaining: usize,
 }
 
+impl PrintSlots {
+    // The translator exposes the caller's Win64 home area followed by every
+    // stack argument. Native unit-test callers have no incoming guest frame.
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe fn guest(words: &[u64], fixed: usize) -> Self {
+        let (lo, hi) = crate::incoming_rsp();
+        Self::from_window(words, fixed, lo, hi)
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe fn from_window(words: &[u64], fixed: usize, lo: u64, hi: u64) -> Self {
+        let slots = (hi.saturating_sub(lo) / 8) as usize;
+        if lo != 0 && slots >= 4 {
+            for (index, value) in words[..4].iter().enumerate() {
+                (lo as *mut u64).add(index).write_unaligned(*value);
+            }
+            Self {
+                next: (lo as *const u64).add(fixed),
+                remaining: slots - fixed,
+            }
+        } else {
+            Self {
+                next: words.as_ptr().add(fixed),
+                remaining: words.len() - fixed,
+            }
+        }
+    }
+
+    fn varargs(next: *const u64) -> Self {
+        Self {
+            next,
+            remaining: usize::MAX,
+        }
+    }
+
+    unsafe fn take(&mut self) -> Option<u64> {
+        if self.remaining == 0 || self.next.is_null() {
+            return None;
+        }
+        let value = self.next.read_unaligned();
+        self.next = self.next.add(1);
+        self.remaining -= 1;
+        Some(value)
+    }
+}
+
+unsafe fn append_sqlite_format(
+    builder: *mut c_void,
+    fmt: *const c_char,
+    mut args: PrintSlots,
+) -> Option<()> {
+    if builder.is_null() || fmt.is_null() {
+        return None;
+    }
+    let append = sql_sym!(
+        "sqlite3_str_appendf",
+        unsafe extern "C" fn(*mut c_void, *const c_char, ...)
+    )?;
+    let format = CStr::from_ptr(fmt).to_bytes();
+    let mut pos = 0;
+    while pos < format.len() {
+        let start = pos;
+        while pos < format.len() && format[pos] != b'%' {
+            pos += 1;
+        }
+        if pos != start {
+            sqlite3_str_append(builder, fmt.add(start), i32::try_from(pos - start).ok()?);
+        }
+        if pos == format.len() {
+            break;
+        }
+        let pct = pos;
+        pos += 1;
+        if pos == format.len() || format[pos] == b'%' {
+            sqlite3_str_appendchar(builder, 1, b'%' as c_char);
+            pos += 1;
+            continue;
+        }
+        while matches!(
+            format.get(pos),
+            Some(b'-' | b'+' | b' ' | b'#' | b'0' | b'!' | b',')
+        ) {
+            pos += 1;
+        }
+        let mut stars = [0i32; 2];
+        let mut nstars = 0;
+        for precision in [false, true] {
+            if precision {
+                if format.get(pos) != Some(&b'.') {
+                    break;
+                }
+                pos += 1;
+            }
+            if format.get(pos) == Some(&b'*') {
+                stars[nstars] = args.take()? as i32;
+                nstars += 1;
+                pos += 1;
+            } else {
+                while format.get(pos).is_some_and(u8::is_ascii_digit) {
+                    pos += 1;
+                }
+            }
+        }
+        let mut longs = 0;
+        while longs < 2 && format.get(pos) == Some(&b'l') {
+            longs += 1;
+            pos += 1;
+        }
+        let kind = *format.get(pos)?;
+        pos += 1;
+        let conversion = CString::new(&format[pct..pos]).ok()?;
+        let spec = conversion.as_ptr();
+        macro_rules! emit {
+            ($arg:expr) => {
+                match nstars {
+                    0 => append(builder, spec, $arg),
+                    1 => append(builder, spec, stars[0], $arg),
+                    _ => append(builder, spec, stars[0], stars[1], $arg),
+                }
+            };
+        }
+        match kind {
+            b'%' => sqlite3_str_appendchar(builder, 1, b'%' as c_char),
+            b'n' => {
+                let target = args.take()? as *mut c_int;
+                if !target.is_null() {
+                    target.write_unaligned(sqlite3_str_length(builder));
+                }
+            }
+            b's' | b'q' | b'Q' | b'w' => emit!(args.take()? as *const c_char),
+            // SQLite owns and frees a %z argument allocated by sqlite3_malloc.
+            b'z' => emit!(args.take()? as *mut c_char),
+            b'e' | b'E' | b'f' | b'g' | b'G' => emit!(f64::from_bits(args.take()?)),
+            b'c' => emit!(args.take()? as c_int),
+            b'p' => emit!(args.take()? as *const c_void),
+            b'd' | b'i' | b'r' => match longs {
+                2 => emit!(args.take()? as i64),
+                // Windows long is 32-bit, even on Win64.
+                1 => emit!(args.take()? as i32 as libc::c_long),
+                _ => emit!(args.take()? as c_int),
+            },
+            b'o' | b'u' | b'x' | b'X' => match longs {
+                2 => emit!(args.take()?),
+                1 => emit!(args.take()? as u32 as libc::c_ulong),
+                _ => emit!(args.take()? as u32),
+            },
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+unsafe fn sqlite_format_alloc(fmt: *const c_char, args: PrintSlots) -> *mut c_char {
+    let builder = sqlite3_str_new(std::ptr::null_mut());
+    if builder.is_null() {
+        return std::ptr::null_mut();
+    }
+    let complete = append_sqlite_format(builder, fmt, args).is_some();
+    let status = sqlite3_str_errcode(builder);
+    let result = sqlite3_str_finish(builder);
+    if !complete || status != SQLITE_OK {
+        sqlite3_free(result.cast());
+        return std::ptr::null_mut();
+    }
+    // str_finish returns NULL for a builder to which nothing was appended,
+    // whereas mprintf returns an allocated empty C string.
+    if result.is_null() {
+        alloc_sqlite_cstring("")
+    } else {
+        result
+    }
+}
+
+unsafe fn sqlite_format_copy(
+    n: c_int,
+    buf: *mut c_char,
+    fmt: *const c_char,
+    args: PrintSlots,
+) -> *mut c_char {
+    if n <= 0 || buf.is_null() {
+        return buf;
+    }
+    let result = sqlite_format_alloc(fmt, args);
+    if result.is_null() {
+        buf.write(0);
+        return buf;
+    }
+    let len = CStr::from_ptr(result).to_bytes().len().min(n as usize - 1);
+    std::ptr::copy_nonoverlapping(result, buf, len);
+    buf.add(len).write(0);
+    sqlite3_free(result.cast());
+    buf
+}
+
+pub unsafe extern "win64" fn sqlite3_vmprintf(fmt: *const c_char, args: *const u64) -> *mut c_char {
+    sqlite_format_alloc(fmt, PrintSlots::varargs(args))
+}
+
+pub unsafe extern "win64" fn sqlite3_vsnprintf(
+    n: c_int,
+    buf: *mut c_char,
+    fmt: *const c_char,
+    args: *const u64,
+) -> *mut c_char {
+    sqlite_format_copy(n, buf, fmt, PrintSlots::varargs(args))
+}
+
+pub unsafe extern "win64" fn sqlite3_str_vappendf(
+    builder: *mut c_void,
+    fmt: *const c_char,
+    args: *const u64,
+) {
+    let _ = append_sqlite_format(builder, fmt, PrintSlots::varargs(args));
+}
+
+// Win64 x86-64 can tail-call the corresponding va_list entry point after
+// spilling the remaining register arguments into their home slots. The
+// stack arguments then follow contiguously without a fixed argument cap.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn sqlite3_str_appendf(
+    builder: *mut c_void,
+    fmt: *const c_char,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) {
+    std::arch::naked_asm!(
+        "mov [rsp+16], rdx",
+        "mov [rsp+24], r8",
+        "mov [rsp+32], r9",
+        "lea r8, [rsp+24]",
+        "jmp {target}",
+        target = sym sqlite3_str_vappendf,
+    )
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "win64" fn sqlite3_str_appendf(
+    builder: *mut c_void,
+    fmt: *const c_char,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) {
+    let words = [builder as u64, fmt as u64, a1, a2, a3, a4, a5, a6];
+    let slots = PrintSlots::guest(&words, 2);
+    let _ = append_sqlite_format(builder, fmt, slots);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
 pub unsafe extern "win64" fn sqlite3_mprintf(
     fmt: *const c_char,
     a1: u64,
@@ -3563,10 +3903,33 @@ pub unsafe extern "win64" fn sqlite3_mprintf(
     a5: u64,
     a6: u64,
 ) -> *mut c_char {
-    let s = format_sqlite_args(fmt, &[a1, a2, a3, a4, a5, a6]);
-    alloc_sqlite_cstring(&s)
+    std::arch::naked_asm!(
+        "mov [rsp+16], rdx",
+        "mov [rsp+24], r8",
+        "mov [rsp+32], r9",
+        "lea rdx, [rsp+16]",
+        "jmp {target}",
+        target = sym sqlite3_vmprintf,
+    )
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "win64" fn sqlite3_mprintf(
+    fmt: *const c_char,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> *mut c_char {
+    let words = [fmt as u64, a1, a2, a3, a4, a5, a6];
+    let slots = PrintSlots::guest(&words, 1);
+    sqlite_format_alloc(fmt, slots)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
 pub unsafe extern "win64" fn sqlite3_snprintf(
     n: c_int,
     buf: *mut c_char,
@@ -3577,19 +3940,34 @@ pub unsafe extern "win64" fn sqlite3_snprintf(
     a4: u64,
     a5: u64,
 ) -> *mut c_char {
-    if n <= 0 || buf.is_null() {
-        return buf;
-    }
-    let s = format_sqlite_args(fmt, &[a1, a2, a3, a4, a5]);
-    let bytes = s.as_bytes();
-    let copy_len = bytes.len().min((n as usize).saturating_sub(1));
-    if copy_len > 0 {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, copy_len);
-    }
-    std::ptr::write_unaligned((buf as *mut u8).add(copy_len), 0u8);
-    buf
+    std::arch::naked_asm!(
+        "mov [rsp+16], rdx",
+        "mov [rsp+24], r8",
+        "mov [rsp+32], r9",
+        "lea r9, [rsp+32]",
+        "jmp {target}",
+        target = sym sqlite3_vsnprintf,
+    )
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "win64" fn sqlite3_snprintf(
+    n: c_int,
+    buf: *mut c_char,
+    fmt: *const c_char,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> *mut c_char {
+    let words = [n as u64, buf as u64, fmt as u64, a1, a2, a3, a4, a5];
+    let slots = PrintSlots::guest(&words, 3);
+    sqlite_format_copy(n, buf, fmt, slots)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
 pub unsafe extern "win64" fn sqlite3_log(
     err_code: c_int,
     fmt: *const c_char,
@@ -3598,8 +3976,42 @@ pub unsafe extern "win64" fn sqlite3_log(
     a3: u64,
     a4: u64,
 ) {
-    let msg = format_sqlite_args(fmt, &[a1, a2, a3, a4]);
-    log::debug!("winsqlite3 log({err_code}): {msg}");
+    std::arch::naked_asm!(
+        "mov [rsp+16], rdx",
+        "mov [rsp+24], r8",
+        "mov [rsp+32], r9",
+        "lea r8, [rsp+24]",
+        "jmp {target}",
+        target = sym sqlite3_log_va,
+    )
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "win64" fn sqlite3_log(
+    err_code: c_int,
+    fmt: *const c_char,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) {
+    let words = [err_code as u64, fmt as u64, a1, a2, a3, a4];
+    let slots = PrintSlots::guest(&words, 2);
+    log_slots(err_code, fmt, slots);
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "win64" fn sqlite3_log_va(err_code: c_int, fmt: *const c_char, words: *const u64) {
+    log_slots(err_code, fmt, PrintSlots::varargs(words));
+}
+
+unsafe fn log_slots(err_code: c_int, fmt: *const c_char, slots: PrintSlots) {
+    let result = sqlite_format_alloc(fmt, slots);
+    if !result.is_null() {
+        let msg = CStr::from_ptr(result).to_string_lossy();
+        log::debug!("winsqlite3 log({err_code}): {msg}");
+        sqlite3_free(result.cast());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4212,6 +4624,125 @@ pub unsafe extern "win64" fn sqlite3_progress_handler(
     let ptr = (&*hook as *const GuestHook) as *mut c_void;
     f(db, n_ops, Some(progress_trampoline), ptr);
     let _ = set_db_hook(db, Some(hook), |e| &mut e.progress);
+}
+
+// Wine 12.0-rc2 dlls/winsqlite3/winsqlite3.spec, SQLite public-domain
+// include/winsqlite/winsqlite3.h. Native SQLite owns this allocation from
+// successful registration through replacement, cancellation or final close.
+struct AutoVacuumHook {
+    callback: usize,
+    argument: usize,
+    destroy: usize,
+}
+
+unsafe extern "C" fn vacuum_pages(
+    client: *mut c_void,
+    schema: *const c_char,
+    pages: u32,
+    free: u32,
+    page_size: u32,
+) -> u32 {
+    let hook = &*client.cast::<AutoVacuumHook>();
+    crate::call_guest8(
+        hook.callback,
+        hook.argument as u64,
+        schema as u64,
+        u64::from(pages),
+        u64::from(free),
+        u64::from(page_size),
+        0,
+        0,
+        0,
+    ) as u32
+}
+
+unsafe extern "C" fn destroy_vacuum_hook(client: *mut c_void) {
+    if !client.is_null() {
+        let hook = Box::from_raw(client.cast::<AutoVacuumHook>());
+        if hook.destroy != 0 {
+            crate::call_guest8(hook.destroy, hook.argument as u64, 0, 0, 0, 0, 0, 0, 0);
+        }
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_autovacuum_pages(
+    db: *mut c_void,
+    callback: usize,
+    argument: *mut c_void,
+    destroy: usize,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    type Vacuum = unsafe extern "C" fn(*mut c_void, *const c_char, u32, u32, u32) -> u32;
+    type Destroy = unsafe extern "C" fn(*mut c_void);
+    let Some(set) = sql_sym!(
+        "sqlite3_autovacuum_pages",
+        unsafe extern "C" fn(*mut c_void, Option<Vacuum>, *mut c_void, Option<Destroy>) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    if callback == 0 && destroy == 0 {
+        return set(db, None, std::ptr::null_mut(), None);
+    }
+    let context = Box::into_raw(Box::new(AutoVacuumHook {
+        callback,
+        argument: argument as usize,
+        destroy,
+    }));
+    let rc = set(
+        db,
+        if callback == 0 {
+            None
+        } else {
+            Some(vacuum_pages)
+        },
+        context.cast(),
+        Some(destroy_vacuum_hook),
+    );
+    if rc != SQLITE_OK {
+        drop(Box::from_raw(context));
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_drop_modules(
+    db: *mut c_void,
+    keep: *const *const c_char,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let Some(drop_modules) = sql_sym!(
+        "sqlite3_drop_modules",
+        unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    if keep.is_null() {
+        return drop_modules(db, std::ptr::null());
+    }
+    let mut names = Vec::new();
+    loop {
+        let next = keep.wrapping_add(names.len());
+        if crate::kernel32::memory::inaccessible(next as usize, size_of::<*const c_char>(), false)
+            .is_some()
+        {
+            return SQLITE_MISUSE;
+        }
+        let name = next.read_unaligned();
+        if names.try_reserve(1).is_err() {
+            return SQLITE_NOMEM;
+        }
+        names.push(name);
+        if name.is_null() {
+            break;
+        }
+        if crate::kernel32::memory::inaccessible(name as usize, 1, false).is_some() {
+            return SQLITE_MISUSE;
+        }
+    }
+    drop_modules(db, names.as_ptr())
 }
 
 pub unsafe extern "win64" fn sqlite3_commit_hook(
@@ -5033,6 +5564,287 @@ pub unsafe extern "win64" fn sqlite3_win32_write_debug(z_buf: *const c_char, n_b
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "x86_64"))]
+    #[test]
+    fn sqlite3_formats_entire_unaligned_guest_argument_window() {
+        unsafe {
+            let fmt = c"%*.*f:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d";
+            let mut frame = [0xa5u8; 14 * 8 + 2];
+            let base = frame.as_mut_ptr().add(1).cast::<u64>();
+            for i in 4..14 {
+                base.add(i).write_unaligned(i as u64 - 3);
+            }
+            let regs = [fmt.as_ptr() as u64, 6, 2, 3.25f64.to_bits()];
+            let lo = base as u64;
+            let slots = PrintSlots::from_window(&regs, 1, lo, lo + 14 * 8);
+            let text = sqlite_format_alloc(fmt.as_ptr(), slots);
+            assert!(!text.is_null());
+            assert_eq!(CStr::from_ptr(text), c"  3.25:1:2:3:4:5:6:7:8:9:10");
+            sqlite3_free(text.cast());
+            let short = PrintSlots::from_window(&regs, 1, lo, lo + 13 * 8);
+            assert!(sqlite_format_alloc(fmt.as_ptr(), short).is_null());
+            assert_eq!((frame[0], frame[frame.len() - 1]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn sqlite3_formats_win64_slots_without_host_va_list_assumptions() {
+        unsafe {
+            let mut destination = [0xa5u8; 6];
+            let mut raw = [0u8; 8 * 9 + 1];
+            let slots = raw.as_mut_ptr().add(1).cast::<u64>();
+            for (i, word) in [
+                c"Renée's".as_ptr() as u64,
+                6,
+                2,
+                3.25f64.to_bits(),
+                u64::MAX,
+                u32::MAX as u64,
+                0x2a,
+                c"a\"b".as_ptr() as u64,
+                destination.as_mut_ptr().add(1) as u64,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                slots.add(i).write_unaligned(word);
+            }
+            let result = sqlite3_vmprintf(c"é=%Q:%*.*f %llu %ld 0x%04x %w!%% %n".as_ptr(), slots);
+            assert!(!result.is_null());
+            let expected = "é='Renée''s':  3.25 18446744073709551615 -1 0x002a a\"\"b!% ";
+            assert_eq!(CStr::from_ptr(result).to_str().unwrap(), expected);
+            assert_eq!(
+                destination.as_ptr().add(1).cast::<i32>().read_unaligned(),
+                expected.len() as i32
+            );
+            assert_eq!((destination[0], destination[5]), (0xa5, 0xa5));
+            sqlite3_free(result.cast());
+            let mut short = [0xccu8; 6];
+            let out = short.as_mut_ptr().add(1).cast::<c_char>();
+            assert_eq!(sqlite3_vsnprintf(4, out, c"%s".as_ptr(), slots), out);
+            assert_eq!(short, [0xcc, b'R', b'e', b'n', 0, 0xcc]);
+            assert_eq!(
+                sqlite3_vsnprintf(0, out, c"other".as_ptr(), std::ptr::null()),
+                out
+            );
+            assert_eq!(short[1], b'R');
+            let b = sqlite3_str_new(std::ptr::null_mut());
+            sqlite3_str_appendf(b, c"%04d:".as_ptr(), 7, 0, 0, 0, 0, 0);
+            sqlite3_str_vappendf(b, c"%Q".as_ptr(), slots);
+            let final_result = sqlite3_str_finish(b);
+            assert!(!final_result.is_null());
+            assert_eq!(CStr::from_ptr(final_result), c"0007:'Renée''s'");
+            sqlite3_free(final_result.cast());
+            let empty = sqlite3_vmprintf(c"".as_ptr(), std::ptr::null());
+            assert!(!empty.is_null());
+            assert_eq!(CStr::from_ptr(empty), c"");
+            sqlite3_free(empty.cast());
+        }
+    }
+
+    #[test]
+    fn sqlite3_filename_owns_unaligned_uri_pairs() {
+        unsafe {
+            let mut params = [0u8; 33];
+            let p = params.as_mut_ptr().add(1).cast::<*const c_char>();
+            for (i, part) in [c"mode", c"memory", c"level", c"42"].iter().enumerate() {
+                p.add(i).write_unaligned(part.as_ptr());
+            }
+            let name = c"metadata.db".as_ptr();
+            let journal = c"journal".as_ptr();
+            let wal = c"wal".as_ptr();
+            assert!(sqlite3_create_filename(name, journal, wal, -1, p).is_null());
+            let overflow = (usize::MAX - 4) as *const *const c_char;
+            assert!(sqlite3_create_filename(name, journal, wal, 1, overflow).is_null());
+            assert!(sqlite3_create_filename(name, journal, wal, i32::MAX / 2, overflow).is_null());
+            assert!(sqlite3_create_filename(name, journal, wal, 1, std::ptr::null()).is_null());
+            let file = sqlite3_create_filename(name, journal, wal, 2, p);
+            assert!(!file.is_null());
+            p.write_unaligned(std::ptr::null());
+            assert!(sqlite3_create_filename(name, journal, wal, 1, p).is_null());
+            assert_eq!(CStr::from_ptr(sqlite3_filename_database(file)), c"metadata.db");
+            assert_eq!(CStr::from_ptr(sqlite3_filename_journal(file)), c"journal");
+            assert_eq!(CStr::from_ptr(sqlite3_filename_wal(file)), c"wal");
+            assert_eq!(CStr::from_ptr(sqlite3_uri_key(file, 0)), c"mode");
+            assert_eq!(CStr::from_ptr(sqlite3_uri_parameter(file, c"mode".as_ptr())), c"memory");
+            assert_eq!(sqlite3_uri_int64(file, c"level".as_ptr(), -1), 42);
+            assert!(sqlite3_uri_key(file, 2).is_null());
+            sqlite3_free_filename(file);
+            sqlite3_free_filename(std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn sqlite3_named_client_data_destroyed_once_on_replace_remove_and_close() {
+        use std::sync::atomic::AtomicUsize;
+        unsafe extern "win64" fn destroy(arg: *mut c_void) {
+            (*(arg as *const AtomicUsize)).fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe {
+            let mut db = std::ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            if sqlite3_libversion_number() >= 3_044_000 {
+                let callback = destroy as *const () as usize;
+                crate::register_native_va(callback as u64, callback);
+                let hits = AtomicUsize::new(0);
+                let value = std::ptr::from_ref(&hits).cast_mut().cast::<c_void>();
+                let key = c"Key".as_ptr();
+                assert_eq!(sqlite3_set_clientdata(db, key, value, callback), SQLITE_OK);
+                assert_eq!(sqlite3_get_clientdata(db, key), value);
+                assert!(sqlite3_get_clientdata(db, c"key".as_ptr()).is_null());
+                assert_eq!(sqlite3_set_clientdata(db, key, value, callback), SQLITE_OK);
+                assert_eq!(hits.load(Ordering::Relaxed), 1);
+                assert_eq!(sqlite3_set_clientdata(db, key, std::ptr::null_mut(), callback), SQLITE_OK);
+                assert!(sqlite3_get_clientdata(db, key).is_null());
+                assert_eq!(hits.load(Ordering::Relaxed), 2);
+                assert_eq!(sqlite3_set_clientdata(db, key, value, callback), SQLITE_OK);
+                let mut stmt = std::ptr::null_mut();
+                assert_eq!(sqlite3_prepare_v2(db, c"SELECT 1".as_ptr(), -1, &mut stmt, std::ptr::null_mut()), SQLITE_OK);
+                assert_eq!(hits.load(Ordering::Relaxed), 2);
+                // SQLite may destroy clientdata at close_v2 even while the
+                // prepared statement keeps the rest of the connection alive.
+                assert_eq!(sqlite3_close_v2(db), SQLITE_OK);
+                assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+                assert_eq!(hits.load(Ordering::Relaxed), 3);
+            } else {
+                assert_eq!(sqlite3_close(db), SQLITE_OK);
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite3_autovacuum_calls_guest_and_owns_each_destructor_once() {
+        use std::sync::atomic::AtomicUsize;
+        struct State {
+            calls: AtomicUsize,
+            drops: AtomicUsize,
+        }
+        unsafe extern "win64" fn vacuum(
+            arg: *mut State,
+            schema: *const c_char,
+            pages: u32,
+            free: u32,
+            page_size: u32,
+        ) -> u32 {
+            if !schema.is_null()
+                && CStr::from_ptr(schema) == c"main"
+                && pages >= free
+                && free > 0
+                && page_size.is_power_of_two()
+            {
+                (*arg).calls.fetch_add(1, Ordering::Relaxed);
+            }
+            free
+        }
+        unsafe extern "win64" fn destroy(arg: *mut State) {
+            (*arg).drops.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe {
+            let mut db = std::ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let state = State {
+                calls: AtomicUsize::new(0),
+                drops: AtomicUsize::new(0),
+            };
+            let arg = std::ptr::from_ref(&state).cast_mut().cast();
+            let callback = vacuum as *const () as usize;
+            let dtor = destroy as *const () as usize;
+            crate::register_native_va(callback as u64, callback);
+            crate::register_native_va(dtor as u64, dtor);
+            let rc = sqlite3_autovacuum_pages(db, callback, arg, dtor);
+            if sqlite3_libversion_number() >= 3_038_000 {
+                assert_eq!(rc, SQLITE_OK);
+                let sql=c"PRAGMA auto_vacuum=FULL; CREATE TABLE t(x); INSERT INTO t VALUES(zeroblob(131072)); DELETE FROM t;";
+                assert_eq!(
+                    sqlite3_exec(
+                        db,
+                        sql.as_ptr(),
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut()
+                    ),
+                    SQLITE_OK
+                );
+                assert!(state.calls.load(Ordering::Relaxed) > 0);
+                assert_eq!(sqlite3_autovacuum_pages(db, callback, arg, dtor), SQLITE_OK);
+                assert_eq!(state.drops.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    sqlite3_autovacuum_pages(db, 0, std::ptr::null_mut(), 0),
+                    SQLITE_OK
+                );
+                assert_eq!(state.drops.load(Ordering::Relaxed), 2);
+                assert_eq!(sqlite3_autovacuum_pages(db, callback, arg, dtor), SQLITE_OK);
+                assert_eq!(sqlite3_close(db), SQLITE_OK);
+                assert_eq!(state.drops.load(Ordering::Relaxed), 3);
+            } else {
+                assert!(matches!(rc, SQLITE_OK | SQLITE_ERROR));
+                assert_eq!(sqlite3_close(db), SQLITE_OK);
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite3_drop_modules_honors_unaligned_keep_list() {
+        unsafe {
+            let mut db = std::ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let mut raw = [0xa5u8; 18];
+            let list = raw.as_mut_ptr().add(1).cast::<*const c_char>();
+            list.write_unaligned(c"fts5".as_ptr());
+            list.add(1).write_unaligned(std::ptr::null());
+            let run = |sql: &CStr| {
+                sqlite3_exec(
+                    db,
+                    sql.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            let available = run(c"CREATE VIRTUAL TABLE first USING fts5(x);") == SQLITE_OK;
+            if available {
+                assert_eq!(run(c"DROP TABLE first"), SQLITE_OK);
+            }
+            assert_eq!(sqlite3_drop_modules(db, list), SQLITE_OK);
+            if available {
+                assert_eq!(
+                    run(c"CREATE VIRTUAL TABLE kept USING fts5(x); DROP TABLE kept;"),
+                    SQLITE_OK
+                );
+            }
+            assert_eq!(sqlite3_drop_modules(db, std::ptr::null()), SQLITE_OK);
+            if available {
+                assert_eq!(
+                    run(c"CREATE VIRTUAL TABLE removed USING fts5(x);"),
+                    SQLITE_ERROR
+                );
+            }
+            assert_eq!(run(c"SELECT 42"), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn sqlite3_connection_diagnostics() {
+        let has_timeout = sql_sym!("sqlite3_setlk_timeout", unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int).is_some();
+        let has_message = sql_sym!("sqlite3_set_errmsg", unsafe extern "C" fn(*mut c_void, c_int, *const c_char) -> c_int).is_some();
+        unsafe {
+            let mut db = std::ptr::null_mut();
+            assert_eq!(sqlite3_set_errmsg(db, SQLITE_ERROR, std::ptr::null()), SQLITE_MISUSE);
+            assert_eq!(sqlite3_setlk_timeout(db, 0, 0), SQLITE_MISUSE);
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            if has_timeout {
+                assert_eq!(sqlite3_setlk_timeout(db, 0, 0), SQLITE_OK);
+            }
+            if has_message {
+                assert_eq!(sqlite3_set_errmsg(db, SQLITE_CONSTRAINT, c"metadata conflict".as_ptr()), SQLITE_OK);
+                assert_eq!(sqlite3_errcode(db), SQLITE_CONSTRAINT);
+                assert_eq!(CStr::from_ptr(sqlite3_errmsg(db)), c"metadata conflict");
+            }
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
     #[test]
     fn sqlite3_close_v2_retains_hooks_until_deferred_destruction() {
         use std::sync::atomic::AtomicUsize;
@@ -5293,6 +6105,21 @@ mod tests {
     #[test]
     fn exports_present_in_winsqlite3_table() {
         for sym in [
+            "sqlite3_vmprintf",
+            "sqlite3_vsnprintf",
+            "sqlite3_autovacuum_pages",
+            "sqlite3_drop_modules",
+            "sqlite3_str_appendf",
+            "sqlite3_str_vappendf",
+            "sqlite3_create_filename",
+            "sqlite3_free_filename",
+            "sqlite3_filename_database",
+            "sqlite3_filename_journal",
+            "sqlite3_filename_wal",
+            "sqlite3_set_errmsg",
+            "sqlite3_setlk_timeout",
+            "sqlite3_set_clientdata",
+            "sqlite3_get_clientdata",
             "sqlite3_open",
             "sqlite3_open_v2",
             "sqlite3_open16",

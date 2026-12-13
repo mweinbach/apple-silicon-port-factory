@@ -1,4 +1,7 @@
-// Ported from Wine 11.23 dlls/msdmo/ (LGPL-2.1-or-later)
+// Ported from Wine 11.23 dlls/msdmo/ with media type and registry behavior
+// updated against Wine 12.0-rc2 dlls/msdmo/{dmort,dmoreg}.c.
+// Copyright (C) 2003 Michael Günnewig and CodeWeavers Inc. (Ulrich Czekalla)
+// SPDX-License-Identifier: LGPL-2.1-or-later
 
 //! `msdmo.dll`: DirectX Media Object (DMO) runtime and registration catalog.
 //!
@@ -148,18 +151,19 @@ pub unsafe extern "win64" fn MoInitMediaType(pmedia: *mut DmoMediaType, cb_forma
     if pmedia.is_null() {
         return E_POINTER;
     }
-    let mut mt = DmoMediaType::default();
+    // Win64 includes padding before both pointer fields. Write the whole wire
+    // representation, as the upstream memset does, and leave it zeroed on OOM.
+    pmedia.cast::<u8>().write_bytes(0, std::mem::size_of::<DmoMediaType>());
     if cb_format > 0 {
-        let mem = CoTaskMemAlloc(cb_format as usize) as *mut u8;
+        // CoTaskMemFree uses the process heap. Request its zeroed allocation
+        // directly so a large empty format does not eagerly touch every page.
+        let mem = crate::heap::alloc(cb_format as usize, true) as *mut u8;
         if mem.is_null() {
-            std::ptr::write_unaligned(pmedia, mt);
             return E_OUTOFMEMORY;
         }
-        std::ptr::write_bytes(mem, 0, cb_format as usize);
-        mt.pb_format = mem;
-        mt.cb_format = cb_format;
+        std::ptr::addr_of_mut!((*pmedia).pb_format).write_unaligned(mem);
+        std::ptr::addr_of_mut!((*pmedia).cb_format).write_unaligned(cb_format);
     }
-    std::ptr::write_unaligned(pmedia, mt);
     S_OK
 }
 
@@ -167,14 +171,14 @@ pub unsafe extern "win64" fn MoFreeMediaType(pmedia: *mut DmoMediaType) -> HRESU
     if pmedia.is_null() {
         return E_POINTER;
     }
-    let mut mt = std::ptr::read_unaligned(pmedia);
-    let unk = mt.p_unk;
-    let fmt = mt.pb_format;
-    mt.p_unk = std::ptr::null_mut();
-    mt.pb_format = std::ptr::null_mut();
-    mt.cb_format = 0;
-    std::ptr::write_unaligned(pmedia, mt);
-
+    // Clearing only owned pointers preserves cbFormat and all other metadata.
+    // Clear before Release, since a guest IUnknown may re-enter this helper.
+    let unk_ptr = std::ptr::addr_of_mut!((*pmedia).p_unk);
+    let fmt_ptr = std::ptr::addr_of_mut!((*pmedia).pb_format);
+    let unk = unk_ptr.read_unaligned();
+    let fmt = fmt_ptr.read_unaligned();
+    unk_ptr.write_unaligned(std::ptr::null_mut());
+    fmt_ptr.write_unaligned(std::ptr::null_mut());
     if !unk.is_null() {
         com_call_release(unk);
     }
@@ -211,8 +215,6 @@ pub unsafe extern "win64" fn MoCopyMediaType(
         }
         std::ptr::copy_nonoverlapping(src.pb_format, mem, src.cb_format as usize);
         dst.pb_format = mem;
-    } else {
-        dst.cb_format = 0;
     }
 
     if !src.p_unk.is_null() {
@@ -473,8 +475,13 @@ unsafe fn read_partial_types(
     if ptr.is_null() {
         return Err(E_POINTER);
     }
-    let n = (count as usize).min(4096);
-    let mut out = Vec::with_capacity(n);
+    // Registry binary values have DWORD byte lengths. Reject overflow instead
+    // of truncating otherwise valid lists at an arbitrary number of entries.
+    count.checked_mul(std::mem::size_of::<DmoPartialMediaType>() as u32)
+        .ok_or(E_INVALIDARG)?;
+    let n = count as usize;
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| E_OUTOFMEMORY)?;
     for i in 0..n {
         out.push(std::ptr::read_unaligned(ptr.add(i)));
     }
@@ -573,11 +580,12 @@ pub unsafe extern "win64" fn DMOGetName(clsid_dmo: *const Guid, sz_name: LPWSTR)
     if sz_name.is_null() {
         return E_POINTER;
     }
-    if entry.name.is_empty() {
-        std::ptr::write_unaligned(sz_name, 0u16);
+    let units: Vec<u16> = entry.name.encode_utf16().take(80).collect();
+    if units.is_empty() || units.len() == 80 {
+        // DMOGetName has an implicit 80-WCHAR destination including the NUL.
+        sz_name.write_unaligned(0);
         return S_FALSE;
     }
-    let units: Vec<u16> = entry.name.encode_utf16().take(79).collect();
     for (i, &u) in units.iter().enumerate() {
         std::ptr::write_unaligned(sz_name.add(i), u);
     }
@@ -605,25 +613,22 @@ pub unsafe extern "win64" fn DMOGetTypes(
         return E_FAIL;
     };
 
-    let in_n = if p_in_types.is_null() {
-        0
-    } else {
-        (ul_input_types_requested as usize).min(entry.in_types.len())
-    };
-    for i in 0..in_n {
-        std::ptr::write_unaligned(p_in_types.add(i), entry.in_types[i]);
+    // A NULL data pointer still queries the registered byte count. The
+    // supplied count is capped by the request, including zero-size probes.
+    let in_n = (ul_input_types_requested as usize).min(entry.in_types.len());
+    if !p_in_types.is_null() {
+        for (i, &ty) in entry.in_types[..in_n].iter().enumerate() {
+            p_in_types.add(i).write_unaligned(ty);
+        }
     }
-    std::ptr::write_unaligned(pul_input_types_supplied, in_n as u32);
-
-    let out_n = if p_out_types.is_null() {
-        0
-    } else {
-        (ul_output_types_requested as usize).min(entry.out_types.len())
-    };
-    for i in 0..out_n {
-        std::ptr::write_unaligned(p_out_types.add(i), entry.out_types[i]);
+    pul_input_types_supplied.write_unaligned(in_n as u32);
+    let out_n = (ul_output_types_requested as usize).min(entry.out_types.len());
+    if !p_out_types.is_null() {
+        for (i, &ty) in entry.out_types[..out_n].iter().enumerate() {
+            p_out_types.add(i).write_unaligned(ty);
+        }
     }
-    std::ptr::write_unaligned(pul_output_types_supplied, out_n as u32);
+    pul_output_types_supplied.write_unaligned(out_n as u32);
     S_OK
 }
 
@@ -814,6 +819,54 @@ mod tests {
     use super::*;
     use crate::com::com_call_release;
     use crate::strings::to_wide_z;
+
+    #[test]
+    fn dmo_unaligned_init_and_free_preserve_format_length() {
+        unsafe {
+            let mut bytes = [0x55u8; 90];
+            let mt = bytes.as_mut_ptr().add(1).cast::<DmoMediaType>();
+            assert_eq!(MoInitMediaType(mt, 0), S_OK);
+            assert!(bytes[1..89].iter().all(|&b| b == 0));
+            assert_eq!((bytes[0], bytes[89]), (0x55, 0x55));
+            assert_eq!(MoInitMediaType(mt, 37), S_OK);
+            assert!(!mt.read_unaligned().pb_format.is_null());
+            assert_eq!(MoFreeMediaType(mt), S_OK);
+            assert_eq!(MoFreeMediaType(mt), S_OK);
+            let mut copy = DmoMediaType::default();
+            assert_eq!(MoCopyMediaType(&mut copy, mt), S_OK);
+            assert_eq!(copy.cb_format, 37);
+            assert!(copy.pb_format.is_null());
+        }
+    }
+
+    #[test]
+    fn dmo_registry_count_queries_and_long_names_do_not_truncate() {
+        unsafe {
+            let id = guid("90bb5de7-057c-442f-890e-bea4df971b4a");
+            let category = guid("5a1f66fd-9641-498a-8dca-f1a322501dea");
+            let name = to_wide_z(&"N".repeat(80));
+            let types = vec![DmoPartialMediaType::default(); 4097];
+            assert_eq!(
+                DMORegister(name.as_ptr(), &id, &category, 0, 4097, types.as_ptr(), 1, types.as_ptr()),
+                S_OK
+            );
+            let mut output = [0x5555u16; 81];
+            assert_eq!(DMOGetName(&id, output.as_mut_ptr()), S_FALSE);
+            assert_eq!((output[0], output[1], output[80]), (0, 0x5555, 0x5555));
+            let mut bytes = [0x55u8; 10];
+            let supplied = bytes.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(
+                DMOGetTypes(&id, 5000, supplied, std::ptr::null_mut(),
+                            2, supplied.add(1), std::ptr::null_mut()),
+                S_OK
+            );
+            assert_eq!(supplied.read_unaligned(), 4097);
+            assert_eq!(supplied.add(1).read_unaligned(), 1);
+            assert_eq!((bytes[0], bytes[9]), (0x55, 0x55));
+            assert_eq!(read_partial_types(types.as_ptr(), u32::MAX).unwrap_err(), E_INVALIDARG);
+            assert_eq!(DMOUnregister(&id, &category), S_OK);
+        }
+    }
 
     #[test]
     fn media_type_lifecycle_and_duplicate() {

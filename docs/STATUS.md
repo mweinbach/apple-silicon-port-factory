@@ -15,7 +15,7 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 <!-- opsdb:catalog -->
 
 - x86-64 operations — 58 families (57 JIT_ARM64, 1 TRAP_BOUNDARY), 1049 distinct mnemonics, 5995 cataloged vectors.
-- Win32 — 19710 exports across 527 DLLs (19710 real, 0 partial, 0 stub, 0 failing).
+- Win32 — 23944 exports across 537 DLLs (23944 real, 0 partial, 0 stub, 0 failing).
 - Stub inventory — 0 sites across 0 DLLs.
 - A64 emitter — 1196 test words checked against 4743 encoding forms.
 
@@ -24,6 +24,13 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 `cargo opsdb -- doctor` verifies these counts. The tiers and vector counts are catalog
 metadata. Win32 `real` means the source scanner found no stub marker
 in the implementation. Individual API behavior still needs a guest test.
+
+### Windows API bindings
+
+The [Wine 12.0-rc2 pass](WINE_BINDINGS.md) added direct tables for SHCore, SHLWAPI, WinINet,
+Userenv, Comctl32 and five XInput variants. The export test compares name and ordinal
+resolution with the catalog. Two Windows guest programs exercise selected calls across the
+x64 ABI. Services that require an unavailable backend can still return a documented error.
 
 ### Diagnostics delivered in #11 and #12
 

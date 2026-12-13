@@ -8,6 +8,262 @@ use crate::teb;
 use crate::types::*;
 use std::ffi::c_void;
 
+#[path = "ntdll/atom.rs"]
+mod atom;
+// @exports RtlAddAtomToAtomTable RtlCreateAtomTable RtlDeleteAtomFromAtomTable RtlDestroyAtomTable
+// @exports RtlEmptyAtomTable RtlLookupAtomInAtomTable RtlPinAtomInAtomTable RtlQueryAtomInAtomTable
+pub use self::atom::{
+    RtlAddAtomToAtomTable, RtlCreateAtomTable, RtlDeleteAtomFromAtomTable, RtlDestroyAtomTable,
+    RtlEmptyAtomTable, RtlLookupAtomInAtomTable, RtlPinAtomInAtomTable, RtlQueryAtomInAtomTable,
+};
+
+#[path = "ntdll/bitmap.rs"]
+mod bitmap;
+// @exports RtlInitializeBitMap RtlSetAllBits RtlClearAllBits RtlSetBits RtlClearBits RtlAreBitsSet
+// @exports RtlAreBitsClear RtlNumberOfSetBits RtlNumberOfClearBits RtlFindLeastSignificantBit
+// @exports RtlFindMostSignificantBit RtlFindSetBits RtlFindClearBits RtlFindSetBitsAndClear
+// @exports RtlFindClearBitsAndSet RtlFindNextForwardRunSet RtlFindNextForwardRunClear
+// @exports RtlFindLastBackwardRunSet RtlFindLastBackwardRunClear RtlFindSetRuns RtlFindClearRuns
+// @exports RtlFindLongestRunSet RtlFindLongestRunClear
+pub use self::bitmap::{
+    RtlAreBitsClear, RtlAreBitsSet, RtlBitmap, RtlBitmapRun, RtlClearAllBits, RtlClearBits,
+    RtlFindClearBits, RtlFindClearBitsAndSet, RtlFindClearRuns, RtlFindLastBackwardRunClear,
+    RtlFindLastBackwardRunSet, RtlFindLeastSignificantBit, RtlFindLongestRunClear, RtlFindLongestRunSet,
+    RtlFindMostSignificantBit, RtlFindNextForwardRunClear, RtlFindNextForwardRunSet, RtlFindSetBits,
+    RtlFindSetBitsAndClear, RtlFindSetRuns, RtlInitializeBitMap, RtlNumberOfClearBits, RtlNumberOfSetBits,
+    RtlSetAllBits, RtlSetBits,
+};
+
+#[path = "ntdll/codepage.rs"]
+mod codepage;
+// @exports RtlAnsiCharToUnicodeChar RtlAnsiStringToUnicodeSize RtlAnsiStringToUnicodeString
+// @exports RtlEqualComputerName RtlEqualDomainName RtlMultiByteToUnicodeN RtlMultiByteToUnicodeSize
+// @exports RtlOemStringToUnicodeSize RtlOemStringToUnicodeString RtlOemToUnicodeN RtlUTF8ToUnicodeN
+// @exports RtlUnicodeStringToAnsiSize RtlUnicodeStringToAnsiString RtlUnicodeStringToOemSize
+// @exports RtlUnicodeStringToOemString RtlUnicodeToMultiByteN RtlUnicodeToMultiByteSize
+// @exports RtlUnicodeToOemN RtlUnicodeToUTF8N RtlUpcaseUnicodeStringToAnsiString
+// @exports RtlUpcaseUnicodeStringToCountedOemString RtlUpcaseUnicodeStringToOemString
+// @exports RtlUpcaseUnicodeToMultiByteN RtlUpcaseUnicodeToOemN RtlxAnsiStringToUnicodeSize
+// @exports RtlxOemStringToUnicodeSize RtlxUnicodeStringToAnsiSize RtlxUnicodeStringToOemSize
+pub use self::codepage::{
+    RtlAnsiCharToUnicodeChar, RtlAnsiStringToUnicodeSize, RtlAnsiStringToUnicodeString,
+    RtlEqualComputerName, RtlEqualDomainName, RtlMultiByteToUnicodeN, RtlMultiByteToUnicodeSize,
+    RtlOemStringToUnicodeSize, RtlOemStringToUnicodeString, RtlOemToUnicodeN, RtlUTF8ToUnicodeN,
+    RtlUnicodeStringToAnsiSize, RtlUnicodeStringToAnsiString, RtlUnicodeStringToOemSize,
+    RtlUnicodeStringToOemString, RtlUnicodeToMultiByteN, RtlUnicodeToMultiByteSize, RtlUnicodeToOemN,
+    RtlUnicodeToUTF8N, RtlUpcaseUnicodeStringToAnsiString, RtlUpcaseUnicodeStringToCountedOemString,
+    RtlUpcaseUnicodeStringToOemString, RtlUpcaseUnicodeToMultiByteN, RtlUpcaseUnicodeToOemN,
+    RtlxAnsiStringToUnicodeSize, RtlxOemStringToUnicodeSize, RtlxUnicodeStringToAnsiSize,
+    RtlxUnicodeStringToOemSize,
+};
+
+#[path = "ntdll/compression.rs"]
+mod compression;
+// @exports RtlCompressBuffer RtlDecompressBuffer RtlDecompressFragment
+// @exports RtlGetCompressionWorkSpaceSize
+pub use self::compression::{
+    RtlCompressBuffer, RtlDecompressBuffer, RtlDecompressFragment, RtlGetCompressionWorkSpaceSize,
+};
+
+#[path = "ntdll/environment.rs"]
+mod environment;
+// @exports RtlCreateEnvironment RtlDestroyEnvironment RtlQueryEnvironmentVariable RtlQueryEnvironmentVariable_U
+// @exports RtlSetEnvironmentVariable RtlExpandEnvironmentStrings RtlExpandEnvironmentStrings_U
+pub use self::environment::{
+    RtlCreateEnvironment, RtlDestroyEnvironment, RtlExpandEnvironmentStrings, RtlExpandEnvironmentStrings_U,
+    RtlQueryEnvironmentVariable, RtlQueryEnvironmentVariable_U, RtlSetEnvironmentVariable,
+};
+
+#[path = "ntdll/handle_table.rs"]
+mod handle_table;
+// @exports RtlAllocateHandle RtlDestroyHandleTable RtlFreeHandle RtlInitializeHandleTable
+// @exports RtlIsValidHandle RtlIsValidIndexHandle
+pub use self::handle_table::{
+    RtlAllocateHandle, RtlDestroyHandleTable, RtlFreeHandle, RtlInitializeHandleTable,
+    RtlIsValidHandle, RtlIsValidIndexHandle,
+};
+
+#[path = "ntdll/images.rs"]
+mod images;
+// @exports RtlAddressInSectionTable RtlImageDirectoryEntryToData RtlImageNtHeader
+// @exports RtlImageRvaToSection RtlImageRvaToVa
+pub use self::images::{
+    RtlAddressInSectionTable, RtlImageDirectoryEntryToData, RtlImageNtHeader, RtlImageRvaToSection,
+    RtlImageRvaToVa,
+};
+
+#[path = "ntdll/integer.rs"]
+mod integer;
+// @exports RtlCharToInteger RtlUnicodeStringToInteger RtlIntegerToChar RtlLargeIntegerToChar
+// @exports RtlIntegerToUnicodeString RtlInt64ToUnicodeString RtlComputeCrc32 RtlUniform
+pub use self::integer::{
+    RtlCharToInteger, RtlComputeCrc32, RtlInt64ToUnicodeString, RtlIntegerToChar, RtlIntegerToUnicodeString,
+    RtlLargeIntegerToChar, RtlUnicodeStringToInteger, RtlUniform,
+};
+
+#[path = "ntdll/rtl_ip.rs"]
+mod rtl_ip;
+// @exports RtlIpv4AddressToStringA RtlIpv4AddressToStringExA RtlIpv4AddressToStringExW
+// @exports RtlIpv4AddressToStringW RtlIpv4StringToAddressA RtlIpv4StringToAddressExA
+// @exports RtlIpv4StringToAddressExW RtlIpv4StringToAddressW RtlIpv6AddressToStringA
+// @exports RtlIpv6AddressToStringExA RtlIpv6AddressToStringExW RtlIpv6AddressToStringW
+// @exports RtlIpv6StringToAddressA RtlIpv6StringToAddressExA RtlIpv6StringToAddressExW
+// @exports RtlIpv6StringToAddressW
+pub use self::rtl_ip::{
+    RtlIpv4AddressToStringA, RtlIpv4AddressToStringExA, RtlIpv4AddressToStringExW,
+    RtlIpv4AddressToStringW, RtlIpv4StringToAddressA, RtlIpv4StringToAddressExA,
+    RtlIpv4StringToAddressExW, RtlIpv4StringToAddressW, RtlIpv6AddressToStringA,
+    RtlIpv6AddressToStringExA, RtlIpv6AddressToStringExW, RtlIpv6AddressToStringW,
+    RtlIpv6StringToAddressA, RtlIpv6StringToAddressExA, RtlIpv6StringToAddressExW,
+    RtlIpv6StringToAddressW,
+};
+
+#[path = "ntdll/rtl_locale.rs"]
+mod rtl_locale;
+// @exports RtlGetProcessPreferredUILanguages RtlGetSystemPreferredUILanguages
+// @exports RtlGetThreadPreferredUILanguages RtlGetUserPreferredUILanguages RtlIdnToAscii
+// @exports RtlIdnToNameprepUnicode RtlIdnToUnicode RtlIsNormalizedString RtlIsValidLocaleName
+// @exports RtlLcidToLocaleName RtlLocaleNameToLcid RtlNormalizeString
+// @exports RtlSetProcessPreferredUILanguages RtlSetThreadPreferredUILanguages
+// @exports RtlpQueryDefaultUILanguage
+pub use self::rtl_locale::{
+    RtlGetProcessPreferredUILanguages, RtlGetSystemPreferredUILanguages,
+    RtlGetThreadPreferredUILanguages, RtlGetUserPreferredUILanguages, RtlIdnToAscii,
+    RtlIdnToNameprepUnicode, RtlIdnToUnicode, RtlIsNormalizedString, RtlIsValidLocaleName,
+    RtlLcidToLocaleName, RtlLocaleNameToLcid, RtlNormalizeString, RtlSetProcessPreferredUILanguages,
+    RtlSetThreadPreferredUILanguages, RtlpQueryDefaultUILanguage,
+};
+
+#[path = "ntdll/rtl_path.rs"]
+mod rtl_path;
+// @exports RtlDetermineDosPathNameType_U RtlDoesFileExists_U RtlDosPathNameToNtPathName_U
+// @exports RtlDosPathNameToRelativeNtPathName_U RtlDosPathNameToRelativeNtPathName_U_WithStatus
+// @exports RtlDosSearchPath_U RtlGetCurrentDirectory_U RtlGetFullPathName_U RtlGetFullPathName_UEx
+// @exports RtlGetLongestNtPathLength RtlIsDosDeviceName_U RtlIsNameLegalDOS8Dot3
+// @exports RtlSetCurrentDirectory_U
+pub use self::rtl_path::{
+    RtlDetermineDosPathNameType_U, RtlDoesFileExists_U, RtlDosPathNameToNtPathName_U,
+    RtlDosPathNameToRelativeNtPathName_U, RtlDosPathNameToRelativeNtPathName_U_WithStatus,
+    RtlDosSearchPath_U, RtlGetCurrentDirectory_U, RtlGetFullPathName_U, RtlGetFullPathName_UEx,
+    RtlGetLongestNtPathLength, RtlIsDosDeviceName_U, RtlIsNameLegalDOS8Dot3, RtlSetCurrentDirectory_U,
+};
+
+#[path = "ntdll/rtl_pool.rs"]
+mod rtl_pool;
+// @exports RtlCreateTimer RtlCreateTimerQueue RtlDeleteTimer RtlDeleteTimerQueueEx RtlDeregisterWait
+// @exports RtlDeregisterWaitEx RtlQueueWorkItem RtlRegisterWait RtlUpdateTimer
+pub use self::rtl_pool::{
+    RtlCreateTimer, RtlCreateTimerQueue, RtlDeleteTimer, RtlDeleteTimerQueueEx, RtlDeregisterWait,
+    RtlDeregisterWaitEx, RtlQueueWorkItem, RtlRegisterWait, RtlUpdateTimer,
+};
+
+#[path = "ntdll/rtl_sid.rs"]
+mod rtl_sid;
+// @exports RtlAllocateAndInitializeSid RtlAreAllAccessesGranted RtlAreAnyAccessesGranted
+// @exports RtlConvertSidToUnicodeString RtlCopyLuid RtlCopyLuidAndAttributesArray RtlCopySid
+// @exports RtlEqualLuid RtlEqualPrefixSid RtlEqualSid RtlFreeSid RtlIdentifierAuthoritySid
+// @exports RtlInitializeSid RtlLengthRequiredSid RtlLengthSid RtlMapGenericMask
+// @exports RtlSubAuthorityCountSid RtlSubAuthoritySid RtlValidSid
+pub use self::rtl_sid::{
+    RtlAllocateAndInitializeSid, RtlAreAllAccessesGranted, RtlAreAnyAccessesGranted,
+    RtlConvertSidToUnicodeString, RtlCopyLuid, RtlCopyLuidAndAttributesArray, RtlCopySid,
+    RtlEqualLuid, RtlEqualPrefixSid, RtlEqualSid, RtlFreeSid, RtlIdentifierAuthoritySid,
+    RtlInitializeSid, RtlLengthRequiredSid, RtlLengthSid, RtlMapGenericMask, RtlSubAuthorityCountSid,
+    RtlSubAuthoritySid, RtlValidSid,
+};
+
+#[path = "ntdll/rtl_strings.rs"]
+mod rtl_strings;
+// @exports RtlInitString RtlInitAnsiStringEx RtlInitUnicodeStringEx RtlFreeAnsiString RtlFreeOemString
+// @exports RtlCopyString RtlAppendAsciizToString RtlAppendStringToString RtlAppendUnicodeStringToString
+// @exports RtlEraseUnicodeString RtlDuplicateUnicodeString RtlCreateUnicodeString
+// @exports RtlCreateUnicodeStringFromAsciiz RtlIsTextUnicode
+// @exports RtlUpperChar RtlUpperString RtlCompareString RtlEqualString RtlPrefixString
+// @exports RtlCompareUnicodeStrings RtlCompareUnicodeString RtlEqualUnicodeString RtlPrefixUnicodeString
+// @exports RtlUpcaseUnicodeChar RtlDowncaseUnicodeChar RtlUpcaseUnicodeString RtlDowncaseUnicodeString
+// @exports RtlHashUnicodeString RtlGUIDFromString RtlStringFromGUID
+pub use self::rtl_strings::{
+    RtlAppendAsciizToString, RtlAppendStringToString, RtlAppendUnicodeStringToString, RtlCompareString,
+    RtlCompareUnicodeString, RtlCompareUnicodeStrings, RtlCopyString, RtlCreateUnicodeString,
+    RtlCreateUnicodeStringFromAsciiz, RtlDowncaseUnicodeChar, RtlDowncaseUnicodeString,
+    RtlDuplicateUnicodeString, RtlEqualString, RtlEqualUnicodeString, RtlEraseUnicodeString,
+    RtlFreeAnsiString, RtlFreeOemString, RtlGUIDFromString, RtlHashUnicodeString, RtlInitAnsiStringEx,
+    RtlInitString, RtlInitUnicodeStringEx, RtlIsTextUnicode, RtlPrefixString, RtlPrefixUnicodeString,
+    RtlStringFromGUID, RtlUpcaseUnicodeChar, RtlUpcaseUnicodeString, RtlUpperChar, RtlUpperString,
+};
+
+#[path = "ntdll/rtl_sync.rs"]
+mod rtl_sync;
+// @exports RtlBarrier RtlDeleteBarrier RtlFirstEntrySList RtlInitBarrier RtlInitializeConditionVariable
+// @exports RtlInitializeCriticalSectionEx RtlInitializeSListHead RtlInterlockedFlushSList
+// @exports RtlInterlockedPopEntrySList RtlInterlockedPushEntrySList RtlInterlockedPushListSList
+// @exports RtlInterlockedPushListSListEx RtlIsCriticalSectionLocked RtlQueryDepthSList
+// @exports RtlRunOnceBeginInitialize RtlRunOnceComplete RtlRunOnceExecuteOnce RtlRunOnceInitialize
+// @exports RtlSetCriticalSectionSpinCount RtlSleepConditionVariableCS RtlSleepConditionVariableSRW
+// @exports RtlTryAcquireSRWLockExclusive RtlTryAcquireSRWLockShared RtlWaitOnAddress RtlWakeAddressAll
+// @exports RtlWakeAddressSingle RtlWakeAllConditionVariable RtlWakeConditionVariable
+pub use self::rtl_sync::{
+    RtlBarrier, RtlDeleteBarrier, RtlFirstEntrySList, RtlInitBarrier, RtlInitializeConditionVariable,
+    RtlInitializeCriticalSectionEx, RtlInitializeSListHead, RtlInterlockedFlushSList,
+    RtlInterlockedPopEntrySList, RtlInterlockedPushEntrySList, RtlInterlockedPushListSList,
+    RtlInterlockedPushListSListEx, RtlIsCriticalSectionLocked, RtlQueryDepthSList,
+    RtlRunOnceBeginInitialize, RtlRunOnceComplete, RtlRunOnceExecuteOnce, RtlRunOnceInitialize,
+    RtlSetCriticalSectionSpinCount, RtlSleepConditionVariableCS, RtlSleepConditionVariableSRW,
+    RtlTryAcquireSRWLockExclusive, RtlTryAcquireSRWLockShared, RtlWaitOnAddress, RtlWakeAddressAll,
+    RtlWakeAddressSingle, RtlWakeAllConditionVariable, RtlWakeConditionVariable,
+};
+
+#[path = "ntdll/rtl_thread.rs"]
+mod rtl_thread;
+// @exports RtlDecodePointer RtlDecodeSystemPointer RtlEncodePointer RtlEncodeSystemPointer
+// @exports RtlFlsAlloc RtlFlsFree RtlFlsGetValue RtlFlsSetValue RtlGetCurrentProcessorNumberEx
+// @exports RtlGetFrame RtlGetLastNtStatus RtlGetNtGlobalFlags RtlGetNtProductType RtlGetProcessHeaps
+// @exports RtlGetProductInfo RtlGetThreadErrorMode RtlIsCurrentProcess RtlIsCurrentThread
+// @exports RtlPopFrame RtlPushFrame RtlRestoreLastWin32Error
+// @exports RtlSetLastWin32ErrorAndNtStatusFromNtStatus RtlSetThreadErrorMode
+pub use self::rtl_thread::{
+    RtlDecodePointer, RtlDecodeSystemPointer, RtlEncodePointer, RtlEncodeSystemPointer, RtlFlsAlloc,
+    RtlFlsFree, RtlFlsGetValue, RtlFlsSetValue, RtlGetCurrentProcessorNumberEx, RtlGetFrame,
+    RtlGetLastNtStatus, RtlGetNtGlobalFlags, RtlGetNtProductType, RtlGetProcessHeaps,
+    RtlGetProductInfo, RtlGetThreadErrorMode, RtlIsCurrentProcess, RtlIsCurrentThread, RtlPopFrame,
+    RtlPushFrame, RtlRestoreLastWin32Error, RtlSetLastWin32ErrorAndNtStatusFromNtStatus,
+    RtlSetThreadErrorMode,
+};
+
+#[path = "ntdll/rtl_time.rs"]
+mod rtl_time;
+// @exports NtGetTickCount RtlQueryUnbiasedInterruptTime RtlTimeFieldsToTime RtlTimeToTimeFields
+// @exports RtlTimeToElapsedTimeFields RtlTimeToSecondsSince1970 RtlTimeToSecondsSince1980
+// @exports RtlSecondsSince1970ToTime RtlSecondsSince1980ToTime RtlGetSystemTimePrecise
+// @exports RtlSystemTimeToLocalTime RtlLocalTimeToSystemTime RtlQueryTimeZoneInformation
+// @exports RtlQueryDynamicTimeZoneInformation
+pub use self::rtl_time::{
+    NtGetTickCount, RtlGetSystemTimePrecise, RtlLocalTimeToSystemTime, RtlQueryDynamicTimeZoneInformation,
+    RtlQueryTimeZoneInformation, RtlQueryUnbiasedInterruptTime, RtlSecondsSince1970ToTime,
+    RtlSecondsSince1980ToTime, RtlSystemTimeToLocalTime, RtlTimeFieldsToTime, RtlTimeToElapsedTimeFields,
+    RtlTimeToSecondsSince1970, RtlTimeToSecondsSince1980, RtlTimeToTimeFields, TimeFields,
+};
+
+#[path = "ntdll/trees.rs"]
+mod trees;
+// @exports RtlSubtreePredecessor RtlSubtreeSuccessor RtlRealPredecessor RtlRealSuccessor RtlSplay
+// @exports RtlDeleteNoSplay RtlDelete RtlInitializeGenericTable RtlNumberGenericTableElements
+// @exports RtlIsGenericTableEmpty RtlInsertElementGenericTable RtlLookupElementGenericTable
+// @exports RtlDeleteElementGenericTable RtlEnumerateGenericTableWithoutSplaying RtlEnumerateGenericTable
+// @exports RtlGetElementGenericTable
+pub use self::trees::{
+    GenericTable, RtlDelete, RtlDeleteElementGenericTable, RtlDeleteNoSplay, RtlEnumerateGenericTable,
+    RtlEnumerateGenericTableWithoutSplaying, RtlGetElementGenericTable, RtlInitializeGenericTable,
+    RtlInsertElementGenericTable, RtlIsGenericTableEmpty, RtlLookupElementGenericTable,
+    RtlNumberGenericTableElements, RtlRealPredecessor, RtlRealSuccessor, RtlSplay, RtlSubtreePredecessor,
+    RtlSubtreeSuccessor, SplayLinks,
+};
+
+// Wine 12.0-rc2 dlls/ntdll/loader.c exposes these API-set queries directly.
+// Share the runtime's schema and the exact guest-callable function addresses.
+// @exports ApiSetQueryApiSetPresence ApiSetQueryApiSetPresenceEx
+pub use crate::misc::apisetschema::{ApiSetQueryApiSetPresence, ApiSetQueryApiSetPresenceEx};
+
 pub static EXPORTS: &[crate::Export] = include!(concat!(env!("OUT_DIR"), "/ntdll_exports.rs"));
 
 pub const STATUS_SUCCESS: NTSTATUS = 0;
@@ -55,6 +311,8 @@ pub const STATUS_NOT_A_DIRECTORY: NTSTATUS = 0xC000_0103u32 as i32;
 pub const STATUS_INVALID_ADDRESS: NTSTATUS = 0xC000_0141u32 as i32;
 pub const STATUS_PORT_NOT_SET: NTSTATUS = 0xC000_0353u32 as i32;
 
+const VER_NT_WORKSTATION: u8 = 1;
+
 /// RTL_OSVERSIONINFOW / RTL_OSVERSIONINFOEXW.
 pub unsafe extern "win64" fn RtlGetVersion(v: *mut u32) -> NTSTATUS {
     if v.is_null() {
@@ -71,7 +329,7 @@ pub unsafe extern "win64" fn RtlGetVersion(v: *mut u32) -> NTSTATUS {
         std::ptr::write_unaligned(p.add(276) as *mut u16, 0u16); // wServicePackMajor
         std::ptr::write_unaligned(p.add(278) as *mut u16, 0u16); // wServicePackMinor
         std::ptr::write_unaligned(p.add(280) as *mut u16, 0x100u16); // VER_SUITE_SINGLEUSERTS
-        *p.add(282) = 1; // VER_NT_WORKSTATION
+        *p.add(282) = VER_NT_WORKSTATION;
         *p.add(283) = 0; // wReserved
     }
     STATUS_SUCCESS
@@ -106,7 +364,7 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0xC000_0005 => err::ERROR_NOACCESS,
         0xC000_0008 => err::ERROR_INVALID_HANDLE,
         0xC000_000B => err::ERROR_INVALID_PARAMETER, // STATUS_INVALID_CID
-        0xC000_000D => err::ERROR_INVALID_PARAMETER,
+        0xC000_000D | 0xC000_00EF..=0xC000_00FA => err::ERROR_INVALID_PARAMETER,
         0xC000_000F => err::ERROR_FILE_NOT_FOUND, // STATUS_NO_SUCH_FILE
         0xC000_0010 => err::ERROR_INVALID_FUNCTION, // STATUS_INVALID_DEVICE_REQUEST
         0xC000_0011 => err::ERROR_HANDLE_EOF,
@@ -126,6 +384,9 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0xC000_0047 => err::ERROR_TOO_MANY_POSTS,
         0xC000_0049 => err::ERROR_INVALID_PARAMETER, // STATUS_SECTION_NOT_IMAGE
         0xC000_0061 => err::ERROR_PRIVILEGE_NOT_HELD,
+        0xC000_0716 => err::ERROR_INVALID_NAME, // STATUS_INVALID_IDN_NORMALIZATION
+        0xC000_0717 => err::ERROR_NO_UNICODE_TRANSLATION,
+        0xC000_0078 => 1337, // STATUS_INVALID_SID -> ERROR_INVALID_SID
         0xC000_0098 => 1006, // STATUS_FILE_INVALID -> ERROR_FILE_INVALID
         0xC000_009D => 1167, // STATUS_DEVICE_NOT_CONNECTED -> ERROR_DEVICE_NOT_CONNECTED
         0xC000_00BB => err::ERROR_NOT_SUPPORTED,
@@ -1105,6 +1366,22 @@ pub unsafe extern "win64" fn RtlSizeHeap(_h: HANDLE, _flags: u32, p: *mut c_void
 }
 
 // Memory
+// Wine 12.0-rc2 dlls/ntdll/string.c and ntdll.spec. Copyright 2000
+// Alexandre Julliard and Jon Griffiths, 2003 Thomas Mertes. LGPL-2.1-or-later.
+// @exports RtlCopyMemoryNonTemporal
+pub use self::RtlCopyMemory as RtlCopyMemoryNonTemporal;
+
+pub unsafe extern "win64" fn RtlFillMemoryUlong(dst: *mut u32, len: u32, value: u32) {
+    for i in 0..len as usize / 4 {
+        dst.add(i).write_unaligned(value);
+    }
+}
+
+pub unsafe extern "win64" fn RtlCompareMemoryUlong(src: *const u32, len: usize, value: u32) -> usize {
+    let words = len / 4;
+    (0..words).find(|&i| src.add(i).read_unaligned() != value).unwrap_or(words) * 4
+}
+
 pub unsafe extern "win64" fn RtlZeroMemory(d: *mut u8, n: usize) {
     std::ptr::write_bytes(d, 0, n)
 }
@@ -1152,6 +1429,18 @@ pub unsafe extern "win64" fn RtlInitUnicodeString(us: *mut UNICODE_STRING, s: LP
     );
 }
 
+// Output-only string descriptors may have an uninitialized Length. Read only
+// MaximumLength and Buffer until the operation publishes the new length.
+unsafe fn output_unicode(dst: *mut UNICODE_STRING) -> UNICODE_STRING {
+    UNICODE_STRING {
+        len: 0,
+        max: std::ptr::addr_of!((*dst).max).read_unaligned(),
+        buf: std::ptr::addr_of!((*dst).buf).read_unaligned(),
+    }
+}
+
+pub(crate) use crate::strings::wupper as upcase_unit;
+
 pub unsafe extern "win64" fn RtlFreeUnicodeString(us: *mut UNICODE_STRING) {
     if us.is_null() {
         return;
@@ -1196,82 +1485,13 @@ pub unsafe extern "win64" fn RtlInitAnsiString(dest: *mut ANSI_STRING, src: LPCS
     );
 }
 
-pub unsafe extern "win64" fn RtlAnsiStringToUnicodeString(
-    dest: *mut UNICODE_STRING,
-    src: *const ANSI_STRING,
-    allocate_dest: u8,
-) -> NTSTATUS {
-    if dest.is_null() || src.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let src_val = std::ptr::read_unaligned(src);
-    let src_len = src_val.len as usize;
-    if src_len > 0 && src_val.buf.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let raw_bytes = if src_len == 0 {
-        &[][..]
-    } else {
-        std::slice::from_raw_parts(src_val.buf as *const u8, src_len)
-    };
-    let utf16: Vec<u16> = String::from_utf8_lossy(raw_bytes).encode_utf16().collect();
-    let Some(byte_len) = utf16.len().checked_mul(2) else {
-        return STATUS_BUFFER_OVERFLOW;
-    };
-    let Some(need_max) = byte_len.checked_add(2) else {
-        return STATUS_BUFFER_OVERFLOW;
-    };
-    if need_max > u16::MAX as usize {
-        return STATUS_BUFFER_OVERFLOW;
-    }
-
-    if allocate_dest != 0 {
-        let buf = heap::alloc(need_max, false) as *mut u16;
-        if buf.is_null() {
-            return STATUS_NO_MEMORY;
-        }
-        if byte_len > 0 {
-            std::ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, buf as *mut u8, byte_len);
-        }
-        std::ptr::write_unaligned((buf as *mut u8).add(byte_len) as *mut u16, 0);
-        std::ptr::write_unaligned(
-            dest,
-            UNICODE_STRING {
-                len: byte_len as u16,
-                max: need_max as u16,
-                buf,
-            },
-        );
-        return STATUS_SUCCESS;
-    }
-
-    let mut dst_val = std::ptr::read_unaligned(dest);
-    if (dst_val.max as usize) < need_max {
-        return STATUS_BUFFER_OVERFLOW;
-    }
-    if dst_val.buf.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if byte_len > 0 {
-        std::ptr::copy_nonoverlapping(
-            utf16.as_ptr() as *const u8,
-            dst_val.buf as *mut u8,
-            byte_len,
-        );
-    }
-    std::ptr::write_unaligned((dst_val.buf as *mut u8).add(byte_len) as *mut u16, 0);
-    dst_val.len = byte_len as u16;
-    std::ptr::write_unaligned(dest, dst_val);
-    STATUS_SUCCESS
-}
-
 static RAND_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub unsafe extern "win64" fn RtlRandomEx(seed: *mut u32) -> u32 {
-    let s = if seed.is_null() { RAND_STATE.load(std::sync::atomic::Ordering::Relaxed) } else { *seed };
+    let s = if seed.is_null() { RAND_STATE.load(std::sync::atomic::Ordering::Relaxed) } else { seed.read_unaligned() };
     let n = s.wrapping_mul(0x7FFF_FFED).wrapping_add(0x7FFF_FFC3) % 0x7FFF_FFFF;
     if !seed.is_null() {
-        *seed = n;
+        seed.write_unaligned(n);
     } else {
         RAND_STATE.store(n, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1443,11 +1663,11 @@ pub unsafe extern "win64" fn NtCommitTransaction(txn: HANDLE, _wait: u8) -> NTST
     STATUS_NOT_IMPLEMENTED
 }
 
-pub unsafe extern "win64" fn RtlQueryPerformanceCounter(out: *mut i64) -> u8 {
-    crate::kernel32::time::QueryPerformanceCounter(out) as u8
+pub unsafe extern "win64" fn RtlQueryPerformanceCounter(out: *mut i64) -> i32 {
+    crate::kernel32::time::QueryPerformanceCounter(out)
 }
-pub unsafe extern "win64" fn RtlQueryPerformanceFrequency(out: *mut i64) -> u8 {
-    crate::kernel32::time::QueryPerformanceFrequency(out) as u8
+pub unsafe extern "win64" fn RtlQueryPerformanceFrequency(out: *mut i64) -> i32 {
+    crate::kernel32::time::QueryPerformanceFrequency(out)
 }
 
 pub unsafe extern "win64" fn RtlIsProcessorFeaturePresent(f: u32) -> u8 {
@@ -4890,6 +5110,32 @@ pub(crate) unsafe fn nt_wait_for_multiple_objects32(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_set_queries_are_direct_ntdll_exports_with_the_schema_entry_addresses() {
+        for (name, expected) in [
+            ("ApiSetQueryApiSetPresence", ApiSetQueryApiSetPresence as *const ()),
+            ("ApiSetQueryApiSetPresenceEx", ApiSetQueryApiSetPresenceEx as *const ()),
+        ] {
+            let direct = EXPORTS.iter().find(|entry| entry.name == name).unwrap();
+            assert_eq!(direct.ptr.0, expected);
+            assert_eq!(crate::lookup("ntdll.dll", name), Some(expected));
+            assert_eq!(crate::lookup("apisetschema.dll", name), Some(expected));
+        }
+    }
+
+    #[test]
+    fn ulong_memory_helpers_ignore_partial_words_on_odd_addresses() {
+        unsafe {
+            let mut raw = [0xcdu8; 14];
+            let p = raw.as_mut_ptr().add(1).cast::<u32>();
+            RtlFillMemoryUlong(p, 11, 0x1234_5678);
+            assert_eq!(RtlCompareMemoryUlong(p, 12, 0x1234_5678), 8);
+            assert_eq!(RtlCompareMemoryUlong(p, 7, 0x1234_5678), 4);
+            assert_eq!(raw[0], 0xcd);
+            assert_eq!(&raw[9..], &[0xcd; 5]);
+        }
+    }
 
     #[test]
     fn nt_create_map_unmap_section_roundtrip() {

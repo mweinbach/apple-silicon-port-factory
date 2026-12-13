@@ -387,7 +387,7 @@ fn aligned_and_2d_media_buffer_top_down_and_bottom_up() {
         assert_eq!(is_contig(bu2d, &mut cflag), S_OK);
         assert_eq!(cflag, FALSE);
         assert_eq!(is_contig(td2d, &mut cflag), S_OK);
-        assert_eq!(cflag, TRUE);
+        assert_eq!(cflag, FALSE);
 
         let mut clen = 0u32;
         assert_eq!(get_clen(bu2d, &mut clen), S_OK);
@@ -401,9 +401,10 @@ fn aligned_and_2d_media_buffer_top_down_and_bottom_up() {
         let mut start = std::ptr::null_mut();
         let mut blen = 0u32;
         assert_eq!(lock2d_sz(bu2d, 0, &mut scan0, &mut pitch, &mut start, &mut blen), S_OK);
-        assert_eq!(pitch, -16);
-        assert_eq!(blen, 48);
-        assert_eq!(scan0, start.add(32));
+        assert_eq!(pitch, -64);
+        assert_eq!(blen, 192);
+        assert_eq!((start as usize) % 64, 0);
+        assert_eq!(scan0, start.add(128));
         assert_eq!(std::slice::from_raw_parts(scan0, 16), &src[0..16]);
         assert_eq!(std::slice::from_raw_parts(start, 16), &src[32..48]);
         assert_eq!(unlock2d(bu2d), S_OK);
@@ -1664,6 +1665,7 @@ fn mft_enum_ex_empty_and_registered_activate() {
         mft_enum::register_test_mft(mft_enum::RegisteredMft {
             clsid: test_clsid,
             category: cat,
+            adapter_luid: None,
             friendly_name: "Test H264 Decoder".to_string(),
             flags: mft_enum::MFT_ENUM_FLAG_SYNCMFT | mft_enum::MFT_ENUM_FLAG_LOCALMFT,
             input_types: vec![in_info],
@@ -2630,15 +2632,23 @@ fn mfplat_serial_work_queues_timers_cancel_local_mft_and_event_shutdown() {
                 prev.saturating_sub(1)
             }
         }
-        unsafe extern "win64" fn cf_create(_this: usize, _outer: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-            let mut a: *mut c_void = std::ptr::null_mut();
-            let hr = MFCreateAttributes(&mut a, 1);
-            if hr < 0 {
-                return hr;
+        unsafe extern "win64" fn cf_create(
+            _this: usize,
+            _outer: *mut c_void,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            use crate::misc::resampledmo::{CLSID_CRESAMPLER_MEDIA_OBJECT, IID_IMFTransform};
+            if read_guid(riid) != Some(IID_IMFTransform) {
+                return E_NOINTERFACE;
             }
-            let qhr = com_call_qi(a, &read_guid(riid).unwrap(), ppv);
-            com_call_release(a);
-            qhr
+            crate::misc::ole32::CoCreateInstance(
+                (&CLSID_CRESAMPLER_MEDIA_OBJECT as *const Guid).cast(),
+                std::ptr::null_mut(),
+                1,
+                riid.cast(),
+                ppv,
+            )
         }
         unsafe extern "win64" fn cf_lock(_this: usize, _lock: BOOL) -> HRESULT {
             S_OK
@@ -2668,10 +2678,13 @@ fn mfplat_serial_work_queues_timers_cancel_local_mft_and_event_shutdown() {
             guid_major_type: format_helpers::MF_MEDIA_TYPE_VIDEO,
             guid_subtype: format_helpers::MF_VIDEO_FORMAT_RGB32,
         };
-        assert_eq!(
-            MFTRegisterLocal(cf, &local_cat, name_w.as_ptr(), 0, 1, &in_t, 1, &out_t),
-            S_OK
-        );
+        // Re-registering the same factory replaces its previous record.
+        for _ in 0..2 {
+            assert_eq!(
+                MFTRegisterLocal(cf, &local_cat, name_w.as_ptr(), 0, 1, &in_t, 1, &out_t),
+                S_OK
+            );
+        }
         let mut acts: *mut *mut c_void = std::ptr::null_mut();
         let mut cnt = 0u32;
         assert_eq!(
@@ -2687,12 +2700,16 @@ fn mfplat_serial_work_queues_timers_cancel_local_mft_and_event_shutdown() {
         );
         assert_eq!(cnt, 1);
         let act = std::ptr::read_unaligned(acts);
+        // The activation retains the class factory even after unregister.
+        assert_eq!(MFTUnregisterLocal(cf), S_OK);
+        assert_eq!(MFTUnregisterLocal(cf), 0x8007_0490u32 as HRESULT);
+        assert_eq!(com_call_release(cf), 1);
         let mut inst: *mut c_void = std::ptr::null_mut();
         assert_eq!(
             com_call_slot(
                 act,
                 33,
-                (&IID_IMFAttributes as *const Guid) as u64,
+                (&IID_IUnknown as *const Guid) as u64,
                 (&mut inst as *mut *mut c_void) as u64,
                 0,
             ),
@@ -2703,8 +2720,1172 @@ fn mfplat_serial_work_queues_timers_cancel_local_mft_and_event_shutdown() {
         com_call_release(act);
         CoTaskMemFree(acts as *mut c_void);
 
-        assert_eq!(MFTUnregisterLocal(cf), S_OK);
-        assert_eq!(com_call_release(cf), 0);
         assert_eq!(MFShutdown(), S_OK);
+    }
+}
+
+#[test]
+fn platform_time_heap_and_path_use_the_native_services() {
+    use crate::kernel32::time::QueryPerformanceCounter;
+    use crate::types::E_POINTER;
+    unsafe {
+        let (mut before, mut after) = (0, 0);
+        QueryPerformanceCounter(&mut before);
+        let now = MFGetSystemTime();
+        QueryPerformanceCounter(&mut after);
+        assert!((before..=after).contains(&now));
+
+        let mem = MFHeapAlloc(47, 8, std::ptr::null(), 0, 0).cast::<u8>();
+        assert!(!mem.is_null());
+        assert_eq!(std::slice::from_raw_parts(mem, 47), &[0; 47]);
+        mem.write(0x78);
+        MFHeapFree(mem.cast());
+
+        let url: Vec<u16> = "file:///C:/music/a%20b.wav\0".encode_utf16().collect();
+        let mut out = [0u8; 10];
+        let ptr = out.as_mut_ptr().add(1).cast::<*mut u16>();
+        assert_eq!(MFCreatePathFromURL(std::ptr::null(), ptr), E_POINTER);
+        assert_eq!(
+            MFCreatePathFromURL(url.as_ptr(), std::ptr::null_mut()),
+            E_POINTER
+        );
+        assert_eq!(MFCreatePathFromURL(url.as_ptr(), ptr), S_OK);
+        let allocated = ptr.read_unaligned();
+        let expected: Vec<u16> = "C:\\music\\a b.wav\0".encode_utf16().collect();
+        assert_eq!(
+            std::slice::from_raw_parts(allocated, expected.len()),
+            expected
+        );
+        CoTaskMemFree(allocated.cast());
+        let invalid: Vec<u16> = "https://example.invalid/\0".encode_utf16().collect();
+        assert_eq!(MFCreatePathFromURL(invalid.as_ptr(), ptr), E_INVALIDARG);
+        assert_eq!((out[0], out[9]), (0, 0));
+    }
+}
+
+#[test]
+fn platform_factories_return_the_requested_interfaces() {
+    use crate::com::com_call_slot;
+    use crate::types::E_POINTER;
+    unsafe {
+        let mut out = [0u8; 10];
+        let ptr = out.as_mut_ptr().add(1).cast::<*mut c_void>();
+        assert_eq!(MFCreateCollection(std::ptr::null_mut()), E_POINTER);
+        assert_eq!(MFCreateCollection(ptr), S_OK);
+        let collection = ptr.read_unaligned();
+        let mut count = u32::MAX;
+        assert_eq!(
+            com_call_slot(collection, 3, (&mut count as *mut u32) as u64, 0, 0),
+            S_OK
+        );
+        assert_eq!(count, 0);
+        assert_eq!(com_call_release(collection), 0);
+
+        assert_eq!(CreatePropertyStore(std::ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(CreatePropertyStore(ptr), S_OK);
+        let store = ptr.read_unaligned();
+        count = u32::MAX;
+        assert_eq!(
+            com_call_slot(store, 3, (&mut count as *mut u32) as u64, 0, 0),
+            S_OK
+        );
+        assert_eq!(count, 0);
+        assert_eq!(com_call_release(store), 0);
+
+        assert_eq!(MFCreateTrackedSample(std::ptr::null_mut()), E_POINTER);
+        assert_eq!(MFCreateTrackedSample(ptr), S_OK);
+        let tracked = ptr.read_unaligned();
+        let mut sample = std::ptr::null_mut();
+        assert_eq!(com_call_qi(tracked, &IID_IMFSample, &mut sample), S_OK);
+        assert_eq!(com_call_release(tracked), 1);
+        count = u32::MAX;
+        assert_eq!(
+            com_call_slot(sample, 39, (&mut count as *mut u32) as u64, 0, 0),
+            S_OK
+        );
+        assert_eq!(count, 0);
+        assert_eq!(com_call_release(sample), 0);
+        assert_eq!((out[0], out[9]), (0, 0));
+    }
+}
+
+#[test]
+fn shared_dxgi_manager_lifetime_is_separate_from_caller_references() {
+    use crate::types::E_POINTER;
+    unsafe {
+        let mut token = [0u8; 6];
+        let token_ptr = token.as_mut_ptr().add(1).cast::<u32>();
+        let mut first = std::ptr::null_mut();
+        let mut second = std::ptr::null_mut();
+        assert_eq!(MFUnlockDXGIDeviceManager(), S_OK);
+        assert_eq!(
+            MFLockDXGIDeviceManager(token_ptr, std::ptr::null_mut()),
+            E_POINTER
+        );
+        assert_eq!(
+            MFLockDXGIDeviceManager(std::ptr::null_mut(), &mut first),
+            S_OK
+        );
+        assert_eq!(MFLockDXGIDeviceManager(token_ptr, &mut second), S_OK);
+        let original_token = token_ptr.read_unaligned();
+        assert_eq!(first, second);
+        assert_ne!(original_token, 0);
+        assert_eq!(com_call_release(first), 2);
+        assert_eq!(MFUnlockDXGIDeviceManager(), S_OK);
+        assert_eq!(com_call_release(second), 1);
+        assert_eq!(MFUnlockDXGIDeviceManager(), S_OK);
+        assert_eq!(MFLockDXGIDeviceManager(token_ptr, &mut first), S_OK);
+        assert_ne!(token_ptr.read_unaligned(), original_token);
+        assert_eq!(MFUnlockDXGIDeviceManager(), S_OK);
+        assert_eq!(com_call_release(first), 0);
+        assert_eq!((token[0], token[5]), (0, 0));
+    }
+}
+
+#[test]
+fn mf_format_mappings_include_asymmetric_srgb_and_depth_cases() {
+    unsafe {
+        for (dxgi, dx9) in [
+            (2, 116),
+            (28, 32),
+            (87, 21),
+            (88, 22),
+            (103, u32::from_le_bytes(*b"NV12")),
+            (104, u32::from_le_bytes(*b"P010")),
+            (107, u32::from_le_bytes(*b"YUY2")),
+            (74, u32::from_le_bytes(*b"DXT2")),
+            (114, 40),
+        ] {
+            assert_eq!(MFMapDX9FormatToDXGIFormat(dx9), dxgi);
+            assert_eq!(MFMapDXGIFormatToDX9Format(dxgi), dx9);
+        }
+        assert_eq!(MFMapDXGIFormatToDX9Format(29), 21);
+        assert_eq!(MFMapDXGIFormatToDX9Format(55), 70);
+        assert_eq!(MFMapDX9FormatToDXGIFormat(70), 0);
+        assert_eq!(MFMapDX9FormatToDXGIFormat(u32::from_le_bytes(*b"DXT3")), 0);
+        assert_eq!(MFMapDXGIFormatToDX9Format(u32::MAX), 0);
+    }
+}
+
+#[test]
+fn attribute_blob_wire_format_and_transactional_validation() {
+    use crate::com::com_call_slot;
+    use crate::types::E_POINTER;
+    unsafe {
+        let mut source = std::ptr::null_mut();
+        let mut dest = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut source, 0), S_OK);
+        assert_eq!(MFCreateAttributes(&mut dest, 0), S_OK);
+        let mut size = 0;
+        assert_eq!(MFGetAttributesAsBlobSize(source, &mut size), S_OK);
+        assert_eq!(size, 8);
+        assert_eq!(
+            MFGetAttributesAsBlobSize(source, std::ptr::null_mut()),
+            E_POINTER
+        );
+        let key = (&MF_MT_MAJOR_TYPE as *const Guid) as u64;
+        let key2 = (&MF_MT_SUBTYPE as *const Guid) as u64;
+        assert_eq!(com_call_slot(source, 21, key, 456, 0), S_OK);
+        let data = [1u8, 2, 3];
+        assert_eq!(
+            com_call_slot(source, 26, key2, data.as_ptr() as u64, 3),
+            S_OK
+        );
+        assert_eq!(MFGetAttributesAsBlobSize(source, &mut size), S_OK);
+        assert_eq!(size, 75);
+        let mut blob = [0xccu8; 77];
+        let ptr = blob.as_mut_ptr().add(1);
+        assert_eq!(MFGetAttributesAsBlob(source, 1usize as *mut u8, size), E_POINTER);
+        assert_eq!(MFInitAttributesFromBlob(dest, 1usize as *const u8, size), E_POINTER);
+        assert_eq!(com_call_slot(source, 26, key2, 1, u32::MAX as u64), E_POINTER);
+        assert_eq!(MFGetAttributesAsBlob(source, ptr, 74), MF_E_BUFFERTOOSMALL);
+        assert_eq!(blob, [0xcc; 77]);
+        assert_eq!(MFGetAttributesAsBlob(source, ptr, 75), S_OK);
+        assert_eq!(ptr.cast::<u32>().read_unaligned(), 0x494d_4641);
+        assert_eq!(ptr.add(4).cast::<u32>().read_unaligned(), 2);
+        assert_eq!(ptr.add(32).cast::<u64>().read_unaligned(), 456);
+        assert_eq!(ptr.add(68).cast::<u32>().read_unaligned(), 72);
+        assert_eq!(&blob[73..76], &data);
+        assert_eq!((blob[0], blob[76]), (0xcc, 0xcc));
+        assert_eq!(MFInitAttributesFromBlob(dest, ptr, size), S_OK);
+        assert_eq!(com_call_slot(dest, 21, key, 123, 0), S_OK);
+        ptr.add(68).cast::<u32>().write_unaligned(u32::MAX);
+        assert_eq!(MFInitAttributesFromBlob(dest, ptr, size), E_UNEXPECTED);
+        assert_eq!(MFInitAttributesFromBlob(dest, ptr, 7), E_INVALIDARG);
+        ptr.add(4).cast::<u32>().write_unaligned(u32::MAX);
+        assert_eq!(MFInitAttributesFromBlob(dest, ptr, size), E_INVALIDARG);
+        let mut value = 0u32;
+        assert_eq!(
+            com_call_slot(dest, 7, key, (&mut value as *mut u32) as u64, 0),
+            S_OK
+        );
+        assert_eq!(value, 123);
+        ptr.add(4).cast::<u32>().write_unaligned(0);
+        assert_eq!(MFInitAttributesFromBlob(dest, ptr, 8), S_OK);
+        assert_eq!(com_call_slot(dest, 3, key, 0, 0), MF_E_ATTRIBUTENOTFOUND);
+        com_call_release(dest);
+        com_call_release(source);
+    }
+}
+
+#[test]
+fn wrapped_type_survives_source_release_and_skips_unknowns() {
+    use crate::com::com_call_slot;
+    unsafe {
+        let mut source = std::ptr::null_mut();
+        let mut wrapper = std::ptr::null_mut();
+        let mut restored = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut source), S_OK);
+        assert_eq!(
+            MFUnwrapMediaType(source, &mut restored),
+            MF_E_ATTRIBUTENOTFOUND
+        );
+        let key = (&MF_MT_MAJOR_TYPE as *const Guid) as u64;
+        let key2 = (&MF_MT_SUBTYPE as *const Guid) as u64;
+        assert_eq!(
+            com_call_slot(
+                source,
+                24,
+                key,
+                (&IID_IMFMediaType as *const Guid) as u64,
+                0
+            ),
+            S_OK
+        );
+        let mut unknown = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut unknown, 0), S_OK);
+        assert_eq!(com_call_slot(source, 27, key2, unknown as u64, 0), S_OK);
+        assert_eq!(
+            MFWrapMediaType(source, &IID_IUnknown, &IID_IMFSample, &mut wrapper),
+            S_OK
+        );
+        assert_eq!(com_call_release(source), 0);
+        assert_eq!(com_call_release(unknown), 0);
+        let mut count = 0u32;
+        assert_eq!(
+            com_call_slot(wrapper, 30, (&mut count as *mut u32) as u64, 0, 0),
+            S_OK
+        );
+        assert_eq!(count, 3);
+        assert_eq!(MFUnwrapMediaType(wrapper, &mut restored), S_OK);
+        let mut value = IID_IUnknown;
+        assert_eq!(
+            com_call_slot(restored, 10, key, (&mut value as *mut Guid) as u64, 0),
+            S_OK
+        );
+        assert_eq!(value, IID_IMFMediaType);
+        assert_eq!(
+            com_call_slot(restored, 30, (&mut count as *mut u32) as u64, 0, 0),
+            S_OK
+        );
+        assert_eq!(count, 1);
+        assert_eq!(com_call_release(restored), 0);
+        assert_eq!(com_call_release(wrapper), 0);
+    }
+}
+
+#[test]
+fn attribute_blob_preserves_bits_and_checks_utf16_before_copy() {
+    use crate::com::com_call_slot;
+    unsafe {
+        let mut source = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut source, 0), S_OK);
+        let key = (&MF_MT_MAJOR_TYPE as *const Guid) as u64;
+        let key2 = (&MF_MT_SUBTYPE as *const Guid) as u64;
+        let key3 = (&MF_MT_USER_DATA as *const Guid) as u64;
+        let text = [0xd83du16, 0xde80, 0];
+        assert_eq!(
+            com_call_slot(source, 25, key, text.as_ptr() as u64, 0),
+            S_OK
+        );
+        let scalar = 0xfedc_ba98_7654_3210u64;
+        assert_eq!(com_call_slot(source, 22, key2, scalar, 0), S_OK);
+        assert_eq!(
+            attr_set_double(source as usize, &MF_MT_USER_DATA, -0.0),
+            S_OK
+        );
+        let mut bytes = [0u8; 111];
+        let ptr = bytes.as_mut_ptr().add(1);
+        assert_eq!(MFGetAttributesAsBlob(source, ptr, 110), S_OK);
+        assert_eq!(
+            ptr.add(96).cast::<u64>().read_unaligned(),
+            (-0.0f64).to_bits()
+        );
+        let mut dest = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut dest, 0), S_OK);
+        assert_eq!(MFInitAttributesFromBlob(dest, ptr, 110), S_OK);
+        let mut integer = 0u64;
+        let mut number = 0f64;
+        assert_eq!(
+            com_call_slot(dest, 8, key2, (&mut integer as *mut u64) as u64, 0),
+            S_OK
+        );
+        assert_eq!(
+            com_call_slot(dest, 9, key3, (&mut number as *mut f64) as u64, 0),
+            S_OK
+        );
+        assert_eq!(integer, scalar);
+        assert_eq!(number.to_bits(), (-0.0f64).to_bits());
+        let mut check = [0u8; 110];
+        assert_eq!(MFGetAttributesAsBlob(dest, check.as_mut_ptr(), 110), S_OK);
+        assert_eq!(bytes[1..], check);
+        ptr.add(108).cast::<u16>().write_unaligned(1);
+        assert_eq!(MFInitAttributesFromBlob(dest, ptr, 110), E_UNEXPECTED);
+        assert_eq!(com_call_release(dest), 0);
+        assert_eq!(com_call_release(source), 0);
+    }
+}
+
+#[test]
+fn media_type_buffer_uses_duration_block_alignment_and_checked_lengths() {
+    use super::format_helpers::{
+        MF_MEDIA_TYPE_AUDIO, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+    };
+    use crate::com::com_call_slot;
+    use crate::types::E_POINTER;
+    unsafe {
+        let mut mt = std::ptr::null_mut();
+        let mut out = [0xccu8; 10];
+        let slot = out.as_mut_ptr().add(1).cast::<*mut c_void>();
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 0, 0, slot),
+            E_INVALIDARG
+        );
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 0, 0, std::ptr::null_mut()),
+            E_POINTER
+        );
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 0, 0, slot),
+            MF_E_ATTRIBUTENOTFOUND
+        );
+        assert!(slot.read_unaligned().is_null());
+
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &Guid::ZERO), S_OK);
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 0, 0, slot),
+            E_INVALIDARG
+        );
+        assert_eq!(MFCreateMediaBufferFromMediaType(mt, 0, 16, 0, slot), S_OK);
+        let buffer = slot.read_unaligned();
+        assert_eq!(buffer::buf_get_max_length(buffer), Ok(16));
+        assert_eq!(com_call_release(buffer), 0);
+
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 10_000_000, 9, 0, slot),
+            S_OK
+        );
+        let buffer = slot.read_unaligned();
+        assert_eq!(buffer::buf_get_max_length(buffer), Ok(9));
+        assert_eq!(com_call_release(buffer), 0);
+
+        let block = (&MF_MT_AUDIO_BLOCK_ALIGNMENT as *const Guid) as u64;
+        let rate = (&MF_MT_AUDIO_AVG_BYTES_PER_SECOND as *const Guid) as u64;
+        assert_eq!(com_call_slot(mt, 21, block, 4, 0), S_OK);
+        // Wine 12.0-rc2 dlls/mfplat/tests/mfplat.c audio sizing cases.
+        for (seconds, minimum, alignment, bps, expected) in [
+            (0, 0, 0, 0, 20),
+            (0, 16, 0, 0, 20),
+            (0, 0, 32, 0, 36),
+            (0, 64, 32, 0, 64),
+            (1, 0, 0, 16, 36),
+            (2, 0, 0, 16, 52),
+            (2, 0, 64, 16, 68),
+            (2, 0, 128, 16, 132),
+            (1, 0, 8192, 16, 8196),
+        ] {
+            assert_eq!(com_call_slot(mt, 21, rate, bps, 0), S_OK);
+            assert_eq!(
+                MFCreateMediaBufferFromMediaType(
+                    mt,
+                    seconds * 10_000_000,
+                    minimum,
+                    alignment,
+                    slot
+                ),
+                S_OK
+            );
+            let buffer = slot.read_unaligned();
+            let (bytes, capacity, len) = buf_lock(buffer).unwrap();
+            assert_eq!((capacity, len), (expected, 0));
+            assert_eq!(bytes as usize % alignment.max(16) as usize, 0);
+            assert_eq!(buf_unlock(buffer), S_OK);
+            assert_eq!(com_call_release(buffer), 0);
+        }
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, -1, 0, 0, slot),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, i64::MAX, 0, 0, slot),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 0, u32::MAX, slot),
+            E_INVALIDARG
+        );
+        assert!(slot.read_unaligned().is_null());
+        assert_eq!((out[0], out[9]), (0xcc, 0xcc));
+        assert_eq!(com_call_release(mt), 0);
+    }
+}
+
+#[test]
+fn media_type_buffer_uses_video_layout_and_falls_back_to_a_linear_minimum() {
+    use super::format_helpers::{
+        MF_MEDIA_TYPE_VIDEO, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_VIDEO_FORMAT_RGB32,
+    };
+    use crate::com::com_call_slot;
+    unsafe {
+        let mut mt = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let mut buffer = std::ptr::null_mut();
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO), S_OK);
+        let frame = (&MF_MT_FRAME_SIZE as *const Guid) as u64;
+        let stride = (&MF_MT_DEFAULT_STRIDE as *const Guid) as u64;
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 0, 0, &mut buffer),
+            MF_E_ATTRIBUTENOTFOUND
+        );
+        assert_eq!(set_guid(mt, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_RGB32), S_OK);
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 0, 0, &mut buffer),
+            MF_E_ATTRIBUTENOTFOUND
+        );
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 17, 32, &mut buffer),
+            S_OK
+        );
+        assert_eq!(buffer::buf_get_max_length(buffer), Ok(17));
+        assert_eq!(com_call_release(buffer), 0);
+
+        assert_eq!(com_call_slot(mt, 22, frame, 7 << 32, 0), S_OK);
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 0, 0, &mut buffer),
+            S_OK
+        );
+        let (_, capacity, current) = buf_lock(buffer).unwrap();
+        assert_eq!((capacity, current), (0, 0));
+        assert_eq!(buf_unlock(buffer), S_OK);
+        assert_eq!(com_call_release(buffer), 0);
+
+        for (subtype, w, h, default_stride, expected_pitch, logical_len) in [
+            (MF_VIDEO_FORMAT_RGB32, 7u64, 8u64, -123456i32, -64, 224),
+            (MF_VIDEO_FORMAT_RGB32, 7, 8, 123456, 64, 224),
+            (MF_VIDEO_FORMAT_NV12, 96, 96, 96, 128, 96 * 144),
+            (MF_VIDEO_FORMAT_NV12, 64, 4, 64, 64, 384),
+        ] {
+            assert_eq!(set_guid(mt, &MF_MT_SUBTYPE, &subtype), S_OK);
+            assert_eq!(com_call_slot(mt, 22, frame, (w << 32) | h, 0), S_OK);
+            assert_eq!(
+                com_call_slot(mt, 21, stride, default_stride as u32 as u64, 0),
+                S_OK
+            );
+            assert_eq!(
+                MFCreateMediaBufferFromMediaType(mt, 0, 4096, 0x1fff, &mut buffer),
+                S_OK
+            );
+            let mut plane = std::ptr::null_mut();
+            assert_eq!(com_call_qi(buffer, &IID_IMF2DBuffer, &mut plane), S_OK);
+            let (_, capacity, current) = buf_lock(buffer).unwrap();
+            assert_eq!((capacity, current), (logical_len, logical_len));
+            let mut row = std::ptr::null_mut::<u8>();
+            let mut pitch = 0i32;
+            let lock: unsafe extern "win64" fn(*mut c_void, *mut *mut u8, *mut i32) -> HRESULT =
+                vslot(plane, 3);
+            assert_eq!(lock(plane, &mut row, &mut pitch), MF_E_INVALIDREQUEST);
+            assert_eq!(buf_unlock(buffer), S_OK);
+            assert_eq!(lock(plane, &mut row, &mut pitch), S_OK);
+            assert_eq!(pitch, expected_pitch);
+            assert_eq!(com_call_slot(plane, 4, 0, 0, 0), S_OK);
+            assert_eq!(com_call_release(plane), 1);
+            assert_eq!(com_call_release(buffer), 0);
+        }
+        assert_eq!(
+            MFCreate2DMediaBuffer(16, 8, MF_VIDEO_FORMAT_NV12.d1, TRUE, &mut buffer),
+            MF_E_INVALIDMEDIATYPE
+        );
+        // Unlike negative RGB pitch, negative YUV pitch must not expose
+        // a bottom-up 2D surface. The fallback remains a linear buffer.
+        assert_eq!(
+            com_call_slot(mt, 21, stride, (-128i32) as u32 as u64, 0),
+            S_OK
+        );
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 0, 0, &mut buffer),
+            S_OK
+        );
+        let mut plane = std::ptr::null_mut();
+        assert_eq!(
+            com_call_qi(buffer, &IID_IMF2DBuffer, &mut plane),
+            crate::types::E_NOINTERFACE
+        );
+        assert_eq!(buffer::buf_get_max_length(buffer), Ok(384));
+        assert_eq!(com_call_release(buffer), 0);
+        let compressed = format_helpers::mediatype_guid(u32::from_le_bytes(*b"H264"));
+        assert_eq!(set_guid(mt, &MF_MT_SUBTYPE, &compressed), S_OK);
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 0, 0, &mut buffer),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            MFCreateMediaBufferFromMediaType(mt, 0, 127, 0, &mut buffer),
+            S_OK
+        );
+        assert_eq!(buffer::buf_get_max_length(buffer), Ok(127));
+        assert_eq!(
+            com_call_qi(buffer, &IID_IMF2DBuffer, &mut plane),
+            crate::types::E_NOINTERFACE
+        );
+        assert_eq!(com_call_release(buffer), 0);
+        assert_eq!(com_call_release(mt), 0);
+    }
+}
+
+#[test]
+fn sample_copy_guards_packed_capacity_and_snapshots_overlapping_sources() {
+    use crate::com::com_call_slot;
+    unsafe {
+        let mut sample = std::ptr::null_mut();
+        let mut first = std::ptr::null_mut();
+        let mut second = std::ptr::null_mut();
+        assert_eq!(MFCreateSample(&mut sample), S_OK);
+        assert_eq!(MFCreateMemoryBuffer(32, &mut first), S_OK);
+        assert_eq!(MFCreateMemoryBuffer(8, &mut second), S_OK);
+        for (buffer, value) in [(first, 0x41u8), (second, 0x72u8)] {
+            let (ptr, _, _) = buf_lock(buffer).unwrap();
+            ptr.write_bytes(value, 4);
+            assert_eq!(buf_unlock(buffer), S_OK);
+            assert_eq!(buf_set_current_length(buffer, 4), S_OK);
+            assert_eq!(com_call_slot(sample, 42, buffer as u64, 0, 0), S_OK);
+        }
+        // The destination is the second source. Writing the first source
+        // too soon would replace all eight output bytes with 0x41.
+        assert_eq!(com_call_slot(sample, 46, second as u64, 0, 0), S_OK);
+        let (ptr, _, len) = buf_lock(second).unwrap();
+        assert_eq!(len, 8);
+        assert_eq!(
+            std::slice::from_raw_parts(ptr, 8),
+            &[0x41, 0x41, 0x41, 0x41, 0x72, 0x72, 0x72, 0x72]
+        );
+        assert_eq!(buf_unlock(second), S_OK);
+        assert_eq!(com_call_slot(sample, 43, 1, 0, 0), S_OK);
+        assert_eq!(com_call_slot(sample, 46, first as u64, 0, 0), S_OK);
+
+        // The underlying two-row storage has 128 bytes, but its linear
+        // lock exposes only 16. A 17-byte copy must not touch that span.
+        let mut plane = std::ptr::null_mut();
+        assert_eq!(MFCreate2DMediaBuffer(2, 2, 21, FALSE, &mut plane), S_OK);
+        assert_eq!(buf_set_current_length(first, 17), S_OK);
+        assert_eq!(
+            com_call_slot(sample, 46, plane as u64, 0, 0),
+            MF_E_BUFFERTOOSMALL
+        );
+        let (ptr, _, len) = buf_lock(plane).unwrap();
+        assert_eq!(len, 16);
+        assert_eq!(std::slice::from_raw_parts(ptr, 16), &[0; 16]);
+        assert_eq!(buf_unlock(plane), S_OK);
+        assert_eq!(buf_set_current_length(first, 16), S_OK);
+        assert_eq!(com_call_slot(sample, 46, plane as u64, 0, 0), S_OK);
+        assert_eq!(buffer::buf_get_current_length(plane), Ok(16));
+        assert_eq!(com_call_release(sample), 0);
+        assert_eq!(com_call_release(plane), 0);
+        assert_eq!(com_call_release(first), 0);
+        assert_eq!(com_call_release(second), 0);
+    }
+}
+
+#[test]
+fn transform_activate_uses_an_in_process_transform_and_resets_the_cache() {
+    use super::mft_enum::MFT_TRANSFORM_CLSID_ATTRIBUTE;
+    use crate::com::com_call_slot;
+    use crate::misc::resampledmo::{IID_IMFTransform, CLSID_CRESAMPLER_MEDIA_OBJECT};
+    use crate::types::{E_NOINTERFACE, E_POINTER};
+    unsafe {
+        assert_eq!(MFCreateTransformActivate(std::ptr::null_mut()), E_POINTER);
+        let mut activate = std::ptr::null_mut();
+        assert_eq!(MFCreateTransformActivate(&mut activate), S_OK);
+        let mut count = u32::MAX;
+        assert_eq!(
+            com_call_slot(activate, 30, (&mut count as *mut u32) as u64, 0, 0),
+            S_OK
+        );
+        assert_eq!(count, 0);
+        let create: unsafe extern "win64" fn(
+            *mut c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> HRESULT = vslot(activate, 33);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(activate, 24);
+        let mut first = std::ptr::null_mut();
+        assert_eq!(
+            create(activate, &IID_IMFTransform, &mut first),
+            MF_E_ATTRIBUTENOTFOUND
+        );
+        assert_eq!(
+            set_guid(
+                activate,
+                &MFT_TRANSFORM_CLSID_ATTRIBUTE,
+                &CLSID_CRESAMPLER_MEDIA_OBJECT
+            ),
+            S_OK
+        );
+        assert_eq!(
+            create(activate, &IID_IMFCollection, &mut first),
+            E_NOINTERFACE
+        );
+        assert!(first.is_null());
+        assert_eq!(create(activate, &IID_IMFTransform, &mut first), S_OK);
+        let mut second = std::ptr::null_mut();
+        assert_eq!(create(activate, &IID_IMFTransform, &mut second), S_OK);
+        assert_eq!(first, second);
+        com_call_release(second);
+        assert_eq!(com_call_slot(activate, 34, 0, 0, 0), S_OK);
+        assert_eq!(create(activate, &IID_IMFTransform, &mut second), S_OK);
+        assert_ne!(first, second);
+        assert_eq!(com_call_release(first), 0);
+        assert_eq!(com_call_release(activate), 0);
+        assert_eq!(com_call_release(second), 0);
+    }
+}
+
+#[test]
+fn local_clsids_replacement_type_filters_and_activation_survive_unregister() {
+    use super::mft_enum::*;
+    use crate::com::com_call_slot;
+    use crate::misc::resampledmo::{IID_IMFTransform, CLSID_CRESAMPLER_MEDIA_OBJECT};
+    use crate::types::E_FAIL;
+    unsafe {
+        let category = guid("8cb6f867-4517-41fb-b670-0d13f9562654");
+        let other_id = guid("c43868f1-e83c-4697-a36d-daf644c2e4a7");
+        let mut id_slot = [0xceu8; 18];
+        let id = id_slot.as_mut_ptr().add(1).cast::<Guid>();
+        id.write_unaligned(CLSID_CRESAMPLER_MEDIA_OBJECT);
+        let ty = MftRegisterTypeInfo {
+            guid_major_type: format_helpers::MF_MEDIA_TYPE_AUDIO,
+            guid_subtype: format_helpers::mediatype_guid(1),
+        };
+        let name = crate::strings::to_wide_z("PCM resampler");
+        let register = |clsid: *const Guid, flags| {
+            MFTRegisterLocalByCLSID(
+                clsid,
+                &category,
+                name.as_ptr(),
+                flags,
+                1,
+                &ty,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(register(std::ptr::null(), 0), E_FAIL);
+        assert_eq!(register(id, MFT_ENUM_FLAG_ASYNCMFT), S_OK);
+        assert_eq!(register(id, 0), S_OK);
+        assert_eq!(
+            register(
+                &other_id,
+                MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_TRANSCODE_ONLY
+            ),
+            S_OK
+        );
+
+        let mut attributes = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attributes, 0), S_OK);
+        let mut array = std::ptr::null_mut();
+        let mut count = 99u32;
+        // A non-null type pointer is exact, even if either GUID is zero.
+        // A caller with no negotiated subtype must omit this filter.
+        for partial in [
+            MftRegisterTypeInfo {
+                guid_subtype: Guid::ZERO,
+                ..ty
+            },
+            MftRegisterTypeInfo {
+                guid_major_type: Guid::ZERO,
+                ..ty
+            },
+        ] {
+            assert_eq!(
+                MFTEnumEx(
+                    &category,
+                    0,
+                    &partial,
+                    std::ptr::null(),
+                    &mut array,
+                    &mut count
+                ),
+                S_OK
+            );
+            assert!(array.is_null());
+            assert_eq!(count, 0);
+        }
+        for flags in [
+            MFT_ENUM_FLAG_SYNCMFT,
+            MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_ASYNCMFT,
+        ] {
+            assert_eq!(
+                MFTEnum2(
+                    &category,
+                    flags,
+                    &ty,
+                    std::ptr::null(),
+                    attributes,
+                    &mut array,
+                    &mut count
+                ),
+                S_OK
+            );
+            assert_eq!(count, 0);
+            assert!(array.is_null());
+        }
+        let flags = MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_TRANSCODE_ONLY;
+        assert_eq!(
+            MFTEnumEx(
+                &category,
+                flags,
+                &ty,
+                std::ptr::null(),
+                &mut array,
+                &mut count
+            ),
+            S_OK
+        );
+        assert_eq!(count, 1);
+        com_call_release(array.read_unaligned());
+        CoTaskMemFree(array.cast());
+        assert_eq!(
+            MFTEnum2(
+                &category,
+                0,
+                &ty,
+                std::ptr::null(),
+                attributes,
+                &mut array,
+                &mut count
+            ),
+            S_OK
+        );
+        assert_eq!(count, 1);
+        let activate = array.read_unaligned();
+        CoTaskMemFree(array.cast());
+        let mut returned_id = Guid::ZERO;
+        assert_eq!(
+            com_call_slot(
+                activate,
+                10,
+                (&MFT_TRANSFORM_CLSID_ATTRIBUTE as *const Guid) as u64,
+                (&mut returned_id as *mut Guid) as u64,
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(returned_id, CLSID_CRESAMPLER_MEDIA_OBJECT);
+        for (key, expected) in [
+            (MFT_PROCESS_LOCAL_ATTRIBUTE, 1),
+            (MF_TRANSFORM_FLAGS_ATTRIBUTE, MFT_ENUM_FLAG_SYNCMFT),
+        ] {
+            let mut value = 0u32;
+            assert_eq!(
+                com_call_slot(
+                    activate,
+                    7,
+                    (&key as *const Guid) as u64,
+                    (&mut value as *mut u32) as u64,
+                    0
+                ),
+                S_OK
+            );
+            assert_eq!(value, expected);
+        }
+        assert_eq!(MFTUnregisterLocalByCLSID(id), S_OK);
+        assert_eq!(MFTUnregisterLocalByCLSID(id), 0x8007_0490u32 as HRESULT);
+        assert_eq!(MFTUnregisterLocalByCLSID(&other_id), S_OK);
+        assert_eq!((id_slot[0], id_slot[17]), (0xce, 0xce));
+        let mut transform: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            com_call_slot(
+                activate,
+                33,
+                (&IID_IMFTransform as *const Guid) as u64,
+                (&mut transform as *mut *mut c_void) as u64,
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(com_call_release(activate), 0);
+        assert_eq!(com_call_release(transform), 0);
+        assert_eq!(
+            com_call_slot(
+                attributes,
+                21,
+                (&MF_MT_MAJOR_TYPE as *const Guid) as u64,
+                1,
+                0
+            ),
+            S_OK
+        );
+        // Unrelated attributes do not request an adapter filter.
+        assert_eq!(
+            MFTEnum2(
+                &category,
+                0,
+                &ty,
+                std::ptr::null(),
+                attributes,
+                &mut array,
+                &mut count
+            ),
+            S_OK
+        );
+        assert_eq!(count, 0);
+        assert!(array.is_null());
+        assert_eq!(com_call_release(attributes), 0);
+    }
+}
+
+#[test]
+fn wine12_platform_exports_are_resolvable() {
+    for name in [
+        "MFGetSystemTime",
+        "MFHeapAlloc",
+        "MFHeapFree",
+        "MFCreateCollection",
+        "CreatePropertyStore",
+        "MFCreatePathFromURL",
+        "MFCreateTrackedSample",
+        "MFLockDXGIDeviceManager",
+        "MFUnlockDXGIDeviceManager",
+        "MFMapDX9FormatToDXGIFormat",
+        "MFMapDXGIFormatToDX9Format",
+        "MFGetAttributesAsBlobSize",
+        "MFGetAttributesAsBlob",
+        "MFInitAttributesFromBlob",
+        "MFWrapMediaType",
+        "MFUnwrapMediaType",
+        "MFCreateMediaBufferFromMediaType",
+        "MFCreateMediaBufferWrapper",
+        "MFCreateTransformActivate",
+        "MFTEnum2",
+        "MFTRegisterLocalByCLSID",
+        "MFTUnregisterLocalByCLSID",
+        "MFInitVideoFormat_RGB",
+        "MFConvertColorInfoToDXVA",
+    ] {
+        assert!(crate::lookup("mfplat.dll", name).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn mft_enum2_requires_a_valid_hardware_adapter_and_filters_by_all_luid_bytes() {
+    use super::mft_enum::*;
+    use crate::com::com_call_slot;
+    unsafe {
+        let category = guid("49b97ac6-336e-4212-af09-79d1e396ac4d");
+        let id0 = guid("0c613e97-b7be-4685-947d-c279d9207a62");
+        let id1 = guid("6e4a7305-068d-483f-9f2d-eafb8a11d0f1");
+        let low = 0x0102_0304u64;
+        let luid0 = (low | 0x8000_0000_0000_0000).to_le_bytes();
+        let luid1 = (low | 0x7000_0000_0000_0000).to_le_bytes();
+        for (clsid, luid) in [(id0, luid0), (id1, luid1)] {
+            register_test_mft(RegisteredMft {
+                clsid,
+                category,
+                adapter_luid: Some(luid),
+                friendly_name: "Hardware test transform".to_string(),
+                flags: MFT_ENUM_FLAG_HARDWARE,
+                input_types: Vec::new(),
+                output_types: Vec::new(),
+                factory: None,
+            });
+        }
+        let mut attributes = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attributes, 0), S_OK);
+        let mut array = std::ptr::null_mut();
+        let mut count = 99u32;
+        let key = (&MFT_ENUM_ADAPTER_LUID as *const Guid) as u64;
+        let enumerate = |flags, out: *mut *mut *mut c_void, n: *mut u32| {
+            MFTEnum2(
+                &category,
+                flags,
+                std::ptr::null(),
+                std::ptr::null(),
+                attributes,
+                out,
+                n,
+            )
+        };
+        assert_eq!(com_call_slot(attributes, 21, key, 0, 0), S_OK);
+        assert_eq!(
+            enumerate(MFT_ENUM_FLAG_HARDWARE, &mut array, &mut count),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            com_call_slot(attributes, 26, key, luid0.as_ptr() as u64, 7),
+            S_OK
+        );
+        assert_eq!(
+            enumerate(MFT_ENUM_FLAG_HARDWARE, &mut array, &mut count),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            com_call_slot(attributes, 26, key, luid0.as_ptr() as u64, 8),
+            S_OK
+        );
+        assert_eq!(
+            enumerate(MFT_ENUM_FLAG_SYNCMFT, &mut array, &mut count),
+            E_INVALIDARG
+        );
+        assert_eq!(count, 0);
+        assert!(array.is_null());
+        for (luid, expected) in [(luid0, id0), (luid1, id1)] {
+            assert_eq!(
+                com_call_slot(attributes, 26, key, luid.as_ptr() as u64, 8),
+                S_OK
+            );
+            assert_eq!(
+                enumerate(MFT_ENUM_FLAG_HARDWARE, &mut array, &mut count),
+                S_OK
+            );
+            assert_eq!(count, 1);
+            let active = array.read_unaligned();
+            let mut returned = Guid::ZERO;
+            assert_eq!(
+                com_call_slot(
+                    active,
+                    10,
+                    (&MFT_TRANSFORM_CLSID_ATTRIBUTE as *const Guid) as u64,
+                    (&mut returned as *mut Guid) as u64,
+                    0
+                ),
+                S_OK
+            );
+            assert_eq!(returned, expected);
+            assert_eq!(com_call_release(active), 0);
+            CoTaskMemFree(array.cast());
+        }
+        assert_eq!(
+            com_call_slot(attributes, 26, key, [0u8; 8].as_ptr() as u64, 8),
+            S_OK
+        );
+        assert_eq!(
+            enumerate(MFT_ENUM_FLAG_HARDWARE, &mut array, &mut count),
+            S_OK
+        );
+        assert_eq!(count, 0);
+        assert!(array.is_null());
+        assert_eq!(com_call_release(attributes), 0);
+        unregister_test_mft(&id0);
+        unregister_test_mft(&id1);
+    }
+}
+
+#[test]
+fn sample_balances_malformed_buffer_locks_and_allows_reentrant_addref() {
+    use crate::com::{com_call_slot, register_vtable};
+    use std::sync::atomic::AtomicBool;
+    #[repr(C)]
+    struct TestBuffer {
+        vtable: *const usize,
+        refs: AtomicU32,
+        unlocks: AtomicU32,
+        reenter: AtomicBool,
+        sample: *mut c_void,
+        data: [u8; 4],
+    }
+    unsafe extern "win64" fn add_ref(this: *mut TestBuffer) -> u32 {
+        let refs = (*this).refs.fetch_add(1, Ordering::AcqRel) + 1;
+        if (*this).reenter.swap(false, Ordering::AcqRel) {
+            let _ = com_call_slot((*this).sample, 44, 0, 0, 0);
+        }
+        refs
+    }
+    unsafe extern "win64" fn release(this: *mut TestBuffer) -> u32 {
+        (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1
+    }
+    unsafe extern "win64" fn lock(
+        this: *mut TestBuffer,
+        data: *mut *mut u8,
+        capacity: *mut u32,
+        len: *mut u32,
+    ) -> HRESULT {
+        data.write_unaligned(std::ptr::addr_of_mut!((*this).data).cast());
+        capacity.write_unaligned(4);
+        len.write_unaligned(5);
+        S_OK
+    }
+    unsafe extern "win64" fn unlock(this: *mut TestBuffer) -> HRESULT {
+        (*this).unlocks.fetch_add(1, Ordering::AcqRel);
+        S_OK
+    }
+    unsafe {
+        let vtable = register_vtable([
+            0usize,
+            add_ref as *const () as usize,
+            release as *const () as usize,
+            lock as *const () as usize,
+            unlock as *const () as usize,
+        ]);
+        let mut sample = std::ptr::null_mut();
+        let mut dest = std::ptr::null_mut();
+        assert_eq!(MFCreateSample(&mut sample), S_OK);
+        assert_eq!(MFCreateMemoryBuffer(8, &mut dest), S_OK);
+        let mut object = TestBuffer {
+            vtable: vtable.as_ptr(),
+            refs: AtomicU32::new(1),
+            unlocks: AtomicU32::new(0),
+            reenter: AtomicBool::new(false),
+            sample,
+            data: [0x55; 4],
+        };
+        let buffer = (&mut object as *mut TestBuffer).cast::<c_void>();
+        assert_eq!(com_call_slot(sample, 42, buffer as u64, 0, 0), S_OK);
+        assert_eq!(com_call_slot(sample, 46, dest as u64, 0, 0), E_INVALIDARG);
+        assert_eq!(object.unlocks.load(Ordering::Acquire), 1);
+        assert_eq!(buffer::buf_get_current_length(dest), Ok(0));
+        object.reenter.store(true, Ordering::Release);
+        let mut returned: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            com_call_slot(sample, 40, 0, (&mut returned as *mut *mut c_void) as u64, 0),
+            S_OK
+        );
+        assert_eq!(returned, buffer);
+        let mut count = u32::MAX;
+        assert_eq!(
+            com_call_slot(sample, 39, (&mut count as *mut u32) as u64, 0, 0),
+            S_OK
+        );
+        assert_eq!(count, 0);
+        assert_eq!(com_call_release(returned), 1);
+        assert_eq!(com_call_release(buffer), 0);
+        assert_eq!(com_call_release(dest), 0);
+        assert_eq!(com_call_release(sample), 0);
+    }
+}
+
+#[test]
+fn media_buffer_views_are_bounded_shared_and_have_independent_lengths() {
+    use crate::types::{E_NOINTERFACE, E_POINTER};
+    unsafe {
+        let mut source = std::ptr::null_mut();
+        assert_eq!(MFCreateMemoryBuffer(16, &mut source), S_OK);
+        let (base, _, _) = buf_lock(source).unwrap();
+        for i in 0..16 {
+            base.add(i).write(i as u8);
+        }
+        assert_eq!(buf_unlock(source), S_OK);
+        assert_eq!(buf_set_current_length(source, 10), S_OK);
+        let mut storage = [0xceu8; 10];
+        let output = storage.as_mut_ptr().add(1).cast::<*mut c_void>();
+        assert_eq!(
+            MFCreateMediaBufferWrapper(source, 0, 1, std::ptr::null_mut()),
+            E_POINTER
+        );
+        assert_eq!(
+            MFCreateMediaBufferWrapper(std::ptr::null_mut(), 0, 0, output),
+            E_INVALIDARG
+        );
+        for (offset, length) in [(9, 2), (11, 0), (u32::MAX, 1), (1, u32::MAX)] {
+            assert_eq!(
+                MFCreateMediaBufferWrapper(source, offset, length, output),
+                E_INVALIDARG
+            );
+            assert!(output.read_unaligned().is_null());
+        }
+        assert_eq!(MFCreateMediaBufferWrapper(source, 2, 8, output), S_OK);
+        let left = output.read_unaligned();
+        assert_eq!(MFCreateMediaBufferWrapper(source, 4, 5, output), S_OK);
+        let right = output.read_unaligned();
+        assert_eq!((storage[0], storage[9]), (0xce, 0xce));
+        let mut query = std::ptr::null_mut();
+        assert_eq!(com_call_qi(left, &IID_IMFMediaBuffer, &mut query), S_OK);
+        assert_eq!(query, left);
+        assert_eq!(com_call_release(query), 1);
+        assert_eq!(
+            com_call_qi(left, &IID_IMF2DBuffer, &mut query),
+            E_NOINTERFACE
+        );
+        assert_eq!(buffer::buf_get_max_length(left), Ok(8));
+        assert_eq!(buf_set_current_length(left, 9), E_INVALIDARG);
+        assert_eq!(buf_set_current_length(left, 6), S_OK);
+        assert_eq!(buffer::buf_get_current_length(source), Ok(10));
+        assert_eq!(buffer::buf_get_current_length(right), Ok(5));
+        assert_eq!(com_call_release(source), 2);
+        let (ptr, capacity, length) = buf_lock(left).unwrap();
+        assert_eq!((ptr, capacity, length), (base.add(2), 8, 6));
+        ptr.add(2).write(0xf5);
+        assert_eq!(buf_unlock(left), S_OK);
+        assert_eq!(buf_unlock(left), MF_E_INVALIDREQUEST);
+        let (ptr, capacity, length) = buf_lock(right).unwrap();
+        assert_eq!((ptr, capacity, length), (base.add(4), 5, 5));
+        assert_eq!(std::slice::from_raw_parts(ptr, 5), &[0xf5, 5, 6, 7, 8]);
+        // Final Release also balances this outstanding wrapper lock.
+        assert_eq!(com_call_release(right), 0);
+        assert_eq!(com_call_release(left), 0);
+    }
+}
+
+#[test]
+fn odd_height_planar_buffers_preserve_the_last_partial_row_without_overrun() {
+    use crate::com::com_call_slot;
+    unsafe {
+        let mut buffer = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateAlignedMemoryBuffer(2, u32::MAX, &mut buffer),
+            E_INVALIDARG
+        );
+        assert!(buffer.is_null());
+        for (fourcc, width, height, size) in [
+            (*b"NV12", 1u32, 1u32, 1usize),
+            (*b"NV12", 3, 3, 13),
+            (*b"P010", 3, 3, 27),
+            (*b"I420", 5, 3, 21),
+        ] {
+            assert_eq!(
+                MFCreate2DMediaBuffer(
+                    width,
+                    height,
+                    u32::from_le_bytes(fourcc),
+                    FALSE,
+                    &mut buffer
+                ),
+                S_OK
+            );
+            let mut plane = std::ptr::null_mut();
+            assert_eq!(com_call_qi(buffer, &IID_IMF2DBuffer2, &mut plane), S_OK);
+            assert_eq!(com_call_slot(plane, 4, 0, 0, 0), 0x8007_02cbu32 as HRESULT);
+            let input: Vec<u8> = (0..size).map(|i| (i + 1) as u8).collect();
+            let mut output = vec![0xceu8; size + 2];
+            assert_eq!(
+                com_call_slot(plane, 9, input.as_ptr() as u64, size as u64, 0),
+                S_OK
+            );
+            let (ptr, capacity, length) = buf_lock(buffer).unwrap();
+            assert_eq!((capacity as usize, length as usize), (size, size));
+            assert_eq!(std::slice::from_raw_parts(ptr, size), input);
+            ptr.add(size - 1).write(0x5a);
+            assert_eq!(
+                com_call_slot(plane, 8, output.as_mut_ptr() as u64, size as u64, 0),
+                MF_E_INVALIDREQUEST
+            );
+            assert_eq!(buf_unlock(buffer), S_OK);
+            assert_eq!(
+                com_call_slot(plane, 8, output.as_mut_ptr().add(1) as u64, size as u64, 0),
+                S_OK
+            );
+            assert_eq!(&output[1..size], &input[..size - 1]);
+            assert_eq!(
+                (output[0], output[size], output[size + 1]),
+                (0xce, 0x5a, 0xce)
+            );
+            assert_eq!(com_call_release(plane), 1);
+            assert_eq!(com_call_release(buffer), 0);
+        }
     }
 }

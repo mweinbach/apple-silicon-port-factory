@@ -169,6 +169,7 @@ struct RegisteredCert {
 const CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG: u32 = 0x0000_0001;
 
 struct RegisteredStore {
+    properties: HashMap<u32, Vec<u8>>,
     refcount: usize,
     certs: Vec<usize>,
     /// Sibling stores added via `CertAddStoreToCollection`:
@@ -633,6 +634,7 @@ pub(crate) fn register_peer_cert_chain(
     st.stores.insert(
         store_handle,
         RegisteredStore {
+            properties: HashMap::new(),
             refcount: 1,
             certs: store_certs,
             siblings: Vec::new(),
@@ -819,6 +821,7 @@ fn open_named_system_store(store_name: &str, enum_archived: bool) -> *mut c_void
     st.stores.insert(
         id,
         RegisteredStore {
+            properties: HashMap::new(),
             refcount: 1,
             certs,
             siblings: Vec::new(),
@@ -1005,6 +1008,7 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
         st.stores.insert(
             id,
             RegisteredStore {
+                properties: HashMap::new(),
                 refcount: 1,
                 certs: Vec::new(),
                 siblings: Vec::new(),
@@ -1376,18 +1380,278 @@ pub(super) fn cert_add_store_to_collection_impl(
     TRUE
 }
 
-pub(super) unsafe fn cert_get_enhanced_key_usage_impl(
+// Wine 12.0-rc2 dlls/crypt32/{store,collectionstore,cert,proplist}.c.
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2007 Juan Lang,
+// LGPL-2.1-or-later. Properties belong to the shared store object and
+// disappear with its last reference, including references held by collections.
+pub(super) fn remove_store_from_collection(collection: *mut c_void, sibling: *mut c_void) {
+    if collection.is_null() || sibling.is_null() {
+        return;
+    }
+    let mut state = STORE_STATE.lock().unwrap();
+    let sibling = sibling as usize;
+    let Some(store) = state.stores.get_mut(&(collection as usize)) else {
+        crate::teb::set_last_error(0x8007_0057);
+        return;
+    };
+    if !store.is_collection {
+        return;
+    }
+    if let Some(i) = store.siblings.iter().position(|&(_, _, id)| id == sibling) {
+        store.siblings.remove(i);
+        release_store_locked(&mut state, sibling);
+    } else if !state.stores.contains_key(&sibling) {
+        crate::teb::set_last_error(0x8007_0057);
+    }
+}
+
+pub(super) unsafe fn store_property(
+    handle: *mut c_void,
+    id: u32,
+    output: *mut c_void,
+    size: *mut u32,
+) -> BOOL {
+    if !super::guest_writable(size, 1) {
+        return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+    }
+    let value = {
+        let state = STORE_STATE.lock().unwrap();
+        let Some(store) = state.stores.get(&(handle as usize)) else {
+            return super::crypt_error(err::ERROR_INVALID_HANDLE);
+        };
+        if id == CERT_ACCESS_STATE_PROP_ID {
+            // Local memory stores have no write-through persistent provider.
+            0u32.to_le_bytes().to_vec()
+        } else if let Some(data) = store.properties.get(&id) {
+            data.clone()
+        } else {
+            return super::crypt_error(CRYPT_E_NOT_FOUND);
+        }
+    };
+    let needed = value.len() as u32;
+    if !output.is_null() {
+        if size.read_unaligned() < needed {
+            size.write_unaligned(needed);
+            return super::crypt_error(err::ERROR_MORE_DATA);
+        }
+        if !super::guest_writable(output.cast::<u8>(), value.len()) {
+            return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+        }
+        std::ptr::copy_nonoverlapping(value.as_ptr(), output.cast(), value.len());
+    }
+    size.write_unaligned(needed);
+    TRUE
+}
+
+pub(super) unsafe fn set_store_property(handle: *mut c_void, id: u32, blob: *const c_void) -> BOOL {
+    if id == CERT_ACCESS_STATE_PROP_ID {
+        return super::crypt_error(0x8007_0057);
+    }
+    let bytes = if blob.is_null() {
+        None
+    } else {
+        let Some(value) = super::asn1::read_blob_slice(blob) else {
+            return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+        };
+        Some(value.to_vec())
+    };
+    let mut state = STORE_STATE.lock().unwrap();
+    let Some(store) = state.stores.get_mut(&(handle as usize)) else {
+        return super::crypt_error(err::ERROR_INVALID_HANDLE);
+    };
+    if let Some(bytes) = bytes {
+        store.properties.insert(id, bytes);
+    } else {
+        store.properties.remove(&id);
+    }
+    TRUE
+}
+
+pub(super) fn next_certificate_property(context: *const c_void, previous: u32) -> u32 {
+    let state = STORE_STATE.lock().unwrap();
+    let Some(cert) = state.certs.get(&(context as usize)) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    // The order is unspecified. Deterministic numeric order keeps enumeration
+    // stable across HashMap insertions and skips uncached computed properties.
+    let provider = cert
+        .key_prov_info
+        .as_ref()
+        .map(|_| CERT_KEY_PROV_INFO_PROP_ID);
+    if previous != 0 && !cert.properties.contains_key(&previous) && provider != Some(previous) {
+        return 0;
+    }
+    cert.properties
+        .keys()
+        .copied()
+        .chain(provider)
+        .filter(|id| *id > previous)
+        .min()
+        .unwrap_or(0)
+}
+
+// Enhanced usage overrides affect only the registered context's local
+// property. Effective usages still intersect the certificate's signed EKU.
+fn encode_usage(oids: &[Vec<u8>]) -> Vec<u8> {
+    let mut content = Vec::new();
+    for oid in oids {
+        content.extend(encode_der_tlv(0x06, oid));
+    }
+    encode_der_tlv(0x30, &content)
+}
+
+unsafe fn usage_oid(oid: LPCSTR) -> Option<Vec<u8>> {
+    if !super::guest_readable(oid, 1) {
+        return None;
+    }
+    let text = std::ffi::CStr::from_ptr(oid.cast()).to_str().ok()?;
+    let encoded = wintrust::encode_oid_str(text)?;
+    if wintrust::try_decode_oid_str(&encoded).as_deref() != Some(text) {
+        return None;
+    }
+    Some(encoded)
+}
+
+pub(super) unsafe fn set_enhanced_usage(context: *const c_void, usage: *const c_void) -> BOOL {
+    let encoded = if usage.is_null() {
+        None
+    } else {
+        let ptr = usage.cast::<super::asn1::CertEnhkeyUsage>();
+        if !super::guest_readable(ptr, 1) {
+            return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+        }
+        let usage = ptr.read_unaligned();
+        let count = usage.c_usage_identifier as usize;
+        if !super::guest_readable(usage.rgpsz_usage_identifier, count) {
+            return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+        }
+        let mut oids = Vec::new();
+        for index in 0..count {
+            let Some(oid) = usage_oid(usage.rgpsz_usage_identifier.add(index).read_unaligned())
+            else {
+                return super::crypt_error(err::ERROR_INVALID_DATA);
+            };
+            oids.push(oid);
+        }
+        Some(encode_usage(&oids))
+    };
+    let mut state = STORE_STATE.lock().unwrap();
+    let Some(cert) = state.certs.get_mut(&(context as usize)) else {
+        return super::crypt_error(err::ERROR_INVALID_HANDLE);
+    };
+    if let Some(value) = encoded {
+        cert.properties.insert(CERT_ENHKEY_USAGE_PROP_ID, value);
+    } else {
+        cert.properties.remove(&CERT_ENHKEY_USAGE_PROP_ID);
+    }
+    TRUE
+}
+
+pub(super) unsafe fn change_enhanced_usage(context: *const c_void, oid: LPCSTR, add: bool) -> BOOL {
+    let Some(oid) = usage_oid(oid) else {
+        return super::crypt_error(err::ERROR_INVALID_DATA);
+    };
+    let mut state = STORE_STATE.lock().unwrap();
+    let Some(cert) = state.certs.get_mut(&(context as usize)) else {
+        return super::crypt_error(err::ERROR_INVALID_HANDLE);
+    };
+    let mut oids = if let Some(value) = cert.properties.get(&CERT_ENHKEY_USAGE_PROP_ID) {
+        let Some(items) = parse_eku_der_oids(value) else {
+            return super::crypt_error(err::ERROR_INVALID_DATA);
+        };
+        items
+    } else {
+        Vec::new()
+    };
+    if add {
+        if oids.contains(&oid) {
+            return TRUE;
+        }
+        oids.push(oid);
+    } else if let Some(pos) = oids.iter().position(|v| *v == oid) {
+        oids.remove(pos);
+    } else {
+        return TRUE;
+    }
+    if oids.is_empty() {
+        cert.properties.remove(&CERT_ENHKEY_USAGE_PROP_ID);
+    } else {
+        cert.properties
+            .insert(CERT_ENHKEY_USAGE_PROP_ID, encode_usage(&oids));
+    }
+    TRUE
+}
+
+pub(super) unsafe fn valid_usages(
+    count: u32,
+    contexts: *const *const c_void,
+    num_oids: *mut i32,
+    output: *mut LPSTR,
+    size: *mut u32,
+) -> BOOL {
+    if !super::guest_readable(contexts, count as usize)
+        || !super::guest_writable(num_oids, 1)
+        || !super::guest_writable(size, 1)
+    {
+        return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+    }
+    let mut common: Option<Vec<String>> = None;
+    for index in 0..count as usize {
+        let ctx = contexts.add(index).read_unaligned();
+        let selected = match effective_usages(ctx, 0) {
+            Ok(Some(oids)) => oids,
+            Ok(None) => continue,
+            Err(code) => return super::crypt_error(code),
+        };
+        match common.as_mut() {
+            None => common = Some(selected),
+            Some(current) => current.retain(|oid| selected.contains(oid)),
+        }
+    }
+    let Some(common) = common else {
+        num_oids.write_unaligned(-1);
+        size.write_unaligned(0);
+        return TRUE;
+    };
+    let ptr_bytes = common.len() * size_of::<LPSTR>();
+    let needed = ptr_bytes + common.iter().map(|oid| oid.len() + 1).sum::<usize>();
+    let Ok(required) = u32::try_from(needed) else {
+        return super::crypt_error(err::ERROR_INVALID_DATA);
+    };
+    num_oids.write_unaligned(common.len() as i32);
+    if !output.is_null() {
+        if size.read_unaligned() < required {
+            size.write_unaligned(required);
+            return super::crypt_error(err::ERROR_MORE_DATA);
+        }
+        if !super::guest_writable(output.cast::<u8>(), needed) {
+            return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+        }
+        let mut next = output.cast::<u8>().add(ptr_bytes);
+        for (index, oid) in common.iter().enumerate() {
+            output.add(index).write_unaligned(next);
+            std::ptr::copy_nonoverlapping(oid.as_ptr(), next, oid.len());
+            next.add(oid.len()).write(0);
+            next = next.add(oid.len() + 1);
+        }
+    }
+    size.write_unaligned(required);
+    TRUE
+}
+
+unsafe fn effective_usages(
     p_cert_context: *const c_void,
     dw_flags: u32,
-    p_usage: *mut c_void,
-    pcb_usage: *mut u32,
-) -> BOOL {
-    if p_cert_context.is_null() || pcb_usage.is_null() {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
+) -> Result<Option<Vec<String>>, u32> {
+    if !super::guest_readable(p_cert_context.cast::<CertContext>(), 1) {
+        return Err(err::ERROR_INVALID_PARAMETER);
     }
     let cc = std::ptr::read_unaligned(p_cert_context as *const CertContext);
-    let der_bytes: &[u8] = if !cc.pb_cert_encoded.is_null() && cc.cb_cert_encoded > 0 {
+    if !super::guest_readable(cc.pb_cert_encoded, cc.cb_cert_encoded as usize) {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    let der_bytes: &[u8] = if cc.cb_cert_encoded > 0 {
         std::slice::from_raw_parts(cc.pb_cert_encoded, cc.cb_cert_encoded as usize)
     } else {
         &[]
@@ -1399,7 +1663,8 @@ pub(super) unsafe fn cert_get_enhanced_key_usage_impl(
         st.certs
             .get(&(p_cert_context as usize))
             .and_then(|e| e.properties.get(&CERT_ENHKEY_USAGE_PROP_ID))
-            .and_then(|raw| parse_eku_der_oids(raw))
+            .map(|raw| parse_eku_der_oids(raw).ok_or(err::ERROR_INVALID_DATA))
+            .transpose()?
     };
 
     let ext_only = (dw_flags & CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG) != 0;
@@ -1416,16 +1681,30 @@ pub(super) unsafe fn cert_get_enhanced_key_usage_impl(
         },
     };
 
-    let hdr_sz = std::mem::size_of::<super::asn1::CertEnhkeyUsage>(); // 16 bytes on x64
-    let (oid_strs, not_found_all_uses): (Vec<String>, bool) = match selected {
-        None => (Vec::new(), true),
-        Some(oids) => (
-            oids.iter()
-                .filter_map(|raw| wintrust::try_decode_oid_str(raw))
-                .collect(),
-            false,
-        ),
+    selected.map(|oids| {
+        oids.iter()
+            .map(|raw| wintrust::try_decode_oid_str(raw).ok_or(err::ERROR_INVALID_DATA))
+            .collect::<Result<Vec<_>, _>>()
+    }).transpose()
+}
+
+pub(super) unsafe fn cert_get_enhanced_key_usage_impl(
+    p_cert_context: *const c_void,
+    dw_flags: u32,
+    p_usage: *mut c_void,
+    pcb_usage: *mut u32,
+) -> BOOL {
+    if p_cert_context.is_null() || pcb_usage.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let selected = match effective_usages(p_cert_context, dw_flags) {
+        Ok(usage) => usage,
+        Err(code) => return super::crypt_error(code),
     };
+    let hdr_sz = std::mem::size_of::<super::asn1::CertEnhkeyUsage>();
+    let not_found_all_uses = selected.is_none();
+    let oid_strs = selected.unwrap_or_default();
 
     let ptrs_sz = oid_strs.len() * std::mem::size_of::<*const u8>();
     let strs_sz: usize = oid_strs.iter().map(|s| s.len() + 1).sum();
@@ -2355,9 +2634,36 @@ pub(super) unsafe fn cert_get_subject_certificate_from_store_impl(
 // PKCS#7 Query & Message Handle APIs
 // ---------------------------------------------------------------------------
 
+// Both decode handles and CryptQueryObject handles are reference-counted
+// under the same lock. A duplicate shares subsequent streaming updates.
+static MESSAGE_DUPLICATES: LazyLock<Mutex<HashMap<usize, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) fn duplicate_message(message: *mut c_void) -> *mut c_void {
+    if message.is_null() {
+        return std::ptr::null_mut();
+    }
+    let key = message as usize;
+    let mut copies = MESSAGE_DUPLICATES.lock().unwrap();
+    if MSGS.with(key, |_| ()).is_none() && !super::pkcs::has_decode_msg(key) {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return std::ptr::null_mut();
+    }
+    *copies.entry(key).or_insert(0) += 1;
+    message
+}
+
 pub(super) fn crypt_msg_close_impl(h_msg: *mut c_void) -> BOOL {
     if !h_msg.is_null() {
         let key = h_msg as usize;
+        let mut copies = MESSAGE_DUPLICATES.lock().unwrap();
+        if let Some(count) = copies.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                copies.remove(&key);
+            }
+            return TRUE;
+        }
         if MSGS.remove(key).is_none() && !super::pkcs::try_close_decode_msg(key) {
             log::warn!("CryptMsgClose({h_msg:p}): foreign message ignored");
         }
@@ -2749,7 +3055,7 @@ const _: () = assert!(std::mem::size_of::<CryptKeyProvParam>() == 24);
 /// exact hash digest per `CryptHashToBeSigned` / `CERT_SIGNATURE_HASH_PROP_ID`, or `None`
 /// when the signature algorithm has no supported single hash digest (causing the caller to
 /// fail with `NTE_BAD_ALGID` rather than silently returning a mismatched SHA-256 hash).
-fn cert_signature_hash_digest(sig_alg_inner: &[u8]) -> Option<crate::misc::bcrypt::Digest> {
+pub(super) fn cert_signature_hash_digest(sig_alg_inner: &[u8]) -> Option<crate::misc::bcrypt::Digest> {
     use crate::misc::bcrypt::Digest;
 
     const OID_RSASSA_PSS: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A];

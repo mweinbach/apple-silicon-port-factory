@@ -2268,6 +2268,16 @@ fn run_core_guest(name: &str, source: &str, libs: &[&str]) {
 }
 
 #[test]
+fn win32_services() {
+    run_core_guest("win32_services", include_str!("os_guests/win32_services.c"), &[]);
+}
+
+#[test]
+fn win32_bindings() {
+    run_core_guest("win32_bindings", include_str!("os_guests/win32_bindings.c"), &[]);
+}
+
+#[test]
 fn core_memory_file() {
     run_core_guest("memory_file", include_str!("os_guests/memory_file.c"), &[]);
 }

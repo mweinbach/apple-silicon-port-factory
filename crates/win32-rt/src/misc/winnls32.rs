@@ -180,11 +180,12 @@ unsafe fn write_profile_w(dst: *mut IMEPROW, prof: &StoredImeProfile) {
 }
 
 unsafe fn send_ime_message_ex_impl(hwnd: HWND, lparam: isize) -> isize {
-    if lparam == 0 {
+    let handle = lparam as *mut std::ffi::c_void;
+    if handle.is_null() || crate::kernel32::memory::GlobalSize(handle) < std::mem::size_of::<IMESTRUCT>() {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let ptr = crate::kernel32::memory::GlobalLock(lparam as *mut std::ffi::c_void) as *mut IMESTRUCT;
+    let ptr = crate::kernel32::memory::GlobalLock(handle).cast::<IMESTRUCT>();
     if ptr.is_null() {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -222,12 +223,13 @@ unsafe fn send_ime_message_ex_impl(hwnd: HWND, lparam: isize) -> isize {
         }
         IME_SETCONVERSIONWINDOW => 1,
         _ => {
+            crate::kernel32::memory::GlobalUnlock(handle);
             crate::teb::set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
-            0
+            return 0;
         }
     };
     std::ptr::write_unaligned(ptr, msg);
-    let _ = crate::kernel32::memory::GlobalUnlock(lparam as *mut std::ffi::c_void);
+    crate::kernel32::memory::GlobalUnlock(handle);
     ret
 }
 
@@ -545,51 +547,34 @@ mod tests {
             let hwnd = 0x00CC_3003usize as HWND;
             assert_eq!(SendIMEMessageExA(hwnd, 0), 0);
 
-            let mut msg = IMESTRUCT {
-                fnc: IME_GETVERSION,
-                ..Default::default()
+            use crate::kernel32::memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock};
+            let short = GlobalAlloc(0x42, 8);
+            assert!(!short.is_null());
+            assert_eq!(SendIMEMessageExW(hwnd, short as isize), 0);
+            assert!(GlobalFree(short).is_null());
+
+            let handle = GlobalAlloc(0x42, std::mem::size_of::<IMESTRUCT>());
+            assert!(!handle.is_null());
+            let invoke = |call: unsafe extern "win64" fn(HWND, isize) -> isize, fnc: u32, value: usize| {
+                let ptr = GlobalLock(handle).cast::<IMESTRUCT>();
+                assert!(!ptr.is_null());
+                ptr.write_unaligned(IMESTRUCT { fnc, wParam: value, ..Default::default() });
+                assert_eq!(GlobalUnlock(handle), FALSE);
+                let ret = call(hwnd, handle as isize);
+                let ptr = GlobalLock(handle).cast::<IMESTRUCT>();
+                assert!(!ptr.is_null());
+                let msg = ptr.read_unaligned();
+                // A leaked lock in the message path would leave a nonzero count here.
+                assert_eq!(GlobalUnlock(handle), FALSE);
+                (ret, msg.wParam)
             };
-            assert_eq!(
-                SendIMEMessageExW(hwnd, &mut msg as *mut IMESTRUCT as isize),
-                1
-            );
-            assert_eq!(msg.wParam, IME_VERSION_310);
-
-            msg.fnc = IME_SETOPEN;
-            msg.wParam = 1;
-            assert_eq!(
-                SendIMEMessageExA(hwnd, &mut msg as *mut IMESTRUCT as isize),
-                0
-            );
-
-            msg.fnc = IME_GETOPEN;
-            msg.wParam = 0;
-            assert_eq!(
-                IME32SendIMEMessageEx(hwnd, &mut msg as *mut IMESTRUCT as isize),
-                1
-            );
-            assert_eq!(msg.wParam, 1);
-
-            msg.fnc = IME_SETCONVERSIONMODE;
-            msg.wParam = 0x19;
-            assert_eq!(
-                SendIMEMessageExW(hwnd, &mut msg as *mut IMESTRUCT as isize),
-                0
-            );
-            msg.fnc = IME_GETCONVERSIONMODE;
-            msg.wParam = 0;
-            assert_eq!(
-                SendIMEMessageExW(hwnd, &mut msg as *mut IMESTRUCT as isize),
-                0x19
-            );
-            assert_eq!(msg.wParam, 0x19);
-
-            // Unknown fnc fails cleanly.
-            msg.fnc = 0xFFFF;
-            assert_eq!(
-                SendIMEMessageExA(hwnd, &mut msg as *mut IMESTRUCT as isize),
-                0
-            );
+            assert_eq!(invoke(SendIMEMessageExW, IME_GETVERSION, 0), (1, IME_VERSION_310));
+            assert_eq!(invoke(SendIMEMessageExA, IME_SETOPEN, 1).0, 0);
+            assert_eq!(invoke(IME32SendIMEMessageEx, IME_GETOPEN, 0), (1, 1));
+            assert_eq!(invoke(SendIMEMessageExW, IME_SETCONVERSIONMODE, 0x19).0, 0);
+            assert_eq!(invoke(SendIMEMessageExW, IME_GETCONVERSIONMODE, 0), (0x19, 0x19));
+            assert_eq!(invoke(SendIMEMessageExA, 0xffff, 0x55), (0, 0x55));
+            assert!(GlobalFree(handle).is_null());
         }
     }
 }

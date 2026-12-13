@@ -736,8 +736,13 @@ struct HostV6Route {
     metric: u32,
 }
 
-fn make_luid(if_type: u32, if_index: u32) -> u64 {
+pub(super) fn make_luid(if_type: u32, if_index: u32) -> u64 {
     ((if_type as u64) << 48) | (((if_index as u64) & 0x00FF_FFFF) << 24)
+}
+
+// Share NSI identities with the corresponding IP Helper conversion APIs.
+pub(super) fn if_guid(name: &str, index: u32) -> GUID {
+    deterministic_guid(0x4946_4755, name, index)
 }
 
 fn deterministic_guid(tag: u32, name: &str, index: u32) -> GUID {
@@ -925,7 +930,7 @@ fn enumerate_host_ifaces() -> Vec<HostIface> {
             iface.index = (i + 1) as u32;
         }
         iface.luid = make_luid(iface.if_type, iface.index);
-        iface.if_guid = deterministic_guid(0x4946_4755, &iface.name, iface.index);
+        iface.if_guid = if_guid(&iface.name, iface.index);
         iface.network_guid = deterministic_guid(0x4E45_5447, &iface.name, iface.index);
     }
     ifaces

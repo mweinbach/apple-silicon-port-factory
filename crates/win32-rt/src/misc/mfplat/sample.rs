@@ -1,10 +1,12 @@
 //! `IMFSample` COM implementation (inherits `IMFAttributes`, slots 33..46) for `mfplat.dll`.
+//! Buffer copy and flattening behavior based on Wine 12.0-rc2 `dlls/mfplat/sample.c`,
+//! Copyright 2021 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
 
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU32;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::com::{com_call_add_ref, com_call_release, register_vtable, Guid};
+use crate::com::{com_call_add_ref, register_vtable, ComPtr, Guid};
 use crate::types::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, HRESULT, S_OK};
 
 use super::attributes::{fill_attr_slots, qi_attr_common, AttrHeader, AttrStore};
@@ -48,17 +50,9 @@ struct SampleState {
     flags: u32,
     sample_time: Option<i64>,
     sample_duration: Option<i64>,
-    buffers: Vec<usize>, // AddRef'd IMFMediaBuffer*
-}
-
-impl Drop for SampleState {
-    fn drop(&mut self) {
-        for p in self.buffers.drain(..) {
-            if p != 0 {
-                unsafe { com_call_release(p as *mut c_void) };
-            }
-        }
-    }
+    // Clone the Arc while holding the sample mutex. AddRef, Release and
+    // other potentially reentrant guest calls run after dropping the lock.
+    buffers: Vec<Arc<ComPtr>>,
 }
 
 #[inline]
@@ -168,62 +162,106 @@ unsafe extern "win64" fn sample_get_buffer_by_index(
     let Some(s) = sample_ref(this) else {
         return E_INVALIDARG;
     };
-    let st = s.sample.lock().unwrap();
-    let Some(&buf) = st.buffers.get(index as usize) else {
+    let buffer = s
+        .sample
+        .lock()
+        .unwrap()
+        .buffers
+        .get(index as usize)
+        .cloned();
+    let Some(buffer) = buffer else {
         return E_INVALIDARG;
     };
-    com_call_add_ref(buf as *mut c_void);
-    std::ptr::write_unaligned(out, buf as *mut c_void);
+    com_call_add_ref(buffer.as_ptr());
+    out.write_unaligned(buffer.as_ptr());
     S_OK
 }
 
-unsafe fn flatten_buffers_into(bufs: &[usize], dest: *mut c_void) -> HRESULT {
-    let mut total = 0u32;
-    for &b in bufs {
-        match buf_get_current_length(b as *mut c_void) {
-            Ok(len) => match total.checked_add(len) {
-                Some(t) => total = t,
-                None => return E_OUTOFMEMORY,
-            },
-            Err(hr) => return hr,
+unsafe fn with_locked_bytes(
+    buffer: *mut c_void,
+    use_bytes: impl FnOnce(*mut u8, u32, u32) -> HRESULT,
+) -> HRESULT {
+    let (ptr, capacity, length) = match buf_lock(buffer) {
+        Ok(lock) => lock,
+        Err(hr) => return hr,
+    };
+    let hr = if length > capacity {
+        E_INVALIDARG
+    } else if (capacity != 0 && ptr.is_null())
+        || (length != 0 && crate::kernel32::memory::IsBadReadPtr(ptr.cast(), length as usize) != 0)
+    {
+        E_POINTER
+    } else {
+        use_bytes(ptr, capacity, length)
+    };
+    let unlock_hr = buf_unlock(buffer);
+    if hr < 0 {
+        hr
+    } else {
+        unlock_hr
+    }
+}
+
+// A 2D buffer's Lock exposes the packed image length, which may differ
+// from both GetCurrentLength and the underlying pitched allocation.
+unsafe fn write_buffer(dest: *mut c_void, src: *const u8, len: u32) -> HRESULT {
+    let hr = with_locked_bytes(dest, |dst, capacity, _| {
+        if len > capacity {
+            return MF_E_BUFFERTOOSMALL;
         }
+        if len != 0 {
+            if crate::kernel32::memory::IsBadWritePtr(dst.cast(), len as usize) != 0 {
+                return E_POINTER;
+            }
+            // Different buffer wrappers can refer to overlapping storage.
+            std::ptr::copy(src, dst, len as usize);
+        }
+        S_OK
+    });
+    if hr < 0 {
+        return hr;
     }
-    let max_len = match buf_get_max_length(dest) {
-        Ok(m) => m,
-        Err(hr) => return hr,
-    };
-    if max_len < total {
-        let _ = buf_set_current_length(dest, 0);
-        return MF_E_BUFFERTOOSMALL;
-    }
-    let (dst_ptr, _, _) = match buf_lock(dest) {
-        Ok(x) => x,
-        Err(hr) => return hr,
-    };
-    let mut offset = 0usize;
-    let mut copy_hr = S_OK;
-    for &b in bufs {
-        let bp = b as *mut c_void;
-        match buf_lock(bp) {
-            Ok((src_ptr, _, cur_len)) => {
-                let n = cur_len as usize;
-                if n > 0 && !src_ptr.is_null() && !dst_ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(src_ptr, dst_ptr.add(offset), n);
+    buf_set_current_length(dest, len)
+}
+
+unsafe fn collect_bytes(buffers: &[Arc<ComPtr>], limit: u32) -> Result<Vec<u8>, HRESULT> {
+    let mut data = Vec::new();
+    for buffer in buffers {
+        let hr = with_locked_bytes(buffer.as_ptr(), |src, _, len| {
+            if len as usize > limit as usize - data.len() {
+                return MF_E_BUFFERTOOSMALL;
+            }
+            if len != 0 {
+                if data.try_reserve(len as usize).is_err() {
+                    return E_OUTOFMEMORY;
                 }
-                offset += n;
-                let _ = buf_unlock(bp);
+                data.extend_from_slice(std::slice::from_raw_parts(src, len as usize));
             }
-            Err(hr) => {
-                copy_hr = hr;
-                break;
-            }
+            S_OK
+        });
+        if hr < 0 {
+            return Err(hr);
         }
     }
-    let _ = buf_unlock(dest);
-    if copy_hr < 0 {
-        return copy_hr;
+    Ok(data)
+}
+
+unsafe fn flatten_buffers_into(buffers: &[Arc<ComPtr>], dest: *mut c_void) -> HRESULT {
+    let hr = match buffers {
+        [] => buf_set_current_length(dest, 0),
+        [single] if single.as_ptr() == dest => with_locked_bytes(dest, |_, _, _| S_OK),
+        [single] => with_locked_bytes(single.as_ptr(), |src, _, len| write_buffer(dest, src, len)),
+        // When the destination is also a later source, a series of memmoves
+        // would overwrite that source before it was read. Snapshot first.
+        _ => match buf_get_max_length(dest).and_then(|limit| collect_bytes(buffers, limit)) {
+            Ok(data) => write_buffer(dest, data.as_ptr(), data.len() as u32),
+            Err(hr) => hr,
+        },
+    };
+    if hr == MF_E_BUFFERTOOSMALL {
+        let _ = buf_set_current_length(dest, 0);
     }
-    buf_set_current_length(dest, total)
+    hr
 }
 
 unsafe extern "win64" fn sample_convert_to_contiguous_buffer(
@@ -231,99 +269,70 @@ unsafe extern "win64" fn sample_convert_to_contiguous_buffer(
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() {
-        std::ptr::write_unaligned(out, std::ptr::null_mut());
+        out.write_unaligned(std::ptr::null_mut());
     }
     let Some(s) = sample_ref(this) else {
         return E_INVALIDARG;
     };
-    let snapshot: Vec<usize> = {
-        let st = s.sample.lock().unwrap();
-        if st.buffers.is_empty() {
-            return E_UNEXPECTED;
-        }
-        if st.buffers.len() == 1 {
-            if !out.is_null() {
-                let single = st.buffers[0] as *mut c_void;
-                com_call_add_ref(single);
-                std::ptr::write_unaligned(out, single);
+    let snapshot = s.sample.lock().unwrap().buffers.clone();
+    let single = match snapshot.as_slice() {
+        [] => return E_UNEXPECTED,
+        [single] => Arc::clone(single),
+        _ => {
+            let data = match collect_bytes(&snapshot, u32::MAX) {
+                Ok(data) => data,
+                Err(hr) => return hr,
+            };
+            let mut raw = std::ptr::null_mut();
+            let hr = create_memory_buffer(data.len() as u32, &mut raw);
+            if hr < 0 {
+                return hr;
             }
-            return S_OK;
-        }
-        for &b in &st.buffers {
-            com_call_add_ref(b as *mut c_void);
-        }
-        st.buffers.clone()
-    };
-
-    let mut total = 0u32;
-    let mut total_hr = S_OK;
-    for &b in &snapshot {
-        match buf_get_current_length(b as *mut c_void) {
-            Ok(len) => match total.checked_add(len) {
-                Some(t) => total = t,
-                None => {
-                    total_hr = E_OUTOFMEMORY;
-                    break;
-                }
-            },
-            Err(hr) => {
-                total_hr = hr;
-                break;
+            let Some(buffer) = ComPtr::from_raw(raw) else {
+                return E_UNEXPECTED;
+            };
+            let hr = write_buffer(raw, data.as_ptr(), data.len() as u32);
+            if hr < 0 {
+                return hr;
             }
+            let buffer = Arc::new(buffer);
+            let mut state = s.sample.lock().unwrap();
+            // A guest Lock or Unlock can edit our list reentrantly. Never
+            // discard those edits by publishing a stale conversion.
+            if state.buffers.len() != snapshot.len()
+                || !state
+                    .buffers
+                    .iter()
+                    .zip(&snapshot)
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                return super::MF_E_INVALIDREQUEST;
+            }
+            // The snapshot pins the old buffers until after the mutex drops.
+            state.buffers = vec![Arc::clone(&buffer)];
+            buffer
         }
-    }
-    if total_hr < 0 {
-        for b in snapshot {
-            com_call_release(b as *mut c_void);
-        }
-        return total_hr;
-    }
-
-    let mut new_buf: *mut c_void = std::ptr::null_mut();
-    let hr = create_memory_buffer(total, &mut new_buf);
-    if hr < 0 {
-        for b in snapshot {
-            com_call_release(b as *mut c_void);
-        }
-        return hr;
-    }
-    let fhr = flatten_buffers_into(&snapshot, new_buf);
-    for b in snapshot {
-        com_call_release(b as *mut c_void);
-    }
-    if fhr < 0 {
-        com_call_release(new_buf);
-        return fhr;
-    }
-
-    // Replace sample's buffer list with [new_buf] (1 ref in sample; add 1 ref for caller if requested).
-    if !out.is_null() {
-        com_call_add_ref(new_buf);
-    }
-    let old_bufs = {
-        let mut st = s.sample.lock().unwrap();
-        std::mem::replace(&mut st.buffers, vec![new_buf as usize])
     };
-    for old in old_bufs {
-        if old != 0 {
-            com_call_release(old as *mut c_void);
-        }
-    }
     if !out.is_null() {
-        std::ptr::write_unaligned(out, new_buf);
+        com_call_add_ref(single.as_ptr());
+        out.write_unaligned(single.as_ptr());
     }
     S_OK
 }
 
 unsafe extern "win64" fn sample_add_buffer(this: usize, buf: *mut c_void) -> HRESULT {
-    if buf.is_null() {
-        return E_POINTER;
-    }
     let Some(s) = sample_ref(this) else {
         return E_INVALIDARG;
     };
-    com_call_add_ref(buf);
-    s.sample.lock().unwrap().buffers.push(buf as usize);
+    let Some(buffer) = ComPtr::retain(buf) else {
+        return E_POINTER;
+    };
+    let buffer = Arc::new(buffer);
+    let mut state = s.sample.lock().unwrap();
+    if state.buffers.try_reserve(1).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    state.buffers.push(buffer);
     S_OK
 }
 
@@ -338,9 +347,7 @@ unsafe extern "win64" fn sample_remove_buffer_by_index(this: usize, index: u32) 
         }
         st.buffers.remove(index as usize)
     };
-    if removed != 0 {
-        com_call_release(removed as *mut c_void);
-    }
+    drop(removed);
     S_OK
 }
 
@@ -348,15 +355,8 @@ unsafe extern "win64" fn sample_remove_all_buffers(this: usize) -> HRESULT {
     let Some(s) = sample_ref(this) else {
         return E_INVALIDARG;
     };
-    let old = {
-        let mut st = s.sample.lock().unwrap();
-        std::mem::take(&mut st.buffers)
-    };
-    for p in old {
-        if p != 0 {
-            com_call_release(p as *mut c_void);
-        }
-    }
+    let old = std::mem::take(&mut s.sample.lock().unwrap().buffers);
+    drop(old);
     S_OK
 }
 
@@ -367,31 +367,20 @@ unsafe extern "win64" fn sample_get_total_length(this: usize, out: *mut u32) -> 
     let Some(s) = sample_ref(this) else {
         return E_INVALIDARG;
     };
-    let snapshot: Vec<usize> = {
-        let st = s.sample.lock().unwrap();
-        for &b in &st.buffers {
-            com_call_add_ref(b as *mut c_void);
-        }
-        st.buffers.clone()
-    };
+    let snapshot = s.sample.lock().unwrap().buffers.clone();
     let mut total = 0u32;
-    let mut hr = S_OK;
-    for b in snapshot {
-        if hr >= 0 {
-            match buf_get_current_length(b as *mut c_void) {
-                Ok(len) => match total.checked_add(len) {
-                    Some(t) => total = t,
-                    None => hr = E_OUTOFMEMORY,
-                },
-                Err(e) => hr = e,
-            }
-        }
-        com_call_release(b as *mut c_void);
+    for buffer in &snapshot {
+        let len = match buf_get_current_length(buffer.as_ptr()) {
+            Ok(len) => len,
+            Err(hr) => return hr,
+        };
+        let Some(sum) = total.checked_add(len) else {
+            return E_OUTOFMEMORY;
+        };
+        total = sum;
     }
-    if hr >= 0 {
-        std::ptr::write_unaligned(out, total);
-    }
-    hr
+    out.write_unaligned(total);
+    S_OK
 }
 
 unsafe extern "win64" fn sample_copy_to_buffer(this: usize, dest: *mut c_void) -> HRESULT {
@@ -401,18 +390,8 @@ unsafe extern "win64" fn sample_copy_to_buffer(this: usize, dest: *mut c_void) -
     let Some(s) = sample_ref(this) else {
         return E_INVALIDARG;
     };
-    let snapshot: Vec<usize> = {
-        let st = s.sample.lock().unwrap();
-        for &b in &st.buffers {
-            com_call_add_ref(b as *mut c_void);
-        }
-        st.buffers.clone()
-    };
-    let hr = flatten_buffers_into(&snapshot, dest);
-    for b in snapshot {
-        com_call_release(b as *mut c_void);
-    }
-    hr
+    let snapshot = s.sample.lock().unwrap().buffers.clone();
+    flatten_buffers_into(&snapshot, dest)
 }
 
 pub(crate) fn fill_sample_slots<T>(qi: usize, release_override: Option<usize>) -> [usize; 47] {

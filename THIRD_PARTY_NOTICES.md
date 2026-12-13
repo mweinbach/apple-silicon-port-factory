@@ -10,9 +10,13 @@ tool integrations.
 
 ## Embedded and Ported Third-Party Code
 
-### Wine 11.23 (ported and adapted Windows API / NT reference implementations)
-- **Upstream:** https://www.winehq.org/ (source: https://gitlab.winehq.org/wine/wine, reference
-  release Wine 11.23)
+### Wine 11.23 and 12.0-rc2 (ported and adapted Windows API and NT implementations)
+
+The [Wine source repository](https://gitlab.winehq.org/wine/wine) supplies two reference points.
+The earlier pass used [wine-11.23](https://github.com/wine-mirror/wine/tree/6a4bd25bb98dd0a840bef4a5ee8e8f4e07f3a987).
+The next pass uses [wine-12.0-rc2](https://github.com/wine-mirror/wine/tree/a2dbe4e6354dfa797077a08d9674ddd274530a98).
+See [the comparison instructions](docs/THIRD_PARTY.md#wine-reference-and-export-audit).
+
 - **Copyright:** Copyright (c) 1993-2026 the Wine project authors
 - **License:** GNU Lesser General Public License, Version 2.1 or later (`LGPL-2.1-or-later`; see
   `LICENSE-LGPL-2.1` in this repository).

@@ -137,16 +137,45 @@ pub unsafe fn alloc(size: usize, zero: bool) -> *mut c_void {
     base.add(HDR) as *mut c_void
 }
 
-unsafe fn header(p: *mut c_void) -> Option<*mut Header> {
-    if p.is_null() {
+/// Guest callers pass arbitrary addresses to HeapSize, HeapValidate,
+/// GlobalHandle and resource decoders. A plausible magic value inside
+/// another object does not make an interior pointer an allocation.
+unsafe fn checked_header(p: *mut c_void, probe: bool) -> Option<*mut Header> {
+    let addr = p as usize;
+    let base = addr.checked_sub(HDR)?;
+    if base == 0 || base & 15 != 0 {
         return None;
     }
-    let h = (p as *mut u8).sub(HDR) as *mut Header;
-    ((*h).magic == MAGIC).then_some(h)
+    let shadow = crate::shadow::heap_on();
+    let capacity = if shadow {
+        // Forked shadow runs can hold both arena and inherited process
+        // blocks. Never enter the host allocator or acquire a lock there.
+        usize::MAX - addr
+    } else {
+        // Darwin reports the allocation extent (including any padding)
+        // only for a block start. No global lock on the process heap.
+        libc::malloc_size(base as *const c_void).checked_sub(HDR)?
+    };
+    // A guest probe can target a protected page. Check the actual host
+    // mapping without taking the guest VM lock or accessing a TEB.
+    if (shadow || probe) && crate::kernel32::memory::accessible_host_end(base, !probe)? < addr {
+        return None;
+    }
+    let h = base as *mut Header;
+    if std::ptr::addr_of!((*h).magic).read_unaligned() != MAGIC
+        || std::ptr::addr_of!((*h).size).read_unaligned() > capacity
+    {
+        return None;
+    }
+    Some(h)
+}
+
+unsafe fn header(p: *mut c_void) -> Option<*mut Header> {
+    checked_header(p, false)
 }
 
 pub unsafe fn is_ours(p: *mut c_void) -> bool {
-    header(p).is_some()
+    checked_header(p, true).is_some()
 }
 
 pub unsafe fn free(p: *mut c_void) -> bool {
@@ -178,7 +207,7 @@ pub unsafe fn free(p: *mut c_void) -> bool {
 }
 
 pub unsafe fn size(p: *mut c_void) -> Option<usize> {
-    header(p).map(|h| (*h).size)
+    checked_header(p, true).map(|h| std::ptr::addr_of!((*h).size).read_unaligned())
 }
 
 pub unsafe fn realloc(p: *mut c_void, new_size: usize, zero: bool, in_place_only: bool) -> *mut c_void {
@@ -217,7 +246,10 @@ pub unsafe fn realloc(p: *mut c_void, new_size: usize, zero: bool, in_place_only
         }
         return np;
     }
-    let nb = libc::realloc(h as *mut c_void, new_size + HDR) as *mut u8;
+    let Some(total) = new_size.checked_add(HDR) else {
+        return std::ptr::null_mut();
+    };
+    let nb = libc::realloc(h as *mut c_void, total) as *mut u8;
     if nb.is_null() {
         return std::ptr::null_mut();
     }
@@ -240,32 +272,36 @@ pub unsafe fn realloc(p: *mut c_void, new_size: usize, zero: bool, in_place_only
 // below the aligned block, so `_aligned_free` only needs the user pointer).
 
 pub unsafe fn aligned_alloc(size: usize, align: usize, offset: usize) -> *mut c_void {
+    if !align.is_power_of_two() || (offset != 0 && offset >= size) {
+        return std::ptr::null_mut();
+    }
     let align = align.max(std::mem::size_of::<usize>());
-    if !align.is_power_of_two() {
+    const META: usize = std::mem::size_of::<usize>() * 2;
+    let Some(total) = size.checked_add(META).and_then(|v| v.checked_add(align - 1)) else {
+        return std::ptr::null_mut();
+    };
+    let raw = alloc(total, false);
+    if raw.is_null() {
         return std::ptr::null_mut();
     }
-    let total = size + align + std::mem::size_of::<usize>() * 2;
-    let raw = alloc(total, false) as usize;
-    if raw == 0 {
-        return std::ptr::null_mut();
-    }
-    let start = raw + std::mem::size_of::<usize>() * 2 + offset;
-    let aligned = ((start + align - 1) & !(align - 1)) - offset;
-    *((aligned - std::mem::size_of::<usize>()) as *mut usize) = raw;
-    *((aligned - 2 * std::mem::size_of::<usize>()) as *mut usize) = size;
-    aligned as *mut c_void
+    // The caller aligns p + offset, so an odd offset also makes both
+    // metadata words unaligned. Compute only the low bits of the padding.
+    let start = raw.cast::<u8>().add(META);
+    let pad = (start as usize).wrapping_add(offset).wrapping_neg() & (align - 1);
+    let aligned = start.add(pad);
+    aligned.cast::<*mut c_void>().sub(1).write_unaligned(raw);
+    aligned.cast::<usize>().sub(2).write_unaligned(size);
+    aligned.cast()
 }
 
 pub unsafe fn aligned_free(p: *mut c_void) {
-    if p.is_null() {
-        return;
+    if !p.is_null() {
+        free(p.cast::<*mut c_void>().sub(1).read_unaligned());
     }
-    let raw = *((p as usize - std::mem::size_of::<usize>()) as *const usize);
-    free(raw as *mut c_void);
 }
 
 pub unsafe fn aligned_size(p: *mut c_void) -> usize {
-    *((p as usize - 2 * std::mem::size_of::<usize>()) as *const usize)
+    p.cast::<usize>().sub(2).read_unaligned()
 }
 
 pub unsafe fn aligned_realloc(p: *mut c_void, size: usize, align: usize, offset: usize) -> *mut c_void {
@@ -289,6 +325,23 @@ pub unsafe fn aligned_realloc(p: *mut c_void, size: usize, align: usize, offset:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn heap_probes_reject_interior_pointers_even_with_forged_metadata() {
+        unsafe {
+            let original = alloc(64, true);
+            assert!(!original.is_null());
+            original.cast::<Header>().write(Header { size: 8, magic: MAGIC, heap: 0 });
+            for bad in [original.cast::<u8>().add(1).cast(), original.cast::<u8>().add(HDR).cast(),
+                        1usize as *mut c_void, usize::MAX as *mut c_void] {
+                assert!(!is_ours(bad));
+                assert_eq!(size(bad), None);
+                assert!(header(bad).is_none());
+            }
+            assert_eq!(size(original), Some(64));
+            assert!(free(original));
+        }
+    }
+
     #[test]
     fn roundtrip() {
         unsafe {

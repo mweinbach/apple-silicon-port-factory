@@ -6,12 +6,15 @@
 //! registration, BLE GATT query entry points, and a complete Bluetooth Service
 //! Discovery Protocol (SDP) binary stream parser.
 
+mod strings;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use crate::kernel32::memory::inaccessible;
 use crate::teb::set_last_error;
 use crate::types::{BOOL, DWORD, FALSE, HANDLE, HRESULT, HWND, TRUE, WCHAR};
 
@@ -30,7 +33,7 @@ const ERROR_OUTOFMEMORY: DWORD = 14;
 const ERROR_NOT_SUPPORTED: DWORD = 50;
 const ERROR_INVALID_PARAMETER: DWORD = 87;
 const ERROR_CALL_NOT_IMPLEMENTED: DWORD = 120;
-const ERROR_INSUFFICIENT_BUFFER: DWORD = 122;
+const ERROR_MORE_DATA: DWORD = 234;
 const ERROR_NO_MORE_ITEMS: DWORD = 259;
 const ERROR_NOT_FOUND: DWORD = 1168;
 const ERROR_REVISION_MISMATCH: DWORD = 1306;
@@ -705,12 +708,23 @@ unsafe fn sdp_read_element_data(
     }
 }
 
+// SDP elements can contain borrowed pointers into the stream. Validate
+// the entire declared span before handing one of those pointers to a caller.
+fn sdp_readable(stream: *const u8, stream_size: u32) -> bool {
+    !stream.is_null() && stream_size != 0
+        && inaccessible(stream as usize, stream_size as usize, false).is_none()
+}
+
+fn sdp_writable<T>(out: *mut T) -> bool {
+    !out.is_null() && inaccessible(out as usize, std::mem::size_of::<T>(), true).is_none()
+}
+
 pub unsafe extern "win64" fn BluetoothSdpGetElementData(
     stream: *const u8,
     stream_size: u32,
     data: *mut SdpElementData,
 ) -> DWORD {
-    if stream.is_null() || stream_size == 0 || data.is_null() {
+    if !sdp_readable(stream, stream_size) || !sdp_writable(data) {
         return ERROR_INVALID_PARAMETER;
     }
     match sdp_read_element_data(stream, stream_size as usize) {
@@ -728,51 +742,37 @@ pub unsafe extern "win64" fn BluetoothSdpGetContainerElementData(
     handle: *mut HANDLE,
     data: *mut SdpElementData,
 ) -> DWORD {
-    if stream.is_null() || stream_size == 0 || handle.is_null() || data.is_null() {
+    if !sdp_readable(stream, stream_size) || !sdp_writable(handle) || !sdp_writable(data) {
         return ERROR_INVALID_PARAMETER;
     }
 
+    // Revalidate the sequence on every call. The caller may have supplied a
+    // larger buffer containing siblings after the requested container.
     let total_size = stream_size as usize;
-    let stream_start = stream as usize;
-    let stream_end = match stream_start.checked_add(total_size) {
-        Some(end) => end,
-        None => return ERROR_INVALID_PARAMETER,
+    let header = ptr::read_unaligned(stream);
+    let element_type = (header >> 3) as u32;
+    if !matches!(element_type, SDP_TYPE_SEQUENCE | SDP_TYPE_ALTERNATIVE) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some((size_bytes, payload_len)) = sdp_read_var_size(stream.add(1), total_size - 1, header & 7) else {
+        return ERROR_INVALID_PARAMETER;
     };
-
-    let cursor_addr = ptr::read_unaligned(handle) as usize;
-    let (elem_ptr, rem) = if cursor_addr == 0 {
-        let header = ptr::read_unaligned(stream);
-        let elem_type = ((header & 0xF8) >> 3) as u32;
-        let size_desc = header & 0x07;
-        if elem_type != SDP_TYPE_SEQUENCE && elem_type != SDP_TYPE_ALTERNATIVE {
-            return ERROR_INVALID_PARAMETER;
-        }
-        if !(SDP_SIZE_DESC_NEXT_UINT8..=SDP_SIZE_DESC_NEXT_UINT32).contains(&size_desc) {
-            return ERROR_INVALID_PARAMETER;
-        }
-        let body = stream.add(1);
-        let after_hdr = total_size - 1;
-        let Some((size_bytes, payload_len)) = sdp_read_var_size(body, after_hdr, size_desc) else {
-            return ERROR_INVALID_PARAMETER;
-        };
-        let avail = after_hdr - size_bytes;
-        if avail < payload_len as usize {
-            return ERROR_INVALID_PARAMETER;
-        }
-        if payload_len == 0 {
-            return ERROR_NO_MORE_ITEMS;
-        }
-        (body.add(size_bytes), payload_len as usize)
-    } else {
-        if cursor_addr < stream_start || cursor_addr > stream_end {
-            return ERROR_INVALID_PARAMETER;
-        }
-        if cursor_addr == stream_end {
-            return ERROR_NO_MORE_ITEMS;
-        }
-        (cursor_addr as *const u8, stream_end - cursor_addr)
-    };
-
+    let header_len = 1 + size_bytes;
+    if payload_len as usize > total_size - header_len {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let payload = stream.add(header_len) as usize;
+    let end = payload + payload_len as usize;
+    let cursor = ptr::read_unaligned(handle) as usize;
+    let current = if cursor == 0 { payload } else { cursor };
+    if current < payload || current > end {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if current == end {
+        return ERROR_NO_MORE_ITEMS;
+    }
+    let elem_ptr = current as *const u8;
+    let rem = end - current;
     match sdp_read_element_data(elem_ptr, rem) {
         Ok((elem, consumed)) => {
             ptr::write_unaligned(data, elem);
@@ -871,7 +871,7 @@ pub unsafe extern "win64" fn BluetoothSdpGetAttributeValue(
     attribute_id: u16,
     data: *mut SdpElementData,
 ) -> DWORD {
-    if stream.is_null() || data.is_null() {
+    if stream.is_null() || !sdp_writable(data) {
         return ERROR_INVALID_PARAMETER;
     }
     let mut root = SdpElementData {
@@ -934,15 +934,24 @@ pub unsafe extern "win64" fn BluetoothSdpGetString(
     out_string: *mut WCHAR,
     pcch_string_length: *mut u32,
 ) -> DWORD {
-    if record_stream.is_null() || pcch_string_length.is_null() {
+    if record_stream.is_null() || !sdp_writable(pcch_string_length) {
         return ERROR_INVALID_PARAMETER;
     }
-    let base_attr = if string_data.is_null() {
-        0x0100u16
+    let (base_attr, mib) = if string_data.is_null() {
+        match strings::language_base(record_stream, record_length) {
+            Ok(language) => language,
+            Err(status) => return status,
+        }
     } else {
-        ptr::read_unaligned(string_data).attribute_id
+        if inaccessible(string_data as usize, std::mem::size_of::<SdpStringTypeData>(), false).is_some() {
+            return ERROR_INVALID_PARAMETER;
+        }
+        let data = ptr::read_unaligned(string_data);
+        (data.attribute_id, data.mibe_num)
     };
-    let target_attr = base_attr.wrapping_add(string_offset);
+    let Some(target_attr) = base_attr.checked_add(string_offset) else {
+        return ERROR_INVALID_PARAMETER;
+    };
 
     let mut elem = SdpElementData {
         type_: 0,
@@ -954,21 +963,23 @@ pub unsafe extern "win64" fn BluetoothSdpGetString(
         return res;
     }
     if elem.type_ != SDP_TYPE_STRING {
-        return ERROR_INVALID_DATA;
+        return ERROR_INVALID_PARAMETER;
     }
     let str_ptr = usize::from_ne_bytes(elem.data[0..8].try_into().unwrap()) as *const u8;
     let str_len = u32::from_ne_bytes(elem.data[8..12].try_into().unwrap()) as usize;
     let bytes = std::slice::from_raw_parts(str_ptr, str_len);
-    let text = String::from_utf8_lossy(bytes);
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    if wide.last().copied() != Some(0) {
-        wide.push(0);
+    let wide = match strings::decode(bytes, mib) {
+        Ok(text) => text,
+        Err(status) => return status,
+    };
+    let Ok(required) = u32::try_from(wide.len()) else { return ERROR_INVALID_DATA };
+    let enough = !out_string.is_null() && ptr::read_unaligned(pcch_string_length) >= required;
+    ptr::write_unaligned(pcch_string_length, required);
+    if !enough {
+        return ERROR_MORE_DATA;
     }
-
-    let cap = ptr::read_unaligned(pcch_string_length) as usize;
-    ptr::write_unaligned(pcch_string_length, wide.len() as u32);
-    if out_string.is_null() || cap < wide.len() {
-        return ERROR_INSUFFICIENT_BUFFER;
+    if inaccessible(out_string as usize, std::mem::size_of_val(wide.as_slice()), true).is_some() {
+        return ERROR_INVALID_PARAMETER;
     }
     for (i, ch) in wide.iter().enumerate() {
         ptr::write_unaligned(out_string.add(i), *ch);

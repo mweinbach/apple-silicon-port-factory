@@ -1,5 +1,5 @@
-//! xinput1_4.dll (also `xinput1_3.dll` / `xinput9_1_0.dll`, see
-//! `crate::canonical_dll`): XInput on GameController.framework.
+//! xinput1_4.dll and the shared GameController.framework backend. Older
+//! XInput and UAP DLLs have separate export and ordinal tables.
 //!
 //! The game imports `XInputGetState` (ordinal 2) statically. Wwise's
 //! `AkXInputRumbleSink` loads `XInput9_1_0.dll` / `XInput1_4.dll` /
@@ -18,6 +18,10 @@
 //! * triggers are 0..255,
 //! * no deadzone is applied (games apply their own),
 //! * `dwPacketNumber` changes only when the state changes.
+//!
+//! Extended capability layout and ordinal behavior adapted from Wine 12.0-rc2,
+//! include/xinput.h and dlls/xinput1_3/main.c (LGPL-2.1-or-later).
+//! Copyright 2008 Andrew Fenn, 2018 Aric Stewart, 2021 Rémi Bernon for CodeWeavers.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -27,13 +31,16 @@ use std::time::{Duration, Instant};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[
+    (1, "DllMain"),
     (2, "XInputGetState"),
     (3, "XInputSetState"),
     (4, "XInputGetCapabilities"),
     (5, "XInputEnable"),
     (7, "XInputGetBatteryInformation"),
     (8, "XInputGetKeystroke"),
+    (10, "XInputGetAudioDeviceIds"),
     (100, "XInputGetStateEx"),
+    (108, "XInputGetCapabilitiesEx"),
 ];
 
 const ERROR_SUCCESS: u32 = 0;
@@ -42,6 +49,12 @@ const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 const ERROR_EMPTY: u32 = 4306;
 
 pub const XUSER_MAX_COUNT: usize = 4;
+
+// This is the Xbox-compatible logical pad presented by DirectInput and
+// Windows.Gaming.Input. GameController doesn't identify the underlying USB
+// device, so the host hardware revision is unknown.
+pub(super) const GAMEPAD_VENDOR_ID: u16 = 0x045E;
+pub(super) const GAMEPAD_PRODUCT_ID: u16 = 0x028E;
 
 pub mod btn {
     pub const DPAD_UP: u16 = 0x0001;
@@ -104,6 +117,17 @@ pub struct Capabilities {
     pub vibration: Vibration,
 }
 const _: () = assert!(std::mem::size_of::<Capabilities>() == 20);
+
+#[repr(C)]
+pub struct CapabilitiesEx {
+    pub capabilities: Capabilities,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub version_number: u16,
+    pub reserved: u16,
+    pub reserved2: u32,
+}
+const _: () = assert!(std::mem::size_of::<CapabilitiesEx>() == 32);
 
 /// `XINPUT_BATTERY_INFORMATION`.
 #[repr(C)]
@@ -1143,6 +1167,64 @@ pub unsafe extern "win64" fn XInputGetCapabilities(user: u32, flags: u32, c: *mu
     ERROR_SUCCESS
 }
 
+pub unsafe extern "win64" fn XInputGetCapabilitiesEx(
+    _reserved: u32,
+    user: u32,
+    flags: u32,
+    out: *mut CapabilitiesEx,
+) -> u32 {
+    if out.is_null() {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    let status = XInputGetCapabilities(user, flags, std::ptr::addr_of_mut!((*out).capabilities));
+    if status != ERROR_SUCCESS {
+        return status;
+    }
+    // Like Wine, leave both undocumented fields untouched.
+    std::ptr::addr_of_mut!((*out).vendor_id).write_unaligned(GAMEPAD_VENDOR_ID);
+    std::ptr::addr_of_mut!((*out).product_id).write_unaligned(GAMEPAD_PRODUCT_ID);
+    std::ptr::addr_of_mut!((*out).version_number).write_unaligned(0);
+    ERROR_SUCCESS
+}
+
+/// GameController exposes no headset endpoints for these slots. The XInput
+/// no-headset contract returns empty identifiers for a connected controller.
+pub unsafe extern "win64" fn XInputGetAudioDeviceIds(
+    user: u32,
+    render: *mut u16,
+    render_count: *mut u32,
+    capture: *mut u16,
+    capture_count: *mut u32,
+) -> u32 {
+    if (!render.is_null() && render_count.is_null()) || (!capture.is_null() && capture_count.is_null()) {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    if let Err(e) = connected(user) {
+        return e;
+    }
+    for (buffer, count) in [(render, render_count), (capture, capture_count)] {
+        if !count.is_null() {
+            if !buffer.is_null() && count.read_unaligned() != 0 {
+                buffer.write_unaligned(0);
+            }
+            count.write_unaligned(0);
+        }
+    }
+    ERROR_SUCCESS
+}
+
+/// Like Wine's shared XInput entry point, opt out of per-thread loader
+/// notifications on process attach. Device state belongs to the backend,
+/// so unloading one XInput version must leave the others intact.
+pub unsafe extern "win64" fn DllMain(instance: usize, reason: u32, _reserved: *mut c_void) -> i32 {
+    if reason == 1 {
+        if let Some(loader) = crate::try_loader() {
+            loader.disable_thread_library_calls(instance);
+        }
+    }
+    crate::types::TRUE
+}
+
 pub unsafe extern "win64" fn XInputEnable(enable: i32) {
     ENABLED.store(enable != 0, Ordering::Release);
     for u in 0..XUSER_MAX_COUNT {
@@ -1299,9 +1381,135 @@ pub unsafe extern "win64" fn XInputGetKeystroke(user: u32, _r: u32, k: *mut c_vo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::misc::xinput1_3::XInputGetDSoundAudioDeviceGuids;
 
     /// Slots are global: run these one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn versioned_exports_keep_distinct_names_ordinals_and_shared_state() {
+        // Each column is one export. Zero means the function must be absent
+        // in this DLL, including through the canonical name resolver.
+        let names = [
+            "DllMain",
+            "XInputGetState",
+            "XInputSetState",
+            "XInputGetCapabilities",
+            "XInputEnable",
+            "XInputGetDSoundAudioDeviceGuids",
+            "XInputGetBatteryInformation",
+            "XInputGetKeystroke",
+            "XInputGetAudioDeviceIds",
+            "XInputGetStateEx",
+            "XInputGetCapabilitiesEx",
+        ];
+        for (dll, ordinals) in [
+            ("xinput1_1.dll", [0, 5, 4, 2, 1, 3, 0, 0, 0, 0, 0]),
+            ("xinput1_2.dll", [0, 5, 4, 2, 1, 3, 0, 0, 0, 0, 0]),
+            ("xinput1_3.dll", [1, 2, 3, 4, 5, 6, 7, 8, 0, 100, 0]),
+            ("xinput1_4.dll", [1, 2, 3, 4, 5, 0, 7, 8, 10, 100, 108]),
+            ("xinput9_1_0.dll", [0, 4, 3, 1, 0, 2, 0, 0, 0, 0, 0]),
+            ("xinputuap.dll", [1, 7, 8, 5, 2, 0, 4, 6, 3, 0, 0]),
+        ] {
+            let entry = crate::find_builtin(dll).unwrap();
+            assert_eq!(entry.name, dll);
+            let count = ordinals.iter().filter(|&&o| o != 0).count();
+            assert_eq!(entry.exports.len(), count, "{dll}");
+            assert_eq!(entry.ordinals.len(), count, "{dll}");
+            for (name, ordinal) in names.into_iter().zip(ordinals) {
+                let resolved = crate::lookup(dll, name);
+                if ordinal == 0 {
+                    assert!(resolved.is_none(), "unexpected {dll}!{name}");
+                    continue;
+                }
+                assert!(resolved.is_some(), "missing {dll}!{name}");
+                assert_eq!(crate::lookup_ordinal(dll, ordinal), resolved, "{dll}!#{ordinal}");
+                let shared = if name == "XInputGetDSoundAudioDeviceGuids" {
+                    "xinput1_3.dll"
+                } else {
+                    "xinput1_4.dll"
+                };
+                assert_eq!(resolved, crate::lookup(shared, name), "{dll}!{name}");
+            }
+            for ordinal in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100, 108] {
+                if !ordinals.contains(&ordinal) {
+                    assert!(crate::lookup_ordinal(dll, ordinal).is_none(), "{dll}!#{ordinal}");
+                }
+            }
+        }
+
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        backend_connect(3, DeviceInfo::default());
+        backend_update(3, Gamepad { buttons: btn::A | btn::GUIDE, ..Default::default() });
+        unsafe {
+            let mut state = State::default();
+            for (dll, ordinal) in [("xinput1_1.dll", 5), ("xinput9_1_0.dll", 4), ("xinputuap.dll", 7)] {
+                let get: unsafe extern "win64" fn(u32, *mut State) -> u32 =
+                    std::mem::transmute(crate::lookup_ordinal(dll, ordinal).unwrap());
+                assert_eq!(get(3, &mut state), ERROR_SUCCESS);
+                assert_eq!(state.gamepad.buttons, btn::A);
+            }
+        }
+        backend_disconnect(3);
+    }
+
+    #[test]
+    fn extended_caps_and_headset_queries_preserve_guest_boundaries() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for (dll, ordinal, name) in [
+            ("xinput1_3.dll", 6, "XInputGetDSoundAudioDeviceGuids"),
+            ("xinput1_4.dll", 10, "XInputGetAudioDeviceIds"),
+            ("xinput1_4.dll", 108, "XInputGetCapabilitiesEx"),
+        ] {
+            let resolved = crate::lookup(dll, name).expect("missing XInput export");
+            assert_eq!(crate::lookup_ordinal(dll, ordinal), Some(resolved));
+        }
+        unsafe {
+            let null = std::ptr::null_mut();
+            let mut raw = [0xA5u8; 34];
+            let ex = raw.as_mut_ptr().add(1).cast::<CapabilitiesEx>();
+            assert_eq!(XInputGetCapabilitiesEx(1, 4, 0, ex), ERROR_BAD_ARGUMENTS);
+            assert_eq!(XInputGetCapabilitiesEx(1, 3, 0, std::ptr::null_mut()), ERROR_BAD_ARGUMENTS);
+            assert_eq!(XInputGetCapabilitiesEx(1, 3, 0, ex), ERROR_DEVICE_NOT_CONNECTED);
+            assert_eq!(raw, [0xA5; 34]);
+            backend_connect(3, DeviceInfo { wireless: true, ..Default::default() });
+            assert_eq!(XInputGetCapabilitiesEx(1, 3, 2, ex), ERROR_BAD_ARGUMENTS);
+            assert_eq!(raw, [0xA5; 34]);
+            assert_eq!(XInputGetCapabilitiesEx(1, 3, 1, ex), ERROR_SUCCESS);
+            let caps = ex.read_unaligned();
+            assert_eq!(caps.capabilities.flags, XINPUT_CAPS_WIRELESS);
+            assert_eq!((caps.vendor_id, caps.product_id, caps.version_number), (0x045E, 0x028E, 0));
+            assert_eq!(raw[0], 0xA5);
+            assert_eq!(&raw[27..], &[0xA5; 7]);
+
+            let mut endpoints = [0xA5u8; 34];
+            let render = endpoints.as_mut_ptr().add(1);
+            let capture = render.add(16);
+            assert_eq!(XInputGetDSoundAudioDeviceGuids(3, render.cast(), capture.cast()), ERROR_SUCCESS);
+            assert_eq!(&endpoints[1..33], &[0; 32]);
+            assert_eq!((endpoints[0], endpoints[33]), (0xA5, 0xA5));
+
+            endpoints.fill(0xA5);
+            let mut counts = [0xEEu8; 10];
+            let a = counts.as_mut_ptr().add(1).cast::<u32>();
+            let b = a.add(1);
+            a.write_unaligned(8);
+            b.write_unaligned(0);
+            assert_eq!(XInputGetAudioDeviceIds(3, render.cast(), a, capture.cast(), b), ERROR_SUCCESS);
+            assert_eq!(&counts, &[0xEE, 0, 0, 0, 0, 0, 0, 0, 0, 0xEE]);
+            assert_eq!(&endpoints[1..3], &[0, 0]);
+            assert_eq!(&endpoints[3..], &[0xA5; 31]);
+            a.write_unaligned(9);
+            assert_eq!(XInputGetAudioDeviceIds(3, null, a, null, std::ptr::null_mut()), ERROR_SUCCESS);
+            assert_eq!(a.read_unaligned(), 0);
+            backend_disconnect(3);
+            counts.fill(0xEE);
+            assert_eq!(XInputGetAudioDeviceIds(3, null, a, null, b), ERROR_DEVICE_NOT_CONNECTED);
+            assert_eq!(counts, [0xEE; 10]);
+            assert_eq!(XInputGetDSoundAudioDeviceGuids(3, render.cast(), capture.cast()), ERROR_DEVICE_NOT_CONNECTED);
+            assert_eq!(&endpoints[3..], &[0xA5; 31]);
+        }
+    }
 
     #[test]
     fn conversions() {

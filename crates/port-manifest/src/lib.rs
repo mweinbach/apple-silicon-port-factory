@@ -6,6 +6,7 @@
 //! GPU dependencies) so it compiles cleanly on `aarch64-apple-darwin`,
 //! `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-apple-darwin`.
 
+pub mod api_sets;
 pub mod dll_map;
 pub mod knobs;
 pub mod manifest;

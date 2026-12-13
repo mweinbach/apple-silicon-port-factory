@@ -1,16 +1,26 @@
-//! dwmapi.dll: Desktop Window Manager attributes and composition timing.
-//! Persists per-HWND attributes for accurate `DwmSetWindowAttribute` /
-//! `DwmGetWindowAttribute` round-tripping and populates real display refresh
-//! rate and QPC timing in `DwmGetCompositionTimingInfo`.
+//! DWM queries over the guest desktop, window table, and display clock.
+//!
+//! Adapted from Wine 12.0-rc2, dlls/dwmapi/dwmapi_main.c, dlls/dwmapi/tests/dwmapi.c,
+//! include/dwmapi.h and the caption hit tests in dlls/win32u/defwnd.c.
+//! Copyright 2007 Andras Kovacs, 2020 Zhiyi Zhang for CodeWeavers,
+//! 1993, 1996 Alexandre Julliard, 1995 Alex Korobka, and 2022 Jacek Caban
+//! for CodeWeavers. SPDX-License-Identifier: LGPL-2.1-or-later
 
+use crate::kernel32::time::{interrupt_time_100ns, QPC_FREQUENCY};
+use crate::misc::wtsapi32 as wts;
 use crate::types::*;
+use crate::user32::{misc, monitor, window, wm, ws, LPARAM, LRESULT, RECT, WPARAM};
+use crate::{advapi32 as reg, strings::to_wide_z};
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::ptr::null_mut;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
-const ERROR_INVALID_WINDOW_HANDLE_HR: HRESULT = 0x8007_0578u32 as HRESULT;
+const E_HANDLE: HRESULT = 0x8007_0006u32 as HRESULT;
+const MILERR_MISMATCHED_SIZE: HRESULT = 0x8898_0090u32 as HRESULT;
+const DWM_E_COMPOSITIONDISABLED: HRESULT = 0x8026_3001u32 as HRESULT;
 const ERROR_INSUFFICIENT_BUFFER_HR: HRESULT = 0x8007_007Au32 as HRESULT;
 
 const DWMWA_NCRENDERING_ENABLED: u32 = 1;
@@ -43,17 +53,52 @@ const DWMNCRP_DISABLED: u32 = 1;
 const DWM_CLOAKED_APP: u32 = 1;
 const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
 
-static HWND_ATTRS: LazyLock<Mutex<HashMap<(usize, u32), Vec<u8>>>> =
+const WS_EX_LAYOUTRTL: u32 = 0x0040_0000;
+const SM_CXSIZE: i32 = 30;
+const COLOR_ACTIVECAPTION: i32 = 2;
+const REG_DWORD: u32 = 4;
+const HTMINBUTTON: LRESULT = 8;
+const HTMAXBUTTON: LRESULT = 9;
+const HTCLOSE: LRESULT = 20;
+
+// Keep only guest-side settings. A weak reference prevents a recycled HWND
+// from inheriting an unrelated window's attributes or extending its lifetime.
+struct Attributes {
+    owner: Weak<window::Window>,
+    values: HashMap<u32, u32>,
+}
+
+static HWND_ATTRS: LazyLock<Mutex<HashMap<usize, Attributes>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn primary_refresh_hz() -> u32 {
-    let monitors = crate::macos::display::monitors();
-    monitors
-        .iter()
-        .find(|m| m.primary)
-        .or_else(|| monitors.first())
-        .map(|m| m.refresh_hz.max(1))
-        .unwrap_or(60)
+fn live_window(hwnd: HWND) -> Option<Arc<window::Window>> {
+    if !composition_enabled() {
+        return None;
+    }
+    let win = window::get(hwnd as usize)?;
+    let valid = {
+        let data = win.data();
+        !data.message_only && !data.destroying
+    };
+    valid.then_some(win)
+}
+
+fn setting(win: &window::Window, attr: u32) -> Option<u32> {
+    let attrs = HWND_ATTRS.lock().unwrap_or_else(|e| e.into_inner());
+    let values = attrs.get(&win.hwnd)?;
+    if !std::ptr::eq(values.owner.as_ptr(), win) {
+        return None;
+    }
+    values.values.get(&attr).copied()
+}
+
+fn composition_enabled() -> bool {
+    // Wine queries RtlGetVersion. These are the same guest version fields.
+    (crate::teb::OS_MAJOR, crate::teb::OS_MINOR) >= (6, 3)
+}
+
+fn nc_rendering(win: &window::Window) -> bool {
+    composition_enabled() && setting(win, DWMWA_NCRENDERING_POLICY) != Some(DWMNCRP_DISABLED)
 }
 
 fn is_readonly_attr(attr: u32) -> bool {
@@ -104,16 +149,176 @@ pub unsafe extern "win64" fn DwmSetWindowAttribute(
     pv: *const u8,
     cb: u32,
 ) -> HRESULT {
-    if hwnd.is_null() {
-        return ERROR_INVALID_WINDOW_HANDLE_HR;
-    }
-    if pv.is_null() || cb == 0 || cb > 1024 || is_readonly_attr(attr) {
+    let Some(win) = live_window(hwnd) else {
+        return E_HANDLE;
+    };
+    // All writable attributes supported here are DWORDs, BOOLs or 32-bit enums.
+    if pv.is_null() || cb != 4 || !is_known_attr(attr) || is_readonly_attr(attr) {
         return E_INVALIDARG;
     }
-    let data = std::slice::from_raw_parts(pv, cb as usize).to_vec();
-    HWND_ATTRS.lock().unwrap().insert((hwnd as usize, attr), data);
-    log::debug!("DwmSetWindowAttribute(hwnd {:#x}, attr {attr}, cb {cb}) -> S_OK", hwnd as usize);
+    let value = pv.cast::<u32>().read_unaligned();
+    let valid = match attr {
+        DWMWA_NCRENDERING_POLICY | DWMWA_FLIP3D_POLICY => value <= 2,
+        DWMWA_WINDOW_CORNER_PREFERENCE => value <= 3,
+        DWMWA_SYSTEMBACKDROP_TYPE => value <= 4,
+        _ => true,
+    };
+    if !valid {
+        return E_INVALIDARG;
+    }
+    let mut attrs = HWND_ATTRS.lock().unwrap_or_else(|e| e.into_inner());
+    attrs.retain(|_, entry| entry.owner.strong_count() != 0);
+    let entry = attrs.entry(win.hwnd).or_insert_with(|| Attributes {
+        owner: Arc::downgrade(&win),
+        values: HashMap::new(),
+    });
+    if entry.owner.as_ptr() != Arc::as_ptr(&win) {
+        entry.owner = Arc::downgrade(&win);
+        entry.values.clear();
+    }
+    entry.values.insert(attr, value);
     S_OK
+}
+
+fn cloaked(win: &window::Window) -> u32 {
+    const DWM_CLOAKED_INHERITED: u32 = 4;
+    if setting(win, DWMWA_CLOAK).is_some_and(|v| v != 0) {
+        return DWM_CLOAKED_APP;
+    }
+    let ancestor = |w: &window::Window| {
+        let data = w.data();
+        if data.style & ws::CHILD != 0 {
+            data.parent
+        } else {
+            data.owner
+        }
+    };
+    let mut parent = ancestor(win);
+    for _ in 0..64 {
+        if parent == 0 || parent == win.hwnd {
+            break;
+        }
+        let Some(next) = window::get(parent) else {
+            break;
+        };
+        if setting(&next, DWMWA_CLOAK).is_some_and(|v| v != 0) {
+            return DWM_CLOAKED_INHERITED;
+        }
+        parent = ancestor(&next);
+    }
+    0
+}
+
+struct CaptionButtons {
+    frame: RECT,
+    bounds: RECT,
+    rtl: bool,
+    close_width: i32,
+    box_width: i32,
+}
+
+impl CaptionButtons {
+    fn for_window(win: &window::Window) -> Option<Self> {
+        let (frame, style, exstyle) = {
+            let data = win.data();
+            if !data.visible || data.minimized || data.style & ws::CHILD != 0 {
+                return None;
+            }
+            (data.rect, data.style, data.exstyle)
+        };
+        if style & ws::CAPTION != ws::CAPTION
+            || style & ws::SYSMENU == 0
+            || !nc_rendering(win)
+            || cloaked(win) != 0
+        {
+            return None;
+        }
+        let width = frame.right.checked_sub(frame.left)?;
+        let height = frame.bottom.checked_sub(frame.top)?;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let scale = crate::macos::display::scale_for_rect(&frame);
+        let (left, top, right, _) = window::nc_insets_for_scale(style, exstyle, scale);
+        let close_width = top.saturating_sub(left);
+        let last = width.saturating_sub(right);
+        let bottom = top.min(height);
+        if close_width <= 0 || last <= left || bottom <= left {
+            return None;
+        }
+        // Win32 reserves both boxes if either style bit is present. Small
+        // tool captions have only the close button.
+        let box_width = if style & (ws::MINIMIZEBOX | ws::MAXIMIZEBOX) != 0
+            && exstyle & ws::EX_TOOLWINDOW == 0
+        {
+            let dpi = monitor::dpi_for_window(win.hwnd);
+            unsafe { misc::GetSystemMetricsForDpi(SM_CXSIZE, dpi) }.max(0)
+        } else {
+            0
+        };
+        let width = close_width
+            .saturating_add(box_width.saturating_mul(2))
+            .min(last - left);
+        let rtl = setting(win, DWMWA_NONCLIENT_RTL_LAYOUT)
+            .map_or(exstyle & WS_EX_LAYOUTRTL != 0, |v| v != 0);
+        let x = if rtl { left } else { last - width };
+        let bounds = RECT::new(x, left, x + width, bottom);
+        Some(Self {
+            frame,
+            bounds,
+            rtl,
+            close_width,
+            box_width,
+        })
+    }
+
+    fn hit(&self, screen_x: i32, screen_y: i32) -> Option<LRESULT> {
+        let x = screen_x.checked_sub(self.frame.left)?;
+        let y = screen_y.checked_sub(self.frame.top)?;
+        if !self.bounds.contains(x, y) {
+            return None;
+        }
+        let offset = if self.rtl {
+            x - self.bounds.left
+        } else {
+            self.bounds.right - 1 - x
+        };
+        Some(if offset < self.close_width {
+            HTCLOSE
+        } else if offset - self.close_width < self.box_width {
+            HTMAXBUTTON
+        } else {
+            HTMINBUTTON
+        })
+    }
+}
+
+/// Only caption-button hit tests are owned by the guest DWM. Leave the
+/// result untouched when the caller should continue to DefWindowProc.
+pub unsafe extern "win64" fn DwmDefWindowProc(
+    hwnd: HWND,
+    msg: u32,
+    _wparam: WPARAM,
+    lparam: LPARAM,
+    result: *mut LRESULT,
+) -> BOOL {
+    if msg != wm::NCHITTEST || result.is_null() {
+        return FALSE;
+    }
+    let Some(win) = live_window(hwnd) else {
+        return FALSE;
+    };
+    if !win.data().enabled {
+        return FALSE;
+    }
+    let Some(buttons) = CaptionButtons::for_window(&win) else {
+        return FALSE;
+    };
+    let Some(hit) = buttons.hit(lparam as i16 as i32, (lparam >> 16) as i16 as i32) else {
+        return FALSE;
+    };
+    result.write_unaligned(hit);
+    TRUE
 }
 
 pub unsafe extern "win64" fn DwmGetWindowAttribute(
@@ -122,114 +327,241 @@ pub unsafe extern "win64" fn DwmGetWindowAttribute(
     pv: *mut u8,
     cb: u32,
 ) -> HRESULT {
-    if pv.is_null() || cb == 0 {
+    let Some(win) = live_window(hwnd) else {
+        return E_HANDLE;
+    };
+    if pv.is_null() || !is_known_attr(attr) {
         return E_INVALIDARG;
     }
-    if hwnd.is_null() {
-        return ERROR_INVALID_WINDOW_HANDLE_HR;
-    }
-    let key_hwnd = hwnd as usize;
-
-    match attr {
-        DWMWA_NCRENDERING_ENABLED => {
-            if cb < 4 {
-                return E_INVALIDARG;
-            }
-            let disabled = HWND_ATTRS
-                .lock()
-                .unwrap()
-                .get(&(key_hwnd, DWMWA_NCRENDERING_POLICY))
-                .and_then(|v| (v.len() >= 4).then(|| u32::from_le_bytes(v[0..4].try_into().unwrap())))
-                == Some(DWMNCRP_DISABLED);
-            std::ptr::write_unaligned(pv as *mut u32, (!disabled) as u32);
-            return S_OK;
-        }
-        DWMWA_EXTENDED_FRAME_BOUNDS => {
-            if cb < 16 {
-                return E_INVALIDARG;
-            }
-            return match crate::user32::window::window_rect_screen(key_hwnd) {
-                Some(r) => {
-                    std::ptr::write_unaligned(pv as *mut crate::user32::RECT, r);
-                    S_OK
-                }
-                None => ERROR_INVALID_WINDOW_HANDLE_HR,
-            };
-        }
-        DWMWA_CLOAKED => {
-            if cb < 4 {
-                return E_INVALIDARG;
-            }
-            let cloaked = HWND_ATTRS
-                .lock()
-                .unwrap()
-                .get(&(key_hwnd, DWMWA_CLOAK))
-                .and_then(|v| (v.len() >= 4).then(|| u32::from_le_bytes(v[0..4].try_into().unwrap())))
-                .is_some_and(|v| v != 0);
-            std::ptr::write_unaligned(pv as *mut u32, if cloaked { DWM_CLOAKED_APP } else { 0 });
-            return S_OK;
-        }
-        _ => {}
-    }
-
-    if let Some(stored) = HWND_ATTRS.lock().unwrap().get(&(key_hwnd, attr)).cloned() {
-        if (cb as usize) < stored.len() {
+    if matches!(
+        attr,
+        DWMWA_CAPTION_BUTTON_BOUNDS | DWMWA_EXTENDED_FRAME_BOUNDS
+    ) {
+        if cb < std::mem::size_of::<RECT>() as u32 {
             return ERROR_INSUFFICIENT_BUFFER_HR;
         }
-        std::ptr::copy_nonoverlapping(stored.as_ptr(), pv, stored.len());
+        let rect = if attr == DWMWA_EXTENDED_FRAME_BOUNDS {
+            // User32 stores the physical top-level rectangle, independent
+            // of the calling thread's DPI awareness.
+            let data = win.data();
+            if data.style & ws::CHILD != 0 {
+                return E_HANDLE;
+            }
+            data.rect
+        } else {
+            CaptionButtons::for_window(&win)
+                .map(|b| b.bounds)
+                .unwrap_or_default()
+        };
+        pv.cast::<RECT>().write_unaligned(rect);
         return S_OK;
     }
-
-    // Documented defaults for known attributes not yet set on this HWND.
-    if !is_known_attr(attr) {
-        return E_INVALIDARG;
+    if cb < 4 {
+        return ERROR_INSUFFICIENT_BUFFER_HR;
     }
-    match attr {
-        DWMWA_CAPTION_BUTTON_BOUNDS => {
-            if cb < 16 {
-                return E_INVALIDARG;
-            }
-            std::ptr::write_bytes(pv, 0, 16);
-            S_OK
+    let value = match attr {
+        DWMWA_NCRENDERING_ENABLED => nc_rendering(&win) as u32,
+        DWMWA_CLOAKED => cloaked(&win),
+        DWMWA_NONCLIENT_RTL_LAYOUT => setting(&win, attr)
+            .unwrap_or_else(|| (win.data().exstyle & WS_EX_LAYOUTRTL != 0) as u32),
+        DWMWA_VISIBLE_FRAME_BORDER_THICKNESS => {
+            let data = win.data();
+            data.client.left.saturating_sub(data.rect.left).max(0) as u32
         }
         DWMWA_BORDER_COLOR | DWMWA_CAPTION_COLOR | DWMWA_TEXT_COLOR => {
-            if cb < 4 {
-                return E_INVALIDARG;
-            }
-            std::ptr::write_unaligned(pv as *mut u32, DWMWA_COLOR_DEFAULT);
-            S_OK
+            setting(&win, attr).unwrap_or(DWMWA_COLOR_DEFAULT)
         }
-        DWMWA_VISIBLE_FRAME_BORDER_THICKNESS => {
-            if cb < 4 {
-                return E_INVALIDARG;
-            }
-            std::ptr::write_unaligned(pv as *mut u32, 1u32);
-            S_OK
-        }
-        _ => {
-            if cb < 4 {
-                return E_INVALIDARG;
-            }
-            std::ptr::write_unaligned(pv as *mut u32, 0u32);
-            S_OK
-        }
-    }
+        _ => setting(&win, attr).unwrap_or(0),
+    };
+    pv.cast::<u32>().write_unaligned(value);
+    S_OK
 }
 
-/// Composition is always on (Windows 8+ semantics).
 pub unsafe extern "win64" fn DwmIsCompositionEnabled(enabled: *mut BOOL) -> HRESULT {
     if enabled.is_null() {
         return E_INVALIDARG;
     }
-    std::ptr::write_unaligned(enabled, TRUE);
+    enabled.write_unaligned(composition_enabled() as BOOL);
     S_OK
 }
 
-/// Waits for one compositor refresh interval matching the active display rate.
+// Wine leaves the color and transport queries unimplemented. Use the
+// runtime's own guest theme and WTS data instead of claiming host effects.
+unsafe fn read_colorization(key: HANDLE) -> (u32, BOOL) {
+    let read = |name: &str| {
+        let (mut value, mut ty, mut bytes) = (0u32, 0u32, 4u32);
+        if key.is_null()
+            || reg::RegQueryValueExW(
+                key,
+                to_wide_z(name).as_ptr(),
+                null_mut(),
+                &mut ty,
+                (&mut value as *mut u32).cast(),
+                &mut bytes,
+            ) != 0
+            || ty != REG_DWORD
+            || bytes != 4
+        {
+            None
+        } else {
+            Some(value)
+        }
+    };
+    let color = read("ColorizationColor").unwrap_or_else(|| {
+        // GetSysColor returns COLORREF (BGR). DWM exposes AARRGGBB.
+        let bgr = misc::GetSysColor(COLOR_ACTIVECAPTION);
+        0xff00_0000 | ((bgr & 0xff) << 16) | (bgr & 0xff00) | ((bgr >> 16) & 0xff)
+    });
+    let opaque = read("ColorizationOpaqueBlend").map_or(color >> 24 == 0xff, |v| v != 0);
+    (color, opaque as BOOL)
+}
+
+pub unsafe extern "win64" fn DwmGetColorizationColor(
+    color: *mut u32,
+    opaque: *mut BOOL,
+) -> HRESULT {
+    if color.is_null() || opaque.is_null() {
+        return E_INVALIDARG;
+    }
+    if !composition_enabled() {
+        return DWM_E_COMPOSITIONDISABLED;
+    }
+    let mut key = null_mut();
+    let sub = to_wide_z(r"Software\Microsoft\Windows\DWM");
+    reg::RegOpenKeyExW(0x8000_0001usize as HANDLE, sub.as_ptr(), 0, 1, &mut key);
+    let (argb, blend) = read_colorization(key);
+    if !key.is_null() {
+        reg::RegCloseKey(key);
+    }
+    color.write_unaligned(argb);
+    opaque.write_unaligned(blend);
+    S_OK
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Transport {
+    session: u32,
+    remote: bool,
+    connected: bool,
+}
+
+#[derive(Default)]
+struct TransportHistory {
+    observed: Option<Transport>,
+    generation: u32,
+}
+
+impl TransportHistory {
+    // Generations track changes visible to this guest, not display refreshes.
+    fn observe(&mut self, transport: Transport) -> u32 {
+        if self.observed != Some(transport) {
+            self.observed = Some(transport);
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.generation
+    }
+}
+
+unsafe fn current_transport() -> Result<Transport, HRESULT> {
+    let query = |class| {
+        let mut buf = null_mut();
+        let mut len = 0;
+        if wts::WTSQuerySessionInformationW(
+            wts::WTS_CURRENT_SERVER_HANDLE,
+            wts::WTS_CURRENT_SESSION,
+            class,
+            &mut buf,
+            &mut len,
+        ) == FALSE
+        {
+            let error = crate::teb::last_error();
+            return Err(if error == 0 {
+                E_FAIL
+            } else {
+                (0x8007_0000 | (error & 0xffff)) as HRESULT
+            });
+        }
+        if buf.is_null() {
+            return Err(E_FAIL);
+        }
+        let value = match (class, len) {
+            (wts::WTS_IS_REMOTE_SESSION, 1) => Ok(u32::from(buf.cast::<u8>().read())),
+            (wts::WTS_SESSION_ID | wts::WTS_CONNECT_STATE, 4) => {
+                Ok(buf.cast::<u32>().read_unaligned())
+            }
+            _ => Err(E_FAIL),
+        };
+        wts::WTSFreeMemory(buf.cast());
+        value
+    };
+    Ok(Transport {
+        session: query(wts::WTS_SESSION_ID)?,
+        remote: query(wts::WTS_IS_REMOTE_SESSION)? != 0,
+        connected: matches!(
+            query(wts::WTS_CONNECT_STATE)?,
+            wts::WTS_ACTIVE | wts::WTS_CONNECTED | wts::WTS_SHADOW
+        ),
+    })
+}
+
+pub unsafe extern "win64" fn DwmGetTransportAttributes(
+    remote: *mut BOOL,
+    connected: *mut BOOL,
+    generation: *mut u32,
+) -> HRESULT {
+    if remote.is_null() || connected.is_null() || generation.is_null() {
+        return E_INVALIDARG;
+    }
+    if !composition_enabled() {
+        return DWM_E_COMPOSITIONDISABLED;
+    }
+    let transport = match current_transport() {
+        Ok(current) => current,
+        Err(hr) => return hr,
+    };
+    static HISTORY: LazyLock<Mutex<TransportHistory>> = LazyLock::new(Default::default);
+    let serial = HISTORY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(transport);
+    remote.write_unaligned(transport.remote as BOOL);
+    connected.write_unaligned(transport.connected as BOOL);
+    generation.write_unaligned(serial);
+    S_OK
+}
+
+fn primary_refresh() -> UNSIGNED_RATIO {
+    let monitors = crate::macos::display::monitors();
+    let (num, den) = monitors
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| monitors.first())
+        .map(|m| m.refresh_rational())
+        .filter(|&(n, d)| d != 0 && n >= d)
+        .unwrap_or((60, 1));
+    UNSIGNED_RATIO {
+        ui_numerator: num,
+        ui_denominator: den,
+    }
+}
+
+impl UNSIGNED_RATIO {
+    fn period(self) -> u64 {
+        ((QPC_FREQUENCY as u64 * u64::from(self.ui_denominator)) / u64::from(self.ui_numerator))
+            .max(1)
+    }
+}
+
+fn ticks_until_vblank(now: u64, period: u64) -> u64 {
+    (period - now % period) % period
+}
+
+/// A non-alertable wait to the next QPC refresh boundary, as in Wine.
+/// This is a pacing wait and does not assert GPU completion.
 pub unsafe extern "win64" fn DwmFlush() -> HRESULT {
-    let hz = primary_refresh_hz() as u64;
-    let us = (1_000_000 / hz).max(1);
-    std::thread::sleep(std::time::Duration::from_micros(us));
+    let period = primary_refresh().period();
+    let ticks = ticks_until_vblank(interrupt_time_100ns(), period);
+    std::thread::sleep(std::time::Duration::from_nanos(ticks.saturating_mul(100)));
     S_OK
 }
 
@@ -294,70 +626,24 @@ pub unsafe extern "win64" fn DwmGetCompositionTimingInfo(
     if timing_info.is_null() {
         return E_INVALIDARG;
     }
-    let cb = std::ptr::read_unaligned(timing_info as *const u32) as usize;
-    if cb < std::mem::size_of::<DWM_TIMING_INFO>() {
-        return E_INVALIDARG;
+    let size = std::mem::size_of::<DWM_TIMING_INFO>() as u32;
+    if timing_info.cast::<u32>().read_unaligned() != size {
+        return MILERR_MISMATCHED_SIZE;
     }
-
-    let hz = primary_refresh_hz();
-    let qpc_freq = crate::kernel32::time::QPC_FREQUENCY as u64;
-    let qpc_now = crate::kernel32::time::interrupt_time_100ns();
-    let qpc_period = ((qpc_freq + (hz as u64 / 2)) / (hz as u64)).max(1);
-    let c_refresh = qpc_now / qpc_period;
-    let qpc_vblank = c_refresh.saturating_mul(qpc_period);
-    let rate = UNSIGNED_RATIO {
-        ui_numerator: hz,
-        ui_denominator: 1,
-    };
-
+    let rate = primary_refresh();
+    let period = rate.period();
+    let now = interrupt_time_100ns();
+    // The desktop clock provides rate and phase. Refresh ticks cannot
+    // establish that any frames were submitted, displayed, or dropped.
     let info = DWM_TIMING_INFO {
-        cb_size: cb as u32,
+        cb_size: size,
         rate_refresh: rate,
-        qpc_refresh_period: qpc_period,
         rate_compose: rate,
-        qpc_vblank,
-        c_refresh,
-        c_dx_refresh: c_refresh as u32,
-        qpc_compose: qpc_vblank,
-        c_frame: c_refresh,
-        c_dx_present: c_refresh as u32,
-        c_refresh_frame: c_refresh,
-        c_frame_submitted: c_refresh,
-        c_dx_present_submitted: c_refresh as u32,
-        c_frame_confirmed: c_refresh,
-        c_dx_present_confirmed: c_refresh as u32,
-        c_refresh_confirmed: c_refresh,
-        c_dx_refresh_confirmed: c_refresh as u32,
-        c_frames_late: 0,
-        c_frames_outstanding: 0,
-        c_frame_displayed: c_refresh,
-        qpc_frame_displayed: qpc_vblank,
-        c_refresh_frame_displayed: c_refresh,
-        c_frame_complete: c_refresh,
-        qpc_frame_complete: qpc_vblank,
-        c_frame_pending: c_refresh.saturating_add(1),
-        qpc_frame_pending: qpc_vblank.saturating_add(qpc_period),
-        c_frames_displayed: c_refresh,
-        c_frames_complete: c_refresh,
-        c_frames_pending: 0,
-        c_frames_available: c_refresh,
-        c_frames_dropped: 0,
-        c_frames_missed: 0,
-        c_refresh_next_displayed: c_refresh.saturating_add(1),
-        c_refresh_next_presented: c_refresh.saturating_add(1),
-        c_refreshes_displayed: c_refresh,
-        c_refreshes_presented: c_refresh,
-        c_refresh_started: c_refresh,
-        c_pixels_received: 0,
-        c_pixels_drawn: 0,
-        c_buffers_empty: 0,
+        qpc_refresh_period: period,
+        qpc_vblank: now - now % period,
+        ..DWM_TIMING_INFO::default()
     };
-
-    std::ptr::write_unaligned(timing_info as *mut DWM_TIMING_INFO, info);
-    if cb > std::mem::size_of::<DWM_TIMING_INFO>() {
-        let extra = cb - std::mem::size_of::<DWM_TIMING_INFO>();
-        std::ptr::write_bytes(timing_info.add(std::mem::size_of::<DWM_TIMING_INFO>()), 0, extra);
-    }
+    timing_info.cast::<DWM_TIMING_INFO>().write_unaligned(info);
     S_OK
 }
 
@@ -365,85 +651,300 @@ pub unsafe extern "win64" fn DwmGetCompositionTimingInfo(
 mod tests {
     use super::*;
 
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        fn new() -> Self {
+            let hwnd = window::create_virtual_dialog_hwnd(
+                "DwmApiGuestTests",
+                "",
+                0,
+                crate::user32::WNDPROC_HANDLE_DEF_WINDOW_W,
+            ) as HWND;
+            assert!(!hwnd.is_null());
+            Self(hwnd)
+        }
+
+        fn set(&self, attr: u32, value: u32) -> HRESULT {
+            unsafe {
+                let mut bytes = [0u64; 1];
+                let p = bytes.as_mut_ptr().cast::<u8>().add(1);
+                p.cast::<u32>().write_unaligned(value);
+                DwmSetWindowAttribute(self.0, attr, p, 4)
+            }
+        }
+
+        fn get(&self, attr: u32) -> u32 {
+            unsafe {
+                let mut bytes = [u64::MAX];
+                let p = bytes.as_mut_ptr().cast::<u8>().add(1);
+                assert_eq!(DwmGetWindowAttribute(self.0, attr, p, 4), S_OK);
+                assert_eq!((p.sub(1).read(), p.add(4).read()), (0xff, 0xff));
+                p.cast::<u32>().read_unaligned()
+            }
+        }
+
+        fn rect(&self, attr: u32) -> RECT {
+            unsafe {
+                let mut bytes = [u64::MAX; 3];
+                let p = bytes.as_mut_ptr().cast::<u8>().add(1);
+                assert_eq!(DwmGetWindowAttribute(self.0, attr, p, 16), S_OK);
+                assert_eq!((p.sub(1).read(), p.add(16).read()), (0xff, 0xff));
+                p.cast::<RECT>().read_unaligned()
+            }
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            unsafe {
+                window::DestroyWindow(self.0);
+            }
+        }
+    }
+
     #[test]
     fn dwm_attributes_roundtrip_and_isolation() {
-        let hwnd_a = 0xCAFE_0001usize as HWND;
-        let hwnd_b = 0xCAFE_0002usize as HWND;
-
+        let a = TestWindow::new();
+        let b = TestWindow::new();
+        assert_eq!(a.get(DWMWA_NCRENDERING_ENABLED), 1);
+        for (attr, value, default) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, 1, 0),
+            (DWMWA_WINDOW_CORNER_PREFERENCE, 2, 0),
+            (DWMWA_BORDER_COLOR, 0x0022_4466, DWMWA_COLOR_DEFAULT),
+            (DWMWA_CLOAK, 1, 0),
+        ] {
+            assert_eq!(a.get(attr), default);
+            assert_eq!(a.set(attr, value), S_OK);
+            assert_eq!(a.get(attr), value);
+            assert_eq!(b.get(attr), default);
+        }
+        assert_eq!(a.get(DWMWA_CLOAKED), DWM_CLOAKED_APP);
+        assert_eq!(a.set(DWMWA_NCRENDERING_ENABLED, 0), E_INVALIDARG);
+        assert_eq!(a.set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED), S_OK);
+        assert_eq!(a.get(DWMWA_NCRENDERING_ENABLED), 0);
+        assert_eq!(a.set(DWMWA_NCRENDERING_POLICY, 3), E_INVALIDARG);
+        assert_eq!(a.set(0xfeed, 0), E_INVALIDARG);
+        assert_eq!(a.get(DWMWA_NCRENDERING_POLICY), DWMNCRP_DISABLED);
         unsafe {
-            // Default values before setting
-            let mut val: u32 = 99;
+            let mut bytes = [0x5au8; 8];
+            let p = bytes.as_mut_ptr();
+            for size in [0, 1, 3, 5, u32::MAX] {
+                assert_eq!(
+                    DwmSetWindowAttribute(a.0, DWMWA_CLOAK, p, size),
+                    E_INVALIDARG
+                );
+            }
             assert_eq!(
-                DwmGetWindowAttribute(hwnd_a, DWMWA_USE_IMMERSIVE_DARK_MODE, &mut val as *mut u32 as *mut u8, 4),
-                S_OK
+                DwmGetWindowAttribute(a.0, DWMWA_CLOAKED, p, 3),
+                ERROR_INSUFFICIENT_BUFFER_HR
             );
-            assert_eq!(val, 0);
-            assert_eq!(
-                DwmGetWindowAttribute(hwnd_a, DWMWA_NCRENDERING_ENABLED, &mut val as *mut u32 as *mut u8, 4),
-                S_OK
-            );
-            assert_eq!(val, 1);
+            assert_eq!(DwmGetWindowAttribute(a.0, 0xfeed, p, 4), E_INVALIDARG);
+            let stale = a.0;
+            drop(a);
+            assert_eq!(DwmGetWindowAttribute(stale, DWMWA_CLOAKED, p, 4), E_HANDLE);
+            assert_eq!(DwmSetWindowAttribute(stale, DWMWA_CLOAK, p, 4), E_HANDLE);
+            assert_eq!(bytes, [0x5a; 8]);
+        }
+    }
 
-            // Set dark mode, corner preference, border color, and cloak on hwnd_a
-            let dark: u32 = 1;
-            let corner: u32 = 2; // DWMWCP_ROUND
-            let color: u32 = 0x0022_4466;
-            let cloak: u32 = 1;
+    #[test]
+    fn extended_frame_bounds_are_physical_and_reject_children_or_short_outputs() {
+        let parent = TestWindow::new();
+        let child = TestWindow::new();
+        let physical = RECT::new(-510, -25, 30, 300);
+        {
+            let win = window::get(parent.0 as usize).unwrap();
+            let mut data = win.data();
+            data.rect = physical;
+            data.client = RECT::new(-508, 5, 28, 298);
+        }
+        {
+            let win = window::get(child.0 as usize).unwrap();
+            let mut data = win.data();
+            data.style = ws::CHILD;
+            data.parent = parent.0 as usize;
+        }
+        assert_eq!(parent.rect(DWMWA_EXTENDED_FRAME_BOUNDS), physical);
+        assert_eq!(parent.get(DWMWA_VISIBLE_FRAME_BORDER_THICKNESS), 2);
+        assert_eq!(parent.set(DWMWA_CLOAK, 1), S_OK);
+        assert_eq!(child.get(DWMWA_CLOAKED), 4);
+        assert_eq!(parent.set(DWMWA_CLOAK, 0), S_OK);
+        assert_eq!(child.get(DWMWA_CLOAKED), 0);
+        unsafe {
+            let mut bytes = [0x5au8; 16];
+            let p = bytes.as_mut_ptr();
+            let attr = DWMWA_EXTENDED_FRAME_BOUNDS;
+            assert_eq!(DwmGetWindowAttribute(null_mut(), attr, p, 16), E_HANDLE);
             assert_eq!(
-                DwmSetWindowAttribute(hwnd_a, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const u32 as *const u8, 4),
-                S_OK
+                DwmGetWindowAttribute(parent.0, attr, p, 15),
+                ERROR_INSUFFICIENT_BUFFER_HR
             );
             assert_eq!(
-                DwmSetWindowAttribute(hwnd_a, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const u32 as *const u8, 4),
-                S_OK
-            );
-            assert_eq!(
-                DwmSetWindowAttribute(hwnd_a, DWMWA_BORDER_COLOR, &color as *const u32 as *const u8, 4),
-                S_OK
-            );
-            assert_eq!(
-                DwmSetWindowAttribute(hwnd_a, DWMWA_CLOAK, &cloak as *const u32 as *const u8, 4),
-                S_OK
-            );
-
-            // Read back on hwnd_a
-            assert_eq!(
-                DwmGetWindowAttribute(hwnd_a, DWMWA_USE_IMMERSIVE_DARK_MODE, &mut val as *mut u32 as *mut u8, 4),
-                S_OK
-            );
-            assert_eq!(val, 1);
-            assert_eq!(
-                DwmGetWindowAttribute(hwnd_a, DWMWA_WINDOW_CORNER_PREFERENCE, &mut val as *mut u32 as *mut u8, 4),
-                S_OK
-            );
-            assert_eq!(val, 2);
-            assert_eq!(
-                DwmGetWindowAttribute(hwnd_a, DWMWA_BORDER_COLOR, &mut val as *mut u32 as *mut u8, 4),
-                S_OK
-            );
-            assert_eq!(val, 0x0022_4466);
-            assert_eq!(
-                DwmGetWindowAttribute(hwnd_a, DWMWA_CLOAKED, &mut val as *mut u32 as *mut u8, 4),
-                S_OK
-            );
-            assert_eq!(val, DWM_CLOAKED_APP);
-
-            // hwnd_b remains independent
-            assert_eq!(
-                DwmGetWindowAttribute(hwnd_b, DWMWA_USE_IMMERSIVE_DARK_MODE, &mut val as *mut u32 as *mut u8, 4),
-                S_OK
-            );
-            assert_eq!(val, 0);
-            assert_eq!(
-                DwmGetWindowAttribute(hwnd_b, DWMWA_BORDER_COLOR, &mut val as *mut u32 as *mut u8, 4),
-                S_OK
-            );
-            assert_eq!(val, DWMWA_COLOR_DEFAULT);
-
-            // Setting read-only attribute fails cleanly
-            assert_eq!(
-                DwmSetWindowAttribute(hwnd_a, DWMWA_NCRENDERING_ENABLED, &dark as *const u32 as *const u8, 4),
+                DwmGetWindowAttribute(parent.0, attr, null_mut(), 0),
                 E_INVALIDARG
+            );
+            assert_eq!(DwmGetWindowAttribute(child.0, attr, p, 16), E_HANDLE);
+            assert_eq!(bytes, [0x5a; 16]);
+        }
+    }
+
+    #[test]
+    fn caption_hit_testing_uses_signed_screen_points_rtl_and_visibility() {
+        let test = TestWindow::new();
+        let win = window::get(test.0 as usize).unwrap();
+        let frame = RECT::new(-700, -130, 200, 300);
+        {
+            let mut data = win.data();
+            data.style = ws::CAPTION | ws::SYSMENU | ws::MAXIMIZEBOX;
+            data.rect = frame;
+            data.visible = false;
+        }
+        assert_eq!(test.rect(DWMWA_CAPTION_BUTTON_BOUNDS), RECT::default());
+        win.data().visible = true;
+        let bounds = test.rect(DWMWA_CAPTION_BUTTON_BOUNDS);
+        if crate::macos::single_surface_mode() {
+            assert_eq!(bounds, RECT::default());
+            return;
+        }
+        assert_eq!(bounds.right, frame.width());
+        assert!(bounds.width() > 0 && bounds.height() > 0);
+        let hit = |x: i32, y: i32, msg: u32| unsafe {
+            let param = ((frame.left + x) as u16 as u32) | (((frame.top + y) as u16 as u32) << 16);
+            let mut out = [u64::MAX; 2];
+            let p = out.as_mut_ptr().cast::<u8>().add(1).cast::<isize>();
+            let handled = DwmDefWindowProc(test.0, msg, 0, param as LPARAM, p);
+            (handled, p.read_unaligned())
+        };
+        let y = bounds.top + 1;
+        let box_width =
+            unsafe { misc::GetSystemMetricsForDpi(SM_CXSIZE, monitor::dpi_for_window(win.hwnd)) };
+        assert_eq!(hit(bounds.right - 1, y, wm::NCHITTEST), (TRUE, HTCLOSE));
+        assert_eq!(hit(bounds.left, y, wm::NCHITTEST), (TRUE, HTMINBUTTON));
+        assert_eq!(
+            hit(bounds.left + box_width, y, wm::NCHITTEST),
+            (TRUE, HTMAXBUTTON)
+        );
+        assert_eq!(hit(bounds.right - 1, y, wm::PAINT), (FALSE, -1));
+        assert_eq!(hit(bounds.left - 1, y, wm::NCHITTEST), (FALSE, -1));
+        win.data().exstyle |= WS_EX_LAYOUTRTL;
+        assert_eq!(test.get(DWMWA_NONCLIENT_RTL_LAYOUT), 1);
+        assert_eq!(hit(0, y, wm::NCHITTEST), (TRUE, HTCLOSE));
+        assert_eq!(test.set(DWMWA_NONCLIENT_RTL_LAYOUT, 0), S_OK);
+        assert_eq!(hit(0, y, wm::NCHITTEST), (FALSE, -1));
+        assert_eq!(test.set(DWMWA_NONCLIENT_RTL_LAYOUT, 1), S_OK);
+        assert_eq!(test.rect(DWMWA_CAPTION_BUTTON_BOUNDS).left, 0);
+        assert_eq!(hit(0, y, wm::NCHITTEST), (TRUE, HTCLOSE));
+        win.data().minimized = true;
+        assert_eq!(hit(0, y, wm::NCHITTEST), (FALSE, -1));
+        assert_eq!(test.rect(DWMWA_CAPTION_BUTTON_BOUNDS), RECT::default());
+        {
+            let mut data = win.data();
+            data.minimized = false;
+            data.rect = RECT::new(i32::MIN, 0, i32::MAX, 100);
+        }
+        let bad_bounds = test.rect(DWMWA_CAPTION_BUTTON_BOUNDS);
+        win.data().rect = frame;
+        assert_eq!(bad_bounds, RECT::default());
+    }
+
+    #[test]
+    fn colorization_uses_the_guest_caption_or_dword_overrides() {
+        unsafe {
+            let [r, g, b, _] = misc::GetSysColor(2).to_le_bytes();
+            let fallback = u32::from_be_bytes([0xff, r, g, b]);
+            assert_eq!(read_colorization(null_mut()), (fallback, TRUE));
+            let mut storage = [u64::MAX; 2];
+            let color = storage.as_mut_ptr().cast::<u8>().add(1).cast::<u32>();
+            let opaque = color.add(1).cast::<BOOL>();
+            assert_eq!(DwmGetColorizationColor(null_mut(), opaque), E_INVALIDARG);
+            assert_eq!(DwmGetColorizationColor(color, null_mut()), E_INVALIDARG);
+            assert_eq!(storage, [u64::MAX; 2]);
+            assert_eq!(DwmGetColorizationColor(color, opaque), S_OK);
+            assert!(matches!(opaque.read_unaligned(), TRUE | FALSE));
+            assert_eq!(color.cast::<u8>().sub(1).read(), 0xff);
+            assert_eq!(opaque.cast::<u8>().add(4).read(), 0xff);
+
+            let hkcu = 0x8000_0001usize as HANDLE;
+            let path = to_wide_z("DwmColorizationUnitTest");
+            let mut key = null_mut();
+            let mut created = 0;
+            assert_eq!(
+                reg::RegCreateKeyExW(
+                    hkcu,
+                    path.as_ptr(),
+                    0,
+                    null_mut(),
+                    0,
+                    0x2001f,
+                    null_mut(),
+                    &mut key,
+                    &mut created
+                ),
+                0
+            );
+            assert_eq!(created, 1);
+            let set = |name: &str, ty: u32, v: u32| {
+                assert_eq!(
+                    reg::RegSetValueExW(
+                        key,
+                        to_wide_z(name).as_ptr(),
+                        0,
+                        ty,
+                        v.to_le_bytes().as_ptr(),
+                        4
+                    ),
+                    0
+                );
+            };
+            set("ColorizationColor", 3, 0x7f123456);
+            assert_eq!(read_colorization(key), (fallback, TRUE));
+            set("ColorizationColor", 4, 0x7f123456);
+            assert_eq!(read_colorization(key), (0x7f123456, FALSE));
+            set("ColorizationOpaqueBlend", 4, 1);
+            assert_eq!(read_colorization(key), (0x7f123456, TRUE));
+            assert_eq!(reg::RegCloseKey(key), 0);
+            assert_eq!(reg::RegDeleteKeyW(hkcu, path.as_ptr()), 0);
+        }
+    }
+
+    #[test]
+    fn transport_matches_the_guest_session_and_advances_only_on_change() {
+        unsafe {
+            let mut bytes = [u64::MAX; 2];
+            let remote = bytes.as_mut_ptr().cast::<u8>().add(1).cast::<BOOL>();
+            let connected = remote.add(1);
+            let generation = remote.add(2).cast::<u32>();
+            assert_eq!(
+                DwmGetTransportAttributes(remote, connected, null_mut()),
+                E_INVALIDARG
+            );
+            assert_eq!(bytes, [u64::MAX; 2]);
+            assert_eq!(
+                DwmGetTransportAttributes(remote, connected, generation),
+                S_OK
+            );
+            assert_eq!(
+                (remote.read_unaligned(), connected.read_unaligned()),
+                (FALSE, TRUE)
+            );
+            let token = generation.read_unaligned();
+            assert_eq!(
+                DwmGetTransportAttributes(remote, connected, generation),
+                S_OK
+            );
+            assert_eq!(generation.read_unaligned(), token);
+            assert_eq!(generation.cast::<u8>().add(4).read(), 0xff);
+            let mut history = TransportHistory::default();
+            let state = current_transport().unwrap();
+            let first = history.observe(state);
+            assert_eq!(history.observe(state), first);
+            assert_ne!(
+                history.observe(Transport {
+                    connected: !state.connected,
+                    ..state
+                }),
+                first
             );
         }
     }
@@ -451,29 +952,83 @@ mod tests {
     #[test]
     fn dwm_composition_timing_info_populates_real_refresh_and_qpc() {
         unsafe {
-            let mut info = DWM_TIMING_INFO {
-                cb_size: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
-                ..Default::default()
-            };
+            let mut data = [u64::MAX; 38];
+            let p = data.as_mut_ptr().cast::<u8>().add(1);
+            assert_eq!(DwmIsCompositionEnabled(null_mut()), E_INVALIDARG);
+            assert_eq!(DwmIsCompositionEnabled(p.cast()), S_OK);
+            assert_eq!(p.cast::<BOOL>().read_unaligned(), TRUE);
             assert_eq!(
-                DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut info as *mut _ as *mut u8),
-                S_OK
+                DwmGetCompositionTimingInfo(null_mut(), null_mut()),
+                E_INVALIDARG
             );
-            let num = info.rate_refresh.ui_numerator;
-            let den = info.rate_refresh.ui_denominator;
-            let period = info.qpc_refresh_period;
-            let vblank = info.qpc_vblank;
-            let c_refresh = info.c_refresh;
-            assert!(num >= 30 && num <= 480, "unexpected refresh numerator {num}");
-            assert_eq!(den, 1);
-            assert_eq!(period, (crate::kernel32::time::QPC_FREQUENCY as u64 + num as u64 / 2) / num as u64);
-            assert!(vblank > 0);
-            assert_eq!(vblank, c_refresh * period);
-
-            // Undersized buffer rejected
-            let mut bad = [0u8; 16];
-            std::ptr::write_unaligned(bad.as_mut_ptr() as *mut u32, 16u32);
-            assert_eq!(DwmGetCompositionTimingInfo(std::ptr::null_mut(), bad.as_mut_ptr()), E_INVALIDARG);
+            for size in [0, 16, 291, 293, u32::MAX] {
+                p.cast::<u32>().write_unaligned(size);
+                let before = data;
+                assert_eq!(
+                    DwmGetCompositionTimingInfo(null_mut(), p),
+                    MILERR_MISMATCHED_SIZE
+                );
+                assert_eq!(data, before);
+            }
+            p.cast::<u32>().write_unaligned(292);
+            let before = interrupt_time_100ns();
+            assert_eq!(DwmGetCompositionTimingInfo(null_mut(), p), S_OK);
+            let after = interrupt_time_100ns();
+            let info = p.cast::<DWM_TIMING_INFO>().read_unaligned();
+            let (num, den) = (
+                info.rate_refresh.ui_numerator,
+                info.rate_refresh.ui_denominator,
+            );
+            let (period, vblank) = (info.qpc_refresh_period, info.qpc_vblank);
+            assert!(num > 0 && den > 0);
+            assert_eq!(
+                (
+                    info.rate_compose.ui_numerator,
+                    info.rate_compose.ui_denominator
+                ),
+                (num, den)
+            );
+            assert_eq!(period, QPC_FREQUENCY as u64 * den as u64 / num as u64);
+            assert_eq!(vblank % period, 0);
+            assert!(vblank <= after && vblank + period > before);
+            assert_eq!((p.sub(1).read(), p.add(292).read()), (0xff, 0xff));
+            assert_eq!(
+                (
+                    info.c_frame_displayed,
+                    info.c_frame_submitted,
+                    info.c_dx_present
+                ),
+                (0, 0, 0)
+            );
+            let ntsc = UNSIGNED_RATIO {
+                ui_numerator: 60000,
+                ui_denominator: 1001,
+            };
+            assert_eq!(ntsc.period(), 166833);
+            assert_eq!(ticks_until_vblank(0, 100), 0);
+            assert_eq!(ticks_until_vblank(101, 100), 99);
+            assert_eq!(ticks_until_vblank(199, 100), 1);
+            assert_eq!(DwmFlush(), S_OK);
         }
+    }
+
+    #[test]
+    fn dwm_exports_resolve_without_rendering_placeholders() {
+        macro_rules! check {
+            ($($name:ident),+ $(,)?) => {
+                $(assert_eq!(crate::lookup("dwmapi.dll", stringify!($name)), Some($name as *const ()));)+
+            }
+        }
+        check!(
+            DwmDefWindowProc,
+            DwmGetColorizationColor,
+            DwmGetTransportAttributes,
+            DwmSetWindowAttribute,
+            DwmGetWindowAttribute,
+            DwmGetCompositionTimingInfo,
+            DwmIsCompositionEnabled,
+            DwmFlush
+        );
+        assert!(crate::lookup("dwmapi.dll", "DwmRegisterThumbnail").is_none());
     }
 }

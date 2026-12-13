@@ -3,6 +3,7 @@
 use crate::strings::*;
 use crate::teb::{OS_BUILD, OS_MAJOR, OS_MINOR};
 use crate::types::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Synthetic x86_64 CPUID leaves (AVX2 + FMA + BMI1/2 + SSE4.2 + F16C + MOVBE + POPCNT + LZCNT + CX16)
 /// used when running natively on `aarch64` without Rosetta. Topology fields mirror the shared
@@ -201,45 +202,43 @@ pub struct OSVERSIONINFOEXW {
     pub wReserved: u8,
 }
 
-pub unsafe extern "win64" fn GetVersionExW(v: *mut OSVERSIONINFOEXW) -> BOOL {
-    let size = (*v).dwOSVersionInfoSize;
-    if size != 276 && size != 284 {
+// Version checks adapted from Wine 12.0-rc2 dlls/kernel32/version.c and
+// dlls/ntdll/version.c (LGPL-2.1-or-later). Copyright 1997 Marcus Meissner,
+// 1998 Patrik Stridvall, 1998, 2003 Andreas Mohr, 1997, 2003 Alexandre Julliard.
+// Keep the version and SKU consistent with this runtime's PEB, KUSER and RtlGetVersion.
+const VERSION_SUITE: u16 = 0x100; // VER_SUITE_SINGLEUSERTS
+const VERSION_PRODUCT: u8 = 1; // VER_NT_WORKSTATION
+const ERROR_OLD_WIN_VERSION: u32 = 1150;
+
+unsafe fn write_version_info(v: *mut u8, base: usize) -> BOOL {
+    if v.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let size = v.cast::<u32>().read_unaligned() as usize;
+    if size != base && size != base + 8 {
         crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    (*v).dwMajorVersion = OS_MAJOR;
-    (*v).dwMinorVersion = OS_MINOR;
-    (*v).dwBuildNumber = OS_BUILD;
-    (*v).dwPlatformId = 2;
-    (*v).szCSDVersion = [0; 128];
-    if size == 284 {
-        (*v).wServicePackMajor = 0;
-        (*v).wServicePackMinor = 0;
-        (*v).wSuiteMask = 0x100; // VER_SUITE_SINGLEUSERTS
-        (*v).wProductType = 1; // VER_NT_WORKSTATION
-        (*v).wReserved = 0;
+    for (i, value) in [OS_MAJOR, OS_MINOR, OS_BUILD, 2].into_iter().enumerate() {
+        v.add(4 * (i + 1)).cast::<u32>().write_unaligned(value);
+    }
+    // The legacy structure ends just after the service-pack string. Never
+    // dereference an EX struct when the caller allocated only OSVERSIONINFO.
+    std::ptr::write_bytes(v.add(20), 0, size - 20);
+    if size > base {
+        v.add(base + 4).cast::<u16>().write_unaligned(VERSION_SUITE);
+        v.add(base + 6).write(VERSION_PRODUCT);
     }
     TRUE
 }
 
+pub unsafe extern "win64" fn GetVersionExW(v: *mut OSVERSIONINFOEXW) -> BOOL {
+    write_version_info(v.cast(), 276)
+}
+
 pub unsafe extern "win64" fn GetVersionExA(v: *mut u8) -> BOOL {
-    let size = *(v as *const u32);
-    if size != 148 && size != 156 {
-        crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    let p = v as *mut u32;
-    *p.add(1) = OS_MAJOR;
-    *p.add(2) = OS_MINOR;
-    *p.add(3) = OS_BUILD;
-    *p.add(4) = 2;
-    std::ptr::write_bytes(v.add(20), 0, 128);
-    if size == 156 {
-        std::ptr::write_bytes(v.add(148), 0, 8);
-        *(v.add(152) as *mut u16) = 0x100;
-        *v.add(154) = 1;
-    }
-    TRUE
+    write_version_info(v, 148)
 }
 
 pub unsafe extern "win64" fn GetVersion() -> u32 {
@@ -247,91 +246,97 @@ pub unsafe extern "win64" fn GetVersion() -> u32 {
 }
 
 pub unsafe extern "win64" fn VerSetConditionMask(mask: u64, type_bits: u32, cond: u8) -> u64 {
-    if type_bits == 0 {
+    let fields = type_bits & 0xff;
+    if fields == 0 {
         return mask;
     }
-    let c = (cond & 7) as u64;
-    let shift = if type_bits & 0x80 != 0 {
-        7
-    } else if type_bits & 0x40 != 0 {
-        6
-    } else if type_bits & 0x20 != 0 {
-        5
-    } else if type_bits & 0x10 != 0 {
-        4
-    } else if type_bits & 0x08 != 0 {
-        3
-    } else if type_bits & 0x04 != 0 {
-        2
-    } else if type_bits & 0x02 != 0 {
-        1
-    } else {
-        0
-    };
-    mask | (c << (shift * 3))
+    // VerSetConditionMask only uses the highest known bit if given several.
+    mask | (u64::from(cond & 7) << (fields.ilog2() * 3))
 }
 
-fn ver_cmp(cond: u8, ord: std::cmp::Ordering) -> bool {
-    use std::cmp::Ordering::*;
+fn ver_cmp(cond: u8, left: u32, right: u32) -> bool {
     match cond {
-        1 => ord == Equal,                    // VER_EQUAL
-        2 => ord == Greater,                  // VER_GREATER
-        3 => ord != Less,                     // VER_GREATER_EQUAL
-        4 => ord == Less,                     // VER_LESS
-        5 => ord != Greater,                  // VER_LESS_EQUAL
-        6 | 7 => ord == Equal,                // VER_AND / VER_OR (approx.)
+        1 => left == right,
+        2 => left > right,
+        3 => left >= right,
+        4 => left < right,
+        5 => left <= right,
         _ => false,
     }
 }
 
-pub unsafe extern "win64" fn VerifyVersionInfoW(v: *const OSVERSIONINFOEXW, type_mask: u32, cond_mask: u64) -> BOOL {
-    let cond = |shift: u32| ((cond_mask >> (shift * 3)) & 7) as u8;
-    let cur = (OS_MAJOR, OS_MINOR, 0u16, 0u16);
-    let req = &*v;
-    let mut ok = true;
-    // Major/minor/SP are compared hierarchically like Windows does.
-    let fields: [(u32, u32, u64, u64); 4] = [
-        (0x02, 1, cur.0 as u64, req.dwMajorVersion as u64),
-        (0x01, 0, cur.1 as u64, req.dwMinorVersion as u64),
-        (0x20, 5, cur.2 as u64, req.wServicePackMajor as u64),
-        (0x10, 4, cur.3 as u64, req.wServicePackMinor as u64),
-    ];
-    let present: Vec<_> = fields.iter().filter(|f| type_mask & f.0 != 0).collect();
-    if let Some(first) = present.first() {
-        let c = cond(first.1);
-        let a: Vec<u64> = present.iter().map(|f| f.2).collect();
-        let b: Vec<u64> = present.iter().map(|f| f.3).collect();
-        ok &= ver_cmp(c, a.cmp(&b));
+// A missing operator makes later fields inherit the previous direction.
+// An explicit compatible operator on an equal field can refine a comparison.
+fn version_condition(previous: &mut u8, condition: u8) -> u8 {
+    match (*previous, condition) {
+        (0, _) | (1, 1..=5) => *previous = condition,
+        (2 | 3, 1..=3) | (4 | 5, 1 | 4 | 5) => return condition,
+        _ => {}
     }
-    if type_mask & 0x04 != 0 {
-        ok &= ver_cmp(cond(2), (OS_BUILD as u64).cmp(&(req.dwBuildNumber as u64)));
+    if condition == 0 {
+        *previous |= 0x10;
     }
-    if type_mask & 0x08 != 0 {
-        ok &= ver_cmp(cond(3), 2u64.cmp(&(req.dwPlatformId as u64)));
+    *previous & 0xf
+}
+
+unsafe fn verify_version(v: *const u8, base: usize, fields: u32, conditions: u64) -> BOOL {
+    if v.is_null() || fields == 0 || conditions == 0 {
+        crate::teb::set_last_error(err::ERROR_BAD_ARGUMENTS);
+        return FALSE;
     }
-    if type_mask & 0x80 != 0 {
-        ok &= ver_cmp(cond(7), 1u64.cmp(&(req.wProductType as u64)));
-    }
-    if ok {
-        TRUE
-    } else {
-        crate::teb::set_last_error(1150); // ERROR_OLD_WIN_VERSION
+    let op = |slot: u32| ((conditions >> (3 * slot)) & 7) as u8;
+    let mismatch = || {
+        crate::teb::set_last_error(ERROR_OLD_WIN_VERSION);
         FALSE
+    };
+    if fields & 0x80 != 0 && !ver_cmp(op(7), VERSION_PRODUCT.into(), v.add(base + 6).read().into()) {
+        return mismatch();
     }
+    if fields & 0x40 != 0 {
+        let requested = v.add(base + 4).cast::<u16>().read_unaligned();
+        match op(6) {
+            6 if requested & VERSION_SUITE == requested => {} // VER_AND
+            7 if requested == 0 || requested & VERSION_SUITE != 0 => {} // VER_OR
+            6 | 7 => return mismatch(),
+            _ => {
+                crate::teb::set_last_error(err::ERROR_BAD_ARGUMENTS);
+                return FALSE;
+            }
+        }
+    }
+    for (slot, offset, current) in [(3, 16, 2), (2, 12, OS_BUILD)] {
+        if fields & (1 << slot) != 0 && !ver_cmp(op(slot), current, v.add(offset).cast::<u32>().read_unaligned()) {
+            return mismatch();
+        }
+    }
+    // Compare major, minor, SP major, SP minor in order. Continue through
+    // equal components even when their strict operator would fail alone.
+    let mut previous = 0;
+    let mut matches = true;
+    for (slot, offset, current) in [(1, 4, OS_MAJOR), (0, 8, OS_MINOR), (5, base, 0), (4, base + 2, 0)] {
+        if fields & (1 << slot) == 0 {
+            continue;
+        }
+        let requested = if offset < base {
+            v.add(offset).cast::<u32>().read_unaligned()
+        } else {
+            u32::from(v.add(offset).cast::<u16>().read_unaligned())
+        };
+        let condition = version_condition(&mut previous, op(slot));
+        matches = ver_cmp(condition, current, requested);
+        if current != requested || !(1..=5).contains(&condition) {
+            break;
+        }
+    }
+    if matches { TRUE } else { mismatch() }
+}
+
+pub unsafe extern "win64" fn VerifyVersionInfoW(v: *const OSVERSIONINFOEXW, type_mask: u32, cond_mask: u64) -> BOOL {
+    verify_version(v.cast(), 276, type_mask, cond_mask)
 }
 
 pub unsafe extern "win64" fn VerifyVersionInfoA(v: *const u8, type_mask: u32, cond_mask: u64) -> BOOL {
-    let mut w: OSVERSIONINFOEXW = std::mem::zeroed();
-    let p = v as *const u32;
-    w.dwMajorVersion = *p.add(1);
-    w.dwMinorVersion = *p.add(2);
-    w.dwBuildNumber = *p.add(3);
-    w.dwPlatformId = *p.add(4);
-    w.wServicePackMajor = *(v.add(148) as *const u16);
-    w.wServicePackMinor = *(v.add(150) as *const u16);
-    w.wSuiteMask = *(v.add(152) as *const u16);
-    w.wProductType = *v.add(154);
-    VerifyVersionInfoW(&w, type_mask, cond_mask)
+    verify_version(v, 148, type_mask, cond_mask)
 }
 
 #[repr(C)]
@@ -771,44 +776,101 @@ pub unsafe extern "win64" fn GetLogicalProcessorInformation(buf: *mut u8, len: *
     TRUE
 }
 
-pub unsafe extern "win64" fn GetActiveProcessorCount(_group: u16) -> u32 {
-    crate::process::num_cpus()
+// Processor group and NUMA checks adapted from Wine 12.0-rc2
+// dlls/kernel32/process.c and dlls/kernelbase/memory.c, LGPL-2.1-or-later.
+// Copyright 1996, 1997, 1998 Alexandre Julliard. The guest topology has
+// one group, one NUMA node, and no offline processors.
+pub unsafe extern "win64" fn GetActiveProcessorCount(group: u16) -> u32 {
+    if group == 0 || group == u16::MAX { // ALL_PROCESSOR_GROUPS
+        crate::process::num_cpus()
+    } else {
+        0
+    }
 }
 
-pub unsafe extern "win64" fn GetMaximumProcessorCount(_group: u16) -> u32 {
-    crate::process::num_cpus()
+pub unsafe extern "win64" fn GetMaximumProcessorCount(group: u16) -> u32 {
+    GetActiveProcessorCount(group)
 }
 
 pub unsafe extern "win64" fn GetActiveProcessorGroupCount() -> u16 {
     1
 }
 
+pub unsafe extern "win64" fn GetMaximumProcessorGroupCount() -> u16 {
+    GetActiveProcessorGroupCount()
+}
+
+fn invalid_parameter() -> BOOL {
+    crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+    FALSE
+}
+
 pub unsafe extern "win64" fn GetNumaHighestNodeNumber(n: *mut u32) -> BOOL {
-    *n = 0;
+    if n.is_null() {
+        return invalid_parameter();
+    }
+    n.write_unaligned(0);
     TRUE
 }
 
 pub unsafe extern "win64" fn GetNumaNodeProcessorMask(node: u8, mask: *mut u64) -> BOOL {
-    *mask = if node == 0 { crate::process::active_processor_mask() as u64 } else { 0 };
+    if node != 0 || mask.is_null() {
+        return invalid_parameter();
+    }
+    mask.write_unaligned(crate::process::active_processor_mask() as u64);
     TRUE
 }
 
 pub unsafe extern "win64" fn GetNumaNodeProcessorMaskEx(node: u16, aff: *mut u8) -> BOOL {
-    write_group_affinity(aff, if node == 0 { crate::process::active_processor_mask() } else { 0 });
+    if node != 0 || aff.is_null() {
+        return invalid_parameter();
+    }
+    write_group_affinity(aff, crate::process::active_processor_mask());
+    std::ptr::write_bytes(aff.add(10), 0, 6); // GROUP_AFFINITY.Reserved
     TRUE
 }
 
-pub unsafe extern "win64" fn GetNumaProcessorNode(_cpu: u8, node: *mut u8) -> BOOL {
-    *node = 0;
+pub unsafe extern "win64" fn GetNumaProcessorNode(cpu: u8, node: *mut u8) -> BOOL {
+    if node.is_null() {
+        return invalid_parameter();
+    }
+    let mut result = u16::MAX;
+    let ok = GetNumaProcessorNodeEx([0, 0, cpu, 0].as_ptr(), &mut result);
+    node.write(result as u8);
+    ok
+}
+
+pub unsafe extern "win64" fn GetNumaProcessorNodeEx(proc_num: *const u8, node_num: *mut u16) -> BOOL {
+    if proc_num.is_null() || node_num.is_null() {
+        return invalid_parameter();
+    }
+    let group = proc_num.cast::<u16>().read_unaligned();
+    let processor = proc_num.add(2).read();
+    let reserved = proc_num.add(3).read();
+    if group != 0 || processor as u32 >= crate::process::num_cpus() || reserved != 0 {
+        node_num.write_unaligned(u16::MAX);
+        return invalid_parameter();
+    }
+    node_num.write_unaligned(0);
     TRUE
 }
 
-pub unsafe extern "win64" fn GetNumaProcessorNodeEx(_proc_num: *const u8, node_num: *mut u16) -> BOOL {
-    if node_num.is_null() {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+pub unsafe extern "win64" fn GetNumaAvailableMemoryNode(node: u8, bytes: *mut u64) -> BOOL {
+    GetNumaAvailableMemoryNodeEx(node.into(), bytes)
+}
+
+pub unsafe extern "win64" fn GetNumaAvailableMemoryNodeEx(node: u16, bytes: *mut u64) -> BOOL {
+    if node != 0 || bytes.is_null() {
+        return invalid_parameter();
+    }
+    // The same unified node backs every guest CPU. Honor the iOS memory
+    // ceiling, just as a GlobalMemoryStatusEx caller on this node would.
+    let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if GlobalMemoryStatusEx(&mut status) == FALSE {
         return FALSE;
     }
-    *node_num = 0;
+    bytes.write_unaligned(status.ullAvailPhys);
     TRUE
 }
 
@@ -816,15 +878,19 @@ pub unsafe extern "win64" fn GetSystemCpuSetInformation(
     info: *mut u8,
     buf_len: u32,
     ret_len: *mut u32,
-    _process: HANDLE,
-    _flags: u32,
+    process: HANDLE,
+    flags: u32,
 ) -> BOOL {
+    if ret_len.is_null() || flags != 0 {
+        return invalid_parameter();
+    }
+    if !process.is_null() && !super::process::local_process_query(process) {
+        return FALSE;
+    }
     let n = crate::process::num_cpus();
     let (pcores, _) = core_classes();
     let need = n * 32;
-    if !ret_len.is_null() {
-        *ret_len = need;
-    }
+    ret_len.write_unaligned(need);
     if info.is_null() || buf_len < need {
         crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
@@ -834,7 +900,7 @@ pub unsafe extern "win64" fn GetSystemCpuSetInformation(
         let p = info.add((i * 32) as usize);
         (p as *mut u32).write_unaligned(32); // Size
         (p.add(4) as *mut u32).write_unaligned(0); // Type = CpuSetInformation
-        (p.add(8) as *mut u32).write_unaligned(0x100 + i); // Id
+        (p.add(8) as *mut u32).write_unaligned(CPU_SET_BASE + i); // Id
         (p.add(12) as *mut u16).write_unaligned(0); // Group
         *p.add(14) = i as u8; // LogicalProcessorIndex
         *p.add(15) = i as u8; // CoreIndex
@@ -845,72 +911,180 @@ pub unsafe extern "win64" fn GetSystemCpuSetInformation(
     TRUE
 }
 
-pub unsafe extern "win64" fn GetThreadSelectedCpuSets(
-    _thread: HANDLE,
-    _cpu_set_ids: *mut u32,
-    _cpu_set_id_count: u32,
-    req_id_count: *mut u32,
-) -> BOOL {
-    if !req_id_count.is_null() {
-        *req_id_count = 0;
+// Wine 12.0-rc2 dlls/kernelbase/memory.c establishes the CPU-set ABI.
+// The guest exposes one processor group. Use a bit per logical processor so
+// both the ID and GROUP_AFFINITY interfaces observe the same selection.
+// An empty thread selection inherits defaults but still queries as empty.
+const CPU_SET_BASE: u32 = 0x100;
+static PROCESS_CPU_SETS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn default_cpu_sets() -> usize {
+    PROCESS_CPU_SETS.load(Ordering::Acquire)
+}
+
+// CPU sets are soft placement preferences. Restrict any Darwin locality
+// hint to the effective hard affinity mask, which always takes precedence.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn scheduling_mask(thread: &crate::thread::ThreadObj, mask: usize, process: usize) -> usize {
+    let allowed = if mask == 0 { process } else { mask & process };
+    let selected = thread.selected_cpu_sets.load(Ordering::Acquire);
+    let preferred = if selected == 0 { default_cpu_sets() } else { selected };
+    let subset = preferred & allowed;
+    let candidates = if subset == 0 { allowed } else { subset };
+    let ideal = 1usize.checked_shl(u32::from(thread.ideal_processor.load(Ordering::Acquire))).unwrap_or(0);
+    if candidates & ideal != 0 { ideal } else { candidates }
+}
+
+unsafe fn read_cpu_ids(ids: *const u32, count: u32) -> Option<usize> {
+    if count != 0 && (ids.is_null() || count > crate::process::num_cpus()) {
+        return None;
+    }
+    let mut mask = 0usize;
+    for i in 0..count as usize {
+        let index = ids.add(i).read_unaligned().checked_sub(CPU_SET_BASE)?;
+        if index >= crate::process::num_cpus() {
+            return None;
+        }
+        mask |= 1usize.checked_shl(index)?;
+    }
+    Some(mask)
+}
+
+unsafe fn read_cpu_masks(masks: *const u8, count: u16) -> Option<usize> {
+    if count == 0 {
+        return Some(0);
+    }
+    if count != 1 || masks.is_null() || masks.add(8).cast::<u64>().read_unaligned() != 0 {
+        return None; // Group and all three reserved WORDs must be zero.
+    }
+    let mask = masks.cast::<usize>().read_unaligned();
+    (mask != 0 && mask & !crate::process::active_processor_mask() == 0).then_some(mask)
+}
+
+unsafe fn write_cpu_ids(mask: usize, ids: *mut u32, count: u32, required: *mut u32) -> BOOL {
+    if required.is_null() {
+        return invalid_parameter();
+    }
+    let need = mask.count_ones();
+    required.write_unaligned(need);
+    if need > count || (need != 0 && ids.is_null()) {
+        crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    let mut bits = mask;
+    let mut i = 0;
+    while bits != 0 {
+        ids.add(i).write_unaligned(CPU_SET_BASE + bits.trailing_zeros());
+        bits &= bits - 1;
+        i += 1;
     }
     TRUE
 }
 
-pub unsafe extern "win64" fn SetThreadSelectedCpuSets(_thread: HANDLE, _cpu_set_ids: *const u32, _cpu_set_id_count: u32) -> BOOL {
+unsafe fn write_cpu_masks(mask: usize, masks: *mut u8, count: u16, required: *mut u16) -> BOOL {
+    if required.is_null() {
+        return invalid_parameter();
+    }
+    required.write_unaligned(u16::from(mask != 0));
+    if mask != 0 {
+        if count == 0 || masks.is_null() {
+            crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        write_group_affinity(masks, mask);
+        std::ptr::write_bytes(masks.add(10), 0, 6);
+    }
     TRUE
 }
 
-pub unsafe extern "win64" fn SetProcessDefaultCpuSets(_process: HANDLE, _cpu_set_ids: *const u32, _cpu_set_id_count: u32) -> BOOL {
+fn selected_cpu_sets(thread: HANDLE) -> Option<usize> {
+    let obj = super::threads::thread_obj(thread)?;
+    Some(obj.selected_cpu_sets.load(Ordering::Acquire))
+}
+
+fn invalid_thread() -> BOOL {
+    crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+    FALSE
+}
+
+fn select_thread_cpus(thread: HANDLE, mask: Option<usize>) -> BOOL {
+    let Some(mask) = mask else { return invalid_parameter() };
+    let Some(obj) = super::threads::thread_obj(thread) else { return invalid_thread() };
+    super::process::with_affinity_lock(|| {
+        obj.selected_cpu_sets.store(mask, Ordering::Release);
+        let process = super::process::current_process_affinity_mask();
+        crate::thread::sched::apply_affinity_mask(&obj, obj.affinity_mask.load(Ordering::Acquire), process);
+    });
     TRUE
+}
+
+fn select_default_cpus(process: HANDLE, mask: Option<usize>) -> BOOL {
+    let Some(mask) = mask else { return invalid_parameter() };
+    if !super::process::local_process_query(process) {
+        return FALSE;
+    }
+    super::process::with_affinity_lock(|| {
+        PROCESS_CPU_SETS.store(mask, Ordering::Release);
+        let allowed = super::process::current_process_affinity_mask();
+        for thread in crate::thread::all_threads() {
+            if thread.selected_cpu_sets.load(Ordering::Acquire) == 0 {
+                crate::thread::sched::apply_affinity_mask(&thread, thread.affinity_mask.load(Ordering::Acquire), allowed);
+            }
+        }
+    });
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetThreadSelectedCpuSets(
+    thread: HANDLE, ids: *mut u32, count: u32, required: *mut u32,
+) -> BOOL {
+    let Some(mask) = selected_cpu_sets(thread) else { return invalid_thread() };
+    write_cpu_ids(mask, ids, count, required)
+}
+
+pub unsafe extern "win64" fn SetThreadSelectedCpuSets(thread: HANDLE, ids: *const u32, count: u32) -> BOOL {
+    select_thread_cpus(thread, read_cpu_ids(ids, count))
+}
+
+pub unsafe extern "win64" fn SetProcessDefaultCpuSets(process: HANDLE, ids: *const u32, count: u32) -> BOOL {
+    select_default_cpus(process, read_cpu_ids(ids, count))
 }
 
 pub unsafe extern "win64" fn GetProcessDefaultCpuSets(
-    _process: HANDLE,
-    _cpu_set_ids: *mut u32,
-    _cpu_set_id_count: u32,
-    req_id_count: *mut u32,
+    process: HANDLE, ids: *mut u32, count: u32, required: *mut u32,
 ) -> BOOL {
-    if !req_id_count.is_null() {
-        *req_id_count = 0;
+    if !super::process::local_process_query(process) {
+        return FALSE;
     }
-    TRUE
+    write_cpu_ids(default_cpu_sets(), ids, count, required)
 }
 
-pub unsafe extern "win64" fn SetThreadSelectedCpuSetMasks(_thread: HANDLE, _masks: *const u8, _count: u16) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn SetThreadSelectedCpuSetMasks(thread: HANDLE, masks: *const u8, count: u16) -> BOOL {
+    select_thread_cpus(thread, read_cpu_masks(masks, count))
 }
 
 pub unsafe extern "win64" fn GetThreadSelectedCpuSetMasks(
-    _thread: HANDLE,
-    _masks: *mut u8,
-    _count: u16,
-    req_count: *mut u16,
+    thread: HANDLE, masks: *mut u8, count: u16, required: *mut u16,
 ) -> BOOL {
-    if !req_count.is_null() {
-        *req_count = 0;
-    }
-    TRUE
+    let Some(mask) = selected_cpu_sets(thread) else { return invalid_thread() };
+    write_cpu_masks(mask, masks, count, required)
 }
 
-pub unsafe extern "win64" fn SetProcessDefaultCpuSetMasks(_process: HANDLE, _masks: *const u8, _count: u16) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn SetProcessDefaultCpuSetMasks(process: HANDLE, masks: *const u8, count: u16) -> BOOL {
+    select_default_cpus(process, read_cpu_masks(masks, count))
 }
 
 pub unsafe extern "win64" fn GetProcessDefaultCpuSetMasks(
-    _process: HANDLE,
-    _masks: *mut u8,
-    _count: u16,
-    req_count: *mut u16,
+    process: HANDLE, masks: *mut u8, count: u16, required: *mut u16,
 ) -> BOOL {
-    if !req_count.is_null() {
-        *req_count = 0;
+    if !super::process::local_process_query(process) {
+        return FALSE;
     }
-    TRUE
+    write_cpu_masks(default_cpu_sets(), masks, count, required)
 }
 
 pub unsafe extern "win64" fn GetProductInfo(
-    _os_major: u32,
+    os_major: u32,
     _os_minor: u32,
     _sp_major: u32,
     _sp_minor: u32,
@@ -919,8 +1093,40 @@ pub unsafe extern "win64" fn GetProductInfo(
     if out_product_type.is_null() {
         return FALSE;
     }
-    *out_product_type = 0x0000_0030; // PRODUCT_PROFESSIONAL
+    if os_major < 6 {
+        out_product_type.write_unaligned(0); // PRODUCT_UNDEFINED
+        return FALSE;
+    }
+    out_product_type.write_unaligned(0x0000_0030); // PRODUCT_PROFESSIONAL
     TRUE
+}
+
+pub unsafe extern "win64" fn GetSystemDEPPolicy() -> u32 {
+    2 // DEPPolicyOptIn, matching NXSupportPolicy in teb::init_kuser_shared_data.
+}
+
+pub unsafe extern "win64" fn GetFirmwareType(firmware_type: *mut u32) -> BOOL {
+    if firmware_type.is_null() {
+        return invalid_parameter();
+    }
+    // As in Wine's kernel32/process.c, this user-mode environment has no
+    // Windows boot firmware to classify as BIOS or UEFI.
+    firmware_type.write_unaligned(0); // FirmwareTypeUnknown
+    TRUE
+}
+
+pub unsafe extern "win64" fn EnumSystemFirmwareTables(provider: u32, buffer: *mut u8, size: u32) -> u32 {
+    // GetSystemFirmwareTable exposes exactly one SMBIOS table, with ID 0.
+    // Match its error policy for unavailable providers and size probes.
+    if provider != u32::from_be_bytes(*b"RSMB") {
+        return GetSystemFirmwareTable(provider, 0, std::ptr::null_mut(), 0);
+    }
+    if buffer.is_null() || size < 4 {
+        crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
+    } else {
+        buffer.cast::<u32>().write_unaligned(0);
+    }
+    4
 }
 
 pub unsafe extern "win64" fn GetEnabledXStateFeatures() -> u64 {
@@ -938,39 +1144,119 @@ pub unsafe extern "win64" fn GetLargePageMinimum() -> usize {
     0
 }
 
-pub unsafe extern "win64" fn GetComputerNameW(buf: *mut u16, size: *mut u32) -> BOOL {
+// Computer name handling adapted from Wine 12.0-rc2 dlls/kernel32/computername.c
+// and dlls/kernelbase/registry.c (LGPL-2.1-or-later).
+// Copyright 1995 Martin von Loewis and Cameron Heide, 1996 Marcus Meissner,
+// 1998 Matthew Becker, 1999 Peter Ganten, Sylvain St-Germain and Alexandre
+// Julliard, 2002 Martin Wilck, 2017 Dmitry Timoshkov, 2019 Nikolay Sivov for CodeWeavers.
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
+
+// Copy bytes, not typed WCHARs, so a misaligned guest destination is valid.
+unsafe fn output_wide(s: &str, buf: *mut u16, cap: usize) -> (bool, usize) {
+    let units = to_wide_z(s);
+    if buf.is_null() || cap < units.len() {
+        return (false, units.len());
+    }
+    std::ptr::copy_nonoverlapping(units.as_ptr().cast::<u8>(), buf.cast(), units.len() * 2);
+    (true, units.len() - 1)
+}
+
+unsafe fn computer_name(fmt: u32, buf: *mut u8, size: *mut u32, wide: bool, too_small: u32) -> BOOL {
+    if fmt >= 8 || size.is_null() {
+        return invalid_parameter();
+    }
+    // The runtime has a single configured identity, no cluster aliases and
+    // no DNS domain join. Never leak the Mac's hostname or search domain.
     let name = crate::config::app_config().computer_name;
-    let (ok, n) = write_wide_buf(&name, buf, *size as usize);
-    *size = n as u32;
+    let value = match fmt {
+        2 | 6 => "", // ComputerName[Physical]DnsDomain
+        _ => name.as_str(),
+    };
+    let cap = size.read_unaligned() as usize;
+    let (ok, n) = if wide {
+        output_wide(value, buf.cast(), cap)
+    } else {
+        write_ansi_buf(value, buf, cap)
+    };
+    size.write_unaligned(n as u32);
     if !ok {
-        crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
+        crate::teb::set_last_error(too_small);
         return FALSE;
     }
     TRUE
+}
+
+pub unsafe extern "win64" fn GetComputerNameW(buf: *mut u16, size: *mut u32) -> BOOL {
+    computer_name(0, buf.cast(), size, true, ERROR_BUFFER_OVERFLOW)
 }
 
 pub unsafe extern "win64" fn GetComputerNameA(buf: *mut u8, size: *mut u32) -> BOOL {
-    let name = crate::config::app_config().computer_name;
-    let (ok, n) = write_ansi_buf(&name, buf, *size as usize);
-    *size = n as u32;
-    if !ok {
-        crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
+    computer_name(0, buf, size, false, ERROR_BUFFER_OVERFLOW)
+}
+
+pub unsafe extern "win64" fn GetComputerNameExW(fmt: u32, buf: *mut u16, size: *mut u32) -> BOOL {
+    computer_name(fmt, buf.cast(), size, true, err::ERROR_MORE_DATA)
+}
+
+pub unsafe extern "win64" fn GetComputerNameExA(fmt: u32, buf: *mut u8, size: *mut u32) -> BOOL {
+    computer_name(fmt, buf, size, false, err::ERROR_MORE_DATA)
+}
+
+const MAX_COMPUTERNAME_LENGTH: usize = 15;
+
+fn netbios_char(unit: u16) -> u8 {
+    match u8::try_from(unit) {
+        Ok(c) if c.is_ascii_alphanumeric() || b"!@#$%^&')(-_{}".contains(&c) => c.to_ascii_uppercase(),
+        _ => b'_',
+    }
+}
+
+pub unsafe extern "win64" fn DnsHostnameToComputerNameExW(host: *const u16, name: *mut u16, size: *mut u32) -> BOOL {
+    if host.is_null() || size.is_null() {
+        return invalid_parameter();
+    }
+    let labels = read_wide_units_z(host, MAX_COMPUTERNAME_LENGTH);
+    let cap = size.read_unaligned() as usize;
+    // Wine's wide conversion reports characters excluding the NUL even
+    // when the destination is too small.
+    size.write_unaligned(labels.len() as u32);
+    if cap <= labels.len() || name.is_null() {
+        crate::teb::set_last_error(err::ERROR_MORE_DATA);
         return FALSE;
     }
+    for (i, &unit) in labels.iter().enumerate() {
+        name.add(i).write_unaligned(netbios_char(unit).into());
+    }
+    name.add(labels.len()).write_unaligned(0);
     TRUE
 }
 
-pub unsafe extern "win64" fn GetComputerNameExW(_fmt: u32, buf: *mut u16, size: *mut u32) -> BOOL {
-    GetComputerNameW(buf, size)
+pub unsafe extern "win64" fn DnsHostnameToComputerNameW(host: *const u16, name: *mut u16, size: *mut u32) -> BOOL {
+    DnsHostnameToComputerNameExW(host, name, size)
+}
+
+pub unsafe extern "win64" fn DnsHostnameToComputerNameA(host: *const u8, name: *mut u8, size: *mut u32) -> BOOL {
+    if host.is_null() || size.is_null() {
+        return invalid_parameter();
+    }
+    let mut output = [0u8; MAX_COMPUTERNAME_LENGTH + 1];
+    let mut len = 0;
+    for unit in from_ansi(host).encode_utf16().take(MAX_COMPUTERNAME_LENGTH) {
+        output[len] = netbios_char(unit);
+        len += 1;
+    }
+    if name.is_null() || size.read_unaligned() as usize <= len {
+        size.write_unaligned((len + 1) as u32);
+        crate::teb::set_last_error(err::ERROR_MORE_DATA);
+        return FALSE;
+    }
+    std::ptr::copy_nonoverlapping(output.as_ptr(), name, len + 1);
+    size.write_unaligned(len as u32);
+    TRUE
 }
 
 fn sysdir_result_w(s: &str, buf: *mut u16, size: u32) -> u32 {
-    let (ok, n) = unsafe { write_wide_buf(s, buf, size as usize) };
-    if ok {
-        n as u32
-    } else {
-        n as u32
-    }
+    unsafe { output_wide(s, buf, size as usize).1 as u32 }
 }
 
 fn sysdir_result_a(s: &str, buf: *mut u8, size: u32) -> u32 {
@@ -1008,9 +1294,190 @@ pub unsafe extern "win64" fn GetSystemWow64DirectoryA(buf: *mut u8, size: u32) -
     sysdir_result_a("C:\\Windows\\SysWOW64", buf, size)
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/file.c, get_machine_wow64_dir.
+// Copyright 1993 John Burton, 1996, 2004 Alexandre Julliard, 2008 Jeff Zaroyko.
+// LGPL-2.1-or-later. These are guest paths, independent of the host CPU.
+fn wow64_directory(machine: u16) -> Option<&'static str> {
+    match machine {
+        0x0001 => Some(SYSTEM_DIR), // IMAGE_FILE_MACHINE_TARGET_HOST
+        0x014c => Some("C:\\Windows\\SysWOW64"), // IMAGE_FILE_MACHINE_I386
+        0x01c4 => Some("C:\\Windows\\SysArm32"), // IMAGE_FILE_MACHINE_ARMNT
+        _ => None,
+    }
+}
+
+pub unsafe extern "win64" fn GetSystemWow64Directory2W(buf: *mut u16, size: u32, machine: u16) -> u32 {
+    wow64_directory(machine).map_or(0, |dir| sysdir_result_w(dir, buf, size))
+}
+
+pub unsafe extern "win64" fn GetSystemWow64Directory2A(buf: *mut u8, size: u32, machine: u16) -> u32 {
+    wow64_directory(machine).map_or(0, |dir| sysdir_result_a(dir, buf, size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_queries_respect_legacy_sizes_and_lexicographic_conditions() {
+        unsafe {
+            for wide in [false, true] {
+                let base = if wide { 276 } else { 148 };
+                let mut raw = [0x5au8; 288];
+                let p = raw.as_mut_ptr().add(1);
+                let get = || if wide { GetVersionExW(p.cast()) } else { GetVersionExA(p) };
+                let verify = |fields, condition| {
+                    if wide { VerifyVersionInfoW(p.cast(), fields, condition) }
+                    else { VerifyVersionInfoA(p, fields, condition) }
+                };
+                p.cast::<u32>().write_unaligned(base as u32);
+                assert_eq!(get(), TRUE);
+                assert_eq!(p.add(4).cast::<u32>().read_unaligned(), OS_MAJOR);
+                assert_eq!(p.add(12).cast::<u32>().read_unaligned(), OS_BUILD);
+                assert_eq!(p.add(base).read(), 0x5a);
+                p.cast::<u32>().write_unaligned((base + 4) as u32);
+                assert_eq!(get(), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+                p.cast::<u32>().write_unaligned((base + 8) as u32);
+                assert_eq!(get(), TRUE);
+                assert_eq!(p.add(base + 6).read(), VERSION_PRODUCT);
+                assert_eq!(p.add(base + 8).read(), 0x5a);
+                let ge = VerSetConditionMask(VerSetConditionMask(0, 2, 3), 1, 3);
+                assert_eq!(verify(3, ge), TRUE);
+                p.add(8).cast::<u32>().write_unaligned(OS_MINOR + 1);
+                assert_eq!(verify(3, ge), FALSE);
+                assert_eq!(crate::teb::last_error(), ERROR_OLD_WIN_VERSION);
+                p.add(4).cast::<u32>().write_unaligned(OS_MAJOR - 1);
+                assert_eq!(verify(3, ge), TRUE);
+                assert_eq!(verify(0x40, VerSetConditionMask(0, 0x40, 6)), TRUE);
+                assert_eq!(verify(0x40, VerSetConditionMask(0, 0x40, 1)), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_BAD_ARGUMENTS);
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_set_ids_and_masks_round_trip_and_clear_independently() {
+        unsafe {
+            let p = crate::handles::CURRENT_PROCESS;
+            let t = crate::handles::CURRENT_THREAD;
+            let thread = crate::kernel32::threads::thread_obj(t).unwrap();
+            let old_default = default_cpu_sets();
+            let old_thread = selected_cpu_sets(t).unwrap();
+            let mut bytes = [0xa5u8; 44];
+            let mask = bytes.as_mut_ptr().add(1);
+            let count = bytes.as_mut_ptr().add(21).cast::<u32>();
+            let ids = bytes.as_mut_ptr().add(29).cast::<u32>();
+            let mut needed = 0;
+            assert_eq!(GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut needed, p, 0), FALSE);
+            let mut info = vec![0u8; needed as usize + 1];
+            let ptr = info.as_mut_ptr().add(1);
+            assert_eq!(GetSystemCpuSetInformation(ptr, needed, &mut needed, p, 0), TRUE);
+            let first = ptr.add(8).cast::<u32>().read_unaligned();
+            assert_eq!(first, CPU_SET_BASE);
+            ids.write_unaligned(first);
+            assert_eq!(SetProcessDefaultCpuSets(p, ids, 1), TRUE);
+            assert_eq!(GetProcessDefaultCpuSetMasks(p, mask, 1, count.cast()), TRUE);
+            assert_eq!(count.cast::<u16>().read_unaligned(), 1);
+            assert_eq!(mask.cast::<usize>().read_unaligned(), 1);
+            assert_eq!(mask.add(8).cast::<u64>().read_unaligned(), 0);
+            assert_eq!(SetThreadSelectedCpuSetMasks(t, mask, 1), TRUE);
+            assert_eq!(GetThreadSelectedCpuSets(t, std::ptr::null_mut(), 0, count), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(count.read_unaligned(), 1);
+            ids.write_unaligned(0);
+            assert_eq!(GetThreadSelectedCpuSets(t, ids, 1, count), TRUE);
+            assert_eq!(ids.read_unaligned(), first);
+            ids.write_unaligned(0xff);
+            assert_eq!(SetThreadSelectedCpuSets(t, ids, 1), FALSE);
+            mask.add(8).write(1);
+            assert_eq!(SetProcessDefaultCpuSetMasks(p, mask, 1), FALSE);
+            assert_eq!(GetThreadSelectedCpuSetMasks(t, mask, 1, count.cast()), TRUE);
+            assert_eq!(mask.cast::<usize>().read_unaligned(), 1);
+            assert_eq!(GetProcessDefaultCpuSets(p, ids, 1, count), TRUE);
+            assert_eq!(ids.read_unaligned(), first);
+            assert_eq!(SetThreadSelectedCpuSets(t, std::ptr::null(), 0), TRUE);
+            assert_eq!(GetThreadSelectedCpuSets(t, std::ptr::null_mut(), 0, count), TRUE);
+            assert_eq!(count.read_unaligned(), 0);
+            assert_eq!(scheduling_mask(&thread, 0, 3), 1); // inherited
+            assert_eq!(scheduling_mask(&thread, 2, 3), 2); // hard affinity wins
+            assert_eq!(SetProcessDefaultCpuSetMasks(p, std::ptr::null(), 0), TRUE);
+            assert_eq!(GetThreadSelectedCpuSets(std::ptr::null_mut(), ids, 1, count), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(select_default_cpus(p, Some(old_default)), TRUE);
+            assert_eq!(select_thread_cpus(t, Some(old_thread)), TRUE);
+            assert_eq!((bytes[0], bytes[17], bytes[25], bytes[33]), (0xa5, 0xa5, 0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn numa_and_firmware_queries_obey_guest_topology() {
+        unsafe {
+            let mut bytes = [0x55u8; 24];
+            let p = bytes.as_mut_ptr().add(1);
+            assert_eq!(GetMaximumProcessorGroupCount(), 1);
+            assert_eq!(GetActiveProcessorCount(0), GetMaximumProcessorCount(u16::MAX));
+            assert_eq!(GetActiveProcessorCount(1), 0);
+            assert_eq!(GetNumaNodeProcessorMaskEx(0, p), TRUE);
+            assert_eq!(p.cast::<usize>().read_unaligned(), crate::process::active_processor_mask());
+            assert_eq!(p.add(8).cast::<u64>().read_unaligned(), 0);
+            assert_eq!(bytes[17], 0x55);
+            let proc = p.add(16);
+            proc.cast::<u32>().write_unaligned(0);
+            assert_eq!(GetNumaProcessorNodeEx(proc, p.cast()), TRUE);
+            assert_eq!(p.cast::<u16>().read_unaligned(), 0);
+            proc.add(2).write(0xff);
+            assert_eq!(GetNumaProcessorNodeEx(proc, p.cast()), FALSE);
+            assert_eq!(p.cast::<u16>().read_unaligned(), u16::MAX);
+            assert_eq!(GetNumaAvailableMemoryNodeEx(1, p.cast()), FALSE);
+            assert_eq!(GetNumaAvailableMemoryNode(0, p.cast()), TRUE);
+            assert!(p.cast::<u64>().read_unaligned() <= crate::process::physical_memory());
+            let provider = u32::from_be_bytes(*b"RSMB");
+            p.cast::<u32>().write_unaligned(0x1234);
+            assert_eq!(EnumSystemFirmwareTables(provider, p, 3), 4);
+            assert_eq!(p.cast::<u32>().read_unaligned(), 0x1234);
+            assert_eq!(EnumSystemFirmwareTables(provider, p, 4), 4);
+            assert_eq!(p.cast::<u32>().read_unaligned(), 0);
+            assert_eq!(GetFirmwareType(std::ptr::null_mut()), FALSE);
+            assert_eq!(GetFirmwareType(p.cast()), TRUE);
+            assert_eq!(p.cast::<u32>().read_unaligned(), 0); // FirmwareTypeUnknown
+        }
+    }
+
+    #[test]
+    fn computer_and_dns_names_report_wchar_counts() {
+        unsafe {
+            let mut raw = [0x55u8; 160];
+            let p = raw.as_mut_ptr().add(1).cast::<u16>();
+            let n = raw.as_mut_ptr().add(151).cast::<u32>();
+            n.write_unaligned(0);
+            assert_eq!(GetComputerNameExW(2, std::ptr::null_mut(), n), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_MORE_DATA);
+            assert_eq!(n.read_unaligned(), 1);
+            assert_eq!(GetComputerNameExW(2, p, n), TRUE);
+            assert_eq!(n.read_unaligned(), 0);
+            assert_eq!(p.read_unaligned(), 0);
+            assert_eq!(GetComputerNameExA(9, std::ptr::null_mut(), n), FALSE);
+            let host = to_wide_z("small.test");
+            n.write_unaligned(10);
+            assert_eq!(DnsHostnameToComputerNameW(host.as_ptr(), p, n), FALSE);
+            assert_eq!(n.read_unaligned(), 10);
+            n.write_unaligned(11);
+            assert_eq!(DnsHostnameToComputerNameExW(host.as_ptr(), p, n), TRUE);
+            assert_eq!(from_wide(p), "SMALL_TEST");
+            let long = b"abcdefghijklmnopqrst\0";
+            n.write_unaligned(0);
+            assert_eq!(DnsHostnameToComputerNameA(long.as_ptr(), p.cast(), n), FALSE);
+            assert_eq!(n.read_unaligned(), 16);
+            assert_eq!(DnsHostnameToComputerNameA(long.as_ptr(), p.cast(), n), TRUE);
+            assert_eq!(from_ansi(p.cast()), "ABCDEFGHIJKLMNO");
+            assert_eq!(n.read_unaligned(), 15);
+            let required = GetSystemWow64Directory2W(std::ptr::null_mut(), 0, 0x14c);
+            assert_eq!(GetSystemWow64Directory2W(p, required, 0x14c), required - 1);
+            assert_eq!(from_wide(p), r"C:\Windows\SysWOW64");
+            assert_eq!(GetSystemWow64Directory2A(p.cast(), 64, 0xffff), 0);
+        }
+    }
 
     #[test]
     fn ios_memory_status_reports_honest_jetsam_headroom_and_load() {

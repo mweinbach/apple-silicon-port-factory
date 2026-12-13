@@ -5,7 +5,7 @@
 # Usage:
 #   ./scripts/third_party.sh                 # minimal set: directx-headers + vgmstream (~35 MB)
 #   ./scripts/third_party.sh --minimal       # same as default
-#   ./scripts/third_party.sh --all           # all 14 reference repos (~2.7 GB, includes PhysX/NvCloth/FidelityFX)
+#   ./scripts/third_party.sh --all           # all reference repos (includes Wine, PhysX/NvCloth/FidelityFX)
 #   ./scripts/third_party.sh <name> [...]    # fetch specific repos by name (e.g. vgmstream wwiser)
 set -euo pipefail
 cd "${0:A:h}/.."
@@ -15,6 +15,7 @@ export GIT_LFS_SKIP_SMUDGE=1
 ALL_DEPS=(
   "directx-headers|https://github.com/microsoft/DirectX-Headers.git|branch|main"
   "vgmstream|https://github.com/vgmstream/vgmstream.git|branch|master"
+  "wine-12|https://github.com/wine-mirror/wine.git|tag|wine-12.0-rc2"
   "wwiser|https://github.com/bnnm/wwiser.git|branch|master"
   "faudio|https://github.com/FNA-XNA/FAudio.git|branch|master"
   "mimalloc|https://github.com/microsoft/mimalloc.git|tag|v2.1.2"
@@ -65,11 +66,27 @@ for wanted in "${SELECTED[@]}"; do
   dest="third_party/$name"
   if [[ -d "$dest" && -n "$(ls -A "$dest" 2>/dev/null)" ]]; then
     echo "== $name: already present at $dest"
-    continue
+  else
+    echo "== cloning $name ($kind $ref) -> $dest"
+    git clone --depth 1 --branch "$ref" "$url" "$dest"
   fi
-  echo "== cloning $name ($kind $ref) -> $dest"
-  rm -rf "$dest"
-  git clone --depth 1 --branch "$ref" "$url" "$dest"
+  if [[ "$name" == "wine-12" ]]; then
+    # Reproducible comparison against the previous porting pass. Never
+    # reset a developer's checkout or replace a local tag.
+    current=a2dbe4e6354dfa797077a08d9674ddd274530a98
+    previous=6a4bd25bb98dd0a840bef4a5ee8e8f4e07f3a987
+    if [[ "$(git -C "$dest" rev-parse --verify 'HEAD^{commit}' 2>/dev/null)" != "$current" ]]; then
+      echo "Expected $ref ($current) in $dest. Check the local checkout." >&2
+      exit 1
+    fi
+    if ! git -C "$dest" show-ref --verify --quiet refs/tags/wine-11.23; then
+      git -C "$dest" fetch --depth 1 --no-tags "$url" refs/tags/wine-11.23:refs/tags/wine-11.23
+    fi
+    if [[ "$(git -C "$dest" rev-parse --verify 'wine-11.23^{commit}')" != "$previous" ]]; then
+      echo "Unexpected wine-11.23 tag in $dest. Expected $previous." >&2
+      exit 1
+    fi
+  fi
 done
 
 echo "third_party ready."

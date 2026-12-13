@@ -1705,14 +1705,22 @@ pub(super) unsafe fn cert_create_certificate_chain_engine_impl(
     }
     let base = p_config as *const u8;
     let cb_size = std::ptr::read_unaligned(base as *const u32);
-    if cb_size < 0x40 {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+    // Wine 12.0-rc2 dlls/crypt32/chain.c, Copyright 2006 Juan Lang,
+    // LGPL-2.1-or-later. The three Win64 layouts end before hExclusiveRoot,
+    // before dwExclusiveFlags, or after that DWORD plus trailing alignment.
+    // A partial handle pair is not a valid configuration.
+    if !matches!(cb_size, 0x40 | 0x50 | 0x58) {
+        crate::teb::set_last_error(E_INVALIDARG as u32);
         return FALSE;
     }
     let h_restricted_root = std::ptr::read_unaligned(base.add(0x08) as *const *mut c_void);
     let c_additional = std::ptr::read_unaligned(base.add(0x20) as *const u32);
     let rgh_additional = std::ptr::read_unaligned(base.add(0x28) as *const *const *mut c_void);
-    let h_exclusive_root = if cb_size >= 0x48 {
+    if c_additional != 0 && rgh_additional.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let h_exclusive_root = if cb_size >= 0x50 {
         std::ptr::read_unaligned(base.add(0x40) as *const *mut c_void)
     } else {
         std::ptr::null_mut()
@@ -3607,15 +3615,17 @@ pub(super) unsafe fn cert_verify_time_validity_impl(
     if p_cert_info.is_null() {
         return 0;
     }
-    let ci = std::ptr::read_unaligned(p_cert_info as *const CertInfo);
-    let t = if p_time_to_verify.is_null() {
-        now_filetime()
-    } else {
-        std::ptr::read_unaligned(p_time_to_verify as *const u64)
-    };
-    if ci.not_before > 0 && t < ci.not_before {
+    let info = p_cert_info.cast::<CertInfo>();
+    validity_at(p_time_to_verify, std::ptr::addr_of!((*info).not_before))
+}
+
+// Both CERT_INFO and CRL_INFO encode the range as adjacent FILETIME values.
+// Compare the endpoints inclusively, including an explicit zero FILETIME.
+pub(super) unsafe fn validity_at(time: *const c_void, bounds: *const u64) -> i32 {
+    let t = if time.is_null() { crate::types::now_filetime() } else { time.cast::<u64>().read_unaligned() };
+    if t < bounds.read_unaligned() {
         -1
-    } else if ci.not_after > 0 && t > ci.not_after {
+    } else if t > bounds.add(1).read_unaligned() {
         1
     } else {
         0

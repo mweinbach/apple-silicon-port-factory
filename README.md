@@ -107,7 +107,7 @@ plus a starter template at [`games/_template/game.toml`](games/_template/game.to
    the gitignored `third_party/` folder with plain shallow clones (no git submodules):
    ```sh
    ./scripts/third_party.sh            # minimal (~35 MB: directx-headers + vgmstream)
-   ./scripts/third_party.sh --all      # all optional reference repos (~2.7 GB)
+   ./scripts/third_party.sh --all      # all optional reference repos
    ```
 3. **Build the universal ARM64 runner (~17 MB, ~15s):**
    ```sh
@@ -279,7 +279,7 @@ We want this framework to be easy to expand — adding support for a new game us
 
 Original code in this repository is dual-licensed under [MIT](LICENSE-MIT) or
 [Apache-2.0](LICENSE-APACHE), at your option. Portions ported from or derived from
-[Wine](https://www.winehq.org/) (Wine 11.23) and other `LGPL-2.1-or-later` references are
+[Wine](https://www.winehq.org/) (Wine 11.23 and 12.0-rc2) and other `LGPL-2.1-or-later` references are
 permitted and governed by the GNU Lesser General Public License v2.1 or later
 ([LICENSE-LGPL-2.1](LICENSE-LGPL-2.1)), yielding the combined workspace SPDX expression
 `(MIT OR Apache-2.0) AND LGPL-2.1-or-later`. See

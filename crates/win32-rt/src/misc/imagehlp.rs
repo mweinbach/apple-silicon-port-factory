@@ -1,4 +1,4 @@
-//! imagehlp.dll: PE Authenticode `IMAGE_DIRECTORY_ENTRY_SECURITY` certificate
+//! imagehlp.dll: PE checksums, shared DbgHelp services and Authenticode `IMAGE_DIRECTORY_ENTRY_SECURITY` certificate
 //! enumeration and reading (`ImageEnumerateCertificates`,
 //! `ImageGetCertificateHeader`, `ImageGetCertificateData`).
 
@@ -6,6 +6,31 @@ use crate::types::*;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
+
+mod checksum;
+pub use checksum::{CheckSumMappedFile, MapFileAndCheckSumA, MapFileAndCheckSumW};
+// @exports CheckSumMappedFile MapFileAndCheckSumA MapFileAndCheckSumW
+
+// Wine 12.0-rc2 dlls/imagehlp/imagehlp.spec imports these from DbgHelp.
+// Share their symbol sessions, process-wide options and callback addresses.
+pub use super::dbghelp::{
+    EnumerateLoadedModules, EnumerateLoadedModules64, GetTimestampForLoadedLibrary,
+    ImageDirectoryEntryToData, ImageDirectoryEntryToDataEx, ImageNtHeader, ImageRvaToSection, ImageRvaToVa,
+    ImagehlpApiVersion, ImagehlpApiVersionEx, StackWalk, StackWalk64, SymCleanup, SymEnumerateModules,
+    SymEnumerateModules64, SymFromAddr, SymFunctionTableAccess, SymFunctionTableAccess64,
+    SymGetLineFromAddr, SymGetLineFromAddr64, SymGetModuleBase, SymGetModuleBase64, SymGetModuleInfo,
+    SymGetModuleInfo64, SymGetModuleInfoW, SymGetModuleInfoW64, SymGetOptions, SymGetSearchPath,
+    SymGetSymFromAddr, SymGetSymFromAddr64, SymInitialize, SymLoadModule, SymLoadModule64, SymMatchFileName,
+    SymMatchString, SymSetOptions, SymSetSearchPath, SymUnloadModule, SymUnloadModule64,
+};
+// @exports EnumerateLoadedModules EnumerateLoadedModules64 GetTimestampForLoadedLibrary
+// @exports ImageDirectoryEntryToData ImageDirectoryEntryToDataEx ImageNtHeader ImageRvaToSection ImageRvaToVa
+// @exports ImagehlpApiVersion ImagehlpApiVersionEx StackWalk StackWalk64 SymCleanup SymEnumerateModules
+// @exports SymEnumerateModules64 SymFromAddr SymFunctionTableAccess SymFunctionTableAccess64 SymGetLineFromAddr
+// @exports SymGetLineFromAddr64 SymGetModuleBase SymGetModuleBase64 SymGetModuleInfo SymGetModuleInfo64
+// @exports SymGetModuleInfoW SymGetModuleInfoW64 SymGetOptions SymGetSearchPath SymGetSymFromAddr
+// @exports SymGetSymFromAddr64 SymInitialize SymLoadModule SymLoadModule64 SymMatchFileName SymMatchString
+// @exports SymSetOptions SymSetSearchPath SymUnloadModule SymUnloadModule64
 
 const CERT_SECTION_TYPE_ANY: u16 = 0x00FF;
 
@@ -220,6 +245,29 @@ mod tests {
 
     const GENERIC_READ: u32 = 0x8000_0000;
     const OPEN_EXISTING: u32 = 3;
+
+    #[test]
+    fn imagehlp_shares_win64_implementations_and_session_state_with_dbghelp() {
+        for (name, target) in [
+            ("SymGetModuleInfoW", "SymGetModuleInfoW64"),
+            ("StackWalk", "StackWalk64"),
+            ("SymLoadModule", "SymLoadModule64"),
+            ("SymMatchString", "SymMatchStringA"),
+            ("ImageDirectoryEntryToDataEx", "ImageDirectoryEntryToDataEx"),
+            ("SymEnumerateModules", "SymEnumerateModules64"),
+        ] {
+            let expected = crate::lookup("dbghelp.dll", target).expect("DbgHelp target");
+            assert_eq!(crate::lookup("imagehlp.dll", name), Some(expected), "{name}");
+        }
+        unsafe {
+            let process = 0x296e02usize as HANDLE;
+            assert_eq!(SymInitialize(process, c"symbols".as_ptr().cast(), FALSE), TRUE);
+            let mut path = [0u8; 32];
+            assert_eq!(crate::misc::dbghelp::SymGetSearchPath(process, path.as_mut_ptr(), 32), TRUE);
+            assert_eq!(&path[..8], b"symbols\0");
+            assert_eq!(SymCleanup(process), TRUE);
+        }
+    }
 
     #[test]
     fn imagehlp_reads_pe_security_directory_certificates() {

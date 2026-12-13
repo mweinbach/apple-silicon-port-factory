@@ -4,11 +4,14 @@
 //! `pub extern "win64" fn` in this directory plus [`crate::sync`] and
 //! [`crate::unwind`] (Rtl* functions that kernel32 forwards to ntdll).
 
+pub mod comm;
 pub mod file;
 pub mod ioring;
+pub mod lz;
 pub mod memory;
 pub mod module;
 pub mod process;
+pub mod profile;
 pub mod string;
 pub mod sysinfo;
 pub mod threadpool;

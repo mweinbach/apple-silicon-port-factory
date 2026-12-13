@@ -8,6 +8,37 @@
 //! OLE compound-file package verification (`MsiVerifyPackageA/W`), UI/logging
 //! state, and `CLSID_MsiInstaller` COM factory.
 
+mod descriptor;
+mod registration;
+mod session;
+pub use session::{
+    MsiGetFeatureInfoA, MsiGetFeatureInfoW, MsiGetSourcePathA, MsiGetSourcePathW, MsiGetTargetPathA,
+    MsiGetTargetPathW, MsiSetTargetPathA, MsiSetTargetPathW, MsiSetFeatureAttributesA,
+    MsiSetFeatureAttributesW,
+};
+// @exports MsiGetFeatureInfoA MsiGetFeatureInfoW MsiGetSourcePathA MsiGetSourcePathW MsiGetTargetPathA
+// @exports MsiGetTargetPathW MsiSetTargetPathA MsiSetTargetPathW MsiSetFeatureAttributesA
+// @exports MsiSetFeatureAttributesW
+pub use descriptor::{MsiDecomposeDescriptorA, MsiDecomposeDescriptorW, MsiGetShortcutTargetA, MsiGetShortcutTargetW};
+pub use registration::{
+    MsiQueryComponentStateA, MsiQueryComponentStateW,
+    MsiGetProductCodeA, MsiGetProductCodeW, MsiSourceListAddSourceExA, MsiSourceListAddSourceExW,
+    MsiSourceListClearSourceA, MsiSourceListClearSourceW, MsiSourceListForceResolutionExA,
+    MsiSourceListForceResolutionExW, MsiSourceListEnumSourcesA, MsiSourceListEnumSourcesW,
+    MsiSourceListGetInfoA, MsiSourceListGetInfoW, MsiSourceListSetInfoA, MsiSourceListSetInfoW,
+    MsiSourceListEnumMediaDisksA, MsiSourceListEnumMediaDisksW, MsiSourceListAddMediaDiskA,
+    MsiSourceListAddMediaDiskW, MsiSourceListClearMediaDiskA, MsiSourceListClearMediaDiskW,
+};
+// @exports MsiDecomposeDescriptorA MsiDecomposeDescriptorW MsiGetShortcutTargetA MsiGetShortcutTargetW
+// @exports MsiGetProductCodeA MsiGetProductCodeW
+// @exports MsiQueryComponentStateA MsiQueryComponentStateW
+// @exports MsiSourceListAddSourceExA MsiSourceListAddSourceExW MsiSourceListClearSourceA
+// @exports MsiSourceListClearSourceW MsiSourceListForceResolutionExA MsiSourceListForceResolutionExW
+// @exports MsiSourceListEnumSourcesA MsiSourceListEnumSourcesW MsiSourceListGetInfoA MsiSourceListGetInfoW
+// @exports MsiSourceListSetInfoA MsiSourceListSetInfoW MsiSourceListEnumMediaDisksA
+// @exports MsiSourceListEnumMediaDisksW MsiSourceListAddMediaDiskA MsiSourceListAddMediaDiskW
+// @exports MsiSourceListClearMediaDiskA MsiSourceListClearMediaDiskW
+
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -50,16 +81,24 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (48, "MsiGetLastErrorRecord"),
     (49, "MsiGetActiveDatabase"),
     (52, "MsiGetDatabaseState"),
+    (55, "MsiGetFeatureInfoA"),
+    (56, "MsiGetFeatureInfoW"),
     (63, "MsiGetLanguage"),
     (64, "MsiGetMode"),
+    (65, "MsiGetProductCodeA"),
+    (66, "MsiGetProductCodeW"),
     (67, "MsiGetProductInfoA"),
     (70, "MsiGetProductInfoW"),
     (71, "MsiGetProductPropertyA"),
     (72, "MsiGetProductPropertyW"),
     (73, "MsiGetPropertyA"),
     (74, "MsiGetPropertyW"),
+    (75, "MsiGetSourcePathA"),
+    (76, "MsiGetSourcePathW"),
     (77, "MsiGetSummaryInformationA"),
     (78, "MsiGetSummaryInformationW"),
+    (79, "MsiGetTargetPathA"),
+    (80, "MsiGetTargetPathW"),
     (87, "MsiInstallProductA"),
     (88, "MsiInstallProductW"),
     (89, "MsiLocateComponentA"),
@@ -70,22 +109,24 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (94, "MsiOpenPackageW"),
     (95, "MsiOpenProductA"),
     (96, "MsiOpenProductW"),
-    (112, "MsiQueryFeatureStateA"),
-    (113, "MsiQueryFeatureStateW"),
-    (114, "MsiQueryProductStateA"),
-    (115, "MsiQueryProductStateW"),
-    (116, "MsiRecordDataSize"),
-    (117, "MsiRecordGetFieldCount"),
-    (118, "MsiRecordGetInteger"),
-    (119, "MsiRecordGetStringA"),
-    (120, "MsiRecordGetStringW"),
-    (121, "MsiRecordIsNull"),
-    (122, "MsiRecordReadStream"),
-    (123, "MsiRecordSetInteger"),
-    (124, "MsiRecordSetStreamA"),
-    (125, "MsiRecordSetStreamW"),
-    (126, "MsiRecordSetStringA"),
-    (127, "MsiRecordSetStringW"),
+    // Wine 12 dlls/msi/msi.spec assigns 110–125 to the query and record APIs.
+    // The next ordinals belong to the separate reinstall-feature family.
+    (110, "MsiQueryFeatureStateA"),
+    (111, "MsiQueryFeatureStateW"),
+    (112, "MsiQueryProductStateA"),
+    (113, "MsiQueryProductStateW"),
+    (114, "MsiRecordDataSize"),
+    (115, "MsiRecordGetFieldCount"),
+    (116, "MsiRecordGetInteger"),
+    (117, "MsiRecordGetStringA"),
+    (118, "MsiRecordGetStringW"),
+    (119, "MsiRecordIsNull"),
+    (120, "MsiRecordReadStream"),
+    (121, "MsiRecordSetInteger"),
+    (122, "MsiRecordSetStreamA"),
+    (123, "MsiRecordSetStreamW"),
+    (124, "MsiRecordSetStringA"),
+    (125, "MsiRecordSetStringW"),
     (130, "MsiReinstallProductA"),
     (131, "MsiReinstallProductW"),
     (136, "MsiSetExternalUIA"),
@@ -94,6 +135,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (143, "MsiSetMode"),
     (144, "MsiSetPropertyA"),
     (145, "MsiSetPropertyW"),
+    (146, "MsiSetTargetPathA"),
+    (147, "MsiSetTargetPathW"),
     (148, "MsiSummaryInfoGetPropertyA"),
     (149, "MsiSummaryInfoGetPropertyCount"),
     (150, "MsiSummaryInfoGetPropertyW"),
@@ -123,8 +166,14 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (190, "MsiConfigureProductExW"),
     (194, "MsiGetFileVersionA"),
     (195, "MsiGetFileVersionW"),
+    (200, "MsiDecomposeDescriptorA"),
+    (201, "MsiDecomposeDescriptorW"),
     (204, "MsiEnumRelatedProductsA"),
     (205, "MsiEnumRelatedProductsW"),
+    (206, "MsiSetFeatureAttributesA"),
+    (207, "MsiSetFeatureAttributesW"),
+    (216, "MsiGetShortcutTargetA"),
+    (217, "MsiGetShortcutTargetW"),
     (218, "MsiGetFileHashA"),
     (219, "MsiGetFileHashW"),
     (231, "MsiOpenPackageExA"),
@@ -133,8 +182,28 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (246, "MsiEnumProductsExW"),
     (247, "MsiGetProductInfoExA"),
     (248, "MsiGetProductInfoExW"),
+    (249, "MsiQueryComponentStateA"),
+    (250, "MsiQueryComponentStateW"),
     (251, "MsiQueryFeatureStateExA"),
     (252, "MsiQueryFeatureStateExW"),
+    (255, "MsiSourceListAddSourceExA"),
+    (256, "MsiSourceListAddSourceExW"),
+    (257, "MsiSourceListClearSourceA"),
+    (258, "MsiSourceListClearSourceW"),
+    (261, "MsiSourceListForceResolutionExA"),
+    (262, "MsiSourceListForceResolutionExW"),
+    (263, "MsiSourceListEnumSourcesA"),
+    (264, "MsiSourceListEnumSourcesW"),
+    (265, "MsiSourceListGetInfoA"),
+    (266, "MsiSourceListGetInfoW"),
+    (267, "MsiSourceListSetInfoA"),
+    (268, "MsiSourceListSetInfoW"),
+    (271, "MsiSourceListEnumMediaDisksA"),
+    (272, "MsiSourceListEnumMediaDisksW"),
+    (273, "MsiSourceListAddMediaDiskA"),
+    (274, "MsiSourceListAddMediaDiskW"),
+    (275, "MsiSourceListClearMediaDiskA"),
+    (276, "MsiSourceListClearMediaDiskW"),
     (281, "MsiSetExternalUIRecord"),
     (289, "MsiEnumComponentsExA"),
     (290, "MsiEnumComponentsExW"),
@@ -1185,6 +1254,7 @@ struct MsiInstall {
     db: Arc<Mutex<MsiDatabase>>,
     properties: HashMap<String, String>,
     modes: HashMap<i32, bool>,
+    feature_attrs: HashMap<String, u32>,
     language: u16,
 }
 
@@ -2640,6 +2710,7 @@ pub unsafe extern "win64" fn MsiOpenPackageExW(
         db: db_arc,
         properties: props,
         modes: HashMap::new(),
+        feature_attrs: HashMap::new(),
         language: 1033,
     }));
     std::ptr::write_unaligned(ph_product, h);
@@ -2699,6 +2770,7 @@ pub unsafe extern "win64" fn MsiOpenProductW(
         db: Arc::new(Mutex::new(MsiDatabase::new(None, true))),
         properties: props,
         modes: HashMap::new(),
+        feature_attrs: HashMap::new(),
         language: 1033,
     }));
     std::ptr::write_unaligned(ph_product, h);
@@ -2948,13 +3020,15 @@ pub unsafe extern "win64" fn MsiQueryProductStateW(sz_product: LPCWSTR) -> INSTA
         return INSTALLSTATE_INVALIDARG;
     }
     let prod = read_wide_z(sz_product, 128);
-    if !is_valid_guid_braced(&prod) {
+    if prod.encode_utf16().count() != 38 {
         return INSTALLSTATE_INVALIDARG;
     }
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    st.products
-        .get(&prod.to_ascii_uppercase())
-        .map_or(INSTALLSTATE_UNKNOWN, |p| p.state)
+    if !is_valid_guid_braced(&prod) {
+        return INSTALLSTATE_UNKNOWN;
+    }
+    let state = msi_state().lock().unwrap_or_else(|e| e.into_inner())
+        .products.get(&prod.to_ascii_uppercase()).map(|p| p.state);
+    state.unwrap_or_else(|| registration::state::product_state(&prod))
 }
 
 pub unsafe extern "win64" fn MsiQueryProductStateA(sz_product: LPCSTR) -> INSTALLSTATE {
@@ -3203,156 +3277,94 @@ pub unsafe extern "win64" fn MsiGetProductInfoExA(
 }
 
 pub unsafe extern "win64" fn MsiGetComponentPathW(
-    sz_product: LPCWSTR,
-    sz_component: LPCWSTR,
-    lp_path_buf: LPWSTR,
-    pcch_buf: *mut u32,
+    product: LPCWSTR,
+    component: LPCWSTR,
+    out: LPWSTR,
+    size: *mut u32,
 ) -> INSTALLSTATE {
-    if sz_product.is_null() || sz_component.is_null() {
-        return INSTALLSTATE_INVALIDARG;
-    }
-    let prod = read_wide_z(sz_product, 128);
-    let comp = read_wide_z(sz_component, 128);
-    if !is_valid_guid_braced(&prod) || !is_valid_guid_braced(&comp) {
-        return INSTALLSTATE_INVALIDARG;
-    }
-    let found = {
-        let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.products
-            .get(&prod.to_ascii_uppercase())
-            .and_then(|p| {
-                p.components
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&comp))
-                    .map(|(_, v)| v.clone())
-            })
-    };
-    let Some(path) = found else {
-        return INSTALLSTATE_UNKNOWN;
-    };
-    match write_msi_string_w(&path, lp_path_buf, pcch_buf) {
-        ERROR_SUCCESS => INSTALLSTATE_LOCAL,
-        ERROR_MORE_DATA => INSTALLSTATE_MOREDATA,
-        _ => INSTALLSTATE_INVALIDARG,
-    }
+    MsiGetComponentPathExW(product, component, std::ptr::null(), 7, out, size)
 }
 
 pub unsafe extern "win64" fn MsiGetComponentPathA(
-    sz_product: LPCSTR,
-    sz_component: LPCSTR,
-    lp_path_buf: LPSTR,
-    pcch_buf: *mut u32,
+    product: LPCSTR,
+    component: LPCSTR,
+    out: LPSTR,
+    size: *mut u32,
 ) -> INSTALLSTATE {
-    if sz_product.is_null() || sz_component.is_null() {
-        return INSTALLSTATE_INVALIDARG;
-    }
-    let prod = read_ansi_z(sz_product, 128);
-    let comp = read_ansi_z(sz_component, 128);
-    if !is_valid_guid_braced(&prod) || !is_valid_guid_braced(&comp) {
-        return INSTALLSTATE_INVALIDARG;
-    }
-    let found = {
-        let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.products
-            .get(&prod.to_ascii_uppercase())
-            .and_then(|p| {
-                p.components
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&comp))
-                    .map(|(_, v)| v.clone())
-            })
-    };
-    let Some(path) = found else {
-        return INSTALLSTATE_UNKNOWN;
-    };
-    match write_msi_string_a(&path, lp_path_buf, pcch_buf) {
-        ERROR_SUCCESS => INSTALLSTATE_LOCAL,
-        ERROR_MORE_DATA => INSTALLSTATE_MOREDATA,
-        _ => INSTALLSTATE_INVALIDARG,
-    }
+    MsiGetComponentPathExA(product, component, std::ptr::null(), 7, out, size)
 }
 
 pub unsafe extern "win64" fn MsiGetComponentPathExW(
-    sz_product_code: LPCWSTR,
-    sz_component_code: LPCWSTR,
-    _sz_user_sid: LPCWSTR,
-    _dw_context: u32,
-    lp_out_path_buf: LPWSTR,
-    pcch_buf: *mut u32,
+    product: LPCWSTR,
+    component: LPCWSTR,
+    user: LPCWSTR,
+    context: u32,
+    out: LPWSTR,
+    size: *mut u32,
 ) -> INSTALLSTATE {
-    MsiGetComponentPathW(sz_product_code, sz_component_code, lp_out_path_buf, pcch_buf)
+    if product.is_null() || component.is_null() || (!out.is_null() && size.is_null()) {
+        return INSTALLSTATE_INVALIDARG;
+    }
+    let product = crate::strings::from_wide_opt(product).unwrap_or_default();
+    let component = crate::strings::from_wide_opt(component).unwrap_or_default();
+    let user = crate::strings::from_wide_opt(user);
+    match registration::state::component_path(&product, &component, user.as_deref(), context) {
+        Ok((state, path)) => match write_msi_string_w(&path, out, size) {
+            ERROR_SUCCESS => state,
+            ERROR_MORE_DATA => INSTALLSTATE_MOREDATA,
+            _ => INSTALLSTATE_INVALIDARG,
+        },
+        Err(state) => state,
+    }
 }
 
 pub unsafe extern "win64" fn MsiGetComponentPathExA(
-    sz_product_code: LPCSTR,
-    sz_component_code: LPCSTR,
-    _sz_user_sid: LPCSTR,
-    _dw_context: u32,
-    lp_out_path_buf: LPSTR,
-    pcch_buf: *mut u32,
+    product: LPCSTR,
+    component: LPCSTR,
+    user: LPCSTR,
+    context: u32,
+    out: LPSTR,
+    size: *mut u32,
 ) -> INSTALLSTATE {
-    MsiGetComponentPathA(sz_product_code, sz_component_code, lp_out_path_buf, pcch_buf)
+    if product.is_null() || component.is_null() || (!out.is_null() && size.is_null()) {
+        return INSTALLSTATE_INVALIDARG;
+    }
+    let product = crate::strings::from_ansi_opt(product).unwrap_or_default();
+    let component = crate::strings::from_ansi_opt(component).unwrap_or_default();
+    let user = crate::strings::from_ansi_opt(user);
+    match registration::state::component_path(&product, &component, user.as_deref(), context) {
+        Ok((state, path)) => match write_msi_string_a(&path, out, size) {
+            ERROR_SUCCESS => state,
+            ERROR_MORE_DATA => INSTALLSTATE_MOREDATA,
+            _ => INSTALLSTATE_INVALIDARG,
+        },
+        Err(state) => state,
+    }
 }
 
 pub unsafe extern "win64" fn MsiLocateComponentW(
-    sz_component: LPCWSTR,
-    lp_path_buf: LPWSTR,
-    pcch_buf: *mut u32,
+    component: LPCWSTR,
+    out: LPWSTR,
+    size: *mut u32,
 ) -> INSTALLSTATE {
-    if sz_component.is_null() {
-        return INSTALLSTATE_INVALIDARG;
-    }
-    let comp = read_wide_z(sz_component, 128);
-    if !is_valid_guid_braced(&comp) {
-        return INSTALLSTATE_INVALIDARG;
-    }
-    let found = {
-        let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.products.values().find_map(|p| {
-            p.components
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&comp))
-                .map(|(_, v)| v.clone())
-        })
-    };
-    let Some(path) = found else {
-        return INSTALLSTATE_UNKNOWN;
-    };
-    match write_msi_string_w(&path, lp_path_buf, pcch_buf) {
-        ERROR_SUCCESS => INSTALLSTATE_LOCAL,
-        ERROR_MORE_DATA => INSTALLSTATE_MOREDATA,
-        _ => INSTALLSTATE_INVALIDARG,
+    let mut product = [0u16; 39];
+    match MsiGetProductCodeW(component, product.as_mut_ptr()) {
+        ERROR_SUCCESS => MsiGetComponentPathW(product.as_ptr(), component, out, size),
+        ERROR_INVALID_PARAMETER => INSTALLSTATE_INVALIDARG,
+        _ => INSTALLSTATE_UNKNOWN,
     }
 }
 
 pub unsafe extern "win64" fn MsiLocateComponentA(
-    sz_component: LPCSTR,
-    lp_path_buf: LPSTR,
-    pcch_buf: *mut u32,
+    component: LPCSTR,
+    out: LPSTR,
+    size: *mut u32,
 ) -> INSTALLSTATE {
-    if sz_component.is_null() {
-        return INSTALLSTATE_INVALIDARG;
-    }
-    let comp = read_ansi_z(sz_component, 128);
-    if !is_valid_guid_braced(&comp) {
-        return INSTALLSTATE_INVALIDARG;
-    }
-    let found = {
-        let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.products.values().find_map(|p| {
-            p.components
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&comp))
-                .map(|(_, v)| v.clone())
-        })
-    };
-    let Some(path) = found else {
-        return INSTALLSTATE_UNKNOWN;
-    };
-    match write_msi_string_a(&path, lp_path_buf, pcch_buf) {
-        ERROR_SUCCESS => INSTALLSTATE_LOCAL,
-        ERROR_MORE_DATA => INSTALLSTATE_MOREDATA,
-        _ => INSTALLSTATE_INVALIDARG,
+    let mut product = [0u8; 39];
+    match MsiGetProductCodeA(component, product.as_mut_ptr()) {
+        ERROR_SUCCESS => MsiGetComponentPathA(product.as_ptr(), component, out, size),
+        ERROR_INVALID_PARAMETER => INSTALLSTATE_INVALIDARG,
+        _ => INSTALLSTATE_UNKNOWN,
     }
 }
 
@@ -3509,38 +3521,38 @@ pub unsafe extern "win64" fn MsiEnumClientsExA(
 }
 
 pub unsafe extern "win64" fn MsiEnumFeaturesW(
-    sz_product: LPCWSTR,
-    _i_feature_index: u32,
-    lp_feature_buf: LPWSTR,
-    _lp_parent_buf: LPWSTR,
+    product: LPCWSTR, index: u32, feature: LPWSTR, parent: LPWSTR,
 ) -> u32 {
-    if sz_product.is_null() || lp_feature_buf.is_null() {
+    if product.is_null() || feature.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let prod = read_wide_z(sz_product, 128);
-    if !is_valid_guid_braced(&prod) {
-        return ERROR_INVALID_PARAMETER;
+    match registration::feature(&read_wide_z(product, 39), index) {
+        Ok((name, parent_name)) => {
+            write_wide_z(feature, 39, &name);
+            write_wide_z(parent, 39, &parent_name);
+            ERROR_SUCCESS
+        }
+        Err(e) => e,
     }
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    if !st.products.contains_key(&prod.to_ascii_uppercase()) {
-        return ERROR_UNKNOWN_PRODUCT;
-    }
-    ERROR_NO_MORE_ITEMS
 }
 
 pub unsafe extern "win64" fn MsiEnumFeaturesA(
-    sz_product: LPCSTR,
-    i_feature_index: u32,
-    lp_feature_buf: LPSTR,
-    lp_parent_buf: LPSTR,
+    product: LPCSTR, index: u32, feature: LPSTR, parent: LPSTR,
 ) -> u32 {
-    if sz_product.is_null() || lp_feature_buf.is_null() {
+    if product.is_null() || feature.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let wp = to_wide_z(&read_ansi_z(sz_product, 128));
-    let mut wf = [0u16; 64];
-    let _ = lp_parent_buf;
-    MsiEnumFeaturesW(wp.as_ptr(), i_feature_index, wf.as_mut_ptr(), std::ptr::null_mut())
+    match registration::feature(&read_ansi_z(product, 39), index) {
+        Ok((name, parent_name)) => {
+            if name.len() > 38 || (!parent.is_null() && parent_name.len() > 38) {
+                return ERROR_MORE_DATA;
+            }
+            write_ansi_z(feature, 39, &name);
+            write_ansi_z(parent, 39, &parent_name);
+            ERROR_SUCCESS
+        }
+        Err(e) => e,
+    }
 }
 
 pub unsafe extern "win64" fn MsiQueryFeatureStateW(
@@ -3554,12 +3566,15 @@ pub unsafe extern "win64" fn MsiQueryFeatureStateW(
     if !is_valid_guid_braced(&prod) {
         return INSTALLSTATE_INVALIDARG;
     }
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    if st.products.contains_key(&prod.to_ascii_uppercase()) {
-        INSTALLSTATE_UNKNOWN
-    } else {
-        INSTALLSTATE_UNKNOWN
+    let feature = crate::strings::from_wide(sz_feature);
+    for context in [1, 2, 4] {
+        match registration::state::feature_state(&prod, None, context, &feature) {
+            Ok(state) => return state,
+            Err(1610) => return INSTALLSTATE_BADCONFIG,
+            Err(_) => (),
+        }
     }
+    INSTALLSTATE_UNKNOWN
 }
 
 pub unsafe extern "win64" fn MsiQueryFeatureStateA(
@@ -3576,22 +3591,27 @@ pub unsafe extern "win64" fn MsiQueryFeatureStateA(
 
 pub unsafe extern "win64" fn MsiQueryFeatureStateExW(
     sz_product_code: LPCWSTR,
-    _sz_user_sid: LPCWSTR,
-    _dw_context: u32,
+    sz_user_sid: LPCWSTR,
+    dw_context: u32,
     sz_feature: LPCWSTR,
     pdw_state: *mut INSTALLSTATE,
 ) -> u32 {
-    if sz_product_code.is_null() || sz_feature.is_null() {
+    if sz_product_code.is_null() || sz_feature.is_null() || pdw_state.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let state = MsiQueryFeatureStateW(sz_product_code, sz_feature);
-    if state == INSTALLSTATE_INVALIDARG {
-        return ERROR_INVALID_PARAMETER;
+    let product = crate::strings::from_wide(sz_product_code);
+    let sid = crate::strings::from_wide_opt(sz_user_sid);
+    let feature = crate::strings::from_wide(sz_feature);
+    match registration::state::feature_state(&product, sid.as_deref(), dw_context, &feature) {
+        Ok(state) => {
+            pdw_state.write_unaligned(state);
+            ERROR_SUCCESS
+        }
+        Err(e) => {
+            if e == 1610 { pdw_state.write_unaligned(INSTALLSTATE_BADCONFIG); }
+            e
+        }
     }
-    if !pdw_state.is_null() {
-        std::ptr::write_unaligned(pdw_state, state);
-    }
-    ERROR_UNKNOWN_PRODUCT
 }
 
 pub unsafe extern "win64" fn MsiQueryFeatureStateExA(

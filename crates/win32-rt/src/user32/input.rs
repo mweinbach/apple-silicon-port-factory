@@ -4,6 +4,8 @@
 //! The `native_*` entry points run on the AppKit main thread: they only
 //! touch atomics/mutexes and queue messages — no TEB, no guest code.
 
+pub(crate) mod inject;
+
 use super::keymap::{self, *};
 use super::message::{self, InputMsg};
 use super::window;
@@ -468,7 +470,7 @@ pub struct GUITHREADINFO {
 const _: () = assert!(std::mem::size_of::<GUITHREADINFO>() == 72);
 
 pub unsafe extern "win64" fn GetGUIThreadInfo(tid: u32, gti: *mut GUITHREADINFO) -> BOOL {
-    if gti.is_null() || (*gti).cb_size as usize != std::mem::size_of::<GUITHREADINFO>() {
+    if gti.is_null() || gti.cast::<u32>().read_unaligned() as usize != std::mem::size_of::<GUITHREADINFO>() {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
@@ -481,15 +483,17 @@ pub unsafe extern "win64" fn GetGUIThreadInfo(tid: u32, gti: *mut GUITHREADINFO)
             _ => 0,
         }
     };
-    let g = &mut *gti;
-    g.flags = 0;
-    g.active = owned(ACTIVE.load(Ordering::Acquire));
-    g.focus = owned(FOCUS.load(Ordering::Acquire));
-    g.capture = owned(capture_window());
-    g.menu_owner = 0;
-    g.move_size = 0;
-    g.caret = 0;
-    g.rc_caret = RECT::default();
+    gti.write_unaligned(GUITHREADINFO {
+        cb_size: std::mem::size_of::<GUITHREADINFO>() as u32,
+        flags: 0,
+        active: owned(ACTIVE.load(Ordering::Acquire)),
+        focus: owned(FOCUS.load(Ordering::Acquire)),
+        capture: owned(capture_window()),
+        menu_owner: 0,
+        move_size: 0,
+        caret: 0,
+        rc_caret: RECT::default(),
+    });
     TRUE
 }
 
@@ -635,6 +639,18 @@ pub unsafe extern "win64" fn GetKeyboardState(out: *mut u8) -> BOOL {
     TRUE
 }
 
+/// Set the synchronous key table only. This must not synthesize key
+/// presses or change the live GetAsyncKeyState table.
+pub unsafe extern "win64" fn SetKeyboardState(state: *const u8) -> BOOL {
+    if state.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    let next = state.cast::<[u8; 256]>().read_unaligned();
+    *SYNC.lock().unwrap() = next;
+    TRUE
+}
+
 pub unsafe extern "win64" fn GetAsyncKeyState(vk: i32) -> i16 {
     let i = (vk & 0xFF) as usize;
     let down = ASYNC[i].load(Ordering::Relaxed) & 0x80 != 0;
@@ -755,6 +771,66 @@ pub unsafe extern "win64" fn ToUnicode(vk: u32, scan: u32, state: *const u8, buf
 
 pub unsafe extern "win64" fn ToUnicodeEx(vk: u32, scan: u32, state: *const u8, buf: *mut u16, cap: i32, flags: u32, _hkl: usize) -> i32 {
     ToUnicode(vk, scan, state, buf, cap, flags)
+}
+
+// Keyboard helpers adapted from Wine 12.0-rc2 dlls/user32/input.c.
+// Copyright 1993 Bob Amstadt, 1996 Albrecht Kleine, 1997 David Faure,
+// 1998 Morten Welinder and Ulrich Weigand, 2012 Henri Verbeet,
+// 2018 Zebediah Figura for CodeWeavers. LGPL-2.1-or-later.
+pub unsafe extern "win64" fn GetKBCodePage() -> u32 {
+    crate::kernel32::string::GetOEMCP()
+}
+
+pub unsafe extern "win64" fn GetKeyboardType(kind: i32) -> i32 {
+    let japanese = GetKeyboardLayout(0) as u16 == 0x0411;
+    match kind {
+        0 if japanese => 7,
+        0 => 4,
+        1 if japanese && MapVirtualKeyW(0xe2, 0) == 0x73 && MapVirtualKeyW(0x73, 1) == 0xe2 => 2,
+        2 => 12,
+        _ => 0,
+    }
+}
+
+pub unsafe extern "win64" fn OemKeyScan(oem: u16) -> u32 {
+    let mut unit = 0u16;
+    if super::misc::OemToCharBuffW(&(oem as u8), &mut unit, 1) == FALSE {
+        return u32::MAX;
+    }
+    let key = VkKeyScanW(unit) as u16;
+    let scan = MapVirtualKeyW((key & 0xff).into(), MAPVK_VK_TO_VSC);
+    if scan == 0 || key == u16::MAX {
+        return u32::MAX;
+    }
+    ((key as u32 & 0xff00) << 8) | scan
+}
+
+pub unsafe extern "win64" fn ToAsciiEx(
+    vk: u32, scan: u32, state: *const u8, out: *mut u16, flags: u32, layout: usize,
+) -> i32 {
+    if out.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
+    let mut units = [0u16; 2];
+    let result = ToUnicodeEx(vk, scan, state, units.as_mut_ptr(), 2, flags, layout);
+    if result != 0 {
+        let n = if result < 0 { 1 } else { result as usize };
+        let text = String::from_utf16_lossy(&units[..n]);
+        // Win32 allows exactly two bytes in the caller's WORD. A single
+        // character must leave the high byte unchanged. The process ACP
+        // is UTF-8, so some keys do not fit even when ToUnicode succeeds.
+        if text.len() <= 2 {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), out.cast(), text.len());
+        } else {
+            set_error(e::INSUFFICIENT_BUFFER);
+        }
+    }
+    result
+}
+
+pub unsafe extern "win64" fn ToAscii(vk: u32, scan: u32, state: *const u8, out: *mut u16, flags: u32) -> i32 {
+    ToAsciiEx(vk, scan, state, out, flags, GetKeyboardLayout(0))
 }
 
 pub unsafe extern "win64" fn GetKeyboardLayout(_tid: u32) -> usize {
@@ -939,22 +1015,18 @@ pub unsafe extern "win64" fn GetKeyNameTextW(lparam: i32, buf: *mut u16, cap: i3
     let name: &str = if let Some(special) = key_name_us(scan, ext, dont_care) {
         special
     } else {
-        let vk = keymap::map_virtual_key(if ext { 0xE000 | scan } else { scan }, MAPVK_VSC_TO_VK_EX);
-        let mapped_ch = (keymap::map_virtual_key(vk, MAPVK_VK_TO_CHAR) & 0xFFFF) as u16;
-        if mapped_ch > 0x20 {
-            owned = String::from_utf16_lossy(&[mapped_ch]);
-            &owned
-        } else if let Some(c) = keymap::us_char(vk, false, true).filter(|&c| c > 0x20) {
-            owned = String::from_utf16_lossy(&[c]);
-            &owned
-        } else if vk != 0 {
-            owned = format!("VK_{vk:02X}");
-            &owned
-        } else {
+        // Use the same keyboard layout for both maps, as in Wine
+        // 12.0-rc2 dlls/win32u/input.c NtUserGetKeyNameText.
+        let layout = GetKeyboardLayout(0);
+        let vk = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout);
+        let ch = MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, layout) as u16;
+        if ch == 0 {
             buf.write_unaligned(0);
             set_error(0);
             return 0;
         }
+        owned = String::from_utf16_lossy(&[ch]);
+        &owned
     };
     let truncated = name.encode_utf16().count() >= cap as usize;
     let written = crate::strings::write_wide_trunc(name, buf, cap as usize).1 as i32;
@@ -995,6 +1067,7 @@ fn post_input_to_checked(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM, 
         msg: MSG { hwnd, message: msg, wparam, lparam, time, pt: cursor_screen(), l_private: 0 },
         chars,
         ll_checked,
+        injected: None,
         seq: 0,
     });
     true
@@ -1189,7 +1262,13 @@ pub(crate) fn dispatch_mouse_hook(m: &MSG, remove: bool) -> bool {
 
 /// Run keyboard/mouse hooks for a queued hardware-input message on the Win32
 /// thread. Returns `true` if the event was suppressed and should be discarded.
-pub(crate) fn filter_input_msg(m: &MSG, remove: bool, ll_already_checked: bool) -> bool {
+pub(crate) fn filter_input_msg(m: &MSG, remove: bool, ll_already_checked: bool, injected: Option<inject::Injected>) -> bool {
+    if let Some(info) = injected {
+        if !ll_already_checked && info.suppressed(m) { return true; }
+        if is_keyboard_msg(m.message) { return dispatch_keyboard_hook(m, remove); }
+        if is_mouse_msg(m.message) { return dispatch_mouse_hook(m, remove); }
+        return false;
+    }
     if is_keyboard_msg(m.message) {
         if !ll_already_checked {
             let vk = m.wparam as u32;
@@ -1499,7 +1578,7 @@ fn mk_state() -> usize {
 
 fn client_of(hwnd: usize, screen: POINT) -> Option<POINT> {
     let o = window::client_origin_screen(hwnd)?;
-    Some(POINT { x: screen.x - o.x, y: screen.y - o.y })
+    Some(POINT { x: screen.x.wrapping_sub(o.x), y: screen.y.wrapping_sub(o.y) })
 }
 
 static RAW_ACC: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
@@ -2123,6 +2202,10 @@ fn header(ty: u32, size: u32, device: usize, wparam: usize) -> Vec<u8> {
 }
 
 fn raw_mouse(dx: i32, dy: i32, button_flags: u16, button_data: u16) {
+    raw_mouse_extra(dx, dy, button_flags, button_data, 0);
+}
+
+fn raw_mouse_extra(dx: i32, dy: i32, button_flags: u16, button_data: u16, extra: u32) {
     raw_deliver(1, 2, |dev, wp| {
         let mut v = header(RIM_TYPEMOUSE, 48, dev, wp);
         v.extend_from_slice(&0u16.to_le_bytes()); // usFlags = MOUSE_MOVE_RELATIVE
@@ -2132,12 +2215,16 @@ fn raw_mouse(dx: i32, dy: i32, button_flags: u16, button_data: u16) {
         v.extend_from_slice(&0u32.to_le_bytes()); // ulRawButtons
         v.extend_from_slice(&dx.to_le_bytes());
         v.extend_from_slice(&dy.to_le_bytes());
-        v.extend_from_slice(&0u32.to_le_bytes()); // ulExtraInformation
+        v.extend_from_slice(&extra.to_le_bytes()); // ulExtraInformation
         v
     });
 }
 
 fn raw_keyboard(k: &keymap::Key, down: bool, msg: u32) {
+    raw_keyboard_extra(k, down, msg, 0);
+}
+
+fn raw_keyboard_extra(k: &keymap::Key, down: bool, msg: u32, extra: u32) {
     raw_deliver(1, 6, |dev, wp| {
         let mut v = header(RIM_TYPEKEYBOARD, 40, dev, wp);
         let flags: u16 = (!down) as u16 | if k.ext { 2 } else { 0 };
@@ -2146,7 +2233,7 @@ fn raw_keyboard(k: &keymap::Key, down: bool, msg: u32) {
         v.extend_from_slice(&0u16.to_le_bytes());
         v.extend_from_slice(&(k.vk as u16).to_le_bytes());
         v.extend_from_slice(&msg.to_le_bytes());
-        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&extra.to_le_bytes());
         v
     });
 }
@@ -2648,6 +2735,50 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_state_and_ascii_wrappers_preserve_unaligned_outputs() {
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut saved = [0u8; 256];
+            assert_eq!(GetKeyboardState(saved.as_mut_ptr()), TRUE);
+            let mut state = [0u8; 256];
+            state[VK_SHIFT as usize] = 0x80;
+            state[VK_CAPITAL as usize] = 1;
+            let before = async_down(VK_SHIFT);
+            assert_eq!(SetKeyboardState(state.as_ptr()), TRUE);
+            let shift = GetKeyState(VK_SHIFT as i32);
+            let caps = GetKeyState(VK_CAPITAL as i32);
+            let after = async_down(VK_SHIFT);
+            let mut returned = [0u8; 256];
+            GetKeyboardState(returned.as_mut_ptr());
+            SetKeyboardState(saved.as_ptr());
+            assert_eq!(returned, state);
+            assert_eq!((shift, caps), (i16::MIN, 1));
+            assert_eq!(before, after);
+            assert_eq!(SetKeyboardState(std::ptr::null()), FALSE);
+            assert_eq!(GetKeyboardType(0), 4);
+            assert_eq!(GetKeyboardType(2), 12);
+            assert_eq!(GetKeyboardType(-1), 0);
+            assert_eq!(GetKBCodePage(), crate::kernel32::string::GetOEMCP());
+            assert_eq!(OemKeyScan(b'A' as u16), 0x0001_001e);
+            assert_eq!(OemKeyScan(b'a' as u16), 0x001e);
+            let mut storage = [0xa5u8; 4];
+            let out = storage.as_mut_ptr().add(1).cast::<u16>();
+            state[VK_CAPITAL as usize] = 0;
+            crate::macos::keyboard::with_test_layout(None, || {
+                assert_eq!(ToAscii(b'A' as u32, 0x1e, state.as_ptr(), out, 4), 1);
+                assert_eq!(storage, [0xa5, b'A', 0xa5, 0xa5]);
+                assert_eq!(ToAsciiEx(b'A' as u32, 0x801e, state.as_ptr(), out, 0, 0), 0);
+                assert_eq!(storage, [0xa5, b'A', 0xa5, 0xa5]);
+            });
+            let mut gui_bytes = [0xa5u8; 74];
+            let gui = gui_bytes.as_mut_ptr().add(1).cast::<GUITHREADINFO>();
+            gui.cast::<u32>().write_unaligned(72);
+            assert_eq!(GetGUIThreadInfo(0, gui), TRUE);
+            assert_eq!((gui_bytes[0], gui_bytes[73]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
     fn to_unicode_non_us_layout_and_fallback() {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         *TO_UNICODE_DEAD_KEY.lock().unwrap() = 0;
@@ -3085,7 +3216,7 @@ mod tests {
             assert_eq!(RegisterRawInputDevices(devs.as_ptr(), 2, 16), TRUE);
 
             // Simulate AppKit main thread where guest hooks cannot execute inline.
-            super::super::misc::set_force_defer_guest_hooks(true);
+            super::super::misc::tests::set_force_defer_guest_hooks(true);
             native_key(NativeKey { mac: 0x00, down: true, repeat: false, chars: vec![b'a' as u16] });
             native_key(NativeKey { mac: 0x00, down: false, repeat: false, chars: Vec::new() });
             native_mouse(NativeMouse::Move {
@@ -3111,7 +3242,7 @@ mod tests {
             // Hooks must NOT have fired synchronously on the simulated AppKit thread.
             assert!(KB_LL_EVENTS.lock().unwrap().is_empty());
             assert!(MS_LL_EVENTS.lock().unwrap().is_empty());
-            super::super::misc::set_force_defer_guest_hooks(false);
+            super::super::misc::tests::set_force_defer_guest_hooks(false);
 
             // Pump on the Win32 thread: WM_INPUT arrives, legacy messages stay suppressed,
             // and all deferred WH_KEYBOARD_LL and WH_MOUSE_LL callbacks fire.
@@ -3147,7 +3278,7 @@ mod tests {
             assert_eq!(RegisterRawInputDevices(rem.as_ptr(), 2, 16), TRUE);
             KB_LL_EVENTS.lock().unwrap().clear();
             MS_LL_EVENTS.lock().unwrap().clear();
-            super::super::misc::set_force_defer_guest_hooks(true);
+            super::super::misc::tests::set_force_defer_guest_hooks(true);
             native_key(NativeKey { mac: 0x00, down: true, repeat: false, chars: vec![b'a' as u16] });
             native_mouse(NativeMouse::Button {
                 hwnd: hwnd as usize,
@@ -3157,7 +3288,7 @@ mod tests {
                 down: true,
                 clicks: 1,
             });
-            super::super::misc::set_force_defer_guest_hooks(false);
+            super::super::misc::tests::set_force_defer_guest_hooks(false);
             assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::KEYFIRST, wm::KEYLAST, message::PM_REMOVE), TRUE);
             assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::MOUSEFIRST, wm::MOUSELAST, message::PM_REMOVE), TRUE);
             assert_eq!(KB_LL_EVENTS.lock().unwrap().clone(), vec![(wm::KEYDOWN, b'A' as u32)]);
@@ -3350,13 +3481,13 @@ mod tests {
 
             // 1. Suppressing WH_KEYBOARD_LL hook on deferred AppKit path must prevent WM_HOTKEY.
             SUPPRESS_A.store(true, Ordering::Release);
-            super::super::misc::set_force_defer_guest_hooks(true);
+            super::super::misc::tests::set_force_defer_guest_hooks(true);
             native_key(NativeKey { mac: 0x3B, down: true, repeat: false, chars: Vec::new() });
             native_key(NativeKey { mac: 0x00, down: true, repeat: false, chars: vec![b'a' as u16] });
             native_key(NativeKey { mac: 0x00, down: false, repeat: false, chars: Vec::new() });
             native_key(NativeKey { mac: 0x3B, down: false, repeat: false, chars: Vec::new() });
             assert!(SEEN_VKS.lock().unwrap().is_empty(), "hook must remain deferred on AppKit thread");
-            super::super::misc::set_force_defer_guest_hooks(false);
+            super::super::misc::tests::set_force_defer_guest_hooks(false);
             release_all_keys();
 
             let mut m = MSG::default();
@@ -3373,12 +3504,12 @@ mod tests {
             // 2. Allowing WH_KEYBOARD_LL hook on deferred AppKit path must deliver WM_HOTKEY.
             SEEN_VKS.lock().unwrap().clear();
             SUPPRESS_A.store(false, Ordering::Release);
-            super::super::misc::set_force_defer_guest_hooks(true);
+            super::super::misc::tests::set_force_defer_guest_hooks(true);
             native_key(NativeKey { mac: 0x3B, down: true, repeat: false, chars: Vec::new() });
             native_key(NativeKey { mac: 0x00, down: true, repeat: false, chars: vec![b'a' as u16] });
             native_key(NativeKey { mac: 0x00, down: false, repeat: false, chars: Vec::new() });
             native_key(NativeKey { mac: 0x3B, down: false, repeat: false, chars: Vec::new() });
-            super::super::misc::set_force_defer_guest_hooks(false);
+            super::super::misc::tests::set_force_defer_guest_hooks(false);
             release_all_keys();
 
             assert_eq!(
@@ -3520,12 +3651,12 @@ mod tests {
             assert_ne!(h_kb, 0);
 
             SUPPRESS_A.store(false, Ordering::Release);
-            super::super::misc::set_force_defer_guest_hooks(true);
+            super::super::misc::tests::set_force_defer_guest_hooks(true);
             native_key(NativeKey { mac: 0x3B, down: true, repeat: false, chars: Vec::new() });
             native_key(NativeKey { mac: 0x00, down: true, repeat: false, chars: vec![b'a' as u16] });
             native_key(NativeKey { mac: 0x00, down: false, repeat: false, chars: Vec::new() });
             native_key(NativeKey { mac: 0x3B, down: false, repeat: false, chars: Vec::new() });
-            super::super::misc::set_force_defer_guest_hooks(false);
+            super::super::misc::tests::set_force_defer_guest_hooks(false);
             release_all_keys();
 
             assert_eq!(
@@ -3540,10 +3671,10 @@ mod tests {
             );
 
             SUPPRESS_A.store(true, Ordering::Release);
-            super::super::misc::set_force_defer_guest_hooks(true);
+            super::super::misc::tests::set_force_defer_guest_hooks(true);
             native_key(NativeKey { mac: 0x3B, down: true, repeat: false, chars: Vec::new() });
             native_key(NativeKey { mac: 0x00, down: true, repeat: false, chars: vec![b'a' as u16] });
-            super::super::misc::set_force_defer_guest_hooks(false);
+            super::super::misc::tests::set_force_defer_guest_hooks(false);
             release_all_keys();
 
             assert_eq!(

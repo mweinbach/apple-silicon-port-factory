@@ -1,4 +1,6 @@
-// Ported from Wine 11.23 dlls/ninput/ (LGPL-2.1-or-later)
+// Configuration handling adapted from Wine 12.0-rc2 dlls/ninput/main.c
+// (LGPL-2.1-or-later), Copyright 2018 Andrey Gusev.
+// The packet recognizer and newer Windows SDK APIs are native implementations.
 //! `ninput.dll`: Windows Interaction Context API (`HINTERACTIONCONTEXT`).
 //!
 //! Provides opaque handle-validated interaction context lifecycle, property
@@ -7,7 +9,12 @@
 //! `HOLD`, `DRAG`, `CROSS_SLIDE`), cross-slide / inertia / mouse-wheel / pivot
 //! parameters, pointer registration (`AddPointerInteractionContext` /
 //! `RemovePointerInteractionContext`), pointer packet buffering & frame
-//! processing with tap/manipulation output callback dispatch, and state queries.
+//! processing with tap, hold and manipulation output callbacks, and state queries.
+//! Hold timing is driven by packet timestamps. No background timer is created.
+
+mod recognition;
+
+use recognition::{Gesture, Group, Settings, MAX_TOUCH_COUNT};
 
 use crate::types::*;
 use std::collections::{HashMap, HashSet};
@@ -16,6 +23,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "SetTapParameterInteractionContext",
+        ptr: crate::Ptr(crate::bridge_entry!(set_tap_parameter_impl)),
+    },
+    crate::Export {
+        name: "SetHoldParameterInteractionContext",
+        ptr: crate::Ptr(crate::bridge_entry!(set_hold_parameter_impl)),
+    },
+    crate::Export {
+        name: "SetTranslationParameterInteractionContext",
+        ptr: crate::Ptr(crate::bridge_entry!(set_translation_parameter_impl)),
+    },
     crate::Export {
         name: "SetInertiaParameterInteractionContext",
         ptr: crate::Ptr(crate::bridge_entry!(set_inertia_parameter_impl)),
@@ -83,10 +102,10 @@ pub const INERTIA_PARAMETER_EXPANSION_EXPANSION: u32 = 6;
 
 pub const MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X: u32 = 1;
 pub const MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y: u32 = 2;
-pub const MOUSE_WHEEL_PARAMETER_DELTA_SCALE: u32 = 4;
-pub const MOUSE_WHEEL_PARAMETER_DELTA_ROTATION: u32 = 5;
-pub const MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_X: u32 = 6;
-pub const MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y: u32 = 7;
+pub const MOUSE_WHEEL_PARAMETER_DELTA_SCALE: u32 = 3;
+pub const MOUSE_WHEEL_PARAMETER_DELTA_ROTATION: u32 = 4;
+pub const MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_X: u32 = 5;
+pub const MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y: u32 = 6;
 
 pub const CROSS_SLIDE_THRESHOLD_SELECT_START: u32 = 0;
 pub const CROSS_SLIDE_THRESHOLD_SPEED_BUMP_START: u32 = 1;
@@ -188,6 +207,28 @@ pub struct INTERACTION_CONTEXT_OUTPUT {
 }
 const _: () = assert!(std::mem::size_of::<INTERACTION_CONTEXT_OUTPUT>() == 80);
 
+/// The v2 ABI inserts two contact counts before the coordinate fields.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct INTERACTION_CONTEXT_OUTPUT2 {
+    pub interaction_id: u32,
+    pub interaction_flags: u32,
+    pub input_type: u32,
+    pub contact_count: u32,
+    pub current_contact_count: u32,
+    pub x: f32,
+    pub y: f32,
+    pub arguments: INTERACTION_ARGUMENTS_MANIPULATION,
+}
+const _: () = assert!(std::mem::size_of::<INTERACTION_CONTEXT_OUTPUT2>() == 88);
+
+#[derive(Default, Clone, Copy, Debug)]
+struct Callback {
+    function: usize,
+    data: usize,
+    version2: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Interaction Context State Table
 // ---------------------------------------------------------------------------
@@ -198,16 +239,11 @@ struct InteractionContext {
     ui_feedback: u32,
     filter_pointers: u32,
     config_flags: [u32; 6],
-    active_pointers: HashSet<u32>,
+    registered_pointers: HashSet<u32>,
     buffered_packets: Vec<POINTER_INFO>,
-    output_callback: usize,
-    output_client_data: usize,
-    state: u32,
-    last_x: f32,
-    last_y: f32,
-    start_x: f32,
-    start_y: f32,
-    last_input_type: u32,
+    callback: Callback,
+    settings: Settings,
+    gesture: Gesture,
     pivot: (f32, f32, f32),
     inertia_params: HashMap<u32, f32>,
     mouse_wheel_params: HashMap<u32, f32>,
@@ -221,16 +257,11 @@ impl InteractionContext {
             ui_feedback: TRUE as u32,
             filter_pointers: TRUE as u32,
             config_flags: [INTERACTION_CONFIGURATION_FLAG_NONE; 6],
-            active_pointers: HashSet::new(),
+            registered_pointers: HashSet::new(),
             buffered_packets: Vec::new(),
-            output_callback: 0,
-            output_client_data: 0,
-            state: INTERACTION_STATE_IDLE,
-            last_x: 0.0,
-            last_y: 0.0,
-            start_x: 0.0,
-            start_y: 0.0,
-            last_input_type: 0,
+            callback: Callback::default(),
+            settings: Settings::default(),
+            gesture: Gesture::default(),
             pivot: (0.0, 0.0, 0.0),
             inertia_params: HashMap::new(),
             mouse_wheel_params: HashMap::new(),
@@ -239,21 +270,7 @@ impl InteractionContext {
     }
 
     fn reset(&mut self) {
-        self.active_pointers.clear();
-        self.buffered_packets.clear();
-        self.state = INTERACTION_STATE_IDLE;
-        self.last_x = 0.0;
-        self.last_y = 0.0;
-        self.start_x = 0.0;
-        self.start_y = 0.0;
-        self.config_flags = [INTERACTION_CONFIGURATION_FLAG_NONE; 6];
-        self.measurement_units = INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_HIMETRIC;
-        self.ui_feedback = TRUE as u32;
-        self.filter_pointers = TRUE as u32;
-        self.pivot = (0.0, 0.0, 0.0);
-        self.inertia_params.clear();
-        self.mouse_wheel_params.clear();
-        self.cross_slide_params = [0.0; 4];
+        *self = Self { callback: self.callback, ..Self::new() };
     }
 
     fn pointer_coords(&self, info: &POINTER_INFO) -> (f32, f32) {
@@ -264,155 +281,6 @@ impl InteractionContext {
         }
     }
 
-    /// Process a single pointer packet, returning any output events to dispatch
-    /// AFTER the global context lock is released.
-    fn process_packet(&mut self, info: &POINTER_INFO) -> Vec<INTERACTION_CONTEXT_OUTPUT> {
-        let mut outputs = Vec::new();
-        let (x, y) = self.pointer_coords(info);
-        self.last_input_type = info.pointer_type;
-
-        let manip_enabled = (self.config_flags[(INTERACTION_ID_MANIPULATION - 1) as usize]
-            & INTERACTION_CONFIGURATION_FLAG_MANIPULATION)
-            != 0;
-        let tap_enabled = (self.config_flags[(INTERACTION_ID_TAP - 1) as usize]
-            & INTERACTION_CONFIGURATION_FLAG_TAP)
-            != 0;
-
-        if (info.pointer_flags & POINTER_FLAG_CANCELED) != 0 {
-            if self.state == INTERACTION_STATE_IN_INTERACTION && manip_enabled {
-                outputs.push(INTERACTION_CONTEXT_OUTPUT {
-                    interaction_id: INTERACTION_ID_MANIPULATION,
-                    interaction_flags: INTERACTION_FLAG_END | INTERACTION_FLAG_CANCEL,
-                    input_type: info.pointer_type,
-                    x,
-                    y,
-                    arguments: INTERACTION_ARGUMENTS_MANIPULATION {
-                        delta: MANIPULATION_TRANSFORM { scale: 1.0, ..Default::default() },
-                        cumulative: MANIPULATION_TRANSFORM {
-                            translation_x: x - self.start_x,
-                            translation_y: y - self.start_y,
-                            scale: 1.0,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
-                });
-            }
-            self.active_pointers.remove(&info.pointer_id);
-            if self.active_pointers.is_empty() {
-                self.state = INTERACTION_STATE_IDLE;
-            }
-            return outputs;
-        }
-
-        if (info.pointer_flags & POINTER_FLAG_DOWN) != 0 {
-            self.active_pointers.insert(info.pointer_id);
-            self.start_x = x;
-            self.start_y = y;
-            self.last_x = x;
-            self.last_y = y;
-            self.state = INTERACTION_STATE_IN_INTERACTION;
-            if manip_enabled {
-                outputs.push(INTERACTION_CONTEXT_OUTPUT {
-                    interaction_id: INTERACTION_ID_MANIPULATION,
-                    interaction_flags: INTERACTION_FLAG_BEGIN,
-                    input_type: info.pointer_type,
-                    x,
-                    y,
-                    arguments: INTERACTION_ARGUMENTS_MANIPULATION {
-                        delta: MANIPULATION_TRANSFORM { scale: 1.0, ..Default::default() },
-                        cumulative: MANIPULATION_TRANSFORM { scale: 1.0, ..Default::default() },
-                        ..Default::default()
-                    },
-                });
-            }
-        } else if (info.pointer_flags & POINTER_FLAG_UPDATE) != 0 {
-            if self.state == INTERACTION_STATE_IN_INTERACTION {
-                let dx = x - self.last_x;
-                let dy = y - self.last_y;
-                let cx = x - self.start_x;
-                let cy = y - self.start_y;
-                self.last_x = x;
-                self.last_y = y;
-                if manip_enabled {
-                    outputs.push(INTERACTION_CONTEXT_OUTPUT {
-                        interaction_id: INTERACTION_ID_MANIPULATION,
-                        interaction_flags: INTERACTION_FLAG_NONE,
-                        input_type: info.pointer_type,
-                        x,
-                        y,
-                        arguments: INTERACTION_ARGUMENTS_MANIPULATION {
-                            delta: MANIPULATION_TRANSFORM {
-                                translation_x: dx,
-                                translation_y: dy,
-                                scale: 1.0,
-                                ..Default::default()
-                            },
-                            cumulative: MANIPULATION_TRANSFORM {
-                                translation_x: cx,
-                                translation_y: cy,
-                                scale: 1.0,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        },
-                    });
-                }
-            }
-        } else if (info.pointer_flags & POINTER_FLAG_UP) != 0 {
-            let dx = x - self.last_x;
-            let dy = y - self.last_y;
-            let cx = x - self.start_x;
-            let cy = y - self.start_y;
-            self.last_x = x;
-            self.last_y = y;
-            if self.state == INTERACTION_STATE_IN_INTERACTION {
-                if manip_enabled {
-                    outputs.push(INTERACTION_CONTEXT_OUTPUT {
-                        interaction_id: INTERACTION_ID_MANIPULATION,
-                        interaction_flags: INTERACTION_FLAG_END,
-                        input_type: info.pointer_type,
-                        x,
-                        y,
-                        arguments: INTERACTION_ARGUMENTS_MANIPULATION {
-                            delta: MANIPULATION_TRANSFORM {
-                                translation_x: dx,
-                                translation_y: dy,
-                                scale: 1.0,
-                                ..Default::default()
-                            },
-                            cumulative: MANIPULATION_TRANSFORM {
-                                translation_x: cx,
-                                translation_y: cy,
-                                scale: 1.0,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        },
-                    });
-                }
-                if tap_enabled && (cx * cx + cy * cy) <= 100.0 {
-                    let mut out = INTERACTION_CONTEXT_OUTPUT {
-                        interaction_id: INTERACTION_ID_TAP,
-                        interaction_flags: INTERACTION_FLAG_NONE,
-                        input_type: info.pointer_type,
-                        x,
-                        y,
-                        arguments: Default::default(),
-                    };
-                    // `INTERACTION_ARGUMENTS_TAP.count` occupies the first u32 of `arguments`.
-                    out.arguments.delta.translation_x = f32::from_bits(1u32);
-                    outputs.push(out);
-                }
-            }
-            self.active_pointers.remove(&info.pointer_id);
-            if self.active_pointers.is_empty() {
-                self.state = INTERACTION_STATE_IDLE;
-            }
-        }
-
-        outputs
-    }
 }
 
 static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0x4E49_0001);
@@ -422,22 +290,33 @@ fn contexts() -> &'static Mutex<HashMap<usize, InteractionContext>> {
     CONTEXTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-unsafe fn dispatch_outputs(callback: usize, client_data: usize, outputs: &[INTERACTION_CONTEXT_OUTPUT]) {
-    if callback == 0 || outputs.is_empty() {
-        return;
-    }
+unsafe fn dispatch_outputs(handle: usize, outputs: &[INTERACTION_CONTEXT_OUTPUT2]) {
     for out in outputs {
-        crate::call_guest8(
-            callback,
-            client_data as u64,
-            out as *const INTERACTION_CONTEXT_OUTPUT as u64,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        );
+        // Callbacks can destroy the context or replace the registration.
+        // Snapshot the live registration for each event, then drop the lock.
+        let callback = {
+            let map = contexts().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ctx) = map.get(&handle) else { return };
+            ctx.callback
+        };
+        if callback.function == 0 {
+            return;
+        }
+        let v1;
+        let address = if callback.version2 {
+            out as *const INTERACTION_CONTEXT_OUTPUT2 as u64
+        } else {
+            v1 = INTERACTION_CONTEXT_OUTPUT {
+                interaction_id: out.interaction_id,
+                interaction_flags: out.interaction_flags,
+                input_type: out.input_type,
+                x: out.x,
+                y: out.y,
+                arguments: out.arguments,
+            };
+            &v1 as *const INTERACTION_CONTEXT_OUTPUT as u64
+        };
+        crate::call_guest8(callback.function, callback.data as u64, address, 0, 0, 0, 0, 0, 0);
     }
 }
 
@@ -518,6 +397,9 @@ pub unsafe extern "win64" fn SetPropertyInteractionContext(
             {
                 return E_INVALIDARG;
             }
+            if ctx.measurement_units != value {
+                ctx.clear_pending_tap();
+            }
             ctx.measurement_units = value;
             S_OK
         }
@@ -550,25 +432,28 @@ pub unsafe extern "win64" fn SetInteractionConfigurationInteractionContext(
     if count == 0 {
         return E_INVALIDARG;
     }
-    if configuration.is_null() {
-        return E_POINTER;
-    }
-    let mut items = Vec::with_capacity(count as usize);
-    for i in 0..count as usize {
-        let cfg = std::ptr::read_unaligned(configuration.add(i));
-        if cfg.interaction_id == INTERACTION_ID_NONE || cfg.interaction_id > INTERACTION_ID_CROSS_SLIDE
-        {
-            return E_INVALIDARG;
-        }
-        items.push(cfg);
+    if let Err(hr) = validate_elements(configuration, count as usize, false) {
+        return hr;
     }
     let mut map = contexts().lock().unwrap_or_else(|e| e.into_inner());
     let Some(ctx) = map.get_mut(&handle) else {
         return E_HANDLE;
     };
-    for cfg in items {
-        ctx.config_flags[(cfg.interaction_id - 1) as usize] = cfg.enable;
+    // Keep validation atomic, including duplicate IDs, without reserving a
+    // guest-controlled number of intermediate entries.
+    let mut next = ctx.config_flags;
+    for i in 0..count as usize {
+        let cfg = configuration.add(i).read_unaligned();
+        if !(INTERACTION_ID_MANIPULATION..=INTERACTION_ID_CROSS_SLIDE).contains(&cfg.interaction_id) {
+            return E_INVALIDARG;
+        }
+        next[(cfg.interaction_id - 1) as usize] = cfg.enable;
     }
+    let tap_slot = (INTERACTION_ID_TAP - 1) as usize;
+    if ctx.config_flags[tap_slot] != next[tap_slot] {
+        ctx.clear_pending_tap();
+    }
+    ctx.config_flags = next;
     S_OK
 }
 
@@ -587,24 +472,22 @@ pub unsafe extern "win64" fn GetInteractionConfigurationInteractionContext(
     if count == 0 {
         return S_OK;
     }
-    if configuration.is_null() {
-        return E_POINTER;
+    if let Err(hr) = validate_elements(configuration.cast_const(), count as usize, true) {
+        return hr;
     }
-    let mut ids = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
-        let cfg = std::ptr::read_unaligned(configuration.add(i));
-        if cfg.interaction_id == INTERACTION_ID_NONE || cfg.interaction_id > INTERACTION_ID_CROSS_SLIDE
-        {
+        let id = configuration.add(i).read_unaligned().interaction_id;
+        if !(INTERACTION_ID_MANIPULATION..=INTERACTION_ID_CROSS_SLIDE).contains(&id) {
             return E_INVALIDARG;
         }
-        ids.push(cfg.interaction_id);
     }
-    for (i, id) in ids.into_iter().enumerate() {
-        let out = INTERACTION_CONTEXT_CONFIGURATION {
-            interaction_id: id,
-            enable: ctx.config_flags[(id - 1) as usize],
+    for i in 0..count as usize {
+        let item = configuration.add(i);
+        let id = item.read_unaligned().interaction_id;
+        let Some(&flags) = ctx.config_flags.get(id.wrapping_sub(1) as usize) else {
+            return E_INVALIDARG;
         };
-        std::ptr::write_unaligned(configuration.add(i), out);
+        std::ptr::addr_of_mut!((*item).enable).write_unaligned(flags);
     }
     S_OK
 }
@@ -614,15 +497,23 @@ pub unsafe extern "win64" fn RegisterOutputCallbackInteractionContext(
     callback: usize,
     data: *mut c_void,
 ) -> HRESULT {
-    if handle == 0 {
-        return E_HANDLE;
-    }
+    register_callback(handle, callback, data, false)
+}
+
+pub unsafe extern "win64" fn RegisterOutputCallbackInteractionContext2(
+    handle: usize,
+    callback: usize,
+    data: *mut c_void,
+) -> HRESULT {
+    register_callback(handle, callback, data, true)
+}
+
+fn register_callback(handle: usize, function: usize, data: *mut c_void, version2: bool) -> HRESULT {
     let mut map = contexts().lock().unwrap_or_else(|e| e.into_inner());
     let Some(ctx) = map.get_mut(&handle) else {
         return E_HANDLE;
     };
-    ctx.output_callback = callback;
-    ctx.output_client_data = data as usize;
+    ctx.callback = Callback { function, data: data as usize, version2 };
     S_OK
 }
 
@@ -634,7 +525,7 @@ pub unsafe extern "win64" fn AddPointerInteractionContext(handle: usize, pointer
     let Some(ctx) = map.get_mut(&handle) else {
         return E_HANDLE;
     };
-    ctx.active_pointers.insert(pointer_id);
+    ctx.registered_pointers.insert(pointer_id);
     S_OK
 }
 
@@ -649,11 +540,22 @@ pub unsafe extern "win64" fn RemovePointerInteractionContext(
     let Some(ctx) = map.get_mut(&handle) else {
         return E_HANDLE;
     };
-    ctx.active_pointers.remove(&pointer_id);
-    if ctx.active_pointers.is_empty() {
-        ctx.state = INTERACTION_STATE_IDLE;
+    ctx.registered_pointers.remove(&pointer_id);
+    if ctx.filter_pointers != 0 {
+        ctx.gesture.remove(pointer_id);
     }
     S_OK
+}
+
+fn validate_elements<T>(packets: *const T, count: usize, write: bool) -> Result<(), HRESULT> {
+    let bytes = count.checked_mul(std::mem::size_of::<T>()).ok_or(E_INVALIDARG)?;
+    if bytes > isize::MAX as usize {
+        return Err(E_INVALIDARG);
+    }
+    if packets.is_null() || crate::kernel32::memory::inaccessible(packets as usize, bytes, write).is_some() {
+        return Err(E_POINTER);
+    }
+    Ok(())
 }
 
 pub unsafe extern "win64" fn BufferPointerPacketsInteractionContext(
@@ -667,39 +569,51 @@ pub unsafe extern "win64" fn BufferPointerPacketsInteractionContext(
     if entries_count == 0 {
         return E_INVALIDARG;
     }
-    if pointer_info.is_null() {
-        return E_POINTER;
-    }
-    let mut packets = Vec::with_capacity(entries_count as usize);
-    for i in 0..entries_count as usize {
-        packets.push(std::ptr::read_unaligned(pointer_info.add(i)));
+    let count = entries_count as usize;
+    if let Err(hr) = validate_elements(pointer_info, count, false) {
+        return hr;
     }
     let mut map = contexts().lock().unwrap_or_else(|e| e.into_inner());
     let Some(ctx) = map.get_mut(&handle) else {
         return E_HANDLE;
     };
-    ctx.buffered_packets.extend(packets);
+    let first = pointer_info.read_unaligned();
+    let start = ctx.buffered_packets.len();
+    if ctx.buffered_packets.try_reserve(count).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    for i in 0..count {
+        let packet = pointer_info.add(i).read_unaligned();
+        if packet.pointer_id != first.pointer_id {
+            ctx.buffered_packets.truncate(start);
+            return E_INVALIDARG;
+        }
+        ctx.buffered_packets.push(packet);
+    }
+    // GetPointerInfoHistory returns the most recent packet first. Standalone
+    // packets and already ordered synthetic histories need no reversal.
+    let last = ctx.buffered_packets.last().unwrap();
+    if last.pointer_flags & POINTER_FLAG_DOWN != 0
+        || (first.dw_time.wrapping_sub(last.dw_time) as i32) > 0
+        || first.performance_count > last.performance_count
+    {
+        ctx.buffered_packets[start..].reverse();
+    }
     S_OK
 }
 
 pub unsafe extern "win64" fn ProcessBufferedPacketsInteractionContext(handle: usize) -> HRESULT {
-    if handle == 0 {
-        return E_HANDLE;
-    }
-    let (cb, data, outputs) = {
+    let mut outputs = Vec::new();
+    {
         let mut map = contexts().lock().unwrap_or_else(|e| e.into_inner());
         let Some(ctx) = map.get_mut(&handle) else {
             return E_HANDLE;
         };
-        let packets = std::mem::take(&mut ctx.buffered_packets);
-        let mut all_out = Vec::new();
-        for pkt in &packets {
-            all_out.extend(ctx.process_packet(pkt));
+        for packet in std::mem::take(&mut ctx.buffered_packets) {
+            ctx.process_frame(std::slice::from_ref(&packet), &mut outputs);
         }
-        (ctx.output_callback, ctx.output_client_data, all_out)
-    };
-    // Lock dropped before invoking guest callback.
-    dispatch_outputs(cb, data, &outputs);
+    }
+    dispatch_outputs(handle, &outputs);
     S_OK
 }
 
@@ -712,41 +626,67 @@ pub unsafe extern "win64" fn ProcessPointerFramesInteractionContext(
     if handle == 0 {
         return E_HANDLE;
     }
-    if entries_count == 0 || pointer_count == 0 {
+    if entries_count == 0 || !(1..=MAX_TOUCH_COUNT).contains(&pointer_count) {
         return E_INVALIDARG;
     }
-    if pointer_info.is_null() {
-        return E_POINTER;
-    }
-    let Some(total) = (entries_count as usize).checked_mul(pointer_count as usize) else {
+    let width = pointer_count as usize;
+    let Some(total) = (entries_count as usize).checked_mul(width) else {
         return E_INVALIDARG;
     };
-    let mut packets = Vec::with_capacity(total);
-    for i in 0..total {
-        packets.push(std::ptr::read_unaligned(pointer_info.add(i)));
+    if let Err(hr) = validate_elements(pointer_info, total, false) {
+        return hr;
     }
-    let (cb, data, outputs) = {
+    let mut outputs = Vec::new();
+    {
         let mut map = contexts().lock().unwrap_or_else(|e| e.into_inner());
         let Some(ctx) = map.get_mut(&handle) else {
             return E_HANDLE;
         };
-        let mut all_out = Vec::new();
-        for pkt in &packets {
-            all_out.extend(ctx.process_packet(pkt));
+        // The API accepts a rectangular, newest-first history. Validate all
+        // frames before changing the recognizer. Contact order may vary.
+        let mut packets = Vec::new();
+        if packets.try_reserve_exact(total).is_err() {
+            return E_OUTOFMEMORY;
         }
-        (ctx.output_callback, ctx.output_client_data, all_out)
-    };
-    dispatch_outputs(cb, data, &outputs);
+        let mut expected = HashSet::with_capacity(width);
+        let mut seen = HashSet::with_capacity(width);
+        for row in 0..entries_count as usize {
+            seen.clear();
+            for col in 0..width {
+                let packet = pointer_info.add(row * width + col).read_unaligned();
+                if !seen.insert(packet.pointer_id) {
+                    return E_INVALIDARG;
+                }
+                packets.push(packet);
+            }
+            if row == 0 {
+                expected.clone_from(&seen);
+            } else if expected != seen {
+                return E_INVALIDARG;
+            }
+        }
+        for frame in packets.chunks_exact(width).rev() {
+            ctx.process_frame(frame, &mut outputs);
+        }
+    }
+    dispatch_outputs(handle, &outputs);
     S_OK
 }
 
 pub unsafe extern "win64" fn ProcessInertiaInteractionContext(handle: usize) -> HRESULT {
-    if handle == 0 {
-        return E_HANDLE;
-    }
-    let map = contexts().lock().unwrap_or_else(|e| e.into_inner());
-    if !map.contains_key(&handle) {
-        return E_HANDLE;
+    process_inertia_at(handle, std::time::Instant::now())
+}
+
+unsafe fn process_inertia_at(handle: usize, now: std::time::Instant) -> HRESULT {
+    let output = {
+        let mut map = contexts().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ctx) = map.get_mut(&handle) else {
+            return E_HANDLE;
+        };
+        ctx.gesture.tick(now)
+    };
+    if let Some(output) = output {
+        dispatch_outputs(handle, std::slice::from_ref(&output));
     }
     S_OK
 }
@@ -764,53 +704,22 @@ pub unsafe extern "win64" fn ResetInteractionContext(handle: usize) -> HRESULT {
 }
 
 pub unsafe extern "win64" fn StopInteractionContext(handle: usize) -> HRESULT {
-    if handle == 0 {
-        return E_HANDLE;
-    }
-    let (cb, data, output) = {
+    let mut outputs = Vec::new();
+    {
         let mut map = contexts().lock().unwrap_or_else(|e| e.into_inner());
         let Some(ctx) = map.get_mut(&handle) else {
             return E_HANDLE;
         };
-        let out = if ctx.state == INTERACTION_STATE_IN_INTERACTION
-            && (ctx.config_flags[(INTERACTION_ID_MANIPULATION - 1) as usize]
-                & INTERACTION_CONFIGURATION_FLAG_MANIPULATION)
-                != 0
-        {
-            Some(INTERACTION_CONTEXT_OUTPUT {
-                interaction_id: INTERACTION_ID_MANIPULATION,
-                interaction_flags: INTERACTION_FLAG_END,
-                input_type: ctx.last_input_type,
-                x: ctx.last_x,
-                y: ctx.last_y,
-                arguments: INTERACTION_ARGUMENTS_MANIPULATION {
-                    delta: MANIPULATION_TRANSFORM { scale: 1.0, ..Default::default() },
-                    cumulative: MANIPULATION_TRANSFORM {
-                        translation_x: ctx.last_x - ctx.start_x,
-                        translation_y: ctx.last_y - ctx.start_y,
-                        scale: 1.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            })
-        } else {
-            None
-        };
-        ctx.state = INTERACTION_STATE_IDLE;
-        ctx.active_pointers.clear();
+        ctx.gesture.cancel(&mut outputs);
         ctx.buffered_packets.clear();
-        (ctx.output_callback, ctx.output_client_data, out)
-    };
-    if let Some(o) = output {
-        dispatch_outputs(cb, data, &[o]);
     }
+    dispatch_outputs(handle, &outputs);
     S_OK
 }
 
 pub unsafe extern "win64" fn GetStateInteractionContext(
     handle: usize,
-    _pointer_info: *const POINTER_INFO,
+    pointer_info: *const POINTER_INFO,
     state: *mut u32,
 ) -> HRESULT {
     if handle == 0 {
@@ -823,7 +732,21 @@ pub unsafe extern "win64" fn GetStateInteractionContext(
     let Some(ctx) = map.get(&handle) else {
         return E_HANDLE;
     };
-    std::ptr::write_unaligned(state, ctx.state);
+    let info = if pointer_info.is_null() {
+        None
+    } else {
+        if let Err(hr) = validate_elements(pointer_info, 1, false) {
+            return hr;
+        }
+        Some(pointer_info.read_unaligned())
+    };
+    state.write_unaligned(if ctx.gesture.active() {
+        INTERACTION_STATE_IN_INTERACTION
+    } else if ctx.possible_double_tap(info) {
+        INTERACTION_STATE_POSSIBLE_DOUBLE_TAP
+    } else {
+        INTERACTION_STATE_IDLE
+    });
     S_OK
 }
 
@@ -882,6 +805,62 @@ pub unsafe extern "win64" fn GetCrossSlideParameterInteractionContext(
     S_OK
 }
 
+fn set_recognition_parameter(handle: usize, group: Group, parameter: u32, value: f32) -> HRESULT {
+    let mut map = contexts().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ctx) = map.get_mut(&handle) else { return E_HANDLE };
+    ctx.settings.set(group, parameter, value)
+}
+
+unsafe fn get_recognition_parameter(handle: usize, group: Group, parameter: u32, value: *mut f32) -> HRESULT {
+    let map = contexts().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ctx) = map.get(&handle) else { return E_HANDLE };
+    if value.is_null() {
+        return E_POINTER;
+    }
+    let Some(v) = ctx.settings.get(group, parameter) else { return E_INVALIDARG };
+    value.write_unaligned(v);
+    S_OK
+}
+
+unsafe extern "win64" fn set_tap_parameter_impl(handle: usize, parameter: u32, value: f32) -> HRESULT {
+    set_recognition_parameter(handle, Group::Tap, parameter, value)
+}
+crate::win64_bridge!(fn set_tap_parameter_impl(usize, u32, f32) -> HRESULT);
+
+pub unsafe extern "win64" fn GetTapParameterInteractionContext(
+    handle: usize,
+    parameter: u32,
+    value: *mut f32,
+) -> HRESULT {
+    get_recognition_parameter(handle, Group::Tap, parameter, value)
+}
+
+unsafe extern "win64" fn set_hold_parameter_impl(handle: usize, parameter: u32, value: f32) -> HRESULT {
+    set_recognition_parameter(handle, Group::Hold, parameter, value)
+}
+crate::win64_bridge!(fn set_hold_parameter_impl(usize, u32, f32) -> HRESULT);
+
+pub unsafe extern "win64" fn GetHoldParameterInteractionContext(
+    handle: usize,
+    parameter: u32,
+    value: *mut f32,
+) -> HRESULT {
+    get_recognition_parameter(handle, Group::Hold, parameter, value)
+}
+
+unsafe extern "win64" fn set_translation_parameter_impl(handle: usize, parameter: u32, value: f32) -> HRESULT {
+    set_recognition_parameter(handle, Group::Translation, parameter, value)
+}
+crate::win64_bridge!(fn set_translation_parameter_impl(usize, u32, f32) -> HRESULT);
+
+pub unsafe extern "win64" fn GetTranslationParameterInteractionContext(
+    handle: usize,
+    parameter: u32,
+    value: *mut f32,
+) -> HRESULT {
+    get_recognition_parameter(handle, Group::Translation, parameter, value)
+}
+
 unsafe extern "win64" fn set_inertia_parameter_impl(
     handle: usize,
     inertia_parameter: u32,
@@ -892,7 +871,7 @@ unsafe extern "win64" fn set_inertia_parameter_impl(
     }
     if !(INERTIA_PARAMETER_TRANSLATION_DECELERATION..=INERTIA_PARAMETER_EXPANSION_EXPANSION)
         .contains(&inertia_parameter)
-        || !value.is_finite()
+        || !value.is_finite() || value < 0.0
     {
         return E_INVALIDARG;
     }
@@ -900,7 +879,15 @@ unsafe extern "win64" fn set_inertia_parameter_impl(
     let Some(ctx) = map.get_mut(&handle) else {
         return E_HANDLE;
     };
-    ctx.inertia_params.insert(inertia_parameter, value);
+    if value == f32::MAX {
+        // The SDK uses FLT_MAX to reset an override to the system default.
+        ctx.inertia_params.remove(&inertia_parameter);
+    } else {
+        // Setting a distance clears that axis's deceleration and vice versa.
+        let partner = if inertia_parameter % 2 == 0 { inertia_parameter - 1 } else { inertia_parameter + 1 };
+        ctx.inertia_params.remove(&partner);
+        ctx.inertia_params.insert(inertia_parameter, value);
+    }
     S_OK
 }
 crate::win64_bridge!(fn set_inertia_parameter_impl(usize, u32, f32) -> HRESULT);
@@ -1049,6 +1036,308 @@ mod tests {
     unsafe extern "win64" fn collect_output(data: *mut c_void, out: *const INTERACTION_CONTEXT_OUTPUT) {
         let log = &mut *(data as *mut Vec<INTERACTION_CONTEXT_OUTPUT>);
         log.push(std::ptr::read_unaligned(out));
+    }
+
+    unsafe extern "win64" fn collect_output2(data: *mut c_void, out: *const INTERACTION_CONTEXT_OUTPUT2) {
+        let log = &mut *data.cast::<Vec<INTERACTION_CONTEXT_OUTPUT2>>();
+        log.push(out.read_unaligned());
+    }
+
+    fn touch(id: u32, flags: u32, x: i32, y: i32, time: u32) -> POINTER_INFO {
+        POINTER_INFO {
+            pointer_type: 2,
+            pointer_id: id,
+            pointer_flags: flags,
+            pt_himetric_location: POINT { x, y },
+            pt_pixel_location: POINT { x, y },
+            dw_time: time,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn inertia_callbacks_finish_at_the_requested_distance_and_leave_the_context_idle() {
+        unsafe {
+            let mut ctx = 0;
+            let mut events: Vec<INTERACTION_CONTEXT_OUTPUT2> = Vec::new();
+            let cb = collect_output2 as *const () as usize;
+            let data = (&mut events as *mut Vec<INTERACTION_CONTEXT_OUTPUT2>).cast();
+            assert_eq!(CreateInteractionContext(&mut ctx), S_OK);
+            assert_eq!(RegisterOutputCallbackInteractionContext2(ctx, cb, data), S_OK);
+            let cfg = INTERACTION_CONTEXT_CONFIGURATION {
+                interaction_id: INTERACTION_ID_MANIPULATION,
+                enable: INTERACTION_CONFIGURATION_FLAG_MANIPULATION
+                    | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X
+                    | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_INERTIA,
+            };
+            assert_eq!(SetInteractionConfigurationInteractionContext(ctx, u32::MAX, &cfg), E_POINTER);
+            assert_eq!(SetInteractionConfigurationInteractionContext(ctx, 1, &cfg), S_OK);
+            assert_eq!(SetInertiaParameterInteractionContext(ctx, 1, -1.0), E_INVALIDARG);
+            assert_eq!(SetInertiaParameterInteractionContext(ctx, 1, 0.5), S_OK);
+            assert_eq!(SetInertiaParameterInteractionContext(ctx, 2, 25.0), S_OK);
+            let mut deceleration = -1.0;
+            assert_eq!(GetInertiaParameterInteractionContext(ctx, 1, &mut deceleration), S_OK);
+            assert_eq!(deceleration, 0.0);
+            assert_eq!(AddPointerInteractionContext(ctx, 1), S_OK);
+            let packets = [
+                touch(1, POINTER_FLAG_UP, 20, 0, 30),
+                touch(1, POINTER_FLAG_UPDATE, 10, 0, 20),
+                touch(1, POINTER_FLAG_DOWN, 0, 0, 10),
+            ];
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 3, 1, packets.as_ptr()), S_OK);
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[2].interaction_flags, INTERACTION_FLAG_INERTIA);
+            assert_eq!(events[2].arguments.velocity.velocity_x, 1.0);
+            let mut state = 0;
+            assert_eq!(GetStateInteractionContext(ctx, std::ptr::null(), &mut state), S_OK);
+            assert_eq!(state, INTERACTION_STATE_IN_INTERACTION);
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            assert_eq!(process_inertia_at(ctx, later), S_OK);
+            assert_eq!(ProcessInertiaInteractionContext(ctx), S_OK);
+            assert_eq!(events.len(), 4);
+            assert_eq!(events[3].interaction_flags, INTERACTION_FLAG_INERTIA | INTERACTION_FLAG_END);
+            assert_eq!(events[3].arguments.cumulative.translation_x, 45.0);
+            assert_eq!(events[3].arguments.velocity.velocity_x, 0.0);
+            assert_eq!(GetStateInteractionContext(ctx, std::ptr::null(), &mut state), S_OK);
+            assert_eq!(state, INTERACTION_STATE_IDLE);
+            assert_eq!(DestroyInteractionContext(ctx), S_OK);
+        }
+    }
+
+    #[test]
+    fn double_tap_state_uses_pointer_time_location_and_source_and_survives_id_changes() {
+        unsafe {
+            let mut ctx = 0;
+            let mut events: Vec<INTERACTION_CONTEXT_OUTPUT2> = Vec::new();
+            let cb = collect_output2 as *const () as usize;
+            let data = (&mut events as *mut Vec<INTERACTION_CONTEXT_OUTPUT2>).cast();
+            assert_eq!(CreateInteractionContext(&mut ctx), S_OK);
+            assert_eq!(RegisterOutputCallbackInteractionContext2(ctx, cb, data), S_OK);
+            let cfg = INTERACTION_CONTEXT_CONFIGURATION { interaction_id: INTERACTION_ID_TAP, enable: 3 };
+            assert_eq!(SetInteractionConfigurationInteractionContext(ctx, 1, &cfg), S_OK);
+            assert_eq!(AddPointerInteractionContext(ctx, 7), S_OK);
+            let first = [
+                touch(7, POINTER_FLAG_UP, 0, 0, u32::MAX - 45),
+                touch(7, POINTER_FLAG_DOWN, 0, 0, u32::MAX - 60),
+            ];
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 2, 1, first.as_ptr()), S_OK);
+            assert_eq!(RemovePointerInteractionContext(ctx, 7), S_OK);
+            assert_eq!(AddPointerInteractionContext(ctx, 9), S_OK);
+            let second = [touch(9, POINTER_FLAG_UP, 10, 0, 75), touch(9, POINTER_FLAG_DOWN, 10, 0, 60)];
+            let mut state = 0;
+            assert_eq!(GetStateInteractionContext(ctx, &second[1], &mut state), S_OK);
+            assert_eq!(state, INTERACTION_STATE_POSSIBLE_DOUBLE_TAP);
+            for mismatch in [
+                touch(9, POINTER_FLAG_DOWN, 500, 0, 60),
+                touch(9, POINTER_FLAG_DOWN, 10, 0, 1000),
+                POINTER_INFO { source_device: 33, ..second[1] },
+            ] {
+                assert_eq!(GetStateInteractionContext(ctx, &mismatch, &mut state), S_OK);
+                assert_eq!(state, INTERACTION_STATE_IDLE);
+            }
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 2, 1, second.as_ptr()), S_OK);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].arguments.delta.translation_x.to_bits(), 1);
+            assert_eq!(events[1].arguments.delta.translation_x.to_bits(), 2);
+            assert_eq!(GetStateInteractionContext(ctx, std::ptr::null(), &mut state), S_OK);
+            assert_eq!(state, INTERACTION_STATE_IDLE);
+            assert_eq!(DestroyInteractionContext(ctx), S_OK);
+        }
+    }
+
+    #[test]
+    fn frame_history_filters_contacts_and_preserves_atomicity() {
+        unsafe {
+            let mut ctx = 0;
+            let mut events: Vec<INTERACTION_CONTEXT_OUTPUT2> = Vec::new();
+            let cb = collect_output2 as *const () as usize;
+            let data = (&mut events as *mut Vec<INTERACTION_CONTEXT_OUTPUT2>).cast();
+            assert_eq!(RegisterOutputCallbackInteractionContext2(0, cb, data), E_HANDLE);
+            assert_eq!(CreateInteractionContext(&mut ctx), S_OK);
+            assert_eq!(RegisterOutputCallbackInteractionContext2(ctx, cb, data), S_OK);
+            let cfg = INTERACTION_CONTEXT_CONFIGURATION {
+                interaction_id: INTERACTION_ID_MANIPULATION,
+                enable: INTERACTION_CONFIGURATION_FLAG_MANIPULATION
+                    | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X
+                    | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_ROTATION
+                    | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING,
+            };
+            assert_eq!(SetInteractionConfigurationInteractionContext(ctx, 1, &cfg), S_OK);
+
+            let history = [
+                touch(11, POINTER_FLAG_UP, 10, -10, 20),
+                touch(12, POINTER_FLAG_UP, 10, 10, 20),
+                touch(12, POINTER_FLAG_UPDATE, 10, 10, 10),
+                touch(11, POINTER_FLAG_UPDATE, 10, -10, 10),
+                touch(11, POINTER_FLAG_DOWN, 0, 0, 0),
+                touch(12, POINTER_FLAG_DOWN, 10, 0, 0),
+            ];
+            let mut storage = [0xacu8; 6 * 96 + 2];
+            let input = storage.as_mut_ptr().add(1).cast::<POINTER_INFO>();
+            for (i, packet) in history.into_iter().enumerate() {
+                input.add(i).write_unaligned(packet);
+            }
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, u32::MAX, u32::MAX, input), E_INVALIDARG);
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, u32::MAX, 1, input), E_POINTER);
+            assert_eq!(BufferPointerPacketsInteractionContext(ctx, u32::MAX, input), E_POINTER);
+            assert_eq!(BufferPointerPacketsInteractionContext(ctx, 1, usize::MAX as *const POINTER_INFO), E_POINTER);
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 3, 2, input), S_OK);
+            assert!(events.is_empty()); // No registered contacts under the default filter.
+            assert_eq!(AddPointerInteractionContext(ctx, 11), S_OK);
+            input.add(2).write_unaligned(history[3]); // duplicate ID
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 3, 2, input), E_INVALIDARG);
+            input.add(2).write_unaligned(touch(13, POINTER_FLAG_UPDATE, 0, 0, 10));
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 3, 2, input), E_INVALIDARG);
+            assert_eq!(BufferPointerPacketsInteractionContext(ctx, 2, history.as_ptr()), E_INVALIDARG);
+            assert_eq!(ProcessBufferedPacketsInteractionContext(ctx), S_OK);
+            let mut state = 42;
+            assert_eq!(GetStateInteractionContext(ctx, std::ptr::null(), &mut state), S_OK);
+            assert_eq!(state, INTERACTION_STATE_IDLE);
+            assert!(events.is_empty());
+            input.add(2).write_unaligned(history[2]);
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 3, 2, input), S_OK);
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[0].interaction_flags, INTERACTION_FLAG_BEGIN);
+            assert_eq!((events[0].contact_count, events[0].current_contact_count), (1, 1));
+            assert_eq!((events[1].x, events[1].y), (10.0, -10.0));
+            assert_eq!(events[1].arguments.delta.translation_x, 10.0);
+            assert_eq!(events[1].arguments.delta.translation_y, 0.0); // Y is disabled.
+            assert_eq!((events[2].contact_count, events[2].current_contact_count), (1, 0));
+            assert_eq!(events[2].interaction_flags, INTERACTION_FLAG_END);
+
+            events.clear();
+            assert_eq!(set_translation_parameter_impl(ctx, 0, 2.0), S_OK);
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 3, 2, input), S_OK);
+            assert!(events.is_empty());
+            assert_eq!(SetPropertyInteractionContext(ctx, INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS, 0), S_OK);
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 3, 2, input), S_OK);
+            assert_eq!(events.len(), 3);
+            assert_eq!((events[0].contact_count, events[0].current_contact_count), (2, 2));
+            assert_eq!((events[1].x, events[1].y), (10.0, 0.0));
+            let delta = events[1].arguments.delta;
+            assert_eq!((delta.translation_x, delta.scale, delta.expansion), (5.0, 2.0, 5.0));
+            assert!((delta.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+            assert_eq!((events[2].contact_count, events[2].current_contact_count), (2, 0));
+            assert_eq!(events[2].arguments.cumulative.scale, 2.0);
+            assert_eq!((storage[0], storage[577]), (0xac, 0xac));
+            assert_eq!(DestroyInteractionContext(ctx), S_OK);
+        }
+    }
+
+    #[test]
+    fn gesture_parameters_govern_tap_and_hold_and_reset() {
+        unsafe {
+            let mut ctx = 0;
+            let mut events: Vec<INTERACTION_CONTEXT_OUTPUT2> = Vec::new();
+            let cb = collect_output2 as *const () as usize;
+            let data = (&mut events as *mut Vec<INTERACTION_CONTEXT_OUTPUT2>).cast();
+            assert_eq!(CreateInteractionContext(&mut ctx), S_OK);
+            let cfgs = [
+                INTERACTION_CONTEXT_CONFIGURATION { interaction_id: INTERACTION_ID_TAP, enable: 1 },
+                INTERACTION_CONTEXT_CONFIGURATION { interaction_id: INTERACTION_ID_HOLD, enable: 1 },
+            ];
+            assert_eq!(SetInteractionConfigurationInteractionContext(ctx, 2, cfgs.as_ptr()), S_OK);
+            assert_eq!(RegisterOutputCallbackInteractionContext2(ctx, cb, data), S_OK);
+            assert_eq!(AddPointerInteractionContext(ctx, 7), S_OK);
+            let mut storage = [0xacu8; 6];
+            let value = storage.as_mut_ptr().add(1).cast::<f32>();
+            assert_eq!(GetTapParameterInteractionContext(ctx, 0, std::ptr::null_mut()), E_POINTER);
+            assert_eq!(GetHoldParameterInteractionContext(ctx, 4, value), E_INVALIDARG);
+            assert_eq!(set_tap_parameter_impl(ctx, 0, 0.5), E_INVALIDARG);
+            assert_eq!(set_tap_parameter_impl(ctx, 0, 2.0), S_OK);
+            assert_eq!(set_tap_parameter_impl(ctx, 1, 1.0), E_INVALIDARG);
+            assert_eq!(GetTapParameterInteractionContext(ctx, 0, value), S_OK);
+            assert_eq!(value.read_unaligned(), 2.0);
+            assert_eq!(set_translation_parameter_impl(ctx, 0, f32::NAN), E_INVALIDARG);
+            assert_eq!(set_translation_parameter_impl(ctx, 1, 3.0), S_OK);
+            assert_eq!(GetTranslationParameterInteractionContext(ctx, 1, value), S_OK);
+            assert_eq!(value.read_unaligned(), 3.0);
+            assert_eq!(set_hold_parameter_impl(ctx, 2, -1.0), E_INVALIDARG);
+            assert_eq!(set_hold_parameter_impl(ctx, 2, 2.0), S_OK);
+            assert_eq!(set_hold_parameter_impl(ctx, 3, 200.0), S_OK);
+            assert_eq!(GetHoldParameterInteractionContext(ctx, 3, value), S_OK);
+            assert_eq!(value.read_unaligned(), 200.0);
+            assert_eq!((storage[0], storage[5]), (0xac, 0xac));
+            assert_eq!(set_mouse_wheel_parameter_impl(ctx, 3, 1.0), S_OK);
+            assert_eq!(set_mouse_wheel_parameter_impl(ctx, 7, 1.0), E_INVALIDARG);
+
+            // Only one contact. The tap count range excludes it until changed.
+            let tap = [touch(7, POINTER_FLAG_UP, 0, 0, 80), touch(7, POINTER_FLAG_DOWN, 0, 0, 70)];
+            assert_eq!(BufferPointerPacketsInteractionContext(ctx, 2, tap.as_ptr()), S_OK);
+            assert_eq!(ProcessBufferedPacketsInteractionContext(ctx), S_OK);
+            assert!(events.is_empty());
+            assert_eq!(set_tap_parameter_impl(ctx, 0, 1.0), S_OK);
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 2, 1, tap.as_ptr()), S_OK);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].interaction_id, INTERACTION_ID_TAP);
+            assert_eq!(events[0].arguments.delta.translation_x.to_bits(), 1);
+            events.clear();
+
+            // A press spans the DWORD timestamp wrap and then leaves the radius.
+            let hold = [
+                touch(7, POINTER_FLAG_UP, 0, 0, 150),
+                touch(7, POINTER_FLAG_UPDATE, 100, 0, 140),
+                touch(7, POINTER_FLAG_UPDATE, 0, 0, 110),
+                touch(7, POINTER_FLAG_DOWN, 0, 0, u32::MAX - 99),
+            ];
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 4, 1, hold.as_ptr()), S_OK);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].interaction_id, INTERACTION_ID_HOLD);
+            assert_eq!(events[0].interaction_flags, INTERACTION_FLAG_BEGIN);
+            assert_eq!(events[1].interaction_flags, INTERACTION_FLAG_END | INTERACTION_FLAG_CANCEL);
+            events.clear();
+            assert_eq!(ProcessPointerFramesInteractionContext(ctx, 2, 1, hold.as_ptr().add(2)), S_OK);
+            assert_eq!(StopInteractionContext(ctx), S_OK);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].current_contact_count, 0);
+            assert_eq!(events[1].interaction_flags, INTERACTION_FLAG_END | INTERACTION_FLAG_CANCEL);
+            assert_eq!(ResetInteractionContext(ctx), S_OK);
+            assert_eq!(GetTranslationParameterInteractionContext(ctx, 1, value), S_OK);
+            assert_eq!(value.read_unaligned(), MAX_TOUCH_COUNT as f32);
+            assert_eq!(DestroyInteractionContext(ctx), S_OK);
+            assert_eq!(set_hold_parameter_impl(ctx, 3, 100.0), E_HANDLE);
+        }
+    }
+
+    #[test]
+    fn callbacks_replace_across_abis_and_can_destroy_the_context() {
+        struct Log {
+            ctx: usize,
+            first: Option<INTERACTION_CONTEXT_OUTPUT2>,
+            second: Option<INTERACTION_CONTEXT_OUTPUT>,
+        }
+        unsafe extern "win64" fn on_v1(data: *mut c_void, out: *const INTERACTION_CONTEXT_OUTPUT) {
+            let log = &mut *data.cast::<Log>();
+            log.second = Some(out.read_unaligned());
+            DestroyInteractionContext(log.ctx);
+        }
+        unsafe extern "win64" fn on_v2(data: *mut c_void, out: *const INTERACTION_CONTEXT_OUTPUT2) {
+            let log = &mut *data.cast::<Log>();
+            log.first = Some(out.read_unaligned());
+            RegisterOutputCallbackInteractionContext(log.ctx, on_v1 as *const () as usize, data);
+        }
+        unsafe {
+            let mut log = Log { ctx: 0, first: None, second: None };
+            let data = (&mut log as *mut Log).cast();
+            assert_eq!(CreateInteractionContext(&mut log.ctx), S_OK);
+            let cfg = INTERACTION_CONTEXT_CONFIGURATION { interaction_id: INTERACTION_ID_MANIPULATION, enable: 7 };
+            assert_eq!(SetInteractionConfigurationInteractionContext(log.ctx, 1, &cfg), S_OK);
+            assert_eq!(RegisterOutputCallbackInteractionContext(log.ctx, on_v1 as *const () as usize, data), S_OK);
+            assert_eq!(RegisterOutputCallbackInteractionContext2(log.ctx, on_v2 as *const () as usize, data), S_OK);
+            assert_eq!(AddPointerInteractionContext(log.ctx, 1), S_OK);
+            let frame = [
+                touch(1, POINTER_FLAG_UP, 12, 34, 20),
+                touch(1, POINTER_FLAG_UPDATE, 10, 20, 10),
+                touch(1, POINTER_FLAG_DOWN, 3, 5, 0),
+            ];
+            assert_eq!(ProcessPointerFramesInteractionContext(log.ctx, 3, 1, frame.as_ptr()), S_OK);
+            let first = log.first.unwrap();
+            let second = log.second.unwrap();
+            assert_eq!((first.contact_count, first.x, first.y), (1, 3.0, 5.0));
+            assert_eq!((second.x, second.y), (10.0, 20.0));
+            assert_eq!(second.arguments.delta.translation_x, 7.0);
+            assert_eq!(DestroyInteractionContext(log.ctx), E_HANDLE);
+        }
     }
 
     #[test]
@@ -1239,6 +1528,7 @@ mod tests {
                 pt_pixel_location: POINT { x: 10, y: 10 },
                 ..Default::default()
             };
+            assert_eq!(AddPointerInteractionContext(ctx, 9), S_OK);
             assert_eq!(ProcessPointerFramesInteractionContext(ctx, 1, 1, &down), S_OK);
             assert_eq!(GetStateInteractionContext(ctx, std::ptr::null(), &mut state), S_OK);
             assert_eq!(state, INTERACTION_STATE_IN_INTERACTION);
@@ -1261,6 +1551,13 @@ mod tests {
             "SetInteractionConfigurationInteractionContext",
             "GetInteractionConfigurationInteractionContext",
             "RegisterOutputCallbackInteractionContext",
+            "RegisterOutputCallbackInteractionContext2",
+            "GetTapParameterInteractionContext",
+            "SetTapParameterInteractionContext",
+            "GetHoldParameterInteractionContext",
+            "SetHoldParameterInteractionContext",
+            "GetTranslationParameterInteractionContext",
+            "SetTranslationParameterInteractionContext",
             "AddPointerInteractionContext",
             "RemovePointerInteractionContext",
             "ProcessPointerFramesInteractionContext",

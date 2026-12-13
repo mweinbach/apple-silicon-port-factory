@@ -3,7 +3,7 @@
 //!
 //! * `IDirectInput8W` / `IDirectInput8A`: enumerates connected gamepads via
 //!   `EnumDevices` (matching `DI8DEVCLASS_ALL`, `DI8DEVCLASS_GAMECTRL`,
-//!   `DI8DEVTYPE_GAMEPAD`, `DI8DEVTYPE_JOYSTICK`, `DI8DEVTYPE_1STPERSON`) and
+//!   `DI8DEVTYPE_GAMEPAD`) and
 //!   creates live `IDirectInputDevice8W` / `IDirectInputDevice8A` objects via
 //!   `CreateDevice`.
 //! * Force feedback (`DIEDFL_FORCEFEEDBACK`): XInput / `GameController` pads
@@ -19,10 +19,16 @@
 //!   `DIPROP_INSTANCENAME`, `DIPROP_PRODUCTNAME`), `GetCapabilities`,
 //!   `GetDeviceInfo`, `GetObjectInfo`, and `EnumObjects`.
 
+// Class factory, A/W identity and initialization semantics follow Wine 12.0-rc2
+// dlls/dinput/dinput.c (LGPL-2.1-or-later). Copyright 1998 Marcus Meissner,
+// 1998–1999 Lionel Ulmer, 2000–2002 TransGaming Technologies Inc. and
+// 2007 Vitaliy Margolen.
+mod interfaces;
+
 use crate::misc::xinput1_4::{self, btn, Gamepad, XUSER_MAX_COUNT};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
@@ -42,6 +48,7 @@ const DIERR_DEVICENOTREG: HRESULT = 0x8004_0154u32 as i32; // REGDB_E_CLASSNOTRE
 const DIERR_UNSUPPORTED: HRESULT = 0x8000_4001u32 as i32; // E_NOTIMPL
 const DIERR_INVALIDPARAM: HRESULT = 0x8007_0057u32 as i32; // E_INVALIDARG
 const DIERR_OBJECTNOTFOUND: HRESULT = 0x8007_0002u32 as i32; // ERROR_FILE_NOT_FOUND
+const DIERR_NOTINITIALIZED: HRESULT = 0x8007_0015u32 as i32;
 const DIERR_NOTACQUIRED: HRESULT = 0x8007_000Cu32 as i32; // ERROR_INVALID_ACCESS
 const DIERR_INPUTLOST: HRESULT = 0x8007_001Eu32 as i32; // ERROR_READ_FAULT
 const DIERR_ACQUIRED: HRESULT = 0x8007_00AAu32 as i32; // ERROR_BUSY
@@ -54,14 +61,16 @@ const DIENUM_STOP: i32 = 0;
 // Device classes & types
 const DI8DEVCLASS_ALL: u32 = 0;
 const DI8DEVCLASS_GAMECTRL: u32 = 4;
-const DI8DEVTYPE_JOYSTICK: u32 = 0x14;
+const DI8DEVTYPE_DEVICE: u32 = 0x11;
 const DI8DEVTYPE_GAMEPAD: u32 = 0x15;
-const DI8DEVTYPE_1STPERSON: u32 = 0x18;
+const DI8DEVTYPE_SUPPLEMENTAL: u32 = 0x1C;
 const DI8DEVTYPEGAMEPAD_STANDARD: u32 = 2;
 const GAMEPAD_DEVTYPE: u32 = DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8);
 
 // Enumeration flags
 const DIEDFL_FORCEFEEDBACK: u32 = 0x0000_0100;
+// ATTACHEDONLY, FORCEFEEDBACK, INCLUDEALIASES, INCLUDEPHANTOMS, INCLUDEHIDDEN
+const DIEDFL_VALID: u32 = 0x0007_0101;
 
 // Device capability flags
 const DIDC_ATTACHED: u32 = 0x0000_0001;
@@ -134,7 +143,8 @@ const DIPROPCALIBRATIONMODE_RAW: u32 = 1;
 const DIGDD_PEEK: u32 = 0x0000_0001;
 
 // Standard Xbox-compatible VID/PID (0x045E Microsoft, 0x028E Xbox 360 Controller)
-const GAMEPAD_VIDPID: u32 = (0x028E << 16) | 0x045E;
+const GAMEPAD_VIDPID: u32 =
+    ((xinput1_4::GAMEPAD_PRODUCT_ID as u32) << 16) | xinput1_4::GAMEPAD_VENDOR_ID as u32;
 
 type Guid = [u8; 16];
 
@@ -1164,13 +1174,7 @@ struct DeviceVTable {
     get_image_info: unsafe extern "win64" fn(*mut DeviceObj, *mut c_void) -> HRESULT,
 }
 
-#[repr(C)]
-struct DeviceObj {
-    vtbl: *const DeviceVTable,
-    refs: AtomicU32,
-    wide: bool,
-    state: Mutex<DeviceState>,
-}
+type DeviceObj = interfaces::View<DeviceVTable, Mutex<DeviceState>>;
 
 static DEV_VTBL: DeviceVTable = DeviceVTable {
     query_interface: dev_query_interface,
@@ -1209,42 +1213,19 @@ static DEV_VTBL: DeviceVTable = DeviceVTable {
 
 fn new_device(slot: usize, wide: bool) -> *mut c_void {
     crate::com::register_vtbl_struct(&DEV_VTBL);
-    Box::into_raw(Box::new(DeviceObj {
-        vtbl: &DEV_VTBL,
-        refs: AtomicU32::new(1),
-        wide,
-        state: Mutex::new(DeviceState::new(slot)),
-    })) as *mut c_void
+    DeviceObj::create(&DEV_VTBL, wide, Mutex::new(DeviceState::new(slot)))
 }
 
 unsafe extern "win64" fn dev_query_interface(this: *mut DeviceObj, iid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    if out.is_null() || iid.is_null() {
-        return E_POINTER;
-    }
-    let g = iid.read_unaligned();
-    let ok = g == IID_IUNKNOWN
-        || ((*this).wide && g == IID_IDIRECTINPUTDEVICE8W)
-        || (!(*this).wide && g == IID_IDIRECTINPUTDEVICE8A);
-    if ok {
-        dev_add_ref(this);
-        out.write_unaligned(this as *mut c_void);
-        S_OK
-    } else {
-        out.write_unaligned(std::ptr::null_mut());
-        E_NOINTERFACE
-    }
+    (*this).query(iid, out, IID_IDIRECTINPUTDEVICE8W, IID_IDIRECTINPUTDEVICE8A)
 }
 
 unsafe extern "win64" fn dev_add_ref(this: *mut DeviceObj) -> u32 {
-    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+    (*this).add_ref()
 }
 
 unsafe extern "win64" fn dev_release(this: *mut DeviceObj) -> u32 {
-    let n = (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
-    if n == 0 {
-        drop(Box::from_raw(this));
-    }
-    n
+    DeviceObj::release(this)
 }
 
 unsafe extern "win64" fn dev_get_capabilities(this: *mut DeviceObj, caps: *mut DIDEVCAPS) -> HRESULT {
@@ -1255,7 +1236,7 @@ unsafe extern "win64" fn dev_get_capabilities(this: *mut DeviceObj, caps: *mut D
     if dw_size != std::mem::size_of::<DIDEVCAPS>() as u32 && dw_size != 24 {
         return DIERR_INVALIDPARAM;
     }
-    let slot = (*this).state.lock().unwrap().slot;
+    let slot = (*this).state().lock().unwrap().slot;
     let attached = xinput1_4::slot_state(slot).is_some();
     let out = DIDEVCAPS {
         dw_size,
@@ -1287,7 +1268,7 @@ unsafe extern "win64" fn dev_enum_objects(this: *mut DeviceObj, cb: usize, pv_re
     let wide = (*this).wide;
     let type_mask = flags & 0xFF;
     let items: Vec<(NativeObjDesc, u32)> = {
-        let st = (*this).state.lock().unwrap();
+        let st = (*this).state().lock().unwrap();
         native_objects()
             .into_iter()
             .filter(|o| type_mask == DIDFT_ALL || (o.dw_type & type_mask) != 0)
@@ -1323,7 +1304,7 @@ unsafe extern "win64" fn dev_get_property(this: *mut DeviceObj, prop: *const Gui
     if hdr.dw_how == DIPH_DEVICE && hdr.dw_obj != 0 {
         return DIERR_INVALIDPARAM;
     }
-    let st = (*this).state.lock().unwrap();
+    let st = (*this).state().lock().unwrap();
     match prop as usize {
         DIPROP_RANGE => {
             if hdr.dw_size != std::mem::size_of::<DIPROPRANGE>() as u32 {
@@ -1544,7 +1525,7 @@ unsafe extern "win64" fn dev_set_property(this: *mut DeviceObj, prop: *const Gui
     if hdr.dw_how == DIPH_DEVICE && hdr.dw_obj != 0 {
         return DIERR_INVALIDPARAM;
     }
-    let mut st = (*this).state.lock().unwrap();
+    let mut st = (*this).state().lock().unwrap();
     match prop as usize {
         DIPROP_RANGE => {
             if hdr.dw_size != std::mem::size_of::<DIPROPRANGE>() as u32 {
@@ -1710,7 +1691,7 @@ unsafe extern "win64" fn dev_set_property(this: *mut DeviceObj, prop: *const Gui
 }
 
 unsafe extern "win64" fn dev_acquire(this: *mut DeviceObj) -> HRESULT {
-    let mut st = (*this).state.lock().unwrap();
+    let mut st = (*this).state().lock().unwrap();
     if st.data_size == 0 {
         return DIERR_INVALIDPARAM;
     }
@@ -1727,7 +1708,7 @@ unsafe extern "win64" fn dev_acquire(this: *mut DeviceObj) -> HRESULT {
 }
 
 unsafe extern "win64" fn dev_unacquire(this: *mut DeviceObj) -> HRESULT {
-    let mut st = (*this).state.lock().unwrap();
+    let mut st = (*this).state().lock().unwrap();
     if st.acquired {
         st.acquired = false;
         DI_OK
@@ -1737,7 +1718,7 @@ unsafe extern "win64" fn dev_unacquire(this: *mut DeviceObj) -> HRESULT {
 }
 
 unsafe extern "win64" fn dev_poll(this: *mut DeviceObj) -> HRESULT {
-    let mut st = (*this).state.lock().unwrap();
+    let mut st = (*this).state().lock().unwrap();
     if !st.acquired {
         return DIERR_NOTACQUIRED;
     }
@@ -1753,7 +1734,7 @@ unsafe extern "win64" fn dev_get_device_state(this: *mut DeviceObj, cb_data: u32
     if lpv_data.is_null() {
         return E_POINTER;
     }
-    let mut st = (*this).state.lock().unwrap();
+    let mut st = (*this).state().lock().unwrap();
     if st.data_size == 0 || cb_data != st.data_size {
         return DIERR_INVALIDPARAM;
     }
@@ -1806,7 +1787,7 @@ unsafe extern "win64" fn dev_get_device_data(
     if cb_object_data != 16 && cb_object_data != std::mem::size_of::<DIDEVICEOBJECTDATA>() as u32 {
         return DIERR_INVALIDPARAM;
     }
-    let mut st = (*this).state.lock().unwrap();
+    let mut st = (*this).state().lock().unwrap();
     if !st.acquired {
         return DIERR_NOTACQUIRED;
     }
@@ -1857,7 +1838,7 @@ unsafe extern "win64" fn dev_set_data_format(this: *mut DeviceObj, lpdf: *const 
         Ok(m) => m,
         Err(hr) => return hr,
     };
-    let mut st = (*this).state.lock().unwrap();
+    let mut st = (*this).state().lock().unwrap();
     st.data_size = df.dw_data_size;
     st.mappings = mappings;
     st.optional_pov_offsets = optional_pov_offsets;
@@ -1869,7 +1850,7 @@ unsafe extern "win64" fn dev_set_data_format(this: *mut DeviceObj, lpdf: *const 
 }
 
 unsafe extern "win64" fn dev_set_event_notification(this: *mut DeviceObj, h_event: usize) -> HRESULT {
-    (*this).state.lock().unwrap().event_handle = h_event;
+    (*this).state().lock().unwrap().event_handle = h_event;
     DI_OK
 }
 
@@ -1887,7 +1868,7 @@ unsafe extern "win64" fn dev_set_cooperative_level(this: *mut DeviceObj, hwnd: u
     if (flags & (DISCL_EXCLUSIVE | DISCL_BACKGROUND)) == (DISCL_EXCLUSIVE | DISCL_BACKGROUND) {
         return DIERR_UNSUPPORTED;
     }
-    let mut st = (*this).state.lock().unwrap();
+    let mut st = (*this).state().lock().unwrap();
     if st.acquired {
         return DIERR_ACQUIRED;
     }
@@ -1906,7 +1887,7 @@ unsafe extern "win64" fn dev_get_object_info(this: *mut DeviceObj, pdidoi: *mut 
     if !valid_sizes.contains(&dw_size) {
         return DIERR_INVALIDPARAM;
     }
-    let st = (*this).state.lock().unwrap();
+    let st = (*this).state().lock().unwrap();
     let desc = match st.resolve_object(dw_obj, dw_how) {
         Ok(d) => d,
         Err(hr) => return hr,
@@ -1934,7 +1915,7 @@ unsafe extern "win64" fn dev_get_device_info(this: *mut DeviceObj, pdidi: *mut u
     if !valid_sizes.contains(&dw_size) {
         return DIERR_INVALIDPARAM;
     }
-    let slot = (*this).state.lock().unwrap().slot;
+    let slot = (*this).state().lock().unwrap().slot;
     if wide {
         let mut out = make_device_instance_w(slot);
         out.dw_size = dw_size;
@@ -2071,12 +2052,7 @@ struct VTable {
     configure_devices: unsafe extern "win64" fn(*mut Obj, usize, *mut c_void, u32, *mut c_void) -> HRESULT,
 }
 
-#[repr(C)]
-struct Obj {
-    vtbl: *const VTable,
-    refs: AtomicU32,
-    wide: bool,
-}
+type Obj = interfaces::View<VTable, AtomicBool>;
 
 static VTBL: VTable = VTable {
     query_interface,
@@ -2092,9 +2068,9 @@ static VTBL: VTable = VTable {
     configure_devices,
 };
 
-fn new_obj(wide: bool) -> *mut c_void {
+fn new_obj(wide: bool, initialized: bool) -> *mut c_void {
     crate::com::register_vtbl_struct(&VTBL);
-    Box::into_raw(Box::new(Obj { vtbl: &VTBL, refs: AtomicU32::new(1), wide })) as *mut c_void
+    Obj::create(&VTBL, wide, AtomicBool::new(initialized))
 }
 
 fn is_di8(iid: &Guid) -> bool {
@@ -2103,47 +2079,23 @@ fn is_di8(iid: &Guid) -> bool {
 
 fn check_version(version: u32) -> HRESULT {
     match version {
+        0 => DIERR_NOTINITIALIZED,
         0x800 => S_OK,
-        v if v < 0x800 => DIERR_OLDDIRECTINPUTVERSION,
-        _ => DIERR_BETADIRECTINPUTVERSION,
+        v if v < 0x800 => DIERR_BETADIRECTINPUTVERSION,
+        _ => DIERR_OLDDIRECTINPUTVERSION,
     }
-}
-
-fn matches_gamepad_filter(dev_type: u32) -> bool {
-    matches!(
-        dev_type & 0xFF,
-        DI8DEVCLASS_ALL | DI8DEVCLASS_GAMECTRL | DI8DEVTYPE_JOYSTICK | DI8DEVTYPE_GAMEPAD | DI8DEVTYPE_1STPERSON
-    )
 }
 
 unsafe extern "win64" fn query_interface(this: *mut Obj, iid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    if out.is_null() || iid.is_null() {
-        return E_POINTER;
-    }
-    let g = iid.read_unaligned();
-    if g == IID_IUNKNOWN || (g == IID_IDIRECTINPUT8W && (*this).wide) || (g == IID_IDIRECTINPUT8A && !(*this).wide) {
-        add_ref(this);
-        out.write_unaligned(this as *mut c_void);
-        S_OK
-    } else if g == IID_IDIRECTINPUT8W || g == IID_IDIRECTINPUT8A {
-        out.write_unaligned(new_obj(g == IID_IDIRECTINPUT8W));
-        S_OK
-    } else {
-        out.write_unaligned(std::ptr::null_mut());
-        E_NOINTERFACE
-    }
+    (*this).query(iid, out, IID_IDIRECTINPUT8W, IID_IDIRECTINPUT8A)
 }
 
 unsafe extern "win64" fn add_ref(this: *mut Obj) -> u32 {
-    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+    (*this).add_ref()
 }
 
 unsafe extern "win64" fn release(this: *mut Obj) -> u32 {
-    let n = (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
-    if n == 0 {
-        drop(Box::from_raw(this));
-    }
-    n
+    Obj::release(this)
 }
 
 unsafe extern "win64" fn create_device(this: *mut Obj, g: *const Guid, out: *mut *mut c_void, outer: *mut c_void) -> HRESULT {
@@ -2155,7 +2107,10 @@ unsafe extern "win64" fn create_device(this: *mut Obj, g: *const Guid, out: *mut
         return CLASS_E_NOAGGREGATION;
     }
     if g.is_null() {
-        return DIERR_INVALIDPARAM;
+        return E_POINTER;
+    }
+    if !(*this).state().load(Ordering::Acquire) {
+        return DIERR_NOTINITIALIZED;
     }
     ensure_gamepad_started();
     let want = g.read_unaligned();
@@ -2172,13 +2127,20 @@ unsafe extern "win64" fn create_device(this: *mut Obj, g: *const Guid, out: *mut
 }
 
 unsafe extern "win64" fn enum_devices(this: *mut Obj, dev_type: u32, cb: usize, pv_ref: *mut c_void, flags: u32) -> HRESULT {
-    if cb == 0 {
+    if cb == 0 || flags & !DIEDFL_VALID != 0
+        || (dev_type > DI8DEVCLASS_GAMECTRL && !(DI8DEVTYPE_DEVICE..=DI8DEVTYPE_SUPPLEMENTAL).contains(&dev_type))
+    {
         return DIERR_INVALIDPARAM;
+    }
+    if !(*this).state().load(Ordering::Acquire) {
+        return DIERR_NOTINITIALIZED;
     }
     ensure_gamepad_started();
     // XInput / GameController pads do not expose DirectInput force feedback
     // (preserves Wwise AkDirectInputRumbleSink fallback to XInput).
-    if flags & DIEDFL_FORCEFEEDBACK != 0 || !matches_gamepad_filter(dev_type) {
+    if flags & DIEDFL_FORCEFEEDBACK != 0
+        || !matches!(dev_type, DI8DEVCLASS_ALL | DI8DEVCLASS_GAMECTRL | DI8DEVTYPE_GAMEPAD)
+    {
         log::info!("IDirectInput8::EnumDevices(type {dev_type:#x}, flags {flags:#x}) -> 0 matching devices");
         return S_OK;
     }
@@ -2204,9 +2166,12 @@ unsafe extern "win64" fn enum_devices(this: *mut Obj, dev_type: u32, cb: usize, 
     S_OK
 }
 
-unsafe extern "win64" fn get_device_status(_this: *mut Obj, g: *const Guid) -> HRESULT {
+unsafe extern "win64" fn get_device_status(this: *mut Obj, g: *const Guid) -> HRESULT {
     if g.is_null() {
-        return DIERR_INVALIDPARAM;
+        return E_POINTER;
+    }
+    if !(*this).state().load(Ordering::Acquire) {
+        return DIERR_NOTINITIALIZED;
     }
     ensure_gamepad_started();
     if let Some(slot) = slot_from_guid(&g.read_unaligned()) {
@@ -2220,17 +2185,24 @@ unsafe extern "win64" fn get_device_status(_this: *mut Obj, g: *const Guid) -> H
 /// Native-unsupported on macOS/iOS: launches Windows `joy.cpl` Game Controllers Control Panel.
 /// Matches Microsoft Learn `IDirectInput8::RunControlPanel`: returns `DIERR_INVALIDPARAM`
 /// when reserved `dwFlags != 0` and `DIERR_UNSUPPORTED` when the Control Panel applet is absent.
-unsafe extern "win64" fn run_control_panel(_this: *mut Obj, _hwnd: usize, flags: u32) -> HRESULT {
+unsafe extern "win64" fn run_control_panel(this: *mut Obj, _hwnd: usize, flags: u32) -> HRESULT {
     if flags != 0 {
         return DIERR_INVALIDPARAM;
+    }
+    if !(*this).state().load(Ordering::Acquire) {
+        return DIERR_NOTINITIALIZED;
     }
     DIERR_UNSUPPORTED
 }
 
-unsafe extern "win64" fn initialize(_this: *mut Obj, _hinst: usize, version: u32) -> HRESULT {
+unsafe extern "win64" fn initialize(this: *mut Obj, hinst: usize, version: u32) -> HRESULT {
+    if hinst == 0 {
+        return DIERR_INVALIDPARAM;
+    }
     let hr = check_version(version);
     if hr == S_OK {
         ensure_gamepad_started();
+        (*this).state().store(true, Ordering::Release);
     }
     hr
 }
@@ -2238,6 +2210,9 @@ unsafe extern "win64" fn initialize(_this: *mut Obj, _hinst: usize, version: u32
 unsafe extern "win64" fn find_device(this: *mut Obj, _cls: *const Guid, name: *const u16, out: *mut Guid) -> HRESULT {
     if name.is_null() || out.is_null() {
         return DIERR_INVALIDPARAM;
+    }
+    if !(*this).state().load(Ordering::Acquire) {
+        return DIERR_NOTINITIALIZED;
     }
     ensure_gamepad_started();
     let target = if (*this).wide {
@@ -2278,6 +2253,7 @@ pub unsafe fn create_instance(clsid: *const u8, iid: *const u8, outer: *mut c_vo
     if out.is_null() {
         return Some(E_POINTER);
     }
+    out.write_unaligned(std::ptr::null_mut());
     if !outer.is_null() {
         return Some(CLASS_E_NOAGGREGATION);
     }
@@ -2289,12 +2265,24 @@ pub unsafe fn create_instance(clsid: *const u8, iid: *const u8, outer: *mut c_vo
         return Some(E_NOINTERFACE);
     }
     let wide = g != IID_IDIRECTINPUT8A;
-    log::info!("CoCreateInstance(CLSID_DirectInput8, wide={wide}): IDirectInput8 ready");
-    out.write_unaligned(new_obj(wide));
+    // COM activation requires a subsequent IDirectInput8::Initialize.
+    out.write_unaligned(new_obj(wide, false));
     Some(S_OK)
 }
 
-pub unsafe extern "win64" fn DirectInput8Create(_hinst: usize, version: u32, iid: *const Guid, out: *mut *mut c_void, outer: *mut c_void) -> HRESULT {
+pub unsafe extern "win64" fn DllGetClassObject(
+    clsid: *const crate::com::Guid,
+    iid: *const crate::com::Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    interfaces::class_object(clsid, iid, out)
+}
+
+pub unsafe extern "win64" fn DllCanUnloadNow() -> HRESULT {
+    if interfaces::can_unload() { S_OK } else { crate::types::S_FALSE }
+}
+
+pub unsafe extern "win64" fn DirectInput8Create(hinst: usize, version: u32, iid: *const Guid, out: *mut *mut c_void, outer: *mut c_void) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
@@ -2309,12 +2297,15 @@ pub unsafe extern "win64" fn DirectInput8Create(_hinst: usize, version: u32, iid
     if !is_di8(&g) {
         return E_NOINTERFACE;
     }
+    if hinst == 0 {
+        return DIERR_INVALIDPARAM;
+    }
     let hr = check_version(version);
     if hr != S_OK {
         return hr;
     }
     ensure_gamepad_started();
-    out.write_unaligned(new_obj(g != IID_IDIRECTINPUT8A));
+    out.write_unaligned(new_obj(g != IID_IDIRECTINPUT8A, true));
     S_OK
 }
 
@@ -2324,6 +2315,72 @@ mod tests {
     use xinput1_4::{backend_connect, backend_disconnect, backend_update, DeviceInfo, GcPad};
 
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn class_factory_identity_initialization_and_server_lifetime() {
+        use crate::com::{
+            com_call_qi, com_call_release, com_call_slot, Guid as ComGuid, IID_IClassFactory,
+            IID_IUnknown,
+        };
+        use std::ptr::null_mut;
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for name in ["DllGetClassObject", "DllCanUnloadNow", "DirectInput8Create"] {
+            assert!(crate::lookup("dinput8.dll", name).is_some(), "{name}");
+        }
+        unsafe {
+            let clsid = ComGuid::from_bytes(CLSID_DIRECTINPUT8);
+            let ansi = ComGuid::from_bytes(IID_IDIRECTINPUT8A);
+            let wide = ComGuid::from_bytes(IID_IDIRECTINPUT8W);
+            let mut storage = [0xacu8; 10];
+            let out = storage.as_mut_ptr().add(1).cast::<*mut c_void>();
+            assert_eq!(DllCanUnloadNow(), S_OK);
+            assert_eq!(DllGetClassObject(&ansi, &IID_IClassFactory, out), 0x8004_0111u32 as i32);
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(DllGetClassObject(&clsid, &ansi, out), E_NOINTERFACE);
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(DllGetClassObject(&clsid, &IID_IClassFactory, out), S_OK);
+            assert_eq!((storage[0], storage[9]), (0xac, 0xac));
+            let factory = out.read_unaligned();
+            assert_eq!(DllCanUnloadNow(), crate::types::S_FALSE);
+
+            let riid = &ansi as *const ComGuid as u64;
+            assert_eq!(com_call_slot(factory, 3, 1, riid, out as u64), CLASS_E_NOAGGREGATION);
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(com_call_slot(factory, 3, 0, riid, out as u64), S_OK);
+            let a = out.read_unaligned();
+            let mut w = null_mut();
+            let mut identity = null_mut();
+            assert_eq!(com_call_qi(a, &wide, &mut w), S_OK);
+            assert_eq!(com_call_qi(a, &IID_IUnknown, &mut identity), S_OK);
+            assert_eq!(identity, w);
+            assert_ne!(a, w);
+            assert_eq!(com_call_release(identity), 2);
+            let a = a.cast::<Obj>();
+            let w = w.cast::<Obj>();
+            let vt = &*(*a).vtbl;
+            assert_eq!((vt.get_device_status)(a, &IID_IUNKNOWN), DIERR_NOTINITIALIZED);
+            assert_eq!((vt.initialize)(a, 0x10000, 0x700), DIERR_BETADIRECTINPUTVERSION);
+            assert_eq!((vt.get_device_status)(w, &IID_IUNKNOWN), DIERR_NOTINITIALIZED);
+            assert_eq!((vt.initialize)(a, 0x10000, 0x800), DI_OK);
+            assert_eq!((vt.get_device_status)(w, &IID_IUNKNOWN), DI_NOTATTACHED);
+            let cb = never as *const () as usize;
+            assert_eq!((vt.enum_devices)(w, 0, cb, null_mut(), !0), DIERR_INVALIDPARAM);
+            assert_eq!((vt.enum_devices)(w, 5, cb, null_mut(), 0), DIERR_INVALIDPARAM);
+            assert_eq!(com_call_release(factory), 0);
+            assert_eq!(DllCanUnloadNow(), crate::types::S_FALSE);
+            assert_eq!((vt.release)(a), 1);
+            assert_eq!((vt.release)(w), 0);
+            assert_eq!(DllCanUnloadNow(), S_OK);
+
+            for lock in [1, 0] {
+                assert_eq!(DllGetClassObject(&clsid, &IID_IClassFactory, out), S_OK);
+                let factory = out.read_unaligned();
+                assert_eq!(com_call_slot(factory, 4, lock, 0, 0), S_OK);
+                assert_eq!(com_call_release(factory), 0);
+                assert_eq!(DllCanUnloadNow(), if lock == 1 { crate::types::S_FALSE } else { S_OK });
+            }
+        }
+    }
 
     unsafe extern "win64" fn never(_d: *const c_void, _r: *mut c_void) -> i32 {
         panic!("no device expected");
@@ -2350,7 +2407,15 @@ mod tests {
             assert_eq!((vt.release)(o), 0);
             let other = guid(1, 2, 3, [0; 8]);
             assert_eq!(create_instance(other.as_ptr(), IID_IDIRECTINPUT8W.as_ptr(), std::ptr::null_mut(), &mut p), None);
-            assert_eq!(DirectInput8Create(0, 0x700, &IID_IDIRECTINPUT8W, &mut p, std::ptr::null_mut()), DIERR_OLDDIRECTINPUTVERSION);
+            for (module, version, expected) in [
+                (0, 0x800, DIERR_INVALIDPARAM),
+                (0x10000, 0, DIERR_NOTINITIALIZED),
+                (0x10000, 0x700, DIERR_BETADIRECTINPUTVERSION),
+                (0x10000, 0x801, DIERR_OLDDIRECTINPUTVERSION),
+            ] {
+                assert_eq!(DirectInput8Create(module, version, &IID_IDIRECTINPUT8W, &mut p, std::ptr::null_mut()), expected);
+                assert!(p.is_null());
+            }
             backend_disconnect(0);
         }
     }
@@ -2387,7 +2452,7 @@ mod tests {
 
             // Create IDirectInput8W and enumerate gamepads.
             let mut di_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(DirectInput8Create(0, 0x800, &IID_IDIRECTINPUT8W, &mut di_ptr, std::ptr::null_mut()), S_OK);
+            assert_eq!(DirectInput8Create(0x10000, 0x800, &IID_IDIRECTINPUT8W, &mut di_ptr, std::ptr::null_mut()), S_OK);
             let di = di_ptr as *mut Obj;
             let vt = &*(*di).vtbl;
 
@@ -2408,7 +2473,7 @@ mod tests {
 
             // Create IDirectInput8A and verify DIENUM_STOP stops after first device.
             let mut dia_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(DirectInput8Create(0, 0x800, &IID_IDIRECTINPUT8A, &mut dia_ptr, std::ptr::null_mut()), S_OK);
+            assert_eq!(DirectInput8Create(0x10000, 0x800, &IID_IDIRECTINPUT8A, &mut dia_ptr, std::ptr::null_mut()), S_OK);
             let dia = dia_ptr as *mut Obj;
             let vta = &*(*dia).vtbl;
             let mut found_a: Vec<DIDEVICEINSTANCEA> = Vec::new();
@@ -2635,7 +2700,7 @@ mod tests {
             backend_connect(0, DeviceInfo { name: "Pad0".into(), wireless: false, rumble: false, battery: None });
 
             let mut di_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(DirectInput8Create(0, 0x800, &IID_IDIRECTINPUT8W, &mut di_ptr, std::ptr::null_mut()), S_OK);
+            assert_eq!(DirectInput8Create(0x10000, 0x800, &IID_IDIRECTINPUT8W, &mut di_ptr, std::ptr::null_mut()), S_OK);
             let di = di_ptr as *mut Obj;
             let vt = &*(*di).vtbl;
 
@@ -2743,7 +2808,7 @@ mod tests {
             backend_connect(0, DeviceInfo { name: "CalPad".into(), wireless: false, rumble: false, battery: None });
 
             let mut di_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(DirectInput8Create(0, 0x800, &IID_IDIRECTINPUT8W, &mut di_ptr, std::ptr::null_mut()), S_OK);
+            assert_eq!(DirectInput8Create(0x10000, 0x800, &IID_IDIRECTINPUT8W, &mut di_ptr, std::ptr::null_mut()), S_OK);
             let di = di_ptr as *mut Obj;
             let vt = &*(*di).vtbl;
 
@@ -2847,7 +2912,7 @@ mod tests {
             backend_connect(0, DeviceInfo { name: "PerAxisPad".into(), wireless: false, rumble: false, battery: None });
 
             let mut di_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(DirectInput8Create(0, 0x800, &IID_IDIRECTINPUT8W, &mut di_ptr, std::ptr::null_mut()), S_OK);
+            assert_eq!(DirectInput8Create(0x10000, 0x800, &IID_IDIRECTINPUT8W, &mut di_ptr, std::ptr::null_mut()), S_OK);
             let di = di_ptr as *mut Obj;
             let vt = &*(*di).vtbl;
 
@@ -2956,7 +3021,7 @@ mod tests {
             backend_connect(0, DeviceInfo { name: "AuditPad".into(), wireless: false, rumble: false, battery: None });
 
             let mut di_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(DirectInput8Create(0, 0x800, &IID_IDIRECTINPUT8W, &mut di_ptr, std::ptr::null_mut()), S_OK);
+            assert_eq!(DirectInput8Create(0x10000, 0x800, &IID_IDIRECTINPUT8W, &mut di_ptr, std::ptr::null_mut()), S_OK);
             let di = di_ptr as *mut Obj;
             let vt = &*(*di).vtbl;
 

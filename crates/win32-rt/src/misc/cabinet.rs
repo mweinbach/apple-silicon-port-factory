@@ -14,6 +14,9 @@
 //! - Windows Compression API (`CreateCompressor`, `Compress`, `CloseCompressor`,
 //!   `CreateDecompressor`, `Decompress`, `CloseDecompressor`) backed by real MSZIP DEFLATE.
 
+#[path = "cabinet/extract.rs"]
+mod extract;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -547,21 +550,42 @@ impl FdiIo {
     unsafe fn set_error(&self, oper: i32, err_type: i32) {
         match self {
             FdiIo::Guest(cb) => cb.set_error(oper, err_type),
-            FdiIo::HostNative { perf } => write_erf(*perf, oper, err_type),
+            FdiIo::HostNative { perf } => {
+                // Extract has no user callback. A native copy/close abort is a
+                // destination error, including failures to flush the output.
+                if oper == FDIERROR_USER_ABORT || oper == FDIERROR_TARGET_FILE {
+                    let error = if err_type != 0 { err_type as u32 } else { crate::teb::last_error() };
+                    let error = if error == ERROR_SUCCESS { ERROR_GEN_FAILURE } else { error };
+                    let failure = if error == ERROR_NOT_ENOUGH_MEMORY {
+                        FDIERROR_ALLOC_FAIL
+                    } else {
+                        FDIERROR_TARGET_FILE
+                    };
+                    write_erf(*perf, failure, error as i32);
+                } else {
+                    write_erf(*perf, oper, err_type);
+                }
+            }
         }
     }
 }
 
 enum FdiNotify {
     Guest(usize),
-    ExtractSession,
+    ExtractSession(extract::Destination),
 }
 
 impl FdiNotify {
     unsafe fn call(&self, fdint: i32, fdin: &mut FDINOTIFICATION) -> isize {
         match self {
             FdiNotify::Guest(pfnfdin) => call_fdi_notify(*pfnfdin, fdint, fdin),
-            FdiNotify::ExtractSession => extract_fdi_notify(fdint, fdin as *mut FDINOTIFICATION),
+            FdiNotify::ExtractSession(dest) => match extract_fdi_notify(dest, fdint, fdin) {
+                Ok(result) => result,
+                Err(err) => {
+                    set_last_error(err);
+                    -1
+                }
+            },
         }
     }
 }
@@ -943,6 +967,16 @@ impl FolderDecompState {
                             .next_cab
                             .clone()
                             .ok_or(FDIERROR_CORRUPT_CABINET)?;
+                        if matches!(cb, FdiIo::HostNative { .. }) {
+                            // Native Extract has no path-selection callback. A continuation
+                            // must name a sibling, with no truncation of the source directory.
+                            let name = &next_name[..next_name.len() - 1];
+                            if cab_path_str.len() >= CB_MAX_CAB_PATH || !extract::valid_member(name)
+                                || name.contains(&b'/') || name.contains(&b'\\')
+                            {
+                                return Err(FDIERROR_CORRUPT_CABINET);
+                            }
+                        }
                         let mut next_disk = cur.hdr.next_disk.clone().unwrap_or_else(|| vec![0]);
                         let mut user_path = [0u8; CB_MAX_CAB_PATH];
                         let copy_len = cab_path_str.len().min(CB_MAX_CAB_PATH - 1);
@@ -977,6 +1011,9 @@ impl FolderDecompState {
                                 MSVC_S_IREAD | MSVC_S_IWRITE,
                             );
                             if next_hf == -1 {
+                                if matches!(cb, FdiIo::HostNative { .. }) {
+                                    return Err(FDIERROR_CABINET_NOT_FOUND);
+                                }
                                 fdin.fdie = FDIERROR_CABINET_NOT_FOUND;
                                 if notify.call(FDINT_NEXT_CABINET, &mut fdin) == -1 {
                                     return Err(FDIERROR_USER_ABORT);
@@ -985,6 +1022,9 @@ impl FolderDecompState {
                             }
                             let Some(next_hdr) = fdi_parse_header(cb, next_hf, false) else {
                                 cb.call_close(next_hf);
+                                if matches!(cb, FdiIo::HostNative { .. }) {
+                                    return Err(FDIERROR_NOT_A_CABINET);
+                                }
                                 fdin.fdie = FDIERROR_NOT_A_CABINET;
                                 if notify.call(FDINT_NEXT_CABINET, &mut fdin) == -1 {
                                     return Err(FDIERROR_USER_ABORT);
@@ -995,6 +1035,9 @@ impl FolderDecompState {
                                 || next_hdr.info.iCabinet != prev_icab.wrapping_add(1)
                             {
                                 cb.call_close(next_hf);
+                                if matches!(cb, FdiIo::HostNative { .. }) {
+                                    return Err(FDIERROR_WRONG_CABINET);
+                                }
                                 fdin.fdie = FDIERROR_WRONG_CABINET;
                                 if notify.call(FDINT_NEXT_CABINET, &mut fdin) == -1 {
                                     return Err(FDIERROR_USER_ABORT);
@@ -1155,7 +1198,9 @@ unsafe fn fdi_copy_impl(
     );
     if cab_hf == -1 {
         cb.set_error(FDIERROR_CABINET_NOT_FOUND, 0);
-        set_last_error(ERROR_FILE_NOT_FOUND);
+        if matches!(cb, FdiIo::Guest(_)) || crate::teb::last_error() == ERROR_SUCCESS {
+            set_last_error(ERROR_FILE_NOT_FOUND);
+        }
         return FALSE;
     }
 
@@ -1164,7 +1209,7 @@ unsafe fn fdi_copy_impl(
         return FALSE;
     };
 
-    let (folders, files) = match fdi_read_folders_and_files(cb, cab_hf, &hdr) {
+    let (folders, mut files) = match fdi_read_folders_and_files(cb, cab_hf, &hdr) {
         Ok(v) => v,
         Err(e) => {
             cb.call_close(cab_hf);
@@ -1172,6 +1217,16 @@ unsafe fn fdi_copy_impl(
             return FALSE;
         }
     };
+
+    // Validate the entire native extraction plan before opening any output.
+    // Guest FDICopy leaves name selection and handling to its caller.
+    if let FdiNotify::ExtractSession(target) = notify {
+        if let Err((operation, error)) = target.prepare(&mut files, &folders) {
+            cb.call_close(cab_hf);
+            cb.set_error(operation, error as i32);
+            return FALSE;
+        }
+    }
 
     // Initial fdintCABINET_INFO notification
     let mut empty = [0u8; 1];
@@ -1345,6 +1400,13 @@ unsafe fn fdi_copy_impl(
             cb.set_error(FDIERROR_USER_ABORT, 0);
             result = FALSE;
             break;
+        }
+        if let FdiNotify::ExtractSession(target) = notify {
+            if let Err(error) = target.finish(&cabs) {
+                cb.set_error(FDIERROR_TARGET_FILE, error as i32);
+                result = FALSE;
+                break;
+            }
         }
     }
 
@@ -2320,6 +2382,9 @@ unsafe fn extract_fdi_read(hf: isize, pv: *mut c_void, cb: u32) -> u32 {
 unsafe fn extract_fdi_write(hf: isize, pv: *mut c_void, cb: u32) -> u32 {
     let mut written = 0u32;
     if crate::kernel32::file::WriteFile(hf as HANDLE, pv as *const c_void, cb, &mut written, std::ptr::null_mut()) != FALSE {
+        if written != cb {
+            set_last_error(ERROR_GEN_FAILURE);
+        }
         written
     } else {
         u32::MAX
@@ -2334,79 +2399,73 @@ unsafe fn extract_fdi_seek(hf: isize, dist: i32, seektype: i32) -> i32 {
     crate::kernel32::file::SetFilePointer(hf as HANDLE, dist, std::ptr::null_mut(), seektype as u32) as i32
 }
 
-unsafe fn extract_fdi_notify(fdint: i32, pfdin: *mut FDINOTIFICATION) -> isize {
-    let fdin = std::ptr::read_unaligned(pfdin);
+// Based on Wine 12.0-rc2 dlls/cabinet/cabinet_main.c fdi_notify_extract.
+// Copyright 2002 Patrik Stridvall. SPDX-License-Identifier: LGPL-2.1-or-later
+// Use a directory anchored to the guest mount and report all output failures.
+unsafe fn extract_fdi_notify(target: &extract::Destination, fdint: i32, fdin: &FDINOTIFICATION) -> Result<isize, u32> {
     let sess = fdin.pv as *mut SESSION;
     if sess.is_null() {
-        return -1;
+        return Err(ERROR_INVALID_PARAMETER);
     }
     match fdint {
         FDINT_COPY_FILE => {
-            let dest_arr = std::ptr::read_unaligned(std::ptr::addr_of!((*sess).Destination));
-            let dest_dir = cstr_bytes_to_string(&dest_arr);
             let rel_name = from_ansi(fdin.psz1);
-            let full_win = if dest_dir.ends_with('\\') || dest_dir.ends_with('/') {
-                format!("{dest_dir}{rel_name}")
-            } else {
-                format!("{dest_dir}\\{rel_name}")
-            };
             let prev_sz = std::ptr::read_unaligned(std::ptr::addr_of!((*sess).FileSize));
             std::ptr::write_unaligned(std::ptr::addr_of_mut!((*sess).FileSize), prev_sz.wrapping_add(fdin.cb));
 
             let op = std::ptr::read_unaligned(std::ptr::addr_of!((*sess).Operation));
+            let mut node = target.node(&rel_name);
             if (op & EXTRACT_FILLFILELIST) != 0 {
-                let node = crate::heap::alloc(std::mem::size_of::<FILELIST>(), true) as *mut FILELIST;
-                if !node.is_null() {
-                    let name_buf = crate::heap::alloc(rel_name.len() + 1, true) as *mut u8;
-                    if !name_buf.is_null() {
-                        std::ptr::copy_nonoverlapping(rel_name.as_bytes().as_ptr(), name_buf, rel_name.len());
-                    }
-                    let prev_head = std::ptr::read_unaligned(std::ptr::addr_of!((*sess).FileList));
-                    std::ptr::write_unaligned(
-                        node,
-                        FILELIST {
-                            FileName: name_buf,
-                            next: prev_head,
-                            DoExtract: TRUE,
-                        },
-                    );
-                    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*sess).FileList), node);
-                    let prev_cnt = std::ptr::read_unaligned(std::ptr::addr_of!((*sess).FileCount));
-                    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*sess).FileCount), prev_cnt + 1);
+                let dest = target.display.trim_end_matches(['\\', '/']);
+                let full_win = format!("{dest}\\{rel_name}");
+                let mut current = [0u8; 260];
+                if full_win.len() >= current.len() {
+                    return Err(ERROR_INVALID_NAME);
                 }
-                let mut cur_buf = [0u8; 260];
-                let copy_n = full_win.len().min(cur_buf.len() - 1);
-                cur_buf[..copy_n].copy_from_slice(&full_win.as_bytes()[..copy_n]);
-                std::ptr::write_unaligned(std::ptr::addr_of_mut!((*sess).CurrentFile), cur_buf);
-            }
-
-            if (op & EXTRACT_EXTRACTFILES) != 0 {
-                if let Some(parent) = crate::path::to_host(&full_win).as_deref().and_then(|p| p.parent()) {
-                    let _ = std::fs::create_dir_all(parent);
+                current[..full_win.len()].copy_from_slice(full_win.as_bytes());
+                let count = std::ptr::addr_of_mut!((*sess).FileCount);
+                let next_count = count.read_unaligned().checked_add(1).ok_or(ERROR_INVALID_DATA)?;
+                node = crate::heap::alloc(std::mem::size_of::<FILELIST>(), true) as *mut FILELIST;
+                if node.is_null() {
+                    return Err(ERROR_NOT_ENOUGH_MEMORY);
                 }
-                let mut full_z = full_win.into_bytes();
-                full_z.push(0);
-                let h = crate::kernel32::file::CreateFileA(
-                    full_z.as_ptr(),
-                    0xC000_0000,
-                    0,
-                    std::ptr::null_mut(),
-                    2, // CREATE_ALWAYS
-                    0x80,
-                    std::ptr::null_mut(),
-                );
-                if h == INVALID_HANDLE_VALUE { 0 } else { h as isize }
-            } else {
-                0
+                let name_buf = crate::heap::alloc(rel_name.len() + 1, true) as *mut u8;
+                if name_buf.is_null() {
+                    crate::heap::free(node.cast());
+                    return Err(ERROR_NOT_ENOUGH_MEMORY);
+                }
+                std::ptr::copy_nonoverlapping(rel_name.as_ptr(), name_buf, rel_name.len());
+                let head = std::ptr::addr_of_mut!((*sess).FileList);
+                node.write_unaligned(FILELIST {
+                    FileName: name_buf,
+                    next: head.read_unaligned(),
+                    DoExtract: TRUE,
+                });
+                head.write_unaligned(node);
+                count.write_unaligned(next_count);
+                std::ptr::addr_of_mut!((*sess).CurrentFile).write_unaligned(current);
             }
+            let Some(handle) = target.create(&rel_name)? else {
+                return Ok(0);
+            };
+            if !node.is_null() {
+                std::ptr::addr_of_mut!((*node).DoExtract).write_unaligned(FALSE);
+            }
+            Ok(handle as isize)
         }
         FDINT_CLOSE_FILE_INFO => {
-            if fdin.hf != 0 && fdin.hf != -1 {
-                crate::handles::close(fdin.hf as HANDLE);
+            let handle = fdin.hf as HANDLE;
+            let flushed = crate::kernel32::file::get_file(handle)
+                .ok_or(ERROR_INVALID_HANDLE)
+                .and_then(|file| file.file().sync_data().map_err(extract::io_error));
+            let closed = crate::handles::close(handle);
+            flushed?;
+            if !closed {
+                return Err(ERROR_INVALID_HANDLE);
             }
-            TRUE as isize
+            Ok(TRUE as isize)
         }
-        _ => 0,
+        _ => Ok(0),
     }
 }
 
@@ -2414,17 +2473,49 @@ pub unsafe extern "win64" fn Extract(dest: *mut SESSION, szCabName: LPCSTR) -> H
     if dest.is_null() || szCabName.is_null() {
         return E_INVALIDARG;
     }
-    let cab = from_ansi(szCabName);
+    extract_session(dest, &from_ansi(szCabName), None)
+}
+
+// Advpack's requested names are matched against this same open cabinet before
+// writing. No second parse, host-side staging tree or unchecked final copy.
+pub(super) fn extract_files(cab: &str, directory: &str, requested: Vec<String>) -> HRESULT {
+    let mut session: SESSION = unsafe { std::mem::zeroed() };
+    if directory.len() >= session.Destination.len() {
+        return E_FAIL;
+    }
+    session.Destination[..directory.len()].copy_from_slice(directory.as_bytes());
+    session.Operation = EXTRACT_EXTRACTFILES;
+    unsafe { extract_session(&mut session, cab, Some(requested)) }
+}
+
+unsafe fn extract_session(dest: *mut SESSION, cab: &str, advpack: Option<Vec<String>>) -> HRESULT {
     let (dir, file) = match cab.rfind(['\\', '/']) {
         Some(pos) => (&cab[..=pos], &cab[pos + 1..]),
-        None => ("", cab.as_str()),
+        None => ("", cab),
     };
-    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*dest).FileSize), 0);
-    let io = FdiIo::HostNative {
-        perf: std::ptr::addr_of_mut!((*dest).Error) as usize,
+    let perf = std::ptr::addr_of_mut!((*dest).Error);
+    perf.write_unaligned(ERF::default());
+    std::ptr::addr_of_mut!((*dest).FileSize).write_unaligned(0);
+    let target = match extract::Destination::from_session(dest, advpack) {
+        Ok(target) => target,
+        Err(error) => {
+            write_erf(perf as usize, FDIERROR_TARGET_FILE, error as i32);
+            return E_FAIL;
+        }
     };
-    let ok = fdi_copy_impl(&io, file, dir, &FdiNotify::ExtractSession, dest as LPVOID);
-    if ok != FALSE { S_OK } else { E_FAIL }
+    let io = FdiIo::HostNative { perf: perf as usize };
+    let ok = fdi_copy_impl(&io, file, dir, &FdiNotify::ExtractSession(target), dest as LPVOID);
+    if ok != FALSE {
+        return S_OK;
+    }
+    // Wine reports the original CreateFile error for a missing cabinet.
+    if perf.read_unaligned().erfOper == FDIERROR_CABINET_NOT_FOUND {
+        let error = crate::teb::last_error();
+        if error != ERROR_SUCCESS {
+            return (0x8007_0000 | (error & 0xffff)) as HRESULT;
+        }
+    }
+    E_FAIL
 }
 
 // ---------------------------------------------------------------------------
@@ -2695,7 +2786,8 @@ pub unsafe extern "win64" fn CloseDecompressor(DecompressorHandle: HANDLE) -> BO
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) use super::extract::tests::cabinet as test_cabinet;
     use super::*;
     use crate::teb::last_error;
 
@@ -3642,6 +3734,7 @@ mod tests {
             assert!(!done_sess.FileList.is_null());
             let node = std::ptr::read_unaligned(done_sess.FileList);
             assert_eq!(from_ansi(node.FileName), "sub\\hello.txt");
+            assert_eq!(node.DoExtract, FALSE);
             crate::heap::free(node.FileName as LPVOID);
             crate::heap::free(done_sess.FileList as LPVOID);
 

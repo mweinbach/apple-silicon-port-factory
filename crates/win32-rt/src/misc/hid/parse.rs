@@ -69,6 +69,9 @@ pub struct ValueCap {
     pub designator_max: u16,
     pub data_index_min: u16,
     pub data_index_max: u16,
+    /// Reserved Global items in force when this Main item was declared.
+    /// Each entry stores the complete short-item prefix and raw payload.
+    pub(super) unknown_globals: Vec<(u8, u32)>,
 }
 
 /// Button caps share the value-cap fields that matter here.
@@ -115,6 +118,7 @@ struct Globals {
     report_size: u32,
     report_id: u8,
     report_count: u32,
+    unknown_globals: Vec<(u8, u32)>,
 }
 
 #[derive(Default)]
@@ -160,6 +164,9 @@ pub fn parse(desc: &[u8]) -> Result<Caps, String> {
                 return Err("truncated long item".into());
             }
             let n = desc[i] as usize;
+            if n > desc.len() - i - 2 {
+                return Err("truncated long item payload".into());
+            }
             i += 2 + n;
             continue;
         }
@@ -258,15 +265,23 @@ pub fn parse(desc: &[u8]) -> Result<Caps, String> {
                     0x4 => g.physical_max = sext(v, size),
                     0x5 => g.unit_exp = v,
                     0x6 => g.unit = v,
-                    0x7 => g.report_size = v,
+                    0x7 => g.report_size = u16::try_from(v).map_err(|_| "report size exceeds HIDP_CAPS")? as u32,
                     0x8 => {
                         g.report_id = v as u8;
                         caps.uses_report_ids = true;
                     }
-                    0x9 => g.report_count = v,
+                    0x9 => g.report_count = u16::try_from(v).map_err(|_| "report count exceeds HIDP_CAPS")? as u32,
                     0xA => stack.push(g.clone()),
                     0xB => g = stack.pop().ok_or("Pop without Push")?,
-                    _ => {}
+                    _ => {
+                        // Unknown Global items have the same lifetime as the
+                        // known ones, including PUSH, POP and tag replacement.
+                        if let Some(item) = g.unknown_globals.iter_mut().find(|(p, _)| *p >> 4 == tag) {
+                            *item = (prefix, v);
+                        } else {
+                            g.unknown_globals.push((prefix, v));
+                        }
+                    }
                 }
             }
             2 => {
@@ -318,7 +333,9 @@ pub fn parse(desc: &[u8]) -> Result<Caps, String> {
     }
     for t in 0..3 {
         let longest = bits.iter().filter(|((tt, _), _)| *tt == t).map(|(_, &b)| b.div_ceil(8)).max();
-        caps.report_len[t] = longest.map(|b| b as u16 + 1).unwrap_or(0);
+        if let Some(bytes) = longest {
+            caps.report_len[t] = u16::try_from(bytes + 1).map_err(|_| "report too large for HIDP_CAPS")?;
+        }
     }
     if caps.link_nodes.is_empty() {
         caps.link_nodes.push(LinkNode::default());
@@ -362,6 +379,7 @@ fn main_item(
         usage_page: g.usage_page,
         report_id: g.report_id,
         bit_field: flags as u16,
+        unknown_globals: g.unknown_globals.clone(),
         link_collection: link,
         link_usage: node.usage,
         link_usage_page: node.usage_page,
@@ -401,6 +419,26 @@ fn main_item(
         if is_array {
             c.array_index_min = 1;
             c.array_index_max = 1 + (c.usage_max - c.usage_min) as u32;
+        } else if is_button {
+            // A variable range may run out of usages before ReportCount.
+            // The last usage then describes all remaining button positions.
+            let prefix = c.usage_max - c.usage_min;
+            if g.report_count > u32::from(prefix) + 1 {
+                if prefix != 0 {
+                    let mut preceding = c.clone();
+                    preceding.usage_max -= 1;
+                    preceding.report_count = prefix;
+                    preceding.total_bits = u32::from(prefix);
+                    out.push(preceding);
+                }
+                c.is_range = false;
+                c.usage_min = c.usage_max;
+                c.report_count -= prefix;
+                c.total_bits = u32::from(c.report_count);
+                cur_bit = cur_bit.saturating_add(u32::from(prefix));
+                c.start_byte = (cur_bit / 8) as u16;
+                c.start_bit = (cur_bit % 8) as u8;
+            }
         }
         out.push(c);
     } else if l.usages.is_empty() {

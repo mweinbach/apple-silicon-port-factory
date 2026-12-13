@@ -219,6 +219,13 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 
 ## Win32, Input & Audio (`crates/win32-rt`, `crates/wwise-audio`)
 
+- [x] **[Refresh the Wine 11.23 binding reference to Wine 12.0-rc2](WINE_BINDINGS.md).**
+      Track changes in x64 export declarations, separate versioned DLL tables, compare the
+      runtime registry with the generated catalog and add guest ABI regression programs.
+- [ ] **Extend guest coverage for the new DLL tables.** Exercise cross-process sharing,
+      hardware-backed input and service-dependent calls on appropriate host configurations.
+      Keep “export resolved” separate from observed behavior.
+
 - [x] **Generic native-module host primitive & honest platform guardrails (`crates/port-manifest`, `crates/win32-rt/src/native_module.rs`, `crates/port-loader`, `docs/ANTICHEAT.md`):**
       Documented local EOS/EAC inventory and external blockers in [ANTICHEAT.md](ANTICHEAT.md);
       added declarative `[native_modules."<guest.dll>"]` manifest routing, RAII `dlopen`/`dlsym`

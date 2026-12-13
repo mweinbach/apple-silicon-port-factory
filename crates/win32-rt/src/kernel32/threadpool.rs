@@ -8,16 +8,19 @@
 //! auto-reset wake event so arming/cancelling/re-arming waits never leaks OS
 //! threads, stacks, or waiter slots.
 
+// Callback completion, timer state and legacy wait/queue adapters follow
+// Wine 12.0-rc2, dlls/ntdll/threadpool.c (Copyright 2006 Robert Shearman,
+// 2014-2016 Sebastian Lackner) and dlls/{kernel32,kernelbase}/sync.c
+// (Copyright 1998 Alexandre Julliard). Adapted portions LGPL-2.1-or-later.
 mod cleanup;
 use cleanup::{Kind, Membership};
 use crate::handles;
 use crate::thread;
 use crate::types::*;
-use std::any::Any;
 use std::cell::Cell;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -117,7 +120,7 @@ fn maybe_spawn_overflow(p: &'static Pool) {
     }
 }
 
-fn submit(job: Job) { submit_for(0, job); }
+pub(crate) fn submit(job: Job) { submit_for(0, job); }
 
 fn cancel_queued(owner: usize, pending: &Pending) -> usize {
     let mut queue = pool().state.lock().unwrap();
@@ -160,12 +163,16 @@ fn enqueue(owner: usize, job: Job, on_enqueue: impl FnOnce()) {
 // Callback instance (SetEventWhenCallbackReturns)
 // ---------------------------------------------------------------------------
 
-const CB_INST_MAGIC: u64 = 0x5450_4342_494E_5354; // "TPCBINST"
-
-#[repr(C)]
+// A callback instance is an opaque, transient token. Only compare a guest
+// token to this thread's live instance, never dereference an untrusted token.
+#[derive(Default)]
 struct CallbackInstance {
-    magic: u64,
-    event_on_return: HANDLE,
+    critical_section: *mut crate::sync::CriticalSection,
+    mutex: HANDLE,
+    semaphore: HANDLE,
+    semaphore_count: u32,
+    event: HANDLE,
+    library: HMODULE,
 }
 
 thread_local! {
@@ -177,65 +184,135 @@ struct CallbackInstanceGuard {
     prev: *mut CallbackInstance,
 }
 
-impl CallbackInstanceGuard {
-    unsafe fn enter(inst: &mut CallbackInstance) -> Self {
-        let ptr = inst as *mut CallbackInstance;
-        let prev = CURRENT_CB_INST.with(|c| c.replace(ptr));
-        Self { inst: ptr, prev }
-    }
-}
-
 impl Drop for CallbackInstanceGuard {
     fn drop(&mut self) {
         CURRENT_CB_INST.with(|c| c.set(self.prev));
-        let ev = unsafe { (*self.inst).event_on_return };
-        if !ev.is_null() {
-            unsafe {
-                crate::kernel32::threads::SetEvent(ev);
+        // Match the cleanup order in tp_object_execute. An unsuccessful
+        // release stops the remaining actions, including module unloading.
+        unsafe {
+            let ci = &*self.inst;
+            if !ci.critical_section.is_null() {
+                crate::sync::LeaveCriticalSection(ci.critical_section);
+            }
+            if !ci.mutex.is_null() && super::threads::ReleaseMutex(ci.mutex) == FALSE {
+                return;
+            }
+            if !ci.semaphore.is_null()
+                && super::threads::ReleaseSemaphore(
+                    ci.semaphore,
+                    ci.semaphore_count as i32,
+                    std::ptr::null_mut(),
+                ) == FALSE
+            {
+                return;
+            }
+            if !ci.event.is_null() && super::threads::SetEvent(ci.event) == FALSE {
+                return;
+            }
+            if !ci.library.is_null() {
+                super::module::FreeLibrary(ci.library);
             }
         }
     }
 }
 
-/// Run a threadpool callback with a live `PTP_CALLBACK_INSTANCE` so
-/// `SetEventWhenCallbackReturns` defers signaling until the callback returns.
 unsafe fn with_callback_instance<F: FnOnce(*mut c_void)>(f: F) {
-    let mut inst = CallbackInstance {
-        magic: CB_INST_MAGIC,
-        event_on_return: std::ptr::null_mut(),
-    };
-    let inst_ptr = &mut inst as *mut CallbackInstance as *mut c_void;
-    let _guard = CallbackInstanceGuard::enter(&mut inst);
-    f(inst_ptr);
+    let mut instance = CallbackInstance::default();
+    let inst = std::ptr::addr_of_mut!(instance);
+    let prev = CURRENT_CB_INST.with(|c| c.replace(inst));
+    let _guard = CallbackInstanceGuard { inst, prev };
+    f(inst.cast());
 }
 
-/// Outstanding-callback counter used by WaitForThreadpool*Callbacks.
+fn on_callback_return(inst: *mut c_void, register: impl FnOnce(&mut CallbackInstance)) {
+    let current = CURRENT_CB_INST.with(Cell::get);
+    if !current.is_null() && current.cast::<c_void>() == inst {
+        // The guard keeps the stack object alive on this thread. Registration
+        // closures only set fields and do not call guest or loader code.
+        unsafe { register(&mut *current) };
+    } else {
+        log::warn!("threadpool completion requested outside the active callback");
+    }
+}
+
+/// Count submitted and running callbacks. Legacy asynchronous teardown can
+/// associate a single event with the last callback, without blocking a worker.
 struct Pending {
-    n: Mutex<usize>,
+    state: Mutex<(usize, Option<Arc<handles::Event>>)>,
     cv: Condvar,
 }
 impl Pending {
     fn new() -> Self {
-        Pending { n: Mutex::new(0), cv: Condvar::new() }
+        Pending {
+            state: Mutex::new((0, None)),
+            cv: Condvar::new(),
+        }
     }
     fn inc(&self) {
-        *self.n.lock().unwrap() += 1;
+        self.state.lock().unwrap().0 += 1;
     }
     fn dec(&self) {
         self.sub(1);
     }
     fn sub(&self, count: usize) {
-        let mut n = self.n.lock().unwrap();
-        *n -= count;
-        if *n == 0 {
+        let mut state = self.state.lock().unwrap();
+        state.0 -= count;
+        if state.0 == 0 {
+            let event = state.1.take();
             self.cv.notify_all();
+            drop(state);
+            if let Some(event) = event {
+                event.set();
+            }
         }
     }
     fn wait_zero(&self) {
-        let mut n = self.n.lock().unwrap();
-        while *n > 0 {
-            n = self.cv.wait(n).unwrap();
+        let mut state = self.state.lock().unwrap();
+        while state.0 > 0 {
+            state = self.cv.wait(state).unwrap();
         }
+    }
+
+    // Call after disarming the registration, so no producer can increment
+    // this count after observing the empty state.
+    fn complete(&self, completion: Completion, pending_if_no_event: bool) -> BOOL {
+        let event = match completion {
+            Completion::Synchronous => {
+                self.wait_zero();
+                return TRUE;
+            }
+            Completion::Asynchronous(event) => event,
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.0 != 0 {
+            state.1 = event;
+            drop(state);
+            return legacy_error(err::ERROR_IO_PENDING);
+        }
+        drop(state);
+        if let Some(event) = event {
+            event.set();
+        } else if pending_if_no_event {
+            // RtlDeleteTimer returns STATUS_PENDING for a NULL event even
+            // when its last callback has completed.
+            return legacy_error(err::ERROR_IO_PENDING);
+        }
+        TRUE
+    }
+}
+
+enum Completion {
+    Synchronous,
+    Asynchronous(Option<Arc<handles::Event>>),
+}
+
+fn completion_event(handle: HANDLE) -> Option<Completion> {
+    if handle == INVALID_HANDLE_VALUE {
+        Some(Completion::Synchronous)
+    } else if handle.is_null() {
+        Some(Completion::Asynchronous(None))
+    } else {
+        handles::get_as::<handles::Event>(handle).map(|e| Completion::Asynchronous(Some(e)))
     }
 }
 
@@ -298,7 +375,11 @@ pub unsafe extern "win64" fn SubmitThreadpoolWork(w: *mut TpWork) {
     if !w.is_null() {
         let work = clone_arc_from_raw(w);
         work.pending.inc();
-        enqueue_work(work, false);
+        if work.membership.is_closing() {
+            work.pending.dec();
+        } else {
+            enqueue_work(work, false);
+        }
     }
 }
 
@@ -348,7 +429,7 @@ pub struct TpTimer {
     generation: AtomicU64,
     /// (period_ms, armed)
     state: Mutex<(u32, bool)>,
-    _owner: Option<Arc<dyn Any + Send + Sync>>,
+    legacy: Option<Arc<LegacyTimerCtx>>,
 }
 
 struct TimerEntry {
@@ -420,6 +501,11 @@ fn fire_timer(tq: &TimerQueue, e: TimerEntry) {
         // `CloseThreadpoolCleanupGroupMembers` / `WaitForThreadpoolTimerCallbacks` cannot
         // disarm the timer and observe `pending == 0` while this firing is being submitted.
         e.timer.pending.inc();
+        if let Some(ctx) = &e.timer.legacy {
+            if let Some(pending) = &ctx.queue_pending {
+                pending.inc();
+            }
+        }
         let period = st.0;
         if period > 0 {
             Some((e.due + Duration::from_millis(period as u64)).max(Instant::now()))
@@ -435,11 +521,20 @@ fn fire_timer(tq: &TimerQueue, e: TimerEntry) {
         if t_arc.generation.load(Ordering::Acquire) == gen {
             unsafe {
                 with_callback_instance(|inst| {
-                    crate::call_guest8(t_arc.cb as usize, inst as u64, t_arc.ctx.0 as u64, raw, 0, 0, 0, 0, 0);
+                    if t_arc.legacy.is_some() {
+                        (t_arc.cb)(inst, t_arc.ctx.0, raw as *mut c_void);
+                    } else {
+                        crate::call_guest8(t_arc.cb as usize, inst as u64, t_arc.ctx.0 as u64, raw, 0, 0, 0, 0, 0);
+                    }
                 });
             }
         }
         t_arc.pending.dec();
+        if let Some(ctx) = &t_arc.legacy {
+            if let Some(pending) = &ctx.queue_pending {
+                pending.dec();
+            }
+        }
     }));
     if let Some(due) = next_due {
         let state = e.timer.state.lock().unwrap();
@@ -449,7 +544,7 @@ fn fire_timer(tq: &TimerQueue, e: TimerEntry) {
     }
 }
 
-fn create_timer_inner(cb: WorkCb, ctx: *mut c_void, membership: Membership, owner: Option<Arc<dyn Any + Send + Sync>>) -> *mut TpTimer {
+fn create_timer_inner(cb: WorkCb, ctx: *mut c_void, membership: Membership, legacy: Option<Arc<LegacyTimerCtx>>) -> *mut TpTimer {
     let obj = Arc::new(TpTimer {
         membership,
         cb,
@@ -457,7 +552,7 @@ fn create_timer_inner(cb: WorkCb, ctx: *mut c_void, membership: Membership, owne
         pending: Pending::new(),
         generation: AtomicU64::new(0),
         state: Mutex::new((0, false)),
-        _owner: owner,
+        legacy,
     });
     let ptr = Arc::into_raw(obj.clone()) as *mut TpTimer;
     obj.membership.register(ptr as usize, Kind::Timer, obj.ctx);
@@ -469,39 +564,68 @@ pub unsafe extern "win64" fn CreateThreadpoolTimer(cb: WorkCb, ctx: *mut c_void,
 }
 
 /// `due`: FILETIME; negative = relative 100ns, positive = absolute UTC; NULL = cancel.
-pub unsafe extern "win64" fn SetThreadpoolTimer(t: *mut TpTimer, due: *const FILETIME, period: u32, _window: u32) {
+pub unsafe extern "win64" fn SetThreadpoolTimer(t: *mut TpTimer, due: *const FILETIME, period: u32, window: u32) {
+    SetThreadpoolTimerEx(t, due, period, window);
+}
+
+/// Return the previous armed state, captured under the same lock that
+/// replaces the deadline. A concurrent rearm must never lose the newer entry.
+pub unsafe extern "win64" fn SetThreadpoolTimerEx(
+    t: *mut TpTimer,
+    due: *const FILETIME,
+    period: u32,
+    _window: u32,
+) -> BOOL {
     if t.is_null() {
-        return;
+        return FALSE;
     }
-    let arc = clone_arc_from_raw(t);
-    let gen = {
-        let mut st = arc.state.lock().unwrap();
-        let gen = arc.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        if due.is_null() {
-            st.1 = false;
-            gen
-        } else {
-            st.0 = period;
-            st.1 = true;
-            gen
-        }
+    let timer = clone_arc_from_raw(t);
+    let next = (!due.is_null()).then(|| filetime_deadline(due.read_unaligned()));
+    schedule_timer(&timer, next, period, false) as BOOL
+}
+
+// FILETIME can express deadlines outside the range of a host Instant.
+// Clamp only those extreme inputs to the last representable host deadline.
+fn filetime_deadline(time: FILETIME) -> Instant {
+    let ticks = time.to_u64() as i64;
+    let relative = if ticks < 0 {
+        ticks.unsigned_abs()
+    } else {
+        (ticks as u64).saturating_sub(now_filetime())
     };
-    let tq = timers();
-    let mut h = tq.heap.lock().unwrap();
-    h.retain(|e| !Arc::ptr_eq(&e.timer, &arc));
-    if !due.is_null() && arc.generation.load(Ordering::Acquire) == gen {
-        let v = std::ptr::read_unaligned(due).to_u64() as i64;
-        let delay = if v < 0 {
-            Duration::from_nanos(v.unsigned_abs().saturating_mul(100))
-        } else if v == 0 {
-            Duration::ZERO
-        } else {
-            let now = now_filetime() as i64;
-            Duration::from_nanos(((v - now).max(0) as u64).saturating_mul(100))
-        };
-        h.push(TimerEntry { due: Instant::now() + delay, timer: arc, generation: gen });
-        tq.cv.notify_all();
+    let now = Instant::now();
+    let deadline = |n: u64| now.checked_add(Duration::new(n / 10_000_000, (n % 10_000_000) as u32 * 100));
+    if let Some(due) = deadline(relative) {
+        return due;
     }
+    let (mut lo, mut hi) = (0, relative);
+    while hi - lo > 1 {
+        let middle = lo + (hi - lo) / 2;
+        if deadline(middle).is_some() { lo = middle; } else { hi = middle; }
+    }
+    deadline(lo).unwrap_or(now)
+}
+
+fn schedule_timer(timer: &Arc<TpTimer>, next: Option<Instant>, period: u32, only_if_armed: bool) -> bool {
+    let tq = timers();
+    let mut state = timer.state.lock().unwrap();
+    let previous = state.1;
+    if next.is_some() && timer.membership.is_closing() {
+        return false;
+    }
+    if only_if_armed && !previous {
+        // RtlUpdateTimer leaves an expired one-shot alone.
+        return false;
+    }
+    let generation = timer.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    *state = (period, next.is_some());
+    let mut heap = tq.heap.lock().unwrap();
+    heap.retain(|e| !Arc::ptr_eq(&e.timer, timer));
+    if let Some(due) = next {
+        heap.push(TimerEntry { due, timer: Arc::clone(timer), generation });
+    }
+    tq.cv.notify_one();
+    previous
 }
 
 pub unsafe extern "win64" fn IsThreadpoolTimerSet(t: *mut TpTimer) -> BOOL {
@@ -516,14 +640,8 @@ pub unsafe extern "win64" fn WaitForThreadpoolTimerCallbacks(t: *mut TpTimer, ca
         return;
     }
     if cancel != 0 {
-        {
-            let mut st = (*t).state.lock().unwrap();
-            (*t).generation.fetch_add(1, Ordering::AcqRel);
-            st.1 = false;
-        }
-        let tq = timers();
-        let ptr = t as *const TpTimer;
-        tq.heap.lock().unwrap().retain(|e| Arc::as_ptr(&e.timer) != ptr);
+        // TpWaitForTimer cancels queued callbacks, not the timer itself.
+        cancel_queued(t as usize, &(*t).pending);
     }
     (*t).pending.wait_zero();
 }
@@ -533,14 +651,7 @@ pub unsafe extern "win64" fn CloseThreadpoolTimer(t: *mut TpTimer) {
         return;
     }
     let arc = Arc::from_raw(t);
-    {
-        let mut st = arc.state.lock().unwrap();
-        arc.generation.fetch_add(1, Ordering::AcqRel);
-        st.1 = false;
-    }
-    let tq = timers();
-    tq.heap.lock().unwrap().retain(|e| !Arc::ptr_eq(&e.timer, &arc));
-    drop(arc);
+    schedule_timer(&arc, None, 0, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -553,7 +664,7 @@ pub struct TpWait {
     ctx: SendPtr,
     pending: Pending,
     generation: AtomicU64,
-    _owner: Option<Arc<dyn Any + Send + Sync>>,
+    legacy: Option<Arc<LegacyWaitCtx>>,
 }
 
 struct ArmedWait {
@@ -569,26 +680,29 @@ struct WaitDispatcher {
 }
 
 fn submit_wait_callback(wait: Arc<TpWait>, generation: u64, res: u32) {
+    if wait.generation.load(Ordering::Acquire) != generation {
+        wait.pending.dec();
+        return;
+    }
     let raw = Arc::as_ptr(&wait) as u64;
     submit_for(raw as usize, Box::new(move || {
         if wait.generation.load(Ordering::Acquire) == generation {
             unsafe {
                 with_callback_instance(|inst| {
-                    crate::call_guest8(
-                        wait.cb as usize,
-                        inst as u64,
-                        wait.ctx.0 as u64,
-                        raw,
-                        res as u64,
-                        0,
-                        0,
-                        0,
-                        0,
-                    );
+                    if wait.legacy.is_some() {
+                        // The legacy trampoline is a host function and forwards
+                        // only the two-argument callback to the guest.
+                        (wait.cb)(inst, wait.ctx.0, raw as *mut c_void, res);
+                    } else {
+                        crate::call_guest8(wait.cb as usize, inst as u64, wait.ctx.0 as u64, raw, res as u64, 0, 0, 0, 0);
+                    }
                 });
             }
         }
         wait.pending.dec();
+        if matches!(&wait.legacy, Some(ctx) if !ctx.once) {
+            wait_dispatcher().wake.set();
+        }
     }));
 }
 
@@ -604,95 +718,72 @@ fn wait_dispatcher() -> &'static WaitDispatcher {
             .spawn(move || {
                 let wake_obj: Arc<dyn handles::KObject> = disp.wake.clone();
                 let mut wait_objs: Vec<Arc<dyn handles::KObject>> = Vec::new();
-                let mut meta: Vec<(usize, u64)> = Vec::new();
-                let mut expired: Vec<(Arc<TpWait>, u64, u32)> = Vec::new();
+                let mut ready = Vec::new();
                 loop {
                     wait_objs.clear();
-                    meta.clear();
-                    expired.clear();
-                    let earliest: Option<Instant>;
+                    wait_objs.push(Arc::clone(&wake_obj));
+                    let mut earliest: Option<Instant> = None;
                     {
                         let mut armed = disp.armed.lock().unwrap();
                         let now = Instant::now();
                         let mut i = 0;
                         while i < armed.len() {
-                            if armed[i].wait.generation.load(Ordering::Acquire) != armed[i].generation {
-                                let removed = armed.swap_remove(i);
-                                removed.wait.pending.dec();
+                            let entry = &armed[i];
+                            if entry.wait.generation.load(Ordering::Acquire) != entry.generation {
+                                armed.swap_remove(i);
                                 continue;
                             }
-                            if armed[i].deadline.is_some_and(|d| d <= now) {
-                                // Poll object once before reporting timeout (e.g. 0ms timeout on already-signaled handle).
-                                let r = handles::wait_for_duration(
-                                    std::slice::from_ref(&armed[i].obj),
-                                    false,
-                                    Some(Duration::ZERO),
-                                    false,
-                                );
-                                let res = match r {
-                                    handles::WaitResult::Object(_) => WAIT_OBJECT_0,
-                                    handles::WaitResult::Abandoned(_) => WAIT_ABANDONED_0,
-                                    handles::WaitResult::Timeout => WAIT_TIMEOUT,
-                                    _ => WAIT_FAILED,
-                                };
-                                let removed = armed.swap_remove(i);
-                                expired.push((removed.wait, removed.generation, res));
+                            // Limit outstanding callbacks from a permanently signaled
+                            // manual-reset event. Returning workers wake us to retry.
+                            let repeat = match &entry.wait.legacy {
+                                Some(ctx) if !ctx.once => Some(ctx.milliseconds),
+                                _ => None,
+                            };
+                            if repeat.is_some() && entry.wait.pending.state.lock().unwrap().0 >= MAX_POOL_WORKERS {
+                                i += 1;
                                 continue;
                             }
-                            i += 1;
-                        }
-                        if expired.is_empty() {
-                            wait_objs.push(Arc::clone(&wake_obj));
-                            let mut min_dl: Option<Instant> = None;
-                            for entry in armed.iter() {
-                                wait_objs.push(Arc::clone(&entry.obj));
-                                meta.push((Arc::as_ptr(&entry.wait) as usize, entry.generation));
-                                if let Some(d) = entry.deadline {
-                                    min_dl = Some(match min_dl {
-                                        Some(cur) => cur.min(d),
-                                        None => d,
-                                    });
+                            // Only consume the target while its live registration
+                            // is protected by the dispatcher lock. An old snapshot
+                            // may wake this loop but cannot consume a semaphore.
+                            let result = handles::wait_for_duration(
+                                std::slice::from_ref(&entry.obj), false, Some(Duration::ZERO), false,
+                            );
+                            let status = match result {
+                                handles::WaitResult::Object(_) => WAIT_OBJECT_0,
+                                handles::WaitResult::Abandoned(_) => WAIT_ABANDONED_0,
+                                handles::WaitResult::Timeout => {
+                                    if entry.deadline.is_none_or(|d| d > now) {
+                                        wait_objs.push(Arc::clone(&entry.obj));
+                                        if let Some(d) = entry.deadline {
+                                            earliest = Some(earliest.map_or(d, |old| old.min(d)));
+                                        }
+                                        i += 1;
+                                        continue;
+                                    }
+                                    WAIT_TIMEOUT
                                 }
+                                _ => WAIT_FAILED,
+                            };
+                            entry.wait.pending.inc();
+                            ready.push((Arc::clone(&entry.wait), entry.generation, status));
+                            if let Some(delay) = repeat {
+                                armed[i].deadline = (delay != INFINITE)
+                                    .then(|| now + Duration::from_millis(delay.into()));
+                                i += 1;
+                            } else {
+                                armed.swap_remove(i);
                             }
-                            earliest = min_dl;
-                        } else {
-                            earliest = None;
                         }
                     }
-                    if !expired.is_empty() {
-                        for (w, gen, res) in expired.drain(..) {
-                            submit_wait_callback(w, gen, res);
+                    if !ready.is_empty() {
+                        for (wait, generation, status) in ready.drain(..) {
+                            submit_wait_callback(wait, generation, status);
                         }
                         continue;
                     }
                     let timeout = earliest.map(|d| d.saturating_duration_since(Instant::now()));
-                    let r = handles::wait_for_duration(&wait_objs, false, timeout, false);
-                    match r {
-                        handles::WaitResult::Object(0) => {
-                            // Wake event signaled (armed list updated).
-                        }
-                        handles::WaitResult::Object(idx) | handles::WaitResult::Abandoned(idx) if idx >= 1 => {
-                            let res = if matches!(r, handles::WaitResult::Abandoned(_)) {
-                                WAIT_ABANDONED_0
-                            } else {
-                                WAIT_OBJECT_0
-                            };
-                            let (target_ptr, target_gen) = meta[idx - 1];
-                            let removed = {
-                                let mut armed = disp.armed.lock().unwrap();
-                                armed
-                                    .iter()
-                                    .position(|e| {
-                                        Arc::as_ptr(&e.wait) as usize == target_ptr && e.generation == target_gen
-                                    })
-                                    .map(|pos| armed.swap_remove(pos))
-                            };
-                            if let Some(entry) = removed {
-                                submit_wait_callback(entry.wait, entry.generation, res);
-                            }
-                        }
-                        _ => {}
-                    }
+                    handles::wait_for_dispatch_change_timeout(&wait_objs, timeout);
                 }
             })
             .expect("spawn win32-tp-wait thread");
@@ -701,35 +792,23 @@ fn wait_dispatcher() -> &'static WaitDispatcher {
 }
 
 fn disarm_wait(disp: &WaitDispatcher, ptr: *const TpWait) {
-    let mut removed_count = 0usize;
-    {
-        let mut armed = disp.armed.lock().unwrap();
-        let mut i = 0;
-        while i < armed.len() {
-            if Arc::as_ptr(&armed[i].wait) == ptr {
-                armed.swap_remove(i);
-                removed_count += 1;
-            } else {
-                i += 1;
-            }
-        }
-    }
-    if removed_count > 0 {
-        for _ in 0..removed_count {
-            unsafe { (*ptr).pending.dec() };
-        }
+    let mut armed = disp.armed.lock().unwrap();
+    let before = armed.len();
+    armed.retain(|entry| Arc::as_ptr(&entry.wait) != ptr);
+    if armed.len() != before {
+        drop(armed);
         disp.wake.set();
     }
 }
 
-fn create_wait_inner(cb: WaitCb, ctx: *mut c_void, membership: Membership, owner: Option<Arc<dyn Any + Send + Sync>>) -> *mut TpWait {
+fn create_wait_inner(cb: WaitCb, ctx: *mut c_void, membership: Membership, legacy: Option<Arc<LegacyWaitCtx>>) -> *mut TpWait {
     let obj = Arc::new(TpWait {
         membership,
         cb,
         ctx: SendPtr(ctx),
         pending: Pending::new(),
         generation: AtomicU64::new(0),
-        _owner: owner,
+        legacy,
     });
     let ptr = Arc::into_raw(obj.clone()) as *mut TpWait;
     obj.membership.register(ptr as usize, Kind::Wait, obj.ctx);
@@ -744,45 +823,28 @@ pub unsafe extern "win64" fn SetThreadpoolWait(w: *mut TpWait, h: HANDLE, timeou
     if w.is_null() {
         return;
     }
-    let arc = clone_arc_from_raw(w);
-    let generation = arc.generation.fetch_add(1, Ordering::AcqRel) + 1;
-    let disp = wait_dispatcher();
-    disarm_wait(disp, w);
-    if h.is_null() {
-        return;
-    }
-    let Some(obj) = handles::get(h) else {
-        log::warn!("SetThreadpoolWait: invalid handle {h:p}");
-        return;
-    };
-    if obj.waitable().is_none() {
-        log::warn!("SetThreadpoolWait: non-waitable handle {h:p}");
-        return;
-    }
-    let deadline = if timeout.is_null() {
+    let wait = clone_arc_from_raw(w);
+    let obj = if h.is_null() {
         None
     } else {
-        let v = std::ptr::read_unaligned(timeout).to_u64() as i64;
-        if v < 0 {
-            Some(Instant::now() + Duration::from_nanos(v.unsigned_abs().saturating_mul(100)))
-        } else if v == 0 {
-            Some(Instant::now())
-        } else {
-            let now = now_filetime() as i64;
-            Some(Instant::now() + Duration::from_nanos(((v - now).max(0) as u64).saturating_mul(100)))
+        let found = handles::get(h).filter(|obj| obj.waitable().is_some());
+        if found.is_none() {
+            log::warn!("SetThreadpoolWait: invalid or non-waitable handle {h:p}");
         }
+        found
     };
-    arc.pending.inc();
-    {
-        let mut armed = disp.armed.lock().unwrap();
-        if arc.generation.load(Ordering::Acquire) == generation {
-            armed.push(ArmedWait { wait: arc, generation, obj, deadline });
-        } else {
-            drop(armed);
-            arc.pending.dec();
-            return;
-        }
+    let deadline = (obj.is_some() && !timeout.is_null()).then(|| filetime_deadline(timeout.read_unaligned()));
+    let disp = wait_dispatcher();
+    let mut armed = disp.armed.lock().unwrap();
+    if wait.membership.is_closing() {
+        return;
     }
+    let generation = wait.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    armed.retain(|entry| !Arc::ptr_eq(&entry.wait, &wait));
+    if let Some(obj) = obj {
+        armed.push(ArmedWait { wait, generation, obj, deadline });
+    }
+    drop(armed);
     disp.wake.set();
 }
 
@@ -791,8 +853,8 @@ pub unsafe extern "win64" fn WaitForThreadpoolWaitCallbacks(w: *mut TpWait, canc
         return;
     }
     if cancel != 0 {
-        (*w).generation.fetch_add(1, Ordering::AcqRel);
-        disarm_wait(wait_dispatcher(), w);
+        // An armed wait may still signal later (Wine ntdll/tests/threadpool.c).
+        cancel_queued(w as usize, &(*w).pending);
     }
     (*w).pending.wait_zero();
 }
@@ -811,23 +873,53 @@ pub unsafe extern "win64" fn CloseThreadpoolWait(w: *mut TpWait) {
 // Callback-instance helpers
 // ---------------------------------------------------------------------------
 
+// Wine keeps the first registration for each type of cleanup action.
 pub unsafe extern "win64" fn SetEventWhenCallbackReturns(inst: *mut c_void, ev: HANDLE) {
-    if ev.is_null() {
-        return;
-    }
-    if !inst.is_null() {
-        let ci = inst as *mut CallbackInstance;
-        if std::ptr::read_unaligned(&(*ci).magic) == CB_INST_MAGIC {
-            (*ci).event_on_return = ev;
-            return;
+    on_callback_return(inst, |ci| {
+        if ci.event.is_null() {
+            ci.event = ev;
         }
-    }
-    let cur = CURRENT_CB_INST.with(|c| c.get());
-    if !cur.is_null() {
-        (*cur).event_on_return = ev;
-        return;
-    }
-    log::warn!("SetEventWhenCallbackReturns called outside active threadpool callback");
+    });
+}
+
+pub unsafe extern "win64" fn LeaveCriticalSectionWhenCallbackReturns(
+    inst: *mut c_void,
+    cs: *mut crate::sync::CriticalSection,
+) {
+    on_callback_return(inst, |ci| {
+        if ci.critical_section.is_null() {
+            ci.critical_section = cs;
+        }
+    });
+}
+
+pub unsafe extern "win64" fn ReleaseMutexWhenCallbackReturns(inst: *mut c_void, mutex: HANDLE) {
+    on_callback_return(inst, |ci| {
+        if ci.mutex.is_null() {
+            ci.mutex = mutex;
+        }
+    });
+}
+
+pub unsafe extern "win64" fn ReleaseSemaphoreWhenCallbackReturns(
+    inst: *mut c_void,
+    semaphore: HANDLE,
+    count: u32,
+) {
+    on_callback_return(inst, |ci| {
+        if ci.semaphore.is_null() {
+            ci.semaphore = semaphore;
+            ci.semaphore_count = count;
+        }
+    });
+}
+
+pub(super) fn free_library_on_return(inst: *mut c_void, module: HMODULE) {
+    on_callback_return(inst, |ci| {
+        if ci.library.is_null() {
+            ci.library = module;
+        }
+    });
 }
 
 pub unsafe extern "win64" fn CallbackMayRunLong(_inst: *mut c_void) -> BOOL {
@@ -873,7 +965,47 @@ type WaitOrTimerCb = unsafe extern "win64" fn(*mut c_void, u8);
 struct LegacyTimerCtx {
     cb: WaitOrTimerCb,
     param: SendPtr,
-    tp_timer: AtomicPtr<TpTimer>,
+    queue: usize,
+    queue_pending: Option<Arc<Pending>>,
+}
+
+struct LegacyWaitCtx {
+    cb: WaitOrTimerCb,
+    param: SendPtr,
+    object: Arc<dyn handles::KObject>,
+    milliseconds: u32,
+    once: bool,
+}
+
+// Legacy handles are opaque to guests. Look them up before taking any Arc
+// ownership so repeated cancellation and arbitrary guest values cannot turn
+// into raw-pointer dereferences. Queue operations and admission serialize
+// here. No waits or guest calls take place under this mutex.
+struct LegacyHandles {
+    next: usize,
+    queues: BTreeMap<usize, Arc<Pending>>,
+    timers: BTreeMap<usize, Arc<TpTimer>>,
+    waits: BTreeMap<usize, Arc<TpWait>>,
+}
+
+impl LegacyHandles {
+    fn new_handle(&mut self) -> usize {
+        let id = self.next;
+        self.next += 4;
+        id
+    }
+}
+
+static LEGACY: Mutex<LegacyHandles> = Mutex::new(LegacyHandles {
+    next: 0x10001,
+    queues: BTreeMap::new(),
+    timers: BTreeMap::new(),
+    waits: BTreeMap::new(),
+});
+
+fn legacy_error(error: u32) -> BOOL {
+    crate::teb::set_last_error(error);
+    FALSE
 }
 
 unsafe extern "win64" fn legacy_timer_trampoline(_inst: *mut c_void, ctx: *mut c_void, _timer: *mut c_void) {
@@ -882,12 +1014,33 @@ unsafe extern "win64" fn legacy_timer_trampoline(_inst: *mut c_void, ctx: *mut c
 }
 
 pub unsafe extern "win64" fn CreateTimerQueue() -> HANDLE {
-    Box::into_raw(Box::new(0u64)) as HANDLE
+    let mut registry = thread::defer_lock(&LEGACY);
+    let id = registry.new_handle();
+    registry.queues.insert(id, Arc::new(Pending::new()));
+    id as HANDLE
 }
 
 pub unsafe extern "win64" fn CreateTimerQueueTimer(
     out_timer: *mut HANDLE,
-    _timer_queue: HANDLE,
+    timer_queue: HANDLE,
+    callback: Option<WaitOrTimerCb>,
+    parameter: *mut c_void,
+    due_time: u32,
+    period: u32,
+    flags: u32,
+) -> BOOL {
+    let ok = create_legacy_timer_inner(out_timer, timer_queue, callback, parameter, due_time, period, flags);
+    if ok == FALSE && !out_timer.is_null() {
+        out_timer.write_unaligned(std::ptr::null_mut());
+    }
+    ok
+}
+
+// Nt callers preserve the output on failure. Publish the successful handle
+// before arming, so even a zero-delay guest callback can safely retrieve it.
+pub(crate) unsafe fn create_legacy_timer_inner(
+    out_timer: *mut HANDLE,
+    timer_queue: HANDLE,
     callback: Option<WaitOrTimerCb>,
     parameter: *mut c_void,
     due_time: u32,
@@ -895,27 +1048,35 @@ pub unsafe extern "win64" fn CreateTimerQueueTimer(
     _flags: u32,
 ) -> BOOL {
     if out_timer.is_null() {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return legacy_error(err::ERROR_INVALID_PARAMETER);
     }
     let Some(cb) = callback else {
-        std::ptr::write_unaligned(out_timer, std::ptr::null_mut());
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return legacy_error(err::ERROR_INVALID_PARAMETER);
     };
+    let mut registry = thread::defer_lock(&LEGACY);
+    let queue = timer_queue as usize;
+    let queue_pending = registry.queues.get(&queue).cloned();
+    if queue != 0 && queue_pending.is_none() {
+        return legacy_error(err::ERROR_INVALID_HANDLE);
+    }
     let ctx = Arc::new(LegacyTimerCtx {
         cb,
         param: SendPtr(parameter),
-        tp_timer: AtomicPtr::new(std::ptr::null_mut()),
+        queue,
+        queue_pending,
     });
     let ctx_ptr = Arc::as_ptr(&ctx) as *mut c_void;
-    let owner: Arc<dyn std::any::Any + Send + Sync> = ctx.clone();
-    let tp = create_timer_inner(legacy_timer_trampoline, ctx_ptr, Membership::default(), Some(owner));
-    ctx.tp_timer.store(tp, Ordering::Release);
-    let due_100ns = -((due_time as i64) * 10_000);
-    let ft = FILETIME::from_u64(due_100ns as u64);
-    SetThreadpoolTimer(tp, &ft, period, 0);
-    std::ptr::write_unaligned(out_timer, Arc::into_raw(ctx) as HANDLE);
+    let timer = Arc::from_raw(create_timer_inner(
+        legacy_timer_trampoline,
+        ctx_ptr,
+        Membership::default(),
+        Some(ctx),
+    ));
+    let id = registry.new_handle();
+    out_timer.write_unaligned(id as HANDLE);
+    let due = Instant::now() + Duration::from_millis(due_time.into());
+    schedule_timer(&timer, Some(due), period, false);
+    registry.timers.insert(id, timer);
     TRUE
 }
 
@@ -926,63 +1087,111 @@ pub unsafe extern "win64" fn ChangeTimerQueueTimer(
     period: u32,
 ) -> BOOL {
     if timer.is_null() {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return legacy_error(err::ERROR_INVALID_PARAMETER);
     }
-    let ctx = &*(timer as *const LegacyTimerCtx);
-    let tp = ctx.tp_timer.load(Ordering::Acquire);
-    let due_100ns = -((due_time as i64) * 10_000);
-    let ft = FILETIME::from_u64(due_100ns as u64);
-    SetThreadpoolTimer(tp, &ft, period, 0);
+    // Wine kernel32/tests/sync.c mixes default and non-default queue
+    // arguments. Like RtlUpdateTimer, use the timer's actual queue.
+    let registry = thread::defer_lock(&LEGACY);
+    let Some(timer) = registry.timers.get(&(timer as usize)) else {
+        return legacy_error(err::ERROR_INVALID_HANDLE);
+    };
+    let due = Instant::now() + Duration::from_millis(due_time.into());
+    schedule_timer(timer, Some(due), period, true);
     TRUE
 }
 
 pub unsafe extern "win64" fn DeleteTimerQueueTimer(
     _timer_queue: HANDLE,
     timer: HANDLE,
-    completion_event: HANDLE,
+    completion: HANDLE,
 ) -> BOOL {
-    if !timer.is_null() {
-        let ctx = Arc::from_raw(timer as *const LegacyTimerCtx);
-        let tp = ctx.tp_timer.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !tp.is_null() {
-            SetThreadpoolTimer(tp, std::ptr::null(), 0, 0);
-            if completion_event as usize == usize::MAX {
-                WaitForThreadpoolTimerCallbacks(tp, TRUE);
-            }
-            CloseThreadpoolTimer(tp);
-        }
-        drop(ctx);
+    if timer.is_null() {
+        return legacy_error(err::ERROR_INVALID_PARAMETER);
     }
-    if !completion_event.is_null() && completion_event as usize != usize::MAX {
-        crate::kernel32::threads::SetEvent(completion_event);
-    }
-    TRUE
+    let Some(event) = completion_event(completion) else {
+        return legacy_error(err::ERROR_INVALID_HANDLE);
+    };
+    let mut registry = thread::defer_lock(&LEGACY);
+    let Some(timer) = registry.timers.remove(&(timer as usize)) else {
+        return legacy_error(err::ERROR_INVALID_HANDLE);
+    };
+    schedule_timer(&timer, None, 0, false);
+    drop(registry);
+    timer.pending.complete(event, true)
 }
 
-pub unsafe extern "win64" fn DeleteTimerQueueEx(timer_queue: HANDLE, completion_event: HANDLE) -> BOOL {
-    if !timer_queue.is_null() {
-        drop(Box::from_raw(timer_queue as *mut u64));
-    }
-    if !completion_event.is_null() && completion_event as usize != usize::MAX {
-        crate::kernel32::threads::SetEvent(completion_event);
-    }
-    TRUE
+pub unsafe extern "win64" fn CancelTimerQueueTimer(queue: HANDLE, timer: HANDLE) -> BOOL {
+    DeleteTimerQueueTimer(queue, timer, std::ptr::null_mut())
+}
+
+pub unsafe extern "win64" fn DeleteTimerQueueEx(timer_queue: HANDLE, completion: HANDLE) -> BOOL {
+    let Some(event) = completion_event(completion) else {
+        return legacy_error(err::ERROR_INVALID_HANDLE);
+    };
+    let mut registry = thread::defer_lock(&LEGACY);
+    let Some(pending) = registry.queues.remove(&(timer_queue as usize)) else {
+        return legacy_error(err::ERROR_INVALID_HANDLE);
+    };
+    registry.timers.retain(|_, timer| {
+        if matches!(&timer.legacy, Some(ctx) if ctx.queue == timer_queue as usize) {
+            schedule_timer(timer, None, 0, false);
+            false
+        } else {
+            true
+        }
+    });
+    drop(registry);
+    // Also includes callbacks whose individual timer was previously
+    // deleted asynchronously, preserving the queue's lifetime guarantee.
+    pending.complete(event, true)
 }
 
 pub unsafe extern "win64" fn DeleteTimerQueue(timer_queue: HANDLE) -> BOOL {
     DeleteTimerQueueEx(timer_queue, std::ptr::null_mut())
 }
 
-struct LegacyWaitCtx {
-    cb: WaitOrTimerCb,
-    param: SendPtr,
-    tp_wait: AtomicPtr<TpWait>,
+pub unsafe extern "win64" fn RegisterWaitForSingleObjectEx(
+    object: HANDLE,
+    callback: Option<WaitOrTimerCb>,
+    context: *mut c_void,
+    milliseconds: u32,
+    flags: u32,
+) -> HANDLE {
+    let mut registered = std::ptr::null_mut();
+    RegisterWaitForSingleObject(
+        &mut registered,
+        object,
+        callback,
+        context,
+        milliseconds,
+        flags,
+    );
+    registered
+}
+
+fn arm_legacy_wait(wait: &Arc<TpWait>) {
+    let Some(ctx) = &wait.legacy else { return; };
+    let generation = wait.generation.load(Ordering::Acquire);
+    let disp = wait_dispatcher();
+    let mut armed = disp.armed.lock().unwrap();
+    if wait.generation.load(Ordering::Acquire) != generation {
+        return;
+    }
+    let deadline = (ctx.milliseconds != INFINITE)
+        .then(|| Instant::now() + Duration::from_millis(ctx.milliseconds.into()));
+    armed.push(ArmedWait {
+        wait: Arc::clone(wait),
+        generation,
+        obj: Arc::clone(&ctx.object),
+        deadline,
+    });
+    drop(armed);
+    disp.wake.set();
 }
 
 unsafe extern "win64" fn legacy_wait_trampoline(_inst: *mut c_void, ctx: *mut c_void, _wait: *mut c_void, wait_result: u32) {
     let c = &*(ctx as *const LegacyWaitCtx);
-    let timed_out = (wait_result == WAIT_TIMEOUT) as u8;
+    let timed_out = (wait_result != WAIT_OBJECT_0) as u8;
     crate::call_guest8(c.cb as usize, c.param.0 as u64, timed_out as u64, 0, 0, 0, 0, 0, 0);
 }
 
@@ -992,56 +1201,73 @@ pub unsafe extern "win64" fn RegisterWaitForSingleObject(
     callback: Option<WaitOrTimerCb>,
     context: *mut c_void,
     milliseconds: u32,
-    _flags: u32,
+    flags: u32,
 ) -> BOOL {
+    let ok = register_wait_inner(out_new_wait_object, object, callback, context, milliseconds, flags);
+    if ok == FALSE && !out_new_wait_object.is_null() {
+        out_new_wait_object.write_unaligned(std::ptr::null_mut());
+    }
+    ok
+}
+
+// Nt callers preserve the output on failure. Publish the successful handle
+// before arming, so even a zero-delay guest callback can safely retrieve it.
+pub(crate) unsafe fn register_wait_inner(
+    out_new_wait_object: *mut HANDLE,
+    object: HANDLE,
+    callback: Option<WaitOrTimerCb>,
+    context: *mut c_void,
+    milliseconds: u32,
+    flags: u32,
+) -> BOOL {
+    const WT_EXECUTEONLYONCE: u32 = 8;
     if out_new_wait_object.is_null() {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return legacy_error(err::ERROR_INVALID_PARAMETER);
     }
     let Some(cb) = callback else {
-        std::ptr::write_unaligned(out_new_wait_object, std::ptr::null_mut());
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return legacy_error(err::ERROR_INVALID_PARAMETER);
+    };
+    let Some(object) = handles::get(object).filter(|obj| obj.waitable().is_some()) else {
+        return legacy_error(err::ERROR_INVALID_HANDLE);
     };
     let ctx = Arc::new(LegacyWaitCtx {
         cb,
         param: SendPtr(context),
-        tp_wait: AtomicPtr::new(std::ptr::null_mut()),
+        object,
+        milliseconds,
+        once: flags & WT_EXECUTEONLYONCE != 0,
     });
     let ctx_ptr = Arc::as_ptr(&ctx) as *mut c_void;
-    let owner: Arc<dyn std::any::Any + Send + Sync> = ctx.clone();
-    let tp = create_wait_inner(legacy_wait_trampoline, ctx_ptr, Membership::default(), Some(owner));
-    ctx.tp_wait.store(tp, Ordering::Release);
-    let ft;
-    let p_ft = if milliseconds == INFINITE {
-        std::ptr::null()
-    } else {
-        let rel_100ns = -((milliseconds as i64) * 10_000);
-        ft = FILETIME::from_u64(rel_100ns as u64);
-        &ft as *const FILETIME
-    };
-    SetThreadpoolWait(tp, object, p_ft);
-    std::ptr::write_unaligned(out_new_wait_object, Arc::into_raw(ctx) as HANDLE);
+    let wait = Arc::from_raw(create_wait_inner(
+        legacy_wait_trampoline,
+        ctx_ptr,
+        Membership::default(),
+        Some(ctx),
+    ));
+    let mut registry = thread::defer_lock(&LEGACY);
+    let id = registry.new_handle();
+    out_new_wait_object.write_unaligned(id as HANDLE);
+    arm_legacy_wait(&wait);
+    registry.waits.insert(id, wait);
     TRUE
 }
 
-pub unsafe extern "win64" fn UnregisterWaitEx(wait_handle: HANDLE, completion_event: HANDLE) -> BOOL {
-    if !wait_handle.is_null() {
-        let ctx = Arc::from_raw(wait_handle as *const LegacyWaitCtx);
-        let tp = ctx.tp_wait.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !tp.is_null() {
-            SetThreadpoolWait(tp, std::ptr::null_mut(), std::ptr::null());
-            if completion_event as usize == usize::MAX {
-                WaitForThreadpoolWaitCallbacks(tp, TRUE);
-            }
-            CloseThreadpoolWait(tp);
-        }
-        drop(ctx);
+pub unsafe extern "win64" fn UnregisterWaitEx(wait_handle: HANDLE, completion: HANDLE) -> BOOL {
+    let Some(event) = completion_event(completion) else {
+        return legacy_error(err::ERROR_INVALID_HANDLE);
+    };
+    let Some(wait) = thread::defer_lock(&LEGACY)
+        .waits
+        .remove(&(wait_handle as usize))
+    else {
+        return legacy_error(err::ERROR_INVALID_HANDLE);
+    };
+    wait.generation.fetch_add(1, Ordering::AcqRel);
+    disarm_wait(wait_dispatcher(), Arc::as_ptr(&wait));
+    if matches!(&event, Completion::Synchronous) {
+        cancel_queued(Arc::as_ptr(&wait) as usize, &wait.pending);
     }
-    if !completion_event.is_null() && completion_event as usize != usize::MAX {
-        crate::kernel32::threads::SetEvent(completion_event);
-    }
-    TRUE
+    wait.pending.complete(event, false)
 }
 
 pub unsafe extern "win64" fn UnregisterWait(wait_handle: HANDLE) -> BOOL {
@@ -1191,7 +1417,10 @@ pub unsafe extern "win64" fn CreateThreadpoolIo(
 
 pub unsafe extern "win64" fn StartThreadpoolIo(pio: *mut TpIo) {
     if !pio.is_null() {
-        (*pio).state.lock().unwrap().pending_io += 1;
+        let mut state = (*pio).state.lock().unwrap();
+        if !(*pio).membership.is_closing() {
+            state.pending_io += 1;
+        }
     }
 }
 
@@ -1242,6 +1471,317 @@ pub unsafe extern "win64" fn CloseThreadpoolIo(pio: *mut TpIo) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_shutdown_detaches_pending_io_and_prevents_callback_rearming() {
+        use crate::kernel32::file::{handle_has_completion_sink, CreatePipe};
+        use crate::kernel32::threads::{CloseHandle, CreateEventW};
+        use std::ptr::{null, null_mut};
+        unsafe extern "win64" fn timer_cb(_: HANDLE, _: HANDLE, _: HANDLE) {}
+        unsafe extern "win64" fn wait_cb(_: HANDLE, _: HANDLE, _: HANDLE, _: u32) {}
+        unsafe extern "win64" fn io_cb(_: HANDLE, _: HANDLE, _: HANDLE, _: u32, _: usize, _: HANDLE) {}
+        unsafe {
+            let group = CreateThreadpoolCleanupGroup();
+            let mut raw = [0u8; 73];
+            let env = raw.as_mut_ptr().add(1);
+            env.cast::<u32>().write_unaligned(3);
+            env.add(16).cast::<HANDLE>().write_unaligned(group);
+            let mut rd = null_mut();
+            let mut wr = null_mut();
+            assert_eq!(CreatePipe(&mut rd, &mut wr, null_mut(), 0), TRUE);
+            let source = CreateEventW(null_mut(), TRUE, FALSE, null());
+            let timer = CreateThreadpoolTimer(timer_cb, null_mut(), env.cast());
+            let wait = CreateThreadpoolWait(wait_cb, null_mut(), env.cast());
+            let io = CreateThreadpoolIo(rd, io_cb as *const c_void, null_mut(), env.cast());
+            assert!(!io.is_null());
+            // Keep test-only references, just as an executing callback does.
+            let timer_ref = clone_arc_from_raw(timer);
+            let wait_ref = clone_arc_from_raw(wait);
+            let io_ref = clone_arc_from_raw(io);
+            SetThreadpoolWait(wait, source, null());
+            StartThreadpoolIo(io);
+            assert_eq!(io_ref.state.lock().unwrap().pending_io, 1);
+            CloseThreadpoolCleanupGroupMembers(group, TRUE, null_mut());
+            assert!(!handle_has_completion_sink(rd));
+            assert!(!io_ref.dispatch_completion(0, 0, 0));
+            StartThreadpoolIo(io);
+            assert!(io_ref.state.lock().unwrap().is_idle());
+            assert!(timer_ref.membership.is_closing() && wait_ref.membership.is_closing());
+            let far = FILETIME::from_u64((-600_000_000i64) as u64);
+            SetThreadpoolTimer(timer, &far, 0, 0);
+            SetThreadpoolWait(wait, source, null());
+            assert_eq!(IsThreadpoolTimerSet(timer), FALSE);
+            assert!(!wait_dispatcher()
+                .armed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| Arc::ptr_eq(&entry.wait, &wait_ref)));
+            CloseThreadpoolCleanupGroup(group);
+            for handle in [rd, wr, source] {
+                assert_eq!(CloseHandle(handle), TRUE);
+            }
+        }
+    }
+
+    #[test]
+    fn unregistered_wait_cannot_consume_a_later_auto_reset_signal() {
+        use crate::kernel32::threads::{CloseHandle, CreateEventW, SetEvent, WaitForSingleObject};
+        use std::ptr::{null, null_mut};
+        unsafe extern "win64" fn unused(_: HANDLE, _: u8) {}
+        unsafe {
+            let source = CreateEventW(null_mut(), FALSE, FALSE, null());
+            for _ in 0..64 {
+                let registration =
+                    RegisterWaitForSingleObjectEx(source, Some(unused), null_mut(), INFINITE, 8);
+                assert!(!registration.is_null());
+                assert_eq!(UnregisterWaitEx(registration, INVALID_HANDLE_VALUE), TRUE);
+                assert_eq!(SetEvent(source), TRUE);
+                assert_eq!(WaitForSingleObject(source, 0), WAIT_OBJECT_0);
+            }
+            assert_eq!(CloseHandle(source), TRUE);
+        }
+    }
+
+    #[test]
+    fn callback_cleanup_is_deferred_first_registration_wins_and_failures_stop_cleanup() {
+        use super::super::threads::{CloseHandle, CreateEventW, CreateSemaphoreW, WaitForSingleObject};
+        use std::ptr::{null, null_mut};
+        unsafe {
+            let semaphore = CreateSemaphoreW(null_mut(), 0, 3, null());
+            let first = CreateEventW(null_mut(), TRUE, FALSE, null());
+            let second = CreateEventW(null_mut(), TRUE, FALSE, null());
+            assert!(!semaphore.is_null() && !first.is_null() && !second.is_null());
+            let mut bytes = [0u8; 48];
+            let cs = bytes.as_mut_ptr().add(1).cast::<crate::sync::CriticalSection>();
+            crate::sync::InitializeCriticalSection(cs);
+            crate::sync::EnterCriticalSection(cs);
+            with_callback_instance(|inst| {
+                SetEventWhenCallbackReturns(1usize as HANDLE, second);
+                SetEventWhenCallbackReturns(inst, first);
+                SetEventWhenCallbackReturns(inst, second);
+                ReleaseSemaphoreWhenCallbackReturns(inst, semaphore, 2);
+                ReleaseSemaphoreWhenCallbackReturns(inst, semaphore, 1);
+                LeaveCriticalSectionWhenCallbackReturns(inst, cs);
+                assert_eq!(WaitForSingleObject(first, 0), WAIT_TIMEOUT);
+                assert_eq!(WaitForSingleObject(semaphore, 0), WAIT_TIMEOUT);
+                assert_eq!(bytes.as_ptr().add(13).cast::<i32>().read_unaligned(), 1);
+            });
+            assert_eq!(bytes.as_ptr().add(13).cast::<i32>().read_unaligned(), 0);
+            crate::sync::DeleteCriticalSection(cs);
+            assert_eq!(WaitForSingleObject(first, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(second, 0), WAIT_TIMEOUT);
+            assert_eq!(WaitForSingleObject(semaphore, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(semaphore, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(semaphore, 0), WAIT_TIMEOUT);
+            with_callback_instance(|inst| {
+                ReleaseMutexWhenCallbackReturns(inst, INVALID_HANDLE_VALUE);
+                SetEventWhenCallbackReturns(inst, second);
+            });
+            assert_eq!(WaitForSingleObject(second, 0), WAIT_TIMEOUT);
+            for handle in [first, second, semaphore] {
+                assert_eq!(CloseHandle(handle), TRUE);
+            }
+        }
+    }
+
+    #[test]
+    fn set_timer_ex_returns_previous_state_for_unaligned_deadline_and_cancel() {
+        unsafe extern "win64" fn unused(_: *mut c_void, _: *mut c_void, _: *mut c_void) {}
+        unsafe {
+            let timer = CreateThreadpoolTimer(unused, std::ptr::null_mut(), std::ptr::null_mut());
+            let mut raw = [0u8; 9];
+            let due = raw.as_mut_ptr().add(1).cast::<FILETIME>();
+            due.write_unaligned(FILETIME::from_u64((-600_000_000i64) as u64));
+            assert_eq!(SetThreadpoolTimerEx(timer, due, 0, 0), FALSE);
+            assert_eq!(IsThreadpoolTimerSet(timer), TRUE);
+            WaitForThreadpoolTimerCallbacks(timer, TRUE);
+            assert_eq!(IsThreadpoolTimerSet(timer), TRUE);
+            assert_eq!(SetThreadpoolTimerEx(timer, due, 250, 0), TRUE);
+            assert_eq!(SetThreadpoolTimerEx(timer, std::ptr::null(), 0, 0), TRUE);
+            assert_eq!(SetThreadpoolTimerEx(timer, std::ptr::null(), 0, 0), FALSE);
+            assert_eq!(IsThreadpoolTimerSet(timer), FALSE);
+            CloseThreadpoolTimer(timer);
+        }
+    }
+
+    #[test]
+    fn legacy_timer_delete_defers_both_timer_and_queue_completion() {
+        use super::super::threads::{CloseHandle, CreateEventW, SetEvent, WaitForSingleObject};
+        use std::ptr::{null, null_mut};
+        unsafe extern "win64" fn blocking(ctx: *mut c_void, timed_out: u8) {
+            let [entered, release] = ctx.cast::<[HANDLE; 2]>().read_unaligned();
+            if timed_out != 0 {
+                SetEvent(entered);
+                WaitForSingleObject(release, 5_000);
+            }
+        }
+        unsafe {
+            let entered = CreateEventW(null_mut(), TRUE, FALSE, null());
+            let release = CreateEventW(null_mut(), TRUE, FALSE, null());
+            let timer_done = CreateEventW(null_mut(), TRUE, FALSE, null());
+            let queue_done = CreateEventW(null_mut(), TRUE, FALSE, null());
+            let mut context = [entered, release];
+            let q = CreateTimerQueue();
+            let mut buf = [0x55u8; 10];
+            let out = buf.as_mut_ptr().add(1).cast::<HANDLE>();
+            assert_eq!(
+                CreateTimerQueueTimer(
+                    out,
+                    q,
+                    Some(blocking),
+                    context.as_mut_ptr().cast(),
+                    60_000,
+                    0,
+                    0
+                ),
+                TRUE
+            );
+            let timer = out.read_unaligned();
+            assert_eq!((buf[0], buf[9]), (0x55, 0x55));
+            assert_eq!(ChangeTimerQueueTimer(null_mut(), timer, 0, 0), TRUE);
+            assert_eq!(WaitForSingleObject(entered, 5_000), WAIT_OBJECT_0);
+            assert_eq!(DeleteTimerQueueTimer(q, timer, timer_done), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_IO_PENDING);
+            assert_eq!(DeleteTimerQueueEx(q, queue_done), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_IO_PENDING);
+            assert_eq!(WaitForSingleObject(timer_done, 0), WAIT_TIMEOUT);
+            assert_eq!(WaitForSingleObject(queue_done, 0), WAIT_TIMEOUT);
+            assert_eq!(SetEvent(release), TRUE);
+            assert_eq!(WaitForSingleObject(timer_done, 5_000), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(queue_done, 5_000), WAIT_OBJECT_0);
+            assert_eq!(CancelTimerQueueTimer(q, timer), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(DeleteTimerQueue(q), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            for h in [entered, release, timer_done, queue_done] {
+                CloseHandle(h);
+            }
+        }
+    }
+
+    #[test]
+    fn timer_queue_deletion_cancels_members_and_preserves_default_queue() {
+        use std::ptr::null_mut;
+        unsafe extern "win64" fn unused(_: *mut c_void, _: u8) {}
+        unsafe {
+            let q = CreateTimerQueue();
+            let mut member = null_mut();
+            let mut default = null_mut();
+            assert_eq!(
+                CreateTimerQueueTimer(&mut member, q, Some(unused), null_mut(), 60_000, 0, 0),
+                TRUE
+            );
+            assert_eq!(
+                CreateTimerQueueTimer(
+                    &mut default,
+                    null_mut(),
+                    Some(unused),
+                    null_mut(),
+                    60_000,
+                    0,
+                    0
+                ),
+                TRUE
+            );
+            assert_eq!(DeleteTimerQueueEx(q, INVALID_HANDLE_VALUE), TRUE);
+            assert_eq!(ChangeTimerQueueTimer(null_mut(), member, 0, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(
+                CreateTimerQueueTimer(&mut member, q, Some(unused), null_mut(), 60_000, 0, 0),
+                FALSE
+            );
+            assert!(member.is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(ChangeTimerQueueTimer(null_mut(), default, 60_000, 0), TRUE);
+            assert_eq!(CancelTimerQueueTimer(null_mut(), default), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_IO_PENDING);
+            assert_eq!(
+                DeleteTimerQueueTimer(null_mut(), default, INVALID_HANDLE_VALUE),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(DeleteTimerQueue(null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+        }
+    }
+
+    #[test]
+    fn legacy_wait_rearms_and_defers_completion_while_running() {
+        use super::super::threads::{CloseHandle, CreateEventW, SetEvent, WaitForSingleObject};
+        use std::ptr::{null, null_mut};
+        unsafe extern "win64" fn blocking(ctx: *mut c_void, timed_out: u8) {
+            let [entered, release] = ctx.cast::<[HANDLE; 2]>().read_unaligned();
+            if timed_out == 0 {
+                SetEvent(entered);
+                WaitForSingleObject(release, 5_000);
+            }
+        }
+        unsafe {
+            let source = CreateEventW(null_mut(), FALSE, FALSE, null());
+            let entered = CreateEventW(null_mut(), FALSE, FALSE, null());
+            let release = CreateEventW(null_mut(), TRUE, FALSE, null());
+            let complete = CreateEventW(null_mut(), TRUE, FALSE, null());
+            let mut context = [entered, release];
+            let mut buf = [0xa5u8; 10];
+            let out = buf.as_mut_ptr().add(1).cast::<HANDLE>();
+            assert_eq!(
+                RegisterWaitForSingleObject(
+                    out,
+                    source,
+                    Some(blocking),
+                    context.as_mut_ptr().cast(),
+                    INFINITE,
+                    0
+                ),
+                TRUE
+            );
+            let wait = out.read_unaligned();
+            assert_eq!((buf[0], buf[9]), (0xa5, 0xa5));
+            assert_eq!(SetEvent(source), TRUE);
+            assert_eq!(WaitForSingleObject(entered, 5_000), WAIT_OBJECT_0);
+            // A second signal can enter another callback before the first returns.
+            assert_eq!(SetEvent(source), TRUE);
+            assert_eq!(WaitForSingleObject(entered, 5_000), WAIT_OBJECT_0);
+            assert_eq!(UnregisterWaitEx(wait, complete), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_IO_PENDING);
+            assert_eq!(WaitForSingleObject(complete, 0), WAIT_TIMEOUT);
+            assert_eq!(SetEvent(release), TRUE);
+            assert_eq!(WaitForSingleObject(complete, 5_000), WAIT_OBJECT_0);
+            assert_eq!(UnregisterWait(wait), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(UnregisterWait(null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            for h in [source, entered, release, complete] {
+                CloseHandle(h);
+            }
+        }
+    }
+
+    #[test]
+    fn register_wait_ex_reports_errors_and_dispatches_signaled_object() {
+        use super::super::threads::{CloseHandle, CreateEventW, SetEvent, WaitForSingleObject};
+        use std::ptr::{null, null_mut};
+        unsafe extern "win64" fn callback(ctx: *mut c_void, timed_out: u8) {
+            if timed_out == 0 {
+                SetEvent(ctx);
+            }
+        }
+        unsafe {
+            let source = CreateEventW(null_mut(), FALSE, TRUE, null());
+            let done = CreateEventW(null_mut(), TRUE, FALSE, null());
+            assert!(RegisterWaitForSingleObjectEx(source, None, done, 0, 8).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert!(RegisterWaitForSingleObjectEx(null_mut(), Some(callback), done, 0, 8).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            let wait = RegisterWaitForSingleObjectEx(source, Some(callback), done, INFINITE, 8);
+            assert!(!wait.is_null());
+            assert_eq!(WaitForSingleObject(done, 5_000), WAIT_OBJECT_0);
+            assert_eq!(UnregisterWaitEx(wait, INVALID_HANDLE_VALUE), TRUE);
+            assert_eq!(CloseHandle(source), TRUE);
+            assert_eq!(CloseHandle(done), TRUE);
+        }
+    }
 
     #[test]
     fn threadpool_io_lifecycle() {
@@ -1440,10 +1980,11 @@ mod tests {
 
     #[test]
     fn set_threadpool_wait_cancel_rearm_no_leak() {
-        use crate::kernel32::threads::{CloseHandle, CreateEventW, ResetEvent, SetEvent};
+        use crate::kernel32::threads::{CloseHandle, CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
         use std::sync::atomic::AtomicU32;
 
         struct WaitCtx {
+            complete: usize,
             count: AtomicU32,
             last_res: AtomicU32,
         }
@@ -1456,10 +1997,13 @@ mod tests {
             let c = &*(ctx as *const WaitCtx);
             c.last_res.store(wait_res, Ordering::Release);
             c.count.fetch_add(1, Ordering::AcqRel);
+            SetEvent(c.complete as HANDLE);
         }
 
         unsafe {
+            let complete = CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
             let ctx = Box::new(WaitCtx {
+                complete: complete as usize,
                 count: AtomicU32::new(0),
                 last_res: AtomicU32::new(u32::MAX),
             });
@@ -1478,7 +2022,12 @@ mod tests {
 
             // Real signaled trigger.
             SetThreadpoolWait(w, ev, std::ptr::null());
+            // Neither drain waits for a future signal or cancels the armed
+            // registration. Synchronize on the callback before draining it.
+            WaitForThreadpoolWaitCallbacks(w, FALSE);
+            WaitForThreadpoolWaitCallbacks(w, TRUE);
             assert_eq!(SetEvent(ev), TRUE);
+            assert_eq!(WaitForSingleObject(complete, 5_000), WAIT_OBJECT_0);
             WaitForThreadpoolWaitCallbacks(w, FALSE);
             assert_eq!(ctx.count.load(Ordering::Acquire), 1);
             assert_eq!(ctx.last_res.load(Ordering::Acquire), WAIT_OBJECT_0);
@@ -1487,12 +2036,14 @@ mod tests {
             assert_eq!(ResetEvent(ev), TRUE);
             let rel = FILETIME::from_u64((-100_000i64) as u64);
             SetThreadpoolWait(w, ev, &rel);
+            assert_eq!(WaitForSingleObject(complete, 5_000), WAIT_OBJECT_0);
             WaitForThreadpoolWaitCallbacks(w, FALSE);
             assert_eq!(ctx.count.load(Ordering::Acquire), 2);
             assert_eq!(ctx.last_res.load(Ordering::Acquire), WAIT_TIMEOUT);
 
             CloseThreadpoolWait(w);
             assert_eq!(CloseHandle(ev), TRUE);
+            assert_eq!(CloseHandle(complete), TRUE);
         }
     }
 

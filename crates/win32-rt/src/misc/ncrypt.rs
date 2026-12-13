@@ -24,13 +24,19 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "BCryptDuplicateHash", ptr: crate::Ptr(bcrypt::BCryptDuplicateHash as *const ()) },
     crate::Export { name: "BCryptDuplicateKey", ptr: crate::Ptr(bcrypt::BCryptDuplicateKey as *const ()) },
     crate::Export { name: "BCryptEncrypt", ptr: crate::Ptr(bcrypt::BCryptEncrypt as *const ()) },
+    crate::Export { name: "BCryptEnumAlgorithms", ptr: crate::Ptr(bcrypt::BCryptEnumAlgorithms as *const ()) },
+    crate::Export { name: "BCryptEnumProviders", ptr: crate::Ptr(bcrypt::BCryptEnumProviders as *const ()) },
+    crate::Export { name: "BCryptEnumRegisteredProviders", ptr: crate::Ptr(bcrypt::BCryptEnumRegisteredProviders as *const ()) },
     crate::Export { name: "BCryptExportKey", ptr: crate::Ptr(bcrypt::BCryptExportKey as *const ()) },
     crate::Export { name: "BCryptFinalizeKeyPair", ptr: crate::Ptr(bcrypt::BCryptFinalizeKeyPair as *const ()) },
     crate::Export { name: "BCryptFinishHash", ptr: crate::Ptr(bcrypt::BCryptFinishHash as *const ()) },
+    crate::Export { name: "BCryptFreeBuffer", ptr: crate::Ptr(bcrypt::BCryptFreeBuffer as *const ()) },
     crate::Export { name: "BCryptGenRandom", ptr: crate::Ptr(bcrypt::BCryptGenRandom as *const ()) },
     crate::Export { name: "BCryptGenerateKeyPair", ptr: crate::Ptr(bcrypt::BCryptGenerateKeyPair as *const ()) },
     crate::Export { name: "BCryptGenerateSymmetricKey", ptr: crate::Ptr(bcrypt::BCryptGenerateSymmetricKey as *const ()) },
+    crate::Export { name: "BCryptGetFipsAlgorithmMode", ptr: crate::Ptr(bcrypt::BCryptGetFipsAlgorithmMode as *const ()) },
     crate::Export { name: "BCryptGetProperty", ptr: crate::Ptr(bcrypt::BCryptGetProperty as *const ()) },
+    crate::Export { name: "BCryptHash", ptr: crate::Ptr(bcrypt::BCryptHash as *const ()) },
     crate::Export { name: "BCryptHashData", ptr: crate::Ptr(bcrypt::BCryptHashData as *const ()) },
     crate::Export { name: "BCryptImportKey", ptr: crate::Ptr(bcrypt::BCryptImportKey as *const ()) },
     crate::Export { name: "BCryptImportKeyPair", ptr: crate::Ptr(bcrypt::BCryptImportKeyPair as *const ()) },
@@ -161,7 +167,7 @@ const KDF_GENERIC_PARAMETER: u32 = 0x11;
 const KDF_HKDF_SALT: u32 = 0x13;
 const KDF_HKDF_INFO: u32 = 0x14;
 
-const MS_KEY_STORAGE_PROVIDER: &str = "Microsoft Software Key Storage Provider";
+pub(super) const MS_KEY_STORAGE_PROVIDER: &str = "Microsoft Software Key Storage Provider";
 
 // ---------------------------------------------------------------------------
 // Win64 ABI structs
@@ -3024,6 +3030,21 @@ mod tests {
     #[repr(C)]
     struct BcryptPkcs1PaddingInfo {
         psz_alg_id: *const u16,
+    }
+
+    #[test]
+    fn primitive_provider_forwards_are_registered() {
+        for name in [
+            "BCryptEnumAlgorithms",
+            "BCryptEnumProviders",
+            "BCryptEnumRegisteredProviders",
+            "BCryptFreeBuffer",
+            "BCryptGetFipsAlgorithmMode",
+            "BCryptHash",
+        ] {
+            assert!(crate::lookup("ncrypt.dll", name).is_some(), "missing {name}");
+            assert!(crate::lookup("bcrypt.dll", name).is_some(), "missing {name}");
+        }
     }
 
     #[test]

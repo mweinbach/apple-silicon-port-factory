@@ -1,4 +1,6 @@
 // Ported from Wine 11.23 dlls/dmusic/ (LGPL-2.1-or-later)
+// Master clock handling adapted from Wine 12.0-rc2 dlls/dmusic/{dmusic.c,tests/dmusic.c}.
+// Copyright (C) 2003-2004 Rok Mandeljc, 2012 Christian Costa (LGPL-2.1-or-later).
 //
 // DirectMusic Core (`dmusic.dll`):
 //   CLSID_DirectMusic           -> IDirectMusic8 / IDirectMusic2 / IDirectMusic
@@ -12,7 +14,7 @@ pub(crate) mod common;
 
 use crate::com::{
     com_add_ref, com_release, qi_helper, read_guid, register_vtable, register_vtable_once,
-    write_guid, write_null_out, ComObj, Guid, IID_IUnknown,
+    write_guid, write_null_out, ComObj, ComPtr, Guid, IID_IUnknown,
 };
 use crate::misc::dmusic::common::{
     create_reference_clock, dmus_get_class_object, read_istream_all, safe_com_addref,
@@ -20,7 +22,7 @@ use crate::misc::dmusic::common::{
     DmusBufferDesc, DmusClockInfo8, DmusObjectDesc, DmusPortCaps, DmusPortParams8,
     DmusSynthStats8, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, CLSID_DirectMusic,
     CLSID_DirectMusicCollection, CLSID_DirectMusicSynth, DMUS_E_BUFFER_FULL,
-    DMUS_E_INVALIDPATCH, DMUS_E_INVALID_DOWNLOADID, DMUS_E_NOT_FOUND,
+    DMUS_E_INVALIDPATCH, DMUS_E_INVALID_DOWNLOADID, DMUS_E_NOT_FOUND, DMUS_E_NO_MASTER_CLOCK,
     GUID_KSDATAFORMAT_SUBTYPE_MIDI, GUID_SystemClock, IID_IDirectMusic, IID_IDirectMusic2,
     IID_IDirectMusic8, IID_IDirectMusicBuffer, IID_IDirectMusicCollection,
     IID_IDirectMusicDownload, IID_IDirectMusicDownloadedInstrument, IID_IDirectMusicInstrument,
@@ -33,7 +35,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -1114,19 +1116,16 @@ unsafe extern "win64" fn port_thru_channel(
 
 struct DirectMusicInner {
     master_clock_guid: Guid,
-    master_clock: usize,
+    master_clock: Arc<ComPtr>,
     dsound: usize,
     active: bool,
 }
 
 impl Drop for DirectMusicInner {
     fn drop(&mut self) {
-        let clk = self.master_clock as *mut c_void;
         let ds = self.dsound as *mut c_void;
-        self.master_clock = 0;
         self.dsound = 0;
         unsafe {
-            safe_com_release(clk);
             safe_com_release(ds);
         }
     }
@@ -1157,7 +1156,7 @@ fn dm_vtbl() -> *const usize {
 pub(crate) unsafe fn create_dmusic_qi(riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     let inner = Mutex::new(DirectMusicInner {
         master_clock_guid: GUID_SystemClock,
-        master_clock: create_reference_clock() as usize,
+        master_clock: Arc::new(ComPtr::from_raw(create_reference_clock()).expect("native clock")),
         dsound: 0,
         active: false,
     });
@@ -1268,6 +1267,8 @@ unsafe extern "win64" fn dm_create_port(
     S_OK
 }
 
+const GUID_DirectSoundClock: Guid = crate::com::guid("58d58420-71b4-11d1-a74c-0000f875ac12");
+
 unsafe extern "win64" fn dm_enum_master_clock(
     this: *mut ComObj<Mutex<DirectMusicInner>>,
     dw_index: u32,
@@ -1277,24 +1278,27 @@ unsafe extern "win64" fn dm_enum_master_clock(
         return E_INVALIDARG;
     }
     if lp_clock_info.is_null() {
-        return E_POINTER;
+        return E_INVALIDARG;
     }
-    if dw_index > 0 {
-        return S_FALSE;
-    }
+    let (guid, name) = match dw_index {
+        0 => (GUID_SystemClock, "System Clock"),
+        1 => (GUID_DirectSoundClock, "DirectSound Clock"),
+        _ => return S_FALSE,
+    };
     let sz = ptr::read_unaligned(lp_clock_info as *const u32) as usize;
     let full = std::mem::size_of::<DmusClockInfo8>();
-    if sz < full - 4 {
+    let legacy = std::mem::offset_of!(DmusClockInfo8, dw_flags);
+    if sz != legacy && sz < full {
         return E_INVALIDARG;
     }
     let mut info = DmusClockInfo8 {
         dw_size: sz as u32,
         ct_type: 0, // DMUS_CLOCK_SYSTEM
-        guid_clock: GUID_SystemClock,
+        guid_clock: guid,
         wsz_description: [0; 128],
         dw_flags: 0,
     };
-    write_wstr_slice(&mut info.wsz_description, "System Clock");
+    write_wstr_slice(&mut info.wsz_description, name);
     ptr::copy_nonoverlapping(
         &info as *const DmusClockInfo8 as *const u8,
         lp_clock_info as *mut u8,
@@ -1313,14 +1317,16 @@ unsafe extern "win64" fn dm_get_master_clock(
     }
     let (g, clk) = {
         let st = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
-        (st.master_clock_guid, st.master_clock as *mut c_void)
+        (st.master_clock_guid, st.master_clock.clone())
     };
     if !pguid_clock.is_null() {
         write_guid(pguid_clock, g);
     }
     if !pp_ref_clock.is_null() {
-        safe_com_addref(clk);
-        ptr::write_unaligned(pp_ref_clock, clk);
+        // Pin the clock across a concurrent SetExternalMasterClock without
+        // invoking guest AddRef under the DirectMusic lock.
+        safe_com_addref(clk.as_ptr());
+        ptr::write_unaligned(pp_ref_clock, clk.as_ptr());
     }
     S_OK
 }
@@ -1335,8 +1341,18 @@ unsafe extern "win64" fn dm_set_master_clock(
     let Some(g) = read_guid(rguid_clock) else {
         return E_POINTER;
     };
-    let mut st = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
-    st.master_clock_guid = g;
+    if g != GUID_SystemClock {
+        // Enumerator metadata alone does not supply a DirectSound clock.
+        return if g == GUID_DirectSoundClock { DMUS_E_NO_MASTER_CLOCK } else { DMUS_E_NOT_FOUND };
+    }
+    let old = {
+        let mut st = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.master_clock_guid == g { return S_OK; }
+        let Some(clock) = ComPtr::from_raw(create_reference_clock()) else { return E_OUTOFMEMORY; };
+        st.master_clock_guid = g;
+        std::mem::replace(&mut st.master_clock, Arc::new(clock))
+    };
+    drop(old);
     S_OK
 }
 
@@ -1392,18 +1408,13 @@ unsafe extern "win64" fn dm_set_external_master_clock(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    if p_clock.is_null() {
-        return E_POINTER;
-    }
-    safe_com_addref(p_clock);
+    let Some(clock) = ComPtr::retain(p_clock) else { return E_POINTER; };
     let old = {
         let mut st = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = st.master_clock as *mut c_void;
-        st.master_clock = p_clock as usize;
         st.master_clock_guid = Guid::ZERO;
-        prev
+        std::mem::replace(&mut st.master_clock, Arc::new(clock))
     };
-    safe_com_release(old);
+    drop(old);
     S_OK
 }
 
@@ -1744,6 +1755,73 @@ mod tests {
     use super::*;
     use crate::com::{com_call_release, IID_IClassFactory};
     use crate::misc::dmusic::common::call_slot;
+
+    #[test]
+    fn master_clock_uses_qpc_and_enumerates_clockinfo7_and_8() {
+        unsafe {
+            let mut raw = ptr::null_mut();
+            assert_eq!(create_dmusic_qi(&IID_IDirectMusic8, &mut raw), S_OK);
+            let dm = ComPtr::from_raw(raw).unwrap();
+            let this = dm.as_ptr().cast();
+            assert_eq!(dm_enum_master_clock(this, 0, ptr::null_mut()), E_INVALIDARG);
+            let mut data = [0xccu8; 286];
+            let info = data.as_mut_ptr().add(1).cast::<DmusClockInfo8>();
+            assert_eq!(std::mem::offset_of!(DmusClockInfo8, dw_flags), 280);
+            assert_eq!(std::mem::size_of::<DmusClockInfo8>(), 284);
+            for (index, id, text) in [(0, GUID_SystemClock, "System Clock"),
+                (1, GUID_DirectSoundClock, "DirectSound Clock")] {
+                data.fill(0xcc);
+                info.cast::<u32>().write_unaligned(280);
+                assert_eq!(call_slot(dm.as_ptr(), 6, index, info as u64, 0, 0, 0, 0, 0) as HRESULT, S_OK);
+                let value = info.read_unaligned();
+                assert_eq!(value.guid_clock, id);
+                assert_eq!(value.ct_type, 0);
+                assert_eq!(value.dw_flags, 0xcccc_cccc);
+                let name: Vec<_> = text.encode_utf16().chain([0]).collect();
+                assert_eq!(&value.wsz_description[..name.len()], &name);
+                info.cast::<u32>().write_unaligned(284);
+                assert_eq!(dm_enum_master_clock(this, index as u32, info), S_OK);
+                assert_eq!(info.read_unaligned().dw_flags, 0);
+                assert_eq!((data[0], data[285]), (0xcc, 0xcc));
+            }
+            info.cast::<u32>().write_unaligned(279);
+            let original = data;
+            assert_eq!(dm_enum_master_clock(this, 0, info), E_INVALIDARG);
+            assert_eq!(dm_enum_master_clock(this, 2, info), S_FALSE);
+            assert_eq!(data, original);
+
+            let mut guid = Guid::ZERO;
+            assert_eq!(dm_get_master_clock(this, &mut guid, &mut raw), S_OK);
+            assert_eq!(guid, GUID_SystemClock);
+            let clock = ComPtr::from_raw(raw).unwrap();
+            assert_eq!(dm_set_master_clock(this, &Guid::ZERO), DMUS_E_NOT_FOUND);
+            assert_eq!(dm_set_master_clock(this, &GUID_DirectSoundClock), DMUS_E_NO_MASTER_CLOCK);
+            assert_eq!(dm_get_master_clock(this, ptr::null_mut(), &mut raw), S_OK);
+            assert_eq!(raw, clock.as_ptr());
+            com_call_release(raw);
+
+            let time = data.as_mut_ptr().add(1).cast::<i64>();
+            let before = crate::kernel32::time::interrupt_time_100ns() as i64;
+            assert_eq!(call_slot(clock.as_ptr(), 3, time as u64, 0, 0, 0, 0, 0, 0) as HRESULT, S_OK);
+            let first = time.read_unaligned();
+            let hr = call_slot(clock.as_ptr(), 3, time as u64, 0, 0, 0, 0, 0, 0) as HRESULT;
+            let second = time.read_unaligned();
+            let after = crate::kernel32::time::interrupt_time_100ns() as i64;
+            assert!(before <= first && first <= second && second <= after);
+            assert_eq!(hr, if first == second { S_FALSE } else { S_OK });
+
+            let external = ComPtr::from_raw(create_reference_clock()).unwrap();
+            assert_eq!(dm_set_external_master_clock(this, external.as_ptr()), S_OK);
+            assert_eq!(dm_get_master_clock(this, &mut guid, &mut raw), S_OK);
+            assert_eq!((guid, raw), (Guid::ZERO, external.as_ptr()));
+            com_call_release(raw);
+            assert_eq!(dm_set_master_clock(this, &GUID_SystemClock), S_OK);
+            assert_eq!(dm_get_master_clock(this, &mut guid, &mut raw), S_OK);
+            assert_eq!(guid, GUID_SystemClock);
+            assert_ne!(raw, external.as_ptr());
+            com_call_release(raw);
+        }
+    }
 
     #[test]
     fn dmusic_ports_buffer_and_collection() {

@@ -99,23 +99,33 @@ pub struct MemExtendedParameter {
 }
 
 pub unsafe fn parse_extended_alignment(ext: *const c_void, count: u32) -> Result<usize, u32> {
-    if count == 0 || ext.is_null() {
+    if count == 0 {
         return Ok(GRANULARITY);
     }
-    let params = std::slice::from_raw_parts(ext as *const MemExtendedParameter, count as usize);
+    if ext.is_null() || count > 6 {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
     let mut align = GRANULARITY;
-    for p in params {
-        let ty = (p.ty_flags & 0xFF) as u32;
+    let mut seen = 0u32;
+    // Wine 12.0-rc2 dlls/ntdll/unix/virtual.c, get_extended_params.
+    // Neither the descriptor nor the pointed-to requirements need be aligned.
+    for index in 0..count as usize {
+        let p = ext.cast::<MemExtendedParameter>().add(index).read_unaligned();
+        let ty = (p.ty_flags & 0xff) as u32;
+        if !(1..=6).contains(&ty) || seen & (1 << ty) != 0 {
+            return Err(err::ERROR_INVALID_PARAMETER);
+        }
+        seen |= 1 << ty;
         if ty == 1 {
-            // MemExtendedParameterAddressRequirements
-            if p.value != 0 {
-                let req = &*(p.value as *const MemAddressRequirements);
-                if req.alignment != 0 {
-                    if !req.alignment.is_power_of_two() || req.alignment < GRANULARITY {
-                        return Err(err::ERROR_INVALID_PARAMETER);
-                    }
-                    align = req.alignment;
+            if p.value == 0 {
+                return Err(err::ERROR_INVALID_PARAMETER);
+            }
+            let req = (p.value as *const MemAddressRequirements).read_unaligned();
+            if req.alignment != 0 {
+                if !req.alignment.is_power_of_two() || req.alignment < GRANULARITY {
+                    return Err(err::ERROR_INVALID_PARAMETER);
                 }
+                align = req.alignment;
             }
         }
     }
@@ -131,7 +141,7 @@ fn is_writable_prot(prot: u32) -> bool {
 }
 
 #[inline]
-fn validate_page_prot(prot: u32) -> Result<(), u32> {
+pub(super) fn validate_page_prot(prot: u32) -> Result<(), u32> {
     const PAGE_NOCACHE: u32 = 0x200;
     const PAGE_WRITECOMBINE: u32 = 0x400;
     const PAGE_TARGETS_INVALID: u32 = 0x4000_0000;
@@ -177,12 +187,25 @@ struct Seg {
     prot: u32,
 }
 
+// Wine 12.0-rc2 dlls/ntdll/unix/virtual.c, map_view,
+// free_pages_preserve_placeholder, coalesce_placeholders. Copyright 1997,
+// 2002, 2020 Alexandre Julliard. SPDX-License-Identifier: LGPL-2.1-or-later
+// PAGE_NOACCESS alone cannot distinguish a placeholder from an ordinary
+// reservation. Keep provenance in the same locked record as the extent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placeholder {
+    Ordinary,
+    Free,
+    Replaced,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Alloc {
     size: usize,
     prot: u32,
     kind: u32, // MEM_PRIVATE / MEM_IMAGE / MEM_MAPPED
     write_watch: bool,
+    placeholder: Placeholder,
 }
 
 struct VmState {
@@ -489,6 +512,39 @@ unsafe fn apply_range_host_prot(vm: &VmState, start: usize, end: usize, prot: u3
         hp += HOST_PAGE;
     }
     0
+}
+
+/// Check buffers that will be copied with read_guest_io_bytes or
+/// write_guest_io_bytes. A 4 KiB guest page may be accessible only through
+/// the VM's staging path because its enclosing host page has a protected
+/// sibling. This is not sufficient for a direct pointer dereference.
+pub(crate) fn guest_io_accessible(addr: usize, len: usize, write: bool) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = addr.checked_add(len) else { return false };
+    if addr == 0 || end > isize::MAX as usize {
+        return false;
+    }
+    let mut at = addr;
+    while at < end {
+        // The staging predicates answer whether *any* accessible page needs
+        // staging. Limit each query to one guest page so an allowed prefix
+        // cannot mask a guard or a denied suffix in a multi-page output.
+        let chunk = (PAGE - at % PAGE).min(end - at);
+        if inaccessible(at, chunk, write).is_some() {
+            let staged = if write {
+                needs_io_write_staging(at, chunk)
+            } else {
+                needs_io_read_staging(at, chunk)
+            };
+            if !staged {
+                return false;
+            }
+        }
+        at += chunk;
+    }
+    true
 }
 
 /// Returns `true` if `[addr, addr + len)` overlaps any VM-tracked host page whose
@@ -986,7 +1042,7 @@ pub unsafe fn consume_guard_page(fault_addr: usize) -> Option<GuardConsumeResult
 /// reports it as MEM_IMAGE with the given per-range protections.
 pub fn register_image(base: usize, size: usize, ranges: &[(usize, usize, u32)]) {
     let mut vm = vm_lock();
-    vm.allocs.insert(base, Alloc { size, prot: PAGE_EXECUTE_WRITECOPY, kind: MEM_IMAGE, write_watch: false });
+    vm.allocs.insert(base, Alloc { size, prot: PAGE_EXECUTE_WRITECOPY, kind: MEM_IMAGE, write_watch: false, placeholder: Placeholder::Ordinary });
     vm.set_range(base, base + size, MEM_COMMIT, PAGE_READONLY);
     for &(s, e, p) in ranges {
         vm.set_range(s, e, MEM_COMMIT, p);
@@ -1066,7 +1122,7 @@ pub fn update_protection(start: usize, end: usize, prot: u32) {
 pub fn register_mapped_view(base: usize, size: usize, prot: u32) {
     {
         let mut vm = vm_lock();
-        vm.allocs.insert(base, Alloc { size, prot, kind: MEM_MAPPED, write_watch: false });
+        vm.allocs.insert(base, Alloc { size, prot, kind: MEM_MAPPED, write_watch: false, placeholder: Placeholder::Ordinary });
         vm.set_range(base, base + size, MEM_COMMIT, prot);
     }
     if is_exec(prot) {
@@ -1107,6 +1163,9 @@ unsafe fn mmap_reserve(addr: usize, size: usize) -> Option<usize> {
 /// Reserve `size` bytes aligned to `align` (or exactly at `addr` if non-zero).
 unsafe fn reserve_aligned(addr: usize, size: usize, align: usize) -> Option<usize> {
     let align = align.max(GRANULARITY);
+    // Own every host page containing the guest extent. In particular the
+    // trailing munmap must never begin in the last 16 KiB host page.
+    let size = size.checked_add(HOST_PAGE - 1)? & !(HOST_PAGE - 1);
     if addr != 0 {
         let p = mmap_reserve(addr, size)?;
         if p != addr {
@@ -1115,7 +1174,8 @@ unsafe fn reserve_aligned(addr: usize, size: usize, align: usize) -> Option<usiz
         }
         return Some(p);
     }
-    let p = mmap_reserve(0, size + align)?;
+    let reserve_len = size.checked_add(align)?;
+    let p = mmap_reserve(0, reserve_len)?;
     let aligned = (p + align - 1) & !(align - 1);
     if aligned > p {
         libc::munmap(p as *mut c_void, aligned - p);
@@ -1144,7 +1204,7 @@ pub(crate) enum NtVmError {
 }
 
 impl NtVmError {
-    fn to_win32(self) -> u32 {
+    pub(super) fn to_win32(self) -> u32 {
         match self {
             Self::InvalidHandle => err::ERROR_INVALID_HANDLE,
             Self::AccessDenied => err::ERROR_ACCESS_DENIED,
@@ -1219,6 +1279,18 @@ unsafe fn virtual_alloc_aligned_detailed(
     }
     if validate_page_prot(prot).is_err() {
         return Err(NtVmError::InvalidPageProtection);
+    }
+    let placeholder = ty & MEM_RESERVE_PLACEHOLDER != 0;
+    let replace = ty & MEM_REPLACE_PLACEHOLDER != 0;
+    if (placeholder
+        && (prot != PAGE_NOACCESS
+            || ty & MEM_RESERVE == 0
+            || ty & !(MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | MEM_TOP_DOWN) != 0))
+        || (replace
+            && (ty & MEM_RESERVE == 0
+                || ty & !(MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_COMMIT | MEM_WRITE_WATCH | MEM_TOP_DOWN) != 0))
+    {
+        return Err(NtVmError::InvalidParameter);
     }
     if ty & MEM_LARGE_PAGES != 0 {
         // Per Microsoft Learn (VirtualAlloc / Large-Page Support):
@@ -1321,26 +1393,32 @@ unsafe fn virtual_alloc_aligned_detailed(
         HAS_WRITE_WATCH_PAGES.store(true, std::sync::atomic::Ordering::Release);
     }
     let mut vm = vm_lock();
-    if ty & MEM_RESERVE != 0 && ty & MEM_REPLACE_PLACEHOLDER != 0 {
-        // Replace an existing placeholder at `addr` of `size`.
-        if addr == 0 {
-            return Err(NtVmError::ConflictingAddresses);
-        }
+    if replace {
+        let Some((base, old)) = vm.alloc_containing(addr) else {
+            return Err(NtVmError::InvalidParameter);
+        };
         let Some(sz) = size.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1)) else {
             return Err(NtVmError::InvalidParameter);
         };
-        vm.allocs.insert(addr, Alloc { size: sz, prot, kind: MEM_PRIVATE, write_watch });
-        vm.set_range(addr, addr + sz, MEM_RESERVE, 0);
+        if base != addr || sz != old.size {
+            return Err(NtVmError::ConflictingAddresses);
+        }
+        if old.kind != MEM_PRIVATE || old.placeholder != Placeholder::Free {
+            return Err(NtVmError::InvalidParameter);
+        }
         if ty & MEM_COMMIT != 0 {
-            if apply_range_host_prot(&vm, addr, addr + sz, prot, write_watch) != 0 {
+            if apply_range_host_prot(&vm, base, base + sz, prot, write_watch) != 0 {
+                // A multi-page protection change can fail after the first page.
+                host_mprotect(base, sz, libc::PROT_NONE);
                 return Err(NtVmError::InvalidParameter);
             }
-            vm.set_range(addr, addr + sz, MEM_COMMIT, prot);
+            vm.set_range(base, base + sz, MEM_COMMIT, prot);
             if (prot & PAGE_GUARD) != 0 || (prot & 0xFF) == PAGE_NOACCESS {
-                note_hpage_prot_change(addr, addr + sz);
+                note_hpage_prot_change(base, base + sz);
             }
         }
-        return Ok((addr, addr, sz));
+        vm.allocs.insert(base, Alloc { prot, write_watch, placeholder: Placeholder::Replaced, ..old });
+        return Ok((addr, base, sz));
     }
     if ty & (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER) != 0 || (addr == 0 && ty & MEM_COMMIT != 0) {
         let a = addr & !(GRANULARITY - 1);
@@ -1353,7 +1431,8 @@ unsafe fn virtual_alloc_aligned_detailed(
         } else {
             NtVmError::NoMemory
         })?;
-        vm.allocs.insert(base, Alloc { size: sz, prot, kind: MEM_PRIVATE, write_watch });
+        let placeholder = if placeholder { Placeholder::Free } else { Placeholder::Ordinary };
+        vm.allocs.insert(base, Alloc { size: sz, prot, kind: MEM_PRIVATE, write_watch, placeholder });
         vm.set_range(base, base + sz, MEM_RESERVE, 0);
         if ty & MEM_COMMIT != 0 {
             if apply_range_host_prot(&vm, base, base + sz, prot, write_watch) != 0 {
@@ -1378,7 +1457,7 @@ unsafe fn virtual_alloc_aligned_detailed(
         let Some((b, a)) = vm.alloc_containing(start) else {
             return Err(NtVmError::ConflictingAddresses);
         };
-        if end > b + a.size {
+        if end > b + a.size || a.placeholder == Placeholder::Free {
             return Err(NtVmError::ConflictingAddresses);
         }
         if apply_range_host_prot(&vm, start, end, prot, a.write_watch) != 0 {
@@ -1398,8 +1477,15 @@ unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(us
         return Err(NtVmError::InvalidParameter);
     }
     let mut vm = vm_lock();
-    if ty & MEM_RELEASE != 0 && ty & MEM_PRESERVE_PLACEHOLDER != 0 {
-        // Split placeholder at [addr, addr + size).
+    if ty & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+        && ty != (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+        && ty != (MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+    {
+        return Err(NtVmError::InvalidParameter);
+    }
+    if ty == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) {
+        // A free region may be split at host-page boundaries. A private
+        // replacement may only be restored in full in this implementation.
         if size == 0 {
             return Err(NtVmError::InvalidParameter);
         }
@@ -1409,8 +1495,31 @@ unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(us
         let Some(end) = addr.checked_add(size) else {
             return Err(NtVmError::InvalidParameter);
         };
-        if end > b + a.size {
-            return Err(NtVmError::InvalidParameter);
+        if end > b + a.size || a.placeholder == Placeholder::Ordinary {
+            return Err(NtVmError::ConflictingAddresses);
+        }
+        if a.placeholder == Placeholder::Replaced {
+            if addr != b || size != a.size || !addr.is_multiple_of(HOST_PAGE) {
+                return Err(NtVmError::ConflictingAddresses);
+            }
+            // We own this entire private extent and hold the VM lock. Reset
+            // the anonymous backing so a later replacement sees zero pages.
+            let p = libc::mmap(addr as *mut c_void, size, libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0);
+            if p == libc::MAP_FAILED {
+                return Err(NtVmError::NoMemory);
+            }
+            vm.clear_tracking_in(addr, end);
+            vm.allocs.insert(addr, Alloc {
+                prot: PAGE_NOACCESS, write_watch: false, placeholder: Placeholder::Free, ..a
+            });
+            vm.set_range(addr, end, MEM_RESERVE, 0);
+            return Ok((addr, size));
+        }
+        if size == a.size || !addr.is_multiple_of(HOST_PAGE)
+            || (end != b + a.size && !end.is_multiple_of(HOST_PAGE))
+        {
+            return Err(NtVmError::ConflictingAddresses);
         }
         vm.allocs.remove(&b);
         if addr > b {
@@ -1431,11 +1540,22 @@ unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(us
         let Some(end) = addr.checked_add(size) else {
             return Err(NtVmError::InvalidParameter);
         };
-        let keys: Vec<usize> = vm.allocs.range(addr..end).map(|(k, _)| *k).collect();
-        if keys.is_empty() {
-            return Err(NtVmError::MemoryNotAllocated);
+        // Check the complete range before mutating any allocation record.
+        // Never manufacture a reservation from a hole, a mapped view, a
+        // replaced placeholder or a partial final allocation.
+        let mut next = addr;
+        let mut keys = Vec::new();
+        for (&base, alloc) in vm.allocs.range(addr..end) {
+            if base != next || alloc.placeholder != Placeholder::Free {
+                return Err(NtVmError::ConflictingAddresses);
+            }
+            keys.push(base);
+            next = base + alloc.size;
         }
-        let first = vm.allocs.get(&keys[0]).copied().unwrap();
+        if keys.len() < 2 || next != end {
+            return Err(NtVmError::ConflictingAddresses);
+        }
+        let first = vm.allocs[&addr];
         for k in keys {
             vm.allocs.remove(&k);
         }
@@ -1468,10 +1588,16 @@ unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(us
         let Some(end) = addr.checked_add(size).and_then(|v| v.checked_add(PAGE - 1)).map(|v| v & !(PAGE - 1)) else {
             return Err(NtVmError::UnableToFreeVm);
         };
-        if start < b || end > b + a.size {
+        if start < b || end > b + a.size
+            || (a.placeholder != Placeholder::Ordinary
+                && (!start.is_multiple_of(HOST_PAGE)
+                    || (end != b + a.size && !end.is_multiple_of(HOST_PAGE))))
+        {
             return Err(NtVmError::UnableToFreeVm);
         }
-        libc::munmap(start as *mut c_void, end - start);
+        if libc::munmap(start as *mut c_void, end - start) != 0 {
+            return Err(NtVmError::UnableToFreeVm);
+        }
         vm.allocs.remove(&b);
         if start > b {
             vm.allocs.insert(b, Alloc { size: start - b, ..a });
@@ -1488,6 +1614,9 @@ unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(us
         let Some((b, a)) = vm.alloc_containing(start) else {
             return Err(NtVmError::MemoryNotAllocated);
         };
+        if a.kind != MEM_PRIVATE || a.placeholder == Placeholder::Free {
+            return Err(NtVmError::UnableToFreeVm);
+        }
         let end = if size == 0 {
             if start != b {
                 return Err(NtVmError::FreeVmNotAtBase);
@@ -1582,6 +1711,11 @@ pub(crate) unsafe fn nt_virtual_free(
 }
 
 pub unsafe extern "win64" fn VirtualAlloc(addr: *mut c_void, size: usize, ty: u32, prot: u32) -> *mut c_void {
+    // Placeholder flags are accepted only by the extended allocation entry points.
+    if ty & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER) != 0 {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
     match virtual_alloc(addr as usize, size, ty, prot) {
         Ok(p) => p as *mut c_void,
         Err(e) => {
@@ -1635,8 +1769,41 @@ pub unsafe extern "win64" fn VirtualAlloc2(proc_: HANDLE, addr: *mut c_void, siz
     }
 }
 
-pub unsafe extern "win64" fn VirtualAlloc2FromApp(proc_: HANDLE, addr: *mut c_void, size: usize, ty: u32, prot: u32, ext: *mut c_void, next: u32) -> *mut c_void {
-    VirtualAlloc2(proc_, addr, size, ty, prot, ext, next)
+// Wine 12.0-rc2 dlls/kernelbase/memory.c, Copyright 1997 Alexandre
+// Julliard, LGPL-2.1-or-later. App allocations reject executable protection.
+// On desktop, VirtualProtectFromApp shares VirtualProtect's policy, so the
+// existing guest protection tracking and host W^X enforcement still apply.
+pub unsafe extern "win64" fn VirtualAllocFromApp(
+    addr: LPVOID, size: usize, ty: u32, prot: u32,
+) -> LPVOID {
+    if is_exec(prot) {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    VirtualAlloc(addr, size, ty, prot)
+}
+
+pub unsafe extern "win64" fn VirtualAlloc2FromApp(
+    process: HANDLE, addr: LPVOID, size: usize, ty: u32, prot: u32, ext: LPVOID, count: u32,
+) -> LPVOID {
+    if is_exec(prot) {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    VirtualAlloc2(process, addr, size, ty, prot, ext, count)
+}
+
+pub unsafe extern "win64" fn VirtualProtectFromApp(
+    addr: LPVOID, size: usize, prot: u32, old: *mut u32,
+) -> BOOL {
+    VirtualProtect(addr, size, prot, old)
+}
+
+pub unsafe extern "win64" fn VirtualAllocExNuma(
+    process: HANDLE, addr: LPVOID, size: usize, ty: u32, prot: u32, _preferred_node: u32,
+) -> LPVOID {
+    // Node preference permits fallback. The entire guest is one unified node.
+    VirtualAllocEx(process, addr, size, ty, prot)
 }
 
 pub unsafe extern "win64" fn GetWriteWatch(
@@ -2095,6 +2262,109 @@ fn host_query(page: usize) -> Option<MemoryBasicInformation> {
     }
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/memory.c and dlls/ntdll/unix/virtual.c
+// (get_memory_region_info), Copyright 1997, 2002, 2020 Alexandre Julliard,
+// LGPL-2.1-or-later. The Win32 structure is the 32-byte prefix of the native
+// 48-byte MEMORY_REGION_INFORMATION. Win7 callers also pass the 24-byte prefix.
+#[repr(C)]
+struct RegionInfo {
+    base: usize,
+    protection: u32,
+    flags: u32,
+    size: usize,
+    commit: usize,
+}
+
+fn region_information(addr: usize) -> Option<RegionInfo> {
+    let page = addr & !(PAGE - 1);
+    let vm = vm_lock();
+    if let Some((base, allocation)) = vm.alloc_containing(page) {
+        let end = base.checked_add(allocation.size)?;
+        // A mapped view charges private commit only for copy-on-write pages.
+        // Protection changes inside a reservation do not split the region.
+        let mut commit = 0;
+        for (&start, seg) in vm.segs.range(base..end) {
+            if seg.state == MEM_COMMIT
+                && (allocation.kind == MEM_PRIVATE
+                    || matches!(seg.prot & 0xff, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY))
+            {
+                commit += seg.end.min(end).saturating_sub(start);
+            }
+        }
+        return Some(RegionInfo {
+            base,
+            protection: allocation.prot,
+            // Wine ntdll/tests/virtual.c expects zero RegionType bits for
+            // private reservations and pagefile mappings.
+            flags: 0,
+            size: allocation.size.checked_next_multiple_of(PAGE)?,
+            commit: commit.checked_next_multiple_of(PAGE)?,
+        });
+    }
+    drop(vm);
+    // Use the same stack and host-heap boundaries as VirtualQuery.
+    let info = query(page)?;
+    if info.state == MEM_FREE || info.allocation_base == 0 {
+        return None;
+    }
+    let size = info
+        .base_address
+        .checked_sub(info.allocation_base)?
+        .checked_add(info.region_size)?;
+    Some(RegionInfo {
+        base: info.allocation_base,
+        protection: info.allocation_protect,
+        flags: 0,
+        size,
+        commit: if info.state == MEM_COMMIT { size } else { 0 },
+    })
+}
+
+pub unsafe extern "win64" fn QueryVirtualMemoryInformation(
+    process: HANDLE,
+    addr: *const c_void,
+    class: u32,
+    out: LPVOID,
+    len: usize,
+    returned: *mut usize,
+) -> BOOL {
+    if class != 0 {
+        return FALSE;
+    } // MemoryRegionInfo is the only supported class.
+    if len < 24 {
+        crate::teb::set_last_error(err::ERROR_BAD_LENGTH);
+        return FALSE;
+    }
+    if let Err(e) = check_vm_process_handle(process) {
+        crate::teb::set_last_error(e.to_win32());
+        return FALSE;
+    }
+    if out.is_null() {
+        crate::teb::set_last_error(err::ERROR_NOACCESS);
+        return FALSE;
+    }
+    let Some(region) = region_information(addr as usize) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_ADDRESS);
+        return FALSE;
+    };
+    let count = if len >= std::mem::size_of::<RegionInfo>() {
+        32
+    } else {
+        24
+    };
+    std::ptr::copy_nonoverlapping(
+        std::ptr::addr_of!(region).cast::<u8>(),
+        out.cast::<u8>(),
+        count,
+    );
+    if !returned.is_null() {
+        // NtQueryVirtualMemory reports the size including PartitionId and
+        // NodePreference even when the caller requested an older prefix.
+        returned.write_unaligned(48);
+    }
+    TRUE
+}
+
 pub unsafe extern "win64" fn VirtualQuery(addr: *const c_void, out: *mut MemoryBasicInformation, len: usize) -> usize {
     if out.is_null() {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
@@ -2434,65 +2704,903 @@ pub unsafe extern "win64" fn HeapQueryInformation(_h: HANDLE, class: u32, info: 
     FALSE
 }
 
-// Local*/Global*: the handle is the pointer itself (LMEM_MOVEABLE blocks
-// are never actually moved).
+// Local and global memory share a heap. Semantics and the guest-visible slot
+// layout follow Wine 12.0-rc2 dlls/kernelbase/memory.c (Copyright 1997
+// Alexandre Julliard) and dlls/kernel32/heap.c (Copyright 1995, 1996 Alexandre
+// Julliard, 1996 Huw Davies, 1998 Ulrich Weigand), LGPL-2.1-or-later.
+const LMEM_MOVEABLE: u32 = 0x2;
 const LMEM_ZEROINIT: u32 = 0x40;
+const LMEM_MODIFY: u32 = 0x80;
+const LMEM_DISCARDABLE: u32 = 0xf00;
+const GMEM_DISCARDABLE: u32 = 0x100;
+const GMEM_DDESHARE: u32 = 0x2000;
+const GMEM_DISCARDED: u32 = 0x4000;
+const GMEM_INVALID_HANDLE: u32 = 0x8000;
+const ERROR_DISCARDED: u32 = 157;
+const ERROR_NOT_LOCKED: u32 = 158;
 
-pub unsafe extern "win64" fn LocalAlloc(flags: u32, size: usize) -> *mut c_void {
-    heap::alloc(size.max(1), flags & LMEM_ZEROINIT != 0)
+// Some callers inspect the handle directly. Its address points at the second
+// word in a 16-byte entry and stays fixed across reallocations. Never take
+// ownership of a pointer read from a guest-writable slot.
+#[repr(C, align(16))]
+struct GlobalSlot {
+    state: std::sync::atomic::AtomicUsize,
+    data: std::sync::atomic::AtomicUsize,
 }
-pub unsafe extern "win64" fn LocalFree(p: *mut c_void) -> *mut c_void {
-    if heap::free(p) {
-        std::ptr::null_mut()
-    } else {
-        p
+
+static GLOBAL_SLOTS: [GlobalSlot; 0x10000] = [const {
+    GlobalSlot {
+        state: std::sync::atomic::AtomicUsize::new(0),
+        data: std::sync::atomic::AtomicUsize::new(0),
+    }
+}; 0x10000];
+
+#[derive(Clone, Copy)]
+struct MovableBlock {
+    data: usize,
+    flags: u32,
+    locks: u8,
+}
+
+impl MovableBlock {
+    fn publish(self, index: usize) {
+        use std::sync::atomic::Ordering::Release;
+        let mut state = 3 | ((self.locks as usize) << 16); // USED | MOVEABLE
+        if self.flags & GMEM_DISCARDABLE != 0 {
+            state |= 4;
+        }
+        if self.data == 0 {
+            state |= 8;
+        }
+        if self.flags & GMEM_DDESHARE != 0 {
+            state |= 0x8000;
+        }
+        GLOBAL_SLOTS[index].data.store(self.data, Release);
+        GLOBAL_SLOTS[index].state.store(state, Release);
     }
 }
-pub unsafe extern "win64" fn LocalReAlloc(p: *mut c_void, size: usize, flags: u32) -> *mut c_void {
-    heap::realloc(p, size, flags & LMEM_ZEROINIT != 0, false)
+
+struct MovableTable {
+    entries: Vec<Option<MovableBlock>>,
+    free: Vec<usize>,
+    by_data: BTreeMap<usize, usize>,
 }
-pub unsafe extern "win64" fn LocalLock(p: *mut c_void) -> *mut c_void {
-    p
+
+static MOVABLE: Mutex<MovableTable> = Mutex::new(MovableTable {
+    entries: Vec::new(),
+    free: Vec::new(),
+    by_data: BTreeMap::new(),
+});
+
+fn slot_handle(index: usize) -> HANDLE {
+    GLOBAL_SLOTS[index].data.as_ptr().cast()
 }
-pub unsafe extern "win64" fn LocalUnlock(_p: *mut c_void) -> BOOL {
+
+impl MovableTable {
+    fn index(&self, handle: HANDLE) -> Option<usize> {
+        let offset = (handle as usize).checked_sub(slot_handle(0) as usize)?;
+        let index = offset / std::mem::size_of::<GlobalSlot>();
+        self.entries.get(index)?.as_ref()?;
+        (slot_handle(index) == handle).then_some(index)
+    }
+
+    fn insert(&mut self, data: HANDLE, flags: u32, global: bool) -> HANDLE {
+        let index = if let Some(index) = self.free.pop() {
+            index
+        } else if self.entries.len() < GLOBAL_SLOTS.len() {
+            self.entries.push(None);
+            self.entries.len() - 1
+        } else {
+            return memory_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        };
+        let mut attrs = if global { flags & GMEM_DDESHARE } else { 0 };
+        if flags & LMEM_DISCARDABLE != 0 {
+            attrs |= GMEM_DISCARDABLE;
+        }
+        let block = MovableBlock {
+            data: data as usize,
+            flags: attrs,
+            locks: 0,
+        };
+        self.entries[index] = Some(block);
+        if !data.is_null() {
+            self.by_data.insert(data as usize, index);
+        }
+        block.publish(index);
+        slot_handle(index)
+    }
+}
+
+fn memory_error(error: u32) -> HANDLE {
+    crate::teb::set_last_error(error);
+    std::ptr::null_mut()
+}
+
+/// Recognize a live memory object, including zero-sized HGLOBALs.
+pub(crate) unsafe fn is_global_handle(handle: HANDLE) -> bool {
+    let table = crate::thread::defer_lock(&MOVABLE);
+    table.index(handle).is_some() || heap::is_ours(handle)
+}
+
+unsafe fn local_alloc(flags: u32, size: usize, global: bool) -> HANDLE {
+    let movable = flags & LMEM_MOVEABLE != 0;
+    let data = if movable && size == 0 {
+        std::ptr::null_mut()
+    } else {
+        let len = if global && size == 0 { 1 } else { size };
+        let ptr = heap::alloc(len, flags & LMEM_ZEROINIT != 0);
+        if ptr.is_null() {
+            return memory_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        }
+        ptr
+    };
+    if !movable {
+        return data;
+    }
+    let handle = crate::thread::defer_lock(&MOVABLE).insert(data, flags, global);
+    if handle.is_null() {
+        heap::free(data);
+    }
+    handle
+}
+
+pub unsafe extern "win64" fn LocalAlloc(flags: u32, size: usize) -> HANDLE {
+    local_alloc(flags, size, false)
+}
+
+pub unsafe extern "win64" fn GlobalAlloc(flags: u32, size: usize) -> HANDLE {
+    local_alloc(flags, size, true)
+}
+
+pub unsafe extern "win64" fn LocalFree(handle: HANDLE) -> HANDLE {
+    use std::sync::atomic::Ordering::Release;
+    if handle.is_null() {
+        return handle;
+    }
+    let mut table = crate::thread::defer_lock(&MOVABLE);
+    if let Some(index) = table.index(handle) {
+        let data = table.entries[index].unwrap().data;
+        if heap::free(data as HANDLE) {
+            table.by_data.remove(&data);
+            table.entries[index] = None;
+            table.free.push(index);
+            GLOBAL_SLOTS[index].data.store(0, Release);
+            GLOBAL_SLOTS[index].state.store(0, Release);
+            return std::ptr::null_mut();
+        }
+    } else if !table.by_data.contains_key(&(handle as usize))
+        && heap::is_ours(handle)
+        && heap::free(handle)
+    {
+        return std::ptr::null_mut();
+    }
+    crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+    handle
+}
+
+pub unsafe extern "win64" fn GlobalFree(handle: HANDLE) -> HANDLE {
+    LocalFree(handle)
+}
+
+unsafe fn local_realloc(handle: HANDLE, size: usize, flags: u32, global: bool) -> HANDLE {
+    let mut table = crate::thread::defer_lock(&MOVABLE);
+    let movable = flags & LMEM_MOVEABLE != 0;
+    let zero = flags & LMEM_ZEROINIT != 0;
+    let Some(index) = table.index(handle) else {
+        if table.by_data.contains_key(&(handle as usize)) || !heap::is_ours(handle) {
+            return memory_error(err::ERROR_INVALID_HANDLE);
+        }
+        if flags & LMEM_MODIFY != 0 {
+            // Only GlobalReAlloc can convert a fixed allocation in place.
+            return if global && movable {
+                table.insert(handle, flags, false)
+            } else {
+                handle
+            };
+        }
+        if flags & LMEM_DISCARDABLE != 0 {
+            return memory_error(err::ERROR_INVALID_PARAMETER);
+        }
+        let data = heap::realloc(handle, size, zero, !movable);
+        if data.is_null() {
+            return memory_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        }
+        return data;
+    };
+    let mut block = table.entries[index].unwrap();
+    if flags & LMEM_MODIFY != 0 {
+        if flags & LMEM_DISCARDABLE != 0 {
+            block.flags |= GMEM_DISCARDABLE;
+        }
+    } else {
+        if global && block.locks != 0 && (size == 0 || flags & GMEM_DISCARDABLE != 0) {
+            // Like GlobalReAlloc in kernel32/heap.c, leave last error untouched.
+            return std::ptr::null_mut();
+        }
+        if flags & LMEM_DISCARDABLE != 0 {
+            return memory_error(err::ERROR_INVALID_PARAMETER);
+        }
+        let data = if size == 0 {
+            if !movable || block.locks != 0 {
+                return memory_error(err::ERROR_INVALID_PARAMETER);
+            }
+            if !heap::free(block.data as HANDLE) {
+                return memory_error(err::ERROR_INVALID_HANDLE);
+            }
+            std::ptr::null_mut()
+        } else {
+            let data = heap::realloc(
+                block.data as HANDLE,
+                size,
+                zero,
+                block.locks != 0 && !movable,
+            );
+            if data.is_null() {
+                return memory_error(err::ERROR_NOT_ENOUGH_MEMORY);
+            }
+            data
+        };
+        table.by_data.remove(&block.data);
+        block.data = data as usize;
+        if !data.is_null() {
+            table.by_data.insert(block.data, index);
+        }
+    }
+    table.entries[index] = Some(block);
+    block.publish(index);
+    handle
+}
+
+pub unsafe extern "win64" fn LocalReAlloc(handle: HANDLE, size: usize, flags: u32) -> HANDLE {
+    local_realloc(handle, size, flags, false)
+}
+
+pub unsafe extern "win64" fn GlobalReAlloc(handle: HANDLE, size: usize, flags: u32) -> HANDLE {
+    local_realloc(handle, size, flags, true)
+}
+
+pub unsafe extern "win64" fn LocalLock(handle: HANDLE) -> LPVOID {
+    if handle.is_null() {
+        return handle;
+    }
+    let mut table = crate::thread::defer_lock(&MOVABLE);
+    if let Some(index) = table.index(handle) {
+        let block = table.entries[index].as_mut().unwrap();
+        if block.data == 0 {
+            return memory_error(ERROR_DISCARDED);
+        }
+        block.locks = block.locks.saturating_add(1);
+        block.publish(index);
+        return block.data as LPVOID;
+    }
+    if heap::is_ours(handle) {
+        return handle;
+    }
+    memory_error(err::ERROR_INVALID_HANDLE)
+}
+
+pub unsafe extern "win64" fn GlobalLock(handle: HANDLE) -> LPVOID {
+    LocalLock(handle)
+}
+
+unsafe fn local_unlock(handle: HANDLE, global: bool) -> BOOL {
+    let mut table = crate::thread::defer_lock(&MOVABLE);
+    if let Some(index) = table.index(handle) {
+        let block = table.entries[index].as_mut().unwrap();
+        if block.locks != 0 {
+            block.locks -= 1;
+            block.publish(index);
+            if block.locks != 0 {
+                return TRUE;
+            }
+            crate::teb::set_last_error(0);
+            return FALSE;
+        }
+    } else if !heap::is_ours(handle) {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    } else if global {
+        return TRUE;
+    }
+    crate::teb::set_last_error(ERROR_NOT_LOCKED);
     FALSE
 }
-pub unsafe extern "win64" fn LocalSize(p: *mut c_void) -> usize {
-    heap::size(p).unwrap_or(0)
+
+pub unsafe extern "win64" fn LocalUnlock(handle: HANDLE) -> BOOL {
+    local_unlock(handle, false)
 }
-pub unsafe extern "win64" fn GlobalAlloc(flags: u32, size: usize) -> *mut c_void {
-    LocalAlloc(flags, size)
+
+pub unsafe extern "win64" fn GlobalUnlock(handle: HANDLE) -> BOOL {
+    local_unlock(handle, true)
 }
-pub unsafe extern "win64" fn GlobalFree(p: *mut c_void) -> *mut c_void {
-    LocalFree(p)
+
+pub unsafe extern "win64" fn LocalSize(handle: HANDLE) -> usize {
+    let table = crate::thread::defer_lock(&MOVABLE);
+    let ptr = if let Some(index) = table.index(handle) {
+        let data = table.entries[index].unwrap().data;
+        if data == 0 {
+            return 0;
+        }
+        data as HANDLE
+    } else {
+        handle
+    };
+    heap::size(ptr).unwrap_or_else(|| {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        0
+    })
 }
-pub unsafe extern "win64" fn GlobalReAlloc(p: *mut c_void, size: usize, flags: u32) -> *mut c_void {
-    LocalReAlloc(p, size, flags)
+
+pub unsafe extern "win64" fn GlobalSize(handle: HANDLE) -> usize {
+    LocalSize(handle)
 }
-pub unsafe extern "win64" fn GlobalLock(p: *mut c_void) -> *mut c_void {
-    p
+
+pub unsafe extern "win64" fn LocalHandle(ptr: *const c_void) -> HANDLE {
+    if ptr.is_null() {
+        return memory_error(err::ERROR_INVALID_PARAMETER);
+    }
+    let table = crate::thread::defer_lock(&MOVABLE);
+    if let Some(&index) = table.by_data.get(&(ptr as usize)) {
+        return slot_handle(index);
+    }
+    if heap::is_ours(ptr.cast_mut()) {
+        return ptr.cast_mut();
+    }
+    memory_error(err::ERROR_INVALID_HANDLE)
 }
-pub unsafe extern "win64" fn GlobalUnlock(_p: *mut c_void) -> BOOL {
-    FALSE
+
+pub unsafe extern "win64" fn GlobalHandle(ptr: *const c_void) -> HANDLE {
+    LocalHandle(ptr)
 }
-pub unsafe extern "win64" fn GlobalSize(p: *mut c_void) -> usize {
-    heap::size(p).unwrap_or(0)
+
+pub unsafe extern "win64" fn GlobalFlags(handle: HANDLE) -> u32 {
+    let table = crate::thread::defer_lock(&MOVABLE);
+    if let Some(index) = table.index(handle) {
+        let block = table.entries[index].unwrap();
+        let state = if block.data == 0 { GMEM_DISCARDED } else { 0 };
+        return block.flags | state | block.locks as u32;
+    }
+    if heap::is_ours(handle) {
+        return 0;
+    }
+    crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+    GMEM_INVALID_HANDLE
 }
-pub unsafe extern "win64" fn GlobalHandle(p: *const c_void) -> *mut c_void {
-    p as *mut c_void
+
+pub unsafe extern "win64" fn LocalFlags(handle: HANDLE) -> u32 {
+    let flags = GlobalFlags(handle);
+    if flags & GMEM_DISCARDABLE != 0 {
+        flags | LMEM_DISCARDABLE
+    } else {
+        flags
+    }
+}
+
+pub unsafe extern "win64" fn GlobalWire(handle: HANDLE) -> LPVOID {
+    GlobalLock(handle)
+}
+
+pub unsafe extern "win64" fn GlobalUnWire(handle: HANDLE) -> BOOL {
+    GlobalUnlock(handle)
+}
+
+pub unsafe extern "win64" fn GlobalFix(handle: HANDLE) {
+    GlobalLock(handle);
+}
+
+pub unsafe extern "win64" fn GlobalUnfix(handle: HANDLE) {
+    GlobalUnlock(handle);
+}
+
+/// Query the actual host mapping, including shared-cache submaps. The short
+/// reply in mach/vm_region.h avoids collecting page statistics on every call.
+pub(crate) fn accessible_host_end(at: usize, write: bool) -> Option<usize> {
+    extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_vm_region_recurse(
+            task: libc::mach_port_t, address: *mut u64, size: *mut u64,
+            depth: *mut u32, info: *mut i32, count: *mut u32,
+        ) -> i32;
+    }
+    // vm_region_submap_short_info_64, packed to four bytes by the Mach ABI.
+    let mut info = [0i32; 12];
+    let mut count = info.len() as u32;
+    let (mut base, mut size, mut depth) = (at as u64, 0, u32::MAX);
+    let status = unsafe {
+        mach_vm_region_recurse(
+            mach_task_self_, &mut base, &mut size, &mut depth, info.as_mut_ptr(), &mut count,
+        )
+    };
+    let required = if write { libc::PROT_WRITE } else { libc::PROT_READ };
+    if status != 0 || base > at as u64 || count < 9 || info[8] != 0 || info[0] & required == 0 {
+        return None;
+    }
+    (base as usize).checked_add(size as usize).filter(|&end| end > at)
+}
+
+/// First byte that a direct guest buffer access cannot reach. This is a
+/// snapshot, so callers must still synchronize changes to the mapping.
+/// Check both the 4 KiB guest protections and the host permissions. Neither
+/// alone suffices for adjacent subpages with different protections on ARM64.
+pub(crate) fn inaccessible(addr: usize, len: usize, write: bool) -> Option<usize> {
+    let Some(end) = addr.checked_add(len) else { return Some(addr) };
+    let mut at = addr;
+    while at < end {
+        let Some(host_end) = accessible_host_end(at, write) else { return Some(at) };
+        let stop = end.min(host_end);
+        let vm = vm_lock();
+        while at < stop {
+            if let Some(seg) = vm.segs.range(..=at).next_back().map(|(_, s)| s).filter(|s| at < s.end) {
+                if seg.state != MEM_COMMIT
+                    || seg.prot & (PAGE_GUARD | PAGE_NOACCESS) != 0
+                    || (write && !is_writable_prot(seg.prot))
+                {
+                    return Some(at);
+                }
+                at = stop.min(seg.end);
+            } else {
+                // Host-owned memory, e.g. a stack or heap buffer. Resume the
+                // guest check at the next recorded boundary, if any.
+                at = vm.segs.range(at + 1..stop).next().map_or(stop, |(&next, _)| next);
+            }
+        }
+    }
+    None
 }
 
 pub unsafe extern "win64" fn IsBadWritePtr(lp: *mut c_void, ucb: usize) -> BOOL {
-    (lp.is_null() && ucb > 0) as BOOL
+    inaccessible(lp as usize, ucb, true).is_some() as BOOL
 }
 
 pub unsafe extern "win64" fn IsBadReadPtr(lp: *const c_void, ucb: usize) -> BOOL {
-    (lp.is_null() && ucb > 0) as BOOL
+    inaccessible(lp as usize, ucb, false).is_some() as BOOL
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_buffer_probe_stops_at_first_denied_byte_without_consuming_guard() {
+        unsafe {
+            let mut data = [0u8; 5];
+            assert_eq!(IsBadReadPtr(std::ptr::null(), 0), FALSE);
+            assert_eq!(IsBadWritePtr(std::ptr::null_mut(), 1), TRUE);
+            assert_eq!(IsBadWritePtr(data.as_mut_ptr().add(1).cast(), 4), FALSE);
+            assert_eq!(inaccessible(usize::MAX - 1, 4, false), Some(usize::MAX - 1));
+            let base = virtual_alloc(0, 3 * HOST_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+            let ro = base + HOST_PAGE;
+            let guard = ro + HOST_PAGE;
+            let mut old = 0;
+            assert_eq!(VirtualProtect(ro as LPVOID, HOST_PAGE, PAGE_READONLY, &mut old), TRUE);
+            assert_eq!(VirtualProtect(guard as LPVOID, HOST_PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old), TRUE);
+            assert_eq!(inaccessible(ro - 3, 4, true), Some(ro));
+            assert_eq!(inaccessible(ro - 3, 4, false), None);
+            assert_eq!(inaccessible(guard - 3, 4, false), Some(guard));
+            assert_eq!(IsBadReadPtr(guard as *const c_void, 1), TRUE);
+            assert_ne!(query(guard).unwrap().protect & PAGE_GUARD, 0);
+            assert_eq!(VirtualFree(base as LPVOID, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn virtual_region_reports_whole_reservation_and_private_commit() {
+        unsafe {
+            let process = crate::handles::CURRENT_PROCESS;
+            let p = VirtualAlloc(
+                std::ptr::null_mut(),
+                GRANULARITY,
+                MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            assert!(!p.is_null());
+            let addr = p.cast::<u8>().add(PAGE + 7).cast::<c_void>();
+            let mut buf = [0xabu8; 34];
+            let out = buf.as_mut_ptr().add(1);
+            let mut size = [0xceu8; 10];
+            let result = size.as_mut_ptr().add(1).cast::<usize>();
+            assert_eq!(
+                QueryVirtualMemoryInformation(process, addr, 0, out.cast(), 23, result),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_BAD_LENGTH);
+            assert_eq!(buf, [0xab; 34]);
+            assert_eq!(size, [0xce; 10]);
+            assert_eq!(
+                QueryVirtualMemoryInformation(process, addr, 0, out.cast(), 24, result),
+                TRUE
+            );
+            assert_eq!(result.read_unaligned(), 48);
+            assert_eq!(out.cast::<usize>().read_unaligned(), p as usize);
+            assert_eq!(out.add(16).cast::<usize>().read_unaligned(), GRANULARITY);
+            assert_eq!(&buf[25..], &[0xab; 9]);
+            assert_eq!(
+                QueryVirtualMemoryInformation(process, addr, 0, out.cast(), 32, result),
+                TRUE
+            );
+            assert_eq!(out.add(24).cast::<usize>().read_unaligned(), 0);
+            assert!(!VirtualAlloc(p, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            let mut old = 0;
+            assert_eq!(VirtualProtect(p, PAGE, PAGE_READONLY, &mut old), TRUE);
+            assert_eq!(
+                QueryVirtualMemoryInformation(process, addr, 0, out.cast(), 32, result),
+                TRUE
+            );
+            let info = out.cast::<RegionInfo>().read_unaligned();
+            assert_eq!(info.base, p as usize);
+            assert_eq!(info.protection, PAGE_READWRITE);
+            assert_eq!(info.size, GRANULARITY);
+            assert_eq!(info.commit, 2 * PAGE);
+            assert_eq!(
+                (buf[0], buf[33], size[0], size[9]),
+                (0xab, 0xab, 0xce, 0xce)
+            );
+            assert_eq!(
+                QueryVirtualMemoryInformation(std::ptr::null_mut(), addr, 0, out.cast(), 32, result),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(VirtualFree(p, 0, MEM_RELEASE), TRUE);
+            assert_eq!(
+                QueryVirtualMemoryInformation(process, std::ptr::null(), 0, out.cast(), 32, result),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_ADDRESS);
+        }
+    }
+
+    #[test]
+    fn placeholder_replacement_requires_exact_provenance_and_discards_old_data() {
+        unsafe {
+            let null = std::ptr::null_mut();
+            let reserve = MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+            let replace = MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER;
+            let preserve = MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER;
+            let alloc = |base, size, ty, prot| VirtualAlloc2(null, base, size, ty, prot, null, 0);
+
+            assert!(VirtualAlloc(null, GRANULARITY, reserve, PAGE_NOACCESS).is_null());
+            assert!(alloc(null, GRANULARITY, reserve, PAGE_READWRITE).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            let ordinary = VirtualAlloc(null, GRANULARITY, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!ordinary.is_null());
+            ordinary.cast::<u32>().write_unaligned(0xfee1_dead);
+            assert!(alloc(ordinary, GRANULARITY, replace, PAGE_READONLY).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(VirtualFree(ordinary, GRANULARITY, preserve), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_ADDRESS);
+            assert_eq!(query(ordinary as usize).unwrap().protect, PAGE_READWRITE);
+            assert_eq!(ordinary.cast::<u32>().read_unaligned(), 0xfee1_dead);
+            assert_eq!(VirtualFree(ordinary, 0, MEM_RELEASE), TRUE);
+            assert!(alloc(ordinary, GRANULARITY, replace, PAGE_READWRITE).is_null());
+
+            let base = alloc(null, GRANULARITY, reserve, PAGE_NOACCESS);
+            assert!(!base.is_null());
+            assert!(alloc(base, GRANULARITY, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_ADDRESS);
+            assert!(alloc(base, HOST_PAGE, replace, PAGE_READWRITE).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_ADDRESS);
+            let tail = base.cast::<u8>().add(HOST_PAGE).cast();
+            assert!(alloc(tail, GRANULARITY - HOST_PAGE, replace, PAGE_READWRITE).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_ADDRESS);
+            assert_eq!(alloc(base, GRANULARITY, replace, PAGE_READWRITE), base);
+            base.cast::<u32>().write_unaligned(0xabcd_1234);
+            assert!(alloc(base, GRANULARITY, replace, PAGE_READONLY).is_null());
+            assert_eq!(VirtualFree(base, HOST_PAGE, preserve), FALSE);
+            assert_eq!(base.cast::<u32>().read_unaligned(), 0xabcd_1234);
+            assert_eq!(VirtualFree(base, GRANULARITY, preserve), TRUE);
+            let info = query(base as usize).unwrap();
+            assert_eq!((info.state, info.allocation_protect, info.region_size),
+                (MEM_RESERVE, PAGE_NOACCESS, GRANULARITY));
+            assert_eq!(alloc(base, GRANULARITY, replace, PAGE_READONLY), base);
+            assert_eq!(base.cast::<u32>().read_unaligned(), 0);
+            assert_eq!(VirtualFree(base, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn coalescing_requires_adjacent_whole_free_placeholders() {
+        unsafe {
+            let null = std::ptr::null_mut();
+            let base = VirtualAlloc2(null, null, GRANULARITY,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, null, 0);
+            assert!(!base.is_null());
+            let preserve = MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER;
+            let coalesce = MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS;
+            let tail = base.cast::<u8>().add(HOST_PAGE).cast::<c_void>();
+            let tail_len = GRANULARITY - HOST_PAGE;
+            assert_eq!(VirtualFree(base, GRANULARITY, preserve), FALSE);
+            assert_eq!(VirtualFree(base, HOST_PAGE, preserve), TRUE);
+            assert_eq!(query(base as usize).unwrap().region_size, HOST_PAGE);
+            assert_eq!(query(tail as usize).unwrap().region_size, tail_len);
+            assert_eq!(VirtualFree(base, HOST_PAGE, coalesce), FALSE);
+            assert_eq!(VirtualFree(base, GRANULARITY - PAGE, coalesce), FALSE);
+            assert_eq!(VirtualFree(base, GRANULARITY + PAGE, coalesce), FALSE);
+            assert_eq!(VirtualFree(base, GRANULARITY, coalesce), TRUE);
+            assert_eq!(query(base as usize).unwrap().region_size, GRANULARITY);
+
+            assert_eq!(VirtualFree(base, HOST_PAGE, preserve), TRUE);
+            assert_eq!(VirtualAlloc2(null, tail, tail_len,
+                MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, null, 0), tail);
+            assert_eq!(VirtualFree(base, GRANULARITY, coalesce), FALSE);
+            assert_eq!(VirtualFree(tail, 0, MEM_RELEASE), TRUE);
+            assert_eq!(VirtualFree(base, GRANULARITY, coalesce), FALSE);
+            assert_eq!(query(base as usize).unwrap().region_size, HOST_PAGE);
+            assert_eq!(VirtualFree(base, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn extended_parameters_validate_unaligned_requirements_and_duplicates() {
+        unsafe {
+            let mut req_raw = [0u8; 25];
+            let req = req_raw.as_mut_ptr().add(1).cast::<MemAddressRequirements>();
+            let mut params_raw = [0u8; 33];
+            let params = params_raw
+                .as_mut_ptr()
+                .add(1)
+                .cast::<MemExtendedParameter>();
+            req.write_unaligned(MemAddressRequirements {
+                lowest_starting_address: 0,
+                highest_ending_address: 0,
+                alignment: 2 * GRANULARITY,
+            });
+            let descriptor = MemExtendedParameter {
+                ty_flags: 1,
+                value: req as u64,
+            };
+            params.write_unaligned(descriptor);
+            params.add(1).write_unaligned(descriptor);
+            assert_eq!(
+                parse_extended_alignment(params.cast(), 1),
+                Ok(2 * GRANULARITY)
+            );
+            assert_eq!(
+                parse_extended_alignment(params.cast(), 2),
+                Err(err::ERROR_INVALID_PARAMETER)
+            );
+            assert_eq!(
+                parse_extended_alignment(std::ptr::null(), 1),
+                Err(err::ERROR_INVALID_PARAMETER)
+            );
+            params.add(1).write_unaligned(MemExtendedParameter {
+                ty_flags: 2,
+                value: 0,
+            });
+            let p = VirtualAlloc2FromApp(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                GRANULARITY,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+                params.cast(),
+                2,
+            );
+            assert!(!p.is_null());
+            assert_eq!(p as usize % (2 * GRANULARITY), 0);
+            assert_eq!(VirtualFree(p, 0, MEM_RELEASE), TRUE);
+            params.write_unaligned(MemExtendedParameter {
+                ty_flags: 1,
+                value: 0,
+            });
+            assert_eq!(
+                parse_extended_alignment(params.cast(), 1),
+                Err(err::ERROR_INVALID_PARAMETER)
+            );
+        }
+    }
+
+    #[test]
+    fn movable_handles_survive_resize_and_discard() {
+        unsafe {
+            let flags = LMEM_MOVEABLE | LMEM_ZEROINIT;
+            let handle = GlobalAlloc(flags | GMEM_DISCARDABLE | GMEM_DDESHARE, 7);
+            assert_eq!(handle as usize & 15, 8);
+            assert!(is_global_handle(handle));
+            let p = GlobalLock(handle).cast::<u8>();
+            assert!(!p.is_null());
+            assert_ne!(handle, p.cast());
+            assert_eq!(handle.cast::<usize>().read_unaligned(), p as usize);
+            assert_eq!(handle.cast::<usize>().sub(1).read_unaligned(), 0x18007);
+            assert_eq!(GlobalHandle(p.cast()), handle);
+            assert_eq!(LocalHandle(p.cast()), handle);
+            assert!(GlobalHandle(p.add(1).cast()).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(GlobalFlags(handle), GMEM_DISCARDABLE | GMEM_DDESHARE | 1);
+            assert_eq!(LocalFlags(handle), LMEM_DISCARDABLE | GMEM_DDESHARE | 1);
+            assert_eq!(std::slice::from_raw_parts(p, 7), &[0; 7]);
+            p.write(0x23);
+            assert_eq!(LocalLock(handle), p.cast());
+            assert_eq!(GlobalUnlock(handle), TRUE);
+            crate::teb::set_last_error(0x1234);
+            assert!(GlobalReAlloc(handle, 0, flags).is_null());
+            assert_eq!(crate::teb::last_error(), 0x1234);
+            assert_eq!(LocalUnlock(handle), FALSE);
+            assert_eq!(crate::teb::last_error(), 0);
+            assert_eq!(GlobalUnlock(handle), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_NOT_LOCKED);
+            assert_eq!(GlobalReAlloc(handle, 8192, flags), handle);
+            assert_eq!(GlobalSize(handle), 8192);
+            let resized = GlobalWire(handle).cast::<u8>();
+            assert_eq!(resized.read(), 0x23);
+            assert!(std::slice::from_raw_parts(resized.add(7), 8192 - 7)
+                .iter()
+                .all(|&b| b == 0));
+            assert_eq!(GlobalHandle(resized.cast()), handle);
+            assert_eq!(GlobalUnWire(handle), FALSE);
+            assert!(GlobalReAlloc(handle, usize::MAX, flags).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_ENOUGH_MEMORY);
+            assert_eq!(GlobalSize(handle), 8192);
+            assert_eq!(GlobalReAlloc(handle, 0, flags), handle);
+            assert_eq!(GlobalSize(handle), 0);
+            assert_eq!(handle.cast::<usize>().read_unaligned(), 0);
+            assert_eq!(
+                GlobalFlags(handle),
+                GMEM_DISCARDABLE | GMEM_DDESHARE | GMEM_DISCARDED
+            );
+            assert!(LocalLock(handle).is_null());
+            assert_eq!(crate::teb::last_error(), ERROR_DISCARDED);
+            assert_eq!(LocalReAlloc(handle, 4, LMEM_ZEROINIT), handle);
+            assert_eq!(LocalSize(handle), 4);
+            assert_eq!(LocalLock(handle).cast::<u32>().read_unaligned(), 0);
+            LocalUnlock(handle);
+            assert!(LocalFree(handle).is_null());
+            assert_eq!(GlobalFlags(handle), GMEM_INVALID_HANDLE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(GlobalFree(handle), handle);
+            assert!(!is_global_handle(handle));
+        }
+    }
+
+    #[test]
+    fn fixed_local_and_global_zero_length_and_modify() {
+        unsafe {
+            let local = LocalAlloc(0, 0);
+            let global = GlobalAlloc(0, 0);
+            assert!(!local.is_null() && !global.is_null());
+            assert_eq!(LocalSize(local), 0);
+            assert_eq!(GlobalSize(global), 1);
+            assert_eq!(LocalLock(local), local);
+            assert_eq!(GlobalLock(global), global);
+            assert_eq!(GlobalFlags(global), 0);
+            assert_eq!(GlobalUnlock(global), TRUE);
+            assert_eq!(LocalUnlock(local), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_NOT_LOCKED);
+            let modify = LMEM_MODIFY | LMEM_MOVEABLE;
+            assert_eq!(LocalReAlloc(local, 37, modify), local);
+            assert_eq!(GlobalHandle(local), local);
+            assert!(LocalFree(local).is_null());
+            global.cast::<u8>().write(41);
+            let handle = GlobalReAlloc(global, 37, modify);
+            assert!(!handle.is_null());
+            assert_ne!(handle, global);
+            assert_eq!(GlobalSize(handle), 1);
+            assert_eq!(GlobalHandle(global), handle);
+            assert_eq!(GlobalLock(handle), global);
+            assert_eq!(global.cast::<u8>().read(), 41);
+            assert_eq!(GlobalUnlock(handle), FALSE);
+            assert!(GlobalReAlloc(handle, 0, GMEM_DISCARDABLE).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                LocalReAlloc(handle, 0, LMEM_MODIFY | GMEM_DISCARDABLE),
+                handle
+            );
+            assert_eq!(LocalFlags(handle), LMEM_DISCARDABLE);
+            assert!(GlobalFree(handle).is_null());
+            assert!(GlobalHandle(std::ptr::null()).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert!(GlobalAlloc(LMEM_MOVEABLE, usize::MAX).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_ENOUGH_MEMORY);
+        }
+    }
+
+    #[test]
+    fn opaque_memory_handles_at_a_protected_page_boundary_are_rejected() {
+        unsafe {
+            let base = virtual_alloc(0, 2 * HOST_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+            let mut old = 0;
+            assert_eq!(VirtualProtect(base as LPVOID, HOST_PAGE, PAGE_NOACCESS, &mut old), TRUE);
+            let p = (base + HOST_PAGE) as HANDLE;
+            assert_eq!(heap::size(p), None);
+            assert!(!is_global_handle(p));
+            assert!(GlobalHandle(p).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert!(LocalLock(p).is_null());
+            assert_eq!(GlobalSize(p), 0);
+            assert_eq!(LocalFree(p), p);
+            assert_eq!(VirtualFree(base as LPVOID, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn movable_locks_saturate_and_invalid_handles_are_rejected() {
+        unsafe {
+            let handle = LocalAlloc(LMEM_MOVEABLE, 0);
+            assert!(is_global_handle(handle));
+            assert_eq!(LocalFlags(handle), GMEM_DISCARDED);
+            assert!(LocalLock(handle).is_null());
+            assert_eq!(crate::teb::last_error(), ERROR_DISCARDED);
+            assert_eq!(LocalReAlloc(handle, 23, 0), handle);
+            for _ in 0..300 {
+                GlobalFix(handle);
+            }
+            assert_eq!(GlobalFlags(handle), 255);
+            assert!(LocalReAlloc(handle, 0, LMEM_MOVEABLE).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            for _ in 0..255 {
+                GlobalUnfix(handle);
+            }
+            assert_eq!(GlobalFlags(handle), 0);
+            assert!(GlobalFree(handle).is_null());
+            for invalid in [1usize as HANDLE, handle, usize::MAX as HANDLE] {
+                assert!(GlobalLock(invalid).is_null());
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+                assert_eq!(LocalFlags(invalid), GMEM_INVALID_HANDLE);
+                assert_eq!(GlobalSize(invalid), 0);
+                assert!(GlobalReAlloc(invalid, 8, LMEM_MOVEABLE).is_null());
+                assert_eq!(GlobalFree(invalid), invalid);
+            }
+        }
+    }
+
+    #[test]
+    fn movable_locks_are_counted_across_threads() {
+        unsafe {
+            let handle = GlobalAlloc(LMEM_MOVEABLE, 8);
+            let addr = handle as usize;
+            let barrier = std::sync::Barrier::new(5);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let data = GlobalLock(addr as HANDLE);
+                        assert!(!data.is_null());
+                        assert_eq!(GlobalHandle(data), addr as HANDLE);
+                        barrier.wait();
+                        barrier.wait();
+                        GlobalUnlock(addr as HANDLE);
+                    });
+                }
+                barrier.wait();
+                let locks = GlobalFlags(handle);
+                barrier.wait();
+                assert_eq!(locks, 4);
+            });
+            assert_eq!(GlobalFlags(handle), 0);
+            assert!(GlobalFree(handle).is_null());
+        }
+    }
+
+    #[test]
+    fn app_allocations_and_numa_use_the_tracked_vm() {
+        unsafe {
+            let null = std::ptr::null_mut();
+            let flags = MEM_RESERVE | MEM_COMMIT;
+            for protection in [PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY] {
+                assert!(VirtualAllocFromApp(null, PAGE, flags, protection).is_null());
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                assert!(VirtualAlloc2FromApp(null, null, PAGE, flags, protection | PAGE_GUARD, null, 0).is_null());
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            }
+            let p = VirtualAllocFromApp(null, HOST_PAGE, flags, PAGE_READWRITE);
+            assert!(!p.is_null());
+            let mut raw = [0xa5u8; 6];
+            let old = raw.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(VirtualProtectFromApp(p, HOST_PAGE, PAGE_READONLY, old), TRUE);
+            assert_eq!(old.read_unaligned(), PAGE_READWRITE);
+            assert_eq!(query(p as usize).unwrap().protect, PAGE_READONLY);
+            assert_eq!((raw[0], raw[5]), (0xa5, 0xa5));
+            assert_eq!(VirtualFree(p, 0, MEM_RELEASE), TRUE);
+            let p = VirtualAlloc2FromApp(null, null, PAGE, flags, PAGE_READWRITE, null, 0);
+            assert!(!p.is_null());
+            assert_eq!(VirtualFree(p, 0, MEM_RELEASE), TRUE);
+            assert!(VirtualAllocExNuma(null, null, PAGE, flags, PAGE_READWRITE, 0).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            let p = VirtualAllocExNuma(crate::handles::CURRENT_PROCESS, null, PAGE, flags, PAGE_READWRITE, 7);
+            assert!(!p.is_null());
+            assert_eq!(query(p as usize).unwrap().state, MEM_COMMIT);
+            assert_eq!(VirtualFree(p, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
     #[test]
     fn reserve_commit_decommit() {
         unsafe {

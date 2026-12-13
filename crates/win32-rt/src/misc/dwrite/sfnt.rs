@@ -75,6 +75,11 @@ fn parse_name_table(tbl: &[u8]) -> HashMap<u16, String> {
         let language_id = be_u16(tbl, rec + 4).unwrap_or(0);
         let name_id = be_u16(tbl, rec + 6).unwrap_or(0);
         let length = be_u16(tbl, rec + 8).unwrap_or(0) as usize;
+        // Empty strings have no readable payload. Their unused offset may be
+        // outside the table (Wine 12.0-rc2, opentype_decode_namerecord).
+        if length == 0 {
+            continue;
+        }
         let offset = be_u16(tbl, rec + 10).unwrap_or(0) as usize;
         let prio: u8 = match (platform_id, encoding_id, language_id) {
             (3, 1 | 10, 0x0409) => 5,
@@ -97,6 +102,46 @@ fn parse_name_table(tbl: &[u8]) -> HashMap<u16, String> {
         }
     }
     best.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
+// Name selection follows Wine 12.0-rc2 dlls/dwrite/opentype.c,
+// Copyright 2014 Aric Stewart for CodeWeavers (LGPL-2.1-or-later).
+fn face_name_from_records(names: &HashMap<u16, String>) -> String {
+    names
+        .get(&17) // typographic subfamily
+        .or_else(|| names.get(&2)) // legacy subfamily
+        .or_else(|| names.get(&1)) // some fonts only supply the family
+        .cloned()
+        .unwrap_or_else(|| "Regular".to_string())
+}
+
+// DWRITE_INFORMATIONAL_STRING_ID values are independent of OpenType name IDs.
+// Both file-backed and custom loader fonts must use the same mapping.
+fn informational_strings(names: &HashMap<u16, String>) -> HashMap<u32, String> {
+    [
+        (0u16, DWRITE_INFO_COPYRIGHT_NOTICE),
+        (1, DWRITE_INFO_WIN32_FAMILY_NAMES),
+        (2, DWRITE_INFO_WIN32_SUBFAMILY_NAMES),
+        (4, DWRITE_INFO_FULL_NAME),
+        (5, DWRITE_INFO_VERSION_STRINGS),
+        (6, DWRITE_INFO_POSTSCRIPT_NAME),
+        (7, DWRITE_INFO_TRADEMARK),
+        (8, DWRITE_INFO_MANUFACTURER),
+        (9, DWRITE_INFO_DESIGNER),
+        (10, DWRITE_INFO_DESCRIPTION),
+        (11, DWRITE_INFO_FONT_VENDOR_URL),
+        (12, DWRITE_INFO_DESIGNER_URL),
+        (13, DWRITE_INFO_LICENSE_DESCRIPTION),
+        (14, DWRITE_INFO_LICENSE_INFO_URL),
+        (16, DWRITE_INFO_TYPOGRAPHIC_FAMILY_NAMES),
+        (17, DWRITE_INFO_TYPOGRAPHIC_SUBFAMILY_NAMES),
+        (19, DWRITE_INFO_SAMPLE_TEXT),
+        (20, DWRITE_INFO_POSTSCRIPT_CID_NAME),
+        (21, DWRITE_INFO_WWS_FAMILY_NAME),
+    ]
+    .into_iter()
+    .filter_map(|(name, id)| names.get(&name).map(|value| (id, value.clone())))
+    .collect()
 }
 
 /// Provenance for an in-memory custom `IDWriteFontFile` created via
@@ -291,11 +336,7 @@ fn parse_sfnt_face_meta(
         .or_else(|| names.get(&1))
         .cloned()
         .unwrap_or(stem);
-    let face_name = names
-        .get(&17)
-        .or_else(|| names.get(&2))
-        .cloned()
-        .unwrap_or_else(|| "Regular".to_string());
+    let face_name = face_name_from_records(&names);
 
     let lower_fam = family_name.to_ascii_lowercase();
     if lower_fam.contains("mono")
@@ -308,22 +349,7 @@ fn parse_sfnt_face_meta(
     let is_symbol =
         lower_fam.contains("symbol") || lower_fam.contains("wingding") || lower_fam.contains("webding");
 
-    let mut info_strings = HashMap::new();
-    for &(name_id, info_id) in &[
-        (0u16, DWRITE_INFO_COPYRIGHT_NOTICE),
-        (5, DWRITE_INFO_VERSION_STRINGS),
-        (7, DWRITE_INFO_TRADEMARK),
-        (8, DWRITE_INFO_MANUFACTURER),
-        (9, DWRITE_INFO_DESIGNER),
-        (10, DWRITE_INFO_DESCRIPTION),
-        (13, DWRITE_INFO_LICENSE_DESCRIPTION),
-        (4, DWRITE_INFO_FULL_NAME),
-        (6, DWRITE_INFO_POSTSCRIPT_NAME),
-    ] {
-        if let Some(v) = names.get(&name_id) {
-            info_strings.insert(info_id, v.clone());
-        }
-    }
+    let info_strings = informational_strings(&names);
 
     Some(FontMeta {
         family_name,
@@ -469,11 +495,7 @@ fn parse_sfnt_face_meta_slice(
         .or_else(|| names.get(&1))
         .cloned()
         .unwrap_or_else(|| default_stem.to_string());
-    let face_name = names
-        .get(&17)
-        .or_else(|| names.get(&2))
-        .cloned()
-        .unwrap_or_else(|| "Regular".to_string());
+    let face_name = face_name_from_records(&names);
     let lower_fam = family_name.to_ascii_lowercase();
     if lower_fam.contains("mono")
         || lower_fam.contains("courier")
@@ -486,22 +508,7 @@ fn parse_sfnt_face_meta_slice(
         || lower_fam.contains("wingding")
         || lower_fam.contains("webding");
 
-    let mut info_strings = HashMap::new();
-    for &(name_id, info_id) in &[
-        (0u16, DWRITE_INFO_COPYRIGHT_NOTICE),
-        (5, DWRITE_INFO_VERSION_STRINGS),
-        (7, DWRITE_INFO_TRADEMARK),
-        (8, DWRITE_INFO_MANUFACTURER),
-        (9, DWRITE_INFO_DESIGNER),
-        (10, DWRITE_INFO_DESCRIPTION),
-        (13, DWRITE_INFO_LICENSE_DESCRIPTION),
-        (4, DWRITE_INFO_FULL_NAME),
-        (6, DWRITE_INFO_POSTSCRIPT_NAME),
-    ] {
-        if let Some(v) = names.get(&name_id) {
-            info_strings.insert(info_id, v.clone());
-        }
-    }
+    let info_strings = informational_strings(&names);
 
     Some(FontMeta {
         family_name,

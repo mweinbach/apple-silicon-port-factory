@@ -403,20 +403,23 @@ unsafe fn dec_expect_tag_and_len(dec: *mut Asn1Decoding, expected_tag: u32) -> O
     Some(len)
 }
 
+// Wine 12.0-rc2 dlls/msasn1/msasn1.spec exposes the BER OID entry
+// points as stubs. Apply X.690 section 8.19 here: the first combined
+// subidentifier can reach 80 + u32::MAX even with 32-bit output arcs.
 fn encode_oid_arcs(arcs: &[u32]) -> Option<Vec<u8>> {
     if arcs.len() < 2 || arcs[0] > 2 || (arcs[0] < 2 && arcs[1] >= 40) {
         return None;
     }
     let mut out = Vec::new();
-    let first = arcs[0].checked_mul(40)?.checked_add(arcs[1])?;
+    let first = u64::from(arcs[0]) * 40 + u64::from(arcs[1]);
     push_base128(&mut out, first);
     for &arc in &arcs[2..] {
-        push_base128(&mut out, arc);
+        push_base128(&mut out, u64::from(arc));
     }
     Some(out)
 }
 
-fn push_base128(out: &mut Vec<u8>, mut val: u32) {
+fn push_base128(out: &mut Vec<u8>, mut val: u64) {
     let mut tmp = [0u8; 5];
     let mut n = 0usize;
     tmp[n] = (val & 0x7F) as u8;
@@ -440,7 +443,10 @@ fn decode_oid_arcs(bytes: &[u8]) -> Option<Vec<u32>> {
     let mut i = 0usize;
     let mut first = true;
     while i < bytes.len() {
-        let mut val = 0u32;
+        if bytes[i] == 0x80 {
+            return None; // redundant leading base-128 zero group
+        }
+        let mut val = 0u64;
         let mut steps = 0usize;
         loop {
             if i >= bytes.len() || steps >= 5 {
@@ -449,7 +455,7 @@ fn decode_oid_arcs(bytes: &[u8]) -> Option<Vec<u32>> {
             let b = bytes[i];
             i += 1;
             steps += 1;
-            val = (val << 7) | ((b & 0x7F) as u32);
+            val = (val << 7) | u64::from(b & 0x7F);
             if (b & 0x80) == 0 {
                 break;
             }
@@ -458,16 +464,16 @@ fn decode_oid_arcs(bytes: &[u8]) -> Option<Vec<u32>> {
             first = false;
             if val < 40 {
                 arcs.push(0);
-                arcs.push(val);
+                arcs.push(u32::try_from(val).ok()?);
             } else if val < 80 {
                 arcs.push(1);
-                arcs.push(val - 40);
+                arcs.push((val - 40) as u32);
             } else {
                 arcs.push(2);
-                arcs.push(val - 80);
+                arcs.push(u32::try_from(val - 80).ok()?);
             }
         } else {
-            arcs.push(val);
+            arcs.push(u32::try_from(val).ok()?);
         }
     }
     Some(arcs)
@@ -1441,7 +1447,11 @@ pub unsafe extern "win64" fn ASN1BEREncObjectIdentifier2(
         return 0;
     }
     let oid = std::ptr::read_unaligned(val);
-    let n = (oid.count as usize).min(16);
+    let n = oid.count as usize;
+    if n > oid.value.len() {
+        ASN1EncSetError(enc, ASN1_ERR_LARGE);
+        return 0;
+    }
     let Some(body) = encode_oid_arcs(&oid.value[..n]) else {
         ASN1EncSetError(enc, ASN1_ERR_CORRUPT);
         return 0;
@@ -1462,7 +1472,7 @@ pub unsafe extern "win64" fn ASN1BEREncEoid(
 }
 
 pub unsafe extern "win64" fn ASN1BERDotVal2Eoid(
-    _enc: *mut Asn1Encoding,
+    enc: *mut Asn1Encoding,
     dot_val: *const u8,
     eoid: *mut Asn1EncodedOid,
 ) -> i32 {
@@ -1472,16 +1482,27 @@ pub unsafe extern "win64" fn ASN1BERDotVal2Eoid(
     let s = crate::strings::from_ansi(dot_val);
     let mut arcs = Vec::new();
     for part in s.split('.') {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            ASN1EncSetError(enc, ASN1_ERR_CORRUPT);
+            return 0;
+        }
         let Ok(v) = part.parse::<u32>() else {
+            ASN1EncSetError(enc, ASN1_ERR_CORRUPT);
             return 0;
         };
         arcs.push(v);
     }
     let Some(body) = encode_oid_arcs(&arcs) else {
+        ASN1EncSetError(enc, ASN1_ERR_CORRUPT);
         return 0;
     };
+    if body.len() > u16::MAX as usize {
+        ASN1EncSetError(enc, ASN1_ERR_LARGE);
+        return 0;
+    }
     let buf = crate::heap::alloc(body.len(), false) as *mut u8;
     if buf.is_null() {
+        ASN1EncSetError(enc, ASN1_ERR_MEMORY);
         return 0;
     }
     std::ptr::copy_nonoverlapping(body.as_ptr(), buf, body.len());
@@ -1493,7 +1514,7 @@ pub unsafe extern "win64" fn ASN1BERDotVal2Eoid(
 }
 
 pub unsafe extern "win64" fn ASN1BEREoid2DotVal(
-    _dec: *mut Asn1Decoding,
+    dec: *mut Asn1Decoding,
     eoid: *const Asn1EncodedOid,
     out_str: *mut *mut u8,
 ) -> i32 {
@@ -1506,6 +1527,7 @@ pub unsafe extern "win64" fn ASN1BEREoid2DotVal(
     }
     let slice = std::slice::from_raw_parts(eo.value, eo.length as usize);
     let Some(arcs) = decode_oid_arcs(slice) else {
+        ASN1DecSetError(dec, ASN1_ERR_CORRUPT);
         return 0;
     };
     let s = arcs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(".");
@@ -2167,6 +2189,10 @@ pub unsafe extern "win64" fn ASN1BERDecEoid(
 ) -> i32 {
     if out.is_null() { return 0; }
     let Some(len) = dec_expect_tag_and_len(dec, if tag == 0 { 0x06 } else { tag }) else { return 0; };
+    if len > u16::MAX as u32 {
+        ASN1DecSetError(dec, ASN1_ERR_LARGE);
+        return 0;
+    }
     let Some(bytes) = dec_take(dec, len as usize) else { return 0; };
     let p = crate::heap::alloc(bytes.len().max(1), false) as *mut u8;
     if p.is_null() { return 0; }
@@ -2911,6 +2937,31 @@ per_enc_nyi!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ber_oid_preserves_full_unsigned_arcs_and_rejects_invalid_groups() {
+        for arcs in [[0, 39, 0], [1, 39, 127], [2, 999, 128], [2, u32::MAX, u32::MAX]] {
+            let encoded = encode_oid_arcs(&arcs).unwrap();
+            assert_eq!(decode_oid_arcs(&encoded).unwrap(), arcs);
+        }
+        assert_eq!(encode_oid_arcs(&[2, 999, 3]).unwrap(), [0x88, 0x37, 3]);
+        assert!(encode_oid_arcs(&[1, 40]).is_none());
+        assert!(decode_oid_arcs(&[0x80, 0x2a]).is_none());
+        assert!(decode_oid_arcs(&[0x2a, 0x80, 1]).is_none());
+        assert!(decode_oid_arcs(&[0x2a, 0x81]).is_none());
+        assert!(decode_oid_arcs(&[0x2a, 0x90, 0x80, 0x80, 0x80, 0]).is_none());
+        unsafe {
+            let mut enc: Asn1Encoding = std::mem::zeroed();
+            let mut oid = Asn1Oid2 { count: 17, _pad: 0, value: [0; 16] };
+            oid.value[0] = 2;
+            assert_eq!(ASN1BEREncObjectIdentifier2(&mut enc, 0, &oid), 0);
+            assert_eq!(enc.err, ASN1_ERR_LARGE);
+            let mut eoid: Asn1EncodedOid = std::mem::zeroed();
+            assert_eq!(ASN1BERDotVal2Eoid(&mut enc, b"1.+3.6\0".as_ptr(), &mut eoid), 0);
+            assert_eq!(enc.err, ASN1_ERR_CORRUPT);
+            assert!(eoid.value.is_null());
+        }
+    }
 
     #[test]
     fn module_encoder_decoder_and_ber_roundtrip() {

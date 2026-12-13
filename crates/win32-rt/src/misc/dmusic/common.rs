@@ -16,7 +16,6 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
 
 // ---------------------------------------------------------------------------
 // DirectMusic HRESULTs (dmerror.h: FACILITY_DIRECTMUSIC = 0x878, BASE = 0x1000)
@@ -84,10 +83,18 @@ pub const DMUS_E_LOADER_FAILEDCREATE: HRESULT = make_dmus_e(0x0184);
 pub const DMUS_E_LOADER_OBJECTNOTFOUND: HRESULT = make_dmus_e(0x0185);
 pub const DMUS_E_LOADER_NOFILENAME: HRESULT = make_dmus_e(0x0186);
 pub const DMUS_E_DESCEND_CHUNK_FAIL: HRESULT = make_dmus_e(0x0210);
-pub const DMUS_E_AUDIOPATH_INACTIVE: HRESULT = make_dmus_e(0x0221);
-pub const DMUS_E_SCRIPT_ROUTINE_NOT_FOUND: HRESULT = make_dmus_e(0x0214);
-pub const DMUS_E_SCRIPT_VARIABLE_NOT_FOUND: HRESULT = make_dmus_e(0x0215);
-pub const DMUS_E_SCRIPT_VALUE_NOT_SUPPORTED: HRESULT = make_dmus_e(0x0216);
+// Wine 12.0-rc2 include/dmerror.h, Copyright (C) 2003-2004 Rok Mandeljc,
+// LGPL-2.1-or-later. These codes differ from the nearby parser errors.
+pub const DMUS_E_ALREADY_EXISTS: HRESULT = make_dmus_e(0x0201);
+pub const DMUS_E_OUT_OF_RANGE: HRESULT = make_dmus_e(0x0202);
+pub const DMUS_E_ALREADY_SENT: HRESULT = make_dmus_e(0x0204);
+pub const DMUS_E_CANNOT_FREE: HRESULT = make_dmus_e(0x0205);
+pub const DMUS_E_AUDIOPATHS_NOT_VALID: HRESULT = make_dmus_e(0x0226);
+pub const DMUS_E_AUDIOPATHS_IN_USE: HRESULT = make_dmus_e(0x0227);
+pub const DMUS_E_AUDIOPATH_INACTIVE: HRESULT = make_dmus_e(0x0229);
+pub const DMUS_E_SCRIPT_ROUTINE_NOT_FOUND: HRESULT = make_dmus_e(0x021B);
+pub const DMUS_E_SCRIPT_VARIABLE_NOT_FOUND: HRESULT = make_dmus_e(0x021A);
+pub const DMUS_E_SCRIPT_VALUE_NOT_SUPPORTED: HRESULT = make_dmus_e(0x021E);
 
 pub const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as HRESULT;
 pub const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as HRESULT;
@@ -530,6 +537,8 @@ pub unsafe fn call_slot(
     com_call_slot_raw(obj, slot, &[a1, a2, a3, a4, a5, a6, a7]).unwrap_or(E_POINTER as u64)
 }
 
+const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
+
 /// Read all remaining bytes from a COM `IStream` (guest or native) using `ISequentialStream::Read` (slot 3).
 pub unsafe fn read_istream_all(p_stream: *mut c_void) -> Result<Vec<u8>, HRESULT> {
     if p_stream.is_null() {
@@ -538,7 +547,6 @@ pub unsafe fn read_istream_all(p_stream: *mut c_void) -> Result<Vec<u8>, HRESULT
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut total = 0usize;
-    const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
     loop {
         let mut cb_read: u32 = 0;
         let hr = call_slot(
@@ -555,16 +563,19 @@ pub unsafe fn read_istream_all(p_stream: *mut c_void) -> Result<Vec<u8>, HRESULT
         if hr < 0 {
             return Err(hr);
         }
-        let n = (cb_read as usize).min(chunk.len());
+        let n = cb_read as usize;
+        if n > chunk.len() {
+            return Err(DMUS_E_CANNOTREAD);
+        }
         if n == 0 {
             break;
         }
         total += n;
         if total > MAX_STREAM_BYTES {
-            break;
+            return Err(DMUS_E_CANNOTREAD);
         }
         out.extend_from_slice(&chunk[..n]);
-        if hr == S_FALSE || n < chunk.len() {
+        if hr == S_FALSE {
             break;
         }
     }
@@ -579,18 +590,20 @@ pub unsafe fn write_istream_all(p_stream: *mut c_void, data: &[u8]) -> HRESULT {
     if data.is_empty() {
         return S_OK;
     }
+    let Ok(size) = u32::try_from(data.len()) else { return E_INVALIDARG; };
     let mut written: u32 = 0;
-    call_slot(
+    let hr = call_slot(
         p_stream,
         4,
         data.as_ptr() as u64,
-        data.len() as u64,
+        u64::from(size),
         &mut written as *mut u32 as u64,
         0,
         0,
         0,
         0,
-    ) as HRESULT
+    ) as HRESULT;
+    if hr >= 0 && written != size { DMUS_E_CANNOTWRITE } else { hr }
 }
 
 /// Lightweight RIFF chunk view for parsing DirectMusic `.sgt`/`.sty`/`.bnd`/`.dls`/`.wav`/etc.
@@ -812,9 +825,10 @@ impl DmObjMeta {
 // IReferenceClock COM object (monotonic 100ns system clock)
 // ---------------------------------------------------------------------------
 
+// Wine 12.0-rc2 dlls/dmusic/dmusic.c, master_IReferenceClock_GetTime.
+// Copyright (C) 2003-2004 Rok Mandeljc, 2012 Christian Costa (LGPL-2.1-or-later).
 struct RefClockInner {
-    origin: Instant,
-    offset_100ns: i64,
+    last_time: Option<i64>,
     next_cookie: u64,
 }
 
@@ -836,8 +850,7 @@ fn ref_clock_vtbl() -> *const usize {
 
 pub fn create_reference_clock() -> *mut c_void {
     let inner = Mutex::new(RefClockInner {
-        origin: Instant::now(),
-        offset_100ns: 10_000_000, // start at +1s so elapsed deltas stay positive
+        last_time: None,
         next_cookie: 1,
     });
     ComObj::new(ref_clock_vtbl(), inner) as *mut c_void
@@ -861,10 +874,12 @@ unsafe extern "win64" fn ref_clock_get_time(
     if p_time.is_null() {
         return E_POINTER;
     }
-    let st = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
-    let elapsed_100ns = (st.origin.elapsed().as_nanos() / 100) as i64;
-    ptr::write_unaligned(p_time, st.offset_100ns.saturating_add(elapsed_100ns));
-    S_OK
+    let mut st = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
+    // This is the same 10 MHz counter exposed by QueryPerformanceCounter,
+    // including the deterministic clock when shadow execution is enabled.
+    let now = crate::kernel32::time::interrupt_time_100ns() as i64;
+    p_time.write_unaligned(now);
+    if st.last_time.replace(now) == Some(now) { S_FALSE } else { S_OK }
 }
 
 unsafe extern "win64" fn ref_clock_advise_time(
@@ -1114,6 +1129,60 @@ unsafe extern "win64" fn track_ps_is_dirty(this: *mut c_void) -> HRESULT {
     if st.meta.dirty { S_OK } else { S_FALSE }
 }
 
+// Wine 12.0-rc2 dlls/dmime/tempotrack.c and include/dmusicf.h.
+// Copyright (C) 2003-2004 Rok Mandeljc, 2004 Raphael Junqueira (LGPL-2.1-or-later).
+// Keep the serialized "tetr" chunk as the single source for both parameter
+// lookup and IPersistStream. Win64 DMUS_IO_TEMPO_ITEM is padded before f64.
+const _: () = assert!(std::mem::size_of::<DmusTempoParam>() == 16);
+
+fn tempo_time(item: &[u8; 16]) -> i32 {
+    i32::from_le_bytes(item[..4].try_into().unwrap())
+}
+
+fn tempo_value(item: &[u8; 16]) -> f64 {
+    f64::from_le_bytes(item[8..16].try_into().unwrap())
+}
+
+fn validate_tempo_chunk(data: &[u8]) -> Result<(), HRESULT> {
+    if data.len() < 12 { return Err(E_FAIL); }
+    if &data[..4] != b"tetr" || data[8..12] != 16u32.to_le_bytes() {
+        return Err(DMUS_E_UNSUPPORTED_STREAM);
+    }
+    let size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let (items, remainder) = data[12..].as_chunks::<16>();
+    if size != data.len() - 8 || !remainder.is_empty() { return Err(E_FAIL); }
+    if !items.is_sorted_by_key(tempo_time)
+        || items.iter().any(|item| !(1.0..=1000.0).contains(&tempo_value(item)))
+    {
+        return Err(DMUS_E_OUT_OF_RANGE);
+    }
+    Ok(())
+}
+
+fn set_tempo_at(data: &mut Vec<u8>, time: i32, tempo: f64) -> Result<(), HRESULT> {
+    if !(1.0..=1000.0).contains(&tempo) { return Err(DMUS_E_OUT_OF_RANGE); }
+    if data.is_empty() {
+        data.extend_from_slice(b"tetr");
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&16u32.to_le_bytes());
+    }
+    let (items, _) = data[12..].as_chunks::<16>();
+    let index = items.partition_point(|item| tempo_time(item) <= time);
+    let mut entry = [0u8; 16];
+    entry[..4].copy_from_slice(&time.to_le_bytes());
+    entry[8..].copy_from_slice(&tempo.to_le_bytes());
+    let end = 12 + index * 16;
+    if index != 0 && tempo_time(&items[index - 1]) == time {
+        data[end - 16..end].copy_from_slice(&entry);
+    } else {
+        let size = u32::try_from(data.len() + 8).map_err(|_| E_OUTOFMEMORY)?;
+        data.try_reserve(16).map_err(|_| E_OUTOFMEMORY)?;
+        data.splice(end..end, entry);
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+    }
+    Ok(())
+}
+
 unsafe extern "win64" fn track_ps_load(this: *mut c_void, p_stm: *mut c_void) -> HRESULT {
     if this.is_null() {
         return E_INVALIDARG;
@@ -1127,6 +1196,9 @@ unsafe extern "win64" fn track_ps_load(this: *mut c_void, p_stm: *mut c_void) ->
     };
     let obj = track_from_persist(this);
     let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.clsid == CLSID_DirectMusicTempoTrack {
+        if let Err(hr) = validate_tempo_chunk(&data) { return hr; }
+    }
     st.meta.apply_loaded_bytes(data);
     S_OK
 }
@@ -1143,14 +1215,16 @@ unsafe extern "win64" fn track_ps_save(
         return E_POINTER;
     }
     let obj = track_from_persist(this);
-    let bytes = {
+    let bytes = (*obj).state.lock().unwrap_or_else(|e| e.into_inner()).meta.raw_data.clone();
+    let hr = write_istream_all(p_stm, &bytes);
+    if hr >= 0 && f_clear_dirty != 0 {
         let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        if f_clear_dirty != 0 {
+        // A guest IStream::Write callback can edit the track during Save.
+        if st.meta.raw_data == bytes {
             st.meta.dirty = false;
         }
-        st.meta.raw_data.clone()
-    };
-    write_istream_all(p_stm, &bytes)
+    }
+    hr
 }
 
 unsafe extern "win64" fn track_ps_get_size_max(this: *mut c_void, pcb_size: *mut u64) -> HRESULT {
@@ -1256,15 +1330,24 @@ unsafe extern "win64" fn track_get_param(
     }
     let st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
     if g == GUID_TempoParam && st.clsid == CLSID_DirectMusicTempoTrack {
-        let tp = DmusTempoParam {
-            mt_time,
-            dbl_tempo: st.tempo_bpm,
+        let Some(payload) = st.meta.raw_data.get(12..) else { return DMUS_E_NOT_FOUND; };
+        let (items, _) = payload.as_chunks::<16>();
+        let next = items.partition_point(|item| tempo_time(item) <= mt_time);
+        // Before the first event the following tempo is returned with a
+        // positive offset. Otherwise mtTime is relative to the last change.
+        let Some(current) = items.get(next.saturating_sub(1)) else { return DMUS_E_NOT_FOUND; };
+        let Some(offset) = tempo_time(current).checked_sub(mt_time) else { return DMUS_E_OUT_OF_RANGE; };
+        let next_time = match items.get(next) {
+            Some(item) => match tempo_time(item).checked_sub(mt_time) {
+                Some(time) => time,
+                None => return DMUS_E_OUT_OF_RANGE,
+            },
+            None => 0,
         };
-        ptr::copy_nonoverlapping(
-            &tp as *const DmusTempoParam as *const u8,
-            p_param as *mut u8,
-            std::mem::size_of::<DmusTempoParam>(),
-        );
+        let out = p_param.cast::<DmusTempoParam>();
+        ptr::addr_of_mut!((*out).mt_time).write_unaligned(offset);
+        ptr::addr_of_mut!((*out).dbl_tempo).write_unaligned(tempo_value(current));
+        if !pmt_next.is_null() { pmt_next.write_unaligned(next_time); }
         return S_OK;
     }
     if g == GUID_TimeSignature && st.clsid == CLSID_DirectMusicTimeSigTrack {
@@ -1308,19 +1391,11 @@ unsafe extern "win64" fn track_set_param(
     if g == GUID_EnableTempo || g == GUID_EnableTimeSig || g == GUID_StandardMIDIFile {
         return S_OK;
     }
-    if g == GUID_TempoParam && !p_param.is_null() {
-        let mut tp = DmusTempoParam {
-            mt_time,
-            dbl_tempo: 120.0,
-        };
-        ptr::copy_nonoverlapping(
-            p_param as *const u8,
-            &mut tp as *mut DmusTempoParam as *mut u8,
-            std::mem::size_of::<DmusTempoParam>(),
-        );
-        if tp.dbl_tempo > 0.0 && tp.dbl_tempo.is_finite() {
-            st.tempo_bpm = tp.dbl_tempo;
-        }
+    if g == GUID_TempoParam && st.clsid == CLSID_DirectMusicTempoTrack {
+        if p_param.is_null() { return E_POINTER; }
+        let tempo = ptr::addr_of!((*p_param.cast::<DmusTempoParam>()).dbl_tempo).read_unaligned();
+        if let Err(hr) = set_tempo_at(&mut st.meta.raw_data, mt_time, tempo) { return hr; }
+        st.meta.dirty = true;
         return S_OK;
     }
     if g == GUID_TimeSignature && !p_param.is_null() {
@@ -1926,8 +2001,10 @@ unsafe extern "win64" fn ms_write(
     let mut st = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
     let n = cb as usize;
     let pos = st.pos;
-    let end = pos.saturating_add(n);
-    if end > st.data.len() {
+    let Some(end) = pos.checked_add(n) else { return E_OUTOFMEMORY; };
+    if n > 0 && end > st.data.len() {
+        let extra = end - st.data.len();
+        if end > MAX_STREAM_BYTES || st.data.try_reserve(extra).is_err() { return E_OUTOFMEMORY; }
         st.data.resize(end, 0);
     }
     if n > 0 {
@@ -1975,6 +2052,9 @@ unsafe extern "win64" fn ms_set_size(
         return E_INVALIDARG;
     }
     let mut st = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
+    if lib_new_size > MAX_STREAM_BYTES as u64 { return E_OUTOFMEMORY; }
+    let extra = (lib_new_size as usize).saturating_sub(st.data.len());
+    if st.data.try_reserve(extra).is_err() { return E_OUTOFMEMORY; }
     st.data.resize(lib_new_size as usize, 0);
     S_OK
 }
@@ -1993,7 +2073,7 @@ unsafe extern "win64" fn ms_copy_to(
         let mut st = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
         let avail = st.data.len().saturating_sub(st.pos);
         let n = (cb as usize).min(avail);
-        let v = st.data[st.pos..st.pos + n].to_vec();
+        let v = st.data.get(st.pos..st.pos + n).unwrap_or_default().to_vec();
         st.pos += n;
         v
     };

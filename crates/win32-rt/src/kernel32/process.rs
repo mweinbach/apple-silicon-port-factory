@@ -45,21 +45,105 @@ pub unsafe extern "win64" fn GetCommandLineA() -> LPSTR {
     pr::cmdline_a()
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/process.c and kernel32/tests/environ.c,
+// Copyright 1996, 1998 Alexandre Julliard, LGPL-2.1-or-later. API callers
+// receive independent process-heap snapshots, distinct from the loader's PEB.
+unsafe fn env_snapshot<T: Copy>(block: &[T]) -> *mut T {
+    let ptr =
+        super::memory::HeapAlloc(crate::heap::process_heap(), 0, std::mem::size_of_val(block))
+            .cast::<T>();
+    if !ptr.is_null() {
+        std::ptr::copy_nonoverlapping(block.as_ptr(), ptr, block.len());
+    }
+    ptr
+}
+
 pub unsafe extern "win64" fn GetEnvironmentStringsW() -> LPWSTR {
-    pr::env_block_w()
+    env_snapshot(&pr::environment_units())
 }
+
 pub unsafe extern "win64" fn GetEnvironmentStrings() -> LPSTR {
-    pr::env_block_a()
+    GetEnvironmentStringsA()
 }
+
 pub unsafe extern "win64" fn GetEnvironmentStringsA() -> LPSTR {
-    pr::env_block_a()
+    env_snapshot(&pr::environment_bytes())
 }
-pub unsafe extern "win64" fn FreeEnvironmentStringsW(_p: LPWSTR) -> BOOL {
-    // Blocks are generation-cached and owned by crate::process.
+
+pub unsafe extern "win64" fn FreeEnvironmentStringsW(ptr: LPWSTR) -> BOOL {
+    super::memory::HeapFree(crate::heap::process_heap(), 0, ptr.cast())
+}
+
+pub unsafe extern "win64" fn FreeEnvironmentStringsA(ptr: LPSTR) -> BOOL {
+    super::memory::HeapFree(crate::heap::process_heap(), 0, ptr.cast())
+}
+
+// SetEnvironmentStrings rejects any malformed row before replacing the
+// environment. CreateProcess accepts a child block and skips invalid rows.
+unsafe fn environment_rows(
+    env: *const c_void,
+    unicode: bool,
+    strict: bool,
+) -> Option<Vec<(String, String)>> {
+    if env.is_null() {
+        return None;
+    }
+    let mut vars = Vec::new();
+    let mut p = env.cast::<u8>();
+    loop {
+        let row = if unicode {
+            let units = wide_vec_unaligned(p.cast());
+            if units.is_empty() {
+                break;
+            }
+            p = p.add((units.len() + 1) * 2);
+            if strict {
+                String::from_utf16(&units).ok()?
+            } else {
+                String::from_utf16_lossy(&units)
+            }
+        } else {
+            let bytes = cstr_slice(p);
+            if bytes.is_empty() {
+                break;
+            }
+            p = p.add(bytes.len() + 1);
+            String::from_utf8_lossy(bytes).into_owned()
+        };
+        // The native store can carry hidden rows such as =C:=C:\cwd.
+        // A leading '=' is part of that key and needs a second separator.
+        let start = usize::from(row.starts_with('='));
+        if let Some(separator) = row[start..].find('=').map(|offset| offset + start) {
+            let (name, value) = (&row[..separator], &row[separator + 1..]);
+            // RtlSetEnvironmentVariable uses byte-counted UNICODE_STRINGs.
+            if strict
+                && (name.encode_utf16().count() > 32767 || value.encode_utf16().count() > 32767)
+            {
+                return None;
+            }
+            vars.push((name.to_owned(), value.to_owned()));
+        } else if strict {
+            return None;
+        }
+    }
+    Some(vars)
+}
+
+unsafe fn set_environment_strings(env: *const c_void, unicode: bool) -> BOOL {
+    let Some(vars) = environment_rows(env, unicode, true) else {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    pr::set_current_env(vars);
     TRUE
 }
-pub unsafe extern "win64" fn FreeEnvironmentStringsA(_p: LPSTR) -> BOOL {
-    TRUE
+
+pub unsafe extern "win64" fn SetEnvironmentStringsW(env: LPWSTR) -> BOOL {
+    set_environment_strings(env.cast(), true)
+}
+
+pub unsafe extern "win64" fn SetEnvironmentStringsA(env: LPSTR) -> BOOL {
+    set_environment_strings(env.cast(), false)
 }
 
 pub unsafe extern "win64" fn GetEnvironmentVariableW(name: LPCWSTR, buf: LPWSTR, size: u32) -> u32 {
@@ -67,9 +151,9 @@ pub unsafe extern "win64" fn GetEnvironmentVariableW(name: LPCWSTR, buf: LPWSTR,
     match pr::get_env(&n) {
         Some(v) => {
             let w = to_wide(&v);
-            if (w.len() as u32) < size {
-                std::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len());
-                *buf.add(w.len()) = 0;
+            if (w.len() as u32) < size && !buf.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), buf.cast::<u8>(), w.len() * 2);
+                buf.add(w.len()).write_unaligned(0);
                 set_err(0);
                 w.len() as u32
             } else {
@@ -87,7 +171,7 @@ pub unsafe extern "win64" fn GetEnvironmentVariableA(name: LPCSTR, buf: LPSTR, s
     let n = from_ansi(name);
     match pr::get_env(&n) {
         Some(v) => {
-            if (v.len() as u32) < size {
+            if (v.len() as u32) < size && !buf.is_null() {
                 write_ansi_buf(&v, buf, size as usize);
                 set_err(0);
                 v.len() as u32
@@ -137,8 +221,8 @@ pub fn expand_env(s: &str) -> String {
                         rest = &after[j + 1..];
                     }
                     _ => {
-                        out.push('%');
-                        rest = after;
+                        out.push_str(&rest[i..i + j + 2]);
+                        rest = &after[j + 1..];
                     }
                 }
             }
@@ -153,12 +237,15 @@ pub fn expand_env(s: &str) -> String {
 }
 
 pub unsafe extern "win64" fn ExpandEnvironmentStringsW(src: LPCWSTR, dst: LPWSTR, size: u32) -> u32 {
-    let e = expand_env(&from_wide(src));
-    let w = to_wide_z(&e);
-    if (w.len() as u32) <= size && !dst.is_null() {
-        std::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
+    let mut required = 0usize;
+    let status = crate::ntdll::RtlExpandEnvironmentStrings(
+        std::ptr::null(), src, wcslen(src), dst, size.min(32767) as usize, &mut required,
+    );
+    if status != crate::ntdll::STATUS_SUCCESS && status != crate::ntdll::STATUS_BUFFER_TOO_SMALL {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
     }
-    w.len() as u32
+    required as u32
 }
 
 pub unsafe extern "win64" fn ExpandEnvironmentStringsA(src: LPCSTR, dst: LPSTR, size: u32) -> u32 {
@@ -647,9 +734,38 @@ pub unsafe extern "win64" fn SetPriorityClass(h: HANDLE, c: u32) -> BOOL {
     }
     TRUE
 }
-pub unsafe extern "win64" fn SetProcessPriorityBoost(_h: HANDLE, _d: BOOL) -> BOOL {
+pub(super) fn local_process_query(h: HANDLE) -> bool {
+    if is_self(h) {
+        true
+    } else {
+        let known = handles::get_as::<ChildProcessObj>(h).is_some();
+        set_err(if known { err::ERROR_NOT_SUPPORTED } else { err::ERROR_INVALID_HANDLE });
+        false
+    }
+}
+
+// See Wine 12.0-rc2 dlls/kernel32/tests/thread.c. A process-wide
+// change resets existing thread overrides as well as the creation default.
+pub unsafe extern "win64" fn SetProcessPriorityBoost(h: HANDLE, disable: BOOL) -> BOOL {
+    if !local_process_query(h) {
+        return FALSE;
+    }
+    super::threads::reset_thread_priority_boosts(disable != 0);
     TRUE
 }
+
+pub unsafe extern "win64" fn GetProcessPriorityBoost(h: HANDLE, disabled: *mut BOOL) -> BOOL {
+    if disabled.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !local_process_query(h) {
+        return FALSE;
+    }
+    disabled.write_unaligned(super::threads::process_priority_boost_disabled() as BOOL);
+    TRUE
+}
+
 pub unsafe extern "win64" fn SetProcessWorkingSetSize(_h: HANDLE, _min: usize, _max: usize) -> BOOL {
     TRUE
 }
@@ -729,8 +845,8 @@ pub unsafe extern "win64" fn GetProcessMitigationPolicy(_h: HANDLE, _p: u32, b: 
     std::ptr::write_bytes(b as *mut u8, 0, n);
     TRUE
 }
-pub unsafe extern "win64" fn SetSearchPathMode(_f: u32) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn SetSearchPathMode(flags: u32) -> BOOL {
+    super::file::set_search_path_mode(flags)
 }
 
 /// Return `(virtual_size, peak_virtual_size, resident_size, peak_resident_size)` in bytes
@@ -1169,47 +1285,7 @@ fn is_pe_file(host: &std::path::Path) -> bool {
 
 #[cfg(not(target_os = "ios"))]
 unsafe fn parse_env_block(env: *const c_void, unicode: bool) -> Vec<(String, String)> {
-    let mut vars = Vec::new();
-    if unicode {
-        let mut p = env as *const u16;
-        loop {
-            if std::ptr::read_unaligned(p) == 0 {
-                break;
-            }
-            let mut u16s = Vec::new();
-            while std::ptr::read_unaligned(p) != 0 {
-                u16s.push(std::ptr::read_unaligned(p));
-                p = p.add(1);
-            }
-            p = p.add(1);
-            let s = String::from_utf16_lossy(&u16s);
-            if let Some((k, v)) = s.split_once('=') {
-                if !k.is_empty() {
-                    vars.push((k.to_string(), v.to_string()));
-                }
-            }
-        }
-    } else {
-        let mut p = env as *const u8;
-        loop {
-            if *p == 0 {
-                break;
-            }
-            let mut bytes = Vec::new();
-            while *p != 0 {
-                bytes.push(*p);
-                p = p.add(1);
-            }
-            p = p.add(1);
-            let s = String::from_utf8_lossy(&bytes);
-            if let Some((k, v)) = s.split_once('=') {
-                if !k.is_empty() {
-                    vars.push((k.to_string(), v.to_string()));
-                }
-            }
-        }
-    }
-    vars
+    environment_rows(env, unicode, false).unwrap_or_default()
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -2077,8 +2153,10 @@ fn clamp_live_thread_affinities(proc_mask: usize) {
         if cur != 0 && (cur & !proc_mask) != 0 {
             let next = if (cur & proc_mask) != 0 { cur & proc_mask } else { proc_mask };
             t.affinity_mask.store(next, Ordering::Release);
-            crate::thread::sched::apply_affinity_mask(&t, next, proc_mask);
         }
+        // A process mask change can also change which CPU-set or ideal
+        // processor preference is eligible on a thread that inherits it.
+        crate::thread::sched::apply_affinity_mask(&t, t.affinity_mask.load(Ordering::Acquire), proc_mask);
     }
 }
 
@@ -3671,15 +3749,34 @@ pub unsafe extern "win64" fn SetErrorMode(m: u32) -> u32 {
 pub unsafe extern "win64" fn GetErrorMode() -> u32 {
     ERROR_MODE.load(Ordering::Relaxed)
 }
+// Wine 12.0-rc2 dlls/kernelbase/thread.c. Copyright 1996, 2002,
+// 2019 Alexandre Julliard. SPDX-License-Identifier: LGPL-2.1-or-later
+// SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX and SEM_NOOPENFILEERRORBOX
+// correspond to bits 4, 5 and 6 in the guest TEB's HardErrorMode.
+fn win32_thread_error_mode(native: u32) -> u32 {
+    ((native & 0x30) >> 4) | ((native & 0x40) << 9)
+}
+
 pub unsafe extern "win64" fn SetThreadErrorMode(m: u32, old: *mut u32) -> BOOL {
-    let o = ERROR_MODE.swap(m, Ordering::Relaxed);
+    if m & !0x8003 != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let native = ((m & 3) << 4) | ((m & 0x8000) >> 9);
+    let mut previous = 0;
+    let status = crate::ntdll::RtlSetThreadErrorMode(native, &mut previous);
+    if status != crate::ntdll::STATUS_SUCCESS {
+        set_err(crate::ntdll::RtlNtStatusToDosError(status));
+        return FALSE;
+    }
     if !old.is_null() {
-        *old = o;
+        old.write_unaligned(win32_thread_error_mode(previous));
     }
     TRUE
 }
+
 pub unsafe extern "win64" fn GetThreadErrorMode() -> u32 {
-    ERROR_MODE.load(Ordering::Relaxed)
+    win32_thread_error_mode(crate::ntdll::RtlGetThreadErrorMode())
 }
 
 pub unsafe extern "win64" fn FatalAppExitA(_a: u32, msg: LPCSTR) {
@@ -4025,116 +4122,249 @@ pub unsafe extern "win64" fn FormatMessageA(flags: u32, source: *const c_void, i
 // Misc
 // ---------------------------------------------------------------------------
 
-struct GlobalAtomTable {
-    by_name: std::collections::HashMap<String, u16>,
-    by_atom: std::collections::HashMap<u16, String>,
+// Atom semantics adapted from Wine 12.0-rc2, dlls/kernel32/atom.c
+// (Copyright 1993, 1994, 1995 Alexandre Julliard, LGPL-2.1-or-later).
+// Keep local atoms separate from the global table shared with user32. As
+// elsewhere in this runtime, "global" is scoped to one guest process.
+const FIRST_STRING_ATOM: u16 = 0xc000;
+const MAX_ATOM_LEN: usize = 255;
+
+struct AtomTable {
+    by_name: std::collections::HashMap<Vec<u16>, u16>,
+    // Preserve the spelling supplied by the first caller, including raw WCHARs.
+    by_atom: std::collections::HashMap<u16, (Vec<u16>, u32)>,
     next_atom: u16,
 }
 
-fn global_atom_table() -> &'static std::sync::Mutex<GlobalAtomTable> {
-    static ATOMS: OnceLock<std::sync::Mutex<GlobalAtomTable>> = OnceLock::new();
-    ATOMS.get_or_init(|| {
-        std::sync::Mutex::new(GlobalAtomTable {
-            by_name: std::collections::HashMap::new(),
-            by_atom: std::collections::HashMap::new(),
-            next_atom: 0xC000,
-        })
-    })
+impl AtomTable {
+    fn new(entries: u32) -> Self {
+        // InitAtomTable's argument is a hash size hint, not a limit on atom IDs.
+        let capacity = if (4..=511).contains(&entries) { entries as usize } else { 37 };
+        Self {
+            by_name: std::collections::HashMap::with_capacity(capacity),
+            by_atom: std::collections::HashMap::with_capacity(capacity),
+            next_atom: FIRST_STRING_ATOM,
+        }
+    }
+
+    fn key(name: &[u16]) -> Vec<u16> {
+        name.iter().copied().map(wupper).collect()
+    }
+
+    fn lookup(&mut self, name: &[u16], add: bool) -> Result<u16, u32> {
+        if name.is_empty() || name.len() > MAX_ATOM_LEN {
+            return Err(err::ERROR_INVALID_PARAMETER);
+        }
+        if let Some(digits) = name.strip_prefix(&[b'#' as u16]) {
+            if !digits.is_empty() && digits.iter().all(|u| (48..=57).contains(u)) {
+                let mut number = 0u32;
+                for &digit in digits {
+                    number = number * 10 + u32::from(digit - 48);
+                    if number >= u32::from(FIRST_STRING_ATOM) {
+                        return Err(err::ERROR_INVALID_PARAMETER);
+                    }
+                }
+                return if number == 0 { Err(err::ERROR_INVALID_PARAMETER) } else { Ok(number as u16) };
+            }
+        }
+        let key = Self::key(name);
+        if let Some(&atom) = self.by_name.get(&key) {
+            if add {
+                let (_, count) = self.by_atom.get_mut(&atom).unwrap();
+                *count = count.checked_add(1).ok_or(err::ERROR_NOT_ENOUGH_MEMORY)?;
+            }
+            return Ok(atom);
+        }
+        if !add {
+            return Err(err::ERROR_FILE_NOT_FOUND);
+        }
+        for _ in FIRST_STRING_ATOM..=u16::MAX {
+            let atom = self.next_atom;
+            self.next_atom = atom.checked_add(1).unwrap_or(FIRST_STRING_ATOM);
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.by_atom.entry(atom) {
+                self.by_name.insert(key, atom);
+                entry.insert((name.to_vec(), 1));
+                return Ok(atom);
+            }
+        }
+        Err(err::ERROR_NOT_ENOUGH_MEMORY)
+    }
 }
 
-fn parse_integer_atom_str(s: &str) -> Option<u16> {
-    let digits = s.strip_prefix('#')?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let val: u32 = digits.parse().ok()?;
-    (1..0xC000).contains(&val).then_some(val as u16)
+fn global_atom_table() -> &'static std::sync::Mutex<AtomTable> {
+    static ATOMS: OnceLock<std::sync::Mutex<AtomTable>> = OnceLock::new();
+    ATOMS.get_or_init(|| std::sync::Mutex::new(AtomTable::new(0)))
+}
+
+fn local_atom_table(entries: u32) -> &'static std::sync::Mutex<AtomTable> {
+    static ATOMS: OnceLock<std::sync::Mutex<AtomTable>> = OnceLock::new();
+    ATOMS.get_or_init(|| std::sync::Mutex::new(AtomTable::new(entries)))
+}
+
+fn atom_table(global: bool) -> &'static std::sync::Mutex<AtomTable> {
+    if global { global_atom_table() } else { local_atom_table(0) }
 }
 
 pub(crate) fn global_add_atom(s: &str) -> u16 {
-    if s.is_empty() {
-        return 0;
-    }
-    if let Some(int_atom) = parse_integer_atom_str(s) {
-        return int_atom;
-    }
-    let mut tbl = crate::thread::defer_lock(global_atom_table());
-    let key = s.to_lowercase();
-    if let Some(&a) = tbl.by_name.get(&key) {
-        return a;
-    }
-    // Allocate a free string atom in 0xC000..=0xFFFF.
-    for _ in 0..0x4000u32 {
-        let candidate = tbl.next_atom;
-        tbl.next_atom = if candidate == 0xFFFF { 0xC000 } else { candidate + 1 };
-        if !tbl.by_atom.contains_key(&candidate) {
-            tbl.by_name.insert(key.clone(), candidate);
-            tbl.by_atom.insert(candidate, key);
-            return candidate;
-        }
-    }
-    0
+    let result = crate::thread::defer_lock(global_atom_table()).lookup(&to_wide(s), true);
+    result.unwrap_or_else(|e| {
+        set_err(e);
+        0
+    })
 }
 
 pub(crate) fn global_find_atom(s: &str) -> Option<u16> {
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(int_atom) = parse_integer_atom_str(s) {
-        return Some(int_atom);
-    }
-    let tbl = crate::thread::defer_lock(global_atom_table());
-    tbl.by_name.get(&s.to_lowercase()).copied()
+    crate::thread::defer_lock(global_atom_table()).lookup(&to_wide(s), false).ok()
 }
 
+unsafe fn atom_arg(input: usize, wide: bool, add: bool, global: bool) -> u16 {
+    if input <= 0xffff {
+        if input >= usize::from(FIRST_STRING_ATOM) {
+            set_err(err::ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        return input as u16;
+    }
+    let name = if wide {
+        read_wide_units_z(input as LPCWSTR, MAX_ATOM_LEN + 1)
+    } else {
+        // CP_ACP is UTF-8. The limit applies after converting to UTF-16.
+        to_wide(&read_ansi_z(input as LPCSTR, 3 * MAX_ATOM_LEN + 1))
+    };
+    let result = crate::thread::defer_lock(atom_table(global)).lookup(&name, add);
+    result.unwrap_or_else(|e| {
+        set_err(e);
+        0
+    })
+}
+
+pub unsafe extern "win64" fn InitAtomTable(entries: u32) -> BOOL {
+    local_atom_table(entries);
+    TRUE
+}
+pub unsafe extern "win64" fn AddAtomW(s: LPCWSTR) -> u16 {
+    atom_arg(s as usize, true, true, false)
+}
+pub unsafe extern "win64" fn AddAtomA(s: LPCSTR) -> u16 {
+    atom_arg(s as usize, false, true, false)
+}
+pub unsafe extern "win64" fn FindAtomW(s: LPCWSTR) -> u16 {
+    atom_arg(s as usize, true, false, false)
+}
+pub unsafe extern "win64" fn FindAtomA(s: LPCSTR) -> u16 {
+    atom_arg(s as usize, false, false, false)
+}
 pub unsafe extern "win64" fn GlobalAddAtomW(s: LPCWSTR) -> u16 {
-    if s.is_null() {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let addr = s as usize;
-    if addr <= 0xFFFF {
-        return addr as u16;
-    }
-    let name = from_wide(s);
-    if name.is_empty() {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    global_add_atom(&name)
+    atom_arg(s as usize, true, true, true)
 }
 pub unsafe extern "win64" fn GlobalAddAtomA(s: LPCSTR) -> u16 {
-    if s.is_null() {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let addr = s as usize;
-    if addr <= 0xFFFF {
-        return addr as u16;
-    }
-    let name = from_ansi(s);
-    if name.is_empty() {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    global_add_atom(&name)
+    atom_arg(s as usize, false, true, true)
 }
-pub unsafe extern "win64" fn GlobalDeleteAtom(_a: u16) -> u16 {
+pub unsafe extern "win64" fn GlobalFindAtomW(s: LPCWSTR) -> u16 {
+    atom_arg(s as usize, true, false, true)
+}
+pub unsafe extern "win64" fn GlobalFindAtomA(s: LPCSTR) -> u16 {
+    atom_arg(s as usize, false, false, true)
+}
+
+fn delete_atom(atom: u16, global: bool) -> u16 {
+    if atom < FIRST_STRING_ATOM {
+        return 0;
+    }
+    let mut table = crate::thread::defer_lock(atom_table(global));
+    let Some((_, count)) = table.by_atom.get_mut(&atom) else {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return atom;
+    };
+    *count -= 1;
+    if *count == 0 {
+        let (name, _) = table.by_atom.remove(&atom).unwrap();
+        table.by_name.remove(&AtomTable::key(&name));
+    }
     0
+}
+
+pub unsafe extern "win64" fn DeleteAtom(atom: u16) -> u16 {
+    delete_atom(atom, false)
+}
+pub unsafe extern "win64" fn GlobalDeleteAtom(atom: u16) -> u16 {
+    delete_atom(atom, true)
+}
+
+unsafe fn atom_name(atom: u16, buf: *mut u8, count: i32, wide: bool, global: bool) -> u32 {
+    if count <= 0 {
+        set_err(err::ERROR_MORE_DATA);
+        return 0;
+    }
+    if atom == 0 || buf.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let name = if atom < FIRST_STRING_ATOM {
+        to_wide(&format!("#{atom}"))
+    } else {
+        let table = crate::thread::defer_lock(atom_table(global));
+        let Some((name, _)) = table.by_atom.get(&atom) else {
+            set_err(err::ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        name.clone()
+    };
+    let count = count as usize;
+    if !wide {
+        let (truncated, n) = write_ansi_trunc(&String::from_utf16_lossy(&name), buf, count);
+        if truncated {
+            set_err(err::ERROR_MORE_DATA);
+            if global {
+                return 0;
+            }
+        }
+        return n as u32;
+    }
+    // GlobalGetAtomNameW fills the entire buffer, omitting the terminator
+    // for an exact fit. Local GetAtomNameW always reserves space for it.
+    let n = name.len().min(if global { count } else { count - 1 });
+    std::ptr::copy_nonoverlapping(name.as_ptr().cast::<u8>(), buf, n * 2);
+    if n < count {
+        buf.cast::<u16>().add(n).write_unaligned(0);
+    }
+    if global && n < name.len() {
+        set_err(err::ERROR_MORE_DATA);
+    } else if !global && n == 0 {
+        set_err(err::ERROR_INSUFFICIENT_BUFFER);
+    }
+    n as u32
+}
+
+pub unsafe extern "win64" fn GetAtomNameW(atom: u16, buf: LPWSTR, count: i32) -> u32 {
+    atom_name(atom, buf.cast(), count, true, false)
+}
+pub unsafe extern "win64" fn GetAtomNameA(atom: u16, buf: LPSTR, count: i32) -> u32 {
+    atom_name(atom, buf, count, false, false)
+}
+pub unsafe extern "win64" fn GlobalGetAtomNameW(atom: u16, buf: LPWSTR, count: i32) -> u32 {
+    atom_name(atom, buf.cast(), count, true, true)
+}
+pub unsafe extern "win64" fn GlobalGetAtomNameA(atom: u16, buf: LPSTR, count: i32) -> u32 {
+    atom_name(atom, buf, count, false, true)
 }
 
 pub unsafe extern "win64" fn GetProcessMemoryInfo(h: HANDLE, out: *mut u8, cb: u32) -> BOOL {
     K32GetProcessMemoryInfo(h, out, cb)
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/loader.c, IsApiSetImplemented (LGPL-2.1-or-later).
+// Copyright 1993 Robert J. Amstadt, 2006 Mike McCormack, 1995/2003/2019 Alexandre Julliard.
+// Presence requires the exact extensionless contract and a nonempty host entry.
+// Loader fallback aliases and ordinary DLL names have different semantics.
 pub unsafe extern "win64" fn IsApiSetImplemented(contract: LPCSTR) -> BOOL {
-    let name = from_ansi_opt(contract).unwrap_or_default();
-    let c = crate::canonical_dll(&name);
-    (c != normalize_dll(&name) || crate::find_builtin(&c).is_some()) as BOOL
-}
-
-fn normalize_dll(s: &str) -> String {
-    pe_image::normalize_dll_name(s)
+    use crate::misc::apisetschema::{query_namespace_v6, schema_v6_bytes};
+    let bytes = crate::strings::read_ansi_bytes_z(contract, 32768);
+    if !bytes.is_ascii() || bytes.len() == 32768 {
+        return FALSE;
+    }
+    let units: Vec<u16> = bytes.into_iter().map(u16::from).collect();
+    matches!(query_namespace_v6(schema_v6_bytes(), &units, true), Ok((true, Some(_)))) as BOOL
 }
 
 pub unsafe extern "win64" fn QuirkIsEnabled(_quirk: *const c_void) -> BOOL {
@@ -4186,18 +4416,39 @@ pub unsafe extern "win64" fn GetPackageFamilyName(_h: HANDLE, _len: *mut u32, _b
     15700
 }
 
-pub unsafe extern "win64" fn WerRegisterRuntimeExceptionModule(_p: LPCWSTR, _c: *mut c_void) -> HRESULT {
-    S_OK
+// Wine 12.0-rc2 dlls/kernel32/kernel32.spec imports these from kernelbase.
+// Use the same guest registry as wer.dll for registrations and reports.
+pub unsafe extern "win64" fn WerGetFlags(process: HANDLE, flags: *mut u32) -> HRESULT {
+    crate::misc::wer::WerGetFlags(process, flags)
 }
-pub unsafe extern "win64" fn WerSetFlags(_f: u32) -> HRESULT {
-    S_OK
+pub unsafe extern "win64" fn WerSetFlags(flags: u32) -> HRESULT {
+    crate::misc::wer::WerSetFlags(flags)
 }
-pub unsafe extern "win64" fn WerRegisterCustomMetadata(_key: LPCWSTR, _val: LPCWSTR) -> HRESULT {
-    S_OK
+pub unsafe extern "win64" fn WerRegisterCustomMetadata(key: LPCWSTR, value: LPCWSTR) -> HRESULT {
+    crate::misc::wer::WerRegisterCustomMetadata(key, value)
 }
-pub unsafe extern "win64" fn WerUnregisterCustomMetadata(_key: LPCWSTR) -> HRESULT {
-    S_OK
+pub unsafe extern "win64" fn WerUnregisterCustomMetadata(key: LPCWSTR) -> HRESULT {
+    crate::misc::wer::WerUnregisterCustomMetadata(key)
 }
+pub unsafe extern "win64" fn WerRegisterFile(file: LPCWSTR, kind: u32, flags: u32) -> HRESULT {
+    crate::misc::wer::WerRegisterFile(file, kind, flags)
+}
+pub unsafe extern "win64" fn WerUnregisterFile(file: LPCWSTR) -> HRESULT {
+    crate::misc::wer::WerUnregisterFile(file)
+}
+pub unsafe extern "win64" fn WerRegisterMemoryBlock(address: LPVOID, size: u32) -> HRESULT {
+    crate::misc::wer::WerRegisterMemoryBlock(address, size)
+}
+pub unsafe extern "win64" fn WerUnregisterMemoryBlock(address: LPVOID) -> HRESULT {
+    crate::misc::wer::WerUnregisterMemoryBlock(address)
+}
+pub unsafe extern "win64" fn WerRegisterRuntimeExceptionModule(file: LPCWSTR, context: LPVOID) -> HRESULT {
+    crate::misc::wer::WerRegisterRuntimeExceptionModule(file, context)
+}
+pub unsafe extern "win64" fn WerUnregisterRuntimeExceptionModule(file: LPCWSTR, context: LPVOID) -> HRESULT {
+    crate::misc::wer::WerUnregisterRuntimeExceptionModule(file, context)
+}
+
 pub unsafe extern "win64" fn RegisterApplicationRestart(_c: LPCWSTR, _f: u32) -> HRESULT {
     S_OK
 }
@@ -4347,6 +4598,154 @@ pub unsafe extern "win64" fn AddVectoredExceptionHandler(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn replace_environment_is_atomic_and_snapshots_remain_independent() {
+        struct RestoreEnvironment(Vec<(String, String)>);
+        impl Drop for RestoreEnvironment {
+            fn drop(&mut self) {
+                pr::set_current_env(std::mem::take(&mut self.0));
+            }
+        }
+        unsafe {
+            let _restore = RestoreEnvironment(pr::env_vars());
+            let initial = pr::initial_env_vars();
+            let initial_generation = pr::env_init_gen();
+            let mut ansi = "first=old\0SECOND=2\0\0".as_bytes().to_vec();
+            assert_eq!(SetEnvironmentStringsA(ansi.as_mut_ptr()), TRUE);
+            let old = GetEnvironmentStringsW();
+            let old_ansi = GetEnvironmentStrings();
+            assert!(!old.is_null() && !old_ansi.is_null());
+            assert_eq!(crate::heap::size(old_ansi.cast()), Some(ansi.len()));
+            assert_eq!(std::slice::from_raw_parts(old_ansi, ansi.len()), ansi);
+            let mut bytes = vec![0xa5];
+            for c in "Z=last\0First=ignored\0first=雪=x\0Empty=\0Ä=old\0ä=new\0=C:=C:\\cwd\0\0".encode_utf16() {
+                bytes.extend(c.to_le_bytes());
+            }
+            let original = bytes.clone();
+            let generation = pr::ENV_GEN.load(Ordering::Acquire);
+            assert_eq!(
+                SetEnvironmentStringsW(bytes.as_mut_ptr().add(1).cast()),
+                TRUE
+            );
+            assert_eq!(
+                pr::ENV_GEN.load(Ordering::Acquire),
+                generation.wrapping_add(1)
+            );
+            assert_eq!(pr::env_init_gen(), initial_generation);
+            assert_eq!(pr::initial_env_vars(), initial);
+            assert_eq!(bytes, original);
+            assert_eq!(pr::get_env("FIRST").as_deref(), Some("雪=x"));
+            assert_eq!(pr::get_env("Ä").as_deref(), Some("new"));
+            assert_eq!(pr::get_env("=C:").as_deref(), Some(r"C:\cwd"));
+            let snapshot = GetEnvironmentStringsW();
+            assert_eq!(SetEnvironmentStringsW(snapshot), TRUE);
+            assert_eq!(pr::get_env("=C:").as_deref(), Some(r"C:\cwd"));
+            assert_eq!(FreeEnvironmentStringsW(snapshot), TRUE);
+            assert_eq!(pr::get_env("empty").as_deref(), Some(""));
+            assert_eq!(pr::get_env("second"), None);
+            let mut output = [0x5au8; 10];
+            let out = output.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(
+                GetEnvironmentVariableW(to_wide_z("First").as_ptr(), out, 3),
+                4
+            );
+            assert_eq!(output, [0x5a; 10]);
+            assert_eq!(
+                GetEnvironmentVariableW(to_wide_z("First").as_ptr(), out, 4),
+                3
+            );
+            assert_eq!(from_wide(out), "雪=x");
+            assert_eq!((output[0], output[9]), (0x5a, 0x5a));
+            assert_eq!(
+                ExpandEnvironmentStringsW(to_wide_z("%First%").as_ptr(), out, 4),
+                4
+            );
+            assert_eq!(from_wide(out), "雪=x");
+            assert_eq!(expand_env("%missing%%first%"), "%missing%雪=x");
+            let before_failure = pr::env_vars();
+            for bad in ["one=two\0no_separator\0\0", "=missing_name\0\0"] {
+                let mut invalid = to_wide(bad);
+                assert_eq!(SetEnvironmentStringsW(invalid.as_mut_ptr()), FALSE);
+                assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(pr::env_vars(), before_failure);
+            }
+            assert_eq!(SetEnvironmentStringsA(std::ptr::null_mut()), FALSE);
+            assert_eq!(pr::env_vars(), before_failure);
+            let mut empty = [0u16; 2];
+            assert_eq!(SetEnvironmentStringsW(empty.as_mut_ptr()), TRUE);
+            assert!(pr::env_vars().is_empty());
+            assert_eq!(SetEnvironmentStringsW(old), TRUE);
+            assert_eq!(pr::get_env("first").as_deref(), Some("old"));
+            assert_eq!(pr::get_env("second").as_deref(), Some("2"));
+            assert_eq!(FreeEnvironmentStringsA(old_ansi), TRUE);
+            assert_eq!(FreeEnvironmentStringsW(old), TRUE);
+        }
+    }
+
+    #[test]
+    fn atoms_distinguish_local_global_and_integer_names() {
+        unsafe {
+            assert_eq!(InitAtomTable(7), TRUE);
+            assert_eq!(AddAtomW(42 as LPCWSTR), 42);
+            assert_eq!(FindAtomA(b"#42\0".as_ptr()), 42);
+            assert_eq!(AddAtomA(0xbfff as LPCSTR), 0xbfff);
+            assert_eq!(GlobalFindAtomW(0xc000 as LPCWSTR), 0);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(AddAtomA(b"#65535\0".as_ptr()), 0);
+            assert_eq!(AddAtomW(to_wide_z(&"x".repeat(256)).as_ptr()), 0);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+
+            let original = to_wide_z("MixedCaseAtom");
+            let alternate = b"mixedcaseatom\0".as_ptr();
+            let local = AddAtomW(original.as_ptr());
+            assert!(local >= FIRST_STRING_ATOM);
+            assert_eq!(AddAtomA(alternate), local);
+            assert_eq!(GlobalFindAtomA(alternate), 0);
+            assert_eq!(GetLastError(), err::ERROR_FILE_NOT_FOUND);
+            let global = GlobalAddAtomW(original.as_ptr());
+            assert_eq!(GlobalFindAtomA(alternate), global);
+            assert!(global >= FIRST_STRING_ATOM);
+            let mut buf = [0xcdu8; 32];
+            let wide = buf.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(GetAtomNameW(local, wide, 14), 13);
+            assert_eq!(read_wide_units_z(wide, 14), &original[..13]);
+            assert_eq!(wide.add(13).read_unaligned(), 0);
+            assert_eq!(buf[29], 0xcd);
+            assert_eq!(GetAtomNameW(local, wide, 3), 2);
+            assert_eq!(wide.add(2).read_unaligned(), 0);
+            assert_eq!(GlobalGetAtomNameW(global, wide, 3), 3);
+            assert_eq!(wide.add(2).read_unaligned(), b'x' as u16);
+            assert_eq!(GetLastError(), err::ERROR_MORE_DATA);
+            assert_eq!(DeleteAtom(local), 0);
+            assert_eq!(FindAtomA(alternate), local);
+            assert_eq!(DeleteAtom(local), 0);
+            assert_eq!(FindAtomA(alternate), 0);
+            assert_eq!(GlobalFindAtomA(alternate), global);
+            assert_eq!(GlobalDeleteAtom(global), 0);
+            assert_eq!(GlobalFindAtomA(alternate), 0);
+        }
+    }
+
+    #[test]
+    fn wer_registrations_are_shared_across_dlls() {
+        unsafe {
+            let mut old = 0;
+            assert_eq!(WerGetFlags(GetCurrentProcess(), &mut old), S_OK);
+            assert_eq!(WerSetFlags(1), S_OK);
+            let mut flags = 0;
+            assert_eq!(crate::misc::wer::WerGetFlags(GetCurrentProcess(), &mut flags), S_OK);
+            assert_eq!(WerSetFlags(old), S_OK);
+            assert_eq!(flags, 1);
+            let address = (&mut flags as *mut u32).cast();
+            assert_eq!(WerRegisterMemoryBlock(address, 0), E_INVALIDARG);
+            assert_eq!(WerRegisterMemoryBlock(address, 4), S_OK);
+            assert_eq!(crate::misc::wer::WerUnregisterMemoryBlock(address), S_OK);
+            assert_ne!(WerUnregisterMemoryBlock(address), S_OK);
+            assert_eq!(WerRegisterCustomMetadata(std::ptr::null(), std::ptr::null()), E_INVALIDARG);
+        }
+    }
+
     #[test]
     fn pointer_codec() {
         let p = 0x1234_5678_9abc_usize;
@@ -4682,6 +5081,7 @@ pub(crate) mod tests {
         crate::path::protect_native_subtree(&subtree_dir);
         crate::mark_native_authoritative_dll("eossdk-win64-shipping.dll", true);
         crate::mark_native_authoritative_dll("xinput1_3.dll", true);
+        crate::mark_native_authoritative_dll("d3dcompiler_46.dll", true);
 
         let cmd = build_child_runner_command(
             std::path::Path::new("/usr/bin/true"),
@@ -4707,7 +5107,7 @@ pub(crate) mod tests {
         assert!(crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_some());
 
         let restored = crate::path::apply_encoded_protected_native(&encoded);
-        assert!(restored >= 5);
+        assert!(restored >= 6);
         assert!(crate::path::is_protected_host_write(&manifest_file));
         assert!(crate::path::is_protected_host_write(&native_dylib));
         assert!(crate::path::is_protected_host_remove_or_rename(&native_dylib));
@@ -4717,7 +5117,14 @@ pub(crate) mod tests {
         // (never falling back to compiled-in offline builtins).
         assert!(crate::is_native_authoritative_dll("eossdk-win64-shipping.dll"));
         assert!(crate::is_native_authoritative_dll("xinput1_3.dll"));
-        assert!(crate::is_native_authoritative_dll("xinput1_4.dll"));
+        // XInput has independent per-version export tables. Only a true
+        // DLL alias inherits the native binding of its canonical target.
+        assert!(!crate::is_native_authoritative_dll("xinput1_4.dll"));
+        assert!(crate::DllRegistry::lookup("xinput1_3.dll", "XInputGetState").is_none());
+        assert!(crate::DllRegistry::lookup("xinput1_4.dll", "XInputGetState").is_some());
+        assert!(crate::is_native_authoritative_dll("d3dcompiler_46.dll"));
+        assert!(crate::is_native_authoritative_dll("d3dcompiler_47.dll"));
+        assert!(crate::DllRegistry::lookup("d3dcompiler_47.dll", "D3DCompile").is_none());
         assert!(crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_none());
         assert!(crate::DllRegistry::lookup("eossdk-win64-shipping.dll", "EOS_Initialize").is_none());
 

@@ -10,7 +10,91 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+// Public aliases from Wine 12.0-rc2 dlls/ole32/ole32.spec. Keep the same
+// callable entries, class registries, storage state and allocators across DLLs.
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "CoCopyProxy", ptr: crate::Ptr(super::combase::CoCopyProxy as *const ()) },
+    crate::Export { name: "CoGetPSClsid", ptr: crate::Ptr(super::combase::CoGetPSClsid as *const ()) },
+    crate::Export { name: "CoGetTreatAsClass", ptr: crate::Ptr(super::combase::CoGetTreatAsClass as *const ()) },
+    crate::Export { name: "CoRegisterPSClsid", ptr: crate::Ptr(super::combase::CoRegisterPSClsid as *const ()) },
+    crate::Export { name: "CoTreatAsClass", ptr: crate::Ptr(super::combase::CoTreatAsClass as *const ()) },
+    crate::Export { name: "CLIPFORMAT_UserFree", ptr: crate::Ptr(super::combase::CLIPFORMAT_UserFree as *const ()) },
+    crate::Export { name: "CLIPFORMAT_UserMarshal", ptr: crate::Ptr(super::combase::CLIPFORMAT_UserMarshal as *const ()) },
+    crate::Export { name: "CLIPFORMAT_UserSize", ptr: crate::Ptr(super::combase::CLIPFORMAT_UserSize as *const ()) },
+    crate::Export { name: "CLIPFORMAT_UserUnmarshal", ptr: crate::Ptr(super::combase::CLIPFORMAT_UserUnmarshal as *const ()) },
+    crate::Export { name: "HACCEL_UserFree", ptr: crate::Ptr(super::combase::HACCEL_UserFree as *const ()) },
+    crate::Export { name: "HACCEL_UserMarshal", ptr: crate::Ptr(super::combase::HACCEL_UserMarshal as *const ()) },
+    crate::Export { name: "HACCEL_UserSize", ptr: crate::Ptr(super::combase::HACCEL_UserSize as *const ()) },
+    crate::Export { name: "HACCEL_UserUnmarshal", ptr: crate::Ptr(super::combase::HACCEL_UserUnmarshal as *const ()) },
+    crate::Export { name: "HBRUSH_UserFree", ptr: crate::Ptr(super::combase::HBRUSH_UserFree as *const ()) },
+    crate::Export { name: "HBRUSH_UserMarshal", ptr: crate::Ptr(super::combase::HBRUSH_UserMarshal as *const ()) },
+    crate::Export { name: "HBRUSH_UserSize", ptr: crate::Ptr(super::combase::HBRUSH_UserSize as *const ()) },
+    crate::Export { name: "HBRUSH_UserUnmarshal", ptr: crate::Ptr(super::combase::HBRUSH_UserUnmarshal as *const ()) },
+    crate::Export { name: "HDC_UserFree", ptr: crate::Ptr(super::combase::HDC_UserFree as *const ()) },
+    crate::Export { name: "HDC_UserMarshal", ptr: crate::Ptr(super::combase::HDC_UserMarshal as *const ()) },
+    crate::Export { name: "HDC_UserSize", ptr: crate::Ptr(super::combase::HDC_UserSize as *const ()) },
+    crate::Export { name: "HDC_UserUnmarshal", ptr: crate::Ptr(super::combase::HDC_UserUnmarshal as *const ()) },
+    crate::Export { name: "HGLOBAL_UserFree", ptr: crate::Ptr(super::combase::HGLOBAL_UserFree as *const ()) },
+    crate::Export { name: "HGLOBAL_UserMarshal", ptr: crate::Ptr(super::combase::HGLOBAL_UserMarshal as *const ()) },
+    crate::Export { name: "HGLOBAL_UserSize", ptr: crate::Ptr(super::combase::HGLOBAL_UserSize as *const ()) },
+    crate::Export { name: "HGLOBAL_UserUnmarshal", ptr: crate::Ptr(super::combase::HGLOBAL_UserUnmarshal as *const ()) },
+    crate::Export { name: "HICON_UserFree", ptr: crate::Ptr(super::combase::HICON_UserFree as *const ()) },
+    crate::Export { name: "HICON_UserMarshal", ptr: crate::Ptr(super::combase::HICON_UserMarshal as *const ()) },
+    crate::Export { name: "HICON_UserSize", ptr: crate::Ptr(super::combase::HICON_UserSize as *const ()) },
+    crate::Export { name: "HICON_UserUnmarshal", ptr: crate::Ptr(super::combase::HICON_UserUnmarshal as *const ()) },
+    crate::Export { name: "HMENU_UserFree", ptr: crate::Ptr(super::combase::HMENU_UserFree as *const ()) },
+    crate::Export { name: "HMENU_UserMarshal", ptr: crate::Ptr(super::combase::HMENU_UserMarshal as *const ()) },
+    crate::Export { name: "HMENU_UserSize", ptr: crate::Ptr(super::combase::HMENU_UserSize as *const ()) },
+    crate::Export { name: "HMENU_UserUnmarshal", ptr: crate::Ptr(super::combase::HMENU_UserUnmarshal as *const ()) },
+    crate::Export { name: "HWND_UserFree", ptr: crate::Ptr(super::combase::HWND_UserFree as *const ()) },
+    crate::Export { name: "HWND_UserMarshal", ptr: crate::Ptr(super::combase::HWND_UserMarshal as *const ()) },
+    crate::Export { name: "HWND_UserSize", ptr: crate::Ptr(super::combase::HWND_UserSize as *const ()) },
+    crate::Export { name: "HWND_UserUnmarshal", ptr: crate::Ptr(super::combase::HWND_UserUnmarshal as *const ()) },
+    crate::Export { name: "CoAddRefServerProcess", ptr: crate::Ptr(super::combase::CoAddRefServerProcess as *const ()) },
+    crate::Export { name: "CoDecrementMTAUsage", ptr: crate::Ptr(super::combase::CoDecrementMTAUsage as *const ()) },
+    crate::Export { name: "CoDisableCallCancellation", ptr: crate::Ptr(super::combase::CoDisableCallCancellation as *const ()) },
+    crate::Export { name: "CoDosDateTimeToFileTime", ptr: crate::Ptr(crate::kernel32::time::DosDateTimeToFileTime as *const ()) },
+    crate::Export { name: "CoEnableCallCancellation", ptr: crate::Ptr(super::combase::CoEnableCallCancellation as *const ()) },
+    crate::Export { name: "CoFileTimeNow", ptr: crate::Ptr(super::combase::CoFileTimeNow as *const ()) },
+    crate::Export { name: "CoFileTimeToDosDateTime", ptr: crate::Ptr(crate::kernel32::time::FileTimeToDosDateTime as *const ()) },
+    crate::Export { name: "CoGetCallContext", ptr: crate::Ptr(super::combase::CoGetCallContext as *const ()) },
+    crate::Export { name: "CoGetContextToken", ptr: crate::Ptr(super::combase::CoGetContextToken as *const ()) },
+    crate::Export { name: "CoGetCurrentLogicalThreadId", ptr: crate::Ptr(super::combase::CoGetCurrentLogicalThreadId as *const ()) },
+    crate::Export { name: "CoGetCurrentProcess", ptr: crate::Ptr(super::combase::CoGetCurrentProcess as *const ()) },
+    crate::Export { name: "CoIncrementMTAUsage", ptr: crate::Ptr(super::combase::CoIncrementMTAUsage as *const ()) },
+    crate::Export { name: "CoMarshalHresult", ptr: crate::Ptr(super::combase::CoMarshalHresult as *const ()) },
+    crate::Export { name: "CoReleaseServerProcess", ptr: crate::Ptr(super::combase::CoReleaseServerProcess as *const ()) },
+    crate::Export { name: "CoSwitchCallContext", ptr: crate::Ptr(super::combase::CoSwitchCallContext as *const ()) },
+    crate::Export { name: "CoUnmarshalHresult", ptr: crate::Ptr(super::combase::CoUnmarshalHresult as *const ()) },
+    crate::Export { name: "CreateErrorInfo", ptr: crate::Ptr(super::combase::CreateErrorInfo as *const ()) },
+    crate::Export { name: "CreateILockBytesOnHGlobal", ptr: crate::Ptr(super::coml2::CreateILockBytesOnHGlobal as *const ()) },
+    crate::Export { name: "FmtIdToPropStgName", ptr: crate::Ptr(super::coml2::FmtIdToPropStgName as *const ()) },
+    crate::Export { name: "GetConvertStg", ptr: crate::Ptr(super::coml2::GetConvertStg as *const ()) },
+    crate::Export { name: "GetErrorInfo", ptr: crate::Ptr(super::combase::GetErrorInfo as *const ()) },
+    crate::Export { name: "GetHGlobalFromILockBytes", ptr: crate::Ptr(super::coml2::GetHGlobalFromILockBytes as *const ()) },
+    crate::Export { name: "ProgIDFromCLSID", ptr: crate::Ptr(super::combase::ProgIDFromCLSID as *const ()) },
+    crate::Export { name: "PropStgNameToFmtId", ptr: crate::Ptr(super::coml2::PropStgNameToFmtId as *const ()) },
+    crate::Export { name: "PropSysAllocString", ptr: crate::Ptr(super::oleaut32::SysAllocString as *const ()) },
+    crate::Export { name: "PropSysFreeString", ptr: crate::Ptr(super::oleaut32::SysFreeString as *const ()) },
+    crate::Export { name: "ReadClassStg", ptr: crate::Ptr(super::coml2::ReadClassStg as *const ()) },
+    crate::Export { name: "ReadClassStm", ptr: crate::Ptr(super::coml2::ReadClassStm as *const ()) },
+    crate::Export { name: "SetErrorInfo", ptr: crate::Ptr(super::combase::SetErrorInfo as *const ()) },
+    crate::Export { name: "StgCreateDocfile", ptr: crate::Ptr(super::coml2::StgCreateDocfile as *const ()) },
+    crate::Export { name: "StgCreateDocfileOnILockBytes", ptr: crate::Ptr(super::coml2::StgCreateDocfileOnILockBytes as *const ()) },
+    crate::Export { name: "StgCreatePropSetStg", ptr: crate::Ptr(super::coml2::StgCreatePropSetStg as *const ()) },
+    crate::Export { name: "StgCreatePropStg", ptr: crate::Ptr(super::coml2::StgCreatePropStg as *const ()) },
+    crate::Export { name: "StgCreateStorageEx", ptr: crate::Ptr(super::coml2::StgCreateStorageEx as *const ()) },
+    crate::Export { name: "StgIsStorageFile", ptr: crate::Ptr(super::coml2::StgIsStorageFile as *const ()) },
+    crate::Export { name: "StgIsStorageILockBytes", ptr: crate::Ptr(super::coml2::StgIsStorageILockBytes as *const ()) },
+    crate::Export { name: "StgOpenPropStg", ptr: crate::Ptr(super::coml2::StgOpenPropStg as *const ()) },
+    crate::Export { name: "StgOpenStorage", ptr: crate::Ptr(super::coml2::StgOpenStorage as *const ()) },
+    crate::Export { name: "StgOpenStorageEx", ptr: crate::Ptr(super::coml2::StgOpenStorageEx as *const ()) },
+    crate::Export { name: "StgOpenStorageOnILockBytes", ptr: crate::Ptr(super::coml2::StgOpenStorageOnILockBytes as *const ()) },
+    crate::Export { name: "StgSetTimes", ptr: crate::Ptr(super::coml2::StgSetTimes as *const ()) },
+    crate::Export { name: "WriteClassStg", ptr: crate::Ptr(super::coml2::WriteClassStg as *const ()) },
+    crate::Export { name: "WriteClassStm", ptr: crate::Ptr(super::coml2::WriteClassStm as *const ()) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 const REGDB_E_CLASSNOTREG: HRESULT = 0x8004_0154u32 as i32;
@@ -25,6 +109,7 @@ const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const CLSCTX_INPROC_SERVER: u32 = 0x1;
 const STG_E_INVALIDFUNCTION: HRESULT = 0x8003_0001u32 as i32;
 const STG_E_INVALIDPOINTER: HRESULT = 0x8003_0009u32 as i32;
+const STG_E_READFAULT: HRESULT = 0x8003_001Eu32 as i32;
 const STG_E_SEEKERROR: HRESULT = 0x8003_0019u32 as i32;
 const STG_E_INVALIDPARAMETER: HRESULT = 0x8003_0057u32 as i32;
 const STG_E_MEDIUMFULL: HRESULT = 0x8003_0070u32 as i32;
@@ -204,6 +289,7 @@ fn com_init_apartment(want: ComApartment) -> HRESULT {
     COM_INIT.with(|c| {
         let mut st = c.get();
         if st.com_refs == 0 {
+            super::combase::set_proxy_apartment(Some(want == ComApartment::Mta));
             st.com_refs = 1;
             st.apartment = Some(want);
             c.set(st);
@@ -237,6 +323,7 @@ fn com_uninit() {
         }
     });
     if reached_zero {
+        super::combase::set_proxy_apartment(None);
         crate::misc::oleaut32::clear_thread_error_info();
     }
 }
@@ -606,6 +693,16 @@ pub unsafe extern "win64" fn CoCreateInstance(
         return E_POINTER;
     }
     std::ptr::write_unaligned(out, std::ptr::null_mut());
+    // CoCreateInstanceEx routes through this function. Apply one level of
+    // TreatAs before factory lookup, except for CLSCTX_APPCONTAINER.
+    let mut redirected = crate::com::Guid::default();
+    let clsid = if ctx & 0x0040_0000 == 0 && !clsid.is_null()
+        && super::combase::CoGetTreatAsClass(clsid.cast(), &mut redirected) == S_OK
+    {
+        std::ptr::addr_of!(redirected).cast::<u8>()
+    } else {
+        clsid
+    };
     // 1. Registered in-proc class objects (CoRegisterClassObject) take precedence.
     if let Some(clsid_bytes) = read_guid_bytes(clsid) {
         if let Some(reg_punk) = find_registered_class_object(&clsid_bytes, ctx) {
@@ -1500,7 +1597,7 @@ impl HGlobalBacking {
             self.mtime = now_filetime();
             return Ok(());
         }
-        let alloc_bytes = new_size.max(1);
+        let alloc_bytes = new_size;
         let new_h = if self.hglobal == 0 {
             crate::kernel32::memory::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, alloc_bytes)
         } else {
@@ -1619,10 +1716,11 @@ unsafe extern "win64" fn stream_read(
     let to_read = (cb as usize).min(avail);
     if to_read > 0 && backing.hglobal != 0 {
         let locked = crate::kernel32::memory::GlobalLock(backing.hglobal as *mut c_void) as *const u8;
-        if !locked.is_null() {
-            std::ptr::copy_nonoverlapping(locked.add(pos_usize), pv as *mut u8, to_read);
-            crate::kernel32::memory::GlobalUnlock(backing.hglobal as *mut c_void);
+        if locked.is_null() {
+            return STG_E_READFAULT;
         }
+        std::ptr::copy(locked.add(pos_usize), pv as *mut u8, to_read);
+        crate::kernel32::memory::GlobalUnlock(backing.hglobal as *mut c_void);
     }
     obj.pos.store(pos.saturating_add(to_read as u64), Ordering::Release);
     backing.atime = now_filetime();
@@ -1757,10 +1855,11 @@ unsafe extern "win64" fn stream_copy_to(
         let mut buf = vec![0u8; to_copy];
         if to_copy > 0 && backing.hglobal != 0 {
             let locked = crate::kernel32::memory::GlobalLock(backing.hglobal as *mut c_void) as *const u8;
-            if !locked.is_null() {
-                std::ptr::copy_nonoverlapping(locked.add(pos_usize), buf.as_mut_ptr(), to_copy);
-                crate::kernel32::memory::GlobalUnlock(backing.hglobal as *mut c_void);
+            if locked.is_null() {
+                return STG_E_READFAULT;
             }
+            std::ptr::copy_nonoverlapping(locked.add(pos_usize), buf.as_mut_ptr(), to_copy);
+            crate::kernel32::memory::GlobalUnlock(backing.hglobal as *mut c_void);
         }
         obj.pos.store(pos.saturating_add(to_copy as u64), Ordering::Release);
         buf
@@ -1897,10 +1996,10 @@ pub unsafe extern "win64" fn CreateStreamOnHGlobal(
         if alloc.is_null() {
             return E_OUTOFMEMORY;
         }
-        let cap = crate::kernel32::memory::GlobalSize(alloc).max(1);
+        let cap = crate::kernel32::memory::GlobalSize(alloc);
         (alloc, 0usize, cap)
     } else {
-        if !crate::heap::is_ours(hglobal) {
+        if !crate::kernel32::memory::is_global_handle(hglobal) {
             return E_INVALIDARG;
         }
         let sz = crate::kernel32::memory::GlobalSize(hglobal);
@@ -1919,6 +2018,26 @@ pub unsafe extern "win64" fn CreateStreamOnHGlobal(
     let stm = new_hglobal_stream_obj(backing, 0);
     std::ptr::write_unaligned(out, stm as *mut c_void);
     S_OK
+}
+
+/// Copy exactly the bytes supplied by SHCreateMemStream. Reuse the stream's
+/// normal write path so movable handles stay locked only during the copy,
+/// and allocator padding never becomes part of the stream's logical size.
+pub(super) unsafe fn memory_stream(bytes: &[u8]) -> *mut c_void {
+    let Ok(size) = u32::try_from(bytes.len()) else {
+        return std::ptr::null_mut();
+    };
+    let mut stream = std::ptr::null_mut();
+    if CreateStreamOnHGlobal(std::ptr::null_mut(), TRUE, &mut stream) < 0 {
+        return std::ptr::null_mut();
+    }
+    let obj = stream.cast::<HGlobalStreamObj>();
+    if stream_write(obj, bytes.as_ptr().cast(), size, std::ptr::null_mut()) < 0 {
+        stream_release(obj);
+        return std::ptr::null_mut();
+    }
+    (*obj).pos.store(0, Ordering::Release);
+    stream
 }
 
 pub unsafe extern "win64" fn GetHGlobalFromStream(
@@ -4850,7 +4969,7 @@ pub unsafe extern "win64" fn WindowsGetStringRawBuffer(string: usize, length: *m
     p.add(4) as LPCWSTR
 }
 
-fn parse_guid_str(s: &str) -> Option<[u8; 16]> {
+pub(super) fn parse_guid_str(s: &str) -> Option<[u8; 16]> {
     let s = s.trim();
     let s = s.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(s);
     let parts: Vec<&str> = s.split('-').collect();
@@ -5126,6 +5245,202 @@ pub unsafe extern "win64" fn CoGetMalloc(dw_mem_context: u32, pp_malloc: *mut *m
     S_OK
 }
 
+// OLE state, runnable and persistence helpers adapted from Wine 12.0-rc2
+// dlls/ole32/{compobj.c,ole2.c,storage32.c}, include/ole2ver.h. LGPL-2.1-or-later.
+// Copyright 1995 Martin von Loewis, 1998 Justin Bradford, 1999 Francis Beaudet,
+// Sylvain St-Germain, Noel Borthwick and Thuy Nguyen, 1999-2000 Abey George,
+// 1999-2002 Marcus Meissner, 2004 Mike Hearn, 2005 Juan Lang and Mike McCormack,
+// 2005-2006 Robert Shearman, 2011 Adam Martinson.
+
+thread_local! {
+    // A null object is a live, empty slot. None closes it to reentrant
+    // setters before the last Release enters any guest code.
+    static OLE_THREAD_OBJECT: Cell<Option<*mut c_void>> = const {
+        Cell::new(Some(std::ptr::null_mut()))
+    };
+}
+
+const E_UNEXPECTED: HRESULT = 0x8000_ffffu32 as i32;
+
+pub(super) fn thread_state_closing() -> bool {
+    OLE_THREAD_OBJECT.get().is_none()
+}
+
+/// Called after FLS callbacks, before DLL_THREAD_DETACH and before waiters
+/// can unload guest modules. Never run a guest Release from late TLS Drop.
+pub(crate) unsafe fn clear_thread_state() {
+    if let Some(old) = OLE_THREAD_OBJECT.replace(None) {
+        com_call_release(old);
+        super::oleaut32::clear_thread_error_info();
+        super::combase::SetRestrictedErrorInfo(std::ptr::null_mut());
+    }
+}
+
+pub unsafe extern "win64" fn CoGetState(out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let object = OLE_THREAD_OBJECT.get().unwrap_or(std::ptr::null_mut());
+    com_call_add_ref(object);
+    out.write_unaligned(object);
+    S_OK
+}
+
+pub unsafe extern "win64" fn CoSetState(object: *mut c_void) -> HRESULT {
+    if thread_state_closing() {
+        return if object.is_null() { S_OK } else { E_UNEXPECTED };
+    }
+    // AddRef first for self-assignment. Publish before releasing the old
+    // object because its Release implementation can reenter this thread.
+    com_call_add_ref(object);
+    let old = OLE_THREAD_OBJECT.replace(Some(object)).unwrap_or(std::ptr::null_mut());
+    com_call_release(old);
+    S_OK
+}
+
+pub unsafe extern "win64" fn IsEqualGUID(left: *const u8, right: *const u8) -> BOOL {
+    match (read_guid_bytes(left), read_guid_bytes(right)) {
+        (Some(left), Some(right)) => (left == right) as BOOL,
+        _ => FALSE,
+    }
+}
+
+pub unsafe extern "win64" fn CoBuildVersion() -> u32 {
+    (23 << 16) | 824 // OLE2VER.H rmm and rup
+}
+
+pub unsafe extern "win64" fn OleBuildVersion() -> u32 {
+    CoBuildVersion()
+}
+
+const IID_IRUNNABLE_OBJECT: crate::com::Guid =
+    crate::com::guid("00000126-0000-0000-c000-000000000046");
+
+unsafe fn runnable_call(object: *mut c_void, slot: usize, first: u64, second: u64) -> i32 {
+    let is_running = slot == 5;
+    if object.is_null() {
+        return if is_running { FALSE } else { E_POINTER };
+    }
+    let mut runnable = std::ptr::null_mut();
+    if crate::com::com_call_qi(object, &IID_IRUNNABLE_OBJECT, &mut runnable) < 0 {
+        // IRunnableObject is optional. OLE considers a non-runnable object
+        // running and has no transitions to perform on it.
+        return if is_running { TRUE } else { S_OK };
+    }
+    if runnable.is_null() {
+        return if is_running { FALSE } else { E_NOINTERFACE };
+    }
+    let result = crate::com::com_call_slot_raw(runnable, slot, &[first, second]);
+    com_call_release(runnable);
+    result.map_or(if is_running { FALSE } else { E_NOTIMPL }, |v| v as i32)
+}
+
+pub unsafe extern "win64" fn OleRun(object: *mut c_void) -> HRESULT {
+    runnable_call(object, 4, 0, 0)
+}
+
+pub unsafe extern "win64" fn OleIsRunning(object: *mut c_void) -> BOOL {
+    runnable_call(object, 5, 0, 0)
+}
+
+pub unsafe extern "win64" fn OleLockRunning(
+    object: *mut c_void,
+    lock: BOOL,
+    last_unlock_closes: BOOL,
+) -> HRESULT {
+    runnable_call(object, 6, lock as u64, last_unlock_closes as u64)
+}
+
+pub unsafe extern "win64" fn OleSetContainedObject(object: *mut c_void, contained: BOOL) -> HRESULT {
+    runnable_call(object, 7, contained as u64, 0)
+}
+
+pub unsafe extern "win64" fn OleNoteObjectVisible(object: *mut c_void, visible: BOOL) -> HRESULT {
+    CoLockObjectExternal(object, visible, TRUE)
+}
+
+pub unsafe extern "win64" fn OleSaveToStream(
+    persist: *mut c_void,
+    stream: *mut c_void,
+) -> HRESULT {
+    if stream.is_null() {
+        return E_POINTER;
+    }
+    let mut class = crate::com::Guid::ZERO;
+    let hr = crate::com::com_call_slot(persist, 3, std::ptr::addr_of_mut!(class) as u64, 0, 0);
+    if hr < 0 {
+        return hr;
+    }
+    let hr = super::coml2::WriteClassStm(stream, &class);
+    if hr < 0 {
+        return hr;
+    }
+    crate::com::com_call_slot(persist, 6, stream as u64, TRUE as u64, 0)
+}
+
+pub unsafe extern "win64" fn OleLoadFromStream(
+    stream: *mut c_void,
+    iid: *const u8,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    out.write_unaligned(std::ptr::null_mut());
+    if iid.is_null() || stream.is_null() {
+        return E_POINTER;
+    }
+    let mut class = crate::com::Guid::ZERO;
+    let hr = super::coml2::ReadClassStm(stream, &mut class);
+    if hr < 0 {
+        return hr;
+    }
+    let mut object = std::ptr::null_mut();
+    let hr = CoCreateInstance(
+        class.to_bytes().as_ptr(),
+        std::ptr::null_mut(),
+        CLSCTX_INPROC_SERVER,
+        iid,
+        &mut object,
+    );
+    if hr < 0 {
+        return hr;
+    }
+    let mut persist = std::ptr::null_mut();
+    let mut hr = crate::com::com_call_qi(object, &super::olepro32::IID_IPersistStream, &mut persist);
+    if hr >= 0 {
+        hr = crate::com::com_call_slot(persist, 5, stream as u64, 0, 0);
+        com_call_release(persist);
+    }
+    if hr < 0 {
+        com_call_release(object);
+    } else {
+        out.write_unaligned(object);
+    }
+    hr
+}
+
+pub unsafe extern "win64" fn OleSave(
+    persist: *mut c_void,
+    storage: *mut c_void,
+    same_as_load: BOOL,
+) -> HRESULT {
+    if persist.is_null() || storage.is_null() {
+        return E_POINTER;
+    }
+    let mut class = crate::com::Guid::ZERO;
+    if crate::com::com_call_slot(persist, 3, std::ptr::addr_of_mut!(class) as u64, 0, 0) >= 0 {
+        super::coml2::WriteClassStg(storage, &class);
+    }
+    // As in OleSave, the IPersistStorage::Save result takes precedence over
+    // both the optional class transfer and IStorage::Commit.
+    let hr = crate::com::com_call_slot(persist, 7, storage as u64, same_as_load as u64, 0);
+    if hr >= 0 {
+        crate::com::com_call_slot(storage, 9, 0, 0, 0);
+    }
+    hr
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5176,6 +5491,185 @@ mod tests {
     };
 
     #[test]
+    fn ole_thread_releases_before_waiters_and_teb_detach() {
+        use crate::kernel32::threads::{CloseHandle, WaitForSingleObject};
+
+        unsafe extern "win64" fn release(this: *mut MockUnk) -> u32 {
+            // Record success inside the callback instead of unwinding across
+            // the guest ABI. The retiring thread must still have its TEB and
+            // a live, unsignalled thread object throughout Release.
+            let mut object = this.cast::<c_void>();
+            let live = !crate::teb::current_raw().is_null()
+                && crate::thread::current_thread_object().is_some_and(|obj| obj.exit_code().is_none())
+                && CoGetState(&mut object) == S_OK && object.is_null()
+                && CoSetState(this.cast()) == E_UNEXPECTED;
+            if live {
+                (*this).released_count.fetch_add(1, Ordering::AcqRel);
+            }
+            (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1
+        }
+        static VTABLE: MockUnkVtbl = MockUnkVtbl { qi: mock_qi, add_ref: mock_add_ref, release };
+        unsafe {
+            let object = Box::new(MockUnk {
+                vtbl: &VTABLE,
+                refs: AtomicU32::new(1),
+                released_count: AtomicU32::new(0),
+            });
+            let addr = Box::into_raw(object) as usize;
+            let worker = crate::thread::spawn(Box::new(move || {
+                let ptr = addr as *mut c_void;
+                u32::from(CoSetState(ptr) != S_OK
+                    || super::super::oleaut32::SetErrorInfo(0, ptr) != S_OK
+                    || super::super::combase::SetRestrictedErrorInfo(ptr) != S_OK)
+            }), 64 * 1024, false, false).unwrap();
+            let handle = crate::handles::insert(worker.clone());
+            assert_eq!(WaitForSingleObject(handle, 5000), crate::types::WAIT_OBJECT_0);
+            CloseHandle(handle);
+            assert_eq!(worker.exit_code(), Some(0));
+            let object = Box::from_raw(addr as *mut MockUnk);
+            assert_eq!(object.released_count.load(Ordering::Acquire), 3);
+            assert_eq!(object.refs.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    fn ole_thread_state_reference_ownership_and_optional_runnable() {
+        unsafe {
+            let mut object = MockUnk {
+                vtbl: &MOCK_VTBL,
+                refs: AtomicU32::new(1),
+                released_count: AtomicU32::new(0),
+            };
+            let ptr = std::ptr::addr_of_mut!(object).cast::<c_void>();
+            assert_eq!(CoSetState(ptr), S_OK);
+            assert_eq!(CoSetState(ptr), S_OK);
+            assert_eq!(object.refs.load(Ordering::Acquire), 2);
+            let mut odd = [0u8; 10];
+            let out = odd.as_mut_ptr().add(1).cast::<*mut c_void>();
+            assert_eq!(CoGetState(out), S_OK);
+            assert_eq!(out.read_unaligned(), ptr);
+            assert_eq!(com_call_release(ptr), 2);
+            std::thread::spawn(|| {
+                let mut state = 1usize as *mut c_void;
+                assert_eq!(CoGetState(&mut state), S_OK);
+                assert!(state.is_null());
+            }).join().unwrap();
+            assert_eq!(CoSetState(std::ptr::null_mut()), S_OK);
+            assert_eq!(object.refs.load(Ordering::Acquire), 1);
+            assert_eq!(CoGetState(out), S_OK);
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(OleRun(ptr), S_OK);
+            assert_eq!(OleIsRunning(ptr), TRUE);
+            assert_eq!(OleIsRunning(std::ptr::null_mut()), FALSE);
+            assert_eq!(OleNoteObjectVisible(ptr, TRUE), S_OK);
+            assert_eq!(object.refs.load(Ordering::Acquire), 2);
+            assert_eq!(OleNoteObjectVisible(ptr, FALSE), S_OK);
+            assert_eq!(object.refs.load(Ordering::Acquire), 1);
+
+            let mut guid = [0u8; 17];
+            guid[1..].copy_from_slice(&IID_IUNKNOWN_BYTES);
+            assert_eq!(IsEqualGUID(guid.as_ptr().add(1), IID_IUNKNOWN_BYTES.as_ptr()), TRUE);
+            assert_eq!(IsEqualGUID(guid.as_ptr().add(1), IID_IMALLOC_BYTES.as_ptr()), FALSE);
+        }
+    }
+
+    #[test]
+    fn runnable_interface_dispatch_and_release() {
+        use crate::com::{com_add_ref, com_release, qi_helper, ComObj, Guid};
+        type Runnable = ComObj<Cell<u32>>;
+        unsafe extern "win64" fn qi(
+            this: *mut Runnable,
+            iid: *const Guid,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            qi_helper(this, iid, out, &[IID_IRUNNABLE_OBJECT])
+        }
+        unsafe extern "win64" fn run(this: *mut Runnable, bind: *mut c_void) -> HRESULT {
+            if !bind.is_null() {
+                return E_INVALIDARG;
+            }
+            ComObj::inner(this).set(1);
+            S_FALSE
+        }
+        unsafe extern "win64" fn running(this: *mut Runnable) -> BOOL {
+            (ComObj::inner(this).get() & 1 != 0) as BOOL
+        }
+        unsafe extern "win64" fn lock(this: *mut Runnable, set: BOOL, close: BOOL) -> HRESULT {
+            ComObj::inner(this).set((set as u32) << 1 | (close as u32) << 2);
+            E_FAIL
+        }
+        unsafe extern "win64" fn contained(this: *mut Runnable, flag: BOOL) -> HRESULT {
+            ComObj::inner(this).set((flag as u32) << 3);
+            S_OK
+        }
+        unsafe {
+            let vtable = [
+                qi as *const () as usize,
+                com_add_ref::<Cell<u32>> as *const () as usize,
+                com_release::<Cell<u32>> as *const () as usize,
+                0,
+                run as *const () as usize,
+                running as *const () as usize,
+                lock as *const () as usize,
+                contained as *const () as usize,
+            ];
+            register_vtable_ptrs(&vtable);
+            let object = ComObj::new(vtable.as_ptr(), Cell::new(0u32));
+            let ptr = object.cast();
+            assert_eq!(OleIsRunning(ptr), FALSE);
+            assert_eq!(OleRun(ptr), S_FALSE);
+            assert_eq!(OleIsRunning(ptr), TRUE);
+            assert_eq!(OleLockRunning(ptr, FALSE, TRUE), E_FAIL);
+            assert_eq!(ComObj::inner(object).get(), 4);
+            assert_eq!(OleSetContainedObject(ptr, TRUE), S_OK);
+            assert_eq!(ComObj::inner(object).get(), 8);
+            assert_eq!(com_call_release(ptr), 0);
+        }
+    }
+
+    #[test]
+    fn ole_save_and_load_picture_via_automation_and_storage_aliases() {
+        use crate::com::{com_call_slot, Guid};
+        use crate::misc::olepro32::{CLSID_StdPicture, IID_IPersistStream, IID_IPicture};
+        unsafe {
+            for name in ["WriteClassStm", "ReadClassStm", "CreateILockBytesOnHGlobal", "StgOpenStorage"] {
+                assert_eq!(crate::lookup("ole32.dll", name).unwrap(), crate::lookup("coml2.dll", name).unwrap());
+            }
+            let load = crate::lookup_ordinal("oleaut32.dll", 418).unwrap();
+            type Loader = unsafe extern "win64" fn(
+                *mut c_void, i32, BOOL, *const Guid, *mut *mut c_void,
+            ) -> HRESULT;
+            let load: Loader = std::mem::transmute(load);
+            let data = b"GIF89a\x60\x00\x30\x00";
+            let source = memory_stream(data);
+            let mut persist = std::ptr::null_mut();
+            assert_eq!(load(source, 0, FALSE, &IID_IPersistStream, &mut persist), S_OK);
+            assert_eq!(com_call_release(source), 0);
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(CreateStreamOnHGlobal(std::ptr::null_mut(), TRUE, &mut stream), S_OK);
+            assert_eq!(OleSaveToStream(persist, stream), S_OK);
+            assert_eq!(com_call_release(persist), 0);
+            assert_eq!(com_call_slot(stream, 5, 0, 0, 0), S_OK);
+            let mut class = Guid::ZERO;
+            assert_eq!(crate::misc::coml2::ReadClassStm(stream, &mut class), S_OK);
+            assert_eq!(class, CLSID_StdPicture);
+            assert_eq!(com_call_slot(stream, 5, 0, 0, 0), S_OK);
+            let mut odd = [0u8; 10];
+            let out = odd.as_mut_ptr().add(1).cast::<*mut c_void>();
+            let iid = IID_IPicture.to_bytes();
+            assert_eq!(OleLoadFromStream(stream, iid.as_ptr(), out), S_OK);
+            let picture = out.read_unaligned();
+            let mut width = 0i32;
+            assert_eq!(com_call_slot(picture, 6, std::ptr::addr_of_mut!(width) as u64, 0, 0), S_OK);
+            assert_eq!(width, 2540);
+            assert_eq!(com_call_release(picture), 0);
+            assert!(OleLoadFromStream(stream, iid.as_ptr(), out) < 0);
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(com_call_release(stream), 0);
+        }
+    }
+
+    #[test]
     fn istream_hglobal_full_roundtrip() {
         unsafe {
             let mut pstm: *mut c_void = std::ptr::null_mut();
@@ -5213,6 +5707,7 @@ mod tests {
             assert_eq!(crate::kernel32::memory::GlobalSize(hglob), msg.len());
             let locked = crate::kernel32::memory::GlobalLock(hglob) as *const u8;
             assert_eq!(std::slice::from_raw_parts(locked, msg.len()), msg);
+            crate::kernel32::memory::GlobalUnlock(hglob);
 
             // Seek back to start and Read
             let mut new_pos = 99u64;
@@ -5276,6 +5771,7 @@ mod tests {
             let raw = std::slice::from_raw_parts(crate::kernel32::memory::GlobalLock(h_after) as *const u8, 12);
             assert_eq!(&raw[..10], &[0u8; 10]);
             assert_eq!(&raw[10..12], b"XY");
+            crate::kernel32::memory::GlobalUnlock(h_after);
             assert!(crate::kernel32::memory::GlobalFree(h_after).is_null());
         }
     }

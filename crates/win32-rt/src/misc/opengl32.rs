@@ -389,6 +389,14 @@ pub unsafe extern "win64" fn wglDescribePixelFormat(
     max_count
 }
 
+// A newly allocated GDI DC can reuse the handle of a deleted one.
+pub(super) fn forget_dc_pixel_format(hdc: usize) {
+    dc_pixel_formats()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&hdc);
+}
+
 pub unsafe extern "win64" fn wglGetPixelFormat(hdc: usize) -> i32 {
     if hdc == 0 {
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);

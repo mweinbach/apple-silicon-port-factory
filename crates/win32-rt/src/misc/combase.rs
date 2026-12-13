@@ -991,6 +991,7 @@ pub unsafe extern "win64" fn CoIncrementMTAUsage(cookie: *mut *mut c_void) -> HR
         return E_INVALIDARG;
     }
     let id = NEXT_COOKIE_ID.fetch_add(8, Ordering::Relaxed);
+    retain_proxy_registry(true);
     MTA_USAGE_COOKIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1007,7 +1008,12 @@ pub unsafe extern "win64" fn CoDecrementMTAUsage(cookie: *mut c_void) -> HRESULT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&(cookie as usize));
-    if removed { S_OK } else { E_INVALIDARG }
+    if removed {
+        release_proxy_registry(true);
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
 }
 
 pub unsafe extern "win64" fn CoGetApartmentType(
@@ -1595,6 +1601,9 @@ pub unsafe extern "win64" fn RoReportUnhandledError(info: *mut c_void) -> HRESUL
 }
 
 pub unsafe extern "win64" fn SetRestrictedErrorInfo(info: *mut c_void) -> HRESULT {
+    if !info.is_null() && super::ole32::thread_state_closing() {
+        return E_UNEXPECTED;
+    }
     let Ok(old) = THREAD_RESTRICTED_ERROR_INFO.try_with(|slot| {
         if !info.is_null() {
             com_call_add_ref(info);
@@ -2254,6 +2263,770 @@ pub unsafe extern "win64" fn CoGetCurrentLogicalThreadId(pguid: *mut u8) -> HRES
     S_OK
 }
 
+
+// COM TLS and registry helpers adapted from Wine 12.0-rc2 dlls/combase/combase.c.
+// Copyright 2005 Juan Lang, 2005-2006 Robert Shearman (for CodeWeavers).
+// HRESULT streaming adapted from dlls/combase/marshal.c, copyright 2002 Juergen
+// Schmied and Marcus Meissner, 2004 Mike Hearn and Rob Shearman. LGPL-2.1-or-later.
+const RPC_E_CALL_COMPLETE: HRESULT = 0x8001_0117u32 as i32;
+const CO_E_CANCEL_DISABLED: HRESULT = 0x8001_0140u32 as i32;
+
+static COM_SERVER_REFS: AtomicU32 = AtomicU32::new(0);
+static NEXT_COM_THREAD_ID: AtomicU32 = AtomicU32::new(1);
+
+thread_local! {
+    // The caller retains ownership of the context across a switch.
+    static CALL_CONTEXT: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
+    static CALL_CANCEL_DEPTH: Cell<u32> = const { Cell::new(0) };
+    // Wine allocates a sequence ID from RPCSS. There is no out-of-process
+    // COM server here, so issue the same stable per-thread IDs process-locally.
+    static COM_THREAD_ID: u32 = loop {
+        let id = NEXT_COM_THREAD_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            break id;
+        }
+    };
+}
+
+pub unsafe extern "win64" fn CoGetCurrentProcess() -> u32 {
+    COM_THREAD_ID.with(|id| *id)
+}
+
+pub unsafe extern "win64" fn CoAddRefServerProcess() -> u32 {
+    COM_SERVER_REFS.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+pub unsafe extern "win64" fn CoReleaseServerProcess() -> u32 {
+    COM_SERVER_REFS.fetch_sub(1, Ordering::AcqRel).wrapping_sub(1)
+}
+
+pub unsafe extern "win64" fn CoEnableCallCancellation(_reserved: *mut c_void) -> HRESULT {
+    CALL_CANCEL_DEPTH.with(|depth| {
+        let Some(next) = depth.get().checked_add(1) else {
+            return E_UNEXPECTED;
+        };
+        depth.set(next);
+        S_OK
+    })
+}
+
+pub unsafe extern "win64" fn CoDisableCallCancellation(_reserved: *mut c_void) -> HRESULT {
+    CALL_CANCEL_DEPTH.with(|depth| {
+        let Some(next) = depth.get().checked_sub(1) else {
+            return CO_E_CANCEL_DISABLED;
+        };
+        depth.set(next);
+        S_OK
+    })
+}
+
+pub unsafe extern "win64" fn CoSwitchCallContext(
+    context: *mut c_void,
+    previous: *mut *mut c_void,
+) -> HRESULT {
+    if previous.is_null() {
+        return E_POINTER;
+    }
+    let old = CALL_CONTEXT.with(|state| state.replace(context));
+    previous.write_unaligned(old);
+    S_OK
+}
+
+pub unsafe extern "win64" fn CoGetCallContext(
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let context = CALL_CONTEXT.with(Cell::get);
+    if context.is_null() {
+        return RPC_E_CALL_COMPLETE;
+    }
+    if iid.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    com_call_qi(context, iid, out)
+}
+
+pub unsafe extern "win64" fn CoMarshalHresult(stream: *mut c_void, result: HRESULT) -> HRESULT {
+    crate::com::com_call_slot(stream, 4, std::ptr::addr_of!(result) as u64, 4, 0)
+}
+
+pub unsafe extern "win64" fn CoUnmarshalHresult(
+    stream: *mut c_void,
+    result: *mut HRESULT,
+) -> HRESULT {
+    if result.is_null() {
+        return E_POINTER;
+    }
+    crate::com::com_call_slot(stream, 3, result as u64, 4, 0)
+}
+
+// Proxy/stub registration and class substitution follow Wine 12.0-rc2
+// dlls/combase/combase.c. As with ProgIDFromCLSID below, the runtime has a
+// single merged HKCR view. Process registrations shadow registry entries and
+// cease to exist once the last COM apartment or MTA usage cookie is gone.
+const REGDB_E_IIDNOTREG: HRESULT = 0x8004_0155u32 as i32;
+const REGDB_E_WRITEREGDB: HRESULT = 0x8004_0151u32 as i32;
+const IID_ICLIENT_SECURITY: Guid = guid("0000013d-0000-0000-c000-000000000046");
+
+#[derive(Default)]
+struct ProxyRegistry {
+    users: usize,
+    mta_users: usize,
+    classes: HashMap<Guid, Guid>,
+}
+
+static PROXY_REGISTRY: LazyLock<Mutex<ProxyRegistry>> = LazyLock::new(Default::default);
+
+// OLE32 owns the initialization depth for both DLLs. Count each apartment
+// once, and release its process-local registration share on unbalanced thread
+// exit as well. This guard only touches Rust state, never guest COM objects.
+struct ProxyApartment {
+    mta: bool,
+}
+
+impl Drop for ProxyApartment {
+    fn drop(&mut self) {
+        release_proxy_registry(self.mta);
+    }
+}
+
+thread_local! {
+    static PROXY_APARTMENT: std::cell::RefCell<Option<ProxyApartment>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn set_proxy_apartment(mta: Option<bool>) {
+    PROXY_APARTMENT.with(|current| {
+        current.replace(mta.map(|mta| {
+            retain_proxy_registry(mta);
+            ProxyApartment { mta }
+        }));
+    });
+}
+
+fn retain_proxy_registry(mta: bool) {
+    let mut registry = PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    registry.users += 1;
+    registry.mta_users += usize::from(mta);
+}
+
+fn release_proxy_registry(mta: bool) {
+    let mut registry = PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    registry.users -= 1;
+    registry.mta_users -= usize::from(mta);
+    if registry.users == 0 {
+        registry.classes.clear();
+    }
+}
+
+pub unsafe extern "win64" fn InternalIsProcessInitialized() -> BOOL {
+    (PROXY_APARTMENT.with(|current| current.borrow().is_some())
+        || PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).mta_users != 0) as BOOL
+}
+
+unsafe fn registry_guid(key: &str, out: *mut Guid) -> Option<HRESULT> {
+    let name = strings::to_wide_z(key);
+    let mut text = [0u16; 40];
+    let mut bytes = 78; // braced GUID plus terminator
+    if crate::advapi32::RegGetValueW(
+        0x8000_0000usize as HANDLE, name.as_ptr(), std::ptr::null(), 2,
+        std::ptr::null_mut(), text.as_mut_ptr().cast(), &mut bytes,
+    ) != 0 || bytes < 2 || bytes & 1 != 0 {
+        return None;
+    }
+    Some(CLSIDFromString(text.as_ptr(), out.cast()))
+}
+
+pub unsafe extern "win64" fn CoRegisterPSClsid(iid: *const Guid, clsid: *const Guid) -> HRESULT {
+    if InternalIsProcessInitialized() == FALSE {
+        return CO_E_NOTINITIALIZED;
+    }
+    let (Some(iid), Some(clsid)) = (read_guid(iid), read_guid(clsid)) else {
+        return E_INVALIDARG;
+    };
+    let mut registry = PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    if registry.users == 0 {
+        // The implicit MTA may have disappeared since the initial check.
+        return CO_E_NOTINITIALIZED;
+    }
+    registry.classes.insert(iid, clsid);
+    S_OK
+}
+
+pub unsafe extern "win64" fn CoGetPSClsid(iid: *const Guid, out: *mut Guid) -> HRESULT {
+    if InternalIsProcessInitialized() == FALSE {
+        return CO_E_NOTINITIALIZED;
+    }
+    if iid.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    let clsid = PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+        .classes.get(&iid.read_unaligned()).copied();
+    if let Some(clsid) = clsid {
+        out.write_unaligned(clsid);
+        return S_OK;
+    }
+    let id = crate::misc::guid_string(iid.cast());
+    let mut clsid = Guid::default();
+    if registry_guid(&format!(r"Interface\{id}\ProxyStubClsid32"), &mut clsid) != Some(S_OK) {
+        return REGDB_E_IIDNOTREG;
+    }
+    out.write_unaligned(clsid);
+    S_OK
+}
+
+pub unsafe extern "win64" fn CoGetTreatAsClass(old: *const Guid, out: *mut Guid) -> HRESULT {
+    if old.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    let id = crate::misc::guid_string(old.cast());
+    out.write_unaligned(old.read_unaligned());
+    registry_guid(&format!(r"CLSID\{id}\TreatAs"), out).unwrap_or(S_FALSE)
+}
+
+pub unsafe extern "win64" fn CoTreatAsClass(old: *const Guid, new: *const Guid) -> HRESULT {
+    use crate::advapi32::{RegCloseKey, RegDeleteKeyW, RegOpenKeyExW, RegSetValueW};
+    let (Some(original), Some(mut replacement)) = (read_guid(old), read_guid(new)) else {
+        return E_INVALIDARG;
+    };
+    let id = crate::misc::guid_string(old.cast());
+    let key = strings::to_wide_z(&format!(r"CLSID\{id}"));
+    let mut handle = std::ptr::null_mut();
+    if RegOpenKeyExW(0x8000_0000usize as HANDLE, key.as_ptr(), 0, 0x0002_001f, &mut handle) != 0 {
+        return REGDB_E_CLASSNOTREG;
+    }
+    let target = strings::to_wide_z("TreatAs");
+    let reset = original == replacement;
+    let remove = if reset {
+        registry_guid(&format!(r"CLSID\{id}\AutoTreatAs"), &mut replacement) != Some(S_OK)
+    } else {
+        replacement == Guid::default()
+    };
+    let result = if remove {
+        let status = RegDeleteKeyW(handle, target.as_ptr());
+        if reset { status } else { 0 }
+    } else {
+        let name = strings::to_wide_z(&crate::misc::guid_string(replacement.to_bytes().as_ptr()));
+        RegSetValueW(handle, target.as_ptr(), 1, name.as_ptr(), (name.len() * 2) as u32)
+    };
+    RegCloseKey(handle);
+    if result == 0 { S_OK } else { REGDB_E_WRITEREGDB }
+}
+
+pub unsafe extern "win64" fn CoCopyProxy(proxy: *mut c_void, copy: *mut *mut c_void) -> HRESULT {
+    if proxy.is_null() || copy.is_null() {
+        return E_POINTER;
+    }
+    copy.write_unaligned(std::ptr::null_mut());
+    let mut security = std::ptr::null_mut();
+    let hr = com_call_qi(proxy, &IID_ICLIENT_SECURITY, &mut security);
+    if hr < 0 || security.is_null() {
+        return if hr < 0 { hr } else { E_NOINTERFACE };
+    }
+    let hr = crate::com::com_call_slot(security, 5, proxy as u64, copy as u64, 0);
+    com_call_release(security);
+    hr
+}
+
+/// Look up the default REG_SZ value of HKCR\CLSID\{...}\ProgID. The runtime
+/// registry presents one merged view to both 32-bit and 64-bit callers.
+pub unsafe extern "win64" fn ProgIDFromCLSID(clsid: *const Guid, out: *mut LPWSTR) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    out.write_unaligned(std::ptr::null_mut());
+    if clsid.is_null() {
+        return E_INVALIDARG;
+    }
+    let clsid = crate::misc::guid_string(clsid.cast());
+    let key = strings::to_wide_z(&format!(r"CLSID\{clsid}\ProgID"));
+    let query = |data: *mut c_void, bytes: &mut u32| {
+        crate::advapi32::RegGetValueW(
+            0x8000_0000usize as HANDLE, // HKEY_CLASSES_ROOT
+            key.as_ptr(),
+            std::ptr::null(),
+            2, // RRF_RT_REG_SZ
+            std::ptr::null_mut(),
+            data,
+            bytes,
+        )
+    };
+    let mut bytes = 0;
+    if query(std::ptr::null_mut(), &mut bytes) != 0 || bytes < 2 || bytes & 1 != 0 {
+        return REGDB_E_CLASSNOTREG;
+    }
+    let data = CoTaskMemAlloc(bytes as usize + 2);
+    if data.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    if query(data, &mut bytes) != 0 || bytes < 2 || bytes & 1 != 0 {
+        CoTaskMemFree(data);
+        return REGDB_E_CLASSNOTREG;
+    }
+    let text = data.cast::<u16>();
+    text.add(bytes as usize / 2).write_unaligned(0);
+    out.write_unaligned(text);
+    S_OK
+}
+
+// User marshalling adapted from Wine 12.0-rc2 dlls/combase/usrmarshal.c
+// and include/wtypes.idl. Copyright 2005 Robert Shearman, 2009 Huw Davies.
+// LGPL-2.1-or-later. Wine's RPC user callbacks all receive a pointer to the
+// first ULONG of USER_MARSHAL_CB, whose low word holds the marshal context.
+const MSHCTX_DIFFERENTMACHINE: u16 = 2;
+const MSHCTX_INPROC: u16 = 3;
+const WDT_INPROC_CALL: u32 = 0x4874_6457;
+const WDT_REMOTE_CALL: u32 = 0x5274_6457;
+const WDT_INPROC64_CALL: u32 = 0x5074_6457;
+const RPC_S_OUT_OF_MEMORY: u32 = 14;
+const RPC_S_INVALID_TAG: u32 = 1733;
+const RPC_S_INVALID_BOUND: u32 = 1734;
+const RPC_X_BAD_STUB_DATA: u32 = 1783;
+const DV_E_CLIPFORMAT: u32 = 0x8004_006a;
+
+// Exception dispatch needs the active export's own address so the guest
+// unwinder can identify its callout. Never raise with live locks or owners.
+macro_rules! marshal_error {
+    ($entry:ident, $code:expr, $fallback:expr) => {{
+        crate::unwind::raise_export_exception(
+            $entry as *const () as usize,
+            "combase.dll",
+            stringify!($entry),
+            $code,
+            &[],
+        );
+        return $fallback;
+    }};
+}
+
+fn wire_size(start: u32, alignment: u32, bytes: u32) -> Option<u32> {
+    let mask = alignment - 1;
+    (start.checked_add(mask)? & !mask).checked_add(bytes)
+}
+
+fn wire_align(buffer: *mut u8, alignment: usize) -> *mut u8 {
+    buffer.wrapping_add(buffer.align_offset(alignment))
+}
+
+fn wire_range(buffer: *mut u8, len: usize, write: bool) -> bool {
+    !buffer.is_null() && crate::kernel32::memory::inaccessible(buffer as usize, len, write).is_none()
+}
+
+// RemotableHandle is two LONGs even under Win64. User handles have signed
+// 32-bit wire values and remain borrowed in every supported context.
+macro_rules! local_handle {
+    ($size:ident, $marshal:ident, $unmarshal:ident, $free:ident) => {
+        pub unsafe extern "win64" fn $size(
+            flags: *const u32,
+            start: u32,
+            _handle: *const usize,
+        ) -> u32 {
+            if flags.is_null() || flags.read_unaligned() as u16 == MSHCTX_DIFFERENTMACHINE {
+                marshal_error!($size, RPC_S_INVALID_TAG, start);
+            }
+            let Some(end) = wire_size(start, 4, 8) else {
+                marshal_error!($size, RPC_S_INVALID_BOUND, start);
+            };
+            end
+        }
+
+        pub unsafe extern "win64" fn $marshal(
+            flags: *const u32,
+            buffer: *mut u8,
+            handle: *const usize,
+        ) -> *mut u8 {
+            if flags.is_null() || flags.read_unaligned() as u16 == MSHCTX_DIFFERENTMACHINE {
+                marshal_error!($marshal, RPC_S_INVALID_TAG, buffer);
+            }
+            if buffer.is_null() || handle.is_null() {
+                marshal_error!($marshal, RPC_X_BAD_STUB_DATA, buffer);
+            }
+            let value = handle.read_unaligned() as i32;
+            let wire = wire_align(buffer, 4);
+            if !wire_range(wire, 8, true) {
+                marshal_error!($marshal, RPC_X_BAD_STUB_DATA, buffer);
+            }
+            wire.cast::<u32>().write_unaligned(WDT_INPROC_CALL);
+            wire.add(4).cast::<i32>().write_unaligned(value);
+            wire.add(8)
+        }
+
+        pub unsafe extern "win64" fn $unmarshal(
+            _flags: *const u32,
+            buffer: *mut u8,
+            handle: *mut usize,
+        ) -> *mut u8 {
+            let wire = wire_align(buffer, 4);
+            if handle.is_null() || !wire_range(wire, 8, false)
+                || wire.cast::<u32>().read_unaligned() != WDT_INPROC_CALL
+            {
+                marshal_error!($unmarshal, RPC_X_BAD_STUB_DATA, buffer);
+            }
+            handle.write_unaligned(wire.add(4).cast::<i32>().read_unaligned() as isize as usize);
+            wire.add(8)
+        }
+
+        pub unsafe extern "win64" fn $free(_flags: *const u32, _handle: *mut usize) {
+            // No ownership transfer for a local USER or GDI handle.
+        }
+    };
+}
+
+// @exports HACCEL_UserSize HACCEL_UserMarshal HACCEL_UserUnmarshal HACCEL_UserFree
+local_handle!(HACCEL_UserSize, HACCEL_UserMarshal, HACCEL_UserUnmarshal, HACCEL_UserFree);
+// @exports HBRUSH_UserSize HBRUSH_UserMarshal HBRUSH_UserUnmarshal HBRUSH_UserFree
+local_handle!(HBRUSH_UserSize, HBRUSH_UserMarshal, HBRUSH_UserUnmarshal, HBRUSH_UserFree);
+// @exports HDC_UserSize HDC_UserMarshal HDC_UserUnmarshal HDC_UserFree
+local_handle!(HDC_UserSize, HDC_UserMarshal, HDC_UserUnmarshal, HDC_UserFree);
+// @exports HICON_UserSize HICON_UserMarshal HICON_UserUnmarshal HICON_UserFree
+local_handle!(HICON_UserSize, HICON_UserMarshal, HICON_UserUnmarshal, HICON_UserFree);
+// @exports HMENU_UserSize HMENU_UserMarshal HMENU_UserUnmarshal HMENU_UserFree
+local_handle!(HMENU_UserSize, HMENU_UserMarshal, HMENU_UserUnmarshal, HMENU_UserFree);
+// @exports HWND_UserSize HWND_UserMarshal HWND_UserUnmarshal HWND_UserFree
+local_handle!(HWND_UserSize, HWND_UserMarshal, HWND_UserUnmarshal, HWND_UserFree);
+
+pub unsafe extern "win64" fn HSTRING_UserSize(
+    flags: *const u32,
+    start: u32,
+    value: *const usize,
+) -> u32 {
+    if flags.is_null() || value.is_null() {
+        marshal_error!(HSTRING_UserSize, RPC_X_BAD_STUB_DATA, start);
+    }
+    let bytes = if flags.read_unaligned() as u16 == MSHCTX_INPROC {
+        Some(16)
+    } else {
+        WindowsGetStringLen(value.read_unaligned()).checked_mul(2).and_then(|n| n.checked_add(8))
+    };
+    let Some(end) = bytes.and_then(|n| wire_size(start, 8, n)) else {
+        marshal_error!(HSTRING_UserSize, RPC_S_INVALID_BOUND, start);
+    };
+    end
+}
+
+pub unsafe extern "win64" fn HSTRING_UserMarshal(
+    flags: *const u32,
+    buffer: *mut u8,
+    value: *const usize,
+) -> *mut u8 {
+    if flags.is_null() || buffer.is_null() || value.is_null() {
+        marshal_error!(HSTRING_UserMarshal, RPC_X_BAD_STUB_DATA, buffer);
+    }
+    let context = flags.read_unaligned() as u16;
+    if context == MSHCTX_DIFFERENTMACHINE {
+        marshal_error!(HSTRING_UserMarshal, RPC_S_INVALID_TAG, buffer);
+    }
+    let wire = wire_align(buffer, 8);
+    let source = value.read_unaligned();
+    if context == MSHCTX_INPROC {
+        if !wire_range(wire, 16, true) {
+            marshal_error!(HSTRING_UserMarshal, RPC_X_BAD_STUB_DATA, buffer);
+        }
+        let mut duplicate = 0;
+        if WindowsDuplicateString(source, &mut duplicate) < 0 {
+            marshal_error!(HSTRING_UserMarshal, RPC_S_OUT_OF_MEMORY, buffer);
+        }
+        wire.cast::<u32>().write_unaligned(WDT_INPROC64_CALL);
+        wire.add(8).cast::<usize>().write_unaligned(duplicate);
+        wire.add(16)
+    } else {
+        let mut len = 0;
+        let text = WindowsGetStringRawBuffer(source, &mut len);
+        let Some(bytes) = len.checked_mul(2) else {
+            marshal_error!(HSTRING_UserMarshal, RPC_S_INVALID_BOUND, buffer);
+        };
+        if !wire_range(wire, 8 + bytes as usize, true) {
+            marshal_error!(HSTRING_UserMarshal, RPC_S_INVALID_BOUND, buffer);
+        }
+        wire.cast::<u32>().write_unaligned(WDT_INPROC64_CALL);
+        wire.add(4).cast::<u32>().write_unaligned(bytes);
+        std::ptr::copy(text.cast::<u8>(), wire.add(8), bytes as usize);
+        wire.add(8 + bytes as usize)
+    }
+}
+
+pub unsafe extern "win64" fn HSTRING_UserUnmarshal(
+    flags: *const u32,
+    buffer: *mut u8,
+    value: *mut usize,
+) -> *mut u8 {
+    let wire = wire_align(buffer, 8);
+    // Native HSTRING dispatch uses the caller's flags, regardless of the
+    // context value in the wire header (Wine dlls/combase/tests/string.c).
+    if flags.is_null() || value.is_null() || buffer.is_null() {
+        marshal_error!(HSTRING_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
+    }
+    if flags.read_unaligned() as u16 == MSHCTX_INPROC {
+        if !wire_range(wire, 16, false) {
+            marshal_error!(HSTRING_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
+        }
+        value.write_unaligned(wire.add(8).cast::<usize>().read_unaligned());
+        wire.add(16)
+    } else {
+        if !wire_range(wire, 8, false) {
+            marshal_error!(HSTRING_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
+        }
+        let bytes = wire.add(4).cast::<u32>().read_unaligned();
+        if bytes & 1 != 0 || !wire_range(wire, 8 + bytes as usize, false) {
+            marshal_error!(HSTRING_UserUnmarshal, RPC_S_INVALID_BOUND, buffer);
+        }
+        if WindowsCreateString(wire.add(8).cast(), bytes / 2, value) < 0 {
+            marshal_error!(HSTRING_UserUnmarshal, RPC_S_OUT_OF_MEMORY, buffer);
+        }
+        wire.add(8 + bytes as usize)
+    }
+}
+
+pub unsafe extern "win64" fn HSTRING_UserFree(flags: *const u32, value: *mut usize) {
+    // Only the in-process form carries a duplicate held by the wire itself.
+    if !flags.is_null() && !value.is_null() && flags.read_unaligned() as u16 == MSHCTX_INPROC {
+        WindowsDeleteString(value.read_unaligned());
+    }
+}
+
+unsafe fn clip_format_name(flags: u32, format: u16, name: &mut [u16; 255]) -> Option<u32> {
+    if format < 0xc000 || flags as u16 != MSHCTX_DIFFERENTMACHINE {
+        return Some(0);
+    }
+    let len = crate::user32::misc::GetClipboardFormatNameW(format as u32, name.as_mut_ptr(), 254);
+    (len > 0).then_some(len as u32 + 1)
+}
+
+pub unsafe extern "win64" fn CLIPFORMAT_UserSize(
+    flags: *const u32,
+    start: u32,
+    value: *const u16,
+) -> u32 {
+    if flags.is_null() || value.is_null() {
+        marshal_error!(CLIPFORMAT_UserSize, RPC_X_BAD_STUB_DATA, start);
+    }
+    let Some(len) = clip_format_name(flags.read_unaligned(), value.read_unaligned(), &mut [0; 255]) else {
+        marshal_error!(CLIPFORMAT_UserSize, DV_E_CLIPFORMAT, start);
+    };
+    let Some(end) = wire_size(start, 4, if len == 0 { 8 } else { 20 + len * 2 }) else {
+        marshal_error!(CLIPFORMAT_UserSize, RPC_S_INVALID_BOUND, start);
+    };
+    end
+}
+
+pub unsafe extern "win64" fn CLIPFORMAT_UserMarshal(
+    flags: *const u32,
+    buffer: *mut u8,
+    value: *const u16,
+) -> *mut u8 {
+    if flags.is_null() || buffer.is_null() || value.is_null() {
+        marshal_error!(CLIPFORMAT_UserMarshal, RPC_X_BAD_STUB_DATA, buffer);
+    }
+    let mut name = [0u16; 255];
+    let format = value.read_unaligned();
+    let Some(len) = clip_format_name(flags.read_unaligned(), format, &mut name) else {
+        marshal_error!(CLIPFORMAT_UserMarshal, DV_E_CLIPFORMAT, buffer);
+    };
+    let wire = wire_align(buffer, 4);
+    let size = if len == 0 { 8 } else { 20 + len as usize * 2 };
+    if !wire_range(wire, size, true) {
+        marshal_error!(CLIPFORMAT_UserMarshal, RPC_X_BAD_STUB_DATA, buffer);
+    }
+    wire.add(4).cast::<u32>().write_unaligned(format as u32);
+    if len == 0 {
+        wire.cast::<u32>().write_unaligned(WDT_INPROC_CALL);
+        wire.add(8)
+    } else {
+        wire.cast::<u32>().write_unaligned(WDT_REMOTE_CALL);
+        wire.add(8).cast::<u32>().write_unaligned(len);
+        wire.add(12).cast::<u32>().write_unaligned(0);
+        wire.add(16).cast::<u32>().write_unaligned(len);
+        std::ptr::copy_nonoverlapping(name.as_ptr().cast::<u8>(), wire.add(20), len as usize * 2);
+        wire.add(20 + len as usize * 2)
+    }
+}
+
+pub unsafe extern "win64" fn CLIPFORMAT_UserUnmarshal(
+    _flags: *const u32,
+    buffer: *mut u8,
+    value: *mut u16,
+) -> *mut u8 {
+    if buffer.is_null() || value.is_null() {
+        marshal_error!(CLIPFORMAT_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
+    }
+    let wire = wire_align(buffer, 4);
+    if !wire_range(wire, 8, false) {
+        marshal_error!(CLIPFORMAT_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
+    }
+    let id = wire.add(4).cast::<u32>().read_unaligned();
+    match wire.cast::<u32>().read_unaligned() {
+        WDT_INPROC_CALL => {
+            value.write_unaligned(id as u16);
+            wire.add(8)
+        }
+        WDT_REMOTE_CALL => {
+            if !wire_range(wire, 20, false) {
+                marshal_error!(CLIPFORMAT_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
+            }
+            let len = wire.add(8).cast::<u32>().read_unaligned();
+            if id == 0 || !(1..=255).contains(&len)
+                || wire.add(12).cast::<u32>().read_unaligned() != 0
+                || wire.add(16).cast::<u32>().read_unaligned() != len
+                || !wire_range(wire, 20 + len as usize * 2, false)
+                || wire.add(20 + (len as usize - 1) * 2).cast::<u16>().read_unaligned() != 0
+            {
+                marshal_error!(CLIPFORMAT_UserUnmarshal, RPC_S_INVALID_BOUND, buffer);
+            }
+            let format = crate::user32::misc::RegisterClipboardFormatW(wire.add(20).cast());
+            if format == 0 {
+                marshal_error!(CLIPFORMAT_UserUnmarshal, DV_E_CLIPFORMAT, buffer);
+            }
+            value.write_unaligned(format as u16);
+            wire.add(20 + len as usize * 2)
+        }
+        _ => marshal_error!(CLIPFORMAT_UserUnmarshal, RPC_S_INVALID_TAG, buffer),
+    }
+}
+
+pub unsafe extern "win64" fn CLIPFORMAT_UserFree(_flags: *const u32, _value: *mut u16) {
+    // Registered format IDs are owned by the clipboard registry.
+}
+
+pub unsafe extern "win64" fn HGLOBAL_UserSize(
+    flags: *const u32,
+    start: u32,
+    value: *const HANDLE,
+) -> u32 {
+    if flags.is_null() || value.is_null() {
+        marshal_error!(HGLOBAL_UserSize, RPC_X_BAD_STUB_DATA, start);
+    }
+    let handle = value.read_unaligned();
+    let bytes = if flags.read_unaligned() as u16 == MSHCTX_INPROC {
+        Some(12)
+    } else if handle.is_null() {
+        Some(8)
+    } else {
+        u32::try_from(crate::kernel32::memory::GlobalSize(handle)).ok().and_then(|n| n.checked_add(20))
+    };
+    let Some(end) = bytes.and_then(|n| wire_size(start, 4, n)) else {
+        marshal_error!(HGLOBAL_UserSize, RPC_S_INVALID_BOUND, start);
+    };
+    end
+}
+
+pub unsafe extern "win64" fn HGLOBAL_UserMarshal(
+    flags: *const u32,
+    buffer: *mut u8,
+    value: *const HANDLE,
+) -> *mut u8 {
+    use crate::kernel32::memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    if flags.is_null() || value.is_null() || buffer.is_null() {
+        marshal_error!(HGLOBAL_UserMarshal, RPC_X_BAD_STUB_DATA, buffer);
+    }
+    let handle = value.read_unaligned();
+    let wire = wire_align(buffer, 4);
+    if flags.read_unaligned() as u16 == MSHCTX_INPROC {
+        if !wire_range(wire, 12, true) {
+            marshal_error!(HGLOBAL_UserMarshal, RPC_X_BAD_STUB_DATA, buffer);
+        }
+        wire.cast::<u32>().write_unaligned(WDT_INPROC64_CALL);
+        wire.add(4).cast::<HANDLE>().write_unaligned(handle);
+        return wire.add(12);
+    }
+    if handle.is_null() {
+        if !wire_range(wire, 8, true) {
+            marshal_error!(HGLOBAL_UserMarshal, RPC_X_BAD_STUB_DATA, buffer);
+        }
+        wire.cast::<u32>().write_unaligned(WDT_REMOTE_CALL);
+        wire.add(4).cast::<u32>().write_unaligned(0);
+        return wire.add(8);
+    }
+    let len = GlobalSize(handle);
+    if len > (u32::MAX - 20) as usize || !wire_range(wire, 20 + len, true) {
+        marshal_error!(HGLOBAL_UserMarshal, RPC_S_INVALID_BOUND, buffer);
+    }
+    wire.cast::<u32>().write_unaligned(WDT_REMOTE_CALL);
+    // This field is a nonzero wire referent, never a dereferenceable pointer.
+    let id = (handle as usize as u32).max(1);
+    wire.add(4).cast::<u32>().write_unaligned(id);
+    wire.add(8).cast::<u32>().write_unaligned(len as u32);
+    wire.add(12).cast::<u32>().write_unaligned(id);
+    wire.add(16).cast::<u32>().write_unaligned(len as u32);
+    if len != 0 {
+        let src = GlobalLock(handle);
+        if src.is_null() {
+            marshal_error!(HGLOBAL_UserMarshal, RPC_X_BAD_STUB_DATA, buffer);
+        }
+        std::ptr::copy(src.cast::<u8>(), wire.add(20), len);
+        GlobalUnlock(handle);
+    }
+    wire.add(20 + len)
+}
+
+pub unsafe extern "win64" fn HGLOBAL_UserUnmarshal(
+    flags: *const u32,
+    buffer: *mut u8,
+    value: *mut HANDLE,
+) -> *mut u8 {
+    use crate::kernel32::memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock};
+    if flags.is_null() || value.is_null() || buffer.is_null() {
+        marshal_error!(HGLOBAL_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
+    }
+    let wire = wire_align(buffer, 4);
+    if !wire_range(wire, 8, false) {
+        marshal_error!(HGLOBAL_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
+    }
+    let tag = wire.cast::<u32>().read_unaligned();
+    let inproc = flags.read_unaligned() as u16 == MSHCTX_INPROC;
+    // The caller's context also selects UserFree ownership. Never accept a
+    // borrowed pointer in a context which will subsequently free a copy.
+    if tag == WDT_INPROC64_CALL && inproc {
+        if !wire_range(wire, 12, false) {
+            marshal_error!(HGLOBAL_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
+        }
+        value.write_unaligned(wire.add(4).cast::<HANDLE>().read_unaligned());
+        return wire.add(12);
+    }
+    if tag != WDT_REMOTE_CALL || inproc {
+        marshal_error!(HGLOBAL_UserUnmarshal, RPC_S_INVALID_TAG, buffer);
+    }
+    let id = wire.add(4).cast::<u32>().read_unaligned();
+    if id == 0 {
+        value.write_unaligned(std::ptr::null_mut());
+        return wire.add(8);
+    }
+    if !wire_range(wire, 20, false) {
+        marshal_error!(HGLOBAL_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
+    }
+    let len = wire.add(8).cast::<u32>().read_unaligned();
+    if id != wire.add(12).cast::<u32>().read_unaligned()
+        || len != wire.add(16).cast::<u32>().read_unaligned()
+        || len > u32::MAX - 20
+        || !wire_range(wire, 20 + len as usize, false)
+    {
+        marshal_error!(HGLOBAL_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
+    }
+    let copy = GlobalAlloc(2, len as usize); // GMEM_MOVEABLE
+    if copy.is_null() {
+        marshal_error!(HGLOBAL_UserUnmarshal, RPC_S_OUT_OF_MEMORY, buffer);
+    }
+    if len != 0 {
+        let dest = GlobalLock(copy);
+        if dest.is_null() {
+            GlobalFree(copy);
+            marshal_error!(HGLOBAL_UserUnmarshal, RPC_S_OUT_OF_MEMORY, buffer);
+        }
+        std::ptr::copy_nonoverlapping(wire.add(20), dest.cast::<u8>(), len as usize);
+        GlobalUnlock(copy);
+    }
+    value.write_unaligned(copy);
+    wire.add(20 + len as usize)
+}
+
+pub unsafe extern "win64" fn HGLOBAL_UserFree(flags: *const u32, value: *mut HANDLE) {
+    if !flags.is_null() && !value.is_null() && flags.read_unaligned() as u16 != MSHCTX_INPROC {
+        let handle = value.read_unaligned();
+        if !handle.is_null() {
+            crate::kernel32::memory::GlobalFree(handle);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2263,6 +3036,459 @@ mod tests {
         let method = std::ptr::read_unaligned(vtbl.add(slot));
         let a = |i: usize| args.get(i).copied().unwrap_or(0);
         crate::call_guest8(method, obj as u64, a(0), a(1), a(2), a(3), a(4), a(5), a(6)) as HRESULT
+    }
+
+    #[test]
+    fn marshal_headers_must_fit_before_noaccess_boundary() {
+        use crate::kernel32::memory::{
+            VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_NOACCESS, PAGE_READWRITE,
+        };
+        use crate::misc::oleaut32::{BSTR_UserMarshal, BSTR_UserUnmarshal};
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null_mut(), 0x8000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!base.is_null());
+            let end = base.cast::<u8>().add(0x4000);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(end.cast(), 0x4000, PAGE_NOACCESS, &mut old), 0);
+            // Each wire header begins in writable memory but ends outside it.
+            // On a native call the exception bridge returns the original
+            // buffer. No prefix, output pointer or refcount may be modified.
+            let four = end.sub(4);
+            let eight = end.sub(8);
+            let mut handle = 0x1234usize;
+            let mut text = std::ptr::null_mut();
+            let mut clip = 42u16;
+            let mut global: HANDLE = std::ptr::null_mut();
+            eight.cast::<u64>().write_unaligned(0xfeedface_deadbeef);
+            assert_eq!(HWND_UserMarshal(&0, four, &handle), four);
+            assert_eq!(HWND_UserUnmarshal(&0, four, &mut handle), four);
+            assert_eq!(CLIPFORMAT_UserMarshal(&0, four, &clip), four);
+            assert_eq!(CLIPFORMAT_UserUnmarshal(&0, four, &mut clip), four);
+            assert_eq!(HGLOBAL_UserMarshal(&3, eight, &global), eight);
+            assert_eq!(BSTR_UserMarshal(&0, eight, &text), eight);
+            assert_eq!(BSTR_UserUnmarshal(&0, eight, &mut text), eight);
+            let mut string = 0;
+            let data = [65u16, 0];
+            assert_eq!(WindowsCreateString(data.as_ptr(), 1, &mut string), S_OK);
+            assert_eq!(HSTRING_UserMarshal(&3, eight, &string), eight);
+            assert_eq!(HSTRING_UserUnmarshal(&3, eight, &mut handle), eight);
+            assert_eq!(WindowsDeleteString(string), S_OK);
+            assert_eq!(eight.cast::<u64>().read_unaligned(), 0xfeedface_deadbeef);
+            eight.cast::<u32>().write_unaligned(WDT_INPROC64_CALL);
+            assert_eq!(HGLOBAL_UserUnmarshal(&3, eight, &mut global), eight);
+            eight.cast::<u32>().write_unaligned(WDT_REMOTE_CALL);
+            assert_eq!(HGLOBAL_UserUnmarshal(&0, eight, &mut global), eight);
+            assert_eq!(CLIPFORMAT_UserUnmarshal(&0, eight, &mut clip), eight);
+            assert_eq!((handle, clip), (0x1234, 42));
+            assert!(text.is_null() && global.is_null());
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn local_handle_wire_alignment_sign_extension_and_errors() {
+        unsafe {
+            for kind in ["HWND", "HACCEL", "HICON", "HMENU", "HDC", "HBRUSH", "HGLOBAL", "CLIPFORMAT"] {
+                for op in ["UserSize", "UserMarshal", "UserUnmarshal", "UserFree"] {
+                    let name = format!("{kind}_{op}");
+                    assert_eq!(
+                        crate::lookup("ole32.dll", &name).unwrap(),
+                        crate::lookup("combase.dll", &name).unwrap(),
+                    );
+                }
+            }
+            let mut wire = [0xcccc_ccccu32; 8];
+            let buffer = wire.as_mut_ptr().cast::<u8>().add(1);
+            let flags = 0x0010_0000u32;
+            let mut odd = [0u8; 10];
+            let handle = odd.as_mut_ptr().add(1).cast::<usize>();
+            handle.write_unaligned(0x1234_5678_ffff_fff0);
+            assert_eq!(HWND_UserSize(&flags, 1, handle), 12);
+            assert_eq!(HWND_UserMarshal(&flags, buffer, handle), buffer.add(11));
+            assert_eq!(wire[..3], [0xcccc_cccc, WDT_INPROC_CALL, 0xffff_fff0]);
+            assert_eq!(HWND_UserUnmarshal(&flags, buffer, handle), buffer.add(11));
+            assert_eq!(handle.read_unaligned(), -16isize as usize);
+            HWND_UserFree(&flags, handle);
+            assert_eq!(handle.read_unaligned(), -16isize as usize);
+            wire[1] = WDT_REMOTE_CALL;
+            assert_eq!(HWND_UserUnmarshal(&flags, buffer, handle), buffer);
+            assert_eq!(HWND_UserMarshal(&2, buffer, handle), buffer);
+            assert_eq!(wire[1], WDT_REMOTE_CALL);
+            assert_eq!(HWND_UserSize(&flags, u32::MAX, handle), u32::MAX);
+        }
+    }
+
+    #[test]
+    fn hstring_inproc_duplicate_and_local_binary_copy() {
+        unsafe {
+            let text = [0x41u16, 0, 0xd83c, 0xdf70, 0x5a, 0];
+            let mut header = [0u8; 25];
+            let mut reference = 0usize;
+            assert_eq!(WindowsCreateStringReference(
+                text.as_ptr(), 5, header.as_mut_ptr().add(1), &mut reference,
+            ), S_OK);
+            for flags in [3u32, 0] {
+                let mut storage = [0xcccc_cccc_cccc_ccccu64; 7];
+                let start = storage.as_mut_ptr().cast::<u8>();
+                let buffer = start.add(1);
+                let mut result = 0;
+                let size = HSTRING_UserSize(&flags, 1, &reference);
+                assert_eq!(size, if flags == 3 { 24 } else { 26 });
+                let end = start.add(size as usize);
+                assert_eq!(HSTRING_UserMarshal(&flags, buffer, &reference), end);
+                assert_eq!(start.add(8).cast::<u32>().read_unaligned(), WDT_INPROC64_CALL);
+                start.add(8).cast::<u32>().write_unaligned(0xdead_beef);
+                assert_eq!(HSTRING_UserUnmarshal(&flags, buffer, &mut result), end);
+                assert_ne!(result, reference);
+                assert_eq!(read_hstring_units(result), text[..5]);
+                HSTRING_UserFree(&flags, &mut result);
+                if flags == 0 {
+                    assert_eq!(WindowsDeleteString(result), S_OK);
+                }
+                assert_eq!(end.read(), 0xcc);
+            }
+            assert_eq!(WindowsDeleteString(reference), S_OK);
+        }
+    }
+
+    #[test]
+    fn clipboard_wire_builtin_and_registered_format_names() {
+        unsafe {
+            let name = strings::to_wide_z("Factory-wire-Ω");
+            let custom = crate::user32::misc::RegisterClipboardFormatW(name.as_ptr()) as u16;
+            assert!(custom >= 0xc000);
+            for (flags, format) in [(2u32, custom), (0, custom), (2, 13)] {
+                let mut words = [0xcccc_ccccu32; 64];
+                let start = words.as_mut_ptr().cast::<u8>();
+                let buffer = start.add(1);
+                let size = CLIPFORMAT_UserSize(&flags, 1, &format);
+                let remote = flags == 2 && format == custom;
+                let expected = if remote { 24 + name.len() * 2 } else { 12 };
+                assert_eq!(size as usize, expected);
+                let end = start.add(expected);
+                assert_eq!(CLIPFORMAT_UserMarshal(&flags, buffer, &format), end);
+                assert_eq!(words[1], if remote { WDT_REMOTE_CALL } else { WDT_INPROC_CALL });
+                let mut result = 0;
+                assert_eq!(CLIPFORMAT_UserUnmarshal(&flags, buffer, &mut result), end);
+                assert_eq!(result, format);
+                assert_eq!(end.read(), 0xcc);
+                if remote {
+                    words[5] += 1;
+                    assert_eq!(CLIPFORMAT_UserUnmarshal(&flags, buffer, &mut result), buffer);
+                    assert_eq!(words[5], name.len() as u32 + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hglobal_wire_copy_alias_and_redundant_fields() {
+        use crate::kernel32::memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalSize, GlobalUnlock};
+        unsafe {
+            let input = GlobalAlloc(2, 7);
+            assert!(!input.is_null());
+            let src = GlobalLock(input);
+            assert!(!src.is_null());
+            std::ptr::copy_nonoverlapping(b"abc\0XYZ".as_ptr(), src.cast(), 7);
+            GlobalUnlock(input);
+            for flags in [0u32, 3] {
+                let mut words = [0xcccc_ccccu32; 12];
+                let start = words.as_mut_ptr().cast::<u8>();
+                let buffer = start.add(1);
+                let size = HGLOBAL_UserSize(&flags, 1, &input);
+                assert_eq!(size, if flags == 3 { 16 } else { 31 });
+                let end = start.add(size as usize);
+                assert_eq!(HGLOBAL_UserMarshal(&flags, buffer, &input), end);
+                let mut output = std::ptr::null_mut();
+                assert_eq!(HGLOBAL_UserUnmarshal(&flags, buffer, &mut output), end);
+                assert_eq!(input == output, flags == 3);
+                assert_eq!(GlobalSize(output), 7);
+                let data = GlobalLock(output);
+                assert!(!data.is_null());
+                assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(), 7), b"abc\0XYZ");
+                GlobalUnlock(output);
+                HGLOBAL_UserFree(&flags, &mut output);
+                assert_eq!(GlobalSize(input), 7);
+                if flags == 0 {
+                    words[5] = 8;
+                    output = std::ptr::null_mut();
+                    assert_eq!(HGLOBAL_UserUnmarshal(&flags, buffer, &mut output), buffer);
+                    assert!(output.is_null());
+                    assert_eq!(words[5], 8);
+                }
+            }
+            assert!(GlobalFree(input).is_null());
+        }
+    }
+
+    #[test]
+    fn com_call_context_cancellation_and_server_refcounts() {
+        unsafe {
+            let null = std::ptr::null_mut();
+            let mut previous = 1usize as *mut c_void;
+            let mut object = null;
+            let mut out = null;
+            assert_eq!(CoGetCallContext(&IID_IUnknown, &mut out), RPC_E_CALL_COMPLETE);
+            assert_eq!(CreateErrorInfo(&mut object), S_OK);
+            assert_eq!(CoSwitchCallContext(object, &mut previous), S_OK);
+            assert!(previous.is_null());
+            assert_eq!(CoGetCallContext(&IID_ICreateErrorInfo, &mut out), S_OK);
+            assert_eq!(out, object);
+            assert_eq!(com_call_release(out), 1);
+            assert_eq!(CoDisableCallCancellation(null), CO_E_CANCEL_DISABLED);
+            assert_eq!(CoEnableCallCancellation(null), S_OK);
+            assert_eq!(CoEnableCallCancellation(null), S_OK);
+            assert_eq!(CoDisableCallCancellation(null), S_OK);
+
+            let id = CoGetCurrentProcess();
+            let other_id = std::thread::spawn(|| {
+                let mut result = std::ptr::null_mut();
+                assert_eq!(CoGetCallContext(&IID_IUnknown, &mut result), RPC_E_CALL_COMPLETE);
+                assert_eq!(CoDisableCallCancellation(std::ptr::null_mut()), CO_E_CANCEL_DISABLED);
+                CoGetCurrentProcess()
+            }).join().unwrap();
+            assert_ne!(id, 0);
+            assert_ne!(other_id, id);
+            assert_eq!(CoGetCurrentProcess(), id);
+            assert_eq!(CoDisableCallCancellation(null), S_OK);
+            assert_eq!(CoDisableCallCancellation(null), CO_E_CANCEL_DISABLED);
+
+            let mut odd = [0u8; 10];
+            let previous = odd.as_mut_ptr().add(1).cast::<*mut c_void>();
+            assert_eq!(CoSwitchCallContext(null, previous), S_OK);
+            assert_eq!(previous.read_unaligned(), object);
+            assert_eq!(com_call_release(object), 0);
+            assert_eq!(CoGetCallContext(&IID_IUnknown, &mut out), RPC_E_CALL_COMPLETE);
+
+            let first = CoAddRefServerProcess();
+            assert_eq!(CoAddRefServerProcess(), first + 1);
+            assert_eq!(CoReleaseServerProcess(), first);
+            assert_eq!(CoReleaseServerProcess(), first - 1);
+        }
+    }
+
+    #[test]
+    fn hresult_streaming_and_ole32_forwarders() {
+        unsafe {
+            for name in [
+                "CoSwitchCallContext", "CoGetCallContext", "CoMarshalHresult",
+                "CoUnmarshalHresult", "CoFileTimeNow", "CreateErrorInfo",
+                "GetErrorInfo", "SetErrorInfo", "ProgIDFromCLSID",
+            ] {
+                let actual = crate::lookup("ole32.dll", name).unwrap();
+                assert_eq!(Some(actual), crate::lookup("combase.dll", name), "{name}");
+            }
+            assert_eq!(crate::lookup_ordinal("oleaut32.dll", 202), Some(CreateErrorInfo as *const ()));
+            assert_eq!(CoMarshalHresult(std::ptr::null_mut(), E_POINTER), E_POINTER);
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(CreateStreamOnHGlobal(std::ptr::null_mut(), TRUE, &mut stream), S_OK);
+            for value in [E_INVALIDARG, S_FALSE, S_OK] {
+                assert_eq!(CoMarshalHresult(stream, value), S_OK);
+            }
+            assert_eq!(crate::com::com_call_slot(stream, 5, 0, 0, 0), S_OK);
+            let mut bytes = [0xabu8; 6];
+            let result = bytes.as_mut_ptr().add(1).cast::<HRESULT>();
+            for expected in [E_INVALIDARG, S_FALSE, S_OK] {
+                assert_eq!(CoUnmarshalHresult(stream, result), S_OK);
+                assert_eq!(result.read_unaligned(), expected);
+            }
+            assert_eq!(CoUnmarshalHresult(stream, result), S_FALSE);
+            assert_eq!([bytes[0], bytes[5]], [0xab; 2]);
+            assert_eq!(com_call_release(stream), 0);
+        }
+    }
+
+    #[test]
+    fn proxy_class_registration_and_implicit_mta_lifetime() {
+        unsafe {
+            let iid = Guid::from_bytes(crate::misc::new_guid());
+            let registry = Guid::from_bytes(crate::misc::new_guid());
+            let first = Guid::from_bytes(crate::misc::new_guid());
+            let second = Guid::from_bytes(crate::misc::new_guid());
+            let mut bytes = [0x55u8; 18];
+            let out = bytes.as_mut_ptr().add(1).cast::<Guid>();
+            assert_eq!(InternalIsProcessInitialized(), FALSE);
+            assert_eq!(CoRegisterPSClsid(&iid, &first), CO_E_NOTINITIALIZED);
+            assert_eq!(CoGetPSClsid(&iid, out), CO_E_NOTINITIALIZED);
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), 0), S_OK);
+            assert_eq!(InternalIsProcessInitialized(), TRUE);
+            assert_eq!(CoGetPSClsid(&iid, out), REGDB_E_IIDNOTREG);
+            let root = 0x8000_0000usize as HANDLE;
+            let key = strings::to_wide_z(&format!(
+                r"Interface\{}\ProxyStubClsid32", crate::misc::guid_string(iid.to_bytes().as_ptr()),
+            ));
+            let value = strings::to_wide_z(&crate::misc::guid_string(registry.to_bytes().as_ptr()));
+            assert_eq!(crate::advapi32::RegSetValueW(root, key.as_ptr(), 1, value.as_ptr(), 78), 0);
+            assert_eq!(CoGetPSClsid(&iid, out), S_OK);
+            assert!(out.read_unaligned() == registry);
+            assert_eq!(CoRegisterPSClsid(&iid, &first), S_OK);
+            std::thread::spawn(move || {
+                let mut copy = Guid::default();
+                assert_eq!(InternalIsProcessInitialized(), TRUE);
+                assert_eq!(CoGetPSClsid(&iid, &mut copy), S_OK);
+                assert!(copy == first);
+                assert_eq!(CoRegisterPSClsid(&iid, &second), S_OK);
+            }).join().unwrap();
+            assert_eq!(CoGetPSClsid(&iid, out), S_OK);
+            assert!(out.read_unaligned() == second);
+            let mut cookie = std::ptr::null_mut();
+            assert_eq!(CoIncrementMTAUsage(&mut cookie), S_OK);
+            CoUninitialize();
+            assert_eq!(CoGetPSClsid(&iid, out), S_OK);
+            assert!(out.read_unaligned() == second);
+            assert_eq!(CoDecrementMTAUsage(cookie), S_OK);
+            assert_eq!(InternalIsProcessInitialized(), FALSE);
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), 2), S_OK);
+            assert_eq!(CoGetPSClsid(&iid, out), S_OK);
+            assert!(out.read_unaligned() == registry);
+            assert_eq!(crate::advapi32::RegDeleteKeyW(root, key.as_ptr()), 0);
+            assert_eq!((bytes[0], bytes[17]), (0x55, 0x55));
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn proxy_registry_tracks_direct_ole_calls_and_thread_exit() {
+        unsafe {
+            let iid = Guid::from_bytes(crate::misc::new_guid());
+            let clsid = Guid::from_bytes(crate::misc::new_guid());
+            let null = std::ptr::null_mut();
+            assert_eq!(ole32::CoInitialize(null), S_OK);
+            assert_eq!(ole32::CoInitialize(null), S_FALSE);
+            assert_eq!(ole32::CoInitializeEx(null, 0), RPC_E_CHANGED_MODE);
+            assert_eq!(CoRegisterPSClsid(&iid, &clsid), S_OK);
+            ole32::CoUninitialize();
+            std::thread::spawn(move || {
+                // The parent STA does not grant this worker implicit access.
+                assert_eq!(InternalIsProcessInitialized(), FALSE);
+                assert_eq!(ole32::CoInitializeEx(std::ptr::null_mut(), 0), S_OK);
+                let mut copy = Guid::default();
+                assert_eq!(CoGetPSClsid(&iid, &mut copy), S_OK);
+                assert!(copy == clsid);
+                // Exercise the registration guard on unbalanced thread exit.
+            }).join().unwrap();
+            let mut copy = Guid::default();
+            assert_eq!(CoGetPSClsid(&iid, &mut copy), S_OK);
+            assert!(copy == clsid);
+            ole32::CoUninitialize();
+            assert_eq!(InternalIsProcessInitialized(), FALSE);
+            assert_eq!(ole32::CoInitialize(null), S_OK);
+            assert_eq!(CoGetPSClsid(&iid, &mut copy), REGDB_E_IIDNOTREG);
+            ole32::CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn class_substitution_changes_activation_and_restores_default() {
+        unsafe {
+            let original = Guid::from_bytes(crate::misc::new_guid());
+            let target = crate::misc::olepro32::CLSID_StdPicture;
+            let mut output = Guid::default();
+            assert_eq!(CoGetTreatAsClass(&original, &mut output), S_FALSE);
+            assert!(output == original);
+            assert_eq!(CoTreatAsClass(&original, &target), REGDB_E_CLASSNOTREG);
+            let root = 0x8000_0000usize as HANDLE;
+            let key = strings::to_wide_z(&format!(
+                r"CLSID\{}", crate::misc::guid_string(original.to_bytes().as_ptr()),
+            ));
+            let mut hkey = std::ptr::null_mut();
+            assert_eq!(crate::advapi32::RegCreateKeyExW(
+                root, key.as_ptr(), 0, std::ptr::null_mut(), 0, 0x000f_003f,
+                std::ptr::null_mut(), &mut hkey, std::ptr::null_mut(),
+            ), 0);
+            assert_eq!(CoTreatAsClass(&original, &target), S_OK);
+            assert_eq!(CoGetTreatAsClass(&original, &mut output), S_OK);
+            assert!(output == target);
+            let mut obj = std::ptr::null_mut();
+            let activate = |ctx, out| ole32::CoCreateInstance(
+                original.to_bytes().as_ptr(), std::ptr::null_mut(), ctx,
+                IID_IUnknown.to_bytes().as_ptr(), out,
+            );
+            assert_eq!(activate(1, &mut obj), S_OK);
+            assert!(!obj.is_null());
+            assert_eq!(com_call_release(obj), 0);
+            assert_eq!(activate(0x0040_0001, &mut obj), REGDB_E_CLASSNOTREG);
+            assert_eq!(CoTreatAsClass(&original, &Guid::default()), S_OK);
+            assert_eq!(activate(1, &mut obj), REGDB_E_CLASSNOTREG);
+            let auto = strings::to_wide_z("AutoTreatAs");
+            let name = strings::to_wide_z(&crate::misc::guid_string(target.to_bytes().as_ptr()));
+            assert_eq!(crate::advapi32::RegSetValueW(hkey, auto.as_ptr(), 1, name.as_ptr(), 78), 0);
+            assert_eq!(CoTreatAsClass(&original, &original), S_OK);
+            assert_eq!(CoGetTreatAsClass(&original, &mut output), S_OK);
+            assert!(output == target);
+            assert_eq!(crate::advapi32::RegDeleteKeyW(hkey, auto.as_ptr()), 0);
+            assert_eq!(CoTreatAsClass(&original, &original), S_OK);
+            assert_eq!(CoGetTreatAsClass(&original, &mut output), S_FALSE);
+            assert!(output == original);
+            crate::advapi32::RegCloseKey(hkey);
+            assert_eq!(crate::advapi32::RegDeleteKeyW(root, key.as_ptr()), 0);
+        }
+    }
+
+    #[test]
+    fn copy_proxy_dispatch_and_temporary_interface_ownership() {
+        use crate::com::{qi_helper, ComObj};
+        type Proxy = ComObj<()>;
+        unsafe extern "win64" fn qi(
+            this: *mut Proxy, iid: *const Guid, out: *mut *mut c_void,
+        ) -> HRESULT {
+            qi_helper(this, iid, out, &[IID_ICLIENT_SECURITY])
+        }
+        unsafe extern "win64" fn copy(
+            this: *mut Proxy, proxy: *mut c_void, out: *mut *mut c_void,
+        ) -> HRESULT {
+            if this.cast::<c_void>() != proxy {
+                return E_INVALIDARG;
+            }
+            CreateErrorInfo(out)
+        }
+        unsafe {
+            let vtable = [
+                qi as *const () as usize, com_add_ref::<()> as *const () as usize,
+                com_release::<()> as *const () as usize, 0, 0, copy as *const () as usize,
+            ];
+            for &entry in &vtable {
+                if entry != 0 { crate::register_native_va(entry as u64, entry); }
+            }
+            let original = ComObj::new(vtable.as_ptr(), ()).cast::<c_void>();
+            let mut other = std::ptr::null_mut();
+            assert_eq!(CoCopyProxy(original, &mut other), S_OK);
+            assert_ne!(original, other);
+            assert_eq!(com_call_release(original), 0);
+            let mut bad_copy = 1usize as *mut c_void;
+            assert_eq!(CoCopyProxy(other, &mut bad_copy), E_NOINTERFACE);
+            assert!(bad_copy.is_null());
+            assert_eq!(com_call_release(other), 0);
+        }
+    }
+
+    #[test]
+    fn progid_from_clsid_reads_virtual_hkcr_and_owns_result() {
+        unsafe {
+            let id = Guid::from_bytes(crate::misc::new_guid());
+            let key = strings::to_wide_z(&format!(
+                r"CLSID\{}\ProgID", crate::misc::guid_string(id.to_bytes().as_ptr())
+            ));
+            let mut output = 1usize as LPWSTR;
+            assert_eq!(ProgIDFromCLSID(&id, &mut output), REGDB_E_CLASSNOTREG);
+            assert!(output.is_null());
+            let root = 0x8000_0000usize as HANDLE;
+            let mut hkey = std::ptr::null_mut();
+            assert_eq!(crate::advapi32::RegCreateKeyExW(
+                root, key.as_ptr(), 0, std::ptr::null_mut(), 0, 0x000f_003f,
+                std::ptr::null_mut(), &mut hkey, std::ptr::null_mut(),
+            ), 0);
+            let name = strings::to_wide_z("Factory.Ω.Component.12");
+            assert_eq!(crate::advapi32::RegSetValueExW(
+                hkey, std::ptr::null(), 0, 1, name.as_ptr().cast(), (name.len() * 2) as u32,
+            ), 0);
+            crate::advapi32::RegCloseKey(hkey);
+            assert_eq!(ProgIDFromCLSID(&id, &mut output), S_OK);
+            assert_eq!(strings::from_wide(output), "Factory.Ω.Component.12");
+            CoTaskMemFree(output.cast());
+            assert_eq!(crate::advapi32::RegDeleteKeyW(root, key.as_ptr()), 0);
+        }
     }
 
     #[test]

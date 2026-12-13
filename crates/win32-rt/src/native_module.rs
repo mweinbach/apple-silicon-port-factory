@@ -1823,33 +1823,33 @@ int64_t fixture_other(int64_t a, int64_t b) { return a * b; }
         unregister_for_test("test_fixture_mod.dll");
         unregister_for_test("test_other_mod.dll");
 
-        // 6. Aliased DLL names (e.g. `xinput1_3.dll` -> canonical `xinput1_4.dll`) publish
+        // 6. Aliased DLL names (e.g. `d3dcompiler_46.dll` -> canonical `d3dcompiler_47.dll`) publish
         // and resolve consistently through `find_builtin`, `lookup`, and `get_binding`.
         let mut alias_exps = BTreeMap::new();
         alias_exps.insert(
-            "XInputGetState".to_string(),
+            "D3DCreateBlob".to_string(),
             port_manifest::NativeExportSpec::intptr8("fixture_add"),
         );
-        let b_alias = register_native_module("xinput1_3.dll", dylib_path, &alias_exps);
+        let b_alias = register_native_module("d3dcompiler_46.dll", dylib_path, &alias_exps);
         assert!(b_alias.loaded_module().is_some());
-        assert_eq!(b_alias.guest_dll, "xinput1_4.dll");
-        let found_alias = crate::DllRegistry::find_builtin("xinput1_3.dll")
+        assert_eq!(b_alias.guest_dll, "d3dcompiler_47.dll");
+        let found_alias = crate::DllRegistry::find_builtin("d3dcompiler_46.dll")
             .expect("aliased native module must be discoverable via find_builtin");
-        assert_eq!(found_alias.name, "xinput1_4.dll");
-        assert!(crate::DllRegistry::find_builtin("xinput1_4.dll").is_some());
-        assert!(crate::DllRegistry::native_module("xinput1_3.dll").is_some());
-        assert!(crate::DllRegistry::native_module("xinput1_4.dll").is_some());
-        let alias_fn_ptr = crate::DllRegistry::lookup("xinput1_3.dll", "XInputGetState")
+        assert_eq!(found_alias.name, "d3dcompiler_47.dll");
+        assert!(crate::DllRegistry::find_builtin("d3dcompiler_47.dll").is_some());
+        assert!(crate::DllRegistry::native_module("d3dcompiler_46.dll").is_some());
+        assert!(crate::DllRegistry::native_module("d3dcompiler_47.dll").is_some());
+        let alias_fn_ptr = crate::DllRegistry::lookup("d3dcompiler_46.dll", "D3DCreateBlob")
             .expect("aliased export lookup");
         assert_eq!(
-            crate::DllRegistry::lookup("xinput1_4.dll", "XInputGetState"),
+            crate::DllRegistry::lookup("d3dcompiler_47.dll", "D3DCreateBlob"),
             Some(alias_fn_ptr)
         );
         // Unlisted exports on the aliased canonical DLL still fail closed (no builtin fallback).
-        assert!(crate::DllRegistry::lookup("xinput1_4.dll", "XInputSetState").is_none());
-        unregister_for_test("xinput1_3.dll");
-        assert!(crate::DllRegistry::find_builtin("xinput1_4.dll").is_some());
-        assert!(crate::DllRegistry::lookup("xinput1_4.dll", "XInputSetState").is_some());
+        assert!(crate::DllRegistry::lookup("d3dcompiler_47.dll", "D3DReflect").is_none());
+        unregister_for_test("d3dcompiler_46.dll");
+        assert!(crate::DllRegistry::find_builtin("d3dcompiler_47.dll").is_some());
+        assert!(crate::DllRegistry::lookup("d3dcompiler_47.dll", "D3DReflect").is_some());
     }
 
     #[test]

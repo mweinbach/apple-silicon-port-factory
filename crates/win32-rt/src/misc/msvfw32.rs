@@ -386,10 +386,11 @@ impl BuiltinCodec {
 
     fn accepts_input(self, bi: &BitmapInfoHeader) -> bool {
         match self {
-            BuiltinCodec::Dib => bi.bi_compression == BI_RGB,
-            BuiltinCodec::Mrle => bi.bi_compression == BI_RLE8 || bi.bi_compression == BI_RGB,
-            BuiltinCodec::Yuy2 => fourcc_eq_ci(bi.bi_compression, FCC_YUY2),
-            BuiltinCodec::Uyvy => fourcc_eq_ci(bi.bi_compression, FCC_UYVY),
+            BuiltinCodec::Dib => bi.bi_compression == BI_RGB && matches!(bi.bi_bit_count, 8 | 16 | 24 | 32),
+            BuiltinCodec::Mrle => matches!(bi.bi_compression, BI_RLE8 | BI_RGB) && bi.bi_bit_count == 8,
+            BuiltinCodec::Yuy2 | BuiltinCodec::Uyvy => {
+                bi.bi_bit_count == 16 && bi.bi_width & 1 == 0 && fourcc_eq_ci(bi.bi_compression, self.fcc_handler())
+            }
         }
     }
 }
@@ -500,6 +501,44 @@ fn encode_rle8(src: &[u8], width: usize, height: usize) -> Vec<u8> {
     out
 }
 
+/// Decode one complete, independently coded AVI picture with the same
+/// native VCM implementation as ICDecompress. Validate byte ranges before
+/// crossing the raw-pointer ABI. No external driver runs under an AVI lock.
+pub(super) fn decode_avi_frame(
+    mut input: BitmapInfoHeader,
+    src: &[u8],
+    mut output: BitmapInfoHeader,
+    dst: &mut [u8],
+) -> bool {
+    let Some(codec) = BuiltinCodec::all().iter().copied()
+        .find(|c| *c != BuiltinCodec::Mrle && c.accepts_input(&input)) else {
+        return false;
+    };
+    let fits = |header: &BitmapInfoHeader, len: usize| {
+        header.bi_width > 0 && header.bi_height != 0
+            && dib_stride(header.bi_width, header.bi_bit_count)
+                .checked_mul(header.bi_height.unsigned_abs() as usize)
+                .is_some_and(|size| size <= len)
+    };
+    if !fits(&input, src.len()) || !fits(&output, dst.len()) {
+        return false;
+    }
+    let request = IcDecompress {
+        dw_flags: 0,
+        lpbi_input: &mut input,
+        lp_input: src.as_ptr() as *mut c_void,
+        lpbi_output: &mut output,
+        lp_output: dst.as_mut_ptr().cast(),
+        ckid: 0,
+    };
+    unsafe {
+        builtin_handle_message(codec, ICM_DECOMPRESS_QUERY, request.lpbi_input as usize,
+            request.lpbi_output as usize) == ICERR_OK
+            && builtin_handle_message(codec, ICM_DECOMPRESS, (&request as *const IcDecompress) as usize,
+                std::mem::size_of::<IcDecompress>()) == ICERR_OK
+    }
+}
+
 unsafe fn builtin_handle_message(
     codec: BuiltinCodec,
     msg: u32,
@@ -566,7 +605,12 @@ unsafe fn builtin_handle_message(
                         }
                     }
                     BuiltinCodec::Dib => {
-                        if !matches!(bi_out.bi_bit_count, 8 | 16 | 24 | 32) {
+                        // DIB can copy like depths and convert BGR24/BGRA32.
+                        // Advertising other pairs makes graph negotiation pick
+                        // an output that ICM_DECOMPRESS cannot deliver.
+                        if bi_out.bi_bit_count != bi_in.bi_bit_count
+                            && !matches!((bi_in.bi_bit_count, bi_out.bi_bit_count), (24, 32) | (32, 24))
+                        {
                             return ICERR_BADFORMAT;
                         }
                     }

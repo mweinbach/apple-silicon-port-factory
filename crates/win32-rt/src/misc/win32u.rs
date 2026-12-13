@@ -18,7 +18,12 @@ use crate::user32::{
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "NtGdiBitBlt", ptr: crate::Ptr(crate::bridge_entry!(NtGdiBitBlt)) },
+    crate::Export { name: "NtGdiTransparentBlt", ptr: crate::Ptr(crate::bridge_entry!(NtGdiTransparentBlt)) },
+    crate::Export { name: "NtGdiStretchBlt", ptr: crate::Ptr(crate::bridge_entry!(NtGdiStretchBlt)) },
+    crate::Export { name: "NtGdiAlphaBlend", ptr: crate::Ptr(crate::bridge_entry!(NtGdiAlphaBlend)) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[
     (2521, "GetProcessUIContextInformation"),
 ];
@@ -66,6 +71,7 @@ const NTUSER_CALL_ONE_PARAM_GET_VIRTUAL_SCREEN_RECT: u32 = 10;
 const NTUSER_CALL_ONE_PARAM_SET_THREAD_DPI_AWARENESS_CONTEXT: u32 = 12;
 const NTUSER_CALL_ONE_PARAM_GET_ASYNC_KEYBOARD_STATE: u32 = 14;
 
+const NTUSER_CALL_TWO_PARAM_GET_MENU_INFO: u32 = 1;
 const NTUSER_CALL_TWO_PARAM_GET_MONITOR_INFO: u32 = 2;
 const NTUSER_CALL_TWO_PARAM_GET_SYSTEM_METRICS_FOR_DPI: u32 = 3;
 const NTUSER_CALL_TWO_PARAM_MONITOR_FROM_RECT: u32 = 4;
@@ -88,6 +94,7 @@ const NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_A: u32 = 2;
 const NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_W: u32 = 3;
 const NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_PTR_A: u32 = 4;
 const NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_PTR_W: u32 = 5;
+const NTUSER_CALL_HWND_PARAM_GET_CLASS_WORD: u32 = 6;
 const NTUSER_CALL_HWND_PARAM_GET_WINDOW_INFO: u32 = 8;
 const NTUSER_CALL_HWND_PARAM_GET_WINDOW_LONG_A: u32 = 9;
 const NTUSER_CALL_HWND_PARAM_GET_WINDOW_LONG_W: u32 = 10;
@@ -98,6 +105,7 @@ const NTUSER_CALL_HWND_PARAM_GET_CLIENT_RECT: u32 = 14;
 const NTUSER_CALL_HWND_PARAM_GET_PRESENT_RECT: u32 = 15;
 const NTUSER_CALL_HWND_PARAM_GET_WINDOW_RELATIVE: u32 = 16;
 const NTUSER_CALL_HWND_PARAM_GET_WINDOW_THREAD: u32 = 17;
+const NTUSER_CALL_HWND_PARAM_GET_WINDOW_WORD: u32 = 18;
 const NTUSER_CALL_HWND_PARAM_IS_CHILD: u32 = 19;
 const NTUSER_CALL_HWND_PARAM_MONITOR_FROM_WINDOW: u32 = 22;
 const NTUSER_CALL_HWND_PARAM_SCREEN_TO_CLIENT: u32 = 23;
@@ -119,8 +127,6 @@ const NTGDI_GET_IS_MEM_DC: u32 = 10;
 const OBJ_MEMDC: u32 = 10;
 const SYSRGN: i32 = 4;
 const CLIPRGN: i32 = 1;
-const ETO_OPAQUE: u32 = 0x0002;
-const PATCOPY: u32 = 0x00F0_0021;
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
 const SM_XVIRTUALSCREEN: i32 = 76;
@@ -325,13 +331,34 @@ pub unsafe extern "win64" fn NtUserSetTimer(
     id: usize,
     timeout: u32,
     proc_: usize,
-    _tolerance: u32,
+    tolerance: u32,
 ) -> usize {
-    message::SetTimer(hwnd, id, timeout, proc_)
+    message::SetCoalescableTimer(hwnd, id, timeout, proc_, tolerance)
 }
 
 pub unsafe extern "win64" fn NtUserSetSystemTimer(hwnd: HWND, id: usize, timeout: u32) -> usize {
-    message::SetTimer(hwnd, id, timeout, 0)
+    message::SetSystemTimer(hwnd, id, timeout, 0)
+}
+
+pub unsafe extern "win64" fn NtUserKillSystemTimer(hwnd: HWND, id: usize) -> BOOL {
+    message::KillSystemTimer(hwnd, id)
+}
+
+pub unsafe extern "win64" fn NtUserGetQueueStatus(flags: u32) -> u32 {
+    message::GetQueueStatus(flags)
+}
+
+pub unsafe extern "win64" fn NtUserSetMessageExtraInfo(value: LPARAM) -> LPARAM {
+    message::SetMessageExtraInfo(value)
+}
+
+pub unsafe extern "win64" fn NtUserPostQuitMessage(code: i32) -> BOOL {
+    message::PostQuitMessage(code);
+    TRUE
+}
+
+pub unsafe extern "win64" fn NtUserNotifyWinEvent(event: u32, hwnd: HWND, object: i32, child: i32) {
+    u32_misc::NotifyWinEvent(event, hwnd, object, child);
 }
 
 pub unsafe extern "win64" fn NtUserKillTimer(hwnd: HWND, id: usize) -> BOOL {
@@ -424,13 +451,33 @@ pub unsafe extern "win64" fn NtUserSetWindowLongPtr(
     }
 }
 
+pub unsafe extern "win64" fn NtUserSetSysColors(count: i32, indices: *const i32, values: *const u32) -> BOOL {
+    u32_misc::SetSysColors(count, indices, values)
+}
+
+pub unsafe extern "win64" fn NtUserGetWindowContextHelpId(hwnd: HWND) -> u32 {
+    window::GetWindowContextHelpId(hwnd)
+}
+
+pub unsafe extern "win64" fn NtUserSetWindowContextHelpId(hwnd: HWND, id: u32) -> BOOL {
+    window::SetWindowContextHelpId(hwnd, id)
+}
+
+pub unsafe extern "win64" fn NtUserSetWindowWord(hwnd: HWND, offset: i32, value: u16) -> u16 {
+    window::SetWindowWord(hwnd, offset, value)
+}
+
+pub unsafe extern "win64" fn NtUserSetClassWord(hwnd: HWND, offset: i32, value: u16) -> u16 {
+    window::SetClassWord(hwnd, offset, value)
+}
+
 pub unsafe extern "win64" fn NtUserSetClassLong(
     hwnd: HWND,
     offset: i32,
     newval: i32,
     _ansi: BOOL,
 ) -> u32 {
-    window::SetClassLongPtrW(hwnd, offset, newval as u32 as usize) as u32
+    window::SetClassLongW(hwnd, offset, newval)
 }
 
 pub unsafe extern "win64" fn NtUserSetClassLongPtr(
@@ -508,6 +555,48 @@ pub unsafe extern "win64" fn NtUserWindowFromPoint(x: i32, y: i32) -> HWND {
     window::WindowFromPoint(POINT { x, y })
 }
 
+pub unsafe extern "win64" fn NtUserGetProp(hwnd: HWND, name: LPCWSTR) -> usize {
+    window::GetPropW(hwnd, name)
+}
+
+pub unsafe extern "win64" fn NtUserBuildPropList(
+    hwnd: HWND, count: u32, buffer: *mut u8, total: *mut u32,
+) -> NTSTATUS {
+    if buffer.is_null() || total.is_null() { return 0xc000_000du32 as NTSTATUS; }
+    let Some(props) = window::property_snapshot(hwnd as usize) else {
+        return 0xc000_0008u32 as NTSTATUS;
+    };
+    // struct ntuser_property_list, Wine 12.0-rc2 include/ntuser.h.
+    for (i, prop) in props.iter().take(count as usize).enumerate() {
+        let p = buffer.add(i * 16);
+        p.cast::<u64>().write_unaligned(prop.data as u64);
+        p.add(8).cast::<u16>().write_unaligned(prop.atom);
+        p.add(10).write(prop.string as u8);
+    }
+    total.write_unaligned(props.len() as u32);
+    if props.len() > count as usize { 0xc000_0023u32 as NTSTATUS } else { STATUS_SUCCESS }
+}
+
+pub unsafe extern "win64" fn NtUserGetAtomName(atom: u16, name: *mut UnicodeString) -> u32 {
+    if name.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let dst = std::ptr::addr_of!((*name).buffer).read_unaligned();
+    let cap = usize::from(std::ptr::addr_of!((*name).maximum_length).read_unaligned()) / 2;
+    if cap == 0 || dst.is_null() {
+        crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let mut tmp = [0u16; 256];
+    let len = crate::kernel32::process::GlobalGetAtomNameW(atom, tmp.as_mut_ptr(), 256);
+    if len == 0 { return 0; }
+    let n = (len as usize).min(cap - 1);
+    std::ptr::copy_nonoverlapping(tmp.as_ptr().cast::<u8>(), dst.cast::<u8>(), n * 2);
+    dst.add(n).write_unaligned(0);
+    n as u32
+}
+
 pub unsafe extern "win64" fn NtUserSetProp(hwnd: HWND, str_w: LPCWSTR, handle: usize) -> BOOL {
     window::SetPropW(hwnd, str_w, handle)
 }
@@ -572,11 +661,7 @@ pub unsafe extern "win64" fn NtUserGetKeyboardState(state: *mut u8) -> BOOL {
 }
 
 pub unsafe extern "win64" fn NtUserSetKeyboardState(state: *const u8) -> BOOL {
-    if state.is_null() {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    TRUE
+    input::SetKeyboardState(state)
 }
 
 pub unsafe extern "win64" fn NtUserGetCursorPos(pt: *mut POINT) -> BOOL {
@@ -613,6 +698,14 @@ pub unsafe extern "win64" fn NtUserGetCursorInfo(info: *mut CURSORINFO) -> BOOL 
 
 pub unsafe extern "win64" fn NtUserDestroyCursor(hcursor: usize, _arg: u32) -> BOOL {
     cursor::DestroyCursor(hcursor)
+}
+
+/// Wine 12 include/ntuser.h and win32u.spec both declare nine arguments.
+pub unsafe extern "win64" fn NtUserDrawIconEx(
+    hdc: usize, x: i32, y: i32, icon: usize, width: i32, height: i32,
+    step: u32, brush: usize, flags: u32,
+) -> BOOL {
+    gdi32::DrawIconEx(hdc, x, y, icon, width, height, step, brush, flags)
 }
 
 pub unsafe extern "win64" fn NtUserGetIconInfo(
@@ -862,11 +955,11 @@ pub unsafe extern "win64" fn NtUserGetDpiForMonitor(
     x: *mut u32,
     y: *mut u32,
 ) -> BOOL {
-    if u32_misc::GetDpiForMonitor(hmonitor, dpi_type as i32, x, y) == S_OK {
-        TRUE
-    } else {
-        FALSE
-    }
+    u32_misc::GetDpiForMonitorInternal(hmonitor, dpi_type as i32, x, y)
+}
+
+pub unsafe extern "win64" fn NtUserGetProcessDpiAwarenessContext(process: HANDLE) -> u32 {
+    u32_misc::GetDpiAwarenessContextForProcess(process) as u32
 }
 
 pub unsafe extern "win64" fn NtUserSetProcessDpiAwarenessContext(
@@ -963,12 +1056,64 @@ pub unsafe extern "win64" fn NtUserGetClipboardSequenceNumber() -> u32 {
     u32_misc::GetClipboardSequenceNumber()
 }
 
+pub unsafe extern "win64" fn NtUserGetPriorityClipboardFormat(formats: *const u32, count: i32) -> i32 {
+    u32_misc::GetPriorityClipboardFormat(formats, count)
+}
+
+pub unsafe extern "win64" fn NtUserGetUpdatedClipboardFormats(formats: *mut u32, count: u32, out: *mut u32) -> BOOL {
+    u32_misc::GetUpdatedClipboardFormats(formats, count, out)
+}
+
+pub unsafe extern "win64" fn NtUserGetClipboardOwner() -> HWND {
+    u32_misc::GetClipboardOwner()
+}
+
+pub unsafe extern "win64" fn NtUserGetOpenClipboardWindow() -> HWND {
+    u32_misc::GetOpenClipboardWindow()
+}
+
+pub unsafe extern "win64" fn NtUserGetClipboardViewer() -> HWND {
+    u32_misc::GetClipboardViewer()
+}
+
+pub unsafe extern "win64" fn NtUserSetClipboardViewer(hwnd: HWND) -> HWND {
+    u32_misc::SetClipboardViewer(hwnd)
+}
+
+pub unsafe extern "win64" fn NtUserChangeClipboardChain(hwnd: HWND, next: HWND) -> BOOL {
+    u32_misc::ChangeClipboardChain(hwnd, next)
+}
+
+pub unsafe extern "win64" fn NtUserAddClipboardFormatListener(hwnd: HWND) -> BOOL {
+    u32_misc::AddClipboardFormatListener(hwnd)
+}
+
+pub unsafe extern "win64" fn NtUserRemoveClipboardFormatListener(hwnd: HWND) -> BOOL {
+    u32_misc::RemoveClipboardFormatListener(hwnd)
+}
+
 pub unsafe extern "win64" fn NtUserGetClipboardFormatName(
     format: u32,
     buf: LPWSTR,
     maxlen: i32,
 ) -> i32 {
     u32_misc::GetClipboardFormatNameW(format, buf, maxlen)
+}
+
+pub unsafe extern "win64" fn NtUserCreateAcceleratorTable(table: *const u8, count: i32) -> usize {
+    u32_misc::CreateAcceleratorTableW(table, count)
+}
+
+pub unsafe extern "win64" fn NtUserCopyAcceleratorTable(h: usize, table: *mut u8, count: i32) -> i32 {
+    u32_misc::CopyAcceleratorTableW(h, table, count)
+}
+
+pub unsafe extern "win64" fn NtUserDestroyAcceleratorTable(h: usize) -> BOOL {
+    u32_misc::DestroyAcceleratorTable(h)
+}
+
+pub unsafe extern "win64" fn NtUserTranslateAccelerator(hwnd: HWND, h: usize, msg: *const MSG) -> i32 {
+    u32_misc::TranslateAcceleratorW(hwnd, h, msg)
 }
 
 pub unsafe extern "win64" fn NtUserCreateMenu() -> usize {
@@ -1005,6 +1150,54 @@ pub unsafe extern "win64" fn NtUserEnableMenuItem(hmenu: usize, id: u32, flags: 
 
 pub unsafe extern "win64" fn NtUserCheckMenuItem(hmenu: usize, id: u32, flags: u32) -> u32 {
     u32_misc::CheckMenuItem(hmenu, id, flags)
+}
+
+pub unsafe extern "win64" fn NtUserGetSystemMenu(hwnd: HWND, revert: BOOL) -> usize {
+    u32_misc::GetSystemMenu(hwnd, revert)
+}
+
+pub unsafe extern "win64" fn NtUserSetMenuContextHelpId(menu: usize, help: u32) -> BOOL {
+    u32_misc::SetMenuContextHelpId(menu, help)
+}
+
+pub unsafe extern "win64" fn NtUserSetMenuDefaultItem(menu: usize, id: u32, by_pos: u32) -> BOOL {
+    u32_misc::SetMenuDefaultItem(menu, id, by_pos)
+}
+
+pub unsafe extern "win64" fn NtUserThunkedMenuInfo(menu: usize, info: *const u8) -> BOOL {
+    if info.is_null() {
+        crate::teb::set_last_error(998); // ERROR_NOACCESS
+        return FALSE;
+    }
+    u32_misc::SetMenuInfo(menu, info)
+}
+
+// Wine 12.0-rc2 include/ntuser.h, NtUserThunkedMenuItemInfo dispatch codes.
+// Methods 2–8 are Wine extensions to the native insertion/update call.
+pub unsafe extern "win64" fn NtUserThunkedMenuItemInfo(
+    menu: usize, pos: u32, flags: u32, method: u32, info: *mut u8, _text: *const UnicodeString,
+) -> u32 {
+    let by_pos = (flags & 0x400 != 0) as BOOL;
+    if matches!(method, 0 | 1 | 5 | 6) && (info.is_null() || info.cast::<u32>().read_unaligned() != 80) {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    match method {
+        0 => u32_misc::SetMenuItemInfoW(menu, pos, by_pos, info) as u32,
+        1 => u32_misc::InsertMenuItemW(menu, pos, by_pos, info) as u32,
+        2 if !info.is_null() => {
+            let last = info.add(64).cast::<u32>().read_unaligned();
+            let check = info.add(4).cast::<u32>().read_unaligned();
+            u32_misc::CheckMenuRadioItem(menu, pos, last, check, flags) as u32
+        }
+        3 => u32_misc::GetMenuDefaultItem(menu, pos, flags),
+        4 => u32_misc::GetMenuItemID(menu, pos as i32),
+        5 => u32_misc::GetMenuItemInfoA(menu, pos, by_pos, info) as u32,
+        6 => u32_misc::GetMenuItemInfoW(menu, pos, by_pos, info) as u32,
+        7 => u32_misc::GetMenuState(menu, pos, flags),
+        8 => u32_misc::GetSubMenu(menu, pos as i32) as u32,
+        _ => 0,
+    }
 }
 
 pub unsafe extern "win64" fn NtUserTrackPopupMenuEx(
@@ -1116,7 +1309,7 @@ pub unsafe extern "win64" fn NtUserWaitForInputIdle(
 pub unsafe extern "win64" fn NtUserCallNoParam(code: u32) -> usize {
     match code {
         NTUSER_CALL_NO_PARAM_GET_DESKTOP_WINDOW => window::GetDesktopWindow() as usize,
-        NTUSER_CALL_NO_PARAM_GET_DIALOG_BASE_UNITS => (16usize << 16) | 8usize,
+        NTUSER_CALL_NO_PARAM_GET_DIALOG_BASE_UNITS => crate::user32::dialog::GetDialogBaseUnits() as usize,
         NTUSER_CALL_NO_PARAM_GET_LAST_INPUT_TIME => {
             let mut lii = [0u8; 8];
             lii[0..4].copy_from_slice(&8u32.to_le_bytes());
@@ -1153,9 +1346,7 @@ pub unsafe extern "win64" fn NtUserCallOneParam(arg: usize, code: u32) -> usize 
         }
         NTUSER_CALL_ONE_PARAM_GET_SYS_COLOR => u32_misc::GetSysColor(arg as i32) as usize,
         NTUSER_CALL_ONE_PARAM_GET_SYS_COLOR_BRUSH => u32_misc::GetSysColorBrush(arg as i32),
-        NTUSER_CALL_ONE_PARAM_GET_SYS_COLOR_PEN => {
-            gdi32::CreatePen(0, 1, u32_misc::GetSysColor(arg as i32))
-        }
+        NTUSER_CALL_ONE_PARAM_GET_SYS_COLOR_PEN => u32_misc::paint::sys_color_pen(arg as i32),
         NTUSER_CALL_ONE_PARAM_GET_SYSTEM_METRICS => {
             u32_misc::GetSystemMetrics(arg as i32) as isize as usize
         }
@@ -1181,6 +1372,7 @@ pub unsafe extern "win64" fn NtUserCallOneParam(arg: usize, code: u32) -> usize 
 
 pub unsafe extern "win64" fn NtUserCallTwoParam(arg1: usize, arg2: usize, code: u32) -> usize {
     match code {
+        NTUSER_CALL_TWO_PARAM_GET_MENU_INFO => u32_misc::GetMenuInfo(arg1, arg2 as *mut u8) as usize,
         NTUSER_CALL_TWO_PARAM_GET_MONITOR_INFO => {
             monitor::GetMonitorInfoW(arg1, arg2 as *mut u8) as usize
         }
@@ -1228,7 +1420,7 @@ pub unsafe extern "win64" fn NtUserCallHwnd(hwnd: HWND, code: u32) -> usize {
         NTUSER_CALL_HWND_GET_WINDOW_TEXT_LENGTH => window::GetWindowTextLengthW(hwnd) as usize,
         NTUSER_CALL_HWND_IS_WINDOW => window::IsWindow(hwnd) as usize,
         NTUSER_CALL_HWND_IS_WINDOW_ENABLED => window::IsWindowEnabled(hwnd) as usize,
-        NTUSER_CALL_HWND_IS_WINDOW_UNICODE => window::IsWindow(hwnd) as usize,
+        NTUSER_CALL_HWND_IS_WINDOW_UNICODE => window::IsWindowUnicode(hwnd) as usize,
         NTUSER_CALL_HWND_IS_WINDOW_VISIBLE => window::IsWindowVisible(hwnd) as usize,
         NTUSER_CALL_HWND_SET_FOREGROUND_WINDOW_INTERNAL => {
             input::SetForegroundWindow(hwnd) as usize
@@ -1246,12 +1438,14 @@ pub unsafe extern "win64" fn NtUserCallHwndParam(hwnd: HWND, param: usize, code:
             window::ScreenToClient(hwnd, param as *mut POINT) as usize
         }
         NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_A | NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_W => {
-            window::GetClassLongPtrW(hwnd, param as i32) as u32 as usize
+            window::GetClassLongW(hwnd, param as i32) as usize
         }
         NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_PTR_A
         | NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_PTR_W => {
             window::GetClassLongPtrW(hwnd, param as i32)
         }
+        NTUSER_CALL_HWND_PARAM_GET_CLASS_WORD => window::GetClassWord(hwnd, param as i32) as usize,
+        NTUSER_CALL_HWND_PARAM_GET_WINDOW_WORD => window::GetWindowWord(hwnd, param as i32) as usize,
         NTUSER_CALL_HWND_PARAM_GET_WINDOW_INFO => {
             window::GetWindowInfo(hwnd, param as *mut WINDOWINFO) as usize
         }
@@ -1347,59 +1541,132 @@ pub unsafe extern "win64" fn NtGdiCreateDIBSection(
     gdi32::CreateDIBSection(hdc, bmi, usage, bits, section, offset)
 }
 
-pub unsafe extern "win64" fn NtGdiBitBlt(
-    hdc_dst: usize,
-    x_dst: i32,
-    y_dst: i32,
-    width: i32,
-    height: i32,
-    hdc_src: usize,
-    x_src: i32,
-    y_src: i32,
-    rop: u32,
-    _bk_color: u32,
-    _fl: u32,
-) -> BOOL {
-    gdi32::BitBlt(hdc_dst, x_dst, y_dst, width, height, hdc_src, x_src, y_src, rop)
+// Wine 12.0-rc2 include/ntgdi.h and dlls/win32u/painting.c.
+pub unsafe extern "win64" fn NtGdiFillRgn(hdc: usize, rgn: usize, brush: usize) -> BOOL {
+    gdi32::FillRgn(hdc, rgn, brush)
 }
 
-pub unsafe extern "win64" fn NtGdiStretchBlt(
-    hdc_dst: usize,
-    x_dst: i32,
-    y_dst: i32,
-    w_dst: i32,
-    h_dst: i32,
-    hdc_src: usize,
-    x_src: i32,
-    y_src: i32,
-    w_src: i32,
-    h_src: i32,
-    rop: u32,
-    _bk_color: u32,
-) -> BOOL {
-    gdi32::StretchBlt(
-        hdc_dst, x_dst, y_dst, w_dst, h_dst, hdc_src, x_src, y_src, w_src, h_src, rop,
-    )
+pub unsafe extern "win64" fn NtGdiInvertRgn(hdc: usize, rgn: usize) -> BOOL {
+    gdi32::InvertRgn(hdc, rgn)
 }
 
-pub unsafe extern "win64" fn NtGdiAlphaBlend(
-    hdc_dst: usize,
-    x_dst: i32,
-    y_dst: i32,
-    w_dst: i32,
-    h_dst: i32,
-    hdc_src: usize,
-    x_src: i32,
-    y_src: i32,
-    w_src: i32,
-    h_src: i32,
-    blend_fn: u32,
-    _xform: HANDLE,
-) -> BOOL {
-    gdi32::GdiAlphaBlend(
-        hdc_dst, x_dst, y_dst, w_dst, h_dst, hdc_src, x_src, y_src, w_src, h_src, blend_fn,
-    )
+pub unsafe extern "win64" fn NtGdiMoveTo(hdc: usize, x: i32, y: i32, old: *mut GdiPoint) -> BOOL {
+    gdi32::MoveToEx(hdc, x, y, old)
 }
+
+pub unsafe extern "win64" fn NtGdiLineTo(hdc: usize, x: i32, y: i32) -> BOOL {
+    gdi32::LineTo(hdc, x, y)
+}
+
+pub unsafe extern "win64" fn NtGdiPolyPolyDraw(
+    hdc: usize, points: *const GdiPoint, counts: *const u32, count: u32, function: u32,
+) -> u32 {
+    if count == 0 || counts.is_null()
+        || crate::kernel32::memory::inaccessible(counts as usize, count as usize * 4, false).is_some() {
+        return 0;
+    }
+    match function {
+        1 => gdi32::PolyPolygon(hdc, points, counts.cast(), count as i32) as u32,
+        2 => gdi32::PolyPolyline(hdc, points, counts, count) as u32,
+        3 if count == 1 => gdi32::PolyBezier(hdc, points, counts.read_unaligned()) as u32,
+        4 if count == 1 => gdi32::PolyBezierTo(hdc, points, counts.read_unaligned()) as u32,
+        5 if count == 1 => gdi32::PolylineTo(hdc, points, counts.read_unaligned()) as u32,
+        // For NtGdiPolyPolygonRgn the nominal HDC carries the fill mode.
+        6 => gdi32::CreatePolyPolygonRgn(points, counts.cast(), count as i32, hdc as i32) as u32,
+        _ => 0,
+    }
+}
+
+pub unsafe extern "win64" fn NtGdiGetCharWidthW(
+    hdc: usize, first: u32, last: u32, chars: *const u16, flags: u32, out: *mut i32,
+) -> BOOL {
+    if flags & 8 != 0 { return gdi32::GetCharWidthI(hdc, first, last, chars, out); }
+    if chars.is_null() {
+        return if flags & 2 != 0 { gdi32::GetCharWidthW(hdc, first, last, out) }
+            else { gdi32::GetCharWidthFloatW(hdc, first, last, out.cast()) };
+    }
+    gdi32::character_list_widths(hdc, chars, last, flags & 2 == 0, out)
+}
+
+pub unsafe extern "win64" fn NtGdiGradientFill(
+    hdc: usize, vertices: *const u8, vertex_count: u32,
+    mesh: *const u32, primitive_count: u32, mode: u32,
+) -> BOOL {
+    crate::misc::gdi32::GdiGradientFill(hdc, vertices, vertex_count, mesh, primitive_count, mode)
+}
+
+// Darwin packs adjacent 32-bit stack arguments. The Win64 dispatcher
+// supplies a separate eight-byte slot for each width, height and operation.
+mod blit {
+    use super::*;
+
+    pub unsafe extern "win64" fn NtGdiBitBlt(
+        hdc_dst: usize,
+        x_dst: i32,
+        y_dst: i32,
+        width: i32,
+        height: i32,
+        hdc_src: usize,
+        x_src: i32,
+        y_src: i32,
+        rop: u32,
+        _bk_color: u32,
+        _fl: u32,
+    ) -> BOOL {
+        gdi32::BitBlt(hdc_dst, x_dst, y_dst, width, height, hdc_src, x_src, y_src, rop)
+    }
+
+    pub unsafe extern "win64" fn NtGdiTransparentBlt(
+        dst: usize, x: i32, y: i32, cx: i32, cy: i32, src: usize,
+        x1: i32, y1: i32, w1: i32, h1: i32, key: u32,
+    ) -> BOOL {
+        crate::misc::gdi32::GdiTransparentBlt(dst, x, y, cx, cy, src, x1, y1, w1, h1, key)
+    }
+
+    pub unsafe extern "win64" fn NtGdiStretchBlt(
+        hdc_dst: usize,
+        x_dst: i32,
+        y_dst: i32,
+        w_dst: i32,
+        h_dst: i32,
+        hdc_src: usize,
+        x_src: i32,
+        y_src: i32,
+        w_src: i32,
+        h_src: i32,
+        rop: u32,
+        _bk_color: u32,
+    ) -> BOOL {
+        gdi32::StretchBlt(
+            hdc_dst, x_dst, y_dst, w_dst, h_dst, hdc_src, x_src, y_src, w_src, h_src, rop,
+        )
+    }
+
+    pub unsafe extern "win64" fn NtGdiAlphaBlend(
+        hdc_dst: usize,
+        x_dst: i32,
+        y_dst: i32,
+        w_dst: i32,
+        h_dst: i32,
+        hdc_src: usize,
+        x_src: i32,
+        y_src: i32,
+        w_src: i32,
+        h_src: i32,
+        blend_fn: u32,
+        _xform: HANDLE,
+    ) -> BOOL {
+        gdi32::GdiAlphaBlend(
+            hdc_dst, x_dst, y_dst, w_dst, h_dst, hdc_src, x_src, y_src, w_src, h_src, blend_fn,
+        )
+    }
+}
+pub use blit::{NtGdiBitBlt, NtGdiTransparentBlt};
+crate::win64_bridge!(fn NtGdiBitBlt(usize, i32, i32, i32, i32, usize, i32, i32, u32, u32, u32) -> BOOL);
+crate::win64_bridge!(fn NtGdiTransparentBlt(usize, i32, i32, i32, i32, usize, i32, i32, i32, i32, u32) -> BOOL);
+pub use blit::{NtGdiStretchBlt, NtGdiAlphaBlend};
+crate::win64_bridge!(fn NtGdiStretchBlt(usize, i32, i32, i32, i32, usize, i32, i32, i32, i32, u32, u32) -> BOOL);
+crate::win64_bridge!(fn NtGdiAlphaBlend(usize, i32, i32, i32, i32, usize, i32, i32, i32, i32, u32, HANDLE) -> BOOL);
 
 pub unsafe extern "win64" fn NtGdiPatBlt(
     hdc: usize,
@@ -1450,21 +1717,10 @@ pub unsafe extern "win64" fn NtGdiExtTextOutW(
     rect: *const RECT,
     str_w: LPCWSTR,
     count: u32,
-    _dx: *const i32,
+    dx: *const i32,
     _cp: u32,
 ) -> BOOL {
-    if (flags & ETO_OPAQUE) != 0 && !rect.is_null() {
-        let r = std::ptr::read_unaligned(rect);
-        let w = r.right.saturating_sub(r.left);
-        let h = r.bottom.saturating_sub(r.top);
-        if w > 0 && h > 0 {
-            let _ = gdi32::PatBlt(hdc, r.left, r.top, w, h, PATCOPY);
-        }
-    }
-    if count == 0 || str_w.is_null() {
-        return TRUE;
-    }
-    gdi32::TextOutW(hdc, x, y, str_w, count as i32)
+    gdi32::ExtTextOutW(hdc, x, y, flags, rect.cast(), str_w, count, dx)
 }
 
 pub unsafe extern "win64" fn NtGdiGetTextExtentExW(
@@ -1475,39 +1731,25 @@ pub unsafe extern "win64" fn NtGdiGetTextExtentExW(
     nfit: *mut i32,
     dxs: *mut i32,
     size: *mut GdiSize,
-    _flags: u32,
+    flags: u32,
 ) -> BOOL {
-    if size.is_null() || count < 0 {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
+    if flags != 0 {
+        gdi32::GetTextExtentExPointI(hdc, str_w, count, max_ext, nfit, dxs, size)
+    } else {
+        gdi32::GetTextExtentExPointW(hdc, str_w, count, max_ext, nfit, dxs, size)
     }
-    if gdi32::GetTextExtentPoint32W(hdc, str_w, count, size) == 0 {
-        return FALSE;
-    }
-    let total = std::ptr::read_unaligned(size);
-    let mut fit = count;
-    if !dxs.is_null() && count > 0 {
-        let step = if count > 0 { total.cx / count } else { 0 };
-        let mut acc = 0i32;
-        fit = 0;
-        for i in 0..(count as usize) {
-            acc = if i + 1 == count as usize {
-                total.cx
-            } else {
-                acc.saturating_add(step)
-            };
-            std::ptr::write_unaligned(dxs.add(i), acc);
-            if max_ext <= 0 || acc <= max_ext {
-                fit = (i + 1) as i32;
-            }
-        }
-    } else if max_ext > 0 && total.cx > max_ext && total.cx > 0 {
-        fit = ((count as i64 * max_ext as i64) / total.cx as i64) as i32;
-    }
-    if !nfit.is_null() {
-        std::ptr::write_unaligned(nfit, fit);
-    }
-    TRUE
+}
+
+pub unsafe extern "win64" fn NtGdiGetGlyphIndicesW(
+    hdc: usize, text: LPCWSTR, count: i32, glyphs: *mut u16, flags: u32,
+) -> u32 {
+    gdi32::GetGlyphIndicesW(hdc, text, count, glyphs, flags)
+}
+
+pub unsafe extern "win64" fn NtGdiGetTextFaceW(
+    hdc: usize, count: i32, name: *mut u16, _alias: BOOL,
+) -> i32 {
+    gdi32::GetTextFaceW(hdc, count, name)
 }
 
 pub unsafe extern "win64" fn NtGdiGetTextMetricsW(
@@ -1917,6 +2159,19 @@ pub unsafe extern "win64" fn NtGdiDdDDIOpenAdapterFromLuid(_params: *mut c_void)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ntuser_quit_reports_success_and_posts_exit_code() {
+        // Use a fresh Win32 queue and avoid consuming another test's messages.
+        std::thread::spawn(|| unsafe {
+            let mut msg = MSG::default();
+            assert_eq!(NtUserPostQuitMessage(0x1234), TRUE);
+            assert_eq!(NtUserPeekMessage(&mut msg, std::ptr::null_mut(), 0, 0, message::PM_REMOVE), TRUE);
+            assert_eq!(msg.message, crate::user32::wm::QUIT);
+            assert_eq!(msg.wparam, 0x1234);
+            assert!(!message::has_pending_quit());
+        }).join().unwrap();
+    }
 
     #[test]
     fn win32u_gdi_dc_bitmap_bitblt_and_region_roundtrip() {

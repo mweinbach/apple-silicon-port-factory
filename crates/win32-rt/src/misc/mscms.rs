@@ -437,7 +437,27 @@ fn build_icc_rgb_profile(
     out
 }
 
-fn builtin_srgb_icc_bytes() -> &'static Vec<u8> {
+/// Linear sRGB uses the same primaries and D50 adaptation as standard sRGB.
+/// Keep the generated display profile local to the runtime.
+pub(super) fn builtin_scrgb_icc_bytes() -> &'static Vec<u8> {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        let mut bytes = build_icc_rgb_profile(
+            "Linear sRGB",
+            [0.43606567, 0.22248840, 0.01391602],
+            [0.38514709, 0.71687317, 0.09707642],
+            [0.14306641, 0.06060791, 0.71409607],
+            make_gamma_curv_tag(1.0),
+            None,
+            None,
+        );
+        // The generic RGB profile writer labels the model field as sRGB.
+        bytes[52..56].fill(0);
+        bytes
+    })
+}
+
+pub(super) fn builtin_srgb_icc_bytes() -> &'static Vec<u8> {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
         // Bradford-adapted D50 sRGB primaries (IEC 61966-2-1).
@@ -567,7 +587,7 @@ fn parse_tag_table(data: &[u8]) -> Vec<TagEntry> {
     tags
 }
 
-fn is_valid_icc_profile(data: &[u8]) -> bool {
+pub(super) fn is_valid_icc_profile(data: &[u8]) -> bool {
     let Some(hdr) = parse_header(data) else {
         return false;
     };
@@ -1042,7 +1062,7 @@ fn resolve_profile_win_path(raw: &str) -> String {
     }
 }
 
-fn load_profile_bytes_from_path(raw: &str) -> Option<(Vec<u8>, Option<PathBuf>)> {
+pub(super) fn load_profile_bytes_from_path(raw: &str) -> Option<(Vec<u8>, Option<PathBuf>)> {
     let win_path = resolve_profile_win_path(raw);
     if let Some(host) = vfs::to_host(&win_path) {
         if let Ok(bytes) = std::fs::read(&host) {

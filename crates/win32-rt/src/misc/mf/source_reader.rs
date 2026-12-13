@@ -26,13 +26,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::com::{
     com_call_add_ref, com_call_qi, com_call_release, com_call_slot, com_call_slot_raw, guid,
-    read_guid, register_vtable, warn_qi_failed_once, write_null_out, Guid, IID_IUnknown,
+    read_guid, register_vtable, warn_qi_failed_once, write_null_out, ComPtr, Guid, IID_IUnknown,
 };
 use crate::misc::mfplat::format_helpers::{
-    MF_MEDIA_TYPE_AUDIO, MF_MEDIA_TYPE_VIDEO, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_CHANNEL_MASK,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_BLOCK, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MEDIA_TYPE_AUDIO, MF_MEDIA_TYPE_VIDEO, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO,
     MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_CHROMA_SITING, MF_MT_VIDEO_LIGHTING,
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX,
@@ -289,7 +288,7 @@ unsafe fn pd_get_stream_type_handler(
     hr2
 }
 
-unsafe fn clone_media_type(src: *mut c_void) -> Result<*mut c_void, HRESULT> {
+pub(super) unsafe fn clone_media_type(src: *mut c_void) -> Result<*mut c_void, HRESULT> {
     let mut dst: *mut c_void = std::ptr::null_mut();
     let hr = MFCreateMediaType(&mut dst);
     if hr < 0 {
@@ -331,7 +330,10 @@ unsafe fn try_copy_attr(dst: *mut c_void, src: *mut c_void, key: &Guid) {
 }
 
 /// Propagates common video/audio attributes from `src_type` into `dst_type` when absent.
-/// Based on Wine 11.23 `dlls/mfreadwrite/reader.c` `update_media_type` (LGPL-2.1-or-later).
+/// Wine 12.0-rc2 `dlls/mfreadwrite/reader.c` (Copyright 2014 Austin English)
+/// and `dlls/mf/topology_loader.c` (Copyright 2017 Nikolay Sivov), LGPL-2.1-or-later.
+/// A decoder can change block layout, byte rate, valid bits and channel mask.
+/// Leave these format-specific values to the negotiated output type.
 pub(super) unsafe fn update_media_type_from_upstream(
     dst_type: *mut c_void,
     src_type: *mut c_void,
@@ -353,13 +355,8 @@ pub(super) unsafe fn update_media_type_from_upstream(
         MF_MT_VIDEO_LIGHTING,
         MF_MT_VIDEO_NOMINAL_RANGE,
         MF_MT_AUDIO_NUM_CHANNELS,
-        MF_MT_AUDIO_BLOCK_ALIGNMENT,
         MF_MT_AUDIO_BITS_PER_SAMPLE,
         MF_MT_AUDIO_SAMPLES_PER_SECOND,
-        MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-        MF_MT_AUDIO_CHANNEL_MASK,
-        MF_MT_AUDIO_SAMPLES_PER_BLOCK,
-        MF_MT_AUDIO_VALID_BITS_PER_SAMPLE,
     ];
     for key in COMMON_ATTRS {
         try_copy_attr(dst_type, src_type, key);
@@ -2307,20 +2304,16 @@ unsafe extern "win64" fn src_reader_release(this: usize) -> u32 {
         std::sync::atomic::fence(Ordering::Acquire);
         let boxed = Box::from_raw(this as *mut SourceReaderCom);
         let inner = &boxed.inner;
-        let was_started = {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.closing = true;
-            st.source_state != SourceState::Stopped
-        };
+        inner.state.lock().unwrap_or_else(|e| e.into_inner()).closing = true;
         inner.sample_cv.notify_all();
         inner.state_cv.notify_all();
-        if was_started {
-            // IMFMediaSource::Stop = slot 10
-            let _ = com_call_slot(inner.source as *mut c_void, 10, 0, 0, 0);
-        }
         if inner.shutdown_on_release {
             // IMFMediaSource::Shutdown = slot 12
             let _ = com_call_slot(inner.source as *mut c_void, 12, 0, 0, 0);
+        } else {
+            // Wine stops even a source that has not yet delivered samples.
+            // An outstanding BeginGetEvent can then complete and release its callback.
+            let _ = com_call_slot(inner.source as *mut c_void, 10, 0, 0, 0);
         }
         drop(boxed);
         0
@@ -2405,7 +2398,7 @@ unsafe extern "win64" fn src_reader_get_native_media_type(
     let mut handler: *mut c_void = std::ptr::null_mut();
     let hr = pd_get_stream_type_handler(r.inner.descriptor as *mut c_void, idx as u32, &mut handler);
     if hr < 0 || handler.is_null() {
-        return hr;
+        return if hr < 0 { hr } else { E_UNEXPECTED };
     }
 
     let mut src_type: *mut c_void = std::ptr::null_mut();
@@ -2424,7 +2417,7 @@ unsafe extern "win64" fn src_reader_get_native_media_type(
     };
     com_call_release(handler);
     if hr < 0 || src_type.is_null() {
-        return hr;
+        return if hr < 0 { hr } else { E_UNEXPECTED };
     }
 
     let res = match clone_media_type(src_type) {
@@ -2481,7 +2474,7 @@ unsafe fn try_set_compatible_native_type(
     let mut handler: *mut c_void = std::ptr::null_mut();
     let hr = pd_get_stream_type_handler(inner.descriptor as *mut c_void, idx as u32, &mut handler);
     if hr < 0 || handler.is_null() {
-        return hr;
+        return if hr < 0 { hr } else { E_UNEXPECTED };
     }
 
     // Check current native type first, then iterate all offered native types.
@@ -2562,7 +2555,7 @@ unsafe fn try_create_decoder_for_stream(
     let mut handler: *mut c_void = std::ptr::null_mut();
     let hr = pd_get_stream_type_handler(inner.descriptor as *mut c_void, idx as u32, &mut handler);
     if hr < 0 || handler.is_null() {
-        return hr;
+        return if hr < 0 { hr } else { E_UNEXPECTED };
     }
     let mut input_type: *mut c_void = std::ptr::null_mut();
     let hr = com_call_slot(handler, 7, (&mut input_type as *mut *mut c_void) as u64, 0, 0);
@@ -3225,7 +3218,7 @@ unsafe extern "win64" fn src_reader_get_presentation_attribute(
         (&mut sd as *mut *mut c_void) as u64,
     );
     if hr < 0 || sd.is_null() {
-        return hr;
+        return if hr < 0 { hr } else { E_UNEXPECTED };
     }
     let ghr = com_call_slot(sd, 3, (&guid_attr as *const Guid) as u64, pv as u64, 0);
     com_call_release(sd);
@@ -3260,7 +3253,7 @@ unsafe extern "win64" fn src_reader_set_native_media_type(
     let mut handler: *mut c_void = std::ptr::null_mut();
     let hr = pd_get_stream_type_handler(r.inner.descriptor as *mut c_void, idx as u32, &mut handler);
     if hr < 0 || handler.is_null() {
-        return hr;
+        return if hr < 0 { hr } else { E_UNEXPECTED };
     }
     let hr = com_call_slot(handler, 6, media_type as usize as u64, 0, 0);
     com_call_release(handler);
@@ -3331,6 +3324,39 @@ unsafe extern "win64" fn src_reader_set_native_media_type(
     S_OK
 }
 
+// Do not attach a transform until it has a usable output type. Some MFTs
+// return the exact interface passed to SetInputType or SetOutputType, so
+// snapshot the negotiated type before replacing the reader's current type.
+unsafe fn negotiate_transform_output(
+    mft: *mut c_void,
+    current: *mut c_void,
+) -> Result<ComPtr, HRESULT> {
+    let mut output: *mut c_void = std::ptr::null_mut();
+    let hr = com_call_slot(mft, 18, 0, (&mut output as *mut *mut c_void) as u64, 0);
+    if hr < 0 || output.is_null() {
+        let set_hr = com_call_slot(mft, 16, 0, current as u64, 0);
+        if set_hr < 0 {
+            let mut available: *mut c_void = std::ptr::null_mut();
+            let hr = com_call_slot(mft, 14, 0, 0, (&mut available as *mut *mut c_void) as u64);
+            if hr < 0 {
+                return Err(set_hr);
+            }
+            let available = ComPtr::from_raw(available).ok_or(E_UNEXPECTED)?;
+            let hr = com_call_slot(mft, 16, 0, available.as_ptr() as u64, 0);
+            if hr < 0 {
+                return Err(hr);
+            }
+        }
+        output = std::ptr::null_mut();
+        let hr = com_call_slot(mft, 18, 0, (&mut output as *mut *mut c_void) as u64, 0);
+        if hr < 0 {
+            return Err(hr);
+        }
+    }
+    let output = ComPtr::from_raw(output).ok_or(E_UNEXPECTED)?;
+    ComPtr::from_raw(clone_media_type(output.as_ptr())?).ok_or(E_UNEXPECTED)
+}
+
 unsafe extern "win64" fn src_reader_add_transform_for_stream(
     this: usize,
     stream_index: u32,
@@ -3390,39 +3416,32 @@ unsafe extern "win64" fn src_reader_add_transform_for_stream(
         }
     }
 
-    // If the MFT doesn't yet have an output type set, try setting current_type or first available output type.
-    let mut out_mt: *mut c_void = std::ptr::null_mut();
-    if com_call_slot(mft, 18, 0, (&mut out_mt as *mut *mut c_void) as u64, 0) < 0
-        || out_mt.is_null()
-    {
-        if com_call_slot(mft, 16, 0, cur_mt as usize as u64, 0) < 0 {
-            let mut avail: *mut c_void = std::ptr::null_mut();
-            if com_call_slot(mft, 14, 0, 0, (&mut avail as *mut *mut c_void) as u64) >= 0
-                && !avail.is_null()
-            {
-                let _ = com_call_slot(mft, 16, 0, avail as usize as u64, 0);
-                com_call_release(avail);
-            }
-        }
-        let _ = com_call_slot(mft, 18, 0, (&mut out_mt as *mut *mut c_void) as u64, 0);
-    }
-
-    if !out_mt.is_null() {
-        let _ = com_call_slot(cur_mt, 20, 0, 0, 0);
-        let _ = com_call_slot(out_mt, 32, cur_mt as usize as u64, 0, 0);
-        com_call_release(out_mt);
-    }
+    let negotiated = negotiate_transform_output(mft, cur_mt);
     com_call_release(cur_mt);
+    let output = match negotiated {
+        Ok(output) => output,
+        Err(hr) => {
+            com_call_release(mft);
+            return hr;
+        }
+    };
 
-    {
+    // Keep AddRef and Release callbacks outside the reader mutex.
+    let Some(transform) = ComPtr::from_raw(mft) else {
+        return E_UNEXPECTED;
+    };
+    let service = transform.clone();
+    let previous = {
         let mut st = r.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let s = &mut st.streams[idx];
+        if s.transforms.try_reserve(1).is_err() {
+            return crate::types::E_OUTOFMEMORY;
+        }
         if s.transform_service == 0 {
-            com_call_add_ref(mft);
-            s.transform_service = mft as usize;
+            s.transform_service = service.into_raw() as usize;
         }
         s.transforms.push(TransformEntry {
-            transform: mft as usize,
+            transform: transform.into_raw() as usize,
             category: MFT_CATEGORY_OTHER,
             state: TransformState::Ready,
             pending_flags: 0,
@@ -3430,7 +3449,9 @@ unsafe extern "win64" fn src_reader_add_transform_for_stream(
             min_buffer_size: 0,
             attrs_initialized: false,
         });
-    }
+        std::mem::replace(&mut s.current_type, output.into_raw() as usize)
+    };
+    com_call_release(previous as *mut c_void);
     S_OK
 }
 
@@ -3560,9 +3581,64 @@ unsafe fn find_first_stream_index(pd: *mut c_void, count: u32, major: &Guid) -> 
     MF_SOURCE_READER_INVALID_STREAM_INDEX
 }
 
+// Wine 12.0-rc2 dlls/mfreadwrite/reader.c, create_source_reader_from_source.
+// Copyright 2014 Austin English, LGPL-2.1-or-later. A stream need not have a
+// current type yet. Its first advertised native type initializes the reader.
+unsafe fn initial_streams(pd: *mut c_void, count: u32) -> Result<Vec<MediaStreamEntry>, HRESULT> {
+    let mut streams = Vec::new();
+    for i in 0..count {
+        let mut selected: BOOL = FALSE;
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let hr = com_call_slot(
+            pd,
+            34,
+            i as u64,
+            (&mut selected as *mut BOOL) as u64,
+            (&mut sd as *mut *mut c_void) as u64,
+        );
+        if hr < 0 {
+            return Err(hr);
+        }
+        let sd = ComPtr::from_raw(sd).ok_or(E_UNEXPECTED)?;
+        let mut stream_id = i;
+        let _ = com_call_slot(sd.as_ptr(), 33, (&mut stream_id as *mut u32) as u64, 0, 0);
+        let mut handler: *mut c_void = std::ptr::null_mut();
+        let hr = com_call_slot(sd.as_ptr(), 34, (&mut handler as *mut *mut c_void) as u64, 0, 0);
+        if hr < 0 {
+            return Err(hr);
+        }
+        let handler = ComPtr::from_raw(handler).ok_or(E_UNEXPECTED)?;
+        let mut native: *mut c_void = std::ptr::null_mut();
+        let hr = com_call_slot(handler.as_ptr(), 5, 0, (&mut native as *mut *mut c_void) as u64, 0);
+        if hr < 0 {
+            return Err(hr);
+        }
+        let native = ComPtr::from_raw(native).ok_or(E_UNEXPECTED)?;
+
+        // The count is supplied by guest COM. Grow fallibly as descriptors
+        // arrive rather than allocating the full claimed size up front.
+        streams.try_reserve(1).map_err(|_| crate::types::E_OUTOFMEMORY)?;
+        streams.push(MediaStreamEntry {
+            id: stream_id,
+            stream: 0,
+            current_type: clone_media_type(native.as_ptr())? as usize,
+            transform_service: 0,
+            transforms: Vec::new(),
+            state: StreamState::Ready,
+            sample_requested: false,
+            processing_sample: false,
+            stopped: false,
+            requests: 0,
+            last_sample_ts: 0,
+            pending_stream_flags: 0,
+        });
+    }
+    Ok(streams)
+}
+
 /// Create an `IMFSourceReader` / `IMFSourceReaderEx` wrapping an `IMFMediaSource`.
 ///
-/// Based on Wine 11.23 `dlls/mfreadwrite/reader.c` `create_source_reader_from_source`
+/// Based on Wine 12.0-rc2 `dlls/mfreadwrite/reader.c` `create_source_reader_from_source`
 /// (LGPL-2.1-or-later).
 pub unsafe fn create_source_reader_from_media_source(
     p_media_source: *mut c_void,
@@ -3595,7 +3671,7 @@ pub unsafe fn create_source_reader_from_media_source_ex(
     let mut source: *mut c_void = std::ptr::null_mut();
     let hr = com_call_qi(p_media_source, &IID_IMFMediaSource, &mut source);
     if hr < 0 || source.is_null() {
-        return hr;
+        return if hr < 0 { hr } else { E_UNEXPECTED };
     }
 
     // IMFMediaSource::CreatePresentationDescriptor = slot 8
@@ -3603,7 +3679,7 @@ pub unsafe fn create_source_reader_from_media_source_ex(
     let hr = com_call_slot(source, 8, (&mut pd as *mut *mut c_void) as u64, 0, 0);
     if hr < 0 || pd.is_null() {
         com_call_release(source);
-        return hr;
+        return if hr < 0 { hr } else { E_UNEXPECTED };
     }
 
     // IMFPresentationDescriptor::GetStreamDescriptorCount = slot 33
@@ -3615,6 +3691,15 @@ pub unsafe fn create_source_reader_from_media_source_ex(
         return hr;
     }
 
+    let streams = match initial_streams(pd, stream_count) {
+        Ok(streams) => streams,
+        Err(hr) => {
+            com_call_release(pd);
+            com_call_release(source);
+            return hr;
+        }
+    };
+
     // Build internal IMFAttributes copy.
     let mut attrs: *mut c_void = std::ptr::null_mut();
     let hr = MFCreateAttributes(&mut attrs, 8);
@@ -3625,11 +3710,19 @@ pub unsafe fn create_source_reader_from_media_source_ex(
     }
     if !p_attributes.is_null() {
         let mut src_attrs: *mut c_void = std::ptr::null_mut();
-        if com_call_qi(p_attributes, &IID_IMFAttributes, &mut src_attrs) >= 0
-            && !src_attrs.is_null()
-        {
-            let _ = com_call_slot(src_attrs, 32, attrs as usize as u64, 0, 0);
-            com_call_release(src_attrs);
+        let hr = com_call_qi(p_attributes, &IID_IMFAttributes, &mut src_attrs);
+        let hr = if hr < 0 {
+            hr
+        } else if let Some(src_attrs) = ComPtr::from_raw(src_attrs) {
+            com_call_slot(src_attrs.as_ptr(), 32, attrs as u64, 0, 0)
+        } else {
+            E_UNEXPECTED
+        };
+        if hr < 0 {
+            com_call_release(attrs);
+            com_call_release(pd);
+            com_call_release(source);
+            return hr;
         }
     }
 
@@ -3708,70 +3801,6 @@ pub unsafe fn create_source_reader_from_media_source_ex(
         }
     }
 
-    // Initialize stream entries and clone initial native media types.
-    let mut streams = Vec::with_capacity(stream_count as usize);
-    for i in 0..stream_count {
-        let mut selected: BOOL = FALSE;
-        let mut sd: *mut c_void = std::ptr::null_mut();
-        let hr = com_call_slot(
-            pd,
-            34,
-            i as u64,
-            (&mut selected as *mut BOOL) as u64,
-            (&mut sd as *mut *mut c_void) as u64,
-        );
-        if hr < 0 || sd.is_null() {
-            if serial_queue != 0 {
-                let _ = MFUnlockWorkQueue(serial_queue);
-            }
-            if !async_callback.is_null() {
-                com_call_release(async_callback);
-            }
-            if !device_manager.is_null() {
-                com_call_release(device_manager);
-            }
-            com_call_release(attrs);
-            com_call_release(pd);
-            com_call_release(source);
-            return hr;
-        }
-
-        let mut stream_id: u32 = i;
-        let _ = com_call_slot(sd, 33, (&mut stream_id as *mut u32) as u64, 0, 0);
-
-        let mut cur_mt: *mut c_void = std::ptr::null_mut();
-        let _ = MFCreateMediaType(&mut cur_mt);
-        let mut handler: *mut c_void = std::ptr::null_mut();
-        if com_call_slot(sd, 34, (&mut handler as *mut *mut c_void) as u64, 0, 0) >= 0
-            && !handler.is_null()
-        {
-            let mut src_mt: *mut c_void = std::ptr::null_mut();
-            if com_call_slot(handler, 7, (&mut src_mt as *mut *mut c_void) as u64, 0, 0) >= 0
-                && !src_mt.is_null()
-            {
-                let _ = com_call_slot(src_mt, 32, cur_mt as usize as u64, 0, 0);
-                com_call_release(src_mt);
-            }
-            com_call_release(handler);
-        }
-        com_call_release(sd);
-
-        streams.push(MediaStreamEntry {
-            id: stream_id,
-            stream: 0,
-            current_type: cur_mt as usize,
-            transform_service: 0,
-            transforms: Vec::new(),
-            state: StreamState::Ready,
-            sample_requested: false,
-            processing_sample: false,
-            stopped: false,
-            requests: 0,
-            last_sample_ts: 0,
-            pending_stream_flags: 0,
-        });
-    }
-
     let first_video = find_first_stream_index(pd, stream_count, &MF_MEDIA_TYPE_VIDEO);
     let first_audio = find_first_stream_index(pd, stream_count, &MF_MEDIA_TYPE_AUDIO);
 
@@ -3784,7 +3813,7 @@ pub unsafe fn create_source_reader_from_media_source_ex(
         serial_queue,
         first_video_stream_index: first_video,
         first_audio_stream_index: first_audio,
-        shutdown_on_release: !disconnect_on_shutdown && false,
+        shutdown_on_release: !disconnect_on_shutdown,
         disable_converters,
         advanced_video_processing: adv_vp,
         state: Mutex::new(ReaderState {

@@ -2,8 +2,13 @@
 //! conversion (`mbstowcs` & co., following the CRT locale code page) and
 //! `<stdlib.h>` utilities (qsort, bsearch, rand).
 
+// Numeric, multibyte, and linear search behavior adapted from Wine 12.0-rc2,
+// dlls/msvcrt/{string,wcs,mbcs,misc}.c and dlls/ucrtbase/ucrtbase.spec.
+// Copyright 1996,1998 Marcus Meissner, 1996 Jukka Iivonen, 1997,2000 Uwe Bonnes,
+// 1999 Alexandre Julliard, 2000 Jon Griffiths. LGPL-2.1-or-later.
+
 use super::errno::{self, EILSEQ, EINVAL, ERANGE};
-use super::locale::mb_cp;
+use super::locale::{locale_obj_cp, mb_cp};
 use super::runtime::invalid_parameter;
 use std::ffi::c_void;
 
@@ -66,178 +71,144 @@ unsafe fn scan_int(get: &dyn Fn(usize) -> u32, mut base: u32) -> (u64, bool, usi
     (v, neg, i, over)
 }
 
-/// Signed conversion clamped to [min, max].
-unsafe fn to_signed(get: &dyn Fn(usize) -> u32, base: u32, min: i64, max: i64) -> (i64, usize) {
-    let (v, neg, n, over) = scan_int(get, base);
-    if n == 0 {
-        return (0, 0);
+// Wine's wctoint accepts a fixed subset of Unicode decimal digits, including
+// full-width forms. The same mapping applies to the zero in octal/hex prefixes.
+// It deliberately excludes superscripts, full-width letters and Tamil digits.
+fn wide_numeric_unit(c: u16) -> u32 {
+    if c < 128 {
+        return c.into();
     }
-    let lim = if neg { (min as i128).unsigned_abs() as u64 } else { max as u64 };
-    if over || v > lim {
+    const ZEROS: &[u16] = &[
+        0x0660, 0x06f0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0c66, 0x0ce6,
+        0x0d66, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x17e0, 0x1810, 0xff10,
+    ];
+    for &zero in ZEROS {
+        if c < zero {
+            break;
+        }
+        if c - zero < 10 {
+            return 0x30 + u32::from(c - zero);
+        }
+    }
+    wide_space(c)
+}
+
+fn wide_space(c: u16) -> u32 {
+    if c >= 0x80 && char::from_u32(c.into()).is_some_and(char::is_whitespace) {
+        0x20
+    } else {
+        c.into()
+    }
+}
+
+unsafe fn narrow_space(c: u8, locale: *mut c_void) -> u32 {
+    if c >= 0x80 && super::string::_isspace_l(c.into(), locale) != 0 {
+        0x20
+    } else {
+        c.into()
+    }
+}
+
+unsafe fn narrow_int(c: u8, locale: *mut c_void) -> u32 {
+    if c.is_ascii_uppercase() {
+        super::string::_tolower_l(c.into(), locale) as u32
+    } else {
+        narrow_space(c, locale)
+    }
+}
+
+unsafe fn wide_int(c: u16, _locale: *mut c_void) -> u32 {
+    // Like _iswspace_l, the Windows wide classification is locale independent.
+    wide_numeric_unit(c)
+}
+
+unsafe fn parse_integer<T: Copy>(
+    src: *const T,
+    end: *mut *const T,
+    base: i32,
+    get: impl Fn(T) -> u32,
+    signed: bool,
+    max: u64,
+    name: &'static str,
+) -> u64 {
+    if src.is_null() || (base != 0 && !(2..=36).contains(&base)) {
+        if !end.is_null() {
+            end.write_unaligned(src);
+        }
+        errno::set(EINVAL);
+        invalid_parameter(name);
+        return 0;
+    }
+    let (magnitude, negative, used, overflow) =
+        scan_int(&|i| get(src.add(i).read_unaligned()), base as u32);
+    if !end.is_null() {
+        end.write_unaligned(src.add(used));
+    }
+    let limit = max + u64::from(signed && negative);
+    if overflow || magnitude > limit {
         errno::set(ERANGE);
-        return (if neg { min } else { max }, n);
+        return if signed && negative { limit.wrapping_neg() } else { max };
     }
-    (if neg { (v as i128).wrapping_neg() as i64 } else { v as i64 }, n)
+    if negative { magnitude.wrapping_neg() } else { magnitude }
 }
 
-/// Unsigned conversion; negative inputs wrap like C.
-unsafe fn to_unsigned(get: &dyn Fn(usize) -> u32, base: u32, max: u64) -> (u64, usize) {
-    let (v, neg, n, over) = scan_int(get, base);
-    if n == 0 {
-        return (0, 0);
-    }
-    if over || v > max {
-        errno::set(ERANGE);
-        return (max, n);
-    }
-    (if neg { v.wrapping_neg() & max } else { v }, n)
-}
-
-fn nget(s: *const u8) -> impl Fn(usize) -> u32 {
-    move |i| unsafe { *s.add(i) as u32 }
-}
-fn wget(s: *const u16) -> impl Fn(usize) -> u32 {
-    move |i| unsafe { std::ptr::read_unaligned(s.add(i)) as u32 }
-}
-
-macro_rules! strto_signed {
-    ($name:ident, $wname:ident, $ty:ty) => {
-        pub unsafe extern "win64" fn $name(s: *const u8, end: *mut *const u8, base: i32) -> $ty {
-            if s.is_null() {
-                errno::set(EINVAL);
-                invalid_parameter(stringify!($name));
-                return 0;
-            }
-            if base != 0 && !(2..=36).contains(&base) {
-                if !end.is_null() {
-                    std::ptr::write_unaligned(end, s);
-                }
-                errno::set(EINVAL);
-                invalid_parameter(stringify!($name));
-                return 0;
-            }
-            let (v, n) = to_signed(&nget(s), base as u32, <$ty>::MIN as i64, <$ty>::MAX as i64);
-            if !end.is_null() {
-                std::ptr::write_unaligned(end, s.add(n));
-            }
-            v as $ty
+macro_rules! strto {
+    ($plain:ident, $localized:ident, $unit:ty, $get:ident, $result:ty) => {
+        pub unsafe extern "win64" fn $plain(s: *const $unit, end: *mut *const $unit, base: i32) -> $result {
+            $localized(s, end, base, std::ptr::null_mut())
         }
-        pub unsafe extern "win64" fn $wname(s: *const u16, end: *mut *const u16, base: i32) -> $ty {
-            if s.is_null() {
-                errno::set(EINVAL);
-                invalid_parameter(stringify!($wname));
-                return 0;
-            }
-            if base != 0 && !(2..=36).contains(&base) {
-                if !end.is_null() {
-                    std::ptr::write_unaligned(end, s);
-                }
-                errno::set(EINVAL);
-                invalid_parameter(stringify!($wname));
-                return 0;
-            }
-            let (v, n) = to_signed(&wget(s), base as u32, <$ty>::MIN as i64, <$ty>::MAX as i64);
-            if !end.is_null() {
-                std::ptr::write_unaligned(end, s.add(n));
-            }
-            v as $ty
-        }
-    };
-}
-macro_rules! strto_unsigned {
-    ($name:ident, $wname:ident, $ty:ty) => {
-        pub unsafe extern "win64" fn $name(s: *const u8, end: *mut *const u8, base: i32) -> $ty {
-            if s.is_null() {
-                errno::set(EINVAL);
-                invalid_parameter(stringify!($name));
-                return 0;
-            }
-            if base != 0 && !(2..=36).contains(&base) {
-                if !end.is_null() {
-                    std::ptr::write_unaligned(end, s);
-                }
-                errno::set(EINVAL);
-                invalid_parameter(stringify!($name));
-                return 0;
-            }
-            let (v, n) = to_unsigned(&nget(s), base as u32, <$ty>::MAX as u64);
-            if !end.is_null() {
-                std::ptr::write_unaligned(end, s.add(n));
-            }
-            v as $ty
-        }
-        pub unsafe extern "win64" fn $wname(s: *const u16, end: *mut *const u16, base: i32) -> $ty {
-            if s.is_null() {
-                errno::set(EINVAL);
-                invalid_parameter(stringify!($wname));
-                return 0;
-            }
-            if base != 0 && !(2..=36).contains(&base) {
-                if !end.is_null() {
-                    std::ptr::write_unaligned(end, s);
-                }
-                errno::set(EINVAL);
-                invalid_parameter(stringify!($wname));
-                return 0;
-            }
-            let (v, n) = to_unsigned(&wget(s), base as u32, <$ty>::MAX as u64);
-            if !end.is_null() {
-                std::ptr::write_unaligned(end, s.add(n));
-            }
-            v as $ty
+        pub unsafe extern "win64" fn $localized(
+            s: *const $unit, end: *mut *const $unit, base: i32, locale: *mut c_void,
+        ) -> $result {
+            parse_integer(s, end, base, |c| $get(c, locale), <$result>::MIN != 0,
+                          <$result>::MAX as u64, stringify!($localized)) as $result
         }
     };
 }
 
-// `long` is 32-bit on Windows.
-strto_signed!(strtol, wcstol, i32);
-strto_signed!(strtoll, wcstoll, i64);
-strto_signed!(_strtoi64, _wcstoi64, i64);
-strto_signed!(strtoimax, wcstoimax, i64);
-strto_unsigned!(strtoul, wcstoul, u32);
-strto_unsigned!(strtoull, wcstoull, u64);
-strto_unsigned!(_strtoui64, _wcstoui64, u64);
-strto_unsigned!(strtoumax, wcstoumax, u64);
+// LLP64: long is 32 bits, long long and intmax_t are 64 bits.
+strto!(strtol, _strtol_l, u8, narrow_int, i32);
+strto!(strtoll, _strtoll_l, u8, narrow_int, i64);
+strto!(_strtoi64, _strtoi64_l, u8, narrow_int, i64);
+strto!(strtoimax, _strtoimax_l, u8, narrow_int, i64);
+strto!(strtoul, _strtoul_l, u8, narrow_int, u32);
+strto!(strtoull, _strtoull_l, u8, narrow_int, u64);
+strto!(_strtoui64, _strtoui64_l, u8, narrow_int, u64);
+strto!(strtoumax, _strtoumax_l, u8, narrow_int, u64);
+strto!(wcstol, _wcstol_l, u16, wide_int, i32);
+strto!(wcstoll, _wcstoll_l, u16, wide_int, i64);
+strto!(_wcstoi64, _wcstoi64_l, u16, wide_int, i64);
+strto!(wcstoimax, _wcstoimax_l, u16, wide_int, i64);
+strto!(wcstoul, _wcstoul_l, u16, wide_int, u32);
+strto!(wcstoull, _wcstoull_l, u16, wide_int, u64);
+strto!(_wcstoui64, _wcstoui64_l, u16, wide_int, u64);
+strto!(wcstoumax, _wcstoumax_l, u16, wide_int, u64);
 // @exports strtol wcstol strtoll wcstoll _strtoi64 _wcstoi64 strtoimax wcstoimax
 // @exports strtoul wcstoul strtoull wcstoull _strtoui64 _wcstoui64 strtoumax wcstoumax
+// @exports _strtol_l _wcstol_l _strtoll_l _wcstoll_l _strtoi64_l _wcstoi64_l _strtoimax_l _wcstoimax_l
+// @exports _strtoul_l _wcstoul_l _strtoull_l _wcstoull_l _strtoui64_l _wcstoui64_l _strtoumax_l _wcstoumax_l
 
-pub unsafe extern "win64" fn _strtol_l(s: *const u8, e: *mut *const u8, b: i32, _l: *mut c_void) -> i32 {
-    strtol(s, e, b)
-}
-pub unsafe extern "win64" fn _strtoul_l(s: *const u8, e: *mut *const u8, b: i32, _l: *mut c_void) -> u32 {
-    strtoul(s, e, b)
-}
-pub unsafe extern "win64" fn _strtoi64_l(s: *const u8, e: *mut *const u8, b: i32, _l: *mut c_void) -> i64 {
-    _strtoi64(s, e, b)
-}
-pub unsafe extern "win64" fn _strtoui64_l(s: *const u8, e: *mut *const u8, b: i32, _l: *mut c_void) -> u64 {
-    _strtoui64(s, e, b)
+macro_rules! decimal_int {
+    ($plain:ident, $localized:ident, $unit:ty, $parse:ident, $result:ty) => {
+        pub unsafe extern "win64" fn $plain(s: *const $unit) -> $result {
+            $localized(s, std::ptr::null_mut())
+        }
+        pub unsafe extern "win64" fn $localized(s: *const $unit, locale: *mut c_void) -> $result {
+            $parse(s, std::ptr::null_mut(), 10, locale)
+        }
+    };
 }
 
-pub unsafe extern "win64" fn atoi(s: *const u8) -> i32 {
-    strtol(s, std::ptr::null_mut(), 10)
-}
-pub unsafe extern "win64" fn atol(s: *const u8) -> i32 {
-    strtol(s, std::ptr::null_mut(), 10)
-}
-pub unsafe extern "win64" fn atoll(s: *const u8) -> i64 {
-    strtoll(s, std::ptr::null_mut(), 10)
-}
-pub unsafe extern "win64" fn _atoi64(s: *const u8) -> i64 {
-    strtoll(s, std::ptr::null_mut(), 10)
-}
-pub unsafe extern "win64" fn _wtoi(s: *const u16) -> i32 {
-    wcstol(s, std::ptr::null_mut(), 10)
-}
-pub unsafe extern "win64" fn _wtol(s: *const u16) -> i32 {
-    wcstol(s, std::ptr::null_mut(), 10)
-}
-pub unsafe extern "win64" fn _wtoll(s: *const u16) -> i64 {
-    wcstoll(s, std::ptr::null_mut(), 10)
-}
-pub unsafe extern "win64" fn _wtoi64(s: *const u16) -> i64 {
-    wcstoll(s, std::ptr::null_mut(), 10)
-}
+decimal_int!(atoi, _atoi_l, u8, _strtol_l, i32);
+decimal_int!(atol, _atol_l, u8, _strtol_l, i32);
+decimal_int!(atoll, _atoll_l, u8, _strtoll_l, i64);
+decimal_int!(_atoi64, _atoi64_l, u8, _strtoi64_l, i64);
+decimal_int!(_wtoi, _wtoi_l, u16, _wcstol_l, i32);
+decimal_int!(_wtol, _wtol_l, u16, _wcstol_l, i32);
+decimal_int!(_wtoll, _wtoll_l, u16, _wcstoll_l, i64);
+decimal_int!(_wtoi64, _wtoi64_l, u16, _wcstoi64_l, i64);
+// @exports atoi atol atoll _atoi64 _wtoi _wtol _wtoll _wtoi64
+// @exports _atoi_l _atol_l _atoll_l _atoi64_l _wtoi_l _wtol_l _wtoll_l _wtoi64_l
 
 // ---------------------------------------------------------------------------
 // Floating point parsing
@@ -321,7 +292,7 @@ pub fn scan_float_with_dec(get: &dyn Fn(usize) -> u32, dec: &[u32]) -> (f64, usi
         }
         _ => {}
     }
-    let lower = |k: usize| -> u8 { (get(k) as u8).to_ascii_lowercase() };
+    let lower = |k: usize| u8::try_from(get(k)).unwrap_or(0).to_ascii_lowercase();
     let matches = |k: usize, w: &str| w.bytes().enumerate().all(|(j, b)| get(k + j) < 0x80 && lower(k + j) == b);
     let sign = if neg { -1.0 } else { 1.0 };
     if matches(i, "infinity") {
@@ -453,11 +424,14 @@ pub fn scan_float_with_dec(get: &dyn Fn(usize) -> u32, dec: &[u32]) -> (f64, usi
     (v, j, range)
 }
 
-unsafe fn strtod_impl(s: *const u8, end: *mut *const u8, loc: *mut c_void) -> f64 {
+unsafe fn parse_double(s: *const u8, end: *mut *const u8, loc: *mut c_void) -> (f64, bool) {
     if s.is_null() {
         errno::set(EINVAL);
+        if !end.is_null() {
+            end.write_unaligned(s);
+        }
         invalid_parameter("strtod");
-        return 0.0;
+        return (0.0, false);
     }
     let dec_bytes = super::locale::numeric_decimal_narrow(loc);
     let mut dec_buf = [0u32; 8];
@@ -465,19 +439,27 @@ unsafe fn strtod_impl(s: *const u8, end: *mut *const u8, loc: *mut c_void) -> f6
     for (idx, &b) in dec_bytes[..dec_len].iter().enumerate() {
         dec_buf[idx] = b as u32;
     }
-    let (v, n, range) = scan_float_with_dec(&nget(s), &dec_buf[..dec_len]);
+    let (v, n, range) = scan_float_with_dec(&|i| narrow_space(*s.add(i), loc), &dec_buf[..dec_len]);
+    if !end.is_null() {
+        end.write_unaligned(s.add(n));
+    }
+    (v, range)
+}
+
+unsafe fn strtod_impl(s: *const u8, end: *mut *const u8, loc: *mut c_void) -> f64 {
+    let (value, range) = parse_double(s, end, loc);
     if range {
         errno::set(ERANGE);
     }
-    if !end.is_null() {
-        std::ptr::write_unaligned(end, s.add(n));
-    }
-    v
+    value
 }
 
 unsafe fn wcstod_impl(s: *const u16, end: *mut *const u16, loc: *mut c_void) -> f64 {
     if s.is_null() {
         errno::set(EINVAL);
+        if !end.is_null() {
+            end.write_unaligned(s);
+        }
         invalid_parameter("wcstod");
         return 0.0;
     }
@@ -487,7 +469,7 @@ unsafe fn wcstod_impl(s: *const u16, end: *mut *const u16, loc: *mut c_void) -> 
     for (idx, &u) in dec_units[..dec_len].iter().enumerate() {
         dec_buf[idx] = u as u32;
     }
-    let (v, n, range) = scan_float_with_dec(&wget(s), &dec_buf[..dec_len]);
+    let (v, n, range) = scan_float_with_dec(&|i| wide_space(s.add(i).read_unaligned()), &dec_buf[..dec_len]);
     if range {
         errno::set(ERANGE);
     }
@@ -497,33 +479,34 @@ unsafe fn wcstod_impl(s: *const u16, end: *mut *const u16, loc: *mut c_void) -> 
     v
 }
 
+fn float_result(value: f64) -> f32 {
+    let f = value as f32;
+    if value.is_finite() && value != 0.0 && (f.is_infinite() || f == 0.0) {
+        errno::set(ERANGE);
+    }
+    f
+}
+
 pub unsafe extern "win64" fn strtod(s: *const u8, end: *mut *const u8) -> f64 {
     strtod_impl(s, end, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn strtof(s: *const u8, end: *mut *const u8) -> f32 {
-    let v = strtod_impl(s, end, std::ptr::null_mut());
-    let f = v as f32;
-    if (f.is_infinite() && !v.is_infinite()) || (f == 0.0 && v != 0.0) {
-        errno::set(ERANGE);
-    }
-    f
+    float_result(strtod(s, end))
 }
 pub unsafe extern "win64" fn strtold(s: *const u8, end: *mut *const u8) -> f64 {
-    strtod_impl(s, end, std::ptr::null_mut())
+    strtod(s, end)
 }
 pub unsafe extern "win64" fn _strtod_l(s: *const u8, end: *mut *const u8, l: *mut c_void) -> f64 {
     strtod_impl(s, end, l)
 }
+pub unsafe extern "win64" fn _strtold_l(s: *const u8, end: *mut *const u8, l: *mut c_void) -> f64 {
+    strtod_impl(s, end, l)
+}
 pub unsafe extern "win64" fn _strtof_l(s: *const u8, end: *mut *const u8, l: *mut c_void) -> f32 {
-    let v = strtod_impl(s, end, l);
-    let f = v as f32;
-    if (f.is_infinite() && !v.is_infinite()) || (f == 0.0 && v != 0.0) {
-        errno::set(ERANGE);
-    }
-    f
+    float_result(strtod_impl(s, end, l))
 }
 pub unsafe extern "win64" fn atof(s: *const u8) -> f64 {
-    strtod_impl(s, std::ptr::null_mut(), std::ptr::null_mut())
+    strtod(s, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn _atof_l(s: *const u8, l: *mut c_void) -> f64 {
     strtod_impl(s, std::ptr::null_mut(), l)
@@ -532,149 +515,132 @@ pub unsafe extern "win64" fn wcstod(s: *const u16, end: *mut *const u16) -> f64 
     wcstod_impl(s, end, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn wcstof(s: *const u16, end: *mut *const u16) -> f32 {
-    let v = wcstod_impl(s, end, std::ptr::null_mut());
-    let f = v as f32;
-    if (f.is_infinite() && !v.is_infinite()) || (f == 0.0 && v != 0.0) {
-        errno::set(ERANGE);
-    }
-    f
+    float_result(wcstod(s, end))
 }
 pub unsafe extern "win64" fn wcstold(s: *const u16, end: *mut *const u16) -> f64 {
-    wcstod_impl(s, end, std::ptr::null_mut())
+    wcstod(s, end)
+}
+pub unsafe extern "win64" fn _wcstod_l(s: *const u16, end: *mut *const u16, l: *mut c_void) -> f64 {
+    wcstod_impl(s, end, l)
+}
+pub unsafe extern "win64" fn _wcstold_l(s: *const u16, end: *mut *const u16, l: *mut c_void) -> f64 {
+    wcstod_impl(s, end, l)
+}
+pub unsafe extern "win64" fn _wcstof_l(s: *const u16, end: *mut *const u16, l: *mut c_void) -> f32 {
+    float_result(wcstod_impl(s, end, l))
 }
 pub unsafe extern "win64" fn _wtof(s: *const u16) -> f64 {
-    wcstod_impl(s, std::ptr::null_mut(), std::ptr::null_mut())
+    wcstod(s, std::ptr::null_mut())
 }
+pub unsafe extern "win64" fn _wtof_l(s: *const u16, l: *mut c_void) -> f64 {
+    wcstod_impl(s, std::ptr::null_mut(), l)
+}
+
+// _CRT_FLOAT and _CRT_DOUBLE each contain a single scalar. These APIs report
+// subnormal values and range errors via their return code, preserving errno.
+const CRT_OVERFLOW: i32 = 3;
+const CRT_UNDERFLOW: i32 = 4;
+
+macro_rules! atof_into {
+    ($plain:ident, $localized:ident, $ty:ty) => {
+        pub unsafe extern "win64" fn $plain(out: *mut $ty, s: *const u8) -> i32 {
+            $localized(out, s, std::ptr::null_mut())
+        }
+        pub unsafe extern "win64" fn $localized(out: *mut $ty, s: *const u8, l: *mut c_void) -> i32 {
+            if out.is_null() || s.is_null() {
+                errno::set(EINVAL);
+                invalid_parameter(stringify!($localized));
+                return EINVAL;
+            }
+            let (d, range) = parse_double(s, std::ptr::null_mut(), l);
+            let value = d as $ty;
+            out.write_unaligned(value);
+            if value.is_infinite() {
+                CRT_OVERFLOW
+            } else if (d != 0.0 || range) && value.abs() < <$ty>::MIN_POSITIVE {
+                CRT_UNDERFLOW
+            } else {
+                0
+            }
+        }
+    };
+}
+
+atof_into!(_atodbl, _atodbl_l, f64);
+atof_into!(_atoflt, _atoflt_l, f32);
+// @exports _atodbl _atodbl_l _atoflt _atoflt_l
 
 // ---------------------------------------------------------------------------
 // Integer -> string
 // ---------------------------------------------------------------------------
 
-fn radix_str(mut v: u64, neg: bool, radix: u32) -> String {
-    let mut buf = Vec::new();
+// Validate the radix before any division, including for the legacy APIs.
+// Keep all digits on the stack. At most 64 binary digits or 20 signed decimal
+// characters are required for any Win64 integer.
+unsafe fn write_integer<T: From<u8>>(
+    mut magnitude: u64, negative: bool, buf: *mut T, size: usize, radix: i32, name: &'static str,
+) -> i32 {
+    if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
+        if !buf.is_null() && size != 0 {
+            buf.write_unaligned(T::from(0));
+        }
+        errno::set(EINVAL);
+        invalid_parameter(name);
+        return EINVAL;
+    }
+    let mut digits = [0u8; 64];
+    let mut len = 0;
     loop {
-        let d = (v % radix as u64) as u8;
-        buf.push(if d < 10 { b'0' + d } else { b'a' + d - 10 });
-        v /= radix as u64;
-        if v == 0 {
+        let d = (magnitude % radix as u64) as u8;
+        digits[len] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        len += 1;
+        magnitude /= radix as u64;
+        if magnitude == 0 {
             break;
         }
     }
-    if neg {
-        buf.push(b'-');
+    if negative {
+        digits[len] = b'-';
+        len += 1;
     }
-    buf.reverse();
-    String::from_utf8(buf).unwrap()
-}
-
-/// MSVC semantics: negative sign only for radix 10 signed conversions.
-fn int_str(v: i64, radix: u32, bits32: bool) -> String {
-    if radix == 10 && v < 0 {
-        radix_str(v.unsigned_abs(), true, 10)
-    } else if bits32 {
-        radix_str(v as u32 as u64, false, radix)
-    } else {
-        radix_str(v as u64, false, radix)
-    }
-}
-
-unsafe fn put_a(s: &str, buf: *mut u8) -> *mut u8 {
-    std::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
-    *buf.add(s.len()) = 0;
-    buf
-}
-unsafe fn put_w(s: &str, buf: *mut u16) -> *mut u16 {
-    for (i, b) in s.bytes().enumerate() {
-        *buf.add(i) = b as u16;
-    }
-    *buf.add(s.len()) = 0;
-    buf
-}
-unsafe fn put_a_s(s: &str, buf: *mut u8, sz: usize, radix: i32) -> i32 {
-    if buf.is_null() || sz == 0 || !(2..=36).contains(&radix) {
-        errno::set(EINVAL);
-        invalid_parameter("_itoa_s");
-        return EINVAL;
-    }
-    if s.len() + 1 > sz {
-        *buf = 0;
+    if len >= size {
+        buf.write_unaligned(T::from(0));
         errno::set(ERANGE);
-        invalid_parameter("_itoa_s");
+        invalid_parameter(name);
         return ERANGE;
     }
-    put_a(s, buf);
-    0
-}
-unsafe fn put_w_s(s: &str, buf: *mut u16, sz: usize, radix: i32) -> i32 {
-    if buf.is_null() || sz == 0 || !(2..=36).contains(&radix) {
-        errno::set(EINVAL);
-        invalid_parameter("_itow_s");
-        return EINVAL;
+    for (i, &digit) in digits[..len].iter().rev().enumerate() {
+        buf.add(i).write_unaligned(T::from(digit));
     }
-    if s.len() + 1 > sz {
-        *buf = 0;
-        errno::set(ERANGE);
-        invalid_parameter("_itow_s");
-        return ERANGE;
-    }
-    put_w(s, buf);
+    buf.add(len).write_unaligned(T::from(0));
     0
 }
 
-pub unsafe extern "win64" fn _itoa(v: i32, buf: *mut u8, r: i32) -> *mut u8 {
-    put_a(&int_str(v as i64, r as u32, true), buf)
+macro_rules! integer_output {
+    ($plain:ident, $secure:ident, $value:ty, $unsigned:ty, $unit:ty) => {
+        pub unsafe extern "win64" fn $plain(v: $value, buf: *mut $unit, radix: i32) -> *mut $unit {
+            if $secure(v, buf, usize::MAX, radix) == 0 { buf } else { std::ptr::null_mut() }
+        }
+        pub unsafe extern "win64" fn $secure(v: $value, buf: *mut $unit, size: usize, radix: i32) -> i32 {
+            let negative = radix == 10 && (v as i128) < 0;
+            let magnitude = if negative { (v as i64).unsigned_abs() } else { v as $unsigned as u64 };
+            write_integer(magnitude, negative, buf, size, radix, stringify!($secure))
+        }
+    };
 }
-pub unsafe extern "win64" fn _ltoa(v: i32, buf: *mut u8, r: i32) -> *mut u8 {
-    put_a(&int_str(v as i64, r as u32, true), buf)
-}
-pub unsafe extern "win64" fn _ultoa(v: u32, buf: *mut u8, r: i32) -> *mut u8 {
-    put_a(&radix_str(v as u64, false, r as u32), buf)
-}
-pub unsafe extern "win64" fn _i64toa(v: i64, buf: *mut u8, r: i32) -> *mut u8 {
-    put_a(&int_str(v, r as u32, false), buf)
-}
-pub unsafe extern "win64" fn _ui64toa(v: u64, buf: *mut u8, r: i32) -> *mut u8 {
-    put_a(&radix_str(v, false, r as u32), buf)
-}
-pub unsafe extern "win64" fn _itoa_s(v: i32, buf: *mut u8, sz: usize, r: i32) -> i32 {
-    put_a_s(&int_str(v as i64, r as u32, true), buf, sz, r)
-}
-pub unsafe extern "win64" fn _ltoa_s(v: i32, buf: *mut u8, sz: usize, r: i32) -> i32 {
-    put_a_s(&int_str(v as i64, r as u32, true), buf, sz, r)
-}
-pub unsafe extern "win64" fn _ultoa_s(v: u32, buf: *mut u8, sz: usize, r: i32) -> i32 {
-    put_a_s(&radix_str(v as u64, false, r as u32), buf, sz, r)
-}
-pub unsafe extern "win64" fn _i64toa_s(v: i64, buf: *mut u8, sz: usize, r: i32) -> i32 {
-    put_a_s(&int_str(v, r as u32, false), buf, sz, r)
-}
-pub unsafe extern "win64" fn _ui64toa_s(v: u64, buf: *mut u8, sz: usize, r: i32) -> i32 {
-    put_a_s(&radix_str(v, false, r as u32), buf, sz, r)
-}
-pub unsafe extern "win64" fn _itow(v: i32, buf: *mut u16, r: i32) -> *mut u16 {
-    put_w(&int_str(v as i64, r as u32, true), buf)
-}
-pub unsafe extern "win64" fn _ltow(v: i32, buf: *mut u16, r: i32) -> *mut u16 {
-    put_w(&int_str(v as i64, r as u32, true), buf)
-}
-pub unsafe extern "win64" fn _ultow(v: u32, buf: *mut u16, r: i32) -> *mut u16 {
-    put_w(&radix_str(v as u64, false, r as u32), buf)
-}
-pub unsafe extern "win64" fn _i64tow(v: i64, buf: *mut u16, r: i32) -> *mut u16 {
-    put_w(&int_str(v, r as u32, false), buf)
-}
-pub unsafe extern "win64" fn _ui64tow(v: u64, buf: *mut u16, r: i32) -> *mut u16 {
-    put_w(&radix_str(v, false, r as u32), buf)
-}
-pub unsafe extern "win64" fn _itow_s(v: i32, buf: *mut u16, sz: usize, r: i32) -> i32 {
-    put_w_s(&int_str(v as i64, r as u32, true), buf, sz, r)
-}
-pub unsafe extern "win64" fn _i64tow_s(v: i64, buf: *mut u16, sz: usize, r: i32) -> i32 {
-    put_w_s(&int_str(v, r as u32, false), buf, sz, r)
-}
-pub unsafe extern "win64" fn _ui64tow_s(v: u64, buf: *mut u16, sz: usize, r: i32) -> i32 {
-    put_w_s(&radix_str(v, false, r as u32), buf, sz, r)
-}
+
+integer_output!(_itoa, _itoa_s, i32, u32, u8);
+integer_output!(_ltoa, _ltoa_s, i32, u32, u8);
+integer_output!(_ultoa, _ultoa_s, u32, u32, u8);
+integer_output!(_i64toa, _i64toa_s, i64, u64, u8);
+integer_output!(_ui64toa, _ui64toa_s, u64, u64, u8);
+integer_output!(_itow, _itow_s, i32, u32, u16);
+integer_output!(_ltow, _ltow_s, i32, u32, u16);
+integer_output!(_ultow, _ultow_s, u32, u32, u16);
+integer_output!(_i64tow, _i64tow_s, i64, u64, u16);
+integer_output!(_ui64tow, _ui64tow_s, u64, u64, u16);
+// @exports _itoa _ltoa _ultoa _i64toa _ui64toa _itow _ltow _ultow _i64tow _ui64tow
+// @exports _itoa_s _ltoa_s _ultoa_s _i64toa_s _ui64toa_s _itow_s _ltow_s _ultow_s _i64tow_s _ui64tow_s
 
 // ---------------------------------------------------------------------------
 // Multibyte <-> wide (CRT locale code page: 0 = "C" byte mapping, 65001 = UTF-8)
@@ -788,9 +754,13 @@ pub(super) fn wc_encode_slice_cp(cp: u32, units: &[u16]) -> Result<Vec<u8>, ()> 
     }
 }
 
-unsafe fn mbs_to_wcs(dst: *mut u16, src: *const u8, n: usize) -> usize {
+unsafe fn mbs_to_wcs(dst: *mut u16, src: *const u8, n: usize, cp: u32) -> usize {
+    if src.is_null() {
+        errno::set(EINVAL);
+        return usize::MAX;
+    }
+    if !dst.is_null() && n == 0 { return 0; }
     let bytes = crate::strings::cstr_slice(src);
-    let cp = mb_cp();
     if cp == 0 {
         if dst.is_null() {
             return bytes.len();
@@ -866,9 +836,13 @@ unsafe fn mbs_to_wcs(dst: *mut u16, src: *const u8, n: usize) -> usize {
     k
 }
 
-unsafe fn wcs_to_mbs(dst: *mut u8, src: *const u16, n: usize) -> usize {
+unsafe fn wcs_to_mbs(dst: *mut u8, src: *const u16, n: usize, cp: u32) -> usize {
+    if src.is_null() {
+        errno::set(EINVAL);
+        return usize::MAX;
+    }
+    if !dst.is_null() && n == 0 { return 0; }
     let len = crate::strings::wcslen(src);
-    let cp = mb_cp();
     if cp == 0 {
         let limit = if dst.is_null() { len } else { len.min(n) };
         for i in 0..limit {
@@ -944,22 +918,39 @@ unsafe fn wcs_to_mbs(dst: *mut u8, src: *const u16, n: usize) -> usize {
     out.len()
 }
 
+pub unsafe extern "win64" fn _mbstowcs_l(
+    dst: *mut u16, src: *const u8, n: usize, l: *mut c_void,
+) -> usize {
+    mbs_to_wcs(dst, src, n, locale_obj_cp(l))
+}
 pub unsafe extern "win64" fn mbstowcs(dst: *mut u16, src: *const u8, n: usize) -> usize {
-    mbs_to_wcs(dst, src, n)
+    mbs_to_wcs(dst, src, n, mb_cp())
+}
+pub unsafe extern "win64" fn _wcstombs_l(
+    dst: *mut u8, src: *const u16, n: usize, l: *mut c_void,
+) -> usize {
+    wcs_to_mbs(dst, src, n, locale_obj_cp(l))
 }
 pub unsafe extern "win64" fn wcstombs(dst: *mut u8, src: *const u16, n: usize) -> usize {
-    wcs_to_mbs(dst, src, n)
+    wcs_to_mbs(dst, src, n, mb_cp())
 }
 
 const TRUNCATE: usize = usize::MAX;
 
 pub unsafe extern "win64" fn mbstowcs_s(ret: *mut usize, dst: *mut u16, sz: usize, src: *const u8, count: usize) -> i32 {
+    _mbstowcs_s_l(ret, dst, sz, src, count, std::ptr::null_mut())
+}
+
+pub unsafe extern "win64" fn _mbstowcs_s_l(
+    ret: *mut usize, dst: *mut u16, sz: usize, src: *const u8, count: usize, l: *mut c_void,
+) -> i32 {
+    let cp = locale_obj_cp(l);
+    if !ret.is_null() { ret.write_unaligned(0); }
     if src.is_null() || (dst.is_null() && sz != 0) || (!dst.is_null() && sz == 0) {
         errno::set(EINVAL);
         invalid_parameter("mbstowcs_s");
         return EINVAL;
     }
-    let cp = mb_cp();
     let bytes = crate::strings::cstr_slice(src);
     if cp == 0 || (cp == 65001 && bytes.is_ascii()) {
         let need = bytes.len();
@@ -988,7 +979,7 @@ pub unsafe extern "win64" fn mbstowcs_s(ret: *mut usize, dst: *mut u16, sz: usiz
         }
         return 0;
     }
-    let need = mbs_to_wcs(std::ptr::null_mut(), src, 0);
+    let need = mbs_to_wcs(std::ptr::null_mut(), src, 0, cp);
     if need == usize::MAX {
         if !dst.is_null() {
             std::ptr::write_unaligned(dst, 0);
@@ -1008,7 +999,17 @@ pub unsafe extern "win64" fn mbstowcs_s(ret: *mut usize, dst: *mut u16, sz: usiz
         invalid_parameter("mbstowcs_s");
         return super::errno::ERANGE;
     }
-    let n = mbs_to_wcs(dst, src, want);
+    let n = mbs_to_wcs(dst, src, want, cp);
+    if n == usize::MAX {
+        dst.write_unaligned(0);
+        return EILSEQ;
+    }
+    // Never leave a high surrogate as the last unit of a truncated result.
+    let n = if n != 0 && (0xd800..=0xdbff).contains(&dst.add(n - 1).read_unaligned()) {
+        n - 1
+    } else {
+        n
+    };
     std::ptr::write_unaligned(dst.add(n), 0);
     if !ret.is_null() {
         std::ptr::write_unaligned(ret, n + 1);
@@ -1020,12 +1021,20 @@ pub unsafe extern "win64" fn mbstowcs_s(ret: *mut usize, dst: *mut u16, sz: usiz
 }
 
 pub unsafe extern "win64" fn wcstombs_s(ret: *mut usize, dst: *mut u8, sz: usize, src: *const u16, count: usize) -> i32 {
+    _wcstombs_s_l(ret, dst, sz, src, count, std::ptr::null_mut())
+}
+
+pub unsafe extern "win64" fn _wcstombs_s_l(
+    ret: *mut usize, dst: *mut u8, sz: usize, src: *const u16, count: usize, l: *mut c_void,
+) -> i32 {
+    let cp = locale_obj_cp(l);
+    if !ret.is_null() { ret.write_unaligned(0); }
     if src.is_null() || (dst.is_null() && sz != 0) || (!dst.is_null() && sz == 0) {
         errno::set(EINVAL);
         invalid_parameter("wcstombs_s");
         return EINVAL;
     }
-    let need = wcs_to_mbs(std::ptr::null_mut(), src, 0);
+    let need = wcs_to_mbs(std::ptr::null_mut(), src, 0, cp);
     if need == usize::MAX {
         if !dst.is_null() {
             *dst = 0;
@@ -1045,7 +1054,11 @@ pub unsafe extern "win64" fn wcstombs_s(ret: *mut usize, dst: *mut u8, sz: usize
         invalid_parameter("wcstombs_s");
         return super::errno::ERANGE;
     }
-    let n = wcs_to_mbs(dst, src, want);
+    let n = wcs_to_mbs(dst, src, want, cp);
+    if n == usize::MAX {
+        dst.write_unaligned(0);
+        return EILSEQ;
+    }
     *dst.add(n) = 0;
     if !ret.is_null() {
         std::ptr::write_unaligned(ret, n + 1);
@@ -1056,25 +1069,54 @@ pub unsafe extern "win64" fn wcstombs_s(ret: *mut usize, dst: *mut u8, sz: usize
     0
 }
 
-pub unsafe extern "win64" fn mbtowc(dst: *mut u16, s: *const u8, n: usize) -> i32 {
-    if s.is_null() {
-        return 0;
+// Read only bytes needed by the first character. A guest can supply
+// MB_LEN_MAX as the bound for a one-byte string at the end of a page.
+// Wine uses a 32-bit mbstate_t. Store pending bytes little-endian, matching
+// the numeric lead-byte value for DBCS and allowing up to three UTF-8 bytes.
+enum Fragment {
+    Complete(Vec<u16>, usize),
+    Incomplete(u32),
+    Invalid,
+}
+
+unsafe fn decode_fragment(cp: u32, s: *const u8, n: usize, state: u32) -> Fragment {
+    let mut bytes = state.to_le_bytes();
+    let prefix = bytes.iter().position(|&b| b == 0).unwrap_or(4);
+    if prefix == 4 || bytes[prefix..].iter().any(|&b| b != 0) {
+        return Fragment::Invalid;
     }
-    if n == 0 {
-        return -1;
-    }
-    if *s == 0 {
-        if !dst.is_null() {
-            *dst = 0;
-        }
-        return 0;
-    }
-    match mb_decode(std::slice::from_raw_parts(s, n.min(4))) {
-        Ok(Some((w, k))) => {
-            if !dst.is_null() {
-                *dst = w[0];
+    let mut used = 0;
+    loop {
+        let len = prefix + used;
+        if len != 0 {
+            match mb_decode_cp(cp, &bytes[..len]) {
+                Ok(Some((wide, width))) if width == len && used != 0 => {
+                    return Fragment::Complete(wide, used);
+                }
+                Ok(None) if len < bytes.len() => {}
+                _ => return Fragment::Invalid,
             }
-            k as i32
+        }
+        if used == n { return Fragment::Incomplete(u32::from_le_bytes(bytes)); }
+        let b = s.add(used).read();
+        if b == 0 && len != 0 { return Fragment::Invalid; }
+        bytes[len] = b;
+        used += 1;
+    }
+}
+
+pub unsafe extern "win64" fn _mbtowc_l(
+    dst: *mut u16, s: *const u8, n: usize, l: *mut c_void,
+) -> i32 {
+    if s.is_null() || n == 0 { return 0; }
+    if *s == 0 {
+        if !dst.is_null() { dst.write_unaligned(0); }
+        return 0;
+    }
+    match decode_fragment(locale_obj_cp(l), s, n, 0) {
+        Fragment::Complete(wide, used) if wide.len() == 1 => {
+            if !dst.is_null() { dst.write_unaligned(wide[0]); }
+            used as i32
         }
         _ => {
             errno::set(EILSEQ);
@@ -1082,44 +1124,62 @@ pub unsafe extern "win64" fn mbtowc(dst: *mut u16, s: *const u8, n: usize) -> i3
         }
     }
 }
-pub unsafe extern "win64" fn mbrtowc(dst: *mut u16, s: *const u8, n: usize, _st: *mut u32) -> usize {
+
+pub unsafe extern "win64" fn mbtowc(dst: *mut u16, s: *const u8, n: usize) -> i32 {
+    _mbtowc_l(dst, s, n, std::ptr::null_mut())
+}
+
+pub unsafe extern "win64" fn mbrtowc(dst: *mut u16, s: *const u8, n: usize, st: *mut u32) -> usize {
+    if !dst.is_null() { dst.write_unaligned(0); }
     if s.is_null() {
+        if !st.is_null() { st.write_unaligned(0); }
         return 0;
     }
-    if n == 0 {
-        return usize::MAX - 1;
-    }
-    if *s == 0 {
-        if !dst.is_null() {
-            *dst = 0;
+    if n == 0 { return 0; }
+    let state = if st.is_null() { 0 } else { st.read_unaligned() };
+    if *s == 0 && state == 0 { return 0; }
+    let cp = mb_cp();
+    let result = decode_fragment(cp, s, n, state);
+    if !st.is_null() { st.write_unaligned(0); }
+    match result {
+        Fragment::Complete(wide, used) if wide.len() == 1 => {
+            if !dst.is_null() { dst.write_unaligned(wide[0]); }
+            // The Microsoft DBCS API reports the full two-byte width even
+            // when the lead was supplied in the previous call.
+            if state != 0 && cp != 65001 { 2 } else { used }
         }
-        return 0;
-    }
-    match mb_decode(std::slice::from_raw_parts(s, n.min(4))) {
-        Ok(Some((w, k))) => {
-            if !dst.is_null() {
-                *dst = w[0];
-            }
-            k
+        Fragment::Incomplete(bytes) => {
+            if !st.is_null() { st.write_unaligned(bytes); }
+            usize::MAX - 1
         }
-        Ok(None) => usize::MAX - 1, // (size_t)-2: incomplete
-        Err(()) => {
+        _ => {
             errno::set(EILSEQ);
             usize::MAX
         }
     }
 }
+
+pub unsafe extern "win64" fn _mblen_l(s: *const u8, n: usize, l: *mut c_void) -> i32 {
+    if s.is_null() || n == 0 || *s == 0 { return 0; }
+    let cp = locale_obj_cp(l);
+    if cp == 65001 {
+        return match decode_fragment(cp, s, n, 0) {
+            Fragment::Complete(_, used) => used as i32,
+            _ => -1,
+        };
+    }
+    if !super::locale::mb_lead(cp, *s) { 1 } else if n >= 2 { 2 } else { -1 }
+}
 pub unsafe extern "win64" fn mblen(s: *const u8, n: usize) -> i32 {
-    mbtowc(std::ptr::null_mut(), s, n)
+    _mblen_l(s, n, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn mbrlen(s: *const u8, n: usize, st: *mut u32) -> usize {
     mbrtowc(std::ptr::null_mut(), s, n, st)
 }
-pub unsafe extern "win64" fn wctomb(d: *mut u8, c: u16) -> i32 {
-    if d.is_null() {
-        return 0;
-    }
-    match wc_encode(c) {
+
+pub unsafe extern "win64" fn _wctomb_l(d: *mut u8, c: u16, l: *mut c_void) -> i32 {
+    if d.is_null() { return 0; }
+    match wc_encode_cp(locale_obj_cp(l), c) {
         Ok(b) => {
             std::ptr::copy_nonoverlapping(b.as_ptr(), d, b.len());
             b.len() as i32
@@ -1130,30 +1190,44 @@ pub unsafe extern "win64" fn wctomb(d: *mut u8, c: u16) -> i32 {
         }
     }
 }
-pub unsafe extern "win64" fn wctomb_s(ret: *mut i32, d: *mut u8, sz: usize, c: u16) -> i32 {
-    match wc_encode(c) {
-        Ok(b) => {
-            if !d.is_null() {
-                if b.len() > sz {
-                    errno::set(ERANGE);
-                    return ERANGE;
-                }
-                std::ptr::copy_nonoverlapping(b.as_ptr(), d, b.len());
-            }
-            if !ret.is_null() {
-                *ret = b.len() as i32;
-            }
-            0
-        }
-        Err(()) => {
-            if !ret.is_null() {
-                *ret = -1;
-            }
-            errno::set(EILSEQ);
-            EILSEQ
-        }
-    }
+pub unsafe extern "win64" fn wctomb(d: *mut u8, c: u16) -> i32 {
+    _wctomb_l(d, c, std::ptr::null_mut())
 }
+pub unsafe extern "win64" fn wctomb_s(ret: *mut i32, d: *mut u8, sz: usize, c: u16) -> i32 {
+    _wctomb_s_l(ret, d, sz, c, std::ptr::null_mut())
+}
+pub unsafe extern "win64" fn _wctomb_s_l(
+    ret: *mut i32, d: *mut u8, sz: usize, c: u16, l: *mut c_void,
+) -> i32 {
+    if d.is_null() && sz != 0 {
+        if !ret.is_null() { ret.write_unaligned(0); }
+        return 0;
+    }
+    if !ret.is_null() { ret.write_unaligned(-1); }
+    if sz > i32::MAX as usize {
+        errno::set(EINVAL);
+        invalid_parameter("_wctomb_s_l");
+        return EINVAL;
+    }
+    let cp = locale_obj_cp(l);
+    let Ok(b) = wc_encode_cp(cp, c) else {
+        if !d.is_null() && cp == 0 { d.write_bytes(0, sz); }
+        errno::set(EILSEQ);
+        return EILSEQ;
+    };
+    if !d.is_null() {
+        if b.len() > sz {
+            d.write_bytes(0, sz);
+            errno::set(ERANGE);
+            invalid_parameter("_wctomb_s_l");
+            return ERANGE;
+        }
+        std::ptr::copy_nonoverlapping(b.as_ptr(), d, b.len());
+    }
+    if !ret.is_null() { ret.write_unaligned(b.len() as i32); }
+    0
+}
+
 pub unsafe extern "win64" fn wcrtomb(d: *mut u8, c: u16, _st: *mut u32) -> usize {
     if d.is_null() {
         return 1;
@@ -1167,7 +1241,7 @@ pub unsafe extern "win64" fn wcrtomb_s(ret: *mut usize, d: *mut u8, sz: usize, c
     let mut n = 0i32;
     let r = wctomb_s(&mut n, d, sz, c);
     if !ret.is_null() {
-        *ret = n as usize;
+        ret.write_unaligned(n as usize);
     }
     r
 }
@@ -1187,32 +1261,232 @@ pub unsafe extern "win64" fn wctob(c: u16) -> i32 {
         _ => -1,
     }
 }
-pub unsafe extern "win64" fn mbsinit(_st: *const u32) -> i32 {
-    1
+pub unsafe extern "win64" fn mbsinit(st: *const u32) -> i32 {
+    (st.is_null() || st.read_unaligned() == 0) as i32
 }
-pub unsafe extern "win64" fn mbsrtowcs(dst: *mut u16, src: *mut *const u8, n: usize, _st: *mut u32) -> usize {
-    let r = mbs_to_wcs(dst, *src, n);
-    if !dst.is_null() && r != usize::MAX {
-        let consumed = crate::strings::strlen(*src);
-        if r < n {
-            *src = std::ptr::null();
+
+// A sizing query must not advance the guest source pointer or state. A
+// bounded write consumes only complete characters, so the caller can resume
+// at the first unconverted source unit. Reaching the NUL sets *src to NULL.
+pub unsafe extern "win64" fn mbsrtowcs(
+    dst: *mut u16, src: *mut *const u8, n: usize, st: *mut u32,
+) -> usize {
+    if src.is_null() || src.read_unaligned().is_null() {
+        errno::set(EINVAL);
+        invalid_parameter("mbsrtowcs");
+        return usize::MAX;
+    }
+    let cp = mb_cp();
+    let mut p = src.read_unaligned();
+    let mut done = 0;
+    let mut state = if st.is_null() { 0 } else { st.read_unaligned() };
+    while dst.is_null() || done < n {
+        if *p == 0 && state == 0 {
+            if !dst.is_null() {
+                dst.add(done).write_unaligned(0);
+                src.write_unaligned(std::ptr::null());
+            }
+            return done;
+        }
+        let Fragment::Complete(units, consumed) = decode_fragment(cp, p, 4, state) else {
+            if !dst.is_null() { src.write_unaligned(p); }
+            errno::set(EILSEQ);
+            return usize::MAX;
+        };
+        if !dst.is_null() {
+            if units.len() > n - done { break; }
+            for (i, &unit) in units.iter().enumerate() {
+                dst.add(done + i).write_unaligned(unit);
+            }
+            if !st.is_null() { st.write_unaligned(0); }
+        }
+        state = 0;
+        done += units.len();
+        p = p.add(consumed);
+    }
+    if !dst.is_null() { src.write_unaligned(p); }
+    done
+}
+
+pub unsafe extern "win64" fn wcsrtombs(
+    dst: *mut u8, src: *mut *const u16, n: usize, st: *mut u32,
+) -> usize {
+    if src.is_null() || src.read_unaligned().is_null() {
+        errno::set(EINVAL);
+        invalid_parameter("wcsrtombs");
+        return usize::MAX;
+    }
+    let cp = mb_cp();
+    let mut p = src.read_unaligned();
+    let mut done = 0;
+    if !st.is_null() && !dst.is_null() { st.write_unaligned(0); }
+    while dst.is_null() || done < n {
+        let c = p.read_unaligned();
+        if c == 0 {
+            if !dst.is_null() {
+                dst.add(done).write(0);
+                src.write_unaligned(std::ptr::null());
+            }
+            return done;
+        }
+        let pair = cp == 65001 && (0xd800..=0xdbff).contains(&c);
+        let encoded = if pair {
+            wc_encode_slice_cp(cp, &[c, p.add(1).read_unaligned()])
         } else {
-            let _ = consumed;
+            wc_encode_cp(cp, c)
+        };
+        let Ok(bytes) = encoded else {
+            if !dst.is_null() { src.write_unaligned(p); }
+            errno::set(EILSEQ);
+            return usize::MAX;
+        };
+        if !dst.is_null() {
+            if bytes.len() > n - done { break; }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(done), bytes.len());
+        }
+        done += bytes.len();
+        p = p.add(if pair { 2 } else { 1 });
+    }
+    if !dst.is_null() { src.write_unaligned(p); }
+    done
+}
+
+pub unsafe extern "win64" fn mbsrtowcs_s(
+    ret: *mut usize, dst: *mut u16, size: usize, src: *mut *const u8, count: usize, st: *mut u32,
+) -> i32 {
+    if !ret.is_null() { ret.write_unaligned(usize::MAX); }
+    if dst.is_null() != (size == 0) {
+        errno::set(EINVAL);
+        invalid_parameter("mbsrtowcs_s");
+        return EINVAL;
+    }
+    let converted = mbsrtowcs(dst, src, count.min(size), st);
+    if converted == usize::MAX {
+        if !dst.is_null() { dst.write_unaligned(0); }
+        return errno::get();
+    }
+    if !ret.is_null() { ret.write_unaligned(converted + 1); }
+    if !dst.is_null() {
+        // Wine's msvcrt/tests/string.c checks this exact no-room case. The
+        // length includes the missing NUL, *src advances, and dst is cleared.
+        dst.add(if converted == size { 0 } else { converted }).write_unaligned(0);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn wcsrtombs_s(
+    ret: *mut usize, dst: *mut u8, size: usize, src: *mut *const u16, count: usize, st: *mut u32,
+) -> i32 {
+    if !ret.is_null() { ret.write_unaligned(0); }
+    if dst.is_null() != (size == 0) {
+        errno::set(EINVAL);
+        invalid_parameter("wcsrtombs_s");
+        return EINVAL;
+    }
+    let capacity = if count == TRUNCATE { size.saturating_sub(1) } else { count.min(size) };
+    let converted = wcsrtombs(dst, src, capacity, st);
+    if converted == usize::MAX {
+        if !dst.is_null() { dst.write(0); }
+        return errno::get();
+    }
+    if !dst.is_null() && converted >= size {
+        dst.write(0);
+        errno::set(ERANGE);
+        invalid_parameter("wcsrtombs_s");
+        return ERANGE;
+    }
+    if !ret.is_null() { ret.write_unaligned(converted + 1); }
+    if !dst.is_null() {
+        dst.add(converted).write(0);
+        if count == TRUNCATE {
+            let next = src.read_unaligned();
+            if !next.is_null() && next.read_unaligned() != 0 { return super::errno::STRUNCATE; }
+            src.write_unaligned(std::ptr::null());
         }
     }
-    r
-}
-pub unsafe extern "win64" fn wcsrtombs(dst: *mut u8, src: *mut *const u16, n: usize, _st: *mut u32) -> usize {
-    let r = wcs_to_mbs(dst, *src, n);
-    if !dst.is_null() && r != usize::MAX && r < n {
-        *src = std::ptr::null();
-    }
-    r
+    0
 }
 
 // ---------------------------------------------------------------------------
 // Utility
 // ---------------------------------------------------------------------------
+
+// The linear-search family uses 32-bit element counts and widths even on
+// Win64. Snapshot the length before entering guest code. A secure comparator
+// receives its context in RCX, including when that context is NULL.
+unsafe fn linear_search(
+    key: *const u8,
+    base: *const u8,
+    count: *mut u32,
+    width: u32,
+    compare: usize,
+    context: Option<*mut c_void>,
+    append: bool,
+) -> *mut u8 {
+    if key.is_null() || count.is_null() || width == 0 || compare == 0 {
+        errno::set(EINVAL);
+        if context.is_some() {
+            invalid_parameter("_lfind_s");
+        }
+        return std::ptr::null_mut();
+    }
+    let n = count.read_unaligned();
+    if base.is_null() {
+        if append || n != 0 {
+            errno::set(EINVAL);
+            if context.is_some() {
+                invalid_parameter("_lfind_s");
+            }
+        }
+        return std::ptr::null_mut();
+    }
+    let stride = width as usize;
+    let bytes = n as usize * stride;
+    if bytes > isize::MAX as usize || (base as usize).checked_add(bytes).is_none() {
+        errno::set(ERANGE);
+        return std::ptr::null_mut();
+    }
+    for i in 0..n as usize {
+        let slot = base.add(i * stride);
+        let r = match context {
+            Some(ctx) => crate::call_guest8(compare, ctx as u64, key as u64, slot as u64, 0, 0, 0, 0, 0),
+            None => crate::call_guest8(compare, key as u64, slot as u64, 0, 0, 0, 0, 0, 0),
+        };
+        if r as i32 == 0 {
+            return slot.cast_mut();
+        }
+    }
+    if !append {
+        return std::ptr::null_mut();
+    }
+    let slot = base.add(bytes).cast_mut();
+    if n == u32::MAX || (slot as usize).checked_add(stride).is_none() {
+        errno::set(ERANGE);
+        return std::ptr::null_mut();
+    }
+    // As in _lsearch, the caller owns storage for the extra element.
+    std::ptr::copy(key, slot, stride);
+    count.write_unaligned(n + 1);
+    slot
+}
+
+pub unsafe extern "win64" fn _lfind(
+    key: *const u8, base: *const u8, count: *mut u32, width: u32, compare: usize,
+) -> *mut u8 {
+    linear_search(key, base, count, width, compare, None, false)
+}
+
+pub unsafe extern "win64" fn _lfind_s(
+    key: *const u8, base: *const u8, count: *mut u32, width: u32, compare: usize, ctx: *mut c_void,
+) -> *mut u8 {
+    linear_search(key, base, count, width, compare, Some(ctx), false)
+}
+
+pub unsafe extern "win64" fn _lsearch(
+    key: *const u8, base: *mut u8, count: *mut u32, width: u32, compare: usize,
+) -> *mut u8 {
+    linear_search(key, base, count, width, compare, None, true)
+}
 
 type Cmp = unsafe extern "win64" fn(*const c_void, *const c_void) -> i32;
 type CmpS = unsafe extern "win64" fn(*mut c_void, *const c_void, *const c_void) -> i32;
@@ -1321,10 +1595,14 @@ pub unsafe extern "win64" fn ldiv(a: i32, b: i32) -> u64 {
 }
 /// `lldiv_t` (16 bytes) is returned via hidden pointer in RCX.
 pub unsafe extern "win64" fn lldiv(ret: *mut i64, a: i64, b: i64) -> *mut i64 {
-    *ret = a.wrapping_div(b);
-    *ret.add(1) = a.wrapping_rem(b);
+    ret.write_unaligned(a.wrapping_div(b));
+    ret.add(1).write_unaligned(a.wrapping_rem(b));
     ret
 }
+// Both quotients and remainders are int64_t in the Win64 intmax_t ABI.
+// @exports imaxdiv
+pub use self::lldiv as imaxdiv;
+
 pub unsafe extern "win64" fn _rotl(v: u32, s: i32) -> u32 {
     v.rotate_left(s as u32 & 31)
 }
@@ -1356,6 +1634,181 @@ pub unsafe extern "win64" fn _byteswap_uint64(v: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn imaxdiv_returns_unaligned_sret_and_signed_remainder() {
+        unsafe {
+            let mut slot = [0xa5u8; 18];
+            let out = slot.as_mut_ptr().add(1).cast::<i64>();
+            assert_eq!(imaxdiv(out, -17, 5), out);
+            assert_eq!(out.read_unaligned(), -3);
+            assert_eq!(out.add(1).read_unaligned(), -2);
+            assert_eq!((slot[0], slot[17]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn explicit_locale_conversions_use_ctype_and_unaligned_outputs() {
+        unsafe {
+            let ja = super::super::locale::_create_locale(2, b"ja-JP\0".as_ptr());
+            let c = super::super::locale::_create_locale(2, b"C\0".as_ptr());
+            assert!(!ja.is_null() && !c.is_null());
+            let bytes = [0x82, 0xa0, b'Z', 0];
+            let mut out = [0xccu8; 8];
+            let wide = out.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(_mblen_l(bytes.as_ptr(), 1, ja), -1);
+            assert_eq!(_mblen_l(bytes.as_ptr(), 2, ja), 2);
+            assert_eq!(_mblen_l(bytes.as_ptr(), 2, c), 1);
+            assert_eq!(_mbtowc_l(wide, bytes.as_ptr(), 2, ja), 2);
+            assert_eq!(wide.read_unaligned(), 0x3042);
+            assert_eq!(_mbstowcs_l(std::ptr::null_mut(), bytes.as_ptr(), 0, ja), 2);
+            let mut count_bytes = [0xccu8; 10];
+            let count = count_bytes.as_mut_ptr().add(1).cast::<usize>();
+            assert_eq!(_mbstowcs_s_l(count, wide, 3, bytes.as_ptr(), TRUNCATE, ja), 0);
+            assert_eq!(count.read_unaligned(), 3);
+            assert_eq!(out, [0xcc, 0x42, 0x30, b'Z', 0, 0, 0, 0xcc]);
+            let mut back = [0x55u8; 5];
+            assert_eq!(_wcstombs_l(std::ptr::null_mut(), wide, 0, ja), 3);
+            assert_eq!(_wcstombs_s_l(count, back.as_mut_ptr(), 4, wide, TRUNCATE, ja), 0);
+            assert_eq!(count.read_unaligned(), 4);
+            assert_eq!(back, [0x82, 0xa0, b'Z', 0, 0x55]);
+            assert_eq!(_wctomb_s_l(count.cast(), back.as_mut_ptr(), 2, 0x3042, ja), 0);
+            assert_eq!(count.cast::<i32>().read_unaligned(), 2);
+            assert_eq!((count_bytes[0], count_bytes[9]), (0xcc, 0xcc));
+            assert_eq!(_wctomb_l(back.as_mut_ptr(), 0x3042, c), -1);
+            assert_eq!(errno::get(), EILSEQ);
+            super::super::locale::_free_locale(ja);
+            super::super::locale::_free_locale(c);
+        }
+    }
+
+    #[test]
+    fn restartable_dbcs_conversions_preserve_queries_and_resume_at_complete_characters() {
+        unsafe {
+            use crate::ucrt::locale::setlocale;
+            assert!(!setlocale(2, b"ja-JP\0".as_ptr()).is_null());
+            let text = [0x82u8, 0xa0, 0x82, 0xa2, 0];
+            let mut buf = [0xccu8; 8];
+            let dst = buf.as_mut_ptr().add(1).cast::<u16>();
+            let mut raw = [0u8; 6];
+            let state = raw.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(mbrtowc(dst, text.as_ptr(), 1, state), usize::MAX - 1);
+            assert_eq!(state.read_unaligned(), 0x82);
+            assert_eq!(mbsinit(state), 0);
+            assert_eq!(mbrtowc(dst, text.as_ptr().add(1), 1, state), 2);
+            assert_eq!(dst.read_unaligned(), 0x3042);
+            assert_eq!(mbsinit(state), 1);
+            let mut cursor = [0xddu8; 10];
+            let src = cursor.as_mut_ptr().add(1).cast::<*const u8>();
+            src.write_unaligned(text.as_ptr());
+            let mut converted = 0;
+            assert_eq!(mbsrtowcs_s(&mut converted, std::ptr::null_mut(), 0, src, 6, state), 0);
+            assert_eq!((converted, src.read_unaligned()), (3, text.as_ptr()));
+            assert_eq!(mbsrtowcs_s(&mut converted, dst, 1, src, 6, state), 0);
+            assert_eq!((converted, dst.read_unaligned()), (2, 0));
+            assert_eq!(src.read_unaligned(), text.as_ptr().add(2));
+            assert_eq!(mbsrtowcs(dst, src, 2, state), 1);
+            assert_eq!(dst.read_unaligned(), 0x3044);
+            assert!(src.read_unaligned().is_null());
+            let wide = [0x3042u16, 0x3044, 0];
+            let wide_src = src.cast::<*const u16>();
+            wide_src.write_unaligned(wide.as_ptr());
+            let mut back = [0x55u8; 6];
+            assert_eq!(wcsrtombs(back.as_mut_ptr(), wide_src, 3, state), 2);
+            assert_eq!(wide_src.read_unaligned(), wide.as_ptr().add(1));
+            assert_eq!(&back[..3], &[0x82, 0xa0, 0x55]);
+            assert_eq!(wcsrtombs_s(&mut converted, back.as_mut_ptr().add(2), 3, wide_src, TRUNCATE, state), 0);
+            assert_eq!(converted, 3);
+            assert!(wide_src.read_unaligned().is_null());
+            assert_eq!(back, [0x82, 0xa0, 0x82, 0xa2, 0, 0x55]);
+            assert_eq!((cursor[0], cursor[9], buf[0], buf[7]), (0xdd, 0xdd, 0xcc, 0xcc));
+            assert!(!setlocale(2, b"C\0".as_ptr()).is_null());
+        }
+    }
+
+    #[test]
+    fn linear_search_honors_callback_context_and_inserts_only_on_miss() {
+        unsafe extern "win64" fn cmp(key: *const u8, entry: *const u8) -> i32 {
+            i32::from(*key) - i32::from(*entry)
+        }
+        unsafe extern "win64" fn cmp_ctx(ctx: *mut u8, key: *const u8, entry: *const u8) -> i32 {
+            *ctx += 1;
+            cmp(key, entry)
+        }
+        unsafe {
+            let mut count_bytes = [0xccu8; 6];
+            let count = count_bytes.as_mut_ptr().add(1).cast::<u32>();
+            count.write_unaligned(2);
+            let mut storage = [1u8, 10, 2, 20, 0, 0, 0xff];
+            let base = storage.as_mut_ptr();
+            let cmp = cmp as *const () as usize;
+            let key = [3u8, 30];
+            assert!(_lfind(key.as_ptr(), base, count, 2, cmp).is_null());
+            assert_eq!(_lsearch(key.as_ptr(), base, count, 2, cmp), base.add(4));
+            assert_eq!(_lsearch(key.as_ptr(), base, count, 2, cmp), base.add(4));
+            assert_eq!(count.read_unaligned(), 3);
+            assert_eq!(storage, [1, 10, 2, 20, 3, 30, 0xff]);
+            let mut calls = 0u8;
+            let found = _lfind_s(key.as_ptr(), base, count, 2, cmp_ctx as *const () as usize,
+                                 (&mut calls as *mut u8).cast());
+            assert_eq!(found, base.add(4));
+            assert_eq!(calls, 3);
+            assert_eq!((count_bytes[0], count_bytes[5]), (0xcc, 0xcc));
+        }
+    }
+
+    #[test]
+    fn win64_integer_widths_and_unaligned_locale_outputs() {
+        unsafe {
+            let locale = std::ptr::null_mut();
+            let mut storage = [0xccu8; 28];
+            let wide = storage.as_mut_ptr().add(1).cast::<u16>();
+            for (i, c) in "-１２３x\0".encode_utf16().enumerate() {
+                wide.add(i).write_unaligned(c);
+            }
+            let mut end_buf = [0xccu8; 10];
+            let end = end_buf.as_mut_ptr().add(1).cast::<*const u16>();
+            assert_eq!(_wcstoimax_l(wide, end, 10, locale), -123);
+            assert_eq!(end.read_unaligned(), wide.add(4).cast_const());
+            assert_eq!((end_buf[0], end_buf[9]), (0xcc, 0xcc));
+            assert_eq!(_ltow_s(i32::MIN, wide, 12, 10), 0);
+            for (i, c) in "-2147483648\0".encode_utf16().enumerate() {
+                assert_eq!(wide.add(i).read_unaligned(), c);
+            }
+            assert_eq!(_ultow_s(u32::MAX, wide, 9, 16), 0);
+            assert_eq!(_wcstoul_l(wide, end, 16, locale), u32::MAX);
+            assert_eq!(end.read_unaligned(), wide.add(8).cast_const());
+            assert_eq!((storage[0], storage[25]), (0xcc, 0xcc));
+            errno::set(0);
+            assert_eq!(_strtol_l(b"-2147483649\0".as_ptr(), std::ptr::null_mut(), 10, locale), i32::MIN);
+            assert_eq!(errno::get(), ERANGE);
+            errno::set(0);
+            let decimal = b"18446744073709551616000!\0";
+            let mut stop = std::ptr::null();
+            assert_eq!(_strtoumax_l(decimal.as_ptr(), &mut stop, 10, locale), u64::MAX);
+            assert_eq!(stop.read(), b'!');
+            assert_eq!(errno::get(), ERANGE);
+        }
+    }
+
+    #[test]
+    fn atof_outputs_report_range_without_overwriting_errno() {
+        unsafe {
+            let mut storage = [0xddu8; 10];
+            let out = storage.as_mut_ptr().add(1).cast::<f64>();
+            errno::set(123);
+            assert_eq!(_atodbl(out, b"12.25\0".as_ptr()), 0);
+            assert_eq!(out.read_unaligned(), 12.25);
+            assert_eq!(_atodbl(out, b"1e400\0".as_ptr()), 3);
+            assert_eq!(out.read_unaligned(), f64::INFINITY);
+            assert_eq!(_atodbl(out, b"-1e-400\0".as_ptr()), 4);
+            assert_eq!(out.read_unaligned().to_bits(), (-0.0f64).to_bits());
+            assert_eq!(_atoflt(out.cast(), b"1e100\0".as_ptr()), 3);
+            assert_eq!(out.cast::<f32>().read_unaligned(), f32::INFINITY);
+            assert_eq!(errno::get(), 123);
+            assert_eq!((storage[0], storage[9]), (0xdd, 0xdd));
+        }
+    }
+
     #[test]
     fn strtol_family() {
         unsafe {

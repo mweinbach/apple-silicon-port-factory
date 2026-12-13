@@ -1063,3 +1063,260 @@ fn query_headers_number_systemtime_multi_index_coalesce_raw_and_custom() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn internet_time_uses_byte_capacities_and_accepts_legacy_dates() {
+    unsafe {
+        let mut raw = [0xccu8; 18];
+        let st = raw.as_mut_ptr().add(1).cast::<SYSTEMTIME>();
+        let expected = "Fri, 07 Jan 2005 12:06:35 GMT";
+        for input in [
+            "Fri, 07 Jan 2005 12:06:35 GMT",
+            "5, 07-01-2005 12:06:35 UTC",
+            "Fri Jan 7 12:06:35 2005",
+            " fri 7 Jan 05 12 06 35",
+        ] {
+            let a = std::ffi::CString::new(input).unwrap();
+            assert_eq!(InternetTimeToSystemTime(a.as_ptr().cast(), st, 0), TRUE);
+            let mut ansi = [0xa5u8; 31];
+            assert_eq!(InternetTimeFromSystemTime(st, 0, ansi.as_mut_ptr(), 29), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(ansi, [0xa5u8; 31]);
+            assert_eq!(InternetTimeFromSystemTimeA(st, 0, ansi.as_mut_ptr(), 30), TRUE);
+            assert_eq!(strings::from_ansi(ansi.as_ptr()), expected);
+            assert_eq!(ansi[30], 0xa5);
+            assert_eq!(InternetTimeToSystemTimeW(wide_z(input).as_ptr(), st, 0), TRUE);
+            let mut buf = [0xa5u8; 62];
+            let dst = buf.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(InternetTimeFromSystemTimeW(st, 0, dst, 59), FALSE);
+            assert_eq!(InternetTimeFromSystemTimeW(st, 0, dst, 60), TRUE);
+            assert_eq!(strings::read_wide_z(dst, 30), expected);
+            assert_eq!((buf[0], buf[61]), (0xa5, 0xa5));
+        }
+        for (year, expected) in [(79, 2079), (80, 1980), (100, 100)] {
+            let text = wide_z(&format!("Fri Jan 7 12:06:35 {year}"));
+            assert_eq!(InternetTimeToSystemTimeW(text.as_ptr(), st, 0), TRUE);
+            assert_eq!(st.read_unaligned().wYear, expected);
+        }
+        assert_eq!((raw[0], raw[17]), (0xcc, 0xcc));
+        assert_eq!(InternetTimeToSystemTimeW(std::ptr::null(), st, 0), FALSE);
+    }
+}
+
+#[test]
+fn winhttp_time_preserves_its_distinct_conversion_contract() {
+    unsafe {
+        let mut st = SYSTEMTIME::default();
+        let mut result = [0u16; 31];
+        assert_eq!(WinHttpTimeFromSystemTime(&st, result.as_mut_ptr()), FALSE);
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(WinHttpTimeToSystemTime(std::ptr::null(), &mut st), FALSE);
+        assert_eq!(WinHttpTimeToSystemTime(wide_z(" mon 28 jul 2008 10 05 52").as_ptr(), &mut st), TRUE);
+        assert_eq!(crate::teb::last_error(), 0);
+        assert_eq!(st.wMilliseconds, 0);
+        assert_eq!(WinHttpTimeFromSystemTime(&st, result.as_mut_ptr()), TRUE);
+        assert_eq!(strings::read_wide_z(result.as_ptr(), 31), "Mon, 28 Jul 2008 10:05:52 GMT");
+        assert_eq!(WinHttpTimeToSystemTime(wide_z("Sat, 14 Dec 2024").as_ptr(), &mut st), TRUE);
+        assert_eq!((st.wYear, st.wMonth, st.wDayOfWeek, st.wDay), (2024, 12, 6, 14));
+        assert_eq!(WinHttpTimeToSystemTime(wide_z("xyz").as_ptr(), &mut st), TRUE);
+        assert_eq!(st.wDayOfWeek, 7);
+    }
+}
+
+#[test]
+fn wine12_options_inherit_at_connection_and_request_boundaries() {
+    use super::state::{
+        WINHTTP_OPTION_AUTOLOGON_POLICY as POLICY, WINHTTP_OPTION_CONTEXT_VALUE as CONTEXT,
+        WINHTTP_OPTION_DECOMPRESSION as DECOMPRESSION, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT as HEADERS,
+        WINHTTP_OPTION_RECEIVE_TIMEOUT as BODY,
+    };
+    unsafe {
+        let set = |h, option, val: u32| {
+            let mut storage = [0u8; 5];
+            let p = storage.as_mut_ptr().add(1);
+            p.cast::<u32>().write_unaligned(val);
+            WinHttpSetOption(h, option, p, 4)
+        };
+        let get = |h, option| {
+            let mut storage = [0xa5u8; 10];
+            let p = storage.as_mut_ptr().add(1);
+            let len = p.add(4).cast::<u32>();
+            len.write_unaligned(4);
+            assert_eq!(WinHttpQueryOption(h, option, p, len), TRUE);
+            assert_eq!(len.read_unaligned(), 4);
+            assert_eq!((storage[0], storage[9]), (0xa5, 0xa5));
+            p.cast::<u32>().read_unaligned()
+        };
+        let null = std::ptr::null();
+        let session = WinHttpOpen(null, WINHTTP_ACCESS_TYPE_NO_PROXY, null, null, 0);
+        assert_ne!(session, 0);
+        assert_eq!(get(session, POLICY), 0);
+        assert_eq!(get(session, HEADERS), u32::MAX);
+        assert_eq!(set(session, POLICY, 2), TRUE);
+        assert_eq!(set(session, DECOMPRESSION, 3), TRUE);
+        let context = 0x1234_5678_9876_5432usize;
+        assert_eq!(WinHttpSetOption(session, CONTEXT, context.to_ne_bytes().as_ptr(), 8), TRUE);
+        let conn = WinHttpConnect(session, wide_z("example.invalid").as_ptr(), 80, 0);
+        assert_ne!(conn, 0);
+        assert_eq!(set(session, POLICY, 1), TRUE);
+        assert_eq!(set(session, HEADERS, 4321), TRUE);
+        assert_eq!(get(conn, HEADERS), 4321);
+        assert_eq!(get(conn, POLICY), 2);
+        assert_eq!(set(conn, POLICY, 0), FALSE);
+        assert_eq!(crate::teb::last_error(), ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
+        assert_eq!(WinHttpSetTimeouts(session, 0, -1, 6000, 1234), TRUE);
+        let req = WinHttpOpenRequest(conn, null, null, null, null, std::ptr::null(), 0);
+        assert_ne!(req, 0);
+        assert_eq!(get(req, BODY), 1234);
+        assert_eq!(get(req, POLICY), 2);
+        assert_eq!(set(session, HEADERS, 9876), TRUE);
+        assert_eq!(get(req, HEADERS), 4321);
+        assert_eq!(get(conn, HEADERS), 9876);
+        let mut ctx = [0u8; 8];
+        let mut size = 8;
+        assert_eq!(WinHttpQueryOption(req, CONTEXT, ctx.as_mut_ptr(), &mut size), TRUE);
+        assert_eq!(usize::from_ne_bytes(ctx), context);
+        assert_eq!(set(req, POLICY, 0), TRUE);
+        assert_eq!(get(req, POLICY), 0);
+        assert_eq!(get(conn, POLICY), 2);
+        assert_eq!(set(req, DECOMPRESSION, 4), FALSE);
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(set(req, 0xffff_ffff, 0), FALSE);
+        assert_eq!(crate::teb::last_error(), state::ERROR_WINHTTP_INVALID_OPTION);
+        // This implementation stages headers locally. No ReceiveResponse or
+        // transport operation is performed in this test.
+        let extra = wide_z("Accept-Encoding: custom");
+        assert_eq!(WinHttpSendRequest(req, extra.as_ptr(), u32::MAX, std::ptr::null(), 0, 0, 0), TRUE);
+        HANDLES.with(req, |h| {
+            let WinHttpHandle::Request(r) = h else { panic!("request handle") };
+            assert_eq!(find_header(&r.send_headers, "Accept-Encoding"), Some("gzip, deflate"));
+            assert_eq!(r.send_headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Accept-Encoding")).count(), 1);
+            assert_eq!(r.context, context);
+        }).unwrap();
+        for h in [req, conn, session] {
+            assert_eq!(WinHttpCloseHandle(h), TRUE);
+        }
+    }
+}
+
+#[test]
+fn response_decoding_is_bounded_and_preserves_wire_data_on_failure() {
+    use super::state::{HttpResponse, ERROR_WINHTTP_INVALID_SERVER_RESPONSE};
+    const DEFLATE: &[u8] = &[120, 156, 75, 73, 77, 206, 79, 73, 77, 81, 72, 202, 79, 169, 4, 0, 29, 201, 4, 151];
+    const GZIP: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 73, 77, 206, 79, 73, 77, 81, 72, 202, 79, 169,
+        4, 0, 129, 33, 111, 237, 12, 0, 0, 0,
+    ];
+    for (encoding, flag, bytes) in [("GZip", 1, GZIP), ("deflate", 2, DEFLATE)] {
+        let mut response = HttpResponse {
+            version: "HTTP/1.1".into(),
+            status_code: 200,
+            status_text: "OK".into(),
+            headers: vec![
+                ("Content-Encoding".into(), encoding.into()),
+                ("content-length".into(), bytes.len().to_string()),
+            ],
+            body: bytes.to_vec(),
+            read_pos: 0,
+        };
+        assert_eq!(http::decode_response(&mut response, flag ^ 3, 12), Ok(()));
+        assert_eq!(response.body, bytes);
+        assert_eq!(http::decode_response(&mut response, flag, 11), Err(14));
+        assert_eq!(response.body, bytes);
+        assert!(find_header(&response.headers, "Content-Length").is_some());
+        response.body.pop();
+        assert_eq!(http::decode_response(&mut response, flag, 12), Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE));
+        assert_eq!(response.body, &bytes[..bytes.len() - 1]);
+        response.body = bytes.to_vec();
+        assert_eq!(http::decode_response(&mut response, flag, 12), Ok(()));
+        assert_eq!(response.body, b"decoded body");
+        assert_eq!(find_header(&response.headers, "Content-Length"), None);
+        assert_eq!(find_header(&response.headers, "Content-Encoding"), Some(encoding));
+    }
+}
+
+#[test]
+fn wininet_extended_reads_and_seeks_share_the_buffered_http_cursor() {
+    use crate::misc::wininet::{InternetReadFileExA, InternetReadFileExW, InternetSetFilePointer};
+    use std::ptr::{null, null_mut};
+    unsafe {
+        let session = WinHttpOpen(null(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), 0);
+        let conn = WinHttpConnect(session, wide_z("example.invalid").as_ptr(), 80, 0);
+        let open = |flags| {
+            let req = HttpOpenRequestA(conn, null(), null(), null(), null(), null(), flags, 0);
+            assert_ne!(req, 0);
+            HANDLES.with_mut(req, |handle| {
+                let WinHttpHandle::Request(request) = handle else { unreachable!() };
+                request.response = Some(state::HttpResponse {
+                    version: "HTTP/1.1".into(), status_code: 200, status_text: "OK".into(),
+                    headers: vec![("Content-Length".into(), "6".into())], body: b"abcdef".to_vec(), read_pos: 0,
+                });
+            }).unwrap();
+            req
+        };
+        let request = open(0);
+        let no_cache = open(0x0400_0000);
+        assert_eq!(InternetSetFilePointer(no_cache, 0, null_mut(), 0, 0), u32::MAX);
+        assert_eq!(crate::teb::last_error(), 12016);
+        let mut bytes = [0xa5u8; 58];
+        let buffers = bytes.as_mut_ptr().add(1);
+        let mut body = [0u8; 8];
+        let length = buffers.add(40).cast::<u32>();
+        assert_eq!(InternetReadFileExW(request, null_mut(), 0, 0), FALSE);
+        assert_eq!(InternetReadFileExA(request, buffers, 0, 0), FALSE);
+        buffers.cast::<u32>().write_unaligned(56);
+        buffers.add(32).cast::<*mut u8>().write_unaligned(body.as_mut_ptr());
+        length.write_unaligned(2);
+        assert_eq!(InternetReadFileExA(request, buffers, 8, 0), TRUE);
+        assert_eq!(&body[..2], b"ab");
+        assert_eq!(InternetSetFilePointer(request, -1, null_mut(), 1, 0), 1);
+        assert_eq!(InternetSetFilePointer(request, -2, null_mut(), 1, 0), u32::MAX);
+        assert_eq!(crate::teb::last_error(), 131);
+        assert_eq!(InternetReadFileExW(request, buffers, 4, 0), TRUE);
+        assert_eq!(&body[..2], b"bc");
+        assert_eq!(InternetSetFilePointer(request, -1, null_mut(), 2, 0), 5);
+        assert_eq!(InternetReadFileExA(request, buffers, 0, 0), TRUE);
+        assert_eq!(length.read_unaligned(), 1);
+        assert_eq!(body[0], b'f');
+        let mut high_buf = [0xa5u8; 6];
+        let high = high_buf.as_mut_ptr().add(1).cast::<i32>();
+        high.write_unaligned(1);
+        assert_eq!(InternetSetFilePointer(request, -1, high, 0, 0), u32::MAX);
+        assert_eq!(crate::teb::last_error(), 0);
+        assert_eq!(high.read_unaligned(), 1);
+        assert_eq!(InternetReadFileExW(request, buffers, 1, 0), TRUE);
+        assert_eq!(length.read_unaligned(), 0);
+        assert_eq!((bytes[0], bytes[57]), (0xa5, 0xa5));
+        assert!(bytes[45..57].iter().all(|&ch| ch == 0xa5));
+        assert_eq!((high_buf[0], high_buf[5]), (0xa5, 0xa5));
+        for handle in [no_cache, request, conn, session] { assert_eq!(InternetCloseHandle(handle), TRUE); }
+    }
+}
+
+#[test]
+fn explicit_proxy_offline_and_non_http_modes_never_fall_back_to_direct_transport() {
+    use std::ptr::null;
+    unsafe {
+        let proxy = c"proxy.invalid".as_ptr().cast::<u8>();
+        assert_eq!(InternetOpenA(null(), 3, proxy, null(), 0), 0);
+        assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+        assert_eq!(InternetOpenW(null(), 1, null(), null(), 0x0100_0000), 0);
+        assert_eq!(crate::teb::last_error(), 12163);
+        assert_eq!(WinHttpOpen(null(), 3, wide_z("proxy.invalid").as_ptr(), null(), 0), 0);
+        assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+        let session = InternetOpenA(null(), 1, null(), null(), 0);
+        assert_ne!(session, 0);
+        assert_eq!(InternetConnectA(session, proxy, 21, null(), null(), 1, 0, 0), 0);
+        assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+        let conn = InternetConnectA(session, proxy, 80, null(), null(), 3, 0, 0);
+        assert_ne!(conn, 0);
+        assert_eq!(HttpOpenRequestA(conn, null(), null(), null(), null(), null(), 0x0100_0000, 0), 0);
+        assert_eq!(crate::teb::last_error(), err::ERROR_FILE_NOT_FOUND);
+        assert_eq!(InternetCloseHandle(conn), TRUE);
+        assert_eq!(InternetCloseHandle(session), TRUE);
+    }
+    let mut headers: Vec<_> = ["aUThorization", "PROXY-authorization", "Cookie", "cookie2", "Host", "Accept"]
+        .iter().map(|&name| (name.to_owned(), String::new())).collect();
+    http::strip_origin_headers(&mut headers);
+    assert_eq!(headers, vec![("Accept".to_owned(), String::new())]);
+}

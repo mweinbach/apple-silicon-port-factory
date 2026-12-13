@@ -261,6 +261,9 @@ fn resize_icon_data(icon: &mut IconData, new_w: u32, new_h: u32) {
         icon.x_hotspot = scale_hot(icon.x_hotspot, src_w, dst_w);
         icon.y_hotspot = scale_hot(icon.y_hotspot, src_h, dst_h);
     }
+    if let Some(xor) = icon.mono_xor.as_mut() {
+        *xor = icon_api::scale_plane(xor, sw, sh, dw, dh);
+    }
     icon.width = dst_w;
     icon.height = dst_h;
     icon.bgra_pixels = new_bgra;
@@ -383,6 +386,7 @@ fn load_cursor_impl(inst: usize, name: *const u16, ansi: bool, cx: i32, cy: i32,
             entry.bpp,
             shared,
         ) {
+            icon_data.origin = Some(icon_api::Origin::new(inst, &res_id));
             icon_data.x_hotspot = x_hot;
             icon_data.y_hotspot = y_hot;
             let target_w = if want_w > 0 { want_w } else { icon_data.width };
@@ -437,11 +441,26 @@ const RT_GROUP_ICON: u16 = 14;
 const LR_DEFAULTSIZE: u32 = 0x0040;
 const LR_SHARED: u32 = 0x8000;
 
+mod icon_api;
+mod image_file;
+pub use image_file::{LoadCursorFromFileA, LoadCursorFromFileW};
+// @exports LoadCursorFromFileA LoadCursorFromFileW
+pub use crate::misc::gdi32::{DrawIcon, DrawIconEx};
+// @exports DrawIcon DrawIconEx
+pub use icon_api::{CreateIconFromResource, GetIconInfoExA, GetIconInfoExW, LookupIconIdFromDirectory, LookupIconIdFromDirectoryEx};
+// @exports CreateIconFromResource GetIconInfoExA GetIconInfoExW LookupIconIdFromDirectory LookupIconIdFromDirectoryEx
+
 const SYSTEM_ICON_BASE: usize = 0x0008_0000;
 static NEXT_ICON: AtomicUsize = AtomicUsize::new(0x0008_8000);
 
 #[derive(Clone, Debug)]
 struct IconData {
+    origin: Option<icon_api::Origin>,
+    // A synthesized opacity byte is not a source alpha channel.
+    alpha: bool,
+    // GDI needs the exact XOR bit even for screen-invert pixels that
+    // NSCursor can only show as opaque black.
+    mono_xor: Option<Vec<u8>>,
     f_icon: bool,
     x_hotspot: u32,
     y_hotspot: u32,
@@ -463,6 +482,111 @@ struct IconData {
 fn icons() -> &'static Mutex<HashMap<usize, IconData>> {
     static I: std::sync::OnceLock<Mutex<HashMap<usize, IconData>>> = std::sync::OnceLock::new();
     I.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Take a coherent copy for DrawIconEx. Release the icon lock before
+/// touching the destination DC. Stock shapes have no guest raster data.
+pub(crate) fn icon_frame(handle: usize) -> Option<(u32, u32, Vec<u8>, Vec<u8>, u16)> {
+    if (SYSTEM_ICON_BASE..SYSTEM_ICON_BASE + 0x8000).contains(&handle) {
+        return None;
+    }
+    let table = icons().lock().unwrap_or_else(|e| e.into_inner());
+    let icon = table.get(&handle)?;
+    let mut color = icon.bgra_pixels.clone();
+    if let Some(xor) = &icon.mono_xor {
+        let width = icon.width as usize;
+        let stride = width.div_ceil(16) * 2;
+        for (i, px) in color.chunks_exact_mut(4).enumerate() {
+            let x = i % width;
+            let white = xor[(i / width) * stride + x / 8] & (0x80 >> (x % 8)) != 0;
+            px[..3].fill(if white { 255 } else { 0 });
+        }
+    }
+    let depth = if icon.bpp == 32 && !icon.alpha { 24 } else { icon.bpp };
+    Some((icon.width, icon.height, color, icon.and_mask.clone(), depth))
+}
+
+// COMCTL32 ordinal 414 takes two optional in/out HICONs. Validate both
+// before changing either. Preserve private handle identity and copy shared
+// resources so other windows and the LR_SHARED cache keep their originals.
+pub(crate) fn mirror_icon_pair(mut handles: [usize; 2]) -> Option<[usize; 2]> {
+    if handles == [0, 0] {
+        return None;
+    }
+    let mut table = icons().lock().unwrap_or_else(|e| e.into_inner());
+    for &handle in &handles {
+        if handle == 0 {
+            continue;
+        }
+        // Stock icons are drawn by the native UI without a decoded pixel source.
+        if (SYSTEM_ICON_BASE..SYSTEM_ICON_BASE + 0x8000).contains(&handle) {
+            return None;
+        }
+        let icon = table.get(&handle)?;
+        let (w, h) = (icon.width as usize, icon.height as usize);
+        let mask_stride = ((w + 15) & !15) / 8;
+        if !icon.f_icon || w == 0 || h == 0
+            || icon.bgra_pixels.len() != w.checked_mul(h)?.checked_mul(4)?
+            || icon.and_mask.len() != mask_stride.checked_mul(h)?
+        {
+            return None;
+        }
+    }
+    let original = handles;
+    for (i, &handle) in original.iter().enumerate() {
+        if handle == 0 {
+            continue;
+        }
+        if i == 1 && handle == original[0] {
+            handles[1] = handles[0];
+            break;
+        }
+        if table[&handle].shared {
+            let mut copy = table[&handle].clone();
+            copy.shared = false;
+            handles[i] = NEXT_ICON.fetch_add(4, Ordering::Relaxed);
+            table.insert(handles[i], copy);
+        }
+        let icon = table.get_mut(&handles[i]).unwrap();
+        let w = icon.width as usize;
+        let mask_stride = ((w + 15) & !15) / 8;
+        for (row, mask) in icon.bgra_pixels.chunks_exact_mut(w * 4)
+            .zip(icon.and_mask.chunks_exact_mut(mask_stride))
+        {
+            // The mask is MSB-first and has 16-bit row padding. Reflect
+            // exactly the visible columns, including the fourth BGRA byte.
+            for x in 0..w / 2 {
+                let other = w - x - 1;
+                for c in 0..4 {
+                    row.swap(x * 4 + c, other * 4 + c);
+                }
+                let a = 0x80 >> (x % 8);
+                let b = 0x80 >> (other % 8);
+                if (mask[x / 8] & a != 0) != (mask[other / 8] & b != 0) {
+                    mask[x / 8] ^= a;
+                    mask[other / 8] ^= b;
+                }
+            }
+        }
+        if let Some(xor) = &mut icon.mono_xor {
+            for row in xor.chunks_exact_mut(mask_stride) {
+                for x in 0..w / 2 {
+                    let other = w - x - 1;
+                    let a = 0x80 >> (x % 8);
+                    let b = 0x80 >> (other % 8);
+                    if (row[x / 8] & a != 0) != (row[other / 8] & b != 0) {
+                        row[x / 8] ^= a;
+                        row[other / 8] ^= b;
+                    }
+                }
+            }
+        }
+        // Never hand an old PNG or DIB to a renderer after reflection.
+        icon.is_png = false;
+        icon.raw_data.clear();
+        icon.origin = None;
+    }
+    Some(handles)
 }
 
 /// Decoded icon representation handed to the native UI backend for `STATIC` (`SS_ICON`) controls.
@@ -502,6 +626,7 @@ pub fn icon_payload(hicon: usize) -> Option<IconPayload> {
     }
 }
 
+#[derive(Clone, Debug)]
 enum IconResId {
     Int(u16),
     Str(String),
@@ -536,6 +661,9 @@ fn make_solid_icon(width: u32, height: u32, shared: bool) -> IconData {
     let and_stride = (((w as usize) + 15) & !15) / 8;
     let and_mask = vec![0u8; and_stride * (h as usize)];
     IconData {
+        origin: None,
+        alpha: true,
+        mono_xor: None,
         f_icon: true,
         x_hotspot: w / 2,
         y_hotspot: h / 2,
@@ -972,6 +1100,9 @@ fn decode_icon_resource_bytes(
             return None;
         };
         return Some(IconData {
+            origin: None,
+            alpha: true,
+            mono_xor: None,
             f_icon,
             x_hotspot: dec_w / 2,
             y_hotspot: dec_h / 2,
@@ -1036,6 +1167,10 @@ fn decode_icon_resource_bytes(
     let and_off = xor_off.saturating_add(xor_bytes);
     let dib_and_stride = ((w_u.saturating_add(31)) & !31) / 8;
 
+    // Invalid or truncated color planes cannot be recovered from an AND mask.
+    if and_off > bytes.len() || !matches!(bpp, 1 | 4 | 8 | 24 | 32) {
+        return None;
+    }
     let ddb_and_stride = ((w_u.saturating_add(15)) & !15) / 8;
     let mut and_mask = vec![0u8; ddb_and_stride.saturating_mul(h_u)];
     let has_and = and_off.saturating_add(dib_and_stride.saturating_mul(h_u)) <= bytes.len();
@@ -1050,11 +1185,15 @@ fn decode_icon_resource_bytes(
     }
 
     let mut bgra = vec![0u8; w_u.saturating_mul(h_u).saturating_mul(4)];
+    let mut any_alpha = false;
+    let mut mono_xor = (bpp == 1).then(|| vec![0; ddb_and_stride * h_u]);
     if xor_off.saturating_add(xor_bytes) <= bytes.len() {
-        let mut any_alpha = false;
         for y in 0..h_u {
             let src_row = if top_down { y } else { h_u - 1 - y };
             let row = &bytes[xor_off + src_row * xor_stride..xor_off + (src_row + 1) * xor_stride];
+            if let Some(xor) = &mut mono_xor {
+                xor[y * ddb_and_stride..(y + 1) * ddb_and_stride].copy_from_slice(&row[..ddb_and_stride]);
+            }
             for x in 0..w_u {
                 let and_bit = if has_and {
                     (and_mask[y * ddb_and_stride + x / 8] >> (7 - (x % 8))) & 1
@@ -1134,6 +1273,9 @@ fn decode_icon_resource_bytes(
     }
 
     Some(IconData {
+        origin: None,
+        alpha: bpp == 32 && any_alpha,
+        mono_xor,
         f_icon,
         x_hotspot: width / 2,
         y_hotspot: height / 2,
@@ -1233,6 +1375,7 @@ fn load_icon_impl(inst: usize, name: *const u16, ansi: bool, cx: i32, cy: i32, f
                 entry.bpp,
                 shared,
             ) {
+                icon_data.origin = Some(icon_api::Origin::new(inst, &res_id));
                 let target_w = if want_w > 0 { want_w } else { icon_data.width };
                 let target_h = if want_h > 0 { want_h } else { icon_data.height };
                 resize_icon_data(&mut icon_data, target_w, target_h);
@@ -2001,36 +2144,14 @@ pub unsafe extern "win64" fn CreateIconIndirect(info: *const ICONINFO) -> usize 
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
-    let ii = info.read_unaligned();
-    let mut width = 32u32;
-    let mut height = 32u32;
-    let mut bpp = 32u16;
-    let probe_bm = if ii.hbm_color != 0 { ii.hbm_color } else { ii.hbm_mask };
-    if probe_bm != 0 {
-        let mut bm_buf = [0u8; 32];
-        if crate::misc::gdi32::GetObjectW(probe_bm, 32, bm_buf.as_mut_ptr()) >= 20 {
-            let bw = i32::from_le_bytes([bm_buf[4], bm_buf[5], bm_buf[6], bm_buf[7]]).unsigned_abs();
-            let bh = i32::from_le_bytes([bm_buf[8], bm_buf[9], bm_buf[10], bm_buf[11]]).unsigned_abs();
-            let bb = u16::from_le_bytes([bm_buf[18], bm_buf[19]]);
-            if bw > 0 && bh > 0 {
-                width = bw;
-                height = if ii.hbm_color == 0 && bh >= 2 { bh / 2 } else { bh };
-            }
-            if bb > 0 {
-                bpp = bb;
-            }
-        }
+    if crate::kernel32::memory::inaccessible(info as usize, std::mem::size_of::<ICONINFO>(), false).is_some() {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
     }
-    let mut icon = make_solid_icon(width, height, false);
-    icon.f_icon = ii.f_icon != 0;
-    icon.x_hotspot = ii.x_hotspot;
-    icon.y_hotspot = ii.y_hotspot;
-    icon.bpp = bpp;
-    let shape = shape_from_icon_data(&icon);
-    let hc = NEXT_CUSTOM.fetch_add(4, Ordering::Relaxed);
-    cursors().lock().unwrap().insert(hc, Cursor { shape });
-    icons().lock().unwrap().insert(hc, icon);
-    hc
+    icon_api::from_bitmaps(&info.read_unaligned()).unwrap_or_else(|| {
+        set_error(e::INVALID_PARAMETER);
+        0
+    })
 }
 
 pub unsafe extern "win64" fn GetIconInfo(hicon: usize, out: *mut ICONINFO) -> BOOL {
@@ -2042,13 +2163,25 @@ pub unsafe extern "win64" fn GetIconInfo(hicon: usize, out: *mut ICONINFO) -> BO
     if let Some(icon) = maybe_icon {
         let w = icon.width.max(1);
         let h = icon.height.max(1);
-        let mask_ptr = if icon.and_mask.is_empty() {
-            std::ptr::null()
+        let (hbm_mask, hbm_color) = if let Some(xor) = icon.mono_xor {
+            let mut both = icon.and_mask;
+            both.extend_from_slice(&xor);
+            (crate::misc::gdi32::CreateBitmap(w as i32, 2 * h as i32, 1, 1, both.as_ptr()), 0)
         } else {
-            icon.and_mask.as_ptr()
+            let mask = crate::misc::gdi32::CreateBitmap(w as i32, h as i32, 1, 1, icon.and_mask.as_ptr());
+            let mut pixels = icon.bgra_pixels;
+            if !icon.alpha && icon.bpp == 32 {
+                for p in pixels.chunks_exact_mut(4) {
+                    p[3] = 0;
+                }
+            }
+            (mask, create_icon_color_dib(w, h, &pixels))
         };
-        let hbm_mask = crate::misc::gdi32::CreateBitmap(w as i32, h as i32, 1, 1, mask_ptr);
-        let hbm_color = create_icon_color_dib(w, h, &icon.bgra_pixels);
+        if hbm_mask == 0 || (icon.bpp != 1 && hbm_color == 0) {
+            if hbm_mask != 0 { crate::misc::gdi32::DeleteObject(hbm_mask); }
+            if hbm_color != 0 { crate::misc::gdi32::DeleteObject(hbm_color); }
+            return FALSE;
+        }
         std::ptr::write_unaligned(
             out,
             ICONINFO {
@@ -2116,71 +2249,27 @@ pub unsafe extern "win64" fn CreateIcon(
     _inst: HINSTANCE,
     w: i32,
     h: i32,
-    _planes: u8,
+    planes: u8,
     bpp: u8,
     and: *const u8,
-    _xor: *const u8,
+    xor: *const u8,
 ) -> usize {
-    if w <= 0 || h <= 0 {
+    icon_api::from_planes(w, h, planes, bpp, and, xor).unwrap_or_else(|| {
         set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let mut icon = make_solid_icon(w as u32, h as u32, false);
-    icon.bpp = if bpp != 0 { bpp as u16 } else { 32 };
-    if !and.is_null() {
-        let stride = (((w as usize) + 15) & !15) / 8;
-        let len = stride.saturating_mul(h as usize);
-        icon.and_mask = std::slice::from_raw_parts(and, len).to_vec();
-    }
-    let hc = NEXT_ICON.fetch_add(4, Ordering::Relaxed);
-    icons().lock().unwrap().insert(hc, icon);
-    hc
+        0
+    })
 }
 
 pub unsafe extern "win64" fn CreateIconFromResourceEx(
     bits: *const u8,
     size: u32,
     f_icon: BOOL,
-    _ver: u32,
+    version: u32,
     cx: i32,
     cy: i32,
     flags: u32,
 ) -> usize {
-    if bits.is_null() || size == 0 {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let slice = std::slice::from_raw_parts(bits, size as usize);
-    let fw = if cx > 0 { cx as u32 } else { 32 };
-    let fh = if cy > 0 { cy as u32 } else { 32 };
-    let want_w = if cx > 0 {
-        cx as u32
-    } else if (flags & LR_DEFAULTSIZE) != 0 {
-        32
-    } else {
-        0
-    };
-    let want_h = if cy > 0 {
-        cy as u32
-    } else if (flags & LR_DEFAULTSIZE) != 0 {
-        32
-    } else {
-        0
-    };
-    let shared = (flags & LR_SHARED) != 0;
-    let mut icon = decode_icon_resource_bytes(slice, f_icon != 0, fw, fh, 32, shared)
-        .unwrap_or_else(|| {
-            let mut m = make_solid_icon(fw, fh, shared);
-            m.f_icon = f_icon != 0;
-            m.raw_data = slice.to_vec();
-            m
-        });
-    let target_w = if want_w > 0 { want_w } else { icon.width };
-    let target_h = if want_h > 0 { want_h } else { icon.height };
-    resize_icon_data(&mut icon, target_w, target_h);
-    let hc = NEXT_ICON.fetch_add(4, Ordering::Relaxed);
-    icons().lock().unwrap().insert(hc, icon);
-    hc
+    icon_api::from_resource(bits, size, f_icon, version, cx, cy, flags)
 }
 
 pub unsafe extern "win64" fn LoadImageW(
@@ -2191,15 +2280,16 @@ pub unsafe extern "win64" fn LoadImageW(
     cy: i32,
     flags: u32,
 ) -> usize {
+    if flags & 0x10 != 0 && matches!(ty, 1 | 2) {
+        return image_file::load(name.cast(), false, ty == 1, cx, cy, flags);
+    }
     match ty {
+        0 => icon_api::load_bitmap(inst as usize, name, false, cx, cy, flags),
         1 => load_icon_impl(inst as usize, name, false, cx, cy, flags),   // IMAGE_ICON
         2 => load_cursor_impl(inst as usize, name, false, cx, cy, flags), // IMAGE_CURSOR
         _ => {
-            let icon = make_solid_icon(cx.max(1) as u32, cy.max(1) as u32, (flags & LR_SHARED) != 0);
-            let shape = shape_from_icon_data(&icon);
-            let hc = NEXT_CUSTOM.fetch_add(4, Ordering::Relaxed);
-            cursors().lock().unwrap().insert(hc, Cursor { shape });
-            hc
+            set_error(e::INVALID_PARAMETER);
+            0
         }
     }
 }
@@ -2212,15 +2302,16 @@ pub unsafe extern "win64" fn LoadImageA(
     cy: i32,
     flags: u32,
 ) -> usize {
+    if flags & 0x10 != 0 && matches!(ty, 1 | 2) {
+        return image_file::load(name.cast(), true, ty == 1, cx, cy, flags);
+    }
     match ty {
+        0 => icon_api::load_bitmap(inst as usize, name.cast(), true, cx, cy, flags),
         1 => load_icon_impl(inst as usize, name as *const u16, true, cx, cy, flags),
         2 => load_cursor_impl(inst as usize, name as *const u16, true, cx, cy, flags),
         _ => {
-            let icon = make_solid_icon(cx.max(1) as u32, cy.max(1) as u32, (flags & LR_SHARED) != 0);
-            let shape = shape_from_icon_data(&icon);
-            let hc = NEXT_CUSTOM.fetch_add(4, Ordering::Relaxed);
-            cursors().lock().unwrap().insert(hc, Cursor { shape });
-            hc
+            set_error(e::INVALID_PARAMETER);
+            0
         }
     }
 }
@@ -2286,6 +2377,9 @@ pub unsafe extern "win64" fn CreateCursor(
     let x_hotspot = xhot.clamp(0, w - 1) as u32;
     let y_hotspot = yhot.clamp(0, h - 1) as u32;
     let icon = IconData {
+        origin: None,
+        alpha: false,
+        mono_xor: Some(x.to_vec()),
         f_icon: false,
         x_hotspot,
         y_hotspot,
@@ -2555,6 +2649,7 @@ pub unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> BOOL {
                         },
                         chars: Vec::new(),
                         ll_checked: false,
+                        injected: None,
                         seq: 0,
                     });
                 }
@@ -2879,6 +2974,280 @@ mod tests {
             SHOW_COUNT.store(prev_show, Ordering::Release);
             update_state();
         });
+    }
+
+    #[test]
+    fn icon_directory_ranking_handles_installed_depth_cursor_sizes_and_short_inputs() {
+        fn directory(ty: u16, entries: &[(u16, u16, u16, u16)]) -> Vec<u8> {
+            let mut v = vec![0xcc, 0, 0, ty as u8, 0, entries.len() as u8, 0];
+            for &(w,h,bits,id) in entries {
+                if ty == 1 {
+                    v.extend_from_slice(&[w as u8, h as u8, 0, 0]);
+                } else {
+                    v.extend_from_slice(&w.to_le_bytes());
+                    v.extend_from_slice(&h.to_le_bytes());
+                }
+                v.extend_from_slice(&1u16.to_le_bytes());
+                v.extend_from_slice(&bits.to_le_bytes());
+                v.extend_from_slice(&128u32.to_le_bytes());
+                v.extend_from_slice(&id.to_le_bytes());
+            }
+            v
+        }
+        unsafe {
+            let mut raw = directory(1, &[(16,16,32,11), (32,32,1,22), (32,32,32,33), (256,256,32,44)]);
+            let p = raw.as_mut_ptr().add(1);
+            assert_eq!(LookupIconIdFromDirectory(p, TRUE), 33);
+            assert_eq!(LookupIconIdFromDirectoryEx(p, TRUE, 32, 32, 1), 22);
+            assert_eq!(LookupIconIdFromDirectoryEx(p, TRUE, 24, 24, 0), 11);
+            assert_eq!(LookupIconIdFromDirectoryEx(p, TRUE, 240, 240, 0), 44);
+            p.write(1);
+            assert_eq!(LookupIconIdFromDirectory(p, TRUE), 0);
+            let cur = directory(2, &[(32,64,1,4), (16,32,32,5), (48,96,1,6)]);
+            let input = cur.as_ptr().add(1);
+            assert_eq!(LookupIconIdFromDirectory(input, FALSE), 4);
+            assert_eq!(LookupIconIdFromDirectoryEx(input, FALSE, 30, 30, 0), 5);
+            assert_eq!(LookupIconIdFromDirectoryEx(input, FALSE, 8, 8, 0), 5);
+            let short = crate::heap::alloc(6, true);
+            assert!(!short.is_null());
+            std::ptr::copy_nonoverlapping(input, short.cast(), 6);
+            assert_eq!(LookupIconIdFromDirectory(short.cast(), FALSE), 0);
+            assert!(crate::heap::free(short));
+            assert_eq!(LookupIconIdFromDirectory(usize::MAX as *const u8, FALSE), 0);
+        }
+    }
+
+    #[test]
+    fn resource_construction_rejects_truncation_and_preserves_cursor_hotspot() {
+        unsafe {
+            let mut raw = vec![1, 0, 2, 0];
+            let dib = build_dib_icon_32(4, 4, [13, 19, 29, 201]);
+            raw.extend_from_slice(&dib);
+            assert_eq!(CreateIconFromResourceEx(dib.as_ptr(), 44, TRUE, 0x30000, 4, 4, 0), 0);
+            assert_eq!(CreateIconFromResourceEx(dib.as_ptr(), dib.len() as u32, TRUE, 0x20000, 0, 0, 0), 0);
+            assert_eq!(CreateIconFromResourceEx(raw.as_ptr(), 3, FALSE, 0x30000, 0, 0, 0), 0);
+            assert_eq!(CreateIconFromResourceEx(raw.as_ptr(), u32::MAX, TRUE, 0x30000, 0, 0, 0), 0);
+            let cursor = CreateIconFromResourceEx(raw.as_ptr(), raw.len() as u32, FALSE, 0x30000, 0, 0, 0);
+            assert_ne!(cursor, 0);
+            let mut info = std::mem::zeroed();
+            assert_eq!(GetIconInfo(cursor, &mut info), TRUE);
+            assert_eq!((info.f_icon, info.x_hotspot, info.y_hotspot), (FALSE,1,2));
+            assert_eq!(&icon_frame(cursor).unwrap().2[..4], &[13,19,29,201]);
+            assert_eq!(crate::misc::gdi32::DeleteObject(info.hbm_color), TRUE);
+            assert_eq!(crate::misc::gdi32::DeleteObject(info.hbm_mask), TRUE);
+            assert_eq!(DestroyCursor(cursor), TRUE);
+            let default_size = CreateIconFromResource(dib.as_ptr(), dib.len() as u32, TRUE, 0x30000);
+            assert_ne!(default_size, 0);
+            let data = icons().lock().unwrap().remove(&default_size).unwrap();
+            assert_eq!((data.width, data.height), (32, 32));
+        }
+    }
+
+    #[test]
+    fn extended_icon_information_preserves_resource_names_and_writes_exact_win64_fields() {
+        let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let pe = build_test_pe_with_icons();
+        let module = pe.as_ptr() as HINSTANCE;
+        let named = crate::strings::to_wide_z("MAINICON");
+        unsafe {
+            let numeric = LoadImageW(module, 101 as LPCWSTR, 1, 16, 16, 0);
+            let textual = LoadImageW(module, named.as_ptr(), 1, 16, 16, 0);
+            let stock = LoadIconW(std::ptr::null_mut(), 32513 as LPCWSTR);
+            for (handle,id,name) in [(numeric,101,""),(textual,0,"MAINICON"),(stock,32513,"")] {
+                assert_ne!(handle, 0);
+                for wide in [true,false] {
+                    let size = if wide { 1080usize } else { 560 };
+                    let mut storage = vec![0xadu8; size + 2];
+                    let out = storage.as_mut_ptr().add(1);
+                    let api = if wide { GetIconInfoExW } else { GetIconInfoExA };
+                    out.cast::<u32>().write_unaligned(size as u32 - 1);
+                    assert_eq!(api(handle, out), FALSE);
+                    assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+                    assert!(storage[5..].iter().all(|&b| b == 0xad));
+                    out.cast::<u32>().write_unaligned(size as u32);
+                    assert_eq!(api(handle, out), TRUE);
+                    assert_eq!(out.add(4).cast::<i32>().read_unaligned(), TRUE);
+                    assert_eq!(out.add(32).cast::<u16>().read_unaligned(), id);
+                    let read = |offset| if wide {
+                        crate::strings::from_wide(out.add(offset).cast())
+                    } else { crate::strings::from_ansi(out.add(offset)) };
+                    assert_eq!(read(if wide {554} else {294}), name);
+                    if handle == stock {
+                        assert!(read(34).to_ascii_lowercase().ends_with("user32.dll"));
+                    }
+                    assert_eq!(storage[0], 0xad);
+                    assert_eq!(storage[size + 1], 0xad);
+                    for offset in [16,24] {
+                        let bitmap = out.add(offset).cast::<usize>().read_unaligned();
+                        assert_ne!(bitmap, 0);
+                        assert_eq!(crate::misc::gdi32::DeleteObject(bitmap), TRUE);
+                    }
+                }
+                assert_eq!(DestroyIcon(handle), TRUE);
+            }
+        }
+    }
+
+    #[test]
+    fn common_controls_mirror_color_mask_shared_and_aliased_icons_atomically() {
+        use crate::misc::comctl32_v6::MirrorIcon;
+        use std::ptr::null_mut;
+        unsafe {
+            for dll in ["comctl32.dll", "comctl32_v6.dll"] {
+                assert_eq!(crate::lookup_ordinal(dll, 414), Some(MirrorIcon as *const ()));
+            }
+            let mut dib = build_dib_icon_32(9, 2, [20, 30, 40, 50]);
+            // The color and AND planes in the source DIB are bottom-up.
+            dib[40..44].copy_from_slice(&[1, 2, 3, 101]);
+            dib[40 + 9 * 4..40 + 10 * 4].copy_from_slice(&[4, 5, 6, 102]);
+            dib[40 + 18 * 4] = 0x80;
+            dib[40 + 18 * 4 + 4] = 0x40;
+            let h = CreateIconFromResourceEx(dib.as_ptr(), dib.len() as u32, TRUE, 0x30000, 9, 2, 0);
+            assert_ne!(h, 0);
+            let initial = icons().lock().unwrap()[&h].clone();
+            let mut raw = [0x55u8; 10];
+            let slot = raw.as_mut_ptr().add(1).cast::<usize>();
+            slot.write_unaligned(h);
+            let mut bad = usize::MAX;
+            assert_eq!(MirrorIcon(slot, &mut bad), FALSE);
+            assert_eq!(MirrorIcon(null_mut(), null_mut()), FALSE);
+            assert_eq!(MirrorIcon(slot, raw.as_mut_ptr().add(2).cast()), FALSE);
+            assert_eq!(icons().lock().unwrap()[&h].bgra_pixels, initial.bgra_pixels);
+            assert_eq!(MirrorIcon(slot, slot), TRUE);
+            assert_eq!(slot.read_unaligned(), h);
+            assert_eq!((raw[0], raw[9]), (0x55, 0x55));
+            let mirrored = icons().lock().unwrap()[&h].clone();
+            assert_eq!(&mirrored.bgra_pixels[32..36], &[4, 5, 6, 102]);
+            assert_eq!(&mirrored.bgra_pixels[68..72], &[1, 2, 3, 101]);
+            assert_eq!(&mirrored.and_mask, &[1, 0, 0, 0x80]);
+            assert_eq!(MirrorIcon(null_mut(), slot), TRUE);
+            let restored = icons().lock().unwrap()[&h].clone();
+            assert_eq!(restored.bgra_pixels, initial.bgra_pixels);
+            assert_eq!(restored.and_mask, initial.and_mask);
+            icons().lock().unwrap().get_mut(&h).unwrap().shared = true;
+            let mut alias = h;
+            assert_eq!(MirrorIcon(slot, &mut alias), TRUE);
+            assert_ne!(alias, h);
+            assert_eq!(slot.read_unaligned(), alias);
+            assert_eq!(icons().lock().unwrap()[&alias].bgra_pixels, mirrored.bgra_pixels);
+            assert_eq!(icons().lock().unwrap()[&h].bgra_pixels, initial.bgra_pixels);
+            assert_eq!(DestroyIcon(alias), TRUE);
+            icons().lock().unwrap().get_mut(&h).unwrap().shared = false;
+            assert_eq!(DestroyIcon(h), TRUE);
+        }
+    }
+
+    fn static_image_file(kind: u16, images: &[(u8, u8, u16, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut file = vec![0; 6 + 16 * images.len()];
+        file[2..4].copy_from_slice(&kind.to_le_bytes());
+        file[4..6].copy_from_slice(&(images.len() as u16).to_le_bytes());
+        for (i, (w, h, x, y, payload)) in images.iter().enumerate() {
+            let at = 6 + 16 * i;
+            let offset = file.len() as u32;
+            file[at] = *w;
+            file[at + 1] = *h;
+            file[at + 4..at + 6].copy_from_slice(&x.to_le_bytes());
+            file[at + 6..at + 8].copy_from_slice(&y.to_le_bytes());
+            file[at + 8..at + 12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            file[at + 12..at + 16].copy_from_slice(&offset.to_le_bytes());
+            file.extend(payload);
+        }
+        file
+    }
+
+    #[test]
+    fn file_images_follow_vfs_select_frames_and_preserve_hotspots_and_pixels() {
+        use crate::misc::comctl32_v6 as lists;
+        let dir = std::env::temp_dir().join(format!("win32-file-cursor-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _mount = crate::path::tests::scoped_mount_for_test(r"Q:\file-cursor", &dir);
+        let small = [29, 42, 35, 255];
+        let big = [177, 55, 32, 255];
+        let bytes = static_image_file(2, &[
+            (8, 8, 1, 2, build_dib_icon_32(8, 8, small)),
+            (16, 16, 3, 5, build_dib_icon_32(16, 16, big)),
+        ]);
+        std::fs::write(dir.join("mouse.cur"), &bytes).unwrap();
+        let ansi = b"Q:\\file-cursor\\mouse.cur\0";
+        let wide = crate::strings::to_wide_z(r"Q:\file-cursor\mouse.cur");
+        let mut odd = vec![0u8; 1 + wide.len() * 2];
+        for (i, ch) in wide.iter().enumerate() {
+            odd[1 + i * 2..3 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        unsafe {
+            let a = LoadCursorFromFileA(ansi.as_ptr().cast());
+            let w = LoadCursorFromFileW(odd.as_ptr().add(1).cast());
+            let u = crate::misc::unicows::LoadCursorFromFileW(wide.as_ptr()) as usize;
+            assert_ne!(a, w);
+            for h in [a, w, u] {
+                assert_ne!(h, 0);
+                let data = icons().lock().unwrap()[&h].clone();
+                assert!(!data.f_icon && !data.shared);
+                assert_eq!((data.width, data.height), (32, 32));
+                assert_eq!((data.x_hotspot, data.y_hotspot), (6, 10));
+                assert_eq!(&data.bgra_pixels[..4], &big);
+                assert_eq!(DestroyCursor(h), TRUE);
+                assert!(!icons().lock().unwrap().contains_key(&h));
+            }
+            let h = LoadImageW(NULL, wide.as_ptr(), 2, 0, 0, 0x10 | LR_SHARED);
+            assert_ne!(h, 0);
+            let data = icons().lock().unwrap()[&h].clone();
+            assert_eq!((data.width, data.height, data.x_hotspot, data.y_hotspot), (8, 8, 1, 2));
+            assert_eq!(&data.bgra_pixels[..4], &small);
+            assert_eq!(DestroyCursor(h), TRUE);
+            assert!(!icons().lock().unwrap().contains_key(&h));
+
+            let ico = static_image_file(1, &[
+                (8, 8, 1, 32, build_dib_icon_32(8, 8, small)),
+                (16, 16, 1, 32, build_valid_png_rgba(16, 16, [32, 55, 177, 255])),
+            ]);
+            std::fs::write(dir.join("mouse.ico"), ico).unwrap();
+            let file = b"Q:\\file-cursor\\mouse.ico\0";
+            let h = LoadImageA(NULL, file.as_ptr().cast(), 1, 16, 16, 0x10);
+            assert_ne!(h, 0);
+            let info = icons().lock().unwrap()[&h].clone();
+            assert!(info.is_png && info.f_icon);
+            assert_eq!(&info.bgra_pixels[..4], &big);
+            assert_eq!(DestroyIcon(h), TRUE);
+            let list = lists::ImageList_LoadImageW(NULL, wide.as_ptr(), 0, 1, u32::MAX, 2, 0x10);
+            assert!(!list.is_null());
+            assert_eq!(lists::ImageList_GetImageCount(list), 1);
+            assert_eq!(lists::ImageList_Destroy(list), TRUE);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_images_reject_truncation_overflow_devices_and_bad_names() {
+        let dir = std::env::temp_dir().join(format!("win32-bad-cursor-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _mount = crate::path::tests::scoped_mount_for_test(r"Q:\bad-cursor", &dir);
+        let wide = crate::strings::to_wide_z(r"Q:\bad-cursor\bad.cur");
+        let file = dir.join("bad.cur");
+        let valid = static_image_file(2, &[(8, 8, 1, 2, build_dib_icon_32(8, 8, [4, 3, 2, 255]))]);
+        unsafe {
+            assert_eq!(LoadCursorFromFileW(std::ptr::null()), 0);
+            assert_eq!(LoadCursorFromFileW(5 as LPCWSTR), 0);
+            assert_eq!(LoadCursorFromFileA(usize::MAX as LPCSTR), 0);
+            assert_eq!(LoadCursorFromFileW(wide.as_ptr()), 0);
+            assert_eq!(crate::teb::last_error(), crate::types::err::ERROR_FILE_NOT_FOUND);
+            let nul = crate::strings::to_wide_z("NUL");
+            assert_eq!(LoadCursorFromFileW(nul.as_ptr()), 0);
+            for len in [0, 6, 7, 21, 22, valid.len() - 1] {
+                std::fs::write(&file, &valid[..len]).unwrap();
+                assert_eq!(LoadCursorFromFileW(wide.as_ptr()), 0, "length {len}");
+            }
+            for (at, bad) in [(14, u32::MAX), (18, u32::MAX), (18, 6), (18, 0)] {
+                let mut broken = valid.clone();
+                broken[at..at + 4].copy_from_slice(&bad.to_le_bytes());
+                std::fs::write(&file, broken).unwrap();
+                assert_eq!(LoadCursorFromFileW(wide.as_ptr()), 0);
+            }
+            std::fs::write(&file, b"RIFF\0\0\0\0ACON").unwrap();
+            assert_eq!(LoadCursorFromFileW(wide.as_ptr()), 0);
+            assert_eq!(crate::teb::last_error(), crate::types::err::ERROR_NOT_SUPPORTED);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn build_dib_icon_32(w: u32, h: u32, bgra_fill: [u8; 4]) -> Vec<u8> {

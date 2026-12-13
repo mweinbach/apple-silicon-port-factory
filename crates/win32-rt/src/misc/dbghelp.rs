@@ -3,6 +3,10 @@
 //! Backed by the loader's module table, the x64 `.pdata` unwinder (`crate::unwind`),
 //! an MSF 7.0 / CodeView C13 PDB line-table reader, and a full Windows `MDMP` writer.
 
+//! Module enumeration, unloading and search paths adapted from Wine 12.0-rc2
+//! dlls/dbghelp/{dbghelp.c,module.c}. Copyright 1993 Eric Youngdale,
+//! 2000-2007 Eric Pouech. LGPL-2.1-or-later.
+
 use crate::types::*;
 use crate::unwind::{Context, ExceptionRecord, RBP, RSP};
 use pe_image::RuntimeFunction;
@@ -14,6 +18,39 @@ use std::sync::{Mutex, OnceLock};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
+
+mod images;
+mod matching;
+pub(crate) use images::image_directory_data;
+pub use images::{
+    ExtensionApiVersion, GetTimestampForLoadedLibrary, ImageDirectoryEntryToData,
+    ImageDirectoryEntryToDataEx, ImageRvaToSection, ImageRvaToVa, ImagehlpApiVersion,
+    ImagehlpApiVersionEx, MiniDumpReadDumpStream,
+};
+pub use matching::{
+    SymMatchFileName, SymMatchFileNameW, SymMatchStringA, SymMatchStringA as SymMatchString,
+    SymMatchStringW,
+};
+// @exports ExtensionApiVersion GetTimestampForLoadedLibrary ImageDirectoryEntryToData
+// @exports ImageDirectoryEntryToDataEx ImageRvaToSection ImageRvaToVa ImagehlpApiVersion
+// @exports ImagehlpApiVersionEx MiniDumpReadDumpStream
+// @exports SymMatchFileName SymMatchFileNameW SymMatchString SymMatchStringA SymMatchStringW
+
+// Wine 12.0-rc2 dlls/dbghelp/dbghelp.spec forwards the undecorated Win64
+// names to their 64-bit counterparts. Keep identical addresses for callers
+// that pass our file and module routines back as StackWalk callbacks.
+pub use self::{
+    EnumerateLoadedModules64 as EnumerateLoadedModules, EnumerateLoadedModules64 as EnumerateLoadedModulesEx,
+    EnumerateLoadedModulesW64 as EnumerateLoadedModulesExW, StackWalk64 as StackWalk,
+    SymFunctionTableAccess64 as SymFunctionTableAccess, SymGetLineFromAddr64 as SymGetLineFromAddr,
+    SymGetModuleBase64 as SymGetModuleBase, SymGetModuleInfo64 as SymGetModuleInfo,
+    SymGetModuleInfoW64 as SymGetModuleInfoW, SymGetSymFromAddr64 as SymGetSymFromAddr,
+    SymLoadModule64 as SymLoadModule, SymEnumerateModules64 as SymEnumerateModules,
+    SymUnloadModule64 as SymUnloadModule,
+};
+// @exports EnumerateLoadedModules EnumerateLoadedModulesEx EnumerateLoadedModulesExW StackWalk
+// @exports SymFunctionTableAccess SymGetLineFromAddr SymGetModuleBase SymGetModuleInfo
+// @exports SymGetModuleInfoW SymGetSymFromAddr SymLoadModule SymEnumerateModules SymUnloadModule
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_INVALID_ADDRESS: u32 = 487;
@@ -126,48 +163,111 @@ pub unsafe extern "win64" fn ImageNtHeader(base: *mut c_void) -> *mut c_void {
     nt_addr as usize as *mut c_void
 }
 
-pub unsafe extern "win64" fn SymGetModuleBase64(process: HANDLE, addr: u64) -> u64 {
-    if let Some(b) = crate::try_loader().and_then(|l| l.module_from_address(addr as usize)) {
-        return b as u64;
+impl SymModule {
+    fn contains(&self, addr: u64) -> bool {
+        addr.checked_sub(self.base).is_some_and(|offset| offset < u64::from(self.size.max(1)))
     }
-    let tbl = sym_table().lock().unwrap();
-    if let Some(st) = tbl.get(&proc_key(process)) {
-        for m in &st.modules {
-            let end = m.base.saturating_add(m.size.max(1) as u64);
-            if addr >= m.base && addr < end {
-                return m.base;
-            }
+}
+
+pub unsafe extern "win64" fn SymGetModuleBase64(process: HANDLE, addr: u64) -> u64 {
+    // An initialized symbol session owns its own table. A module can remain
+    // loaded in the process after its symbols have been explicitly unloaded.
+    if let Some(st) = sym_table().lock().unwrap().get(&proc_key(process)) {
+        return st.modules.iter().find(|m| m.contains(addr)).map_or(0, |m| m.base);
+    }
+    // Preserve the loader callback used by StackWalk before SymInitialize.
+    crate::try_loader()
+        .and_then(|l| l.module_from_address(addr as usize))
+        .unwrap_or(0) as u64
+}
+
+fn default_symbol_path() -> String {
+    let mut path = String::from(".");
+    for key in ["_NT_SYMBOL_PATH", "_NT_ALT_SYMBOL_PATH"] {
+        if let Some(value) = crate::process::get_env(key).filter(|s| !s.is_empty()) {
+            path.push(';');
+            path.push_str(&value);
         }
     }
-    0
+    path
+}
+
+fn loaded_symbol_modules(process: HANDLE) -> Option<Vec<SymModule>> {
+    if process != crate::handles::CURRENT_PROCESS
+        && crate::handles::get_as::<crate::kernel32::process::ProcessObj>(process).is_none()
+    {
+        return None;
+    }
+    let loader = crate::try_loader()?;
+    Some(loader.loaded_modules().into_iter().map(|(base, size, path)| {
+        let module_name = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&path)
+            .trim_end_matches(".dll")
+            .trim_end_matches(".exe")
+            .to_string();
+        SymModule { base: base as u64, size, module_name, image_name: path }
+    }).collect())
 }
 
 fn init_sym_state(process: HANDLE, search_path: Option<String>, invade: bool) -> BOOL {
-    let mut st = SymState {
-        search_path: search_path.unwrap_or_else(|| ".".to_string()),
-        modules: Vec::new(),
+    if sym_table().lock().unwrap().contains_key(&proc_key(process)) {
+        return TRUE;
+    }
+    let modules = if invade {
+        let Some(modules) = loaded_symbol_modules(process) else {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
+        };
+        modules
+    } else {
+        Vec::new()
+    };
+    let st = SymState {
+        search_path: search_path.unwrap_or_else(default_symbol_path),
+        modules,
         pdb_lines: HashMap::new(),
     };
-    if invade {
-        if let Some(loader) = crate::try_loader() {
-            for (base, size, path) in loader.loaded_modules() {
-                let mod_name = path
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or(&path)
-                    .trim_end_matches(".dll")
-                    .trim_end_matches(".exe")
-                    .to_string();
-                st.modules.push(SymModule {
-                    base: base as u64,
-                    size,
-                    module_name: mod_name,
-                    image_name: path,
-                });
-            }
+    sym_table().lock().unwrap().entry(proc_key(process)).or_insert(st);
+    TRUE
+}
+
+pub unsafe extern "win64" fn SymRefreshModuleList(process: HANDLE) -> BOOL {
+    if !sym_table().lock().unwrap().contains_key(&proc_key(process)) {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    let Some(modules) = loaded_symbol_modules(process) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    let mut sessions = sym_table().lock().unwrap();
+    let Some(state) = sessions.get_mut(&proc_key(process)) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    // As in Wine's refresh, keep manual and previously seen modules.
+    for module in modules {
+        if !state.modules.iter().any(|current| current.base == module.base) {
+            state.modules.push(module);
         }
     }
-    sym_table().lock().unwrap().insert(proc_key(process), st);
+    TRUE
+}
+
+pub unsafe extern "win64" fn SymUnloadModule64(process: HANDLE, address: u64) -> BOOL {
+    let mut sessions = sym_table().lock().unwrap();
+    let Some(state) = sessions.get_mut(&proc_key(process)) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    let Some(index) = state.modules.iter().position(|m| m.contains(address)) else {
+        crate::teb::set_last_error(ERROR_MOD_NOT_FOUND);
+        return FALSE;
+    };
+    let module = state.modules.remove(index);
+    state.pdb_lines.remove(&module);
     TRUE
 }
 
@@ -188,7 +288,10 @@ pub unsafe extern "win64" fn SymInitializeW(
 }
 
 pub unsafe extern "win64" fn SymCleanup(process: HANDLE) -> BOOL {
-    sym_table().lock().unwrap().remove(&proc_key(process));
+    if sym_table().lock().unwrap().remove(&proc_key(process)).is_none() {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     TRUE
 }
 
@@ -201,12 +304,10 @@ pub unsafe extern "win64" fn SymGetSearchPath(
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    let path = sym_table()
-        .lock()
-        .unwrap()
-        .get(&proc_key(process))
-        .map(|s| s.search_path.clone())
-        .unwrap_or_else(|| ".".to_string());
+    let Some(path) = sym_table().lock().unwrap().get(&proc_key(process)).map(|s| s.search_path.clone()) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
     let bytes = path.as_bytes();
     let copy_n = bytes.len().min((search_path_len - 1) as usize);
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), search_path, copy_n);
@@ -223,33 +324,33 @@ pub unsafe extern "win64" fn SymGetSearchPathW(
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    let path = sym_table()
-        .lock()
-        .unwrap()
-        .get(&proc_key(process))
-        .map(|s| s.search_path.clone())
-        .unwrap_or_else(|| ".".to_string());
-    crate::strings::write_wide_trunc(&path, search_path, search_path_len as usize);
+    let Some(path) = sym_table().lock().unwrap().get(&proc_key(process)).map(|s| s.search_path.clone()) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    crate::strings::write_wide_z(search_path, search_path_len as usize, &path);
     TRUE
 }
 
-pub unsafe extern "win64" fn SymSetSearchPath(process: HANDLE, search_path: LPCSTR) -> BOOL {
-    let s = crate::strings::from_ansi_opt(search_path).unwrap_or_default();
+fn set_symbol_path(process: HANDLE, path: Option<String>) -> BOOL {
+    let path = path.unwrap_or_else(default_symbol_path);
     let mut tbl = sym_table().lock().unwrap();
-    let st = tbl.entry(proc_key(process)).or_default();
-    st.search_path = s;
+    let Some(st) = tbl.get_mut(&proc_key(process)) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    st.search_path = path;
     // Invalidate failed PDB lookups so callers that add a symbol directory can retry.
     st.pdb_lines.retain(|_, v| v.is_some());
     TRUE
 }
 
+pub unsafe extern "win64" fn SymSetSearchPath(process: HANDLE, search_path: LPCSTR) -> BOOL {
+    set_symbol_path(process, crate::strings::from_ansi_opt(search_path))
+}
+
 pub unsafe extern "win64" fn SymSetSearchPathW(process: HANDLE, search_path: LPCWSTR) -> BOOL {
-    let s = crate::strings::from_wide_opt(search_path).unwrap_or_default();
-    let mut tbl = sym_table().lock().unwrap();
-    let st = tbl.entry(proc_key(process)).or_default();
-    st.search_path = s;
-    st.pdb_lines.retain(|_, v| v.is_some());
-    TRUE
+    set_symbol_path(process, crate::strings::from_wide_opt(search_path))
 }
 
 pub unsafe extern "win64" fn SymLoadModule64(
@@ -290,6 +391,9 @@ pub unsafe extern "win64" fn SymLoadModule64(
 }
 
 fn find_sym_module(process: HANDLE, addr: u64) -> Option<SymModule> {
+    if let Some(st) = sym_table().lock().unwrap().get(&proc_key(process)) {
+        return st.modules.iter().find(|m| m.contains(addr)).cloned();
+    }
     if let Some(loader) = crate::try_loader() {
         for (base, size, path) in loader.loaded_modules() {
             let b = base as u64;
@@ -309,13 +413,7 @@ fn find_sym_module(process: HANDLE, addr: u64) -> Option<SymModule> {
             }
         }
     }
-    let tbl = sym_table().lock().unwrap();
-    tbl.get(&proc_key(process)).and_then(|st| {
-        st.modules
-            .iter()
-            .find(|m| addr >= m.base && addr < m.base.saturating_add(m.size.max(1) as u64))
-            .cloned()
-    })
+    None
 }
 
 pub unsafe extern "win64" fn SymGetModuleInfo64(
@@ -373,9 +471,9 @@ pub unsafe extern "win64" fn SymGetModuleInfoW64(
     std::ptr::write_unaligned(module_info.add(8) as *mut u64, m.base);
     std::ptr::write_unaligned(module_info.add(16) as *mut u32, m.size);
     std::ptr::write_unaligned(module_info.add(32) as *mut u32, 3); // SymExport
-    crate::strings::write_wide_trunc(&m.module_name, module_info.add(36) as *mut u16, 32);
-    crate::strings::write_wide_trunc(&m.image_name, module_info.add(100) as *mut u16, 256);
-    crate::strings::write_wide_trunc(&m.image_name, module_info.add(612) as *mut u16, 256);
+    crate::strings::write_wide_z(module_info.add(36) as *mut u16, 32, &m.module_name);
+    crate::strings::write_wide_z(module_info.add(100) as *mut u16, 256, &m.image_name);
+    crate::strings::write_wide_z(module_info.add(612) as *mut u16, 256, &m.image_name);
     TRUE
 }
 
@@ -503,8 +601,8 @@ pub unsafe extern "win64" fn EnumerateLoadedModules64(
             0,
             0,
             0,
-        );
-        if cont == 0 {
+        ) as BOOL;
+        if cont == FALSE {
             break;
         }
     }
@@ -533,12 +631,53 @@ pub unsafe extern "win64" fn EnumerateLoadedModulesW64(
             0,
             0,
             0,
-        );
-        if cont == 0 {
+        ) as BOOL;
+        if cont == FALSE {
             break;
         }
     }
     TRUE
+}
+
+unsafe fn enumerate_symbol_modules(
+    process: HANDLE,
+    callback: *const c_void,
+    context: *mut c_void,
+    wide: bool,
+) -> BOOL {
+    if callback.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // Snapshot before entering guest code. Callbacks may unload the module
+    // being visited, register a new one, or clean up the entire session.
+    let Some(modules) = sym_table().lock().unwrap().get(&proc_key(process)).map(|s| s.modules.clone()) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    for module in modules {
+        let invoke = |name: u64| {
+            crate::call_guest8(callback as usize, name, module.base, context as u64, 0, 0, 0, 0, 0) as BOOL
+        };
+        let cont = if wide {
+            let name = crate::strings::to_wide_z(&module.module_name);
+            invoke(name.as_ptr() as u64)
+        } else {
+            let mut name = module.module_name.into_bytes();
+            name.push(0);
+            invoke(name.as_ptr() as u64)
+        };
+        if cont == FALSE { break; }
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn SymEnumerateModules64(
+    process: HANDLE,
+    callback: *const c_void,
+    user_context: *mut c_void,
+) -> BOOL {
+    enumerate_symbol_modules(process, callback, user_context, false)
 }
 
 pub unsafe extern "win64" fn SymEnumerateModulesW64(
@@ -546,32 +685,7 @@ pub unsafe extern "win64" fn SymEnumerateModulesW64(
     callback: *const c_void,
     user_context: *mut c_void,
 ) -> BOOL {
-    if callback.is_null() {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let _ = process;
-    let mods = crate::try_loader().map(|l| l.loaded_modules()).unwrap_or_default();
-    for (base, _size, path) in mods {
-        let mod_name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
-        let wide = crate::strings::to_wide_z(mod_name);
-        // PSYM_ENUMMODULES_CALLBACKW64(PCWSTR ModuleName, DWORD64 BaseOfDll, PVOID UserContext)
-        let cont = crate::call_guest8(
-            callback as usize,
-            wide.as_ptr() as u64,
-            base as u64,
-            user_context as u64,
-            0,
-            0,
-            0,
-            0,
-            0,
-        );
-        if cont == 0 {
-            break;
-        }
-    }
-    TRUE
+    enumerate_symbol_modules(process, callback, user_context, true)
 }
 
 // ============================================================================
@@ -662,8 +776,8 @@ unsafe fn sw_read_mem(
             0,
             0,
             0,
-        );
-        return ok != 0 && (n_read as usize) == buf.len();
+        ) as BOOL;
+        return ok != FALSE && (n_read as usize) == buf.len();
     }
     crate::crash::safe_read(addr, buf)
 }
@@ -2167,6 +2281,47 @@ pub unsafe extern "win64" fn SymGetLineFromAddrW64(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbol_sessions_enumerate_manual_modules_and_allow_reentrant_unload() {
+        unsafe extern "win64" fn visit(name: LPCSTR, base: u64, context: *mut c_void) -> BOOL {
+            let (process, seen) = &mut *context.cast::<(HANDLE, Vec<(String, u64, BOOL)>)>();
+            let unloaded = SymUnloadModule64(*process, base + 1);
+            seen.push((crate::strings::from_ansi(name), base, unloaded));
+            FALSE
+        }
+        unsafe {
+            let process = 0x2bd001usize as HANDLE;
+            let base = 0x1234_0000_0000;
+            assert_eq!(SymInitialize(process, c"C:\\Symbols".as_ptr().cast(), FALSE), TRUE);
+            for (i, name) in [c"alpha", c"beta"].into_iter().enumerate() {
+                let addr = base + (i as u64) * 0x1000;
+                assert_eq!(SymLoadModule64(process, std::ptr::null_mut(), std::ptr::null(),
+                    name.as_ptr().cast(), addr, 0x1000), addr);
+            }
+            // Re-initialization must not lose existing symbols or search paths.
+            assert_eq!(SymInitializeW(process, std::ptr::null(), FALSE), TRUE);
+            let mut path = [0xccu8; 43];
+            let wide = path.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(SymGetSearchPathW(process, wide, 20), TRUE);
+            assert_eq!(crate::strings::from_wide(wide), "C:\\Symbols");
+            let mut visited = (process, Vec::<(String, u64, BOOL)>::new());
+            assert_eq!(SymEnumerateModules64(process, visit as *const c_void,
+                std::ptr::addr_of_mut!(visited).cast()), TRUE);
+            assert_eq!(visited.1, vec![("alpha".to_string(), base, TRUE)]);
+            assert_eq!(SymGetModuleBase64(process, base), 0);
+            assert_eq!(SymGetModuleBase64(process, base + 0x1000), base + 0x1000);
+            assert_eq!(SymUnloadModule64(process, base), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_MOD_NOT_FOUND);
+            assert_eq!(SymSetSearchPathW(process, std::ptr::null()), TRUE);
+            assert_eq!(SymGetSearchPathW(process, wide, 20), TRUE);
+            assert_eq!(wide.read_unaligned(), b'.' as u16);
+            assert_eq!(SymRefreshModuleList(process), FALSE);
+            assert_eq!(SymCleanup(process), TRUE);
+            assert_eq!(SymGetSearchPathW(process, wide, 20), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+        }
+    }
 
     #[test]
     fn sym_lifecycle_search_path_module_and_addr_work() {

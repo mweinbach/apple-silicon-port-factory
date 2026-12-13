@@ -1410,6 +1410,28 @@ fn try_satisfy_locked(
     }
 }
 
+/// Sleep until the next threadpool wait expires, an association changes,
+/// or a target becomes ready. Only the dispatcher owns the first event.
+/// Leave all other signals intact until it validates the live registration.
+pub(crate) fn wait_for_dispatch_change_timeout(objects: &[Arc<dyn KObject>], timeout: Option<Duration>) {
+    let Some((control, targets)) = objects.split_first() else { return };
+    let event = control.as_any().downcast_ref::<Event>().expect("threadpool wake event");
+    let until = park::deadline_from_duration(timeout);
+    let tid = crate::teb::thread_id();
+    let subscription = Registration::new(objects, false, false, tid, false);
+    subscription.arm();
+    if event.try_take() || timeout == Some(Duration::ZERO) {
+        return;
+    }
+    let ready = {
+        let guard = wait_lock();
+        targets.iter().filter_map(|o| o.waitable()).any(|w| w.is_signaled(&guard, tid))
+    };
+    if !ready {
+        subscription.waiter.park.park_sleep_only_ticks(until);
+    }
+}
+
 /// Generic WaitForMultipleObjects with sub-millisecond `Option<Duration>` timeout
 /// (`None` = INFINITE).
 pub fn wait_for_duration(
@@ -3548,6 +3570,23 @@ impl<T> HandleTable<T> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn dispatch_poll_preserves_auto_reset_events_and_semaphore_permits() {
+        let control = Arc::new(Event::new(false, false, None));
+        let target = Arc::new(Event::new(false, true, None));
+        let semaphore = Arc::new(Semaphore::new(1, 1, None));
+        let watch: [Arc<dyn KObject>; 3] = [control.clone(), target.clone(), semaphore.clone()];
+        wait_for_dispatch_change_timeout(&watch, Some(Duration::from_millis(50)));
+        assert!(target.try_take());
+        wait_for_dispatch_change_timeout(&watch, Some(Duration::from_millis(50)));
+        assert!(semaphore.try_take());
+        control.set();
+        wait_for_dispatch_change_timeout(&watch, Some(Duration::ZERO));
+        assert!(!control.try_take());
+        assert!(!target.try_take());
+        assert!(!semaphore.try_take());
+    }
 
     #[test]
     fn waitable_timer_cached_and_invalidated_on_close() {

@@ -321,12 +321,113 @@ pub unsafe fn format(fmt: Fmt, out_wide: bool, opts: u64, args: &mut VaList) -> 
     format_with_locale(fmt, out_wide, opts, std::ptr::null_mut(), args)
 }
 
+// Indexed printf argument validation follows Wine 12.0-rc2 dlls/msvcrt/printf.h,
+// Copyright 2011 Piotr Caban for CodeWeavers, LGPL-2.1-or-later.
+// Use the same parser for the type pass and for formatting. The first pass
+// must reject gaps and inconsistent types before dereferencing any argument.
+const ARG_MAX: usize = 100;
+
+#[derive(Clone, Copy, PartialEq)]
+enum PrintfType {
+    Int,
+    Int64,
+    Double,
+    Pointer,
+    String { wide: bool, counted: bool },
+}
+
+#[derive(Default)]
+struct PrintfSlots {
+    indexed: Vec<Option<PrintfType>>,
+    sequential: bool,
+}
+
+impl PrintfSlots {
+    fn record(&mut self, index: Option<usize>, ty: PrintfType) -> Option<()> {
+        let Some(index) = index else {
+            self.sequential = true;
+            return self.indexed.is_empty().then_some(());
+        };
+        if self.sequential {
+            return None;
+        }
+        if self.indexed.len() <= index {
+            self.indexed.resize(index + 1, None);
+        }
+        let slot = &mut self.indexed[index];
+        if slot.is_some_and(|previous| previous != ty) {
+            return None;
+        }
+        *slot = Some(ty);
+        Some(())
+    }
+}
+
+impl Fmt {
+    // A number without a trailing '$' belongs to the ordinary width parser.
+    // Return a zero-based Win64 slot only when the complete prefix is valid.
+    unsafe fn index(self, cursor: &mut usize) -> Result<Option<usize>, ()> {
+        let mut end = *cursor;
+        let mut value = 0usize;
+        while let Some(digit @ 0..=9) = self.at(end).checked_sub(u32::from(b'0')) {
+            value = (value * 10 + digit as usize).min(ARG_MAX + 1);
+            end += 1;
+        }
+        if self.at(end) != u32::from(b'$') {
+            return Ok(None);
+        }
+        if !(1..=ARG_MAX).contains(&value) {
+            return Err(());
+        }
+        *cursor = end + 1;
+        Ok(Some(value - 1))
+    }
+}
+
+unsafe fn printf_slots(fmt: Fmt, opts: u64) -> Option<PrintfSlots> {
+    let mut slots = PrintfSlots::default();
+    let mut unread = VaList::new(std::ptr::null());
+    format_pass::<true>(fmt, fmt.wide(), opts, std::ptr::null_mut(), &mut unread, Some(&mut slots))?;
+    slots.indexed.iter().all(Option::is_some).then_some(slots)
+}
+
+unsafe fn format_indexed(fmt: Fmt, opts: u64, loc: *mut c_void, va: *const u8) -> Option<Vec<u32>> {
+    let null = match fmt {
+        Fmt::Narrow(p) => p.is_null(),
+        Fmt::Wide(p) => p.is_null(),
+    };
+    let slots = if null { None } else { printf_slots(fmt, opts) };
+    if !slots.is_some_and(|s| !va.is_null() || (!s.sequential && s.indexed.is_empty())) {
+        super::errno::set(super::errno::EINVAL);
+        super::runtime::invalid_parameter("printf: invalid positional arguments");
+        return None;
+    }
+    let mut args = VaList::new(va);
+    format_pass::<true>(fmt, fmt.wide(), opts, loc, &mut args, None)
+}
+
+unsafe fn fmt_wide_indexed(opts: u64, fmt: *const u16, loc: *mut c_void, va: *const u8) -> Option<Vec<u16>> {
+    format_indexed(Fmt::Wide(fmt), opts, loc, va)
+        .map(|units| units.into_iter().map(|unit| unit as u16).collect())
+}
+
 unsafe fn format_with_locale(
     fmt: Fmt,
     out_wide: bool,
     opts: u64,
     loc: *mut c_void,
     args: &mut VaList,
+) -> Option<Vec<u32>> {
+    format_pass::<false>(fmt, out_wide, opts, loc, args, None)
+}
+
+unsafe fn format_pass<const INDEXED: bool>(
+    fmt: Fmt,
+    out_wide: bool,
+    opts: u64,
+    loc: *mut c_void,
+    args: &mut VaList,
+    mut checking: Option<&mut PrintfSlots>,
 ) -> Option<Vec<u32>> {
     let mut out = Out { wide: out_wide, units: Vec::new() };
     let fw = fmt.wide();
@@ -339,15 +440,29 @@ unsafe fn format_with_locale(
             break;
         }
         if c != '%' as u32 {
-            out.units.push(c);
+            if checking.is_none() {
+                out.units.push(c);
+            }
             i += 1;
             continue;
         }
         i += 1;
+        if INDEXED && fmt.at(i) == '%' as u32 {
+            if checking.is_none() {
+                out.units.push('%' as u32);
+            }
+            i += 1;
+            continue;
+        }
+        let index = if INDEXED { fmt.index(&mut i).ok()? } else { None };
         let mut sp = Spec::default();
         // Flags
         loop {
-            match fmt.at(i) as u8 {
+            let unit = fmt.at(i);
+            if INDEXED && unit > 0x7f {
+                return None;
+            }
+            match unit as u8 {
                 b'-' => sp.left = true,
                 b'+' => sp.plus = true,
                 b' ' => sp.space = true,
@@ -357,17 +472,39 @@ unsafe fn format_with_locale(
             }
             i += 1;
         }
+        // Width and precision consume independent int arguments. Indexed
+        // reads leave the base of the va_list unchanged for repeated uses.
+        let mut field_int = |cursor: &mut usize| -> Option<i32> {
+            *cursor += 1;
+            let slot = if INDEXED { fmt.index(cursor).ok()? } else { None };
+            if let Some(types) = checking.as_deref_mut() {
+                types.record(slot, PrintfType::Int)?;
+                return Some(0);
+            }
+            Some(match slot {
+                Some(n) => args.as_ptr().add(n * 8).cast::<i32>().read_unaligned(),
+                None => args.next_i32(),
+            })
+        };
         // Width
         if fmt.at(i) == '*' as u32 {
-            let w = args.next_i32();
+            let w = field_int(&mut i)?;
             if w < 0 {
                 sp.left = true;
             }
+            if INDEXED && w == i32::MIN {
+                super::errno::set(super::errno::ERANGE);
+                return None;
+            }
             sp.width = w.unsigned_abs() as usize;
-            i += 1;
         } else {
             while let Some(d) = char::from_u32(fmt.at(i)).and_then(|c| c.to_digit(10)) {
                 sp.width = sp.width * 10 + d as usize;
+                // The indexed APIs validate fields as CRT int values before
+                // formatting. Stop here before a longer field can overflow.
+                if INDEXED && sp.width > i32::MAX as usize {
+                    return None;
+                }
                 i += 1;
             }
         }
@@ -375,13 +512,15 @@ unsafe fn format_with_locale(
         if fmt.at(i) == '.' as u32 {
             i += 1;
             if fmt.at(i) == '*' as u32 {
-                let p = args.next_i32();
+                let p = field_int(&mut i)?;
                 sp.prec = if p < 0 { None } else { Some(p as usize) };
-                i += 1;
             } else {
                 let mut p = 0usize;
                 while let Some(d) = char::from_u32(fmt.at(i)).and_then(|c| c.to_digit(10)) {
                     p = p * 10 + d as usize;
+                    if INDEXED && p > i32::MAX as usize {
+                        return None;
+                    }
                     i += 1;
                 }
                 sp.prec = Some(p);
@@ -391,7 +530,11 @@ unsafe fn format_with_locale(
         let mut size = 4usize;
         let mut wide_arg: Option<bool> = None;
         loop {
-            match fmt.at(i) as u8 {
+            let unit = fmt.at(i);
+            if INDEXED && unit > 0x7f {
+                return None;
+            }
+            match unit as u8 {
                 b'h' => {
                     if fmt.at(i + 1) == 'h' as u32 {
                         size = 1;
@@ -432,6 +575,28 @@ unsafe fn format_with_locale(
         let conv = fmt.at(i);
         i += 1;
         let conv8 = if conv < 0x80 { conv as u8 } else { 0 };
+        if let Some(types) = checking.as_deref_mut() {
+            let ty = match conv8 {
+                b'd' | b'i' | b'u' | b'o' | b'x' | b'X' if size == 8 => PrintfType::Int64,
+                b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'c' | b'C' => PrintfType::Int,
+                b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A' => PrintfType::Double,
+                b'p' => PrintfType::Pointer,
+                b's' | b'S' | b'Z' => PrintfType::String {
+                    wide: wide_arg.unwrap_or(if conv8 == b's' { wide_default } else { !wide_default }),
+                    counted: conv8 == b'Z',
+                },
+                _ => return None,
+            };
+            types.record(index, ty)?;
+            continue;
+        }
+        let mut selected;
+        let args = if let Some(n) = index {
+            selected = VaList::new(args.as_ptr().add(n * 8));
+            &mut selected
+        } else {
+            &mut *args
+        };
         match conv8 {
             b'%' => out.units.push('%' as u32),
             b'd' | b'i' => {
@@ -867,6 +1032,20 @@ pub unsafe extern "win64" fn __stdio_common_vsprintf(
     }
 }
 
+pub unsafe extern "win64" fn __stdio_common_vswprintf_p(
+    opts: u64,
+    buf: *mut u16,
+    count: usize,
+    fmt: *const u16,
+    loc: *mut c_void,
+    va: *const u8,
+) -> i32 {
+    match fmt_wide_indexed(opts, fmt, loc, va) {
+        Some(r) => store(&r, buf, count, opts),
+        None => -1,
+    }
+}
+
 pub unsafe extern "win64" fn __stdio_common_vswprintf(
     opts: u64,
     buf: *mut u16,
@@ -1040,6 +1219,32 @@ pub unsafe extern "win64" fn __stdio_common_vfwprintf_s(
     __stdio_common_vfwprintf(opts, stream, fmt, loc, va)
 }
 
+pub unsafe extern "win64" fn __stdio_common_vfprintf_p(
+    opts: u64,
+    stream: *mut c_void,
+    fmt: *const u8,
+    loc: *mut c_void,
+    va: *const u8,
+) -> i32 {
+    match format_indexed(Fmt::Narrow(fmt), opts, loc, va).map(|u| units_to_bytes(&u)) {
+        Some(r) => super::stdio::write_stream_bytes(stream, &r),
+        None => -1,
+    }
+}
+
+pub unsafe extern "win64" fn __stdio_common_vfwprintf_p(
+    opts: u64,
+    stream: *mut c_void,
+    fmt: *const u16,
+    loc: *mut c_void,
+    va: *const u8,
+) -> i32 {
+    match fmt_wide_indexed(opts, fmt, loc, va) {
+        Some(r) => super::stdio::write_stream_wide_cp(stream, &r, super::locale::locale_obj_cp(loc)),
+        None => -1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,6 +1253,69 @@ mod tests {
         let z = std::ffi::CString::new(fmt).unwrap();
         let mut a = VaList::new(args.as_ptr() as *const u8);
         String::from_utf8(units_to_bytes(&format(Fmt::Narrow(z.as_ptr() as *const u8), false, 0, &mut a).unwrap())).unwrap()
+    }
+
+    #[test]
+    fn positional_wide_unaligned_and_streams() {
+        use crate::ucrt::stdio;
+        let text: Vec<u16> = "%2$d %1$ls\0".encode_utf16().collect();
+        let word: Vec<u16> = "foo\0".encode_utf16().collect();
+        let mut raw_fmt = vec![0u8; text.len() * 2 + 1];
+        let mut va = [0u8; 17];
+        let mut raw_out = [0xccu8; 16];
+        unsafe {
+            let format = raw_fmt.as_mut_ptr().add(1).cast::<u16>();
+            for (i, &unit) in text.iter().enumerate() {
+                format.add(i).write_unaligned(unit);
+            }
+            let slots = va.as_mut_ptr().add(1).cast::<u64>();
+            slots.write_unaligned(word.as_ptr() as u64);
+            slots.add(1).write_unaligned(42);
+            let out = raw_out.as_mut_ptr().add(1).cast::<u16>();
+            let loc = std::ptr::null_mut();
+            assert_eq!(__stdio_common_vswprintf_p(0, out, 7, format, loc, slots.cast()), 6);
+            for (i, unit) in "42 foo\0".encode_utf16().enumerate() {
+                assert_eq!(out.add(i).read_unaligned(), unit);
+            }
+            assert_eq!((raw_out[0], raw_out[15]), (0xcc, 0xcc));
+
+            let fp = stdio::tmpfile();
+            assert!(!fp.is_null());
+            assert_eq!(__stdio_common_vfwprintf_p(0, fp.cast(), format, loc, slots.cast()), 6);
+            let fmt = b"/%2$d %1$ls\0";
+            assert_eq!(__stdio_common_vfprintf_p(0, fp.cast(), fmt.as_ptr(), loc, slots.cast()), 7);
+            stdio::rewind(fp);
+            let mut bytes = [0u8; 13];
+            assert_eq!(stdio::fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), fp), 13);
+            assert_eq!(stdio::fclose(fp), 0);
+            assert_eq!(&bytes, b"42 foo/42 foo");
+        }
+    }
+
+    #[test]
+    fn indexed_fields_validate_before_using_the_win64_slots() {
+        unsafe {
+            for bad in [
+                "%1$d/%u", "%u/%1$d", "%2$d", "%0$d", "%101$d", "%1$*d",
+                "%1$d/%1$ls", "%1$lld/%1$d", "%1$*1$f", "%1$n", "%1$", "%*1$%",
+                "%1$184467440737095516160d", "%1$.184467440737095516160d",
+            ] {
+                let z = std::ffi::CString::new(bad).unwrap();
+                assert!(printf_slots(Fmt::Narrow(z.as_ptr().cast()), 0).is_none(), "{bad}");
+            }
+            // The low byte of U+012D is '-', but it is not a format flag.
+            let bad: Vec<u16> = "%1$\u{12d}d\0".encode_utf16().collect();
+            assert!(printf_slots(Fmt::Wide(bad.as_ptr()), 0).is_none());
+            let va = [0xfeed_face_0000_002au64, 6, 3];
+            let loc = std::ptr::null_mut();
+            let text = format_indexed(
+                Fmt::Narrow(b"%1$*2$.*3$d %% %1$x\0".as_ptr()), 0, loc, va.as_ptr().cast(),
+            ).unwrap();
+            assert_eq!(units_to_bytes(&text), b"   042 % 2a");
+            let literal = [0x0125, 0xd800, 0x25, 0x64, 0x24, 0u16];
+            let wide = fmt_wide_indexed(0, literal.as_ptr(), loc, va.as_ptr().cast()).unwrap();
+            assert_eq!(wide, [0x0125, 0xd800, 0x34, 0x32, 0x24]);
+        }
     }
 
     #[test]

@@ -1,6 +1,13 @@
 //! User-mode synchronization primitives whose state lives in Windows-owned
 //! memory: CRITICAL_SECTION, SRWLOCK, CONDITION_VARIABLE, INIT_ONCE,
-//! WaitOnAddress, SLIST.
+//! WaitOnAddress, SYNCHRONIZATION_BARRIER, SLIST.
+//!
+//! Barrier, critical section and list API contracts adapted from Wine 12.0-rc2,
+//! dlls/{kernel32,kernelbase,ntdll}/sync.c (LGPL-2.1-or-later).
+//! Copyright 1996, 1997, 1998 Marcus Meissner
+//! Copyright 1997, 1998, 1999 Alexandre Julliard
+//! Copyright 1999, 2000 Juergen Schmied
+//! Copyright 2003 Eric Pouech
 //!
 //! Contended blocking uses a sharded, 128-byte cache-line-aligned intrusive
 //! wait table (`AddrWaitTable`) backed by each thread's own 128B-aligned
@@ -719,7 +726,7 @@ pub unsafe extern "win64" fn InitializeCriticalSectionEx(cs: *mut CriticalSectio
     std::ptr::write_unaligned(base.add(0x0c) as *mut i32, 0);
     std::ptr::write_unaligned(base.add(0x10) as *mut usize, 0);
     std::ptr::write_unaligned(base.add(0x18) as *mut usize, 0);
-    std::ptr::write_unaligned(base.add(0x20) as *mut usize, spin as usize);
+    std::ptr::write_unaligned(base.add(0x20) as *mut usize, (spin & 0x7fff_ffff) as usize);
     TRUE
 }
 
@@ -730,9 +737,28 @@ pub unsafe extern "win64" fn SetCriticalSectionSpinCount(cs: *mut CriticalSectio
     old
 }
 
+pub unsafe extern "win64" fn ReinitializeCriticalSection(cs: *mut CriticalSection) {
+    // The legacy API leaves sections with a global lock semaphore alone.
+    if !cs.is_null() && std::ptr::addr_of!((*cs).lock_semaphore).read_unaligned() == 0 {
+        InitializeCriticalSection(cs);
+    }
+}
+
+pub unsafe extern "win64" fn UninitializeCriticalSection(cs: *mut CriticalSection) {
+    DeleteCriticalSection(cs);
+}
+
 pub unsafe extern "win64" fn DeleteCriticalSection(cs: *mut CriticalSection) {
     if !cs.is_null() {
         crate::wait_trace::bump_addr_gen(crate::wait_trace::WaitObjKind::CriticalSection, cs as usize);
+        // No debug block or semaphore is allocated by this implementation.
+        // Preserve SpinCount on teardown, as RtlDeleteCriticalSection does.
+        let base = cs.cast::<u8>();
+        base.cast::<usize>().write_unaligned(0);
+        base.add(0x08).cast::<i32>().write_unaligned(-1);
+        base.add(0x0c).cast::<i32>().write_unaligned(0);
+        base.add(0x10).cast::<usize>().write_unaligned(0);
+        base.add(0x18).cast::<usize>().write_unaligned(0);
     }
 }
 
@@ -924,14 +950,18 @@ pub unsafe extern "win64" fn LeaveCriticalSection(cs: *mut CriticalSection) {
     }
 }
 
+pub(crate) unsafe fn is_cs_locked(cs: *const CriticalSection) -> bool {
+    !cs.is_null() && cs_get_recursion(cs.cast_mut()) != 0
+}
+
 /// Alignment-safe check for `RtlIsCriticalSectionLockedByThread`.
 pub(crate) unsafe fn is_cs_locked_by_thread(cs: *const CriticalSection, tid: usize) -> bool {
     if (cs as usize) & 7 != 0 {
         let _g = unaligned_lock(cs as usize);
         let own = std::ptr::read_unaligned((cs as *const u8).add(0x10) as *const usize);
-        own == tid
+        own == tid && std::ptr::read_unaligned((cs as *const u8).add(0x0c) as *const i32) != 0
     } else {
-        (*cs).owning_thread.load(Relaxed) == tid
+        (*cs).owning_thread.load(Relaxed) == tid && (*cs).recursion_count.load(Relaxed) != 0
     }
 }
 
@@ -2229,6 +2259,12 @@ pub unsafe extern "win64" fn InitOnceBeginInitialize(
     }
 }
 
+/// Read only the INIT_ONCE state bits for the NT status-code wrapper.
+/// The caller validates the address before inspecting a guest word.
+pub(crate) unsafe fn init_once_state(once: *mut c_void) -> usize {
+    AtomicWord::from_ptr(once).load(Acquire) & 3
+}
+
 pub unsafe extern "win64" fn InitOnceComplete(once: *mut c_void, flags: u32, ctx: *mut c_void) -> BOOL {
     if once.is_null()
         || (flags & !(INIT_ONCE_ASYNC | INIT_ONCE_INIT_FAILED)) != 0
@@ -2333,6 +2369,141 @@ pub unsafe extern "win64" fn InitOnceExecuteOnce(once: *mut c_void, f: InitOnceF
         InitOnceComplete(once, INIT_ONCE_INIT_FAILED, std::ptr::null_mut());
         FALSE
     }
+}
+
+// ---------------------------------------------------------------------------
+// SYNCHRONIZATION_BARRIER. All state fits in the guest's opaque 32 bytes.
+// There is no side table or handle to reclaim when a barrier is reused.
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct BarrierState {
+    spin: i32,
+    total: i32,
+    cycle: usize,  // high 32 bits generation, low 32 bits arrivals
+    active: usize, // participants for which DeleteSynchronizationBarrier waits
+}
+const _: () = assert!(std::mem::size_of::<BarrierState>() <= 32);
+
+const BARRIER_SPIN_ONLY: u32 = 1;
+const BARRIER_BLOCK_ONLY: u32 = 2;
+const BARRIER_NO_DELETE: u32 = 4;
+const RTL_BARRIER_TRACK_DELETE: u32 = 0x10000;
+
+pub(crate) unsafe fn init_barrier(barrier: *mut c_void, thread_count: i32, spin_count: i32) -> i32 {
+    if barrier.is_null() {
+        return crate::ntdll::STATUS_INVALID_PARAMETER;
+    }
+    // RtlInitBarrier leaves range checking to the Win32 wrapper.
+    barrier.cast::<BarrierState>().write_unaligned(BarrierState {
+        spin: spin_count,
+        total: thread_count,
+        cycle: 0,
+        active: 0,
+    });
+    crate::ntdll::STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn InitializeSynchronizationBarrier(
+    barrier: *mut c_void,
+    thread_count: i32,
+    spin_count: i32,
+) -> BOOL {
+    if thread_count <= 0 || spin_count < -1 || init_barrier(barrier, thread_count, spin_count) != 0 {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn DeleteSynchronizationBarrier(barrier: *mut c_void) -> BOOL {
+    if !barrier.is_null() {
+        let b = barrier.cast::<BarrierState>();
+        let active = AtomicWord(std::ptr::addr_of_mut!((*b).active));
+        // An idle barrier stays usable. NO_DELETE callers promise to keep
+        // the storage alive themselves.
+        let _defer = crate::thread::TerminateDeferGuard::enter();
+        while active.load(Acquire) != 0 && !crate::thread::is_current_terminate_requested() {
+            park_on_addr(active.addr(), TOKEN_DEFAULT, 0, None, false, &mut None, || {
+                active.load(Acquire) != 0
+            });
+        }
+    }
+    TRUE
+}
+
+pub(crate) unsafe fn enter_barrier(barrier: *mut c_void, flags: u32) -> u8 {
+    if barrier.is_null() {
+        return 0;
+    }
+    let b = barrier.cast::<BarrierState>();
+    let cycle = AtomicWord(std::ptr::addr_of_mut!((*b).cycle));
+    let active = AtomicWord(std::ptr::addr_of_mut!((*b).active));
+    let tracked = flags & RTL_BARRIER_TRACK_DELETE != 0;
+    // Do not exit with a deletion reference outstanding or between the
+    // last arrival and wake-all. Interrupted waits drop the reference below.
+    let _defer = crate::thread::TerminateDeferGuard::enter();
+    if tracked {
+        active.fetch_add(1, AcqRel);
+    }
+    let total = std::ptr::addr_of!((*b).total).read_unaligned() as u32;
+    let spin = std::ptr::addr_of!((*b).spin).read_unaligned() as u32;
+    let mut prev = cycle.load(Acquire);
+    let last = loop {
+        let last = (prev as u32).wrapping_add(1) == total;
+        // Reset arrivals and advance the generation in one operation. Fast
+        // peers may reenter before previous waiters observe this release.
+        let next = if last {
+            (prev & !0xffff_ffffusize).wrapping_add(1usize << 32)
+        } else {
+            prev.wrapping_add(1)
+        };
+        match cycle.compare_exchange_weak(prev, next, AcqRel, Acquire) {
+            Ok(_) => break last,
+            Err(observed) => prev = observed,
+        }
+    };
+    if last {
+        unpark_all_key_with_wake(cycle.addr(), None);
+    } else {
+        let same_cycle = || cycle.load(Acquire) >> 32 == prev >> 32;
+        let block = flags & BARRIER_BLOCK_ONLY != 0;
+        let spin_only = !block && flags & BARRIER_SPIN_ONLY != 0;
+        // Wine bounds even the default (-1) and LONG_MAX spin counts.
+        let mut spins = if block { 0 } else { spin.min(2000) };
+        while same_cycle() && !crate::thread::is_current_terminate_requested() {
+            if spin_only || spins != 0 {
+                spins = spins.saturating_sub(1);
+                std::hint::spin_loop();
+            } else {
+                // Revalidate under the wait-bucket lock to avoid a lost wake.
+                park_on_addr(cycle.addr(), TOKEN_DEFAULT, 0, None, false, &mut None, same_cycle);
+            }
+        }
+    }
+    if tracked && active.fetch_sub(1, AcqRel) == 1 {
+        // Never access guest storage after dropping the final reference.
+        unpark_all_key_with_wake(active.addr(), None);
+    }
+    last as u8
+}
+
+pub unsafe extern "win64" fn EnterSynchronizationBarrier(barrier: *mut c_void, flags: u32) -> BOOL {
+    if flags & !(BARRIER_SPIN_ONLY | BARRIER_BLOCK_ONLY | BARRIER_NO_DELETE) != 0 {
+        crate::unwind::raise_export_exception(
+            EnterSynchronizationBarrier as *const () as usize,
+            "kernel32.dll",
+            "EnterSynchronizationBarrier",
+            crate::ntdll::STATUS_INVALID_PARAMETER as u32,
+            &[],
+        );
+        return FALSE;
+    }
+    let mut rtl_flags = flags & (BARRIER_SPIN_ONLY | BARRIER_BLOCK_ONLY);
+    if flags & BARRIER_NO_DELETE == 0 {
+        rtl_flags |= RTL_BARRIER_TRACK_DELETE;
+    }
+    enter_barrier(barrier, rtl_flags) as BOOL
 }
 
 // ---------------------------------------------------------------------------
@@ -2687,6 +2858,25 @@ pub unsafe extern "win64" fn InterlockedPushEntrySList(h: *mut SListHeader, e: *
     old as *mut c_void
 }
 
+pub(crate) unsafe fn first_entry_slist(h: *const SListHeader) -> *mut c_void {
+    #[cfg(target_arch = "aarch64")]
+    if (h as usize) & 15 == 0 {
+        return slist_next((*(h.cast::<AtomicU64>().add(1))).load(Acquire)).cast();
+    }
+    let _g = unaligned_lock(h as usize);
+    slist_next(read_slist_unaligned(h).1).cast()
+}
+
+// On Win64 the fastcall and Ex entry points have identical ABIs.
+pub unsafe extern "win64" fn InterlockedPushListSList(
+    h: *mut SListHeader,
+    first: *mut *mut c_void,
+    last: *mut *mut c_void,
+    count: u32,
+) -> *mut c_void {
+    InterlockedPushListSListEx(h, first, last, count)
+}
+
 pub unsafe extern "win64" fn InterlockedPushListSListEx(
     h: *mut SListHeader,
     first: *mut *mut c_void,
@@ -2780,12 +2970,12 @@ pub unsafe extern "win64" fn InterlockedFlushSList(h: *mut SListHeader) -> *mut 
 }
 
 pub unsafe extern "win64" fn QueryDepthSList(h: *mut SListHeader) -> u16 {
+    #[cfg(target_arch = "aarch64")]
     if (h as usize) & 15 == 0 {
-        slist_depth((*(h as *const AtomicU64)).load(Acquire))
-    } else {
-        let _g = unaligned_lock(h as usize);
-        slist_depth(read_slist_unaligned(h).0)
+        return slist_depth((*(h as *const AtomicU64)).load(Acquire));
     }
+    let _g = unaligned_lock(h as usize);
+    slist_depth(read_slist_unaligned(h).0)
 }
 
 // ---------------------------------------------------------------------------
@@ -2918,6 +3108,83 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
     use std::sync::Arc;
+
+    #[test]
+    fn barrier_reuses_generations_with_unaligned_storage() {
+        #[repr(align(16))]
+        struct Storage([u8; 48]);
+        let mut raw = Storage([0x5a; 48]);
+        unsafe {
+            let barrier = raw.0.as_mut_ptr().add(1).cast::<c_void>();
+            assert_eq!(InitializeSynchronizationBarrier(std::ptr::null_mut(), 1, 0), FALSE);
+            assert_eq!(InitializeSynchronizationBarrier(barrier, 0, 0), FALSE);
+            assert_eq!(InitializeSynchronizationBarrier(barrier, 1, -2), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(InitializeSynchronizationBarrier(barrier, 1, -1), TRUE);
+            for flags in [0, BARRIER_SPIN_ONLY, BARRIER_BLOCK_ONLY, BARRIER_NO_DELETE] {
+                assert_eq!(EnterSynchronizationBarrier(barrier, flags), TRUE);
+            }
+            assert_eq!(DeleteSynchronizationBarrier(barrier), TRUE);
+            assert_eq!(InitializeSynchronizationBarrier(barrier, 3, 0), TRUE);
+            let address = barrier as usize;
+            let workers = std::thread::scope(|scope| {
+                let mut workers = Vec::new();
+                for _ in 0..3 {
+                    workers.push(scope.spawn(move || {
+                        let mut leaders = [0; 32];
+                        for (i, result) in leaders.iter_mut().enumerate() {
+                            let flags = if i % 2 == 0 { BARRIER_BLOCK_ONLY } else { 0 };
+                            *result = EnterSynchronizationBarrier(address as *mut c_void, flags);
+                        }
+                        leaders
+                    }));
+                }
+                workers.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+            });
+            for i in 0..32 {
+                assert_eq!(workers.iter().map(|worker| worker[i]).sum::<i32>(), 1);
+            }
+            assert_eq!(DeleteSynchronizationBarrier(barrier), TRUE);
+            assert_eq!((raw.0[0], raw.0[33]), (0x5a, 0x5a));
+        }
+    }
+
+    #[test]
+    fn legacy_critical_section_and_slist_lifecycle() {
+        #[repr(align(16))]
+        struct Storage([u8; 48]);
+        #[repr(C, align(16))]
+        struct Entry(*mut c_void);
+        let mut raw = Storage([0x5a; 48]);
+        unsafe {
+            let cs = raw.0.as_mut_ptr().add(1).cast::<CriticalSection>();
+            assert_eq!(InitializeCriticalSectionAndSpinCount(cs, 17), TRUE);
+            EnterCriticalSection(cs);
+            assert!(is_cs_locked(cs));
+            assert!(is_cs_locked_by_thread(cs, crate::teb::thread_id() as usize));
+            LeaveCriticalSection(cs);
+            assert!(!is_cs_locked(cs));
+            UninitializeCriticalSection(cs);
+            assert_eq!(SetCriticalSectionSpinCount(cs, 19), 17);
+            ReinitializeCriticalSection(cs);
+            assert_eq!(SetCriticalSectionSpinCount(cs, 0), 0);
+            UninitializeCriticalSection(cs);
+            assert_eq!((raw.0[0], raw.0[41]), (0x5a, 0x5a));
+
+            let header = raw.0.as_mut_ptr().add(1).cast::<SListHeader>();
+            InitializeSListHead(header);
+            let mut b = Entry(std::ptr::null_mut());
+            let mut a = Entry((&mut b as *mut Entry).cast());
+            let first = (&mut a as *mut Entry).cast();
+            let last = (&mut b as *mut Entry).cast();
+            assert!(InterlockedPushListSList(header, first, last, 2).is_null());
+            assert_eq!(QueryDepthSList(header), 2);
+            assert_eq!(first_entry_slist(header), first.cast());
+            assert_eq!(InterlockedPopEntrySList(header), first.cast());
+            assert_eq!(InterlockedFlushSList(header), last.cast());
+            assert!(first_entry_slist(header).is_null());
+        }
+    }
 
     #[test]
     fn critical_section_contention() {

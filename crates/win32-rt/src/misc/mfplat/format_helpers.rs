@@ -630,7 +630,7 @@ pub(super) fn ll_mul_div(a: i64, b: i64, c: i64, d: i64) -> i64 {
 // ============================================================================
 
 #[inline]
-unsafe fn mt_get_u32(mt: *mut c_void, key: &Guid) -> Option<u32> {
+pub(super) unsafe fn mt_get_u32(mt: *mut c_void, key: &Guid) -> Option<u32> {
     let mut val = 0u32;
     if com_call_slot(mt, 7, (key as *const Guid) as u64, (&mut val as *mut u32) as u64, 0) >= 0 {
         Some(val)
@@ -640,19 +640,19 @@ unsafe fn mt_get_u32(mt: *mut c_void, key: &Guid) -> Option<u32> {
 }
 
 #[inline]
-unsafe fn mt_has_item(mt: *mut c_void, key: &Guid) -> bool {
+pub(super) unsafe fn mt_has_item(mt: *mut c_void, key: &Guid) -> bool {
     com_call_slot(mt, 3, (key as *const Guid) as u64, 0, 0) >= 0
 }
 
 #[inline]
-unsafe fn mt_set_u32(mt: *mut c_void, key: &Guid, val: u32, hr: &mut HRESULT) {
+pub(super) unsafe fn mt_set_u32(mt: *mut c_void, key: &Guid, val: u32, hr: &mut HRESULT) {
     if *hr >= 0 {
         *hr = com_call_slot(mt, 21, (key as *const Guid) as u64, val as u64, 0);
     }
 }
 
 #[inline]
-unsafe fn mt_set_u64_pair(mt: *mut c_void, key: &Guid, high: u32, low: u32, hr: &mut HRESULT) {
+pub(super) unsafe fn mt_set_u64_pair(mt: *mut c_void, key: &Guid, high: u32, low: u32, hr: &mut HRESULT) {
     if *hr >= 0 {
         let packed = ((high as u64) << 32) | (low as u64);
         *hr = com_call_slot(mt, 22, (key as *const Guid) as u64, packed, 0);
@@ -660,7 +660,7 @@ unsafe fn mt_set_u64_pair(mt: *mut c_void, key: &Guid, high: u32, low: u32, hr: 
 }
 
 #[inline]
-unsafe fn mt_set_guid(mt: *mut c_void, key: &Guid, val: &Guid, hr: &mut HRESULT) {
+pub(super) unsafe fn mt_set_guid(mt: *mut c_void, key: &Guid, val: &Guid, hr: &mut HRESULT) {
     if *hr >= 0 {
         *hr = com_call_slot(
             mt,
@@ -673,7 +673,7 @@ unsafe fn mt_set_guid(mt: *mut c_void, key: &Guid, val: &Guid, hr: &mut HRESULT)
 }
 
 #[inline]
-unsafe fn mt_set_blob(mt: *mut c_void, key: &Guid, data: *const u8, len: u32, hr: &mut HRESULT) {
+pub(super) unsafe fn mt_set_blob(mt: *mut c_void, key: &Guid, data: *const u8, len: u32, hr: &mut HRESULT) {
     if *hr >= 0 {
         *hr = com_call_slot(mt, 26, (key as *const Guid) as u64, data as u64, len as u64);
     }
@@ -1190,4 +1190,70 @@ pub(super) unsafe fn init_media_type_from_video_info_header(
         );
     }
     hr
+}
+
+// MFMapDX9FormatToDXGIFormat and MFMapDXGIFormatToDX9Format from Wine 12.0-rc2,
+// dlls/mfplat/mediatype.c, Copyright 2017 Alistair Leslie-Hughes, LGPL-2.1-or-later.
+// Only one-to-one mappings belong here. The asymmetric depth and sRGB cases follow.
+const DX9_DXGI_FORMATS: &[(u32, u32)] = &[
+    (116, 2), // A32B32G32R32F
+    (D3DFMT_A16B16G16R16F, 10),
+    (36, 11), // A16B16G16R16
+    (110, 13), // Q16W16V16U16
+    (115, 16), // G32R32F
+    (D3DFMT_A2B10G10R10, 24),
+    (D3DFMT_A8B8G8R8, 28),
+    (63, 31), // Q8W8V8U8
+    (112, 34), // G16R16F
+    (34, 35), // G16R16
+    (64, 37), // V16U16
+    (82, 40), // D32F_LOCKABLE
+    (114, 41), // R32F
+    (75, 45), // D24S8
+    (60, 51), // V8U8
+    (111, 54), // R16F
+    (D3DFMT_L16, 56),
+    (D3DFMT_L8, 61),
+    (28, 65), // A8
+    (u32::from_le_bytes(*b"DXT1"), 71),
+    (u32::from_le_bytes(*b"DXT2"), 74),
+    (u32::from_le_bytes(*b"DXT4"), 77),
+    (D3DFMT_A8R8G8B8, 87),
+    (D3DFMT_X8R8G8B8, 88),
+    (u32::from_le_bytes(*b"AYUV"), 100),
+    (u32::from_le_bytes(*b"Y410"), 101),
+    (u32::from_le_bytes(*b"Y416"), 102),
+    (u32::from_le_bytes(*b"NV12"), 103),
+    (u32::from_le_bytes(*b"P010"), 104),
+    (u32::from_le_bytes(*b"P016"), 105),
+    (u32::from_le_bytes(*b"420O"), 106),
+    (u32::from_le_bytes(*b"YUY2"), 107),
+    (u32::from_le_bytes(*b"Y210"), 108),
+    (u32::from_le_bytes(*b"Y216"), 109),
+    (u32::from_le_bytes(*b"NV11"), 110),
+    (u32::from_le_bytes(*b"AI44"), 111),
+    (u32::from_le_bytes(*b"IA44"), 112),
+    (D3DFMT_P8, 113),
+    (40, 114), // A8P8
+];
+
+pub(super) fn map_dxgi_to_dx9(format: u32) -> u32 {
+    let canonical = match format {
+        55 => return 70, // D16_UNORM -> D16_LOCKABLE (one way)
+        29 | 91 => 87,
+        93 => 88,
+        72 | 75 | 78 => format - 1,
+        _ => format,
+    };
+    DX9_DXGI_FORMATS
+        .iter()
+        .find(|&&(_, dxgi)| dxgi == canonical)
+        .map_or(0, |&(dx9, _)| dx9)
+}
+
+pub(super) fn map_dx9_to_dxgi(format: u32) -> u32 {
+    DX9_DXGI_FORMATS
+        .iter()
+        .find(|&&(dx9, _)| dx9 == format)
+        .map_or(0, |&(_, dxgi)| dxgi)
 }

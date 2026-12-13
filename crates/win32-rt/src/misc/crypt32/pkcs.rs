@@ -872,6 +872,10 @@ pub(super) unsafe fn crypt_msg_update_impl(
     }
 }
 
+pub(super) fn has_decode_msg(h_msg: usize) -> bool {
+    DECODE_MSGS.with(h_msg, |_| ()).is_some()
+}
+
 pub(super) fn try_close_decode_msg(h_msg: usize) -> bool {
     DECODE_MSGS.remove(h_msg).is_some()
 }

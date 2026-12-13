@@ -4764,3 +4764,27 @@ fn text_layout_per_attribute_ranges_tabs_kerning_and_inline_objects() {
         let _ = release_com(fac);
     }
 }
+
+
+#[test]
+fn wine12_sfnt_family_only_and_information_ids() {
+    use super::sfnt::parse_font_bytes_metadata;
+    let mut bytes = build_synthetic_ttf();
+    // Locate synthetic subfamily record, leave an invalid unused offset.
+    let signature = [0u8, 3, 0, 1, 4, 9, 0, 2, 0, 16, 0, 18];
+    let index = bytes.windows(signature.len()).position(|s| s == signature).unwrap();
+    bytes[index + 8..index + 12].copy_from_slice(&[0, 0, 0xff, 0xff]);
+    let data = parse_font_bytes_metadata(Arc::new(bytes), "Unnamed");
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0].family_name, "SynthSans");
+    assert_eq!(data[0].face_name, "SynthSans");
+    assert_eq!(data[0].info_strings[&11], "SynthSans");
+    assert!(!data[0].info_strings.contains_key(&12));
+    assert!(!data[0].info_strings.contains_key(&13));
+
+    let mut bytes = build_synthetic_ttf();
+    bytes[index + 6..index + 8].copy_from_slice(&4u16.to_be_bytes());
+    let data = parse_font_bytes_metadata(Arc::new(bytes), "Unnamed");
+    assert_eq!(data[0].info_strings[&16], "SemiBold");
+    assert!(!data[0].info_strings.contains_key(&13));
+}

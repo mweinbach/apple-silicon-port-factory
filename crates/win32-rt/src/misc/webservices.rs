@@ -1,4 +1,7 @@
 // Ported from Wine 11.23 dlls/webservices/ and include/webservices.h (LGPL-2.1-or-later)
+// Binary XML dictionary adapted from Wine 12.0-rc2 dlls/webservices/string.c.
+// Copyright 2015-2017 Hans Leidekker for CodeWeavers
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! `webservices.dll`: Windows Web Services API (WWSAPI).
 //!
 //! Provides real implementations of:
@@ -9,6 +12,7 @@
 //! - DateTime <-> FileTime conversion (`WsDateTimeToFileTime`, `WsFileTimeToDateTime`)
 //! - `WS_MESSAGE`, `WS_CHANNEL`, `WS_LISTENER`, `WS_SERVICE_PROXY` lifecycles & properties, plus all 193 `webservices.spec` exports.
 
+mod dictionary;
 mod xml;
 
 use crate::com::Guid;
@@ -3168,23 +3172,42 @@ pub unsafe extern "win64" fn WsXmlStringEquals(
 }
 
 pub unsafe extern "win64" fn WsGetDictionary(
-    _encoding: u32,
+    encoding: u32,
     dictionary: *mut *mut WsXmlDictionary,
     _error: LPVOID,
 ) -> HRESULT {
     if dictionary.is_null() {
         return E_INVALIDARG;
     }
-    static EMPTY_DICT: OnceLock<usize> = OnceLock::new();
-    let ptr = *EMPTY_DICT.get_or_init(|| {
-        Box::into_raw(Box::new(WsXmlDictionary {
-            guid: crate::com::guid("82704485-222a-4f7c-b97b-e9a462a9662b"),
+    const WS_ENCODING_XML_BINARY_1: u32 = 0;
+    const WS_ENCODING_XML_BINARY_SESSION_1: u32 = 1;
+    if !matches!(encoding, WS_ENCODING_XML_BINARY_1 | WS_ENCODING_XML_BINARY_SESSION_1) {
+        dictionary.write_unaligned(std::ptr::null_mut());
+        return S_OK;
+    }
+
+    // WWS owns a single process-lifetime, immutable dictionary. Each WS_XML_STRING
+    // must refer back to this exact dictionary, including the empty entry.
+    static BINARY_DICTIONARY: OnceLock<usize> = OnceLock::new();
+    let ptr = *BINARY_DICTIONARY.get_or_init(|| {
+        let dict = Box::into_raw(Box::new(WsXmlDictionary {
+            guid: crate::com::guid("f93578f8-5852-4eb7-a6fc-e72bb71db622"),
             strings: std::ptr::null_mut(),
-            string_count: 0,
+            string_count: dictionary::STRINGS.len() as ULONG,
             is_const: TRUE,
-        })) as usize
+        }));
+        let entries: Box<[_]> = dictionary::STRINGS.iter().enumerate().map(|(id, s)| WsXmlString {
+            length: s.len() as ULONG,
+            _pad0: 0,
+            bytes: s.as_ptr().cast_mut(),
+            dictionary: dict.cast(),
+            id: id as ULONG,
+            _pad1: 0,
+        }).collect();
+        (*dict).strings = Box::leak(entries).as_mut_ptr();
+        dict as usize
     });
-    std::ptr::write_unaligned(dictionary, ptr as *mut WsXmlDictionary);
+    dictionary.write_unaligned(ptr as *mut WsXmlDictionary);
     S_OK
 }
 
@@ -3881,6 +3904,36 @@ pub unsafe extern "win64" fn WsWriteType(_a: LPVOID, _b: u32, _c: u32, _d: LPVOI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_dictionary_has_stable_wire_ids_and_back_pointers() {
+        unsafe {
+            let mut slot = [0xa5u8; 10];
+            let out = slot.as_mut_ptr().add(1).cast::<*mut WsXmlDictionary>();
+            let null = std::ptr::null_mut();
+            assert_eq!(WsGetDictionary(0, std::ptr::null_mut(), null), E_INVALIDARG);
+            assert_eq!(WsGetDictionary(0, out, null), S_OK);
+            let address = out.read_unaligned();
+            assert!(!address.is_null());
+            let dict = address.read_unaligned();
+            assert_eq!(dict.guid, crate::com::guid("f93578f8-5852-4eb7-a6fc-e72bb71db622"));
+            assert_eq!((dict.is_const, dict.string_count), (TRUE, 488));
+            for (id, text) in dictionary::STRINGS.iter().enumerate() {
+                let ptr = dict.strings.add(id);
+                let entry = ptr.read_unaligned();
+                assert_eq!(entry.id, id as u32);
+                assert_eq!(entry.dictionary, address.cast());
+                assert_eq!(read_ws_xml_string(ptr).as_deref(), Some(*text));
+            }
+            assert_eq!(read_ws_xml_string(dict.strings).as_deref(), Some("mustUnderstand"));
+            assert_eq!(read_ws_xml_string(dict.strings.add(487)).as_deref(), Some("urn:oasis:names:tc:SAML:1.0:cm:bearer"));
+            assert_eq!(WsGetDictionary(1, out, null), S_OK);
+            assert_eq!(out.read_unaligned(), address);
+            assert_eq!(WsGetDictionary(2, out, null), S_OK);
+            assert!(out.read_unaligned().is_null());
+            assert_eq!((slot[0], slot[9]), (0xa5, 0xa5));
+        }
+    }
 
     fn mk_xml_str(b: &mut Vec<u8>) -> WsXmlString {
         WsXmlString {

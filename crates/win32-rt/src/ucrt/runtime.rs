@@ -19,7 +19,7 @@ type Pifv = unsafe extern "win64" fn() -> i32;
 
 pub unsafe extern "win64" fn _initterm(mut b: *const Option<Pvfv>, e: *const Option<Pvfv>) {
     while b < e {
-        if let Some(f) = *b {
+        if let Some(f) = b.read_unaligned() {
             crate::call_guest8(f as usize, 0, 0, 0, 0, 0, 0, 0, 0);
         }
         b = b.add(1);
@@ -28,7 +28,7 @@ pub unsafe extern "win64" fn _initterm(mut b: *const Option<Pvfv>, e: *const Opt
 
 pub unsafe extern "win64" fn _initterm_e(mut b: *const Option<Pifv>, e: *const Option<Pifv>) -> i32 {
     while b < e {
-        if let Some(f) = *b {
+        if let Some(f) = b.read_unaligned() {
             let r = crate::call_guest8(f as usize, 0, 0, 0, 0, 0, 0, 0, 0) as i32;
             if r != 0 {
                 log::warn!("_initterm_e: initializer {:p} returned {r}", f as *const ());
@@ -434,6 +434,11 @@ pub unsafe extern "win64" fn _getpid() -> i32 {
 // Invalid parameter / assert / abort / terminate
 // ---------------------------------------------------------------------------
 
+// Handler precedence follows Wine 12.0-rc2 dlls/msvcrt/errno.c.
+// Copyright 2000 Jon Griffiths. LGPL-2.1-or-later.
+thread_local! {
+    static THREAD_INVALID_PARAM_HANDLER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 static INVALID_PARAM_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static TERMINATE_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
@@ -444,22 +449,20 @@ pub unsafe extern "win64" fn _get_invalid_parameter_handler() -> usize {
     INVALID_PARAM_HANDLER.load(Ordering::SeqCst)
 }
 pub unsafe extern "win64" fn _set_thread_local_invalid_parameter_handler(h: usize) -> usize {
-    INVALID_PARAM_HANDLER.swap(h, Ordering::SeqCst)
+    THREAD_INVALID_PARAM_HANDLER.with(|slot| slot.replace(h))
 }
 pub unsafe extern "win64" fn _get_thread_local_invalid_parameter_handler() -> usize {
-    INVALID_PARAM_HANDLER.load(Ordering::SeqCst)
+    THREAD_INVALID_PARAM_HANDLER.with(|slot| slot.get())
 }
 
-/// What ucrt functions call on bad arguments: invoke the user handler if
-/// any (and return), else terminate like Windows (fast-fail).
-pub fn invalid_parameter(what: &str) {
-    let h = INVALID_PARAM_HANDLER.load(Ordering::SeqCst);
-    if h != 0 {
-        log::warn!("CRT invalid parameter ({what}); calling user handler");
-        unsafe {
-            let f: unsafe extern "win64" fn(*const u16, *const u16, *const u16, u32, usize) = std::mem::transmute(h);
-            f(std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, 0);
-        }
+fn dispatch_invalid_parameter(what: &str, args: [u64; 5]) {
+    let local = THREAD_INVALID_PARAM_HANDLER.with(|slot| slot.get());
+    let handler = if local != 0 { local } else { INVALID_PARAM_HANDLER.load(Ordering::SeqCst) };
+    if handler != 0 {
+        // The user may replace a handler or call into the CRT from the handler.
+        // No TLS borrow or lock survives the call into guest code.
+        let [expr, func, file, line, reserved] = args;
+        unsafe { crate::call_guest8(handler, expr, func, file, line, reserved, 0, 0, 0) };
         return;
     }
     log::error!("CRT invalid parameter ({what}) with no handler installed: terminating (STATUS_INVALID_CRUNTIME_PARAMETER)");
@@ -467,6 +470,10 @@ pub fn invalid_parameter(what: &str) {
     pr::exit_process(0xC000_0417)
 }
 
+/// Release CRT checks pass no debug strings to the user handler.
+pub fn invalid_parameter(what: &str) {
+    dispatch_invalid_parameter(what, [0; 5]);
+}
 
 pub unsafe extern "win64" fn _invalid_parameter_noinfo() {
     invalid_parameter("_invalid_parameter_noinfo");
@@ -475,14 +482,13 @@ pub unsafe extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
     invalid_parameter("_invalid_parameter_noinfo_noreturn");
     pr::exit_process(0xC000_0417)
 }
-pub unsafe extern "win64" fn _invalid_parameter(e: *const u16, f: *const u16, file: *const u16, line: u32, _r: usize) {
-    invalid_parameter(&format!(
-        "{} in {} at {}:{}",
-        from_wide_opt(e).unwrap_or_default(),
-        from_wide_opt(f).unwrap_or_default(),
-        from_wide_opt(file).unwrap_or_default(),
-        line
-    ));
+pub unsafe extern "win64" fn _invalid_parameter(
+    expr: *const u16, func: *const u16, file: *const u16, line: u32, reserved: usize,
+) {
+    dispatch_invalid_parameter(
+        "_invalid_parameter",
+        [expr as u64, func as u64, file as u64, u64::from(line), reserved as u64],
+    );
 }
 pub unsafe extern "win64" fn _invoke_watson(_e: *const u16, _f: *const u16, _file: *const u16, _line: u32, _r: usize) -> ! {
     log::error!("_invoke_watson: fatal CRT error");
@@ -510,8 +516,7 @@ pub unsafe extern "win64" fn terminate() -> ! {
     let h = TERMINATE_HANDLER.load(Ordering::SeqCst);
     log::error!("terminate() called");
     if h != 0 {
-        let f: unsafe extern "win64" fn() = std::mem::transmute(h);
-        f();
+        crate::call_guest8(h, 0, 0, 0, 0, 0, 0, 0, 0);
     }
     abort()
 }
@@ -572,8 +577,7 @@ pub unsafe extern "win64" fn raise(sig: i32) -> i32 {
             if sig != SIGFPE && sig != SIGILL && sig != SIGSEGV {
                 SIGNALS.lock().unwrap()[sig as usize] = SIG_DFL;
             }
-            let f: unsafe extern "win64" fn(i32) = std::mem::transmute(f);
-            f(sig);
+            crate::call_guest8(f, sig as u64, 0, 0, 0, 0, 0, 0, 0);
             0
         }
     }
@@ -1155,6 +1159,52 @@ pub unsafe extern "win64" fn _o___std_type_info_destroy_list(root_node: *mut c_v
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_parameter_handler_precedes_global_and_forwards_stack_slot() {
+        static LOCAL_ARGS: Mutex<Option<[u64; 5]>> = Mutex::new(None);
+        static GLOBAL_ARGS: Mutex<Option<[u64; 5]>> = Mutex::new(None);
+        unsafe extern "win64" fn local(
+            a: u64, b: u64, c: u64, d: u64, e: u64, _: u64, _: u64, _: u64,
+        ) -> u64 {
+            *LOCAL_ARGS.lock().unwrap() = Some([a, b, c, d, e]);
+            _set_thread_local_invalid_parameter_handler(0);
+            0
+        }
+        unsafe extern "win64" fn global(
+            a: u64, b: u64, c: u64, d: u64, e: u64, _: u64, _: u64, _: u64,
+        ) -> u64 {
+            *GLOBAL_ARGS.lock().unwrap() = Some([a, b, c, d, e]);
+            0
+        }
+        let g = global as *const () as usize;
+        let l = local as *const () as usize;
+        unsafe {
+            let old_global = _set_invalid_parameter_handler(g);
+            let old_local = _set_thread_local_invalid_parameter_handler(l);
+            let states = std::thread::spawn(|| {
+                (_get_thread_local_invalid_parameter_handler(), _get_invalid_parameter_handler())
+            }).join().unwrap();
+            let strings = [65u16, 0, 66, 0, 67, 0];
+            let a = strings.as_ptr();
+            let b = a.add(2);
+            let c = a.add(4);
+            let reserved = 0x1234_5678_9abc_def0;
+            _invalid_parameter(a, b, c, 37, reserved);
+            let first_global = GLOBAL_ARGS.lock().unwrap().take();
+            let after_local = _get_thread_local_invalid_parameter_handler();
+            let mut buf = [0xabu8; 4];
+            let err = crate::ucrt::string::memcpy_s(buf.as_mut_ptr().cast(), buf.len(), std::ptr::null(), 1);
+            _set_thread_local_invalid_parameter_handler(old_local);
+            _set_invalid_parameter_handler(old_global);
+            assert_eq!(states, (0, g));
+            assert_eq!(after_local, 0);
+            assert_eq!(first_global, None);
+            assert_eq!(LOCAL_ARGS.lock().unwrap().take(), Some([a as u64, b as u64, c as u64, 37, reserved as u64]));
+            assert_eq!(GLOBAL_ARGS.lock().unwrap().take(), Some([0; 5]));
+            assert_eq!((err, buf), (EINVAL, [0; 4]));
+        }
+    }
 
     unsafe fn collect_wide_env(mut p: *mut *mut u16) -> Vec<String> {
         assert!(!p.is_null(), "wide env table pointer must not be null");

@@ -5025,7 +5025,9 @@ fn macos_trust_store_and_extended_chain_policies() {
             CertAddCertificateContextToStore(excl_store, cert, 4, std::ptr::null_mut()),
             TRUE
         );
-        let mut engine_cfg = [0u8; 0x60];
+        // The Win7 layout includes both exclusive stores but no dwExclusiveFlags.
+        // Wine 12.0-rc2 dlls/crypt32/tests/chain.c exercises this trust boundary.
+        let mut engine_cfg = [0u8; 0x50];
         std::ptr::write_unaligned(engine_cfg.as_mut_ptr() as *mut u32, engine_cfg.len() as u32);
         // hExclusiveRoot @ +0x40 in CERT_CHAIN_ENGINE_CONFIG (Win64)
         std::ptr::write_unaligned(engine_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, excl_store);
@@ -5421,7 +5423,7 @@ fn macos_trust_store_and_extended_chain_policies() {
             ),
             TRUE
         );
-        let mut ss_eng_cfg = [0u8; 0x60];
+        let mut ss_eng_cfg = [0u8; 0x58];
         std::ptr::write_unaligned(ss_eng_cfg.as_mut_ptr() as *mut u32, ss_eng_cfg.len() as u32);
         std::ptr::write_unaligned(ss_eng_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, ss_root_st);
         let mut ss_eng: *mut c_void = std::ptr::null_mut();
@@ -5569,7 +5571,7 @@ fn macos_trust_store_and_extended_chain_policies() {
             ),
             TRUE
         );
-        let mut ed_eng_cfg = [0u8; 0x60];
+        let mut ed_eng_cfg = [0u8; 0x58];
         std::ptr::write_unaligned(ed_eng_cfg.as_mut_ptr() as *mut u32, ed_eng_cfg.len() as u32);
         std::ptr::write_unaligned(ed_eng_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, ed_root_st);
         let mut ed_eng: *mut c_void = std::ptr::null_mut();
@@ -5893,7 +5895,7 @@ fn macos_trust_store_and_extended_chain_policies() {
         let disjoint_inter = mk_eku_cert(22, "DisjointInter", "DisjointRoot", &[oid_eku_cli], true);
         let disjoint_root_st = CertOpenStore(super::store::CERT_STORE_PROV_MEMORY as *const u8, 0, 0, 0, std::ptr::null());
         assert_eq!(CertAddEncodedCertificateToStore(disjoint_root_st, X509_ASN_ENCODING, disjoint_root.as_ptr(), disjoint_root.len() as u32, 4, std::ptr::null_mut()), TRUE);
-        let mut disjoint_cfg = [0u8; 0x60];
+        let mut disjoint_cfg = [0u8; 0x58];
         std::ptr::write_unaligned(disjoint_cfg.as_mut_ptr() as *mut u32, disjoint_cfg.len() as u32);
         std::ptr::write_unaligned(disjoint_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, disjoint_root_st);
         let mut disjoint_eng: *mut c_void = std::ptr::null_mut();
@@ -6014,7 +6016,7 @@ fn macos_trust_store_and_extended_chain_policies() {
 
         let collide_root_st = CertOpenStore(super::store::CERT_STORE_PROV_MEMORY as *const u8, 0, 0, 0, std::ptr::null());
         assert_eq!(CertAddEncodedCertificateToStore(collide_root_st, X509_ASN_ENCODING, crate::misc::secur32::tests::TEST_CA_DER.as_ptr(), crate::misc::secur32::tests::TEST_CA_DER.len() as u32, 4, std::ptr::null_mut()), TRUE);
-        let mut collide_cfg = [0u8; 0x60];
+        let mut collide_cfg = [0u8; 0x58];
         std::ptr::write_unaligned(collide_cfg.as_mut_ptr() as *mut u32, collide_cfg.len() as u32);
         std::ptr::write_unaligned(collide_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, collide_root_st);
         let mut collide_eng: *mut c_void = std::ptr::null_mut();
@@ -7548,7 +7550,7 @@ fn ssl_policy_retains_tls_role_checks_when_ignoring_hostname() {
             ),
             TRUE
         );
-        let mut eng_cfg = [0u8; 0x60];
+        let mut eng_cfg = [0u8; 0x58];
         std::ptr::write_unaligned(eng_cfg.as_mut_ptr() as *mut u32, eng_cfg.len() as u32);
         std::ptr::write_unaligned(eng_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, root_st);
         let mut eng: *mut c_void = std::ptr::null_mut();
@@ -8222,7 +8224,7 @@ fn chain_para_authenticates_multi_level_issuers_against_same_spki_clone() {
             TRUE
         );
 
-        let mut eng_cfg = [0u8; 0x60];
+        let mut eng_cfg = [0u8; 0x58];
         std::ptr::write_unaligned(eng_cfg.as_mut_ptr() as *mut u32, eng_cfg.len() as u32);
         std::ptr::write_unaligned(eng_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, root_st);
         let mut eng: *mut c_void = std::ptr::null_mut();
@@ -8406,7 +8408,7 @@ fn chain_para_authenticates_multi_level_issuers_against_same_spki_clone() {
 
         let empty_root_st =
             CertOpenStore(CERT_STORE_PROV_MEMORY as *const u8, 0, 0, 0, std::ptr::null());
-        let mut empty_cfg = [0u8; 0x60];
+        let mut empty_cfg = [0u8; 0x58];
         std::ptr::write_unaligned(empty_cfg.as_mut_ptr() as *mut u32, empty_cfg.len() as u32);
         std::ptr::write_unaligned(
             empty_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void,
@@ -8709,7 +8711,7 @@ fn cert_enhkey_usage_prop_enforced_in_chain_and_policy_validation() {
             ),
             TRUE
         );
-        let mut cfg = [0u8; 0x60];
+        let mut cfg = [0u8; 0x58];
         std::ptr::write_unaligned(cfg.as_mut_ptr() as *mut u32, cfg.len() as u32);
         std::ptr::write_unaligned(cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, root_st);
         let mut eng: *mut c_void = std::ptr::null_mut();
@@ -8981,7 +8983,7 @@ fn cert_enhkey_usage_prop_enforced_in_chain_and_policy_validation() {
             TRUE
         );
         CertFreeCertificateContext(root_ctx);
-        let mut rcfg = [0u8; 0x60];
+        let mut rcfg = [0u8; 0x58];
         std::ptr::write_unaligned(rcfg.as_mut_ptr() as *mut u32, rcfg.len() as u32);
         std::ptr::write_unaligned(
             rcfg.as_mut_ptr().add(0x40) as *mut *mut c_void,
@@ -9268,6 +9270,7 @@ fn cert_collection_store_and_enhanced_key_usage() {
     let cert_with_eku = make_cert(11, "CollHighPrio", Some(&[OID_SERVER_AUTH, OID_CODE_SIGN]));
 
     unsafe {
+        assert_usage_intersection(&cert_no_eku, &cert_with_eku);
         // 1. Collection store aggregates siblings in descending dwPriority order and retains sibling lifetime.
         let coll = CertOpenStore(CERT_STORE_PROV_COLLECTION as *const u8, 0, 0, 0, std::ptr::null());
         assert!(!coll.is_null());
@@ -10496,4 +10499,594 @@ fn cert_store_providers_find_types_and_msg_params_zero_stubs() {
         assert_eq!(CryptMsgClose(h_msg), TRUE);
         let _ = CERT_STORE_PROV_MEMORY;
     }
+}
+
+// Wine 12.0-rc2 dlls/crypt32/tests/chain.c (Copyright 2006 Juan Lang,
+// LGPL-2.1-or-later) covers the unflagged exclusive-root configuration.
+// The chain policy tests above exercise that layout with an actual root.
+#[test]
+fn chain_engine_config_requires_a_complete_win64_layout() {
+    unsafe {
+        let mut storage = [0u8; 89];
+        let config = storage.as_mut_ptr().add(1);
+        for size in [0x40u32, 0x50, 0x58] {
+            config.cast::<u32>().write_unaligned(size);
+            let mut engine = std::ptr::null_mut();
+            assert_eq!(CertCreateCertificateChainEngine(config.cast(), &mut engine), TRUE);
+            assert!(!engine.is_null());
+            CertFreeCertificateChainEngine(engine);
+        }
+        for size in [0u32, 0x3f, 0x41, 0x48, 0x4f, 0x54, 0x59, 0x60] {
+            config.cast::<u32>().write_unaligned(size);
+            let mut engine = 7usize as *mut c_void;
+            assert_eq!(CertCreateCertificateChainEngine(config.cast(), &mut engine), FALSE);
+            assert_eq!(crate::teb::last_error(), E_INVALIDARG as u32);
+            assert_eq!(engine as usize, 7);
+        }
+        config.cast::<u32>().write_unaligned(0x40);
+        config.add(0x20).cast::<u32>().write_unaligned(1);
+        let mut engine = std::ptr::null_mut();
+        assert_eq!(CertCreateCertificateChainEngine(config.cast(), &mut engine), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        assert!(engine.is_null());
+    }
+}
+
+#[test]
+fn certificate_identity_validity_and_crl_boundaries() {
+    use std::ptr::{addr_of_mut, null};
+    unsafe {
+        let mut a = [0u8; size_of::<CertInfo>() + 1];
+        let mut b = a;
+        let a = a.as_mut_ptr().add(1).cast::<CertInfo>();
+        let b = b.as_mut_ptr().add(1).cast::<CertInfo>();
+        let blob = |s: &[u8]| CryptDataBlob { cb_data: s.len() as u32, pb_data: s.as_ptr() };
+        addr_of_mut!((*a).serial_number).write_unaligned(blob(&[9]));
+        addr_of_mut!((*b).serial_number).write_unaligned(blob(&[9, 0]));
+        addr_of_mut!((*a).issuer).write_unaligned(blob(b"CA"));
+        addr_of_mut!((*b).issuer).write_unaligned(blob(b"CA"));
+        assert_eq!(CertCompareCertificate(1, a.cast(), b.cast()), TRUE);
+        addr_of_mut!((*b).issuer).write_unaligned(blob(b"CB"));
+        assert_eq!(CertCompareCertificate(1, a.cast(), b.cast()), FALSE);
+        addr_of_mut!((*b).issuer).write_unaligned(blob(b"CA"));
+        addr_of_mut!((*b).serial_number).write_unaligned(blob(&[10]));
+        assert_eq!(CertCompareCertificate(1, a.cast(), b.cast()), FALSE);
+        assert_eq!(CertCompareCertificate(1, null(), b.cast()), FALSE);
+        for info in [a, b] {
+            addr_of_mut!((*info).not_before).write_unaligned(11);
+            addr_of_mut!((*info).not_after).write_unaligned(99);
+        }
+        assert_eq!(CertVerifyValidityNesting(a.cast(), b.cast()), TRUE);
+        addr_of_mut!((*a).not_before).write_unaligned(10);
+        assert_eq!(CertVerifyValidityNesting(a.cast(), b.cast()), FALSE);
+        addr_of_mut!((*a).not_before).write_unaligned(12);
+        addr_of_mut!((*a).not_after).write_unaligned(100);
+        assert_eq!(CertVerifyValidityNesting(a.cast(), b.cast()), FALSE);
+        assert_eq!(CertVerifyValidityNesting(null(), b.cast()), FALSE);
+
+        let mut crl = [0u8; 65];
+        let crl = crl.as_mut_ptr().add(1);
+        crl.add(48).cast::<u64>().write_unaligned(11);
+        crl.add(56).cast::<u64>().write_unaligned(99);
+        for (time, expected) in [(10u64, -1), (11, 0), (88, 0), (99, 0), (100, 1)] {
+            let t = (&time as *const u64).cast();
+            assert_eq!(CertVerifyCRLTimeValidity(t, crl.cast()), expected);
+            assert_eq!(CertVerifyTimeValidity(t, b.cast()), expected);
+        }
+        crl.add(48).cast::<u64>().write_unaligned(0);
+        crl.add(56).cast::<u64>().write_unaligned(0);
+        assert_eq!(CertVerifyCRLTimeValidity(null(), crl.cast()), 1);
+    }
+}
+
+#[test]
+fn certificate_attribute_lookups_return_the_original_guest_element() {
+    use std::ptr::{null, null_mut};
+    unsafe {
+        let want = b"2.5.4.3\0".as_ptr();
+        let other = b"2.5.4.30\0".as_ptr();
+        let mut bytes = [0u8; 97];
+        let first = bytes.as_mut_ptr().add(1);
+        first.cast::<LPCSTR>().write_unaligned(other);
+        first.add(24).cast::<LPCSTR>().write_unaligned(want);
+        first.add(48).cast::<LPCSTR>().write_unaligned(want);
+        assert_eq!(CertFindAttribute(want, 3, first.cast()), first.add(24).cast());
+        assert_eq!(CertFindAttribute(want, 1, first.cast()), null_mut());
+        assert_eq!(CertFindAttribute(null(), 2, first.cast()), null_mut());
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        crate::teb::set_last_error(0x4242);
+        assert_eq!(CertFindAttribute(null(), 0, null_mut()), null_mut());
+        assert_eq!(crate::teb::last_error(), 0x4242);
+        first.add(32).cast::<LPCSTR>().write_unaligned(want);
+        assert_eq!(CertFindExtension(want, 2, first.cast()), first.add(32).cast());
+        let rdns = [
+            CertRdn { c_rdn_attr: 0, rg_rdn_attr: null() },
+            CertRdn { c_rdn_attr: 2, rg_rdn_attr: first.cast() },
+        ];
+        let name = CertNameInfo { c_rdn: 2, rg_rdn: rdns.as_ptr() };
+        let name_ptr = (&name as *const CertNameInfo).cast();
+        assert_eq!(CertFindRDNAttr(want, name_ptr), first.add(32).cast());
+        assert_eq!(CertFindRDNAttr(other, name_ptr), first.cast());
+        assert_eq!(CertFindRDNAttr(b"2.5.4.99\0".as_ptr(), name_ptr), null_mut());
+        assert_eq!(CertFindRDNAttr(null(), name_ptr), null_mut());
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+    }
+}
+
+#[test]
+fn rsa_metadata_compares_decoded_components_and_raw_bit_counts() {
+    use wintrust::{CertPublicKeyInfo, CryptAlgId, CryptBitBlob};
+    let info = |bytes: &[u8], unused| CertPublicKeyInfo {
+        algorithm: CryptAlgId {
+            psz_obj_id: b"1.2.840.113549.1.1.1\0".as_ptr(),
+            parameters: CryptDataBlob { cb_data: 0, pb_data: std::ptr::null() },
+        },
+        public_key: CryptBitBlob {
+            cb_data: bytes.len() as u32, pb_data: bytes.as_ptr(), c_unused_bits: unused,
+        },
+    };
+    unsafe {
+        let a = info(&[0x30, 7, 2, 2, 0, 0x81, 2, 1, 3], 0);
+        let b = info(&[0x30, 6, 2, 1, 0x81, 2, 1, 3], 0);
+        let c = info(&[0x30, 7, 2, 2, 0, 0x81, 2, 1, 5], 0);
+        let ptr = |key: &CertPublicKeyInfo| (key as *const CertPublicKeyInfo).cast();
+        assert_eq!(CertComparePublicKeyInfo(1, ptr(&a), ptr(&b)), TRUE);
+        assert_eq!(CertComparePublicKeyInfo(0, ptr(&a), ptr(&b)), FALSE);
+        assert_eq!(CertComparePublicKeyInfo(1, ptr(&a), ptr(&c)), FALSE);
+        assert_eq!(CertGetPublicKeyLength(1, ptr(&a)), 8);
+        assert_eq!(CertGetPublicKeyLength(0, ptr(&a)), 0);
+        assert_eq!(crate::teb::last_error(), err::ERROR_FILE_NOT_FOUND);
+        let raw = info(&[4, 0x80], 0);
+        assert_eq!(CertComparePublicKeyInfo(1, ptr(&raw), ptr(&raw)), TRUE);
+        assert_eq!(CertComparePublicKeyInfo(1, ptr(&raw), ptr(&info(&[4, 0x80], 2))), FALSE);
+        assert_eq!(CertComparePublicKeyInfo(1, ptr(&a), ptr(&raw)), FALSE);
+        assert_eq!(CertGetPublicKeyLength(1, ptr(&raw)), 0);
+        assert_eq!(CertGetPublicKeyLength(1, std::ptr::null()), 0);
+    }
+}
+
+#[test]
+fn crypt_oid_enumeration_matches_lookup_and_propagates_stop() {
+    use super::decode::{CryptOidInfo, CRYPT_HASH_ALG_OID_GROUP_ID};
+    unsafe extern "win64" fn visit(info: *const CryptOidInfo, arg: *mut u32) -> BOOL {
+        let info = info.read_unaligned();
+        let count = arg.read_unaligned();
+        if info.dw_group_id != CRYPT_HASH_ALG_OID_GROUP_ID
+            || CertOIDToAlgId(info.psz_oid) != info.dw_value
+        {
+            arg.write_unaligned(u32::MAX);
+            return FALSE;
+        }
+        arg.write_unaligned(count + 1);
+        BOOL::from(count < 2)
+    }
+    unsafe {
+        let alg = 0x800c;
+        let oid = CertAlgIdToOID(alg);
+        assert_eq!(crate::strings::from_ansi(oid), "2.16.840.1.101.3.4.2.1");
+        assert_eq!(CertOIDToAlgId(oid), alg);
+        assert_eq!(CertOIDToAlgId(c"9.8.7.6".as_ptr().cast()), 0);
+        assert!(CertAlgIdToOID(0xabcd_1234).is_null());
+        let cb = visit as *const () as usize;
+        crate::register_native_va(cb as u64, cb);
+        let mut raw = [0u8; 6];
+        let count = raw.as_mut_ptr().add(1).cast::<u32>();
+        assert_eq!(
+            CryptEnumOIDInfo(CRYPT_HASH_ALG_OID_GROUP_ID, 0, count.cast(), cb),
+            FALSE
+        );
+        assert_eq!(count.read_unaligned(), 3);
+        assert_eq!(CryptEnumOIDInfo(0xffff, 0, count.cast(), cb), TRUE);
+        assert_eq!(count.read_unaligned(), 3);
+        assert_eq!(CryptEnumOIDInfo(0, 0, count.cast(), 0), FALSE);
+    }
+}
+
+#[test]
+fn rdn_text_conversions_do_not_split_short_output() {
+    unsafe {
+        let data = [0xa5u8, b'A', 0, 0xe9, 0, 0xff];
+        let blob = CryptDataBlob {
+            cb_data: 4,
+            pb_data: data.as_ptr().add(1),
+        };
+        let p = std::ptr::addr_of!(blob).cast();
+        let mut raw = [0xccu8; 8];
+        let w = raw.as_mut_ptr().add(1).cast::<u16>();
+        assert_eq!(CertRDNValueToStrW(13, p, std::ptr::null_mut(), 0), 3);
+        assert_eq!(CertRDNValueToStrW(13, p, w, 2), 1);
+        assert_eq!(&raw[1..5], &[0, 0, 0xcc, 0xcc]);
+        assert_eq!(CertRDNValueToStrW(12, p, w, 3), 3);
+        assert_eq!(raw, [0xcc, 65, 0, 0xe9, 0, 0, 0, 0xcc]);
+        let mut out = [0xcc; 6];
+        assert_eq!(CertRDNValueToStrA(12, p, out.as_mut_ptr(), 6), 4);
+        assert_eq!(&out[..4], "Aé\0".as_bytes());
+        let narrow = CryptDataBlob {
+            cb_data: 2,
+            pb_data: b"CN".as_ptr(),
+        };
+        assert_eq!(
+            CertRDNValueToStrW(4, std::ptr::addr_of!(narrow).cast(), w, 3),
+            3
+        );
+        assert_eq!(raw, [0xcc, 67, 0, 78, 0, 0, 0, 0xcc]);
+    }
+}
+
+#[test]
+fn crypt_hash_helpers_calculate_tbs_and_spki_digests() {
+    use crate::misc::bcrypt::Digest;
+    unsafe {
+        let mut out = [0xccu8; 34];
+        let buf = out.as_mut_ptr().add(1);
+        let mut length = [0u8; 6];
+        let n = length.as_mut_ptr().add(1).cast::<u32>();
+        let null = std::ptr::null_mut();
+        let bytes = b"abc";
+        assert_eq!(
+            CryptHashCertificate(0, 0, 0, bytes.as_ptr(), 3, null, n),
+            TRUE
+        );
+        assert_eq!(n.read_unaligned(), 20);
+        assert_eq!(
+            CryptHashCertificate(0, 0, 0, bytes.as_ptr(), 3, buf, n),
+            TRUE
+        );
+        assert_eq!(&out[1..21], Digest::Sha1.hash(bytes));
+        let sha = crate::strings::to_wide_z("SHA256");
+        assert_eq!(
+            CryptHashCertificate2(sha.as_ptr(), 0, null.cast(), bytes.as_ptr(), 3, buf, n),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), err::ERROR_MORE_DATA);
+        assert_eq!(&out[1..21], Digest::Sha1.hash(bytes));
+        assert_eq!(
+            CryptHashCertificate2(sha.as_ptr(), 0, null.cast(), bytes.as_ptr(), 3, null, n),
+            TRUE
+        );
+        assert_eq!(n.read_unaligned(), 32);
+        assert_eq!(
+            CryptHashCertificate2(sha.as_ptr(), 0, null.cast(), bytes.as_ptr(), 3, buf, n),
+            TRUE
+        );
+        assert_eq!(&out[1..33], Digest::Sha256.hash(bytes));
+        let inaccessible = (usize::MAX - 1) as *const u8;
+        assert_eq!(
+            CryptHashCertificate2(sha.as_ptr(), 0, null.cast(), inaccessible, 8, buf, n),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        assert_eq!(CryptHashToBeSigned(0, 1, inaccessible, 8, buf, n), FALSE);
+        assert_eq!(&out[1..33], Digest::Sha256.hash(bytes));
+        let unsupported = crate::strings::to_wide_z("not-a-digest");
+        assert_eq!(
+            CryptHashCertificate2(
+                unsupported.as_ptr(),
+                0,
+                null.cast(),
+                bytes.as_ptr(),
+                3,
+                buf,
+                n
+            ),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), 0xc000_0225);
+
+        let der = test_vectors::RSA1024_LEAF_SHA256_DER;
+        let tbs = super::asn1::parse_cert_der_parts(der).unwrap().tbs_raw;
+        assert_eq!(
+            CryptHashToBeSigned(0, 1, der.as_ptr(), der.len() as u32, buf, n),
+            TRUE
+        );
+        assert_eq!(&out[1..33], Digest::Sha256.hash(tbs));
+        assert_eq!(CryptHashToBeSigned(0, 1, der.as_ptr(), 2, buf, n), FALSE);
+        assert_eq!(&out[1..33], Digest::Sha256.hash(tbs));
+        let empty: wintrust::CertPublicKeyInfo = std::mem::zeroed();
+        assert_eq!(
+            CryptHashPublicKeyInfo(0, 0, 0, 1, std::ptr::addr_of!(empty).cast(), buf, n),
+            TRUE
+        );
+        assert_eq!(n.read_unaligned(), 16);
+        assert_eq!(
+            &out[1..17],
+            &[
+                0xb8, 0x51, 0x3a, 0x31, 0x0e, 0x9f, 0x40, 0x36, 0x9c, 0x92, 0x45, 0x1b, 0x9d, 0xc8,
+                0xf9, 0xf6
+            ]
+        );
+        assert_eq!((out[0], out[33]), (0xcc, 0xcc));
+        assert_eq!((length[0], length[5]), (0, 0));
+    }
+}
+
+#[test]
+fn intended_usage_decodes_bit_order_and_clears_only_trailing_capacity() {
+    #[repr(C)]
+    struct Extension {
+        oid: LPCSTR,
+        critical: BOOL,
+        value: CryptDataBlob,
+    }
+    unsafe {
+        let mut cert: CertInfo = std::mem::zeroed();
+        let p = std::ptr::addr_of!(cert).cast();
+        let mut usage = [0xccu8; 6];
+        let out = usage.as_mut_ptr().add(1);
+        assert_eq!(CertGetIntendedKeyUsage(1, p, out, 4), FALSE);
+        assert_eq!(crate::teb::last_error(), 0);
+        let bits = [0xff, 0xfe];
+        let value = wintrust::CryptBitBlob {
+            cb_data: 2,
+            pb_data: bits.as_ptr(),
+            c_unused_bits: 1,
+        };
+        let mut der = [0; 5];
+        let mut n = 5;
+        assert_eq!(
+            CryptEncodeObject(
+                1,
+                super::asn1::X509_BITS as LPCSTR,
+                std::ptr::addr_of!(value).cast(),
+                der.as_mut_ptr(),
+                &mut n
+            ),
+            TRUE
+        );
+        assert_eq!(der, [3, 3, 1, 0xff, 0xfe]);
+        let mut ext = Extension {
+            oid: c"2.5.29.15".as_ptr().cast(),
+            critical: TRUE,
+            value: CryptDataBlob {
+                cb_data: n,
+                pb_data: der.as_ptr(),
+            },
+        };
+        cert.c_extension = 1;
+        cert.rg_extension = std::ptr::addr_of_mut!(ext).cast();
+        let p = std::ptr::addr_of!(cert).cast();
+        assert_eq!(CertGetIntendedKeyUsage(1, p, out, 1), FALSE);
+        assert_eq!(usage, [0xcc; 6]);
+        assert_eq!(CertGetIntendedKeyUsage(1, p, out, 4), TRUE);
+        assert_eq!(usage, [0xcc, 0xff, 0xfe, 0, 0, 0xcc]);
+        let bad = [3, 3, 9, 0xff, 0xff];
+        ext.value.pb_data = bad.as_ptr();
+        cert.rg_extension = std::ptr::addr_of_mut!(ext).cast();
+        assert_eq!(
+            CertGetIntendedKeyUsage(1, std::ptr::addr_of!(cert).cast(), out, 4),
+            FALSE
+        );
+    }
+}
+
+#[test]
+fn crypt_message_signer_counts_and_duplicate_lifetime() {
+    unsafe {
+        let der = test_vectors::PKCS7_SIGNED_DER;
+        let enc = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+        assert_eq!(
+            CryptGetMessageSignerCount(enc, der.as_ptr(), der.len() as u32),
+            1
+        );
+        assert_eq!(CryptGetMessageSignerCount(enc, der.as_ptr(), 2), -1);
+        let store = CryptGetMessageCertificates(enc, 0, 0, der.as_ptr(), der.len() as u32);
+        assert!(!store.is_null());
+        let cert = CertEnumCertificatesInStore(store, std::ptr::null_mut());
+        assert!(!cert.is_null());
+        assert_eq!(CertFreeCertificateContext(cert), TRUE);
+        assert_eq!(CertCloseStore(store, 0), TRUE);
+        let msg = CryptMsgOpenToDecode(enc, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        assert!(!msg.is_null());
+        let copy = CryptMsgDuplicate(msg);
+        assert_eq!(copy, msg);
+        let split = der.len() / 2;
+        assert_eq!(CryptMsgUpdate(msg, der.as_ptr(), split as u32, FALSE), TRUE);
+        assert_eq!(CryptMsgClose(msg), TRUE);
+        assert_eq!(
+            CryptMsgUpdate(
+                copy,
+                der.as_ptr().add(split),
+                (der.len() - split) as u32,
+                TRUE
+            ),
+            TRUE
+        );
+        let mut count = 0u32;
+        let mut size = 4;
+        assert_eq!(
+            CryptMsgGetParam(
+                copy,
+                CMSG_SIGNER_COUNT_PARAM,
+                0,
+                std::ptr::addr_of_mut!(count).cast(),
+                &mut size
+            ),
+            TRUE
+        );
+        assert_eq!(count, 1);
+        assert_eq!(CryptMsgClose(copy), TRUE);
+        assert!(CryptMsgDuplicate(copy).is_null());
+        assert!(CryptMsgDuplicate(std::ptr::null_mut()).is_null());
+    }
+}
+
+#[test]
+fn certificate_store_properties_are_copied_shared_and_released() {
+    use super::store::{
+        CERT_ACCESS_STATE_PROP_ID, CERT_STORE_PROV_COLLECTION, CERT_STORE_PROV_MEMORY,
+    };
+    unsafe {
+        let null = std::ptr::null();
+        let store = CertOpenStore(CERT_STORE_PROV_MEMORY as *const u8, 0, 0, 0, null);
+        let coll = CertOpenStore(CERT_STORE_PROV_COLLECTION as *const u8, 0, 0, 0, null);
+        assert!(!store.is_null() && !coll.is_null());
+        let mut data = [1u8, 2, 3, 4];
+        let blob = CryptDataBlob {
+            cb_data: 4,
+            pb_data: data.as_ptr(),
+        };
+        let mut raw = [0u8; 17];
+        let p = raw.as_mut_ptr().add(1).cast::<CryptDataBlob>();
+        p.write_unaligned(blob);
+        let prop = 0x8001;
+        assert_eq!(CertSetStoreProperty(store, prop, 0, p.cast()), TRUE);
+        data.fill(0x33);
+        let mut length = 0;
+        assert_eq!(
+            CertGetStoreProperty(store, prop, std::ptr::null_mut(), &mut length),
+            TRUE
+        );
+        assert_eq!(length, 4);
+        let dup = CertDuplicateStore(store);
+        assert_eq!(CertCloseStore(store, 0), TRUE);
+        length = 3;
+        assert_eq!(
+            CertGetStoreProperty(dup, prop, data.as_mut_ptr().cast(), &mut length),
+            FALSE
+        );
+        assert_eq!((data, length), ([0x33; 4], 4));
+        assert_eq!(
+            CertGetStoreProperty(dup, prop, data.as_mut_ptr().cast(), &mut length),
+            TRUE
+        );
+        assert_eq!(data, [1, 2, 3, 4]);
+        assert_eq!(
+            CertSetStoreProperty(dup, CERT_ACCESS_STATE_PROP_ID, 0, p.cast()),
+            FALSE
+        );
+        assert_eq!(
+            CertGetStoreProperty(
+                dup,
+                CERT_ACCESS_STATE_PROP_ID,
+                data.as_mut_ptr().cast(),
+                &mut length
+            ),
+            TRUE
+        );
+        assert_eq!(data, [0; 4]);
+        assert_eq!(CertSetStoreProperty(dup, prop, 0, null), TRUE);
+        assert_eq!(
+            CertGetStoreProperty(dup, prop, std::ptr::null_mut(), &mut length),
+            FALSE
+        );
+        assert_eq!(CertAddStoreToCollection(coll, dup, 0, 0), TRUE);
+        assert_eq!(CertCloseStore(dup, 0), TRUE);
+        assert_eq!(
+            CertGetStoreProperty(
+                dup,
+                CERT_ACCESS_STATE_PROP_ID,
+                std::ptr::null_mut(),
+                &mut length
+            ),
+            TRUE
+        );
+        CertRemoveStoreFromCollection(coll, dup);
+        assert_eq!(
+            CertGetStoreProperty(
+                dup,
+                CERT_ACCESS_STATE_PROP_ID,
+                std::ptr::null_mut(),
+                &mut length
+            ),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+        assert_eq!(CertCloseStore(coll, 0), TRUE);
+    }
+}
+
+unsafe fn assert_usage_intersection(unrestricted: &[u8], restricted: &[u8]) {
+    let a = CertCreateCertificateContext(
+        X509_ASN_ENCODING,
+        unrestricted.as_ptr(),
+        unrestricted.len() as u32,
+    );
+    let b = CertCreateCertificateContext(
+        X509_ASN_ENCODING,
+        restricted.as_ptr(),
+        restricted.len() as u32,
+    );
+    assert!(!a.is_null() && !b.is_null());
+    let certs = [a as *const c_void, b as *const c_void];
+    let mut count = 0;
+    let mut size = 0;
+    assert_eq!(
+        CertGetValidUsages(
+            1,
+            certs.as_ptr(),
+            &mut count,
+            std::ptr::null_mut(),
+            &mut size
+        ),
+        TRUE
+    );
+    assert_eq!((count, size), (-1, 0));
+    let server = c"1.3.6.1.5.5.7.3.1".as_ptr().cast::<u8>();
+    let client = c"1.3.6.1.5.5.7.3.2".as_ptr().cast::<u8>();
+    assert_eq!(CertAddEnhancedKeyUsageIdentifier(a, client), TRUE);
+    assert_eq!(CertAddEnhancedKeyUsageIdentifier(a, client), TRUE);
+    assert_eq!(
+        CertGetValidUsages(
+            2,
+            certs.as_ptr(),
+            &mut count,
+            std::ptr::null_mut(),
+            &mut size
+        ),
+        TRUE
+    );
+    assert_eq!((count, size), (0, 0));
+    assert_eq!(CertAddEnhancedKeyUsageIdentifier(a, server), TRUE);
+    assert_eq!(
+        CertEnumCertificateContextProperties(a, 0),
+        super::store::CERT_ENHKEY_USAGE_PROP_ID
+    );
+    assert_eq!(
+        CertEnumCertificateContextProperties(a, super::store::CERT_ENHKEY_USAGE_PROP_ID),
+        0
+    );
+    let mut buf = [0xccu8; 50];
+    let out = buf.as_mut_ptr().add(1).cast::<LPSTR>();
+    assert_eq!(
+        CertGetValidUsages(2, certs.as_ptr(), &mut count, out, &mut size),
+        FALSE
+    );
+    assert_eq!(crate::teb::last_error(), err::ERROR_MORE_DATA);
+    assert_eq!((count, size), (1, 26));
+    assert_eq!(buf, [0xcc; 50]);
+    assert_eq!(
+        CertGetValidUsages(2, certs.as_ptr(), &mut count, out, &mut size),
+        TRUE
+    );
+    assert_eq!(out.read_unaligned(), buf.as_mut_ptr().add(9));
+    assert_eq!(
+        std::ffi::CStr::from_ptr(out.read_unaligned().cast()),
+        c"1.3.6.1.5.5.7.3.1"
+    );
+    assert_eq!((buf[0], buf[27]), (0xcc, 0xcc));
+    assert_eq!(CertRemoveEnhancedKeyUsageIdentifier(a, server), TRUE);
+    assert_eq!(CertRemoveEnhancedKeyUsageIdentifier(a, client), TRUE);
+    assert_eq!(CertEnumCertificateContextProperties(a, 0), 0);
+    let none = CertEnhkeyUsage {
+        c_usage_identifier: 0,
+        rgpsz_usage_identifier: std::ptr::null(),
+    };
+    assert_eq!(
+        CertSetEnhancedKeyUsage(a, std::ptr::addr_of!(none).cast()),
+        TRUE
+    );
+    assert_eq!(
+        CertGetValidUsages(
+            1,
+            certs.as_ptr(),
+            &mut count,
+            std::ptr::null_mut(),
+            &mut size
+        ),
+        TRUE
+    );
+    assert_eq!((count, size), (0, 0));
+    assert_eq!(CertSetEnhancedKeyUsage(a, std::ptr::null()), TRUE);
+    assert_eq!(CertFreeCertificateContext(a), TRUE);
+    assert_eq!(CertFreeCertificateContext(b), TRUE);
 }

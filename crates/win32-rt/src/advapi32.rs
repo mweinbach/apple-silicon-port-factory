@@ -3,9 +3,7 @@
 //! * ETW (`Event*`): providers register fine; no trace session can ever be
 //!   enabled, so writes are dropped exactly as on Windows with no listener.
 //! * Event log (`RegisterEventSourceW`/`ReportEventW`): forwarded to `log`.
-//! * Registry: empty, read-only for now. Opens fail with
-//!   ERROR_FILE_NOT_FOUND (logged at debug so we can see what is queried);
-//!   creating/writing keys is a STUB failure.
+//! * Registry: guest key and value storage, enumeration and change notifications.
 //! * Tokens/privileges: a process token exists with full `GetTokenInformation`
 //!   coverage; no privilege can be enabled (AdjustTokenPrivileges reports
 //!   ERROR_NOT_ALL_ASSIGNED, like a standard user without SeLockMemoryPrivilege).
@@ -21,6 +19,34 @@ use crate::types::*;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+#[path = "advapi32/sid.rs"]
+mod sid;
+// @exports AllocateAndInitializeSid AreAllAccessesGranted AreAnyAccessesGranted
+// @exports ConvertSidToStringSidA ConvertSidToStringSidW ConvertStringSidToSidA
+// @exports ConvertStringSidToSidW CopySid CreateWellKnownSid EqualDomainSid EqualPrefixSid EqualSid
+// @exports FreeSid GetLengthSid GetSidIdentifierAuthority GetSidLengthRequired GetSidSubAuthority
+// @exports GetSidSubAuthorityCount GetWindowsAccountDomainSid InitializeSid IsValidSid
+// @exports IsWellKnownSid MapGenericMask
+pub use self::sid::{
+    AllocateAndInitializeSid, AreAllAccessesGranted, AreAnyAccessesGranted, ConvertSidToStringSidA,
+    ConvertSidToStringSidW, ConvertStringSidToSidA, ConvertStringSidToSidW, CopySid,
+    CreateWellKnownSid, EqualDomainSid, EqualPrefixSid, EqualSid, FreeSid, GetLengthSid,
+    GetSidIdentifierAuthority, GetSidLengthRequired, GetSidSubAuthority, GetSidSubAuthorityCount,
+    GetWindowsAccountDomainSid, InitializeSid, IsValidSid, IsWellKnownSid, MapGenericMask,
+};
+
+#[path = "advapi32/registry_helpers.rs"]
+mod registry_helpers;
+// @exports RegCreateKeyW RegCreateKeyA RegEnumKeyW RegEnumKeyA RegOpenCurrentUser RegConnectRegistryW
+// @exports RegConnectRegistryA RegSetKeyValueW RegSetKeyValueA RegDeleteKeyValueW RegDeleteKeyValueA
+// @exports RegRenameKey
+// @exports RegSetValueW RegSetValueA RegQueryValueW RegQueryValueA RegCopyTreeA RegCopyTreeW
+pub use self::registry_helpers::{
+    RegConnectRegistryA, RegConnectRegistryW, RegCopyTreeA, RegCopyTreeW, RegCreateKeyA, RegCreateKeyW,
+    RegDeleteKeyValueA, RegDeleteKeyValueW, RegEnumKeyA, RegEnumKeyW, RegOpenCurrentUser, RegQueryValueA,
+    RegQueryValueW, RegRenameKey, RegSetKeyValueA, RegSetKeyValueW, RegSetValueA, RegSetValueW,
+};
 
 pub static EXPORTS: &[crate::Export] = include!(concat!(env!("OUT_DIR"), "/advapi32_exports.rs"));
 
@@ -39,6 +65,11 @@ const ERROR_NO_SUCH_PRIVILEGE: u32 = 1313;
 fn err<T>(e: u32, v: T) -> T {
     crate::teb::set_last_error(e);
     v
+}
+
+/// The Win32 wrapper widens the native BOOLEAN result to BOOL.
+pub unsafe extern "win64" fn IsTextUnicode(data: *const c_void, bytes: i32, tests: *mut i32) -> BOOL {
+    crate::ntdll::RtlIsTextUnicode(data, bytes, tests) as BOOL
 }
 
 // ------------------------------------------------------------------- ETW
@@ -168,9 +199,17 @@ const RRF_SUBKEY_WOW6432KEY: u32 = 0x0002_0000;
 const RRF_NOEXPAND: u32 = 0x1000_0000;
 const RRF_ZEROONFAILURE: u32 = 0x2000_0000;
 
+// All open handles to one registry key share its live path. Deleting an
+// entry retires that identity, so re-creating the same path cannot revive
+// stale handles held by a registry stream or by another guest thread.
+type RegPath = std::sync::RwLock<Option<String>>;
+
 struct RegKey {
-    path: String,
+    path: Arc<RegPath>,
+    access: u32,
 }
+
+const ERROR_KEY_DELETED: u32 = 1018;
 
 impl handles::KObject for RegKey {
     fn type_name(&self) -> &'static str {
@@ -232,6 +271,7 @@ struct Registry {
     /// Original-case leaf key name keyed by lowercased full registry path.
     key_names: std::collections::BTreeMap<String, String>,
     watchers: Vec<RegWatcher>,
+    open_paths: std::collections::BTreeMap<String, std::sync::Weak<RegPath>>,
 }
 
 fn path_matches_watch(watch_path: &str, watch_subtree: bool, changed_path: &str) -> bool {
@@ -257,6 +297,22 @@ fn signal_reg_events(events: Vec<Arc<handles::Event>>) {
 }
 
 impl Registry {
+    fn open_key(&mut self, name: &str, access: u32) -> Arc<RegKey> {
+        let slot = self.open_paths.entry(name.to_owned()).or_default();
+        let path = slot.upgrade().unwrap_or_else(|| {
+            let path = Arc::new(RegPath::new(Some(name.to_owned())));
+            *slot = Arc::downgrade(&path);
+            path
+        });
+        Arc::new(RegKey { path, access })
+    }
+
+    fn retire_key(&mut self, name: &str) {
+        if let Some(path) = self.open_paths.remove(name).and_then(|weak| weak.upgrade()) {
+            *path.write().unwrap() = None;
+        }
+    }
+
     fn take_triggered(&mut self, changed_paths: &[&str], mask: u32) -> Vec<Arc<handles::Event>> {
         let mut fired = Vec::new();
         let mut i = 0;
@@ -293,7 +349,12 @@ impl Registry {
         for root in ["hkcr", "hkcu", "hklm", "hku", "hkpd", "hkcc"] {
             keys.insert(root.to_string(), std::collections::BTreeMap::new());
         }
-        let mut reg = Self { keys, key_names: std::collections::BTreeMap::new(), watchers: Vec::new() };
+        let mut reg = Self {
+            keys,
+            key_names: std::collections::BTreeMap::new(),
+            watchers: Vec::new(),
+            open_paths: std::collections::BTreeMap::new(),
+        };
         // Pre-populate standard .NET Framework 4.8 & .NET 8.0 keys so games, launchers,
         // and installers checking for .NET prerequisites succeed automatically.
         for sub in [
@@ -595,11 +656,32 @@ fn predefined_name(h: HANDLE) -> Option<&'static str> {
     Some(["HKCR", "HKCU", "HKLM", "HKU", "HKPD", "HKCC"][lo - HKEY_CLASSES_ROOT])
 }
 
-fn resolve_key_path(h: HANDLE) -> Option<String> {
+fn resolve_key_path(h: HANDLE) -> Result<String, u32> {
+    resolve_key_with_access(h, 0)
+}
+
+// Open handles retain their requested access. Predefined roots, GENERIC_ALL
+// and MAXIMUM_ALLOWED are unrestricted in this process-local registry.
+fn resolve_key_with_access(h: HANDLE, required: u32) -> Result<String, u32> {
     if let Some(root) = predefined_name(h) {
-        return Some(root.to_ascii_lowercase());
+        return Ok(root.to_ascii_lowercase());
     }
-    handles::get_as::<RegKey>(h).map(|k| k.path.clone())
+    let key = handles::get_as::<RegKey>(h).ok_or(ERROR_INVALID_HANDLE)?;
+    let path = key.path.read().unwrap().clone().ok_or(ERROR_KEY_DELETED)?;
+    let mut access = key.access;
+    if access & (0x1000_0000 | 0x0200_0000) != 0 {
+        access |= 0x000f_003f;
+    }
+    if access & (0x8000_0000 | 0x2000_0000) != 0 {
+        access |= 0x0002_0019; // GENERIC_READ and GENERIC_EXECUTE map to KEY_READ.
+    }
+    if access & 0x4000_0000 != 0 {
+        access |= 0x0002_0006; // GENERIC_WRITE maps to KEY_WRITE.
+    }
+    if access & required != required {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    Ok(path)
 }
 
 fn join_reg_path(base: &str, sub: &str) -> String {
@@ -618,18 +700,19 @@ fn key_desc(h: HANDLE) -> String {
         return root.to_string();
     }
     if let Some(k) = handles::get_as::<RegKey>(h) {
-        return k.path.clone();
+        return k.path.read().unwrap().clone().unwrap_or_else(|| "<deleted>".to_owned());
     }
     format!("{h:p}")
 }
 
-pub unsafe extern "win64" fn RegOpenKeyExW(key: HANDLE, sub: LPCWSTR, _opts: u32, _sam: u32, out: *mut HANDLE) -> u32 {
+pub unsafe extern "win64" fn RegOpenKeyExW(key: HANDLE, sub: LPCWSTR, _opts: u32, sam: u32, out: *mut HANDLE) -> u32 {
     if out.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
     std::ptr::write_unaligned(out, std::ptr::null_mut());
-    let Some(base) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let base = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     let sub_str = crate::strings::from_wide_opt(sub).unwrap_or_default();
     if sub_str.is_empty() && predefined_name(key).is_some() {
@@ -637,10 +720,11 @@ pub unsafe extern "win64" fn RegOpenKeyExW(key: HANDLE, sub: LPCWSTR, _opts: u32
         return ERROR_SUCCESS;
     }
     let full = join_reg_path(&base, &sub_str);
-    let reg = registry().lock().unwrap();
+    let mut reg = registry().lock().unwrap();
     if reg.keys.contains_key(&full) {
+        let opened = reg.open_key(&full, sam);
         drop(reg);
-        std::ptr::write_unaligned(out, handles::insert(Arc::new(RegKey { path: full })));
+        std::ptr::write_unaligned(out, handles::insert(opened));
         return ERROR_SUCCESS;
     }
     log::debug!("RegOpenKeyExW({}\\{sub_str}) -> ERROR_FILE_NOT_FOUND", key_desc(key));
@@ -652,7 +736,7 @@ pub unsafe extern "win64" fn RegOpenKeyExA(key: HANDLE, sub: LPCSTR, opts: u32, 
     RegOpenKeyExW(key, w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()), opts, sam, out)
 }
 
-pub unsafe extern "win64" fn RegCreateKeyExW(key: HANDLE, sub: LPCWSTR, _r: u32, _class: LPWSTR, _opts: u32, _sam: u32, _sa: *mut c_void, out: *mut HANDLE, disp: *mut u32) -> u32 {
+pub unsafe extern "win64" fn RegCreateKeyExW(key: HANDLE, sub: LPCWSTR, _r: u32, _class: LPWSTR, _opts: u32, sam: u32, _sa: *mut c_void, out: *mut HANDLE, disp: *mut u32) -> u32 {
     if out.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
@@ -660,14 +744,18 @@ pub unsafe extern "win64" fn RegCreateKeyExW(key: HANDLE, sub: LPCWSTR, _r: u32,
     if !disp.is_null() {
         std::ptr::write_unaligned(disp, 0);
     }
-    let Some(base) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let base = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     let sub_str = crate::strings::from_wide_opt(sub).unwrap_or_default();
     let mut cur = base;
     let mut created_parents: Vec<String> = Vec::new();
     let mut reg = registry().lock().unwrap();
-    let mut existed = reg.keys.contains_key(&cur);
+    if !reg.keys.contains_key(&cur) {
+        return ERROR_KEY_DELETED;
+    }
+    let mut existed = true;
     for seg in sub_str.split(['\\', '/']).filter(|s| !s.is_empty()) {
         let parent = cur.clone();
         cur.push('\\');
@@ -688,12 +776,13 @@ pub unsafe extern "win64" fn RegCreateKeyExW(key: HANDLE, sub: LPCWSTR, _r: u32,
     } else {
         Vec::new()
     };
+    let opened = reg.open_key(&cur, sam);
     drop(reg);
     signal_reg_events(fired);
     if !disp.is_null() {
         std::ptr::write_unaligned(disp, if existed { REG_OPENED_EXISTING_KEY } else { REG_CREATED_NEW_KEY });
     }
-    std::ptr::write_unaligned(out, handles::insert(Arc::new(RegKey { path: cur.clone() })));
+    std::ptr::write_unaligned(out, handles::insert(opened));
     log::debug!("RegCreateKeyExW({}\\{sub_str}) -> {cur} (existed={existed})", key_desc(key));
     ERROR_SUCCESS
 }
@@ -839,8 +928,9 @@ unsafe fn reg_get_value_inner(
     len: *mut u32,
     as_ansi: bool,
 ) -> u32 {
-    let Some(base) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let base = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     if !data.is_null() && len.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -941,9 +1031,13 @@ unsafe fn reg_get_value_inner(
     ERROR_SUCCESS
 }
 
-pub unsafe extern "win64" fn RegQueryValueExW(key: HANDLE, name: LPCWSTR, _r: *mut u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+pub unsafe extern "win64" fn RegQueryValueExW(key: HANDLE, name: LPCWSTR, reserved: *mut u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> u32 {
+    if !reserved.is_null() || (!data.is_null() && len.is_null()) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let path = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     let name_str = crate::strings::from_wide_opt(name).unwrap_or_default();
     let rc = query_value_bytes(&path, &name_str, ty, data, len, false);
@@ -953,9 +1047,13 @@ pub unsafe extern "win64" fn RegQueryValueExW(key: HANDLE, name: LPCWSTR, _r: *m
     rc
 }
 
-pub unsafe extern "win64" fn RegQueryValueExA(key: HANDLE, name: LPCSTR, _r: *mut u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+pub unsafe extern "win64" fn RegQueryValueExA(key: HANDLE, name: LPCSTR, reserved: *mut u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> u32 {
+    if !reserved.is_null() || (!data.is_null() && len.is_null()) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let path = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     let name_str = crate::strings::from_ansi_opt(name).unwrap_or_default();
     let rc = query_value_bytes(&path, &name_str, ty, data, len, true);
@@ -992,8 +1090,9 @@ pub unsafe extern "win64" fn RegQueryMultipleValuesW(
     buf: *mut u8,
     totsize: *mut u32,
 ) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let path = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     if val_list.is_null() || totsize.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -1044,8 +1143,9 @@ pub unsafe extern "win64" fn RegQueryMultipleValuesA(
     buf: *mut u8,
     totsize: *mut u32,
 ) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let path = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     if val_list.is_null() || totsize.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -1119,8 +1219,10 @@ pub unsafe extern "win64" fn RegGetValueW(key: HANDLE, sub: LPCWSTR, name: LPCWS
 }
 
 pub unsafe extern "win64" fn RegSetValueExW(key: HANDLE, name: LPCWSTR, _r: u32, ty: u32, data: *const u8, len: u32) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let mut reg = registry().lock().unwrap();
+    let path = match resolve_key_with_access(key, 2 /* KEY_SET_VALUE */) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     let name_str = crate::strings::from_wide_opt(name).unwrap_or_default();
     let bytes = if data.is_null() || len == 0 {
@@ -1128,8 +1230,9 @@ pub unsafe extern "win64" fn RegSetValueExW(key: HANDLE, name: LPCWSTR, _r: u32,
     } else {
         std::slice::from_raw_parts(data, len as usize).to_vec()
     };
-    let mut reg = registry().lock().unwrap();
-    let vals = reg.keys.entry(path.clone()).or_default();
+    let Some(vals) = reg.keys.get_mut(&path) else {
+        return ERROR_KEY_DELETED;
+    };
     vals.insert(name_str.to_ascii_lowercase(), RegValue { name: name_str.clone(), ty, data: bytes });
     let fired = reg.take_triggered(&[&path], REG_NOTIFY_CHANGE_LAST_SET);
     drop(reg);
@@ -1139,11 +1242,7 @@ pub unsafe extern "win64" fn RegSetValueExW(key: HANDLE, name: LPCWSTR, _r: u32,
 }
 
 pub unsafe extern "win64" fn RegFlushKey(key: HANDLE) -> u32 {
-    if resolve_key_path(key).is_some() {
-        ERROR_SUCCESS
-    } else {
-        ERROR_INVALID_HANDLE
-    }
+    resolve_key_path(key).map_or_else(|e| e, |_| ERROR_SUCCESS)
 }
 
 pub unsafe extern "win64" fn RegNotifyChangeKeyValue(
@@ -1153,8 +1252,9 @@ pub unsafe extern "win64" fn RegNotifyChangeKeyValue(
     event: HANDLE,
     async_flag: BOOL,
 ) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let path = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     let valid_mask = REG_NOTIFY_CHANGE_NAME
         | REG_NOTIFY_CHANGE_ATTRIBUTES
@@ -1197,21 +1297,22 @@ pub unsafe extern "win64" fn RegNotifyChangeKeyValue(
 }
 
 pub unsafe extern "win64" fn RegDeleteKeyExW(key: HANDLE, sub: LPCWSTR, _sam: u32, _r: u32) -> u32 {
-    let Some(base) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let mut reg = registry().lock().unwrap();
+    let base = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     let Some(sub_str) = crate::strings::from_wide_opt(sub) else {
         return ERROR_INVALID_PARAMETER;
     };
-    if sub_str.is_empty() && predefined_name(key).is_some() {
+    let full = join_reg_path(&base, &sub_str);
+    // Wine 12.0-rc2 dlls/kernelbase/registry.c RegDeleteKeyExW opens the
+    // named target separately with DELETE, including when the name is "".
+    // The supplied handle is the lookup root and need not itself grant DELETE.
+    // Never allow a hive or a path made only of separators to be retired.
+    if parent_reg_path(&full).is_none() || (full == base && !sub_str.is_empty()) {
         return ERROR_ACCESS_DENIED;
     }
-    let full = if sub_str.is_empty() {
-        base
-    } else {
-        join_reg_path(&base, &sub_str)
-    };
-    let mut reg = registry().lock().unwrap();
     if !reg.keys.contains_key(&full) {
         return ERROR_FILE_NOT_FOUND;
     }
@@ -1219,6 +1320,7 @@ pub unsafe extern "win64" fn RegDeleteKeyExW(key: HANDLE, sub: LPCWSTR, _sam: u3
     if !direct_subkeys(&reg, &full).is_empty() {
         return ERROR_ACCESS_DENIED;
     }
+    reg.retire_key(&full);
     reg.keys.remove(&full);
     reg.key_names.remove(&full);
     let fired = if let Some(parent) = parent_reg_path(&full) {
@@ -1232,15 +1334,32 @@ pub unsafe extern "win64" fn RegDeleteKeyExW(key: HANDLE, sub: LPCWSTR, _sam: u3
 }
 
 pub unsafe extern "win64" fn RegDeleteTreeW(key: HANDLE, sub: LPCWSTR) -> u32 {
-    let Some(base) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let mut reg = registry().lock().unwrap();
+    let base = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     let sub_str = crate::strings::from_wide_opt(sub).unwrap_or_default();
     let full = join_reg_path(&base, &sub_str);
     let prefix = format!("{full}\\");
-    let mut reg = registry().lock().unwrap();
+    // A path containing only separators must never retire the caller's own
+    // key. In particular, do not delete or recursively clear an entire hive.
+    if parent_reg_path(&full).is_none() || (full == base && !sub_str.is_empty()) {
+        return ERROR_ACCESS_DENIED;
+    }
+    if full == base {
+        if let Err(error) = resolve_key_with_access(key, 0x000b /* QUERY | SET | ENUMERATE */) {
+            return error;
+        }
+    }
     if !reg.keys.contains_key(&full) {
         return ERROR_FILE_NOT_FOUND;
+    }
+    let retired: Vec<_> = reg.open_paths.keys()
+        .filter(|k| k.starts_with(&prefix) || (!sub_str.is_empty() && *k == &full))
+        .cloned().collect();
+    for name in retired {
+        reg.retire_key(&name);
     }
     reg.keys.retain(|k, _| !k.starts_with(&prefix));
     reg.key_names.retain(|k, _| !k.starts_with(&prefix));
@@ -1291,8 +1410,9 @@ fn direct_subkeys(reg: &Registry, path: &str) -> Vec<String> {
 }
 
 pub unsafe extern "win64" fn RegEnumKeyExW(key: HANDLE, idx: u32, name: LPWSTR, cch: *mut u32, _r: *mut u32, class: LPWSTR, ccls: *mut u32, ft: *mut u64) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let path = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     if cch.is_null() || name.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -1307,7 +1427,7 @@ pub unsafe extern "win64" fn RegEnumKeyExW(key: HANDLE, idx: u32, name: LPWSTR, 
     if cap <= wide.len() {
         return ERROR_MORE_DATA;
     }
-    std::ptr::copy_nonoverlapping(wide.as_ptr(), name, wide.len());
+    std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), name.cast::<u8>(), wide.len() * 2);
     std::ptr::write_unaligned(name.add(wide.len()), 0);
     std::ptr::write_unaligned(cch, wide.len() as u32);
     if !ccls.is_null() {
@@ -1323,8 +1443,9 @@ pub unsafe extern "win64" fn RegEnumKeyExW(key: HANDLE, idx: u32, name: LPWSTR, 
 }
 
 pub unsafe extern "win64" fn RegEnumKeyExA(key: HANDLE, idx: u32, name: LPSTR, cch: *mut u32, _r: *mut u32, class: LPSTR, ccls: *mut u32, ft: *mut u64) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let path = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     if cch.is_null() || name.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -1364,8 +1485,9 @@ pub unsafe extern "win64" fn RegEnumValueW(
     data: *mut u8,
     cb: *mut u32,
 ) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let path = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     if cch.is_null() || name.is_null() || (!data.is_null() && cb.is_null()) {
         return ERROR_INVALID_PARAMETER;
@@ -1382,7 +1504,7 @@ pub unsafe extern "win64" fn RegEnumValueW(
     if cap <= wide.len() {
         return ERROR_MORE_DATA;
     }
-    std::ptr::copy_nonoverlapping(wide.as_ptr(), name, wide.len());
+    std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), name.cast::<u8>(), wide.len() * 2);
     std::ptr::write_unaligned(name.add(wide.len()), 0);
     std::ptr::write_unaligned(cch, wide.len() as u32);
     if !ty.is_null() {
@@ -1414,8 +1536,9 @@ pub unsafe extern "win64" fn RegEnumValueA(
     data: *mut u8,
     cb: *mut u32,
 ) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let path = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     if cch.is_null() || name.is_null() || (!data.is_null() && cb.is_null()) {
         return ERROR_INVALID_PARAMETER;
@@ -1469,39 +1592,43 @@ pub unsafe extern "win64" fn RegQueryInfoKeyW(
     sec_desc: *mut u32,
     ft: *mut u64,
 ) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    if !class.is_null() && ccls.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let path = match resolve_key_path(key) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     let reg = registry().lock().unwrap();
     let Some(vals) = reg.keys.get(&path) else {
         return ERROR_FILE_NOT_FOUND;
     };
     let subs = direct_subkeys(&reg, &path);
-    if !class.is_null() && !ccls.is_null() && *ccls > 0 {
-        *class = 0;
+    if !class.is_null() && ccls.read_unaligned() > 0 {
+        class.write_unaligned(0);
     }
     for p in [ccls, max_class, sec_desc] {
         if !p.is_null() {
-            *p = 0;
+            p.write_unaligned(0);
         }
     }
     if !subkeys.is_null() {
-        *subkeys = subs.len() as u32;
+        subkeys.write_unaligned(subs.len() as u32);
     }
     if !max_subkey.is_null() {
-        *max_subkey = subs.iter().map(|s| s.encode_utf16().count() as u32).max().unwrap_or(0);
+        max_subkey.write_unaligned(subs.iter().map(|s| s.encode_utf16().count() as u32).max().unwrap_or(0));
     }
     if !values.is_null() {
-        *values = vals.len() as u32;
+        values.write_unaligned(vals.len() as u32);
     }
     if !max_value_name.is_null() {
-        *max_value_name = vals.values().map(|v| v.name.encode_utf16().count() as u32).max().unwrap_or(0);
+        max_value_name.write_unaligned(vals.values().map(|v| v.name.encode_utf16().count() as u32).max().unwrap_or(0));
     }
     if !max_value_len.is_null() {
-        *max_value_len = vals.values().map(|v| v.data.len() as u32).max().unwrap_or(0);
+        max_value_len.write_unaligned(vals.values().map(|v| v.data.len() as u32).max().unwrap_or(0));
     }
     if !ft.is_null() {
-        *ft = 0;
+        ft.write_unaligned(0);
     }
     ERROR_SUCCESS
 }
@@ -3132,94 +3259,6 @@ pub unsafe extern "win64" fn BuildSecurityDescriptorW(
     0 // ERROR_SUCCESS
 }
 
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "win64" fn AllocateAndInitializeSid(
-    auth: *const u8,
-    sub_count: u8,
-    s0: u32,
-    s1: u32,
-    s2: u32,
-    s3: u32,
-    s4: u32,
-    s5: u32,
-    s6: u32,
-    s7: u32,
-    out_sid: *mut *mut c_void,
-) -> BOOL {
-    if auth.is_null() || out_sid.is_null() || sub_count > 8 {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    let sz = 8 + 4 * (sub_count as usize);
-    let sid = crate::heap::alloc(sz, true) as *mut u8;
-    if sid.is_null() {
-        return err(crate::types::err::ERROR_NOT_ENOUGH_MEMORY, FALSE);
-    }
-    *sid = 1; // SID_REVISION
-    *sid.add(1) = sub_count;
-    std::ptr::copy_nonoverlapping(auth, sid.add(2), 6);
-    let subs = [s0, s1, s2, s3, s4, s5, s6, s7];
-    for i in 0..sub_count as usize {
-        std::ptr::write_unaligned(sid.add(8 + 4 * i) as *mut u32, subs[i]);
-    }
-    std::ptr::write_unaligned(out_sid, sid as *mut c_void);
-    TRUE
-}
-
-pub unsafe extern "win64" fn FreeSid(sid: *mut c_void) -> *mut c_void {
-    if !sid.is_null() {
-        crate::heap::free(sid);
-    }
-    std::ptr::null_mut()
-}
-
-pub unsafe extern "win64" fn GetLengthSid(sid: *const u8) -> u32 {
-    if sid.is_null() {
-        return 0;
-    }
-    8 + 4 * (*sid.add(1) as u32)
-}
-
-pub unsafe extern "win64" fn EqualSid(s1: *const u8, s2: *const u8) -> BOOL {
-    if s1.is_null() || s2.is_null() {
-        return FALSE;
-    }
-    let l1 = GetLengthSid(s1) as usize;
-    let l2 = GetLengthSid(s2) as usize;
-    if l1 != l2 {
-        return FALSE;
-    }
-    (std::slice::from_raw_parts(s1, l1) == std::slice::from_raw_parts(s2, l2)) as BOOL
-}
-
-pub unsafe extern "win64" fn ConvertSidToStringSidW(sid: *const u8, out: *mut LPWSTR) -> BOOL {
-    if sid.is_null() || out.is_null() {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    let s = "S-1-5-21-0-0-0-1000";
-    let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-    let p = crate::heap::alloc(w.len() * 2, false) as *mut u16;
-    if p.is_null() {
-        return err(crate::types::err::ERROR_NOT_ENOUGH_MEMORY, FALSE);
-    }
-    std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
-    std::ptr::write_unaligned(out, p);
-    TRUE
-}
-
-pub unsafe extern "win64" fn ConvertSidToStringSidA(sid: *const u8, out: *mut LPSTR) -> BOOL {
-    if sid.is_null() || out.is_null() {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    let s = b"S-1-5-21-0-0-0-1000\0";
-    let p = crate::heap::alloc(s.len(), false) as *mut u8;
-    if p.is_null() {
-        return err(crate::types::err::ERROR_NOT_ENOUGH_MEMORY, FALSE);
-    }
-    std::ptr::copy_nonoverlapping(s.as_ptr(), p, s.len());
-    std::ptr::write_unaligned(out, p);
-    TRUE
-}
-
 pub unsafe extern "win64" fn CheckTokenMembership(token: HANDLE, sid: *const c_void, is_member: *mut BOOL) -> BOOL {
     if is_member.is_null() || sid.is_null() {
         return err(ERROR_INVALID_PARAMETER, FALSE);
@@ -3323,11 +3362,25 @@ pub unsafe extern "win64" fn SetEntriesInAclW(
 }
 
 pub unsafe extern "win64" fn RegOpenKeyW(key: HANDLE, sub: LPCWSTR, out: *mut HANDLE) -> u32 {
-    RegOpenKeyExW(key, sub, 0, 0x20019, out)
+    if out.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if sub.is_null() || sub.read_unaligned() == 0 {
+        out.write_unaligned(key);
+        return ERROR_SUCCESS;
+    }
+    RegOpenKeyExW(key, sub, 0, 0x0200_0000 /* MAXIMUM_ALLOWED */, out)
 }
 
 pub unsafe extern "win64" fn RegOpenKeyA(key: HANDLE, sub: LPCSTR, out: *mut HANDLE) -> u32 {
-    RegOpenKeyExA(key, sub, 0, 0x20019, out)
+    if out.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if sub.is_null() || sub.read_unaligned() == 0 {
+        out.write_unaligned(key);
+        return ERROR_SUCCESS;
+    }
+    RegOpenKeyExA(key, sub, 0, 0x0200_0000 /* MAXIMUM_ALLOWED */, out)
 }
 
 pub unsafe extern "win64" fn RegCreateKeyExA(
@@ -3388,13 +3441,14 @@ pub unsafe extern "win64" fn RegSetValueExA(
 }
 
 pub unsafe extern "win64" fn RegDeleteValueW(key: HANDLE, name: LPCWSTR) -> u32 {
-    let Some(path) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
+    let mut reg = registry().lock().unwrap();
+    let path = match resolve_key_with_access(key, 2 /* KEY_SET_VALUE */) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
     let name_str = crate::strings::from_wide_opt(name)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let mut reg = registry().lock().unwrap();
     if let Some(vals) = reg.keys.get_mut(&path) {
         if vals.remove(&name_str).is_some() {
             let fired = reg.take_triggered(&[&path], REG_NOTIFY_CHANGE_LAST_SET);
@@ -3439,10 +3493,11 @@ pub unsafe extern "win64" fn RegQueryInfoKeyA(
     sec_desc: *mut u32,
     ft: *mut u64,
 ) -> u32 {
-    if !class.is_null() && !ccls.is_null() && *ccls > 0 {
-        *class = 0;
+    if !class.is_null() && ccls.is_null() {
+        return ERROR_INVALID_PARAMETER;
     }
-    RegQueryInfoKeyW(
+    let write_class = !class.is_null() && ccls.read_unaligned() > 0;
+    let status = RegQueryInfoKeyW(
         key,
         std::ptr::null_mut(),
         ccls,
@@ -3455,17 +3510,23 @@ pub unsafe extern "win64" fn RegQueryInfoKeyA(
         max_value_len,
         sec_desc,
         ft,
-    )
+    );
+    if status == ERROR_SUCCESS && write_class {
+        class.write(0);
+    }
+    status
 }
 
-// ------------------------------------------------------- userenv.dll
-// (`userenv.dll` routes to `advapi32.dll` in `port-manifest::dll_map`).
+// ------------------------------------------------------- profile directory queries
 
 fn user_profile_dir() -> String {
     if let Some(p) = crate::process::get_env("USERPROFILE").filter(|s| !s.is_empty()) {
         return p;
     }
-    format!("C:\\users\\{}", host_user())
+    let user = crate::process::get_env("USERNAME")
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "player".into());
+    format!(r"C:\users\{user}")
 }
 
 pub unsafe extern "win64" fn GetUserProfileDirectoryW(
@@ -3476,13 +3537,10 @@ pub unsafe extern "win64" fn GetUserProfileDirectoryW(
     if lpcch_size.is_null() {
         return err(ERROR_INVALID_PARAMETER, FALSE);
     }
-    if h_token.is_null() || handles::get(h_token).is_none() {
-        return err(ERROR_INVALID_HANDLE, FALSE);
+    if let Err(code) = TokenObj::resolve(h_token, 0x0008 /* TOKEN_QUERY */) {
+        return err(code, FALSE);
     }
     let dir = user_profile_dir();
-    if let Some(host) = crate::path::to_host(&dir) {
-        let _ = std::fs::create_dir_all(host);
-    }
     let units = dir.encode_utf16().count() + 1;
     let needed = units as u32;
     let cap = std::ptr::read_unaligned(lpcch_size);
@@ -3503,13 +3561,10 @@ pub unsafe extern "win64" fn GetUserProfileDirectoryA(
     if lpcch_size.is_null() {
         return err(ERROR_INVALID_PARAMETER, FALSE);
     }
-    if h_token.is_null() || handles::get(h_token).is_none() {
-        return err(ERROR_INVALID_HANDLE, FALSE);
+    if let Err(code) = TokenObj::resolve(h_token, 0x0008 /* TOKEN_QUERY */) {
+        return err(code, FALSE);
     }
     let dir = user_profile_dir();
-    if let Some(host) = crate::path::to_host(&dir) {
-        let _ = std::fs::create_dir_all(host);
-    }
     let needed = dir.len() as u32 + 1;
     let cap = std::ptr::read_unaligned(lpcch_size);
     if lp_profile_dir.is_null() || cap < needed {
@@ -7610,6 +7665,26 @@ mod tests {
             assert_eq!(std::ptr::read_unaligned(odd_ptr.add(expected_utf16.len())), 0u16);
             assert!(odd_backing[..odd_off].iter().all(|&b| b == 0xA5));
             assert!(odd_backing[odd_off + byte_len..].iter().all(|&b| b == 0xA5));
+
+            // Pseudo-tokens can query the current profile. Non-token handles and
+            // real tokens lacking TOKEN_QUERY must fail without publishing a size.
+            let mut bytes = 0;
+            let pseudo = (-4isize) as HANDLE;
+            assert_eq!(GetUserProfileDirectoryA(pseudo, std::ptr::null_mut(), &mut bytes), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(bytes as usize, dir.len() + 1);
+            let mut restricted = std::ptr::null_mut();
+            assert_eq!(OpenProcessToken(handles::CURRENT_PROCESS, 0x10, &mut restricted), TRUE);
+            for token in [restricted, handles::CURRENT_PROCESS] {
+                let error = if token == restricted { ERROR_ACCESS_DENIED } else { ERROR_INVALID_HANDLE };
+                let mut untouched = 0xfeed;
+                assert_eq!(GetUserProfileDirectoryA(token, std::ptr::null_mut(), &mut untouched), FALSE);
+                assert_eq!(crate::teb::last_error(), error);
+                assert_eq!(GetUserProfileDirectoryW(token, std::ptr::null_mut(), &mut untouched), FALSE);
+                assert_eq!(crate::teb::last_error(), error);
+                assert_eq!(untouched, 0xfeed);
+            }
+            assert!(handles::close(restricted));
 
             // Invalid token fails cleanly.
             assert_eq!(GetUserProfileDirectoryW(std::ptr::null_mut(), buf.as_mut_ptr(), &mut sz), FALSE);

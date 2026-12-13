@@ -3,11 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::com::{
     com_call_add_ref, com_call_release, com_call_slot, read_guid, register_vtable,
-    warn_qi_failed_once, write_null_out, Guid, IID_IUnknown,
+    warn_qi_failed_once, write_null_out, ComPtr, Guid, IID_IUnknown,
 };
 use crate::misc::mfplat::attributes::{fill_attr_slots, qi_attr_common, AttrHeader, AttrStore};
 use crate::misc::mfplat::{
@@ -37,21 +37,55 @@ fn alloc_topo_id() -> u64 {
 // IMFCollection (slots 0..9)
 // ============================================================================
 
+// Collection semantics adapted from Wine 12.0-rc2 dlls/mfplat/main.c,
+// Copyright 2014 Austin English, LGPL-2.1-or-later. An Arc pins each owned
+// reference while a reader calls guest AddRef without holding the collection lock.
 #[repr(C)]
 struct CollectionObj {
     vtbl: *const usize,
     refs: AtomicU32,
-    items: Mutex<Vec<usize>>, // AddRef'd IUnknown* (0 if NULL element)
+    items: Mutex<CollectionItems>,
 }
 
-impl Drop for CollectionObj {
-    fn drop(&mut self) {
-        let items = self.items.get_mut().unwrap_or_else(|e| e.into_inner());
-        for p in items.drain(..) {
-            if p != 0 {
-                unsafe { com_call_release(p as *mut c_void) };
-            }
+// InsertElementAt permits gaps. Store only occupied positions so a distant
+// DWORD index neither allocates every intervening slot nor needs an arbitrary cap.
+#[derive(Default)]
+struct CollectionItems {
+    count: u32,
+    entries: Vec<(u32, Arc<ComPtr>)>,
+}
+
+impl CollectionItems {
+    fn insert(&mut self, index: u32, item: Option<&Arc<ComPtr>>) -> HRESULT {
+        let Some(count) = self.count.max(index).checked_add(1) else {
+            return crate::types::E_OUTOFMEMORY;
+        };
+        if item.is_some() && self.entries.try_reserve(1).is_err() {
+            return crate::types::E_OUTOFMEMORY;
         }
+        let at = self.entries.partition_point(|(i, _)| *i < index);
+        for (i, _) in &mut self.entries[at..] {
+            *i += 1;
+        }
+        if let Some(item) = item {
+            self.entries.insert(at, (index, Arc::clone(item)));
+        }
+        self.count = count;
+        S_OK
+    }
+
+    fn remove(&mut self, index: u32) -> Option<Arc<ComPtr>> {
+        let at = self.entries.partition_point(|(i, _)| *i < index);
+        let removed = if self.entries.get(at).is_some_and(|(i, _)| *i == index) {
+            Some(self.entries.remove(at).1)
+        } else {
+            None
+        };
+        for (i, _) in &mut self.entries[at..] {
+            *i -= 1;
+        }
+        self.count -= 1;
+        removed
     }
 }
 
@@ -117,7 +151,7 @@ unsafe extern "win64" fn coll_get_element_count(this: usize, out: *mut u32) -> H
     let Some(c) = coll_ref(this) else {
         return E_INVALIDARG;
     };
-    let n = c.items.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
+    let n = c.items.lock().unwrap_or_else(|e| e.into_inner()).count;
     std::ptr::write_unaligned(out, n);
     S_OK
 }
@@ -130,21 +164,26 @@ unsafe extern "win64" fn coll_get_element(
     if out.is_null() {
         return E_POINTER;
     }
-    write_null_out(out);
     let Some(c) = coll_ref(this) else {
         return E_INVALIDARG;
     };
-    let elem = {
+    let item = {
         let items = c.items.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(&p) = items.get(idx as usize) else {
+        if idx >= items.count {
             return E_INVALIDARG;
-        };
-        if p != 0 {
-            com_call_add_ref(p as *mut c_void);
         }
-        p
+        items
+            .entries
+            .binary_search_by_key(&idx, |(i, _)| *i)
+            .ok()
+            .map(|pos| Arc::clone(&items.entries[pos].1))
     };
-    std::ptr::write_unaligned(out, elem as *mut c_void);
+    let Some(item) = item else {
+        write_null_out(out);
+        return crate::misc::mfplat::E_UNEXPECTED;
+    };
+    com_call_add_ref(item.as_ptr());
+    out.write_unaligned(item.as_ptr());
     S_OK
 }
 
@@ -152,14 +191,10 @@ unsafe extern "win64" fn coll_add_element(this: usize, elem: *mut c_void) -> HRE
     let Some(c) = coll_ref(this) else {
         return E_INVALIDARG;
     };
-    if !elem.is_null() {
-        com_call_add_ref(elem);
-    }
-    c.items
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(elem as usize);
-    S_OK
+    let item = ComPtr::retain(elem).map(Arc::new);
+    let mut items = c.items.lock().unwrap_or_else(|e| e.into_inner());
+    let index = items.count;
+    items.insert(index, item.as_ref())
 }
 
 unsafe extern "win64" fn coll_remove_element(
@@ -170,19 +205,24 @@ unsafe extern "win64" fn coll_remove_element(
     if out.is_null() {
         return E_POINTER;
     }
-    write_null_out(out);
     let Some(c) = coll_ref(this) else {
         return E_INVALIDARG;
     };
     let removed = {
         let mut items = c.items.lock().unwrap_or_else(|e| e.into_inner());
-        if (idx as usize) >= items.len() {
+        if idx >= items.count {
             return E_INVALIDARG;
         }
-        items.remove(idx as usize)
+        items.remove(idx)
     };
-    // Ownership of the collection's ref transfers directly to `*out`.
-    std::ptr::write_unaligned(out, removed as *mut c_void);
+    // Transfer the owned reference. A concurrent GetElement may still be
+    // retaining its snapshot, in which case give the caller a separate ref.
+    let ptr = removed.map_or(std::ptr::null_mut(), |item| {
+        Arc::try_unwrap(item)
+            .unwrap_or_else(|shared| (*shared).clone())
+            .into_raw()
+    });
+    out.write_unaligned(ptr);
     S_OK
 }
 
@@ -194,38 +234,17 @@ unsafe extern "win64" fn coll_insert_element_at(
     let Some(c) = coll_ref(this) else {
         return E_INVALIDARG;
     };
-    let i = idx as usize;
-    if i > 65_536 {
-        return E_INVALIDARG;
-    }
-    if !elem.is_null() {
-        com_call_add_ref(elem);
-    }
+    let item = ComPtr::retain(elem).map(Arc::new);
     let mut items = c.items.lock().unwrap_or_else(|e| e.into_inner());
-    if i <= items.len() {
-        items.insert(i, elem as usize);
-    } else {
-        items.resize(i, 0);
-        items.push(elem as usize);
-    }
-    S_OK
+    items.insert(idx, item.as_ref())
 }
 
 unsafe extern "win64" fn coll_remove_all(this: usize) -> HRESULT {
     let Some(c) = coll_ref(this) else {
         return E_INVALIDARG;
     };
-    let drained: Vec<usize> = c
-        .items
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .drain(..)
-        .collect();
-    for p in drained {
-        if p != 0 {
-            com_call_release(p as *mut c_void);
-        }
-    }
+    let drained = std::mem::take(&mut *c.items.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(drained);
     S_OK
 }
 
@@ -250,7 +269,16 @@ pub(super) unsafe fn create_collection(items: Vec<usize>) -> *mut c_void {
     let obj = Box::new(CollectionObj {
         vtbl: collection_vtable().as_ptr(),
         refs: AtomicU32::new(1),
-        items: Mutex::new(items),
+        items: Mutex::new(CollectionItems {
+            count: items.len() as u32,
+            entries: items
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    ComPtr::from_raw(p as *mut c_void).map(|item| (i as u32, Arc::new(item)))
+                })
+                .collect(),
+        }),
     });
     Box::into_raw(obj) as *mut c_void
 }

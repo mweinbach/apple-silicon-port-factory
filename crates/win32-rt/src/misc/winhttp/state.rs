@@ -1,6 +1,11 @@
 //! WinHTTP / WinINet / SENSAPI constants, Win64 ABI structures, handle registry,
 //! header/option/request state management, and POSIX network-liveness detection.
 
+//! Option inheritance and timeout handling adapted from Wine 12.0-rc2,
+//! dlls/winhttp/session.c (Copyright 2008 Hans Leidekker for CodeWeavers,
+//! LGPL-2.1-or-later). No implicit credentials are supplied by this runtime.
+
+use std::sync::{Arc, Mutex};
 use crate::handles::HandleTable;
 use crate::net_tls::{
     self, SECURITY_FLAG_IGNORE_CERT_CN_INVALID, SECURITY_FLAG_IGNORE_CERT_DATE_INVALID,
@@ -70,22 +75,21 @@ pub(super) const WINHTTP_OPTION_SEND_TIMEOUT: u32 = 5;
 pub(super) const WINHTTP_OPTION_RECEIVE_TIMEOUT: u32 = 6;
 pub(super) const WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT: u32 = 7;
 pub(super) const WINHTTP_OPTION_HANDLE_TYPE: u32 = 9;
-pub(super) const WINHTTP_OPTION_READ_BUFFER_SIZE: u32 = 12;
-pub(super) const WINHTTP_OPTION_WRITE_BUFFER_SIZE: u32 = 13;
 pub(super) const WINHTTP_OPTION_PARENT_HANDLE: u32 = 21;
 pub(super) const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
 pub(super) const WINHTTP_OPTION_URL: u32 = 34;
-pub(super) const WINHTTP_OPTION_PROXY: u32 = 38;
 pub(super) const WINHTTP_OPTION_USER_AGENT: u32 = 41;
 pub(super) const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45;
+pub(super) const WINHTTP_OPTION_HTTP_VERSION: u32 = 59;
+pub(super) const WINHTTP_OPTION_AUTOLOGON_POLICY: u32 = 77;
+pub(super) const WINHTTP_DECOMPRESSION_FLAG_GZIP: u32 = 1;
+pub(super) const WINHTTP_DECOMPRESSION_FLAG_DEFLATE: u32 = 2;
+pub(super) const WINHTTP_DECOMPRESSION_FLAG_ALL: u32 =
+    WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
 pub(super) const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
-pub(super) const WINHTTP_OPTION_ENABLE_FEATURE: u32 = 79;
-pub(super) const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
 pub(super) const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
 pub(super) const WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS: u32 = 89;
-pub(super) const WINHTTP_OPTION_MAX_CONNS_PER_SERVER: u32 = 103;
 pub(super) const WINHTTP_OPTION_DECOMPRESSION: u32 = 118;
-pub(super) const WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL: u32 = 133;
 pub(super) const WINHTTP_OPTION_HTTP_PROTOCOL_USED: u32 = 134;
 
 // WinINet-specific option overrides where ID differs from WinHTTP
@@ -363,15 +367,18 @@ pub(super) struct Timeouts {
     pub connect_ms: i32,
     pub send_ms: i32,
     pub receive_ms: i32,
+    // Separate from body reads. WinHTTP reports INFINITE by default.
+    pub response_ms: u32,
 }
 
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
             resolve_ms: 0,
-            connect_ms: 60_000,
+            connect_ms: 20_000,
             send_ms: 30_000,
             receive_ms: 30_000,
+            response_ms: u32::MAX,
         }
     }
 }
@@ -379,7 +386,9 @@ impl Default for Timeouts {
 #[derive(Clone)]
 pub(super) struct SessionState {
     pub user_agent: String,
-    pub timeouts: Timeouts,
+    timeouts: Arc<Mutex<Timeouts>>,
+    logon_policy: u32,
+    decompression: u32,
     pub redirect_policy: u32,
     pub max_redirects: u32,
     pub disable_flags: u32,
@@ -394,7 +403,9 @@ pub(super) struct ConnectionState {
     pub host: String,
     pub port: u16,
     pub user_agent: String,
-    pub timeouts: Timeouts,
+    timeouts: Arc<Mutex<Timeouts>>,
+    logon_policy: u32,
+    decompression: u32,
     pub redirect_policy: u32,
     pub max_redirects: u32,
     pub disable_flags: u32,
@@ -426,6 +437,8 @@ pub(super) struct RequestState {
     pub request_body: Vec<u8>,
     pub sent: bool,
     pub timeouts: Timeouts,
+    logon_policy: u32,
+    decompression: u32,
     pub redirect_policy: u32,
     pub max_redirects: u32,
     pub disable_flags: u32,
@@ -434,12 +447,42 @@ pub(super) struct RequestState {
     pub status_callback: usize,
     pub effective_url: String,
     pub response: Option<HttpResponse>,
+    pub no_cache_write: bool,
 }
 
 pub(super) enum WinHttpHandle {
     Session(SessionState),
     Connection(ConnectionState),
     Request(RequestState),
+}
+
+impl WinHttpHandle {
+    // Connections see live session timeouts. Each request receives a snapshot at open.
+    fn timeouts(&self) -> Timeouts {
+        match self {
+            Self::Session(s) => *s.timeouts.lock().unwrap(),
+            Self::Connection(c) => *c.timeouts.lock().unwrap(),
+            Self::Request(r) => r.timeouts,
+        }
+    }
+
+    fn update_timeouts(&mut self, update: impl FnOnce(&mut Timeouts)) -> Result<(), u32> {
+        match self {
+            Self::Session(s) => update(&mut s.timeouts.lock().unwrap()),
+            Self::Connection(_) => return Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
+            Self::Request(r) => update(&mut r.timeouts),
+        }
+        Ok(())
+    }
+}
+
+fn accepted_encodings(flags: u32) -> Option<&'static str> {
+    match flags {
+        WINHTTP_DECOMPRESSION_FLAG_GZIP => Some("gzip"),
+        WINHTTP_DECOMPRESSION_FLAG_DEFLATE => Some("deflate"),
+        WINHTTP_DECOMPRESSION_FLAG_ALL => Some("gzip, deflate"),
+        _ => None,
+    }
 }
 
 pub(super) static HANDLES: HandleTable<WinHttpHandle> = HandleTable::new(0x5748_0001, 1);
@@ -747,13 +790,19 @@ fn parse_leading_u64(s: &str) -> Option<u64> {
 // Core internal operations shared by WinHTTP and WinINet
 // ---------------------------------------------------------------------------
 
-pub(super) fn open_session_impl(user_agent: Option<String>) -> usize {
+pub(super) fn open_session_impl(user_agent: Option<String>, wininet: bool) -> usize {
     let ua = user_agent
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "WinHTTP/1.1".to_string());
     HANDLES.insert(WinHttpHandle::Session(SessionState {
         user_agent: ua,
-        timeouts: Timeouts::default(),
+        timeouts: Arc::new(Mutex::new(if wininet {
+            Timeouts { connect_ms: 60_000, response_ms: 30_000, ..Timeouts::default() }
+        } else {
+            Timeouts::default()
+        })),
+        logon_policy: 0,
+        decompression: 0,
         redirect_policy: WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
         max_redirects: DEFAULT_MAX_REDIRECTS,
         disable_flags: 0,
@@ -763,7 +812,7 @@ pub(super) fn open_session_impl(user_agent: Option<String>) -> usize {
     }))
 }
 
-pub(super) fn connect_impl(session: usize, host: String, server_port: u16, context: usize) -> usize {
+pub(super) fn connect_impl(session: usize, host: String, server_port: u16, context: Option<usize>) -> usize {
     if host.is_empty() {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -788,11 +837,13 @@ pub(super) fn connect_impl(session: usize, host: String, server_port: u16, conte
         port: server_port,
         user_agent: parent.user_agent,
         timeouts: parent.timeouts,
+        logon_policy: parent.logon_policy,
+        decompression: parent.decompression,
         redirect_policy: parent.redirect_policy,
         max_redirects: parent.max_redirects,
         disable_flags: parent.disable_flags,
         security_flags: parent.security_flags,
-        context,
+        context: context.unwrap_or(parent.context),
         status_callback: parent.status_callback,
     }))
 }
@@ -807,8 +858,12 @@ pub(super) fn open_request_impl(
     flags: u32,
     extra_disable_flags: u32,
     extra_security_flags: u32,
-    context: usize,
+    context: Option<usize>,
 ) -> usize {
+    if context.is_some() && flags & 0x0100_0000 != 0 { // INTERNET_FLAG_FROM_CACHE
+        crate::teb::set_last_error(err::ERROR_FILE_NOT_FOUND);
+        return 0;
+    }
     let conn = match HANDLES.with(connect, |h| match h {
         WinHttpHandle::Connection(c) => Ok(c.clone()),
         _ => Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
@@ -860,6 +915,7 @@ pub(super) fn open_request_impl(
     }
 
     let effective_url = format_url(is_secure, &conn.host, resolved_port, &path);
+    let timeouts = *conn.timeouts.lock().unwrap();
     HANDLES.insert(WinHttpHandle::Request(RequestState {
         parent_connect: connect,
         host: conn.host,
@@ -873,15 +929,18 @@ pub(super) fn open_request_impl(
         send_headers: Vec::new(),
         request_body: Vec::new(),
         sent: false,
-        timeouts: conn.timeouts,
+        timeouts,
+        logon_policy: conn.logon_policy,
+        decompression: conn.decompression,
         redirect_policy: conn.redirect_policy,
         max_redirects: conn.max_redirects,
         disable_flags: conn.disable_flags | extra_disable_flags,
         security_flags: conn.security_flags | extra_security_flags,
-        context,
+        context: context.unwrap_or(conn.context),
         status_callback: conn.status_callback,
         effective_url,
         response: None,
+        no_cache_write: flags & 0x0400_0000 != 0, // INTERNET_FLAG_NO_CACHE_WRITE
     }))
 }
 
@@ -914,22 +973,23 @@ pub(super) fn set_timeouts_impl(
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    let t = Timeouts {
-        resolve_ms: resolve_timeout.max(0),
-        connect_ms: connect_timeout.max(0),
-        send_ms: send_timeout.max(0),
-        receive_ms: receive_timeout.max(0),
-    };
-    let ok = HANDLES.with_mut(h_internet, |handle| match handle {
-        WinHttpHandle::Session(s) => s.timeouts = t,
-        WinHttpHandle::Connection(c) => c.timeouts = t,
-        WinHttpHandle::Request(r) => r.timeouts = t,
+    let result = HANDLES.with_mut(h_internet, |handle| {
+        handle.update_timeouts(|t| {
+            t.resolve_ms = resolve_timeout.max(0);
+            t.connect_ms = connect_timeout;
+            t.send_ms = send_timeout.max(0);
+            t.receive_ms = receive_timeout.max(0);
+        })
     });
-    if ok.is_some() {
-        TRUE
-    } else {
-        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
-        FALSE
+    match result.unwrap_or(Err(ERROR_INVALID_HANDLE)) {
+        Ok(()) => {
+            crate::teb::set_last_error(0);
+            TRUE
+        }
+        Err(err) => {
+            crate::teb::set_last_error(err);
+            FALSE
+        }
     }
 }
 
@@ -1068,6 +1128,12 @@ pub(super) unsafe fn send_request_impl(
         if let Some(hdrs) = extra_headers.filter(|s| !s.is_empty()) {
             apply_header_block(&mut req.send_headers, &hdrs, WINHTTP_ADDREQ_FLAG_ADD)?;
         }
+        if let Some(encoding) = accepted_encodings(req.decompression) {
+            // Replace any caller-specified value in the effective request headers.
+            req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Accept-Encoding"));
+            req.send_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Accept-Encoding"));
+            req.send_headers.push(("Accept-Encoding".into(), encoding.into()));
+        }
         req.request_body.clear();
         let reserve = (total_len as usize).max(optional_len as usize).min(1024 * 1024);
         req.request_body.reserve(reserve);
@@ -1157,6 +1223,7 @@ pub(super) fn receive_response_impl(request: usize) -> BOOL {
             headers: combined_headers,
             body: req.request_body.clone(),
             timeouts: req.timeouts,
+            decompression: req.decompression,
             redirect_policy: req.redirect_policy,
             max_redirects: req.max_redirects,
             disable_flags: req.disable_flags,
@@ -1594,11 +1661,6 @@ pub(super) unsafe fn set_option_impl(
     buffer_len: u32,
     ansi: bool,
 ) -> BOOL {
-    if h_internet == 0 {
-        log::debug!("WinHttpSetOption(global, opt={option}) -> TRUE");
-        return TRUE;
-    }
-
     let read_dword = || -> Result<u32, u32> {
         if buffer.is_null() || buffer_len < 4 {
             return Err(ERROR_INVALID_PARAMETER);
@@ -1613,38 +1675,52 @@ pub(super) unsafe fn set_option_impl(
         Ok(unsafe { strings::rd(buffer as *const usize) })
     };
 
-    let set_timeouts_field = |h: &mut WinHttpHandle, which: u32, val: i32| {
-        let t = match h {
-            WinHttpHandle::Session(s) => &mut s.timeouts,
-            WinHttpHandle::Connection(c) => &mut c.timeouts,
-            WinHttpHandle::Request(r) => &mut r.timeouts,
-        };
-        match which {
-            WINHTTP_OPTION_RESOLVE_TIMEOUT => t.resolve_ms = val,
-            WINHTTP_OPTION_CONNECT_TIMEOUT => t.connect_ms = val,
-            WINHTTP_OPTION_SEND_TIMEOUT => t.send_ms = val,
-            WINHTTP_OPTION_RECEIVE_TIMEOUT | WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT => {
-                t.receive_ms = val
-            }
-            _ => {}
-        }
-    };
-
     let Some(res) = HANDLES.with_mut(h_internet, |handle| match option {
         WINHTTP_OPTION_RESOLVE_TIMEOUT
         | WINHTTP_OPTION_CONNECT_TIMEOUT
         | WINHTTP_OPTION_SEND_TIMEOUT
         | WINHTTP_OPTION_RECEIVE_TIMEOUT
-        | WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT => match read_dword() {
-            Ok(v) => {
-                set_timeouts_field(handle, option, v as i32);
-                TRUE
+        | WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT
+        | WINHTTP_OPTION_AUTOLOGON_POLICY
+        | WINHTTP_OPTION_DECOMPRESSION => {
+            if matches!(handle, WinHttpHandle::Connection(_)) {
+                crate::teb::set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
+                return FALSE;
             }
-            Err(e) => {
-                crate::teb::set_last_error(e);
-                FALSE
+            if buffer.is_null() && buffer_len != 0 {
+                crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
             }
-        },
+            if buffer_len != 4 {
+                crate::teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return FALSE;
+            }
+            let val = unsafe { strings::rd(buffer.cast::<u32>()) };
+            if option == WINHTTP_OPTION_DECOMPRESSION && val & !WINHTTP_DECOMPRESSION_FLAG_ALL != 0 {
+                crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            match (option, handle) {
+                (WINHTTP_OPTION_AUTOLOGON_POLICY, WinHttpHandle::Session(s)) => s.logon_policy = val,
+                (WINHTTP_OPTION_AUTOLOGON_POLICY, WinHttpHandle::Request(r)) => r.logon_policy = val,
+                (WINHTTP_OPTION_DECOMPRESSION, WinHttpHandle::Session(s)) => s.decompression = val,
+                (WINHTTP_OPTION_DECOMPRESSION, WinHttpHandle::Request(r)) => r.decompression = val,
+                (_, h) => {
+                    if let Err(err) = h.update_timeouts(|t| match option {
+                        WINHTTP_OPTION_RESOLVE_TIMEOUT => t.resolve_ms = val as i32,
+                        WINHTTP_OPTION_CONNECT_TIMEOUT => t.connect_ms = val as i32,
+                        WINHTTP_OPTION_SEND_TIMEOUT => t.send_ms = val as i32,
+                        WINHTTP_OPTION_RECEIVE_TIMEOUT => t.receive_ms = val as i32,
+                        WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT => t.response_ms = val,
+                        _ => unreachable!(),
+                    }) {
+                        crate::teb::set_last_error(err);
+                        return FALSE;
+                    }
+                }
+            }
+            TRUE
+        }
         WINHTTP_OPTION_REDIRECT_POLICY => match read_dword() {
             Ok(v) if v <= WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS => {
                 match handle {
@@ -1751,21 +1827,10 @@ pub(super) unsafe fn set_option_impl(
             }
             TRUE
         }
-        WINHTTP_OPTION_CONNECT_RETRIES
-        | WINHTTP_OPTION_READ_BUFFER_SIZE
-        | WINHTTP_OPTION_WRITE_BUFFER_SIZE
-        | WINHTTP_OPTION_PROXY
-        | WINHTTP_OPTION_ENABLE_FEATURE
-        | WINHTTP_OPTION_SECURE_PROTOCOLS
-        | WINHTTP_OPTION_MAX_CONNS_PER_SERVER
-        | WINHTTP_OPTION_DECOMPRESSION
-        | WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL => {
-            log::debug!("WinHttpSetOption(h={h_internet:#x}, opt={option}, len={buffer_len}) -> accepted");
-            TRUE
-        }
         _ => {
-            log::debug!("WinHttpSetOption(h={h_internet:#x}, opt={option}, len={buffer_len}) -> ignored/TRUE");
-            TRUE
+            log::debug!("Unsupported WinHTTP option {option} (length {buffer_len})");
+            crate::teb::set_last_error(ERROR_WINHTTP_INVALID_OPTION);
+            FALSE
         }
     }) else {
         crate::teb::set_last_error(ERROR_INVALID_HANDLE);
@@ -1816,18 +1881,28 @@ pub(super) unsafe fn query_option_impl(
     };
 
     let Some(res) = HANDLES.with(h_internet, |handle| {
-        let timeouts = match handle {
-            WinHttpHandle::Session(s) => s.timeouts,
-            WinHttpHandle::Connection(c) => c.timeouts,
-            WinHttpHandle::Request(r) => r.timeouts,
-        };
-
+        let timeouts = handle.timeouts();
         match option {
             WINHTTP_OPTION_RESOLVE_TIMEOUT => write_dword_out(timeouts.resolve_ms as u32),
             WINHTTP_OPTION_CONNECT_TIMEOUT => write_dword_out(timeouts.connect_ms as u32),
             WINHTTP_OPTION_SEND_TIMEOUT => write_dword_out(timeouts.send_ms as u32),
-            WINHTTP_OPTION_RECEIVE_TIMEOUT | WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT => {
-                write_dword_out(timeouts.receive_ms as u32)
+            WINHTTP_OPTION_RECEIVE_TIMEOUT => write_dword_out(timeouts.receive_ms as u32),
+            WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT => write_dword_out(timeouts.response_ms),
+            WINHTTP_OPTION_AUTOLOGON_POLICY => write_dword_out(match handle {
+                WinHttpHandle::Session(s) => s.logon_policy,
+                WinHttpHandle::Connection(c) => c.logon_policy,
+                WinHttpHandle::Request(r) => r.logon_policy,
+            }),
+            WINHTTP_OPTION_HTTP_VERSION => {
+                // HTTP_VERSION_INFO reports the transport version supported by this implementation.
+                if buffer.is_null() || strings::rd(buffer_len) < 8 {
+                    strings::wr(buffer_len, 8);
+                    crate::teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                    return FALSE;
+                }
+                strings::wr(buffer.cast::<[u32; 2]>(), [1, 1]);
+                strings::wr(buffer_len, 8);
+                TRUE
             }
             WINHTTP_OPTION_HANDLE_TYPE => {
                 let ty = match handle {
@@ -1948,6 +2023,10 @@ pub(super) fn map_wininet_option(option: u32) -> u32 {
     match option {
         INTERNET_OPTION_CONNECT_TIMEOUT => WINHTTP_OPTION_CONNECT_TIMEOUT,
         INTERNET_OPTION_CONNECT_RETRIES => WINHTTP_OPTION_CONNECT_RETRIES,
+        7 => WINHTTP_OPTION_SEND_TIMEOUT, // INTERNET_OPTION_DATA_SEND_TIMEOUT
+        8 => WINHTTP_OPTION_RECEIVE_TIMEOUT, // INTERNET_OPTION_DATA_RECEIVE_TIMEOUT
+        // INTERNET_OPTION_IGNORE_OFFLINE is unrelated to WinHTTP's logon policy.
+        77 | 118 => u32::MAX,
         other => other,
     }
 }
@@ -1959,6 +2038,10 @@ pub(super) fn internet_open_url_impl(
     flags: u32,
     context: usize,
 ) -> usize {
+    if flags & 0x0100_0000 != 0 { // INTERNET_FLAG_FROM_CACHE
+        crate::teb::set_last_error(err::ERROR_FILE_NOT_FOUND);
+        return 0;
+    }
     let parsed = match super::url::parse_url_parts(url_str) {
         Ok(p) => p,
         Err(e) => {
@@ -1994,6 +2077,8 @@ pub(super) fn internet_open_url_impl(
             return 0;
         }
     }
+    // Snapshot before acquiring HANDLES. Option setters take these locks in the other order.
+    let timeouts = *parent.timeouts.lock().unwrap();
     let req_handle = HANDLES.insert(WinHttpHandle::Request(RequestState {
         parent_connect: session,
         host,
@@ -2007,7 +2092,9 @@ pub(super) fn internet_open_url_impl(
         send_headers: Vec::new(),
         request_body: Vec::new(),
         sent: true,
-        timeouts: parent.timeouts,
+        timeouts,
+        logon_policy: parent.logon_policy,
+        decompression: parent.decompression,
         redirect_policy: parent.redirect_policy,
         max_redirects: parent.max_redirects,
         disable_flags: parent.disable_flags | disable,
@@ -2016,6 +2103,7 @@ pub(super) fn internet_open_url_impl(
         status_callback: parent.status_callback,
         effective_url,
         response: None,
+        no_cache_write: flags & 0x0400_0000 != 0, // INTERNET_FLAG_NO_CACHE_WRITE
     }));
     if receive_response_impl(req_handle) == FALSE {
         HANDLES.remove(req_handle);

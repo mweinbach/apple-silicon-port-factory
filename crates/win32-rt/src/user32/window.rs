@@ -74,6 +74,7 @@ pub struct WinData {
     pub id: usize,
     pub instance: usize,
     pub userdata: usize,
+    pub help_id: u32,
     pub extra: Vec<u8>,
     pub text: Vec<u16>,
     pub rect: RECT,
@@ -100,6 +101,10 @@ pub struct Window {
     pub hwnd: usize,
     pub tid: u32,
     pub class: Arc<Class>,
+    // DPI metadata is captured at creation, not read from the caller
+    // querying this window from a potentially different UI thread.
+    pub(super) dpi_context: u32,
+    pub(super) dpi_hosting: i32,
     d: Mutex<WinData>,
 }
 
@@ -659,6 +664,8 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
     let win = Arc::new(Window {
         hwnd,
         tid,
+        dpi_context: super::misc::thread_dpi_context(),
+        dpi_hosting: super::misc::thread_dpi_hosting(),
         class: cls.clone(),
         d: Mutex::new(WinData {
             wndproc: cls.wndproc.load(Ordering::Relaxed),
@@ -669,6 +676,7 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
             id: if style & ws::CHILD != 0 { a.menu } else { 0 },
             instance: a.instance,
             userdata: 0,
+            help_id: 0,
             extra: vec![0; cls.wnd_extra as usize],
             text: Vec::new(),
             rect,
@@ -694,6 +702,10 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
         if style & ws::CHILD == 0 && !message_only {
             t.zorder.insert(0, hwnd);
         }
+    }
+    if style & ws::CHILD == 0 && a.menu != 0 && super::misc::SetMenu(hwnd as HWND, a.menu) == FALSE {
+        free_window(hwnd);
+        return 0;
     }
     log::info!(
         "CreateWindowEx hwnd={hwnd:#x} class={} title={:?} style={style:#x} ex={exstyle:#x} rect=({x},{y} {w}x{h}) thread={tid:#x}",
@@ -775,6 +787,9 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
         }
     }
 
+    if !message_only && style & ws::CHILD == 0 {
+        crate::misc::imm32::initialize_window_context();
+    }
     if send_message(hwnd, wm::CREATE, 0, csp) == -1 {
         log::warn!("CreateWindowEx {hwnd:#x}: WM_CREATE returned -1");
         DestroyWindow(hwnd as HWND);
@@ -941,6 +956,8 @@ fn free_window(hwnd: usize) {
         }
     }
     super::input::forget_window(hwnd);
+    super::misc::forget_window_menus(hwnd);
+    super::misc::forget_clipboard_window(hwnd);
     super::misc::forget_device_notifications(hwnd);
     super::misc::forget_hotkeys(hwnd);
     crate::misc::uxtheme::forget_window_subclasses(hwnd);
@@ -2299,8 +2316,59 @@ pub unsafe extern "win64" fn FindWindowExA(parent: HWND, child_after: HWND, clas
 // Window longs
 // ---------------------------------------------------------------------------
 
+// Wine 12.0-rc2 dlls/win32u/window.c. Copyright 1993, 1994
+// Alexandre Julliard. LGPL-2.1-or-later.
+fn is_button(w: &Window) -> bool {
+    w.class.system && w.class.name.eq_ignore_ascii_case("Button")
+}
+
+fn window_word(hwnd: usize, index: i32, replacement: Option<u16>) -> u16 {
+    let Some(w) = require(hwnd) else { return 0 };
+    if index == GWLP_USERDATA {
+        let mut d = w.data();
+        let old = d.userdata as u16;
+        if let Some(value) = replacement { d.userdata = value as usize; }
+        return old;
+    }
+    if index == 0 && is_button(&w) {
+        return super::controls::button_word(hwnd, replacement);
+    }
+    let mut d = w.data();
+    if index < 0 || is_button(&w) || (index as usize).saturating_add(2) > d.extra.len() {
+        set_error(e::INVALID_INDEX);
+        return 0;
+    }
+    let offset = index as usize;
+    let bytes = &mut d.extra[offset..offset + 2];
+    let old = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if let Some(value) = replacement { bytes.copy_from_slice(&value.to_le_bytes()); }
+    old
+}
+
+pub unsafe extern "win64" fn GetWindowContextHelpId(hwnd: HWND) -> u32 {
+    require(hwnd as usize).map_or(0, |w| w.data().help_id)
+}
+
+pub unsafe extern "win64" fn SetWindowContextHelpId(hwnd: HWND, id: u32) -> BOOL {
+    let Some(w) = require(hwnd as usize) else { return FALSE };
+    w.data().help_id = id;
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetWindowWord(hwnd: HWND, index: i32) -> u16 {
+    window_word(hwnd as usize, index, None)
+}
+
+pub unsafe extern "win64" fn SetWindowWord(hwnd: HWND, index: i32, value: u16) -> u16 {
+    window_word(hwnd as usize, index, Some(value))
+}
+
 fn get_long(hwnd: usize, idx: i32, size: usize) -> isize {
     let Some(w) = require(hwnd) else { return 0 };
+    if idx >= 0 && is_button(&w) {
+        set_error(e::INVALID_INDEX);
+        return 0;
+    }
     let d = w.data();
     match idx {
         GWLP_WNDPROC => d.wndproc as isize,
@@ -2335,6 +2403,10 @@ struct STYLESTRUCT {
 
 fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
     let Some(w) = require(hwnd) else { return 0 };
+    if idx >= 0 && is_button(&w) {
+        set_error(e::INVALID_INDEX);
+        return 0;
+    }
     match idx {
         GWL_STYLE | GWL_EXSTYLE => {
             let old = {
@@ -2498,17 +2570,25 @@ const GCW_ATOM: i32 = -32;
 const GCLP_HICONSM: i32 = -34;
 const ERROR_INVALID_INDEX: u32 = 1413;
 
-pub unsafe extern "win64" fn GetClassLongPtrW(hwnd: HWND, idx: i32) -> usize {
-    let Some(w) = require(hwnd as usize) else { return 0 };
-    if idx >= 0 {
-        let extra = w.class.extra.lock().unwrap();
-        let off = idx as usize;
-        if off.saturating_add(8) <= extra.len() {
-            return usize::from_ne_bytes(extra[off..off + 8].try_into().unwrap());
-        }
+// Class-extra reads use the requested width, including unaligned offsets.
+// Wine 12.0-rc2 dlls/{user32,win32u}/class.c. Copyright 1993, 1996, 2003
+// Alexandre Julliard, 1995 Martin von Loewis, 1998 Juergen Schmied.
+// LGPL-2.1-or-later.
+fn class_extra(w: &Window, offset: usize, width: usize, replacement: Option<usize>) -> usize {
+    let mut extra = w.class.extra.lock().unwrap();
+    let Some(bytes) = extra.get_mut(offset..offset.saturating_add(width)) else {
         set_error(ERROR_INVALID_INDEX);
         return 0;
-    }
+    };
+    let mut previous = [0u8; 8];
+    previous[..width].copy_from_slice(bytes);
+    if let Some(value) = replacement { bytes.copy_from_slice(&value.to_le_bytes()[..width]); }
+    usize::from_le_bytes(previous)
+}
+
+fn class_value(hwnd: HWND, idx: i32, size: usize) -> usize {
+    let Some(w) = require(hwnd as usize) else { return 0 };
+    if idx >= 0 { return class_extra(&w, idx as usize, size, None); }
     match idx {
         GCLP_MENUNAME => w.class.menu_name.load(Ordering::Relaxed),
         GCLP_HBRBACKGROUND => w.class.background.load(Ordering::Relaxed),
@@ -2528,19 +2608,9 @@ pub unsafe extern "win64" fn GetClassLongPtrW(hwnd: HWND, idx: i32) -> usize {
     }
 }
 
-pub unsafe extern "win64" fn SetClassLongPtrW(hwnd: HWND, idx: i32, v: usize) -> usize {
+fn replace_class_value(hwnd: HWND, idx: i32, size: usize, v: usize) -> usize {
     let Some(w) = require(hwnd as usize) else { return 0 };
-    if idx >= 0 {
-        let mut extra = w.class.extra.lock().unwrap();
-        let off = idx as usize;
-        if off.saturating_add(8) <= extra.len() {
-            let prev = usize::from_ne_bytes(extra[off..off + 8].try_into().unwrap());
-            extra[off..off + 8].copy_from_slice(&v.to_ne_bytes());
-            return prev;
-        }
-        set_error(ERROR_INVALID_INDEX);
-        return 0;
-    }
+    if idx >= 0 { return class_extra(&w, idx as usize, size, Some(v)); }
     match idx {
         GCLP_MENUNAME => w.class.menu_name.swap(v, Ordering::AcqRel),
         GCLP_HBRBACKGROUND => w.class.background.swap(v, Ordering::AcqRel),
@@ -2555,6 +2625,101 @@ pub unsafe extern "win64" fn SetClassLongPtrW(hwnd: HWND, idx: i32, v: usize) ->
             0
         }
     }
+}
+
+pub unsafe extern "win64" fn GetClassLongPtrW(hwnd: HWND, idx: i32) -> usize {
+    class_value(hwnd, idx, 8)
+}
+pub unsafe extern "win64" fn GetClassLongPtrA(hwnd: HWND, idx: i32) -> usize {
+    class_value(hwnd, idx, 8)
+}
+pub unsafe extern "win64" fn GetClassLongW(hwnd: HWND, idx: i32) -> u32 {
+    class_value(hwnd, idx, 4) as u32
+}
+pub unsafe extern "win64" fn GetClassLongA(hwnd: HWND, idx: i32) -> u32 {
+    class_value(hwnd, idx, 4) as u32
+}
+pub unsafe extern "win64" fn GetClassWord(hwnd: HWND, idx: i32) -> u16 {
+    class_value(hwnd, idx, 2) as u16
+}
+pub unsafe extern "win64" fn SetClassLongPtrW(hwnd: HWND, idx: i32, value: usize) -> usize {
+    replace_class_value(hwnd, idx, 8, value)
+}
+pub unsafe extern "win64" fn SetClassLongPtrA(hwnd: HWND, idx: i32, value: usize) -> usize {
+    replace_class_value(hwnd, idx, 8, value)
+}
+pub unsafe extern "win64" fn SetClassLongW(hwnd: HWND, idx: i32, value: i32) -> u32 {
+    replace_class_value(hwnd, idx, 4, value as u32 as usize) as u32
+}
+pub unsafe extern "win64" fn SetClassLongA(hwnd: HWND, idx: i32, value: i32) -> u32 {
+    replace_class_value(hwnd, idx, 4, value as u32 as usize) as u32
+}
+pub unsafe extern "win64" fn SetClassWord(hwnd: HWND, idx: i32, value: u16) -> u16 {
+    replace_class_value(hwnd, idx, 2, value as usize) as u16
+}
+
+unsafe fn write_window_name(name: &str, out: *mut u8, cap: usize, wide: bool) -> (usize, bool) {
+    if wide {
+        let mut n = 0;
+        let mut truncated = false;
+        let dst = out.cast::<u16>();
+        for unit in name.encode_utf16() {
+            if n == cap - 1 { truncated = true; break; }
+            dst.add(n).write_unaligned(unit);
+            n += 1;
+        }
+        dst.add(n).write_unaligned(0);
+        (n, truncated)
+    } else {
+        let mut n = name.len().min(cap - 1);
+        while !name.is_char_boundary(n) { n -= 1; }
+        std::ptr::copy_nonoverlapping(name.as_ptr(), out, n);
+        out.add(n).write(0);
+        (n, n != name.len())
+    }
+}
+
+unsafe fn class_name(hwnd: HWND, out: *mut u8, count: i32, wide: bool) -> i32 {
+    if out.is_null() || count <= 0 { return 0; }
+    let Some(w) = require(hwnd as usize) else { return 0 };
+    write_window_name(&w.class.name, out, count as usize, wide).0 as i32
+}
+pub unsafe extern "win64" fn GetClassNameW(hwnd: HWND, out: LPWSTR, count: i32) -> i32 {
+    class_name(hwnd, out.cast(), count, true)
+}
+pub unsafe extern "win64" fn GetClassNameA(hwnd: HWND, out: LPSTR, count: i32) -> i32 {
+    class_name(hwnd, out, count, false)
+}
+pub unsafe extern "win64" fn RealGetWindowClassW(hwnd: HWND, out: LPWSTR, count: u32) -> u32 {
+    GetClassNameW(hwnd, out, count.min(i32::MAX as u32) as i32) as u32
+}
+pub unsafe extern "win64" fn RealGetWindowClassA(hwnd: HWND, out: LPSTR, count: u32) -> u32 {
+    GetClassNameA(hwnd, out, count.min(i32::MAX as u32) as i32) as u32
+}
+pub unsafe extern "win64" fn RealGetWindowClass(hwnd: HWND, out: LPSTR, count: u32) -> u32 {
+    RealGetWindowClassA(hwnd, out, count)
+}
+
+unsafe fn window_module_file_name(hwnd: HWND, out: *mut u8, cap: u32, wide: bool) -> u32 {
+    let Some(w) = require(hwnd as usize) else { return 0 };
+    if out.is_null() || cap == 0 { set_error(e::INVALID_PARAMETER); return 0; }
+    let instance = w.data().instance;
+    let Some(name) = crate::try_loader().and_then(|l| l.module_path((instance != 0).then_some(instance))) else {
+        set_error(err::ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    let (n, truncated) = write_window_name(&name, out, cap as usize, wide);
+    if truncated { set_error(e::INSUFFICIENT_BUFFER); cap } else { n as u32 }
+}
+
+pub unsafe extern "win64" fn GetWindowModuleFileNameW(hwnd: HWND, out: LPWSTR, cap: u32) -> u32 {
+    window_module_file_name(hwnd, out.cast(), cap, true)
+}
+pub unsafe extern "win64" fn GetWindowModuleFileNameA(hwnd: HWND, out: LPSTR, cap: u32) -> u32 {
+    window_module_file_name(hwnd, out, cap, false)
+}
+pub unsafe extern "win64" fn GetWindowModuleFileName(hwnd: HWND, out: LPSTR, cap: u32) -> u32 {
+    GetWindowModuleFileNameA(hwnd, out, cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -2757,15 +2922,19 @@ pub unsafe extern "win64" fn GetDpiForWindow(hwnd: HWND) -> u32 {
     if h == DESKTOP_HWND {
         return dpi();
     }
-    if !exists(h) {
+    let Some(w) = get(h) else {
         set_error(e::INVALID_WINDOW_HANDLE);
         return 0;
+    };
+    match w.dpi_context & 0xf {
+        0 => 96,
+        1 => dpi(),
+        _ => super::monitor::dpi_for_window(h),
     }
-    super::monitor::dpi_for_window(h)
 }
 
 pub unsafe extern "win64" fn GetDpiForSystem() -> u32 {
-    dpi()
+    if super::misc::thread_dpi_context() & 0xf == 0 { 96 } else { dpi() }
 }
 
 /// Allocate a lightweight dialog-owned Win32 `HWND` for native modal alerts
@@ -2806,6 +2975,8 @@ pub(crate) fn create_virtual_dialog_hwnd(
     let win = Arc::new(Window {
         hwnd,
         tid,
+        dpi_context: super::misc::thread_dpi_context(),
+        dpi_hosting: super::misc::thread_dpi_hosting(),
         class: cls,
         d: Mutex::new(WinData {
             wndproc,
@@ -2816,6 +2987,7 @@ pub(crate) fn create_virtual_dialog_hwnd(
             id: 0,
             instance: 0,
             userdata: 0,
+            help_id: 0,
             extra: Vec::new(),
             text: title.encode_utf16().collect(),
             rect,
@@ -2845,13 +3017,32 @@ pub(crate) fn create_virtual_dialog_hwnd(
 
 /// Window properties are keyed by canonical global atom (`u16`), matching Windows
 /// where string property names and their `GlobalAddAtomA/W` atoms alias the same entry.
-fn window_props() -> &'static Mutex<HashMap<usize, HashMap<u16, usize>>> {
-    static P: OnceLock<Mutex<HashMap<usize, HashMap<u16, usize>>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+pub(crate) struct WindowProperty {
+    pub atom: u16,
+    pub data: usize,
+    pub string: bool,
+}
+
+fn window_props() -> &'static Mutex<HashMap<usize, Vec<WindowProperty>>> {
+    static P: OnceLock<Mutex<HashMap<usize, Vec<WindowProperty>>>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn release_property(entry: WindowProperty) {
+    if entry.string {
+        unsafe { crate::kernel32::process::GlobalDeleteAtom(entry.atom); }
+    }
+}
+
 fn forget_window_props(hwnd: usize) {
-    window_props().lock().unwrap().remove(&hwnd);
+    let old = window_props().lock().unwrap().remove(&hwnd);
+    for entry in old.into_iter().flatten() { release_property(entry); }
+}
+
+pub(crate) fn property_snapshot(hwnd: usize) -> Option<Vec<WindowProperty>> {
+    require(hwnd)?;
+    Some(window_props().lock().unwrap().get(&hwnd).cloned().unwrap_or_default())
 }
 
 enum PropLookup {
@@ -2906,15 +3097,33 @@ unsafe fn resolve_prop_w(lp_string: LPCWSTR, create: bool) -> PropLookup {
     }
 }
 
-fn set_prop_impl(hwnd: usize, key: PropLookup, data: usize) -> BOOL {
-    if require(hwnd).is_none() {
-        return FALSE;
-    }
+fn set_prop_impl(hwnd: usize, key: PropLookup, data: usize, string: bool) -> BOOL {
     let PropLookup::Atom(atom) = key else {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     };
-    window_props().lock().unwrap().entry(hwnd).or_default().insert(atom, data);
+    let new = WindowProperty { atom, data, string };
+    // free_window removes the HWND before taking the property lock. Recheck
+    // here so a concurrent destroy cannot leave an orphaned atom reference.
+    let mut table = window_props().lock().unwrap();
+    if !exists(hwnd) {
+        drop(table);
+        release_property(new);
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    let props = table.entry(hwnd).or_default();
+    if let Some(slot) = props.iter_mut().find(|prop| prop.atom == atom) {
+        // A named property owns a global atom reference. Preserve that
+        // reference when updating the same key through its numeric alias.
+        let duplicate = string && slot.string;
+        slot.string |= string;
+        slot.data = data;
+        drop(table);
+        if duplicate { release_property(new); }
+    } else {
+        props.push(new);
+    }
     TRUE
 }
 
@@ -2935,7 +3144,7 @@ fn get_prop_impl(hwnd: usize, key: PropLookup) -> usize {
         .lock()
         .unwrap()
         .get(&hwnd)
-        .and_then(|m| m.get(&atom).copied())
+        .and_then(|m| m.iter().find(|prop| prop.atom == atom).map(|prop| prop.data))
         .unwrap_or(0)
 }
 
@@ -2953,15 +3162,17 @@ fn remove_prop_impl(hwnd: usize, key: PropLookup) -> usize {
         }
     };
     let mut table = window_props().lock().unwrap();
-    let val = table.get_mut(&hwnd).and_then(|m| m.remove(&atom)).unwrap_or(0);
-    if table.get(&hwnd).is_some_and(|m| m.is_empty()) {
-        table.remove(&hwnd);
-    }
-    val
+    let Some(props) = table.get_mut(&hwnd) else { return 0 };
+    let Some(pos) = props.iter().position(|prop| prop.atom == atom) else { return 0 };
+    let old = props.remove(pos);
+    if props.is_empty() { table.remove(&hwnd); }
+    drop(table);
+    release_property(old);
+    old.data
 }
 
 pub unsafe extern "win64" fn SetPropA(hwnd: HWND, lp_string: LPCSTR, h_data: usize) -> BOOL {
-    set_prop_impl(hwnd as usize, resolve_prop_a(lp_string, true), h_data)
+    set_prop_impl(hwnd as usize, resolve_prop_a(lp_string, true), h_data, lp_string as usize > 0xffff)
 }
 
 pub unsafe extern "win64" fn GetPropA(hwnd: HWND, lp_string: LPCSTR) -> usize {
@@ -2973,7 +3184,7 @@ pub unsafe extern "win64" fn RemovePropA(hwnd: HWND, lp_string: LPCSTR) -> usize
 }
 
 pub unsafe extern "win64" fn SetPropW(hwnd: HWND, lp_string: LPCWSTR, h_data: usize) -> BOOL {
-    set_prop_impl(hwnd as usize, resolve_prop_w(lp_string, true), h_data)
+    set_prop_impl(hwnd as usize, resolve_prop_w(lp_string, true), h_data, lp_string as usize > 0xffff)
 }
 
 pub unsafe extern "win64" fn GetPropW(hwnd: HWND, lp_string: LPCWSTR) -> usize {
@@ -2982,6 +3193,47 @@ pub unsafe extern "win64" fn GetPropW(hwnd: HWND, lp_string: LPCWSTR) -> usize {
 
 pub unsafe extern "win64" fn RemovePropW(hwnd: HWND, lp_string: LPCWSTR) -> usize {
     remove_prop_impl(hwnd as usize, resolve_prop_w(lp_string, false))
+}
+
+// Wine 12.0-rc2 dlls/user32/property.c, LGPL-2.1-or-later.
+// Copyright 1995, 1996, 2001 Alexandre Julliard.
+unsafe fn enum_props(hwnd: HWND, callback: usize, param: LPARAM, wide: bool) -> i32 {
+    if callback == 0 { set_error(e::INVALID_PARAMETER); return -1; }
+    let Some(props) = property_snapshot(hwnd as usize) else { return -1 };
+    let mut result = -1;
+    // Do not hold the table lock across a callback. Each callback may
+    // synchronously add/remove properties or destroy the window.
+    for prop in props {
+        let mut wide_name = [0u16; 256];
+        let mut ansi_name = [0u8; 256];
+        let (ptr, length) = if wide {
+            let buf = wide_name.as_mut_ptr();
+            (buf as usize, crate::kernel32::process::GlobalGetAtomNameW(prop.atom, buf, 256))
+        } else {
+            let buf = ansi_name.as_mut_ptr();
+            (buf as usize, crate::kernel32::process::GlobalGetAtomNameA(prop.atom, buf, 256))
+        };
+        if length == 0 { continue; }
+        result = crate::call_guest8(callback, hwnd as u64, ptr as u64, prop.data as u64, param as u64, 0, 0, 0, 0) as i32;
+        if result == 0 { break; }
+    }
+    result
+}
+
+pub unsafe extern "win64" fn EnumPropsExW(hwnd: HWND, callback: usize, param: LPARAM) -> i32 {
+    enum_props(hwnd, callback, param, true)
+}
+pub unsafe extern "win64" fn EnumPropsExA(hwnd: HWND, callback: usize, param: LPARAM) -> i32 {
+    enum_props(hwnd, callback, param, false)
+}
+pub unsafe extern "win64" fn EnumPropsW(hwnd: HWND, callback: usize) -> i32 {
+    enum_props(hwnd, callback, 0, true)
+}
+pub unsafe extern "win64" fn EnumPropsA(hwnd: HWND, callback: usize) -> i32 {
+    enum_props(hwnd, callback, 0, false)
+}
+pub unsafe extern "win64" fn IsWindowUnicode(hwnd: HWND) -> BOOL {
+    require(hwnd as usize).is_some_and(|w| w.class.unicode) as BOOL
 }
 
 /// For DPI-aware processes on Windows 8.1/10/11, logical and physical screen
@@ -3016,6 +3268,147 @@ pub unsafe extern "win64" fn PhysicalToLogicalPoint(hwnd: HWND, lp_point: *mut P
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn ansi_class_is_distinct_from_an_invalid_or_unicode_window() {
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let class_name = c"AnsiWindowEncoding";
+            let wc = class::WNDCLASS {
+                style: 0, wndproc: WNDPROC_HANDLE_DEF_WINDOW_A, cls_extra: 0, wnd_extra: 0,
+                instance: 0, icon: 0, cursor: 0, background: 0, menu_name: 0,
+                class_name: class_name.as_ptr() as usize,
+            };
+            assert_ne!(class::RegisterClassA(&wc), 0);
+            let h = create_virtual_dialog_hwnd("AnsiWindowEncoding", "", 0, wc.wndproc) as HWND;
+            assert_eq!(IsWindow(h), TRUE);
+            assert_eq!(IsWindowUnicode(h), FALSE);
+            assert_eq!(crate::misc::win32u::NtUserCallHwnd(h, 12), 0);
+            assert_eq!(DestroyWindow(h), TRUE);
+            assert_eq!(class::UnregisterClassA(class_name.as_ptr().cast(), std::ptr::null_mut()), TRUE);
+        }
+    }
+
+    #[test]
+    fn property_lists_are_unaligned_safe_and_callbacks_can_remove_properties() {
+        use crate::misc::win32u::{NtUserBuildPropList, NtUserGetAtomName, NtUserGetProp, UnicodeString};
+        type Collected = Vec<(String, usize)>;
+        unsafe extern "win64" fn collect(hwnd: HWND, key: LPCWSTR, data: usize, param: LPARAM) -> i32 {
+            let items = &mut *(param as *mut Collected);
+            items.push((crate::strings::from_wide(key), data));
+            RemovePropW(hwnd, key);
+            7
+        }
+        unsafe extern "win64" fn stop(_: HWND, key: LPCSTR, _: usize, _: LPARAM) -> i32 {
+            (crate::strings::from_ansi(key) != "PropEnumerationKey") as i32
+        }
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let h = create_virtual_dialog_hwnd("EnumPropTest", "", 0, WNDPROC_HANDLE_DEF_WINDOW_W) as HWND;
+            let callback = collect as *const () as usize;
+            let stop = stop as *const () as usize;
+            crate::register_native_va(callback as u64, callback);
+            crate::register_native_va(stop as u64, stop);
+            assert_eq!(IsWindowUnicode(h), TRUE);
+            assert_eq!(EnumPropsExW(h, callback, 0), -1);
+            let key = c"PropEnumerationKey".as_ptr().cast();
+            assert_eq!(SetPropA(h, key, 0x1234), TRUE);
+            assert_eq!(SetPropW(h, 42usize as LPCWSTR, 0x4242), TRUE);
+            assert_eq!(EnumPropsExA(h, stop, 0), 0);
+            let mut storage = [0xabu8; 39];
+            let records = storage.as_mut_ptr().add(1);
+            let total = records.add(32).cast::<u32>();
+            assert_eq!(NtUserBuildPropList(h, 1, records, total), 0xc000_0023u32 as i32);
+            assert_eq!(total.read_unaligned(), 2);
+            assert_eq!(records.cast::<u64>().read_unaligned(), 0x1234);
+            assert_eq!(*records.add(10), 1);
+            assert_eq!(*records.add(16), 0xab);
+            assert_eq!(NtUserBuildPropList(h, 2, records, total), 0);
+            let atom = records.add(8).cast::<u16>().read_unaligned();
+            assert_eq!(NtUserGetProp(h, atom as usize as LPCWSTR), 0x1234);
+            assert_eq!(records.add(24).cast::<u16>().read_unaligned(), 42);
+            assert_eq!(*records.add(26), 0);
+            let mut name = [0xeeu8; 10];
+            let mut desc = UnicodeString {
+                length: 0, maximum_length: 8, _pad: 0, buffer: name.as_mut_ptr().add(1).cast(),
+            };
+            assert_eq!(NtUserGetAtomName(42, &mut desc), 3);
+            assert_eq!(&name, &[0xee, b'#', 0, b'4', 0, b'2', 0, 0, 0, 0xee]);
+            let mut items = Collected::new();
+            assert_eq!(EnumPropsExW(h, callback, (&mut items as *mut Collected) as LPARAM), 7);
+            assert_eq!(items, vec![("PropEnumerationKey".into(), 0x1234), ("#42".into(), 0x4242)]);
+            assert_eq!(GetPropA(h, key), 0);
+            assert_eq!(crate::kernel32::process::GlobalFindAtomA(key), 0);
+            assert_eq!(DestroyWindow(h), TRUE);
+        }
+    }
+
+    #[test]
+    fn button_window_word_shares_check_state_and_rejects_longs() {
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let hwnd = create_virtual_dialog_hwnd("Button", "", 0, WNDPROC_HANDLE_BUTTON) as HWND;
+            get(hwnd as usize).unwrap().data().style |= controls::BS_CHECKBOX;
+            assert_eq!(GetClassLongA(hwnd, GCL_CBWNDEXTRA), 8);
+            assert_eq!(GetWindowWord(hwnd, 0), 0);
+            set_error(0xdead_beef);
+            assert_eq!(SetWindowWord(hwnd, 0, 0xdead), 0);
+            assert_eq!(GetWindowWord(hwnd, 0), 0xdead);
+            assert_eq!(crate::teb::last_error(), 0xdead_beef);
+            assert_eq!(GetWindowLongW(hwnd, 0), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_INDEX);
+            assert_eq!(SetWindowLongA(hwnd, 0, 0x12345678), 0);
+            assert_eq!(send_message(hwnd as usize, wm::BM_GETCHECK, 0, 0), 1);
+            send_message(hwnd as usize, wm::BM_SETCHECK, 0, 0);
+            assert_eq!(GetWindowWord(hwnd, 0), 0xdeac);
+            send_message(hwnd as usize, wm::BM_SETSTATE, 0, 0);
+            assert_eq!(GetWindowWord(hwnd, 0), 0xdea8);
+            assert_eq!(SetWindowWord(hwnd, GWL_STYLE, 1), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_INDEX);
+            assert_eq!(DestroyWindow(hwnd), TRUE);
+        }
+    }
+
+    #[test]
+    fn class_and_window_extra_widths_names_and_unaligned_outputs() {
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let name = crate::strings::to_wide_z("ClassExtraWidths");
+            let wc = class::WNDCLASS {
+                style: 0, wndproc: test_proc_handle(), cls_extra: 5, wnd_extra: 3, instance: 0,
+                icon: 0, cursor: 0, background: 0, menu_name: 0, class_name: name.as_ptr() as usize,
+            };
+            let atom = class::RegisterClassW(&wc);
+            assert_ne!(atom, 0);
+            let mut raw = [0xa5u8; 74];
+            let plain = raw.as_mut_ptr().add(1).cast::<class::WNDCLASS>();
+            let null = std::ptr::null_mut();
+            assert_eq!(class::GetClassInfoA(null, b"ClassExtraWidths\0".as_ptr(), plain), atom as BOOL);
+            assert_eq!(std::ptr::addr_of!((*plain).cls_extra).read_unaligned(), 5);
+            assert_eq!((raw[0], raw[73]), (0xa5, 0xa5));
+            let hwnd = CreateWindowExW(0, name.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0,
+                HWND_MESSAGE as HWND, 0, null, null);
+            assert!(!hwnd.is_null());
+            assert_eq!(SetWindowWord(hwnd, 1, 0x1122), 0);
+            assert_eq!(GetWindowWord(hwnd, 1), 0x1122);
+            assert_eq!(SetClassLongA(hwnd, 1, 0x12345678), 0);
+            assert_eq!(GetClassLongW(hwnd, 1), 0x12345678);
+            assert_eq!(SetClassWord(hwnd, 3, 0x9abc), 0x1234);
+            assert_eq!(GetClassWord(hwnd, 3), 0x9abc);
+            assert_eq!(GetClassLongA(hwnd, 1), 0x9abc_5678);
+            assert_eq!(GetClassLongPtrA(hwnd, 1), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_INDEX);
+            assert_eq!(GetClassWord(hwnd, GCW_ATOM), atom);
+            let mut result = [0xceu8; 10];
+            let out = result.as_mut_ptr().add(1);
+            assert_eq!(GetClassNameW(hwnd, out.cast(), 4), 3);
+            assert_eq!(result, [0xce, b'C', 0, b'l', 0, b'a', 0, 0, 0, 0xce]);
+            assert_eq!(RealGetWindowClassA(hwnd, out, 4), 3);
+            assert_eq!(&result[1..5], b"Cla\0");
+            assert_eq!(DestroyWindow(hwnd), TRUE);
+            assert_eq!(class::UnregisterClassW(name.as_ptr(), null), TRUE);
+        }
+    }
 
     static LOG: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static SIZES: AtomicU32 = AtomicU32::new(0);

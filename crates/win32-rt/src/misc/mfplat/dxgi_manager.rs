@@ -348,3 +348,61 @@ pub(super) unsafe fn create_dxgi_device_manager(
     std::ptr::write_unaligned(pp_device_manager, Box::into_raw(obj) as *mut c_void);
     S_OK
 }
+
+// Shared DXGI manager semantics from Wine 12.0-rc2 dlls/mfplat/main.c,
+// Copyright 2014 Austin English, LGPL-2.1-or-later.
+struct SharedManager {
+    manager: usize,
+    token: u32,
+    locks: usize,
+}
+
+static SHARED_MANAGER: Mutex<Option<SharedManager>> = Mutex::new(None);
+
+pub(super) unsafe fn lock_shared_manager(token: *mut u32, manager: *mut *mut c_void) -> HRESULT {
+    if manager.is_null() {
+        return E_POINTER;
+    }
+    let mut shared = SHARED_MANAGER.lock().unwrap();
+    if shared.is_none() {
+        let mut reset_token = 0;
+        let mut ptr = std::ptr::null_mut();
+        let hr = create_dxgi_device_manager(&mut reset_token, &mut ptr);
+        if hr < 0 {
+            return hr;
+        }
+        *shared = Some(SharedManager {
+            manager: ptr as usize,
+            token: reset_token,
+            locks: 0,
+        });
+    }
+    let shared = shared.as_mut().unwrap();
+    // The native manager's AddRef is an atomic increment, never a guest call.
+    devmgr_add_ref(shared.manager);
+    shared.locks += 1;
+    manager.write_unaligned(shared.manager as *mut c_void);
+    if !token.is_null() {
+        token.write_unaligned(shared.token);
+    }
+    S_OK
+}
+
+pub(super) unsafe fn unlock_shared_manager() -> HRESULT {
+    let manager = {
+        let mut guard = SHARED_MANAGER.lock().unwrap();
+        let Some(shared) = guard.as_mut() else {
+            return S_OK;
+        };
+        shared.locks -= 1;
+        if shared.locks != 0 {
+            return S_OK;
+        }
+        guard.take().unwrap().manager
+    };
+    // Microsoft documents a separate caller-owned reference for every successful
+    // lock. Drop only the singleton's reference here, outside the global lock,
+    // because the final Release can call into a guest-supplied device.
+    devmgr_release(manager);
+    S_OK
+}

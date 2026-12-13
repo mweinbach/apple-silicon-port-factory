@@ -1,4 +1,6 @@
 // Ported from Wine 11.23 dlls/vcomp/ & dlls/vcomp140/ (LGPL-2.1-or-later)
+// Dynamic scheduler updated against Wine 12.0-rc2 dlls/vcomp/main.c and tests/vcomp.c.
+// Copyright 2011 Austin English, 2012 Dan Kegel, 2015-2016 Sebastian Lackner.
 //! `vcomp140.dll`: Microsoft Visual C++ OpenMP 2.0 runtime.
 //!
 //! Implements the complete `vcomp140.spec` export surface:
@@ -103,6 +105,7 @@ use omp_time_bridges::{omp_get_wtick_impl, omp_get_wtime_impl};
 const VCOMP_DYNAMIC_FLAGS_STATIC: u32 = 0x01;
 const VCOMP_DYNAMIC_FLAGS_CHUNKED: u32 = 0x02;
 const VCOMP_DYNAMIC_FLAGS_GUIDED: u32 = 0x03;
+const VCOMP_DYNAMIC_FLAGS_DYNAMIC: u32 = 0x20;
 const VCOMP_DYNAMIC_FLAGS_INCREMENT: u32 = 0x40;
 
 struct TeamShared {
@@ -704,6 +707,11 @@ fn for_dynamic_init_common(
     chunksize: u64,
 ) {
     let mut ty = flags & !VCOMP_DYNAMIC_FLAGS_INCREMENT;
+    // Only 0x22 is synonymous with fixed chunks. Other combinations with
+    // the 0x20 bit still take the guided fallback.
+    if ty == (VCOMP_DYNAMIC_FLAGS_DYNAMIC | VCOMP_DYNAMIC_FLAGS_CHUNKED) {
+        ty = VCOMP_DYNAMIC_FLAGS_CHUNKED;
+    }
     with_tls(|t| {
         if step <= 0 {
             t.dynamic_type = 0;
@@ -765,12 +773,15 @@ fn for_dynamic_next_common() -> Option<(u64, u64)> {
             let num_threads = t.team.num_threads().max(1) as u128;
             let mut st = t.team.state.lock().unwrap_or_else(|e| e.into_inner());
             if t.dynamic == st.dynamic && st.dynamic_iterations != 0 {
-                let mut iters = st.dynamic_iterations.min(st.dynamic_chunksize as u128);
-                if t.dynamic_type == VCOMP_DYNAMIC_FLAGS_GUIDED
-                    && st.dynamic_iterations > num_threads.saturating_mul(st.dynamic_chunksize as u128)
-                {
-                    iters = st.dynamic_iterations.div_ceil(num_threads);
-                }
+                // Keep the full 2^64 iteration count representable, including when
+                // the caller requests a minimum chunk larger than the remaining work.
+                let chunk = st.dynamic_chunksize as u128;
+                let target = if t.dynamic_type == VCOMP_DYNAMIC_FLAGS_GUIDED {
+                    st.dynamic_iterations.div_ceil(num_threads).max(chunk)
+                } else {
+                    chunk
+                };
+                let iters = st.dynamic_iterations.min(target);
                 let b = st.dynamic_first;
                 let mut e = b.wrapping_add(((iters - 1) as u64).wrapping_mul(st.dynamic_step as u64));
                 st.dynamic_iterations -= iters;
@@ -1840,6 +1851,80 @@ mod tests {
 
             with_tls(|t| *t = saved);
         }
+    }
+
+    #[test]
+    fn dynamic_flag_preserves_fixed_chunks_and_64_bit_endpoints() {
+        let team = TeamShared::new(2);
+        let saved = with_tls(|t| std::mem::replace(t, ThreadState::for_team(team, 0, true)));
+        unsafe {
+            // A guided first chunk would have five iterations instead of three.
+            for flags in [0x02, 0x22] {
+                _vcomp_for_dynamic_init(flags | VCOMP_DYNAMIC_FLAGS_INCREMENT, 0, 29, 3, 3);
+                let (mut begin, mut end) = (0, 0);
+                for expected in [(0, 6), (9, 15), (18, 24), (27, 29)] {
+                    assert_eq!(_vcomp_for_dynamic_next(&mut begin, &mut end), 1);
+                    assert_eq!((begin, end), expected);
+                }
+                assert_eq!(_vcomp_for_dynamic_next(&mut begin, &mut end), 0);
+                assert_eq!((begin, end), (27, 29));
+
+                let base = 1u64 << 42;
+                _vcomp_for_dynamic_init_i8(flags, base + 29, base, 3, 3);
+                let mut buf = [0xabu8; 19];
+                let begin = buf.as_mut_ptr().add(1).cast::<u64>();
+                let end = buf.as_mut_ptr().add(10).cast::<u64>();
+                for (lo, hi) in [(29, 23), (20, 14), (11, 5), (2, 0)] {
+                    assert_eq!(_vcomp_for_dynamic_next_i8(begin, end), 1);
+                    assert_eq!((begin.read_unaligned(), end.read_unaligned()), (base + lo, base + hi));
+                }
+                let unchanged = buf;
+                assert_eq!(_vcomp_for_dynamic_next_i8(begin, end), 0);
+                assert_eq!(buf, unchanged);
+                assert_eq!((buf[0], buf[9], buf[18]), (0xab, 0xab, 0xab));
+                for step in [0, -1, i64::MIN] {
+                    _vcomp_for_dynamic_init_i8(flags, base, 0, step, 3);
+                    assert_eq!(_vcomp_for_dynamic_next_i8(begin, end), 0);
+                    assert_eq!(buf, unchanged);
+                }
+            }
+            // A non-chunked type combined with 0x20 does not become static.
+            _vcomp_for_dynamic_init_i8(0x61, 0, 29, 3, 3);
+            let (mut b, mut e) = (0, 0);
+            assert_eq!(_vcomp_for_dynamic_next_i8(&mut b, &mut e), 1);
+            assert_eq!((b, e), (0, 12));
+            assert_eq!(_vcomp_for_dynamic_next_i8(&mut b, &mut e), 1);
+            assert_eq!((b, e), (15, 21));
+        }
+        with_tls(|t| *t = saved);
+    }
+
+    #[test]
+    fn dynamic_i8_late_worker_does_not_consume_the_next_loop() {
+        let team = TeamShared::new(2);
+        let mut other = ThreadState::for_team(Arc::clone(&team), 1, true);
+        let saved = with_tls(|t| std::mem::replace(t, ThreadState::for_team(team, 0, true)));
+        let swap_threads = |other: &mut ThreadState| with_tls(|t| std::mem::swap(t, other));
+        unsafe {
+            let flags = VCOMP_DYNAMIC_FLAGS_DYNAMIC | VCOMP_DYNAMIC_FLAGS_CHUNKED;
+            let start = u32::MAX as u64 + 9;
+            let (mut b, mut e) = (0, 0);
+            _vcomp_for_dynamic_init_i8(flags, start, start - 9, 1, 5);
+            assert_eq!(_vcomp_for_dynamic_next_i8(&mut b, &mut e), 1);
+            assert_eq!((b, e), (start, start - 4));
+            swap_threads(&mut other);
+            _vcomp_for_dynamic_init_i8(flags, start, start - 9, 1, 5);
+            assert_eq!(_vcomp_for_dynamic_next_i8(&mut b, &mut e), 1);
+            assert_eq!((b, e), (start - 5, start - 9));
+            _vcomp_for_dynamic_init_i8(flags, 19, 3, 4, 2);
+            swap_threads(&mut other);
+            assert_eq!(_vcomp_for_dynamic_next_i8(&mut b, &mut e), 0);
+            assert_eq!((b, e), (start - 5, start - 9));
+            _vcomp_for_dynamic_init_i8(flags, 19, 3, 4, 2);
+            assert_eq!(_vcomp_for_dynamic_next_i8(&mut b, &mut e), 1);
+            assert_eq!((b, e), (19, 15));
+        }
+        with_tls(|t| *t = saved);
     }
 
     #[test]

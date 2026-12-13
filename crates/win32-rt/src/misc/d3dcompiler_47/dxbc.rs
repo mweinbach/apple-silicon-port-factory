@@ -1,5 +1,10 @@
 //! Retail DXBC MD5 checksum, container parsing/building, chunk stripping, and
 //! blob part extraction/replacement.
+//!
+//! Section selection, validation and alignment adapted from Wine 12.0-rc2,
+//! dlls/d3dcompiler_43/blob.c and libs/vkd3d/libs/vkd3d-shader/{dxbc,vkd3d_shader_main}.c.
+//! Copyright 2008-2009 Henri Verbeet for CodeWeavers, 2010 Rico Schüller,
+//! 2017 Józef Kucia for CodeWeavers (LGPL-2.1-or-later).
 
 use crate::strings::le_u32;
 use crate::types::{E_FAIL, E_INVALIDARG, HRESULT};
@@ -162,10 +167,11 @@ impl<'a> ParsedDxbc<'a> {
             return None;
         }
         let mut parts = Vec::with_capacity(chunk_count);
+        let mut spans = Vec::with_capacity(chunk_count);
         for i in 0..chunk_count {
             let off = le_u32(container, 32 + i * 4)? as usize;
             let hdr_end = off.checked_add(8)?;
-            if hdr_end > declared_size {
+            if off < table_end || hdr_end > declared_size {
                 return None;
             }
             let fourcc: [u8; 4] = container[off..off + 4].try_into().ok()?;
@@ -174,9 +180,29 @@ impl<'a> ParsedDxbc<'a> {
             if payload_end > declared_size {
                 return None;
             }
+            spans.push((off, payload_end));
             parts.push((fourcc, &container[hdr_end..payload_end]));
         }
+        // Do not expand aliased sections into a much larger output on strip
+        // or replacement. Table order need not match physical section order.
+        spans.sort_unstable();
+        if spans.windows(2).any(|adjacent| adjacent[0].1 > adjacent[1].0) {
+            return None;
+        }
         Some(Self { version, parts })
+    }
+
+    // The blob APIs use vkd3d_shader_parse_dxbc with checksum checking enabled.
+    // Keep this separate from reflection, which also inspects unsigned input.
+    fn parse_signed(bytes: &'a [u8]) -> Option<Self> {
+        let parsed = Self::parse(bytes)?;
+        if parsed.version != 1u32.to_le_bytes()
+            || le_u32(bytes, 24)? as usize != bytes.len()
+            || bytes[4..20] != dxbc_checksum(&bytes[20..])
+        {
+            return None;
+        }
+        Some(parsed)
     }
 
     pub(super) fn part(&self, fourcc: &[u8; 4]) -> Option<&'a [u8]> {
@@ -193,26 +219,33 @@ impl<'a> ParsedDxbc<'a> {
     }
 }
 
-pub(super) fn build_dxbc_container(version: [u8; 4], parts: &[([u8; 4], &[u8])]) -> Option<Vec<u8>> {
+pub(super) fn build_dxbc_container(
+    version: [u8; 4],
+    parts: &[([u8; 4], &[u8])],
+) -> Option<Vec<u8>> {
     let header_len = 32usize.checked_add(parts.len().checked_mul(4)?)?;
     let total_len = parts.iter().try_fold(header_len, |acc, (_, payload)| {
-        acc.checked_add(8usize.checked_add(payload.len())?)
+        acc.checked_next_multiple_of(4)?
+            .checked_add(8)?
+            .checked_add(payload.len())
     })?;
     let total_u32 = u32::try_from(total_len).ok()?;
 
-    let mut out = Vec::with_capacity(total_len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_len).ok()?;
     out.extend_from_slice(b"DXBC");
     out.extend_from_slice(&[0u8; 16]);
     out.extend_from_slice(&version);
     out.extend_from_slice(&total_u32.to_le_bytes());
     out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
 
-    let mut off = header_len;
-    for (_, payload) in parts {
-        out.extend_from_slice(&(off as u32).to_le_bytes());
-        off += 8 + payload.len();
-    }
-    for (fourcc, payload) in parts {
+    out.resize(header_len, 0);
+    for (i, (fourcc, payload)) in parts.iter().enumerate() {
+        // vkd3d bytecode_align pads *between* chunks, outside their declared
+        // payloads. There is no trailing padding after the last payload.
+        out.resize(out.len().next_multiple_of(4), 0xab);
+        let offset = out.len() as u32;
+        out[32 + i * 4..36 + i * 4].copy_from_slice(&offset.to_le_bytes());
         out.extend_from_slice(fourcc);
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(payload);
@@ -262,7 +295,7 @@ fn should_strip_chunk(fourcc: [u8; 4], flags: u32) -> bool {
 }
 
 pub(super) fn strip_dxbc_container(bytes: &[u8], strip_flags: u32) -> Option<Vec<u8>> {
-    let parsed = ParsedDxbc::parse(bytes)?;
+    let parsed = ParsedDxbc::parse_signed(bytes)?;
     let kept: Vec<([u8; 4], &[u8])> = parsed
         .parts
         .into_iter()
@@ -291,38 +324,62 @@ fn set_part_fourcc(part: u32) -> Option<[u8; 4]> {
 }
 
 pub(super) fn extract_blob_part(bytes: &[u8], part: u32) -> Result<Vec<u8>, HRESULT> {
-    let dxbc = ParsedDxbc::parse(bytes).ok_or(E_FAIL)?;
+    let dxbc = ParsedDxbc::parse_signed(bytes).ok_or(E_FAIL)?;
+    const INPUT: u8 = 1;
+    const OUTPUT: u8 = 2;
+    const PATCH: u8 = 4;
+    let requested = match part {
+        D3D_BLOB_INPUT_SIGNATURE_BLOB => INPUT,
+        D3D_BLOB_OUTPUT_SIGNATURE_BLOB => OUTPUT,
+        D3D_BLOB_INPUT_AND_OUTPUT_SIGNATURE_BLOB => INPUT | OUTPUT,
+        D3D_BLOB_PATCH_CONSTANT_SIGNATURE_BLOB => PATCH,
+        D3D_BLOB_ALL_SIGNATURE_BLOB => INPUT | OUTPUT | PATCH,
+        _ => 0,
+    };
+    if requested != 0 {
+        // Retain the source table order and the actual signature format, also
+        // accepting the DXIL signature tags produced by our DXC backend.
+        let mut selected = Vec::with_capacity(3);
+        let mut seen = 0;
+        for &(tag, data) in &dxbc.parts {
+            let kind = match &tag {
+                b"ISGN" | b"ISG1" => INPUT,
+                b"OSGN" | b"OSG5" | b"OSG1" => OUTPUT,
+                b"PCSG" | b"PSG1" => PATCH,
+                _ => continue,
+            };
+            if kind & requested == 0 {
+                continue;
+            }
+            if seen & kind != 0 {
+                return Err(E_FAIL);
+            }
+            selected.push((tag, data));
+            seen |= kind;
+        }
+        if seen != requested {
+            return Err(E_FAIL);
+        }
+        return build_dxbc_container(dxbc.version, &selected).ok_or(E_FAIL);
+    }
     match part {
-        D3D_BLOB_INPUT_SIGNATURE_BLOB => {
-            let p = dxbc.first_of(&[b"ISG1", b"ISGN"]).ok_or(E_FAIL)?;
-            build_dxbc_container(dxbc.version, &[p]).ok_or(E_FAIL)
+        D3D_BLOB_DEBUG_INFO
+        | D3D_BLOB_LEGACY_SHADER
+        | D3D_BLOB_XNA_PREPASS_SHADER
+        | D3D_BLOB_XNA_SHADER => {
+            let wanted = match part {
+                D3D_BLOB_DEBUG_INFO => b"SDBG",
+                D3D_BLOB_LEGACY_SHADER => b"Aon9",
+                D3D_BLOB_XNA_PREPASS_SHADER => b"XNAP",
+                _ => b"XNAS",
+            };
+            let mut matches = dxbc.parts.iter().filter(|(tag, _)| tag == wanted);
+            let (_, data) = matches.next().ok_or(E_FAIL)?;
+            if matches.next().is_some() {
+                return Err(E_FAIL);
+            }
+            Ok(data.to_vec())
         }
-        D3D_BLOB_OUTPUT_SIGNATURE_BLOB => {
-            let p = dxbc.first_of(&[b"OSG1", b"OSG5", b"OSGN"]).ok_or(E_FAIL)?;
-            build_dxbc_container(dxbc.version, &[p]).ok_or(E_FAIL)
-        }
-        D3D_BLOB_INPUT_AND_OUTPUT_SIGNATURE_BLOB => {
-            let inp = dxbc.first_of(&[b"ISG1", b"ISGN"]).ok_or(E_FAIL)?;
-            let outp = dxbc.first_of(&[b"OSG1", b"OSG5", b"OSGN"]).ok_or(E_FAIL)?;
-            build_dxbc_container(dxbc.version, &[inp, outp]).ok_or(E_FAIL)
-        }
-        D3D_BLOB_PATCH_CONSTANT_SIGNATURE_BLOB => {
-            let p = dxbc.first_of(&[b"PSG1", b"PCSG"]).ok_or(E_FAIL)?;
-            build_dxbc_container(dxbc.version, &[p]).ok_or(E_FAIL)
-        }
-        D3D_BLOB_ALL_SIGNATURE_BLOB => {
-            let inp = dxbc.first_of(&[b"ISG1", b"ISGN"]).ok_or(E_FAIL)?;
-            let outp = dxbc.first_of(&[b"OSG1", b"OSG5", b"OSGN"]).ok_or(E_FAIL)?;
-            let patch = dxbc.first_of(&[b"PSG1", b"PCSG"]).ok_or(E_FAIL)?;
-            build_dxbc_container(dxbc.version, &[inp, outp, patch]).ok_or(E_FAIL)
-        }
-        D3D_BLOB_DEBUG_INFO => dxbc
-            .first_of(&[b"SDBG", b"SPDB", b"ILDB"])
-            .map(|(_, d)| d.to_vec())
-            .ok_or(E_FAIL),
-        D3D_BLOB_LEGACY_SHADER => dxbc.part(b"Aon9").map(|d| d.to_vec()).ok_or(E_FAIL),
-        D3D_BLOB_XNA_PREPASS_SHADER => dxbc.part(b"XNAP").map(|d| d.to_vec()).ok_or(E_FAIL),
-        D3D_BLOB_XNA_SHADER => dxbc.part(b"XNAS").map(|d| d.to_vec()).ok_or(E_FAIL),
         D3D_BLOB_PDB => dxbc
             .first_of(&[b"SPDB", b"ILDB"])
             .map(|(_, d)| d.to_vec())

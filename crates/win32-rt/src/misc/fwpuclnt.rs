@@ -51,7 +51,7 @@ const FWP_INT32: u32 = 7;
 const FWP_INT64: u32 = 8;
 
 const WSAEFAULT: i32 = 10014;
-const WSAEOPNOTSUPP: i32 = 10045;
+const WSAEMSGSIZE: i32 = 10040;
 const SOCKET_ERROR: i32 = -1;
 
 // ---------------------------------------------------------------------------
@@ -1872,40 +1872,61 @@ pub unsafe extern "win64" fn IkeextSaGetById0(_h: HANDLE, _id: u64, out: *mut LP
 }
 pub unsafe extern "win64" fn IkeextSetConfigParameters0(_h: HANDLE, _p: LPVOID) -> DWORD { RPC_S_CANNOT_SUPPORT }
 
+// Wine 12.0-rc2 dlls/fwpuclnt/main.c (Copyright 2009 Paul Chitescu)
+// and include/mstcpip.h (Copyright 2008 Hans Leidekker for CodeWeavers),
+// LGPL-2.1-or-later, supply the ABI. Wine's FIXME returns success without
+// applying a policy. Reject unsupported operations here, even for defaults.
+unsafe fn socket_security_control(
+    s: usize, control: u32, input: *const u8, len: u32, ov: LPVOID, cr: LPVOID,
+) -> i32 {
+    let mut count = 0;
+    super::ws2_32::WSAIoctl(
+        s, control, input.cast_mut().cast(), len, std::ptr::null_mut(), 0, &mut count, ov, cr,
+    )
+}
+
 pub unsafe extern "win64" fn WSADeleteSocketPeerTargetName(
-    _s: usize, peer_addr: *const u8, _peer_addr_len: u32, _ov: LPVOID, _cr: LPVOID,
+    s: usize, peer_addr: *const u8, len: u32, ov: LPVOID, cr: LPVOID,
 ) -> i32 {
-    if peer_addr.is_null() {
-        crate::misc::ws2_32::WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    0
+    socket_security_control(s, super::ws2_32::SIO_DELETE_PEER_TARGET_NAME, peer_addr, len, ov, cr)
 }
-pub unsafe extern "win64" fn WSAImpersonateSocketPeer(_s: usize, _peer: *const u8, _len: u32) -> i32 {
-    crate::misc::ws2_32::WSASetLastError(WSAEOPNOTSUPP);
-    SOCKET_ERROR
+
+pub unsafe extern "win64" fn WSAImpersonateSocketPeer(s: usize, peer: *const u8, len: u32) -> i32 {
+    super::ws2_32::socket_peer_token(s, peer, len)
 }
+
 pub unsafe extern "win64" fn WSAQuerySocketSecurity(
-    _s: usize, _q: LPVOID, _qlen: u32, _info: LPVOID, _ilen: *mut u32, _ov: LPVOID, _cr: LPVOID,
+    s: usize, query: LPVOID, qlen: u32, info: LPVOID, info_len: *mut u32, ov: LPVOID, cr: LPVOID,
 ) -> i32 {
-    crate::misc::ws2_32::WSASetLastError(WSAEOPNOTSUPP);
-    SOCKET_ERROR
-}
-pub unsafe extern "win64" fn WSARevertImpersonation() -> i32 { 0 }
-pub unsafe extern "win64" fn WSASetSocketPeerTargetName(
-    _s: usize, peer_target_name: LPVOID, _len: u32, _ov: LPVOID, _cr: LPVOID,
-) -> i32 {
-    if peer_target_name.is_null() {
-        crate::misc::ws2_32::WSASetLastError(WSAEFAULT);
+    use super::ws2_32::{WSAGetLastError, WSAIoctl, WSASetLastError, SIO_QUERY_SECURITY};
+    if info_len.is_null() {
+        WSASetLastError(WSAEFAULT);
         return SOCKET_ERROR;
     }
+    let capacity = if info.is_null() { 0 } else { info_len.read_unaligned() };
+    let mut count = 0;
+    let rc = WSAIoctl(s, SIO_QUERY_SECURITY, query, qlen, info, capacity, &mut count, ov, cr);
+    if rc == 0 || (count != 0 && WSAGetLastError() == WSAEMSGSIZE) {
+        info_len.write_unaligned(count);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn WSARevertImpersonation() -> i32 {
+    // The documented no-op when this thread has no impersonated socket peer.
     0
 }
-pub unsafe extern "win64" fn WSASetSocketSecurity(
-    _s: usize, _settings: LPVOID, _len: u32, _ov: LPVOID, _cr: LPVOID,
+
+pub unsafe extern "win64" fn WSASetSocketPeerTargetName(
+    s: usize, peer_target_name: LPVOID, len: u32, ov: LPVOID, cr: LPVOID,
 ) -> i32 {
-    crate::misc::ws2_32::WSASetLastError(WSAEOPNOTSUPP);
-    SOCKET_ERROR
+    socket_security_control(s, super::ws2_32::SIO_SET_PEER_TARGET_NAME, peer_target_name.cast(), len, ov, cr)
+}
+
+pub unsafe extern "win64" fn WSASetSocketSecurity(
+    s: usize, settings: *const u8, len: u32, ov: LPVOID, cr: LPVOID,
+) -> i32 {
+    socket_security_control(s, super::ws2_32::SIO_SET_SECURITY, settings, len, ov, cr)
 }
 
 pub unsafe extern "win64" fn WfpClearIpsecProposal(_p: LPVOID) {}
@@ -1921,6 +1942,107 @@ pub unsafe extern "win64" fn wfpdiagW(_a: LPVOID, _b: LPVOID, _c: LPCWSTR, _d: i
 mod tests {
     use super::*;
     use crate::com::guid;
+
+    const WSAEINVAL: i32 = 10022;
+    const WSAEOPNOTSUPP: i32 = 10045;
+
+    #[test]
+    fn socket_security_query_negotiates_unprotected_info_without_tokens() {
+        unsafe {
+            use super::super::ws2_32::{closesocket, socket, WSAGetLastError};
+            let sock = socket(2, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(sock, usize::MAX);
+            let null = std::ptr::null_mut();
+            let mut template = [0u8; 145];
+            let query = template.as_mut_ptr().add(1);
+            query.add(8).cast::<u16>().write_unaligned(2);
+            query.add(10).cast::<u16>().write_unaligned(443u16.to_be());
+            query.add(12).cast::<[u8; 4]>().write_unaligned([127, 0, 0, 1]);
+            let mut size = [0u8; 5];
+            let len = size.as_mut_ptr().add(1).cast::<u32>();
+            let mut data = [0xa5u8; 26];
+            let info = data.as_mut_ptr().add(1).cast();
+            assert_eq!(WSAQuerySocketSecurity(sock, query.cast(), 143, null, len, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEMSGSIZE);
+            assert_eq!(len.read_unaligned(), 0);
+            assert_eq!(WSAQuerySocketSecurity(sock, query.cast(), 144, null, len, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEMSGSIZE);
+            assert_eq!(len.read_unaligned(), 24);
+            len.write_unaligned(23);
+            assert_eq!(WSAQuerySocketSecurity(sock, query.cast(), 144, info, len, null, null), SOCKET_ERROR);
+            assert_eq!(data, [0xa5; 26]);
+            assert_eq!(len.read_unaligned(), 24);
+            assert_eq!(WSAQuerySocketSecurity(sock, query.cast(), 144, info, len, null, null), 0);
+            assert_eq!(&data[1..25], &[0; 24]);
+            assert_eq!((data[0], data[25]), (0xa5, 0xa5));
+            query.add(136).cast::<u32>().write_unaligned(4);
+            assert_eq!(WSAQuerySocketSecurity(sock, query.cast(), 144, info, len, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEOPNOTSUPP);
+            assert_eq!(WSAImpersonateSocketPeer(sock, query.add(8), 16), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEOPNOTSUPP);
+            assert_eq!(closesocket(sock), 0);
+        }
+    }
+
+    #[test]
+    fn socket_security_validates_unaligned_settings_and_never_claims_ipsec() {
+        unsafe {
+            use super::super::ws2_32::{closesocket, socket, WSAGetLastError};
+            let mut ov = [0xa5u8; 32];
+            let null = std::ptr::null_mut();
+            let mut buf = [0u8; 9];
+            let p = buf.as_mut_ptr().add(1);
+            // Create an unbound socket only. No address lookup, binding or I/O.
+            let sock = socket(2, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(sock, usize::MAX);
+            assert_eq!(WSASetSocketSecurity(sock, p, 7, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEMSGSIZE);
+            p.cast::<u32>().write_unaligned(3);
+            assert_eq!(WSASetSocketSecurity(sock, p, 8, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL);
+            p.cast::<u32>().write_unaligned(0);
+            p.add(4).cast::<u32>().write_unaligned(4);
+            assert_eq!(WSASetSocketSecurity(sock, p, 8, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL);
+            p.add(4).cast::<u32>().write_unaligned(1);
+            assert_eq!(WSASetSocketSecurity(sock, p, 8, ov.as_mut_ptr().cast(), null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEOPNOTSUPP);
+            assert_eq!(ov, [0xa5u8; 32]);
+            assert_eq!(WSASetSocketSecurity(sock, std::ptr::null(), 0, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEOPNOTSUPP);
+            assert_eq!(closesocket(sock), 0);
+            assert_eq!(WSASetSocketSecurity(sock, p, 8, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), 10038); // WSAENOTSOCK
+        }
+    }
+
+    #[test]
+    fn socket_peer_names_check_read_boundaries_and_fail_closed() {
+        unsafe {
+            use super::super::ws2_32::{closesocket, socket, WSAGetLastError};
+            let null = std::ptr::null_mut();
+            let sock = socket(2, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(sock, usize::MAX);
+            assert_eq!(WSASetSocketPeerTargetName(sock, null, 0, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT);
+            assert_eq!(WSADeleteSocketPeerTargetName(sock, std::ptr::null(), 0, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT);
+            let mut buf = [0u8; 145];
+            let p = buf.as_mut_ptr().add(1);
+            p.add(8).cast::<u16>().write_unaligned(2);
+            p.add(12).cast::<u32>().write_unaligned(0x0100007f);
+            p.add(136).cast::<u32>().write_unaligned(4);
+            assert_eq!(WSASetSocketPeerTargetName(sock, p.cast(), 143, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEMSGSIZE);
+            assert_eq!(WSASetSocketPeerTargetName(sock, p.cast(), 144, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEOPNOTSUPP);
+            assert_eq!(WSADeleteSocketPeerTargetName(sock, p.add(8), 15, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEMSGSIZE);
+            assert_eq!(WSADeleteSocketPeerTargetName(sock, p.add(8), 16, null, null), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEOPNOTSUPP);
+            assert_eq!(closesocket(sock), 0);
+        }
+    }
 
     #[test]
     fn engine_transactions_sublayers_filters_and_appid() {

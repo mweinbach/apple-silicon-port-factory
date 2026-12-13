@@ -529,7 +529,7 @@ fn is_validated_guest_pe_code(addr: usize) -> bool {
 /// executable guest private/mapped virtual memory (`VirtualAlloc` / `MapViewOfFile`).
 /// Never accepts arbitrary host text, dylibs, heap/stack addresses, or non-executable pages.
 #[inline]
-fn is_validated_guest_callback_target(addr: usize) -> bool {
+pub(crate) fn is_validated_guest_callback_target(addr: usize) -> bool {
     if addr == 0 {
         return false;
     }
@@ -2677,6 +2677,31 @@ pub unsafe fn try_dispatch_veh_trap(
         return Some((ctx.rip, ctx.eflags));
     }
     None
+}
+
+/// Raise a marshaling error in the emulated caller of a builtin RPC or OLE
+/// entry. Use its real callout cursor so guest filters and continuations run
+/// through the ordinary exception dispatcher. Native callers have no guest
+/// exception frame and take the export's documented failure path instead.
+pub(crate) unsafe fn raise_export_exception(
+    host: usize,
+    dll: &str,
+    name: &str,
+    code: u32,
+    info: &[u64],
+) {
+    let mut caller = Context::zeroed();
+    let Some(cursor) = guest_caller_context(host, &mut caller) else {
+        log::warn!("unavailable guest callout for {dll}!{name} ({code:#x})");
+        return;
+    };
+    let pc = crate::try_loader().and_then(|loader| {
+        let module = loader.get_module_handle(Some(dll))?;
+        loader.get_proc_address(module, crate::ProcName::Name(name))
+    });
+    let address = pc.map_or(caller.rip, |entry| entry as u64);
+    let mut record = guest_exception_record(code, address, info);
+    dispatch_exception_at(&mut record, &mut caller, cursor);
 }
 
 /// Exception record of an emulated guest exception at `addr`. `STATUS_BREAKPOINT` gets

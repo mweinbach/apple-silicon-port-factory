@@ -1,5 +1,9 @@
 //! Direct2D `ID2D1RenderTarget`, `ID2D1BitmapRenderTarget`, `ID2D1HwndRenderTarget`,
-//! `ID2D1DCRenderTarget`, `ID2D1DeviceContext`, and `ID2D1Device`.
+//! `ID2D1DCRenderTarget`, `ID2D1DeviceContext1`, and `ID2D1Device1`.
+
+// Bitmap unit handling and geometry realizations adapted from Wine 12.0-rc2,
+// dlls/d2d1/device.c, Copyright 2014 Henri Verbeet for CodeWeavers.
+// Those portions are licensed under LGPL-2.1-or-later.
 
 use super::abi::*;
 use super::geometry::{
@@ -9,12 +13,12 @@ use super::geometry::{
 };
 use super::raster::{
     bitmap_brush_vtbl, bitmap_from_ptr, brush_from_ptr, grad_stops_from_ptr, grad_stops_vtbl,
-    linear_brush_vtbl, new_bitmap_com, radial_brush_vtbl, rasterize_polygons, solid_brush_vtbl,
+    image_brush_vtbl, linear_brush_vtbl, new_bitmap_com, new_bitmap_with_color, radial_brush_vtbl, rasterize_polygons, solid_brush_vtbl,
     BrushEval, BrushInner, BrushKind, BrushState, GradientStopCollectionData,
     GradientStopCollectionInner, Surface,
 };
 use crate::com::{
-    com_add_ref, com_call_add_ref, com_call_release, com_release, qi_helper_bytes,
+    com_add_ref, com_call_add_ref, com_call_release, com_from_iface, com_release, qi_helper_bytes,
     read_guid_from_bytes, register_vtable_once, write_null_out, ComObj, ComPtr,
 };
 use crate::misc::dwrite::{self, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN};
@@ -30,6 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(super) struct DeviceInner {
     pub(super) factory: ComPtr,
     pub(super) max_tex_mem: Mutex<u64>,
+    pub(super) rendering_priority: Mutex<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,7 +189,7 @@ impl RenderTargetState {
 }
 
 pub(super) struct RenderTargetInner {
-    factory: ComPtr,
+    pub(super) factory: ComPtr,
     kind: RenderTargetKind,
     pub(super) state: Mutex<RenderTargetState>,
 }
@@ -207,7 +212,7 @@ pub(super) unsafe fn render_target_from_ptr<'a>(ptr: *mut c_void) -> Option<&'a 
 }
 
 // ============================================================================
-// ID2D1RenderTarget (57) + Bitmap/Hwnd/DC RenderTargets + ID2D1DeviceContext (92)
+// ID2D1RenderTarget (57) + Bitmap/Hwnd/DC RenderTargets + ID2D1DeviceContext1 (95)
 // ============================================================================
 
 pub(super) type PRT = *mut ComObj<RenderTargetInner>;
@@ -229,9 +234,9 @@ fn render_polygons_with_brush(
 
     rasterize_polygons(&mut surf, &tx_polys, fill_mode, clip, aa, blend, |px, py| {
         let (wx, wy) = inv_total.transform_point(px, py);
-        let mut c = brush_eval.sample_world(wx, wy);
+        let mut c = brush_eval.sample_world(wx, wy, st.unit_mode);
         if let Some(op_b) = opacity_eval {
-            let op = op_b.sample_world(wx, wy)[3];
+            let op = op_b.sample_world(wx, wy, st.unit_mode)[3];
             c[3] *= op;
         }
         c
@@ -280,7 +285,7 @@ fn render_glyph_run_on_rt(
                         let a = glyph.alpha[(gy * glyph.width + gx) as usize];
                         if a == 0 { continue; }
                         let (wx, wy) = inv_total.transform_point(px as f32 + 0.5, py as f32 + 0.5);
-                        let col = brush_eval.sample_world(wx, wy);
+                        let col = brush_eval.sample_world(wx, wy, st.unit_mode);
                         surf.blend_pixel(px as u32, py as u32, col, (a as f32) / 255.0, blend);
                     }
                 }
@@ -312,7 +317,7 @@ fn render_glyph_run_on_rt(
                         if gx >= 0 && gy >= 0 && (gx as u32) < glyph.width && (gy as u32) < glyph.height {
                             let a = glyph.alpha[(gy as u32 * glyph.width + gx as u32) as usize];
                             if a > 0 {
-                                let col = brush_eval.sample_world(wx, wy);
+                                let col = brush_eval.sample_world(wx, wy, st.unit_mode);
                                 surf.blend_pixel(px as u32, py as u32, col, (a as f32) / 255.0, blend);
                             }
                         }
@@ -394,7 +399,7 @@ unsafe extern "win64" fn rt_qi(this: PRT, riid: *const u8, ppv: *mut *mut c_void
             this,
             riid,
             ppv,
-            &[G_ID2D1_RESOURCE, G_ID2D1_RENDER_TARGET, G_ID2D1_DEVICE_CONTEXT],
+            &[G_ID2D1_RESOURCE, G_ID2D1_RENDER_TARGET, G_ID2D1_DEVICE_CONTEXT, G_ID2D1_DEVICE_CONTEXT1],
         ),
     }
 }
@@ -417,6 +422,9 @@ pub(super) unsafe extern "win64" fn rt_create_bitmap(
     if this.is_null() || out.is_null() { return E_POINTER; }
     write_null_out(out);
     let sz = D2D1_SIZE_U::from_u64(size_u64);
+    if sz.width > rt_get_max_bitmap_size(this) || sz.height > rt_get_max_bitmap_size(this) {
+        return D2DERR_EXCEEDS_MAX_BITMAP_SIZE;
+    }
     let p = if props.is_null() { D2D1_BITMAP_PROPERTIES::default() } else { props.read_unaligned() };
     let mut surf = Surface::new(sz.width, sz.height, p.pixelFormat, p.dpiX, p.dpiY);
     if !src_data.is_null() && sz.width > 0 && sz.height > 0 {
@@ -446,40 +454,34 @@ unsafe extern "win64" fn rt_create_bitmap_from_wic(
     props: *const D2D1_BITMAP_PROPERTIES,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if this.is_null() || wic_src.is_null() || out.is_null() { return E_POINTER; }
+    let p = if props.is_null() { D2D1_BITMAP_PROPERTIES::default() } else { props.read_unaligned() };
+    bitmap_from_wic(this, wic_src, p, 0, None, out)
+}
+
+unsafe fn bitmap_from_wic(
+    this: PRT,
+    wic_src: *mut c_void,
+    p: D2D1_BITMAP_PROPERTIES,
+    options: u32,
+    context: Option<ComPtr>,
+    out: *mut *mut c_void,
+) -> HRESULT {
     write_null_out(out);
-    let vtbl = (wic_src as *const *const usize).read_unaligned();
-    if vtbl.is_null() { return E_INVALIDARG; }
+    if this.is_null() || wic_src.is_null() || out.is_null() { return E_POINTER; }
     let mut w = 0u32;
     let mut h = 0u32;
-    let get_size_fn = vtbl.add(3).read_unaligned();
-    if get_size_fn != 0 {
-        let hr = crate::call_guest8(
-            get_size_fn,
-            wic_src as u64,
-            &mut w as *mut u32 as u64,
-            &mut h as *mut u32 as u64,
-            0, 0, 0, 0, 0,
-        ) as HRESULT;
-        if hr < 0 { return hr; }
+    let hr = crate::com::com_call_slot(wic_src, 3, &mut w as *mut u32 as u64, &mut h as *mut u32 as u64, 0);
+    if hr < 0 { return hr; }
+    if w == 0 || h == 0 { return E_INVALIDARG; }
+    if w > rt_get_max_bitmap_size(this) || h > rt_get_max_bitmap_size(this) {
+        return D2DERR_EXCEEDS_MAX_BITMAP_SIZE;
     }
-    let p = if props.is_null() { D2D1_BITMAP_PROPERTIES::default() } else { props.read_unaligned() };
-    let mut surf = Surface::new(w.max(1), h.max(1), p.pixelFormat, p.dpiX, p.dpiY);
-    let copy_fn = vtbl.add(7).read_unaligned();
-    if copy_fn != 0 {
-        let stride = surf.pitch() as u32;
-        let len = surf.data.len() as u32;
-        crate::call_guest8(
-            copy_fn,
-            wic_src as u64,
-            0,
-            stride as u64,
-            len as u64,
-            surf.data.as_mut_ptr() as u64,
-            0, 0, 0,
-        );
-    }
-    out.write_unaligned(new_bitmap_com(ComObj::inner(this).factory.clone(), Arc::new(Mutex::new(surf)), 0));
+    let mut surf = Surface::new(w, h, p.pixelFormat, p.dpiX, p.dpiY);
+    let args = [0, surf.pitch() as u64, surf.data.len() as u64, surf.data.as_mut_ptr() as u64];
+    let Some(hr) = crate::com::com_call_slot_raw(wic_src, 7, &args) else { return E_NOTIMPL };
+    if (hr as HRESULT) < 0 { return hr as HRESULT; }
+    out.write_unaligned(new_bitmap_with_color(ComObj::inner(this).factory.clone(),
+        Arc::new(Mutex::new(surf)), options, context));
     S_OK
 }
 
@@ -496,10 +498,11 @@ unsafe extern "win64" fn rt_create_shared_bitmap(
     if let Some(g) = read_guid_from_bytes(riid) {
         if g == G_ID2D1_BITMAP || g == G_ID2D1_BITMAP1 {
             if let Some(b) = bitmap_from_ptr(data) {
-                out.write_unaligned(new_bitmap_com(
+                out.write_unaligned(new_bitmap_with_color(
                     ComObj::inner(this).factory.clone(),
                     Arc::clone(&b.surface),
                     b.options,
+                    b.color_context.clone(),
                 ));
                 return S_OK;
             }
@@ -519,9 +522,39 @@ pub(super) unsafe extern "win64" fn rt_create_bitmap_brush(
     if this.is_null() || out.is_null() { return E_POINTER; }
     let bp = if b_props.is_null() { D2D1_BRUSH_PROPERTIES::default() } else { b_props.read_unaligned() };
     let bbp = if bb_props.is_null() { D2D1_BITMAP_BRUSH_PROPERTIES::default() } else { bb_props.read_unaligned() };
+    create_surface_brush(this, bitmap, bbp, bp, None, out)
+}
+
+unsafe extern "win64" fn dc_create_image_brush(
+    this: PRT,
+    image: *mut c_void,
+    props: *const D2D1_IMAGE_BRUSH_PROPERTIES,
+    brush: *const D2D1_BRUSH_PROPERTIES,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(out);
+    if this.is_null() || out.is_null() || props.is_null() { return E_POINTER; }
+    let p = props.read_unaligned();
+    let bbp = D2D1_BITMAP_BRUSH_PROPERTIES {
+        extendModeX: p.extendModeX, extendModeY: p.extendModeY, interpolationMode: p.interpolationMode,
+    };
+    let bp = if brush.is_null() { D2D1_BRUSH_PROPERTIES::default() } else { brush.read_unaligned() };
+    create_surface_brush(this, image, bbp, bp, Some(p.sourceRectangle), out)
+}
+
+unsafe fn create_surface_brush(
+    this: PRT,
+    bitmap: *mut c_void,
+    bbp: D2D1_BITMAP_BRUSH_PROPERTIES,
+    bp: D2D1_BRUSH_PROPERTIES,
+    source: Option<D2D1_RECT_F>,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(out);
     let surf = bitmap_from_ptr(bitmap).map(|b| Arc::clone(&b.surface));
+    if !bitmap.is_null() && surf.is_none() { return E_NOINTERFACE; }
     let obj = ComObj::new(
-        bitmap_brush_vtbl(),
+        if source.is_some() { image_brush_vtbl() } else { bitmap_brush_vtbl() },
         BrushInner {
             factory: ComObj::inner(this).factory.clone(),
             state: Mutex::new(BrushState {
@@ -530,6 +563,7 @@ pub(super) unsafe extern "win64" fn rt_create_bitmap_brush(
                 kind: BrushKind::Bitmap {
                     bitmap: ComPtr::retain(bitmap),
                     surface: surf,
+                    source,
                     extend_x: bbp.extendModeX,
                     extend_y: bbp.extendModeY,
                     interp: bbp.interpolationMode,
@@ -891,6 +925,38 @@ pub(super) unsafe extern "win64" fn rt_fill_mesh(this: PRT, mesh: *mut c_void, b
     render_polygons_with_brush(&st, &polys, D2D1_FILL_MODE_WINDING, &b.snapshot(), None);
 }
 
+// Wine 12 dlls/d2d1/device.c selects the bitmap size in the context's
+// current units. Clip the requested source before deriving a default destination.
+unsafe fn bitmap_rects(
+    src: &Surface,
+    mode: u32,
+    dst_rect: *const D2D1_RECT_F,
+    src_rect: *const D2D1_RECT_F,
+) -> Option<(D2D1_RECT_F, D2D1_RECT_F)> {
+    let (sx, sy) = src.pixels_per_unit(mode);
+    let mut r = D2D1_RECT_F {
+        left: 0.0, top: 0.0, right: src.width as f32 / sx, bottom: src.height as f32 / sy,
+    };
+    if !src_rect.is_null() {
+        let req = src_rect.read_unaligned();
+        if req.left <= req.right && req.top <= req.bottom {
+            r.left = r.left.max(req.left);
+            r.top = r.top.max(req.top);
+            r.right = r.right.min(req.right);
+            r.bottom = r.bottom.min(req.bottom);
+        }
+    }
+    if r.left >= r.right || r.top >= r.bottom { return None; }
+    let dst = if dst_rect.is_null() {
+        D2D1_RECT_F { left: 0.0, top: 0.0, right: r.right - r.left, bottom: r.bottom - r.top }
+    } else {
+        dst_rect.read_unaligned()
+    };
+    Some((dst, D2D1_RECT_F {
+        left: r.left * sx, top: r.top * sy, right: r.right * sx, bottom: r.bottom * sy,
+    }))
+}
+
 // Slot 25: FillOpacityMask
 unsafe extern "win64" fn rt_fill_opacity_mask(
     this: PRT,
@@ -903,34 +969,14 @@ unsafe extern "win64" fn rt_fill_opacity_mask(
     if this.is_null() { return; }
     let (Some(mask_b), Some(b)) = (bitmap_from_ptr(mask), brush_from_ptr(brush)) else { return; };
     let mask_surf = mask_b.surface.lock().unwrap().clone();
-    let dr = if dst_rect.is_null() {
-        D2D1_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: mask_surf.width as f32 * 96.0 / mask_surf.dpi_x,
-            bottom: mask_surf.height as f32 * 96.0 / mask_surf.dpi_y,
-        }
-    } else {
-        dst_rect.read_unaligned()
-    };
-    let sr = if src_rect.is_null() {
-        D2D1_RECT_F { left: 0.0, top: 0.0, right: mask_surf.width as f32, bottom: mask_surf.height as f32 }
-    } else {
-        let r = src_rect.read_unaligned();
-        D2D1_RECT_F {
-            left: r.left * mask_surf.dpi_x / 96.0,
-            top: r.top * mask_surf.dpi_y / 96.0,
-            right: r.right * mask_surf.dpi_x / 96.0,
-            bottom: r.bottom * mask_surf.dpi_y / 96.0,
-        }
-    };
+    let st = ComObj::inner(this).state.lock().unwrap();
+    let Some((dr, sr)) = bitmap_rects(&mask_surf, st.unit_mode, dst_rect, src_rect) else { return };
     let dw = (dr.right - dr.left).max(1e-5);
     let dh = (dr.bottom - dr.top).max(1e-5);
     let sw = sr.right - sr.left;
     let sh = sr.bottom - sr.top;
 
     let brush_eval = b.snapshot();
-    let st = ComObj::inner(this).state.lock().unwrap();
     let total_m = st.total_transform();
     let inv_total = total_m.invert().unwrap_or_else(D2D1_MATRIX_3X2_F::identity);
     let quad = transform_subpaths(&[rect_subpath(dr)], &total_m);
@@ -950,7 +996,7 @@ unsafe extern "win64" fn rt_fill_opacity_mask(
             D2D1_EXTEND_MODE_CLAMP,
             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
         )[3];
-        let mut c = brush_eval.sample_world(wx, wy);
+        let mut c = brush_eval.sample_world(wx, wy, st.unit_mode);
         c[3] *= ma;
         c
     });
@@ -969,27 +1015,8 @@ pub(super) unsafe extern "win64" fn rt_draw_bitmap(
     let Some(bmp) = bitmap_from_ptr(bitmap) else { return; };
     let src_surf = bmp.surface.lock().unwrap().clone();
     if src_surf.width == 0 || src_surf.height == 0 { return; }
-    let dr = if dst_rect.is_null() {
-        D2D1_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: src_surf.width as f32 * 96.0 / src_surf.dpi_x,
-            bottom: src_surf.height as f32 * 96.0 / src_surf.dpi_y,
-        }
-    } else {
-        dst_rect.read_unaligned()
-    };
-    let sr = if src_rect.is_null() {
-        D2D1_RECT_F { left: 0.0, top: 0.0, right: src_surf.width as f32, bottom: src_surf.height as f32 }
-    } else {
-        let r = src_rect.read_unaligned();
-        D2D1_RECT_F {
-            left: r.left * src_surf.dpi_x / 96.0,
-            top: r.top * src_surf.dpi_y / 96.0,
-            right: r.right * src_surf.dpi_x / 96.0,
-            bottom: r.bottom * src_surf.dpi_y / 96.0,
-        }
-    };
+    let st = ComObj::inner(this).state.lock().unwrap();
+    let Some((dr, sr)) = bitmap_rects(&src_surf, st.unit_mode, dst_rect, src_rect) else { return };
     let dw = dr.right - dr.left;
     let dh = dr.bottom - dr.top;
     if dw.abs() < 1e-5 || dh.abs() < 1e-5 { return; }
@@ -997,7 +1024,6 @@ pub(super) unsafe extern "win64" fn rt_draw_bitmap(
     let sh = sr.bottom - sr.top;
     let op = opacity.clamp(0.0, 1.0);
 
-    let st = ComObj::inner(this).state.lock().unwrap();
     let total_m = st.total_transform();
     let inv_total = total_m.invert().unwrap_or_else(D2D1_MATRIX_3X2_F::identity);
     let quad = transform_subpaths(&[rect_subpath(dr)], &total_m);
@@ -1540,11 +1566,14 @@ pub(super) unsafe extern "win64" fn dc_create_bitmap1(
     if this.is_null() || out.is_null() { return E_POINTER; }
     write_null_out(out);
     let sz = D2D1_SIZE_U::from_u64(size_u64);
-    let (pf, dpi_x, dpi_y, opts) = if props1.is_null() {
-        (D2D1_PIXEL_FORMAT::default(), 96.0, 96.0, 0)
+    if sz.width > rt_get_max_bitmap_size(this) || sz.height > rt_get_max_bitmap_size(this) {
+        return D2DERR_EXCEEDS_MAX_BITMAP_SIZE;
+    }
+    let (pf, dpi_x, dpi_y, opts, context) = if props1.is_null() {
+        (D2D1_PIXEL_FORMAT::default(), 96.0, 96.0, 0, None)
     } else {
         let p = props1.read_unaligned();
-        (p.pixelFormat, p.dpiX, p.dpiY, p.bitmapOptions)
+        (p.pixelFormat, p.dpiX, p.dpiY, p.bitmapOptions, ComPtr::retain(p.colorContext))
     };
     let mut surf = Surface::new(sz.width, sz.height, pf, dpi_x, dpi_y);
     if !src_data.is_null() && sz.width > 0 && sz.height > 0 {
@@ -1560,7 +1589,7 @@ pub(super) unsafe extern "win64" fn dc_create_bitmap1(
             );
         }
     }
-    out.write_unaligned(new_bitmap_com(ComObj::inner(this).factory.clone(), Arc::new(Mutex::new(surf)), opts));
+    out.write_unaligned(new_bitmap_with_color(ComObj::inner(this).factory.clone(), Arc::new(Mutex::new(surf)), opts, context));
     S_OK
 }
 unsafe extern "win64" fn dc_create_bitmap_from_wic1(
@@ -1569,17 +1598,12 @@ unsafe extern "win64" fn dc_create_bitmap_from_wic1(
     props1: *const D2D1_BITMAP_PROPERTIES1,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    let bp = if props1.is_null() {
-        D2D1_BITMAP_PROPERTIES::default()
-    } else {
-        let p = props1.read_unaligned();
-        D2D1_BITMAP_PROPERTIES { pixelFormat: p.pixelFormat, dpiX: p.dpiX, dpiY: p.dpiY }
-    };
-    rt_create_bitmap_from_wic(this, wic, &bp, out)
-}
-unsafe extern "win64" fn dc_notimpl_3(_: PRT, _: usize, _: usize, out: *mut *mut c_void) -> HRESULT {
-    write_null_out(out);
-    E_NOTIMPL
+    if props1.is_null() {
+        return rt_create_bitmap_from_wic(this, wic, std::ptr::null(), out);
+    }
+    let p = props1.read_unaligned();
+    let bp = D2D1_BITMAP_PROPERTIES { pixelFormat: p.pixelFormat, dpiX: p.dpiX, dpiY: p.dpiY };
+    bitmap_from_wic(this, wic, bp, p.bitmapOptions, ComPtr::retain(p.colorContext), out)
 }
 unsafe extern "win64" fn dc_notimpl_2(_: PRT, _: usize, out: *mut *mut c_void) -> HRESULT {
     write_null_out(out);
@@ -1644,12 +1668,14 @@ unsafe extern "win64" fn dc_is_prec_supported(_this: PRT, prec: u32) -> BOOL {
 unsafe extern "win64" fn dc_get_image_local_bounds(this: PRT, img: *mut c_void, out: *mut D2D1_RECT_F) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
     let Some(bmp) = bitmap_from_ptr(img) else { return E_INVALIDARG; };
+    let unit = dc_get_unit_mode(this);
     let s = bmp.surface.lock().unwrap();
+    let (sx, sy) = s.pixels_per_unit(unit);
     out.write_unaligned(D2D1_RECT_F {
         left: 0.0,
         top: 0.0,
-        right: s.width as f32 * 96.0 / s.dpi_x,
-        bottom: s.height as f32 * 96.0 / s.dpi_y,
+        right: s.width as f32 / sx,
+        bottom: s.height as f32 / sy,
     });
     S_OK
 }
@@ -1761,16 +1787,13 @@ unsafe extern "win64" fn dc_draw_image(
 ) {
     let Some(bmp) = bitmap_from_ptr(image) else { return; };
     let off = if target_offset.is_null() { D2D1_POINT_2F::default() } else { target_offset.read_unaligned() };
+    let mode = dc_get_unit_mode(this);
     let s = bmp.surface.lock().unwrap();
-    let (w, h) = if image_rect.is_null() {
-        (s.width as f32 * 96.0 / s.dpi_x, s.height as f32 * 96.0 / s.dpi_y)
-    } else {
-        let ir = image_rect.read_unaligned();
-        (ir.right - ir.left, ir.bottom - ir.top)
-    };
+    let Some((size, _)) = bitmap_rects(&s, mode, std::ptr::null(), image_rect) else { return };
     drop(s);
+    let (w, h) = (size.right, size.bottom);
     let dst = D2D1_RECT_F { left: off.x, top: off.y, right: off.x + w, bottom: off.y + h };
-    rt_draw_bitmap(this, image, &dst, 1.0, interp.min(1), image_rect);
+    rt_draw_bitmap(this, image, &dst, 1.0, interp, image_rect);
 }
 unsafe extern "win64" fn dc_draw_gdi_metafile(_this: PRT, _mf: *mut c_void, _off: *const D2D1_POINT_2F) {}
 unsafe extern "win64" fn dc_draw_bitmap1(
@@ -1782,7 +1805,7 @@ unsafe extern "win64" fn dc_draw_bitmap1(
     src_rect: *const D2D1_RECT_F,
     _perspective: *const c_void,
 ) {
-    rt_draw_bitmap(this, bitmap, dst_rect, opacity, interp.min(1), src_rect);
+    rt_draw_bitmap(this, bitmap, dst_rect, opacity, interp, src_rect);
 }
 crate::win64_bridge!(fn dc_draw_bitmap1(
     PRT, *mut c_void, *const D2D1_RECT_F, f32, u32, *const D2D1_RECT_F, *const c_void
@@ -1812,21 +1835,139 @@ unsafe extern "win64" fn dc_fill_opacity_mask1(
     rt_fill_opacity_mask(this, mask, brush, 0, dst_rect, src_rect);
 }
 
+// The 1.2 context adds three methods. Flatten once in local coordinates so
+// changes to the drawing transform, brush, clip and DPI still apply at draw time.
+struct GeometryRealization {
+    factory: ComPtr,
+    _geometry: ComPtr,
+    _stroke_style: Option<ComPtr>,
+    paths: Vec<SubPath>,
+    fill_mode: u32,
+}
+
+type PRealization = *mut ComObj<GeometryRealization>;
+
+unsafe extern "win64" fn realization_qi(
+    this: PRealization,
+    riid: *const u8,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    qi_helper_bytes(this, riid, out, &[G_ID2D1_RESOURCE, G_ID2D1_GEOMETRY_REALIZATION])
+}
+
+unsafe extern "win64" fn realization_factory(this: PRealization, out: *mut *mut c_void) {
+    if !this.is_null() && !out.is_null() {
+        out.write_unaligned(ComObj::inner(this).factory.clone().into_raw());
+    }
+}
+
+fn realization_vtbl() -> *const usize {
+    static V: OnceLock<[usize; 4]> = OnceLock::new();
+    register_vtable_once(&V, || {
+        [
+            realization_qi as *const () as usize,
+            com_add_ref::<GeometryRealization> as *const () as usize,
+            com_release::<GeometryRealization> as *const () as usize,
+            realization_factory as *const () as usize,
+        ]
+    })
+}
+
+unsafe fn create_realization(
+    this: PRT,
+    geometry: *mut c_void,
+    tolerance: f32,
+    stroke: Option<(f32, *mut c_void)>,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(out);
+    if this.is_null() || out.is_null() || geometry.is_null() {
+        return E_POINTER;
+    }
+    let Some(g) = geometry_from_ptr(geometry) else { return E_INVALIDARG };
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return E_INVALIDARG;
+    }
+    let factory = &ComObj::inner(this).factory;
+    if g.factory.as_ptr() != factory.as_ptr() {
+        return D2DERR_WRONG_FACTORY;
+    }
+    let tolerance = if tolerance == 0.0 { 0.25 } else { tolerance };
+    let fg = g.flatten(None, tolerance);
+    let (paths, fill_mode, style) = if let Some((width, style)) = stroke {
+        let data = stroke_style_from_ptr(style);
+        if (!style.is_null() && data.is_none()) || !width.is_finite() || width < 0.0 {
+            return E_INVALIDARG;
+        }
+        (expand_strokes(&fg.subpaths, width, data), D2D1_FILL_MODE_WINDING, ComPtr::retain(style))
+    } else {
+        (fg.subpaths, fg.fill_mode, None)
+    };
+    let Some(retained) = ComPtr::retain(geometry) else { return E_INVALIDARG };
+    let obj = ComObj::new(realization_vtbl(), GeometryRealization {
+        factory: factory.clone(),
+        _geometry: retained,
+        _stroke_style: style,
+        paths,
+        fill_mode,
+    });
+    out.write_unaligned(obj.cast());
+    S_OK
+}
+
+pub(super) unsafe extern "win64" fn dc_create_filled_realization(
+    this: PRT,
+    geometry: *mut c_void,
+    tolerance: f32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    create_realization(this, geometry, tolerance, None, out)
+}
+crate::win64_bridge!(fn dc_create_filled_realization(PRT, *mut c_void, f32, *mut *mut c_void) -> HRESULT);
+
+pub(super) unsafe extern "win64" fn dc_create_stroked_realization(
+    this: PRT,
+    geometry: *mut c_void,
+    tolerance: f32,
+    width: f32,
+    style: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    create_realization(this, geometry, tolerance, Some((width, style)), out)
+}
+crate::win64_bridge!(fn dc_create_stroked_realization(
+    PRT, *mut c_void, f32, f32, *mut c_void, *mut *mut c_void
+) -> HRESULT);
+
+unsafe extern "win64" fn dc_draw_realization(this: PRT, object: *mut c_void, brush: *mut c_void) {
+    if this.is_null() { return; }
+    let Some(obj) = com_from_iface::<GeometryRealization>(object, realization_vtbl()) else { return };
+    let Some(b) = brush_from_ptr(brush) else { return };
+    let r = &obj.inner;
+    let rt = ComObj::inner(this);
+    if rt.factory.as_ptr() != r.factory.as_ptr() || b.factory.as_ptr() != r.factory.as_ptr() {
+        return;
+    }
+    let brush = b.snapshot();
+    let st = rt.state.lock().unwrap();
+    render_polygons_with_brush(&st, &r.paths, r.fill_mode, &brush, None);
+}
+
 fn device_context_vtbl() -> *const usize {
-    static V: OnceLock<[usize; 92]> = OnceLock::new();
+    static V: OnceLock<[usize; 95]> = OnceLock::new();
     register_vtable_once(&V, || {
         let b = rt_base_slots!();
-        let mut t = [0usize; 92];
+        let mut t = [0usize; 95];
         t[..57].copy_from_slice(&b);
         t[57] = dc_create_bitmap1 as *const () as usize;
         t[58] = dc_create_bitmap_from_wic1 as *const () as usize;
-        t[59] = dc_notimpl_3 as *const () as usize;
-        t[60] = dc_notimpl_2 as *const () as usize;
-        t[61] = dc_notimpl_2 as *const () as usize;
+        t[59] = super::color_context::create as *const () as usize;
+        t[60] = super::color_context::from_filename as *const () as usize;
+        t[61] = super::color_context::from_wic as *const () as usize;
         t[62] = dc_create_bitmap_from_dxgi as *const () as usize;
         t[63] = dc_notimpl_2 as *const () as usize;
         t[64] = dc_create_grad_stops1 as *const () as usize;
-        t[65] = dc_notimpl_3 as *const () as usize;
+        t[65] = dc_create_image_brush as *const () as usize;
         t[66] = dc_create_bitmap_brush1 as *const () as usize;
         t[67] = dc_notimpl_1 as *const () as usize;
         t[68] = dc_is_dxgi_supported as *const () as usize;
@@ -1853,6 +1994,9 @@ fn device_context_vtbl() -> *const usize {
         t[89] = dc_eff_inval_rects as *const () as usize;
         t[90] = dc_eff_req_rects as *const () as usize;
         t[91] = dc_fill_opacity_mask1 as *const () as usize;
+        t[92] = crate::bridge_entry!(dc_create_filled_realization) as usize;
+        t[93] = crate::bridge_entry!(dc_create_stroked_realization) as usize;
+        t[94] = dc_draw_realization as *const () as usize;
         t
     })
 }
@@ -1904,13 +2048,13 @@ pub(super) fn new_render_target_com(
 }
 
 // ============================================================================
-// ID2D1Device Vtable (9 slots)
+// ID2D1Device and ID2D1Device1 vtable (12 slots)
 // ============================================================================
 
 pub(super) type PDevice = *mut ComObj<DeviceInner>;
 
 unsafe extern "win64" fn dev_qi(this: PDevice, riid: *const u8, ppv: *mut *mut c_void) -> HRESULT {
-    qi_helper_bytes(this, riid, ppv, &[G_ID2D1_RESOURCE, G_ID2D1_DEVICE])
+    qi_helper_bytes(this, riid, ppv, &[G_ID2D1_RESOURCE, G_ID2D1_DEVICE, G_ID2D1_DEVICE1])
 }
 unsafe extern "win64" fn dev_get_factory(this: PDevice, out: *mut *mut c_void) {
     if this.is_null() || out.is_null() { return; }
@@ -1955,8 +2099,20 @@ unsafe extern "win64" fn dev_get_max_tex_mem(this: PDevice) -> u64 {
 }
 unsafe extern "win64" fn dev_clear_resources(_this: PDevice, _ms: u32) {}
 
+// Priority is a device scheduling hint. The CPU renderer runs synchronously.
+unsafe extern "win64" fn dev_get_priority(this: PDevice) -> u32 {
+    if this.is_null() { return 0; }
+    *ComObj::inner(this).rendering_priority.lock().unwrap()
+}
+
+unsafe extern "win64" fn dev_set_priority(this: PDevice, priority: u32) {
+    if !this.is_null() && priority <= 1 {
+        *ComObj::inner(this).rendering_priority.lock().unwrap() = priority;
+    }
+}
+
 pub(super) fn device_vtbl() -> *const usize {
-    static V: OnceLock<[usize; 9]> = OnceLock::new();
+    static V: OnceLock<[usize; 12]> = OnceLock::new();
     register_vtable_once(&V, || {
         [
             dev_qi as *const () as usize,
@@ -1968,6 +2124,9 @@ pub(super) fn device_vtbl() -> *const usize {
             dev_set_max_tex_mem as *const () as usize,
             dev_get_max_tex_mem as *const () as usize,
             dev_clear_resources as *const () as usize,
+            dev_get_priority as *const () as usize,
+            dev_set_priority as *const () as usize,
+            dev_create_dc as *const () as usize,
         ]
     })
 }

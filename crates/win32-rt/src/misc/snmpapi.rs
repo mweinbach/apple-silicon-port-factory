@@ -1,4 +1,6 @@
-// Ported from Wine 11.23 dlls/snmpapi/ and include/snmp.h (LGPL-2.1-or-later)
+// Adapted from Wine 11.23 and 12.0-rc2 dlls/snmpapi/main.c,
+// dlls/snmpapi/tests/util.c and include/snmp.h (LGPL-2.1-or-later).
+// Copyright 2002 Patrik Stridvall, 2007 Hans Leidekker.
 //! `snmpapi.dll`: Windows SNMP Utility API.
 //!
 //! Implements `#pragma pack(push, 4)` ABI-exact `AsnOctetString`,
@@ -255,12 +257,17 @@ pub unsafe extern "win64" fn SnmpUtilAsnAnyFree(any: *mut AsnAny) {
     match val.asnType {
         ASN_OCTETSTRING | ASN_BITS | ASN_SEQUENCE | ASN_IPADDRESS | ASN_OPAQUE => {
             let mut oct = val.as_octet_string();
-            SnmpUtilOctetsFree(&mut oct);
-            val.set_octet_string(ASN_NULL, oct);
+            if oct.dynamic != 0 {
+                SnmpUtilMemFree(oct.stream.cast());
+                oct.stream = ptr::null_mut();
+                val.set_octet_string(ASN_NULL, oct);
+            }
+            val.asnType = ASN_NULL;
         }
         ASN_OBJECTIDENTIFIER => {
             let mut oid = val.as_oid();
-            SnmpUtilOidFree(&mut oid);
+            SnmpUtilMemFree(oid.ids.cast());
+            oid.ids = ptr::null_mut();
             val.set_oid(oid);
             val.asnType = ASN_NULL;
         }
@@ -274,6 +281,26 @@ pub unsafe extern "win64" fn SnmpUtilAsnAnyFree(any: *mut AsnAny) {
 // ---------------------------------------------------------------------------
 // 3. Octet strings
 // ---------------------------------------------------------------------------
+
+// Bound scratch memory for one guest deep copy, including repeated
+// references to the same value. This is a runtime allocation guard, not
+// an ASN.1 field limit. Check mapped spans before reserving host memory.
+const MAX_SNMP_COPY_BYTES: usize = 64 * 1024 * 1024;
+
+fn readable_copy_span<T>(source: *const T, bytes: usize) -> bool {
+    bytes == 0 || (bytes <= MAX_SNMP_COPY_BYTES && !source.is_null()
+        && crate::kernel32::memory::inaccessible(source as usize, bytes, false).is_none())
+}
+
+fn binding_bytes(entry: &SnmpVarBind) -> usize {
+    let value = match entry.value.asnType {
+        ASN_OCTETSTRING | ASN_BITS | ASN_SEQUENCE | ASN_IPADDRESS | ASN_OPAQUE =>
+            entry.value.as_octet_string().length as usize,
+        ASN_OBJECTIDENTIFIER => entry.value.as_oid().idLength as usize * std::mem::size_of::<UINT>(),
+        _ => 0,
+    };
+    value + entry.name.idLength as usize * std::mem::size_of::<UINT>()
+}
 
 pub unsafe extern "win64" fn SnmpUtilOctetsCpy(
     dst: *mut AsnOctetString,
@@ -291,11 +318,14 @@ pub unsafe extern "win64" fn SnmpUtilOctetsCpy(
     }
     let s = ptr::read_unaligned(src);
     let len = s.length as usize;
-    let buf = SnmpUtilMemAlloc(len as UINT) as *mut BYTE;
+    if !readable_copy_span(s.stream, len) {
+        return SNMPAPI_ERROR;
+    }
+    let buf = SnmpUtilMemAlloc(s.length) as *mut BYTE;
     if buf.is_null() {
         return SNMPAPI_ERROR;
     }
-    if len > 0 && !s.stream.is_null() {
+    if len > 0 {
         ptr::copy_nonoverlapping(s.stream, buf, len);
     }
     ptr::write_unaligned(
@@ -330,6 +360,9 @@ pub unsafe extern "win64" fn SnmpUtilOctetsNCmp(
     let o1 = ptr::read_unaligned(octets1);
     let o2 = ptr::read_unaligned(octets2);
     let n = (count as usize).min(o1.length as usize).min(o2.length as usize);
+    if n != 0 && (o1.stream.is_null() || o2.stream.is_null()) {
+        return 0;
+    }
     for i in 0..n {
         let a = ptr::read_unaligned(o1.stream.add(i));
         let b = ptr::read_unaligned(o2.stream.add(i));
@@ -382,13 +415,19 @@ pub unsafe extern "win64" fn SnmpUtilOidCpy(
         return SNMPAPI_NOERROR;
     }
     let s = ptr::read_unaligned(src);
-    let byte_len = (s.idLength as usize).saturating_mul(std::mem::size_of::<UINT>());
-    let buf = SnmpUtilMemAlloc(byte_len as UINT) as *mut UINT;
+    let Some(byte_len) = s.idLength.checked_mul(std::mem::size_of::<UINT>() as UINT) else {
+        set_last_error(SNMP_MEM_ALLOC_ERROR);
+        return SNMPAPI_ERROR;
+    };
+    if !readable_copy_span(s.ids, byte_len as usize) {
+        return SNMPAPI_ERROR;
+    }
+    let buf = SnmpUtilMemAlloc(byte_len) as *mut UINT;
     if buf.is_null() {
         return SNMPAPI_ERROR;
     }
-    if byte_len > 0 && !s.ids.is_null() {
-        ptr::copy_nonoverlapping(s.ids as *const u8, buf as *mut u8, byte_len);
+    if byte_len > 0 {
+        ptr::copy_nonoverlapping(s.ids.cast::<u8>(), buf.cast(), byte_len as usize);
     }
     ptr::write_unaligned(dst, AsnObjectIdentifier { idLength: s.idLength, ids: buf });
     SNMPAPI_NOERROR
@@ -406,22 +445,41 @@ pub unsafe extern "win64" fn SnmpUtilOidAppend(
     }
     let d = ptr::read_unaligned(dst);
     let s = ptr::read_unaligned(src);
-    let new_len = d.idLength.saturating_add(s.idLength);
-    let byte_len = (new_len as usize).saturating_mul(std::mem::size_of::<UINT>());
-    let new_ids = SnmpUtilMemReAlloc(d.ids as LPVOID, byte_len as UINT) as *mut UINT;
-    if new_ids.is_null() && byte_len > 0 {
-        set_last_error(SNMP_MEM_ALLOC_ERROR);
+    if s.idLength == 0 {
+        return SNMPAPI_NOERROR;
+    }
+    if s.ids.is_null() || (d.idLength != 0 && d.ids.is_null()) {
         return SNMPAPI_ERROR;
     }
-    if s.idLength > 0 && !s.ids.is_null() {
-        let src_bytes = (s.idLength as usize) * std::mem::size_of::<UINT>();
-        let dst_off = (d.idLength as usize) * std::mem::size_of::<UINT>();
-        ptr::copy_nonoverlapping(
-            s.ids as *const u8,
-            (new_ids as *mut u8).add(dst_off),
-            src_bytes,
-        );
+    let Some(new_len) = d.idLength.checked_add(s.idLength) else {
+        set_last_error(SNMP_MEM_ALLOC_ERROR);
+        return SNMPAPI_ERROR;
+    };
+    let Some(byte_len) = new_len.checked_mul(std::mem::size_of::<UINT>() as UINT) else {
+        set_last_error(SNMP_MEM_ALLOC_ERROR);
+        return SNMPAPI_ERROR;
+    };
+    let split = d.idLength as usize * std::mem::size_of::<UINT>();
+    if byte_len as usize > MAX_SNMP_COPY_BYTES || !readable_copy_span(d.ids, split)
+        || !readable_copy_span(s.ids, byte_len as usize - split)
+    {
+        return SNMPAPI_ERROR;
     }
+    // The source can be a subrange of the destination's ids. Retain the
+    // original allocation until both copies have finished.
+    let new_ids = SnmpUtilMemAlloc(byte_len) as *mut UINT;
+    if new_ids.is_null() {
+        return SNMPAPI_ERROR;
+    }
+    if split != 0 {
+        ptr::copy_nonoverlapping(d.ids.cast::<u8>(), new_ids.cast(), split);
+    }
+    ptr::copy_nonoverlapping(
+        s.ids.cast::<u8>(),
+        new_ids.cast::<u8>().add(split),
+        byte_len as usize - split,
+    );
+    SnmpUtilMemFree(d.ids.cast());
     ptr::write_unaligned(dst, AsnObjectIdentifier { idLength: new_len, ids: new_ids });
     SNMPAPI_NOERROR
 }
@@ -448,6 +506,9 @@ pub unsafe extern "win64" fn SnmpUtilOidNCmp(
     let o1 = ptr::read_unaligned(oid1);
     let o2 = ptr::read_unaligned(oid2);
     let len = (count as usize).min(o1.idLength as usize).min(o2.idLength as usize);
+    if len != 0 && (o1.ids.is_null() || o2.ids.is_null()) {
+        return 0;
+    }
     for i in 0..len {
         let a = ptr::read_unaligned(o1.ids.add(i));
         let b = ptr::read_unaligned(o2.ids.add(i));
@@ -479,8 +540,12 @@ pub unsafe extern "win64" fn SnmpUtilOidCmp(
     }
     let o1 = ptr::read_unaligned(oid1);
     let o2 = ptr::read_unaligned(oid2);
-    let max_len = o1.idLength.max(o2.idLength);
-    SnmpUtilOidNCmp(oid1, oid2, max_len)
+    // Unlike the prefix comparison, the full comparison considers length first.
+    match o1.idLength.cmp(&o2.idLength) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Greater => 1,
+        std::cmp::Ordering::Equal => SnmpUtilOidNCmp(oid1, oid2, o1.idLength),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -495,14 +560,15 @@ pub unsafe extern "win64" fn SnmpUtilVarBindCpy(
         return SNMPAPI_ERROR;
     }
     if src.is_null() {
-        let empty = SnmpVarBind {
-            name: AsnObjectIdentifier { idLength: 0, ids: ptr::null_mut() },
-            value: AsnAny::zeroed(),
-        };
-        ptr::write_unaligned(dst, empty);
+        // A null source resets just the type, preserving the destination name.
+        ptr::addr_of_mut!((*dst).value.asnType).write_unaligned(ASN_NULL);
         return SNMPAPI_NOERROR;
     }
     let s = ptr::read_unaligned(src);
+    if binding_bytes(&s) > MAX_SNMP_COPY_BYTES {
+        set_last_error(SNMP_MEM_ALLOC_ERROR);
+        return SNMPAPI_ERROR;
+    }
     let mut name = AsnObjectIdentifier { idLength: 0, ids: ptr::null_mut() };
     if SnmpUtilOidCpy(&mut name, &s.name) == SNMPAPI_ERROR {
         return SNMPAPI_ERROR;
@@ -543,19 +609,35 @@ pub unsafe extern "win64" fn SnmpUtilVarBindListCpy(
         ptr::write_unaligned(dst, SnmpVarBindList { list: ptr::null_mut(), len: 0 });
         return SNMPAPI_NOERROR;
     }
-    let bytes = count.saturating_mul(std::mem::size_of::<SnmpVarBind>());
-    let list = SnmpUtilMemAlloc(bytes as UINT) as *mut SnmpVarBind;
+    if s.list.is_null() {
+        return SNMPAPI_ERROR;
+    }
+    let Some(bytes) = s.len.checked_mul(std::mem::size_of::<SnmpVarBind>() as UINT) else {
+        set_last_error(SNMP_MEM_ALLOC_ERROR);
+        return SNMPAPI_ERROR;
+    };
+    if !readable_copy_span(s.list, bytes as usize) {
+        return SNMPAPI_ERROR;
+    }
+    let mut budget = MAX_SNMP_COPY_BYTES - bytes as usize;
+    let list = SnmpUtilMemAlloc(bytes) as *mut SnmpVarBind;
     if list.is_null() {
         return SNMPAPI_ERROR;
     }
     for i in 0..count {
-        if SnmpUtilVarBindCpy(list.add(i), s.list.add(i)) == SNMPAPI_ERROR {
+        // Charge the exact descriptor passed to the copier. A guest can
+        // change the source table while earlier entries are being copied.
+        let entry = s.list.add(i).read_unaligned();
+        let needed = binding_bytes(&entry);
+        if needed > budget || SnmpUtilVarBindCpy(list.add(i), &entry) == SNMPAPI_ERROR {
             for j in 0..i {
                 SnmpUtilVarBindFree(list.add(j));
             }
             SnmpUtilMemFree(list as LPVOID);
+            if needed > budget { set_last_error(SNMP_MEM_ALLOC_ERROR); }
             return SNMPAPI_ERROR;
         }
+        budget -= needed;
     }
     ptr::write_unaligned(dst, SnmpVarBindList { list, len: s.len });
     SNMPAPI_NOERROR
@@ -589,24 +671,27 @@ pub unsafe extern "win64" fn SnmpUtilIdsToA(ids: *const UINT, length: UINT) -> L
     if ids.is_null() || length == 0 {
         return NULL_OID_CSTR.as_ptr() as LPSTR;
     }
-    let mut s = String::new();
-    for i in 0..(length as usize) {
-        if i > 0 {
-            s.push('.');
-        }
-        let v = ptr::read_unaligned(ids.add(i));
-        let part = v.to_string();
-        if s.len() + part.len() >= 513 {
-            break;
-        }
-        s.push_str(&part);
-    }
+    // The legacy utility uses signed decimal formatting even though the
+    // identifiers are UINTs. Its result holds 513 bytes plus the NUL.
     OID_STR_BUF.with(|cell| {
         let mut buf = cell.borrow_mut();
-        let bytes = s.as_bytes();
-        let n = bytes.len().min(buf.len() - 1);
-        buf[..n].copy_from_slice(&bytes[..n]);
-        buf[n] = 0;
+        let mut used = 0;
+        for i in 0..length as usize {
+            if used == buf.len() - 1 {
+                break;
+            }
+            if i != 0 {
+                buf[used] = b'.';
+                used += 1;
+            }
+            let part = (ids.add(i).read_unaligned() as i32).to_string();
+            if used + part.len() >= buf.len() {
+                break;
+            }
+            buf[used..used + part.len()].copy_from_slice(part.as_bytes());
+            used += part.len();
+        }
+        buf[used] = 0;
         buf.as_mut_ptr()
     })
 }
@@ -683,11 +768,8 @@ pub unsafe extern "win64" fn SnmpSvcBufRevAndCpy(
         return FALSE;
     }
     let n = n_len as usize;
-    for i in 0..n {
-        let b = ptr::read_unaligned(p_src.add(n - 1 - i));
-        ptr::write_unaligned(p_dst.add(i), b);
-    }
-    TRUE
+    ptr::copy(p_src, p_dst, n);
+    SnmpSvcBufRevInPlace(p_dst, n_len)
 }
 
 pub unsafe extern "win64" fn SnmpUtilStrlenW(uni_str: LPWSTR) -> UINT {
@@ -711,9 +793,11 @@ pub unsafe extern "win64" fn SnmpUtilAnsiToUnicode(
     }
     let s = strings::from_ansi(ansi);
     let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = w.len() * 2;
+    let Ok(bytes) = UINT::try_from(std::mem::size_of_val(w.as_slice())) else {
+        return -1;
+    };
     let dst = if b_alloc != 0 {
-        let m = SnmpUtilMemAlloc(bytes as UINT) as LPWSTR;
+        let m = SnmpUtilMemAlloc(bytes) as LPWSTR;
         if m.is_null() {
             return -1;
         }
@@ -725,7 +809,7 @@ pub unsafe extern "win64" fn SnmpUtilAnsiToUnicode(
     if dst.is_null() {
         return -1;
     }
-    ptr::copy_nonoverlapping(w.as_ptr() as *const u8, dst as *mut u8, bytes);
+    ptr::copy_nonoverlapping(w.as_ptr() as *const u8, dst as *mut u8, bytes as usize);
     0
 }
 
@@ -741,7 +825,10 @@ pub unsafe extern "win64" fn SnmpUtilUnicodeToAnsi(
     let mut b = s.into_bytes();
     b.push(0);
     let dst = if b_alloc != 0 {
-        let m = SnmpUtilMemAlloc(b.len() as UINT) as LPSTR;
+        let Ok(bytes) = UINT::try_from(b.len()) else {
+            return -1;
+        };
+        let m = SnmpUtilMemAlloc(bytes) as LPSTR;
         if m.is_null() {
             return -1;
         }
@@ -776,6 +863,72 @@ pub unsafe extern "win64" fn SnmpSvcGenerateTrap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_copy_rejects_unreadable_and_over_budget_sources_without_publishing() {
+        unsafe {
+            let mut dst = AsnObjectIdentifier { idLength: 0, ids: ptr::null_mut() };
+            let bad = AsnObjectIdentifier { idLength: 2, ids: usize::MAX as *mut UINT };
+            assert_eq!(SnmpUtilOidCpy(&mut dst, &bad), SNMPAPI_ERROR);
+            assert_eq!(SnmpUtilOidAppend(&mut dst, &bad), SNMPAPI_ERROR);
+            assert!(dst.ids.is_null());
+            let mut value = AsnAny::zeroed();
+            value.set_octet_string(ASN_OCTETSTRING, AsnOctetString {
+                stream: ptr::null_mut(), length: MAX_SNMP_COPY_BYTES as u32, dynamic: FALSE,
+            });
+            let mut entry = SnmpVarBind { name: dst, value };
+            let src = SnmpVarBindList { list: &mut entry, len: 1 };
+            let mut copy = SnmpVarBindList { list: ptr::null_mut(), len: 77 };
+            assert_eq!(SnmpUtilVarBindListCpy(&mut copy, &src), SNMPAPI_ERROR);
+            assert_eq!(copy.len, 77);
+            let bad = SnmpVarBindList { list: usize::MAX as *mut SnmpVarBind, len: 2 };
+            assert_eq!(SnmpUtilVarBindListCpy(&mut copy, &bad), SNMPAPI_ERROR);
+            assert!(copy.list.is_null());
+        }
+    }
+
+    #[test]
+    fn oid_signed_formatting_and_legacy_capacity_boundaries() {
+        unsafe {
+            let read = |ptr: LPSTR| crate::strings::read_ansi_bytes_z(ptr, 514);
+            assert_eq!(read(SnmpUtilIdsToA([u32::MAX, 42].as_ptr(), 2)), b"-1.42");
+            let mut ids = [1u32; 258];
+            for (count, size) in [(256, 511), (257, 513), (258, 513)] {
+                let text = read(SnmpUtilIdsToA(ids.as_ptr(), count));
+                assert_eq!(text.len(), size);
+                assert_eq!(text.last(), Some(&b'1'));
+            }
+            ids[256] = 123;
+            let text = read(SnmpUtilIdsToA(ids.as_ptr(), 257));
+            assert_eq!(text.len(), 512);
+            assert_eq!(text.last(), Some(&b'.'));
+        }
+    }
+
+    #[test]
+    fn oid_append_copies_overlapping_ranges_before_releasing_storage() {
+        unsafe {
+            let mut bytes = [0u8; 13];
+            let ids = bytes.as_mut_ptr().add(1).cast::<u32>();
+            ids.cast::<[u32; 3]>().write_unaligned([1, 3, 6]);
+            let source = AsnObjectIdentifier { idLength: 3, ids };
+            let mut dst = AsnObjectIdentifier { idLength: 0, ids: ptr::null_mut() };
+            assert_eq!(SnmpUtilOidCpy(&mut dst, &source), SNMPAPI_NOERROR);
+            let tail = AsnObjectIdentifier { idLength: 2, ids: dst.ids.add(1) };
+            assert_eq!(SnmpUtilOidCmp(&source, &tail), 1);
+            assert_eq!(SnmpUtilOidNCmp(&source, &tail, 1), -1);
+            assert_eq!(SnmpUtilOidAppend(&mut dst, &tail), SNMPAPI_NOERROR);
+            assert_eq!(dst.ids.cast::<[u32; 5]>().read_unaligned(), [1, 3, 6, 3, 6]);
+            let too_big = AsnObjectIdentifier { idLength: u32::MAX, ids };
+            assert_eq!(SnmpUtilOidAppend(&mut dst, &too_big), SNMPAPI_ERROR);
+            assert_eq!(dst.ids.cast::<[u32; 5]>().read_unaligned(), [1, 3, 6, 3, 6]);
+            SnmpUtilOidFree(&mut dst);
+            assert!(dst.ids.is_null());
+            let mut buf = [1u8, 2, 3, 4, 5];
+            assert_eq!(SnmpSvcBufRevAndCpy(buf.as_mut_ptr().add(1), buf.as_ptr(), 4), TRUE);
+            assert_eq!(buf, [1, 4, 3, 2, 1]);
+        }
+    }
 
     #[test]
     fn exports_present_in_snmpapi_table() {

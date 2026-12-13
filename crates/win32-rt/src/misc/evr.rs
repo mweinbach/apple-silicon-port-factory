@@ -14,6 +14,7 @@ use crate::com::{
     register_vtable, warn_qi_failed_once, write_null_out, Guid, IID_IUnknown,
 };
 use crate::d3d11::types::{IID_ID3D11Texture2D, IID_IDXGISurface};
+use crate::misc::mfplat::representations::VideoFormat;
 use crate::misc::mfplat::sample::{fill_sample_slots, SampleObj};
 use crate::misc::mfplat::{
     IID_IMFAttributes, IID_IMFSample, MFCreateAsyncResult, MFCreateDXGISurfaceBuffer,
@@ -21,7 +22,16 @@ use crate::misc::mfplat::{
 };
 use crate::types::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, FALSE, HRESULT, S_OK};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+// EVR forwards these image helpers to mfplat in Wine 12.0-rc2 evr.spec.
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "MFCreateVideoMediaType", ptr: crate::Ptr(crate::misc::mfplat::MFCreateVideoMediaType as *const ()) },
+    crate::Export { name: "MFCreateVideoMediaTypeFromSubtype", ptr: crate::Ptr(crate::misc::mfplat::MFCreateVideoMediaTypeFromSubtype as *const ()) },
+    crate::Export { name: "MFCreateVideoMediaTypeFromVideoInfoHeader", ptr: crate::Ptr(crate::misc::mfplat::MFCreateVideoMediaTypeFromVideoInfoHeader as *const ()) },
+    crate::Export { name: "MFCopyImage", ptr: crate::Ptr(crate::misc::mfplat::MFCopyImage as *const ()) },
+    crate::Export { name: "MFGetPlaneSize", ptr: crate::Ptr(crate::misc::mfplat::MFGetPlaneSize as *const ()) },
+    crate::Export { name: "MFGetStrideForBitmapInfoHeader", ptr: crate::Ptr(crate::misc::mfplat::MFGetStrideForBitmapInfoHeader as *const ()) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 /// `IID_IMFDesiredSample` (`evr.h`).
@@ -3249,6 +3259,76 @@ pub unsafe extern "win64" fn MFCreateVideoMixerAndPresenter(
     S_OK
 }
 
+// Format initialization and DXVA packing adapted from Wine 12.0-rc2,
+// dlls/mfplat/mediatype.c (Copyright 2017 Alistair Leslie-Hughes,
+// LGPL-2.1-or-later), include/mfobjects.idl and include/dxva2api.idl.
+pub unsafe extern "win64" fn MFInitVideoFormat_RGB(
+    format: *mut u8,
+    width: u32,
+    height: u32,
+    d3d_format: u32,
+) -> HRESULT {
+    use crate::misc::mfplat::format_helpers::{
+        mediatype_guid, D3DFMT_A2B10G10R10, D3DFMT_A2R10G10B10, D3DFMT_A8R8G8B8, D3DFMT_P8,
+        D3DFMT_R5G6B5, D3DFMT_R8G8B8, D3DFMT_X1R5G5B5, D3DFMT_X8R8G8B8,
+    };
+    if format.is_null() {
+        return E_INVALIDARG;
+    }
+    let surface = if d3d_format == 0 {
+        D3DFMT_X8R8G8B8
+    } else {
+        d3d_format
+    };
+    let transfer = match surface {
+        D3DFMT_X8R8G8B8 | D3DFMT_R8G8B8 | D3DFMT_A8R8G8B8 | D3DFMT_R5G6B5 | D3DFMT_X1R5G5B5
+        | D3DFMT_A2B10G10R10 | D3DFMT_A2R10G10B10 | D3DFMT_P8 => 7, // sRGB
+        _ => 1, // Linear
+    };
+    let area = [0, 0, width, height];
+    format.cast::<VideoFormat>().write_unaligned(VideoFormat {
+        size: std::mem::size_of::<VideoFormat>() as u32,
+        width,
+        height,
+        aspect: [1, 1],
+        interlace: 2, // Progressive
+        transfer,
+        primaries: 2, // BT.709
+        lighting: 2,  // Office
+        fps: [60, 1],
+        nominal_range: 1, // Normal
+        geometric: area,
+        minimum: area,
+        subtype: mediatype_guid(surface),
+        surface,
+        ..VideoFormat::default()
+    });
+    S_OK
+}
+
+pub unsafe extern "win64" fn MFConvertColorInfoToDXVA(
+    dxva: *mut u32,
+    format: *const u8,
+) -> HRESULT {
+    if dxva.is_null() || format.is_null() {
+        return E_POINTER;
+    }
+    // Only touch the fields used by DXVA2_ExtendedFormat. Other fields and
+    // the palette can be uninitialized when callers supply their own format.
+    let input = format.cast::<VideoFormat>();
+    let interlace = std::ptr::addr_of!((*input).interlace).read_unaligned();
+    let sample = if interlace == 7 { 3 } else { interlace & 0xff };
+    let color = sample
+        | ((std::ptr::addr_of!((*input).chroma).read_unaligned() & 0xf) << 8)
+        | ((std::ptr::addr_of!((*input).nominal_range).read_unaligned() & 0x7) << 12)
+        | ((std::ptr::addr_of!((*input).matrix).read_unaligned() & 0x7) << 15)
+        | ((std::ptr::addr_of!((*input).lighting).read_unaligned() & 0xf) << 18)
+        | ((std::ptr::addr_of!((*input).primaries).read_unaligned() & 0x1f) << 22)
+        | ((std::ptr::addr_of!((*input).transfer).read_unaligned() & 0x1f) << 27);
+    dxva.write_unaligned(color);
+    S_OK
+}
+
 /// `BOOL MFIsFormatYUV(DWORD Format)` (`evr.dll`).
 pub unsafe extern "win64" fn MFIsFormatYUV(format: u32) -> crate::types::BOOL {
     if crate::misc::mfplat::format_helpers::is_yuv_fourcc(format) {
@@ -3275,6 +3355,108 @@ mod tests {
     unsafe fn vslot<F: Copy>(obj: *mut c_void, idx: usize) -> F {
         let vt = std::ptr::read_unaligned(obj as *const *const usize);
         std::mem::transmute_copy(&std::ptr::read_unaligned(vt.add(idx)))
+    }
+
+    #[test]
+    fn rgb_video_format_sets_win64_apertures_guid_and_transfer() {
+        unsafe {
+            assert_eq!(
+                MFInitVideoFormat_RGB(std::ptr::null_mut(), 64, 32, 0),
+                E_INVALIDARG
+            );
+            for (surface, transfer) in [
+                (0, 7),
+                (20, 7),
+                (21, 7),
+                (22, 7),
+                (23, 7),
+                (24, 7),
+                (31, 7),
+                (35, 7),
+                (41, 7),
+                (50, 1),
+                (113, 1),
+                (u32::from_le_bytes(*b"YUY2"), 1),
+            ] {
+                let mut storage = [0x5au8; 178];
+                let out = storage.as_mut_ptr().add(1);
+                assert_eq!(MFInitVideoFormat_RGB(out, 64, 32, surface), S_OK);
+                let word = |offset| out.add(offset).cast::<u32>().read_unaligned();
+                assert_eq!((storage[0], storage[177]), (0x5a, 0x5a));
+                assert_eq!((word(0), word(8), word(12)), (176, 64, 32));
+                assert_eq!((word(16), word(20), word(24)), (1, 1, 0));
+                assert_eq!((word(28), word(32), word(36)), (2, transfer, 2));
+                assert_eq!(
+                    (word(40), word(44), word(48), word(52), word(56)),
+                    (0, 2, 60, 1, 1)
+                );
+                assert_eq!((word(68), word(72), word(84), word(88)), (64, 32, 64, 32));
+                assert!(storage[93..121].iter().all(|&byte| byte == 0));
+                let expected = if surface == 0 { 22 } else { surface };
+                assert_eq!(word(120), expected);
+                assert_eq!(
+                    &storage[125..137],
+                    &[0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]
+                );
+                assert!(storage[137..161].iter().all(|&byte| byte == 0));
+                assert_eq!(word(160), expected);
+                assert!(storage[165..177].iter().all(|&byte| byte == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn dxva_extended_format_packs_fields_without_spill() {
+        unsafe {
+            let mut storage = [0u8; 177];
+            let format = storage.as_mut_ptr().add(1);
+            let mut result = [0xa5u8; 6];
+            let out = result.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(MFConvertColorInfoToDXVA(out, std::ptr::null()), E_POINTER);
+            assert_eq!(
+                MFConvertColorInfoToDXVA(std::ptr::null_mut(), format),
+                E_POINTER
+            );
+            assert_eq!(result, [0xa5; 6]);
+            assert_eq!(MFInitVideoFormat_RGB(format, 16, 9, 0), S_OK);
+            assert_eq!(MFConvertColorInfoToDXVA(out, format), S_OK);
+            assert_eq!(out.read_unaligned(), 0x3888_1002);
+            for (offset, value) in [
+                (24, 0x15),
+                (28, 7),
+                (32, 0x3f),
+                (36, 0x26),
+                (40, 0x0d),
+                (44, 0x1c),
+                (56, 0x0b),
+            ] {
+                format.add(offset).cast::<u32>().write_unaligned(value);
+            }
+            assert_eq!(MFConvertColorInfoToDXVA(out, format), S_OK);
+            assert_eq!(
+                out.read_unaligned(),
+                3 | (5 << 8) | (3 << 12) | (5 << 15) | (12 << 18) | (6 << 22) | (31 << 27)
+            );
+            assert_eq!((result[0], result[5]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn video_format_helpers_resolve_from_both_dlls() {
+        for name in [
+            "MFConvertColorInfoToDXVA",
+            "MFInitVideoFormat_RGB",
+            "MFCreateVideoMediaType",
+            "MFCreateVideoMediaTypeFromSubtype",
+            "MFCreateVideoMediaTypeFromVideoInfoHeader",
+            "MFCopyImage",
+            "MFGetPlaneSize",
+            "MFGetStrideForBitmapInfoHeader",
+        ] {
+            let evr = crate::lookup("evr.dll", name).unwrap();
+            let mfplat = crate::lookup("mfplat.dll", name).unwrap();
+            assert_eq!(evr, mfplat, "{name}");
+        }
     }
 
     #[test]

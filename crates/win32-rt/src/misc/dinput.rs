@@ -83,11 +83,13 @@ pub const IID_IDirectInputDevice2W: Guid = guid("5944e683-c92e-11cf-bfc7-4445535
 pub const IID_IDirectInputDevice7A: Guid = guid("57d7c6bc-2356-11d3-8e9d-00c04f6844ae");
 pub const IID_IDirectInputDevice7W: Guid = guid("57d7c6bd-2356-11d3-8e9d-00c04f6844ae");
 
+const IID_IDirectInputDevice8A: Guid = guid("54d41080-dc15-4833-a41b-748f73a38179");
 const IID_IDirectInput8A: Guid = guid("bf798030-483a-4da2-aa99-5d64ed369700");
 const IID_IDirectInput8W: Guid = guid("bf798031-483a-4da2-aa99-5d64ed369700");
 
 // Matching dinput8.rs gamepad product/instance GUID convention so CreateDevice resolves slots 0..4.
-const GAMEPAD_VIDPID: u32 = (0x028E << 16) | 0x045E;
+const GAMEPAD_VIDPID: u32 = ((xinput1_4::GAMEPAD_PRODUCT_ID as u32) << 16)
+    | xinput1_4::GAMEPAD_VENDOR_ID as u32;
 const GAMEPAD_PRODUCT_GUID: Guid =
     Guid::new(GAMEPAD_VIDPID, 0, 0, [0, 0, b'P', b'I', b'D', b'V', b'I', b'D']);
 const PRODUCT_NAME: &str = "GameController Gamepad";
@@ -317,7 +319,6 @@ unsafe fn create_di8_backend(wide: bool) -> Result<ComPtr, HRESULT> {
 
 unsafe fn create_di8_device_pair(guid: &Guid) -> Result<(ComPtr, ComPtr), HRESULT> {
     let di8_w = create_di8_backend(true)?;
-    let di8_a = create_di8_backend(false)?;
     let mut dev_w: *mut c_void = std::ptr::null_mut();
     let hr_w = com_call_slot(
         di8_w.as_ptr(),
@@ -330,13 +331,9 @@ unsafe fn create_di8_device_pair(guid: &Guid) -> Result<(ComPtr, ComPtr), HRESUL
         return Err(if hr_w != DI_OK { hr_w } else { DIERR_DEVICENOTREG });
     }
     let mut dev_a: *mut c_void = std::ptr::null_mut();
-    let hr_a = com_call_slot(
-        di8_a.as_ptr(),
-        3, // IDirectInput8A::CreateDevice
-        guid as *const Guid as u64,
-        &mut dev_a as *mut *mut c_void as u64,
-        0,
-    );
+    // ANSI and Unicode views must observe the same acquisition, data format
+    // and event queue when a legacy caller switches interfaces.
+    let hr_a = crate::com::com_call_qi(dev_w, &IID_IDirectInputDevice8A, &mut dev_a);
     if hr_a != DI_OK || dev_a.is_null() {
         com_call_release(dev_w);
         return Err(if hr_a != DI_OK { hr_a } else { DIERR_DEVICENOTREG });
@@ -1424,8 +1421,14 @@ mod tests {
             let x_axis = i32::from_le_bytes(state_buf[0..4].try_into().unwrap());
             assert!(x_axis > 40000, "expected right-deflected X axis from lx=0.5, got {x_axis}");
             assert_eq!(state_buf[4], 0x80, "expected button A pressed (0x80)");
-            assert_eq!(com_call_slot(dev, 8, 0, 0, 0), DI_OK); // Unacquire
-
+            let mut dev_a = std::ptr::null_mut();
+            assert_eq!(com_call_qi(dev, &IID_IDirectInputDevice7A, &mut dev_a), DI_OK);
+            let mut ansi_state = [0u8; 8];
+            assert_eq!(com_call_slot(dev_a, 9, 8, ansi_state.as_mut_ptr() as u64, 0), DI_OK);
+            assert_eq!(ansi_state, state_buf);
+            assert_eq!(com_call_slot(dev_a, 8, 0, 0, 0), DI_OK); // Unacquire
+            assert_eq!(com_call_slot(dev, 25, 0, 0, 0), 0x8007_000cu32 as i32); // DIERR_NOTACQUIRED
+            com_call_release(dev_a);
             com_call_release(dev);
             com_call_release(di_w);
             com_call_release(di_a);

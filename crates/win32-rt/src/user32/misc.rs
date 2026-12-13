@@ -5,7 +5,7 @@
 use super::*;
 use crate::types::*;
 use crate::va::win64_varargs_thunk;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------------------
 // Rectangles
@@ -15,7 +15,7 @@ pub unsafe extern "win64" fn SetRect(r: *mut RECT, l: i32, t: i32, rt: i32, b: i
     if r.is_null() {
         return FALSE;
     }
-    *r = RECT { left: l, top: t, right: rt, bottom: b };
+    r.write_unaligned(RECT { left: l, top: t, right: rt, bottom: b });
     TRUE
 }
 
@@ -27,7 +27,7 @@ pub unsafe extern "win64" fn IsRectEmpty(r: *const RECT) -> BOOL {
     if r.is_null() {
         return TRUE;
     }
-    let r = &*r;
+    let r = r.read_unaligned();
     (r.right <= r.left || r.bottom <= r.top) as BOOL
 }
 
@@ -35,7 +35,7 @@ pub unsafe extern "win64" fn CopyRect(d: *mut RECT, s: *const RECT) -> BOOL {
     if d.is_null() || s.is_null() {
         return FALSE;
     }
-    *d = *s;
+    d.write_unaligned(s.read_unaligned());
     TRUE
 }
 
@@ -43,7 +43,13 @@ pub unsafe extern "win64" fn OffsetRect(r: *mut RECT, dx: i32, dy: i32) -> BOOL 
     if r.is_null() {
         return FALSE;
     }
-    *r = (*r).offset(dx, dy);
+    let rect = r.read_unaligned();
+    r.write_unaligned(RECT::new(
+        rect.left.wrapping_add(dx),
+        rect.top.wrapping_add(dy),
+        rect.right.wrapping_add(dx),
+        rect.bottom.wrapping_add(dy),
+    ));
     TRUE
 }
 
@@ -51,11 +57,13 @@ pub unsafe extern "win64" fn InflateRect(r: *mut RECT, dx: i32, dy: i32) -> BOOL
     if r.is_null() {
         return FALSE;
     }
-    let v = &mut *r;
-    v.left -= dx;
-    v.top -= dy;
-    v.right += dx;
-    v.bottom += dy;
+    let v = r.read_unaligned();
+    r.write_unaligned(RECT::new(
+        v.left.wrapping_sub(dx),
+        v.top.wrapping_sub(dy),
+        v.right.wrapping_add(dx),
+        v.bottom.wrapping_add(dy),
+    ));
     TRUE
 }
 
@@ -63,13 +71,13 @@ pub unsafe extern "win64" fn IntersectRect(d: *mut RECT, a: *const RECT, b: *con
     if d.is_null() || a.is_null() || b.is_null() {
         return FALSE;
     }
-    match (*a).intersect(&*b) {
+    match a.read_unaligned().intersect(&b.read_unaligned()) {
         Some(r) => {
-            *d = r;
+            d.write_unaligned(r);
             TRUE
         }
         None => {
-            *d = RECT::default();
+            d.write_unaligned(RECT::default());
             FALSE
         }
     }
@@ -79,23 +87,60 @@ pub unsafe extern "win64" fn UnionRect(d: *mut RECT, a: *const RECT, b: *const R
     if d.is_null() || a.is_null() || b.is_null() {
         return FALSE;
     }
-    let (a, b) = (*a, *b);
+    let (a, b) = (a.read_unaligned(), b.read_unaligned());
     let ea = IsRectEmpty(&a) != 0;
     let eb = IsRectEmpty(&b) != 0;
-    *d = match (ea, eb) {
+    d.write_unaligned(match (ea, eb) {
         (true, true) => RECT::default(),
         (true, false) => b,
         (false, true) => a,
         (false, false) => RECT::new(a.left.min(b.left), a.top.min(b.top), a.right.max(b.right), a.bottom.max(b.bottom)),
-    };
+    });
     (IsRectEmpty(d) == 0) as BOOL
+}
+
+// Adapted from Wine 12.0-rc2 dlls/user32/uitools.c (LGPL-2.1-or-later).
+// Copyright 1997 Dimitrie O. Paun and Bertho A. Stultiens.
+/// Return the bounding rectangle of the remaining area. A partial notch
+/// does not shrink the bounds. The destination can alias either input.
+pub unsafe extern "win64" fn SubtractRect(dst: *mut RECT, src: *const RECT, cut: *const RECT) -> BOOL {
+    if dst.is_null() {
+        return FALSE;
+    }
+    if IsRectEmpty(src) != FALSE {
+        dst.write_unaligned(RECT::default());
+        return FALSE;
+    }
+    let mut result = src.read_unaligned();
+    let mut overlap = RECT::default();
+    if IntersectRect(&mut overlap, &result, cut) != FALSE {
+        if result == overlap {
+            dst.write_unaligned(RECT::default());
+            return FALSE;
+        }
+        if result.left == overlap.left && result.right == overlap.right {
+            if overlap.top == result.top {
+                result.top = overlap.bottom;
+            } else if overlap.bottom == result.bottom {
+                result.bottom = overlap.top;
+            }
+        } else if result.top == overlap.top && result.bottom == overlap.bottom {
+            if overlap.left == result.left {
+                result.left = overlap.right;
+            } else if overlap.right == result.right {
+                result.right = overlap.left;
+            }
+        }
+    }
+    dst.write_unaligned(result);
+    TRUE
 }
 
 pub unsafe extern "win64" fn EqualRect(a: *const RECT, b: *const RECT) -> BOOL {
     if a.is_null() || b.is_null() {
         return FALSE;
     }
-    (*a == *b) as BOOL
+    (a.read_unaligned() == b.read_unaligned()) as BOOL
 }
 
 /// `POINT` passed by value in one register.
@@ -103,42 +148,12 @@ pub unsafe extern "win64" fn PtInRect(r: *const RECT, p: u64) -> BOOL {
     if r.is_null() {
         return FALSE;
     }
-    (*r).contains(p as u32 as i32, (p >> 32) as u32 as i32) as BOOL
+    r.read_unaligned().contains(p as u32 as i32, (p >> 32) as u32 as i32) as BOOL
 }
 
-pub unsafe extern "win64" fn FillRect(_hdc: usize, r: *const RECT, _hbr: usize) -> i32 {
-    if r.is_null() {
-        return 0;
-    }
-    1
-}
-
-pub unsafe extern "win64" fn DrawFocusRect(_hdc: usize, r: *const RECT) -> BOOL {
-    if r.is_null() {
-        return FALSE;
-    }
-    TRUE
-}
-
-pub unsafe extern "win64" fn GetSysColor(index: i32) -> u32 {
-    match index {
-        0 => 0x00C8_C8C8,  // COLOR_SCROLLBAR
-        1 => 0x0000_0000,  // COLOR_BACKGROUND
-        5 => 0x00FF_FFFF,  // COLOR_WINDOW
-        8 => 0x0000_0000,  // COLOR_WINDOWTEXT
-        15 => 0x00F0_F0F0, // COLOR_BTNFACE
-        18 => 0x0000_0000, // COLOR_BTNTEXT
-        _ => 0,
-    }
-}
-
-pub unsafe extern "win64" fn GetSysColorBrush(index: i32) -> usize {
-    if !(0..=30).contains(&index) {
-        return 0;
-    }
-    // WHITE_BRUSH (0) from gdi32 stock objects
-    crate::misc::gdi32::GetStockObject(0)
-}
+pub(crate) mod paint;
+// @exports FillRect FrameRect InvertRect DrawFocusRect GetSysColor GetSysColorBrush SetSysColors
+pub use self::paint::{DrawFocusRect, FillRect, FrameRect, GetSysColor, GetSysColorBrush, InvertRect, SetSysColors};
 
 pub unsafe extern "win64" fn RegisterWindowMessageW(lp_string: LPCWSTR) -> u32 {
     if lp_string.is_null() {
@@ -157,13 +172,19 @@ pub unsafe extern "win64" fn RegisterWindowMessageA(lp_string: LPCSTR) -> u32 {
 }
 
 pub unsafe extern "win64" fn SendInput(c_inputs: u32, p_inputs: *const u8, cb_size: i32) -> u32 {
-    // sizeof(INPUT) on x64 is 40 bytes.
-    if c_inputs == 0 || p_inputs.is_null() || cb_size != 40 {
+    input::inject::send_input(c_inputs, p_inputs, cb_size)
+}
+
+pub unsafe extern "win64" fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize) {
+    if !input::inject::keyboard(vk as u16, scan as u16, flags, 0, extra) {
         set_error(e::INVALID_PARAMETER);
-        return 0;
     }
-    log::debug!("SendInput({c_inputs} inputs): accepted");
-    c_inputs
+}
+
+pub unsafe extern "win64" fn mouse_event(flags: u32, dx: u32, dy: u32, data: u32, extra: usize) {
+    if !input::inject::mouse(dx as i32, dy as i32, data, flags, 0, extra) {
+        set_error(e::INVALID_PARAMETER);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1911,121 +1932,65 @@ pub unsafe extern "win64" fn UnhookWinEvent(h: usize) -> BOOL {
 }
 
 // ---------------------------------------------------------------------------
-// Menus (minimal handle tracking; no native menu bar rendering)
-// ---------------------------------------------------------------------------
-
-static NEXT_MENU: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x5000_0010);
-
-fn window_menus() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
-    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> = std::sync::OnceLock::new();
-    M.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-pub unsafe extern "win64" fn CreateMenu() -> usize {
-    NEXT_MENU.fetch_add(4, Ordering::Relaxed)
-}
-
-pub unsafe extern "win64" fn CreatePopupMenu() -> usize {
-    NEXT_MENU.fetch_add(4, Ordering::Relaxed)
-}
-
-pub unsafe extern "win64" fn DestroyMenu(hmenu: usize) -> BOOL {
-    if hmenu == 0 { FALSE } else { TRUE }
-}
-
-pub unsafe extern "win64" fn GetMenu(hwnd: HWND) -> usize {
-    window_menus().lock().unwrap().get(&(hwnd as usize)).copied().unwrap_or(0)
-}
-
-pub unsafe extern "win64" fn SetMenu(hwnd: HWND, hmenu: usize) -> BOOL {
-    if window::get(hwnd as usize).is_none() {
-        set_error(e::INVALID_WINDOW_HANDLE);
-        return FALSE;
+// Menu and accelerator resources use the PE loader's bounded resource view.
+// The ANSI name may also be a MAKEINTRESOURCE ordinal.
+unsafe fn ui_resource(instance: HINSTANCE, name: *const u8, wide: bool, kind: usize) -> Option<(*const u8, usize)> {
+    use crate::kernel32::module;
+    if instance.is_null() && crate::try_loader().is_none() {
+        set_error(e::RESOURCE_TYPE_NOT_FOUND);
+        return None;
     }
-    let mut m = window_menus().lock().unwrap();
-    if hmenu == 0 {
-        m.remove(&(hwnd as usize));
+    let res = if wide {
+        module::FindResourceW(instance, name.cast(), kind as LPCWSTR)
     } else {
-        m.insert(hwnd as usize, hmenu);
+        module::FindResourceA(instance, name, kind as LPCSTR)
+    };
+    if res.is_null() { return None; }
+    let size = module::SizeofResource(instance, res) as usize;
+    let data = module::LoadResource(instance, res);
+    if data.is_null() { return None; }
+    let ptr = module::LockResource(data) as *const u8;
+    if ptr.is_null() || size == 0 {
+        set_error(e::INVALID_DATA);
+        return None;
     }
-    TRUE
+    Some((ptr, size))
 }
 
-pub unsafe extern "win64" fn GetSystemMenu(hwnd: HWND, revert: BOOL) -> usize {
-    if window::get(hwnd as usize).is_none() {
-        return 0;
-    }
-    let _ = revert;
-    0x5000_0004
-}
+mod menu;
+// @exports CreateMenu CreatePopupMenu IsMenu DestroyMenu GetMenu
+// @exports SetMenu GetSystemMenu DrawMenuBar GetSubMenu GetMenuItemCount
+// @exports GetMenuItemID GetMenuState AppendMenuW AppendMenuA InsertMenuW
+// @exports InsertMenuA ModifyMenuW ModifyMenuA ChangeMenuA ChangeMenuW
+// @exports RemoveMenu DeleteMenu EnableMenuItem CheckMenuItem CheckMenuRadioItem
+// @exports SetMenuDefaultItem GetMenuDefaultItem GetMenuCheckMarkDimensions SetMenuItemBitmaps InsertMenuItemW
+// @exports InsertMenuItemA SetMenuItemInfoW SetMenuItemInfoA GetMenuItemInfoW GetMenuItemInfoA
+// @exports GetMenuStringW GetMenuStringA GetMenuInfo SetMenuInfo GetMenuContextHelpId
+// @exports SetMenuContextHelpId LoadMenuIndirectW LoadMenuIndirectA LoadMenuW LoadMenuA
+pub use self::menu::{
+    AppendMenuA, AppendMenuW, ChangeMenuA, ChangeMenuW, CheckMenuItem,
+    CheckMenuRadioItem, CreateMenu, CreatePopupMenu, DeleteMenu, DestroyMenu,
+    DrawMenuBar, EnableMenuItem, GetMenu, GetMenuCheckMarkDimensions, GetMenuContextHelpId,
+    GetMenuDefaultItem, GetMenuInfo, GetMenuItemCount, GetMenuItemID, GetMenuItemInfoA,
+    GetMenuItemInfoW, GetMenuState, GetMenuStringA, GetMenuStringW, GetSubMenu,
+    GetSystemMenu, InsertMenuA, InsertMenuItemA, InsertMenuItemW, InsertMenuW,
+    IsMenu, LoadMenuA, LoadMenuIndirectA, LoadMenuIndirectW, LoadMenuW,
+    ModifyMenuA, ModifyMenuW, RemoveMenu, SetMenu, SetMenuContextHelpId,
+    SetMenuDefaultItem, SetMenuInfo, SetMenuItemBitmaps, SetMenuItemInfoA, SetMenuItemInfoW,
+};
+pub(crate) use self::menu::forget_window_menus;
 
-pub unsafe extern "win64" fn DrawMenuBar(hwnd: HWND) -> BOOL {
-    if window::get(hwnd as usize).is_none() { FALSE } else { TRUE }
-}
-
-pub unsafe extern "win64" fn GetSubMenu(_hmenu: usize, _pos: i32) -> usize {
-    0
-}
-
-pub unsafe extern "win64" fn GetMenuItemCount(_hmenu: usize) -> i32 {
-    0
-}
-
-pub unsafe extern "win64" fn AppendMenuW(_hmenu: usize, _flags: u32, _id: usize, _item: LPCWSTR) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn AppendMenuA(_hmenu: usize, _flags: u32, _id: usize, _item: LPCSTR) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn InsertMenuW(_hmenu: usize, _pos: u32, _flags: u32, _id: usize, _item: LPCWSTR) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn InsertMenuA(_hmenu: usize, _pos: u32, _flags: u32, _id: usize, _item: LPCSTR) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn InsertMenuItemW(_hmenu: usize, _item: u32, _by_pos: BOOL, _info: *const u8) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn InsertMenuItemA(_hmenu: usize, _item: u32, _by_pos: BOOL, _info: *const u8) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn RemoveMenu(_hmenu: usize, _pos: u32, _flags: u32) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn DeleteMenu(_hmenu: usize, _pos: u32, _flags: u32) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn EnableMenuItem(_hmenu: usize, _id: u32, _enable: u32) -> BOOL {
-    0 // MF_ENABLED (previous state)
-}
-
-pub unsafe extern "win64" fn CheckMenuItem(_hmenu: usize, _id: u32, _check: u32) -> u32 {
-    0 // MF_UNCHECKED
-}
-
-pub unsafe extern "win64" fn GetMenuItemInfoW(_hmenu: usize, _item: u32, _by_pos: BOOL, _info: *mut u8) -> BOOL {
-    FALSE
-}
-
-pub unsafe extern "win64" fn GetMenuItemInfoA(_hmenu: usize, _item: u32, _by_pos: BOOL, _info: *mut u8) -> BOOL {
-    FALSE
-}
-
-pub unsafe extern "win64" fn SetMenuItemInfoW(_hmenu: usize, _item: u32, _by_pos: BOOL, _info: *const u8) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetMenuItemInfoA(_hmenu: usize, _item: u32, _by_pos: BOOL, _info: *const u8) -> BOOL {
-    TRUE
-}
+mod accelerator;
+// @exports CopyAcceleratorTableA CopyAcceleratorTableW CreateAcceleratorTableA
+// @exports CreateAcceleratorTableW DestroyAcceleratorTable LoadAcceleratorsA
+// @exports LoadAcceleratorsW TranslateAccelerator TranslateAcceleratorA
+// @exports TranslateAcceleratorW
+pub use self::accelerator::{
+    CopyAcceleratorTableA, CopyAcceleratorTableW, CreateAcceleratorTableA,
+    CreateAcceleratorTableW, DestroyAcceleratorTable, LoadAcceleratorsA,
+    LoadAcceleratorsW, TranslateAccelerator, TranslateAcceleratorA,
+    TranslateAcceleratorW,
+};
 
 pub unsafe extern "win64" fn TrackPopupMenu(
     _hmenu: usize,
@@ -2055,7 +2020,14 @@ pub unsafe extern "win64" fn TrackPopupMenuEx(
 // custom registered formats + real macOS NSPasteboard sync)
 // ---------------------------------------------------------------------------
 
-static CLIPBOARD_OPEN: AtomicBool = AtomicBool::new(false);
+// Clipboard ownership and notification sequencing follow Wine 12.0-rc2
+// dlls/win32u/clipboard.c and server/clipboard.c, LGPL-2.1-or-later.
+// Copyright 2002 Ulrich Czekalla and 2016 Alexandre Julliard.
+const WM_RENDERFORMAT: u32 = 0x0305;
+const WM_DESTROYCLIPBOARD: u32 = 0x0307;
+const WM_DRAWCLIPBOARD: u32 = 0x0308;
+const WM_CHANGECBCHAIN: u32 = 0x030d;
+const WM_CLIPBOARDUPDATE: u32 = 0x031d;
 static CLIPBOARD_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 const ERROR_CLIPBOARD_NOT_OPEN: u32 = 1418;
 const CF_TEXT: u32 = 1;
@@ -2064,10 +2036,16 @@ const CF_UNICODETEXT: u32 = 13;
 
 struct ClipboardState {
     formats: std::collections::BTreeMap<u32, usize>,
-    /// Handles allocated internally by us (freed on EmptyClipboard / overwrite).
+    /// Transferred HGLOBALs and synthesized text, deduplicated across formats.
     owned_handles: std::collections::HashSet<usize>,
-    custom_names: std::collections::BTreeMap<u32, String>,
-    next_custom_id: u32,
+    format_order: Vec<u32>,
+    open_thread: Option<u32>,
+    open_hwnd: usize,
+    open_seq: u32,
+    owner: usize,
+    viewer: usize,
+    listeners: std::collections::BTreeSet<usize>,
+    rendering: std::collections::HashSet<u32>,
     /// Last observed `NSPasteboard.generalPasteboard.changeCount`.
     last_macos_change: Option<isize>,
 }
@@ -2078,8 +2056,14 @@ fn clipboard_state() -> &'static std::sync::Mutex<ClipboardState> {
         std::sync::Mutex::new(ClipboardState {
             formats: std::collections::BTreeMap::new(),
             owned_handles: std::collections::HashSet::new(),
-            custom_names: std::collections::BTreeMap::new(),
-            next_custom_id: 0xC000,
+            format_order: Vec::new(),
+            open_thread: None,
+            open_hwnd: 0,
+            open_seq: 0,
+            owner: 0,
+            viewer: 0,
+            listeners: std::collections::BTreeSet::new(),
+            rendering: std::collections::HashSet::new(),
             last_macos_change: None,
         })
     })
@@ -2122,56 +2106,104 @@ pub(crate) fn macos_to_win_newlines(s: &str) -> String {
     out
 }
 
-unsafe fn read_wide_unaligned(p: *const u16) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    let mut units = Vec::new();
-    let mut i = 0usize;
-    loop {
-        let u = p.add(i).read_unaligned();
-        if u == 0 {
-            break;
-        }
-        units.push(u);
-        i += 1;
-    }
-    String::from_utf16_lossy(&units)
+// A clipboard HGLOBAL can move between locks. Read at most GlobalSize
+// bytes and copy into an owned string before releasing the lock.
+unsafe fn read_clipboard_text(h: usize, wide: bool) -> Option<String> {
+    use crate::kernel32::memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    let handle = h as HANDLE;
+    let ptr = GlobalLock(handle).cast::<u8>();
+    if ptr.is_null() { return None; }
+    let size = GlobalSize(handle);
+    let text = if size < if wide { 2 } else { 1 } {
+        None
+    } else if wide {
+        Some(crate::strings::read_wide_z(ptr.cast(), size / 2))
+    } else {
+        Some(crate::strings::read_ansi_z(ptr, size))
+    };
+    GlobalUnlock(handle);
+    text
 }
 
 unsafe fn alloc_clipboard_bytes(bytes: &[u8]) -> usize {
-    let p = crate::heap::alloc(bytes.len().max(1), true) as *mut u8;
-    if !p.is_null() && !bytes.is_empty() {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    use crate::kernel32::memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock};
+    let h = GlobalAlloc(0x0042, bytes.len().max(1)); // GMEM_MOVEABLE | GMEM_ZEROINIT
+    if h.is_null() { return 0; }
+    let ptr = GlobalLock(h).cast::<u8>();
+    if ptr.is_null() { GlobalFree(h); return 0; }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+    GlobalUnlock(h);
+    h as usize
+}
+
+// Wine 12.0-rc2 dlls/user32/clipboard.c (LGPL-2.1-or-later).
+// Copyright 1994 Martin Ayotte, 1996 Alex Korobka, 1999 Noel Borthwick,
+// 2003 Ulrich Czekalla for CodeWeavers and 2016 Alexandre Julliard.
+// free_cached_data distinguishes movable data from graphics handles. CF_PRIVATEFIRST..CF_PRIVATELAST is
+// application-managed and must never be passed to GlobalFree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipboardStorage { Global, Bitmap, Palette, Opaque }
+
+fn clipboard_storage(fmt: u32) -> ClipboardStorage {
+    match fmt {
+        2 | 0x82 => ClipboardStorage::Bitmap,
+        9 => ClipboardStorage::Palette,
+        // No enhanced-metafile backend is registered. Never free these as HGLOBAL.
+        14 | 0x8e => ClipboardStorage::Opaque,
+        // Text, METAFILEPICT containers, SYLK/DIF/TIFF, DIB, pen data,
+        // RIFF/WAVE, HDROP, locale, DIBV5, display text and registered data.
+        1 | 3..=8 | 10..=13 | 15..=17 | 0x81 | 0x83 | 0xc000..=0xffff => ClipboardStorage::Global,
+        _ => ClipboardStorage::Opaque,
     }
-    p as usize
+}
+
+unsafe fn release_clipboard_handle(storage: ClipboardStorage, handle: usize) {
+    match storage {
+        ClipboardStorage::Global => { crate::kernel32::memory::GlobalFree(handle as HANDLE); }
+        ClipboardStorage::Bitmap | ClipboardStorage::Palette => { crate::misc::gdi32::DeleteObject(handle); }
+        ClipboardStorage::Opaque => {}
+    }
+}
+
+unsafe fn release_unused_format(st: &mut ClipboardState, fmt: u32, handle: usize) {
+    let storage = clipboard_storage(fmt);
+    if st.formats.iter().any(|(&key, &value)| value == handle && clipboard_storage(key) == storage) {
+        return;
+    }
+    if storage != ClipboardStorage::Global || st.owned_handles.remove(&handle) {
+        release_clipboard_handle(storage, handle);
+    }
 }
 
 unsafe fn insert_owned_format(st: &mut ClipboardState, fmt: u32, h: usize) {
+    if h == 0 { return; }
     if let Some(old) = st.formats.insert(fmt, h) {
-        if old != h && st.owned_handles.remove(&old) && !st.formats.values().any(|&v| v == old) {
-            let _ = crate::heap::free(old as *mut std::ffi::c_void);
-        }
+        if old != 0 && old != h { release_unused_format(st, fmt, old); }
+    } else {
+        st.format_order.push(fmt);
     }
-    if h != 0 {
-        st.owned_handles.insert(h);
-    }
+    if clipboard_storage(fmt) == ClipboardStorage::Global { st.owned_handles.insert(h); }
 }
 
 unsafe fn clear_all_formats(st: &mut ClipboardState) {
-    st.formats.clear();
+    st.format_order.clear();
+    let mut graphics = std::collections::HashSet::new();
+    for (fmt, h) in std::mem::take(&mut st.formats) {
+        let storage = clipboard_storage(fmt);
+        if h != 0 && !matches!(storage, ClipboardStorage::Global | ClipboardStorage::Opaque) && graphics.insert(h) {
+            release_clipboard_handle(storage, h);
+        }
+    }
     for h in st.owned_handles.drain() {
-        let _ = crate::heap::free(h as *mut std::ffi::c_void);
+        release_clipboard_handle(ClipboardStorage::Global, h);
     }
 }
 
 unsafe fn remove_text_formats(st: &mut ClipboardState) {
+    st.format_order.retain(|&fmt| !matches!(fmt, CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT));
     for fmt in [CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT] {
         if let Some(old) = st.formats.remove(&fmt) {
-            if st.owned_handles.contains(&old) && !st.formats.values().any(|&v| v == old) {
-                st.owned_handles.remove(&old);
-                let _ = crate::heap::free(old as *mut std::ffi::c_void);
-            }
+            release_unused_format(st, fmt, old);
         }
     }
 }
@@ -2197,6 +2229,12 @@ unsafe fn ingest_macos_text(st: &mut ClipboardState, mac_text: Option<&str>) {
         populate_text_formats_from_win_str(st, &win_text);
     }
     CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed);
+    st.owner = 0;
+    if st.open_thread.is_none() {
+        // A platform pasteboard update can be observed during a query.
+        // Enqueue only, never dispatch a viewer under the clipboard lock.
+        ClipboardNotices::snapshot(st).deliver(true);
+    }
 }
 
 unsafe fn sync_from_macos_if_changed(st: &mut ClipboardState) {
@@ -2224,6 +2262,12 @@ pub fn clipboard_set_text(text: &str) {
             st.last_macos_change = Some(cc);
         }
         CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed);
+        if st.open_thread.is_none() {
+            st.owner = 0;
+            let notices = ClipboardNotices::snapshot(&st);
+            drop(st);
+            notices.deliver(false);
+        }
     }
 }
 
@@ -2233,50 +2277,230 @@ pub fn clipboard_get_text() -> Option<String> {
     unsafe {
         let mut st = clipboard_state().lock().unwrap();
         sync_from_macos_if_changed(&mut st);
-        if let Some(&h) = st.formats.get(&CF_UNICODETEXT) {
-            let p = crate::kernel32::memory::GlobalLock(h as *mut std::ffi::c_void) as *const u16;
-            if !p.is_null() {
-                return Some(read_wide_unaligned(p));
-            }
-        }
-        if let Some(&h) = st.formats.get(&CF_TEXT) {
-            let p = crate::kernel32::memory::GlobalLock(h as *mut std::ffi::c_void) as *const u8;
-            if !p.is_null() {
-                return Some(crate::strings::from_ansi(p));
+        for fmt in [CF_UNICODETEXT, CF_TEXT] {
+            if let Some(&h) = st.formats.get(&fmt) {
+                if let Some(text) = read_clipboard_text(h, fmt == CF_UNICODETEXT) {
+                    return Some(text);
+                }
             }
         }
         None
     }
 }
 
-pub unsafe extern "win64" fn OpenClipboard(_hwnd: HWND) -> BOOL {
-    if CLIPBOARD_OPEN.swap(true, Ordering::AcqRel) {
+#[derive(Default)]
+struct ClipboardNotices {
+    owner: usize,
+    viewer: usize,
+    listeners: Vec<usize>,
+}
+
+impl ClipboardNotices {
+    fn snapshot(st: &ClipboardState) -> Self {
+        Self { owner: st.owner, viewer: st.viewer, listeners: st.listeners.iter().copied().collect() }
+    }
+
+    fn deliver(self, queued_only: bool) {
+        for hwnd in self.listeners {
+            if window::exists(hwnd) {
+                message::post_message(hwnd, WM_CLIPBOARDUPDATE, 0, 0);
+            }
+        }
+        if self.viewer != 0 && window::exists(self.viewer) {
+            if queued_only {
+                // Thread teardown must not call back into a guest window procedure.
+                message::post_message(self.viewer, WM_DRAWCLIPBOARD, self.owner, 0);
+            } else {
+                message::send_notify(self.viewer, WM_DRAWCLIPBOARD, self.owner, 0);
+            }
+        }
+    }
+}
+
+fn close_clipboard_locked(st: &mut ClipboardState) -> ClipboardNotices {
+    st.open_thread = None;
+    st.open_hwnd = 0;
+    if st.open_seq == CLIPBOARD_SEQ.load(Ordering::Acquire) {
+        ClipboardNotices::default()
+    } else {
+        ClipboardNotices::snapshot(st)
+    }
+}
+
+struct ClipboardThread(u32);
+
+impl Drop for ClipboardThread {
+    fn drop(&mut self) {
+        let mut st = clipboard_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.open_thread == Some(self.0) {
+            let notices = close_clipboard_locked(&mut st);
+            drop(st);
+            notices.deliver(true);
+        }
+    }
+}
+
+thread_local! {
+    static CLIPBOARD_THREAD: ClipboardThread = ClipboardThread(crate::teb::thread_id());
+}
+
+pub(crate) fn forget_clipboard_window(hwnd: usize) {
+    let mut st = clipboard_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.listeners.remove(&hwnd);
+    if st.viewer == hwnd { st.viewer = 0; }
+    if st.owner == hwnd {
+        st.owner = 0;
+        st.formats.retain(|_, h| *h != 0);
+        let st = &mut *st;
+        st.format_order.retain(|id| st.formats.contains_key(id));
+    }
+    if st.open_hwnd == hwnd {
+        let notices = close_clipboard_locked(&mut st);
+        drop(st);
+        notices.deliver(false);
+    }
+}
+
+fn valid_clipboard_window(hwnd: usize) -> bool {
+    if hwnd == window::DESKTOP_HWND || window::exists(hwnd) { return true; }
+    set_error(e::INVALID_WINDOW_HANDLE);
+    false
+}
+
+pub unsafe extern "win64" fn OpenClipboard(hwnd: HWND) -> BOOL {
+    let h = hwnd as usize;
+    if h != 0 && !valid_clipboard_window(h) { return FALSE; }
+    let tid = CLIPBOARD_THREAD.with(|thread| thread.0);
+    let mut st = clipboard_state().lock().unwrap();
+    if st.open_thread.is_some() && st.open_hwnd != h {
         set_error(5); // ERROR_ACCESS_DENIED
         return FALSE;
     }
+    if st.open_thread.is_none() {
+        sync_from_macos_if_changed(&mut st);
+        st.open_seq = CLIPBOARD_SEQ.load(Ordering::Acquire);
+    }
+    st.open_thread = Some(tid);
+    st.open_hwnd = h;
     TRUE
 }
 
 pub unsafe extern "win64" fn CloseClipboard() -> BOOL {
-    if !CLIPBOARD_OPEN.swap(false, Ordering::AcqRel) {
+    let mut st = clipboard_state().lock().unwrap();
+    if st.open_thread != Some(crate::teb::thread_id()) {
         set_error(ERROR_CLIPBOARD_NOT_OPEN);
         return FALSE;
     }
+    let notices = close_clipboard_locked(&mut st);
+    drop(st);
+    notices.deliver(false);
     TRUE
 }
 
 pub unsafe extern "win64" fn EmptyClipboard() -> BOOL {
-    if !CLIPBOARD_OPEN.load(Ordering::Acquire) {
+    let mut st = clipboard_state().lock().unwrap();
+    let tid = crate::teb::thread_id();
+    if st.open_thread != Some(tid) {
         set_error(ERROR_CLIPBOARD_NOT_OPEN);
         return FALSE;
     }
-    let mut st = clipboard_state().lock().unwrap();
+    let old_owner = std::mem::take(&mut st.owner);
+    if old_owner != 0 && window::exists(old_owner) {
+        drop(st);
+        message::send_message_timeout(old_owner, WM_DESTROYCLIPBOARD, 0, 0, 5000);
+        st = clipboard_state().lock().unwrap();
+        if st.open_thread != Some(tid) {
+            set_error(ERROR_CLIPBOARD_NOT_OPEN);
+            return FALSE;
+        }
+    }
     clear_all_formats(&mut st);
+    st.owner = st.open_hwnd;
     if let Some(cc) = crate::macos::clipboard_clear() {
         st.last_macos_change = Some(cc);
     }
     CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed);
     TRUE
+}
+
+pub unsafe extern "win64" fn GetClipboardOwner() -> HWND {
+    clipboard_state().lock().unwrap().owner as HWND
+}
+
+pub unsafe extern "win64" fn GetOpenClipboardWindow() -> HWND {
+    clipboard_state().lock().unwrap().open_hwnd as HWND
+}
+
+pub unsafe extern "win64" fn GetClipboardViewer() -> HWND {
+    clipboard_state().lock().unwrap().viewer as HWND
+}
+
+pub unsafe extern "win64" fn SetClipboardViewer(hwnd: HWND) -> HWND {
+    let h = hwnd as usize;
+    if h != 0 && !valid_clipboard_window(h) { return std::ptr::null_mut(); }
+    let mut st = clipboard_state().lock().unwrap();
+    let previous = std::mem::replace(&mut st.viewer, h);
+    let owner = st.owner;
+    drop(st);
+    if window::exists(h) { message::send_notify(h, WM_DRAWCLIPBOARD, owner, 0); }
+    previous as HWND
+}
+
+pub unsafe extern "win64" fn ChangeClipboardChain(hwnd: HWND, next: HWND) -> BOOL {
+    let (h, next) = (hwnd as usize, next as usize);
+    if h == 0 || !valid_clipboard_window(h) || (next != 0 && !valid_clipboard_window(next)) {
+        return FALSE;
+    }
+    let mut st = clipboard_state().lock().unwrap();
+    if st.viewer == h {
+        st.viewer = next;
+        return TRUE;
+    }
+    let viewer = st.viewer;
+    drop(st);
+    (viewer != 0 && message::send_message(viewer, WM_CHANGECBCHAIN, h, next as LPARAM) == 0) as BOOL
+}
+
+pub unsafe extern "win64" fn AddClipboardFormatListener(hwnd: HWND) -> BOOL {
+    if !valid_clipboard_window(hwnd as usize) { return FALSE; }
+    if !clipboard_state().lock().unwrap().listeners.insert(hwnd as usize) {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn RemoveClipboardFormatListener(hwnd: HWND) -> BOOL {
+    if !valid_clipboard_window(hwnd as usize) { return FALSE; }
+    if !clipboard_state().lock().unwrap().listeners.remove(&(hwnd as usize)) {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetUpdatedClipboardFormats(formats: *mut u32, count: u32, out: *mut u32) -> BOOL {
+    if out.is_null() { set_error(err::ERROR_NOACCESS); return FALSE; }
+    let mut st = clipboard_state().lock().unwrap();
+    sync_from_macos_if_changed(&mut st);
+    let needed = st.format_order.len();
+    out.write_unaligned(needed as u32);
+    if needed != 0 && formats.is_null() { set_error(err::ERROR_NOACCESS); return FALSE; }
+    if needed > count as usize { set_error(err::ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    for (i, &fmt) in st.format_order.iter().enumerate() { formats.add(i).write_unaligned(fmt); }
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetPriorityClipboardFormat(formats: *const u32, count: i32) -> i32 {
+    let mut st = clipboard_state().lock().unwrap();
+    sync_from_macos_if_changed(&mut st);
+    if st.formats.is_empty() { return 0; }
+    if formats.is_null() && count > 0 { set_error(err::ERROR_NOACCESS); return -1; }
+    for i in 0..count.max(0) as usize {
+        let fmt = formats.add(i).read_unaligned();
+        if st.formats.contains_key(&fmt) { return fmt as i32; }
+    }
+    -1
 }
 
 pub unsafe extern "win64" fn GetClipboardSequenceNumber() -> u32 {
@@ -2292,16 +2516,20 @@ pub unsafe extern "win64" fn CountClipboardFormats() -> i32 {
 }
 
 pub unsafe extern "win64" fn EnumClipboardFormats(prev: u32) -> u32 {
-    if !CLIPBOARD_OPEN.load(Ordering::Acquire) {
+    let mut st = clipboard_state().lock().unwrap();
+    if st.open_thread != Some(crate::teb::thread_id()) {
         set_error(ERROR_CLIPBOARD_NOT_OPEN);
         return 0;
     }
-    let mut st = clipboard_state().lock().unwrap();
+    set_error(0);
     if prev == 0 {
         sync_from_macos_if_changed(&mut st);
         st.formats.keys().next().copied().unwrap_or(0)
+    } else if st.formats.contains_key(&prev) {
+        st.formats.range((std::ops::Bound::Excluded(prev), std::ops::Bound::Unbounded))
+            .next().map(|(k, _)| *k).unwrap_or(0)
     } else {
-        st.formats.range((prev + 1)..).next().map(|(k, _)| *k).unwrap_or(0)
+        0
     }
 }
 
@@ -2314,55 +2542,72 @@ pub unsafe extern "win64" fn IsClipboardFormatAvailable(fmt: u32) -> BOOL {
 }
 
 pub unsafe extern "win64" fn GetClipboardData(fmt: u32) -> usize {
-    if !CLIPBOARD_OPEN.load(Ordering::Acquire) {
+    let mut st = clipboard_state().lock().unwrap();
+    if st.open_thread != Some(crate::teb::thread_id()) {
         set_error(ERROR_CLIPBOARD_NOT_OPEN);
         return 0;
     }
-    let mut st = clipboard_state().lock().unwrap();
     if matches!(fmt, CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT) {
         sync_from_macos_if_changed(&mut st);
     }
-    match st.formats.get(&fmt).copied() {
-        Some(h) => h,
-        None => {
-            set_error(1168); // ERROR_NOT_FOUND
-            0
-        }
-    }
+    let Some(&handle) = st.formats.get(&fmt) else {
+        set_error(1168); // ERROR_NOT_FOUND
+        return 0;
+    };
+    let owner = st.owner;
+    if handle != 0 || owner == 0 || !st.rendering.insert(fmt) { return handle; }
+    // A delayed format is materialized by its owner, which may reenter
+    // SetClipboardData. Never invoke the owner under the clipboard lock.
+    drop(st);
+    message::send_message_timeout(owner, WM_RENDERFORMAT, fmt as usize, 0, 5000);
+    let mut st = clipboard_state().lock().unwrap();
+    st.rendering.remove(&fmt);
+    st.formats.get(&fmt).copied().unwrap_or(0)
 }
 
 pub unsafe extern "win64" fn SetClipboardData(fmt: u32, h: usize) -> usize {
-    if !CLIPBOARD_OPEN.load(Ordering::Acquire) {
+    let mut st = clipboard_state().lock().unwrap();
+    if st.open_thread.is_none() || fmt == 0 {
         set_error(ERROR_CLIPBOARD_NOT_OPEN);
         return 0;
     }
     if h == 0 {
-        set_error(e::INVALID_PARAMETER);
+        if let Some(old) = st.formats.insert(fmt, 0) {
+            if old != 0 { release_unused_format(&mut st, fmt, old); }
+        } else {
+            st.format_order.push(fmt);
+        }
+        CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
-    let mut st = clipboard_state().lock().unwrap();
-    if let Some(old) = st.formats.insert(fmt, h) {
-        if old != h && st.owned_handles.contains(&old) && !st.formats.values().any(|&v| v == old) {
-            st.owned_handles.remove(&old);
-            let _ = crate::heap::free(old as *mut std::ffi::c_void);
-        }
-    }
-    if fmt == CF_UNICODETEXT {
-        let p = crate::kernel32::memory::GlobalLock(h as *mut std::ffi::c_void) as *const u16;
-        let s = read_wide_unaligned(p);
-        let _ = crate::kernel32::memory::GlobalUnlock(h as *mut std::ffi::c_void);
+    // Verify ownership can transfer before changing the previous format.
+    let valid = match clipboard_storage(fmt) {
+        ClipboardStorage::Global => crate::kernel32::memory::GlobalSize(h as HANDLE) != 0,
+        ClipboardStorage::Bitmap => crate::misc::gdi32::GetObjectType(h) == 7,
+        ClipboardStorage::Palette => crate::misc::gdi32::GetObjectType(h) == 5,
+        ClipboardStorage::Opaque => true,
+    };
+    if !valid { set_error(e::INVALID_PARAMETER); return 0; }
+    let decoded = if matches!(fmt, CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT) {
+        let Some(text) = read_clipboard_text(h, fmt == CF_UNICODETEXT) else {
+            set_error(e::INVALID_PARAMETER);
+            return 0;
+        };
+        Some(text)
+    } else {
+        None
+    };
+    insert_owned_format(&mut st, fmt, h);
+    if let Some(s) = decoded.as_deref().filter(|_| fmt == CF_UNICODETEXT) {
         let mut ansi = s.as_bytes().to_vec();
         ansi.push(0);
         let a_handle = alloc_clipboard_bytes(&ansi);
         insert_owned_format(&mut st, CF_TEXT, a_handle);
         insert_owned_format(&mut st, CF_OEMTEXT, a_handle);
-        if let Some(cc) = crate::macos::clipboard_set_text(win_to_macos_newlines(&s)) {
+        if let Some(cc) = crate::macos::clipboard_set_text(win_to_macos_newlines(s)) {
             st.last_macos_change = Some(cc);
         }
-    } else if fmt == CF_TEXT || fmt == CF_OEMTEXT {
-        let p = crate::kernel32::memory::GlobalLock(h as *mut std::ffi::c_void) as *const u8;
-        let s = crate::strings::from_ansi(p);
-        let _ = crate::kernel32::memory::GlobalUnlock(h as *mut std::ffi::c_void);
+    } else if let Some(s) = decoded.as_deref() {
         let mut wide = Vec::with_capacity((s.len() + 1) * 2);
         for u in s.encode_utf16().chain(std::iter::once(0u16)) {
             wide.extend_from_slice(&u.to_le_bytes());
@@ -2374,137 +2619,335 @@ pub unsafe extern "win64" fn SetClipboardData(fmt: u32, h: usize) -> usize {
         ansi.push(0);
         let a_handle = alloc_clipboard_bytes(&ansi);
         insert_owned_format(&mut st, other, a_handle);
-        if let Some(cc) = crate::macos::clipboard_set_text(win_to_macos_newlines(&s)) {
+        if let Some(cc) = crate::macos::clipboard_set_text(win_to_macos_newlines(s)) {
             st.last_macos_change = Some(cc);
         }
     }
-    CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed);
+    if !st.rendering.contains(&fmt) { CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed); }
     h
 }
 
 pub unsafe extern "win64" fn RegisterClipboardFormatW(name: LPCWSTR) -> u32 {
-    if name.is_null() {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let s = crate::strings::from_wide(name);
-    let mut st = clipboard_state().lock().unwrap();
-    for (&id, existing) in &st.custom_names {
-        if existing.eq_ignore_ascii_case(&s) {
-            return id;
-        }
-    }
-    let id = st.next_custom_id;
-    st.next_custom_id = (st.next_custom_id + 1).min(0xFFFF);
-    st.custom_names.insert(id, s);
-    id
+    RegisterWindowMessageW(name)
 }
 
 pub unsafe extern "win64" fn RegisterClipboardFormatA(name: LPCSTR) -> u32 {
-    if name.is_null() {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let w = crate::strings::to_wide_z(&crate::strings::from_ansi(name));
-    RegisterClipboardFormatW(w.as_ptr())
+    RegisterWindowMessageA(name)
 }
 
 pub unsafe extern "win64" fn GetClipboardFormatNameW(fmt: u32, buf: LPWSTR, max_count: i32) -> i32 {
-    if buf.is_null() || max_count <= 0 {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let st = clipboard_state().lock().unwrap();
-    let Some(name) = st.custom_names.get(&fmt) else {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    };
-    crate::strings::write_wide_trunc(name, buf, max_count as usize);
-    name.encode_utf16().count().min(max_count as usize - 1) as i32
+    if !(0xc000..=0xffff).contains(&fmt) { return 0; }
+    crate::kernel32::process::GlobalGetAtomNameW(fmt as u16, buf, max_count) as i32
 }
 
 pub unsafe extern "win64" fn GetClipboardFormatNameA(fmt: u32, buf: LPSTR, max_count: i32) -> i32 {
-    if buf.is_null() || max_count <= 0 {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let st = clipboard_state().lock().unwrap();
-    let Some(name) = st.custom_names.get(&fmt) else {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    };
-    crate::strings::write_ansi_trunc(name, buf, max_count as usize);
-    name.len().min(max_count as usize - 1) as i32
+    if !(0xc000..=0xffff).contains(&fmt) { return 0; }
+    crate::kernel32::process::GlobalGetAtomNameA(fmt as u16, buf, max_count) as i32
 }
 
 // ---------------------------------------------------------------------------
 // DPI awareness (always per-monitor aware v2; see the Retina policy)
 // ---------------------------------------------------------------------------
 
-const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+// DPI contexts adapted from Wine 12.0-rc2 include/ntuser.h,
+// dlls/user32/sysparams.c and dlls/win32u/sysparams.c.
+// Copyright 1994 Alexandre Julliard and the Wine authors, LGPL-2.1-or-later.
+// Zero means the guest has not made its one allowed process selection.
+// Keep the runtime's existing backing-pixel default (per-monitor v2).
+const DPI_PROCESS: u32 = 0x8000_0000;
+const DPI_GDI_SCALED: u32 = 0x4000_0000;
+const DPI_UNAWARE: u32 = (96 << 8) | 0x10;
+const DPI_PER_MONITOR_V2: u32 = 0x22;
+static PROCESS_DPI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+thread_local! {
+    static THREAD_DPI: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static DPI_HOSTING: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+fn process_dpi_context() -> u32 {
+    match PROCESS_DPI.load(Ordering::Acquire) {
+        0 => DPI_PER_MONITOR_V2,
+        ctx => ctx,
+    }
+}
+
+pub(super) fn thread_dpi_context() -> u32 {
+    THREAD_DPI.with(|slot| match slot.get() {
+        0 => process_dpi_context(),
+        ctx => ctx,
+    })
+}
+
+pub(super) fn thread_dpi_hosting() -> i32 {
+    DPI_HOSTING.with(|slot| slot.get())
+}
+
+fn dpi_context_bits(context: isize) -> u32 {
+    match context {
+        -1 => DPI_UNAWARE,
+        -2 => (window::dpi() << 8) | 0x11,
+        -3 => 0x12,
+        -4 => DPI_PER_MONITOR_V2,
+        -5 => DPI_UNAWARE | DPI_GDI_SCALED,
+        _ => context as u32,
+    }
+}
+
+fn valid_dpi_bits(bits: u32, setting: bool) -> bool {
+    let ctx = bits & !DPI_PROCESS;
+    match ctx {
+        DPI_UNAWARE | 0x4000_6010 | 0x12 | DPI_PER_MONITOR_V2 => true,
+        _ if ctx & !0x0001_ff00 == 0x11 => !setting || ctx >> 8 == window::dpi(),
+        _ => false,
+    }
+}
+
+pub unsafe extern "win64" fn GetAwarenessFromDpiAwarenessContext(context: isize) -> i32 {
+    let bits = dpi_context_bits(context);
+    if valid_dpi_bits(bits, false) { (bits & 0xf) as i32 } else { -1 }
+}
+
+pub unsafe extern "win64" fn GetDpiFromDpiAwarenessContext(context: isize) -> u32 {
+    let bits = dpi_context_bits(context);
+    if valid_dpi_bits(bits, false) { (bits >> 8) & 0x1ff } else { 0 }
+}
+
+pub unsafe extern "win64" fn IsValidDpiAwarenessContext(context: isize) -> BOOL {
+    valid_dpi_bits(dpi_context_bits(context), false) as BOOL
+}
 
 pub unsafe extern "win64" fn SetProcessDPIAware() -> BOOL {
-    TRUE
+    SetProcessDpiAwarenessContext(-2)
 }
 
 pub unsafe extern "win64" fn IsProcessDPIAware() -> BOOL {
+    (thread_dpi_context() & 0xf != 0) as BOOL
+}
+
+pub unsafe extern "win64" fn SetProcessDpiAwarenessContext(context: isize) -> BOOL {
+    let bits = dpi_context_bits(context);
+    if !valid_dpi_bits(bits, true) {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if PROCESS_DPI.compare_exchange(0, bits & !DPI_PROCESS, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        set_error(err::ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     TRUE
 }
 
-pub unsafe extern "win64" fn SetProcessDpiAwarenessContext(_ctx: isize) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetThreadDpiAwarenessContext(_ctx: isize) -> isize {
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+pub unsafe extern "win64" fn SetThreadDpiAwarenessContext(context: isize) -> isize {
+    let bits = dpi_context_bits(context);
+    if !valid_dpi_bits(bits, true) {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
+    // A PROCESS-tagged token restores inheritance, even if the process
+    // switched awareness between the save and the restore.
+    let next = if bits & DPI_PROCESS != 0 { 0 } else { bits };
+    THREAD_DPI.with(|slot| match slot.replace(next) {
+        0 => (process_dpi_context() | DPI_PROCESS) as isize,
+        old => old as isize,
+    })
 }
 
 pub unsafe extern "win64" fn GetThreadDpiAwarenessContext() -> isize {
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    thread_dpi_context() as isize
 }
 
-pub unsafe extern "win64" fn GetWindowDpiAwarenessContext(_hwnd: HWND) -> isize {
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+pub unsafe extern "win64" fn GetWindowDpiAwarenessContext(hwnd: HWND) -> isize {
+    if hwnd as usize == window::DESKTOP_HWND {
+        return DPI_PER_MONITOR_V2 as isize;
+    }
+    let Some(w) = window::get(hwnd as usize) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return 0;
+    };
+    w.dpi_context as isize
 }
 
 pub unsafe extern "win64" fn AreDpiAwarenessContextsEqual(a: isize, b: isize) -> BOOL {
-    (a == b) as BOOL
+    let (a, b) = (dpi_context_bits(a), dpi_context_bits(b));
+    (valid_dpi_bits(a, false) && valid_dpi_bits(b, false) && (a & !DPI_PROCESS) == (b & !DPI_PROCESS)) as BOOL
 }
 
-pub unsafe extern "win64" fn EnableNonClientDpiScaling(_hwnd: HWND) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn GetSystemDpiForProcess(_hprocess: HANDLE) -> u32 {
-    window::dpi()
-}
-
-pub unsafe extern "win64" fn GetDpiForMonitor(hmonitor: usize, dpi_type: i32, dpi_x: *mut u32, dpi_y: *mut u32) -> HRESULT {
-    if dpi_x.is_null() || dpi_y.is_null() || !(0..=2).contains(&dpi_type) || hmonitor == 0 {
-        return E_INVALIDARG;
+pub unsafe extern "win64" fn GetDpiAwarenessContextForProcess(process: HANDLE) -> isize {
+    if !process.is_null() {
+        let pid = crate::kernel32::process::GetProcessId(process);
+        if pid == 0 {
+            return 0;
+        }
+        if pid != crate::kernel32::process::GetCurrentProcessId() {
+            set_error(err::ERROR_ACCESS_DENIED);
+            return 0;
+        }
     }
-    let Some(d) = super::monitor::dpi_for_monitor(hmonitor) else {
-        return E_INVALIDARG;
-    };
-    dpi_x.write_unaligned(d);
-    dpi_y.write_unaligned(d);
-    S_OK
+    process_dpi_context() as isize
 }
 
-pub unsafe extern "win64" fn GetProcessDpiAwareness(_hprocess: HANDLE, value: *mut i32) -> HRESULT {
+pub unsafe extern "win64" fn SetProcessDpiAwarenessInternal(value: i32) -> BOOL {
+    if !(0..=2).contains(&value) {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    SetProcessDpiAwarenessContext(-1 - value as isize)
+}
+
+pub unsafe extern "win64" fn GetProcessDpiAwarenessInternal(process: HANDLE, value: *mut i32) -> BOOL {
     if value.is_null() {
-        return E_INVALIDARG;
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
     }
-    *value = 2; // PROCESS_PER_MONITOR_DPI_AWARE
-    S_OK
+    let context = GetDpiAwarenessContextForProcess(process);
+    if context == 0 {
+        return FALSE;
+    }
+    value.write_unaligned((context & 0xf) as i32);
+    TRUE
 }
 
-pub unsafe extern "win64" fn EnumChildWindows(
-    _hwnd_parent: HWND,
-    _enum_func: usize,
-    _lparam: LPARAM,
-) -> BOOL {
+fn dpi_hresult(ok: BOOL) -> HRESULT {
+    if ok != FALSE {
+        S_OK
+    } else {
+        (0x8007_0000u32 | (crate::teb::last_error() & 0xffff)) as HRESULT
+    }
+}
+
+pub unsafe extern "win64" fn GetProcessDpiAwareness(process: HANDLE, value: *mut i32) -> HRESULT {
+    dpi_hresult(GetProcessDpiAwarenessInternal(process, value))
+}
+
+pub unsafe extern "win64" fn SetProcessDpiAwareness(value: i32) -> HRESULT {
+    dpi_hresult(SetProcessDpiAwarenessInternal(value))
+}
+
+pub unsafe extern "win64" fn SetThreadDpiHostingBehavior(value: i32) -> i32 {
+    if !(0..=1).contains(&value) {
+        set_error(e::INVALID_PARAMETER);
+        return -1;
+    }
+    DPI_HOSTING.with(|slot| slot.replace(value))
+}
+
+pub unsafe extern "win64" fn GetThreadDpiHostingBehavior() -> i32 {
+    thread_dpi_hosting()
+}
+
+pub unsafe extern "win64" fn GetWindowDpiHostingBehavior(hwnd: HWND) -> i32 {
+    if hwnd as usize == window::DESKTOP_HWND {
+        return 0;
+    }
+    let Some(w) = window::get(hwnd as usize) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return -1;
+    };
+    w.dpi_hosting
+}
+
+pub unsafe extern "win64" fn EnableNonClientDpiScaling(hwnd: HWND) -> BOOL {
+    if !window::exists(hwnd as usize) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    // The runtime applies native non-client insets to per-monitor windows.
+    if GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) != 2 {
+        set_error(err::ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
     TRUE
+}
+
+pub unsafe extern "win64" fn GetSystemDpiForProcess(process: HANDLE) -> u32 {
+    let ctx = GetDpiAwarenessContextForProcess(process);
+    if ctx == 0 { 0 } else if ctx & 0xf == 0 { 96 } else { window::dpi() }
+}
+
+pub unsafe extern "win64" fn GetDpiForMonitorInternal(
+    monitor: usize, kind: i32, x: *mut u32, y: *mut u32,
+) -> BOOL {
+    if !(0..=2).contains(&kind) {
+        set_error(err::ERROR_BAD_ARGUMENTS);
+        return FALSE;
+    }
+    if x.is_null() || y.is_null() {
+        set_error(err::ERROR_INVALID_ADDRESS);
+        return FALSE;
+    }
+    let Some(physical) = super::monitor::dpi_for_monitor(monitor) else {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    };
+    let dpi = match thread_dpi_context() & 0xf {
+        0 => 96,
+        1 => window::dpi(),
+        _ => physical,
+    };
+    x.write_unaligned(dpi);
+    y.write_unaligned(dpi);
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetDpiForMonitor(monitor: usize, kind: i32, x: *mut u32, y: *mut u32) -> HRESULT {
+    dpi_hresult(GetDpiForMonitorInternal(monitor, kind, x, y))
+}
+
+pub(super) fn descendant_windows(parent: usize) -> Vec<usize> {
+    // Capture descendants before calling guest code. Reentrant callbacks
+    // may destroy windows or add children and must never hold a table lock.
+    let mut pending = vec![parent];
+    let mut seen = std::collections::HashSet::new();
+    let mut children = Vec::new();
+    while let Some(hwnd) = pending.pop() {
+        if !seen.insert(hwnd) {
+            continue;
+        }
+        if hwnd != parent {
+            children.push(hwnd);
+        }
+        pending.extend(window::children_of(hwnd).into_iter().rev());
+    }
+    children
+}
+
+pub unsafe extern "win64" fn EnumChildWindows(parent: HWND, callback: usize, param: LPARAM) -> BOOL {
+    if callback == 0 {
+        return FALSE;
+    }
+    if parent.is_null() {
+        return window::EnumWindows(callback, param);
+    }
+    if !window::exists(parent as usize) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    for child in descendant_windows(parent as usize) {
+        if window::exists(child) && crate::call_guest8(callback, child as u64, param as u64, 0, 0, 0, 0, 0, 0) as BOOL == FALSE {
+            return FALSE;
+        }
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn EnumDesktopWindows(desktop: usize, callback: usize, param: LPARAM) -> BOOL {
+    if desktop != 0 && desktop != DESKTOP_HANDLE {
+        set_error(crate::types::err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    window::EnumWindows(callback, param)
+}
+
+pub unsafe extern "win64" fn SetLastErrorEx(code: u32, _kind: u32) {
+    set_error(code);
+}
+
+pub unsafe extern "win64" fn IsWinEventHookInstalled(event: u32) -> BOOL {
+    WIN_EVENT_HOOKS.lock().unwrap().iter().any(|h| (h.event_min..=h.event_max).contains(&event)) as BOOL
+}
+
+pub unsafe extern "win64" fn NotifyWinEvent(event: u32, hwnd: HWND, object: i32, child: i32) {
+    dispatch_win_event(event, hwnd as usize, object, child);
 }
 
 pub unsafe extern "win64" fn AllowSetForegroundWindow(_pid: u32) -> BOOL {
@@ -2520,12 +2963,268 @@ pub unsafe extern "win64" fn CharLowerBuffW(lpsz: LPWSTR, cch_length: u32) -> u3
         return 0;
     }
     for i in 0..cch_length as usize {
-        let ch = *lpsz.add(i);
-        if (b'A' as u16..=b'Z' as u16).contains(&ch) {
-            *lpsz.add(i) = ch + 32;
-        }
+        let p = lpsz.add(i);
+        p.write_unaligned(lowercase_utf16_unit(p.read_unaligned()));
     }
     cch_length
+}
+
+// Character and buffer contracts adapted from Wine 12.0-rc2
+// dlls/kernelbase/string.c (Copyright 2019 Nikolay Sivov for CodeWeavers)
+// and dlls/user32/lstr.c (Copyright 1993 Yngvi Sigurjonsson, 1996 Alexandre
+// Julliard and Marcus Meissner). LGPL-2.1-or-later.
+fn lowercase_utf16_unit(unit: u16) -> u16 {
+    let Some(ch) = char::from_u32(unit.into()) else { return unit };
+    let mut iter = ch.to_lowercase();
+    match (iter.next(), iter.next()) {
+        (Some(c), None) if c.len_utf16() == 1 => c as u16,
+        _ => unit,
+    }
+}
+
+pub unsafe extern "win64" fn CharLowerW(text: LPWSTR) -> LPWSTR {
+    if text as usize <= 0xffff {
+        return lowercase_utf16_unit(text as usize as u16) as usize as LPWSTR;
+    }
+    CharLowerBuffW(text, crate::strings::wcslen(text) as u32);
+    text
+}
+
+unsafe fn case_ansi(text: LPSTR, count: u32, upper: bool) -> u32 {
+    if text.is_null() || count == 0 {
+        return 0;
+    }
+    let bytes = std::slice::from_raw_parts(text, count as usize);
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        set_error(crate::types::err::ERROR_NO_UNICODE_TRANSLATION);
+        return 0;
+    };
+    let map = if upper { uppercase_utf16_unit } else { lowercase_utf16_unit };
+    let units = s.encode_utf16().map(map).collect::<Vec<_>>();
+    let result = String::from_utf16_lossy(&units);
+    if result.len() > count as usize {
+        set_error(crate::types::err::ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(result.as_ptr(), text, result.len());
+    result.len() as u32
+}
+
+pub unsafe extern "win64" fn CharLowerBuffA(text: LPSTR, count: u32) -> u32 {
+    case_ansi(text, count, false)
+}
+
+pub unsafe extern "win64" fn CharUpperBuffA(text: LPSTR, count: u32) -> u32 {
+    case_ansi(text, count, true)
+}
+
+unsafe fn case_string_ansi(text: LPSTR, upper: bool) -> LPSTR {
+    if text as usize <= 0xffff {
+        let mut byte = text as usize as u8;
+        if byte.is_ascii() {
+            byte = if upper { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() };
+        }
+        return byte as usize as LPSTR;
+    }
+    let len = crate::strings::strlen(text);
+    if let Ok(n) = u32::try_from(len) {
+        let written = case_ansi(text, n, upper);
+        if written != 0 {
+            text.add(written as usize).write(0);
+        }
+    }
+    text
+}
+
+pub unsafe extern "win64" fn CharUpperA(text: LPSTR) -> LPSTR {
+    case_string_ansi(text, true)
+}
+
+pub unsafe extern "win64" fn CharLowerA(text: LPSTR) -> LPSTR {
+    case_string_ansi(text, false)
+}
+
+pub unsafe extern "win64" fn CharNextExA(cp: u16, current: LPCSTR, _flags: u32) -> LPSTR {
+    if current.is_null() || current.read() == 0 {
+        return current.cast_mut();
+    }
+    let dbcs = crate::kernel32::string::IsDBCSLeadByteEx(cp.into(), current.read()) != FALSE;
+    current.add(if dbcs && current.add(1).read() != 0 { 2 } else { 1 }).cast_mut()
+}
+
+pub unsafe extern "win64" fn CharNextA(current: LPCSTR) -> LPSTR {
+    CharNextExA(0, current, 0)
+}
+
+pub unsafe extern "win64" fn CharPrevExA(cp: u16, start: LPCSTR, current: LPCSTR, _flags: u32) -> LPSTR {
+    if start.is_null() || current <= start {
+        return current.cast_mut();
+    }
+    let pair = current as usize - start as usize >= 2
+        && crate::kernel32::string::IsDBCSLeadByteEx(cp.into(), current.sub(2).read()) != FALSE;
+    current.sub(if pair { 2 } else { 1 }).cast_mut()
+}
+
+pub unsafe extern "win64" fn CharPrevA(start: LPCSTR, current: LPCSTR) -> LPSTR {
+    CharPrevExA(0, start, current, 0)
+}
+
+pub unsafe extern "win64" fn CharNextW(current: LPCWSTR) -> LPWSTR {
+    if current.is_null() || current.read_unaligned() == 0 {
+        current.cast_mut()
+    } else {
+        current.add(1).cast_mut()
+    }
+}
+
+pub unsafe extern "win64" fn CharPrevW(start: LPCWSTR, current: LPCWSTR) -> LPWSTR {
+    if start.is_null() || current <= start {
+        current.cast_mut()
+    } else {
+        current.sub(1).cast_mut()
+    }
+}
+
+// Use the same CT_CTYPE1 data as GetStringType. A single non-ASCII
+// byte is never a complete character with the runtime's UTF-8 ACP.
+unsafe fn char_has_type(ch: u16, mask: u16) -> BOOL {
+    let mut bits = 0;
+    crate::kernel32::string::GetStringTypeW(1, &ch, 1, &mut bits);
+    (bits & mask != 0) as BOOL
+}
+
+pub unsafe extern "win64" fn IsCharAlphaW(ch: u16) -> BOOL {
+    char_has_type(ch, 0x0100)
+}
+
+pub unsafe extern "win64" fn IsCharAlphaA(ch: u8) -> BOOL {
+    (ch.is_ascii() && IsCharAlphaW(ch.into()) != FALSE) as BOOL
+}
+
+pub unsafe extern "win64" fn IsCharAlphaNumericW(ch: u16) -> BOOL {
+    char_has_type(ch, 0x0100 | 0x0004)
+}
+
+pub unsafe extern "win64" fn IsCharAlphaNumericA(ch: u8) -> BOOL {
+    (ch.is_ascii() && IsCharAlphaNumericW(ch.into()) != FALSE) as BOOL
+}
+
+pub unsafe extern "win64" fn IsCharLowerW(ch: u16) -> BOOL {
+    char_has_type(ch, 0x0002)
+}
+
+pub unsafe extern "win64" fn IsCharLowerA(ch: u8) -> BOOL {
+    (ch.is_ascii() && IsCharLowerW(ch.into()) != FALSE) as BOOL
+}
+
+pub unsafe extern "win64" fn IsCharUpperW(ch: u16) -> BOOL {
+    char_has_type(ch, 0x0001)
+}
+
+pub unsafe extern "win64" fn IsCharUpperA(ch: u8) -> BOOL {
+    (ch.is_ascii() && IsCharUpperW(ch.into()) != FALSE) as BOOL
+}
+
+unsafe fn transcode_ansi(src: LPCSTR, dst: LPSTR, count: u32, from: u32, to: u32) -> BOOL {
+    if src.is_null() || dst.is_null() {
+        return FALSE;
+    }
+    // The process can use identical ANSI and OEM pages. In that case all
+    // bytes, including embedded NUL and incomplete sequences, are preserved.
+    if from == to {
+        std::ptr::copy(src, dst, count as usize);
+        return TRUE;
+    }
+    let input = std::slice::from_raw_parts(src, count as usize);
+    let result = crate::kernel32::string::decode_cp_to_utf16(from, input)
+        .and_then(|units| crate::kernel32::string::encode_utf16_to_cp(to, &units, None));
+    match result {
+        Ok((bytes, _)) if bytes.len() <= count as usize => {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            TRUE
+        }
+        other => {
+            set_error(other.err().unwrap_or(crate::types::err::ERROR_INSUFFICIENT_BUFFER));
+            FALSE
+        }
+    }
+}
+
+pub unsafe extern "win64" fn CharToOemBuffA(src: LPCSTR, dst: LPSTR, count: u32) -> BOOL {
+    use crate::kernel32::string::{GetACP, GetOEMCP};
+    transcode_ansi(src, dst, count, GetACP(), GetOEMCP())
+}
+
+pub unsafe extern "win64" fn OemToCharBuffA(src: LPCSTR, dst: LPSTR, count: u32) -> BOOL {
+    use crate::kernel32::string::{GetACP, GetOEMCP};
+    transcode_ansi(src, dst, count, GetOEMCP(), GetACP())
+}
+
+pub unsafe extern "win64" fn CharToOemBuffW(src: LPCWSTR, dst: LPSTR, count: u32) -> BOOL {
+    if src.is_null() || dst.is_null() || src.cast::<u8>() == dst.cast_const() || count > i32::MAX as u32 {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if count == 0 {
+        return TRUE;
+    }
+    // As in Wine the destination has at most two bytes per input unit.
+    // UTF-8 can exceed that bound. Fail without writing a partial sequence.
+    let units = (0..count as usize).map(|i| src.add(i).read_unaligned()).collect::<Vec<_>>();
+    let bytes = String::from_utf16_lossy(&units);
+    if bytes.len() > count as usize * 2 {
+        set_error(crate::types::err::ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+    TRUE
+}
+
+pub unsafe extern "win64" fn OemToCharBuffW(src: LPCSTR, dst: LPWSTR, count: u32) -> BOOL {
+    if src.is_null() || dst.is_null() || src == dst.cast::<u8>().cast_const() || count > i32::MAX as u32 {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if count == 0 {
+        return TRUE;
+    }
+    let text = String::from_utf8_lossy(std::slice::from_raw_parts(src, count as usize));
+    // Snapshot the source first in case the caller provided overlapping buffers.
+    let units = text.encode_utf16().collect::<Vec<_>>();
+    std::ptr::copy_nonoverlapping(units.as_ptr().cast::<u8>(), dst.cast(), units.len() * 2);
+    TRUE
+}
+
+pub unsafe extern "win64" fn CharToOemA(src: LPCSTR, dst: LPSTR) -> BOOL {
+    if src.is_null() || dst.is_null() {
+        return FALSE;
+    }
+    let Ok(count) = u32::try_from(crate::strings::strlen(src) + 1) else { return FALSE };
+    CharToOemBuffA(src, dst, count)
+}
+
+pub unsafe extern "win64" fn OemToCharA(src: LPCSTR, dst: LPSTR) -> BOOL {
+    if src.is_null() || dst.is_null() {
+        return FALSE;
+    }
+    let Ok(count) = u32::try_from(crate::strings::strlen(src) + 1) else { return FALSE };
+    OemToCharBuffA(src, dst, count)
+}
+
+pub unsafe extern "win64" fn CharToOemW(src: LPCWSTR, dst: LPSTR) -> BOOL {
+    if src.is_null() || dst.is_null() {
+        return FALSE;
+    }
+    let Ok(count) = u32::try_from(crate::strings::wcslen(src) + 1) else { return FALSE };
+    CharToOemBuffW(src, dst, count)
+}
+
+pub unsafe extern "win64" fn OemToCharW(src: LPCSTR, dst: LPWSTR) -> BOOL {
+    if src.is_null() || dst.is_null() {
+        return FALSE;
+    }
+    let Ok(count) = u32::try_from(crate::strings::strlen(src) + 1) else { return FALSE };
+    OemToCharBuffW(src, dst, count)
 }
 
 /// Win32 `wsprintfA` / `wsprintfW` output buffer limit (1024 characters including NUL).
@@ -2535,10 +3234,14 @@ unsafe extern "win64" fn wsprintf_a_impl(args: *const u64) -> i32 {
     let mut va = crate::va::VaList::new(args as *const u8);
     let out = va.next_ptr::<u8>();
     let fmt = va.next_ptr::<u8>() as *const u8;
+    wvsprintfA(out, fmt, va.as_ptr())
+}
+
+pub unsafe extern "win64" fn wvsprintfA(out: LPSTR, fmt: LPCSTR, args: *const u8) -> i32 {
     if out.is_null() || fmt.is_null() {
         return 0;
     }
-    let Some(bytes) = crate::ucrt::printf::format_narrow_va(fmt, va.as_ptr()) else {
+    let Some(bytes) = crate::ucrt::printf::format_narrow_va(fmt, args) else {
         std::ptr::write_unaligned(out, 0);
         return 0;
     };
@@ -2554,10 +3257,14 @@ unsafe extern "win64" fn wsprintf_w_impl(args: *const u64) -> i32 {
     let mut va = crate::va::VaList::new(args as *const u8);
     let out = va.next_ptr::<u16>();
     let fmt = va.next_ptr::<u16>() as *const u16;
+    wvsprintfW(out, fmt, va.as_ptr())
+}
+
+pub unsafe extern "win64" fn wvsprintfW(out: LPWSTR, fmt: LPCWSTR, args: *const u8) -> i32 {
     if out.is_null() || fmt.is_null() {
         return 0;
     }
-    let Some(units) = crate::ucrt::printf::format_wide_va(fmt, va.as_ptr()) else {
+    let Some(units) = crate::ucrt::printf::format_wide_va(fmt, args) else {
         std::ptr::write_unaligned(out, 0);
         return 0;
     };
@@ -2571,18 +3278,6 @@ unsafe extern "win64" fn wsprintf_w_impl(args: *const u64) -> i32 {
 
 win64_varargs_thunk!(wsprintfA => wsprintf_a_impl);
 win64_varargs_thunk!(wsprintfW => wsprintf_w_impl);
-
-pub unsafe extern "win64" fn SetProcessDpiAwareness(_value: i32) -> HRESULT {
-    S_OK
-}
-
-pub unsafe extern "win64" fn GetWindowDpiHostingBehavior(_hwnd: HWND) -> i32 {
-    0 // DPI_HOSTING_BEHAVIOR_DEFAULT
-}
-
-pub unsafe extern "win64" fn GetThreadDpiHostingBehavior() -> i32 {
-    0 // DPI_HOSTING_BEHAVIOR_DEFAULT
-}
 
 pub unsafe extern "win64" fn GetLastActivePopup(hwnd: HWND) -> HWND {
     hwnd
@@ -2645,6 +3340,33 @@ pub unsafe extern "win64" fn MessageBoxW(_hwnd: HWND, text: LPCWSTR, caption: LP
 
 pub unsafe extern "win64" fn MessageBoxA(_hwnd: HWND, text: LPCSTR, caption: LPCSTR, ty: u32) -> i32 {
     message_box(crate::strings::from_ansi_opt(text), crate::strings::from_ansi_opt(caption), ty)
+}
+
+/// ANSI resource strings use the low word of the resource ID and a
+/// zero-sized ANSI output buffer returns -1 (Wine 12.0-rc2 kernelbase/string.c).
+pub unsafe extern "win64" fn LoadStringA(instance: HINSTANCE, id: u32, out: LPSTR, cap: i32) -> i32 {
+    if cap == 0 {
+        return -1;
+    }
+    if out.is_null() || cap < 0 {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
+    let mut resource: LPCWSTR = std::ptr::null();
+    let len = LoadStringW(instance, id & 0xffff, (&mut resource as *mut LPCWSTR).cast(), 0);
+    if len <= 0 || resource.is_null() {
+        out.write(0);
+        return 0;
+    }
+    let units = (0..len as usize).map(|i| resource.add(i).read_unaligned()).collect::<Vec<_>>();
+    let s = String::from_utf16_lossy(&units);
+    let mut n = s.len().min(cap as usize - 1);
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    std::ptr::copy_nonoverlapping(s.as_ptr(), out, n);
+    out.add(n).write(0);
+    n as i32
 }
 
 const RT_STRING: usize = 6;
@@ -2909,149 +3631,13 @@ unsafe fn wrap_paragraph_wordbreak(hdc: usize, para: &[u16], max_w: i32) -> Opti
     Some(out)
 }
 
-pub unsafe extern "win64" fn DrawTextW(
-    hdc: usize,
-    lpch_text: LPCWSTR,
-    cch_text: i32,
-    lprc: *mut RECT,
-    format: u32,
-) -> i32 {
-    if hdc == 0 || lprc.is_null() || (lpch_text.is_null() && cch_text != 0) {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    // Verify the DC is valid and obtain the baseline font height.
-    let mut empty_sz = crate::misc::gdi32::SIZE { cx: 0, cy: 0 };
-    if crate::misc::gdi32::GetTextExtentPoint32W(hdc, std::ptr::null(), 0, &mut empty_sz) == FALSE {
-        return 0;
-    }
-    if cch_text == 0 {
-        return 0;
-    }
-
-    let mut raw_units: Vec<u16> = Vec::new();
-    if cch_text < 0 {
-        let mut i = 0usize;
-        loop {
-            let u = lpch_text.add(i).read_unaligned();
-            if u == 0 {
-                break;
-            }
-            raw_units.push(u);
-            i += 1;
-        }
-    } else {
-        for i in 0..(cch_text as usize) {
-            let u = lpch_text.add(i).read_unaligned();
-            if u == 0 {
-                break;
-            }
-            raw_units.push(u);
-        }
-    }
-
-    if raw_units.is_empty() {
-        if (format & DT_CALCRECT) != 0 {
-            let mut rc = lprc.read_unaligned();
-            rc.right = rc.left;
-            rc.bottom = rc.top;
-            lprc.write_unaligned(rc);
-        }
-        return 0;
-    }
-
-    // Strip single '&' mnemonic prefixes unless DT_NOPREFIX is set ("&&" -> "&").
-    let units: Vec<u16> = if (format & DT_NOPREFIX) != 0 {
-        raw_units
-    } else {
-        let mut out = Vec::with_capacity(raw_units.len());
-        let mut idx = 0usize;
-        while idx < raw_units.len() {
-            if raw_units[idx] == b'&' as u16 {
-                if idx + 1 < raw_units.len() && raw_units[idx + 1] == b'&' as u16 {
-                    out.push(b'&' as u16);
-                    idx += 2;
-                } else {
-                    idx += 1;
-                }
-            } else {
-                out.push(raw_units[idx]);
-                idx += 1;
-            }
-        }
-        out
-    };
-
-    let mut lines: Vec<Vec<u16>> = Vec::new();
-    if (format & DT_SINGLELINE) != 0 {
-        lines.push(units);
-    } else {
-        let mut cur = Vec::new();
-        let mut idx = 0usize;
-        while idx < units.len() {
-            match units[idx] {
-                0x000D => {
-                    lines.push(std::mem::take(&mut cur));
-                    if idx + 1 < units.len() && units[idx + 1] == 0x000A {
-                        idx += 2;
-                    } else {
-                        idx += 1;
-                    }
-                }
-                0x000A => {
-                    lines.push(std::mem::take(&mut cur));
-                    idx += 1;
-                }
-                ch => {
-                    cur.push(ch);
-                    idx += 1;
-                }
-            }
-        }
-        lines.push(cur);
-    }
-
-    let mut rc = lprc.read_unaligned();
-    let wrap_w = rc.right.saturating_sub(rc.left);
-    if (format & DT_WORDBREAK) != 0 && (format & DT_SINGLELINE) == 0 && wrap_w > 0 {
-        let mut wrapped = Vec::with_capacity(lines.len());
-        for para in &lines {
-            let Some(mut wlines) = wrap_paragraph_wordbreak(hdc, para, wrap_w) else {
-                return 0;
-            };
-            wrapped.append(&mut wlines);
-        }
-        lines = wrapped;
-    }
-
-    let mut max_w = 0i32;
-    let mut total_h = 0i32;
-    let mut measured: Vec<(String, i32, i32)> = Vec::with_capacity(lines.len());
-    for line in &lines {
-        let mut sz = crate::misc::gdi32::SIZE { cx: 0, cy: 0 };
-        let ptr = if line.is_empty() { std::ptr::null() } else { line.as_ptr() };
-        if crate::misc::gdi32::GetTextExtentPoint32W(hdc, ptr, line.len() as i32, &mut sz) == FALSE {
-            return 0;
-        }
-        max_w = max_w.max(sz.cx);
-        total_h = total_h.saturating_add(sz.cy);
-        measured.push((String::from_utf16_lossy(line), sz.cx, sz.cy));
-    }
-
-    if (format & DT_CALCRECT) != 0 {
-        rc.right = rc.left.saturating_add(max_w);
-        rc.bottom = rc.top.saturating_add(total_h);
-        lprc.write_unaligned(rc);
-        return total_h;
-    }
-
-    let line_refs: Vec<(&str, i32, i32)> = measured.iter().map(|(s, w, h)| (s.as_str(), *w, *h)).collect();
-    if !crate::misc::gdi32::draw_text_lines(hdc, &line_refs, rc.left, rc.top, rc.right, rc.bottom, format) {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    total_h
-}
+mod text;
+// @exports DrawTextA DrawTextW DrawTextExA DrawTextExW
+// @exports GetTabbedTextExtentA GetTabbedTextExtentW TabbedTextOutA TabbedTextOutW
+pub use self::text::{
+    DrawTextA, DrawTextW, DrawTextExA, DrawTextExW,
+    GetTabbedTextExtentA, GetTabbedTextExtentW, TabbedTextOutA, TabbedTextOutW,
+};
 
 pub unsafe extern "win64" fn DrawFrameControl(
     hdc: usize,
@@ -3091,13 +3677,147 @@ pub unsafe extern "win64" fn GetProcessUIContextInformation(
 }
 
 #[cfg(test)]
-pub(crate) fn set_force_defer_guest_hooks(defer: bool) {
-    FORCE_DEFER_GUEST_HOOKS.store(defer, Ordering::Release);
-}
-
-#[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::user32) fn set_force_defer_guest_hooks(defer: bool) {
+        FORCE_DEFER_GUEST_HOOKS.store(defer, Ordering::Release);
+    }
+
+    unsafe fn read_wide_unaligned(p: *const u16) -> String {
+        String::from_utf16_lossy(&crate::strings::wide_vec_unaligned(p))
+    }
+
+    #[test]
+    fn clipboard_reads_are_bounded_and_release_movable_handles() {
+        use crate::kernel32::memory::{GlobalFree, GlobalLock, GlobalUnlock};
+        unsafe {
+            let h = alloc_clipboard_bytes(&[b'A', 0, b'B', 0, 0, 0]);
+            assert_ne!(h, 0);
+            assert_eq!(read_clipboard_text(h, true).as_deref(), Some("AB"));
+            assert_eq!(read_clipboard_text(h, false).as_deref(), Some("A"));
+            assert!(!GlobalLock(h as HANDLE).is_null());
+            assert_eq!(GlobalUnlock(h as HANDLE), FALSE);
+            assert!(GlobalFree(h as HANDLE).is_null());
+        }
+    }
+
+    #[test]
+    fn dpi_contexts_validate_and_restore_process_inheritance() {
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        struct Reset(u32, u32, i32);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PROCESS_DPI.store(self.0, Ordering::Release);
+                THREAD_DPI.with(|s| s.set(self.1));
+                DPI_HOSTING.with(|s| s.set(self.2));
+            }
+        }
+        let _reset = Reset(
+            PROCESS_DPI.swap(0, Ordering::AcqRel),
+            THREAD_DPI.with(|s| s.replace(0)),
+            DPI_HOSTING.with(|s| s.replace(0)),
+        );
+        unsafe {
+            let current = crate::kernel32::process::GetCurrentProcess();
+            let null = std::ptr::null_mut();
+            assert_eq!(GetProcessDpiAwareness(current, std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(SetProcessDpiAwareness(3), E_INVALIDARG);
+            assert_eq!(SetThreadDpiAwarenessContext(0x6012), 0);
+            assert_eq!(GetAwarenessFromDpiAwarenessContext(0), -1);
+            assert_eq!(AreDpiAwarenessContextsEqual(0, 0), FALSE);
+            assert_eq!(AreDpiAwarenessContextsEqual(-3, -4), FALSE);
+            assert_eq!(IsValidDpiAwarenessContext(-5), TRUE);
+            assert_eq!(GetDpiFromDpiAwarenessContext(-5), 96);
+            assert_eq!(GetDpiFromDpiAwarenessContext(-3), 0);
+            assert_eq!(GetDpiFromDpiAwarenessContext(-2), window::dpi());
+            let old = SetThreadDpiAwarenessContext(-1);
+            assert_eq!(AreDpiAwarenessContextsEqual(old, -4), TRUE);
+            assert_eq!(IsProcessDPIAware(), FALSE);
+            assert_eq!(SetProcessDpiAwareness(1), S_OK);
+            assert_eq!(SetProcessDpiAwareness(2), 0x8007_0005u32 as HRESULT);
+            let mut storage = [0xa5u8; 6];
+            let result = storage.as_mut_ptr().add(1).cast::<i32>();
+            assert_eq!(GetProcessDpiAwareness(null, result), S_OK);
+            assert_eq!(result.read_unaligned(), 1);
+            assert_eq!(GetProcessDpiAwareness(current, result), S_OK);
+            assert_eq!(GetProcessDpiAwareness(0x1234usize as HANDLE, result), 0x8007_0006u32 as HRESULT);
+            assert_eq!(result.read_unaligned(), 1);
+            assert_eq!((storage[0], storage[5]), (0xa5, 0xa5));
+            assert_eq!(IsProcessDPIAware(), FALSE);
+            assert_eq!(std::thread::spawn(|| thread_dpi_context() & 0xf).join().unwrap(), 1);
+            let previous = SetThreadDpiAwarenessContext(old);
+            assert_eq!(AreDpiAwarenessContextsEqual(previous, -1), TRUE);
+            assert_eq!(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), -2), TRUE);
+            assert_eq!(SetThreadDpiHostingBehavior(1), 0);
+            assert_eq!(SetThreadDpiHostingBehavior(99), -1);
+            assert_eq!(GetThreadDpiHostingBehavior(), 1);
+            assert_eq!(SetThreadDpiHostingBehavior(0), 1);
+        }
+    }
+
+    #[test]
+    fn rect_subtraction_aliased_and_odd_buffers() {
+        let mut raw = [0xa5u8; 18];
+        unsafe {
+            let rect = raw.as_mut_ptr().add(1).cast::<RECT>();
+            assert_eq!(SetRect(rect, 0, 0, 20, 10), TRUE);
+            assert_eq!(SubtractRect(rect, rect, &RECT::new(4, 0, 8, 10)), TRUE);
+            assert_eq!(EqualRect(rect, &RECT::new(0, 0, 20, 10)), TRUE);
+            assert_eq!(SubtractRect(rect, rect, &RECT::new(-2, 0, 8, 12)), TRUE);
+            assert_eq!(rect.read_unaligned(), RECT::new(8, 0, 20, 10));
+            assert_eq!(OffsetRect(rect, 2, -1), TRUE);
+            assert_eq!(InflateRect(rect, 4, 2), TRUE);
+            assert_eq!(rect.read_unaligned(), RECT::new(6, -3, 26, 11));
+            assert_eq!(SubtractRect(rect, &RECT::new(7, 1, 20, 5), rect), FALSE);
+            assert_eq!(IsRectEmpty(rect), TRUE);
+            assert_eq!(SubtractRect(std::ptr::null_mut(), rect, rect), FALSE);
+            assert_eq!((raw[0], raw[17]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn character_navigation_conversion_and_ansi_resource_edges() {
+        unsafe {
+            let mut ansi = *b"aB\0d!";
+            assert_eq!(CharUpperBuffA(ansi.as_mut_ptr(), 4), 4);
+            assert_eq!(&ansi, b"AB\0D!");
+            assert_eq!(CharLowerA(ansi.as_mut_ptr()), ansi.as_mut_ptr());
+            assert_eq!(&ansi, b"ab\0D!");
+            assert_eq!(CharUpperA(b'z' as usize as LPSTR) as usize, b'Z' as usize);
+            assert_eq!(CharLowerW(0xc9usize as LPWSTR) as usize, 0xe9);
+            assert_eq!(IsCharAlphaW(0xe9), TRUE);
+            assert_eq!(IsCharUpperA(b'Q'), TRUE);
+            assert_eq!(IsCharAlphaNumericA(b'9'), TRUE);
+            assert_eq!(IsCharAlphaA(b'9'), FALSE);
+            assert_eq!(IsCharLowerA(b'!'), FALSE);
+            let dbcs = [0x81u8, 0x40, 0x81, 0];
+            let first = dbcs.as_ptr();
+            let next = CharNextExA(932, first, 0);
+            assert_eq!(next, first.add(2).cast_mut());
+            assert_eq!(CharPrevExA(932, first, next, 0), first.cast_mut());
+            assert_eq!(CharNextExA(932, next, 0), first.add(3).cast_mut());
+            assert_eq!(CharNextA(first.add(3)), first.add(3).cast_mut());
+            let mut wide = [0xccu8; 12];
+            let w = wide.as_mut_ptr().add(1).cast::<u16>();
+            let input = "Éy\0".as_bytes();
+            assert_eq!(OemToCharW(input.as_ptr(), w), TRUE);
+            assert_eq!(CharLowerBuffW(w, 2), 2);
+            assert_eq!(CharNextW(w), w.add(1));
+            assert_eq!(CharPrevW(w, w.add(1)), w);
+            let mut out = [0xa5u8; 7];
+            assert_eq!(CharToOemW(w, out.as_mut_ptr()), TRUE);
+            assert_eq!(&out[..4], "éy\0".as_bytes());
+            assert_eq!(out[4], 0xa5);
+            assert_eq!(CharToOemBuffA(out.as_ptr(), out.as_mut_ptr(), 4), TRUE);
+            assert_eq!(OemToCharBuffA(std::ptr::null(), out.as_mut_ptr(), 1), FALSE);
+            assert_eq!(LoadStringA(std::ptr::null_mut(), 1, out.as_mut_ptr(), 0), -1);
+            assert_eq!(out[0], 0xc3);
+            let args = [0x23u64];
+            assert_eq!(wvsprintfA(out.as_mut_ptr(), b"%02X\0".as_ptr(), args.as_ptr().cast()), 2);
+            assert_eq!(&out[..3], b"23\0");
+        }
+    }
 
     #[test]
     fn rects_and_metrics() {
@@ -3127,6 +3847,140 @@ mod tests {
             assert_eq!(SystemParametersInfoA(SPI_GETSTICKYKEYS, 8, sk.as_mut_ptr(), 0), TRUE);
             assert_eq!(&sk, &[8, 0, 0, 0, 0, 0, 0, 0]);
             assert_eq!(SystemParametersInfoA(SPI_SETSTICKYKEYS, 8, sk.as_mut_ptr(), 0), TRUE);
+        }
+    }
+
+    #[test]
+    fn clipboard_owner_viewer_and_listener_support_reentrant_delayed_rendering() {
+        static DRAWS: AtomicUsize = AtomicUsize::new(0);
+        static RENDERS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "win64" fn proc(_: HWND, msg: u32, wp: usize, _: isize) -> isize {
+            if msg == WM_DRAWCLIPBOARD {
+                let _ = GetClipboardOwner(); // prove the clipboard lock was released
+                DRAWS.fetch_add(1, Ordering::Relaxed);
+            } else if msg == WM_RENDERFORMAT {
+                RENDERS.fetch_add(1, Ordering::Relaxed);
+                let data = alloc_clipboard_bytes(&[3, 2, 1, 0]);
+                SetClipboardData(wp as u32, data);
+            }
+            0
+        }
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::clipboard_sync_enabled());
+        std::thread::spawn(|| unsafe {
+            let proc = crate::user32::register_typed_host_wndproc(proc);
+            let hwnd = window::create_virtual_dialog_hwnd("ClipboardListenerTest", "", 0, proc) as HWND;
+            let null = std::ptr::null_mut();
+            assert_eq!(AddClipboardFormatListener(hwnd), TRUE);
+            assert_eq!(AddClipboardFormatListener(hwnd), FALSE);
+            assert!(SetClipboardViewer(hwnd).is_null());
+            assert_eq!(GetClipboardViewer(), hwnd);
+            assert_eq!(DRAWS.load(Ordering::Relaxed), 1);
+            assert_eq!(OpenClipboard(hwnd), TRUE);
+            assert_eq!(OpenClipboard(hwnd), TRUE);
+            assert_eq!(GetOpenClipboardWindow(), hwnd);
+            assert_eq!(OpenClipboard(null), FALSE);
+            assert_eq!(EmptyClipboard(), TRUE);
+            assert_eq!(GetClipboardOwner(), hwnd);
+            let custom = RegisterClipboardFormatA(b"Port Runtime Clipboard Test\0".as_ptr());
+            assert!(custom >= 0xc000);
+            let name = crate::strings::to_wide_z("PORT RUNTIME CLIPBOARD TEST");
+            assert_eq!(RegisterWindowMessageW(name.as_ptr()), custom);
+            assert_eq!(SetClipboardData(custom, 0), 0);
+            assert_eq!(SetClipboardData(15, alloc_clipboard_bytes(&[0; 24])), GetClipboardData(15));
+            let mut bytes = [0x55u8; 14];
+            let ids = bytes.as_mut_ptr().add(1).cast::<u32>();
+            let count = ids.add(2);
+            assert_eq!(GetUpdatedClipboardFormats(ids, 1, count), FALSE);
+            assert_eq!(count.read_unaligned(), 2);
+            assert_eq!(ids.read_unaligned(), 0x55555555);
+            assert_eq!(GetUpdatedClipboardFormats(ids, 2, count), TRUE);
+            assert_eq!(ids.read_unaligned(), custom);
+            assert_eq!(ids.add(1).read_unaligned(), 15);
+            assert_eq!(GetPriorityClipboardFormat(ids, 2), custom as i32);
+            assert_eq!(GetPriorityClipboardFormat([8u32, 17].as_ptr(), 2), -1);
+            assert_eq!((bytes[0], bytes[13]), (0x55, 0x55));
+            assert_eq!(CloseClipboard(), TRUE);
+            assert!(GetOpenClipboardWindow().is_null());
+            assert_eq!(GetClipboardOwner(), hwnd);
+            assert_eq!(DRAWS.load(Ordering::Relaxed), 2);
+            let mut msg = MSG::default();
+            assert_eq!(message::PeekMessageW(&mut msg, hwnd, WM_CLIPBOARDUPDATE, WM_CLIPBOARDUPDATE, 1), TRUE);
+            assert_eq!(message::PeekMessageW(&mut msg, hwnd, WM_CLIPBOARDUPDATE, WM_CLIPBOARDUPDATE, 1), FALSE);
+            assert_eq!(OpenClipboard(null), TRUE);
+            let seq = GetClipboardSequenceNumber();
+            let data = GetClipboardData(custom);
+            assert_ne!(data, 0);
+            assert_eq!(GetClipboardData(custom), data);
+            assert_eq!(RENDERS.load(Ordering::Relaxed), 1);
+            assert_eq!(GetClipboardSequenceNumber(), seq);
+            assert_eq!(CloseClipboard(), TRUE);
+            assert_eq!(DRAWS.load(Ordering::Relaxed), 2);
+            assert_eq!(RemoveClipboardFormatListener(hwnd), TRUE);
+            assert_eq!(RemoveClipboardFormatListener(hwnd), FALSE);
+            assert_eq!(ChangeClipboardChain(hwnd, null), TRUE);
+            assert!(GetClipboardViewer().is_null());
+            assert_eq!(OpenClipboard(hwnd), TRUE);
+            assert_eq!(window::DestroyWindow(hwnd), TRUE);
+            assert!(GetClipboardOwner().is_null());
+            assert!(GetOpenClipboardWindow().is_null());
+            assert_eq!(CloseClipboard(), FALSE);
+            assert_eq!(OpenClipboard(null), TRUE);
+            assert_eq!(EmptyClipboard(), TRUE);
+            assert_eq!(CloseClipboard(), TRUE);
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn clipboard_open_ends_when_thread_exits() {
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::clipboard_sync_enabled());
+        std::thread::spawn(|| unsafe {
+            assert_eq!(OpenClipboard(window::DESKTOP_HWND as HWND), TRUE);
+            assert_eq!(GetOpenClipboardWindow(), window::DESKTOP_HWND as HWND);
+        }).join().unwrap();
+        unsafe {
+            assert!(GetOpenClipboardWindow().is_null());
+            assert_eq!(OpenClipboard(std::ptr::null_mut()), TRUE);
+            assert_eq!(CloseClipboard(), TRUE);
+        }
+    }
+
+    #[test]
+    fn clipboard_owns_transferred_global_data_and_distinguishes_private_and_gdi_handles() {
+        use crate::kernel32::memory::{GlobalAlloc, GlobalFree, GlobalSize};
+        use crate::misc::gdi32::{CreateBitmap, GetObjectType};
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::clipboard_sync_enabled());
+        unsafe {
+            assert_eq!(OpenClipboard(std::ptr::null_mut()), TRUE);
+            assert_eq!(EmptyClipboard(), TRUE);
+            let dib = GlobalAlloc(0x42, 64);
+            let replacement = GlobalAlloc(0x42, 80);
+            let files = GlobalAlloc(0x42, 48);
+            let private = GlobalAlloc(0x42, 20);
+            let bitmap = CreateBitmap(2, 2, 1, 32, std::ptr::null());
+            assert_ne!(bitmap, 0);
+            for (fmt, handle) in [(8, dib), (15, files), (0x202, private)] {
+                assert!(!handle.is_null());
+                assert_eq!(SetClipboardData(fmt, handle as usize), handle as usize);
+            }
+            assert_eq!(SetClipboardData(2, bitmap), bitmap);
+            assert_eq!(SetClipboardData(8, bitmap), 0);
+            assert_eq!(GetClipboardData(8), dib as usize);
+            assert_eq!(SetClipboardData(8, replacement as usize), replacement as usize);
+            assert_eq!(GlobalSize(dib), 0);
+            assert_eq!(SetClipboardData(17, replacement as usize), replacement as usize);
+            assert_eq!(SetClipboardData(8, files as usize), files as usize);
+            assert!(GlobalSize(replacement) >= 80);
+            assert_eq!(EnumClipboardFormats(u32::MAX), 0);
+            assert_eq!(EmptyClipboard(), TRUE);
+            assert_eq!(GlobalSize(replacement), 0);
+            assert_eq!(GlobalSize(files), 0);
+            assert!(GlobalSize(private) >= 20);
+            assert_eq!(GetObjectType(bitmap), 0);
+            assert!(GlobalFree(private).is_null());
+            assert_eq!(CloseClipboard(), TRUE);
         }
     }
 
@@ -3177,22 +4031,26 @@ mod tests {
             assert_ne!(h_w, 0);
             let p_w = crate::kernel32::memory::GlobalLock(h_w as *mut std::ffi::c_void) as *const u16;
             assert_eq!(read_wide_unaligned(p_w), sample);
+            crate::kernel32::memory::GlobalUnlock(h_w as HANDLE);
 
             let h_a = GetClipboardData(CF_TEXT);
             assert_ne!(h_a, 0);
             let p_a = crate::kernel32::memory::GlobalLock(h_a as *mut std::ffi::c_void) as *const u8;
             assert_eq!(crate::strings::from_ansi(p_a), sample);
+            crate::kernel32::memory::GlobalUnlock(h_a as HANDLE);
 
             // 2. Win32 CF_TEXT -> synthesized CF_UNICODETEXT roundtrip.
             let ansi_sample = b"Plain ASCII\r\nRow 2\0";
             let h_ansi = crate::kernel32::memory::GlobalAlloc(0x0042, ansi_sample.len());
             let locked_a = crate::kernel32::memory::GlobalLock(h_ansi) as *mut u8;
             std::ptr::copy_nonoverlapping(ansi_sample.as_ptr(), locked_a, ansi_sample.len());
+            crate::kernel32::memory::GlobalUnlock(h_ansi);
             assert_eq!(EmptyClipboard(), TRUE);
             assert_eq!(SetClipboardData(CF_TEXT, h_ansi as usize), h_ansi as usize);
             let h_w2 = GetClipboardData(CF_UNICODETEXT);
             let p_w2 = crate::kernel32::memory::GlobalLock(h_w2 as *mut std::ffi::c_void) as *const u16;
             assert_eq!(read_wide_unaligned(p_w2), "Plain ASCII\r\nRow 2");
+            crate::kernel32::memory::GlobalUnlock(h_w2 as HANDLE);
 
             // 3. Simulated macOS pasteboard text import converts LF -> CRLF.
             {
@@ -3202,12 +4060,11 @@ mod tests {
             let h_w3 = GetClipboardData(CF_UNICODETEXT);
             let p_w3 = crate::kernel32::memory::GlobalLock(h_w3 as *mut std::ffi::c_void) as *const u16;
             assert_eq!(read_wide_unaligned(p_w3), "from macOS\r\nsecond line");
+            crate::kernel32::memory::GlobalUnlock(h_w3 as HANDLE);
 
             assert_eq!(EmptyClipboard(), TRUE);
             assert_eq!(IsClipboardFormatAvailable(CF_UNICODETEXT), FALSE);
             assert_eq!(CloseClipboard(), TRUE);
-            let _ = crate::kernel32::memory::GlobalFree(h_mem);
-            let _ = crate::kernel32::memory::GlobalFree(h_ansi);
         }
 
         // 4. High-level clipboard_set_text / clipboard_get_text helper roundtrip.

@@ -3,6 +3,13 @@
 //!
 //! Exposes `DllGetActivationFactory`, `DllCanUnloadNow`, and `DllGetClassObject` for:
 //! - `Windows.Devices.Usb.UsbDevice` (`IUsbDeviceStatics`)
+//! - USB class filters, control request types, setup packets and descriptor parsers.
+//!
+//! Interface layout follows Wine 12.0-rc2 include/windows.devices.usb.idl and
+//! include/propkey.h. The eight-byte setup packet factory is from the Windows SDK.
+
+mod values;
+use values::Factory;
 
 use crate::com::{
     guid, name_iid, read_guid, register_vtable_once, write_null_out, Guid, IID_IActivationFactory,
@@ -51,6 +58,7 @@ struct UsbDeviceFactoryObj {
     vtbl_factory: *const usize,
     vtbl_statics: *const usize,
     refs: AtomicU32,
+    kind: Factory,
 }
 
 static USB_FACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
@@ -83,7 +91,7 @@ unsafe extern "win64" fn usbf_qi(
         usbf_add_ref(this);
         std::ptr::write_unaligned(ppv, this as *mut c_void);
         S_OK
-    } else if iid == IID_IUsbDeviceStatics {
+    } else if (*this).kind.statics_iid() == Some(iid) {
         usbf_add_ref(this);
         std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_statics) as *mut c_void);
         S_OK
@@ -105,21 +113,24 @@ unsafe extern "win64" fn usbf_release(this: *mut UsbDeviceFactoryObj) -> u32 {
     } else { prev - 1 }
 }
 unsafe extern "win64" fn usbf_get_iids(
-    _this: *mut UsbDeviceFactoryObj,
+    this: *mut UsbDeviceFactoryObj,
     c: *mut u32,
     i: *mut *mut Guid,
 ) -> HRESULT {
-    write_iids_out(&[IID_IActivationFactory, IID_IUsbDeviceStatics], c, i)
+    if let Some(iid) = (*this).kind.statics_iid() {
+        write_iids_out(&[IID_IActivationFactory, iid], c, i)
+    } else {
+        write_iids_out(&[IID_IActivationFactory], c, i)
+    }
 }
-unsafe extern "win64" fn usbf_get_rcn(_this: *mut UsbDeviceFactoryObj, out: *mut usize) -> HRESULT {
-    write_hstring_out(CLASS_USB_DEVICE, out)
+unsafe extern "win64" fn usbf_get_rcn(this: *mut UsbDeviceFactoryObj, out: *mut usize) -> HRESULT {
+    write_hstring_out((*this).kind.name(), out)
 }
 unsafe extern "win64" fn usbf_get_trust(_this: *mut UsbDeviceFactoryObj, out: *mut i32) -> HRESULT {
     write_trust_level(out)
 }
-unsafe extern "win64" fn usbf_activate(_this: *mut UsbDeviceFactoryObj, out: *mut *mut c_void) -> HRESULT {
-    write_null_out(out);
-    E_NOTIMPL
+unsafe extern "win64" fn usbf_activate(this: *mut UsbDeviceFactoryObj, out: *mut *mut c_void) -> HRESULT {
+    (*this).kind.activate(out)
 }
 
 unsafe extern "win64" fn usbs_qi(p: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
@@ -204,31 +215,15 @@ unsafe extern "win64" fn usbs_get_class_selector(
     if value.is_null() {
         return E_INVALIDARG;
     }
+    std::ptr::write_unaligned(value, 0);
     if usb_class.is_null() {
         return E_INVALIDARG;
     }
-    let mut class_code: u8 = 0;
-    let vtbl = std::ptr::read_unaligned(usb_class as *const *const usize);
-    if !vtbl.is_null() {
-        let get_cc = std::ptr::read_unaligned(vtbl.add(6));
-        if get_cc != 0 {
-            let _ = crate::call_guest8(
-                get_cc,
-                usb_class as u64,
-                (&mut class_code as *mut u8) as u64,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            );
-        }
-    }
-    let s = format!(
-        "System.Devices.InterfaceClassGuid:=\"{WINUSB_INTERFACE_GUID}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True AND System.DeviceInterface.WinUsb.UsbClass:={class_code}"
-    );
-    write_hstring_out(&s, value)
+    let selector = match values::class_filter(usb_class) {
+        Ok(selector) => selector,
+        Err(hr) => return hr,
+    };
+    write_hstring_out(&selector, value)
 }
 unsafe extern "win64" fn usbs_from_id_async(
     _p: *mut c_void,
@@ -292,11 +287,12 @@ pub(crate) unsafe fn try_get_activation_factory(
     out: *mut *mut c_void,
 ) -> Option<HRESULT> {
     register_iid_names();
-    if class_name == CLASS_USB_DEVICE {
+    if let Some(kind) = Factory::lookup(class_name) {
         LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
         let obj = Box::into_raw(Box::new(UsbDeviceFactoryObj {
             vtbl_factory: usb_factory_vtbl(),
-            vtbl_statics: usb_statics_vtbl(),
+            vtbl_statics: kind.statics_vtbl(),
+            kind,
             refs: AtomicU32::new(1),
         }));
         let hr = usbf_qi(obj, iid, out);

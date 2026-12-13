@@ -285,6 +285,317 @@ pub unsafe extern "win64" fn CertVerifyCertificateChainPolicy(
 // ASN.1 DER Encoding, Name Formatting, Messages & String<->Binary Conversions
 // ---------------------------------------------------------------------------
 
+// Wine 12.0-rc2 dlls/crypt32/{cert.c,encode.c,str.c,oid.c}, LGPL-2.1-or-later.
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2008 Juan Lang,
+// 2006 Juan Lang for CodeWeavers, 2018 Dmitry Timoshkov.
+pub unsafe extern "win64" fn CryptEncodeObject(
+    encoding: u32,
+    object_type: LPCSTR,
+    info: *const c_void,
+    output: *mut u8,
+    size: *mut u32,
+) -> BOOL {
+    CryptEncodeObjectEx(
+        encoding,
+        object_type,
+        info,
+        0,
+        std::ptr::null(),
+        output.cast(),
+        size,
+    )
+}
+
+pub unsafe extern "win64" fn CertAlgIdToOID(id: u32) -> LPCSTR {
+    let info = CryptFindOIDInfo(
+        decode::CRYPT_OID_INFO_ALGID_KEY,
+        std::ptr::addr_of!(id).cast(),
+        0,
+    )
+    .cast::<decode::CryptOidInfo>();
+    if info.is_null() {
+        std::ptr::null()
+    } else {
+        std::ptr::addr_of!((*info).psz_oid).read_unaligned()
+    }
+}
+
+pub unsafe extern "win64" fn CertOIDToAlgId(oid: LPCSTR) -> u32 {
+    let info = CryptFindOIDInfo(decode::CRYPT_OID_INFO_OID_KEY, oid.cast(), 0)
+        .cast::<decode::CryptOidInfo>();
+    if info.is_null() {
+        0
+    } else {
+        std::ptr::addr_of!((*info).dw_value).read_unaligned()
+    }
+}
+
+pub unsafe extern "win64" fn CryptEnumOIDInfo(
+    group: u32,
+    flags: u32,
+    arg: *mut c_void,
+    callback: usize,
+) -> BOOL {
+    if callback == 0 || flags != 0 {
+        return crypt_error(err::ERROR_INVALID_PARAMETER);
+    }
+    for info in decode::oid_info_group(group) {
+        if crate::call_guest8(callback, info as u64, arg as u64, 0, 0, 0, 0, 0, 0) as BOOL == FALSE
+        {
+            return FALSE;
+        }
+    }
+    TRUE
+}
+
+fn crypt_error(error: u32) -> BOOL {
+    crate::teb::set_last_error(error);
+    FALSE
+}
+
+pub unsafe extern "win64" fn CertRDNValueToStrW(
+    value_type: u32,
+    value: *const c_void,
+    output: LPWSTR,
+    capacity: u32,
+) -> u32 {
+    let units = asn1::rdn_value_units(value_type, value);
+    if output.is_null() || capacity == 0 {
+        return units.len() as u32 + 1;
+    }
+    if units.len() >= capacity as usize {
+        output.write_unaligned(0);
+        return 1;
+    }
+    for (i, unit) in units.iter().chain([&0]).enumerate() {
+        output.add(i).write_unaligned(*unit);
+    }
+    units.len() as u32 + 1
+}
+
+pub unsafe extern "win64" fn CertRDNValueToStrA(
+    value_type: u32,
+    value: *const c_void,
+    output: LPSTR,
+    capacity: u32,
+) -> u32 {
+    let units = asn1::rdn_value_units(value_type, value);
+    let bytes = crate::strings::encode_cp(crate::strings::ACP, &String::from_utf16_lossy(&units));
+    if output.is_null() || capacity == 0 {
+        return bytes.len() as u32 + 1;
+    }
+    if bytes.len() >= capacity as usize {
+        output.write(0);
+        return 1;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+    output.add(bytes.len()).write(0);
+    bytes.len() as u32 + 1
+}
+
+pub unsafe extern "win64" fn CertGetIntendedKeyUsage(
+    encoding: u32,
+    info: *const c_void,
+    usage: *mut u8,
+    capacity: u32,
+) -> BOOL {
+    asn1::intended_key_usage(encoding, info, usage, capacity)
+}
+
+// Guest lengths can span several VM regions. Validate the complete span
+// before constructing a Rust slice or passing the bytes to a native digest.
+fn guest_readable<T>(pointer: *const T, count: usize) -> bool {
+    count == 0 || (!pointer.is_null()
+        && count.checked_mul(size_of::<T>()).is_some_and(|bytes| {
+            bytes <= isize::MAX as usize
+                && crate::kernel32::memory::inaccessible(pointer as usize, bytes, false).is_none()
+        }))
+}
+
+fn guest_writable<T>(pointer: *mut T, count: usize) -> bool {
+    count == 0 || (!pointer.is_null()
+        && count.checked_mul(size_of::<T>()).is_some_and(|bytes| {
+            bytes <= isize::MAX as usize
+                && crate::kernel32::memory::inaccessible(pointer as usize, bytes, true).is_none()
+        }))
+}
+
+pub unsafe extern "win64" fn CryptHashCertificate(
+    provider: usize,
+    algorithm: u32,
+    flags: u32,
+    input: *const u8,
+    len: u32,
+    output: *mut u8,
+    size: *mut u32,
+) -> BOOL {
+    use crate::advapi32::{
+        CryptAcquireContextW, CryptCreateHash, CryptDestroyHash, CryptGetHashParam, CryptHashData,
+        CryptReleaseContext,
+    };
+    if flags != 0 || !guest_writable(size, 1) || !guest_readable(input, len as usize) {
+        return crypt_error(err::ERROR_INVALID_PARAMETER);
+    }
+    // CRYPT_VERIFYCONTEXT creates a transient provider with no persisted
+    // container. An explicit provider must be honored, including failure.
+    let mut context = provider;
+    if context == 0
+        && CryptAcquireContextW(
+            &mut context,
+            std::ptr::null(),
+            std::ptr::null(),
+            24,
+            0xf000_0000,
+        ) == FALSE
+    {
+        return FALSE;
+    }
+    let alg = if algorithm == 0 { 0x8004 } else { algorithm }; // CALG_SHA1
+    let mut hash = 0;
+    let ok = CryptCreateHash(context, alg, 0, 0, &mut hash) != FALSE
+        && CryptHashData(hash, input, len, 0) != FALSE
+        && CryptGetHashParam(hash, 2, output, size, 0) != FALSE; // HP_HASHVAL
+    let error = crate::teb::last_error();
+    if hash != 0 {
+        CryptDestroyHash(hash);
+    }
+    if provider == 0 {
+        CryptReleaseContext(context, 0);
+    }
+    crate::teb::set_last_error(error);
+    BOOL::from(ok)
+}
+
+pub unsafe extern "win64" fn CryptHashCertificate2(
+    algorithm: LPCWSTR,
+    flags: u32,
+    reserved: *mut c_void,
+    input: *const u8,
+    len: u32,
+    output: *mut u8,
+    size: *mut u32,
+) -> BOOL {
+    if algorithm.is_null()
+        || flags != 0
+        || !reserved.is_null()
+        || !guest_writable(size, 1)
+        || (len != 0 && input.is_null())
+    {
+        return crypt_error(err::ERROR_INVALID_PARAMETER);
+    }
+    let Some(digest) = super::bcrypt::Digest::from_name(&crate::strings::from_wide(algorithm))
+    else {
+        return crypt_error(0xc000_0225); // STATUS_NOT_FOUND (returned directly by CNG)
+    };
+    let required = digest.len() as u32;
+    if !output.is_null() {
+        if size.read_unaligned() < required {
+            return crypt_error(err::ERROR_MORE_DATA);
+        }
+        if !guest_readable(input, len as usize) || !guest_writable(output, required as usize) {
+            return crypt_error(err::ERROR_INVALID_PARAMETER);
+        }
+        let data = if len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(input, len as usize)
+        };
+        let hash = digest.hash(data);
+        std::ptr::copy_nonoverlapping(hash.as_ptr(), output, hash.len());
+    }
+    size.write_unaligned(required);
+    TRUE
+}
+
+pub unsafe extern "win64" fn CryptHashPublicKeyInfo(
+    provider: usize,
+    algorithm: u32,
+    flags: u32,
+    encoding: u32,
+    info: *const c_void,
+    output: *mut u8,
+    size: *mut u32,
+) -> BOOL {
+    if encoding & 0xffff != asn1::X509_ASN_ENCODING {
+        return crypt_error(err::ERROR_FILE_NOT_FOUND);
+    }
+    if info.is_null() || size.is_null() {
+        return crypt_error(err::ERROR_INVALID_PARAMETER);
+    }
+    let Some(spki) = asn1::encode_spki_for_hash(info) else {
+        return crypt_error(err::ERROR_INVALID_DATA);
+    };
+    let alg = if algorithm == 0 { 0x8003 } else { algorithm }; // CALG_MD5
+    CryptHashCertificate(
+        provider,
+        alg,
+        flags,
+        spki.as_ptr(),
+        spki.len() as u32,
+        output,
+        size,
+    )
+}
+
+pub unsafe extern "win64" fn CryptHashToBeSigned(
+    provider: usize,
+    encoding: u32,
+    input: *const u8,
+    len: u32,
+    output: *mut u8,
+    size: *mut u32,
+) -> BOOL {
+    use super::bcrypt::Digest;
+    if encoding & 0xffff != asn1::X509_ASN_ENCODING {
+        return crypt_error(err::ERROR_FILE_NOT_FOUND);
+    }
+    if len == 0 {
+        return crypt_error(0x8009_3102); // CRYPT_E_ASN1_EOD
+    }
+    if !guest_readable(input, len as usize) || !guest_writable(size, 1) {
+        return crypt_error(err::ERROR_INVALID_PARAMETER);
+    }
+    let der = std::slice::from_raw_parts(input, len as usize);
+    let Some((outer, [])) = asn1::parse_der_item(der) else {
+        return crypt_error(0x8009_3103); // CRYPT_E_ASN1_CORRUPT
+    };
+    if outer.tag != 0x30 {
+        return crypt_error(0x8009_310b); // CRYPT_E_ASN1_BADTAG
+    }
+    let Some(parts) = asn1::der_item_children_bounded(outer.val, 3) else {
+        return crypt_error(0x8009_3103);
+    };
+    if parts.len() != 3
+        || parts[1].tag != 0x30
+        || parts[2].tag != 3
+        || parts[2].val.first().is_none_or(|b| *b > 7)
+    {
+        return crypt_error(0x8009_3103);
+    }
+    let alg = match store::cert_signature_hash_digest(parts[1].val) {
+        Some(Digest::Md2) => 0x8001,
+        Some(Digest::Md4) => 0x8002,
+        Some(Digest::Md5) => 0x8003,
+        Some(Digest::Sha1) => 0x8004,
+        Some(Digest::Sha256) => 0x800c,
+        Some(Digest::Sha384) => 0x800d,
+        Some(Digest::Sha512) => 0x800e,
+        None => return crypt_error(0x8009_0008), // NTE_BAD_ALGID
+    };
+    // Hash the original signed TLV, including its tag and length. This
+    // computes a digest only and does not confer certificate trust.
+    let tbs = parts[0].raw;
+    CryptHashCertificate(
+        provider,
+        alg,
+        0,
+        tbs.as_ptr(),
+        tbs.len() as u32,
+        output,
+        size,
+    )
+}
+
 pub unsafe extern "win64" fn CryptEncodeObjectEx(
     dw_cert_encoding_type: u32,
     lpsz_struct_type: *const u8,
@@ -412,6 +723,137 @@ pub unsafe extern "win64" fn CertNameToStrA(
     cch: u32,
 ) -> u32 {
     store::cert_name_to_str_a_impl(name, buf, cch)
+}
+
+// Wine 12.0-rc2 dlls/crypt32/{message,msg,cert,store,collectionstore}.c,
+// Copyright 2002 Mike McCormack for CodeWeavers and 2004-2007 Juan Lang,
+// LGPL-2.1-or-later. No verification is implied by decoding a message.
+pub unsafe extern "win64" fn CryptGetMessageCertificates(
+    encoding: u32,
+    provider: usize,
+    flags: u32,
+    input: *const u8,
+    len: u32,
+) -> *mut c_void {
+    if !guest_readable(input, len as usize) {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    let blob = super::wintrust::CryptDataBlob {
+        cb_data: len,
+        pb_data: input,
+    };
+    CertOpenStore(
+        store::CERT_STORE_PROV_PKCS7 as *const u8,
+        encoding,
+        provider,
+        flags,
+        std::ptr::addr_of!(blob).cast(),
+    )
+}
+
+pub unsafe extern "win64" fn CryptGetMessageSignerCount(
+    encoding: u32,
+    input: *const u8,
+    len: u32,
+) -> i32 {
+    if !guest_readable(input, len as usize) {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    let message = CryptMsgOpenToDecode(
+        encoding,
+        0,
+        0,
+        0,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    if message.is_null() {
+        return -1;
+    }
+    let mut count = -1i32;
+    let mut size = 4;
+    if CryptMsgUpdate(message, input, len, TRUE) != FALSE {
+        CryptMsgGetParam(
+            message,
+            store::CMSG_SIGNER_COUNT_PARAM,
+            0,
+            std::ptr::addr_of_mut!(count).cast(),
+            &mut size,
+        );
+    }
+    let error = crate::teb::last_error();
+    CryptMsgClose(message);
+    crate::teb::set_last_error(error);
+    count
+}
+
+pub unsafe extern "win64" fn CryptMsgDuplicate(message: *mut c_void) -> *mut c_void {
+    store::duplicate_message(message)
+}
+
+pub unsafe extern "win64" fn CertRemoveStoreFromCollection(
+    collection: *mut c_void,
+    sibling: *mut c_void,
+) {
+    store::remove_store_from_collection(collection, sibling);
+}
+
+pub unsafe extern "win64" fn CertGetStoreProperty(
+    handle: *mut c_void,
+    id: u32,
+    output: *mut c_void,
+    size: *mut u32,
+) -> BOOL {
+    store::store_property(handle, id, output, size)
+}
+
+pub unsafe extern "win64" fn CertSetStoreProperty(
+    handle: *mut c_void,
+    id: u32,
+    _flags: u32,
+    data: *const c_void,
+) -> BOOL {
+    store::set_store_property(handle, id, data)
+}
+
+pub unsafe extern "win64" fn CertEnumCertificateContextProperties(
+    context: *const c_void,
+    previous: u32,
+) -> u32 {
+    store::next_certificate_property(context, previous)
+}
+
+pub unsafe extern "win64" fn CertSetEnhancedKeyUsage(
+    context: *const c_void,
+    usage: *const c_void,
+) -> BOOL {
+    store::set_enhanced_usage(context, usage)
+}
+
+pub unsafe extern "win64" fn CertAddEnhancedKeyUsageIdentifier(
+    context: *const c_void,
+    oid: LPCSTR,
+) -> BOOL {
+    store::change_enhanced_usage(context, oid, true)
+}
+
+pub unsafe extern "win64" fn CertRemoveEnhancedKeyUsageIdentifier(
+    context: *const c_void,
+    oid: LPCSTR,
+) -> BOOL {
+    store::change_enhanced_usage(context, oid, false)
+}
+
+pub unsafe extern "win64" fn CertGetValidUsages(
+    count: u32,
+    contexts: *const *const c_void,
+    num_oids: *mut i32,
+    output: *mut LPSTR,
+    size: *mut u32,
+) -> BOOL {
+    store::valid_usages(count, contexts, num_oids, output, size)
 }
 
 pub unsafe extern "win64" fn CryptMsgClose(h_msg: *mut c_void) -> BOOL {
@@ -726,6 +1168,107 @@ pub unsafe extern "win64" fn CertCompareCertificateName(
     p_cert_name2: *const c_void,
 ) -> BOOL {
     asn1::cert_compare_certificate_name_impl(dw_cert_encoding_type, p_cert_name1, p_cert_name2)
+}
+
+// Certificate identity, validity and attribute lookups adapted from Wine
+// 12.0-rc2 dlls/crypt32/{cert,crl}.c, Copyright 2004-2006 Juan Lang,
+// LGPL-2.1-or-later. The returned pointers always refer to the caller's data.
+pub unsafe extern "win64" fn CertCompareCertificate(
+    encoding: u32, first: *const c_void, second: *const c_void,
+) -> BOOL {
+    use super::wintrust::CertInfo;
+    if first.is_null() || second.is_null() {
+        return FALSE;
+    }
+    let a = first.cast::<CertInfo>();
+    let b = second.cast::<CertInfo>();
+    if CertCompareCertificateName(
+        encoding,
+        std::ptr::addr_of!((*a).issuer).cast(),
+        std::ptr::addr_of!((*b).issuer).cast(),
+    ) == FALSE {
+        return FALSE;
+    }
+    CertCompareIntegerBlob(
+        std::ptr::addr_of!((*a).serial_number).cast(),
+        std::ptr::addr_of!((*b).serial_number).cast(),
+    )
+}
+
+pub unsafe extern "win64" fn CertVerifyValidityNesting(
+    subject: *const c_void, issuer: *const c_void,
+) -> BOOL {
+    if subject.is_null() || issuer.is_null() {
+        return FALSE;
+    }
+    let subject = subject.cast::<super::wintrust::CertInfo>();
+    let start = std::ptr::addr_of!((*subject).not_before).cast();
+    let end = std::ptr::addr_of!((*subject).not_after).cast();
+    BOOL::from(CertVerifyTimeValidity(start, issuer) == 0 && CertVerifyTimeValidity(end, issuer) == 0)
+}
+
+pub unsafe extern "win64" fn CertVerifyCRLTimeValidity(
+    time: *const c_void, crl: *const c_void,
+) -> i32 {
+    if crl.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    // Win64 CRL_INFO begins with dwVersion, SignatureAlgorithm and Issuer.
+    // FILETIME ThisUpdate and NextUpdate are consecutive at offsets 48 and 56.
+    chain::validity_at(time, crl.byte_add(48).cast())
+}
+
+pub unsafe extern "win64" fn CertFindAttribute(
+    oid: LPCSTR, count: u32, attributes: *mut c_void,
+) -> *mut c_void {
+    // CRYPT_ATTRIBUTE has a pointer, DWORD, padding and a value-array pointer.
+    asn1::find_oid_entry(oid, count, attributes, 24)
+}
+
+pub unsafe extern "win64" fn CertFindRDNAttr(
+    oid: LPCSTR, name: *const c_void,
+) -> *mut c_void {
+    if oid.is_null() || !guest_readable(name.cast::<asn1::CertNameInfo>(), 1) {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    let name = name.cast::<asn1::CertNameInfo>().read_unaligned();
+    if !guest_readable(name.rg_rdn, name.c_rdn as usize) {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    if !name.rg_rdn.is_null() {
+        for i in 0..name.c_rdn as usize {
+            let rdn = name.rg_rdn.add(i).read_unaligned();
+            let entry = asn1::find_oid_entry(
+                oid, rdn.c_rdn_attr, rdn.rg_rdn_attr.cast_mut().cast(),
+                size_of::<asn1::CertRdnAttr>(),
+            );
+            if !entry.is_null() {
+                return entry;
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+pub unsafe extern "win64" fn CertComparePublicKeyInfo(
+    encoding: u32, first: *const c_void, second: *const c_void,
+) -> BOOL {
+    decode::compare_public_key_info(encoding, first, second)
+}
+
+pub unsafe extern "win64" fn CertGetPublicKeyLength(
+    encoding: u32, public_key: *const c_void,
+) -> u32 {
+    match decode::public_key_length(encoding, public_key) {
+        Ok(bits) => bits,
+        Err(code) => {
+            crate::teb::set_last_error(code);
+            0
+        }
+    }
 }
 
 pub unsafe extern "win64" fn CertFindExtension(

@@ -1,19 +1,25 @@
 //! `IMFActivate` COM implementation and `MFTEnumEx` transform enumerator for `mfplat.dll`.
+//! Local registration, enumeration flags, and CLSID activation adapted from
+//! Wine 12.0-rc2 `dlls/mfplat/main.c`, Copyright 2014 Austin English, LGPL-2.1-or-later.
 
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::com::{
-    com_call_add_ref, com_call_qi, com_call_release, com_call_slot, guid, read_guid,
-    register_vtable, write_null_out, Guid,
+    com_call_add_ref, com_call_qi, com_call_slot, guid, read_guid,
+    register_vtable, write_null_out, ComPtr, Guid,
 };
-use crate::misc::ole32::CoTaskMemAlloc;
+use crate::misc::ole32::{CoTaskMemAlloc, CoTaskMemFree};
 use crate::types::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, HRESULT, S_OK};
 
 use super::attributes::{fill_attr_slots, qi_attr_common, AttrHeader, AttrStore};
 use super::IID_IMFActivate;
 
+const HRESULT_NOT_FOUND: HRESULT = 0x8007_0490u32 as HRESULT;
+const IID_IMF_TRANSFORM: Guid = guid("bf94c121-5b05-4e6f-8000-ba598961414d");
+pub const MFT_ENUM_ADAPTER_LUID: Guid = guid("1d39518c-e220-4da8-a07f-ba172552d6b1");
+pub const MFT_PROCESS_LOCAL_ATTRIBUTE: Guid = guid("543186e4-4649-4e65-b588-4aa352aff379");
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as HRESULT;
 
 // Standard MFT attribute GUIDs (mfapi.h).
@@ -29,12 +35,16 @@ pub const MFT_ENUM_FLAG_HARDWARE: u32 = 0x0000_0004;
 pub const MFT_ENUM_FLAG_FIELDOFUSE: u32 = 0x0000_0008;
 pub const MFT_ENUM_FLAG_LOCALMFT: u32 = 0x0000_0010;
 pub const MFT_ENUM_FLAG_TRANSCODE_ONLY: u32 = 0x0000_0020;
-const MFT_ENUM_TYPE_MASK: u32 = MFT_ENUM_FLAG_SYNCMFT
-    | MFT_ENUM_FLAG_ASYNCMFT
-    | MFT_ENUM_FLAG_HARDWARE
-    | MFT_ENUM_FLAG_FIELDOFUSE
-    | MFT_ENUM_FLAG_LOCALMFT
-    | MFT_ENUM_FLAG_TRANSCODE_ONLY;
+const MFT_ENUM_FLAG_SORTANDFILTER: u32 = 0x0000_0040;
+const MFT_MODELS: u32 = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE;
+
+fn with_default_model(flags: u32) -> u32 {
+    if flags & MFT_MODELS == 0 {
+        flags | MFT_ENUM_FLAG_SYNCMFT
+    } else {
+        flags
+    }
+}
 
 /// `MFT_REGISTER_TYPE_INFO` (32 bytes).
 #[repr(C)]
@@ -54,14 +64,23 @@ pub type ActivateFactoryWithAttrs =
 
 #[derive(Clone)]
 enum ActivateFactoryKind {
+    Transform,
+    LocalTransform(ActivateFactory),
     Simple(ActivateFactory),
     WithAttrs(ActivateFactoryWithAttrs),
+}
+
+impl ActivateFactoryKind {
+    fn is_transform(&self) -> bool {
+        matches!(self, Self::Transform | Self::LocalTransform(_))
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct RegisteredMft {
     pub clsid: Guid,
     pub category: Guid,
+    pub adapter_luid: Option<[u8; 8]>,
     pub friendly_name: String,
     pub flags: u32,
     pub input_types: Vec<MftRegisterTypeInfo>,
@@ -74,19 +93,14 @@ fn mft_registry() -> &'static Mutex<Vec<RegisteredMft>> {
     REG.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-struct LocalClassFactoryOwner(usize);
-impl Drop for LocalClassFactoryOwner {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe { com_call_release(self.0 as *mut c_void) };
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalKey {
+    Factory(usize),
+    Clsid(Guid),
 }
 
-#[derive(Clone)]
 struct LocalMftEntry {
-    factory_key: usize,
-    _owner: Arc<LocalClassFactoryOwner>,
+    key: LocalKey,
     mft: RegisteredMft,
 }
 
@@ -95,135 +109,150 @@ fn local_mft_registry() -> &'static Mutex<Vec<LocalMftEntry>> {
     REG.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Register a process-local MFT `IClassFactory` so `MFTEnumEx` discovers it.
-/// Based on Wine 11.23 `dlls/mfplat/main.c` `MFTRegisterLocal` (LGPL-2.1-or-later).
+fn copy_types(
+    count: u32,
+    ptr: *const MftRegisterTypeInfo,
+) -> Result<Vec<MftRegisterTypeInfo>, HRESULT> {
+    if count != 0 && ptr.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    let mut types = Vec::new();
+    for index in 0..count as usize {
+        let ty = read_type_info(ptr.wrapping_add(index))?.ok_or(E_INVALIDARG)?;
+        types.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+        types.push(ty);
+    }
+    Ok(types)
+}
+
 pub(super) unsafe fn mft_register_local(
-    p_class_factory: *mut c_void,
-    guid_category: *const Guid,
-    psz_name: *const u16,
+    class_factory: *mut c_void,
+    clsid: *const Guid,
+    category: *const Guid,
+    name: *const u16,
     flags: u32,
-    c_input_types: u32,
-    p_input_types: *const MftRegisterTypeInfo,
-    c_output_types: u32,
-    p_output_types: *const MftRegisterTypeInfo,
+    input_count: u32,
+    input: *const MftRegisterTypeInfo,
+    output_count: u32,
+    output: *const MftRegisterTypeInfo,
 ) -> HRESULT {
-    if p_class_factory.is_null() || guid_category.is_null() {
+    let Some(category) = read_guid(category) else {
         return E_INVALIDARG;
-    }
-    if (c_input_types > 0 && p_input_types.is_null())
-        || (c_output_types > 0 && p_output_types.is_null())
-    {
-        return E_INVALIDARG;
-    }
-    let Some(cat) = read_guid(guid_category) else {
-        return E_POINTER;
     };
-
-    let mut inputs = Vec::with_capacity(c_input_types as usize);
-    for i in 0..c_input_types as usize {
-        match read_type_info(p_input_types.add(i)) {
-            Ok(Some(ti)) => inputs.push(ti),
-            Ok(None) => return E_INVALIDARG,
-            Err(hr) => return hr,
-        }
-    }
-    let mut outputs = Vec::with_capacity(c_output_types as usize);
-    for i in 0..c_output_types as usize {
-        match read_type_info(p_output_types.add(i)) {
-            Ok(Some(ti)) => outputs.push(ti),
-            Ok(None) => return E_INVALIDARG,
-            Err(hr) => return hr,
-        }
-    }
-
-    let friendly_name = if psz_name.is_null() {
+    let key = if !class_factory.is_null() {
+        LocalKey::Factory(class_factory as usize)
+    } else if let Some(id) = read_guid(clsid) {
+        LocalKey::Clsid(id)
+    } else {
+        return crate::types::E_FAIL;
+    };
+    let input_types = match copy_types(input_count, input) {
+        Ok(types) => types,
+        Err(hr) => return hr,
+    };
+    let output_types = match copy_types(output_count, output) {
+        Ok(types) => types,
+        Err(hr) => return hr,
+    };
+    let friendly_name = if name.is_null() {
         String::new()
     } else {
-        crate::strings::read_wide_z(psz_name, 512)
+        crate::strings::read_wide_z(name, 32768)
     };
-
-    com_call_add_ref(p_class_factory);
-    let factory_key = p_class_factory as usize;
-    let owner = Arc::new(LocalClassFactoryOwner(factory_key));
-    let owner_cb = Arc::clone(&owner);
-    let activate_fn: ActivateFactory = Arc::new(move |riid, ppv| {
-        let cf = owner_cb.0 as *mut c_void;
-        // IClassFactory::CreateInstance(NULL, riid, ppv) = slot 3
-        unsafe { com_call_slot(cf, 3, 0, (riid as *const Guid) as u64, ppv as u64) }
-    });
-
-    let effective_flags = flags | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SYNCMFT;
+    let (clsid, factory) = match key {
+        LocalKey::Clsid(id) => (id, None),
+        LocalKey::Factory(_) => {
+            let Some(owner) = ComPtr::retain(class_factory) else {
+                return E_INVALIDARG;
+            };
+            let factory: ActivateFactory = Arc::new(move |riid, ppv| {
+                // IClassFactory::CreateInstance(NULL, riid, ppv)
+                unsafe {
+                    com_call_slot(
+                        owner.as_ptr(),
+                        3,
+                        0,
+                        (riid as *const Guid) as u64,
+                        ppv as u64,
+                    )
+                }
+            });
+            (Guid::ZERO, Some(factory))
+        }
+    };
     let entry = LocalMftEntry {
-        factory_key,
-        _owner: owner,
+        key,
         mft: RegisteredMft {
-            clsid: Guid::ZERO,
-            category: cat,
+            clsid,
+            category,
+            // Neither process-local registration ABI carries adapter
+            // affinity. A hardware flag by itself does not identify a GPU.
+            adapter_luid: None,
             friendly_name,
-            flags: effective_flags,
-            input_types: inputs,
-            output_types: outputs,
-            factory: Some(activate_fn),
+            flags: with_default_model(flags),
+            input_types,
+            output_types,
+            factory,
         },
     };
-    local_mft_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(entry);
+    // A change to one registration must not evict unrelated CLSIDs just
+    // because both have null IClassFactory pointers.
+    let previous = {
+        let mut registry = local_mft_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if registry.try_reserve(1).is_err() {
+            return E_OUTOFMEMORY;
+        }
+        let previous = registry
+            .iter()
+            .position(|item| item.key == key)
+            .map(|i| registry.remove(i));
+        registry.push(entry);
+        previous
+    };
+    drop(previous); // May invoke a guest IClassFactory::Release.
     S_OK
 }
 
-/// Unregister a previously registered local MFT `IClassFactory` (or all local MFTs when NULL).
-/// Based on Wine 11.23 `dlls/mfplat/main.c` `MFTUnregisterLocal` (LGPL-2.1-or-later).
-pub(super) unsafe fn mft_unregister_local(p_class_factory: *mut c_void) -> HRESULT {
-    let mut removed = Vec::new();
-    {
-        let mut reg = local_mft_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if p_class_factory.is_null() {
-            removed.extend(reg.drain(..));
-        } else {
-            let key = p_class_factory as usize;
-            let mut i = 0;
-            while i < reg.len() {
-                if reg[i].factory_key == key {
-                    removed.push(reg.remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-        }
+fn unregister_local(key: Option<LocalKey>) -> HRESULT {
+    let mut registry = local_mft_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(key) = key {
+        let Some(index) = registry.iter().position(|item| item.key == key) else {
+            return HRESULT_NOT_FOUND;
+        };
+        let removed = registry.remove(index);
+        drop(registry);
+        drop(removed);
+    } else {
+        let removed = std::mem::take(&mut *registry);
+        drop(registry);
+        drop(removed);
     }
-    drop(removed);
     S_OK
+}
+
+pub(super) fn mft_unregister_local(factory: *mut c_void) -> HRESULT {
+    unregister_local((!factory.is_null()).then_some(LocalKey::Factory(factory as usize)))
+}
+
+pub(super) fn mft_unregister_local_by_clsid(clsid: Guid) -> HRESULT {
+    unregister_local(Some(LocalKey::Clsid(clsid)))
 }
 
 // ============================================================================
 // IMFActivate (inherits IMFAttributes, slots 33..36)
 // ============================================================================
 
-struct ActivateState {
-    factory: Option<ActivateFactoryKind>,
-    /// Cached AddRef'd active COM instance (released on `ShutdownObject` or `Drop`, cleared on `DetachObject`).
-    instance: usize,
-}
-
 #[repr(C)]
 struct ActivateObj {
     hdr: AttrHeader,
-    state: Mutex<ActivateState>,
-}
-
-impl Drop for ActivateObj {
-    fn drop(&mut self) {
-        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        let inst = st.instance;
-        st.instance = 0;
-        if inst != 0 {
-            unsafe { com_call_release(inst as *mut c_void) };
-        }
-    }
+    factory: ActivateFactoryKind,
+    // Arc pins the COM reference across callbacks without running guest
+    // AddRef or Release under the activation mutex.
+    instance: Mutex<Option<Arc<ComPtr>>>,
 }
 
 #[inline]
@@ -259,78 +288,79 @@ unsafe extern "win64" fn act_activate_object(
         return E_POINTER;
     };
 
-    let (cached, factory) = {
-        let st = a.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.instance != 0 {
-            com_call_add_ref(st.instance as *mut c_void);
-            (Some(st.instance), None)
-        } else {
-            (None, st.factory.clone())
+    let cached = a.instance.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(instance) = cached {
+        return com_call_qi(instance.as_ptr(), &iid, ppv);
+    }
+
+    let mut created = std::ptr::null_mut();
+    let hr = match &a.factory {
+        ActivateFactoryKind::Simple(f) => f(&iid, &mut created),
+        ActivateFactoryKind::LocalTransform(f) => {
+            let hr = f(&IID_IMF_TRANSFORM, &mut created);
+            if hr < 0 || created.is_null() {
+                return super::MF_E_INVALIDREQUEST;
+            }
+            hr
+        }
+        ActivateFactoryKind::WithAttrs(f) => f(this as *mut c_void, &iid, &mut created),
+        ActivateFactoryKind::Transform => {
+            let mut clsid = Guid::ZERO;
+            let hr = com_call_slot(
+                this as *mut c_void,
+                10,
+                (&MFT_TRANSFORM_CLSID_ATTRIBUTE as *const Guid) as u64,
+                (&mut clsid as *mut Guid) as u64,
+                0,
+            );
+            if hr < 0 {
+                return hr;
+            }
+            let hr = crate::misc::ole32::CoCreateInstance(
+                (&clsid as *const Guid).cast(),
+                std::ptr::null_mut(),
+                1, // CLSCTX_INPROC_SERVER
+                (&IID_IMF_TRANSFORM as *const Guid).cast(),
+                &mut created,
+            );
+            if hr < 0 || created.is_null() {
+                return super::MF_E_INVALIDREQUEST;
+            }
+            hr
         }
     };
-
-    if let Some(inst) = cached {
-        let hr = com_call_qi(inst as *mut c_void, &iid, ppv);
-        com_call_release(inst as *mut c_void);
+    if hr < 0 {
         return hr;
     }
-
-    let Some(factory) = factory else {
+    let Some(created) = ComPtr::from_raw(created) else {
         return CLASS_E_CLASSNOTAVAILABLE;
     };
-    let mut created: *mut c_void = std::ptr::null_mut();
-    let hr = match factory {
-        ActivateFactoryKind::Simple(f) => f(&iid, &mut created),
-        ActivateFactoryKind::WithAttrs(f) => f(this as *mut c_void, &iid, &mut created),
+    let created = Arc::new(created);
+    let active = {
+        let mut cache = a.instance.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(cache.get_or_insert_with(|| Arc::clone(&created)))
     };
-    if hr < 0 || created.is_null() {
-        return if hr < 0 { hr } else { CLASS_E_CLASSNOTAVAILABLE };
+    if a.factory.is_transform() || !Arc::ptr_eq(&created, &active) {
+        // Transforms are always instantiated as IMFTransform. Query the
+        // requested interface on the same object even on the first call.
+        return com_call_qi(active.as_ptr(), &iid, ppv);
     }
-
-    // Cache one reference on the IMFActivate so subsequent ActivateObject calls return the
-    // same instance until DetachObject or ShutdownObject is invoked.
-    let replaced = {
-        let mut st = a.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.instance == 0 {
-            com_call_add_ref(created);
-            st.instance = created as usize;
-            None
-        } else {
-            com_call_add_ref(st.instance as *mut c_void);
-            Some(st.instance)
-        }
-    };
-    if let Some(existing) = replaced {
-        com_call_release(created);
-        let qhr = com_call_qi(existing as *mut c_void, &iid, ppv);
-        com_call_release(existing as *mut c_void);
-        return qhr;
-    }
-
-    std::ptr::write_unaligned(ppv, created);
+    com_call_add_ref(active.as_ptr());
+    ppv.write_unaligned(active.as_ptr());
     S_OK
 }
-
-const IID_IMF_SHUTDOWN: Guid = guid("97ec2ea4-0dc0-433c-8f1f-b08d4717bc33");
 
 unsafe extern "win64" fn act_shutdown_object(this: usize) -> HRESULT {
     let Some(a) = act_ref(this) else {
         return E_INVALIDARG;
     };
-    let inst = {
-        let mut st = a.state.lock().unwrap_or_else(|e| e.into_inner());
-        let p = st.instance;
-        st.instance = 0;
-        p
-    };
-    if inst != 0 {
-        let mut sd: *mut c_void = std::ptr::null_mut();
-        if com_call_qi(inst as *mut c_void, &IID_IMF_SHUTDOWN, &mut sd) == S_OK && !sd.is_null() {
-            // IMFShutdown::Shutdown is vtable slot 3.
-            let _ = com_call_slot(sd, 3, 0, 0, 0);
-            com_call_release(sd);
+    let instance = a.instance.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(instance) = instance {
+        if !a.factory.is_transform() {
+            if let Ok(shutdown) = instance.query_interface(&super::IID_IMFShutdown) {
+                let _ = com_call_slot(shutdown.as_ptr(), 3, 0, 0, 0);
+            }
         }
-        com_call_release(inst as *mut c_void);
     }
     S_OK
 }
@@ -339,15 +369,8 @@ unsafe extern "win64" fn act_detach_object(this: usize) -> HRESULT {
     let Some(a) = act_ref(this) else {
         return E_INVALIDARG;
     };
-    let inst = {
-        let mut st = a.state.lock().unwrap_or_else(|e| e.into_inner());
-        let p = st.instance;
-        st.instance = 0;
-        p
-    };
-    if inst != 0 {
-        com_call_release(inst as *mut c_void);
-    }
+    let instance = a.instance.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(instance);
     S_OK
 }
 
@@ -364,45 +387,66 @@ pub(super) fn activate_vtable() -> &'static [usize; 36] {
     })
 }
 
+fn create_activate(factory: ActivateFactoryKind) -> *mut c_void {
+    let obj = Box::new(ActivateObj {
+        hdr: AttrHeader {
+            vtbl: activate_vtable().as_ptr(),
+            refs: AtomicU32::new(1),
+            attrs: AttrStore::new(8),
+        },
+        factory,
+        instance: Mutex::new(None),
+    });
+    Box::into_raw(obj).cast()
+}
+
 pub(crate) unsafe fn create_activate_with_attrs_factory(
     factory: ActivateFactoryWithAttrs,
 ) -> *mut c_void {
-    let obj = Box::new(ActivateObj {
-        hdr: AttrHeader {
-            vtbl: activate_vtable().as_ptr(),
-            refs: AtomicU32::new(1),
-            attrs: AttrStore::new(8),
-        },
-        state: Mutex::new(ActivateState {
-            factory: Some(ActivateFactoryKind::WithAttrs(factory)),
-            instance: 0,
-        }),
-    });
-    Box::into_raw(obj) as *mut c_void
+    create_activate(ActivateFactoryKind::WithAttrs(factory))
 }
 
-unsafe fn create_mft_activate(entry: &RegisteredMft) -> *mut c_void {
-    let obj = Box::new(ActivateObj {
-        hdr: AttrHeader {
-            vtbl: activate_vtable().as_ptr(),
-            refs: AtomicU32::new(1),
-            attrs: AttrStore::new(8),
-        },
-        state: Mutex::new(ActivateState {
-            factory: entry.factory.clone().map(ActivateFactoryKind::Simple),
-            instance: 0,
-        }),
+pub(super) unsafe fn create_transform_activate(out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    out.write_unaligned(create_activate(ActivateFactoryKind::Transform));
+    S_OK
+}
+
+unsafe fn create_mft_activate(entry: &RegisteredMft, local: bool) -> *mut c_void {
+    let raw = create_activate(match &entry.factory {
+        Some(f) if local => ActivateFactoryKind::LocalTransform(Arc::clone(f)),
+        Some(f) => ActivateFactoryKind::Simple(Arc::clone(f)),
+        None => ActivateFactoryKind::Transform,
     });
-    let raw = Box::into_raw(obj) as *mut c_void;
-    // Populate standard MFT attributes via IMFAttributes vtable slots:
-    // SetUINT32 = slot 21, SetGUID = slot 24, SetString = slot 25.
-    let _ = com_call_slot(
-        raw,
-        24,
-        (&MFT_TRANSFORM_CLSID_ATTRIBUTE as *const Guid) as u64,
-        (&entry.clsid as *const Guid) as u64,
-        0,
-    );
+    if local {
+        let _ = com_call_slot(
+            raw,
+            21,
+            (&MFT_PROCESS_LOCAL_ATTRIBUTE as *const Guid) as u64,
+            1,
+            0,
+        );
+    }
+    if let Some(adapter) = &entry.adapter_luid {
+        let _ = com_call_slot(
+            raw,
+            26,
+            (&MFT_ENUM_ADAPTER_LUID as *const Guid) as u64,
+            adapter.as_ptr() as u64,
+            adapter.len() as u64,
+        );
+    }
+    if !local || entry.factory.is_none() {
+        let _ = com_call_slot(
+            raw,
+            24,
+            (&MFT_TRANSFORM_CLSID_ATTRIBUTE as *const Guid) as u64,
+            (&entry.clsid as *const Guid) as u64,
+            0,
+        );
+    }
     let _ = com_call_slot(
         raw,
         24,
@@ -433,12 +477,9 @@ unsafe fn create_mft_activate(entry: &RegisteredMft) -> *mut c_void {
 // ============================================================================
 
 fn type_matches(list: &[MftRegisterTypeInfo], filter: &MftRegisterTypeInfo) -> bool {
-    let zero = Guid::default();
-    list.iter().any(|t| {
-        let major_ok = filter.guid_major_type == zero || t.guid_major_type == filter.guid_major_type;
-        let sub_ok = filter.guid_subtype == zero || t.guid_subtype == filter.guid_subtype;
-        major_ok && sub_ok
-    })
+    // Wine's mft_is_type_info_match compares both GUIDs byte-for-byte.
+    // Only a null type-info pointer means no restriction.
+    list.contains(filter)
 }
 
 fn read_type_info(ptr: *const MftRegisterTypeInfo) -> Result<Option<MftRegisterTypeInfo>, HRESULT> {
@@ -462,6 +503,64 @@ pub(super) unsafe fn mft_enum_ex(
     flags: u32,
     p_input_type: *const MftRegisterTypeInfo,
     p_output_type: *const MftRegisterTypeInfo,
+    ppp_mft_activate: *mut *mut *mut c_void,
+    pnum_mft_activate: *mut u32,
+) -> HRESULT {
+    mft_enum2(
+        guid_category,
+        flags,
+        p_input_type,
+        p_output_type,
+        std::ptr::null_mut(),
+        ppp_mft_activate,
+        pnum_mft_activate,
+    )
+}
+
+// The SDK specifies an 8-byte LUID blob and requires hardware enumeration
+// whenever the caller requests a particular adapter.
+// https://learn.microsoft.com/windows/win32/api/mfapi/nf-mfapi-mftenum2
+unsafe fn requested_adapter(
+    attributes: *mut c_void,
+    flags: u32,
+) -> Result<Option<[u8; 8]>, HRESULT> {
+    if attributes.is_null() {
+        return Ok(None);
+    }
+    let mut data = std::ptr::null_mut::<u8>();
+    let mut size = 0u32;
+    let hr = com_call_slot(
+        attributes,
+        16, // IMFAttributes::GetAllocatedBlob
+        (&MFT_ENUM_ADAPTER_LUID as *const Guid) as u64,
+        (&mut data as *mut *mut u8) as u64,
+        (&mut size as *mut u32) as u64,
+    );
+    if hr == super::MF_E_ATTRIBUTENOTFOUND {
+        return Ok(None);
+    }
+    if hr < 0 {
+        return Err(if hr == super::MF_E_INVALIDTYPE {
+            E_INVALIDARG
+        } else {
+            hr
+        });
+    }
+    let result = if flags & MFT_ENUM_FLAG_HARDWARE == 0 || size != 8 || data.is_null() {
+        Err(E_INVALIDARG)
+    } else {
+        Ok(Some(data.cast::<[u8; 8]>().read_unaligned()))
+    };
+    CoTaskMemFree(data.cast());
+    result
+}
+
+pub(super) unsafe fn mft_enum2(
+    guid_category: *const Guid,
+    flags: u32,
+    p_input_type: *const MftRegisterTypeInfo,
+    p_output_type: *const MftRegisterTypeInfo,
+    attributes: *mut c_void,
     ppp_mft_activate: *mut *mut *mut c_void,
     pnum_mft_activate: *mut u32,
 ) -> HRESULT {
@@ -491,46 +590,61 @@ pub(super) unsafe fn mft_enum_ex(
         Err(hr) => return hr,
     };
 
-    // Per Microsoft Learn MFTEnumEx: if none of the MFT type bits are set, default to SYNCMFT.
-    let type_mask = if (flags & MFT_ENUM_TYPE_MASK) == 0 {
-        MFT_ENUM_FLAG_SYNCMFT
-    } else {
-        flags & MFT_ENUM_TYPE_MASK
+    let adapter = match requested_adapter(attributes, flags) {
+        Ok(adapter) => adapter,
+        Err(hr) => return hr,
     };
-
-    let mut matches: Vec<RegisteredMft> = {
-        let reg = mft_registry().lock().unwrap_or_else(|e| e.into_inner());
-        reg.iter()
-            .filter(|e| {
-                e.category == cat
-                    && (e.flags & type_mask) != 0
-                    && in_filter.as_ref().is_none_or(|f| type_matches(&e.input_types, f))
-                    && out_filter.as_ref().is_none_or(|f| type_matches(&e.output_types, f))
+    let flags = with_default_model(if flags == 0 {
+        MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER
+    } else {
+        flags
+    });
+    let matches_filter = |entry: &RegisteredMft| {
+        entry.category == cat
+            && adapter.is_none_or(|luid| {
+                entry.flags & MFT_ENUM_FLAG_HARDWARE != 0 && entry.adapter_luid == Some(luid)
             })
-            .cloned()
+            && with_default_model(entry.flags) & flags & MFT_MODELS != 0
+            && entry.flags & !flags & (MFT_ENUM_FLAG_FIELDOFUSE | MFT_ENUM_FLAG_TRANSCODE_ONLY) == 0
+            && in_filter
+                .as_ref()
+                .is_none_or(|f| type_matches(&entry.input_types, f))
+            && out_filter
+                .as_ref()
+                .is_none_or(|f| type_matches(&entry.output_types, f))
+    };
+    let mut matches: Vec<(RegisteredMft, bool)> = {
+        let registry = mft_registry().lock().unwrap_or_else(|e| e.into_inner());
+        registry
+            .iter()
+            .filter(|entry| matches_filter(entry))
+            .map(|entry| (entry.clone(), false))
             .collect()
     };
-    {
-        let local_reg = local_mft_registry()
+    if flags & MFT_ENUM_FLAG_LOCALMFT != 0 {
+        let registry = local_mft_registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for entry in local_reg.iter() {
-            let e = &entry.mft;
-            if e.category == cat
-                && (e.flags & type_mask) != 0
-                && in_filter.as_ref().is_none_or(|f| type_matches(&e.input_types, f))
-                && out_filter.as_ref().is_none_or(|f| type_matches(&e.output_types, f))
-            {
-                matches.push(e.clone());
-            }
-        }
+        matches.extend(
+            registry
+                .iter()
+                .filter(|entry| matches_filter(&entry.mft))
+                .map(|entry| (entry.mft.clone(), true)),
+        );
     }
 
     if matches.is_empty() {
         return S_OK;
     }
+    if flags & MFT_ENUM_FLAG_SORTANDFILTER != 0 {
+        // Preserve registration order within each group.
+        matches.sort_by_key(|(_, local)| !*local);
+    }
 
-    let byte_len = match matches.len().checked_mul(std::mem::size_of::<*mut c_void>()) {
+    let byte_len = match matches
+        .len()
+        .checked_mul(std::mem::size_of::<*mut c_void>())
+    {
         Some(n) => n,
         None => return E_OUTOFMEMORY,
     };
@@ -538,8 +652,8 @@ pub(super) unsafe fn mft_enum_ex(
     if arr.is_null() {
         return E_OUTOFMEMORY;
     }
-    for (i, entry) in matches.iter().enumerate() {
-        let act = create_mft_activate(entry);
+    for (i, (entry, local)) in matches.iter().enumerate() {
+        let act = create_mft_activate(entry, *local);
         std::ptr::write_unaligned(arr.add(i), act);
     }
     std::ptr::write_unaligned(ppp_mft_activate, arr);

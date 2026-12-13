@@ -263,10 +263,112 @@ fn drive_for_volume(vol: u32) -> Option<char> {
     }
 }
 
+fn dos_namespace_body(name: &str) -> Option<&str> {
+    const DOS: &str = r"\DosDevices\";
+    if !name.starts_with('\\') {
+        return None;
+    }
+    if name.get(..DOS.len()).is_some_and(|p| p.eq_ignore_ascii_case(DOS)) {
+        return Some(&name[DOS.len()..]);
+    }
+    name.strip_prefix(r"\\?\")
+        .or_else(|| name.strip_prefix(r"\\.\"))
+        .or_else(|| name.strip_prefix(r"\??\"))
+}
+
+fn volume_guid_body(name: &str) -> Option<&str> {
+    let body = dos_namespace_body(name)?;
+    body.get(..7)?.eq_ignore_ascii_case("Volume{").then_some(body)
+}
+
+/// A volume GUID is a device namespace, even if malformed. We have no
+/// GUID-to-mount table. Do not silently resolve its suffix under the CWD.
+pub(crate) fn is_volume_guid_path(name: &str) -> bool {
+    if !name.starts_with(['\\', '/']) {
+        false
+    } else if name.contains('/') {
+        volume_guid_body(&name.replace('/', "\\")).is_some()
+    } else {
+        volume_guid_body(name).is_some()
+    }
+}
+
+// UNC roots stay separate from the current drive. As in Wine 12.0-rc2
+// dlls/ntdll/path.c (skip_unc_prefix and collapse_path), ".." can remove
+// components below the share, but never the server or share itself.
+// Copyright 2002-2004 Alexandre Julliard, 2003 Eric Pouech.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+//
+// Input has already had forward slashes replaced. Check namespaces before
+// stripping a DOS device prefix, which would turn an NT UNC name into a
+// relative path beginning with the literal directory "UNC".
+fn unc_body(name: &str) -> Option<&str> {
+    if !name.starts_with('\\') {
+        return None;
+    }
+    if let Some(body) = name.strip_prefix(r"\\") {
+        if !matches!(body.split('\\').next(), Some("." | "?")) {
+            return Some(body);
+        }
+    }
+    let (name, prefixes): (&str, &[&str]) = match dos_namespace_body(name) {
+        Some(body) => (
+            body,
+            &[r"UNC", r"GLOBALROOT\Device\Mup", r"GLOBALROOT\Device\LanmanRedirector"],
+        ),
+        None => (name, &[r"\Device\Mup", r"\Device\LanmanRedirector"]),
+    };
+    for prefix in prefixes {
+        if name.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
+            let tail = &name[prefix.len()..];
+            if tail.is_empty() {
+                return Some(tail);
+            }
+            if let Some(body) = tail.strip_prefix('\\') {
+                return Some(body);
+            }
+        }
+    }
+    None
+}
+
+/// Includes incomplete network names, so callers can report ERROR_BAD_NETPATH
+/// without mistaking local named pipes or extended drive names for shares.
+pub(crate) fn is_unc_path(name: &str) -> bool {
+    if !name.starts_with(['\\', '/']) {
+        false
+    } else if name.contains('/') {
+        unc_body(&name.replace('/', "\\")).is_some()
+    } else {
+        unc_body(name).is_some()
+    }
+}
+
+/// Split a UNC name after its namespace prefix into server, share, and
+/// the remaining path (including its first backslash, when present).
+pub(crate) fn unc_parts(body: &str) -> Option<(&str, &str, &str)> {
+    let (server, rest) = body.split_once('\\')?;
+    let rest = rest.trim_start_matches('\\');
+    let (share, tail) = rest.split_at(rest.find('\\').unwrap_or(rest.len()));
+    if [server, share]
+        .iter()
+        .any(|&s| matches!(s, "" | "." | ".." | "?") || s.contains(':'))
+    {
+        return None;
+    }
+    Some((server, share, tail))
+}
+
 /// Convert a Windows path (e.g. `C:\Windows\System32\kernel32.dll`) to its NT device
 /// path (`\Device\HarddiskVolume1\Windows\System32\kernel32.dll`).
 pub fn win32_to_nt_device_path(win: &str) -> String {
     let norm = normalize(win);
+    if let Some(volume) = volume_guid_body(&norm) {
+        return format!(r"\??\{volume}");
+    }
+    if let Some(body) = unc_body(&norm) {
+        return format!(r"\Device\Mup\{body}");
+    }
     let b = norm.as_bytes();
     if b.len() >= 2 && b[1] == b':' {
         let dev = dos_device_target(b[0] as char);
@@ -289,6 +391,17 @@ pub fn win32_to_nt_device_path(win: &str) -> String {
 /// or `\\?\GLOBALROOT\Device\HarddiskVolume1\...`) back to a Win32 drive path (`C:\...`).
 pub fn nt_device_path_to_win32(nt: &str) -> Option<String> {
     let s = nt.replace('/', "\\");
+    if let Some(volume) = volume_guid_body(&s) {
+        return Some(format!(r"\\?\{volume}"));
+    }
+    if let Some(body) = unc_body(&s) {
+        // Keep malformed UNC paths in their original namespace. In particular
+        // a server called "." must never be reinterpreted as a local device.
+        return Some(match unc_parts(body) {
+            Some((server, share, tail)) => format!(r"\\{server}\{share}{tail}"),
+            None => s,
+        });
+    }
     let up = s.to_ascii_uppercase();
     let body = if up.starts_with("\\\\?\\GLOBALROOT\\") || up.starts_with("\\\\.\\GLOBALROOT\\") {
         &s[14..]
@@ -323,15 +436,8 @@ fn strip_win_nt_prefix(s: &str) -> String {
     if let Some(w) = nt_device_path_to_win32(s) {
         return w;
     }
-    let up = s.to_ascii_uppercase();
-    if up.starts_with("\\DOSDEVICES\\") {
-        let rest = &s[12..];
+    if let Some(rest) = dos_namespace_body(s) {
         return nt_device_path_to_win32(rest).unwrap_or_else(|| rest.to_string());
-    }
-    for pre in ["\\\\?\\", "\\??\\", "\\\\.\\"] {
-        if let Some(r) = s.strip_prefix(pre) {
-            return nt_device_path_to_win32(r).unwrap_or_else(|| r.to_string());
-        }
     }
     s.to_string()
 }
@@ -340,10 +446,18 @@ fn strip_win_nt_prefix(s: &str) -> String {
 /// paths, then resolve `.`/`..` (lexically).
 pub fn normalize(p: &str) -> String {
     let s = strip_win_nt_prefix(&p.replace('/', "\\"));
-    let (prefix, rest) = if s.len() >= 2 && s.as_bytes()[1] == b':' {
-        (s[..2].to_ascii_uppercase(), s[2..].to_string())
+    if volume_guid_body(&s).is_some() {
+        return s;
+    }
+    let (prefix, rest) = if let Some(body) = unc_body(&s) {
+        let Some((server, share, tail)) = unc_parts(body) else {
+            return s;
+        };
+        (format!(r"\\{server}\{share}"), tail)
+    } else if s.len() >= 2 && s.as_bytes()[1] == b':' {
+        (s[..2].to_ascii_uppercase(), &s[2..])
     } else {
-        (String::new(), s.clone())
+        (String::new(), s.as_str())
     };
     let absolute = rest.starts_with('\\');
     let mut parts: Vec<&str> = Vec::new();
@@ -369,14 +483,19 @@ pub fn normalize(p: &str) -> String {
 
 /// Make a Windows path absolute (GetFullPathName semantics, lexical).
 pub fn absolute(p: &str) -> String {
-    let expanded = if p.contains('%') {
+    // A variable in the server position must not turn a UNC path into a
+    // local device path. UNC names refer to the literal server and share.
+    let expanded = if p.contains('%') && !is_unc_path(p) && !is_volume_guid_path(p) {
         crate::kernel32::process::expand_env(p)
     } else {
         p.to_string()
     };
     let p = strip_win_nt_prefix(&expanded.replace('/', "\\"));
     let b = p.as_bytes();
-    let full = if b.len() >= 3 && b[1] == b':' && b[2] == b'\\' {
+    let full = if unc_body(&p).is_some()
+        || volume_guid_body(&p).is_some()
+        || (b.len() >= 3 && b[1] == b':' && b[2] == b'\\')
+    {
         p
     } else if b.len() >= 2 && b[1] == b':' {
         // Drive-relative "C:foo": relative to cwd if same drive, else root.
@@ -387,7 +506,12 @@ pub fn absolute(p: &str) -> String {
             format!("{}\\{}", &p[..2], &p[2..])
         }
     } else if p.starts_with('\\') {
-        format!("{}{}", &cwd()[..2], p)
+        let c = cwd();
+        if let Some((server, share, _)) = unc_body(&c).and_then(unc_parts) {
+            format!(r"\\{server}\{share}{p}")
+        } else {
+            format!("{}{}", &c[..2], p)
+        }
     } else {
         format!("{}\\{}", cwd(), p)
     };
@@ -458,6 +582,10 @@ pub fn is_host_private_keystore_ancestor(host: &Path) -> bool {
 /// host-private keystore paths.
 pub fn to_host(win: &str) -> Option<PathBuf> {
     let full = absolute(win);
+    let unc = unc_body(&full);
+    if volume_guid_body(&full).is_some() || unc.is_some_and(|body| unc_parts(body).is_none()) {
+        return None;
+    }
     let up = full.to_ascii_uppercase();
     if let Some(cached) = path_cache().read().unwrap().get(&up) {
         if is_host_private_keystore_path(cached) {
@@ -467,6 +595,11 @@ pub fn to_host(win: &str) -> Option<PathBuf> {
     }
     let mounts = MOUNTS.read().unwrap();
     for m in mounts.iter() {
+        // Only a mount configured for this particular UNC share can serve it.
+        // A local drive, empty prefix or server-wide prefix must never match.
+        if unc.is_some() && unc_body(&m.key).and_then(unc_parts).is_none() {
+            continue;
+        }
         if up == m.key || (up.starts_with(&m.key) && up.as_bytes().get(m.key.len()) == Some(&b'\\')) {
             let rest = full[m.key.len()..].trim_start_matches('\\');
             let comps: Vec<&str> = rest.split('\\').filter(|c| !c.is_empty()).collect();
@@ -521,6 +654,10 @@ impl Mount {
 
 /// Is this a well-known device name (`NUL`, `CONOUT$`, ...)?
 pub fn device_name(win: &str) -> Option<&'static str> {
+    // A network share can contain a file whose basename is a local device.
+    if is_unc_path(win) || is_volume_guid_path(win) {
+        return None;
+    }
     let base = win.rsplit(['\\', '/']).next().unwrap_or(win).to_ascii_uppercase();
     let base = base.split('.').next().unwrap_or("").to_string();
     match base.as_str() {
@@ -876,6 +1013,30 @@ pub fn is_protected_host_write(host: &Path) -> bool {
     false
 }
 
+/// Preflight a guest file open that can create its destination. A dangling
+/// leaf link has no canonical target, so the ordinary path guard can check
+/// only the link itself. Never create a file through an unverifiable link.
+/// Separate this from removal so an ordinary broken link can still be unlinked.
+///
+/// The check cannot pin the path. Callers must still use exclusive creation
+/// for new entries and inspect the opened descriptor before truncation.
+pub(crate) fn is_protected_host_open_for_write(host: &Path) -> bool {
+    if is_protected_host_write(host) {
+        return true;
+    }
+    match host.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => match host.canonicalize() {
+            Ok(target) => is_protected_host_write(&target),
+            Err(_) => true,
+        },
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
 /// True if `host` targets a protected native file/subtree OR any ancestor directory of a
 /// protected native file/subtree (prevents renaming, replacing, or deleting `<App>.app`,
 /// `<App>.app/Contents`, or the runner's containing directory).
@@ -912,37 +1073,33 @@ pub fn is_protected_host_alias_target(host: &Path) -> bool {
     is_protected_host_remove_or_rename(host)
 }
 
-/// True if an open POSIX descriptor refers to a protected native file or subtree (verified via
-/// `fstat` inode match and macOS `F_GETPATH`).
+/// Check the open object against native inode exclusions and, on Apple,
+/// recheck its current path against native and private keystore exclusions.
 pub fn is_protected_fd(fd: i32) -> bool {
     if fd < 0 {
         return false;
     }
-    let (has_inodes, matched_inode) = {
+    {
         let set = protected_native().read().unwrap_or_else(|e| e.into_inner());
-        if set.files.is_empty() && set.subtrees.is_empty() && set.inodes.is_empty() {
-            return false;
+        if !set.inodes.is_empty() {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } == 0
+                && set.inodes.contains(&(st.st_dev as u64, st.st_ino as u64))
+            {
+                return true;
+            }
         }
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        let matched = if unsafe { libc::fstat(fd, &mut st) } == 0 {
-            set.inodes.contains(&(st.st_dev as u64, st.st_ino as u64))
-        } else {
-            false
-        };
-        (!set.inodes.is_empty(), matched)
-    };
-    let _ = has_inodes;
-    if matched_inode {
-        return true;
     }
+    // A file can move after it was opened. The private keystore is protected
+    // even in processes with no registered native runner or bundle.
     #[cfg(target_vendor = "apple")]
     {
+        use std::os::unix::ffi::OsStrExt;
         let mut buf = [0u8; libc::PATH_MAX as usize];
         if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } == 0 {
             let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            if let Ok(s) = std::str::from_utf8(&buf[..len]) {
-                return is_protected_host_remove_or_rename(Path::new(s));
-            }
+            let file = Path::new(std::ffi::OsStr::from_bytes(&buf[..len]));
+            return is_protected_host_remove_or_rename(file);
         }
     }
     false
@@ -1040,6 +1197,240 @@ pub(crate) mod tests {
         assert_eq!(normalize("C:\\"), "C:\\");
         assert_eq!(normalize("C:\\.."), "C:\\");
     }
+
+    #[test]
+    fn unc_names_preserve_the_share_and_device_namespace() {
+        let expected = r"\\server\share\文.ini";
+        for p in [
+            r"\\server\share\文.ini",
+            r"//server/share/../文.ini",
+            r"\/server/\share\.\sub/../../../文.ini",
+            r"\\?\uNc\server\share\文.ini",
+            r"\\.\UNC\server\share\文.ini",
+            r"\??\UNC\server\share\文.ini",
+            r"\DosDevices\UNC\server\share\文.ini",
+            r"\Device\Mup\server\share\文.ini",
+            r"\Device\LanmanRedirector\server\share\文.ini",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\文.ini",
+            r"\??\GLOBALROOT\Device\LanmanRedirector\server\share\文.ini",
+        ] {
+            assert!(is_unc_path(p), "{p}");
+            assert_eq!(normalize(p), expected, "{p}");
+            assert_eq!(absolute(p), expected, "{p}");
+            assert_eq!(absolute(&absolute(p)), expected, "{p}");
+        }
+        assert_eq!(normalize(r"\\server\share\..\.."), r"\\server\share\");
+        assert_eq!(absolute(r"\\%TEMP%\share\file"), r"\\%TEMP%\share\file");
+        let nt = win32_to_nt_device_path(expected);
+        assert_eq!(nt, r"\Device\Mup\server\share\文.ini");
+        assert_eq!(nt_device_path_to_win32(&nt).as_deref(), Some(expected));
+        assert_eq!(device_name(r"\\server\share\NUL"), None);
+        assert_eq!(device_name(r"\\?\UNC\server\share\CONOUT$"), None);
+        assert_eq!(device_name(r"\\.\NUL"), Some("NUL"));
+        assert_eq!(device_name(r"Q:\app\CON.txt"), Some("CON"));
+        for p in [
+            r"\\.\pipe\session",
+            r"\\?\pipe\session",
+            r"//./pipe/session",
+            r"\\.\CON",
+            r"\\.\PhysicalDrive0",
+            r"\\?\C:\file",
+            r"\??\C:\file",
+            r"\DosDevices\C:\file",
+            r"\Device\HarddiskVolume1\file",
+            r"\Device\Muppet\file",
+            r"\\?\UNCatalog\file",
+            r"\rooted",
+            r"local\file",
+        ] {
+            assert!(!is_unc_path(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn unc_requires_an_explicit_share_mount() {
+        struct RestoreCwd(String);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                *CWD.write().unwrap() = std::mem::take(&mut self.0);
+            }
+        }
+        let _cwd = RestoreCwd(CWD.read().unwrap().clone());
+        let base = std::env::temp_dir().join(format!("win32-unc-{}", std::process::id()));
+        let local = base.join("local");
+        let remote = base.join("remote");
+        let _local = scoped_mount_for_test(r"Q:\", &local);
+        set_cwd(r"Q:\app");
+        assert_eq!(absolute(r"data\file"), r"Q:\app\data\file");
+        assert_eq!(absolute(r"\data\file"), r"Q:\data\file");
+        assert_eq!(absolute(r"Q:data\file"), r"Q:\app\data\file");
+        assert_eq!(absolute(r"\\?\Q:\data\file"), r"Q:\data\file");
+        let local_twin = local.join("pf-server").join("share").join("file");
+        assert_eq!(to_host(r"Q:\pf-server\share\file"), Some(local_twin));
+        let paths = [
+            r"\\pf-server\share\file",
+            r"//pf-server/share/file",
+            r"\\?\UNC\pf-server\share\file",
+            r"\??\UNC\pf-server\share\file",
+            r"\Device\Mup\pf-server\share\file",
+        ];
+        for p in paths {
+            assert_eq!(to_host(p), None, "{p}");
+            assert_eq!(to_host(&absolute(p)), None, "{p}");
+        }
+        let _server = scoped_mount_for_test(r"\\pf-server", &base);
+        for p in [
+            r"\\",
+            r"\\pf-server",
+            r"\\pf-server\",
+            r"\\pf-server\..\file",
+            r"\\pf-server\share\file",
+            r"\\?\UNC\.\Q:\app\file",
+            r"\??\UNC\?\Q:\app\file",
+        ] {
+            assert!(is_unc_path(p), "{p}");
+            assert_eq!(to_host(p), None, "{p}");
+        }
+        let _share = scoped_mount_for_test(r"\\pf-server\Share", &remote);
+        for p in paths {
+            assert_eq!(to_host(p), Some(remote.join("file")), "{p}");
+        }
+        assert_eq!(to_host(r"\\PF-SERVER\share\..\..\file"), Some(remote.join("file")));
+        assert_eq!(to_host(r"\\pf-server\share2\file"), None);
+        assert_eq!(to_host(r"\\other-server\share\file"), None);
+        assert_eq!(to_win(&remote.join("file")).as_deref(), Some(r"\\pf-server\Share\file"));
+        set_cwd(r"\\pf-server\Share\app");
+        assert_eq!(absolute(r"..\..\file"), r"\\pf-server\Share\file");
+        assert_eq!(absolute(r"\file"), r"\\pf-server\Share\file");
+        assert_eq!(absolute(r"Q:file"), r"Q:\file");
+    }
+
+    #[test]
+    fn volume_guid_paths_do_not_select_a_local_directory() {
+        let volume = "Volume{00000000-0000-0000-0000-000000000001}";
+        let local = std::env::temp_dir().join(format!("win32-volume-{}", std::process::id()));
+        let _mount = scoped_mount_for_test(&absolute(volume), &local);
+        let relative = format!(r"{volume}\leaf");
+        assert!(!is_volume_guid_path(&relative));
+        assert_eq!(to_host(&relative), Some(local.join("leaf")));
+        let canonical = format!(r"\\?\{relative}");
+        for prefix in [r"\\?\", r"\\.\", r"\??\", r"\DosDevices\", "//?/"] {
+            let name = format!("{prefix}{relative}");
+            assert!(is_volume_guid_path(&name), "{name}");
+            assert!(!is_unc_path(&name), "{name}");
+            assert_eq!(absolute(&name), canonical, "{name}");
+            assert_eq!(normalize(&name), canonical, "{name}");
+            assert_eq!(to_host(&name), None, "{name}");
+        }
+        assert_eq!(win32_to_nt_device_path(&canonical), format!(r"\??\{relative}"));
+        assert_eq!(device_name(r"\\?\volume{unknown}\NUL"), None);
+        assert_eq!(to_host(r"\??\VOLUME{invalid}\..\leaf"), None);
+        assert_eq!(absolute(r"\\?\Q:\ordinary"), r"Q:\ordinary");
+        assert_eq!(absolute(r"\DosDevices\Q:\ordinary"), r"Q:\ordinary");
+    }
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_fixture() -> TempDir {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("win32-path-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_descriptor_tracks_private_keystore_after_rename() {
+        use std::fs;
+        use std::os::unix::io::AsRawFd;
+
+        // Isolate the configured profile and start with an empty native set.
+        // The rest of the test process keeps its own profile and exclusions.
+        let Some(root) = std::env::var_os("PORT_TEST_PRIVATE_FD_ROOT") else {
+            let dir = temp_fixture();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "path::tests::open_descriptor_tracks_private_keystore_after_rename",
+                    "--test-threads=1",
+                ])
+                .env("TRANSLATOR_HOME", &dir.0)
+                .env("PORT_TEST_PRIVATE_FD_ROOT", &dir.0)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(dir.0.join("visible").is_file());
+            return;
+        };
+        let root = PathBuf::from(root);
+        assert_eq!(root, default_translator_root());
+        let store = capi_keystore_dir();
+        fs::create_dir(&store).unwrap();
+        let visible = root.join("visible");
+        let file = fs::File::options()
+            .create_new(true)
+            .write(true)
+            .open(&visible)
+            .unwrap();
+        assert!(!is_protected_fd(file.as_raw_fd()));
+        let hidden = store.join("private-文");
+        fs::rename(&visible, &hidden).unwrap();
+        assert!(!is_protected_host_write(&visible));
+        assert!(is_protected_host_write(&hidden));
+        assert!(is_protected_fd(file.as_raw_fd()));
+        fs::rename(&hidden, &visible).unwrap();
+        assert!(!is_protected_fd(file.as_raw_fd()));
+    }
+
+    #[test]
+    fn write_open_checks_dangling_and_resolved_leaf_links() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let temp = temp_fixture();
+        let dir = &temp.0;
+        let _mount = scoped_mount_for_test(r"Q:\LeafCheck", dir);
+        let _protection = snapshot_protected_native_for_test();
+        let mapped = |name: &str| to_host(&format!(r"Q:\LeafCheck\{name}")).unwrap();
+
+        // A missing ordinary destination can be created. A dangling link
+        // must not be mistaken for a missing ordinary destination.
+        let new_file = mapped("new");
+        assert!(!is_protected_host_open_for_write(&new_file));
+        symlink("new", dir.join("dangling")).unwrap();
+        let pending = mapped("dangling");
+        assert!(is_protected_host_open_for_write(&pending));
+        assert!(!is_protected_host_remove_or_rename(&pending));
+        assert!(!new_file.exists());
+
+        let protected = mapped("future");
+        protect_native_file(&protected);
+        symlink(&protected, dir.join("indirect")).unwrap();
+        symlink("indirect", dir.join("chain")).unwrap();
+        assert!(is_protected_host_open_for_write(&protected));
+        assert!(is_protected_host_open_for_write(&mapped("indirect")));
+        assert!(is_protected_host_open_for_write(&mapped("chain")));
+        assert!(!protected.exists());
+        symlink("cycle", dir.join("cycle")).unwrap();
+        assert!(is_protected_host_open_for_write(&mapped("cycle")));
+
+        // A verified, writable target remains accessible through its alias.
+        // Re-evaluate the cached name once the target becomes protected.
+        fs::write(&new_file, b"keep").unwrap();
+        assert!(!is_protected_host_open_for_write(&mapped("dangling")));
+        assert!(!is_protected_host_open_for_write(&new_file));
+        protect_native_file(&new_file);
+        assert!(is_protected_host_open_for_write(&mapped("dangling")));
+        assert_eq!(fs::read(&new_file).unwrap(), b"keep");
+    }
+
     #[test]
     fn mount_mapping() {
         let tmp = std::env::temp_dir().join("aw2_path_test");

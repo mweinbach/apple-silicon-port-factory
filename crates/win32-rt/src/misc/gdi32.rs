@@ -1,13 +1,94 @@
 //! gdi32.dll: in-memory 2D DIB rasterizer, GDI object tracking (DCs, DIB/DDB bitmaps,
 //! brushes, pens, fonts, regions), `GetObject`, font metrics, and per-DC gamma ramps.
 
+// Device state and bitmap semantics adapted from Wine 12.0-rc2,
+// dlls/gdi32/{dc,objects}.c and dlls/win32u/{dc,bitmap,bitblt}.c.
+// Copyright 1993, 1994 Alexandre Julliard, 1997 Bertho A. Stultiens,
+// 1998, 1999 Huw D M Davies, 2021 Jacek Caban for CodeWeavers.
+// Wine-derived portions are LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
 use crate::types::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+// Wine 12.0-rc2 dlls/gdi32/gdi32.spec and dlls/usp10/usp10.spec expose
+// Uniscribe under both DLL names. Keep one cache owner and one Win64 thunk
+// per function, including ScriptPlaceOpenType's 18-argument entry point.
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "GdiTransparentBlt", ptr: crate::Ptr(crate::bridge_entry!(GdiTransparentBlt)) },
+    crate::Export { name: "StretchBlt", ptr: crate::Ptr(crate::bridge_entry!(StretchBlt)) },
+    crate::Export { name: "GdiAlphaBlend", ptr: crate::Ptr(crate::bridge_entry!(GdiAlphaBlend)) },
+    crate::Export { name: "ScriptApplyDigitSubstitution", ptr: crate::Ptr(super::usp10::ScriptApplyDigitSubstitution as *const ()) },
+    crate::Export { name: "ScriptApplyLogicalWidth", ptr: crate::Ptr(super::usp10::ScriptApplyLogicalWidth as *const ()) },
+    crate::Export { name: "ScriptBreak", ptr: crate::Ptr(super::usp10::ScriptBreak as *const ()) },
+    crate::Export { name: "ScriptCPtoX", ptr: crate::Ptr(super::usp10::ScriptCPtoX as *const ()) },
+    crate::Export { name: "ScriptCacheGetHeight", ptr: crate::Ptr(super::usp10::ScriptCacheGetHeight as *const ()) },
+    crate::Export { name: "ScriptFreeCache", ptr: crate::Ptr(super::usp10::ScriptFreeCache as *const ()) },
+    crate::Export { name: "ScriptGetCMap", ptr: crate::Ptr(super::usp10::ScriptGetCMap as *const ()) },
+    crate::Export { name: "ScriptGetFontFeatureTags", ptr: crate::Ptr(super::usp10::ScriptGetFontFeatureTags as *const ()) },
+    crate::Export { name: "ScriptGetFontLanguageTags", ptr: crate::Ptr(super::usp10::ScriptGetFontLanguageTags as *const ()) },
+    crate::Export { name: "ScriptGetFontProperties", ptr: crate::Ptr(super::usp10::ScriptGetFontProperties as *const ()) },
+    crate::Export { name: "ScriptGetFontScriptTags", ptr: crate::Ptr(super::usp10::ScriptGetFontScriptTags as *const ()) },
+    crate::Export { name: "ScriptGetGlyphABCWidth", ptr: crate::Ptr(super::usp10::ScriptGetGlyphABCWidth as *const ()) },
+    crate::Export { name: "ScriptGetLogicalWidths", ptr: crate::Ptr(super::usp10::ScriptGetLogicalWidths as *const ()) },
+    crate::Export { name: "ScriptGetProperties", ptr: crate::Ptr(super::usp10::ScriptGetProperties as *const ()) },
+    crate::Export { name: "ScriptIsComplex", ptr: crate::Ptr(super::usp10::ScriptIsComplex as *const ()) },
+    crate::Export { name: "ScriptItemize", ptr: crate::Ptr(super::usp10::ScriptItemize as *const ()) },
+    crate::Export { name: "ScriptItemizeOpenType", ptr: crate::Ptr(super::usp10::ScriptItemizeOpenType as *const ()) },
+    crate::Export { name: "ScriptJustify", ptr: crate::Ptr(super::usp10::ScriptJustify as *const ()) },
+    crate::Export { name: "ScriptLayout", ptr: crate::Ptr(super::usp10::ScriptLayout as *const ()) },
+    crate::Export { name: "ScriptPlace", ptr: crate::Ptr(super::usp10::ScriptPlace as *const ()) },
+    crate::Export { name: "ScriptPlaceOpenType", ptr: crate::Ptr(super::usp10::ScriptPlaceOpenType as *const ()) },
+    crate::Export { name: "ScriptRecordDigitSubstitution", ptr: crate::Ptr(super::usp10::ScriptRecordDigitSubstitution as *const ()) },
+    crate::Export { name: "ScriptShape", ptr: crate::Ptr(super::usp10::ScriptShape as *const ()) },
+    crate::Export { name: "ScriptShapeOpenType", ptr: crate::Ptr(super::usp10::ScriptShapeOpenType as *const ()) },
+    crate::Export { name: "ScriptStringAnalyse", ptr: crate::Ptr(super::usp10::ScriptStringAnalyse as *const ()) },
+    crate::Export { name: "ScriptStringCPtoX", ptr: crate::Ptr(super::usp10::ScriptStringCPtoX as *const ()) },
+    crate::Export { name: "ScriptStringFree", ptr: crate::Ptr(super::usp10::ScriptStringFree as *const ()) },
+    crate::Export { name: "ScriptStringGetLogicalWidths", ptr: crate::Ptr(super::usp10::ScriptStringGetLogicalWidths as *const ()) },
+    crate::Export { name: "ScriptStringGetOrder", ptr: crate::Ptr(super::usp10::ScriptStringGetOrder as *const ()) },
+    crate::Export { name: "ScriptStringOut", ptr: crate::Ptr(super::usp10::ScriptStringOut as *const ()) },
+    crate::Export { name: "ScriptStringValidate", ptr: crate::Ptr(super::usp10::ScriptStringValidate as *const ()) },
+    crate::Export { name: "ScriptStringXtoCP", ptr: crate::Ptr(super::usp10::ScriptStringXtoCP as *const ()) },
+    crate::Export { name: "ScriptString_pLogAttr", ptr: crate::Ptr(super::usp10::ScriptString_pLogAttr as *const ()) },
+    crate::Export { name: "ScriptString_pSize", ptr: crate::Ptr(super::usp10::ScriptString_pSize as *const ()) },
+    crate::Export { name: "ScriptString_pcOutChars", ptr: crate::Ptr(super::usp10::ScriptString_pcOutChars as *const ()) },
+    crate::Export { name: "ScriptTextOut", ptr: crate::Ptr(super::usp10::ScriptTextOut as *const ()) },
+    crate::Export { name: "ScriptXtoCP", ptr: crate::Ptr(super::usp10::ScriptXtoCP as *const ()) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
+
+// USER32 owns the DLL names. The rasterizer needs access to the GDI object lock.
+mod icon_draw;
+pub use icon_draw::{DrawIcon, DrawIconEx};
+
+mod paint;
+// @exports GdiGradientFill CreatePolygonRgn CreatePolyPolygonRgn GetPolyFillMode SetPolyFillMode
+// @exports FillRgn PaintRgn InvertRgn LineTo Polyline
+// @exports PolylineTo PolyPolyline Polygon PolyPolygon PolyBezier
+// @exports PolyBezierTo
+pub use paint::{
+    GdiGradientFill, CreatePolygonRgn, CreatePolyPolygonRgn, GetPolyFillMode, SetPolyFillMode,
+    FillRgn, PaintRgn, InvertRgn, LineTo, Polyline,
+    PolylineTo, PolyPolyline, Polygon, PolyPolygon, PolyBezier,
+    PolyBezierTo,
+};
+
+mod text;
+pub(super) use text::character_list_widths;
+// @exports GetTextCharacterExtra SetTextCharacterExtra GetTextFaceW GetTextFaceA
+// @exports GetCharWidth32W GetCharWidth32A GetCharWidthW GetCharWidthA
+// @exports GetCharWidthFloatW GetCharWidthFloatA GetTextExtentExPointW GetTextExtentExPointA
+// @exports ExtTextOutA ExtTextOutW
+// @exports GetGlyphIndicesW GetGlyphIndicesA GetCharWidthI GetTextExtentExPointI GetTextExtentPointI
+pub use text::{
+    GetTextCharacterExtra, SetTextCharacterExtra, GetTextFaceW, GetTextFaceA,
+    GetCharWidth32W, GetCharWidth32A, GetCharWidthW, GetCharWidthA,
+    GetCharWidthFloatW, GetCharWidthFloatA, GetTextExtentExPointW, GetTextExtentExPointA,
+    ExtTextOutA, ExtTextOutW,
+    GetGlyphIndicesW, GetGlyphIndicesA, GetCharWidthI, GetTextExtentExPointI, GetTextExtentPointI,
+};
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -251,17 +332,17 @@ const _: () = assert!(std::mem::size_of::<TEXTMETRICW>() == 60);
 /// Y-X-banded GDI region representation (sorted non-overlapping horizontal bands with coalescing).
 // Based on Wine 11.23 dlls/win32u/region.c (LGPL-2.1-or-later)
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RegionData {
-    rects: Vec<GdiRect>,
-    extents: GdiRect,
+pub(super) struct RegionData {
+    pub(super) rects: Vec<GdiRect>,
+    pub(super) extents: GdiRect,
 }
 
 impl RegionData {
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self { rects: Vec::new(), extents: GdiRect::default() }
     }
 
-    fn from_rect(l: i32, t: i32, r: i32, b: i32) -> Self {
+    pub(super) fn from_rect(l: i32, t: i32, r: i32, b: i32) -> Self {
         let (left, right) = if l <= r { (l, r) } else { (r, l) };
         let (top, bottom) = if t <= b { (t, b) } else { (b, t) };
         if left == right || top == bottom {
@@ -271,19 +352,20 @@ impl RegionData {
         Self { rects: vec![rect], extents: rect }
     }
 
-    fn from_ellipse(l: i32, t: i32, r: i32, b: i32) -> Self {
+    fn from_ellipse(l: i32, t: i32, r: i32, b: i32) -> Option<Self> {
         let (left, right) = if l <= r { (l, r) } else { (r, l) };
         let (top, bottom) = if t <= b { (t, b) } else { (b, t) };
         // Windows CreateEllipticRgn excludes the bottom-right pixel row/col like GDI ellipses.
-        let w = (right - left) - 1;
-        let h = (bottom - top) - 1;
+        let w = right.checked_sub(left)?.saturating_sub(1);
+        let h = bottom.checked_sub(top)?.saturating_sub(1);
         if w <= 0 || h <= 0 {
-            return Self::empty();
+            return Some(Self::empty());
         }
         let rx = w as f64 * 0.5;
         let ry = h as f64 * 0.5;
         let cx = left as f64 + rx;
         let cy = top as f64 + ry;
+        if h > 1 << 22 { return None; }
         let mut reg = Self::empty();
         let mut prev_band = 0usize;
         for y in top..(top + h) {
@@ -297,29 +379,32 @@ impl RegionData {
             let x1 = (cx + dx).round() as i32;
             if x0 < x1 {
                 let cur_band = reg.rects.len();
+                if cur_band >= Self::MAX_RECTS { return None; }
+                reg.rects.try_reserve(1).ok()?;
                 reg.rects.push(GdiRect { left: x0, top: y, right: x1, bottom: y + 1 });
                 prev_band = Self::coalesce(&mut reg.rects, prev_band, cur_band);
             }
         }
         reg.recompute_extents();
-        reg
+        Some(reg)
     }
 
-    fn from_round_rect(l: i32, t: i32, r: i32, b: i32, cw: i32, ch: i32) -> Self {
+    fn from_round_rect(l: i32, t: i32, r: i32, b: i32, cw: i32, ch: i32) -> Option<Self> {
         let (left, right) = if l <= r { (l, r) } else { (r, l) };
         let (top, bottom) = if t <= b { (t, b) } else { (b, t) };
-        let w = (right - left) - 1;
-        let h = (bottom - top) - 1;
+        let w = right.checked_sub(left)?.saturating_sub(1);
+        let h = bottom.checked_sub(top)?.saturating_sub(1);
         if w <= 0 || h <= 0 {
-            return Self::empty();
+            return Some(Self::empty());
         }
-        let ew = cw.abs().min(w);
-        let eh = ch.abs().min(h);
+        let ew = cw.saturating_abs().min(w);
+        let eh = ch.saturating_abs().min(h);
         if ew <= 1 || eh <= 1 {
-            return Self::from_rect(left, top, left + w, top + h);
+            return Some(Self::from_rect(left, top, left + w, top + h));
         }
         let rx = ew as f64 * 0.5;
         let ry = eh as f64 * 0.5;
+        if h > 1 << 22 { return None; }
         let mut reg = Self::empty();
         let mut prev_band = 0usize;
         for y in top..(top + h) {
@@ -339,12 +424,14 @@ impl RegionData {
             let x1 = ((left + w) as f64 - inset).round() as i32;
             if x0 < x1 {
                 let cur_band = reg.rects.len();
+                if cur_band >= Self::MAX_RECTS { return None; }
+                reg.rects.try_reserve(1).ok()?;
                 reg.rects.push(GdiRect { left: x0, top: y, right: x1, bottom: y + 1 });
                 prev_band = Self::coalesce(&mut reg.rects, prev_band, cur_band);
             }
         }
         reg.recompute_extents();
-        reg
+        Some(reg)
     }
 
     fn complexity(&self) -> i32 {
@@ -371,7 +458,7 @@ impl RegionData {
         self.extents = GdiRect { left: l, top: t, right: r, bottom: b };
     }
 
-    fn offset(&mut self, dx: i32, dy: i32) {
+    pub(super) fn offset(&mut self, dx: i32, dy: i32) {
         if self.rects.is_empty() || (dx == 0 && dy == 0) {
             return;
         }
@@ -387,7 +474,7 @@ impl RegionData {
         self.extents.bottom = self.extents.bottom.wrapping_add(dy);
     }
 
-    fn pt_in_region(&self, x: i32, y: i32) -> bool {
+    pub(super) fn pt_in_region(&self, x: i32, y: i32) -> bool {
         if self.rects.is_empty()
             || x < self.extents.left
             || x >= self.extents.right
@@ -407,7 +494,7 @@ impl RegionData {
         false
     }
 
-    fn rect_in_region(&self, rc: &GdiRect) -> bool {
+    pub(super) fn rect_in_region(&self, rc: &GdiRect) -> bool {
         let (l, r) = if rc.left <= rc.right { (rc.left, rc.right) } else { (rc.right, rc.left) };
         let (t, b) = if rc.top <= rc.bottom { (rc.top, rc.bottom) } else { (rc.bottom, rc.top) };
         if l >= r || t >= b || self.rects.is_empty() {
@@ -464,16 +551,27 @@ impl RegionData {
 
     /// Band-sweep boolean operation over two Y-X-banded regions (`REGION_RegionOp`).
     // Based on Wine 11.23 dlls/win32u/region.c (LGPL-2.1-or-later)
+    const MAX_RECTS: usize = 1 << 20;
+
+    // A vertical stripe region intersected with horizontal stripes can grow
+    // quadratically despite small inputs. Each band emits at most one result
+    // interval per input interval. Bound revisits as well as retained storage.
     fn region_op(
         reg1: &Self,
         reg2: &Self,
         overlap_fn: fn(&mut Vec<GdiRect>, &[GdiRect], &[GdiRect], i32, i32),
         non_o1: Option<fn(&mut Vec<GdiRect>, &[GdiRect], i32, i32)>,
         non_o2: Option<fn(&mut Vec<GdiRect>, &[GdiRect], i32, i32)>,
-    ) -> Self {
+    ) -> Option<Self> {
         let r1 = &reg1.rects;
         let r2 = &reg2.rects;
-        let mut out = Vec::with_capacity(r1.len() + r2.len());
+        let mut out = Vec::new();
+        let mut remaining = 1usize << 25;
+        let mut prepare = |out: &mut Vec<GdiRect>, n: usize| -> Option<()> {
+            remaining = remaining.checked_sub(n)?;
+            if out.len() > Self::MAX_RECTS || n > 2 * Self::MAX_RECTS { return None; }
+            out.try_reserve(n).ok()
+        };
         let mut i1 = 0usize;
         let mut i2 = 0usize;
         let mut ybot = reg1.extents.top.min(reg2.extents.top);
@@ -495,6 +593,7 @@ impl RegionData {
                 let bot = r1[i1].bottom.min(r2[i2].top);
                 if top < bot {
                     if let Some(f) = non_o1 {
+                        prepare(&mut out, b1_end - i1)?;
                         f(&mut out, &r1[i1..b1_end], top, bot);
                     }
                 }
@@ -504,6 +603,7 @@ impl RegionData {
                 let bot = r2[i2].bottom.min(r1[i1].top);
                 if top < bot {
                     if let Some(f) = non_o2 {
+                        prepare(&mut out, b2_end - i2)?;
                         f(&mut out, &r2[i2..b2_end], top, bot);
                     }
                 }
@@ -518,6 +618,7 @@ impl RegionData {
             ybot = r1[i1].bottom.min(r2[i2].bottom);
             let cur_band = out.len();
             if ybot > ytop {
+                prepare(&mut out, b1_end - i1 + (b2_end - i2))?;
                 overlap_fn(&mut out, &r1[i1..b1_end], &r2[i2..b2_end], ytop, ybot);
             }
             if out.len() != cur_band {
@@ -542,6 +643,7 @@ impl RegionData {
                     let cur_band = out.len();
                     let top = r1[i1].top.max(ybot);
                     if top < r1[i1].bottom {
+                        prepare(&mut out, b1_end - i1)?;
                         f(&mut out, &r1[i1..b1_end], top, r1[i1].bottom);
                     }
                     if out.len() != cur_band {
@@ -560,6 +662,7 @@ impl RegionData {
                     let cur_band = out.len();
                     let top = r2[i2].top.max(ybot);
                     if top < r2[i2].bottom {
+                        prepare(&mut out, b2_end - i2)?;
                         f(&mut out, &r2[i2..b2_end], top, r2[i2].bottom);
                     }
                     if out.len() != cur_band {
@@ -570,9 +673,10 @@ impl RegionData {
             }
         }
 
+        if out.len() > Self::MAX_RECTS { return None; }
         let mut res = Self { rects: out, extents: GdiRect::default() };
         res.recompute_extents();
-        res
+        Some(res)
     }
 
     fn copy_band(out: &mut Vec<GdiRect>, band: &[GdiRect], top: i32, bottom: i32) {
@@ -683,7 +787,15 @@ impl RegionData {
         }
     }
 
-    fn intersect(a: &Self, b: &Self) -> Self {
+    fn try_clone_bands(&self) -> Option<Self> {
+        if self.rects.len() > Self::MAX_RECTS { return None; }
+        let mut rects = Vec::new();
+        rects.try_reserve_exact(self.rects.len()).ok()?;
+        rects.extend_from_slice(&self.rects);
+        Some(Self { rects, extents: self.extents })
+    }
+
+    pub(super) fn intersect(a: &Self, b: &Self) -> Option<Self> {
         if a.rects.is_empty()
             || b.rects.is_empty()
             || a.extents.right <= b.extents.left
@@ -691,24 +803,24 @@ impl RegionData {
             || a.extents.bottom <= b.extents.top
             || b.extents.bottom <= a.extents.top
         {
-            return Self::empty();
+            return Some(Self::empty());
         }
         Self::region_op(a, b, Self::intersect_band, None, None)
     }
 
-    fn union(a: &Self, b: &Self) -> Self {
+    pub(super) fn union(a: &Self, b: &Self) -> Option<Self> {
         if a.rects.is_empty() {
-            return b.clone();
+            return b.try_clone_bands();
         }
         if b.rects.is_empty() {
-            return a.clone();
+            return a.try_clone_bands();
         }
         Self::region_op(a, b, Self::union_band, Some(Self::copy_band), Some(Self::copy_band))
     }
 
-    fn subtract(a: &Self, b: &Self) -> Self {
+    pub(super) fn subtract(a: &Self, b: &Self) -> Option<Self> {
         if a.rects.is_empty() {
-            return Self::empty();
+            return Some(Self::empty());
         }
         if b.rects.is_empty()
             || a.extents.right <= b.extents.left
@@ -716,14 +828,14 @@ impl RegionData {
             || a.extents.bottom <= b.extents.top
             || b.extents.bottom <= a.extents.top
         {
-            return a.clone();
+            return a.try_clone_bands();
         }
         Self::region_op(a, b, Self::subtract_band, Some(Self::copy_band), None)
     }
 
-    fn xor(a: &Self, b: &Self) -> Self {
-        let ab = Self::subtract(a, b);
-        let ba = Self::subtract(b, a);
+    pub(super) fn xor(a: &Self, b: &Self) -> Option<Self> {
+        let ab = Self::subtract(a, b)?;
+        let ba = Self::subtract(b, a)?;
         Self::union(&ab, &ba)
     }
 }
@@ -834,6 +946,7 @@ impl Drop for BitmapBuffer {
 
 #[derive(Clone, Debug)]
 struct BitmapData {
+    dimension: (i32, i32),
     width: usize,
     height: usize,
     bpp: u16,
@@ -845,10 +958,49 @@ struct BitmapData {
     byte_len: usize,
 }
 
+/// Keep the selected bitmap alive and serialize access with ordinary GDI
+/// pixel operations. The closure must neither re-enter GDI nor retain bits.
+pub(crate) fn with_bitmap_bits<R>(
+    bitmap: usize,
+    f: impl FnOnce(*mut u8, usize, usize) -> R,
+) -> Option<R> {
+    let objects = objs().lock().unwrap_or_else(|e| e.into_inner());
+    let Obj::Bitmap(bm) = objects.get(&bitmap)? else { return None; };
+    let bits = bm.bits_ptr() as *mut u8;
+    if bits.is_null() || bm.byte_len == 0
+        || (bm.backing.external_bits && !guest_buffer(bits, bm.byte_len, true)) {
+        return None;
+    }
+    Some(f(bits, bm.stride, bm.byte_len))
+}
+
 impl BitmapData {
     #[inline]
     fn bits_ptr(&self) -> usize {
         self.backing.bits_ptr
+    }
+
+    // Check the complete layout before starting a multi-row operation. The
+    // caller holds the object lock (or a backing Arc) for the operation.
+    fn valid_storage(&self, row: usize, write: bool) -> bool {
+        if row == 0 || row > self.stride || self.height == 0 || self.bits_ptr() == 0 {
+            return false;
+        }
+        let Some(end) = (self.height-1).checked_mul(self.stride).and_then(|n| n.checked_add(row))
+            else { return false };
+        end <= self.byte_len && (!self.backing.external_bits
+            || guest_buffer(self.bits_ptr() as *const u8, end, write))
+    }
+
+    fn valid_pixels(&self, write: bool) -> bool {
+        self.width.checked_mul(self.bpp as usize)
+            .is_some_and(|n| self.valid_storage(n.div_ceil(8), write))
+    }
+
+    fn overlaps(&self, ptr: *const u8, n: usize) -> bool {
+        let a = self.bits_ptr();
+        let b = ptr as usize;
+        a < b.saturating_add(n) && b < a.saturating_add(self.byte_len)
     }
 
     fn row_offset(&self, y: usize) -> Option<usize> {
@@ -1005,6 +1157,24 @@ impl BitmapData {
 #[derive(Clone, Debug)]
 struct DcData {
     window: usize,
+    gamma_ramp: Option<Box<[u16; 768]>>,
+    state: DcState,
+    saved: Vec<DcState>,
+}
+
+// Only logical state belongs to SaveDC. The device, its gamma ramp and the
+// history stack itself are never copied into an individual saved level.
+#[derive(Clone, Debug)]
+struct DcState {
+    current_pos: POINT,
+    brush_org: POINT,
+    brush_color: u32,
+    pen_color: u32,
+    arc_direction: i32,
+    rop2: i32,
+    poly_fill: i32,
+    text_align: u32,
+    char_extra: i32,
     font: usize,
     bitmap: usize,
     brush: usize,
@@ -1013,7 +1183,6 @@ struct DcData {
     bk_color: u32,
     bk_mode: i32,
     stretch_blt_mode: i32,
-    gamma_ramp: Option<Box<[u16; 768]>>,
     clip_rgn: Option<RegionData>,
     graphics_mode: i32,
     map_mode: i32,
@@ -1027,10 +1196,37 @@ struct DcData {
     vport_to_world_valid: bool,
 }
 
+impl std::ops::Deref for DcData {
+    type Target = DcState;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for DcData {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
+}
+
 impl DcData {
     fn new(window: usize) -> Self {
+        Self { window, gamma_ramp: None, state: DcState::default(), saved: Vec::new() }
+    }
+}
+
+impl Default for DcState {
+    fn default() -> Self {
         Self {
-            window,
+            current_pos: POINT::default(),
+            brush_org: POINT::default(),
+            brush_color: 0x00ff_ffff,
+            pen_color: 0,
+            arc_direction: 1, // AD_COUNTERCLOCKWISE
+            poly_fill: 1, // ALTERNATE
+            rop2: 13, // R2_COPYPEN
+            char_extra: 0,
+            text_align: 0, // TA_LEFT | TA_TOP | TA_NOUPDATECP
             font: stock_handle(SYSTEM_FONT),
             bitmap: stock_handle(DEFAULT_STOCK_BITMAP),
             brush: stock_handle(WHITE_BRUSH),
@@ -1039,7 +1235,6 @@ impl DcData {
             bk_color: 0x00FF_FFFF,
             bk_mode: 2, // OPAQUE
             stretch_blt_mode: 1, // BLACKONWHITE
-            gamma_ramp: None,
             clip_rgn: None,
             graphics_mode: GM_COMPATIBLE,
             map_mode: MM_TEXT,
@@ -1052,6 +1247,87 @@ impl DcData {
             vport_to_world: XFORM::identity(),
             vport_to_world_valid: true,
         }
+    }
+
+}
+
+impl DcState {
+    fn map_point(xf: XFORM, pt: POINT) -> POINT {
+        let (x, y) = (pt.x as f64, pt.y as f64);
+        POINT {
+            x: gdi_round(x * xf.eM11 as f64 + y * xf.eM21 as f64 + xf.eDx as f64),
+            y: gdi_round(x * xf.eM12 as f64 + y * xf.eM22 as f64 + xf.eDy as f64),
+        }
+    }
+
+    fn device_point(&self, pt: POINT) -> POINT {
+        Self::map_point(self.world_to_vport, pt)
+    }
+
+    // A blit can mirror and scale independently on both axes, but a rotated
+    // or sheared source would require a parallelogram transfer.
+    fn device_transfer(&self, x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+        let m = self.world_to_vport;
+        if m.eM12 != 0.0 || m.eM21 != 0.0 {
+            crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+            return None;
+        }
+        let pt = self.device_point(POINT { x, y });
+        let width = if m.eM11 == 1.0 { w } else {
+            let end = gdi_round((x as f64 + w as f64) * m.eM11 as f64 + m.eDx as f64);
+            end.saturating_sub(pt.x)
+        };
+        let height = if m.eM22 == 1.0 { h } else {
+            let end = gdi_round((y as f64 + h as f64) * m.eM22 as f64 + m.eDy as f64);
+            end.saturating_sub(pt.y)
+        };
+        Some((pt.x, pt.y, width, height))
+    }
+
+    fn mapped_clip(&self, l: i32, t: i32, r: i32, b: i32, bounds: GdiRect) -> Option<RegionData> {
+        let p = [(l,t),(r,t),(r,b),(l,b)].map(|(x,y)| self.device_point(POINT { x, y }));
+        if self.world_to_vport.eM12 == 0.0 && self.world_to_vport.eM21 == 0.0 {
+            Some(RegionData::from_rect(p[0].x, p[0].y, p[2].x, p[2].y))
+        } else {
+            RegionData::contours(&[p.to_vec()], true, Some(bounds))
+        }
+    }
+
+    fn logical_bounds(&self, rc: GdiRect) -> Option<GdiRect> {
+        if !self.vport_to_world_valid { return None; }
+        if rc.left >= rc.right || rc.top >= rc.bottom { return Some(GdiRect::default()); }
+        let p = [(rc.left,rc.top),(rc.right,rc.top),(rc.right,rc.bottom),(rc.left,rc.bottom)]
+            .map(|(x,y)| Self::map_point(self.vport_to_world, POINT { x, y }));
+        Some(GdiRect {
+            left: p.iter().map(|p| p.x).min()?,
+            top: p.iter().map(|p| p.y).min()?,
+            right: p.iter().map(|p| p.x).max()?,
+            bottom: p.iter().map(|p| p.y).max()?,
+        })
+    }
+
+    fn accepts(&self, x: i32, y: i32) -> bool {
+        self.clip_rgn.as_ref().is_none_or(|clip| clip.pt_in_region(x, y))
+    }
+
+    fn brush(&self, m: &HashMap<usize, Obj>, handle: usize) -> BrushData {
+        let mut brush = resolve_brush(m, handle);
+        if handle == stock_handle(DC_BRUSH) {
+            brush.color = self.brush_color;
+        }
+        brush
+    }
+
+    fn pen(&self, m: &HashMap<usize, Obj>) -> PenData {
+        let mut pen = resolve_pen(m, self.pen);
+        if self.pen == stock_handle(DC_PEN) {
+            pen.color = self.pen_color;
+        }
+        pen
+    }
+
+    fn hatch_on(&self, hatch: usize, x: i32, y: i32) -> bool {
+        hatch_pixel_on(hatch, x.wrapping_sub(self.brush_org.x), y.wrapping_sub(self.brush_org.y))
     }
 
     // Based on Wine 11.23 dlls/win32u/dc.c DC_UpdateXforms (LGPL-2.1-or-later)
@@ -1109,7 +1385,7 @@ fn gdi_muldiv(a: i32, b: i32, c: i32) -> i32 {
     if c == 0 {
         return -1;
     }
-    let (a, c) = if c < 0 { (-a as i64, -c as i64) } else { (a as i64, c as i64) };
+    let (a, c) = if c < 0 { (-(a as i64), -(c as i64)) } else { (a as i64, c as i64) };
     let b = b as i64;
     let prod = a * b;
     let res = if (a < 0 && b < 0) || (a >= 0 && b >= 0) {
@@ -1369,15 +1645,13 @@ pub(crate) fn copy_bitmap_bgra_opaque(hbm: usize) -> Option<(u32, u32, u16, Vec<
     if total > 256 * 1024 * 1024 {
         return None;
     }
-    let mut out = vec![0u8; total];
+    if !bm.valid_pixels(false) { return None; }
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).ok()?;
     for y in 0..bm.height {
         for x in 0..bm.width {
-            let rgba = unsafe { bm.get_rgba(x as i32, y as i32) }.unwrap_or([0, 0, 0, 0xFF]);
-            let off = (y * bm.width + x) * 4;
-            out[off] = rgba[2]; // B
-            out[off + 1] = rgba[1]; // G
-            out[off + 2] = rgba[0]; // R
-            out[off + 3] = 0xFF; // HBITMAP alpha channel is ignored by GDI+
+            let [r, g, b, _] = unsafe { bm.get_rgba(x as i32, y as i32) }?;
+            out.extend_from_slice(&[b, g, r, 0xff]); // GDI+ ignores HBITMAP alpha.
         }
     }
     Some((w, h, bm.bpp, out))
@@ -1402,6 +1676,8 @@ pub unsafe extern "win64" fn DeleteDC(hdc: usize) -> BOOL {
     match m.get(&hdc) {
         Some(Obj::Dc(dc)) if dc.window == 0 => {
             m.remove(&hdc);
+            drop(m);
+            super::opengl32::forget_dc_pixel_format(hdc);
             TRUE
         }
         _ => FALSE,
@@ -1639,6 +1915,7 @@ pub unsafe extern "win64" fn CreateDIBSection(
     objs().lock().unwrap().insert(
         h,
         Obj::Bitmap(BitmapData {
+            dimension: (0, 0),
             width,
             height,
             bpp,
@@ -1674,6 +1951,7 @@ pub(crate) fn create_external_surface_dc(
     m.insert(
         hbmp,
         Obj::Bitmap(BitmapData {
+            dimension: (0, 0),
             width,
             height,
             bpp: 32,
@@ -1700,6 +1978,24 @@ pub(crate) fn destroy_external_surface_dc(hdc: usize, hbmp: usize) {
     // Drop outside the global object-table lock so releasing the final external owner
     // (e.g. a Metal staging resource) never runs teardown while holding `objs()`.
     drop(removed);
+    super::opengl32::forget_dc_pixel_format(hdc);
+}
+
+// USER32 owns the lifetime of cached system color brushes and pens.
+// Always acquire the object table before this set to serialize with deletion.
+fn system_objects() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub(crate) fn set_system_object(handle: usize, system: bool) {
+    let m = objs().lock().unwrap();
+    let mut cached = system_objects().lock().unwrap();
+    if system && matches!(m.get(&handle), Some(Obj::Brush(_) | Obj::Pen(_))) {
+        cached.insert(handle);
+    } else {
+        cached.remove(&handle);
+    }
 }
 
 pub unsafe extern "win64" fn DeleteObject(h: usize) -> BOOL {
@@ -1707,9 +2003,10 @@ pub unsafe extern "win64" fn DeleteObject(h: usize) -> BOOL {
         return TRUE; // deleting a stock object is a harmless no-op
     }
     let mut m = objs().lock().unwrap();
+    if system_objects().lock().unwrap().contains(&h) { return TRUE; }
     // Per Win32 GDI contract, reject deleting a bitmap while it is selected into any DC.
-    if matches!(m.get(&h), Some(Obj::Bitmap(_)))
-        && m.values().any(|o| matches!(o, Obj::Dc(dc) if dc.bitmap == h))
+    if m.values().any(|o| matches!(o, Obj::Dc(dc) if dc.bitmap == h
+        || dc.saved.iter().any(|s| [s.bitmap, s.font, s.pen, s.brush].contains(&h))))
     {
         return FALSE;
     }
@@ -1769,7 +2066,7 @@ pub unsafe extern "win64" fn SelectObject(hdc: usize, obj: usize) -> usize {
         }
         if !is_stock(obj)
             && m.iter()
-                .any(|(&other_hdc, o)| other_hdc != hdc && matches!(o, Obj::Dc(odc) if odc.bitmap == obj))
+                .any(|(&other_hdc, o)| other_hdc != hdc && matches!(o, Obj::Dc(odc) if odc.bitmap == obj || odc.saved.iter().any(|s| s.bitmap == obj)))
         {
             return 0;
         }
@@ -1859,48 +2156,32 @@ fn char_width_hundredths(ch: char, monospace: bool) -> i64 {
     }
 }
 
-fn measure_text(font: &FontData, text: &str) -> SIZE {
-    let height = if font.height != 0 { font.height.unsigned_abs() as i32 } else { 16 };
-    if text.is_empty() {
-        return SIZE { cx: 0, cy: height };
-    }
-    let mono = font.is_monospace();
-    let mut total_h: i64 = 0;
-    for ch in text.chars() {
-        total_h += char_width_hundredths(ch, mono);
-    }
+// Validate guest array spans before iterating over counts supplied by the caller.
+// The query is a snapshot, like VirtualQuery, and does not pin the pages.
+pub(super) fn guest_buffer<T>(p: *const T, count: usize, write: bool) -> bool {
+    count == 0 || (!p.is_null() && count.checked_mul(std::mem::size_of::<T>()).is_some_and(|bytes| {
+        crate::kernel32::memory::inaccessible(p as usize, bytes, write).is_none()
+    }))
+}
+
+fn font_height(font: &FontData) -> i32 {
+    if font.height == 0 { 16 } else { font.height.saturating_abs() }
+}
+
+fn rounded_width(font: &FontData, mono: bool, mut total: i64) -> i32 {
     if font.weight >= 700 {
-        total_h = (total_h * 108 + 50) / 100;
+        total = (total * 108 + 50) / 100;
     }
-    let cx = if font.width > 0 {
-        let base_w = if mono { 58 } else { 50 };
-        ((total_h * (font.width as i64) + (base_w / 2)) / base_w) as i32
+    let (scale, base) = if font.width > 0 {
+        (font.width, if mono { 58 } else { 50 })
     } else {
-        ((total_h * (height as i64) + 50) / 100) as i32
+        (font_height(font), 100)
     };
-    SIZE { cx, cy: height }
+    ((total.saturating_mul(scale as i64).saturating_add(base / 2)) / base).min(i32::MAX as i64) as i32
 }
 
 pub unsafe extern "win64" fn GetTextExtentPoint32W(hdc: usize, s: LPCWSTR, n: i32, out: *mut SIZE) -> BOOL {
-    if out.is_null() || (s.is_null() && n > 0) || n < 0 {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let font = {
-        let m = objs().lock().unwrap();
-        let Some(Obj::Dc(dc)) = m.get(&hdc) else {
-            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        };
-        resolve_font(&m, dc.font)
-    };
-    let mut units = Vec::with_capacity(n as usize);
-    for i in 0..(n as usize) {
-        units.push(s.add(i).read_unaligned());
-    }
-    let text = String::from_utf16_lossy(&units);
-    out.write_unaligned(measure_text(&font, &text));
-    TRUE
+    GetTextExtentExPointW(hdc, s, n, -1, std::ptr::null_mut(), std::ptr::null_mut(), out)
 }
 
 pub unsafe extern "win64" fn GetTextExtentPointW(hdc: usize, s: LPCWSTR, n: i32, out: *mut SIZE) -> BOOL {
@@ -1908,44 +2189,45 @@ pub unsafe extern "win64" fn GetTextExtentPointW(hdc: usize, s: LPCWSTR, n: i32,
 }
 
 pub unsafe extern "win64" fn GetTextExtentPoint32A(hdc: usize, s: LPCSTR, n: i32, out: *mut SIZE) -> BOOL {
-    if out.is_null() || (s.is_null() && n > 0) || n < 0 {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let font = {
-        let m = objs().lock().unwrap();
-        let Some(Obj::Dc(dc)) = m.get(&hdc) else {
-            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        };
-        resolve_font(&m, dc.font)
-    };
-    let bytes = if n > 0 { std::slice::from_raw_parts(s, n as usize) } else { &[] };
-    let text = String::from_utf8_lossy(bytes);
-    out.write_unaligned(measure_text(&font, &text));
-    TRUE
+    GetTextExtentExPointA(hdc, s, n, -1, std::ptr::null_mut(), std::ptr::null_mut(), out)
 }
 
 pub unsafe extern "win64" fn GetTextExtentPointA(hdc: usize, s: LPCSTR, n: i32, out: *mut SIZE) -> BOOL {
     GetTextExtentPoint32A(hdc, s, n, out)
 }
 
+// Wine 12.0-rc2 dlls/gdi32/text.c, GdiGetCharDimensions. Dialog
+// units average a mixed-case alphabet, then round half the result upward.
+pub unsafe extern "win64" fn GdiGetCharDimensions(
+    hdc: usize, metrics: *mut TEXTMETRICW, height: *mut i32,
+) -> i32 {
+    if !metrics.is_null() && GetTextMetricsW(hdc, metrics) == FALSE { return 0; }
+    let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut size = SIZE { cx: 0, cy: 0 };
+    if GetTextExtentPoint32A(hdc, alphabet.as_ptr(), alphabet.len() as i32, &mut size) == FALSE {
+        return 0;
+    }
+    if !height.is_null() { height.write_unaligned(size.cy); }
+    (size.cx / 26 + 1) / 2
+}
+
 fn build_text_metric_common(font: &FontData) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
-    let height = if font.height != 0 { font.height.unsigned_abs() as i32 } else { 16 };
-    let internal_leading = (height * 12 + 50) / 100;
-    let descent = (height * 20 + 50) / 100;
+    let height = font_height(font);
+    let scaled = |value: i32, pct: i32| ((value as i64 * pct as i64 + 50) / 100).min(i32::MAX as i64) as i32;
+    let internal_leading = scaled(height, 12);
+    let descent = scaled(height, 20);
     let ascent = (height - descent).max(1);
     let external_leading = 0;
     let mono = font.is_monospace();
     let base_ave = if font.width > 0 {
         font.width
     } else if mono {
-        (height * 58 + 50) / 100
+        scaled(height, 58)
     } else {
-        (height * 50 + 50) / 100
+        scaled(height, 50)
     };
-    let ave_w = if font.weight >= 700 { (base_ave * 108 + 50) / 100 } else { base_ave }.max(1);
-    let max_w = if mono { ave_w } else { ((height * 85 + 50) / 100).max(ave_w) };
+    let ave_w = if font.weight >= 700 { scaled(base_ave, 108) } else { base_ave }.max(1);
+    let max_w = if mono { ave_w } else { (scaled(height, 85)).max(ave_w) };
     let weight = if font.weight > 0 { font.weight } else { 400 };
     (height, ascent, descent, internal_leading, external_leading, ave_w, max_w, weight)
 }
@@ -2112,6 +2394,7 @@ pub unsafe extern "win64" fn CreateCompatibleBitmap(_hdc: usize, cx: i32, cy: i3
     objs().lock().unwrap().insert(
         handle,
         Obj::Bitmap(BitmapData {
+            dimension: (0, 0),
             width: w,
             height: h,
             bpp: 32,
@@ -2151,6 +2434,422 @@ pub unsafe extern "win64" fn RemoveFontMemResourceEx(_handle: usize) -> BOOL {
     TRUE
 }
 
+// Saved levels are one-based. A negative RestoreDC argument counts back
+// from the newest snapshot and consumes that snapshot and everything newer.
+pub unsafe extern "win64" fn SaveDC(hdc: usize) -> i32 {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if dc.saved.len() >= i32::MAX as usize || dc.saved.try_reserve(1).is_err() {
+        crate::teb::set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    dc.saved.push(dc.state.clone());
+    dc.saved.len() as i32
+}
+
+pub unsafe extern "win64" fn RestoreDC(hdc: usize, level: i32) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    let depth = dc.saved.len();
+    let offset = level.unsigned_abs() as usize;
+    if offset == 0 || offset > depth {
+        return FALSE;
+    }
+    dc.saved.truncate(if level > 0 {
+        offset
+    } else {
+        depth - offset + 1
+    });
+    dc.state = dc.saved.pop().unwrap();
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetCurrentObject(hdc: usize, kind: u32) -> usize {
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return 0;
+    };
+    match kind {
+        OBJ_FONT => dc.font,
+        OBJ_PEN => dc.pen,
+        OBJ_BITMAP => dc.bitmap,
+        OBJ_BRUSH => dc.brush,
+        OBJ_PAL => stock_handle(DEFAULT_PALETTE),
+        _ => 0, // In particular, OBJ_REGION is not a selectable handle here.
+    }
+}
+
+fn dc_attr<T>(hdc: usize, fail: T, read: impl FnOnce(&DcState) -> T) -> T {
+    match objs().lock().unwrap().get(&hdc) {
+        Some(Obj::Dc(dc)) => read(&dc.state),
+        _ => {
+            crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+            fail
+        }
+    }
+}
+
+fn change_dc_attr<T>(hdc: usize, fail: T, change: impl FnOnce(&mut DcState) -> T) -> T {
+    match objs().lock().unwrap().get_mut(&hdc) {
+        Some(Obj::Dc(dc)) => change(&mut dc.state),
+        _ => {
+            crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+            fail
+        }
+    }
+}
+
+pub unsafe extern "win64" fn GetBkColor(hdc: usize) -> u32 {
+    dc_attr(hdc, CLR_INVALID, |dc| dc.bk_color)
+}
+
+pub unsafe extern "win64" fn GetTextColor(hdc: usize) -> u32 {
+    dc_attr(hdc, CLR_INVALID, |dc| dc.text_color)
+}
+
+pub unsafe extern "win64" fn GetBkMode(hdc: usize) -> i32 {
+    dc_attr(hdc, 0, |dc| dc.bk_mode)
+}
+
+pub unsafe extern "win64" fn GetStretchBltMode(hdc: usize) -> i32 {
+    dc_attr(hdc, 0, |dc| dc.stretch_blt_mode)
+}
+
+pub unsafe extern "win64" fn GetDCBrushColor(hdc: usize) -> u32 {
+    dc_attr(hdc, CLR_INVALID, |dc| dc.brush_color)
+}
+
+pub unsafe extern "win64" fn GetDCPenColor(hdc: usize) -> u32 {
+    dc_attr(hdc, CLR_INVALID, |dc| dc.pen_color)
+}
+
+pub unsafe extern "win64" fn SetDCBrushColor(hdc: usize, color: u32) -> u32 {
+    change_dc_attr(hdc, CLR_INVALID, |dc| {
+        std::mem::replace(&mut dc.brush_color, color)
+    })
+}
+
+pub unsafe extern "win64" fn SetDCPenColor(hdc: usize, color: u32) -> u32 {
+    change_dc_attr(hdc, CLR_INVALID, |dc| {
+        std::mem::replace(&mut dc.pen_color, color)
+    })
+}
+
+pub unsafe extern "win64" fn GetArcDirection(hdc: usize) -> i32 {
+    dc_attr(hdc, 0, |dc| dc.arc_direction)
+}
+
+pub unsafe extern "win64" fn SetArcDirection(hdc: usize, direction: i32) -> i32 {
+    if !matches!(direction, 1 | 2) {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    change_dc_attr(hdc, 0, |dc| {
+        std::mem::replace(&mut dc.arc_direction, direction)
+    })
+}
+
+pub unsafe extern "win64" fn GetROP2(hdc: usize) -> i32 {
+    dc_attr(hdc, 0, |dc| dc.rop2)
+}
+
+pub unsafe extern "win64" fn SetROP2(hdc: usize, mode: i32) -> i32 {
+    if !(1..=16).contains(&mode) {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    change_dc_attr(hdc, 0, |dc| std::mem::replace(&mut dc.rop2, mode))
+}
+
+pub unsafe extern "win64" fn GetTextAlign(hdc: usize) -> u32 {
+    dc_attr(hdc, u32::MAX, |dc| dc.text_align)
+}
+
+pub unsafe extern "win64" fn SetTextAlign(hdc: usize, align: u32) -> u32 {
+    change_dc_attr(hdc, u32::MAX, |dc| {
+        std::mem::replace(&mut dc.text_align, align)
+    })
+}
+
+pub unsafe extern "win64" fn GetCurrentPositionEx(hdc: usize, out: *mut POINT) -> BOOL {
+    if out.is_null() {
+        return FALSE;
+    }
+    dc_attr(hdc, FALSE, |dc| {
+        out.write_unaligned(dc.current_pos);
+        TRUE
+    })
+}
+
+pub unsafe extern "win64" fn MoveToEx(hdc: usize, x: i32, y: i32, old: *mut POINT) -> BOOL {
+    change_dc_attr(hdc, FALSE, |dc| {
+        if !old.is_null() {
+            old.write_unaligned(dc.current_pos);
+        }
+        dc.current_pos = POINT { x, y };
+        TRUE
+    })
+}
+
+pub unsafe extern "win64" fn GetBrushOrgEx(hdc: usize, out: *mut POINT) -> BOOL {
+    if out.is_null() {
+        return FALSE;
+    }
+    dc_attr(hdc, FALSE, |dc| {
+        out.write_unaligned(dc.brush_org);
+        TRUE
+    })
+}
+
+pub unsafe extern "win64" fn SetBrushOrgEx(hdc: usize, x: i32, y: i32, old: *mut POINT) -> BOOL {
+    change_dc_attr(hdc, FALSE, |dc| {
+        if !old.is_null() {
+            old.write_unaligned(dc.brush_org);
+        }
+        dc.brush_org = POINT { x, y };
+        TRUE
+    })
+}
+
+pub unsafe extern "win64" fn GetDCOrgEx(hdc: usize, out: *mut POINT) -> BOOL {
+    if out.is_null() {
+        return FALSE;
+    }
+    let hwnd = {
+        let m = objs().lock().unwrap();
+        let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+            return FALSE;
+        };
+        dc.window
+    };
+    let mut origin = POINT::default();
+    if hwnd != 0 && crate::user32::window::ClientToScreen(hwnd as _, (&mut origin as *mut POINT).cast()) == FALSE {
+        return FALSE;
+    }
+    out.write_unaligned(POINT {
+        x: origin.x,
+        y: origin.y,
+    });
+    TRUE
+}
+
+pub unsafe extern "win64" fn SetPixelV(hdc: usize, x: i32, y: i32, color: u32) -> BOOL {
+    (SetPixel(hdc, x, y, color) != CLR_INVALID) as BOOL
+}
+
+pub unsafe extern "win64" fn PtVisible(hdc: usize, x: i32, y: i32) -> BOOL {
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return FALSE;
+    };
+    let pt = dc.device_point(POINT { x, y });
+    let bounds = dc_device_bounds(&m, dc);
+    (pt.x >= bounds.left
+        && pt.x < bounds.right
+        && pt.y >= bounds.top
+        && pt.y < bounds.bottom
+        && dc.accepts(pt.x, pt.y)) as BOOL
+}
+
+pub unsafe extern "win64" fn RectVisible(hdc: usize, rect: *const GdiRect) -> BOOL {
+    if rect.is_null() {
+        return FALSE;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return FALSE;
+    };
+    let rc = rect.read_unaligned();
+    if dc.world_to_vport.eM12 != 0.0 || dc.world_to_vport.eM21 != 0.0 {
+        // Intersection with a rotated quadrilateral is not the same as with its bounds.
+        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    let a = dc.device_point(POINT {
+        x: rc.left,
+        y: rc.top,
+    });
+    let b = dc.device_point(POINT {
+        x: rc.right,
+        y: rc.bottom,
+    });
+    let bounds = dc_device_bounds(&m, dc);
+    let visible = GdiRect {
+        left: a.x.min(b.x).max(bounds.left),
+        top: a.y.min(b.y).max(bounds.top),
+        right: a.x.max(b.x).min(bounds.right),
+        bottom: a.y.max(b.y).min(bounds.bottom),
+    };
+    (visible.left < visible.right
+        && visible.top < visible.bottom
+        && dc
+            .clip_rgn
+            .as_ref()
+            .is_none_or(|clip| clip.rect_in_region(&visible))) as BOOL
+}
+
+pub unsafe extern "win64" fn OffsetClipRgn(hdc: usize, dx: i32, dy: i32) -> i32 {
+    change_dc_attr(hdc, RGN_ERROR, |dc| {
+        let xf = dc.world_to_vport;
+        let Some(clip) = dc.clip_rgn.as_mut() else {
+            return SIMPLEREGION;
+        };
+        let x = gdi_round(dx as f64 * xf.eM11 as f64 + dy as f64 * xf.eM21 as f64);
+        let y = gdi_round(dx as f64 * xf.eM12 as f64 + dy as f64 * xf.eM22 as f64);
+        let b = clip.extents;
+        if b.left.checked_add(x).is_none()
+            || b.right.checked_add(x).is_none()
+            || b.top.checked_add(y).is_none()
+            || b.bottom.checked_add(y).is_none()
+        {
+            return RGN_ERROR;
+        }
+        clip.offset(x, y);
+        clip.complexity()
+    })
+}
+
+pub unsafe extern "win64" fn CreatePenIndirect(pen: *const u8) -> usize {
+    if pen.is_null() {
+        return 0;
+    }
+    let style = pen.cast::<i32>().read_unaligned();
+    let width = pen.add(4).cast::<i32>().read_unaligned();
+    let color = pen.add(12).cast::<u32>().read_unaligned();
+    CreatePen(style, width, color)
+}
+
+pub unsafe extern "win64" fn CreateBrushIndirect(brush: *const u8) -> usize {
+    if brush.is_null() {
+        return 0;
+    }
+    let style = brush.cast::<u32>().read_unaligned();
+    let color = brush.add(4).cast::<u32>().read_unaligned();
+    match style {
+        BS_SOLID => CreateSolidBrush(color),
+        BS_NULL => stock_handle(NULL_BRUSH),
+        BS_HATCHED => CreateHatchBrush(brush.add(8).cast::<usize>().read_unaligned() as i32, color),
+        _ => {
+            crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+            0
+        }
+    }
+}
+
+pub unsafe extern "win64" fn CreateBitmapIndirect(bmp: *const u8) -> usize {
+    if bmp.is_null() {
+        return 0;
+    }
+    let width = bmp.add(4).cast::<i32>().read_unaligned();
+    let height = bmp.add(8).cast::<i32>().read_unaligned();
+    let planes = bmp.add(16).cast::<u16>().read_unaligned();
+    let bpp = bmp.add(18).cast::<u16>().read_unaligned();
+    let bits = bmp.add(24).cast::<*const u8>().read_unaligned();
+    if width < 0 || height < 0 || planes != 1 || !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32) {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    CreateBitmap(width, height, planes.into(), bpp.into(), bits)
+}
+
+pub unsafe extern "win64" fn CreateDiscardableBitmap(hdc: usize, width: i32, height: i32) -> usize {
+    CreateCompatibleBitmap(hdc, width, height)
+}
+
+pub unsafe extern "win64" fn GetBitmapDimensionEx(hbm: usize, out: *mut SIZE) -> BOOL {
+    if out.is_null() {
+        return FALSE;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Bitmap(bm)) = m.get(&hbm) else {
+        return FALSE;
+    };
+    out.write_unaligned(SIZE {
+        cx: bm.dimension.0,
+        cy: bm.dimension.1,
+    });
+    TRUE
+}
+
+pub unsafe extern "win64" fn SetBitmapDimensionEx(
+    hbm: usize,
+    x: i32,
+    y: i32,
+    old: *mut SIZE,
+) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Bitmap(bm)) = m.get_mut(&hbm) else {
+        return FALSE;
+    };
+    if !old.is_null() {
+        old.write_unaligned(SIZE {
+            cx: bm.dimension.0,
+            cy: bm.dimension.1,
+        });
+    }
+    bm.dimension = (x, y);
+    TRUE
+}
+
+// GetBitmapBits exposes top-down, WORD-aligned rows even for bottom-up DIB
+// sections with DWORD-aligned backing. A short buffer may end inside a row.
+pub unsafe extern "win64" fn GetBitmapBits(hbm: usize, count: i32, out: *mut u8) -> i32 {
+    let m = objs().lock().unwrap();
+    let Some(Obj::Bitmap(bm)) = m.get(&hbm) else {
+        return 0;
+    };
+    let Some(stride) = bm
+        .width
+        .checked_mul(bm.bpp as usize)
+        .map(|b| b.div_ceil(16) * 2)
+    else {
+        return 0;
+    };
+    let Some(size) = stride
+        .checked_mul(bm.height)
+        .filter(|&n| n <= i32::MAX as usize)
+    else {
+        return 0;
+    };
+    if out.is_null() {
+        return size as i32;
+    }
+    let len = if count < 0 {
+        size
+    } else {
+        size.min(count as usize)
+    };
+    if len == 0 || !bm.valid_storage(stride, false) || !guest_buffer(out, len, true) {
+        return 0;
+    }
+    // A DIB section can expose its own storage as the destination. Preserve
+    // all source rows before reordering them or stripping DWORD padding.
+    let mut scratch = Vec::<u8>::new();
+    let target = if bm.overlaps(out, len) {
+        if scratch.try_reserve_exact(len).is_err() { return 0; }
+        scratch.as_mut_ptr()
+    } else {
+        out
+    };
+    for start in (0..len).step_by(stride) {
+        let Some(offset) = bm.row_offset(start / stride) else { return 0 };
+        let bytes = stride.min(len - start);
+        std::ptr::copy_nonoverlapping(
+            (bm.bits_ptr() as *const u8).add(offset), target.add(start), bytes,
+        );
+    }
+    if target != out {
+        std::ptr::copy_nonoverlapping(target, out, len);
+    }
+    len as i32
+}
+
 pub unsafe extern "win64" fn SetTextColor(hdc: usize, color: u32) -> u32 {
     let mut m = objs().lock().unwrap();
     match m.get_mut(&hdc) {
@@ -2168,6 +2867,10 @@ pub unsafe extern "win64" fn SetBkColor(hdc: usize, color: u32) -> u32 {
 }
 
 pub unsafe extern "win64" fn SetBkMode(hdc: usize, mode: i32) -> i32 {
+    if !matches!(mode, 1 | 2) {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let mut m = objs().lock().unwrap();
     match m.get_mut(&hdc) {
         Some(Obj::Dc(dc)) => std::mem::replace(&mut dc.bk_mode, mode),
@@ -2214,7 +2917,7 @@ pub(crate) unsafe fn draw_text_lines(
     const DT_NOCLIP: u32 = 0x0100;
     const OPAQUE: i32 = 2;
 
-    let (bm, font, text_rgba, bk_rgba, opaque_bg) = {
+    let (bm, font, text_rgba, bk_rgba, opaque_bg, clip) = {
         let m = objs().lock().unwrap();
         let Some(Obj::Dc(dc)) = m.get(&hdc) else {
             return false;
@@ -2229,6 +2932,7 @@ pub(crate) unsafe fn draw_text_lines(
             colorref_to_rgba(dc.text_color),
             colorref_to_rgba(dc.bk_color),
             dc.bk_mode == OPAQUE,
+            dc.clip_rgn.clone(),
         )
     };
 
@@ -2284,7 +2988,9 @@ pub(crate) unsafe fn draw_text_lines(
             let fy1 = cur_y.saturating_add(line_h).min(clip_y1);
             for py in fy0..fy1 {
                 for px in fx0..fx1 {
-                    bm.set_rgba(px, py, bk_rgba);
+                    if clip.as_ref().is_none_or(|r| r.pt_in_region(px, py)) {
+                        bm.set_rgba(px, py, bk_rgba);
+                    }
                 }
             }
         }
@@ -2309,7 +3015,68 @@ pub(crate) unsafe fn draw_text_lines(
         return true;
     }
 
-    rasterize_text_coretext(&bm, &font, &positioned, min_x, min_y, max_x, max_y, text_rgba)
+    rasterize_text_coretext(&bm, &font, &positioned, min_x, min_y, max_x, max_y, text_rgba, clip.as_ref(), &[])
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+unsafe fn create_text_font(font: &FontData) -> *const std::ffi::c_void {
+    use std::ffi::c_void;
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFStringCreateWithBytes(alloc: *const c_void, bytes: *const u8, num_bytes: isize,
+                                   encoding: u32, is_external: u8) -> *const c_void;
+    }
+    #[link(name = "CoreText", kind = "framework")]
+    extern "C" {
+        fn CTFontCreateWithName(name: *const c_void, size: f64, matrix: *const c_void) -> *const c_void;
+    }
+    let pt_size = (if font.height != 0 { font.height.unsigned_abs() } else { 16 }).max(4) as f64;
+    let font_name = if font.is_monospace() {
+        "Courier"
+    } else if !font.face.is_empty() {
+        font.face.as_str()
+    } else {
+        "Helvetica"
+    };
+    let cf_font_name = CFStringCreateWithBytes(
+        std::ptr::null(),
+        font_name.as_ptr(),
+        font_name.len() as isize,
+        CF_STRING_ENCODING_UTF8,
+        0,
+    );
+    let ct_font = if !cf_font_name.is_null() {
+        let f = CTFontCreateWithName(cf_font_name, pt_size, std::ptr::null());
+        CFRelease(cf_font_name);
+        f
+    } else {
+        std::ptr::null()
+    };
+    ct_font
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+unsafe fn glyph_advances(font: &FontData, glyphs: &[u16]) -> Option<Vec<i32>> {
+    use std::ffi::c_void;
+    #[link(name = "CoreText", kind = "framework")]
+    extern "C" {
+        fn CTFontGetAdvancesForGlyphs(font: *const c_void, orientation: u32, glyphs: *const u16,
+                                     advances: *mut [f64; 2], count: isize) -> f64;
+        fn CFRelease(cf: *const c_void);
+    }
+    let ct_font = create_text_font(font);
+    if ct_font.is_null() { return None; }
+    let mut advances = vec![[0.0; 2]; glyphs.len()];
+    CTFontGetAdvancesForGlyphs(ct_font, 1, glyphs.as_ptr(), advances.as_mut_ptr(), glyphs.len() as isize);
+    CFRelease(ct_font);
+    Some(advances.iter().map(|a| a[0].round() as i32).collect())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+unsafe fn glyph_advances(_font: &FontData, _glyphs: &[u16]) -> Option<Vec<i32>> {
+    None
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -2322,6 +3089,8 @@ unsafe fn rasterize_text_coretext(
     end_x: i32,
     end_y: i32,
     text_rgba: [u8; 4],
+    clip: Option<&RegionData>,
+    glyphs: &[(u16, i32, i32)],
 ) -> bool {
     use std::ffi::c_void;
 
@@ -2379,16 +3148,20 @@ unsafe fn rasterize_text_coretext(
     extern "C" {
         static kCTFontAttributeName: *const c_void;
         static kCTForegroundColorFromContextAttributeName: *const c_void;
-        fn CTFontCreateWithName(name: *const c_void, size: f64, matrix: *const c_void) -> *const c_void;
         fn CTFontGetAscent(font: *const c_void) -> f64;
         fn CTLineCreateWithAttributedString(attr_str: *const c_void) -> *const c_void;
         fn CTLineDraw(line: *const c_void, context: *mut c_void);
+        fn CTFontDrawGlyphs(font: *const c_void, glyphs: *const u16, positions: *const [f64; 2],
+                            count: usize, context: *mut c_void);
     }
 
     let surf_w = (end_x - origin_x) as usize;
     let surf_h = (end_y - origin_y) as usize;
     let bytes_per_row = surf_w.saturating_mul(4);
-    let mut pixels = vec![0u8; bytes_per_row.saturating_mul(surf_h)];
+    let Some(len) = bytes_per_row.checked_mul(surf_h) else { return false };
+    let mut pixels = Vec::new();
+    if pixels.try_reserve_exact(len).is_err() { return false; }
+    pixels.resize(len, 0u8);
 
     let cs = CGColorSpaceCreateDeviceRGB();
     if cs.is_null() {
@@ -2408,28 +3181,8 @@ unsafe fn rasterize_text_coretext(
         return false;
     }
 
-    let pt_size = (if font.height != 0 { font.height.unsigned_abs() } else { 16 }).max(4) as f64;
-    let font_name = if font.is_monospace() {
-        "Courier"
-    } else if !font.face.is_empty() {
-        font.face.as_str()
-    } else {
-        "Helvetica"
-    };
-    let cf_font_name = CFStringCreateWithBytes(
-        std::ptr::null(),
-        font_name.as_ptr(),
-        font_name.len() as isize,
-        CF_STRING_ENCODING_UTF8,
-        0,
-    );
-    let ct_font = if !cf_font_name.is_null() {
-        let f = CTFontCreateWithName(cf_font_name, pt_size, std::ptr::null());
-        CFRelease(cf_font_name);
-        f
-    } else {
-        std::ptr::null()
-    };
+    let pt_size = font_height(font).max(4) as f64;
+    let ct_font = create_text_font(font);
     if ct_font.is_null() {
         CGContextRelease(ctx);
         return false;
@@ -2463,7 +3216,7 @@ unsafe fn rasterize_text_coretext(
             );
             let ct_line = CTLineCreateWithAttributedString(attr);
             if !ct_line.is_null() {
-                let cg_x = (x - origin_x) as f64;
+                let cg_x = x as f64 - origin_x as f64;
                 let baseline_y = (y as f64) + ascent.min(line_h.max(1) as f64);
                 let cg_y = (end_y as f64) - baseline_y;
                 CGContextSetTextPosition(ctx, cg_x, cg_y);
@@ -2475,6 +3228,13 @@ unsafe fn rasterize_text_coretext(
         CFRelease(cf_str);
     }
 
+    if !glyphs.is_empty() {
+        let ids: Vec<_> = glyphs.iter().map(|g| g.0).collect();
+        let positions: Vec<_> = glyphs.iter().map(|&(_, x, y)| {
+            [x as f64 - origin_x as f64, end_y as f64 - y as f64 - ascent]
+        }).collect();
+        CTFontDrawGlyphs(ct_font, ids.as_ptr(), positions.as_ptr(), ids.len(), ctx);
+    }
     CFRelease(ct_font);
     CGContextRelease(ctx);
 
@@ -2487,6 +3247,7 @@ unsafe fn rasterize_text_coretext(
                 continue;
             }
             let px = origin_x + dx as i32;
+            if clip.is_some_and(|r| !r.pt_in_region(px, py)) { continue; }
             let dst = bm.get_rgba(px, py).unwrap_or([0, 0, 0, 0xFF]);
             let a = alpha as u32;
             let inv = 255 - a;
@@ -2510,6 +3271,8 @@ unsafe fn rasterize_text_coretext(
     _end_x: i32,
     _end_y: i32,
     _text_rgba: [u8; 4],
+    _clip: Option<&RegionData>,
+    _glyphs: &[(u16, i32, i32)],
 ) -> bool {
     false
 }
@@ -2844,33 +3607,36 @@ pub unsafe extern "win64" fn TextOutW(
     s: LPCWSTR,
     count: i32,
 ) -> BOOL {
-    if count < 0 || (s.is_null() && count > 0) {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let font = {
-        let m = objs().lock().unwrap();
-        let Some(Obj::Dc(dc)) = m.get(&hdc) else {
-            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        };
-        resolve_font(&m, dc.font)
-    };
-    let mut units = Vec::with_capacity(count as usize);
-    for i in 0..(count as usize) {
-        units.push(s.add(i).read_unaligned());
-    }
-    let text = String::from_utf16_lossy(&units);
-    let sz = measure_text(&font, &text);
-    draw_text_lines(hdc, &[(&text, sz.cx, sz.cy)], x, y, x.saturating_add(sz.cx), y.saturating_add(sz.cy), 0x0100 /* DT_NOCLIP */) as BOOL
+    ExtTextOutW(hdc, x, y, 0, std::ptr::null(), s, count as u32, std::ptr::null())
 }
 
-pub unsafe extern "win64" fn ChoosePixelFormat(_hdc: usize, _ppfd: *const u8) -> i32 {
-    1
+// The GDI and WGL entry points operate on the same format table and DC.
+pub unsafe extern "win64" fn ChoosePixelFormat(hdc: usize, ppfd: *const u8) -> i32 {
+    super::opengl32::wglChoosePixelFormat(hdc, ppfd.cast())
 }
 
-pub unsafe extern "win64" fn SetPixelFormat(_hdc: usize, _fmt: i32, _ppfd: *const u8) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn SetPixelFormat(hdc: usize, fmt: i32, ppfd: *const u8) -> BOOL {
+    super::opengl32::wglSetPixelFormat(hdc, fmt, ppfd.cast())
+}
+
+pub unsafe extern "win64" fn GetPixelFormat(hdc: usize) -> i32 {
+    super::opengl32::wglGetPixelFormat(hdc)
+}
+
+pub unsafe extern "win64" fn DescribePixelFormat(hdc: usize, fmt: i32, size: u32, desc: *mut u8) -> i32 {
+    super::opengl32::wglDescribePixelFormat(hdc, fmt, size, desc.cast())
+}
+
+pub unsafe extern "win64" fn GdiDescribePixelFormat(hdc: usize, fmt: i32, size: u32, desc: *mut u8) -> i32 {
+    DescribePixelFormat(hdc, fmt, size, desc)
+}
+
+pub unsafe extern "win64" fn GdiSetPixelFormat(hdc: usize, fmt: i32, ppfd: *const u8) -> BOOL {
+    SetPixelFormat(hdc, fmt, ppfd)
+}
+
+pub unsafe extern "win64" fn GdiSwapBuffers(hdc: usize) -> BOOL {
+    SwapBuffers(hdc)
 }
 
 pub unsafe extern "win64" fn SwapBuffers(hdc: usize) -> BOOL {
@@ -2882,11 +3648,12 @@ pub unsafe extern "win64" fn SetPixel(hdc: usize, x: i32, y: i32, color: u32) ->
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
         return CLR_INVALID;
     };
+    let POINT { x, y } = dc.device_point(POINT { x, y });
     let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
         return CLR_INVALID;
     };
     let rgba = colorref_to_rgba(color);
-    if bm.set_rgba(x, y, rgba) {
+    if dc.accepts(x, y) && bm.set_rgba(x, y, rgba) {
         color & 0x00FF_FFFF
     } else {
         CLR_INVALID
@@ -2898,9 +3665,13 @@ pub unsafe extern "win64" fn GetPixel(hdc: usize, x: i32, y: i32) -> u32 {
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
         return CLR_INVALID;
     };
+    let POINT { x, y } = dc.device_point(POINT { x, y });
     let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
         return CLR_INVALID;
     };
+    if !dc.accepts(x, y) {
+        return CLR_INVALID;
+    }
     bm.get_rgba(x, y).map_or(CLR_INVALID, rgba_to_colorref)
 }
 
@@ -2916,18 +3687,26 @@ pub unsafe extern "win64" fn CreateBitmap(
     let pl = planes.max(1) as u16;
     let bc = bpp.max(1) as u16;
     let stride = ((w.saturating_mul(bc as usize).saturating_mul(pl as usize).saturating_add(15)) & !15) / 8;
-    let total = stride.saturating_mul(h).max(4);
+    let Some(total) = stride.checked_mul(h).filter(|&n| n <= i32::MAX as usize) else {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if total == 0 || (!init_bits.is_null() && !guest_buffer(init_bits, total, false)) {
+        return 0;
+    }
     let bits = crate::heap::alloc(total, true);
     if bits.is_null() {
         return 0;
     }
     if !init_bits.is_null() {
+        // A 1x1 monochrome input occupies one WORD, not a DWORD.
         std::ptr::copy_nonoverlapping(init_bits, bits as *mut u8, total);
     }
     let handle = NEXT.fetch_add(4, Ordering::Relaxed);
     objs().lock().unwrap().insert(
         handle,
         Obj::Bitmap(BitmapData {
+            dimension: (0, 0),
             width: w,
             height: h,
             bpp: bc,
@@ -2982,8 +3761,7 @@ fn hatch_pixel_on(hatch: usize, x: i32, y: i32) -> bool {
 unsafe fn apply_pat_rop(
     bm: &BitmapData,
     brush: &BrushData,
-    bk_mode: i32,
-    bk_color: u32,
+    dc: &DcState,
     x: i32,
     y: i32,
     w: i32,
@@ -3004,12 +3782,15 @@ unsafe fn apply_pat_rop(
         return;
     }
     let pat = colorref_to_rgba(brush.color);
-    let bk_rgba = colorref_to_rgba(bk_color);
-    let opaque_bg = bk_mode != TRANSPARENT;
+    let bk_rgba = colorref_to_rgba(dc.bk_color);
+    let opaque_bg = dc.bk_mode != TRANSPARENT;
     for py in cy0..cy1 {
         for px in cx0..cx1 {
+            if !dc.accepts(px, py) {
+                continue;
+            }
             let pat_rgba = if brush.style == BS_HATCHED {
-                if hatch_pixel_on(brush.hatch, px, py) {
+                if dc.hatch_on(brush.hatch, px, py) {
                     Some(pat)
                 } else if opaque_bg {
                     Some(bk_rgba)
@@ -3073,61 +3854,9 @@ pub unsafe extern "win64" fn BitBlt(
     y1: i32,
     rop: u32,
 ) -> BOOL {
-    let m = objs().lock().unwrap();
-    let Some(Obj::Dc(dst_dc)) = m.get(&dst) else {
-        return FALSE;
-    };
-    let Some(Obj::Bitmap(dst_bm)) = m.get(&dst_dc.bitmap) else {
-        return TRUE;
-    };
-    if is_pattern_only_rop(rop) {
-        let brush = resolve_brush(&m, dst_dc.brush);
-        apply_pat_rop(dst_bm, &brush, dst_dc.bk_mode, dst_dc.bk_color, x, y, cx, cy, rop);
-        return TRUE;
-    }
-    if cx <= 0 || cy <= 0 {
-        return TRUE;
-    }
-    let Some(Obj::Dc(src_dc)) = m.get(&src) else {
-        return FALSE;
-    };
-    let Some(Obj::Bitmap(src_bm)) = m.get(&src_dc.bitmap) else {
-        return TRUE;
-    };
-
-    // Snapshot the source region first so overlapping self-blits never clobber unread pixels.
-    let w = cx as usize;
-    let h = cy as usize;
-    let mut tmp = vec![None; w.saturating_mul(h)];
-    for row in 0..h {
-        let sy = y1.saturating_add(row as i32);
-        let dy = y.saturating_add(row as i32);
-        if dy < 0 || (dy as usize) >= dst_bm.height {
-            continue;
-        }
-        for col in 0..w {
-            let sx = x1.saturating_add(col as i32);
-            let dx = x.saturating_add(col as i32);
-            if dx < 0 || (dx as usize) >= dst_bm.width {
-                continue;
-            }
-            tmp[row * w + col] = src_bm.get_rgba(sx, sy);
-        }
-    }
-    for row in 0..h {
-        let dy = y.saturating_add(row as i32);
-        if dy < 0 || (dy as usize) >= dst_bm.height {
-            continue;
-        }
-        for col in 0..w {
-            let dx = x.saturating_add(col as i32);
-            if let Some(sp) = tmp[row * w + col] {
-                let dp = dst_bm.get_rgba(dx, dy).unwrap_or([0, 0, 0, 0xFF]);
-                dst_bm.set_rgba(dx, dy, combine_src_rop(dp, sp, rop));
-            }
-        }
-    }
-    TRUE
+    // Matching source/destination extents share the clipped, overlap-safe
+    // transfer path. A zero extent is an empty GDI operation.
+    StretchBlt(dst, x, y, cx, cy, src, x1, y1, cx, cy, rop)
 }
 
 const BLACKONWHITE: i32 = 1;
@@ -3159,6 +3888,11 @@ unsafe fn sample_stretch_pixel(
             let x1 = (((sample_x + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
             let y0 = (sample_y * src_h) / dst_h;
             let y1 = (((sample_y + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
+            let x0 = x0.max(-(sx_start as i64));
+            let x1 = x1.min(src_bm.width as i64 - sx_start as i64);
+            let y0 = y0.max(-(sy_start as i64));
+            let y1 = y1.min(src_bm.height as i64 - sy_start as i64);
+            if x0 >= x1 || y0 >= y1 { return None; }
             let mut acc: Option<[u8; 4]> = None;
             for ry in y0..y1 {
                 let sy = sy_start.saturating_add(ry as i32);
@@ -3197,6 +3931,11 @@ unsafe fn sample_stretch_pixel(
                 let ix1 = (u1.ceil() as i64).max(ix0 + 1).min(src_w);
                 let iy0 = (v0.floor() as i64).max(0);
                 let iy1 = (v1.ceil() as i64).max(iy0 + 1).min(src_h);
+                let ix0 = ix0.max(-(sx_start as i64));
+                let ix1 = ix1.min(src_bm.width as i64 - sx_start as i64);
+                let iy0 = iy0.max(-(sy_start as i64));
+                let iy1 = iy1.min(src_bm.height as i64 - sy_start as i64);
+                if ix0 >= ix1 || iy0 >= iy1 { return None; }
                 let mut sum = [0.0f64; 4];
                 let mut wsum = 0.0f64;
                 for ry in iy0..iy1 {
@@ -3282,268 +4021,312 @@ unsafe fn sample_stretch_pixel(
     }
 }
 
-pub unsafe extern "win64" fn StretchBlt(
-    dst: usize,
-    x: i32,
-    y: i32,
-    cx: i32,
-    cy: i32,
-    src: usize,
-    x1: i32,
-    y1: i32,
-    w1: i32,
-    h1: i32,
-    rop: u32,
-) -> BOOL {
-    let m = objs().lock().unwrap();
-    let Some(Obj::Dc(dst_dc)) = m.get(&dst) else {
-        return FALSE;
-    };
-    let Some(Obj::Bitmap(dst_bm)) = m.get(&dst_dc.bitmap) else {
-        return TRUE;
-    };
-    if is_pattern_only_rop(rop) {
-        let brush = resolve_brush(&m, dst_dc.brush);
-        apply_pat_rop(dst_bm, &brush, dst_dc.bk_mode, dst_dc.bk_color, x, y, cx, cy, rop);
-        return TRUE;
-    }
-    if cx == 0 || cy == 0 || w1 == 0 || h1 == 0 {
-        return TRUE;
-    }
-    let Some(Obj::Dc(src_dc)) = m.get(&src) else {
-        return FALSE;
-    };
-    let Some(Obj::Bitmap(src_bm)) = m.get(&src_dc.bitmap) else {
-        return TRUE;
-    };
+// Darwin packs adjacent 32-bit stack arguments. The Win64 dispatcher
+// supplies a separate eight-byte slot for each width, height and operation.
+mod blit {
+    use super::*;
 
-    let stretch_mode = dst_dc.stretch_blt_mode;
-    let dst_w = cx.unsigned_abs() as i64;
-    let dst_h = cy.unsigned_abs() as i64;
-    let src_w = w1.unsigned_abs() as i64;
-    let src_h = h1.unsigned_abs() as i64;
-    let flip_x = (cx < 0) != (w1 < 0);
-    let flip_y = (cy < 0) != (h1 < 0);
-    let dx_start = if cx >= 0 { x } else { x.saturating_add(cx) };
-    let dy_start = if cy >= 0 { y } else { y.saturating_add(cy) };
-    let sx_start = if w1 >= 0 { x1 } else { x1.saturating_add(w1) };
-    let sy_start = if h1 >= 0 { y1 } else { y1.saturating_add(h1) };
+    pub unsafe extern "win64" fn StretchBlt(
+        dst: usize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        src: usize,
+        x1: i32,
+        y1: i32,
+        w1: i32,
+        h1: i32,
+        rop: u32,
+    ) -> BOOL {
+        transfer(dst, x, y, cx, cy, src, x1, y1, w1, h1, rop, None)
+    }
 
-    let tw = dst_w as usize;
-    let th = dst_h as usize;
-    let mut tmp = vec![None; tw.saturating_mul(th)];
-    for row in 0..dst_h {
-        let dy = dy_start.saturating_add(row as i32);
-        if dy < 0 || (dy as usize) >= dst_bm.height {
-            continue;
+    pub unsafe extern "win64" fn GdiTransparentBlt(
+        dst: usize, x: i32, y: i32, cx: i32, cy: i32, src: usize,
+        x1: i32, y1: i32, w1: i32, h1: i32, key: u32,
+    ) -> BOOL {
+        if cx < 0 || cy < 0 || w1 < 0 || h1 < 0 {
+            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
         }
-        let sample_y = if flip_y { dst_h - 1 - row } else { row };
-        for col in 0..dst_w {
-            let dx = dx_start.saturating_add(col as i32);
-            if dx < 0 || (dx as usize) >= dst_bm.width {
-                continue;
+        transfer(dst, x, y, cx, cy, src, x1, y1, w1, h1, SRCCOPY, Some(key & 0x00ff_ffff))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn transfer(
+        dst: usize, x: i32, y: i32, cx: i32, cy: i32, src: usize,
+        x1: i32, y1: i32, w1: i32, h1: i32, rop: u32, key: Option<u32>,
+    ) -> BOOL {
+        let m = objs().lock().unwrap();
+        let Some(Obj::Dc(dst_dc)) = m.get(&dst) else {
+            return FALSE;
+        };
+        let Some(Obj::Bitmap(dst_bm)) = m.get(&dst_dc.bitmap) else {
+            if key.is_some() { crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED); return FALSE; }
+            return TRUE;
+        };
+        let Some((x, y, cx, cy)) = dst_dc.device_transfer(x, y, cx, cy) else { return FALSE };
+        if is_pattern_only_rop(rop) {
+            let brush = dst_dc.brush(&m, dst_dc.brush);
+            apply_pat_rop(dst_bm, &brush, dst_dc, x, y, cx, cy, rop);
+            return TRUE;
+        }
+        if cx == 0 || cy == 0 || w1 == 0 || h1 == 0 {
+            return TRUE;
+        }
+        let Some(Obj::Dc(src_dc)) = m.get(&src) else {
+            return FALSE;
+        };
+        let Some(Obj::Bitmap(src_bm)) = m.get(&src_dc.bitmap) else {
+            if key.is_some() { crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED); return FALSE; }
+            return TRUE;
+        };
+
+        let Some((x1, y1, w1, h1)) = src_dc.device_transfer(x1, y1, w1, h1) else { return FALSE };
+        if w1 == 0 || h1 == 0 { return TRUE; }
+
+        // Wine's transparent transfer first creates a COLORONCOLOR work bitmap.
+        let stretch_mode = if key.is_some() { COLORONCOLOR } else { dst_dc.stretch_blt_mode };
+        let dst_w = cx.unsigned_abs() as i64;
+        let dst_h = cy.unsigned_abs() as i64;
+        let src_w = w1.unsigned_abs() as i64;
+        let src_h = h1.unsigned_abs() as i64;
+        let flip_x = (cx < 0) != (w1 < 0);
+        let flip_y = (cy < 0) != (h1 < 0);
+        let dx_start = if cx >= 0 { x } else { x.saturating_add(cx) };
+        let dy_start = if cy >= 0 { y } else { y.saturating_add(cy) };
+        let sx_start = if w1 >= 0 { x1 } else { x1.saturating_add(w1) };
+        let sy_start = if h1 >= 0 { y1 } else { y1.saturating_add(h1) };
+
+        // Crop before reserving storage. Guest extents can span the signed
+        // coordinate range while only a few pixels intersect the bitmap.
+        let x0 = (-(dx_start as i64)).max(0);
+        let x2 = (dst_bm.width as i64 - dx_start as i64).min(dst_w);
+        let y0 = (-(dy_start as i64)).max(0);
+        let y2 = (dst_bm.height as i64 - dy_start as i64).min(dst_h);
+        if x0 >= x2 || y0 >= y2 { return TRUE; }
+        let tw = (x2 - x0) as usize;
+        let th = (y2 - y0) as usize;
+        let Some(total) = tw.checked_mul(th) else { return FALSE };
+        let mut tmp = Vec::new();
+        if tmp.try_reserve_exact(total).is_err() {
+            crate::teb::set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        // Snapshot the clipped source before writing any overlapping destination.
+        for row in y0..y2 {
+            let sy = if flip_y { dst_h - 1 - row } else { row };
+            for col in x0..x2 {
+                let sx = if flip_x { dst_w - 1 - col } else { col };
+                tmp.push(sample_stretch_pixel(src_bm, sx_start, sy_start, src_w, src_h,
+                                              dst_w, dst_h, sx, sy, stretch_mode));
             }
-            let sample_x = if flip_x { dst_w - 1 - col } else { col };
-            tmp[(row as usize) * tw + (col as usize)] = sample_stretch_pixel(
-                src_bm,
-                sx_start,
-                sy_start,
-                src_w,
-                src_h,
-                dst_w,
-                dst_h,
-                sample_x,
-                sample_y,
-                stretch_mode,
-            );
         }
-    }
-    for row in 0..th {
-        let dy = dy_start.saturating_add(row as i32);
-        if dy < 0 || (dy as usize) >= dst_bm.height {
-            continue;
-        }
-        for col in 0..tw {
-            let dx = dx_start.saturating_add(col as i32);
-            if let Some(sp) = tmp[row * tw + col] {
-                let dp = dst_bm.get_rgba(dx, dy).unwrap_or([0, 0, 0, 0xFF]);
+        for (r, pixels) in tmp.chunks_exact(tw).enumerate() {
+            let dy = x_add(dy_start, y0 + r as i64);
+            for (c, &pixel) in pixels.iter().enumerate() {
+                let dx = x_add(dx_start, x0 + c as i64);
+                let Some(sp) = pixel else { continue };
+                if !dst_dc.accepts(dx, dy) || key == Some(rgba_to_colorref(sp)) { continue; }
+                let dp = dst_bm.get_rgba(dx, dy).unwrap_or([0, 0, 0, 0xff]);
                 dst_bm.set_rgba(dx, dy, combine_src_rop(dp, sp, rop));
             }
         }
-    }
-    TRUE
-}
-
-/// `BOOL GdiAlphaBlend(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION)`.
-/// Implements Porter-Duff `AC_SRC_OVER` with `SourceConstantAlpha` and optional premultiplied
-/// per-pixel `AC_SRC_ALPHA`, plus scaling across mismatched source/destination dimensions.
-pub unsafe extern "win64" fn GdiAlphaBlend(
-    hdc_dest: usize,
-    x_dest: i32,
-    y_dest: i32,
-    w_dest: i32,
-    h_dest: i32,
-    hdc_src: usize,
-    x_src: i32,
-    y_src: i32,
-    w_src: i32,
-    h_src: i32,
-    ftn: u32,
-) -> BOOL {
-    let blend_op = (ftn & 0xFF) as u8;
-    let blend_flags = ((ftn >> 8) & 0xFF) as u8;
-    let sca = ((ftn >> 16) & 0xFF) as u32;
-    let alpha_fmt = ((ftn >> 24) & 0xFF) as u8;
-
-    if blend_op != AC_SRC_OVER
-        || blend_flags != 0
-        || (alpha_fmt != 0 && alpha_fmt != AC_SRC_ALPHA)
-        || w_dest < 0
-        || h_dest < 0
-        || w_src < 0
-        || h_src < 0
-    {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
+        TRUE
     }
 
-    let m = objs().lock().unwrap();
-    let Some(Obj::Dc(dst_dc)) = m.get(&hdc_dest) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let Some(Obj::Dc(src_dc)) = m.get(&hdc_src) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let Some(Obj::Bitmap(dst_bm)) = m.get(&dst_dc.bitmap) else {
-        log::warn!(
-            "GdiAlphaBlend: destination DC {hdc_dest:#x} lacks bitmap backing (window={:#x}); failing with ERROR_NOT_SUPPORTED",
-            dst_dc.window
-        );
-        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
-        return FALSE;
-    };
-    let Some(Obj::Bitmap(src_bm)) = m.get(&src_dc.bitmap) else {
-        log::warn!(
-            "GdiAlphaBlend: source DC {hdc_src:#x} lacks bitmap backing (window={:#x}); failing with ERROR_NOT_SUPPORTED",
-            src_dc.window
-        );
-        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
-        return FALSE;
-    };
-    if w_dest == 0 || h_dest == 0 || w_src == 0 || h_src == 0 {
-        return TRUE;
-    }
+    /// `BOOL GdiAlphaBlend(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION)`.
+    /// Implements Porter-Duff `AC_SRC_OVER` with `SourceConstantAlpha` and optional premultiplied
+    /// per-pixel `AC_SRC_ALPHA`, plus scaling across mismatched source/destination dimensions.
+    pub unsafe extern "win64" fn GdiAlphaBlend(
+        hdc_dest: usize,
+        x_dest: i32,
+        y_dest: i32,
+        w_dest: i32,
+        h_dest: i32,
+        hdc_src: usize,
+        x_src: i32,
+        y_src: i32,
+        w_src: i32,
+        h_src: i32,
+        ftn: u32,
+    ) -> BOOL {
+        let blend_op = (ftn & 0xFF) as u8;
+        let blend_flags = ((ftn >> 8) & 0xFF) as u8;
+        let sca = ((ftn >> 16) & 0xFF) as u32;
+        let alpha_fmt = ((ftn >> 24) & 0xFF) as u8;
 
-    if x_src < 0
-        || y_src < 0
-        || (x_src as i64).saturating_add(w_src as i64) > src_bm.width as i64
-        || (y_src as i64).saturating_add(h_src as i64) > src_bm.height as i64
-    {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if alpha_fmt == AC_SRC_ALPHA && src_bm.bpp != 32 {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-
-    let dst_w = w_dest as i64;
-    let dst_h = h_dest as i64;
-    let src_w = w_src as i64;
-    let src_h = h_src as i64;
-
-    // Per Windows AlphaBlend contract, overlapping source and destination rectangles
-    // on the same bitmap must fail without modifying the bitmap.
-    if dst_dc.bitmap == src_dc.bitmap {
-        let dx0 = x_dest as i64;
-        let dx1 = dx0 + dst_w;
-        let dy0 = y_dest as i64;
-        let dy1 = dy0 + dst_h;
-        let sx0 = x_src as i64;
-        let sx1 = sx0 + src_w;
-        let sy0 = y_src as i64;
-        let sy1 = sy0 + src_h;
-        if dx0 < sx1 && sx0 < dx1 && dy0 < sy1 && sy0 < dy1 {
+        if blend_op != AC_SRC_OVER
+            || blend_flags != 0
+            || (alpha_fmt != 0 && alpha_fmt != AC_SRC_ALPHA)
+            || w_dest < 0
+            || h_dest < 0
+            || w_src < 0
+            || h_src < 0
+        {
             crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-    }
 
-    // Clip to destination bounds before allocating the snapshot buffer so out-of-bounds
-    // destination rects cannot cause unbounded allocations.
-    let col_lo = (-x_dest as i64).max(0).min(dst_w);
-    let col_hi = ((dst_bm.width as i64) - (x_dest as i64)).max(0).min(dst_w);
-    let row_lo = (-y_dest as i64).max(0).min(dst_h);
-    let row_hi = ((dst_bm.height as i64) - (y_dest as i64)).max(0).min(dst_h);
-    if col_lo >= col_hi || row_lo >= row_hi {
-        return TRUE;
-    }
-
-    let tw = (col_hi - col_lo) as usize;
-    let th = (row_hi - row_lo) as usize;
-    let Some(total) = tw.checked_mul(th) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let mut tmp = vec![None; total];
-    for r in 0..th {
-        let sample_y = row_lo + r as i64;
-        for c in 0..tw {
-            let sample_x = col_lo + c as i64;
-            // Per Windows AlphaBlend contract, all stretch modes are converted to COLORONCOLOR.
-            tmp[r * tw + c] = sample_stretch_pixel(
-                src_bm,
-                x_src,
-                y_src,
-                src_w,
-                src_h,
-                dst_w,
-                dst_h,
-                sample_x,
-                sample_y,
-                COLORONCOLOR,
+        let m = objs().lock().unwrap();
+        let Some(Obj::Dc(dst_dc)) = m.get(&hdc_dest) else {
+            crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+            return FALSE;
+        };
+        let Some(Obj::Dc(src_dc)) = m.get(&hdc_src) else {
+            crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+            return FALSE;
+        };
+        let Some(Obj::Bitmap(dst_bm)) = m.get(&dst_dc.bitmap) else {
+            log::warn!(
+                "GdiAlphaBlend: destination DC {hdc_dest:#x} lacks bitmap backing (window={:#x}); failing with ERROR_NOT_SUPPORTED",
+                dst_dc.window
             );
+            crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+            return FALSE;
+        };
+        let Some(Obj::Bitmap(src_bm)) = m.get(&src_dc.bitmap) else {
+            log::warn!(
+                "GdiAlphaBlend: source DC {hdc_src:#x} lacks bitmap backing (window={:#x}); failing with ERROR_NOT_SUPPORTED",
+                src_dc.window
+            );
+            crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+            return FALSE;
+        };
+        let Some((x_dest, y_dest, w_dest, h_dest)) =
+            dst_dc.device_transfer(x_dest, y_dest, w_dest, h_dest) else { return FALSE };
+        let Some((x_src, y_src, w_src, h_src)) =
+            src_dc.device_transfer(x_src, y_src, w_src, h_src) else { return FALSE };
+        if w_dest < 0 || h_dest < 0 || w_src < 0 || h_src < 0 {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
         }
-    }
+        if w_dest == 0 || h_dest == 0 || w_src == 0 || h_src == 0 {
+            return TRUE;
+        }
 
-    let per_pixel = alpha_fmt == AC_SRC_ALPHA;
-    for r in 0..th {
-        let dy = x_add(y_dest, row_lo + r as i64);
-        for c in 0..tw {
-            let dx = x_add(x_dest, col_lo + c as i64);
-            let Some(sp) = tmp[r * tw + c] else {
-                continue;
-            };
-            let dp = dst_bm.get_rgba(dx, dy).unwrap_or([0, 0, 0, 0xFF]);
-            let blended = if per_pixel {
-                // Source RGB is premultiplied by source alpha; scale all 4 channels by SCA.
-                let sr = (sp[0] as u32 * sca + 127) / 255;
-                let sg = (sp[1] as u32 * sca + 127) / 255;
-                let sb = (sp[2] as u32 * sca + 127) / 255;
-                let sa = (sp[3] as u32 * sca + 127) / 255;
-                let inv = 255 - sa;
-                [
-                    (sr + (dp[0] as u32 * inv + 127) / 255).min(255) as u8,
-                    (sg + (dp[1] as u32 * inv + 127) / 255).min(255) as u8,
-                    (sb + (dp[2] as u32 * inv + 127) / 255).min(255) as u8,
-                    (sa + (dp[3] as u32 * inv + 127) / 255).min(255) as u8,
-                ]
-            } else {
-                let inv = 255 - sca;
-                [
-                    ((sp[0] as u32 * sca + dp[0] as u32 * inv + 127) / 255) as u8,
-                    ((sp[1] as u32 * sca + dp[1] as u32 * inv + 127) / 255) as u8,
-                    ((sp[2] as u32 * sca + dp[2] as u32 * inv + 127) / 255) as u8,
-                    ((255 * sca + dp[3] as u32 * inv + 127) / 255) as u8,
-                ]
-            };
-            dst_bm.set_rgba(dx, dy, blended);
+        if x_src < 0
+            || y_src < 0
+            || (x_src as i64).saturating_add(w_src as i64) > src_bm.width as i64
+            || (y_src as i64).saturating_add(h_src as i64) > src_bm.height as i64
+        {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
         }
+        if alpha_fmt == AC_SRC_ALPHA && src_bm.bpp != 32 {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+
+        let dst_w = w_dest as i64;
+        let dst_h = h_dest as i64;
+        let src_w = w_src as i64;
+        let src_h = h_src as i64;
+
+        // Per Windows AlphaBlend contract, overlapping source and destination rectangles
+        // on the same bitmap must fail without modifying the bitmap.
+        if dst_dc.bitmap == src_dc.bitmap {
+            let dx0 = x_dest as i64;
+            let dx1 = dx0 + dst_w;
+            let dy0 = y_dest as i64;
+            let dy1 = dy0 + dst_h;
+            let sx0 = x_src as i64;
+            let sx1 = sx0 + src_w;
+            let sy0 = y_src as i64;
+            let sy1 = sy0 + src_h;
+            if dx0 < sx1 && sx0 < dx1 && dy0 < sy1 && sy0 < dy1 {
+                crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+        }
+
+        // Clip to destination bounds before allocating the snapshot buffer so out-of-bounds
+        // destination rects cannot cause unbounded allocations.
+        let col_lo = (-(x_dest as i64)).max(0).min(dst_w);
+        let col_hi = ((dst_bm.width as i64) - (x_dest as i64)).max(0).min(dst_w);
+        let row_lo = (-(y_dest as i64)).max(0).min(dst_h);
+        let row_hi = ((dst_bm.height as i64) - (y_dest as i64)).max(0).min(dst_h);
+        if col_lo >= col_hi || row_lo >= row_hi {
+            return TRUE;
+        }
+
+        let tw = (col_hi - col_lo) as usize;
+        let th = (row_hi - row_lo) as usize;
+        let Some(total) = tw.checked_mul(th) else {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
+        };
+        let mut tmp = Vec::new();
+        if tmp.try_reserve_exact(total).is_err() {
+            crate::teb::set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        tmp.resize(total, None);
+        for r in 0..th {
+            let sample_y = row_lo + r as i64;
+            for c in 0..tw {
+                let sample_x = col_lo + c as i64;
+                // Per Windows AlphaBlend contract, all stretch modes are converted to COLORONCOLOR.
+                tmp[r * tw + c] = sample_stretch_pixel(
+                    src_bm,
+                    x_src,
+                    y_src,
+                    src_w,
+                    src_h,
+                    dst_w,
+                    dst_h,
+                    sample_x,
+                    sample_y,
+                    COLORONCOLOR,
+                );
+            }
+        }
+
+        let per_pixel = alpha_fmt == AC_SRC_ALPHA;
+        for r in 0..th {
+            let dy = x_add(y_dest, row_lo + r as i64);
+            for c in 0..tw {
+                let dx = x_add(x_dest, col_lo + c as i64);
+                if !dst_dc.accepts(dx, dy) {
+                    continue;
+                }
+                let Some(sp) = tmp[r * tw + c] else {
+                    continue;
+                };
+                let dp = dst_bm.get_rgba(dx, dy).unwrap_or([0, 0, 0, 0xFF]);
+                let blended = if per_pixel {
+                    // Source RGB is premultiplied by source alpha; scale all 4 channels by SCA.
+                    let sr = (sp[0] as u32 * sca + 127) / 255;
+                    let sg = (sp[1] as u32 * sca + 127) / 255;
+                    let sb = (sp[2] as u32 * sca + 127) / 255;
+                    let sa = (sp[3] as u32 * sca + 127) / 255;
+                    let inv = 255 - sa;
+                    [
+                        (sr + (dp[0] as u32 * inv + 127) / 255).min(255) as u8,
+                        (sg + (dp[1] as u32 * inv + 127) / 255).min(255) as u8,
+                        (sb + (dp[2] as u32 * inv + 127) / 255).min(255) as u8,
+                        (sa + (dp[3] as u32 * inv + 127) / 255).min(255) as u8,
+                    ]
+                } else {
+                    let inv = 255 - sca;
+                    [
+                        ((sp[0] as u32 * sca + dp[0] as u32 * inv + 127) / 255) as u8,
+                        ((sp[1] as u32 * sca + dp[1] as u32 * inv + 127) / 255) as u8,
+                        ((sp[2] as u32 * sca + dp[2] as u32 * inv + 127) / 255) as u8,
+                        ((255 * sca + dp[3] as u32 * inv + 127) / 255) as u8,
+                    ]
+                };
+                dst_bm.set_rgba(dx, dy, blended);
+            }
+        }
+        TRUE
     }
-    TRUE
 }
+pub use blit::{StretchBlt, GdiAlphaBlend, GdiTransparentBlt};
+crate::win64_bridge!(fn GdiTransparentBlt(usize, i32, i32, i32, i32, usize, i32, i32, i32, i32, u32) -> BOOL);
+crate::win64_bridge!(fn StretchBlt(usize, i32, i32, i32, i32, usize, i32, i32, i32, i32, u32) -> BOOL);
+crate::win64_bridge!(fn GdiAlphaBlend(usize, i32, i32, i32, i32, usize, i32, i32, i32, i32, u32) -> BOOL);
 
 #[inline]
 fn x_add(base: i32, delta: i64) -> i32 {
@@ -3558,8 +4341,9 @@ pub unsafe extern "win64" fn PatBlt(hdc: usize, x: i32, y: i32, w: i32, h: i32, 
     let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
         return TRUE;
     };
-    let brush = resolve_brush(&m, dc.brush);
-    apply_pat_rop(bm, &brush, dc.bk_mode, dc.bk_color, x, y, w, h, rop);
+    let brush = dc.brush(&m, dc.brush);
+    let Some((x, y, w, h)) = dc.device_transfer(x, y, w, h) else { return FALSE };
+    apply_pat_rop(bm, &brush, dc, x, y, w, h, rop);
     TRUE
 }
 
@@ -3571,24 +4355,22 @@ pub unsafe extern "win64" fn Rectangle(hdc: usize, l: i32, t: i32, r: i32, b: i3
     let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
         return TRUE;
     };
-    let x0 = l.min(r);
-    let x1 = l.max(r);
-    let y0 = t.min(b);
-    let y1 = t.max(b);
+    let a = dc.device_point(POINT { x: l, y: t });
+    let z = dc.device_point(POINT { x: r, y: b });
+    let x0 = a.x.min(z.x);
+    let x1 = a.x.max(z.x);
+    let y0 = a.y.min(z.y);
+    let y1 = a.y.max(z.y);
     if x0 >= x1 || y0 >= y1 {
         return TRUE;
     }
 
-    let brush = resolve_brush(&m, dc.brush);
-    let pen = resolve_pen(&m, dc.pen);
+    let brush = dc.brush(&m, dc.brush);
+    let pen = dc.pen(&m);
 
-    // Fill interior with selected brush (if not BS_NULL).
-    if brush.style != BS_NULL {
-        apply_pat_rop(bm, &brush, dc.bk_mode, dc.bk_color, x0, y0, x1 - x0, y1 - y0, PATCOPY);
-    }
-
-    // Stroke border with selected pen (if not PS_NULL).
-    if pen.style != PS_NULL {
+    // Each pixel receives exactly one ROP, including when a solid brush and
+    // an XOR pen meet at the rectangle border.
+    if pen.style != PS_NULL || brush.style != BS_NULL {
         let pw = pen.width.max(1);
         let pen_rgba = colorref_to_rgba(pen.color);
         let cx0 = x0.max(0).min(bm.width as i32);
@@ -3599,8 +4381,10 @@ pub unsafe extern "win64" fn Rectangle(hdc: usize, l: i32, t: i32, r: i32, b: i3
             let on_y_edge = py < y0.saturating_add(pw) || py >= y1.saturating_sub(pw);
             for px in cx0..cx1 {
                 let on_x_edge = px < x0.saturating_add(pw) || px >= x1.saturating_sub(pw);
-                if on_y_edge || on_x_edge {
-                    bm.set_rgba(px, py, pen_rgba);
+                if pen.style != PS_NULL && (on_y_edge || on_x_edge) {
+                    paint::plot(bm, dc, px, py, pen_rgba);
+                } else if let Some(color) = paint::brush_at(dc, &brush, px, py) {
+                    paint::plot(bm, dc, px, py, color);
                 }
             }
         }
@@ -3615,22 +4399,7 @@ pub unsafe extern "win64" fn TextOutA(
     s: LPCSTR,
     count: i32,
 ) -> BOOL {
-    if count < 0 || (s.is_null() && count > 0) {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let font = {
-        let m = objs().lock().unwrap();
-        let Some(Obj::Dc(dc)) = m.get(&hdc) else {
-            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        };
-        resolve_font(&m, dc.font)
-    };
-    let bytes = if count > 0 { std::slice::from_raw_parts(s, count as usize) } else { &[] };
-    let text = String::from_utf8_lossy(bytes);
-    let sz = measure_text(&font, &text);
-    draw_text_lines(hdc, &[(&text, sz.cx, sz.cy)], x, y, x.saturating_add(sz.cx), y.saturating_add(sz.cy), 0x0100 /* DT_NOCLIP */) as BOOL
+    ExtTextOutA(hdc, x, y, 0, std::ptr::null(), s, count as u32, std::ptr::null())
 }
 
 unsafe fn write_dib_pixel(row_ptr: *mut u8, x: usize, bpp: u16, rgba: [u8; 4]) {
@@ -3839,25 +4608,24 @@ pub unsafe extern "win64" fn SetBitmapBits(hbm: usize, cb: u32, pv_bits: *const 
     if src_stride == 0 {
         return 0;
     }
-    let mut copied = 0usize;
-    let total_in = cb as usize;
-    for y in 0..bm.height {
-        if copied >= total_in {
-            break;
-        }
-        let Some(dst_off) = bm.row_offset(y) else {
-            break;
-        };
-        let avail_in = total_in - copied;
-        let row_in = src_stride.min(avail_in);
-        let dst_cap = bm.stride.min(bm.byte_len.saturating_sub(dst_off));
-        let copy_n = row_in.min(dst_cap);
-        if copy_n > 0 {
-            std::ptr::copy_nonoverlapping(pv_bits.add(copied), base.add(dst_off), copy_n);
-        }
-        copied += row_in;
+    let Some(total) = src_stride.checked_mul(bm.height) else { return 0 };
+    let len = total.min(cb as usize).min(i32::MAX as usize);
+    if !bm.valid_storage(src_stride, true) || !guest_buffer(pv_bits, len, false) {
+        return 0;
     }
-    copied.min(i32::MAX as usize) as i32
+    let mut scratch = Vec::<u8>::new();
+    let source = if bm.overlaps(pv_bits, len) {
+        if scratch.try_reserve_exact(len).is_err() { return 0; }
+        std::ptr::copy_nonoverlapping(pv_bits, scratch.as_mut_ptr(), len);
+        scratch.as_ptr()
+    } else {
+        pv_bits
+    };
+    for start in (0..len).step_by(src_stride) {
+        let Some(dst_off) = bm.row_offset(start / src_stride) else { return 0 };
+        std::ptr::copy_nonoverlapping(source.add(start), base.add(dst_off), src_stride.min(len - start));
+    }
+    len as i32
 }
 
 fn serialize_bitmap(bm: &BitmapData, want_dibsection: bool) -> Vec<u8> {
@@ -3940,6 +4708,7 @@ unsafe fn get_object_impl(h: usize, cb: i32, pv: *mut u8, wide: bool) -> i32 {
             Some(serialize_logfont(&f, wide))
         } else if idx == DEFAULT_STOCK_BITMAP {
             let def = BitmapData {
+                dimension: (0, 0),
                 width: 1,
                 height: 1,
                 bpp: 1,
@@ -3987,7 +4756,14 @@ pub unsafe extern "win64" fn GetObjectA(h: usize, cb: i32, pv: *mut u8) -> i32 {
     get_object_impl(h, cb, pv, false)
 }
 
-fn alloc_region(rgn: RegionData) -> usize {
+pub(super) fn snapshot_region(handle: usize) -> Option<RegionData> {
+    match objs().lock().unwrap().get(&handle) {
+        Some(Obj::Region(r)) => Some(r.clone()),
+        _ => None,
+    }
+}
+
+pub(super) fn alloc_region(rgn: RegionData) -> usize {
     let h = NEXT.fetch_add(4, Ordering::Relaxed);
     objs().lock().unwrap().insert(h, Obj::Region(rgn));
     h
@@ -4030,7 +4806,7 @@ pub unsafe extern "win64" fn SetRectRgn(hrgn: usize, l: i32, t: i32, r: i32, b: 
 }
 
 pub unsafe extern "win64" fn CreateEllipticRgn(l: i32, t: i32, r: i32, b: i32) -> usize {
-    alloc_region(RegionData::from_ellipse(l, t, r, b))
+    RegionData::from_ellipse(l, t, r, b).map_or(0, alloc_region)
 }
 
 pub unsafe extern "win64" fn CreateEllipticRgnIndirect(lprc: *const GdiRect) -> usize {
@@ -4038,11 +4814,11 @@ pub unsafe extern "win64" fn CreateEllipticRgnIndirect(lprc: *const GdiRect) -> 
         return 0;
     }
     let rc = lprc.read_unaligned();
-    alloc_region(RegionData::from_ellipse(rc.left, rc.top, rc.right, rc.bottom))
+    RegionData::from_ellipse(rc.left, rc.top, rc.right, rc.bottom).map_or(0, alloc_region)
 }
 
 pub unsafe extern "win64" fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> usize {
-    alloc_region(RegionData::from_round_rect(l, t, r, b, w, h))
+    RegionData::from_round_rect(l, t, r, b, w, h).map_or(0, alloc_region)
 }
 
 pub unsafe extern "win64" fn CombineRgn(dst: usize, s1: usize, s2: usize, mode: i32) -> i32 {
@@ -4054,7 +4830,7 @@ pub unsafe extern "win64" fn CombineRgn(dst: usize, s1: usize, s2: usize, mode: 
         return RGN_ERROR;
     };
     let result = match mode {
-        RGN_COPY => r1,
+        RGN_COPY => Some(r1),
         RGN_AND | RGN_OR | RGN_XOR | RGN_DIFF => {
             let Some(Obj::Region(r2)) = m.get(&s2).cloned() else {
                 return RGN_ERROR;
@@ -4069,6 +4845,7 @@ pub unsafe extern "win64" fn CombineRgn(dst: usize, s1: usize, s2: usize, mode: 
         }
         _ => return RGN_ERROR,
     };
+    let Some(result) = result else { return RGN_ERROR };
     let complexity = result.complexity();
     if let Some(Obj::Region(out)) = m.get_mut(&dst) {
         *out = result;
@@ -4173,15 +4950,16 @@ pub unsafe extern "win64" fn ExtSelectClipRgn(hdc: usize, hrgn: usize, mode: i32
         return RGN_ERROR;
     };
     let dev_rc = dc_device_bounds(&m, &dc_snap);
-    let cur = dc_snap.clip_rgn.unwrap_or_else(|| RegionData::from_rect(dev_rc.left, dev_rc.top, dev_rc.right, dev_rc.bottom));
+    let cur = dc_snap.state.clip_rgn.unwrap_or_else(|| RegionData::from_rect(dev_rc.left, dev_rc.top, dev_rc.right, dev_rc.bottom));
     let new_rgn = match mode {
-        RGN_COPY => src,
+        RGN_COPY => Some(src),
         RGN_AND => RegionData::intersect(&cur, &src),
         RGN_OR => RegionData::union(&cur, &src),
         RGN_XOR => RegionData::xor(&cur, &src),
         RGN_DIFF => RegionData::subtract(&cur, &src),
         _ => return RGN_ERROR,
     };
+    let Some(new_rgn) = new_rgn else { return RGN_ERROR };
     let c = new_rgn.complexity();
     if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
         dc.clip_rgn = Some(new_rgn);
@@ -4217,14 +4995,15 @@ pub unsafe extern "win64" fn GetClipBox(hdc: usize, lprc: *mut GdiRect) -> i32 {
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
         return RGN_ERROR;
     };
-    if let Some(ref clip) = dc.clip_rgn {
-        lprc.write_unaligned(clip.extents);
-        clip.complexity()
+    let (bounds, complexity) = if let Some(ref clip) = dc.clip_rgn {
+        (clip.extents, clip.complexity())
     } else {
         let rc = dc_device_bounds(&m, dc);
-        lprc.write_unaligned(rc);
-        if rc.left < rc.right && rc.top < rc.bottom { SIMPLEREGION } else { NULLREGION }
-    }
+        (rc, if rc.left < rc.right && rc.top < rc.bottom { SIMPLEREGION } else { NULLREGION })
+    };
+    let Some(logical) = dc.logical_bounds(bounds) else { return RGN_ERROR };
+    lprc.write_unaligned(logical);
+    complexity
 }
 
 pub unsafe extern "win64" fn IntersectClipRect(hdc: usize, l: i32, t: i32, r: i32, b: i32) -> i32 {
@@ -4233,9 +5012,9 @@ pub unsafe extern "win64" fn IntersectClipRect(hdc: usize, l: i32, t: i32, r: i3
         return RGN_ERROR;
     };
     let dev_rc = dc_device_bounds(&m, &dc_snap);
-    let cur = dc_snap.clip_rgn.unwrap_or_else(|| RegionData::from_rect(dev_rc.left, dev_rc.top, dev_rc.right, dev_rc.bottom));
-    let sub = RegionData::from_rect(l, t, r, b);
-    let next = RegionData::intersect(&cur, &sub);
+    let Some(sub) = dc_snap.mapped_clip(l, t, r, b, dev_rc) else { return RGN_ERROR };
+    let cur = dc_snap.state.clip_rgn.unwrap_or_else(|| RegionData::from_rect(dev_rc.left, dev_rc.top, dev_rc.right, dev_rc.bottom));
+    let Some(next) = RegionData::intersect(&cur, &sub) else { return RGN_ERROR };
     let c = next.complexity();
     if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
         dc.clip_rgn = Some(next);
@@ -4249,9 +5028,9 @@ pub unsafe extern "win64" fn ExcludeClipRect(hdc: usize, l: i32, t: i32, r: i32,
         return RGN_ERROR;
     };
     let dev_rc = dc_device_bounds(&m, &dc_snap);
-    let cur = dc_snap.clip_rgn.unwrap_or_else(|| RegionData::from_rect(dev_rc.left, dev_rc.top, dev_rc.right, dev_rc.bottom));
-    let sub = RegionData::from_rect(l, t, r, b);
-    let next = RegionData::subtract(&cur, &sub);
+    let Some(sub) = dc_snap.mapped_clip(l, t, r, b, dev_rc) else { return RGN_ERROR };
+    let cur = dc_snap.state.clip_rgn.unwrap_or_else(|| RegionData::from_rect(dev_rc.left, dev_rc.top, dev_rc.right, dev_rc.bottom));
+    let Some(next) = RegionData::subtract(&cur, &sub) else { return RGN_ERROR };
     let c = next.complexity();
     if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
         dc.clip_rgn = Some(next);
@@ -4745,6 +5524,393 @@ mod tests {
     }
 
     #[test]
+    fn wine12_region_expansion_limit_preserves_destination() {
+        // 1,025 x 1,025 separated cells exceed the combined band budget.
+        let mut vertical = RegionData::empty();
+        let mut horizontal = RegionData::empty();
+        for i in (0..2050).step_by(2) {
+            vertical.rects.push(GdiRect { left: i, top: 0, right: i+1, bottom: 2050 });
+            horizontal.rects.push(GdiRect { left: 0, top: i, right: 2050, bottom: i+1 });
+        }
+        vertical.recompute_extents();
+        horizontal.recompute_extents();
+        let (a, b) = (alloc_region(vertical), alloc_region(horizontal));
+        unsafe {
+            let dst = CreateRectRgn(3,4,7,8);
+            assert_eq!(CombineRgn(dst, a, b, RGN_AND), RGN_ERROR);
+            let mut rc = GdiRect::default();
+            assert_eq!(GetRgnBox(dst, &mut rc), SIMPLEREGION);
+            assert_eq!(rc, GdiRect { left:3, top:4, right:7, bottom:8 });
+            assert_eq!(CreateEllipticRgn(0, i32::MIN, 99, i32::MAX), 0);
+            for h in [a,b,dst] { DeleteObject(h); }
+        }
+    }
+
+    #[test]
+    fn wine12_logical_blits_and_clip_use_independent_dc_origins() {
+        unsafe {
+            let (src, dst) = (CreateCompatibleDC(0), CreateCompatibleDC(0));
+            let info = make_bmi_header(4, -3, 32);
+            let mut bits = std::ptr::null_mut();
+            let a = CreateDIBSection(src, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            let b = CreateDIBSection(dst, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            let old_a = SelectObject(src, a);
+            let old_b = SelectObject(dst, b);
+            assert_eq!(SetWindowOrgEx(src, 30, 40, std::ptr::null_mut()), TRUE);
+            assert_eq!(SetWindowOrgEx(dst, 10, 20, std::ptr::null_mut()), TRUE);
+            let mut rc = GdiRect::default();
+            assert_eq!(GetClipBox(dst, &mut rc), SIMPLEREGION);
+            assert_eq!(rc, GdiRect { left: 10, top: 20, right: 14, bottom: 23 });
+            assert_eq!(IntersectClipRect(dst, 11, 21, 14, 23), SIMPLEREGION);
+            assert_eq!(GetClipBox(dst, &mut rc), SIMPLEREGION);
+            assert_eq!(rc, GdiRect { left: 11, top: 21, right: 14, bottom: 23 });
+            assert_eq!(SetPixel(src, 31, 41, 0x112233), 0x112233);
+            assert_eq!(PatBlt(dst, 10, 20, 4, 3, WHITENESS), TRUE);
+            assert_eq!(GetPixel(dst, 11, 21), 0xffffff);
+            assert_eq!(BitBlt(dst, 10, 20, 4, 3, src, 30, 40, SRCCOPY), TRUE);
+            assert_eq!(GetPixel(dst, 11, 21), 0x112233);
+            assert_eq!(GdiAlphaBlend(dst, 12, 21, 1, 1, src, 31, 41, 1, 1, 0x00ff0000), TRUE);
+            assert_eq!(GetPixel(dst, 12, 21), 0x112233);
+            assert_eq!(ExcludeClipRect(dst, 11, 21, 12, 22), COMPLEXREGION);
+            assert_eq!(SetPixel(dst, 11, 21, 0), CLR_INVALID);
+            assert_eq!(SelectClipRgn(dst, 0), SIMPLEREGION);
+            assert_eq!(SetWindowOrgEx(dst, 0, 0, std::ptr::null_mut()), TRUE);
+            assert_eq!(GetPixel(dst, 1, 1), 0x112233);
+            assert_eq!(GetPixel(dst, 0, 0), 0);
+            SelectObject(src, old_a);
+            SelectObject(dst, old_b);
+            DeleteObject(a);
+            DeleteObject(b);
+            DeleteDC(src);
+            DeleteDC(dst);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn wine12_blit_exports_unpack_distinct_win64_stack_slots() {
+        // Call through the registered address. A typed native Rust call alone
+        // uses the host's own stack layout and would mask this regression.
+        type Entry = unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            f64, f64, f64, f64,
+        ) -> BOOL;
+        unsafe {
+            let (src, dst) = (CreateCompatibleDC(0), CreateCompatibleDC(0));
+            let info = make_bmi_header(2, -3, 32);
+            let mut bits = std::ptr::null_mut();
+            let a = CreateDIBSection(src, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            let b = CreateDIBSection(dst, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            let old_a = SelectObject(src, a);
+            let old_b = SelectObject(dst, b);
+            SetPixel(src, 1, 2, 0x00123456);
+            for (dll, name, last) in [
+                ("gdi32.dll", "StretchBlt", SRCCOPY),
+                ("gdi32.dll", "GdiTransparentBlt", 0x00fffffe),
+                ("msimg32.dll", "TransparentBlt", 0x00fffffe),
+                ("win32u.dll", "NtGdiTransparentBlt", 0x00fffffe),
+                ("gdi32.dll", "GdiAlphaBlend", 255 << 16),
+                ("msimg32.dll", "AlphaBlend", 255 << 16),
+                ("win32u.dll", "NtGdiStretchBlt", SRCCOPY),
+                ("win32u.dll", "NtGdiAlphaBlend", 255 << 16),
+            ] {
+                SetPixel(dst, 1, 2, 0);
+                let entry: Entry = std::mem::transmute(crate::lookup(dll, name).unwrap());
+                assert_eq!(entry(
+                    dst as u64, 0, 0, 2, 3, src as u64, 0, 0,
+                    0xface_0000_0000_0002, 0xbeef_0000_0000_0003, 0xabcd_0000_0000_0000 | last as u64,
+                    0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                ), TRUE, "{name}");
+                assert_eq!(GetPixel(dst, 1, 2), 0x00123456, "{name}");
+            }
+            SelectObject(src, old_a);
+            SelectObject(dst, old_b);
+            DeleteObject(a);
+            DeleteObject(b);
+            DeleteDC(src);
+            DeleteDC(dst);
+        }
+    }
+
+    #[test]
+    fn wine12_dc_save_restore_and_bitmap_roundtrip() {
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            let info = make_bmi_header(2, 2, 24);
+            let mut bits = std::ptr::null_mut();
+            let bm = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            let original = SelectObject(dc, bm);
+            let pixels = [1u8,2,3,4,5,6, 11,12,13,14,15,16];
+            assert_eq!(SetBitmapBits(bm, 12, pixels.as_ptr()), 12);
+            assert_eq!(GetBitmapBits(bm, 0, std::ptr::null_mut()), 12);
+            let mut copy = [0xcc_u8; 14];
+            assert_eq!(GetBitmapBits(bm, 11, copy.as_mut_ptr().add(1)), 11);
+            assert_eq!(&copy[1..12], &pixels[..11]);
+            assert_eq!((copy[0], copy[12], copy[13]), (0xcc, 0xcc, 0xcc));
+            assert_eq!(GetPixel(dc, 0, 0), 0x00010203);
+            assert_eq!(GetPixel(dc, 1, 1), 0x000e0f10);
+            let mut dim = [0xdd_u8; 10];
+            let out = dim.as_mut_ptr().add(1).cast::<SIZE>();
+            assert_eq!(SetBitmapDimensionEx(bm, 123, 456, out), TRUE);
+            assert_eq!(GetBitmapDimensionEx(bm, out), TRUE);
+            let dim_val = out.read_unaligned();
+            assert_eq!((dim_val.cx, dim_val.cy), (123,456));
+            assert_eq!((dim[0],dim[9]), (0xdd,0xdd));
+            assert_eq!(SaveDC(dc), 1);
+            assert_eq!(SetDCBrushColor(dc, 0x123456), 0xffffff);
+            assert_eq!(SetDCPenColor(dc, 0xabcdef), 0);
+            assert_eq!(SetArcDirection(dc, 2), 1);
+            assert_eq!(SetROP2(dc, 7), 13);
+            assert_eq!(SetTextCharacterExtra(dc, 3), 0);
+            assert_eq!(MoveToEx(dc, 7, -5, std::ptr::null_mut()), TRUE);
+            assert_eq!(IntersectClipRect(dc, 0, 0, 1, 1), SIMPLEREGION);
+            assert_eq!(SaveDC(dc), 2);
+            assert_eq!(OffsetClipRgn(dc, 1, 1), SIMPLEREGION);
+            assert_eq!(SetDCPenColor(dc, 0), 0xabcdef);
+            assert_eq!(RestoreDC(dc, i32::MIN), FALSE);
+            assert_eq!(RestoreDC(dc, 3), FALSE);
+            assert_eq!(RestoreDC(dc, -1), TRUE);
+            assert_eq!(GetDCPenColor(dc), 0xabcdef);
+            assert_eq!(GetPixel(dc, 0, 0), 0x00010203);
+            assert_eq!(GetPixel(dc, 1, 1), CLR_INVALID);
+            assert_eq!(GetCurrentObject(dc, OBJ_BITMAP), bm);
+            assert_eq!(SaveDC(dc), 2);
+            assert_eq!(RestoreDC(dc, 1), TRUE);
+            assert_eq!(RestoreDC(dc, -1), FALSE);
+            assert_eq!(GetDCBrushColor(dc), 0xffffff);
+            assert_eq!(GetDCPenColor(dc), 0);
+            assert_eq!(GetArcDirection(dc), 1);
+            assert_eq!(GetROP2(dc), 13);
+            assert_eq!(GetTextCharacterExtra(dc), 0);
+            let mut pt = POINT { x: -1, y: -1 };
+            assert_eq!(GetCurrentPositionEx(dc, &mut pt), TRUE);
+            assert_eq!(pt, POINT::default());
+            assert_eq!(GetPixel(dc, 1, 1), 0x000e0f10);
+            SelectObject(dc, original);
+            assert_eq!(DeleteObject(bm), TRUE);
+            assert_eq!(DeleteDC(dc), TRUE);
+        }
+    }
+
+    #[test]
+    fn wine12_text_widths_spacing_clipping_and_empty_opaque_output() {
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            let info = make_bmi_header(48, -32, 32);
+            let mut bits = std::ptr::null_mut();
+            let bm = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            let original = SelectObject(dc, bm);
+            let null = std::ptr::null();
+            let mut raw = [0xcc_u8; 10];
+            let widths = raw.as_mut_ptr().add(1).cast::<i32>();
+            assert_eq!(GetCharWidthW(dc, 87, 88, widths), TRUE);
+            assert!(widths.read_unaligned() > widths.add(1).read_unaligned());
+            assert_eq!(GetCharWidthW(dc, 90, 88, widths), FALSE);
+            assert_eq!(GetCharWidthA(dc, 255, 256, widths), FALSE);
+            assert_eq!((raw[0],raw[9]), (0xcc,0xcc));
+            let mut sz = SIZE { cx: 0, cy: 0 };
+            let mut fit = -1;
+            assert_eq!(GetTextExtentExPointA(dc, b"iW".as_ptr(), 2, 5, &mut fit, widths, &mut sz), TRUE);
+            assert_eq!(fit, 1);
+            assert_eq!(widths.read_unaligned(), 4);
+            assert_eq!(widths.add(1).read_unaligned(), sz.cx);
+            let old_width = sz.cx;
+            assert_eq!(SetTextCharacterExtra(dc, 2), 0);
+            assert_eq!(GetTextExtentPoint32A(dc, b"iW".as_ptr(), 2, &mut sz), TRUE);
+            assert_eq!(sz.cx, old_width + 4);
+            let mut face = [0xffff; 4];
+            let mut face_a = [0xff; 4];
+            assert_eq!(GetTextFaceW(dc, 0, std::ptr::null_mut()), 7);
+            assert_eq!(GetTextFaceW(dc, 4, face.as_mut_ptr()), 4);
+            assert_eq!(GetTextFaceA(dc, 4, face_a.as_mut_ptr()), 3);
+            assert_eq!(face, [83,121,115,0]);
+            assert_eq!(&face_a, b"Sys\0");
+            assert_eq!(SetBkMode(dc, 1), 2);
+            assert_eq!(SetBkColor(dc, 0x00010203), 0xffffff);
+            let rect = GdiRect { left: 4, top: 5, right: 20, bottom: 17 };
+            assert_eq!(ExtTextOutW(dc, 0, 0, 2, &rect, null, 0, std::ptr::null()), TRUE);
+            assert_eq!(GetPixel(dc, 5, 6), 0x00010203);
+            assert_eq!(GetPixel(dc, 20, 10), 0);
+            assert_eq!(ExtTextOutW(dc, 0, 0, 0, &rect, null, 1, std::ptr::null()), FALSE);
+            assert_eq!(SetTextAlign(dc, 1), 0);
+            assert_eq!(MoveToEx(dc, 3, 6, std::ptr::null_mut()), TRUE);
+            let deltas = [5, 3, 9, -1];
+            let text = [b'A' as u16, b'B' as u16];
+            assert_eq!(ExtTextOutW(dc, 100, 200, 0x2004, &rect, text.as_ptr(), 2, deltas.as_ptr()), TRUE);
+            let mut pt = POINT::default();
+            assert_eq!(GetCurrentPositionEx(dc, &mut pt), TRUE);
+            assert_eq!(pt, POINT { x: 21, y: 8 });
+            assert_eq!(GetPixel(dc, 3, 6), 0);
+            assert_eq!(GetPixel(dc, 21, 10), 0);
+            SelectObject(dc, original);
+            DeleteObject(bm);
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn wine12_glyph_indices_measure_and_draw_with_same_font() {
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            let info = make_bmi_header(64, -32, 32);
+            let mut bits = std::ptr::null_mut();
+            let bm = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            let original = SelectObject(dc, bm);
+            let mut raw = [0xcd_u8; 8];
+            let glyphs = raw.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(GetGlyphIndicesA(dc, b"ABC".as_ptr(), 3, glyphs, 1), 3);
+            assert_ne!(glyphs.read_unaligned(), 0xffff);
+            assert_eq!((raw[0],raw[7]), (0xcd,0xcd));
+            let mut widths = [0; 3];
+            assert_eq!(GetCharWidthI(dc, 0, 3, glyphs, widths.as_mut_ptr()), TRUE);
+            let mut sz = SIZE { cx: 0, cy: 0 };
+            assert_eq!(GetTextExtentPointI(dc, glyphs, 3, &mut sz), TRUE);
+            assert_eq!(sz.cx, widths.iter().sum::<i32>());
+            assert!(sz.cx > 0);
+            assert_eq!(SetTextColor(dc, 0x00ffffff), 0);
+            assert_eq!(SetBkMode(dc, 1), 2);
+            assert_eq!(ExtTextOutW(dc, 2, 2, 0x10, std::ptr::null(), glyphs, 3, std::ptr::null()), TRUE);
+            assert!((0..32).any(|y| (0..64).any(|x| GetPixel(dc, x, y) != 0)));
+            SelectObject(dc, original);
+            DeleteObject(bm);
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn wine12_wgl_and_gdi_share_the_dc_pixel_format() {
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            let mut descriptor = [0xcd_u8; 42];
+            let out = descriptor.as_mut_ptr().add(1);
+            assert!(GdiDescribePixelFormat(dc, 1, 40, out) >= 1);
+            assert_eq!((descriptor[0],descriptor[41]), (0xcd,0xcd));
+            let index = ChoosePixelFormat(dc, out);
+            assert!(index > 0);
+            assert_eq!(GetPixelFormat(dc), 0);
+            assert_eq!(GdiSetPixelFormat(dc, index, out), TRUE);
+            assert_eq!(crate::misc::opengl32::wglGetPixelFormat(dc), index);
+            assert_eq!(DeleteDC(dc), TRUE);
+            assert_eq!(GetPixelFormat(dc), 0);
+        }
+    }
+
+    #[test]
+    fn wine12_gradient_and_transparency_are_clipped_and_overlap_safe() {
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            let info = make_bmi_header(12, -8, 32);
+            let mut bits = std::ptr::null_mut();
+            let bm = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            let original = SelectObject(dc, bm);
+            let mut raw = [0xcc_u8; 50];
+            let vertices = raw.as_mut_ptr().add(1);
+            for (i,(x,y,color)) in [(0i32,0i32,[0xff00u16,0,0,0xff00]),(8,8,[0,0,0xff00,0xff00]),(8,0,[0,0xff00,0,0xff00])].into_iter().enumerate() {
+                let v = vertices.add(16*i);
+                v.cast::<i32>().write_unaligned(x);
+                v.add(4).cast::<i32>().write_unaligned(y);
+                v.add(8).cast::<[u16;4]>().write_unaligned(color);
+            }
+            let mut indexes = [0xcc_u8; 18];
+            let mesh = indexes.as_mut_ptr().add(1).cast::<u32>();
+            for (i,n) in [0,1,2,3].into_iter().enumerate() { mesh.add(i).write_unaligned(n); }
+            // No partial draw when a later mesh primitive has a bad index.
+            assert_eq!(GdiGradientFill(dc, vertices, 3, mesh, 2, 0), FALSE);
+            assert_eq!(GetPixel(dc, 0, 0), 0);
+            assert_eq!(crate::misc::msimg32::GradientFill(dc, vertices, 3, mesh, 1, 0), TRUE);
+            assert_eq!(GetPixel(dc, 0, 0), 0x000000ff);
+            assert_eq!(GetPixel(dc, 4, 7), 0x007f007f);
+            assert_eq!(GetPixel(dc, 8, 7), 0);
+            assert_eq!(GdiGradientFill(dc, vertices, 3, mesh, 1, 1), TRUE);
+            assert_eq!(GetPixel(dc, 7, 4), 0x007f007f);
+            assert_eq!(crate::misc::win32u::NtGdiGradientFill(dc, vertices, 3, mesh, 1, 2), TRUE);
+            assert_eq!(GetPixel(dc, 4, 2), 0x003f3f7f);
+            assert_eq!((raw[0], raw[49], indexes[0], indexes[17]), (0xcc,0xcc,0xcc,0xcc));
+            for (i,color) in [0x010203,0x110011,0x445566,0x778899,0xabcdef].into_iter().enumerate() {
+                SetPixel(dc,i as i32,7,color);
+            }
+            assert_eq!(crate::misc::msimg32::TransparentBlt(dc,1,7,4,1,dc,0,7,4,1,0x110011), TRUE);
+            assert_eq!((GetPixel(dc,1,7), GetPixel(dc,2,7), GetPixel(dc,3,7), GetPixel(dc,4,7)),
+                (0x010203,0x445566,0x445566,0x778899));
+            assert_eq!(GdiTransparentBlt(dc,1,7,-4,1,dc,0,7,4,1,0x110011), FALSE);
+            assert_eq!(IntersectClipRect(dc,0,0,2,2), SIMPLEREGION);
+            assert_eq!(StretchBlt(dc,0,0,i32::MAX,i32::MAX,dc,0,7,1,1,SRCCOPY), TRUE);
+            assert_eq!(SelectClipRgn(dc,0), SIMPLEREGION);
+            assert_eq!(GetPixel(dc,1,1),0x010203);
+            assert_ne!(GetPixel(dc,2,1),0x010203);
+            assert_eq!(BitBlt(dc, i32::MAX, 0, i32::MAX, i32::MAX, dc, 0, 0, SRCCOPY), TRUE);
+            SelectObject(dc,original);
+            DeleteObject(bm);
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn wine12_line_rop_polygon_region_and_system_owned_brush() {
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            let info = make_bmi_header(16, -16, 32);
+            let mut bits = std::ptr::null_mut();
+            let bm = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            let original = SelectObject(dc, bm);
+            let brush = CreateSolidBrush(0x00123456);
+            set_system_object(brush,true);
+            assert_eq!(DeleteObject(brush),TRUE);
+            assert_eq!(GetObjectType(brush),OBJ_BRUSH);
+            let old_pen = SelectObject(dc,GetStockObject(DC_PEN as i32));
+            SetDCPenColor(dc,0x00010203);
+            assert_eq!(MoveToEx(dc,-4,2,std::ptr::null_mut()),TRUE);
+            assert_eq!(LineTo(dc,7,2),TRUE);
+            assert_eq!(GetPixel(dc,6,2),0x00010203);
+            assert_eq!(GetPixel(dc,7,2),0);
+            assert_eq!(SetROP2(dc,7),13);
+            MoveToEx(dc,0,2,std::ptr::null_mut());
+            let mut raw = [0xcc_u8;34];
+            let pts = raw.as_mut_ptr().add(1).cast::<POINT>();
+            for (i,(x,y)) in [(2,2),(12,2),(12,12),(2,12)].into_iter().enumerate() {
+                pts.add(i).write_unaligned(POINT{x,y});
+            }
+            assert_eq!(PolylineTo(dc,pts,1),TRUE);
+            assert_eq!(GetPixel(dc,1,2),0);
+            let mut pt=POINT::default();
+            assert_eq!(GetCurrentPositionEx(dc,&mut pt),TRUE);
+            assert_eq!(pt,POINT{x:2,y:2});
+            assert_eq!(SetROP2(dc,13),7);
+            assert_eq!(PolyBezier(dc,pts,3),FALSE);
+            assert_eq!(PolyBezier(dc,pts,4),TRUE);
+            assert_eq!(GetCurrentPositionEx(dc,&mut pt),TRUE);
+            assert_eq!(pt,POINT{x:2,y:12});
+            let r=CreatePolygonRgn(pts,4,1);
+            assert_ne!(r,0);
+            assert_eq!(PtInRegion(r,4,4),TRUE);
+            assert_eq!(PtInRegion(r,12,4),FALSE);
+            assert_eq!(FillRgn(dc,r,brush),TRUE);
+            assert_eq!(GetPixel(dc,5,5),0x00123456);
+            assert_eq!(InvertRgn(dc,r),TRUE);
+            assert_eq!(GetPixel(dc,5,5),0x00edcba9);
+            let old_brush=SelectObject(dc,brush);
+            let old_dc_pen=SelectObject(dc,GetStockObject(NULL_PEN as i32));
+            assert_eq!(Polygon(dc,pts,4),TRUE);
+            assert_eq!(GetPixel(dc,5,5),0x00123456);
+            assert_eq!(SetPolyFillMode(dc,2),1);
+            assert_eq!(GetPolyFillMode(dc),2);
+            assert_eq!(PolylineTo(dc,pts,u32::MAX),FALSE);
+            assert_eq!(GetCharWidthI(dc,0,u32::MAX,pts.cast(),pts.cast()),FALSE);
+            assert_eq!(GetGlyphIndicesA(dc,raw.as_ptr(),i32::MAX,pts.cast(),0),u32::MAX);
+            assert_eq!((raw[0],raw[33]),(0xcc,0xcc));
+            assert_ne!(old_dc_pen,0);
+            SelectObject(dc,old_pen);
+            SelectObject(dc,old_brush);
+            set_system_object(brush,false);
+            assert_eq!(DeleteObject(brush),TRUE);
+            assert_eq!(DeleteObject(r),TRUE);
+            SelectObject(dc,original);
+            DeleteObject(bm);
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
     fn dc_font_extent() {
         unsafe {
             let dc = CreateCompatibleDC(0);
@@ -5051,6 +6217,55 @@ mod tests {
             assert_eq!(DeleteObject(hbm), TRUE);
 
             DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn wine12_bitmap_transfer_preflights_backing_and_output_before_touching_rows() {
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let base = libc::mmap(std::ptr::null_mut(), page * 2, libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
+            assert_ne!(base, libc::MAP_FAILED);
+            let guard = base.cast::<u8>().add(page);
+            assert_eq!(libc::mprotect(guard.cast(), page, libc::PROT_NONE), 0);
+            let last_row = guard.sub(4);
+            last_row.cast::<u32>().write_unaligned(0x12345678);
+            let (dc, external) = create_external_surface_dc(1, 2, 4, last_row as usize, 8, Arc::new(()));
+            let mut out = [0x55u8;8];
+            assert_eq!(GetBitmapBits(external, 0, std::ptr::null_mut()), 8);
+            assert_eq!(GetBitmapBits(external, 8, out.as_mut_ptr()), 0);
+            assert_eq!(out, [0x55;8]);
+            assert!(copy_bitmap_bgra_opaque(external).is_none());
+            assert_eq!(SetBitmapBits(external, 8, out.as_ptr()), 0);
+            assert_eq!(last_row.cast::<u32>().read_unaligned(), 0x12345678);
+            destroy_external_surface_dc(dc, external);
+            let owned = CreateBitmap(1, 2, 1, 32, out.as_ptr());
+            assert_ne!(owned, 0);
+            assert_eq!(GetBitmapBits(owned, 8, last_row), 0);
+            assert_eq!(last_row.cast::<u32>().read_unaligned(), 0x12345678);
+            assert_eq!(SetBitmapBits(owned, 8, last_row), 0);
+            assert_eq!(GetBitmapBits(owned, 4, last_row), 4);
+            assert_eq!(last_row.cast::<u32>().read_unaligned(), 0x55555555);
+            assert_eq!(DeleteObject(owned), TRUE);
+            assert_eq!(libc::munmap(base, page * 2), 0);
+        }
+    }
+
+    #[test]
+    fn wine12_bitmap_bits_can_alias_a_bottom_up_dib() {
+        unsafe {
+            let info = make_bmi_header(1, 2, 32);
+            let mut data = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(0, info.as_ptr(), 0, &mut data, std::ptr::null_mut(), 0);
+            assert_ne!(bitmap, 0);
+            let words = data.cast::<[u32; 2]>();
+            words.write_unaligned([0x0000ff00, 0x00112233]);
+            assert_eq!(GetBitmapBits(bitmap, 8, data.cast()), 8);
+            assert_eq!(words.read_unaligned(), [0x00112233, 0x0000ff00]);
+            assert_eq!(SetBitmapBits(bitmap, 8, data.cast()), 8);
+            assert_eq!(words.read_unaligned(), [0x0000ff00, 0x00112233]);
+            assert_eq!(DeleteObject(bitmap), TRUE);
         }
     }
 

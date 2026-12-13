@@ -85,6 +85,12 @@ pub struct ThreadObj {
     pub affinity_mask: AtomicUsize,
     /// Per-thread Windows processor group (`0` on single-group systems).
     pub affinity_group: AtomicU16,
+    /// Single-group Win32 scheduling hint, 64 if no processor is preferred.
+    pub(crate) ideal_processor: AtomicU8,
+    /// Explicit Windows CPU sets, or zero to inherit the process defaults.
+    pub(crate) selected_cpu_sets: AtomicUsize,
+    /// Win32 priority-boost override and process revision (zero inherits).
+    pub(crate) boost_policy: AtomicU64,
     /// Guest Win32 start address recorded by `CreateThread` (`ThreadQuerySetWin32StartAddress`).
     pub start_address: AtomicUsize,
     /// Creation timestamp in 100ns FILETIME ticks (`ThreadTimes`).
@@ -144,6 +150,9 @@ impl ThreadObj {
             is_initial,
             affinity_mask: AtomicUsize::new(0),
             affinity_group: AtomicU16::new(0),
+            ideal_processor: AtomicU8::new(64),
+            selected_cpu_sets: AtomicUsize::new(0),
+            boost_policy: AtomicU64::new(0),
             start_address: AtomicUsize::new(0),
             creation_time: AtomicU64::new(crate::types::now_filetime()),
             exit_time: AtomicU64::new(0),
@@ -1156,7 +1165,9 @@ extern "C" fn thread_main(arg: *mut c_void) -> *mut c_void {
     sched::apply_self_qos(obj.priority.load(Ordering::Acquire));
     sched::clear_qos_override(&obj);
     let aff = obj.affinity_mask.load(Ordering::Relaxed);
-    if aff != 0 {
+    if aff != 0 || obj.selected_cpu_sets.load(Ordering::Acquire) != 0
+        || crate::kernel32::sysinfo::default_cpu_sets() != 0 || obj.ideal_processor.load(Ordering::Acquire) < 64
+    {
         let pm = crate::kernel32::process::current_process_affinity_mask();
         sched::apply_affinity_mask(&obj, aff, pm);
     }
@@ -1179,6 +1190,12 @@ pub fn finish_current_thread(code: u32) {
         obj.mark_exiting();
     }
     run_fls_callbacks();
+    // Release inherited Shell, OLE and error references while guest TLS,
+    // the TEB, and modules containing IUnknown::Release are still live.
+    unsafe {
+        crate::misc::shcore::clear_thread_state();
+        crate::misc::ole32::clear_thread_state();
+    }
     let t = teb::current_raw();
     if !t.is_null() {
         if let Some(l) = crate::try_loader() {
@@ -1372,7 +1389,9 @@ pub const FLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 
 pub fn fls_alloc(cb: Option<FlsCallback>) -> u32 {
     let _g = defer_lock(&FLS_ALLOC_LOCK);
-    for i in 0..MAX_FLS_SLOTS {
+    // Wine 12.0-rc2 dlls/ntdll/thread.c, RtlFlsAlloc: index zero is
+    // reserved, including when the first callback passed in is NULL.
+    for i in 1..MAX_FLS_SLOTS {
         if !FLS_ALLOCATED[i].load(Ordering::Relaxed) {
             FLS_CALLBACKS[i].store(cb.map_or(0, |f| f as usize), Ordering::Relaxed);
             FLS_ALLOCATED[i].store(true, Ordering::Release);
@@ -1911,6 +1930,9 @@ pub mod sched {
         #[cfg(target_os = "macos")]
         {
             let Some(port) = port_of(t) else { return };
+            // A Win32 ideal processor is a preference within the allowed
+            // set. Darwin affinity tags can suggest locality, never pin a CPU.
+            let mask = crate::kernel32::sysinfo::scheduling_mask(t, mask, proc_mask);
             let tag: i32 = if mask == 0 || mask == proc_mask {
                 THREAD_AFFINITY_TAG_NULL
             } else if mask.count_ones() == 1 {

@@ -17,15 +17,21 @@
 //! - `MFCreateDXGISurfaceBuffer` (`IMFMediaBuffer` + `IMF2DBuffer2` + `IMFDXGIBuffer`,
 //!   wrapping real `IDXGISurface` / D3D11 textures or D3D12 buffers).
 
+//! Collection, time, heap, path and format helpers adapted from Wine 12.0-rc2
+//! dlls/mfplat/main.c (Copyright 2014 Austin English) and mediatype.c
+//! (Copyright 2017 Alistair Leslie-Hughes), LGPL-2.1-or-later.
+
 mod async_work;
 pub(crate) mod attributes;
 mod buffer;
+mod legacy_buffer;
 pub(crate) mod descriptors;
 mod dxgi_buffer;
 mod dxgi_manager;
 mod events;
 pub(crate) mod format_helpers;
 pub(crate) mod mft_enum;
+pub(crate) mod representations;
 pub(crate) mod sample;
 
 use std::ffi::c_void;
@@ -34,7 +40,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::com::{guid, Guid};
 use crate::types::{BOOL, HRESULT, S_OK};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+// These shared image helpers are implemented alongside EVR's MFVIDEOFORMAT layout.
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "MFInitVideoFormat_RGB", ptr: crate::Ptr(crate::misc::evr::MFInitVideoFormat_RGB as *const ()) },
+    crate::Export { name: "MFConvertColorInfoToDXVA", ptr: crate::Ptr(crate::misc::evr::MFConvertColorInfoToDXVA as *const ()) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 // ============================================================================
@@ -172,6 +183,67 @@ pub unsafe extern "win64" fn MFShutdown() -> HRESULT {
     S_OK
 }
 
+pub unsafe extern "win64" fn MFGetSystemTime() -> i64 {
+    // QPC already counts in 100-nanosecond ticks in this runtime.
+    crate::kernel32::time::interrupt_time_100ns() as i64
+}
+
+pub unsafe extern "win64" fn MFHeapAlloc(
+    size: usize,
+    flags: u32,
+    _file: *const u8,
+    _line: i32,
+    _allocation_type: i32,
+) -> *mut c_void {
+    use crate::kernel32::memory::{GetProcessHeap, HeapAlloc};
+    HeapAlloc(GetProcessHeap(), flags, size)
+}
+
+pub unsafe extern "win64" fn MFHeapFree(ptr: *mut c_void) {
+    use crate::kernel32::memory::{GetProcessHeap, HeapFree};
+    HeapFree(GetProcessHeap(), 0, ptr);
+}
+
+pub unsafe extern "win64" fn MFCreateCollection(out: *mut *mut c_void) -> HRESULT {
+    crate::misc::mf::create_collection(out)
+}
+
+pub unsafe extern "win64" fn CreatePropertyStore(out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() {
+        return crate::types::E_INVALIDARG;
+    }
+    const IID_PROPERTY_STORE: Guid = guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99");
+    crate::misc::propsys::create_memory_property_store(&IID_PROPERTY_STORE, out)
+}
+
+pub unsafe extern "win64" fn MFCreatePathFromURL(
+    url: *const u16,
+    out: *mut *mut u16,
+) -> HRESULT {
+    use crate::types::{E_OUTOFMEMORY, E_POINTER};
+
+    if url.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    let mut path = [0u16; 260];
+    let mut length = path.len() as u32;
+    let hr = crate::misc::shell32::PathCreateFromUrlW(url, path.as_mut_ptr(), &mut length, 0);
+    if hr < 0 {
+        return hr;
+    }
+    let count = length as usize + 1;
+    if count > path.len() {
+        return E_POINTER;
+    }
+    let allocated = crate::misc::ole32::CoTaskMemAlloc(count * 2).cast::<u16>();
+    if allocated.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    std::ptr::copy_nonoverlapping(path.as_ptr(), allocated, count);
+    out.write_unaligned(allocated);
+    S_OK
+}
+
 pub unsafe extern "win64" fn MFCopyImage(
     p_dest: *mut u8,
     l_dest_stride: i32,
@@ -190,8 +262,186 @@ pub unsafe extern "win64" fn MFCreateAttributes(
     attributes::create_attributes(pp_mf_attributes, c_initial_size)
 }
 
+pub unsafe extern "win64" fn MFGetAttributesAsBlobSize(
+    source: *mut c_void,
+    out_size: *mut u32,
+) -> HRESULT {
+    if out_size.is_null() {
+        return crate::types::E_POINTER;
+    }
+    match attributes::AttributeBlob::snapshot(source) {
+        Ok(blob) => {
+            out_size.write_unaligned(blob.size);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+pub unsafe extern "win64" fn MFGetAttributesAsBlob(
+    source: *mut c_void,
+    out: *mut u8,
+    size: u32,
+) -> HRESULT {
+    match attributes::AttributeBlob::snapshot(source) {
+        Ok(blob) => blob.write(out, size),
+        Err(hr) => hr,
+    }
+}
+
+pub unsafe extern "win64" fn MFInitAttributesFromBlob(
+    dest: *mut c_void,
+    data: *const u8,
+    size: u32,
+) -> HRESULT {
+    attributes::init_from_blob(dest, data, size)
+}
+
+pub unsafe extern "win64" fn MFWrapMediaType(
+    original: *mut c_void,
+    major: *const Guid,
+    subtype: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    attributes::wrap_media_type(original, major, subtype, out)
+}
+
+pub unsafe extern "win64" fn MFUnwrapMediaType(
+    wrapper: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    attributes::unwrap_media_type(wrapper, out)
+}
+
+/// IMFMediaType exposes separate audio and video views of a shared attribute store.
+pub unsafe extern "win64" fn MFCreateAudioMediaType(
+    format: *const u8,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    representations::create_audio_type(format, out)
+}
+
+pub unsafe extern "win64" fn MFCreateVideoMediaType(
+    format: *const u8,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    representations::create_video_type(format, out)
+}
+
+pub unsafe extern "win64" fn MFCreateVideoMediaTypeFromSubtype(
+    subtype: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    representations::create_video_type_from_subtype(subtype, out)
+}
+
+pub unsafe extern "win64" fn MFCreateVideoMediaTypeFromVideoInfoHeader(
+    header: *const u8,
+    size: u32,
+    aspect_x: u32,
+    aspect_y: u32,
+    interlace: u32,
+    flags: u64,
+    subtype: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    representations::create_video_type_from_header(
+        header,
+        size,
+        [aspect_x, aspect_y],
+        interlace,
+        flags,
+        subtype,
+        out,
+    )
+}
+
+pub unsafe extern "win64" fn MFInitMediaTypeFromMFVideoFormat(
+    media_type: *mut c_void,
+    format: *const u8,
+    size: u32,
+) -> HRESULT {
+    representations::init_from_video_format(media_type, format, size)
+}
+
+pub unsafe extern "win64" fn MFCreateMFVideoFormatFromMFMediaType(
+    media_type: *mut c_void,
+    format: *mut *mut u8,
+    size: *mut u32,
+) -> HRESULT {
+    representations::make_video_format(media_type, format, size, None)
+}
+
+pub unsafe extern "win64" fn MFInitMediaTypeFromMPEG1VideoInfo(
+    media_type: *mut c_void,
+    info: *const u8,
+    size: u32,
+    subtype: *const Guid,
+) -> HRESULT {
+    representations::init_from_mpeg(media_type, info, size, subtype, false)
+}
+
+pub unsafe extern "win64" fn MFInitMediaTypeFromMPEG2VideoInfo(
+    media_type: *mut c_void,
+    info: *const u8,
+    size: u32,
+    subtype: *const Guid,
+) -> HRESULT {
+    representations::init_from_mpeg(media_type, info, size, subtype, true)
+}
+
+// Win64 passes a by-value 16-byte GUID indirectly through one integer slot.
+pub unsafe extern "win64" fn MFCreateAMMediaTypeFromMFMediaType(
+    media_type: *mut c_void,
+    format: *const Guid,
+    out: *mut *mut u8,
+) -> HRESULT {
+    representations::make_am_type(media_type, format, out, None)
+}
+
+pub unsafe extern "win64" fn MFInitAMMediaTypeFromMFMediaType(
+    media_type: *mut c_void,
+    format: *const Guid,
+    out: *mut u8,
+) -> HRESULT {
+    representations::init_am_type(media_type, format, out, None)
+}
+
+pub unsafe extern "win64" fn MFInitMediaTypeFromAMMediaType(
+    media_type: *mut c_void,
+    am_type: *const u8,
+) -> HRESULT {
+    representations::init_from_am_type(media_type, am_type)
+}
+
+pub unsafe extern "win64" fn MFCreateMediaTypeFromRepresentation(
+    representation: *const Guid,
+    data: *const u8,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    representations::create_from_representation(representation, data, out)
+}
+
 pub unsafe extern "win64" fn MFCreateMediaType(pp_mf_type: *mut *mut c_void) -> HRESULT {
     attributes::create_media_type(pp_mf_type)
+}
+
+pub unsafe extern "win64" fn MFCreateLegacyMediaBufferOnMFMediaBuffer(
+    sample: *mut c_void,
+    source: *mut c_void,
+    offset: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    legacy_buffer::create(sample, source, offset, out)
+}
+
+pub unsafe extern "win64" fn MFCreateMediaBufferWrapper(
+    source: *mut c_void,
+    offset: u32,
+    length: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    buffer::create_media_buffer_wrapper(source, offset, length, out)
 }
 
 pub unsafe extern "win64" fn MFCreateMemoryBuffer(
@@ -209,6 +459,16 @@ pub unsafe extern "win64" fn MFCreateAlignedMemoryBuffer(
     buffer::create_aligned_memory_buffer(cb_max_length, cb_alignment, pp_buffer)
 }
 
+pub unsafe extern "win64" fn MFCreateMediaBufferFromMediaType(
+    media_type: *mut c_void,
+    duration: i64,
+    min_length: u32,
+    min_alignment: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    buffer::create_buffer_from_media_type(media_type, duration, min_length, min_alignment, out)
+}
+
 pub unsafe extern "win64" fn MFCreate2DMediaBuffer(
     dw_width: u32,
     dw_height: u32,
@@ -223,11 +483,38 @@ pub unsafe extern "win64" fn MFCreateSample(pp_imf_sample: *mut *mut c_void) -> 
     sample::create_sample(pp_imf_sample)
 }
 
+pub unsafe extern "win64" fn MFCreateTrackedSample(out: *mut *mut c_void) -> HRESULT {
+    use crate::com::{com_call_qi, com_call_release};
+    use crate::misc::evr::{MFCreateVideoSampleFromSurface, IID_IMFTrackedSample};
+    if out.is_null() {
+        return crate::types::E_POINTER;
+    }
+    let mut sample = std::ptr::null_mut();
+    let hr = MFCreateVideoSampleFromSurface(std::ptr::null_mut(), &mut sample);
+    if hr < 0 {
+        return hr;
+    }
+    let hr = com_call_qi(sample, &IID_IMFTrackedSample, out);
+    com_call_release(sample);
+    hr
+}
+
 pub unsafe extern "win64" fn MFCreateDXGIDeviceManager(
     reset_token: *mut u32,
     pp_device_manager: *mut *mut c_void,
 ) -> HRESULT {
     dxgi_manager::create_dxgi_device_manager(reset_token, pp_device_manager)
+}
+
+pub unsafe extern "win64" fn MFLockDXGIDeviceManager(
+    token: *mut u32,
+    manager: *mut *mut c_void,
+) -> HRESULT {
+    dxgi_manager::lock_shared_manager(token, manager)
+}
+
+pub unsafe extern "win64" fn MFUnlockDXGIDeviceManager() -> HRESULT {
+    dxgi_manager::unlock_shared_manager()
 }
 
 pub unsafe extern "win64" fn MFCreateDXGISurfaceBuffer(
@@ -333,6 +620,14 @@ pub unsafe extern "win64" fn MFCancelWorkItem(key: u64) -> HRESULT {
 
 pub unsafe extern "win64" fn MFGetTimerPeriodicity(pdw_periodicity: *mut u32) -> HRESULT {
     async_work::get_timer_periodicity(pdw_periodicity)
+}
+
+pub unsafe extern "win64" fn MFMapDXGIFormatToDX9Format(format: u32) -> u32 {
+    format_helpers::map_dxgi_to_dx9(format)
+}
+
+pub unsafe extern "win64" fn MFMapDX9FormatToDXGIFormat(format: u32) -> u32 {
+    format_helpers::map_dx9_to_dxgi(format)
 }
 
 pub unsafe extern "win64" fn MFGetStrideForBitmapInfoHeader(
@@ -478,6 +773,23 @@ pub unsafe extern "win64" fn MFCreatePresentationDescriptor(
     )
 }
 
+pub unsafe extern "win64" fn MFCreateTransformActivate(out: *mut *mut c_void) -> HRESULT {
+    mft_enum::create_transform_activate(out)
+}
+
+/// Like MFTEnumEx, the by-value category GUID is passed indirectly on Win64.
+pub unsafe extern "win64" fn MFTEnum2(
+    category: *const Guid,
+    flags: u32,
+    input: *const mft_enum::MftRegisterTypeInfo,
+    output: *const mft_enum::MftRegisterTypeInfo,
+    attributes: *mut c_void,
+    activations: *mut *mut *mut c_void,
+    count: *mut u32,
+) -> HRESULT {
+    mft_enum::mft_enum2(category, flags, input, output, attributes, activations, count)
+}
+
 /// `HRESULT MFTEnumEx(GUID guidCategory, UINT32 Flags, const MFT_REGISTER_TYPE_INFO *pInputType, const MFT_REGISTER_TYPE_INFO *pOutputType, IMFActivate ***pppMFTActivate, UINT32 *pnumMFTActivate)`.
 ///
 /// Win64 passes the 16-byte `GUID guidCategory` by hidden pointer in `RCX`; typing the first
@@ -512,6 +824,7 @@ pub unsafe extern "win64" fn MFTRegisterLocal(
 ) -> HRESULT {
     mft_enum::mft_register_local(
         p_class_factory,
+        std::ptr::null(),
         guid_category,
         psz_name,
         flags,
@@ -520,6 +833,37 @@ pub unsafe extern "win64" fn MFTRegisterLocal(
         c_output_types,
         p_output_types,
     )
+}
+
+pub unsafe extern "win64" fn MFTRegisterLocalByCLSID(
+    clsid: *const Guid,
+    category: *const Guid,
+    name: *const u16,
+    flags: u32,
+    input_count: u32,
+    input: *const mft_enum::MftRegisterTypeInfo,
+    output_count: u32,
+    output: *const mft_enum::MftRegisterTypeInfo,
+) -> HRESULT {
+    mft_enum::mft_register_local(
+        std::ptr::null_mut(),
+        clsid,
+        category,
+        name,
+        flags,
+        input_count,
+        input,
+        output_count,
+        output,
+    )
+}
+
+/// Win64 passes a by-value CLSID as a pointer to a temporary.
+pub unsafe extern "win64" fn MFTUnregisterLocalByCLSID(clsid: *const Guid) -> HRESULT {
+    let Some(clsid) = crate::com::read_guid(clsid) else {
+        return crate::types::E_POINTER;
+    };
+    mft_enum::mft_unregister_local_by_clsid(clsid)
 }
 
 pub unsafe extern "win64" fn MFTUnregisterLocal(p_class_factory: *mut c_void) -> HRESULT {

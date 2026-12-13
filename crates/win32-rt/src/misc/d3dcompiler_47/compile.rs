@@ -524,6 +524,20 @@ mod dxc_backend {
             ));
         }
         let profile = upgrade_target_profile(target);
+        // A drive-qualified positional argument makes macOS DXC try to open
+        // the Windows path on the host, even though we supplied a DxcBuffer.
+        // Preserve the guest name in diagnostics while compiling those bytes.
+        let named_source;
+        let (source, source_name) = if source_name.as_bytes().get(1) == Some(&b':') {
+            let name = source_name
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace(['\r', '\n'], " ");
+            named_source = format!("#line 1 \"{name}\"\n{source}");
+            (named_source.as_str(), "")
+        } else {
+            (source, source_name)
+        };
         if let Some(lib) = load_dxc_lib() {
             compile_via_dylib(lib, source, source_name, entrypoint, &profile, flags1)
         } else {

@@ -10,6 +10,7 @@
 
 pub(crate) mod abi;
 pub(crate) mod allocator;
+mod avidec;
 pub(crate) mod clock;
 pub(crate) mod filters;
 pub(crate) mod graph;

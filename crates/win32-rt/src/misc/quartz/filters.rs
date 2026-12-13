@@ -4,6 +4,7 @@
 //! `CLSID_FilterMapper` / `CLSID_FilterMapper2`, `CLSID_SeekingPassThru`, and standard filters.
 
 use super::abi::*;
+use super::avidec::{AviConnection, AviInput, INVALID_DIRECTION, TYPE_NOT_ACCEPTED};
 use super::allocator::create_memory_allocator;
 use crate::com::{
     com_add_ref, com_call_add_ref, com_call_release, com_call_slot, com_release, qi_helper,
@@ -451,12 +452,23 @@ struct PinState {
     connected_to: usize, // AddRef'd peer IPin*
     media_type: Option<OwnedMediaType>,
     preferred_types: Vec<OwnedMediaType>,
+    avi_connection: Option<AviConnection>,
     flushing: bool,
     async_file: Option<Arc<Mutex<AsyncFileData>>>,
 }
 
+impl PinState {
+    fn take_avi_input(&self) -> Option<Arc<AviInput>> {
+        if self.dir != PINDIR_INPUT {
+            return None;
+        }
+        self.avi_connection.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 impl Drop for PinState {
     fn drop(&mut self) {
+        drop(self.take_avi_input());
         if self.connected_to != 0 {
             unsafe { com_call_release(self.connected_to as *mut c_void) };
             self.connected_to = 0;
@@ -565,21 +577,58 @@ unsafe extern "win64" fn pin_connect(
     let Some(obj) = pin_from_off(this, 0) else {
         return E_INVALIDARG;
     };
-    let mt = if let Some(m) = OwnedMediaType::read_from(pmt) {
-        m
-    } else {
+    let (avi, preferred) = {
         let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.connected_to != 0 {
             return VFW_E_ALREADY_CONNECTED;
         }
-        st.preferred_types.first().cloned().unwrap_or_default()
+        if st.avi_connection.is_some() && st.dir != PINDIR_OUTPUT {
+            return INVALID_DIRECTION;
+        }
+        (st.avi_connection.clone(), st.preferred_types.first().cloned())
     };
-    {
-        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.connected_to != 0 {
-            return VFW_E_ALREADY_CONNECTED;
-        }
+    let requested = OwnedMediaType::read_from(pmt);
+    if !pmt.is_null() && requested.is_none() {
+        return VFW_E_INVALIDMEDIATYPE;
     }
+    if let Some(connection) = avi {
+        let current = connection.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(input) = current else { return VFW_E_NO_ACCEPTABLE_TYPES; };
+        // Querying VCM and calling ReceiveConnection can reenter both pins.
+        // Take a reference to the current codec and release all pin locks first.
+        if let Some(mt) = requested.as_ref().filter(|mt| mt.majortype != Guid::ZERO
+            && mt.subtype != Guid::ZERO && mt.formattype != Guid::ZERO) {
+            if !input.accepts(mt) {
+                return TYPE_NOT_ACCEPTED;
+            }
+            return connect_media_type(obj, this, p_receive_pin, mt.clone());
+        }
+        for mt in input.formats() {
+            if let Some(hint) = &requested {
+                if (hint.majortype != Guid::ZERO && hint.majortype != mt.majortype)
+                    || (hint.subtype != Guid::ZERO && hint.subtype != mt.subtype)
+                    || (hint.formattype != Guid::ZERO && hint.formattype != mt.formattype) {
+                    continue;
+                }
+            }
+            if input.accepts(&mt) {
+                let hr = connect_media_type(obj, this, p_receive_pin, mt);
+                if hr != TYPE_NOT_ACCEPTED && hr != VFW_E_NO_ACCEPTABLE_TYPES && hr != S_FALSE {
+                    return hr;
+                }
+            }
+        }
+        return VFW_E_NO_ACCEPTABLE_TYPES;
+    }
+    connect_media_type(obj, this, p_receive_pin, requested.or(preferred).unwrap_or_default())
+}
+
+unsafe fn connect_media_type(
+    obj: &PinObj,
+    this: usize,
+    p_receive_pin: *mut c_void,
+    mt: OwnedMediaType,
+) -> HRESULT {
     let mut wire = AmMediaType::default();
     if mt.write_to(&mut wire) < 0 {
         return E_OUTOFMEMORY;
@@ -595,11 +644,16 @@ unsafe extern "win64" fn pin_connect(
     if !wire.pb_format.is_null() {
         crate::misc::ole32::CoTaskMemFree(wire.pb_format as *mut c_void);
     }
-    if hr < 0 {
+    if hr != S_OK {
         return hr;
     }
     com_call_add_ref(p_receive_pin);
     let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.connected_to != 0 {
+        drop(st);
+        com_call_release(p_receive_pin);
+        return VFW_E_ALREADY_CONNECTED;
+    }
     st.connected_to = p_receive_pin as usize;
     st.media_type = Some(mt);
     S_OK
@@ -617,17 +671,34 @@ unsafe extern "win64" fn pin_receive_connection(
         return E_INVALIDARG;
     };
     let Some(mt) = OwnedMediaType::read_from(pmt) else {
-        return E_POINTER;
+        return VFW_E_INVALIDMEDIATYPE;
     };
-    let already = {
+    let avi = {
         let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.connected_to != 0
+        if st.connected_to != 0 {
+            return VFW_E_ALREADY_CONNECTED;
+        }
+        if st.avi_connection.is_some() && st.dir != PINDIR_INPUT {
+            return INVALID_DIRECTION;
+        }
+        st.avi_connection.clone()
     };
-    if already {
-        return VFW_E_ALREADY_CONNECTED;
-    }
+    let opened = if let Some(connection) = avi {
+        let Some(input) = AviInput::open(&mt) else { return TYPE_NOT_ACCEPTED; };
+        Some((connection, Arc::new(input)))
+    } else {
+        None
+    };
     com_call_add_ref(p_connector);
     let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.connected_to != 0 {
+        drop(st);
+        com_call_release(p_connector);
+        return VFW_E_ALREADY_CONNECTED;
+    }
+    if let Some((connection, input)) = opened {
+        *connection.lock().unwrap_or_else(|e| e.into_inner()) = Some(input);
+    }
     st.connected_to = p_connector as usize;
     st.media_type = Some(mt);
     S_OK
@@ -637,11 +708,12 @@ unsafe extern "win64" fn pin_disconnect(this: usize) -> HRESULT {
     let Some(obj) = pin_from_off(this, 0) else {
         return E_INVALIDARG;
     };
-    let old = {
+    let (old, avi_input) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         st.media_type = None;
-        std::mem::replace(&mut st.connected_to, 0)
+        (std::mem::replace(&mut st.connected_to, 0), st.take_avi_input())
     };
+    drop(avi_input);
     if old != 0 {
         com_call_release(old as *mut c_void);
         S_OK
@@ -746,9 +818,21 @@ unsafe extern "win64" fn pin_query_accept(this: usize, pmt: *const AmMediaType) 
     if pmt.is_null() {
         return E_POINTER;
     }
-    let Some(_) = pin_from_off(this, 0) else {
+    let Some(obj) = pin_from_off(this, 0) else {
         return E_INVALIDARG;
     };
+    let connection = {
+        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.avi_connection.clone().filter(|_| st.dir == PINDIR_OUTPUT)
+    };
+    if let Some(connection) = connection {
+        let current = connection.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(input) = current else { return S_FALSE; };
+        let Some(mt) = OwnedMediaType::read_from(pmt) else { return S_FALSE; };
+        if !input.accepts(&mt) {
+            return S_FALSE;
+        }
+    }
     S_OK
 }
 
@@ -763,12 +847,16 @@ unsafe extern "win64" fn pin_enum_media_types(
     let Some(obj) = pin_from_off(this, 0) else {
         return E_INVALIDARG;
     };
-    let items = obj
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .preferred_types
-        .clone();
+    let (connection, mut items) = {
+        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.avi_connection.clone().filter(|_| st.dir == PINDIR_OUTPUT), st.preferred_types.clone())
+    };
+    if let Some(connection) = connection {
+        let current = connection.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(input) = current {
+            items = input.formats();
+        }
+    }
     std::ptr::write_unaligned(pp_enum, create_enum_media_types(items));
     S_OK
 }
@@ -1233,6 +1321,7 @@ pub fn create_pin(
             connected_to: 0,
             media_type: None,
             preferred_types,
+            avi_connection: None,
             flushing: false,
             async_file: None,
         }),
@@ -1617,7 +1706,11 @@ unsafe extern "win64" fn fs_load(
     if !host_path.is_file() {
         return VFW_E_NOT_FOUND;
     }
-    let mut mt = OwnedMediaType::read_from(pmt).unwrap_or_else(|| OwnedMediaType {
+    let supplied = OwnedMediaType::read_from(pmt);
+    if !pmt.is_null() && supplied.is_none() {
+        return VFW_E_INVALIDMEDIATYPE;
+    }
+    let mut mt = supplied.unwrap_or_else(|| OwnedMediaType {
         majortype: MEDIATYPE_Stream,
         subtype: Guid::ZERO,
         b_fixed_size_samples: TRUE,
@@ -1828,6 +1921,7 @@ pub unsafe fn create_async_reader(iid: &Guid, out: *mut *mut c_void) -> HRESULT 
                 majortype: MEDIATYPE_Stream,
                 ..Default::default()
             }],
+            avi_connection: None,
             flushing: false,
             async_file: Some(file_arc),
         }),
@@ -1871,8 +1965,14 @@ pub unsafe fn create_standard_filter(
     }));
     {
         let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
+        let avi_connection = (clsid == CLSID_AVIDec).then(AviConnection::default);
         for &(pname, pdir) in pin_specs {
             let pin = create_pin(obj as usize, pname, pdir, Vec::new()) as usize;
+            if let Some(connection) = &avi_connection {
+                let pin_obj = &*(pin as *const PinObj);
+                pin_obj.state.lock().unwrap_or_else(|e| e.into_inner()).avi_connection =
+                    Some(connection.clone());
+            }
             st.pins.push((pname.to_string(), pin));
         }
     }

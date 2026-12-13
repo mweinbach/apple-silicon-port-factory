@@ -1,4 +1,11 @@
 //! Time: performance counter, tick count, system/local time, sleeping.
+//!
+//! Windows time conversions, calendar enumeration and timer entry points adapted
+//! from Wine 12.0-rc2, dlls/{kernel32,kernelbase}/{file,locale,sync}.c.
+//! Copyright 1993 John Burton; 1995 Martin von Loewis; 1998 David Lee Lambert;
+//! 2000 Julio César Gázquez; 1996, 1998, 2002, 2004, 2019 Alexandre Julliard
+//! (including CodeWeavers); 2003 Jon Griffiths; 2005 Dmitry Timoshkov;
+//! 2008 Jeff Zaroyko. Adapted portions are LGPL-2.1-or-later.
 
 use crate::types::*;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +52,7 @@ struct MachTimebaseInfo {
 extern "C" {
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
     fn mach_absolute_time() -> u64;
+    fn mach_continuous_time() -> u64;
 }
 
 fn timebase() -> (u32, u32) {
@@ -172,13 +180,13 @@ pub const QPC_FREQUENCY: i64 = 10_000_000;
 
 #[inline(never)]
 pub unsafe extern "win64" fn QueryPerformanceCounter(out: *mut i64) -> BOOL {
-    *out = interrupt_time_100ns() as i64;
+    out.write_unaligned(interrupt_time_100ns() as i64);
     TRUE
 }
 
 #[inline(never)]
 pub unsafe extern "win64" fn QueryPerformanceFrequency(out: *mut i64) -> BOOL {
-    *out = QPC_FREQUENCY;
+    out.write_unaligned(QPC_FREQUENCY);
     TRUE
 }
 
@@ -191,20 +199,54 @@ pub unsafe extern "win64" fn GetTickCount64() -> u64 {
 }
 
 pub unsafe extern "win64" fn QueryInterruptTime(out: *mut u64) {
-    *out = interrupt_time_100ns();
+    // Interrupt time includes sleep. The absolute (QPC) clock excludes it.
+    out.write_unaligned(crate::shadow::frozen_100ns().unwrap_or_else(|| mach_abs_to_100ns(mach_continuous_time())));
+}
+
+pub unsafe extern "win64" fn QueryInterruptTimePrecise(out: *mut u64) {
+    // The host already reads a hardware clock on every query.
+    QueryInterruptTime(out);
 }
 
 pub unsafe extern "win64" fn QueryUnbiasedInterruptTime(out: *mut u64) -> BOOL {
-    *out = interrupt_time_100ns();
+    if out.is_null() {
+        return invalid_time_parameter();
+    }
+    out.write_unaligned(interrupt_time_100ns());
     TRUE
 }
 
+pub unsafe extern "win64" fn QueryUnbiasedInterruptTimePrecise(out: *mut u64) {
+    out.write_unaligned(crate::shadow::frozen_100ns().unwrap_or_else(mach_100ns));
+}
+
+// Kernel32 and winmm callers must share resolution requests and the same epoch.
+pub unsafe extern "win64" fn timeBeginPeriod(period: u32) -> u32 {
+    crate::misc::winmm::timeBeginPeriod(period)
+}
+
+pub unsafe extern "win64" fn timeEndPeriod(period: u32) -> u32 {
+    crate::misc::winmm::timeEndPeriod(period)
+}
+
+pub unsafe extern "win64" fn timeGetDevCaps(caps: *mut crate::misc::winmm::TIMECAPS, size: u32) -> u32 {
+    crate::misc::winmm::timeGetDevCaps(caps, size)
+}
+
+pub unsafe extern "win64" fn timeGetTime() -> u32 {
+    crate::misc::winmm::timeGetTime()
+}
+
+pub unsafe extern "win64" fn timeGetSystemTime(time: *mut u8, size: u32) -> u32 {
+    crate::misc::winmm::timeGetSystemTime(time.cast(), size)
+}
+
 pub unsafe extern "win64" fn GetSystemTimeAsFileTime(ft: *mut FILETIME) {
-    *ft = FILETIME::from_u64(now_filetime());
+    ft.write_unaligned(FILETIME::from_u64(now_filetime()));
 }
 
 pub unsafe extern "win64" fn GetSystemTimePreciseAsFileTime(ft: *mut FILETIME) {
-    *ft = FILETIME::from_u64(now_filetime());
+    ft.write_unaligned(FILETIME::from_u64(now_filetime()));
 }
 
 // Civil date conversion (Howard Hinnant's algorithms).
@@ -253,15 +295,21 @@ pub fn filetime_to_systemtime(ft: u64) -> SYSTEMTIME {
 }
 
 pub fn systemtime_to_filetime(st: &SYSTEMTIME) -> Option<u64> {
-    if st.wMonth < 1 || st.wMonth > 12 || st.wDay < 1 || st.wDay > 31 || st.wHour > 23 || st.wMinute > 59 || st.wSecond > 59 || st.wMilliseconds > 999 || st.wYear < 1601 {
+    if !(1..=12).contains(&st.wMonth)
+        || st.wDay == 0
+        || st.wDay as u32 > days_in_month(st.wYear as i64, st.wMonth as u32)
+        || st.wHour > 23 || st.wMinute > 59 || st.wSecond > 59
+        || st.wMilliseconds > 999 || st.wYear < 1601
+    {
         return None;
     }
     let days = days_from_civil(st.wYear as i64, st.wMonth as u32, st.wDay as u32) + 134774;
     let secs = days as u64 * 86400 + st.wHour as u64 * 3600 + st.wMinute as u64 * 60 + st.wSecond as u64;
-    Some((secs * 1000 + st.wMilliseconds as u64) * 10_000)
+    let ticks = (secs * 1000 + st.wMilliseconds as u64).checked_mul(10_000)?;
+    (ticks <= i64::MAX as u64).then_some(ticks)
 }
 
-/// Host UTC offset in seconds for "now" (positive east of UTC).
+/// Host UTC offset in seconds for the requested instant (positive east of UTC).
 pub fn local_utc_offset_secs(at_unix: i64) -> i64 {
     unsafe {
         let t: libc::time_t = at_unix;
@@ -273,25 +321,53 @@ pub fn local_utc_offset_secs(at_unix: i64) -> i64 {
 }
 
 fn now_unix() -> i64 {
-    ((now_filetime() - EPOCH_DIFF_100NS) / 10_000_000) as i64
+    (now_filetime() as i64 - EPOCH_DIFF_100NS as i64).div_euclid(10_000_000)
+}
+
+fn invalid_time_parameter() -> BOOL {
+    crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+    FALSE
 }
 
 pub unsafe extern "win64" fn GetSystemTime(st: *mut SYSTEMTIME) {
-    *st = filetime_to_systemtime(now_filetime());
+    st.write_unaligned(filetime_to_systemtime(now_filetime()));
 }
 
 pub unsafe extern "win64" fn GetLocalTime(st: *mut SYSTEMTIME) {
-    let off = local_utc_offset_secs(now_unix());
-    *st = filetime_to_systemtime((now_filetime() as i64 + off * 10_000_000) as u64);
+    let ticks = now_filetime() as i64;
+    let off = local_utc_offset_secs((ticks - EPOCH_DIFF_100NS as i64).div_euclid(10_000_000));
+    st.write_unaligned(filetime_to_systemtime((ticks + off * 10_000_000) as u64));
 }
 
 pub unsafe extern "win64" fn FileTimeToSystemTime(ft: *const FILETIME, st: *mut SYSTEMTIME) -> BOOL {
-    let v = (*ft).to_u64();
+    if ft.is_null() || st.is_null() {
+        return invalid_time_parameter();
+    }
+    let v = ft.read_unaligned().to_u64();
     if v >= 0x8000_0000_0000_0000 {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *st = filetime_to_systemtime(v);
+    st.write_unaligned(filetime_to_systemtime(v));
+    TRUE
+}
+
+pub unsafe extern "win64" fn DosDateTimeToFileTime(date: u16, time: u16, ft: *mut FILETIME) -> BOOL {
+    if ft.is_null() {
+        return invalid_time_parameter();
+    }
+    let st = SYSTEMTIME {
+        wYear: 1980 + (date >> 9),
+        wMonth: (date >> 5) & 15,
+        wDay: date & 31,
+        wHour: time >> 11,
+        wMinute: (time >> 5) & 63,
+        wSecond: (time & 31) * 2,
+        ..SYSTEMTIME::default()
+    };
+    // Wine returns FALSE without changing LastError for invalid packed fields.
+    let Some(ticks) = systemtime_to_filetime(&st) else { return FALSE };
+    ft.write_unaligned(FILETIME::from_u64(ticks));
     TRUE
 }
 
@@ -305,8 +381,9 @@ pub unsafe extern "win64" fn FileTimeToDosDateTime(
         return FALSE;
     }
     let v = std::ptr::read_unaligned(ft).to_u64();
-    // Round up to the next 2-second MS-DOS resolution boundary.
-    let Some(rounded) = v.checked_add(19_999_999) else {
+    // The conversion tests whole milliseconds, discarding sub-ms ticks
+    // before rounding up to the next even second.
+    let Some(rounded) = (v - v % 10_000).checked_add(19_999_999) else {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     };
@@ -323,9 +400,12 @@ pub unsafe extern "win64" fn FileTimeToDosDateTime(
 }
 
 pub unsafe extern "win64" fn SystemTimeToFileTime(st: *const SYSTEMTIME, ft: *mut FILETIME) -> BOOL {
-    match systemtime_to_filetime(&*st) {
+    if st.is_null() || ft.is_null() {
+        return invalid_time_parameter();
+    }
+    match systemtime_to_filetime(&st.read_unaligned()) {
         Some(v) => {
-            *ft = FILETIME::from_u64(v);
+            ft.write_unaligned(FILETIME::from_u64(v));
             TRUE
         }
         None => {
@@ -336,28 +416,27 @@ pub unsafe extern "win64" fn SystemTimeToFileTime(st: *const SYSTEMTIME, ft: *mu
 }
 
 pub unsafe extern "win64" fn FileTimeToLocalFileTime(ft: *const FILETIME, out: *mut FILETIME) -> BOOL {
-    let v = (*ft).to_u64();
-    let unix = (v as i64 - EPOCH_DIFF_100NS as i64) / 10_000_000;
-    *out = FILETIME::from_u64((v as i64 + local_utc_offset_secs(unix) * 10_000_000) as u64);
-    TRUE
+    convert_local_filetime(ft, out, 1)
 }
 
 pub unsafe extern "win64" fn LocalFileTimeToFileTime(ft: *const FILETIME, out: *mut FILETIME) -> BOOL {
-    let v = (*ft).to_u64();
-    let unix = (v as i64 - EPOCH_DIFF_100NS as i64) / 10_000_000;
-    *out = FILETIME::from_u64((v as i64 - local_utc_offset_secs(unix) * 10_000_000) as u64);
-    TRUE
+    convert_local_filetime(ft, out, -1)
 }
 
-pub unsafe extern "win64" fn SystemTimeToTzSpecificLocalTime(_tz: *const u8, utc: *const SYSTEMTIME, local: *mut SYSTEMTIME) -> BOOL {
-    let Some(v) = systemtime_to_filetime(&*utc) else { return FALSE };
-    let unix = (v as i64 - EPOCH_DIFF_100NS as i64) / 10_000_000;
-    *local = filetime_to_systemtime((v as i64 + local_utc_offset_secs(unix) * 10_000_000) as u64);
+unsafe fn convert_local_filetime(ft: *const FILETIME, out: *mut FILETIME, direction: i64) -> BOOL {
+    if ft.is_null() || out.is_null() {
+        return invalid_time_parameter();
+    }
+    // Rtl{SystemTimeToLocalTime,LocalTimeToSystemTime} use the current bias.
+    // Date-specific transition rules belong to the SYSTEMTIME APIs below.
+    let delta = direction * local_utc_offset_secs(now_unix()) * 10_000_000;
+    let ticks = ft.read_unaligned().to_u64();
+    out.write_unaligned(FILETIME::from_u64(ticks.wrapping_add_signed(delta)));
     TRUE
 }
 
 pub unsafe extern "win64" fn CompareFileTime(a: *const FILETIME, b: *const FILETIME) -> i32 {
-    match (*a).to_u64().cmp(&(*b).to_u64()) {
+    match a.read_unaligned().to_u64().cmp(&b.read_unaligned().to_u64()) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
@@ -554,6 +633,229 @@ pub unsafe extern "win64" fn GetDynamicTimeZoneInformation(p: *mut u8) -> u32 {
     // DynamicDaylightTimeDisabled at 428 stays 0 (FALSE).
     std::ptr::copy_nonoverlapping(p.add(4), p.add(172), 64);
     r
+}
+
+pub unsafe extern "win64" fn GetDaylightFlag() -> BOOL {
+    probe_local_fast(now_unix()).isdst as BOOL
+}
+
+// The fixed prefix of DYNAMIC_TIME_ZONE_INFORMATION is TIME_ZONE_INFORMATION.
+// Keeping the field offsets explicit in one C layout also lets callers supply
+// an unaligned guest buffer, or use the same SYSTEMTIME for input and output.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ZoneInfo {
+    bias: i32,
+    standard_name: [u16; 32],
+    standard_date: SYSTEMTIME,
+    standard_bias: i32,
+    daylight_name: [u16; 32],
+    daylight_date: SYSTEMTIME,
+    daylight_bias: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<ZoneInfo>() == 172);
+const TICKS_PER_MINUTE: i128 = 600_000_000;
+const TICKS_PER_DAY: i128 = 1440 * TICKS_PER_MINUTE;
+
+fn local_zone(year: u16) -> ZoneInfo {
+    let ts = if year == 0 {
+        now_unix()
+    } else {
+        // Sample well away from either year boundary. fill_tzi_at then scans
+        // the complete local year, including southern hemisphere transitions.
+        days_from_civil(year as i64, 7, 1) * 86_400
+    };
+    let mut info = ZoneInfo::default();
+    unsafe { fill_tzi_at((&mut info as *mut ZoneInfo).cast(), ts) };
+    info
+}
+
+// As in Wine's compare_tzdate, wYear == 0 specifies an nth weekday, with
+// occurrence five meaning "last". Otherwise wDay is a calendar day.
+fn transition_ticks(rule: SYSTEMTIME, year: i64) -> Option<i128> {
+    if !(1..=12).contains(&rule.wMonth) || rule.wDay == 0
+        || rule.wHour > 23 || rule.wMinute > 59
+    {
+        return None;
+    }
+    let month = rule.wMonth as u32;
+    let last = days_in_month(year, month);
+    let day = if rule.wYear == 0 {
+        if rule.wDay > 5 || rule.wDayOfWeek > 6 {
+            return None;
+        }
+        let first_dow = (days_from_civil(year, month, 1) + 4).rem_euclid(7) as u32;
+        let first = 1 + (7 + rule.wDayOfWeek as u32 - first_dow) % 7;
+        let nth = first + 7 * (rule.wDay as u32 - 1);
+        if nth > last { nth - 7 } else { nth }
+    } else if rule.wDay as u32 <= last {
+        rule.wDay as u32
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day) + 134774;
+    let minutes = rule.wHour as i128 * 60 + rule.wMinute as i128;
+    Some(days as i128 * TICKS_PER_DAY + minutes * TICKS_PER_MINUTE)
+}
+
+impl ZoneInfo {
+    fn convert(&self, ticks: u64, to_utc: bool) -> Option<SYSTEMTIME> {
+        // Transitions are wall-clock times *before* the change. For a UTC
+        // input, use the standard clock to decide when daylight starts and
+        // the daylight clock to decide when it ends. For a local input this
+        // reproduces Windows' choice at repeated and skipped wall times.
+        let bias = self.bias as i128 * TICKS_PER_MINUTE;
+        let raw = ticks as i128;
+        let mut shift = bias;
+        if self.daylight_date.wMonth != 0 {
+            let base = if to_utc { raw } else { raw - bias };
+            let year = civil_from_days(base.div_euclid(TICKS_PER_DAY) as i64 - 134774).0;
+            let start = transition_ticks(self.daylight_date, year)?;
+            let end = transition_ticks(self.standard_date, year)?;
+            let daylight = self.daylight_bias as i128 * TICKS_PER_MINUTE;
+            let standard = self.standard_bias as i128 * TICKS_PER_MINUTE;
+            let after_start = (if to_utc { base } else { base - standard }) >= start;
+            let before_end = (if to_utc { base } else { base - daylight }) < end;
+            let dst = if start < end {
+                after_start && before_end
+            } else {
+                after_start || before_end
+            };
+            shift += if dst { daylight } else { standard };
+        }
+        let adjusted = if to_utc { raw + shift } else { raw - shift };
+        (0..=i64::MAX as i128).contains(&adjusted).then(|| filetime_to_systemtime(adjusted as u64))
+    }
+}
+
+unsafe fn convert_zone_time(
+    zone: *const u8,
+    source: *const SYSTEMTIME,
+    dest: *mut SYSTEMTIME,
+    to_utc: bool,
+    dynamic: bool,
+) -> BOOL {
+    if source.is_null() || dest.is_null() {
+        return invalid_time_parameter();
+    }
+    let date = source.read_unaligned();
+    let Some(ticks) = systemtime_to_filetime(&date) else { return invalid_time_parameter() };
+    let info = if dynamic {
+        match zone_for_year(zone, date.wYear) {
+            Ok(info) => info,
+            Err(e) => {
+                crate::teb::set_last_error(e);
+                return FALSE;
+            }
+        }
+    } else if zone.is_null() {
+        local_zone(0)
+    } else {
+        zone.cast::<ZoneInfo>().read_unaligned()
+    };
+    let Some(mut result) = info.convert(ticks, to_utc) else { return invalid_time_parameter() };
+    if dynamic && !to_utc && result.wYear != date.wYear {
+        // The local year selects the dynamic rule, including for UTC instants
+        // which fall on the other side of midnight on December 31 / January 1.
+        let other = match zone_for_year(zone, result.wYear) {
+            Ok(info) => info,
+            Err(e) => {
+                crate::teb::set_last_error(e);
+                return FALSE;
+            }
+        };
+        let Some(corrected) = other.convert(ticks, false) else { return invalid_time_parameter() };
+        result = corrected;
+    }
+    dest.write_unaligned(result);
+    TRUE
+}
+
+pub unsafe extern "win64" fn SystemTimeToTzSpecificLocalTime(
+    zone: *const u8,
+    utc: *const SYSTEMTIME,
+    local: *mut SYSTEMTIME,
+) -> BOOL {
+    convert_zone_time(zone, utc, local, false, false)
+}
+
+pub unsafe extern "win64" fn TzSpecificLocalTimeToSystemTime(
+    zone: *const u8,
+    local: *const SYSTEMTIME,
+    utc: *mut SYSTEMTIME,
+) -> BOOL {
+    convert_zone_time(zone, local, utc, true, false)
+}
+
+pub unsafe extern "win64" fn SystemTimeToTzSpecificLocalTimeEx(
+    zone: *const u8,
+    utc: *const SYSTEMTIME,
+    local: *mut SYSTEMTIME,
+) -> BOOL {
+    convert_zone_time(zone, utc, local, false, true)
+}
+
+pub unsafe extern "win64" fn TzSpecificLocalTimeToSystemTimeEx(
+    zone: *const u8,
+    local: *const SYSTEMTIME,
+    utc: *mut SYSTEMTIME,
+) -> BOOL {
+    convert_zone_time(zone, local, utc, true, true)
+}
+
+unsafe fn zone_key(zone: *const u8) -> Result<String, u32> {
+    if zone.is_null() {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    let name = zone.add(172).cast::<u16>();
+    let mut units = [0u16; 128];
+    for (i, unit) in units.iter_mut().enumerate() {
+        *unit = name.add(i).read_unaligned();
+        if *unit == 0 {
+            let key = String::from_utf16(&units[..i]).map_err(|_| err::ERROR_INVALID_PARAMETER)?;
+            if key.contains(['/', '\\']) {
+                return Err(err::ERROR_INVALID_PARAMETER);
+            }
+            return Ok(key);
+        }
+    }
+    Err(err::ERROR_INVALID_PARAMETER)
+}
+
+unsafe fn zone_for_year(zone: *const u8, year: u16) -> Result<ZoneInfo, u32> {
+    if zone.is_null() {
+        return Ok(local_zone(year));
+    }
+    let key = zone_key(zone)?;
+    // The current zone is identified by the same name returned from
+    // GetDynamicTimeZoneInformation. Re-query the host for historic DST.
+    let current = local_zone(0);
+    let n = current.standard_name.iter().position(|&c| c == 0).unwrap_or(32);
+    if key.eq_ignore_ascii_case(&String::from_utf16_lossy(&current.standard_name[..n])) {
+        return Ok(if *zone.add(428) != 0 { current } else { local_zone(year) });
+    }
+    Err(err::ERROR_FILE_NOT_FOUND)
+}
+
+pub unsafe extern "win64" fn GetTimeZoneInformationForYear(
+    year: u16,
+    zone: *const u8,
+    out: *mut u8,
+) -> BOOL {
+    if out.is_null() {
+        return invalid_time_parameter();
+    }
+    match zone_for_year(zone, year) {
+        Ok(info) => {
+            out.cast::<ZoneInfo>().write_unaligned(info);
+            TRUE
+        }
+        Err(e) => {
+            crate::teb::set_last_error(e);
+            FALSE
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -882,6 +1184,114 @@ pub unsafe extern "win64" fn GetTimeFormatA(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dos_leap_day_roundtrip_and_invalid_fields_are_atomic() {
+        unsafe {
+            let mut raw = [0x8bu8; 10];
+            let ft = raw.as_mut_ptr().add(1).cast::<FILETIME>();
+            let time = (23 << 11) | (59 << 5) | 29;
+            assert_eq!(DosDateTimeToFileTime(0x5d, time, ft), TRUE); // 1980-02-29
+            let original = ft.read_unaligned().to_u64();
+            let (mut date, mut packed) = (0, 0);
+            assert_eq!(FileTimeToDosDateTime(ft, &mut date, &mut packed), TRUE);
+            assert_eq!((date, packed), (0x5d, time));
+            crate::teb::set_last_error(0x1234);
+            for (bad_date, bad_time) in [(0x25d, time), (0, 0), (0x5d, 30), (0x5d, 24 << 11)] {
+                assert_eq!(DosDateTimeToFileTime(bad_date, bad_time, ft), FALSE);
+                assert_eq!(ft.read_unaligned().to_u64(), original);
+                assert_eq!(crate::teb::last_error(), 0x1234);
+            }
+            assert_eq!((raw[0], raw[9]), (0x8b, 0x8b));
+            assert!(systemtime_to_filetime(&SYSTEMTIME { wYear: 65535, wMonth: 1, wDay: 1, ..Default::default() }).is_none());
+        }
+    }
+
+    #[test]
+    fn explicit_dst_rules_and_in_place_time_conversion() {
+        unsafe {
+            let mut zone = ZoneInfo {
+                bias: 480,
+                daylight_date: SYSTEMTIME { wMonth: 3, wDay: 2, wHour: 2, ..Default::default() },
+                standard_date: SYSTEMTIME { wMonth: 11, wDay: 1, wHour: 2, ..Default::default() },
+                daylight_bias: -60,
+                ..Default::default()
+            };
+            let mut zone_bytes = [0u8; 174];
+            let z = zone_bytes.as_mut_ptr().add(1);
+            z.cast::<ZoneInfo>().write_unaligned(zone);
+            let mut input = [0xcdu8; 18];
+            let p = input.as_mut_ptr().add(1).cast::<SYSTEMTIME>();
+            for (month, day, hour, expected) in [(3, 10, 9, 1), (3, 10, 10, 3), (7, 5, 17, 10), (11, 3, 9, 1)] {
+                let utc = SYSTEMTIME { wYear: 2024, wMonth: month, wDay: day, wHour: hour, wMinute: 30, ..Default::default() };
+                p.write_unaligned(utc);
+                assert_eq!(SystemTimeToTzSpecificLocalTime(z, p, p), TRUE);
+                assert_eq!(p.read_unaligned().wHour, expected);
+                if month != 11 { // At the fall transition 01:30 occurs twice.
+                    assert_eq!(TzSpecificLocalTimeToSystemTime(z, p, p), TRUE);
+                    assert_eq!(systemtime_to_filetime(&p.read_unaligned()), systemtime_to_filetime(&utc));
+                }
+            }
+            assert_eq!((input[0], input[17]), (0xcd, 0xcd));
+            zone.standard_date.wMonth = 0;
+            z.cast::<ZoneInfo>().write_unaligned(zone);
+            let original = p.read_unaligned();
+            assert_eq!(SystemTimeToTzSpecificLocalTime(z, p, p), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(systemtime_to_filetime(&p.read_unaligned()), systemtime_to_filetime(&original));
+        }
+    }
+
+    #[test]
+    fn dynamic_time_zone_uses_host_rules_and_rejects_unknown_keys() {
+        unsafe {
+            let mut dynamic = [0u8; 434];
+            let z = dynamic.as_mut_ptr().add(1);
+            assert_ne!(GetDynamicTimeZoneInformation(z), TIME_ZONE_ID_INVALID);
+            let mut info = [0xadu8; 174];
+            let out = info.as_mut_ptr().add(1);
+            assert_eq!(GetTimeZoneInformationForYear(2024, z, out), TRUE);
+            assert_eq!((info[0], info[173]), (0xad, 0xad));
+            let mut utc = SYSTEMTIME { wYear: 2024, wMonth: 6, wDay: 15, wHour: 12, ..Default::default() };
+            let original = systemtime_to_filetime(&utc);
+            let p = &mut utc as *mut SYSTEMTIME;
+            assert_eq!(SystemTimeToTzSpecificLocalTimeEx(z, p, p), TRUE);
+            assert_eq!(TzSpecificLocalTimeToSystemTimeEx(z, p, p), TRUE);
+            assert_eq!(systemtime_to_filetime(&utc), original);
+            let key = crate::strings::to_wide_z("Nonexistent test zone");
+            std::ptr::copy_nonoverlapping(key.as_ptr().cast::<u8>(), z.add(172), key.len() * 2);
+            let saved = info;
+            assert_eq!(GetTimeZoneInformationForYear(2024, z, out), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_FILE_NOT_FOUND);
+            assert_eq!(info, saved);
+        }
+    }
+
+    #[test]
+    fn precise_clocks_and_multimedia_aliases_handle_short_unaligned_results() {
+        unsafe {
+            let mut bytes = [0x6eu8; 14];
+            let out = bytes.as_mut_ptr().add(1);
+            QueryInterruptTime(out.cast());
+            let before = out.cast::<u64>().read_unaligned();
+            QueryInterruptTimePrecise(out.cast());
+            assert!(out.cast::<u64>().read_unaligned() >= before);
+            assert_eq!(QueryUnbiasedInterruptTime(std::ptr::null_mut()), FALSE);
+            QueryUnbiasedInterruptTimePrecise(out.cast());
+            let unbiased = out.cast::<u64>().read_unaligned();
+            QueryUnbiasedInterruptTimePrecise(out.cast());
+            assert!(out.cast::<u64>().read_unaligned() >= unbiased);
+            let saved = bytes;
+            assert_eq!(timeGetSystemTime(out, 11), 0);
+            assert_eq!(bytes, saved);
+            assert_eq!(timeGetSystemTime(out, 12), 0);
+            assert_eq!(out.cast::<u32>().read_unaligned(), 1);
+            assert_eq!(&bytes[9..], &[0x6e; 5]);
+            assert_eq!(timeBeginPeriod(0), 97);
+            assert_eq!(timeBeginPeriod(2), 0);
+            assert_eq!(crate::misc::winmm::timeEndPeriod(2), 0);
+        }
+    }
+
     #[test]
     fn civil_roundtrip() {
         let st = SYSTEMTIME { wYear: 2024, wMonth: 2, wDayOfWeek: 0, wDay: 29, wHour: 13, wMinute: 14, wSecond: 15, wMilliseconds: 16 };

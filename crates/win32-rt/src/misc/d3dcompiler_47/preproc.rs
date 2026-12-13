@@ -1,10 +1,13 @@
 //! HLSL preprocessor (`#define` / `#undef` / `#if` / `#elif` / `#ifdef` / `#include` / `#pragma once`).
 
+// Guest include resolution follows Wine 12.0-rc2,
+// dlls/d3dcompiler_43/tests/hlsl_d3d9.c (LGPL-2.1-or-later).
+// Copyright 2010 Travis Athougies, 2020 Zebediah Figura for CodeWeavers.
+use super::files::ShaderFile;
 use super::reflect::make_cstring;
 use crate::types::{HRESULT, LPCSTR};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::path::{Path, PathBuf};
 
 // D3D_COMPILE_STANDARD_FILE_INCLUDE ((ID3DInclude*)(UINT_PTR)1)
 pub(super) const D3D_COMPILE_STANDARD_FILE_INCLUDE: usize = 1;
@@ -28,7 +31,7 @@ struct MacroDef {
 
 enum IncludeMode {
     None,
-    StandardFile,
+    StandardFile { directory: String },
     GuestCallback(*mut c_void),
 }
 
@@ -463,58 +466,19 @@ impl Preprocessor {
         Ok(val != 0)
     }
 
-    fn resolve_standard_file(&self, current_file: &str, inc_path: &str) -> Option<(String, String)> {
-        let inc_norm_slash = inc_path.replace('\\', "/");
-        let mut candidates: Vec<PathBuf> = Vec::new();
-
-        // 1. Relative to current file's directory (host path and virtual Windows path)
-        if !current_file.is_empty() {
-            if let Some(host_cur) = crate::path::to_host(current_file) {
-                if let Some(dir) = host_cur.parent() {
-                    candidates.push(dir.join(&inc_norm_slash));
-                }
-            }
-            let p_cur = Path::new(current_file);
-            if let Some(dir) = p_cur.parent() {
-                if !dir.as_os_str().is_empty() {
-                    candidates.push(dir.join(&inc_norm_slash));
-                }
-            }
-            // Virtual Windows path join
-            let win_dir = current_file
-                .rsplit_once(['\\', '/'])
-                .map(|(d, _)| d)
-                .unwrap_or("");
-            if !win_dir.is_empty() {
-                let win_joined = format!("{win_dir}\\{inc_path}");
-                if let Some(h) = crate::path::to_host(&win_joined) {
-                    candidates.push(h);
-                }
-            }
-        }
-
-        // 2. Direct virtual Windows path or relative to virtual CWD
-        if let Some(h) = crate::path::to_host(inc_path) {
-            candidates.push(h);
-        }
-
-        // 3. Direct host path
-        candidates.push(PathBuf::from(&inc_norm_slash));
-
-        for cand in candidates {
-            if cand.is_file() {
-                if let Ok(bytes) = std::fs::read(&cand) {
-                    let key = cand
-                        .canonicalize()
-                        .unwrap_or(cand)
-                        .to_string_lossy()
-                        .into_owned();
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    return Some((key, text));
-                }
-            }
-        }
-        None
+    fn resolve_standard_file(directory: &str, inc_path: &str) -> Option<(String, String)> {
+        // Nested standard includes resolve from the original shader directory
+        // (Wine 12.0-rc2, dlls/d3dcompiler_43/tests/hlsl_d3d9.c). Resolve each
+        // guest name through CreateFileW, including relative and UNC sources,
+        // so a failed virtual lookup cannot turn into a native file read.
+        let guest = if inc_path.as_bytes().get(1) == Some(&b':') || inc_path.starts_with(['/', '\\']) {
+            crate::path::absolute(inc_path)
+        } else {
+            crate::path::absolute(&format!("{directory}\\{inc_path}"))
+        };
+        let name = crate::strings::to_wide_z(&guest);
+        let bytes = unsafe { ShaderFile::open_read(name.as_ptr()) }.ok()?.read().ok()?;
+        Some((guest, String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     unsafe fn preprocess_unit(
@@ -763,8 +727,8 @@ impl Preprocessor {
             IncludeMode::None => Err(format!(
                 "{current_file}({line_no}): cannot open include file '{inc_name}': no ID3DInclude handler"
             )),
-            IncludeMode::StandardFile => {
-                let Some((resolved_key, text)) = self.resolve_standard_file(current_file, inc_name)
+            IncludeMode::StandardFile { ref directory } => {
+                let Some((resolved_key, text)) = Self::resolve_standard_file(directory, inc_name)
                 else {
                     return Err(format!(
                         "{current_file}({line_no}): cannot open include file '{inc_name}'"
@@ -781,14 +745,20 @@ impl Preprocessor {
                     out.push('\n');
                     return Ok(());
                 }
+                if super::guest_bytes(inc_obj.cast(), 8).is_none() {
+                    return Err(format!("{current_file}({line_no}): invalid ID3DInclude object"));
+                }
                 let vtbl = std::ptr::read_unaligned(inc_obj as *const usize);
-                if vtbl == 0 {
+                if super::guest_bytes(vtbl as *const c_void, 16).is_none() {
                     return Err(format!(
                         "{current_file}({line_no}): invalid ID3DInclude vtable"
                     ));
                 }
                 let open_fn = std::ptr::read_unaligned(vtbl as *const usize);
                 let close_fn = std::ptr::read_unaligned((vtbl + 8) as *const usize);
+                if open_fn == 0 || close_fn == 0 {
+                    return Err(format!("{current_file}({line_no}): missing ID3DInclude method"));
+                }
                 let cname = make_cstring(inc_name);
                 let mut data_ptr: *const c_void = std::ptr::null();
                 let mut data_bytes: u32 = 0;
@@ -811,17 +781,18 @@ impl Preprocessor {
                     ));
                 }
 
-                let inc_text = if !data_ptr.is_null() && data_bytes > 0 {
-                    let slice =
-                        std::slice::from_raw_parts(data_ptr as *const u8, data_bytes as usize);
-                    String::from_utf8_lossy(slice).into_owned()
+                let res = if data_bytes == 0 {
+                    self.preprocess_unit("", inc_name, data_ptr, depth + 1, out)
+                } else if let Some(slice) = super::guest_bytes(data_ptr, data_bytes as usize) {
+                    let text = String::from_utf8_lossy(slice).into_owned();
+                    self.preprocess_unit(&text, inc_name, data_ptr, depth + 1, out)
                 } else {
-                    String::new()
+                    Err(format!(
+                        "{current_file}({line_no}): unreadable include data for '{inc_name}'"
+                    ))
                 };
 
-                let res = self.preprocess_unit(&inc_text, inc_name, data_ptr, depth + 1, out);
-
-                if !data_ptr.is_null() && close_fn != 0 {
+                if !data_ptr.is_null() {
                     let _ = crate::call_guest8(
                         close_fn,
                         inc_obj as u64,
@@ -1201,29 +1172,33 @@ impl<'a> ExprParser<'a> {
     }
 }
 
-pub(super) unsafe fn read_guest_defines(defines: *const c_void) -> Vec<(String, String)> {
+pub(super) unsafe fn read_guest_defines(defines: *const c_void) -> Option<Vec<(String, String)>> {
     let mut out = Vec::new();
     if defines.is_null() {
-        return out;
+        return Some(out);
     }
+    // A repeated name or definition pointer must not amplify one long string
+    // into thousands of copies. Count both strings against one byte limit.
+    let mut budget = 8 * 1024 * 1024;
     let mut cur = defines as *const D3dShaderMacro;
     for _ in 0..4096 {
+        super::guest_bytes(cur.cast(), std::mem::size_of::<D3dShaderMacro>())?;
         let entry = std::ptr::read_unaligned(cur);
         if entry.name.is_null() {
-            break;
+            return Some(out);
         }
-        let name = crate::strings::from_ansi(entry.name);
+        let name = super::ansi_string(entry.name, &mut budget)?;
         let def = if entry.definition.is_null() {
             String::new()
         } else {
-            crate::strings::from_ansi(entry.definition)
+            super::ansi_string(entry.definition, &mut budget)?
         };
         if !name.is_empty() {
             out.push((name, def));
         }
-        cur = cur.add(1);
+        cur = cur.wrapping_add(1);
     }
-    out
+    None
 }
 
 pub(super) unsafe fn preprocess_hlsl_source(
@@ -1235,7 +1210,15 @@ pub(super) unsafe fn preprocess_hlsl_source(
     let mode = if include.is_null() {
         IncludeMode::None
     } else if include as usize == D3D_COMPILE_STANDARD_FILE_INCLUDE {
-        IncludeMode::StandardFile
+        let directory = if source_name.is_empty() {
+            crate::path::cwd()
+        } else {
+            crate::path::absolute(source_name)
+                .rsplit_once('\\')
+                .map(|(dir, _)| dir.to_owned())
+                .unwrap_or_else(crate::path::cwd)
+        };
+        IncludeMode::StandardFile { directory }
     } else {
         IncludeMode::GuestCallback(include)
     };

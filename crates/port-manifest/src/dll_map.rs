@@ -47,7 +47,10 @@ pub fn canonical_dll(dll: &str) -> String {
     if n.starts_with("api-ms-win-core-version-") {
         return "version.dll".into();
     }
-    if n.starts_with("api-ms-win-shcore-") || n == "shcore.dll" {
+    if n.starts_with("api-ms-win-shcore-") || n.starts_with("api-ms-win-downlevel-shlwapi-l2-") {
+        return "shcore.dll".into();
+    }
+    if n.starts_with("api-ms-win-ntuser-") {
         return "user32.dll".into();
     }
     if n.starts_with("api-ms-win-core-")
@@ -81,16 +84,19 @@ pub fn canonical_dll(dll: &str) -> String {
     if n.starts_with("ext-ms-win-dxcore-") {
         return "dxcore.dll".into();
     }
-    if n.starts_with("ext-ms-win-") {
+    // Wine routes WDDM kernel thunks to dxcore. The runtime's DXCore
+    // provider exposes only user-mode adapter discovery and notifications.
+    if n.starts_with("ext-ms-win-dx-d3dkmt-dxcore-") {
         return n;
     }
-    if n == "xinput1_3.dll"
-        || n == "xinput9_1_0.dll"
-        || n == "xinput1_2.dll"
-        || n == "xinput1_1.dll"
-        || n == "xinputuap.dll"
-    {
-        return "xinput1_4.dll".into();
+    // Keep the explicit runtime providers above for functions implemented
+    // outside Wine's host module. Resolve otherwise unhandled API sets from
+    // the same table that backs the guest PEB. Empty hosts stay unresolved.
+    if n.starts_with("api-ms-win-devices-config-") {
+        return "setupapi.dll".into();
+    }
+    if n.starts_with("ext-ms-") || n.starts_with("api-ms-") {
+        return crate::api_sets::host_for_normalized(&n).map(canonical_dll).unwrap_or(n);
     }
     if matches!(
         n.as_str(),
@@ -175,11 +181,8 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "wsock32.dll" {
         return "ws2_32.dll".into();
     }
-    if n == "shlwapi.dll" || n == "shfolder.dll" {
+    if n == "shfolder.dll" {
         return "shell32.dll".into();
-    }
-    if n == "comctl32.dll" {
-        return "uxtheme.dll".into();
     }
     if n == "sfc.dll"
         || n == "sfc_os.dll"
@@ -189,16 +192,16 @@ pub fn canonical_dll(dll: &str) -> String {
     {
         return "wintrust.dll".into();
     }
-    if n == "cfgmgr32.dll" || n.starts_with("api-ms-win-devices-config-") {
+    if n == "cfgmgr32.dll" {
         return "setupapi.dll".into();
     }
     if n == "nvlowlatencyvk.dll" {
         return "vulkan_1.dll".into();
     }
-    if n == "sensapi.dll" || n == "wininet.dll" {
+    if n == "sensapi.dll" {
         return "winhttp.dll".into();
     }
-    if n == "userenv.dll" || n == "sechost.dll" || n == "cryptdll.dll" || n == "wmi.dll" {
+    if n == "sechost.dll" || n == "cryptdll.dll" || n == "wmi.dll" {
         return "advapi32.dll".into();
     }
     if n == "rsabase.dll" {
@@ -865,19 +868,27 @@ mod tests {
         assert_eq!(canonical_dll("api-ms-win-core-com-l1-1-0.dll"), "ole32.dll");
         assert_eq!(canonical_dll("api-ms-win-core-winrt-l1-1-0.dll"), "ole32.dll");
         assert_eq!(canonical_dll("api-ms-win-core-version-l1-1-0.dll"), "version.dll");
-        assert_eq!(canonical_dll("api-ms-win-shcore-scaling-l1-1-1.dll"), "user32.dll");
-        assert_eq!(canonical_dll("SHCORE"), "user32.dll");
+        assert_eq!(canonical_dll("api-ms-win-shcore-scaling-l1-1-1.dll"), "shcore.dll");
+        assert_eq!(canonical_dll("api-ms-win-shcore-stream-l1-1-0"), "shcore.dll");
+        assert_eq!(canonical_dll("SHCORE"), "shcore.dll");
+        assert_eq!(canonical_dll("api-ms-win-downlevel-shlwapi-l2-1-0"), "shcore.dll");
         assert_eq!(canonical_dll("api-ms-win-core-synch-l1-2-0.dll"), "kernel32.dll");
         assert_eq!(canonical_dll("api-ms-win-appmodel-runtime-l1-1-0.dll"), "kernel32.dll");
         assert_eq!(canonical_dll("KernelBase.dll"), "kernel32.dll");
         assert_eq!(canonical_dll("PSAPI.DLL"), "kernel32.dll");
-        assert_eq!(canonical_dll("ext-ms-win-ntuser-window-l1-1-0.dll"), "ext-ms-win-ntuser-window-l1-1-0.dll");
+        assert_eq!(canonical_dll("ext-ms-win-ntuser-window-l1-1-0.dll"), "user32.dll");
+        assert_eq!(canonical_dll("ext-ms-win-ntuser-window-l99-1-0.dll"), "ext-ms-win-ntuser-window-l99-1-0.dll");
         assert_eq!(canonical_dll("api-ms-win-devices-config-l1-1-1.dll"), "setupapi.dll");
         assert_eq!(canonical_dll("cfgmgr32.dll"), "setupapi.dll");
 
         // Middleware & aliases
-        assert_eq!(canonical_dll("xinput1_3.dll"), "xinput1_4.dll");
-        assert_eq!(canonical_dll("xinput9_1_0.dll"), "xinput1_4.dll");
+        assert_eq!(canonical_dll("ext-ms-win-gaming-xinput-l1-1-0"), "xinputuap.dll");
+        assert_eq!(canonical_dll("EXT-MS-WIN-GDI-GDIPLUS-L1-1-3.DLL"), "gdiplus.dll");
+        assert_eq!(canonical_dll("ext-ms-win-dx-dinput8-l1-1-0"), "dinput8.dll");
+        assert_eq!(canonical_dll("api-ms-win-mm-misc-l1-1-0"), "winmm.dll");
+        assert_eq!(canonical_dll("api-ms-win-deprecated-apis-advapi-l1-1-0"), "api-ms-win-deprecated-apis-advapi-l1-1-0.dll");
+        assert_eq!(canonical_dll("xinput1_3.dll"), "xinput1_3.dll");
+        assert_eq!(canonical_dll("xinput9_1_0.dll"), "xinput9_1_0.dll");
         assert_eq!(canonical_dll("xaudio2_7.dll"), "xaudio2_9redist.dll");
         assert_eq!(canonical_dll("MediaDecoders.WindowsDesktop.dll"), "mediadecoders_windowsdesktop.dll");
         assert_eq!(canonical_dll("cohtml.WindowsDesktop.dll"), "cohtml_windowsdesktop.dll");
@@ -899,11 +910,12 @@ mod tests {
         assert_eq!(canonical_dll("libzstd.dll"), "zstd.dll");
         assert_eq!(canonical_dll("ffx_fsr3_x64.dll"), "amd_fidelityfx_loader_dx12.dll");
         assert_eq!(canonical_dll("wsock32.dll"), "ws2_32.dll");
-        assert_eq!(canonical_dll("shlwapi.dll"), "shell32.dll");
-        assert_eq!(canonical_dll("comctl32.dll"), "uxtheme.dll");
+        assert_eq!(canonical_dll("shlwapi.dll"), "shlwapi.dll");
+        assert_eq!(canonical_dll("comctl32.dll"), "comctl32.dll");
+        assert_eq!(canonical_dll("ext-ms-win-shell-comctl32-da-l1-1-0"), "comctl32.dll");
         assert_eq!(canonical_dll("sfc_os.dll"), "wintrust.dll");
-        assert_eq!(canonical_dll("wininet.dll"), "winhttp.dll");
-        assert_eq!(canonical_dll("userenv.dll"), "advapi32.dll");
+        assert_eq!(canonical_dll("wininet.dll"), "wininet.dll");
+        assert_eq!(canonical_dll("userenv.dll"), "userenv.dll");
         assert_eq!(canonical_dll("sspicli.dll"), "secur32.dll");
         assert_eq!(canonical_dll("security.dll"), "secur32.dll");
         assert_eq!(canonical_dll("binkw64.dll"), "bink2w64.dll");
@@ -935,7 +947,7 @@ mod tests {
             assert_eq!(canonical_dll(&format!("xactengine3_{ver}.dll")), "xactengine3_7.dll");
             assert_eq!(canonical_dll(&format!("xaudio2_{ver}.dll")), "xaudio2_9redist.dll");
         }
-        assert_eq!(canonical_dll("xinputuap.dll"), "xinput1_4.dll");
+        assert_eq!(canonical_dll("xinputuap.dll"), "xinputuap.dll");
         for v in ["vcomp.dll", "vcomp90.dll", "vcomp100.dll", "vcomp110.dll", "vcomp120.dll", "vcomp140d.dll"] {
             assert_eq!(canonical_dll(v), "vcomp140.dll");
         }
@@ -1396,7 +1408,7 @@ mode = "disabled"
 "physx3_x64.dll" = "guest"
 "my_hop1.dll" = "alias:my_hop2.dll"
 "my_hop2.dll" = "alias:my_hop3.dll"
-"my_hop3.dll" = "builtin:xinput1_3.dll"
+"my_hop3.dll" = "builtin:d3dcompiler_46.dll"
 "#;
         let manifest = GameManifest::parse(toml);
         let plugin_defaults = &[
@@ -1423,7 +1435,7 @@ mode = "disabled"
         assert!(t.is_disabled("libxess_dx12.dll"));
         assert!(t.is_disabled("libxess_dx11.dll"));
         // Alias chain + Builtin provider canonicalization
-        assert_eq!(t.resolve_target_dll("my_hop1.dll"), "xinput1_4.dll");
+        assert_eq!(t.resolve_target_dll("my_hop1.dll"), "d3dcompiler_47.dll");
 
         // Env override beats everything
         let t_env = DllRoutingTable::from_manifest(

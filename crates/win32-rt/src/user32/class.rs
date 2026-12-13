@@ -87,7 +87,7 @@ fn builtin_system_classes(next_atom: &mut ATOM) -> Vec<Arc<Class>> {
         "Button",
         CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC,
         super::WNDPROC_HANDLE_BUTTON,
-        0,
+        8, // Private bytes. Only the state WORD at offset zero is public.
     );
     push_sys(
         None,
@@ -377,34 +377,21 @@ pub unsafe extern "win64" fn UnregisterClassA(name: LPCSTR, _inst: HINSTANCE) ->
     unregister(ClassName::from_a(name))
 }
 
+// Write the output fields separately. GetClassInfo preserves caller-owned
+// cbSize and lpszClassName, which may not have been initialized.
 unsafe fn fill_info(c: &Class, out: *mut WNDCLASSEX, ex: bool) {
+    let raw = out.cast::<u8>();
+    raw.add(if ex { 4 } else { 0 }).cast::<u32>().write_unaligned(c.style.load(Ordering::Relaxed));
+    raw.add(8).cast::<usize>().write_unaligned(c.wndproc.load(Ordering::Relaxed));
+    raw.add(16).cast::<i32>().write_unaligned(c.cls_extra);
+    raw.add(20).cast::<i32>().write_unaligned(c.wnd_extra);
+    raw.add(24).cast::<usize>().write_unaligned(c.instance.load(Ordering::Relaxed));
+    raw.add(32).cast::<usize>().write_unaligned(c.icon.load(Ordering::Relaxed));
+    raw.add(40).cast::<usize>().write_unaligned(*c.cursor.lock().unwrap());
+    raw.add(48).cast::<usize>().write_unaligned(c.background.load(Ordering::Relaxed));
+    raw.add(56).cast::<usize>().write_unaligned(c.menu_name.load(Ordering::Relaxed));
     if ex {
-        let mut o = std::ptr::read_unaligned(out);
-        o.style = c.style.load(Ordering::Relaxed);
-        o.wndproc = c.wndproc.load(Ordering::Relaxed);
-        o.cls_extra = c.cls_extra;
-        o.wnd_extra = c.wnd_extra;
-        o.instance = c.instance.load(Ordering::Relaxed);
-        o.icon = c.icon.load(Ordering::Relaxed);
-        o.cursor = *c.cursor.lock().unwrap();
-        o.background = c.background.load(Ordering::Relaxed);
-        o.menu_name = c.menu_name.load(Ordering::Relaxed);
-        o.icon_sm = c.icon_sm.load(Ordering::Relaxed);
-        // cb_size and class_name are preserved as passed by the caller.
-        std::ptr::write_unaligned(out, o);
-    } else {
-        let out_plain = out as *mut WNDCLASS;
-        let mut o = std::ptr::read_unaligned(out_plain);
-        o.style = c.style.load(Ordering::Relaxed);
-        o.wndproc = c.wndproc.load(Ordering::Relaxed);
-        o.cls_extra = c.cls_extra;
-        o.wnd_extra = c.wnd_extra;
-        o.instance = c.instance.load(Ordering::Relaxed);
-        o.icon = c.icon.load(Ordering::Relaxed);
-        o.cursor = *c.cursor.lock().unwrap();
-        o.background = c.background.load(Ordering::Relaxed);
-        o.menu_name = c.menu_name.load(Ordering::Relaxed);
-        std::ptr::write_unaligned(out_plain, o);
+        raw.add(72).cast::<usize>().write_unaligned(c.icon_sm.load(Ordering::Relaxed));
     }
 }
 
@@ -431,6 +418,10 @@ pub unsafe extern "win64" fn GetClassInfoExW(_inst: HINSTANCE, name: LPCWSTR, ou
 
 pub unsafe extern "win64" fn GetClassInfoW(_inst: HINSTANCE, name: LPCWSTR, out: *mut WNDCLASS) -> BOOL {
     get_class_info(ClassName::from_w(name), out as *mut WNDCLASSEX, false)
+}
+
+pub unsafe extern "win64" fn GetClassInfoA(_inst: HINSTANCE, name: LPCSTR, out: *mut WNDCLASS) -> BOOL {
+    get_class_info(ClassName::from_a(name), out.cast(), false)
 }
 
 pub unsafe extern "win64" fn GetClassInfoExA(_inst: HINSTANCE, name: LPCSTR, out: *mut WNDCLASSEX) -> BOOL {

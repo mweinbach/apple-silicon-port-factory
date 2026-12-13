@@ -1340,14 +1340,14 @@ unsafe extern "win64" fn raw_get_product_id(_p: *mut c_void, value: *mut u16) ->
     if value.is_null() {
         return E_POINTER;
     }
-    std::ptr::write_unaligned(value, 0x028E); // Xbox 360 compatible controller
+    std::ptr::write_unaligned(value, xinput1_4::GAMEPAD_PRODUCT_ID);
     S_OK
 }
 unsafe extern "win64" fn raw_get_vendor_id(_p: *mut c_void, value: *mut u16) -> HRESULT {
     if value.is_null() {
         return E_POINTER;
     }
-    std::ptr::write_unaligned(value, 0x045E); // Microsoft
+    std::ptr::write_unaligned(value, xinput1_4::GAMEPAD_VENDOR_ID);
     S_OK
 }
 unsafe extern "win64" fn raw_get_switch_count(_p: *mut c_void, value: *mut i32) -> HRESULT {

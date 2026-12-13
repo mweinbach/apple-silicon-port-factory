@@ -1,3 +1,8 @@
+// Selected stream, secure read and temporary-name routines adapted from
+// Wine 12.0-rc2 dlls/msvcrt/{file,errno,process}.c (LGPL-2.1-or-later).
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+// 1997, 2000 Uwe Bonnes, 2000 Jon Griffiths, 2004 Eric Pouech,
+// 2004 Juan Lang, 2007 Hans Leidekker.
 //! ucrt stdio: low-level I/O (`_open`/`_read`/...) and `FILE` streams.
 //!
 //! * CRT file descriptors are host fds. A side table records the text/binary
@@ -376,6 +381,7 @@ fn open_host_path(
         upgraded_rdwr = true;
     }
     f |= libc::O_CLOEXEC;
+    let pmode = pmode & !CRT_UMASK.load(std::sync::atomic::Ordering::Acquire);
     let mode = if pmode & 0x80 != 0 { 0o644 } else { 0o444 }; // _S_IWRITE
     let c = std::ffi::CString::new(host.as_os_str().as_encoded_bytes()).unwrap();
     let mut fd = unsafe { libc::open(c.as_ptr(), f, mode as libc::c_uint) };
@@ -469,44 +475,192 @@ pub unsafe extern "win64" fn _wopen(path: *const u16, oflag: i32, pmode: i32) ->
     }
     open_host(&from_wide(path), oflag, pmode)
 }
+pub unsafe extern "win64" fn _creat(path: *const u8, pmode: i32) -> i32 {
+    _open(path, O_CREAT | O_TRUNC | O_RDWR, pmode)
+}
+
+pub unsafe extern "win64" fn _wcreat(path: *const u16, pmode: i32) -> i32 {
+    _wopen(path, O_CREAT | O_TRUNC | O_RDWR, pmode)
+}
+
+// Wine 12.0-rc2 dlls/msvcrt/file.c. The creation mask belongs to the guest
+// CRT. Changing the host process umask would also affect unrelated host I/O.
+static CRT_UMASK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub unsafe extern "win64" fn _umask(mask: i32) -> i32 {
+    CRT_UMASK.swap(mask, std::sync::atomic::Ordering::AcqRel)
+}
+
+// Take a stable reference under the CRT descriptor lock. A concurrent _close
+// can retire the guest descriptor without redirecting a delayed write or lock
+// attempt to the next file to receive the same host descriptor number.
+unsafe fn retain_crt_descriptor(fd: i32) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let files = FDS.lock().unwrap();
+    if !files.as_ref().is_some_and(|files| files.contains_key(&fd)) {
+        errno::set(EBADF);
+        return None;
+    }
+    let held = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0);
+    if held < 0 {
+        errno::set_from_host();
+        return None;
+    }
+    Some(std::os::fd::OwnedFd::from_raw_fd(held))
+}
+
+unsafe fn futime<T: Copy + Into<i64>>(fd: i32, times: *const T) -> i32 {
+    use std::os::fd::AsRawFd;
+    let Some(held) = retain_crt_descriptor(fd) else {
+        return -1;
+    };
+    let fd = held.as_raw_fd();
+    if crate::path::is_protected_fd(fd)
+        || libc::fcntl(fd, libc::F_GETFL) & libc::O_ACCMODE == libc::O_RDONLY
+    {
+        errno::set(EACCES);
+        return -1;
+    }
+    let secs = if times.is_null() {
+        [super::time::_time64(std::ptr::null_mut()); 2]
+    } else {
+        [
+            times.read_unaligned().into(),
+            times.add(1).read_unaligned().into(),
+        ]
+    };
+    let values = secs.map(|tv_sec| libc::timespec { tv_sec, tv_nsec: 0 });
+    if libc::futimens(fd, values.as_ptr()) == 0 {
+        return 0;
+    }
+    errno::set_from_host();
+    -1
+}
+
+unsafe fn utime<T: Copy + Into<i64>>(fd: i32, times: *const T) -> i32 {
+    if fd < 0 {
+        return -1;
+    }
+    let status = futime(fd, times);
+    let saved = errno::get();
+    _close(fd);
+    errno::set(saved);
+    status
+}
+
+pub unsafe extern "win64" fn _futime32(fd: i32, times: *const i32) -> i32 {
+    futime(fd, times)
+}
+pub unsafe extern "win64" fn _futime64(fd: i32, times: *const i64) -> i32 {
+    futime(fd, times)
+}
+pub unsafe extern "win64" fn _utime32(path: *const u8, times: *const i32) -> i32 {
+    utime(_open(path, O_WRONLY | O_BINARY, 0), times)
+}
+pub unsafe extern "win64" fn _utime64(path: *const u8, times: *const i64) -> i32 {
+    utime(_open(path, O_WRONLY | O_BINARY, 0), times)
+}
+pub unsafe extern "win64" fn _wutime32(path: *const u16, times: *const i32) -> i32 {
+    utime(_wopen(path, O_WRONLY | O_BINARY, 0), times)
+}
+pub unsafe extern "win64" fn _wutime64(path: *const u16, times: *const i64) -> i32 {
+    utime(_wopen(path, O_WRONLY | O_BINARY, 0), times)
+}
+
+// Darwin open-file-description locks conflict between separately opened
+// descriptors even within this process. A dup shares the original lock owner.
+pub unsafe extern "win64" fn _locking(fd: i32, mode: i32, bytes: i32) -> i32 {
+    use std::os::fd::AsRawFd;
+    let Some(held) = retain_crt_descriptor(fd) else {
+        return -1;
+    };
+    let fd = held.as_raw_fd();
+    // A zero POSIX length would lock the rest of the file.
+    if !(0..=4).contains(&mode) || bytes <= 0 {
+        errno::set(EINVAL);
+        return -1;
+    }
+    let pos = libc::lseek(fd, 0, libc::SEEK_CUR);
+    if pos < 0 {
+        errno::set(EINVAL);
+        return -1;
+    }
+    let request = libc::flock {
+        l_start: pos,
+        l_len: i64::from(bytes),
+        l_pid: 0,
+        l_type: if mode == 0 {
+            libc::F_UNLCK
+        } else {
+            libc::F_WRLCK
+        } as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+    };
+    let attempts = if matches!(mode, 1 | 3) { 10 } else { 1 };
+    for attempt in 0..attempts {
+        if libc::fcntl(fd, libc::F_OFD_SETLK, &request) == 0 {
+            return 0;
+        }
+        let err = *libc::__error();
+        if err != libc::EAGAIN && err != libc::EACCES {
+            errno::set(errno::from_host(err));
+            return -1;
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    errno::set(if attempts == 1 {
+        EACCES
+    } else {
+        errno::EDEADLK
+    });
+    -1
+}
+
 pub unsafe extern "win64" fn _sopen(path: *const u8, oflag: i32, _sh: i32, pmode: i32) -> i32 {
     _open(path, oflag, pmode)
 }
 pub unsafe extern "win64" fn _wsopen(path: *const u16, oflag: i32, _sh: i32, pmode: i32) -> i32 {
     _wopen(path, oflag, pmode)
 }
-pub unsafe extern "win64" fn _sopen_s(pfh: *mut i32, path: *const u8, oflag: i32, _sh: i32, pmode: i32) -> i32 {
-    *pfh = _open(path, oflag, pmode);
-    if *pfh < 0 {
-        errno::get()
-    } else {
-        0
-    }
+pub unsafe extern "win64" fn _sopen_s(pfh: *mut i32, path: *const u8, oflag: i32, sh: i32, pmode: i32) -> i32 {
+    _sopen_dispatch(path, oflag, sh, pmode, pfh, 1)
 }
-pub unsafe extern "win64" fn _wsopen_s(pfh: *mut i32, path: *const u16, oflag: i32, _sh: i32, pmode: i32) -> i32 {
-    *pfh = _wopen(path, oflag, pmode);
-    if *pfh < 0 {
-        errno::get()
-    } else {
-        0
-    }
+pub unsafe extern "win64" fn _wsopen_s(pfh: *mut i32, path: *const u16, oflag: i32, sh: i32, pmode: i32) -> i32 {
+    _wsopen_dispatch(path, oflag, sh, pmode, pfh, 1)
 }
-/// `errno_t _wsopen_dispatch(path, oflag, shflag, pmode, int* pfh, int secure)`
-pub unsafe extern "win64" fn _wsopen_dispatch(path: *const u16, oflag: i32, _sh: i32, pmode: i32, pfh: *mut i32, _secure: i32) -> i32 {
-    *pfh = _wopen(path, oflag, pmode);
-    if *pfh < 0 {
-        errno::get()
-    } else {
-        0
+
+unsafe fn sopen_result(
+    pfh: *mut i32,
+    valid_path: bool,
+    oflag: i32,
+    pmode: i32,
+    secure: i32,
+    open: impl FnOnce() -> i32,
+) -> i32 {
+    if !pfh.is_null() {
+        pfh.write_unaligned(-1);
     }
+    if pfh.is_null() || !valid_path || (secure != 0 && oflag & O_CREAT != 0 && pmode & !0x180 != 0) {
+        errno::set(EINVAL);
+        super::runtime::invalid_parameter("_sopen_dispatch: descriptor, path or creation mode");
+        return EINVAL;
+    }
+    let fd = open();
+    pfh.write_unaligned(fd);
+    if fd < 0 { errno::get() } else { 0 }
 }
-pub unsafe extern "win64" fn _sopen_dispatch(path: *const u8, oflag: i32, _sh: i32, pmode: i32, pfh: *mut i32, _secure: i32) -> i32 {
-    *pfh = _open(path, oflag, pmode);
-    if *pfh < 0 {
-        errno::get()
-    } else {
-        0
-    }
+
+pub unsafe extern "win64" fn _wsopen_dispatch(
+    path: *const u16, oflag: i32, sh: i32, pmode: i32, pfh: *mut i32, secure: i32,
+) -> i32 {
+    sopen_result(pfh, !path.is_null(), oflag, pmode, secure, || _wsopen(path, oflag, sh, pmode))
+}
+pub unsafe extern "win64" fn _sopen_dispatch(
+    path: *const u8, oflag: i32, sh: i32, pmode: i32, pfh: *mut i32, secure: i32,
+) -> i32 {
+    sopen_result(pfh, !path.is_null(), oflag, pmode, secure, || _sopen(path, oflag, sh, pmode))
 }
 
 pub unsafe extern "win64" fn _close(fd: i32) -> i32 {
@@ -1283,6 +1437,13 @@ pub unsafe extern "win64" fn _read(fd: i32, buf: *mut c_void, n: u32) -> i32 {
     if !fd_valid(fd) {
         return bad_fd();
     }
+    if n == 0 {
+        return 0;
+    }
+    if buf.is_null() || n > i32::MAX as u32 {
+        errno::set(EINVAL);
+        return -1;
+    }
     read_fd(fd, buf as *mut u8, n as usize) as i32
 }
 
@@ -1290,8 +1451,15 @@ pub unsafe extern "win64" fn _write(fd: i32, buf: *const c_void, n: u32) -> i32 
     if !fd_valid(fd) {
         return bad_fd();
     }
+    if n == 0 {
+        return 0;
+    }
+    if buf.is_null() || n > i32::MAX as u32 {
+        errno::set(EINVAL);
+        return -1;
+    }
     let len = n as usize;
-    if len > 0 && crate::kernel32::memory::needs_io_read_staging(buf as usize, len) {
+    if crate::kernel32::memory::needs_io_read_staging(buf as usize, len) {
         let mut staging = vec![0u8; len];
         if let Err(e) = crate::kernel32::memory::read_guest_io_bytes(buf as *const u8, &mut staging) {
             *libc::__error() = e;
@@ -1458,7 +1626,7 @@ pub unsafe extern "win64" fn _get_fmode(p: *mut i32) -> i32 {
     if p.is_null() {
         return EINVAL;
     }
-    *p = FMODE.load(std::sync::atomic::Ordering::Relaxed);
+    p.write_unaligned(FMODE.load(std::sync::atomic::Ordering::Relaxed));
     0
 }
 pub unsafe extern "win64" fn __p__fmode() -> *mut i32 {
@@ -1802,7 +1970,11 @@ impl Stream {
             if cur < 0 {
                 return -1;
             }
-            (cur + off, libc::SEEK_SET)
+            let Some(target) = cur.checked_add(off) else {
+                errno::set(EINVAL);
+                return -1;
+            };
+            (target, libc::SEEK_SET)
         } else {
             (off, whence)
         };
@@ -1983,31 +2155,32 @@ pub unsafe extern "win64" fn _fsopen(path: *const u8, mode: *const u8, _sh: i32)
 pub unsafe extern "win64" fn _wfsopen(path: *const u16, mode: *const u16, _sh: i32) -> *mut FILE {
     _wfopen(path, mode)
 }
-pub unsafe extern "win64" fn fopen_s(pf: *mut *mut FILE, path: *const u8, mode: *const u8) -> i32 {
-    if pf.is_null() {
+// The secure open family validates before touching the caller's output slot.
+// A real open failure stores NULL and returns the CRT errno from the failed call.
+unsafe fn open_stream_result(pf: *mut *mut FILE, valid: bool, open: impl FnOnce() -> *mut FILE) -> i32 {
+    if pf.is_null() || !valid {
+        errno::set(EINVAL);
+        super::runtime::invalid_parameter("secure stream open: null argument");
         return EINVAL;
     }
-    *pf = fopen(path, mode);
-    if (*pf).is_null() {
-        errno::get()
-    } else {
-        0
-    }
+    let stream = open();
+    pf.write_unaligned(stream);
+    if stream.is_null() { errno::get() } else { 0 }
+}
+
+pub unsafe extern "win64" fn fopen_s(pf: *mut *mut FILE, path: *const u8, mode: *const u8) -> i32 {
+    open_stream_result(pf, !path.is_null() && !mode.is_null(), || fopen(path, mode))
 }
 pub unsafe extern "win64" fn _wfopen_s(pf: *mut *mut FILE, path: *const u16, mode: *const u16) -> i32 {
-    if pf.is_null() {
-        return EINVAL;
-    }
-    *pf = _wfopen(path, mode);
-    if (*pf).is_null() {
-        errno::get()
-    } else {
-        0
-    }
+    open_stream_result(pf, !path.is_null() && !mode.is_null(), || _wfopen(path, mode))
 }
 
 pub unsafe extern "win64" fn _fdopen(fd: i32, mode: *const u8) -> *mut FILE {
-    let Some(mf) = parse_mode(&from_ansi(mode)) else {
+    fdopen_str(fd, &from_ansi(mode))
+}
+
+unsafe fn fdopen_str(fd: i32, mode: &str) -> *mut FILE {
+    let Some(mf) = parse_mode(mode) else {
         errno::set(EINVAL);
         return std::ptr::null_mut();
     };
@@ -2019,8 +2192,7 @@ pub unsafe extern "win64" fn _fdopen(fd: i32, mode: *const u8) -> *mut FILE {
     new_stream(fd, &mf)
 }
 pub unsafe extern "win64" fn _wfdopen(fd: i32, mode: *const u16) -> *mut FILE {
-    let m = crate::strings::leak_ansi_z(&from_wide(mode));
-    _fdopen(fd, m)
+    fdopen_str(fd, &from_wide(mode))
 }
 
 unsafe fn freopen_str(path: &str, mode: &str, fp: *mut FILE) -> *mut FILE {
@@ -2045,11 +2217,14 @@ unsafe fn freopen_str(path: &str, mode: &str, fp: *mut FILE) -> *mut FILE {
     };
     let new_fd = open_host_bom(path, mf.oflag, 0x180, mf.write_bom, mf.detect_bom, false);
     if new_fd < 0 {
+        let open_error = errno::get();
         if !is_static {
             if let Some(s) = with_table(|t| t.map.remove(&(fp as usize))) {
                 let _ = _close(s.fd);
+                drop(Box::from_raw(fp));
             }
         }
+        errno::set(open_error);
         return std::ptr::null_mut();
     }
     let final_fd = if is_static && (0..=2).contains(&old_fd) {
@@ -2100,6 +2275,18 @@ pub unsafe extern "win64" fn _wfreopen(path: *const u16, mode: *const u16, fp: *
         return std::ptr::null_mut();
     }
     freopen_str(&from_wide(path), &from_wide(mode), fp)
+}
+
+pub unsafe extern "win64" fn freopen_s(
+    pf: *mut *mut FILE, path: *const u8, mode: *const u8, fp: *mut FILE,
+) -> i32 {
+    open_stream_result(pf, !path.is_null() && !mode.is_null() && !fp.is_null(), || freopen(path, mode, fp))
+}
+
+pub unsafe extern "win64" fn _wfreopen_s(
+    pf: *mut *mut FILE, path: *const u16, mode: *const u16, fp: *mut FILE,
+) -> i32 {
+    open_stream_result(pf, !path.is_null() && !mode.is_null() && !fp.is_null(), || _wfreopen(path, mode, fp))
 }
 
 pub unsafe extern "win64" fn _pipe(pfds: *mut i32, _psize: u32, textmode: i32) -> i32 {
@@ -2178,13 +2365,23 @@ pub unsafe extern "win64" fn _popen(command: *const u8, mode: *const u8) -> *mut
         errno::set(EINVAL);
         return std::ptr::null_mut();
     }
-    let cmd_str = from_ansi(command);
-    if cmd_str.len() > 32767 {
-        errno::set(7); // E2BIG
+    popen_str(&from_ansi(command), &from_ansi(mode))
+}
+
+pub unsafe extern "win64" fn _wpopen(command: *const u16, mode: *const u16) -> *mut FILE {
+    if command.is_null() || mode.is_null() {
+        errno::set(EINVAL);
         return std::ptr::null_mut();
     }
-    let mode_str = from_ansi(mode);
-    let Some(mf) = parse_mode(&mode_str) else {
+    popen_str(&from_wide(command), &from_wide(mode))
+}
+
+unsafe fn popen_str(cmd_str: &str, mode_str: &str) -> *mut FILE {
+    if cmd_str.encode_utf16().count() > 32767 {
+        errno::set(errno::E2BIG);
+        return std::ptr::null_mut();
+    }
+    let Some(mf) = parse_mode(mode_str) else {
         errno::set(EINVAL);
         return std::ptr::null_mut();
     };
@@ -2388,8 +2585,15 @@ pub unsafe extern "win64" fn _flushall() -> i32 {
 }
 
 pub unsafe extern "win64" fn fwrite(buf: *const c_void, size: usize, count: usize, fp: *mut FILE) -> usize {
-    let total = size.saturating_mul(count);
-    if total == 0 {
+    if size == 0 || count == 0 {
+        return 0;
+    }
+    let Some(total) = size.checked_mul(count).filter(|&n| n <= isize::MAX as usize) else {
+        errno::set(EINVAL);
+        return 0;
+    };
+    if buf.is_null() || fp.is_null() {
+        errno::set(EINVAL);
         return 0;
     }
     let data = std::slice::from_raw_parts(buf as *const u8, total);
@@ -2407,8 +2611,15 @@ pub unsafe extern "win64" fn _fwrite_nolock(buf: *const c_void, size: usize, cou
 }
 
 pub unsafe extern "win64" fn fread(buf: *mut c_void, size: usize, count: usize, fp: *mut FILE) -> usize {
-    let total = size.saturating_mul(count);
-    if total == 0 {
+    if size == 0 || count == 0 {
+        return 0;
+    }
+    let Some(total) = size.checked_mul(count).filter(|&n| n <= isize::MAX as usize) else {
+        errno::set(EINVAL);
+        return 0;
+    };
+    if buf.is_null() || fp.is_null() {
+        errno::set(EINVAL);
         return 0;
     }
     let out = std::slice::from_raw_parts_mut(buf as *mut u8, total);
@@ -2424,13 +2635,92 @@ pub unsafe extern "win64" fn fread(buf: *mut c_void, size: usize, count: usize, 
 pub unsafe extern "win64" fn _fread_nolock(buf: *mut c_void, size: usize, count: usize, fp: *mut FILE) -> usize {
     fread(buf, size, count, fp)
 }
-pub unsafe extern "win64" fn fread_s(buf: *mut c_void, bufsize: usize, size: usize, count: usize, fp: *mut FILE) -> usize {
-    if size != 0 && count > bufsize / size {
-        errno::set(super::errno::ERANGE);
-        super::runtime::invalid_parameter("fread_s: buffer too small");
+pub unsafe extern "win64" fn fread_s(
+    buf: *mut c_void, capacity: usize, size: usize, count: usize, fp: *mut FILE,
+) -> usize {
+    _fread_nolock_s(buf, capacity, size, count, fp)
+}
+
+pub unsafe extern "win64" fn _fread_nolock_s(
+    buf: *mut c_void, capacity: usize, size: usize, count: usize, fp: *mut FILE,
+) -> usize {
+    if fp.is_null() {
+        errno::set(EINVAL);
+        super::runtime::invalid_parameter("fread_s: null stream");
+        if !buf.is_null() && capacity <= isize::MAX as usize {
+            buf.cast::<u8>().write_bytes(0, capacity);
+        }
         return 0;
     }
-    fread(buf, size, count, fp)
+    if size == 0 || count == 0 {
+        return 0;
+    }
+    let Some(total) = size.checked_mul(count).filter(|_| !buf.is_null()) else {
+        errno::set(EINVAL);
+        super::runtime::invalid_parameter("fread_s: null buffer or size overflow");
+        return 0;
+    };
+    // A short file may fit even if the requested read would overflow. The CRT
+    // checks each buffered block before consuming it and probes EOF at refill.
+    // Do not construct a guest slice spanning the untrusted request.
+    let result = {
+        let _lock = Locked::new();
+        with_stream(fp.cast(), |stream| {
+            let mut pos = 0;
+            while pos < total {
+                let available = stream.rbuf.len().saturating_sub(stream.rpos);
+                let chunk = available.min(total - pos);
+                if stream.unget.is_empty() && chunk != 0 {
+                    if chunk > capacity - pos || chunk > isize::MAX as usize - pos {
+                        return Err(super::errno::ERANGE);
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        stream.rbuf.as_ptr().add(stream.rpos), buf.cast::<u8>().add(pos), chunk,
+                    );
+                    stream.rpos += chunk;
+                    pos += chunk;
+                } else {
+                    let Some(byte) = stream.getc() else { break };
+                    if pos == capacity || pos == isize::MAX as usize {
+                        return Err(super::errno::ERANGE);
+                    }
+                    buf.cast::<u8>().add(pos).write(byte);
+                    pos += 1;
+                }
+            }
+            Ok(pos / size)
+        })
+    };
+    match result {
+        Some(Ok(elements)) => elements,
+        Some(Err(error)) => {
+            // Handler code may open, close or rewind files. Both the stream
+            // table mutex and the recursive stream lock have been dropped.
+            errno::set(error);
+            super::runtime::invalid_parameter("fread_s: buffer too small");
+            if capacity <= isize::MAX as usize {
+                buf.cast::<u8>().write_bytes(0, capacity);
+            }
+            0
+        }
+        None => {
+            errno::set(EINVAL);
+            0
+        }
+    }
+}
+
+pub unsafe extern "win64" fn _getw(fp: *mut FILE) -> i32 {
+    let mut bytes = [0u8; 4];
+    if fread(bytes.as_mut_ptr().cast(), 4, 1, fp) == 1 {
+        i32::from_le_bytes(bytes)
+    } else {
+        -1
+    }
+}
+
+pub unsafe extern "win64" fn _putw(value: i32, fp: *mut FILE) -> i32 {
+    if fwrite(value.to_le_bytes().as_ptr().cast(), 4, 1, fp) == 1 { value } else { -1 }
 }
 
 pub unsafe extern "win64" fn fgetc(fp: *mut FILE) -> i32 {
@@ -2723,7 +3013,8 @@ pub(super) unsafe fn unget_stream_wide_cp(c: u32, fp: *mut FILE, cp: u32) -> u32
 }
 
 pub unsafe extern "win64" fn ungetwc(c: u32, fp: *mut FILE) -> u32 {
-    unget_stream_wide_cp(c, fp, super::locale::mb_cp())
+    // Windows wint_t occupies only the low 16 bits, including the WEOF sentinel.
+    unget_stream_wide_cp(u32::from(c as u16), fp, super::locale::mb_cp())
 }
 
 pub unsafe extern "win64" fn fgetws(buf: *mut u16, n: i32, fp: *mut FILE) -> *mut u16 {
@@ -2818,15 +3109,23 @@ pub unsafe extern "win64" fn rewind(fp: *mut FILE) {
     clearerr(fp);
 }
 pub unsafe extern "win64" fn fgetpos(fp: *mut FILE, pos: *mut i64) -> i32 {
+    if pos.is_null() {
+        errno::set(EINVAL);
+        return -1;
+    }
     let p = _ftelli64(fp);
     if p < 0 {
         return -1;
     }
-    *pos = p;
+    pos.write_unaligned(p);
     0
 }
 pub unsafe extern "win64" fn fsetpos(fp: *mut FILE, pos: *const i64) -> i32 {
-    _fseeki64(fp, *pos, 0)
+    if pos.is_null() {
+        errno::set(EINVAL);
+        return -1;
+    }
+    _fseeki64(fp, pos.read_unaligned(), 0)
 }
 
 pub unsafe extern "win64" fn setvbuf(fp: *mut FILE, _buf: *mut u8, mode: i32, size: usize) -> i32 {
@@ -2878,13 +3177,13 @@ pub unsafe extern "win64" fn _get_stream_buffer_pointers(
         return EINVAL;
     }
     if !base.is_null() {
-        *base = &mut (*fp)._base;
+        base.write_unaligned(std::ptr::addr_of_mut!((*fp)._base));
     }
     if !ptr.is_null() {
-        *ptr = &mut (*fp)._ptr;
+        ptr.write_unaligned(std::ptr::addr_of_mut!((*fp)._ptr));
     }
     if !cnt.is_null() {
-        *cnt = &mut (*fp)._cnt;
+        cnt.write_unaligned(std::ptr::addr_of_mut!((*fp)._cnt));
     }
     0
 }
@@ -2910,15 +3209,91 @@ pub unsafe extern "win64" fn tmpfile() -> *mut FILE {
     new_stream(fd, &ModeFlags { oflag: O_RDWR | O_BINARY, readable: true, writable: true, write_bom: false, detect_bom: false })
 }
 
+pub unsafe extern "win64" fn tmpfile_s(out: *mut *mut FILE) -> i32 {
+    open_stream_result(out, true, || tmpfile())
+}
+
+// Wine UCRT forwards these spellings to the same stream operations.
+// @exports _fgetchar _fputchar _getwc_nolock _putwc_nolock _fgetwchar _fputwchar
+pub use self::{
+    _fgetwc_nolock as _getwc_nolock, _fputwc_nolock as _putwc_nolock,
+    getchar as _fgetchar, getwchar as _fgetwchar, putchar as _fputchar, putwchar as _fputwchar,
+};
+
+pub unsafe extern "win64" fn getwchar() -> u32 {
+    fgetwc(__acrt_iob_func(0))
+}
+
+pub unsafe extern "win64" fn putwchar(c: u16) -> u32 {
+    fputwc(c, __acrt_iob_func(1))
+}
+
 pub unsafe extern "win64" fn perror(s: *const u8) {
     let msg = super::errno::message(errno::get());
     let line = if s.is_null() || *s == 0 { format!("{msg}\n") } else { format!("{}: {msg}\n", from_ansi(s)) };
     write_stream_bytes(__acrt_iob_func(2) as *mut c_void, line.as_bytes());
 }
 
+// The CRT uses the same stream state for the explicit _nolock entry points.
+// @exports _fclose_nolock _ungetwc_nolock
+pub use self::{fclose as _fclose_nolock, ungetwc as _ungetwc_nolock};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ungetwc_ignores_upper_bits_before_testing_weof() {
+        unsafe {
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            assert_ne!(_setmode(_fileno(fp), O_U16TEXT), -1);
+            assert_eq!(ungetwc(0xdead_0041, fp), 0x41);
+            assert_eq!(_ungetwc_nolock(0xabc0_ffff, fp), WEOF);
+            assert_eq!(fgetwc(fp), 0x41);
+            assert_eq!(fgetwc(fp), WEOF);
+            assert_eq!(fclose(fp), 0);
+        }
+    }
+
+    #[test]
+    fn secure_stream_reads_validate_actual_bytes_and_reset_only_the_buffer() {
+        unsafe extern "win64" fn ignore(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {}
+        unsafe {
+            let mut out = [0x55u8; 10];
+            let ptr = out.as_mut_ptr().add(1).cast::<*mut FILE>();
+            assert_eq!(tmpfile_s(ptr), 0);
+            let fp = ptr.read_unaligned();
+            assert!(!fp.is_null());
+            assert_eq!((out[0], out[9]), (0x55, 0x55));
+            assert_eq!(_putw(0x04030201, fp), 0x04030201);
+            rewind(fp);
+            assert_eq!(_getw(fp), 0x04030201);
+            assert_eq!(_getw(fp), -1);
+            assert_ne!(feof(fp), 0);
+            rewind(fp);
+            let mut bytes = [0xccu8; 6];
+            let dst = bytes.as_mut_ptr().add(1).cast();
+            // The request exceeds capacity. EOF after four bytes is legal.
+            assert_eq!(fread_s(dst, 4, 2, 99, fp), 2);
+            assert_eq!(bytes, [0xcc, 1, 2, 3, 4, 0xcc]);
+            rewind(fp);
+            let old = crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler(
+                ignore as *const () as usize,
+            );
+            errno::set(0);
+            let rc = _fread_nolock_s(dst, 3, 2, 2, fp);
+            let error = errno::get();
+            crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler(old);
+            assert_eq!((rc, error), (0, super::super::errno::ERANGE));
+            assert_eq!(bytes, [0xcc, 0, 0, 0, 4, 0xcc]);
+            assert_eq!(fread(dst, usize::MAX, 2, fp), 0);
+            assert_eq!(errno::get(), EINVAL);
+            assert_eq!(fwrite(dst, 2, usize::MAX, fp), 0);
+            assert_eq!(errno::get(), EINVAL);
+            assert_eq!(fclose(fp), 0);
+        }
+    }
 
     #[test]
     fn file_roundtrip_text_mode() {
@@ -3709,10 +4084,10 @@ mod tests {
             assert_eq!(from_wide(line.as_ptr()), "Hi\n");
             let c0 = fgetwc(f);
             assert_eq!(c0, '世' as u32);
-            assert_eq!(ungetwc(c0, f), c0);
+            assert_eq!(_ungetwc_nolock(c0, f), c0);
             assert!(!fgetws(line.as_mut_ptr(), 32, f).is_null());
             assert_eq!(from_wide(line.as_ptr()), "世界");
-            assert_eq!(fclose(f), 0);
+            assert_eq!(_fclose_nolock(f), 0);
 
             // 3. fopen with ccs=UTF-8 writes UTF-8 BOM + CRLF UTF-8 and reads wide chars back.
             let f = fopen(b"U:\\u8.txt\0".as_ptr(), b"w, ccs=UTF-8\0".as_ptr());
@@ -4240,16 +4615,30 @@ mod tests {
             // freopen + _wfreopen redirect an open FILE* cleanly.
             let p1 = b"U:\\one.txt\0";
             let p2 = b"U:\\two.txt\0";
+            let created = _creat(p1.as_ptr(), 0x180);
+            assert!(created >= 0);
+            assert_eq!(_write(created, b"replace".as_ptr().cast(), 7), 7);
+            assert_eq!(_close(created), 0);
+            let w1: Vec<u16> = "U:\\one.txt\0".encode_utf16().collect();
+            let fd = _wcreat(w1.as_ptr(), 0x180);
+            assert!(fd >= 0);
+            assert_eq!(_close(fd), 0);
+            assert!(std::fs::read(dir.join("one.txt")).unwrap().is_empty());
             let fp = fopen(p1.as_ptr(), b"wb\0".as_ptr());
             assert!(!fp.is_null());
             assert_eq!(fwrite(b"first".as_ptr().cast(), 1, 5, fp), 5);
-            let fp2 = freopen(p2.as_ptr(), b"wb\0".as_ptr(), fp);
+            let mut out = [0xccu8; 10];
+            let slot = out.as_mut_ptr().add(1).cast::<*mut FILE>();
+            assert_eq!(freopen_s(slot, p2.as_ptr(), b"wb\0".as_ptr(), fp), 0);
+            let fp2 = slot.read_unaligned();
             assert_eq!(fp2, fp);
             assert_eq!(fwrite(b"second".as_ptr().cast(), 1, 6, fp2), 6);
             let wp2: Vec<u16> = "U:\\two.txt\0".encode_utf16().collect();
             let wrm: Vec<u16> = "rb\0".encode_utf16().collect();
-            let fp3 = _wfreopen(wp2.as_ptr(), wrm.as_ptr(), fp2);
+            assert_eq!(_wfreopen_s(slot, wp2.as_ptr(), wrm.as_ptr(), fp2), 0);
+            let fp3 = slot.read_unaligned();
             assert_eq!(fp3, fp);
+            assert_eq!((out[0], out[9]), (0xcc, 0xcc));
             let mut rbuf = [0u8; 16];
             let n = fread(rbuf.as_mut_ptr().cast(), 1, 16, fp3);
             assert_eq!(&rbuf[..n], b"second");

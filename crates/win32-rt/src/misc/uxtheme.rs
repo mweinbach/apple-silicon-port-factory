@@ -5,14 +5,24 @@ use crate::types::*;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+mod buffered;
+pub use buffered::animation::{
+    BeginBufferedAnimation, BufferedPaintRenderAnimation, BufferedPaintStopAllAnimations, EndBufferedAnimation,
+};
+// @exports BeginBufferedAnimation BufferedPaintRenderAnimation BufferedPaintStopAllAnimations EndBufferedAnimation
+pub use buffered::{
+    BeginBufferedPaint, BufferedPaintClear, BufferedPaintInit, BufferedPaintSetAlpha,
+    BufferedPaintUnInit, EndBufferedPaint, GetBufferedPaintBits, GetBufferedPaintDC,
+    GetBufferedPaintTargetDC, GetBufferedPaintTargetRect,
+};
+// @exports BeginBufferedPaint BufferedPaintClear BufferedPaintInit BufferedPaintSetAlpha BufferedPaintUnInit
+// @exports EndBufferedPaint GetBufferedPaintBits GetBufferedPaintDC GetBufferedPaintTargetDC GetBufferedPaintTargetRect
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+// Wine 12 dlls/uxtheme/uxtheme.spec. COMCTL32 owns its own ordinals,
+// including #17, which names an unrelated private theme operation here.
 pub static ORDINALS: &[(u16, &str)] = &[
-    (17, "InitCommonControls"),
-    (345, "TaskDialogIndirect"),
-    (410, "SetWindowSubclass"),
-    (411, "GetWindowSubclass"),
-    (412, "RemoveWindowSubclass"),
-    (413, "DefSubclassProc"),
+    (61, "OpenThemeDataEx"),
 ];
 
 const E_HANDLE: HRESULT = 0x8007_0006u32 as i32;
@@ -64,45 +74,174 @@ pub unsafe extern "win64" fn OpenThemeDataForDpi(_hwnd: HWND, _class_list: LPCWS
     0
 }
 
-pub unsafe extern "win64" fn CloseThemeData(htheme: usize) -> HRESULT {
-    if htheme == 0 {
-        E_HANDLE
-    } else {
-        S_OK
-    }
+// Classic theme queries and window properties follow Wine 12.0-rc2
+// dlls/uxtheme/{metric,draw,system}.c, LGPL-2.1-or-later.
+// Copyright 2003 Kevin Koltzau and 2021 Zhiyi Zhang for CodeWeavers.
+const STG_E_INVALIDPARAMETER: HRESULT = 0x8003_0057u32 as HRESULT;
+static THEME_APP_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3);
+
+pub unsafe extern "win64" fn GetThemeAppProperties() -> u32 {
+    THEME_APP_FLAGS.load(std::sync::atomic::Ordering::Acquire)
 }
 
-pub unsafe extern "win64" fn SetWindowTheme(_hwnd: HWND, _sub_app: LPCWSTR, _sub_id: LPCWSTR) -> HRESULT {
+pub unsafe extern "win64" fn SetThemeAppProperties(flags: u32) {
+    THEME_APP_FLAGS.store(flags, std::sync::atomic::Ordering::Release);
+}
+
+pub unsafe extern "win64" fn CloseThemeData(_htheme: usize) -> HRESULT {
+    // OpenThemeData cannot produce a live handle on this classic desktop.
+    E_HANDLE
+}
+
+fn theme_error() -> HRESULT {
+    let e = crate::teb::last_error();
+    if e == 0 { E_FAIL } else { (0x8007_0000 | (e & 0xffff)) as HRESULT }
+}
+
+fn theme_keys() -> &'static [u16; 4] {
+    static KEYS: OnceLock<[u16; 4]> = OnceLock::new();
+    KEYS.get_or_init(|| ["ux_theme", "ux_subapp", "ux_subidlst", "ux_dialogtheme"]
+        .map(crate::kernel32::process::global_add_atom))
+}
+
+// These two window property values own local atom references. Track only
+// references we acquired, independently of guest SetProp/RemoveProp calls.
+fn theme_names() -> &'static Mutex<HashMap<usize, [u16; 2]>> {
+    static NAMES: OnceLock<Mutex<HashMap<usize, [u16; 2]>>> = OnceLock::new();
+    NAMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub unsafe extern "win64" fn GetWindowTheme(hwnd: HWND) -> usize {
+    if hwnd.is_null() {
+        crate::teb::set_last_error(E_HANDLE as u32);
+        return 0;
+    }
+    crate::user32::window::GetPropW(hwnd, theme_keys()[0] as usize as LPCWSTR)
+}
+
+pub unsafe extern "win64" fn SetWindowTheme(hwnd: HWND, sub_app: LPCWSTR, sub_id: LPCWSTR) -> HRESULT {
+    use crate::kernel32::process::{AddAtomW, DeleteAtom};
+    use crate::user32::window;
+    if hwnd.is_null() { return E_HANDLE; }
+    if !window::exists(hwnd as usize) { return 0x8007_0578u32 as HRESULT; }
+    {
+        let mut names = theme_names().lock().unwrap_or_else(|e| e.into_inner());
+        let slot = names.entry(hwnd as usize).or_default();
+        for (i, value) in [sub_app, sub_id].into_iter().enumerate() {
+            let key = theme_keys()[i + 1] as usize as LPCWSTR;
+            let atom = if value.is_null() || value.read_unaligned() == 0 {
+                window::RemovePropW(hwnd, key);
+                0
+            } else {
+                let atom = AddAtomW(value);
+                if atom == 0 { return theme_error(); }
+                if window::SetPropW(hwnd, key, atom as usize) == FALSE {
+                    let err = theme_error();
+                    DeleteAtom(atom);
+                    return err;
+                }
+                atom
+            };
+            let old = std::mem::replace(&mut slot[i], atom);
+            if old != 0 { DeleteAtom(old); }
+        }
+    }
+    crate::user32::message::send_message(hwnd as usize, 0x031a, 0, 0); // WM_THEMECHANGED
     S_OK
 }
 
-pub unsafe extern "win64" fn EnableThemeDialogTexture(hwnd: HWND, _dw_flags: u32) -> HRESULT {
-    if hwnd.is_null() {
-        E_HANDLE
-    } else {
-        S_OK
-    }
+pub unsafe extern "win64" fn EnableThemeDialogTexture(hwnd: HWND, flags: u32) -> HRESULT {
+    use crate::user32::window::{GetPropW, SetPropW};
+    let flags = flags & 0x0f;
+    if flags == 0 { return S_OK; }
+    if hwnd.is_null() { return E_HANDLE; }
+    let key = theme_keys()[3] as usize as LPCWSTR;
+    let value = if flags & 1 != 0 { 1 } else { (GetPropW(hwnd, key) & !1) | flags as usize };
+    if SetPropW(hwnd, key, value) == FALSE { theme_error() } else { S_OK }
+}
+
+pub unsafe extern "win64" fn IsThemeDialogTextureEnabled(hwnd: HWND) -> BOOL {
+    let flags = crate::user32::window::GetPropW(hwnd, theme_keys()[3] as usize as LPCWSTR);
+    (flags != 0 && flags & 1 == 0) as BOOL
 }
 
 pub unsafe extern "win64" fn GetThemeColor(
-    htheme: usize,
-    _part: i32,
-    _state: i32,
-    _prop: i32,
-    color: *mut u32,
+    _htheme: usize, _part: i32, _state: i32, _prop: i32, _color: *mut u32,
 ) -> HRESULT {
-    if htheme == 0 {
-        return E_HANDLE;
-    }
-    if color.is_null() {
-        return E_POINTER;
-    }
-    color.write_unaligned(0x0020_2020);
-    S_OK
+    E_HANDLE
 }
 
 pub unsafe extern "win64" fn GetThemeSysColor(_htheme: usize, color_id: i32) -> u32 {
+    crate::teb::set_last_error(0);
     crate::user32::misc::GetSysColor(color_id)
+}
+
+pub unsafe extern "win64" fn GetThemeSysColorBrush(theme: usize, id: i32) -> usize {
+    // Unlike GetSysColorBrush, uxTheme's result is caller-owned.
+    crate::misc::gdi32::CreateSolidBrush(GetThemeSysColor(theme, id))
+}
+
+pub unsafe extern "win64" fn GetThemeSysSize(theme: usize, id: i32) -> i32 {
+    if theme != 0 {
+        if !matches!(id, 2 | 3 | 30 | 31 | 32 | 33 | 52 | 53 | 54 | 55) {
+            crate::teb::set_last_error(STG_E_INVALIDPARAMETER as u32);
+            return 0;
+        }
+        crate::teb::set_last_error(0);
+    }
+    crate::user32::misc::GetSystemMetrics(id)
+}
+
+pub unsafe extern "win64" fn GetThemeSysBool(_theme: usize, id: i32) -> BOOL {
+    if id != 1001 { // TMT_FLATMENUS
+        crate::teb::set_last_error(STG_E_INVALIDPARAMETER as u32);
+        return FALSE;
+    }
+    crate::teb::set_last_error(0);
+    let mut value = FALSE;
+    crate::user32::misc::SystemParametersInfoW(0x1022, 0, (&mut value as *mut BOOL).cast(), 0);
+    value
+}
+
+pub unsafe extern "win64" fn GetThemeSysFont(_theme: usize, id: i32, out: *mut u8) -> HRESULT {
+    use crate::user32::misc::SystemParametersInfoW;
+    if out.is_null() { return E_POINTER; }
+    if id == 806 { // TMT_ICONTITLEFONT
+        return if SystemParametersInfoW(0x1f, 92, out, 0) == FALSE { theme_error() } else { S_OK };
+    }
+    let offset = match id {
+        801 => 24, 802 => 124, 803 => 224, 804 => 316, 805 => 408,
+        _ => return STG_E_INVALIDPARAMETER,
+    };
+    let mut ncm = [0u8; 504];
+    ncm[..4].copy_from_slice(&504u32.to_le_bytes());
+    if SystemParametersInfoW(0x29, 504, ncm.as_mut_ptr(), 0) == FALSE { return theme_error(); }
+    std::ptr::copy_nonoverlapping(ncm.as_ptr().add(offset), out, 92);
+    S_OK
+}
+
+pub unsafe extern "win64" fn DrawThemeParentBackground(
+    hwnd: HWND, dc: usize, rect: *const crate::user32::RECT,
+) -> HRESULT {
+    use crate::misc::gdi32;
+    use crate::user32::{message::send_message, window, RECT};
+    let parent = window::GetParent(hwnd);
+    if parent.is_null() { return S_OK; }
+    let saved = gdi32::SaveDC(dc);
+    if saved == 0 { return E_HANDLE; }
+    let mut area = RECT::default();
+    if rect.is_null() {
+        window::GetClientRect(hwnd, &mut area);
+    } else {
+        area = rect.read_unaligned();
+        gdi32::IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+    }
+    window::MapWindowPoints(hwnd, parent, (&mut area as *mut RECT).cast(), 2);
+    gdi32::OffsetViewportOrgEx(dc, area.left.wrapping_neg(), area.top.wrapping_neg(), std::ptr::null_mut());
+    send_message(parent as usize, 0x0014, dc, 0); // WM_ERASEBKGND
+    send_message(parent as usize, 0x0318, dc, 4); // WM_PRINTCLIENT, PRF_CLIENT
+    gdi32::RestoreDC(dc, saved);
+    S_OK
 }
 
 pub unsafe extern "win64" fn DrawThemeBackground(
@@ -1571,6 +1710,12 @@ fn master_wndproc_va() -> usize {
 /// Remove any remaining subclass state for a destroyed window (called from
 /// `user32::window::free_window` as well as after `WM_NCDESTROY`).
 pub(crate) fn forget_window_subclasses(hwnd: usize) {
+    buffered::animation::forget_window(hwnd);
+    if let Some(names) = theme_names().lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd) {
+        for value in names {
+            if value != 0 { unsafe { crate::kernel32::process::DeleteAtom(value); } }
+        }
+    }
     subclass_table().lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd);
 }
 
@@ -4100,7 +4245,7 @@ mod tests {
         let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!crate::macos::active(), "unit tests must stay headless");
 
-        // Verify ordinal resolution 410..=413 via comctl32.dll -> uxtheme.dll alias.
+        // COMCTL32 registers its subclass ordinals against the shared handlers.
         assert_eq!(
             crate::lookup_ordinal("comctl32.dll", 410).unwrap() as usize,
             SetWindowSubclass as *const () as usize
@@ -4331,9 +4476,55 @@ mod tests {
 
     #[test]
     fn enable_theme_dialog_texture_validates_hwnd() {
+        use crate::user32::window;
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             assert_eq!(EnableThemeDialogTexture(std::ptr::null_mut(), 0x6), E_HANDLE);
-            assert_eq!(EnableThemeDialogTexture(0x1000usize as HWND, 0x6), S_OK);
+            assert!(EnableThemeDialogTexture(0x1000usize as HWND, 0x6) < 0);
+            let hwnd = window::create_virtual_dialog_hwnd(
+                "ClassicThemeWindow", "", 0, crate::user32::WNDPROC_HANDLE_DEF_WINDOW_W,
+            ) as HWND;
+            assert_eq!(IsThemeDialogTextureEnabled(hwnd), FALSE);
+            assert_eq!(EnableThemeDialogTexture(hwnd, 6), S_OK);
+            assert_eq!(IsThemeDialogTextureEnabled(hwnd), TRUE);
+            assert_eq!(EnableThemeDialogTexture(hwnd, 1), S_OK);
+            assert_eq!(IsThemeDialogTextureEnabled(hwnd), FALSE);
+            let subapp = crate::strings::to_wide_z("WindowThemeSelection");
+            assert_eq!(SetWindowTheme(hwnd, subapp.as_ptr(), std::ptr::null()), S_OK);
+            let atom = crate::kernel32::process::FindAtomW(subapp.as_ptr());
+            assert_ne!(atom, 0);
+            assert_eq!(window::GetPropA(hwnd, b"ux_subapp\0".as_ptr()), atom as usize);
+            assert_eq!(GetWindowTheme(hwnd), 0);
+            assert_eq!(window::DestroyWindow(hwnd), TRUE);
+            assert_eq!(crate::kernel32::process::FindAtomW(subapp.as_ptr()), 0);
+        }
+    }
+
+    #[test]
+    fn unthemed_metrics_use_system_fonts_colors_and_caller_owned_brush() {
+        use crate::misc::gdi32;
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let flags = GetThemeAppProperties();
+            SetThemeAppProperties(5);
+            assert_eq!(GetThemeAppProperties(), 5);
+            SetThemeAppProperties(flags);
+            assert_eq!(GetThemeSysSize(0, 0), crate::user32::misc::GetSystemMetrics(0));
+            assert_eq!(GetThemeSysBool(0, 1001), TRUE);
+            assert_eq!(GetThemeSysBool(0, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), STG_E_INVALIDPARAMETER as u32);
+            let mut buf = [0xccu8; 94];
+            for id in 801..=806 {
+                assert_eq!(GetThemeSysFont(0, id, buf.as_mut_ptr().add(1)), S_OK);
+                assert_eq!((buf[0], buf[93]), (0xcc, 0xcc));
+                assert_ne!(i32::from_le_bytes(buf[1..5].try_into().unwrap()), 0);
+            }
+            assert_eq!(GetThemeSysFont(0, 999, buf.as_mut_ptr().add(1)), STG_E_INVALIDPARAMETER);
+            let brush = GetThemeSysColorBrush(0, 15);
+            assert_ne!(brush, crate::user32::misc::GetSysColorBrush(15));
+            assert_eq!(gdi32::GetObjectType(brush), 2);
+            assert_eq!(gdi32::DeleteObject(brush), TRUE);
+            assert_eq!(gdi32::GetObjectType(brush), 0);
         }
     }
 }

@@ -22,6 +22,8 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INVALID_TASK_NAME: u32 = 1550;
+const ERROR_INVALID_TASK_INDEX: u32 = 1551;
+const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
 
 const RT_PERIOD_NS: u64 = 10_000_000;
 
@@ -47,6 +49,7 @@ pub fn task_class(name: &str) -> Option<Class> {
 struct Reg {
     handle: usize,
     port: u32,
+    owner: std::thread::ThreadId,
     tid: usize,
     task: String,
     class: Class,
@@ -90,6 +93,8 @@ fn apply(port: u32, class: Class, avrt_prio: i32) -> Result<(), i32> {
     }
 }
 
+// Parameter errors follow Wine 12.0-rc2 dlls/avrt/main.c. Task selection and
+// index validation follow the Windows avrt.h contract, implemented natively.
 unsafe fn set_task(task: &str, index: *mut u32) -> HANDLE {
     let Some(mut class) = task_class(task) else {
         log::warn!(target: "audio", "AvSetMmThreadCharacteristics({task:?}): unknown MMCSS task -> ERROR_INVALID_TASK_NAME");
@@ -99,24 +104,42 @@ unsafe fn set_task(task: &str, index: *mut u32) -> HANDLE {
     if class == Class::Realtime && rt_disabled() {
         class = Class::Boost(2);
     }
-    if !index.is_null() && *index == 0 {
-        *index = NEXT_TASK_INDEX.fetch_add(1, Ordering::Relaxed);
+    if index.is_null() {
+        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+        return std::ptr::null_mut();
+    }
+    let requested = index.read_unaligned();
+    // The process issues contiguous indices starting at 1. An issued index
+    // remains available to later calls even after its first thread reverts.
+    if requested >= NEXT_TASK_INDEX.load(Ordering::Acquire) {
+        crate::teb::set_last_error(ERROR_INVALID_TASK_INDEX);
+        return std::ptr::null_mut();
     }
     let port = sched::current_port();
     let tid = crate::thread::current_thread_object().map(|t| t.tid.load(Ordering::Relaxed)).unwrap_or(0);
     match apply(port, class, 0) {
         Ok(()) => log::info!(target: "audio", "AvSetMmThreadCharacteristics({task:?}) on tid 0x{tid:x} -> {class:?}{}", if class == Class::Realtime { " (Mach time-constraint 10/7.5/10 ms)" } else { "" }),
-        // Still succeed: the thread runs, just without the boost.
-        Err(kr) => log::warn!(target: "audio", "AvSetMmThreadCharacteristics({task:?}) on tid 0x{tid:x}: thread_policy_set failed (kern_return {kr})"),
+        Err(kr) => {
+            log::warn!(target: "audio", "AvSetMmThreadCharacteristics({task:?}) on tid 0x{tid:x}: thread_policy_set failed (kern_return {kr})");
+            #[cfg(target_vendor = "apple")]
+            sched::apply_self_qos(current_win_priority());
+            crate::teb::set_last_error(ERROR_PRIVILEGE_NOT_HELD);
+            return std::ptr::null_mut();
+        }
+    }
+    if requested == 0 {
+        index.write_unaligned(NEXT_TASK_INDEX.fetch_add(1, Ordering::AcqRel));
     }
     let handle = 0x4176_7274_0000usize + 4 * (NEXT_HANDLE.fetch_add(1, Ordering::Relaxed) + 1);
-    REGS.lock().unwrap().push(Reg { handle, port, tid, task: task.to_string(), class });
+    REGS.lock().unwrap().push(Reg {
+        handle, port, owner: std::thread::current().id(), tid, task: task.to_string(), class,
+    });
     handle as HANDLE
 }
 
 pub unsafe extern "win64" fn AvSetMmThreadCharacteristicsA(task: LPCSTR, index: *mut u32) -> HANDLE {
     if task.is_null() {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        crate::teb::set_last_error(ERROR_INVALID_TASK_NAME);
         return std::ptr::null_mut();
     }
     set_task(&from_ansi(task), index)
@@ -124,25 +147,61 @@ pub unsafe extern "win64" fn AvSetMmThreadCharacteristicsA(task: LPCSTR, index: 
 
 pub unsafe extern "win64" fn AvSetMmThreadCharacteristicsW(task: LPCWSTR, index: *mut u32) -> HANDLE {
     if task.is_null() {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        crate::teb::set_last_error(ERROR_INVALID_TASK_NAME);
         return std::ptr::null_mut();
     }
     set_task(&from_wide(task), index)
 }
 
-/// Joins the first task (we have no per-task capacity limits to arbitrate).
-pub unsafe extern "win64" fn AvSetMmMaxThreadCharacteristicsA(first: LPCSTR, _second: LPCSTR, index: *mut u32) -> HANDLE {
-    AvSetMmThreadCharacteristicsA(first, index)
+// AvSetMmMaxThreadCharacteristics selects the highest priority requested
+// class. Invalid task names fail before changing the calling thread's policy.
+fn higher_priority_task<'a>(first: &'a str, second: &'a str) -> Option<&'a str> {
+    let rank = |c| match c {
+        Class::Realtime => i32::MAX,
+        Class::Boost(priority) => priority,
+    };
+    if rank(task_class(second)?) > rank(task_class(first)?) {
+        Some(second)
+    } else {
+        Some(first)
+    }
 }
 
-pub unsafe extern "win64" fn AvSetMmMaxThreadCharacteristicsW(first: LPCWSTR, _second: LPCWSTR, index: *mut u32) -> HANDLE {
-    AvSetMmThreadCharacteristicsW(first, index)
+unsafe fn set_max(first: &str, second: &str, index: *mut u32) -> HANDLE {
+    match higher_priority_task(first, second) {
+        Some(task) => set_task(task, index),
+        None => {
+            crate::teb::set_last_error(ERROR_INVALID_TASK_NAME);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+pub unsafe extern "win64" fn AvSetMmMaxThreadCharacteristicsA(
+    first: LPCSTR, second: LPCSTR, index: *mut u32,
+) -> HANDLE {
+    if first.is_null() || second.is_null() {
+        crate::teb::set_last_error(ERROR_INVALID_TASK_NAME);
+        return std::ptr::null_mut();
+    }
+    set_max(&from_ansi(first), &from_ansi(second), index)
+}
+
+pub unsafe extern "win64" fn AvSetMmMaxThreadCharacteristicsW(
+    first: LPCWSTR, second: LPCWSTR, index: *mut u32,
+) -> HANDLE {
+    if first.is_null() || second.is_null() {
+        crate::teb::set_last_error(ERROR_INVALID_TASK_NAME);
+        return std::ptr::null_mut();
+    }
+    set_max(&from_wide(first), &from_wide(second), index)
 }
 
 pub unsafe extern "win64" fn AvRevertMmThreadCharacteristics(h: HANDLE) -> BOOL {
     let reg = {
         let mut g = REGS.lock().unwrap();
-        g.iter().position(|r| r.handle == h as usize).map(|i| g.remove(i))
+        let owner = std::thread::current().id();
+        g.iter().position(|r| r.handle == h as usize && r.owner == owner).map(|i| g.remove(i))
     };
     let Some(r) = reg else {
         crate::teb::set_last_error(ERROR_INVALID_HANDLE);
@@ -154,15 +213,7 @@ pub unsafe extern "win64" fn AvRevertMmThreadCharacteristics(h: HANDLE) -> BOOL 
         }
     }
     #[cfg(target_vendor = "apple")]
-    {
-        if r.port == sched::current_port() {
-            sched::apply_self_qos(current_win_priority());
-        } else if r.tid != 0 {
-            if let Some(t) = crate::thread::find_by_tid(r.tid as u32) {
-                let _ = sched::apply_win_priority(&t, t.priority.load(Ordering::Acquire));
-            }
-        }
-    }
+    sched::apply_self_qos(current_win_priority());
     #[cfg(not(target_vendor = "apple"))]
     {
         let _ = sched::set_importance(r.port, sched::importance_for(current_win_priority()));
@@ -200,7 +251,7 @@ pub unsafe extern "win64" fn AvQuerySystemResponsiveness(h: HANDLE, out: *mut u3
         crate::teb::set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    *out = 20;
+    out.write_unaligned(20);
     TRUE
 }
 
@@ -214,6 +265,52 @@ mod tests {
         assert_eq!(task_class("audio"), Some(Class::Realtime));
         assert_eq!(task_class("Games"), Some(Class::Boost(2)));
         assert_eq!(task_class("Nope"), None);
+    }
+
+    #[test]
+    fn max_tasks_validate_both_names_and_index_before_registration() {
+        assert_eq!(higher_priority_task("Window Manager", "Audio"), Some("Audio"));
+        assert_eq!(higher_priority_task("Pro Audio", "Games"), Some("Pro Audio"));
+        assert_eq!(higher_priority_task("Games", "invalid"), None);
+        unsafe {
+            let mut idx = u32::MAX;
+            let games = b"Games\0";
+            assert!(AvSetMmThreadCharacteristicsA(games.as_ptr(), &mut idx).is_null());
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_TASK_INDEX);
+            assert_eq!(idx, u32::MAX);
+            assert!(AvSetMmThreadCharacteristicsW(std::ptr::null(), &mut idx).is_null());
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_TASK_NAME);
+            assert!(AvSetMmThreadCharacteristicsA(games.as_ptr(), std::ptr::null_mut()).is_null());
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+            assert!(AvSetMmMaxThreadCharacteristicsA(games.as_ptr(), b"invalid\0".as_ptr(), &mut idx).is_null());
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_TASK_NAME);
+        }
+    }
+
+    #[test]
+    fn max_tasks_use_unaligned_outputs_and_revert_only_on_the_owner() {
+        std::thread::spawn(|| unsafe {
+            let mut bytes = [0x55u8; 10];
+            let idx = bytes.as_mut_ptr().add(1).cast::<u32>();
+            idx.write_unaligned(0);
+            let first = to_wide_z("Window Manager");
+            let second = to_wide_z("Games");
+            let h = AvSetMmMaxThreadCharacteristicsW(first.as_ptr(), second.as_ptr(), idx);
+            assert!(!h.is_null());
+            let issued = idx.read_unaligned();
+            assert_ne!(issued, 0);
+            let raw = h as usize;
+            let other = std::thread::spawn(move || AvRevertMmThreadCharacteristics(raw as HANDLE));
+            assert_eq!(other.join().unwrap(), FALSE);
+            assert_eq!(AvQuerySystemResponsiveness(h, idx.add(1)), TRUE);
+            assert_eq!(idx.add(1).read_unaligned(), 20);
+            assert_eq!(AvRevertMmThreadCharacteristics(h), TRUE);
+            let h = AvSetMmThreadCharacteristicsW(second.as_ptr(), idx);
+            assert!(!h.is_null());
+            assert_eq!(idx.read_unaligned(), issued);
+            assert_eq!(AvRevertMmThreadCharacteristics(h), TRUE);
+            assert_eq!((bytes[0], bytes[9]), (0x55, 0x55));
+        }).join().unwrap();
     }
 
     #[test]

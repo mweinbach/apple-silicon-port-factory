@@ -115,12 +115,12 @@ const DEVPKEY_DEVICE_INSTANCEID_FMTID: [u8; 16] =
     [0xC8, 0x4F, 0xC3, 0x78, 0x4A, 0x10, 0xCA, 0x4A, 0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x99, 0x6E, 0x57];
 const DEVPKEY_DEVICE_INSTANCEID_PID: u32 = 256;
 
-/// DEVPKEY_DeviceInterface_Enabled (pid 2) and DEVPKEY_DeviceInterface_ClassGuid (pid 3)
+/// DEVPKEY_DeviceInterface_Enabled (pid 3) and DEVPKEY_DeviceInterface_ClassGuid (pid 4)
 /// {026E516E-B814-414B-83CD-856D6FEF4822}.
 const DEVPKEY_DEVICEINTERFACE_FMTID: [u8; 16] =
     [0x6E, 0x51, 0x6E, 0x02, 0x14, 0xB8, 0x4B, 0x41, 0x83, 0xCD, 0x85, 0x6D, 0x6F, 0xEF, 0x48, 0x22];
-const DEVPKEY_DEVICEINTERFACE_ENABLED_PID: u32 = 2;
-const DEVPKEY_DEVICEINTERFACE_CLASSGUID_PID: u32 = 3;
+const DEVPKEY_DEVICEINTERFACE_ENABLED_PID: u32 = 3;
+const DEVPKEY_DEVICEINTERFACE_CLASSGUID_PID: u32 = 4;
 
 const SONY_VID: u16 = 0x054C;
 const DUALSENSE_PID: u16 = 0x0CE6;
@@ -854,65 +854,7 @@ pub unsafe extern "win64" fn SetupDiGetDevicePropertyW(
     required: *mut u32,
     flags: u32,
 ) -> BOOL {
-    if flags != 0 {
-        set_err(ERROR_INVALID_FLAGS);
-        return FALSE;
-    }
-    if prop_key.is_null() {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let Some(di) = devinfo_index(devinfo) else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let Some(fmtid) = read_guid(prop_key) else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let pid = (prop_key.add(16) as *const u32).read_unaligned();
-    let Some(res) = with_set(set, |s| {
-        let Some(entry) = s.devices.get(di) else {
-            return Err(ERROR_INVALID_PARAMETER);
-        };
-        if fmtid == DEVPKEY_DEVICE_CONTAINERID_FMTID && pid == DEVPKEY_DEVICE_CONTAINERID_PID {
-            Ok(Some(device_container_guid(entry)))
-        } else {
-            Ok(None)
-        }
-    }) else {
-        set_err(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    match res {
-        Ok(Some(guid)) => {
-            let bytes = guid_to_bytes(&guid);
-            if !prop_type.is_null() {
-                std::ptr::write_unaligned(prop_type, DEVPROP_TYPE_GUID);
-            }
-            if !required.is_null() {
-                std::ptr::write_unaligned(required, 16);
-            }
-            if buf.is_null() || size < 16 {
-                set_err(ERROR_INSUFFICIENT_BUFFER);
-                return FALSE;
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, 16);
-            set_err(0);
-            TRUE
-        }
-        Ok(None) => {
-            if !required.is_null() {
-                std::ptr::write_unaligned(required, 0);
-            }
-            set_err(ERROR_NOT_FOUND);
-            FALSE
-        }
-        Err(e) => {
-            set_err(e);
-            FALSE
-        }
-    }
+    cfgmgr::setup_property(set, devinfo, prop_key, prop_type, buf, size, required, flags, false)
 }
 
 pub unsafe extern "win64" fn SetupDiOpenDeviceInterfaceW(
@@ -991,83 +933,7 @@ pub unsafe extern "win64" fn SetupDiGetDeviceInterfacePropertyW(
     required: *mut u32,
     flags: u32,
 ) -> BOOL {
-    if flags != 0 {
-        set_err(ERROR_INVALID_FLAGS);
-        return FALSE;
-    }
-    if prop_key.is_null() {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let Some(di) = devinfo_index(iface) else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let Some(fmtid) = read_guid(prop_key) else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let pid = (prop_key.add(16) as *const u32).read_unaligned();
-    let Some(res) = with_set(set, |s| {
-        let Some(entry) = s.devices.get(di) else {
-            return Err(ERROR_INVALID_PARAMETER);
-        };
-        if fmtid == DEVPKEY_DEVICE_CONTAINERID_FMTID && pid == DEVPKEY_DEVICE_CONTAINERID_PID {
-            Ok(Some((
-                DEVPROP_TYPE_GUID,
-                guid_to_bytes(&device_container_guid(entry)).to_vec(),
-            )))
-        } else if fmtid == DEVPKEY_DEVICEINTERFACE_FMTID
-            && pid == DEVPKEY_DEVICEINTERFACE_CLASSGUID_PID
-        {
-            Ok(Some((DEVPROP_TYPE_GUID, entry.interface_guid().to_vec())))
-        } else if fmtid == DEVPKEY_DEVICEINTERFACE_FMTID
-            && pid == DEVPKEY_DEVICEINTERFACE_ENABLED_PID
-        {
-            Ok(Some((DEVPROP_TYPE_BOOLEAN, vec![0xFFu8])))
-        } else if fmtid == DEVPKEY_DEVICE_INSTANCEID_FMTID && pid == DEVPKEY_DEVICE_INSTANCEID_PID
-        {
-            let s_id = entry.instance_id();
-            let mut bytes = Vec::with_capacity((s_id.len() + 1) * 2);
-            for u in s_id.encode_utf16().chain(std::iter::once(0u16)) {
-                bytes.extend_from_slice(&u.to_le_bytes());
-            }
-            Ok(Some((DEVPROP_TYPE_STRING, bytes)))
-        } else {
-            Ok(None)
-        }
-    }) else {
-        set_err(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    match res {
-        Ok(Some((ty, data))) => {
-            let need = data.len() as u32;
-            if !prop_type.is_null() {
-                std::ptr::write_unaligned(prop_type, ty);
-            }
-            if !required.is_null() {
-                std::ptr::write_unaligned(required, need);
-            }
-            if buf.is_null() || size < need {
-                set_err(ERROR_INSUFFICIENT_BUFFER);
-                return FALSE;
-            }
-            std::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
-            TRUE
-        }
-        Ok(None) => {
-            if !required.is_null() {
-                std::ptr::write_unaligned(required, 0);
-            }
-            set_err(ERROR_NOT_FOUND);
-            FALSE
-        }
-        Err(e) => {
-            set_err(e);
-            FALSE
-        }
-    }
+    cfgmgr::setup_property(set, iface, prop_key, prop_type, buf, size, required, flags, true)
 }
 
 pub unsafe extern "win64" fn SetupGetInfDriverStoreLocationW(
@@ -1188,94 +1054,121 @@ pub unsafe extern "win64" fn SetupDiGetDriverInfoDetailW(
     SetupDiGetDriverInfoDetailA(set, devinfo, drv_data, detail, detail_size, required)
 }
 
-pub unsafe extern "win64" fn CM_Get_Device_ID_List_SizeW(
-    len: *mut u32,
-    _filter: LPCWSTR,
-    _flags: u32,
-) -> u32 {
-    if !len.is_null() {
-        *len = 2;
-    }
-    0 // CR_SUCCESS
-}
+mod cfgmgr;
+pub use cfgmgr::{
+    CM_Get_Version_Ex, CM_Is_Version_Available, CM_Is_Version_Available_Ex,
+    CM_Get_Class_NameA, CM_Get_Class_Name_ExA,
+    CM_Get_Class_NameW, CM_Get_Class_Name_ExW,
+    CM_Get_Child, CM_Get_Child_Ex,
+    CM_Get_Parent, CM_Get_Parent_Ex,
+    CM_Get_Sibling, CM_Get_Sibling_Ex,
+    CM_Get_Depth, CM_Get_Depth_Ex,
+    CM_Get_DevNode_Status, CM_Get_DevNode_Status_Ex,
+    CM_MapCrToWin32Err, CM_Get_Version,
+    CM_Enumerate_Classes, CM_Enumerate_Classes_Ex,
+    CM_Get_Class_Key_NameA, CM_Get_Class_Key_Name_ExA,
+    CM_Get_Class_Key_NameW, CM_Get_Class_Key_Name_ExW,
+    CM_Locate_DevNodeA, CM_Locate_DevNode_ExA,
+    CM_Locate_DevNodeW, CM_Locate_DevNode_ExW,
+    CM_Get_Device_ID_Size, CM_Get_Device_ID_Size_Ex,
+    CM_Get_Device_IDA, CM_Get_Device_ID_ExA,
+    CM_Get_Device_IDW, CM_Get_Device_ID_ExW,
+    CM_Get_Device_ID_List_SizeA, CM_Get_Device_ID_List_Size_ExA,
+    CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_List_Size_ExW,
+    CM_Get_Device_ID_ListA, CM_Get_Device_ID_List_ExA,
+    CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_ExW,
+    CM_Get_Device_Interface_List_SizeA, CM_Get_Device_Interface_List_Size_ExA,
+    CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_List_Size_ExW,
+    CM_Get_Device_Interface_ListA, CM_Get_Device_Interface_List_ExA,
+    CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_ExW,
+    CM_Enumerate_EnumeratorsA, CM_Enumerate_Enumerators_ExA,
+    CM_Enumerate_EnumeratorsW, CM_Enumerate_Enumerators_ExW,
+    CM_Get_DevNode_Registry_PropertyA, CM_Get_DevNode_Registry_Property_ExA,
+    CM_Get_DevNode_Registry_PropertyW, CM_Get_DevNode_Registry_Property_ExW,
+    CM_Get_DevNode_PropertyW, CM_Get_DevNode_Property_ExW,
+    CM_Get_DevNode_Property_Keys, CM_Get_DevNode_Property_Keys_Ex,
+    CM_Get_Device_Interface_PropertyW, CM_Get_Device_Interface_Property_ExW,
+    CM_Get_Device_Interface_Property_KeysW, CM_Get_Device_Interface_Property_Keys_ExW,
+    SetupDiGetDevicePropertyKeys, SetupDiGetDeviceInterfacePropertyKeys,
+    SetupDiOpenDeviceInterfaceA, SetupDiBuildClassInfoList,
+    SetupDiClassNameFromGuidA, SetupDiClassNameFromGuidW,
+    SetupDiClassNameFromGuidExA, SetupDiClassNameFromGuidExW,
+    SetupDiClassGuidsFromNameExA, SetupDiClassGuidsFromNameExW,
+    SetupDiBuildClassInfoListExA, SetupDiBuildClassInfoListExW,
+};
 
-pub unsafe extern "win64" fn CM_Get_Device_ID_ListW(
-    _filter: LPCWSTR,
-    buffer: LPWSTR,
-    buffer_len: u32,
-    _flags: u32,
-) -> u32 {
-    if !buffer.is_null() && buffer_len >= 2 {
-        *buffer = 0;
-        *buffer.add(1) = 0;
-    }
-    0 // CR_SUCCESS
-}
+// @exports CM_MapCrToWin32Err CM_Get_Version
+// @exports CM_Get_Version_Ex CM_Is_Version_Available CM_Is_Version_Available_Ex
+// @exports CM_Get_Class_NameA CM_Get_Class_Name_ExA
+// @exports CM_Get_Class_NameW CM_Get_Class_Name_ExW
+// @exports CM_Get_Child CM_Get_Child_Ex
+// @exports CM_Get_Parent CM_Get_Parent_Ex
+// @exports CM_Get_Sibling CM_Get_Sibling_Ex
+// @exports CM_Get_Depth CM_Get_Depth_Ex
+// @exports CM_Get_DevNode_Status CM_Get_DevNode_Status_Ex
+// @exports CM_Enumerate_Classes CM_Enumerate_Classes_Ex
+// @exports CM_Get_Class_Key_NameA CM_Get_Class_Key_Name_ExA
+// @exports CM_Get_Class_Key_NameW CM_Get_Class_Key_Name_ExW
+// @exports CM_Locate_DevNodeA CM_Locate_DevNode_ExA
+// @exports CM_Locate_DevNodeW CM_Locate_DevNode_ExW
+// @exports CM_Get_Device_ID_Size CM_Get_Device_ID_Size_Ex
+// @exports CM_Get_Device_IDA CM_Get_Device_ID_ExA
+// @exports CM_Get_Device_IDW CM_Get_Device_ID_ExW
+// @exports CM_Get_Device_ID_List_SizeA CM_Get_Device_ID_List_Size_ExA
+// @exports CM_Get_Device_ID_List_SizeW CM_Get_Device_ID_List_Size_ExW
+// @exports CM_Get_Device_ID_ListA CM_Get_Device_ID_List_ExA
+// @exports CM_Get_Device_ID_ListW CM_Get_Device_ID_List_ExW
+// @exports CM_Get_Device_Interface_List_SizeA CM_Get_Device_Interface_List_Size_ExA
+// @exports CM_Get_Device_Interface_List_SizeW CM_Get_Device_Interface_List_Size_ExW
+// @exports CM_Get_Device_Interface_ListA CM_Get_Device_Interface_List_ExA
+// @exports CM_Get_Device_Interface_ListW CM_Get_Device_Interface_List_ExW
+// @exports CM_Enumerate_EnumeratorsA CM_Enumerate_Enumerators_ExA
+// @exports CM_Enumerate_EnumeratorsW CM_Enumerate_Enumerators_ExW
+// @exports CM_Get_DevNode_Registry_PropertyA CM_Get_DevNode_Registry_Property_ExA
+// @exports CM_Get_DevNode_Registry_PropertyW CM_Get_DevNode_Registry_Property_ExW
+// @exports CM_Get_DevNode_PropertyW CM_Get_DevNode_Property_ExW
+// @exports CM_Get_DevNode_Property_Keys CM_Get_DevNode_Property_Keys_Ex
+// @exports CM_Get_Device_Interface_PropertyW CM_Get_Device_Interface_Property_ExW
+// @exports CM_Get_Device_Interface_Property_KeysW CM_Get_Device_Interface_Property_Keys_ExW
+// @exports SetupDiGetDevicePropertyKeys SetupDiGetDeviceInterfacePropertyKeys
+// @exports SetupDiOpenDeviceInterfaceA SetupDiBuildClassInfoList
+// @exports SetupDiClassNameFromGuidA SetupDiClassNameFromGuidW
+// @exports SetupDiClassNameFromGuidExA SetupDiClassNameFromGuidExW
+// @exports SetupDiClassGuidsFromNameExA SetupDiClassGuidsFromNameExW
+// @exports SetupDiBuildClassInfoListExA SetupDiBuildClassInfoListExW
 
-pub unsafe extern "win64" fn CM_Locate_DevNodeW(
-    dev_inst: *mut u32,
-    _device_id: LPCWSTR,
-    _flags: u32,
-) -> u32 {
-    if !dev_inst.is_null() {
-        *dev_inst = 1;
-    }
-    0 // CR_SUCCESS
-}
-
-pub unsafe extern "win64" fn CM_Get_DevNode_PropertyW(
-    dev_inst: u32,
-    prop_key: *const u8,
-    prop_type: *mut u32,
-    buf: *mut u8,
-    len: *mut u32,
-    flags: u32,
-) -> u32 {
-    if flags != 0 {
-        return 0x04; // CR_INVALID_FLAG
-    }
-    if prop_key.is_null() || len.is_null() {
-        return 0x03; // CR_INVALID_POINTER
-    }
-    let Some(fmtid) = read_guid(prop_key) else {
-        return 0x03;
-    };
-    let pid = (prop_key.add(16) as *const u32).read_unaligned();
-    if fmtid == DEVPKEY_DEVICE_CONTAINERID_FMTID && pid == DEVPKEY_DEVICE_CONTAINERID_PID {
-        let maybe_guid = if dev_inst == DISPLAY_DEVINST {
-            Some(INTERNAL_CONTAINER_GUID)
-        } else {
-            let devs = hid::devices();
-            devs.iter().position(|d| d.inst == dev_inst).map(|di| {
-                let slot = devs[..di].iter().filter(|other| is_dualsense_usb(other)).count() as u32;
-                hid_container_guid(&devs[di], slot)
-            })
-        };
-        if let Some(guid) = maybe_guid {
-            let bytes = guid_to_bytes(&guid);
-            if !prop_type.is_null() {
-                std::ptr::write_unaligned(prop_type, DEVPROP_TYPE_GUID);
-            }
-            let cap = std::ptr::read_unaligned(len);
-            std::ptr::write_unaligned(len, 16);
-            if buf.is_null() || cap < 16 {
-                return 0x1A; // CR_BUFFER_SMALL
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, 16);
-            return 0; // CR_SUCCESS
-        }
-    }
-    std::ptr::write_unaligned(len, 0);
-    0x25 // CR_NO_SUCH_VALUE
-}
-
-pub unsafe extern "win64" fn CM_MapCrToWin32Err(cr: u32, default_err: u32) -> u32 {
-    if cr == 0 {
-        0
-    } else {
-        default_err
-    }
-}
+mod inf;
+pub use inf::{
+    SetupCloseInfFile, SetupDiGetActualSectionToInstallA, SetupDiGetActualSectionToInstallExA,
+    SetupDiGetActualSectionToInstallExW, SetupDiGetActualSectionToInstallW, SetupDiGetINFClassA,
+    SetupDiGetINFClassW, SetupEnumInfSectionsA, SetupEnumInfSectionsW, SetupFindFirstLineA, SetupFindFirstLineW,
+    SetupFindNextLine, SetupFindNextMatchLineA, SetupFindNextMatchLineW, SetupGetBinaryField, SetupGetFieldCount,
+    SetupGetInfFileListA, SetupGetInfFileListW, SetupGetInfInformationA, SetupGetInfInformationW,
+    SetupGetIntField, SetupGetLineByIndexA, SetupGetLineByIndexW, SetupGetLineCountA, SetupGetLineCountW,
+    SetupGetLineTextA, SetupGetLineTextW, SetupGetMultiSzFieldA, SetupGetMultiSzFieldW,
+    SetupGetSourceFileLocationA, SetupGetSourceFileLocationW, SetupGetSourceFileSizeA, SetupGetSourceFileSizeW,
+    SetupGetSourceInfoA, SetupGetSourceInfoW, SetupGetStringFieldA, SetupGetStringFieldW, SetupGetTargetPathA,
+    SetupGetTargetPathW, SetupOpenAppendInfFileA, SetupOpenAppendInfFileW, SetupOpenInfFileA, SetupOpenInfFileW,
+    SetupOpenMasterInf, SetupQueryInfFileInformationA, SetupQueryInfFileInformationW,
+    SetupQueryInfOriginalFileInformationA, SetupQueryInfOriginalFileInformationW,
+    SetupQueryInfVersionInformationA, SetupQueryInfVersionInformationW, SetupSetDirectoryIdA,
+    SetupSetDirectoryIdW, pSetupGetField,
+};
+// @exports SetupCloseInfFile SetupDiGetActualSectionToInstallA SetupDiGetActualSectionToInstallExA
+// @exports SetupDiGetActualSectionToInstallExW SetupDiGetActualSectionToInstallW SetupDiGetINFClassA
+// @exports SetupDiGetINFClassW SetupEnumInfSectionsA SetupEnumInfSectionsW SetupFindFirstLineA
+// @exports SetupFindFirstLineW SetupFindNextLine SetupFindNextMatchLineA SetupFindNextMatchLineW
+// @exports SetupGetBinaryField SetupGetFieldCount SetupGetInfFileListA SetupGetInfFileListW
+// @exports SetupGetInfInformationA SetupGetInfInformationW SetupGetIntField SetupGetLineByIndexA
+// @exports SetupGetLineByIndexW SetupGetLineCountA SetupGetLineCountW SetupGetLineTextA SetupGetLineTextW
+// @exports SetupGetMultiSzFieldA SetupGetMultiSzFieldW SetupGetSourceFileLocationA SetupGetSourceFileLocationW
+// @exports SetupGetSourceFileSizeA SetupGetSourceFileSizeW SetupGetSourceInfoA SetupGetSourceInfoW
+// @exports SetupGetStringFieldA SetupGetStringFieldW SetupGetTargetPathA SetupGetTargetPathW
+// @exports SetupOpenAppendInfFileA SetupOpenAppendInfFileW SetupOpenInfFileA SetupOpenInfFileW
+// @exports SetupOpenMasterInf SetupQueryInfFileInformationA SetupQueryInfFileInformationW
+// @exports SetupQueryInfOriginalFileInformationA SetupQueryInfOriginalFileInformationW
+// @exports SetupQueryInfVersionInformationA SetupQueryInfVersionInformationW SetupSetDirectoryIdA
+// @exports SetupSetDirectoryIdW pSetupGetField
 
 #[cfg(test)]
 mod tests {

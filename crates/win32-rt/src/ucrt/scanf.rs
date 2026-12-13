@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 
 const SECURE: u64 = 1;
-const LEGACY_WIDE: u64 = 2;
+pub(crate) const LEGACY_WIDE: u64 = 2;
 const WEOF: u32 = 0xFFFF;
 
 struct StreamBuf {

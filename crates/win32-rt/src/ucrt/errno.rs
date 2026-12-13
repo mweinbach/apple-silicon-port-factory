@@ -116,7 +116,7 @@ pub unsafe extern "win64" fn _get_errno(out: *mut i32) -> i32 {
     if out.is_null() {
         return EINVAL;
     }
-    *out = get();
+    out.write_unaligned(get());
     0
 }
 pub unsafe extern "win64" fn _set_errno(v: i32) -> i32 {
@@ -127,7 +127,7 @@ pub unsafe extern "win64" fn _get_doserrno(out: *mut u32) -> i32 {
     if out.is_null() {
         return EINVAL;
     }
-    *out = DOSERRNO.with(|c| c.get());
+    out.write_unaligned(DOSERRNO.with(|c| c.get()));
     0
 }
 pub unsafe extern "win64" fn _set_doserrno(v: u32) -> i32 {
@@ -135,7 +135,7 @@ pub unsafe extern "win64" fn _set_doserrno(v: u32) -> i32 {
     0
 }
 
-pub const MESSAGES: [&str; 43] = [
+pub const MESSAGES: [&str; 44] = [
     "No error",
     "Operation not permitted",
     "No such file or directory",
@@ -179,6 +179,7 @@ pub const MESSAGES: [&str; 43] = [
     "Function not implemented",
     "Directory not empty",
     "Illegal byte sequence",
+    "Unknown error", // __sys_nerr is the index of the catch-all entry.
 ];
 
 pub fn message(e: i32) -> &'static str {
@@ -189,10 +190,10 @@ pub fn message(e: i32) -> &'static str {
     }
 }
 
-fn errlist() -> &'static [usize; 43] {
-    static L: std::sync::OnceLock<[usize; 43]> = std::sync::OnceLock::new();
+fn errlist() -> &'static [usize; 44] {
+    static L: std::sync::OnceLock<[usize; 44]> = std::sync::OnceLock::new();
     L.get_or_init(|| {
-        let mut a = [0usize; 43];
+        let mut a = [0usize; 44];
         for (i, m) in MESSAGES.iter().enumerate() {
             a[i] = crate::strings::leak_ansi_z(m) as usize;
         }
@@ -208,28 +209,149 @@ pub unsafe extern "win64" fn __sys_nerr() -> *const i32 {
     &N
 }
 
+// Wine 12.0-rc2 dlls/msvcrt/errno.c, Copyright 2000 Jon Griffiths.
+// LGPL-2.1-or-later. The narrow and wide forms have independent TLS storage.
+// Build into a temporary first: the caller may use the previous result as prefix.
+thread_local! {
+    static NARROW_MESSAGE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WIDE_MESSAGE: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub unsafe extern "win64" fn strerror(e: i32) -> *const u8 {
-    errlist().get(e as usize).copied().unwrap_or_else(|| errlist()[15]) as *const u8
+    NARROW_MESSAGE.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.extend_from_slice(message(e).as_bytes());
+        buf.push(0);
+        buf.as_ptr()
+    })
 }
 
 pub unsafe extern "win64" fn strerror_s(buf: *mut u8, n: usize, e: i32) -> i32 {
     if buf.is_null() || n == 0 {
+        set(EINVAL);
         return EINVAL;
     }
     crate::strings::write_ansi_trunc(message(e), buf, n);
     0
 }
 
+pub unsafe extern "win64" fn _strerror(prefix: *const u8) -> *mut u8 {
+    let mut text = Vec::new();
+    if !prefix.is_null() && *prefix != 0 {
+        text.extend_from_slice(crate::strings::cstr_slice(prefix));
+        text.extend_from_slice(b": ");
+    }
+    text.extend_from_slice(message(get()).as_bytes());
+    text.extend_from_slice(b"\n\0");
+    NARROW_MESSAGE.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        *buf = text;
+        buf.as_mut_ptr()
+    })
+}
+
 pub unsafe extern "win64" fn _wcserror(e: i32) -> *const u16 {
-    static W: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
-    let v = W.get_or_init(|| MESSAGES.iter().map(|m| crate::strings::leak_wide_z(m) as usize).collect());
-    v.get(e as usize).copied().unwrap_or(v[15]) as *const u16
+    WIDE_MESSAGE.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.extend(message(e).encode_utf16());
+        buf.push(0);
+        buf.as_ptr()
+    })
 }
 
 pub unsafe extern "win64" fn _wcserror_s(buf: *mut u16, n: usize, e: i32) -> i32 {
     if buf.is_null() || n == 0 {
+        set(EINVAL);
+        super::runtime::invalid_parameter("_wcserror_s: invalid buffer");
         return EINVAL;
     }
-    crate::strings::write_wide_trunc(message(e), buf, n);
+    let mut len = 0;
+    for unit in message(e).encode_utf16().take(n - 1) {
+        buf.add(len).write_unaligned(unit);
+        len += 1;
+    }
+    buf.add(len).write_unaligned(0);
     0
+}
+
+unsafe fn prefixed_error(prefix: *const u16) -> Vec<u16> {
+    let mut text = Vec::new();
+    if !prefix.is_null() && prefix.read_unaligned() != 0 {
+        loop {
+            let unit = prefix.add(text.len()).read_unaligned();
+            if unit == 0 {
+                break;
+            }
+            text.push(unit);
+        }
+        text.extend_from_slice(&[b':' as u16, b' ' as u16]);
+    }
+    text.extend(message(get()).encode_utf16());
+    text.extend_from_slice(&[b'\n' as u16, 0]);
+    text
+}
+
+pub unsafe extern "win64" fn __wcserror(prefix: *const u16) -> *mut u16 {
+    let text = prefixed_error(prefix);
+    WIDE_MESSAGE.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        *buf = text;
+        buf.as_mut_ptr()
+    })
+}
+
+pub unsafe extern "win64" fn __wcserror_s(out: *mut u16, count: usize, prefix: *const u16) -> i32 {
+    if out.is_null() {
+        set(EINVAL);
+        super::runtime::invalid_parameter("__wcserror_s: null output");
+        return EINVAL;
+    }
+    let text = prefixed_error(prefix);
+    if text.len() > count {
+        set(ERANGE);
+        super::runtime::invalid_parameter("__wcserror_s: output too small");
+        return ERANGE;
+    }
+    std::ptr::copy_nonoverlapping(text.as_ptr().cast::<u8>(), out.cast::<u8>(), text.len() * 2);
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_prefix_preserves_odd_pointers_and_current_errno() {
+        unsafe {
+            set(ENOENT);
+            let mut bytes = [0xa5u8; 80];
+            let out = bytes.as_mut_ptr().add(1);
+            assert_eq!(_get_errno(out.cast()), 0);
+            assert_eq!(out.cast::<i32>().read_unaligned(), ENOENT);
+            let prefix = [0xff, 0];
+            let text = crate::strings::cstr_slice(_strerror(prefix.as_ptr()));
+            assert_eq!(text, b"\xff: No such file or directory\n");
+            let w = crate::strings::to_wide_z("dir");
+            let expected = "dir: No such file or directory\n";
+            assert_eq!(__wcserror_s(out.cast(), expected.len() + 1, w.as_ptr()), 0);
+            assert_eq!(crate::strings::from_wide(out.cast()), expected);
+            assert_eq!(
+                (bytes[0], bytes[1 + (expected.len() + 1) * 2]),
+                (0xa5, 0xa5)
+            );
+            assert_eq!(get(), ENOENT);
+            let wide = __wcserror(std::ptr::null());
+            assert_eq!(
+                crate::strings::from_wide(wide),
+                "No such file or directory\n"
+            );
+            let last = *__sys_nerr() as usize;
+            assert_eq!(
+                crate::strings::from_ansi(*__sys_errlist().add(last)),
+                "Unknown error"
+            );
+        }
+    }
 }

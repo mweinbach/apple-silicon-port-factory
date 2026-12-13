@@ -39,7 +39,7 @@ pub fn hmonitor_for_id(id: u32) -> usize {
 }
 
 fn monitor_of(h: usize) -> Option<(usize, Monitor)> {
-    if h < HMONITOR_BASE {
+    if h <= HMONITOR_BASE || (h - HMONITOR_BASE) % 0x10 != 0 {
         return None;
     }
     let i = (h - HMONITOR_BASE) / 0x10;
@@ -1070,6 +1070,22 @@ mod tests {
 
             // Invalid HMONITOR returns E_INVALIDARG.
             assert_eq!(super::misc::GetDpiForMonitor(0xDEAD, 0, &mut dx0, &mut dy0), E_INVALIDARG);
+
+            // Adjacent numbers in an allocated handle slot are not HMONITORs.
+            for active in [h0, h1] {
+                let dpi = dpi_for_monitor(active);
+                assert!(dpi.is_some());
+                for offset in 1..0x10 {
+                    let mut untouched = [0x55u8; 41];
+                    let info = untouched.as_mut_ptr().add(1);
+                    info.cast::<u32>().write_unaligned(40);
+                    let before = untouched;
+                    assert_eq!(GetMonitorInfoW(active + offset, info), FALSE);
+                    assert_eq!(untouched, before);
+                    assert_eq!(dpi_for_monitor(active + offset), None);
+                }
+                assert_eq!(dpi_for_monitor(active), dpi);
+            }
 
             // GetMonitorInfoW reports each monitor's native rect and primary flag.
             let mut info0 = [0u8; 104];

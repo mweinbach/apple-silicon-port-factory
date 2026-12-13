@@ -2,12 +2,19 @@
 //! `_create_locale`, `_setmbcp`, `_getmbcp`), backed by real Windows/ICU locale
 //! and codepage tables via [`crate::kernel32::string`].
 
-use super::errno::{self, EINVAL};
+// Selected classification, multibyte and collation routines adapted from
+// Wine 12.0-rc2, dlls/msvcrt/{ctype,locale,mbcs,string,wcs}.c.
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen, 1997, 2000 Uwe Bonnes,
+// 1999 Alexandre Julliard, 2000 Jon Griffiths. LGPL-2.1-or-later.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+use super::errno::{self, EILSEQ, EINVAL, ERANGE};
+use super::string as crt;
 use crate::kernel32::string::{self as kstr, ResolvedLocale};
 use crate::strings::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const LC_ALL: i32 = 0;
@@ -925,6 +932,9 @@ pub unsafe extern "win64" fn _unlock_locales() {}
 /// `_locale_t` handles: heap object carrying per-category [`LocaleEntry`] values
 /// (indexed `LC_COLLATE(1) - 1` .. `LC_TIME(5) - 1`, unspecified categories default to `"C"`).
 struct LocaleObj {
+    // Unlike the character-conversion code page, this can be changed by
+    // _setmbcp independently of LC_CTYPE. A snapshot must preserve both.
+    mbcs_codepage: u32,
     cats: [LocaleEntry; 5],
 }
 
@@ -959,7 +969,8 @@ fn build_locale_obj(cat: i32, raw: &str) -> Option<*mut c_void> {
             cats[(cat - 1) as usize] = entry;
         }
     }
-    Some(Box::into_raw(Box::new(LocaleObj { cats })) as *mut c_void)
+    let mbcs_codepage = cats[(LC_CTYPE - 1) as usize].cp;
+    Some(Box::into_raw(Box::new(LocaleObj { cats, mbcs_codepage })) as *mut c_void)
 }
 
 pub unsafe extern "win64" fn _create_locale(cat: i32, name: *const u8) -> *mut c_void {
@@ -981,7 +992,8 @@ pub unsafe extern "win64" fn _free_locale(l: *mut c_void) {
 }
 pub unsafe extern "win64" fn _get_current_locale() -> *mut c_void {
     let cats = global_state().lock().unwrap().cats.clone();
-    Box::into_raw(Box::new(LocaleObj { cats })) as *mut c_void
+    let mbcs_codepage = MB_CODEPAGE.load(Ordering::Relaxed) as u32;
+    Box::into_raw(Box::new(LocaleObj { cats, mbcs_codepage })) as *mut c_void
 }
 pub unsafe extern "win64" fn __acrt_get_qualified_locale(_a: *const c_void, _b: *mut c_void, _c: *mut c_void) -> i32 {
     0
@@ -1001,13 +1013,807 @@ pub unsafe extern "win64" fn _setmbcp(cp: i32) -> i32 {
             return -1;
         }
     };
-    MB_CODEPAGE.store(resolved, Ordering::Relaxed);
+    publish_mbctype(Some(resolved));
     0
 }
+
+
+/// The multibyte string API uses _setmbcp, independently of isleadbyte and
+/// the standard C character conversion routines, which use LC_CTYPE.
+pub(super) unsafe fn mbcs_cp(l: *mut c_void) -> u32 {
+    if l.is_null() {
+        MB_CODEPAGE.load(Ordering::Relaxed) as u32
+    } else {
+        // _locale_t is an opaque host allocation from _create_locale or
+        // _get_current_locale, never a guest-defined struct.
+        (*(l as *const LocaleObj)).mbcs_codepage
+    }
+}
+
+pub unsafe extern "win64" fn _isleadbyte_l(c: i32, l: *mut c_void) -> i32 {
+    crt::_isctype_l(c, crt::_LEADBYTE as i32, l)
+}
+
+pub unsafe extern "win64" fn isleadbyte(c: i32) -> i32 {
+    crt::_isctype(c, crt::_LEADBYTE as i32)
+}
+
+pub unsafe extern "win64" fn _isblank_l(c: i32, l: *mut c_void) -> i32 {
+    // The UCRT _l entry uses just the table bit, unlike the pre-140 CRT.
+    crt::_isctype_l(c, crt::_BLANK as i32, l)
+}
+
+pub unsafe extern "win64" fn __iswcsym(c: u16) -> i32 {
+    (c == b'_' as u16 || crt::iswalnum(c) != 0) as i32
+}
+
+pub unsafe extern "win64" fn __iswcsymf(c: u16) -> i32 {
+    (c == b'_' as u16 || crt::iswalpha(c) != 0) as i32
+}
+
+pub unsafe extern "win64" fn is_wctype(c: u16, mask: u16) -> i32 {
+    crt::iswctype(c, mask)
+}
+
+// The public MSVCRT _ALPHA mask includes both case bits, while the
+// kernel's C1_ALPHA and our raw ctype table bit are just 0x0100.
+const ALPHA_MASK: u16 = crt::_ALPHA | crt::_LOWER | crt::_UPPER;
+const GRAPH_MASK: u16 = ALPHA_MASK | crt::_DIGIT | crt::_PUNCT;
+const PRINT_MASK: u16 = GRAPH_MASK | crt::_BLANK;
+
+pub unsafe extern "win64" fn wctype(property: *const u8) -> u16 {
+    if property.is_null() {
+        return 0;
+    }
+    match cstr_slice(property) {
+        b"alnum" => ALPHA_MASK | crt::_DIGIT,
+        b"alpha" => ALPHA_MASK,
+        b"cntrl" => crt::_CONTROL,
+        b"digit" => crt::_DIGIT,
+        b"graph" => GRAPH_MASK,
+        b"lower" => crt::_LOWER,
+        b"print" => PRINT_MASK,
+        b"punct" => crt::_PUNCT,
+        b"space" => crt::_SPACE,
+        b"upper" => crt::_UPPER,
+        b"xdigit" => crt::_HEX,
+        _ => 0,
+    }
+}
+
+pub unsafe extern "win64" fn wctrans(property: *const u8) -> u16 {
+    if property.is_null() {
+        return 0;
+    }
+    match cstr_slice(property) {
+        b"toupper" => 1,
+        b"tolower" => 2,
+        _ => 0,
+    }
+}
+
+pub unsafe extern "win64" fn towctrans(c: u16, category: u16) -> u16 {
+    if category == 1 { crt::towupper(c) } else { crt::towlower(c) }
+}
+
+// Wine's wide classification uses the Unicode tables independent of
+// LC_CTYPE. The locale only affects conversion to/from multibyte text.
+macro_rules! wide_classifier {
+    ($($name:ident => $mask:expr;)*) => {$(
+        pub unsafe extern "win64" fn $name(c: u16, l: *mut c_void) -> i32 {
+            crt::_iswctype_l(c, $mask, l)
+        }
+    )*};
+}
+
+wide_classifier! {
+    _iswalnum_l => ALPHA_MASK | crt::_DIGIT;
+    _iswalpha_l => ALPHA_MASK;
+    _iswcntrl_l => crt::_CONTROL;
+    _iswdigit_l => crt::_DIGIT;
+    _iswgraph_l => GRAPH_MASK;
+    _iswlower_l => crt::_LOWER;
+    _iswprint_l => PRINT_MASK;
+    _iswpunct_l => crt::_PUNCT;
+    _iswspace_l => crt::_SPACE;
+    _iswupper_l => crt::_UPPER;
+    _iswxdigit_l => crt::_HEX;
+}
+// @exports _iswalnum_l _iswalpha_l _iswcntrl_l _iswdigit_l _iswgraph_l _iswlower_l
+// @exports _iswprint_l _iswpunct_l _iswspace_l _iswupper_l _iswxdigit_l
+
+pub unsafe extern "win64" fn _iswblank_l(c: u16, l: *mut c_void) -> i32 {
+    (c == b'\t' as u16 || crt::_iswctype_l(c, crt::_BLANK, l) != 0) as i32
+}
+
+const NLSCMPERROR: i32 = i32::MAX;
+
+fn invalid_locale_param(name: &str) {
+    errno::set(EINVAL);
+    super::runtime::invalid_parameter(name);
+}
+
+unsafe fn compare_units(a: &[u16], b: &[u16], tag: &str, ignore_case: bool) -> i32 {
+    let (Ok(na), Ok(nb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        errno::set(EINVAL);
+        return NLSCMPERROR;
+    };
+    let loc = to_wide_z(tag);
+    let flags = if ignore_case { 1 /* NORM_IGNORECASE */ } else { 0x1000 /* SORT_STRINGSORT */ };
+    let ret = kstr::CompareStringEx(
+        loc.as_ptr(), flags, a.as_ptr(), na, b.as_ptr(), nb,
+        std::ptr::null_mut(), std::ptr::null_mut(), 0,
+    );
+    if ret == 0 {
+        errno::set(EINVAL);
+        NLSCMPERROR
+    } else {
+        ret - 2
+    }
+}
+
+// The _mbs collation APIs use the multibyte code page for DBCS,
+// independently of LC_COLLATE. Non-DBCS locales take the strcoll path.
+unsafe fn mb_collate(
+    a: *const u8, b: *const u8, n: usize, ignore_case: bool, l: *mut c_void,
+) -> i32 {
+    if n == 0 { return 0; }
+    if a.is_null() || b.is_null() {
+        invalid_locale_param("_mbscoll_l");
+        return NLSCMPERROR;
+    }
+    let cp = mbcs_cp(l);
+    let tag = match cp {
+        932 => "ja-JP",
+        936 => "zh-CN",
+        949 => "ko-KR",
+        950 => "zh-TW",
+        _ => return narrow_coll(a, b, Some(n), ignore_case, l),
+    };
+    let (Ok(wa), Ok(wb)) = (decode_collate(a, n, cp), decode_collate(b, n, cp)) else {
+        errno::set(EINVAL);
+        return NLSCMPERROR;
+    };
+    let (Ok(na), Ok(nb)) = (i32::try_from(wa.len()), i32::try_from(wb.len())) else {
+        errno::set(EINVAL);
+        return NLSCMPERROR;
+    };
+    let loc = to_wide_z(tag);
+    let result = kstr::CompareStringEx(
+        loc.as_ptr(), u32::from(ignore_case), wa.as_ptr(), na, wb.as_ptr(), nb,
+        std::ptr::null_mut(), std::ptr::null_mut(), 0,
+    );
+    if result == 0 { errno::set(EINVAL); return NLSCMPERROR; }
+    result - 2
+}
+
+pub unsafe extern "win64" fn _mbsnbcoll_l(
+    a: *const u8, b: *const u8, n: usize, l: *mut c_void,
+) -> i32 {
+    mb_collate(a, b, n, false, l)
+}
+pub unsafe extern "win64" fn _mbsnbicoll_l(
+    a: *const u8, b: *const u8, n: usize, l: *mut c_void,
+) -> i32 {
+    mb_collate(a, b, n, true, l)
+}
+pub unsafe extern "win64" fn _mbscoll_l(a: *const u8, b: *const u8, l: *mut c_void) -> i32 {
+    _mbsnbcoll_l(a, b, i32::MAX as usize, l)
+}
+pub unsafe extern "win64" fn _mbsicoll_l(a: *const u8, b: *const u8, l: *mut c_void) -> i32 {
+    _mbsnbicoll_l(a, b, i32::MAX as usize, l)
+}
+pub unsafe extern "win64" fn _mbsnbcoll(a: *const u8, b: *const u8, n: usize) -> i32 {
+    _mbsnbcoll_l(a, b, n, std::ptr::null_mut())
+}
+pub unsafe extern "win64" fn _mbsnbicoll(a: *const u8, b: *const u8, n: usize) -> i32 {
+    _mbsnbicoll_l(a, b, n, std::ptr::null_mut())
+}
+pub unsafe extern "win64" fn _mbscoll(a: *const u8, b: *const u8) -> i32 {
+    _mbscoll_l(a, b, std::ptr::null_mut())
+}
+pub unsafe extern "win64" fn _mbsicoll(a: *const u8, b: *const u8) -> i32 {
+    _mbsicoll_l(a, b, std::ptr::null_mut())
+}
+
+unsafe fn decode_collate(s: *const u8, max: usize, cp: u32) -> Result<Vec<u16>, u32> {
+    let bytes = std::slice::from_raw_parts(s, crt::strnlen(s, max));
+    kstr::decode_cp_to_utf16(cp, bytes)
+}
+
+pub(super) unsafe fn narrow_coll(
+    a: *const u8, b: *const u8, max: Option<usize>, ignore_case: bool, l: *mut c_void,
+) -> i32 {
+    let n = max.unwrap_or(usize::MAX);
+    if n == 0 {
+        return 0;
+    }
+    if a.is_null() || b.is_null() {
+        invalid_locale_param("_strcoll_l");
+        return NLSCMPERROR;
+    }
+    let (is_c, cp, tag) = collate_cp_and_bcp47(l);
+    if is_c {
+        return if ignore_case { crt::_strnicmp_l(a, b, max.unwrap_or(i32::MAX as usize), l) } else { crt::strncmp(a, b, n) };
+    }
+    match (decode_collate(a, n, cp), decode_collate(b, n, cp)) {
+        (Ok(wa), Ok(wb)) => compare_units(&wa, &wb, &tag, ignore_case),
+        _ => {
+            errno::set(EILSEQ);
+            NLSCMPERROR
+        }
+    }
+}
+
+pub(super) unsafe fn wide_coll(
+    a: *const u16, b: *const u16, max: Option<usize>, ignore_case: bool, l: *mut c_void,
+) -> i32 {
+    let n = max.unwrap_or(usize::MAX);
+    if n == 0 {
+        return 0;
+    }
+    if a.is_null() || b.is_null() {
+        invalid_locale_param("_wcscoll_l");
+        return NLSCMPERROR;
+    }
+    let (is_c, _, tag) = collate_cp_and_bcp47(l);
+    if is_c {
+        return if ignore_case { crt::_wcsnicmp_l(a, b, n, l) } else { crt::wcsncmp(a, b, n) };
+    }
+    // CompareStringEx accepts aligned UTF-16 slices internally. Copy guest
+    // code units without imposing a host alignment requirement.
+    let wa = read_wide_slice(a, crt::wcsnlen(a, n));
+    let wb = read_wide_slice(b, crt::wcsnlen(b, n));
+    compare_units(&wa, &wb, &tag, ignore_case)
+}
+
+macro_rules! collate_exports {
+    ($unit:ty, $cmp:ident, $full:ident, $fold:ident, $prefix:ident, $prefix_fold:ident) => {
+        pub unsafe extern "win64" fn $full(a: *const $unit, b: *const $unit, l: *mut c_void) -> i32 {
+            $cmp(a, b, None, false, l)
+        }
+        pub unsafe extern "win64" fn $fold(a: *const $unit, b: *const $unit, l: *mut c_void) -> i32 {
+            $cmp(a, b, None, true, l)
+        }
+        pub unsafe extern "win64" fn $prefix(a: *const $unit, b: *const $unit, n: usize, l: *mut c_void) -> i32 {
+            $cmp(a, b, Some(n), false, l)
+        }
+        pub unsafe extern "win64" fn $prefix_fold(a: *const $unit, b: *const $unit, n: usize, l: *mut c_void) -> i32 {
+            $cmp(a, b, Some(n), true, l)
+        }
+    };
+}
+
+collate_exports!(u8, narrow_coll, _strcoll_l, _stricoll_l, _strncoll_l, _strnicoll_l);
+collate_exports!(u16, wide_coll, _wcscoll_l, _wcsicoll_l, _wcsncoll_l, _wcsnicoll_l);
+// @exports _strcoll_l _stricoll_l _strncoll_l _strnicoll_l
+// @exports _wcscoll_l _wcsicoll_l _wcsncoll_l _wcsnicoll_l
+
+// The C locale copies up to n elements and pads with zeros, even when the
+// source is too long to terminate. Other locales return byte sort weights
+// (widened one byte at a time for wcsxfrm) with a single trailing zero.
+unsafe fn transform<T: Copy + From<u8>>(
+    dest: *mut T, src: *const T, n: usize, l: *mut c_void,
+    len: impl FnOnce(*const T) -> usize,
+    decode: impl FnOnce(*const T, usize, u32) -> Result<Vec<u16>, u32>,
+) -> usize {
+    if src.is_null() || (dest.is_null() && n != 0) {
+        invalid_locale_param("_strxfrm_l");
+        return NLSCMPERROR as usize;
+    }
+    let (is_c, cp, tag) = collate_cp_and_bcp47(l);
+    let len = len(src);
+    let n = n.min(i32::MAX as usize);
+    if is_c {
+        let copied = n.min(len);
+        if copied != 0 {
+            std::ptr::copy(src.cast::<u8>(), dest.cast::<u8>(), copied * std::mem::size_of::<T>());
+        }
+        if n > copied {
+            std::ptr::write_bytes(dest.add(copied).cast::<u8>(), 0, (n - copied) * std::mem::size_of::<T>());
+        }
+        return len;
+    }
+    if len == 0 {
+        if n != 0 {
+            dest.write_unaligned(T::from(0));
+        }
+        return 0;
+    }
+    let loc = to_wide_z(&tag);
+    let key = decode(src, len, cp).ok().and_then(|units| {
+        let count = i32::try_from(units.len()).ok()?;
+        let map = |out: *mut u16, cap| kstr::LCMapStringEx(
+            loc.as_ptr(), 0x400, units.as_ptr(), count, out, cap,
+            std::ptr::null_mut(), std::ptr::null_mut(), 0,
+        );
+        let need = map(std::ptr::null_mut(), 0);
+        if need <= 0 {
+            return None;
+        }
+        let mut bytes = vec![0u8; need as usize];
+        if map(bytes.as_mut_ptr().cast(), need) != need || bytes.last() != Some(&0) {
+            return None;
+        }
+        Some(bytes)
+    });
+    let Some(key) = key else {
+        if n != 0 {
+            dest.write_unaligned(T::from(0));
+        }
+        errno::set(EILSEQ);
+        return NLSCMPERROR as usize;
+    };
+    if n != 0 {
+        if n < key.len() {
+            dest.write_unaligned(T::from(0));
+            errno::set(ERANGE);
+        } else {
+            for (i, &byte) in key.iter().enumerate() {
+                dest.add(i).write_unaligned(T::from(byte));
+            }
+        }
+    }
+    key.len() - 1
+}
+
+pub unsafe extern "win64" fn _strxfrm_l(dest: *mut u8, src: *const u8, n: usize, l: *mut c_void) -> usize {
+    transform(dest, src, n, l, |s| crt::strlen(s), |s, len, cp| {
+        kstr::decode_cp_to_utf16(cp, std::slice::from_raw_parts(s, len))
+    })
+}
+
+pub unsafe extern "win64" fn _wcsxfrm_l(dest: *mut u16, src: *const u16, n: usize, l: *mut c_void) -> usize {
+    transform(dest, src, n, l, |s| crt::wcslen(s), |s, len, _| Ok(read_wide_slice(s, len)))
+}
+
+
+// The CRT byte table reserves index zero for EOF. A byte can belong to
+// multiple classes, including both lead and trail. CPINFO only supplies
+// the lead ranges, the trail ranges are from Wine's g_cpextrainfo.
+const MB_KANA: u8 = 0x01;
+const MB_PUNCT: u8 = 0x02;
+const MB_LEAD: u8 = 0x04;
+const MB_TRAIL: u8 = 0x08;
+const MB_UPPER: u8 = 0x10;
+const MB_LOWER: u8 = 0x20;
+
+pub(super) fn mb_lead(cp: u32, b: u8) -> bool {
+    cp != 0 && unsafe { kstr::IsDBCSLeadByteEx(cp, b) != 0 }
+}
+
+fn mb_trail(cp: u32, b: u8) -> bool {
+    match cp {
+        932 => matches!(b, 0x40..=0x7e | 0x80..=0xfc),
+        936 => (0x40..=0xfe).contains(&b),
+        949 => (0x41..=0xfe).contains(&b),
+        950 => matches!(b, 0x40..=0x7e | 0xa1..=0xfe),
+        _ => false,
+    }
+}
+
+fn mb_legal(cp: u32, c: u32) -> bool {
+    mb_lead(cp, (c >> 8) as u8) && mb_trail(cp, c as u8)
+}
+
+pub(super) fn mb_unit(cp: u32, c: u32) -> Option<u16> {
+    if c < 0x80 {
+        return Some(c as u16);
+    }
+    if cp == 0 {
+        return None;
+    }
+    let bytes = (c as u16).to_be_bytes();
+    let src = if c > 0xff { &bytes[..] } else { &bytes[1..] };
+    let units = kstr::decode_cp_to_utf16_strict(cp, src, true).ok()?;
+    match units.as_slice() {
+        [u] => Some(*u),
+        _ => None,
+    }
+}
+
+fn build_mbctype(cp: u32) -> [u8; 257] {
+    let mut table = [0; 257];
+    for b in 0..=u8::MAX {
+        let mut flags = if mb_trail(cp, b) { MB_TRAIL } else { 0 };
+        if mb_lead(cp, b) {
+            flags |= MB_LEAD;
+        } else if let Some(unit) = mb_unit(cp, b as u32) {
+            let bits = kstr::ctype1(unit);
+            if bits & crt::_UPPER != 0 {
+                flags |= MB_UPPER;
+            }
+            if bits & crt::_LOWER != 0 {
+                flags |= MB_LOWER;
+            }
+        }
+        if cp == 932 {
+            flags |= match b {
+                0xa1..=0xa5 => MB_PUNCT,
+                0xa6..=0xdf => MB_KANA,
+                _ => 0,
+            };
+        }
+        table[b as usize + 1] = flags;
+    }
+    table
+}
+
+// Legacy data imports and __p__mbctype have to agree even when the caller
+// keeps the address across _setmbcp. Initialize ASCII before any CRT call,
+// then refresh the whole table whenever the selected code page changes.
+const fn initial_mbctype() -> [AtomicU8; 257] {
+    let mut table = [const { AtomicU8::new(0) }; 257];
+    let mut b = 0usize;
+    while b < 26 {
+        table[b'A' as usize + 1 + b] = AtomicU8::new(MB_UPPER);
+        table[b'a' as usize + 1 + b] = AtomicU8::new(MB_LOWER);
+        b += 1;
+    }
+    table
+}
+pub(crate) static LEGACY_MBCTYPE: [AtomicU8; 257] = initial_mbctype();
+
+fn publish_mbctype(selected: Option<i32>) {
+    static TABLES: OnceLock<Mutex<HashMap<u32, [u8; 257]>>> = OnceLock::new();
+    let mut tables = TABLES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    if selected.is_none() && !tables.is_empty() { return; }
+    let cp = selected.unwrap_or_else(|| MB_CODEPAGE.load(Ordering::Relaxed));
+    let entry = tables.entry(cp as u32).or_insert_with(|| build_mbctype(cp as u32));
+    for (dst, &flags) in LEGACY_MBCTYPE.iter().zip(entry.iter()) {
+        dst.store(flags, Ordering::Relaxed);
+    }
+    MB_CODEPAGE.store(cp, Ordering::Release);
+}
+
+pub unsafe extern "win64" fn __p__mbctype() -> *mut u8 {
+    publish_mbctype(None);
+    LEGACY_MBCTYPE.as_ptr().cast_mut().cast()
+}
+
+// Character APIs have two entry points. The plain form takes the current
+// multibyte code page and the _l form uses the supplied locale snapshot.
+macro_rules! mb_classifier {
+    ($($name:ident, $local:ident => |$c:ident, $cp:ident| $body:expr;)*) => {$(
+        pub unsafe extern "win64" fn $name(c: u32) -> i32 {
+            $local(c, std::ptr::null_mut())
+        }
+        pub unsafe extern "win64" fn $local($c: u32, l: *mut c_void) -> i32 {
+            let $cp = mbcs_cp(l);
+            ($body) as i32
+        }
+    )*};
+}
+
+mb_classifier! {
+    _ismbblead, _ismbblead_l => |c, cp| mb_lead(cp, c as u8);
+    _ismbbtrail, _ismbbtrail_l => |c, cp| mb_trail(cp, c as u8);
+    _ismbclegal, _ismbclegal_l => |c, cp| mb_legal(cp, c);
+    _ismbbkana, _ismbbkana_l => |c, cp| cp == 932 && (0xa1..=0xdf).contains(&c);
+    _ismbchira, _ismbchira_l => |c, cp| cp == 932 && (0x829f..=0x82f1).contains(&c);
+    _ismbckata, _ismbckata_l => |c, cp| cp == 932 && (0x8340..=0x8396).contains(&c) && c != 0x837f;
+    _ismbcl0, _ismbcl0_l => |c, cp| cp == 932 && (0x8140..=0x889e).contains(&c) && mb_legal(cp, c);
+    _ismbcl1, _ismbcl1_l => |c, cp| cp == 932 && (0x889f..=0x9872).contains(&c) && mb_legal(cp, c);
+    _ismbcl2, _ismbcl2_l => |c, cp| cp == 932 && (0x989f..=0xeaa4).contains(&c) && mb_legal(cp, c);
+}
+// @exports _ismbblead _ismbblead_l _ismbbtrail _ismbbtrail_l _ismbclegal _ismbclegal_l
+// @exports _ismbbkana _ismbbkana_l _ismbchira _ismbchira_l _ismbckata _ismbckata_l
+// @exports _ismbcl0 _ismbcl0_l _ismbcl1 _ismbcl1_l _ismbcl2 _ismbcl2_l
+
+fn mb_class(cp: u32, c: u32) -> u16 {
+    let Some(wc) = mb_unit(cp, c) else { return 0 };
+    let mut bits = crt::wctype_bits(wc);
+    // Fullwidth decimal digits on the supported East Asian code pages
+    // are C1_DIGIT as well. Rust's char::to_digit only handles ASCII.
+    if (0xff10..=0xff19).contains(&wc) {
+        bits |= crt::_DIGIT;
+    }
+    bits
+}
+
+fn mb_symbol(cp: u32, c: u32) -> bool {
+    let Some(wc) = mb_unit(cp, c) else { return false };
+    let mut ty = 0u16;
+    unsafe { kstr::GetStringTypeW(4, &wc, 1, &mut ty) != 0 && ty & 8 != 0 }
+}
+
+mb_classifier! {
+    _ismbcalnum, _ismbcalnum_l => |c, cp| mb_class(cp, c) & (ALPHA_MASK | crt::_DIGIT);
+    _ismbcalpha, _ismbcalpha_l => |c, cp| mb_class(cp, c) & ALPHA_MASK;
+    _ismbcdigit, _ismbcdigit_l => |c, cp| mb_class(cp, c) & crt::_DIGIT;
+    _ismbcgraph, _ismbcgraph_l => |c, cp| mb_class(cp, c) & GRAPH_MASK;
+    _ismbclower, _ismbclower_l => |c, cp| mb_class(cp, c) & crt::_LOWER;
+    _ismbcprint, _ismbcprint_l => |c, cp| mb_class(cp, c) & PRINT_MASK;
+    _ismbcpunct, _ismbcpunct_l => |c, cp| mb_class(cp, c) & crt::_PUNCT;
+    _ismbcspace, _ismbcspace_l => |c, cp| mb_class(cp, c) & crt::_SPACE;
+    _ismbcupper, _ismbcupper_l => |c, cp| mb_class(cp, c) & crt::_UPPER;
+    _ismbcsymbol, _ismbcsymbol_l => |c, cp| mb_symbol(cp, c);
+}
+// @exports _ismbcalnum _ismbcalnum_l _ismbcalpha _ismbcalpha_l _ismbcdigit _ismbcdigit_l
+// @exports _ismbcgraph _ismbcgraph_l _ismbclower _ismbclower_l _ismbcprint _ismbcprint_l
+// @exports _ismbcpunct _ismbcpunct_l _ismbcspace _ismbcspace_l _ismbcupper _ismbcupper_l
+// @exports _ismbcsymbol _ismbcsymbol_l
+
+const MBC_ILLEGAL: i32 = -1;
+const MBC_SINGLE: i32 = 0;
+const MBC_LEAD: i32 = 1;
+const MBC_TRAIL: i32 = 2;
+
+// Classify a position, not the byte value alone. A dangling lead marks
+// the next byte as a trail position even when that byte is illegal.
+unsafe fn follows_lead(s: *const u8, count: usize, cp: u32) -> Option<bool> {
+    let mut lead = false;
+    for i in 0..count {
+        let b = s.add(i).read();
+        if b == 0 {
+            return None;
+        }
+        lead = !lead && mb_lead(cp, b);
+    }
+    Some(lead)
+}
+
+unsafe fn mb_position(start: *const u8, pos: *const u8, l: *mut c_void, trail: bool) -> i32 {
+    if start.is_null() || pos.is_null() {
+        invalid_locale_param(if trail { "_ismbstrail_l" } else { "_ismbslead_l" });
+        return 0;
+    }
+    let Some(count) = (pos as usize).checked_sub(start as usize) else { return 0 };
+    let cp = mbcs_cp(l);
+    if !matches!(cp, 932 | 936 | 949 | 950) {
+        return 0;
+    }
+    let Some(after_lead) = follows_lead(start, count, cp) else { return 0 };
+    if if trail { after_lead } else { !after_lead && mb_lead(cp, pos.read()) } {
+        -1
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn _ismbslead_l(start: *const u8, pos: *const u8, l: *mut c_void) -> i32 {
+    mb_position(start, pos, l, false)
+}
+
+pub unsafe extern "win64" fn _ismbstrail_l(start: *const u8, pos: *const u8, l: *mut c_void) -> i32 {
+    mb_position(start, pos, l, true)
+}
+
+pub unsafe extern "win64" fn _ismbslead(start: *const u8, pos: *const u8) -> i32 {
+    _ismbslead_l(start, pos, std::ptr::null_mut())
+}
+
+pub unsafe extern "win64" fn _ismbstrail(start: *const u8, pos: *const u8) -> i32 {
+    _ismbstrail_l(start, pos, std::ptr::null_mut())
+}
+
+pub unsafe extern "win64" fn _mbbtype_l(c: u8, previous: i32, l: *mut c_void) -> i32 {
+    let cp = mbcs_cp(l);
+    if previous == MBC_LEAD {
+        if mb_trail(cp, c) { MBC_TRAIL } else { MBC_ILLEGAL }
+    } else if mb_lead(cp, c) {
+        MBC_LEAD
+    } else if crt::_isprint_l(c as i32, l) != 0 {
+        MBC_SINGLE
+    } else {
+        MBC_ILLEGAL
+    }
+}
+
+pub unsafe extern "win64" fn _mbbtype(c: u8, previous: i32) -> i32 {
+    _mbbtype_l(c, previous, std::ptr::null_mut())
+}
+
+pub unsafe extern "win64" fn _mbsbtype_l(s: *const u8, count: usize, l: *mut c_void) -> i32 {
+    if s.is_null() {
+        invalid_locale_param("_mbsbtype_l");
+        return MBC_ILLEGAL;
+    }
+    let cp = mbcs_cp(l);
+    let Some(lead) = follows_lead(s, count, cp) else { return MBC_ILLEGAL };
+    let b = s.add(count).read();
+    if lead {
+        if mb_trail(cp, b) { MBC_TRAIL } else { MBC_ILLEGAL }
+    } else if mb_lead(cp, b) {
+        MBC_LEAD
+    } else {
+        MBC_SINGLE
+    }
+}
+
+pub unsafe extern "win64" fn _mbsbtype(s: *const u8, count: usize) -> i32 {
+    _mbsbtype_l(s, count, std::ptr::null_mut())
+}
+
+// Shift-JIS conversion only applies to code page 932. Other code pages
+// preserve the complete argument. Invalid JIS pairs in 932 return zero.
+macro_rules! sjis_mapping {
+    ($($name:ident, $local:ident => |$c:ident| $body:expr;)*) => {$(
+        pub unsafe extern "win64" fn $name(c: u32) -> u32 {
+            $local(c, std::ptr::null_mut())
+        }
+        pub unsafe extern "win64" fn $local($c: u32, l: *mut c_void) -> u32 {
+            if mbcs_cp(l) != 932 { return $c; }
+            $body
+        }
+    )*};
+}
+
+fn jis_to_sjis(c: u32) -> u32 {
+    let row = (c >> 8) & 0xff;
+    let cell = c & 0xff;
+    if !(0x21..=0x7e).contains(&row) || !(0x21..=0x7e).contains(&cell) {
+        return 0;
+    }
+    let lead = (row - 0x21) / 2 + if row < 0x5f { 0x81 } else { 0xc1 };
+    let mut trail = cell + if row & 1 != 0 { 0x1f } else { 0x7d };
+    trail += u32::from(trail >= 0x7f);
+    (lead << 8) | trail
+}
+
+fn sjis_to_jis(c: u32) -> u32 {
+    let lead = (c >> 8) & 0xff;
+    let trail = c & 0xff;
+    if !mb_legal(932, c) || lead >= 0xf0 {
+        return 0;
+    }
+    let mut row = 0x21 + (lead - if lead >= 0xe0 { 0xc1 } else { 0x81 }) * 2;
+    let cell = if trail >= 0x9f {
+        row += 1;
+        trail - 0x7e
+    } else {
+        trail - 0x1f - u32::from(trail > 0x7f)
+    };
+    (row << 8) | cell
+}
+
+// The CRT's halfwidth mappings are intentionally lossy, for instance
+// both voiced and unvoiced kana can map to the same one-byte character.
+// Lookup data from Wine 12.0-rc2 dlls/msvcrt/mbcs.c (LGPL-2.1-or-later).
+#[rustfmt::skip]
+const DB_932: [u8; 158] = [
+    0x40, 0x49, 0x68, 0x94, 0x90, 0x93, 0x95, 0x66, 0x69, 0x6a, 0x96, 0x7b, 0x43, 0x7c, 0x44,
+    0x5e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x46, 0x47, 0x83, 0x81,
+    0x84, 0x48, 0x97, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b,
+    0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x6d,
+    0x8f, 0x6e, 0x4f, 0x76, 0x77, 0x78, 0x79, 0x6d, 0x8f, 0x6e, 0x4f, 0x51, 0x65, 0x81, 0x82,
+    0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91,
+    0x92, 0x93, 0x94, 0x95, 0x50, 0x42, 0x75, 0x76, 0x41, 0x45, 0x92, 0x40, 0x42, 0x44, 0x46,
+    0x48, 0x83, 0x85, 0x87, 0x62, 0x5b, 0x41, 0x43, 0x45, 0x47, 0x49, 0x4a, 0x4c, 0x4e, 0x50,
+    0x52, 0x54, 0x56, 0x58, 0x5a, 0x5c, 0x5e, 0x60, 0x63, 0x65, 0x67, 0x69, 0x6a, 0x6b, 0x6c,
+    0x6d, 0x6e, 0x71, 0x74, 0x77, 0x7a, 0x7d, 0x7e, 0x80, 0x81, 0x82, 0x84, 0x86, 0x88, 0x89,
+    0x8a, 0x8b, 0x8c, 0x8d, 0x8f, 0x93, 0x4a, 0x4b,
+];
+
+#[rustfmt::skip]
+const SB_PUNCT_932: [u8; 88] = [
+    0x20, 0xa4, 0xa1, 0x2c, 0x2e, 0xa5, 0x3a, 0x3b, 0x3f, 0x21, 0xde, 0xdf, 0x00, 0x00, 0x00,
+    0x5e, 0x7e, 0x5f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb0, 0x00, 0x00,
+    0x2f, 0x00, 0x00, 0x00, 0x7c, 0x00, 0x00, 0x60, 0x27, 0x00, 0x22, 0x28, 0x29, 0x00, 0x00,
+    0x5b, 0x5d, 0x7b, 0x7d, 0x00, 0x00, 0x00, 0x00, 0xa2, 0xa3, 0x00, 0x00, 0x00, 0x00, 0x2b,
+    0x2d, 0x00, 0x00, 0x00, 0x00, 0x3d, 0x00, 0x3c, 0x3e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x5c, 0x24, 0x00, 0x00, 0x25, 0x23, 0x26, 0x2a, 0x40,
+];
+
+#[rustfmt::skip]
+const SB_KANA_932: [u8; 86] = [
+    0xa7, 0xb1, 0xa8, 0xb2, 0xa9, 0xb3, 0xaa, 0xb4, 0xab, 0xb5, 0xb6, 0xb6, 0xb7, 0xb7, 0xb8,
+    0xb8, 0xb9, 0xb9, 0xba, 0xba, 0xbb, 0xbb, 0xbc, 0xbc, 0xbd, 0xbd, 0xbe, 0xbe, 0xbf, 0xbf,
+    0xc0, 0xc0, 0xc1, 0xc1, 0xaf, 0xc2, 0xc2, 0xc3, 0xc3, 0xc4, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8,
+    0xc9, 0xca, 0xca, 0xca, 0xcb, 0xcb, 0xcb, 0xcc, 0xcc, 0xcc, 0xcd, 0xcd, 0xcd, 0xce, 0xce,
+    0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xac, 0xd4, 0xad, 0xd5, 0xae, 0xd6, 0xd7, 0xd8, 0xd9,
+    0xda, 0xdb, 0xdc, 0xdc, 0xb2, 0xb4, 0xa6, 0xdd, 0xb3, 0xb6, 0xb9,
+];
+
+fn to_double_byte(c: u32) -> u32 {
+    let (prefix, index) = match c {
+        0x20..=0x7e => (if (c as u8).is_ascii_alphanumeric() { 0x8200 } else { 0x8100 }, c - 0x20),
+        0xa1..=0xdf => (if (0xa6..=0xdd).contains(&c) && c != 0xb0 { 0x8300 } else { 0x8100 }, c - 0xa1 + 0x5f),
+        _ => return c,
+    };
+    prefix | DB_932[index as usize] as u32
+}
+
+fn to_single_byte(c: u32) -> u32 {
+    match c {
+        0x829f..=0x82f1 => SB_KANA_932[(c - 0x829f) as usize] as u32,
+        0x8340..=0x8396 if c != 0x837f => SB_KANA_932[(c - 0x8340 - u32::from(c > 0x837f)) as usize] as u32,
+        0x8140..=0x8197 => match SB_PUNCT_932[(c - 0x8140) as usize] {
+            0 => c,
+            b => b as u32,
+        },
+        0x824f..=0x8258 | 0x8260..=0x8279 => c - 0x821f,
+        0x8281..=0x829a => c - 0x8220,
+        _ => c,
+    }
+}
+
+sjis_mapping! {
+    _mbcjistojms, _mbcjistojms_l => |c| jis_to_sjis(c);
+    _mbcjmstojis, _mbcjmstojis_l => |c| sjis_to_jis(c);
+    _mbbtombc, _mbbtombc_l => |c| to_double_byte(c);
+    _mbctombb, _mbctombb_l => |c| to_single_byte(c);
+    _mbctohira, _mbctohira_l => |c| match c {
+        0x8340..=0x8393 if c != 0x837f => c - 0x8340 + 0x829f - u32::from(c > 0x837f),
+        _ => c,
+    };
+    _mbctokata, _mbctokata_l => |c| match c {
+        0x829f..=0x82f1 => c - 0x829f + 0x8340 + u32::from(c >= 0x82de),
+        _ => c,
+    };
+}
+// @exports _mbcjistojms _mbcjistojms_l _mbcjmstojis _mbcjmstojis_l _mbbtombc _mbbtombc_l
+// @exports _mbctombb _mbctombb_l _mbctohira _mbctohira_l _mbctokata _mbctokata_l
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mbcs_snapshot_keeps_its_own_codepage_and_character_boundaries() {
+        unsafe {
+            let previous = _getmbcp();
+            assert_eq!(_setmbcp(932), 0);
+            let snap = _get_current_locale();
+            assert!(!snap.is_null());
+            let table = __p__mbctype();
+            assert_ne!(*table.add(0x82 + 1) & MB_LEAD, 0);
+            assert_eq!(_setmbcp(_MB_CP_SBCS), 0);
+            assert_eq!(__p__mbctype(), table);
+            assert_eq!(*table.add(0x82 + 1) & MB_LEAD, 0);
+            assert_ne!(*table.add(b'A' as usize + 1) & MB_UPPER, 0);
+            let text = [0x82, 0xa0, b'A', 0x82, 0];
+            let p = text.as_ptr();
+            assert_eq!(_ismbslead(p, p), 0);
+            assert_eq!(_ismbslead_l(p, p, snap), -1);
+            assert_eq!(_ismbstrail_l(p, p.add(1), snap), -1);
+            assert_eq!(_ismbslead_l(p, p.add(1), snap), 0);
+            for (pos, kind) in [1, 2, 0, 1, -1].into_iter().enumerate() {
+                assert_eq!(_mbsbtype_l(p, pos, snap), kind);
+            }
+            assert_eq!(crt::_mbscmp_l(p, [0xb1, 0].as_ptr(), snap), 1);
+            assert_eq!(_mbcjistojms_l(0x2422, snap), 0x82a0);
+            assert_eq!(_mbcjmstojis_l(0x82a0, snap), 0x2422);
+            assert_eq!(_mbcjmstojis_l(0x817f, snap), 0);
+            assert_eq!(_mbctokata_l(0x82a0, snap), 0x8341);
+            assert_eq!(_mbctohira_l(0x8341, snap), 0x82a0);
+            assert_eq!(_mbbtombc_l(0x41, snap), 0x8260);
+            assert_eq!(_mbctombb_l(0x8260, snap), 0x41);
+            assert_eq!(_mbcjistojms(0x2422), 0x2422);
+            _free_locale(snap);
+            assert_eq!(_setmbcp(previous), 0);
+        }
+    }
+
+    #[test]
+    fn c_sort_keys_obey_capacity_and_wide_classifier_masks() {
+        unsafe {
+            let loc = _create_locale(LC_ALL, b"C\0".as_ptr());
+            assert!(!loc.is_null());
+            assert_eq!(_strnicoll_l(b"Abb\0".as_ptr(), b"aBc\0".as_ptr(), 2, loc), 0);
+            assert_eq!(_stricoll_l(b"a\0".as_ptr(), b"A\0".as_ptr(), loc), 0);
+            assert_eq!(_mbsicoll_l(b"AbC\0".as_ptr(), b"abc\0".as_ptr(), loc), 0);
+            assert!(_strcoll_l(b"a\0".as_ptr(), b"b\0".as_ptr(), loc) < 0);
+            let mut bytes = [0xccu8; 5];
+            let src = b"xyz\0".as_ptr();
+            assert_eq!(_strxfrm_l(std::ptr::null_mut(), src, 0, loc), 3);
+            assert_eq!(_strxfrm_l(bytes.as_mut_ptr(), src, 2, loc), 3);
+            assert_eq!(bytes, [b'x', b'y', 0xcc, 0xcc, 0xcc]);
+            assert_eq!(_strxfrm_l(bytes.as_mut_ptr(), src, 4, loc), 3);
+            assert_eq!(&bytes, b"xyz\0\xcc");
+            let mut out = [0xaau8; 8];
+            let wide = out.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(_wcsxfrm_l(wide, [0x1234, 0x5678, 0].as_ptr(), 3, loc), 2);
+            assert_eq!(out, [0xaa, 0x34, 0x12, 0x78, 0x56, 0, 0, 0xaa]);
+            assert_eq!(wctype(b"alpha\0".as_ptr()), 0x103);
+            assert_eq!(wctype(b"unknown\0".as_ptr()), 0);
+            assert_ne!(_iswupper_l(0x41, loc), 0);
+            assert_eq!(_iswlower_l(0x41, loc), 0);
+            assert_eq!(towctrans(0x41, wctrans(b"tolower\0".as_ptr())), 0x61);
+            assert_eq!(towctrans(0x61, wctrans(b"toupper\0".as_ptr())), 0x41);
+            _free_locale(loc);
+        }
+    }
 
     #[test]
     fn setlocale_real_locales_lconv_and_setmbcp() {

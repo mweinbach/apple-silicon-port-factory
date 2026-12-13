@@ -254,9 +254,14 @@ impl OwnedMediaType {
             return None;
         }
         let mt = std::ptr::read_unaligned(src);
-        let format = if mt.cb_format > 0 && !mt.pb_format.is_null() {
-            let n = (mt.cb_format as usize).min(16 * 1024 * 1024);
-            let mut v = vec![0u8; n];
+        let format = if mt.cb_format > 0 {
+            let n = mt.cb_format as usize;
+            if mt.pb_format.is_null() || n > 16 * 1024 * 1024 {
+                return None;
+            }
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).ok()?;
+            v.resize(n, 0);
             std::ptr::copy_nonoverlapping(mt.pb_format, v.as_mut_ptr(), n);
             v
         } else {

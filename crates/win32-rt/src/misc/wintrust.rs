@@ -3571,34 +3571,105 @@ pub unsafe extern "win64" fn WTHelperProvDataFromStateData(state_data: *mut c_vo
     &*st.provider_data as *const CryptProviderData as *mut c_void
 }
 
+// Provider accessors adapted from Wine 12.0-rc2 dlls/wintrust/wintrust_main.c,
+// Copyright 2001 Rein Klazes and 2007 Juan Lang, LGPL-2.1-or-later.
+// Access only the requested fields. Provider arrays may be unaligned and
+// the result is a borrowed pointer into the caller's original structure.
 pub unsafe extern "win64" fn WTHelperGetProvSignerFromChain(
     prov_data: *mut c_void,
     idx_signer: u32,
     is_counter_signer: i32,
-    _idx_counter_signer: u32,
+    idx_counter_signer: u32,
 ) -> *mut c_void {
-    if prov_data.is_null() || is_counter_signer != 0 {
+    let pd = prov_data.cast::<CryptProviderData>();
+    if pd.is_null() || idx_signer >= std::ptr::addr_of!((*pd).cs_signers).read_unaligned() {
         return std::ptr::null_mut();
     }
-    let pd = &*(prov_data as *const CryptProviderData);
-    if pd.pas_signers.is_null() || idx_signer >= pd.cs_signers {
+    let signers = std::ptr::addr_of!((*pd).pas_signers).read_unaligned();
+    if signers.is_null() {
         return std::ptr::null_mut();
     }
-    pd.pas_signers.add(idx_signer as usize) as *mut c_void
+    let signer = signers.add(idx_signer as usize);
+    if is_counter_signer == 0 {
+        return signer.cast_mut().cast();
+    }
+    if idx_counter_signer >= std::ptr::addr_of!((*signer).cs_counter_signers).read_unaligned() {
+        return std::ptr::null_mut();
+    }
+    let counters = std::ptr::addr_of!((*signer).pas_counter_signers).read_unaligned();
+    if counters.is_null() {
+        return std::ptr::null_mut();
+    }
+    counters.cast::<CryptProviderSgnr>().add(idx_counter_signer as usize).cast()
 }
 
 pub unsafe extern "win64" fn WTHelperGetProvCertFromChain(
     signer: *mut c_void,
     idx_cert: u32,
 ) -> *mut c_void {
-    if signer.is_null() {
+    let signer = signer.cast::<CryptProviderSgnr>();
+    if signer.is_null() || idx_cert >= std::ptr::addr_of!((*signer).cs_cert_chain).read_unaligned() {
         return std::ptr::null_mut();
     }
-    let s = &*(signer as *const CryptProviderSgnr);
-    if s.pas_cert_chain.is_null() || idx_cert >= s.cs_cert_chain {
+    let certs = std::ptr::addr_of!((*signer).pas_cert_chain).read_unaligned();
+    if certs.is_null() {
         return std::ptr::null_mut();
     }
-    s.pas_cert_chain.add(idx_cert as usize) as *mut c_void
+    certs.add(idx_cert as usize).cast_mut().cast()
+}
+
+#[repr(C)]
+struct CryptProviderPrivData {
+    cb_struct: u32,
+    provider_id: [u8; 16],
+    cb_prov_data: u32,
+    pv_prov_data: *mut c_void,
+}
+const _: () = assert!(size_of::<CryptProviderPrivData>() == 32);
+
+pub unsafe extern "win64" fn WTHelperGetProvPrivateDataFromChain(
+    prov_data: *const c_void, provider_id: *const u8,
+) -> *mut c_void {
+    let pd = prov_data.cast::<CryptProviderData>();
+    if pd.is_null() || provider_id.is_null() {
+        return std::ptr::null_mut();
+    }
+    let entries = std::ptr::addr_of!((*pd).pas_prov_priv_data).read_unaligned().cast::<CryptProviderPrivData>();
+    if entries.is_null() {
+        return std::ptr::null_mut();
+    }
+    let count = std::ptr::addr_of!((*pd).cs_prov_priv_data).read_unaligned();
+    let want = provider_id.cast::<[u8; 16]>().read_unaligned();
+    for i in 0..count as usize {
+        let entry = entries.add(i);
+        if std::ptr::addr_of!((*entry).provider_id).read_unaligned() == want {
+            return entry.cast();
+        }
+    }
+    std::ptr::null_mut()
+}
+
+unsafe fn wintrust_file_info(data: *const c_void) -> Option<*const u8> {
+    let base = data.cast::<u8>();
+    if base.is_null() || base.add(0x20).cast::<u32>().read_unaligned() != WTD_CHOICE_FILE {
+        return None;
+    }
+    let file = base.add(0x28).cast::<*const u8>().read_unaligned();
+    (!file.is_null()).then_some(file)
+}
+
+pub unsafe extern "win64" fn WTHelperGetFileName(data: *const c_void) -> *const u16 {
+    let Some(file) = wintrust_file_info(data) else {
+        return std::ptr::null();
+    };
+    file.add(0x08).cast::<*const u16>().read_unaligned()
+}
+
+pub unsafe extern "win64" fn WTHelperGetFileHandle(data: *const c_void) -> *mut c_void {
+    let Some(file) = wintrust_file_info(data) else {
+        return crate::types::INVALID_HANDLE_VALUE;
+    };
+    file.add(0x10).cast::<*mut c_void>().read_unaligned()
 }
 
 pub unsafe extern "win64" fn CryptCATAdminAcquireContext(
@@ -3793,6 +3864,59 @@ mod tests {
                 TBS_E_TPM_NOT_FOUND
             );
             assert_eq!(out_len, 0);
+        }
+    }
+
+    #[test]
+    fn provider_helpers_borrow_unaligned_metadata_and_check_indices() {
+        use std::ptr::{addr_of_mut, null, null_mut};
+        unsafe {
+            let mut bytes = [0u8; 1 + size_of::<CryptProviderData>()];
+            let pd = bytes.as_mut_ptr().add(1).cast::<CryptProviderData>();
+            let mut sg = [0u8; 1 + size_of::<CryptProviderSgnr>() * 3];
+            let main = sg.as_mut_ptr().add(1).cast::<CryptProviderSgnr>();
+            let mut certs = [0u8; 1 + size_of::<CryptProviderCert>() * 2];
+            let chain = certs.as_mut_ptr().add(1).cast::<CryptProviderCert>();
+            addr_of_mut!((*pd).cs_signers).write_unaligned(1);
+            addr_of_mut!((*pd).pas_signers).write_unaligned(main);
+            addr_of_mut!((*main).cs_counter_signers).write_unaligned(2);
+            addr_of_mut!((*main).pas_counter_signers).write_unaligned(main.add(1).cast());
+            addr_of_mut!((*main.add(2)).cs_cert_chain).write_unaligned(2);
+            addr_of_mut!((*main.add(2)).pas_cert_chain).write_unaligned(chain);
+            assert_eq!(WTHelperGetProvSignerFromChain(pd.cast(), 0, 0, 1), main.cast());
+            let counter = WTHelperGetProvSignerFromChain(pd.cast(), 0, 1, 1);
+            assert_eq!(counter, main.add(2).cast());
+            assert_eq!(WTHelperGetProvSignerFromChain(pd.cast(), 0, 1, 2), null_mut());
+            assert_eq!(WTHelperGetProvSignerFromChain(pd.cast(), 1, 0, 0), null_mut());
+            assert_eq!(WTHelperGetProvCertFromChain(counter, 1), chain.add(1).cast());
+            assert_eq!(WTHelperGetProvCertFromChain(counter, 2), null_mut());
+            let mut privs = [0u8; 65];
+            let entries = privs.as_mut_ptr().add(1).cast::<CryptProviderPrivData>();
+            addr_of_mut!((*pd).cs_prov_priv_data).write_unaligned(2);
+            addr_of_mut!((*pd).pas_prov_priv_data).write_unaligned(entries.cast());
+            let id = [0xabu8; 16];
+            addr_of_mut!((*entries.add(1)).provider_id).write_unaligned(id);
+            assert_eq!(WTHelperGetProvPrivateDataFromChain(pd.cast(), id.as_ptr()), entries.add(1).cast());
+            assert_eq!(WTHelperGetProvPrivateDataFromChain(pd.cast(), [1; 16].as_ptr()), null_mut());
+            assert_eq!(WTHelperGetProvPrivateDataFromChain(pd.cast(), null()), null_mut());
+
+            let mut wtd = [0u8; 0x59];
+            let data = wtd.as_mut_ptr().add(1);
+            let mut fi = [0u8; 0x21];
+            let file = fi.as_mut_ptr().add(1);
+            let filename = [0x41u16, 0];
+            let handle = 0x1234usize as *mut c_void;
+            data.add(0x20).cast::<u32>().write_unaligned(WTD_CHOICE_FILE);
+            data.add(0x28).cast::<*const u8>().write_unaligned(file);
+            file.add(8).cast::<*const u16>().write_unaligned(filename.as_ptr());
+            file.add(16).cast::<*mut c_void>().write_unaligned(handle);
+            assert_eq!(WTHelperGetFileName(data.cast()), filename.as_ptr());
+            assert_eq!(WTHelperGetFileHandle(data.cast()), handle);
+            data.add(0x20).cast::<u32>().write_unaligned(WTD_CHOICE_CATALOG);
+            assert_eq!(WTHelperGetFileName(data.cast()), null());
+            assert_eq!(WTHelperGetFileHandle(data.cast()), crate::types::INVALID_HANDLE_VALUE);
+            assert_eq!(WTHelperGetFileName(null()), null());
+            assert_eq!(WTHelperGetFileHandle(null()), crate::types::INVALID_HANDLE_VALUE);
         }
     }
 
@@ -4212,7 +4336,7 @@ mod tests {
                 ),
                 1
             );
-            let mut eng_cfg = [0u8; 0x60];
+            let mut eng_cfg = [0u8; 0x58];
             std::ptr::write_unaligned(eng_cfg.as_mut_ptr() as *mut u32, eng_cfg.len() as u32);
             std::ptr::write_unaligned(
                 eng_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void,
@@ -4882,7 +5006,7 @@ mod tests {
                 ),
                 1
             );
-            let mut eng_cfg = [0u8; 0x60];
+            let mut eng_cfg = [0u8; 0x58];
             std::ptr::write_unaligned(eng_cfg.as_mut_ptr() as *mut u32, eng_cfg.len() as u32);
             std::ptr::write_unaligned(eng_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, root_st);
             let mut eng: *mut c_void = std::ptr::null_mut();
@@ -4985,7 +5109,7 @@ mod tests {
                 ),
                 1
             );
-            let mut eng2_cfg = [0u8; 0x60];
+            let mut eng2_cfg = [0u8; 0x58];
             std::ptr::write_unaligned(eng2_cfg.as_mut_ptr() as *mut u32, eng2_cfg.len() as u32);
             std::ptr::write_unaligned(
                 eng2_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void,
@@ -5032,7 +5156,7 @@ mod tests {
             //     `fake_ca_der` is NOT self-signed, so chain MUST emit ONLY [TEST_LEAF_DER].
             let empty_root_st =
                 crate::misc::crypt32::CertOpenStore(2 as *const u8, 0, 0, 0, std::ptr::null());
-            let mut eng3_cfg = [0u8; 0x60];
+            let mut eng3_cfg = [0u8; 0x58];
             std::ptr::write_unaligned(eng3_cfg.as_mut_ptr() as *mut u32, eng3_cfg.len() as u32);
             std::ptr::write_unaligned(
                 eng3_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void,
@@ -5470,7 +5594,7 @@ mod tests {
                 ),
                 1
             );
-            let mut eng_cfg = [0u8; 0x60];
+            let mut eng_cfg = [0u8; 0x58];
             std::ptr::write_unaligned(eng_cfg.as_mut_ptr() as *mut u32, eng_cfg.len() as u32);
             std::ptr::write_unaligned(eng_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, root_st);
             let mut eng: *mut c_void = std::ptr::null_mut();
@@ -5929,7 +6053,7 @@ mod tests {
                 ),
                 1
             );
-            let mut eng_cfg = [0u8; 0x60];
+            let mut eng_cfg = [0u8; 0x58];
             std::ptr::write_unaligned(eng_cfg.as_mut_ptr() as *mut u32, eng_cfg.len() as u32);
             std::ptr::write_unaligned(eng_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, root_st);
             let mut eng: *mut c_void = std::ptr::null_mut();
@@ -6454,7 +6578,7 @@ mod tests {
                 ),
                 1
             );
-            let mut eng_cfg = [0u8; 0x60];
+            let mut eng_cfg = [0u8; 0x58];
             std::ptr::write_unaligned(eng_cfg.as_mut_ptr() as *mut u32, eng_cfg.len() as u32);
             std::ptr::write_unaligned(eng_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, root_st);
             let mut eng: *mut c_void = std::ptr::null_mut();

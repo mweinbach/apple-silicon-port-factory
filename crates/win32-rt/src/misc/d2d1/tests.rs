@@ -1711,3 +1711,271 @@ fn d2d1_combine_outline_compare_area_with_holes_and_mesh_fill() {
         release_com(fac);
     }
 }
+#[test]
+fn wine12_geometry_realizations_retain_sources_and_use_current_transform() {
+    use super::render_target::{dc_create_filled_realization, dc_create_stroked_realization};
+    use std::ptr::{null, null_mut};
+    unsafe {
+        let mut factory = null_mut();
+        let iid = &IID_ID2D1_FACTORY2 as *const GUID as *const u8;
+        assert_eq!(D2D1CreateFactory(0, iid, null(), &mut factory), S_OK);
+        let mut device = null_mut();
+        let make_device: unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_of(factory).add(27).read_unaligned());
+        assert_eq!(make_device(factory, null_mut(), &mut device), S_OK);
+        let get_priority: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(vtbl_of(device).add(9).read_unaligned());
+        let set_priority: unsafe extern "win64" fn(*mut c_void, u32) =
+            std::mem::transmute(vtbl_of(device).add(10).read_unaligned());
+        assert_eq!(get_priority(device), 0);
+        set_priority(device, 1);
+        assert_eq!(get_priority(device), 1);
+        let make_dc: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(device).add(11).read_unaligned());
+        let mut dc = null_mut();
+        assert_eq!(make_dc(device, 0, &mut dc), S_OK);
+        let rect = D2D1_RECT_F {
+            left: 2.0,
+            top: 2.0,
+            right: 10.0,
+            bottom: 10.0,
+        };
+        let mut geom = null_mut();
+        assert_eq!(fac_create_rect_geom(factory.cast(), &rect, &mut geom), S_OK);
+        let mut filled = dc;
+        assert_eq!(
+            dc_create_filled_realization(dc.cast(), geom, f32::NAN, &mut filled),
+            E_INVALIDARG
+        );
+        assert!(filled.is_null());
+
+        let mut other = null_mut();
+        assert_eq!(D2D1CreateFactory(0, iid, null(), &mut other), S_OK);
+        let mut other_geom = null_mut();
+        assert_eq!(
+            fac_create_rect_geom(other.cast(), &rect, &mut other_geom),
+            S_OK
+        );
+        assert_eq!(
+            dc_create_filled_realization(dc.cast(), other_geom, 1.0, &mut filled),
+            D2DERR_WRONG_FACTORY
+        );
+        assert!(filled.is_null());
+        release_com(other_geom);
+        assert_eq!(release_com(other), 0);
+
+        assert_eq!(
+            dc_create_filled_realization(dc.cast(), geom, 0.25, &mut filled),
+            S_OK
+        );
+        let mut stroke = null_mut();
+        assert_eq!(
+            dc_create_stroked_realization(dc.cast(), geom, 0.25, 2.0, null_mut(), &mut stroke),
+            S_OK
+        );
+        assert_eq!(release_com(geom), 2);
+        let green = D2D1_COLOR_F {
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let mut brush = null_mut();
+        assert_eq!(
+            rt_create_solid_brush(dc.cast(), &green, null(), &mut brush),
+            S_OK
+        );
+        let draw: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(vtbl_of(dc).add(94).read_unaligned());
+        rt_begin_draw(dc.cast());
+        draw(dc, filled, brush);
+        let tr = D2D1_MATRIX_3X2_F {
+            dx: 12.0,
+            ..D2D1_MATRIX_3X2_F::identity()
+        };
+        rt_set_transform(dc.cast(), &tr);
+        draw(dc, stroke, brush);
+        assert_eq!(rt_end_draw(dc.cast(), null_mut(), null_mut()), S_OK);
+        assert_eq!(read_rt_pixel(dc, 5, 5), [0, 255, 0, 255]);
+        assert_eq!(read_rt_pixel(dc, 14, 5), [0, 255, 0, 255]);
+        assert_eq!(read_rt_pixel(dc, 17, 5), [0; 4]);
+        for obj in [filled, stroke, brush, dc, device, factory] {
+            assert_eq!(release_com(obj), 0);
+        }
+    }
+}
+
+#[test]
+fn wine12_pixel_units_and_bitmap_backed_image_brush_crop() {
+    use std::ptr::{null, null_mut};
+    unsafe {
+        let mut dc = null_mut();
+        assert_eq!(D2D1CreateDeviceContext(null_mut(), null(), &mut dc), S_OK);
+        let data = [
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let mut src = null_mut();
+        let props = D2D1_BITMAP_PROPERTIES {
+            dpiX: 192.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            rt_create_bitmap(
+                dc.cast(),
+                D2D1_SIZE_U {
+                    width: 4,
+                    height: 1
+                }
+                .to_u64(),
+                data.as_ptr().cast(),
+                16,
+                &props,
+                &mut src
+            ),
+            S_OK
+        );
+        rt_draw_bitmap(dc.cast(), src, null(), 1.0, 0, null());
+        assert_eq!(read_rt_pixel(dc, 2, 0), [0; 4]);
+        let set_mode: unsafe extern "win64" fn(*mut c_void, u32) =
+            std::mem::transmute(vtbl_of(dc).add(80).read_unaligned());
+        set_mode(dc, D2D1_UNIT_MODE_PIXELS);
+        rt_draw_bitmap(dc.cast(), src, null(), 1.0, 0, null());
+        assert_eq!(read_rt_pixel(dc, 2, 0), [0, 0, 255, 255]);
+        let mut brush = null_mut();
+        let image_props = D2D1_IMAGE_BRUSH_PROPERTIES {
+            sourceRectangle: D2D1_RECT_F {
+                left: 1.0,
+                top: 0.0,
+                right: 3.0,
+                bottom: 1.0,
+            },
+            extendModeX: D2D1_EXTEND_MODE_WRAP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: 0,
+        };
+        let create: unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const D2D1_IMAGE_BRUSH_PROPERTIES,
+            *const D2D1_BRUSH_PROPERTIES,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_of(dc).add(65).read_unaligned());
+        assert_eq!(create(dc, src, &image_props, null(), &mut brush), S_OK);
+        let region = D2D1_RECT_F {
+            left: 0.0,
+            top: 1.0,
+            right: 4.0,
+            bottom: 2.0,
+        };
+        rt_fill_rect(dc.cast(), &region, brush);
+        assert_eq!(read_rt_pixel(dc, 0, 1), [0, 0, 255, 255]);
+        assert_eq!(read_rt_pixel(dc, 3, 1), [0, 255, 0, 255]);
+        assert_eq!(release_com(brush), 0);
+        let mut brush1 = null_mut();
+        assert_eq!(
+            rt_create_bitmap_brush(dc.cast(), src, null(), null(), &mut brush1),
+            S_OK
+        );
+        let set: unsafe extern "win64" fn(*mut c_void, u32) =
+            std::mem::transmute(vtbl_of(brush1).add(16).read_unaligned());
+        let get: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(vtbl_of(brush1).add(17).read_unaligned());
+        let legacy_get: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(vtbl_of(brush1).add(14).read_unaligned());
+        set(brush1, 5);
+        set(brush1, 99);
+        assert_eq!(get(brush1), 5);
+        assert_eq!(legacy_get(brush1), 1);
+        for p in [brush1, src, dc] {
+            assert_eq!(release_com(p), 0);
+        }
+    }
+}
+
+#[test]
+fn wine12_color_context_roundtrip_and_bitmap_lifetime() {
+    use std::ptr::{null, null_mut};
+    unsafe {
+        let mut dc = null_mut();
+        assert_eq!(D2D1CreateDeviceContext(null_mut(), null(), &mut dc), S_OK);
+        let create: unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *const u8,
+            u32,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_of(dc).add(59).read_unaligned());
+        let mut ctx = dc;
+        assert_eq!(
+            create(dc, D2D1_COLOR_SPACE_CUSTOM, null(), 19, &mut ctx),
+            E_INVALIDARG
+        );
+        assert!(ctx.is_null());
+        let mut bytes = crate::misc::mscms::builtin_srgb_icc_bytes().clone();
+        bytes[52..56].copy_from_slice(b"Test");
+        let expected = bytes.clone();
+        assert_eq!(
+            create(
+                dc,
+                D2D1_COLOR_SPACE_CUSTOM,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut ctx
+            ),
+            S_OK
+        );
+        bytes.fill(0xff);
+        let get_space: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(vtbl_of(ctx).add(4).read_unaligned());
+        let get_size: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(vtbl_of(ctx).add(5).read_unaligned());
+        let get: unsafe extern "win64" fn(*mut c_void, *mut u8, u32) -> HRESULT =
+            std::mem::transmute(vtbl_of(ctx).add(6).read_unaligned());
+        assert_eq!(get_space(ctx), D2D1_COLOR_SPACE_CUSTOM);
+        assert_eq!(get_size(ctx) as usize, expected.len());
+        assert_eq!(
+            get(ctx, bytes.as_mut_ptr().add(1), 3),
+            D2DERR_INSUFFICIENT_BUFFER
+        );
+        assert_eq!(&bytes[..5], &[255, 0, 0, 0, 255]);
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: Default::default(),
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: 0,
+            _pad: 0,
+            colorContext: ctx,
+        };
+        let mut bmp = null_mut();
+        assert_eq!(
+            dc_create_bitmap1(
+                dc.cast(),
+                D2D1_SIZE_U {
+                    width: 1,
+                    height: 1
+                }
+                .to_u64(),
+                null(),
+                0,
+                &props,
+                &mut bmp
+            ),
+            S_OK
+        );
+        assert_eq!(release_com(ctx), 1);
+        let get_context: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) =
+            std::mem::transmute(vtbl_of(bmp).add(11).read_unaligned());
+        let mut copy = null_mut();
+        get_context(bmp, &mut copy);
+        assert_eq!(copy, ctx);
+        assert_eq!(release_com(bmp), 0);
+        assert_eq!(get(copy, bytes.as_mut_ptr(), bytes.len() as u32), S_OK);
+        assert_eq!(bytes, expected);
+        assert_eq!(release_com(copy), 0);
+        assert_eq!(release_com(dc), 0);
+    }
+}

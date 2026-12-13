@@ -8,6 +8,11 @@
 //! Windows CLSIDs and self-contained flat `ImageCodecInfo` packing), and real
 //! PNG / JPEG (with `EncoderQuality`) / BMP / GIF / TIFF file save and load via
 //! Apple ImageIO.
+//!
+//! GDI+ path, cap and pen operations follow Wine 12.0-rc2's gdiplus.spec,
+//! dlls/gdiplus/{graphicspath,customlinecap,pen,graphics}.c. Adapted portions
+//! copyright (C) 2007 Google (Evan Stade) and the Wine authors, LGPL-2.1-or-later.
+//! Encoder parameter discovery describes the native ImageIO backend.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -18,7 +23,420 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::types::{BOOL, LPCWSTR};
 
+// Geometry entry points. The build script scans this module only.
+mod geometry;
+pub use geometry::{
+    GdipAddPathBeziers, GdipAddPathBeziersI, GdipAddPathClosedCurve, GdipAddPathClosedCurveI,
+    GdipAddPathCurve, GdipAddPathCurveI, GdipAddPathEllipseI, GdipAddPathLine2, GdipAddPathLine2I,
+    GdipAddPathLineI, GdipAddPathPath, GdipAddPathPolygon, GdipAddPathPolygonI, GdipAddPathRectangleI,
+    GdipAddPathRectangles, GdipAddPathRectanglesI, GdipClearPathMarkers, GdipCloneBrush,
+    GdipCloneCustomLineCap, GdipClonePath, GdipClonePen, GdipClosePathFigure, GdipClosePathFigures,
+    GdipCreatePath, GdipCreatePath2, GdipCreatePath2I, GdipCreatePathIter, GdipDeleteCustomLineCap,
+    GdipDeletePath, GdipDeletePathIter, GdipDrawBeziers, GdipDrawBeziersI, GdipDrawClosedCurve,
+    GdipDrawClosedCurveI, GdipDrawCurve, GdipDrawCurveI, GdipDrawEllipseI, GdipDrawLines,
+    GdipDrawLinesI, GdipDrawPath, GdipDrawPolygon, GdipDrawPolygonI, GdipDrawRectangleI,
+    GdipDrawRectangles, GdipDrawRectanglesI, GdipFillClosedCurve, GdipFillClosedCurveI,
+    GdipFillEllipseI, GdipFillPath, GdipFillPolygon, GdipFillPolygon2, GdipFillPolygon2I,
+    GdipFillPolygonI, GdipFillRectangles, GdipFillRectanglesI, GdipGetAdjustableArrowCapFillState,
+    GdipGetAdjustableArrowCapHeight, GdipGetAdjustableArrowCapMiddleInset,
+    GdipGetAdjustableArrowCapWidth, GdipGetBrushType, GdipGetCustomLineCapBaseCap,
+    GdipGetCustomLineCapBaseInset, GdipGetCustomLineCapStrokeCaps, GdipGetCustomLineCapStrokeJoin,
+    GdipGetCustomLineCapType, GdipGetCustomLineCapWidthScale, GdipGetPathData, GdipGetPathFillMode,
+    GdipGetPathLastPoint, GdipGetPathPoints, GdipGetPathPointsI, GdipGetPathTypes,
+    GdipGetPathWorldBounds, GdipGetPathWorldBoundsI, GdipGetPenBrushFill, GdipGetPenCompoundArray,
+    GdipGetPenCompoundCount, GdipGetPenCustomEndCap, GdipGetPenCustomStartCap, GdipGetPenDashArray,
+    GdipGetPenDashCap197819, GdipGetPenDashCount, GdipGetPenDashOffset, GdipGetPenDashStyle,
+    GdipGetPenEndCap, GdipGetPenFillType, GdipGetPenLineJoin, GdipGetPenMiterLimit, GdipGetPenMode,
+    GdipGetPenStartCap, GdipGetPenTransform, GdipGetPenUnit, GdipGetPointCount,
+    GdipIsOutlineVisiblePathPointI, GdipIsVisiblePathPointI, GdipMultiplyPenTransform,
+    GdipPathIterCopyData, GdipPathIterEnumerate, GdipPathIterGetCount, GdipPathIterGetSubpathCount,
+    GdipPathIterHasCurve, GdipPathIterIsValid, GdipPathIterNextMarker, GdipPathIterNextMarkerPath,
+    GdipPathIterNextPathType, GdipPathIterNextSubpath, GdipPathIterNextSubpathPath,
+    GdipPathIterRewind, GdipResetPath, GdipResetPenTransform, GdipReversePath,
+    GdipSetAdjustableArrowCapFillState, GdipSetCustomLineCapBaseCap, GdipSetCustomLineCapStrokeCaps,
+    GdipSetCustomLineCapStrokeJoin, GdipSetPathFillMode, GdipSetPathMarker, GdipSetPenBrushFill,
+    GdipSetPenCompoundArray, GdipSetPenCustomEndCap, GdipSetPenCustomStartCap, GdipSetPenDashArray,
+    GdipSetPenDashCap197819, GdipSetPenDashStyle, GdipSetPenEndCap, GdipSetPenLineCap197819,
+    GdipSetPenLineJoin, GdipSetPenMode, GdipSetPenStartCap, GdipSetPenTransform, GdipSetPenUnit,
+    GdipStartPathFigure, GdipTransformPath,
+};
+use geometry::{
+    gdip_add_path_arc, gdip_add_path_arc_i, gdip_add_path_bezier, gdip_add_path_bezier_i,
+    gdip_add_path_closed_curve2, gdip_add_path_closed_curve2_i, gdip_add_path_curve2,
+    gdip_add_path_curve2_i, gdip_add_path_curve3, gdip_add_path_curve3_i, gdip_add_path_ellipse,
+    gdip_add_path_line, gdip_add_path_pie, gdip_add_path_pie_i, gdip_add_path_rectangle,
+    gdip_create_adjustable_arrow_cap, gdip_create_custom_line_cap, gdip_create_pen2, gdip_draw_arc,
+    gdip_draw_arc_i, gdip_draw_bezier, gdip_draw_bezier_i, gdip_draw_closed_curve2,
+    gdip_draw_closed_curve2_i, gdip_draw_curve2, gdip_draw_curve2_i, gdip_draw_curve3,
+    gdip_draw_curve3_i, gdip_draw_ellipse, gdip_draw_pie, gdip_draw_pie_i, gdip_draw_rectangle,
+    gdip_fill_closed_curve2, gdip_fill_closed_curve2_i, gdip_fill_ellipse, gdip_fill_pie,
+    gdip_fill_pie_i, gdip_flatten_path, gdip_is_outline_visible_path_point,
+    gdip_is_visible_path_point, gdip_rotate_pen_transform, gdip_scale_pen_transform,
+    gdip_set_adjustable_arrow_cap_height, gdip_set_adjustable_arrow_cap_middle_inset,
+    gdip_set_adjustable_arrow_cap_width, gdip_set_custom_line_cap_base_inset,
+    gdip_set_custom_line_cap_width_scale, gdip_set_pen_dash_offset, gdip_set_pen_miter_limit,
+    gdip_translate_pen_transform, gdip_widen_path,
+};
+// @exports GdipAddPathBeziers GdipAddPathBeziersI GdipAddPathClosedCurve GdipAddPathClosedCurveI
+// @exports GdipAddPathCurve GdipAddPathCurveI GdipAddPathEllipseI GdipAddPathLine2 GdipAddPathLine2I
+// @exports GdipAddPathLineI GdipAddPathPath GdipAddPathPolygon GdipAddPathPolygonI
+// @exports GdipAddPathRectangleI GdipAddPathRectangles GdipAddPathRectanglesI GdipClearPathMarkers
+// @exports GdipCloneBrush GdipCloneCustomLineCap GdipClonePath GdipClonePen GdipClosePathFigure
+// @exports GdipClosePathFigures GdipCreatePath GdipCreatePath2 GdipCreatePath2I GdipCreatePathIter
+// @exports GdipDeleteCustomLineCap GdipDeletePath GdipDeletePathIter GdipDrawBeziers GdipDrawBeziersI
+// @exports GdipDrawClosedCurve GdipDrawClosedCurveI GdipDrawCurve GdipDrawCurveI GdipDrawEllipseI
+// @exports GdipDrawLines GdipDrawLinesI GdipDrawPath GdipDrawPolygon GdipDrawPolygonI
+// @exports GdipDrawRectangleI GdipDrawRectangles GdipDrawRectanglesI GdipFillClosedCurve
+// @exports GdipFillClosedCurveI GdipFillEllipseI GdipFillPath GdipFillPolygon GdipFillPolygon2
+// @exports GdipFillPolygon2I GdipFillPolygonI GdipFillRectangles GdipFillRectanglesI
+// @exports GdipGetAdjustableArrowCapFillState GdipGetAdjustableArrowCapHeight
+// @exports GdipGetAdjustableArrowCapMiddleInset GdipGetAdjustableArrowCapWidth GdipGetBrushType
+// @exports GdipGetCustomLineCapBaseCap GdipGetCustomLineCapBaseInset GdipGetCustomLineCapStrokeCaps
+// @exports GdipGetCustomLineCapStrokeJoin GdipGetCustomLineCapType GdipGetCustomLineCapWidthScale
+// @exports GdipGetPathData GdipGetPathFillMode GdipGetPathLastPoint GdipGetPathPoints
+// @exports GdipGetPathPointsI GdipGetPathTypes GdipGetPathWorldBounds GdipGetPathWorldBoundsI
+// @exports GdipGetPenBrushFill GdipGetPenCompoundArray GdipGetPenCompoundCount GdipGetPenCustomEndCap
+// @exports GdipGetPenCustomStartCap GdipGetPenDashArray GdipGetPenDashCap197819 GdipGetPenDashCount
+// @exports GdipGetPenDashOffset GdipGetPenDashStyle GdipGetPenEndCap GdipGetPenFillType
+// @exports GdipGetPenLineJoin GdipGetPenMiterLimit GdipGetPenMode GdipGetPenStartCap
+// @exports GdipGetPenTransform GdipGetPenUnit GdipGetPointCount GdipIsOutlineVisiblePathPointI
+// @exports GdipIsVisiblePathPointI GdipMultiplyPenTransform GdipPathIterCopyData
+// @exports GdipPathIterEnumerate GdipPathIterGetCount GdipPathIterGetSubpathCount
+// @exports GdipPathIterHasCurve GdipPathIterIsValid GdipPathIterNextMarker GdipPathIterNextMarkerPath
+// @exports GdipPathIterNextPathType GdipPathIterNextSubpath GdipPathIterNextSubpathPath
+// @exports GdipPathIterRewind GdipResetPath GdipResetPenTransform GdipReversePath
+// @exports GdipSetAdjustableArrowCapFillState GdipSetCustomLineCapBaseCap
+// @exports GdipSetCustomLineCapStrokeCaps GdipSetCustomLineCapStrokeJoin GdipSetPathFillMode
+// @exports GdipSetPathMarker GdipSetPenBrushFill GdipSetPenCompoundArray GdipSetPenCustomEndCap
+// @exports GdipSetPenCustomStartCap GdipSetPenDashArray GdipSetPenDashCap197819 GdipSetPenDashStyle
+// @exports GdipSetPenEndCap GdipSetPenLineCap197819 GdipSetPenLineJoin GdipSetPenMode
+// @exports GdipSetPenStartCap GdipSetPenTransform GdipSetPenUnit GdipStartPathFigure
+// @exports GdipTransformPath
+
+mod state;
+pub use state::{
+    GdipBeginContainer, GdipBeginContainer2, GdipBeginContainerI, GdipCreateBitmapFromGraphics,
+    GdipCreateFromHDC2, GdipEndContainer, GdipFlush, GdipGetCompositingMode,
+    GdipGetCompositingQuality, GdipGetPageScale, GdipGetPageUnit, GdipGetPixelOffsetMode,
+    GdipGetRenderingOrigin, GdipGetTextContrast, GdipGetTextRenderingHint, GdipMultiplyWorldTransform,
+    GdipRestoreGraphics, GdipSaveGraphics, GdipSetCompositingMode, GdipSetCompositingQuality,
+    GdipSetPageUnit, GdipSetPixelOffsetMode, GdipSetRenderingOrigin, GdipSetTextContrast,
+    GdipSetTextRenderingHint, GdipTransformPoints, GdipTransformPointsI,
+};
+use state::{
+    gdip_set_page_scale,
+};
+// @exports GdipBeginContainer GdipBeginContainer2 GdipBeginContainerI GdipCreateBitmapFromGraphics
+// @exports GdipCreateFromHDC2 GdipEndContainer GdipFlush GdipGetCompositingMode
+// @exports GdipGetCompositingQuality GdipGetPageScale GdipGetPageUnit GdipGetPixelOffsetMode
+// @exports GdipGetRenderingOrigin GdipGetTextContrast GdipGetTextRenderingHint
+// @exports GdipMultiplyWorldTransform GdipRestoreGraphics GdipSaveGraphics GdipSetCompositingMode
+// @exports GdipSetCompositingQuality GdipSetPageUnit GdipSetPixelOffsetMode GdipSetRenderingOrigin
+// @exports GdipSetTextContrast GdipSetTextRenderingHint GdipTransformPoints GdipTransformPointsI
+
+mod region;
+pub use region::{
+    GdipCloneRegion, GdipCombineRegionPath, GdipCombineRegionRect, GdipCombineRegionRectI,
+    GdipCombineRegionRegion, GdipCreateRegion, GdipCreateRegionHrgn, GdipCreateRegionPath,
+    GdipCreateRegionRect, GdipCreateRegionRectI, GdipCreateRegionRgnData, GdipDeleteRegion,
+    GdipFillRegion, GdipGetClip, GdipGetClipBounds, GdipGetClipBoundsI, GdipGetRegionBounds,
+    GdipGetRegionBoundsI, GdipGetRegionData, GdipGetRegionDataSize, GdipGetRegionHRgn,
+    GdipGetRegionScans, GdipGetRegionScansCount, GdipGetRegionScansI, GdipGetVisibleClipBounds,
+    GdipGetVisibleClipBoundsI, GdipIsClipEmpty, GdipIsEmptyRegion, GdipIsEqualRegion,
+    GdipIsInfiniteRegion, GdipIsVisibleClipEmpty, GdipIsVisiblePointI, GdipIsVisibleRectI,
+    GdipIsVisibleRegionPointI, GdipIsVisibleRegionRectI, GdipResetClip, GdipSetClipGraphics,
+    GdipSetClipHrgn, GdipSetClipPath, GdipSetClipRectI, GdipSetClipRegion, GdipSetEmpty,
+    GdipSetInfinite, GdipTransformRegion, GdipTranslateClipI, GdipTranslateRegionI,
+};
+use region::{
+    gdip_is_visible_point, gdip_is_visible_rect, gdip_is_visible_region_point,
+    gdip_is_visible_region_rect, gdip_set_clip_rect, gdip_translate_clip, gdip_translate_region,
+};
+// @exports GdipCloneRegion GdipCombineRegionPath GdipCombineRegionRect GdipCombineRegionRectI
+// @exports GdipCombineRegionRegion GdipCreateRegion GdipCreateRegionHrgn GdipCreateRegionPath
+// @exports GdipCreateRegionRect GdipCreateRegionRectI GdipCreateRegionRgnData GdipDeleteRegion
+// @exports GdipFillRegion GdipGetClip GdipGetClipBounds GdipGetClipBoundsI GdipGetRegionBounds
+// @exports GdipGetRegionBoundsI GdipGetRegionData GdipGetRegionDataSize GdipGetRegionHRgn
+// @exports GdipGetRegionScans GdipGetRegionScansCount GdipGetRegionScansI GdipGetVisibleClipBounds
+// @exports GdipGetVisibleClipBoundsI GdipIsClipEmpty GdipIsEmptyRegion GdipIsEqualRegion
+// @exports GdipIsInfiniteRegion GdipIsVisibleClipEmpty GdipIsVisiblePointI GdipIsVisibleRectI
+// @exports GdipIsVisibleRegionPointI GdipIsVisibleRegionRectI GdipResetClip GdipSetClipGraphics
+// @exports GdipSetClipHrgn GdipSetClipPath GdipSetClipRectI GdipSetClipRegion GdipSetEmpty
+// @exports GdipSetInfinite GdipTransformRegion GdipTranslateClipI GdipTranslateRegionI
+
+mod attributes;
+pub use attributes::{
+    GdipCloneImageAttributes, GdipCreateImageAttributes, GdipDisposeImageAttributes,
+    GdipGetImageAttributesAdjustedPalette, GdipResetImageAttributes, GdipSetImageAttributesColorKeys,
+    GdipSetImageAttributesColorMatrix, GdipSetImageAttributesNoOp, GdipSetImageAttributesRemapTable,
+    GdipSetImageAttributesWrapMode,
+};
+use attributes::{
+    gdip_set_image_attributes_gamma,
+};
+// @exports GdipCloneImageAttributes GdipCreateImageAttributes GdipDisposeImageAttributes
+// @exports GdipGetImageAttributesAdjustedPalette GdipResetImageAttributes
+// @exports GdipSetImageAttributesColorKeys GdipSetImageAttributesColorMatrix
+// @exports GdipSetImageAttributesNoOp GdipSetImageAttributesRemapTable GdipSetImageAttributesWrapMode
+
+mod image_ops;
+pub use image_ops::{
+    GdipDrawImagePointRectI, GdipDrawImagePoints, GdipDrawImagePointsI, GdipDrawImagePointsRectI,
+};
+use image_ops::{
+    gdip_draw_image_point_rect, gdip_draw_image_points_rect,
+};
+// @exports GdipDrawImagePointRectI GdipDrawImagePoints GdipDrawImagePointsI GdipDrawImagePointsRectI
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "GdipAddPathArc",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_arc)),
+    },
+    crate::Export {
+        name: "GdipAddPathArcI",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_arc_i)),
+    },
+    crate::Export {
+        name: "GdipAddPathBezier",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_bezier)),
+    },
+    crate::Export {
+        name: "GdipAddPathBezierI",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_bezier_i)),
+    },
+    crate::Export {
+        name: "GdipAddPathClosedCurve2",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_closed_curve2)),
+    },
+    crate::Export {
+        name: "GdipAddPathClosedCurve2I",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_closed_curve2_i)),
+    },
+    crate::Export {
+        name: "GdipAddPathCurve2",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_curve2)),
+    },
+    crate::Export {
+        name: "GdipAddPathCurve2I",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_curve2_i)),
+    },
+    crate::Export {
+        name: "GdipAddPathCurve3",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_curve3)),
+    },
+    crate::Export {
+        name: "GdipAddPathCurve3I",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_curve3_i)),
+    },
+    crate::Export {
+        name: "GdipAddPathEllipse",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_ellipse)),
+    },
+    crate::Export {
+        name: "GdipAddPathLine",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_line)),
+    },
+    crate::Export {
+        name: "GdipAddPathPie",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_pie)),
+    },
+    crate::Export {
+        name: "GdipAddPathPieI",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_pie_i)),
+    },
+    crate::Export {
+        name: "GdipAddPathRectangle",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_rectangle)),
+    },
+    crate::Export {
+        name: "GdipCreateAdjustableArrowCap",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_create_adjustable_arrow_cap)),
+    },
+    crate::Export {
+        name: "GdipCreateCustomLineCap",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_create_custom_line_cap)),
+    },
+    crate::Export {
+        name: "GdipCreatePen2",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_create_pen2)),
+    },
+    crate::Export {
+        name: "GdipDrawArc",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_arc)),
+    },
+    crate::Export {
+        name: "GdipDrawArcI",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_arc_i)),
+    },
+    crate::Export {
+        name: "GdipDrawBezier",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_bezier)),
+    },
+    crate::Export {
+        name: "GdipDrawBezierI",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_bezier_i)),
+    },
+    crate::Export {
+        name: "GdipDrawClosedCurve2",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_closed_curve2)),
+    },
+    crate::Export {
+        name: "GdipDrawClosedCurve2I",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_closed_curve2_i)),
+    },
+    crate::Export {
+        name: "GdipDrawCurve2",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_curve2)),
+    },
+    crate::Export {
+        name: "GdipDrawCurve2I",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_curve2_i)),
+    },
+    crate::Export {
+        name: "GdipDrawCurve3",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_curve3)),
+    },
+    crate::Export {
+        name: "GdipDrawCurve3I",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_curve3_i)),
+    },
+    crate::Export {
+        name: "GdipDrawEllipse",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_ellipse)),
+    },
+    crate::Export {
+        name: "GdipDrawPie",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_pie)),
+    },
+    crate::Export {
+        name: "GdipDrawPieI",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_pie_i)),
+    },
+    crate::Export {
+        name: "GdipDrawRectangle",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_rectangle)),
+    },
+    crate::Export {
+        name: "GdipFillClosedCurve2",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_fill_closed_curve2)),
+    },
+    crate::Export {
+        name: "GdipFillClosedCurve2I",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_fill_closed_curve2_i)),
+    },
+    crate::Export {
+        name: "GdipFillEllipse",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_fill_ellipse)),
+    },
+    crate::Export {
+        name: "GdipFillPie",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_fill_pie)),
+    },
+    crate::Export {
+        name: "GdipFillPieI",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_fill_pie_i)),
+    },
+    crate::Export {
+        name: "GdipFlattenPath",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_flatten_path)),
+    },
+    crate::Export {
+        name: "GdipIsOutlineVisiblePathPoint",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_is_outline_visible_path_point)),
+    },
+    crate::Export {
+        name: "GdipIsVisiblePathPoint",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_is_visible_path_point)),
+    },
+    crate::Export {
+        name: "GdipRotatePenTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_rotate_pen_transform)),
+    },
+    crate::Export {
+        name: "GdipScalePenTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_scale_pen_transform)),
+    },
+    crate::Export {
+        name: "GdipSetAdjustableArrowCapHeight",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_adjustable_arrow_cap_height)),
+    },
+    crate::Export {
+        name: "GdipSetAdjustableArrowCapMiddleInset",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_adjustable_arrow_cap_middle_inset)),
+    },
+    crate::Export {
+        name: "GdipSetAdjustableArrowCapWidth",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_adjustable_arrow_cap_width)),
+    },
+    crate::Export {
+        name: "GdipSetCustomLineCapBaseInset",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_custom_line_cap_base_inset)),
+    },
+    crate::Export {
+        name: "GdipSetCustomLineCapWidthScale",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_custom_line_cap_width_scale)),
+    },
+    crate::Export {
+        name: "GdipSetPenDashOffset",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_pen_dash_offset)),
+    },
+    crate::Export {
+        name: "GdipSetPenMiterLimit",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_pen_miter_limit)),
+    },
+    crate::Export {
+        name: "GdipTranslatePenTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_translate_pen_transform)),
+    },
+    crate::Export {
+        name: "GdipWidenPath",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_widen_path)),
+    },
+    crate::Export {
+        name: "GdipSetPageScale",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_page_scale)),
+    },
+    crate::Export {
+        name: "GdipIsVisiblePoint",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_is_visible_point)),
+    },
+    crate::Export {
+        name: "GdipIsVisibleRect",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_is_visible_rect)),
+    },
+    crate::Export {
+        name: "GdipIsVisibleRegionPoint",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_is_visible_region_point)),
+    },
+    crate::Export {
+        name: "GdipIsVisibleRegionRect",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_is_visible_region_rect)),
+    },
+    crate::Export {
+        name: "GdipSetClipRect",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_clip_rect)),
+    },
+    crate::Export {
+        name: "GdipTranslateClip",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_translate_clip)),
+    },
+    crate::Export {
+        name: "GdipTranslateRegion",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_translate_region)),
+    },
+    crate::Export {
+        name: "GdipSetImageAttributesGamma",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_image_attributes_gamma)),
+    },
+    crate::Export {
+        name: "GdipDrawImagePointRect",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_image_point_rect)),
+    },
+    crate::Export {
+        name: "GdipDrawImagePointsRect",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_image_points_rect)),
+    },
     crate::Export {
         name: "GdipCreateMatrix2",
         ptr: crate::Ptr(crate::bridge_entry!(gdip_create_matrix2_impl)),
@@ -91,8 +509,388 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         name: "GdipDrawImageRectRect",
         ptr: crate::Ptr(crate::bridge_entry!(gdip_draw_image_rect_rect_impl)),
     },
+    crate::Export {
+        name: "GdipDrawImageRectRectI",
+        ptr: crate::Ptr(crate::bridge_entry!(GdipDrawImageRectRectI)),
+    },
 ];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (1, "GdipAddPathArc"),
+    (2, "GdipAddPathArcI"),
+    (3, "GdipAddPathBezier"),
+    (4, "GdipAddPathBezierI"),
+    (5, "GdipAddPathBeziers"),
+    (6, "GdipAddPathBeziersI"),
+    (7, "GdipAddPathClosedCurve2"),
+    (8, "GdipAddPathClosedCurve2I"),
+    (9, "GdipAddPathClosedCurve"),
+    (10, "GdipAddPathClosedCurveI"),
+    (11, "GdipAddPathCurve2"),
+    (12, "GdipAddPathCurve2I"),
+    (13, "GdipAddPathCurve3"),
+    (14, "GdipAddPathCurve3I"),
+    (15, "GdipAddPathCurve"),
+    (16, "GdipAddPathCurveI"),
+    (17, "GdipAddPathEllipse"),
+    (18, "GdipAddPathEllipseI"),
+    (19, "GdipAddPathLine2"),
+    (20, "GdipAddPathLine2I"),
+    (21, "GdipAddPathLine"),
+    (22, "GdipAddPathLineI"),
+    (23, "GdipAddPathPath"),
+    (24, "GdipAddPathPie"),
+    (25, "GdipAddPathPieI"),
+    (26, "GdipAddPathPolygon"),
+    (27, "GdipAddPathPolygonI"),
+    (28, "GdipAddPathRectangle"),
+    (29, "GdipAddPathRectangleI"),
+    (30, "GdipAddPathRectangles"),
+    (31, "GdipAddPathRectanglesI"),
+    (35, "GdipBeginContainer2"),
+    (36, "GdipBeginContainer"),
+    (37, "GdipBeginContainerI"),
+    (38, "GdipBitmapGetPixel"),
+    (39, "GdipBitmapLockBits"),
+    (40, "GdipBitmapSetPixel"),
+    (41, "GdipBitmapSetResolution"),
+    (42, "GdipBitmapUnlockBits"),
+    (43, "GdipClearPathMarkers"),
+    (44, "GdipCloneBitmapArea"),
+    (45, "GdipCloneBitmapAreaI"),
+    (46, "GdipCloneBrush"),
+    (47, "GdipCloneCustomLineCap"),
+    (50, "GdipCloneImage"),
+    (51, "GdipCloneImageAttributes"),
+    (52, "GdipCloneMatrix"),
+    (53, "GdipClonePath"),
+    (54, "GdipClonePen"),
+    (55, "GdipCloneRegion"),
+    (57, "GdipClosePathFigure"),
+    (58, "GdipClosePathFigures"),
+    (59, "GdipCombineRegionPath"),
+    (60, "GdipCombineRegionRect"),
+    (61, "GdipCombineRegionRectI"),
+    (62, "GdipCombineRegionRegion"),
+    (64, "GdipCreateAdjustableArrowCap"),
+    (66, "GdipCreateBitmapFromFile"),
+    (69, "GdipCreateBitmapFromGraphics"),
+    (70, "GdipCreateBitmapFromHBITMAP"),
+    (73, "GdipCreateBitmapFromScan0"),
+    (77, "GdipCreateCustomLineCap"),
+    (83, "GdipCreateFromHDC2"),
+    (84, "GdipCreateFromHDC"),
+    (87, "GdipCreateHBITMAPFromBitmap"),
+    (91, "GdipCreateImageAttributes"),
+    (98, "GdipCreateMatrix2"),
+    (99, "GdipCreateMatrix3"),
+    (100, "GdipCreateMatrix3I"),
+    (101, "GdipCreateMatrix"),
+    (107, "GdipCreatePath2"),
+    (108, "GdipCreatePath2I"),
+    (109, "GdipCreatePath"),
+    (113, "GdipCreatePathIter"),
+    (114, "GdipCreatePen1"),
+    (115, "GdipCreatePen2"),
+    (116, "GdipCreateRegion"),
+    (117, "GdipCreateRegionHrgn"),
+    (118, "GdipCreateRegionPath"),
+    (119, "GdipCreateRegionRect"),
+    (120, "GdipCreateRegionRectI"),
+    (121, "GdipCreateRegionRgnData"),
+    (122, "GdipCreateSolidFill"),
+    (130, "GdipDeleteBrush"),
+    (132, "GdipDeleteCustomLineCap"),
+    (135, "GdipDeleteGraphics"),
+    (136, "GdipDeleteMatrix"),
+    (137, "GdipDeletePath"),
+    (138, "GdipDeletePathIter"),
+    (139, "GdipDeletePen"),
+    (141, "GdipDeleteRegion"),
+    (143, "GdipDisposeImage"),
+    (144, "GdipDisposeImageAttributes"),
+    (145, "GdipDrawArc"),
+    (146, "GdipDrawArcI"),
+    (147, "GdipDrawBezier"),
+    (148, "GdipDrawBezierI"),
+    (149, "GdipDrawBeziers"),
+    (150, "GdipDrawBeziersI"),
+    (152, "GdipDrawClosedCurve2"),
+    (153, "GdipDrawClosedCurve2I"),
+    (154, "GdipDrawClosedCurve"),
+    (155, "GdipDrawClosedCurveI"),
+    (156, "GdipDrawCurve2"),
+    (157, "GdipDrawCurve2I"),
+    (158, "GdipDrawCurve3"),
+    (159, "GdipDrawCurve3I"),
+    (160, "GdipDrawCurve"),
+    (161, "GdipDrawCurveI"),
+    (163, "GdipDrawEllipse"),
+    (164, "GdipDrawEllipseI"),
+    (165, "GdipDrawImage"),
+    (166, "GdipDrawImageI"),
+    (167, "GdipDrawImagePointRect"),
+    (168, "GdipDrawImagePointRectI"),
+    (169, "GdipDrawImagePoints"),
+    (170, "GdipDrawImagePointsI"),
+    (171, "GdipDrawImagePointsRect"),
+    (172, "GdipDrawImagePointsRectI"),
+    (173, "GdipDrawImageRect"),
+    (174, "GdipDrawImageRectI"),
+    (175, "GdipDrawImageRectRect"),
+    (176, "GdipDrawImageRectRectI"),
+    (177, "GdipDrawLine"),
+    (178, "GdipDrawLineI"),
+    (179, "GdipDrawLines"),
+    (180, "GdipDrawLinesI"),
+    (181, "GdipDrawPath"),
+    (182, "GdipDrawPie"),
+    (183, "GdipDrawPieI"),
+    (184, "GdipDrawPolygon"),
+    (185, "GdipDrawPolygonI"),
+    (186, "GdipDrawRectangle"),
+    (187, "GdipDrawRectangleI"),
+    (188, "GdipDrawRectangles"),
+    (189, "GdipDrawRectanglesI"),
+    (192, "GdipEndContainer"),
+    (205, "GdipFillClosedCurve2"),
+    (206, "GdipFillClosedCurve2I"),
+    (207, "GdipFillClosedCurve"),
+    (208, "GdipFillClosedCurveI"),
+    (209, "GdipFillEllipse"),
+    (210, "GdipFillEllipseI"),
+    (211, "GdipFillPath"),
+    (212, "GdipFillPie"),
+    (213, "GdipFillPieI"),
+    (214, "GdipFillPolygon2"),
+    (215, "GdipFillPolygon2I"),
+    (216, "GdipFillPolygon"),
+    (217, "GdipFillPolygonI"),
+    (218, "GdipFillRectangle"),
+    (219, "GdipFillRectangleI"),
+    (220, "GdipFillRectangles"),
+    (221, "GdipFillRectanglesI"),
+    (222, "GdipFillRegion"),
+    (223, "GdipFlattenPath"),
+    (224, "GdipFlush"),
+    (226, "GdipGetAdjustableArrowCapFillState"),
+    (227, "GdipGetAdjustableArrowCapHeight"),
+    (228, "GdipGetAdjustableArrowCapMiddleInset"),
+    (229, "GdipGetAdjustableArrowCapWidth"),
+    (231, "GdipGetBrushType"),
+    (234, "GdipGetClip"),
+    (235, "GdipGetClipBounds"),
+    (236, "GdipGetClipBoundsI"),
+    (237, "GdipGetCompositingMode"),
+    (238, "GdipGetCompositingQuality"),
+    (239, "GdipGetCustomLineCapBaseCap"),
+    (240, "GdipGetCustomLineCapBaseInset"),
+    (241, "GdipGetCustomLineCapStrokeCaps"),
+    (242, "GdipGetCustomLineCapStrokeJoin"),
+    (243, "GdipGetCustomLineCapType"),
+    (244, "GdipGetCustomLineCapWidthScale"),
+    (246, "GdipGetDpiX"),
+    (247, "GdipGetDpiY"),
+    (249, "GdipGetEncoderParameterList"),
+    (250, "GdipGetEncoderParameterListSize"),
+    (267, "GdipGetImageAttributesAdjustedPalette"),
+    (268, "GdipGetImageBounds"),
+    (269, "GdipGetImageDecoders"),
+    (270, "GdipGetImageDecodersSize"),
+    (271, "GdipGetImageDimension"),
+    (272, "GdipGetImageEncoders"),
+    (273, "GdipGetImageEncodersSize"),
+    (274, "GdipGetImageFlags"),
+    (275, "GdipGetImageGraphicsContext"),
+    (276, "GdipGetImageHeight"),
+    (277, "GdipGetImageHorizontalResolution"),
+    (280, "GdipGetImagePixelFormat"),
+    (281, "GdipGetImageRawFormat"),
+    (283, "GdipGetImageType"),
+    (284, "GdipGetImageVerticalResolution"),
+    (285, "GdipGetImageWidth"),
+    (286, "GdipGetInterpolationMode"),
+    (300, "GdipGetMatrixElements"),
+    (308, "GdipGetPageScale"),
+    (309, "GdipGetPageUnit"),
+    (310, "GdipGetPathData"),
+    (311, "GdipGetPathFillMode"),
+    (329, "GdipGetPathLastPoint"),
+    (330, "GdipGetPathPoints"),
+    (331, "GdipGetPathPointsI"),
+    (332, "GdipGetPathTypes"),
+    (333, "GdipGetPathWorldBounds"),
+    (334, "GdipGetPathWorldBoundsI"),
+    (335, "GdipGetPenBrushFill"),
+    (336, "GdipGetPenColor"),
+    (337, "GdipGetPenCompoundArray"),
+    (338, "GdipGetPenCompoundCount"),
+    (339, "GdipGetPenCustomEndCap"),
+    (340, "GdipGetPenCustomStartCap"),
+    (341, "GdipGetPenDashArray"),
+    (342, "GdipGetPenDashCap197819"),
+    (343, "GdipGetPenDashCount"),
+    (344, "GdipGetPenDashOffset"),
+    (345, "GdipGetPenDashStyle"),
+    (346, "GdipGetPenEndCap"),
+    (347, "GdipGetPenFillType"),
+    (348, "GdipGetPenLineJoin"),
+    (349, "GdipGetPenMiterLimit"),
+    (350, "GdipGetPenMode"),
+    (351, "GdipGetPenStartCap"),
+    (352, "GdipGetPenTransform"),
+    (353, "GdipGetPenUnit"),
+    (354, "GdipGetPenWidth"),
+    (355, "GdipGetPixelOffsetMode"),
+    (356, "GdipGetPointCount"),
+    (362, "GdipGetRegionBounds"),
+    (363, "GdipGetRegionBoundsI"),
+    (364, "GdipGetRegionData"),
+    (365, "GdipGetRegionDataSize"),
+    (366, "GdipGetRegionHRgn"),
+    (367, "GdipGetRegionScans"),
+    (368, "GdipGetRegionScansCount"),
+    (369, "GdipGetRegionScansI"),
+    (370, "GdipGetRenderingOrigin"),
+    (371, "GdipGetSmoothingMode"),
+    (372, "GdipGetSolidFillColor"),
+    (382, "GdipGetTextContrast"),
+    (383, "GdipGetTextRenderingHint"),
+    (387, "GdipGetVisibleClipBounds"),
+    (388, "GdipGetVisibleClipBoundsI"),
+    (389, "GdipGetWorldTransform"),
+    (390, "GdipGraphicsClear"),
+    (395, "GdipImageRotateFlip"),
+    (397, "GdipInvertMatrix"),
+    (398, "GdipIsClipEmpty"),
+    (399, "GdipIsEmptyRegion"),
+    (400, "GdipIsEqualRegion"),
+    (401, "GdipIsInfiniteRegion"),
+    (402, "GdipIsMatrixEqual"),
+    (403, "GdipIsMatrixIdentity"),
+    (404, "GdipIsMatrixInvertible"),
+    (405, "GdipIsOutlineVisiblePathPoint"),
+    (406, "GdipIsOutlineVisiblePathPointI"),
+    (408, "GdipIsVisibleClipEmpty"),
+    (409, "GdipIsVisiblePathPoint"),
+    (410, "GdipIsVisiblePathPointI"),
+    (411, "GdipIsVisiblePoint"),
+    (412, "GdipIsVisiblePointI"),
+    (413, "GdipIsVisibleRect"),
+    (414, "GdipIsVisibleRectI"),
+    (415, "GdipIsVisibleRegionPoint"),
+    (416, "GdipIsVisibleRegionPointI"),
+    (417, "GdipIsVisibleRegionRect"),
+    (418, "GdipIsVisibleRegionRectI"),
+    (419, "GdipLoadImageFromFile"),
+    (427, "GdipMultiplyMatrix"),
+    (429, "GdipMultiplyPenTransform"),
+    (431, "GdipMultiplyWorldTransform"),
+    (434, "GdipPathIterCopyData"),
+    (435, "GdipPathIterEnumerate"),
+    (436, "GdipPathIterGetCount"),
+    (437, "GdipPathIterGetSubpathCount"),
+    (438, "GdipPathIterHasCurve"),
+    (439, "GdipPathIterIsValid"),
+    (440, "GdipPathIterNextMarker"),
+    (441, "GdipPathIterNextMarkerPath"),
+    (442, "GdipPathIterNextPathType"),
+    (443, "GdipPathIterNextSubpath"),
+    (444, "GdipPathIterNextSubpathPath"),
+    (445, "GdipPathIterRewind"),
+    (457, "GdipResetClip"),
+    (458, "GdipResetImageAttributes"),
+    (461, "GdipResetPath"),
+    (463, "GdipResetPenTransform"),
+    (465, "GdipResetWorldTransform"),
+    (466, "GdipRestoreGraphics"),
+    (467, "GdipReversePath"),
+    (469, "GdipRotateMatrix"),
+    (471, "GdipRotatePenTransform"),
+    (473, "GdipRotateWorldTransform"),
+    (476, "GdipSaveGraphics"),
+    (477, "GdipSaveImageToFile"),
+    (480, "GdipScaleMatrix"),
+    (482, "GdipScalePenTransform"),
+    (484, "GdipScaleWorldTransform"),
+    (485, "GdipSetAdjustableArrowCapFillState"),
+    (486, "GdipSetAdjustableArrowCapHeight"),
+    (487, "GdipSetAdjustableArrowCapMiddleInset"),
+    (488, "GdipSetAdjustableArrowCapWidth"),
+    (489, "GdipSetClipGraphics"),
+    (490, "GdipSetClipHrgn"),
+    (491, "GdipSetClipPath"),
+    (492, "GdipSetClipRect"),
+    (493, "GdipSetClipRectI"),
+    (494, "GdipSetClipRegion"),
+    (495, "GdipSetCompositingMode"),
+    (496, "GdipSetCompositingQuality"),
+    (497, "GdipSetCustomLineCapBaseCap"),
+    (498, "GdipSetCustomLineCapBaseInset"),
+    (499, "GdipSetCustomLineCapStrokeCaps"),
+    (500, "GdipSetCustomLineCapStrokeJoin"),
+    (501, "GdipSetCustomLineCapWidthScale"),
+    (502, "GdipSetEmpty"),
+    (504, "GdipSetImageAttributesColorKeys"),
+    (505, "GdipSetImageAttributesColorMatrix"),
+    (506, "GdipSetImageAttributesGamma"),
+    (507, "GdipSetImageAttributesNoOp"),
+    (510, "GdipSetImageAttributesRemapTable"),
+    (513, "GdipSetImageAttributesWrapMode"),
+    (515, "GdipSetInfinite"),
+    (516, "GdipSetInterpolationMode"),
+    (525, "GdipSetMatrixElements"),
+    (527, "GdipSetPageScale"),
+    (528, "GdipSetPageUnit"),
+    (529, "GdipSetPathFillMode"),
+    (543, "GdipSetPathMarker"),
+    (544, "GdipSetPenBrushFill"),
+    (545, "GdipSetPenColor"),
+    (546, "GdipSetPenCompoundArray"),
+    (547, "GdipSetPenCustomEndCap"),
+    (548, "GdipSetPenCustomStartCap"),
+    (549, "GdipSetPenDashArray"),
+    (550, "GdipSetPenDashCap197819"),
+    (551, "GdipSetPenDashOffset"),
+    (552, "GdipSetPenDashStyle"),
+    (553, "GdipSetPenEndCap"),
+    (554, "GdipSetPenLineCap197819"),
+    (555, "GdipSetPenLineJoin"),
+    (556, "GdipSetPenMiterLimit"),
+    (557, "GdipSetPenMode"),
+    (558, "GdipSetPenStartCap"),
+    (559, "GdipSetPenTransform"),
+    (560, "GdipSetPenUnit"),
+    (561, "GdipSetPenWidth"),
+    (562, "GdipSetPixelOffsetMode"),
+    (564, "GdipSetRenderingOrigin"),
+    (565, "GdipSetSmoothingMode"),
+    (566, "GdipSetSolidFillColor"),
+    (575, "GdipSetTextContrast"),
+    (576, "GdipSetTextRenderingHint"),
+    (579, "GdipSetWorldTransform"),
+    (580, "GdipShearMatrix"),
+    (581, "GdipStartPathFigure"),
+    (585, "GdipTransformMatrixPoints"),
+    (586, "GdipTransformMatrixPointsI"),
+    (587, "GdipTransformPath"),
+    (588, "GdipTransformPoints"),
+    (589, "GdipTransformPointsI"),
+    (590, "GdipTransformRegion"),
+    (591, "GdipTranslateClip"),
+    (592, "GdipTranslateClipI"),
+    (594, "GdipTranslateMatrix"),
+    (596, "GdipTranslatePenTransform"),
+    (597, "GdipTranslateRegion"),
+    (598, "GdipTranslateRegionI"),
+    (600, "GdipTranslateWorldTransform"),
+    (601, "GdipVectorTransformMatrixPoints"),
+    (602, "GdipVectorTransformMatrixPointsI"),
+    (604, "GdipWidenPath"),
+    (606, "GdiplusNotificationHook"),
+    (607, "GdiplusNotificationUnhook"),
+    (608, "GdiplusShutdown"),
+    (609, "GdiplusStartup"),
+];
 
 // ============================================================================
 // GDI+ Status Codes & Geometry/Imaging ABI Types (gdiplustypes.h / gdiplusimaging.h)
@@ -104,6 +902,7 @@ const STATUS_OK: GpStatus = 0;
 const STATUS_GENERIC_ERROR: GpStatus = 1;
 const STATUS_INVALID_PARAMETER: GpStatus = 2;
 const STATUS_OUT_OF_MEMORY: GpStatus = 3;
+const STATUS_OBJECT_BUSY: GpStatus = 4;
 const STATUS_INSUFFICIENT_BUFFER: GpStatus = 5;
 const STATUS_NOT_IMPLEMENTED: GpStatus = 6;
 const STATUS_WRONG_STATE: GpStatus = 8;
@@ -604,10 +1403,22 @@ fn brushes() -> &'static Mutex<HashMap<usize, GpBrushObj>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct GpPenObj {
     color: u32,
     width: f32,
+    unit: u32,
+    line_caps: [u32; 2],
+    custom: [Option<geometry::LineCap>; 2],
+    miter: f32,
+    join: u32,
+    alignment: u32,
+    dash_style: u32,
+    dash_cap: u32,
+    dash_offset: f32,
+    dashes: Vec<f32>,
+    compound: Vec<f32>,
+    transform: [f32; 6],
 }
 
 fn pens() -> &'static Mutex<HashMap<usize, GpPenObj>> {
@@ -623,9 +1434,8 @@ enum GraphicsTarget {
 
 struct GpGraphicsObj {
     target: GraphicsTarget,
-    world_transform: [f32; 6],
-    smoothing_mode: i32,
-    interpolation_mode: i32,
+    state: state::GraphicsState,
+    saved: Vec<(bool, state::GraphicsState)>,
     dpi_x: f32,
     dpi_y: f32,
 }
@@ -1642,6 +2452,9 @@ pub unsafe extern "win64" fn GdiplusShutdown(token: usize) {
         matrices().lock().unwrap_or_else(|e| e.into_inner()).clear();
         brushes().lock().unwrap_or_else(|e| e.into_inner()).clear();
         pens().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        geometry::clear_geometry();
+        region::clear();
+        attributes::clear();
         graphics_table()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2076,6 +2889,75 @@ pub unsafe extern "win64" fn GdipGetImageEncoders(
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
     write_codec_list(num_encoders, size, encoders)
+}
+
+// Win64 EncoderParameters has an eight-byte header followed by 32-byte
+// records. The only exposed parameter is JPEG quality, exactly as consumed
+// by GdipSaveImageToFile. Its [min,max] payload follows the record.
+const ENCODER_LIST_BYTES: u32 = 8 + 32 + 8;
+
+unsafe fn encoder_list_bytes(
+    image: *mut c_void,
+    encoder: *const [u8; 16],
+) -> Result<u32, GpStatus> {
+    if !is_initialized() {
+        return Err(STATUS_GDIPLUS_NOT_INITIALIZED);
+    }
+    if encoder.is_null() || get_image(image).is_none() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let id = encoder.read_unaligned();
+    if id == CLSID_JPEG_CODEC {
+        Ok(ENCODER_LIST_BYTES)
+    } else if BUILTIN_CODECS.iter().any(|codec| codec.clsid == id) {
+        Ok(0)
+    } else {
+        Err(STATUS_UNKNOWN_IMAGE_FORMAT)
+    }
+}
+
+pub unsafe extern "win64" fn GdipGetEncoderParameterListSize(
+    image: *mut c_void,
+    encoder: *const [u8; 16],
+    size: *mut u32,
+) -> GpStatus {
+    if size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    match encoder_list_bytes(image, encoder) {
+        Ok(bytes) => {
+            size.write_unaligned(bytes);
+            STATUS_OK
+        }
+        Err(status) => status,
+    }
+}
+
+pub unsafe extern "win64" fn GdipGetEncoderParameterList(
+    image: *mut c_void,
+    encoder: *const [u8; 16],
+    size: u32,
+    params: *mut c_void,
+) -> GpStatus {
+    let bytes = match encoder_list_bytes(image, encoder) {
+        Ok(n) => n,
+        Err(status) => return status,
+    };
+    if params.is_null() || bytes == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if size < bytes {
+        return STATUS_INSUFFICIENT_BUFFER;
+    }
+    let base = params.cast::<u8>();
+    base.cast::<u32>().write_unaligned(1);
+    base.add(4).cast::<u32>().write_unaligned(0);
+    base.add(8).cast::<[u8; 16]>().write_unaligned(ENCODER_QUALITY_GUID);
+    base.add(24).cast::<u32>().write_unaligned(1);
+    base.add(28).cast::<u32>().write_unaligned(6); // EncoderParameterValueTypeLongRange
+    base.add(32).cast::<*mut u8>().write_unaligned(base.add(40));
+    base.add(40).cast::<[u32; 2]>().write_unaligned([0, 100]);
+    STATUS_OK
 }
 
 /// `GpStatus GdipGetImageDecodersSize(UINT *numDecoders, UINT *size)`.
@@ -3937,15 +4819,16 @@ fn fill_rect_on_graphics(
     w: f32,
     h: f32,
     replace: bool,
-) {
+) -> GpStatus {
+    let replace = replace || g.compositing_mode == 1;
     if w <= 0.0 || h <= 0.0 || (!replace && ((color >> 24) & 0xFF) == 0) {
-        return;
+        return STATUS_OK;
     }
     let (bl, bt, br, bb) = target_bounds(&g.target);
     if bl >= br || bt >= bb {
-        return;
+        return STATUS_OK;
     }
-    let m = g.world_transform;
+    let m = g.device_transform();
     let corners = [
         matrix_transform_pt(&m, x, y),
         matrix_transform_pt(&m, x + w, y),
@@ -3977,19 +4860,21 @@ fn fill_rect_on_graphics(
     let x1 = max_x.min(br);
     let y1 = max_y.min(bb);
     if x0 >= x1 || y0 >= y1 {
-        return;
+        return STATUS_OK;
     }
     let mut inv = m;
     if !matrix_invert_arr(&mut inv) {
-        return;
+        return STATUS_OK;
     }
     let axis_aligned = m[1] == 0.0 && m[2] == 0.0;
 
     match &g.target {
         GraphicsTarget::Image(entry) => {
             let mut img = entry.lock().unwrap_or_else(|e| e.into_inner());
+            if img.lock_state.is_some() { return STATUS_OBJECT_BUSY; }
             for py in y0..y1 {
                 for px in x0..x1 {
+                    if !g.accepts(px, py) { continue; }
                     let inside = if axis_aligned {
                         true
                     } else {
@@ -4003,7 +4888,9 @@ fn fill_rect_on_graphics(
                             let dst = read_pixel_argb(&img, px as u32, py as u32).unwrap_or(0);
                             alpha_blend_argb(dst, color)
                         };
-                        write_pixel_argb(&mut img, px as u32, py as u32, out);
+                        if !write_pixel_argb(&mut img, px as u32, py as u32, out) {
+                            return STATUS_GENERIC_ERROR;
+                        }
                     }
                 }
             }
@@ -4011,6 +4898,7 @@ fn fill_rect_on_graphics(
         GraphicsTarget::Hdc(hdc) => {
             for py in y0..y1 {
                 for px in x0..x1 {
+                    if !g.accepts(px, py) { continue; }
                     let inside = if axis_aligned {
                         true
                     } else {
@@ -4024,144 +4912,7 @@ fn fill_rect_on_graphics(
             }
         }
     }
-}
-
-fn draw_line_on_graphics(
-    g: &GpGraphicsObj,
-    color: u32,
-    pen_width: f32,
-    x1: f32,
-    y1: f32,
-    x2: f32,
-    y2: f32,
-) {
-    if ((color >> 24) & 0xFF) == 0 {
-        return;
-    }
-    let (bl, bt, br, bb) = target_bounds(&g.target);
-    if bl >= br || bt >= bb {
-        return;
-    }
-    let m = g.world_transform;
-    let (ax, ay) = matrix_transform_pt(&m, x1, y1);
-    let (bx, by) = matrix_transform_pt(&m, x2, y2);
-    let scale = (((m[0] * m[0] + m[1] * m[1]).sqrt() + (m[2] * m[2] + m[3] * m[3]).sqrt()) * 0.5)
-        .max(1e-3);
-    let eff_w = (pen_width.max(1.0)) * scale;
-
-    if eff_w <= 1.5 {
-        // Bresenham line rasterization (inclusive endpoints).
-        let mut ix0 = ax.round() as i32;
-        let mut iy0 = ay.round() as i32;
-        let ix1 = bx.round() as i32;
-        let iy1 = by.round() as i32;
-        let dx = (ix1 - ix0).abs();
-        let dy = -(iy1 - iy0).abs();
-        let sx = if ix0 < ix1 { 1 } else { -1 };
-        let sy = if iy0 < iy1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        let max_steps = (dx - dy).saturating_add(2);
-        match &g.target {
-            GraphicsTarget::Image(entry) => {
-                let mut img = entry.lock().unwrap_or_else(|e| e.into_inner());
-                for _ in 0..max_steps {
-                    if ix0 >= bl && ix0 < br && iy0 >= bt && iy0 < bb {
-                        let out = if ((color >> 24) & 0xFF) == 255 {
-                            color
-                        } else {
-                            let dst = read_pixel_argb(&img, ix0 as u32, iy0 as u32).unwrap_or(0);
-                            alpha_blend_argb(dst, color)
-                        };
-                        write_pixel_argb(&mut img, ix0 as u32, iy0 as u32, out);
-                    }
-                    if ix0 == ix1 && iy0 == iy1 {
-                        break;
-                    }
-                    let e2 = 2 * err;
-                    if e2 >= dy {
-                        err += dy;
-                        ix0 += sx;
-                    }
-                    if e2 <= dx {
-                        err += dx;
-                        iy0 += sy;
-                    }
-                }
-            }
-            GraphicsTarget::Hdc(hdc) => {
-                for _ in 0..max_steps {
-                    if ix0 >= bl && ix0 < br && iy0 >= bt && iy0 < bb {
-                        plot_hdc_pixel(*hdc, ix0, iy0, color, false);
-                    }
-                    if ix0 == ix1 && iy0 == iy1 {
-                        break;
-                    }
-                    let e2 = 2 * err;
-                    if e2 >= dy {
-                        err += dy;
-                        ix0 += sx;
-                    }
-                    if e2 <= dx {
-                        err += dx;
-                        iy0 += sy;
-                    }
-                }
-            }
-        }
-    } else {
-        // Thick segment capsule rasterization.
-        let half = eff_w * 0.5;
-        let half_sq = half * half;
-        let min_x = (ax.min(bx) - half).floor() as i32;
-        let max_x = (ax.max(bx) + half).ceil() as i32;
-        let min_y = (ay.min(by) - half).floor() as i32;
-        let max_y = (ay.max(by) + half).ceil() as i32;
-        let x0 = min_x.max(bl);
-        let y0 = min_y.max(bt);
-        let x1 = max_x.min(br);
-        let y1 = max_y.min(bb);
-        let vx = bx - ax;
-        let vy = by - ay;
-        let len_sq = vx * vx + vy * vy;
-        let dist_sq_to_seg = |px: f32, py: f32| -> f32 {
-            let t = if len_sq > 1e-6 {
-                (((px - ax) * vx + (py - ay) * vy) / len_sq).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let cx = ax + t * vx;
-            let cy = ay + t * vy;
-            (px - cx) * (px - cx) + (py - cy) * (py - cy)
-        };
-        match &g.target {
-            GraphicsTarget::Image(entry) => {
-                let mut img = entry.lock().unwrap_or_else(|e| e.into_inner());
-                for py in y0..y1 {
-                    for px in x0..x1 {
-                        if dist_sq_to_seg(px as f32 + 0.5, py as f32 + 0.5) <= half_sq {
-                            let out = if ((color >> 24) & 0xFF) == 255 {
-                                color
-                            } else {
-                                let dst =
-                                    read_pixel_argb(&img, px as u32, py as u32).unwrap_or(0);
-                                alpha_blend_argb(dst, color)
-                            };
-                            write_pixel_argb(&mut img, px as u32, py as u32, out);
-                        }
-                    }
-                }
-            }
-            GraphicsTarget::Hdc(hdc) => {
-                for py in y0..y1 {
-                    for px in x0..x1 {
-                        if dist_sq_to_seg(px as f32 + 0.5, py as f32 + 0.5) <= half_sq {
-                            plot_hdc_pixel(*hdc, px, py, color, false);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    STATUS_OK
 }
 
 fn sample_argb_snapshot(
@@ -4171,10 +4922,14 @@ fn sample_argb_snapshot(
     sx: f32,
     sy: f32,
     nearest: bool,
+    effects: Option<&attributes::Effects>,
 ) -> u32 {
     let max_x = (sw - 1) as i32;
     let max_y = (sh - 1) as i32;
     let at = |ix: i32, iy: i32| -> u32 {
+        if let Some(effects) = effects {
+            return effects.sample(pixels, sw, sh, ix, iy);
+        }
         let cx = ix.clamp(0, max_x) as usize;
         let cy = iy.clamp(0, max_y) as usize;
         pixels[cy * (sw as usize) + cx]
@@ -4189,9 +4944,9 @@ fn sample_argb_snapshot(
     let tx = (fx - x0 as f32).clamp(0.0, 1.0);
     let ty = (fy - y0 as f32).clamp(0.0, 1.0);
     let c00 = at(x0, y0);
-    let c10 = at(x0 + 1, y0);
-    let c01 = at(x0, y0 + 1);
-    let c11 = at(x0 + 1, y0 + 1);
+    let c10 = at(x0.saturating_add(1), y0);
+    let c01 = at(x0, y0.saturating_add(1));
+    let c11 = at(x0.saturating_add(1), y0.saturating_add(1));
     let w00 = (1.0 - tx) * (1.0 - ty);
     let w10 = tx * (1.0 - ty);
     let w01 = (1.0 - tx) * ty;
@@ -4218,6 +4973,7 @@ fn draw_image_rect_rect_on_graphics(
     srcy: f32,
     srcw: f32,
     srch: f32,
+    effects: Option<&attributes::Effects>,
 ) -> GpStatus {
     if dstw == 0.0 || dsth == 0.0 || srcw == 0.0 || srch == 0.0 {
         return STATUS_OK;
@@ -4229,13 +4985,18 @@ fn draw_image_rect_rect_on_graphics(
         if sw == 0 || sh == 0 {
             return STATUS_OK;
         }
-        let mut px = Vec::with_capacity((sw as usize).saturating_mul(sh as usize));
+        if src.lock_state.is_some() { return STATUS_OBJECT_BUSY; }
+        let Some(len) = (sw as usize).checked_mul(sh as usize).filter(|&n| n <= MAX_OWNED_BYTES / 4) else {
+            return STATUS_OUT_OF_MEMORY;
+        };
+        let mut px = Vec::new();
+        if px.try_reserve_exact(len).is_err() { return STATUS_OUT_OF_MEMORY; }
         for y in 0..sh {
             for x in 0..sw {
                 let Some(argb) = read_pixel_argb(&src, x, y) else {
                     return STATUS_GENERIC_ERROR;
                 };
-                px.push(argb);
+                px.push(effects.map_or(argb, |e| e.apply(argb)));
             }
         }
         (sw, sh, px)
@@ -4245,7 +5006,7 @@ fn draw_image_rect_rect_on_graphics(
     if bl >= br || bt >= bb {
         return STATUS_OK;
     }
-    let m = g.world_transform;
+    let m = g.device_transform();
     let corners = [
         matrix_transform_pt(&m, dstx, dsty),
         matrix_transform_pt(&m, dstx + dstw, dsty),
@@ -4288,17 +5049,19 @@ fn draw_image_rect_rect_on_graphics(
     match &g.target {
         GraphicsTarget::Image(entry) => {
             let mut dst = entry.lock().unwrap_or_else(|e| e.into_inner());
+            if dst.lock_state.is_some() { return STATUS_OBJECT_BUSY; }
             for py in y0..y1 {
                 for px in x0..x1 {
+                    if !g.accepts(px, py) { continue; }
                     let (lx, ly) = matrix_transform_pt(&inv, px as f32 + 0.5, py as f32 + 0.5);
                     let u = (lx - dstx) / dstw;
                     let v = (ly - dsty) / dsth;
                     if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
                         let sx = srcx + u * srcw;
                         let sy = srcy + v * srch;
-                        if sx >= 0.0 && sy >= 0.0 && sx < sw as f32 && sy < sh as f32 {
-                            let sample = sample_argb_snapshot(&src_pixels, sw, sh, sx, sy, nearest);
-                            let out = if ((sample >> 24) & 0xFF) == 255 {
+                        if effects.is_some() || (sx >= 0.0 && sy >= 0.0 && sx < sw as f32 && sy < sh as f32) {
+                            let sample = sample_argb_snapshot(&src_pixels, sw, sh, sx, sy, nearest, effects);
+                            let out = if g.compositing_mode == 1 || ((sample >> 24) & 0xFF) == 255 {
                                 sample
                             } else {
                                 let cur =
@@ -4314,15 +5077,16 @@ fn draw_image_rect_rect_on_graphics(
         GraphicsTarget::Hdc(hdc) => {
             for py in y0..y1 {
                 for px in x0..x1 {
+                    if !g.accepts(px, py) { continue; }
                     let (lx, ly) = matrix_transform_pt(&inv, px as f32 + 0.5, py as f32 + 0.5);
                     let u = (lx - dstx) / dstw;
                     let v = (ly - dsty) / dsth;
                     if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
                         let sx = srcx + u * srcw;
                         let sy = srcy + v * srch;
-                        if sx >= 0.0 && sy >= 0.0 && sx < sw as f32 && sy < sh as f32 {
-                            let sample = sample_argb_snapshot(&src_pixels, sw, sh, sx, sy, nearest);
-                            plot_hdc_pixel(*hdc, px, py, sample, false);
+                        if effects.is_some() || (sx >= 0.0 && sy >= 0.0 && sx < sw as f32 && sy < sh as f32) {
+                            let sample = sample_argb_snapshot(&src_pixels, sw, sh, sx, sy, nearest, effects);
+                            plot_hdc_pixel(*hdc, px, py, sample, g.compositing_mode == 1);
                         }
                     }
                 }
@@ -4353,9 +5117,8 @@ pub unsafe extern "win64" fn GdipGetImageGraphicsContext(
     };
     let h = insert_graphics(GpGraphicsObj {
         target: GraphicsTarget::Image(entry),
-        world_transform: MATRIX_IDENTITY,
-        smoothing_mode: 0,
-        interpolation_mode: 0,
+        state: state::GraphicsState::default(),
+        saved: Vec::new(),
         dpi_x,
         dpi_y,
     });
@@ -4376,9 +5139,8 @@ pub unsafe extern "win64" fn GdipCreateFromHDC(
     }
     let h = insert_graphics(GpGraphicsObj {
         target: GraphicsTarget::Hdc(hdc),
-        world_transform: MATRIX_IDENTITY,
-        smoothing_mode: 0,
-        interpolation_mode: 0,
+        state: state::GraphicsState::default(),
+        saved: Vec::new(),
         dpi_x: 96.0,
         dpi_y: 96.0,
     });
@@ -4419,16 +5181,17 @@ pub unsafe extern "win64" fn GdipGraphicsClear(graphics: *mut c_void, color: u32
     match &g.target {
         GraphicsTarget::Image(img_entry) => {
             let mut img = img_entry.lock().unwrap_or_else(|e| e.into_inner());
+            if img.lock_state.is_some() { return STATUS_OBJECT_BUSY; }
             for y in 0..img.height {
                 for x in 0..img.width {
-                    write_pixel_argb(&mut img, x, y, color);
+                    if g.accepts(x as i32, y as i32) { write_pixel_argb(&mut img, x, y, color); }
                 }
             }
         }
         GraphicsTarget::Hdc(hdc) => {
             for y in bt..bb {
                 for x in bl..br {
-                    plot_hdc_pixel(*hdc, x, y, color, true);
+                    if g.accepts(x, y) { plot_hdc_pixel(*hdc, x, y, color, true); }
                 }
             }
         }
@@ -4487,7 +5250,7 @@ pub unsafe extern "win64" fn GdipSetInterpolationMode(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if !(-1..=7).contains(&mode) {
+    if !(0..=7).contains(&mode) {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(entry) = get_graphics(graphics) else {
@@ -4496,7 +5259,7 @@ pub unsafe extern "win64" fn GdipSetInterpolationMode(
     entry
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .interpolation_mode = mode;
+        .interpolation_mode = match mode { 0 | 1 => 3, 2 => 7, _ => mode };
     STATUS_OK
 }
 
@@ -4788,7 +5551,7 @@ pub unsafe extern "win64" fn GdipGetSolidFillColor(
 unsafe extern "win64" fn gdip_create_pen1_impl(
     color: u32,
     width: f32,
-    _unit: u32,
+    unit: u32,
     pen: *mut *mut c_void,
 ) -> GpStatus {
     if !is_initialized() {
@@ -4797,11 +5560,29 @@ unsafe extern "win64" fn gdip_create_pen1_impl(
     if pen.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    if !matches!(unit, 0 | 2..=6) {
+        return STATUS_INVALID_PARAMETER;
+    }
     let h = NEXT_PEN.fetch_add(8, Ordering::Relaxed);
     pens()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(h, GpPenObj { color, width });
+        .insert(h, GpPenObj {
+            color,
+            width,
+            unit,
+            line_caps: [0; 2],
+            custom: [None, None],
+            miter: 10.0,
+            join: 0,
+            alignment: 0,
+            dash_style: 0,
+            dash_cap: 0,
+            dash_offset: 0.0,
+            dashes: Vec::new(),
+            compound: Vec::new(),
+            transform: MATRIX_IDENTITY,
+        });
     pen.write_unaligned(h as *mut c_void);
     STATUS_OK
 }
@@ -4864,7 +5645,7 @@ pub unsafe extern "win64" fn GdipGetPenColor(pen: *mut c_void, color: *mut u32) 
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(pen as usize))
-        .copied()
+        .cloned()
     else {
         return STATUS_INVALID_PARAMETER;
     };
@@ -4904,7 +5685,7 @@ pub unsafe extern "win64" fn GdipGetPenWidth(pen: *mut c_void, width: *mut f32) 
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(pen as usize))
-        .copied()
+        .cloned()
     else {
         return STATUS_INVALID_PARAMETER;
     };
@@ -4935,8 +5716,7 @@ unsafe extern "win64" fn gdip_fill_rectangle_impl(
         return STATUS_INVALID_PARAMETER;
     };
     let g = g_entry.lock().unwrap_or_else(|e| e.into_inner());
-    fill_rect_on_graphics(&g, b.color, x, y, width, height, false);
-    STATUS_OK
+    fill_rect_on_graphics(&g, b.color, x, y, width, height, false)
 }
 crate::win64_bridge!(fn gdip_fill_rectangle_impl(*mut c_void, *mut c_void, f32, f32, f32, f32) -> GpStatus);
 
@@ -4978,23 +5758,8 @@ unsafe extern "win64" fn gdip_draw_line_impl(
     x2: f32,
     y2: f32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    let Some(g_entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let Some(p) = pens()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(pen as usize))
-        .copied()
-    else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let g = g_entry.lock().unwrap_or_else(|e| e.into_inner());
-    draw_line_on_graphics(&g, p.color, p.width, x1, y1, x2, y2);
-    STATUS_OK
+    let points = [GpPointF { x: x1, y: y1 }, GpPointF { x: x2, y: y2 }];
+    GdipDrawLines(graphics, pen, points.as_ptr(), 2)
 }
 crate::win64_bridge!(fn gdip_draw_line_impl(*mut c_void, *mut c_void, f32, f32, f32, f32) -> GpStatus);
 
@@ -5033,62 +5798,70 @@ unsafe extern "win64" fn gdip_draw_image_rect_rect_impl(
     srcy: f32,
     srcwidth: f32,
     srcheight: f32,
-    _src_unit: u32,
-    _image_attributes: *const c_void,
+    src_unit: u32,
+    image_attributes: *const c_void,
     _callback: *const c_void,
     _callback_data: *mut c_void,
 ) -> GpStatus {
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    let Some(g_entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let Some(img_entry) = get_image(image) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let g = g_entry.lock().unwrap_or_else(|e| e.into_inner());
-    draw_image_rect_rect_on_graphics(
-        &g, &img_entry, dstx, dsty, dstwidth, dstheight, srcx, srcy, srcwidth, srcheight,
-    )
+    image_ops::draw(graphics, image, [
+        GpPointF { x: dstx, y: dsty },
+        GpPointF { x: dstx + dstwidth, y: dsty },
+        GpPointF { x: dstx, y: dsty + dstheight },
+    ], GpRectF { x: srcx, y: srcy, width: srcwidth, height: srcheight },
+        src_unit, image_attributes)
 }
 crate::win64_bridge!(fn gdip_draw_image_rect_rect_impl(*mut c_void, *mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, u32, *const c_void, *const c_void, *mut c_void) -> GpStatus);
 
-/// `GpStatus GdipDrawImageRectRectI(...)`.
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "win64" fn GdipDrawImageRectRectI(
-    graphics: *mut c_void,
-    image: *mut c_void,
-    dstx: i32,
-    dsty: i32,
-    dstwidth: i32,
-    dstheight: i32,
-    srcx: i32,
-    srcy: i32,
-    srcwidth: i32,
-    srcheight: i32,
-    src_unit: u32,
-    image_attributes: *const c_void,
-    callback: *const c_void,
-    callback_data: *mut c_void,
-) -> GpStatus {
-    gdip_draw_image_rect_rect_impl(
-        graphics,
-        image,
-        dstx as f32,
-        dsty as f32,
-        dstwidth as f32,
-        dstheight as f32,
-        srcx as f32,
-        srcy as f32,
-        srcwidth as f32,
-        srcheight as f32,
-        src_unit,
-        image_attributes,
-        callback,
-        callback_data,
-    )
+// On Darwin's ARM64 ABI consecutive 32-bit arguments on the stack are
+// packed. Win64 still gives srcwidth, srcheight and src_unit a full slot each.
+// Keep the Rust function public while routing guest calls through a bridge.
+mod integer_blit {
+    use super::*;
+
+    /// `GpStatus GdipDrawImageRectRectI(...)`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "win64" fn GdipDrawImageRectRectI(
+        graphics: *mut c_void,
+        image: *mut c_void,
+        dstx: i32,
+        dsty: i32,
+        dstwidth: i32,
+        dstheight: i32,
+        srcx: i32,
+        srcy: i32,
+        srcwidth: i32,
+        srcheight: i32,
+        src_unit: u32,
+        image_attributes: *const c_void,
+        callback: *const c_void,
+        callback_data: *mut c_void,
+    ) -> GpStatus {
+        gdip_draw_image_rect_rect_impl(
+            graphics,
+            image,
+            dstx as f32,
+            dsty as f32,
+            dstwidth as f32,
+            dstheight as f32,
+            srcx as f32,
+            srcy as f32,
+            srcwidth as f32,
+            srcheight as f32,
+            src_unit,
+            image_attributes,
+            callback,
+            callback_data,
+        )
+    }
 }
+pub use integer_blit::GdipDrawImageRectRectI;
+crate::win64_bridge!(fn GdipDrawImageRectRectI(
+    *mut c_void, *mut c_void, i32, i32, i32, i32, i32, i32, i32, i32, u32,
+    *const c_void, *const c_void, *mut c_void
+) -> GpStatus);
 
 unsafe extern "win64" fn gdip_draw_image_rect_impl(
     graphics: *mut c_void,
@@ -5155,7 +5928,7 @@ unsafe extern "win64" fn gdip_draw_image_impl(
         let img = img_entry.lock().unwrap_or_else(|e| e.into_inner());
         (img.width as f32, img.height as f32)
     };
-    gdip_draw_image_rect_impl(graphics, image, x, y, sw, sh)
+    image_ops::gdip_draw_image_point_rect(graphics, image, x, y, 0.0, 0.0, sw, sh, UNIT_PIXEL)
 }
 crate::win64_bridge!(fn gdip_draw_image_impl(*mut c_void, *mut c_void, f32, f32) -> GpStatus);
 
@@ -5199,6 +5972,832 @@ mod tests {
         bmi[12..14].copy_from_slice(&1u16.to_le_bytes());
         bmi[14..16].copy_from_slice(&32u16.to_le_bytes());
         bmi
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn wine12_integer_blit_uses_qword_stack_slots() {
+        unsafe {
+            let token = start_gdiplus();
+            let null = std::ptr::null_mut();
+            let (mut src, mut dst, mut gfx) = (null, null, null);
+            for out in [&mut src, &mut dst] {
+                assert_eq!(GdipCreateBitmapFromScan0(2, 3, 0, PIXEL_FORMAT_32BPP_ARGB,
+                    std::ptr::null_mut(), out), STATUS_OK);
+            }
+            assert_eq!(GdipBitmapSetPixel(src, 1, 2, 0xff012345), STATUS_OK);
+            assert_eq!(GdipGetImageGraphicsContext(dst, &mut gfx), STATUS_OK);
+            assert_eq!(GdipSetInterpolationMode(gfx, INTERPOLATION_MODE_NEAREST_NEIGHBOR), STATUS_OK);
+            assert_eq!(crate::lookup_ordinal("gdiplus.dll", 176),
+                Some(GdipDrawImageRectRectI::bridge as *const ()));
+            let status = GdipDrawImageRectRectI::bridge(
+                gfx as u64, src as u64, 0, 0, 2, 3, 0, 0,
+                0xdead_beef_0000_0002, 0xcafe_babe_0000_0003, UNIT_PIXEL as u64, 0, 0, 0, 0, 0,
+                0.0, 0.0, 0.0, 0.0,
+            );
+            assert_eq!(status, STATUS_OK);
+            let mut pixel = 0;
+            assert_eq!(GdipBitmapGetPixel(dst, 1, 2, &mut pixel), STATUS_OK);
+            assert_eq!(pixel, 0xff012345);
+            assert_eq!(GdipDeleteGraphics(gfx), STATUS_OK);
+            assert_eq!(GdipDisposeImage(src), STATUS_OK);
+            assert_eq!(GdipDisposeImage(dst), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_image_adjustment_fallback_and_unaligned_palette() {
+        unsafe {
+            let token = start_gdiplus();
+            let (mut attr, mut clone) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(GdipCreateImageAttributes(&mut attr), STATUS_OK);
+            let map = [[0xff102030, 0xff4080ff], [0xff102030, 0xffff0000]];
+            assert_eq!(GdipSetImageAttributesRemapTable(attr, 0, 1, 2, map.as_ptr()), STATUS_OK);
+            assert_eq!(GdipSetImageAttributesColorKeys(attr, 1, 1, 0xaabbcc, 0xaabbcc), STATUS_OK);
+            assert_eq!(gdip_set_image_attributes_gamma(attr, 0, 1, 0.0), STATUS_INVALID_PARAMETER);
+            assert_eq!(gdip_set_image_attributes_gamma(attr, 0, 1, 2.0), STATUS_OK);
+            assert_eq!(GdipCloneImageAttributes(attr, &mut clone), STATUS_OK);
+            assert_eq!(GdipResetImageAttributes(attr, 0), STATUS_OK);
+            assert_eq!(GdipDisposeImageAttributes(attr), STATUS_OK);
+
+            let mut raw = [0xa5u8;18];
+            let palette = raw.as_mut_ptr().add(1).cast::<u32>();
+            palette.cast::<[u32;4]>().write_unaligned([0,2,0xff102030,0x20aabbcc]);
+            assert_eq!(GdipGetImageAttributesAdjustedPalette(clone, palette, 0), STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipGetImageAttributesAdjustedPalette(clone, palette, 1), STATUS_OK);
+            assert_eq!(palette.cast::<[u32;4]>().read_unaligned(), [0,2,0xff1040ff,0]);
+            assert_eq!((raw[0], raw[17]), (0xa5,0xa5));
+            assert_eq!(GdipSetImageAttributesNoOp(clone, 0, 1), STATUS_OK);
+            palette.add(2).write_unaligned(0xff102030);
+            assert_eq!(GdipGetImageAttributesAdjustedPalette(clone, palette, 1), STATUS_OK);
+            assert_eq!(palette.add(2).read_unaligned(), 0xff102030);
+            assert_eq!(GdipSetImageAttributesNoOp(clone, 1, 0), STATUS_OK);
+            assert_eq!(GdipGetImageAttributesAdjustedPalette(clone, palette, 1), STATUS_OK);
+            assert_eq!(palette.add(2).read_unaligned(), 0xff1040ff);
+            assert_eq!(GdipDisposeImageAttributes(clone), STATUS_OK);
+            assert_eq!(GdipDisposeImageAttributes(clone), STATUS_INVALID_PARAMETER);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_affine_draw_uses_source_units_color_matrix_and_wrap() {
+        unsafe {
+            let token = start_gdiplus();
+            let null: *mut c_void = std::ptr::null_mut();
+            let (mut src, mut dst, mut gfx, mut attr) = (null, null, null, null);
+            assert_eq!(GdipCreateBitmapFromScan0(2, 1, 0, PIXEL_FORMAT_32BPP_ARGB, null.cast(), &mut src), STATUS_OK);
+            assert_eq!(GdipCreateBitmapFromScan0(4, 4, 0, PIXEL_FORMAT_32BPP_ARGB, null.cast(), &mut dst), STATUS_OK);
+            assert_eq!(GdipBitmapSetPixel(src, 0, 0, 0xffff0000), STATUS_OK);
+            assert_eq!(GdipBitmapSetPixel(src, 1, 0, 0xff00ff00), STATUS_OK);
+            assert_eq!(GdipBitmapSetResolution(src, 144.0, 72.0), STATUS_OK);
+            assert_eq!(GdipGetImageGraphicsContext(dst, &mut gfx), STATUS_OK);
+            assert_eq!(GdipSetInterpolationMode(gfx, INTERPOLATION_MODE_NEAREST_NEIGHBOR), STATUS_OK);
+            assert_eq!(GdipCreateImageAttributes(&mut attr), STATUS_OK);
+            let mut swap = [[0.0;5];5];
+            for i in 0..5 { swap[i][i] = 1.0; }
+            swap.swap(0,2);
+            assert_eq!(GdipSetImageAttributesColorMatrix(attr, 1, 1, &swap, std::ptr::null(), 2), STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipSetImageAttributesColorMatrix(attr, 1, 1, &swap, std::ptr::null(), 0), STATUS_OK);
+            let pts = [GpPoint{x:2,y:0},GpPoint{x:2,y:2},GpPoint{x:1,y:0}];
+            assert_eq!(GdipDrawImagePointsRectI(gfx, src, pts.as_ptr(), 3, 0, 0, 1, 1, 3, attr, null, null), STATUS_OK);
+            let pixel = |x, y| {
+                let mut c = 0;
+                assert_eq!(GdipBitmapGetPixel(dst, x, y, &mut c), STATUS_OK);
+                c
+            };
+            assert_eq!(pixel(1,0), 0xff0000ff);
+            assert_eq!(pixel(1,1), 0xff00ff00);
+            assert_eq!(pixel(0,0), 0);
+            assert_eq!(GdipDrawImagePointsI(gfx, src, pts.as_ptr(), 2), STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipSetImageAttributesWrapMode(attr, 1, 0, 0), STATUS_OK);
+            assert_eq!(GdipDrawImageRectRectI(gfx,src,0,3,4,1,0,0,4,1,UNIT_PIXEL,attr,null,null), STATUS_OK);
+            assert_eq!([pixel(0,3),pixel(1,3),pixel(2,3),pixel(3,3)],
+                [0xff0000ff,0xff00ff00,0xff00ff00,0xff0000ff]);
+            assert_eq!(GdipDisposeImageAttributes(attr), STATUS_OK);
+            assert_eq!(GdipDeleteGraphics(gfx), STATUS_OK);
+            assert_eq!(GdipDisposeImage(src), STATUS_OK);
+            assert_eq!(GdipDisposeImage(dst), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_encoder_list_is_bounded_and_self_contained() {
+        unsafe {
+            let token = start_gdiplus();
+            let mut image = std::ptr::null_mut();
+            assert_eq!(
+                GdipCreateBitmapFromScan0(2, 2, 0, PIXEL_FORMAT_32BPP_ARGB, std::ptr::null_mut(), &mut image),
+                STATUS_OK
+            );
+            let mut bytes = 99;
+            assert_eq!(
+                GdipGetEncoderParameterListSize(image, &CLSID_PNG_CODEC, &mut bytes),
+                STATUS_OK
+            );
+            assert_eq!(bytes, 0);
+            assert_eq!(
+                GdipGetEncoderParameterListSize(image, &[0; 16], &mut bytes),
+                STATUS_UNKNOWN_IMAGE_FORMAT
+            );
+            assert_eq!(
+                GdipGetEncoderParameterListSize(image, std::ptr::null(), &mut bytes),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                GdipGetEncoderParameterListSize(image, &CLSID_JPEG_CODEC, &mut bytes),
+                STATUS_OK
+            );
+            assert_eq!(bytes, 48);
+            let mut raw = [0xcd_u8; 50];
+            let buf = raw.as_mut_ptr().add(1);
+            assert_eq!(
+                GdipGetEncoderParameterList(image, &CLSID_JPEG_CODEC, 47, buf.cast()),
+                STATUS_INSUFFICIENT_BUFFER
+            );
+            assert_eq!(raw, [0xcd; 50]);
+            assert_eq!(
+                GdipGetEncoderParameterList(image, &CLSID_JPEG_CODEC, bytes, buf.cast()),
+                STATUS_OK
+            );
+            assert_eq!(buf.cast::<u32>().read_unaligned(), 1);
+            assert_eq!(
+                buf.add(8).cast::<[u8; 16]>().read_unaligned(),
+                ENCODER_QUALITY_GUID
+            );
+            assert_eq!(buf.add(24).cast::<[u32; 2]>().read_unaligned(), [1, 6]);
+            assert_eq!(buf.add(32).cast::<*mut u8>().read_unaligned(), buf.add(40));
+            assert_eq!(buf.add(40).cast::<[u32; 2]>().read_unaligned(), [0, 100]);
+            assert_eq!((raw[0], raw[49]), (0xcd, 0xcd));
+            assert_eq!(GdipDisposeImage(image), STATUS_OK);
+            assert_eq!(
+                GdipGetEncoderParameterListSize(image, &CLSID_JPEG_CODEC, &mut bytes),
+                STATUS_INVALID_PARAMETER
+            );
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_pen_units_and_solid_brush_copies_are_independent() {
+        unsafe {
+            let token = start_gdiplus();
+            let mut pen = std::ptr::null_mut();
+            let mut brush = std::ptr::null_mut();
+            assert_eq!(GdipCreateSolidFill(0xff123456, &mut brush), STATUS_OK);
+            assert_eq!(gdip_create_pen2(brush, 2.0, 0, &mut pen), STATUS_OK);
+            assert_eq!(GdipSetSolidFillColor(brush, 0xff654321), STATUS_OK);
+            let mut color = 0;
+            assert_eq!(GdipGetPenColor(pen, &mut color), STATUS_OK);
+            assert_eq!(color, 0xff123456);
+            let mut copy = std::ptr::null_mut();
+            assert_eq!(GdipClonePen(pen, &mut copy), STATUS_OK);
+            assert_eq!(GdipSetPenBrushFill(copy, brush), STATUS_OK);
+            assert_eq!(GdipDeleteBrush(brush), STATUS_OK);
+            assert_eq!(GdipGetPenColor(copy, &mut color), STATUS_OK);
+            assert_eq!(color, 0xff654321);
+            let mut raw = [0xcd_u8; 6];
+            let unit = raw.as_mut_ptr().add(1).cast::<u32>();
+            for value in [0, 2, 3, 4, 5, 6] {
+                assert_eq!(GdipSetPenUnit(pen, value), STATUS_OK);
+                assert_eq!(GdipGetPenUnit(pen, unit), STATUS_OK);
+                assert_eq!(unit.read_unaligned(), value);
+            }
+            for value in [1, 7, u32::MAX] {
+                assert_eq!(GdipSetPenUnit(pen, value), STATUS_INVALID_PARAMETER);
+            }
+            assert_eq!(GdipGetPenUnit(pen, unit), STATUS_OK);
+            assert_eq!(unit.read_unaligned(), 6);
+            assert_eq!(GdipGetPenUnit(copy, unit), STATUS_OK);
+            assert_eq!(unit.read_unaligned(), 0);
+            assert_eq!((raw[0], raw[5]), (0xcd, 0xcd));
+            assert_eq!(GdipDeletePen(copy), STATUS_OK);
+            assert_eq!(GdipDeletePen(pen), STATUS_OK);
+            assert_eq!(GdipSetPenUnit(pen, 0), STATUS_INVALID_PARAMETER);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_custom_line_cap_roundtrip_and_bridge() {
+        unsafe {
+            let tok = start_gdiplus();
+            let null = std::ptr::null_mut();
+            let (mut path, mut cap, mut copy, mut pen) = (null, null, null, null);
+            assert_eq!(GdipCreatePath(0, &mut path), STATUS_OK);
+            assert_eq!(GdipAddPathRectangleI(path, -1, -2, 2, 2), STATUS_OK);
+            assert_eq!(
+                gdip_create_custom_line_cap(null, null, 0, 0.0, &mut cap),
+                STATUS_INVALID_PARAMETER
+            );
+            #[cfg(target_arch = "aarch64")]
+            assert_eq!(
+                gdip_create_custom_line_cap::bridge(
+                    0,
+                    path as u64,
+                    0,
+                    0,
+                    &mut cap as *mut *mut c_void as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    f64::from_bits(0.75_f32.to_bits() as u64)
+                ),
+                STATUS_OK
+            );
+            #[cfg(not(target_arch = "aarch64"))]
+            assert_eq!(
+                gdip_create_custom_line_cap(null, path, 0, 0.75, &mut cap),
+                STATUS_OK
+            );
+            assert_eq!(GdipDeletePath(path), STATUS_OK);
+            let mut inset = 0.0;
+            assert_eq!(GdipGetCustomLineCapBaseInset(cap, &mut inset), STATUS_OK);
+            assert_eq!(inset, 0.75);
+            let mut storage = [0xcc_u8; 10];
+            let start = storage.as_mut_ptr().add(1).cast::<u32>();
+            let end = storage.as_mut_ptr().add(5).cast::<u32>();
+            assert_eq!(
+                GdipGetCustomLineCapStrokeCaps(null, start, end),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                GdipGetCustomLineCapStrokeCaps(cap, start, std::ptr::null_mut()),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(storage, [0xcc; 10]);
+            assert_eq!(GdipGetCustomLineCapStrokeCaps(cap, start, end), STATUS_OK);
+            assert_eq!((start.read_unaligned(), end.read_unaligned()), (0, 0));
+            assert_eq!(GdipSetCustomLineCapStrokeCaps(cap, 1, 2), STATUS_OK);
+            assert_eq!(
+                GdipSetCustomLineCapStrokeCaps(cap, 0x11, 0),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                GdipSetCustomLineCapStrokeCaps(cap, 0, 0x11),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(GdipCreatePen1(0xff223344, 1.0, 0, &mut pen), STATUS_OK);
+            assert_eq!(GdipSetPenCustomEndCap(pen, cap), STATUS_OK);
+            assert_eq!(GdipSetCustomLineCapStrokeCaps(cap, 3, 3), STATUS_OK);
+            assert_eq!(GdipDeleteCustomLineCap(cap), STATUS_OK);
+            assert_eq!(GdipGetPenCustomEndCap(pen, &mut copy), STATUS_OK);
+            assert_eq!(GdipDeletePen(pen), STATUS_OK);
+            assert_eq!(GdipGetCustomLineCapStrokeCaps(copy, start, end), STATUS_OK);
+            assert_eq!((start.read_unaligned(), end.read_unaligned()), (1, 2));
+            assert_eq!((storage[0], storage[9]), (0xcc, 0xcc));
+            assert_eq!(
+                GdipGetAdjustableArrowCapWidth(copy, &mut inset),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(GdipDeleteCustomLineCap(copy), STATUS_OK);
+            assert_eq!(gdip_create_adjustable_arrow_cap(4.0, 2.0, 1, &mut cap), STATUS_OK);
+            assert_eq!(GdipGetCustomLineCapBaseInset(cap, &mut inset), STATUS_OK);
+            assert_eq!(inset, 2.0);
+            assert_eq!(gdip_set_adjustable_arrow_cap_width(cap, 0.0), STATUS_OK);
+            assert_eq!(GdipGetCustomLineCapBaseInset(cap, &mut inset), STATUS_OK);
+            assert_eq!(inset, 0.0);
+            assert_eq!(GdipDeleteCustomLineCap(cap), STATUS_OK);
+            GdiplusShutdown(tok);
+        }
+    }
+
+    #[test]
+    fn wine12_path_data_transform_and_copy_boundaries() {
+        unsafe {
+            let tok = start_gdiplus();
+            let (mut path, mut copy, mut matrix) =
+                (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(GdipCreatePath(1, &mut path), STATUS_OK);
+            assert_eq!(GdipAddPathLineI(path, 1, 2, 3, 4), STATUS_OK);
+            assert_eq!(GdipAddPathLineI(path, 3, 4, 5, 6), STATUS_OK);
+            assert_eq!(GdipSetPathMarker(path), STATUS_OK);
+            assert_eq!(GdipClosePathFigure(path), STATUS_OK);
+            assert_eq!(GdipClonePath(path, &mut copy), STATUS_OK);
+            assert_eq!(GdipResetPath(path), STATUS_OK);
+            let mut count = -1;
+            assert_eq!(GdipGetPointCount(path, &mut count), STATUS_OK);
+            assert_eq!(count, 0);
+            assert_eq!(GdipGetPointCount(copy, &mut count), STATUS_OK);
+            assert_eq!(count, 3);
+            assert_eq!(GdipCreateMatrix(&mut matrix), STATUS_OK);
+            assert_eq!(GdipTranslateMatrix(matrix, 2.0, -1.0, 0), STATUS_OK);
+            assert_eq!(GdipTransformPath(copy, matrix), STATUS_OK);
+            let mut rect = GpRect::default();
+            assert_eq!(
+                GdipGetPathWorldBoundsI(copy, &mut rect, std::ptr::null_mut(), std::ptr::null_mut()),
+                STATUS_OK
+            );
+            assert_eq!(
+                rect,
+                GpRect {
+                    x: 3,
+                    y: 1,
+                    width: 4,
+                    height: 4
+                }
+            );
+            let mut pointbuf = [0xcd_u8; 26];
+            let points = pointbuf.as_mut_ptr().add(1).cast::<GpPointF>();
+            let mut types = [0xcc_u8; 4];
+            let mut data = [0xaa_u8; 25];
+            let ptr = data.as_mut_ptr().add(1);
+            ptr.cast::<i32>().write_unaligned(2);
+            ptr.add(8).cast::<*mut GpPointF>().write_unaligned(points);
+            ptr.add(16).cast::<*mut u8>().write_unaligned(types.as_mut_ptr());
+            assert_eq!(GdipGetPathData(copy, ptr), STATUS_OUT_OF_MEMORY);
+            assert_eq!(GdipGetPathPoints(copy, points, 2), STATUS_INSUFFICIENT_BUFFER);
+            assert_eq!(pointbuf, [0xcd; 26]);
+            ptr.cast::<i32>().write_unaligned(4);
+            assert_eq!(GdipGetPathData(copy, ptr), STATUS_OK);
+            assert_eq!(ptr.cast::<i32>().read_unaligned(), 3);
+            assert_eq!(types, [0, 1, 0xa1, 0xcc]);
+            assert_eq!(points.add(2).read_unaligned(), GpPointF { x: 7.0, y: 5.0 });
+            assert_eq!((pointbuf[0], pointbuf[25]), (0xcd, 0xcd));
+            assert_eq!(GdipDeleteMatrix(matrix), STATUS_OK);
+            assert_eq!(GdipDeletePath(path), STATUS_OK);
+            assert_eq!(GdipDeletePath(copy), STATUS_OK);
+            GdiplusShutdown(tok);
+        }
+    }
+
+    #[test]
+    fn wine12_path_winding_and_coverage_match_bitmap_pixels() {
+        unsafe {
+            let token = start_gdiplus();
+            let null = std::ptr::null_mut();
+            let (mut bitmap, mut g, mut brush, mut path) = (null, null, null, null);
+            assert_eq!(GdipCreateBitmapFromScan0(32, 24, 0, PIXEL_FORMAT_32BPP_ARGB, std::ptr::null_mut(), &mut bitmap), STATUS_OK);
+            assert_eq!(GdipGetImageGraphicsContext(bitmap, &mut g), STATUS_OK);
+            assert_eq!(GdipCreateSolidFill(0xff801122, &mut brush), STATUS_OK);
+            assert_eq!(GdipCreatePath(0, &mut path), STATUS_OK);
+            let rects = [GpRect { x: 2, y: 2, width: 20, height: 16 }, GpRect { x: 6, y: 6, width: 10, height: 8 }];
+            assert_eq!(GdipAddPathRectanglesI(path, rects.as_ptr(), 2), STATUS_OK);
+            let pixel = |x, y| {
+                let mut v = 0;
+                assert_eq!(GdipBitmapGetPixel(bitmap, x, y, &mut v), STATUS_OK);
+                v
+            };
+            let mut hit = -1;
+            assert_eq!(GdipIsVisiblePathPointI(path, 8, 8, null, &mut hit), STATUS_OK);
+            assert_eq!(hit, 0);
+            assert_eq!(GdipFillPath(g, brush, path), STATUS_OK);
+            assert_eq!(pixel(8, 8), 0);
+            assert_eq!(pixel(3, 3), 0xff801122);
+            assert_eq!(GdipSetPathFillMode(path, 1), STATUS_OK);
+            assert_eq!(GdipIsVisiblePathPointI(path, 8, 8, null, &mut hit), STATUS_OK);
+            assert_eq!(hit, 1);
+            assert_eq!(GdipGraphicsClear(g, 0), STATUS_OK);
+            assert_eq!(GdipTranslateWorldTransform(g, 4.0, 1.0, MATRIX_ORDER_APPEND), STATUS_OK);
+            assert_eq!(GdipFillPath(g, brush, path), STATUS_OK);
+            assert_eq!(pixel(12, 9), 0xff801122);
+            assert_eq!(pixel(3, 3), 0);
+            assert_eq!(GdipResetWorldTransform(g), STATUS_OK);
+            for mode in [4, 5] {
+                assert_eq!(GdipGraphicsClear(g, 0), STATUS_OK);
+                assert_eq!(GdipSetSmoothingMode(g, mode), STATUS_OK);
+                assert_eq!(GdipFillEllipseI(g, brush, 2, 2, 20, 16), STATUS_OK);
+                assert_eq!(pixel(12, 10), 0xff801122);
+                assert_eq!(pixel(2, 2), 0);
+                assert!((1..255).contains(&(pixel(12, 2) >> 24)));
+            }
+            assert_eq!(GdipDeletePath(path), STATUS_OK);
+            assert_eq!(GdipDeleteBrush(brush), STATUS_OK);
+            assert_eq!(GdipDeleteGraphics(g), STATUS_OK);
+            assert_eq!(GdipDisposeImage(bitmap), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_ellipse_bezier_and_curve_paths_are_drawable() {
+        unsafe {
+            let token = start_gdiplus();
+            let null = std::ptr::null_mut();
+            let (mut bitmap, mut g, mut pen, mut path) = (null, null, null, null);
+            assert_eq!(GdipCreateBitmapFromScan0(32, 24, 0, PIXEL_FORMAT_32BPP_ARGB, std::ptr::null_mut(), &mut bitmap), STATUS_OK);
+            assert_eq!(GdipGetImageGraphicsContext(bitmap, &mut g), STATUS_OK);
+            assert_eq!(GdipCreatePen1(0xffffffff, 2.0, UNIT_PIXEL, &mut pen), STATUS_OK);
+            assert_eq!(GdipCreatePath(0, &mut path), STATUS_OK);
+            assert_eq!(gdip_add_path_arc_i(path, 0, 0, 0, 10, 0.0, 90.0), STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipAddPathEllipseI(path, 2, 3, 24, 16), STATUS_OK);
+            let mut count = -1;
+            assert_eq!(GdipGetPointCount(path, &mut count), STATUS_OK);
+            assert_eq!(count, 13);
+            let mut types = [0; 13];
+            assert_eq!(GdipGetPathTypes(path, types.as_mut_ptr(), 13), STATUS_OK);
+            assert_eq!((types[0], types[1], types[12]), (0, 3, 0x83));
+            assert_eq!(gdip_flatten_path(path, null, 0.25), STATUS_OK);
+            assert_eq!(GdipGetPointCount(path, &mut count), STATUS_OK);
+            assert!(count > 13);
+            assert_eq!(GdipReversePath(path), STATUS_OK);
+            assert_eq!(GdipDrawPath(g, pen, path), STATUS_OK);
+            let mut pixel = 0;
+            assert_eq!(GdipBitmapGetPixel(bitmap, 14, 3, &mut pixel), STATUS_OK);
+            assert_eq!(pixel, 0xffffffff);
+            let mut raw = [0xfe_u8; 34];
+            let vertices = raw.as_mut_ptr().add(1).cast::<GpPoint>();
+            for (i,(x,y)) in [(1,8),(5,6),(10,12),(16,9)].into_iter().enumerate() {
+                vertices.add(i).write_unaligned(GpPoint{x,y});
+            }
+            assert_eq!(gdip_draw_curve3_i(g, pen, vertices, 4, 2, 2, 0.5), STATUS_INVALID_PARAMETER);
+            assert_eq!(gdip_draw_curve3_i(g, pen, vertices, 4, 1, 2, 0.5), STATUS_OK);
+            assert_eq!((raw[0], raw[33]), (0xfe, 0xfe));
+            #[cfg(target_arch = "aarch64")]
+            {
+                assert_eq!(crate::lookup_ordinal("gdiplus.dll", 148), Some(gdip_draw_bezier_i::bridge as *const ()));
+                assert_eq!(gdip_draw_bezier_i::bridge(g as u64, pen as u64, 2, 20, 7, 20, 12, 20,
+                        0x8888_0000_0000_001a, 0x9999_0000_0000_0014, 0, 0, 0, 0, 0, 0,
+                        0.0, 0.0, 0.0, 0.0), STATUS_OK);
+                assert_eq!(GdipBitmapGetPixel(bitmap, 23, 20, &mut pixel), STATUS_OK);
+                assert_eq!(pixel, 0xffffffff);
+            }
+            assert_eq!(GdipDeletePath(path), STATUS_OK);
+            assert_eq!(GdipDeletePen(pen), STATUS_OK);
+            assert_eq!(GdipDeleteGraphics(g), STATUS_OK);
+            assert_eq!(GdipDisposeImage(bitmap), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_strokes_honor_unit_dash_compound_and_custom_cap() {
+        unsafe {
+            let token = start_gdiplus();
+            let null = std::ptr::null_mut();
+            let (mut bitmap, mut g, mut pen, mut path, mut cap) = (null, null, null, null, null);
+            assert_eq!(GdipCreateBitmapFromScan0(32, 24, 0, PIXEL_FORMAT_32BPP_ARGB, std::ptr::null_mut(), &mut bitmap), STATUS_OK);
+            assert_eq!(GdipGetImageGraphicsContext(bitmap, &mut g), STATUS_OK);
+            assert_eq!(GdipSetSmoothingMode(g, 3), STATUS_OK);
+            assert_eq!(GdipCreatePen1(0xffff0000, 2.0, 0, &mut pen), STATUS_OK);
+            let pixel = |x, y| {
+                let mut v = 0;
+                assert_eq!(GdipBitmapGetPixel(bitmap, x, y, &mut v), STATUS_OK);
+                v
+            };
+            assert_eq!(GdipScaleWorldTransform(g, 2.0, 2.0, MATRIX_ORDER_APPEND), STATUS_OK);
+            assert_eq!(GdipDrawLineI(g, pen, 1, 4, 14, 4), STATUS_OK);
+            assert_eq!(pixel(8, 6), 0xffff0000);
+            assert_eq!(GdipSetPenUnit(pen, UNIT_PIXEL), STATUS_OK);
+            assert_eq!(GdipGraphicsClear(g, 0), STATUS_OK);
+            assert_eq!(GdipDrawLineI(g, pen, 1, 4, 14, 4), STATUS_OK);
+            assert_eq!(pixel(8, 6), 0);
+            assert_eq!(pixel(8, 7), 0xffff0000);
+            assert_eq!(GdipResetWorldTransform(g), STATUS_OK);
+            assert_eq!(GdipSetPenWidth(pen, 1.0), STATUS_OK);
+            assert_eq!(gdip_create_adjustable_arrow_cap(6.0, 6.0, 1, &mut cap), STATUS_OK);
+            assert_eq!(GdipSetPenCustomEndCap(pen, cap), STATUS_OK);
+            assert_eq!(GdipDeleteCustomLineCap(cap), STATUS_OK);
+            assert_eq!(GdipDrawLineI(g, pen, 2, 10, 22, 10), STATUS_OK);
+            assert_eq!(pixel(17, 12), 0xffff0000);
+            assert_eq!(pixel(20, 12), 0);
+            assert_eq!(GdipSetPenEndCap(pen, 0), STATUS_OK);
+            assert_eq!(GdipSetPenDashArray(pen, [2.0, 2.0].as_ptr(), 2), STATUS_OK);
+            assert_eq!(GdipSetPenDashArray(pen, [0.0, 2.0].as_ptr(), 2), STATUS_INVALID_PARAMETER);
+            let mut raw = [0xfe_u8; 10];
+            let dashes = raw.as_mut_ptr().add(1).cast::<f32>();
+            assert_eq!(GdipGetPenDashArray(pen, dashes, 2), STATUS_OK);
+            assert_eq!((dashes.read_unaligned(), dashes.add(1).read_unaligned()), (2.0,2.0));
+            assert_eq!((raw[0],raw[9]), (0xfe,0xfe));
+            assert_eq!(GdipDrawLineI(g, pen, 2, 16, 22, 16), STATUS_OK);
+            assert_eq!((pixel(3, 16), pixel(4, 16), pixel(7, 16)), (0xffff0000, 0, 0xffff0000));
+            assert_eq!(GdipSetPenDashStyle(pen, 0), STATUS_OK);
+            assert_eq!(GdipSetPenWidth(pen, 4.0), STATUS_OK);
+            assert_eq!(GdipSetPenCompoundArray(pen, [0.0,0.25,0.75,1.0].as_ptr(), 4), STATUS_OK);
+            assert_eq!(GdipCreatePath(0, &mut path), STATUS_OK);
+            assert_eq!(GdipAddPathLineI(path, 2, 20, 22, 20), STATUS_OK);
+            let mut hit = -1;
+            assert_eq!(GdipIsOutlineVisiblePathPointI(path, 10, 20, pen, g, &mut hit), STATUS_OK);
+            assert_eq!(hit, 0);
+            assert_eq!(GdipIsOutlineVisiblePathPointI(path, 10, 21, pen, g, &mut hit), STATUS_OK);
+            assert_eq!(hit, 1);
+            assert_eq!(gdip_widen_path(path, pen, null, 0.25), STATUS_OK);
+            assert_eq!(GdipIsVisiblePathPointI(path, 10, 21, null, &mut hit), STATUS_OK);
+            assert_eq!(hit, 1);
+            assert_eq!(GdipDeletePath(path), STATUS_OK);
+            assert_eq!(GdipDeletePen(pen), STATUS_OK);
+            assert_eq!(GdipDeleteGraphics(g), STATUS_OK);
+            assert_eq!(GdipDisposeImage(bitmap), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_path_iterators_own_snapshots_and_independent_cursors() {
+        unsafe {
+            let token = start_gdiplus();
+            let null = std::ptr::null_mut();
+            let (mut path, mut iter, mut dst) = (null, null, null);
+            assert_eq!(GdipCreatePath(0, &mut path), STATUS_OK);
+            assert_eq!(GdipCreatePath(1, &mut dst), STATUS_OK);
+            assert_eq!(GdipAddPathLineI(path, 1, 2, 3, 4), STATUS_OK);
+            assert_eq!(GdipSetPathMarker(path), STATUS_OK);
+            assert_eq!(GdipAddPathEllipseI(path, 4, 5, 10, 20), STATUS_OK);
+            assert_eq!(GdipCreatePathIter(&mut iter, path), STATUS_OK);
+            assert_eq!(GdipDeletePath(path), STATUS_OK);
+            let (mut n,mut start,mut end,mut closed) = (-1,-1,-1,-1);
+            let mut ty = 0xff;
+            assert_eq!(GdipPathIterGetCount(iter, &mut n), STATUS_OK);
+            assert_eq!(n, 15);
+            assert_eq!(GdipPathIterGetSubpathCount(iter, &mut n), STATUS_OK);
+            assert_eq!(n, 2);
+            assert_eq!(GdipPathIterHasCurve(iter, &mut n), STATUS_OK);
+            assert_eq!(n, 1);
+            assert_eq!(GdipPathIterNextPathType(iter, &mut n, &mut ty, &mut start, &mut end), STATUS_OK);
+            assert_eq!(n, 0);
+            assert_eq!(GdipPathIterNextSubpath(iter, &mut n, &mut start, &mut end, &mut closed), STATUS_OK);
+            assert_eq!((n,start,end,closed), (2,0,1,0));
+            assert_eq!(GdipPathIterNextPathType(iter, &mut n, &mut ty, &mut start, &mut end), STATUS_OK);
+            assert_eq!((n,ty,start,end), (2,1,0,1));
+            assert_eq!(GdipPathIterNextMarkerPath(iter, &mut n, dst), STATUS_OK);
+            assert_eq!(n,2);
+            assert_eq!(GdipPathIterNextSubpathPath(iter, &mut n, dst, &mut closed), STATUS_OK);
+            assert_eq!((n,closed),(13,1));
+            assert_eq!(GdipGetPointCount(dst,&mut n), STATUS_OK);
+            assert_eq!(n,13);
+            assert_eq!(GdipPathIterNextMarker(iter,&mut n,&mut start,&mut end), STATUS_OK);
+            assert_eq!((n,start,end),(13,2,14));
+            assert_eq!(GdipPathIterNextSubpath(iter,&mut n,&mut start,&mut end,&mut closed), STATUS_OK);
+            assert_eq!((n,start,end,closed),(0,0,0,1));
+            assert_eq!(GdipPathIterRewind(iter), STATUS_OK);
+            let mut raw = [0xcc_u8;18];
+            let pts = raw.as_mut_ptr().add(1).cast::<GpPointF>();
+            let mut types = [0x7f_u8;3];
+            assert_eq!(GdipPathIterCopyData(iter,&mut n,pts,types.as_mut_ptr(),1,15), STATUS_OK);
+            assert_eq!(n,0);
+            assert_eq!(raw,[0xcc;18]);
+            assert_eq!(GdipPathIterEnumerate(iter,&mut n,pts,types.as_mut_ptr(),2), STATUS_OK);
+            assert_eq!((n,types),(2,[0,0x21,0x7f]));
+            assert_eq!(pts.add(1).read_unaligned(),GpPointF{x:3.0,y:4.0});
+            assert_eq!((raw[0],raw[17]),(0xcc,0xcc));
+            assert_eq!(GdipDeletePathIter(iter), STATUS_OK);
+            assert_eq!(GdipPathIterRewind(iter), STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipDeletePath(dst), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_page_container_and_source_copy_affect_pixels() {
+        unsafe {
+            let token = start_gdiplus();
+            let null = std::ptr::null_mut();
+            let (mut bitmap,mut g,mut brush,mut derived) = (null,null,null,null);
+            assert_eq!(GdipCreateBitmapFromScan0(32,24,0,PIXEL_FORMAT_32BPP_ARGB,std::ptr::null_mut(),&mut bitmap), STATUS_OK);
+            assert_eq!(GdipBitmapSetResolution(bitmap,144.0,96.0), STATUS_OK);
+            assert_eq!(GdipGetImageGraphicsContext(bitmap,&mut g), STATUS_OK);
+            assert_eq!(GdipCreateBitmapFromGraphics(3,5,g,&mut derived), STATUS_OK);
+            let mut dpi = 0.0;
+            assert_eq!(GdipGetImageHorizontalResolution(derived,&mut dpi), STATUS_OK);
+            assert_eq!(dpi,144.0);
+            assert_eq!(GdipDisposeImage(derived), STATUS_OK);
+            let (mut saved,mut container)=(0,0);
+            assert_eq!(GdipSaveGraphics(g,&mut saved), STATUS_OK);
+            assert_eq!(GdipSetPageUnit(g,0), STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipSetPageUnit(g,3), STATUS_OK);
+            assert_eq!(gdip_set_page_scale(g,0.0), STATUS_INVALID_PARAMETER);
+            assert_eq!(gdip_set_page_scale(g,1.5), STATUS_OK);
+            assert_eq!(GdipTranslateWorldTransform(g,1.0,2.0,MATRIX_ORDER_APPEND), STATUS_OK);
+            let mut pt = GpPoint{x:2,y:3};
+            assert_eq!(GdipTransformPointsI(g,2,0,&mut pt,1), STATUS_OK);
+            assert_eq!(pt,GpPoint{x:9,y:10});
+            assert_eq!(GdipTransformPointsI(g,0,2,&mut pt,1), STATUS_OK);
+            assert_eq!(pt,GpPoint{x:2,y:3});
+            assert_eq!(GdipTransformPointsI(g,3,2,&mut pt,1), STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipBeginContainer2(g,&mut container), STATUS_OK);
+            assert_ne!(saved,container);
+            assert_eq!(GdipSetRenderingOrigin(g,-9,8), STATUS_OK);
+            assert_eq!(GdipSetTextContrast(g,9), STATUS_OK);
+            assert_eq!(GdipSetTextRenderingHint(g,4), STATUS_OK);
+            assert_eq!(GdipSetTextRenderingHint(g,6), STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipEndContainer(g,container), STATUS_OK);
+            let mut contrast=0;
+            assert_eq!(GdipGetTextContrast(g,&mut contrast), STATUS_OK);
+            assert_eq!(contrast,4);
+            assert_eq!(GdipGraphicsClear(g,0xff123456), STATUS_OK);
+            assert_eq!(GdipSetCompositingMode(g,1), STATUS_OK);
+            assert_eq!(GdipCreateSolidFill(0x80112233,&mut brush), STATUS_OK);
+            assert_eq!(GdipFillRectangleI(g,brush,2,3,2,2), STATUS_OK);
+            let mut px=0;
+            assert_eq!(GdipBitmapGetPixel(bitmap,9,10,&mut px), STATUS_OK);
+            assert_eq!(px,0x80112233);
+            assert_eq!(GdipBitmapGetPixel(bitmap,2,3,&mut px), STATUS_OK);
+            assert_eq!(px,0xff123456);
+            assert_eq!(GdipRestoreGraphics(g,saved), STATUS_OK);
+            assert_eq!(GdipTransformPointsI(g,2,0,&mut pt,1), STATUS_OK);
+            assert_eq!(pt,GpPoint{x:2,y:3});
+            assert_eq!(GdipGetCompositingMode(g,&mut contrast), STATUS_OK);
+            assert_eq!(contrast,0);
+            assert_eq!(GdipFlush(g,1), STATUS_OK);
+            assert_eq!(GdipDeleteBrush(brush), STATUS_OK);
+            assert_eq!(GdipDeleteGraphics(g), STATUS_OK);
+            assert_eq!(GdipDisposeImage(bitmap), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_region_data_prefix_and_unaligned_roundtrip() {
+        unsafe {
+            let token=start_gdiplus();
+            let (mut r,mut other,mut parsed)=(std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut());
+            let mut raw=[0xeeu8;180];
+            let dst=raw.as_mut_ptr().add(1);
+            let word=|i:usize| dst.cast::<u32>().add(i).read_unaligned();
+            let mut needed=0;
+            assert_eq!(GdipCreateRegion(&mut r),STATUS_OK);
+            assert_eq!(GdipGetRegionDataSize(r,&mut needed),STATUS_OK);
+            assert_eq!(needed,20);
+            assert_eq!(GdipGetRegionData(r,dst,0,&mut needed),STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipGetRegionData(r,dst,4,&mut needed),STATUS_INSUFFICIENT_BUFFER);
+            assert_eq!((needed,word(0)),(4,0xeeeeeeee));
+            assert_eq!(GdipGetRegionData(r,dst,20,&mut needed),STATUS_OK);
+            assert_eq!([0,1,2,3,4].map(word),[12,0,0xdbc01002,0,0x10000003]);
+            assert_eq!(GdipSetEmpty(r),STATUS_OK);
+            assert_eq!(GdipGetRegionData(r,dst,20,std::ptr::null_mut()),STATUS_OK);
+            assert_eq!(word(4),0x10000002);
+
+            let rect=|x,y,width,height| GpRect{x,y,width,height};
+            assert_eq!(GdipCombineRegionRectI(r,&rect(10,20,100,200),0),STATUS_OK);
+            assert_eq!(GdipCombineRegionRectI(r,&rect(50,30,10,20),1),STATUS_OK);
+            assert_eq!(GdipCombineRegionRectI(r,&rect(100,300,30,50),3),STATUS_OK);
+            assert_eq!(GdipCreateRegionRectI(&rect(200,100,133,266),&mut other),STATUS_OK);
+            assert_eq!(GdipCombineRegionRectI(other,&rect(20,10,40,66),2),STATUS_OK);
+            assert_eq!(GdipCombineRegionRegion(r,other,5),STATUS_OK);
+            assert_eq!(GdipCombineRegionRectI(r,&rect(400,500,22,55),4),STATUS_OK);
+            assert_eq!(GdipDeleteRegion(other),STATUS_OK);
+            assert_eq!(GdipGetRegionDataSize(r,&mut needed),STATUS_OK);
+            assert_eq!(needed,156);
+            assert_eq!(GdipGetRegionData(r,dst,170,&mut needed),STATUS_OK);
+            assert_eq!([0,1,2,3,4,5,6,7,8].map(word),[148,0,0xdbc01002,10,4,5,3,1,0x10000000]);
+            assert_eq!(word(23),2);
+            assert_eq!(word(38),55f32.to_bits());
+            assert_eq!((raw[0],raw[157]),(0xee,0xee));
+            assert_eq!(GdipCreateRegionRgnData(dst,155,&mut parsed),STATUS_INVALID_PARAMETER);
+            assert!(parsed.is_null());
+            assert_eq!(GdipCreateRegionRgnData(dst,156,&mut parsed),STATUS_OK);
+            let mut again=[0u8;156];
+            assert_eq!(GdipGetRegionData(parsed,again.as_mut_ptr(),156,&mut needed),STATUS_OK);
+            assert_eq!(again.as_slice(),&raw[1..157]);
+            assert_eq!(GdipTranslateRegionI(parsed,-1,2),STATUS_OK);
+            assert_eq!(GdipGetRegionData(parsed,dst,156,&mut needed),STATUS_OK);
+            assert_eq!((word(9),word(10)),(9f32.to_bits(),22f32.to_bits()));
+            assert_eq!(GdipDeleteRegion(parsed),STATUS_OK);
+            assert_eq!(GdipDeleteRegion(r),STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_region_data_preserves_path_records_and_rejects_truncation() {
+        unsafe {
+            let token=start_gdiplus();
+            let (mut p,mut r,mut other)=(std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut());
+            let mut words=[0xeeeeeeeeu32;24];
+            let bytes=words.as_mut_ptr().cast::<u8>();
+            let mut n=0;
+            assert_eq!(GdipCreatePath(0,&mut p),STATUS_OK);
+            assert_eq!(GdipCreateRegionPath(p,&mut r),STATUS_OK);
+            assert_eq!(GdipGetRegionData(r,bytes,96,&mut n),STATUS_OK);
+            assert_eq!(n,36);
+            assert_eq!(GdipCreateRegionRgnData(bytes,36,&mut other),STATUS_GENERIC_ERROR);
+            assert_eq!(GdipDeleteRegion(r),STATUS_OK);
+            assert_eq!(GdipAddPathRectangleI(p,-2,3,10,20),STATUS_OK);
+            assert_eq!(GdipCreateRegionPath(p,&mut r),STATUS_OK);
+            assert_eq!(GdipDeletePath(p),STATUS_OK);
+            assert_eq!(GdipGetRegionData(r,bytes,96,&mut n),STATUS_OK);
+            assert_eq!(n,56);
+            assert_eq!(&words[4..9],&[0x10000001,32,0xdbc01002,4,0x4000]);
+            assert_eq!(words[9],0x0003fffe);
+            assert_eq!(words[13],0x81010100);
+            assert_eq!(GdipCreateRegionRgnData(bytes,n as i32,&mut other),STATUS_OK);
+            assert_eq!(gdip_translate_region(other,0.5,0.25),STATUS_OK);
+            assert_eq!(GdipGetRegionData(other,bytes,96,&mut n),STATUS_OK);
+            assert_eq!(n,72);
+            assert_eq!(&words[4..9],&[0x10000001,48,0xdbc01002,4,0]);
+            assert_eq!(words[9],(-1.5f32).to_bits());
+            assert_eq!(words[17],0x81010100);
+            assert_eq!(GdipDeleteRegion(other),STATUS_OK);
+            assert_eq!(GdipDeleteRegion(r),STATUS_OK);
+            words[7]=1000;
+            assert_eq!(GdipCreateRegionRgnData(words.as_ptr().cast(),72,&mut r),STATUS_INVALID_PARAMETER);
+            assert!(r.is_null());
+            // A prefix containing only a combine operator has no children.
+            let malformed=[12u32,0,0xdbc01001,2,1];
+            assert_eq!(GdipCreateRegionRgnData(malformed.as_ptr().cast(),20,&mut r),STATUS_INVALID_PARAMETER);
+            assert!(r.is_null());
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_region_boolean_scans_hrgn_and_clip_roundtrip() {
+        unsafe {
+            let token = start_gdiplus();
+            let null = std::ptr::null_mut();
+            let (mut bitmap,mut g,mut brush,mut region,mut clone,mut matrix,mut path)=(null,null,null,null,null,null,null);
+            assert_eq!(GdipCreateBitmapFromScan0(20,16,0,PIXEL_FORMAT_32BPP_ARGB,std::ptr::null_mut(),&mut bitmap), STATUS_OK);
+            assert_eq!(GdipGetImageGraphicsContext(bitmap,&mut g), STATUS_OK);
+            let outer=GpRect{x:2,y:2,width:12,height:10};
+            let hole=GpRect{x:6,y:4,width:4,height:5};
+            assert_eq!(GdipCreateRegionRectI(&outer,&mut region), STATUS_OK);
+            assert_eq!(GdipCombineRegionRectI(region,&hole,4), STATUS_OK);
+            assert_eq!(GdipCombineRegionRectI(region,&hole,6), STATUS_INVALID_PARAMETER);
+            let mut hit=-1;
+            assert_eq!(GdipIsVisibleRegionPointI(region,7,5,null,&mut hit), STATUS_OK);
+            assert_eq!(hit,0);
+            assert_eq!(GdipIsVisibleRegionPointI(region,5,5,g,&mut hit), STATUS_OK);
+            assert_eq!(hit,1);
+            assert_eq!(GdipCreateMatrix(&mut matrix), STATUS_OK);
+            let mut count=0;
+            assert_eq!(GdipGetRegionScansCount(region,&mut count,matrix),STATUS_OK);
+            assert_eq!(count,4);
+            let mut raw=[0xab_u8;66];
+            let scans=raw.as_mut_ptr().add(1).cast::<GpRect>();
+            let mut n=-1;
+            assert_eq!(GdipGetRegionScansI(region,scans,&mut n,matrix),STATUS_OK);
+            assert_eq!(n,4);
+            assert_eq!((raw[0],raw[65]), (0xab,0xab));
+            let mut hrgn=0;
+            assert_eq!(GdipGetRegionHRgn(region,g,&mut hrgn),STATUS_OK);
+            assert_ne!(hrgn,0);
+            assert_eq!(GdipCreateRegionHrgn(hrgn,&mut clone),STATUS_OK);
+            assert_eq!(GdipIsEqualRegion(region,clone,g,&mut hit),STATUS_OK);
+            assert_eq!(hit,1);
+            assert_eq!(GdipSetClipHrgn(g,hrgn,0), STATUS_OK);
+            assert_eq!(crate::misc::gdi32::DeleteObject(hrgn),1);
+            assert_eq!(GdipGraphicsClear(g,0xff123456),STATUS_OK);
+            let pixel=|x,y| {
+                let mut px=0;
+                assert_eq!(GdipBitmapGetPixel(bitmap,x,y,&mut px),STATUS_OK);
+                px
+            };
+            assert_eq!((pixel(1,1),pixel(3,3),pixel(7,5)), (0,0xff123456,0));
+            let mut saved=0;
+            assert_eq!(GdipSaveGraphics(g,&mut saved),STATUS_OK);
+            assert_eq!(GdipTranslateClipI(g,5,2), STATUS_OK);
+            assert_eq!(GdipIsVisiblePointI(g,3,3,&mut hit),STATUS_OK);
+            assert_eq!(hit,0);
+            assert_eq!(GdipRestoreGraphics(g,saved), STATUS_OK);
+            assert_eq!(GdipIsVisiblePointI(g,3,3,&mut hit),STATUS_OK);
+            assert_eq!(hit,1);
+            assert_eq!(GdipSetClipRectI(g,8,0,12,16,1), STATUS_OK);
+            assert_eq!(GdipCreateSolidFill(0xff00aa44,&mut brush), STATUS_OK);
+            assert_eq!(GdipFillRegion(g,brush,region), STATUS_OK);
+            assert_eq!((pixel(3,3),pixel(11,5)), (0xff123456,0xff00aa44));
+            assert_eq!(GdipResetClip(g), STATUS_OK);
+            assert_eq!(GdipCreatePath(0,&mut path), STATUS_OK);
+            assert_eq!(GdipAddPathEllipseI(path,2,2,12,10), STATUS_OK);
+            assert_eq!(GdipSetClipPath(g,path,0), STATUS_OK);
+            assert_eq!(GdipDeletePath(path), STATUS_OK);
+            assert_eq!(GdipGraphicsClear(g,0xff0000ff), STATUS_OK);
+            assert_eq!(pixel(8,7),0xff0000ff);
+            assert_eq!(pixel(2,2),0xff123456);
+            assert_eq!(GdipSetEmpty(region), STATUS_OK);
+            assert_eq!(GdipIsEmptyRegion(region,g,&mut hit), STATUS_OK);
+            assert_eq!(hit,1);
+            assert_eq!(GdipSetInfinite(region), STATUS_OK);
+            assert_eq!(GdipGetRegionHRgn(region,null,&mut hrgn), STATUS_OK);
+            assert_eq!(hrgn,0);
+            assert_eq!(GdipDeleteRegion(region), STATUS_OK);
+            assert_eq!(GdipDeleteRegion(clone), STATUS_OK);
+            assert_eq!(GdipDeleteMatrix(matrix), STATUS_OK);
+            assert_eq!(GdipDeleteBrush(brush), STATUS_OK);
+            assert_eq!(GdipDeleteGraphics(g), STATUS_OK);
+            assert_eq!(GdipDisposeImage(bitmap), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn wine12_gdiplus_exports_and_ordinals_agree() {
+        let mut seen = HashSet::new();
+        for &(ordinal, name) in ORDINALS {
+            assert!(seen.insert(ordinal), "duplicate ordinal {ordinal}");
+            let by_name = crate::lookup("gdiplus.dll", name);
+            assert!(by_name.is_some(), "missing {name}");
+            assert_eq!(crate::lookup_ordinal("gdiplus.dll", ordinal), by_name, "{name}");
+        }
+        for (ordinal, name) in [
+            (241, "GdipGetCustomLineCapStrokeCaps"),
+            (249, "GdipGetEncoderParameterList"),
+            (560, "GdipSetPenUnit"),
+        ] {
+            assert!(ORDINALS.contains(&(ordinal, name)));
+        }
     }
 
     #[test]

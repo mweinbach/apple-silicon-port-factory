@@ -1,30 +1,57 @@
-//! msimg32.dll: `AlphaBlend` (forwarded to `gdi32::GdiAlphaBlend`).
+//! msimg32.dll image transfers and gradient rendering, forwarded to GDI32.
 
 use crate::types::BOOL;
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "TransparentBlt", ptr: crate::Ptr(crate::bridge_entry!(TransparentBlt)) },
+    crate::Export { name: "AlphaBlend", ptr: crate::Ptr(crate::bridge_entry!(AlphaBlend)) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
-/// `BOOL AlphaBlend(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION)`.
-/// `BLENDFUNCTION` is a 4-byte struct `{ BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat }`
-/// passed by value in a 32-bit integer slot on both Win64 and AAPCS64.
-pub unsafe extern "win64" fn AlphaBlend(
-    hdc_dest: usize,
-    x_dest: i32,
-    y_dest: i32,
-    w_dest: i32,
-    h_dest: i32,
-    hdc_src: usize,
-    x_src: i32,
-    y_src: i32,
-    w_src: i32,
-    h_src: i32,
-    ftn: u32,
+pub unsafe extern "win64" fn GradientFill(
+    hdc: usize, vertices: *const u8, vertex_count: u32,
+    mesh: *const u32, primitive_count: u32, mode: u32,
 ) -> BOOL {
-    super::gdi32::GdiAlphaBlend(
-        hdc_dest, x_dest, y_dest, w_dest, h_dest, hdc_src, x_src, y_src, w_src, h_src, ftn,
-    )
+    crate::misc::gdi32::GdiGradientFill(hdc, vertices, vertex_count, mesh, primitive_count, mode)
 }
+
+// Darwin packs adjacent 32-bit stack arguments. The Win64 dispatcher
+// supplies a separate eight-byte slot for each width, height and operation.
+mod blit {
+    use super::*;
+
+    pub unsafe extern "win64" fn TransparentBlt(
+        dst: usize, x: i32, y: i32, cx: i32, cy: i32, src: usize,
+        x1: i32, y1: i32, w1: i32, h1: i32, key: u32,
+    ) -> BOOL {
+        crate::misc::gdi32::GdiTransparentBlt(dst, x, y, cx, cy, src, x1, y1, w1, h1, key)
+    }
+
+    /// `BOOL AlphaBlend(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION)`.
+    /// `BLENDFUNCTION` is a 4-byte struct `{ BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat }`
+    /// passed by value in a 32-bit integer slot on both Win64 and AAPCS64.
+    pub unsafe extern "win64" fn AlphaBlend(
+        hdc_dest: usize,
+        x_dest: i32,
+        y_dest: i32,
+        w_dest: i32,
+        h_dest: i32,
+        hdc_src: usize,
+        x_src: i32,
+        y_src: i32,
+        w_src: i32,
+        h_src: i32,
+        ftn: u32,
+    ) -> BOOL {
+        crate::misc::gdi32::GdiAlphaBlend(
+            hdc_dest, x_dest, y_dest, w_dest, h_dest, hdc_src, x_src, y_src, w_src, h_src, ftn,
+        )
+    }
+}
+pub use blit::TransparentBlt;
+crate::win64_bridge!(fn TransparentBlt(usize, i32, i32, i32, i32, usize, i32, i32, i32, i32, u32) -> BOOL);
+pub use blit::AlphaBlend;
+crate::win64_bridge!(fn AlphaBlend(usize, i32, i32, i32, i32, usize, i32, i32, i32, i32, u32) -> BOOL);
 
 #[cfg(test)]
 mod tests {

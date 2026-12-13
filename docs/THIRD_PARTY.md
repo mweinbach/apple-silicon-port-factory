@@ -2,14 +2,14 @@
 
 The runtime does not embed or invoke Wine, CrossOver, or D3DMetal at runtime; selected Win32/NT
 algorithms and compatibility logic ported or adapted from [Wine](https://www.winehq.org/)
-(Wine 11.23) and other `LGPL-2.1-or-later` references are permitted in Rust source files with
+(Wine 11.23 and 12.0-rc2) and other `LGPL-2.1-or-later` references are permitted in Rust source files with
 proper attribution (see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) and
 [LICENSE-LGPL-2.1](../LICENSE-LGPL-2.1)). External components fall into three groups:
 universal runtime/build libraries, optional shallow clones in the gitignored `third_party/` folder
 used as API/format references (no git submodules), and proprietary middleware shipped by games.
 
 Fetch or refresh optional references with `./scripts/third_party.sh` (default fetches `directx-headers`
-and `vgmstream`; pass `--all` for all 14 reference repos).
+and `vgmstream`). Pass `--all` to include every reference checkout.
 
 ---
 
@@ -31,11 +31,41 @@ Fetched via `./scripts/third_party.sh` (plain `git clone --depth 1`, no git subm
 ### Universal API & format references
 | Reference | Upstream | Role |
 |---|---|---|
+| `wine-12` | [wine-mirror/wine](https://github.com/wine-mirror/wine) | Win64 API declarations, conformance tests and implementation references pinned to `wine-12.0-rc2`. |
 | `directx-headers` | `microsoft/DirectX-Headers` | Authoritative D3D12/DXGI COM vtable layouts, structs, and GUIDs for `win32-rt` and `d3d12-metal`. |
 | `faudio` | `FNA-XNA/FAudio` | Reference for XAudio2 semantics (today `xaudio2_9redist.dll` runs on our CoreAudio WASAPI shim). |
 | `vgmstream` | `vgmstream/vgmstream` | Wwise `.wem` Vorbis codebook tables (consumed at build time by `crates/wwise-audio/build.rs`) and decoder reference. |
 | `wwiser` | `bnnm/wwiser` | Wwise 2022.1 (v145) `.bnk` HIRC layout reference for `crates/wwise-audio`. |
 | `DirectStorage` / `NVIDIA/libdeflate` | `microsoft/DirectStorage` (Apache-2.0) · `NVIDIA/libdeflate` (MIT / Apache-2.0, Eric Biggers & NVIDIA) | Microsoft GDeflate v1 specification, 32-way interleaved Deflate64 bitstream layout, and 2-level Huffman decode-table algorithm referenced by `crates/win32-rt/src/misc/dstorage/gdeflate.rs`. |
+
+### Wine reference and export audit
+
+Run the following commands from the repository root. The optional checkout contains the
+[12.0-rc2 source](https://github.com/wine-mirror/wine/tree/a2dbe4e6354dfa797077a08d9674ddd274530a98)
+and the [11.23 tag](https://github.com/wine-mirror/wine/tree/6a4bd25bb98dd0a840bef4a5ee8e8f4e07f3a987)
+used by the previous binding pass. The fetch script checks both commit IDs and leaves an
+existing checkout at its current revision. The runtime and ordinary builds work without it.
+
+```sh
+./scripts/third_party.sh wine-12
+python3 tools/wine_exports.py --since wine-11.23 gdiplus vcomp vcomp90 vcomp100 vcomp110 vcomp120 vcomp140 fwpuclnt
+python3 tools/wine_exports.py --summary shcore shlwapi wininet oleaut32
+python3 tools/wine_exports.py --check-bound-ordinals
+python3 -B -W error -m unittest tools.test_wine_exports
+cargo opsdb -- win32-sync
+cargo test -p win32-rt --target aarch64-apple-darwin --test export_catalog -- --test-threads=1
+PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test os_guest_corpus -- win32_ --test-threads=1
+```
+
+The Python report compares x86-64 declarations and explicit ordinals against
+`db/win32_apis.tsv`. It leaves automatic ordinals unassigned and does not follow DLL aliases.
+The ordinal check scans every catalog DLL with a matching spec by default. It fails if
+a public named binding lacks its explicit Wine ordinal or a different name occupies that
+slot. It reports how many DLLs lack a matching spec. Pass specific DLL names to require
+those specs. The Rust registry test checks name and ordinal resolution in both directions.
+The two Windows guest programs exercise selected calls through the x64 ABI, including
+callbacks and stack arguments, in the interpreter, JIT and prewarmed AOT paths. See
+[Wine 12 binding coverage](WINE_BINDINGS.md) for the scope and limitations of these checks.
 
 ### Alan Wake 2 / engine middleware references
 Pinned to match the versions shipped by Alan Wake 2 v1.2.10:
@@ -70,7 +100,7 @@ Pinned to match the versions shipped by Alan Wake 2 v1.2.10:
 
 Original repository code remains dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](../LICENSE-MIT),
 [LICENSE-APACHE](../LICENSE-APACHE)). Portions ported or adapted from open-source `LGPL-2.1-or-later`
-references — in particular **[Wine](https://www.winehq.org/)** (reference release Wine 11.23,
+references — in particular **[Wine](https://www.winehq.org/)** (reference versions 11.23 and 12.0-rc2,
 `https://gitlab.winehq.org/wine/wine`) — are permitted in Rust source files and governed by
 `LGPL-2.1-or-later` ([LICENSE-LGPL-2.1](../LICENSE-LGPL-2.1)). Ported files must retain clear
 upstream attribution notices and be recorded in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).

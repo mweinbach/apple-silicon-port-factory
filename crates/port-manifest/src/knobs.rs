@@ -5169,6 +5169,7 @@ mod tests {
         ("PORT_TEST_LINE_BUNDLE", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_LINE_CONVERTER", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_LINE_PLAYER", TestChild, &["d3d12-metal"]),
+        ("PORT_TEST_PRIVATE_FD_ROOT", TestChild, &["win32-rt"]),
         ("PORT_TEST_COUNTER_WORDS", TestInput, &["dxil-metal"]),
         ("PORT_TEST_DXBC_MANIFEST", TestInput, &["d3d12-metal", "dxil-metal"]),
         ("PORT_TEST_GRAPHICS_KEYS", TestInput, &["d3d12-metal"]),

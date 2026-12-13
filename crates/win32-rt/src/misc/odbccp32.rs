@@ -1,4 +1,8 @@
 // Ported from Wine 11.23 dlls/odbccp32/ and include/odbcinst.h (LGPL-2.1-or-later)
+// Installer diagnostics and buffer contracts adapted from Wine 12.0-rc2,
+// dlls/odbccp32/odbccp32.c and its tests (LGPL-2.1-or-later).
+// Copyright 2005 Mike McCormack for CodeWeavers, 2005 Hans Leidekker,
+// 2007 Bill Medland.
 //! `odbccp32.dll`: ODBC Installer and Data Source Configuration API
 //! (`SQLInstallerError`, `SQLPostInstallerError`, `SQLGetInstalledDrivers`,
 //! `SQLWriteDSNToIni`, `SQLRemoveDSNFromIni`, `SQLWritePrivateProfileString`,
@@ -238,7 +242,7 @@ pub(crate) fn lookup_dsn_props(dsn: &str) -> Option<BTreeMap<String, String>> {
 }
 
 fn is_valid_dsn_str(dsn: &str) -> bool {
-    if dsn.is_empty() || dsn.len() > 32 {
+    if dsn.is_empty() || dsn.encode_utf16().count() > 32 {
         return false;
     }
     !dsn.chars()
@@ -253,7 +257,7 @@ unsafe fn write_multistring_a(items: &[String], buf: LPSTR, cap: u16, out_len: *
     }
     raw.push(0);
     if !out_len.is_null() {
-        std::ptr::write_unaligned(out_len, raw.len().min(u16::MAX as usize) as u16);
+        std::ptr::write_unaligned(out_len, raw.len().min(cap as usize) as u16);
     }
     if buf.is_null() || cap == 0 {
         return TRUE;
@@ -284,7 +288,7 @@ unsafe fn write_multistring_w(items: &[String], buf: LPWSTR, cap: u16, out_len: 
     }
     raw.push(0);
     if !out_len.is_null() {
-        std::ptr::write_unaligned(out_len, raw.len().min(u16::MAX as usize) as u16);
+        std::ptr::write_unaligned(out_len, raw.len().min(cap as usize) as u16);
     }
     if buf.is_null() || cap == 0 {
         return TRUE;
@@ -384,11 +388,17 @@ pub unsafe extern "win64" fn SQLInstallerErrorW(
     cb_error_msg_max: u16,
     pcb_error_msg: *mut u16,
 ) -> i16 {
-    if i_error == 0 || i_error as usize > MAX_INSTALLER_ERRORS {
-        return SQL_NO_DATA;
+    if i_error == 0 {
+        return SQL_ERROR;
     }
     let st = config_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some((code, msg)) = st.errors.get((i_error - 1) as usize).cloned() else {
+        if !pcb_error_msg.is_null() {
+            pcb_error_msg.write_unaligned(0);
+        }
+        if !lpsz_error_msg.is_null() && cb_error_msg_max != 0 {
+            lpsz_error_msg.write_unaligned(0);
+        }
         return SQL_NO_DATA;
     };
     drop(st);
@@ -423,11 +433,17 @@ pub unsafe extern "win64" fn SQLInstallerError(
     cb_error_msg_max: u16,
     pcb_error_msg: *mut u16,
 ) -> i16 {
-    if i_error == 0 || i_error as usize > MAX_INSTALLER_ERRORS {
-        return SQL_NO_DATA;
+    if i_error == 0 {
+        return SQL_ERROR;
     }
     let st = config_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some((code, msg)) = st.errors.get((i_error - 1) as usize).cloned() else {
+        if !pcb_error_msg.is_null() {
+            pcb_error_msg.write_unaligned(0);
+        }
+        if !lpsz_error_msg.is_null() && cb_error_msg_max != 0 {
+            lpsz_error_msg.write_unaligned(0);
+        }
         return SQL_NO_DATA;
     };
     drop(st);
@@ -465,6 +481,9 @@ pub unsafe extern "win64" fn SQLPostInstallerErrorW(
         read_wide_z(sz_error_msg, 4096)
     };
     let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.errors.len() == MAX_INSTALLER_ERRORS {
+        return SQL_SUCCESS_WITH_INFO;
+    }
     st.push_error(f_error_code, &msg);
     SQL_SUCCESS
 }
@@ -479,6 +498,9 @@ pub unsafe extern "win64" fn SQLPostInstallerError(
         read_ansi_z(sz_error_msg, 4096)
     };
     let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.errors.len() == MAX_INSTALLER_ERRORS {
+        return SQL_SUCCESS_WITH_INFO;
+    }
     st.push_error(f_error_code, &msg);
     SQL_SUCCESS
 }
@@ -508,18 +530,20 @@ pub unsafe extern "win64" fn SQLSetConfigMode(w_config_mode: u16) -> BOOL {
 }
 
 pub unsafe extern "win64" fn SQLValidDSN(lpsz_dsn: LPCSTR) -> BOOL {
+    config_state().lock().unwrap_or_else(|e| e.into_inner()).clear_errors();
     if lpsz_dsn.is_null() {
         return FALSE;
     }
-    let s = read_ansi_z(lpsz_dsn, 256);
-    BOOL::from(is_valid_dsn_str(&s))
+    let bytes = crate::strings::read_ansi_bytes_z(lpsz_dsn, 33);
+    BOOL::from(bytes.len() <= 32 && is_valid_dsn_str(&String::from_utf8_lossy(&bytes)))
 }
 
 pub unsafe extern "win64" fn SQLValidDSNW(lpsz_dsn: LPCWSTR) -> BOOL {
+    config_state().lock().unwrap_or_else(|e| e.into_inner()).clear_errors();
     if lpsz_dsn.is_null() {
         return FALSE;
     }
-    let s = read_wide_z(lpsz_dsn, 256);
+    let s = read_wide_z(lpsz_dsn, 33);
     BOOL::from(is_valid_dsn_str(&s))
 }
 
@@ -530,6 +554,10 @@ pub unsafe extern "win64" fn SQLGetInstalledDrivers(
 ) -> BOOL {
     let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
     st.clear_errors();
+    if lpsz_buf.is_null() || cb_buf_max == 0 {
+        st.push_error(ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length");
+        return FALSE;
+    }
     let names: Vec<String> = st
         .ini
         .get("ODBCINST.INI")
@@ -552,6 +580,10 @@ pub unsafe extern "win64" fn SQLGetInstalledDriversW(
 ) -> BOOL {
     let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
     st.clear_errors();
+    if lpsz_buf.is_null() || cb_buf_max == 0 {
+        st.push_error(ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length");
+        return FALSE;
+    }
     let names: Vec<String> = st
         .ini
         .get("ODBCINST.INI")
@@ -1137,6 +1169,13 @@ pub unsafe extern "win64" fn SQLInstallDriverManagerW(
     cb_path_max: u16,
     pcb_path_out: *mut u16,
 ) -> BOOL {
+    let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.clear_errors();
+    if lpsz_path.is_null() || cb_path_max < 260 {
+        st.push_error(ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length");
+        return FALSE;
+    }
+    drop(st);
     let p = "C:\\Windows\\System32";
     let units: Vec<u16> = p.encode_utf16().collect();
     if !pcb_path_out.is_null() {
@@ -1153,6 +1192,13 @@ pub unsafe extern "win64" fn SQLInstallDriverManager(
     cb_path_max: u16,
     pcb_path_out: *mut u16,
 ) -> BOOL {
+    let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.clear_errors();
+    if lpsz_path.is_null() || cb_path_max < 260 {
+        st.push_error(ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length");
+        return FALSE;
+    }
+    drop(st);
     let p = "C:\\Windows\\System32";
     if !pcb_path_out.is_null() {
         std::ptr::write_unaligned(pcb_path_out, p.len() as u16);
@@ -1511,6 +1557,48 @@ mod tests {
             assert_eq!(SQLGetConfigMode(&mut mode), TRUE);
             assert_eq!(mode, ODBC_USER_DSN);
             assert_eq!(SQLSetConfigMode(ODBC_BOTH_DSN), TRUE);
+        }
+    }
+
+    #[test]
+    fn installer_diagnostics_and_bounded_driver_lists() {
+        use std::ptr::null_mut;
+        unsafe {
+            let mut bytes = [0xa5u8; 24];
+            let mut len = 0xcafe;
+            assert_eq!(SQLGetInstalledDrivers(null_mut(), 10, &mut len), FALSE);
+            assert_eq!(len, 0xcafe);
+            let code = bytes.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(SQLInstallerError(0, code, null_mut(), 0, &mut len), SQL_ERROR);
+            assert_eq!(len, 0xcafe);
+            assert_eq!(SQLInstallerErrorW(1, code, null_mut(), 0, &mut len), SQL_SUCCESS_WITH_INFO);
+            assert_eq!(code.read_unaligned(), ODBC_ERROR_INVALID_BUFF_LEN);
+            assert_eq!(len as usize, "Invalid buffer length".len());
+            let out = bytes.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(SQLInstallerErrorW(2, null_mut(), out, 2, &mut len), SQL_NO_DATA);
+            assert_eq!((len, out.read_unaligned()), (0, 0));
+            assert_eq!(SQLGetInstalledDriversW(out, 10, &mut len), TRUE);
+            assert_eq!(len, 10);
+            assert_ne!(out.add(7).read_unaligned(), 0);
+            assert_eq!((out.add(8).read_unaligned(), out.add(9).read_unaligned()), (0, 0));
+            assert_eq!((bytes[0], bytes[21]), (0xa5, 0xa5));
+            assert_eq!(SQLGetInstalledDrivers(bytes.as_mut_ptr(), 10, &mut len), TRUE);
+            assert_eq!(len, 10);
+            assert_eq!(&bytes[8..10], &[0, 0]);
+            assert_eq!(SQLInstallDriverManager(bytes.as_mut_ptr(), 20, &mut len), FALSE);
+            assert_eq!(len, 10);
+            assert_eq!(SQLInstallerError(1, code, null_mut(), 0, null_mut()), SQL_SUCCESS_WITH_INFO);
+            assert_eq!(code.read_unaligned(), ODBC_ERROR_INVALID_BUFF_LEN);
+
+            let dsn = "界".repeat(32);
+            assert_eq!(SQLValidDSNW(to_wide_z(&dsn).as_ptr()), TRUE);
+            assert_eq!(SQLValidDSNW(to_wide_z(&(dsn + "x")).as_ptr()), FALSE);
+            assert_eq!(SQLInstallerError(1, null_mut(), null_mut(), 0, null_mut()), SQL_NO_DATA);
+            for _ in 0..MAX_INSTALLER_ERRORS {
+                assert_eq!(SQLPostInstallerError(ODBC_ERROR_INVALID_DSN, b"bad\0".as_ptr()), SQL_SUCCESS);
+            }
+            assert_eq!(SQLPostInstallerError(ODBC_ERROR_INVALID_DSN, b"overflow\0".as_ptr()), SQL_SUCCESS_WITH_INFO);
+            assert_eq!(SQLGetConfigMode(null_mut()), TRUE);
         }
     }
 

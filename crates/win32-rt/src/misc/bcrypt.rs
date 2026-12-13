@@ -3297,13 +3297,267 @@ pub unsafe extern "win64" fn ProcessPrng(buf: *mut u8, len: usize) -> crate::typ
     crate::types::TRUE
 }
 
-pub unsafe extern "win64" fn BCryptOpenAlgorithmProvider(out: *mut *mut c_void, alg_id: *const u16, _impl: *const u16, flags: u32) -> i32 {
+// Wine 12.0-rc2 dlls/bcrypt/bcrypt_main.c, Copyright 2009 Henri Verbeet
+// for CodeWeavers, and dlls/bcrypt/tests/bcrypt.c, Copyright 2014 Bruno
+// Jesus (LGPL-2.1-or-later). The provider list reflects the implementations
+// available in this runtime. CNG objects are not host keychain objects.
+const MS_PRIMITIVE_PROVIDER: &str = "Microsoft Primitive Provider";
+const STATUS_NO_MEMORY: i32 = 0xc000_0017u32 as i32;
+
+#[repr(C)]
+pub struct BcryptAlgorithmIdentifier {
+    name: *mut u16,
+    class: u32,
+    flags: u32,
+}
+
+impl Alg {
+    fn class(&self) -> u32 {
+        if self.kind == AlgKind::Rsa && self.name.eq_ignore_ascii_case("RSA_SIGN") {
+            BCRYPT_SIGNATURE_INTERFACE
+        } else {
+            self.kind.primitive_type()
+        }
+    }
+}
+
+// The pseudo-handle table is also our list of supported primitives. Each
+// algorithm is listed once, independently of chaining mode or HMAC flags.
+fn cng_algorithms() -> impl Iterator<Item = &'static Alg> {
+    (0x01usize..=0x311)
+        .step_by(0x10)
+        .filter_map(|id| pseudo_alg(id as *mut c_void))
+        .filter(|a| !a.hmac && a.mode == CipherMode::Cbc)
+}
+
+pub unsafe extern "win64" fn BCryptEnumAlgorithms(
+    operations: u32,
+    count: *mut u32,
+    out: *mut *mut BcryptAlgorithmIdentifier,
+    flags: u32,
+) -> i32 {
+    // BCRYPT_*_OPERATION is the bit at (BCRYPT_*_INTERFACE - 1).
+    if count.is_null() || out.is_null() || operations & !0x7f != 0 || flags != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut algorithms: Vec<_> = cng_algorithms()
+        .filter(|a| operations == 0 || operations & (1 << (a.class() - 1)) != 0)
+        .collect();
+    algorithms.sort_by_key(|a| a.class());
+    let header_len = algorithms.len() * std::mem::size_of::<BcryptAlgorithmIdentifier>();
+    let names_len = algorithms
+        .iter()
+        .map(|a| (a.name.len() + 1) * 2)
+        .sum::<usize>();
+    let buf = crate::heap::alloc((header_len + names_len).max(1), true).cast::<u8>();
+    if buf.is_null() {
+        return STATUS_NO_MEMORY;
+    }
+    let list = buf.cast::<BcryptAlgorithmIdentifier>();
+    let mut name = buf.add(header_len).cast::<u16>();
+    for (i, a) in algorithms.iter().enumerate() {
+        list.add(i).write_unaligned(BcryptAlgorithmIdentifier {
+            name,
+            class: a.class(),
+            flags: 0,
+        });
+        for unit in a.name.encode_utf16().chain([0]) {
+            name.write_unaligned(unit);
+            name = name.add(1);
+        }
+    }
+    count.write_unaligned(algorithms.len() as u32);
+    out.write_unaligned(list);
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn BCryptEnumProviders(
+    algorithm: *const u16,
+    count: *mut u32,
+    out: *mut *mut *mut u16,
+    flags: u32,
+) -> i32 {
+    // A BCRYPT_PROVIDER_NAME contains exactly one PWSTR.
+    if algorithm.is_null() || count.is_null() || out.is_null() || flags != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let id = crate::strings::from_wide(algorithm);
+    if !cng_algorithms().any(|a| a.name.eq_ignore_ascii_case(&id))
+        && !id.eq_ignore_ascii_case("FIPS186DSARNG")
+    {
+        return STATUS_NOT_FOUND;
+    }
+    let name = wide_bytes(MS_PRIMITIVE_PROVIDER);
+    let buf = crate::heap::alloc(8 + name.len(), false).cast::<u8>();
+    if buf.is_null() {
+        return STATUS_NO_MEMORY;
+    }
+    let dest = buf.add(8);
+    std::ptr::copy_nonoverlapping(name.as_ptr(), dest, name.len());
+    buf.cast::<*mut u16>().write_unaligned(dest.cast());
+    count.write_unaligned(1);
+    out.write_unaligned(buf.cast());
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn BCryptEnumRegisteredProviders(
+    size: *mut u32,
+    out: *mut *mut u8,
+) -> i32 {
+    if size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let names = [
+        wide_bytes(MS_PRIMITIVE_PROVIDER),
+        wide_bytes(super::ncrypt::MS_KEY_STORAGE_PROVIDER),
+    ];
+    // Win64 CRYPT_PROVIDERS: count at 0, PWSTR * at 8, followed by a
+    // self-contained pointer vector and the UTF-16 strings it references.
+    let strings_offset = 16 + 8 * names.len();
+    let need = strings_offset + names.iter().map(Vec::len).sum::<usize>();
+    let mut buf = if out.is_null() {
+        std::ptr::null_mut()
+    } else {
+        out.read_unaligned()
+    };
+    let cap = if buf.is_null() {
+        0
+    } else {
+        size.read_unaligned() as usize
+    };
+    size.write_unaligned(need as u32);
+    if out.is_null() || (!buf.is_null() && cap < need) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if buf.is_null() {
+        buf = crate::heap::alloc(need, false).cast();
+        if buf.is_null() {
+            return STATUS_NO_MEMORY;
+        }
+        out.write_unaligned(buf);
+    }
+    let array = buf.add(16).cast::<*mut u16>();
+    buf.cast::<u32>().write_unaligned(names.len() as u32);
+    buf.add(4).cast::<u32>().write_unaligned(0);
+    buf.add(8).cast::<*mut *mut u16>().write_unaligned(array);
+    let mut dest = buf.add(strings_offset);
+    for (i, name) in names.iter().enumerate() {
+        array.add(i).write_unaligned(dest.cast());
+        std::ptr::copy_nonoverlapping(name.as_ptr(), dest, name.len());
+        dest = dest.add(name.len());
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn BCryptFreeBuffer(buf: *mut c_void) {
+    if !buf.is_null() {
+        crate::heap::free(buf);
+    }
+}
+
+// This is the *guest Windows policy setting*, not a certification claim
+// about Apple crypto or the guest providers. Never modify the policy.
+pub unsafe extern "win64" fn BCryptGetFipsAlgorithmMode(enabled: *mut u8) -> i32 {
+    if enabled.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const HKLM: crate::types::HANDLE = 0x8000_0002usize as crate::types::HANDLE;
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    let mut mode = 0u8;
+    for (path, name) in [
+        (
+            r"System\CurrentControlSet\Control\Lsa\FIPSAlgorithmPolicy",
+            "Enabled",
+        ),
+        (
+            r"System\CurrentControlSet\Control\Lsa",
+            "FIPSAlgorithmPolicy",
+        ),
+    ] {
+        let mut size = 4;
+        let mut data = 0u32;
+        let rc = crate::advapi32::RegGetValueW(
+            HKLM,
+            crate::strings::to_wide_z(path).as_ptr(),
+            crate::strings::to_wide_z(name).as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            std::ptr::addr_of_mut!(data).cast(),
+            &mut size,
+        );
+        match rc {
+            0 if size == 4 => {
+                mode = u8::from(data != 0);
+                break;
+            }
+            2 | 3 => (), // No setting at this registry location.
+            5 => return STATUS_ACCESS_DENIED,
+            _ => return STATUS_DATA_ERROR,
+        }
+    }
+    enabled.write(mode); // BOOLEAN, a single byte.
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn BCryptHash(
+    h: *mut c_void,
+    secret: *mut u8,
+    secret_len: u32,
+    input: *mut u8,
+    input_len: u32,
+    output: *mut u8,
+    output_len: u32,
+) -> i32 {
+    let Some(a) = alg(h) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if output.is_null()
+        || (secret.is_null() && secret_len != 0)
+        || (input.is_null() && input_len != 0)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let result = match a.kind {
+        AlgKind::Hash(digest) => {
+            if output_len as usize != digest.len() || (!a.hmac && !secret.is_null()) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let data = bytes(input, input_len);
+            if a.hmac {
+                digest.hmac(bytes(secret, secret_len), data)
+            } else {
+                digest.hash(data)
+            }
+        }
+        AlgKind::AesCmac => {
+            if output_len != 16 || !matches!(secret_len, 16 | 24 | 32) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            match aes_cmac(bytes(secret, secret_len), bytes(input, input_len)) {
+                Ok(mac) => mac.to_vec(),
+                Err(e) => return e,
+            }
+        }
+        // GMAC requires a caller-supplied nonce via a stateful hash object.
+        AlgKind::AesGmac => return STATUS_NOT_SUPPORTED,
+        _ => return STATUS_INVALID_HANDLE,
+    };
+    std::ptr::copy_nonoverlapping(result.as_ptr(), output, result.len());
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn BCryptOpenAlgorithmProvider(out: *mut *mut c_void, alg_id: *const u16, implementation: *const u16, flags: u32) -> i32 {
     if out.is_null() || alg_id.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     std::ptr::write_unaligned(out, std::ptr::null_mut());
     if (flags & !(BCRYPT_ALG_HANDLE_HMAC_FLAG | BCRYPT_HASH_REUSABLE_FLAG)) != 0 {
         return STATUS_INVALID_PARAMETER;
+    }
+    if !implementation.is_null()
+        && !crate::strings::from_wide(implementation).eq_ignore_ascii_case(MS_PRIMITIVE_PROVIDER)
+    {
+        return STATUS_NOT_FOUND;
     }
     let name = crate::strings::from_wide(alg_id);
     let hmac = flags & BCRYPT_ALG_HANDLE_HMAC_FLAG != 0;
@@ -3461,7 +3715,7 @@ pub unsafe extern "win64" fn BCryptGetProperty(h: *mut c_void, prop: *const u16,
         let value = match (p.as_str(), a.kind) {
             ("ObjectLength", _) => u32v(OBJECT_LENGTH),
             ("AlgorithmName", _) => wide_bytes(&a.name),
-            ("PrimitiveType", k) => u32v(k.primitive_type()),
+            ("PrimitiveType", _) => u32v(a.class()),
             ("IsKeyedHash", AlgKind::Hash(_)) => u32v(a.hmac as u32),
             ("IsKeyedHash", AlgKind::AesCmac | AlgKind::AesGmac) => u32v(1),
             ("IsReusableHash", AlgKind::Hash(_) | AlgKind::AesCmac | AlgKind::AesGmac) => u32v(a.reusable as u32),
@@ -5158,6 +5412,185 @@ mod tests {
         b.extend(e);
         b.extend(n);
         b
+    }
+
+    #[test]
+    fn cng_algorithm_enumeration_and_provider_reopen() {
+        unsafe {
+            let mut raw = [0xa5u8; 16];
+            let count = raw.as_mut_ptr().add(1).cast::<u32>();
+            let algorithms = raw
+                .as_mut_ptr()
+                .add(6)
+                .cast::<*mut BcryptAlgorithmIdentifier>();
+            assert_eq!(
+                BCryptEnumAlgorithms(!0, count, algorithms, 0),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                BCryptEnumAlgorithms(0, count, std::ptr::null_mut(), 0),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(raw, [0xa5; 16]);
+            // Include hashes, signatures, and RNG, exercising the distinct
+            // operation bit and interface value for a signature provider.
+            assert_eq!(
+                BCryptEnumAlgorithms(0x32, count, algorithms, 0),
+                STATUS_SUCCESS
+            );
+            let list = algorithms.read_unaligned();
+            let mut seen = std::collections::BTreeSet::new();
+            let prop = crate::strings::to_wide_z("PrimitiveType");
+            for i in 0..count.read_unaligned() as usize {
+                let id = list.add(i).read_unaligned();
+                let name = crate::strings::from_wide(id.name);
+                assert_eq!(id.flags, 0);
+                assert!(matches!(
+                    id.class,
+                    BCRYPT_HASH_INTERFACE | BCRYPT_SIGNATURE_INTERFACE | BCRYPT_RNG_INTERFACE
+                ));
+                assert!(seen.insert(name));
+                let mut provider_count = 0;
+                let mut providers = std::ptr::null_mut();
+                assert_eq!(
+                    BCryptEnumProviders(id.name, &mut provider_count, &mut providers, 0),
+                    0
+                );
+                assert_eq!(provider_count, 1);
+                let provider = providers.read_unaligned();
+                assert_eq!(crate::strings::from_wide(provider), MS_PRIMITIVE_PROVIDER);
+                let mut handle = std::ptr::null_mut();
+                assert_eq!(
+                    BCryptOpenAlgorithmProvider(&mut handle, id.name, provider, 0),
+                    0
+                );
+                let mut class = [0; 4];
+                let mut len = 0;
+                assert_eq!(
+                    BCryptGetProperty(handle, prop.as_ptr(), class.as_mut_ptr(), 4, &mut len, 0),
+                    0
+                );
+                assert_eq!(u32::from_le_bytes(class), id.class);
+                assert_eq!(BCryptCloseAlgorithmProvider(handle, 0), 0);
+                BCryptFreeBuffer(providers.cast());
+            }
+            for expected in ["SHA256", "RNG", "RSA_SIGN", "ECDSA_P256"] {
+                assert!(seen.contains(expected), "missing {expected}");
+            }
+            assert!(!seen.contains("AES"));
+            BCryptFreeBuffer(list.cast());
+            BCryptFreeBuffer(std::ptr::null_mut());
+            assert_eq!((raw[0], raw[5], raw[14]), (0xa5, 0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn cng_provider_buffer_ownership_and_policy_boolean() {
+        unsafe {
+            let mut size = 0;
+            assert_eq!(
+                BCryptEnumRegisteredProviders(&mut size, std::ptr::null_mut()),
+                STATUS_BUFFER_TOO_SMALL
+            );
+            let need = size as usize;
+            assert!(need > 32);
+            let mut raw = vec![0xa5u8; need + 2];
+            let mut dest = raw.as_mut_ptr().add(1);
+            size -= 1;
+            assert_eq!(
+                BCryptEnumRegisteredProviders(&mut size, &mut dest),
+                STATUS_BUFFER_TOO_SMALL
+            );
+            assert_eq!(size as usize, need);
+            assert!(raw.iter().all(|&b| b == 0xa5));
+            assert_eq!(
+                BCryptEnumRegisteredProviders(&mut size, &mut dest),
+                STATUS_SUCCESS
+            );
+            assert_eq!(dest.cast::<u32>().read_unaligned(), 2);
+            let names = dest.add(8).cast::<*mut *mut u16>().read_unaligned();
+            assert_eq!(
+                crate::strings::from_wide(names.read_unaligned()),
+                MS_PRIMITIVE_PROVIDER
+            );
+            assert_eq!(
+                crate::strings::from_wide(names.add(1).read_unaligned()),
+                super::super::ncrypt::MS_KEY_STORAGE_PROVIDER
+            );
+            assert_eq!((raw[0], raw[need + 1]), (0xa5, 0xa5));
+            dest = std::ptr::null_mut();
+            assert_eq!(
+                BCryptEnumRegisteredProviders(&mut size, &mut dest),
+                STATUS_SUCCESS
+            );
+            assert!(!dest.is_null());
+            BCryptFreeBuffer(dest.cast());
+
+            let mut enabled = [0xa5; 3];
+            assert_eq!(
+                BCryptGetFipsAlgorithmMode(std::ptr::null_mut()),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                BCryptGetFipsAlgorithmMode(enabled.as_mut_ptr().add(1)),
+                STATUS_SUCCESS
+            );
+            assert!(enabled[1] <= 1);
+            assert_eq!((enabled[0], enabled[2]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn cng_single_hash_and_hmac_validate_before_writing() {
+        unsafe {
+            let plain = 0x41usize as *mut c_void;
+            let hmac = 0xb1usize as *mut c_void;
+            let null = std::ptr::null_mut::<u8>();
+            let mut raw = [0xa5u8; 34];
+            let output = raw.as_mut_ptr().add(1);
+            let key = b"Jefe".as_ptr().cast_mut();
+            let message = b"what do ya want for nothing?";
+            let data = message.as_ptr().cast_mut();
+            let len = message.len() as u32;
+            assert_eq!(
+                BCryptHash(null.cast(), null, 0, data, len, output, 32),
+                STATUS_INVALID_HANDLE
+            );
+            assert_eq!(
+                BCryptHash(plain, key, 4, data, len, output, 32),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                BCryptHash(plain, null, 0, data, len, output, 31),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                BCryptHash(hmac, null, 4, data, len, output, 32),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                BCryptHash(hmac, key, 4, null, len, output, 32),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(raw, [0xa5; 34]);
+            assert_eq!(
+                BCryptHash(plain, null, 0, null, 0, output, 32),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                &raw[1..33],
+                hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            );
+            assert_eq!(
+                BCryptHash(hmac, key, 4, data, len, output, 32),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                &raw[1..33],
+                hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+            );
+            assert_eq!((raw[0], raw[33]), (0xa5, 0xa5));
+        }
     }
 
     #[test]

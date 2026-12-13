@@ -94,8 +94,8 @@ pub unsafe fn write_wide_buf(s: &str, buf: *mut u16, cap: usize) -> (bool, usize
     if buf.is_null() || cap < w.len() + 1 {
         return (false, w.len() + 1);
     }
-    std::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len());
-    *buf.add(w.len()) = 0;
+    std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), buf.cast(), w.len() * 2);
+    buf.add(w.len()).write_unaligned(0);
     (true, w.len())
 }
 
@@ -117,8 +117,8 @@ pub unsafe fn write_wide_trunc(s: &str, buf: *mut u16, cap: usize) -> (bool, usi
     }
     let w = to_wide(s);
     let n = w.len().min(cap - 1);
-    std::ptr::copy_nonoverlapping(w.as_ptr(), buf, n);
-    *buf.add(n) = 0;
+    std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), buf.cast(), n * 2);
+    buf.add(n).write_unaligned(0);
     (n < w.len(), n)
 }
 
@@ -566,6 +566,29 @@ mod tests {
             assert_eq!(from_wide_opt(odd).as_deref(), Some(sample));
             assert_eq!(from_wide(std::ptr::null()), "");
             assert_eq!(from_wide_opt(std::ptr::null()), None);
+        }
+    }
+
+    #[test]
+    fn odd_wide_buffers_keep_size_and_truncation_contracts() {
+        let mut raw = [0xceu8; 10];
+        unsafe {
+            let odd = raw.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(write_wide_buf("a🚀", odd, 3), (false, 4));
+            assert_eq!(raw, [0xce; 10]);
+            assert_eq!(write_wide_buf("a🚀", odd, 4), (true, 3));
+            assert_eq!(from_wide(odd), "a🚀");
+            assert_eq!((raw[0], raw[9]), (0xce, 0xce));
+
+            raw.fill(0xce);
+            assert_eq!(write_wide_trunc("αβ", odd, 2), (true, 1));
+            assert_eq!(from_wide(odd), "α");
+            assert_eq!(raw[0], 0xce);
+            assert_eq!(&raw[5..], &[0xce; 5]);
+            assert_eq!(write_wide_trunc("", odd, 1), (false, 0));
+            assert_eq!(odd.read_unaligned(), 0);
+            assert_eq!(write_wide_trunc("x", std::ptr::null_mut(), 0), (true, 0));
+            assert_eq!(write_wide_buf("", std::ptr::null_mut(), 0), (false, 1));
         }
     }
 

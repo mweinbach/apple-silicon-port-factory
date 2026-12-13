@@ -1,9 +1,14 @@
-// Ported from Wine 11.23 dlls/windows.globalization/ (LGPL-2.1-or-later)
+// WinRT ABI and class identities from Wine 12.0-rc2
+// include/windows.globalization.idl and dlls/windows.globalization/geographic_region.c.
+// Copyright 2021 Rémi Bernon for CodeWeavers (LGPL-2.1-or-later).
 //! windows.globalization.dll: WinRT `Windows.Globalization.Language` (`ILanguageFactory`,
-//! `ILanguageStatics`, `ILanguage`, `ILanguage2`), `Windows.Globalization.GeographicRegion`,
+//! `ILanguageStatics`, `ILanguage` through `ILanguage3`, `ILanguageExtensionSubtags`),
+//! `Windows.Globalization.GeographicRegion` including `IGeographicRegionStatics`,
 //! `Windows.Globalization.ApplicationLanguages`, and
 //! `Windows.System.UserProfile.GlobalizationPreferences` (`IGlobalizationPreferencesStatics`),
 //! with full `IVectorView<HSTRING>` / `IIterable<HSTRING>` / `IIterator<HSTRING>`.
+
+mod language;
 
 use crate::com::{
     com_add_ref, com_call_qi, com_release, guid, qi_helper, read_guid, register_vtable_once,
@@ -32,13 +37,16 @@ const RC_LANGUAGE: &str = "Windows.Globalization.Language";
 const RC_GEOGRAPHIC_REGION: &str = "Windows.Globalization.GeographicRegion";
 const RC_APPLICATION_LANGUAGES: &str = "Windows.Globalization.ApplicationLanguages";
 
-// Exact WinRT IIDs from Wine 11.23 IDLs
+// Exact WinRT IIDs from Wine 12.0-rc2 IDLs
 pub(crate) const IID_IGlobalizationPreferencesStatics: Guid =
     guid("01bf4326-ed37-4e96-b0e9-c1340d1ea158");
 pub(crate) const IID_ILanguageFactory: Guid = guid("9b0252ac-0c27-44f8-b792-9793fb66c63e");
 pub(crate) const IID_ILanguageStatics: Guid = guid("b23cd557-0865-46d4-89b8-d59be8990f0d");
 pub(crate) const IID_ILanguage: Guid = guid("ea79a752-f7c2-4265-b1bd-c4dec4e4f080");
 pub(crate) const IID_ILanguage2: Guid = guid("6a47e5b5-d94d-4886-a404-a5a5b9d5b494");
+const IID_ILanguage3: Guid = guid("c6af3d10-641a-5ba4-bb43-5e12aed75954");
+const IID_ILanguageExtensionSubtags: Guid = guid("7d7daf45-368d-4364-852b-dec927037b85");
+const IID_IGeographicRegionStatics: Guid = guid("29e28974-7ad9-4ef4-8799-b3b44fadec08");
 pub(crate) const IID_IGeographicRegionFactory: Guid =
     guid("53425270-77b4-426b-859f-81e19d512546");
 pub(crate) const IID_IGeographicRegion: Guid = guid("01e9a621-4a64-4ed9-954f-9edeb07bd903");
@@ -111,63 +119,26 @@ pub(crate) fn system_locale_tag() -> String {
 }
 
 fn system_region_code() -> String {
-    let loc = system_locale_tag();
-    for part in loc.split('-').skip(1) {
-        if part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
-            return part.to_ascii_uppercase();
-        }
+    // Share HKCU's emulated geographic preference with GetUserGeoID /
+    // SetUserGeoName. It may differ from the language of the interface.
+    let mut out = [0u16; 4];
+    let len = unsafe { crate::kernel32::string::GetUserDefaultGeoName(out.as_mut_ptr(), 4) };
+    if len > 1 {
+        return String::from_utf16_lossy(&out[..len as usize - 1]);
     }
-    "US".to_string()
+    system_locale_tag().split('-').skip(1).take_while(|p| p.len() != 1)
+        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+        .unwrap_or("US").to_ascii_uppercase()
 }
 
-/// Validate a BCP-47 language tag (RFC 5646 structural check).
 pub(crate) fn is_well_formed_bcp47(tag: &str) -> bool {
-    if tag.is_empty() || tag.len() > 85 {
-        return false;
-    }
-    let mut parts = tag.split('-');
-    let first = match parts.next() {
-        Some(p) => p,
-        None => return false,
-    };
-    if first == "x" || first == "X" {
-        let mut count = 0usize;
-        for p in parts {
-            if p.is_empty() || p.len() > 8 || !p.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return false;
-            }
-            count += 1;
-        }
-        return count > 0;
-    }
-    if !(2..=8).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return false;
-    }
-    let mut in_extension = false;
-    let mut need_ext_subtag = false;
-    for sub in parts {
-        if sub.is_empty() || sub.len() > 8 || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return false;
-        }
-        if sub.len() == 1 {
-            if need_ext_subtag {
-                return false;
-            }
-            in_extension = true;
-            need_ext_subtag = true;
-            continue;
-        }
-        if in_extension {
-            need_ext_subtag = false;
-        }
-    }
-    !need_ext_subtag
+    language::well_formed(tag)
 }
 
 fn canonicalize_bcp47(tag: &str) -> String {
     let parts: Vec<&str> = tag.split('-').collect();
     let mut out = Vec::with_capacity(parts.len());
-    let mut in_ext = false;
+    let mut in_ext = parts[0].eq_ignore_ascii_case("x");
     for (i, p) in parts.iter().enumerate() {
         if i == 0 {
             out.push(p.to_ascii_lowercase());
@@ -191,7 +162,7 @@ fn canonicalize_bcp47(tag: &str) -> String {
 
 fn script_for_language(tag: &str) -> &'static str {
     let lower = tag.to_ascii_lowercase();
-    for part in lower.split('-').skip(1) {
+    for part in lower.split('-').skip(1).take_while(|part| part.len() > 1) {
         match part {
             "latn" => return "Latn",
             "cyrl" => return "Cyrl",
@@ -229,6 +200,11 @@ fn script_for_language(tag: &str) -> &'static str {
 }
 
 fn is_rtl_language(tag: &str) -> bool {
+    if let Some(script) = tag.split('-').skip(1).take_while(|p| p.len() != 1)
+        .find(|p| p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        return matches!(script, "Arab" | "Hebr" | "Syrc" | "Thaa" | "Nkoo" | "Adlm" | "Rohg");
+    }
     let primary = tag.split('-').next().unwrap_or("").to_ascii_lowercase();
     matches!(primary.as_str(), "ar" | "he" | "iw" | "fa" | "ur" | "yi" | "dv" | "ps")
 }
@@ -256,97 +232,22 @@ fn language_display_name(tag: &str) -> String {
     name.to_string()
 }
 
-struct RegionInfo {
-    code2: &'static str,
-    code3: &'static str,
-    num: &'static str,
-    name: &'static str,
-    currency: &'static str,
+fn geo_field(id: i32, field: u32) -> Option<String> {
+    let mut out = [0u16; 256];
+    let len = unsafe {
+        crate::kernel32::string::GetGeoInfoW(id, field, out.as_mut_ptr(), out.len() as i32, 0)
+    };
+    (len > 1).then(|| String::from_utf16_lossy(&out[..len as usize - 1]))
 }
 
-fn lookup_region(code: &str) -> Option<RegionInfo> {
-    let up = code.to_ascii_uppercase();
-    let info = match up.as_str() {
-        "US" | "USA" | "840" => RegionInfo {
-            code2: "US",
-            code3: "USA",
-            num: "840",
-            name: "United States",
-            currency: "USD",
-        },
-        "GB" | "GBR" | "826" => RegionInfo {
-            code2: "GB",
-            code3: "GBR",
-            num: "826",
-            name: "United Kingdom",
-            currency: "GBP",
-        },
-        "CA" | "CAN" | "124" => RegionInfo {
-            code2: "CA",
-            code3: "CAN",
-            num: "124",
-            name: "Canada",
-            currency: "CAD",
-        },
-        "DE" | "DEU" | "276" => RegionInfo {
-            code2: "DE",
-            code3: "DEU",
-            num: "276",
-            name: "Germany",
-            currency: "EUR",
-        },
-        "FR" | "FRA" | "250" => RegionInfo {
-            code2: "FR",
-            code3: "FRA",
-            num: "250",
-            name: "France",
-            currency: "EUR",
-        },
-        "JP" | "JPN" | "392" => RegionInfo {
-            code2: "JP",
-            code3: "JPN",
-            num: "392",
-            name: "Japan",
-            currency: "JPY",
-        },
-        "KR" | "KOR" | "410" => RegionInfo {
-            code2: "KR",
-            code3: "KOR",
-            num: "410",
-            name: "Korea",
-            currency: "KRW",
-        },
-        "CN" | "CHN" | "156" => RegionInfo {
-            code2: "CN",
-            code3: "CHN",
-            num: "156",
-            name: "China",
-            currency: "CNY",
-        },
-        "AU" | "AUS" | "036" => RegionInfo {
-            code2: "AU",
-            code3: "AUS",
-            num: "036",
-            name: "Australia",
-            currency: "AUD",
-        },
-        "BR" | "BRA" | "076" => RegionInfo {
-            code2: "BR",
-            code3: "BRA",
-            num: "076",
-            name: "Brazil",
-            currency: "BRL",
-        },
-        "FI" | "FIN" | "246" => RegionInfo {
-            code2: "FI",
-            code3: "FIN",
-            num: "246",
-            name: "Finland",
-            currency: "EUR",
-        },
-        _ => return None,
-    };
-    Some(info)
+fn region_currency(id: i32) -> Option<String> {
+    // A geographic grouping (such as "001" for the world) does not have
+    // a single national currency. Do not turn NLS placeholders into one.
+    let iso2 = geo_field(id, 4)?;
+    if iso2 == "XX" {
+        return None;
+    }
+    geo_field(id, 15).filter(|code| !matches!(code.as_str(), "XXX" | "XDR"))
 }
 
 // ============================================================================
@@ -429,6 +330,28 @@ unsafe extern "win64" fn hs_iter_move_next(
     std::ptr::write_unaligned(out, u8::from(next < d.items.len()));
     S_OK
 }
+unsafe fn copy_hstrings(source: &[String], cap: u32, items: *mut usize, out: *mut u32) -> HRESULT {
+    if out.is_null() || (cap != 0 && items.is_null()) {
+        return E_POINTER;
+    }
+    out.write_unaligned(0);
+    let count = source.len().min(cap as usize);
+    for (i, text) in source[..count].iter().enumerate() {
+        match rust_to_hstring(text) {
+            Ok(value) => items.add(i).write_unaligned(value),
+            Err(hr) => {
+                for n in 0..i {
+                    crate::misc::combase::WindowsDeleteString(items.add(n).read_unaligned());
+                    items.add(n).write_unaligned(0);
+                }
+                return hr;
+            }
+        }
+    }
+    out.write_unaligned(count as u32);
+    S_OK
+}
+
 unsafe extern "win64" fn hs_iter_get_many(
     this: *mut ComObj<HStringIterData>,
     cap: u32,
@@ -440,17 +363,11 @@ unsafe extern "win64" fn hs_iter_get_many(
     }
     let d = ComObj::inner(this);
     let start = d.index.load(Ordering::Relaxed) as usize;
-    let avail = d.items.len().saturating_sub(start);
-    let n = avail.min(cap as usize);
-    if !items.is_null() {
-        for i in 0..n {
-            let hs = rust_to_hstring(&d.items[start + i]).unwrap_or(0);
-            std::ptr::write_unaligned(items.add(i), hs);
-        }
+    let hr = copy_hstrings(&d.items[start..], cap, items, out);
+    if hr == S_OK {
+        d.index.store(start as u32 + out.read_unaligned(), Ordering::Relaxed);
     }
-    d.index.store((start + n) as u32, Ordering::Relaxed);
-    std::ptr::write_unaligned(out, n as u32);
-    S_OK
+    hr
 }
 
 unsafe fn create_hstring_iterator(items: Vec<String>) -> *mut c_void {
@@ -580,26 +497,14 @@ unsafe extern "win64" fn hs_vec_index_of(
     out_idx: *mut u32,
     out_found: *mut u8,
 ) -> HRESULT {
+    if out_idx.is_null() || out_found.is_null() {
+        return E_POINTER;
+    }
     let needle = hstring_to_rust(value);
     let obj = &*HStringVectorViewObj::from_vec(this);
-    match obj.items.iter().position(|s| s == &needle) {
-        Some(idx) => {
-            if !out_idx.is_null() {
-                std::ptr::write_unaligned(out_idx, idx as u32);
-            }
-            if !out_found.is_null() {
-                std::ptr::write_unaligned(out_found, 1);
-            }
-        }
-        None => {
-            if !out_idx.is_null() {
-                std::ptr::write_unaligned(out_idx, 0);
-            }
-            if !out_found.is_null() {
-                std::ptr::write_unaligned(out_found, 0);
-            }
-        }
-    }
+    let index = obj.items.iter().position(|s| s == &needle);
+    out_idx.write_unaligned(index.unwrap_or(0) as u32);
+    out_found.write_unaligned(u8::from(index.is_some()));
     S_OK
 }
 unsafe extern "win64" fn hs_vec_get_many(
@@ -613,17 +518,11 @@ unsafe extern "win64" fn hs_vec_get_many(
         return E_POINTER;
     }
     let obj = &*HStringVectorViewObj::from_vec(this);
-    let s = start as usize;
-    let avail = obj.items.len().saturating_sub(s);
-    let n = avail.min(cap as usize);
-    if !items.is_null() {
-        for i in 0..n {
-            let hs = rust_to_hstring(&obj.items[s + i]).unwrap_or(0);
-            std::ptr::write_unaligned(items.add(i), hs);
-        }
-    }
-    std::ptr::write_unaligned(out, n as u32);
-    S_OK
+    let Some(tail) = obj.items.get(start as usize..) else {
+        out.write_unaligned(0);
+        return E_BOUNDS;
+    };
+    copy_hstrings(tail, cap, items, out)
 }
 
 unsafe extern "win64" fn hs_iterable_qi(
@@ -690,6 +589,8 @@ pub(crate) unsafe fn create_hstring_vector_view(items: Vec<String>) -> *mut c_vo
 struct LanguageObj {
     vtbl_lang: *const usize,
     vtbl_lang2: *const usize,
+    vtbl_lang3: *const usize,
+    vtbl_extensions: *const usize,
     refcount: AtomicU32,
     tag: String,
 }
@@ -720,6 +621,10 @@ impl LanguageObj {
             std::ptr::addr_of_mut!((*this).vtbl_lang) as *mut c_void
         } else if iid == IID_ILanguage2 {
             std::ptr::addr_of_mut!((*this).vtbl_lang2) as *mut c_void
+        } else if iid == IID_ILanguage3 {
+            std::ptr::addr_of_mut!((*this).vtbl_lang3).cast()
+        } else if iid == IID_ILanguageExtensionSubtags {
+            std::ptr::addr_of_mut!((*this).vtbl_extensions).cast()
         } else {
             return E_NOINTERFACE;
         };
@@ -756,7 +661,7 @@ unsafe extern "win64" fn lang_get_iids(
     count: *mut u32,
     iids: *mut *mut Guid,
 ) -> HRESULT {
-    write_iids(count, iids, &[IID_ILanguage, IID_ILanguage2])
+    write_iids(count, iids, &[IID_ILanguage, IID_ILanguage2, IID_ILanguage3, IID_ILanguageExtensionSubtags])
 }
 unsafe extern "win64" fn lang_get_class_name(_this: *mut c_void, out: *mut usize) -> HRESULT {
     write_hstring(out, RC_LANGUAGE)
@@ -770,11 +675,13 @@ unsafe extern "win64" fn lang_get_tag(this: *mut c_void, out: *mut usize) -> HRE
 }
 unsafe extern "win64" fn lang_get_display_name(this: *mut c_void, out: *mut usize) -> HRESULT {
     let obj = &*LanguageObj::from_lang(this);
-    write_hstring(out, &language_display_name(&obj.tag))
+    let name = language::locale_value(&obj.tag, 0x02).unwrap_or_else(|| language_display_name(&obj.tag));
+    write_hstring(out, &name)
 }
 unsafe extern "win64" fn lang_get_native_name(this: *mut c_void, out: *mut usize) -> HRESULT {
     let obj = &*LanguageObj::from_lang(this);
-    write_hstring(out, &language_display_name(&obj.tag))
+    let name = language::locale_value(&obj.tag, 0x73).unwrap_or_else(|| language_display_name(&obj.tag));
+    write_hstring(out, &name)
 }
 unsafe extern "win64" fn lang_get_script(this: *mut c_void, out: *mut usize) -> HRESULT {
     let obj = &*LanguageObj::from_lang(this);
@@ -833,6 +740,8 @@ pub(crate) unsafe fn create_language(tag: &str) -> *mut c_void {
     Box::into_raw(Box::new(LanguageObj {
         vtbl_lang,
         vtbl_lang2,
+        vtbl_lang3: language::lang3_vtable(),
+        vtbl_extensions: language::extensions_vtable(),
         refcount: AtomicU32::new(1),
         tag: canonicalize_bcp47(tag),
     })) as *mut c_void
@@ -1163,19 +1072,20 @@ unsafe extern "win64" fn gp_get_clocks(_this: *mut c_void, out: *mut *mut c_void
     if out.is_null() {
         return E_POINTER;
     }
-    std::ptr::write_unaligned(
-        out,
-        create_hstring_vector_view(vec!["12HourClock".to_string()]),
-    );
+    let clock = match language::locale_value(&system_locale_tag(), 0x23).as_deref() {
+        Some("1") => "24HourClock",
+        _ => "12HourClock",
+    };
+    out.write_unaligned(create_hstring_vector_view(vec![clock.to_owned()]));
     S_OK
 }
 unsafe extern "win64" fn gp_get_currencies(_this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
-    let region = system_region_code();
-    let curr = lookup_region(&region).map(|r| r.currency).unwrap_or("USD");
-    std::ptr::write_unaligned(out, create_hstring_vector_view(vec![curr.to_string()]));
+    let currency = crate::kernel32::string::geo_id_for_region_code(&system_region_code())
+        .and_then(region_currency);
+    out.write_unaligned(create_hstring_vector_view(currency.into_iter().collect()));
     S_OK
 }
 unsafe extern "win64" fn gp_get_languages(_this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
@@ -1195,7 +1105,10 @@ unsafe extern "win64" fn gp_get_week_starts_on(_this: *mut c_void, out: *mut i32
     if out.is_null() {
         return E_POINTER;
     }
-    std::ptr::write_unaligned(out, 0);
+    // LOCALE_IFIRSTDAYOFWEEK starts at Monday, WinRT starts at Sunday.
+    let day = language::locale_value(&system_locale_tag(), 0x100c)
+        .and_then(|s| s.parse::<i32>().ok()).filter(|day| (0..=6).contains(day)).unwrap_or(6);
+    out.write_unaligned((day + 1) % 7);
     S_OK
 }
 
@@ -1246,7 +1159,7 @@ struct GeoRegionData {
     code3: String,
     num: String,
     display_name: String,
-    currency: String,
+    currency: Option<String>,
 }
 
 static GEO_VTBL: OnceLock<[usize; 13]> = OnceLock::new();
@@ -1322,36 +1235,21 @@ unsafe extern "win64" fn geo_get_currencies_in_use(
     }
     std::ptr::write_unaligned(
         out,
-        create_hstring_vector_view(vec![ComObj::inner(this).currency.clone()]),
+        create_hstring_vector_view(ComObj::inner(this).currency.iter().cloned().collect()),
     );
     S_OK
 }
 
 unsafe fn create_geo_region(code: &str) -> Result<*mut c_void, HRESULT> {
-    let up = code.to_ascii_uppercase();
-    let valid_shape = (up.len() == 2 && up.bytes().all(|b| b.is_ascii_alphabetic()))
-        || (up.len() == 3 && up.bytes().all(|b| b.is_ascii_alphanumeric()));
-    if !valid_shape {
-        return Err(E_INVALIDARG);
-    }
-    let data = if let Some(info) = lookup_region(&up) {
-        GeoRegionData {
-            code: info.code2.to_string(),
-            code2: info.code2.to_string(),
-            code3: info.code3.to_string(),
-            num: info.num.to_string(),
-            display_name: info.name.to_string(),
-            currency: info.currency.to_string(),
-        }
-    } else {
-        GeoRegionData {
-            code: up.clone(),
-            code2: if up.len() == 2 { up.clone() } else { String::new() },
-            code3: if up.len() == 3 { up.clone() } else { String::new() },
-            num: "000".to_string(),
-            display_name: up,
-            currency: "USD".to_string(),
-        }
+    let id = crate::kernel32::string::geo_id_for_region_code(code).ok_or(E_INVALIDARG)?;
+    let canonical = geo_field(id, 17).ok_or(E_INVALIDARG)?; // GEO_NAME
+    let data = GeoRegionData {
+        code2: geo_field(id, 4).filter(|s| s != "XX").unwrap_or_default(),
+        code3: geo_field(id, 5).filter(|s| s != "XX").unwrap_or_default(),
+        num: geo_field(id, 12).filter(|s| s != "000").unwrap_or_default(),
+        display_name: geo_field(id, 8).unwrap_or_else(|| canonical.clone()),
+        currency: region_currency(id),
+        code: canonical,
     };
     let vtbl = register_vtable_once(&GEO_VTBL, || {
         [
@@ -1377,6 +1275,7 @@ unsafe fn create_geo_region(code: &str) -> Result<*mut c_void, HRESULT> {
 struct GeoFactoryObj {
     vtbl_act: *const usize,
     vtbl_fac: *const usize,
+    vtbl_statics: *const usize,
     refcount: AtomicU32,
 }
 
@@ -1385,6 +1284,9 @@ static GEO_FAC_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
 static GEO_SINGLETON: OnceLock<usize> = OnceLock::new();
 
 impl GeoFactoryObj {
+    unsafe fn from_statics(this: *mut c_void) -> *mut Self {
+        this.cast::<u8>().sub(std::mem::offset_of!(Self, vtbl_statics)).cast()
+    }
     unsafe fn from_act(this: *mut c_void) -> *mut Self {
         this as *mut Self
     }
@@ -1407,6 +1309,8 @@ impl GeoFactoryObj {
             std::ptr::addr_of_mut!((*this).vtbl_act) as *mut c_void
         } else if iid == IID_IGeographicRegionFactory {
             std::ptr::addr_of_mut!((*this).vtbl_fac) as *mut c_void
+        } else if iid == IID_IGeographicRegionStatics {
+            std::ptr::addr_of_mut!((*this).vtbl_statics).cast()
         } else {
             return E_NOINTERFACE;
         };
@@ -1438,7 +1342,7 @@ unsafe extern "win64" fn geo_fac_get_iids(
     count: *mut u32,
     iids: *mut *mut Guid,
 ) -> HRESULT {
-    write_iids(count, iids, &[IID_IActivationFactory, IID_IGeographicRegionFactory])
+    write_iids(count, iids, &[IID_IActivationFactory, IID_IGeographicRegionFactory, IID_IGeographicRegionStatics])
 }
 unsafe extern "win64" fn geo_fac_get_class_name(_this: *mut c_void, out: *mut usize) -> HRESULT {
     write_hstring(out, RC_GEOGRAPHIC_REGION)
@@ -1494,6 +1398,24 @@ unsafe extern "win64" fn geo_create_region(
     }
 }
 
+unsafe extern "win64" fn geo_statics_qi(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    GeoFactoryObj::qi_impl(GeoFactoryObj::from_statics(this), iid, out)
+}
+unsafe extern "win64" fn geo_statics_add_ref(this: *mut c_void) -> u32 {
+    geo_act_add_ref(GeoFactoryObj::from_statics(this).cast())
+}
+unsafe extern "win64" fn geo_statics_release(this: *mut c_void) -> u32 {
+    geo_act_release(GeoFactoryObj::from_statics(this).cast())
+}
+unsafe extern "win64" fn geo_is_supported(_this: *mut c_void, code: usize, value: *mut u8) -> HRESULT {
+    if value.is_null() {
+        return E_POINTER;
+    }
+    let supported = crate::kernel32::string::geo_id_for_region_code(&hstring_to_rust(code)).is_some();
+    value.write_unaligned(u8::from(supported));
+    S_OK
+}
+
 fn geo_factory_instance() -> *mut c_void {
     *GEO_SINGLETON.get_or_init(|| {
         let vtbl_a = register_vtable_once(&GEO_ACT_VTBL, || {
@@ -1518,9 +1440,20 @@ fn geo_factory_instance() -> *mut c_void {
                 geo_create_region as *const () as usize,
             ]
         });
+        static STATICS_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+        let vtbl_statics = register_vtable_once(&STATICS_VTBL, || [
+            geo_statics_qi as *const () as usize,
+            geo_statics_add_ref as *const () as usize,
+            geo_statics_release as *const () as usize,
+            geo_fac_get_iids as *const () as usize,
+            geo_fac_get_class_name as *const () as usize,
+            geo_fac_get_trust_level as *const () as usize,
+            geo_is_supported as *const () as usize,
+        ]);
         Box::into_raw(Box::new(GeoFactoryObj {
             vtbl_act: vtbl_a,
             vtbl_fac: vtbl_f,
+            vtbl_statics,
             refcount: AtomicU32::new(1),
         })) as usize
     }) as *mut c_void
@@ -1822,6 +1755,127 @@ mod tests {
             com_call_release(lang_fac);
             com_call_release(statics);
             com_call_release(fac);
+        }
+    }
+
+    #[test]
+    fn language_extension_views_group_unicode_keys_and_share_identity() {
+        for (tag, valid) in [
+            ("en-US-u-ca-buddhist-nu-thai", true),
+            ("de-DE-u-attr-co-phonebk-a-alpha-beta-x-one-b-two", true),
+            ("i-klingon", true),
+            ("x-private-x-1", true),
+            ("sl-rozaj-biske-1994", true),
+            ("de-DE-DE", false),
+            ("en-US-Latn", false),
+            ("de-1901-1901", false),
+            ("fr-u-ca-gregory-U-nu-latn", false),
+            ("zh-Hant-HK-u", false),
+            ("en-a-b", false),
+            ("en-x", false),
+        ] {
+            assert_eq!(is_well_formed_bcp47(tag), valid, "{tag}");
+        }
+        unsafe {
+            let lang = create_language("de-DE-u-attr-co-phonebk-ca-islamic-civil-a-alpha-beta-x-one-b-two");
+            let mut ext = std::ptr::null_mut();
+            assert_eq!(com_call_qi(lang, &IID_ILanguageExtensionSubtags, &mut ext), S_OK);
+            let mut identity = std::ptr::null_mut();
+            assert_eq!(com_call_qi(ext, &IID_IUnknown, &mut identity), S_OK);
+            assert_eq!(lang, identity);
+            com_call_release(identity);
+            let mut bytes = [0xacu8; 10];
+            let out = bytes.as_mut_ptr().add(1).cast::<*mut c_void>();
+            for (singleton, expected) in [
+                ("U", &["attr", "co-phonebk", "ca-islamic-civil"][..]),
+                ("a", &["alpha", "beta"]),
+                ("x", &["one", "b", "two"]),
+                ("b", &[]), // not an extension inside private use
+            ] {
+                let key = rust_to_hstring(singleton).unwrap();
+                assert_eq!(com_call_slot(ext, 6, key as u64, out as u64, 0), S_OK);
+                WindowsDeleteString(key);
+                let view = out.read_unaligned();
+                let mut count = 0u32;
+                assert_eq!(com_call_slot(view, 7, &mut count as *mut _ as u64, 0, 0), S_OK);
+                assert_eq!(count as usize, expected.len());
+                for (i, &value) in expected.iter().enumerate() {
+                    let mut text = 0usize;
+                    assert_eq!(com_call_slot(view, 6, i as u64, &mut text as *mut _ as u64, 0), S_OK);
+                    assert_eq!(hstring_to_rust(text), value);
+                    WindowsDeleteString(text);
+                }
+                let mut fetched = 7;
+                assert_eq!(hs_vec_get_many(view, count + 1, 0, std::ptr::null_mut(), &mut fetched), E_BOUNDS);
+                assert_eq!(fetched, 0);
+                assert_eq!(hs_vec_get_many(view, 0, 1, std::ptr::null_mut(), &mut fetched), E_POINTER);
+                com_call_release(view);
+            }
+            let invalid = rust_to_hstring("ab").unwrap();
+            assert_eq!(com_call_slot(ext, 6, invalid as u64, out as u64, 0), E_INVALIDARG);
+            assert!(out.read_unaligned().is_null());
+            WindowsDeleteString(invalid);
+            assert_eq!((bytes[0], bytes[9]), (0xac, 0xac));
+            let mut lang3 = std::ptr::null_mut();
+            assert_eq!(com_call_qi(ext, &IID_ILanguage3, &mut lang3), S_OK);
+            assert_eq!(com_call_release(ext), 2);
+            assert_eq!(com_call_release(lang), 1);
+            let mut short = 0usize;
+            assert_eq!(com_call_slot(lang3, 6, &mut short as *mut _ as u64, 0, 0), S_OK);
+            assert_eq!(hstring_to_rust(short), "DEU");
+            WindowsDeleteString(short);
+            assert_eq!(com_call_release(lang3), 0);
+        }
+    }
+
+    #[test]
+    fn geographic_region_statics_match_construction_and_nls_data() {
+        unsafe {
+            let mut statics = std::ptr::null_mut();
+            let mut factory = std::ptr::null_mut();
+            assert_eq!(try_get_activation_factory(RC_GEOGRAPHIC_REGION, &IID_IGeographicRegionStatics, &mut statics), Some(S_OK));
+            assert_eq!(com_call_qi(statics, &IID_IGeographicRegionFactory, &mut factory), S_OK);
+            for (given, canonical) in [
+                ("nZ", "NZ"), ("NZL", "NZ"), ("554", "NZ"), ("036", "AU"),
+                ("001", "001"), ("XX", ""), ("000", ""), ("AB1", ""), ("zz", ""),
+            ] {
+                let tag = rust_to_hstring(given).unwrap();
+                let mut supported = 0xffu8;
+                assert_eq!(com_call_slot(statics, 6, tag as u64, &mut supported as *mut _ as u64, 0), S_OK);
+                let valid = !canonical.is_empty();
+                assert_eq!(supported, u8::from(valid), "{given}");
+                let mut region = 1usize as *mut c_void;
+                let hr = com_call_slot(factory, 6, tag as u64, &mut region as *mut _ as u64, 0);
+                WindowsDeleteString(tag);
+                if !valid {
+                    assert_eq!(hr, E_INVALIDARG);
+                    assert!(region.is_null());
+                    continue;
+                }
+                assert_eq!(hr, S_OK);
+                let mut code = 0usize;
+                assert_eq!(com_call_slot(region, 6, &mut code as *mut _ as u64, 0, 0), S_OK);
+                assert_eq!(hstring_to_rust(code), canonical);
+                WindowsDeleteString(code);
+                let mut currency = std::ptr::null_mut();
+                assert_eq!(com_call_slot(region, 12, &mut currency as *mut _ as u64, 0, 0), S_OK);
+                let mut count = 0u32;
+                assert_eq!(com_call_slot(currency, 7, &mut count as *mut _ as u64, 0, 0), S_OK);
+                if canonical == "001" {
+                    assert_eq!(count, 0);
+                } else {
+                    assert_eq!(count, 1);
+                    let mut unit = 0usize;
+                    assert_eq!(com_call_slot(currency, 6, 0, &mut unit as *mut _ as u64, 0), S_OK);
+                    assert_eq!(hstring_to_rust(unit), if canonical == "NZ" { "NZD" } else { "AUD" });
+                    WindowsDeleteString(unit);
+                }
+                com_call_release(currency);
+                com_call_release(region);
+            }
+            assert_eq!(com_call_slot(statics, 6, 0, 0, 0), E_POINTER);
+            com_call_release(factory);
+            com_call_release(statics);
         }
     }
 

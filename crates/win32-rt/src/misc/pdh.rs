@@ -4,6 +4,10 @@
 //! Recognizes standard Windows performance counter paths (`\Processor(*)\...`,
 //! `\Memory\...`, `\Process(*)\...`, `\System\...`) and returns documented
 //! `PDH_CSTATUS_NO_OBJECT` (`0xC0000BB8`) honestly for unsupported counter objects.
+//!
+//! Query collection and ownership adapted from Wine 12.0-rc2
+//! dlls/pdh/pdh_main.c. Copyright 2007 Andrey Turkin and Hans Leidekker.
+//! LGPL-2.1-or-later.
 
 use crate::strings::from_wide;
 use crate::types::*;
@@ -15,7 +19,43 @@ use std::time::Instant;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+mod counters;
+mod paths;
+use counters::RawSample;
+pub use self::{
+    PdhAddCounterA as PdhAddEnglishCounterA, PdhAddCounterW as PdhAddEnglishCounterW,
+    PdhOpenQueryW as PdhOpenQuery,
+};
+// @exports PdhAddEnglishCounterA PdhAddEnglishCounterW PdhOpenQuery
+pub use counters::{
+    PdhAddCounterA, PdhCalculateCounterFromRawValue, PdhCollectQueryDataWithTime, PdhGetCounterTimeBase,
+    PdhGetDllVersion, PdhGetFormattedCounterArrayA, PdhGetFormattedCounterArrayW, PdhGetRawCounterArrayA,
+    PdhGetRawCounterArrayW, PdhGetRawCounterValue, PdhOpenQueryA, PdhRemoveCounter,
+    PdhSetCounterScaleFactor, PdhVbAddCounter,
+};
+// @exports PdhAddCounterA PdhCalculateCounterFromRawValue PdhCollectQueryDataWithTime PdhGetCounterTimeBase
+// @exports PdhGetDllVersion PdhGetFormattedCounterArrayA PdhGetFormattedCounterArrayW PdhGetRawCounterArrayA
+// @exports PdhGetRawCounterArrayW PdhGetRawCounterValue PdhOpenQueryA PdhRemoveCounter
+// @exports PdhSetCounterScaleFactor PdhVbAddCounter
+pub use paths::{
+    PdhEnumMachinesA, PdhEnumMachinesW, PdhEnumObjectItemsA, PdhEnumObjectItemsW, PdhEnumObjectsA,
+    PdhEnumObjectsW, PdhExpandCounterPathA, PdhExpandCounterPathW, PdhExpandWildCardPathA,
+    PdhExpandWildCardPathW,
+    PdhGetCounterInfoA, PdhGetCounterInfoW, PdhLookupPerfIndexByNameA, PdhLookupPerfIndexByNameW,
+    PdhLookupPerfNameByIndexA, PdhLookupPerfNameByIndexW, PdhMakeCounterPathA, PdhMakeCounterPathW,
+    PdhParseCounterPathA, PdhParseCounterPathW, PdhParseInstanceNameA, PdhParseInstanceNameW,
+    PdhValidatePathA, PdhValidatePathExA, PdhValidatePathExW, PdhValidatePathW,
+};
+// @exports PdhEnumMachinesA PdhEnumMachinesW PdhEnumObjectItemsA PdhEnumObjectItemsW PdhEnumObjectsA
+// @exports PdhEnumObjectsW PdhExpandCounterPathA PdhExpandCounterPathW PdhExpandWildCardPathA
+// @exports PdhExpandWildCardPathW
+// @exports PdhGetCounterInfoA PdhGetCounterInfoW PdhLookupPerfIndexByNameA PdhLookupPerfIndexByNameW
+// @exports PdhLookupPerfNameByIndexA PdhLookupPerfNameByIndexW PdhMakeCounterPathA PdhMakeCounterPathW
+// @exports PdhParseCounterPathA PdhParseCounterPathW PdhParseInstanceNameA PdhParseInstanceNameW
+// @exports PdhValidatePathA PdhValidatePathExA PdhValidatePathExW PdhValidatePathW
+
 pub const ERROR_SUCCESS: i32 = 0;
+pub const PDH_MORE_DATA: i32 = 0x8000_07D2u32 as i32;
 pub const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
 pub const PDH_CSTATUS_NO_MACHINE: i32 = 0x8000_07D0u32 as i32;
 pub const PDH_CSTATUS_NO_INSTANCE: i32 = 0x8000_07D1u32 as i32;
@@ -79,6 +119,10 @@ enum PrevCpuTicks {
 struct CounterState {
     query: usize,
     kind: CounterKind,
+    path: String,
+    user_data: usize,
+    scale: i32,
+    raw: Option<RawSample>,
     last_value: Option<f64>,
     prev_sample_time: Option<Instant>,
     prev_cpu_sec: f64,
@@ -86,6 +130,7 @@ struct CounterState {
 }
 
 struct QueryState {
+    user_data: usize,
     counters: Vec<usize>,
 }
 
@@ -111,8 +156,9 @@ fn parse_processor_instance(instance: Option<&str>) -> Result<ProcessorTarget, i
     if raw.is_empty() {
         return Err(PDH_CSTATUS_NO_INSTANCE);
     }
+    let raw = raw.strip_suffix("#0").unwrap_or(raw);
     let lower = raw.to_ascii_lowercase();
-    if lower == "_total" || lower.ends_with(",_total") {
+    if lower == "_total" || lower == "0,_total" {
         return Ok(ProcessorTarget::Total);
     }
     // Support both "\Processor(0)" and "\Processor Information(0,0)" formats.
@@ -253,6 +299,9 @@ fn parse_counter_path(path: &str) -> Result<CounterKind, i32> {
     };
     let obj_name = obj_raw.trim().to_ascii_lowercase();
     let ctr_name = counter_part.to_ascii_lowercase();
+    if instance.is_some() && matches!(obj_name.as_str(), "system" | "memory") {
+        return Err(PDH_CSTATUS_NO_INSTANCE);
+    }
     match obj_name.as_str() {
         "processor" | "processor information" => {
             let target = parse_processor_instance(instance)?;
@@ -470,6 +519,7 @@ fn process_vm_memory_metrics() -> Option<ProcessVmMetrics> {
 fn sample_counter(
     c: &mut CounterState,
     now: Instant,
+    stamp: u64,
     cached_cpu_snapshot: &mut Option<Option<CpuTickSnapshot>>,
     cached_vm_metrics: &mut Option<Option<ProcessVmMetrics>>,
 ) {
@@ -483,30 +533,42 @@ fn sample_counter(
                 .as_ref()
             else {
                 c.last_value = None;
+                c.raw = None;
+                c.prev_host_ticks = None;
                 return;
             };
             let delta = match target {
                 ProcessorTarget::Total => {
-                    let Some(PrevCpuTicks::Total(ref prev)) = c.prev_host_ticks else {
-                        // First sample only captures baseline ticks; rate counters stay unavailable
-                        // (PDH_NO_DATA) until a subsequent collect provides a non-zero tick interval.
+                    let delta = match c.prev_host_ticks.as_ref() {
+                        Some(PrevCpuTicks::Total(prev)) => delta_total_ticks(&snap.cores, prev),
+                        _ => None,
+                    };
+                    let Some(delta) = delta else {
+                        // The first snapshot can be returned as raw counts. Formatting
+                        // still needs two samples from the same set of processors.
+                        let mut totals = [0u64; 4];
+                        for core in &snap.cores {
+                            for (sum, &ticks) in totals.iter_mut().zip(core) {
+                                *sum += u64::from(ticks);
+                            }
+                        }
+                        c.raw = RawSample::processor(c.kind, stamp, totals, None);
+                        c.last_value = None;
                         c.prev_host_ticks = Some(PrevCpuTicks::Total(snap.cores.clone()));
                         c.prev_sample_time = Some(now);
                         return;
                     };
-                    let Some(d) = delta_total_ticks(&snap.cores, prev) else {
-                        c.prev_host_ticks = Some(PrevCpuTicks::Total(snap.cores.clone()));
-                        c.prev_sample_time = Some(now);
-                        return;
-                    };
-                    d
+                    delta
                 }
                 ProcessorTarget::Core(idx) => {
                     let Some(&cur) = snap.cores.get(idx) else {
                         c.last_value = None;
+                        c.raw = None;
+                        c.prev_host_ticks = None;
                         return;
                     };
                     let Some(PrevCpuTicks::Core(prev)) = c.prev_host_ticks else {
+                        c.raw = RawSample::processor(c.kind, stamp, cur.map(u64::from), None);
                         c.prev_host_ticks = Some(PrevCpuTicks::Core(cur));
                         c.prev_sample_time = Some(now);
                         return;
@@ -519,6 +581,7 @@ fn sample_counter(
                     ]
                 }
             };
+            c.raw = RawSample::processor(c.kind, stamp, delta, c.raw);
             let du = delta[0] as f64;
             let ds = delta[1] as f64;
             let di = delta[2] as f64;
@@ -545,6 +608,11 @@ fn sample_counter(
         CounterKind::ProcessProcessorPct => {
             let (u, s) = process_cpu_seconds();
             let cur_cpu = u + s;
+            c.raw = Some(RawSample {
+                stamp,
+                first: (cur_cpu * crate::kernel32::time::QPC_FREQUENCY as f64) as i64,
+                second: crate::kernel32::time::interrupt_time_100ns() as i64,
+            });
             let Some(prev_t) = c.prev_sample_time else {
                 // First sample only captures the baseline; leave last_value = None until a second sample.
                 c.prev_sample_time = Some(now);
@@ -569,7 +637,11 @@ fn sample_counter(
                 ..unsafe { std::mem::zeroed() }
             };
             unsafe {
-                crate::kernel32::sysinfo::GlobalMemoryStatusEx(&mut ms);
+                if crate::kernel32::sysinfo::GlobalMemoryStatusEx(&mut ms) == FALSE {
+                    c.raw = None;
+                    c.last_value = None;
+                    return;
+                }
                 let avail_phys = ms.ullAvailPhys;
                 match c.kind {
                     CounterKind::MemoryAvailBytes => avail_phys as f64,
@@ -584,6 +656,7 @@ fn sample_counter(
         | CounterKind::ProcessPrivateBytes
         | CounterKind::ProcessVirtualBytes => {
             let Some(vm) = *cached_vm_metrics.get_or_insert_with(process_vm_memory_metrics) else {
+                c.raw = None;
                 c.last_value = None;
                 return;
             };
@@ -596,15 +669,20 @@ fn sample_counter(
             }
         }
         CounterKind::SystemUptimeSec => {
-            (unsafe { crate::kernel32::time::GetTickCount64() } as f64) / 1000.0
+            let ticks = unsafe { crate::kernel32::time::GetTickCount64() };
+            c.raw = Some(RawSample { stamp, first: 0, second: ticks as i64 });
+            ticks as f64 / 1000.0
         }
     };
+    if !c.kind.is_percentage() && c.kind != CounterKind::SystemUptimeSec {
+        c.raw = Some(RawSample { stamp, first: val as i64, second: 0 });
+    }
     c.last_value = Some(val);
 }
 
 pub unsafe extern "win64" fn PdhOpenQueryW(
     data_source: LPCWSTR,
-    _user_data: usize,
+    user_data: usize,
     ph_query: *mut usize,
 ) -> i32 {
     if ph_query.is_null() {
@@ -620,7 +698,7 @@ pub unsafe extern "win64" fn PdhOpenQueryW(
         return PDH_NOT_IMPLEMENTED;
     }
     let q = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    state().lock().unwrap().queries.insert(q, QueryState { counters: Vec::new() });
+    state().lock().unwrap().queries.insert(q, QueryState { user_data, counters: Vec::new() });
     std::ptr::write_unaligned(ph_query, q);
     ERROR_SUCCESS
 }
@@ -628,20 +706,25 @@ pub unsafe extern "win64" fn PdhOpenQueryW(
 pub unsafe extern "win64" fn PdhAddCounterW(
     h_query: usize,
     full_counter_path: LPCWSTR,
-    _user_data: usize,
+    user_data: usize,
     ph_counter: *mut usize,
 ) -> i32 {
     if ph_counter.is_null() || full_counter_path.is_null() {
         return PDH_INVALID_ARGUMENT;
     }
     let path = from_wide(full_counter_path);
-    let kind = match parse_counter_path(&path) {
+    let path = path.trim();
+    let kind = match parse_counter_path(path) {
         Ok(k) => k,
         Err(code) => {
             std::ptr::write_unaligned(ph_counter, 0);
             return code;
         }
     };
+    if paths::Path::parse(path).is_none() {
+        ph_counter.write_unaligned(0);
+        return PDH_INVALID_ARGUMENT;
+    }
     let mut st = state().lock().unwrap();
     if !st.queries.contains_key(&h_query) {
         std::ptr::write_unaligned(ph_counter, 0);
@@ -654,6 +737,10 @@ pub unsafe extern "win64" fn PdhAddCounterW(
         CounterState {
             query: h_query,
             kind,
+            path: path.to_owned(),
+            user_data,
+            scale: 0,
+            raw: None,
             last_value: None,
             prev_sample_time: None,
             prev_cpu_sec: 0.0,
@@ -664,20 +751,26 @@ pub unsafe extern "win64" fn PdhAddCounterW(
     ERROR_SUCCESS
 }
 
-pub unsafe extern "win64" fn PdhCollectQueryData(h_query: usize) -> i32 {
+fn collect_query(h_query: usize) -> Result<u64, i32> {
     let mut st = state().lock().unwrap();
-    let Some(counter_ids) = st.queries.get(&h_query).map(|q| q.counters.clone()) else {
-        return PDH_INVALID_HANDLE;
-    };
+    let counter_ids = st.queries.get(&h_query).ok_or(PDH_INVALID_HANDLE)?.counters.clone();
+    if counter_ids.is_empty() {
+        return Err(PDH_NO_DATA);
+    }
     let now = Instant::now();
+    let stamp = now_filetime();
     let mut cached_cpu_snapshot: Option<Option<CpuTickSnapshot>> = None;
     let mut cached_vm_metrics: Option<Option<ProcessVmMetrics>> = None;
     for cid in counter_ids {
         if let Some(c) = st.counters.get_mut(&cid) {
-            sample_counter(c, now, &mut cached_cpu_snapshot, &mut cached_vm_metrics);
+            sample_counter(c, now, stamp, &mut cached_cpu_snapshot, &mut cached_vm_metrics);
         }
     }
-    ERROR_SUCCESS
+    Ok(stamp)
+}
+
+pub unsafe extern "win64" fn PdhCollectQueryData(h_query: usize) -> i32 {
+    collect_query(h_query).map_or_else(|code| code, |_| ERROR_SUCCESS)
 }
 
 /// Apply PDH formatting modifiers (`PDH_FMT_1000`, `PDH_FMT_NOSCALE`, `PDH_FMT_NOCAP100`)
@@ -723,27 +816,15 @@ pub unsafe extern "win64" fn PdhGetFormattedCounterValue(
     let Some(c) = st.counters.get(&h_counter) else {
         return PDH_INVALID_HANDLE;
     };
-    let _ = c.query;
     let Some(val) = c.last_value else {
         std::ptr::write_unaligned(p_value as *mut u32, PDH_NO_DATA as u32);
         return PDH_NO_DATA;
     };
-    let (fmt_type, scaled) = match apply_pdh_format(c.kind, val, dw_format) {
-        Ok(x) => x,
-        Err(code) => return code,
-    };
-    if !lpdw_type.is_null() {
-        std::ptr::write_unaligned(lpdw_type, 0u32);
+    let status = counters::write_formatted(c, val, dw_format, p_value);
+    if status == ERROR_SUCCESS && !lpdw_type.is_null() {
+        lpdw_type.write_unaligned(c.kind.perf_type());
     }
-    std::ptr::write_bytes(p_value, 0, 16);
-    std::ptr::write_unaligned(p_value as *mut u32, PDH_CSTATUS_VALID_DATA);
-    match fmt_type {
-        PDH_FMT_LONG => std::ptr::write_unaligned(p_value.add(8) as *mut i32, scaled as i32),
-        PDH_FMT_LARGE => std::ptr::write_unaligned(p_value.add(8) as *mut i64, scaled as i64),
-        PDH_FMT_DOUBLE => std::ptr::write_unaligned(p_value.add(8) as *mut f64, scaled),
-        _ => return PDH_INVALID_ARGUMENT,
-    }
-    ERROR_SUCCESS
+    status
 }
 
 pub unsafe extern "win64" fn PdhCloseQuery(h_query: usize) -> i32 {

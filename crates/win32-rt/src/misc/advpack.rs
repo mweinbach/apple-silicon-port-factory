@@ -137,9 +137,6 @@ const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 
-const EXTRACT_FILLFILELIST: i32 = 0x0000_0001;
-const EXTRACT_EXTRACTFILES: i32 = 0x0000_0002;
-
 const ACTIVE_SETUP_KEY: &str = "SOFTWARE\\Microsoft\\Active Setup\\Installed Components";
 
 const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
@@ -252,7 +249,6 @@ const _: () = assert!(std::mem::size_of::<SETUPCOMMAND_PARAMS>() == 40);
 
 static NEXT_HINF: AtomicUsize = AtomicUsize::new(0x494E_4601);
 static REBOOT_COUNTER: AtomicU32 = AtomicU32::new(0);
-static TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
 
 fn inf_table() -> &'static Mutex<HashMap<usize, InfDocument>> {
     static TABLE: OnceLock<Mutex<HashMap<usize, InfDocument>>> = OnceLock::new();
@@ -2352,17 +2348,6 @@ pub unsafe extern "win64" fn AdvInstallFileA(
     )
 }
 
-unsafe fn free_cabinet_filelist(mut head: *mut cabinet::FILELIST) {
-    while !head.is_null() {
-        let node = std::ptr::read_unaligned(head);
-        if !node.FileName.is_null() {
-            crate::heap::free(node.FileName as *mut c_void);
-        }
-        crate::heap::free(head as *mut c_void);
-        head = node.next;
-    }
-}
-
 fn parse_extract_file_list(raw: &str) -> Option<Vec<String>> {
     let trimmed = raw.trim_matches(|c| c == ' ' || c == '\t' || c == ':');
     if trimmed.is_empty() {
@@ -2376,10 +2361,6 @@ fn parse_extract_file_list(raw: &str) -> Option<Vec<String>> {
         items.push(part.to_string());
     }
     Some(items)
-}
-
-fn norm_cab_rel(s: &str) -> String {
-    s.replace('/', "\\").trim_start_matches('\\').to_ascii_lowercase()
 }
 
 pub unsafe extern "win64" fn ExtractFilesA(
@@ -2405,117 +2386,18 @@ pub unsafe extern "win64" fn ExtractFilesA(
         return hresult_from_win32(ERROR_PATH_NOT_FOUND);
     }
 
-    let mut cab_z = cab_name.as_bytes().to_vec();
-    cab_z.push(0);
-
-    let filter = if FileList.is_null() {
-        None
+    // Wine 12.0-rc2 dlls/advpack/files.c ExtractFilesA, Copyright 2006
+    // James Hawkins, LGPL-2.1-or-later. Validate the complete selection and
+    // write only matching members through the anchored cabinet destination.
+    let requested = if FileList.is_null() {
+        Vec::new()
     } else {
-        let raw = from_ansi(FileList);
-        match parse_extract_file_list(&raw) {
-            Some(v) => Some(v),
-            None => return E_FAIL,
-        }
-    };
-
-    if let Some(wanted) = filter {
-        // Step 1: enumerate files inside the CAB to validate all requested entries exist.
-        let mut list_sess: cabinet::SESSION = std::mem::zeroed();
-        list_sess.Operation = EXTRACT_FILLFILELIST;
-        let dest_bytes = expand_dir.as_bytes();
-        let n = dest_bytes.len().min(list_sess.Destination.len() - 1);
-        list_sess.Destination[..n].copy_from_slice(&dest_bytes[..n]);
-        let hr = cabinet::Extract(&mut list_sess, cab_z.as_ptr());
-        let mut cab_files = Vec::<String>::new();
-        let mut cur = list_sess.FileList;
-        while !cur.is_null() {
-            let node = std::ptr::read_unaligned(cur);
-            if !node.FileName.is_null() {
-                cab_files.push(from_ansi(node.FileName));
-            }
-            cur = node.next;
-        }
-        free_cabinet_filelist(list_sess.FileList);
-        if hr != S_OK {
+        let Some(items) = parse_extract_file_list(&from_ansi(FileList)) else {
             return E_FAIL;
-        }
-
-        // Validate all CAB paths before extracting to prevent path traversal out of ExpandDir.
-        let sanitize_cab_rel = |raw: &str| -> Option<String> {
-            let norm = raw.replace('\\', "/");
-            let clean = norm.trim_start_matches('/');
-            if clean.is_empty()
-                || clean.split('/').any(|c| c == "..")
-                || clean.as_bytes().get(1) == Some(&b':')
-            {
-                None
-            } else {
-                Some(clean.to_string())
-            }
         };
-        if cab_files.iter().any(|f| sanitize_cab_rel(f).is_none()) {
-            return E_FAIL;
-        }
-
-        // Match every requested file against the CAB inventory.
-        let mut matched_entries = Vec::<String>::new();
-        for req in &wanted {
-            let req_norm = norm_cab_rel(req);
-            let Some(found) = cab_files.iter().find(|f| norm_cab_rel(f) == req_norm) else {
-                return E_FAIL;
-            };
-            let Some(clean) = sanitize_cab_rel(found) else {
-                return E_FAIL;
-            };
-            matched_entries.push(clean);
-        }
-
-        // Step 2: extract into a temporary staging folder inside ExpandDir, then move only matched files.
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_name = format!("_advpack_stage_{}_{}", std::process::id(), seq);
-        let stage_win = join_win_path(&expand_dir, &stage_name);
-        let stage_host = expand_host.join(&stage_name);
-        if std::fs::create_dir_all(&stage_host).is_err() {
-            return E_FAIL;
-        }
-
-        let mut ext_sess: cabinet::SESSION = std::mem::zeroed();
-        ext_sess.Operation = EXTRACT_EXTRACTFILES;
-        let sb = stage_win.as_bytes();
-        let sn = sb.len().min(ext_sess.Destination.len() - 1);
-        ext_sess.Destination[..sn].copy_from_slice(&sb[..sn]);
-        let hr = cabinet::Extract(&mut ext_sess, cab_z.as_ptr());
-        free_cabinet_filelist(ext_sess.FileList);
-
-        let mut result = hr;
-        if result == S_OK {
-            for rel_clean in &matched_entries {
-                let src_p = stage_host.join(rel_clean);
-                let dst_p = expand_host.join(rel_clean);
-                if let Some(parent) = dst_p.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if std::fs::rename(&src_p, &dst_p).is_err()
-                    && std::fs::copy(&src_p, &dst_p).is_err()
-                {
-                    result = E_FAIL;
-                    break;
-                }
-            }
-        }
-        let _ = std::fs::remove_dir_all(&stage_host);
-        result
-    } else {
-        // Extract all files directly into ExpandDir.
-        let mut sess: cabinet::SESSION = std::mem::zeroed();
-        sess.Operation = EXTRACT_FILLFILELIST | EXTRACT_EXTRACTFILES;
-        let db = expand_dir.as_bytes();
-        let dn = db.len().min(sess.Destination.len() - 1);
-        sess.Destination[..dn].copy_from_slice(&db[..dn]);
-        let hr = cabinet::Extract(&mut sess, cab_z.as_ptr());
-        free_cabinet_filelist(sess.FileList);
-        hr
-    }
+        items
+    };
+    cabinet::extract_files(&cab_name, &expand_dir, requested)
 }
 
 pub unsafe extern "win64" fn ExtractFilesW(
@@ -3619,6 +3501,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    static TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
+
     fn test_mount_dir(tag: &str) -> (PathBuf, String) {
         let host = std::env::temp_dir().join(format!(
             "advpack_test_{}_{}_{}",
@@ -4031,6 +3915,91 @@ mod tests {
         cab.extend_from_slice(&(payload.len() as u16).to_le_bytes());
         cab.extend_from_slice(&payload);
         cab
+    }
+
+    #[test]
+    fn extract_files_selected_members_use_the_cabinet_destination_checks() {
+        use crate::path::tests::{scoped_mount_for_test, snapshot_protected_native_for_test};
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let host = std::env::temp_dir().join(format!(
+            "advpack-cab-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::create_dir(&host).unwrap();
+        let _mount = scoped_mount_for_test(r"V:\AdvCab", &host);
+        let _protection = snapshot_protected_native_for_test();
+        let cab = host.join("input.cab");
+        let out = host.join("out");
+        let other = host.join("other");
+        fs::create_dir(&out).unwrap();
+        fs::create_dir(&other).unwrap();
+        let sentinel = other.join("keep.txt");
+        fs::write(&sentinel, b"untouched").unwrap();
+        symlink(&other, out.join("redirect")).unwrap();
+        symlink(&sentinel, out.join("linked.txt")).unwrap();
+        fs::write(out.join("protected.txt"), b"original").unwrap();
+        crate::path::protect_native_file(&out.join("protected.txt"));
+        let extract = |requested: &str| {
+            let list = to_wide_z(requested);
+            let input = to_wide_z(r"V:\AdvCab\input.cab");
+            let dir = to_wide_z(r"V:\AdvCab\out");
+            unsafe { ExtractFilesW(input.as_ptr(), dir.as_ptr(), 0, list.as_ptr(), std::ptr::null_mut(), 0) }
+        };
+        fs::write(
+            &cab,
+            build_uncompressed_cab(&[
+                ("ignored.txt", b"skip"),
+                ("\\sub\\good.txt", b"accepted"),
+                ("also.txt", b"second"),
+            ]),
+        )
+        .unwrap();
+        // A long directory can still map to a real directory through the
+        // guest normalizer. Never silently write to its truncated prefix.
+        let oversized = format!("V:\\AdvCab\\out{}\0", "\\".repeat(260));
+        assert_eq!(
+            unsafe {
+                ExtractFilesA(
+                    b"V:\\AdvCab\\input.cab\0".as_ptr(),
+                    oversized.as_ptr(),
+                    0,
+                    b"also.txt\0".as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            E_FAIL
+        );
+        assert!(!out.join("also.txt").exists());
+        assert_eq!(extract("sub/good.txt:missing.txt"), E_FAIL);
+        assert!(!out.join("sub").exists());
+        assert_eq!(extract(" :SUB/good.txt:also.txt: "), S_OK);
+        assert_eq!(fs::read(out.join("sub/good.txt")).unwrap(), b"accepted");
+        assert_eq!(fs::read(out.join("also.txt")).unwrap(), b"second");
+        assert!(!out.join("ignored.txt").exists());
+
+        for member in [
+            "redirect/keep.txt",
+            "redirect/nested/new.txt",
+            "linked.txt",
+            "protected.txt",
+            "../other/keep.txt",
+            "\\\\server\\keep.txt",
+        ] {
+            fs::write(&cab, build_uncompressed_cab(&[(member, b"replacement")])).unwrap();
+            assert_eq!(extract(member), E_FAIL, "{member:?}");
+        }
+        assert!(!other.join("nested").exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+        assert!(out.join("linked.txt").is_symlink());
+        assert_eq!(fs::read(out.join("protected.txt")).unwrap(), b"original");
+        fs::remove_dir_all(&host).unwrap();
     }
 
     #[test]

@@ -1,4 +1,7 @@
 // Ported from Wine 11.23 dlls/urlmon/ and dlls/iertutil/ (LGPL-2.1-or-later)
+// Wine 12.0-rc2 dlls/urlmon/format.c (Copyright 2005 Jacek Caban)
+// and dlls/urlmon/urlmon_main.c (Copyright 2000 Patrik Stridvall).
+// Adapted to native COM dispatch and unaligned Win64 structures, LGPL-2.1-or-later.
 //! urlmon.dll: `IUri` COM object (`CreateUri`, `CreateUriWithFragment`,
 //! `CreateUriFromMultiByteString`), URL parsing/combining/comparing
 //! (`CoInternetParseUrl`, `CoInternetParseIUri`, `CoInternetCombineUrl`,
@@ -50,6 +53,12 @@ unsafe fn com_call_slot(obj: *mut c_void, slot: usize, args: &[u64]) -> Option<u
 }
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    // Wine 12.0-rc2 dlls/urlmon/urlmon_main.c resolves cabinet!Extract by
+    // name. Both builtins can share the same native entry point.
+    crate::Export {
+        name: "Extract",
+        ptr: crate::Ptr(super::cabinet::Extract as *const ()),
+    },
     crate::Export {
         name: "VariantCompare",
         ptr: crate::Ptr(propsys::VariantCompare as *const ()),
@@ -2804,24 +2813,367 @@ pub unsafe extern "win64" fn URLDownloadToFileA(
 // Misc Helpers & ClassFactory (`DllGetClassObject`, `DllCanUnloadNow`)
 // ---------------------------------------------------------------------------
 
-pub unsafe extern "win64" fn ReleaseBindInfo(pbindinfo: *mut u8) {
-    if pbindinfo.is_null() {
-        return;
+// Win64 FORMATETC contains a caller-owned DVTARGETDEVICE pointer. Wine's
+// IEnumFORMATETC copies the descriptor itself, including its padding, by value.
+type FormatEtcBytes = [std::mem::MaybeUninit<u8>; 32];
+
+// Shell32 shares these descriptors but has different Skip semantics.
+// Wine 12.0-rc2 dlls/shell32/dataobject.c (Copyright 1998, 1999 Juergen Schmied), LGPL-2.1-or-later.
+struct FormatEnum {
+    shell: bool,
+    entries: Arc<Vec<FormatEtcBytes>>,
+    position: Mutex<usize>,
+}
+
+static FORMAT_ENUM_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+
+unsafe extern "win64" fn format_qi(
+    this: *mut ComObj<FormatEnum>,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    const IID: Guid = guid("00000103-0000-0000-c000-000000000046");
+    qi_helper(this, iid, out, &[IID])
+}
+
+unsafe extern "win64" fn format_next(
+    this: *mut ComObj<FormatEnum>,
+    requested: u32,
+    output: *mut FormatEtcBytes,
+    fetched: *mut u32,
+) -> HRESULT {
+    if output.is_null() {
+        return E_INVALIDARG;
     }
-    let cb_size = std::ptr::read_unaligned(pbindinfo as *const u32);
-    if cb_size == 0 {
-        return;
+    let inner = &(*this).inner;
+    let mut position = inner.position.lock().unwrap_or_else(|e| e.into_inner());
+    let count = inner.entries.len().saturating_sub(*position).min(requested as usize);
+    if count != 0 {
+        std::ptr::copy_nonoverlapping(inner.entries.as_ptr().add(*position), output, count);
+        *position += count;
     }
-    // BINDINFO on x64: cbSize(0..4), pad(4..8), szExtraInfo(8..16), stgmedData(16..40)
-    if cb_size >= 16 {
-        let extra = std::ptr::read_unaligned(pbindinfo.add(8) as *const *mut c_void);
-        if !extra.is_null() {
-            crate::misc::ole32::CoTaskMemFree(extra);
-            std::ptr::write_unaligned(pbindinfo.add(8) as *mut *mut c_void, std::ptr::null_mut());
+    if !fetched.is_null() {
+        fetched.write_unaligned(count as u32);
+    }
+    if count == requested as usize { S_OK } else { S_FALSE }
+}
+
+unsafe extern "win64" fn format_skip(this: *mut ComObj<FormatEnum>, count: u32) -> HRESULT {
+    let inner = &(*this).inner;
+    let mut position = inner.position.lock().unwrap_or_else(|e| e.into_inner());
+    let target = (*position).saturating_add(count as usize);
+    if inner.shell && target >= inner.entries.len() {
+        return S_FALSE;
+    }
+    *position = target;
+    if *position > inner.entries.len() { S_FALSE } else { S_OK }
+}
+
+unsafe extern "win64" fn format_reset(this: *mut ComObj<FormatEnum>) -> HRESULT {
+    *(*this).inner.position.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    S_OK
+}
+
+unsafe extern "win64" fn format_clone(
+    this: *mut ComObj<FormatEnum>,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    if output.is_null() {
+        return E_INVALIDARG;
+    }
+    let inner = &(*this).inner;
+    let position = *inner.position.lock().unwrap_or_else(|e| e.into_inner());
+    let position = if inner.shell && position >= inner.entries.len() { 0 } else { position };
+    output.write_unaligned(new_format_enum(Arc::clone(&inner.entries), position, inner.shell));
+    S_OK
+}
+
+fn new_format_enum(entries: Arc<Vec<FormatEtcBytes>>, position: usize, shell: bool) -> *mut c_void {
+    let table = register_vtable_once(&FORMAT_ENUM_VTBL, || {
+        [
+            format_qi as *const () as usize,
+            com_add_ref::<FormatEnum> as *const () as usize,
+            com_release::<FormatEnum> as *const () as usize,
+            format_next as *const () as usize,
+            format_skip as *const () as usize,
+            format_reset as *const () as usize,
+            format_clone as *const () as usize,
+        ]
+    });
+    ComObj::new(table, FormatEnum { entries, position: Mutex::new(position), shell }).cast()
+}
+
+pub unsafe extern "win64" fn CreateFormatEnumerator(
+    count: u32,
+    formats: *const u8,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    create_format_enum(count, formats, output, false)
+}
+
+pub(super) unsafe fn create_format_enum(
+    count: u32,
+    formats: *const u8,
+    output: *mut *mut c_void,
+    shell: bool,
+) -> HRESULT {
+    if output.is_null() {
+        return E_INVALIDARG;
+    }
+    if count == 0 {
+        if !shell {
+            return E_FAIL;
+        }
+        output.write_unaligned(new_format_enum(Arc::new(Vec::new()), 0, true));
+        return S_OK;
+    }
+    let count = count as usize;
+    let bytes = count * std::mem::size_of::<FormatEtcBytes>();
+    if formats.is_null()
+        || crate::kernel32::memory::inaccessible(formats as usize, bytes, false).is_some()
+    {
+        return E_INVALIDARG;
+    }
+    let mut entries = Vec::<FormatEtcBytes>::new();
+    if entries.try_reserve_exact(count).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    std::ptr::copy_nonoverlapping(formats.cast(), entries.as_mut_ptr(), count);
+    entries.set_len(count);
+    output.write_unaligned(new_format_enum(Arc::new(entries), 0, shell));
+    S_OK
+}
+
+pub unsafe extern "win64" fn RegisterFormatEnumerator(
+    context: *mut c_void,
+    enumerator: *mut c_void,
+    _reserved: u32,
+) -> HRESULT {
+    if context.is_null() || enumerator.is_null() {
+        return E_INVALIDARG;
+    }
+    let key = strings::to_wide_z("_EnumFORMATETC_");
+    // IBindCtx::RegisterObjectParam. The context owns the registration reference.
+    com_call_slot(context, 9, &[key.as_ptr() as u64, enumerator as u64])
+        .map_or(E_NOINTERFACE, |hr| hr as HRESULT)
+}
+
+pub unsafe extern "win64" fn RevokeFormatEnumerator(
+    context: *mut c_void,
+    _enumerator: *mut c_void,
+) -> HRESULT {
+    if context.is_null() {
+        return E_INVALIDARG;
+    }
+    let key = strings::to_wide_z("_EnumFORMATETC_");
+    com_call_slot(context, 12, &[key.as_ptr() as u64]).map_or(E_NOINTERFACE, |hr| hr as HRESULT)
+}
+
+unsafe fn copy_task_string(src: *const u16) -> Result<*mut u16, HRESULT> {
+    if src.is_null() {
+        return Ok(std::ptr::null_mut());
+    }
+    let bytes = strings::wcslen(src)
+        .checked_add(1)
+        .and_then(|size| size.checked_mul(2))
+        .ok_or(E_OUTOFMEMORY)?;
+    let dst = CoTaskMemAlloc(bytes);
+    if dst.is_null() {
+        return Err(E_OUTOFMEMORY);
+    }
+    std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast(), bytes);
+    Ok(dst.cast())
+}
+
+pub unsafe extern "win64" fn CopyStgMedium(src: *const u8, dst: *mut u8) -> HRESULT {
+    use crate::kernel32::memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalSize, GlobalUnlock};
+
+    if src.is_null() || dst.is_null() {
+        return E_POINTER;
+    }
+    if crate::kernel32::memory::inaccessible(src as usize, 24, false).is_some()
+        || crate::kernel32::memory::inaccessible(dst as usize, 24, true).is_some()
+    {
+        return E_INVALIDARG;
+    }
+    if std::ptr::eq(src, dst) {
+        return S_OK;
+    }
+    // Keep ownership consistent with ole32::ReleaseStgMedium. A custom release
+    // object owns the data and is the only interface released in that case.
+    let tymed = src.cast::<u32>().read_unaligned();
+    let data = src.add(8).cast::<*mut c_void>().read_unaligned();
+    let owner = src.add(16).cast::<*mut c_void>().read_unaligned();
+    let mut copy = data;
+    if !owner.is_null() {
+        com_call_add_ref(owner);
+    } else if !data.is_null() {
+        match tymed {
+            0 => {}
+            1 => {
+                // A movable HGLOBAL is a handle, not a heap pointer. Query
+                // the memory manager so both fixed and movable media work.
+                let size = GlobalSize(data);
+                if size == 0 {
+                    return E_INVALIDARG;
+                }
+                let block = GlobalAlloc(0, size);
+                if block.is_null() {
+                    return E_OUTOFMEMORY;
+                }
+                let from = GlobalLock(data);
+                let to = GlobalLock(block);
+                if from.is_null() || to.is_null() {
+                    if !from.is_null() {
+                        GlobalUnlock(data);
+                    }
+                    if !to.is_null() {
+                        GlobalUnlock(block);
+                    }
+                    GlobalFree(block);
+                    return E_FAIL;
+                }
+                std::ptr::copy_nonoverlapping(from.cast::<u8>(), to.cast(), size);
+                GlobalUnlock(data);
+                GlobalUnlock(block);
+                copy = block;
+            }
+            2 => match copy_task_string(data.cast()) {
+                Ok(name) => copy = name.cast(),
+                Err(hr) => return hr,
+            },
+            4 | 8 => {
+                com_call_add_ref(data);
+            }
+            // GDI objects require a type-specific duplication operation.
+            _ => return E_NOTIMPL,
         }
     }
-    if cb_size >= 40 {
-        ReleaseStgMedium(pbindinfo.add(16) as *mut c_void);
+    std::ptr::copy(src, dst, 24);
+    dst.add(8).cast::<*mut c_void>().write_unaligned(copy);
+    S_OK
+}
+
+// Win64 BINDINFO, including the padding preceding each 64-bit field. A short
+// cbSize version must never cause an incomplete pointer to be dereferenced.
+const BIND_EXTRA: usize = 8;
+const BIND_MEDIUM: usize = 16;
+const BIND_VERB: usize = 48;
+const BIND_SECURITY: usize = 72;
+const BIND_UNKNOWN: usize = 112;
+
+pub unsafe extern "win64" fn CopyBindInfo(src: *const u8, dst: *mut u8) -> HRESULT {
+    use super::ole32::CoTaskMemFree;
+
+    if src.is_null() || dst.is_null() {
+        return E_POINTER;
+    }
+    if crate::kernel32::memory::inaccessible(src as usize, 4, false).is_some()
+        || crate::kernel32::memory::inaccessible(dst as usize, 4, true).is_some()
+    {
+        return E_INVALIDARG;
+    }
+    let src_size = src.cast::<u32>().read_unaligned() as usize;
+    let dst_size = dst.cast::<u32>().read_unaligned() as usize;
+    if src_size < 4 || dst_size < 4 {
+        return E_INVALIDARG;
+    }
+    if std::ptr::eq(src, dst) {
+        return S_OK;
+    }
+    let common = src_size.min(dst_size);
+    if crate::kernel32::memory::inaccessible(src as usize, common, false).is_some()
+        || crate::kernel32::memory::inaccessible(dst as usize, dst_size, true).is_some()
+    {
+        return E_INVALIDARG;
+    }
+    let duplicate = |offset: usize| {
+        if common >= offset + 8 {
+            copy_task_string(src.add(offset).cast::<*const u16>().read_unaligned())
+        } else {
+            Ok(std::ptr::null_mut())
+        }
+    };
+    // Acquire every owned field before publishing anything to the destination.
+    let extra = match duplicate(BIND_EXTRA) {
+        Ok(value) => value,
+        Err(hr) => return hr,
+    };
+    let verb = match duplicate(BIND_VERB) {
+        Ok(value) => value,
+        Err(hr) => {
+            CoTaskMemFree(extra.cast());
+            return hr;
+        }
+    };
+    let mut medium = [0u8; 24];
+    if common >= BIND_MEDIUM + 24 {
+        let hr = CopyStgMedium(src.add(BIND_MEDIUM), medium.as_mut_ptr());
+        if hr < 0 {
+            CoTaskMemFree(extra.cast());
+            CoTaskMemFree(verb.cast());
+            return hr;
+        }
+    }
+    let mut unknown: *mut c_void = std::ptr::null_mut();
+    if common >= BIND_UNKNOWN + 8 {
+        unknown = src.add(BIND_UNKNOWN).cast::<*mut c_void>().read_unaligned();
+        if !unknown.is_null() {
+            com_call_add_ref(unknown);
+        }
+    }
+    std::ptr::copy(src, dst, common);
+    std::ptr::write_bytes(dst.add(common), 0, dst_size - common);
+    dst.cast::<u32>().write_unaligned(dst_size as u32);
+    if dst_size >= BIND_EXTRA + 8 {
+        dst.add(BIND_EXTRA).cast::<*mut u16>().write_unaligned(extra);
+    }
+    if dst_size >= BIND_MEDIUM + 24 {
+        std::ptr::copy_nonoverlapping(medium.as_ptr(), dst.add(BIND_MEDIUM), 24);
+    }
+    if dst_size >= BIND_VERB + 8 {
+        dst.add(BIND_VERB).cast::<*mut u16>().write_unaligned(verb);
+    }
+    if dst_size >= BIND_SECURITY + 24 {
+        std::ptr::write_bytes(dst.add(BIND_SECURITY), 0, 24);
+    }
+    if dst_size >= BIND_UNKNOWN + 8 {
+        dst.add(BIND_UNKNOWN).cast::<*mut c_void>().write_unaligned(unknown);
+    }
+    S_OK
+}
+
+pub unsafe extern "win64" fn ReleaseBindInfo(info: *mut u8) {
+    if info.is_null() || crate::kernel32::memory::inaccessible(info as usize, 4, true).is_some() {
+        return;
+    }
+    let size = info.cast::<u32>().read_unaligned() as usize;
+    if size < 4 || crate::kernel32::memory::inaccessible(info as usize, size, true).is_some() {
+        return;
+    }
+    // Disconnect all ownership first. A guest Release may reenter this routine.
+    let get_ptr = |offset: usize| {
+        if size >= offset + 8 {
+            info.add(offset).cast::<*mut c_void>().read_unaligned()
+        } else {
+            std::ptr::null_mut()
+        }
+    };
+    let extra = get_ptr(BIND_EXTRA);
+    let verb = get_ptr(BIND_VERB);
+    let unknown = get_ptr(BIND_UNKNOWN);
+    let mut medium = [0u8; 24];
+    if size >= BIND_MEDIUM + 24 {
+        std::ptr::copy_nonoverlapping(info.add(BIND_MEDIUM), medium.as_mut_ptr(), 24);
+    }
+    if size > 4 {
+        std::ptr::write_bytes(info.add(4), 0, size - 4);
+    }
+    super::ole32::CoTaskMemFree(extra);
+    super::ole32::CoTaskMemFree(verb);
+    ReleaseStgMedium(medium.as_mut_ptr().cast());
+    if !unknown.is_null() {
+        com_call_release(unknown);
     }
 }
 
@@ -2911,6 +3263,186 @@ pub unsafe extern "win64" fn DllCanUnloadNow() -> HRESULT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_routes_to_cabinet_ordinal_three_and_preserves_member_checks() {
+        use crate::misc::cabinet::{self, EXTRACT_EXTRACTFILES, SESSION};
+        use crate::path::tests::scoped_mount_for_test;
+        use std::fs;
+
+        let entry = crate::lookup("urlmon.dll", "Extract").expect("urlmon!Extract");
+        assert_eq!(entry, cabinet::Extract as *const ());
+        assert_eq!(crate::lookup("cabinet.dll", "Extract"), Some(entry));
+        assert_eq!(crate::lookup_ordinal("cabinet.dll", 3), Some(entry));
+        // URLMON exports by name. The numbered entry belongs to CABINET.
+        assert_ne!(crate::lookup_ordinal("urlmon.dll", 3), Some(entry));
+
+        let root = std::env::temp_dir().join(format!("pf_urlmon_cab_{}", std::process::id()));
+        let destination = root.join("output");
+        fs::create_dir_all(&destination).unwrap();
+        let _mount = scoped_mount_for_test(r"S:\UrlmonCab", &root);
+        let archive = root.join("input.cab");
+        fs::write(&archive, cabinet::tests::test_cabinet(&[b"nested\\hello.txt"])).unwrap();
+        unsafe {
+            // Use the same native/guest bridge as a translated indirect call.
+            let invoke = |session: *mut SESSION| {
+                crate::call_guest8(
+                    entry as usize, session as u64, b"S:\\UrlmonCab\\input.cab\0".as_ptr() as u64,
+                    0, 0, 0, 0, 0, 0,
+                ) as HRESULT
+            };
+            assert_eq!(invoke(std::ptr::null_mut()), E_INVALIDARG);
+            let mut storage = [0u8; std::mem::size_of::<SESSION>() + 1];
+            let session = storage.as_mut_ptr().add(1).cast::<SESSION>();
+            let mut settings: SESSION = std::mem::zeroed();
+            settings.Operation = EXTRACT_EXTRACTFILES;
+            let path = b"S:\\UrlmonCab\\output";
+            settings.Destination[..path.len()].copy_from_slice(path);
+            session.write_unaligned(settings);
+            assert_eq!(invoke(session), S_OK);
+            assert_eq!(session.read_unaligned().FileSize, 4);
+            assert_eq!(fs::read(destination.join("nested/hello.txt")).unwrap(), b"test");
+
+            fs::write(&archive, cabinet::tests::test_cabinet(&[b"..\\outside.txt"])).unwrap();
+            assert_eq!(invoke(session), E_FAIL);
+            assert_ne!(session.read_unaligned().Error.fError, FALSE);
+            assert!(!root.join("outside.txt").exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn format_enumerator_copies_packed_input_and_clones_position() {
+        unsafe {
+            let mut formats = [0_u8; 65];
+            let p = formats.as_mut_ptr().add(1);
+            p.cast::<u16>().write_unaligned(8);
+            p.add(32).cast::<u16>().write_unaligned(13);
+            let mut obj = std::ptr::null_mut();
+            assert_eq!(CreateFormatEnumerator(1, p, std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(CreateFormatEnumerator(0, p, &mut obj), E_FAIL);
+            assert_eq!(CreateFormatEnumerator(2, p, &mut obj), S_OK);
+            formats.fill(0);
+            let mut data = [0xcc_u8; 66];
+            let out = data.as_mut_ptr().add(1);
+            let mut count = [0xccu8; 6];
+            let fetched = count.as_mut_ptr().add(1).cast::<u32>();
+            let next = |object, n| {
+                com_call_slot(object, 3, &[n, out as u64, fetched as u64]).unwrap() as HRESULT
+            };
+            assert_eq!(next(obj, 1), S_OK);
+            assert_eq!(fetched.read_unaligned(), 1);
+            assert_eq!(out.cast::<u16>().read_unaligned(), 8);
+            let mut clone: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(obj, 6, &[(&mut clone as *mut *mut c_void) as u64]).unwrap() as HRESULT, S_OK);
+            assert_eq!(next(obj, 2), S_FALSE);
+            assert_eq!(fetched.read_unaligned(), 1);
+            assert_eq!(out.cast::<u16>().read_unaligned(), 13);
+            assert_eq!(next(obj, 1), S_FALSE);
+            assert_eq!(fetched.read_unaligned(), 0);
+            assert_eq!(com_call_release(obj), 0);
+            assert_eq!(next(clone, 1), S_OK);
+            assert_eq!(out.cast::<u16>().read_unaligned(), 13);
+            assert_eq!(com_call_slot(clone, 5, &[]).unwrap() as HRESULT, S_OK);
+            assert_eq!(com_call_slot(clone, 4, &[3]).unwrap() as HRESULT, S_FALSE);
+            assert_eq!(next(clone, 0), S_OK);
+            assert_eq!(com_call_release(clone), 0);
+            assert_eq!((data[0], data[65], count[0], count[5]), (0xcc, 0xcc, 0xcc, 0xcc));
+            assert_eq!(RegisterFormatEnumerator(std::ptr::null_mut(), std::ptr::null_mut(), 0), E_INVALIDARG);
+            assert_eq!(RevokeFormatEnumerator(std::ptr::null_mut(), std::ptr::null_mut()), E_INVALIDARG);
+        }
+    }
+
+    #[test]
+    fn copy_bind_info_owns_strings_and_honors_structure_extent() {
+        unsafe {
+            let extra = strings::to_wide_z("query");
+            let verb = strings::to_wide_z("CUSTOM");
+            let mut src = [0u8; 130];
+            let mut dst = [0xccu8; 130];
+            let p = src.as_mut_ptr().add(1);
+            let q = dst.as_mut_ptr().add(1);
+            p.cast::<u32>().write_unaligned(128);
+            p.add(BIND_EXTRA).cast::<*const u16>().write_unaligned(extra.as_ptr());
+            p.add(BIND_VERB).cast::<*const u16>().write_unaligned(verb.as_ptr());
+            p.add(BIND_SECURITY).write(24);
+            q.cast::<u32>().write_unaligned(3);
+            assert_eq!(CopyBindInfo(p, q), E_INVALIDARG);
+            q.cast::<u32>().write_unaligned(128);
+            assert_eq!(CopyBindInfo(p, q), S_OK);
+            let get = |offset: usize| q.add(offset).cast::<*const u16>().read_unaligned();
+            assert_ne!(get(BIND_EXTRA), extra.as_ptr());
+            assert_ne!(get(BIND_VERB), verb.as_ptr());
+            assert_eq!(strings::from_wide(get(BIND_EXTRA)), "query");
+            assert_eq!(strings::from_wide(get(BIND_VERB)), "CUSTOM");
+            assert_eq!(q.add(BIND_SECURITY).read(), 0);
+            ReleaseBindInfo(q);
+            ReleaseBindInfo(q);
+            assert_eq!(q.cast::<u32>().read_unaligned(), 128);
+            assert!(get(BIND_EXTRA).is_null());
+            assert!(get(BIND_VERB).is_null());
+            assert_eq!((dst[0], dst[129]), (0xcc, 0xcc));
+            q.cast::<u32>().write_unaligned(16);
+            q.add(16).write(0xaa);
+            assert_eq!(CopyBindInfo(p, q), S_OK);
+            assert_eq!(strings::from_wide(get(BIND_EXTRA)), "query");
+            ReleaseBindInfo(q);
+            assert_eq!(q.add(16).read(), 0xaa);
+        }
+    }
+
+    #[test]
+    fn bind_info_headers_are_preflighted_and_movable_media_are_copied() {
+        use crate::kernel32::memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
+        unsafe {
+            let mut buf = [0_u8; 128];
+            buf[0] = 128;
+            // Address wraparound fails the range check before any cbSize read.
+            let bad = (usize::MAX - 1) as *mut u8;
+            assert_eq!(CopyBindInfo(bad, buf.as_mut_ptr()), E_INVALIDARG);
+            assert_eq!(CopyBindInfo(buf.as_ptr(), bad), E_INVALIDARG);
+            assert_eq!(CopyStgMedium(bad, buf.as_mut_ptr()), E_INVALIDARG);
+            ReleaseBindInfo(bad);
+            assert_eq!(buf[0], 128);
+            let handle = GlobalAlloc(0x42, 16);
+            let data = GlobalLock(handle).cast::<u8>();
+            assert!(!data.is_null());
+            data.add(15).write(0x56);
+            GlobalUnlock(handle);
+            let mut src = [1u64, handle as u64, 0];
+            let mut dst = [0u64; 3];
+            assert_eq!(CopyStgMedium(src.as_ptr().cast(), dst.as_mut_ptr().cast()), S_OK);
+            ReleaseStgMedium(src.as_mut_ptr().cast());
+            let copy = dst[1] as *mut c_void;
+            assert_eq!(GlobalLock(copy).cast::<u8>().add(15).read(), 0x56);
+            GlobalUnlock(copy);
+            ReleaseStgMedium(dst.as_mut_ptr().cast());
+        }
+    }
+
+    #[test]
+    fn copy_storage_medium_duplicates_global_bytes_without_aliasing() {
+        unsafe {
+            let global = crate::kernel32::memory::GlobalAlloc(0, 12);
+            assert!(!global.is_null());
+            std::ptr::write_bytes(global.cast::<u8>(), 0x7b, 12);
+            let mut src = [0_u8; 25];
+            let mut dst = [0_u8; 25];
+            let p = src.as_mut_ptr().add(1);
+            let q = dst.as_mut_ptr().add(1);
+            p.cast::<u32>().write_unaligned(1);
+            p.add(8).cast::<*mut c_void>().write_unaligned(global);
+            assert_eq!(CopyStgMedium(std::ptr::null(), q), E_POINTER);
+            assert_eq!(CopyStgMedium(p, q), S_OK);
+            let copy = q.add(8).cast::<*mut c_void>().read_unaligned();
+            assert_ne!(copy, global);
+            assert_eq!(std::slice::from_raw_parts(copy.cast::<u8>(), 12), &[0x7b; 12]);
+            copy.cast::<u8>().write(0);
+            assert_eq!(global.cast::<u8>().read(), 0x7b);
+            ReleaseStgMedium(q.cast());
+            ReleaseStgMedium(p.cast());
+        }
+    }
 
     unsafe fn bstr_call(iuri: *mut c_void, slot: usize) -> (HRESULT, String) {
         let mut b: *mut u16 = std::ptr::null_mut();

@@ -1710,6 +1710,64 @@ fn parse_rsa_public_key_der(der: &[u8]) -> Result<(&[u8], &[u8], u32), u32> {
     Ok((m, e, exp))
 }
 
+// Adapted from Wine 12.0-rc2 dlls/crypt32/cert.c (Copyright 2004-2006
+// Juan Lang, LGPL-2.1-or-later). Compare decoded RSA values where possible.
+// Raw public keys also compare the unused bit count, but ignore the algorithm.
+unsafe fn public_bits<'a>(info: *const c_void) -> Result<(&'a [u8], u32), u32> {
+    if !super::guest_readable(info.cast::<CertPublicKeyInfo>(), 1) {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    let spki = info.cast::<CertPublicKeyInfo>();
+    let bits = std::ptr::addr_of!((*spki).public_key).read_unaligned();
+    if bits.cb_data == 0 {
+        return Ok((&[], bits.c_unused_bits));
+    }
+    if !super::guest_readable(bits.pb_data, bits.cb_data as usize) {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    Ok((std::slice::from_raw_parts(bits.pb_data, bits.cb_data as usize), bits.c_unused_bits))
+}
+
+pub(super) unsafe fn compare_public_key_info(
+    encoding: u32,
+    first: *const c_void,
+    second: *const c_void,
+) -> BOOL {
+    let (Ok(a), Ok(b)) = (public_bits(first), public_bits(second)) else {
+        return FALSE;
+    };
+    if encoding & 0xffff == 0 || a.0.first() != Some(&0x30) {
+        return BOOL::from(a == b);
+    }
+    if encoding & 0xffff != X509_ASN_ENCODING {
+        crate::teb::set_last_error(err::ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    match (parse_rsa_public_key_der(a.0), parse_rsa_public_key_der(b.0)) {
+        (Ok((ma, _, ea)), Ok((mb, _, eb))) => BOOL::from(ma == mb && ea == eb),
+        (Err(code), _) | (_, Err(code)) => {
+            crate::teb::set_last_error(code);
+            FALSE
+        }
+    }
+}
+
+pub(super) unsafe fn public_key_length(encoding: u32, info: *const c_void) -> Result<u32, u32> {
+    if encoding & 0xffff != X509_ASN_ENCODING {
+        return Err(err::ERROR_FILE_NOT_FOUND);
+    }
+    let (der, _) = public_bits(info)?;
+    let spki = info.cast::<CertPublicKeyInfo>();
+    let oid = std::ptr::addr_of!((*spki).algorithm.psz_obj_id).read_unaligned();
+    if !oid.is_null() && std::ffi::CStr::from_ptr(oid.cast()).to_bytes() == b"1.2.840.113549.1.3.1" {
+        return Err(CRYPT_E_ASN1_BADTAG); // szOID_RSA_DH
+    }
+    // The legacy RSA_CSP_PUBLICKEYBLOB reports the whole modulus in bits,
+    // excluding DER sign padding. Other encodings fail the same decoder.
+    let (modulus, _, _) = parse_rsa_public_key_der(der)?;
+    (modulus.len() as u32).checked_mul(8).ok_or(CRYPT_E_ASN1_LARGE)
+}
+
 fn build_capi_rsa_public_key_blob(mod_be: &[u8], exp: u32, ai_key_alg: u32) -> Vec<u8> {
     let alg = if ai_key_alg != 0 { ai_key_alg } else { CALG_RSA_KEYX };
     let mut out = Vec::with_capacity(20 + mod_be.len());
@@ -2138,6 +2196,8 @@ fn oid_table() -> &'static [OwnedOidEntry] {
 
         vec![
             // Hash algorithms (group 1)
+            OwnedOidEntry::new("1.2.840.113549.2.2", "md2", CRYPT_HASH_ALG_OID_GROUP_ID, 0x8001, &[], "MD2", ""),
+            OwnedOidEntry::new("1.2.840.113549.2.4", "md4", CRYPT_HASH_ALG_OID_GROUP_ID, 0x8002, &[], "MD4", ""),
             OwnedOidEntry::new("1.2.840.113549.2.5", "md5", CRYPT_HASH_ALG_OID_GROUP_ID, CALG_MD5, &[], "MD5", ""),
             OwnedOidEntry::new("1.3.14.3.2.26", "sha1", CRYPT_HASH_ALG_OID_GROUP_ID, CALG_SHA1, &[], "SHA1", ""),
             OwnedOidEntry::new("2.16.840.1.101.3.4.2.1", "sha256", CRYPT_HASH_ALG_OID_GROUP_ID, CALG_SHA_256, &[], "SHA256", ""),
@@ -2212,6 +2272,15 @@ fn oid_table() -> &'static [OwnedOidEntry] {
             OwnedOidEntry::new("1.2.840.113549.1.5.12", "PBKDF2", CRYPT_KDF_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, &[], "PBKDF2", ""),
         ]
     })
+}
+
+// Return the same stable, process-owned records as CryptFindOIDInfo.
+// The immutable table needs no lock while a guest callback is running.
+pub(super) fn oid_info_group(group: u32) -> impl Iterator<Item = *const CryptOidInfo> {
+    oid_table()
+        .iter()
+        .filter(move |entry| group == 0 || entry.info.dw_group_id == group)
+        .map(|entry| std::ptr::from_ref(entry.info.as_ref()))
 }
 
 pub(super) unsafe fn crypt_find_oid_info_impl(

@@ -1,9 +1,15 @@
 //! d3dcompiler_47.dll: HLSL preprocessing, runtime compilation (via DXC on macOS),
 //! pure-Rust DXBC/DXIL COM shader reflection, DXBC blob part manipulation/stripping
 //! with retail MD5 re-signing, and structured disassembly.
+//!
+//! Blob and file entry points adapted from Wine 12.0-rc2,
+//! dlls/d3dcompiler_43/{blob,compiler}.c (LGPL-2.1-or-later).
+//! Copyright 2010 Rico Schüller, 2009 Matteo Bruni, 2010 Matteo Bruni for
+//! CodeWeavers, 2016,2018 Józef Kucia for CodeWeavers.
 
 mod compile;
 mod dxbc;
+mod files;
 mod preproc;
 mod reflect;
 
@@ -18,17 +24,121 @@ use std::ffi::c_void;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+unsafe fn writable_blob(out: *mut *mut c_void) -> bool {
+    !out.is_null()
+        && crate::kernel32::memory::IsBadWritePtr(out.cast(), std::mem::size_of::<usize>()) == FALSE
+}
+
+/// Bound the scan and preflight each page, including when a UTF-16 code unit
+/// spans two pages at an odd address. Do not read beyond the first terminator.
+unsafe fn z_length<T: Copy + Default + PartialEq>(value: *const T, limit: usize) -> Option<usize> {
+    if value.is_null() {
+        return None;
+    }
+    let width = std::mem::size_of::<T>();
+    let mut i = 0;
+    while i < limit {
+        let cursor = value.wrapping_add(i);
+        let page_remaining = 4096 - (cursor as usize & 4095);
+        let count = (page_remaining / width).max(1).min(limit - i);
+        if crate::kernel32::memory::IsBadReadPtr(cursor.cast(), count * width) != FALSE {
+            return None;
+        }
+        for j in 0..count {
+            if cursor.wrapping_add(j).read_unaligned() == T::default() {
+                return Some(i + j);
+            }
+        }
+        i += count;
+    }
+    None
+}
+
+unsafe fn ansi_string(value: LPCSTR, budget: &mut usize) -> Option<String> {
+    let length = z_length(value, *budget)?;
+    *budget -= length + 1;
+    Some(String::from_utf8_lossy(std::slice::from_raw_parts(value, length)).into_owned())
+}
+
+unsafe fn shader_arg(value: LPCSTR, default: &str) -> Option<String> {
+    if value.is_null() {
+        Some(default.to_owned())
+    } else {
+        ansi_string(value, &mut (1024 * 1024))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exported Win64 Functions (`d3dcompiler_47.dll`)
 // ---------------------------------------------------------------------------
 
 pub unsafe extern "win64" fn D3DCreateBlob(size: usize, out_blob: *mut *mut c_void) -> HRESULT {
-    if out_blob.is_null() {
+    if !writable_blob(out_blob) {
+        return D3DERR_INVALIDCALL;
+    }
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(size).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    bytes.resize(size, 0);
+    out_blob.write_unaligned(blob::new(bytes));
+    S_OK
+}
+
+pub unsafe extern "win64" fn D3DReadFileToBlob(
+    filename: LPCWSTR,
+    contents: *mut *mut c_void,
+) -> HRESULT {
+    // Opening takes precedence over output validation, including for a missing file.
+    let file = match files::ShaderFile::open_read(filename) {
+        Ok(file) => file,
+        Err(hr) => return hr,
+    };
+    if !writable_blob(contents) {
         return E_INVALIDARG;
     }
-    let ptr = blob::new(vec![0u8; size]);
-    out_blob.write_unaligned(ptr);
-    S_OK
+    match file.read() {
+        Ok(bytes) => {
+            contents.write_unaligned(blob::new(bytes));
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+pub unsafe extern "win64" fn D3DWriteBlobToFile(
+    contents: *mut c_void,
+    filename: LPCWSTR,
+    overwrite: BOOL,
+) -> HRESULT {
+    files::write_blob(contents, filename, overwrite)
+}
+
+const D3DERR_INVALIDCALL: HRESULT = 0x8876_086Cu32 as HRESULT;
+
+/// Check every mapped region before forming a Rust slice. Checking for a DXBC
+/// signature or trusting the container's own size cannot prove readability.
+unsafe fn guest_bytes<'a>(data: *const c_void, size: usize) -> Option<&'a [u8]> {
+    if data.is_null()
+        || size > isize::MAX as usize
+        || crate::kernel32::memory::IsBadReadPtr(data, size) != FALSE
+    {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(data.cast(), size))
+}
+
+unsafe fn blob_input<'a>(data: *const u8, size: usize) -> Result<&'a [u8], HRESULT> {
+    if !(32..=u32::MAX as usize).contains(&size) {
+        return Err(D3DERR_INVALIDCALL);
+    }
+    let input = guest_bytes(data.cast(), size).ok_or(D3DERR_INVALIDCALL)?;
+    // The 47 DLL reports an invalid call for raw section data and truncated
+    // containers, even if the fixed header fits (Wine's tests/blob.c, >= 46).
+    if &input[..4] != b"DXBC" || crate::strings::le_u32(input, 24) != Some(size as u32) {
+        return Err(D3DERR_INVALIDCALL);
+    }
+    Ok(input)
 }
 
 pub unsafe extern "win64" fn D3DStripShader(
@@ -37,19 +147,19 @@ pub unsafe extern "win64" fn D3DStripShader(
     strip_flags: u32,
     stripped_blob: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(stripped_blob);
-    if bytecode.is_null() || bytecode_len == 0 || stripped_blob.is_null() {
-        return E_INVALIDARG;
+    if !writable_blob(stripped_blob) {
+        return E_FAIL;
     }
-    let input = std::slice::from_raw_parts(bytecode, bytecode_len);
+    let input = match blob_input(bytecode, bytecode_len) {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
     let Some(rebuilt) = dxbc::strip_dxbc_container(input, strip_flags) else {
         return E_FAIL;
     };
     stripped_blob.write_unaligned(blob::new(rebuilt));
     S_OK
 }
-
-const D3DERR_INVALIDCALL: HRESULT = 0x8876_086Cu32 as HRESULT;
 
 pub unsafe extern "win64" fn D3DGetBlobPart(
     src_data: *const c_void,
@@ -58,14 +168,18 @@ pub unsafe extern "win64" fn D3DGetBlobPart(
     flags: u32,
     out_part: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(out_part);
-    if src_data.is_null() || src_size == 0 || out_part.is_null() {
-        return E_INVALIDARG;
-    }
-    if flags != 0 {
+    // Wine and the Windows DLL leave the caller's existing pointer intact on failure.
+    if !writable_blob(out_part)
+        || flags != 0
+        || !matches!(part, 0..=dxbc::D3D_BLOB_DEBUG_NAME
+            | dxbc::D3D_BLOB_TEST_ALTERNATE_SHADER..=dxbc::D3D_BLOB_TEST_COMPILE_REPORT)
+    {
         return D3DERR_INVALIDCALL;
     }
-    let input = std::slice::from_raw_parts(src_data as *const u8, src_size);
+    let input = match blob_input(src_data.cast(), src_size) {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
     match dxbc::extract_blob_part(input, part) {
         Ok(data) => {
             out_part.write_unaligned(blob::new(data));
@@ -73,6 +187,56 @@ pub unsafe extern "win64" fn D3DGetBlobPart(
         }
         Err(hr) => hr,
     }
+}
+
+pub unsafe extern "win64" fn D3DGetInputSignatureBlob(
+    data: *const c_void,
+    size: usize,
+    signature: *mut *mut c_void,
+) -> HRESULT {
+    D3DGetBlobPart(
+        data,
+        size,
+        dxbc::D3D_BLOB_INPUT_SIGNATURE_BLOB,
+        0,
+        signature,
+    )
+}
+
+pub unsafe extern "win64" fn D3DGetOutputSignatureBlob(
+    data: *const c_void,
+    size: usize,
+    signature: *mut *mut c_void,
+) -> HRESULT {
+    D3DGetBlobPart(
+        data,
+        size,
+        dxbc::D3D_BLOB_OUTPUT_SIGNATURE_BLOB,
+        0,
+        signature,
+    )
+}
+
+pub unsafe extern "win64" fn D3DGetInputAndOutputSignatureBlob(
+    data: *const c_void,
+    size: usize,
+    signature: *mut *mut c_void,
+) -> HRESULT {
+    D3DGetBlobPart(
+        data,
+        size,
+        dxbc::D3D_BLOB_INPUT_AND_OUTPUT_SIGNATURE_BLOB,
+        0,
+        signature,
+    )
+}
+
+pub unsafe extern "win64" fn D3DGetDebugInfo(
+    data: *const c_void,
+    size: usize,
+    debug_info: *mut *mut c_void,
+) -> HRESULT {
+    D3DGetBlobPart(data, size, dxbc::D3D_BLOB_DEBUG_INFO, 0, debug_info)
 }
 
 pub unsafe extern "win64" fn D3DSetBlobPart(
@@ -84,18 +248,30 @@ pub unsafe extern "win64" fn D3DSetBlobPart(
     part_size: usize,
     new_shader: *mut *mut c_void,
 ) -> HRESULT {
+    if !writable_blob(new_shader) {
+        return E_INVALIDARG;
+    }
     write_null_out(new_shader);
-    if src_data.is_null() || src_size == 0 || new_shader.is_null() {
+    if src_data.is_null()
+        || src_size == 0
+        || src_size > u32::MAX as usize
+        || part_size > u32::MAX as usize
+    {
         return E_INVALIDARG;
     }
     if part_data.is_null() && part_size > 0 {
         return E_INVALIDARG;
     }
-    let input = std::slice::from_raw_parts(src_data as *const u8, src_size);
+    let Some(input) = guest_bytes(src_data, src_size) else {
+        return E_INVALIDARG;
+    };
     let payload = if part_data.is_null() {
         None
     } else {
-        Some(std::slice::from_raw_parts(part_data as *const u8, part_size))
+        let Some(bytes) = guest_bytes(part_data, part_size) else {
+            return E_INVALIDARG;
+        };
+        Some(bytes)
     };
     match dxbc::replace_blob_part(input, part, payload) {
         Ok(rebuilt) => {
@@ -113,12 +289,24 @@ pub unsafe extern "win64" fn D3DDisassemble(
     comments: LPCSTR,
     disassembly: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(disassembly);
-    if src_data.is_null() || src_size == 0 || disassembly.is_null() {
+    if !writable_blob(disassembly) {
         return E_INVALIDARG;
     }
-    let input = std::slice::from_raw_parts(src_data as *const u8, src_size);
-    let comment_str = crate::strings::from_ansi_opt(comments);
+    write_null_out(disassembly);
+    if src_data.is_null() || src_size == 0 {
+        return E_INVALIDARG;
+    }
+    let Some(input) = guest_bytes(src_data, src_size) else {
+        return E_INVALIDARG;
+    };
+    let comment_str = if comments.is_null() {
+        None
+    } else {
+        let Some(comment) = shader_arg(comments, "") else {
+            return E_INVALIDARG;
+        };
+        Some(comment)
+    };
     let Some(text) = reflect::format_disassembly(input, flags, comment_str.as_deref()) else {
         return E_FAIL;
     };
@@ -137,15 +325,24 @@ pub unsafe extern "win64" fn D3DPreprocess(
     code_text: *mut *mut c_void,
     error_msgs: *mut *mut c_void,
 ) -> HRESULT {
+    if (!code_text.is_null() && !writable_blob(code_text))
+        || (!error_msgs.is_null() && !writable_blob(error_msgs))
+    {
+        return E_INVALIDARG;
+    }
     write_null_out(code_text);
     write_null_out(error_msgs);
     if src_data.is_null() || src_size == 0 || code_text.is_null() {
         return E_INVALIDARG;
     }
-    let raw = std::slice::from_raw_parts(src_data as *const u8, src_size);
+    let Some(raw) = guest_bytes(src_data, src_size) else {
+        return E_INVALIDARG;
+    };
     let src_str = String::from_utf8_lossy(raw);
-    let src_name = crate::strings::from_ansi_opt(source_name).unwrap_or_default();
-    let defs = preproc::read_guest_defines(defines);
+    let (Some(src_name), Some(defs)) = (shader_arg(source_name, ""), preproc::read_guest_defines(defines))
+    else {
+        return E_INVALIDARG;
+    };
 
     match preproc::preprocess_hlsl_source(&src_str, &src_name, &defs, include) {
         Ok(expanded) => {
@@ -176,19 +373,27 @@ pub unsafe extern "win64" fn D3DCompile(
     code: *mut *mut c_void,
     error_msgs: *mut *mut c_void,
 ) -> HRESULT {
+    if (!code.is_null() && !writable_blob(code)) || (!error_msgs.is_null() && !writable_blob(error_msgs)) {
+        return E_INVALIDARG;
+    }
     write_null_out(code);
     write_null_out(error_msgs);
     if src_data.is_null() || src_size == 0 || target.is_null() || code.is_null() {
         return E_INVALIDARG;
     }
 
-    let raw = std::slice::from_raw_parts(src_data as *const u8, src_size);
+    let Some(raw) = guest_bytes(src_data, src_size) else {
+        return E_INVALIDARG;
+    };
     let src_str = String::from_utf8_lossy(raw);
-    let src_name = crate::strings::from_ansi_opt(source_name).unwrap_or_default();
-    let entry_str =
-        crate::strings::from_ansi_opt(entrypoint).unwrap_or_else(|| "main".to_string());
-    let target_str = crate::strings::from_ansi(target);
-    let defs = preproc::read_guest_defines(defines);
+    let (Some(src_name), Some(entry_str), Some(target_str), Some(defs)) = (
+        shader_arg(source_name, ""),
+        shader_arg(entrypoint, "main"),
+        shader_arg(target, ""),
+        preproc::read_guest_defines(defines),
+    ) else {
+        return E_INVALIDARG;
+    };
 
     let preprocessed = match preproc::preprocess_hlsl_source(&src_str, &src_name, &defs, include) {
         Ok(s) => s,
@@ -216,6 +421,40 @@ pub unsafe extern "win64" fn D3DCompile(
             E_FAIL
         }
     }
+}
+
+pub unsafe extern "win64" fn D3DCompileFromFile(
+    filename: LPCWSTR,
+    defines: *const c_void,
+    include: *mut c_void,
+    entrypoint: LPCSTR,
+    target: LPCSTR,
+    flags1: u32,
+    flags2: u32,
+    code: *mut *mut c_void,
+    error_msgs: *mut *mut c_void,
+) -> HRESULT {
+    let bytes = match files::ShaderFile::open_read(filename).and_then(|file| file.read()) {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
+    // Our ANSI code page is UTF-8. Pass the guest path to the compiler and
+    // standard include handler, keeping the host mount out of diagnostics.
+    let name = crate::path::absolute(&crate::strings::from_wide(filename));
+    let source_name = reflect::make_cstring(&name);
+    D3DCompile(
+        bytes.as_ptr().cast(),
+        bytes.len(),
+        source_name.as_ptr().cast(),
+        defines,
+        include,
+        entrypoint,
+        target,
+        flags1,
+        flags2,
+        code,
+        error_msgs,
+    )
 }
 
 pub unsafe extern "win64" fn D3DCompile2(
@@ -255,8 +494,11 @@ pub unsafe extern "win64" fn D3DReflect(
     iid: *const u8,
     reflector: *mut *mut c_void,
 ) -> HRESULT {
+    if !writable_blob(reflector) {
+        return E_INVALIDARG;
+    }
     write_null_out(reflector);
-    if src_data.is_null() || src_size == 0 || iid.is_null() || reflector.is_null() {
+    if src_data.is_null() || src_size == 0 || guest_bytes(iid.cast(), 16).is_none() {
         return E_INVALIDARG;
     }
     let Some(req_iid) = Guid::read(iid as *const Guid) else {
@@ -270,7 +512,9 @@ pub unsafe extern "win64" fn D3DReflect(
         return E_NOINTERFACE;
     };
 
-    let bytes = std::slice::from_raw_parts(src_data as *const u8, src_size);
+    let Some(bytes) = guest_bytes(src_data, src_size) else {
+        return E_INVALIDARG;
+    };
     let Some(parsed) = reflect::parse_shader_reflection(bytes) else {
         return E_FAIL;
     };

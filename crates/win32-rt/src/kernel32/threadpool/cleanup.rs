@@ -26,11 +26,16 @@ pub(super) struct Group {
 
 #[derive(Default)]
 pub(super) struct Membership {
+    closing: std::sync::atomic::AtomicBool,
     group: Option<Arc<Group>>,
     cancel_cb: usize,
 }
 
 impl Membership {
+    pub(super) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
     pub(super) unsafe fn from_env(env: *mut c_void) -> Self {
         if env.is_null() {
             return Self::default();
@@ -39,6 +44,7 @@ impl Membership {
         let env = env.cast::<u8>();
         let group = env.add(16).cast::<*const Group>().read_unaligned();
         Self {
+            closing: std::sync::atomic::AtomicBool::new(false),
             group: (!group.is_null()).then(|| clone_arc_from_raw(group)),
             cancel_cb: env.add(24).cast::<usize>().read_unaligned(),
         }
@@ -70,6 +76,15 @@ impl Group {
         // First disarm producers and cancel queued jobs for the entire group. Waiting for
         // one callback here could let pending callbacks on another member start.
         for (&addr, member) in &mut members {
+            // A running callback can rearm its own timer or wait. Stop new
+            // producers before disarming existing ones, even on a non-cancel drain.
+            let membership = match member.kind {
+                Kind::Work | Kind::Simple => &(*(addr as *const TpWork)).membership,
+                Kind::Timer => &(*(addr as *const TpTimer)).membership,
+                Kind::Wait => &(*(addr as *const TpWait)).membership,
+                Kind::Io => &(*(addr as *const TpIo)).membership,
+            };
+            membership.closing.store(true, Ordering::Release);
             match member.kind {
                 Kind::Work | Kind::Simple if cancel != 0 => {
                     let removed = cancel_queued(addr, &(*(addr as *const TpWork)).pending);
@@ -109,6 +124,9 @@ impl Group {
                     let io = &*(addr as *const TpIo);
                     let mut st = io.state.lock().unwrap();
                     st.cancel_waiters += 1;
+                    // Wine ntdll/threadpool.c tp_object_cancel detaches pending
+                    // notifications during shutdown. The underlying I/O continues.
+                    st.pending_io = 0;
                     st.generation = st.generation.wrapping_add(1);
                     st.queued_callbacks = 0;
                     if st.is_idle() {

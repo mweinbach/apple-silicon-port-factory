@@ -2,6 +2,7 @@
 //! presentation clock, and media session).
 //!
 //! Provides real ref-counted COM implementations building on [`crate::misc::mfplat`]:
+//! - `MFCreateSampleCopierMFT` (synchronous video sample and metadata copier)
 //! - `MFCreateTopologyNode` (`IMFTopologyNode` inheriting `IMFAttributes`)
 //! - `MFCreateTopology` (`IMFTopology` inheriting `IMFAttributes` + `IMFCollection`)
 //! - `MFCreateSampleGrabberSinkActivate` (`IMFActivate` -> `IMFMediaSink` + `IMFStreamSink`
@@ -9,6 +10,8 @@
 //! - `MFCreateMediaSession` (`IMFMediaSession` inheriting `IMFMediaEventGenerator` +
 //!   `IMFPresentationClock` + `IMFGetService`)
 
+mod media_helpers;
+mod sample_copier;
 mod sample_grabber;
 mod session;
 pub mod source_reader;
@@ -110,9 +113,39 @@ pub const IID_IMFStreamSink: Guid = guid("0a97b3cf-8e7c-4a3d-8f8c-0c843dc247fb")
 pub const IID_IMFSampleGrabberSinkCallback: Guid = guid("8c7b80bf-ee42-4b59-b1df-55668e1bdca8");
 pub const IID_IMFSampleGrabberSinkCallback2: Guid = guid("ca86aa50-c46e-429e-ab27-16d6ac6844cb");
 
+/// Build the empty collection exposed by mfplat.dll from the same implementation
+/// used by IMFTopology::GetSourceNodeCollection and GetOutputNodeCollection.
+pub(crate) unsafe fn create_collection(out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() {
+        return crate::types::E_POINTER;
+    }
+    out.write_unaligned(topology::create_collection(Vec::new()));
+    crate::types::S_OK
+}
+
 // ============================================================================
 // Win64 Export Facade
 // ============================================================================
+
+pub unsafe extern "win64" fn MFCreateSampleCopierMFT(out: *mut *mut c_void) -> HRESULT {
+    sample_copier::create(out)
+}
+
+pub unsafe extern "win64" fn MFCreateSimpleTypeHandler(out: *mut *mut c_void) -> HRESULT {
+    media_helpers::create_simple_type_handler(out)
+}
+
+pub unsafe extern "win64" fn MFRequireProtectedEnvironment(descriptor: *mut c_void) -> HRESULT {
+    media_helpers::require_protected_environment(descriptor)
+}
+
+pub unsafe extern "win64" fn MFCreateSequencerSegmentOffset(
+    id: u32,
+    offset: i64,
+    variant: *mut u8,
+) -> HRESULT {
+    media_helpers::create_segment_offset(id, offset, variant)
+}
 
 pub unsafe extern "win64" fn MFCreateTopologyNode(
     node_type: u32,

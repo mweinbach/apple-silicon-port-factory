@@ -827,6 +827,23 @@ pub unsafe extern "win64" fn SdbGetStringTagPtr(pdb: HANDLE, tagid: u32) -> LPCW
         .map_or(std::ptr::null(), |p| p.get_string_ptr(tagid))
 }
 
+// Wine 12.0-rc2 dlls/apphelp/apphelp.spec declares the name as a stub.
+// Microsoft Learn SdbGetBinaryTagData specifies a borrowed pointer or NULL.
+// The checked payload stays in the database image until SdbCloseDatabase.
+pub unsafe extern "win64" fn SdbGetBinaryTagData(pdb: HANDLE, tagid: u32) -> *mut c_void {
+    let mut state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(db) = state.pdbs.get_mut(&(pdb as usize)) else {
+        return std::ptr::null_mut();
+    };
+    if db.tag_at(tagid) & TAG_TYPE_MASK != TAG_TYPE_BINARY {
+        return std::ptr::null_mut();
+    }
+    let Some((offset, _, _)) = db.record_bounds(tagid) else {
+        return std::ptr::null_mut();
+    };
+    db.bytes.as_mut_ptr().add(offset).cast()
+}
+
 pub unsafe extern "win64" fn SdbReadBinaryTag(
     pdb: HANDLE,
     tagid: u32,
@@ -1268,6 +1285,32 @@ mod tests {
             assert_eq!(g2, g);
             assert_eq!(SdbIsNullGUID(&Guid::ZERO), TRUE);
             assert_eq!(SdbIsNullGUID(&g), FALSE);
+        }
+    }
+
+    #[test]
+    fn binary_tag_pointer_uses_the_checked_record_extent() {
+        let mut bytes = build_sample_sdb();
+        let binary_id = bytes.len() as u32;
+        bytes.extend_from_slice(&(TAG_TYPE_BINARY | 1).to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 0, 3]);
+        let bad_id = bytes.len() as u32;
+        bytes.extend_from_slice(&(TAG_TYPE_BINARY | 2).to_le_bytes());
+        bytes.extend_from_slice(&100u32.to_le_bytes());
+        let db = PdbData::from_bytes(bytes).unwrap();
+        let h = alloc_handle();
+        apphelp_state().lock().unwrap_or_else(|e| e.into_inner()).pdbs.insert(h, db);
+        let handle = h as HANDLE;
+        unsafe {
+            let data = SdbGetBinaryTagData(handle, binary_id).cast::<u8>();
+            assert!(!data.is_null());
+            assert_eq!(std::slice::from_raw_parts(data, 3), &[1, 0, 3]);
+            assert!(SdbGetBinaryTagData(handle, bad_id).is_null());
+            assert!(SdbGetBinaryTagData(handle, SDB_HEADER_SIZE as u32).is_null());
+            assert!(SdbGetBinaryTagData(handle, u32::MAX).is_null());
+            SdbCloseDatabase(handle);
+            assert!(SdbGetBinaryTagData(handle, binary_id).is_null());
         }
     }
 }

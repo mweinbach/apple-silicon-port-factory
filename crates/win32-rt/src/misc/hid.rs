@@ -29,6 +29,8 @@
 //! ([`parse`]), so `HidP_GetCaps`/`HidP_GetValueCaps` give what Windows
 //! would for the same descriptor.
 
+mod indexed;
+mod keyboard;
 pub mod parse;
 
 use crate::handles::{self, Event, Guarded, KObject, WaitGuard, Waitable};
@@ -37,7 +39,7 @@ use crate::types::*;
 use parse::{Caps, HIDP_FEATURE, HIDP_INPUT, HIDP_OUTPUT};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -102,6 +104,11 @@ pub type SetDone = Box<dyn FnOnce(Result<usize, usize>) + Send>;
 
 /// A platform HID transport. Callbacks run exactly once, on any thread.
 pub trait Backend: Send + Sync {
+    /// Resolve a string descriptor by its transport's actual index. IOHID
+    /// exposes USB's standard string indices on the parent registry entry.
+    fn indexed_string(&self, desc: &DeviceDesc, index: u8) -> Option<String> {
+        indexed::usb_string(desc, index)
+    }
     /// Read a report. `id` is the report ID (0 = unnumbered); the result may
     /// or may not start with the report ID ([`windows_layout`] decides).
     fn get_report(&self, dev: u64, ty: ReportType, id: u8, len: usize, done: GetDone);
@@ -368,6 +375,7 @@ struct Pending {
 struct HState {
     queue: VecDeque<Vec<u8>>,
     max_buffers: usize,
+    config_cookie: u64,
     pending: VecDeque<Pending>,
     next_token: u64,
 }
@@ -377,6 +385,7 @@ impl Default for HState {
         Self {
             queue: VecDeque::new(),
             max_buffers: INPUT_BUFFERS,
+            config_cookie: 0,
             pending: VecDeque::new(),
             next_token: 0,
         }
@@ -801,9 +810,15 @@ fn with_preparsed<R>(pp: *const u8, f: impl FnOnce(&Caps) -> R) -> Option<R> {
     if pp.is_null() {
         return None;
     }
-    if preparsed().lock().unwrap().contains(&(pp as usize)) {
-        let p = unsafe { &*(pp as *const Preparsed) };
-        return Some(f(&p.caps));
+    {
+        let registry = preparsed().lock().unwrap();
+        if registry.contains(&(pp as usize)) {
+            // HidD_FreePreparsedData can run concurrently. Retain the parsed
+            // descriptor before releasing the allocation registry lock.
+            let caps = unsafe { (*pp.cast::<Preparsed>()).caps.clone() };
+            drop(registry);
+            return Some(f(&caps));
+        }
     }
     if (pp as usize) < 0x10000 {
         return None;
@@ -938,6 +953,10 @@ unsafe fn put_string(h: HANDLE, buf: *mut u16, bytes: u32, pick: impl FnOnce(&De
         set_err(err::ERROR_INVALID_HANDLE);
         return 0;
     };
+    if !hh.dev.connected() {
+        set_err(ERROR_DEVICE_NOT_CONNECTED);
+        return 0;
+    }
     let Some(s) = pick(&hh.dev.desc).filter(|s| !s.is_empty()) else {
         set_err(ERROR_GEN_FAILURE);
         return 0;
@@ -946,10 +965,32 @@ unsafe fn put_string(h: HANDLE, buf: *mut u16, bytes: u32, pick: impl FnOnce(&De
         set_err(ERROR_INVALID_USER_BUFFER);
         return 0;
     }
-    let cap = (bytes / 2) as usize;
-    let w: Vec<u16> = s.encode_utf16().take(cap - 1).chain(std::iter::once(0)).collect();
+    // Hidsdi requires the complete, terminated string or no writes. The
+    // length is in bytes and is capped at 4093 by the HID transport.
+    if bytes > 4093 {
+        set_err(ERROR_GEN_FAILURE);
+        return 0;
+    }
+    let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    if w.len() > (bytes / 2) as usize {
+        set_err(err::ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, buf as *mut u8, w.len() * 2);
     1
+}
+
+/// Wine 12.0-rc2 dlls/hid/hid.spec. Never infer an index from a label.
+pub unsafe extern "win64" fn HidD_GetIndexedString(
+    h: HANDLE,
+    index: u32,
+    buf: *mut u16,
+    bytes: u32,
+) -> BOOLEAN {
+    put_string(h, buf, bytes, |desc| {
+        let index = u8::try_from(index).ok().filter(|&index| index != 0)?;
+        backend()?.indexed_string(desc, index)
+    })
 }
 
 pub unsafe extern "win64" fn HidD_GetManufacturerString(h: HANDLE, buf: *mut u16, bytes: u32) -> BOOLEAN {
@@ -985,16 +1026,83 @@ pub unsafe extern "win64" fn HidD_GetNumInputBuffers(h: HANDLE, n: *mut u32) -> 
     1
 }
 
+// HIDD_CONFIGURATION (hidsdi.h, pack 4) is an opaque pointer-sized
+// cookie followed by HID_DRIVER_CONFIG (hidclass.h). Its Size field covers
+// the two ULONGs passed to the HID driver, excluding the user-mode cookie.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+pub struct HidConfiguration {
+    cookie: u64,
+    size: u32,
+    ring_buffer_size: u32,
+}
+const _: () = assert!(std::mem::size_of::<HidConfiguration>() == 16);
+const DRIVER_CONFIG_SIZE: u32 = 8;
+
+pub unsafe extern "win64" fn HidD_GetConfiguration(
+    h: HANDLE,
+    config: *mut HidConfiguration,
+    length: u32,
+) -> BOOLEAN {
+    static NEXT_COOKIE: AtomicU64 = AtomicU64::new(1);
+    let Some(hh) = hid_handle(h) else {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if config.is_null() || length < std::mem::size_of::<HidConfiguration>() as u32 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut st = hh.st.lock().unwrap();
+    if st.config_cookie == 0 {
+        // A client must read the configuration before changing it. Keep the
+        // token opaque and tied to this open file, without exposing a host VA.
+        st.config_cookie = NEXT_COOKIE.fetch_add(1, Ordering::Relaxed);
+    }
+    config.write_unaligned(HidConfiguration {
+        cookie: st.config_cookie,
+        size: DRIVER_CONFIG_SIZE,
+        ring_buffer_size: st.max_buffers as u32,
+    });
+    1
+}
+
+pub unsafe extern "win64" fn HidD_SetConfiguration(
+    h: HANDLE,
+    config: *const HidConfiguration,
+    length: u32,
+) -> BOOLEAN {
+    let Some(hh) = hid_handle(h) else {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if config.is_null() || length < std::mem::size_of::<HidConfiguration>() as u32 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let config = config.read_unaligned();
+    let mut st = hh.st.lock().unwrap();
+    if config.cookie == 0 || config.cookie != st.config_cookie || config.size != DRIVER_CONFIG_SIZE {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    resize_input_buffers(&mut st, config.ring_buffer_size)
+}
+
 pub unsafe extern "win64" fn HidD_SetNumInputBuffers(h: HANDLE, n: u32) -> BOOLEAN {
     let Some(hh) = hid_handle(h) else {
         set_err(err::ERROR_INVALID_HANDLE);
         return 0;
     };
+    let mut st = hh.st.lock().unwrap();
+    resize_input_buffers(&mut st, n)
+}
+
+fn resize_input_buffers(st: &mut HState, n: u32) -> BOOLEAN {
     if !(2..=512).contains(&n) {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let mut st = hh.st.lock().unwrap();
     st.max_buffers = n as usize;
     while st.queue.len() > st.max_buffers {
         st.queue.pop_front();
@@ -1168,7 +1276,9 @@ fn cap_matches(cap: &parse::ValueCap, usage_page: Option<u16>, link_collection: 
             return false;
         }
     }
-    if link_collection != 0 && cap.link_collection != link_collection {
+    // hidpi.h reserves zero for any collection and USHORT_MAX for the root.
+    let link = if link_collection == u16::MAX { 0 } else { link_collection };
+    if link_collection != 0 && cap.link_collection != link {
         return false;
     }
     if let Some(u) = usage {
@@ -1231,6 +1341,53 @@ pub unsafe extern "win64" fn HidP_GetCaps(pp: *const u8, caps: *mut u8) -> NTSTA
         }
         None => HIDP_STATUS_INVALID_PREPARSED_DATA,
     }
+}
+
+/// WDK HIDP_EXTENDED_ATTRIBUTES is packed to 4 bytes, even on Win64.
+/// Data starts at offset 12 and contains variable-length HIDP_UNKNOWN_TOKEN
+/// records. Short buffers receive the prefix that fits, including the total
+/// token count, so the client can allocate and retry.
+pub unsafe extern "win64" fn HidP_GetExtendedAttributes(
+    ty: u32,
+    data_index: u16,
+    pp: *const u8,
+    attributes: *mut u8,
+    length: *mut u32,
+) -> NTSTATUS {
+    let t = ty as usize;
+    if t > HIDP_FEATURE {
+        return HIDP_STATUS_INVALID_REPORT_TYPE;
+    }
+    if length.is_null() || crate::kernel32::memory::inaccessible(length as usize, 4, true).is_some() {
+        return HIDP_STATUS_BUFFER_TOO_SMALL;
+    }
+    with_preparsed(pp, |caps| {
+        let cap = caps.values[t].iter().chain(&caps.buttons[t]).find(|cap| {
+            (cap.data_index_min..=cap.data_index_max).contains(&data_index)
+        });
+        let Some(cap) = cap else { return HIDP_STATUS_DATA_INDEX_NOT_FOUND };
+        let tokens = &cap.unknown_globals;
+        // Global tags C..F are the four reserved tags in a short HID item.
+        let mut encoded = [0u8; 12 + 4 * 8];
+        let required = (12 + tokens.len() * 8).max(16);
+        let capacity = length.read_unaligned() as usize;
+        length.write_unaligned(required as u32);
+        if attributes.is_null() || crate::kernel32::memory::inaccessible(
+            attributes as usize, capacity.min(required), true,
+        ).is_some() {
+            return HIDP_STATUS_BUFFER_TOO_SMALL;
+        }
+        encoded[0] = tokens.len() as u8;
+        if !tokens.is_empty() && capacity >= 12 {
+            encoded[4..12].copy_from_slice(&(attributes.add(12) as u64).to_le_bytes());
+        }
+        for (item, &(prefix, payload)) in encoded[12..].chunks_exact_mut(8).zip(tokens) {
+            item[0] = prefix;
+            item[4..8].copy_from_slice(&payload.to_le_bytes());
+        }
+        std::ptr::copy_nonoverlapping(encoded.as_ptr(), attributes, capacity.min(required));
+        if capacity < required { HIDP_STATUS_BUFFER_TOO_SMALL } else { HIDP_STATUS_SUCCESS }
+    }).unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
 }
 
 unsafe fn get_specific_caps_list(
@@ -1356,6 +1513,74 @@ pub unsafe extern "win64" fn HidP_InitializeReportForID(
     r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
 }
 
+/// A usage list can terminate before its declared capacity. Honor an early
+/// zero even if the next page is inaccessible, without reading past that page.
+unsafe fn read_usage_list(list: *const u16, length: u32) -> Option<Vec<u16>> {
+    let bytes = (length as usize).checked_mul(2)?;
+    let readable = crate::kernel32::memory::inaccessible(list as usize, bytes, false)
+        .map_or(bytes, |end| end.saturating_sub(list as usize));
+    let mut values = Vec::new();
+    for i in 0..readable / 2 {
+        let usage = list.add(i).read_unaligned();
+        if usage == 0 {
+            return Some(values);
+        }
+        values.try_reserve(1).ok()?;
+        values.push(usage);
+    }
+    (readable == bytes).then_some(values)
+}
+
+/// Compare two zero-delimited usage lists as specified by the WDK. Wine
+/// 12.0-rc2's dlls/hid/hid.spec still lists this export as a stub.
+pub unsafe extern "win64" fn HidP_UsageListDifference(
+    previous: *const u16,
+    current: *const u16,
+    breaks: *mut u16,
+    makes: *mut u16,
+    length: u32,
+) -> NTSTATUS {
+    if length == 0 {
+        return HIDP_STATUS_SUCCESS;
+    }
+    const INVALID: NTSTATUS = 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
+    let Some(bytes) = (length as usize).checked_mul(2) else { return INVALID };
+    if previous.is_null() || current.is_null() || breaks.is_null() || makes.is_null()
+        || crate::kernel32::memory::inaccessible(breaks as usize, bytes, true).is_some()
+        || crate::kernel32::memory::inaccessible(makes as usize, bytes, true).is_some()
+    {
+        return INVALID;
+    }
+    // Snapshot both inputs before writing. The caller can alias input and output.
+    let Some(previous) = read_usage_list(previous, length) else { return INVALID };
+    let Some(current) = read_usage_list(current, length) else { return INVALID };
+    for (from, other, out) in [(&previous, &current, breaks), (&current, &previous, makes)] {
+        let present: HashSet<_> = other.iter().copied().collect();
+        let mut written = 0;
+        for &usage in from {
+            if !present.contains(&usage) {
+                out.add(written).write_unaligned(usage);
+                written += 1;
+            }
+        }
+        out.add(written).cast::<u8>().write_bytes(0, 2 * (length as usize - written));
+    }
+    HIDP_STATUS_SUCCESS
+}
+
+/// Win64 entry point from Wine 12.0-rc2 dlls/hid/hid.spec. The implementation
+/// follows the WDK translation contract (upstream returns STATUS_NOT_IMPLEMENTED).
+pub unsafe extern "win64" fn HidP_TranslateUsagesToI8042ScanCodes(
+    changed: *const u16,
+    length: u32,
+    action: u32,
+    modifiers: *mut u32,
+    insert_codes: usize,
+    context: *mut std::ffi::c_void,
+) -> NTSTATUS {
+    keyboard::translate(changed, length, action, modifiers, insert_codes, context)
+}
+
 pub unsafe extern "win64" fn HidP_MaxUsageListLength(ty: u32, usage_page: u16, pp: *const u8) -> u32 {
     let t = ty as usize;
     if t > HIDP_FEATURE {
@@ -1465,6 +1690,146 @@ unsafe fn get_usages_common(
         Some(res) => res,
         None => Err(HIDP_STATUS_INVALID_PREPARSED_DATA),
     }
+}
+
+// Windows 11 hidpi.h calls repeated variable buttons a "button array".
+// A HID Data,Array main item is different: it contains usage selectors.
+// HIDP_BUTTON_ARRAY_DATA has a four-byte stride (USHORT, BOOLEAN, padding).
+const HIDP_STATUS_NOT_BUTTON_ARRAY: NTSTATUS = 0xc011_0021u32 as i32;
+const HIDP_STATUS_DATA_INDEX_OUT_OF_RANGE: NTSTATUS = 0xc011_000eu32 as i32;
+
+unsafe fn button_array(
+    ty: u32,
+    page: u16,
+    collection: u16,
+    usage: u16,
+    pp: *const u8,
+    report: *const u8,
+    length: u32,
+    writable: bool,
+) -> Result<(usize, u16), NTSTATUS> {
+    if ty > HIDP_FEATURE as u32 {
+        return Err(HIDP_STATUS_INVALID_REPORT_TYPE);
+    }
+    with_preparsed(pp, |caps| {
+        if caps.report_len[ty as usize] == 0 {
+            return Err(HIDP_STATUS_REPORT_DOES_NOT_EXIST);
+        }
+        let t = validate_report(caps, ty, length)?;
+        if report.is_null() || crate::kernel32::memory::inaccessible(
+            report as usize, length as usize, writable,
+        ).is_some() {
+            return Err(HIDP_STATUS_INVALID_REPORT_LENGTH);
+        }
+        let id = report.read();
+        let mut status = HIDP_STATUS_USAGE_NOT_FOUND;
+        for cap in caps.buttons[t].iter().chain(&caps.values[t]) {
+            if !cap_matches(cap, Some(page), collection, Some(usage)) {
+                continue;
+            }
+            if cap.report_id != id {
+                if status == HIDP_STATUS_USAGE_NOT_FOUND {
+                    status = HIDP_STATUS_INCOMPATIBLE_REPORT_ID;
+                }
+                continue;
+            }
+            if cap.is_range || cap.is_array || cap.bit_size != 1 || cap.report_count <= 1 {
+                status = HIDP_STATUS_NOT_BUTTON_ARRAY;
+                continue;
+            }
+            let start = cap_bit_origin(cap);
+            if start + cap.report_count as usize > length as usize * 8 {
+                return Err(HIDP_STATUS_INVALID_REPORT_LENGTH);
+            }
+            return Ok((start, cap.report_count));
+        }
+        Err(status)
+    })
+    .unwrap_or(Err(HIDP_STATUS_INVALID_PREPARSED_DATA))
+}
+
+pub unsafe extern "win64" fn HidP_GetButtonArray(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    data: *mut u8,
+    count: *mut u16,
+    pp: *const u8,
+    report: *const u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if count.is_null() || crate::kernel32::memory::inaccessible(count as usize, 2, true).is_some() {
+        return HIDP_STATUS_BUFFER_TOO_SMALL;
+    }
+    let (start, fields) = match button_array(ty, usage_page, link_collection, usage, pp, report, report_len, false) {
+        Ok(range) => range,
+        Err(status) => return status,
+    };
+    let capacity = count.read_unaligned();
+    let mut active = Vec::new();
+    for index in 0..fields {
+        let bit = start + index as usize;
+        if report.add(bit / 8).read() & (1 << (bit & 7)) != 0 {
+            active.push(index);
+        }
+    }
+    count.write_unaligned(active.len() as u16);
+    if active.len() > capacity as usize
+        || (!active.is_empty() && data.is_null())
+        || crate::kernel32::memory::inaccessible(data as usize, active.len() * 4, true).is_some()
+    {
+        return HIDP_STATUS_BUFFER_TOO_SMALL;
+    }
+    for (i, index) in active.into_iter().enumerate() {
+        let item = data.add(i * 4);
+        item.cast::<u16>().write_unaligned(index);
+        item.add(2).write(1);
+    }
+    HIDP_STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn HidP_SetButtonArray(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    data: *const u8,
+    count: u16,
+    pp: *const u8,
+    report: *mut u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if ty != HIDP_OUTPUT as u32 && ty != HIDP_FEATURE as u32 {
+        return HIDP_STATUS_INVALID_REPORT_TYPE;
+    }
+    if count != 0 && (data.is_null()
+        || crate::kernel32::memory::inaccessible(data as usize, count as usize * 4, false).is_some())
+    {
+        return HIDP_STATUS_BUFFER_TOO_SMALL;
+    }
+    let (start, fields) = match button_array(ty, usage_page, link_collection, usage, pp, report, report_len, true) {
+        Ok(range) => range,
+        Err(status) => return status,
+    };
+    // Stage the whole request before updating any report bits. In particular,
+    // a bad final index must not commit a partially changed report.
+    let mut updates = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let item = data.add(i * 4);
+        let index = item.cast::<u16>().read_unaligned();
+        if index >= fields {
+            return HIDP_STATUS_DATA_INDEX_OUT_OF_RANGE;
+        }
+        updates.push((start + index as usize, item.add(2).read() != 0));
+    }
+    for (bit, on) in updates {
+        let byte = report.add(bit / 8);
+        let mask = 1u8 << (bit & 7);
+        let current = byte.read();
+        byte.write(if on { current | mask } else { current & !mask });
+    }
+    HIDP_STATUS_SUCCESS
 }
 
 pub unsafe extern "win64" fn HidP_GetUsages(
@@ -2166,6 +2531,45 @@ pub(crate) mod tests {
     use crate::kernel32::file::{CancelIoEx, CreateFileW, GetOverlappedResult, GetOverlappedResultEx, ReadFile, WriteFile};
     use crate::kernel32::threads::CloseHandle;
 
+    #[test]
+    fn usage_difference_preserves_order_and_stops_at_zero() {
+        unsafe {
+            let mut a = [0xA5u8; 14];
+            let mut b = [0xA5u8; 14];
+            let prev = a.as_mut_ptr().add(1).cast::<u16>();
+            let curr = b.as_mut_ptr().add(1).cast::<u16>();
+            for (i, usage) in [9, 3, 2, 7, 0, 5].into_iter().enumerate() {
+                prev.add(i).write_unaligned(usage);
+            }
+            for (i, usage) in [5, 7, 3, 4, 0, 9].into_iter().enumerate() {
+                curr.add(i).write_unaligned(usage);
+            }
+            assert_eq!(HidP_UsageListDifference(prev, curr, prev, curr, 6), HIDP_STATUS_SUCCESS);
+            assert_eq!(&a, &[0xA5, 9, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xA5]);
+            assert_eq!(&b, &[0xA5, 5, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xA5]);
+
+            let null = std::ptr::null_mut();
+            assert_eq!(HidP_UsageListDifference(null, null, null, null, 0), HIDP_STATUS_SUCCESS);
+            assert!(HidP_UsageListDifference(prev, curr, null, curr, 1) < 0);
+            let before = (a, b);
+            assert!(HidP_UsageListDifference(prev, curr, prev, curr, u32::MAX) < 0);
+            assert!(HidP_UsageListDifference(usize::MAX as *const u16, curr, prev, curr, 2) < 0);
+            assert_eq!((a, b), before);
+            // No terminator when all slots are used.
+            let mut breaks = [0; 2];
+            let mut makes = [0; 2];
+            assert_eq!(
+                HidP_UsageListDifference(prev, curr, breaks.as_mut_ptr(), makes.as_mut_ptr(), 2),
+                HIDP_STATUS_SUCCESS
+            );
+            assert_eq!(breaks, [9, 2]);
+            assert_eq!(makes, [5, 4]);
+            for name in ["HidP_UsageListDifference", "HidP_TranslateUsagesToI8042ScanCodes"] {
+                assert!(crate::lookup("hid.dll", name).is_some());
+            }
+        }
+    }
+
     /// Test backend: features answered from a table, output reports recorded
     /// and completed from another thread after a short delay.
     pub(crate) struct FakeBackend {
@@ -2173,6 +2577,10 @@ pub(crate) mod tests {
     }
 
     impl Backend for FakeBackend {
+        fn indexed_string(&self, desc: &DeviceDesc, index: u8) -> Option<String> {
+            // Intentionally non-sequential indices and no serial descriptor.
+            indexed::select(desc, [Some(7), Some(42), None], index)
+        }
         fn get_report(&self, _dev: u64, ty: ReportType, id: u8, len: usize, done: GetDone) {
             if ty == ReportType::Feature && id == 0x09 {
                 let mut r = vec![0u8; 20];
@@ -2258,6 +2666,28 @@ pub(crate) mod tests {
             assert_eq!(HidD_GetProductString(h, s.as_mut_ptr(), 258), 1);
             assert_eq!(String::from_utf16_lossy(&s[..29]), "DualSense Wireless Controller");
             assert_eq!(HidD_GetSerialNumberString(h, s.as_mut_ptr(), 258), 0);
+            let mut guarded = [0xacu8; 62];
+            let unaligned = guarded.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(HidD_GetProductString(h, unaligned, 59), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(HidD_GetProductString(h, unaligned, 4094), 0);
+            assert_eq!(guarded, [0xac; 62]);
+            assert_eq!(HidD_GetProductString(h, unaligned, 60), 1);
+            assert_eq!((guarded[0], guarded[61]), (0xac, 0xac));
+            assert_eq!(unaligned.add(29).read_unaligned(), 0);
+
+            assert!(crate::lookup("hid.dll", "HidD_GetIndexedString").is_some());
+            let mut label = [0xcdu8; 64];
+            let indexed = label.as_mut_ptr().add(1).cast::<u16>();
+            for index in [0, 1, 2, 3, 256, 298] {
+                assert_eq!(HidD_GetIndexedString(h, index, indexed, 62), 0);
+            }
+            assert_eq!(HidD_GetIndexedString(h, 42, indexed, 6), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(label, [0xcd; 64]);
+            assert_eq!(HidD_GetIndexedString(h, 42, indexed, 62), 1);
+            assert_eq!(crate::strings::read_wide_z(indexed, 31), dev.desc.product.as_deref().unwrap());
+            assert_eq!((label[0], label[63]), (0xcd, 0xcd));
 
             // Overlapped read: pending, then completed by a report from a
             // native thread; the event is set.
@@ -2316,7 +2746,29 @@ pub(crate) mod tests {
             assert_eq!(nbufs, INPUT_BUFFERS as u32);
             assert_eq!(HidD_SetNumInputBuffers(h, 1), 0); // < 2 invalid
             assert_eq!(HidD_SetNumInputBuffers(h, 513), 0); // > 512 invalid
-            assert_eq!(HidD_SetNumInputBuffers(h, 3), 1);
+            for name in ["HidD_GetConfiguration", "HidD_SetConfiguration"] {
+                assert!(crate::lookup("hid.dll", name).is_some(), "{name}");
+            }
+            let mut raw = [0xacu8; 18];
+            let config = raw.as_mut_ptr().add(1).cast::<HidConfiguration>();
+            assert_eq!(HidD_SetConfiguration(h, config, 16), 0); // Get must precede Set.
+            assert_eq!(HidD_GetConfiguration(h, config, 15), 0);
+            assert_eq!(raw, [0xac; 18]);
+            assert_eq!(HidD_GetConfiguration(h, config, 16), 1);
+            let stored = config.read_unaligned();
+            assert_eq!(stored.size, DRIVER_CONFIG_SIZE);
+            assert_eq!(stored.ring_buffer_size, INPUT_BUFFERS as u32);
+            assert_eq!((raw[0], raw[17]), (0xac, 0xac));
+            config.write_unaligned(HidConfiguration { cookie: 0, ..stored });
+            assert_eq!(HidD_SetConfiguration(h, config, 16), 0);
+            config.write_unaligned(HidConfiguration { size: 16, ..stored });
+            assert_eq!(HidD_SetConfiguration(h, config, 16), 0);
+            config.write_unaligned(HidConfiguration { ring_buffer_size: 513, ..stored });
+            assert_eq!(HidD_SetConfiguration(h, config, 16), 0);
+            assert_eq!(HidD_GetNumInputBuffers(h, &mut nbufs), 1);
+            assert_eq!(nbufs, INPUT_BUFFERS as u32);
+            config.write_unaligned(HidConfiguration { ring_buffer_size: 3, ..stored });
+            assert_eq!(HidD_SetConfiguration(h, config, 16), 1);
             assert_eq!(HidD_GetNumInputBuffers(h, &mut nbufs), 1);
             assert_eq!(nbufs, 3);
             for seq in 1u8..=5u8 {
@@ -2331,6 +2783,8 @@ pub(crate) mod tests {
                 assert_eq!(buf[1], expected);
             }
             assert_eq!(HidD_SetNumInputBuffers(h, INPUT_BUFFERS as u32), 1);
+            assert_eq!(HidD_GetConfiguration(h, config, 16), 1);
+            assert_eq!(config.read_unaligned().ring_buffer_size, INPUT_BUFFERS as u32);
 
             // Removal fails pending reads and later requests.
             assert_eq!(ReadFile(h, buf.as_mut_ptr().cast(), 64, &mut got, &mut ov), FALSE);
@@ -2352,6 +2806,126 @@ pub(crate) mod tests {
         let p = Box::into_raw(Box::new(Preparsed { _magic: *b"HidP KDR", caps })) as *mut u8;
         preparsed().lock().unwrap().insert(p as usize);
         p
+    }
+
+    #[test]
+    fn button_arrays_keep_zero_based_indices_and_do_not_touch_adjacent_bits() {
+        for name in ["HidP_GetButtonArray", "HidP_SetButtonArray"] {
+            assert!(crate::lookup("hid.dll", name).is_some());
+        }
+        let descriptor = [
+            0x05, 1, 0x09, 5, 0xa1, 1, // Game Pad
+            0x85, 7, 0x05, 9, 0x75, 1, 0x95, 11,
+            0x09, 1, 0x09, 2, 0x91, 2, // output: one scalar and ten copies of usage 2
+            0x19, 1, 0x29, 2, 0x81, 2, // identical input, declared as a usage range
+            0x09, 3, 0xa1, 2, 0x95, 2, 0x09, 4, 0x91, 2, 0xc0, // nested logical collection
+            0xc0,
+        ];
+        let pp = alloc_test_preparsed(&descriptor);
+        unsafe {
+            let mut report = [7u8, 1, 0xf8];
+            // The guest deliberately supplies both the entries and length unaligned.
+            let mut entries = [0xcc, 0, 0, 1, 0xdd, 9, 0, 1, 0xee, 0xff];
+            let mut len = [0xaau8, 1, 0, 0xbb];
+            let count = len.as_mut_ptr().add(1).cast::<u16>();
+            let data = entries.as_mut_ptr().add(1);
+            let get = |ty, collection, usage, bytes: *const u8, n| {
+                HidP_GetButtonArray(ty, 9, collection, usage, data, count, pp, bytes, n)
+            };
+            let set = |ty, bytes| HidP_SetButtonArray(ty, 9, 0, 2, data, 2, pp, bytes, 3);
+            let wrapped = (usize::MAX - 1) as *mut u8;
+            assert_eq!(set(1, wrapped), HIDP_STATUS_INVALID_REPORT_LENGTH);
+            assert_eq!(
+                HidP_SetButtonArray(1, 9, 0, 2, wrapped, 1, pp, report.as_mut_ptr(), 3),
+                HIDP_STATUS_BUFFER_TOO_SMALL
+            );
+            assert_eq!(report, [7, 1, 0xf8]);
+            assert_eq!(set(0, report.as_mut_ptr()), HIDP_STATUS_INVALID_REPORT_TYPE);
+            assert_eq!(set(2, report.as_mut_ptr()), HIDP_STATUS_REPORT_DOES_NOT_EXIST);
+            assert_eq!(set(1, report.as_mut_ptr()), HIDP_STATUS_SUCCESS);
+            assert_eq!(report, [7, 3, 0xfc]);
+            let before = entries;
+            assert_eq!(get(1, 0, 2, report.as_ptr(), 3), HIDP_STATUS_BUFFER_TOO_SMALL);
+            assert_eq!(len, [0xaa, 2, 0, 0xbb]);
+            assert_eq!(entries, before);
+            data.cast::<u16>().write_unaligned(1);
+            assert_eq!(get(1, u16::MAX, 2, report.as_ptr(), 3), HIDP_STATUS_SUCCESS);
+            assert_eq!(entries, before);
+            assert_eq!(get(0, 0, 2, report.as_ptr(), 3), HIDP_STATUS_SUCCESS);
+            assert_eq!(entries, before);
+            assert_eq!(get(1, 0, 1, report.as_ptr(), 3), HIDP_STATUS_NOT_BUTTON_ARRAY);
+            assert_eq!(get(1, u16::MAX, 4, report.as_ptr(), 3), HIDP_STATUS_USAGE_NOT_FOUND);
+            assert_eq!(get(1, 1, 4, report.as_ptr(), 3), HIDP_STATUS_SUCCESS);
+            assert_eq!(get(1, 0, 2, report.as_ptr(), 2), HIDP_STATUS_INVALID_REPORT_LENGTH);
+            assert_eq!(get(1, 0, 2, [8, 0, 0].as_ptr(), 3), HIDP_STATUS_INCOMPATIBLE_REPORT_ID);
+            data.add(2).write(0);
+            data.add(4).write(10);
+            assert_eq!(set(1, report.as_mut_ptr()), HIDP_STATUS_DATA_INDEX_OUT_OF_RANGE);
+            assert_eq!(report, [7, 3, 0xfc]);
+            data.add(4).write(9);
+            assert_eq!(set(1, report.as_mut_ptr()), HIDP_STATUS_SUCCESS);
+            assert_eq!(report, [7, 1, 0xfc]);
+            assert_eq!(get(1, 0, 2, report.as_ptr(), 3), HIDP_STATUS_SUCCESS);
+            assert_eq!(len, [0xaa, 1, 0, 0xbb]);
+            assert_eq!(&entries[..5], &[0xcc, 9, 0, 1, 0xdd]);
+            assert_ne!(HidD_FreePreparsedData(pp), 0);
+        }
+    }
+
+    #[test]
+    fn extended_attributes_preserve_unknown_globals_and_push_pop() {
+        assert!(crate::lookup("hid.dll", "HidP_GetExtendedAttributes").is_some());
+        let descriptor = [
+            0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, // Generic Desktop / Game Pad
+            0x75, 8, 0x95, 1, 0x09, 0x30, 0x81, 2, // X, no unknowns
+            0xc5, 0x7a, 0xa4, // Global C and PUSH
+            0xd6, 0x34, 0x12, 0x09, 0x31, 0x81, 2, // Global D, then Y
+            0xb4, 0x09, 0x32, 0x81, 2, // POP, then Z
+            0xc7, 1, 2, 3, 4, // replace C with a four-byte value
+            0x05, 9, 0x19, 1, 0x29, 2, 0x75, 1, 0x95, 2, 0x81, 2, // button range
+            0xc0,
+        ];
+        assert!(parse::parse(&[0xfe, 4, 1, 0]).is_err());
+        assert!(parse::parse(&[0x77, 0xff, 0xff, 0xff, 0xff, 0x95, 1, 0x81, 2]).is_err());
+        let pp = alloc_test_preparsed(&descriptor);
+        unsafe {
+            let mut raw = [0xacu8; 30];
+            let mut length_bytes = [0xbdu8; 6];
+            let length = length_bytes.as_mut_ptr().add(1).cast::<u32>();
+            let out = raw.as_mut_ptr().add(1);
+            length.write_unaligned(16);
+            assert_eq!(HidP_GetExtendedAttributes(0, 0, pp, out, length), HIDP_STATUS_SUCCESS);
+            assert_eq!(length.read_unaligned(), 16);
+            assert_eq!(raw[1], 0);
+            assert_eq!(raw[17], 0xac);
+            raw.fill(0xac);
+            assert_eq!(HidP_GetExtendedAttributes(0, 1, pp, out, length), HIDP_STATUS_BUFFER_TOO_SMALL);
+            assert_eq!(length.read_unaligned(), 28);
+            assert_eq!(raw[1], 2);
+            assert_eq!(raw[13], 0xc5);
+            assert_eq!(raw[17], 0xac);
+            assert_eq!(HidP_GetExtendedAttributes(0, 1, pp, out, length), HIDP_STATUS_SUCCESS);
+            assert_eq!(out.add(4).cast::<usize>().read_unaligned(), out.add(12) as usize);
+            assert_eq!(&raw[13..21], &[0xc5, 0, 0, 0, 0x7a, 0, 0, 0]);
+            assert_eq!(&raw[21..29], &[0xd6, 0, 0, 0, 0x34, 0x12, 0, 0]);
+            assert_eq!((raw[0], raw[29]), (0xac, 0xac));
+            assert_eq!((length_bytes[0], length_bytes[5]), (0xbd, 0xbd));
+            assert_eq!(HidP_GetExtendedAttributes(0, 2, pp, out, length), HIDP_STATUS_SUCCESS);
+            assert_eq!(length.read_unaligned(), 20);
+            assert_eq!(raw[1], 1);
+            assert_eq!(raw[13], 0xc5);
+            for index in [3, 4] {
+                assert_eq!(HidP_GetExtendedAttributes(0, index, pp, out, length), HIDP_STATUS_SUCCESS);
+                assert_eq!(&raw[13..21], &[0xc7, 0, 0, 0, 1, 2, 3, 4]);
+            }
+            let before = raw;
+            assert_eq!(HidP_GetExtendedAttributes(0, 5, pp, out, length), HIDP_STATUS_DATA_INDEX_NOT_FOUND);
+            assert_eq!(HidP_GetExtendedAttributes(1, 0, pp, out, length), HIDP_STATUS_DATA_INDEX_NOT_FOUND);
+            assert_eq!(HidP_GetExtendedAttributes(3, 0, pp, out, length), HIDP_STATUS_INVALID_REPORT_TYPE);
+            assert_eq!(HidP_GetExtendedAttributes(0, 0, std::ptr::null(), out, length), HIDP_STATUS_INVALID_PREPARSED_DATA);
+            assert_eq!(raw, before);
+            assert_eq!(HidD_FreePreparsedData(pp), 1);
+        }
     }
 
     #[test]

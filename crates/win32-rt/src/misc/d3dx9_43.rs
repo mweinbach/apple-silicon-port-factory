@@ -8,10 +8,12 @@
 
 pub(crate) mod image;
 pub(crate) mod math;
+mod mesh;
 pub(crate) mod shader;
 
 use crate::com::write_null_out;
 use crate::d3d12::blob;
+use crate::misc::d3d9::D3DVERTEXELEMENT9;
 use crate::types::{BOOL, FALSE, HRESULT, S_OK, TRUE};
 use image::{parse_image_info, read_resource_a, read_resource_w, read_win_file_a, read_win_file_w, D3DERR_INVALIDCALL, D3DXERR_INVALIDDATA, D3DXIMAGE_INFO};
 use math::{D3DVIEWPORT9, D3DXCOLOR, D3DXFLOAT16, D3DXMATRIX, D3DXPLANE, D3DXQUATERNION, D3DXVECTOR2, D3DXVECTOR3, D3DXVECTOR4};
@@ -1155,6 +1157,36 @@ pub unsafe extern "win64" fn D3DXComputeBoundingSphere(
     math::compute_bounding_sphere(first_pos, num_vertices, stride, out_center, out_radius)
 }
 
+// Vertex declarations and flexible vertex formats (Wine 12.0-rc2 mesh.c).
+pub unsafe extern "win64" fn D3DXDeclaratorFromFVF(
+    fvf: u32,
+    decl: *mut D3DVERTEXELEMENT9,
+) -> HRESULT {
+    mesh::from_fvf(fvf, decl)
+}
+
+pub unsafe extern "win64" fn D3DXFVFFromDeclarator(
+    decl: *const D3DVERTEXELEMENT9,
+    fvf: *mut u32,
+) -> HRESULT {
+    mesh::to_fvf(decl, fvf)
+}
+
+pub unsafe extern "win64" fn D3DXGetFVFVertexSize(fvf: u32) -> u32 {
+    mesh::fvf_size(fvf)
+}
+
+pub unsafe extern "win64" fn D3DXGetDeclLength(decl: *const D3DVERTEXELEMENT9) -> u32 {
+    mesh::decl_stats(decl, u32::MAX).0
+}
+
+pub unsafe extern "win64" fn D3DXGetDeclVertexSize(
+    decl: *const D3DVERTEXELEMENT9,
+    stream: u32,
+) -> u32 {
+    mesh::decl_stats(decl, stream).1
+}
+
 // ============================================================================
 // Core, Version, Buffer & Matrix Stack Exports
 // ============================================================================
@@ -2165,6 +2197,11 @@ mod tests {
             "D3DXFloat32To16Array",
             "D3DXFloat16To32Array",
             "D3DXFresnelTerm",
+            "D3DXDeclaratorFromFVF",
+            "D3DXFVFFromDeclarator",
+            "D3DXGetFVFVertexSize",
+            "D3DXGetDeclLength",
+            "D3DXGetDeclVertexSize",
             "D3DXCheckVersion",
             "D3DXCreateBuffer",
             "D3DXCompileShader",

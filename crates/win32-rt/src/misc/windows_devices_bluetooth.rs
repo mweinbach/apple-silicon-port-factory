@@ -7,6 +7,8 @@
 //! - `Windows.Devices.Bluetooth.BluetoothLEDevice` (`IBluetoothLEDeviceStatics`, `IBluetoothLEDevice`, `IGattDeviceService`)
 //! - `Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher` (`IBluetoothLEAdvertisementWatcher`)
 
+mod values;
+
 use crate::com::{
     com_call_add_ref, com_call_release, guid, name_iid, read_guid, register_vtable_once,
     write_null_out, Guid, IID_IActivationFactory, IID_IAgileObject, IID_IInspectable, IID_IUnknown,
@@ -559,15 +561,23 @@ fn create_bt_device(device_id: String, address: u64) -> *mut c_void {
 struct BtDeviceFactoryObj {
     vtbl_factory: *const usize,
     vtbl_statics: *const usize,
+    vtbl_statics2: *const usize,
     refs: AtomicU32,
+    class_name: &'static str,
+    statics_iid: Guid,
+    statics2_iid: Option<Guid>,
 }
 
 static BTD_FACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
 static BTD_STATICS_VTBL: OnceLock<[usize; 10]> = OnceLock::new();
 
 impl BtDeviceFactoryObj {
-    unsafe fn from_statics(p: *mut c_void) -> *mut Self {
-        let off = std::mem::offset_of!(Self, vtbl_statics);
+    unsafe fn from_statics<const SECOND: bool>(p: *mut c_void) -> *mut Self {
+        let off = if SECOND {
+            std::mem::offset_of!(Self, vtbl_statics2)
+        } else {
+            std::mem::offset_of!(Self, vtbl_statics)
+        };
         (p as *mut u8).sub(off) as *mut Self
     }
 }
@@ -580,9 +590,13 @@ unsafe extern "win64" fn btdf_qi(this: *mut BtDeviceFactoryObj, riid: *const Gui
         btdf_add_ref(this);
         std::ptr::write_unaligned(ppv, this as *mut c_void);
         S_OK
-    } else if iid == IID_IBluetoothDeviceStatics {
+    } else if iid == (*this).statics_iid {
         btdf_add_ref(this);
         std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_statics) as *mut c_void);
+        S_OK
+    } else if (*this).statics2_iid == Some(iid) {
+        btdf_add_ref(this);
+        std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_statics2).cast());
         S_OK
     } else { E_NOINTERFACE }
 }
@@ -599,11 +613,15 @@ unsafe extern "win64" fn btdf_release(this: *mut BtDeviceFactoryObj) -> u32 {
         0
     } else { prev - 1 }
 }
-unsafe extern "win64" fn btdf_get_iids(_this: *mut BtDeviceFactoryObj, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
-    write_iids_out(&[IID_IActivationFactory, IID_IBluetoothDeviceStatics], c, i)
+unsafe extern "win64" fn btdf_get_iids(this: *mut BtDeviceFactoryObj, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    if let Some(second) = (*this).statics2_iid {
+        write_iids_out(&[IID_IActivationFactory, (*this).statics_iid, second], c, i)
+    } else {
+        write_iids_out(&[IID_IActivationFactory, (*this).statics_iid], c, i)
+    }
 }
-unsafe extern "win64" fn btdf_get_rcn(_this: *mut BtDeviceFactoryObj, out: *mut usize) -> HRESULT {
-    write_hstring_out(CLASS_BT_DEVICE, out)
+unsafe extern "win64" fn btdf_get_rcn(this: *mut BtDeviceFactoryObj, out: *mut usize) -> HRESULT {
+    write_hstring_out((*this).class_name, out)
 }
 unsafe extern "win64" fn btdf_get_trust(_this: *mut BtDeviceFactoryObj, out: *mut i32) -> HRESULT {
     write_trust_level(out)
@@ -612,19 +630,19 @@ unsafe extern "win64" fn btdf_activate(_this: *mut BtDeviceFactoryObj, out: *mut
     write_null_out(out);
     E_NOTIMPL
 }
-unsafe extern "win64" fn btds_qi(p: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    btdf_qi(BtDeviceFactoryObj::from_statics(p), riid, ppv)
+unsafe extern "win64" fn btds_qi<const SECOND: bool>(p: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    btdf_qi(BtDeviceFactoryObj::from_statics::<SECOND>(p), riid, ppv)
 }
-unsafe extern "win64" fn btds_add_ref(p: *mut c_void) -> u32 { btdf_add_ref(BtDeviceFactoryObj::from_statics(p)) }
-unsafe extern "win64" fn btds_release(p: *mut c_void) -> u32 { btdf_release(BtDeviceFactoryObj::from_statics(p)) }
-unsafe extern "win64" fn btds_get_iids(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
-    btdf_get_iids(BtDeviceFactoryObj::from_statics(p), c, i)
+unsafe extern "win64" fn btds_add_ref<const SECOND: bool>(p: *mut c_void) -> u32 { btdf_add_ref(BtDeviceFactoryObj::from_statics::<SECOND>(p)) }
+unsafe extern "win64" fn btds_release<const SECOND: bool>(p: *mut c_void) -> u32 { btdf_release(BtDeviceFactoryObj::from_statics::<SECOND>(p)) }
+unsafe extern "win64" fn btds_get_iids<const SECOND: bool>(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    btdf_get_iids(BtDeviceFactoryObj::from_statics::<SECOND>(p), c, i)
 }
-unsafe extern "win64" fn btds_get_rcn(p: *mut c_void, out: *mut usize) -> HRESULT {
-    btdf_get_rcn(BtDeviceFactoryObj::from_statics(p), out)
+unsafe extern "win64" fn btds_get_rcn<const SECOND: bool>(p: *mut c_void, out: *mut usize) -> HRESULT {
+    btdf_get_rcn(BtDeviceFactoryObj::from_statics::<SECOND>(p), out)
 }
-unsafe extern "win64" fn btds_get_trust(p: *mut c_void, out: *mut i32) -> HRESULT {
-    btdf_get_trust(BtDeviceFactoryObj::from_statics(p), out)
+unsafe extern "win64" fn btds_get_trust<const SECOND: bool>(p: *mut c_void, out: *mut i32) -> HRESULT {
+    btdf_get_trust(BtDeviceFactoryObj::from_statics::<SECOND>(p), out)
 }
 unsafe extern "win64" fn btds_from_id_async(_p: *mut c_void, id: usize, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() { return E_POINTER; }
@@ -697,12 +715,12 @@ fn btd_factory_vtbl() -> *const usize {
 fn btd_statics_vtbl() -> *const usize {
     register_vtable_once(&BTD_STATICS_VTBL, || {
         [
-            btds_qi as *const () as usize,
-            btds_add_ref as *const () as usize,
-            btds_release as *const () as usize,
-            btds_get_iids as *const () as usize,
-            btds_get_rcn as *const () as usize,
-            btds_get_trust as *const () as usize,
+            btds_qi::<false> as *const () as usize,
+            btds_add_ref::<false> as *const () as usize,
+            btds_release::<false> as *const () as usize,
+            btds_get_iids::<false> as *const () as usize,
+            btds_get_rcn::<false> as *const () as usize,
+            btds_get_trust::<false> as *const () as usize,
             btds_from_id_async as *const () as usize,
             btds_from_hostname_async as *const () as usize,
             btds_from_addr_async as *const () as usize,
@@ -1329,17 +1347,6 @@ pub(crate) unsafe fn try_get_activation_factory(
             btaf_release(obj);
             Some(hr)
         }
-        CLASS_BT_DEVICE => {
-            LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
-            let obj = Box::into_raw(Box::new(BtDeviceFactoryObj {
-                vtbl_factory: btd_factory_vtbl(),
-                vtbl_statics: btd_statics_vtbl(),
-                refs: AtomicU32::new(1),
-            }));
-            let hr = btdf_qi(obj, iid, out);
-            btdf_release(obj);
-            Some(hr)
-        }
         CLASS_BLE_DEVICE => {
             LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
             let obj = Box::into_raw(Box::new(BleDeviceFactoryObj {
@@ -1361,7 +1368,7 @@ pub(crate) unsafe fn try_get_activation_factory(
             advf_release(obj);
             Some(hr)
         }
-        _ => None,
+        _ => values::factory(class_name, iid, out),
     }
 }
 

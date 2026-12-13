@@ -6,6 +6,12 @@
 //! `CloseHandle` / `DuplicateHandle` work uniformly. Overlapped I/O is
 //! completed synchronously (allowed by the API contract: ReadFile returns
 //! TRUE, `OVERLAPPED.Internal*` are filled and `hEvent` is signalled).
+//!
+//! Selected file, search and legacy handle routines adapted from Wine
+//! 12.0-rc2, dlls/{kernel32,kernelbase}/file.c, dlls/kernel32/path.c,
+//! dlls/ntdll/{loader,path}.c (LGPL-2.1-or-later, see LICENSE-LGPL-2.1).
+//! Copyright 1993 John Burton and Erik Bos, 1995-2004 Alexandre Julliard,
+//! 2002 Dmitry Timoshkov for CodeWeavers, 2003 Eric Pouech, 2008 Jeff Zaroyko.
 
 use crate::handles::{self, Event, KObject};
 use crate::kernel32::threadpool::TpIo;
@@ -1065,10 +1071,19 @@ pub unsafe extern "win64" fn ReadConsoleW(h: HANDLE, buf: *mut u16, n: u32, read
     TRUE
 }
 
+// This runtime uses CP_UTF8 for both ACP and OEMCP. The selected mode is
+// still process-wide, observable state even though the byte encodings agree.
+static OEM_FILE_APIS: AtomicBool = AtomicBool::new(false);
+
 pub unsafe extern "win64" fn AreFileApisANSI() -> BOOL {
-    TRUE
+    (!OEM_FILE_APIS.load(Ordering::Relaxed)) as BOOL
 }
-pub unsafe extern "win64" fn SetFileApisToANSI() {}
+pub unsafe extern "win64" fn SetFileApisToANSI() {
+    OEM_FILE_APIS.store(false, Ordering::Relaxed);
+}
+pub unsafe extern "win64" fn SetFileApisToOEM() {
+    OEM_FILE_APIS.store(true, Ordering::Relaxed);
+}
 pub unsafe extern "win64" fn SetHandleCount(n: u32) -> u32 {
     n
 }
@@ -1079,7 +1094,11 @@ pub unsafe extern "win64" fn SetHandleCount(n: u32) -> u32 {
 
 /// Host path for a Windows path, or a Win32 error.
 pub fn host_path(win: &str) -> Result<PathBuf, u32> {
-    path::to_host(win).ok_or(err::ERROR_PATH_NOT_FOUND)
+    path::to_host(win).ok_or_else(|| if path::is_unc_path(win) {
+        53 // ERROR_BAD_NETPATH
+    } else {
+        err::ERROR_PATH_NOT_FOUND
+    })
 }
 
 fn parent_exists(p: &Path) -> bool {
@@ -1094,12 +1113,27 @@ fn not_found_err(p: &Path) -> u32 {
     }
 }
 
-fn is_raw_device(name: &str) -> bool {
-    let n = name.replace('/', "\\");
-    let up = n.to_ascii_uppercase();
-    up.starts_with("\\\\.\\PHYSICALDRIVE")
-        || (up.starts_with("\\\\.\\") && up.len() == 6 && up.as_bytes()[5] == b':')
-        || up.starts_with("\\\\?\\VOLUME{")
+fn is_raw_device(name: &str) -> Result<bool, u32> {
+    let up = name.replace('/', "\\").to_ascii_uppercase();
+    if path::is_volume_guid_path(name) {
+        // Our single synthetic volume identifier cannot resolve a child
+        // path to a specific DOS drive. A device is never a file sink.
+        return if path::normalize(name).eq_ignore_ascii_case(
+            r"\\?\Volume{00000000-0000-0000-0000-000000000001}",
+        ) {
+            Ok(true)
+        } else {
+            Err(err::ERROR_PATH_NOT_FOUND)
+        };
+    }
+    if let Some(number) = up.strip_prefix(r"\\.\PHYSICALDRIVE") {
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(err::ERROR_INVALID_NAME);
+        }
+        return Ok(true);
+    }
+    Ok(up.starts_with(r"\\.\") && up.len() == 6 && up.as_bytes()[4].is_ascii_alphabetic()
+        && up.as_bytes()[5] == b':')
 }
 
 fn null_file() -> File {
@@ -1118,7 +1152,10 @@ fn create_file_inner(name: &str, access: u32, disposition: u32, flags: u32, hand
         return connect_named_pipe_client(&norm, name, access, flags, handle_flags);
     }
 
-    if is_raw_device(name) {
+    if is_raw_device(name)? {
+        if disposition != OPEN_EXISTING {
+            return Err(err::ERROR_ACCESS_DENIED);
+        }
         log::debug!("CreateFile: device handle for {name}");
         let o = FileObj::new(null_file(), FileKind::Device, name.into(), None, access, flags);
         return Ok(handles::insert_with_flags(Arc::new(o), handle_flags));
@@ -1150,7 +1187,8 @@ fn create_file_inner(name: &str, access: u32, disposition: u32, flags: u32, hand
     let mutating_disp = matches!(disposition, CREATE_NEW | CREATE_ALWAYS | TRUNCATE_EXISTING)
         || (disposition == OPEN_ALWAYS && !exists);
     let delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
-    if (mutating_access || mutating_disp || delete_on_close) && path::is_protected_host_write(&host) {
+    let mutating = mutating_access || mutating_disp || delete_on_close;
+    if mutating && path::is_protected_host_open_for_write(&host) {
         return Err(err::ERROR_ACCESS_DENIED);
     }
     if (delete_on_close || (access & DELETE_ACCESS) != 0) && path::is_protected_host_remove_or_rename(&host) {
@@ -1180,7 +1218,9 @@ fn create_file_inner(name: &str, access: u32, disposition: u32, flags: u32, hand
             oo.write(true).create_new(true);
         }
         CREATE_ALWAYS => {
-            oo.write(true).create(true).truncate(true);
+            // Pin the opened descriptor before truncation. Create a missing
+            // leaf exclusively, never through a link appearing after lookup.
+            oo.write(true).create_new(!exists);
         }
         OPEN_EXISTING => {
             if !exists {
@@ -1189,17 +1229,17 @@ fn create_file_inner(name: &str, access: u32, disposition: u32, flags: u32, hand
         }
         OPEN_ALWAYS => {
             if wants_write {
-                oo.create(true);
+                oo.create_new(!exists);
             } else if !exists {
                 // Need write permission on the fd to create; reopen read-only after.
-                File::options().write(true).create(true).truncate(false).open(&host).map_err(|e| io_err(&e))?;
+                File::options().write(true).create_new(true).open(&host).map_err(|e| io_err(&e))?;
             }
         }
         TRUNCATE_EXISTING => {
             if !exists {
                 return Err(not_found_err(&host));
             }
-            oo.write(true).truncate(true);
+            oo.write(true);
         }
         _ => return Err(err::ERROR_INVALID_PARAMETER),
     }
@@ -1211,6 +1251,12 @@ fn create_file_inner(name: &str, access: u32, disposition: u32, flags: u32, hand
         Some(libc::ENOENT) => not_found_err(&host),
         _ => io_err(&e),
     })?;
+    if mutating && path::is_protected_fd(f.as_raw_fd()) {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    if exists && matches!(disposition, CREATE_ALWAYS | TRUNCATE_EXISTING) {
+        f.set_len(0).map_err(|e| io_err(&e))?;
+    }
     let mut o = FileObj::new(f, FileKind::Disk, win, Some(host), access, flags);
     o.append = access & FILE_APPEND_DATA != 0 && access & (FILE_WRITE_DATA | GENERIC_WRITE) == 0;
     let h = handles::insert_with_flags(Arc::new(o), handle_flags);
@@ -1311,6 +1357,185 @@ pub unsafe extern "win64" fn ReOpenFile(h: HANDLE, access: u32, _share: u32, fla
             INVALID_HANDLE_VALUE
         }
     }
+}
+
+// Legacy HFILE calls use signed 32-bit identifiers even on Win64, but share
+// the kernel handle table and file position with ReadFile and WriteFile.
+const OF_CREATE: u32 = 0x1000;
+
+unsafe fn open_hfile(name: LPCSTR, mode: u32, attrs: u32) -> i32 {
+    if name.is_null() || *name == 0 {
+        set_err(err::ERROR_FILE_NOT_FOUND);
+        return -1;
+    }
+    let (access, disposition) = if mode & OF_CREATE != 0 {
+        (GENERIC_READ | GENERIC_WRITE, CREATE_ALWAYS)
+    } else {
+        let access = match mode & 3 {
+            0 => GENERIC_READ,
+            1 => GENERIC_WRITE,
+            2 => GENERIC_READ | GENERIC_WRITE,
+            _ => 0,
+        };
+        (access, OPEN_EXISTING)
+    };
+    let share = match mode & 0x70 {
+        0x10 => 0, // exclusive
+        0x20 => 1, // deny write
+        0x30 => 2, // deny read
+        _ => 3,
+    };
+    let h = CreateFileA(
+        name, access, share, std::ptr::null_mut(), disposition, attrs, std::ptr::null_mut(),
+    );
+    if h != INVALID_HANDLE_VALUE && attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN) != 0
+        && SetFileAttributesA(name, attrs) == FALSE
+    {
+        let error = teb::last_error();
+        super::threads::CloseHandle(h);
+        set_err(error);
+        return -1;
+    }
+    h as i32
+}
+
+pub unsafe extern "win64" fn _lcreat(name: LPCSTR, attrs: i32) -> i32 {
+    open_hfile(name, OF_CREATE, attrs as u32 & 7)
+}
+
+pub unsafe extern "win64" fn _lopen(name: LPCSTR, mode: i32) -> i32 {
+    open_hfile(name, mode as u32 & !OF_CREATE, FILE_ATTRIBUTE_NORMAL)
+}
+
+pub unsafe extern "win64" fn _lclose(h: i32) -> i32 {
+    if super::threads::CloseHandle(h as isize as HANDLE) != FALSE { 0 } else { -1 }
+}
+
+pub unsafe extern "win64" fn _llseek(h: i32, offset: i32, origin: i32) -> i32 {
+    SetFilePointer(h as isize as HANDLE, offset, std::ptr::null_mut(), origin as u32) as i32
+}
+
+pub unsafe extern "win64" fn _lread(h: i32, buf: *mut c_void, count: u32) -> u32 {
+    let mut read = 0;
+    if ReadFile(h as isize as HANDLE, buf, count, &mut read, std::ptr::null_mut()) == FALSE {
+        return u32::MAX;
+    }
+    read
+}
+
+pub unsafe extern "win64" fn _hread(h: i32, buf: *mut c_void, count: i32) -> i32 {
+    if count < 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    _lread(h, buf, count as u32) as i32
+}
+
+pub unsafe extern "win64" fn _lwrite(h: i32, buf: LPCSTR, count: u32) -> u32 {
+    let handle = h as isize as HANDLE;
+    // Unlike WriteFile, a zero-length write truncates or extends the file.
+    if count == 0 {
+        return if SetEndOfFile(handle) == FALSE { u32::MAX } else { 0 };
+    }
+    let mut written = 0;
+    if WriteFile(handle, buf.cast(), count, &mut written, std::ptr::null_mut()) == FALSE {
+        return u32::MAX;
+    }
+    written
+}
+
+pub unsafe extern "win64" fn _hwrite(h: i32, buf: LPCSTR, count: i32) -> i32 {
+    if count < 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    _lwrite(h, buf, count as u32) as i32
+}
+
+pub unsafe extern "win64" fn OpenFile(name: LPCSTR, ofs: *mut u8, mode: u32) -> i32 {
+    const OF_PARSE: u32 = 0x0100;
+    const OF_DELETE: u32 = 0x0200;
+    const OF_VERIFY: u32 = 0x0400;
+    const OF_EXIST: u32 = 0x4000;
+    const OF_REOPEN: u32 = 0x8000;
+    const PATH_LEN: usize = 128;
+    if ofs.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    // OFSTRUCT has a byte-sized length, fixed-disk indicator, three WORDs
+    // (error and cached DOS date/time) and an inline 128-byte ANSI path.
+    *ofs = (8 + PATH_LEN) as u8;
+    let output = ofs.add(8);
+    let error = ofs.add(2).cast::<u16>();
+    error.write_unaligned(0);
+    let fail = |code: u32| {
+        error.write_unaligned(code as u16);
+        set_err(code);
+        -1
+    };
+    let raw = if mode & OF_REOPEN != 0 {
+        let path = crate::strings::read_ansi_bytes_z(output, PATH_LEN);
+        if path.len() == PATH_LEN {
+            return fail(err::ERROR_INVALID_DATA);
+        }
+        String::from_utf8_lossy(&path).into_owned()
+    } else {
+        from_ansi(name)
+    };
+    if raw.is_empty() {
+        return fail(err::ERROR_INVALID_PARAMETER);
+    }
+    let full = full_path_preserving_trailing_sep(&raw);
+    if !write_ansi_buf(&full, output, PATH_LEN).0 {
+        return fail(err::ERROR_INVALID_DATA);
+    }
+    if mode & OF_PARSE != 0 {
+        *ofs.add(1) = (GetDriveTypeA(output) != 2) as u8;
+        return 0;
+    }
+    if mode & OF_CREATE == 0 {
+        let found = match search_file_path(None, &raw, None) {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        };
+        if !write_ansi_buf(&found, output, PATH_LEN).0 {
+            return fail(err::ERROR_INVALID_DATA);
+        }
+        if mode & OF_DELETE != 0 {
+            return if DeleteFileA(output) == FALSE { fail(teb::last_error()) } else { TRUE };
+        }
+    }
+    let h = open_hfile(output, mode, FILE_ATTRIBUTE_NORMAL);
+    if h == -1 {
+        return fail(teb::last_error());
+    }
+    if mode & OF_CREATE == 0 {
+        let mut ft = FILETIME::default();
+        let (mut date, mut time) = (0, 0);
+        if GetFileTime(h as isize as HANDLE, std::ptr::null_mut(), std::ptr::null_mut(), &mut ft) == FALSE
+            || super::time::FileTimeToDosDateTime(&ft, &mut date, &mut time) == FALSE
+        {
+            let code = teb::last_error();
+            _lclose(h);
+            return fail(code);
+        }
+        let old_date = ofs.add(4).cast::<u16>();
+        let old_time = ofs.add(6).cast::<u16>();
+        if mode & (OF_REOPEN | OF_VERIFY) == (OF_REOPEN | OF_VERIFY)
+            && (old_date.read_unaligned() != date || old_time.read_unaligned() != time)
+        {
+            _lclose(h);
+            return fail(err::ERROR_FILE_NOT_FOUND);
+        }
+        old_date.write_unaligned(date);
+        old_time.write_unaligned(time);
+    }
+    if mode & OF_EXIST != 0 {
+        _lclose(h);
+        return TRUE;
+    }
+    h
 }
 
 // ---------------------------------------------------------------------------
@@ -1605,6 +1830,10 @@ pub unsafe extern "win64" fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read:
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
+    if f.kind == FileKind::Device {
+        set_err(err::ERROR_INVALID_FUNCTION);
+        return FALSE;
+    }
     if n > 0 && buf.is_null() {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1841,6 +2070,10 @@ pub unsafe extern "win64" fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, wr
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
+    if f.kind == FileKind::Device {
+        set_err(err::ERROR_INVALID_FUNCTION);
+        return FALSE;
+    }
     if f.is_protected_native() {
         set_err(err::ERROR_ACCESS_DENIED);
         return FALSE;
@@ -1999,6 +2232,10 @@ pub unsafe extern "win64" fn ReadFileEx(
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
+    if f.kind == FileKind::Device {
+        set_err(err::ERROR_INVALID_FUNCTION);
+        return FALSE;
+    }
     let caller = crate::thread::ensure_current_thread_object();
     let caller_tid = teb::thread_id();
 
@@ -2105,6 +2342,10 @@ pub unsafe extern "win64" fn WriteFileEx(
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
+    if f.kind == FileKind::Device {
+        set_err(err::ERROR_INVALID_FUNCTION);
+        return FALSE;
+    }
     if f.is_protected_native() {
         set_err(err::ERROR_ACCESS_DENIED);
         return FALSE;
@@ -3486,6 +3727,17 @@ fn format_final_path(h: HANDLE, flags: u32) -> Result<String, u32> {
     let Some(f) = get_file(h) else {
         return Err(err::ERROR_INVALID_HANDLE);
     };
+    // Mounted shares retain their own UNC volume. A drive GUID identifies
+    // a local volume and cannot represent a UNC share.
+    if let Some((server, share, tail)) = f.win_path.strip_prefix(r"\\").and_then(path::unc_parts) {
+        return match vol {
+            VOLUME_NAME_DOS => Ok(format!(r"\\?\UNC\{server}\{share}{tail}")),
+            VOLUME_NAME_GUID => Err(err::ERROR_PATH_NOT_FOUND),
+            VOLUME_NAME_NT => Ok(path::win32_to_nt_device_path(&f.win_path)),
+            VOLUME_NAME_NONE => Ok(if tail.is_empty() { r"\" } else { tail }.to_string()),
+            _ => unreachable!(),
+        };
+    }
     let s = match vol {
         VOLUME_NAME_DOS => format!("\\\\?\\{}", f.win_path),
         VOLUME_NAME_GUID => {
@@ -3528,7 +3780,7 @@ pub unsafe extern "win64" fn GetFinalPathNameByHandleW(h: HANDLE, buf: *mut u16,
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    std::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
+    std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), buf.cast(), wide.len() * 2);
     std::ptr::write_unaligned(buf.add(wide.len()), 0u16);
     need
 }
@@ -3761,6 +4013,16 @@ const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 4;
 const MOVEFILE_WRITE_THROUGH: u32 = 8;
 
 pub fn move_file(src: &str, dst: &str, flags: u32) -> BOOL {
+    move_file_checked(src, dst, flags, false)
+}
+
+fn move_file_checked(src: &str, dst: &str, flags: u32, has_progress: bool) -> BOOL {
+    // An empty guest path resolves to the current directory in the VFS.
+    // It is never a valid rename operand.
+    if src.is_empty() || dst.is_empty() {
+        set_err(err::ERROR_PATH_NOT_FOUND);
+        return FALSE;
+    }
     let (s, d) = match (host_path(src), host_path(dst)) {
         (Ok(s), Ok(d)) => (s, d),
         (Err(e), _) | (_, Err(e)) => {
@@ -3776,21 +4038,22 @@ pub fn move_file(src: &str, dst: &str, flags: u32) -> BOOL {
         set_err(not_found_err(&s));
         return FALSE;
     }
-    if d.exists() && flags & MOVEFILE_REPLACE_EXISTING == 0 {
+    if d.symlink_metadata().is_ok() && flags & MOVEFILE_REPLACE_EXISTING == 0 {
         set_err(err::ERROR_ALREADY_EXISTS);
         return FALSE;
     }
     let ok = match std::fs::rename(&s, &d) {
         Ok(()) => true,
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) && flags & MOVEFILE_COPY_ALLOWED != 0 => {
-            match std::fs::copy(&s, &d).and_then(|_| std::fs::remove_file(&s)) {
-                Ok(()) => true,
-                Err(e) => {
-                    log::warn!("move_file({src:?} -> {dst:?}) cross-device copy failed: {e}");
-                    set_err(io_err(&e));
-                    false
-                }
+            // As in Wine kernelbase/file.c, only a cross-device move
+            // streams file data. An ordinary rename has no progress callback.
+            if has_progress {
+                set_err(err::ERROR_NOT_SUPPORTED);
+                return FALSE;
             }
+            let result = copy::plain(src, dst, flags & MOVEFILE_REPLACE_EXISTING == 0)
+                .and_then(|()| std::fs::remove_file(&s).map_err(|e| io_err(&e)));
+            copy::report(result) != FALSE
         }
         Err(e) => {
             log::warn!("move_file({src:?} -> {dst:?}) failed: {e}");
@@ -3806,7 +4069,7 @@ pub fn move_file(src: &str, dst: &str, flags: u32) -> BOOL {
     ok as BOOL
 }
 
-fn move_file_ex(src: Option<String>, dst: Option<String>, flags: u32) -> BOOL {
+fn move_file_ex(src: Option<String>, dst: Option<String>, flags: u32, has_progress: bool) -> BOOL {
     let Some(src_s) = src else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -3829,14 +4092,14 @@ fn move_file_ex(src: Option<String>, dst: Option<String>, flags: u32) -> BOOL {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     };
-    move_file(&src_s, &dst_s, flags)
+    move_file_checked(&src_s, &dst_s, flags, has_progress)
 }
 
 pub unsafe extern "win64" fn MoveFileExW(src: LPCWSTR, dst: LPCWSTR, flags: u32) -> BOOL {
-    move_file_ex(from_wide_opt(src), from_wide_opt(dst), flags)
+    move_file_ex(from_wide_opt(src), from_wide_opt(dst), flags, false)
 }
 pub unsafe extern "win64" fn MoveFileExA(src: LPCSTR, dst: LPCSTR, flags: u32) -> BOOL {
-    move_file_ex(from_ansi_opt(src), from_ansi_opt(dst), flags)
+    move_file_ex(from_ansi_opt(src), from_ansi_opt(dst), flags, false)
 }
 pub unsafe extern "win64" fn MoveFileW(src: LPCWSTR, dst: LPCWSTR) -> BOOL {
     move_file(&from_wide(src), &from_wide(dst), MOVEFILE_COPY_ALLOWED)
@@ -3845,64 +4108,55 @@ pub unsafe extern "win64" fn MoveFileA(src: LPCSTR, dst: LPCSTR) -> BOOL {
     move_file(&from_ansi(src), &from_ansi(dst), MOVEFILE_COPY_ALLOWED)
 }
 
+pub unsafe extern "win64" fn MoveFileWithProgressW(
+    src: LPCWSTR, dst: LPCWSTR, progress: *const c_void, _data: LPVOID, flags: u32,
+) -> BOOL {
+    move_file_ex(from_wide_opt(src), from_wide_opt(dst), flags, !progress.is_null())
+}
+pub unsafe extern "win64" fn MoveFileWithProgressA(
+    src: LPCSTR, dst: LPCSTR, progress: *const c_void, _data: LPVOID, flags: u32,
+) -> BOOL {
+    move_file_ex(from_ansi_opt(src), from_ansi_opt(dst), flags, !progress.is_null())
+}
+
+mod copy;
+
 pub unsafe extern "win64" fn CopyFileW(src: LPCWSTR, dst: LPCWSTR, fail_if_exists: BOOL) -> BOOL {
-    let src_s = from_wide(src);
-    let dst_s = from_wide(dst);
-    let (s, d) = match (host_path(&src_s), host_path(&dst_s)) {
-        (Ok(s), Ok(d)) => (s, d),
-        (Err(e), _) | (_, Err(e)) => {
-            set_err(e);
-            return FALSE;
-        }
-    };
-    if path::is_protected_host_write(&d) {
-        set_err(err::ERROR_ACCESS_DENIED);
-        return FALSE;
-    }
-    if fail_if_exists != 0 && d.exists() {
-        set_err(err::ERROR_FILE_EXISTS);
-        return FALSE;
-    }
-    match std::fs::copy(&s, &d) {
-        Ok(_) => TRUE,
-        Err(e) => {
-            log::warn!("CopyFileW({src_s:?} -> {dst_s:?}) failed: {e}");
-            set_err(if e.raw_os_error() == Some(libc::ENOENT) { not_found_err(&s) } else { io_err(&e) });
-            FALSE
-        }
-    }
+    copy::legacy(from_wide_opt(src), from_wide_opt(dst), std::ptr::null(), std::ptr::null(),
+        u32::from(fail_if_exists != FALSE))
 }
 
 pub unsafe extern "win64" fn CopyFileA(src: LPCSTR, dst: LPCSTR, fail_if_exists: BOOL) -> BOOL {
-    let ws = to_wide_z(&from_ansi(src));
-    let wd = to_wide_z(&from_ansi(dst));
-    CopyFileW(ws.as_ptr(), wd.as_ptr(), fail_if_exists)
+    copy::legacy(from_ansi_opt(src), from_ansi_opt(dst), std::ptr::null(), std::ptr::null(),
+        u32::from(fail_if_exists != FALSE))
 }
 
 pub unsafe extern "win64" fn CopyFileExW(
-    src: LPCWSTR,
-    dst: LPCWSTR,
-    _progress_routine: *const c_void,
-    _data: *mut c_void,
-    _cancel: *mut BOOL,
-    copy_flags: u32,
+    src: LPCWSTR, dst: LPCWSTR, progress_routine: *const c_void, _data: LPVOID, cancel: *mut BOOL, copy_flags: u32,
 ) -> BOOL {
-    const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x1;
-    CopyFileW(src, dst, (copy_flags & COPY_FILE_FAIL_IF_EXISTS != 0) as BOOL)
+    copy::legacy(from_wide_opt(src), from_wide_opt(dst), progress_routine, cancel, copy_flags)
+}
+
+pub unsafe extern "win64" fn CopyFileExA(
+    src: LPCSTR, dst: LPCSTR, progress_routine: *const c_void, _data: LPVOID, cancel: *mut BOOL, copy_flags: u32,
+) -> BOOL {
+    copy::legacy(from_ansi_opt(src), from_ansi_opt(dst), progress_routine, cancel, copy_flags)
+}
+
+pub unsafe extern "win64" fn CopyFile2(src: LPCWSTR, dst: LPCWSTR, params: *const c_void) -> HRESULT {
+    copy::extended(src, dst, params)
 }
 
 pub unsafe extern "win64" fn ReplaceFileW(
-    replaced: LPCWSTR,
-    replacement: LPCWSTR,
-    backup: LPCWSTR,
-    _flags: u32,
-    _exclude: *mut c_void,
-    _reserved: *mut c_void,
+    replaced: LPCWSTR, replacement: LPCWSTR, backup: LPCWSTR, flags: u32, _exclude: LPVOID, _reserved: LPVOID,
 ) -> BOOL {
-    if !backup.is_null() {
-        let _ = CopyFileW(replaced, backup, FALSE);
-    }
-    MoveFileExW(replacement, replaced, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)
+    copy::replace(from_wide_opt(replaced), from_wide_opt(replacement), from_wide_opt(backup), flags)
+}
+
+pub unsafe extern "win64" fn ReplaceFileA(
+    replaced: LPCSTR, replacement: LPCSTR, backup: LPCSTR, flags: u32, _exclude: LPVOID, _reserved: LPVOID,
+) -> BOOL {
+    copy::replace(from_ansi_opt(replaced), from_ansi_opt(replacement), from_ansi_opt(backup), flags)
 }
 
 #[derive(Clone, Copy)]
@@ -4493,6 +4747,138 @@ pub unsafe extern "win64" fn CreateSymbolicLinkW(link: LPCWSTR, target: LPCWSTR,
     }
 }
 
+// As for Wine's RtlSetSearchPathMode, a permanent enable is irreversible.
+// Keep executable searches separate from the LoadLibrary directory policy.
+static SEARCH_PATH_MODE: AtomicU8 = AtomicU8::new(0);
+
+fn change_search_mode(mode: &AtomicU8, flags: u32) -> Result<(), u32> {
+    let new = match flags {
+        1 => 1,
+        0x10000 => 0,
+        0x8001 => {
+            mode.store(2, Ordering::Release);
+            return Ok(());
+        }
+        _ => return Err(err::ERROR_INVALID_PARAMETER),
+    };
+    mode.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| (v != 2).then_some(new))
+        .map(|_| ())
+        .map_err(|_| err::ERROR_ACCESS_DENIED)
+}
+
+pub(super) fn set_search_path_mode(flags: u32) -> BOOL {
+    match change_search_mode(&SEARCH_PATH_MODE, flags) {
+        Ok(()) => TRUE,
+        Err(e) => { set_err(e); FALSE }
+    }
+}
+
+fn default_search_path() -> String {
+    let mut paths = Vec::new();
+    if let Some(exe) = crate::try_loader().and_then(|loader| loader.module_path(None)) {
+        if let Some((dir, _)) = exe.rsplit_once(['\\', '/']) {
+            paths.push(dir.to_string());
+        }
+    }
+    let safe = SEARCH_PATH_MODE.load(Ordering::Acquire) != 0;
+    if !safe { paths.push(".".to_string()); }
+    paths.push(super::sysinfo::SYSTEM_DIR.to_string());
+    paths.push(format!("{}\\system", super::sysinfo::WINDOWS_DIR));
+    paths.push(super::sysinfo::WINDOWS_DIR.to_string());
+    if safe { paths.push(".".to_string()); }
+    if let Some(env) = crate::process::get_env("PATH") {
+        paths.push(env);
+    }
+    paths.join(";")
+}
+
+fn search_file_path(paths: Option<&str>, name: &str, ext: Option<&str>) -> Result<String, u32> {
+    if name.trim_start_matches(' ').is_empty() {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    let explicit = name.starts_with(['\\', '/']) || name.as_bytes().get(1) == Some(&b':')
+        || name.starts_with(".\\") || name.starts_with("./")
+        || name.starts_with("..\\") || name.starts_with("../");
+    let paths = paths.filter(|s| !s.is_empty());
+    // RtlDosSearchPath_U checks the entire relative name for a dot. An
+    // explicit filename or the default path only checks its final component.
+    let has_extension = if !explicit && paths.is_some() {
+        name.contains('.')
+    } else {
+        name.rsplit(['\\', '/']).next().unwrap_or("").contains('.')
+    };
+    let ext = if has_extension { "" } else { ext.unwrap_or("") };
+    if explicit {
+        if path::is_unc_path(name) {
+            host_path(name)?;
+        }
+        if win_attrs(name).is_ok() { return Ok(full_path_preserving_trailing_sep(name)); }
+        if !ext.is_empty() {
+            let with_ext = format!("{name}{ext}");
+            if win_attrs(&with_ext).is_ok() { return Ok(full_path_preserving_trailing_sep(&with_ext)); }
+        }
+    } else {
+        let default;
+        let dirs = match paths {
+            Some(p) => p,
+            None => { default = default_search_path(); &default }
+        };
+        for dir in dirs.split_terminator(';') {
+            let sep = if dir.is_empty() || dir.ends_with(['\\', '/']) { "" } else { "\\" };
+            let candidate = format!("{dir}{sep}{name}{ext}");
+            if win_attrs(&candidate).is_ok() {
+                return Ok(full_path_preserving_trailing_sep(&candidate));
+            }
+        }
+    }
+    Err(err::ERROR_FILE_NOT_FOUND)
+}
+
+pub unsafe extern "win64" fn SearchPathW(
+    paths: LPCWSTR, name: LPCWSTR, ext: LPCWSTR, cap: u32, out: LPWSTR, part: *mut LPWSTR,
+) -> u32 {
+    let result = search_file_path(from_wide_opt(paths).as_deref(), &from_wide(name), from_wide_opt(ext).as_deref());
+    match result {
+        Ok(full) => GetFullPathNameW(to_wide_z(&full).as_ptr(), cap, out, part),
+        Err(e) => { set_err(e); 0 }
+    }
+}
+
+pub unsafe extern "win64" fn SearchPathA(
+    paths: LPCSTR, name: LPCSTR, ext: LPCSTR, cap: u32, out: LPSTR, part: *mut LPSTR,
+) -> u32 {
+    let full = match search_file_path(from_ansi_opt(paths).as_deref(), &from_ansi(name), from_ansi_opt(ext).as_deref()) {
+        Ok(p) => p,
+        Err(e) => { set_err(e); return 0; }
+    };
+    if full.encode_utf16().count() >= 260 {
+        set_err(206); // ERROR_FILENAME_EXCED_RANGE
+        return 0;
+    }
+    if cap as usize <= full.len() { return full.len() as u32 + 1; }
+    if out.is_null() { set_err(err::ERROR_INVALID_PARAMETER); return 0; }
+    write_ansi_buf(&full, out, cap as usize);
+    if !part.is_null() {
+        let index = full.rfind('\\').map_or(0, |i| i + 1);
+        part.write_unaligned(out.add(index));
+    }
+    full.len() as u32
+}
+
+fn need_current_dir(name: &str) -> BOOL {
+    (name.contains('\\') || crate::process::get_env("NoDefaultCurrentDirectoryInExePath").is_none()) as BOOL
+}
+
+pub unsafe extern "win64" fn NeedCurrentDirectoryForExePathW(name: LPCWSTR) -> BOOL {
+    if name.is_null() { return TRUE; }
+    need_current_dir(&from_wide(name))
+}
+
+pub unsafe extern "win64" fn NeedCurrentDirectoryForExePathA(name: LPCSTR) -> BOOL {
+    if name.is_null() { return TRUE; }
+    need_current_dir(&from_ansi(name))
+}
+
 fn full_path_preserving_trailing_sep(raw: &str) -> String {
     let trailing = raw.ends_with('\\') || raw.ends_with('/');
     let mut full = path::absolute(raw);
@@ -4521,7 +4907,7 @@ pub unsafe extern "win64" fn GetFullPathNameW(name: LPCWSTR, cap: u32, buf: *mut
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    std::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len());
+    std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), buf.cast::<u8>(), w.len() * 2);
     std::ptr::write_unaligned(buf.add(w.len()), 0u16);
     if !file_part.is_null() {
         let fp = match w.iter().rposition(|&c| c == b'\\' as u16) {
@@ -4562,23 +4948,90 @@ pub unsafe extern "win64" fn GetFullPathNameA(name: LPCSTR, cap: u32, buf: *mut 
     full.len() as u32
 }
 
-pub unsafe extern "win64" fn GetLongPathNameW(short: LPCWSTR, buf: *mut u16, cap: u32) -> u32 {
-    // We never generate 8.3 names; the long name is the input, if it exists.
-    let s = from_wide(short);
-    if let Err(e) = win_attrs(&s) {
-        set_err(e);
-        return 0;
+// This VFS exposes no generated 8.3 aliases (FindFirstFile returns an empty
+// alternate name). Both forms must still validate the backing file. For a
+// legal short component, use the directory's stored case when expanding.
+fn existing_file_name(name: Option<String>, long: bool) -> Result<String, u32> {
+    let name = name.ok_or(err::ERROR_INVALID_PARAMETER)?;
+    if name.is_empty() {
+        return Err(err::ERROR_PATH_NOT_FOUND);
     }
-    let n = s.encode_utf16().count() as u32;
-    if n + 1 > cap {
-        return n + 1;
+    if name.strip_prefix(r"\\?\").unwrap_or(&name).contains(['*', '?']) {
+        return Err(err::ERROR_INVALID_NAME);
     }
-    write_wide_buf(&s, buf, cap as usize);
-    n
+    win_attrs(&name)?;
+    if !long || path::is_unc_path(&name) {
+        return Ok(name);
+    }
+
+    let mut result = String::with_capacity(name.len());
+    let mut offset = 0;
+    for part in name.split_inclusive(['\\', '/']) {
+        let component = part.trim_end_matches(['\\', '/']);
+        let (stem, ext) = component.split_once('.').unwrap_or((component, ""));
+        let mut spelling = None;
+        if (1..=8).contains(&stem.len()) && ext.len() <= 3 && !ext.contains('.')
+            && component.is_ascii() && !component.contains([' ', ':', '*', '?'])
+        {
+            if let Ok(host) = host_path(&name[..offset + component.len()]) {
+                if let Some(parent) = host.parent() {
+                    // Only accept case-equivalent entries. Do not expose a
+                    // symlink target's basename or a host mount directory.
+                    if let Ok(entries) = parent.read_dir() {
+                        for entry in entries.flatten() {
+                            let entry = entry.file_name();
+                            if let Some(candidate) = entry.to_str() {
+                                if candidate == component {
+                                    spelling = None;
+                                    break;
+                                }
+                                if candidate.eq_ignore_ascii_case(component) {
+                                    spelling = Some(candidate.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        result.push_str(spelling.as_deref().unwrap_or(component));
+        result.push_str(&part[component.len()..]);
+        offset += part.len();
+    }
+    Ok(result)
 }
 
-pub unsafe extern "win64" fn GetShortPathNameW(long: LPCWSTR, buf: *mut u16, cap: u32) -> u32 {
-    GetLongPathNameW(long, buf, cap)
+unsafe fn file_name_w(name: LPCWSTR, out: LPWSTR, cap: u32, long: bool) -> u32 {
+    match existing_file_name(from_wide_opt(name), long) {
+        Ok(s) => write_wide_buf(&s, out, cap as usize).1 as u32,
+        Err(e) => {
+            set_err(e);
+            0
+        }
+    }
+}
+
+unsafe fn file_name_a(name: LPCSTR, out: LPSTR, cap: u32, long: bool) -> u32 {
+    match existing_file_name(from_ansi_opt(name), long) {
+        Ok(s) => write_ansi_buf(&s, out, cap as usize).1 as u32,
+        Err(e) => {
+            set_err(e);
+            0
+        }
+    }
+}
+
+pub unsafe extern "win64" fn GetLongPathNameW(short: LPCWSTR, buf: LPWSTR, cap: u32) -> u32 {
+    file_name_w(short, buf, cap, true)
+}
+pub unsafe extern "win64" fn GetLongPathNameA(short: LPCSTR, buf: LPSTR, cap: u32) -> u32 {
+    file_name_a(short, buf, cap, true)
+}
+pub unsafe extern "win64" fn GetShortPathNameW(long: LPCWSTR, buf: LPWSTR, cap: u32) -> u32 {
+    file_name_w(long, buf, cap, false)
+}
+pub unsafe extern "win64" fn GetShortPathNameA(long: LPCSTR, buf: LPSTR, cap: u32) -> u32 {
+    file_name_a(long, buf, cap, false)
 }
 
 pub unsafe extern "win64" fn GetCurrentDirectoryW(cap: u32, buf: *mut u16) -> u32 {
@@ -4633,7 +5086,9 @@ pub fn temp_dir() -> String {
         t.push('\\');
     }
     if let Ok(h) = host_path(&t) {
-        let _ = std::fs::create_dir_all(h);
+        if !h.is_dir() && !path::is_protected_host_open_for_write(&h) {
+            let _ = std::fs::create_dir_all(h);
+        }
     }
     t
 }
@@ -4661,45 +5116,91 @@ pub unsafe extern "win64" fn GetTempPath2W(cap: u32, buf: *mut u16) -> u32 {
     GetTempPathW(cap, buf)
 }
 
-pub unsafe extern "win64" fn GetTempFileNameW(dir: LPCWSTR, prefix: LPCWSTR, unique: u32, out: *mut u16) -> u32 {
-    let d = from_wide(dir);
-    let p: String = from_wide(prefix).chars().take(3).collect();
-    let mut n = if unique != 0 { unique & 0xFFFF } else { (std::process::id() ^ (now_filetime() as u32)) & 0xFFFF };
+pub unsafe extern "win64" fn GetTempPath2A(cap: u32, buf: LPSTR) -> u32 {
+    // Runtime guest processes use the same non-SYSTEM path as GetTempPath.
+    GetTempPathA(cap, buf)
+}
+
+fn temp_file_name(dir: &str, prefix: &str, unique: u32, ansi: bool) -> Result<(u32, String), u32> {
+    const ERROR_DIRECTORY: u32 = 267;
+    const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+    if dir.is_empty() || !host_path(dir).is_ok_and(|host| host.is_dir()) {
+        return Err(ERROR_DIRECTORY);
+    }
+    let mut part = String::new();
+    for c in prefix.chars() {
+        if part.encode_utf16().count() + c.len_utf16() > 3 {
+            break;
+        }
+        if matches!(c, '\\' | '/' | ':') {
+            return Err(err::ERROR_INVALID_NAME);
+        }
+        part.push(c);
+    }
+    // The low sixteen bits select a supplied name. For automatic names
+    // CREATE_NEW arbitrates both inter-thread and inter-process collisions.
+    let supplied = unique & 0xffff;
+    let mut n = if supplied != 0 {
+        supplied
+    } else {
+        (unsafe { super::time::GetTickCount() } & 0xffff).max(1)
+    };
+    let first = n;
     loop {
-        let name = format!("{}\\{}{:X}.tmp", d.trim_end_matches('\\'), p, n);
-        if unique != 0 {
+        let name = format!("{}\\{}{n:X}.tmp", dir.trim_end_matches('\\'), part);
+        if name.encode_utf16().count() >= 260 || (ansi && name.len() >= 260) {
+            return Err(ERROR_FILENAME_EXCED_RANGE);
+        }
+        if supplied != 0 {
+            return Ok((n, name));
+        }
+        match create_file(&name, GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL) {
+            Ok(file) => {
+                handles::close(file);
+                return Ok((n, name));
+            }
+            Err(err::ERROR_FILE_EXISTS | err::ERROR_SHARING_VIOLATION) => {}
+            Err(e) => return Err(e),
+        }
+        n = ((n + 1) & 0xffff).max(1);
+        if n == first {
+            return Err(err::ERROR_FILE_EXISTS);
+        }
+    }
+}
+
+pub unsafe extern "win64" fn GetTempFileNameW(dir: LPCWSTR, prefix: LPCWSTR, unique: u32, out: *mut u16) -> u32 {
+    if dir.is_null() || out.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    match temp_file_name(&from_wide(dir), &from_wide(prefix), unique, false) {
+        Ok((n, name)) => {
             write_wide_buf(&name, out, 260);
-            return n;
+            n
         }
-        if let Ok(h) = host_path(&name) {
-            if File::options().write(true).create_new(true).open(&h).is_ok() {
-                write_wide_buf(&name, out, 260);
-                return n;
-            }
-            if !parent_exists(&h) {
-                set_err(err::ERROR_PATH_NOT_FOUND);
-                return 0;
-            }
-        } else {
-            set_err(err::ERROR_PATH_NOT_FOUND);
-            return 0;
-        }
-        n = (n + 1) & 0xFFFF;
-        if n == 0 {
-            n = 1;
+        Err(e) => {
+            set_err(e);
+            0
         }
     }
 }
 
 pub unsafe extern "win64" fn GetTempFileNameA(dir: LPCSTR, prefix: LPCSTR, unique: u32, out: *mut u8) -> u32 {
-    let d = to_wide_z(&from_ansi(dir));
-    let p = to_wide_z(&from_ansi(prefix));
-    let mut w = [0u16; 260];
-    let r = GetTempFileNameW(d.as_ptr(), p.as_ptr(), unique, w.as_mut_ptr());
-    if r != 0 {
-        write_ansi_buf(&from_wide(w.as_ptr()), out, 260);
+    if dir.is_null() || out.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
     }
-    r
+    match temp_file_name(&from_ansi(dir), &from_ansi(prefix), unique, true) {
+        Ok((n, name)) => {
+            write_ansi_buf(&name, out, 260);
+            n
+        }
+        Err(e) => {
+            set_err(e);
+            0
+        }
+    }
 }
 
 pub unsafe extern "win64" fn GetDiskFreeSpaceExW(dir: LPCWSTR, avail: *mut u64, total: *mut u64, free: *mut u64) -> BOOL {
@@ -7433,7 +7934,7 @@ fn pipe_reactor() -> &'static PipeIoReactor {
 // In-process Named Pipe Registry (`\\.\pipe\<name>` via AF_UNIX socketpair)
 // ---------------------------------------------------------------------------
 
-fn normalize_pipe_name(name: &str) -> Option<String> {
+pub(super) fn normalize_pipe_name(name: &str) -> Option<String> {
     let n = name.replace('/', "\\");
     let lower = n.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("\\\\.\\pipe\\") {
@@ -8313,6 +8814,90 @@ impl KObject for MappingObj {
     }
 }
 
+// Named sections have shared storage and independent per-handle access.
+// DuplicateHandle clones the grant, so opening a writable section for
+// FILE_MAP_READ cannot later produce a shared writable view.
+struct MappingGrant {
+    section: Arc<dyn KObject>,
+    access: u32,
+}
+
+impl KObject for MappingGrant {
+    fn type_name(&self) -> &'static str {
+        self.section.type_name()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn on_handle_open(&self) {
+        self.section.on_handle_open();
+    }
+    fn on_handle_close(&self) {
+        self.section.on_handle_close();
+    }
+    fn has_open_handles(&self) -> bool {
+        self.section.has_open_handles()
+    }
+}
+
+impl std::ops::Deref for MappingGrant {
+    type Target = MappingObj;
+    fn deref(&self) -> &Self::Target {
+        self.section
+            .as_any()
+            .downcast_ref()
+            .expect("validated mapping grant")
+    }
+}
+
+impl MappingGrant {
+    fn from_object(obj: Arc<dyn KObject>) -> Option<Self> {
+        if let Some(grant) = obj.as_any().downcast_ref::<Self>() {
+            Some(Self {
+                section: Arc::clone(&grant.section),
+                access: grant.access,
+            })
+        } else if obj.as_any().is::<MappingObj>() {
+            Some(Self {
+                section: obj,
+                access: u32::MAX,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn get(handle: HANDLE) -> Option<Self> {
+        Self::from_object(handles::get(handle)?)
+    }
+
+    fn allows(&self, shared_write: bool, execute: bool) -> bool {
+        let data_access = if shared_write {
+            FILE_MAP_WRITE
+        } else {
+            FILE_MAP_READ
+        };
+        self.access & data_access != 0
+            && (!shared_write || self.writable)
+            && (!execute
+                || (self.exec && self.access & (FILE_MAP_EXECUTE | SECTION_MAP_EXECUTE) != 0))
+    }
+}
+
+pub(super) fn duplicate_mapping_grant(
+    obj: Arc<dyn KObject>,
+    desired: u32,
+) -> Result<Arc<dyn KObject>, super::threads::DuplicateError> {
+    let Some(mut grant) = MappingGrant::from_object(Arc::clone(&obj)) else {
+        return Ok(obj);
+    };
+    if desired & !grant.access != 0 {
+        return Err(super::threads::DuplicateError::AccessDenied);
+    }
+    grant.access = desired;
+    Ok(Arc::new(grant))
+}
+
 #[derive(Clone)]
 struct MappedView {
     len: usize,
@@ -8346,7 +8931,7 @@ fn anon_backing(size: u64) -> std::io::Result<File> {
 }
 
 pub fn mapping_size(h: HANDLE) -> Option<u64> {
-    handles::get_as::<MappingObj>(h).map(|m| m.size)
+    MappingGrant::get(h).map(|m| m.size)
 }
 
 pub unsafe fn create_mapping(h: HANDLE, protect: u32, size: u64, name: Option<String>) -> HANDLE {
@@ -8392,9 +8977,23 @@ pub unsafe fn create_mapping(h: HANDLE, protect: u32, size: u64, name: Option<St
             set_err(err::ERROR_ACCESS_DENIED);
             return std::ptr::null_mut();
         }
-        let cur = f.file().metadata().map(|m| m.len()).unwrap_or(0);
-        if size > cur && writable {
-            let _ = f.file().set_len(size);
+        let cur = match f.file().metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(e) => {
+                set_err(io_err(&e));
+                return std::ptr::null_mut();
+            }
+        };
+        // Mapping past EOF without extending the file causes SIGBUS on access.
+        if size > cur {
+            if !writable {
+                set_err(err::ERROR_ACCESS_DENIED);
+                return std::ptr::null_mut();
+            }
+            if let Err(e) = f.file().set_len(size) {
+                set_err(io_err(&e));
+                return std::ptr::null_mut();
+            }
         }
         let dup = match f.file().try_clone() {
             Ok(d) => d,
@@ -8445,15 +9044,34 @@ pub unsafe fn create_mapping(h: HANDLE, protect: u32, size: u64, name: Option<St
     handles::insert(obj)
 }
 
-pub unsafe extern "win64" fn CreateFileMappingW(h: HANDLE, _sec: *mut c_void, protect: u32, hi: u32, lo: u32, name: LPCWSTR) -> HANDLE {
-    create_mapping(h, protect, ((hi as u64) << 32) | lo as u64, from_wide_opt(name))
+// Wine 12.0-rc2 dlls/kernelbase/{sync,memory}.c, Copyright 1997, 1998
+// Alexandre Julliard, LGPL-2.1-or-later. All NUMA preferences can fall back
+// to the single guest node. Mapping names and backing storage remain shared.
+unsafe fn create_mapping_with_security(
+    h: HANDLE, sec: LPVOID, protect: u32, size: u64, name: Option<String>,
+) -> HANDLE {
+    let flags = sec_attr_inherit_flags(sec);
+    let result = create_mapping(h, protect, size, name);
+    if !result.is_null() && flags != 0 {
+        handles::set_flags(result, handles::HANDLE_FLAG_INHERIT, flags);
+    }
+    result
 }
-pub unsafe extern "win64" fn CreateFileMappingA(h: HANDLE, _sec: *mut c_void, protect: u32, hi: u32, lo: u32, name: LPCSTR) -> HANDLE {
-    create_mapping(h, protect, ((hi as u64) << 32) | lo as u64, from_ansi_opt(name))
+
+pub unsafe extern "win64" fn CreateFileMappingW(h: HANDLE, sec: LPVOID, protect: u32, hi: u32, lo: u32, name: LPCWSTR) -> HANDLE {
+    create_mapping_with_security(h, sec, protect, ((hi as u64) << 32) | lo as u64, from_wide_opt(name))
+}
+pub unsafe extern "win64" fn CreateFileMappingA(h: HANDLE, sec: LPVOID, protect: u32, hi: u32, lo: u32, name: LPCSTR) -> HANDLE {
+    create_mapping_with_security(h, sec, protect, ((hi as u64) << 32) | lo as u64, from_ansi_opt(name))
+}
+pub unsafe extern "win64" fn CreateFileMappingNumaW(
+    h: HANDLE, sec: LPVOID, protect: u32, hi: u32, lo: u32, name: LPCWSTR, _preferred_node: u32,
+) -> HANDLE {
+    CreateFileMappingW(h, sec, protect, hi, lo, name)
 }
 pub unsafe extern "win64" fn CreateFileMapping2(
     h: HANDLE,
-    _sec: *mut c_void,
+    sec: *mut c_void,
     _desired_access: u32,
     page_protect: u32,
     _alloc_attrs: u32,
@@ -8462,25 +9080,28 @@ pub unsafe extern "win64" fn CreateFileMapping2(
     _ext: *mut c_void,
     _ext_count: u32,
 ) -> HANDLE {
-    create_mapping(h, page_protect, max_size, from_wide_opt(name))
+    create_mapping_with_security(h, sec, page_protect, max_size, from_wide_opt(name))
 }
 pub unsafe extern "win64" fn CreateFileMappingFromApp(
     h: HANDLE,
-    _sec: *mut c_void,
+    sec: *mut c_void,
     page_protect: u32,
     max_size: u64,
     name: LPCWSTR,
 ) -> HANDLE {
-    create_mapping(h, page_protect, max_size, from_wide_opt(name))
+    create_mapping_with_security(h, sec, page_protect, max_size, from_wide_opt(name))
 }
-pub unsafe extern "win64" fn OpenFileMappingW(_access: u32, _inherit: BOOL, name: LPCWSTR) -> HANDLE {
-    open_mapping(from_wide_opt(name))
+pub unsafe extern "win64" fn OpenFileMappingW(access: u32, inherit: BOOL, name: LPCWSTR) -> HANDLE {
+    open_mapping(from_wide_opt(name), access, inherit)
 }
-pub unsafe extern "win64" fn OpenFileMappingA(_access: u32, _inherit: BOOL, name: LPCSTR) -> HANDLE {
-    open_mapping(from_ansi_opt(name))
+pub unsafe extern "win64" fn OpenFileMappingA(access: u32, inherit: BOOL, name: LPCSTR) -> HANDLE {
+    open_mapping(from_ansi_opt(name), access, inherit)
+}
+pub unsafe extern "win64" fn OpenFileMappingFromApp(access: u32, inherit: BOOL, name: LPCWSTR) -> HANDLE {
+    OpenFileMappingW(access, inherit, name)
 }
 
-fn open_mapping(name: Option<String>) -> HANDLE {
+fn open_mapping(name: Option<String>, access: u32, inherit: BOOL) -> HANDLE {
     let Some(n) = name.filter(|s| !s.is_empty()) else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
@@ -8488,8 +9109,15 @@ fn open_mapping(name: Option<String>) -> HANDLE {
     let mut names = crate::thread::defer_lock(handles::named_objects());
     if let Some(o) = names.get(&n) {
         if o.has_open_handles() {
-            if o.as_any().is::<MappingObj>() {
-                return handles::insert(o.clone());
+            if let Some(mapping) = o.as_any().downcast_ref::<MappingObj>() {
+                if access & FILE_MAP_WRITE != 0 && !mapping.writable {
+                    set_err(err::ERROR_ACCESS_DENIED);
+                    return std::ptr::null_mut();
+                }
+                let flags = if inherit != 0 { handles::HANDLE_FLAG_INHERIT } else { 0 };
+                let access = if access == FILE_MAP_COPY { FILE_MAP_READ } else { access };
+                let grant = Arc::new(MappingGrant { section: Arc::clone(o), access });
+                return handles::insert_with_flags(grant, flags);
             }
             drop(names);
             set_err(err::ERROR_INVALID_HANDLE);
@@ -8504,21 +9132,24 @@ fn open_mapping(name: Option<String>) -> HANDLE {
 
 const FILE_MAP_COPY: u32 = 0x1;
 const FILE_MAP_WRITE: u32 = 0x2;
+const FILE_MAP_READ: u32 = 0x4;
+const SECTION_MAP_EXECUTE: u32 = 0x8;
 const FILE_MAP_EXECUTE: u32 = 0x20;
 
 pub unsafe fn map_view(h: HANDLE, access: u32, offset: u64, bytes: usize, at: usize) -> *mut c_void {
-    let Some(m) = handles::get_as::<MappingObj>(h) else {
+    let Some(m) = MappingGrant::get(h) else {
         set_err(err::ERROR_INVALID_HANDLE);
         return std::ptr::null_mut();
     };
-    if offset > m.size {
+    if offset >= m.size || bytes as u64 > m.size - offset {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
     let len = if bytes == 0 { (m.size - offset) as usize } else { bytes };
-    let copy = access & FILE_MAP_COPY != 0;
+    // FILE_MAP_ALL_ACCESS also carries bit 0, but requests a shared view.
+    let copy = access & !FILE_MAP_EXECUTE == FILE_MAP_COPY;
     let write = access & FILE_MAP_WRITE != 0 || copy;
-    if write && !m.writable && !copy {
+    if !m.allows(write && !copy, access & FILE_MAP_EXECUTE != 0) {
         set_err(err::ERROR_ACCESS_DENIED);
         return std::ptr::null_mut();
     }
@@ -8531,10 +9162,17 @@ pub unsafe fn map_view(h: HANDLE, access: u32, offset: u64, bytes: usize, at: us
     if is_exec_view {
         prot |= libc::PROT_EXEC;
     }
-    let flags = if copy { libc::MAP_PRIVATE } else { libc::MAP_SHARED } | if at != 0 { libc::MAP_FIXED } else { 0 };
+    // An explicit address must be free. MAP_FIXED would silently replace
+    // an existing mapping, including unrelated host-owned memory.
+    let flags = if copy { libc::MAP_PRIVATE } else { libc::MAP_SHARED };
     let p = libc::mmap(at as *mut c_void, len, prot, flags, m.file.as_raw_fd(), offset as i64);
     if p == libc::MAP_FAILED {
         set_err(errno_to_win32(last_errno()));
+        return std::ptr::null_mut();
+    }
+    if at != 0 && p as usize != at {
+        libc::munmap(p, len);
+        set_err(err::ERROR_INVALID_ADDRESS);
         return std::ptr::null_mut();
     }
     let win_prot = match (is_exec_view, write, copy) {
@@ -8557,6 +9195,11 @@ pub unsafe extern "win64" fn MapViewOfFile(h: HANDLE, access: u32, hi: u32, lo: 
 pub unsafe extern "win64" fn MapViewOfFileEx(h: HANDLE, access: u32, hi: u32, lo: u32, bytes: usize, at: *mut c_void) -> *mut c_void {
     map_view(h, access, ((hi as u64) << 32) | lo as u64, bytes, at as usize)
 }
+pub unsafe extern "win64" fn MapViewOfFileExNuma(
+    h: HANDLE, access: u32, hi: u32, lo: u32, bytes: usize, at: LPVOID, _preferred_node: u32,
+) -> LPVOID {
+    MapViewOfFileEx(h, access, hi, lo, bytes, at)
+}
 pub unsafe extern "win64" fn MapViewOfFileFromApp(h: HANDLE, access: u32, offset: u64, bytes: usize) -> *mut c_void {
     map_view(h, access, offset, bytes, 0)
 }
@@ -8566,7 +9209,7 @@ pub unsafe extern "win64" fn MapViewOfFile3(
     base_address: *mut c_void,
     offset: u64,
     view_size: usize,
-    _alloc_type: u32,
+    alloc_type: u32,
     page_protect: u32,
     _ext: *mut c_void,
     _ext_count: u32,
@@ -8587,19 +9230,29 @@ pub unsafe extern "win64" fn MapViewOfFile3(
         }
         return std::ptr::null_mut();
     }
-    let Some(m) = handles::get_as::<MappingObj>(h) else {
+    let Some(m) = MappingGrant::get(h) else {
         set_err(err::ERROR_INVALID_HANDLE);
         return std::ptr::null_mut();
     };
-    if offset > m.size {
+    if alloc_type & super::memory::MEM_REPLACE_PLACEHOLDER != 0 {
+        // Only a proven, exact placeholder reservation may be replaced with
+        // MAP_FIXED. Never overwrite an arbitrary caller-supplied mapping.
+        set_err(err::ERROR_NOT_SUPPORTED);
+        return std::ptr::null_mut();
+    }
+    if offset >= m.size || view_size as u64 > m.size - offset {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
     let len = if view_size == 0 { (m.size - offset) as usize } else { view_size };
+    if let Err(e) = super::memory::validate_page_prot(page_protect) {
+        set_err(e);
+        return std::ptr::null_mut();
+    }
     let prot_byte = page_protect & 0xFF;
     let copy = matches!(prot_byte, 0x08 | 0x80);
     let write = matches!(prot_byte, 0x04 | 0x08 | 0x40 | 0x80);
-    if write && !m.writable && !copy {
+    if !m.allows(write && !copy, prot_byte & 0xf0 != 0) {
         set_err(err::ERROR_ACCESS_DENIED);
         return std::ptr::null_mut();
     }
@@ -8607,13 +9260,18 @@ pub unsafe extern "win64" fn MapViewOfFile3(
     #[cfg(not(target_arch = "x86_64"))]
     let host_prot = host_prot & !libc::PROT_EXEC;
     let at = base_address as usize;
-    let flags = (if copy { libc::MAP_PRIVATE } else { libc::MAP_SHARED }) | if at != 0 { libc::MAP_FIXED } else { 0 };
+    let flags = if copy { libc::MAP_PRIVATE } else { libc::MAP_SHARED };
     let p = libc::mmap(at as *mut c_void, len, host_prot, flags, m.file.as_raw_fd(), offset as i64);
     if p == libc::MAP_FAILED {
         set_err(errno_to_win32(last_errno()));
         return std::ptr::null_mut();
     }
     let addr = p as usize;
+    if at != 0 && addr != at {
+        libc::munmap(p, len);
+        set_err(err::ERROR_INVALID_ADDRESS);
+        return std::ptr::null_mut();
+    }
     crate::kernel32::memory::register_mapped_view(addr, len, page_protect);
     views().lock().unwrap().insert(addr, MappedView { len, win_path: m.win_path.clone() });
     p
@@ -8646,34 +9304,26 @@ pub unsafe extern "win64" fn UnmapViewOfFile(p: *const c_void) -> BOOL {
         }
     }
 }
-pub unsafe extern "win64" fn UnmapViewOfFile2(_proc: HANDLE, p: *const c_void, f: u32) -> BOOL {
+pub unsafe extern "win64" fn UnmapViewOfFile2(process: HANDLE, p: *const c_void, f: u32) -> BOOL {
+    if let Err(e) = super::memory::check_vm_process_handle(process) {
+        set_err(e.to_win32());
+        return FALSE;
+    }
     UnmapViewOfFileEx(p, f)
 }
 pub unsafe extern "win64" fn UnmapViewOfFileEx(p: *const c_void, f: u32) -> BOOL {
-    let addr = p as usize;
-    let view = views().lock().unwrap().remove(&addr);
-    match view {
-        Some(v) => {
-            if f & crate::kernel32::memory::MEM_PRESERVE_PLACEHOLDER != 0 {
-                // Replace the mapped view with a reserved placeholder again.
-                let _ = libc::mmap(
-                    addr as *mut c_void,
-                    v.len,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
-                    -1,
-                    0,
-                );
-            } else {
-                libc::munmap(p as *mut c_void, v.len);
-            }
-            TRUE
-        }
-        None => {
-            set_err(err::ERROR_INVALID_ADDRESS);
-            FALSE
-        }
+    // Wine 12 dlls/ntdll/unix/virtual.c, NtUnmapViewOfSectionEx. Transient
+    // boost is a hint. No current view can have replaced a placeholder.
+    const MEM_UNMAP_WITH_TRANSIENT_BOOST: u32 = 1;
+    if f & !(MEM_UNMAP_WITH_TRANSIENT_BOOST | super::memory::MEM_PRESERVE_PLACEHOLDER) != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
+    if f & super::memory::MEM_PRESERVE_PLACEHOLDER != 0 {
+        set_err(err::ERROR_INVALID_ADDRESS);
+        return FALSE;
+    }
+    UnmapViewOfFile(p)
 }
 pub unsafe extern "win64" fn FlushViewOfFile(p: *const c_void, n: usize) -> BOOL {
     let len = if n == 0 { views().lock().unwrap().get(&(p as usize)).map(|v| v.len).unwrap_or(0) } else { n };
@@ -9713,6 +10363,203 @@ fn fail_not_supported() -> BOOL {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_and_short_path_forms_measure_actual_names_and_preserve_short_buffers() {
+        let dir = std::env::temp_dir().join(format!("port-path-forms-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Mixed.TxT");
+        std::fs::write(&file, b"x").unwrap();
+        let _mount = path::tests::scoped_mount_for_test(r"Q:\test-path-forms", &dir);
+        let narrow = b"Q:\\test-path-forms\\mixed.txt\0";
+        let expected = b"Q:\\test-path-forms\\Mixed.TxT\0";
+        let mut out = [0xefu8; 130];
+        unsafe {
+            assert_eq!(GetLongPathNameA(narrow.as_ptr(), std::ptr::null_mut(), 0), expected.len() as u32);
+            assert_eq!(GetLongPathNameA(narrow.as_ptr(), out.as_mut_ptr(), 2), expected.len() as u32);
+            assert_eq!(out[0], 0xef);
+            assert_eq!(GetLongPathNameA(narrow.as_ptr(), out.as_mut_ptr(), 130), expected.len() as u32 - 1);
+            assert_eq!(&out[..expected.len()], expected);
+            assert_eq!(GetShortPathNameA(out.as_ptr(), out.as_mut_ptr(), 130), expected.len() as u32 - 1);
+            assert_eq!(&out[..expected.len()], expected);
+            let wide = to_wide_z(r"Q:\test-path-forms\mixed.txt");
+            let odd = out.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(GetLongPathNameW(wide.as_ptr(), odd, 64), expected.len() as u32 - 1);
+            assert_eq!(from_wide(odd), r"Q:\test-path-forms\Mixed.TxT");
+            assert_eq!(GetShortPathNameA(std::ptr::null(), out.as_mut_ptr(), 130), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(GetLongPathNameA(b"\0".as_ptr(), out.as_mut_ptr(), 130), 0);
+            assert_eq!(teb::last_error(), err::ERROR_PATH_NOT_FOUND);
+            assert_eq!(GetShortPathNameA(b"Q:\\test-path-forms\\*.txt\0".as_ptr(), out.as_mut_ptr(), 130), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_NAME);
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn volume_guid_children_and_invalid_device_suffixes_never_become_null_sinks() {
+        for name in [
+            r"\\?\Volume{00000000-0000-0000-0000-000000000001}\file.bin",
+            r"\??\Volume{00000000-0000-0000-0000-000000000001}\NUL",
+            r"\\.\Volume{unknown}\file.bin",
+            r"\\.\PhysicalDrive0\file.bin",
+            r"\\.\PhysicalDrive1extra",
+        ] {
+            assert!(create_file(name, GENERIC_WRITE, CREATE_ALWAYS, 0).is_err(), "{name}");
+        }
+        let raw = create_file(r"\\.\PhysicalDrive0", 0, OPEN_EXISTING, 0).unwrap();
+        let mut count = 7u32;
+        unsafe {
+            assert_eq!(WriteFile(raw, b"x".as_ptr().cast(), 1, &mut count, std::ptr::null_mut()), FALSE);
+            assert_eq!((count, teb::last_error()), (0, err::ERROR_INVALID_FUNCTION));
+        }
+        handles::close(raw);
+    }
+
+    #[test]
+    fn final_path_retains_a_mounted_unc_volume() {
+        let dir = std::env::temp_dir().join(format!("port-final-share-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.txt");
+        std::fs::write(&file, b"ok").unwrap();
+        let _mount = path::tests::scoped_mount_for_test(r"\\port-final\share", &dir);
+        let h = create_file(r"\\?\UNC\port-final\share\data.txt", GENERIC_READ, OPEN_EXISTING, 0).unwrap();
+        let mut output = [0xbbu8; 258];
+        let odd = unsafe { output.as_mut_ptr().add(1).cast::<u16>() };
+        for (flags, expected) in [
+            (0, r"\\?\UNC\port-final\share\data.txt"),
+            (2, r"\Device\Mup\port-final\share\data.txt"),
+            (4, r"\data.txt"),
+        ] {
+            let n = unsafe { GetFinalPathNameByHandleW(h, odd, 128, flags) };
+            assert_eq!(n as usize, expected.encode_utf16().count());
+            assert_eq!(unsafe { from_wide(odd) }, expected);
+            assert_eq!((output[0], output[257]), (0xbb, 0xbb));
+        }
+        assert_eq!(unsafe { GetFinalPathNameByHandleW(h, odd, 128, 1) }, 0);
+        assert_eq!(teb::last_error(), err::ERROR_PATH_NOT_FOUND);
+        handles::close(h);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn creating_guest_files_fails_before_writing_through_unresolved_links() {
+        let dir = std::env::temp_dir().join(format!("port-open-sentinel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _mount = path::tests::scoped_mount_for_test(r"Q:\open-sentinel", &dir);
+        let _guard = path::tests::snapshot_protected_native_for_test();
+        let target = dir.join("protected-target.txt");
+        let link = dir.join("alias.txt");
+        let source = dir.join("source.txt");
+        std::fs::write(&source, b"guest data").unwrap();
+        path::protect_native_file(&target);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for disposition in [CREATE_ALWAYS, OPEN_ALWAYS] {
+            assert_eq!(
+                create_file(r"Q:\open-sentinel\alias.txt", GENERIC_WRITE, disposition, 0),
+                Err(err::ERROR_ACCESS_DENIED)
+            );
+            assert!(!target.exists());
+        }
+        let src = to_wide_z(r"Q:\open-sentinel\source.txt");
+        let dst = to_wide_z(r"Q:\open-sentinel\alias.txt");
+        assert_eq!(unsafe { CopyFileW(src.as_ptr(), dst.as_ptr(), FALSE) }, FALSE);
+        assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), b"guest data");
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn temporary_names_validate_directory_and_manage_real_file_creation() {
+        let dir = std::env::temp_dir().join(format!("port-temp-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _mount = path::tests::scoped_mount_for_test(r"Q:\temp-names", &dir);
+        let _guard = path::tests::snapshot_protected_native_for_test();
+        let wdir = to_wide_z(r"Q:\temp-names");
+        let mut output = [0xabu8; 522];
+        let odd = unsafe { output.as_mut_ptr().add(1).cast::<u16>() };
+        unsafe {
+            assert_eq!(GetTempFileNameW(wdir.as_ptr(), to_wide_z("abcd").as_ptr(), 0x1002a, odd), 42);
+            assert_eq!(from_wide(odd), r"Q:\temp-names\abc2A.tmp");
+            assert!(!dir.join("abc2A.tmp").exists());
+            assert_ne!(GetTempFileNameW(wdir.as_ptr(), std::ptr::null(), 0x10000, odd), 0);
+            let file = host_path(&from_wide(odd)).unwrap();
+            assert!(file.is_file());
+            assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+            assert_eq!((output[0], output[521]), (0xab, 0xab));
+            std::fs::remove_file(file).unwrap();
+            let mut narrow = [0xccu8; 260];
+            assert_eq!(GetTempFileNameA(b"Q:\\temp-names\\absent\0".as_ptr(),
+                std::ptr::null(), 1, narrow.as_mut_ptr()), 0);
+            assert_eq!(teb::last_error(), 267);
+            assert_eq!(narrow[0], 0xcc);
+            path::protect_native_subtree(&dir);
+            assert_eq!(GetTempFileNameA(b"Q:\\temp-names\0".as_ptr(),
+                std::ptr::null(), 0, narrow.as_mut_ptr()), 0);
+            assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+            assert_eq!(narrow[0], 0xcc);
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn search_mode_obeys_permanent_enable() {
+        let mode = AtomicU8::new(0);
+        assert_eq!(change_search_mode(&mode, 0x8000), Err(err::ERROR_INVALID_PARAMETER));
+        assert_eq!(change_search_mode(&mode, 1), Ok(()));
+        assert_eq!(mode.load(Ordering::Relaxed), 1);
+        assert_eq!(change_search_mode(&mode, 0x10000), Ok(()));
+        assert_eq!(mode.load(Ordering::Relaxed), 0);
+        assert_eq!(change_search_mode(&mode, 0x8001), Ok(()));
+        assert_eq!(change_search_mode(&mode, 0x10000), Err(err::ERROR_ACCESS_DENIED));
+        assert_eq!(change_search_mode(&mode, 0x8001), Ok(()));
+    }
+
+    #[test]
+    fn search_path_and_legacy_file_io() {
+        let dir = std::env::temp_dir().join(format!("port-search-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _mount = crate::path::tests::scoped_mount_for_test(r"Q:\lookup", &dir);
+        let filename = b"Q:\\lookup\\needle.txt\0";
+        unsafe {
+            let h = _lcreat(filename.as_ptr(), 0);
+            assert_ne!(h, -1);
+            assert_eq!(_lwrite(h, b"abc".as_ptr(), 3), 3);
+            assert_eq!(_llseek(h, 2, 0), 2);
+            assert_eq!(_hwrite(h, std::ptr::null(), 0), 0);
+            assert_eq!(_lclose(h), 0);
+            assert_eq!(std::fs::read(dir.join("needle.txt")).unwrap(), b"ab");
+            let dirs = to_wide_z(r"Q:\absent;Q:\lookup");
+            let name = to_wide_z("needle");
+            let ext = to_wide_z(".txt");
+            let mut buf = [0xccu8; 128];
+            let out = buf.as_mut_ptr().add(1).cast::<u16>();
+            let mut part = std::ptr::null_mut();
+            let needed = SearchPathW(dirs.as_ptr(), name.as_ptr(), ext.as_ptr(), 1, out, &mut part);
+            assert_eq!(needed as usize, filename.len());
+            assert_eq!(buf, [0xcc; 128]);
+            assert_eq!(SearchPathW(dirs.as_ptr(), name.as_ptr(), ext.as_ptr(), needed, out, &mut part), needed - 1);
+            assert_eq!(from_wide(part), "needle.txt");
+            assert_eq!(from_wide(out), r"Q:\lookup\needle.txt");
+            assert_eq!(SearchPathA(std::ptr::null(), filename.as_ptr(), std::ptr::null(), 128, buf.as_mut_ptr(), std::ptr::null_mut()), needed - 1);
+            assert_eq!(&buf[..filename.len()], filename);
+            let mut ofs = [0u8; 137];
+            let opened = OpenFile(filename.as_ptr(), ofs.as_mut_ptr().add(1), 0);
+            assert_ne!(opened, -1);
+            assert_eq!(_hread(opened, buf.as_mut_ptr().cast(), 4), 2);
+            assert_eq!(&buf[..2], b"ab");
+            assert_eq!(_lclose(opened), 0);
+            assert_eq!(SearchPathW(dirs.as_ptr(), std::ptr::null(), std::ptr::null(), 0, out, &mut part), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        }
+        std::fs::remove_file(dir.join("needle.txt")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn wildcards() {
         assert!(wildcard_match("*.pak", "Data.PAK"));
@@ -12927,6 +13774,16 @@ mod tests {
     }
 
     #[test]
+    fn move_file_rejects_empty_operands_before_vfs_resolution() {
+        unsafe {
+            assert_eq!(MoveFileA(b"\0".as_ptr(), b"target\0".as_ptr()), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_PATH_NOT_FOUND);
+            assert_eq!(MoveFileExW(to_wide_z("source").as_ptr(), [0u16].as_ptr(), MOVEFILE_REPLACE_EXISTING), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_PATH_NOT_FOUND);
+        }
+    }
+
+    #[test]
     fn move_file_ex_delay_until_reboot_and_null_dst() {
         let dir = std::env::temp_dir().join(format!("win32_rt_moveex_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -13608,6 +14465,79 @@ mod tests {
     }
 
     #[test]
+    fn numa_mapping_and_app_open_share_storage_and_handle_flags() {
+        unsafe {
+            let name = to_wide_z(r"Local\PortFactory_NumaMappingTest");
+            let mut security = [0u8; 25];
+            let sec = security.as_mut_ptr().add(1);
+            sec.cast::<u32>().write_unaligned(24);
+            sec.add(16).cast::<BOOL>().write_unaligned(TRUE);
+            let h = CreateFileMappingNumaW(INVALID_HANDLE_VALUE, sec.cast(), 4, 0, 65536, name.as_ptr(), 1);
+            assert!(!h.is_null());
+            assert_eq!(handles::get_flags(h), Some(handles::HANDLE_FLAG_INHERIT));
+            let second = OpenFileMappingFromApp(4, FALSE, name.as_ptr());
+            assert!(!second.is_null());
+            assert_eq!(handles::get_flags(second), Some(0));
+            assert!(MapViewOfFileFromApp(second, FILE_MAP_WRITE, 0, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+            let mut duplicate = std::ptr::null_mut();
+            let self_process = handles::CURRENT_PROCESS;
+            assert_eq!(super::super::threads::DuplicateHandle(
+                self_process, second, self_process, &mut duplicate, 0, FALSE, 2,
+            ), TRUE);
+            assert!(MapViewOfFile3(duplicate, self_process, std::ptr::null_mut(), 0, 65536, 0, 4, std::ptr::null_mut(), 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+            assert!(MapViewOfFile3(duplicate, self_process, std::ptr::null_mut(), 0, 65536, 0, 0, std::ptr::null_mut(), 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(super::super::threads::CloseHandle(duplicate), TRUE);
+            assert_eq!(super::super::threads::DuplicateHandle(
+                self_process, second, self_process, &mut duplicate, FILE_MAP_WRITE, FALSE, 0,
+            ), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+            assert_eq!(super::super::threads::DuplicateHandle(
+                self_process, h, self_process, &mut duplicate, FILE_MAP_READ, FALSE, 0,
+            ), TRUE);
+            assert!(MapViewOfFile(duplicate, FILE_MAP_WRITE, 0, 0, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+            assert_eq!(super::super::threads::CloseHandle(duplicate), TRUE);
+            let w = MapViewOfFileExNuma(h, FILE_MAP_WRITE, 0, 0, 65536, std::ptr::null_mut(), 0);
+            assert!(!w.is_null());
+            let r = MapViewOfFileFromApp(second, 4, 0, 0);
+            assert!(!r.is_null());
+            w.cast::<u32>().write_unaligned(0xae5e_1fed);
+            assert_eq!(r.cast::<u32>().read_unaligned(), 0xae5e_1fed);
+            assert!(MapViewOfFileExNuma(h, FILE_MAP_WRITE, 0, 0, 65537, std::ptr::null_mut(), 0).is_null());
+            assert!(MapViewOfFileExNuma(h, FILE_MAP_WRITE, 0, 0, 65536, w, 0).is_null());
+            assert_eq!(w.cast::<u32>().read_unaligned(), 0xae5e_1fed);
+            assert!(MapViewOfFile3(h, self_process, w, 0, 65536, 0, 4, std::ptr::null_mut(), 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_ADDRESS);
+            assert_eq!(w.cast::<u32>().read_unaligned(), 0xae5e_1fed);
+            assert!(MapViewOfFile3(h, self_process, std::ptr::null_mut(), 0, 65537, 0, 4, std::ptr::null_mut(), 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            let copy = MapViewOfFile(second, FILE_MAP_COPY, 0, 0, 65536);
+            assert!(!copy.is_null());
+            copy.cast::<u32>().write_unaligned(0xdead_beef);
+            assert_eq!(w.cast::<u32>().read_unaligned(), 0xae5e_1fed);
+            assert_eq!(UnmapViewOfFile(copy), TRUE);
+            assert_eq!(UnmapViewOfFileEx(r, super::super::memory::MEM_PRESERVE_PLACEHOLDER), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_ADDRESS);
+            assert_eq!(UnmapViewOfFileEx(r, 0x40), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(UnmapViewOfFile2(second, r, 0), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(r.cast::<u32>().read_unaligned(), 0xae5e_1fed);
+            assert_eq!(UnmapViewOfFile2(self_process, r, 1), TRUE);
+            assert!(mapped_file_path_at(r as usize).is_none());
+            assert_ne!(super::super::memory::query(r as usize).map(|info| info.ty), Some(super::super::memory::MEM_MAPPED));
+            assert_eq!(UnmapViewOfFile(w), TRUE);
+            assert_eq!(crate::kernel32::threads::CloseHandle(second), TRUE);
+            assert_eq!(crate::kernel32::threads::CloseHandle(h), TRUE);
+            assert!(OpenFileMappingFromApp(4, FALSE, name.as_ptr()).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_FILE_NOT_FOUND);
+        }
+    }
+
+    #[test]
     fn empty_name_and_closed_named_file_mapping_semantics() {
         unsafe {
             let empty_w: [u16; 1] = [0];
@@ -13640,11 +14570,20 @@ mod tests {
             assert!(Arc::ptr_eq(&handles::get(n1).unwrap(), &handles::get(n2).unwrap()));
             let ansi = b"Local\\PortFactory_NamedMappingLifecycleTest\0".as_ptr();
             let narrow = OpenFileMappingA(0, FALSE, ansi);
-            assert!(Arc::ptr_eq(&handles::get(n1).unwrap(), &handles::get(narrow).unwrap()));
+            // Each open has its own access grant over the same named section.
+            let grant = MappingGrant::get(narrow).unwrap();
+            assert!(Arc::ptr_eq(&handles::get(n1).unwrap(), &grant.section));
+            assert_eq!(grant.access, 0);
+            assert!(MapViewOfFile(narrow, FILE_MAP_READ, 0, 0, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
             assert_eq!(crate::kernel32::threads::CloseHandle(narrow), TRUE);
             let n3 = OpenFileMappingW(0, FALSE, name.as_ptr());
             assert!(!n3.is_null());
-            assert!(Arc::ptr_eq(&handles::get(n1).unwrap(), &handles::get(n3).unwrap()));
+            let grant = MappingGrant::get(n3).unwrap();
+            assert!(Arc::ptr_eq(&handles::get(n1).unwrap(), &grant.section));
+            assert_eq!(grant.access, 0);
+            assert!(MapViewOfFile(n3, FILE_MAP_READ, 0, 0, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
             assert_eq!(crate::kernel32::threads::CloseHandle(n1), TRUE);
             assert_eq!(crate::kernel32::threads::CloseHandle(n2), TRUE);
             assert_eq!(crate::kernel32::threads::CloseHandle(n3), TRUE);

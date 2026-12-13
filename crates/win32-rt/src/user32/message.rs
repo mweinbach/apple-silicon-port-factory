@@ -35,7 +35,8 @@ pub const QS_POINTER: u32 = 0x1000;
 pub const QS_MOUSE: u32 = QS_MOUSEMOVE | QS_MOUSEBUTTON;
 pub const QS_INPUT: u32 = QS_MOUSE | QS_KEY | QS_RAWINPUT;
 pub const QS_ALLINPUT: u32 = QS_INPUT | QS_POSTMESSAGE | QS_TIMER | QS_PAINT | QS_HOTKEY | QS_SENDMESSAGE;
-const QS_VALID_FLAGS: u32 = QS_ALLINPUT | QS_ALLPOSTMESSAGE | QS_TOUCH | QS_POINTER;
+const QS_SMRESULT: u32 = 0x8000;
+const QS_VALID_FLAGS: u32 = QS_ALLINPUT | QS_ALLPOSTMESSAGE | QS_TOUCH | QS_POINTER | QS_SMRESULT;
 
 pub const PM_NOREMOVE: u32 = 0;
 pub const PM_REMOVE: u32 = 1;
@@ -49,6 +50,8 @@ pub struct InputMsg {
     /// True once low-level hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) have
     /// already been evaluated for this hardware event.
     pub ll_checked: bool,
+    /// Present only for guest SendInput packets, including zero extra info.
+    pub(crate) injected: Option<super::input::inject::Injected>,
     /// Monotonic queue sequence assigned by [`Queue::post_input`].
     pub(crate) seq: u64,
 }
@@ -110,6 +113,7 @@ struct Timer {
     interval: u64,
     due: u64,
     proc_: usize,
+    message: u32,
 }
 
 #[derive(Default)]
@@ -144,7 +148,8 @@ thread_local! {
     /// Active stack of incoming inter-thread sent messages being processed on this thread.
     /// Each slot holds `Some(reply)` until answered early via `ReplyMessage` (which takes it
     /// to `None` and wakes the sender immediately) or when the window procedure returns.
-    static ACTIVE_REPLIES: RefCell<Vec<Option<Arc<Reply>>>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_REPLIES: RefCell<Vec<(u32, Option<Arc<Reply>>)>> = const { RefCell::new(Vec::new()) };
+    static MESSAGE_EXTRA: std::cell::Cell<LPARAM> = const { std::cell::Cell::new(0) };
 }
 
 fn now_ms() -> u64 {
@@ -255,9 +260,11 @@ impl Queue {
         m.seq = NEXT_MSG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.push(|st| {
             let bits = input_bits(m.msg.message);
-            if m.msg.message == wm::MOUSEMOVE {
+            if m.msg.message == wm::MOUSEMOVE && !m.injected.is_some_and(|i| i.no_coalesce) {
                 if let Some(last) = st.input.back_mut() {
-                    if last.msg.message == wm::MOUSEMOVE && last.msg.hwnd == m.msg.hwnd && last.msg.wparam == m.msg.wparam {
+                    if last.msg.message == wm::MOUSEMOVE && last.msg.hwnd == m.msg.hwnd && last.msg.wparam == m.msg.wparam
+                        && !last.injected.is_some_and(|i| i.no_coalesce)
+                    {
                         *last = m;
                         return bits;
                     }
@@ -438,16 +445,20 @@ fn run_sent(s: Sent) {
             struct ReplyPopGuard;
             impl Drop for ReplyPopGuard {
                 fn drop(&mut self) {
-                    if let Some(Some(rep)) = ACTIVE_REPLIES.with(|v| v.borrow_mut().pop()) {
+                    if let Some((_, Some(rep))) = ACTIVE_REPLIES.with(|v| v.borrow_mut().pop()) {
                         complete_reply(rep, 0);
                     }
                 }
             }
-            ACTIVE_REPLIES.with(|v| v.borrow_mut().push(reply));
+            let kind = match &reply {
+                Some(_) => ISMEX_SEND,
+                None => ISMEX_NOTIFY,
+            };
+            ACTIVE_REPLIES.with(|v| v.borrow_mut().push((kind, reply)));
             let guard = ReplyPopGuard;
             super::misc::dispatch_callwndproc_hook(hwnd, msg, wparam, lparam, false);
             let r = super::window::call_window_proc(hwnd, msg, wparam, lparam);
-            let pending = ACTIVE_REPLIES.with(|v| v.borrow_mut().pop()).flatten();
+            let pending = ACTIVE_REPLIES.with(|v| v.borrow_mut().pop()).and_then(|(_, reply)| reply);
             std::mem::forget(guard);
             if let Some(rep) = pending {
                 complete_reply(rep, r);
@@ -511,7 +522,7 @@ pub fn retrieve(f: Filter, remove: bool, wait: bool) -> Option<MSG> {
             }
             Some(Found::Input(i)) => {
                 let m = i.msg;
-                if super::input::filter_input_msg(&m, remove, i.ll_checked) {
+                if super::input::filter_input_msg(&m, remove, i.ll_checked, i.injected) {
                     if !remove {
                         let g = handles::wait_lock();
                         q.st.get(&g).input.retain(|x| x.seq != i.seq);
@@ -524,6 +535,7 @@ pub fn retrieve(f: Filter, remove: bool, wait: bool) -> Option<MSG> {
                         entry.ll_checked = true;
                     }
                 }
+                MESSAGE_EXTRA.with(|v| v.set(i.injected.map_or(0, |packet| packet.extra as LPARAM)));
                 note_retrieved(&m);
                 if remove {
                     super::input::on_input_retrieved(&m);
@@ -581,12 +593,12 @@ fn scan(st: &mut QState, f: &Filter, remove: bool) -> Option<Found> {
             return Some(Found::Synthetic(MSG { hwnd: h, message: wm::PAINT, time: tick_ms(), ..Default::default() }));
         }
     }
-    if f.kinds & QS_TIMER != 0 && f.msg_ok(wm::TIMER) {
+    if f.kinds & QS_TIMER != 0 {
         let now = now_ms();
-        if let Some(t) = st.timers.iter_mut().find(|t| t.due <= now && f.hwnd_ok(t.hwnd)) {
+        if let Some(t) = st.timers.iter_mut().find(|t| t.due <= now && f.hwnd_ok(t.hwnd) && f.msg_ok(t.message)) {
             let m = MSG {
                 hwnd: t.hwnd,
-                message: wm::TIMER,
+                message: t.message,
                 wparam: t.id,
                 lparam: t.proc_ as isize,
                 time: tick_ms(),
@@ -690,7 +702,9 @@ pub unsafe extern "win64" fn GetQueueStatus(flags: u32) -> u32 {
     let cur = status_bits(st) & flags;
     let new = st.wake & flags;
     st.wake &= !flags;
-    (new << 16) | cur
+    // Wine 12.0-rc2 dlls/win32u/input.c, NtUserGetQueueStatus:
+    // LOWORD is what changed since the last call, HIWORD is still present.
+    (cur << 16) | new
 }
 
 pub unsafe extern "win64" fn GetInputState() -> BOOL {
@@ -709,7 +723,19 @@ pub unsafe extern "win64" fn GetMessagePos() -> u32 {
 }
 
 pub unsafe extern "win64" fn GetMessageExtraInfo() -> LPARAM {
-    0
+    MESSAGE_EXTRA.with(|extra| extra.get())
+}
+
+pub unsafe extern "win64" fn SetMessageExtraInfo(value: LPARAM) -> LPARAM {
+    MESSAGE_EXTRA.with(|extra| extra.replace(value))
+}
+
+const ISMEX_SEND: u32 = 1;
+const ISMEX_NOTIFY: u32 = 2;
+const ISMEX_REPLIED: u32 = 8;
+
+pub unsafe extern "win64" fn InSendMessageEx(_reserved: LPVOID) -> u32 {
+    ACTIVE_REPLIES.with(|stack| stack.borrow().last().map_or(0, |(kind, _)| *kind))
 }
 
 pub unsafe extern "win64" fn InSendMessage() -> BOOL {
@@ -1005,7 +1031,12 @@ pub unsafe extern "win64" fn SendNotifyMessageW(hwnd: HWND, msg: u32, wparam: WP
 pub unsafe extern "win64" fn ReplyMessage(r: LRESULT) -> BOOL {
     let entry = ACTIVE_REPLIES.with(|v| {
         let mut s = v.borrow_mut();
-        s.last_mut().map(|slot| slot.take())
+        s.last_mut().map(|(kind, slot)| {
+            if slot.is_some() {
+                *kind |= ISMEX_REPLIED;
+            }
+            slot.take()
+        })
     });
     match entry {
         None => FALSE, // not processing an inter-thread sent message
@@ -1031,7 +1062,30 @@ pub unsafe extern "win64" fn CallWindowProcA(p: usize, hwnd: HWND, msg: u32, wpa
 
 static NEXT_TIMER_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x7FF0);
 
+const WM_SYSTIMER: u32 = 0x0118;
+
 pub unsafe extern "win64" fn SetTimer(hwnd: HWND, id: usize, elapse: u32, proc_: usize) -> usize {
+    set_timer(hwnd, id, elapse, proc_, wm::TIMER)
+}
+
+pub unsafe extern "win64" fn SetSystemTimer(hwnd: HWND, id: usize, elapse: u32, _proc: usize) -> usize {
+    // NtUserSetSystemTimer does not take a callback.
+    set_timer(hwnd, id, elapse, 0, WM_SYSTIMER)
+}
+
+pub unsafe extern "win64" fn SetCoalescableTimer(
+    hwnd: HWND, id: usize, elapse: u32, proc_: usize, tolerance: u32,
+) -> usize {
+    // Tolerance is permission to defer a wake. Delivering at the requested
+    // interval is valid, including TIMERV_NO_COALESCING.
+    if tolerance != u32::MAX && tolerance > 0x7fff_fff5 {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
+    set_timer(hwnd, id, elapse, proc_, wm::TIMER)
+}
+
+fn set_timer(hwnd: HWND, id: usize, elapse: u32, proc_: usize, message: u32) -> usize {
     let hwnd = hwnd as usize;
     let q = if hwnd != 0 {
         match super::window::get(hwnd) {
@@ -1051,9 +1105,9 @@ pub unsafe extern "win64" fn SetTimer(hwnd: HWND, id: usize, elapse: u32, proc_:
     // USER_TIMER_MINIMUM = 10 ms, USER_TIMER_MAXIMUM = 0x7FFFFFFF.
     let interval = (elapse.clamp(10, 0x7FFF_FFFF)) as u64;
     let id = if hwnd == 0 { NEXT_TIMER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { id };
-    let t = Timer { hwnd, id, interval, due: now_ms() + interval, proc_ };
+    let t = Timer { hwnd, id, interval, due: now_ms() + interval, proc_, message };
     q.push(|st| {
-        st.timers.retain(|x| !(x.hwnd == hwnd && x.id == id));
+        st.timers.retain(|x| !(x.hwnd == hwnd && x.id == id && x.message == message));
         st.timers.push(t);
         0
     });
@@ -1067,12 +1121,20 @@ pub unsafe extern "win64" fn SetTimer(hwnd: HWND, id: usize, elapse: u32, proc_:
 }
 
 pub unsafe extern "win64" fn KillTimer(hwnd: HWND, id: usize) -> BOOL {
+    kill_timer(hwnd, id, wm::TIMER)
+}
+
+pub unsafe extern "win64" fn KillSystemTimer(hwnd: HWND, id: usize) -> BOOL {
+    kill_timer(hwnd, id, WM_SYSTIMER)
+}
+
+fn kill_timer(hwnd: HWND, id: usize, message: u32) -> BOOL {
     let hwnd = hwnd as usize;
     let q = current_queue();
     let g = handles::wait_lock();
     let st = q.st.get(&g);
     let before = st.timers.len();
-    st.timers.retain(|x| !(x.hwnd == hwnd && x.id == id));
+    st.timers.retain(|x| !(x.hwnd == hwnd && x.id == id && x.message == message));
     if st.timers.len() == before {
         return FALSE;
     }
@@ -1180,6 +1242,16 @@ mod tests {
             assert_eq!(m.message, wm::TIMER);
             assert_eq!(m.wparam, id);
             assert_eq!(KillTimer(std::ptr::null_mut(), id), TRUE);
+            let hwnd = std::ptr::null_mut();
+            let system = SetSystemTimer(hwnd, 0, 10, 0);
+            assert_ne!(system, 0);
+            assert_eq!(KillTimer(hwnd, system), FALSE);
+            assert_eq!(GetMessageW(&mut m, hwnd, 0, 0), TRUE);
+            assert_eq!((m.message, m.wparam), (WM_SYSTIMER, system));
+            assert_eq!(KillSystemTimer(hwnd, system), TRUE);
+            let regular = SetCoalescableTimer(hwnd, 0, 10, 0, u32::MAX);
+            assert_ne!(regular, 0);
+            assert_eq!(KillTimer(hwnd, regular), TRUE);
         })
         .join()
         .unwrap();
@@ -1362,7 +1434,9 @@ mod tests {
         ) -> LRESULT {
             if msg == WM_EARLY_REPLY {
                 assert_eq!(InSendMessage(), TRUE);
+                assert_eq!(InSendMessageEx(std::ptr::null_mut()), ISMEX_SEND);
                 assert_eq!(ReplyMessage(0x1234), TRUE);
+                assert_eq!(InSendMessageEx(std::ptr::null_mut()), ISMEX_SEND | ISMEX_REPLIED);
                 // Second ReplyMessage on same send returns TRUE without overwriting.
                 assert_eq!(ReplyMessage(0x9999), TRUE);
                 // Wait up to 2s to prove sender unblocked BEFORE WndProc returned!
@@ -1476,6 +1550,12 @@ mod tests {
             let qs = GetQueueStatus(QS_POSTMESSAGE);
             assert_ne!(qs & QS_POSTMESSAGE, 0);
             assert_ne!((qs >> 16) & QS_POSTMESSAGE, 0);
+            assert_eq!(GetQueueStatus(QS_POSTMESSAGE), QS_POSTMESSAGE << 16);
+            assert_eq!(InSendMessageEx(std::ptr::null_mut()), 0);
+            assert_eq!(SetMessageExtraInfo(-42), 0);
+            assert_eq!(GetMessageExtraInfo(), -42);
+            assert_eq!(SetMessageExtraInfo(0), -42);
+            assert_eq!(GetMessageExtraInfo(), 0);
 
             // PeekMessage rejects invalid non-sentinel HWNDs with ERROR_INVALID_WINDOW_HANDLE.
             crate::teb::set_last_error(0);

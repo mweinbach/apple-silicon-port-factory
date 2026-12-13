@@ -1,6 +1,8 @@
 //! RGBA32 pixel surface, scanline rasterizer, `ID2D1Bitmap` / `ID2D1Bitmap1`,
 //! `ID2D1GradientStopCollection`, and Direct2D brushes (`Solid`, `LinearGradient`,
-//! `RadialGradient`, `Bitmap`).
+//! `RadialGradient`, `Bitmap`, `Image`).
+//! Bitmap and image brush behavior follows Wine 12.0-rc2 dlls/d2d1/brush.c.
+//! Copyright 2014 Henri Verbeet for CodeWeavers, LGPL-2.1-or-later.
 
 use super::abi::*;
 use super::geometry::{subpaths_bounds, SubPath};
@@ -241,12 +243,37 @@ impl Surface {
         }
     }
 
+    pub(super) fn pixels_per_unit(&self, unit_mode: u32) -> (f32, f32) {
+        if unit_mode == D2D1_UNIT_MODE_PIXELS {
+            (1.0, 1.0)
+        } else {
+            (self.dpi_x / 96.0, self.dpi_y / 96.0)
+        }
+    }
+
     pub(super) fn sample(&self, x: f32, y: f32, ex_x: u32, ex_y: u32, interp: u32) -> [f32; 4] {
+        self.sample_region(x, y, ex_x, ex_y, interp, None)
+    }
+
+    fn sample_region(&self, x: f32, y: f32, ex_x: u32, ex_y: u32, interp: u32,
+        region: Option<D2D1_RECT_F>) -> [f32; 4] {
         if self.width == 0 || self.height == 0 {
             return [0.0; 4];
         }
-        let wrap_coord = |c: i32, limit: i32, mode: u32| -> u32 {
-            match mode {
+        // Image brushes apply extend modes to the source rectangle, including
+        // each filtering tap, so an adjacent atlas tile cannot bleed through.
+        let (l, t, r, b) = if let Some(rect) = region {
+            ((rect.left.floor() as i32).max(0), (rect.top.floor() as i32).max(0),
+             (rect.right.ceil() as i32).min(self.width as i32),
+             (rect.bottom.ceil() as i32).min(self.height as i32))
+        } else {
+            (0, 0, self.width as i32, self.height as i32)
+        };
+        if l >= r || t >= b { return [0.0; 4]; }
+        let wrap_coord = |c: i32, origin: i32, stop: i32, mode: u32| -> u32 {
+            let c = c.saturating_sub(origin);
+            let limit = stop - origin;
+            origin as u32 + match mode {
                 D2D1_EXTEND_MODE_WRAP => c.rem_euclid(limit) as u32,
                 D2D1_EXTEND_MODE_MIRROR => {
                     let period = limit * 2;
@@ -256,12 +283,10 @@ impl Surface {
                 _ => c.clamp(0, limit - 1) as u32,
             }
         };
-        let w = self.width as i32;
-        let h = self.height as i32;
+        let ix = |c| wrap_coord(c, l, r, ex_x);
+        let iy = |c| wrap_coord(c, t, b, ex_y);
         if interp == D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR {
-            let ix = wrap_coord(x.floor() as i32, w, ex_x);
-            let iy = wrap_coord(y.floor() as i32, h, ex_y);
-            self.get_pixel_straight(ix, iy)
+            self.get_pixel_straight(ix(x.floor() as i32), iy(y.floor() as i32))
         } else {
             let fx = x - 0.5;
             let fy = y - 0.5;
@@ -269,10 +294,28 @@ impl Surface {
             let y0 = fy.floor() as i32;
             let tx = (fx - x0 as f32).clamp(0.0, 1.0);
             let ty = (fy - y0 as f32).clamp(0.0, 1.0);
-            let ix0 = wrap_coord(x0, w, ex_x);
-            let ix1 = wrap_coord(x0 + 1, w, ex_x);
-            let iy0 = wrap_coord(y0, h, ex_y);
-            let iy1 = wrap_coord(y0 + 1, h, ex_y);
+            if matches!(interp, 2 | 5) {
+                // Separable cubic convolution over the same half-texel grid.
+                let weights = |t: f32| {
+                    let tt = t * t;
+                    let ttt = tt * t;
+                    [-0.5 * t + tt - 0.5 * ttt, 1.0 - 2.5 * tt + 1.5 * ttt,
+                     0.5 * t + 2.0 * tt - 1.5 * ttt, 0.5 * (ttt - tt)]
+                };
+                let mut out = [0.0; 4];
+                for (row, yw) in weights(ty).into_iter().enumerate() {
+                    for (col, xw) in weights(tx).into_iter().enumerate() {
+                        let c = self.get_pixel_straight(ix(x0.saturating_add(col as i32 - 1)),
+                            iy(y0.saturating_add(row as i32 - 1)));
+                        for ch in 0..4 { out[ch] += c[ch] * xw * yw; }
+                    }
+                }
+                return out.map(|v| v.clamp(0.0, 1.0));
+            }
+            let ix0 = ix(x0);
+            let ix1 = ix(x0.saturating_add(1));
+            let iy0 = iy(y0);
+            let iy1 = iy(y0.saturating_add(1));
             let c00 = self.get_pixel_straight(ix0, iy0);
             let c10 = self.get_pixel_straight(ix1, iy0);
             let c01 = self.get_pixel_straight(ix0, iy1);
@@ -463,6 +506,7 @@ pub(super) enum BrushEval {
     },
     Bitmap {
         surface: Surface,
+        source: Option<D2D1_RECT_F>,
         extend_x: u32,
         extend_y: u32,
         interp: u32,
@@ -473,7 +517,7 @@ pub(super) enum BrushEval {
 
 impl BrushEval {
     #[inline]
-    pub(super) fn sample_world(&self, wx: f32, wy: f32) -> [f32; 4] {
+    pub(super) fn sample_world(&self, wx: f32, wy: f32, unit_mode: u32) -> [f32; 4] {
         match self {
             BrushEval::Solid(c) => *c,
             BrushEval::Linear { start, end, stops, inv_brush, opacity } => {
@@ -515,11 +559,13 @@ impl BrushEval {
                 c[3] *= *opacity;
                 c
             }
-            BrushEval::Bitmap { surface, extend_x, extend_y, interp, inv_brush, opacity } => {
+            BrushEval::Bitmap { surface, source, extend_x, extend_y, interp, inv_brush, opacity } => {
                 let (bx, by) = inv_brush.transform_point(wx, wy);
-                let sx = bx * (surface.dpi_x / 96.0);
-                let sy = by * (surface.dpi_y / 96.0);
-                let mut c = surface.sample(sx, sy, *extend_x, *extend_y, *interp);
+                let (sx, sy) = surface.pixels_per_unit(unit_mode);
+                let rect = source.map(|r| D2D1_RECT_F {
+                    left: r.left * sx, top: r.top * sy, right: r.right * sx, bottom: r.bottom * sy,
+                });
+                let mut c = surface.sample_region(bx * sx, by * sy, *extend_x, *extend_y, *interp, rect);
                 c[3] *= *opacity;
                 c
             }
@@ -535,6 +581,7 @@ pub(super) struct BitmapInner {
     factory: ComPtr,
     pub(super) surface: Arc<Mutex<Surface>>,
     pub(super) options: u32,
+    pub(super) color_context: Option<ComPtr>,
 }
 
 pub(super) struct GradientStopCollectionInner {
@@ -564,6 +611,7 @@ pub(super) enum BrushKind {
     Bitmap {
         bitmap: Option<ComPtr>,
         surface: Option<Arc<Mutex<Surface>>>,
+        source: Option<D2D1_RECT_F>,
         extend_x: u32,
         extend_y: u32,
         interp: u32,
@@ -606,13 +654,14 @@ impl BrushInner {
                 inv_brush,
                 opacity: op,
             },
-            BrushKind::Bitmap { surface, extend_x, extend_y, interp, .. } => {
+            BrushKind::Bitmap { surface, source, extend_x, extend_y, interp, .. } => {
                 let surf = surface
                     .as_ref()
                     .map(|s| s.lock().unwrap().clone())
                     .unwrap_or_else(|| Surface::new(1, 1, D2D1_PIXEL_FORMAT::default(), 96.0, 96.0));
                 BrushEval::Bitmap {
                     surface: surf,
+                    source: *source,
                     extend_x: *extend_x,
                     extend_y: *extend_y,
                     interp: *interp,
@@ -633,6 +682,7 @@ pub(super) unsafe fn brush_from_ptr<'a>(ptr: *mut c_void) -> Option<&'a BrushInn
         || v == linear_brush_vtbl()
         || v == radial_brush_vtbl()
         || v == bitmap_brush_vtbl()
+        || v == image_brush_vtbl()
     {
         Some(ComObj::inner(ptr as *mut ComObj<BrushInner>))
     } else {
@@ -805,8 +855,10 @@ unsafe extern "win64" fn bmp_copy_from_memory(
     }
     S_OK
 }
-unsafe extern "win64" fn bmp_get_color_context(_this: PBitmap, out: *mut *mut c_void) {
-    write_null_out(out);
+unsafe extern "win64" fn bmp_get_color_context(this: PBitmap, out: *mut *mut c_void) {
+    if this.is_null() || out.is_null() { return; }
+    let context = ComObj::inner(this).color_context.clone();
+    out.write_unaligned(context.map_or(std::ptr::null_mut(), ComPtr::into_raw));
 }
 unsafe extern "win64" fn bmp_get_options(this: PBitmap) -> u32 {
     if this.is_null() { 0 } else { ComObj::inner(this).options }
@@ -853,7 +905,16 @@ fn bitmap_vtbl() -> *const usize {
 }
 
 pub(super) fn new_bitmap_com(factory: ComPtr, surface: Arc<Mutex<Surface>>, options: u32) -> *mut c_void {
-    ComObj::new(bitmap_vtbl(), BitmapInner { factory, surface, options }) as *mut c_void
+    new_bitmap_with_color(factory, surface, options, None)
+}
+
+pub(super) fn new_bitmap_with_color(
+    factory: ComPtr,
+    surface: Arc<Mutex<Surface>>,
+    options: u32,
+    color_context: Option<ComPtr>,
+) -> *mut c_void {
+    ComObj::new(bitmap_vtbl(), BitmapInner { factory, surface, options, color_context }).cast()
 }
 
 // ============================================================================
@@ -918,7 +979,9 @@ unsafe extern "win64" fn brush_qi(this: PBrush, riid: *const u8, ppv: *mut *mut 
         BrushKind::Solid { .. } => G_ID2D1_SOLID_COLOR_BRUSH,
         BrushKind::LinearGradient { .. } => G_ID2D1_LINEAR_GRADIENT_BRUSH,
         BrushKind::RadialGradient { .. } => G_ID2D1_RADIAL_GRADIENT_BRUSH,
-        BrushKind::Bitmap { .. } => G_ID2D1_BITMAP_BRUSH,
+        BrushKind::Bitmap { source: Some(_), .. } => G_ID2D1_IMAGE_BRUSH,
+        BrushKind::Bitmap { source: None, .. } => return qi_helper_bytes(this, riid, ppv,
+            &[G_ID2D1_RESOURCE, G_ID2D1_BRUSH, G_ID2D1_BITMAP_BRUSH, G_ID2D1_BITMAP_BRUSH1]),
     };
     qi_helper_bytes(this, riid, ppv, &[G_ID2D1_RESOURCE, G_ID2D1_BRUSH, specific])
 }
@@ -1149,7 +1212,7 @@ pub(super) fn radial_brush_vtbl() -> *const usize {
     })
 }
 
-// BitmapBrush slots 8..15
+// BitmapBrush slots 8..15 and BitmapBrush1 slots 16..17
 unsafe extern "win64" fn bbrush_set_ex_x(this: PBrush, m: u32) {
     if this.is_null() { return; }
     if let BrushKind::Bitmap { ref mut extend_x, .. } = ComObj::inner(this).state.lock().unwrap().kind { *extend_x = m; }
@@ -1159,12 +1222,16 @@ unsafe extern "win64" fn bbrush_set_ex_y(this: PBrush, m: u32) {
     if let BrushKind::Bitmap { ref mut extend_y, .. } = ComObj::inner(this).state.lock().unwrap().kind { *extend_y = m; }
 }
 unsafe extern "win64" fn bbrush_set_interp(this: PBrush, m: u32) {
-    if this.is_null() { return; }
+    if m <= D2D1_BITMAP_INTERPOLATION_MODE_LINEAR { bbrush_set_interp1(this, m); }
+}
+unsafe extern "win64" fn bbrush_set_interp1(this: PBrush, m: u32) {
+    if this.is_null() || m > 5 { return; }
     if let BrushKind::Bitmap { ref mut interp, .. } = ComObj::inner(this).state.lock().unwrap().kind { *interp = m; }
 }
 unsafe extern "win64" fn bbrush_set_bitmap(this: PBrush, bmp: *mut c_void) {
     if this.is_null() { return; }
     let surf = bitmap_from_ptr(bmp).map(|b| Arc::clone(&b.surface));
+    if !bmp.is_null() && surf.is_none() { return; }
     let retained = ComPtr::retain(bmp);
     if let BrushKind::Bitmap { ref mut bitmap, ref mut surface, .. } = ComObj::inner(this).state.lock().unwrap().kind {
         *bitmap = retained;
@@ -1180,6 +1247,9 @@ unsafe extern "win64" fn bbrush_get_ex_y(this: PBrush) -> u32 {
     if let BrushKind::Bitmap { extend_y, .. } = ComObj::inner(this).state.lock().unwrap().kind { extend_y } else { 0 }
 }
 unsafe extern "win64" fn bbrush_get_interp(this: PBrush) -> u32 {
+    bbrush_get_interp1(this).min(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR)
+}
+unsafe extern "win64" fn bbrush_get_interp1(this: PBrush) -> u32 {
     if this.is_null() { return 0; }
     if let BrushKind::Bitmap { interp, .. } = ComObj::inner(this).state.lock().unwrap().kind { interp } else { 0 }
 }
@@ -1195,7 +1265,7 @@ unsafe extern "win64" fn bbrush_get_bitmap(this: PBrush, out: *mut *mut c_void) 
 }
 
 pub(super) fn bitmap_brush_vtbl() -> *const usize {
-    static V: OnceLock<[usize; 16]> = OnceLock::new();
+    static V: OnceLock<[usize; 18]> = OnceLock::new();
     register_vtable_once(&V, || {
         [
             brush_qi as *const () as usize,
@@ -1214,6 +1284,48 @@ pub(super) fn bitmap_brush_vtbl() -> *const usize {
             bbrush_get_ex_y as *const () as usize,
             bbrush_get_interp as *const () as usize,
             bbrush_get_bitmap as *const () as usize,
+            bbrush_set_interp1 as *const () as usize,
+            bbrush_get_interp1 as *const () as usize,
         ]
     })
+}
+
+unsafe extern "win64" fn image_set_source(this: PBrush, rect: *const D2D1_RECT_F) {
+    if this.is_null() || rect.is_null() { return; }
+    let mut st = ComObj::inner(this).state.lock().unwrap();
+    if let BrushKind::Bitmap { source: Some(src), .. } = &mut st.kind {
+        *src = rect.read_unaligned();
+    }
+}
+
+unsafe extern "win64" fn image_get_source(this: PBrush, out: *mut D2D1_RECT_F) {
+    if this.is_null() || out.is_null() { return; }
+    let st = ComObj::inner(this).state.lock().unwrap();
+    if let BrushKind::Bitmap { source: Some(src), .. } = &st.kind {
+        out.write_unaligned(*src);
+    }
+}
+
+pub(super) fn image_brush_vtbl() -> *const usize {
+    static V: OnceLock<[usize; 18]> = OnceLock::new();
+    register_vtable_once(&V, || [
+        brush_qi as *const () as usize,
+        com_add_ref::<BrushInner> as *const () as usize,
+        com_release::<BrushInner> as *const () as usize,
+        brush_get_factory as *const () as usize,
+        crate::bridge_entry!(brush_set_opacity) as usize,
+        brush_set_transform as *const () as usize,
+        brush_get_opacity as *const () as usize,
+        brush_get_transform as *const () as usize,
+        bbrush_set_bitmap as *const () as usize,
+        bbrush_set_ex_x as *const () as usize,
+        bbrush_set_ex_y as *const () as usize,
+        bbrush_set_interp1 as *const () as usize,
+        image_set_source as *const () as usize,
+        bbrush_get_bitmap as *const () as usize,
+        bbrush_get_ex_x as *const () as usize,
+        bbrush_get_ex_y as *const () as usize,
+        bbrush_get_interp1 as *const () as usize,
+        image_get_source as *const () as usize,
+    ])
 }

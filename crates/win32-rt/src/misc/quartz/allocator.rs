@@ -248,6 +248,9 @@ unsafe extern "win64" fn sample_set_media_type(
         return E_INVALIDARG;
     }
     let owned = OwnedMediaType::read_from(p_mt);
+    if !p_mt.is_null() && owned.is_none() {
+        return VFW_E_INVALIDMEDIATYPE;
+    }
     ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).media_type = owned;
     S_OK
 }

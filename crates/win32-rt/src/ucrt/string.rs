@@ -4,8 +4,16 @@
 //! "C" locale only ASCII is classified/folded (like ucrt); after
 //! `setlocale(LC_ALL, "")` Unicode rules apply (see [`super::locale`]).
 
+// The wide classification table and selected secure string, case mapping,
+// tokenization and multibyte routines below adapt Wine 12.0-rc2,
+// dlls/msvcrt/{ctype,string,wcs,mbcs}.c, under LGPL-2.1-or-later.
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+// 1997, 2000 Uwe Bonnes, 1999 Alexandre Julliard, 2000 Jon Griffiths.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
 use super::errno::{self, EINVAL, ERANGE, STRUNCATE};
 use super::runtime::invalid_parameter;
+use super::locale::{mb_lead, mb_unit, mbcs_cp};
 use crate::heap;
 use std::ffi::c_void;
 
@@ -65,6 +73,31 @@ const fn build_ctype() -> [u16; 257] {
 }
 
 pub static CTYPE: [u16; 257] = build_ctype();
+
+// The fixed wide table uses UCRT's Latin-1 properties even in the C locale.
+// Index zero is reserved for WEOF, just like the narrow table's EOF slot.
+const fn build_wctype() -> [u16; 257] {
+    let mut table = build_ctype();
+    let mut i = 0x80;
+    while i <= 0xff {
+        table[i + 1] = match i {
+            0x85 => _CONTROL | _SPACE,
+            0x80..=0x9f => _CONTROL,
+            0xa0 => _SPACE,
+            0xaa | 0xb5 | 0xba => _PUNCT | _LOWER | _ALPHA,
+            0xad => _PUNCT | _CONTROL,
+            0xb2 | 0xb3 | 0xb9 => _PUNCT | _DIGIT,
+            0xd7 | 0xf7 => _PUNCT,
+            0xc0..=0xde => _ALPHA | _UPPER,
+            0xdf..=0xff => _ALPHA | _LOWER,
+            _ => _PUNCT,
+        };
+        i += 1;
+    }
+    table
+}
+
+static WCTYPE: [u16; 257] = build_wctype();
 
 struct LocaleCaseTables {
     is_c: bool,
@@ -244,7 +277,7 @@ pub unsafe extern "win64" fn __pctype_func() -> *const u16 {
     active_tables().ctype.as_ptr().add(1)
 }
 pub unsafe extern "win64" fn __pwctype_func() -> *const u16 {
-    CTYPE.as_ptr().add(1)
+    WCTYPE.as_ptr().add(1)
 }
 
 /// Classification of an `int` argument as ucrt does it (EOF and 0..=255) for `cp`.
@@ -407,7 +440,7 @@ pub unsafe extern "win64" fn _towupper_l(c: u16, l: *mut c_void) -> u16 {
 /// Wide ctype bits (same encoding as `_pctype`), Unicode-aware for c >= 0x80.
 pub fn wctype_bits(c: u16) -> u16 {
     if c < 256 {
-        return CTYPE[c as usize + 1];
+        return WCTYPE[c as usize + 1];
     }
     let k = crate::kernel32::string::ctype1(c);
     // C1_* and _* share the low 9 bits (UPPER..ALPHA).
@@ -491,7 +524,10 @@ pub unsafe extern "win64" fn strncmp(a: *const u8, b: *const u8, n: usize) -> i3
     0
 }
 unsafe fn strnicmp_with(a: *const u8, b: *const u8, n: usize, tbl: &LocaleCaseTables) -> i32 {
-    if a.is_null() || b.is_null() {
+    if n == 0 {
+        return 0;
+    }
+    if a.is_null() || b.is_null() || n > i32::MAX as usize {
         errno::set(EINVAL);
         invalid_parameter("_strnicmp");
         return i32::MAX;
@@ -509,13 +545,13 @@ unsafe fn strnicmp_with(a: *const u8, b: *const u8, n: usize, tbl: &LocaleCaseTa
 }
 
 pub unsafe extern "win64" fn _stricmp(a: *const u8, b: *const u8) -> i32 {
-    strnicmp_with(a, b, usize::MAX, active_tables())
+    strnicmp_with(a, b, i32::MAX as usize, active_tables())
 }
 pub unsafe extern "win64" fn _strnicmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     strnicmp_with(a, b, n, active_tables())
 }
 pub unsafe extern "win64" fn _stricmp_l(a: *const u8, b: *const u8, l: *mut c_void) -> i32 {
-    strnicmp_with(a, b, usize::MAX, tables_for_opt_locale(l))
+    strnicmp_with(a, b, i32::MAX as usize, tables_for_opt_locale(l))
 }
 pub unsafe extern "win64" fn _strnicmp_l(a: *const u8, b: *const u8, n: usize, l: *mut c_void) -> i32 {
     strnicmp_with(a, b, n, tables_for_opt_locale(l))
@@ -524,41 +560,7 @@ pub unsafe extern "win64" fn _strcmpi(a: *const u8, b: *const u8) -> i32 {
     _stricmp(a, b)
 }
 unsafe fn narrow_coll_impl(a: *const u8, b: *const u8, max: Option<usize>, ignore_case: bool) -> i32 {
-    let (is_c, cp, bcp47) = super::locale::collate_cp_and_bcp47(std::ptr::null_mut());
-    if is_c {
-        return match (max, ignore_case) {
-            (None, false) => strcmp(a, b),
-            (None, true) => _stricmp(a, b),
-            (Some(n), false) => strncmp(a, b, n),
-            (Some(n), true) => _strnicmp(a, b, n),
-        };
-    }
-    let slice_a = match max {
-        Some(n) => std::slice::from_raw_parts(a, strnlen(a, n)),
-        None => std::slice::from_raw_parts(a, strlen(a)),
-    };
-    let slice_b = match max {
-        Some(n) => std::slice::from_raw_parts(b, strnlen(b, n)),
-        None => std::slice::from_raw_parts(b, strlen(b)),
-    };
-    let wa = crate::kernel32::string::decode_cp_to_utf16(cp, slice_a)
-        .unwrap_or_else(|_| String::from_utf8_lossy(slice_a).encode_utf16().collect());
-    let wb = crate::kernel32::string::decode_cp_to_utf16(cp, slice_b)
-        .unwrap_or_else(|_| String::from_utf8_lossy(slice_b).encode_utf16().collect());
-    let loc_w = crate::strings::to_wide_z(&bcp47);
-    let flags = if ignore_case { 1 /* NORM_IGNORECASE */ } else { 0 };
-    let r = crate::kernel32::string::CompareStringEx(
-        loc_w.as_ptr(),
-        flags,
-        wa.as_ptr(),
-        wa.len() as i32,
-        wb.as_ptr(),
-        wb.len() as i32,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    if r == 0 { 0 } else { r - 2 }
+    super::locale::narrow_coll(a, b, max, ignore_case, std::ptr::null_mut())
 }
 
 unsafe fn mbstrlen_cp(s: *const u8, cp: u32) -> usize {
@@ -640,13 +642,700 @@ pub unsafe extern "win64" fn _mbscmp(s1: *const u8, s2: *const u8) -> i32 {
 }
 
 pub unsafe extern "win64" fn _mbscmp_l(s1: *const u8, s2: *const u8, l: *mut c_void) -> i32 {
-    let cp = if l.is_null() {
-        super::locale::_getmbcp().max(0) as u32
-    } else {
-        super::locale::locale_obj_cp(l)
-    };
-    mbscmp_cp(s1, s2, cp)
+    mbscmp_cp(s1, s2, super::locale::mbcs_cp(l))
 }
+
+// The _mbs family uses the snapshot's multibyte code page, independent
+// of LC_CTYPE. Windows treats these as single- or double-byte operations,
+// even when the separate restartable conversion routines support UTF-8.
+// @exports _mbsdup _mbsstr
+pub use self::{_strdup as _mbsdup, strstr as _mbsstr};
+
+fn mb_error(name: &str, error: i32) -> i32 {
+    errno::set(error);
+    invalid_parameter(name);
+    error
+}
+
+// Return the packed big-endian DBCS value and the number of non-NUL bytes.
+// For a terminal orphan, _mbsnextc still returns lead << 8, but traversal
+// must stop at its NUL. A hard byte limit never permits a second-byte read.
+unsafe fn mb_at(s: *const u8, cp: u32, available: usize) -> (u32, usize) {
+    if available == 0 || *s == 0 {
+        return (0, 0);
+    }
+    if !mb_lead(cp, *s) {
+        return (u32::from(*s), 1);
+    }
+    if available == 1 {
+        return (0, 0);
+    }
+    let second = *s.add(1);
+    ((u32::from(*s) << 8) | u32::from(second), 1 + usize::from(second != 0))
+}
+
+pub unsafe extern "win64" fn _mbsnextc_l(s: *const u8, l: *mut c_void) -> u32 {
+    if s.is_null() { return 0; }
+    mb_at(s, mbcs_cp(l), 2).0
+}
+
+pub unsafe extern "win64" fn _mbclen_l(s: *const u8, l: *mut c_void) -> usize {
+    if s.is_null() { return 0; }
+    mb_at(s, mbcs_cp(l), 2).1.max(1)
+}
+
+pub unsafe extern "win64" fn _mbsinc_l(s: *const u8, l: *mut c_void) -> *mut u8 {
+    if s.is_null() { return std::ptr::null_mut(); }
+    s.add(_mbclen_l(s, l)).cast_mut()
+}
+
+pub unsafe extern "win64" fn _mbsdec_l(
+    start: *const u8, cur: *const u8, l: *mut c_void,
+) -> *mut u8 {
+    if start.is_null() || cur.is_null() {
+        mb_error("_mbsdec_l", EINVAL);
+        return std::ptr::null_mut();
+    }
+    if cur <= start { return std::ptr::null_mut(); }
+    let prev = cur.sub(1);
+    if super::locale::_ismbstrail_l(start, prev, l) != 0 {
+        prev.sub(1).cast_mut()
+    } else {
+        prev.cast_mut()
+    }
+}
+
+pub unsafe extern "win64" fn _mbsninc(mut s: *const u8, count: usize) -> *mut u8 {
+    if s.is_null() { return std::ptr::null_mut(); }
+    let cp = mbcs_cp(std::ptr::null_mut());
+    for _ in 0..count {
+        let (value, width) = mb_at(s, cp, 2);
+        if width == 0 || (value > 255 && width == 1) { break; }
+        s = s.add(width);
+    }
+    s.cast_mut()
+}
+
+pub unsafe extern "win64" fn _mbsnlen_l(s: *const u8, max: usize, l: *mut c_void) -> usize {
+    if s.is_null() || max == 0 { return 0; }
+    let cp = mbcs_cp(l);
+    let (mut bytes, mut chars) = (0, 0);
+    while bytes < max {
+        let p = s.add(bytes);
+        if *p == 0 { return chars; }
+        let (value, width) = mb_at(p, cp, max - bytes);
+        if width == 0 { break; }
+        if value > 255 && width == 1 { return chars; }
+        bytes += width;
+        chars += 1;
+    }
+    // _mbsnlen returns the byte limit if there was no terminator in range.
+    max
+}
+
+pub unsafe extern "win64" fn _mbslen_l(s: *const u8, l: *mut c_void) -> usize {
+    _mbsnlen_l(s, usize::MAX, l)
+}
+
+pub unsafe extern "win64" fn _mbsnccnt_l(s: *const u8, max: usize, l: *mut c_void) -> usize {
+    if max == 0 { return 0; }
+    if s.is_null() {
+        mb_error("_mbsnccnt_l", EINVAL);
+        return 0;
+    }
+    let cp = mbcs_cp(l);
+    let (mut bytes, mut chars) = (0, 0);
+    while bytes < max {
+        let (value, width) = mb_at(s.add(bytes), cp, max - bytes);
+        if width == 0 { break; }
+        bytes += width;
+        chars += 1;
+        if value > 255 && width == 1 { break; }
+    }
+    chars
+}
+
+pub unsafe extern "win64" fn _mbsnbcnt_l(s: *const u8, chars: usize, l: *mut c_void) -> usize {
+    if chars == 0 { return 0; }
+    if s.is_null() {
+        mb_error("_mbsnbcnt_l", EINVAL);
+        return 0;
+    }
+    let cp = mbcs_cp(l);
+    let mut bytes = 0;
+    for _ in 0..chars {
+        let (value, width) = mb_at(s.add(bytes), cp, 2);
+        if width == 0 { break; }
+        if value > 255 && width == 1 {
+            // The CRT includes the NUL that stands in for a missing trail byte.
+            return bytes + 2;
+        }
+        bytes += width;
+    }
+    bytes
+}
+
+pub unsafe extern "win64" fn _mbccpy_s_l(
+    dst: *mut u8, size: usize, copied: *mut i32, src: *const u8, l: *mut c_void,
+) -> i32 {
+    if !copied.is_null() { copied.write_unaligned(0); }
+    if dst.is_null() || size == 0 { return mb_error("_mbccpy_s_l", EINVAL); }
+    *dst = 0;
+    if src.is_null() { return mb_error("_mbccpy_s_l", EINVAL); }
+    let (value, width) = mb_at(src, mbcs_cp(l), 2);
+    if value > 255 && width == 1 {
+        if !copied.is_null() { copied.write_unaligned(1); }
+        errno::set(super::errno::EILSEQ);
+        return super::errno::EILSEQ;
+    }
+    let count = width.max(1);
+    if count > size { return mb_error("_mbccpy_s_l", ERANGE); }
+    std::ptr::copy(src, dst, count);
+    if !copied.is_null() { copied.write_unaligned(count as i32); }
+    0
+}
+
+pub unsafe extern "win64" fn _mbccpy_l(dst: *mut u8, src: *const u8, l: *mut c_void) {
+    _mbccpy_s_l(dst, 2, std::ptr::null_mut(), src, l);
+}
+
+unsafe fn mb_find(mut s: *const u8, mut c: u32, cp: u32, last: bool) -> *mut u8 {
+    let mut found = std::ptr::null_mut();
+    if !matches!(cp, 932 | 936 | 949 | 950) { c &= 0xff; }
+    loop {
+        let (value, width) = mb_at(s, cp, 2);
+        if value == c {
+            found = s.cast_mut();
+            if !last { return found; }
+        }
+        if width == 0 { return found; }
+        s = s.add(width);
+    }
+}
+
+pub unsafe extern "win64" fn _mbschr_l(s: *const u8, c: u32, l: *mut c_void) -> *mut u8 {
+    if s.is_null() {
+        mb_error("_mbschr_l", EINVAL);
+        return std::ptr::null_mut();
+    }
+    mb_find(s, c, mbcs_cp(l), false)
+}
+
+pub unsafe extern "win64" fn _mbsrchr_l(s: *const u8, c: u32, l: *mut c_void) -> *mut u8 {
+    if s.is_null() {
+        mb_error("_mbsrchr_l", EINVAL);
+        return std::ptr::null_mut();
+    }
+    mb_find(s, c, mbcs_cp(l), true)
+}
+
+unsafe fn mb_span(s: *const u8, set: *const u8, cp: u32, accept: bool) -> usize {
+    let mut pos = 0;
+    loop {
+        let (value, width) = mb_at(s.add(pos), cp, 2);
+        if width == 0 || mb_find(set, value, cp, false).is_null() == accept {
+            return pos;
+        }
+        pos += width;
+    }
+}
+
+pub unsafe extern "win64" fn _mbsspn_l(s: *const u8, set: *const u8, l: *mut c_void) -> usize {
+    if s.is_null() || set.is_null() {
+        mb_error("_mbsspn_l", EINVAL);
+        return 0;
+    }
+    mb_span(s, set, mbcs_cp(l), true)
+}
+
+pub unsafe extern "win64" fn _mbscspn_l(s: *const u8, set: *const u8, l: *mut c_void) -> usize {
+    if s.is_null() || set.is_null() {
+        mb_error("_mbscspn_l", EINVAL);
+        return 0;
+    }
+    mb_span(s, set, mbcs_cp(l), false)
+}
+
+pub unsafe extern "win64" fn _mbsspnp_l(s: *const u8, set: *const u8, l: *mut c_void) -> *mut u8 {
+    let span = _mbsspn_l(s, set, l);
+    if s.is_null() || set.is_null() || *s.add(span) == 0 { std::ptr::null_mut() }
+    else { s.add(span).cast_mut() }
+}
+
+pub unsafe extern "win64" fn _mbspbrk_l(s: *const u8, set: *const u8, l: *mut c_void) -> *mut u8 {
+    let span = _mbscspn_l(s, set, l);
+    if s.is_null() || set.is_null() || *s.add(span) == 0 { std::ptr::null_mut() }
+    else { s.add(span).cast_mut() }
+}
+
+pub unsafe extern "win64" fn _mbsrev_l(s: *mut u8, l: *mut c_void) -> *mut u8 {
+    if s.is_null() {
+        mb_error("_mbsrev_l", EINVAL);
+        return std::ptr::null_mut();
+    }
+    let cp = mbcs_cp(l);
+    let mut p = s;
+    while *p != 0 {
+        if mb_lead(cp, *p) {
+            if *p.add(1) == 0 {
+                *p = 0;
+                break;
+            }
+            std::ptr::swap(p, p.add(1));
+            p = p.add(1);
+        }
+        p = p.add(1);
+    }
+    _strrev(s)
+}
+
+pub unsafe extern "win64" fn _mbstok_s_l(
+    s: *mut u8, delim: *const u8, context: *mut *mut u8, l: *mut c_void,
+) -> *mut u8 {
+    if context.is_null() || delim.is_null() || (s.is_null() && context.read_unaligned().is_null()) {
+        mb_error("_mbstok_s_l", EINVAL);
+        return std::ptr::null_mut();
+    }
+    let cp = mbcs_cp(l);
+    let p = if s.is_null() { context.read_unaligned() } else { s };
+    let start = p.add(mb_span(p, delim, cp, true));
+    if *start == 0 {
+        context.write_unaligned(start);
+        return std::ptr::null_mut();
+    }
+    let end = start.add(mb_span(start, delim, cp, false));
+    let (_, width) = mb_at(end, cp, 2);
+    if width != 0 {
+        end.write_bytes(0, width);
+    }
+    context.write_unaligned(end.add(width));
+    start
+}
+
+pub unsafe extern "win64" fn _mbstok_l(s: *mut u8, delim: *const u8, l: *mut c_void) -> *mut u8 {
+    thread_local! {
+        static NEXT: std::cell::Cell<*mut u8> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    }
+    NEXT.with(|next| _mbstok_s_l(s, delim, next.as_ptr(), l))
+}
+
+fn mb_case(value: u32, cp: u32, upper: bool) -> u32 {
+    if value < 128 {
+        let b = value as u8;
+        return u32::from(if upper { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() });
+    }
+    if value > 0xffff || (value > 0xff && !mb_lead(cp, (value >> 8) as u8)) {
+        return value;
+    }
+    let Some(unit) = mb_unit(cp, value) else { return value };
+    let mapped = crate::kernel32::string::case_map_unit_icu("", unit, upper);
+    if mapped == unit { return value; }
+    match crate::kernel32::string::encode_utf16_to_cp(cp, &[mapped], None) {
+        Ok((bytes, false)) if bytes.len() == 1 => u32::from(bytes[0]),
+        Ok((bytes, false)) if bytes.len() == 2 => u32::from(u16::from_be_bytes([bytes[0], bytes[1]])),
+        _ => value,
+    }
+}
+
+pub unsafe extern "win64" fn _mbctolower_l(c: u32, l: *mut c_void) -> u32 {
+    mb_case(c, mbcs_cp(l), false)
+}
+pub unsafe extern "win64" fn _mbctoupper_l(c: u32, l: *mut c_void) -> u32 {
+    mb_case(c, mbcs_cp(l), true)
+}
+
+unsafe fn mb_cmp(
+    mut a: *const u8, mut b: *const u8, mut count: usize, l: *mut c_void,
+    by_bytes: bool, ignore_case: bool,
+) -> i32 {
+    if count == 0 { return 0; }
+    if a.is_null() || b.is_null() {
+        mb_error("multibyte comparison", EINVAL);
+        return i32::MAX;
+    }
+    let cp = mbcs_cp(l);
+    while count != 0 {
+        if *a == 0 || *b == 0 {
+            return (*a != 0) as i32 - (*b != 0) as i32;
+        }
+        let bound = if by_bytes { count } else { 2 };
+        let (mut av, aw) = mb_at(a, cp, bound);
+        let (mut bv, bw) = mb_at(b, cp, bound);
+        if ignore_case {
+            av = mb_case(av, cp, false);
+            bv = mb_case(bv, cp, false);
+        }
+        if av != bv { return if av < bv { -1 } else { 1 }; }
+        if aw == 0 || bw == 0 { break; }
+        a = a.add(aw);
+        b = b.add(bw);
+        count -= if by_bytes { aw } else { 1 };
+    }
+    0
+}
+
+pub unsafe extern "win64" fn _mbsicmp_l(a: *const u8, b: *const u8, l: *mut c_void) -> i32 {
+    mb_cmp(a, b, usize::MAX, l, false, true)
+}
+pub unsafe extern "win64" fn _mbsncmp_l(a: *const u8, b: *const u8, n: usize, l: *mut c_void) -> i32 {
+    mb_cmp(a, b, n, l, false, false)
+}
+pub unsafe extern "win64" fn _mbsnicmp_l(a: *const u8, b: *const u8, n: usize, l: *mut c_void) -> i32 {
+    mb_cmp(a, b, n, l, false, true)
+}
+pub unsafe extern "win64" fn _mbsnbcmp_l(a: *const u8, b: *const u8, n: usize, l: *mut c_void) -> i32 {
+    mb_cmp(a, b, n, l, true, false)
+}
+pub unsafe extern "win64" fn _mbsnbicmp_l(a: *const u8, b: *const u8, n: usize, l: *mut c_void) -> i32 {
+    mb_cmp(a, b, n, l, true, true)
+}
+
+// Copy routines differ in their units and terminator rules. The plain
+// versions pad to the requested count, while checked versions always
+// reserve a terminator and preserve bytes outside the stated capacity.
+pub unsafe extern "win64" fn _mbsnbcpy_l(
+    dst: *mut u8, src: *const u8, n: usize, l: *mut c_void,
+) -> *mut u8 {
+    if n == 0 { return dst; }
+    if dst.is_null() || src.is_null() {
+        mb_error("_mbsnbcpy_l", EINVAL);
+        return std::ptr::null_mut();
+    }
+    let cp = mbcs_cp(l);
+    let mut lead = false;
+    let mut pos = 0;
+    while pos < n && *src.add(pos) != 0 {
+        let b = *src.add(pos);
+        lead = !lead && mb_lead(cp, b);
+        *dst.add(pos) = b;
+        pos += 1;
+    }
+    if lead { *dst.add(pos - 1) = 0; }
+    dst.add(pos).write_bytes(0, n - pos);
+    dst
+}
+
+pub unsafe extern "win64" fn _mbsncpy_l(
+    dst: *mut u8, src: *const u8, mut n: usize, l: *mut c_void,
+) -> *mut u8 {
+    if n == 0 { return dst; }
+    if dst.is_null() || src.is_null() {
+        mb_error("_mbsncpy_l", EINVAL);
+        return std::ptr::null_mut();
+    }
+    let cp = mbcs_cp(l);
+    let mut pos = 0;
+    while n != 0 && *src.add(pos) != 0 {
+        let (value, width) = mb_at(src.add(pos), cp, 2);
+        n -= 1;
+        if value > 255 && width == 1 {
+            dst.add(pos).write_bytes(0, 2);
+            pos += 2;
+            break;
+        }
+        std::ptr::copy(src.add(pos), dst.add(pos), width);
+        pos += width;
+    }
+    dst.add(pos).write_bytes(0, n);
+    dst
+}
+
+pub unsafe extern "win64" fn _mbsnbcpy_s_l(
+    dst: *mut u8, size: usize, src: *const u8, n: usize, l: *mut c_void,
+) -> i32 {
+    if dst.is_null() || size == 0 { return EINVAL; }
+    if src.is_null() { *dst = 0; return EINVAL; }
+    if n == 0 { return 0; }
+    let cp = mbcs_cp(l);
+    let mut lead = false;
+    let mut pos = 0;
+    while pos < n.min(size) && *src.add(pos) != 0 {
+        let b = *src.add(pos);
+        lead = !lead && mb_lead(cp, b);
+        *dst.add(pos) = b;
+        pos += 1;
+    }
+    if lead { *dst.add(pos - 1) = 0; }
+    // This family reports ERANGE directly. Wine's tests check that only
+    // dst[0] is cleared after the prefix filled all available bytes.
+    if pos == size { *dst = 0; return ERANGE; }
+    *dst.add(pos) = 0;
+    0
+}
+
+pub unsafe extern "win64" fn _mbscpy_s_l(
+    dst: *mut u8, size: usize, src: *const u8, l: *mut c_void,
+) -> i32 {
+    _mbsnbcpy_s_l(dst, size, src, usize::MAX, l)
+}
+
+pub unsafe extern "win64" fn _mbsncpy_s_l(
+    dst: *mut u8, size: usize, src: *const u8, n: usize, l: *mut c_void,
+) -> i32 {
+    if dst.is_null() && size == 0 && n == 0 { return 0; }
+    if dst.is_null() || size == 0 { return mb_error("_mbsncpy_s_l", EINVAL); }
+    if src.is_null() {
+        *dst = 0;
+        return mb_error("_mbsncpy_s_l", EINVAL);
+    }
+    let cp = mbcs_cp(l);
+    let mut pos = 0;
+    for _ in 0..n {
+        let (value, width) = mb_at(src.add(pos), cp, 2);
+        if width == 0 { break; }
+        if width == 1 && value > 255 {
+            if n == usize::MAX { break; }
+            *dst = 0;
+            errno::set(super::errno::EILSEQ);
+            return super::errno::EILSEQ;
+        }
+        if width >= size - pos {
+            if n == usize::MAX {
+                *dst.add(pos) = 0;
+                return STRUNCATE;
+            }
+            *dst = 0;
+            return mb_error("_mbsncpy_s_l", ERANGE);
+        }
+        std::ptr::copy(src.add(pos), dst.add(pos), width);
+        pos += width;
+    }
+    *dst.add(pos) = 0;
+    0
+}
+
+// Scan by character boundaries, since a trail byte can itself fall in
+// the lead-byte range. Return the terminator offset and any orphan lead.
+unsafe fn mb_end(s: *const u8, size: usize, cp: u32) -> Option<(usize, bool)> {
+    let mut pos = 0;
+    let mut lead = false;
+    while pos < size {
+        let b = *s.add(pos);
+        if b == 0 { return Some((pos - usize::from(lead), lead)); }
+        lead = !lead && mb_lead(cp, b);
+        pos += 1;
+    }
+    None
+}
+
+pub unsafe extern "win64" fn _mbscat_s_l(
+    dst: *mut u8, size: usize, src: *const u8, l: *mut c_void,
+) -> i32 {
+    if dst.is_null() || src.is_null() { return mb_error("_mbscat_s_l", EINVAL); }
+    let cp = mbcs_cp(l);
+    let Some((start, orphan)) = mb_end(dst, size, cp) else {
+        if size != 0 { *dst = 0; }
+        return mb_error("_mbscat_s_l", EINVAL);
+    };
+    let mut pos = start;
+    let mut lead = false;
+    while pos < size && *src.add(pos - start) != 0 {
+        let b = *src.add(pos - start);
+        lead = !lead && mb_lead(cp, b);
+        *dst.add(pos) = b;
+        pos += 1;
+    }
+    if pos == size {
+        *dst = 0;
+        return mb_error("_mbscat_s_l", ERANGE);
+    }
+    *dst.add(pos - usize::from(lead)) = 0;
+    if orphan || lead { super::errno::EILSEQ } else { 0 }
+}
+
+pub unsafe extern "win64" fn _mbsnbcat_s_l(
+    dst: *mut u8, size: usize, src: *const u8, n: usize, l: *mut c_void,
+) -> i32 {
+    if dst.is_null() && size == 0 && n == 0 { return 0; }
+    if dst.is_null() || src.is_null() || size == 0 {
+        if !dst.is_null() && size != 0 { *dst = 0; }
+        return mb_error("_mbsnbcat_s_l", EINVAL);
+    }
+    let Some((start, _)) = mb_end(dst, size, mbcs_cp(l)) else {
+        *dst = 0;
+        errno::set(EINVAL);
+        return EINVAL;
+    };
+    let copied = strnlen(src, n.min(size - start));
+    std::ptr::copy(src, dst.add(start), copied);
+    if copied == size - start {
+        *dst = 0;
+        errno::set(ERANGE);
+        return ERANGE;
+    }
+    *dst.add(start + copied) = 0;
+    0
+}
+
+pub unsafe extern "win64" fn _mbsnbcat_l(
+    dst: *mut u8, src: *const u8, n: usize, l: *mut c_void,
+) -> *mut u8 {
+    if dst.is_null() || src.is_null() {
+        mb_error("_mbsnbcat_l", EINVAL);
+        return std::ptr::null_mut();
+    }
+    let Some((pos, _)) = mb_end(dst, usize::MAX, mbcs_cp(l)) else { return std::ptr::null_mut() };
+    let bytes = strnlen(src, n);
+    std::ptr::copy(src, dst.add(pos), bytes);
+    *dst.add(pos + bytes) = 0;
+    dst
+}
+
+pub unsafe extern "win64" fn _mbsncat_l(
+    dst: *mut u8, src: *const u8, n: usize, l: *mut c_void,
+) -> *mut u8 {
+    if n == 0 { return dst; }
+    if dst.is_null() || src.is_null() {
+        mb_error("_mbsncat_l", EINVAL);
+        return std::ptr::null_mut();
+    }
+    let cp = mbcs_cp(l);
+    let Some((pos, _)) = mb_end(dst, usize::MAX, cp) else { return std::ptr::null_mut() };
+    let mut bytes = 0;
+    for _ in 0..n {
+        let (value, width) = mb_at(src.add(bytes), cp, 2);
+        if width == 0 || (width == 1 && value > 255) { break; }
+        bytes += width;
+    }
+    std::ptr::copy(src, dst.add(pos), bytes);
+    *dst.add(pos + bytes) = 0;
+    dst
+}
+
+unsafe fn mb_set(s: *mut u8, value: u32, n: usize, by_bytes: bool, l: *mut c_void) -> *mut u8 {
+    if n == 0 { return s; }
+    if s.is_null() {
+        mb_error("multibyte set", EINVAL);
+        return std::ptr::null_mut();
+    }
+    if value < 256 || !matches!(mbcs_cp(l), 932 | 936 | 949 | 950) {
+        return _strnset(s, value as i32, n);
+    }
+    let pair = (value as u16).to_be_bytes();
+    let mut left = n;
+    let mut p = s;
+    while left != 0 && *p != 0 {
+        if (by_bytes && left == 1) || *p.add(1) == 0 {
+            *p = if by_bytes { b' ' } else { 0 };
+            break;
+        }
+        *p = pair[0];
+        *p.add(1) = pair[1];
+        p = p.add(2);
+        left -= if by_bytes { 2 } else { 1 };
+    }
+    s
+}
+
+pub unsafe extern "win64" fn _mbsset_l(s: *mut u8, c: u32, l: *mut c_void) -> *mut u8 {
+    mb_set(s, c, usize::MAX, false, l)
+}
+pub unsafe extern "win64" fn _mbsnset_l(s: *mut u8, c: u32, n: usize, l: *mut c_void) -> *mut u8 {
+    mb_set(s, c, n, false, l)
+}
+pub unsafe extern "win64" fn _mbsnbset_l(s: *mut u8, c: u32, n: usize, l: *mut c_void) -> *mut u8 {
+    mb_set(s, c, n, true, l)
+}
+
+unsafe fn mb_change_case(s: *mut u8, size: usize, upper: bool, l: *mut c_void) -> i32 {
+    if s.is_null() && size == 0 { return 0; }
+    if s.is_null() || size == 0 { return mb_error("multibyte case conversion", EINVAL); }
+    let cp = mbcs_cp(l);
+    let Some((len, orphan)) = mb_end(s, size, cp) else {
+        *s = 0;
+        return mb_error("multibyte case conversion", EINVAL);
+    };
+    if orphan {
+        *s = 0;
+        errno::set(super::errno::EILSEQ);
+        return super::errno::EILSEQ;
+    }
+    let mut pos = 0;
+    while pos < len {
+        let (value, width) = mb_at(s.add(pos), cp, len - pos);
+        let mapped = mb_case(value, cp, upper);
+        // In-place conversion must never grow a character into its neighbor.
+        match width {
+            1 if mapped <= 255 => *s.add(pos) = mapped as u8,
+            2 if mapped > 255 => {
+                *s.add(pos) = (mapped >> 8) as u8;
+                *s.add(pos + 1) = mapped as u8;
+            }
+            0 => break,
+            _ => {}
+        }
+        pos += width;
+    }
+    0
+}
+
+pub unsafe extern "win64" fn _mbslwr_s_l(s: *mut u8, n: usize, l: *mut c_void) -> i32 {
+    mb_change_case(s, n, false, l)
+}
+pub unsafe extern "win64" fn _mbsupr_s_l(s: *mut u8, n: usize, l: *mut c_void) -> i32 {
+    mb_change_case(s, n, true, l)
+}
+pub unsafe extern "win64" fn _mbslwr_l(s: *mut u8, l: *mut c_void) -> *mut u8 {
+    if s.is_null() || mb_change_case(s, usize::MAX, false, l) != 0 { std::ptr::null_mut() } else { s }
+}
+pub unsafe extern "win64" fn _mbsupr_l(s: *mut u8, l: *mut c_void) -> *mut u8 {
+    if s.is_null() || mb_change_case(s, usize::MAX, true, l) != 0 { std::ptr::null_mut() } else { s }
+}
+
+macro_rules! current_mb {
+    ($name:ident, $local:ident, ($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+        pub unsafe extern "win64" fn $name($($arg: $ty),*) -> $ret {
+            $local($($arg,)* std::ptr::null_mut())
+        }
+    };
+}
+current_mb!(_mbsncpy, _mbsncpy_l, (dst: *mut u8, src: *const u8, n: usize) -> *mut u8);
+current_mb!(_mbsnbcpy, _mbsnbcpy_l, (dst: *mut u8, src: *const u8, n: usize) -> *mut u8);
+current_mb!(_mbscpy_s, _mbscpy_s_l, (dst: *mut u8, size: usize, src: *const u8) -> i32);
+current_mb!(_mbsnbcpy_s, _mbsnbcpy_s_l, (dst: *mut u8, size: usize, src: *const u8, n: usize) -> i32);
+current_mb!(_mbsncpy_s, _mbsncpy_s_l, (dst: *mut u8, size: usize, src: *const u8, n: usize) -> i32);
+current_mb!(_mbscat_s, _mbscat_s_l, (dst: *mut u8, size: usize, src: *const u8) -> i32);
+current_mb!(_mbsnbcat_s, _mbsnbcat_s_l, (dst: *mut u8, size: usize, src: *const u8, n: usize) -> i32);
+current_mb!(_mbsnbcat, _mbsnbcat_l, (dst: *mut u8, src: *const u8, n: usize) -> *mut u8);
+current_mb!(_mbsncat, _mbsncat_l, (dst: *mut u8, src: *const u8, n: usize) -> *mut u8);
+current_mb!(_mbsset, _mbsset_l, (s: *mut u8, c: u32) -> *mut u8);
+current_mb!(_mbsnset, _mbsnset_l, (s: *mut u8, c: u32, n: usize) -> *mut u8);
+current_mb!(_mbsnbset, _mbsnbset_l, (s: *mut u8, c: u32, n: usize) -> *mut u8);
+current_mb!(_mbslwr, _mbslwr_l, (s: *mut u8) -> *mut u8);
+current_mb!(_mbsupr, _mbsupr_l, (s: *mut u8) -> *mut u8);
+current_mb!(_mbslwr_s, _mbslwr_s_l, (s: *mut u8, n: usize) -> i32);
+current_mb!(_mbsupr_s, _mbsupr_s_l, (s: *mut u8, n: usize) -> i32);
+// @exports _mbsncpy _mbsnbcpy _mbscpy_s _mbsnbcpy_s _mbsncpy_s _mbscat_s _mbsnbcat_s _mbsnbcat _mbsncat
+// @exports _mbsset _mbsnset _mbsnbset _mbslwr _mbsupr _mbslwr_s _mbsupr_s
+current_mb!(_mbsnextc, _mbsnextc_l, (s: *const u8) -> u32);
+current_mb!(_mbclen, _mbclen_l, (s: *const u8) -> usize);
+current_mb!(_mbsinc, _mbsinc_l, (s: *const u8) -> *mut u8);
+current_mb!(_mbsdec, _mbsdec_l, (start: *const u8, cur: *const u8) -> *mut u8);
+current_mb!(_mbslen, _mbslen_l, (s: *const u8) -> usize);
+current_mb!(_mbsnlen, _mbsnlen_l, (s: *const u8, n: usize) -> usize);
+current_mb!(_mbsnccnt, _mbsnccnt_l, (s: *const u8, n: usize) -> usize);
+current_mb!(_mbsnbcnt, _mbsnbcnt_l, (s: *const u8, n: usize) -> usize);
+current_mb!(_mbccpy, _mbccpy_l, (dst: *mut u8, src: *const u8) -> ());
+current_mb!(_mbccpy_s, _mbccpy_s_l, (dst: *mut u8, n: usize, copied: *mut i32, src: *const u8) -> i32);
+current_mb!(_mbschr, _mbschr_l, (s: *const u8, c: u32) -> *mut u8);
+current_mb!(_mbsrchr, _mbsrchr_l, (s: *const u8, c: u32) -> *mut u8);
+current_mb!(_mbsspn, _mbsspn_l, (s: *const u8, set: *const u8) -> usize);
+current_mb!(_mbscspn, _mbscspn_l, (s: *const u8, set: *const u8) -> usize);
+current_mb!(_mbsspnp, _mbsspnp_l, (s: *const u8, set: *const u8) -> *mut u8);
+current_mb!(_mbspbrk, _mbspbrk_l, (s: *const u8, set: *const u8) -> *mut u8);
+current_mb!(_mbsrev, _mbsrev_l, (s: *mut u8) -> *mut u8);
+current_mb!(_mbstok, _mbstok_l, (s: *mut u8, delim: *const u8) -> *mut u8);
+current_mb!(_mbstok_s, _mbstok_s_l, (s: *mut u8, delim: *const u8, ctx: *mut *mut u8) -> *mut u8);
+current_mb!(_mbctolower, _mbctolower_l, (c: u32) -> u32);
+current_mb!(_mbctoupper, _mbctoupper_l, (c: u32) -> u32);
+current_mb!(_mbsicmp, _mbsicmp_l, (a: *const u8, b: *const u8) -> i32);
+current_mb!(_mbsncmp, _mbsncmp_l, (a: *const u8, b: *const u8, n: usize) -> i32);
+current_mb!(_mbsnicmp, _mbsnicmp_l, (a: *const u8, b: *const u8, n: usize) -> i32);
+current_mb!(_mbsnbcmp, _mbsnbcmp_l, (a: *const u8, b: *const u8, n: usize) -> i32);
+current_mb!(_mbsnbicmp, _mbsnbicmp_l, (a: *const u8, b: *const u8, n: usize) -> i32);
+// @exports _mbsnextc _mbclen _mbsinc _mbsdec _mbslen _mbsnlen _mbsnccnt _mbsnbcnt _mbccpy _mbccpy_s
+// @exports _mbschr _mbsrchr _mbsspn _mbscspn _mbsspnp _mbspbrk _mbsrev _mbstok _mbstok_s
+// @exports _mbctolower _mbctoupper _mbsicmp _mbsncmp _mbsnicmp _mbsnbcmp _mbsnbicmp
 
 pub unsafe extern "win64" fn strcoll(a: *const u8, b: *const u8) -> i32 {
     narrow_coll_impl(a, b, None, false)
@@ -661,66 +1350,7 @@ pub unsafe extern "win64" fn _strnicoll(a: *const u8, b: *const u8, n: usize) ->
     narrow_coll_impl(a, b, Some(n), true)
 }
 pub unsafe extern "win64" fn strxfrm(d: *mut u8, s: *const u8, n: usize) -> usize {
-    let (is_c, cp, bcp47) = super::locale::collate_cp_and_bcp47(std::ptr::null_mut());
-    if is_c {
-        let len = strlen(s);
-        if len < n && !d.is_null() {
-            std::ptr::copy_nonoverlapping(s, d, len + 1);
-        }
-        return len;
-    }
-    let bytes = std::slice::from_raw_parts(s, strlen(s));
-    if bytes.is_empty() {
-        if n > 0 && !d.is_null() {
-            *d = 0;
-        }
-        return 0;
-    }
-    let w = crate::kernel32::string::decode_cp_to_utf16(cp, bytes)
-        .unwrap_or_else(|_| String::from_utf8_lossy(bytes).encode_utf16().collect());
-    if w.is_empty() {
-        if n > 0 && !d.is_null() {
-            *d = 0;
-        }
-        return 0;
-    }
-    let loc_w = crate::strings::to_wide_z(&bcp47);
-    const LCMAP_SORTKEY: u32 = 0x0000_0400;
-    let need = crate::kernel32::string::LCMapStringEx(
-        loc_w.as_ptr(),
-        LCMAP_SORTKEY,
-        w.as_ptr(),
-        w.len() as i32,
-        std::ptr::null_mut(),
-        0,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    if need <= 0 {
-        if n > 0 && !d.is_null() {
-            *d = 0;
-        }
-        return 0;
-    }
-    let mut key = vec![0u8; need as usize];
-    crate::kernel32::string::LCMapStringEx(
-        loc_w.as_ptr(),
-        LCMAP_SORTKEY,
-        w.as_ptr(),
-        w.len() as i32,
-        key.as_mut_ptr() as *mut u16,
-        need,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    let len = key.iter().position(|&b| b == 0).unwrap_or(key.len());
-    if len < n && !d.is_null() {
-        std::ptr::copy_nonoverlapping(key.as_ptr(), d, len);
-        *d.add(len) = 0;
-    }
-    len
+    super::locale::_strxfrm_l(d, s, n, std::ptr::null_mut())
 }
 
 pub unsafe extern "win64" fn strcpy(d: *mut u8, s: *const u8) -> *mut u8 {
@@ -771,7 +1401,7 @@ pub unsafe extern "win64" fn strcpy_s(d: *mut u8, sz: usize, s: *const u8) -> i3
     if s.is_null() {
         return bad_s("strcpy_s", d, sz, EINVAL);
     }
-    let n = strlen(s);
+    let n = strnlen(s, sz);
     if n >= sz {
         return bad_s("strcpy_s", d, sz, ERANGE);
     }
@@ -789,8 +1419,8 @@ pub unsafe extern "win64" fn strcat_s(d: *mut u8, sz: usize, s: *const u8) -> i3
     if dl == sz {
         return bad_s("strcat_s", d, sz, EINVAL);
     }
-    let n = strlen(s);
-    if dl + n >= sz {
+    let n = strnlen(s, sz - dl);
+    if n >= sz - dl {
         return bad_s("strcat_s", d, sz, ERANGE);
     }
     std::ptr::copy(s, d.add(dl), n + 1);
@@ -811,9 +1441,8 @@ pub unsafe extern "win64" fn strncpy_s(d: *mut u8, sz: usize, s: *const u8, coun
     if s.is_null() {
         return bad_s("strncpy_s", d, sz, EINVAL);
     }
-    let n = strnlen(s, count.min(if count == TRUNCATE { sz } else { count }));
+    let n = strnlen(s, count.min(sz));
     if count == TRUNCATE {
-        let n = strnlen(s, sz);
         if n >= sz {
             std::ptr::copy(s, d, sz - 1);
             *d.add(sz - 1) = 0;
@@ -856,7 +1485,7 @@ pub unsafe extern "win64" fn strncat_s(d: *mut u8, sz: usize, s: *const u8, coun
         *d.add(dl + n) = 0;
         return 0;
     }
-    let n = strnlen(s, count);
+    let n = strnlen(s, count.min(avail));
     if n >= avail {
         return bad_s("strncat_s", d, sz, ERANGE);
     }
@@ -919,27 +1548,32 @@ thread_local! {
 }
 
 pub unsafe extern "win64" fn strtok_s(s: *mut u8, delim: *const u8, ctx: *mut *mut u8) -> *mut u8 {
-    let mut p = if s.is_null() { *ctx } else { s };
-    if p.is_null() {
+    if delim.is_null() || ctx.is_null() || (s.is_null() && ctx.read_unaligned().is_null()) {
+        errno::set(EINVAL);
+        invalid_parameter("strtok_s");
         return std::ptr::null_mut();
     }
+    let mut p = if s.is_null() { ctx.read_unaligned() } else { s };
     p = p.add(strspn(p, delim));
-    if *p == 0 {
-        *ctx = p;
+    if p.read_unaligned() == 0 {
+        ctx.write_unaligned(p);
         return std::ptr::null_mut();
     }
     let start = p;
     p = p.add(strcspn(p, delim));
-    if *p != 0 {
-        *p = 0;
+    if p.read_unaligned() != 0 {
+        p.write_unaligned(0);
         p = p.add(1);
     }
-    *ctx = p;
+    ctx.write_unaligned(p);
     start
 }
 pub unsafe extern "win64" fn strtok(s: *mut u8, delim: *const u8) -> *mut u8 {
     STRTOK.with(|c| {
         let mut ctx = c.get();
+        if s.is_null() && ctx.is_null() {
+            return std::ptr::null_mut();
+        }
         let r = strtok_s(s, delim, &mut ctx);
         c.set(ctx);
         r
@@ -950,37 +1584,58 @@ pub unsafe extern "win64" fn __strncnt(s: *const u8, n: usize) -> usize {
     strnlen(s, n)
 }
 
-pub unsafe extern "win64" fn _strlwr(s: *mut u8) -> *mut u8 {
-    let tbl = active_tables();
-    let mut p = s;
-    while *p != 0 {
-        *p = tbl.lower[*p as usize];
-        p = p.add(1);
+// Validate the terminator before converting. A failing bounded conversion
+// must leave the buffer empty, with no partially converted suffix.
+unsafe fn case_string<T: Copy + Default + PartialEq>(
+    s: *mut T,
+    size: usize,
+    what: &str,
+    map: impl Fn(T) -> T,
+) -> i32 {
+    if !s.is_null() && size != 0 {
+        for end in 0..size {
+            if s.add(end).read_unaligned() == T::default() {
+                for i in 0..end {
+                    let p = s.add(i);
+                    p.write_unaligned(map(p.read_unaligned()));
+                }
+                return 0;
+            }
+        }
+        s.write_unaligned(T::default());
     }
+    errno::set(EINVAL);
+    invalid_parameter(what);
+    EINVAL
+}
+
+pub unsafe extern "win64" fn _strlwr_s_l(s: *mut u8, sz: usize, l: *mut c_void) -> i32 {
+    let tbl = tables_for_opt_locale(l);
+    case_string(s, sz, "_strlwr_s", |c| tbl.lower[c as usize])
+}
+pub unsafe extern "win64" fn _strlwr_l(s: *mut u8, l: *mut c_void) -> *mut u8 {
+    _strlwr_s_l(s, usize::MAX, l);
+    s
+}
+pub unsafe extern "win64" fn _strlwr(s: *mut u8) -> *mut u8 {
+    _strlwr_l(s, std::ptr::null_mut())
+}
+pub unsafe extern "win64" fn _strlwr_s(s: *mut u8, sz: usize) -> i32 {
+    _strlwr_s_l(s, sz, std::ptr::null_mut())
+}
+pub unsafe extern "win64" fn _strupr_s_l(s: *mut u8, sz: usize, l: *mut c_void) -> i32 {
+    let tbl = tables_for_opt_locale(l);
+    case_string(s, sz, "_strupr_s", |c| tbl.upper[c as usize])
+}
+pub unsafe extern "win64" fn _strupr_l(s: *mut u8, l: *mut c_void) -> *mut u8 {
+    _strupr_s_l(s, usize::MAX, l);
     s
 }
 pub unsafe extern "win64" fn _strupr(s: *mut u8) -> *mut u8 {
-    let tbl = active_tables();
-    let mut p = s;
-    while *p != 0 {
-        *p = tbl.upper[*p as usize];
-        p = p.add(1);
-    }
-    s
-}
-pub unsafe extern "win64" fn _strlwr_s(s: *mut u8, sz: usize) -> i32 {
-    if s.is_null() || strnlen(s, sz) == sz {
-        return bad_s("_strlwr_s", s, sz, EINVAL);
-    }
-    _strlwr(s);
-    0
+    _strupr_l(s, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn _strupr_s(s: *mut u8, sz: usize) -> i32 {
-    if s.is_null() || strnlen(s, sz) == sz {
-        return bad_s("_strupr_s", s, sz, EINVAL);
-    }
-    _strupr(s);
-    0
+    _strupr_s_l(s, sz, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn _strrev(s: *mut u8) -> *mut u8 {
     let n = strlen(s);
@@ -994,6 +1649,58 @@ pub unsafe extern "win64" fn _strset(s: *mut u8, c: i32) -> *mut u8 {
 pub unsafe extern "win64" fn _strnset(s: *mut u8, c: i32, n: usize) -> *mut u8 {
     std::ptr::write_bytes(s, c as u8, strnlen(s, n));
     s
+}
+
+// Reserve the last element for the original NUL. Even after the replacement
+// count is exhausted the CRT checks that a terminator exists within size.
+unsafe fn set_bounded<T: Copy + Default + PartialEq>(
+    what: &str,
+    s: *mut T,
+    size: usize,
+    value: T,
+    count: usize,
+) -> i32 {
+    if s.is_null() && size == 0 && count == 0 {
+        return 0;
+    }
+    if !s.is_null() && size != 0 {
+        for i in 0..size {
+            let p = s.add(i);
+            if p.read_unaligned() == T::default() {
+                return 0;
+            }
+            if i < count && i < size - 1 {
+                p.write_unaligned(value);
+            }
+        }
+        s.write_unaligned(T::default());
+    }
+    errno::set(EINVAL);
+    invalid_parameter(what);
+    EINVAL
+}
+
+pub unsafe extern "win64" fn _strset_s(s: *mut u8, size: usize, c: i32) -> i32 {
+    set_bounded("_strset_s", s, size, c as u8, usize::MAX)
+}
+pub unsafe extern "win64" fn _strnset_s(s: *mut u8, size: usize, c: i32, count: usize) -> i32 {
+    set_bounded("_strnset_s", s, size, c as u8, count)
+}
+pub unsafe extern "win64" fn _wcsset_s(s: *mut u16, size: usize, c: u16) -> i32 {
+    set_bounded("_wcsset_s", s, size, c, usize::MAX)
+}
+pub unsafe extern "win64" fn _wcsnset_s(s: *mut u16, size: usize, c: u16, count: usize) -> i32 {
+    set_bounded("_wcsnset_s", s, size, c, count)
+}
+
+pub unsafe extern "win64" fn _swab(src: *const u8, dst: *mut u8, len: i32) {
+    // Reading both bytes before writing also handles in-place swaps.
+    for pair in 0..(len.max(0) as usize / 2) {
+        let i = 2 * pair;
+        let (a, b) = (*src.add(i), *src.add(i + 1));
+        *dst.add(i) = b;
+        *dst.add(i + 1) = a;
+    }
 }
 
 pub unsafe extern "win64" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
@@ -1058,19 +1765,50 @@ pub unsafe extern "win64" fn memmove_s(d: *mut c_void, dsz: usize, s: *const c_v
     0
 }
 pub unsafe extern "win64" fn wmemcpy_s(d: *mut u16, dsz: usize, s: *const u16, n: usize) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    // The interface counts wchar_t units, not bytes.
+    if n > isize::MAX as usize / 2 || dsz > isize::MAX as usize / 2 {
+        errno::set(ERANGE);
+        invalid_parameter("wmemcpy_s");
+        return ERANGE;
+    }
     memcpy_s(d as _, dsz * 2, s as _, n * 2)
 }
 pub unsafe extern "win64" fn wmemmove_s(d: *mut u16, dsz: usize, s: *const u16, n: usize) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    // The interface counts wchar_t units, not bytes.
+    if n > isize::MAX as usize / 2 || dsz > isize::MAX as usize / 2 {
+        errno::set(ERANGE);
+        invalid_parameter("wmemmove_s");
+        return ERANGE;
+    }
     memmove_s(d as _, dsz * 2, s as _, n * 2)
 }
-pub unsafe extern "win64" fn _memicmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+pub unsafe extern "win64" fn _memicmp_l(a: *const u8, b: *const u8, n: usize, l: *mut c_void) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    if a.is_null() || b.is_null() {
+        errno::set(EINVAL);
+        invalid_parameter("_memicmp_l");
+        return i32::MAX;
+    }
+    let tbl = tables_for_opt_locale(l);
     for i in 0..n {
-        let (x, y) = ((*a.add(i)).to_ascii_lowercase(), (*b.add(i)).to_ascii_lowercase());
+        let x = tbl.lower[*a.add(i) as usize];
+        let y = tbl.lower[*b.add(i) as usize];
         if x != y {
             return x as i32 - y as i32;
         }
     }
     0
+}
+pub unsafe extern "win64" fn _memicmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    _memicmp_l(a, b, n, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn _memccpy(d: *mut u8, s: *const u8, c: i32, n: usize) -> *mut u8 {
     for i in 0..n {
@@ -1102,7 +1840,7 @@ pub unsafe extern "win64" fn wcscmp(a: *const u16, b: *const u16) -> i32 {
 }
 pub unsafe extern "win64" fn wcsncmp(a: *const u16, b: *const u16, n: usize) -> i32 {
     for i in 0..n {
-        let (x, y) = (*a.add(i), *b.add(i));
+        let (x, y) = (a.add(i).read_unaligned(), b.add(i).read_unaligned());
         if x != y {
             return if x < y { -1 } else { 1 };
         }
@@ -1113,6 +1851,9 @@ pub unsafe extern "win64" fn wcsncmp(a: *const u16, b: *const u16, n: usize) -> 
     0
 }
 unsafe fn wcsnicmp_with(a: *const u16, b: *const u16, n: usize, tbl: &LocaleCaseTables) -> i32 {
+    if n == 0 {
+        return 0;
+    }
     if a.is_null() || b.is_null() {
         errno::set(EINVAL);
         invalid_parameter("_wcsnicmp");
@@ -1145,37 +1886,7 @@ pub unsafe extern "win64" fn _wcsnicmp_l(a: *const u16, b: *const u16, n: usize,
     wcsnicmp_with(a, b, n, tables_for_opt_locale(l))
 }
 unsafe fn wide_coll_impl(a: *const u16, b: *const u16, max: Option<usize>, ignore_case: bool) -> i32 {
-    let (is_c, _, bcp47) = super::locale::collate_cp_and_bcp47(std::ptr::null_mut());
-    if is_c {
-        return match (max, ignore_case) {
-            (None, false) => wcscmp(a, b),
-            (None, true) => _wcsicmp(a, b),
-            (Some(n), false) => wcsncmp(a, b, n),
-            (Some(n), true) => _wcsnicmp(a, b, n),
-        };
-    }
-    let la = match max {
-        Some(n) => wcsnlen(a, n) as i32,
-        None => wcslen(a) as i32,
-    };
-    let lb = match max {
-        Some(n) => wcsnlen(b, n) as i32,
-        None => wcslen(b) as i32,
-    };
-    let loc_w = crate::strings::to_wide_z(&bcp47);
-    let flags = if ignore_case { 1 /* NORM_IGNORECASE */ } else { 0 };
-    let r = crate::kernel32::string::CompareStringEx(
-        loc_w.as_ptr(),
-        flags,
-        a,
-        la,
-        b,
-        lb,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    if r == 0 { 0 } else { r - 2 }
+    super::locale::wide_coll(a, b, max, ignore_case, std::ptr::null_mut())
 }
 
 pub unsafe extern "win64" fn wcscoll(a: *const u16, b: *const u16) -> i32 {
@@ -1191,59 +1902,7 @@ pub unsafe extern "win64" fn _wcsnicoll(a: *const u16, b: *const u16, n: usize) 
     wide_coll_impl(a, b, Some(n), true)
 }
 pub unsafe extern "win64" fn wcsxfrm(d: *mut u16, s: *const u16, n: usize) -> usize {
-    let (is_c, _, bcp47) = super::locale::collate_cp_and_bcp47(std::ptr::null_mut());
-    let slen = wcslen(s);
-    if is_c {
-        if slen < n && !d.is_null() {
-            std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, (slen + 1) * 2);
-        }
-        return slen;
-    }
-    if slen == 0 {
-        if n > 0 && !d.is_null() {
-            std::ptr::write_unaligned(d, 0);
-        }
-        return 0;
-    }
-    let loc_w = crate::strings::to_wide_z(&bcp47);
-    const LCMAP_SORTKEY: u32 = 0x0000_0400;
-    let need = crate::kernel32::string::LCMapStringEx(
-        loc_w.as_ptr(),
-        LCMAP_SORTKEY,
-        s,
-        slen as i32,
-        std::ptr::null_mut(),
-        0,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    if need <= 0 {
-        if n > 0 && !d.is_null() {
-            std::ptr::write_unaligned(d, 0);
-        }
-        return 0;
-    }
-    let mut key = vec![0u8; need as usize];
-    crate::kernel32::string::LCMapStringEx(
-        loc_w.as_ptr(),
-        LCMAP_SORTKEY,
-        s,
-        slen as i32,
-        key.as_mut_ptr() as *mut u16,
-        need,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    let len = key.iter().position(|&b| b == 0).unwrap_or(key.len());
-    if len < n && !d.is_null() {
-        for (i, &b) in key[..len].iter().enumerate() {
-            std::ptr::write_unaligned(d.add(i), b as u16);
-        }
-        std::ptr::write_unaligned(d.add(len), 0);
-    }
-    len
+    super::locale::_wcsxfrm_l(d, s, n, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn wcschr(s: *const u16, c: u16) -> *mut u16 {
     crate::misc::vcruntime140::wcschr(s, c)
@@ -1254,8 +1913,13 @@ pub unsafe extern "win64" fn wcsrchr(s: *const u16, c: u16) -> *mut u16 {
 pub unsafe extern "win64" fn wcsstr(haystack: *const u16, needle: *const u16) -> *mut u16 {
     crate::misc::vcruntime140::wcsstr(haystack, needle)
 }
+unsafe fn copy_wide(src: *const u16, dst: *mut u16, units: usize) {
+    // A typed ptr::copy would require aligned UTF-16 guest buffers.
+    std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), units * 2);
+}
+
 pub unsafe extern "win64" fn wcscpy(d: *mut u16, s: *const u16) -> *mut u16 {
-    std::ptr::copy(s, d, wcslen(s) + 1);
+    copy_wide(s, d, wcslen(s) + 1);
     d
 }
 pub unsafe extern "win64" fn wcscat(d: *mut u16, s: *const u16) -> *mut u16 {
@@ -1264,12 +1928,12 @@ pub unsafe extern "win64" fn wcscat(d: *mut u16, s: *const u16) -> *mut u16 {
 }
 pub unsafe extern "win64" fn wcsncpy(d: *mut u16, s: *const u16, n: usize) -> *mut u16 {
     let mut i = 0;
-    while i < n && *s.add(i) != 0 {
-        *d.add(i) = *s.add(i);
+    while i < n && s.add(i).read_unaligned() != 0 {
+        d.add(i).write_unaligned(s.add(i).read_unaligned());
         i += 1;
     }
     while i < n {
-        *d.add(i) = 0;
+        d.add(i).write_unaligned(0);
         i += 1;
     }
     d
@@ -1277,17 +1941,17 @@ pub unsafe extern "win64" fn wcsncpy(d: *mut u16, s: *const u16, n: usize) -> *m
 pub unsafe extern "win64" fn wcsncat(d: *mut u16, s: *const u16, n: usize) -> *mut u16 {
     let dl = wcslen(d);
     let mut i = 0;
-    while i < n && *s.add(i) != 0 {
-        *d.add(dl + i) = *s.add(i);
+    while i < n && s.add(i).read_unaligned() != 0 {
+        d.add(dl + i).write_unaligned(s.add(i).read_unaligned());
         i += 1;
     }
-    *d.add(dl + i) = 0;
+    d.add(dl + i).write_unaligned(0);
     d
 }
 
 unsafe fn bad_ws(what: &str, d: *mut u16, sz: usize, e: i32) -> i32 {
     if !d.is_null() && sz > 0 {
-        *d = 0;
+        d.write_unaligned(0);
     }
     errno::set(e);
     invalid_parameter(what);
@@ -1301,11 +1965,11 @@ pub unsafe extern "win64" fn wcscpy_s(d: *mut u16, sz: usize, s: *const u16) -> 
     if s.is_null() {
         return bad_ws("wcscpy_s", d, sz, EINVAL);
     }
-    let n = wcslen(s);
+    let n = wcsnlen(s, sz);
     if n >= sz {
         return bad_ws("wcscpy_s", d, sz, ERANGE);
     }
-    std::ptr::copy(s, d, n + 1);
+    copy_wide(s, d, n + 1);
     0
 }
 pub unsafe extern "win64" fn wcscat_s(d: *mut u16, sz: usize, s: *const u16) -> i32 {
@@ -1319,11 +1983,11 @@ pub unsafe extern "win64" fn wcscat_s(d: *mut u16, sz: usize, s: *const u16) -> 
     if dl == sz {
         return bad_ws("wcscat_s", d, sz, EINVAL);
     }
-    let n = wcslen(s);
-    if dl + n >= sz {
+    let n = wcsnlen(s, sz - dl);
+    if n >= sz - dl {
         return bad_ws("wcscat_s", d, sz, ERANGE);
     }
-    std::ptr::copy(s, d.add(dl), n + 1);
+    copy_wide(s, d.add(dl), n + 1);
     0
 }
 pub unsafe extern "win64" fn wcsncpy_s(d: *mut u16, sz: usize, s: *const u16, count: usize) -> i32 {
@@ -1334,7 +1998,7 @@ pub unsafe extern "win64" fn wcsncpy_s(d: *mut u16, sz: usize, s: *const u16, co
         return bad_ws("wcsncpy_s", std::ptr::null_mut(), 0, EINVAL);
     }
     if count == 0 {
-        *d = 0;
+        d.write_unaligned(0);
         return 0;
     }
     if s.is_null() {
@@ -1343,20 +2007,20 @@ pub unsafe extern "win64" fn wcsncpy_s(d: *mut u16, sz: usize, s: *const u16, co
     if count == TRUNCATE {
         let n = wcsnlen(s, sz);
         if n >= sz {
-            std::ptr::copy(s, d, sz - 1);
-            *d.add(sz - 1) = 0;
+            copy_wide(s, d, sz - 1);
+            d.add(sz - 1).write_unaligned(0);
             return STRUNCATE;
         }
-        std::ptr::copy(s, d, n);
-        *d.add(n) = 0;
+        copy_wide(s, d, n);
+        d.add(n).write_unaligned(0);
         return 0;
     }
-    let n = wcsnlen(s, count);
+    let n = wcsnlen(s, count.min(sz));
     if n >= sz {
         return bad_ws("wcsncpy_s", d, sz, ERANGE);
     }
-    std::ptr::copy(s, d, n);
-    *d.add(n) = 0;
+    copy_wide(s, d, n);
+    d.add(n).write_unaligned(0);
     0
 }
 pub unsafe extern "win64" fn wcsncat_s(d: *mut u16, sz: usize, s: *const u16, count: usize) -> i32 {
@@ -1377,20 +2041,20 @@ pub unsafe extern "win64" fn wcsncat_s(d: *mut u16, sz: usize, s: *const u16, co
     if count == TRUNCATE {
         let n = wcsnlen(s, avail);
         if n >= avail {
-            std::ptr::copy(s, d.add(dl), avail - 1);
-            *d.add(sz - 1) = 0;
+            copy_wide(s, d.add(dl), avail - 1);
+            d.add(sz - 1).write_unaligned(0);
             return STRUNCATE;
         }
-        std::ptr::copy(s, d.add(dl), n);
-        *d.add(dl + n) = 0;
+        copy_wide(s, d.add(dl), n);
+        d.add(dl + n).write_unaligned(0);
         return 0;
     }
-    let n = wcsnlen(s, count);
+    let n = wcsnlen(s, count.min(avail));
     if n >= avail {
         return bad_ws("wcsncat_s", d, sz, ERANGE);
     }
-    std::ptr::copy(s, d.add(dl), n);
-    *d.add(dl + n) = 0;
+    copy_wide(s, d.add(dl), n);
+    d.add(dl + n).write_unaligned(0);
     0
 }
 
@@ -1409,8 +2073,8 @@ pub unsafe extern "win64" fn _wcsdup(s: *const u16) -> *mut u16 {
 fn win_set(set: *const u16, c: u16) -> bool {
     unsafe {
         let mut p = set;
-        while *p != 0 {
-            if *p == c {
+        while p.read_unaligned() != 0 {
+            if p.read_unaligned() == c {
                 return true;
             }
             p = p.add(1);
@@ -1420,43 +2084,45 @@ fn win_set(set: *const u16, c: u16) -> bool {
 }
 pub unsafe extern "win64" fn wcsspn(s: *const u16, set: *const u16) -> usize {
     let mut i = 0;
-    while *s.add(i) != 0 && win_set(set, *s.add(i)) {
+    while s.add(i).read_unaligned() != 0 && win_set(set, s.add(i).read_unaligned()) {
         i += 1;
     }
     i
 }
 pub unsafe extern "win64" fn wcscspn(s: *const u16, set: *const u16) -> usize {
     let mut i = 0;
-    while *s.add(i) != 0 && !win_set(set, *s.add(i)) {
+    while s.add(i).read_unaligned() != 0 && !win_set(set, s.add(i).read_unaligned()) {
         i += 1;
     }
     i
 }
 pub unsafe extern "win64" fn wcspbrk(s: *const u16, set: *const u16) -> *const u16 {
     let i = wcscspn(s, set);
-    if *s.add(i) != 0 {
+    if s.add(i).read_unaligned() != 0 {
         s.add(i)
     } else {
         std::ptr::null()
     }
 }
 pub unsafe extern "win64" fn wcstok_s(s: *mut u16, delim: *const u16, ctx: *mut *mut u16) -> *mut u16 {
-    let mut p = if s.is_null() { *ctx } else { s };
-    if p.is_null() {
+    if delim.is_null() || ctx.is_null() || (s.is_null() && ctx.read_unaligned().is_null()) {
+        errno::set(EINVAL);
+        invalid_parameter("wcstok_s");
         return std::ptr::null_mut();
     }
+    let mut p = if s.is_null() { ctx.read_unaligned() } else { s };
     p = p.add(wcsspn(p, delim));
-    if *p == 0 {
-        *ctx = p;
+    if p.read_unaligned() == 0 {
+        ctx.write_unaligned(p);
         return std::ptr::null_mut();
     }
     let start = p;
     p = p.add(wcscspn(p, delim));
-    if *p != 0 {
-        *p = 0;
+    if p.read_unaligned() != 0 {
+        p.write_unaligned(0);
         p = p.add(1);
     }
-    *ctx = p;
+    ctx.write_unaligned(p);
     start
 }
 /// ISO `wcstok(s, delim, ctx)` (ucrt exports the 3-argument form).
@@ -1475,60 +2141,53 @@ pub unsafe extern "win64" fn _wcstok(s: *mut u16, delim: *const u16) -> *mut u16
     wcstok(s, delim, std::ptr::null_mut())
 }
 
+pub unsafe extern "win64" fn _wcslwr_s_l(s: *mut u16, sz: usize, l: *mut c_void) -> i32 {
+    let tbl = tables_for_opt_locale(l);
+    case_string(s, sz, "_wcslwr_s", |c| wlow_with(tbl, c))
+}
+pub unsafe extern "win64" fn _wcslwr_l(s: *mut u16, l: *mut c_void) -> *mut u16 {
+    _wcslwr_s_l(s, usize::MAX, l);
+    s
+}
 pub unsafe extern "win64" fn _wcslwr(s: *mut u16) -> *mut u16 {
-    let tbl = active_tables();
-    let mut p = s;
-    loop {
-        let c = std::ptr::read_unaligned(p);
-        if c == 0 {
-            break;
-        }
-        std::ptr::write_unaligned(p, wlow_with(tbl, c));
-        p = p.add(1);
-    }
+    _wcslwr_l(s, std::ptr::null_mut())
+}
+pub unsafe extern "win64" fn _wcslwr_s(s: *mut u16, sz: usize) -> i32 {
+    _wcslwr_s_l(s, sz, std::ptr::null_mut())
+}
+pub unsafe extern "win64" fn _wcsupr_s_l(s: *mut u16, sz: usize, l: *mut c_void) -> i32 {
+    let tbl = tables_for_opt_locale(l);
+    case_string(s, sz, "_wcsupr_s", |c| wup_with(tbl, c))
+}
+pub unsafe extern "win64" fn _wcsupr_l(s: *mut u16, l: *mut c_void) -> *mut u16 {
+    _wcsupr_s_l(s, usize::MAX, l);
     s
 }
 pub unsafe extern "win64" fn _wcsupr(s: *mut u16) -> *mut u16 {
-    let tbl = active_tables();
-    let mut p = s;
-    loop {
-        let c = std::ptr::read_unaligned(p);
-        if c == 0 {
-            break;
-        }
-        std::ptr::write_unaligned(p, wup_with(tbl, c));
-        p = p.add(1);
-    }
-    s
-}
-pub unsafe extern "win64" fn _wcslwr_s(s: *mut u16, sz: usize) -> i32 {
-    if s.is_null() || wcsnlen(s, sz) == sz {
-        return bad_ws("_wcslwr_s", s, sz, EINVAL);
-    }
-    _wcslwr(s);
-    0
+    _wcsupr_l(s, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn _wcsupr_s(s: *mut u16, sz: usize) -> i32 {
-    if s.is_null() || wcsnlen(s, sz) == sz {
-        return bad_ws("_wcsupr_s", s, sz, EINVAL);
-    }
-    _wcsupr(s);
-    0
+    _wcsupr_s_l(s, sz, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn _wcsrev(s: *mut u16) -> *mut u16 {
     let n = wcslen(s);
-    std::slice::from_raw_parts_mut(s, n).reverse();
+    for i in 0..n / 2 {
+        let (left, right) = (s.add(i), s.add(n - 1 - i));
+        let tmp = left.read_unaligned();
+        left.write_unaligned(right.read_unaligned());
+        right.write_unaligned(tmp);
+    }
     s
 }
 pub unsafe extern "win64" fn _wcsset(s: *mut u16, c: u16) -> *mut u16 {
     for i in 0..wcslen(s) {
-        *s.add(i) = c;
+        s.add(i).write_unaligned(c);
     }
     s
 }
 pub unsafe extern "win64" fn _wcsnset(s: *mut u16, c: u16, n: usize) -> *mut u16 {
     for i in 0..wcsnlen(s, n) {
-        *s.add(i) = c;
+        s.add(i).write_unaligned(c);
     }
     s
 }
@@ -1537,7 +2196,7 @@ pub unsafe extern "win64" fn _wcsnset(s: *mut u16, c: u16, n: usize) -> *mut u16
 // some code imports them).
 pub unsafe extern "win64" fn wmemset(d: *mut u16, c: u16, n: usize) -> *mut u16 {
     for i in 0..n {
-        *d.add(i) = c;
+        d.add(i).write_unaligned(c);
     }
     d
 }
@@ -1545,6 +2204,152 @@ pub unsafe extern "win64" fn wmemset(d: *mut u16, c: u16, n: usize) -> *mut u16 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cp932_copy_set_case_and_append_keep_character_boundaries() {
+        unsafe {
+            let loc = crate::ucrt::locale::_create_locale(2, b"ja-JP\0".as_ptr());
+            assert!(!loc.is_null());
+            let pair = [0x82u8, 0xa0, b'A', 0];
+            let mut dst = [0xccu8; 8];
+            let d = dst.as_mut_ptr();
+            _mbsnbcpy_l(d, pair.as_ptr(), 1, loc);
+            assert_eq!(&dst[..3], &[0, 0xcc, 0xcc]);
+            _mbsncpy_l(d, pair.as_ptr(), 1, loc);
+            assert_eq!(&dst[..3], &[0x82, 0xa0, 0xcc]);
+            assert_eq!(_mbsncpy_s_l(d, 3, pair.as_ptr(), usize::MAX, loc), STRUNCATE);
+            assert_eq!(&dst[..4], &[0x82, 0xa0, 0, 0xcc]);
+            assert_eq!(_mbsncpy_s_l(d, 8, [0x82, 0].as_ptr(), 1, loc), super::super::errno::EILSEQ);
+            assert_eq!(dst[0], 0);
+            assert_eq!(_mbsnbcpy_s_l(d, 6, b"atoolong\0".as_ptr(), 6, loc), ERANGE);
+            assert_eq!(dst, [0, b't', b'o', b'o', b'l', b'o', 0xcc, 0xcc]);
+            assert_eq!(_mbscpy_s_l(d, 8, [b'a', 0x82, 0x60, 0].as_ptr(), loc), 0);
+            assert_eq!(_mbslwr_s_l(d, 4, loc), 0);
+            assert_eq!(&dst[..4], &[b'a', 0x82, 0x81, 0]);
+            assert_eq!(_mbsupr_l(d, loc), d);
+            assert_eq!(&dst[..4], &[b'A', 0x82, 0x60, 0]);
+            _mbsncat_l(d, pair.as_ptr(), 1, loc);
+            assert_eq!(&dst[..6], &[b'A', 0x82, 0x60, 0x82, 0xa0, 0]);
+            _mbsnbset_l(d, 0x82a2, 3, loc);
+            assert_eq!(&dst[..6], &[0x82, 0xa2, b' ', 0x82, 0xa0, 0]);
+            _mbsnset_l(d, 0x82a0, 1, loc);
+            assert_eq!(&dst[..3], &[0x82, 0xa0, b' ']);
+            dst[..3].copy_from_slice(&[b'a', 0x81, 0]);
+            assert_eq!(_mbscat_s_l(d, 8, b"R\0".as_ptr(), loc), super::super::errno::EILSEQ);
+            assert_eq!(&dst[..3], b"aR\0");
+            assert_eq!(_mbscat_s_l(d, 8, [b'z', 0x81, 0].as_ptr(), loc), super::super::errno::EILSEQ);
+            assert_eq!(&dst[..4], b"aRz\0");
+            assert_eq!(_mbsnbcat_s_l(d, 5, b"xy\0".as_ptr(), 2, loc), ERANGE);
+            assert_eq!((dst[0], dst[7]), (0, 0xcc));
+            crate::ucrt::locale::_free_locale(loc);
+        }
+    }
+
+    #[test]
+    fn cp932_walkers_distinguish_byte_limits_and_character_limits() {
+        unsafe {
+            let loc = crate::ucrt::locale::_create_locale(2, b"ja-JP\0".as_ptr());
+            assert!(!loc.is_null());
+            let text = [0x82, 0xa0, b'x', 0x82, 0xa0, 0];
+            let p = text.as_ptr();
+            assert_eq!(_mbslen_l(p, loc), 3);
+            assert_eq!(_mbsnlen_l(p, 5, loc), 5);
+            assert_eq!(_mbsnlen_l(p, 6, loc), 3);
+            assert_eq!(_mbsnextc_l(p, loc), 0x82a0);
+            assert_eq!(_mbclen_l(p, loc), 2);
+            assert_eq!(_mbsinc_l(p, loc), p.add(2).cast_mut());
+            assert_eq!(_mbsdec_l(p, p.add(2), loc), p.cast_mut());
+            assert_eq!(_mbsdec_l(p, p.add(3), loc), p.add(2).cast_mut());
+            assert!(_mbsdec_l(p, p, loc).is_null());
+            for (n, expected) in [0, 0, 1, 2, 2, 3, 3].into_iter().enumerate() {
+                assert_eq!(_mbsnccnt_l(p, n, loc), expected);
+            }
+            for (n, expected) in [0, 2, 3, 5, 5].into_iter().enumerate() {
+                assert_eq!(_mbsnbcnt_l(p, n, loc), expected);
+            }
+            assert_eq!(_mbschr_l(p, 0x82a0, loc), p.cast_mut());
+            assert_eq!(_mbsrchr_l(p, 0x82a0, loc), p.add(3).cast_mut());
+            assert_eq!(_mbschr_l(p, 0, loc), p.add(5).cast_mut());
+            assert!(_mbschr_l(p, 0xa0, loc).is_null());
+            let set = [0x82, 0xa0, 0];
+            assert_eq!(_mbsspn_l(p, set.as_ptr(), loc), 2);
+            assert_eq!(_mbsspnp_l(p, set.as_ptr(), loc), p.add(2).cast_mut());
+            assert_eq!(_mbscspn_l(p, b"x\0".as_ptr(), loc), 2);
+            assert_eq!(_mbspbrk_l(p, b"x\0".as_ptr(), loc), p.add(2).cast_mut());
+            // The hard byte bound ends after the lead, before the differing trail.
+            let other = [0x82, 0xa1, 0];
+            assert_eq!(_mbsnbcmp_l(p, other.as_ptr(), 1, loc), 0);
+            assert_eq!(_mbsncmp_l(p, other.as_ptr(), 1, loc), -1);
+            assert_eq!(_mbsnicmp_l(p, [0x82, 0xa0, b'X', 0].as_ptr(), 2, loc), 0);
+            assert_eq!(_mbctolower_l(0x8260, loc), 0x8281);
+            assert_eq!(_mbctoupper_l(0x8281, loc), 0x8260);
+            crate::ucrt::locale::_free_locale(loc);
+        }
+    }
+
+    #[test]
+    fn cp932_token_copy_and_reverse_preserve_pairs_and_canaries() {
+        unsafe {
+            let loc = crate::ucrt::locale::_create_locale(2, b"ja-JP\0".as_ptr());
+            assert!(!loc.is_null());
+            let mut chars = [b'A', 0x82, 0xa0, b'B', 0x82, 0, 0xcc];
+            let p = chars.as_mut_ptr();
+            assert_eq!(_mbslen_l(p, loc), 3);
+            assert_eq!(_mbsrev_l(p, loc), p);
+            assert_eq!(chars, [b'B', 0x82, 0xa0, b'A', 0, 0, 0xcc]);
+            let mut raw = [0xccu8; 10];
+            let copied = raw.as_mut_ptr().add(1).cast::<i32>();
+            let mut dest = [0xccu8; 3];
+            assert_eq!(_mbccpy_s_l(dest.as_mut_ptr(), 2, copied, p.add(1), loc), 0);
+            assert_eq!(copied.read_unaligned(), 2);
+            assert_eq!(dest, [0x82, 0xa0, 0xcc]);
+            assert_eq!(_mbccpy_s_l(dest.as_mut_ptr(), 2, copied, [0x82, 0].as_ptr(), loc),
+                       crate::ucrt::errno::EILSEQ);
+            assert_eq!(copied.read_unaligned(), 1);
+            assert_eq!(dest, [0, 0xa0, 0xcc]);
+            let ctx = raw.as_mut_ptr().add(1).cast::<*mut u8>();
+            let delim = [0x82, 0xa0, 0];
+            assert_eq!(_mbstok_s_l(p, delim.as_ptr(), ctx, loc), p);
+            assert_eq!(ctx.read_unaligned(), p.add(3));
+            assert_eq!(chars, [b'B', 0, 0, b'A', 0, 0, 0xcc]);
+            assert_eq!(_mbstok_s_l(std::ptr::null_mut(), delim.as_ptr(), ctx, loc), p.add(3));
+            assert!(_mbstok_s_l(std::ptr::null_mut(), delim.as_ptr(), ctx, loc).is_null());
+            assert_eq!((raw[0], raw[9]), (0xcc, 0xcc));
+            crate::ucrt::locale::_free_locale(loc);
+        }
+    }
+
+    #[test]
+    fn bounded_mutators_preserve_guards_and_accept_zero_counts() {
+        unsafe extern "win64" fn ignore(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {}
+        unsafe {
+            let null = std::ptr::null();
+            assert_eq!(_strnicmp(null, null, 0), 0);
+            assert_eq!(_wcsnicmp(null.cast(), null.cast(), 0), 0);
+            assert_eq!(_memicmp_l(null, null, 0, std::ptr::null_mut()), 0);
+            assert_eq!(_strnset_s(std::ptr::null_mut(), 0, 7, 0), 0);
+            let mut chars = *b"abcde\0!";
+            let buf = chars.as_mut_ptr();
+            _swab(buf, buf, 5);
+            assert_eq!(&chars, b"badce\0!");
+            assert_eq!(_strnset_s(buf, 6, b'X' as i32, 2), 0);
+            assert_eq!(&chars, b"XXdce\0!");
+            let mut bytes = [0x55u8, 1, 0, 2, 0, 0, 0, 0x55];
+            let wide = bytes.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(_wcsnset_s(wide, 3, 0x2603, 1), 0);
+            assert_eq!(bytes, [0x55, 3, 0x26, 2, 0, 0, 0, 0x55]);
+            assert_eq!(_wcsset_s(wide, 3, 0x1234), 0);
+            assert_eq!(bytes, [0x55, 0x34, 0x12, 0x34, 0x12, 0, 0, 0x55]);
+            let previous = crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler(
+                ignore as *const () as usize,
+            );
+            let rc = _strset_s(buf, 5, 1);
+            crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler(previous);
+            assert_eq!(rc, EINVAL);
+            assert_eq!(chars[0], 0);
+            assert_eq!(&chars[5..], b"\0!");
+        }
+    }
+
     #[test]
     fn ctype_table() {
         unsafe {

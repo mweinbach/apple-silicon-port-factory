@@ -707,7 +707,7 @@ pub unsafe fn mb_to_wide(cp: u32, flags: u32, src: &[u8]) -> Result<Vec<u16>, u3
 }
 
 pub unsafe extern "win64" fn MultiByteToWideChar(cp: u32, flags: u32, src: *const u8, n: i32, dst: *mut u16, cap: i32) -> i32 {
-    if src.is_null() || n == 0 || cap < 0 {
+    if src.is_null() || n == 0 || cap < 0 || (cap > 0 && dst.is_null()) {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -726,12 +726,14 @@ pub unsafe extern "win64" fn MultiByteToWideChar(cp: u32, flags: u32, src: *cons
     if cap == 0 {
         return w.len() as i32;
     }
-    if w.len() > cap as usize {
-        std::ptr::copy_nonoverlapping(w.as_ptr(), dst, cap as usize);
+    // Guest WCHAR buffers may start on an odd byte. Preserve the partial
+    // output convention on insufficient capacity without a typed copy.
+    let count = w.len().min(cap as usize);
+    std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), dst.cast(), count * 2);
+    if count < w.len() {
         set_err(err::ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    std::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
     w.len() as i32
 }
 
@@ -767,17 +769,14 @@ pub unsafe extern "win64" fn WideCharToMultiByte(
     default_char: *const u8,
     used_default: *mut BOOL,
 ) -> i32 {
-    if src.is_null() || n == 0 || cap < 0 {
+    if src.is_null() || n == 0 || cap < 0 || (cap > 0 && dst.is_null()) {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let w = if n < 0 {
-        std::slice::from_raw_parts(src, wcslen(src) + 1)
-    } else {
-        std::slice::from_raw_parts(src, n as usize)
-    };
+    let count = if n < 0 { wcslen(src) + 1 } else { n as usize };
+    let w = wide_units(src, count);
     let def = if default_char.is_null() { None } else { Some(*default_char) };
-    let (b, used) = match wide_to_mb(cp, flags, w, def) {
+    let (b, used) = match wide_to_mb(cp, flags, &w, def) {
         Ok(r) => r,
         Err(e) => {
             set_err(e);
@@ -785,7 +784,7 @@ pub unsafe extern "win64" fn WideCharToMultiByte(
         }
     };
     if !used_default.is_null() {
-        *used_default = used as BOOL;
+        used_default.write_unaligned(used as BOOL);
     }
     if cap == 0 {
         return b.len() as i32;
@@ -803,58 +802,131 @@ pub unsafe extern "win64" fn WideCharToMultiByte(
 // lstr*
 // ---------------------------------------------------------------------------
 
+// Wine 12.0-rc2 dlls/kernelbase/string.c (Copyright 2019 Nikolay Sivov
+// for CodeWeavers) and dlls/kernel32/virtual.c (Copyright 1997 Alexandre
+// Julliard). SPDX-License-Identifier: LGPL-2.1-or-later
 pub unsafe extern "win64" fn lstrlenA(s: LPCSTR) -> i32 {
     if s.is_null() {
-        0
-    } else {
-        strlen(s) as i32
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
     }
+    strlen(s) as i32
 }
 pub unsafe extern "win64" fn lstrlenW(s: LPCWSTR) -> i32 {
     if s.is_null() {
-        0
-    } else {
-        wcslen(s) as i32
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
     }
+    wcslen(s) as i32
 }
 pub unsafe extern "win64" fn lstrcpyW(d: LPWSTR, s: LPCWSTR) -> LPWSTR {
+    if d.is_null() || s.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
     let n = wcslen(s);
-    std::ptr::copy(s, d, n + 1);
+    std::ptr::copy(s.cast::<u8>(), d.cast::<u8>(), (n + 1) * 2);
     d
 }
 pub unsafe extern "win64" fn lstrcpyA(d: LPSTR, s: LPCSTR) -> LPSTR {
-    let n = strlen(s);
-    std::ptr::copy(s, d, n + 1);
+    if d.is_null() || s.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    std::ptr::copy(s, d, strlen(s) + 1);
     d
 }
-pub unsafe extern "win64" fn lstrcpynW(d: LPWSTR, s: LPCWSTR, n: i32) -> LPWSTR {
-    if n <= 0 {
+
+unsafe fn bounded_lstr_copy<T: Copy + Default + PartialEq>(
+    d: *mut T, s: *const T, n: i32,
+) -> *mut T {
+    // The API declares an INT but consumes the count as an unsigned UINT.
+    // A zero count touches neither buffer, and one writes only the NUL.
+    let count = n as u32 as usize;
+    if count == 0 {
         return d;
     }
+    if d.is_null() || (count > 1 && s.is_null()) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
     let mut i = 0;
-    while i + 1 < n as usize && *s.add(i) != 0 {
-        *d.add(i) = *s.add(i);
+    while i + 1 < count {
+        let unit = s.add(i).read_unaligned();
+        if unit == T::default() {
+            break;
+        }
+        d.add(i).write_unaligned(unit);
         i += 1;
     }
-    *d.add(i) = 0;
+    d.add(i).write_unaligned(T::default());
+    d
+}
+pub unsafe extern "win64" fn lstrcpynA(d: LPSTR, s: LPCSTR, n: i32) -> LPSTR {
+    bounded_lstr_copy(d, s, n)
+}
+pub unsafe extern "win64" fn lstrcpynW(d: LPWSTR, s: LPCWSTR, n: i32) -> LPWSTR {
+    bounded_lstr_copy(d, s, n)
+}
+pub unsafe extern "win64" fn lstrcatA(d: LPSTR, s: LPCSTR) -> LPSTR {
+    if d.is_null() || s.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    lstrcpyA(d.add(strlen(d)), s);
     d
 }
 pub unsafe extern "win64" fn lstrcatW(d: LPWSTR, s: LPCWSTR) -> LPWSTR {
-    let n = wcslen(d);
-    lstrcpyW(d.add(n), s);
+    if d.is_null() || s.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    lstrcpyW(d.add(wcslen(d)), s);
     d
 }
 pub unsafe extern "win64" fn lstrcmpW(a: LPCWSTR, b: LPCWSTR) -> i32 {
-    CompareStringW(0x400, 0, a, -1, b, -1) - 2
+    if a.is_null() || b.is_null() {
+        return i32::from(b.is_null()) - i32::from(a.is_null());
+    }
+    CompareStringW(GetThreadLocale(), 0, a, -1, b, -1) - 2
 }
 pub unsafe extern "win64" fn lstrcmpiW(a: LPCWSTR, b: LPCWSTR) -> i32 {
-    CompareStringW(0x400, 1, a, -1, b, -1) - 2
+    if a.is_null() || b.is_null() {
+        return i32::from(b.is_null()) - i32::from(a.is_null());
+    }
+    CompareStringW(GetThreadLocale(), 1, a, -1, b, -1) - 2
 }
 pub unsafe extern "win64" fn lstrcmpA(a: LPCSTR, b: LPCSTR) -> i32 {
-    CompareStringA(0x400, 0, a, -1, b, -1) - 2
+    if a.is_null() || b.is_null() {
+        return i32::from(b.is_null()) - i32::from(a.is_null());
+    }
+    CompareStringA(GetThreadLocale(), 0x4000_0000, a, -1, b, -1) - 2
 }
 pub unsafe extern "win64" fn lstrcmpiA(a: LPCSTR, b: LPCSTR) -> i32 {
-    CompareStringA(0x400, 1, a, -1, b, -1) - 2
+    if a.is_null() || b.is_null() {
+        return i32::from(b.is_null()) - i32::from(a.is_null());
+    }
+    CompareStringA(GetThreadLocale(), 0x4000_0001, a, -1, b, -1) - 2
+}
+
+// Unsuffixed exports in Wine's kernel32.spec are the original ANSI entry points.
+pub unsafe extern "win64" fn lstrlen(s: LPCSTR) -> i32 {
+    lstrlenA(s)
+}
+pub unsafe extern "win64" fn lstrcpy(d: LPSTR, s: LPCSTR) -> LPSTR {
+    lstrcpyA(d, s)
+}
+pub unsafe extern "win64" fn lstrcpyn(d: LPSTR, s: LPCSTR, n: i32) -> LPSTR {
+    lstrcpynA(d, s, n)
+}
+pub unsafe extern "win64" fn lstrcat(d: LPSTR, s: LPCSTR) -> LPSTR {
+    lstrcatA(d, s)
+}
+pub unsafe extern "win64" fn lstrcmp(a: LPCSTR, b: LPCSTR) -> i32 {
+    lstrcmpA(a, b)
+}
+pub unsafe extern "win64" fn lstrcmpi(a: LPCSTR, b: LPCSTR) -> i32 {
+    lstrcmpiA(a, b)
 }
 
 // ---------------------------------------------------------------------------
@@ -874,19 +946,27 @@ pub const CSTR_LESS_THAN: i32 = 1;
 pub const CSTR_EQUAL: i32 = 2;
 pub const CSTR_GREATER_THAN: i32 = 3;
 
-unsafe fn wslice<'a>(p: *const u16, n: i32) -> &'a [u16] {
-    if p.is_null() {
-        &[]
-    } else if n < 0 {
-        std::slice::from_raw_parts(p, wcslen(p))
+// Borrow aligned inputs on the common conversion path. x86 guest pointers
+// may be odd, in which case creating a Rust &[u16] would itself be invalid.
+unsafe fn wide_units<'a>(p: LPCWSTR, len: usize) -> Cow<'a, [u16]> {
+    if p.is_aligned() {
+        Cow::Borrowed(std::slice::from_raw_parts(p, len))
     } else {
-        // Explicit lengths may still include a terminating NUL; Windows stops there.
-        let s = std::slice::from_raw_parts(p, n as usize);
-        match s.iter().position(|&c| c == 0) {
-            Some(i) => &s[..i],
-            None => s,
-        }
+        Cow::Owned(read_wide_slice(p, len))
     }
+}
+
+unsafe fn wslice<'a>(p: LPCWSTR, n: i32) -> Cow<'a, [u16]> {
+    if p.is_null() {
+        return Cow::Borrowed(&[]);
+    }
+    let mut len = 0;
+    let limit = if n < 0 { usize::MAX } else { n as usize };
+    // CompareString treats the first NUL as the end even for explicit lengths.
+    while len < limit && p.add(len).read_unaligned() != 0 {
+        len += 1;
+    }
+    wide_units(p, len)
 }
 
 fn strip_diacritic(c: char) -> char {
@@ -1041,7 +1121,7 @@ pub unsafe extern "win64" fn CompareStringEx(
     };
     let _ = NORM_LINGUISTIC_CASING;
     let icu_loc = if loc.invariant { "" } else { loc.icu_id.as_str() };
-    ord_to_cstr(compare_for_locale(icu_loc, wslice(a, na), wslice(b, nb), flags))
+    ord_to_cstr(compare_for_locale(icu_loc, &wslice(a, na), &wslice(b, nb), flags))
 }
 
 pub unsafe extern "win64" fn CompareStringW(lcid: u32, flags: u32, a: LPCWSTR, na: i32, b: LPCWSTR, nb: i32) -> i32 {
@@ -1054,7 +1134,7 @@ pub unsafe extern "win64" fn CompareStringW(lcid: u32, flags: u32, a: LPCWSTR, n
         return 0;
     };
     let icu_loc = if loc.invariant { "" } else { loc.icu_id.as_str() };
-    ord_to_cstr(compare_for_locale(icu_loc, wslice(a, na), wslice(b, nb), flags))
+    ord_to_cstr(compare_for_locale(icu_loc, &wslice(a, na), &wslice(b, nb), flags))
 }
 
 pub unsafe extern "win64" fn CompareStringA(lcid: u32, flags: u32, a: LPCSTR, na: i32, b: LPCSTR, nb: i32) -> i32 {
@@ -1070,19 +1150,79 @@ pub unsafe extern "win64" fn CompareStringA(lcid: u32, flags: u32, a: LPCSTR, na
     CompareStringW(lcid, flags, wa.as_ptr(), wa.len() as i32, wb.as_ptr(), wb.len() as i32)
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/locale.c, CompareStringOrdinal and
+// FindStringOrdinal. Ordinal operations compare single UTF-16 code units,
+// including lone surrogates and embedded NULs in explicitly sized buffers.
+unsafe fn ordinal_len(s: LPCWSTR, n: i32) -> usize {
+    if n < 0 { wcslen(s) } else { n as usize }
+}
+
+unsafe fn ordinal_cmp(a: LPCWSTR, na: usize, b: LPCWSTR, nb: usize, fold: bool) -> Ordering {
+    for i in 0..na.min(nb) {
+        let ca = a.add(i).read_unaligned();
+        let cb = b.add(i).read_unaligned();
+        if ca != cb {
+            let order = if fold { wupper(ca).cmp(&wupper(cb)) } else { ca.cmp(&cb) };
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+    }
+    na.cmp(&nb)
+}
+
 pub unsafe extern "win64" fn CompareStringOrdinal(a: LPCWSTR, na: i32, b: LPCWSTR, nb: i32, ignore_case: BOOL) -> i32 {
     if a.is_null() || b.is_null() {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let sa = if na < 0 { wide_slice(a) } else { std::slice::from_raw_parts(a, na as usize) };
-    let sb = if nb < 0 { wide_slice(b) } else { std::slice::from_raw_parts(b, nb as usize) };
-    let o = if ignore_case != 0 {
-        sa.iter().map(|&c| wupper(c)).cmp(sb.iter().map(|&c| wupper(c)))
-    } else {
-        sa.cmp(sb)
-    };
-    ord_to_cstr(o)
+    ord_to_cstr(ordinal_cmp(a, ordinal_len(a, na), b, ordinal_len(b, nb), ignore_case != 0))
+}
+
+pub unsafe extern "win64" fn FindStringOrdinal(
+    flags: u32, source: LPCWSTR, n: i32, value: LPCWSTR, m: i32, ignore_case: BOOL,
+) -> i32 {
+    const STARTS_WITH: u32 = 0x0010_0000;
+    const ENDS_WITH: u32 = 0x0020_0000;
+    const FROM_START: u32 = 0x0040_0000;
+    const FROM_END: u32 = 0x0080_0000;
+    if source.is_null() || value.is_null() || n < -1 || m < -1 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    if !matches!(flags, STARTS_WITH | ENDS_WITH | FROM_START | FROM_END) {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return -1;
+    }
+    let (n, m) = (ordinal_len(source, n), ordinal_len(value, m));
+    set_err(0);
+    let Some(last) = n.checked_sub(m) else { return -1 };
+    let limit = if matches!(flags, FROM_START | FROM_END) { last } else { 0 };
+    for step in 0..=limit {
+        let at = if matches!(flags, FROM_END | ENDS_WITH) { last - step } else { step };
+        if ordinal_cmp(source.add(at), m, value, m, ignore_case != 0) == Ordering::Equal {
+            return at as i32;
+        }
+    }
+    -1
+}
+
+// Wine 12.0-rc2 dlls/normaliz/normaliz.spec and dlls/kernel32/kernel32.spec
+// expose the same five operations. Keep one transformation implementation.
+pub unsafe extern "win64" fn IdnToAscii(flags: u32, src: LPCWSTR, n: i32, dst: LPWSTR, cap: i32) -> i32 {
+    crate::misc::normaliz::IdnToAscii(flags, src, n, dst, cap)
+}
+pub unsafe extern "win64" fn IdnToUnicode(flags: u32, src: LPCWSTR, n: i32, dst: LPWSTR, cap: i32) -> i32 {
+    crate::misc::normaliz::IdnToUnicode(flags, src, n, dst, cap)
+}
+pub unsafe extern "win64" fn IdnToNameprepUnicode(flags: u32, src: LPCWSTR, n: i32, dst: LPWSTR, cap: i32) -> i32 {
+    crate::misc::normaliz::IdnToNameprepUnicode(flags, src, n, dst, cap)
+}
+pub unsafe extern "win64" fn NormalizeString(form: i32, src: LPCWSTR, n: i32, dst: LPWSTR, cap: i32) -> i32 {
+    crate::misc::normaliz::NormalizeString(form, src, n, dst, cap)
+}
+pub unsafe extern "win64" fn IsNormalizedString(form: i32, src: LPCWSTR, n: i32) -> BOOL {
+    crate::misc::normaliz::IsNormalizedString(form, src, n)
 }
 
 // ---------------------------------------------------------------------------
@@ -3295,7 +3435,7 @@ pub unsafe extern "win64" fn EnumSystemLocalesW(f: Option<LocaleEnumProcW>, _fla
                 let lcid = (a.uloc_get_lcid)(p);
                 if lcid != 0 && seen.insert(lcid) {
                     let mut s = to_wide_z(&format!("{lcid:08x}"));
-                    if crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 0, 0, 0, 0, 0, 0, 0) == 0 {
+                    if crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 0, 0, 0, 0, 0, 0, 0) as BOOL == FALSE {
                         break;
                     }
                 }
@@ -3320,7 +3460,7 @@ pub unsafe extern "win64" fn EnumSystemLocalesA(f: Option<unsafe extern "win64" 
                 let lcid = (a.uloc_get_lcid)(p);
                 if lcid != 0 && seen.insert(lcid) {
                     let mut s = format!("{lcid:08x}\0").into_bytes();
-                    if crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 0, 0, 0, 0, 0, 0, 0) == 0 {
+                    if crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 0, 0, 0, 0, 0, 0, 0) as BOOL == FALSE {
                         break;
                     }
                 }
@@ -3344,7 +3484,7 @@ pub unsafe extern "win64" fn EnumSystemLocalesEx(f: Option<LocaleEnumProcEx>, _f
                 let icu_id = CStr::from_ptr(p).to_string_lossy();
                 let tag = icu_to_bcp47(&icu_id);
                 let mut s = to_wide_z(&tag);
-                if crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 1, lparam as u64, 0, 0, 0, 0, 0) == 0 {
+                if crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 1, lparam as u64, 0, 0, 0, 0, 0) as BOOL == FALSE {
                     break;
                 }
             }
@@ -3356,304 +3496,577 @@ pub unsafe extern "win64" fn EnumSystemLocalesEx(f: Option<LocaleEnumProcEx>, _f
     TRUE
 }
 
-/// `MUI_LANGUAGE_NAME` multi-string ("en-US\0\0") for the *PreferredUILanguages family.
-unsafe fn ui_languages(flags: u32, num: *mut u32, buf: *mut u16, size: *mut u32) -> BOOL {
-    let s: Vec<u16> = if flags & 0x4 != 0 {
-        // MUI_LANGUAGE_ID
-        to_wide("0409").into_iter().chain([0, 0]).collect()
-    } else {
-        to_wide(LOCALE_NAME).into_iter().chain([0, 0]).collect()
-    };
-    if !num.is_null() {
-        *num = 1;
-    }
-    if buf.is_null() || *size == 0 {
-        *size = s.len() as u32;
+// Native and Win32 callers share the same ordered, per-thread and per-process
+// language lists. Wine 12.0-rc2 dlls/kernelbase/locale.c delegates these APIs
+// through the same NTSTATUS conversion.
+fn ui_languages_result(status: NTSTATUS) -> BOOL {
+    if status == 0 {
         return TRUE;
     }
-    if (*size as usize) < s.len() {
-        *size = s.len() as u32;
-        set_err(err::ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    std::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
-    *size = s.len() as u32;
-    TRUE
+    set_err(unsafe { crate::ntdll::RtlNtStatusToDosError(status) });
+    FALSE
 }
 
 pub unsafe extern "win64" fn GetUserPreferredUILanguages(flags: u32, num: *mut u32, buf: *mut u16, size: *mut u32) -> BOOL {
-    ui_languages(flags, num, buf, size)
+    ui_languages_result(crate::ntdll::RtlGetUserPreferredUILanguages(flags, 0, num, buf, size))
 }
 pub unsafe extern "win64" fn GetSystemPreferredUILanguages(flags: u32, num: *mut u32, buf: *mut u16, size: *mut u32) -> BOOL {
-    ui_languages(flags, num, buf, size)
+    ui_languages_result(crate::ntdll::RtlGetSystemPreferredUILanguages(flags, 0, num, buf, size))
 }
 pub unsafe extern "win64" fn GetThreadPreferredUILanguages(flags: u32, num: *mut u32, buf: *mut u16, size: *mut u32) -> BOOL {
-    ui_languages(flags, num, buf, size)
+    ui_languages_result(crate::ntdll::RtlGetThreadPreferredUILanguages(flags, num, buf, size))
 }
 pub unsafe extern "win64" fn GetProcessPreferredUILanguages(flags: u32, num: *mut u32, buf: *mut u16, size: *mut u32) -> BOOL {
-    ui_languages(flags, num, buf, size)
+    ui_languages_result(crate::ntdll::RtlGetProcessPreferredUILanguages(flags, num, buf, size))
 }
-pub unsafe extern "win64" fn SetProcessPreferredUILanguages(_f: u32, _b: LPCWSTR, _n: *mut u32) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn SetProcessPreferredUILanguages(flags: u32, buf: LPCWSTR, num: *mut u32) -> BOOL {
+    ui_languages_result(crate::ntdll::RtlSetProcessPreferredUILanguages(flags, buf, num))
 }
-pub unsafe extern "win64" fn SetThreadPreferredUILanguages(_f: u32, _b: LPCWSTR, _n: *mut u32) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn SetThreadPreferredUILanguages(flags: u32, buf: LPCWSTR, num: *mut u32) -> BOOL {
+    ui_languages_result(crate::ntdll::RtlSetThreadPreferredUILanguages(flags, buf, num))
 }
 
 // ---------------------------------------------------------------------------
-// Geographical location table (Microsoft Learn: Table of Geographical Locations)
+// Geography in the guest NLS and registry namespaces
 // ---------------------------------------------------------------------------
 
+// Adapted from Wine 12.0-rc2 dlls/kernelbase/locale.c, LGPL-2.1-or-later.
+// Copyright 1995 Martin von Loewis, 1998 David Lee Lambert, 2000 Julio César
+// Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov, 2002, 2019 Alexandre
+// Julliard. Geographic data from nls/locale.nls, generated by tools/make_unicode
+// (Copyright 2000 Alexandre Julliard, LGPL-2.1-or-later). Keep the runtime's
+// existing coordinates where available. Wine's NLS file uses 0.000 for every
+// latitude and longitude, so missing coordinates are explicitly unavailable.
 struct GeoEntry {
     geoid: i32,
+    class: u32,
+    parent: i32,
     iso2: &'static str,
-    un_num: &'static str,
-    dialing: &'static str,
-    default_lang: &'static str,
-    lat: &'static str,
-    lon: &'static str,
+    iso3: &'static str,
+    un_num: u16,
+    dialing: u16,
+    currency: &'static str,
+    symbol: &'static str,
+    lookup_name: &'static str,
+    coordinates: Option<(&'static str, &'static str)>,
 }
 
+macro_rules! geo {
+    ($id:literal, $class:literal, $parent:literal, $iso2:literal, $iso3:literal,
+     $un:literal, $dial:literal, $code:literal, $symbol:literal, $name:literal, $coords:expr) => {
+        GeoEntry {
+            geoid: $id, class: $class, parent: $parent, iso2: $iso2, iso3: $iso3,
+            un_num: $un, dialing: $dial, currency: $code, symbol: $symbol,
+            lookup_name: $name, coordinates: $coords,
+        }
+    };
+}
+
+// Ordered by GEOID. The name index is distinct from ISO2, especially for
+// historical locations and numeric region names. Only the world has two keys.
+#[rustfmt::skip]
 const GEO_TABLE: &[GeoEntry] = &[
-    GeoEntry { geoid: 2, iso2: "AG", un_num: "028", dialing: "1", default_lang: "en", lat: "17.078", lon: "-61.807" },
-    GeoEntry { geoid: 3, iso2: "AF", un_num: "004", dialing: "93", default_lang: "ps", lat: "33.831", lon: "66.026" },
-    GeoEntry { geoid: 4, iso2: "DZ", un_num: "012", dialing: "213", default_lang: "ar", lat: "28.163", lon: "2.632" },
-    GeoEntry { geoid: 5, iso2: "AZ", un_num: "031", dialing: "994", default_lang: "az", lat: "40.288", lon: "47.532" },
-    GeoEntry { geoid: 6, iso2: "AL", un_num: "008", dialing: "355", default_lang: "sq", lat: "41.145", lon: "20.069" },
-    GeoEntry { geoid: 7, iso2: "AM", un_num: "051", dialing: "374", default_lang: "hy", lat: "40.289", lon: "44.948" },
-    GeoEntry { geoid: 8, iso2: "AD", un_num: "020", dialing: "376", default_lang: "ca", lat: "42.541", lon: "1.576" },
-    GeoEntry { geoid: 9, iso2: "AO", un_num: "024", dialing: "244", default_lang: "pt", lat: "-12.296", lon: "17.544" },
-    GeoEntry { geoid: 10, iso2: "AS", un_num: "016", dialing: "1", default_lang: "en", lat: "-14.307", lon: "-170.718" },
-    GeoEntry { geoid: 11, iso2: "AR", un_num: "032", dialing: "54", default_lang: "es", lat: "-35.376", lon: "-65.167" },
-    GeoEntry { geoid: 12, iso2: "AU", un_num: "036", dialing: "61", default_lang: "en", lat: "-25.730", lon: "134.491" },
-    GeoEntry { geoid: 14, iso2: "AT", un_num: "040", dialing: "43", default_lang: "de", lat: "47.588", lon: "14.142" },
-    GeoEntry { geoid: 17, iso2: "BH", un_num: "048", dialing: "973", default_lang: "ar", lat: "26.019", lon: "50.562" },
-    GeoEntry { geoid: 18, iso2: "BB", un_num: "052", dialing: "1", default_lang: "en", lat: "13.180", lon: "-59.559" },
-    GeoEntry { geoid: 19, iso2: "BW", un_num: "072", dialing: "267", default_lang: "en", lat: "-22.186", lon: "23.814" },
-    GeoEntry { geoid: 20, iso2: "BM", un_num: "060", dialing: "1", default_lang: "en", lat: "32.313", lon: "-64.756" },
-    GeoEntry { geoid: 21, iso2: "BE", un_num: "056", dialing: "32", default_lang: "nl", lat: "50.643", lon: "4.664" },
-    GeoEntry { geoid: 22, iso2: "BS", un_num: "044", dialing: "1", default_lang: "en", lat: "24.628", lon: "-78.034" },
-    GeoEntry { geoid: 23, iso2: "BD", un_num: "050", dialing: "880", default_lang: "bn", lat: "23.845", lon: "90.281" },
-    GeoEntry { geoid: 24, iso2: "BZ", un_num: "084", dialing: "501", default_lang: "en", lat: "17.219", lon: "-88.703" },
-    GeoEntry { geoid: 25, iso2: "BA", un_num: "070", dialing: "387", default_lang: "bs", lat: "44.168", lon: "17.787" },
-    GeoEntry { geoid: 26, iso2: "BO", un_num: "068", dialing: "591", default_lang: "es", lat: "-16.715", lon: "-64.666" },
-    GeoEntry { geoid: 27, iso2: "MM", un_num: "104", dialing: "95", default_lang: "my", lat: "21.154", lon: "96.506" },
-    GeoEntry { geoid: 28, iso2: "BJ", un_num: "204", dialing: "229", default_lang: "fr", lat: "9.647", lon: "2.339" },
-    GeoEntry { geoid: 29, iso2: "BY", un_num: "112", dialing: "375", default_lang: "be", lat: "53.538", lon: "28.046" },
-    GeoEntry { geoid: 32, iso2: "BR", un_num: "076", dialing: "55", default_lang: "pt", lat: "-10.773", lon: "-53.090" },
-    GeoEntry { geoid: 34, iso2: "BT", un_num: "064", dialing: "975", default_lang: "dz", lat: "27.415", lon: "90.429" },
-    GeoEntry { geoid: 35, iso2: "BG", un_num: "100", dialing: "359", default_lang: "bg", lat: "42.761", lon: "25.231" },
-    GeoEntry { geoid: 37, iso2: "BN", un_num: "096", dialing: "673", default_lang: "ms", lat: "4.525", lon: "114.754" },
-    GeoEntry { geoid: 39, iso2: "CA", un_num: "124", dialing: "1", default_lang: "en", lat: "62.832", lon: "-95.913" },
-    GeoEntry { geoid: 40, iso2: "KH", un_num: "116", dialing: "855", default_lang: "km", lat: "12.714", lon: "104.923" },
-    GeoEntry { geoid: 42, iso2: "LK", un_num: "144", dialing: "94", default_lang: "si", lat: "7.612", lon: "80.703" },
-    GeoEntry { geoid: 45, iso2: "CN", un_num: "156", dialing: "86", default_lang: "zh", lat: "36.553", lon: "103.975" },
-    GeoEntry { geoid: 46, iso2: "CL", un_num: "152", dialing: "56", default_lang: "es", lat: "-37.743", lon: "-71.364" },
-    GeoEntry { geoid: 49, iso2: "CM", un_num: "120", dialing: "237", default_lang: "fr", lat: "5.689", lon: "12.724" },
-    GeoEntry { geoid: 51, iso2: "CO", un_num: "170", dialing: "57", default_lang: "es", lat: "3.900", lon: "-73.077" },
-    GeoEntry { geoid: 54, iso2: "CR", un_num: "188", dialing: "506", default_lang: "es", lat: "9.971", lon: "-84.192" },
-    GeoEntry { geoid: 56, iso2: "CU", un_num: "192", dialing: "53", default_lang: "es", lat: "21.622", lon: "-79.035" },
-    GeoEntry { geoid: 59, iso2: "CY", un_num: "196", dialing: "357", default_lang: "el", lat: "35.043", lon: "33.219" },
-    GeoEntry { geoid: 61, iso2: "DK", un_num: "208", dialing: "45", default_lang: "da", lat: "55.963", lon: "10.046" },
-    GeoEntry { geoid: 65, iso2: "DO", un_num: "214", dialing: "1", default_lang: "es", lat: "18.895", lon: "-70.493" },
-    GeoEntry { geoid: 66, iso2: "EC", un_num: "218", dialing: "593", default_lang: "es", lat: "-1.425", lon: "-78.765" },
-    GeoEntry { geoid: 67, iso2: "EG", un_num: "818", dialing: "20", default_lang: "ar", lat: "26.494", lon: "29.871" },
-    GeoEntry { geoid: 68, iso2: "IE", un_num: "372", dialing: "353", default_lang: "en", lat: "53.175", lon: "-8.151" },
-    GeoEntry { geoid: 70, iso2: "EE", un_num: "233", dialing: "372", default_lang: "et", lat: "58.674", lon: "25.542" },
-    GeoEntry { geoid: 72, iso2: "SV", un_num: "222", dialing: "503", default_lang: "es", lat: "13.736", lon: "-88.867" },
-    GeoEntry { geoid: 73, iso2: "ET", un_num: "231", dialing: "251", default_lang: "am", lat: "8.626", lon: "39.637" },
-    GeoEntry { geoid: 75, iso2: "CZ", un_num: "203", dialing: "420", default_lang: "cs", lat: "49.742", lon: "15.338" },
-    GeoEntry { geoid: 77, iso2: "FI", un_num: "246", dialing: "358", default_lang: "fi", lat: "64.504", lon: "26.211" },
-    GeoEntry { geoid: 78, iso2: "FJ", un_num: "242", dialing: "679", default_lang: "en", lat: "-17.819", lon: "177.973" },
-    GeoEntry { geoid: 84, iso2: "FR", un_num: "250", dialing: "33", default_lang: "fr", lat: "46.564", lon: "2.552" },
-    GeoEntry { geoid: 88, iso2: "GE", un_num: "268", dialing: "995", default_lang: "ka", lat: "42.176", lon: "43.517" },
-    GeoEntry { geoid: 89, iso2: "GH", un_num: "288", dialing: "233", default_lang: "en", lat: "7.960", lon: "-1.207" },
-    GeoEntry { geoid: 90, iso2: "GI", un_num: "292", dialing: "350", default_lang: "en", lat: "36.132", lon: "-5.353" },
-    GeoEntry { geoid: 93, iso2: "GL", un_num: "304", dialing: "299", default_lang: "kl", lat: "74.710", lon: "-41.391" },
-    GeoEntry { geoid: 94, iso2: "DE", un_num: "276", dialing: "49", default_lang: "de", lat: "51.106", lon: "10.381" },
-    GeoEntry { geoid: 98, iso2: "GR", un_num: "300", dialing: "30", default_lang: "el", lat: "39.075", lon: "22.955" },
-    GeoEntry { geoid: 99, iso2: "GT", un_num: "320", dialing: "502", default_lang: "es", lat: "15.695", lon: "-90.359" },
-    GeoEntry { geoid: 103, iso2: "HT", un_num: "332", dialing: "509", default_lang: "fr", lat: "18.935", lon: "-72.685" },
-    GeoEntry { geoid: 104, iso2: "HK", un_num: "344", dialing: "852", default_lang: "zh", lat: "22.352", lon: "114.139" },
-    GeoEntry { geoid: 106, iso2: "HN", un_num: "340", dialing: "504", default_lang: "es", lat: "14.819", lon: "-86.615" },
-    GeoEntry { geoid: 108, iso2: "HR", un_num: "191", dialing: "385", default_lang: "hr", lat: "45.075", lon: "16.405" },
-    GeoEntry { geoid: 109, iso2: "HU", un_num: "348", dialing: "36", default_lang: "hu", lat: "47.161", lon: "19.395" },
-    GeoEntry { geoid: 110, iso2: "IS", un_num: "352", dialing: "354", default_lang: "is", lat: "64.997", lon: "-18.570" },
-    GeoEntry { geoid: 111, iso2: "ID", un_num: "360", dialing: "62", default_lang: "id", lat: "-2.222", lon: "117.240" },
-    GeoEntry { geoid: 113, iso2: "IN", un_num: "356", dialing: "91", default_lang: "hi", lat: "22.758", lon: "79.566" },
-    GeoEntry { geoid: 116, iso2: "IR", un_num: "364", dialing: "98", default_lang: "fa", lat: "32.565", lon: "54.274" },
-    GeoEntry { geoid: 117, iso2: "IL", un_num: "376", dialing: "972", default_lang: "he", lat: "31.448", lon: "35.060" },
-    GeoEntry { geoid: 118, iso2: "IT", un_num: "380", dialing: "39", default_lang: "it", lat: "42.791", lon: "12.078" },
-    GeoEntry { geoid: 121, iso2: "IQ", un_num: "368", dialing: "964", default_lang: "ar", lat: "33.048", lon: "43.772" },
-    GeoEntry { geoid: 122, iso2: "JP", un_num: "392", dialing: "81", default_lang: "ja", lat: "37.549", lon: "137.968" },
-    GeoEntry { geoid: 124, iso2: "JM", un_num: "388", dialing: "1", default_lang: "en", lat: "18.151", lon: "-77.319" },
-    GeoEntry { geoid: 126, iso2: "JO", un_num: "400", dialing: "962", default_lang: "ar", lat: "31.245", lon: "36.783" },
-    GeoEntry { geoid: 129, iso2: "KE", un_num: "404", dialing: "254", default_lang: "sw", lat: "0.530", lon: "37.858" },
-    GeoEntry { geoid: 130, iso2: "KG", un_num: "417", dialing: "996", default_lang: "ky", lat: "41.465", lon: "74.555" },
-    GeoEntry { geoid: 131, iso2: "KP", un_num: "408", dialing: "850", default_lang: "ko", lat: "40.143", lon: "127.187" },
-    GeoEntry { geoid: 134, iso2: "KR", un_num: "410", dialing: "82", default_lang: "ko", lat: "36.369", lon: "127.821" },
-    GeoEntry { geoid: 136, iso2: "KW", un_num: "414", dialing: "965", default_lang: "ar", lat: "29.349", lon: "47.590" },
-    GeoEntry { geoid: 137, iso2: "KZ", un_num: "398", dialing: "7", default_lang: "kk", lat: "48.160", lon: "67.204" },
-    GeoEntry { geoid: 138, iso2: "LA", un_num: "418", dialing: "856", default_lang: "lo", lat: "18.501", lon: "103.765" },
-    GeoEntry { geoid: 139, iso2: "LB", un_num: "422", dialing: "961", default_lang: "ar", lat: "33.920", lon: "35.888" },
-    GeoEntry { geoid: 140, iso2: "LV", un_num: "428", dialing: "371", default_lang: "lv", lat: "56.854", lon: "24.929" },
-    GeoEntry { geoid: 141, iso2: "LT", un_num: "440", dialing: "370", default_lang: "lt", lat: "55.336", lon: "23.897" },
-    GeoEntry { geoid: 143, iso2: "SK", un_num: "703", dialing: "421", default_lang: "sk", lat: "48.707", lon: "19.486" },
-    GeoEntry { geoid: 145, iso2: "LI", un_num: "438", dialing: "423", default_lang: "de", lat: "47.152", lon: "9.555" },
-    GeoEntry { geoid: 147, iso2: "LU", un_num: "442", dialing: "352", default_lang: "fr", lat: "49.771", lon: "6.095" },
-    GeoEntry { geoid: 148, iso2: "LY", un_num: "434", dialing: "218", default_lang: "ar", lat: "27.044", lon: "18.023" },
-    GeoEntry { geoid: 151, iso2: "MO", un_num: "446", dialing: "853", default_lang: "zh", lat: "22.157", lon: "113.559" },
-    GeoEntry { geoid: 152, iso2: "MD", un_num: "498", dialing: "373", default_lang: "ro", lat: "47.199", lon: "28.465" },
-    GeoEntry { geoid: 154, iso2: "MN", un_num: "496", dialing: "976", default_lang: "mn", lat: "46.836", lon: "103.067" },
-    GeoEntry { geoid: 158, iso2: "MC", un_num: "492", dialing: "377", default_lang: "fr", lat: "43.738", lon: "7.425" },
-    GeoEntry { geoid: 159, iso2: "MA", un_num: "504", dialing: "212", default_lang: "ar", lat: "31.838", lon: "-6.374" },
-    GeoEntry { geoid: 163, iso2: "MT", un_num: "470", dialing: "356", default_lang: "mt", lat: "35.888", lon: "14.442" },
-    GeoEntry { geoid: 164, iso2: "OM", un_num: "512", dialing: "968", default_lang: "ar", lat: "20.605", lon: "56.095" },
-    GeoEntry { geoid: 166, iso2: "MX", un_num: "484", dialing: "52", default_lang: "es", lat: "23.950", lon: "-102.533" },
-    GeoEntry { geoid: 167, iso2: "MY", un_num: "458", dialing: "60", default_lang: "ms", lat: "3.788", lon: "102.313" },
-    GeoEntry { geoid: 175, iso2: "NG", un_num: "566", dialing: "234", default_lang: "en", lat: "9.593", lon: "8.105" },
-    GeoEntry { geoid: 176, iso2: "NL", un_num: "528", dialing: "31", default_lang: "nl", lat: "52.247", lon: "5.512" },
-    GeoEntry { geoid: 177, iso2: "NO", un_num: "578", dialing: "47", default_lang: "nb", lat: "64.455", lon: "11.503" },
-    GeoEntry { geoid: 178, iso2: "NP", un_num: "524", dialing: "977", default_lang: "ne", lat: "28.253", lon: "83.944" },
-    GeoEntry { geoid: 182, iso2: "NI", un_num: "558", dialing: "505", default_lang: "es", lat: "12.840", lon: "-85.035" },
-    GeoEntry { geoid: 183, iso2: "NZ", un_num: "554", dialing: "64", default_lang: "en", lat: "-42.633", lon: "172.371" },
-    GeoEntry { geoid: 185, iso2: "PY", un_num: "600", dialing: "595", default_lang: "es", lat: "-23.236", lon: "-58.391" },
-    GeoEntry { geoid: 187, iso2: "PE", un_num: "604", dialing: "51", default_lang: "es", lat: "-9.164", lon: "-74.375" },
-    GeoEntry { geoid: 190, iso2: "PK", un_num: "586", dialing: "92", default_lang: "ur", lat: "29.967", lon: "69.386" },
-    GeoEntry { geoid: 191, iso2: "PL", un_num: "616", dialing: "48", default_lang: "pl", lat: "52.125", lon: "19.399" },
-    GeoEntry { geoid: 192, iso2: "PA", un_num: "591", dialing: "507", default_lang: "es", lat: "8.517", lon: "-80.112" },
-    GeoEntry { geoid: 193, iso2: "PT", un_num: "620", dialing: "351", default_lang: "pt", lat: "39.599", lon: "-8.501" },
-    GeoEntry { geoid: 197, iso2: "QA", un_num: "634", dialing: "974", default_lang: "ar", lat: "25.315", lon: "51.191" },
-    GeoEntry { geoid: 200, iso2: "RO", un_num: "642", dialing: "40", default_lang: "ro", lat: "45.844", lon: "24.969" },
-    GeoEntry { geoid: 201, iso2: "PH", un_num: "608", dialing: "63", default_lang: "en", lat: "11.772", lon: "122.879" },
-    GeoEntry { geoid: 202, iso2: "PR", un_num: "630", dialing: "1", default_lang: "es", lat: "18.221", lon: "-66.414" },
-    GeoEntry { geoid: 203, iso2: "RU", un_num: "643", dialing: "7", default_lang: "ru", lat: "61.988", lon: "96.689" },
-    GeoEntry { geoid: 205, iso2: "SA", un_num: "682", dialing: "966", default_lang: "ar", lat: "24.127", lon: "44.544" },
-    GeoEntry { geoid: 209, iso2: "ZA", un_num: "710", dialing: "27", default_lang: "en", lat: "-28.996", lon: "25.085" },
-    GeoEntry { geoid: 212, iso2: "SI", un_num: "705", dialing: "386", default_lang: "sl", lat: "46.120", lon: "14.817" },
-    GeoEntry { geoid: 215, iso2: "SG", un_num: "702", dialing: "65", default_lang: "en", lat: "1.351", lon: "103.817" },
-    GeoEntry { geoid: 217, iso2: "ES", un_num: "724", dialing: "34", default_lang: "es", lat: "40.227", lon: "-3.646" },
-    GeoEntry { geoid: 221, iso2: "SE", un_num: "752", dialing: "46", default_lang: "sv", lat: "62.785", lon: "16.749" },
-    GeoEntry { geoid: 222, iso2: "SY", un_num: "760", dialing: "963", default_lang: "ar", lat: "35.013", lon: "38.506" },
-    GeoEntry { geoid: 223, iso2: "CH", un_num: "756", dialing: "41", default_lang: "de", lat: "46.798", lon: "8.234" },
-    GeoEntry { geoid: 224, iso2: "AE", un_num: "784", dialing: "971", default_lang: "ar", lat: "23.913", lon: "54.329" },
-    GeoEntry { geoid: 225, iso2: "TT", un_num: "780", dialing: "1", default_lang: "en", lat: "10.428", lon: "-61.264" },
-    GeoEntry { geoid: 227, iso2: "TH", un_num: "764", dialing: "66", default_lang: "th", lat: "15.107", lon: "101.007" },
-    GeoEntry { geoid: 228, iso2: "TJ", un_num: "762", dialing: "992", default_lang: "tg", lat: "38.530", lon: "71.031" },
-    GeoEntry { geoid: 234, iso2: "TN", un_num: "788", dialing: "216", default_lang: "ar", lat: "34.111", lon: "9.555" },
-    GeoEntry { geoid: 235, iso2: "TR", un_num: "792", dialing: "90", default_lang: "tr", lat: "39.060", lon: "35.180" },
-    GeoEntry { geoid: 237, iso2: "TW", un_num: "158", dialing: "886", default_lang: "zh", lat: "23.753", lon: "120.955" },
-    GeoEntry { geoid: 238, iso2: "TM", un_num: "795", dialing: "993", default_lang: "tk", lat: "39.122", lon: "59.376" },
-    GeoEntry { geoid: 241, iso2: "UA", un_num: "804", dialing: "380", default_lang: "uk", lat: "49.016", lon: "31.383" },
-    GeoEntry { geoid: 242, iso2: "GB", un_num: "826", dialing: "44", default_lang: "en", lat: "54.150", lon: "-2.888" },
-    GeoEntry { geoid: 244, iso2: "US", un_num: "840", dialing: "1", default_lang: "en", lat: "39.450", lon: "-98.908" },
-    GeoEntry { geoid: 246, iso2: "UY", un_num: "858", dialing: "598", default_lang: "es", lat: "-32.799", lon: "-56.013" },
-    GeoEntry { geoid: 247, iso2: "UZ", un_num: "860", dialing: "998", default_lang: "uz", lat: "41.750", lon: "63.170" },
-    GeoEntry { geoid: 249, iso2: "VE", un_num: "862", dialing: "58", default_lang: "es", lat: "7.125", lon: "-66.166" },
-    GeoEntry { geoid: 251, iso2: "VN", un_num: "704", dialing: "84", default_lang: "vi", lat: "16.647", lon: "106.298" },
-    GeoEntry { geoid: 261, iso2: "YE", un_num: "887", dialing: "967", default_lang: "ar", lat: "15.905", lon: "47.590" },
-    GeoEntry { geoid: 263, iso2: "ZW", un_num: "716", dialing: "263", default_lang: "en", lat: "-19.000", lon: "29.869" },
-    GeoEntry { geoid: 271, iso2: "RS", un_num: "688", dialing: "381", default_lang: "sr", lat: "44.205", lon: "20.790" },
-    GeoEntry { geoid: 270, iso2: "ME", un_num: "499", dialing: "382", default_lang: "sr", lat: "42.789", lon: "19.245" },
-    GeoEntry { geoid: 19618, iso2: "MK", un_num: "807", dialing: "389", default_lang: "mk", lat: "41.600", lon: "21.700" },
+    geo!(2, 16, 10039880, "AG", "ATG", 28, 1, "XCD", "$", "AG", Some(("17.078", "-61.807"))),
+    geo!(3, 16, 47614, "AF", "AFG", 4, 93, "AFN", "؋", "AF", Some(("33.831", "66.026"))),
+    geo!(4, 16, 42487, "DZ", "DZA", 12, 213, "DZD", "د.ج.‏", "DZ", Some(("28.163", "2.632"))),
+    geo!(5, 16, 47611, "AZ", "AZE", 31, 994, "AZN", "₼", "AZ", Some(("40.288", "47.532"))),
+    geo!(6, 16, 47610, "AL", "ALB", 8, 355, "ALL", "Lekë", "AL", Some(("41.145", "20.069"))),
+    geo!(7, 16, 47611, "AM", "ARM", 51, 374, "AMD", "֏", "AM", Some(("40.289", "44.948"))),
+    geo!(8, 16, 47610, "AD", "AND", 20, 376, "EUR", "€", "AD", Some(("42.541", "1.576"))),
+    geo!(9, 16, 42484, "AO", "AGO", 24, 244, "AOA", "Kz", "AO", Some(("-12.296", "17.544"))),
+    geo!(10, 16, 26286, "AS", "ASM", 16, 1, "USD", "$", "AS", Some(("-14.307", "-170.718"))),
+    geo!(11, 16, 31396, "AR", "ARG", 32, 54, "ARS", "$", "AR", Some(("-35.376", "-65.167"))),
+    geo!(12, 16, 10210825, "AU", "AUS", 36, 61, "AUD", "$", "AU", Some(("-25.730", "134.491"))),
+    geo!(14, 16, 10210824, "AT", "AUT", 40, 43, "EUR", "€", "AT", Some(("47.588", "14.142"))),
+    geo!(17, 16, 47611, "BH", "BHR", 48, 973, "BHD", "د.ب.‏", "BH", Some(("26.019", "50.562"))),
+    geo!(18, 16, 10039880, "BB", "BRB", 52, 1, "BBD", "$", "BB", Some(("13.180", "-59.559"))),
+    geo!(19, 16, 10039883, "BW", "BWA", 72, 267, "BWP", "P", "BW", Some(("-22.186", "23.814"))),
+    geo!(20, 16, 23581, "BM", "BMU", 60, 1, "BMD", "$", "BM", Some(("32.313", "-64.756"))),
+    geo!(21, 16, 10210824, "BE", "BEL", 56, 32, "EUR", "€", "BE", Some(("50.643", "4.664"))),
+    geo!(22, 16, 10039880, "BS", "BHS", 44, 1, "BSD", "$", "BS", Some(("24.628", "-78.034"))),
+    geo!(23, 16, 47614, "BD", "BGD", 50, 880, "BDT", "৳", "BD", Some(("23.845", "90.281"))),
+    geo!(24, 16, 27082, "BZ", "BLZ", 84, 501, "BZD", "$", "BZ", Some(("17.219", "-88.703"))),
+    geo!(25, 16, 47610, "BA", "BIH", 70, 387, "BAM", "KM", "BA", Some(("44.168", "17.787"))),
+    geo!(26, 16, 31396, "BO", "BOL", 68, 591, "BOB", "Bs", "BO", Some(("-16.715", "-64.666"))),
+    geo!(27, 16, 47599, "MM", "MMR", 104, 95, "MMK", "K", "MM", Some(("21.154", "96.506"))),
+    geo!(28, 16, 42483, "BJ", "BEN", 204, 229, "XOF", "F CFA", "BJ", Some(("9.647", "2.339"))),
+    geo!(29, 16, 47609, "BY", "BLR", 112, 375, "BYN", "Br", "BY", Some(("53.538", "28.046"))),
+    geo!(30, 16, 20900, "SB", "SLB", 90, 677, "SBD", "$", "SB", None),
+    geo!(32, 16, 31396, "BR", "BRA", 76, 55, "BRL", "R$", "BR", Some(("-10.773", "-53.090"))),
+    geo!(34, 16, 47614, "BT", "BTN", 64, 975, "BTN", "Nu.", "BT", Some(("27.415", "90.429"))),
+    geo!(35, 16, 47609, "BG", "BGR", 100, 359, "EUR", "€", "BG", Some(("42.761", "25.231"))),
+    geo!(37, 16, 47599, "BN", "BRN", 96, 673, "BND", "$", "BN", Some(("4.525", "114.754"))),
+    geo!(38, 16, 47603, "BI", "BDI", 108, 257, "BIF", "FBu", "BI", None),
+    geo!(39, 16, 23581, "CA", "CAN", 124, 1, "CAD", "$", "CA", Some(("62.832", "-95.913"))),
+    geo!(40, 16, 47599, "KH", "KHM", 116, 855, "KHR", "៛", "KH", Some(("12.714", "104.923"))),
+    geo!(41, 16, 42484, "TD", "TCD", 148, 235, "XAF", "FCFA", "TD", None),
+    geo!(42, 16, 47614, "LK", "LKA", 144, 94, "LKR", "රු.", "LK", Some(("7.612", "80.703"))),
+    geo!(43, 16, 42484, "CG", "COG", 178, 242, "XAF", "FCFA", "CG", None),
+    geo!(44, 16, 42484, "CD", "COD", 180, 243, "CDF", "FC", "CD", None),
+    geo!(45, 16, 47600, "CN", "CHN", 156, 86, "CNY", "¥", "CN", Some(("36.553", "103.975"))),
+    geo!(46, 16, 31396, "CL", "CHL", 152, 56, "CLP", "$", "CL", Some(("-37.743", "-71.364"))),
+    geo!(49, 16, 42484, "CM", "CMR", 120, 237, "XAF", "FCFA", "CM", Some(("5.689", "12.724"))),
+    geo!(50, 16, 47603, "KM", "COM", 174, 269, "KMF", "CF", "KM", None),
+    geo!(51, 16, 31396, "CO", "COL", 170, 57, "COP", "$", "CO", Some(("3.900", "-73.077"))),
+    geo!(54, 16, 27082, "CR", "CRI", 188, 506, "CRC", "₡", "CR", Some(("9.971", "-84.192"))),
+    geo!(55, 16, 42484, "CF", "CAF", 140, 236, "XAF", "FCFA", "CF", None),
+    geo!(56, 16, 10039880, "CU", "CUB", 192, 53, "CUP", "$", "CU", Some(("21.622", "-79.035"))),
+    geo!(57, 16, 42483, "CV", "CPV", 132, 238, "CVE", "​", "CV", None),
+    geo!(59, 16, 47611, "CY", "CYP", 196, 357, "EUR", "€", "CY", Some(("35.043", "33.219"))),
+    geo!(61, 16, 10039882, "DK", "DNK", 208, 45, "DKK", "kr.", "DK", Some(("55.963", "10.046"))),
+    geo!(62, 16, 47603, "DJ", "DJI", 262, 253, "DJF", "Fdj", "DJ", None),
+    geo!(63, 16, 10039880, "DM", "DMA", 212, 1, "XCD", "$", "DM", None),
+    geo!(65, 16, 10039880, "DO", "DOM", 214, 1, "DOP", "RD$", "DO", Some(("18.895", "-70.493"))),
+    geo!(66, 16, 31396, "EC", "ECU", 218, 593, "USD", "$", "EC", Some(("-1.425", "-78.765"))),
+    geo!(67, 16, 42487, "EG", "EGY", 818, 20, "EGP", "ج.م.‏", "EG", Some(("26.494", "29.871"))),
+    geo!(68, 16, 10039882, "IE", "IRL", 372, 353, "EUR", "€", "IE", Some(("53.175", "-8.151"))),
+    geo!(69, 16, 42484, "GQ", "GNQ", 226, 240, "XAF", "FCFA", "GQ", None),
+    geo!(70, 16, 10039882, "EE", "EST", 233, 372, "EUR", "€", "EE", Some(("58.674", "25.542"))),
+    geo!(71, 16, 47603, "ER", "ERI", 232, 291, "ERN", "Nfk", "ER", None),
+    geo!(72, 16, 27082, "SV", "SLV", 222, 503, "USD", "$", "SV", Some(("13.736", "-88.867"))),
+    geo!(73, 16, 47603, "ET", "ETH", 231, 251, "ETB", "Br", "ET", Some(("8.626", "39.637"))),
+    geo!(75, 16, 47609, "CZ", "CZE", 203, 420, "CZK", "Kč", "CZ", Some(("49.742", "15.338"))),
+    geo!(77, 16, 10039882, "FI", "FIN", 246, 358, "EUR", "€", "FI", Some(("64.504", "26.211"))),
+    geo!(78, 16, 20900, "FJ", "FJI", 242, 679, "FJD", "$", "FJ", Some(("-17.819", "177.973"))),
+    geo!(80, 16, 21206, "FM", "FSM", 583, 691, "USD", "US$", "FM", None),
+    geo!(81, 16, 10039882, "FO", "FRO", 234, 298, "DKK", "kr", "FO", None),
+    geo!(84, 16, 10210824, "FR", "FRA", 250, 33, "EUR", "€", "FR", Some(("46.564", "2.552"))),
+    geo!(86, 16, 42483, "GM", "GMB", 270, 220, "GMD", "D", "GM", None),
+    geo!(87, 16, 42484, "GA", "GAB", 266, 241, "XAF", "FCFA", "GA", None),
+    geo!(88, 16, 47611, "GE", "GEO", 268, 995, "GEL", "₾", "GE", Some(("42.176", "43.517"))),
+    geo!(89, 16, 42483, "GH", "GHA", 288, 233, "GHS", "GH₵", "GH", Some(("7.960", "-1.207"))),
+    geo!(90, 16, 47610, "GI", "GIB", 292, 350, "GIP", "£", "GI", Some(("36.132", "-5.353"))),
+    geo!(91, 16, 10039880, "GD", "GRD", 308, 1, "XCD", "$", "GD", None),
+    geo!(93, 16, 23581, "GL", "GRL", 304, 299, "DKK", "kr.", "GL", Some(("74.710", "-41.391"))),
+    geo!(94, 16, 10210824, "DE", "DEU", 276, 49, "EUR", "€", "DE", Some(("51.106", "10.381"))),
+    geo!(98, 16, 47610, "GR", "GRC", 300, 30, "EUR", "€", "GR", Some(("39.075", "22.955"))),
+    geo!(99, 16, 27082, "GT", "GTM", 320, 502, "GTQ", "Q", "GT", Some(("15.695", "-90.359"))),
+    geo!(100, 16, 42483, "GN", "GIN", 324, 224, "GNF", "FG", "GN", None),
+    geo!(101, 16, 31396, "GY", "GUY", 328, 592, "GYD", "$", "GY", None),
+    geo!(103, 16, 10039880, "HT", "HTI", 332, 509, "HTG", "G", "HT", Some(("18.935", "-72.685"))),
+    geo!(104, 16, 47600, "HK", "HKG", 344, 852, "HKD", "HK$", "HK", Some(("22.352", "114.139"))),
+    geo!(106, 16, 27082, "HN", "HND", 340, 504, "HNL", "L", "HN", Some(("14.819", "-86.615"))),
+    geo!(108, 16, 47610, "HR", "HRV", 191, 385, "EUR", "€", "HR", Some(("45.075", "16.405"))),
+    geo!(109, 16, 47609, "HU", "HUN", 348, 36, "HUF", "Ft", "HU", Some(("47.161", "19.395"))),
+    geo!(110, 16, 10039882, "IS", "ISL", 352, 354, "ISK", "kr.", "IS", Some(("64.997", "-18.570"))),
+    geo!(111, 16, 47599, "ID", "IDN", 360, 62, "IDR", "Rp", "ID", Some(("-2.222", "117.240"))),
+    geo!(113, 16, 47614, "IN", "IND", 356, 91, "INR", "₹", "IN", Some(("22.758", "79.566"))),
+    geo!(114, 16, 47603, "IO", "IOT", 86, 246, "USD", "US$", "IO", None),
+    geo!(116, 16, 47614, "IR", "IRN", 364, 98, "IRR", "ریال", "IR", Some(("32.565", "54.274"))),
+    geo!(117, 16, 47611, "IL", "ISR", 376, 972, "ILS", "₪", "IL", Some(("31.448", "35.060"))),
+    geo!(118, 16, 47610, "IT", "ITA", 380, 39, "EUR", "€", "IT", Some(("42.791", "12.078"))),
+    geo!(119, 16, 42483, "CI", "CIV", 384, 225, "XOF", "F CFA", "CI", None),
+    geo!(121, 16, 47611, "IQ", "IRQ", 368, 964, "IQD", "د.ع.‏", "IQ", Some(("33.048", "43.772"))),
+    geo!(122, 16, 47600, "JP", "JPN", 392, 81, "JPY", "¥", "JP", Some(("37.549", "137.968"))),
+    geo!(124, 16, 10039880, "JM", "JAM", 388, 1, "JMD", "$", "JM", Some(("18.151", "-77.319"))),
+    geo!(125, 16, 10039882, "SJ", "SJM", 744, 47, "NOK", "kr", "", None),
+    geo!(126, 16, 47611, "JO", "JOR", 400, 962, "JOD", "د.أ.‏", "JO", Some(("31.245", "36.783"))),
+    geo!(127, 16, 161832256, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(129, 16, 47603, "KE", "KEN", 404, 254, "KES", "Ksh", "KE", Some(("0.530", "37.858"))),
+    geo!(130, 16, 47590, "KG", "KGZ", 417, 996, "KGS", "сом", "KG", Some(("41.465", "74.555"))),
+    geo!(131, 16, 47600, "KP", "PRK", 408, 850, "KPW", "¤", "KP", Some(("40.143", "127.187"))),
+    geo!(133, 16, 21206, "KI", "KIR", 296, 686, "AUD", "$", "KI", None),
+    geo!(134, 16, 47600, "KR", "KOR", 410, 82, "KRW", "₩", "KR", Some(("36.369", "127.821"))),
+    geo!(136, 16, 47611, "KW", "KWT", 414, 965, "KWD", "د.ك.‏", "KW", Some(("29.349", "47.590"))),
+    geo!(137, 16, 47590, "KZ", "KAZ", 398, 7, "KZT", "₸", "KZ", Some(("48.160", "67.204"))),
+    geo!(138, 16, 47599, "LA", "LAO", 418, 856, "LAK", "₭", "LA", Some(("18.501", "103.765"))),
+    geo!(139, 16, 47611, "LB", "LBN", 422, 961, "LBP", "ل.ل.‏", "LB", Some(("33.920", "35.888"))),
+    geo!(140, 16, 10039882, "LV", "LVA", 428, 371, "EUR", "€", "LV", Some(("56.854", "24.929"))),
+    geo!(141, 16, 10039882, "LT", "LTU", 440, 370, "EUR", "€", "LT", Some(("55.336", "23.897"))),
+    geo!(142, 16, 42483, "LR", "LBR", 430, 231, "LRD", "$", "LR", None),
+    geo!(143, 16, 47609, "SK", "SVK", 703, 421, "EUR", "€", "SK", Some(("48.707", "19.486"))),
+    geo!(145, 16, 10210824, "LI", "LIE", 438, 423, "CHF", "CHF", "LI", Some(("47.152", "9.555"))),
+    geo!(146, 16, 10039883, "LS", "LSO", 426, 266, "ZAR", "R", "LS", None),
+    geo!(147, 16, 10210824, "LU", "LUX", 442, 352, "EUR", "€", "LU", Some(("49.771", "6.095"))),
+    geo!(148, 16, 42487, "LY", "LBY", 434, 218, "LYD", "د.ل.‏", "LY", Some(("27.044", "18.023"))),
+    geo!(149, 16, 47603, "MG", "MDG", 450, 261, "MGA", "Ar", "MG", None),
+    geo!(151, 16, 47600, "MO", "MAC", 446, 853, "MOP", "MOP$", "MO", Some(("22.157", "113.559"))),
+    geo!(152, 16, 47609, "MD", "MDA", 498, 373, "MDL", "L", "MD", Some(("47.199", "28.465"))),
+    geo!(154, 16, 47600, "MN", "MNG", 496, 976, "MNT", "₮", "MN", Some(("46.836", "103.067"))),
+    geo!(156, 16, 47603, "MW", "MWI", 454, 265, "MWK", "MK", "MW", None),
+    geo!(157, 16, 42483, "ML", "MLI", 466, 223, "XOF", "F CFA", "ML", None),
+    geo!(158, 16, 10210824, "MC", "MCO", 492, 377, "EUR", "€", "MC", Some(("43.738", "7.425"))),
+    geo!(159, 16, 42487, "MA", "MAR", 504, 212, "MAD", "د.م.‏", "MA", Some(("31.838", "-6.374"))),
+    geo!(160, 16, 47603, "MU", "MUS", 480, 230, "MUR", "Rs", "MU", None),
+    geo!(162, 16, 42483, "MR", "MRT", 478, 222, "MRU", "أ.م.", "MR", None),
+    geo!(163, 16, 47610, "MT", "MLT", 470, 356, "EUR", "€", "MT", Some(("35.888", "14.442"))),
+    geo!(164, 16, 47611, "OM", "OMN", 512, 968, "OMR", "ر.ع.‏", "OM", Some(("20.605", "56.095"))),
+    geo!(165, 16, 47614, "MV", "MDV", 462, 960, "MVR", "ރ.", "MV", None),
+    geo!(166, 16, 27082, "MX", "MEX", 484, 52, "MXN", "$", "MX", Some(("23.950", "-102.533"))),
+    geo!(167, 16, 47599, "MY", "MYS", 458, 60, "MYR", "RM", "MY", Some(("3.788", "102.313"))),
+    geo!(168, 16, 47603, "MZ", "MOZ", 508, 258, "MZN", "MTn", "MZ", None),
+    geo!(173, 16, 42483, "NE", "NER", 562, 227, "XOF", "F CFA", "NE", None),
+    geo!(174, 16, 20900, "VU", "VUT", 548, 678, "VUV", "VT", "VU", None),
+    geo!(175, 16, 42483, "NG", "NGA", 566, 234, "NGN", "₦", "NG", Some(("9.593", "8.105"))),
+    geo!(176, 16, 10210824, "NL", "NLD", 528, 31, "EUR", "€", "NL", Some(("52.247", "5.512"))),
+    geo!(177, 16, 10039882, "NO", "NOR", 578, 47, "NOK", "kr", "NO", Some(("64.455", "11.503"))),
+    geo!(178, 16, 47614, "NP", "NPL", 524, 977, "NPR", "नेरू", "NP", Some(("28.253", "83.944"))),
+    geo!(180, 16, 21206, "NR", "NRU", 520, 674, "AUD", "$", "NR", None),
+    geo!(181, 16, 31396, "SR", "SUR", 740, 597, "SRD", "$", "SR", None),
+    geo!(182, 16, 27082, "NI", "NIC", 558, 505, "NIO", "C$", "NI", Some(("12.840", "-85.035"))),
+    geo!(183, 16, 10210825, "NZ", "NZL", 554, 64, "NZD", "$", "NZ", Some(("-42.633", "172.371"))),
+    geo!(184, 16, 47611, "PS", "PSE", 275, 972, "ILS", "₪", "PS", None),
+    geo!(185, 16, 31396, "PY", "PRY", 600, 595, "PYG", "₲", "PY", Some(("-23.236", "-58.391"))),
+    geo!(187, 16, 31396, "PE", "PER", 604, 51, "PEN", "S/", "PE", Some(("-9.164", "-74.375"))),
+    geo!(190, 16, 47614, "PK", "PAK", 586, 92, "PKR", "Rs", "PK", Some(("29.967", "69.386"))),
+    geo!(191, 16, 47609, "PL", "POL", 616, 48, "PLN", "zł", "PL", Some(("52.125", "19.399"))),
+    geo!(192, 16, 27082, "PA", "PAN", 591, 507, "PAB", "B/.", "PA", Some(("8.517", "-80.112"))),
+    geo!(193, 16, 47610, "PT", "PRT", 620, 351, "EUR", "€", "PT", Some(("39.599", "-8.501"))),
+    geo!(194, 16, 20900, "PG", "PNG", 598, 675, "PGK", "K", "PG", None),
+    geo!(195, 16, 21206, "PW", "PLW", 585, 680, "USD", "US$", "PW", None),
+    geo!(196, 16, 42483, "GW", "GNB", 624, 245, "XOF", "𞤅𞤊𞤀", "GW", None),
+    geo!(197, 16, 47611, "QA", "QAT", 634, 974, "QAR", "ر.ق.‏", "QA", Some(("25.315", "51.191"))),
+    geo!(198, 16, 47603, "RE", "REU", 638, 262, "EUR", "€", "RE", None),
+    geo!(199, 16, 21206, "MH", "MHL", 584, 692, "USD", "$", "MH", None),
+    geo!(200, 16, 47609, "RO", "ROU", 642, 40, "RON", "lei", "RO", Some(("45.844", "24.969"))),
+    geo!(201, 16, 47599, "PH", "PHL", 608, 63, "PHP", "₱", "PH", Some(("11.772", "122.879"))),
+    geo!(202, 16, 10039880, "PR", "PRI", 630, 1, "USD", "$", "PR", Some(("18.221", "-66.414"))),
+    geo!(203, 16, 47609, "RU", "RUS", 643, 7, "RUB", "₽", "RU", Some(("61.988", "96.689"))),
+    geo!(204, 16, 47603, "RW", "RWA", 646, 250, "RWF", "RF", "RW", None),
+    geo!(205, 16, 47611, "SA", "SAU", 682, 966, "SAR", "ر.س.‏", "SA", Some(("24.127", "44.544"))),
+    geo!(206, 16, 23581, "PM", "SPM", 666, 508, "EUR", "€", "PM", None),
+    geo!(207, 16, 10039880, "KN", "KNA", 659, 1, "XCD", "$", "KN", None),
+    geo!(208, 16, 47603, "SC", "SYC", 690, 248, "SCR", "SR", "SC", None),
+    geo!(209, 16, 10039883, "ZA", "ZAF", 710, 27, "ZAR", "R", "ZA", Some(("-28.996", "25.085"))),
+    geo!(210, 16, 42483, "SN", "SEN", 686, 221, "XOF", "F CFA", "SN", None),
+    geo!(212, 16, 47610, "SI", "SVN", 705, 386, "EUR", "€", "SI", Some(("46.120", "14.817"))),
+    geo!(213, 16, 42483, "SL", "SLE", 694, 232, "SLE", "Le", "SL", None),
+    geo!(214, 16, 47610, "SM", "SMR", 674, 378, "EUR", "€", "SM", None),
+    geo!(215, 16, 47599, "SG", "SGP", 702, 65, "SGD", "$", "SG", Some(("1.351", "103.817"))),
+    geo!(216, 16, 47603, "SO", "SOM", 706, 252, "SOS", "S", "SO", None),
+    geo!(217, 16, 47610, "ES", "ESP", 724, 34, "EUR", "€", "ES", Some(("40.227", "-3.646"))),
+    geo!(218, 16, 10039880, "LC", "LCA", 662, 1, "XCD", "$", "LC", None),
+    geo!(219, 16, 42487, "SD", "SDN", 729, 249, "SDG", "ج.س.", "SD", None),
+    geo!(220, 16, 10039882, "SJ", "SJM", 744, 47, "NOK", "kr", "SJ", None),
+    geo!(221, 16, 10039882, "SE", "SWE", 752, 46, "SEK", "kr", "SE", Some(("62.785", "16.749"))),
+    geo!(222, 16, 47611, "SY", "SYR", 760, 963, "SYP", "ل.س.‏", "SY", Some(("35.013", "38.506"))),
+    geo!(223, 16, 10210824, "CH", "CHE", 756, 41, "CHF", "CHF", "CH", Some(("46.798", "8.234"))),
+    geo!(224, 16, 47611, "AE", "ARE", 784, 971, "AED", "د.إ.‏", "AE", Some(("23.913", "54.329"))),
+    geo!(225, 16, 10039880, "TT", "TTO", 780, 1, "TTD", "$", "TT", Some(("10.428", "-61.264"))),
+    geo!(227, 16, 47599, "TH", "THA", 764, 66, "THB", "฿", "TH", Some(("15.107", "101.007"))),
+    geo!(228, 16, 47590, "TJ", "TJK", 762, 992, "TJS", "сом.", "TJ", Some(("38.530", "71.031"))),
+    geo!(231, 16, 26286, "TO", "TON", 776, 676, "TOP", "T$", "TO", None),
+    geo!(232, 16, 42483, "TG", "TGO", 768, 228, "XOF", "F CFA", "TG", None),
+    geo!(233, 16, 42484, "ST", "STP", 678, 239, "STN", "Db", "ST", None),
+    geo!(234, 16, 42487, "TN", "TUN", 788, 216, "TND", "د.ت.‏", "TN", Some(("34.111", "9.555"))),
+    geo!(235, 16, 47611, "TR", "TUR", 792, 90, "TRY", "₺", "TR", Some(("39.060", "35.180"))),
+    geo!(236, 16, 26286, "TV", "TUV", 798, 688, "AUD", "$", "TV", None),
+    geo!(237, 16, 47600, "TW", "TWN", 158, 886, "TWD", "NT$", "TW", Some(("23.753", "120.955"))),
+    geo!(238, 16, 47590, "TM", "TKM", 795, 993, "TMT", "¤", "TM", Some(("39.122", "59.376"))),
+    geo!(239, 16, 47603, "TZ", "TZA", 834, 255, "TZS", "TSh", "TZ", None),
+    geo!(240, 16, 47603, "UG", "UGA", 800, 256, "UGX", "USh", "UG", None),
+    geo!(241, 16, 47609, "UA", "UKR", 804, 380, "UAH", "UAH", "UA", Some(("49.016", "31.383"))),
+    geo!(242, 16, 10039882, "GB", "GBR", 826, 44, "GBP", "£", "GB", Some(("54.150", "-2.888"))),
+    geo!(244, 16, 23581, "US", "USA", 840, 1, "USD", "$", "US", Some(("39.450", "-98.908"))),
+    geo!(245, 16, 42483, "BF", "BFA", 854, 226, "XOF", "𞤅𞤊𞤀", "BF", None),
+    geo!(246, 16, 31396, "UY", "URY", 858, 598, "UYU", "$", "UY", Some(("-32.799", "-56.013"))),
+    geo!(247, 16, 47590, "UZ", "UZB", 860, 998, "UZS", "soʻm", "UZ", Some(("41.750", "63.170"))),
+    geo!(248, 16, 10039880, "VC", "VCT", 670, 1, "XCD", "$", "VC", None),
+    geo!(249, 16, 31396, "VE", "VEN", 862, 58, "VES", "Bs.S", "VE", Some(("7.125", "-66.166"))),
+    geo!(251, 16, 47599, "VN", "VNM", 704, 84, "VND", "₫", "VN", Some(("16.647", "106.298"))),
+    geo!(252, 16, 10039880, "VI", "VIR", 850, 1, "USD", "$", "VI", None),
+    geo!(253, 16, 47610, "VA", "VAT", 336, 39, "EUR", "€", "VA", None),
+    geo!(254, 16, 10039883, "NA", "NAM", 516, 264, "NAD", "$", "NA", None),
+    geo!(257, 16, 42487, "EH", "ESH", 732, 212, "MAD", "د.م.‏", "EH", None),
+    geo!(258, 16, 161832256, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(259, 16, 26286, "WS", "WSM", 882, 685, "WST", "WS$", "WS", None),
+    geo!(260, 16, 10039883, "SZ", "SWZ", 748, 268, "SZL", "E", "SZ", None),
+    geo!(261, 16, 47611, "YE", "YEM", 887, 967, "YER", "ر.ي.‏", "YE", Some(("15.905", "47.590"))),
+    geo!(263, 16, 47603, "ZM", "ZMB", 894, 260, "ZMW", "K", "ZM", None),
+    geo!(264, 16, 47603, "ZW", "ZWE", 716, 263, "ZWG", "ZWG", "ZW", Some(("-19.000", "29.869"))),
+    geo!(269, 16, 47610, "CS", "SCG", 891, 0, "XDR", "¤", "CS", None),
+    geo!(270, 16, 47610, "ME", "MNE", 499, 382, "EUR", "€", "ME", Some(("42.789", "19.245"))),
+    geo!(271, 16, 47610, "RS", "SRB", 688, 381, "RSD", "¤", "RS", Some(("44.205", "20.790"))),
+    geo!(273, 16, 10039880, "CW", "CUW", 531, 599, "XCG", "Cg.", "CW", None),
+    geo!(276, 16, 47603, "SS", "SSD", 728, 211, "SSP", "£", "SS", None),
+    geo!(300, 16, 10039880, "AI", "AIA", 660, 1, "XCD", "$", "AI", None),
+    geo!(301, 16, 39070, "AQ", "ATA", 10, 672, "XDR", "¤", "AQ", None),
+    geo!(302, 16, 10039880, "AW", "ABW", 533, 297, "AWG", "Afl.", "AW", None),
+    geo!(303, 16, 343, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(304, 16, 10210825, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(305, 16, 161832256, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(306, 16, 31396, "BV", "BVT", 74, 0, "NOK", "¤", "BV", None),
+    geo!(307, 16, 10039880, "KY", "CYM", 136, 1, "KYD", "$", "KY", None),
+    geo!(308, 14, 10210824, "XX", "XX", 830, 0, "XDR", "¤", "830", None),
+    geo!(309, 16, 10210825, "CX", "CXR", 162, 61, "AUD", "$", "CX", None),
+    geo!(310, 16, 27114, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(311, 16, 10210825, "CC", "CCK", 166, 61, "AUD", "$", "CC", None),
+    geo!(312, 16, 26286, "CK", "COK", 184, 682, "NZD", "$", "CK", None),
+    geo!(313, 16, 10210825, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(314, 16, 114, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(315, 16, 31396, "FK", "FLK", 238, 500, "FKP", "£", "FK", None),
+    geo!(317, 16, 31396, "GF", "GUF", 254, 594, "EUR", "€", "GF", None),
+    geo!(318, 16, 26286, "PF", "PYF", 258, 689, "XPF", "FCFP", "PF", None),
+    geo!(319, 16, 47603, "TF", "ATF", 260, 262, "EUR", "¤", "TF", None),
+    geo!(321, 16, 10039880, "GP", "GLP", 312, 590, "EUR", "€", "GP", None),
+    geo!(322, 16, 21206, "GU", "GUM", 316, 1, "USD", "$", "GU", None),
+    geo!(323, 16, 39070, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(324, 16, 10039882, "GG", "GGY", 831, 44, "GBP", "£", "GG", None),
+    geo!(325, 16, 10210825, "HM", "HMD", 334, 0, "AUD", "¤", "HM", None),
+    geo!(326, 16, 161832256, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(327, 16, 161832256, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(328, 16, 10039882, "JE", "JEY", 832, 44, "GBP", "£", "JE", None),
+    geo!(329, 16, 161832256, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(330, 16, 10039880, "MQ", "MTQ", 474, 596, "EUR", "€", "MQ", None),
+    geo!(331, 16, 47603, "YT", "MYT", 175, 262, "EUR", "€", "YT", None),
+    geo!(332, 16, 10039880, "MS", "MSR", 500, 1, "XCD", "$", "MS", None),
+    geo!(333, 14, 10039880, "AN", "ANT", 530, 0, "XDR", "¤", "AN", None),
+    geo!(334, 16, 20900, "NC", "NCL", 540, 687, "XPF", "FCFP", "NC", None),
+    geo!(335, 16, 26286, "NU", "NIU", 570, 683, "NZD", "$", "NU", None),
+    geo!(336, 16, 10210825, "NF", "NFK", 574, 672, "AUD", "$", "NF", None),
+    geo!(337, 16, 21206, "MP", "MNP", 580, 1, "USD", "$", "MP", None),
+    geo!(338, 16, 161832256, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(339, 16, 26286, "PN", "PCN", 612, 870, "NZD", "$", "PN", None),
+    geo!(340, 16, 337, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(341, 16, 337, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(342, 16, 31396, "GS", "SGS", 239, 500, "GBP", "£", "GS", None),
+    geo!(343, 16, 42483, "SH", "SHN", 654, 290, "SHP", "£", "SH", None),
+    geo!(346, 16, 337, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(347, 16, 26286, "TK", "TKL", 772, 690, "NZD", "$", "TK", None),
+    geo!(348, 16, 343, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(349, 16, 10039880, "TC", "TCA", 796, 1, "USD", "US$", "TC", None),
+    geo!(351, 16, 10039880, "VG", "VGB", 92, 1, "USD", "US$", "VG", None),
+    geo!(352, 16, 26286, "WF", "WLF", 876, 681, "XPF", "FCFP", "WF", None),
+    geo!(742, 14, 39070, "XX", "XX", 2, 0, "XDR", "¤", "002", None),
+    geo!(2129, 14, 39070, "XX", "XX", 142, 0, "XDR", "¤", "142", None),
+    geo!(10541, 14, 39070, "XX", "XX", 150, 0, "XDR", "¤", "150", None),
+    geo!(15126, 16, 10039882, "IM", "IMN", 833, 44, "GBP", "£", "IM", None),
+    geo!(19618, 16, 47610, "MK", "MKD", 807, 389, "MKD", "ден.", "MK", Some(("41.600", "21.700"))),
+    geo!(20900, 14, 27114, "XX", "XX", 54, 0, "XDR", "¤", "054", None),
+    geo!(21206, 14, 27114, "XX", "XX", 57, 0, "XDR", "¤", "057", None),
+    geo!(21242, 16, 161832256, "XX", "XX", 0, 0, "XDR", "¤", "", None),
+    geo!(23581, 14, 10026358, "XX", "XX", 21, 0, "XDR", "¤", "021", None),
+    geo!(26286, 14, 27114, "XX", "XX", 61, 0, "XDR", "¤", "061", None),
+    geo!(27082, 14, 10026358, "XX", "XX", 13, 0, "XDR", "¤", "013", None),
+    geo!(27114, 14, 39070, "XX", "XX", 9, 0, "XDR", "¤", "009", None),
+    geo!(30967, 16, 10039880, "SX", "SXM", 534, 1, "XCG", "Cg.", "SX", None),
+    geo!(31396, 14, 10026358, "XX", "XX", 5, 0, "XDR", "¤", "005", None),
+    geo!(31706, 16, 10039880, "MF", "MAF", 663, 590, "EUR", "€", "MF", None),
+    geo!(39070, 14, 39070, "XX", "XX", 1, 388, "XDR", "¤", "001", None),
+    geo!(42483, 14, 742, "XX", "XX", 11, 0, "XDR", "¤", "011", None),
+    geo!(42484, 14, 742, "XX", "XX", 17, 0, "XDR", "¤", "017", None),
+    geo!(42487, 14, 742, "XX", "XX", 15, 0, "XDR", "¤", "015", None),
+    geo!(47590, 14, 2129, "XX", "XX", 143, 0, "XDR", "¤", "143", None),
+    geo!(47599, 14, 2129, "XX", "XX", 35, 0, "XDR", "¤", "035", None),
+    geo!(47600, 14, 2129, "XX", "XX", 30, 0, "XDR", "¤", "030", None),
+    geo!(47603, 14, 742, "XX", "XX", 14, 0, "XDR", "¤", "014", None),
+    geo!(47609, 14, 10541, "XX", "XX", 151, 0, "XDR", "¤", "151", None),
+    geo!(47610, 14, 10541, "XX", "XX", 39, 0, "XDR", "¤", "039", None),
+    geo!(47611, 14, 2129, "XX", "XX", 145, 0, "XDR", "¤", "145", None),
+    geo!(47614, 14, 2129, "XX", "XX", 34, 0, "XDR", "¤", "034", None),
+    geo!(7299303, 16, 47599, "TL", "TLS", 626, 670, "USD", "US$", "TL", None),
+    geo!(9914689, 16, 47610, "XK", "XKK", 983, 377, "EUR", "€", "XK", None),
+    geo!(10026358, 14, 39070, "XX", "XX", 19, 0, "XDR", "¤", "019", None),
+    geo!(10028789, 16, 10039882, "AX", "ALA", 248, 358, "EUR", "€", "AX", None),
+    geo!(10039880, 14, 10026358, "XX", "XX", 29, 0, "XCD", "EC$", "029", None),
+    geo!(10039882, 14, 10541, "XX", "XX", 154, 0, "XDR", "¤", "154", None),
+    geo!(10039883, 14, 742, "XX", "XX", 18, 0, "XDR", "¤", "018", None),
+    geo!(10210824, 14, 10541, "XX", "XX", 155, 0, "XDR", "¤", "155", None),
+    geo!(10210825, 14, 27114, "XX", "XX", 53, 0, "XDR", "¤", "053", None),
+    geo!(161832015, 16, 10039880, "BL", "BLM", 652, 590, "EUR", "€", "BL", None),
+    geo!(161832256, 16, 21206, "UM", "UMI", 581, 1, "USD", "$", "UM", None),
+    geo!(161832257, 14, 10026358, "XX", "XX", 419, 0, "XDR", "¤", "419", None),
+    geo!(161832258, 16, 10039880, "BQ", "BES", 535, 599, "USD", "$", "BQ", None),
 ];
 
-fn geo_by_id(geo: i32) -> Option<&'static GeoEntry> {
-    GEO_TABLE.iter().find(|e| e.geoid == geo)
+fn geo_by_id(id: i32) -> Option<&'static GeoEntry> {
+    GEO_TABLE.binary_search_by_key(&id, |e| e.geoid).ok().map(|i| &GEO_TABLE[i])
 }
 
-fn geo_by_iso2(iso2: &str) -> Option<&'static GeoEntry> {
-    GEO_TABLE.iter().find(|e| e.iso2.eq_ignore_ascii_case(iso2))
+fn geo_by_iso2(name: &str) -> Option<&'static GeoEntry> {
+    if name.is_empty() {
+        return None;
+    }
+    let key = if name.eq_ignore_ascii_case("XX") { "001" } else { name };
+    GEO_TABLE.iter().find(|e| e.lookup_name.eq_ignore_ascii_case(key))
 }
 
-pub unsafe extern "win64" fn GetUserGeoID(_class: u32) -> i32 {
-    244 // United States
+/// Windows.Globalization.GeographicRegion also accepts alpha-3 and UN-M49
+/// codes. Skip historical rows with no NLS name, such as the duplicate SJM.
+pub(crate) fn geo_id_for_region_code(code: &str) -> Option<i32> {
+    let mut rows = GEO_TABLE.iter().filter(|row| !row.lookup_name.is_empty());
+    let region = if code.len() == 3 && code.bytes().all(|c| c.is_ascii_digit()) {
+        let number = code.parse::<u16>().ok()?;
+        rows.find(|row| number != 0 && row.un_num == number)
+    } else if matches!(code.len(), 2 | 3) && code.bytes().all(|c| c.is_ascii_alphabetic()) {
+        rows.find(|row| {
+            row.iso2 != "XX" && (row.iso2.eq_ignore_ascii_case(code) || row.iso3.eq_ignore_ascii_case(code))
+        })
+    } else {
+        None
+    };
+    region.map(|row| row.geoid)
 }
 
-pub unsafe extern "win64" fn GetUserDefaultGeoName(geo_name: *mut u16, geo_name_count: i32) -> i32 {
-    if geo_name_count < 0 || (geo_name_count > 0 && geo_name.is_null()) {
+unsafe fn geo_by_name(name: LPCWSTR) -> Option<&'static GeoEntry> {
+    let raw = read_wide_units_z(name, 4);
+    if !(2..=3).contains(&raw.len()) {
+        return None;
+    }
+    geo_by_iso2(&String::from_utf16_lossy(&raw))
+}
+
+pub unsafe extern "win64" fn EnumSystemGeoID(class: u32, parent: i32, callback: usize) -> BOOL {
+    if callback == 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !matches!(class, 0 | 14 | 16) {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return FALSE;
+    }
+    for geo in GEO_TABLE {
+        if (class == 0 || class == geo.class) && (parent == 0 || parent == geo.parent)
+            && crate::call_guest8(callback, geo.geoid as u64, 0, 0, 0, 0, 0, 0, 0) as u32 == 0
+        {
+            break;
+        }
+    }
+    TRUE
+}
+
+// These values live in the emulated HKCU alongside RegSetValueExW writes.
+// Neither reading nor changing the guest's region changes the host locale.
+const GEO_KEY: &str = r"Control Panel\International\Geo";
+const GEO_HKCU: HANDLE = 0x8000_0001usize as HANDLE;
+
+unsafe fn read_geo_setting(name: &str) -> Option<String> {
+    let mut buf = [0u16; 40];
+    let mut bytes = std::mem::size_of_val(&buf) as u32;
+    let status = crate::advapi32::RegGetValueW(
+        GEO_HKCU, to_wide_z(GEO_KEY).as_ptr(), to_wide_z(name).as_ptr(), 2, // RRF_RT_REG_SZ
+        std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut bytes,
+    );
+    (status == 0).then(|| read_wide_z(buf.as_ptr(), buf.len()))
+}
+
+unsafe fn write_geo_setting(name: &str, text: &str) -> u32 {
+    let value = to_wide_z(text);
+    crate::advapi32::RegSetKeyValueW(
+        GEO_HKCU, to_wide_z(GEO_KEY).as_ptr(), to_wide_z(name).as_ptr(), 1, // REG_SZ
+        value.as_ptr().cast(), (value.len() * 2) as u32,
+    )
+}
+
+pub unsafe extern "win64" fn GetUserGeoID(class: u32) -> i32 {
+    let (key, fallback) = match class {
+        16 => ("Nation", 244), // Matches this runtime's default en-US locale.
+        14 => ("Region", 39070),
+        _ => return -1, // GEOID_NOT_AVAILABLE
+    };
+    read_geo_setting(key).and_then(|s| s.parse().ok()).unwrap_or(fallback)
+}
+
+pub unsafe extern "win64" fn SetUserGeoID(id: i32) -> BOOL {
+    let Some(geo) = geo_by_id(id) else {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    let mut status = write_geo_setting(if geo.class == 16 { "Nation" } else { "Region" }, &id.to_string());
+    if status == 0 && geo.class == 16 && geo.iso2 != "XX" {
+        status = write_geo_setting("Name", geo.iso2);
+    }
+    if status != 0 {
+        set_err(status);
+        return FALSE;
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn SetUserGeoName(name: LPCWSTR) -> BOOL {
+    let Some(geo) = geo_by_name(name) else {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    SetUserGeoID(geo.geoid)
+}
+
+pub unsafe extern "win64" fn GetUserDefaultGeoName(out: LPWSTR, cap: i32) -> i32 {
+    if cap < 0 || (cap > 0 && out.is_null()) {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let iso2 = geo_by_id(GetUserGeoID(16)).map(|e| e.iso2).unwrap_or("US");
-    put_name(geo_name, geo_name_count, iso2)
+    let name = read_geo_setting("Name").unwrap_or_else(|| {
+        geo_by_id(GetUserGeoID(16)).filter(|e| e.class == 16).map_or("001", |e| e.iso2).into()
+    });
+    put_name(out, cap, &name)
 }
 
 unsafe fn geo_info_string(geo: i32, ty: u32, lang: u16) -> Result<String, u32> {
-    let Some(entry) = geo_by_id(geo) else {
-        return Err(err::ERROR_INVALID_PARAMETER);
+    let entry = geo_by_id(geo).ok_or(err::ERROR_INVALID_PARAMETER)?;
+    let display_locale = || {
+        let id = if lang == 0 { GetUserDefaultLangID() } else { lang };
+        resolve_lcid(id as u32).ok_or(err::ERROR_INVALID_PARAMETER)
     };
-    let region_icu = format!("{}_{}", entry.default_lang, entry.iso2);
-    let disp_icu = if lang != 0 {
-        resolve_lcid(lang as u32).map(|l| l.icu_id).unwrap_or_else(|| "en_US".into())
-    } else {
-        "en_US".into()
-    };
-    let region_loc = resolve_locale_tag(&format!("{}-{}", entry.default_lang, entry.iso2))
-        .unwrap_or_else(|| ResolvedLocale {
-            invariant: false,
-            lcid: LCID_EN_US,
-            icu_id: region_icu.clone(),
-            bcp47: format!("{}-{}", entry.default_lang, entry.iso2),
-        });
-    let val: String = match ty {
-        1 => entry.geoid.to_string(),                  // GEO_NATION
-        2 => entry.lat.into(),                         // GEO_LATITUDE
-        3 => entry.lon.into(),                         // GEO_LONGITUDE
-        4 => entry.iso2.into(),                        // GEO_ISO2
-        5 => {
-            // GEO_ISO3
-            if let Some(a) = icu::api() {
-                let c = icu::c_str(&region_icu);
-                let p = (a.uloc_get_iso3_country)(c.as_ptr());
-                if !p.is_null() {
-                    CStr::from_ptr(p).to_string_lossy().to_ascii_uppercase()
-                } else {
-                    entry.iso2.into()
-                }
-            } else {
-                entry.iso2.into()
-            }
+    let val = match ty {
+        1 if entry.class != 16 => return Err(teb::last_error()),
+        1 | 18 => entry.geoid.to_string(),                     // GEO_NATION / GEO_ID
+        2 => entry.coordinates.ok_or(err::ERROR_NOT_SUPPORTED)?.0.into(),
+        3 => entry.coordinates.ok_or(err::ERROR_NOT_SUPPORTED)?.1.into(),
+        4 => entry.iso2.into(),
+        5 => entry.iso3.into(),
+        6 => {
+            let loc = display_locale()?;
+            let language = loc.bcp47.split('-').next().unwrap_or_default();
+            format!("{language}-{}", entry.iso2).to_ascii_lowercase()
         }
-        6 => region_loc.bcp47.clone(),                 // GEO_RFC1766
-        7 => format!("{:08x}", region_loc.lcid),       // GEO_LCID
-        8 | 9 => {
-            // GEO_FRIENDLYNAME / GEO_OFFICIALNAME localized to `lang` via ICU
-            if let Some(a) = icu::api() {
-                let c_reg = icu::c_str(&region_icu);
-                let c_disp = icu::c_str(&disp_icu);
-                icu::call_u16_str(|b, c, st| (a.uloc_get_display_country)(c_reg.as_ptr(), c_disp.as_ptr(), b, c, st))
-                    .unwrap_or_else(|| entry.iso2.into())
-            } else {
-                entry.iso2.into()
-            }
+        7 => format!("{:08X}", display_locale()?.lcid),
+        8 => {
+            // Localize country and region display names using the system ICU.
+            let api = icu::api().ok_or(err::ERROR_NOT_SUPPORTED)?;
+            let region = if entry.class == 14 { format!("{:03}", entry.un_num) } else { entry.iso2.into() };
+            let country = icu::c_str(&format!("und_{region}"));
+            let display = icu::c_str(&display_locale()?.icu_id);
+            icu::call_u16_str(|b, c, st| (api.uloc_get_display_country)(country.as_ptr(), display.as_ptr(), b, c, st))
+                .ok_or(err::ERROR_NOT_SUPPORTED)?
         }
-        10 => String::new(),                           // GEO_TIMEZONES
-        11 => entry.default_lang.into(),               // GEO_OFFICIALLANGUAGES
-        12 => entry.un_num.into(),                     // GEO_ISO_UN_NUMBER
-        13 => String::new(),                           // GEO_PARENT
-        14 => entry.dialing.into(),                    // GEO_DIALINGCODE
-        15 => locale_info_for(&region_loc, 0x15).unwrap_or_default(), // GEO_CURRENCYCODE
-        16 => locale_info_for(&region_loc, 0x14).unwrap_or_default(), // GEO_CURRENCYSYMBOL
-        17 => entry.iso2.into(),                       // GEO_NAME
-        18 => entry.geoid.to_string(),                 // GEO_ID
+        9 => return Err(err::ERROR_CALL_NOT_IMPLEMENTED),
+        10 | 11 => return Err(teb::last_error()), // Unsupported on Windows, preserves last-error.
+        12 => format!("{:03}", entry.un_num),
+        13 => entry.parent.to_string(),
+        14 => entry.dialing.to_string(),
+        15 => entry.currency.into(),
+        16 => entry.symbol.into(),
+        17 if entry.class == 14 => format!("{:03}", entry.un_num),
+        17 => entry.iso2.into(),
         _ => return Err(err::ERROR_INVALID_FLAGS),
     };
     Ok(val)
 }
 
+pub unsafe extern "win64" fn GetGeoInfoEx(location: LPCWSTR, ty: u32, out: LPWSTR, cap: i32) -> i32 {
+    let Some(entry) = geo_by_name(location) else {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if matches!(ty, 1 | 6 | 7) {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return 0;
+    }
+    GetGeoInfoW(entry.geoid, ty, out, cap, 0)
+}
+
 pub unsafe extern "win64" fn GetGeoInfoW(geo: i32, ty: u32, out: *mut u16, cap: i32, lang: u16) -> i32 {
-    if cap < 0 || (cap > 0 && out.is_null()) {
+    if cap < 0 {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    match geo_info_string(geo, ty, lang) {
-        Ok(val) => put_name(out, cap, &val),
+    let wide = match geo_info_string(geo, ty, lang) {
+        Ok(value) => to_wide_z(&value),
         Err(e) => {
             set_err(e);
-            0
+            return 0;
+        }
+    };
+    if !out.is_null() && cap > 0 {
+        let count = wide.len().min(cap as usize);
+        std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), out.cast(), count * 2);
+        if count < wide.len() {
+            set_err(err::ERROR_INSUFFICIENT_BUFFER);
+            return 0;
         }
     }
+    wide.len() as i32
 }
 
 pub unsafe extern "win64" fn GetGeoInfoA(geo: i32, ty: u32, out: *mut u8, cap: i32, lang: u16) -> i32 {
@@ -3681,6 +4094,7 @@ pub unsafe extern "win64" fn GetGeoInfoA(geo: i32, ty: u32, out: *mut u8, cap: i
         return need;
     }
     if need > cap {
+        std::ptr::copy_nonoverlapping(encoded.as_ptr(), out, cap as usize);
         set_err(err::ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
@@ -4225,306 +4639,556 @@ fn is_ascii_alpha_u16(c: u16) -> bool {
     (b'A' as u16..=b'Z' as u16).contains(&c) || (b'a' as u16..=b'z' as u16).contains(&c)
 }
 
-fn is_sep_u16(c: u16) -> bool {
-    c == b'\\' as u16 || c == b'/' as u16
+// PathCch and PathAlloc behavior adapted from Wine 12.0-rc2,
+// dlls/kernelbase/path.c (LGPL-2.1-or-later).
+// Copyright 2018 Nikolay Sivov, 2018 Zhiyi Zhang, 2021-2023 Zebediah Figura.
+// Keep raw WCHAR offsets. Windows filenames may contain lone surrogates,
+// and neither strings nor pointer-sized output slots need be aligned.
+const BACKSLASH: u16 = b'\\' as u16;
+const DOT: u16 = b'.' as u16;
+
+fn drive_spec(s: &[u16]) -> bool {
+    s.len() >= 2 && is_ascii_alpha_u16(s[0]) && s[1] == b':' as u16
 }
 
-fn eq_ascii_ci(slice: &[u16], ascii: &[u8]) -> bool {
-    slice.len() == ascii.len()
-        && slice.iter().zip(ascii.iter()).all(|(&w, &b)| {
-            w < 128 && (w as u8).eq_ignore_ascii_case(&b)
+fn starts_ascii_ci(s: &[u16], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len()
+        && s.iter().zip(prefix).all(|(&w, &b)| w < 128 && (w as u8).eq_ignore_ascii_case(&b))
+}
+
+fn volume_path(s: &[u16]) -> bool {
+    s.len() >= 48 && starts_ascii_ci(s, br"\\?\Volume{") && s[47] == b'}' as u16
+        && s[11..47].iter().enumerate().all(|(i, &c)| match i {
+            8 | 13 | 18 | 23 => c == b'-' as u16,
+            _ => c < 128 && (c as u8).is_ascii_hexdigit(),
         })
 }
 
-/// Compute the root length (in UTF-16 code units) for `PathCchSkipRoot`.
-/// Returns `None` if `s` has no recognized Windows root prefix.
+fn unc_server_offset(s: &[u16]) -> Option<usize> {
+    if starts_ascii_ci(s, br"\\?\UNC\") {
+        Some(8)
+    } else if s.starts_with(&[BACKSLASH, BACKSLASH]) && s.get(2) != Some(&(b'?' as u16)) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+// Unlike SkipRoot, the part protected by RemoveBackslash does not include
+// the server or share names. A UNC prefix alone retains its final slash.
+fn root_prefix_len(s: &[u16]) -> usize {
+    if let Some(off) = unc_server_offset(s) {
+        return off;
+    }
+    let len = if volume_path(s) {
+        48
+    } else if starts_ascii_ci(s, br"\\?\") && drive_spec(&s[4..]) {
+        6
+    } else if drive_spec(s) {
+        2
+    } else {
+        return if s.starts_with(&[BACKSLASH, BACKSLASH]) { 2 }
+            else { usize::from(s.first() == Some(&BACKSLASH)) };
+    };
+    len + usize::from(s.get(len) == Some(&BACKSLASH))
+}
+
 fn pathcch_root_len(s: &[u16]) -> Option<usize> {
-    let n = s.len();
-    if n == 0 {
+    let mut end = root_prefix_len(s);
+    if end == 0 || (end == 2 && starts_ascii_ci(s, br"\\?")) {
         return None;
     }
-    // Extended-length `\\?\` or `\\.\`
-    if n >= 4
-        && s[0] == b'\\' as u16
-        && s[1] == b'\\' as u16
-        && (s[2] == b'?' as u16 || s[2] == b'.' as u16)
-        && s[3] == b'\\' as u16
-    {
-        let rest = &s[4..];
-        // `\\?\UNC\server\share[\]`
-        if rest.len() >= 4 && eq_ascii_ci(&rest[..4], b"UNC\\") {
-            let mut i = 8;
-            // server
-            let srv_start = i;
-            while i < n && s[i] != b'\\' as u16 {
-                i += 1;
+    if let Some(prefix) = unc_server_offset(s) {
+        for part in 0..2 {
+            if prefix == 2 && part == 1 && s.get(end) == Some(&BACKSLASH) {
+                break;
             }
-            if i == srv_start {
-                return Some(8);
-            }
-            if i < n {
-                i += 1; // skip '\'
-                let share_start = i;
-                while i < n && s[i] != b'\\' as u16 {
-                    i += 1;
-                }
-                if i > share_start && i < n && s[i] == b'\\' as u16 {
-                    i += 1;
-                }
-            }
-            return Some(i);
+            let Some(next) = s[end..].iter().position(|&c| c == BACKSLASH) else {
+                return Some(s.len());
+            };
+            end += next + 1;
         }
-        // `\\?\X:[\]`
-        if rest.len() >= 2 && is_ascii_alpha_u16(rest[0]) && rest[1] == b':' as u16 {
-            return Some(if rest.len() >= 3 && rest[2] == b'\\' as u16 { 7 } else { 6 });
-        }
-        // `\\?\Volume{...}[\]` or device name `\\.\Device[\]`
-        let mut i = 4;
-        while i < n && s[i] != b'\\' as u16 {
-            i += 1;
-        }
-        if i < n && s[i] == b'\\' as u16 {
-            i += 1;
-        }
-        return Some(i);
     }
-    // UNC `\\server\share[\]`
-    if n >= 2 && s[0] == b'\\' as u16 && s[1] == b'\\' as u16 {
-        let mut i = 2;
-        let srv_start = i;
-        while i < n && s[i] != b'\\' as u16 {
-            i += 1;
-        }
-        if i == srv_start {
-            return Some(2);
-        }
-        if i < n {
-            i += 1; // skip '\'
-            while i < n && s[i] != b'\\' as u16 {
-                i += 1;
-            }
-            if i < n && s[i] == b'\\' as u16 {
-                i += 1;
-            }
-        }
-        return Some(i);
-    }
-    // Drive root `X:\` or `X:`
-    if n >= 2 && is_ascii_alpha_u16(s[0]) && s[1] == b':' as u16 {
-        return Some(if n >= 3 && is_sep_u16(s[2]) { 3 } else { 2 });
-    }
-    // Single leading backslash `\`
-    if s[0] == b'\\' as u16 {
-        return Some(1);
-    }
-    None
+    Some(end)
 }
 
-pub unsafe extern "win64" fn PathCchSkipRoot(psz_path: LPCWSTR, ppsz_root_end: *mut LPCWSTR) -> HRESULT {
-    if ppsz_root_end.is_null() {
-        return E_INVALIDARG;
-    }
-    std::ptr::write_unaligned(ppsz_root_end, std::ptr::null());
-    if psz_path.is_null() {
-        return E_INVALIDARG;
-    }
-    // Read into an aligned Vec<u16> without assuming 2-byte alignment of `psz_path`
-    // and without lossy UTF-8 conversion so every UTF-16 code unit offset is exact.
-    let units = crate::strings::read_wide_units_z(psz_path, PATHCCH_MAX_CCH);
-    match pathcch_root_len(&units) {
-        Some(off) => {
-            // Advance by byte offset so odd-aligned guest buffers keep exact provenance.
-            let end_ptr = (psz_path as *const u8).add(off * 2) as LPCWSTR;
-            std::ptr::write_unaligned(ppsz_root_end, end_ptr);
-            S_OK
-        }
-        None => E_INVALIDARG,
-    }
-}
-
-/// Default Win32 `PathCch` segment-name normalization: strip trailing spaces and
-/// periods from an ordinary segment, retaining a single trailing period only when
-/// immediately preceded by the `*` wildcard character.
-fn normalize_pathcch_segment(part: &str) -> &str {
-    let trimmed = part.trim_end_matches([' ', '.']);
-    let had_trailing_dot = part.as_bytes().get(trimmed.len()) == Some(&b'.');
-    if had_trailing_dot && trimmed.as_bytes().last() == Some(&b'*') {
-        &part[..trimmed.len() + 1]
+fn pathcch_strip_len(s: &[u16]) -> Option<usize> {
+    let end = pathcch_root_len(s)?;
+    if s[end - 1] == BACKSLASH && unc_server_offset(s).is_some_and(|off| s.len() > off) {
+        Some(end - 1)
     } else {
-        trimmed
+        Some(end)
     }
 }
 
-fn canonicalize_pathcch(raw: &str, flags: u32) -> String {
-    // PATHCCH_ENSURE_IS_EXTENDED_LENGTH_PATH implies PATHCCH_DO_NOT_NORMALIZE_SEGMENTS.
-    let preserve_segments =
-        (flags & (PATHCCH_DO_NOT_NORMALIZE_SEGMENTS | PATHCCH_ENSURE_IS_EXTENDED_LENGTH_PATH)) != 0;
-    let normalized = raw.replace('/', "\\");
-    let wide: Vec<u16> = normalized.encode_utf16().collect();
-    let root_len = pathcch_root_len(&wide).unwrap_or(0);
-    let root_str = String::from_utf16_lossy(&wide[..root_len]);
-    let rest_str = String::from_utf16_lossy(&wide[root_len..]);
+unsafe fn path_buffer(path: LPCWSTR, size: usize) -> Option<Vec<u16>> {
+    if path.is_null() || !(1..=PATHCCH_MAX_CCH).contains(&size) {
+        return None;
+    }
+    let s = read_wide_units_z(path, size);
+    (s.len() < size).then_some(s)
+}
 
-    let has_drive_only_root = root_str.len() == 2 && root_str.as_bytes()[1] == b':';
-    let rooted = !root_str.is_empty() && !has_drive_only_root;
+unsafe fn write_path(path: LPWSTR, s: &[u16]) {
+    std::ptr::copy_nonoverlapping(s.as_ptr().cast::<u8>(), path.cast(), s.len() * 2);
+    path.add(s.len()).write_unaligned(0);
+}
 
-    let mut segs: Vec<&str> = Vec::new();
-    for part in rest_str.split('\\') {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        // Exact "." and ".." components are always resolved prior to segment-name
-        // normalization, preserving drive and UNC root boundaries.
-        if part == ".." {
-            if let Some(&last) = segs.last() {
-                if last != ".." {
-                    segs.pop();
-                    continue;
+pub unsafe extern "win64" fn PathCchSkipRoot(path: LPCWSTR, end: *mut LPCWSTR) -> HRESULT {
+    if end.is_null() {
+        return E_INVALIDARG;
+    }
+    let offset = path_buffer(path, PATHCCH_MAX_CCH).and_then(|s| pathcch_root_len(&s));
+    end.write_unaligned(offset.map_or(std::ptr::null(), |off| path.add(off)));
+    if offset.is_some() { S_OK } else { E_INVALIDARG }
+}
+
+pub unsafe extern "win64" fn PathIsUNCEx(path: LPCWSTR, server: *mut LPCWSTR) -> BOOL {
+    let offset = unc_server_offset(&read_wide_units_z(path, 8));
+    if !server.is_null() {
+        server.write_unaligned(offset.map_or(std::ptr::null(), |off| path.add(off)));
+    }
+    offset.is_some() as BOOL
+}
+
+pub unsafe extern "win64" fn PathCchIsRoot(path: LPCWSTR) -> BOOL {
+    let Some(s) = path_buffer(path, PATHCCH_MAX_CCH) else { return FALSE };
+    if let Some(prefix) = unc_server_offset(&s) {
+        let tail = &s[prefix..];
+        return (!tail.ends_with(&[BACKSLASH]) && tail.iter().filter(|&&c| c == BACKSLASH).count() <= 1) as BOOL;
+    }
+    (s.last() == Some(&BACKSLASH) && root_prefix_len(&s) == s.len()) as BOOL
+}
+
+pub unsafe extern "win64" fn PathCchAddBackslashEx(
+    path: LPWSTR, size: usize, end: *mut LPWSTR, remaining: *mut usize,
+) -> HRESULT {
+    let s = path_buffer(path, size.min(PATHCCH_MAX_CCH));
+    let len = s.as_ref().map_or(0, Vec::len);
+    let add = len != 0 && s.as_ref().and_then(|p| p.last()) != Some(&BACKSLASH);
+    let new_len = len + usize::from(add);
+    let fits = s.is_some() && new_len < size;
+    if !end.is_null() {
+        end.write_unaligned(if fits { path.add(new_len) } else { std::ptr::null_mut() });
+    }
+    if !remaining.is_null() {
+        remaining.write_unaligned(if fits { size - new_len } else { 0 });
+    }
+    if path.is_null() { return E_INVALIDARG; }
+    if !fits { return STRSAFE_E_INSUFFICIENT_BUFFER; }
+    if !add { return S_FALSE; }
+    path.add(len).write_unaligned(BACKSLASH);
+    path.add(new_len).write_unaligned(0);
+    S_OK
+}
+
+pub unsafe extern "win64" fn PathCchAddBackslash(path: LPWSTR, size: usize) -> HRESULT {
+    PathCchAddBackslashEx(path, size, std::ptr::null_mut(), std::ptr::null_mut())
+}
+
+pub unsafe extern "win64" fn PathCchRemoveBackslashEx(
+    path: LPWSTR, size: usize, end: *mut LPWSTR, remaining: *mut usize,
+) -> HRESULT {
+    if !end.is_null() { end.write_unaligned(std::ptr::null_mut()); }
+    if !remaining.is_null() { remaining.write_unaligned(0); }
+    if end.is_null() || remaining.is_null() { return E_INVALIDARG; }
+    let Some(s) = path_buffer(path, size.min(PATHCCH_MAX_CCH)) else { return E_INVALIDARG };
+    let slash = s.last() == Some(&BACKSLASH);
+    let pos = s.len() - usize::from(slash);
+    end.write_unaligned(path.add(pos));
+    remaining.write_unaligned(size - pos);
+    if !slash || pos < root_prefix_len(&s) {
+        return S_FALSE;
+    }
+    path.add(pos).write_unaligned(0);
+    S_OK
+}
+
+pub unsafe extern "win64" fn PathCchRemoveBackslash(path: LPWSTR, size: usize) -> HRESULT {
+    let mut end = std::ptr::null_mut();
+    let mut remaining = 0;
+    PathCchRemoveBackslashEx(path, size, &mut end, &mut remaining)
+}
+
+// The last dot is ignored if followed by a space or a backslash.
+fn path_extension(s: &[u16]) -> usize {
+    s.iter().rposition(|&c| c == DOT || c == BACKSLASH || c == b' ' as u16)
+        .filter(|&i| s[i] == DOT).unwrap_or(s.len())
+}
+
+pub unsafe extern "win64" fn PathCchFindExtension(path: LPCWSTR, size: usize, ext: *mut LPCWSTR) -> HRESULT {
+    if ext.is_null() { return E_INVALIDARG; }
+    let Some(s) = path_buffer(path, size) else {
+        ext.write_unaligned(std::ptr::null());
+        return E_INVALIDARG;
+    };
+    ext.write_unaligned(path.add(path_extension(&s)));
+    S_OK
+}
+
+pub unsafe extern "win64" fn PathCchAddExtension(path: LPWSTR, size: usize, ext: LPCWSTR) -> HRESULT {
+    let Some(s) = path_buffer(path, size) else { return E_INVALIDARG };
+    let Some(suffix) = path_buffer(ext, PATHCCH_MAX_CCH) else { return E_INVALIDARG };
+    if suffix.iter().enumerate().any(|(i, &c)| c == BACKSLASH || c == b' ' as u16 || (i != 0 && c == DOT)) {
+        return E_INVALIDARG;
+    }
+    if path_extension(&s) != s.len() { return S_FALSE; }
+    let dot = usize::from(suffix.first() != Some(&DOT));
+    if s.len() + dot + suffix.len() >= size { return STRSAFE_E_INSUFFICIENT_BUFFER; }
+    if !suffix.is_empty() && suffix != [DOT] {
+        if dot != 0 { path.add(s.len()).write_unaligned(DOT); }
+        write_path(path.add(s.len() + dot), &suffix);
+    }
+    S_OK
+}
+
+pub unsafe extern "win64" fn PathCchRemoveExtension(path: LPWSTR, size: usize) -> HRESULT {
+    let Some(s) = path_buffer(path, size) else { return E_INVALIDARG };
+    let pos = path_extension(&s);
+    if pos == s.len() { return S_FALSE; }
+    std::ptr::write_bytes(path.add(pos).cast::<u8>(), 0, (s.len() - pos) * 2);
+    S_OK
+}
+
+pub unsafe extern "win64" fn PathCchRenameExtension(path: LPWSTR, size: usize, ext: LPCWSTR) -> HRESULT {
+    let hr = PathCchRemoveExtension(path, size);
+    if hr < 0 { return hr; }
+    // Remove happens first, even when the replacement turns out not to fit.
+    let hr = PathCchAddExtension(path, size, ext);
+    if hr < 0 { hr } else { S_OK }
+}
+
+pub unsafe extern "win64" fn PathCchRemoveFileSpec(path: LPWSTR, size: usize) -> HRESULT {
+    let Some(s) = path_buffer(path, size) else { return E_INVALIDARG };
+    let root = pathcch_strip_len(&s).unwrap_or(0);
+    let mut last = root + s[root..].iter().rposition(|&u| u == BACKSLASH).unwrap_or(0);
+    if last > root && s[last - 1] == BACKSLASH && s.get(last + 1) != Some(&(b'?' as u16)) {
+        last -= 1;
+    }
+    if last == s.len() { return S_FALSE; }
+    path.add(last).write_unaligned(0);
+    S_OK
+}
+
+pub unsafe extern "win64" fn PathCchStripToRoot(path: LPWSTR, size: usize) -> HRESULT {
+    let Some(s) = path_buffer(path, size) else { return E_INVALIDARG };
+    let Some(root) = pathcch_strip_len(&s) else {
+        path.write_unaligned(0);
+        return E_INVALIDARG;
+    };
+    if root == s.len() { return S_FALSE; }
+    path.add(root).write_unaligned(0);
+    S_OK
+}
+
+fn strip_path_prefix(s: &mut Vec<u16>) -> bool {
+    if starts_ascii_ci(s, br"\\?\UNC\") {
+        s.drain(2..8);
+    } else if starts_ascii_ci(s, br"\\?\") && drive_spec(&s[4..]) {
+        s.drain(..4);
+    } else {
+        return false;
+    }
+    true
+}
+
+pub unsafe extern "win64" fn PathCchStripPrefix(path: LPWSTR, size: usize) -> HRESULT {
+    let Some(mut s) = path_buffer(path, size) else { return E_INVALIDARG };
+    if !strip_path_prefix(&mut s) { return S_FALSE; }
+    write_path(path, &s);
+    S_OK
+}
+
+fn check_path_flags(flags: u32) -> Result<(), HRESULT> {
+    let force = PATHCCH_FORCE_ENABLE_LONG_NAME_PROCESS | PATHCCH_FORCE_DISABLE_LONG_NAME_PROCESS;
+    let allowed = PATHCCH_ALLOW_LONG_PATHS | force | PATHCCH_DO_NOT_NORMALIZE_SEGMENTS
+        | PATHCCH_ENSURE_IS_EXTENDED_LENGTH_PATH | PATHCCH_ENSURE_TRAILING_SLASH;
+    let long = flags & PATHCCH_ALLOW_LONG_PATHS != 0;
+    if flags & !allowed != 0 || flags & force == force || (flags & force != 0 && !long)
+        || (long && flags & PATHCCH_ENSURE_IS_EXTENDED_LENGTH_PATH != 0)
+    {
+        Err(E_INVALIDARG)
+    } else {
+        Ok(())
+    }
+}
+
+fn canonicalize_pathcch(s: &[u16], flags: u32, combined: bool) -> Result<Vec<u16>, HRESULT> {
+    check_path_flags(flags)?;
+    let extended = flags & PATHCCH_ENSURE_IS_EXTENDED_LENGTH_PATH != 0;
+    let normalize = !extended && flags & PATHCCH_DO_NOT_NORMALIZE_SEGMENTS == 0;
+    if s.len() >= PATHCCH_MAX_CCH || (s.len() >= MAX_PATH_CCH && !extended && flags & PATHCCH_ALLOW_LONG_PATHS == 0) {
+        return Err(HRESULT_FILENAME_EXCED_RANGE);
+    }
+    // Preserve the existing CombineEx policy of keeping parent traversals
+    // inside the share root and normalizing each segment of a joined path.
+    let mut i = if combined { pathcch_root_len(s).unwrap_or(0) } else { root_prefix_len(s) };
+    let mut result = s[..i].to_vec();
+    if strip_path_prefix(&mut result) && drive_spec(&result) && result.len() == 2 {
+        result.push(BACKSLASH);
+    }
+    let mut root = result.len();
+    while i < s.len() {
+        let start = i;
+        i += s[i..].iter().position(|&c| c == BACKSLASH).unwrap_or(s.len() - i);
+        let part = &s[start..i];
+        let boundary = result.is_empty() || result.last() == Some(&BACKSLASH);
+        if boundary && (part == [DOT] || part == [DOT, DOT]) {
+            // Drop the separator on just one side of the removed component.
+            if result.len() > root && result.last() == Some(&BACKSLASH) {
+                result.pop();
+                if part.len() == 2 {
+                    let prev = result.iter().rposition(|&c| c == BACKSLASH).unwrap_or(0);
+                    result.truncate(prev.max(root));
                 }
-            }
-            if rooted {
+            } else if i < s.len() {
+                i += 1;
                 continue;
             }
-            segs.push("..");
-            continue;
-        }
-        let seg = if preserve_segments {
-            part
+            if result.len() == 2 && drive_spec(&result) {
+                result.push(BACKSLASH);
+                root = 3;
+            }
+            if result.len() == root && result.last() == Some(&BACKSLASH) && i < s.len() {
+                i += 1;
+                continue;
+            }
         } else {
-            normalize_pathcch_segment(part)
+            let mut end = part.len();
+            if normalize && (combined || i == s.len()) {
+                while end != 0 && (part[end - 1] == DOT || (combined && part[end - 1] == b' ' as u16)) {
+                    if end > 1 && part[end - 1] == DOT && part[end - 2] == b'*' as u16 {
+                        break;
+                    }
+                    end -= 1;
+                }
+            }
+            result.extend_from_slice(&part[..end]);
+            if end < part.len() && result.len() == 2 && result[1] == b':' as u16 {
+                result.push(BACKSLASH);
+            }
+        }
+        if i < s.len() {
+            result.push(BACKSLASH);
+            i += 1;
+        }
+    }
+    if result.is_empty() {
+        result.push(BACKSLASH);
+    }
+    if (extended || result.len() >= MAX_PATH_CCH) && flags & PATHCCH_FORCE_ENABLE_LONG_NAME_PROCESS == 0 {
+        if drive_spec(&result) {
+            result.splice(..0, r"\\?\".encode_utf16());
+        } else if combined && unc_server_offset(&result) == Some(2) {
+            result.splice(..2, r"\\?\UNC\".encode_utf16());
+        }
+    }
+    if flags & PATHCCH_ENSURE_TRAILING_SLASH != 0 && result.last() != Some(&BACKSLASH) {
+        result.push(BACKSLASH);
+    }
+    if result.len() >= PATHCCH_MAX_CCH { Err(HRESULT_FILENAME_EXCED_RANGE) } else { Ok(result) }
+}
+
+unsafe fn path_input(path: LPCWSTR) -> Result<Vec<u16>, HRESULT> {
+    if path.is_null() { return Err(E_INVALIDARG); }
+    path_buffer(path, PATHCCH_MAX_CCH).ok_or(HRESULT_FILENAME_EXCED_RANGE)
+}
+
+unsafe fn combine_pathcch(first: LPCWSTR, more: LPCWSTR, flags: u32, append: bool) -> Result<Vec<u16>, HRESULT> {
+    check_path_flags(flags)?;
+    if first.is_null() || more.is_null() {
+        return canonicalize_pathcch(&path_input(if first.is_null() { more } else { first })?, flags, false);
+    }
+    let mut base = path_input(first)?;
+    let mut tail = path_input(more)?;
+    // Support mixed DOS separators in the same way as the existing CombineEx.
+    for unit in base.iter_mut().chain(tail.iter_mut()) {
+        if *unit == b'/' as u16 { *unit = BACKSLASH; }
+    }
+    if drive_spec(&tail) || tail.starts_with(&[BACKSLASH, BACKSLASH]) {
+        base = tail;
+        strip_path_prefix(&mut base);
+        if base.len() == 2 && drive_spec(&base) {
+            base.push(BACKSLASH);
+        }
+    } else {
+        strip_path_prefix(&mut base);
+        let mut rest = tail.as_slice();
+        let rooted = rest.first() == Some(&BACKSLASH);
+        if rooted {
+            if !append { base.truncate(pathcch_strip_len(&base).unwrap_or(0)); }
+            rest = &rest[1..];
+        }
+        if (!rest.is_empty() || (rooted && !append)) && !base.is_empty() && base.last() != Some(&BACKSLASH) {
+            base.push(BACKSLASH);
+        }
+        base.extend_from_slice(rest);
+    }
+    canonicalize_pathcch(&base, flags, true)
+}
+
+unsafe fn allocate_path(result: Result<Vec<u16>, HRESULT>, out: *mut LPWSTR) -> HRESULT {
+    let s = match result {
+        Ok(s) => s,
+        Err(hr) => return hr,
+    };
+    // PathAlloc* results are released with LocalFree by the caller.
+    let mem = super::memory::LocalAlloc(0, (s.len() + 1) * 2).cast::<u16>();
+    if mem.is_null() { return E_OUTOFMEMORY; }
+    write_path(mem, &s);
+    out.write_unaligned(mem);
+    S_OK
+}
+
+pub unsafe extern "win64" fn PathAllocCanonicalize(path: LPCWSTR, flags: u32, out: *mut LPWSTR) -> HRESULT {
+    if out.is_null() { return E_INVALIDARG; }
+    out.write_unaligned(std::ptr::null_mut());
+    allocate_path(path_input(path).and_then(|s| canonicalize_pathcch(&s, flags, false)), out)
+}
+
+pub unsafe extern "win64" fn PathAllocCombine(first: LPCWSTR, more: LPCWSTR, flags: u32, out: *mut LPWSTR) -> HRESULT {
+    if out.is_null() { return E_INVALIDARG; }
+    out.write_unaligned(std::ptr::null_mut());
+    allocate_path(combine_pathcch(first, more, flags, false), out)
+}
+
+unsafe fn canonicalize_into(out: LPWSTR, size: usize, input: LPCWSTR, flags: u32, legacy: bool) -> HRESULT {
+    if out.is_null() || size == 0 { return E_INVALIDARG; }
+    let s = match path_input(input) {
+        Ok(s) => s,
+        Err(hr) => return hr,
+    };
+    let absolute_drive = drive_spec(&s) && s.get(2) == Some(&BACKSLASH);
+    if legacy && !absolute_drive && s.len() > MAX_PATH_CCH - 4 {
+        return HRESULT_FILENAME_EXCED_RANGE;
+    }
+    let mut value = match canonicalize_pathcch(&s, flags, false) {
+        Ok(value) => value,
+        Err(hr) => return hr,
+    };
+    if value.len() >= size {
+        return if value.len() > MAX_PATH_CCH - 4 && !absolute_drive && s.first() != Some(&BACKSLASH) {
+            HRESULT_FILENAME_EXCED_RANGE
+        } else {
+            STRSAFE_E_INSUFFICIENT_BUFFER
         };
-        if !seg.is_empty() {
-            segs.push(seg);
-        }
     }
+    if size > 3 && value.len() == 2 && drive_spec(&value) {
+        value.push(BACKSLASH);
+    }
+    write_path(out, &value);
+    S_OK
+}
 
-    let mut out = root_str;
-    if !segs.is_empty() {
-        if !out.is_empty() && !out.ends_with('\\') && !has_drive_only_root {
-            out.push('\\');
-        }
-        out.push_str(&segs.join("\\"));
-    }
+pub unsafe extern "win64" fn PathCchCanonicalize(out: LPWSTR, size: usize, input: LPCWSTR) -> HRESULT {
+    canonicalize_into(out, size, input, 0, true)
+}
 
-    let want_ext = (flags & PATHCCH_ENSURE_IS_EXTENDED_LENGTH_PATH) != 0
-        || ((flags & PATHCCH_ALLOW_LONG_PATHS) != 0 && out.encode_utf16().count() >= MAX_PATH_CCH);
-    if want_ext && !out.starts_with("\\\\?\\") && !out.starts_with("\\\\.\\") {
-        let b = out.as_bytes();
-        if out.starts_with("\\\\") {
-            out = format!("\\\\?\\UNC\\{}", &out[2..]);
-        } else if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-            out = format!("\\\\?\\{out}");
-        }
-    }
+pub unsafe extern "win64" fn PathCchCanonicalizeEx(out: LPWSTR, size: usize, input: LPCWSTR, flags: u32) -> HRESULT {
+    canonicalize_into(out, size, input, flags, false)
+}
 
-    if (flags & PATHCCH_ENSURE_TRAILING_SLASH) != 0 && !out.is_empty() && !out.ends_with('\\') {
-        out.push('\\');
-    }
-    out
+pub unsafe extern "win64" fn PathCchCombine(out: LPWSTR, size: usize, first: LPCWSTR, more: LPCWSTR) -> HRESULT {
+    PathCchCombineEx(out, size, first, more, 0)
 }
 
 pub unsafe extern "win64" fn PathCchCombineEx(
-    psz_path_out: LPWSTR,
-    cch_path_out: usize,
-    psz_path_in: LPCWSTR,
-    psz_more: LPCWSTR,
-    dw_flags: u32,
+    out: LPWSTR, size: usize, first: LPCWSTR, more: LPCWSTR, flags: u32,
 ) -> HRESULT {
-    let valid_flags = PATHCCH_ALLOW_LONG_PATHS
-        | PATHCCH_FORCE_ENABLE_LONG_NAME_PROCESS
-        | PATHCCH_FORCE_DISABLE_LONG_NAME_PROCESS
-        | PATHCCH_DO_NOT_NORMALIZE_SEGMENTS
-        | PATHCCH_ENSURE_IS_EXTENDED_LENGTH_PATH
-        | PATHCCH_ENSURE_TRAILING_SLASH;
-    if psz_path_out.is_null() || cch_path_out == 0 || cch_path_out > PATHCCH_MAX_CCH {
-        return E_INVALIDARG;
-    }
-    if (dw_flags & !valid_flags) != 0 {
-        return E_INVALIDARG;
-    }
-    if (dw_flags & PATHCCH_FORCE_ENABLE_LONG_NAME_PROCESS) != 0
-        && (dw_flags & PATHCCH_FORCE_DISABLE_LONG_NAME_PROCESS) != 0
-    {
-        return E_INVALIDARG;
-    }
-    if (dw_flags & PATHCCH_ALLOW_LONG_PATHS) != 0
-        && (dw_flags & PATHCCH_ENSURE_IS_EXTENDED_LENGTH_PATH) != 0
-    {
-        return E_INVALIDARG;
-    }
-
-    let p_in = crate::strings::read_wide_z_opt(psz_path_in, PATHCCH_MAX_CCH).unwrap_or_default();
-    let p_more = crate::strings::read_wide_z_opt(psz_more, PATHCCH_MAX_CCH).unwrap_or_default();
-
-    let combined = if p_in.is_empty() && p_more.is_empty() {
-        String::new()
-    } else if p_in.is_empty() {
-        p_more
-    } else if p_more.is_empty() {
-        p_in
-    } else {
-        let more_norm = p_more.replace('/', "\\");
-        let more_w: Vec<u16> = more_norm.encode_utf16().collect();
-        let in_norm = p_in.replace('/', "\\");
-        let in_w: Vec<u16> = in_norm.encode_utf16().collect();
-        if let Some(mroot) = pathcch_root_len(&more_w) {
-            if mroot == 1 && more_norm.starts_with('\\') && !more_norm.starts_with("\\\\") {
-                // Single leading backslash: combine with root of `psz_path_in`.
-                if let Some(iroot) = pathcch_root_len(&in_w) {
-                    let root_part = String::from_utf16_lossy(&in_w[..iroot]);
-                    let trimmed_more = more_norm.trim_start_matches('\\');
-                    if root_part.ends_with('\\') {
-                        format!("{root_part}{trimmed_more}")
-                    } else {
-                        format!("{root_part}\\{trimmed_more}")
-                    }
-                } else {
-                    more_norm
-                }
-            } else {
-                // Fully rooted `psz_more` replaces `psz_path_in`.
-                more_norm
-            }
-        } else if in_norm.ends_with('\\') {
-            format!("{in_norm}{more_norm}")
-        } else {
-            format!("{in_norm}\\{more_norm}")
+    if out.is_null() || !(1..=PATHCCH_MAX_CCH).contains(&size) { return E_INVALIDARG; }
+    let hr = match combine_pathcch(first, more, flags, false) {
+        Ok(s) if s.len() < size => {
+            write_path(out, &s);
+            return S_OK;
         }
+        Ok(_) => STRSAFE_E_INSUFFICIENT_BUFFER,
+        Err(hr) => hr,
     };
+    out.write_unaligned(0);
+    hr
+}
 
-    let result = if combined.is_empty() {
-        String::new()
-    } else {
-        canonicalize_pathcch(&combined, dw_flags)
-    };
-    let wide: Vec<u16> = result.encode_utf16().collect();
-    let long_allowed = (dw_flags
-        & (PATHCCH_ALLOW_LONG_PATHS
-            | PATHCCH_FORCE_ENABLE_LONG_NAME_PROCESS
-            | PATHCCH_ENSURE_IS_EXTENDED_LENGTH_PATH))
-        != 0;
-    if !long_allowed && wide.len() + 1 > MAX_PATH_CCH {
-        std::ptr::write_unaligned(psz_path_out, 0);
-        return HRESULT_FILENAME_EXCED_RANGE;
+pub unsafe extern "win64" fn PathCchAppend(path: LPWSTR, size: usize, more: LPCWSTR) -> HRESULT {
+    PathCchAppendEx(path, size, more, 0)
+}
+
+pub unsafe extern "win64" fn PathCchAppendEx(path: LPWSTR, size: usize, more: LPCWSTR, flags: u32) -> HRESULT {
+    if path_buffer(path, size).is_none() { return E_INVALIDARG; }
+    // Append leaves its input untouched on failure, unlike Combine.
+    match combine_pathcch(path, more, flags, true) {
+        Ok(s) if s.len() < size => {
+            write_path(path, &s);
+            S_OK
+        }
+        Ok(_) => STRSAFE_E_INSUFFICIENT_BUFFER,
+        Err(hr) => hr,
     }
-    if wide.len() + 1 > cch_path_out {
-        std::ptr::write_unaligned(psz_path_out, 0);
-        return STRSAFE_E_INSUFFICIENT_BUFFER;
-    }
-    if !wide.is_empty() {
-        std::ptr::copy_nonoverlapping(
-            wide.as_ptr() as *const u8,
-            psz_path_out as *mut u8,
-            wide.len() * 2,
-        );
-    }
-    std::ptr::write_unaligned((psz_path_out as *mut u8).add(wide.len() * 2) as *mut u16, 0);
-    S_OK
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn locale_enumeration_stops_on_false_with_dirty_upper_register_bits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        // Wine 12 include/winnls.h declares all three callbacks as returning
+        // BOOL. Only EAX is defined, even if the caller can see all of RAX.
+        unsafe extern "win64" fn stop(
+            _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+        ) -> u64 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            0xcccc_dddd_0000_0000
+        }
+
+        let callback = stop as *const () as u64;
+        for name in ["EnumSystemLocalesA", "EnumSystemLocalesW", "EnumSystemLocalesEx"] {
+            let entry = crate::lookup("kernel32.dll", name).unwrap();
+            let result = unsafe { crate::call_guest8(entry as usize, callback, 0, 0, 0, 0, 0, 0, 0) };
+            assert_eq!(result as BOOL, TRUE, "{name}");
+            assert_eq!(CALLS.swap(0, Ordering::Relaxed), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn code_pages_accept_odd_wchar_input_output_and_default_flag() {
+        #[repr(align(8))]
+        struct Buffer([u8; 40]);
+        let source = "é𐐀\0x";
+        let n = source.len() as i32;
+        let mut raw = Buffer([0xcdu8; 40]);
+        unsafe {
+            let wide = raw.0.as_mut_ptr().add(1).cast::<u16>();
+            let used = raw.0.as_mut_ptr().add(21).cast::<BOOL>();
+            let mut dst = [0xabu8; 16];
+            let null = std::ptr::null();
+            assert_eq!(MultiByteToWideChar(CP_UTF8, 0, source.as_ptr(), n, wide, 5), 5);
+            assert_eq!(read_wide_slice(wide, 5), to_wide(source));
+            assert_eq!(WideCharToMultiByte(CP_UTF8, 0, wide, 5, dst.as_mut_ptr(), 16, null, used), n);
+            assert_eq!(&dst[..n as usize], source.as_bytes());
+            assert_eq!(used.read_unaligned(), FALSE);
+            assert_eq!(WideCharToMultiByte(CP_UTF8, 0, wide, -1, std::ptr::null_mut(), 0, null, used), n - 1);
+            assert_eq!((raw.0[0], raw.0[11], raw.0[20], raw.0[25]), (0xcd, 0xcd, 0xcd, 0xcd));
+
+            let copy = raw.0.as_mut_ptr().add(27).cast::<u16>();
+            assert_eq!(lstrcpynW(copy, wide, 4), copy);
+            assert_eq!(lstrcmpW(copy, wide), 0);
+            assert_eq!(lstrcpyW(copy, wide), copy);
+            assert_eq!(CompareStringW(0x409, 0, copy, 4, wide, 4), CSTR_EQUAL);
+
+            wide.add(1).write_unaligned(0x5aa5);
+            assert_eq!(MultiByteToWideChar(CP_UTF8, 0, source.as_ptr(), -1, wide, 1), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!((wide.read_unaligned(), wide.add(1).read_unaligned()), ('é' as u16, 0x5aa5));
+            wide.write_unaligned(0xd800);
+            assert_eq!(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, 1, dst.as_mut_ptr(), 16, null, used), 0);
+            assert_eq!(teb::last_error(), err::ERROR_NO_UNICODE_TRANSLATION);
+            assert_eq!(MultiByteToWideChar(CP_UTF8, 0, source.as_ptr(), -1, std::ptr::null_mut(), 8), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        }
+    }
+
     #[test]
     fn mb_roundtrip() {
         unsafe {
@@ -4578,6 +5242,106 @@ mod tests {
         assert_eq!(format_picture("h:mm:ss tt", &st), "1:05:09 PM");
         assert_eq!(format_picture("'at' HH", &st), "at 13");
     }
+    #[test]
+    fn path_cch_extensions_and_separators_are_bounded_and_unaligned() {
+        unsafe {
+            let mut storage = [0xabu8; 67];
+            let path = storage.as_mut_ptr().add(1).cast::<u16>();
+            let mut slots = [0xccu8; 19];
+            let end = slots.as_mut_ptr().add(1).cast::<LPWSTR>();
+            let remaining = slots.as_mut_ptr().add(10).cast::<usize>();
+            write_wide_z(path, 32, r"C:\dir.name\leaf");
+            let base = wcslen(path);
+            assert_eq!(PathCchFindExtension(path, base, end.cast()), E_INVALIDARG);
+            assert!(end.read_unaligned().is_null());
+            assert_eq!(PathCchFindExtension(path, base + 1, end.cast()), S_OK);
+            assert_eq!(end.read_unaligned(), path.add(base));
+            let ext = to_wide_z("dat");
+            assert_eq!(PathCchAddExtension(path, base + 4, ext.as_ptr()), STRSAFE_E_INSUFFICIENT_BUFFER);
+            assert_eq!(PathCchAddExtension(path, base + 5, ext.as_ptr()), S_OK);
+            assert_eq!(PathCchAddExtension(path, 32, ext.as_ptr()), S_FALSE);
+            assert_eq!(PathCchFindExtension(path, 32, end.cast()), S_OK);
+            assert_eq!(from_wide(end.read_unaligned()), ".dat");
+            assert_eq!(PathCchRenameExtension(path, 32, to_wide_z(".gz").as_ptr()), S_OK);
+            assert_eq!(from_wide(path), r"C:\dir.name\leaf.gz");
+            assert_eq!(PathCchRemoveExtension(path, 32), S_OK);
+            assert_eq!(PathCchRemoveExtension(path, 32), S_FALSE);
+            assert_eq!(PathCchAddExtension(path, 32, to_wide_z("bad.ext").as_ptr()), E_INVALIDARG);
+            assert_eq!(PathCchAddBackslashEx(path, base + 1, end, remaining), STRSAFE_E_INSUFFICIENT_BUFFER);
+            assert!(end.read_unaligned().is_null());
+            assert_eq!(remaining.read_unaligned(), 0);
+            assert_eq!(PathCchAddBackslashEx(path, 32, end, remaining), S_OK);
+            assert_eq!(end.read_unaligned(), path.add(base + 1));
+            assert_eq!(remaining.read_unaligned(), 32 - base - 1);
+            assert_eq!(PathCchAddBackslash(path, 32), S_FALSE);
+            assert_eq!(PathCchRemoveBackslashEx(path, 32, end, remaining), S_OK);
+            assert_eq!(end.read_unaligned(), path.add(base));
+            assert_eq!(remaining.read_unaligned(), 32 - base);
+            assert_eq!(PathCchRemoveFileSpec(path, 32), S_OK);
+            assert_eq!(from_wide(path), r"C:\dir.name");
+            assert_eq!(PathCchStripToRoot(path, 32), S_OK);
+            assert_eq!(PathCchRemoveBackslash(path, 32), S_FALSE);
+            assert_eq!(from_wide(path), r"C:\");
+            assert_eq!(storage[0], 0xab);
+            assert_eq!(&storage[65..], &[0xab, 0xab]);
+        }
+    }
+
+    #[test]
+    fn path_cch_unc_volume_and_qualified_names() {
+        unsafe {
+            for (name, root, server_offset) in [
+                (r"C:", FALSE, 0), (r"C:\", TRUE, 0), (r"\\server\share", TRUE, 2),
+                (r"\\server\share\", FALSE, 2), (r"\\?\unc\server\share", TRUE, 8),
+                (r"\\?\Volume{e51a1864-6f2d-4019-b73d-f4e60e600c26}\", TRUE, 0),
+                (r"\\?\Volume{invalid}\", FALSE, 0),
+            ] {
+                let s = to_wide_z(name);
+                let mut server = s.as_ptr();
+                assert_eq!(PathCchIsRoot(s.as_ptr()), root, "{name}");
+                assert_eq!(PathIsUNCEx(s.as_ptr(), &mut server), (server_offset > 0) as BOOL);
+                assert_eq!(server, if server_offset == 0 { std::ptr::null() } else { s.as_ptr().add(server_offset) });
+            }
+            let mut unc = to_wide_z(r"\\?\UNC\server\share\child");
+            assert_eq!(PathCchStripPrefix(unc.as_mut_ptr(), unc.len()), S_OK);
+            assert_eq!(from_wide(unc.as_ptr()), r"\\server\share\child");
+            assert_eq!(PathCchStripPrefix(unc.as_mut_ptr(), unc.len()), S_FALSE);
+            assert_eq!(PathCchStripToRoot(unc.as_mut_ptr(), unc.len()), S_OK);
+            assert_eq!(from_wide(unc.as_ptr()), r"\\server\share");
+            assert_eq!(PathCchStripToRoot(unc.as_mut_ptr(), unc.len()), S_FALSE);
+        }
+    }
+
+    #[test]
+    fn path_cch_join_append_and_local_alloc_ownership() {
+        unsafe {
+            let mut out = [0u16; 40];
+            let base = to_wide_z(r"C:\a\b");
+            let more = to_wide_z(r"\file");
+            assert_eq!(PathCchCombine(out.as_mut_ptr(), 40, base.as_ptr(), more.as_ptr()), S_OK);
+            assert_eq!(from_wide(out.as_ptr()), r"C:\file");
+            assert_eq!(PathCchAppend(out.as_mut_ptr(), 8, more.as_ptr()), STRSAFE_E_INSUFFICIENT_BUFFER);
+            assert_eq!(from_wide(out.as_ptr()), r"C:\file");
+            assert_eq!(PathCchAppendEx(out.as_mut_ptr(), 40, more.as_ptr(), PATHCCH_ENSURE_TRAILING_SLASH), S_OK);
+            assert_eq!(from_wide(out.as_ptr()), r"C:\file\file\");
+            let mut unpaired = to_wide(r"C:\dir\..\");
+            unpaired.extend([0xd800, 0]);
+            assert_eq!(PathCchCanonicalize(out.as_mut_ptr(), 40, unpaired.as_ptr()), S_OK);
+            assert_eq!(&out[..5], &[67, 58, 92, 0xd800, 0]);
+            assert_eq!(PathCchCanonicalizeEx(out.as_mut_ptr(), 40, base.as_ptr(), 2), E_INVALIDARG);
+            assert_eq!(&out[..5], &[67, 58, 92, 0xd800, 0]);
+            let mut allocated = std::ptr::null_mut();
+            assert_eq!(PathAllocCanonicalize(to_wide_z("").as_ptr(), 0, &mut allocated), S_OK);
+            assert_eq!(from_wide(allocated), r"\");
+            assert!(super::super::memory::LocalFree(allocated.cast()).is_null());
+            assert_eq!(PathAllocCombine(base.as_ptr(), more.as_ptr(), 0, &mut allocated), S_OK);
+            assert_eq!(from_wide(allocated), r"C:\file");
+            assert!(super::super::memory::LocalFree(allocated.cast()).is_null());
+            assert_eq!(PathAllocCombine(std::ptr::null(), std::ptr::null(), 0, &mut allocated), E_INVALIDARG);
+            assert!(allocated.is_null());
+        }
+    }
+
     #[test]
     fn path_cch_skip_root_and_combine() {
         unsafe {
@@ -5172,6 +5936,185 @@ mod tests {
             assert_eq!(GetLocaleInfoA(0x0407, 0x14 | 0x4000_0000, std::ptr::null_mut(), 0), 4);
             assert_eq!(GetLocaleInfoA(0x0407, 0x14 | 0x4000_0000, abuf.as_mut_ptr(), 4), 4);
             assert_eq!(&abuf[..4], &[0xE2, 0x82, 0xAC, 0x00]);
+        }
+    }
+
+    #[test]
+    fn region_codes_resolve_named_nls_rows_only() {
+        for code in ["sJ", "sjM", "744"] {
+            assert_eq!(geo_id_for_region_code(code), Some(220));
+        }
+        for code in ["us", "Usa", "840"] {
+            assert_eq!(geo_id_for_region_code(code), Some(244));
+        }
+        assert_eq!(geo_id_for_region_code("001"), Some(39070));
+        for code in ["", "XX", "xx", "000", "+01", "1", "USA ", "ZZ", "0a1"] {
+            assert_eq!(geo_id_for_region_code(code), None);
+        }
+    }
+
+    #[test]
+    fn lstrcpyn_counts_bytes_including_nul_and_preserves_guard_bytes() {
+        let mut raw = [0xbbu8; 12];
+        let null = std::ptr::null();
+        unsafe {
+            let d = raw.as_mut_ptr().add(1);
+            let src = b"a\xffbc\0".as_ptr();
+            set_err(1234);
+            assert_eq!(lstrcpynA(d, null, 0), d);
+            assert_eq!(raw, [0xbb; 12]);
+            assert_eq!(lstrcpynA(d, null, 1), d);
+            assert_eq!(&raw[..3], &[0xbb, 0, 0xbb]);
+            assert_eq!(lstrcpynA(d, src, 3), d);
+            assert_eq!(&raw[..5], &[0xbb, b'a', 0xff, 0, 0xbb]);
+            assert_eq!(lstrcpyn(d, src, -1), d);
+            assert_eq!(&raw[1..7], b"a\xffbc\0\xbb");
+            assert_eq!(teb::last_error(), 1234);
+            assert!(lstrcpynA(d, null, 2).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(&raw[1..7], b"a\xffbc\0\xbb");
+            assert!(lstrcpynA(std::ptr::null_mut(), src, 1).is_null());
+            assert_eq!(lstrcpy(d, b"One\0".as_ptr()), d);
+            assert_eq!(lstrcat(d, b"Two\0".as_ptr()), d);
+            assert_eq!(lstrlen(d), 6);
+            assert_eq!(lstrcmpi(d, b"onetwo\0".as_ptr()), 0);
+            assert_eq!((lstrcmp(null, null), lstrcmp(null, d), lstrcmp(d, null)), (0, -1, 1));
+            let w = d.cast::<u16>();
+            assert_eq!(lstrcpynW(w, to_wide_z("éΩ").as_ptr(), -1), w);
+            assert_eq!(from_wide(w), "éΩ");
+            assert!(lstrcpynW(w, std::ptr::null(), 3).is_null());
+        }
+    }
+
+    #[test]
+    fn geographical_names_parents_and_short_buffers() {
+        unsafe {
+            assert_eq!(GEO_TABLE.len(), 301);
+            assert!(GEO_TABLE.windows(2).all(|pair| pair[0].geoid < pair[1].geoid));
+            let mut raw = [0xacu8; 18];
+            let out = raw.as_mut_ptr().add(1).cast::<u16>();
+            let ar = to_wide_z("ar");
+            assert_eq!(GetGeoInfoEx(ar.as_ptr(), 5, out, 8), 4);
+            assert_eq!(from_wide(out), "ARG");
+            assert_eq!(GetGeoInfoEx(ar.as_ptr(), 18, out, 8), 3);
+            assert_eq!(from_wide(out), "11");
+            assert_eq!(GetGeoInfoEx(ar.as_ptr(), 7, out, 8), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_FLAGS);
+            assert_eq!(GetGeoInfoEx(to_wide_z("032").as_ptr(), 5, out, 8), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(GetGeoInfoEx(to_wide_z("001").as_ptr(), 18, out, 8), 6);
+            assert_eq!(from_wide(out), "39070");
+            assert_eq!(GetGeoInfoW(244, 13, out, 8, 0), 6);
+            assert_eq!(from_wide(out), "23581");
+            assert_eq!(GetGeoInfoW(23581, 17, out, 8, 0), 4);
+            assert_eq!(from_wide(out), "021");
+            assert_eq!(GetGeoInfoW(203, 4, out, 2, 0), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(read_wide_units_z(out, 2), to_wide("RU"));
+            set_err(0x1234);
+            assert_eq!(GetGeoInfoW(39070, 1, out, 8, 0), 0);
+            assert_eq!(teb::last_error(), 0x1234);
+            assert_eq!((raw[0], raw[17]), (0xac, 0xac));
+        }
+    }
+
+    #[test]
+    fn geographical_enumeration_stops_and_filters_by_direct_parent() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        static FIRST: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "win64" fn collect(
+            id: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+        ) -> u64 {
+            let n = CALLS.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                FIRST.store(id as u32, Ordering::Relaxed);
+            }
+            u64::from(n == 0)
+        }
+        unsafe {
+            let callback = collect as *const () as usize;
+            assert_eq!(EnumSystemGeoID(17, 0, 0), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(EnumSystemGeoID(17, 0, callback), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_FLAGS);
+            assert_eq!(EnumSystemGeoID(16, 0, callback), TRUE);
+            assert_eq!(FIRST.load(Ordering::Relaxed), 2);
+            assert_eq!(CALLS.swap(0, Ordering::Relaxed), 2);
+            assert_eq!(EnumSystemGeoID(14, 23581, callback), TRUE);
+            assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+            assert_eq!(EnumSystemGeoID(16, 23581, callback), TRUE);
+            assert_eq!(CALLS.swap(0, Ordering::Relaxed), 2);
+            assert_eq!(geo_by_id(FIRST.load(Ordering::Relaxed) as i32).unwrap().parent, 23581);
+        }
+    }
+
+    #[test]
+    fn geographical_preferences_use_guest_registry() {
+        unsafe {
+            let old = ["Nation", "Name", "Region"].map(|key| (key, read_geo_setting(key)));
+            let named = SetUserGeoName(to_wide_z("de").as_ptr());
+            let region = SetUserGeoID(10541);
+            let mut out = [0u16; 8];
+            let len = GetUserDefaultGeoName(out.as_mut_ptr(), 8);
+            let pair = (GetUserGeoID(16), GetUserGeoID(14));
+            let invalid = SetUserGeoID(344);
+            let after = read_geo_setting("Nation");
+            for (key, value) in old {
+                if let Some(text) = value {
+                    write_geo_setting(key, &text);
+                } else {
+                    crate::advapi32::RegDeleteKeyValueW(GEO_HKCU, to_wide_z(GEO_KEY).as_ptr(), to_wide_z(key).as_ptr());
+                }
+            }
+            assert_eq!((named, region, invalid), (TRUE, TRUE, FALSE));
+            assert_eq!(pair, (94, 10541));
+            assert_eq!(after.as_deref(), Some("94"));
+            assert_eq!(len, 3);
+            assert_eq!(from_wide(out.as_ptr()), "DE");
+            assert_eq!(GetUserGeoID(0), -1);
+        }
+    }
+
+    #[test]
+    fn ordinal_search_modes_preserve_explicit_nuls_and_odd_addresses() {
+        unsafe {
+            let source = to_wide_z("aB\0Ab");
+            let mut raw = [0u8; 13];
+            let p = raw.as_mut_ptr().add(1).cast::<u16>();
+            std::ptr::copy_nonoverlapping(source.as_ptr().cast::<u8>(), p.cast(), 12);
+            let value = to_wide_z("ab");
+            let q = value.as_ptr();
+            assert_eq!(CompareStringOrdinal(p, 2, q, -1, TRUE), 2);
+            assert_eq!(FindStringOrdinal(0x0040_0000, p, 5, q, -1, TRUE), 0);
+            assert_eq!(FindStringOrdinal(0x0080_0000, p, 5, q, -1, TRUE), 3);
+            assert_eq!(FindStringOrdinal(0x0020_0000, p, 5, q, -1, TRUE), 3);
+            assert_eq!(FindStringOrdinal(0x0010_0000, p, 5, q, -1, FALSE), -1);
+            assert_eq!(teb::last_error(), 0);
+            assert_eq!(FindStringOrdinal(0x0080_0000, p, -1, q, -1, TRUE), 0);
+            assert_eq!(FindStringOrdinal(0x0080_0000, p, 5, q, 0, TRUE), 5);
+            assert_eq!(FindStringOrdinal(0, p, 5, q, -1, TRUE), -1);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_FLAGS);
+            assert_eq!(FindStringOrdinal(0, std::ptr::null(), 5, q, -1, TRUE), -1);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn normalization_and_idn_exports_share_normaliz_behavior() {
+        unsafe {
+            let decomposed = to_wide_z("e\u{301}");
+            let mut out = [0u16; 64];
+            assert_eq!(IsNormalizedString(1, decomposed.as_ptr(), 2), FALSE);
+            assert_eq!(NormalizeString(1, decomposed.as_ptr(), 2, out.as_mut_ptr(), 64), 1);
+            assert_eq!(out[0], 'é' as u16);
+            let host = to_wide_z("bücher.example");
+            let n = IdnToAscii(0, host.as_ptr(), -1, out.as_mut_ptr(), 64);
+            assert!(n > 0);
+            assert_eq!(from_wide(out.as_ptr()), "xn--bcher-kva.example");
+            let mut unicode = [0u16; 64];
+            assert!(IdnToUnicode(0, out.as_ptr(), n, unicode.as_mut_ptr(), 64) > 0);
+            assert_eq!(from_wide(unicode.as_ptr()), "bücher.example");
         }
     }
 

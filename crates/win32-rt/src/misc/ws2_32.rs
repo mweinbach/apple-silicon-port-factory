@@ -5,6 +5,13 @@
 //! socket options (`SOL_SOCKET`, `IPPROTO_TCP`, `IPPROTO_IPV6`, timeouts, linger),
 //! `ioctlsocket`/`WSAIoctl`, `select`/`WSAPoll`, and errno -> WSAE* error codes.
 
+// Protocol lookups, provider records and async result layouts adapted from
+// Wine 12.0-rc2 dlls/ws2_32/{protocol,socket,async}.c and tests/protocol.c.
+// Copyright (C) 1993, 1994, 1996, 1997 John Brezak, Erik Bos, Alex Korobka
+// Copyright (C) 1999, 2005 Marcus Meissner, 2001 Stefan Leichter,
+// 2004 Hans Leidekker, 2006-2008 Kai Blin, 2009 Alexandre Julliard.
+// LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
+
 use crate::kernel32::file::{
     complete_overlapped_binding, complete_overlapped_io, external_io_event, get_file,
     is_io_success_status, load_ov_internal, load_ov_internal_high, lookup_io_completion_binding,
@@ -20,6 +27,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+
+mod addrinfo;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[
@@ -49,7 +58,18 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (51, "gethostbyaddr"),
     (52, "gethostbyname"),
     (53, "getprotobyname"),
+    (54, "getprotobynumber"),
+    (55, "getservbyname"),
+    (56, "getservbyport"),
     (57, "gethostname"),
+    (101, "WSAAsyncSelect"),
+    (102, "WSAAsyncGetHostByAddr"),
+    (103, "WSAAsyncGetHostByName"),
+    (104, "WSAAsyncGetProtoByNumber"),
+    (105, "WSAAsyncGetProtoByName"),
+    (106, "WSAAsyncGetServByPort"),
+    (107, "WSAAsyncGetServByName"),
+    (108, "WSACancelAsyncRequest"),
     (111, "WSAGetLastError"),
     (112, "WSASetLastError"),
     (115, "WSAStartup"),
@@ -531,6 +551,11 @@ pub unsafe extern "win64" fn WSACleanup() -> i32 {
         STARTUPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         return err(WSANOTINITIALISED, SOCKET_ERROR);
     }
+    if prev == 1 {
+        // No resolver may write a guest buffer after the final cleanup.
+        ASYNC_TASKS.lock().unwrap().clear();
+        addrinfo::cleanup();
+    }
     0
 }
 
@@ -620,7 +645,7 @@ pub unsafe extern "win64" fn inet_ntoa(addr: u32) -> *mut u8 {
 }
 
 /// Parse a Win32 port suffix (decimal or `0x` hex, 0..=65535).
-fn parse_wsa_port(s: &str) -> Option<u16> {
+pub(super) fn parse_wsa_port(s: &str) -> Option<u16> {
     if s.is_empty() {
         return None;
     }
@@ -711,7 +736,7 @@ fn parse_wsa_ipv4(text: &str) -> Option<(Ipv4Addr, u16)> {
 
 /// Parse IPv6 address with optional `[...]:port` and `%scope_id`.
 /// Based on Wine 11.23 dlls/ws2_32/protocol.c / ntdll `RtlIpv6StringToAddressExW` (LGPL-2.1-or-later).
-fn parse_wsa_ipv6(text: &str) -> Option<(Ipv6Addr, u16, u32)> {
+pub(super) fn parse_wsa_ipv6(text: &str) -> Option<(Ipv6Addr, u16, u32)> {
     let (host_and_scope, port) = if let Some(rest) = text.strip_prefix('[') {
         let end = rest.find(']')?;
         let inside = &rest[..end];
@@ -919,17 +944,40 @@ pub unsafe extern "win64" fn gethostname(buf: *mut u8, len: i32) -> i32 {
     if buf.is_null() || len <= 0 {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
-    let mut tmp = [0u8; 256];
-    if libc::gethostname(tmp.as_mut_ptr() as *mut libc::c_char, tmp.len()) != 0 {
-        return err(WSAENETDOWN, SOCKET_ERROR);
-    }
-    let n = tmp.iter().position(|&c| c == 0).unwrap_or(tmp.len());
-    if n + 1 > len as usize {
+    let name = crate::config::app_config().computer_name;
+    if name.len() >= len as usize {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
-    std::ptr::copy_nonoverlapping(tmp.as_ptr(), buf, n);
-    *buf.add(n) = 0;
+    std::ptr::copy_nonoverlapping(name.as_ptr(), buf, name.len());
+    buf.add(name.len()).write_unaligned(0);
     0
+}
+
+pub unsafe extern "win64" fn GetHostNameW(buf: *mut u16, len: i32) -> i32 {
+    if buf.is_null() || len <= 0 {
+        return err(WSAEFAULT, SOCKET_ERROR);
+    }
+    let wide = crate::strings::to_wide_z(&crate::config::app_config().computer_name);
+    if wide.len() > len as usize {
+        return err(WSAEFAULT, SOCKET_ERROR);
+    }
+    std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), buf.cast(), wide.len() * 2);
+    0
+}
+
+// Only these four scalars are meaningful input hints. Copy them before
+// queuing a lookup so no worker retains a guest pointer to the hints.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AddrInfoHints {
+    ai_flags: i32,
+    ai_family: i32,
+    ai_socktype: i32,
+    ai_protocol: i32,
+}
+
+unsafe fn addrinfo_hints(ptr: *const c_void) -> Option<AddrInfoHints> {
+    (!ptr.is_null()).then(|| ptr.cast::<AddrInfoHints>().read_unaligned())
 }
 
 #[repr(C)]
@@ -944,39 +992,108 @@ struct WinAddrInfo {
     ai_next: *mut WinAddrInfo,
 }
 
+// ADDRINFOEXA and ADDRINFOEXW have the same offsets. Their first 40
+// bytes match ADDRINFO, then three provider fields precede ai_next.
+#[repr(C)]
+struct WinAddrInfoEx {
+    hints: AddrInfoHints,
+    ai_addrlen: usize,
+    ai_canonname: *mut u8,
+    ai_addr: *mut u8,
+    ai_blob: *mut c_void,
+    ai_bloblen: usize,
+    ai_provider: *mut GUID,
+    ai_next: *mut WinAddrInfo,
+}
+
+const _: () = assert!(std::mem::size_of::<WinAddrInfo>() == 48);
+const _: () = assert!(std::mem::size_of::<WinAddrInfoEx>() == 72);
+const _: () = assert!(std::mem::offset_of!(WinAddrInfoEx, ai_next) == 64);
+
+unsafe fn addrinfo_next(node: *mut WinAddrInfo, extended: bool) -> *mut *mut WinAddrInfo {
+    if extended {
+        std::ptr::addr_of_mut!((*node.cast::<WinAddrInfoEx>()).ai_next)
+    } else {
+        std::ptr::addr_of_mut!((*node).ai_next)
+    }
+}
+
 unsafe fn build_win_addrinfo(
     node: Option<String>,
     service: Option<String>,
-    hints: *const c_void,
+    hints: Option<AddrInfoHints>,
     wide: bool,
+    extended: bool,
 ) -> Result<*mut WinAddrInfo, u32> {
-    let empty_node = matches!(node.as_deref(), Some(""));
-    let c_node = match node {
-        Some(s) if !s.is_empty() => Some(CString::new(s).map_err(|_| WSAEINVAL)?),
-        Some(_) => {
-            // On Windows, a non-NULL empty node name ("") resolves the local host's
-            // registered addresses rather than failing with WSAHOST_NOT_FOUND.
-            let mut host_buf = [0u8; 256];
-            if libc::gethostname(host_buf.as_mut_ptr() as *mut libc::c_char, host_buf.len()) == 0 {
-                let n = host_buf.iter().position(|&b| b == 0).unwrap_or(host_buf.len());
-                if n > 0 {
-                    CString::new(&host_buf[..n]).ok()
-                } else {
-                    Some(CString::new("localhost").unwrap())
+    let computer = crate::config::app_config().computer_name;
+    if node.as_deref().is_some_and(|s| s.is_empty() || s.trim_end_matches('.').eq_ignore_ascii_case(&computer)) {
+        // A non-null empty name and the configured machine name designate
+        // local interfaces. Only numeric literals go to the host resolver.
+        let h = hints.unwrap_or(AddrInfoHints { ai_flags: 0, ai_family: 0, ai_socktype: 0, ai_protocol: 0 });
+        if h.ai_flags & 4 != 0 { return Err(WSAHOST_NOT_FOUND); }
+        if !matches!(h.ai_family, 0 | 2 | 23) { return Err(WSAEAFNOSUPPORT); }
+        let mut head: *mut WinAddrInfo = std::ptr::null_mut();
+        let mut tail: *mut *mut WinAddrInfo = &mut head;
+        let mut error = WSAHOST_NOT_FOUND;
+        for (ip, scope) in super::iphlpapi::local_addresses() {
+            if (ip.is_ipv4() && h.ai_family == 23 && h.ai_flags & 0x800 == 0)
+                || (ip.is_ipv6() && h.ai_family == 2) {
+                continue;
+            }
+            let numeric = if scope != 0 { format!("{ip}%{scope}") } else { ip.to_string() };
+            let canon = (head.is_null() && h.ai_flags & 2 != 0).then_some(computer.as_str());
+            let mut local_hints = h;
+            local_hints.ai_flags = (h.ai_flags & !2) | 4;
+            let list = match resolve_native_addrinfo(
+                Some(numeric), service.clone(), Some(local_hints), wide, extended, canon,
+            ) {
+                Ok(list) => list,
+                Err(e @ (WSAHOST_NOT_FOUND | WSAEAFNOSUPPORT | WSANO_DATA)) => {
+                    error = e;
+                    continue;
                 }
-            } else {
-                Some(CString::new("localhost").unwrap())
+                Err(e) => {
+                    free_win_addrinfo(head, extended);
+                    return Err(e);
+                }
+            };
+            tail.write_unaligned(list);
+            let mut last = list;
+            while !last.is_null() {
+                tail = addrinfo_next(last, extended);
+                last = tail.read_unaligned();
             }
         }
-        None => None,
+        return if head.is_null() { Err(error) } else { Ok(head) };
+    }
+    resolve_native_addrinfo(node, service, hints, wide, extended, None)
+}
+
+unsafe fn resolve_native_addrinfo(
+    node: Option<String>, service: Option<String>, hints: Option<AddrInfoHints>,
+    wide: bool, extended: bool, canonical_override: Option<&str>,
+) -> Result<*mut WinAddrInfo, u32> {
+    let node = if wide && node.as_deref().is_some_and(|name| !name.is_ascii()) {
+        if hints.is_some_and(|h| h.ai_flags & 0x0008_0000 != 0) {
+            return Err(WSAHOST_NOT_FOUND); // AI_DISABLE_IDN_ENCODING
+        }
+        let name = crate::strings::to_wide_z(node.as_deref().unwrap());
+        let mut ascii = [0u16; 256];
+        let count = super::normaliz::IdnToAscii(0, name.as_ptr(), -1, ascii.as_mut_ptr(), ascii.len() as i32);
+        if count <= 0 {
+            return Err(WSAHOST_NOT_FOUND);
+        }
+        Some(crate::strings::read_wide_z(ascii.as_ptr(), ascii.len()))
+    } else {
+        node
     };
+    let c_node = node.map(CString::new).transpose().map_err(|_| WSAEINVAL)?;
     let c_svc = match service {
         Some(s) if !s.is_empty() => Some(CString::new(s).map_err(|_| WSAEINVAL)?),
         _ => None,
     };
     let mut posix_hints: libc::addrinfo = std::mem::zeroed();
-    let hints_ptr = if !hints.is_null() {
-        let h = std::ptr::read_unaligned(hints as *const WinAddrInfo);
+    let hints_ptr = if let Some(h) = hints {
         let mut pflags = 0i32;
         if (h.ai_flags & 0x01) != 0 {
             pflags |= libc::AI_PASSIVE;
@@ -989,6 +1106,15 @@ unsafe fn build_win_addrinfo(
         }
         if (h.ai_flags & 0x08) != 0 {
             pflags |= libc::AI_NUMERICSERV;
+        }
+        if h.ai_flags & 0x100 != 0 {
+            pflags |= libc::AI_ALL;
+        }
+        if h.ai_flags & 0x400 != 0 {
+            pflags |= libc::AI_ADDRCONFIG;
+        }
+        if h.ai_flags & 0x800 != 0 {
+            pflags |= libc::AI_V4MAPPED;
         }
         posix_hints.ai_flags = pflags;
         posix_hints.ai_family = win_af_to_posix(h.ai_family).ok_or(WSAEAFNOSUPPORT)?;
@@ -1006,22 +1132,12 @@ unsafe fn build_win_addrinfo(
         c_svc.as_deref().and_then(|c| c.to_str().ok()),
     );
     let mut raw: *mut libc::addrinfo = std::ptr::null_mut();
-    let mut rc = libc::getaddrinfo(
+    let rc = libc::getaddrinfo(
         c_node.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         c_svc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         hints_ptr,
         &mut raw,
     );
-    if rc != 0 && empty_node {
-        // Fallback to loopback if local hostname is not resolvable in DNS/mDNS.
-        let fallback = CString::new("localhost").unwrap();
-        rc = libc::getaddrinfo(
-            fallback.as_ptr(),
-            c_svc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-            hints_ptr,
-            &mut raw,
-        );
-    }
     let elapsed_ms = t0.elapsed().as_millis();
     if elapsed_ms >= 1000 {
         log::warn!(
@@ -1052,70 +1168,83 @@ unsafe fn build_win_addrinfo(
     let mut head: *mut WinAddrInfo = std::ptr::null_mut();
     let mut tail: *mut *mut WinAddrInfo = &mut head;
     let mut cur = raw;
+    let header = if extended { std::mem::size_of::<WinAddrInfoEx>() } else { std::mem::size_of::<WinAddrInfo>() };
     while !cur.is_null() {
         let ai = &*cur;
-        let win_af = posix_af_to_win(ai.ai_family);
-        if (win_af == AF_INET || win_af == AF_INET6) && !ai.ai_addr.is_null() {
-            let win_len = if win_af == AF_INET { 16usize } else { 28usize };
-            let sa_buf = crate::heap::alloc(win_len, true) as *mut u8;
-            let mut out_len = win_len as i32;
-            if posix_to_win_sockaddr(ai.ai_addr, ai.ai_addrlen, sa_buf, &mut out_len).is_ok() {
-                let canon_ptr = if !ai.ai_canonname.is_null() {
-                    let s = std::ffi::CStr::from_ptr(ai.ai_canonname).to_string_lossy();
-                    if wide {
-                        let w = crate::strings::to_wide_z(&s);
-                        let p = crate::heap::alloc(w.len() * 2, false) as *mut u16;
-                        std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
-                        p as *mut u8
-                    } else {
-                        let b = s.as_bytes();
-                        let p = crate::heap::alloc(b.len() + 1, false) as *mut u8;
-                        std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
-                        *p.add(b.len()) = 0;
-                        p
-                    }
-                } else {
-                    std::ptr::null_mut()
-                };
-                let node_mem = crate::heap::alloc(std::mem::size_of::<WinAddrInfo>(), true) as *mut WinAddrInfo;
-                std::ptr::write_unaligned(
-                    node_mem,
-                    WinAddrInfo {
-                        ai_flags: 0,
-                        ai_family: win_af as i32,
-                        ai_socktype: ai.ai_socktype,
-                        ai_protocol: ai.ai_protocol,
-                        ai_addrlen: out_len as usize,
-                        ai_canonname: canon_ptr,
-                        ai_addr: sa_buf,
-                        ai_next: std::ptr::null_mut(),
-                    },
-                );
-                *tail = node_mem;
-                tail = &mut (*node_mem).ai_next;
-            } else {
-                crate::heap::free(sa_buf as *mut c_void);
-            }
-        }
         cur = ai.ai_next;
+        let win_af = posix_af_to_win(ai.ai_family);
+        if !matches!(win_af, AF_INET | AF_INET6) || ai.ai_addr.is_null() {
+            continue;
+        }
+        let win_len = if win_af == AF_INET { 16usize } else { 28usize };
+        let canon = if let Some(name) = canonical_override.filter(|_| head.is_null()) {
+            if wide {
+                crate::strings::to_wide_z(name).into_iter().flat_map(u16::to_ne_bytes).collect()
+            } else {
+                name.bytes().chain(std::iter::once(0)).collect()
+            }
+        } else if ai.ai_canonname.is_null() {
+            Vec::new()
+        } else {
+            let native = std::ffi::CStr::from_ptr(ai.ai_canonname);
+            if wide {
+                crate::strings::to_wide_z(&native.to_string_lossy())
+                    .into_iter().flat_map(u16::to_ne_bytes).collect()
+            } else {
+                native.to_bytes_with_nul().to_vec()
+            }
+        };
+        // One process-heap allocation per result owns its address and
+        // canonical name. This also makes error and cancellation cleanup
+        // independent of guest-modifiable interior pointers.
+        let size = header + win_len + canon.len();
+        let node = crate::heap::alloc(size, true).cast::<WinAddrInfo>();
+        if node.is_null() {
+            libc::freeaddrinfo(raw);
+            free_win_addrinfo(head, extended);
+            return Err(WSA_NOT_ENOUGH_MEMORY);
+        }
+        let sa = node.cast::<u8>().add(header);
+        let mut len = win_len as i32;
+        if posix_to_win_sockaddr(ai.ai_addr, ai.ai_addrlen, sa, &mut len).is_err() {
+            crate::heap::free(node.cast());
+            continue;
+        }
+        let name = if canon.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            let out = sa.add(win_len);
+            std::ptr::copy_nonoverlapping(canon.as_ptr(), out, canon.len());
+            out
+        };
+        node.write_unaligned(WinAddrInfo {
+            ai_flags: 0,
+            ai_family: win_af as i32,
+            ai_socktype: ai.ai_socktype,
+            ai_protocol: ai.ai_protocol,
+            ai_addrlen: len as usize,
+            ai_canonname: name,
+            ai_addr: sa,
+            // This slot is ai_blob in ADDRINFOEX. The allocator also zeros
+            // its blob length, provider and separate next pointer.
+            ai_next: std::ptr::null_mut(),
+        });
+        tail.write_unaligned(node);
+        tail = addrinfo_next(node, extended);
     }
-    libc::freeaddrinfo(raw);
+    if !raw.is_null() {
+        libc::freeaddrinfo(raw);
+    }
     if head.is_null() {
         return Err(WSAHOST_NOT_FOUND);
     }
     Ok(head)
 }
 
-unsafe fn free_win_addrinfo(mut ai: *mut WinAddrInfo) {
+unsafe fn free_win_addrinfo(mut ai: *mut WinAddrInfo, extended: bool) {
     while !ai.is_null() {
-        let next = (*ai).ai_next;
-        if !(*ai).ai_addr.is_null() {
-            crate::heap::free((*ai).ai_addr as *mut c_void);
-        }
-        if !(*ai).ai_canonname.is_null() {
-            crate::heap::free((*ai).ai_canonname as *mut c_void);
-        }
-        crate::heap::free(ai as *mut c_void);
+        let next = addrinfo_next(ai, extended).read_unaligned();
+        crate::heap::free(ai.cast());
         ai = next;
     }
 }
@@ -1127,7 +1256,7 @@ pub unsafe extern "win64" fn getaddrinfo(node: *const u8, service: *const u8, hi
     std::ptr::write_unaligned(res, std::ptr::null_mut());
     let n = crate::strings::from_ansi_opt(node);
     let s = crate::strings::from_ansi_opt(service);
-    match build_win_addrinfo(n, s, hints, false) {
+    match build_win_addrinfo(n, s, addrinfo_hints(hints), false, false) {
         Ok(list) => {
             std::ptr::write_unaligned(res, list as *mut c_void);
             crate::teb::set_last_error(0);
@@ -1144,7 +1273,7 @@ pub unsafe extern "win64" fn GetAddrInfoW(node: *const u16, service: *const u16,
     std::ptr::write_unaligned(res, std::ptr::null_mut());
     let n = (!node.is_null()).then(|| crate::strings::from_wide(node));
     let s = (!service.is_null()).then(|| crate::strings::from_wide(service));
-    match build_win_addrinfo(n, s, hints, true) {
+    match build_win_addrinfo(n, s, addrinfo_hints(hints), true, false) {
         Ok(list) => {
             std::ptr::write_unaligned(res, list as *mut c_void);
             crate::teb::set_last_error(0);
@@ -1155,11 +1284,72 @@ pub unsafe extern "win64" fn GetAddrInfoW(node: *const u16, service: *const u16,
 }
 
 pub unsafe extern "win64" fn freeaddrinfo(ai: *mut c_void) {
-    free_win_addrinfo(ai as *mut WinAddrInfo);
+    free_win_addrinfo(ai.cast(), false);
 }
 
 pub unsafe extern "win64" fn FreeAddrInfoW(ai: *mut c_void) {
-    free_win_addrinfo(ai as *mut WinAddrInfo);
+    free_win_addrinfo(ai.cast(), false);
+}
+
+pub unsafe extern "win64" fn GetAddrInfoExA(
+    name: LPCSTR, service: LPCSTR, namespace: u32, provider: *const GUID,
+    hints: *const c_void, result: *mut *mut c_void, timeout: *const WinTimeVal,
+    overlapped: *mut OVERLAPPED, completion: usize, handle: *mut HANDLE,
+) -> i32 {
+    let status = addrinfo::lookup(
+        crate::strings::from_ansi_opt(name), crate::strings::from_ansi_opt(service), false,
+        namespace, provider, hints, result, timeout, overlapped, completion, handle,
+    ).err().unwrap_or(0);
+    crate::teb::set_last_error(status);
+    status as i32
+}
+
+pub unsafe extern "win64" fn GetAddrInfoExW(
+    name: LPCWSTR, service: LPCWSTR, namespace: u32, provider: *const GUID,
+    hints: *const c_void, result: *mut *mut c_void, timeout: *const WinTimeVal,
+    overlapped: *mut OVERLAPPED, completion: usize, handle: *mut HANDLE,
+) -> i32 {
+    let status = addrinfo::lookup(
+        crate::strings::from_wide_opt(name), crate::strings::from_wide_opt(service), true,
+        namespace, provider, hints, result, timeout, overlapped, completion, handle,
+    ).err().unwrap_or(0);
+    crate::teb::set_last_error(status);
+    status as i32
+}
+
+pub unsafe extern "win64" fn GetAddrInfoExCancel(handle: *mut HANDLE) -> i32 {
+    addrinfo::cancel(handle)
+}
+
+pub unsafe extern "win64" fn GetAddrInfoExOverlappedResult(overlapped: *mut OVERLAPPED) -> i32 {
+    if overlapped.is_null() {
+        return WSAEINVAL as i32;
+    }
+    load_ov_internal(overlapped) as i32
+}
+
+pub unsafe extern "win64" fn FreeAddrInfoEx(ai: *mut c_void) {
+    free_win_addrinfo(ai.cast(), true);
+}
+
+pub unsafe extern "win64" fn FreeAddrInfoExW(ai: *mut c_void) {
+    free_win_addrinfo(ai.cast(), true);
+}
+
+pub unsafe extern "win64" fn WSAEnumNameSpaceProvidersA(len: *mut u32, buf: *mut u8) -> i32 {
+    addrinfo::providers(len, buf, false, false)
+}
+
+pub unsafe extern "win64" fn WSAEnumNameSpaceProvidersW(len: *mut u32, buf: *mut u8) -> i32 {
+    addrinfo::providers(len, buf, true, false)
+}
+
+pub unsafe extern "win64" fn WSAEnumNameSpaceProvidersExA(len: *mut u32, buf: *mut u8) -> i32 {
+    addrinfo::providers(len, buf, false, true)
+}
+
+pub unsafe extern "win64" fn WSAEnumNameSpaceProvidersExW(len: *mut u32, buf: *mut u8) -> i32 {
+    addrinfo::providers(len, buf, true, true)
 }
 
 pub unsafe extern "win64" fn getnameinfo(
@@ -1283,75 +1473,169 @@ struct WinProtoent {
 }
 const _: () = assert!(std::mem::size_of::<WinProtoent>() == 24);
 
-struct ThreadHostentBuf {
-    hostent: Box<WinHostent>,
-    name: Vec<u8>,
-    alias_ptrs: Vec<*mut u8>,
-    addrs: Vec<[u8; 4]>,
-    addr_ptrs: Vec<*mut u8>,
+/// The Win64 SERVENT puts s_proto before the 16-bit network-order port.
+/// The Darwin structure and the Win32 (x86) layout both put it afterwards.
+#[repr(C)]
+struct WinServent {
+    s_name: *mut u8,
+    s_aliases: *mut *mut u8,
+    s_proto: *mut u8,
+    s_port: u16,
+    _pad: [u8; 6],
+}
+const _: () = assert!(std::mem::size_of::<WinServent>() == 32);
+const _: () = assert!(std::mem::offset_of!(WinServent, s_port) == 24);
+
+enum LookupValue {
+    Host(Vec<[u8; 4]>),
+    Protocol(i16),
+    Service { proto: String, port: u16 },
 }
 
-struct ThreadProtoentBuf {
-    protoent: Box<WinProtoent>,
-    name: Vec<u8>,
-    #[allow(dead_code)]
-    alias_bufs: Vec<Vec<u8>>,
-    alias_ptrs: Vec<*mut u8>,
+/// Own a resolver result independently of the host's mutable netdb storage.
+/// A synchronous call packs it in reusable per-thread storage. The window-
+/// message variants pack the same structure directly in the caller's buffer.
+struct LookupRecord {
+    name: String,
+    aliases: Vec<String>,
+    value: LookupValue,
 }
 
+type LookupBuffer = std::cell::RefCell<Vec<usize>>;
 thread_local! {
-    static TLS_HOSTENT: std::cell::RefCell<Option<ThreadHostentBuf>> = const { std::cell::RefCell::new(None) };
-    static TLS_PROTOENT: std::cell::RefCell<Option<ThreadProtoentBuf>> = const { std::cell::RefCell::new(None) };
+    static TLS_HOSTENT: LookupBuffer = const { std::cell::RefCell::new(Vec::new()) };
+    static TLS_PROTOENT: LookupBuffer = const { std::cell::RefCell::new(Vec::new()) };
+    static TLS_SERVENT: LookupBuffer = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-unsafe fn store_tls_hostent(canon_name: &str, addrs: Vec<[u8; 4]>) -> *mut c_void {
-    TLS_HOSTENT.with(|cell| {
-        let mut name = canon_name.as_bytes().to_vec();
-        name.push(0);
-        let alias_ptrs = vec![std::ptr::null_mut()];
-        let mut buf = ThreadHostentBuf {
-            hostent: Box::new(WinHostent {
-                h_name: std::ptr::null_mut(),
-                h_aliases: std::ptr::null_mut(),
-                h_addrtype: AF_INET as i16,
-                h_length: 4,
-                _pad: 0,
-                h_addr_list: std::ptr::null_mut(),
-            }),
-            name,
-            alias_ptrs,
-            addrs,
-            addr_ptrs: Vec::new(),
-        };
-        for a in buf.addrs.iter_mut() {
-            buf.addr_ptrs.push(a.as_mut_ptr());
+impl LookupRecord {
+    fn header_size(&self) -> usize {
+        match &self.value {
+            LookupValue::Host(_) => std::mem::size_of::<WinHostent>(),
+            LookupValue::Protocol(_) => std::mem::size_of::<WinProtoent>(),
+            LookupValue::Service { .. } => std::mem::size_of::<WinServent>(),
         }
-        buf.addr_ptrs.push(std::ptr::null_mut());
-        buf.hostent.h_name = buf.name.as_mut_ptr();
-        buf.hostent.h_aliases = buf.alias_ptrs.as_mut_ptr();
-        buf.hostent.h_addr_list = buf.addr_ptrs.as_mut_ptr();
-        let ptr = (&mut *buf.hostent) as *mut WinHostent as *mut c_void;
-        *cell.borrow_mut() = Some(buf);
-        ptr
+    }
+
+    fn packed_len(&self) -> usize {
+        let ptr_len = std::mem::size_of::<usize>();
+        self.header_size()
+            + self.name.len() + 1
+            + (self.aliases.len() + 1) * ptr_len
+            + self.aliases.iter().map(|a| a.len() + 1).sum::<usize>()
+            + match &self.value {
+                LookupValue::Host(addrs) => (addrs.len() + 1) * ptr_len + 4 * addrs.len(),
+                LookupValue::Protocol(_) => 0,
+                LookupValue::Service { proto, .. } => proto.len() + 1,
+            }
+    }
+
+    /// Caller has checked the capacity. Keep the pointer arrays naturally
+    /// aligned for our TLS buffers, but allow an odd caller-supplied base.
+    unsafe fn pack(&self, dst: *mut u8) {
+        unsafe fn put_string(dst: *mut u8, s: &str) -> *mut u8 {
+            std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+            dst.add(s.len()).write(0);
+            dst.add(s.len() + 1)
+        }
+        let aliases = dst.add(self.header_size()).cast::<*mut u8>();
+        let list = aliases.add(self.aliases.len() + 1);
+        let name = match &self.value {
+            LookupValue::Host(addrs) => list.add(addrs.len() + 1).cast::<u8>(),
+            _ => list.cast::<u8>(),
+        };
+        let mut next = put_string(name, &self.name);
+        let proto_ptr = next;
+        if let LookupValue::Service { proto, .. } = &self.value {
+            next = put_string(next, proto);
+        }
+        for (i, alias) in self.aliases.iter().enumerate() {
+            aliases.add(i).write_unaligned(next);
+            next = put_string(next, alias);
+        }
+        aliases.add(self.aliases.len()).write_unaligned(std::ptr::null_mut());
+        match &self.value {
+            LookupValue::Host(addrs) => {
+                for (i, addr) in addrs.iter().enumerate() {
+                    list.add(i).write_unaligned(next);
+                    std::ptr::copy_nonoverlapping(addr.as_ptr(), next, 4);
+                    next = next.add(4);
+                }
+                list.add(addrs.len()).write_unaligned(std::ptr::null_mut());
+                dst.cast::<WinHostent>().write_unaligned(WinHostent {
+                    h_name: name,
+                    h_aliases: aliases,
+                    h_addrtype: AF_INET as i16,
+                    h_length: 4,
+                    _pad: 0,
+                    h_addr_list: list,
+                });
+            }
+            LookupValue::Protocol(number) => {
+                dst.cast::<WinProtoent>().write_unaligned(WinProtoent {
+                    p_name: name,
+                    p_aliases: aliases,
+                    p_proto: *number,
+                    _pad: [0; 6],
+                });
+            }
+            LookupValue::Service { port, .. } => {
+                dst.cast::<WinServent>().write_unaligned(WinServent {
+                    s_name: name,
+                    s_aliases: aliases,
+                    s_proto: proto_ptr,
+                    s_port: *port,
+                    _pad: [0; 6],
+                });
+            }
+        }
+        debug_assert_eq!(next.offset_from(dst) as usize, self.packed_len());
+    }
+}
+
+fn store_lookup(result: Result<LookupRecord, u32>) -> *mut c_void {
+    let record = match result {
+        Ok(record) => record,
+        Err(code) => return err(code, std::ptr::null_mut()),
+    };
+    let tls = match &record.value {
+        LookupValue::Host(_) => &TLS_HOSTENT,
+        LookupValue::Protocol(_) => &TLS_PROTOENT,
+        LookupValue::Service { .. } => &TLS_SERVENT,
+    };
+    tls.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let words = record.packed_len().div_ceil(std::mem::size_of::<usize>());
+        let additional = words.saturating_sub(buf.len());
+        if buf.try_reserve(additional).is_err() {
+            return err(WSAENOBUFS, std::ptr::null_mut());
+        }
+        buf.resize(words, 0);
+        let dst = buf.as_mut_ptr().cast::<u8>();
+        unsafe { record.pack(dst) };
+        dst.cast()
     })
 }
 
 pub unsafe extern "win64" fn gethostbyname(name: LPCSTR) -> *mut c_void {
-    let query = if name.is_null() {
-        let mut h = [0u8; 256];
-        if libc::gethostname(h.as_mut_ptr() as *mut libc::c_char, h.len()) == 0 {
-            crate::strings::from_ansi(h.as_ptr())
-        } else {
-            "localhost".to_string()
-        }
-    } else {
-        crate::strings::from_ansi(name)
-    };
+    store_lookup(lookup_host_name(crate::strings::from_ansi_opt(name)))
+}
+
+unsafe fn lookup_host_name(name: Option<String>) -> Result<LookupRecord, u32> {
+    let computer = crate::config::app_config().computer_name;
+    let query = name.unwrap_or_default();
+    if query.is_empty() || query.trim_end_matches('.').eq_ignore_ascii_case(&computer) {
+        let addresses: Vec<_> = super::iphlpapi::local_addresses().into_iter().filter_map(|(ip, _)| {
+            if let std::net::IpAddr::V4(v4) = ip { Some(v4.octets()) } else { None }
+        }).collect();
+        if addresses.is_empty() { return Err(WSANO_DATA); }
+        return Ok(LookupRecord { name: computer, aliases: Vec::new(), value: LookupValue::Host(addresses) });
+    }
     if let Ok(ip) = query.parse::<Ipv4Addr>() {
-        return store_tls_hostent(&query, vec![ip.octets()]);
+        return Ok(LookupRecord { name: query, aliases: vec![], value: LookupValue::Host(vec![ip.octets()]) });
     }
     let Ok(c_host) = CString::new(query.as_str()) else {
-        return err(WSAHOST_NOT_FOUND, std::ptr::null_mut());
+        return Err(WSAHOST_NOT_FOUND);
     };
     let mut hints: libc::addrinfo = std::mem::zeroed();
     hints.ai_family = libc::AF_INET;
@@ -1360,7 +1644,7 @@ pub unsafe extern "win64" fn gethostbyname(name: LPCSTR) -> *mut c_void {
     let mut res: *mut libc::addrinfo = std::ptr::null_mut();
     let rc = libc::getaddrinfo(c_host.as_ptr(), std::ptr::null(), &hints, &mut res);
     if rc != 0 || res.is_null() {
-        return err(WSAHOST_NOT_FOUND, std::ptr::null_mut());
+        return Err(WSAHOST_NOT_FOUND);
     }
     let mut canon = query.clone();
     let mut addrs: Vec<[u8; 4]> = Vec::new();
@@ -1381,9 +1665,9 @@ pub unsafe extern "win64" fn gethostbyname(name: LPCSTR) -> *mut c_void {
     }
     libc::freeaddrinfo(res);
     if addrs.is_empty() {
-        return err(WSANO_DATA, std::ptr::null_mut());
+        return Err(WSANO_DATA);
     }
-    store_tls_hostent(&canon, addrs)
+    Ok(LookupRecord { name: canon, aliases: vec![], value: LookupValue::Host(addrs) })
 }
 
 pub unsafe extern "win64" fn gethostbyaddr(addr: *const u8, len: i32, ty: i32) -> *mut c_void {
@@ -1393,12 +1677,16 @@ pub unsafe extern "win64" fn gethostbyaddr(addr: *const u8, len: i32, ty: i32) -
     if ty != AF_INET as i32 || len != 4 {
         return err(WSAEAFNOSUPPORT, std::ptr::null_mut());
     }
-    let octets = [
-        addr.read_unaligned(),
-        addr.add(1).read_unaligned(),
-        addr.add(2).read_unaligned(),
-        addr.add(3).read_unaligned(),
-    ];
+    store_lookup(lookup_host_addr(addr.cast::<[u8; 4]>().read_unaligned()))
+}
+
+unsafe fn lookup_host_addr(octets: [u8; 4]) -> Result<LookupRecord, u32> {
+    if octets[0] != 127 && super::iphlpapi::local_addresses().iter().any(|(ip, _)| *ip == std::net::IpAddr::from(octets)) {
+        return Ok(LookupRecord {
+            name: crate::config::app_config().computer_name,
+            aliases: Vec::new(), value: LookupValue::Host(vec![octets]),
+        });
+    }
     let mut sin: libc::sockaddr_in = std::mem::zeroed();
     sin.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
     sin.sin_family = libc::AF_INET as libc::sa_family_t;
@@ -1418,82 +1706,94 @@ pub unsafe extern "win64" fn gethostbyaddr(addr: *const u8, len: i32, ty: i32) -
     } else {
         Ipv4Addr::from(octets).to_string()
     };
-    store_tls_hostent(&host_name, vec![octets])
+    Ok(LookupRecord { name: host_name, aliases: vec![], value: LookupValue::Host(vec![octets]) })
+}
+
+// Windows' default protocol database, as exercised by Wine's
+// dlls/ws2_32/tests/protocol.c. Darwin assigns other canonical names to
+// e.g. IPv6-ICMP and exposes additional numbers Windows leaves undefined.
+const PROTOCOLS: &[(i16, &str)] = &[
+    (0, "IP"), (1, "ICMP"), (3, "GGP"), (6, "TCP"), (8, "EGP"), (12, "PUP"),
+    (17, "UDP"), (20, "HMP"), (22, "XNS-IDP"), (27, "RDP"), (41, "IPv6"),
+    (43, "IPv6-Route"), (44, "IPv6-Frag"), (50, "ESP"), (51, "AH"),
+    (58, "IPv6-ICMP"), (59, "IPv6-NoNxt"), (60, "IPv6-Opts"), (66, "RVD"),
+];
+
+fn lookup_protocol(name: Option<&str>, number: i32) -> Result<LookupRecord, u32> {
+    let &(id, alias) = PROTOCOLS.iter().find(|&&(id, alias)| match name {
+        Some(name) => alias.eq_ignore_ascii_case(name) || (id == 58 && name.eq_ignore_ascii_case("icmpv6")),
+        None => i32::from(id) == number,
+    }).ok_or(WSANO_DATA)?;
+    Ok(LookupRecord {
+        name: alias.to_ascii_lowercase(),
+        aliases: vec![alias.to_owned()],
+        value: LookupValue::Protocol(id),
+    })
 }
 
 pub unsafe extern "win64" fn getprotobyname(name: LPCSTR) -> *mut c_void {
     if name.is_null() {
         return err(WSAEFAULT, std::ptr::null_mut());
     }
-    let query = crate::strings::from_ansi(name);
-    let Ok(c_name) = CString::new(query.as_str()) else {
-        return err(WSANO_DATA, std::ptr::null_mut());
-    };
-    let pe = libc::getprotobyname(c_name.as_ptr());
-    let (pname, aliases, proto_num): (String, Vec<String>, i16) = if !pe.is_null() {
-        let p = &*pe;
-        let pn = if p.p_name.is_null() {
-            query.clone()
+    store_lookup(lookup_protocol(Some(&crate::strings::from_ansi(name)), 0))
+}
+
+pub unsafe extern "win64" fn getprotobynumber(number: i32) -> *mut c_void {
+    store_lookup(lookup_protocol(None, number))
+}
+
+fn lookup_service(name: Option<&str>, port: i32, proto: Option<&str>) -> Result<LookupRecord, u32> {
+    // NetDB owns the native result. Take a snapshot before the next call
+    // can recycle it. Keep the port in network byte order in both directions.
+    static NETDB: Mutex<()> = Mutex::new(());
+    let proto = proto.map(|s| CString::new(s.to_ascii_lowercase())).transpose().map_err(|_| WSANO_DATA)?;
+    let proto_ptr = proto.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    let _guard = NETDB.lock().unwrap();
+    unsafe {
+        let service = if let Some(name) = name {
+            let name = CString::new(name.to_ascii_lowercase()).map_err(|_| WSANO_DATA)?;
+            libc::getservbyname(name.as_ptr(), proto_ptr)
         } else {
-            crate::strings::from_ansi(p.p_name as *const u8)
+            if !(i16::MIN as i32..=u16::MAX as i32).contains(&port) {
+                return Err(WSANO_DATA);
+            }
+            libc::getservbyport(port as u16 as i32, proto_ptr)
         };
-        let mut als = Vec::new();
-        if !p.p_aliases.is_null() {
-            let mut idx = 0usize;
-            loop {
-                let ap = p.p_aliases.add(idx).read_unaligned();
-                if ap.is_null() {
-                    break;
-                }
-                als.push(crate::strings::from_ansi(ap as *const u8));
-                idx += 1;
-                if idx >= 32 {
-                    break;
-                }
+        let entry = service.as_ref().ok_or(WSANO_DATA)?;
+        if entry.s_name.is_null() || entry.s_proto.is_null() {
+            return Err(WSANO_DATA);
+        }
+        let mut aliases = Vec::new();
+        let mut next = entry.s_aliases;
+        if !next.is_null() {
+            while !next.read().is_null() {
+                aliases.push(crate::strings::from_ansi(next.read().cast()));
+                next = next.add(1);
             }
         }
-        (pn, als, p.p_proto as i16)
-    } else {
-        match query.to_ascii_lowercase().as_str() {
-            "ip" => ("ip".into(), vec!["IP".into()], 0),
-            "icmp" => ("icmp".into(), vec!["ICMP".into()], 1),
-            "tcp" => ("tcp".into(), vec!["TCP".into()], 6),
-            "udp" => ("udp".into(), vec!["UDP".into()], 17),
-            "ipv6" => ("ipv6".into(), vec!["IPV6".into()], 41),
-            "icmpv6" => ("icmpv6".into(), vec!["ICMPV6".into()], 58),
-            _ => return err(WSANO_DATA, std::ptr::null_mut()),
-        }
-    };
-    TLS_PROTOENT.with(|cell| {
-        let mut name_bytes = pname.into_bytes();
-        name_bytes.push(0);
-        let mut alias_bufs: Vec<Vec<u8>> = aliases
-            .into_iter()
-            .map(|a| {
-                let mut v = a.into_bytes();
-                v.push(0);
-                v
-            })
-            .collect();
-        let mut alias_ptrs: Vec<*mut u8> = alias_bufs.iter_mut().map(|v| v.as_mut_ptr()).collect();
-        alias_ptrs.push(std::ptr::null_mut());
-        let mut buf = ThreadProtoentBuf {
-            protoent: Box::new(WinProtoent {
-                p_name: std::ptr::null_mut(),
-                p_aliases: std::ptr::null_mut(),
-                p_proto: proto_num,
-                _pad: [0; 6],
-            }),
-            name: name_bytes,
-            alias_bufs,
-            alias_ptrs,
-        };
-        buf.protoent.p_name = buf.name.as_mut_ptr();
-        buf.protoent.p_aliases = buf.alias_ptrs.as_mut_ptr();
-        let ptr = (&mut *buf.protoent) as *mut WinProtoent as *mut c_void;
-        *cell.borrow_mut() = Some(buf);
-        ptr
-    })
+        Ok(LookupRecord {
+            name: crate::strings::from_ansi(entry.s_name.cast()),
+            aliases,
+            value: LookupValue::Service {
+                proto: crate::strings::from_ansi(entry.s_proto.cast()),
+                port: entry.s_port as u16,
+            },
+        })
+    }
+}
+
+pub unsafe extern "win64" fn getservbyname(name: LPCSTR, proto: LPCSTR) -> *mut c_void {
+    if name.is_null() {
+        return err(WSAEFAULT, std::ptr::null_mut());
+    }
+    let name = crate::strings::from_ansi(name);
+    let proto = crate::strings::from_ansi_opt(proto);
+    store_lookup(lookup_service(Some(&name), 0, proto.as_deref()))
+}
+
+pub unsafe extern "win64" fn getservbyport(port: i32, proto: LPCSTR) -> *mut c_void {
+    let proto = crate::strings::from_ansi_opt(proto);
+    store_lookup(lookup_service(None, port, proto.as_deref()))
 }
 
 // --------------------------------------------------------------- sockets
@@ -1533,7 +1833,27 @@ pub unsafe extern "win64" fn WSASocketW(
     let s = if let Some(s) = try_open_duplicated_socket(info) {
         s
     } else {
-        socket(af, ty, proto)
+        // The A/W variants have identical scalar fields. Only the text
+        // after byte 116 differs. FROM_PROTOCOL_INFO and zero select the
+        // provider's values independently for family, type and protocol.
+        let field = |value: i32, offset: usize| {
+            if !info.is_null() && matches!(value, 0 | -1) {
+                info.cast::<u8>().add(offset).cast::<i32>().read_unaligned()
+            } else {
+                value
+            }
+        };
+        let af = field(af, 76);
+        let ty = field(ty, 88);
+        let proto = field(proto, 92);
+        if af == 0 && proto == 0 {
+            return err(WSAEINVAL, INVALID_SOCKET);
+        }
+        if let Some(provider) = find_socket_protocol(af, ty, proto) {
+            socket(provider.family, provider.sock_type, provider.protocol)
+        } else {
+            socket(af, ty, proto)
+        }
     };
     if s != INVALID_SOCKET && (flags & WSA_FLAG_NO_HANDLE_INHERIT) != 0 {
         set_socket_handle_flags(s as HANDLE, crate::handles::HANDLE_FLAG_INHERIT, 0);
@@ -1546,18 +1866,10 @@ pub unsafe extern "win64" fn WSASocketA(
     ty: i32,
     proto: i32,
     info: *const c_void,
-    _g: u32,
+    group: u32,
     flags: u32,
 ) -> usize {
-    let s = if let Some(s) = try_open_duplicated_socket(info) {
-        s
-    } else {
-        socket(af, ty, proto)
-    };
-    if s != INVALID_SOCKET && (flags & WSA_FLAG_NO_HANDLE_INHERIT) != 0 {
-        set_socket_handle_flags(s as HANDLE, crate::handles::HANDLE_FLAG_INHERIT, 0);
-    }
-    s
+    WSASocketW(af, ty, proto, info, group, flags)
 }
 
 unsafe fn duplicate_socket_into_info(s: usize, pid: u32, info: *mut u8, struct_len: usize) -> i32 {
@@ -1575,18 +1887,13 @@ unsafe fn duplicate_socket_into_info(s: usize, pid: u32, info: *mut u8, struct_l
         log::debug!("WSADuplicateSocket: cross-process target pid={pid} unsupported -> WSAEOPNOTSUPP");
         return err(WSAEOPNOTSUPP, SOCKET_ERROR);
     }
+    let Some(provider) = socket_protocol(&meta) else {
+        return err(WSAEPROTONOSUPPORT, SOCKET_ERROR);
+    };
     let dup_fd = libc::dup(meta.fd);
     if dup_fd < 0 {
         return err(last_errno_wsa(), SOCKET_ERROR);
     }
-    let mut sa: libc::sockaddr_storage = std::mem::zeroed();
-    let mut slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    let win_af = if libc::getsockname(dup_fd, &mut sa as *mut _ as *mut libc::sockaddr, &mut slen) == 0 {
-        posix_af_to_win(sa.ss_family as i32) as i32
-    } else {
-        AF_INET as i32
-    };
-    let proto = if meta.sock_type == libc::SOCK_DGRAM { libc::IPPROTO_UDP } else { libc::IPPROTO_TCP };
     let seq = NEXT_DUP_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xFFFF;
     let token = DUP_SOCK_MAGIC_MASK | seq.max(1);
     DUP_SOCKETS
@@ -1605,12 +1912,7 @@ unsafe fn duplicate_socket_into_info(s: usize, pid: u32, info: *mut u8, struct_l
             ),
         );
 
-    std::ptr::write_bytes(info, 0, struct_len);
-    (info.add(76) as *mut i32).write_unaligned(win_af); // iAddressFamily
-    (info.add(80) as *mut i32).write_unaligned(if win_af == AF_INET6 as i32 { 28 } else { 16 }); // iMaxSockAddr
-    (info.add(84) as *mut i32).write_unaligned(16); // iMinSockAddr
-    (info.add(88) as *mut i32).write_unaligned(meta.sock_type); // iSocketType
-    (info.add(92) as *mut i32).write_unaligned(proto); // iProtocol
+    provider.write_info(info, struct_len == WSA_PROTOCOL_INFOW_SIZE);
     (info.add(112) as *mut u32).write_unaligned(token); // dwProviderReserved
     0
 }
@@ -1994,15 +2296,37 @@ pub unsafe extern "win64" fn setsockopt(s: usize, level: i32, optname: i32, optv
 }
 
 pub unsafe extern "win64" fn getsockopt(s: usize, level: i32, optname: i32, optval: *mut u8, optlen: *mut i32) -> i32 {
-    let Some(fd) = lookup_fd(s) else {
+    let Some(meta) = lookup_meta(s) else {
         return err(WSAENOTSOCK, SOCKET_ERROR);
     };
+    let fd = meta.fd;
+    if level == 0xffff && matches!(optname, 0x2004 | 0x2005) && !optlen.is_null() {
+        let wide = optname == 0x2005; // SO_PROTOCOL_INFOA / SO_PROTOCOL_INFOW
+        let bytes = protocol_info_size(wide) as i32;
+        if optval.is_null() || optlen.read_unaligned() < bytes {
+            optlen.write_unaligned(bytes);
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
+        let Some(provider) = socket_protocol(&meta) else {
+            return err(WSAEPROTONOSUPPORT, SOCKET_ERROR);
+        };
+        provider.write_info(optval, wide);
+        return 0;
+    }
     if optval.is_null() || optlen.is_null() {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
     let avail = std::ptr::read_unaligned(optlen);
     if avail <= 0 {
         return err(WSAEFAULT, SOCKET_ERROR);
+    }
+    if level == 0xffff && optname == 0x2003 { // SO_MAX_MSG_SIZE
+        if avail < 4 {
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
+        optval.cast::<u32>().write_unaligned(65507);
+        optlen.write_unaligned(4);
+        return 0;
     }
     // Windows SO_DONTLINGER (~SO_LINGER = -129): logical inverse of SO_LINGER.l_onoff.
     if level == 0xFFFF && (optname == !0x0080i32 || optname == 0xFF7F) {
@@ -2411,6 +2735,182 @@ unsafe fn wsa_ioctl_routing_interface_query(
     0
 }
 
+// mstcpip.h, secure-socket controls shared by WSAIoctl and fwpuclnt.
+// The guest POSIX socket provider has no Windows IPsec policy or peer-token
+// provider. Its default security query can still report that neither a
+// protected connection nor an authenticated identity was established.
+pub(super) const SIO_SET_SECURITY: u32 = 0x9800_00c8;
+pub(super) const SIO_QUERY_SECURITY: u32 = 0xd800_00c9;
+pub(super) const SIO_SET_PEER_TARGET_NAME: u32 = 0x9800_00ca;
+pub(super) const SIO_DELETE_PEER_TARGET_NAME: u32 = 0x9800_00cb;
+
+unsafe fn security_peer_address(peer: *const u8, len: u32) -> Result<usize, u32> {
+    if peer.is_null() {
+        return Err(WSAEFAULT);
+    }
+    if len < 2 {
+        return Err(WSAEMSGSIZE);
+    }
+    let required = match peer.cast::<u16>().read_unaligned() {
+        AF_INET => 16,
+        AF_INET6 => 28,
+        _ => return Err(WSAEAFNOSUPPORT),
+    };
+    if len < required {
+        return Err(WSAEMSGSIZE);
+    }
+    Ok(required as usize)
+}
+
+pub(super) unsafe fn socket_peer_token(s: usize, peer: *const u8, len: u32) -> i32 {
+    let Some(meta) = lookup_meta(s) else {
+        return err(WSAENOTSOCK, SOCKET_ERROR);
+    };
+    if meta.guest_nonblocking {
+        return err(WSAEINVAL, SOCKET_ERROR);
+    }
+    // A TCP connection identifies the peer. UDP needs an explicit address.
+    // Request TOKEN_IMPERSONATE from the same provider as WSAQuerySocketSecurity.
+    let mut template = [0u8; 144];
+    if meta.sock_type == libc::SOCK_DGRAM {
+        let n = match security_peer_address(peer, len) {
+            Ok(n) => n,
+            Err(code) => return err(code, SOCKET_ERROR),
+        };
+        std::ptr::copy_nonoverlapping(peer, template.as_mut_ptr().add(8), n);
+    }
+    template[136..140].copy_from_slice(&4u32.to_ne_bytes());
+    let mut info = [0u8; 24];
+    let mut count = 0;
+    let rc = WSAIoctl(
+        s, SIO_QUERY_SECURITY, template.as_mut_ptr().cast(), template.len() as u32,
+        info.as_mut_ptr().cast(), info.len() as u32, &mut count,
+        std::ptr::null_mut(), std::ptr::null_mut(),
+    );
+    if rc == SOCKET_ERROR {
+        return rc;
+    }
+    // A successful flags-only query cannot authorize impersonation.
+    err(WSAEACCES, SOCKET_ERROR)
+}
+
+unsafe fn security_ioctl(
+    meta: &SocketMeta,
+    control: u32,
+    input: *const u8,
+    len: u32,
+    output: *mut u8,
+    capacity: u32,
+    transferred: &mut u32,
+) -> Result<(), u32> {
+    if !matches!(meta.family, libc::AF_INET | libc::AF_INET6)
+        || !matches!(meta.sock_type, libc::SOCK_STREAM | libc::SOCK_DGRAM)
+    {
+        return Err(WSAEINVAL);
+    }
+    let datagram = meta.sock_type == libc::SOCK_DGRAM;
+    match control {
+        SIO_SET_SECURITY => {
+            if meta.connected {
+                return Err(WSAEISCONN);
+            }
+            if meta.bound {
+                return Err(WSAEINVAL);
+            }
+            // NULL requests default protection. Validate only the common
+            // header here, never read provider-specific credential material.
+            if !input.is_null() {
+                if len < 8 {
+                    return Err(WSAEMSGSIZE);
+                }
+                let protocol = input.cast::<u32>().read_unaligned();
+                let flags = input.add(4).cast::<u32>().read_unaligned();
+                if protocol >= 3 || flags & !3 != 0 {
+                    return Err(WSAEINVAL);
+                }
+            }
+        }
+        SIO_SET_PEER_TARGET_NAME => {
+            if input.is_null() {
+                return Err(WSAEFAULT);
+            }
+            if meta.connected {
+                return Err(WSAEISCONN);
+            }
+            // SOCKET_PEER_TARGET_NAME ends in a counted UTF-16 string.
+            if len < 140 {
+                return Err(WSAEMSGSIZE);
+            }
+            let bytes = input.add(136).cast::<u32>().read_unaligned();
+            if bytes > len - 140 {
+                return Err(WSAEMSGSIZE);
+            }
+            if input.cast::<u32>().read_unaligned() >= 3 || bytes & 1 != 0 {
+                return Err(WSAEINVAL);
+            }
+            if datagram {
+                let addr = input.add(8);
+                let empty = match addr.cast::<u16>().read_unaligned() {
+                    AF_INET => addr.add(4).cast::<u32>().read_unaligned() == 0,
+                    AF_INET6 => addr.add(8).cast::<[u8; 16]>().read_unaligned() == [0; 16],
+                    _ => return Err(WSAEINVAL),
+                };
+                if empty && addr.add(2).cast::<u16>().read_unaligned() == 0 {
+                    return Err(WSAEINVAL);
+                }
+            }
+        }
+        SIO_DELETE_PEER_TARGET_NAME => {
+            security_peer_address(input, len)?;
+        }
+        SIO_QUERY_SECURITY => {
+            // SOCKET_SECURITY_QUERY_TEMPLATE has 8-byte alignment. A null
+            // template is equivalent to a zeroed one for TCP only.
+            let (protocol, token_mask) = if input.is_null() {
+                if datagram {
+                    return Err(if len < 144 { WSAEMSGSIZE } else { WSAEFAULT });
+                }
+                (0, 0)
+            } else {
+                if len < 144 {
+                    return Err(WSAEMSGSIZE);
+                }
+                let protocol = input.cast::<u32>().read_unaligned();
+                if protocol >= 3 {
+                    return Err(WSAEINVAL);
+                }
+                if datagram {
+                    let peer = input.add(8);
+                    security_peer_address(peer, 128)?;
+                    if peer.cast::<u16>().read_unaligned() != posix_af_to_win(meta.family) {
+                        return Err(WSAEAFNOSUPPORT);
+                    }
+                    if peer.add(2).cast::<u16>().read_unaligned() == 0 {
+                        return Err(WSAEINVAL);
+                    }
+                }
+                (protocol, input.add(136).cast::<u32>().read_unaligned())
+            };
+            if !datagram && !meta.connected {
+                return Err(WSAENOTCONN);
+            }
+            if protocol == 0 && token_mask == 0 {
+                // SOCKET_SECURITY_QUERY_INFO has two DWORDs followed by
+                // two UINT64 token handles. No SECURED or ENCRYPTED bit.
+                *transferred = 24;
+                if output.is_null() || capacity < *transferred {
+                    return Err(WSAEMSGSIZE);
+                }
+                output.cast::<[u8; 24]>().write_unaligned([0; 24]);
+                return Ok(());
+            }
+        }
+        _ => return Err(WSAEINVAL),
+    }
+    log::debug!("WSAIoctl: POSIX provider has no socket IPsec or peer token support ({control:#x})");
+    Err(WSAEOPNOTSUPP)
+}
+
 pub unsafe extern "win64" fn WSAIoctl(
     s: usize,
     io_control_code: u32,
@@ -2442,6 +2942,17 @@ pub unsafe extern "win64" fn WSAIoctl(
     }
     let mut transferred = 0;
     let rc = match io_control_code {
+        SIO_SET_SECURITY | SIO_QUERY_SECURITY | SIO_SET_PEER_TARGET_NAME | SIO_DELETE_PEER_TARGET_NAME => {
+            if let Err(code) = security_ioctl(
+                &meta, io_control_code, in_buf.cast(), in_len, out_buf.cast(), out_len, &mut transferred,
+            ) {
+                if !bytes_returned.is_null() {
+                    bytes_returned.write_unaligned(transferred);
+                }
+                return err(code, SOCKET_ERROR);
+            }
+            0
+        }
         SIO_GET_EXTENSION_FUNCTION_POINTER => {
             if in_buf.is_null() || in_len < 16 || out_buf.is_null() || out_len < 8 {
                 return err(WSAEFAULT, SOCKET_ERROR);
@@ -4244,6 +4755,71 @@ pub unsafe extern "win64" fn WSASendDisconnect(s: usize, _lp_outbound_disconnect
     shutdown(s, 1)
 }
 
+// Wine 12.0-rc2 dlls/ws2_32/socket.c supported_protocols. Advertise only
+// the TCP and UDP providers backed by this runtime. Catalog ID 1003 is
+// reserved for RAW/IP in Windows and must not be reused for TCP/IPv6.
+struct SocketProtocol {
+    family: i32,
+    sock_type: i32,
+    protocol: i32,
+    catalog: u32,
+    name: &'static str,
+}
+
+const SOCKET_PROTOCOLS: &[SocketProtocol] = &[
+    SocketProtocol { family: AF_INET as i32, sock_type: libc::SOCK_STREAM, protocol: libc::IPPROTO_TCP, catalog: 1001, name: "TCP/IP" },
+    SocketProtocol { family: AF_INET as i32, sock_type: libc::SOCK_DGRAM, protocol: libc::IPPROTO_UDP, catalog: 1002, name: "UDP/IP" },
+    SocketProtocol { family: AF_INET6 as i32, sock_type: libc::SOCK_STREAM, protocol: libc::IPPROTO_TCP, catalog: 1004, name: "TCP/IPv6" },
+    SocketProtocol { family: AF_INET6 as i32, sock_type: libc::SOCK_DGRAM, protocol: libc::IPPROTO_UDP, catalog: 1005, name: "UDP/IPv6" },
+];
+
+const WSA_PROTOCOL_INFOW_SIZE: usize = 628;
+
+fn protocol_info_size(wide: bool) -> usize {
+    if wide { WSA_PROTOCOL_INFOW_SIZE } else { 372 }
+}
+
+fn find_socket_protocol(family: i32, sock_type: i32, protocol: i32) -> Option<&'static SocketProtocol> {
+    SOCKET_PROTOCOLS.iter().find(|p| {
+        (family == 0 || p.family == family) && (sock_type == 0 || p.sock_type == sock_type)
+            && (protocol == 0 || p.protocol == protocol)
+    })
+}
+
+fn socket_protocol(meta: &SocketMeta) -> Option<&'static SocketProtocol> {
+    find_socket_protocol(posix_af_to_win(meta.family) as i32, meta.sock_type, meta.protocol)
+}
+
+impl SocketProtocol {
+    unsafe fn write_info(&self, dst: *mut u8, wide: bool) {
+        let udp = self.sock_type == libc::SOCK_DGRAM;
+        let (provider, sockaddr_size) = if self.family == AF_INET as i32 {
+            (crate::com::guid("e70f1aa0-ab8b-11cf-8ca3-00805f48a192"), 16)
+        } else {
+            (crate::com::guid("f9eab0c0-26d4-11d0-bbbf-00aa006c34e4"), 28)
+        };
+        dst.write_bytes(0, protocol_info_size(wide));
+        let put = |offset: usize, value: u32| dst.add(offset).cast::<u32>().write_unaligned(value);
+        put(0, if udp { 0x0002_0609 } else { 0x0002_0066 }); // dwServiceFlags1
+        put(16, 8); // PFL_MATCHES_PROTOCOL_ZERO
+        dst.add(20).cast::<crate::com::Guid>().write_unaligned(provider);
+        put(36, self.catalog);
+        put(40, 1); // ProtocolChain.ChainLen = BASE_PROTOCOL
+        put(72, 2); // iVersion
+        put(76, self.family as u32);
+        put(80, sockaddr_size);
+        put(84, sockaddr_size);
+        put(88, self.sock_type as u32);
+        put(92, self.protocol as u32);
+        put(108, if udp { 0xffbb } else { 0 }); // dwMessageSize
+        if wide {
+            crate::strings::write_wide_z(dst.add(116).cast(), 256, self.name);
+        } else {
+            crate::strings::write_ansi_z(dst.add(116), 256, self.name);
+        }
+    }
+}
+
 unsafe fn enum_protocols_impl(
     lpi_protocols: *const i32,
     buf: *mut u8,
@@ -4253,65 +4829,31 @@ unsafe fn enum_protocols_impl(
     if lpdw_buffer_length.is_null() {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
-    // Standard Windows Winsock2 TCP/UDP IPv4/IPv6 providers.
-    const ENTRIES: &[(u32, i32, i32, i32, i32, i32, &str)] = &[
-        // (service_flags1, af, max_sa, min_sa, sock_type, proto, name)
-        (0x0002_0066, AF_INET as i32, 16, 16, libc::SOCK_STREAM, libc::IPPROTO_TCP, "MSAFD Tcpip [TCP/IP]"),
-        (0x0002_0209, AF_INET as i32, 16, 16, libc::SOCK_DGRAM, libc::IPPROTO_UDP, "MSAFD Tcpip [UDP/IP]"),
-        (0x0002_0066, AF_INET6 as i32, 28, 28, libc::SOCK_STREAM, libc::IPPROTO_TCP, "MSAFD Tcpip [TCP/IPv6]"),
-        (0x0002_0209, AF_INET6 as i32, 28, 28, libc::SOCK_DGRAM, libc::IPPROTO_UDP, "MSAFD Tcpip [UDP/IPv6]"),
-    ];
-    let mut filter: Vec<i32> = Vec::new();
+    let mut filter = [lpi_protocols.is_null(); 2];
     if !lpi_protocols.is_null() {
-        let mut i = 0usize;
-        while i < 64 {
-            let p = lpi_protocols.add(i).read_unaligned();
-            if p == 0 {
-                break;
+        let mut ptr = lpi_protocols;
+        loop {
+            match ptr.read_unaligned() {
+                0 => break,
+                libc::IPPROTO_TCP => filter[0] = true,
+                libc::IPPROTO_UDP => filter[1] = true,
+                _ => {}
             }
-            filter.push(p);
-            i += 1;
+            ptr = ptr.add(1);
         }
     }
-    let matched: Vec<_> = ENTRIES
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| filter.is_empty() || filter.contains(&e.5))
-        .collect();
-    let entry_size: usize = if wide { 628 } else { 372 };
-    let needed = (matched.len() * entry_size) as u32;
-    let avail = lpdw_buffer_length.read_unaligned();
-    if buf.is_null() || avail < needed {
+    let matched = SOCKET_PROTOCOLS.iter().filter(|p| filter[usize::from(p.protocol == libc::IPPROTO_UDP)]);
+    let count = matched.clone().count();
+    let stride = protocol_info_size(wide);
+    let needed = (count * stride) as u32;
+    if buf.is_null() || lpdw_buffer_length.read_unaligned() < needed {
         lpdw_buffer_length.write_unaligned(needed);
         return err(WSAENOBUFS, SOCKET_ERROR);
     }
-    for (idx, (cat_idx, &(flags1, af, max_sa, min_sa, stype, proto, name))) in matched.iter().enumerate() {
-        let dst = buf.add(idx * entry_size);
-        std::ptr::write_bytes(dst, 0, entry_size);
-        (dst.add(0) as *mut u32).write_unaligned(flags1);          // dwServiceFlags1
-        (dst.add(36) as *mut u32).write_unaligned(1001 + *cat_idx as u32); // dwCatalogEntryId
-        (dst.add(40) as *mut i32).write_unaligned(1);              // ProtocolChain.ChainLen = BASE_PROTOCOL
-        (dst.add(72) as *mut i32).write_unaligned(2);              // iVersion
-        (dst.add(76) as *mut i32).write_unaligned(af);             // iAddressFamily
-        (dst.add(80) as *mut i32).write_unaligned(max_sa);         // iMaxSockAddr
-        (dst.add(84) as *mut i32).write_unaligned(min_sa);         // iMinSockAddr
-        (dst.add(88) as *mut i32).write_unaligned(stype);          // iSocketType
-        (dst.add(92) as *mut i32).write_unaligned(proto);          // iProtocol
-        (dst.add(100) as *mut i32).write_unaligned(1);             // iNetworkByteOrder = LITTLEENDIAN
-        (dst.add(104) as *mut i32).write_unaligned(0);             // iSecurityScheme
-        (dst.add(108) as *mut u32).write_unaligned(if stype == libc::SOCK_DGRAM { 65507 } else { 0 }); // dwMessageSize
-        // szProtocol starts at offset 116 (256 chars: u8 for A, u16 for W).
-        if wide {
-            crate::strings::write_wide_trunc(name, dst.add(116) as *mut u16, 256);
-        } else {
-            let bytes = name.as_bytes();
-            let n = bytes.len().min(255);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(116), n);
-            *dst.add(116 + n) = 0;
-        }
+    for (index, provider) in matched.enumerate() {
+        provider.write_info(buf.add(index * stride), wide);
     }
-    lpdw_buffer_length.write_unaligned(needed);
-    matched.len() as i32
+    count as i32
 }
 
 pub unsafe extern "win64" fn WSAEnumProtocolsA(
@@ -4328,6 +4870,33 @@ pub unsafe extern "win64" fn WSAEnumProtocolsW(
     lpdw_buffer_length: *mut u32,
 ) -> i32 {
     enum_protocols_impl(lpi_protocols, lp_protocol_buffer, lpdw_buffer_length, true)
+}
+
+/// The 32-bit provider catalog exposed by this runtime has the same TCP
+/// and UDP protocols. WSAPROTOCOL_INFOW has no pointer-sized fields.
+pub unsafe extern "win64" fn WSCEnumProtocols(
+    protocols: *const i32,
+    buffer: *mut u8,
+    length: *mut u32,
+    error: *mut i32,
+) -> i32 {
+    if error.is_null() {
+        return err(WSAEFAULT, SOCKET_ERROR);
+    }
+    let count = WSAEnumProtocolsW(protocols, buffer, length);
+    if count == SOCKET_ERROR {
+        error.write_unaligned(WSAGetLastError());
+    }
+    count
+}
+
+pub unsafe extern "win64" fn WSCEnumProtocols32(
+    protocols: *const i32,
+    buffer: *mut u8,
+    length: *mut u32,
+    error: *mut i32,
+) -> i32 {
+    WSCEnumProtocols(protocols, buffer, length, error)
 }
 
 /// Win64 `WSAMSG` (56 bytes).
@@ -5114,7 +5683,6 @@ pub unsafe extern "win64" fn WSASendMsg(
 
 /// Outstanding async Winsock 1.1 lookup task registry for `WSACancelAsyncRequest`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 enum AsyncTaskState {
     Pending,
     Completed,
@@ -5122,6 +5690,164 @@ enum AsyncTaskState {
 
 static ASYNC_TASKS: LazyLock<Mutex<HashMap<usize, AsyncTaskState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct AsyncLookup {
+    handle: usize,
+    hwnd: usize,
+    tid: u32,
+    msg: u32,
+    buffer: usize,
+    capacity: i32,
+    resolve: Box<dyn FnOnce() -> Result<LookupRecord, u32> + Send>,
+}
+
+/// WSAMAKEASYNCREPLY puts the required byte count in the low word and the
+/// Winsock error in the high word. Do not partially write a short buffer.
+unsafe fn pack_async_lookup(result: Result<LookupRecord, u32>, dst: *mut u8, capacity: i32) -> isize {
+    let (size, error) = match result {
+        Err(code) => (0, code),
+        Ok(record) => {
+            let len = record.packed_len();
+            if len > u16::MAX as usize || len > capacity.max(0) as usize {
+                (len.min(u16::MAX as usize), WSAENOBUFS)
+            } else if dst.is_null() {
+                (0, WSAEFAULT)
+            } else {
+                record.pack(dst);
+                (len, 0)
+            }
+        }
+    };
+    ((error << 16) | size as u32) as isize
+}
+
+fn run_async_lookup(job: AsyncLookup) {
+    if ASYNC_TASKS.lock().unwrap().get(&job.handle) != Some(&AsyncTaskState::Pending) {
+        return;
+    }
+    // The host lookup can block. Owned inputs and a second cancellation
+    // check keep the guest free to reuse both input and cancelled output.
+    let result = (job.resolve)();
+    let reply = {
+        let mut tasks = ASYNC_TASKS.lock().unwrap();
+        let Some(state @ AsyncTaskState::Pending) = tasks.get_mut(&job.handle) else {
+            return;
+        };
+        let reply = unsafe { pack_async_lookup(result, job.buffer as *mut u8, job.capacity) };
+        *state = AsyncTaskState::Completed;
+        reply
+    };
+    if job.hwnd == 0 {
+        // PostMessage(NULL) targets the initiating thread's message queue,
+        // never the private resolver thread.
+        unsafe { crate::user32::message::PostThreadMessageW(job.tid, job.msg, job.handle, reply) };
+    } else {
+        crate::user32::message::post_message(job.hwnd, job.msg, job.handle, reply);
+    }
+}
+
+fn submit_async_lookup(
+    hwnd: HWND, msg: u32, dst: LPSTR, capacity: i32,
+    resolve: impl FnOnce() -> Result<LookupRecord, u32> + Send + 'static,
+) -> HANDLE {
+    use std::sync::mpsc::{sync_channel, SyncSender};
+    static SENDER: Mutex<Option<SyncSender<AsyncLookup>>> = Mutex::new(None);
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0xdeae);
+    if STARTUPS.load(Ordering::Acquire) <= 0 {
+        return err(WSANOTINITIALISED, std::ptr::null_mut());
+    }
+    let tid = crate::teb::thread_id();
+    if hwnd.is_null() {
+        crate::user32::message::current_queue();
+    }
+    let mut sender = SENDER.lock().unwrap();
+    if sender.is_none() {
+        // Bound both worker count and queued input. Queue pressure fails
+        // with WSAEWOULDBLOCK, as does a failed thread-pool submission.
+        let (tx, rx) = sync_channel(64);
+        if std::thread::Builder::new().name("winsock-lookup".into()).spawn(move || {
+            for job in rx {
+                run_async_lookup(job);
+            }
+        }).is_err() {
+            return err(WSAEWOULDBLOCK, std::ptr::null_mut());
+        }
+        *sender = Some(tx);
+    }
+    let mut tasks = ASYNC_TASKS.lock().unwrap();
+    if STARTUPS.load(Ordering::Acquire) <= 0 {
+        return err(WSANOTINITIALISED, std::ptr::null_mut());
+    }
+    let handle = loop {
+        let key = NEXT.fetch_add(1, Ordering::Relaxed);
+        if key != 0 && !tasks.contains_key(&key) {
+            break key;
+        }
+    };
+    // Keep recent completions for WSAEALREADY without retaining every
+    // completed task in a long-running process.
+    tasks.retain(|&key, state| *state == AsyncTaskState::Pending || handle.wrapping_sub(key) < 256);
+    let job = AsyncLookup {
+        handle, hwnd: hwnd as usize, tid, msg, buffer: dst as usize,
+        capacity, resolve: Box::new(resolve),
+    };
+    tasks.insert(handle, AsyncTaskState::Pending);
+    if sender.as_ref().unwrap().try_send(job).is_err() {
+        tasks.remove(&handle);
+        return err(WSAEWOULDBLOCK, std::ptr::null_mut());
+    }
+    handle as HANDLE
+}
+
+pub unsafe extern "win64" fn WSAAsyncGetHostByAddr(
+    hwnd: HWND, msg: u32, addr: LPCSTR, len: i32, ty: i32, dst: LPSTR, capacity: i32,
+) -> HANDLE {
+    let input = if addr.is_null() {
+        Err(WSAEFAULT)
+    } else if ty != AF_INET as i32 || len != 4 {
+        Err(WSAEAFNOSUPPORT)
+    } else {
+        Ok(addr.cast::<[u8; 4]>().read_unaligned())
+    };
+    submit_async_lookup(hwnd, msg, dst, capacity, move || lookup_host_addr(input?))
+}
+
+pub unsafe extern "win64" fn WSAAsyncGetHostByName(
+    hwnd: HWND, msg: u32, name: LPCSTR, dst: LPSTR, capacity: i32,
+) -> HANDLE {
+    let name = crate::strings::from_ansi_opt(name);
+    submit_async_lookup(hwnd, msg, dst, capacity, move || lookup_host_name(name))
+}
+
+pub unsafe extern "win64" fn WSAAsyncGetProtoByNumber(
+    hwnd: HWND, msg: u32, number: i32, dst: LPSTR, capacity: i32,
+) -> HANDLE {
+    submit_async_lookup(hwnd, msg, dst, capacity, move || lookup_protocol(None, number))
+}
+
+pub unsafe extern "win64" fn WSAAsyncGetProtoByName(
+    hwnd: HWND, msg: u32, name: LPCSTR, dst: LPSTR, capacity: i32,
+) -> HANDLE {
+    let name = crate::strings::from_ansi_opt(name);
+    submit_async_lookup(hwnd, msg, dst, capacity, move || lookup_protocol(Some(name.as_deref().ok_or(WSAEFAULT)?), 0))
+}
+
+pub unsafe extern "win64" fn WSAAsyncGetServByPort(
+    hwnd: HWND, msg: u32, port: i32, proto: LPCSTR, dst: LPSTR, capacity: i32,
+) -> HANDLE {
+    let proto = crate::strings::from_ansi_opt(proto);
+    submit_async_lookup(hwnd, msg, dst, capacity, move || lookup_service(None, port, proto.as_deref()))
+}
+
+pub unsafe extern "win64" fn WSAAsyncGetServByName(
+    hwnd: HWND, msg: u32, name: LPCSTR, proto: LPCSTR, dst: LPSTR, capacity: i32,
+) -> HANDLE {
+    let name = crate::strings::from_ansi_opt(name);
+    let proto = crate::strings::from_ansi_opt(proto);
+    submit_async_lookup(hwnd, msg, dst, capacity, move || {
+        lookup_service(Some(name.as_deref().ok_or(WSAEFAULT)?), 0, proto.as_deref())
+    })
+}
 
 pub unsafe extern "win64" fn WSACancelAsyncRequest(h_async_task_handle: HANDLE) -> i32 {
     let key = h_async_task_handle as usize;
@@ -7967,6 +8693,227 @@ unsafe extern "win64" fn ext_transmit_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_hostname_and_empty_node_use_the_guest_identity_and_interface_addresses() {
+        unsafe {
+            let computer = crate::config::app_config().computer_name;
+            let mut ansi = [0xa5u8; 257];
+            let mut wide = [0xa5u8; 514];
+            assert_eq!(gethostname(ansi.as_mut_ptr(), computer.len() as i32), SOCKET_ERROR);
+            assert_eq!(ansi[0], 0xa5);
+            assert_eq!(gethostname(ansi.as_mut_ptr(), 256), 0);
+            assert_eq!(crate::strings::from_ansi(ansi.as_ptr()), computer);
+            let ptr = wide.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(GetHostNameW(ptr, 256), 0);
+            assert_eq!(crate::strings::from_wide(ptr), computer);
+            let local = lookup_host_name(None).unwrap();
+            assert_eq!(local.name, computer);
+            let LookupValue::Host(addresses) = local.value else { panic!("host record required") };
+            assert!(addresses.contains(&[127, 0, 0, 1]));
+            let hints = AddrInfoHints {
+                ai_flags: 2, ai_family: AF_INET as i32, ai_socktype: 1, ai_protocol: 6,
+            };
+            let empty = [0u16; 1];
+            for name in [ptr as *const u16, empty.as_ptr()] {
+                let mut result = std::ptr::null_mut();
+                assert_eq!(GetAddrInfoW(name, std::ptr::null(), (&hints as *const AddrInfoHints).cast(), &mut result), 0);
+                let mut row = result.cast::<WinAddrInfo>();
+                let canon = std::ptr::addr_of!((*row).ai_canonname).read_unaligned();
+                assert_eq!(crate::strings::from_wide(canon.cast()), computer);
+                let mut found = Vec::new();
+                while !row.is_null() {
+                    let info = row.read_unaligned();
+                    assert_eq!(info.ai_family, AF_INET as i32);
+                    found.push(info.ai_addr.add(4).cast::<[u8; 4]>().read_unaligned());
+                    row = info.ai_next;
+                }
+                assert_eq!(found, addresses);
+                FreeAddrInfoW(result);
+            }
+        }
+    }
+
+    #[test]
+    fn resolver_records_are_packed_in_unaligned_guest_storage() {
+        unsafe {
+            let record = LookupRecord {
+                name: "host".into(),
+                aliases: vec!["alias".into(), "second".into()],
+                value: LookupValue::Host(vec![[127, 0, 0, 1], [192, 0, 2, 3]]),
+            };
+            let len = record.packed_len();
+            let mut buf = vec![0xa5; len + 2];
+            let out = buf.as_mut_ptr().add(1);
+            record.pack(out);
+            let entry = out.cast::<WinHostent>().read_unaligned();
+            assert_eq!((entry.h_addrtype, entry.h_length), (2, 4));
+            assert_eq!(crate::strings::from_ansi(entry.h_name), "host");
+            assert_eq!(crate::strings::from_ansi(entry.h_aliases.add(1).read_unaligned()), "second");
+            assert!(entry.h_aliases.add(2).read_unaligned().is_null());
+            let second = entry.h_addr_list.add(1).read_unaligned();
+            assert_eq!(second.cast::<[u8; 4]>().read_unaligned(), [192, 0, 2, 3]);
+            assert!(entry.h_addr_list.add(2).read_unaligned().is_null());
+            assert_eq!((buf[0], buf[len + 1]), (0xa5, 0xa5));
+            let short = pack_async_lookup(Ok(record), out, len as i32 - 1) as u32;
+            assert_eq!((short & 0xffff, short >> 16), (len as u32, WSAENOBUFS));
+            let mut host = [0xa5u8; 514];
+            let dst = host.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(GetHostNameW(dst, 0), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+            assert_eq!(GetHostNameW(dst, 256), 0);
+            let mut ansi = [0u8; 256];
+            assert_eq!(gethostname(ansi.as_mut_ptr(), 256), 0);
+            assert_eq!(crate::strings::read_wide_z(dst, 256), crate::strings::from_ansi(ansi.as_ptr()));
+            assert_eq!((host[0], host[513]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn service_and_protocol_lookup_use_distinct_win64_tls_records() {
+        unsafe {
+            let ptr = getprotobynumber(58).cast::<WinProtoent>();
+            assert!(!ptr.is_null());
+            let entry = ptr.read_unaligned();
+            assert_eq!(entry.p_proto, 58);
+            assert_eq!(crate::strings::from_ansi(entry.p_name), "ipv6-icmp");
+            assert_eq!(crate::strings::from_ansi(entry.p_aliases.read_unaligned()), "IPv6-ICMP");
+            assert!(entry.p_aliases.add(1).read_unaligned().is_null());
+            let tcp = c"TCP".as_ptr().cast();
+            let service = getservbyname(c"HTTP".as_ptr().cast(), tcp).cast::<WinServent>();
+            assert!(!service.is_null());
+            let http = service.read_unaligned();
+            assert_eq!(http.s_port, 80u16.to_be());
+            assert_eq!(crate::strings::from_ansi(http.s_proto), "tcp");
+            let other = getservbyport(http.s_port as i32, tcp).cast::<WinServent>();
+            assert!(!other.is_null());
+            let reverse = other.read_unaligned();
+            assert_eq!(reverse.s_port, http.s_port);
+            assert_eq!(crate::strings::from_ansi(entry.p_name), "ipv6-icmp");
+            assert!(getprotobynumber(-1).is_null());
+            assert_eq!(WSAGetLastError(), WSANO_DATA as i32);
+            assert!(getservbyname(std::ptr::null(), std::ptr::null()).is_null());
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+        }
+    }
+
+    #[test]
+    fn provider_catalog_drives_socket_creation_and_protocol_info() {
+        unsafe {
+            let filter = [libc::IPPROTO_UDP, libc::IPPROTO_UDP, 0];
+            let mut args = [0xa5u8; 10];
+            let len = args.as_mut_ptr().add(1).cast::<u32>();
+            let error = args.as_mut_ptr().add(5).cast::<i32>();
+            len.write_unaligned(0);
+            assert_eq!(WSCEnumProtocols(filter.as_ptr(), std::ptr::null_mut(), len, error), SOCKET_ERROR);
+            assert_eq!(error.read_unaligned(), WSAENOBUFS as i32);
+            assert_eq!(len.read_unaligned(), 2 * 628);
+            let mut data = [0xa5u8; 2 * 628 + 2];
+            let info = data.as_mut_ptr().add(1);
+            assert_eq!(WSCEnumProtocols32(filter.as_ptr(), info, len, error), 2);
+            for (index, catalog, family) in [(0, 1002, 2), (1, 1005, 23)] {
+                let p = info.add(index * 628);
+                assert_eq!(p.add(36).cast::<u32>().read_unaligned(), catalog);
+                assert_eq!(p.add(76).cast::<u32>().read_unaligned(), family);
+                assert_eq!(p.add(92).cast::<i32>().read_unaligned(), libc::IPPROTO_UDP);
+            }
+            assert_eq!((data[0], data[1257]), (0xa5, 0xa5));
+            // An unbound socket is enough to verify the provider. No traffic.
+            let sock = WSASocketW(-1, -1, -1, info.cast(), 0, 0);
+            assert_ne!(sock, INVALID_SOCKET);
+            let mut out = [0xa5u8; 630];
+            let buf = out.as_mut_ptr().add(1);
+            let mut n = 627;
+            assert_eq!(getsockopt(sock, 0xffff, 0x2005, buf, &mut n), SOCKET_ERROR);
+            assert_eq!((n, WSAGetLastError()), (628, WSAEFAULT as i32));
+            assert_eq!(out, [0xa5; 630]);
+            assert_eq!(getsockopt(sock, 0xffff, 0x2005, buf, &mut n), 0);
+            assert_eq!(&out[1..629], &data[1..629]);
+            assert_eq!(getsockopt(sock, 0xffff, 0x2004, buf, &mut n), 0);
+            assert_eq!(crate::strings::from_ansi(buf.add(116)), "UDP/IP");
+            assert_eq!(getsockopt(sock, 0xffff, 0x2003, buf, &mut n), 0);
+            assert_eq!((buf.cast::<u32>().read_unaligned(), n), (65507, 4));
+            assert_eq!(closesocket(sock), 0);
+        }
+    }
+
+    #[test]
+    fn async_lookup_cancellation_between_resolution_and_packing_discards_output() {
+        unsafe {
+            let mut data = [0xa5u8; 64];
+            let handle = 0x4567;
+            ASYNC_TASKS.lock().unwrap().insert(handle, AsyncTaskState::Pending);
+            run_async_lookup(AsyncLookup {
+                handle, hwnd: 0, tid: crate::teb::thread_id(), msg: 0x8312,
+                buffer: data.as_mut_ptr() as usize, capacity: data.len() as i32,
+                resolve: Box::new(move || {
+                    assert_eq!(WSACancelAsyncRequest(handle as HANDLE), 0);
+                    lookup_protocol(None, 6)
+                }),
+            });
+            assert_eq!(data, [0xa5; 64]);
+            assert!(!ASYNC_TASKS.lock().unwrap().contains_key(&handle));
+        }
+    }
+
+    #[test]
+    fn async_lookup_posts_size_error_and_resolved_protocol_to_the_issuing_queue() {
+        use crate::user32::message::{PeekMessageW, PM_REMOVE};
+        use crate::user32::MSG;
+        const MSG_ID: u32 = 0x8311;
+        unsafe fn receive(task: HANDLE) -> u32 {
+            assert!(!task.is_null());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut message: MSG = std::mem::zeroed();
+            loop {
+                if PeekMessageW(&mut message, std::ptr::null_mut(), MSG_ID, MSG_ID, PM_REMOVE) != 0 {
+                    assert_eq!(message.wparam, task as usize);
+                    return message.lparam as u32;
+                }
+                if std::time::Instant::now() >= deadline {
+                    WSACancelAsyncRequest(task);
+                    panic!("missing resolver completion");
+                }
+                std::thread::yield_now();
+            }
+        }
+        unsafe {
+            let mut wsa = [0u8; 408];
+            assert_eq!(WSAStartup(0x0202, wsa.as_mut_ptr()), 0);
+            let mut bytes = [0xa5u8; 130];
+            let dst = bytes.as_mut_ptr().add(1);
+            let hwnd = std::ptr::null_mut();
+            let task = WSAAsyncGetProtoByNumber(hwnd, MSG_ID, 6, dst, 5);
+            let short = receive(task);
+            assert_eq!(short >> 16, WSAENOBUFS);
+            assert_eq!(bytes, [0xa5; 130]);
+            assert_eq!(WSACancelAsyncRequest(task), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEALREADY as i32);
+            let mut name = *b"Tcp\0";
+            let task = WSAAsyncGetProtoByName(hwnd, MSG_ID, name.as_ptr(), dst, 128);
+            name.fill(0);
+            assert_eq!(receive(task), short & 0xffff);
+            let tcp = dst.cast::<WinProtoent>().read_unaligned();
+            assert_eq!(tcp.p_proto, 6);
+            assert_eq!(crate::strings::from_ansi(tcp.p_name), "tcp");
+            let task = WSAAsyncGetHostByName(hwnd, MSG_ID, c"127.0.0.1".as_ptr().cast(), dst, 128);
+            assert_eq!(receive(task) >> 16, 0);
+            let host = dst.cast::<WinHostent>().read_unaligned();
+            let ip = host.h_addr_list.read_unaligned();
+            assert_eq!(ip.cast::<[u8; 4]>().read_unaligned(), [127, 0, 0, 1]);
+            let task = WSAAsyncGetHostByAddr(hwnd, MSG_ID, ip, 3, 2, dst, 128);
+            assert_eq!(receive(task), WSAEAFNOSUPPORT << 16);
+            let task = WSAAsyncGetServByName(hwnd, MSG_ID, c"http".as_ptr().cast(), c"tcp".as_ptr().cast(), dst, 128);
+            assert_eq!(receive(task) >> 16, 0);
+            let http = dst.cast::<WinServent>().read_unaligned();
+            assert_eq!(http.s_port, 80u16.to_be());
+            let task = WSAAsyncGetServByPort(hwnd, MSG_ID, http.s_port as i32, c"tcp".as_ptr().cast(), dst, 128);
+            assert_eq!(receive(task) >> 16, 0);
+            assert_eq!(dst.cast::<WinServent>().read_unaligned().s_port, 80u16.to_be());
+            assert_eq!((bytes[0], bytes[129]), (0xa5, 0xa5));
+            assert_eq!(WSACleanup(), 0);
+        }
+    }
 
     #[test]
     fn inet_addr_forms() {

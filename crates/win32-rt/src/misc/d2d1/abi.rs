@@ -8,6 +8,9 @@ use std::ffi::c_void;
 // Direct2D Constants, Enums, GUIDs & HRESULTs (d2d1.h / d2d1_1.h)
 // ============================================================================
 
+pub const D2DERR_EXCEEDS_MAX_BITMAP_SIZE: HRESULT = 0x8899_001du32 as i32;
+pub const D2DERR_INSUFFICIENT_BUFFER: HRESULT = 0x8007_007au32 as i32;
+pub const D2DERR_WRONG_FACTORY: HRESULT = 0x8899_0012u32 as i32;
 pub const D2DERR_WRONG_STATE: HRESULT = 0x8899_0001u32 as i32;
 pub const D2DERR_UNSUPPORTED_PIXEL_FORMAT: HRESULT = 0x8898_2F80u32 as i32;
 
@@ -108,7 +111,6 @@ pub const D2D1_COMBINE_MODE_EXCLUDE: u32 = 3;
 pub const D2D1_COLOR_SPACE_CUSTOM: u32 = 0;
 pub const D2D1_COLOR_SPACE_SRGB: u32 = 1;
 pub const D2D1_COLOR_SPACE_SCRGB: u32 = 2;
-
 pub(super) const G_ID2D1_FACTORY: Guid = guid("06152247-6f50-465a-9245-118bfd3b6007");
 pub(super) const G_ID2D1_FACTORY1: Guid = guid("bb12d362-daee-4b9a-aa1d-14ba401cfa1f");
 pub(super) const G_ID2D1_RESOURCE: Guid = guid("2cd90691-12e2-11dc-9fed-001143a055f9");
@@ -148,6 +150,13 @@ pub(super) const G_ID2D1_HWND_RENDER_TARGET: Guid = guid("2cd90698-12e2-11dc-9fe
 pub(super) const G_ID2D1_DC_RENDER_TARGET: Guid = guid("1c51bc64-de61-46fd-9899-63a5d8f03950");
 pub(super) const G_ID2D1_DEVICE: Guid = guid("47dd575d-ac05-4cdd-8049-9b02cd16f44c");
 pub(super) const G_ID2D1_DEVICE_CONTEXT: Guid = guid("e8f7fe7a-191c-466d-ad95-975678bda998");
+pub(super) const G_ID2D1_FACTORY2: Guid = guid("94f81a73-9212-4376-9c58-b16a3a0d3992");
+pub(super) const G_ID2D1_DEVICE1: Guid = guid("d21768e1-23a4-4823-a14b-7c3eba85d658");
+pub(super) const G_ID2D1_DEVICE_CONTEXT1: Guid = guid("d37f57e4-6908-459f-a199-e72f24f79987");
+pub(super) const G_ID2D1_GEOMETRY_REALIZATION: Guid = guid("a16907d7-bc02-4801-99e8-8cf7f485f774");
+pub(super) const G_ID2D1_BITMAP_BRUSH1: Guid = guid("41343a53-e41a-49a2-91cd-21793bbb62e5");
+pub(super) const G_ID2D1_IMAGE_BRUSH: Guid = guid("fe9e984d-3f95-407c-b5db-cb94d4e8f87c");
+pub(super) const G_ID2D1_COLOR_CONTEXT: Guid = guid("1c4820bb-5771-4518-a581-2fe4dd0ec657");
 
 pub const IID_IUNKNOWN: GUID = IID_IUnknown.to_win_guid();
 pub const IID_ID2D1_FACTORY: GUID = G_ID2D1_FACTORY.to_win_guid();
@@ -185,6 +194,14 @@ pub const IID_ID2D1_HWND_RENDER_TARGET: GUID = G_ID2D1_HWND_RENDER_TARGET.to_win
 pub const IID_ID2D1_DC_RENDER_TARGET: GUID = G_ID2D1_DC_RENDER_TARGET.to_win_guid();
 pub const IID_ID2D1_DEVICE: GUID = G_ID2D1_DEVICE.to_win_guid();
 pub const IID_ID2D1_DEVICE_CONTEXT: GUID = G_ID2D1_DEVICE_CONTEXT.to_win_guid();
+
+pub const IID_ID2D1_FACTORY2: GUID = G_ID2D1_FACTORY2.to_win_guid();
+pub const IID_ID2D1_DEVICE1: GUID = G_ID2D1_DEVICE1.to_win_guid();
+pub const IID_ID2D1_DEVICE_CONTEXT1: GUID = G_ID2D1_DEVICE_CONTEXT1.to_win_guid();
+pub const IID_ID2D1_GEOMETRY_REALIZATION: GUID = G_ID2D1_GEOMETRY_REALIZATION.to_win_guid();
+pub const IID_ID2D1_BITMAP_BRUSH1: GUID = G_ID2D1_BITMAP_BRUSH1.to_win_guid();
+pub const IID_ID2D1_IMAGE_BRUSH: GUID = G_ID2D1_IMAGE_BRUSH.to_win_guid();
+pub const IID_ID2D1_COLOR_CONTEXT: GUID = G_ID2D1_COLOR_CONTEXT.to_win_guid();
 
 // ============================================================================
 // Direct2D Win64 ABI Structures
@@ -474,6 +491,15 @@ pub struct D2D1_BITMAP_PROPERTIES {
     pub pixelFormat: D2D1_PIXEL_FORMAT,
     pub dpiX: f32,
     pub dpiY: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D2D1_IMAGE_BRUSH_PROPERTIES {
+    pub sourceRectangle: D2D1_RECT_F,
+    pub extendModeX: u32,
+    pub extendModeY: u32,
+    pub interpolationMode: u32,
 }
 
 #[repr(C)]

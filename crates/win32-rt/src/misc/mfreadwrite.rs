@@ -1,5 +1,6 @@
 //! Windows Media Foundation Read/Write (`mfreadwrite.dll`).
 //!
+//! Wraps an existing IMFMediaSource in the native IMFSourceReader pipeline.
 //! Implements `MFCreateSinkWriterFromURL` returning a real `IMFSinkWriter` /
 //! `IMFSinkWriterEx` COM object backed by Apple VideoToolbox (H.264/HEVC),
 //! Apple AudioToolbox (AAC-LC), and pure-Rust ISO BMFF MP4 / RIFF WAVE / RIFF AVI
@@ -108,6 +109,16 @@ const _: () = {
 // ============================================================================
 // Win64 Export Facade
 // ============================================================================
+
+/// Entry point corresponding to Wine 12.0-rc2 dlls/mfreadwrite/reader.c.
+/// The reader owns its source unless the disconnect attribute is set.
+pub unsafe extern "win64" fn MFCreateSourceReaderFromMediaSource(
+    source: *mut c_void,
+    attributes: *mut c_void,
+    reader: *mut *mut c_void,
+) -> HRESULT {
+    super::mf::source_reader::create_source_reader_from_media_source(source, attributes, reader)
+}
 
 pub unsafe extern "win64" fn MFCreateSinkWriterFromURL(
     pwsz_output_url: *const u16,

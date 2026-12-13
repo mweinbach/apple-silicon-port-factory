@@ -543,16 +543,6 @@ fn host_computer_name() -> String {
     if !cfg.is_empty() {
         return cfg;
     }
-    let mut buf = [0u8; 256];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len() - 1) };
-    if rc == 0 {
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        let raw = String::from_utf8_lossy(&buf[..end]);
-        let short = raw.split('.').next().unwrap_or(&raw);
-        if !short.is_empty() {
-            return short.to_ascii_uppercase();
-        }
-    }
     "WORKSTATION".to_string()
 }
 
@@ -3264,8 +3254,26 @@ pub unsafe extern "win64" fn Netbios(pncb: *mut u8) -> u8 {
     0x23
 }
 
-pub unsafe extern "win64" fn NetpNetBiosStatusToApiStatus(nb_status: u8) -> DWORD {
-    if nb_status == 0 { NERR_SUCCESS } else { ERROR_NOT_SUPPORTED }
+// Wine 12.0-rc2 dlls/netapi32/netapi32.spec forwards this directly to ntdll.
+pub unsafe extern "win64" fn NetpInitOemString(dest: *mut crate::ntdll::ANSI_STRING, source: LPCSTR) {
+    crate::ntdll::RtlInitAnsiString(dest, source)
+}
+
+// Adapted from Wine 12.0-rc2 dlls/netapi32/netbios.c and include/{nb30,lmerr}.h.
+// Copyright (c) 2003 Juan Lang, LGPL-2.1-or-later.
+pub unsafe extern "win64" fn NetpNetBiosStatusToApiStatus(nb_status: DWORD) -> DWORD {
+    match nb_status {
+        0x00 => NERR_SUCCESS,
+        0x09 => NERR_BASE + 5,            // NRC_NORES -> NERR_NoNetworkResource
+        0x0d => NERR_BASE + 176,          // NRC_DUPNAME -> NERR_AlreadyExists
+        0x0e => NERR_BASE + 177,          // NRC_NAMTFUL -> NERR_TooManyNames
+        0x0f => NERR_BASE + 198,          // NRC_ACTSES -> NERR_DeleteLater
+        0x12 => 51,                       // NRC_REMTFUL -> ERROR_REM_NOT_LIST
+        0x14 => NERR_BASE + 173,          // NRC_NOCALL -> NERR_NameNotFound
+        0x15 | 0x17 => ERROR_INVALID_PARAMETER,
+        0x16 | 0x19 => NERR_BASE + 197,   // NRC_INUSE / NRC_NAMCONF -> NERR_DuplicateName
+        _ => NERR_BASE + 36,              // NERR_NetworkError
+    }
 }
 
 // Keep unused-import guard clean.
@@ -3278,6 +3286,36 @@ fn _keep_cvoid_ref(_: *mut c_void, _: BOOL) -> BOOL {
 mod tests {
     use super::*;
     use crate::strings::to_wide_z;
+
+    #[test]
+    fn netbios_status_mapping_uses_the_full_dword() {
+        unsafe {
+            for (status, expected) in [
+                (0, 0), (9, 2105), (13, 2276), (14, 2277), (15, 2298), (18, 51), (20, 2273),
+                (21, 87), (22, 2297), (23, 87), (25, 2297), (0x100, 2136), (u32::MAX, 2136),
+            ] {
+                assert_eq!(NetpNetBiosStatusToApiStatus(status), expected, "{status:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn oem_initializer_borrows_the_input_and_accepts_unaligned_descriptors() {
+        unsafe {
+            let mut storage = [0xa5u8; 18];
+            let out = storage.as_mut_ptr().add(1).cast::<crate::ntdll::ANSI_STRING>();
+            let src = b"adapter\0";
+            NetpInitOemString(out, src.as_ptr());
+            let header = out.read_unaligned();
+            assert_eq!((header.len, header.max), (7, 8));
+            assert_eq!(header.buf.cast_const(), src.as_ptr());
+            NetpInitOemString(out, std::ptr::null());
+            let empty = out.read_unaligned();
+            assert_eq!((empty.len, empty.max), (0, 0));
+            assert!(empty.buf.is_null());
+            assert_eq!((storage[0], storage[17]), (0xa5, 0xa5));
+        }
+    }
 
     #[test]
     fn buffer_alloc_size_realloc_free() {

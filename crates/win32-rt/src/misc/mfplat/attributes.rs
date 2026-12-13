@@ -10,14 +10,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::com::{
-    com_call_add_ref, com_call_qi, com_call_release, read_guid, register_vtable, write_null_out,
+    com_call_add_ref, com_call_qi, com_call_release, com_call_slot, read_guid, register_vtable, write_null_out,
     Guid, IID_IUnknown,
 };
 use crate::misc::ole32::{CoTaskMemAlloc, CoTaskMemFree};
 use crate::strings::{read_wide_units_z, DEFAULT_MAX_STR_LEN};
 use crate::sync::ReentrantLock;
 use crate::types::{
-    BOOL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, FALSE,
+    BOOL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, FALSE,
     HRESULT, S_FALSE, S_OK, TRUE,
 };
 
@@ -167,6 +167,19 @@ unsafe fn write_propvariant(pv: *mut u8, val: &AttrValue) -> HRESULT {
     }
 }
 
+unsafe fn copy_blob(ptr: *const u8, len: usize) -> Result<Vec<u8>, HRESULT> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if crate::kernel32::memory::IsBadReadPtr(ptr.cast(), len) != 0 {
+        return Err(E_POINTER);
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| E_OUTOFMEMORY)?;
+    data.extend_from_slice(std::slice::from_raw_parts(ptr, len));
+    Ok(data)
+}
+
 /// Parse a Win64 `PROPVARIANT` (24 bytes) into an [`AttrValue`].
 /// When `retain_unknown` is true, `AddRef`s any `VT_UNKNOWN` interface pointer.
 unsafe fn read_propvariant(pv: *const u8, retain_unknown: bool) -> Result<AttrValue, HRESULT> {
@@ -198,11 +211,7 @@ unsafe fn read_propvariant(pv: *const u8, retain_unknown: bool) -> Result<AttrVa
             if len > 0 && p.is_null() {
                 return Err(E_INVALIDARG);
             }
-            let mut v = vec![0u8; len];
-            if len > 0 {
-                std::ptr::copy_nonoverlapping(p, v.as_mut_ptr(), len);
-            }
-            Ok(AttrValue::Blob(v))
+            Ok(AttrValue::Blob(copy_blob(p, len)?))
         }
         VT_UNKNOWN => {
             let p = std::ptr::read_unaligned(pv.add(8) as *const usize);
@@ -332,9 +341,118 @@ struct AttrObj {
     hdr: AttrHeader,
 }
 
+// IMF{Audio,Video}MediaType views follow Wine 12.0-rc2
+// dlls/mfplat/mediatype.c, Copyright 2017 Alistair Leslie-Hughes,
+// LGPL-2.1-or-later. Each has its own borrowed format block. IUnknown,
+// IMFAttributes and IMFMediaType identity and all state live on the owner.
 #[repr(C)]
 struct MediaTypeObj {
     hdr: AttrHeader,
+    audio: FormatView,
+    video: FormatView,
+}
+
+#[repr(C)]
+struct FormatView {
+    vtbl: *const usize,
+    cached: Mutex<usize>,
+}
+
+impl FormatView {
+    fn new(vtbl: *const usize) -> Self {
+        Self {
+            vtbl,
+            cached: Mutex::new(0),
+        }
+    }
+}
+
+impl Drop for FormatView {
+    fn drop(&mut self) {
+        let mem = *self.cached.get_mut().unwrap_or_else(|e| e.into_inner());
+        unsafe { CoTaskMemFree(mem as *mut c_void) };
+    }
+}
+
+static AUDIO_VIEW: OnceLock<[usize; 39]> = OnceLock::new();
+static VIDEO_VIEW: OnceLock<[usize; 40]> = OnceLock::new();
+
+// All inherited methods use the existing attribute implementation. A view
+// is embedded within its owner and lives for exactly the same refcount.
+#[inline]
+unsafe fn attr_owner(this: usize) -> usize {
+    if this == 0 {
+        return 0;
+    }
+    let vt = (this as *const *const usize).read_unaligned();
+    if AUDIO_VIEW.get().is_some_and(|table| vt == table.as_ptr()) {
+        this - std::mem::offset_of!(MediaTypeObj, audio)
+    } else if VIDEO_VIEW.get().is_some_and(|table| vt == table.as_ptr()) {
+        this - std::mem::offset_of!(MediaTypeObj, video)
+    } else {
+        this
+    }
+}
+
+unsafe extern "win64" fn format_view_get(this: usize) -> *const u8 {
+    if this == 0 {
+        return std::ptr::null();
+    }
+    let view = &*(this as *const FormatView);
+    let owner = attr_owner(this) as *mut c_void;
+    let mut mem = std::ptr::null_mut();
+    let mut size = 0;
+    let hr = if AUDIO_VIEW
+        .get()
+        .is_some_and(|table| view.vtbl == table.as_ptr())
+    {
+        super::MFCreateWaveFormatExFromMFMediaType(owner, &mut mem, &mut size, 0)
+    } else {
+        super::MFCreateMFVideoFormatFromMFMediaType(owner, &mut mem, &mut size)
+    };
+    if hr < 0 {
+        return std::ptr::null();
+    }
+    let old = {
+        let mut cached = view.cached.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *cached, mem as usize)
+    };
+    CoTaskMemFree(old as *mut c_void);
+    mem
+}
+
+unsafe extern "win64" fn format_view_get_video_representation(
+    this: usize,
+    guid: *const Guid,
+    out: *mut *mut c_void,
+    stride: i32,
+) -> HRESULT {
+    super::representations::get_representation(
+        this as *mut c_void,
+        guid,
+        out,
+        (stride != 0).then_some(stride),
+        true,
+    )
+}
+
+fn audio_vtable() -> &'static [usize; 39] {
+    AUDIO_VIEW.get_or_init(|| {
+        let mut vt = [0; 39];
+        vt[..38].copy_from_slice(media_type_vtable());
+        vt[38] = format_view_get as *const () as usize;
+        register_vtable(vt)
+    })
+}
+
+fn video_vtable() -> &'static [usize; 40] {
+    VIDEO_VIEW.get_or_init(|| {
+        let mut vt = [0; 40];
+        vt[..38].copy_from_slice(media_type_vtable());
+        vt[38] = format_view_get as *const () as usize;
+        vt[39] = format_view_get_video_representation as *const () as usize;
+        register_vtable(vt)
+    })
 }
 
 #[inline]
@@ -342,7 +460,7 @@ unsafe fn hdr_ref<'a>(this: usize) -> Option<&'a AttrHeader> {
     if this == 0 {
         None
     } else {
-        Some(&*(this as *const AttrHeader))
+        Some(&*(attr_owner(this) as *const AttrHeader))
     }
 }
 
@@ -392,7 +510,31 @@ unsafe extern "win64" fn mediatype_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    qi_attr_common(this, riid, ppv, Some(IID_IMFMediaType))
+    use super::format_helpers::{MF_MEDIA_TYPE_AUDIO, MF_MEDIA_TYPE_VIDEO};
+    use super::representations::{IID_AUDIO_TYPE, IID_VIDEO_TYPE};
+
+    let owner = attr_owner(this);
+    let iid = read_guid(riid);
+    if owner != 0 && matches!(iid, Some(IID_AUDIO_TYPE | IID_VIDEO_TYPE)) {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        write_null_out(ppv);
+        let mut major = Guid::ZERO;
+        if attr_get_guid(owner, &MF_MT_MAJOR_TYPE, &mut major) < 0 {
+            return E_NOINTERFACE;
+        }
+        let obj = owner as *mut MediaTypeObj;
+        let view = match (iid, major) {
+            (Some(IID_AUDIO_TYPE), MF_MEDIA_TYPE_AUDIO) => std::ptr::addr_of_mut!((*obj).audio),
+            (Some(IID_VIDEO_TYPE), MF_MEDIA_TYPE_VIDEO) => std::ptr::addr_of_mut!((*obj).video),
+            _ => return E_NOINTERFACE,
+        };
+        attr_add_ref(owner);
+        ppv.write_unaligned(view.cast());
+        return S_OK;
+    }
+    qi_attr_common(owner, riid, ppv, Some(IID_IMFMediaType))
 }
 
 pub(crate) unsafe extern "win64" fn attr_add_ref(this: usize) -> u32 {
@@ -403,6 +545,7 @@ pub(crate) unsafe extern "win64" fn attr_add_ref(this: usize) -> u32 {
 }
 
 unsafe extern "win64" fn attr_release_obj<T>(this: usize) -> u32 {
+    let this = attr_owner(this);
     let Some(h) = hdr_ref(this) else {
         return 0;
     };
@@ -484,23 +627,28 @@ unsafe fn snapshot_any_attributes(ptr: *mut c_void) -> Result<Vec<(Guid, AttrVal
     }
     let vt = std::ptr::read_unaligned(ptr as *const *const usize);
     if is_our_attr_vtable(vt) {
-        let h = &*(ptr as *const AttrHeader);
+        let h = &*(attr_owner(ptr as usize) as *const AttrHeader);
         return Ok(h.attrs.snapshot_keys_and_values());
     }
-    let get_count: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vt.add(30)));
-    let get_by_idx: unsafe extern "win64" fn(*mut c_void, u32, *mut Guid, *mut u8) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vt.add(31)));
+    // Foreign vtables may contain translated guest functions. Invoke all
+    // callbacks through the registry and keep the source store unlocked.
     let mut count = 0u32;
-    let hr = get_count(ptr, &mut count);
+    let hr = com_call_slot(ptr, 30, (&mut count as *mut u32) as u64, 0, 0);
     if hr < 0 {
         return Err(hr);
     }
-    let mut out: Vec<(Guid, AttrValue)> = Vec::with_capacity(count as usize);
+    let mut out: Vec<(Guid, AttrValue)> = Vec::new();
     for i in 0..count {
+        // An untrusted count alone must not trigger a multi-gigabyte allocation.
+        if out.try_reserve(1).is_err() {
+            for (_, v) in out {
+                v.release_if_unk();
+            }
+            return Err(E_OUTOFMEMORY);
+        }
         let mut g = Guid::default();
         let mut pv = [0u8; 24];
-        let hr = get_by_idx(ptr, i, &mut g, pv.as_mut_ptr());
+        let hr = com_call_slot(ptr, 31, u64::from(i), (&mut g as *mut Guid) as u64, pv.as_mut_ptr() as u64);
         if hr < 0 {
             for (_, v) in out {
                 v.release_if_unk();
@@ -1004,10 +1152,10 @@ unsafe extern "win64" fn attr_set_blob(
     if size > 0 && buf.is_null() {
         return E_POINTER;
     }
-    let mut data = vec![0u8; size as usize];
-    if size > 0 {
-        std::ptr::copy_nonoverlapping(buf, data.as_mut_ptr(), size as usize);
-    }
+    let data = match copy_blob(buf, size as usize) {
+        Ok(data) => data,
+        Err(hr) => return hr,
+    };
     h.attrs.set_item(k, AttrValue::Blob(data));
     S_OK
 }
@@ -1099,24 +1247,20 @@ unsafe extern "win64" fn attr_copy_all_items(this: usize, dest: *mut c_void) -> 
     if dest.is_null() {
         return E_POINTER;
     }
-    if dest as usize == this {
+    if dest as usize == this || std::ptr::eq(h, dest.cast::<AttrHeader>()) {
         return S_OK;
     }
     let snap = h.attrs.snapshot_keys_and_values();
     let dst_vt = std::ptr::read_unaligned(dest as *const *const usize);
     if is_our_attr_vtable(dst_vt) {
-        let dh = &*(dest as *const AttrHeader);
+        let dh = &*(attr_owner(dest as usize) as *const AttrHeader);
         dh.attrs.delete_all();
         for (k, v) in snap {
             dh.attrs.set_item(k, v);
         }
         return S_OK;
     }
-    let del_all: unsafe extern "win64" fn(*mut c_void) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(dst_vt.add(20)));
-    let set_item: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(dst_vt.add(18)));
-    let hr = del_all(dest);
+    let hr = com_call_slot(dest, 20, 0, 0, 0);
     if hr < 0 {
         for (_, v) in snap {
             v.release_if_unk();
@@ -1132,7 +1276,7 @@ unsafe extern "win64" fn attr_copy_all_items(this: usize, dest: *mut c_void) -> 
             final_hr = whr;
             continue;
         }
-        let shr = set_item(dest, &k, pv.as_ptr());
+        let shr = com_call_slot(dest, 18, (&k as *const Guid) as u64, pv.as_ptr() as u64, 0);
         clear_propvariant_local(pv.as_mut_ptr());
         if shr < 0 && final_hr == S_OK {
             final_hr = shr;
@@ -1328,20 +1472,24 @@ unsafe extern "win64" fn mediatype_is_equal(
 }
 
 unsafe extern "win64" fn mediatype_get_representation(
-    _this: usize,
-    _guid_repr: *const Guid,
+    this: usize,
+    guid_repr: *const Guid,
     out_repr: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(out_repr);
-    E_NOTIMPL
+    let video_view = this != 0 && VIDEO_VIEW.get().is_some_and(|table| {
+        (this as *const *const usize).read_unaligned() == table.as_ptr()
+    });
+    super::representations::get_representation(
+        this as *mut c_void, guid_repr, out_repr, None, video_view,
+    )
 }
 
 unsafe extern "win64" fn mediatype_free_representation(
     _this: usize,
     _guid_repr: *const Guid,
-    _repr: *const c_void,
+    repr: *const c_void,
 ) -> HRESULT {
-    S_OK
+    super::representations::free_representation(repr)
 }
 
 fn media_type_vtable() -> &'static [usize; 38] {
@@ -1369,7 +1517,338 @@ pub(super) unsafe fn create_media_type(pp_mf_type: *mut *mut c_void) -> HRESULT 
             refs: AtomicU32::new(1),
             attrs: AttrStore::new(16),
         },
+        audio: FormatView::new(audio_vtable().as_ptr()),
+        video: FormatView::new(video_vtable().as_ptr()),
     });
     std::ptr::write_unaligned(pp_mf_type, Box::into_raw(obj) as *mut c_void);
     S_OK
+}
+
+// Attribute-store format and media type wrapping adapted from Wine 12.0-rc2
+// dlls/mfplat/main.c (Copyright 2014 Austin English) and mediatype.c
+// (Copyright 2017 Alistair Leslie-Hughes), LGPL-2.1-or-later.
+const STORE_MAGIC: u32 = 0x494d_4641;
+const STORE_HEADER_SIZE: u32 = 8;
+const STORE_ITEM_SIZE: u32 = 32;
+const WRAPPED_TYPE: Guid = crate::com::guid("4d3f7b23-d02f-4e6c-9bee-e4bf2c6c695d");
+
+pub(super) struct AttributeBlob {
+    pub(super) size: u32,
+    items: Vec<(Guid, AttrValue)>,
+}
+
+impl AttributeBlob {
+    // Keep the size and data from the same snapshot, even if another thread
+    // mutates the source. Unknowns reserve space but never go on the wire.
+    pub(super) unsafe fn snapshot(source: *mut c_void) -> Result<Self, HRESULT> {
+        if source.is_null() {
+            return Err(E_POINTER);
+        }
+        if is_our_attr_vtable(source.cast::<*const usize>().read_unaligned()) {
+            let store = &(*(attr_owner(source as usize) as *const AttrHeader)).attrs;
+            return store.lock.with_lock(|| {
+                let items = store.items.lock().unwrap();
+                let mut blob = Self::new(items.len() as u32)?;
+                for (key, item) in items.iter() {
+                    if !matches!(item, AttrValue::Unknown(_)) {
+                        blob.push(*key, item.clone())?;
+                    }
+                }
+                Ok(blob)
+            });
+        }
+        // External IMFAttributes implementations need not share AttrHeader.
+        let hr = com_call_slot(source, 28, 0, 0, 0); // LockStore
+        if hr < 0 {
+            return Err(hr);
+        }
+        let result = Self::snapshot_external(source);
+        let hr = com_call_slot(source, 29, 0, 0, 0);
+        if hr < 0 && result.is_ok() {
+            return Err(hr);
+        }
+        result
+    }
+
+    fn new(count: u32) -> Result<Self, HRESULT> {
+        let size = count
+            .checked_mul(STORE_ITEM_SIZE)
+            .and_then(|v| v.checked_add(STORE_HEADER_SIZE))
+            .ok_or(E_OUTOFMEMORY)?;
+        Ok(Self { size, items: Vec::new() })
+    }
+
+    fn push(&mut self, key: Guid, value: AttrValue) -> Result<(), HRESULT> {
+        let extra = match &value {
+            AttrValue::Unknown(_) => return Ok(()),
+            AttrValue::Guid(_) => 16,
+            AttrValue::String(units) => (units.len() + 1) * 2,
+            AttrValue::Blob(bytes) => bytes.len(),
+            _ => 0,
+        };
+        let extra = u32::try_from(extra).map_err(|_| E_OUTOFMEMORY)?;
+        self.size = self.size.checked_add(extra).ok_or(E_OUTOFMEMORY)?;
+        self.items.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+        self.items.push((key, value));
+        Ok(())
+    }
+
+    unsafe fn snapshot_external(source: *mut c_void) -> Result<Self, HRESULT> {
+        let mut count = 0u32;
+        let hr = com_call_slot(source, 30, (&mut count as *mut u32) as u64, 0, 0);
+        if hr < 0 {
+            return Err(hr);
+        }
+        let mut blob = Self::new(count)?;
+        for index in 0..count {
+            let mut key = Guid::ZERO;
+            let mut pv = [0u64; 3];
+            let hr = com_call_slot(
+                source,
+                31,
+                index as u64,
+                (&mut key as *mut Guid) as u64,
+                pv.as_mut_ptr() as u64,
+            );
+            if hr < 0 {
+                return Err(hr);
+            }
+            // A foreign GetItemByIndex may report a BLOB larger than the
+            // remaining wire representation. Reject it before allocation.
+            let value = if matches!(pv[0] as u16, VT_VECTOR_UI1 | VT_BLOB)
+                && blob.size.checked_add(pv[1] as u32).is_none()
+            {
+                Err(E_OUTOFMEMORY)
+            } else {
+                read_propvariant(pv.as_ptr().cast(), false)
+            };
+            clear_propvariant_local(pv.as_mut_ptr().cast());
+            blob.push(key, value?)?;
+        }
+        Ok(blob)
+    }
+
+    pub(super) unsafe fn write(&self, out: *mut u8, capacity: u32) -> HRESULT {
+        if capacity < self.size {
+            return super::MF_E_BUFFERTOOSMALL;
+        }
+        if out.is_null() || crate::kernel32::memory::IsBadWritePtr(out.cast(), self.size as usize) != 0 {
+            return E_POINTER;
+        }
+        out.cast::<u32>().write_unaligned(STORE_MAGIC);
+        out.add(4).cast::<u32>().write_unaligned(self.items.len() as u32);
+        let mut tail = self.size as usize;
+        for (index, (key, value)) in self.items.iter().enumerate() {
+            let item = out.add(STORE_HEADER_SIZE as usize + index * STORE_ITEM_SIZE as usize);
+            item.cast::<Guid>().write_unaligned(*key);
+            item.add(16).cast::<u64>().write_unaligned(value.mf_type() as u64);
+            let data = item.add(24);
+            let (ptr, len, terminated) = match value {
+                AttrValue::Uint32(v) => {
+                    data.cast::<u64>().write_unaligned(*v as u64);
+                    continue;
+                }
+                AttrValue::Uint64(v) => {
+                    data.cast::<u64>().write_unaligned(*v);
+                    continue;
+                }
+                AttrValue::Double(v) => {
+                    data.cast::<u64>().write_unaligned(v.to_bits());
+                    continue;
+                }
+                AttrValue::Guid(v) => ((v as *const Guid).cast::<u8>(), 16, false),
+                AttrValue::String(v) => (v.as_ptr().cast::<u8>(), v.len() * 2, true),
+                AttrValue::Blob(v) => (v.as_ptr(), v.len(), false),
+                AttrValue::Unknown(_) => unreachable!(),
+            };
+            let size = len + if terminated { 2 } else { 0 };
+            tail -= size;
+            data.cast::<u32>().write_unaligned(size as u32);
+            data.add(4).cast::<u32>().write_unaligned(tail as u32);
+            std::ptr::copy_nonoverlapping(ptr, out.add(tail), len);
+            if terminated {
+                out.add(tail + len).cast::<u16>().write_unaligned(0);
+            }
+        }
+        S_OK
+    }
+}
+
+// Validate all records and copy any pointed-to data before modifying the target.
+// This also permits the source blob to belong to the destination store.
+unsafe fn decode_blob(data: *const u8, size: u32) -> Result<Vec<(Guid, AttrValue)>, HRESULT> {
+    use super::E_UNEXPECTED;
+    if size < STORE_HEADER_SIZE {
+        return Err(E_INVALIDARG);
+    }
+    if crate::kernel32::memory::IsBadReadPtr(data.cast(), size as usize) != 0 {
+        return Err(E_POINTER);
+    }
+    if data.cast::<u32>().read_unaligned() != STORE_MAGIC {
+        return Err(E_UNEXPECTED);
+    }
+    let count = data.add(4).cast::<u32>().read_unaligned();
+    if count > (size - STORE_HEADER_SIZE) / STORE_ITEM_SIZE {
+        return Err(E_INVALIDARG);
+    }
+    let table_end = STORE_HEADER_SIZE + count * STORE_ITEM_SIZE;
+    let mut remaining = size - table_end;
+    let mut items = Vec::new();
+    let mut keys = std::collections::HashMap::new();
+    for i in 0..count {
+        let item = data.add((STORE_HEADER_SIZE + STORE_ITEM_SIZE * i) as usize);
+        let key = item.cast::<Guid>().read_unaligned();
+        let ty = item.add(16).cast::<u64>().read_unaligned();
+        let ty = u32::try_from(ty).map_err(|_| E_UNEXPECTED)?;
+        let payload = item.add(24);
+        let value = match ty {
+            MF_ATTRIBUTE_UINT32 => AttrValue::Uint32(payload.cast::<u32>().read_unaligned()),
+            MF_ATTRIBUTE_UINT64 => AttrValue::Uint64(payload.cast::<u64>().read_unaligned()),
+            MF_ATTRIBUTE_DOUBLE => AttrValue::Double(payload.cast::<f64>().read_unaligned()),
+            MF_ATTRIBUTE_GUID | MF_ATTRIBUTE_STRING | MF_ATTRIBUTE_BLOB => {
+                let len = payload.cast::<u32>().read_unaligned();
+                let offset = payload.add(4).cast::<u32>().read_unaligned();
+                if offset < table_end || offset > size || len > size - offset {
+                    return Err(E_UNEXPECTED);
+                }
+                // Repeated offsets must not amplify a small blob into an
+                // unbounded number of copies during decoding.
+                remaining = remaining.checked_sub(len).ok_or(E_UNEXPECTED)?;
+                let ptr = data.add(offset as usize);
+                match ty {
+                    MF_ATTRIBUTE_GUID if len == 16 => {
+                        AttrValue::Guid(ptr.cast::<Guid>().read_unaligned())
+                    }
+                    MF_ATTRIBUTE_STRING if len >= 2 && len % 2 == 0 => {
+                        if ptr.add(len as usize - 2).cast::<u16>().read_unaligned() != 0 {
+                            return Err(E_UNEXPECTED);
+                        }
+                        let text = read_wide_units_z(ptr.cast(), (len / 2) as usize);
+                        AttrValue::String(text)
+                    }
+                    MF_ATTRIBUTE_BLOB if len != 0 => {
+                        let mut bytes = Vec::new();
+                        bytes.try_reserve_exact(len as usize).map_err(|_| E_OUTOFMEMORY)?;
+                        bytes.extend_from_slice(std::slice::from_raw_parts(ptr, len as usize));
+                        AttrValue::Blob(bytes)
+                    }
+                    _ => return Err(E_UNEXPECTED),
+                }
+            }
+            _ => return Err(E_UNEXPECTED),
+        };
+        if let Some(&index) = keys.get(&key) {
+            items[index] = (key, value);
+        } else {
+            keys.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+            items.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+            keys.insert(key, items.len());
+            items.push((key, value));
+        }
+    }
+    Ok(items)
+}
+
+pub(super) unsafe fn init_from_blob(dest: *mut c_void, data: *const u8, size: u32) -> HRESULT {
+    if dest.is_null() || data.is_null() {
+        return E_POINTER;
+    }
+    let items = match decode_blob(data, size) {
+        Ok(items) => items,
+        Err(hr) => return hr,
+    };
+    if is_our_attr_vtable(dest.cast::<*const usize>().read_unaligned()) {
+        let store = &(*(attr_owner(dest as usize) as *const AttrHeader)).attrs;
+        let previous = store.lock.with_lock(|| {
+            std::mem::replace(&mut *store.items.lock().unwrap(), items)
+        });
+        for (_, old) in previous {
+            old.release_if_unk();
+        }
+        return S_OK;
+    }
+    let hr = com_call_slot(dest, 20, 0, 0, 0); // DeleteAllItems
+    if hr < 0 {
+        return hr;
+    }
+    for (key, value) in items {
+        let mut pv = [0u64; 3];
+        let hr = write_propvariant(pv.as_mut_ptr().cast(), &value);
+        if hr < 0 {
+            return hr;
+        }
+        let hr = com_call_slot(dest, 18, (&key as *const Guid) as u64, pv.as_ptr() as u64, 0);
+        clear_propvariant_local(pv.as_mut_ptr().cast());
+        if hr < 0 {
+            return hr;
+        }
+    }
+    S_OK
+}
+
+pub(super) unsafe fn wrap_media_type(
+    original: *mut c_void,
+    major: *const Guid,
+    subtype: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() || major.is_null() || subtype.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    let blob = match AttributeBlob::snapshot(original) {
+        Ok(blob) => blob,
+        Err(hr) => return hr,
+    };
+    let mut bytes = Vec::<u8>::new();
+    if bytes.try_reserve_exact(blob.size as usize).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    bytes.resize(blob.size as usize, 0);
+    let hr = blob.write(bytes.as_mut_ptr(), blob.size);
+    if hr < 0 {
+        return hr;
+    }
+    let mut media = std::ptr::null_mut();
+    let hr = create_media_type(&mut media);
+    if hr < 0 {
+        return hr;
+    }
+    let store = &(*media.cast::<AttrHeader>()).attrs;
+    store.set_item(MF_MT_MAJOR_TYPE, AttrValue::Guid(major.read_unaligned()));
+    store.set_item(MF_MT_SUBTYPE, AttrValue::Guid(subtype.read_unaligned()));
+    store.set_item(WRAPPED_TYPE, AttrValue::Blob(bytes));
+    out.write_unaligned(media);
+    S_OK
+}
+
+pub(super) unsafe fn unwrap_media_type(wrapper: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    let mut data: *mut u8 = std::ptr::null_mut();
+    let mut size = 0u32;
+    let hr = com_call_slot(
+        wrapper,
+        16,
+        (&WRAPPED_TYPE as *const Guid) as u64,
+        (&mut data as *mut *mut u8) as u64,
+        (&mut size as *mut u32) as u64,
+    );
+    if hr < 0 {
+        return hr;
+    }
+    let mut media = std::ptr::null_mut();
+    let mut hr = create_media_type(&mut media);
+    if hr >= 0 {
+        hr = init_from_blob(media, data, size);
+        if hr >= 0 {
+            out.write_unaligned(media);
+        } else {
+            com_call_release(media);
+        }
+    }
+    CoTaskMemFree(data.cast());
+    hr
 }

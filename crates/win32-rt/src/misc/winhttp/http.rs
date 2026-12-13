@@ -1,6 +1,11 @@
 //! HTTP/1.1 + HTTPS transport, redirect handling, and wire framing for WinHTTP / WinINet,
 //! backed by shared [`crate::net_tls`] primitives.
 
+//! Decompression and response-timeout behavior adapted from Wine 12.0-rc2,
+//! dlls/winhttp/request.c (LGPL-2.1-or-later). Copyright 2004 Mike McCormack,
+//! 2006 Rob Shearman, 2008 and 2011 Hans Leidekker for CodeWeavers, 2009 Juan Lang.
+
+use crate::misc::zlib1::{InflateStreamError, ZlibStream};
 use super::state::{
     find_header, format_url, has_header, is_offline_mode, HttpResponse, Timeouts,
     ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR,
@@ -9,6 +14,7 @@ use super::state::{
     ERROR_WINHTTP_SECURE_CERT_CN_INVALID, ERROR_WINHTTP_SECURE_CERT_DATE_INVALID,
     ERROR_WINHTTP_SECURE_CHANNEL_ERROR, ERROR_WINHTTP_SECURE_INVALID_CA, ERROR_WINHTTP_TIMEOUT,
     INTERNET_DEFAULT_HTTPS_PORT, INTERNET_DEFAULT_HTTP_PORT, WINHTTP_DISABLE_REDIRECTS,
+    WINHTTP_DECOMPRESSION_FLAG_DEFLATE, WINHTTP_DECOMPRESSION_FLAG_GZIP,
     WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
 };
 use super::url::parse_url_parts;
@@ -260,10 +266,50 @@ pub(super) struct RequestSnapshot {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub timeouts: Timeouts,
+    pub decompression: u32,
     pub redirect_policy: u32,
     pub max_redirects: u32,
     pub disable_flags: u32,
     pub security_flags: u32,
+}
+
+/// Use the system zlib bridge and bound decoded bytes independently of the
+/// wire length. Both raw and parsed header queries use this same header list.
+pub(super) fn decode_response(
+    response: &mut HttpResponse,
+    flags: u32,
+    limit: usize,
+) -> Result<(), u32> {
+    let Some(encoding) = find_header(&response.headers, "Content-Encoding") else {
+        return Ok(());
+    };
+    let bits = if flags & WINHTTP_DECOMPRESSION_FLAG_GZIP != 0 && encoding.eq_ignore_ascii_case("gzip") {
+        31
+    } else if flags & WINHTTP_DECOMPRESSION_FLAG_DEFLATE != 0 && encoding.eq_ignore_ascii_case("deflate") {
+        15
+    } else {
+        return Ok(());
+    };
+    const ERROR_OUTOFMEMORY: u32 = 14;
+    let mut inflater = ZlibStream::new_inflate(bits).map_err(|_| ERROR_OUTOFMEMORY)?;
+    let mut decoded = Vec::new();
+    let mut scratch = [0u8; 16 * 1024];
+    let result = inflater.inflate_chunk_streaming(&response.body, &mut scratch, |chunk| {
+        if chunk.len() > limit.saturating_sub(decoded.len()) {
+            return Err(ERROR_OUTOFMEMORY);
+        }
+        decoded.try_reserve(chunk.len()).map_err(|_| ERROR_OUTOFMEMORY)?;
+        decoded.extend_from_slice(chunk);
+        Ok(())
+    });
+    match result {
+        Ok(true) if inflater.total_in() == response.body.len() => {}
+        Err(InflateStreamError::Callback(err)) => return Err(err),
+        _ => return Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE),
+    }
+    response.body = decoded;
+    response.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Content-Length"));
+    Ok(())
 }
 
 fn send_single_http_request(
@@ -278,6 +324,7 @@ fn send_single_http_request(
     body: &[u8],
     timeouts: Timeouts,
     security_flags: u32,
+    decompression: u32,
 ) -> Result<HttpResponse, u32> {
     let mut stream = open_http_stream(host, port, is_secure, timeouts, security_flags)?;
 
@@ -343,6 +390,13 @@ fn send_single_http_request(
     stream.write_all(&wire).map_err(|e| map_io_error(&e))?;
     stream.flush().map_err(|e| map_io_error(&e))?;
 
+    // WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT controls the headers, while
+    // WINHTTP_OPTION_RECEIVE_TIMEOUT controls subsequent body reads.
+    let response_timeout = match timeouts.response_ms {
+        0 | u32::MAX => None,
+        ms => Some(Duration::from_millis(ms as u64)),
+    };
+    stream.set_read_timeout(response_timeout).map_err(|e| map_io_error(&e))?;
     let mut reader = BufReader::with_capacity(8192, stream);
     let (resp_ver, status_code, status_text, resp_headers) = loop {
         let block = read_response_header_block(&mut reader)?;
@@ -354,6 +408,9 @@ fn send_single_http_request(
         break parsed;
     };
 
+    let body_timeout = (timeouts.receive_ms > 0)
+        .then(|| Duration::from_millis(timeouts.receive_ms as u64));
+    reader.get_ref().set_read_timeout(body_timeout).map_err(|e| map_io_error(&e))?;
     let no_body = verb.eq_ignore_ascii_case("HEAD")
         || status_code == 204
         || status_code == 304
@@ -370,14 +427,25 @@ fn send_single_http_request(
         read_to_eof(&mut reader)?
     };
 
-    Ok(HttpResponse {
+    let mut response = HttpResponse {
         version: resp_ver,
         status_code,
         status_text,
         headers: resp_headers,
         body: resp_body,
         read_pos: 0,
-    })
+    };
+    if !no_body && decompression != 0 {
+        decode_response(&mut response, decompression, net_tls::DEFAULT_MAX_CHUNK_SIZE)?;
+    }
+    Ok(response)
+}
+
+// A caller-supplied Host, credentials or cookie header belongs to the
+// original origin. Never forward it across a scheme, host or port change.
+pub(super) fn strip_origin_headers(headers: &mut Vec<(String, String)>) {
+    const ORIGIN_HEADERS: &[&str] = &["Authorization", "Proxy-Authorization", "Cookie", "Cookie2", "Host"];
+    headers.retain(|(name, _)| !ORIGIN_HEADERS.iter().any(|key| name.eq_ignore_ascii_case(key)));
 }
 
 pub(super) fn execute_http_request(snap: RequestSnapshot) -> Result<(HttpResponse, String), u32> {
@@ -412,6 +480,7 @@ pub(super) fn execute_http_request(snap: RequestSnapshot) -> Result<(HttpRespons
             &body,
             snap.timeouts,
             snap.security_flags,
+            snap.decompression,
         )?;
 
         let is_redirect = matches!(resp.status_code, 301 | 302 | 303 | 307 | 308);
@@ -444,9 +513,7 @@ pub(super) fn execute_http_request(snap: RequestSnapshot) -> Result<(HttpRespons
         let origin_changed =
             is_secure != next_secure || !host.eq_ignore_ascii_case(&next_host) || port != next_port;
         if origin_changed {
-            headers.retain(|(k, _)| {
-                !k.eq_ignore_ascii_case("Authorization") && !k.eq_ignore_ascii_case("Host")
-            });
+            strip_origin_headers(&mut headers);
         }
 
         let downgrade_to_get = resp.status_code == 303

@@ -515,6 +515,8 @@ pub(super) struct FontFileInner {
 struct RenderingParamsInner {
     gamma: f32,
     enhanced_contrast: f32,
+    grayscale_contrast: f32,
+    grid_fit_mode: u32,
     clear_type_level: f32,
     pixel_geometry: u32,
     rendering_mode: u32,
@@ -1412,7 +1414,7 @@ unsafe extern "win64" fn face_get_recommended_rendering_mode(
     }
     if let Some(rp) = com_from_iface::<RenderingParamsInner>(rendering_params, rendering_params_vtbl()) {
         if rp.inner.rendering_mode != DWRITE_RENDERING_MODE_DEFAULT {
-            out_mode.write_unaligned(rp.inner.rendering_mode);
+            out_mode.write_unaligned(legacy_rendering_mode(rp.inner.rendering_mode));
             return S_OK;
         }
     }
@@ -2256,13 +2258,23 @@ pub(super) unsafe fn font_collection_data_from_ptr(ptr: *mut c_void) -> Arc<Font
 }
 
 // ============================================================================
-// IDWriteRenderingParams Vtable (8 slots)
+// IDWriteRenderingParams through IDWriteRenderingParams3 (11 slots)
 // ============================================================================
 
 type PRenderParams = *mut ComObj<RenderingParamsInner>;
 
 unsafe extern "win64" fn rp_qi(this: PRenderParams, riid: *const u8, ppv: *mut *mut c_void) -> HRESULT {
-    qi_helper_bytes(this, riid, ppv, &[G_IDWRITE_RENDERING_PARAMS])
+    qi_helper_bytes(
+        this,
+        riid,
+        ppv,
+        &[
+            G_IDWRITE_RENDERING_PARAMS,
+            G_IDWRITE_RENDERING_PARAMS1,
+            G_IDWRITE_RENDERING_PARAMS2,
+            G_IDWRITE_RENDERING_PARAMS3,
+        ],
+    )
 }
 unsafe extern "win64" fn rp_get_gamma(this: PRenderParams) -> f32 {
     if this.is_null() { 1.8 } else { ComObj::inner(this).gamma }
@@ -2276,12 +2288,30 @@ unsafe extern "win64" fn rp_get_cleartype(this: PRenderParams) -> f32 {
 unsafe extern "win64" fn rp_get_pixel_geom(this: PRenderParams) -> u32 {
     if this.is_null() { DWRITE_PIXEL_GEOMETRY_FLAT } else { ComObj::inner(this).pixel_geometry }
 }
+// Wine 12.0-rc2 dlls/dwrite/main.c, renderingparams_GetRenderingMode.
+// Copyright 2012 Nikolay Sivov for CodeWeavers (LGPL-2.1-or-later).
+fn legacy_rendering_mode(mode: u32) -> u32 {
+    match mode {
+        DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC_DOWNSAMPLED => DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+        other => other,
+    }
+}
+
 unsafe extern "win64" fn rp_get_rendering_mode(this: PRenderParams) -> u32 {
+    legacy_rendering_mode(rp_get_rendering_mode1(this))
+}
+unsafe extern "win64" fn rp_get_grayscale_contrast(this: PRenderParams) -> f32 {
+    if this.is_null() { 1.0 } else { ComObj::inner(this).grayscale_contrast }
+}
+unsafe extern "win64" fn rp_get_grid_fit_mode(this: PRenderParams) -> u32 {
+    if this.is_null() { DWRITE_GRID_FIT_MODE_DEFAULT } else { ComObj::inner(this).grid_fit_mode }
+}
+unsafe extern "win64" fn rp_get_rendering_mode1(this: PRenderParams) -> u32 {
     if this.is_null() { DWRITE_RENDERING_MODE_DEFAULT } else { ComObj::inner(this).rendering_mode }
 }
 
 fn rendering_params_vtbl() -> *const usize {
-    static V: OnceLock<[usize; 8]> = OnceLock::new();
+    static V: OnceLock<[usize; 11]> = OnceLock::new();
     register_vtable_once(&V, || {
         [
             rp_qi as *const () as usize,
@@ -2292,16 +2322,33 @@ fn rendering_params_vtbl() -> *const usize {
             rp_get_cleartype as *const () as usize,
             rp_get_pixel_geom as *const () as usize,
             rp_get_rendering_mode as *const () as usize,
+            rp_get_grayscale_contrast as *const () as usize,
+            rp_get_grid_fit_mode as *const () as usize,
+            rp_get_rendering_mode1 as *const () as usize,
         ]
     })
 }
 
 pub(super) fn new_rendering_params(gamma: f32, contrast: f32, ct: f32, pg: u32, rm: u32) -> *mut c_void {
+    new_rendering_params3(gamma, contrast, 1.0, ct, pg, rm, DWRITE_GRID_FIT_MODE_DEFAULT)
+}
+
+pub(super) fn new_rendering_params3(
+    gamma: f32,
+    contrast: f32,
+    grayscale_contrast: f32,
+    ct: f32,
+    pg: u32,
+    rm: u32,
+    grid_fit_mode: u32,
+) -> *mut c_void {
     ComObj::new(
         rendering_params_vtbl(),
         RenderingParamsInner {
             gamma,
             enhanced_contrast: contrast,
+            grayscale_contrast,
+            grid_fit_mode,
             clear_type_level: ct,
             pixel_geometry: pg,
             rendering_mode: rm,

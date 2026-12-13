@@ -180,7 +180,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_escape_url(s: &str) -> String {
+pub(in crate::misc) fn percent_escape_url(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b <= 0x20

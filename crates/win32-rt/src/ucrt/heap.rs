@@ -110,7 +110,7 @@ pub unsafe extern "win64" fn _aligned_malloc(size: usize, align: usize) -> *mut 
     _aligned_offset_malloc(size, align, 0)
 }
 pub unsafe extern "win64" fn _aligned_offset_malloc(size: usize, align: usize, off: usize) -> *mut c_void {
-    if !align.is_power_of_two() || (size > 0 && off >= size) {
+    if !align.is_power_of_two() || (off != 0 && off >= size) {
         errno::set(EINVAL);
         super::runtime::invalid_parameter("_aligned_offset_malloc");
         return std::ptr::null_mut();
@@ -130,7 +130,7 @@ pub unsafe extern "win64" fn _aligned_realloc(p: *mut c_void, size: usize, align
     _aligned_offset_realloc(p, size, align, 0)
 }
 pub unsafe extern "win64" fn _aligned_offset_realloc(p: *mut c_void, size: usize, align: usize, off: usize) -> *mut c_void {
-    if !align.is_power_of_two() {
+    if !align.is_power_of_two() || (off != 0 && off >= size) {
         errno::set(EINVAL);
         return std::ptr::null_mut();
     }
@@ -141,18 +141,34 @@ pub unsafe extern "win64" fn _aligned_offset_realloc(p: *mut c_void, size: usize
     r
 }
 pub unsafe extern "win64" fn _aligned_recalloc(p: *mut c_void, n: usize, size: usize, align: usize) -> *mut c_void {
+    _aligned_offset_recalloc(p, n, size, align, 0)
+}
+
+// Adapted from Wine 12.0-rc2 dlls/msvcrt/heap.c, Copyright 2000 Jon Griffiths.
+// LGPL-2.1-or-later. Only the newly allocated bytes are zero-initialized.
+pub unsafe extern "win64" fn _aligned_offset_recalloc(
+    p: *mut c_void,
+    n: usize,
+    size: usize,
+    align: usize,
+    offset: usize,
+) -> *mut c_void {
     let Some(t) = n.checked_mul(size) else {
         errno::set(ENOMEM);
         return std::ptr::null_mut();
     };
     let old = if p.is_null() { 0 } else { heap::aligned_size(p) };
-    let r = _aligned_realloc(p, t, align);
+    let r = _aligned_offset_realloc(p, t, align, offset);
     if !r.is_null() && t > old {
         std::ptr::write_bytes((r as *mut u8).add(old), 0, t - old);
     }
     r
 }
 pub unsafe extern "win64" fn _aligned_msize(p: *mut c_void, _align: usize, _off: usize) -> usize {
+    if p.is_null() {
+        errno::set(EINVAL);
+        return usize::MAX;
+    }
     heap::aligned_size(p)
 }
 
@@ -170,4 +186,53 @@ pub unsafe extern "win64" fn _heapwalk(_e: *mut c_void) -> i32 {
 }
 pub unsafe extern "win64" fn _set_sbh_threshold(_t: usize) -> i32 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_offset_recalloc_preserves_bytes_and_obeys_failure_atomicity() {
+        unsafe {
+            let p = _aligned_offset_recalloc(std::ptr::null_mut(), 4, 5, 64, 3);
+            assert!(!p.is_null());
+            assert_eq!((p as usize + 3) % 64, 0);
+            assert_eq!(_aligned_msize(p, 64, 3), 20);
+            assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), 20), &[0; 20]);
+            p.cast::<u8>().write_bytes(0xa5, 20);
+            for (n, size) in [(usize::MAX, 2), (1, usize::MAX)] {
+                assert!(_aligned_offset_recalloc(p, n, size, 64, 3).is_null());
+                assert_eq!(errno::get(), ENOMEM);
+                assert_eq!(_aligned_msize(p, 64, 3), 20);
+            }
+            assert!(_aligned_offset_realloc(p, 2, 64, 3).is_null());
+            assert_eq!(errno::get(), EINVAL);
+            let p = _aligned_offset_recalloc(p, 3, 11, 64, 3);
+            assert!(!p.is_null());
+            assert_eq!((p as usize + 3) % 64, 0);
+            let data = std::slice::from_raw_parts(p.cast::<u8>(), 33);
+            assert_eq!(&data[..20], &[0xa5; 20]);
+            assert_eq!(&data[20..], &[0; 13]);
+            let p = _aligned_offset_recalloc(p, 1, 8, 64, 3);
+            assert!(!p.is_null());
+            assert_eq!(_aligned_msize(p, 64, 3), 8);
+            assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), 8), &[0xa5; 8]);
+            _aligned_free(p);
+        }
+    }
+
+    #[test]
+    fn realloc_header_overflow_leaves_original_block_live() {
+        unsafe {
+            let p = malloc(7);
+            assert!(!p.is_null());
+            p.cast::<u8>().write(0x5a);
+            assert!(realloc(p, usize::MAX).is_null());
+            assert_eq!(errno::get(), ENOMEM);
+            assert_eq!(_msize(p), 7);
+            assert_eq!(p.cast::<u8>().read(), 0x5a);
+            free(p);
+        }
+    }
 }

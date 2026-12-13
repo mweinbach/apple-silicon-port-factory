@@ -583,7 +583,7 @@ pub fn builtin_dlls() -> &'static [BuiltinDll] {
             BuiltinDll { name: "ntdll.dll", exports: ntdll::EXPORTS, ordinals: &[] },
             BuiltinDll { name: "ucrtbase.dll", exports: ucrt::EXPORTS, ordinals: &[] },
             BuiltinDll { name: "msvcrt.dll", exports: msvcrt::EXPORTS, ordinals: &[] },
-            BuiltinDll { name: "user32.dll", exports: user32::EXPORTS, ordinals: &[] },
+            BuiltinDll { name: "user32.dll", exports: user32::EXPORTS, ordinals: &[(2521, "GetProcessUIContextInformation")] },
             BuiltinDll { name: "advapi32.dll", exports: advapi32::EXPORTS, ordinals: &[] },
             BuiltinDll { name: "dxgi.dll", exports: dxgi::EXPORTS, ordinals: dxgi::ORDINALS },
             BuiltinDll { name: "d3d12.dll", exports: d3d12::EXPORTS, ordinals: d3d12::ORDINALS },
@@ -970,7 +970,8 @@ pub fn plain_builtin_fns() -> &'static [usize] {
             ntdll::RtlInitializeSRWLock as *const () as usize,
             ntdll::RtlQueryPerformanceCounter as *const () as usize,
             ntdll::RtlQueryPerformanceFrequency as *const () as usize,
-            // UCRT pure-host leaf heap/locale/ctype/string functions (never invoke guest callbacks)
+            // UCRT pure-host leaves. Checked strings, collation and secure
+            // conversion paths may invoke a guest invalid-parameter handler.
             ucrt::heap::free as *const () as usize,
             ucrt::heap::_free_base as *const () as usize,
             ucrt::locale::_lock_locales as *const () as usize,
@@ -1035,35 +1036,15 @@ pub fn plain_builtin_fns() -> &'static [usize] {
             ucrt::string::strnlen as *const () as usize,
             ucrt::string::strcmp as *const () as usize,
             ucrt::string::strncmp as *const () as usize,
-            ucrt::string::_stricmp as *const () as usize,
-            ucrt::string::_strnicmp as *const () as usize,
-            ucrt::string::_stricmp_l as *const () as usize,
-            ucrt::string::_strnicmp_l as *const () as usize,
-            ucrt::string::_strcmpi as *const () as usize,
-            ucrt::string::strcoll as *const () as usize,
-            ucrt::string::_stricoll as *const () as usize,
-            ucrt::string::_strncoll as *const () as usize,
-            ucrt::string::_strnicoll as *const () as usize,
-            ucrt::string::strxfrm as *const () as usize,
             ucrt::string::strcpy as *const () as usize,
             ucrt::string::strncpy as *const () as usize,
             ucrt::string::strcat as *const () as usize,
             ucrt::string::strncat as *const () as usize,
-            ucrt::string::strcpy_s as *const () as usize,
-            ucrt::string::strncpy_s as *const () as usize,
-            ucrt::string::strcat_s as *const () as usize,
-            ucrt::string::strncat_s as *const () as usize,
             ucrt::string::_strdup as *const () as usize,
             ucrt::string::strspn as *const () as usize,
             ucrt::string::strcspn as *const () as usize,
             ucrt::string::strpbrk as *const () as usize,
-            ucrt::string::strtok_s as *const () as usize,
-            ucrt::string::strtok as *const () as usize,
             ucrt::string::__strncnt as *const () as usize,
-            ucrt::string::_strlwr as *const () as usize,
-            ucrt::string::_strupr as *const () as usize,
-            ucrt::string::_strlwr_s as *const () as usize,
-            ucrt::string::_strupr_s as *const () as usize,
             ucrt::string::_strrev as *const () as usize,
             ucrt::string::_strset as *const () as usize,
             ucrt::string::_strnset as *const () as usize,
@@ -1075,25 +1056,11 @@ pub fn plain_builtin_fns() -> &'static [usize] {
             ucrt::string::strchr as *const () as usize,
             ucrt::string::strrchr as *const () as usize,
             ucrt::string::strstr as *const () as usize,
-            ucrt::string::memcpy_s as *const () as usize,
-            ucrt::string::memmove_s as *const () as usize,
-            ucrt::string::wmemcpy_s as *const () as usize,
-            ucrt::string::wmemmove_s as *const () as usize,
-            ucrt::string::_memicmp as *const () as usize,
             ucrt::string::_memccpy as *const () as usize,
             ucrt::string::wcslen as *const () as usize,
             ucrt::string::wcsnlen as *const () as usize,
             ucrt::string::wcscmp as *const () as usize,
             ucrt::string::wcsncmp as *const () as usize,
-            ucrt::string::_wcsicmp as *const () as usize,
-            ucrt::string::_wcsnicmp as *const () as usize,
-            ucrt::string::_wcsicmp_l as *const () as usize,
-            ucrt::string::_wcsnicmp_l as *const () as usize,
-            ucrt::string::wcscoll as *const () as usize,
-            ucrt::string::_wcsicoll as *const () as usize,
-            ucrt::string::_wcsncoll as *const () as usize,
-            ucrt::string::_wcsnicoll as *const () as usize,
-            ucrt::string::wcsxfrm as *const () as usize,
             ucrt::string::wcschr as *const () as usize,
             ucrt::string::wcsrchr as *const () as usize,
             ucrt::string::wcsstr as *const () as usize,
@@ -1101,21 +1068,10 @@ pub fn plain_builtin_fns() -> &'static [usize] {
             ucrt::string::wcsncpy as *const () as usize,
             ucrt::string::wcscat as *const () as usize,
             ucrt::string::wcsncat as *const () as usize,
-            ucrt::string::wcscpy_s as *const () as usize,
-            ucrt::string::wcsncpy_s as *const () as usize,
-            ucrt::string::wcscat_s as *const () as usize,
-            ucrt::string::wcsncat_s as *const () as usize,
             ucrt::string::_wcsdup as *const () as usize,
             ucrt::string::wcsspn as *const () as usize,
             ucrt::string::wcscspn as *const () as usize,
             ucrt::string::wcspbrk as *const () as usize,
-            ucrt::string::wcstok_s as *const () as usize,
-            ucrt::string::wcstok as *const () as usize,
-            ucrt::string::_wcstok as *const () as usize,
-            ucrt::string::_wcslwr as *const () as usize,
-            ucrt::string::_wcsupr as *const () as usize,
-            ucrt::string::_wcslwr_s as *const () as usize,
-            ucrt::string::_wcsupr_s as *const () as usize,
             ucrt::string::_wcsrev as *const () as usize,
             ucrt::string::_wcsset as *const () as usize,
             ucrt::string::_wcsnset as *const () as usize,
@@ -1124,21 +1080,15 @@ pub fn plain_builtin_fns() -> &'static [usize] {
             // zero XMM args, never invoke guest comparator callbacks).
             ucrt::convert::mbstowcs as *const () as usize,
             ucrt::convert::wcstombs as *const () as usize,
-            ucrt::convert::mbstowcs_s as *const () as usize,
-            ucrt::convert::wcstombs_s as *const () as usize,
             ucrt::convert::mbtowc as *const () as usize,
             ucrt::convert::mbrtowc as *const () as usize,
             ucrt::convert::mblen as *const () as usize,
             ucrt::convert::mbrlen as *const () as usize,
             ucrt::convert::wctomb as *const () as usize,
-            ucrt::convert::wctomb_s as *const () as usize,
             ucrt::convert::wcrtomb as *const () as usize,
-            ucrt::convert::wcrtomb_s as *const () as usize,
             ucrt::convert::btowc as *const () as usize,
             ucrt::convert::wctob as *const () as usize,
             ucrt::convert::mbsinit as *const () as usize,
-            ucrt::convert::mbsrtowcs as *const () as usize,
-            ucrt::convert::wcsrtombs as *const () as usize,
             ucrt::convert::rand as *const () as usize,
             ucrt::convert::srand as *const () as usize,
             ucrt::convert::rand_s as *const () as usize,
@@ -1522,10 +1472,6 @@ mod tests {
         let math: std::collections::HashSet<usize> = pure_float_math_fns().iter().copied().collect();
 
         for (dll, sym) in [
-            ("ucrtbase.dll", "strcpy_s"),
-            ("ucrtbase.dll", "strncpy_s"),
-            ("ucrtbase.dll", "strcat_s"),
-            ("ucrtbase.dll", "strncat_s"),
             ("ucrtbase.dll", "memcpy"),
             ("ucrtbase.dll", "memmove"),
             ("ucrtbase.dll", "memset"),
@@ -1538,14 +1484,6 @@ mod tests {
             ("ucrtbase.dll", "wcsrchr"),
             ("ucrtbase.dll", "wcsstr"),
             ("api-ms-win-crt-string-l1-1-0.dll", "memset"),
-            ("ucrtbase.dll", "memcpy_s"),
-            ("ucrtbase.dll", "memmove_s"),
-            ("ucrtbase.dll", "wcscpy_s"),
-            ("ucrtbase.dll", "wcsncpy_s"),
-            ("ucrtbase.dll", "wcscat_s"),
-            ("ucrtbase.dll", "wcsncat_s"),
-            ("ucrtbase.dll", "_wcsicmp"),
-            ("ucrtbase.dll", "_wcsnicmp"),
             ("msvcrt.dll", "strlen"),
             ("msvcrt.dll", "strcmp"),
             ("msvcrt.dll", "strncmp"),
@@ -1576,8 +1514,6 @@ mod tests {
             ("xinput1_4.dll", "XInputGetStateEx"),
             ("msvcp140.dll", "_Thrd_yield"),
             ("api-ms-win-crt-private-l1-1-0.dll", "_o_free"),
-            ("ucrtbase.dll", "mbstowcs_s"),
-            ("ucrtbase.dll", "wcstombs_s"),
             ("ucrtbase.dll", "mbstowcs"),
             ("ucrtbase.dll", "wcstombs"),
             ("ucrtbase.dll", "mbrtowc"),
@@ -1587,8 +1523,36 @@ mod tests {
             assert!(plain.contains(&p), "{dll}!{sym} missing from plain_builtin_fns");
         }
 
+        // A failing CRT validation can re-enter guest code through either
+        // invalid-parameter handler. That requires the full callback bridge.
+        for sym in [
+            // Bounded copies, concatenation and memory operations validate buffers and sizes.
+            "strcpy_s", "strncpy_s", "strcat_s", "strncat_s", "wcscpy_s", "wcsncpy_s", "wcscat_s",
+            "wcsncat_s", "memcpy_s", "memmove_s", "wmemcpy_s", "wmemmove_s",
+            // Case conversion and tokenization delegate to checked helpers, including the legacy wrappers.
+            "_strlwr", "_strupr", "_strlwr_s", "_strupr_s", "_wcslwr", "_wcsupr", "_wcslwr_s",
+            "_wcsupr_s", "strtok_s", "strtok", "wcstok_s", "wcstok", "_wcstok",
+            // Comparisons and sort keys validate string pointers and result lengths.
+            "_stricmp", "_strnicmp", "_stricmp_l", "_strnicmp_l", "_strcmpi", "strcoll", "_stricoll",
+            "_strncoll", "_strnicoll", "strxfrm", "_memicmp", "_wcsicmp", "_wcsnicmp", "_wcsicmp_l",
+            "_wcsnicmp_l", "wcscoll", "_wcsicoll", "_wcsncoll", "_wcsnicoll", "wcsxfrm",
+            // Secure conversions reject invalid destinations and sizes. Restartable
+            // conversions also validate the source pointer-to-pointer through the CRT.
+            "mbstowcs_s", "wcstombs_s", "wctomb_s", "wcrtomb_s", "mbsrtowcs", "wcsrtombs",
+            "mbsrtowcs_s", "wcsrtombs_s",
+            // Environment copies validate caller-owned output slots. Search paths can also
+            // invoke the handler if the matching filename exceeds the supplied buffer.
+            "getenv_s", "_wgetenv_s", "_dupenv_s", "_wdupenv_s",
+            "_searchenv", "_searchenv_s", "_wsearchenv", "_wsearchenv_s",
+            // The wide error formatting routines validate caller-provided storage.
+            "_wcserror_s", "__wcserror_s",
+        ] {
+            let p = lookup("ucrtbase.dll", sym).unwrap_or_else(|| panic!("missing {sym}")) as usize;
+            assert!(!plain.contains(&p), "{sym} can call an invalid-parameter handler");
+        }
+
         // Functions with guest comparator callbacks must stay strictly excluded from DF_PLAIN.
-        for sym in ["qsort", "qsort_s", "bsearch", "bsearch_s"] {
+        for sym in ["qsort", "qsort_s", "bsearch", "bsearch_s", "_lfind", "_lfind_s", "_lsearch"] {
             let p = lookup("ucrtbase.dll", sym).unwrap() as usize;
             assert!(!plain.contains(&p), "ucrtbase.dll!{sym} must NOT be in plain_builtin_fns");
         }

@@ -1,7 +1,8 @@
-//! d2d1.dll: Native Direct2D 1.0 / 1.1 COM runtime & software RGBA32 rasterizer
+//! d2d1.dll: Native Direct2D COM runtime & software RGBA32 rasterizer
 //! integrated with DirectWrite (`dwrite.rs`) and GDI (`gdi32.rs`).
 
 mod abi;
+mod color_context;
 mod geometry;
 mod raster;
 mod render_target;
@@ -52,7 +53,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 // ============================================================================
-// ID2D1Factory / ID2D1Factory1 Vtable (27 slots)
+// ID2D1Factory / ID2D1Factory1 / ID2D1Factory2 vtable (28 slots, d2d1_2.idl).
 // ============================================================================
 
 struct FactoryInner {
@@ -62,7 +63,7 @@ struct FactoryInner {
 type PFactory = *mut ComObj<FactoryInner>;
 
 unsafe extern "win64" fn fac_qi(this: PFactory, riid: *const u8, ppv: *mut *mut c_void) -> HRESULT {
-    qi_helper_bytes(this, riid, ppv, &[G_ID2D1_FACTORY, G_ID2D1_FACTORY1])
+    qi_helper_bytes(this, riid, ppv, &[G_ID2D1_FACTORY, G_ID2D1_FACTORY1, G_ID2D1_FACTORY2])
 }
 unsafe extern "win64" fn fac_reload_metrics(_this: PFactory) -> HRESULT { S_OK }
 unsafe extern "win64" fn fac_get_desktop_dpi(_this: PFactory, dpi_x: *mut f32, dpi_y: *mut f32) {
@@ -339,7 +340,11 @@ unsafe extern "win64" fn fac_create_device(
     let Some(fac) = ComPtr::retain(this as *mut c_void) else { return E_INVALIDARG; };
     let dev = ComObj::new(
         device_vtbl(),
-        DeviceInner { factory: fac, max_tex_mem: Mutex::new(256 * 1024 * 1024) },
+        DeviceInner {
+            factory: fac,
+            max_tex_mem: Mutex::new(256 * 1024 * 1024),
+            rendering_priority: Mutex::new(0),
+        },
     );
     out.write_unaligned(dev as *mut c_void);
     S_OK
@@ -399,7 +404,7 @@ unsafe extern "win64" fn fac_get_eff_props(_: PFactory, _: *const u8, out: *mut 
 }
 
 fn factory_vtbl() -> *const usize {
-    static V: OnceLock<[usize; 27]> = OnceLock::new();
+    static V: OnceLock<[usize; 28]> = OnceLock::new();
     register_vtable_once(&V, || {
         [
             fac_qi as *const () as usize,                         // 0
@@ -429,6 +434,7 @@ fn factory_vtbl() -> *const usize {
             fac_unreg_effect as *const () as usize,               // 24 UnregisterEffect
             fac_get_reg_effects as *const () as usize,            // 25 GetRegisteredEffects
             fac_get_eff_props as *const () as usize,              // 26 GetEffectProperties
+            fac_create_device as *const () as usize,              // 27 ID2D1Factory2::CreateDevice
         ]
     })
 }
@@ -457,7 +463,7 @@ pub unsafe extern "win64" fn D2D1CreateFactory(
     let Some(req) = read_guid_from_bytes(riid) else {
         return E_INVALIDARG;
     };
-    if req != IID_IUnknown && req != G_ID2D1_FACTORY && req != G_ID2D1_FACTORY1 {
+    if ![IID_IUnknown, G_ID2D1_FACTORY, G_ID2D1_FACTORY1, G_ID2D1_FACTORY2].contains(&req) {
         return E_NOINTERFACE;
     }
     factory.write_unaligned(new_factory_com(factory_type));

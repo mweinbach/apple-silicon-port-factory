@@ -6,6 +6,8 @@
 //! / `WlanFreeMemory`), interface enumeration, notification callback registration,
 //! reason code formatting, and honest error reporting for hardware WLAN queries.
 
+mod psd;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
@@ -547,31 +549,100 @@ pub unsafe extern "win64" fn WlanHostedNetworkQueryStatus(
 // Reason code formatting
 // ---------------------------------------------------------------------------
 
+/// Wine 12.0-rc2 dlls/wlanapi/wlanapi.spec names this entry as a stub.
+/// The Windows SDK contract is entirely local to a caller-supplied IE block.
+pub unsafe extern "win64" fn WlanExtractPsdIEDataList(
+    client_handle: HANDLE,
+    ie_data_size: DWORD,
+    raw_ie_data: *const u8,
+    format: *const WCHAR,
+    reserved: *const c_void,
+    list: *mut *mut u8,
+) -> DWORD {
+    psd::extract(client_handle, ie_data_size, raw_ie_data, format, reserved, list)
+}
+
+// WLAN_REASON_CODE_* from wlanapi.h. The connection failure ranges start
+// halfway through each module's range, not immediately after the base.
 fn reason_code_text(code: DWORD) -> String {
-    match code {
-        0x0000_0000 => "The operation was successful.".to_string(),
-        0x0001_0001 => "The reason for failure is unknown.".to_string(),
-        0x0002_0001 => "The network is not compatible with the wireless adapter.".to_string(),
-        0x0002_0002 => "The profile is not compatible with the wireless adapter.".to_string(),
-        0x0002_0003 => "The network does not match the wireless profile.".to_string(),
-        0x0002_0004 => "The wireless profile is invalid.".to_string(),
-        0x0002_0005 => "The wireless network is not available.".to_string(),
-        0x0002_0006 => "The wireless network requires security.".to_string(),
-        0x0002_0007 => {
-            "The wireless network uses an unsupported authentication algorithm.".to_string()
-        }
-        0x0002_0008 => "The wireless network uses an unsupported cipher algorithm.".to_string(),
-        0x0002_000B => "The wireless network is blocked by group policy.".to_string(),
-        0x0003_0001 => "The wireless connection was disconnected by the user.".to_string(),
-        0x0003_0002 => "The wireless connection timed out.".to_string(),
-        0x0003_0003 => "The wireless association failed.".to_string(),
-        0x0003_0004 => "The wireless authentication failed.".to_string(),
-        0x0003_0005 => "The wireless security handshake failed.".to_string(),
-        0x0003_0006 => "The wireless security key is invalid.".to_string(),
-        0x0004_0001 => "The wireless profile XML is malformed.".to_string(),
-        0x0004_0002 => "The wireless profile SSID is missing or invalid.".to_string(),
-        _ => format!("WLAN reason code 0x{code:08X}"),
-    }
+    let text = match code {
+        0 => "The operation was successful.",
+        0x10001 => "The reason for failure is unknown.",
+        0x20001 => "The network is not compatible with the wireless adapter.",
+        0x20002 => "The profile is not compatible with the wireless adapter.",
+        0x28001 => "Automatic connection is disabled.",
+        0x28002 => "The wireless network is not visible.",
+        0x28003 => "Group Policy blocks this wireless network.",
+        0x28004 => "The user blocked this wireless network.",
+        0x28005 => "The network type is not allowed.",
+        0x28006 => "The network is on the list of failed connections.",
+        0x28007 => "The network is on the blocked list.",
+        0x28008 => "The list contains too many SSIDs.",
+        0x28009 => "The connection request failed.",
+        0x2800a => "The wireless scan request failed.",
+        0x2800b => "The wireless network is not available.",
+        0x2800c => "The wireless profile was changed or deleted.",
+        0x2800d => "The wireless security key does not match.",
+        0x2800e => "The user did not respond.",
+        0x2800f => "A client cannot use an access point profile.",
+        0x28010 => "Access point profiles are not allowed.",
+        0x28011 => "The Hotspot 2.0 profile was denied.",
+        0x30001 => "The operating system does not support the security settings.",
+        0x30002 => "The wireless adapter does not support the security settings.",
+        0x30003 => "The network type does not match the profile.",
+        0x30004 => "The physical layer type does not match the profile.",
+        0x30005 => "The network data rates do not match.",
+        0x38001 => "The user cancelled the connection.",
+        0x38002 => "The wireless association failed.",
+        0x38003 => "The wireless association timed out.",
+        0x38004 => "The connection failed before security negotiation.",
+        0x38005 => "Wireless security negotiation could not start.",
+        0x38006 => "Wireless security negotiation failed.",
+        0x38007 => "Wireless security negotiation timed out.",
+        0x38008 => "Roaming to another access point failed.",
+        0x38009 => "Security negotiation failed while roaming.",
+        0x3800a => "Security negotiation failed on the ad hoc network.",
+        0x3800b => "The wireless driver disconnected.",
+        0x3800c => "The wireless driver failed to complete the operation.",
+        0x3800d => "The wireless vendor component is not available.",
+        0x3800e => "The wireless vendor component is not responding.",
+        0x3800f => "The disconnection timed out.",
+        0x38010 => "An internal wireless error occurred.",
+        0x38011 => "The request for user input timed out.",
+        0x38012 => "There were too many wireless security attempts.",
+        0x38013 => "The wireless access point could not start.",
+        0x38014 => "No access point is visible.",
+        0x40001 => "The profile specifies an invalid key index.",
+        0x40002 => "The profile contains an unexpected pre-shared key.",
+        0x40003 => "The profile specifies an invalid key length.",
+        0x40004 => "The pre-shared key length is invalid.",
+        0x40005 => "The profile does not specify authentication and cipher settings.",
+        0x40006 => "The profile specifies too many authentication and cipher combinations.",
+        0x40007 => "The profile repeats an authentication and cipher combination.",
+        0x40008 => "The profile contains invalid raw security data.",
+        0x40009 => "The authentication and cipher combination is invalid.",
+        0x48001 => "The wireless security request for user input failed.",
+        0x48002 => "Wireless authentication did not start in time.",
+        0x48003 => "Wireless authentication did not finish in time.",
+        0x48004 => "Key exchange did not start in time.",
+        0x48005 => "Key exchange did not finish in time.",
+        0x80001 => "The wireless profile XML schema is invalid.",
+        0x80002 => "The wireless profile is missing.",
+        0x80003 => "The wireless profile name is invalid.",
+        0x80004 => "The wireless profile type is invalid.",
+        0x80005 => "The physical layer type is invalid.",
+        0x80006 => "The wireless profile is missing security settings.",
+        0x8000b => "The wireless profile contains conflicting security settings.",
+        0x8000c => "The wireless profile is missing required security information.",
+        0x8000d => "The wireless network type is invalid.",
+        0x80013 => "The wireless profile SSID is invalid.",
+        0x80014 => "The profile contains too many SSIDs.",
+        0x80017 => "The wireless channel is invalid.",
+        0x80018 => "The requested operation mode is not supported.",
+        0x8001a => "Automatic connection is not allowed.",
+        _ => return format!("WLAN reason code 0x{code:08X}"),
+    };
+    text.to_owned()
 }
 
 pub unsafe extern "win64" fn WlanReasonCodeToString(
@@ -797,6 +868,20 @@ mod tests {
             let nul = buf.iter().position(|&c| c == 0).unwrap();
             assert!(String::from_utf16_lossy(&buf[..nul]).contains("successful"));
 
+            for (code, fragment) in [
+                (0x28003, "Group Policy"),
+                (0x30004, "physical layer"),
+                (0x38003, "association timed out"),
+                (0x40001, "key index"),
+                (0x80001, "XML schema"),
+                (0xff12_3456, "0xFF123456"),
+            ] {
+                let mut raw = [0xfeu8; 194];
+                let out = raw.as_mut_ptr().add(1).cast::<u16>();
+                assert_eq!(WlanReasonCodeToString(code, 96, out, ptr::null_mut()), ERROR_SUCCESS);
+                assert!(crate::strings::read_wide_z(out, 96).contains(fragment));
+                assert_eq!((raw[0], raw[193]), (0xfe, 0xfe));
+            }
             let mut small = [0xFFFFu16; 6];
             assert_eq!(
                 WlanReasonCodeToString(

@@ -5,7 +5,12 @@
 //! `GetDlgItemInt`, `SendDlgItemMessage*`, `IsDialogMessage*`,
 //! `CheckDlgButton`, `IsDlgButtonChecked`, `GetNextDlgTabItem`).
 
+// Dialog units, font handling and group navigation follow Wine 12.0-rc2
+// dlls/user32/dialog.c (Copyright 1993, 1994, 1996 Alexandre Julliard,
+// LGPL-2.1-or-later) and dlls/win32u/sysparams.c.
 use super::defproc::DefWindowProcW;
+use crate::kernel32::process::MulDiv;
+use crate::misc::gdi32;
 use super::input;
 use super::message::{self, send_message, DispatchMessageA, DispatchMessageW, GetMessageW, PostQuitMessage, SendMessageA, SendMessageW, TranslateMessage};
 use super::window::{self, CreateWindowExW, DestroyWindow, EnableWindow, GetWindowLongPtrW, GetWindowTextA, GetWindowTextW, SetWindowLongPtrW, SetWindowTextA, SetWindowTextW, ShowWindow, SW_HIDE, SW_SHOWNORMAL};
@@ -57,6 +62,8 @@ struct DialogState {
     ended: bool,
     result: isize,
     def_id: u16,
+    base_units: (i32, i32),
+    font: usize,
 }
 
 fn dialogs() -> &'static Mutex<HashMap<usize, DialogState>> {
@@ -66,7 +73,10 @@ fn dialogs() -> &'static Mutex<HashMap<usize, DialogState>> {
 
 /// Clean up dialog metadata when an HWND is freed.
 pub(crate) fn forget_dialog(hwnd: usize) {
-    dialogs().lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd);
+    let dialog = dialogs().lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd);
+    if let Some(dialog) = dialog.filter(|d| d.font != 0) {
+        unsafe { gdi32::DeleteObject(dialog.font); }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -82,6 +92,7 @@ enum TemplateClass {
 
 #[derive(Debug)]
 struct ParsedItem {
+    help_id: u32,
     style: u32,
     ex_style: u32,
     x: i16,
@@ -96,6 +107,9 @@ struct ParsedItem {
 
 #[derive(Debug)]
 struct ParsedTemplate {
+    help_id: u32,
+    menu: (Option<u16>, Vec<u16>),
+    font: Option<[u8; 92]>,
     style: u32,
     ex_style: u32,
     x: i16,
@@ -107,14 +121,14 @@ struct ParsedTemplate {
     items: Vec<ParsedItem>,
 }
 
-struct TemplateCursor {
+pub(super) struct TemplateCursor {
     base: *const u8,
     off: usize,
     limit: Option<usize>,
 }
 
 impl TemplateCursor {
-    fn new(base: *const u8, limit: Option<usize>) -> Self {
+    pub(super) fn new(base: *const u8, limit: Option<usize>) -> Self {
         Self { base, off: 0, limit }
     }
 
@@ -128,6 +142,12 @@ impl TemplateCursor {
         Ok(())
     }
 
+    pub(super) fn skip(&mut self, bytes: usize) -> Result<(), ()> {
+        self.check(bytes)?;
+        self.off += bytes;
+        Ok(())
+    }
+
     unsafe fn read_u8(&mut self) -> Result<u8, ()> {
         self.check(1)?;
         let v = self.base.add(self.off).read_unaligned();
@@ -135,7 +155,7 @@ impl TemplateCursor {
         Ok(v)
     }
 
-    unsafe fn read_u16(&mut self) -> Result<u16, ()> {
+    pub(super) unsafe fn read_u16(&mut self) -> Result<u16, ()> {
         self.check(2)?;
         let v = (self.base.add(self.off) as *const u16).read_unaligned();
         self.off += 2;
@@ -146,14 +166,14 @@ impl TemplateCursor {
         Ok(self.read_u16()? as i16)
     }
 
-    unsafe fn read_u32(&mut self) -> Result<u32, ()> {
+    pub(super) unsafe fn read_u32(&mut self) -> Result<u32, ()> {
         self.check(4)?;
         let v = (self.base.add(self.off) as *const u32).read_unaligned();
         self.off += 4;
         Ok(v)
     }
 
-    fn align_dword(&mut self) -> Result<(), ()> {
+    pub(super) fn align_dword(&mut self) -> Result<(), ()> {
         let aligned = (self.off + 3) & !3;
         if let Some(lim) = self.limit {
             if aligned > lim {
@@ -164,7 +184,7 @@ impl TemplateCursor {
         Ok(())
     }
 
-    unsafe fn read_wide_z(&mut self) -> Result<Vec<u16>, ()> {
+    pub(super) unsafe fn read_wide_z(&mut self) -> Result<Vec<u16>, ()> {
         let mut out = Vec::new();
         for _ in 0..MAX_TEMPLATE_STR_LEN {
             let u = self.read_u16()?;
@@ -229,10 +249,10 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
         false
     };
 
-    let (style, ex_style, cdit, x, y, cx, cy) = if is_ex {
+    let (style, ex_style, cdit, x, y, cx, cy, help_id) = if is_ex {
         let _dlg_ver = cur.read_u16()?;
         let _sig = cur.read_u16()?;
-        let _help_id = cur.read_u32()?;
+        let help_id = cur.read_u32()?;
         let ex_style = cur.read_u32()?;
         let style = cur.read_u32()?;
         let cdit = cur.read_u16()?;
@@ -240,7 +260,7 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
         let y = cur.read_i16()?;
         let cx = cur.read_i16()?;
         let cy = cur.read_i16()?;
-        (style, ex_style, cdit, x, y, cx, cy)
+        (style, ex_style, cdit, x, y, cx, cy, help_id)
     } else {
         let style = cur.read_u32()?;
         let ex_style = cur.read_u32()?;
@@ -249,7 +269,7 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
         let y = cur.read_i16()?;
         let cx = cur.read_i16()?;
         let cy = cur.read_i16()?;
-        (style, ex_style, cdit, x, y, cx, cy)
+        (style, ex_style, cdit, x, y, cx, cy, 0)
     };
 
     if cdit as usize > MAX_DIALOG_ITEMS {
@@ -257,7 +277,7 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
     }
 
     // Menu (sz_Or_Ord)
-    let _ = cur.read_sz_or_ord()?;
+    let menu = cur.read_sz_or_ord()?;
 
     // Dialog class (sz_Or_Ord)
     let (cls_ord, cls_name) = cur.read_sz_or_ord()?;
@@ -272,21 +292,43 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
 
     // Optional font info is present iff DS_SETFONT is set (DS_SHELLFONT = DS_SETFONT | DS_FIXEDSYS;
     // DS_FIXEDSYS alone selects the fixed system font with no font block in the template).
-    if (style & DS_SETFONT) != 0 {
-        let _point_size = cur.read_u16()?;
-        if is_ex {
-            let _weight = cur.read_u16()?;
-            let _italic = cur.read_u8()?;
-            let _charset = cur.read_u8()?;
+    let font = if style & DS_SETFONT == 0 {
+        None
+    } else {
+        let point_size = cur.read_u16()?;
+        let mut font = [0u8; 92]; // LOGFONTW
+        if point_size == 0x7fff {
+            // The message-font sentinel omits the rest of the font descriptor.
+            let mut metrics = [0u8; 504];
+            metrics[..4].copy_from_slice(&504u32.to_le_bytes());
+            if super::misc::SystemParametersInfoW(0x29, 504, metrics.as_mut_ptr(), 0) != FALSE {
+                font.copy_from_slice(&metrics[408..500]);
+                Some(font)
+            } else {
+                None
+            }
+        } else {
+            let pixels = MulDiv(point_size as i16 as i32, window::GetDpiForSystem() as i32, 72);
+            font[..4].copy_from_slice(&pixels.wrapping_neg().to_le_bytes());
+            font[23] = 1; // DEFAULT_CHARSET
+            font[26] = 2; // PROOF_QUALITY
+            if is_ex {
+                font[16..20].copy_from_slice(&u32::from(cur.read_u16()?).to_le_bytes());
+                font[20] = cur.read_u8()?;
+                font[23] = cur.read_u8()?;
+            }
+            for (dst, unit) in font[28..90].chunks_exact_mut(2).zip(cur.read_wide_z()?) {
+                dst.copy_from_slice(&unit.to_le_bytes());
+            }
+            Some(font)
         }
-        let _typeface = cur.read_wide_z()?;
-    }
+    };
 
     let mut items = Vec::with_capacity(cdit as usize);
     for _ in 0..cdit {
         cur.align_dword()?;
-        let (istyle, iex_style, ix, iy, icx, icy, iid) = if is_ex {
-            let _help_id = cur.read_u32()?;
+        let (istyle, iex_style, ix, iy, icx, icy, iid, item_help_id) = if is_ex {
+            let help_id = cur.read_u32()?;
             let iex_style = cur.read_u32()?;
             let istyle = cur.read_u32()?;
             let ix = cur.read_i16()?;
@@ -294,7 +336,7 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
             let icx = cur.read_i16()?;
             let icy = cur.read_i16()?;
             let iid = cur.read_u32()?;
-            (istyle, iex_style, ix, iy, icx, icy, iid)
+            (istyle, iex_style, ix, iy, icx, icy, iid, help_id)
         } else {
             let istyle = cur.read_u32()?;
             let iex_style = cur.read_u32()?;
@@ -303,7 +345,7 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
             let icx = cur.read_i16()?;
             let icy = cur.read_i16()?;
             let iid = cur.read_u16()? as u32;
-            (istyle, iex_style, ix, iy, icx, icy, iid)
+            (istyle, iex_style, ix, iy, icx, icy, iid, 0)
         };
 
         let (icls_ord, icls_name) = cur.read_sz_or_ord()?;
@@ -338,6 +380,7 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
         };
 
         items.push(ParsedItem {
+            help_id: item_help_id,
             style: istyle,
             ex_style: iex_style,
             x: ix,
@@ -352,6 +395,9 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
     }
 
     Ok(ParsedTemplate {
+        help_id,
+        menu,
+        font,
         style,
         ex_style,
         x,
@@ -364,16 +410,34 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
     })
 }
 
-#[inline]
-fn dlu_x(v: i16) -> i32 {
-    // Standard 8x16 dialog base units: x * 8 / 4 = x * 2.
-    (v as i32) * 2
+unsafe fn dialog_font_units(font: usize) -> Option<(i32, i32)> {
+    let dc = gdi32::CreateCompatibleDC(0);
+    if dc == 0 { return None; }
+    let old = if font != 0 { gdi32::SelectObject(dc, font) } else { 0 };
+    let mut height = 0;
+    let width = gdi32::GdiGetCharDimensions(dc, std::ptr::null_mut(), &mut height);
+    if old != 0 { gdi32::SelectObject(dc, old); }
+    gdi32::DeleteDC(dc);
+    (width > 0 && height > 0).then_some((width, height))
 }
 
-#[inline]
-fn dlu_y(v: i16) -> i32 {
-    // Standard 8x16 dialog base units: y * 16 / 8 = y * 2.
-    (v as i32) * 2
+pub unsafe extern "win64" fn GetDialogBaseUnits() -> u32 {
+    static SYSTEM: OnceLock<(i32, i32)> = OnceLock::new();
+    let (cx, cy) = *SYSTEM.get_or_init(|| dialog_font_units(0).unwrap_or((8, 16)));
+    let dpi = window::GetDpiForSystem() as i32;
+    u32::from(MulDiv(cx, dpi, 96) as u16) | (u32::from(MulDiv(cy, dpi, 96) as u16) << 16)
+}
+
+pub unsafe extern "win64" fn MapDialogRect(hwnd: HWND, rect: *mut RECT) -> BOOL {
+    if rect.is_null() { return FALSE; }
+    let Some((x, y)) = dialogs().lock().unwrap_or_else(|e| e.into_inner())
+        .get(&(hwnd as usize)).map(|d| d.base_units) else { return FALSE };
+    let r = rect.read_unaligned();
+    rect.write_unaligned(RECT::new(
+        MulDiv(r.left, x, 4), MulDiv(r.top, y, 8),
+        MulDiv(r.right, x, 4), MulDiv(r.bottom, y, 8),
+    ));
+    TRUE
 }
 
 // ---------------------------------------------------------------------------
@@ -413,7 +477,7 @@ fn is_control_tab_stop(hwnd: usize) -> bool {
 }
 
 unsafe fn first_focusable_control(hdlg: usize) -> usize {
-    let children = window::children_of(hdlg);
+    let children = navigation_order(hdlg);
     for &c in &children {
         if is_control_tab_stop(c) {
             return c;
@@ -456,6 +520,8 @@ unsafe fn def_dlg_proc_impl(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     }
 
     match msg {
+        wm::GETFONT => dialogs().lock().unwrap_or_else(|e| e.into_inner())
+            .get(&h).map_or(0, |d| d.font as LRESULT),
         wm::CLOSE => {
             // Win32 DefDlgProc translates an unhandled WM_CLOSE into a posted
             // WM_COMMAND(IDCANCEL, BN_CLICKED, hwndCancel) so the dialog procedure
@@ -550,10 +616,27 @@ unsafe fn create_dialog_indirect_internal(
     let want_visible = (tmpl.style & ws::VISIBLE) != 0;
     let create_style = tmpl.style & !ws::VISIBLE;
 
+    let font = tmpl.font.as_ref().map_or(0, |lf| gdi32::CreateFontIndirectW(lf.as_ptr()));
+    let (x_unit, y_unit) = (font != 0).then(|| dialog_font_units(font)).flatten().unwrap_or_else(|| {
+        let units = GetDialogBaseUnits();
+        ((units & 0xffff) as i32, (units >> 16) as i32)
+    });
+    let dlu_x = |v: i16| MulDiv(i32::from(v), x_unit, 4);
+    let dlu_y = |v: i16| MulDiv(i32::from(v), y_unit, 8);
+    let menu = if create_style & ws::CHILD != 0 {
+        0
+    } else if let Some(id) = tmpl.menu.0 {
+        super::misc::LoadMenuW(hinstance, id as usize as LPCWSTR)
+    } else if !tmpl.menu.1.is_empty() {
+        let name: Vec<u16> = tmpl.menu.1.iter().copied().chain([0]).collect();
+        super::misc::LoadMenuW(hinstance, name.as_ptr())
+    } else {
+        0
+    };
     let cw = dlu_x(tmpl.cx).max(0);
     let ch = dlu_y(tmpl.cy).max(0);
     let mut rc = RECT::new(dlu_x(tmpl.x), dlu_y(tmpl.y), dlu_x(tmpl.x) + cw, dlu_y(tmpl.y) + ch);
-    window::AdjustWindowRectEx(&mut rc, create_style, FALSE, tmpl.ex_style);
+    window::AdjustWindowRectEx(&mut rc, create_style, (menu != 0) as BOOL, tmpl.ex_style);
 
     let default_cls_w = crate::strings::to_wide_z("#32770");
     let custom_cls_w: Vec<u16>;
@@ -584,13 +667,16 @@ unsafe fn create_dialog_indirect_internal(
         rc.width(),
         rc.height(),
         hwnd_parent,
-        0,
+        menu,
         hinstance,
         std::ptr::null_mut(),
     );
     if hdlg.is_null() {
+        if font != 0 { gdi32::DeleteObject(font); }
+        if menu != 0 && super::misc::IsMenu(menu) != FALSE { super::misc::DestroyMenu(menu); }
         return std::ptr::null_mut();
     }
+    if tmpl.help_id != 0 { window::SetWindowContextHelpId(hdlg, tmpl.help_id); }
 
     let h = hdlg as usize;
     // Ensure at least DLGWINDOWEXTRA bytes even for custom dialog classes.
@@ -607,12 +693,16 @@ unsafe fn create_dialog_indirect_internal(
             ended: false,
             result: 0,
             def_id: 0,
+            base_units: (x_unit, y_unit),
+            font,
         },
     );
 
     if dlg_proc != 0 {
         SetWindowLongPtrW(hdlg, DWLP_DLGPROC, dlg_proc as isize);
     }
+
+    if font != 0 { send_message(h, wm::SETFONT, font, 0); }
 
     // Create child controls from template items.
     let mut def_id: u16 = 0;
@@ -658,6 +748,9 @@ unsafe fn create_dialog_indirect_internal(
         );
         if child.is_null() {
             log::warn!("dialog {h:#x}: failed to create child control id={}", item.id);
+        } else {
+            if item.help_id != 0 { window::SetWindowContextHelpId(child, item.help_id); }
+            if font != 0 { send_message(child as usize, wm::SETFONT, font, 0); }
         }
     }
 
@@ -1112,13 +1205,78 @@ pub unsafe extern "win64" fn IsDlgButtonChecked(hdlg: HWND, id_button: i32) -> u
     SendMessageW(item, wm::BM_GETCHECK, 0, 0) as u32
 }
 
+pub unsafe extern "win64" fn CheckRadioButton(dialog: HWND, first: i32, last: i32, check: i32) -> BOOL {
+    if !window::exists(dialog as usize) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    for child in super::misc::descendant_windows(dialog as usize) {
+        let Some(id) = window::get(child).map(|w| w.data().id as i32) else { continue };
+        if (first..=last).contains(&id) {
+            send_message(child, wm::BM_SETCHECK, (id == check) as usize, 0);
+        }
+    }
+    TRUE
+}
+
+// Navigate the children of WS_EX_CONTROLPARENT containers in place, without
+// calling guest window procedures or holding the HWND table between lookups.
+fn navigation_order(dialog: usize) -> Vec<usize> {
+    const WS_EX_CONTROLPARENT: u32 = 0x0001_0000;
+    let mut order = Vec::new();
+    let mut pending = window::children_of(dialog);
+    pending.reverse();
+    let mut seen = std::collections::HashSet::from([dialog]);
+    while let Some(child) = pending.pop() {
+        if !seen.insert(child) { continue; }
+        let Some(w) = window::get(child) else { continue };
+        let container = {
+            let d = w.data();
+            d.visible && d.enabled && d.exstyle & WS_EX_CONTROLPARENT != 0
+        };
+        if container {
+            let nested = window::children_of(child);
+            if !nested.is_empty() {
+                pending.extend(nested.into_iter().rev());
+                continue;
+            }
+        }
+        order.push(child);
+    }
+    order
+}
+
+pub unsafe extern "win64" fn GetNextDlgGroupItem(dialog: HWND, control: HWND, previous: BOOL) -> HWND {
+    let mut current = if dialog == control { 0 } else { control as usize };
+    if current == 0 && previous != FALSE { return std::ptr::null_mut(); }
+    let order = navigation_order(dialog as usize);
+    if current == 0 {
+        let Some(&first) = order.first() else { return std::ptr::null_mut() };
+        if is_control_visible_enabled(first) { return first as HWND; }
+        current = first;
+    }
+    let Some(pos) = order.iter().position(|&h| h == current) else { return std::ptr::null_mut() };
+    let boundary = |i: usize| window::get(order[i]).is_some_and(|w| w.data().style & ws::GROUP != 0);
+    let n = order.len();
+    // Controls preceding the first group marker belong to the last group.
+    let start = (0..n).map(|k| (pos + n - k) % n).find(|&i| boundary(i)).unwrap_or(0);
+    let size = (1..n).find(|&k| boundary((start + k) % n)).unwrap_or(n);
+    let offset = (pos + n - start) % n;
+    for step in 1..size {
+        let delta = if previous != FALSE { size - step } else { step };
+        let next = order[(start + (offset + delta) % size) % n];
+        if is_control_visible_enabled(next) { return next as HWND; }
+    }
+    current as HWND
+}
+
 pub unsafe extern "win64" fn GetNextDlgTabItem(hdlg: HWND, hctl: HWND, b_previous: BOOL) -> HWND {
     let h = hdlg as usize;
     if !window::exists(h) {
         set_error(e::INVALID_WINDOW_HANDLE);
         return std::ptr::null_mut();
     }
-    let children = window::children_of(h);
+    let children = navigation_order(h);
     let tab_stops: Vec<usize> = children
         .iter()
         .copied()
@@ -1181,7 +1339,7 @@ unsafe fn is_dialog_message_impl(hdlg: HWND, lp_msg: *mut MSG, unicode: bool) ->
         return FALSE;
     }
 
-    if msg.message == wm::KEYDOWN && matches!(msg.wparam, VK_TAB | VK_RETURN | VK_ESCAPE) {
+    if msg.message == wm::KEYDOWN && matches!(msg.wparam, VK_TAB | VK_RETURN | VK_ESCAPE | 0x25..=0x28) {
         // Query the target control via WM_GETDLGCODE outside any locks before
         // consuming dialog navigation, default, or cancel keys.
         let target = if msg.hwnd != 0 && msg.hwnd != h && window::exists(msg.hwnd) {
@@ -1208,6 +1366,23 @@ unsafe fn is_dialog_message_impl(hdlg: HWND, lp_msg: *mut MSG, unicode: bool) ->
                     let next = GetNextDlgTabItem(hdlg, input::GetFocus(), prev);
                     if !next.is_null() {
                         send_message(h, wm::NEXTDLGCTL, next as usize, 1);
+                    }
+                    return TRUE;
+                }
+                0x25..=0x28 if dlg_code & controls::DLGC_WANTARROWS == 0 => {
+                    let previous = matches!(msg.wparam, 0x25 | 0x26) as BOOL;
+                    let next = GetNextDlgGroupItem(hdlg, target as HWND, previous) as usize;
+                    if next != 0 && send_message(next, wm::GETDLGCODE, msg.wparam, lp_msg as LPARAM)
+                        == (controls::DLGC_BUTTON | controls::DLGC_RADIOBUTTON)
+                    {
+                        input::set_focus(next);
+                        if window::get(next).is_some_and(|w| w.data().style & BS_TYPEMASK == controls::BS_AUTORADIOBUTTON)
+                            && send_message(next, wm::BM_GETCHECK, 0, 0) != 1
+                        {
+                            send_message(next, wm::BM_CLICK, 1, 0);
+                        }
+                    } else if next != 0 {
+                        send_message(h, wm::NEXTDLGCTL, next, 1);
                     }
                     return TRUE;
                 }
@@ -1291,6 +1466,10 @@ pub unsafe extern "win64" fn IsDialogMessageW(hdlg: HWND, lp_msg: *mut MSG) -> B
 
 pub unsafe extern "win64" fn IsDialogMessageA(hdlg: HWND, lp_msg: *mut MSG) -> BOOL {
     is_dialog_message_impl(hdlg, lp_msg, false)
+}
+
+pub unsafe extern "win64" fn IsDialogMessage(hdlg: HWND, lp_msg: *mut MSG) -> BOOL {
+    IsDialogMessageA(hdlg, lp_msg)
 }
 
 #[cfg(test)]
@@ -2289,6 +2468,91 @@ mod tests {
                 chars: Vec::new(),
             });
         }
+    }
+
+    #[test]
+    fn group_navigation_and_radio_checks_respect_boundaries_and_disabled_items() {
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::active());
+        std::thread::spawn(|| unsafe {
+            let mut template = build_std_header(ws::POPUP, 5, "Group");
+            let style = ws::CHILD | ws::VISIBLE | BS_AUTORADIOBUTTON;
+            push_std_ctrl(&mut template, 11, 0x80, style | ws::GROUP, "First");
+            push_std_ctrl(&mut template, 12, 0x80, style | ws::DISABLED, "Disabled");
+            push_std_ctrl(&mut template, 13, 0x80, style, "Last");
+            push_std_ctrl(&mut template, 14, 0x80, style | ws::GROUP, "Other");
+            push_std_ctrl(&mut template, 15, 0x80, style & !ws::VISIBLE, "Invisible");
+            let null = std::ptr::null_mut();
+            let dlg = CreateDialogIndirectParamW(null, template.as_ptr(), null, 0, 0);
+            assert!(!dlg.is_null());
+            let first = GetDlgItem(dlg, 11);
+            let last = GetDlgItem(dlg, 13);
+            let other = GetDlgItem(dlg, 14);
+            assert_eq!(GetNextDlgGroupItem(dlg, null, FALSE), first);
+            assert!(GetNextDlgGroupItem(dlg, dlg, TRUE).is_null());
+            assert_eq!(GetNextDlgGroupItem(dlg, first, FALSE), last);
+            assert_eq!(GetNextDlgGroupItem(dlg, first, TRUE), last);
+            assert_eq!(GetNextDlgGroupItem(dlg, last, FALSE), first);
+            assert_eq!(GetNextDlgGroupItem(dlg, other, TRUE), other);
+            assert_eq!(CheckDlgButton(dlg, 14, 1), TRUE);
+            assert_eq!(CheckRadioButton(dlg, 11, 13, 11), TRUE);
+            assert_eq!(IsDlgButtonChecked(dlg, 11), 1);
+            assert_eq!(IsDlgButtonChecked(dlg, 14), 1);
+            input::set_focus(first as usize);
+            let mut key = MSG { hwnd: first as usize, message: wm::KEYDOWN, wparam: 0x27, ..MSG::default() };
+            assert_eq!(IsDialogMessage(dlg, &mut key), TRUE);
+            assert_eq!(input::GetFocus(), last);
+            assert_eq!(IsDlgButtonChecked(dlg, 11), 0);
+            assert_eq!(IsDlgButtonChecked(dlg, 13), 1);
+            assert_eq!(IsDlgButtonChecked(dlg, 14), 1);
+            assert_eq!(CheckRadioButton(dlg, 11, 13, 20), TRUE);
+            assert_eq!(IsDlgButtonChecked(dlg, 13), 0);
+            let mut rect = RECT::new(-4, -8, 4, 8);
+            assert_eq!(MapDialogRect(dlg, &mut rect), TRUE);
+            let units = GetDialogBaseUnits();
+            let (x, y) = ((units & 0xffff) as i32, (units >> 16) as i32);
+            assert_eq!(rect, RECT::new(-x, -y, x, y));
+            assert_eq!(DestroyWindow(dlg), TRUE);
+            assert_eq!(CheckRadioButton(dlg, 11, 13, 11), FALSE);
+            assert_eq!(MapDialogRect(dlg, &mut rect), FALSE);
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn extended_template_owns_font_maps_unaligned_units_and_propagates_help_ids() {
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::active());
+        std::thread::spawn(|| unsafe {
+            let mut template = build_ex_header(ws::POPUP | DS_SETFONT, 1, "Help");
+            template[4..8].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+            push_u16(&mut template, 0x7fff); // lfMessageFont, no further descriptor
+            align4(&mut template);
+            let item_start = template.len();
+            push_ex_item(&mut template, 71, None, "Label", 0, &[]);
+            template[item_start..item_start + 4].copy_from_slice(&1234u32.to_le_bytes());
+            let null = std::ptr::null_mut();
+            let dlg = CreateDialogIndirectParamW(null, template.as_ptr(), null, 0, 0);
+            assert!(!dlg.is_null());
+            let label = GetDlgItem(dlg, 71);
+            assert_eq!(window::GetWindowContextHelpId(dlg), 0xdead_beef);
+            assert_eq!(window::GetWindowContextHelpId(label), 1234);
+            assert_eq!(window::SetWindowContextHelpId(label, 0), TRUE);
+            assert_eq!(window::GetWindowContextHelpId(label), 0);
+            let font = SendMessageW(dlg, wm::GETFONT, 0, 0) as usize;
+            assert_ne!(font, 0);
+            assert_eq!(SendMessageW(label, wm::GETFONT, 0, 0) as usize, font);
+            let (x, y) = dialog_font_units(font).unwrap();
+            let mut bytes = [0x5au8; 18];
+            let rect = bytes.as_mut_ptr().add(1).cast::<RECT>();
+            rect.write_unaligned(RECT::new(-4, -16, 12, 8));
+            assert_eq!(MapDialogRect(label, rect), FALSE);
+            assert_eq!(MapDialogRect(dlg, rect), TRUE);
+            assert_eq!(rect.read_unaligned(), RECT::new(-x, -2 * y, 3 * x, y));
+            assert_eq!((bytes[0], bytes[17]), (0x5a, 0x5a));
+            assert_eq!(DestroyWindow(dlg), TRUE);
+            assert_eq!(gdi32::GetObjectType(font), 0);
+            assert_eq!(window::SetWindowContextHelpId(label, 55), FALSE);
+        }).join().unwrap();
     }
 
     #[test]

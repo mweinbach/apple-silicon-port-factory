@@ -746,16 +746,21 @@ mod tests {
             assert_eq!(&stub[8..11], &[0x0F, 0x05, 0xC3]);
         }
 
-        // Non-syscall export names must never match.
-        for non_syscall in ["", "Nt", "Zw", "NtCurrentTeb", "RtlGetVersion", "CreateFileW"] {
+        // Wine 12.0-rc2 dlls/ntdll/ntdll.spec declares NtGetTickCount without
+        // -syscall. time.c reads user_shared_data directly and tests/virtual.c
+        // excludes both of these user-mode helpers from syscall enumeration.
+        const USER_MODE_NT_EXPORTS: &[&str] = &["NtCurrentTeb", "NtGetTickCount"];
+        for non_syscall in ["", "Nt", "Zw", "ZwGetTickCount", "RtlGetVersion", "CreateFileW"]
+            .into_iter()
+            .chain(USER_MODE_NT_EXPORTS.iter().copied())
+        {
             assert_eq!(lookup_ssn_by_name(non_syscall), None);
         }
 
-        // Every Nt*/Zw* syscall export in ntdll::EXPORTS (excluding inline user-mode NtCurrentTeb)
-        // must be present in SYSCALL_TABLE so port-loader emits canonical stubs for all of them.
+        // Every other Nt*/Zw* export must support numbered calls.
         for exp in crate::ntdll::EXPORTS {
             if (exp.name.starts_with("Nt") || exp.name.starts_with("Zw"))
-                && exp.name != "NtCurrentTeb"
+                && !USER_MODE_NT_EXPORTS.contains(&exp.name)
             {
                 assert!(
                     lookup_ssn_by_name(exp.name).is_some(),

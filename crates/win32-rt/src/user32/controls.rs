@@ -436,6 +436,8 @@ pub fn strip_win32_mnemonic(s: &str) -> String {
 
 #[derive(Default, Clone, Debug)]
 struct ButtonState {
+    // The compatibility state WORD also holds opaque application bits.
+    other_bits: u16,
     check: u32,
     pushed: bool,
     image: usize,
@@ -445,6 +447,7 @@ struct ButtonState {
 
 #[derive(Clone, Debug)]
 struct EditState {
+    word_break_proc: usize,
     sel_start: usize,
     sel_end: usize,
     limit: usize,
@@ -456,6 +459,7 @@ struct EditState {
 impl Default for EditState {
     fn default() -> Self {
         Self {
+            word_break_proc: 0,
             sel_start: 0,
             sel_end: 0,
             limit: DEFAULT_EDIT_LIMIT,
@@ -476,6 +480,28 @@ struct StaticState {
 fn button_states() -> &'static Mutex<HashMap<usize, ButtonState>> {
     static B: OnceLock<Mutex<HashMap<usize, ButtonState>>> = OnceLock::new();
     B.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// Wine 12.0-rc2 dlls/user32/button.c and dlls/win32u/window.c.
+// Copyright 1993 Johannes Ruscheinski, David Metcalfe, 1993-1994 Alexandre
+// Julliard. LGPL-2.1-or-later. (Get|Set)WindowWord and BM_* messages operate
+// on one state, including the check and depressed bits.
+pub(super) fn button_word(h: usize, replacement: Option<u16>) -> u16 {
+    let (old, check) = {
+        let mut buttons = button_states().lock().unwrap_or_else(|e| e.into_inner());
+        let st = buttons.entry(h).or_default();
+        let old = st.other_bits | (st.check & 3) as u16 | if st.pushed { BST_PUSHED as u16 } else { 0 };
+        if let Some(value) = replacement {
+            st.check = (value & 3) as u32;
+            st.pushed = value & BST_PUSHED as u16 != 0;
+            st.other_bits = value & !7;
+        }
+        (old, st.check)
+    };
+    if replacement.is_some() && (old & 3) as u32 != check && is_native_control(h) {
+        crate::macos::control_set_check(h, check);
+    }
+    old
 }
 
 fn edit_states() -> &'static Mutex<HashMap<usize, EditState>> {
@@ -790,21 +816,18 @@ pub(crate) unsafe extern "win64" fn button_wndproc(
             }
             0
         }
-        wm::BM_GETSTATE => {
-            let (check, pushed) = button_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&h)
-                .map(|s| (s.check, s.pushed))
-                .unwrap_or((BST_UNCHECKED, false));
-            let mut st = check & 0x3;
-            if pushed {
-                st |= BST_PUSHED;
+        wm::BM_GETSTATE => button_word(h, None) as LRESULT,
+        wm::SETFOCUS | wm::KILLFOCUS => {
+            {
+                let mut buttons = button_states().lock().unwrap_or_else(|e| e.into_inner());
+                let st = buttons.entry(h).or_default();
+                if msg == wm::SETFOCUS {
+                    st.other_bits |= BST_FOCUS as u16;
+                } else {
+                    st.other_bits &= !(BST_FOCUS as u16);
+                }
             }
-            if input::focus_window() == h {
-                st |= BST_FOCUS;
-            }
-            st as LRESULT
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         wm::BM_SETSTATE => {
             button_states()
@@ -1166,6 +1189,15 @@ pub(crate) unsafe extern "win64" fn edit_wndproc(
         wm::KILLFOCUS => {
             notify_parent_command(h, EN_KILLFOCUS);
             0
+        }
+        0x00d0 => { // EM_SETWORDBREAKPROC
+            edit_states().lock().unwrap_or_else(|e| e.into_inner())
+                .entry(h).or_default().word_break_proc = lparam as usize;
+            0
+        }
+        0x00d1 => { // EM_GETWORDBREAKPROC
+            edit_states().lock().unwrap_or_else(|e| e.into_inner())
+                .get(&h).map_or(0, |s| s.word_break_proc as LRESULT)
         }
         wm::EM_GETSEL => {
             let len = window::internal_text(h).map(|t| t.len()).unwrap_or(0);

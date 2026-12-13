@@ -147,11 +147,13 @@ pub unsafe extern "win64" fn WinUsb_ParseDescriptors(
         }
     };
     let mut cur = start_position as usize;
-    if cur < base || cur >= end {
+    if cur < base || cur >= end
+        || crate::kernel32::memory::inaccessible(cur, end - cur, false).is_some()
+    {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
-    while cur + 2 <= end {
+    while end - cur >= std::mem::size_of::<UsbCommonDescriptor>() {
         let common = unsafe { std::ptr::read_unaligned(cur as *const UsbCommonDescriptor) };
         if common.b_length < 2 {
             break;
@@ -177,7 +179,11 @@ pub unsafe extern "win64" fn WinUsb_ParseConfigurationDescriptor(
     interface_sub_class: i32,
     interface_protocol: i32,
 ) -> *mut c_void {
-    if configuration_descriptor.is_null() || start_position.is_null() {
+    const CONFIG_SIZE: usize = std::mem::size_of::<UsbConfigurationDescriptor>();
+    const INTERFACE_SIZE: usize = std::mem::size_of::<UsbInterfaceDescriptor>();
+    if configuration_descriptor.is_null() || start_position.is_null()
+        || crate::kernel32::memory::inaccessible(configuration_descriptor as usize, CONFIG_SIZE, false).is_some()
+    {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
@@ -185,7 +191,10 @@ pub unsafe extern "win64" fn WinUsb_ParseConfigurationDescriptor(
         std::ptr::read_unaligned(configuration_descriptor as *const UsbConfigurationDescriptor)
     };
     let total_len = cfg.w_total_length as ULONG;
-    if total_len < std::mem::size_of::<UsbConfigurationDescriptor>() as ULONG {
+    if cfg.b_descriptor_type != USB_CONFIGURATION_DESCRIPTOR_TYPE
+        || usize::from(cfg.b_length) < CONFIG_SIZE
+        || usize::from(cfg.b_length) > total_len as usize
+    {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
@@ -208,7 +217,10 @@ pub unsafe extern "win64" fn WinUsb_ParseConfigurationDescriptor(
             return std::ptr::null_mut();
         }
         let found_addr = found as usize;
-        if found_addr + std::mem::size_of::<UsbInterfaceDescriptor>() > end {
+        // Reject a short bLength even with enough trailing bytes in the
+        // configuration. Those bytes belong to the next descriptor.
+        if end - found_addr < INTERFACE_SIZE || usize::from(found.cast::<u8>().read()) < INTERFACE_SIZE {
+            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
             return std::ptr::null_mut();
         }
         let iface = unsafe { std::ptr::read_unaligned(found as *const UsbInterfaceDescriptor) };
@@ -222,7 +234,7 @@ pub unsafe extern "win64" fn WinUsb_ParseConfigurationDescriptor(
         if matches {
             return found;
         }
-        let step = (iface.b_length as usize).max(2);
+        let step = usize::from(iface.b_length);
         let next_addr = match found_addr.checked_add(step) {
             Some(n) if n < end => n,
             _ => return std::ptr::null_mut(),
@@ -730,6 +742,35 @@ mod tests {
             )
         };
         assert!(missing.is_null());
+    }
+
+    #[test]
+    fn parse_configuration_rejects_truncated_and_cross_descriptor_fields() {
+        unsafe {
+            let mut buffer = [
+                0xa5u8,
+                9, 2, 20, 0, 1, 1, 0, 0x80, 50,
+                2, 4, // too short to contain any fields of an interface
+                9, 4, 9, 1, 0, 3, 1, 1, 0,
+                0x5a,
+            ];
+            let cfg = buffer.as_mut_ptr().add(1);
+            let find = |start| WinUsb_ParseConfigurationDescriptor(cfg, start, -1, -1, -1, -1, -1);
+            assert!(find(cfg).is_null());
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(find(cfg.add(11)), cfg.add(11).cast());
+            assert!(find(cfg.add(20)).is_null());
+            assert!(find(cfg.sub(1)).is_null());
+            cfg.add(1).write(1); // not a configuration descriptor
+            assert!(find(cfg.add(11)).is_null());
+            cfg.add(1).write(2);
+            cfg.add(2).write(19); // interface runs past the declared total
+            assert!(find(cfg.add(11)).is_null());
+            assert_eq!((buffer[0], buffer[21]), (0xa5, 0x5a));
+            let high = (usize::MAX - 2) as *const u8;
+            assert!(WinUsb_ParseDescriptors(high, 4, high, 4).is_null());
+            assert!(WinUsb_ParseConfigurationDescriptor(high, high, -1, -1, -1, -1, -1).is_null());
+        }
     }
 
     #[test]

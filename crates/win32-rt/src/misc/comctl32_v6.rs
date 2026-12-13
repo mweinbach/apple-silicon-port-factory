@@ -4,14 +4,20 @@
 //! `LoadIconMetric`, `LoadIconWithScaleDown`, `DrawShadowText`, `DllGetVersion` 6.16).
 //!
 //! Ported from Wine 11.23 dlls/comctl32_v6/ and dlls/comctl32/ (LGPL-2.1-or-later).
+//! Image-list storage, drawing and drag operations follow Wine 12.0-rc2
+//! dlls/comctl32/imagelist.c. Copyright 1998 Eric Kohl, 2000 Jason Mawdsley,
+//! 2001 and 2004 Michael Stefaniuc, 2001 Charles Loep, 2002 Dimitrie O. Paun,
+//! 2009 Owen Rudge. LGPL-2.1-or-later.
 
 use crate::com::{
     self, com_add_ref, guid, qi_helper, ComObj, Guid,
 };
 use crate::misc::{gdi32, uxtheme};
+use super::comctl32::bitmap::{self, Raster};
+use super::comctl32::image_stream::{ImageStorage, Snapshot};
 use crate::types::*;
 use crate::user32::{
-    self, class, cursor, defproc, message, misc as u32_misc, window, LPARAM, LRESULT, POINT, RECT,
+    self, class, cursor, defproc, misc as u32_misc, window, LPARAM, LRESULT, POINT, RECT,
     WPARAM,
 };
 use std::collections::{HashMap, HashSet};
@@ -19,7 +25,45 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+// v5 and v6 use the same Win64 slot adapters for the long control signatures.
+pub use super::comctl32::construct::{CreateToolbarEx, CreateUpDownControl, ImageList_DrawEx};
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "CreateToolbarEx", ptr: super::comctl32::TOOLBAR_ENTRY },
+    crate::Export { name: "CreateUpDownControl", ptr: super::comctl32::UPDOWN_ENTRY },
+    crate::Export { name: "ImageList_DrawEx", ptr: super::comctl32::DRAW_EX_ENTRY },
+    // Wine 12.0-rc2 dlls/comctl32_v6/comctl32_v6.spec, forwarded ordinals.
+    crate::Export { name: "StrChrA", ptr: crate::Ptr(crate::misc::shlwapi::StrChrA as *const ()) },
+    crate::Export { name: "StrRChrA", ptr: crate::Ptr(crate::misc::shlwapi::StrRChrA as *const ()) },
+    crate::Export { name: "StrCmpNA", ptr: crate::Ptr(crate::misc::shlwapi::StrCmpNA as *const ()) },
+    crate::Export { name: "StrCmpNIA", ptr: crate::Ptr(crate::misc::shlwapi::StrCmpNIA as *const ()) },
+    crate::Export { name: "StrStrA", ptr: crate::Ptr(crate::misc::shlwapi::StrStrA as *const ()) },
+    crate::Export { name: "StrStrIA", ptr: crate::Ptr(crate::misc::shell32::StrStrIA as *const ()) },
+    crate::Export { name: "StrCSpnA", ptr: crate::Ptr(crate::misc::shlwapi::StrCSpnA as *const ()) },
+    crate::Export { name: "StrToIntA", ptr: crate::Ptr(crate::misc::shlwapi::StrToIntA as *const ()) },
+    crate::Export { name: "StrChrW", ptr: crate::Ptr(crate::misc::shlwapi::StrChrW as *const ()) },
+    crate::Export { name: "StrRChrW", ptr: crate::Ptr(crate::misc::shlwapi::StrRChrW as *const ()) },
+    crate::Export { name: "StrCmpNW", ptr: crate::Ptr(crate::misc::shlwapi::StrCmpNW as *const ()) },
+    crate::Export { name: "StrCmpNIW", ptr: crate::Ptr(crate::misc::shlwapi::StrCmpNIW as *const ()) },
+    crate::Export { name: "StrStrW", ptr: crate::Ptr(crate::misc::shlwapi::StrStrW as *const ()) },
+    crate::Export { name: "StrStrIW", ptr: crate::Ptr(crate::misc::shell32::StrStrIW as *const ()) },
+    crate::Export { name: "StrCSpnW", ptr: crate::Ptr(crate::misc::shlwapi::StrCSpnW as *const ()) },
+    crate::Export { name: "StrToIntW", ptr: crate::Ptr(crate::misc::shlwapi::StrToIntW as *const ()) },
+    crate::Export { name: "StrChrIA", ptr: crate::Ptr(crate::misc::shlwapi::StrChrIA as *const ()) },
+    crate::Export { name: "StrChrIW", ptr: crate::Ptr(crate::misc::shlwapi::StrChrIW as *const ()) },
+    crate::Export { name: "StrRChrIA", ptr: crate::Ptr(crate::misc::shlwapi::StrRChrIA as *const ()) },
+    crate::Export { name: "StrRChrIW", ptr: crate::Ptr(crate::misc::shlwapi::StrRChrIW as *const ()) },
+    crate::Export { name: "StrRStrIA", ptr: crate::Ptr(crate::misc::shlwapi::StrRStrIA as *const ()) },
+    crate::Export { name: "StrRStrIW", ptr: crate::Ptr(crate::misc::shlwapi::StrRStrIW as *const ()) },
+    crate::Export { name: "StrCSpnIA", ptr: crate::Ptr(crate::misc::shlwapi::StrCSpnIA as *const ()) },
+    crate::Export { name: "StrCSpnIW", ptr: crate::Ptr(crate::misc::shlwapi::StrCSpnIW as *const ()) },
+    crate::Export { name: "DrawTextWrap", ptr: crate::Ptr(crate::user32::misc::DrawTextW as *const ()) },
+    crate::Export { name: "DrawTextExPrivWrap", ptr: crate::Ptr(crate::user32::misc::DrawTextExW as *const ()) },
+    crate::Export { name: "ExtTextOutWrap", ptr: crate::Ptr(crate::misc::gdi32::ExtTextOutW as *const ()) },
+    crate::Export { name: "GetCharWidthWrap", ptr: crate::Ptr(crate::misc::gdi32::GetCharWidthW as *const ()) },
+    crate::Export { name: "GetTextExtentPointWrap", ptr: crate::Ptr(crate::misc::gdi32::GetTextExtentPointW as *const ()) },
+    crate::Export { name: "GetTextExtentPoint32Wrap", ptr: crate::Ptr(crate::misc::gdi32::GetTextExtentPoint32W as *const ()) },
+    crate::Export { name: "TextOutWrap", ptr: crate::Ptr(crate::misc::gdi32::TextOutW as *const ()) },
     crate::Export {
         name: "CreatePropertySheetPage",
         ptr: crate::Ptr(CreatePropertySheetPageA as *const ()),
@@ -100,6 +144,30 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (342, "SendNotifyEx"),
     (344, "TaskDialog"),
     (345, "TaskDialogIndirect"),
+    (350, "StrChrA"),
+    (351, "StrRChrA"),
+    (352, "StrCmpNA"),
+    (353, "StrCmpNIA"),
+    (354, "StrStrA"),
+    (355, "StrStrIA"),
+    (356, "StrCSpnA"),
+    (357, "StrToIntA"),
+    (358, "StrChrW"),
+    (359, "StrRChrW"),
+    (360, "StrCmpNW"),
+    (361, "StrCmpNIW"),
+    (362, "StrStrW"),
+    (363, "StrStrIW"),
+    (364, "StrCSpnW"),
+    (365, "StrToIntW"),
+    (366, "StrChrIA"),
+    (367, "StrChrIW"),
+    (368, "StrRChrIA"),
+    (369, "StrRChrIW"),
+    (372, "StrRStrIA"),
+    (373, "StrRStrIW"),
+    (374, "StrCSpnIA"),
+    (375, "StrCSpnIW"),
     (376, "IntlStrEqWorkerA"),
     (377, "IntlStrEqWorkerW"),
     (380, "LoadIconMetric"),
@@ -121,6 +189,13 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (412, "RemoveWindowSubclass"),
     (413, "DefSubclassProc"),
     (414, "MirrorIcon"),
+    (415, "DrawTextWrap"),
+    (416, "DrawTextExPrivWrap"),
+    (417, "ExtTextOutWrap"),
+    (418, "GetCharWidthWrap"),
+    (419, "GetTextExtentPointWrap"),
+    (420, "GetTextExtentPoint32Wrap"),
+    (421, "TextOutWrap"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1412,30 +1487,9 @@ pub unsafe extern "win64" fn DPA_GetSize(hdpa: *mut c_void) -> u64 {
         as u64
 }
 
-pub unsafe extern "win64" fn DPA_LoadStream(
-    ppdpa: *mut *mut c_void,
-    pfn: usize,
-    pstm: *mut c_void,
-    _pv_inst_data: *mut c_void,
-) -> HRESULT {
-    if ppdpa.is_null() || pfn == 0 || pstm.is_null() {
-        return E_INVALIDARG;
-    }
-    std::ptr::write_unaligned(ppdpa, std::ptr::null_mut());
-    E_NOTIMPL
-}
-
-pub unsafe extern "win64" fn DPA_SaveStream(
-    hdpa: *mut c_void,
-    pfn: usize,
-    pstm: *mut c_void,
-    _pv_inst_data: *mut c_void,
-) -> HRESULT {
-    if hdpa.is_null() || pfn == 0 || pstm.is_null() {
-        return E_INVALIDARG;
-    }
-    E_NOTIMPL
-}
+// Both common-control versions share DPA storage and stream encoding.
+// @exports DPA_LoadStream DPA_SaveStream
+pub use super::comctl32::{DPA_LoadStream, DPA_SaveStream};
 
 // ---------------------------------------------------------------------------
 // ImageList_* & IImageList / IImageList2 COM
@@ -1451,6 +1505,7 @@ struct ImageSlot {
 struct ImageListState {
     cx: i32,
     cy: i32,
+    storage: ImageStorage,
     flags: u32,
     bk_color: u32,
     overlays: [i32; 15],
@@ -1464,6 +1519,8 @@ struct ImageListObj {
 
 struct DragState {
     himl: usize,
+    base: usize,
+    background: usize,
     x_hot: i32,
     y_hot: i32,
     x_pos: i32,
@@ -1928,13 +1985,24 @@ unsafe extern "win64" fn iml_get_drag_image(
 
 unsafe extern "win64" fn iml_get_item_flags(
     this: *mut ComObj<ImageListObj>,
-    _i: i32,
+    i: i32,
     dw_flags: *mut u32,
 ) -> HRESULT {
     if dw_flags.is_null() {
         return E_POINTER;
     }
-    std::ptr::write_unaligned(dw_flags, ImageList_GetFlags(this as *mut c_void));
+    let Some(obj) = imagelist_from_handle(this.cast()) else { return E_INVALIDARG };
+    let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(slot) = st.images.get(i as usize) else { return E_INVALIDARG };
+    let alpha = if st.flags & 0xfe == 32 {
+        let Some(data) = super::comctl32::drawing::pixels(slot.hbm_image, st.cx, st.cy) else {
+            return E_FAIL;
+        };
+        data.iter().any(|p| p[3] != 0)
+    } else {
+        false
+    };
+    dw_flags.write_unaligned(alpha as u32); // ILIF_ALPHA
     S_OK
 }
 
@@ -1965,36 +2033,26 @@ unsafe extern "win64" fn iml_resize(
     let Some(obj) = imagelist_from_handle(this as *mut c_void) else {
         return E_INVALIDARG;
     };
-    let mut old_bitmaps = Vec::new();
-    {
-        let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let old_cx = st.cx;
-        let old_cy = st.cy;
-        st.cx = x_size;
-        st.cy = y_size;
-        for slot in &mut st.images {
-            if slot.orig_size.is_none() {
-                slot.orig_size = Some((old_cx, old_cy));
-            }
-            let new_img = copy_bitmap_slice(slot.hbm_image, 0, x_size, y_size);
-            let new_msk = if slot.hbm_mask != 0 {
-                copy_bitmap_slice(slot.hbm_mask, 0, x_size, y_size)
-            } else {
-                0
-            };
-            let prev_img = std::mem::replace(&mut slot.hbm_image, new_img);
-            let prev_msk = std::mem::replace(&mut slot.hbm_mask, new_msk);
-            if prev_img != 0 {
-                old_bitmaps.push(prev_img);
-            }
-            if prev_msk != 0 {
-                old_bitmaps.push(prev_msk);
-            }
-        }
+    let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !bitmap::valid_size(x_size, y_size, st.images.len()) {
+        return E_INVALIDARG;
     }
-    for hbm in old_bitmaps {
-        let _ = gdi32::DeleteObject(hbm);
+    let mut resized = Vec::new();
+    if resized.try_reserve_exact(st.images.len()).is_err() { return E_OUTOFMEMORY; }
+    let table = bitmap::palette(&st.storage, st.flags);
+    for slot in &st.images {
+        let Some(mut cell) = copy_slot(slot, (x_size, y_size), st.flags, &table) else {
+            discard_cells(resized);
+            return E_OUTOFMEMORY;
+        };
+        cell.orig_size = slot.orig_size.or(Some((st.cx, st.cy)));
+        resized.push(cell);
     }
+    st.cx = x_size;
+    st.cy = y_size;
+    let old = std::mem::replace(&mut st.images, resized);
+    drop(st);
+    discard_cells(old);
     S_OK
 }
 
@@ -2170,12 +2228,12 @@ unsafe extern "win64" fn iml_initialize(
     cy: i32,
     flags: u32,
     c_initial: i32,
-    _c_grow: i32,
+    c_grow: i32,
 ) -> HRESULT {
     if cx < 0 || cy < 0 || c_initial < 0 {
         return E_INVALIDARG;
     }
-    if (flags & 0xFE) != 0xFE && (cx == 0 || cy == 0) {
+    if !bitmap::valid_size(cx, cy, 1) && !((flags & 0xFE) == 0xFE && (cx == 0 || cy == 0)) {
         return E_INVALIDARG;
     }
     let Some(obj) = imagelist_from_handle(this as *mut c_void) else {
@@ -2186,6 +2244,7 @@ unsafe extern "win64" fn iml_initialize(
         st.cx = cx;
         st.cy = cy;
         st.flags = flags;
+        st.storage = ImageStorage::new(c_initial, c_grow);
         st.bk_color = CLR_NONE;
         st.overlays = [-1; 15];
         let prev = std::mem::take(&mut st.images);
@@ -2226,66 +2285,7 @@ unsafe extern "win64" fn iml_replace_from_image_list(
     _punk: *mut c_void,
     _dw_flags: u32,
 ) -> HRESULT {
-    if i < 0 || i_src < 0 {
-        return E_INVALIDARG;
-    }
-    let (Some(dst_obj), Some(src_obj)) = (
-        imagelist_from_handle(this as *mut c_void),
-        imagelist_from_handle(pil),
-    ) else {
-        return E_INVALIDARG;
-    };
-    let (src_img, src_msk, src_orig) = {
-        let st = src_obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if (i_src as usize) >= st.images.len() {
-            return E_INVALIDARG;
-        }
-        let slot = &st.images[i_src as usize];
-        (slot.hbm_image, slot.hbm_mask, slot.orig_size)
-    };
-    let (dst_cx, dst_cy, has_mask) = {
-        let st = dst_obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if (i as usize) >= st.images.len() {
-            return E_INVALIDARG;
-        }
-        (st.cx, st.cy, (st.flags & ILC_MASK) != 0)
-    };
-    let new_img = copy_bitmap_slice(src_img, 0, dst_cx, dst_cy);
-    let new_msk = if has_mask && src_msk != 0 {
-        copy_bitmap_slice(src_msk, 0, dst_cx, dst_cy)
-    } else if has_mask {
-        create_cell_bitmap(dst_cx, dst_cy)
-    } else {
-        0
-    };
-    let old = {
-        let mut st = dst_obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if (i as usize) >= st.images.len() {
-            drop(st);
-            if new_img != 0 {
-                let _ = gdi32::DeleteObject(new_img);
-            }
-            if new_msk != 0 {
-                let _ = gdi32::DeleteObject(new_msk);
-            }
-            return E_INVALIDARG;
-        }
-        std::mem::replace(
-            &mut st.images[i as usize],
-            ImageSlot {
-                hbm_image: new_img,
-                hbm_mask: new_msk,
-                orig_size: src_orig,
-            },
-        )
-    };
-    if old.hbm_image != 0 {
-        let _ = gdi32::DeleteObject(old.hbm_image);
-    }
-    if old.hbm_mask != 0 {
-        let _ = gdi32::DeleteObject(old.hbm_mask);
-    }
-    S_OK
+    if ImageList_Copy(this.cast(), i, pil, i_src, 0) != FALSE { S_OK } else { E_INVALIDARG }
 }
 
 unsafe fn imagelist_from_handle<'a>(himl: *mut c_void) -> Option<&'a ComObj<ImageListObj>> {
@@ -2302,6 +2302,28 @@ unsafe fn imagelist_from_handle<'a>(himl: *mut c_void) -> Option<&'a ComObj<Imag
     Some(&*(himl as *const ComObj<ImageListObj>))
 }
 
+// Complete the native snapshot before any potentially reentrant IStream call.
+pub(super) unsafe fn image_stream_snapshot(himl: *mut c_void) -> Option<Snapshot> {
+    let obj = imagelist_from_handle(himl)?;
+    let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    Some(Snapshot {
+        cx: st.cx,
+        cy: st.cy,
+        flags: st.flags,
+        bk: st.bk_color,
+        overlays: st.overlays[..4].try_into().ok()?,
+        storage: st.storage.clone(),
+        cells: st.images.iter().map(|s| (s.hbm_image, s.hbm_mask)).collect(),
+    })
+}
+
+pub(super) unsafe fn restore_image_storage(himl: *mut c_void, storage: ImageStorage) -> bool {
+    let Some(obj) = imagelist_from_handle(himl) else { return false };
+    let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.storage = storage;
+    true
+}
+
 unsafe fn create_cell_bitmap(cx: i32, cy: i32) -> usize {
     let dc = gdi32::CreateCompatibleDC(0);
     let bmp = gdi32::CreateCompatibleBitmap(dc, cx.max(1), cy.max(1));
@@ -2309,33 +2331,15 @@ unsafe fn create_cell_bitmap(cx: i32, cy: i32) -> usize {
     bmp
 }
 
-unsafe fn copy_bitmap_slice(src_hbm: usize, src_x: i32, cx: i32, cy: i32) -> usize {
-    let dst_hbm = create_cell_bitmap(cx, cy);
-    if src_hbm == 0 || dst_hbm == 0 {
-        return dst_hbm;
-    }
-    let src_dc = gdi32::CreateCompatibleDC(0);
-    let dst_dc = gdi32::CreateCompatibleDC(0);
-    let old_src = gdi32::SelectObject(src_dc, src_hbm);
-    let old_dst = gdi32::SelectObject(dst_dc, dst_hbm);
-    let _ = gdi32::BitBlt(dst_dc, 0, 0, cx, cy, src_dc, src_x, 0, SRCCOPY);
-    let _ = gdi32::SelectObject(src_dc, old_src);
-    let _ = gdi32::SelectObject(dst_dc, old_dst);
-    let _ = gdi32::DeleteDC(src_dc);
-    let _ = gdi32::DeleteDC(dst_dc);
-    dst_hbm
-}
-
-unsafe fn bitmap_width(hbm: usize) -> i32 {
-    if hbm == 0 {
-        return 0;
-    }
-    let mut raw = [0u8; 32];
-    if gdi32::GetObjectW(hbm, 24, raw.as_mut_ptr()) >= 12 {
-        i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]])
-    } else {
-        0
-    }
+unsafe fn copy_slot(
+    src: &ImageSlot,
+    size: (i32, i32),
+    flags: u32,
+    palette: &[[u8; 4]],
+) -> Option<ImageSlot> {
+    let (hbm_image, hbm_mask) =
+        bitmap::copy_cell(src.hbm_image, src.hbm_mask, size, flags, palette)?;
+    Some(ImageSlot { hbm_image, hbm_mask, orig_size: src.orig_size })
 }
 
 pub unsafe extern "win64" fn ImageList_Create(
@@ -2343,9 +2347,9 @@ pub unsafe extern "win64" fn ImageList_Create(
     cy: i32,
     flags: u32,
     c_initial: i32,
-    _c_grow: i32,
+    c_grow: i32,
 ) -> *mut c_void {
-    if cx <= 0 || cy <= 0 || c_initial < 0 {
+    if !bitmap::valid_size(cx, cy, 1) || c_initial < 0 {
         return std::ptr::null_mut();
     }
     let obj = ComObj::new(
@@ -2354,6 +2358,7 @@ pub unsafe extern "win64" fn ImageList_Create(
             state: Mutex::new(ImageListState {
                 cx,
                 cy,
+                storage: ImageStorage::new(c_initial, c_grow),
                 flags,
                 bk_color: CLR_NONE,
                 overlays: [-1; 15],
@@ -2396,41 +2401,82 @@ pub unsafe extern "win64" fn ImageList_GetImageCount(himl: *mut c_void) -> i32 {
         .len() as i32
 }
 
+// Keep partially allocated cell batches private until every bitmap is ready.
+unsafe fn discard_cells(cells: impl IntoIterator<Item = ImageSlot>) {
+    for slot in cells {
+        if slot.hbm_image != 0 {
+            gdi32::DeleteObject(slot.hbm_image);
+        }
+        if slot.hbm_mask != 0 {
+            gdi32::DeleteObject(slot.hbm_mask);
+        }
+    }
+}
+
 pub unsafe extern "win64" fn ImageList_SetImageCount(himl: *mut c_void, new_count: u32) -> BOOL {
     let Some(obj) = imagelist_from_handle(himl) else {
         return FALSE;
     };
-    let (cx, cy, has_mask) = {
-        let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        (st.cx, st.cy, (st.flags & ILC_MASK) != 0)
-    };
-    let target = (new_count as usize).min(65536);
-    let mut to_delete = Vec::new();
     let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    while st.images.len() > target {
-        if let Some(slot) = st.images.pop() {
-            to_delete.push(slot);
-        }
+    let (cx, cy, has_mask) = (st.cx, st.cy, st.flags & ILC_MASK != 0);
+    let target = new_count as usize;
+    if !bitmap::valid_size(cx, cy, target) {
+        return FALSE;
+    }
+    let original = st.images.len();
+    if st.images.try_reserve(target.saturating_sub(original)).is_err() {
+        return FALSE;
     }
     while st.images.len() < target {
         let hbm_image = create_cell_bitmap(cx, cy);
         let hbm_mask = if has_mask { create_cell_bitmap(cx, cy) } else { 0 };
-        st.images.push(ImageSlot {
-            hbm_image,
-            hbm_mask,
-            orig_size: None,
-        });
-    }
-    drop(st);
-    for slot in to_delete {
-        if slot.hbm_image != 0 {
-            let _ = gdi32::DeleteObject(slot.hbm_image);
-        }
-        if slot.hbm_mask != 0 {
-            let _ = gdi32::DeleteObject(slot.hbm_mask);
+        st.images.push(ImageSlot { hbm_image, hbm_mask, orig_size: None });
+        if hbm_image == 0 || (has_mask && hbm_mask == 0) {
+            discard_cells(st.images.drain(original..));
+            return FALSE;
         }
     }
+    discard_cells(st.images.drain(target..));
+    st.storage.max = target + 1;
     TRUE
+}
+
+unsafe fn add_strip(
+    himl: *mut c_void,
+    hbm_image: usize,
+    hbm_mask: usize,
+    key: Option<u32>,
+) -> Option<i32> {
+    let obj = imagelist_from_handle(himl)?;
+    let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    let (cx, cy, flags) = (st.cx, st.cy, st.flags);
+    if !bitmap::valid_size(cx, cy, 1) {
+        return None;
+    }
+    let mut image = Raster::read(hbm_image)?;
+    let count = (image.width / cx) as usize;
+    let first = st.images.len();
+    if !bitmap::valid_size(cx, cy, first.checked_add(count)?) {
+        return None;
+    }
+    st.images.try_reserve(count).ok()?;
+    let mask = if let Some(color) = key {
+        Some(image.apply_key(hbm_image, color)?)
+    } else if flags & ILC_MASK != 0 && hbm_mask != 0 {
+        Some(Raster::read(hbm_mask)?)
+    } else {
+        None
+    };
+    let table = bitmap::palette(&st.storage, flags);
+    for i in 0..count {
+        let Some((hbm_image, hbm_mask)) = image.cell(i, mask.as_ref(), (cx, cy), flags, &table) else {
+            discard_cells(st.images.drain(first..));
+            return None;
+        };
+        st.images.push(ImageSlot { hbm_image, hbm_mask, orig_size: None });
+    }
+    st.storage.expand(first, count);
+    Some(first as i32)
 }
 
 pub unsafe extern "win64" fn ImageList_Add(
@@ -2438,43 +2484,15 @@ pub unsafe extern "win64" fn ImageList_Add(
     hbm_image: usize,
     hbm_mask: usize,
 ) -> i32 {
-    let Some(obj) = imagelist_from_handle(himl) else {
-        return -1;
-    };
-    let (cx, cy, has_mask) = {
-        let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        (st.cx, st.cy, (st.flags & ILC_MASK) != 0)
-    };
-    let bw = bitmap_width(hbm_image);
-    let count = if bw >= cx { (bw / cx).max(1) } else { 1 };
-    let mut added = Vec::with_capacity(count as usize);
-    for k in 0..count {
-        let img = copy_bitmap_slice(hbm_image, k * cx, cx, cy);
-        let msk = if has_mask && hbm_mask != 0 {
-            copy_bitmap_slice(hbm_mask, k * cx, cx, cy)
-        } else if has_mask {
-            create_cell_bitmap(cx, cy)
-        } else {
-            0
-        };
-        added.push(ImageSlot {
-            hbm_image: img,
-            hbm_mask: msk,
-            orig_size: None,
-        });
-    }
-    let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    let first_idx = st.images.len() as i32;
-    st.images.extend(added);
-    first_idx
+    add_strip(himl, hbm_image, hbm_mask, None).unwrap_or(-1)
 }
 
 pub unsafe extern "win64" fn ImageList_AddMasked(
     himl: *mut c_void,
     hbm_image: usize,
-    _cr_mask: u32,
+    cr_mask: u32,
 ) -> i32 {
-    ImageList_Add(himl, hbm_image, 0)
+    add_strip(himl, hbm_image, 0, Some(cr_mask)).unwrap_or(-1)
 }
 
 pub unsafe extern "win64" fn ImageList_Replace(
@@ -2486,49 +2504,25 @@ pub unsafe extern "win64" fn ImageList_Replace(
     let Some(obj) = imagelist_from_handle(himl) else {
         return FALSE;
     };
-    if i < 0 {
+    let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    if i < 0 || i as usize >= st.images.len() {
         return FALSE;
     }
-    let (cx, cy, has_mask) = {
-        let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if (i as usize) >= st.images.len() {
-            return FALSE;
-        }
-        (st.cx, st.cy, (st.flags & ILC_MASK) != 0)
-    };
-    let new_img = copy_bitmap_slice(hbm_image, 0, cx, cy);
-    let new_msk = if has_mask {
-        copy_bitmap_slice(hbm_mask, 0, cx, cy)
+    let Some(image) = Raster::read(hbm_image) else { return FALSE };
+    let mask = if st.flags & ILC_MASK != 0 && hbm_mask != 0 {
+        let Some(mask) = Raster::read(hbm_mask) else { return FALSE };
+        Some(mask)
     } else {
-        0
+        None
     };
-    let old = {
-        let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if (i as usize) >= st.images.len() {
-            drop(st);
-            if new_img != 0 {
-                let _ = gdi32::DeleteObject(new_img);
-            }
-            if new_msk != 0 {
-                let _ = gdi32::DeleteObject(new_msk);
-            }
-            return FALSE;
-        }
-        std::mem::replace(
-            &mut st.images[i as usize],
-            ImageSlot {
-                hbm_image: new_img,
-                hbm_mask: new_msk,
-                orig_size: None,
-            },
-        )
+    let table = bitmap::palette(&st.storage, st.flags);
+    let Some((image, mask)) = image.cell(0, mask.as_ref(), (st.cx, st.cy), st.flags, &table) else {
+        return FALSE;
     };
-    if old.hbm_image != 0 {
-        let _ = gdi32::DeleteObject(old.hbm_image);
-    }
-    if old.hbm_mask != 0 {
-        let _ = gdi32::DeleteObject(old.hbm_mask);
-    }
+    let slot = ImageSlot { hbm_image: image, hbm_mask: mask, orig_size: None };
+    let old = std::mem::replace(&mut st.images[i as usize], slot);
+    drop(st);
+    discard_cells([old]);
     TRUE
 }
 
@@ -2547,54 +2541,35 @@ pub unsafe extern "win64" fn ImageList_ReplaceIcon(
         hbm_mask: 0,
         hbm_color: 0,
     };
-    let got_info = hicon != 0 && cursor::GetIconInfo(hicon, &mut ii) != 0;
-    let src_img = if got_info { ii.hbm_color } else { 0 };
-    let src_msk = if got_info { ii.hbm_mask } else { 0 };
-    let (cx, cy, has_mask) = {
-        let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        (st.cx, st.cy, (st.flags & ILC_MASK) != 0)
-    };
-    let slot = ImageSlot {
-        hbm_image: copy_bitmap_slice(src_img, 0, cx, cy),
-        hbm_mask: if has_mask {
-            copy_bitmap_slice(src_msk, 0, cx, cy)
-        } else {
-            0
-        },
-        orig_size: None,
-    };
-    if got_info {
-        if ii.hbm_color != 0 {
-            let _ = gdi32::DeleteObject(ii.hbm_color);
-        }
-        if ii.hbm_mask != 0 {
-            let _ = gdi32::DeleteObject(ii.hbm_mask);
-        }
+    if hicon == 0 || cursor::GetIconInfo(hicon, &mut ii) == FALSE {
+        return -1;
     }
     let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    if i == -1 {
-        let idx = st.images.len() as i32;
+    let source = ImageSlot { hbm_image: ii.hbm_color, hbm_mask: ii.hbm_mask, orig_size: None };
+    let append = i == -1;
+    let valid = if append {
+        bitmap::valid_size(st.cx, st.cy, st.images.len() + 1) && st.images.try_reserve(1).is_ok()
+    } else {
+        i >= 0 && (i as usize) < st.images.len()
+    };
+    let slot = if valid {
+        let table = bitmap::palette(&st.storage, st.flags);
+        copy_slot(&source, (st.cx, st.cy), st.flags, &table)
+    } else {
+        None
+    };
+    discard_cells([source]);
+    let Some(slot) = slot else { return -1 };
+    if append {
+        let index = st.images.len();
+        st.storage.expand(index, 1);
         st.images.push(slot);
-        idx
-    } else if i >= 0 && (i as usize) < st.images.len() {
+        index as i32
+    } else {
         let old = std::mem::replace(&mut st.images[i as usize], slot);
         drop(st);
-        if old.hbm_image != 0 {
-            let _ = gdi32::DeleteObject(old.hbm_image);
-        }
-        if old.hbm_mask != 0 {
-            let _ = gdi32::DeleteObject(old.hbm_mask);
-        }
+        discard_cells([old]);
         i
-    } else {
-        drop(st);
-        if slot.hbm_image != 0 {
-            let _ = gdi32::DeleteObject(slot.hbm_image);
-        }
-        if slot.hbm_mask != 0 {
-            let _ = gdi32::DeleteObject(slot.hbm_mask);
-        }
-        -1
     }
 }
 
@@ -2609,6 +2584,10 @@ pub unsafe extern "win64" fn ImageList_Remove(himl: *mut c_void, i: i32) -> BOOL
     let removed = {
         let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if i == -1 {
+            if !st.images.is_empty() {
+                st.storage.max = st.storage.grow as usize;
+                st.overlays = [-1; 15];
+            }
             std::mem::take(&mut st.images)
         } else if i >= 0 && (i as usize) < st.images.len() {
             vec![st.images.remove(i as usize)]
@@ -2627,11 +2606,19 @@ pub unsafe extern "win64" fn ImageList_Remove(himl: *mut c_void, i: i32) -> BOOL
     TRUE
 }
 
+unsafe fn image_output<T>(value: *mut T) -> bool {
+    !value.is_null()
+        && crate::kernel32::memory::IsBadWritePtr(value.cast(), std::mem::size_of::<T>()) == FALSE
+}
+
 pub unsafe extern "win64" fn ImageList_GetIconSize(
     himl: *mut c_void,
     cx: *mut i32,
     cy: *mut i32,
 ) -> BOOL {
+    if (!cx.is_null() && !image_output(cx)) || (!cy.is_null() && !image_output(cy)) {
+        return FALSE;
+    }
     let Some(obj) = imagelist_from_handle(himl) else {
         return FALSE;
     };
@@ -2646,7 +2633,7 @@ pub unsafe extern "win64" fn ImageList_GetIconSize(
 }
 
 pub unsafe extern "win64" fn ImageList_SetIconSize(himl: *mut c_void, cx: i32, cy: i32) -> BOOL {
-    if cx <= 0 || cy <= 0 {
+    if !bitmap::valid_size(cx, cy, 1) {
         return FALSE;
     }
     let Some(obj) = imagelist_from_handle(himl) else {
@@ -2656,6 +2643,8 @@ pub unsafe extern "win64" fn ImageList_SetIconSize(himl: *mut c_void, cx: i32, c
         let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.cx = cx;
         st.cy = cy;
+        st.storage.max = st.storage.initial + 1;
+        st.overlays = [-1; 15];
         std::mem::take(&mut st.images)
     };
     for slot in old {
@@ -2708,6 +2697,9 @@ pub unsafe extern "win64" fn ImageList_SetFlags(himl: *mut c_void, flags: u32) -
     let old = {
         let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.flags = flags;
+        st.storage.max = st.storage.initial + 1;
+        st.storage.palette.clear();
+        st.overlays = [-1; 15];
         std::mem::take(&mut st.images)
     };
     for slot in old {
@@ -2751,115 +2743,105 @@ pub unsafe extern "win64" fn ImageList_Draw(
     ImageList_DrawEx(himl, i, hdc_dst, x, y, 0, 0, CLR_DEFAULT, CLR_DEFAULT, f_style)
 }
 
-pub unsafe extern "win64" fn ImageList_DrawEx(
-    himl: *mut c_void,
-    i: i32,
-    hdc_dst: usize,
-    x: i32,
-    y: i32,
-    dx: i32,
-    dy: i32,
-    rgb_bk: u32,
-    rgb_fg: u32,
-    f_style: u32,
-) -> BOOL {
-    let mut params = ImageListDrawParams {
-        cb_size: std::mem::size_of::<ImageListDrawParams>() as u32,
-        himl,
-        i,
-        hdc_dst,
-        x,
-        y,
-        cx: dx,
-        cy: dy,
-        x_bitmap: 0,
-        y_bitmap: 0,
-        rgb_bk,
-        rgb_fg,
-        f_style,
-        dw_rop: SRCCOPY,
-        f_state: 0,
-        frame: 0,
-        cr_effect: 0,
-    };
-    ImageList_DrawIndirect(&mut params)
-}
-
 pub unsafe extern "win64" fn ImageList_DrawIndirect(pimldp: *mut ImageListDrawParams) -> BOOL {
-    if pimldp.is_null() {
+    use crate::kernel32::memory::IsBadReadPtr;
+    if pimldp.is_null() || IsBadReadPtr(pimldp.cast(), 4) != FALSE {
         return FALSE;
     }
     let cb_size = std::ptr::read_unaligned(pimldp as *const u32) as usize;
     if cb_size < IMAGELISTDRAWPARAMS_V3_SIZE {
         return FALSE;
     }
-    let p = std::ptr::read_unaligned(pimldp as *const ImageListDrawParamsV1);
+    let full = cb_size >= std::mem::size_of::<ImageListDrawParams>();
+    let expected = if full {
+        std::mem::size_of::<ImageListDrawParams>()
+    } else {
+        IMAGELISTDRAWPARAMS_V3_SIZE
+    };
+    if IsBadReadPtr(pimldp.cast(), expected) != FALSE {
+        return FALSE;
+    }
+    let p = if full {
+        pimldp.read_unaligned()
+    } else {
+        let v1 = pimldp.cast::<ImageListDrawParamsV1>().read_unaligned();
+        ImageListDrawParams {
+            cb_size: v1.cb_size,
+            himl: v1.himl,
+            i: v1.i,
+            hdc_dst: v1.hdc_dst,
+            x: v1.x,
+            y: v1.y,
+            cx: v1.cx,
+            cy: v1.cy,
+            x_bitmap: v1.x_bitmap,
+            y_bitmap: v1.y_bitmap,
+            rgb_bk: v1.rgb_bk,
+            rgb_fg: v1.rgb_fg,
+            f_style: v1.f_style,
+            dw_rop: v1.dw_rop,
+            f_state: 0,
+            frame: 0,
+            cr_effect: 0,
+        }
+    };
     let Some(obj) = imagelist_from_handle(p.himl) else {
         return FALSE;
     };
-    let (hbm, cx, cy) = {
+    let (width, height, flags, background, cell, overlay) = {
         let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if p.i < 0 || (p.i as usize) >= st.images.len() {
+        let Some(slot) = st.images.get(p.i as usize) else {
             return FALSE;
-        }
-        (
-            st.images[p.i as usize].hbm_image,
-            if p.cx > 0 { p.cx } else { st.cx },
-            if p.cy > 0 { p.cy } else { st.cy },
-        )
+        };
+        let overlay = ((p.f_style >> 8) & 15).checked_sub(1)
+            .and_then(|i| st.images.get(st.overlays[i as usize] as usize))
+            .map(|s| (s.hbm_image, s.hbm_mask));
+        (st.cx, st.cy, st.flags, st.bk_color, (slot.hbm_image, slot.hbm_mask), overlay)
     };
-    if p.hdc_dst == 0 || hbm == 0 {
-        return TRUE;
-    }
-    let src_dc = gdi32::CreateCompatibleDC(p.hdc_dst);
-    let old = gdi32::SelectObject(src_dc, hbm);
-    let rop = if p.dw_rop != 0 { p.dw_rop } else { SRCCOPY };
-    let ok = gdi32::BitBlt(p.hdc_dst, p.x, p.y, cx, cy, src_dc, p.x_bitmap, p.y_bitmap, rop);
-    let _ = gdi32::SelectObject(src_dc, old);
-    let _ = gdi32::DeleteDC(src_dc);
-    ok
+    super::comctl32::drawing::draw(p, width, height, flags, background, cell, overlay)
 }
 
 pub unsafe extern "win64" fn ImageList_Duplicate(himl: *mut c_void) -> *mut c_void {
-    let Some(obj) = imagelist_from_handle(himl) else {
-        return std::ptr::null_mut();
-    };
-    let (cx, cy, flags, bk_color, overlays, src_slots) = {
-        let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        (st.cx, st.cy, st.flags, st.bk_color, st.overlays, st.images.clone())
-    };
-    let dup = ImageList_Create(cx, cy, flags, src_slots.len() as i32, 4);
-    if dup.is_null() {
-        return std::ptr::null_mut();
-    }
-    let mut cloned_slots = Vec::with_capacity(src_slots.len());
-    for s in src_slots {
-        cloned_slots.push(ImageSlot {
-            hbm_image: copy_bitmap_slice(s.hbm_image, 0, cx, cy),
-            hbm_mask: if s.hbm_mask != 0 {
-                copy_bitmap_slice(s.hbm_mask, 0, cx, cy)
-            } else {
-                0
-            },
-            orig_size: s.orig_size,
-        });
-    }
-    if let Some(dst_obj) = imagelist_from_handle(dup) {
-        let mut dst = dst_obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        dst.bk_color = bk_color;
-        dst.overlays = overlays;
-        dst.images = cloned_slots;
-    } else {
-        for s in cloned_slots {
-            if s.hbm_image != 0 {
-                let _ = gdi32::DeleteObject(s.hbm_image);
-            }
-            if s.hbm_mask != 0 {
-                let _ = gdi32::DeleteObject(s.hbm_mask);
-            }
-        }
+    let Some(obj) = imagelist_from_handle(himl) else { return std::ptr::null_mut() };
+    let src = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    let dup = ImageList_Create(src.cx, src.cy, src.flags, src.images.len() as i32, src.storage.grow as i32);
+    let Some(dest) = imagelist_from_handle(dup) else { return std::ptr::null_mut() };
+    let mut dst = dest.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    dst.bk_color = src.bk_color;
+    dst.overlays = src.overlays;
+    dst.storage.palette = src.storage.palette.clone();
+    let table = bitmap::palette(&src.storage, src.flags);
+    for s in &src.images {
+        let Some(slot) = copy_slot(s, (src.cx, src.cy), src.flags, &table) else {
+            drop(dst);
+            ImageList_Destroy(dup);
+            return std::ptr::null_mut();
+        };
+        dst.images.push(slot);
     }
     dup
+}
+
+unsafe fn copy_between(
+    dst: &mut ImageListState, i_dst: usize, src: &mut ImageListState, i_src: usize, swap: bool,
+) -> BOOL {
+    let (Some(from), Some(to)) = (src.images.get(i_src), dst.images.get(i_dst)) else {
+        return FALSE;
+    };
+    let dst_table = bitmap::palette(&dst.storage, dst.flags);
+    let Some(new_dst) = copy_slot(from, (dst.cx, dst.cy), dst.flags, &dst_table) else {
+        return FALSE;
+    };
+    if swap {
+        let src_table = bitmap::palette(&src.storage, src.flags);
+        let Some(new_src) = copy_slot(to, (src.cx, src.cy), src.flags, &src_table) else {
+            discard_cells([new_dst]);
+            return FALSE;
+        };
+        discard_cells([std::mem::replace(&mut src.images[i_src], new_src)]);
+    }
+    discard_cells([std::mem::replace(&mut dst.images[i_dst], new_dst)]);
+    TRUE
 }
 
 pub unsafe extern "win64" fn ImageList_Copy(
@@ -2869,60 +2851,33 @@ pub unsafe extern "win64" fn ImageList_Copy(
     i_src: i32,
     u_flags: u32,
 ) -> BOOL {
-    if himl_dst != himl_src || i_dst < 0 || i_src < 0 {
-        return FALSE;
-    }
-    let Some(obj) = imagelist_from_handle(himl_dst) else {
+    let (Some(dst), Some(src)) = (imagelist_from_handle(himl_dst), imagelist_from_handle(himl_src)) else {
         return FALSE;
     };
-    let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    let len = st.images.len();
-    if (i_dst as usize) >= len || (i_src as usize) >= len {
-        return FALSE;
+    let (i_dst, i_src, swap) = (i_dst as usize, i_src as usize, u_flags & 1 != 0);
+    if himl_dst == himl_src {
+        let mut st = dst.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if i_src >= st.images.len() || i_dst >= st.images.len() { return FALSE; }
+        if swap {
+            st.images.swap(i_dst, i_src);
+        } else if i_dst != i_src {
+            let table = bitmap::palette(&st.storage, st.flags);
+            let Some(new) = copy_slot(&st.images[i_src], (st.cx, st.cy), st.flags, &table) else {
+                return FALSE;
+            };
+            discard_cells([std::mem::replace(&mut st.images[i_dst], new)]);
+        }
+        return TRUE;
     }
-    if (u_flags & 1) != 0 {
-        // ILCF_SWAP
-        st.images.swap(i_dst as usize, i_src as usize);
+    // Opposing copies acquire the same two locks in address order.
+    let (first, second) = if himl_dst < himl_src { (&dst, &src) } else { (&src, &dst) };
+    let mut first = first.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut second = second.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    if himl_dst < himl_src {
+        copy_between(&mut first, i_dst, &mut second, i_src, swap)
     } else {
-        let src_hbm = st.images[i_src as usize].hbm_image;
-        let src_msk = st.images[i_src as usize].hbm_mask;
-        let src_orig = st.images[i_src as usize].orig_size;
-        let (cx, cy) = (st.cx, st.cy);
-        drop(st);
-        let new_img = copy_bitmap_slice(src_hbm, 0, cx, cy);
-        let new_msk = if src_msk != 0 {
-            copy_bitmap_slice(src_msk, 0, cx, cy)
-        } else {
-            0
-        };
-        let mut st2 = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if (i_dst as usize) >= st2.images.len() {
-            drop(st2);
-            if new_img != 0 {
-                let _ = gdi32::DeleteObject(new_img);
-            }
-            if new_msk != 0 {
-                let _ = gdi32::DeleteObject(new_msk);
-            }
-            return FALSE;
-        }
-        let old = std::mem::replace(
-            &mut st2.images[i_dst as usize],
-            ImageSlot {
-                hbm_image: new_img,
-                hbm_mask: new_msk,
-                orig_size: src_orig,
-            },
-        );
-        drop(st2);
-        if old.hbm_image != 0 {
-            let _ = gdi32::DeleteObject(old.hbm_image);
-        }
-        if old.hbm_mask != 0 {
-            let _ = gdi32::DeleteObject(old.hbm_mask);
-        }
+        copy_between(&mut second, i_dst, &mut first, i_src, swap)
     }
-    TRUE
 }
 
 pub unsafe extern "win64" fn ImageList_GetImageInfo(
@@ -2930,7 +2885,7 @@ pub unsafe extern "win64" fn ImageList_GetImageInfo(
     i: i32,
     info: *mut ImageInfo,
 ) -> BOOL {
-    if info.is_null() || i < 0 {
+    if !image_output(info) || i < 0 {
         return FALSE;
     }
     let Some(obj) = imagelist_from_handle(himl) else {
@@ -2959,7 +2914,7 @@ pub unsafe extern "win64" fn ImageList_GetImageRect(
     i: i32,
     prc: *mut RECT,
 ) -> BOOL {
-    if prc.is_null() || i < 0 {
+    if !image_output(prc) || i < 0 {
         return FALSE;
     }
     let Some(obj) = imagelist_from_handle(himl) else {
@@ -2996,14 +2951,17 @@ pub unsafe extern "win64" fn ImageList_GetIcon(
             st.cy,
         )
     };
+    let Some(mask) = bitmap::icon_mask(cx, cy, hbm_mask) else { return 0 };
     let ii = cursor::ICONINFO {
         f_icon: TRUE,
         x_hotspot: (cx / 2).max(0) as u32,
         y_hotspot: (cy / 2).max(0) as u32,
-        hbm_mask: if hbm_mask != 0 { hbm_mask } else { hbm_color },
+        hbm_mask: mask,
         hbm_color,
     };
-    cursor::CreateIconIndirect(&ii)
+    let icon = cursor::CreateIconIndirect(&ii);
+    gdi32::DeleteObject(mask);
+    icon
 }
 
 pub unsafe extern "win64" fn ImageList_Merge(
@@ -3017,45 +2975,30 @@ pub unsafe extern "win64" fn ImageList_Merge(
     let (Some(o1), Some(o2)) = (imagelist_from_handle(himl1), imagelist_from_handle(himl2)) else {
         return std::ptr::null_mut();
     };
-    let (cx1, cy1, flags1, hbm1) = {
-        let s = o1.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if i1 < 0 || (i1 as usize) >= s.images.len() {
-            return std::ptr::null_mut();
-        }
-        (s.cx, s.cy, s.flags, s.images[i1 as usize].hbm_image)
+    let layer = |state: &ImageListState, index: i32| bitmap::Layer {
+        size: (state.cx, state.cy),
+        cell: state.images.get(index as usize).map(|cell| (cell.hbm_image, cell.hbm_mask)),
     };
-    let (cx2, cy2, hbm2) = {
-        let s = o2.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if i2 < 0 || (i2 as usize) >= s.images.len() {
-            return std::ptr::null_mut();
-        }
-        (s.cx, s.cy, s.images[i2 as usize].hbm_image)
+    let (first, flags1) = {
+        let st = o1.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        (layer(&st, i1), st.flags)
     };
-    let out_cx = cx1.max(cx2 + dx.abs());
-    let out_cy = cy1.max(cy2 + dy.abs());
-    let merged = ImageList_Create(out_cx, out_cy, flags1, 1, 1);
-    if merged.is_null() {
+    let (second, flags2) = {
+        let st = o2.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        (layer(&st, i2), st.flags)
+    };
+    let Some((cx, cy, hbm_image, hbm_mask)) = bitmap::merge(first, second, dx, dy) else {
         return std::ptr::null_mut();
-    }
-    let dst_bmp = create_cell_bitmap(out_cx, out_cy);
-    let dst_dc = gdi32::CreateCompatibleDC(0);
-    let src_dc = gdi32::CreateCompatibleDC(0);
-    let old_dst = gdi32::SelectObject(dst_dc, dst_bmp);
-    if hbm1 != 0 {
-        let old_src = gdi32::SelectObject(src_dc, hbm1);
-        let _ = gdi32::BitBlt(dst_dc, 0, 0, cx1, cy1, src_dc, 0, 0, SRCCOPY);
-        let _ = gdi32::SelectObject(src_dc, old_src);
-    }
-    if hbm2 != 0 {
-        let old_src = gdi32::SelectObject(src_dc, hbm2);
-        let _ = gdi32::BitBlt(dst_dc, dx.max(0), dy.max(0), cx2, cy2, src_dc, 0, 0, SRCCOPY);
-        let _ = gdi32::SelectObject(src_dc, old_src);
-    }
-    let _ = gdi32::SelectObject(dst_dc, old_dst);
-    let _ = gdi32::DeleteDC(dst_dc);
-    let _ = gdi32::DeleteDC(src_dc);
-    let _ = ImageList_Add(merged, dst_bmp, 0);
-    let _ = gdi32::DeleteObject(dst_bmp);
+    };
+    let mut depth = flags1.max(flags2) & 0xfe;
+    if depth == 0xfe && flags1 & 0xfe == 16 { depth = 16; }
+    let merged = ImageList_Create(cx, cy, depth | ILC_MASK, 1, 1);
+    let slot = ImageSlot { hbm_image, hbm_mask, orig_size: None };
+    let Some(obj) = imagelist_from_handle(merged) else {
+        discard_cells([slot]);
+        return std::ptr::null_mut();
+    };
+    obj.inner.state.lock().unwrap_or_else(|e| e.into_inner()).images.push(slot);
     merged
 }
 
@@ -3065,76 +3008,129 @@ pub unsafe extern "win64" fn ImageList_BeginDrag(
     dx_hot: i32,
     dy_hot: i32,
 ) -> BOOL {
-    let Some(obj) = imagelist_from_handle(himl) else {
-        return FALSE;
-    };
-    let ok = {
+    let mut drag = drag_state().lock().unwrap_or_else(|e| e.into_inner());
+    if drag.is_some() { return FALSE; }
+    let Some(obj) = imagelist_from_handle(himl) else { return FALSE };
+    let (slot, cx, cy, flags, table) = {
         let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        i_track >= 0 && (i_track as usize) < st.images.len()
+        let Some(source) = st.images.get(i_track as usize) else { return FALSE };
+        let table = bitmap::palette(&st.storage, st.flags);
+        let Some(slot) = copy_slot(source, (st.cx, st.cy), st.flags, &table) else { return FALSE };
+        (slot, st.cx, st.cy, st.flags, table)
     };
-    if !ok {
+    let copy = ImageList_Create(cx, cy, flags, 1, 1);
+    let Some(obj) = imagelist_from_handle(copy) else {
+        discard_cells([slot]);
         return FALSE;
+    };
+    {
+        let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.storage.palette = table;
+        st.images.push(slot);
     }
-    *drag_state().lock().unwrap_or_else(|e| e.into_inner()) = Some(DragState {
-        himl: himl as usize,
-        x_hot: dx_hot,
-        y_hot: dy_hot,
-        x_pos: 0,
-        y_pos: 0,
-        visible: false,
-        hwnd_lock: 0,
+    *drag = Some(DragState {
+        himl: copy as usize, base: copy as usize, background: 0,
+        x_hot: dx_hot, y_hot: dy_hot, x_pos: 0, y_pos: 0, visible: false, hwnd_lock: 0,
     });
     TRUE
 }
 
+impl DragState {
+    unsafe fn show(&mut self, visible: bool) -> BOOL {
+        if visible == self.visible { return FALSE; }
+        let Some(x) = self.x_pos.checked_sub(self.x_hot) else { return FALSE };
+        let Some(y) = self.y_pos.checked_sub(self.y_hot) else { return FALSE };
+        let (mut cx, mut cy) = (0, 0);
+        let list = self.himl as *mut c_void;
+        if ImageList_GetIconSize(list, &mut cx, &mut cy) == FALSE {
+            return FALSE;
+        }
+        let hwnd = self.hwnd_lock as HWND;
+        let dc = window::GetWindowDC(hwnd);
+        if dc == 0 { return FALSE; }
+        let memory = gdi32::CreateCompatibleDC(dc);
+        if self.background == 0 {
+            self.background = gdi32::CreateCompatibleBitmap(dc, cx, cy);
+        }
+        let previous = gdi32::SelectObject(memory, self.background);
+        let result = if self.background == 0 || gdi32::GetCurrentObject(memory, 7) != self.background {
+            FALSE
+        } else if visible {
+            if gdi32::BitBlt(memory, 0, 0, cx, cy, dc, x, y, SRCCOPY) == FALSE {
+                FALSE
+            } else {
+                // Wine ImageList_InternalDragDraw uses ILS_ALPHA with a frame of 192.
+                let mut params = ImageListDrawParams {
+                    cb_size: std::mem::size_of::<ImageListDrawParams>() as u32,
+                    himl: list, i: 0, hdc_dst: dc, x, y, cx, cy, x_bitmap: 0, y_bitmap: 0,
+                    rgb_bk: CLR_DEFAULT, rgb_fg: CLR_DEFAULT, f_style: 0, dw_rop: SRCCOPY,
+                    f_state: 8, frame: 192, cr_effect: 0,
+                };
+                ImageList_DrawIndirect(&mut params)
+            }
+        } else {
+            gdi32::BitBlt(dc, x, y, cx, cy, memory, 0, 0, SRCCOPY)
+        };
+        gdi32::SelectObject(memory, previous);
+        gdi32::DeleteDC(memory);
+        window::ReleaseDC(hwnd, dc);
+        if result != FALSE {
+            self.visible = visible;
+        }
+        result
+    }
+}
+
 pub unsafe extern "win64" fn ImageList_EndDrag() {
-    *drag_state().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let drag = drag_state().lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut d) = drag {
+        if d.visible { d.show(false); }
+        if d.background != 0 { gdi32::DeleteObject(d.background); }
+        if d.base != d.himl { ImageList_Destroy(d.base as *mut c_void); }
+        ImageList_Destroy(d.himl as *mut c_void);
+    }
 }
 
 pub unsafe extern "win64" fn ImageList_DragEnter(hwnd_lock: HWND, x: i32, y: i32) -> BOOL {
     let mut g = drag_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref mut d) = *g else {
-        return FALSE;
-    };
-    d.hwnd_lock = hwnd_lock as usize;
+    let Some(ref mut d) = *g else { return FALSE };
+    if d.visible { return FALSE; }
+    let lock = if hwnd_lock.is_null() { window::GetDesktopWindow() } else { hwnd_lock };
+    d.hwnd_lock = lock as usize;
     d.x_pos = x;
     d.y_pos = y;
-    d.visible = true;
-    TRUE
+    d.show(true)
 }
 
 pub unsafe extern "win64" fn ImageList_DragLeave(_hwnd_lock: HWND) -> BOOL {
     let mut g = drag_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref mut d) = *g else {
-        return FALSE;
-    };
-    d.visible = false;
-    TRUE
+    let Some(ref mut d) = *g else { return FALSE };
+    if d.visible { d.show(false) } else { TRUE }
 }
 
 pub unsafe extern "win64" fn ImageList_DragMove(x: i32, y: i32) -> BOOL {
     let mut g = drag_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref mut d) = *g else {
-        return FALSE;
-    };
+    let Some(ref mut d) = *g else { return FALSE };
+    let visible = d.visible;
+    if visible && d.show(false) == FALSE { return FALSE; }
     d.x_pos = x;
     d.y_pos = y;
-    TRUE
+    if visible { d.show(true) } else { TRUE }
 }
 
 pub unsafe extern "win64" fn ImageList_DragShowNolock(f_show: BOOL) -> BOOL {
     let mut g = drag_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref mut d) = *g else {
-        return FALSE;
-    };
-    d.visible = f_show != 0;
-    TRUE
+    let Some(ref mut d) = *g else { return FALSE };
+    d.show(f_show != FALSE)
 }
 
 pub unsafe extern "win64" fn ImageList_GetDragImage(
     ppt: *mut POINT,
     ppt_hot: *mut POINT,
 ) -> *mut c_void {
+    if (!ppt.is_null() && !image_output(ppt)) || (!ppt_hot.is_null() && !image_output(ppt_hot)) {
+        return std::ptr::null_mut();
+    }
     let g = drag_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(ref d) = *g else {
         return std::ptr::null_mut();
@@ -3150,20 +3146,32 @@ pub unsafe extern "win64" fn ImageList_GetDragImage(
 
 pub unsafe extern "win64" fn ImageList_SetDragCursorImage(
     himl_drag: *mut c_void,
-    _i_drag: i32,
+    i_drag: i32,
     dx_hot: i32,
     dy_hot: i32,
 ) -> BOOL {
-    if imagelist_from_handle(himl_drag).is_none() {
+    let mut guard = drag_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(d) = guard.as_mut() else { return FALSE };
+    let merged = ImageList_Merge(d.base as *mut c_void, 0, himl_drag, i_drag, dx_hot, dy_hot);
+    if merged.is_null() { return FALSE; }
+    let visible = d.visible;
+    if visible && d.show(false) == FALSE {
+        ImageList_Destroy(merged);
         return FALSE;
     }
-    let mut g = drag_state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ref mut d) = *g {
-        d.x_hot = dx_hot;
-        d.y_hot = dy_hot;
-        return TRUE;
+    let previous = d.himl;
+    let base = d.base;
+    d.himl = merged as usize;
+    if d.background != 0 {
+        gdi32::DeleteObject(d.background);
+        d.background = 0;
     }
-    FALSE
+    let result = if visible { d.show(true) } else { TRUE };
+    drop(guard);
+    if previous != base {
+        ImageList_Destroy(previous as *mut c_void);
+    }
+    result
 }
 
 pub unsafe extern "win64" fn ImageList_LoadImageW(
@@ -3175,20 +3183,62 @@ pub unsafe extern "win64" fn ImageList_LoadImageW(
     u_type: u32,
     u_flags: u32,
 ) -> *mut c_void {
-    let h = cursor::LoadImageW(hi, lpbmp, u_type, cx, 0, u_flags);
-    if h == 0 {
+    const IMAGE_BITMAP: u32 = 0;
+    const IMAGE_CURSOR: u32 = 2;
+    if lpbmp.is_null() || cx < 0 { return std::ptr::null_mut(); }
+    if u_type == IMAGE_BITMAP {
+        // Load the full strip. The requested width is the cell width.
+        let image = if u_flags & LR_LOADFROMFILE != 0 {
+            super::comctl32::image_stream::load_bitmap_file(lpbmp).unwrap_or(0)
+        } else {
+            cursor::LoadBitmapW(hi, lpbmp)
+        };
+        if image == 0 { return std::ptr::null_mut(); }
+        let load = || -> Option<*mut c_void> {
+            let (width, height, depth) = bitmap::dimensions(image)?;
+            let cx = if cx > 0 { cx } else if u_flags & 8 != 0 {
+                u32_misc::GetSystemMetrics(11) // DI_DEFAULTSIZE, SM_CXICON
+            } else {
+                height
+            };
+            if cx <= 0 || cx > width { return None; }
+            let flags = (depth as u32 & 0xfe) | (cr_mask != CLR_NONE) as u32;
+            let list = ImageList_Create(cx, height, flags, width / cx, c_grow);
+            if list.is_null() { return None; }
+            let index = if cr_mask == CLR_NONE {
+                ImageList_Add(list, image, 0)
+            } else {
+                ImageList_AddMasked(list, image, cr_mask)
+            };
+            if index < 0 {
+                ImageList_Destroy(list);
+                return None;
+            }
+            Some(list)
+        };
+        let result = load();
+        gdi32::DeleteObject(image);
+        return result.unwrap_or(std::ptr::null_mut());
+    }
+    if !matches!(u_type, IMAGE_ICON | IMAGE_CURSOR) {
         return std::ptr::null_mut();
     }
-    let flags = if cr_mask != CLR_NONE { ILC_MASK | 0x20 } else { 0x20 };
-    let himl = ImageList_Create(cx.max(16), cx.max(16), flags, 1, c_grow);
-    if !himl.is_null() {
-        if u_type == IMAGE_ICON {
-            let _ = ImageList_AddIcon(himl, h);
-        } else {
-            let _ = ImageList_AddMasked(himl, h, cr_mask);
+    let icon = cursor::LoadImageW(hi, lpbmp, u_type, 0, 0, u_flags);
+    if icon == 0 { return std::ptr::null_mut(); }
+    let mut ii = cursor::ICONINFO { f_icon: 0, x_hotspot: 0, y_hotspot: 0, hbm_color: 0, hbm_mask: 0 };
+    let mut list = std::ptr::null_mut();
+    if cursor::GetIconInfo(icon, &mut ii) != FALSE {
+        if let Some((width, height, _)) = bitmap::dimensions(ii.hbm_color) {
+            list = ImageList_Create(width, height, ILC_MASK | 32, 1, c_grow);
+            if !list.is_null() && ImageList_Add(list, ii.hbm_color, ii.hbm_mask) < 0 {
+                ImageList_Destroy(list);
+                list = std::ptr::null_mut();
+            }
         }
+        discard_cells([ImageSlot { hbm_image: ii.hbm_color, hbm_mask: ii.hbm_mask, orig_size: None }]);
     }
-    himl
+    if u_type == IMAGE_ICON { cursor::DestroyIcon(icon); } else { cursor::DestroyCursor(icon); }
+    list
 }
 
 pub unsafe extern "win64" fn ImageList_LoadImageA(
@@ -3209,12 +3259,20 @@ pub unsafe extern "win64" fn ImageList_LoadImageA(
 }
 
 pub unsafe extern "win64" fn ImageList_SetColorTable(
-    _himl: *mut c_void,
-    _start: i32,
-    _len: i32,
-    _prgb: *const u32,
+    himl: *mut c_void,
+    start: i32,
+    len: i32,
+    prgb: *const u32,
 ) -> u32 {
-    0
+    let Some(obj) = imagelist_from_handle(himl) else { return 0 };
+    let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    let old = bitmap::palette(&st.storage, st.flags);
+    let bitmaps = st.images.iter().map(|s| s.hbm_image);
+    let Some((table, count)) = bitmap::set_table(&old, bitmaps, (st.cx, st.cy), start, len, prgb) else {
+        return 0;
+    };
+    st.storage.palette = table;
+    count
 }
 
 pub unsafe extern "win64" fn ImageList_SetFilter(
@@ -3225,20 +3283,17 @@ pub unsafe extern "win64" fn ImageList_SetFilter(
     FALSE
 }
 
-pub unsafe extern "win64" fn ImageList_Read(_pstm: *mut c_void) -> *mut c_void {
-    std::ptr::null_mut()
-}
-
-pub unsafe extern "win64" fn ImageList_Write(_himl: *mut c_void, _pstm: *mut c_void) -> BOOL {
-    FALSE
-}
+// @exports ImageList_Read ImageList_Write
+pub use super::comctl32::{ImageList_Read, ImageList_Write};
 
 pub unsafe extern "win64" fn ImageList_WriteEx(
-    _himl: *mut c_void,
+    himl: *mut c_void,
     _dw_flags: u32,
-    _pstm: *mut c_void,
+    pstm: *mut c_void,
 ) -> HRESULT {
-    E_NOTIMPL
+    // Wine 12.0-rc2 dlls/comctl32/imagelist.c uses the standard stream
+    // encoder for every flag value and converts its BOOL to an HRESULT.
+    if ImageList_Write(himl, pstm) != FALSE { S_OK } else { E_FAIL }
 }
 
 pub unsafe extern "win64" fn HIMAGELIST_QueryInterface(
@@ -3454,52 +3509,19 @@ pub unsafe extern "win64" fn DrawStatusTextA(
     DrawStatusTextW(hdc, lprc, w.as_ptr(), u_flags);
 }
 
-pub unsafe extern "win64" fn CreateToolbarEx(
-    hwnd: HWND,
-    ws: u32,
-    w_id: u32,
-    _n_bitmaps: i32,
-    hbm_inst: HINSTANCE,
-    _w_bm_id: usize,
-    _lp_buttons: *const u8,
-    _i_num_buttons: i32,
-    _dx_button: i32,
-    _dy_button: i32,
-    _dx_bitmap: i32,
-    _dy_bitmap: i32,
-    _u_struct_size: u32,
-) -> HWND {
-    InitCommonControls();
-    let cls = crate::strings::to_wide_z("ToolbarWindow32");
-    window::CreateWindowExW(
-        0,
-        cls.as_ptr(),
-        std::ptr::null(),
-        ws,
-        0,
-        0,
-        0,
-        28,
-        hwnd,
-        w_id as usize,
-        hbm_inst,
-        std::ptr::null_mut(),
-    )
-}
-
 pub unsafe extern "win64" fn CreateToolbar(
     hwnd: HWND,
     ws: u32,
     w_id: u32,
     n_bitmaps: i32,
     hbm_inst: HINSTANCE,
-    w_bm_id: usize,
+    w_bm_id: u32,
     lp_buttons: *const u8,
     i_num_buttons: i32,
 ) -> HWND {
     CreateToolbarEx(
-        hwnd, ws, w_id, n_bitmaps, hbm_inst, w_bm_id, lp_buttons, i_num_buttons, 24, 22, 16, 15,
-        20,
+        hwnd, ws | 0x40 /* CCS_NODIVIDER */, w_id, n_bitmaps, hbm_inst, w_bm_id as usize,
+        lp_buttons, i_num_buttons, 0, 0, 0, 0, 24, // CCSIZEOF_STRUCT(TBBUTTON, dwData)
     )
 }
 
@@ -3511,38 +3533,6 @@ pub unsafe extern "win64" fn CreateMappedBitmap(
     _i_num_maps: i32,
 ) -> usize {
     cursor::LoadBitmapW(h_instance, id_bitmap as usize as LPCWSTR)
-}
-
-pub unsafe extern "win64" fn CreateUpDownControl(
-    dw_style: u32,
-    x: i32,
-    y: i32,
-    cx: i32,
-    cy: i32,
-    h_parent: HWND,
-    n_id: i32,
-    h_inst: HINSTANCE,
-    _h_buddy: HWND,
-    _n_upper: i32,
-    _n_lower: i32,
-    _n_pos: i32,
-) -> HWND {
-    InitCommonControls();
-    let cls = crate::strings::to_wide_z("msctls_updown32");
-    window::CreateWindowExW(
-        0,
-        cls.as_ptr(),
-        std::ptr::null(),
-        dw_style,
-        x,
-        y,
-        cx,
-        cy,
-        h_parent,
-        n_id as usize,
-        h_inst,
-        std::ptr::null_mut(),
-    )
 }
 
 // Property Sheet pages
@@ -4196,104 +4186,44 @@ pub unsafe extern "win64" fn DelMRUString(h_list: usize, n_item_pos: i32) -> BOO
 // Misc Common Control Helpers (ordinals 2..4, 13..15, 341..342, 382, 384, 414)
 // ---------------------------------------------------------------------------
 
-pub unsafe extern "win64" fn MenuHelp(
-    _u_msg: u32,
-    _w_param: WPARAM,
-    _l_param: LPARAM,
-    _h_main_menu: usize,
-    _h_inst: HINSTANCE,
-    _hwnd_status: HWND,
-    _lpw_ids: *const u32,
-) {
-}
+// @exports MenuHelp ShowHideMenuCtl GetEffectiveClientRect SendNotify SendNotifyEx SetPathWordBreakProc
+pub use super::comctl32::{
+    GetEffectiveClientRect, MenuHelp, SendNotify, SendNotifyEx, SetPathWordBreakProc, ShowHideMenuCtl,
+};
 
-pub unsafe extern "win64" fn ShowHideMenuCtl(
-    _hwnd: HWND,
-    _u_flags: usize,
-    _lp_info: *const i32,
-) -> BOOL {
-    FALSE
-}
+// @exports DrawInsert LBItemFromPt MakeDragList SmoothScrollWindow
+pub use super::comctl32::{DrawInsert, LBItemFromPt, MakeDragList, SmoothScrollWindow};
 
-pub unsafe extern "win64" fn GetEffectiveClientRect(
-    hwnd: HWND,
-    lprc: *mut RECT,
-    _lp_info: *const i32,
-) {
-    if !lprc.is_null() {
-        let _ = window::GetClientRect(hwnd, lprc);
+// Wine 12.0-rc2 dlls/comctl32{,_v6}/*.spec, ordinal 414. The in/out
+// handle contract is documented at learn.microsoft.com/windows/win32/controls/mirroricon.
+pub unsafe extern "win64" fn MirrorIcon(small: *mut usize, large: *mut usize) -> BOOL {
+    use crate::kernel32::memory::inaccessible;
+    let width = std::mem::size_of::<usize>();
+    if !small.is_null() && !large.is_null() && small != large
+        && (small as usize).abs_diff(large as usize) < width
+    {
+        return FALSE;
     }
-}
-
-pub unsafe extern "win64" fn MakeDragList(h_lb: HWND) -> BOOL {
-    window::IsWindow(h_lb)
-}
-
-pub unsafe extern "win64" fn LBItemFromPt(
-    _h_lb: HWND,
-    _pt: u64,
-    _auto_scroll: BOOL,
-) -> i32 {
-    -1
-}
-
-pub unsafe extern "win64" fn DrawInsert(_hwnd_parent: HWND, _h_lb: HWND, _n_item: i32) {}
-
-pub unsafe extern "win64" fn SendNotifyEx(
-    hwnd_to: HWND,
-    hwnd_from: HWND,
-    u_code: u32,
-    lpnmhdr: *mut NmHdr,
-    unicode: BOOL,
-) -> LRESULT {
-    let target = if hwnd_to.is_null() {
-        window::GetParent(hwnd_from)
-    } else {
-        hwnd_to
-    };
-    if target.is_null() {
-        return 0;
+    let slots = [small, large];
+    let mut input = [0; 2];
+    for (i, slot) in slots.iter().copied().enumerate() {
+        if !slot.is_null() {
+            if inaccessible(slot as usize, width, false).is_some()
+                || inaccessible(slot as usize, width, true).is_some()
+            {
+                return FALSE;
+            }
+            input[i] = slot.read_unaligned();
+        }
     }
-    let mut local = NmHdr {
-        hwnd_from,
-        id_from: 0,
-        code: u_code,
+    let Some(output) = cursor::mirror_icon_pair(input) else {
+        return FALSE;
     };
-    let ptr = if lpnmhdr.is_null() {
-        &mut local as *mut NmHdr
-    } else {
-        let mut h = std::ptr::read_unaligned(lpnmhdr);
-        h.hwnd_from = hwnd_from;
-        h.code = u_code;
-        std::ptr::write_unaligned(lpnmhdr, h);
-        lpnmhdr
-    };
-    const WM_NOTIFY: u32 = 0x004E;
-    if unicode != 0 {
-        message::SendMessageW(target, WM_NOTIFY, 0, ptr as isize)
-    } else {
-        message::SendMessageA(target, WM_NOTIFY, 0, ptr as isize)
+    for (slot, handle) in slots.into_iter().zip(output) {
+        if !slot.is_null() {
+            slot.write_unaligned(handle);
+        }
     }
-}
-
-pub unsafe extern "win64" fn SendNotify(
-    hwnd_to: HWND,
-    hwnd_from: HWND,
-    u_code: u32,
-    lpnmhdr: *mut NmHdr,
-) -> LRESULT {
-    SendNotifyEx(hwnd_to, hwnd_from, u_code, lpnmhdr, FALSE)
-}
-
-pub unsafe extern "win64" fn SmoothScrollWindow(_lpsswi: *const u8) -> BOOL {
-    FALSE
-}
-
-pub unsafe extern "win64" fn SetPathWordBreakProc(_hwnd: HWND, _set: BOOL) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn MirrorIcon(_phicon1: *mut usize, _phicon2: *mut usize) -> BOOL {
     TRUE
 }
 
@@ -4523,6 +4453,24 @@ mod tests {
         assert!(crate::lookup("comctl32_v6.dll", "LoadIconWithScaleDown").is_some());
         assert!(crate::lookup("comctl32_v6.dll", "DrawShadowText").is_some());
         assert!(crate::lookup("comctl32_v6.dll", "PropertySheet").is_some());
+        for (ord, expected) in [
+            (350, crate::misc::shlwapi::StrChrA as *const ()),
+            (363, crate::misc::shell32::StrStrIW as *const ()),
+            (375, crate::misc::shlwapi::StrCSpnIW as *const ()),
+            (415, u32_misc::DrawTextW as *const ()),
+            (416, u32_misc::DrawTextExW as *const ()),
+            (417, gdi32::ExtTextOutW as *const ()),
+            (418, gdi32::GetCharWidthW as *const ()),
+            (419, gdi32::GetTextExtentPointW as *const ()),
+            (421, gdi32::TextOutW as *const ()),
+        ] {
+            assert_eq!(crate::lookup_ordinal("comctl32_v6.dll", ord), Some(expected));
+        }
+        for ord in [2, 3, 4, 9, 10, 341, 342, 384] {
+            let v6 = crate::lookup_ordinal("comctl32_v6.dll", ord);
+            assert!(v6.is_some(), "missing ordinal {ord}");
+            assert_eq!(v6, crate::lookup_ordinal("comctl32.dll", ord));
+        }
         assert!(crate::lookup_ordinal("comctl32_v6.dll", 320).is_some());
         assert!(crate::lookup_ordinal("comctl32_v6.dll", 344).is_some());
         assert!(crate::lookup_ordinal("comctl32_v6.dll", 345).is_some());
