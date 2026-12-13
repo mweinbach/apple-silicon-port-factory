@@ -131,6 +131,7 @@ fn main() {
         &[
             ("PF_VOLUME_FMA", "_fma"),
             ("PF_VOLUME_INTERIOR", "_interior"),
+            ("PF_VOLUME_TERMS", "_terms"),
         ],
     );
     filter_headers("volume_interior", &[("PF_VOLUME_OFFSETS", "_offsets")]);

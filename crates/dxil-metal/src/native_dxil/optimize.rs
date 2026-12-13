@@ -291,6 +291,8 @@ pub struct Passes {
     pub volume_weights: bool,
     /// Use fused interpolation only when both volume planes fit in binary32.
     pub volume_fma: bool,
+    /// Reuse the positive first tap for inactive terms of the exact RGB sum.
+    pub volume_terms: bool,
     /// Prove all eight in-bounds taps at once on linear clamp volumes.
     pub volume_interior: bool,
     /// Use the integer offset read overload where Metal 4.1 is available.
@@ -454,6 +456,7 @@ impl Passes {
         fixed_axis: false,
         volume_weights: false,
         volume_fma: false,
+        volume_terms: false,
         volume_interior: false,
         volume_offsets: false,
         plane_fma: false,
@@ -606,6 +609,7 @@ impl Default for Passes {
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),
             volume_fma: cfg!(feature = "experimental-volume-fma"),
+            volume_terms: cfg!(feature = "experimental-volume-terms"),
             volume_interior: cfg!(feature = "experimental-volume-interior"),
             volume_offsets: cfg!(feature = "experimental-volume-offsets"),
             plane_fma: cfg!(feature = "experimental-plane-fma"),
@@ -1134,6 +1138,14 @@ pub(super) fn rgb_words(
                             "read the verified volume interior with literal offsets on Metal 4.1",
                         ));
                     }
+                }
+                if passes.volume_terms {
+                    plan.volume_terms = true;
+                    changes.push(Optimization::inst(
+                        "volume_terms",
+                        i,
+                        "accumulate zero weights from existing texel aliases without another branch",
+                    ));
                 }
                 if passes.volume_fma {
                     plan.volume_fma = true;

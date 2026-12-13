@@ -91,6 +91,15 @@ inline float4 pf_volume_color(PFRgbSum<44> sum, Axis x, Axis y, Axis z,
 
     // Reuse the same reads, including the original mapped border values.
     pf_packed_add(sum, t000, wx[0] * wy[0] * wz[0]);
+#if defined(PF_VOLUME_TERMS)
+    pf_packed_add(sum, t100, wx[1] * wy[0] * wz[0]);
+    pf_packed_add(sum, t010, wx[0] * wy[1] * wz[0]);
+    pf_packed_add(sum, t110, wx[1] * wy[1] * wz[0]);
+    pf_packed_add(sum, t001, wx[0] * wy[0] * wz[1]);
+    pf_packed_add(sum, t101, wx[1] * wy[0] * wz[1]);
+    pf_packed_add(sum, t011, wx[0] * wy[1] * wz[1]);
+    pf_packed_add(sum, t111, wx[1] * wy[1] * wz[1]);
+#else
     if (x.f) pf_packed_add(sum, t100, wx[1] * wy[0] * wz[0]);
     if (y.f) pf_packed_add(sum, t010, wx[0] * wy[1] * wz[0]);
     if (x.f && y.f) pf_packed_add(sum, t110, wx[1] * wy[1] * wz[0]);
@@ -98,5 +107,6 @@ inline float4 pf_volume_color(PFRgbSum<44> sum, Axis x, Axis y, Axis z,
     if (x.f && z.f) pf_packed_add(sum, t101, wx[1] * wy[0] * wz[1]);
     if (y.f && z.f) pf_packed_add(sum, t011, wx[0] * wy[1] * wz[1]);
     if (x.f && y.f && z.f) pf_packed_add(sum, t111, wx[1] * wy[1] * wz[1]);
+#endif
     return pf_packed_result(sum);
 }

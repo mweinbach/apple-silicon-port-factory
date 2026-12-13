@@ -215,17 +215,25 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
             }
             s.push('\n');
             s.push_str(if plan.volume_weights {
-                if plan.volume_interior && plan.volume_fma {
-                    include_str!(concat!(
-                        env!("OUT_DIR"),
-                        "/volume_weights_fma_interior.metal"
-                    ))
-                } else if plan.volume_interior {
-                    include_str!(concat!(env!("OUT_DIR"), "/volume_weights_interior.metal"))
-                } else if plan.volume_fma {
-                    include_str!(concat!(env!("OUT_DIR"), "/volume_weights_fma.metal"))
-                } else {
-                    include_str!(concat!(env!("OUT_DIR"), "/volume_weights.metal"))
+                macro_rules! header {
+                    ($suffix:literal) => {
+                        include_str!(concat!(
+                            env!("OUT_DIR"),
+                            "/volume_weights",
+                            $suffix,
+                            ".metal"
+                        ))
+                    };
+                }
+                match (plan.volume_fma, plan.volume_interior, plan.volume_terms) {
+                    (false, false, false) => header!(""),
+                    (true, false, false) => header!("_fma"),
+                    (false, true, false) => header!("_interior"),
+                    (true, true, false) => header!("_fma_interior"),
+                    (false, false, true) => header!("_terms"),
+                    (true, false, true) => header!("_fma_terms"),
+                    (false, true, true) => header!("_interior_terms"),
+                    (true, true, true) => header!("_fma_interior_terms"),
                 }
             } else {
                 include_str!("texture/rgb_taps.metal")

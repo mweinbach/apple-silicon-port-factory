@@ -1,6 +1,7 @@
 use super::*;
 
 mod interior;
+mod terms;
 
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/sample_run.dxil");
 pub(super) fn layout() -> std::sync::Arc<RootSignature> {
@@ -116,7 +117,10 @@ fn fused_volume_planes_need_both_checked_accumulator_passes() {
     let ordinary = include_str!(concat!(env!("OUT_DIR"), "/volume_weights.metal")).to_string();
     let special = include_str!(concat!(env!("OUT_DIR"), "/volume_weights_fma.metal")).to_string();
     assert!(start.contains("PF_VOLUME_INTERIOR"));
-    assert!(ordinary.ends_with(end));
+    let (prefix, arms) = end.split_once("#if defined(PF_VOLUME_TERMS)\n").unwrap();
+    let (options, suffix) = arms.split_once("#endif\n").unwrap();
+    let (_, ordinary_terms) = options.split_once("#else\n").unwrap();
+    assert!(ordinary.ends_with(&format!("{prefix}{ordinary_terms}{suffix}")));
     assert_eq!(special.replace(fused, ""), ordinary);
     for rgb_words in [false, true] {
         for volume_weights in [false, true] {
