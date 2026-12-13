@@ -582,6 +582,7 @@ pub(super) struct Plan {
     pub branch_regions: bool,
     pub nested_branches: bool,
     pub direct_loop_exits: bool,
+    pub carried_exits: bool,
     /// Structured iterations before a subsequent fragment derivative.
     pub quad_read_loops: super::emit::QuadReadLoops,
     /// Fixed offsets within a single checked structured SRV element.
@@ -730,6 +731,7 @@ impl Plan {
             branch_regions: false,
             nested_branches: false,
             direct_loop_exits: false,
+            carried_exits: false,
             quad_read_loops: Default::default(),
             record_reads: Default::default(),
             fragment_tail: Default::default(),

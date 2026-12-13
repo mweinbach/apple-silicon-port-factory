@@ -92,6 +92,8 @@ pub struct Passes {
     pub nested_branches: bool,
     /// Emit direct transfers in independent innermost compute loops.
     pub direct_loop_exits: bool,
+    /// Take one exit snapshot for matching header and latch values.
+    pub carried_exits: bool,
     /// Vote on ordered descriptor failures once per independent iteration.
     pub quad_read_loops: bool,
     /// Use one quad reduction to select fault, exit or another iteration.
@@ -374,6 +376,7 @@ impl Passes {
         branch_regions: false,
         nested_branches: false,
         direct_loop_exits: false,
+        carried_exits: false,
         quad_read_loops: false,
         iteration_vote: false,
         latch_copies: false,
@@ -535,6 +538,7 @@ impl Default for Passes {
             branch_regions: cfg!(feature = "experimental-branch-regions"),
             nested_branches: cfg!(feature = "experimental-nested-branches"),
             direct_loop_exits: cfg!(feature = "experimental-direct-loop-exits"),
+            carried_exits: cfg!(feature = "experimental-carried-exits"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
             iteration_vote: cfg!(feature = "experimental-iteration-vote"),
             latch_copies: cfg!(feature = "experimental-latch-copies"),
@@ -978,6 +982,7 @@ pub(super) fn run_with(
     plan.group_guards = passes.group_guards && super::wave::is_compute(ir);
     plan.branch_regions = passes.branch_regions && super::wave::is_compute(ir);
     plan.nested_branches = plan.branch_regions && passes.nested_branches;
+    plan.carried_exits = plan.branch_regions && passes.carried_exits;
     plan.direct_loop_exits = plan.nested_branches
         && passes.direct_loop_exits
         && plan.memory.masked_sync.is_none()

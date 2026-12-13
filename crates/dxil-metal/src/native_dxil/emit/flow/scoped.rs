@@ -433,6 +433,7 @@ pub(super) fn write(
     order: &[usize],
     loops: &cfg::Loops,
     mode: GuardMode,
+    carry: Option<&crate::native_dxil::bindings::Plan>,
 ) -> Result<()> {
     let order = schedule(order, loops, blocks.len());
     let mut pos = vec![0; blocks.len()];
@@ -470,6 +471,7 @@ pub(super) fn write(
                     exit,
                     nested,
                     direct,
+                    carry,
                 },
                 &order,
                 loops,
@@ -888,7 +890,10 @@ mod tests {
             .map(|i| format!("visit_{i}();"))
             .collect();
         let mut text = String::new();
-        write(&mut text, ir, &blocks, "return;", &order, &loops, mode).unwrap();
+        write(
+            &mut text, ir, &blocks, "return;", &order, &loops, mode, None,
+        )
+        .unwrap();
         assert_eq!(
             text.matches('{').count(),
             text.matches('}').count(),

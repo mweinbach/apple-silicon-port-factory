@@ -5,6 +5,7 @@ use super::super::{invalid, transfer_with, Exit, Seed};
 use super::{cfg, entry_limits, indented, unsupported, Result, Shader};
 use std::collections::BTreeMap;
 
+mod carried;
 mod direct;
 
 // Limit both indentation and compiler stack use. Once the budget for
@@ -118,6 +119,7 @@ struct Schedule<'a> {
     defaults: Option<&'a BTreeMap<usize, usize>>,
     nested: BTreeMap<usize, usize>,
     direct: direct::Transfers,
+    carried: carried::Carries,
     // All fields below use positions in the loop-contiguous schedule.
     loop_end: Vec<Option<usize>>,
     limit: Vec<usize>,
@@ -131,6 +133,7 @@ pub(super) enum Entry<'a> {
         exit: &'a str,
         nested: bool,
         direct: bool,
+        carry: Option<&'a crate::native_dxil::bindings::Plan>,
     },
     /// The first active block may be anywhere in the suffix. A lane
     /// that returned in the masked prefix skips the suffix altogether.
@@ -151,12 +154,13 @@ pub(super) fn write(
     pos: &[usize],
 ) -> Result<()> {
     let n = order.len();
-    let (start, exit, frontier, defaults, nested, direct) = match entry {
+    let (start, exit, frontier, defaults, nested, direct, carry) = match entry {
         Entry::Start {
             start,
             exit,
             nested,
             direct,
+            carry,
         } => {
             // A prefix can transfer to any of these forward entries.
             // Never treat the first loop as unconditional on a bypass.
@@ -173,6 +177,7 @@ pub(super) fn write(
                 None,
                 nested && start == 0,
                 direct && nested && start == 0,
+                carry.filter(|_| start == 0),
             )
         }
         Entry::Tail {
@@ -190,6 +195,7 @@ pub(super) fn write(
                 Some(defaults),
                 false,
                 false,
+                None,
             )
         }
     };
@@ -237,6 +243,7 @@ pub(super) fn write(
         },
         loop_end,
         direct: direct::Transfers::default(),
+        carried: carried::Carries::default(),
         limit: entry_limits(ir, order, pos),
         owner,
         skip,
@@ -246,6 +253,9 @@ pub(super) fn write(
     }
     if direct {
         schedule.direct = direct::Transfers::derive(&schedule, loops, pos)?;
+    }
+    if let Some(plan) = carry {
+        schedule.carried = carried::Carries::derive(&schedule, plan, loops, pos)?;
     }
     schedule.region(out, start, n, 1, false, frontier)?;
     Ok(())
@@ -362,11 +372,13 @@ impl Schedule<'_> {
                 skip = skip.max(self.region(out, i, upper, depth + 1, false, 0)?);
                 next = upper;
             } else if header.is_some() {
-                let direct = self.direct.headers.contains(&b);
+                let direct =
+                    self.direct.headers.contains(&b) || self.carried.exits.contains_key(&b);
                 indented(out, if direct { "for (;;) {" } else { "do {" }, depth + 1);
                 skip = skip.max(self.region(out, i, next, depth + 2, true, 0)?);
                 if direct {
                     indented(out, "}", depth + 1);
+                    self.carried.finish(out, self.ir, b, depth + 1)?;
                 } else {
                     indented(out, &format!("}} while (block_id == {b}u);"), depth + 1);
                 }
@@ -404,17 +416,20 @@ impl Schedule<'_> {
                     .defaults
                     .and_then(|m| m.get(&b).copied())
                     .map(Seed::Literal)
-                    .or_else(|| self.nested.get(&b).copied().map(Seed::Nested));
-                transfer_with(out, self.ir, b, self.exit, depth + 1, seed, |s, to, d| {
-                    if let Some((a, z)) = arms.remove(&to) {
-                        skip = skip.max(self.region(s, a, z, d, false, 0)?);
-                    } else if let Some(action) = self.direct.edges.get(&(b, to)) {
-                        // transfer_with has already performed the original
-                        // simultaneous copies and installed the destination.
-                        indented(s, action, d);
-                    }
-                    Ok(())
-                })?;
+                    .or_else(|| self.nested.get(&b).copied().map(Seed::Nested))
+                    .or_else(|| self.carried.exits.get(&b).copied().map(Seed::Carried));
+                if !self.carried.latch(out, self.ir, b, depth + 1)? {
+                    transfer_with(out, self.ir, b, self.exit, depth + 1, seed, |s, to, d| {
+                        if let Some((a, z)) = arms.remove(&to) {
+                            skip = skip.max(self.region(s, a, z, d, false, 0)?);
+                        } else if let Some(action) = self.direct.edges.get(&(b, to)) {
+                            // transfer_with has already performed the original
+                            // simultaneous copies and installed the destination.
+                            indented(s, action, d);
+                        }
+                        Ok(())
+                    })?;
+                }
                 if !arms.is_empty() {
                     return Err(invalid("scheduled branch without an incoming transfer"));
                 }

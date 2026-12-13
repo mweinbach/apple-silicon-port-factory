@@ -111,6 +111,7 @@ fn transfer(s: &mut String, ir: &Shader, b: usize, exit: &str, depth: usize) -> 
 enum Seed {
     Literal(usize),
     Nested(usize),
+    Carried(usize),
 }
 
 /// An edge body observes the simultaneous phi copies and the new selector.
@@ -126,6 +127,11 @@ fn transfer_with(
 ) -> Result<()> {
     let mut edge = |s: &mut String, to: usize, depth: usize| -> Result<()> {
         let mut t = String::new();
+        if matches!(seed, Some(Seed::Carried(j)) if j == to) {
+            // The enclosing loop snapshots these header values on either exit.
+            indented(s, "break;", depth);
+            return Ok(());
+        }
         if !matches!(seed, Some(Seed::Literal(j) | Seed::Nested(j)) if j == to) {
             copies(&mut t, ir, b, to)?;
         }
@@ -593,7 +599,9 @@ pub(super) fn write(
                 _ if plan.group_guards => scoped::GuardMode::Group,
                 _ => scoped::GuardMode::Separate,
             };
-            scoped::write(out, ir, blocks, exit, &order, &natural, mode)?;
+            let carry = (independent && plan.carried_exits && plan.memory.masked_sync.is_none())
+                .then_some(plan);
+            scoped::write(out, ir, blocks, exit, &order, &natural, mode, carry)?;
             return Ok(super::ControlFlow::Scoped);
         }
     }
