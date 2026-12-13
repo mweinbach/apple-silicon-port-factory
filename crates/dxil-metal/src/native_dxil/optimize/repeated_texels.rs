@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 type Texel = (Id, [Id; 8]);
 
-fn texel(ir: &Shader, plan: &Plan, i: &Inst) -> Option<Texel> {
+pub(super) fn texel(ir: &Shader, plan: &Plan, i: &Inst) -> Option<Texel> {
     let Op::Dx { opcode: 66, callee } = i.op else {
         return None;
     };

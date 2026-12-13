@@ -551,6 +551,9 @@ fn plan_emission(
         if passes.fuse_products {
             plan.fusions = fused::derive(ir, optimizations);
         }
+        if passes.loop_values {
+            plan.loop_values = optimize::LoopValues::derive(ir, plan, optimizations);
+        }
         if passes.sample_runs {
             ir.sample_runs = emit::SampleRuns::derive(ir, plan, optimizations);
         }

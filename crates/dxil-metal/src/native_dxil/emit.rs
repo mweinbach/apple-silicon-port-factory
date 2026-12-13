@@ -485,6 +485,7 @@ pub(super) fn body_with(
     plan.constant_rows.verify(ir, plan)?;
     plan.checked_cbv.verify(ir, plan)?;
     plan.guarded_floors.verify(ir, plan)?;
+    plan.loop_values.declare(s, ir, plan, masked)?;
     plan.texture_updates.verify(ir, plan)?;
     plan.memory.verify_private_tables(ir)?;
     plan.output_vectors.declare(s, ir)?;
@@ -665,7 +666,11 @@ pub(super) fn body_with(
                 let test = if nonzero { "!=" } else { "==" };
                 writeln!(text, "if (v{flag} {test} 0u) {{ // guarded shared store").unwrap();
             }
+            let finish = plan.loop_values.open(&mut text, n, index);
             instruction(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))?;
+            if let Some(id) = finish {
+                writeln!(text, "  pf_ready{id} = true;\n}}").unwrap();
+            }
             if guard.is_some() {
                 text.push_str("}\n");
             }

@@ -15,6 +15,8 @@ mod guarded_floors;
 mod guarded_roots;
 mod identities;
 mod joined_arithmetic;
+mod loop_values;
+pub(super) use loop_values::LoopValues;
 mod observed;
 mod pixel_outputs;
 mod repeated_saturates;
@@ -262,6 +264,8 @@ pub struct Passes {
     pub shared_vectors: bool,
     /// Use a verified loop induction variable for private table addresses.
     pub private_loop_bounds: bool,
+    /// Compute long scalar chains from a pre-loop texel only on first use.
+    pub loop_values: bool,
     /// Remove conversion guards only within proven compute intervals.
     pub guarded_floors: bool,
     pub dead_values: bool,
@@ -449,6 +453,7 @@ impl Passes {
         static_fields: false,
         shared_vectors: false,
         private_loop_bounds: false,
+        loop_values: false,
         guarded_floors: false,
         dead_values: false,
         narrow_reads: false,
@@ -606,6 +611,7 @@ impl Default for Passes {
             static_fields: cfg!(feature = "experimental-static-fields"),
             shared_vectors: cfg!(feature = "experimental-shared-vectors"),
             private_loop_bounds: cfg!(feature = "experimental-private-loop-bounds"),
+            loop_values: cfg!(feature = "experimental-loop-values"),
             guarded_floors: cfg!(feature = "experimental-guarded-floors"),
             dead_values: true,
             narrow_reads: true,
