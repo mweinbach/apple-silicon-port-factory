@@ -107,17 +107,44 @@ class SiteTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 profile(BODY + text)
 
+    def test_block_reads_and_gathers_count_each_call_once(self):
+        body = """define void @main() {
+            call void @air.read_texture_cube.v4f32()
+            call void @air.block_read_texture_cube.v4f32()
+            call void @"air.block_read_texture_2d.v4f16"()
+            call void @air.gather_texture_2d.v4f32()
+            call void @air.gather_compare_cube.v4f32()
+            call void @air.sample_texture_cube.v4f32()
+            call void @air.get_read_sampler()
+            call void @air.get_width_texture_cube()
+            call void @block_read_texture_cube()
+            ; call void @air.block_read_texture_cube.v4f32()
+            ret void
+        }
+        """
+        counts = profile(body)["entry"]
+        self.assertEqual(counts["texture_reads"], 1)
+        self.assertEqual(counts["texture_block_reads"], 2)
+        self.assertEqual(counts["texture_gathers"], 2)
+        self.assertEqual(counts["texture_samples"], 1)
+
     def test_dxil_sites_and_comments(self):
         body = """define void @main() {
             %r = call i32 @dx.op.textureLoad.i32(i32 66)
             %s = call float @dx.op.sampleGrad.f32(i32 63)
+            %g = call i32 @dx.op.textureGather.f32(i32 73)
+            %h = call i32 @dx.op.textureGatherCmp.f32(i32 74)
+            %i = call i32 @dx.op.textureGatherRaw.i32(i32 223)
             %x = call i32 @dx.op.sampleIndex.i32(i32 90)
+            call void @dx.op.textureGatherHelper.f32()
             ret void
         }
         ; define void @not_code() {
         """
         row = profile(body, 'target triple = "dxil-ms-dx"\n')
         self.assertEqual(row["module"]["texture_reads"], 1)
+        self.assertEqual(row["module"]["texture_block_reads"], 0)
+        self.assertEqual(row["module"]["texture_gathers"], 3)
         self.assertEqual(row["module"]["texture_samples"], 1)
         self.assertEqual(row["module"]["br"], 0)
 

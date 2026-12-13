@@ -301,6 +301,36 @@ start:
         with self.assertRaisesRegex(ValueError, "indirect"):
             air.inspect(source.encode(), "entry")
 
+    def test_block_reads_are_counted_in_reachable_bodies_once(self):
+        source = HEADER + """
+declare void @air.block_read_texture_cube.v4f32()
+declare void @air.read_texture_cube.v4f32()
+declare void @air.gather_texture_2d.v4f32()
+define void @entry() {
+  call void @pair()
+  call void @pair()
+  call void @air.read_texture_cube.v4f32()
+  ret void
+}
+define void @pair() {
+  call void @air.block_read_texture_cube.v4f32()
+  call void @air.block_read_texture_cube.v4f32()
+  ret void
+}
+define void @unused() {
+  call void @air.block_read_texture_cube.v4f32()
+  call void @air.gather_texture_2d.v4f32()
+  ret void
+}
+"""
+        result = air.inspect(source.encode(), "entry")
+        for scope, pairs, gathers in (("entry", 0, 0), ("reachable", 2, 0), ("module", 3, 1)):
+            row = result[scope]
+            self.assertEqual(row["texture_reads"], 1)
+            self.assertEqual(row["texture_block_reads"], pairs)
+            self.assertEqual(row["texture_gathers"], gathers)
+            self.assertEqual(row["texture_samples"], 0)
+
     def test_independent_counts_are_enforced(self):
         import branch_sites
         inspect = branch_sites.inspect

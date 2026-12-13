@@ -30,12 +30,32 @@ TRAILING = re.compile(r"\s*(?:,\s*![^;\n]+)?(?:;.*)?$")
 OTHER_TRANSFERS = {
     "indirectbr", "callbr", "invoke", "resume", "catchret", "catchswitch", "cleanupret"
 }
+TEXTURE_COLUMNS = (
+    "texture_null_tests", "texture_reads", "texture_block_reads", "texture_gathers",
+    "texture_samples",
+)
 COLUMNS = (
     "br", "conditional_br", "unconditional_br", "switch", "other_transfers",
     "switch_cases", "branch_sites", "branch_successors",
     "phi", "select", "load", "store", "quad_any", "quad_ballot", "quad_min",
-    "texture_null_tests", "texture_reads", "texture_samples",
+    *TEXTURE_COLUMNS,
 )
+
+
+def texture_site(name):
+    """Classify one named intrinsic, independent of its result width."""
+    if name.startswith("air.is_null_texture_"):
+        return "texture_null_tests"
+    if name.startswith(("air.block_read_texture_", "air.sparse_block_read_texture_")):
+        return "texture_block_reads"
+    if name.startswith(("air.read_texture_", "dx.op.textureLoad.")):
+        return "texture_reads"
+    if name.startswith(("air.gather_texture_", "air.gather_depth_", "air.gather_compare_",
+                        "dx.op.textureGather.", "dx.op.textureGatherCmp.", "dx.op.textureGatherRaw.")):
+        return "texture_gathers"
+    if name.startswith("air.sample_") or DXIL_SAMPLE.match(name):
+        return "texture_samples"
+    return None
 
 
 def count_instruction(counts, line):
@@ -59,12 +79,8 @@ def count_instruction(counts, line):
             counts[name[4:]] += 1
         elif name.startswith("air.quad_min."):
             counts["quad_min"] += 1
-        elif name.startswith("air.is_null_texture_"):
-            counts["texture_null_tests"] += 1
-        elif name.startswith(("air.read_texture_", "dx.op.textureLoad.")):
-            counts["texture_reads"] += 1
-        elif name.startswith("air.sample_") or DXIL_SAMPLE.match(name):
-            counts["texture_samples"] += 1
+        elif category := texture_site(name):
+            counts[category] += 1
     return op
 
 

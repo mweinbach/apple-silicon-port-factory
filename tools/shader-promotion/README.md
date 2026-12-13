@@ -180,8 +180,11 @@ switch can change all three counts without reducing GPU work.
 Compare `entry` with `module`, which
 includes all helper bodies once, even when called more than once or only
 on a rare path. A smaller entry can hide costly calls. The texture counts
-identify named read and sample intrinsics, including mutually exclusive
-paths. The listing hash covers the decompressed text, including headers.
+separate single reads, block reads, gathers and samples by intrinsic name.
+A two-texel Metal block read contributes one to `texture_block_reads` and
+zero to `texture_reads`. A four-component gather contributes one to
+`texture_gathers`. Include all four categories when checking for extra
+texture work. Mutually exclusive paths can each contribute sites. The listing hash covers the decompressed text, including headers.
 Keep the original bytecode, library hashes, compilation settings and
 descriptor layout alongside it. This diagnostic cannot verify their
 identity, count executed instructions or qualify a performance change.

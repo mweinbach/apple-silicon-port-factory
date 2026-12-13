@@ -8,6 +8,7 @@ from pathlib import Path
 import zlib
 
 from air_liveness import inspect_module_list, verified_module
+from branch_sites import TEXTURE_COLUMNS, texture_site
 
 
 def cyclic(successors, predecessors):
@@ -128,7 +129,10 @@ def function_counts(function):
             if key is not None:
                 integer_ops[key] += 1
             if inst.opcode == "call":
-                calls[callee(inst)] += 1
+                name = callee(inst)
+                calls[name] += 1
+                if category := texture_site(name):
+                    counts[category] += 1
         for operand in end.operands:
             if operand.value_kind.name == "basic_block":
                 child = indices[operand]
@@ -185,7 +189,8 @@ def summary(rows):
     counts, conditions, calls, operations, select_conditions, fanout, integer_ops = totals
     fields = ("br", "conditional_br", "unconditional_br", "switch", "branch_successors",
               "br_on_cycle", "switch_on_cycle", "jumps_to_join", "jumps_to_phi_join",
-              "repeated_condition_sites", "select_on_cycle", "select_with_branch_predicate")
+              "repeated_condition_sites", "select_on_cycle", "select_with_branch_predicate",
+              *TEXTURE_COLUMNS)
     return {
         **{k: counts[k] for k in fields},
         "conditions": dict(conditions), "calls": dict(calls), "operations": dict(operations),
@@ -225,7 +230,8 @@ def inspect(data, entry):
         for scope in ("entry", "module"):
             if sum(result[scope]["select_conditions"].values()) != stats[scope]["select"]:
                 raise ValueError(f"independent {scope} select counts differ")
-            for key in ("br", "conditional_br", "unconditional_br", "switch", "branch_successors"):
+            for key in ("br", "conditional_br", "unconditional_br", "switch", "branch_successors",
+                        *TEXTURE_COLUMNS):
                 if result[scope][key] != stats[scope][key]:
                     raise ValueError(f"independent {scope} {key} counts differ")
     return result
