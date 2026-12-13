@@ -14,6 +14,7 @@ mod identities;
 mod joined_arithmetic;
 mod observed;
 mod pixel_outputs;
+mod repeated_saturates;
 pub(super) mod repeated_texels;
 mod threaded_joins;
 mod wave_predicates;
@@ -23,6 +24,8 @@ pub(super) use coordinates::{derive as coordinate_bounds, CoordinateCast};
 /// constant branches and phi edges disappear. Each changed pass is verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Passes {
+    /// Share a selected scalar difference with the next identical conditional.
+    pub repeated_saturates: bool,
     /// Reuse identical fixed SRV reads dominated by a checked TextureLoad.
     pub repeated_texels: bool,
     /// Fold WaveGetLaneCount under the final compute pipeline width check.
@@ -296,6 +299,7 @@ pub struct Passes {
 
 impl Passes {
     pub const NONE: Self = Self {
+        repeated_saturates: false,
         repeated_texels: false,
         checked_wave_width: false,
         threaded_joins: false,
@@ -438,6 +442,7 @@ impl Passes {
 impl Default for Passes {
     fn default() -> Self {
         Self {
+            repeated_saturates: cfg!(feature = "experimental-repeated-saturates"),
             repeated_texels: cfg!(feature = "experimental-repeated-texels"),
             checked_wave_width: cfg!(feature = "experimental-checked-wave-width"),
             threaded_joins: cfg!(feature = "experimental-threaded-joins"),
@@ -634,6 +639,18 @@ pub(super) fn run_with(
     let mut live = None;
     let mut original: Vec<_> = (0..ir.blocks.len()).collect();
     let mut specialized = false;
+    // Run once on the original CFG. The count of incoming phi edges and
+    // the identity of the operands must describe the same execution.
+    if passes.repeated_saturates
+        && plan.memory.masked_sync.is_none()
+        && repeated_saturates::fold(ir, &mut changes)?
+    {
+        prune(ir, &mut original, &mut changes)?;
+        let mut verified = check(ir)
+            .map_err(|e| invalid(format!("verification after repeated_saturates: {e}")))?;
+        verified.memory.retain_storage(&plan.memory);
+        *plan = verified;
+    }
     // Bound work on chains of loop-carried phis. Stopping short of a fixed
     // point can leave work for Metal, without changing the result.
     for round in 0..4 {
