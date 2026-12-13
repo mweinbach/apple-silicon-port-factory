@@ -157,6 +157,13 @@ the same content and report the number of distinct images separately.
   16,252,928 raw bit differences. It found none in those two consumers.
   A bitcast or an additional user blocks the change. A checked nonempty
   view also allows the base width and height to be queried directly.
+* **Last valid index.** On the checked fragment, the live square view
+  proves positive width, height and level count. A derived dimension
+  inherits the proof only if its level is capped by the same base view.
+  In this scope the signed maximum of zero and the dimension minus one
+  reduces to the subtraction. A 2D depth component, an uncapped level
+  or an unrelated coordinate can still be zero. Keep their clamps and
+  the original checks in the ordinary fragment.
 * **Filtering.** The one-tap case enters the existing short sampler with
   the longer of the original two texel differences. For two taps the
   square-view option requires matching width and height, an exact
@@ -203,6 +210,21 @@ and hit all six device pipelines. An empty device archive failed on
 the first missing mesh pipeline. A debug-layer archive that Metal could
 not serialize was excluded from that test. Keep the validation runs
 and the production archive check separate.
+
+The `checked-rank-bounds` build with the last-index change in
+`9217373ec` ran nine fixture groups twice, once with API and GPU
+validation and once without. Each mode checked 101 draw reports.
+The cold shader cache recorded 69 conversions and zero hits. A fresh
+process recorded 69 hits and zero conversions. Removing a required
+mesh entry produced the expected miss.
+
+For each of two captured fragments the compiler proved 12 positive
+extents and retained eight other clamps. The six checked configurations
+per fragment each lost eight signed maxima in reachable AIR. In the
+full configuration, the ordinary material went from 3,081 to 3,073
+operations with 117 branches and 31 selects. The cutout material went
+from 3,225 to 3,217 with 129 branches and 33 selects. Counts include
+called helpers. The change has no measured frame-time claim.
 
 The [fragment measurements](FRAGMENT_PERFORMANCE.md) distinguish
 static instructions, checked GPU draws and complete frames. A successful
