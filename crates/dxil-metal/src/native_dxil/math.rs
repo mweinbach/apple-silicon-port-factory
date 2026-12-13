@@ -29,20 +29,30 @@ pub(super) enum HalfWiden {
     Carry,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Predicated {
+    pub compact_ftou: bool,
+    pub bounded_fraction: bool,
+}
+
 pub(super) fn append_helpers(
     out: &mut String,
     half_widen: HalfWiden,
-    predicated: bool,
-    compact_ftou: bool,
+    predicated: Option<Predicated>,
 ) {
     out.push_str(MIN_MAX);
-    if predicated {
-        out.push_str(if compact_ftou {
+    if let Some(options) = predicated {
+        out.push_str(if options.compact_ftou {
             include_str!("compact_ftou.metal")
         } else {
             PREDICATED_UNSIGNED
         });
-        out.push_str(PREDICATED);
+        out.push_str(PREDICATED_SIGNED);
+        out.push_str(if options.bounded_fraction {
+            include_str!("bounded_fraction.metal")
+        } else {
+            PREDICATED_FRACTION
+        });
     } else {
         out.push_str(CHECKED);
     }
@@ -84,13 +94,15 @@ inline uint pf_ftou(float x) {
 }
 "#;
 
-const PREDICATED: &str = r#"inline uint pf_ftoi(float x) {
+const PREDICATED_SIGNED: &str = r#"inline uint pf_ftoi(float x) {
     bool high = x >= 2147483648.0f;
     bool low = x <= -2147483648.0f;
     float safe = select(x, 0.0f, isnan(x) | high | low);
     uint value = select(as_type<uint>(int(safe)), 0x80000000u, low);
     return select(value, 0x7fffffffu, high);
-}
+}"#;
+
+const PREDICATED_FRACTION: &str = r#"
 inline float pf_fract(float x) {
     bool finite = isfinite(x);
     return select(x - x, fract(select(0.0f, x, finite)), finite);

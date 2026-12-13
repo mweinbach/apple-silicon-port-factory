@@ -469,6 +469,11 @@ fn predicated_scalars_guard_operands_and_leave_bindings_unchanged() {
     let opts = CompileOptions::default();
     assert!(!Passes::NONE.predicated_scalars);
     assert!(!Passes::NONE.compact_ftou);
+    assert!(!Passes::NONE.bounded_fraction);
+    assert_eq!(
+        Passes::default().bounded_fraction,
+        cfg!(feature = "experimental-bounded-fraction")
+    );
     assert_eq!(
         Passes::default().compact_ftou,
         cfg!(feature = "experimental-compact-ftou")
@@ -481,21 +486,51 @@ fn predicated_scalars_guard_operands_and_leave_bindings_unchanged() {
         let rs = numeric_root(addresses);
         let req = CompileRequest::new(FRACTIONS, Some(&rs), &opts);
         for base in [Passes::NONE, Passes::default()] {
-            let build = |predicated_scalars, compact_ftou| {
+            let build = |predicated_scalars, compact_ftou, bounded_fraction| {
                 translate_with_passes(
                     &req,
                     Passes {
                         predicated_scalars,
                         compact_ftou,
+                        bounded_fraction,
                         ..base
                     },
                 )
                 .unwrap()
             };
-            let control = build(false, false);
-            assert_eq!(control, build(false, true));
-            let mut trial = build(true, false);
-            let mut capped = build(true, true);
+            let control = build(false, false, false);
+            assert_eq!(control, build(false, true, false));
+            assert_eq!(control, build(false, true, true));
+            assert_eq!(control, build(false, false, true));
+            let mut trial = build(true, false, false);
+            let mut capped = build(true, true, false);
+            for (compact, reference) in [(false, &trial), (true, &capped)] {
+                let mut bounded = build(true, compact, true);
+                let start = reference.msl.find("\ninline float pf_fract(").unwrap();
+                let end = start + reference.msl[start..].find("\n}\n").unwrap() + 3;
+                let mut expected = reference.msl.clone();
+                expected.replace_range(start..end, include_str!("bounded_fraction.metal"));
+                assert_eq!(bounded.msl, expected);
+                assert_eq!(bounded.msl.matches("inline float pf_fract(").count(), 1);
+                let changed = bounded
+                    .optimizations
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, o)| o.pass == "bounded_fraction")
+                    .collect::<Vec<_>>();
+                assert_eq!(changed.len(), 1);
+                for (index, o) in changed {
+                    let old = &reference.optimizations[index];
+                    assert_eq!(old.pass, "predicated_scalars");
+                    assert_eq!(
+                        (o.block, o.instruction, o.value),
+                        (old.block, old.instruction, old.value)
+                    );
+                    o.clone_from(old);
+                }
+                bounded.msl.clone_from(&reference.msl);
+                assert_eq!(&bounded, reference);
+            }
             assert!(control.msl.contains("? fract("));
             assert!(!control.msl.contains("pf_fract("));
             assert_eq!(trial.msl.matches("= pf_fract(").count(), 1);
@@ -559,12 +594,12 @@ fn predicated_scalars_guard_operands_and_leave_bindings_unchanged() {
             Passes {
                 predicated_scalars: true,
                 compact_ftou: true,
+                bounded_fraction: true,
                 ..Passes::NONE
             },
             &mut changes,
         );
-        assert!(!plan.predicated_scalars);
-        assert!(!plan.compact_ftou);
+        assert!(plan.predicated_scalars.is_none());
         assert!(changes.is_empty());
     }
 }
@@ -666,10 +701,42 @@ fn half_widen_changes_only_the_selected_compute_helper() {
     );
 }
 
+fn compile_scalar_for_apple_targets(msl: &str) {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    for target in [
+        MetalTarget::macos(26, 0),
+        MetalTarget::ios(26, 0),
+        MetalTarget::ios_simulator(26, 0),
+    ] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        assert!(tools.compile(msl).unwrap().starts_with(b"MTLB"));
+    }
+}
+
+#[test]
+#[ignore = "requires the offline Metal toolchain"]
+fn compile_bounded_fraction_for_apple_targets() {
+    let opts = CompileOptions::default();
+    for addresses in [false, true] {
+        let rs = numeric_root(addresses);
+        let req = CompileRequest::new(FRACTIONS, Some(&rs), &opts);
+        let t = translate_with_passes(
+            &req,
+            Passes {
+                predicated_scalars: true,
+                bounded_fraction: true,
+                ..Passes::default()
+            },
+        )
+        .unwrap();
+        assert!(t.msl.contains(include_str!("bounded_fraction.metal")));
+        compile_scalar_for_apple_targets(&t.msl);
+    }
+}
+
 #[test]
 #[ignore = "requires the offline Metal toolchain"]
 fn compile_half_carry_for_apple_targets() {
-    use crate::spirv_metal::{MetalTarget, MetalToolchain};
     let opts = CompileOptions::default();
     for addresses in [false, true] {
         let rs = numeric_root(addresses);
@@ -684,14 +751,7 @@ fn compile_half_carry_for_apple_targets() {
         )
         .unwrap();
         assert!(t.msl.contains("float(as_type<half>(safe_bits))"));
-        for target in [
-            MetalTarget::macos(26, 0),
-            MetalTarget::ios(26, 0),
-            MetalTarget::ios_simulator(26, 0),
-        ] {
-            let tools = MetalToolchain::discover(target).unwrap();
-            assert!(tools.compile(&t.msl).unwrap().starts_with(b"MTLB"));
-        }
+        compile_scalar_for_apple_targets(&t.msl);
     }
 }
 

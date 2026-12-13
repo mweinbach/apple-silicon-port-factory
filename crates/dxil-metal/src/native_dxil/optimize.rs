@@ -215,6 +215,8 @@ pub struct Passes {
     pub predicated_scalars: bool,
     /// Cap unsigned casts at the last representable float, then restore saturation.
     pub compact_ftou: bool,
+    /// Limit general compute Frc operands to the fractional range of binary32.
+    pub bounded_fraction: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
     pub reuse_texture_slots: bool,
     /// Group independent explicit pixel reads under one checked null test.
@@ -371,6 +373,7 @@ impl Passes {
         capped_mips: false,
         predicated_scalars: false,
         compact_ftou: false,
+        bounded_fraction: false,
         reuse_texture_slots: false,
         group_texture_loads: false,
         distinct_mips: false,
@@ -503,6 +506,7 @@ impl Default for Passes {
             capped_mips: cfg!(feature = "experimental-capped-mips"),
             predicated_scalars: cfg!(feature = "experimental-predicated-scalars"),
             compact_ftou: cfg!(feature = "experimental-compact-ftou"),
+            bounded_fraction: cfg!(feature = "experimental-bounded-fraction"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),
             distinct_mips: cfg!(feature = "experimental-distinct-mips"),
@@ -1186,15 +1190,16 @@ pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Ve
     }
 }
 
-/// Only report checked casts that survive the independent range proof.
+/// Only report checked operations that survive the independent range proof.
 /// Linked lowerings can share an MSL preamble across unlike stages and
 /// are excluded by the caller.
 pub(super) fn predicate_scalars(
     ir: &Shader,
     plan: &mut Plan,
     changes: &mut Vec<Optimization>,
-    compact_ftou: bool,
+    requested: super::math::Predicated,
 ) {
+    let mut active = super::math::Predicated::default();
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         let (pass, reason) = match i.op {
             Op::Dx { opcode: 22, .. }
@@ -1202,6 +1207,13 @@ pub(super) fn predicate_scalars(
                     .is_some_and(|id| plan.coordinate_fractions.contains(&id)) =>
             {
                 continue
+            }
+            Op::Dx { opcode: 22, .. } if requested.bounded_fraction => {
+                active.bounded_fraction = true;
+                (
+                    "bounded_fraction",
+                    "cap Frc at integral binary32 endpoints and restore nonfinite results",
+                )
             }
             Op::Dx { opcode: 22, .. } => (
                 "predicated_scalars",
@@ -1213,8 +1225,8 @@ pub(super) fn predicate_scalars(
             {
                 continue
             }
-            Op::Cast(3) if compact_ftou => {
-                plan.compact_ftou = true;
+            Op::Cast(3) if requested.compact_ftou => {
+                active.compact_ftou = true;
                 (
                     "compact_ftou",
                     "cap the input below 2^32 and restore unsigned overflow with a mask",
@@ -1226,7 +1238,7 @@ pub(super) fn predicate_scalars(
             ),
             _ => continue,
         };
-        plan.predicated_scalars = true;
+        plan.predicated_scalars = Some(active);
         changes.push(Optimization::inst(pass, i, reason));
     }
 }

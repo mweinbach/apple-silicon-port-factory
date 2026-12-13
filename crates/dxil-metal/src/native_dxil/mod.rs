@@ -621,7 +621,15 @@ fn plan_emission(
         && !ir.disable_optimizations
         && (stage == ShaderStage::Compute || (stage == ShaderStage::Fragment && ordinary_draw))
     {
-        optimize::predicate_scalars(ir, plan, optimizations, passes.compact_ftou);
+        optimize::predicate_scalars(
+            ir,
+            plan,
+            optimizations,
+            math::Predicated {
+                compact_ftou: passes.compact_ftou,
+                bounded_fraction: passes.bounded_fraction && stage == ShaderStage::Compute,
+            },
+        );
     }
     if stage == ShaderStage::Fragment && passes.share_gradients && ordinary_draw {
         optimize::share_gradients(ir, plan, optimizations, passes.short_gradient_lines);

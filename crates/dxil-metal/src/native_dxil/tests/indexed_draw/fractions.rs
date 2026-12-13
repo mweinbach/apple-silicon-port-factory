@@ -12,11 +12,12 @@ fn fractions_require_a_finite_upper_bound_and_a_numeric_lower_bound() {
             for (native_saturate, ordered_saturate) in
                 [(false, false), (true, false), (false, true), (true, true)]
             {
-                let lower = |coordinate_fractions| {
+                let lower = |coordinate_fractions, bounded_fraction| {
                     translate_with_passes(
                         &req,
                         Passes {
                             coordinate_fractions,
+                            bounded_fraction,
                             coordinate_casts: false,
                             predicated_scalars,
                             native_saturate,
@@ -26,8 +27,11 @@ fn fractions_require_a_finite_upper_bound_and_a_numeric_lower_bound() {
                     )
                     .unwrap()
                 };
-                let mut a = lower(false);
-                let mut b = lower(true);
+                let mut a = lower(false, false);
+                let mut b = lower(true, false);
+                // The bounded lowering is confined to compute shaders.
+                assert_eq!(a, lower(false, true));
+                assert_eq!(b, lower(true, true));
                 let count = if native_saturate { 1 } else { 3 };
                 let general = if predicated_scalars {
                     " = pf_fract("

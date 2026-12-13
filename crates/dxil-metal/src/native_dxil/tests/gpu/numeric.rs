@@ -157,12 +157,13 @@ fn fractional_parts_and_saturating_casts_preserve_defined_bits() {
     for addresses in [false, true] {
         let rs = numeric_root(addresses);
         let req = CompileRequest::new(FRACTIONS, Some(&rs), &opts);
-        let run = |predicated_scalars, compact_ftou| {
+        let run = |predicated_scalars, compact_ftou, bounded_fraction| {
             let t = translate_with_passes(
                 &req,
                 Passes {
                     predicated_scalars,
                     compact_ftou,
+                    bounded_fraction,
                     ..Passes::NONE
                 },
             )
@@ -170,9 +171,19 @@ fn fractional_parts_and_saturating_casts_preserve_defined_bits() {
             let kernel = g.native(&t);
             dispatch_numeric(&g, &kernel, &rs, addresses, &inputs)
         };
-        let original = run(false, false);
-        let trial = run(true, false);
-        let capped = run(true, true);
+        let original = run(false, false, false);
+        let trial = run(true, false, false);
+        let capped = run(true, true, false);
+        for compact in [false, true] {
+            let bounded = run(true, compact, true);
+            assert_eq!(bounded.len(), trial.len());
+            for (i, (&a, &b)) in trial.iter().zip(&bounded).enumerate() {
+                assert_eq!(
+                    a, b,
+                    "bounded Frc layout={addresses} compact={compact} word={i}"
+                );
+            }
+        }
         assert_eq!(capped.len(), trial.len());
         for (i, (&a, &b)) in trial.iter().zip(&capped).enumerate() {
             assert_eq!(a, b, "compact cast layout={addresses} word={i}");
