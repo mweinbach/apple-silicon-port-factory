@@ -614,6 +614,8 @@ pub(super) struct Plan {
     pub shared_cube_taps: bool,
     /// Read complete, interior horizontal pairs with Metal 4.1.
     pub cube_row_reads: bool,
+    /// Rechecked fixed cube identity and independent terminal region.
+    pub unit_cube: super::emit::UnitCube,
     /// Fixed compute SampleLevel sites eligible for a live metadata check.
     pub live_samplers: std::collections::BTreeSet<super::ir::Id>,
     /// Use two unsigned words for signed planar and cube sums.
@@ -743,6 +745,7 @@ impl Plan {
             cube_weights: false,
             shared_cube_taps: false,
             cube_row_reads: false,
+            unit_cube: Default::default(),
             live_samplers: Default::default(),
             plane_words: false,
             fixed_axis: false,

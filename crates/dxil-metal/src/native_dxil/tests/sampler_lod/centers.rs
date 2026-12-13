@@ -1,6 +1,7 @@
 use super::*;
 
 mod rows;
+mod units;
 
 #[test]
 fn keep_the_checked_filter_and_original_slot_at_every_site() {

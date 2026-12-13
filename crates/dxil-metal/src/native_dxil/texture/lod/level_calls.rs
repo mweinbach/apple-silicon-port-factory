@@ -68,6 +68,10 @@ struct Call {
 pub(in crate::native_dxil) struct LevelCalls(BTreeMap<Id, Call>);
 
 impl LevelCalls {
+    pub(in crate::native_dxil) fn contains(&self, id: Id) -> bool {
+        self.0.contains_key(&id)
+    }
+
     /// A helper can select a live mip interval only when every caller
     /// qualifies. Never make a lane-selected descriptor uniform.
     pub(in crate::native_dxil) fn live_samplers<'a>(ir: &'a Shader, plan: &Plan) -> Vec<&'a Inst> {

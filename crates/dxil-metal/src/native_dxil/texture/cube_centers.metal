@@ -24,7 +24,12 @@ inline bool pf_center_supported(ulong meta, bool linear, uint side) {
 template<class Sum>
 inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
 #if defined(PF_SHARED_CUBE_TAPS)
+#if defined(PF_CUBE_RUN6)
+                               uint face, float2 uv, int side, bool linear, bool use_centers, bool packed_rgb,
+                               uint pf_lane, uint pf_width) {
+#else
                                uint face, float2 uv, int side, bool linear, bool use_centers, bool packed_rgb) {
+#endif
 #else
                                uint face, float2 uv, int side, bool linear, bool use_centers) {
 #endif
@@ -61,6 +66,50 @@ inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
 
     float4 first;
     float4 taps_x, taps_y, taps_xy;
+#if defined(PF_CUBE_UNIT)
+    // The compiler has proved a dispatch-uniform cube SRV at this site.
+    // A unit face has one address. Positive x and y make all three
+    // requests live, each on a distinct signed cube axis. No diagonal.
+    if (packed_rgb & use_centers & (side == 1) & (product != 0u)) {
+        uint xface = (face < 2u ? 4u : 0u)
+                   | (uint(low.x) ^ uint((face == 0u) | (face == 5u)));
+        uint yface = ((face >> 1u) == 1u ? 4u : 2u)
+                   | (uint(low.y) ^ uint(face != 2u));
+#if defined(PF_CUBE_RUN6)
+        // Select only a live run of six. Outside a 32-lane group,
+        // or without an identical mip, perform the three local reads.
+        uint runs = 0u;
+        if (pf_width == 32u) {
+            uint live = uint(ulong(simd_active_threads_mask()));
+            uint pairs = live & (live >> 1u);
+            uint six = pairs & (pairs >> 2u) & (pairs >> 4u);
+            if (simd_all(m == simd_broadcast_first(m))) runs = six;
+        }
+        if (runs != 0u) {
+            uint base_lane = ctz(runs);
+            uint needed = simd_or((1u << face) | (1u << xface) | (1u << yface));
+            uint owner_face = (pf_lane - base_lane) & 31u;
+            uint4 value(0u);
+            // Read the union of positive requests exactly once. No
+            // inactive face, helper lane or additional mip contributes.
+            if ((needed & (1u << owner_face)) != 0u)
+                value = as_type<uint4>(tex.read(uint2(0u), owner_face, m));
+            first = as_type<float4>(simd_shuffle(value, ushort(base_lane + face)));
+            taps_x = as_type<float4>(simd_shuffle(value, ushort(base_lane + xface)));
+            taps_y = as_type<float4>(simd_shuffle(value, ushort(base_lane + yface)));
+        } else {
+            first = tex.read(uint2(0u), face, m);
+            taps_x = tex.read(uint2(0u), xface, m);
+            taps_y = tex.read(uint2(0u), yface, m);
+        }
+#else
+        first = tex.read(uint2(0u), face, m);
+        taps_x = tex.read(uint2(0u), xface, m);
+        taps_y = tex.read(uint2(0u), yface, m);
+#endif
+        taps_xy = first;
+    } else
+#endif
 #if defined(PF_CUBE_ROW_READS)
     // Both neighbors and the diagonal contribute. Coordinates within
     // both pairs stay inside the same face, even in a partial view.

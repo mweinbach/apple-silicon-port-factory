@@ -20,6 +20,7 @@ mod record_reads;
 mod sample_join;
 mod sample_run;
 mod structured_words;
+mod unit_cube;
 pub(super) use checked_cbv::CheckedCbv;
 pub(super) use constant_rows::ConstantRows;
 pub(super) use constant_srv::ConstantSrvs;
@@ -31,6 +32,7 @@ pub(super) use record_reads::RecordReads;
 pub(super) use sample_join::SampleJoins;
 pub(super) use sample_run::SampleRuns;
 pub(super) use structured_words::StructuredWords;
+pub(super) use unit_cube::UnitCube;
 
 pub(super) fn plan_fragment_tail(
     ir: &Shader,
@@ -251,7 +253,10 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
             });
             if plan.cube_centers {
                 s.push('\n');
-                s.push_str(if plan.cube_row_reads {
+                let unit = plan.unit_cube.header(plan.cube_row_reads);
+                s.push_str(if let Some(header) = unit {
+                    header
+                } else if plan.cube_row_reads {
                     include_str!(concat!(
                         env!("OUT_DIR"),
                         "/cube_centers_weighted_shared_rows.metal"
@@ -313,6 +318,7 @@ pub(super) fn source_with_gradients(
     ordered_routing: bool,
 ) -> Result<(String, Vec<FragmentGradient>)> {
     super::texture::LevelCalls::verify_live_samplers(ir, plan)?;
+    plan.unit_cube.verify(ir, plan)?;
     let mut s = preamble_for(plan);
     super::texture::shared_filters(&mut s, plan);
     super::texture::shared_gradients(&mut s, ir, plan)?;
@@ -377,7 +383,7 @@ pub(super) fn source_with_gradients(
         "kernel void pf_compute_impl({}, uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
         args.join(", "),
         wave::compute_parameters(ir),
-        wave::parameters(ir)
+        plan.unit_cube.parameters(ir)
     )
     .unwrap();
     wave::compute_ids(&mut s, ir)?;

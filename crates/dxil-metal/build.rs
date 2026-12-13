@@ -124,6 +124,8 @@ fn main() {
             ("PF_CUBE_WEIGHTS", "_weighted"),
             ("PF_SHARED_CUBE_TAPS", "_shared"),
             ("PF_CUBE_ROW_READS", "_rows"),
+            ("PF_CUBE_UNIT", "_unit"),
+            ("PF_CUBE_RUN6", "_run6"),
         ],
     );
     filter_headers(

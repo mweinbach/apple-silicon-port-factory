@@ -285,6 +285,10 @@ pub struct Passes {
     pub shared_cube_taps: bool,
     /// Read complete, interior horizontal pairs with Metal 4.1.
     pub cube_row_reads: bool,
+    /// Resolve three live faces of a unit mip at a fixed compute slot.
+    pub cube_unit_solo: bool,
+    /// Service those requests on six active lanes at a common mip.
+    pub cube_unit_run6: bool,
     /// Specialize compact mip limits from the live compute sampler and view.
     pub live_sampler: bool,
     /// Split signed planar accumulation into two words on compute filters.
@@ -457,6 +461,8 @@ impl Passes {
         cube_weights: false,
         shared_cube_taps: false,
         cube_row_reads: false,
+        cube_unit_solo: false,
+        cube_unit_run6: false,
         live_sampler: false,
         plane_words: false,
         fixed_axis: false,
@@ -612,6 +618,8 @@ impl Default for Passes {
             cube_weights: cfg!(feature = "experimental-cube-weights"),
             shared_cube_taps: cfg!(feature = "experimental-shared-cube-taps"),
             cube_row_reads: cfg!(feature = "experimental-cube-row-reads"),
+            cube_unit_solo: cfg!(feature = "experimental-cube-unit-solo"),
+            cube_unit_run6: cfg!(feature = "experimental-cube-unit-run6"),
             live_sampler: cfg!(feature = "experimental-live-sampler"),
             plane_words: cfg!(feature = "experimental-plane-words"),
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),

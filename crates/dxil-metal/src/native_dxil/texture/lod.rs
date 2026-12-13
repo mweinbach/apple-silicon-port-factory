@@ -801,7 +801,11 @@ fn lower(
             cube: if !dim.cube || dim.array || !plan.cube_centers {
                 CubeTaps::Read
             } else if plan.shared_cube_taps {
-                CubeTaps::Shared
+                let run6 = plan.unit_cube.run6();
+                if run6 && helper {
+                    return Err(invalid("unit cube requires an inline compute site"));
+                }
+                CubeTaps::Shared { run6 }
             } else if plan.cube_weights {
                 CubeTaps::Weighted
             } else {
@@ -1115,7 +1119,7 @@ enum CubeTaps {
     Read,
     Centers,
     Weighted,
-    Shared,
+    Shared { run6: bool },
 }
 
 impl Shape {
@@ -1139,7 +1143,7 @@ impl Shape {
             .unwrap();
             if let Some(RgbPlane {
                 sum,
-                cube: CubeTaps::Shared,
+                cube: CubeTaps::Shared { run6 },
                 ..
             }) = rgb_plane
             {
@@ -1147,7 +1151,8 @@ impl Shape {
                 // word guards the narrow sum, while the stricter metadata and
                 // selected mip checks independently guard center sampling.
                 writeln!(s, "            uint pf_side = pf_tex.get_width(m);").unwrap();
-                writeln!(s, "            return pf_center_filter<{sum}>(pf_tex, m, pf_cube.face, pf_cube.uv, int(pf_side), linear, pf_center_supported(t.meta, linear, pf_side), (pf_image & 255u) == 26u);").unwrap();
+                let lanes = if run6 { ", pf_lane, pf_width" } else { "" };
+                writeln!(s, "            return pf_center_filter<{sum}>(pf_tex, m, pf_cube.face, pf_cube.uv, int(pf_side), linear, pf_center_supported(t.meta, linear, pf_side), (pf_image & 255u) == 26u{lanes});").unwrap();
                 writeln!(s, "          }};").unwrap();
                 return;
             }
