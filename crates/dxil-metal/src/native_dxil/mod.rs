@@ -534,6 +534,9 @@ fn plan_emission(
             }
             if passes.static_fields && !plan.structured_words.is_empty() {
                 emit::StructuredWords::mark_static(ir, plan, optimizations);
+                if passes.static_runs {
+                    emit::RecordReads::mark_static_runs(ir, plan, optimizations);
+                }
             }
             if (passes.record_limits || passes.record_tails) && !plan.structured_words.is_empty() {
                 emit::RecordReads::refine_compute(ir, plan, passes, optimizations);

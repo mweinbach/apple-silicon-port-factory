@@ -266,6 +266,8 @@ pub struct Passes {
     pub record_tails: bool,
     /// Check one complete static structured field, retaining its exact short tail.
     pub static_fields: bool,
+    /// Check adjacent static fields together, retaining every partial read.
+    pub static_runs: bool,
     /// Coalesce adjacent 32-bit words of a fully covered shared allocation.
     pub shared_vectors: bool,
     /// Use a verified loop induction variable for private table addresses.
@@ -465,6 +467,7 @@ impl Passes {
         record_limits: false,
         record_tails: false,
         static_fields: false,
+        static_runs: false,
         shared_vectors: false,
         private_loop_bounds: false,
         loop_values: false,
@@ -628,6 +631,7 @@ impl Default for Passes {
             record_limits: cfg!(feature = "experimental-record-limits"),
             record_tails: cfg!(feature = "experimental-record-tails"),
             static_fields: cfg!(feature = "experimental-static-fields"),
+            static_runs: cfg!(feature = "experimental-static-runs"),
             shared_vectors: cfg!(feature = "experimental-shared-vectors"),
             private_loop_bounds: cfg!(feature = "experimental-private-loop-bounds"),
             loop_values: cfg!(feature = "experimental-loop-values"),

@@ -36,6 +36,7 @@ mod private_tables;
 mod shared_vectors;
 mod shared_zero;
 mod static_fields;
+mod static_run;
 mod structured_words;
 mod storage;
 mod subgroup_captures;

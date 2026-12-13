@@ -1,5 +1,5 @@
-//! One four-word read at its original instruction. Unlike record
-//! grouping, no other operation is traversed, hoisted or consumed.
+//! Prove and emit a complete static field. A separate compute pass can
+//! group adjacent proven fields. Otherwise each stays at its own site.
 use super::*;
 use crate::native_dxil::{invalid, Result};
 
@@ -35,12 +35,15 @@ fn checked(ir: &Shader, plan: &Plan, i: &Inst) -> Option<(Id, u32)> {
     {
         return None;
     }
-    let r = &plan.access[plan.handles[&i.args[0]]];
+    let [handle, index, field, ..] = i.args.as_slice() else {
+        return None;
+    };
+    let r = plan.access.get(*plan.handles.get(handle)?)?;
     let Kind::Structured { stride } = r.kind else {
         return None;
     };
-    let index = ir.uint(i.args[1]).ok()?;
-    let field = ir.uint(i.args[2]).ok()?;
+    let index = ir.uint(*index).ok()?;
+    let field = ir.uint(*field).ok()?;
     let layout = StructuredWords::layout(stride, field, 15)?;
     if !eligible(plan, r)
         || r.guarded_raw
@@ -69,6 +72,17 @@ impl StructuredWords {
                 "test the complete byte span of one static structured SRV field",
             ));
         }
+    }
+
+    pub(in crate::native_dxil::emit) fn static_address(
+        self,
+        ir: &Shader,
+        plan: &Plan,
+        i: &Inst,
+    ) -> Option<u32> {
+        let first = self.static_first?;
+        let (_, actual) = checked(ir, plan, i)?;
+        (first == actual).then_some(first)
     }
 
     pub(in crate::native_dxil::emit) fn has_static(&self) -> bool {

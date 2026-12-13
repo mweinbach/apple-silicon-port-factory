@@ -9,11 +9,13 @@ use crate::DescriptorRangeType;
 use std::{collections::BTreeMap, fmt::Write};
 
 mod refine;
+mod static_runs;
 
 #[derive(Default)]
 pub(in crate::native_dxil) struct RecordReads {
     // The first load emits the group. Other loads are consumed there.
     at: BTreeMap<Id, Option<Group>>,
+    runs: static_runs::StaticRuns,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -196,7 +198,7 @@ impl RecordReads {
         id: Id,
     ) -> Result<bool> {
         let Some(group) = self.at.get(&id) else {
-            return Ok(false);
+            return self.runs.emit(s, ir, plan, &code[n..], id);
         };
         let Some(&Group {
             last,

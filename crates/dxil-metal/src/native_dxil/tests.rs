@@ -35,6 +35,7 @@ mod shared_zero;
 mod level_calls;
 mod repeated_texels;
 mod static_fields;
+mod static_run;
 mod texture_updates;
 mod structured_words;
 mod sampler_lod;
