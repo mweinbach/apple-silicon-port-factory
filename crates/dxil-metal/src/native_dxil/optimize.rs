@@ -23,6 +23,7 @@ mod observed_halves;
 pub(super) use observed_halves::ObservedHalves;
 mod pixel_outputs;
 mod repeated_saturates;
+mod repeated_diamonds;
 pub(super) mod repeated_texels;
 mod threaded_joins;
 mod wave_predicates;
@@ -35,6 +36,8 @@ pub(super) use guarded_floors::GuardedFloors;
 pub struct Passes {
     /// Share a selected scalar difference with the next identical conditional.
     pub repeated_saturates: bool,
+    /// Share conditional scalar expressions that always run again at the join.
+    pub repeated_diamonds: bool,
     /// Reuse identical fixed SRV reads dominated by a checked TextureLoad.
     pub repeated_texels: bool,
     /// Fold WaveGetLaneCount under the final compute pipeline width check.
@@ -377,6 +380,7 @@ pub struct Passes {
 impl Passes {
     pub const NONE: Self = Self {
         repeated_saturates: false,
+        repeated_diamonds: false,
         repeated_texels: false,
         checked_wave_width: false,
         threaded_joins: false,
@@ -554,6 +558,7 @@ impl Default for Passes {
     fn default() -> Self {
         Self {
             repeated_saturates: cfg!(feature = "experimental-repeated-saturates"),
+            repeated_diamonds: cfg!(feature = "experimental-repeated-diamonds"),
             repeated_texels: cfg!(feature = "experimental-repeated-texels"),
             checked_wave_width: cfg!(feature = "experimental-checked-wave-width"),
             threaded_joins: cfg!(feature = "experimental-threaded-joins"),
@@ -815,81 +820,90 @@ pub(super) fn run_with(
                 rewrite(ir, Rewrite::RepeatedTexels(pairs), &mut changes)?;
             }
         }
-        let mut validate = |name: &str, ir: &Shader, changes: &[Optimization]| -> Result<()> {
-            if checked != changes.len() {
-                // A failed postcondition is a compiler error. Never make it
-                // eligible for a compatibility fallback.
-                let mut verified =
-                    check(ir).map_err(|e| invalid(format!("verification after {name}: {e}")))?;
-                verified.memory.retain_storage(&plan.memory);
-                *plan = verified;
-                checked = changes.len();
-            }
-            Ok(())
-        };
-        validate("repeated_texels", ir, &changes)?;
+        let mut validate =
+            |name: &str, ir: &Shader, changes: &[Optimization], plan: &mut Plan| -> Result<()> {
+                if checked != changes.len() {
+                    // A failed postcondition is a compiler error. Never make it
+                    // eligible for a compatibility fallback.
+                    let mut verified = check(ir)
+                        .map_err(|e| invalid(format!("verification after {name}: {e}")))?;
+                    verified.memory.retain_storage(&plan.memory);
+                    *plan = verified;
+                    checked = changes.len();
+                }
+                Ok(())
+            };
+        validate("repeated_texels", ir, &changes, plan)?;
         let start = changes.len();
         if round == 0 && passes.checked_wave_width && super::wave::is_compute(ir) {
             specialize_width(ir, &mut changes);
             specialized = changes.len() != start;
-            validate("checked_wave_width", ir, &changes)?;
+            validate("checked_wave_width", ir, &changes, plan)?;
+        }
+        if passes.repeated_diamonds
+            && !passes.fuse_products
+            && plan.memory.masked_sync.is_none()
+            && repeated_diamonds::fold(ir, &mut changes)?
+        {
+            prune(ir, &mut original, &mut changes)?;
+            validate("repeated_diamonds", ir, &changes, plan)?;
         }
         if thread_joins && threaded_joins::fold(ir, &original, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
-            validate("threaded_joins", ir, &changes)?;
+            validate("threaded_joins", ir, &changes, plan)?;
         }
         if share_exits && exit_tails::fold(ir, &mut original, &mut changes)? {
-            validate("shared_exit_tails", ir, &changes)?;
+            validate("shared_exit_tails", ir, &changes, plan)?;
         }
         if passes.simplify {
             rewrite(ir, Rewrite::Simplify { specialized }, &mut changes)?;
-            validate("simplify", ir, &changes)?;
+            validate("simplify", ir, &changes, plan)?;
         }
         if passes.wave_predicates {
             wave_predicates::fold(ir, &mut original, &mut changes)?;
-            validate("wave_predicates", ir, &changes)?;
+            validate("wave_predicates", ir, &changes, plan)?;
         }
         if passes.scalar_identities {
             let facts = vec![None; ir.values.len()];
             rewrite(ir, Rewrite::Identities(facts), &mut changes)?;
-            validate("scalar_identities", ir, &changes)?;
+            validate("scalar_identities", ir, &changes, plan)?;
         }
         if passes.prune_control_flow {
             prune(ir, &mut original, &mut changes)?;
-            validate("prune_control_flow", ir, &changes)?;
+            validate("prune_control_flow", ir, &changes, plan)?;
         }
         if passes.shared_pixel_outputs && pixel_outputs::merge(ir, &original, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
-            validate("shared_pixel_outputs", ir, &changes)?;
+            validate("shared_pixel_outputs", ir, &changes, plan)?;
         }
         if passes.guarded_roots && guarded_roots::fold(ir, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
-            validate("guarded_roots", ir, &changes)?;
+            validate("guarded_roots", ir, &changes, plan)?;
         }
         if passes.joined_arithmetic && joined_arithmetic::fold(ir, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
-            validate("joined_arithmetic", ir, &changes)?;
+            validate("joined_arithmetic", ir, &changes, plan)?;
         }
         if passes.adjacent_tests && adjacent_tests::fold(ir, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
-            validate("adjacent_tests", ir, &changes)?;
+            validate("adjacent_tests", ir, &changes, plan)?;
         }
         if passes.direct_phi_edges && direct_phi_edges::fold(ir, &original, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
-            validate("direct_phi_edges", ir, &changes)?;
+            validate("direct_phi_edges", ir, &changes, plan)?;
         }
         if passes.common_expressions {
             rewrite(ir, Rewrite::CommonExpressions, &mut changes)?;
-            validate("common_expressions", ir, &changes)?;
+            validate("common_expressions", ir, &changes, plan)?;
         }
         if round == 0 && passes.falling_ramps && passes.ordered_saturate && !passes.native_saturate
         {
             bounded::ramps(ir, &mut changes);
-            validate("falling_ramps", ir, &changes)?;
+            validate("falling_ramps", ir, &changes, plan)?;
         }
         if passes.dead_values {
             live = Some(dead_values(ir, &mut changes));
-            validate("dead_values", ir, &changes)?;
+            validate("dead_values", ir, &changes, plan)?;
         }
         if changes.len() == start {
             break;

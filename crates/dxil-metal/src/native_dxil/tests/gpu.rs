@@ -28,6 +28,7 @@ mod fused;
 mod products;
 mod identities;
 mod reciprocal;
+mod repeated_diamonds;
 mod descriptors;
 mod memory_cases;
 mod precision;
