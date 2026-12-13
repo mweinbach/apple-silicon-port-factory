@@ -973,7 +973,17 @@ pub fn inspect_aot_file_sites(
     let mut tr_scratch = jit::TrScratch::new();
     if let Some(pe) = &mapped_pe {
         tr_scratch.aot_text = unsafe { super::format::region_text(pe.base, pe.size) };
-        tr_scratch.aot_ram = unsafe { super::format::region_ram(pe.base, pe.size) };
+        // Text eligibility checks read from this temporary mapping. The RAM
+        // guard instead emits an immediate compared with a guest pointer, so
+        // reproduce its original address after checking the new PE headers.
+        tr_scratch.aot_ram =
+            unsafe { super::format::region_ram(pe.base, pe.size) }.and_then(|(lo, hi)| {
+                let base = usize::try_from(key.image_base).ok()?;
+                Some((
+                    base.checked_add(lo - pe.base)?,
+                    base.checked_add(hi - pe.base)?,
+                ))
+            });
     }
     let mut re_cache: HashMap<u64, Option<(Vec<NativeInsnSpan>, bool)>> = HashMap::new();
 
@@ -1397,6 +1407,98 @@ mod tests {
             }
         }
         jit::test_set_knobs(jit::TestKnobs::NONE);
+    }
+
+    #[test]
+    fn offline_locked_run_reuses_the_compiled_guest_data_address() {
+        struct Reset(jit::TestKnobs);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                jit::test_set_knobs(self.0);
+            }
+        }
+        let _reset = Reset(jit::test_knobs());
+        jit::test_set_knobs(jit::TestKnobs {
+            backend: Some(jit::OPT_ATOMIC),
+            aot_opt: Some(true),
+            hw_range: Some(true),
+            lse2_trap: Some(false),
+            last_bits: Some(true),
+            ..jit::TestKnobs::NONE
+        });
+        let mut bytes = build_synthetic_pe(&[
+            0xf0, 0x4c, 0x01, 0x09, // lock add [rcx],r9
+            0x49, 0x83, 0xc1, 0xff, // add r9,-1
+            0x75, 0xf6, 0xc3, // jne loop / ret
+        ]);
+        bytes.resize(0x3000, 0);
+        bytes[0x86..0x88].copy_from_slice(&2u16.to_le_bytes());
+        bytes[0xd0..0xd4].copy_from_slice(&0x3000u32.to_le_bytes());
+        let data = 0x188 + 40;
+        bytes[data..data + 5].copy_from_slice(b".data");
+        for (off, val) in [
+            (8, 0x1000u32),
+            (12, 0x2000),
+            (16, 0x1000),
+            (20, 0x2000),
+            (36, 0xc000_0040),
+        ] {
+            bytes[data + off..data + off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        let name = "locked.dll";
+        let pe = crate::emu::verify::MappedPe::from_bytes(name, &bytes).unwrap();
+        let ip = pe.base as u64 + 0x1000;
+        let mut buf = vec![0; AOT_STUBS_BYTES / 4];
+        let offs = unsafe { jit::aot_emit_stubs(buf.as_mut_ptr(), BUILD_VBASE) }.unwrap();
+        let mut bc = Box::new(BlockCache::new());
+        let mut tr = jit::TrScratch::new();
+        // SAFETY: keep the first PE mapped until the inspector has mapped its
+        // own copy elsewhere, so the two private ranges cannot coincide.
+        let key = unsafe { module_key(pe.base, pe.size) };
+        tr.aot_text = unsafe { super::super::format::region_text(pe.base, pe.size) };
+        tr.aot_ram = unsafe { super::super::format::region_ram(pe.base, pe.size) };
+        let (block, _) = unsafe {
+            jit::aot_translate_with_spans(
+                &mut *bc,
+                ip,
+                BUILD_VBASE + 0x1000,
+                BUILD_VBASE,
+                &offs,
+                &mut Vec::new(),
+                &mut tr,
+            )
+        }
+        .unwrap();
+        let cas = block.words[..block.main as usize]
+            .iter()
+            .position(|w| w & 0xffe0_fc00 == 0xc8a0_fc00)
+            .expect("expected a private RAM guard and CASL");
+        let offset = encode_sub_off(NativeSpanSection::Hot, cas as u32 * 4);
+        let mut img = Image {
+            stubs: offs,
+            ..Image::default()
+        };
+        img.push_chunk(vec![(ip, 0x1000, block)], &offs, 0);
+        let dir =
+            std::env::temp_dir().join(format!("port_locked_{}_{:x}", std::process::id(), key.id()));
+        std::fs::create_dir(&dir).unwrap();
+        let pe_path = dir.join(name);
+        let aot = dir.join("locked.aot");
+        std::fs::write(&aot, encode(name, &key, &img, 0)).unwrap();
+        let inspect = |source: &[u8]| {
+            std::fs::write(&pe_path, source).unwrap();
+            inspect_aot_file_sites(&aot, Some(&pe_path), &[(0x1000, offset)])
+                .unwrap()
+                .1
+                .remove(0)
+        };
+        let original = inspect(&bytes);
+        bytes[data + 39] |= 0x10; // IMAGE_SCN_MEM_SHARED invalidates the guard
+        let changed = inspect(&bytes);
+        std::fs::remove_dir_all(&dir).unwrap();
+        drop(pe);
+        assert_eq!(original.source, PcMapSource::AotRetranslateVerified);
+        assert_ne!(changed.source, PcMapSource::AotRetranslateVerified);
     }
 
     #[test]
