@@ -32,3 +32,28 @@ linear discrepancies even when point transport succeeds.
 
 This experiment measures precision. It does not change game resource
 formats, time a pipeline, certify a D3D tolerance or validate cube seams.
+
+## Can a linear sample replace one of the reads?
+
+The extra `witness.raw` grid keeps the same pipeline and sample state.
+For each axis, try all 255 nonzero 8-bit fractions with eight choices
+of the other two coordinates. Put 1 on the heavier side and 2⁻¹⁴ on the
+lighter side. With k = min(f, 256 − f), the exact result is
+1 − k/256 + k/2²². It is exactly representable in binary32 and lies
+strictly between adjacent binary16 numbers. `line-wrong` counts only
+the 255 single-axis cases. `wrong-rgb` counts samples with a wrong
+component and `binary16-rgb` counts samples where all three results
+are representable in binary16. These observations alone cannot identify
+which arithmetic the sampler uses.
+
+Then vary one of the eight texels while keeping the other seven at 1.
+For the selected texel's weight w choose a packed power of two s such
+that 2⁻²⁰ ≤ w s < 2⁻¹⁹. Use 0, s and 2s. The integer oracle must produce
+three distinct binary32 results. `indistinguishable-rgb` counts triples
+in which two hardware samples agree in every component. In such a pair
+the sample and the other seven texels do not determine the exact result.
+The 255 triples per texel are selected weight tuples. The probe counts
+a triple once, even though eight invocations read all eight endpoints.
+It checks point transport for each and records the raw words in both
+validation modes. Hardware differences are reported even if there are
+none on another device.

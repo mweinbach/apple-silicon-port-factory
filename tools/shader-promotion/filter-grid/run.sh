@@ -44,6 +44,9 @@ for v in 0 1; do
         exit 1
     fi
     grep -qx complete "result-$v.txt"
+    test "$(grep -c '^fraction-axis=' "result-$v.txt")" = 3
+    test "$(grep -c '^omitted=' "result-$v.txt")" = 8
+    test "$(wc -c <"mode-$v/witness.raw")" -eq 6168960
     test "$(grep -c '^axes=' "result-$v.txt")" = 24
     test "$(grep -cE '^.+ (read|point|adjacent) channels=786432 different=0 ' "result-$v.txt")" = 6
 done
@@ -51,7 +54,7 @@ if grep -Eq 'Metal (API|GPU) Validation Enabled' device-0.log; then exit 1; fi
 grep -q 'Metal API Validation Enabled' device-1.log
 grep -q 'Metal GPU Validation Enabled' device-1.log
 diff -u result-0.txt result-1.txt
-for file in rg11b10.raw rgba32.raw; do
+for file in rg11b10.raw rgba32.raw witness.raw; do
     cmp "mode-0/$file" "mode-1/$file"
 done
 shasum -a256 --quiet -c inputs.sha256

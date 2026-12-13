@@ -164,6 +164,135 @@ struct ErrorCount {
     }
 };
 
+// Keep the original sweep intact. This smaller second grid asks whether
+// metadata alone can certify a linear sample, and whether reading seven
+// texels as well would recover the missing contribution.
+struct Challenges {
+    static constexpr unsigned edges = 3 * 255;
+    static constexpr unsigned triples = 8 * 255;
+    static constexpr unsigned n = (edges + 3 * triples) * 8;
+    static_assert(n <= count);
+    std::vector<Word> pixels = std::vector<Word>(count);
+    std::vector<Vector> weights = std::vector<Vector>(n);
+    std::vector<Word> exact = std::vector<Word>(n);
+
+    // Broadcast an exact power of two. Decode back into common units
+    // independently, including the cases where B is subnormal.
+    static Word power(int exponent) {
+        require(exponent >= -19 && exponent <= 5, "packed power range");
+        Word pixel = 0;
+        for (unsigned c = 0; c < 3; ++c) {
+            int bits = c == 2 ? 5 : 6;
+            Word field = exponent < -14 ? 1u << (bits + 14 + exponent)
+                                        : Word(exponent + 15) << bits;
+            pixel |= field << (11 * c);
+            require(units(pixel, c) == 1u << (exponent + 20), "packed power round trip");
+        }
+        return pixel;
+    }
+
+    Challenges() {
+        // The other coordinates vary independently of the data. Use
+        // one axis, two axes, three axes and both sides of the midpoint.
+        constexpr Word pairs[8][2] = {{0,0}, {0,1}, {1,0}, {1,1},
+                                      {127,128}, {128,129}, {1,255}, {255,1}};
+        for (unsigned cell = 0; cell < edges; ++cell) {
+            unsigned axis = cell / 255;
+            unsigned f = 1 + cell % 255, k = std::min(f, 256 - f);
+            for (unsigned j = 0; j < 8; ++j) {
+                bool high = (j >> axis) & 1;
+                pixels[index_of(cell, j)] = power(high == (f > 128) ? 0 : -14);
+                unsigned i = 8 * cell + j;
+                weights[i].v[axis] = f;
+                weights[i].v[(axis + 1) % 3] = pairs[j][0];
+                weights[i].v[(axis + 2) % 3] = pairs[j][1];
+                // 1 - k/256 + k/2^22 lies between 1/2 and 1.
+                exact[i] = one - k * (65536 - 4);
+                require((exact[i] & 8191) != 0, "cannot be binary16");
+            }
+        }
+        for (unsigned t = 0; t < triples; ++t) {
+            unsigned omitted = t / 255;
+            unsigned f = t % 255;
+            Vector q{{1 + f, 1 + (73 * f) % 255, 1 + (31 * f) % 255, 0}};
+            Word weight = 1;
+            for (unsigned a = 0; a < 3; ++a) {
+                Word local = q.v[a];
+                if (!((omitted >> a) & 1)) q.v[a] = 256 - local;
+                weight *= local;
+            }
+            // w = weight / 2^24. Choose s with 2^-20 <= w*s < 2^-19.
+            int exponent = 4 - int(std::bit_width(weight) - 1);
+            for (unsigned variant = 0; variant < 3; ++variant) {
+                unsigned cell = edges + t * 3 + variant;
+                Word hidden = variant ? power(exponent + int(variant) - 1) : 0;
+                for (unsigned j = 0; j < 8; ++j) {
+                    pixels[index_of(cell, j)] = j == omitted ? hidden : power(0);
+                    weights[8 * cell + j] = q;
+                }
+            }
+        }
+        for (unsigned i = 0; i < n; ++i) {
+            uint64_t sum = 0;
+            for (unsigned j = 0; j < 8; ++j) {
+                uint64_t w = 1;
+                for (unsigned a = 0; a < 3; ++a) {
+                    Word f = weights[i].v[a];
+                    w *= ((j >> a) & 1) ? f : 256 - f;
+                }
+                sum += w * units(pixels[index_of(i / 8, j)], 0);
+            }
+            if (i < edges * 8) require(exact[i] == round_sum(sum), "axis oracle");
+            exact[i] = round_sum(sum);
+        }
+    }
+
+    void check(const Result *r) const {
+        unsigned wrong[3]{}, half[3]{}, distinct[3]{}, collisions[8]{};
+        for (unsigned i = 0; i < n; ++i) {
+            size_t cell = i / 8;
+            Word packed = pixels[index_of(cell, i%8)];
+            const auto &v = r[i].volume;
+            require(v.v[3] == one, "sample alpha");
+            bool mismatch = false, representable = true;
+            for (unsigned c = 0; c < 3; ++c) {
+                Word point = round_sum(units(packed, c) << 24);
+                require(r[i].point.v[c] == point && r[i].nearest.v[c] == point,
+                        "witness point transport");
+                require(v.v[c] >= 0x3b800000 && v.v[c] <= 0x40000000, "finite witness sample");
+                mismatch |= v.v[c] != exact[i];
+                representable &= (v.v[c] & 8191) == 0;
+            }
+            if (cell < edges) {
+                unsigned axis = cell / 255;
+                wrong[axis] += mismatch;
+                half[axis] += representable;
+                if (i % 8 == 0) distinct[axis] += mismatch;
+            } else {
+                require(!memcmp(&v, &r[cell * 8].volume, sizeof(v)), "repeated sample");
+            }
+        }
+        for (unsigned a = 0; a < 3; ++a) {
+            printf("fraction-axis=%u cases=2040 wrong-rgb=%u binary16-rgb=%u line-wrong=%u/255\n",
+                   a, wrong[a], half[a], distinct[a]);
+        }
+        for (unsigned t = 0; t < triples; ++t) {
+            unsigned start = (edges + 3*t)*8;
+            require(exact[start] < exact[start+8] && exact[start+8] < exact[start+16],
+                    "three distinct reference results");
+            bool same = false;
+            for (unsigned i = 0; i < 3; ++i) {
+                for (unsigned j = 0; j < i; ++j) {
+                    same |= !memcmp(&r[start+8*i].volume, &r[start+8*j].volume, sizeof(Vector));
+                }
+            }
+            collisions[t/255] += same;
+        }
+        for (unsigned j = 0; j < 8; ++j)
+            printf("omitted=%u triples=255 indistinguishable-rgb=%u\n", j, collisions[j]);
+    }
+};
+
 static void run(bool validate) {
     NSError *error = nil;
     auto device = MTLCreateSystemDefaultDevice();
@@ -190,7 +319,8 @@ static void run(bool validate) {
                                    options:MTLResourceStorageModeShared];
     auto output = [device newBufferWithLength:count * sizeof(Result) options:MTLResourceStorageModeShared];
     require(input && output, "buffers");
-    auto test = [&](const char *name, MTLPixelFormat format, const void *pixels, size_t pixel_size) {
+    auto dispatch = [&](const char *name, MTLPixelFormat format, const void *pixels, size_t pixel_size, unsigned size) {
+        require(size <= count, "dispatch bounds");
         auto d = [MTLTextureDescriptor new];
         d.pixelFormat = format;
         d.textureType = MTLTextureType3D;
@@ -209,13 +339,19 @@ static void run(bool validate) {
         [encoder setTexture:texture atIndex:0];
         [encoder setBuffer:input offset:0 atIndex:0];
         [encoder setBuffer:output offset:0 atIndex:1];
-        [encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [encoder dispatchThreads:MTLSizeMake(size, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         [encoder endEncoding];
         [command commit];
         [command waitUntilCompleted];
         require(command.status == MTLCommandBufferStatusCompleted, "execution", command.error);
 
         auto rows = static_cast<const Result *>(output.contents);
+        auto file = fopen(name, "wbx");
+        require(file && fwrite(rows, sizeof(Result), size, file) == size && !fclose(file), "readback file");
+        return rows;
+    };
+    auto test = [&](const char *name, MTLPixelFormat format, const void *pixels, size_t pixel_size) {
+        auto rows = dispatch(name, format, pixels, pixel_size, count);
         ErrorCount reads, nearest, center, adjacent, wrong;
         ErrorCount filters[3][4]{};
         for (unsigned i = 0; i < count; ++i) {
@@ -244,13 +380,16 @@ static void run(bool validate) {
             }
         }
         printf("%s midpoint=%08x expected=3f000008\n", name, rows[15 * 32 + 7].line.v[0]);
-        auto file = fopen(name, "wbx");
-        require(file && fwrite(rows, sizeof(Result), count, file) == count && !fclose(file), "readback file");
         require(!reads.different && !nearest.different && !adjacent.different, "exact point transport");
         require(wrong.different >= (count / 4) * 3, "wrong-address sensitivity");
     };
     test("rg11b10.raw", MTLPixelFormatRG11B10Float, cases.packed.data(), sizeof(Word));
     test("rgba32.raw", MTLPixelFormatRGBA32Float, cases.expanded.data(), sizeof(Vector));
+    const Challenges challenges;
+    memcpy(input.contents, challenges.weights.data(), Challenges::n * sizeof(Vector));
+    auto rows = dispatch("witness.raw", MTLPixelFormatRG11B10Float, challenges.pixels.data(),
+                         sizeof(Word), Challenges::n);
+    challenges.check(rows);
     printf("complete\n");
 }
 
