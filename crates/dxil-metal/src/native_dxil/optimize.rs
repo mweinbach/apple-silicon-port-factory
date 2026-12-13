@@ -9,6 +9,8 @@ mod adjacent_tests;
 mod bounded;
 mod coordinates;
 mod direct_phi_edges;
+mod exit_tails;
+pub(super) use exit_tails::independent_exits;
 mod guarded_floors;
 mod guarded_roots;
 mod identities;
@@ -34,6 +36,8 @@ pub struct Passes {
     pub checked_wave_width: bool,
     /// Reuse the same compute branch decision on both sides of a phi-only join.
     pub threaded_joins: bool,
+    /// Factor private scalar trees shared by the incoming arms of a join.
+    pub shared_exit_tails: bool,
     pub simplify: bool,
     /// Fold compute predicates implied by a vote of the same active lanes.
     pub wave_predicates: bool,
@@ -80,6 +84,8 @@ pub struct Passes {
     pub branch_regions: bool,
     /// Seed dominated bypasses and enclose single-owner arithmetic exits.
     pub nested_branches: bool,
+    /// Emit direct transfers in independent innermost compute loops.
+    pub direct_loop_exits: bool,
     /// Vote on ordered descriptor failures once per independent iteration.
     pub quad_read_loops: bool,
     /// Use one quad reduction to select fault, exit or another iteration.
@@ -319,6 +325,7 @@ impl Passes {
         repeated_texels: false,
         checked_wave_width: false,
         threaded_joins: false,
+        shared_exit_tails: false,
         simplify: false,
         wave_predicates: false,
         scalar_identities: false,
@@ -343,6 +350,7 @@ impl Passes {
         group_guards: false,
         branch_regions: false,
         nested_branches: false,
+        direct_loop_exits: false,
         quad_read_loops: false,
         iteration_vote: false,
         latch_copies: false,
@@ -469,6 +477,7 @@ impl Default for Passes {
             repeated_texels: cfg!(feature = "experimental-repeated-texels"),
             checked_wave_width: cfg!(feature = "experimental-checked-wave-width"),
             threaded_joins: cfg!(feature = "experimental-threaded-joins"),
+            shared_exit_tails: cfg!(feature = "experimental-shared-exit-tails"),
             simplify: true,
             wave_predicates: cfg!(feature = "experimental-wave-predicates"),
             scalar_identities: cfg!(feature = "experimental-scalar-identities"),
@@ -493,6 +502,7 @@ impl Default for Passes {
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
             nested_branches: cfg!(feature = "experimental-nested-branches"),
+            direct_loop_exits: cfg!(feature = "experimental-direct-loop-exits"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
             iteration_vote: cfg!(feature = "experimental-iteration-vote"),
             latch_copies: cfg!(feature = "experimental-latch-copies"),
@@ -686,6 +696,14 @@ pub(super) fn run_with(
     for round in 0..4 {
         let mut checked = changes.len();
         let thread_joins = passes.threaded_joins && plan.memory.masked_sync.is_none();
+        let share_exits = round == 0
+            && passes.shared_exit_tails
+            && !passes.fuse_products
+            && plan.memory.masked_sync.is_none()
+            && plan
+                .access
+                .iter()
+                .all(|a| a.index_value.is_none() && !a.guarded_index());
         if round == 0 && passes.repeated_texels {
             let pairs = repeated_texels::derive(ir, plan)?;
             if !pairs.is_empty() {
@@ -714,6 +732,9 @@ pub(super) fn run_with(
         if thread_joins && threaded_joins::fold(ir, &original, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
             validate("threaded_joins", ir, &changes)?;
+        }
+        if share_exits && exit_tails::fold(ir, &mut original, &mut changes)? {
+            validate("shared_exit_tails", ir, &changes)?;
         }
         if passes.simplify {
             rewrite(ir, Rewrite::Simplify { specialized }, &mut changes)?;
@@ -917,6 +938,13 @@ pub(super) fn run_with(
     plan.group_guards = passes.group_guards && super::wave::is_compute(ir);
     plan.branch_regions = passes.branch_regions && super::wave::is_compute(ir);
     plan.nested_branches = plan.branch_regions && passes.nested_branches;
+    plan.direct_loop_exits = plan.nested_branches
+        && passes.direct_loop_exits
+        && plan.memory.masked_sync.is_none()
+        && plan
+            .access
+            .iter()
+            .all(|a| a.index_value.is_none() && !a.guarded_index());
     if passes.narrow_reads {
         select_lanes(ir, plan, true, &mut changes)?;
     }

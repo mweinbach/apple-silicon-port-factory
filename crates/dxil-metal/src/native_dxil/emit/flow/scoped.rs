@@ -414,6 +414,7 @@ pub(super) enum GuardMode {
     Group,
     Branches,
     NestedBranches,
+    DirectExits,
     AfterWave(usize),
     Split(super::Split),
 }
@@ -444,10 +445,14 @@ pub(super) fn write(
     // those guards and all helper-lane schedules exactly as planned.
     let (limits, split) = match mode {
         GuardMode::Separate => (None, None),
-        GuardMode::AfterWave(_) | GuardMode::Branches | GuardMode::NestedBranches
+        GuardMode::AfterWave(_)
+        | GuardMode::Branches
+        | GuardMode::NestedBranches
+        | GuardMode::DirectExits
             if branches::bounded(loops, blocks.len()) =>
         {
-            let nested = matches!(mode, GuardMode::NestedBranches);
+            let nested = matches!(mode, GuardMode::NestedBranches | GuardMode::DirectExits);
+            let direct = matches!(mode, GuardMode::DirectExits);
             let start = if let GuardMode::AfterWave(n) = mode {
                 for &b in &order[..n] {
                     super::selector_block(out, ir, blocks, b, exit, 1)?;
@@ -464,6 +469,7 @@ pub(super) fn write(
                     start,
                     exit,
                     nested,
+                    direct,
                 },
                 &order,
                 loops,
@@ -473,9 +479,10 @@ pub(super) fn write(
             return Ok(());
         }
         GuardMode::AfterWave(_) => return Err(super::invalid("unbounded wave tail")),
-        GuardMode::Group | GuardMode::Branches | GuardMode::NestedBranches => {
-            (Some(entry_limits(ir, &order, &pos)), None)
-        }
+        GuardMode::Group
+        | GuardMode::Branches
+        | GuardMode::NestedBranches
+        | GuardMode::DirectExits => (Some(entry_limits(ir, &order, &pos)), None),
         GuardMode::Split(site) => (None, Some(site)),
     };
     let mut guards = Vec::<Guard>::new();
@@ -842,6 +849,8 @@ mod tests {
         let marked = masked_schedule(&ir).unwrap().mandatory_joins(&ir);
         assert_eq!(marked, BTreeSet::from([6]));
     }
+
+    mod direct_exits;
 
     fn guarded_graph(exits: Vec<Exit>) -> Shader {
         Shader {

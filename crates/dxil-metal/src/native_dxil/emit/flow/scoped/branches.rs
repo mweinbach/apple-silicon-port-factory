@@ -5,6 +5,8 @@ use super::super::{invalid, transfer_with, Exit, Seed};
 use super::{cfg, entry_limits, indented, unsupported, Result, Shader};
 use std::collections::BTreeMap;
 
+mod direct;
+
 // Limit both indentation and compiler stack use. Once the budget for
 // optional nests is spent the rest uses the ordinary sequence of guards.
 // Very deep natural loops use the original iterative writer throughout.
@@ -115,6 +117,7 @@ struct Schedule<'a> {
     order: &'a [usize],
     defaults: Option<&'a BTreeMap<usize, usize>>,
     nested: BTreeMap<usize, usize>,
+    direct: direct::Transfers,
     // All fields below use positions in the loop-contiguous schedule.
     loop_end: Vec<Option<usize>>,
     limit: Vec<usize>,
@@ -127,6 +130,7 @@ pub(super) enum Entry<'a> {
         start: usize,
         exit: &'a str,
         nested: bool,
+        direct: bool,
     },
     /// The first active block may be anywhere in the suffix. A lane
     /// that returned in the masked prefix skips the suffix altogether.
@@ -147,11 +151,12 @@ pub(super) fn write(
     pos: &[usize],
 ) -> Result<()> {
     let n = order.len();
-    let (start, exit, frontier, defaults, nested) = match entry {
+    let (start, exit, frontier, defaults, nested, direct) = match entry {
         Entry::Start {
             start,
             exit,
             nested,
+            direct,
         } => {
             // A prefix can transfer to any of these forward entries.
             // Never treat the first loop as unconditional on a bypass.
@@ -161,7 +166,14 @@ pub(super) fn write(
                 .map(|to| pos[to])
                 .max()
                 .unwrap_or(0);
-            (start, exit, frontier, None, nested && start == 0)
+            (
+                start,
+                exit,
+                frontier,
+                None,
+                nested && start == 0,
+                direct && nested && start == 0,
+            )
         }
         Entry::Tail {
             start,
@@ -171,7 +183,14 @@ pub(super) fn write(
             if !(start..=n).contains(&frontier) {
                 return Err(invalid("invalid fragment join boundary"));
             }
-            (start, "block_id = ~0u;", frontier, Some(defaults), false)
+            (
+                start,
+                "block_id = ~0u;",
+                frontier,
+                Some(defaults),
+                false,
+                false,
+            )
         }
     };
     let mut owner = vec![None; n];
@@ -217,12 +236,16 @@ pub(super) fn write(
             BTreeMap::new()
         },
         loop_end,
+        direct: direct::Transfers::default(),
         limit: entry_limits(ir, order, pos),
         owner,
         skip,
     };
     if nested {
         schedule.include_private_exits(loops, pos);
+    }
+    if direct {
+        schedule.direct = direct::Transfers::derive(&schedule, loops, pos)?;
     }
     schedule.region(out, start, n, 1, false, frontier)?;
     Ok(())
@@ -339,9 +362,14 @@ impl Schedule<'_> {
                 skip = skip.max(self.region(out, i, upper, depth + 1, false, 0)?);
                 next = upper;
             } else if header.is_some() {
-                indented(out, "do {", depth + 1);
+                let direct = self.direct.headers.contains(&b);
+                indented(out, if direct { "for (;;) {" } else { "do {" }, depth + 1);
                 skip = skip.max(self.region(out, i, next, depth + 2, true, 0)?);
-                indented(out, &format!("}} while (block_id == {b}u);"), depth + 1);
+                if direct {
+                    indented(out, "}", depth + 1);
+                } else {
+                    indented(out, &format!("}} while (block_id == {b}u);"), depth + 1);
+                }
             } else {
                 // Keep the outer guard, including on a bypass. The entire
                 // interval has just one way out and no interior entry.
@@ -380,6 +408,10 @@ impl Schedule<'_> {
                 transfer_with(out, self.ir, b, self.exit, depth + 1, seed, |s, to, d| {
                     if let Some((a, z)) = arms.remove(&to) {
                         skip = skip.max(self.region(s, a, z, d, false, 0)?);
+                    } else if let Some(action) = self.direct.edges.get(&(b, to)) {
+                        // transfer_with has already performed the original
+                        // simultaneous copies and installed the destination.
+                        indented(s, action, d);
                     }
                     Ok(())
                 })?;
