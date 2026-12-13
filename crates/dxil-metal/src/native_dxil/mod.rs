@@ -542,6 +542,9 @@ fn plan_emission(
                 emit::RecordReads::refine_compute(ir, plan, passes, optimizations);
             }
         }
+        if passes.cbv_spans {
+            emit::CheckedCbv::mark_spans(ir, plan, optimizations);
+        }
         if passes.shared_vectors {
             plan.memory.plan_vectors(ir, optimizations);
         }

@@ -360,6 +360,8 @@ pub struct Passes {
     pub compute_root_rows: bool,
     /// Omit only CBV word checks proven redundant on this control path.
     pub checked_cbv: bool,
+    /// Group consecutive words in constant table CBV rows when a short-record helper is present.
+    pub cbv_spans: bool,
     /// Contract a single-use fast multiply and fast add or subtract.
     pub fuse_products: bool,
     /// Lower non-precise binary32 dx.op.tertiary FMad to one fused operation.
@@ -535,6 +537,7 @@ impl Passes {
         sample_components: false,
         compute_root_rows: false,
         checked_cbv: false,
+        cbv_spans: false,
         fuse_products: false,
         fuse_mad: false,
         reciprocal: false,
@@ -709,6 +712,7 @@ impl Default for Passes {
             sample_components: cfg!(feature = "experimental-sample-components"),
             compute_root_rows: cfg!(feature = "experimental-compute-root-rows"),
             checked_cbv: cfg!(feature = "experimental-checked-cbv"),
+            cbv_spans: cfg!(feature = "experimental-cbv-spans"),
             fuse_products: cfg!(feature = "experimental-fused-products"),
             fuse_mad: cfg!(feature = "experimental-fused-mad"),
             reciprocal: cfg!(feature = "experimental-reciprocal"),

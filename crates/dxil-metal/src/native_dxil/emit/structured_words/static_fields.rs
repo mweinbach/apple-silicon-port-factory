@@ -104,26 +104,9 @@ impl StructuredWords {
         if first != actual {
             return Err(invalid("static structured SRV address changed"));
         }
-        let scalar = match ir.values[id].ty {
-            Ty::Resource(Scalar::F32) => "float",
-            Ty::Resource(Scalar::U32) => "uint",
-            _ => return Err(invalid("unexpected static structured SRV type")),
-        };
-        // Guard the complete span before any pointer arithmetic. Keep
-        // scalar alignment and use the checked helper on a short tail.
-        let end = (first + 4) * 4;
-        writeln!(s, "    if ((p != nullptr) & (uint(size) >= {end}u)) {{").unwrap();
-        for lane in 0..4 {
-            let word = first + lane;
-            writeln!(s, "      v{id}[{lane}] = as_type<{scalar}>(p[{word}u]);").unwrap();
-        }
-        writeln!(
-            s,
-            "    }} else {{
-      v{id} = as_type<{scalar}4>(pf_partial_record(p, uint(size) >> 2, {first}u, 15u));
-    }}"
-        )
-        .unwrap();
+        crate::native_dxil::emit::WordSpan::new(first, 15, ir.values[id].ty)
+            .ok_or_else(|| invalid("invalid static structured SRV span"))?
+            .emit(s, id);
         Ok(true)
     }
 }

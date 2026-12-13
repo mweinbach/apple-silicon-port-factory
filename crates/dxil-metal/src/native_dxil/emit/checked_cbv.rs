@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 pub(in crate::native_dxil) struct CheckedCbv {
     // First word of each load whose entire live mask is covered.
     bases: BTreeMap<Id, u32>,
+    spans: BTreeMap<Id, (Id, super::WordSpan)>,
 }
 
 struct Row {
@@ -198,8 +199,62 @@ impl CheckedCbv {
         out
     }
 
+    fn spans(ir: &Shader, plan: &Plan) -> BTreeMap<Id, (Id, super::WordSpan)> {
+        // Share the existing cold helper. A single CBV must not add a
+        // whole extra function and four more checks to a small kernel.
+        let mut out = BTreeMap::new();
+        if ir.disable_optimizations
+            || !wave::is_compute(ir)
+            || !plan.inactive_tests.is_empty()
+            || !super::needs_partial_record(plan)
+        {
+            return out;
+        }
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            let (Some(id), Some(site)) = (i.result, row(ir, plan, i)) else {
+                continue;
+            };
+            if plan.checked_cbv.base(id).is_some() || plan.constant_rows.base(id).is_some() {
+                continue;
+            }
+            if let Some(span) = super::WordSpan::new(site.first, site.mask, ir.values[id].ty) {
+                out.insert(id, (site.handle, span));
+            }
+        }
+        out
+    }
+
+    pub(in crate::native_dxil) fn mark_spans(
+        ir: &Shader,
+        plan: &mut Plan,
+        changes: &mut Vec<Optimization>,
+    ) {
+        let spans = Self::spans(ir, plan);
+        if spans.is_empty() {
+            return;
+        }
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if i.result.is_some_and(|id| spans.contains_key(&id)) {
+                changes.push(Optimization::inst(
+                    "cbv_spans",
+                    i,
+                    "test the complete CBV prefix once and retain per-word checks on short rows",
+                ));
+            }
+        }
+        plan.checked_cbv.spans = spans;
+    }
+
+    pub(super) fn span(&self, id: Id) -> Option<super::WordSpan> {
+        self.spans.get(&id).map(|&(_, span)| span)
+    }
+
     pub(super) fn verify(&self, ir: &Shader, plan: &Plan) -> Result<()> {
-        if !self.bases.is_empty() && Self::collect(ir, plan).as_ref() != Some(self) {
+        if !self.spans.is_empty() && Self::spans(ir, plan) != self.spans {
+            return Err(invalid("verified CBV word span changed before emission"));
+        }
+        if !self.bases.is_empty() && !Self::collect(ir, plan).is_some_and(|p| p.bases == self.bases)
+        {
             return Err(invalid("verified CBV byte bound changed before emission"));
         }
         Ok(())

@@ -21,6 +21,7 @@ mod sample_join;
 mod sample_run;
 mod structured_words;
 mod unit_cube;
+mod word_span;
 pub(super) use checked_cbv::CheckedCbv;
 pub(super) use constant_rows::ConstantRows;
 pub(super) use constant_srv::ConstantSrvs;
@@ -33,6 +34,7 @@ pub(super) use sample_join::SampleJoins;
 pub(super) use sample_run::SampleRuns;
 pub(super) use structured_words::StructuredWords;
 pub(super) use unit_cube::UnitCube;
+use word_span::WordSpan;
 
 pub(super) fn plan_fragment_tail(
     ir: &Shader,
@@ -145,6 +147,14 @@ pub(super) fn preamble() -> String {
     s
 }
 
+fn needs_partial_record(plan: &Plan) -> bool {
+    (!plan.structured_words.is_empty() && plan.record_reads.active())
+        || plan
+            .structured_words
+            .values()
+            .any(StructuredWords::has_static)
+}
+
 pub(super) fn preamble_for(plan: &Plan) -> String {
     let mut s = common_preamble(plan.half_widen, plan.predicated_scalars);
     if plan.observed_halves.active() {
@@ -156,12 +166,7 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     if plan.constant_srvs.active() {
         plan.constant_srvs.declare(&mut s);
     }
-    if (!plan.structured_words.is_empty() && plan.record_reads.active())
-        || plan
-            .structured_words
-            .values()
-            .any(StructuredWords::has_static)
-    {
+    if needs_partial_record(plan) {
         s.push_str(include_str!("emit/partial_record.metal"));
     }
     if !plan.constant_cbv.is_empty() || plan.constant_srvs.active() {
@@ -1226,6 +1231,22 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                 .filter(|_| !prepared)
                 .and_then(|id| plan.constant_srvs.bounds(id));
             let words = i.result.and_then(|id| plan.structured_words.get(&id));
+            if let Some((id, span)) = i
+                .result
+                .and_then(|id| plan.checked_cbv.span(id).map(|span| (id, span)))
+            {
+                if prefix != "pf"
+                    || prepared
+                    || row.is_some()
+                    || bounds.is_some()
+                    || words.is_some()
+                {
+                    return Err(invalid("conflicting buffer load plans for CBV span"));
+                }
+                span.emit(s, id);
+                s.push_str("  }\n");
+                return Ok(());
+            }
             if let Some(words) = words {
                 if prefix != "pf" || prepared || row.is_some() || bounds.is_some() {
                     return Err(invalid("conflicting buffer load plans for structured SRV"));

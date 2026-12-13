@@ -11,6 +11,7 @@ use objc2_metal::*;
 use std::ptr::NonNull;
 mod case;
 mod checked_cbv;
+mod cbv_spans;
 mod guarded_floors;
 mod threaded_joins;
 mod compute_root_rows;
