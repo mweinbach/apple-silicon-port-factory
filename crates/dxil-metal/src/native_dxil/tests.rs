@@ -6,6 +6,7 @@ use crate::{
 };
 
 mod atomics;
+mod compute_root_rows;
 mod convergence;
 mod fused;
 mod identities;
@@ -640,11 +641,23 @@ fn numeric_control_and_address_only_load_width() {
         assert!(t.msl.contains("switch (") && t.msl.contains("pf_unpack_half(v"));
         if addresses {
             let base = translate_unoptimized(&req).unwrap();
-            // Neither path may synthesize reads of the two unused CBV words.
-            assert_eq!(
-                base.msl.matches("pf_load(").count(),
-                t.msl.matches("pf_load(").count()
-            );
+            // The CBV and raw SRV each read words 0 and 1. A shared
+            // constant base may replace only the two scalar CBV reads.
+            for (src, direct) in [
+                (&base.msl, false),
+                (&t.msl, Passes::default().compute_root_rows),
+            ] {
+                let rows = usize::from(direct);
+                assert_eq!(src.matches("pf_load(").count(), 5 - 2 * rows);
+                assert_eq!(src.matches(">(words[").count(), 2 * rows);
+                for lane in 0..4 {
+                    let checked = format!("pf_load(p, size, base + {}ul)", 4 * lane);
+                    let word = format!("as_type<uint>(words[{lane}])");
+                    let live = usize::from(lane < 2);
+                    assert_eq!(src.matches(&checked).count(), live * (2 - rows));
+                    assert_eq!(src.matches(&word).count(), live * rows);
+                }
+            }
         }
     }
 }

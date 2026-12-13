@@ -251,6 +251,8 @@ pub struct Passes {
     pub share_zero_lod: bool,
     /// Share repeated compute SampleLevel code including each texture null check.
     pub level_calls: bool,
+    /// Share a bounded null base for static root CBV rows in compute.
+    pub compute_root_rows: bool,
     /// Contract a single-use fast multiply and fast add or subtract.
     pub fuse_products: bool,
     /// Lower non-precise binary32 dx.op.tertiary FMad to one fused operation.
@@ -378,6 +380,7 @@ impl Passes {
         sample_runs: false,
         share_zero_lod: false,
         level_calls: false,
+        compute_root_rows: false,
         fuse_products: false,
         fuse_mad: false,
         reciprocal: false,
@@ -504,6 +507,7 @@ impl Default for Passes {
             sample_runs: cfg!(feature = "experimental-sample-runs"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             level_calls: cfg!(feature = "experimental-compute-level-calls"),
+            compute_root_rows: cfg!(feature = "experimental-compute-root-rows"),
             fuse_products: cfg!(feature = "experimental-fused-products"),
             fuse_mad: cfg!(feature = "experimental-fused-mad"),
             reciprocal: cfg!(feature = "experimental-reciprocal"),
@@ -1299,12 +1303,25 @@ pub(super) fn share_texture_base(
     }
 }
 
-/// A root CBV points to a checked, read-only allocation. The CPU still
-/// validates alignment, length, lifetime and aliases at submission. Limit
-/// this lowering to ordinary legacy CBV loads in an untyped fragment root.
-pub(super) fn constant_cbv(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+/// Submission must still prove alignment, declared length, lifetime
+/// and absence of overlapping writes for every root CBV. The static
+/// atomic classification alone cannot establish physical disjointness.
+pub(super) fn constant_root(plan: &Plan, r: &super::bindings::ResourceAccess) -> bool {
     use super::bindings::{Binding, ResourceKind};
     use crate::DescriptorRangeType as Class;
+    r.class == Class::Cbv
+        && matches!(r.kind, ResourceKind::ConstantBuffer { bytes: 1..=65536 })
+        && matches!(r.binding, Binding::Root { offset } if offset % 4 == 0)
+        && !r.globally_coherent
+        && !r.raster_ordered
+        && !r.atomic
+        && !r.write
+        && !plan.ordered.typed(r)
+        && !super::memory::atomic::may_alias(&plan.access, r)
+}
+
+/// Ordinary legacy CBV loads in an untyped fragment root.
+pub(super) fn constant_cbv(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
     if ir.disable_optimizations {
         return;
     }
@@ -1313,16 +1330,7 @@ pub(super) fn constant_cbv(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optim
             continue;
         };
         let r = &plan.access[plan.handles[&i.args[0]]];
-        if r.class == Class::Cbv
-            && matches!(r.kind, ResourceKind::ConstantBuffer { bytes: 1..=65536 })
-            && matches!(r.binding, Binding::Root { offset } if offset % 4 == 0)
-            && !r.globally_coherent
-            && !r.raster_ordered
-            && !r.atomic
-            && !r.write
-            && !plan.ordered.typed(r)
-            && !super::memory::atomic::may_alias(&plan.access, r)
-        {
+        if constant_root(plan, r) {
             plan.constant_cbv.insert(id);
             changes.push(Optimization::inst(
                 "constant_cbv",

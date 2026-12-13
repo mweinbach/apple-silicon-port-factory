@@ -9,13 +9,18 @@ use super::super::{
 };
 use std::{collections::BTreeMap, fmt::Write};
 
-// Cap the zero backing at 256 bytes per translation unit. Every admitted
+mod compute;
+
+// Cap the fragment zero backing at 256 bytes. Every admitted
 // word has the same index in both buffers. That lets Metal reuse the base
 // across separate rows of a root without speculating on a null address.
 const MAX_ROWS: u32 = 16;
 
 #[derive(Default, PartialEq)]
-pub(in crate::native_dxil) struct ConstantRows(BTreeMap<Id, u32>);
+pub(in crate::native_dxil) struct ConstantRows {
+    bases: BTreeMap<Id, u32>,
+    compute: bool,
+}
 
 fn first_word(row: u32, bytes: u32, mask: u32) -> Option<u32> {
     if row >= MAX_ROWS || row >= bytes / 16 || mask > 15 || mask.count_ones() < 2 {
@@ -53,13 +58,15 @@ impl ConstantRows {
         {
             return Self::default();
         }
-        Self(
-            ir.blocks
+        Self {
+            bases: ir
+                .blocks
                 .iter()
                 .flat_map(|b| &b.code)
                 .filter_map(|i| site(ir, plan, i))
                 .collect(),
-        )
+            compute: false,
+        }
     }
 
     pub(in crate::native_dxil) fn derive(
@@ -69,7 +76,7 @@ impl ConstantRows {
     ) -> Self {
         let out = Self::collect(ir, plan);
         for i in ir.blocks.iter().flat_map(|b| &b.code) {
-            if i.result.is_some_and(|id| out.0.contains_key(&id)) {
+            if i.result.is_some_and(|id| out.bases.contains_key(&id)) {
                 changes.push(Optimization::inst(
                     "constant_rows",
                     i,
@@ -81,20 +88,23 @@ impl ConstantRows {
     }
 
     pub(super) fn verify(&self, ir: &Shader, plan: &Plan) -> Result<()> {
-        if !self.0.is_empty() && *self != Self::collect(ir, plan) {
+        if self.compute {
+            return self.verify_compute(ir, plan);
+        }
+        if !self.bases.is_empty() && *self != Self::collect(ir, plan) {
             return Err(invalid("constant CBV rows changed after verification"));
         }
         Ok(())
     }
 
     pub(super) fn declare(&self, s: &mut String) {
-        if let Some(&last) = self.0.values().max() {
+        if let Some(&last) = self.bases.values().max() {
             writeln!(s, "constant uint pf_zero_root[{}] = {{}};", last + 4).unwrap();
         }
     }
 
     pub(super) fn base(&self, id: Id) -> Option<u32> {
-        self.0.get(&id).copied()
+        self.bases.get(&id).copied()
     }
 }
 

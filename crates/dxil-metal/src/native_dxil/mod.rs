@@ -515,6 +515,9 @@ fn plan_emission(
 ) {
     if stage == ShaderStage::Compute {
         compute_guards(ir, plan);
+        if passes.compute_root_rows {
+            emit::ConstantRows::plan_compute(ir, plan, optimizations);
+        }
         if passes.structured_words {
             plan.structured_words = emit::StructuredWords::derive(ir, plan, optimizations);
             if passes.record_reads && !plan.structured_words.is_empty() {
