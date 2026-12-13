@@ -182,6 +182,39 @@ M3 Ultra.
   16 frames. The signed timeline replay also passed. These are checks
   of the command bridge on one program.
 
+### Signed playback and the link archive
+
+In the signed Direct3D example, the Windows guest checked three pixels
+and all 64 four-component compute results. Preparing the device built
+two guest pipelines and 84 runtime pipelines. Playback used three
+persisted native DXBC libraries and two archived guest pipelines with
+zero builds.
+
+The signed Vulkan fixture verified 768 compute words in every mode.
+Metadata and both offline modes also matched the reference frame
+hashes before and after a resize and four pixel samples. The stock
+mode covered compute. Each row gives one playback process. Replaying
+the event stream separately reproduced the counters and checks.
+
+| Mode | Conversions | Source compiles | Library loads | Device pipelines |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 0 | 1 | 4 | 4 |
+| Metadata | 0 | 1 | 10 | 6 |
+| Offline | 0 | 0 | 11 | 6 |
+| Offline with argument buffers | 0 | 0 | 11 | 6 |
+
+Both offline modes still created device pipelines. Keep that work
+separate from warm archive hits.
+
+The standalone link archive
+`port-factory-vulkan-links-258de3361e.tar.gz` has SHA-256
+`70ae2f8a8c23df3aa114cda8e9ef1e7ec2c948c3f23601e180501a97b99df279`.
+From its unpacked directory, run
+`python3 verify.py "$KIT/bin" --profile all` with the matching shader kit.
+On M3 Ultra the three profiles reproduced the link counts above from
+packaged libraries. This exercises direct Metal pipelines. It does not
+validate SPIR-V again, submit Vulkan commands or check pixels.
+
 Keep the [lighting experiments](COMPUTE_FILTERS.md) isolated from this
 standard build. Rerun the readback and timing gates for the exact
 compiler, device archive and pipeline selection used by the game.
