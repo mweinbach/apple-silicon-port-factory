@@ -81,3 +81,13 @@ and the exact contribution of the labeled texel. These 64 combinations
 repeat within the existing input count. A separate control intentionally
 feeds a new NaN with zero weight. That changes the maximum used to resolve
 special values and must produce the canonical NaN.
+
+### Accumulating XY planes
+
+The same inputs exercise `PF_VOLUME_PLANES` alone and after the guarded
+FMA path, both with `PF_VOLUME_TERMS`. Each XY product splits into an
+integer and a fraction on the 2⁻²⁸ grid. The filter weights the two
+planes in Z and carries the low bits before rounding once. The CPU
+reference computes the complete weighted sum independently. For each of
+the 64 special-value cases the test also checks both variants' requested
+neighbors and read counts, including planes with zero weight.

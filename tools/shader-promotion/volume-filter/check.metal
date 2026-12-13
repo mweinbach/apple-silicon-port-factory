@@ -18,12 +18,23 @@ namespace both {
 #include "volume_weights.metal"
 }
 #undef PF_VOLUME_FMA
+#define PF_VOLUME_PLANES
+namespace planes {
+#include "volume_weights.metal"
+}
+#define PF_VOLUME_FMA
+namespace hybrid {
+#include "volume_weights.metal"
+}
+#undef PF_VOLUME_FMA
+#undef PF_VOLUME_PLANES
 #undef PF_VOLUME_TERMS
 
 struct Output {
     uint4 exact, original, expanded, first, wide_first, wrong, echo;
     uint4 points, shifted, coverage, fused, unchecked;
     uint4 terms, both, special, support;
+    uint4 planeColor, hybridColor, planeSpecial, hybridSpecial, planeMask;
 };
 
 kernel void test_volume(texture3d<float> packed [[texture(0)]],
@@ -103,6 +114,9 @@ kernel void test_volume(texture3d<float> packed [[texture(0)]],
     out.terms = as_type<uint4>(terms::pf_volume_taps(PFRgbSum<44>{}, x, y, z, float4(0), read));
     out.both = as_type<uint4>(both::pf_volume_taps(PFRgbSum<44>{}, x, y, z, float4(0), read));
 
+    out.planeColor = as_type<uint4>(planes::pf_volume_taps(PFRgbSum<44>{}, x, y, z, float4(0), read));
+    out.hybridColor = as_type<uint4>(hybrid::pf_volume_taps(PFRgbSum<44>{}, x, y, z, float4(0), read));
+
     // The inactive tap must never run. Inactive values in the sum alias
     // the first positive tap. A zero weight alone cannot suppress a NaN.
     uint axes = i & 7u;
@@ -127,5 +141,12 @@ kernel void test_volume(texture3d<float> packed [[texture(0)]],
     pf_packed_add(invalid, float4(1), 1u << 24u);
     pf_packed_add(invalid, float4(nan_value), 0u);
     out.support = uint4(seen, calls, as_type<uint>(pf_packed_result(invalid).x), tagged);
+
+    seen = calls = 0u;
+    out.planeSpecial = as_type<uint4>(planes::pf_volume_taps(PFRgbSum<44>{}, a0, a1, a2, float4(0), special));
+    out.planeMask.xy = uint2(seen, calls);
+    seen = calls = 0u;
+    out.hybridSpecial = as_type<uint4>(hybrid::pf_volume_taps(PFRgbSum<44>{}, a0, a1, a2, float4(0), special));
+    out.planeMask.zw = uint2(seen, calls);
     results[i] = out;
 }

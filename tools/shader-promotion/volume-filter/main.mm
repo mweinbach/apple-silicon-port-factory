@@ -20,8 +20,9 @@ struct Output {
     Vector exact, original, expanded, first, wide_first, wrong, echo;
     Vector points, shifted, coverage, fused, unchecked;
     Vector terms, both, special, support;
+    Vector planeColor, hybridColor, planeSpecial, hybridSpecial, planeMask;
 };
-static_assert(sizeof(Output) == 16 * 16);
+static_assert(sizeof(Output) == 21 * 16);
 static void require(bool ok, const char *label, NSError *error = nil) {
     if (!ok) {
         fprintf(stderr, "%s: %s\n", label, error ? error.description.UTF8String : "check failed");
@@ -266,6 +267,8 @@ int main() {
                     require(!memcmp(&want, &got.terms, sizeof(want)), "aliased volume sample");
                     require(!memcmp(&want, &got.both, sizeof(want)), "aliased fused volume sample");
                     const Word axes = i % 8, tag = (i / 8) % 8;
+                    require(!memcmp(&want, &got.planeColor, sizeof(want)), "XY plane sample");
+                    require(!memcmp(&want, &got.hybridColor, sizeof(want)), "fused or XY plane sample");
                     Word tapMask = 0;
                     for (Word k = 0; k < 8; ++k) {
                         if ((axes & k) == k) tapMask |= 1u << k;
@@ -278,7 +281,11 @@ int main() {
                                        0x3f800000u}};
                     Vector support = {{tapMask, taps, quietNaN, tag}};
                     require(!memcmp(&special, &got.special, sizeof(special)), "special tap result");
-                    require(!memcmp(&support, &got.support, sizeof(support)), "tap tapMask or negative control");
+                    require(!memcmp(&support, &got.support, sizeof(support)), "tap mask or negative control");
+                    Vector planeMask = {{tapMask, taps, tapMask, taps}};
+                    require(!memcmp(&special, &got.planeSpecial, sizeof(special)), "XY plane special result");
+                    require(!memcmp(&special, &got.hybridSpecial, sizeof(special)), "hybrid special result");
+                    require(!memcmp(&planeMask, &got.planeMask, sizeof(planeMask)), "XY plane tap masks and counts");
                     require(!memcmp(&want, &got.fused, sizeof(want)), "fused volume sample");
                     if (memcmp(&want, &got.exact, sizeof(want))) {
                         if (bad++ < 3)
