@@ -222,6 +222,12 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 - [x] **[Refresh the Wine 11.23 binding reference to Wine 12.0-rc2](WINE_BINDINGS.md).**
       Track changes in x64 export declarations, separate versioned DLL tables, compare the
       runtime registry with the generated catalog and add guest ABI regression programs.
+- [x] **Check the full Wine x64 DLL set against the compiled registry.** The
+      [binding audit](WINE_BINDINGS.md) tracks direct and routed names, validates
+      fixed ordinals and lists unresolved declarations with their source lines.
+- [ ] **Close the remaining Wine binding gaps by API family.** Use `wine_gaps` and
+      the [implementation notes](stub-backlog.d/wine12.md) to select callable
+      exports with a verified signature, supported backend and guest test.
 - [ ] **Extend guest coverage for the new DLL tables.** Exercise cross-process sharing,
       hardware-backed input and service-dependent calls on appropriate host configurations.
       Keep “export resolved” separate from observed behavior.

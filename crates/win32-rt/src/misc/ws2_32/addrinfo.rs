@@ -3,54 +3,70 @@
 //! Copyright (C) 2001 Stefan Leichter, 2004 Hans Leidekker,
 //! 2005 Marcus Meissner, 2006-2008 Kai Blin. LGPL-2.1-or-later.
 //!
-//! The runtime exposes its actual TCP/IP resolver as a single namespace
-//! provider. Its deadline and cancellation paths arbitrate ownership of
-//! guest memory separately from the host's synchronous getaddrinfo call.
+//! Tcpip serves address resolution. The separate Network Location Awareness
+//! namespace is available through WSALookupService. Resolver cancellation
+//! and deadlines arbitrate ownership of guest memory separately from the
+//! host's synchronous getaddrinfo call.
 use super::*;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
-const NS_DNS: u32 = 12;
+pub(super) const NS_DNS: u32 = 12;
 const WSA_INVALID_HANDLE: u32 = 6;
 const WSAEINPROGRESS: u32 = 10036;
 const WSA_E_CANCELLED: u32 = 10111;
 
 // Winsock Tcpip namespace provider {22059D40-7E9E-11CF-AE5A-00AA00A7112B}.
-const TCPIP: [u8; 16] = [
+pub(super) const TCPIP: [u8; 16] = [
     0x40, 0x9d, 0x05, 0x22, 0x9e, 0x7e, 0xcf, 0x11, 0xae, 0x5a, 0x00, 0xaa, 0x00, 0xa7, 0x11, 0x2b,
 ];
 
+// NLA_NAMESPACE_GUID in the Windows SDK mswsock.h.
+pub(super) const NS_NLA: u32 = 15;
+pub(super) const NLA: [u8; 16] = [
+    0x3a, 0x24, 0x42, 0x66, 0xa8, 0x3b, 0xa6, 0x4a, 0xba, 0xa5, 0x2e, 0x0b, 0xd7, 0x1f, 0xdd, 0x83,
+];
+const NLA_NAME: &[u8] = b"Network Location Awareness\0";
+
 pub(super) unsafe fn providers(len: *mut u32, buf: *mut u8, wide: bool, extended: bool) -> i32 {
+    use crate::misc::mswsock::storage::{read, writable};
     if STARTUPS.load(Ordering::Acquire) <= 0 {
         return err(WSANOTINITIALISED, SOCKET_ERROR);
     }
-    if len.is_null() {
+    let Ok(capacity) = read(len) else {
+        return err(WSAEFAULT, SOCKET_ERROR);
+    };
+    if writable(len, 1).is_err() {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
-    // WSANAMESPACE_INFOEX adds a 16-byte BLOB. Tcpip has no provider
-    // specific payload, so both its length and pointer are zero.
+    // WSANAMESPACE_INFOEX adds a 16-byte BLOB. Neither provider has an
+    // installation-time payload. Keep both headers before the strings.
+    let mut entries = [(TCPIP, NS_DNS, &b"Tcpip\0"[..]), (NLA, NS_NLA, NLA_NAME)];
+    if super::namespace::nla_first() {
+        entries.swap(0, 1);
+    }
     let header = if extended { 56 } else { 40 };
-    let name = b"Tcpip\0";
-    let required = header + name.len() * if wide { 2 } else { 1 };
-    let capacity = len.read_unaligned() as usize;
+    let scale = if wide { 2 } else { 1 };
+    let mut offset = header * entries.len();
+    let required = offset + scale * entries.iter().map(|e| e.2.len()).sum::<usize>();
     len.write_unaligned(required as u32);
-    if buf.is_null() || capacity < required {
+    if (capacity as usize) < required || writable(buf, required).is_err() {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
-    buf.write_bytes(0, header);
-    buf.cast::<[u8; 16]>().write_unaligned(TCPIP);
-    buf.add(16).cast::<u32>().write_unaligned(NS_DNS);
-    buf.add(20).cast::<BOOL>().write_unaligned(TRUE);
-    let id = buf.add(header);
-    buf.add(32).cast::<*mut u8>().write_unaligned(id);
-    if wide {
-        for (i, &ch) in name.iter().enumerate() {
-            id.cast::<u16>().add(i).write_unaligned(ch.into());
+    buf.write_bytes(0, required);
+    for (i, (guid, namespace, name)) in entries.iter().enumerate() {
+        let p = buf.add(i * header);
+        p.cast::<[u8; 16]>().write_unaligned(*guid);
+        p.add(16).cast::<u32>().write_unaligned(*namespace);
+        p.add(20).cast::<BOOL>().write_unaligned(TRUE);
+        let id = buf.add(offset);
+        p.add(32).cast::<*mut u8>().write_unaligned(id);
+        for (j, &ch) in name.iter().enumerate() {
+            id.add(j * scale).write(ch);
         }
-    } else {
-        std::ptr::copy_nonoverlapping(name.as_ptr(), id, name.len());
+        offset += name.len() * scale;
     }
-    1
+    entries.len() as i32
 }
 
 struct Request {
@@ -423,25 +439,40 @@ mod tests {
                 assert_eq!(enumerate(len, null_mut()), SOCKET_ERROR);
                 assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
                 let required = len.read_unaligned() as usize;
-                assert_eq!(required, header + if wide { 12 } else { 6 });
+                let scale = if wide { 2 } else { 1 };
+                assert_eq!(required, 2 * header + (6 + NLA_NAME.len()) * scale);
                 let mut buf = vec![0xa5; required + 2];
                 let out = buf.as_mut_ptr().add(1);
                 len.write_unaligned(required as u32 - 1);
                 assert_eq!(enumerate(len, out), SOCKET_ERROR);
                 assert!(buf.iter().all(|&ch| ch == 0xa5));
-                assert_eq!(enumerate(len, out), 1);
+                assert_eq!(enumerate(len, out), 2);
+                assert_eq!(out.cast::<[u8; 16]>().read_unaligned(), TCPIP);
                 assert_eq!(out.add(16).cast::<u32>().read_unaligned(), NS_DNS);
                 assert_eq!(out.add(20).cast::<BOOL>().read_unaligned(), TRUE);
                 let name = out.add(32).cast::<*const u8>().read_unaligned();
-                assert_eq!(name, out.add(header));
+                assert_eq!(name, out.add(2 * header));
                 let name = if wide {
                     crate::strings::from_wide(name.cast())
                 } else {
                     crate::strings::from_ansi(name)
                 };
                 assert_eq!(name, "Tcpip");
+                let nla = out.add(header);
+                assert_eq!(nla.cast::<[u8; 16]>().read_unaligned(), NLA);
+                assert_eq!(nla.add(16).cast::<u32>().read_unaligned(), NS_NLA);
+                assert_eq!(nla.add(20).cast::<BOOL>().read_unaligned(), TRUE);
+                let id = nla.add(32).cast::<*const u8>().read_unaligned();
+                assert_eq!(id, out.add(2 * header + 6 * scale));
+                let id = if wide {
+                    crate::strings::from_wide(id.cast())
+                } else {
+                    crate::strings::from_ansi(id)
+                };
+                assert_eq!(id, "Network Location Awareness");
                 if header == 56 {
                     assert!(buf[41..57].iter().all(|&ch| ch == 0));
+                    assert!(buf[97..113].iter().all(|&ch| ch == 0));
                 }
                 assert_eq!((buf[0], buf[required + 1]), (0xa5, 0xa5));
 

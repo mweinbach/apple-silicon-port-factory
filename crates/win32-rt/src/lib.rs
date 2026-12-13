@@ -246,6 +246,7 @@ pub fn register_export_override(dll: impl AsRef<str>, name: impl Into<String>, p
 }
 
 type GuestDispatcherFn = unsafe fn(u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+type GuestWideDispatcherFn = unsafe fn(u64, [u64; 12]) -> u64;
 type GuestXmmDispatcherFn =
     unsafe fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, [u128; 4]) -> (u64, u128);
 type NativeVaRegistrarFn = fn(u64, usize);
@@ -254,6 +255,7 @@ type UnregisteredHostTextCheckerFn = fn(usize) -> bool;
 type BoundaryNanHookFn = fn(&str, usize, usize, &str);
 
 static GUEST_DISPATCHER: AtomicUsize = AtomicUsize::new(0);
+static GUEST_WIDE_DISPATCHER: AtomicUsize = AtomicUsize::new(0);
 static GUEST_XMM_DISPATCHER: AtomicUsize = AtomicUsize::new(0);
 static NATIVE_VA_REGISTRAR: AtomicUsize = AtomicUsize::new(0);
 static INCOMING_RSP_READER: AtomicUsize = AtomicUsize::new(0);
@@ -283,6 +285,13 @@ pub fn report_boundary_nan(tag: &str, ptr: usize, len: usize, detail: &str) {
 /// `InitOnceExecuteOnce`, `qsort`, `WNDPROC`, etc.) on both `x86_64` and `aarch64`.
 pub fn set_guest_dispatcher(f: GuestDispatcherFn) {
     GUEST_DISPATCHER.store(f as usize, Ordering::Release);
+}
+
+/// Install the wide callback path for integer-only methods such as
+/// IDispatch::Invoke. Its ninth argument lives beyond the eight registers
+/// passed directly to the ARM64 dispatcher.
+pub fn set_guest_wide_dispatcher(f: GuestWideDispatcherFn) {
+    GUEST_WIDE_DISPATCHER.store(f as usize, Ordering::Release);
 }
 
 /// Returns `true` when a guest x86-64 translator dispatcher has been installed via
@@ -331,6 +340,7 @@ pub fn register_internal_host_thunks() {
     ucrt::runtime::register_host_thunks();
     slstub::register_host_thunks();
     misc::msvcp140::register_static_vtables();
+    misc::msvcr120::register_static_vtables();
     misc::mfc140u::register_static_vtables();
     misc::mediadecoders_windowsdesktop::register_static_vtables();
     #[cfg(feature = "wwise-bridge")]
@@ -438,6 +448,97 @@ pub unsafe fn call_guest8(
     let mut b = crate::unwind::EhBarrier::new(addr);
     let _g = b.push();
     call_guest8_seh(addr, rcx, rdx, r8, r9, arg5, arg6, arg7, arg8)
+}
+
+/// Call a nine-slot Win64 callback, including an explicit ninth argument
+/// even when it is NULL. Never inherit it from the caller's stack window.
+/// An embedder with only an eight-slot dispatcher cannot make this call.
+///
+/// # Safety
+/// The callback address and all arguments must be valid for the target's
+/// integer/pointer signature. Without a dispatcher the target must be native.
+#[inline]
+pub unsafe fn call_guest9(addr: usize, args: [u64; 9]) -> Option<u64> {
+    call_guest_wide(addr, args)
+}
+
+/// Like [`call_guest9`] for a ten-slot integer/pointer callback.
+///
+/// # Safety
+/// The target and arguments must be valid for the full callback signature.
+#[inline]
+pub unsafe fn call_guest10(addr: usize, args: [u64; 10]) -> Option<u64> {
+    call_guest_wide(addr, args)
+}
+
+/// Like [`call_guest9`] for an eleven-slot integer/pointer callback.
+///
+/// # Safety
+/// The target and arguments must be valid for the full callback signature.
+#[inline]
+pub unsafe fn call_guest11(addr: usize, args: [u64; 11]) -> Option<u64> {
+    call_guest_wide(addr, args)
+}
+
+/// Like [`call_guest9`] for a twelve-slot integer/pointer callback.
+///
+/// # Safety
+/// The target and arguments must be valid for the full callback signature.
+#[inline]
+pub unsafe fn call_guest12(addr: usize, args: [u64; 12]) -> Option<u64> {
+    call_guest_wide(addr, args)
+}
+
+#[inline]
+unsafe fn call_guest_wide<const N: usize>(addr: usize, args: [u64; N]) -> Option<u64> {
+    if addr == 0 {
+        return None;
+    }
+    let mut barrier = crate::unwind::EhBarrier::new(addr);
+    let _guard = barrier.push();
+    let dispatcher = GUEST_WIDE_DISPATCHER.load(Ordering::Acquire);
+    if dispatcher != 0 {
+        let f: GuestWideDispatcherFn = std::mem::transmute(dispatcher);
+        let mut slots = [0; 12];
+        slots[..N].copy_from_slice(&args);
+        return Some(f(addr as u64, slots));
+    }
+    if has_guest_dispatcher() || has_guest_xmm_dispatcher() {
+        return None;
+    }
+    // Native test/embedding callbacks use the actual arity, even though
+    // the x86 dispatcher itself accepts a padded argument window.
+    macro_rules! native_call {
+        ($abi:literal) => {{
+            type Nine = unsafe extern $abi fn(u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+            type Ten = unsafe extern $abi fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+            type Eleven = unsafe extern $abi fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+            type Twelve = unsafe extern $abi fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+            match args.as_slice() {
+                &[a, b, c, d, e, f, g, h, i] => {
+                    let call: Nine = std::mem::transmute(addr);
+                    Some(call(a, b, c, d, e, f, g, h, i))
+                }
+                &[a, b, c, d, e, f, g, h, i, j] => {
+                    let call: Ten = std::mem::transmute(addr);
+                    Some(call(a, b, c, d, e, f, g, h, i, j))
+                }
+                &[a, b, c, d, e, f, g, h, i, j, k] => {
+                    let call: Eleven = std::mem::transmute(addr);
+                    Some(call(a, b, c, d, e, f, g, h, i, j, k))
+                }
+                &[a, b, c, d, e, f, g, h, i, j, k, l] => {
+                    let call: Twelve = std::mem::transmute(addr);
+                    Some(call(a, b, c, d, e, f, g, h, i, j, k, l))
+                }
+                _ => None,
+            }
+        }};
+    }
+    #[cfg(target_arch = "x86_64")]
+    return native_call!("win64");
+    #[cfg(not(target_arch = "x86_64"))]
+    return native_call!("C");
 }
 
 /// [`call_guest8`] without the EH barrier: for the exception machinery itself
@@ -563,6 +664,19 @@ pub struct Export {
     pub ptr: Ptr,
 }
 
+/// Append decorated and ordinal-only entries to a generated core DLL
+/// table at compile time. Both sets must appear in the registry and PE.
+pub(crate) const fn combine_exports<const N: usize>(auto: &[Export], extra: &[Export]) -> [Export; N] {
+    assert!(N == auto.len() + extra.len() && !auto.is_empty());
+    let mut all = [auto[0]; N];
+    let mut i = 0;
+    while i < N {
+        all[i] = if i < auto.len() { auto[i] } else { extra[i - auto.len()] };
+        i += 1;
+    }
+    all
+}
+
 /// A builtin (Rust-implemented) DLL.
 #[derive(Clone, Copy)]
 pub struct BuiltinDll {
@@ -571,6 +685,47 @@ pub struct BuiltinDll {
     pub exports: &'static [Export],
     /// Ordinal -> name (for DLLs commonly imported by ordinal, e.g. ws2_32).
     pub ordinals: &'static [(u16, &'static str)],
+}
+
+impl BuiltinDll {
+    /// Include documented provider forwards when materializing the PE.
+    /// Compatibility-only lookups stay out of the export directory.
+    pub fn image_exports(&self) -> impl Iterator<Item = Export> {
+        let forwards = port_manifest::crt_forwards::names(self.name).filter_map(|name| {
+            let ptr = *tables().get(port_manifest::crt_forwards::TARGET)?.get(name)?;
+            Some(Export { name, ptr })
+        });
+        let d3dx = port_manifest::d3dx_forwards::names(self.name).filter_map(|(target, name)| {
+            let ptr = *tables().get(target)?.get(name)?;
+            Some(Export { name, ptr })
+        });
+        // RtlPcToFileHeader is an NTDLL API shared with Kernel32. Some
+        // configurations register the implementation only under Kernel32.
+        // Mirror that specific lookup without publishing arbitrary Kernel32
+        // imports or duplicating the name in an explicit NTDLL table.
+        let shared = (self.name == "ntdll.dll").then(|| {
+            let name = "RtlPcToFileHeader";
+            if self.exports.iter().any(|entry| entry.name == name) {
+                return None;
+            }
+            let ptr = *tables().get("kernel32.dll")?.get(name)?;
+            Some(Export { name, ptr })
+        }).flatten();
+        self.exports.iter().copied().chain(forwards).chain(d3dx).chain(shared)
+    }
+
+    /// Populate data that can be read through the PE without a lookup call.
+    pub fn initialize_data_exports(&self) {
+        initialize_crt_descriptors(self.name);
+    }
+
+    /// An ordinal-only slot has an internal key for the catalog and no
+    /// public spelling for GetProcAddress or the PE name pointer table.
+    pub fn is_ordinal_only(&self, name: &str) -> bool {
+        name.starts_with('#') && self.ordinals.iter().any(|&(slot, key)| {
+            key == name && port_manifest::dll_map::ordinal_only_key(key, Some(slot))
+        })
+    }
 }
 
 /// All builtin DLLs. A DLL listed here is "known" even if it exports nothing
@@ -583,7 +738,15 @@ pub fn builtin_dlls() -> &'static [BuiltinDll] {
             BuiltinDll { name: "ntdll.dll", exports: ntdll::EXPORTS, ordinals: &[] },
             BuiltinDll { name: "ucrtbase.dll", exports: ucrt::EXPORTS, ordinals: &[] },
             BuiltinDll { name: "msvcrt.dll", exports: msvcrt::EXPORTS, ordinals: &[] },
-            BuiltinDll { name: "user32.dll", exports: user32::EXPORTS, ordinals: &[(2521, "GetProcessUIContextInformation")] },
+            BuiltinDll {
+                name: "user32.dll",
+                exports: user32::EXPORTS,
+                ordinals: &[
+                    (2521, "GetProcessUIContextInformation"),
+                    (2561, "#2561"),
+                    (2582, "#2582"),
+                ],
+            },
             BuiltinDll { name: "advapi32.dll", exports: advapi32::EXPORTS, ordinals: &[] },
             BuiltinDll { name: "dxgi.dll", exports: dxgi::EXPORTS, ordinals: dxgi::ORDINALS },
             BuiltinDll { name: "d3d12.dll", exports: d3d12::EXPORTS, ordinals: d3d12::ORDINALS },
@@ -628,13 +791,27 @@ fn tables() -> &'static HashMap<&'static str, HashMap<&'static str, Ptr>> {
     T.get_or_init(|| {
         builtin_dlls()
             .iter()
-            .map(|d| (d.name, d.exports.iter().map(|e| (e.name, e.ptr)).collect()))
+            .map(|d| {
+                // The same map serves cross-DLL and UCRT wrapper lookups.
+                // Internal ordinal keys cannot be visible through either.
+                let named = d.exports.iter().filter(|e| !d.is_ordinal_only(e.name));
+                (d.name, named.map(|e| (e.name, e.ptr)).collect())
+            })
             .collect()
     })
 }
 
+fn initialize_crt_descriptors(dll: &str) {
+    if matches!(dll, "msvcrt.dll" | "msvcr80.dll" | "msvcr90.dll" | "msvcr100.dll" | "msvcr110.dll" | "msvcr120.dll") {
+        ucrt::stdio::init_descriptor_exports();
+    }
+}
+
 /// Resolve `dll!name` to a Rust implementation.
 pub fn lookup(dll: &str, name: &str) -> Option<*const ()> {
+    if name.starts_with('#') && find_builtin(dll).is_some_and(|b| b.is_ordinal_only(name)) {
+        return None;
+    }
     let c = canonical_dll(dll);
     if let Ok(ov) = EXPORT_OVERRIDES.read() {
         for (od, on, op) in ov.iter().rev() {
@@ -655,28 +832,23 @@ pub fn lookup(dll: &str, name: &str) -> Option<*const ()> {
     if is_native_authoritative_canonical(&c) {
         return None;
     }
+    if matches!(name, "__pioinfo" | "__badioinfo") {
+        initialize_crt_descriptors(&c);
+    }
     let t = tables();
     if let Some(p) = t.get(c.as_str()).and_then(|m| m.get(name)) {
         return Some(p.0);
     }
-    // Windows 10+ UCRT (`api-ms-win-crt-private-l1-1-0.dll` / `ucrtbase.dll`) exports
-    // OS-mode `_o_<fn>` wrappers with identical ABI to `<fn>`.
     if c == "ucrtbase.dll" {
-        if let Some(base) = name.strip_prefix("_o_") {
-            if !base.is_empty() && !base.starts_with("_o_") {
-                if let Some(p) = t.get("ucrtbase.dll").and_then(|m| m.get(base)) {
-                    return Some(p.0);
-                }
-            }
-        }
+        let base = port_manifest::crt_forwards::optional_os_mode_base(name)?;
+        return t.get("ucrtbase.dll")?.get(base).map(|p| p.0);
     }
-    // kernel32 forwards a lot of its surface to ntdll (Rtl*); msvcrt falls back
-    // to ucrtbase for functions with identical ABI.
+    // Keep CRT compatibility forwards finite and consistent with the scanner.
     let fallback = match c.as_str() {
         "kernel32.dll" => Some("ntdll.dll"),
         "ntdll.dll" => Some("kernel32.dll"),
-        "msvcrt.dll" => Some("ucrtbase.dll"),
-        _ => None,
+        _ => port_manifest::crt_forwards::provider(&c, name)
+            .or_else(|| port_manifest::d3dx_forwards::provider(&c, name)),
     };
     fallback.and_then(|f| t.get(f)).and_then(|m| m.get(name)).map(|p| p.0)
 }
@@ -685,6 +857,9 @@ pub fn lookup(dll: &str, name: &str) -> Option<*const ()> {
 pub fn lookup_ordinal(dll: &str, ordinal: u16) -> Option<*const ()> {
     let b = find_builtin(dll)?;
     let name = b.ordinals.iter().find(|(o, _)| *o == ordinal)?.1;
+    if port_manifest::dll_map::ordinal_only_key(name, Some(ordinal)) {
+        return b.exports.iter().find(|e| e.name == name).map(|e| e.ptr.0);
+    }
     lookup(dll, name)
 }
 
@@ -783,6 +958,26 @@ pub trait LoaderOps: Send + Sync {
         self.load_library(name, flags)
     }
     fn free_library(&self, hmod: usize) -> bool;
+    /// Increment a live image reference, or pin it for the process lifetime.
+    /// Embedders without reference tracking must reject the request.
+    fn add_ref_module(&self, _base: usize, _pin: bool) -> bool {
+        false
+    }
+    /// Check an image handle without acquiring a reference. Embedders
+    /// that retain unloaded mappings must distinguish them from live ones.
+    fn is_module_live(&self, base: usize) -> bool {
+        base != 0 && base & 3 == 0
+    }
+    /// True only for an exact, live builtin image (never a path match).
+    fn is_builtin_module(&self, _base: usize) -> bool {
+        false
+    }
+    /// Exact tagged datafile handle lookup. Both tag kinds are mapped at
+    /// section RVAs. Hold the returned guard for the entire read, since the
+    /// final FreeLibrary may retire the handle concurrently.
+    fn datafile_mapping(&self, _handle: usize) -> Option<(usize, usize, std::sync::Arc<dyn Send + Sync>)> {
+        None
+    }
     /// `None` = the main executable.
     fn get_module_handle(&self, name: Option<&str>) -> Option<usize>;
     fn get_proc_address(&self, hmod: usize, name: ProcName<'_>) -> Option<usize>;
@@ -796,10 +991,25 @@ pub trait LoaderOps: Send + Sync {
     fn module_path(&self, hmod: Option<usize>) -> Option<String>;
     /// HMODULE of the image containing `addr`.
     fn module_from_address(&self, addr: usize) -> Option<usize>;
+    /// Device and inode of the file actually read for a mapped guest image.
+    /// Synthetic DLLs and non-image datafiles have no backing image identity.
+    fn mapped_image_identity(&self, _addr: usize) -> Option<(u64, u64)> {
+        None
+    }
     /// Returns `true` strictly if `addr` lies within an executable code section of a real
     /// mapped guest PE image (excluding synthetic builtin DLLs, PE headers, and data sections).
     fn is_guest_pe_code(&self, _addr: usize) -> bool {
         false
+    }
+    /// Image size and entry point of an exact live module. No PE header
+    /// dereference is needed on an arbitrary guest-supplied address.
+    fn module_image_info(&self, _base: usize) -> Option<(u32, usize)> {
+        None
+    }
+    /// Snapshot of live modules in load order as (image base, guest loader
+    /// entry, load count). A pinned image has a count of 0xffff.
+    fn loaded_module_entries(&self) -> Vec<(usize, usize, u16)> {
+        Vec::new()
     }
     /// All currently loaded modules as `(image_base, image_size, win_path)`.
     fn loaded_modules(&self) -> Vec<(usize, u32, String)> {
@@ -1091,15 +1301,11 @@ pub fn plain_builtin_fns() -> &'static [usize] {
             ucrt::convert::mbsinit as *const () as usize,
             ucrt::convert::rand as *const () as usize,
             ucrt::convert::srand as *const () as usize,
-            ucrt::convert::rand_s as *const () as usize,
             ucrt::convert::abs as *const () as usize,
             ucrt::convert::labs as *const () as usize,
             ucrt::convert::llabs as *const () as usize,
             ucrt::convert::_abs64 as *const () as usize,
             ucrt::convert::imaxabs as *const () as usize,
-            ucrt::convert::div as *const () as usize,
-            ucrt::convert::ldiv as *const () as usize,
-            ucrt::convert::lldiv as *const () as usize,
             ucrt::convert::_rotl as *const () as usize,
             ucrt::convert::_rotr as *const () as usize,
             ucrt::convert::_rotl64 as *const () as usize,
@@ -1153,6 +1359,8 @@ pub fn plain_xmm_stack_builtin_fns() -> &'static [usize] {
 
 /// Pure float math builtins (float args in `xmm0..2`, float or integer result, no guest
 /// callbacks) eligible for inline `plain_call` with XMM arg/ret marshalling.
+/// Functions that observe guest MXCSR rounding or exception state must stay
+/// on the full dispatcher. Inline XMM calls use the host's default FPCR.
 pub fn pure_float_math_fns() -> &'static [usize] {
     static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
     FNS.get_or_init(|| {
@@ -1200,10 +1408,6 @@ pub fn pure_float_math_fns() -> &'static [usize] {
             math::scalbn as *const () as usize,
             math::_scalb as *const () as usize,
             math::modf as *const () as usize,
-            math::nearbyint as *const () as usize,
-            math::rint as *const () as usize,
-            math::lrint as *const () as usize,
-            math::llrint as *const () as usize,
             math::lround as *const () as usize,
             math::llround as *const () as usize,
             math::ilogb as *const () as usize,
@@ -1264,10 +1468,6 @@ pub fn pure_float_math_fns() -> &'static [usize] {
             math::ldexpf as *const () as usize,
             math::scalbnf as *const () as usize,
             math::modff as *const () as usize,
-            math::nearbyintf as *const () as usize,
-            math::rintf as *const () as usize,
-            math::lrintf as *const () as usize,
-            math::llrintf as *const () as usize,
             math::lroundf as *const () as usize,
             math::llroundf as *const () as usize,
             math::ilogbf as *const () as usize,
@@ -1290,11 +1490,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guest9_preserves_the_stack_argument_and_requires_a_capable_dispatcher() {
+        macro_rules! native_callback {
+            ($abi:literal) => {
+                unsafe extern $abi fn ninth(
+                    a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64,
+                ) -> u64 {
+                    (a + b + c + d + e + f + g + h) ^ i
+                }
+            };
+        }
+        #[cfg(target_arch = "x86_64")]
+        native_callback!("win64");
+        #[cfg(not(target_arch = "x86_64"))]
+        native_callback!("C");
+        unsafe fn wide(va: u64, args: [u64; 12]) -> u64 {
+            assert_eq!(va, 0x1234);
+            assert_eq!(&args[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+            args[8] ^ args[9] ^ args[10].rotate_left(9) ^ args[11].rotate_left(17)
+        }
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                GUEST_WIDE_DISPATCHER.store(self.0, Ordering::Release);
+            }
+        }
+        let _reset = Restore(GUEST_WIDE_DISPATCHER.swap(0, Ordering::AcqRel));
+        let _native = install_test_guest_dispatcher(None);
+        let _xmm = install_test_guest_xmm_dispatcher(None);
+        let mut args = [1, 2, 3, 4, 5, 6, 7, 8, 0xdead_beef_cafe_f00d];
+        unsafe {
+            assert_eq!(call_guest9(0, args), None);
+            let native = ninth as *const () as usize;
+            assert_eq!(call_guest9(native, args), Some(36 ^ args[8]));
+            let _narrow = install_test_guest_dispatcher(Some(|_, _, _, _, _, _, _, _, _| 0));
+            assert_eq!(call_guest9(native, args), None);
+            set_guest_wide_dispatcher(wide);
+            assert_eq!(call_guest9(0x1234, args), Some(args[8]));
+            args[8] = 0;
+            assert_eq!(call_guest9(0x1234, args), Some(0));
+            let ten = [1, 2, 3, 4, 5, 6, 7, 8, 0xbeef, 0x1000_0000_0000_0000];
+            assert_eq!(call_guest10(0x1234, ten), Some(ten[8] ^ ten[9]));
+            let mut twelve = [0; 12];
+            twelve[..10].copy_from_slice(&ten);
+            twelve[10] = 0x1234_0000_5678_0000u64;
+            let eleven = twelve[..11].try_into().unwrap();
+            assert_eq!(call_guest11(0x1234, eleven), Some(wide(0x1234, twelve)));
+            twelve[11] = 0x8000_1111_2222_3333;
+            assert_eq!(call_guest12(0x1234, twelve), Some(wide(0x1234, twelve)));
+        }
+    }
+
+    #[test]
     fn apiset_normalization() {
         assert_eq!(canonical_dll("api-ms-win-crt-runtime-l1-1-0.dll"), "ucrtbase.dll");
         assert_eq!(canonical_dll("API-MS-WIN-CORE-SYNCH-L1-2-0.DLL"), "kernel32.dll");
         assert_eq!(canonical_dll("KERNEL32.dll"), "kernel32.dll");
-        assert_eq!(canonical_dll("KernelBase"), "kernel32.dll");
+        assert_eq!(canonical_dll("KernelBase"), "kernelbase.dll");
     }
 
     #[test]
@@ -1545,7 +1797,7 @@ mod tests {
             "getenv_s", "_wgetenv_s", "_dupenv_s", "_wdupenv_s",
             "_searchenv", "_searchenv_s", "_wsearchenv", "_wsearchenv_s",
             // The wide error formatting routines validate caller-provided storage.
-            "_wcserror_s", "__wcserror_s",
+            "_wcserror_s", "__wcserror_s", "rand_s",
         ] {
             let p = lookup("ucrtbase.dll", sym).unwrap_or_else(|| panic!("missing {sym}")) as usize;
             assert!(!plain.contains(&p), "{sym} can call an invalid-parameter handler");
@@ -1625,7 +1877,6 @@ mod tests {
             ("ucrtbase.dll", "_isnanf"),
             ("ucrtbase.dll", "ldexp"),
             ("ucrtbase.dll", "ldexpf"),
-            ("ucrtbase.dll", "lrintf"),
             ("ucrtbase.dll", "lroundf"),
             ("ucrtbase.dll", "_finite"),
             ("ucrtbase.dll", "_finitef"),
@@ -1639,6 +1890,11 @@ mod tests {
         ] {
             let p = lookup(dll, sym).unwrap_or_else(|| panic!("missing {dll}!{sym}")) as usize;
             assert!(math.contains(&p), "{dll}!{sym} missing from pure_float_math_fns");
+        }
+
+        for sym in ["nearbyint", "rint", "lrint", "llrint", "nearbyintf", "rintf", "lrintf", "llrintf"] {
+            let p = lookup("ucrtbase.dll", sym).unwrap_or_else(|| panic!("missing {sym}")) as usize;
+            assert!(!math.contains(&p) && !plain.contains(&p), "{sym} needs guest MXCSR");
         }
 
         for p in &math {

@@ -238,16 +238,16 @@ pub const MIDDLEWARE_CATALOG: &[MiddlewareFamily] = &[
             MiddlewareVersionSpec {
                 version: "2.9",
                 dlls: &["xaudio2_9redist.dll", "xaudio2_9.dll"],
-                canonical_builtins: &[("xaudio2_9.dll", "xaudio2_9redist.dll")],
+                canonical_builtins: &[],
                 version_tag: None,
                 notes: "XAudio2 2.9 CoreAudio backend.",
             },
             MiddlewareVersionSpec {
                 version: "2.8",
                 dlls: &["xaudio2_8.dll"],
-                canonical_builtins: &[("xaudio2_8.dll", "xaudio2_9redist.dll")],
+                canonical_builtins: &[],
                 version_tag: None,
-                notes: "XAudio2 2.8 mapped to xaudio2_9redist builtin.",
+                notes: "XAudio2 2.8 CoreAudio backend with the system DLL ordinal table.",
             },
             MiddlewareVersionSpec {
                 version: "2.7",

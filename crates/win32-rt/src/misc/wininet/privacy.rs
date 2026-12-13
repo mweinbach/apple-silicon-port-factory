@@ -1,0 +1,382 @@
+//! Process-local WinINet privacy preferences for explicit cookie calls.
+//!
+//! ABI and round-trip tests: Wine 12.0-rc2 include/wininet.h and
+//! dlls/wininet/{internet.c,tests/internet.c}. The policy here handles
+//! first-party and third-party settings and explicit P3P compact policies
+//! with custom rules. There is no interactive prompt or policy reference I/O.
+//! Microsoft Learn, PrivacySetZonePreferenceW, PrivacyGetZonePreferenceW,
+//! and the IE6 Administration Kit SP1 Deployment Guide, pp. 414–415.
+//! https://learn.microsoft.com/windows/win32/api/wininet/nf-wininet-privacysetzonepreferencew
+
+use super::{
+    guest_text, site_key, Profile, COOKIE_STATE_ACCEPT, COOKIE_STATE_DOWNGRADE, COOKIE_STATE_LEASH,
+    COOKIE_STATE_REJECT, INTERNET_COOKIE_THIRD_PARTY, INTERNET_FLAG_RESTRICTED_ZONE, PROFILE,
+};
+use crate::strings;
+use crate::thread::defer_lock;
+use crate::types::{err, LPCWSTR, LPWSTR};
+
+const URLZONE_LOCAL_MACHINE: u32 = 0;
+const URLZONE_INTRANET: u32 = 1;
+const URLZONE_TRUSTED: u32 = 2;
+const URLZONE_INTERNET: u32 = 3;
+const URLZONE_UNTRUSTED: u32 = 4;
+
+const PRIVACY_TEMPLATE_NO_COOKIES: u32 = 0;
+const PRIVACY_TEMPLATE_HIGH: u32 = 1;
+const PRIVACY_TEMPLATE_MEDIUM_HIGH: u32 = 2;
+const PRIVACY_TEMPLATE_MEDIUM: u32 = 3;
+const PRIVACY_TEMPLATE_MEDIUM_LOW: u32 = 4;
+const PRIVACY_TEMPLATE_LOW: u32 = 5;
+const PRIVACY_TEMPLATE_CUSTOM: u32 = 100;
+const PRIVACY_TEMPLATE_ADVANCED: u32 = 101;
+const PRIVACY_TYPE_THIRD_PARTY: u32 = 1;
+
+fn validate(zone: u32, kind: u32) -> Result<(), u32> {
+    if zone > URLZONE_UNTRUSTED || kind > PRIVACY_TYPE_THIRD_PARTY {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    Ok(())
+}
+
+fn default_template(zone: u32) -> u32 {
+    match zone {
+        URLZONE_INTERNET => PRIVACY_TEMPLATE_MEDIUM,
+        URLZONE_LOCAL_MACHINE | URLZONE_INTRANET | URLZONE_TRUSTED => PRIVACY_TEMPLATE_LOW,
+        _ => PRIVACY_TEMPLATE_NO_COOKIES,
+    }
+}
+
+fn host_zone(host: &str) -> u32 {
+    let intranet = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => !host.contains('.'),
+    };
+    if intranet {
+        URLZONE_INTRANET
+    } else {
+        URLZONE_INTERNET
+    }
+}
+
+// Token vocabulary and field syntax follow W3C P3P 1.0 sections 4.1–4.2.
+// https://www.w3.org/TR/P3P/#compact_policies
+// Preserve just membership. Duplicate tokens are insignificant, raw policy
+// text never needs to be stored with cookies, and evaluation cannot recurse.
+const BASIC: &[&str] = &[
+    "NOI", "ALL", "CAO", "IDC", "OTI", "NON", "DSP", "COR", "MON", "LAW", "NID", "CUR", "OUR",
+    "NOR", "STP", "LEG", "BUS", "IND", "PHY", "ONL", "UNI", "PUR", "FIN", "COM", "NAV", "INT",
+    "DEM", "CNT", "STA", "POL", "HEA", "PRE", "LOC", "GOV", "OTC", "TST",
+];
+const QUALIFIED: &[&str] = &[
+    "ADM", "DEV", "TAI", "PSA", "PSD", "IVA", "IVD", "CON", "HIS", "TEL", "OTP", "DEL", "SAM",
+    "UNR", "PUB", "OTR",
+];
+const _: () = assert!(BASIC.len() + QUALIFIED.len() * 4 <= 128);
+
+fn token_bit(token: &str) -> Option<u128> {
+    if let Some(index) = BASIC.iter().position(|&s| s == token) {
+        return Some(1u128 << index);
+    }
+    let base = token.get(..3)?;
+    let index = QUALIFIED.iter().position(|&s| s == base)?;
+    let qualifier = match &token[3..] {
+        "" => 0,
+        "a" => 1,
+        "i" => 2,
+        "o" => 3,
+        _ => return None,
+    };
+    Some(1u128 << (BASIC.len() + index * 4 + qualifier))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Compact(u128);
+
+impl Compact {
+    // InternetSetCookieEx takes a pointer-sized reserved parameter holding
+    // an optional P3P header only with INTERNET_COOKIE_EVALUATE_P3P.
+    // This supports a single inline CP field with no policy-ref fetches.
+    pub(super) fn parse(text: &str) -> Result<Self, u32> {
+        if text.contains(['\r', '\n']) {
+            return Err(err::ERROR_INVALID_DATA);
+        }
+        let text = text.trim_matches([' ', '\t']);
+        let field = if text
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("P3P:"))
+        {
+            text[4..].trim_start_matches([' ', '\t'])
+        } else {
+            text
+        };
+        let value = field
+            .strip_prefix("CP=\"")
+            .ok_or(err::ERROR_NOT_SUPPORTED)?
+            .strip_suffix('"')
+            .ok_or(err::ERROR_INVALID_DATA)?;
+        let mut bits = 0;
+        for token in value.split(' ') {
+            if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(err::ERROR_INVALID_DATA);
+            }
+            // P3P 4.2 excludes unrecognized tokens from the compact policy.
+            if let Some(bit) = token_bit(token) {
+                bits |= bit;
+            }
+        }
+        if bits == 0 {
+            return Err(err::ERROR_INVALID_DATA);
+        }
+        Ok(Self(bits))
+    }
+}
+
+struct Clause {
+    required: u128,
+    excluded: u128,
+    action: u32,
+}
+
+impl Clause {
+    fn parse(expression: &str, decision: &str) -> Result<Self, u32> {
+        let mut clause = Self {
+            required: 0,
+            excluded: 0,
+            action: action(decision)?,
+        };
+        if expression.is_empty() {
+            return Ok(clause);
+        }
+        for term in expression.split('&') {
+            if let Some(token) = term.strip_prefix('!') {
+                clause.excluded |= token_bit(token).ok_or(err::ERROR_INVALID_DATA)?;
+            } else {
+                clause.required |= token_bit(term).ok_or(err::ERROR_INVALID_DATA)?;
+            }
+        }
+        Ok(clause)
+    }
+
+    fn matches(&self, policy: Compact) -> bool {
+        policy.0 & self.required == self.required && policy.0 & self.excluded == 0
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Custom {
+    clauses: Vec<Clause>,
+    no_policy: Option<u32>,
+    accept_session: bool,
+}
+
+impl Custom {
+    // PrivacySetZonePreferenceW evaluates logical clauses in source order.
+    // The session and nopolicy rules have priority in their special cases.
+    fn parse(text: &str) -> Result<Self, u32> {
+        if text.len() > 64 * 1024 {
+            return Err(err::ERROR_NOT_ENOUGH_MEMORY);
+        }
+        let mut words = text.split_ascii_whitespace();
+        if words.next() != Some("IE6-P3PSettings/V1:") {
+            return Err(err::ERROR_INVALID_DATA);
+        }
+        let mut rules = Self::default();
+        for word in words {
+            if word == "session=a" && !rules.accept_session {
+                rules.accept_session = true;
+            } else if let Some(code) = word.strip_prefix("nopolicy=") {
+                if rules.no_policy.replace(action(code)?).is_some() {
+                    return Err(err::ERROR_INVALID_DATA);
+                }
+            } else {
+                let (expr, code) = if let Some(code) = word.strip_prefix("always=") {
+                    ("", code)
+                } else {
+                    word.strip_prefix('/')
+                        .and_then(|s| s.strip_suffix('/'))
+                        .and_then(|s| s.split_once('='))
+                        .ok_or(err::ERROR_INVALID_DATA)?
+                };
+                if rules.clauses.len() >= 256 {
+                    return Err(err::ERROR_NOT_ENOUGH_MEMORY);
+                }
+                rules.clauses.push(Clause::parse(expr, code)?);
+            }
+        }
+        if !rules.accept_session && rules.clauses.is_empty() && rules.no_policy.is_none() {
+            return Err(err::ERROR_INVALID_DATA);
+        }
+        Ok(rules)
+    }
+
+    fn evaluate(&self, session: bool, policy: Option<Compact>) -> Result<u32, u32> {
+        if self.accept_session && session {
+            return Ok(COOKIE_STATE_ACCEPT);
+        }
+        let selected = if let Some(policy) = policy {
+            self.clauses
+                .iter()
+                .find(|c| c.matches(policy))
+                .map(|c| c.action)
+        } else {
+            self.no_policy.or_else(|| {
+                self.clauses
+                    .iter()
+                    .find(|c| c.required == 0 && c.excluded == 0)
+                    .map(|c| c.action)
+            })
+        };
+        // No implied acceptance for custom rules without a matching clause.
+        selected.ok_or(err::ERROR_NOT_SUPPORTED)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Rule<'a> {
+    All(u32),
+    WithoutPolicy(u32),
+    Custom(&'a Custom),
+}
+
+impl Rule<'_> {
+    pub(super) fn state(self, session: bool, policy: Option<Compact>) -> Result<u32, u32> {
+        match self {
+            Self::All(state) => Ok(state),
+            Self::Custom(custom) => custom.evaluate(session, policy),
+            // Intermediate built-in templates have additional browser-specific
+            // compact-policy criteria. Only handle their no-policy case here.
+            Self::WithoutPolicy(state) if policy.is_none() => Ok(state),
+            Self::WithoutPolicy(_) => Err(err::ERROR_NOT_SUPPORTED),
+        }
+    }
+}
+
+pub(super) struct Preference {
+    template: u32,
+    text: String,
+    custom: Option<Custom>,
+}
+
+fn action(text: &str) -> Result<u32, u32> {
+    match text {
+        "a" => Ok(COOKIE_STATE_ACCEPT),
+        "d" => Ok(COOKIE_STATE_DOWNGRADE),
+        "l" => Ok(COOKIE_STATE_LEASH),
+        "r" => Ok(COOKIE_STATE_REJECT),
+        "p" => Err(err::ERROR_NOT_SUPPORTED), // requires interactive UI
+        _ => Err(err::ERROR_INVALID_DATA),
+    }
+}
+
+impl Profile {
+    pub(super) fn rule(&self, host: &str, flags: u32, legacy_set: bool) -> Rule<'_> {
+        let third = flags & INTERNET_COOKIE_THIRD_PARTY != 0;
+        let zone = if flags & INTERNET_FLAG_RESTRICTED_ZONE != 0 {
+            URLZONE_UNTRUSTED
+        } else {
+            host_zone(host)
+        };
+        let pref = self.preferences.get(&(zone, u32::from(third)));
+        let template = pref.map_or_else(|| default_template(zone), |p| p.template);
+        // Explicit site choices override intermediate templates only.
+        if template == PRIVACY_TEMPLATE_NO_COOKIES {
+            // InternetSetCookie can create cookies even while blocked. They
+            // remain unreadable until the guest changes this preference.
+            return Rule::All(if legacy_set {
+                COOKIE_STATE_ACCEPT
+            } else {
+                COOKIE_STATE_REJECT
+            });
+        }
+        if template == PRIVACY_TEMPLATE_LOW {
+            return Rule::All(COOKIE_STATE_ACCEPT);
+        }
+        if let Some(&state) = self.decisions.get(&site_key(host)) {
+            return Rule::All(state);
+        }
+        if let Some(custom) = pref.and_then(|p| p.custom.as_ref()) {
+            return Rule::Custom(custom);
+        }
+        let state = match template {
+            PRIVACY_TEMPLATE_HIGH => COOKIE_STATE_REJECT,
+            PRIVACY_TEMPLATE_MEDIUM_HIGH | PRIVACY_TEMPLATE_MEDIUM if third => COOKIE_STATE_REJECT,
+            PRIVACY_TEMPLATE_MEDIUM_LOW if third => COOKIE_STATE_DOWNGRADE,
+            // A first-party cookie without a compact policy remains local
+            // to first-party reads. Third-party queries filter it out.
+            _ => COOKIE_STATE_ACCEPT,
+        };
+        Rule::WithoutPolicy(state)
+    }
+}
+
+unsafe fn set(zone: u32, kind: u32, template: u32, preference: LPCWSTR) -> Result<(), u32> {
+    validate(zone, kind)?;
+    let value = match template {
+        PRIVACY_TEMPLATE_NO_COOKIES..=PRIVACY_TEMPLATE_LOW if preference.is_null() => Preference {
+            template,
+            text: template.to_string(),
+            custom: None,
+        },
+        PRIVACY_TEMPLATE_CUSTOM => {
+            let text = guest_text(preference.cast(), true)?;
+            let custom = Some(Custom::parse(&text)?);
+            Preference {
+                template,
+                text,
+                custom,
+            }
+        }
+        PRIVACY_TEMPLATE_ADVANCED => return Err(err::ERROR_NOT_SUPPORTED),
+        _ => return Err(err::ERROR_INVALID_PARAMETER),
+    };
+    defer_lock(&PROFILE).preferences.insert((zone, kind), value);
+    Ok(())
+}
+
+pub unsafe extern "win64" fn PrivacySetZonePreferenceW(
+    zone: u32,
+    kind: u32,
+    template: u32,
+    preference: LPCWSTR,
+) -> u32 {
+    let code = set(zone, kind, template, preference).err().unwrap_or(0);
+    if code == err::ERROR_NOT_SUPPORTED {
+        log::warn!("PrivacySetZonePreferenceW cannot apply template {template} with the requested behavior");
+    }
+    code
+}
+
+pub unsafe extern "win64" fn PrivacyGetZonePreferenceW(
+    zone: u32,
+    kind: u32,
+    template: *mut u32,
+    out: LPWSTR,
+    length: *mut u32,
+) -> u32 {
+    if let Err(code) = validate(zone, kind) {
+        return code;
+    }
+    if !out.is_null() && length.is_null() {
+        return err::ERROR_INVALID_PARAMETER;
+    }
+    let profile = defer_lock(&PROFILE);
+    let preference = profile.preferences.get(&(zone, kind));
+    let current = preference.map_or_else(|| default_template(zone), |p| p.template);
+    if !template.is_null() {
+        template.write_unaligned(current);
+    }
+    if length.is_null() {
+        return 0;
+    }
+    let fallback = current.to_string();
+    let text = preference.map_or(fallback.as_str(), |p| p.text.as_str());
+    let count = text.encode_utf16().count() as u32;
+    if out.is_null() || length.read_unaligned() <= count {
+        length.write_unaligned(count + 1);
+        return err::ERROR_MORE_DATA;
+    }
+    strings::write_wide_z(out, count as usize + 1, text);
+    length.write_unaligned(count);
+    0
+}

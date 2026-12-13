@@ -32,6 +32,22 @@ impl std::fmt::Display for BadExeFormatError {
 
 impl std::error::Error for BadExeFormatError {}
 
+/// Read and identify the PE using the same descriptor. A pathname may be
+/// replaced or removed after mapping, even before the next loader call.
+fn read_image_file(path: &Path) -> Result<(Vec<u8>, (u64, u64))> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let metadata = file.metadata()
+        .with_context(|| format!("identifying {}", path.display()))?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok((data, (metadata.dev(), metadata.ino())))
+}
+
 fn parse_pe_for_load<'a>(data: &'a [u8], path: &Path) -> Result<Pe<'a>> {
     Pe::parse(data).map_err(|e| {
         if pe_image::wrong_arch_error(&e).is_some() {
@@ -96,6 +112,7 @@ pub struct Module {
     pub win_path: String,
     /// Canonical host path for mapped guest PEs (`None` for builtins).
     pub host_path: Option<PathBuf>,
+    file_identity: Option<(u64, u64)>,
     pub base: usize,
     pub size: usize,
     pub kind: Kind,
@@ -116,7 +133,16 @@ struct DatafileModule {
     base: usize,
     size: usize,
     owned_mmap: bool,
+    image_identity: Option<(u64, u64)>,
     refs: AtomicU32,
+}
+
+impl Drop for DatafileModule {
+    fn drop(&mut self) {
+        if self.owned_mmap {
+            unsafe { libc::munmap(self.base as *mut libc::c_void, self.size) };
+        }
+    }
 }
 
 impl Module {
@@ -1215,7 +1241,7 @@ impl Loader {
         };
         match self.classify_with_opts(name, opts, 0) {
             Some(Source::GameDir(p)) => {
-                let data = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
+                let (data, identity) = read_image_file(&p)?;
                 let pe = parse_pe_for_load(&data, &p)?;
                 let h = &pe.headers;
                 let size = (h.size_of_image as usize + PAGE - 1) & !(PAGE - 1);
@@ -1239,6 +1265,7 @@ impl Loader {
                     base,
                     size,
                     owned_mmap: true,
+                    image_identity: (tag == 2).then_some(identity),
                     refs: AtomicU32::new(1),
                 }));
                 log::info!("LoadLibraryEx({name:?}, datafile=0x{:x}) -> 0x{handle:x}", opts.flags);
@@ -1260,6 +1287,7 @@ impl Loader {
                         base: m.base,
                         size: m.size,
                         owned_mmap: false,
+                        image_identity: None,
                         refs: AtomicU32::new(1),
                     }));
                 }
@@ -1282,12 +1310,16 @@ impl Loader {
         w::hitch::heartbeat_stage(w::hitch::HeartbeatKind::LoaderMap, &format!("builtin {name}"));
         let mut exports: Vec<bi::ImageExport> = Vec::new();
         if let Some(d) = dll {
-            for e in d.exports {
-                let ordinal = d.ordinals.iter().find(|(_, n)| *n == e.name).map(|(o, _)| *o);
+            d.initialize_data_exports();
+            let mut slots: HashMap<&str, Vec<u16>> = HashMap::new();
+            for &(ordinal, symbol) in d.ordinals {
+                slots.entry(symbol).or_default().push(ordinal);
+            }
+            for e in d.image_exports() {
                 let target = e.ptr.0 as usize;
                 exports.push(bi::ImageExport {
-                    name: Some(e.name.to_string()),
-                    ordinal,
+                    name: (!d.is_ordinal_only(e.name)).then(|| e.name.to_string()),
+                    ordinals: slots.remove(e.name).unwrap_or_default(),
                     target,
                     is_code: bi::is_host_code(target),
                 });
@@ -1349,6 +1381,7 @@ impl Loader {
             name: name.to_string(),
             win_path: win_path.clone(),
             host_path: None,
+            file_identity: None,
             base,
             size,
             kind: Kind::Builtin {
@@ -1665,7 +1698,7 @@ impl Loader {
         use w::kernel32::module::*;
 
         w::hitch::heartbeat_stage(w::hitch::HeartbeatKind::LoaderMap, &format!("map {norm}"));
-        let data = std::fs::read(host).with_context(|| format!("reading {}", host.display()))?;
+        let (data, identity) = read_image_file(host)?;
         let host_canon = std::fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
         #[cfg(all(feature = "cli", target_os = "macos"))]
         let hooks = crate::pspc::image_hooks(norm, &host_canon, &data)?;
@@ -1803,6 +1836,7 @@ impl Loader {
             name: norm.to_string(),
             win_path: win_path.clone(),
             host_path: Some(host_canon),
+            file_identity: Some(identity),
             base,
             size,
             kind: Kind::Pe {
@@ -2540,12 +2574,9 @@ impl w::LoaderOps for Loader {
                     }
                 };
                 if prev <= 1 {
-                    let df = dfs.remove(pos);
-                    if df.owned_mmap {
-                        unsafe {
-                            libc::munmap(df.base as *mut libc::c_void, df.size);
-                        }
-                    }
+                    // Retire the handle immediately. Outstanding resource
+                    // directory readers keep the mapping alive via Arc.
+                    dfs.remove(pos);
                 }
                 return true;
             }
@@ -2569,6 +2600,51 @@ impl w::LoaderOps for Loader {
                 false
             }
         }
+    }
+
+    fn is_module_live(&self, base: usize) -> bool {
+        base != 0 && base & 3 == 0
+            && self.module_by_base(base).is_some_and(|m| m.refs.load(Ordering::Acquire) != 0)
+    }
+
+    fn is_builtin_module(&self, base: usize) -> bool {
+        base != 0 && base & 3 == 0 && self.module_by_base(base)
+            .is_some_and(|m| m.is_builtin() && m.refs.load(Ordering::Acquire) != 0)
+    }
+
+    fn datafile_mapping(&self, handle: usize) -> Option<(usize, usize, Arc<dyn Send + Sync>)> {
+        let mappings = self.datafile_modules.read().unwrap();
+        let file = mappings.iter().find(|m| m.handle == handle)?;
+        Some((file.base, file.size, file.clone()))
+    }
+
+    fn module_image_info(&self, base: usize) -> Option<(u32, usize)> {
+        let module = self.module_by_base(base)?;
+        if module.refs.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        Some((u32::try_from(module.size).ok()?, module.entry()))
+    }
+
+    fn add_ref_module(&self, base: usize, pin: bool) -> bool {
+        if base == 0 || base & 3 != 0 {
+            return false;
+        }
+        let Some(module) = self.module_by_base(base) else {
+            return false;
+        };
+        // Freed modules remain mapped for the benefit of cached pointers.
+        // Only a real load may revive a zero count. Check and change it in
+        // one operation so a concurrent final FreeLibrary cannot race a pin.
+        module.refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            match count {
+                0 => None,
+                PINNED_REF => Some(PINNED_REF),
+                _ if pin => Some(PINNED_REF),
+                _ if count == PINNED_REF - 1 => None,
+                _ => Some(count + 1),
+            }
+        }).is_ok()
     }
 
     fn get_module_handle(&self, name: Option<&str>) -> Option<usize> {
@@ -2634,6 +2710,15 @@ impl w::LoaderOps for Loader {
         self.module_at(addr).map(|m| m.base)
     }
 
+    fn mapped_image_identity(&self, addr: usize) -> Option<(u64, u64)> {
+        if let Some(m) = self.module_at(addr) {
+            return m.file_identity;
+        }
+        self.datafile_modules.read().unwrap().iter()
+            .find(|m| addr.wrapping_sub(m.base) < m.size)
+            .and_then(|m| m.image_identity)
+    }
+
     fn is_guest_pe_code(&self, addr: usize) -> bool {
         let Some(m) = self.module_at(addr) else {
             return false;
@@ -2657,6 +2742,19 @@ impl w::LoaderOps for Loader {
             .into_iter()
             .map(|m| (m.base, m.size as u32, m.win_path.clone()))
             .collect()
+    }
+
+    fn loaded_module_entries(&self) -> Vec<(usize, usize, u16)> {
+        // Copy out the list before invoking guest enumeration callbacks.
+        // The loader retains the mappings after the last reference drops.
+        self.modules().into_iter().filter_map(|module| {
+            let refs = module.refs.load(Ordering::Acquire);
+            let entry = module.ldr.load(Ordering::Acquire);
+            if refs == 0 || entry == 0 {
+                return None;
+            }
+            Some((module.base, entry, refs.min(u16::MAX as u32) as u16))
+        }).collect()
     }
 
     fn thread_attach(&self, t: *mut u8, is_initial: bool) {
@@ -2734,6 +2832,16 @@ impl w::LoaderOps for Loader {
                     return false;
                 }
                 m.thread_calls.store(false, Ordering::Relaxed);
+                let entry = m.ldr.load(Ordering::Acquire) as *mut teb::LdrEntry;
+                if !entry.is_null() {
+                    const LDR_NO_DLL_CALLS: u32 = 0x0004_0000;
+                    // ldr_add_module allocates a naturally aligned entry whose
+                    // storage survives unlink. Preserve all other loader flags.
+                    unsafe {
+                        AtomicU32::from_ptr(&raw mut (*entry).flags)
+                            .fetch_or(LDR_NO_DLL_CALLS, Ordering::Relaxed);
+                    }
+                }
                 true
             }
             None => {
@@ -2925,6 +3033,8 @@ mod tests {
     /// sees the same functions as the import resolver.
     #[test]
     fn builtin_eat_matches_get_proc_address() {
+        use w::LoaderOps;
+
         let dir = std::env::temp_dir().join(format!("aw2-eat-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let l = init(dir.clone(), "C:\\Game".into(), false);
@@ -2932,11 +3042,19 @@ mod tests {
         for d in w::builtin_dlls() {
             let m = l.load(d.name, true).unwrap();
             assert!(matches!(m.kind, Kind::Builtin { .. }), "{} not builtin", d.name);
+            assert!(l.is_builtin_module(m.base));
+            assert_eq!(l.mapped_image_identity(m.base), None);
+            assert!(!l.is_builtin_module(m.base | 1));
             let img = unsafe { std::slice::from_raw_parts(m.base as *const u8, m.size) };
             let pe = Pe::parse(img).unwrap_or_else(|e| panic!("{}: {e}", d.name));
             let ex = pe.exports().unwrap_or_else(|e| panic!("{}: {e}", d.name));
             assert_eq!(ex.dll_name, m.name);
-            for e in d.exports {
+            for e in d.image_exports() {
+                if d.is_ordinal_only(e.name) {
+                    assert!(ex.by_name(e.name).is_none());
+                    assert!(l.proc_address(&m, ProcName::Name(e.name), 0).is_none());
+                    continue;
+                }
                 let gpa = l.proc_address(&m, ProcName::Name(e.name), 0).unwrap();
                 match ex.by_name(e.name) {
                     Some(x) => {
@@ -2950,10 +3068,20 @@ mod tests {
             }
             for &(o, n) in d.ordinals {
                 let gpa = l.proc_address(&m, ProcName::Ordinal(o), 0).unwrap();
-                assert_eq!(gpa, l.proc_address(&m, ProcName::Name(n), 0).unwrap(), "{}!#{o}", d.name);
+                if !d.is_ordinal_only(n) {
+                    assert_eq!(gpa, l.proc_address(&m, ProcName::Name(n), 0).unwrap(), "{}!#{o}", d.name);
+                }
                 if let Some(x) = ex.by_ordinal(o as u32) {
+                    if d.is_ordinal_only(n) {
+                        assert!(x.name.is_none(), "{}!#{o} acquired a name", d.name);
+                    }
                     let ExportTarget::Rva(r) = x.target else { panic!() };
                     assert_eq!(m.base + r as usize, gpa, "{}!#{o}", d.name);
+                } else {
+                    // Only a data RVA out of range may be absent.
+                    let target = w::lookup_ordinal(d.name, o).unwrap() as usize;
+                    assert!(!crate::builtin_image::is_host_code(target) && ex.by_name(n).is_none(),
+                            "{}!#{o} missing for {n}", d.name);
                 }
             }
         }
@@ -3294,6 +3422,10 @@ mod tests {
         // 2. LOAD_LIBRARY_AS_DATAFILE / AS_DATAFILE_EXCLUSIVE / AS_IMAGE_RESOURCE succeed even with
         //    missing static imports, NEVER run TLS/DllMain, return tagged handles, fail GetProcAddress,
         //    do not appear in GetModuleHandle, and FreeLibrary cleanly.
+        use std::os::unix::fs::MetadataExt;
+        let broken = app_dir.join("broken_dep.ocx");
+        let original = std::fs::metadata(&broken).unwrap();
+        let identity = (original.dev(), original.ino());
         for (flags, expected_tag) in [
             (LOAD_LIBRARY_AS_DATAFILE, 1usize),
             (LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE, 1usize),
@@ -3311,7 +3443,17 @@ mod tests {
             }
             assert!(l.get_module_handle(Some("broken_dep.ocx")).is_none());
             assert!(l.get_proc_address(h, ProcName::Name("compute_fn")).is_none());
+            let (start, size, guard) = l.datafile_mapping(h).unwrap();
+            assert_eq!(start, base);
+            assert!(size >= 0x300c);
+            assert!(l.datafile_mapping(base).is_none());
+            assert!(!l.is_builtin_module(h));
+            assert_eq!(l.mapped_image_identity(start + 0x3008), (expected_tag == 2).then_some(identity));
             assert!(l.free_library(h));
+            assert!(l.datafile_mapping(h).is_none());
+            assert_eq!(l.mapped_image_identity(start + 0x3008), None);
+            assert_eq!(unsafe { std::ptr::read_unaligned((start + 0x3008) as *const u32) }, 0x1234_5678);
+            drop(guard);
         }
 
         // 3. DONT_RESOLVE_DLL_REFERENCES maps image without resolving imports or running TLS/DllMain,
@@ -3320,6 +3462,14 @@ mod tests {
             .load_library("broken_dep.ocx", DONT_RESOLVE_DLL_REFERENCES)
             .expect("DONT_RESOLVE_DLL_REFERENCES must succeed with missing imports");
         assert_eq!(h_nores & 3, 0);
+        // The original mapping remains associated with the first inode
+        // even if another file appears at exactly the same host path.
+        let moved = app_dir.join("moved.ocx");
+        std::fs::rename(&broken, &moved).unwrap();
+        std::fs::copy(&moved, &broken).unwrap();
+        assert_ne!(std::fs::metadata(&broken).unwrap().ino(), identity.1);
+        assert_eq!(l.mapped_image_identity(h_nores + 0x1040), Some(identity));
+        std::fs::rename(&moved, &broken).unwrap();
         unsafe {
             assert_eq!(std::ptr::read_unaligned((h_nores + 0x3000) as *const u32), 0);
             assert_eq!(std::ptr::read_unaligned((h_nores + 0x3004) as *const u32), 0);
@@ -4174,7 +4324,15 @@ bundled_plugins = ["dbghelp.dll", "arm64_only.dll", "corrupt.dll", "valid_plugin
 
         // DisableThreadLibraryCalls must SUCCEED on callbacks-only DLL (no static TLS),
         // disabling DllMain thread notifications while preserving live TLS callbacks!
+        let flags = |module: &Module| {
+            let entry = module.ldr.load(Ordering::Acquire) as *mut teb::LdrEntry;
+            assert!(!entry.is_null());
+            unsafe { AtomicU32::from_ptr(&raw mut (*entry).flags).load(Ordering::Relaxed) }
+        };
+        let initial_flags = flags(&m_cb);
+        assert_eq!(initial_flags & 0x40000, 0);
         assert!(l.disable_thread_library_calls(h_cb));
+        assert_eq!(flags(&m_cb), initial_flags | 0x40000);
 
         // Append cb2 dynamically into the mapped callback table in memory!
         unsafe {
@@ -4196,6 +4354,7 @@ bundled_plugins = ["dbghelp.dll", "arm64_only.dll", "corrupt.dll", "valid_plugin
         );
         assert!(!l.disable_thread_library_calls(0));
         assert!(!l.disable_thread_library_calls(h_cb | 1));
+        assert_eq!(flags(&m_zt) & 0x40000, 0);
 
         // Simulate thread attach & detach on a scratch TEB:
         // - tls_zero_tpl must allocate a zeroed 32-byte TLS block without UB.
@@ -4321,6 +4480,36 @@ bundled_plugins = ["dbghelp.dll", "arm64_only.dll", "corrupt.dll", "valid_plugin
         );
         assert_eq!(m_def.refs.load(Ordering::Acquire), 0);
         assert!(!l.free_library(0));
+
+        // A stale image base and a tagged datafile handle cannot be pinned.
+        assert!(!l.is_module_live(0));
+        assert!(!l.is_module_live(h_def));
+        assert!(!l.is_module_live(h_cust | 1));
+        assert!(l.is_module_live(h_cust));
+        assert!(!l.is_builtin_module(h_cust));
+        assert!(!l.add_ref_module(0, false));
+        assert!(!l.add_ref_module(h_def, false));
+        assert!(!l.add_ref_module(h_def, true));
+        assert!(!l.add_ref_module(h_cust | 1, true));
+        assert!(!l.add_ref_module(h_cust + 0x1000, false));
+        let live = l.module_by_base(h_cust).unwrap();
+        assert_eq!(l.module_image_info(h_def), None);
+        assert_eq!(l.module_image_info(h_cust + 1), None);
+        assert_eq!(l.module_image_info(h_cust), Some((live.size as u32, live.entry())));
+        assert!(l.add_ref_module(h_cust, false));
+        assert_eq!(live.refs.load(Ordering::Acquire), 2);
+        assert!(l.free_library(h_cust));
+        assert_eq!(live.refs.load(Ordering::Acquire), 1);
+        assert!(l.add_ref_module(h_cust, true));
+        assert_eq!(l.module_image_info(h_def), None);
+        assert_eq!(l.module_image_info(h_cust + 1), None);
+        assert_eq!(l.module_image_info(h_cust), Some((live.size as u32, live.entry())));
+        assert!(l.add_ref_module(h_cust, false));
+        assert!(l.free_library(h_cust));
+        assert_eq!(live.refs.load(Ordering::Acquire), PINNED_REF);
+        let entries = l.loaded_module_entries();
+        assert!(!entries.iter().any(|&(base, _, _)| base == h_def));
+        assert!(entries.contains(&(h_cust, live.ldr.load(Ordering::Acquire), u16::MAX)));
 
         // 5. Pinned core builtin (ntdll.dll) survives repeated FreeLibrary without decrementing.
         let h_nt = l.get_module_handle(Some("ntdll.dll")).unwrap();

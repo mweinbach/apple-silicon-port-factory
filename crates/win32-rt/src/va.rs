@@ -37,16 +37,21 @@ impl VaList {
     }
 }
 
-/// Define a variadic win64 export `$name` whose first `$fixed` parameters are
-/// fixed; the body receives a pointer to the first argument slot.
+/// Define a variadic Win64 export. The body receives a pointer to the first
+/// argument slot. Integer results default to `i32`. For a pointer-sized
+/// result the ARM64 adapter must also preserve the high half of RAX.
 ///
 /// ```ignore
 /// win64_varargs_thunk!(wsprintfW => wsprintfW_impl);
 /// unsafe extern "win64" fn wsprintfW_impl(args: *const u64) -> i32 { ... }
+/// win64_varargs_thunk!(_spawnl => spawnl_impl, isize);
 /// ```
 #[allow(unused_macros)]
 macro_rules! win64_varargs_thunk {
     ($name:ident => $imp:path) => {
+        $crate::va::win64_varargs_thunk!($name => $imp, i32);
+    };
+    ($name:ident => $imp:path, $ret:ty) => {
         #[cfg(target_arch = "x86_64")]
         #[unsafe(naked)]
         pub unsafe extern "win64" fn $name() {
@@ -70,7 +75,7 @@ macro_rules! win64_varargs_thunk {
             a0: u64, a1: u64, a2: u64, a3: u64,
             a4: u64, a5: u64, a6: u64, a7: u64,
             a8: u64, a9: u64, a10: u64, a11: u64,
-        ) -> i32 {
+        ) -> $ret {
             // When invoked from translated x86-64 guest code, home the 4 register args
             // into the caller's Win64 32-byte shadow space at `[rsp_lo + 0x00..0x20]` so
             // `[rsp_lo..]` exposes the complete, unbounded Win64 variadic argument list
@@ -90,3 +95,21 @@ macro_rules! win64_varargs_thunk {
 }
 #[allow(unused_imports)]
 pub(crate) use win64_varargs_thunk;
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests {
+    unsafe extern "win64" fn return_last(args: *const u64) -> isize {
+        args.add(11).read_unaligned() as isize
+    }
+
+    win64_varargs_thunk!(intptr_result => return_last, isize);
+
+    #[test]
+    fn pointer_sized_variadic_result_keeps_all_bits() {
+        let marker = 0x1234_5678_abcd_ef01;
+        assert_eq!(
+            unsafe { intptr_result(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, marker) } as u64,
+            marker
+        );
+    }
+}

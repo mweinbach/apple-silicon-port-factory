@@ -5,6 +5,35 @@
 //! touch atomics/mutexes and queue messages — no TEB, no guest code.
 
 pub(crate) mod inject;
+mod layout;
+pub(crate) use layout::active as layout_in_use;
+pub(super) mod touch;
+// @exports RegisterTouchWindow UnregisterTouchWindow IsTouchWindow GetGestureConfig SetGestureConfig
+// @exports InitializeTouchInjection InjectTouchInput CreateSyntheticPointerDevice
+// @exports DestroySyntheticPointerDevice InjectSyntheticPointerInput
+// @exports GetPointerTouchInfo GetPointerTouchInfoHistory GetPointerFrameTouchInfo GetPointerFrameTouchInfoHistory
+// @exports GetPointerPenInfo GetPointerPenInfoHistory GetPointerFramePenInfo GetPointerFramePenInfoHistory
+// @exports GetTouchInputInfo CloseTouchInputHandle GetGestureInfo CloseGestureInfoHandle
+// @exports GetPointerDevices GetPointerDeviceProperties GetRawPointerDeviceData RegisterPointerDeviceNotifications
+pub use touch::{
+    GetPointerDeviceProperties, GetPointerDevices, GetRawPointerDeviceData, RegisterPointerDeviceNotifications,
+    CloseGestureInfoHandle, CloseTouchInputHandle, CreateSyntheticPointerDevice,
+    DestroySyntheticPointerDevice, GetGestureConfig, GetGestureInfo, GetPointerFramePenInfo,
+    GetPointerFramePenInfoHistory, GetPointerFrameTouchInfo, GetPointerFrameTouchInfoHistory,
+    GetPointerPenInfo, GetPointerPenInfoHistory, GetPointerTouchInfo, GetPointerTouchInfoHistory,
+    GetTouchInputInfo, InitializeTouchInjection, InjectSyntheticPointerInput, InjectTouchInput,
+    IsTouchWindow, RegisterTouchWindow, SetGestureConfig, UnregisterTouchWindow,
+};
+mod pointer;
+// @exports GetMouseMovePointsEx GetPointerDeviceRects GetPointerType
+// @exports EnableMouseInPointer IsMouseInPointerEnabled GetPointerInfo GetPointerInfoHistory
+// @exports GetPointerFrameInfo GetPointerFrameInfoHistory
+pub use pointer::{
+    EnableMouseInPointer, GetMouseMovePointsEx, GetPointerDeviceRects, GetPointerFrameInfo,
+    GetPointerFrameInfoHistory, GetPointerInfo, GetPointerInfoHistory, GetPointerType,
+    IsMouseInPointerEnabled,
+};
+pub(crate) use pointer::{enable_mouse_in_pointer_for_thread, pointer_info_list, record_mouse_move};
 
 use super::keymap::{self, *};
 use super::message::{self, InputMsg};
@@ -154,6 +183,7 @@ pub fn set_active_window(hwnd: usize, from_native: bool) {
         return;
     }
     ACTIVE.store(hwnd, Ordering::Release);
+    window::remember_active_popup(hwnd);
     log::debug!("activate {hwnd:#x} (old {old:#x}, native={from_native})");
     if old != 0 && window::exists(old) {
         message::send_message(old, wm::NCACTIVATE, 0, 0);
@@ -164,6 +194,7 @@ pub fn set_active_window(hwnd: usize, from_native: bool) {
     }
     message::send_message(hwnd, wm::NCACTIVATE, 1, 0);
     message::send_message(hwnd, wm::ACTIVATE, WA_ACTIVE, old as LPARAM);
+    window::notify_shell_activation(hwnd);
     super::misc::dispatch_win_event(0x0003 /* EVENT_SYSTEM_FOREGROUND */, hwnd, 0, 0);
     if FOCUS.load(Ordering::Acquire) == 0 || !belongs_to(FOCUS.load(Ordering::Acquire), hwnd) {
         set_focus(hwnd);
@@ -455,6 +486,82 @@ pub unsafe extern "win64" fn ReleaseCapture() -> BOOL {
     TRUE
 }
 
+// Based on Wine 12.0-rc2 dlls/win32u/window.c and the client coordinate
+// boundary tests in dlls/user32/tests/win.c. Copyright 1993, 1994, 2002
+// Alexandre Julliard, 2002 Bill Medland, 2003 Dmitry Timoshkov.
+// LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
+//
+// On Win64 the by-value POINT occupies a single argument slot. Use the
+// signed client coordinates from the mouse packet, including posted moves,
+// and the half-open rectangle observed by test_DragDetect on Windows.
+pub unsafe extern "win64" fn DragDetect(hwnd: HWND, packed: u64) -> BOOL {
+    if GetKeyState(VK_LBUTTON as i32) >= 0 {
+        return FALSE;
+    }
+    let target = hwnd as usize;
+    if window::get(target).is_none_or(|w| w.tid != crate::teb::thread_id()) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    let x = packed as i32 as i64;
+    let y = (packed >> 32) as i32 as i64;
+    let width = super::misc::GetSystemMetrics(68) as i64; // SM_CXDRAG
+    let height = super::misc::GetSystemMetrics(69) as i64; // SM_CYDRAG
+    SetCapture(hwnd);
+    let mut m = MSG::default();
+    let result = loop {
+        // Mouse capture can change during any synchronous dispatch, including
+        // PeekMessage. Never release the replacement owner's capture.
+        if capture_window() != target || !window::exists(target) {
+            break FALSE;
+        }
+        if async_down(VK_ESCAPE) {
+            break FALSE;
+        }
+        let thread = std::ptr::null_mut();
+        // Leave unrelated keys and WM_QUIT in the queue for the caller.
+        if message::PeekMessageW(&mut m, thread, wm::KEYDOWN, wm::SYSKEYDOWN, 0) != FALSE
+            && (m.message == wm::QUIT
+                || (matches!(m.message, wm::KEYDOWN | wm::SYSKEYDOWN) && m.wparam == VK_ESCAPE as usize))
+        {
+            break FALSE;
+        }
+        if capture_window() != target {
+            break FALSE;
+        }
+        if message::PeekMessageW(&mut m, thread, wm::MOUSEFIRST, wm::MOUSELAST, message::PM_REMOVE) == FALSE {
+            if capture_window() != target {
+                break FALSE;
+            }
+            // A bounded wait also notices a capture change from a different
+            // input queue and keys arriving between our two filtered peeks.
+            let mask = message::QS_MOUSE | message::QS_KEY | message::QS_POSTMESSAGE;
+            if message::MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 50, mask, 0) == WAIT_FAILED {
+                break FALSE;
+            }
+            continue;
+        }
+        if m.message == wm::QUIT {
+            message::PostQuitMessage(m.wparam as i32);
+            break FALSE;
+        }
+        if capture_window() != target || m.message == wm::LBUTTONUP {
+            break FALSE;
+        }
+        if m.message == wm::MOUSEMOVE {
+            let dx = m.lparam as i16 as i64 - x;
+            let dy = (m.lparam >> 16) as i16 as i64 - y;
+            if !(-width..width).contains(&dx) || !(-height..height).contains(&dy) {
+                break TRUE;
+            }
+        }
+    };
+    if clear_capture_if(|current, _| current == target) != 0 && window::exists(target) {
+        message::send_message(target, wm::CAPTURECHANGED, 0, 0);
+    }
+    result
+}
+
 #[repr(C)]
 pub struct GUITHREADINFO {
     pub cb_size: u32,
@@ -470,8 +577,16 @@ pub struct GUITHREADINFO {
 const _: () = assert!(std::mem::size_of::<GUITHREADINFO>() == 72);
 
 pub unsafe extern "win64" fn GetGUIThreadInfo(tid: u32, gti: *mut GUITHREADINFO) -> BOOL {
+    if !gti.is_null() && !super::guest::valid(gti as usize, 4, false) {
+        set_error(crate::types::err::ERROR_NOACCESS);
+        return FALSE;
+    }
     if gti.is_null() || gti.cast::<u32>().read_unaligned() as usize != std::mem::size_of::<GUITHREADINFO>() {
         set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !super::guest::valid(gti as usize, std::mem::size_of::<GUITHREADINFO>(), true) {
+        set_error(crate::types::err::ERROR_NOACCESS);
         return FALSE;
     }
     let owned = |h: usize| -> usize {
@@ -483,16 +598,24 @@ pub unsafe extern "win64" fn GetGUIThreadInfo(tid: u32, gti: *mut GUITHREADINFO)
             _ => 0,
         }
     };
+    let active = owned(ACTIVE.load(Ordering::Acquire));
+    let owner_tid = if tid == 0 {
+        window::get(active).map_or_else(crate::teb::thread_id, |w| w.tid)
+    } else {
+        tid
+    };
+    let (caret, rc_caret, showing) = super::controls::caret_info(owner_tid).unwrap_or_default();
+    let move_size = window::move_size_window(owner_tid);
     gti.write_unaligned(GUITHREADINFO {
         cb_size: std::mem::size_of::<GUITHREADINFO>() as u32,
-        flags: 0,
-        active: owned(ACTIVE.load(Ordering::Acquire)),
+        flags: showing as u32 | (((move_size != 0) as u32) << 1), // GUI_CARETBLINKING | GUI_INMOVESIZE
+        active,
         focus: owned(FOCUS.load(Ordering::Acquire)),
         capture: owned(capture_window()),
         menu_owner: 0,
-        move_size: 0,
-        caret: 0,
-        rc_caret: RECT::default(),
+        move_size,
+        caret,
+        rc_caret,
     });
     TRUE
 }
@@ -615,6 +738,7 @@ pub fn on_input_retrieved(m: &MSG) {
                     }
                 }
             }
+            pointer::promote(m);
             if capture_window() == 0 && m.hwnd != 0 && m2 != wm::MOUSEWHEEL && m2 != wm::MOUSEHWHEEL {
                 message::send_message(m.hwnd, wm::SETCURSOR, m.hwnd, make_long(super::defproc::HTCLIENT as i32, m2 as i32));
             }
@@ -629,21 +753,42 @@ pub unsafe extern "win64" fn GetKeyState(vk: i32) -> i16 {
     (if v & 0x80 != 0 { 0x8000u16 as i16 } else { 0 }) | (v & 1) as i16
 }
 
-pub unsafe extern "win64" fn GetKeyboardState(out: *mut u8) -> BOOL {
-    if out.is_null() {
+unsafe fn valid_keyboard_state(ptr: usize, write: bool) -> bool {
+    if ptr == 0 {
         set_error(e::INVALID_PARAMETER);
+        return false;
+    }
+    if !super::guest::valid(ptr, 256, write) {
+        set_error(crate::types::err::ERROR_NOACCESS);
+        return false;
+    }
+    true
+}
+
+pub unsafe extern "win64" fn GetKeyboardState(out: *mut u8) -> BOOL {
+    if !valid_keyboard_state(out as usize, true) {
         return FALSE;
     }
-    let s = SYNC.lock().unwrap();
-    std::ptr::copy_nonoverlapping(s.as_ptr(), out, 256);
+    let state = *SYNC.lock().unwrap();
+    out.cast::<[u8; 256]>().write_unaligned(state);
+    TRUE
+}
+
+/// NtUserCallOneParam_GetAsyncKeyboardState reads the desktop's live table.
+/// Reading this snapshot must not consume any GetAsyncKeyState press latches.
+pub(crate) unsafe fn get_async_keyboard_state(out: *mut u8) -> BOOL {
+    if !valid_keyboard_state(out as usize, true) {
+        return FALSE;
+    }
+    let state = std::array::from_fn(|i| ASYNC[i].load(Ordering::Relaxed));
+    out.cast::<[u8; 256]>().write_unaligned(state);
     TRUE
 }
 
 /// Set the synchronous key table only. This must not synthesize key
 /// presses or change the live GetAsyncKeyState table.
 pub unsafe extern "win64" fn SetKeyboardState(state: *const u8) -> BOOL {
-    if state.is_null() {
-        set_error(e::INVALID_PARAMETER);
+    if !valid_keyboard_state(state as usize, false) {
         return FALSE;
     }
     let next = state.cast::<[u8; 256]>().read_unaligned();
@@ -833,51 +978,46 @@ pub unsafe extern "win64" fn ToAscii(vk: u32, scan: u32, state: *const u8, out: 
     ToAsciiEx(vk, scan, state, out, flags, GetKeyboardLayout(0))
 }
 
-pub unsafe extern "win64" fn GetKeyboardLayout(_tid: u32) -> usize {
-    0x0409_0409 // en-US
+pub unsafe extern "win64" fn GetKeyboardLayout(tid: u32) -> usize {
+    layout::current(tid)
 }
 
 pub unsafe extern "win64" fn GetKeyboardLayoutList(n_buff: i32, list: *mut usize) -> i32 {
-    if n_buff == 0 || list.is_null() {
-        return 1;
-    }
-    if n_buff < 0 {
-        return 0;
-    }
-    std::ptr::write_unaligned(list, 0x0409_0409);
-    1
+    layout::list(n_buff, list)
 }
 
 pub unsafe extern "win64" fn GetKeyboardLayoutNameW(buf: *mut u16) -> BOOL {
-    if buf.is_null() {
-        return FALSE;
-    }
-    crate::strings::write_wide_buf("00000409", buf, 9);
-    TRUE
+    layout::name(buf.cast(), true)
 }
 
 pub unsafe extern "win64" fn GetKeyboardLayoutNameA(buf: *mut u8) -> BOOL {
-    if buf.is_null() {
-        return FALSE;
+    layout::name(buf, false)
+}
+
+pub unsafe extern "win64" fn LoadKeyboardLayoutW(name: LPCWSTR, flags: u32) -> usize {
+    layout::load(name.cast(), false, flags)
+}
+
+pub unsafe extern "win64" fn LoadKeyboardLayoutA(name: LPCSTR, flags: u32) -> usize {
+    layout::load(name, true, flags)
+}
+
+// Wine 12.0-rc2 dlls/user32/input.c requires a non-NULL prior HKL and
+// otherwise uses the same layout-list operation as LoadKeyboardLayoutW.
+pub unsafe extern "win64" fn LoadKeyboardLayoutEx(previous: usize, name: LPCWSTR, flags: u32) -> usize {
+    if previous == 0 {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
     }
-    crate::strings::write_ansi_buf("00000409", buf, 9);
-    TRUE
+    LoadKeyboardLayoutW(name, flags)
 }
 
-pub unsafe extern "win64" fn LoadKeyboardLayoutW(_name: LPCWSTR, _flags: u32) -> usize {
-    0x0409_0409
+pub unsafe extern "win64" fn ActivateKeyboardLayout(hkl: usize, flags: u32) -> usize {
+    layout::activate(hkl, flags)
 }
 
-pub unsafe extern "win64" fn LoadKeyboardLayoutA(_name: LPCSTR, _flags: u32) -> usize {
-    0x0409_0409
-}
-
-pub unsafe extern "win64" fn ActivateKeyboardLayout(_hkl: usize, _flags: u32) -> usize {
-    0x0409_0409
-}
-
-pub unsafe extern "win64" fn UnloadKeyboardLayout(_hkl: usize) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn UnloadKeyboardLayout(hkl: usize) -> BOOL {
+    layout::unload(hkl)
 }
 
 pub unsafe extern "win64" fn VkKeyScanW(ch: u16) -> i16 {
@@ -1057,14 +1197,20 @@ fn post_input_to(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM, chars: V
 }
 
 fn post_input_to_checked(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM, chars: Vec<u16>, ll_checked: bool) -> bool {
+    post_input_at(hwnd, msg, wparam, lparam, chars, ll_checked, tick_ms(), cursor_screen())
+}
+
+fn post_input_at(
+    hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM,
+    chars: Vec<u16>, ll_checked: bool, time: u32, pt: POINT,
+) -> bool {
     let Some(w) = window::get(hwnd) else { return false };
     let Some(q) = message::queue_of(w.tid) else { return false };
-    let time = tick_ms();
     if is_keyboard_msg(msg) || is_mouse_msg(msg) {
         record_last_input(time);
     }
     q.post_input(InputMsg {
-        msg: MSG { hwnd, message: msg, wparam, lparam, time, pt: cursor_screen(), l_private: 0 },
+        msg: MSG { hwnd, message: msg, wparam, lparam, time, pt, l_private: 0 },
         chars,
         ll_checked,
         injected: None,
@@ -1262,9 +1408,9 @@ pub(crate) fn dispatch_mouse_hook(m: &MSG, remove: bool) -> bool {
 
 /// Run keyboard/mouse hooks for a queued hardware-input message on the Win32
 /// thread. Returns `true` if the event was suppressed and should be discarded.
-pub(crate) fn filter_input_msg(m: &MSG, remove: bool, ll_already_checked: bool, injected: Option<inject::Injected>) -> bool {
+pub(crate) fn filter_input_msg(m: &MSG, raw: &MSG, remove: bool, ll_already_checked: bool, injected: Option<inject::Injected>) -> bool {
     if let Some(info) = injected {
-        if !ll_already_checked && info.suppressed(m) { return true; }
+        if !ll_already_checked && info.suppressed(raw) { return true; }
         if is_keyboard_msg(m.message) { return dispatch_keyboard_hook(m, remove); }
         if is_mouse_msg(m.message) { return dispatch_mouse_hook(m, remove); }
         return false;
@@ -1284,7 +1430,7 @@ pub(crate) fn filter_input_msg(m: &MSG, remove: bool, ll_already_checked: bool, 
     }
     if is_mouse_msg(m.message) {
         if !ll_already_checked
-            && dispatch_mouse_ll_hook(ll_mouse_msg(m.message), m.pt, mouse_msg_data(m), m.time)
+            && dispatch_mouse_ll_hook(ll_mouse_msg(raw.message), raw.pt, mouse_msg_data(raw), raw.time)
         {
             return true;
         }
@@ -1566,7 +1712,7 @@ pub enum NativeMouse {
     Wheel { screen: POINT, delta: i32, horizontal: bool },
 }
 
-fn mk_state() -> usize {
+pub(super) fn mk_state() -> usize {
     let mut w = 0;
     for (vk, bit) in [(VK_LBUTTON, 1usize), (VK_RBUTTON, 2), (VK_SHIFT, 4), (VK_CONTROL, 8), (VK_MBUTTON, 0x10), (VK_XBUTTON1, 0x20), (VK_XBUTTON2, 0x40)] {
         if async_down(vk) {
@@ -1757,8 +1903,11 @@ pub fn native_mouse(ev: NativeMouse) {
             if let Some(c) = super::cursor::clip_violation(screen) {
                 crate::macos::cursor_warp(c);
             }
+            let mut sampled = screen;
             if !relative {
                 super::cursor::set_cached_pos(screen);
+                sampled = cursor_screen();
+                record_mouse_move(sampled, time, 0);
                 crate::misc::gameinput::on_mouse_changed();
             }
             if nsevent_raw_active(time) {
@@ -1797,10 +1946,11 @@ pub fn native_mouse(ev: NativeMouse) {
                     .then(|| window::get(bounds_hwnd).map(|w| w.data().client))
                     .flatten();
                 let virt_screen = super::cursor::advance_virtual_pos(ix, iy, bounds);
+                record_mouse_move(virt_screen, time, 0);
                 crate::misc::gameinput::on_mouse_changed();
                 let posted = if target != 0 {
                     if let Some(p) = client_of(target, virt_screen) {
-                        post_input_to_checked(target, wm::MOUSEMOVE, mk_state(), make_long(p.x, p.y), Vec::new(), ll_checked)
+                        post_input_at(target, wm::MOUSEMOVE, mk_state(), make_long(p.x, p.y), Vec::new(), ll_checked, time, virt_screen)
                     } else {
                         false
                     }
@@ -1829,7 +1979,7 @@ pub fn native_mouse(ev: NativeMouse) {
                 return;
             }
             let posted = if let Some(p) = pos {
-                post_input_to_checked(target, wm::MOUSEMOVE, mk_state(), make_long(p.x, p.y), Vec::new(), ll_checked)
+                post_input_at(target, wm::MOUSEMOVE, mk_state(), make_long(p.x, p.y), Vec::new(), ll_checked, time, sampled)
             } else {
                 false
             };
@@ -1837,7 +1987,7 @@ pub fn native_mouse(ev: NativeMouse) {
                 defer_mouse_ll_hook(target, wm::MOUSEMOVE, screen, 0, time);
             }
         }
-        NativeMouse::Button { hwnd, client, screen, button, down, clicks } => {
+        NativeMouse::Button { hwnd, client, screen, button, down, clicks: _ } => {
             let (vk, raw_down, raw_up, ll_msg, ll_xbtn) = mouse_button_codes(button, down);
             let time = tick_ms();
             record_last_input(time);
@@ -1915,22 +2065,9 @@ pub fn native_mouse(ev: NativeMouse) {
                 let top = top_level_of(target);
                 PRESSED_TARGETS.lock().unwrap()[bidx] = (target, top);
             }
-            let dbl = down && clicks >= 2 && clicks % 2 == 0 && window::get(target).is_some_and(|w| w.class.style.load(Ordering::Relaxed) & super::class::CS_DBLCLKS != 0);
-            let (msg, xbtn) = match (button, down, dbl) {
-                (MouseButton::Left, true, false) => (wm::LBUTTONDOWN, 0),
-                (MouseButton::Left, true, true) => (wm::LBUTTONDBLCLK, 0),
-                (MouseButton::Left, false, _) => (wm::LBUTTONUP, 0),
-                (MouseButton::Right, true, false) => (wm::RBUTTONDOWN, 0),
-                (MouseButton::Right, true, true) => (wm::RBUTTONDBLCLK, 0),
-                (MouseButton::Right, false, _) => (wm::RBUTTONUP, 0),
-                (MouseButton::Middle, true, false) => (wm::MBUTTONDOWN, 0),
-                (MouseButton::Middle, true, true) => (wm::MBUTTONDBLCLK, 0),
-                (MouseButton::Middle, false, _) => (wm::MBUTTONUP, 0),
-                (MouseButton::X1 | MouseButton::X2, d, dd) => {
-                    let x = if matches!(button, MouseButton::X1) { 1usize } else { 2 };
-                    (if !d { wm::XBUTTONUP } else if dd { wm::XBUTTONDBLCLK } else { wm::XBUTTONDOWN }, x)
-                }
-            };
+            // The owning guest queue applies the guest double-click interval,
+            // class style, logical button order and coordinate threshold.
+            let (msg, xbtn) = (ll_msg, ll_xbtn);
             if !post_input_to_checked(target, msg, mk_state() | (xbtn << 16), make_long(p.x, p.y), Vec::new(), ll_checked) && !ll_checked {
                 defer_mouse_ll_hook(target, ll_msg, screen, ll_mouse_data, time);
             }

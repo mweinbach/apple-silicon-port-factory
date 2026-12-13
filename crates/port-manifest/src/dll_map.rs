@@ -11,6 +11,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::manifest::GameManifest;
 use crate::middleware;
 
+/// The catalog uses the standard `#<decimal>` spelling as an internal
+/// key for an export without a PE name. Require an exact matching slot
+/// so a literal symbol such as "#12x" or "#012" stays a name.
+pub fn ordinal_only_key(symbol: &str, ordinal: Option<u16>) -> bool {
+    let (Some(number), Some(slot)) = (symbol.strip_prefix('#'), ordinal) else {
+        return false;
+    };
+    slot != 0 && !number.starts_with(['0', '+']) && number.parse::<u16>() == Ok(slot)
+}
+
 /// Map API-set and alias DLL names to the canonical builtin module name that implements them.
 ///
 /// Input may be any case, with or without directory components or a `.dll` suffix.
@@ -55,8 +65,6 @@ pub fn canonical_dll(dll: &str) -> String {
     }
     if n.starts_with("api-ms-win-core-")
         || n.starts_with("api-ms-win-appmodel-")
-        || n == "kernelbase.dll"
-        || n == "psapi.dll"
         || n == "lz32.dll"
     {
         return "kernel32.dll".into();
@@ -108,8 +116,6 @@ pub fn canonical_dll(dll: &str) -> String {
             | "xaudio2_5.dll"
             | "xaudio2_6.dll"
             | "xaudio2_7.dll"
-            | "xaudio2_8.dll"
-            | "xaudio2_9.dll"
     ) {
         return "xaudio2_9redist.dll".into();
     }
@@ -122,16 +128,11 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "vulkan-1.dll" {
         return "vulkan_1.dll".into();
     }
+    // SDKs 33 through 39 have their own legacy spellings and return D3D10
+    // reflection interfaces. The modern entry points start at SDK 40.
     if matches!(
         n.as_str(),
-        "d3dcompiler_33.dll"
-            | "d3dcompiler_34.dll"
-            | "d3dcompiler_35.dll"
-            | "d3dcompiler_36.dll"
-            | "d3dcompiler_37.dll"
-            | "d3dcompiler_38.dll"
-            | "d3dcompiler_39.dll"
-            | "d3dcompiler_40.dll"
+        "d3dcompiler_40.dll"
             | "d3dcompiler_41.dll"
             | "d3dcompiler_42.dll"
             | "d3dcompiler_43.dll"
@@ -178,19 +179,8 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "ffx_fsr3_x64.dll" || n == "ffx_fsr2_api_x64.dll" || n == "amd_fidelityfx_dx12.dll" {
         return "amd_fidelityfx_loader_dx12.dll".into();
     }
-    if n == "wsock32.dll" {
-        return "ws2_32.dll".into();
-    }
     if n == "shfolder.dll" {
         return "shell32.dll".into();
-    }
-    if n == "sfc.dll"
-        || n == "sfc_os.dll"
-        || n == "tbs.dll"
-        || n == "softpub.dll"
-        || n == "mscat32.dll"
-    {
-        return "wintrust.dll".into();
     }
     if n == "cfgmgr32.dll" {
         return "setupapi.dll".into();
@@ -239,19 +229,8 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "sppc.dll" || n == "slwga.dll" {
         return "slc.dll".into();
     }
-    if let Some(ver) = n.strip_prefix("d3dx9_").and_then(|s| s.strip_suffix(".dll")) {
-        if ver.len() == 2 && matches!(ver.parse::<u32>(), Ok(24..=42)) {
-            return "d3dx9_43.dll".into();
-        }
-    }
-    if let Some(ver) = n.strip_prefix("d3dx10_").and_then(|s| s.strip_suffix(".dll")) {
-        if ver.len() == 2 && matches!(ver.parse::<u32>(), Ok(33..=42)) {
-            return "d3dx10_43.dll".into();
-        }
-    }
-    if n == "d3dx11_42.dll" {
-        return "d3dx11_43.dll".into();
-    }
+    // D3DX providers have per-release version checks and export directories.
+    // Only their compatible names are shared through d3dx_forwards.
     if matches!(
         n.as_str(),
         "xactengine2_0.dll"
@@ -301,9 +280,6 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "dplay.dll" {
         return "dplayx.dll".into();
     }
-    if n == "dpnaddr.dll" || n == "dpnlobby.dll" {
-        return "dpnet.dll".into();
-    }
     if matches!(
         n.as_str(),
         "netutils.dll"
@@ -336,9 +312,6 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "icuin.dll" || n == "icuuc.dll" {
         return "icu.dll".into();
     }
-    if n == "odbccu32.dll" {
-        return "odbc32.dll".into();
-    }
     if n == "sqlite3.dll" {
         return "winsqlite3.dll".into();
     }
@@ -351,39 +324,20 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "icmp.dll" {
         return "iphlpapi.dll".into();
     }
-    if matches!(n.as_str(), "atl80.dll" | "atl90.dll" | "atl100.dll") {
-        return "atl110.dll".into();
-    }
     if n == "vccorlib140d.dll" || n == "vccorlib140_app.dll" {
         return "vccorlib140.dll".into();
     }
-    if matches!(
-        n.as_str(),
-        "msvcp60.dll"
-            | "msvcp70.dll"
-            | "msvcp71.dll"
-            | "msvcp80.dll"
-            | "msvcp90.dll"
-            | "msvcp100.dll"
-            | "msvcp110.dll"
-            | "msvcp120.dll"
-            | "msvcp120_app.dll"
-    ) {
-        return "msvcp_win.dll".into();
+    // Separate versioned providers preserve their different object layouts.
+    // Only the Store build forwards to VC12.
+    if n == "msvcp120_app.dll" {
+        return "msvcp120.dll".into();
     }
-    if matches!(
-        n.as_str(),
-        "msvcr70.dll"
-            | "msvcr71.dll"
-            | "msvcr80.dll"
-            | "msvcr90.dll"
-            | "msvcr100.dll"
-            | "msvcr110.dll"
-            | "msvcr120_app.dll"
-            | "msvcr120_clr0400.dll"
-            | "msvcrt40.dll"
-            | "msvcrtd.dll"
-    ) {
+    // These legacy compatibility spellings use the pre-VC8 CRT data
+    // layout. A VC12 __pioinfo entry is 88 bytes instead of 56 bytes.
+    if matches!(n.as_str(), "msvcr70.dll" | "msvcr71.dll" | "msvcrt40.dll" | "msvcrtd.dll") {
+        return "msvcrt.dll".into();
+    }
+    if matches!(n.as_str(), "msvcr120_app.dll" | "msvcr120_clr0400.dll") {
         return "msvcr120.dll".into();
     }
     if n == "msvcrt20.dll" {
@@ -858,6 +812,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinal_keys_require_the_matching_slot_and_canonical_decimal() {
+        assert!(ordinal_only_key("#179", Some(179)));
+        assert!(!ordinal_only_key("#179", None));
+        assert!(!ordinal_only_key("#179", Some(178)));
+        assert!(!ordinal_only_key("#0", Some(0)));
+        for spelling in ["179", "#0179", "#+179", "#179x", "#", "#65536"] {
+            assert!(!ordinal_only_key(spelling, Some(179)));
+        }
+    }
+
+    #[test]
     fn canonical_dll_parity() {
         // API sets & Windows core forwarders
         assert_eq!(canonical_dll("api-ms-win-crt-runtime-l1-1-0.dll"), "ucrtbase.dll");
@@ -874,8 +839,8 @@ mod tests {
         assert_eq!(canonical_dll("api-ms-win-downlevel-shlwapi-l2-1-0"), "shcore.dll");
         assert_eq!(canonical_dll("api-ms-win-core-synch-l1-2-0.dll"), "kernel32.dll");
         assert_eq!(canonical_dll("api-ms-win-appmodel-runtime-l1-1-0.dll"), "kernel32.dll");
-        assert_eq!(canonical_dll("KernelBase.dll"), "kernel32.dll");
-        assert_eq!(canonical_dll("PSAPI.DLL"), "kernel32.dll");
+        assert_eq!(canonical_dll("KernelBase.dll"), "kernelbase.dll");
+        assert_eq!(canonical_dll("PSAPI.DLL"), "psapi.dll");
         assert_eq!(canonical_dll("ext-ms-win-ntuser-window-l1-1-0.dll"), "user32.dll");
         assert_eq!(canonical_dll("ext-ms-win-ntuser-window-l99-1-0.dll"), "ext-ms-win-ntuser-window-l99-1-0.dll");
         assert_eq!(canonical_dll("api-ms-win-devices-config-l1-1-1.dll"), "setupapi.dll");
@@ -890,6 +855,10 @@ mod tests {
         assert_eq!(canonical_dll("xinput1_3.dll"), "xinput1_3.dll");
         assert_eq!(canonical_dll("xinput9_1_0.dll"), "xinput9_1_0.dll");
         assert_eq!(canonical_dll("xaudio2_7.dll"), "xaudio2_9redist.dll");
+        // These DLLs share handlers but have distinct ordinal tables.
+        for dll in ["xaudio2_8.dll", "xaudio2_9.dll", "wsock32.dll", "odbccu32.dll"] {
+            assert_eq!(canonical_dll(&dll.to_ascii_uppercase()), dll);
+        }
         assert_eq!(canonical_dll("MediaDecoders.WindowsDesktop.dll"), "mediadecoders_windowsdesktop.dll");
         assert_eq!(canonical_dll("cohtml.WindowsDesktop.dll"), "cohtml_windowsdesktop.dll");
         assert_eq!(canonical_dll("vulkan-1.dll"), "vulkan_1.dll");
@@ -909,11 +878,10 @@ mod tests {
         assert_eq!(canonical_dll("tbb12.dll"), "tbbmalloc.dll");
         assert_eq!(canonical_dll("libzstd.dll"), "zstd.dll");
         assert_eq!(canonical_dll("ffx_fsr3_x64.dll"), "amd_fidelityfx_loader_dx12.dll");
-        assert_eq!(canonical_dll("wsock32.dll"), "ws2_32.dll");
         assert_eq!(canonical_dll("shlwapi.dll"), "shlwapi.dll");
         assert_eq!(canonical_dll("comctl32.dll"), "comctl32.dll");
         assert_eq!(canonical_dll("ext-ms-win-shell-comctl32-da-l1-1-0"), "comctl32.dll");
-        assert_eq!(canonical_dll("sfc_os.dll"), "wintrust.dll");
+        assert_eq!(canonical_dll("ext-ms-win-wrp-sfc-l1-1-0"), "sfc.dll");
         assert_eq!(canonical_dll("wininet.dll"), "wininet.dll");
         assert_eq!(canonical_dll("userenv.dll"), "userenv.dll");
         assert_eq!(canonical_dll("sspicli.dll"), "secur32.dll");
@@ -933,13 +901,18 @@ mod tests {
         assert_eq!(canonical_dll("sppc.dll"), "slc.dll");
         assert_eq!(canonical_dll("slwga.dll"), "slc.dll");
         for ver in 24..=42 {
-            assert_eq!(canonical_dll(&format!("d3dx9_{ver}.dll")), "d3dx9_43.dll");
+            assert_eq!(canonical_dll(&format!("D3DX9_{ver}")), format!("d3dx9_{ver}.dll"));
         }
         for ver in 33..=42 {
-            assert_eq!(canonical_dll(&format!("d3dx10_{ver}.dll")), "d3dx10_43.dll");
+            assert_eq!(canonical_dll(&format!("d3dx10_{ver}.dll")), format!("d3dx10_{ver}.dll"));
+        }
+        for ver in 33..=39 {
+            assert_eq!(canonical_dll(&format!("D3DCompiler_{ver}")), format!("d3dcompiler_{ver}.dll"));
+        }
+        for ver in 40..=42 {
             assert_eq!(canonical_dll(&format!("d3dcompiler_{ver}.dll")), "d3dcompiler_47.dll");
         }
-        assert_eq!(canonical_dll("d3dx11_42.dll"), "d3dx11_43.dll");
+        assert_eq!(canonical_dll("d3dx11_42.dll"), "d3dx11_42.dll");
         for ver in 0..=10 {
             assert_eq!(canonical_dll(&format!("xactengine2_{ver}.dll")), "xactengine3_7.dll");
         }
@@ -956,8 +929,8 @@ mod tests {
         assert_eq!(canonical_dll("msvcp140_atomic_waitd.dll"), "msvcp140_atomic_wait.dll");
         assert_eq!(canonical_dll("concrt140d.dll"), "concrt140.dll");
         assert_eq!(canonical_dll("dplay.dll"), "dplayx.dll");
-        assert_eq!(canonical_dll("dpnaddr.dll"), "dpnet.dll");
-        assert_eq!(canonical_dll("dpnlobby.dll"), "dpnet.dll");
+        assert_eq!(canonical_dll("DpnAddr.dll"), "dpnaddr.dll");
+        assert_eq!(canonical_dll("DpnLobby.dll"), "dpnlobby.dll");
         for net in ["netutils.dll", "wkscli.dll", "srvcli.dll", "samcli.dll", "logoncli.dll", "davclnt.dll"] {
             assert_eq!(canonical_dll(net), "netapi32.dll");
         }
@@ -976,11 +949,13 @@ mod tests {
         assert_eq!(canonical_dll("bcp47mrm.dll"), "bcp47langs.dll");
         assert_eq!(canonical_dll("cryptdll.dll"), "advapi32.dll");
         assert_eq!(canonical_dll("rsabase.dll"), "rsaenh.dll");
-        assert_eq!(canonical_dll("softpub.dll"), "wintrust.dll");
-        assert_eq!(canonical_dll("mscat32.dll"), "wintrust.dll");
+        // These providers have different ordinal spaces even where their
+        // implementations share WinTrust routines.
+        for dll in ["softpub.dll", "mscat32.dll", "sfc.dll", "sfc_os.dll", "tbs.dll", "wintrust.dll"] {
+            assert_eq!(canonical_dll(dll), dll);
+        }
         assert_eq!(canonical_dll("icuin.dll"), "icu.dll");
         assert_eq!(canonical_dll("icuuc.dll"), "icu.dll");
-        assert_eq!(canonical_dll("odbccu32.dll"), "odbc32.dll");
         assert_eq!(canonical_dll("sqlite3.dll"), "winsqlite3.dll");
         assert_eq!(canonical_dll("msado28.dll"), "msado15.dll");
         assert_eq!(canonical_dll("msado60.dll"), "msado15.dll");
@@ -988,7 +963,7 @@ mod tests {
         assert_eq!(canonical_dll("wbemcore.dll"), "wbemprox.dll");
         assert_eq!(canonical_dll("icmp.dll"), "iphlpapi.dll");
         for atl in ["atl80.dll", "atl90.dll", "atl100.dll"] {
-            assert_eq!(canonical_dll(atl), "atl110.dll");
+            assert_eq!(canonical_dll(atl), atl);
         }
         assert_eq!(canonical_dll("vccorlib140d.dll"), "vccorlib140.dll");
         assert_eq!(canonical_dll("vccorlib140_app.dll"), "vccorlib140.dll");
@@ -1001,22 +976,17 @@ mod tests {
             "msvcp100.dll",
             "msvcp110.dll",
             "msvcp120.dll",
-            "msvcp120_app.dll",
         ] {
-            assert_eq!(canonical_dll(msvcp), "msvcp_win.dll");
+            assert_eq!(canonical_dll(msvcp), msvcp);
         }
-        for msvcr in [
-            "msvcr70.dll",
-            "msvcr71.dll",
-            "msvcr80.dll",
-            "msvcr90.dll",
-            "msvcr100.dll",
-            "msvcr110.dll",
-            "msvcr120_app.dll",
-            "msvcr120_clr0400.dll",
-            "msvcrt40.dll",
-            "msvcrtd.dll",
-        ] {
+        assert_eq!(canonical_dll("msvcp120_app.dll"), "msvcp120.dll");
+        for msvcr in ["msvcr80.dll", "msvcr90.dll", "msvcr100.dll", "msvcr110.dll"] {
+            assert_eq!(canonical_dll(msvcr), msvcr);
+        }
+        for msvcr in ["msvcr70.dll", "msvcr71.dll", "msvcrt40.dll", "msvcrtd.dll"] {
+            assert_eq!(canonical_dll(msvcr), "msvcrt.dll");
+        }
+        for msvcr in ["msvcr120_app.dll", "msvcr120_clr0400.dll"] {
             assert_eq!(canonical_dll(msvcr), "msvcr120.dll");
         }
         assert_eq!(canonical_dll("msvcrt20.dll"), "crtdll.dll");
@@ -1245,7 +1215,9 @@ mod tests {
             "dmstyle.dll",
             "dswave.dll",
             "dplayx.dll",
+            "dpnaddr.dll",
             "dpnet.dll",
+            "dpnlobby.dll",
             "dpnhpast.dll",
             "dpnhupnp.dll",
             "dpvoice.dll",

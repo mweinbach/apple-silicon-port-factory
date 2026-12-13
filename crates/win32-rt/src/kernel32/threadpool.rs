@@ -13,12 +13,19 @@
 // 2014-2016 Sebastian Lackner) and dlls/{kernel32,kernelbase}/sync.c
 // (Copyright 1998 Alexandre Julliard). Adapted portions LGPL-2.1-or-later.
 mod cleanup;
+mod objects;
+mod scheduler;
+use scheduler::Route;
+pub(crate) use scheduler::{pin_pool, pool_stack_info};
 use cleanup::{Kind, Membership};
+use objects::{GROUPS, IOS, SIMPLE, TIMERS, WAITS, WORKS};
+pub(crate) use objects::{pin_cleanup_group, pin_timer, pin_wait, pin_work};
+use super::memory;
 use crate::handles;
 use crate::thread;
 use crate::types::*;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -34,128 +41,9 @@ type Job = Box<dyn FnOnce() + Send>;
 const MAX_POOL_WORKERS: usize = 32;
 const OVERFLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct PoolInner {
-    q: VecDeque<(usize, Job)>,
-    total_workers: usize,
-    idle_workers: usize,
-    min_workers: usize,
-}
-
-struct Pool {
-    state: Mutex<PoolInner>,
-    cv: Condvar,
-}
-
-fn spawn_pool_worker(p: &'static Pool) -> std::io::Result<()> {
-    let body: Box<dyn FnOnce() -> u32 + Send> = Box::new(move || loop {
-        let job = {
-            let mut st = p.state.lock().unwrap();
-            loop {
-                if let Some((_, j)) = st.q.pop_front() {
-                    break Some(j);
-                }
-                st.idle_workers += 1;
-                if st.total_workers > st.min_workers {
-                    let (guard, timeout) = p.cv.wait_timeout(st, OVERFLOW_IDLE_TIMEOUT).unwrap();
-                    st = guard;
-                    st.idle_workers -= 1;
-                    if timeout.timed_out() && st.q.is_empty() && st.total_workers > st.min_workers {
-                        st.total_workers -= 1;
-                        break None;
-                    }
-                } else {
-                    st = p.cv.wait(st).unwrap();
-                    st.idle_workers -= 1;
-                }
-            }
-        };
-        match job {
-            Some(j) => j(),
-            None => return 0,
-        }
-    });
-    thread::spawn(body, 256 * 1024, false, false).map(|_| ())
-}
-
-fn pool() -> &'static Pool {
-    static P: OnceLock<&'static Pool> = OnceLock::new();
-    P.get_or_init(|| {
-        let min_workers = crate::process::num_cpus().clamp(2, 8) as usize;
-        let p: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(PoolInner {
-                q: VecDeque::new(),
-                total_workers: min_workers,
-                idle_workers: 0,
-                min_workers,
-            }),
-            cv: Condvar::new(),
-        }));
-        for _ in 0..min_workers {
-            if let Err(e) = spawn_pool_worker(p) {
-                log::error!("thread pool: cannot spawn worker: {e}");
-                let mut st = p.state.lock().unwrap();
-                st.total_workers = st.total_workers.saturating_sub(1);
-            }
-        }
-        p
-    })
-}
-
-fn maybe_spawn_overflow(p: &'static Pool) {
-    let should_spawn = {
-        let mut st = p.state.lock().unwrap();
-        if st.idle_workers == 0 && st.total_workers < MAX_POOL_WORKERS {
-            st.total_workers += 1;
-            true
-        } else {
-            false
-        }
-    };
-    if should_spawn {
-        if let Err(e) = spawn_pool_worker(p) {
-            log::error!("thread pool: cannot spawn overflow worker: {e}");
-            let mut st = p.state.lock().unwrap();
-            st.total_workers = st.total_workers.saturating_sub(1);
-        }
-    }
-}
-
-pub(crate) fn submit(job: Job) { submit_for(0, job); }
-
-fn cancel_queued(owner: usize, pending: &Pending) -> usize {
-    let mut queue = pool().state.lock().unwrap();
-    let before = queue.q.len();
-    queue.q.retain(|(key, _)| *key != owner);
-    let removed = before - queue.q.len();
-    drop(queue);
-    if removed != 0 { pending.sub(removed); }
-    removed
-}
-
-fn submit_for(owner: usize, job: Job) {
-    enqueue(owner, job, || {});
-}
-
-fn enqueue(owner: usize, job: Job, on_enqueue: impl FnOnce()) {
-    let p = pool();
-    let should_spawn = {
-        let mut st = p.state.lock().unwrap();
-        // Publish automatic cleanup membership atomically with admission to the queue.
-        on_enqueue();
-        st.q.push_back((owner, job));
-        let need_overflow = st.q.len() > st.idle_workers && st.total_workers < MAX_POOL_WORKERS;
-        if need_overflow {
-            st.total_workers += 1;
-        }
-        p.cv.notify_one();
-        need_overflow
-    };
-    if should_spawn {
-        if let Err(e) = spawn_pool_worker(p) {
-            log::error!("thread pool: cannot spawn overflow worker: {e}");
-            let mut st = p.state.lock().unwrap();
-            st.total_workers = st.total_workers.saturating_sub(1);
-        }
+pub(crate) fn submit(job: Job) {
+    if !Route::default().enqueue(0, job, || true) {
+        log::error!("thread pool: no workers available for internal callback");
     }
 }
 
@@ -163,10 +51,48 @@ fn enqueue(owner: usize, job: Job, on_enqueue: impl FnOnce()) {
 // Callback instance (SetEventWhenCallbackReturns)
 // ---------------------------------------------------------------------------
 
+// A disassociated callback stops blocking ordinary waits. Cleanup groups
+// continue to own it until execution and return actions have finished.
+enum CallbackOwner {
+    Work(Arc<TpWork>),
+    Timer(Arc<TpTimer>),
+    Wait(Arc<TpWait>),
+    Io(Arc<TpIo>),
+}
+
+impl CallbackOwner {
+    fn environment(&self) -> (&Membership, SendPtr) {
+        match self {
+            Self::Work(w) => (&w.membership, w.ctx),
+            Self::Timer(t) => (&t.membership, t.ctx),
+            Self::Wait(w) => (&w.membership, w.ctx),
+            Self::Io(io) => (&io.membership, io.ctx),
+        }
+    }
+
+    fn disassociate(&self) {
+        match self {
+            Self::Work(w) => w.pending.disassociate(),
+            Self::Timer(t) => t.pending.disassociate(),
+            Self::Wait(w) => w.pending.disassociate(),
+            Self::Io(io) => {
+                let mut state = io.state.lock().unwrap();
+                state.disassociated += 1;
+                if state.associated_idle() {
+                    io.cv.notify_all();
+                }
+            }
+        }
+    }
+}
+
 // A callback instance is an opaque, transient token. Only compare a guest
 // token to this thread's live instance, never dereference an untrusted token.
 #[derive(Default)]
 struct CallbackInstance {
+    owner: Option<CallbackOwner>,
+    disassociated: bool,
+    may_run_long: bool,
     critical_section: *mut crate::sync::CriticalSection,
     mutex: HANDLE,
     semaphore: HANDLE,
@@ -216,12 +142,28 @@ impl Drop for CallbackInstanceGuard {
     }
 }
 
-unsafe fn with_callback_instance<F: FnOnce(*mut c_void)>(f: F) {
-    let mut instance = CallbackInstance::default();
+unsafe fn with_pool_callback<F: FnOnce(*mut c_void)>(owner: Option<CallbackOwner>, f: F) -> bool {
+    let (may_run_long, finalizer, context) = owner.as_ref().map_or((false, 0, 0), |object| {
+        let (env, ctx) = object.environment();
+        if env.long_function {
+            // The hint is advisory. Never drop a queued callback if the
+            // configured pool maximum leaves no room for a spare worker.
+            let _ = env.route.may_run_long();
+        }
+        (env.long_function, env.finalizer, ctx.0 as u64)
+    });
+    let mut instance = CallbackInstance { owner, may_run_long, ..Default::default() };
     let inst = std::ptr::addr_of_mut!(instance);
     let prev = CURRENT_CB_INST.with(|c| c.replace(inst));
-    let _guard = CallbackInstanceGuard { inst, prev };
+    let guard = CallbackInstanceGuard { inst, prev };
     f(inst.cast());
+    // The same callback instance remains active in the finalizer. It can
+    // still register return actions before the guard performs them.
+    if finalizer != 0 {
+        invoke_callback(finalizer, [inst as u64, context, 0, 0]);
+    }
+    drop(guard);
+    instance.disassociated
 }
 
 fn on_callback_return(inst: *mut c_void, register: impl FnOnce(&mut CallbackInstance)) {
@@ -238,37 +180,80 @@ fn on_callback_return(inst: *mut c_void, register: impl FnOnce(&mut CallbackInst
 /// Count submitted and running callbacks. Legacy asynchronous teardown can
 /// associate a single event with the last callback, without blocking a worker.
 struct Pending {
-    state: Mutex<(usize, Option<Arc<handles::Event>>)>,
+    state: Mutex<PendingState>,
     cv: Condvar,
+    // Only an explicit cancellation invalidates a producer's outstanding
+    // queue reservation. Rearming or disarming a wait/timer affects future
+    // firings, without discarding a callback already made ready.
+    cancel_epoch: AtomicU64,
 }
+
+#[derive(Default)]
+struct PendingState {
+    total: usize,
+    disassociated: usize,
+    event: Option<Arc<handles::Event>>,
+}
+
 impl Pending {
     fn new() -> Self {
         Pending {
-            state: Mutex::new((0, None)),
+            state: Mutex::new(PendingState::default()),
             cv: Condvar::new(),
+            cancel_epoch: AtomicU64::new(0),
         }
     }
     fn inc(&self) {
-        self.state.lock().unwrap().0 += 1;
+        self.state.lock().unwrap().total += 1;
+    }
+    fn reserve(&self) -> u64 {
+        let epoch = self.cancel_epoch.load(Ordering::Acquire);
+        self.inc();
+        epoch
+    }
+    fn accepts(&self, epoch: u64) -> bool {
+        self.cancel_epoch.load(Ordering::Acquire) == epoch
+    }
+    fn cancel_reservations(&self) {
+        self.cancel_epoch.fetch_add(1, Ordering::AcqRel);
     }
     fn dec(&self) {
         self.sub(1);
     }
     fn sub(&self, count: usize) {
+        self.finish(count, false);
+    }
+    fn disassociate(&self) {
         let mut state = self.state.lock().unwrap();
-        state.0 -= count;
-        if state.0 == 0 {
-            let event = state.1.take();
+        state.disassociated += 1;
+        if state.total == state.disassociated {
             self.cv.notify_all();
+        }
+    }
+    fn finish(&self, count: usize, disassociated: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.total -= count;
+        state.disassociated -= usize::from(disassociated);
+        if state.total == state.disassociated {
+            self.cv.notify_all();
+        }
+        if state.total == 0 {
+            let event = state.event.take();
             drop(state);
             if let Some(event) = event {
                 event.set();
             }
         }
     }
+    fn wait_associated(&self) {
+        let mut state = self.state.lock().unwrap();
+        while state.total != state.disassociated {
+            state = self.cv.wait(state).unwrap();
+        }
+    }
     fn wait_zero(&self) {
         let mut state = self.state.lock().unwrap();
-        while state.0 > 0 {
+        while state.total > 0 {
             state = self.cv.wait(state).unwrap();
         }
     }
@@ -284,8 +269,8 @@ impl Pending {
             Completion::Asynchronous(event) => event,
         };
         let mut state = self.state.lock().unwrap();
-        if state.0 != 0 {
-            state.1 = event;
+        if state.total != 0 {
+            state.event = event;
             drop(state);
             return legacy_error(err::ERROR_IO_PENDING);
         }
@@ -321,100 +306,206 @@ struct SendPtr(*mut c_void);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 
-unsafe fn clone_arc_from_raw<T>(ptr: *const T) -> Arc<T> {
-    Arc::increment_strong_count(ptr);
-    Arc::from_raw(ptr)
-}
-
 // ---------------------------------------------------------------------------
 // Work
 // ---------------------------------------------------------------------------
 
+// Runtime-owned adapters are typed Rust functions, never values obtained
+// from a guest. Keep that distinction through dispatch so the public APIs
+// can reject arbitrary host addresses even when a dispatcher is installed.
+#[derive(Clone, Copy)]
+enum WorkerCallback {
+    Guest(usize),
+    Internal(WorkCb),
+}
+
+impl WorkerCallback {
+    unsafe fn invoke(self, instance: HANDLE, context: HANDLE, object: HANDLE) {
+        match self {
+            Self::Internal(cb) => cb(instance, context, object),
+            Self::Guest(address) => invoke_callback(
+                address, [instance as u64, context as u64, object as u64, 0],
+            ),
+        }
+    }
+}
+
 pub struct TpWork {
-    cb: usize,
+    cb: WorkerCallback,
     ctx: SendPtr,
     pending: Pending,
     membership: Membership,
 }
 
+pub(crate) fn valid_callback(address: usize) -> bool {
+    address != 0 && cleanup::valid_environment_callback(address)
+}
+
+// A callback queued without RaceDll may outlive the image that registered
+// it. Recheck immediately before dispatch, after all pool locks are released.
+// Retiring the job still releases its pending count and deferred actions.
+unsafe fn invoke_callback(address: usize, [a, b, c, d]: [u64; 4]) {
+    if valid_callback(address) {
+        crate::call_guest8(address, a, b, c, d, 0, 0, 0, 0);
+    } else {
+        log::warn!("threadpool callback is no longer executable");
+    }
+}
+
+fn check_callback(address: usize) -> bool {
+    if valid_callback(address) {
+        return true;
+    }
+    crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+    false
+}
+
 pub unsafe extern "win64" fn CreateThreadpoolWork(cb: WorkCb, ctx: *mut c_void, env: *mut c_void) -> *mut TpWork {
+    if !check_callback(cb as usize) {
+        return std::ptr::null_mut();
+    }
+    let Some(membership) = Membership::from_env(env) else {
+        return std::ptr::null_mut();
+    };
+    publish_work(WorkerCallback::Guest(cb as usize), ctx, membership)
+}
+
+/// Only for statically supplied internal callbacks, never a guest function
+/// pointer. The caller keeps the context alive until callbacks are drained.
+pub(crate) unsafe fn create_host_work(cb: WorkCb, ctx: *mut c_void) -> *mut TpWork {
+    publish_work(WorkerCallback::Internal(cb), ctx, Membership::default())
+}
+
+fn publish_work(cb: WorkerCallback, ctx: *mut c_void, membership: Membership) -> *mut TpWork {
     let work = Arc::new(TpWork {
-        cb: cb as usize,
+        cb,
         ctx: SendPtr(ctx),
         pending: Pending::new(),
-        membership: Membership::from_env(env),
+        membership,
     });
     // Publish the guest's reference before the group can drain it.
-    let ptr = Arc::into_raw(work.clone()) as *mut TpWork;
+    let ptr = WORKS.publish(&work);
     work.membership.register(ptr as usize, Kind::Work, work.ctx);
     ptr
 }
 
-unsafe fn enqueue_work(arc: Arc<TpWork>, automatic: bool) {
+unsafe fn enqueue_work(arc: Arc<TpWork>, automatic: bool) -> bool {
     let addr = Arc::as_ptr(&arc) as usize;
     let work = Arc::clone(&arc);
     let job = Box::new(move || {
-        with_callback_instance(|inst| {
-            let handle = if automatic { 0 } else { addr as u64 };
-            crate::call_guest8(work.cb, inst as u64, work.ctx.0 as u64, handle, 0, 0, 0, 0, 0);
+        let detached = with_pool_callback(Some(CallbackOwner::Work(work.clone())), |inst| {
+            let handle = if automatic { std::ptr::null_mut() } else { addr as HANDLE };
+            work.cb.invoke(inst, work.ctx.0, handle);
         });
-        if automatic && work.membership.take(addr) {
-            drop(Arc::from_raw(addr as *const TpWork));
-        }
-        work.pending.dec();
-    });
-    enqueue(addr, job, || {
         if automatic {
-            let ptr = Arc::into_raw(arc.clone());
+            SIMPLE.close(addr as *mut TpWork, |w| &w.membership);
+        }
+        work.pending.finish(1, detached);
+    });
+    let added = arc.membership.route.enqueue(addr, job, || {
+        if automatic {
+            let ptr = SIMPLE.publish(&arc);
             arc.membership.register(ptr as usize, Kind::Simple, arc.ctx);
+            true
+        } else {
+            !arc.membership.is_closing()
         }
     });
+    if !added {
+        arc.pending.dec();
+    }
+    added
 }
 
 pub unsafe extern "win64" fn SubmitThreadpoolWork(w: *mut TpWork) {
-    if !w.is_null() {
-        let work = clone_arc_from_raw(w);
+    if let Some(work) = pin_work(w) {
         work.pending.inc();
-        if work.membership.is_closing() {
-            work.pending.dec();
-        } else {
-            enqueue_work(work, false);
-        }
+        enqueue_work(work, false);
     }
 }
 
 pub unsafe extern "win64" fn WaitForThreadpoolWorkCallbacks(w: *mut TpWork, cancel: BOOL) {
-    if !w.is_null() {
+    if let Some(work) = pin_work(w) {
         if cancel != 0 {
-            cancel_queued(w as usize, &(*w).pending);
+            work.membership.route.cancel(w as usize, &work.pending);
         }
-        (*w).pending.wait_zero();
+        work.pending.wait_associated();
     }
 }
 
 pub unsafe extern "win64" fn CloseThreadpoolWork(w: *mut TpWork) {
-    if !w.is_null() && (*w).membership.take(w as usize) {
-        drop(Arc::from_raw(w));
-    }
+    WORKS.close(w, |work| &work.membership);
 }
 
 pub unsafe extern "win64" fn TrySubmitThreadpoolCallback(cb: SimpleCb, ctx: *mut c_void, env: *mut c_void) -> BOOL {
-    let work = Arc::new(TpWork { cb: cb as usize, ctx: SendPtr(ctx), pending: Pending::new(), membership: Membership::from_env(env) });
+    if !check_callback(cb as usize) {
+        return FALSE;
+    }
+    let Some(membership) = Membership::from_env(env) else { return FALSE };
+    let work = Arc::new(TpWork {
+        cb: WorkerCallback::Guest(cb as usize),
+        ctx: SendPtr(ctx),
+        pending: Pending::new(),
+        membership,
+    });
     work.pending.inc();
-    enqueue_work(work, true);
+    if !enqueue_work(work, true) {
+        return legacy_error(err::ERROR_NOT_ENOUGH_MEMORY);
+    }
     TRUE
 }
 
-pub unsafe extern "win64" fn QueueUserWorkItem(f: StartRoutine, ctx: *mut c_void, _flags: u32) -> BOOL {
+const WT_EXECUTEONLYONCE: u32 = 0x08;
+const WT_EXECUTELONGFUNCTION: u32 = 0x10;
+
+// Microsoft Learn, QueueUserWorkItem, CreateTimerQueueTimer and
+// RegisterWaitForSingleObject. Since Vista the 0x01 I/O-thread hint is
+// explicitly unused. Never silently execute an impersonating, persistent
+// or dedicated-thread request on an ordinary process-token worker.
+fn legacy_flags(api: &str, flags: u32, permit_once: bool) -> bool {
+    if flags & 0xfe00 != 0 || (!permit_once && flags & WT_EXECUTEONLYONCE != 0) {
+        legacy_error(err::ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if flags & !(1 | WT_EXECUTELONGFUNCTION | WT_EXECUTEONLYONCE) != 0 {
+        log::warn!("{api} unsupported thread or token flags {flags:#x}");
+        legacy_error(err::ERROR_NOT_SUPPORTED);
+        return false;
+    }
+    true
+}
+
+/// Internal clients can hold a module reference for the duration of a
+/// work item without exposing a host-only trampoline to the guest.
+pub(crate) fn queue_user_work(flags: u32, job: impl FnOnce() + Send + 'static) -> BOOL {
+    if !legacy_flags("QueueUserWorkItem", flags, false) {
+        return FALSE;
+    }
+    let route = Route::default();
+    let added = route.enqueue(0, Box::new(move || {
+        if flags & WT_EXECUTELONGFUNCTION != 0 {
+            let _ = Route::default().may_run_long();
+        }
+        job();
+    }), || true);
+    if !added {
+        return legacy_error(err::ERROR_NOT_ENOUGH_MEMORY);
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn QueueUserWorkItem(f: StartRoutine, ctx: *mut c_void, flags: u32) -> BOOL {
     let f_addr = f as usize;
+    if !check_callback(f_addr) {
+        return FALSE;
+    }
     let c = SendPtr(ctx);
-    submit(Box::new(move || {
+    queue_user_work(flags, move || {
         let c = c;
         unsafe {
-            crate::call_guest8(f_addr, c.0 as u64, 0, 0, 0, 0, 0, 0, 0);
+            invoke_callback(f_addr, [c.0 as u64, 0, 0, 0]);
         }
-    }));
-    TRUE
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -423,11 +514,12 @@ pub unsafe extern "win64" fn QueueUserWorkItem(f: StartRoutine, ctx: *mut c_void
 
 pub struct TpTimer {
     membership: Membership,
-    cb: WorkCb,
+    cb: WorkerCallback,
     ctx: SendPtr,
     pending: Pending,
     generation: AtomicU64,
-    /// (period_ms, armed)
+    /// (period_ms, set). Modern one-shot timers remain set after expiry.
+    /// Legacy timers need the actual armed state for RtlUpdateTimer.
     state: Mutex<(u32, bool)>,
     legacy: Option<Arc<LegacyTimerCtx>>,
 }
@@ -492,6 +584,7 @@ fn timers() -> &'static TimerQueue {
 }
 
 fn fire_timer(tq: &TimerQueue, e: TimerEntry) {
+    let reservation;
     let next_due = {
         let mut st = e.timer.state.lock().unwrap();
         if !st.1 || e.timer.generation.load(Ordering::Acquire) != e.generation {
@@ -500,7 +593,7 @@ fn fire_timer(tq: &TimerQueue, e: TimerEntry) {
         // Register the in-flight firing under `e.timer.state` BEFORE releasing the lock so
         // `CloseThreadpoolCleanupGroupMembers` / `WaitForThreadpoolTimerCallbacks` cannot
         // disarm the timer and observe `pending == 0` while this firing is being submitted.
-        e.timer.pending.inc();
+        reservation = e.timer.pending.reserve();
         if let Some(ctx) = &e.timer.legacy {
             if let Some(pending) = &ctx.queue_pending {
                 pending.inc();
@@ -510,32 +603,37 @@ fn fire_timer(tq: &TimerQueue, e: TimerEntry) {
         if period > 0 {
             Some((e.due + Duration::from_millis(period as u64)).max(Instant::now()))
         } else {
-            st.1 = false;
+            if e.timer.legacy.is_some() {
+                st.1 = false;
+            }
             None
         }
     };
     let t_arc = Arc::clone(&e.timer);
     let raw = Arc::as_ptr(&t_arc) as u64;
     let gen = e.generation;
-    submit_for(raw as usize, Box::new(move || {
-        if t_arc.generation.load(Ordering::Acquire) == gen {
+    let added = e.timer.membership.route.enqueue(raw as usize, Box::new(move || {
+        let mut detached = false;
+        if t_arc.legacy.is_none() || t_arc.generation.load(Ordering::Acquire) == gen {
             unsafe {
-                with_callback_instance(|inst| {
-                    if t_arc.legacy.is_some() {
-                        (t_arc.cb)(inst, t_arc.ctx.0, raw as *mut c_void);
-                    } else {
-                        crate::call_guest8(t_arc.cb as usize, inst as u64, t_arc.ctx.0 as u64, raw, 0, 0, 0, 0, 0);
-                    }
+                detached = with_pool_callback(Some(CallbackOwner::Timer(t_arc.clone())), |inst| {
+                    t_arc.cb.invoke(inst, t_arc.ctx.0, raw as HANDLE);
                 });
             }
         }
-        t_arc.pending.dec();
+        t_arc.pending.finish(1, detached);
         if let Some(ctx) = &t_arc.legacy {
             if let Some(pending) = &ctx.queue_pending {
                 pending.dec();
             }
         }
-    }));
+    }), || e.timer.pending.accepts(reservation));
+    if !added {
+        e.timer.pending.dec();
+        if let Some(pending) = e.timer.legacy.as_ref().and_then(|ctx| ctx.queue_pending.as_ref()) {
+            pending.dec();
+        }
+    }
     if let Some(due) = next_due {
         let state = e.timer.state.lock().unwrap();
         if state.1 && e.timer.generation.load(Ordering::Acquire) == e.generation {
@@ -544,8 +642,8 @@ fn fire_timer(tq: &TimerQueue, e: TimerEntry) {
     }
 }
 
-fn create_timer_inner(cb: WorkCb, ctx: *mut c_void, membership: Membership, legacy: Option<Arc<LegacyTimerCtx>>) -> *mut TpTimer {
-    let obj = Arc::new(TpTimer {
+fn create_timer_inner(cb: WorkerCallback, ctx: *mut c_void, membership: Membership, legacy: Option<Arc<LegacyTimerCtx>>) -> Arc<TpTimer> {
+    Arc::new(TpTimer {
         membership,
         cb,
         ctx: SendPtr(ctx),
@@ -553,14 +651,30 @@ fn create_timer_inner(cb: WorkCb, ctx: *mut c_void, membership: Membership, lega
         generation: AtomicU64::new(0),
         state: Mutex::new((0, false)),
         legacy,
-    });
-    let ptr = Arc::into_raw(obj.clone()) as *mut TpTimer;
-    obj.membership.register(ptr as usize, Kind::Timer, obj.ctx);
-    ptr
+    })
 }
 
 pub unsafe extern "win64" fn CreateThreadpoolTimer(cb: WorkCb, ctx: *mut c_void, env: *mut c_void) -> *mut TpTimer {
-    create_timer_inner(cb, ctx, Membership::from_env(env), None)
+    if !check_callback(cb as usize) {
+        return std::ptr::null_mut();
+    }
+    let Some(membership) = Membership::from_env(env) else {
+        return std::ptr::null_mut();
+    };
+    publish_timer(WorkerCallback::Guest(cb as usize), ctx, membership)
+}
+
+/// Internal Rust callbacks only. The same lifetime and cancellation rules
+/// as CreateThreadpoolTimer apply to the context and the returned timer.
+pub(crate) unsafe fn create_host_timer(cb: WorkCb, ctx: *mut c_void) -> *mut TpTimer {
+    publish_timer(WorkerCallback::Internal(cb), ctx, Membership::default())
+}
+
+fn publish_timer(cb: WorkerCallback, ctx: *mut c_void, membership: Membership) -> *mut TpTimer {
+    let obj = create_timer_inner(cb, ctx, membership, None);
+    let ptr = TIMERS.publish(&obj);
+    obj.membership.register(ptr as usize, Kind::Timer, obj.ctx);
+    ptr
 }
 
 /// `due`: FILETIME; negative = relative 100ns, positive = absolute UTC; NULL = cancel.
@@ -568,7 +682,7 @@ pub unsafe extern "win64" fn SetThreadpoolTimer(t: *mut TpTimer, due: *const FIL
     SetThreadpoolTimerEx(t, due, period, window);
 }
 
-/// Return the previous armed state, captured under the same lock that
+/// Return the previous set state, captured under the same lock that
 /// replaces the deadline. A concurrent rearm must never lose the newer entry.
 pub unsafe extern "win64" fn SetThreadpoolTimerEx(
     t: *mut TpTimer,
@@ -576,12 +690,24 @@ pub unsafe extern "win64" fn SetThreadpoolTimerEx(
     period: u32,
     _window: u32,
 ) -> BOOL {
-    if t.is_null() {
-        return FALSE;
+    let Some(timer) = pin_timer(t) else { return FALSE };
+    let Ok(time) = read_deadline(due) else { return FALSE };
+    let immediate = time.is_some_and(|t| t.to_u64() == 0);
+    set_timer_deadline(&timer, time.map(filetime_deadline), period, false, immediate) as BOOL
+}
+
+unsafe fn read_deadline(input: *const FILETIME) -> Result<Option<FILETIME>, ()> {
+    if input.is_null() {
+        return Ok(None);
     }
-    let timer = clone_arc_from_raw(t);
-    let next = (!due.is_null()).then(|| filetime_deadline(due.read_unaligned()));
-    schedule_timer(&timer, next, period, false) as BOOL
+    let mut bytes = [0u8; 8];
+    if !memory::guest_io_accessible(input as usize, bytes.len(), false)
+        || memory::read_guest_io_bytes(input.cast(), &mut bytes).is_err()
+    {
+        crate::teb::set_last_error(err::ERROR_NOACCESS);
+        return Err(());
+    }
+    Ok(Some(FILETIME::from_u64(u64::from_le_bytes(bytes))))
 }
 
 // FILETIME can express deadlines outside the range of a host Instant.
@@ -607,6 +733,12 @@ fn filetime_deadline(time: FILETIME) -> Instant {
 }
 
 fn schedule_timer(timer: &Arc<TpTimer>, next: Option<Instant>, period: u32, only_if_armed: bool) -> bool {
+    set_timer_deadline(timer, next, period, only_if_armed, false)
+}
+
+fn set_timer_deadline(
+    timer: &Arc<TpTimer>, next: Option<Instant>, period: u32, only_if_armed: bool, immediate: bool,
+) -> bool {
     let tq = timers();
     let mut state = timer.state.lock().unwrap();
     let previous = state.1;
@@ -621,37 +753,39 @@ fn schedule_timer(timer: &Arc<TpTimer>, next: Option<Instant>, period: u32, only
     *state = (period, next.is_some());
     let mut heap = tq.heap.lock().unwrap();
     heap.retain(|e| !Arc::ptr_eq(&e.timer, timer));
-    if let Some(due) = next {
-        heap.push(TimerEntry { due, timer: Arc::clone(timer), generation });
+    let entry = next.map(|due| TimerEntry { due, timer: Arc::clone(timer), generation });
+    if immediate {
+        // A zero FILETIME submits before returning. This lets a following
+        // WaitForThreadpoolTimerCallbacks observe the queued callback.
+        drop(heap);
+        drop(state);
+        if let Some(entry) = entry {
+            fire_timer(tq, entry);
+        }
+    } else if let Some(entry) = entry {
+        heap.push(entry);
     }
     tq.cv.notify_one();
     previous
 }
 
 pub unsafe extern "win64" fn IsThreadpoolTimerSet(t: *mut TpTimer) -> BOOL {
-    if t.is_null() {
-        return FALSE;
-    }
-    (*t).state.lock().unwrap().1 as BOOL
+    pin_timer(t).is_some_and(|timer| timer.state.lock().unwrap().1) as BOOL
 }
 
 pub unsafe extern "win64" fn WaitForThreadpoolTimerCallbacks(t: *mut TpTimer, cancel: BOOL) {
-    if t.is_null() {
-        return;
-    }
+    let Some(timer) = pin_timer(t) else { return };
     if cancel != 0 {
         // TpWaitForTimer cancels queued callbacks, not the timer itself.
-        cancel_queued(t as usize, &(*t).pending);
+        timer.membership.route.cancel(t as usize, &timer.pending);
     }
-    (*t).pending.wait_zero();
+    timer.pending.wait_associated();
 }
 
 pub unsafe extern "win64" fn CloseThreadpoolTimer(t: *mut TpTimer) {
-    if t.is_null() || !(*t).membership.take(t as usize) {
-        return;
+    if let Some(timer) = TIMERS.close(t, |timer| &timer.membership) {
+        schedule_timer(&timer, None, 0, false);
     }
-    let arc = Arc::from_raw(t);
-    schedule_timer(&arc, None, 0, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -679,31 +813,38 @@ struct WaitDispatcher {
     armed: Mutex<Vec<ArmedWait>>,
 }
 
-fn submit_wait_callback(wait: Arc<TpWait>, generation: u64, res: u32) {
-    if wait.generation.load(Ordering::Acquire) != generation {
+fn submit_wait_callback(wait: Arc<TpWait>, generation: u64, res: u32, reservation: u64) {
+    if wait.legacy.is_some() && wait.generation.load(Ordering::Acquire) != generation {
         wait.pending.dec();
         return;
     }
     let raw = Arc::as_ptr(&wait) as u64;
-    submit_for(raw as usize, Box::new(move || {
-        if wait.generation.load(Ordering::Acquire) == generation {
+    let owner = Arc::clone(&wait);
+    let added = owner.membership.route.enqueue(raw as usize, Box::new(move || {
+        let mut detached = false;
+        if wait.legacy.is_none() || wait.generation.load(Ordering::Acquire) == generation {
             unsafe {
-                with_callback_instance(|inst| {
+                detached = with_pool_callback(Some(CallbackOwner::Wait(wait.clone())), |inst| {
                     if wait.legacy.is_some() {
                         // The legacy trampoline is a host function and forwards
                         // only the two-argument callback to the guest.
                         (wait.cb)(inst, wait.ctx.0, raw as *mut c_void, res);
                     } else {
-                        crate::call_guest8(wait.cb as usize, inst as u64, wait.ctx.0 as u64, raw, res as u64, 0, 0, 0, 0);
+                        invoke_callback(
+                            wait.cb as usize, [inst as u64, wait.ctx.0 as u64, raw, res as u64],
+                        );
                     }
                 });
             }
         }
-        wait.pending.dec();
+        wait.pending.finish(1, detached);
         if matches!(&wait.legacy, Some(ctx) if !ctx.once) {
             wait_dispatcher().wake.set();
         }
-    }));
+    }), || owner.pending.accepts(reservation));
+    if !added {
+        owner.pending.dec();
+    }
 }
 
 fn wait_dispatcher() -> &'static WaitDispatcher {
@@ -739,7 +880,7 @@ fn wait_dispatcher() -> &'static WaitDispatcher {
                                 Some(ctx) if !ctx.once => Some(ctx.milliseconds),
                                 _ => None,
                             };
-                            if repeat.is_some() && entry.wait.pending.state.lock().unwrap().0 >= MAX_POOL_WORKERS {
+                            if repeat.is_some() && entry.wait.pending.state.lock().unwrap().total >= MAX_POOL_WORKERS {
                                 i += 1;
                                 continue;
                             }
@@ -765,8 +906,8 @@ fn wait_dispatcher() -> &'static WaitDispatcher {
                                 }
                                 _ => WAIT_FAILED,
                             };
-                            entry.wait.pending.inc();
-                            ready.push((Arc::clone(&entry.wait), entry.generation, status));
+                            let reservation = entry.wait.pending.reserve();
+                            ready.push((Arc::clone(&entry.wait), entry.generation, status, reservation));
                             if let Some(delay) = repeat {
                                 armed[i].deadline = (delay != INFINITE)
                                     .then(|| now + Duration::from_millis(delay.into()));
@@ -777,8 +918,8 @@ fn wait_dispatcher() -> &'static WaitDispatcher {
                         }
                     }
                     if !ready.is_empty() {
-                        for (wait, generation, status) in ready.drain(..) {
-                            submit_wait_callback(wait, generation, status);
+                        for (wait, generation, status, reservation) in ready.drain(..) {
+                            submit_wait_callback(wait, generation, status, reservation);
                         }
                         continue;
                     }
@@ -801,39 +942,59 @@ fn disarm_wait(disp: &WaitDispatcher, ptr: *const TpWait) {
     }
 }
 
-fn create_wait_inner(cb: WaitCb, ctx: *mut c_void, membership: Membership, legacy: Option<Arc<LegacyWaitCtx>>) -> *mut TpWait {
-    let obj = Arc::new(TpWait {
+fn create_wait_inner(cb: WaitCb, ctx: *mut c_void, membership: Membership, legacy: Option<Arc<LegacyWaitCtx>>) -> Arc<TpWait> {
+    Arc::new(TpWait {
         membership,
         cb,
         ctx: SendPtr(ctx),
         pending: Pending::new(),
         generation: AtomicU64::new(0),
         legacy,
-    });
-    let ptr = Arc::into_raw(obj.clone()) as *mut TpWait;
+    })
+}
+
+pub unsafe extern "win64" fn CreateThreadpoolWait(cb: WaitCb, ctx: *mut c_void, env: *mut c_void) -> *mut TpWait {
+    if !check_callback(cb as usize) {
+        return std::ptr::null_mut();
+    }
+    let Some(membership) = Membership::from_env(env) else {
+        return std::ptr::null_mut();
+    };
+    let obj = create_wait_inner(cb, ctx, membership, None);
+    let ptr = WAITS.publish(&obj);
     obj.membership.register(ptr as usize, Kind::Wait, obj.ctx);
     ptr
 }
 
-pub unsafe extern "win64" fn CreateThreadpoolWait(cb: WaitCb, ctx: *mut c_void, env: *mut c_void) -> *mut TpWait {
-    create_wait_inner(cb, ctx, Membership::from_env(env), None)
+fn wait_source(handle: HANDLE) -> Option<Arc<dyn handles::KObject>> {
+    // Resolve pseudo handles on the registering thread. A process pseudo
+    // handle (-1) is a real unsignaled wait target with optional timeout.
+    if handle == handles::CURRENT_PROCESS {
+        Some(crate::kernel32::process::current_process_object())
+    } else if handle == handles::CURRENT_THREAD {
+        Some(thread::ensure_current_thread_object())
+    } else {
+        handles::get(handle).filter(|obj| obj.waitable().is_some())
+    }
 }
 
 pub unsafe extern "win64" fn SetThreadpoolWait(w: *mut TpWait, h: HANDLE, timeout: *const FILETIME) {
-    if w.is_null() {
-        return;
-    }
-    let wait = clone_arc_from_raw(w);
+    let Some(wait) = pin_wait(w) else { return };
     let obj = if h.is_null() {
         None
     } else {
-        let found = handles::get(h).filter(|obj| obj.waitable().is_some());
+        let found = wait_source(h);
         if found.is_none() {
             log::warn!("SetThreadpoolWait: invalid or non-waitable handle {h:p}");
         }
         found
     };
-    let deadline = (obj.is_some() && !timeout.is_null()).then(|| filetime_deadline(timeout.read_unaligned()));
+    let deadline = if obj.is_some() {
+        let Ok(value) = read_deadline(timeout) else { return };
+        value.map(filetime_deadline)
+    } else {
+        None
+    };
     let disp = wait_dispatcher();
     let mut armed = disp.armed.lock().unwrap();
     if wait.membership.is_closing() {
@@ -849,21 +1010,16 @@ pub unsafe extern "win64" fn SetThreadpoolWait(w: *mut TpWait, h: HANDLE, timeou
 }
 
 pub unsafe extern "win64" fn WaitForThreadpoolWaitCallbacks(w: *mut TpWait, cancel: BOOL) {
-    if w.is_null() {
-        return;
-    }
+    let Some(wait) = pin_wait(w) else { return };
     if cancel != 0 {
         // An armed wait may still signal later (Wine ntdll/tests/threadpool.c).
-        cancel_queued(w as usize, &(*w).pending);
+        wait.membership.route.cancel(w as usize, &wait.pending);
     }
-    (*w).pending.wait_zero();
+    wait.pending.wait_associated();
 }
 
 pub unsafe extern "win64" fn CloseThreadpoolWait(w: *mut TpWait) {
-    if w.is_null() || !(*w).membership.take(w as usize) {
-        return;
-    }
-    let arc = Arc::from_raw(w);
+    let Some(arc) = WAITS.close(w, |wait| &wait.membership) else { return };
     arc.generation.fetch_add(1, Ordering::AcqRel);
     disarm_wait(wait_dispatcher(), Arc::as_ptr(&arc));
     drop(arc);
@@ -922,38 +1078,81 @@ pub(super) fn free_library_on_return(inst: *mut c_void, module: HMODULE) {
     });
 }
 
-pub unsafe extern "win64" fn CallbackMayRunLong(_inst: *mut c_void) -> BOOL {
-    maybe_spawn_overflow(pool());
-    TRUE
+pub(crate) fn callback_may_run_long(inst: *mut c_void) -> NTSTATUS {
+    let current = CURRENT_CB_INST.with(Cell::get);
+    if current.is_null() || current.cast::<c_void>() != inst {
+        return crate::ntdll::STATUS_UNSUCCESSFUL;
+    }
+    // The callback instance only exists on this thread, with a live guard.
+    let callback = unsafe { &mut *current };
+    if callback.may_run_long {
+        return crate::ntdll::STATUS_SUCCESS;
+    }
+    callback.may_run_long = true;
+    let Some(owner) = &callback.owner else {
+        return crate::ntdll::STATUS_UNSUCCESSFUL;
+    };
+    owner.environment().0.route.may_run_long()
 }
-pub unsafe extern "win64" fn DisassociateCurrentThreadFromCallback(_inst: *mut c_void) {}
 
-pub unsafe extern "win64" fn CreateThreadpool(_r: *mut c_void) -> *mut c_void {
-    // A distinct non-null token; all work goes to the shared pool.
-    Box::into_raw(Box::new(0u64)) as *mut c_void
-}
-pub unsafe extern "win64" fn CloseThreadpool(p: *mut c_void) {
-    if !p.is_null() {
-        drop(Box::from_raw(p as *mut u64));
+fn bool_from_status(status: NTSTATUS) -> BOOL {
+    if status == crate::ntdll::STATUS_SUCCESS {
+        TRUE
+    } else {
+        legacy_error(crate::ntdll::ntstatus_to_win32(status as u32))
     }
 }
-pub unsafe extern "win64" fn SetThreadpoolThreadMaximum(_p: *mut c_void, _n: u32) {}
-pub unsafe extern "win64" fn SetThreadpoolThreadMinimum(_p: *mut c_void, _n: u32) -> BOOL {
-    TRUE
+
+pub unsafe extern "win64" fn CallbackMayRunLong(inst: *mut c_void) -> BOOL {
+    bool_from_status(callback_may_run_long(inst))
 }
+
+pub unsafe extern "win64" fn DisassociateCurrentThreadFromCallback(inst: *mut c_void) {
+    on_callback_return(inst, |callback| {
+        if !callback.disassociated {
+            if let Some(owner) = &callback.owner {
+                owner.disassociate();
+                callback.disassociated = true;
+            }
+        }
+    });
+}
+
+pub unsafe extern "win64" fn CreateThreadpool(_reserved: *mut c_void) -> *mut c_void {
+    scheduler::create_pool()
+}
+
+pub unsafe extern "win64" fn CloseThreadpool(p: *mut c_void) {
+    scheduler::close_pool(p)
+}
+
+pub unsafe extern "win64" fn SetThreadpoolThreadMaximum(p: *mut c_void, n: u32) {
+    scheduler::set_maximum(p, n)
+}
+
+pub unsafe extern "win64" fn SetThreadpoolThreadMinimum(p: *mut c_void, n: u32) -> BOOL {
+    scheduler::set_minimum(p, n)
+}
+
+pub unsafe extern "win64" fn QueryThreadpoolStackInformation(p: *mut c_void, info: *mut usize) -> BOOL {
+    bool_from_status(pool_stack_info(p, info, false))
+}
+
+pub unsafe extern "win64" fn SetThreadpoolStackInformation(p: *mut c_void, info: *const usize) -> BOOL {
+    bool_from_status(pool_stack_info(p, info.cast_mut(), true))
+}
+
 pub unsafe extern "win64" fn CreateThreadpoolCleanupGroup() -> *mut c_void {
-    Arc::into_raw(Arc::new(cleanup::Group::default())) as *mut c_void
+    GROUPS.publish(&Arc::new(cleanup::Group::default())).cast()
 }
 pub unsafe extern "win64" fn CloseThreadpoolCleanupGroupMembers(g: *mut c_void, cancel: BOOL, ctx: *mut c_void) {
-    if !g.is_null() {
-        (*g.cast::<cleanup::Group>()).drain(cancel, ctx);
+    if let Some(group) = GROUPS.pin(g.cast()) {
+        group.drain(cancel, ctx);
     }
 }
 
 pub unsafe extern "win64" fn CloseThreadpoolCleanupGroup(g: *mut c_void) {
-    if !g.is_null() {
-        drop(Arc::from_raw(g.cast::<cleanup::Group>()));
-    }
+    GROUPS.retire(g as usize);
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,9 +1207,14 @@ fn legacy_error(error: u32) -> BOOL {
     FALSE
 }
 
+unsafe fn publish_legacy_handle(out: *mut HANDLE, id: usize) -> bool {
+    memory::guest_io_accessible(out as usize, std::mem::size_of::<HANDLE>(), true)
+        && memory::write_guest_io_bytes(out.cast(), &id.to_le_bytes()).is_ok()
+}
+
 unsafe extern "win64" fn legacy_timer_trampoline(_inst: *mut c_void, ctx: *mut c_void, _timer: *mut c_void) {
     let c = &*(ctx as *const LegacyTimerCtx);
-    crate::call_guest8(c.cb as usize, c.param.0 as u64, 1, 0, 0, 0, 0, 0, 0);
+    invoke_callback(c.cb as usize, [c.param.0 as u64, 1, 0, 0]);
 }
 
 pub unsafe extern "win64" fn CreateTimerQueue() -> HANDLE {
@@ -1031,9 +1235,26 @@ pub unsafe extern "win64" fn CreateTimerQueueTimer(
 ) -> BOOL {
     let ok = create_legacy_timer_inner(out_timer, timer_queue, callback, parameter, due_time, period, flags);
     if ok == FALSE && !out_timer.is_null() {
-        out_timer.write_unaligned(std::ptr::null_mut());
+        publish_legacy_handle(out_timer, 0);
     }
     ok
+}
+
+/// Handle-returning predecessor of CreateTimerQueueTimer. The last Win64
+/// argument is BOOL PreferIo (Wine 12.0-rc2 include/winbase.h), not a flags
+/// word. Use the same queue ownership and cancellation as modern timers.
+pub unsafe extern "win64" fn SetTimerQueueTimer(
+    queue: HANDLE,
+    callback: Option<WaitOrTimerCb>,
+    context: *mut c_void,
+    due: u32,
+    period: u32,
+    prefer_io: BOOL,
+) -> HANDLE {
+    let mut timer = std::ptr::null_mut();
+    let flags = u32::from(prefer_io != FALSE);
+    create_legacy_timer_inner(&mut timer, queue, callback, context, due, period, flags);
+    timer
 }
 
 // Nt callers preserve the output on failure. Publish the successful handle
@@ -1045,7 +1266,7 @@ pub(crate) unsafe fn create_legacy_timer_inner(
     parameter: *mut c_void,
     due_time: u32,
     period: u32,
-    _flags: u32,
+    flags: u32,
 ) -> BOOL {
     if out_timer.is_null() {
         return legacy_error(err::ERROR_INVALID_PARAMETER);
@@ -1053,6 +1274,9 @@ pub(crate) unsafe fn create_legacy_timer_inner(
     let Some(cb) = callback else {
         return legacy_error(err::ERROR_INVALID_PARAMETER);
     };
+    if !legacy_flags("CreateTimerQueueTimer", flags, period == 0) || !check_callback(cb as usize) {
+        return FALSE;
+    }
     let mut registry = thread::defer_lock(&LEGACY);
     let queue = timer_queue as usize;
     let queue_pending = registry.queues.get(&queue).cloned();
@@ -1066,14 +1290,14 @@ pub(crate) unsafe fn create_legacy_timer_inner(
         queue_pending,
     });
     let ctx_ptr = Arc::as_ptr(&ctx) as *mut c_void;
-    let timer = Arc::from_raw(create_timer_inner(
-        legacy_timer_trampoline,
-        ctx_ptr,
-        Membership::default(),
-        Some(ctx),
-    ));
+    let mut membership = Membership::default();
+    membership.long_function = flags & WT_EXECUTELONGFUNCTION != 0;
+    let cb = WorkerCallback::Internal(legacy_timer_trampoline);
+    let timer = create_timer_inner(cb, ctx_ptr, membership, Some(ctx));
     let id = registry.new_handle();
-    out_timer.write_unaligned(id as HANDLE);
+    if !publish_legacy_handle(out_timer, id) {
+        return legacy_error(err::ERROR_NOACCESS);
+    }
     let due = Instant::now() + Duration::from_millis(due_time.into());
     schedule_timer(&timer, Some(due), period, false);
     registry.timers.insert(id, timer);
@@ -1192,7 +1416,7 @@ fn arm_legacy_wait(wait: &Arc<TpWait>) {
 unsafe extern "win64" fn legacy_wait_trampoline(_inst: *mut c_void, ctx: *mut c_void, _wait: *mut c_void, wait_result: u32) {
     let c = &*(ctx as *const LegacyWaitCtx);
     let timed_out = (wait_result != WAIT_OBJECT_0) as u8;
-    crate::call_guest8(c.cb as usize, c.param.0 as u64, timed_out as u64, 0, 0, 0, 0, 0, 0);
+    invoke_callback(c.cb as usize, [c.param.0 as u64, timed_out as u64, 0, 0]);
 }
 
 pub unsafe extern "win64" fn RegisterWaitForSingleObject(
@@ -1205,7 +1429,7 @@ pub unsafe extern "win64" fn RegisterWaitForSingleObject(
 ) -> BOOL {
     let ok = register_wait_inner(out_new_wait_object, object, callback, context, milliseconds, flags);
     if ok == FALSE && !out_new_wait_object.is_null() {
-        out_new_wait_object.write_unaligned(std::ptr::null_mut());
+        publish_legacy_handle(out_new_wait_object, 0);
     }
     ok
 }
@@ -1220,14 +1444,16 @@ pub(crate) unsafe fn register_wait_inner(
     milliseconds: u32,
     flags: u32,
 ) -> BOOL {
-    const WT_EXECUTEONLYONCE: u32 = 8;
     if out_new_wait_object.is_null() {
         return legacy_error(err::ERROR_INVALID_PARAMETER);
     }
     let Some(cb) = callback else {
         return legacy_error(err::ERROR_INVALID_PARAMETER);
     };
-    let Some(object) = handles::get(object).filter(|obj| obj.waitable().is_some()) else {
+    if !legacy_flags("RegisterWaitForSingleObject", flags, true) || !check_callback(cb as usize) {
+        return FALSE;
+    }
+    let Some(object) = wait_source(object) else {
         return legacy_error(err::ERROR_INVALID_HANDLE);
     };
     let ctx = Arc::new(LegacyWaitCtx {
@@ -1238,15 +1464,14 @@ pub(crate) unsafe fn register_wait_inner(
         once: flags & WT_EXECUTEONLYONCE != 0,
     });
     let ctx_ptr = Arc::as_ptr(&ctx) as *mut c_void;
-    let wait = Arc::from_raw(create_wait_inner(
-        legacy_wait_trampoline,
-        ctx_ptr,
-        Membership::default(),
-        Some(ctx),
-    ));
+    let mut membership = Membership::default();
+    membership.long_function = flags & WT_EXECUTELONGFUNCTION != 0;
+    let wait = create_wait_inner(legacy_wait_trampoline, ctx_ptr, membership, Some(ctx));
     let mut registry = thread::defer_lock(&LEGACY);
     let id = registry.new_handle();
-    out_new_wait_object.write_unaligned(id as HANDLE);
+    if !publish_legacy_handle(out_new_wait_object, id) {
+        return legacy_error(err::ERROR_NOACCESS);
+    }
     arm_legacy_wait(&wait);
     registry.waits.insert(id, wait);
     TRUE
@@ -1265,7 +1490,7 @@ pub unsafe extern "win64" fn UnregisterWaitEx(wait_handle: HANDLE, completion: H
     wait.generation.fetch_add(1, Ordering::AcqRel);
     disarm_wait(wait_dispatcher(), Arc::as_ptr(&wait));
     if matches!(&event, Completion::Synchronous) {
-        cancel_queued(Arc::as_ptr(&wait) as usize, &wait.pending);
+        wait.membership.route.cancel(Arc::as_ptr(&wait) as usize, &wait.pending);
     }
     wait.pending.complete(event, false)
 }
@@ -1282,10 +1507,15 @@ struct TpIoState {
     /// Started I/O operations (`StartThreadpoolIo`) that have not yet transitioned
     /// into a queued callback or been cancelled via `CancelThreadpoolIo`.
     pending_io: usize,
+    /// Native requests no longer counted by a wait, but with a completion
+    /// still outstanding. Retain the sink through the last skipped packet.
+    skipped_io: usize,
     /// Completion callbacks queued on the threadpool worker queue (not yet started).
     queued_callbacks: usize,
     /// Completion callbacks currently executing on a threadpool worker thread.
     running_callbacks: usize,
+    /// Running callbacks released from ordinary waits, but still live for a group drain.
+    disassociated: usize,
     /// Monotonic generation bumped by `WaitForThreadpoolIoCallbacks(pio, TRUE)` to
     /// cancel queued (not-yet-started) callbacks.
     generation: u64,
@@ -1294,6 +1524,10 @@ struct TpIoState {
 }
 
 impl TpIoState {
+    fn associated_idle(&self) -> bool {
+        self.pending_io == 0 && self.queued_callbacks == 0 && self.running_callbacks == self.disassociated
+    }
+
     fn is_idle(&self) -> bool {
         self.pending_io == 0 && self.queued_callbacks == 0 && self.running_callbacks == 0
     }
@@ -1301,7 +1535,8 @@ impl TpIoState {
 
 pub struct TpIo {
     membership: Membership,
-    file: SendPtr,
+    binding: std::sync::Weak<super::file::IoCompletionBinding>,
+    native: bool,
     cb: usize,
     ctx: SendPtr,
     state: Mutex<TpIoState>,
@@ -1309,28 +1544,80 @@ pub struct TpIo {
 }
 
 impl TpIo {
-    /// Dispatch a completed overlapped I/O operation onto the threadpool if
-    /// `StartThreadpoolIo` was called (`pending_io > 0`).
-    ///
-    /// Exact Windows `PTP_WIN32_IO_CALLBACK` signature:
-    /// `void CALLBACK IoCompletionCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Context,
-    ///  PVOID Overlapped, ULONG IoResult, ULONG_PTR NumberOfBytesTransferred, PTP_IO Io)`
-    pub(crate) fn dispatch_completion(
+    fn release_binding(self: &Arc<Self>) {
+        if self.native {
+            let state = self.state.lock().unwrap();
+            if state.pending_io != 0 || state.skipped_io != 0 {
+                return;
+            }
+        }
+        // Follow the original file across handle reuse and duplication
+        // without creating a cycle with the file's completion sink.
+        if let Some(binding) = self.binding.upgrade() {
+            binding.unbind_tp_io(self);
+        }
+    }
+
+    fn cancel_locked(&self, st: &mut TpIoState, group: bool) {
+        if self.native {
+            st.skipped_io = st.skipped_io.saturating_add(st.pending_io);
+        } else {
+            st.cancel_waiters += 1;
+        }
+        if group || self.native {
+            st.pending_io = 0;
+        }
+        if st.queued_callbacks != 0 {
+            st.generation = st.generation.wrapping_add(1);
+            st.queued_callbacks = 0;
+        }
+        if st.associated_idle() {
+            self.cv.notify_all();
+        }
+    }
+
+    fn cancel_callbacks(&self, group: bool) {
+        let mut st = self.state.lock().unwrap();
+        if st.queued_callbacks == 0 {
+            self.cancel_locked(&mut st, group);
+            return;
+        }
+        drop(st);
+        // Queue admission takes the scheduler lock before the IO lock.
+        // Invalidate and remove the old generation in that same order.
+        self.membership.route.remove_queued(self as *const Self as usize, || {
+            self.cancel_locked(&mut self.state.lock().unwrap(), group)
+        });
+    }
+
+    /// Win32 callbacks receive a translated error code and byte count.
+    /// Native TP_IO callbacks receive the original IO_STATUS_BLOCK instead.
+    pub(crate) fn dispatch_completion_status(
         self: &Arc<Self>,
         overlapped: usize,
-        io_result_win32: u32,
+        nt_status: usize,
         bytes: usize,
     ) -> bool {
         let gen = {
             let mut st = self.state.lock().unwrap();
             if st.pending_io == 0 {
-                return false;
+                // A new Start takes precedence over canceled starts, per
+                // Wine 12.0-rc2 dlls/ntdll/tests/threadpool.c test_tp_io.
+                if st.skipped_io == 0 {
+                    return false;
+                }
+                st.skipped_io -= 1;
+                drop(st);
+                if self.membership.is_closing() {
+                    self.release_binding();
+                }
+                return true;
             }
             st.pending_io -= 1;
             if st.cancel_waiters > 0 {
                 // Active `WaitForThreadpoolIoCallbacks(pio, TRUE)` cancels callbacks that
                 // have not yet started to execute without cancelling the underlying I/O.
-                if st.is_idle() {
+                if st.associated_idle() {
                     self.cv.notify_all();
                 }
                 return true;
@@ -1342,7 +1629,7 @@ impl TpIo {
         };
         let arc = Arc::clone(self);
         let raw = Arc::as_ptr(&arc) as u64;
-        submit(Box::new(move || {
+        let added = self.membership.route.enqueue(raw as usize, Box::new(move || {
             let should_run = {
                 let mut st = arc.state.lock().unwrap();
                 if st.generation != gen {
@@ -1357,28 +1644,50 @@ impl TpIo {
             if !should_run {
                 return;
             }
-            unsafe {
-                with_callback_instance(|inst| {
-                    crate::call_guest8(
-                        arc.cb,
-                        inst as u64,
-                        arc.ctx.0 as u64,
-                        overlapped as u64,
-                        io_result_win32 as u64,
-                        bytes as u64,
-                        raw,
-                        0,
-                        0,
-                    );
-                });
-            }
+            let detached = if !valid_callback(arc.cb) {
+                // The Win32 IO binding can outlive the originating image.
+                // Retire this completion without calling an invalid address.
+                log::warn!("threadpool IO callback is no longer executable");
+                false
+            } else {
+                unsafe {
+                    with_pool_callback(Some(CallbackOwner::Io(arc.clone())), |inst| {
+                        if arc.native {
+                            let mut iosb = [nt_status as u32 as usize, bytes];
+                            crate::call_guest8(
+                                arc.cb, inst as u64, arc.ctx.0 as u64, overlapped as u64,
+                                iosb.as_mut_ptr() as u64, raw, 0, 0, 0,
+                            );
+                        } else {
+                            let error = super::file::ntstatus_to_win32_local(nt_status);
+                            crate::call_guest8(
+                                arc.cb, inst as u64, arc.ctx.0 as u64, overlapped as u64,
+                                error as u64, bytes as u64, raw, 0, 0,
+                            );
+                        }
+                    })
+                }
+            };
             let mut st = arc.state.lock().unwrap();
             st.running_callbacks -= 1;
-            if st.is_idle() {
+            st.disassociated -= usize::from(detached);
+            if st.associated_idle() {
                 arc.cv.notify_all();
             }
-        }));
-        true
+        }), || self.state.lock().unwrap().generation == gen);
+        if !added {
+            let mut st = self.state.lock().unwrap();
+            if st.generation == gen {
+                st.queued_callbacks -= 1;
+                if st.associated_idle() {
+                    self.cv.notify_all();
+                }
+            }
+        }
+        if self.native && self.membership.is_closing() {
+            self.release_binding();
+        }
+        added
     }
 }
 
@@ -1392,85 +1701,361 @@ pub unsafe extern "win64" fn CreateThreadpoolIo(
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
+    create_io(super::file::lookup_io_completion_binding(fl), pfnio as usize, pv, pcbe, false)
+}
+
+pub(crate) fn pin_io(io: *mut TpIo) -> Option<Arc<TpIo>> {
+    IOS.pin(io)
+}
+
+/// The native adapter preflights the file object. Keep its exact binding
+/// pinned through publication even if another thread closes the handle.
+pub(crate) unsafe fn create_native_io(
+    binding: Arc<super::file::IoCompletionBinding>,
+    cb: usize,
+    context: *mut c_void,
+    env: *mut c_void,
+) -> *mut TpIo {
+    if !check_callback(cb) {
+        return std::ptr::null_mut();
+    }
+    create_io(Some(binding), cb, context, env, true)
+}
+
+unsafe fn create_io(
+    binding: Option<Arc<super::file::IoCompletionBinding>>,
+    cb: usize,
+    pv: *mut c_void,
+    pcbe: *mut c_void,
+    native: bool,
+) -> *mut TpIo {
+    let Some(membership) = Membership::from_env(pcbe) else {
+        return std::ptr::null_mut();
+    };
+    let Some(binding) = binding else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return std::ptr::null_mut();
+    };
     let arc = Arc::new(TpIo {
-        membership: Membership::from_env(pcbe),
-        file: SendPtr(fl),
-        cb: pfnio as usize,
+        membership,
+        binding: Arc::downgrade(&binding),
+        native,
+        cb,
         ctx: SendPtr(pv),
         state: Mutex::new(TpIoState {
             pending_io: 0,
+            skipped_io: 0,
             queued_callbacks: 0,
             running_callbacks: 0,
+            disassociated: 0,
             generation: 0,
             cancel_waiters: 0,
         }),
         cv: Condvar::new(),
     });
-    if let Err(e) = crate::kernel32::file::bind_threadpool_io(fl, Arc::clone(&arc)) {
+    if let Err(e) = binding.bind_tp_io(Arc::clone(&arc)) {
         crate::teb::set_last_error(e);
         return std::ptr::null_mut();
     }
-    let ptr = Arc::into_raw(arc.clone()) as *mut TpIo;
+    let ptr = IOS.publish(&arc);
     arc.membership.register(ptr as usize, Kind::Io, arc.ctx);
     ptr
 }
 
 pub unsafe extern "win64" fn StartThreadpoolIo(pio: *mut TpIo) {
-    if !pio.is_null() {
-        let mut state = (*pio).state.lock().unwrap();
-        if !(*pio).membership.is_closing() {
+    if let Some(io) = pin_io(pio) {
+        let mut state = io.state.lock().unwrap();
+        if !io.membership.is_closing() {
             state.pending_io += 1;
         }
     }
 }
 
 pub unsafe extern "win64" fn CancelThreadpoolIo(pio: *mut TpIo) {
-    if !pio.is_null() {
-        let mut st = (*pio).state.lock().unwrap();
+    if let Some(io) = pin_io(pio) {
+        let mut st = io.state.lock().unwrap();
         st.pending_io = st.pending_io.saturating_sub(1);
-        if st.is_idle() {
-            (*pio).cv.notify_all();
+        if st.associated_idle() {
+            io.cv.notify_all();
+        }
+        drop(st);
+        if io.native && io.membership.is_closing() {
+            io.release_binding();
         }
     }
 }
 
 pub unsafe extern "win64" fn WaitForThreadpoolIoCallbacks(pio: *mut TpIo, cancel_pending: BOOL) {
-    if pio.is_null() {
-        return;
+    if let Some(io) = pin_io(pio) {
+        wait_for_io(&io, cancel_pending != 0, false);
     }
-    let cancel = cancel_pending != 0;
-    let mut st = (*pio).state.lock().unwrap();
+}
+
+fn wait_for_io(io: &TpIo, cancel: bool, group: bool) {
     if cancel {
-        // Per Win32 docs: `fCancelPendingCallbacks == TRUE` cancels queued callbacks that
-        // have not yet started to execute, and does NOT cancel underlying pending I/O.
-        st.cancel_waiters += 1;
-        if st.queued_callbacks > 0 {
-            st.generation = st.generation.wrapping_add(1);
-            st.queued_callbacks = 0;
-            if st.is_idle() {
-                (*pio).cv.notify_all();
-            }
-        }
+        io.cancel_callbacks(group);
     }
-    while !st.is_idle() {
-        st = (*pio).cv.wait(st).unwrap();
+    let mut st = io.state.lock().unwrap();
+    while !(if group { st.is_idle() } else { st.associated_idle() }) {
+        st = io.cv.wait(st).unwrap();
     }
-    if cancel {
+    if cancel && !io.native {
         st.cancel_waiters -= 1;
     }
 }
 
 pub unsafe extern "win64" fn CloseThreadpoolIo(pio: *mut TpIo) {
-    if !pio.is_null() && (*pio).membership.take(pio as usize) {
-        let arc = Arc::from_raw(pio);
-        crate::kernel32::file::unbind_threadpool_io(arc.file.0, &arc);
-        drop(arc);
+    if let Some(arc) = IOS.close(pio, |io| &io.membership) {
+        arc.release_binding();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod io_tests;
+    mod legacy_tests;
+
+    unsafe fn with_callback_instance(f: impl FnOnce(*mut c_void)) {
+        with_pool_callback(None, f);
+    }
+
+    #[test]
+    fn callback_environment_is_copied_and_finalizer_precedes_return_actions() {
+        use crate::kernel32::threads::{CloseHandle, CreateEventW, WaitForSingleObject};
+        use std::ptr::null_mut;
+        use std::sync::atomic::AtomicUsize;
+        struct Context {
+            event: HANDLE,
+            instance: AtomicUsize,
+            phase: AtomicUsize,
+        }
+        unsafe extern "win64" fn work(inst: HANDLE, ctx: HANDLE, _: HANDLE) {
+            let ctx = &*ctx.cast::<Context>();
+            ctx.instance.store(inst as usize, Ordering::Release);
+            if CallbackMayRunLong(inst) != FALSE {
+                ctx.phase.store(1, Ordering::Release);
+            }
+            SetEventWhenCallbackReturns(inst, ctx.event);
+        }
+        unsafe extern "win64" fn finalize(inst: HANDLE, ctx: HANDLE) {
+            let ctx = &*ctx.cast::<Context>();
+            if ctx.instance.load(Ordering::Acquire) == inst as usize
+                && ctx.phase.load(Ordering::Acquire) == 1
+                && WaitForSingleObject(ctx.event, 0) == WAIT_TIMEOUT
+                && CallbackMayRunLong(inst) != FALSE
+            {
+                ctx.phase.store(2, Ordering::Release);
+            }
+        }
+        unsafe {
+            let mut raw = [0u8; 65];
+            let env = raw.as_mut_ptr().add(1);
+            env.cast::<u32>().write_unaligned(1);
+            env.add(56).cast::<u32>().write_unaligned(2);
+            assert!(CreateThreadpoolWork(work, null_mut(), env.cast()).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            env.add(56).cast::<u32>().write_unaligned(1);
+            env.add(48).cast::<usize>().write_unaligned(usize::MAX);
+            assert!(CreateThreadpoolWork(work, null_mut(), env.cast()).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            env.add(48).cast::<usize>().write_unaligned(finalize as *const () as usize);
+            env.add(32).cast::<usize>().write_unaligned(1);
+            assert!(CreateThreadpoolWork(work, null_mut(), env.cast()).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            env.add(32).cast::<usize>().write_unaligned(0);
+            let pool = CreateThreadpool(null_mut());
+            SetThreadpoolThreadMaximum(pool, 1);
+            env.add(8).cast::<HANDLE>().write_unaligned(pool);
+            let event = CreateEventW(null_mut(), TRUE, FALSE, std::ptr::null());
+            let ctx = Context { event, instance: AtomicUsize::new(0), phase: AtomicUsize::new(0) };
+            let object = CreateThreadpoolWork(work, (&ctx as *const Context).cast_mut().cast(), env.cast());
+            assert!(!object.is_null());
+            raw.fill(0);
+            SubmitThreadpoolWork(object);
+            WaitForThreadpoolWorkCallbacks(object, FALSE);
+            assert_eq!(ctx.phase.load(Ordering::Acquire), 2);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0);
+            CloseThreadpoolWork(object);
+            CloseThreadpool(pool);
+            assert_ne!(CloseHandle(event), FALSE);
+        }
+    }
+
+    #[test]
+    fn custom_pool_disassociation_releases_ordinary_wait_but_preserves_group_ownership() {
+        use std::ptr::null_mut;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        struct Context {
+            started: mpsc::Sender<(BOOL, u32, BOOL)>,
+            release: Mutex<mpsc::Receiver<()>>,
+            returned: AtomicBool,
+        }
+
+        unsafe extern "win64" fn callback(instance: HANDLE, context: HANDLE, _: HANDLE) {
+            let ctx = &*context.cast::<Context>();
+            let first = CallbackMayRunLong(instance);
+            let error = crate::teb::last_error();
+            let second = CallbackMayRunLong(instance);
+            DisassociateCurrentThreadFromCallback(instance);
+            DisassociateCurrentThreadFromCallback(instance);
+            let _ = ctx.started.send((first, error, second));
+            let _ = ctx.release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            ctx.returned.store(true, Ordering::Release);
+        }
+
+        let (started, entered) = mpsc::channel();
+        let (unblock, release) = mpsc::channel();
+        let ctx = Context { started, release: Mutex::new(release), returned: AtomicBool::new(false) };
+        unsafe {
+            let pool = CreateThreadpool(null_mut());
+            let group = CreateThreadpoolCleanupGroup();
+            SetThreadpoolThreadMaximum(pool, 1);
+            let mut bytes = [0xccu8; 18];
+            let stack = bytes.as_mut_ptr().add(1).cast::<usize>();
+            stack.write_unaligned(1);
+            stack.add(1).write_unaligned(1);
+            assert_eq!(SetThreadpoolStackInformation(pool, stack), TRUE);
+            stack.write_unaligned(0);
+            stack.add(1).write_unaligned(0);
+            assert_eq!(QueryThreadpoolStackInformation(pool, stack), TRUE);
+            assert_eq!((stack.read_unaligned(), stack.add(1).read_unaligned()), (1, 1));
+            assert_eq!((bytes[0], bytes[17]), (0xcc, 0xcc));
+            assert_eq!(SetThreadpoolThreadMinimum(pool, 1), TRUE);
+            let mut raw = [0u8; 73];
+            let env = raw.as_mut_ptr().add(1);
+            env.cast::<u32>().write_unaligned(3);
+            env.add(8).cast::<HANDLE>().write_unaligned(pool);
+            env.add(16).cast::<HANDLE>().write_unaligned(group);
+            env.add(60).cast::<u32>().write_unaligned(1);
+            let work = CreateThreadpoolWork(callback, (&ctx as *const Context).cast_mut().cast(), env.cast());
+            assert!(!work.is_null());
+            SubmitThreadpoolWork(work);
+            let observed = entered.recv_timeout(Duration::from_secs(5));
+            if observed.is_ok() {
+                WaitForThreadpoolWorkCallbacks(work, FALSE);
+            }
+            let still_running = !ctx.returned.load(Ordering::Acquire);
+            let _ = unblock.send(());
+            CloseThreadpoolCleanupGroupMembers(group, FALSE, null_mut());
+            CloseThreadpoolCleanupGroup(group);
+            CloseThreadpool(pool);
+            assert!(still_running);
+            assert!(ctx.returned.load(Ordering::Acquire));
+            assert_eq!(observed.unwrap(), (FALSE, 565, TRUE));
+            assert!(pin_work(work).is_none());
+            assert_eq!(QueryThreadpoolStackInformation(pool, stack), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+        }
+    }
+
+    #[test]
+    fn object_types_are_checked_and_each_public_reference_is_retired_once() {
+        use std::ptr::null_mut;
+        unsafe extern "win64" fn unused(_: HANDLE, _: HANDLE, _: HANDLE) {}
+        unsafe {
+            let work = CreateThreadpoolWork(unused, null_mut(), null_mut());
+            let owner = pin_work(work).unwrap();
+            assert!(pin_timer(work.cast()).is_none());
+            assert!(pin_wait(work.cast()).is_none());
+            assert!(pin_cleanup_group(work.cast()).is_none());
+            assert!(pin_work(usize::MAX as *mut TpWork).is_none());
+            CloseThreadpoolTimer(work.cast());
+            CloseThreadpoolCleanupGroup(work.cast());
+            assert!(pin_work(work).is_some());
+            let address = work as usize;
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(move || CloseThreadpoolWork(address as *mut TpWork));
+                }
+            });
+            assert!(owner.membership.is_closing());
+            assert!(pin_work(work).is_none());
+            CloseThreadpoolWork(work);
+            assert_eq!(Arc::strong_count(&owner), 1);
+            SubmitThreadpoolWork(work);
+            WaitForThreadpoolWorkCallbacks(work, TRUE);
+
+            let group = CreateThreadpoolCleanupGroup();
+            let group_pin = pin_cleanup_group(group).unwrap();
+            CloseThreadpoolCleanupGroup(group);
+            CloseThreadpoolCleanupGroup(group);
+            assert!(pin_cleanup_group(group).is_none());
+            let mut env = [0u8; 73];
+            let ptr = env.as_mut_ptr().add(1);
+            ptr.cast::<u32>().write_unaligned(3);
+            ptr.add(16).cast::<HANDLE>().write_unaligned(group);
+            assert!(CreateThreadpoolWork(unused, null_mut(), ptr.cast()).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            drop(group_pin);
+        }
+    }
+
+    #[test]
+    fn suspended_wait_registration_still_accepts_a_process_pseudo_handle_timeout() {
+        use crate::kernel32::threads::{CloseHandle, CreateEventW, SetEvent, WaitForSingleObject};
+        use std::ptr::{null, null_mut};
+
+        unsafe extern "win64" fn callback(_: HANDLE, ready: HANDLE, _: HANDLE, result: u32) {
+            if result == WAIT_TIMEOUT {
+                SetEvent(ready);
+            }
+        }
+
+        unsafe {
+            let ready = CreateEventW(null_mut(), FALSE, FALSE, null());
+            let wait = CreateThreadpoolWait(callback, ready, null_mut());
+            assert!(!wait.is_null() && !ready.is_null());
+            let zero = FILETIME::from_u64(0);
+            SetThreadpoolWait(wait, handles::CURRENT_PROCESS, &zero);
+            assert_eq!(WaitForSingleObject(ready, 5_000), WAIT_OBJECT_0);
+            // The timeout argument is ignored when disabling a registration.
+            SetThreadpoolWait(wait, null_mut(), usize::MAX as *const FILETIME);
+            WaitForThreadpoolWaitCallbacks(wait, FALSE);
+            CloseThreadpoolWait(wait);
+            assert_eq!(CloseHandle(ready), TRUE);
+        }
+    }
+
+    #[test]
+    fn explicit_cancellation_invalidates_only_earlier_wait_reservations() {
+        let pending = Pending::new();
+        let previous = pending.reserve();
+        pending.cancel_reservations();
+        let current = pending.reserve();
+        assert!(!pending.accepts(previous));
+        assert!(pending.accepts(current));
+        pending.sub(2);
+        pending.wait_zero();
+    }
+
+    #[test]
+    fn zero_timer_submits_before_wait_and_remains_set_after_one_shot() {
+        use std::ptr::{null, null_mut};
+        unsafe extern "win64" fn tick(_: HANDLE, ctx: HANDLE, _: HANDLE) {
+            (*ctx.cast::<AtomicU64>()).fetch_add(1, Ordering::AcqRel);
+        }
+        let ticks = AtomicU64::new(0);
+        unsafe {
+            let timer = CreateThreadpoolTimer(tick, (&ticks as *const AtomicU64).cast_mut().cast(), null_mut());
+            let mut packed = [0u8; 9];
+            let zero = packed.as_mut_ptr().add(1).cast::<FILETIME>();
+            assert_eq!(SetThreadpoolTimerEx(timer, zero, 0, 0), FALSE);
+            WaitForThreadpoolTimerCallbacks(timer, FALSE);
+            assert_eq!(ticks.load(Ordering::Acquire), 1);
+            assert_eq!(IsThreadpoolTimerSet(timer), TRUE);
+            assert_eq!(SetThreadpoolTimerEx(timer, zero, 0, 0), TRUE);
+            WaitForThreadpoolTimerCallbacks(timer, FALSE);
+            assert_eq!(ticks.load(Ordering::Acquire), 2);
+            assert_eq!(SetThreadpoolTimerEx(timer, null(), 0, 0), TRUE);
+            assert_eq!(IsThreadpoolTimerSet(timer), FALSE);
+            CloseThreadpoolTimer(timer);
+            assert!(pin_timer(timer).is_none());
+            CloseThreadpoolTimer(timer);
+        }
+    }
 
     #[test]
     fn group_shutdown_detaches_pending_io_and_prevents_callback_rearming() {
@@ -1495,15 +2080,18 @@ mod tests {
             let io = CreateThreadpoolIo(rd, io_cb as *const c_void, null_mut(), env.cast());
             assert!(!io.is_null());
             // Keep test-only references, just as an executing callback does.
-            let timer_ref = clone_arc_from_raw(timer);
-            let wait_ref = clone_arc_from_raw(wait);
-            let io_ref = clone_arc_from_raw(io);
+            let timer_ref = pin_timer(timer).unwrap();
+            let wait_ref = pin_wait(wait).unwrap();
+            let io_ref = IOS.pin(io).unwrap();
             SetThreadpoolWait(wait, source, null());
             StartThreadpoolIo(io);
             assert_eq!(io_ref.state.lock().unwrap().pending_io, 1);
             CloseThreadpoolCleanupGroupMembers(group, TRUE, null_mut());
+            assert!(pin_timer(timer).is_none());
+            assert!(pin_wait(wait).is_none());
+            assert!(IOS.pin(io).is_none());
             assert!(!handle_has_completion_sink(rd));
-            assert!(!io_ref.dispatch_completion(0, 0, 0));
+            assert!(!io_ref.dispatch_completion_status(0, 0, 0));
             StartThreadpoolIo(io);
             assert!(io_ref.state.lock().unwrap().is_idle());
             assert!(timer_ref.membership.is_closing() && wait_ref.membership.is_closing());

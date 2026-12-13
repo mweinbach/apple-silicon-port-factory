@@ -11,7 +11,9 @@ use crate::user32::RECT;
 use crate::va::win64_varargs_thunk;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+
+mod opentype;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -53,6 +55,14 @@ pub const SCRIPT_JUSTIFY_ARABIC_BLANK: u16 = 1;
 pub const SCRIPT_JUSTIFY_CHARACTER: u16 = 2;
 pub const SCRIPT_JUSTIFY_BLANK: u16 = 4;
 pub const SCRIPT_JUSTIFY_ARABIC_NORMAL: u16 = 7;
+pub const SCRIPT_JUSTIFY_ARABIC_KASHIDA: u16 = 8;
+pub const SCRIPT_JUSTIFY_ARABIC_ALEF: u16 = 9;
+pub const SCRIPT_JUSTIFY_ARABIC_HA: u16 = 10;
+pub const SCRIPT_JUSTIFY_ARABIC_RA: u16 = 11;
+pub const SCRIPT_JUSTIFY_ARABIC_BA: u16 = 12;
+pub const SCRIPT_JUSTIFY_ARABIC_BARA: u16 = 13;
+pub const SCRIPT_JUSTIFY_ARABIC_SEEN: u16 = 14;
+pub const SCRIPT_JUSTIFY_ARABIC_SEEN_M: u16 = 15;
 
 #[inline]
 const fn ot_tag(b: &[u8; 4]) -> u32 {
@@ -383,6 +393,13 @@ pub struct ABC {
 }
 const _: () = assert!(std::mem::size_of::<ABC>() == 12);
 
+impl ABC {
+    fn advance(self) -> i32 {
+        (self.abc_a as i64 + self.abc_b as i64 + self.abc_c as i64)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SCRIPT_GLYPHPROP {
@@ -612,7 +629,7 @@ enum BidiClass {
     ON,  // Other Neutral
 }
 
-fn is_combining_mark(ch: u32) -> bool {
+pub(in crate::misc) fn is_combining_mark(ch: u32) -> bool {
     matches!(
         ch,
         0x0300..=0x036F
@@ -638,7 +655,7 @@ fn is_combining_mark(ch: u32) -> bool {
     )
 }
 
-fn is_zero_width_char(ch: u16) -> bool {
+pub(in crate::misc) fn is_zero_width_char(ch: u16) -> bool {
     matches!(
         ch,
         0x0000..=0x0008
@@ -993,7 +1010,11 @@ struct ScriptCacheData {
     height: i32,
     ave_char_width: i32,
     sfp: SCRIPT_FONTPROPERTIES,
-    glyph_widths: HashMap<u16, i32>,
+    glyph_widths: Mutex<HashMap<u16, i32>>,
+    cmap: Mutex<HashMap<u32, u16>>,
+    abc_widths: Mutex<HashMap<u16, ABC>>,
+    indexed: bool,
+    layout: OnceLock<opentype::Layout>,
 }
 
 impl ScriptCacheData {
@@ -1009,7 +1030,7 @@ impl ScriptCacheData {
         } else {
             (16, 8)
         };
-        Self {
+        let mut cache = Self {
             height,
             ave_char_width: ave,
             sfp: SCRIPT_FONTPROPERTIES {
@@ -1020,16 +1041,139 @@ impl ScriptCacheData {
                 wg_kashida: 0x0640,
                 i_kashida_width: ave.max(4),
             },
-            glyph_widths: HashMap::new(),
+            glyph_widths: Mutex::new(HashMap::new()),
+            cmap: Mutex::new(HashMap::new()),
+            abc_widths: Mutex::new(HashMap::new()),
+            indexed: ok && tm.tmPitchAndFamily & (2 | 4 | 8) != 0,
+            layout: OnceLock::new(),
+        };
+        if cache.indexed {
+            if let Ok((glyphs, _)) = cache.map_chars(hdc, &[0x20, 0xfffd, 0x0640]) {
+                cache.sfp.wg_blank = glyphs[0];
+                cache.sfp.wg_invalid = glyphs[1];
+                cache.sfp.wg_kashida = glyphs[2];
+                cache.sfp.i_kashida_width = if glyphs[2] != 0 {
+                    cache
+                        .glyph_abc(hdc, &glyphs[2..])
+                        .map_or(0, |w| w[0].advance())
+                } else {
+                    0
+                };
+            } else {
+                cache.indexed = false;
+            }
         }
+        cache
     }
 
-    unsafe fn glyph_advance(&mut self, hdc: usize, glyph: u16) -> i32 {
-        if let Some(&w) = self.glyph_widths.get(&glyph) {
+    // Keep UTF-16 character codes, face-specific glyph indices, and ABC
+    // widths in separate caches. The same integer has a different meaning
+    // in each domain. A cache-only lookup cannot manufacture a mapping.
+    unsafe fn map_chars(&self, hdc: usize, chars: &[u16]) -> Result<(Vec<u16>, bool), HRESULT> {
+        let key = |i: usize| {
+            let first = chars[i];
+            if (0xd800..=0xdbff).contains(&first)
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|u| (0xdc00..=0xdfff).contains(u))
+            {
+                ((first as u32) << 16 | chars[i + 1] as u32, 2)
+            } else {
+                (first as u32, 1)
+            }
+        };
+        let mut out = vec![0u16; chars.len()];
+        let mut i = 0;
+        let mut missing = false;
+        {
+            let cmap = self.cmap.lock().unwrap();
+            while i < chars.len() {
+                let (code, len) = key(i);
+                let Some(&glyph) = cmap.get(&code) else { break };
+                out[i] = glyph;
+                missing |= glyph == 0;
+                i += len;
+            }
+        }
+        if i != chars.len() {
+            if hdc == 0 {
+                return Err(E_PENDING);
+            }
+            let count = (chars.len() - i) as i32;
+            if gdi32::GetGlyphIndicesW(hdc, chars[i..].as_ptr(), count, out[i..].as_mut_ptr(), 1)
+                != count as u32
+            {
+                return Err(E_FAIL);
+            }
+            let mut cmap = self.cmap.lock().unwrap();
+            while i < chars.len() {
+                let (code, len) = key(i);
+                if out[i] == u16::MAX {
+                    out[i] = 0;
+                    missing = true;
+                }
+                if len == 2 {
+                    out[i + 1] = 0;
+                }
+                cmap.insert(code, out[i]);
+                i += len;
+            }
+        }
+        Ok((out, missing))
+    }
+
+    unsafe fn glyph_abc(&self, hdc: usize, glyphs: &[u16]) -> Result<Vec<ABC>, HRESULT> {
+        let mut widths = Vec::with_capacity(glyphs.len());
+        {
+            let known = self.abc_widths.lock().unwrap();
+            for glyph in glyphs {
+                let Some(&width) = known.get(glyph) else {
+                    break;
+                };
+                widths.push(width);
+            }
+        }
+        let first = widths.len();
+        if first != glyphs.len() {
+            if hdc == 0 {
+                return Err(E_PENDING);
+            }
+            widths.resize(glyphs.len(), ABC::default());
+            if gdi32::GetCharABCWidthsI(
+                hdc,
+                0,
+                (glyphs.len() - first) as u32,
+                glyphs[first..].as_ptr(),
+                widths[first..].as_mut_ptr().cast(),
+            ) == FALSE
+            {
+                return Err(E_FAIL);
+            }
+            let mut known = self.abc_widths.lock().unwrap();
+            for i in first..glyphs.len() {
+                known.insert(glyphs[i], widths[i]);
+            }
+        }
+        Ok(widths)
+    }
+
+    unsafe fn layout(&self, hdc: usize) -> Result<&opentype::Layout, HRESULT> {
+        if let Some(layout) = self.layout.get() {
+            return Ok(layout);
+        }
+        if hdc == 0 {
+            return Err(E_PENDING);
+        }
+        let layout = opentype::Layout::load(hdc)?;
+        Ok(self.layout.get_or_init(|| layout))
+    }
+
+    unsafe fn glyph_advance(&self, hdc: usize, glyph: u16) -> i32 {
+        if let Some(&w) = self.glyph_widths.lock().unwrap().get(&glyph) {
             return w;
         }
         if is_zero_width_char(glyph) {
-            self.glyph_widths.insert(glyph, 0);
+            self.glyph_widths.lock().unwrap().insert(glyph, 0);
             return 0;
         }
         let w = if hdc != 0 {
@@ -1043,37 +1187,80 @@ impl ScriptCacheData {
         } else {
             self.fallback_advance(glyph)
         };
-        self.glyph_widths.insert(glyph, w);
+        self.glyph_widths.lock().unwrap().insert(glyph, w);
         w
     }
 
     fn fallback_advance(&self, ch: u16) -> i32 {
         let ave = self.ave_char_width.max(4);
         match ch {
-            0x0020 => (ave * 2 / 3).max(3),
+            0x0020 => (ave.saturating_mul(2) / 3).max(3),
             0x0021 | 0x0027 | 0x002C | 0x002E | 0x003A | 0x003B | 0x0069 | 0x006C | 0x007C
-            | 0x0049 => (ave * 2 / 3).max(3),
-            0x004D | 0x0057 | 0x006D | 0x0077 => (ave * 4 / 3).max(ave + 1),
-            0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF01..=0xFF60 => ave * 2,
+            | 0x0049 => (ave.saturating_mul(2) / 3).max(3),
+            0x004D | 0x0057 | 0x006D | 0x0077 => {
+                (ave.saturating_mul(4) / 3).max(ave.saturating_add(1))
+            }
+            0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF01..=0xFF60 => {
+                ave.saturating_mul(2)
+            }
             _ => ave,
         }
     }
 }
 
-unsafe fn ensure_cache<'a>(hdc: usize, psc: *mut *mut c_void) -> Result<&'a mut ScriptCacheData, HRESULT> {
-    if psc.is_null() {
+// SCRIPT_CACHE is an opaque handle. Look it up instead of dereferencing
+// a guest-supplied address. Taking an Arc also keeps the layout tables
+// alive if a concurrent ScriptFreeCache removes the registration.
+fn script_caches() -> &'static Mutex<HashMap<usize, Arc<ScriptCacheData>>> {
+    static CACHES: OnceLock<Mutex<HashMap<usize, Arc<ScriptCacheData>>>> = OnceLock::new();
+    CACHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_cache<T>(registry: &mut HashMap<usize, Arc<T>>, cache: &Arc<T>) -> *mut c_void {
+    // Do not reuse a recently freed Arc address as an opaque handle.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    loop {
+        let handle = NEXT.fetch_add(1, Ordering::Relaxed);
+        if handle != 0 && !registry.contains_key(&handle) {
+            registry.insert(handle, cache.clone());
+            return handle as *mut c_void;
+        }
+    }
+}
+
+unsafe fn ensure_cache(hdc: usize, psc: *mut *mut c_void) -> Result<Arc<ScriptCacheData>, HRESULT> {
+    if !gdi32::guest_buffer(psc, 1, false) {
         return Err(E_INVALIDARG);
     }
+    let registry = script_caches().lock().unwrap();
     let existing = psc.read_unaligned();
     if !existing.is_null() {
-        return Ok(&mut *(existing as *mut ScriptCacheData));
+        return registry
+            .get(&(existing as usize))
+            .cloned()
+            .ok_or(E_INVALIDARG);
     }
+    drop(registry);
     if hdc == 0 {
         return Err(E_PENDING);
     }
-    let cache = Box::into_raw(Box::new(ScriptCacheData::from_hdc(hdc)));
-    psc.write_unaligned(cache as *mut c_void);
-    Ok(&mut *cache)
+    if !gdi32::guest_buffer(psc, 1, true) || gdi32::GetCurrentObject(hdc, 6 /* OBJ_FONT */) == 0 {
+        return Err(E_INVALIDARG);
+    }
+    let cache = Arc::new(ScriptCacheData::from_hdc(hdc));
+    // Font lookup touches the DC and font resource registries. Hold no
+    // script handle lock across it. A concurrent initializer can win.
+    let mut registry = script_caches().lock().unwrap();
+    let existing = psc.read_unaligned();
+    if !existing.is_null() {
+        return registry
+            .get(&(existing as usize))
+            .cloned()
+            .ok_or(E_INVALIDARG);
+    }
+    psc.write_unaligned(register_cache(&mut registry, &cache));
+    Ok(cache)
 }
 
 // ---------------------------------------------------------------------------
@@ -1088,11 +1275,10 @@ struct AnalyzedRun {
     visattr: Vec<SCRIPT_VISATTR>,
     advances: Vec<i32>,
     goffsets: Vec<GOFFSET>,
-    abc: ABC,
+    width: i32,
 }
 
 struct ScriptStringAnalysisData {
-    magic: u32,
     hdc: usize,
     flags: u32,
     chars: Vec<u16>,
@@ -1101,32 +1287,23 @@ struct ScriptStringAnalysisData {
     log_attr: Vec<SCRIPT_LOGATTR>,
     runs: Vec<AnalyzedRun>,
     vis_to_log: Vec<i32>,
-    cache: *mut c_void,
+    cache: usize,
 }
 
-const SSA_MAGIC: u32 = 0x5553_5031; // 'USP1'
+fn analyses() -> &'static Mutex<HashMap<usize, Arc<ScriptStringAnalysisData>>> {
+    static ANALYSES: OnceLock<Mutex<HashMap<usize, Arc<ScriptStringAnalysisData>>>> =
+        OnceLock::new();
+    ANALYSES.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 impl Drop for ScriptStringAnalysisData {
     fn drop(&mut self) {
-        if !self.cache.is_null() {
-            unsafe {
-                let mut c = self.cache;
-                let _ = ScriptFreeCache(&mut c);
-            }
-            self.cache = std::ptr::null_mut();
-        }
+        script_caches().lock().unwrap().remove(&self.cache);
     }
 }
 
-unsafe fn get_ssa<'a>(ssa: *mut c_void) -> Option<&'a ScriptStringAnalysisData> {
-    if ssa.is_null() {
-        return None;
-    }
-    let ptr = ssa as *const ScriptStringAnalysisData;
-    if std::ptr::read_unaligned(&raw const (*ptr).magic) != SSA_MAGIC {
-        return None;
-    }
-    Some(&*ptr)
+fn get_ssa(ssa: *mut c_void) -> Option<Arc<ScriptStringAnalysisData>> {
+    analyses().lock().unwrap().get(&(ssa as usize)).cloned()
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,6 +1368,7 @@ fn itemize_impl(
 
 /// Compute visual `[x_left, x_right]` spans for each logical cluster in a run.
 struct ClusterSpan {
+    glyphs: std::ops::Range<usize>,
     char_start: usize,
     char_count: usize,
     x_left: i32,
@@ -1249,6 +1427,7 @@ fn compute_cluster_spans(
         let x_left = glyph_x.get(g_lo).copied().unwrap_or(0);
         let x_right = glyph_x.get(g_hi).copied().unwrap_or(total_w);
         spans.push(ClusterSpan {
+            glyphs: g_lo..g_hi,
             char_start: c_start,
             char_count: c_cnt,
             x_left,
@@ -1294,9 +1473,15 @@ pub unsafe extern "win64" fn ScriptFreeCache(psc: *mut *mut c_void) -> HRESULT {
     if psc.is_null() {
         return S_OK;
     }
+    if !gdi32::guest_buffer(psc, 1, true) {
+        return E_INVALIDARG;
+    }
+    let mut registry = script_caches().lock().unwrap();
     let p = psc.read_unaligned();
     if !p.is_null() {
-        drop(Box::from_raw(p as *mut ScriptCacheData));
+        if registry.remove(&(p as usize)).is_none() {
+            return E_INVALIDARG;
+        }
         psc.write_unaligned(std::ptr::null_mut());
     }
     S_OK
@@ -1324,7 +1509,7 @@ pub unsafe extern "win64" fn ScriptGetFontProperties(
     psc: *mut *mut c_void,
     sfp: *mut SCRIPT_FONTPROPERTIES,
 ) -> HRESULT {
-    if sfp.is_null() {
+    if !gdi32::guest_buffer(sfp, 1, true) {
         return E_INVALIDARG;
     }
     let req = sfp.read_unaligned();
@@ -1611,19 +1796,47 @@ pub unsafe extern "win64" fn ScriptGetCMap(
     dw_flags: u32,
     out_glyphs: *mut u16,
 ) -> HRESULT {
-    if chars.is_null() || out_glyphs.is_null() || c_chars < 0 {
+    if chars.is_null()
+        || out_glyphs.is_null()
+        || c_chars < 0
+        || !gdi32::guest_buffer(chars, c_chars as usize, false)
+        || !gdi32::guest_buffer(out_glyphs, c_chars as usize, true)
+    {
         return E_INVALIDARG;
     }
-    if let Err(hr) = ensure_cache(hdc, psc) {
-        return hr;
+    let cache = match ensure_cache(hdc, psc) {
+        Ok(cache) => cache,
+        Err(hr) => return hr,
+    };
+    let mut result = S_OK;
+    let mut at = 0;
+    let mut block = [0u16; 1024];
+    while at < c_chars as usize {
+        let mut n = block.len().min(c_chars as usize - at);
+        for (i, ch) in block[..n].iter_mut().enumerate() {
+            let u = chars.add(at + i).read_unaligned();
+            *ch = if dw_flags & SGCM_RTL != 0 {
+                mirror_char(u)
+            } else {
+                u
+            };
+        }
+        if at + n < c_chars as usize && (0xd800..=0xdbff).contains(&block[n - 1]) {
+            n -= 1;
+        }
+        let (glyphs, missing) = match cache.map_chars(hdc, &block[..n]) {
+            Ok(mapped) => mapped,
+            Err(hr) => return hr,
+        };
+        if missing {
+            result = S_FALSE;
+        }
+        for (i, &glyph) in glyphs.iter().enumerate() {
+            out_glyphs.add(at + i).write_unaligned(glyph);
+        }
+        at += n;
     }
-    let slice = strings::read_wide_slice(chars, c_chars as usize);
-    let rtl = (dw_flags & SGCM_RTL) != 0;
-    for (i, &c) in slice.iter().enumerate() {
-        let g = if rtl { mirror_char(c) } else { c };
-        out_glyphs.add(i).write_unaligned(g);
-    }
-    S_OK
+    result
 }
 
 pub unsafe extern "win64" fn ScriptGetGlyphABCWidth(
@@ -1632,16 +1845,167 @@ pub unsafe extern "win64" fn ScriptGetGlyphABCWidth(
     w_glyph: u16,
     p_abc: *mut ABC,
 ) -> HRESULT {
-    if p_abc.is_null() {
+    if !gdi32::guest_buffer(p_abc, 1, true) {
         return E_INVALIDARG;
     }
     let cache = match ensure_cache(hdc, psc) {
         Ok(c) => c,
         Err(hr) => return hr,
     };
-    let adv = cache.glyph_advance(hdc, w_glyph).max(0) as u32;
-    p_abc.write_unaligned(ABC { abc_a: 0, abc_b: adv, abc_c: 0 });
-    S_OK
+    match cache.glyph_abc(hdc, &[w_glyph]) {
+        Ok(widths) => {
+            p_abc.write_unaligned(widths[0]);
+            S_OK
+        }
+        Err(E_FAIL) => S_FALSE,
+        Err(hr) => hr,
+    }
+}
+
+pub(in crate::misc) fn arabic_shape_code(
+    chars: &[u16],
+    i: usize,
+    ch: u16,
+    before: bool,
+    after: bool,
+) -> u16 {
+    let Some((iso, fin, init, med)) = arabic_forms(ch) else {
+        return ch;
+    };
+    let previous = chars[..i]
+        .iter()
+        .rev()
+        .find(|&&u| !is_combining_mark(u as u32))
+        .map_or(before, |&u| arabic_joins_left(u));
+    let next = chars[i + 1..]
+        .iter()
+        .find(|&&u| !is_combining_mark(u as u32))
+        .map_or(after, |&u| arabic_joins_right(u));
+    match (previous, next) {
+        (true, true) => med.unwrap_or(fin),
+        (true, false) => fin,
+        (false, true) => init.unwrap_or(iso),
+        (false, false) => iso,
+    }
+}
+
+// GetCharacterPlacement can request explicit ligation and/or kerning.
+// Reuse the checked OpenType parser and keep a logical character map
+// separate from the visual order applied by GDI.
+pub(in crate::misc) unsafe fn placement_layout(
+    hdc: usize,
+    height: i32,
+    chars: &[u16],
+    glyphs: &mut Vec<u16>,
+    ligate: Option<u16>,
+    kerning: bool,
+) -> Result<(Vec<usize>, Vec<i32>, Vec<bool>), HRESULT> {
+    if chars.len() != glyphs.len() {
+        return Err(E_INVALIDARG);
+    }
+    if ligate.is_none() && !kerning && !chars.iter().any(|c| (0xd800..=0xdbff).contains(c)) {
+        return Ok((
+            (0..chars.len()).collect(),
+            vec![0; chars.len()],
+            chars.iter().map(|&c| is_combining_mark(c as u32)).collect(),
+        ));
+    }
+    let layout = if ligate.is_some() || kerning {
+        Some(opentype::Layout::load(hdc)?)
+    } else {
+        None
+    };
+    let mut index = Vec::with_capacity(chars.len());
+    let mut kern = Vec::new();
+    let mut marks = Vec::with_capacity(chars.len());
+    let mut output = Vec::with_capacity(chars.len());
+    let mut start = 0;
+    while start < chars.len() {
+        let script = script_ot_tag(classify_script(chars[start]));
+        let mut end = start;
+        let mut ids = Vec::new();
+        let mut clusters = Vec::new();
+        let mut vis = Vec::new();
+        while end < chars.len() {
+            let ch = chars[end];
+            let mark = is_combining_mark(ch as u32);
+            if !mark && script_ot_tag(classify_script(ch)) != script {
+                break;
+            }
+            let pair = (0xd800..=0xdbff).contains(&ch)
+                && chars
+                    .get(end + 1)
+                    .is_some_and(|c| (0xdc00..=0xdfff).contains(c));
+            let width = if pair { 2 } else { 1 };
+            if end - start + width > u16::MAX as usize {
+                break;
+            }
+            clusters.resize(clusters.len() + width, ids.len() as u16);
+            ids.push(glyphs[end]);
+            vis.push(SCRIPT_VISATTR::new(SCRIPT_JUSTIFY_NONE, true, mark, false));
+            end += width;
+        }
+        if let Some(layout) = &layout {
+            if let Some(limit) = ligate {
+                let features =
+                    opentype::Features::for_gdi(script, ot_tag(b"liga"), end - start, limit);
+                layout.substitute_ranges(&features, &mut ids, &mut clusters, &mut vis, false)?;
+            }
+            if kerning {
+                let features = opentype::Features::for_gdi(script, ot_tag(b"kern"), end - start, 0);
+                let values =
+                    layout.position_ranges(&features, &ids, &clusters, &vis, false, height)?;
+                kern.extend(values.iter().map(|v| v[2]));
+            }
+        }
+        index.extend(clusters.iter().map(|&c| output.len() + c as usize));
+        marks.extend(vis.iter().map(|a| a.f_diacritic()));
+        output.extend(ids);
+        start = end;
+    }
+    if !kerning {
+        kern.resize(output.len(), 0);
+    }
+    *glyphs = output;
+    Ok((index, kern, marks))
+}
+
+// Arabic justification classes follow Wine 12.0-rc2
+// dlls/gdi32/uniscribe/shape.c (Copyright 2010 CodeWeavers, Aric Stewart,
+// LGPL-2.1-or-later) and the SCRIPT_JUSTIFY enum. Determine the connecting
+// form while the logical character order is still available.
+fn arabic_justification(ch: u16, shaped: u16) -> u16 {
+    if ch == 0x0640 {
+        return SCRIPT_JUSTIFY_ARABIC_KASHIDA;
+    }
+    let Some((iso, final_form, initial, medial)) = arabic_forms(ch) else {
+        return SCRIPT_JUSTIFY_NONE;
+    };
+    if shaped == iso {
+        return SCRIPT_JUSTIFY_NONE;
+    }
+    if ch == 0x0633 {
+        if Some(shaped) == initial {
+            return SCRIPT_JUSTIFY_ARABIC_SEEN;
+        }
+        if Some(shaped) == medial {
+            return SCRIPT_JUSTIFY_ARABIC_SEEN_M;
+        }
+    }
+    if shaped == final_form {
+        return match ch {
+            0x0622 | 0x0623 | 0x0625 | 0x0627 => SCRIPT_JUSTIFY_ARABIC_ALEF,
+            0x0647 => SCRIPT_JUSTIFY_ARABIC_HA,
+            0x0631 => SCRIPT_JUSTIFY_ARABIC_RA,
+            0x0628 => SCRIPT_JUSTIFY_ARABIC_BA,
+            _ => SCRIPT_JUSTIFY_NONE,
+        };
+    }
+    if Some(shaped) == medial {
+        SCRIPT_JUSTIFY_ARABIC_NORMAL
+    } else {
+        SCRIPT_JUSTIFY_NONE
+    }
 }
 
 fn shape_chars_core(
@@ -1673,21 +2037,7 @@ fn shape_chars_core(
         }
         // Contextual Arabic shaping into Presentation Forms-B when in Arabic script.
         if script == SCRIPT_ARABIC && !sa.f_no_glyph_index() {
-            if let Some((iso, fin, init, med)) = arabic_forms(ch) {
-                let prev_joins = (0..i)
-                    .rev()
-                    .find(|&k| !is_combining_mark(chars[k] as u32))
-                    .is_some_and(|k| arabic_joins_left(chars[k]));
-                let next_joins = (i + 1..n)
-                    .find(|&k| !is_combining_mark(chars[k] as u32))
-                    .is_some_and(|k| arabic_joins_right(chars[k]));
-                ch = match (prev_joins, next_joins) {
-                    (true, true) => med.unwrap_or(fin),
-                    (true, false) => fin,
-                    (false, true) => init.unwrap_or(iso),
-                    (false, false) => iso,
-                };
-            }
+            ch = arabic_shape_code(chars, i, ch, sa.word0 & 0x1000 != 0, sa.word0 & 0x2000 != 0);
         }
 
         let comb = is_combining_mark(chars[i] as u32);
@@ -1698,10 +2048,15 @@ fn shape_chars_core(
             } else {
                 SCRIPT_JUSTIFY_BLANK
             }
-        } else if script_props(script).needs_char_justify() {
-            SCRIPT_JUSTIFY_CHARACTER
         } else if script == SCRIPT_ARABIC && !comb {
-            SCRIPT_JUSTIFY_ARABIC_NORMAL
+            let form = if sa.f_no_glyph_index() {
+                arabic_shape_code(chars, i, ch, sa.word0 & 0x1000 != 0, sa.word0 & 0x2000 != 0)
+            } else {
+                ch
+            };
+            arabic_justification(chars[i], form)
+        } else if script_props(script).needs_char_justify() && !comb {
+            SCRIPT_JUSTIFY_CHARACTER
         } else {
             SCRIPT_JUSTIFY_NONE
         };
@@ -1720,12 +2075,82 @@ fn shape_chars_core(
         let g_len = logical_glyphs.len();
         logical_glyphs.reverse();
         logical_vis.reverse();
-        for c in &mut log_clust {
-            *c = (g_len - 1) as u16 - *c;
+        // A cluster points to its first visual glyph. Combining marks
+        // precede their base in this reversed run.
+        let mut start = 0usize;
+        while start < log_clust.len() {
+            let mut end = start + 1;
+            while end < log_clust.len() && log_clust[end] == log_clust[start] {
+                end += 1;
+            }
+            log_clust[start..end].fill((g_len - end) as u16);
+            start = end;
         }
     }
 
     (logical_glyphs, log_clust, logical_vis)
+}
+
+unsafe fn shape_for_font(
+    hdc: usize,
+    cache: &ScriptCacheData,
+    chars: &[u16],
+    sa: &mut SCRIPT_ANALYSIS,
+) -> Result<(Vec<u16>, Vec<u16>, Vec<SCRIPT_VISATTR>), HRESULT> {
+    let (mut codes, mut clusters, mut vis) = shape_chars_core(chars, sa);
+    // A visual-order reversal reverses characters, never the two code
+    // units of a single supplementary character.
+    let rtl = sa.f_rtl() && !sa.f_logical_order();
+    for i in 1..chars.len() {
+        if (0xd800..=0xdbff).contains(&chars[i - 1]) && (0xdc00..=0xdfff).contains(&chars[i]) {
+            let first = if rtl { chars.len() - i - 1 } else { i - 1 };
+            if rtl {
+                codes.swap(first, first + 1);
+                vis.swap(first, first + 1);
+            }
+            let mut end = i + 1;
+            while end < chars.len() && is_combining_mark(chars[end] as u32) {
+                end += 1;
+            }
+            let start = if rtl { chars.len() - end } else { first };
+            clusters[i - 1..end].fill(start as u16);
+            vis[first + 1] = SCRIPT_VISATTR::new(SCRIPT_JUSTIFY_NONE, false, false, true);
+        }
+    }
+    if !cache.indexed || sa.f_no_glyph_index() {
+        sa.set_f_no_glyph_index(true);
+        return Ok((codes, clusters, vis));
+    }
+
+    // The script helper supplies transformed characters (mirroring,
+    // numeral substitution and contextual Arabic forms). Glyph-index
+    // runs must use the same physical font mapping as ScriptGetCMap.
+    let (mut glyphs, _) = cache.map_chars(hdc, &codes)?;
+    if codes.iter().any(|u| (0xd800..=0xdbff).contains(u)) {
+        let mut index_map = Vec::with_capacity(codes.len());
+        let mut read = 0;
+        let mut written = 0;
+        while read < codes.len() {
+            let paired = (0xd800..=0xdbff).contains(&codes[read])
+                && codes
+                    .get(read + 1)
+                    .is_some_and(|u| (0xdc00..=0xdfff).contains(u));
+            glyphs[written] = glyphs[read];
+            vis[written] = vis[read];
+            index_map.push(written as u16);
+            if paired {
+                index_map.push(written as u16);
+            }
+            written += 1;
+            read += if paired { 2 } else { 1 };
+        }
+        glyphs.truncate(written);
+        vis.truncate(written);
+        for c in &mut clusters {
+            *c = index_map[*c as usize];
+        }
+    }
+    Ok((glyphs, clusters, vis))
 }
 
 pub unsafe extern "win64" fn ScriptShape(
@@ -1751,15 +2176,36 @@ pub unsafe extern "win64" fn ScriptShape(
     {
         return E_INVALIDARG;
     }
-    if let Err(hr) = ensure_cache(hdc, psc) {
-        return hr;
+    if c_chars > u16::MAX as i32 {
+        // SCRIPT_ITEM clusters are WORD indices.
+        return E_OUTOFMEMORY;
     }
-    let sa = psa.read_unaligned();
+    if !gdi32::guest_buffer(chars, c_chars as usize, false)
+        || !gdi32::guest_buffer(psa, 1, true)
+        || !gdi32::guest_buffer(log_clust, c_chars as usize, true)
+        || !gdi32::guest_buffer(pc_glyphs, 1, true)
+    {
+        return E_INVALIDARG;
+    }
+    let cache = match ensure_cache(hdc, psc) {
+        Ok(cache) => cache,
+        Err(hr) => return hr,
+    };
+    let mut sa = psa.read_unaligned();
     let slice = strings::read_wide_slice(chars, c_chars as usize);
-    let (glyphs, clust, vis) = shape_chars_core(&slice, &sa);
+    let (glyphs, clust, vis) = match shape_for_font(hdc, &cache, &slice, &mut sa) {
+        Ok(shaped) => shaped,
+        Err(hr) => return hr,
+    };
     if glyphs.len() > c_max_glyphs as usize {
         return E_OUTOFMEMORY;
     }
+    if !gdi32::guest_buffer(out_glyphs, glyphs.len(), true)
+        || !gdi32::guest_buffer(psva, glyphs.len(), true)
+    {
+        return E_INVALIDARG;
+    }
+    psa.write_unaligned(sa);
     for (i, &g) in glyphs.iter().enumerate() {
         out_glyphs.add(i).write_unaligned(g);
     }
@@ -1779,11 +2225,11 @@ pub unsafe extern "win64" fn ScriptShapeOpenType(
     hdc: usize,
     psc: *mut *mut c_void,
     psa: *mut SCRIPT_ANALYSIS,
-    _tag_script: u32,
-    _tag_lang_sys: u32,
-    _rc_range_chars: *const i32,
-    _rp_range_props: *const *const c_void,
-    _c_ranges: i32,
+    tag_script: u32,
+    tag_lang_sys: u32,
+    rc_range_chars: *const i32,
+    rp_range_props: *const *const c_void,
+    c_ranges: i32,
     chars: LPCWSTR,
     c_chars: isize,
     c_max_glyphs: isize,
@@ -1796,7 +2242,6 @@ pub unsafe extern "win64" fn ScriptShapeOpenType(
     let c_chars = c_chars as i32;
     let c_max_glyphs = c_max_glyphs as i32;
     if chars.is_null()
-        || psa.is_null()
         || log_clust.is_null()
         || out_glyphs.is_null()
         || out_glyph_props.is_null()
@@ -1806,28 +2251,101 @@ pub unsafe extern "win64" fn ScriptShapeOpenType(
     {
         return E_INVALIDARG;
     }
-    if let Err(hr) = ensure_cache(hdc, psc) {
-        return hr;
+    if c_chars > u16::MAX as i32 {
+        // SCRIPT_ITEM clusters are WORD indices.
+        return E_OUTOFMEMORY;
     }
-    let sa = psa.read_unaligned();
+    if !gdi32::guest_buffer(chars, c_chars as usize, false)
+        || (!psa.is_null() && !gdi32::guest_buffer(psa, 1, true))
+        || !gdi32::guest_buffer(log_clust, c_chars as usize, true)
+        || !gdi32::guest_buffer(pc_glyphs, 1, true)
+        || (!p_char_props.is_null() && !gdi32::guest_buffer(p_char_props, c_chars as usize, true))
+    {
+        return E_INVALIDARG;
+    }
+    let mut sa = if psa.is_null() {
+        SCRIPT_ANALYSIS::default()
+    } else {
+        psa.read_unaligned()
+    };
+    let script = if tag_script == 0 {
+        script_ot_tag(sa.script())
+    } else {
+        tag_script
+    };
+    let features = match opentype::Features::read(
+        script,
+        tag_lang_sys,
+        rc_range_chars,
+        rp_range_props,
+        c_ranges,
+        c_chars as usize,
+    ) {
+        Ok(features) => features,
+        Err(hr) => return hr,
+    };
+    let cache = match ensure_cache(hdc, psc) {
+        Ok(cache) => cache,
+        Err(hr) => return hr,
+    };
     let slice = strings::read_wide_slice(chars, c_chars as usize);
-    let (glyphs, clust, vis) = shape_chars_core(&slice, &sa);
+    let (mut glyphs, mut clust, mut vis) = match shape_for_font(hdc, &cache, &slice, &mut sa) {
+        Ok(shaped) => shaped,
+        Err(hr) => return hr,
+    };
+    if features.active()
+        && !sa.f_no_glyph_index()
+        && (psa.is_null() || sa.script() != SCRIPT_UNDEFINED)
+    {
+        let rtl = sa.f_rtl() && !sa.f_logical_order();
+        if let Err(hr) = cache.layout(hdc).and_then(|layout| {
+            layout.substitute_ranges(&features, &mut glyphs, &mut clust, &mut vis, rtl)
+        }) {
+            return hr;
+        }
+        if sa.script() == SCRIPT_ARABIC {
+            for i in 1..slice.len() {
+                if clust[i - 1] == clust[i]
+                    && (i == 1 || clust[i - 2] != clust[i])
+                    && clust.get(i + 1).copied() != Some(clust[i])
+                    && matches!(
+                        (slice[i - 1], slice[i]),
+                        (0x0628, 0x0631) | (0x0631, 0x0628)
+                    )
+                {
+                    let glyph = &mut vis[clust[i] as usize];
+                    glyph.bits = (glyph.bits & !0xf) | SCRIPT_JUSTIFY_ARABIC_BARA;
+                }
+            }
+        }
+    }
     if glyphs.len() > c_max_glyphs as usize {
         return E_OUTOFMEMORY;
     }
+    if !gdi32::guest_buffer(out_glyphs, glyphs.len(), true)
+        || !gdi32::guest_buffer(out_glyph_props, glyphs.len(), true)
+    {
+        return E_INVALIDARG;
+    }
+    if !psa.is_null() {
+        psa.write_unaligned(sa);
+    }
     for (i, &g) in glyphs.iter().enumerate() {
         out_glyphs.add(i).write_unaligned(g);
-        out_glyph_props
-            .add(i)
-            .write_unaligned(SCRIPT_GLYPHPROP { sva: vis[i], reserved: 0 });
+        out_glyph_props.add(i).write_unaligned(SCRIPT_GLYPHPROP {
+            sva: vis[i],
+            reserved: 0,
+        });
     }
     for (i, &c) in clust.iter().enumerate() {
         log_clust.add(i).write_unaligned(c);
         if !p_char_props.is_null() {
-            let alone = !is_combining_mark(slice[i] as u32);
-            p_char_props
-                .add(i)
-                .write_unaligned(SCRIPT_CHARPROP { bits: u16::from(alone) });
+            let alone = !is_combining_mark(slice[i] as u32)
+                && (i == 0 || clust[i - 1] != c)
+                && clust.get(i + 1).copied() != Some(c);
+            p_char_props.add(i).write_unaligned(SCRIPT_CHARPROP {
+                bits: u16::from(alone),
+            });
         }
     }
     pc_glyphs.write_unaligned(glyphs.len() as i32);
@@ -1840,35 +2358,137 @@ pub unsafe extern "win64" fn ScriptPlace(
     glyphs: *const u16,
     c_glyphs: i32,
     psva: *const SCRIPT_VISATTR,
-    _psa: *mut SCRIPT_ANALYSIS,
+    psa: *mut SCRIPT_ANALYSIS,
     pi_advance: *mut i32,
     p_goffset: *mut GOFFSET,
     p_abc: *mut ABC,
 ) -> HRESULT {
-    if glyphs.is_null() || psva.is_null() || pi_advance.is_null() || c_glyphs < 0 {
+    place_run(
+        hdc, psc, glyphs, c_glyphs, psva, psa, pi_advance, p_goffset, p_abc, None,
+    )
+}
+
+unsafe fn place_run(
+    hdc: usize,
+    psc: *mut *mut c_void,
+    glyphs: *const u16,
+    c_glyphs: i32,
+    psva: *const SCRIPT_VISATTR,
+    psa: *const SCRIPT_ANALYSIS,
+    pi_advance: *mut i32,
+    p_goffset: *mut GOFFSET,
+    p_abc: *mut ABC,
+    adjustments: Option<&[[i32; 3]]>,
+) -> HRESULT {
+    if glyphs.is_null()
+        || psva.is_null()
+        || pi_advance.is_null()
+        || c_glyphs < 0
+        || !gdi32::guest_buffer(glyphs, c_glyphs as usize, false)
+        || !gdi32::guest_buffer(psva, c_glyphs as usize, false)
+        || !gdi32::guest_buffer(psa, 1, false)
+        || !gdi32::guest_buffer(pi_advance, c_glyphs as usize, true)
+        || (!p_goffset.is_null() && !gdi32::guest_buffer(p_goffset, c_glyphs as usize, true))
+        || (!p_abc.is_null() && !gdi32::guest_buffer(p_abc, 1, true))
+    {
         return E_INVALIDARG;
     }
     let cache = match ensure_cache(hdc, psc) {
         Ok(c) => c,
         Err(hr) => return hr,
     };
-    let mut total_b: u32 = 0;
-    for i in 0..c_glyphs as usize {
-        let g = glyphs.add(i).read_unaligned();
-        let va = psva.add(i).read_unaligned();
-        let adv = if va.f_zero_width() {
-            0
-        } else {
-            cache.glyph_advance(hdc, g).max(0)
-        };
-        pi_advance.add(i).write_unaligned(adv);
-        if !p_goffset.is_null() {
-            p_goffset.add(i).write_unaligned(GOFFSET { du: 0, dv: 0 });
+    // A and C are the side bearings of the whole inked run. Interior
+    // bearings affect the pen position but are not run overhangs. GPOS
+    // offsets move ink, while its advances move the next glyph's origin.
+    let mut pen = 0i64;
+    let mut ink: Option<(i64, i64)> = None;
+    let mut placed = Vec::new();
+    if placed.try_reserve_exact(c_glyphs as usize).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    let analysis = psa.read_unaligned();
+    let characters = analysis.f_no_glyph_index();
+    let reverse = analysis.f_rtl() && analysis.f_logical_order();
+    let mut ids = [0u16; 1024];
+    for start in (0..c_glyphs as usize).step_by(ids.len()) {
+        let n = (c_glyphs as usize - start).min(ids.len());
+        for (i, g) in ids[..n].iter_mut().enumerate() {
+            *g = glyphs.add(start + i).read_unaligned();
         }
-        total_b = total_b.saturating_add(adv as u32);
+        let physical = if cache.indexed {
+            let mapped;
+            let indices = if characters {
+                mapped = match cache.map_chars(hdc, &ids[..n]) {
+                    Ok((glyphs, _)) => glyphs,
+                    Err(hr) => return hr,
+                };
+                &mapped[..]
+            } else {
+                &ids[..n]
+            };
+            match cache.glyph_abc(hdc, indices) {
+                Ok(widths) => Some(widths),
+                Err(hr) => return hr,
+            }
+        } else {
+            None
+        };
+        for (i, &g) in ids[..n].iter().enumerate() {
+            let va = psva.add(start + i).read_unaligned();
+            let width = if va.f_zero_width() && !va.f_diacritic() {
+                ABC::default()
+            } else if let Some(widths) = &physical {
+                widths[i]
+            } else {
+                ABC {
+                    abc_b: cache.glyph_advance(hdc, g).max(0) as u32,
+                    ..ABC::default()
+                }
+            };
+            let [du, dv, extra] = adjustments.map_or([0; 3], |values| values[start + i]);
+            let advance = if va.f_zero_width() {
+                0
+            } else {
+                width.advance()
+            };
+            let advance = advance.saturating_add(extra);
+            if width.abc_b > 0 {
+                let origin = if reverse {
+                    -pen - i64::from(advance) - i64::from(du)
+                } else {
+                    pen + i64::from(du)
+                };
+                let left = origin + i64::from(width.abc_a);
+                let right = left + i64::from(width.abc_b);
+                ink = Some(ink.map_or((left, right), |(a, b)| (a.min(left), b.max(right))));
+            }
+            placed.push((advance, GOFFSET { du, dv }));
+            pen += i64::from(advance);
+        }
     }
     if !p_abc.is_null() {
-        p_abc.write_unaligned(ABC { abc_a: 0, abc_b: total_b, abc_c: 0 });
+        let (left, right) = ink
+            .map(|(l, r)| if reverse { (l + pen, r + pen) } else { (l, r) })
+            .unwrap_or((0, 0));
+        let (Ok(abc_a), Ok(abc_b), Ok(abc_c)) = (
+            i32::try_from(left),
+            u32::try_from(right - left),
+            i32::try_from(pen - right),
+        ) else {
+            return E_FAIL;
+        };
+        p_abc.write_unaligned(ABC {
+            abc_a,
+            abc_b,
+            abc_c,
+        });
+    }
+    // A cache miss late in a run must not expose a partial set of widths.
+    for (index, (advance, offset)) in placed.into_iter().enumerate() {
+        pi_advance.add(index).write_unaligned(advance);
+        if !p_goffset.is_null() {
+            p_goffset.add(index).write_unaligned(offset);
+        }
     }
     S_OK
 }
@@ -1890,22 +2510,176 @@ unsafe extern "win64" fn script_place_open_type_impl(args: *const u64) -> HRESUL
     let hdc = std::ptr::read_unaligned(args.add(0)) as usize;
     let psc = std::ptr::read_unaligned(args.add(1)) as usize as *mut *mut c_void;
     let psa = std::ptr::read_unaligned(args.add(2)) as usize as *mut SCRIPT_ANALYSIS;
-    // args[3..=11]: tagScript, tagLangSys, rcRangeChars, rpRangeProperties, cRanges,
-    //               pwcChars, pwLogClust, pCharProps, cChars
+    let tag_script = args.add(3).read_unaligned() as u32;
+    let language = args.add(4).read_unaligned() as u32;
+    let lengths = args.add(5).read_unaligned() as *const i32;
+    let props = args.add(6).read_unaligned() as *const *const c_void;
+    let ranges = args.add(7).read_unaligned() as i32;
+    let chars = args.add(8).read_unaligned() as *const u16;
+    let clusters = args.add(9).read_unaligned() as *const u16;
+    let char_props = args.add(10).read_unaligned() as *const SCRIPT_CHARPROP;
+    let c_chars = args.add(11).read_unaligned() as i32;
     let glyphs = std::ptr::read_unaligned(args.add(12)) as usize as *const u16;
     let p_glyph_props = std::ptr::read_unaligned(args.add(13)) as usize as *const SCRIPT_GLYPHPROP;
     let c_glyphs = std::ptr::read_unaligned(args.add(14)) as i32;
     let pi_advance = std::ptr::read_unaligned(args.add(15)) as usize as *mut i32;
     let p_goffset = std::ptr::read_unaligned(args.add(16)) as usize as *mut GOFFSET;
     let p_abc = std::ptr::read_unaligned(args.add(17)) as usize as *mut ABC;
-    if glyphs.is_null() || p_glyph_props.is_null() || pi_advance.is_null() || c_glyphs < 0 {
+    if glyphs.is_null()
+        || p_glyph_props.is_null()
+        || pi_advance.is_null()
+        || c_glyphs < 0
+        || c_chars < 0
+    {
         return E_INVALIDARG;
     }
-    let mut vis = Vec::with_capacity(c_glyphs as usize);
-    for i in 0..c_glyphs as usize {
-        vis.push(p_glyph_props.add(i).read_unaligned().sva);
+    if c_glyphs > u16::MAX as i32 || c_chars > u16::MAX as i32 {
+        return E_OUTOFMEMORY;
     }
-    ScriptPlace(hdc, psc, glyphs, c_glyphs, vis.as_ptr(), psa, pi_advance, p_goffset, p_abc)
+    if !gdi32::guest_buffer(glyphs, c_glyphs as usize, false)
+        || !gdi32::guest_buffer(p_glyph_props, c_glyphs as usize, false)
+        || (!psa.is_null() && !gdi32::guest_buffer(psa, 1, false))
+        || (ranges != 0
+            && (!gdi32::guest_buffer(clusters, c_chars as usize, false)
+                || !gdi32::guest_buffer(chars, c_chars as usize, false)
+                || (!char_props.is_null()
+                    && !gdi32::guest_buffer(char_props, c_chars as usize, false))))
+    {
+        return E_INVALIDARG;
+    }
+    let sa = if psa.is_null() {
+        SCRIPT_ANALYSIS::default()
+    } else {
+        psa.read_unaligned()
+    };
+    let script = if tag_script == 0 {
+        script_ot_tag(sa.script())
+    } else {
+        tag_script
+    };
+    let features = match opentype::Features::read(
+        script,
+        language,
+        lengths,
+        props,
+        ranges,
+        c_chars as usize,
+    ) {
+        Ok(features) => features,
+        Err(hr) => return hr,
+    };
+    let vis = (0..c_glyphs as usize)
+        .map(|i| p_glyph_props.add(i).read_unaligned().sva)
+        .collect::<Vec<_>>();
+    let adjustments = if features.active()
+        && !sa.f_no_glyph_index()
+        && (psa.is_null() || sa.script() != SCRIPT_UNDEFINED)
+    {
+        let cache = match ensure_cache(hdc, psc) {
+            Ok(cache) => cache,
+            Err(hr) => return hr,
+        };
+        let ids = strings::read_wide_slice(glyphs, c_glyphs as usize);
+        let log = strings::read_wide_slice(clusters, c_chars as usize);
+        let rtl = sa.f_rtl() && !sa.f_logical_order();
+        match cache.layout(hdc).and_then(|layout| {
+            let widths = cache.glyph_abc(hdc, &ids)?;
+            let reverse = sa.f_rtl() && sa.f_logical_order();
+            layout.position_run(
+                &features,
+                &ids,
+                &log,
+                &vis,
+                rtl,
+                cache.height,
+                Some(opentype::PlacementInfo {
+                    widths: &widths,
+                    chars: &strings::read_wide_slice(chars, c_chars as usize),
+                    reverse,
+                }),
+            )
+        }) {
+            Ok(values) => Some(values),
+            Err(hr) => return hr,
+        }
+    } else {
+        None
+    };
+    place_run(
+        hdc,
+        psc,
+        glyphs,
+        c_glyphs,
+        vis.as_ptr(),
+        &sa,
+        pi_advance,
+        p_goffset,
+        p_abc,
+        adjustments.as_deref(),
+    )
+}
+
+// Each logical character points to the lowest *visual* glyph in
+// its cluster. Reject overlapping or out-of-range input before staging
+// the user buffers so width application can safely alias its input.
+struct LogicalRun {
+    rtl: bool,
+    snap: bool,
+    spans: Vec<ClusterSpan>,
+    width: i32,
+    advances: Vec<i32>,
+}
+
+unsafe fn logical_run(
+    psa: *const SCRIPT_ANALYSIS,
+    c_chars: i32,
+    c_glyphs: i32,
+    log_clust: *const u16,
+    advance: *const i32,
+) -> Result<LogicalRun, HRESULT> {
+    if c_chars < 0
+        || c_glyphs < 0
+        || log_clust.is_null()
+        || advance.is_null()
+        || !gdi32::guest_buffer(psa, 1, false)
+    {
+        return Err(E_INVALIDARG);
+    }
+    if c_chars > u16::MAX as i32 || c_glyphs > u16::MAX as i32 {
+        return Err(E_OUTOFMEMORY);
+    }
+    let (chars, glyphs) = (c_chars as usize, c_glyphs as usize);
+    if !gdi32::guest_buffer(log_clust, chars, false) || !gdi32::guest_buffer(advance, glyphs, false)
+    {
+        return Err(E_INVALIDARG);
+    }
+    let sa = psa.read_unaligned();
+    let rtl = sa.f_rtl() && !sa.f_logical_order();
+    let log = strings::read_wide_slice(log_clust, chars);
+    if !log.is_empty()
+        && (log.iter().any(|&g| g as usize >= glyphs)
+            || if rtl {
+                log.last() != Some(&0) || !log.iter().rev().is_sorted()
+            } else {
+                log[0] != 0 || !log.is_sorted()
+            })
+    {
+        return Err(E_INVALIDARG);
+    }
+    let advances = (0..glyphs)
+        .map(|i| advance.add(i).read_unaligned())
+        .collect::<Vec<_>>();
+    let (spans, width) = compute_cluster_spans(chars, glyphs, &log, &advances, rtl);
+    // ScriptCPtoX and ScriptXtoCP interpolate Arabic and Hebrew carets
+    // but snap Thai and Indic carets to the requested cluster edge.
+    let snap = script_props(sa.script()).needs_caret_info() && sa.script() != SCRIPT_HEBREW;
+    Ok(LogicalRun {
+        rtl,
+        snap,
+        spans,
+        width,
+        advances,
+    })
 }
 
 pub unsafe extern "win64" fn ScriptCPtoX(
@@ -1919,51 +2693,50 @@ pub unsafe extern "win64" fn ScriptCPtoX(
     psa: *const SCRIPT_ANALYSIS,
     pi_x: *mut i32,
 ) -> HRESULT {
-    if pw_log_clust.is_null() || pi_advance.is_null() || psa.is_null() || pi_x.is_null() || c_chars < 0 || c_glyphs < 0 {
+    if !gdi32::guest_buffer(pi_x, 1, true) {
         return E_INVALIDARG;
     }
-    if c_chars == 0 || c_glyphs == 0 {
-        pi_x.write_unaligned(0);
-        return S_OK;
-    }
-    let sa = psa.read_unaligned();
-    let rtl = sa.f_rtl() && !sa.f_logical_order();
-    let log_clust: Vec<u16> = (0..c_chars as usize).map(|i| pw_log_clust.add(i).read_unaligned()).collect();
-    let advances: Vec<i32> = (0..c_glyphs as usize).map(|i| pi_advance.add(i).read_unaligned()).collect();
-    let (spans, total_w) = compute_cluster_spans(c_chars as usize, c_glyphs as usize, &log_clust, &advances, rtl);
-
-    let cp = if f_trailing != FALSE { i_cp.saturating_add(1) } else { i_cp };
-    if cp <= 0 {
-        pi_x.write_unaligned(if rtl { total_w } else { 0 });
-        return S_OK;
-    }
-    if cp >= c_chars {
-        pi_x.write_unaligned(if rtl { 0 } else { total_w });
-        return S_OK;
-    }
-
-    let snap = script_props(sa.script()).needs_caret_info();
-    let cp_u = cp as usize;
-    for sp in &spans {
-        if cp_u >= sp.char_start && cp_u < sp.char_start + sp.char_count {
-            let offset_in_cluster = cp_u - sp.char_start;
-            let width = sp.x_right - sp.x_left;
-            let x = if !rtl {
-                if snap || offset_in_cluster == 0 {
-                    sp.x_left
-                } else {
-                    sp.x_left + (width * offset_in_cluster as i32) / sp.char_count as i32
-                }
-            } else if snap || offset_in_cluster == 0 {
-                sp.x_right
-            } else {
-                sp.x_right - (width * offset_in_cluster as i32) / sp.char_count as i32
-            };
-            pi_x.write_unaligned(x);
-            return S_OK;
+    let run = match logical_run(psa, c_chars, c_glyphs, pw_log_clust, pi_advance) {
+        Ok(run) => run,
+        Err(hr) => return hr,
+    };
+    let x = if c_chars == 0 {
+        0
+    } else if i_cp < 0 {
+        if run.rtl {
+            run.width
+        } else {
+            0
         }
-    }
-    pi_x.write_unaligned(if rtl { 0 } else { total_w });
+    } else if i_cp >= c_chars {
+        if run.rtl {
+            0
+        } else {
+            run.width
+        }
+    } else {
+        let cp = i_cp as usize;
+        let sp = &run.spans[run
+            .spans
+            .partition_point(|s| s.char_start + s.char_count <= cp)];
+        let (start, end) = if run.rtl {
+            (sp.x_right, sp.x_left)
+        } else {
+            (sp.x_left, sp.x_right)
+        };
+        if run.snap {
+            if f_trailing != FALSE {
+                end
+            } else {
+                start
+            }
+        } else {
+            let position = cp - sp.char_start + usize::from(f_trailing != FALSE);
+            let distance = (i64::from(end) - i64::from(start)) * position as i64;
+            (i64::from(start) + distance / sp.char_count as i64) as i32
+        }
+    };
+    pi_x.write_unaligned(x);
     S_OK
 }
 
@@ -1978,73 +2751,52 @@ pub unsafe extern "win64" fn ScriptXtoCP(
     pi_cp: *mut i32,
     pi_trailing: *mut i32,
 ) -> HRESULT {
-    if pw_log_clust.is_null()
-        || pi_advance.is_null()
-        || psa.is_null()
-        || pi_cp.is_null()
-        || pi_trailing.is_null()
-        || c_chars < 0
-        || c_glyphs < 0
-    {
+    if !gdi32::guest_buffer(pi_cp, 1, true) || !gdi32::guest_buffer(pi_trailing, 1, true) {
         return E_INVALIDARG;
     }
-    let sa = psa.read_unaligned();
-    let rtl = sa.f_rtl() && !sa.f_logical_order();
-
-    if i_x < 0 {
-        if rtl {
-            pi_cp.write_unaligned(c_chars);
-            pi_trailing.write_unaligned(0);
+    let run = match logical_run(psa, c_chars, c_glyphs, pw_log_clust, pi_advance) {
+        Ok(run) => run,
+        Err(hr) => return hr,
+    };
+    let (cp, trailing) = if c_chars == 0 {
+        (0, 0)
+    } else if i_x < 0 || i_x >= run.width {
+        if (i_x < 0) != run.rtl {
+            (-1, 1)
         } else {
-            pi_cp.write_unaligned(-1);
-            pi_trailing.write_unaligned(1);
+            (c_chars, 0)
         }
-        return S_OK;
-    }
-
-    if c_chars == 0 || c_glyphs == 0 {
-        pi_cp.write_unaligned(0);
-        pi_trailing.write_unaligned(0);
-        return S_OK;
-    }
-
-    let log_clust: Vec<u16> = (0..c_chars as usize).map(|i| pw_log_clust.add(i).read_unaligned()).collect();
-    let advances: Vec<i32> = (0..c_glyphs as usize).map(|i| pi_advance.add(i).read_unaligned()).collect();
-    let (spans, total_w) = compute_cluster_spans(c_chars as usize, c_glyphs as usize, &log_clust, &advances, rtl);
-
-    if i_x >= total_w {
-        if rtl {
-            pi_cp.write_unaligned(-1);
-            pi_trailing.write_unaligned(1);
+    } else if let Some(sp) = run
+        .spans
+        .iter()
+        .find(|s| i_x >= s.x_left && i_x < s.x_right)
+    {
+        let width = i64::from(sp.x_right) - i64::from(sp.x_left);
+        let local = if run.rtl {
+            i64::from(sp.x_right) - i64::from(i_x)
         } else {
-            pi_cp.write_unaligned(c_chars);
-            pi_trailing.write_unaligned(0);
-        }
-        return S_OK;
-    }
-
-    let snap = script_props(sa.script()).needs_caret_info();
-    for sp in &spans {
-        if i_x >= sp.x_left && i_x < sp.x_right {
-            let w = (sp.x_right - sp.x_left).max(1);
-            let local_x = if rtl { sp.x_right - i_x } else { i_x - sp.x_left };
-            if snap || sp.char_count == 1 {
-                let trailing = if local_x * 2 >= w { sp.char_count as i32 } else { 0 };
-                pi_cp.write_unaligned(sp.char_start as i32);
-                pi_trailing.write_unaligned(trailing);
+            i64::from(i_x) - i64::from(sp.x_left)
+        };
+        if run.snap {
+            let tr = if 2 * local >= width {
+                sp.char_count as i32
             } else {
-                let sub = ((local_x as f64) * (sp.char_count as f64) / (w as f64)).clamp(0.0, sp.char_count as f64 - 1e-6);
-                let idx = sub.floor() as usize;
-                let frac = sub - idx as f64;
-                pi_cp.write_unaligned((sp.char_start + idx) as i32);
-                pi_trailing.write_unaligned(if frac >= 0.5 { 1 } else { 0 });
-            }
-            return S_OK;
+                0
+            };
+            (sp.char_start as i32, tr)
+        } else {
+            // An exact hit at the left edge of an RTL cluster is the
+            // trailing edge of its last character, not the next cluster.
+            let scaled = local * sp.char_count as i64;
+            let index = (scaled / width).min(sp.char_count as i64 - 1);
+            let tr = i32::from((scaled - index * width) * 2 >= width);
+            (sp.char_start as i32 + index as i32, tr)
         }
-    }
-
-    pi_cp.write_unaligned(if rtl { -1 } else { c_chars });
-    pi_trailing.write_unaligned(if rtl { 1 } else { 0 });
+    } else {
+        return E_INVALIDARG;
+    };
+    pi_cp.write_unaligned(cp);
+    pi_trailing.write_unaligned(trailing);
     S_OK
 }
 
@@ -2054,35 +2806,59 @@ pub unsafe extern "win64" fn ScriptGetLogicalWidths(
     c_glyphs: i32,
     pi_glyph_width: *const i32,
     pw_log_clust: *const u16,
-    _psva: *const SCRIPT_VISATTR,
+    psva: *const SCRIPT_VISATTR,
     pi_dx: *mut i32,
 ) -> HRESULT {
-    if psa.is_null()
-        || pi_glyph_width.is_null()
-        || pw_log_clust.is_null()
-        || pi_dx.is_null()
-        || c_chars < 0
-        || c_glyphs < 0
+    let run = match logical_run(psa, c_chars, c_glyphs, pw_log_clust, pi_glyph_width) {
+        Ok(run) => run,
+        Err(hr) => return hr,
+    };
+    if pi_dx.is_null()
+        || !gdi32::guest_buffer(pi_dx, c_chars as usize, true)
+        || (!psva.is_null() && !gdi32::guest_buffer(psva, c_glyphs as usize, false))
     {
         return E_INVALIDARG;
     }
-    if c_chars == 0 {
-        return S_OK;
-    }
-    let sa = psa.read_unaligned();
-    let rtl = sa.f_rtl() && !sa.f_logical_order();
-    let log_clust: Vec<u16> = (0..c_chars as usize).map(|i| pw_log_clust.add(i).read_unaligned()).collect();
-    let advances: Vec<i32> = (0..c_glyphs as usize).map(|i| pi_glyph_width.add(i).read_unaligned()).collect();
-    let (spans, _) = compute_cluster_spans(c_chars as usize, c_glyphs as usize, &log_clust, &advances, rtl);
 
-    for sp in &spans {
-        let w = sp.x_right - sp.x_left;
-        let base = w / sp.char_count as i32;
-        let rem = w - base * sp.char_count as i32;
-        for k in 0..sp.char_count {
-            let dx = base + if (k as i32) < rem { 1 } else { 0 };
-            pi_dx.add(sp.char_start + k).write_unaligned(dx);
+    // SCRIPT_VISATTR defines the glyph boundaries independently of the
+    // character map. For LTR a cluster includes the following glyphs
+    // without fClusterStart, even if another character points to one of
+    // them. Compute suffixes once, including negative advances.
+    let mut visual = vec![0i64; run.advances.len()];
+    if !psva.is_null() && !run.rtl {
+        let mut width = 0i64;
+        for (i, &advance) in run.advances.iter().enumerate().rev() {
+            width += i64::from(advance);
+            visual[i] = width;
+            if psva.add(i).read_unaligned().f_cluster_start() {
+                width = 0;
+            }
         }
+    }
+    let mut output = Vec::with_capacity(c_chars as usize);
+    for sp in &run.spans {
+        let width = if psva.is_null() || run.rtl {
+            run.advances[sp.glyphs.clone()]
+                .iter()
+                .copied()
+                .map(i64::from)
+                .sum()
+        } else {
+            visual[sp.glyphs.start]
+        };
+        let count = sp.char_count as i64;
+        let base = width / count;
+        let rem = width % count;
+        for k in 0..count {
+            let Ok(value) = i32::try_from(base + if k < rem.abs() { rem.signum() } else { 0 })
+            else {
+                return E_INVALIDARG;
+            };
+            output.push(value);
+        }
+    }
+    for (i, value) in output.into_iter().enumerate() {
+        pi_dx.add(i).write_unaligned(value);
     }
     S_OK
 }
@@ -2092,53 +2868,95 @@ pub unsafe extern "win64" fn ScriptApplyLogicalWidth(
     c_chars: i32,
     c_glyphs: i32,
     pw_log_clust: *const u16,
-    _psva: *const SCRIPT_VISATTR,
+    psva: *const SCRIPT_VISATTR,
     pi_advance: *const i32,
     psa: *const SCRIPT_ANALYSIS,
     p_abc: *mut ABC,
     pi_justify: *mut i32,
 ) -> HRESULT {
+    let LogicalRun {
+        spans,
+        mut advances,
+        ..
+    } = match logical_run(psa, c_chars, c_glyphs, pw_log_clust, pi_advance) {
+        Ok(run) => run,
+        Err(hr) => return hr,
+    };
     if pi_dx.is_null()
-        || pw_log_clust.is_null()
-        || pi_advance.is_null()
-        || psa.is_null()
         || pi_justify.is_null()
-        || c_chars < 0
-        || c_glyphs < 0
+        || !gdi32::guest_buffer(pi_dx, c_chars as usize, false)
+        || !gdi32::guest_buffer(pi_justify, c_glyphs as usize, true)
+        || (!psva.is_null() && !gdi32::guest_buffer(psva, c_glyphs as usize, false))
+        || (!p_abc.is_null()
+            && (!gdi32::guest_buffer(p_abc, 1, false) || !gdi32::guest_buffer(p_abc, 1, true)))
     {
         return E_INVALIDARG;
     }
-    for g in 0..c_glyphs as usize {
-        pi_justify.add(g).write_unaligned(pi_advance.add(g).read_unaligned());
-    }
-    if c_chars == 0 || c_glyphs == 0 {
-        return S_OK;
-    }
-    let sa = psa.read_unaligned();
-    let rtl = sa.f_rtl() && !sa.f_logical_order();
-    let log_clust: Vec<u16> = (0..c_chars as usize).map(|i| pw_log_clust.add(i).read_unaligned()).collect();
-    let advances: Vec<i32> = (0..c_glyphs as usize).map(|i| pi_advance.add(i).read_unaligned()).collect();
-    let (spans, _) = compute_cluster_spans(c_chars as usize, c_glyphs as usize, &log_clust, &advances, rtl);
 
-    let mut total_b: u32 = 0;
+    // Apply each logical cluster's width once, keeping combining marks
+    // stationary. Stage changes so piJustify can alias an input array.
     for sp in &spans {
-        let mut target_w = 0i32;
-        for k in 0..sp.char_count {
-            target_w = target_w.saturating_add(pi_dx.add(sp.char_start + k).read_unaligned());
-        }
-        let orig_w = sp.x_right - sp.x_left;
-        let diff = target_w - orig_w;
-        let g_idx = (log_clust[sp.char_start] as usize).min(c_glyphs as usize - 1);
-        let cur = pi_justify.add(g_idx).read_unaligned();
-        pi_justify.add(g_idx).write_unaligned((cur + diff).max(0));
-    }
-    for g in 0..c_glyphs as usize {
-        total_b = total_b.saturating_add(pi_justify.add(g).read_unaligned().max(0) as u32);
+        let target: i64 = (sp.char_start..sp.char_start + sp.char_count)
+            .map(|i| i64::from(pi_dx.add(i).read_unaligned()))
+            .sum();
+        let original: i64 = advances[sp.glyphs.clone()]
+            .iter()
+            .copied()
+            .map(i64::from)
+            .sum();
+        let base = sp
+            .glyphs
+            .clone()
+            .find(|&i| !psva.is_null() && psva.add(i).read_unaligned().f_cluster_start())
+            .or_else(|| sp.glyphs.clone().find(|&i| advances[i] != 0))
+            .unwrap_or(sp.glyphs.start);
+        let Ok(width) = i32::try_from(i64::from(advances[base]) + target - original) else {
+            return E_INVALIDARG;
+        };
+        advances[base] = width;
     }
     if !p_abc.is_null() {
-        p_abc.write_unaligned(ABC { abc_a: 0, abc_b: total_b, abc_c: 0 });
+        let mut abc = p_abc.read_unaligned();
+        let total: i64 = advances.iter().copied().map(i64::from).sum();
+        // Keep the run's outside bearings when the new cell still
+        // accommodates them. An empty ink span has a zero unsigned B.
+        let b = (total - i64::from(abc.abc_a) - i64::from(abc.abc_c)).max(0);
+        let (Ok(black_box), Ok(trailing)) = (
+            u32::try_from(b),
+            i32::try_from(total - i64::from(abc.abc_a) - b),
+        ) else {
+            return E_INVALIDARG;
+        };
+        abc.abc_b = black_box;
+        abc.abc_c = trailing;
+        p_abc.write_unaligned(abc);
+    }
+    for (i, advance) in advances.into_iter().enumerate() {
+        pi_justify.add(i).write_unaligned(advance);
     }
     S_OK
+}
+
+// Share a requested adjustment while respecting each cell's available
+// width. Small cells are exhausted first so the remaining cells can absorb
+// the deficit without a negative advance or loss of the requested total.
+fn distribute_adjustment(widths: &mut [i32], slots: &mut [usize], change: i64) -> i64 {
+    let capacity = |width: i32| {
+        if change < 0 {
+            i64::from(width.max(0))
+        } else {
+            i64::from(i32::MAX) - i64::from(width)
+        }
+    };
+    slots.sort_by_key(|&i| capacity(widths[i]));
+    let mut remaining = change.abs();
+    for (position, &i) in slots.iter().enumerate() {
+        let count = (slots.len() - position) as i64;
+        let share = ((remaining + count - 1) / count).min(capacity(widths[i]));
+        widths[i] = (i64::from(widths[i]) + share * change.signum()) as i32;
+        remaining -= share;
+    }
+    remaining * change.signum()
 }
 
 pub unsafe extern "win64" fn ScriptJustify(
@@ -2146,77 +2964,517 @@ pub unsafe extern "win64" fn ScriptJustify(
     pi_advance: *const i32,
     c_glyphs: i32,
     i_dx: i32,
-    _i_min_kashida: i32,
+    i_min_kashida: i32,
     pi_justify: *mut i32,
 ) -> HRESULT {
-    if psva.is_null() || pi_advance.is_null() || pi_justify.is_null() || c_glyphs < 0 {
+    if psva.is_null()
+        || pi_advance.is_null()
+        || pi_justify.is_null()
+        || c_glyphs < 0
+        || i_min_kashida < 0
+    {
         return E_INVALIDARG;
     }
     let n = c_glyphs as usize;
-    let mut out = Vec::with_capacity(n);
+    if !gdi32::guest_buffer(psva, n, false)
+        || !gdi32::guest_buffer(pi_advance, n, false)
+        || !gdi32::guest_buffer(pi_justify, n, true)
+    {
+        return E_INVALIDARG;
+    }
+    let mut widths = Vec::new();
+    if widths.try_reserve_exact(n).is_err() {
+        return E_OUTOFMEMORY;
+    }
     let mut blanks = Vec::new();
     let mut chars = Vec::new();
+    let mut stretch = Vec::new();
+    let mut best = 0;
     for i in 0..n {
-        let adv = pi_advance.add(i).read_unaligned();
-        out.push(adv);
-        let j = psva.add(i).read_unaligned().justification();
-        if j == SCRIPT_JUSTIFY_BLANK || j == SCRIPT_JUSTIFY_ARABIC_BLANK {
-            blanks.push(i);
-        } else if j == SCRIPT_JUSTIFY_CHARACTER || j == SCRIPT_JUSTIFY_ARABIC_NORMAL {
-            chars.push(i);
+        widths.push(pi_advance.add(i).read_unaligned());
+        let va = psva.add(i).read_unaligned();
+        if va.f_zero_width() || va.f_diacritic() {
+            continue;
+        }
+        let class = va.justification();
+        match class {
+            SCRIPT_JUSTIFY_BLANK | SCRIPT_JUSTIFY_ARABIC_BLANK => blanks.push(i),
+            SCRIPT_JUSTIFY_CHARACTER => chars.push(i),
+            SCRIPT_JUSTIFY_ARABIC_NORMAL..=SCRIPT_JUSTIFY_ARABIC_SEEN_M => {
+                if i32::MAX - i_min_kashida.max(1) < widths[i] {
+                    continue;
+                }
+                // Both initial and medial Seen have the highest priority.
+                let priority = class.min(SCRIPT_JUSTIFY_ARABIC_SEEN);
+                if priority > best {
+                    stretch.clear();
+                    best = priority;
+                }
+                if priority == best {
+                    stretch.push(i);
+                }
+            }
+            _ => {}
         }
     }
-    let targets = if !blanks.is_empty() { &blanks } else { &chars };
-    if i_dx != 0 && !targets.is_empty() {
-        let count = targets.len() as i32;
-        let per = i_dx / count;
-        let mut rem = i_dx - per * count;
-        let step = if rem > 0 { 1 } else { -1 };
-        for &idx in targets {
-            let extra = if rem != 0 {
-                rem -= step;
-                per + step
-            } else {
-                per
-            };
-            out[idx] = (out[idx] + extra).max(0);
-        }
+    let mut remainder = i64::from(i_dx);
+    if remainder > 0 && !stretch.is_empty() {
+        // Each selected site must accommodate a complete glyph.
+        let count = stretch
+            .len()
+            .min(i_dx as usize / i_min_kashida.max(1) as usize);
+        remainder = distribute_adjustment(&mut widths, &mut stretch[..count], remainder);
     }
-    for (i, v) in out.into_iter().enumerate() {
-        pi_justify.add(i).write_unaligned(v);
+    if remainder != 0 {
+        remainder = distribute_adjustment(&mut widths, &mut blanks, remainder);
+    }
+    if remainder != 0 {
+        remainder = distribute_adjustment(&mut widths, &mut chars, remainder);
+    }
+    if remainder != 0 {
+        // With no suitable opportunity Windows copies the original
+        // advances and returns S_FALSE. The output may alias the input.
+        std::ptr::copy(pi_advance.cast::<u8>(), pi_justify.cast::<u8>(), n * 4);
+        return S_FALSE;
+    }
+    for (i, width) in widths.into_iter().enumerate() {
+        pi_justify.add(i).write_unaligned(width);
     }
     S_OK
 }
 
+// Adapted from Wine 12.0-rc2 dlls/gdi32/uniscribe/usp10.c,
+// Copyright 2005 Steven Edwards for CodeWeavers, 2006 Hans Leidekker,
+// 2010 CodeWeavers, Aric Stewart. LGPL-2.1-or-later.
 pub unsafe extern "win64" fn ScriptTextOut(
     hdc: usize,
     psc: *mut *mut c_void,
-    x: i32,
-    y: i32,
-    _fu_options: u32,
-    _lprc: *const RECT,
-    _psa: *const SCRIPT_ANALYSIS,
+    mut x: i32,
+    mut y: i32,
+    fu_options: u32,
+    lprc: *const RECT,
+    psa: *const SCRIPT_ANALYSIS,
     _pwc_reserved: LPCWSTR,
     _i_reserved: isize,
     pw_glyphs: *const u16,
     c_glyphs: isize,
-    _pi_advance: *const i32,
-    _pi_justify: *const i32,
-    _p_goffset: *const GOFFSET,
+    pi_advance: *const i32,
+    pi_justify: *const i32,
+    p_goffset: *const GOFFSET,
 ) -> HRESULT {
-    let c_glyphs = c_glyphs as i32;
-    if hdc == 0 || psc.is_null() || pw_glyphs.is_null() || c_glyphs < 0 {
+    let n = c_glyphs as i32;
+    if hdc == 0
+        || pw_glyphs.is_null()
+        || pi_advance.is_null()
+        || !(0..=8192).contains(&n)
+        || !gdi32::guest_buffer(psa, 1, false)
+        || !gdi32::guest_buffer(pw_glyphs, n as usize, false)
+        || !gdi32::guest_buffer(pi_advance, n as usize, false)
+        || (!pi_justify.is_null() && !gdi32::guest_buffer(pi_justify, n as usize, false))
+        || (!p_goffset.is_null() && !gdi32::guest_buffer(p_goffset, n as usize, false))
+    {
         return E_INVALIDARG;
     }
-    if let Err(hr) = ensure_cache(hdc, psc) {
-        return hr;
+    let cache = match ensure_cache(hdc, psc) {
+        Ok(cache) => cache,
+        Err(hr) => return hr,
+    };
+    let sa = psa.read_unaligned();
+    let reverse = sa.f_rtl() && sa.f_logical_order();
+    let mut options = (fu_options & 6) | 0x1000 | 0x2000; // CLIPPED, OPAQUE, IGNORELANGUAGE, PDY
+    if cache.indexed && !sa.f_no_glyph_index() {
+        options |= 0x10; // ETO_GLYPH_INDEX
     }
-    if c_glyphs == 0 {
-        return S_OK;
+    let n = n as usize;
+    let mut ordered = Vec::with_capacity(n);
+    let mut dx = Vec::<i32>::with_capacity(2 * n);
+    let indexed = options & 0x10 != 0;
+    let kashida = if indexed {
+        cache.sfp.wg_kashida
+    } else {
+        0x0640
+    };
+    let blank = if indexed { cache.sfp.wg_blank } else { 0x20 };
+    let kashida_width = cache.sfp.i_kashida_width;
+    for i in 0..n {
+        let src = if reverse { n - 1 - i } else { i };
+        let glyph = pw_glyphs.add(src).read_unaligned();
+        ordered.push(glyph);
+        let advance = pi_advance.add(src).read_unaligned();
+        let width = if pi_justify.is_null() {
+            advance
+        } else {
+            pi_justify.add(src).read_unaligned()
+        };
+        let mut offset = if p_goffset.is_null() {
+            GOFFSET::default()
+        } else {
+            p_goffset.add(src).read_unaligned()
+        };
+        if reverse {
+            offset.du = offset.du.saturating_neg();
+        }
+        let extra = width.saturating_sub(advance);
+        let elongate = sa.script() == SCRIPT_ARABIC
+            && cache.indexed
+            && kashida != 0
+            && kashida_width > 0
+            && extra >= kashida_width
+            && glyph != blank
+            && glyph != 0;
+        if sa.f_rtl() && !elongate {
+            // The right edge of an RTL glyph stays against the leading
+            // edge of its cell when justification changes that cell.
+            offset.du = offset.du.saturating_add(width.saturating_sub(advance));
+        }
+        // ExtTextOutW expects relative displacements. Move this glyph
+        // by its offset and cancel it before placing the following glyph.
+        if i == 0 {
+            x = x.saturating_add(offset.du);
+            y = y.saturating_add(offset.dv);
+        } else {
+            let last = dx.len() - 2;
+            dx[last] = dx[last].saturating_add(offset.du);
+            dx[last + 1] = dx[last + 1].saturating_add(offset.dv);
+        }
+        let step = if elongate { advance } else { width };
+        dx.push(step.saturating_sub(offset.du));
+        dx.push(offset.dv.saturating_neg());
+        if elongate {
+            // Extenders belong to the visual right of the glyph. Overlap
+            // the final pair when the requested gap is not an integral
+            // number of kashidas. Their combined advance remains exact.
+            let copies = (extra as usize).div_ceil(kashida_width as usize);
+            if ordered.len() + copies + n - i - 1 > 8192 {
+                return E_OUTOFMEMORY;
+            }
+            let mut remaining = extra;
+            for part in 0..copies {
+                let increment = if part + 1 == copies {
+                    remaining
+                } else {
+                    (remaining - kashida_width).min(kashida_width)
+                };
+                ordered.push(kashida);
+                dx.extend_from_slice(&[increment, 0]);
+                remaining -= increment;
+            }
+        }
     }
-    let glyphs = strings::read_wide_slice(pw_glyphs, c_glyphs as usize);
-    let ok = gdi32::TextOutW(hdc, x, y, glyphs.as_ptr(), glyphs.len() as i32);
-    if ok != FALSE { S_OK } else { E_FAIL }
+    let ok = gdi32::ExtTextOutW(
+        hdc,
+        x,
+        y,
+        options,
+        lprc.cast(),
+        ordered.as_ptr(),
+        ordered.len() as u32,
+        dx.as_ptr(),
+    );
+    if ok != FALSE {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+// ScriptStringAnalyse uses a one-unit input for SSA_PASSWORD. Reading
+// cString units before duplicating the mask would run beyond that buffer.
+unsafe fn string_input(
+    input: *const c_void,
+    count: i32,
+    charset: i32,
+    password: bool,
+) -> Result<Vec<u16>, HRESULT> {
+    use crate::kernel32::string::{mb_to_wide, GetACP, GetOEMCP, IsDBCSLeadByteEx};
+    if count <= 0 || input.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    if password && count > u16::MAX as i32 {
+        // A single repeated character forms one WORD-indexed run.
+        return Err(E_OUTOFMEMORY);
+    }
+    let n = if password { 1 } else { count as usize };
+    let mut result = if charset == -1 {
+        let p = input.cast::<u16>();
+        if !gdi32::guest_buffer(p, n, false) {
+            return Err(E_INVALIDARG);
+        }
+        strings::read_wide_slice(p, n)
+    } else {
+        let cp = match charset {
+            1 => GetACP(),
+            255 => GetOEMCP(),
+            0..=254 => {
+                let mut info = [0u32; 8];
+                if gdi32::TranslateCharsetInfo(charset as usize as *const u32, info.as_mut_ptr(), 1)
+                    == FALSE
+                {
+                    return Err(E_INVALIDARG);
+                }
+                info[1]
+            }
+            _ => return Err(E_INVALIDARG),
+        };
+        let p = input.cast::<u8>();
+        if !gdi32::guest_buffer(p, n, false) {
+            return Err(E_INVALIDARG);
+        }
+        let bytes = if password && IsDBCSLeadByteEx(cp, p.read()) != FALSE {
+            if !gdi32::guest_buffer(p, 2, false) {
+                return Err(E_INVALIDARG);
+            }
+            2
+        } else {
+            n
+        };
+        mb_to_wide(cp, 0, std::slice::from_raw_parts(p, bytes)).map_err(|_| E_INVALIDARG)?
+    };
+    if password {
+        if result.len() != 1 {
+            return Err(E_INVALIDARG);
+        }
+        result.resize(count as usize, result[0]);
+    }
+    Ok(result)
+}
+
+struct TabStops {
+    origin: i64,
+    default: i64,
+    stops: Vec<(i64, bool)>,
+}
+
+impl TabStops {
+    unsafe fn read(def: *const SCRIPT_TABDEF, average: i32) -> Result<Self, HRESULT> {
+        let average = i64::from(average.max(1));
+        let default = average * 8;
+        if def.is_null() {
+            return Ok(Self {
+                origin: 0,
+                default,
+                stops: Vec::new(),
+            });
+        }
+        if !gdi32::guest_buffer(def, 1, false) {
+            return Err(E_INVALIDARG);
+        }
+        let def = def.read_unaligned();
+        if def.c_tab_stops < 0
+            || def.i_scale < 0
+            || !gdi32::guest_buffer(def.p_tab_stops, def.c_tab_stops as usize, false)
+        {
+            return Err(E_INVALIDARG);
+        }
+        let scaled = |value: i32| {
+            let v = i64::from(value);
+            if def.i_scale == 0 {
+                v * average
+            } else {
+                (v * i64::from(def.i_scale)) / 4
+            }
+        };
+        let mut stops = Vec::new();
+        let mut previous = 0i64;
+        for i in 0..def.c_tab_stops as usize {
+            let raw = def.p_tab_stops.add(i).read_unaligned();
+            let pos = scaled(raw).abs();
+            if pos <= previous {
+                return Err(E_INVALIDARG);
+            }
+            previous = pos;
+            stops.push((pos, raw < 0));
+        }
+        Ok(Self {
+            origin: scaled(def.i_tab_origin),
+            default,
+            stops,
+        })
+    }
+
+    // Negative stops align the far edge of the following field. Single
+    // stops repeat, while an explicit list falls back to the default grid.
+    fn advance(&self, x: i32, following: i32) -> i32 {
+        let at = i64::from(x) + self.origin;
+        let field = i64::from(following.max(0));
+        let width = match self.stops.as_slice() {
+            [] => self.default - at.rem_euclid(self.default),
+            [(step, far)] => step - (at + if *far { field } else { 0 }).rem_euclid(*step),
+            stops => {
+                let next = stops.partition_point(|&(pos, _)| pos <= at);
+                let found = stops[next..].iter().find_map(|&(pos, far)| {
+                    let remaining = pos - at - if far { field } else { 0 };
+                    (remaining > 0).then_some(remaining)
+                });
+                found.unwrap_or_else(|| {
+                    let last = stops.last().unwrap().0;
+                    if at < last {
+                        last - at + self.default
+                    } else {
+                        self.default - (at - last).rem_euclid(self.default)
+                    }
+                })
+            }
+        };
+        width.min(i32::MAX as i64) as i32
+    }
+}
+
+impl AnalyzedRun {
+    fn update_width(&mut self) -> i32 {
+        let width = self
+            .advances
+            .iter()
+            .fold(0i32, |acc, &advance| acc.saturating_add(advance.max(0)));
+        self.width = width;
+        width
+    }
+
+    fn rtl(&self) -> bool {
+        self.item.a.f_rtl() && !self.item.a.f_logical_order()
+    }
+
+    fn spans(&self) -> Vec<ClusterSpan> {
+        compute_cluster_spans(
+            self.char_len,
+            self.glyphs.len(),
+            &self.log_clust,
+            &self.advances,
+            self.rtl(),
+        )
+        .0
+    }
+
+    fn keep_prefix(&mut self, count: usize) {
+        if count >= self.char_len {
+            return;
+        }
+        if self.rtl() {
+            let skip = if count == 0 {
+                self.glyphs.len()
+            } else {
+                self.log_clust[count - 1] as usize
+            };
+            self.glyphs.drain(..skip);
+            self.advances.drain(..skip);
+            self.goffsets.drain(..skip);
+            self.visattr.drain(..skip);
+            for c in &mut self.log_clust[..count] {
+                *c -= skip as u16;
+            }
+        } else {
+            let keep = self.log_clust[count] as usize;
+            self.glyphs.truncate(keep);
+            self.advances.truncate(keep);
+            self.goffsets.truncate(keep);
+            self.visattr.truncate(keep);
+        }
+        self.char_len = count;
+        self.log_clust.truncate(count);
+        self.update_width();
+    }
+}
+
+fn expand_tabs(tabs: &TabStops, runs: &mut [AnalyzedRun], chars: &[u16], blank: u16) {
+    let mut gaps = Vec::new();
+    let mut field = 0i32;
+    for (i, run) in runs.iter().enumerate() {
+        for span in run.spans() {
+            if chars[run.item.i_char_pos as usize + span.char_start] == 9 {
+                gaps.push((i, run.log_clust[span.char_start] as usize, field));
+                field = 0;
+            } else {
+                field = field.saturating_add(span.x_right.saturating_sub(span.x_left));
+            }
+        }
+    }
+    let mut x = 0i32;
+    for (i, &(run, glyph, before)) in gaps.iter().enumerate() {
+        let run = &mut runs[run];
+        let following = gaps.get(i + 1).map_or(field, |gap| gap.2);
+        x = x.saturating_add(before);
+        let advance = tabs.advance(x, following);
+        run.advances[glyph] = advance;
+        run.glyphs[glyph] = if run.item.a.f_no_glyph_index() {
+            0x20
+        } else {
+            blank
+        };
+        x = x.saturating_add(advance);
+    }
+}
+
+// Trim the glyphs and the per-character maps together. Reporting a short
+// pcOutChars alone would still paint and export the hidden suffix.
+fn clip_runs(runs: &mut Vec<AnalyzedRun>, limit: i32) {
+    let mut width = 0i32;
+    for (index, run) in runs.iter_mut().enumerate() {
+        let next = width.saturating_add(run.width);
+        if next <= limit {
+            width = next;
+            continue;
+        }
+        let mut accepted = 0;
+        for span in run.spans() {
+            let next = width.saturating_add(span.x_right.saturating_sub(span.x_left));
+            if next > limit {
+                break;
+            }
+            width = next;
+            accepted += span.char_count;
+        }
+        run.keep_prefix(accepted);
+        runs.truncate(index + usize::from(accepted != 0));
+        break;
+    }
+}
+
+fn fit_runs(runs: &mut [AnalyzedRun], target: i32) {
+    let mut total = 0i64;
+    let mut spaces = Vec::new();
+    let mut others = Vec::new();
+    for (r, run) in runs.iter().enumerate() {
+        for (g, (&advance, vis)) in run.advances.iter().zip(&run.visattr).enumerate() {
+            if advance <= 0 {
+                continue;
+            }
+            total += i64::from(advance);
+            if matches!(
+                vis.justification(),
+                SCRIPT_JUSTIFY_BLANK | SCRIPT_JUSTIFY_ARABIC_BLANK
+            ) {
+                spaces.push((r, g));
+            } else {
+                others.push((r, g));
+            }
+        }
+    }
+    let mut delta = i64::from(target) - total;
+    // Prefer spaces. If they cannot absorb contraction, scale the rest
+    // proportionally using cumulative integer rounding to hit the target.
+    for indices in [spaces, others] {
+        if delta == 0 {
+            break;
+        }
+        let width = indices
+            .iter()
+            .map(|&(r, g)| i64::from(runs[r].advances[g]))
+            .sum::<i64>();
+        if width == 0 {
+            continue;
+        }
+        let change = delta.max(-width);
+        let mut sum = 0i64;
+        let mut assigned = 0i64;
+        for (r, g) in indices {
+            let advance = &mut runs[r].advances[g];
+            sum += i64::from(*advance);
+            let target = (sum as i128 * change as i128 / width as i128) as i64;
+            *advance = advance.saturating_add((target - assigned) as i32);
+            assigned = target;
+        }
+        delta -= change;
+    }
 }
 
 pub unsafe extern "win64" fn ScriptStringAnalyse(
@@ -2230,49 +3488,55 @@ pub unsafe extern "win64" fn ScriptStringAnalyse(
     ps_control: *const SCRIPT_CONTROL,
     ps_state: *const SCRIPT_STATE,
     pi_dx: *const i32,
-    _p_tabdef: *const SCRIPT_TABDEF,
+    p_tabdef: *const SCRIPT_TABDEF,
     _pb_in_class: *const u8,
     pssa: *mut *mut c_void,
 ) -> HRESULT {
-    if pssa.is_null() {
+    if !gdi32::guest_buffer(pssa, 1, true) {
         return E_INVALIDARG;
     }
     pssa.write_unaligned(std::ptr::null_mut());
-    if p_string.is_null() || c_string < 0 {
+    if p_string.is_null()
+        || c_string <= 0
+        || (!ps_control.is_null() && !gdi32::guest_buffer(ps_control, 1, false))
+        || (!ps_state.is_null() && !gdi32::guest_buffer(ps_state, 1, false))
+    {
         return E_INVALIDARG;
     }
     if (dw_flags & SSA_GLYPHS) != 0 && hdc == 0 {
         return E_PENDING;
     }
-
-    // Decode ANSI or UTF-16 input string.
-    let mut chars: Vec<u16> = if i_charset == -1 {
-        strings::read_wide_slice(p_string as *const u16, c_string as usize)
-    } else {
-        let bytes = std::slice::from_raw_parts(p_string as *const u8, c_string as usize);
-        let decoded = strings::decode_cp(strings::ACP, bytes).unwrap_or_default();
-        decoded.encode_utf16().collect()
-    };
-
-    if (dw_flags & SSA_PASSWORD) != 0 {
-        let mask_ch = if !chars.is_empty() && c_string > 0 { 0x25CFu16 } else { b'*' as u16 };
-        for c in &mut chars {
-            *c = mask_ch;
-        }
+    if hdc != 0 && gdi32::GetCurrentObject(hdc, 6) == 0 {
+        return E_INVALIDARG;
     }
-    if (dw_flags & (SSA_HOTKEY | SSA_HIDEHOTKEY)) != 0 {
+    let password = dw_flags & SSA_PASSWORD != 0;
+    let mut chars = match string_input(p_string, c_string, i_charset, password) {
+        Ok(chars) => chars,
+        Err(hr) => return hr,
+    };
+    if !pi_dx.is_null() && !gdi32::guest_buffer(pi_dx, chars.len(), false) {
+        return E_INVALIDARG;
+    }
+    let mut logical_dx = Vec::new();
+    if !password && (dw_flags & (SSA_HOTKEY | SSA_HIDEHOTKEY)) != 0 {
         // Strip single '&' accelerator prefix (preserving '&&' as '&').
         let mut stripped = Vec::with_capacity(chars.len());
         let mut i = 0;
         while i < chars.len() {
             if chars[i] == b'&' as u16 {
                 if i + 1 < chars.len() && chars[i + 1] == b'&' as u16 {
+                    if !pi_dx.is_null() {
+                        logical_dx.push(pi_dx.add(i + 1).read_unaligned());
+                    }
                     stripped.push(b'&' as u16);
                     i += 2;
                 } else {
                     i += 1;
                 }
             } else {
+                if !pi_dx.is_null() {
+                    logical_dx.push(pi_dx.add(i).read_unaligned());
+                }
                 stripped.push(chars[i]);
                 i += 1;
             }
@@ -2280,6 +3544,11 @@ pub unsafe extern "win64" fn ScriptStringAnalyse(
         chars = stripped;
     }
 
+    let pi_dx = if logical_dx.is_empty() {
+        pi_dx
+    } else {
+        logical_dx.as_ptr()
+    };
     let mut state = if ps_state.is_null() {
         SCRIPT_STATE::default()
     } else {
@@ -2294,12 +3563,17 @@ pub unsafe extern "win64" fn ScriptStringAnalyse(
         ps_control.read_unaligned()
     };
 
-    let mut cache_ptr: *mut c_void = if hdc != 0 {
-        Box::into_raw(Box::new(ScriptCacheData::from_hdc(hdc))) as *mut c_void
+    let cache = Arc::new(ScriptCacheData::from_hdc(hdc));
+    let tabs = if dw_flags & SSA_TAB != 0 {
+        match TabStops::read(p_tabdef, cache.ave_char_width) {
+            Ok(tabs) => Some(tabs),
+            Err(hr) => return hr,
+        }
     } else {
-        Box::into_raw(Box::new(ScriptCacheData::from_hdc(0))) as *mut c_void
+        None
     };
-    let line_height = (*(cache_ptr as *const ScriptCacheData)).height;
+    let mut cache_ptr = register_cache(&mut script_caches().lock().unwrap(), &cache);
+    let line_height = cache.height;
 
     let mut log_attr = vec![SCRIPT_LOGATTR::default(); chars.len()];
     if !chars.is_empty() {
@@ -2314,11 +3588,14 @@ pub unsafe extern "win64" fn ScriptStringAnalyse(
     let raw_items = itemize_impl(&chars, control, state);
     let mut runs = Vec::with_capacity(raw_items.len());
     let mut levels = Vec::with_capacity(raw_items.len());
-    let mut total_w: i32 = 0;
 
     for (idx, &(start, sa)) in raw_items.iter().enumerate() {
         let end = raw_items.get(idx + 1).map(|x| x.0).unwrap_or(chars.len());
         let run_chars = &chars[start..end];
+        if run_chars.len() > u16::MAX as usize {
+            let _ = ScriptFreeCache(&mut cache_ptr);
+            return E_OUTOFMEMORY;
+        }
         let mut sa_mut = sa;
         let min_g = run_chars.len().saturating_mul(2).saturating_add(16);
         let hint_g = (c_glyphs.max(0) as usize).min(min_g.saturating_add(4096));
@@ -2369,7 +3646,7 @@ pub unsafe extern "win64" fn ScriptStringAnalyse(
 
         if !pi_dx.is_null() && !run_chars.is_empty() {
             let mut justified = vec![0i32; ng];
-            let _ = ScriptApplyLogicalWidth(
+            let hr = ScriptApplyLogicalWidth(
                 pi_dx.add(start),
                 run_chars.len() as i32,
                 n_glyphs,
@@ -2380,23 +3657,49 @@ pub unsafe extern "win64" fn ScriptStringAnalyse(
                 &mut abc,
                 justified.as_mut_ptr(),
             );
+            if hr < 0 {
+                let _ = ScriptFreeCache(&mut cache_ptr);
+                return hr;
+            }
             advances = justified;
         }
 
-        total_w = total_w.saturating_add(abc.abc_b as i32);
         levels.push(sa_mut.s.bidi_level());
         runs.push(AnalyzedRun {
-            item: SCRIPT_ITEM { i_char_pos: start as i32, a: sa_mut },
+            item: SCRIPT_ITEM {
+                i_char_pos: start as i32,
+                a: sa_mut,
+            },
             char_len: run_chars.len(),
             glyphs,
             log_clust,
             visattr,
             advances,
             goffsets,
-            abc,
+            width: abc.advance(),
         });
     }
 
+    if let Some(tabs) = tabs {
+        expand_tabs(&tabs, &mut runs, &chars, cache.sfp.wg_blank);
+    }
+    if dw_flags & SSA_CLIP != 0 && i_req_width >= 0 {
+        for run in &mut runs {
+            run.update_width();
+        }
+        clip_runs(&mut runs, i_req_width);
+        levels.truncate(runs.len());
+        let count = runs.iter().map(|r| r.char_len).sum();
+        chars.truncate(count);
+        log_attr.truncate(count);
+    }
+    if dw_flags & SSA_FIT != 0 && i_req_width >= 0 {
+        fit_runs(&mut runs, i_req_width);
+    }
+    let total_w = runs
+        .iter_mut()
+        .fold(0i32, |w, r| w.saturating_add(r.update_width()));
+    let out_chars = chars.len() as i32;
     let mut vis_to_log = vec![0i32; runs.len()];
     if !runs.is_empty() {
         let _ = ScriptLayout(
@@ -2407,68 +3710,45 @@ pub unsafe extern "win64" fn ScriptStringAnalyse(
         );
     }
 
-    // Handle SSA_CLIP / SSA_FIT truncation when iReqWidth > 0.
-    let mut out_chars = chars.len() as i32;
-    if (dw_flags & (SSA_CLIP | SSA_FIT)) != 0 && i_req_width > 0 && total_w > i_req_width {
-        let mut acc = 0i32;
-        let mut fit = 0i32;
-        'fit_loop: for run in &runs {
-            let mut ldx = vec![0i32; run.char_len];
-            let _ = ScriptGetLogicalWidths(
-                &run.item.a,
-                run.char_len as i32,
-                run.glyphs.len() as i32,
-                run.advances.as_ptr(),
-                run.log_clust.as_ptr(),
-                run.visattr.as_ptr(),
-                ldx.as_mut_ptr(),
-            );
-            for w in ldx {
-                if acc.saturating_add(w) > i_req_width {
-                    break 'fit_loop;
-                }
-                acc = acc.saturating_add(w);
-                fit += 1;
-            }
-        }
-        out_chars = fit;
-        total_w = acc;
-    }
-
-    let obj = Box::into_raw(Box::new(ScriptStringAnalysisData {
-        magic: SSA_MAGIC,
+    let obj = Arc::new(ScriptStringAnalysisData {
         hdc,
         flags: dw_flags,
         chars,
         out_chars,
-        size: SIZE { cx: total_w, cy: line_height },
+        size: SIZE {
+            cx: total_w,
+            cy: line_height,
+        },
         log_attr,
         runs,
         vis_to_log,
-        cache: cache_ptr,
-    }));
-    pssa.write_unaligned(obj as *mut c_void);
+        cache: cache_ptr as usize,
+    });
+    let handle = register_cache(&mut analyses().lock().unwrap(), &obj);
+    pssa.write_unaligned(handle);
     S_OK
 }
 
 pub unsafe extern "win64" fn ScriptStringFree(pssa: *mut *mut c_void) -> HRESULT {
-    if pssa.is_null() {
+    if !gdi32::guest_buffer(pssa, 1, true) {
         return E_INVALIDARG;
     }
-    let p = pssa.read_unaligned();
-    if p.is_null() {
+    let mut registry = analyses().lock().unwrap();
+    let Some(data) = registry.remove(&(pssa.read_unaligned() as usize)) else {
         return E_INVALIDARG;
-    }
-    if get_ssa(p).is_none() {
-        return E_INVALIDARG;
-    }
-    drop(Box::from_raw(p as *mut ScriptStringAnalysisData));
+    };
     pssa.write_unaligned(std::ptr::null_mut());
+    drop(registry);
+    drop(data);
     S_OK
 }
 
 pub unsafe extern "win64" fn ScriptStringValidate(ssa: *mut c_void) -> HRESULT {
-    if get_ssa(ssa).is_some() { S_OK } else { E_INVALIDARG }
+    if get_ssa(ssa).is_some() {
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
 }
 
 pub unsafe extern "win64" fn ScriptString_pSize(ssa: *mut c_void) -> *const SIZE {
@@ -2498,7 +3778,7 @@ pub unsafe extern "win64" fn ScriptStringCPtoX(
     f_trailing: BOOL,
     p_x: *mut i32,
 ) -> HRESULT {
-    if p_x.is_null() {
+    if !gdi32::guest_buffer(p_x, 1, true) {
         return E_INVALIDARG;
     }
     let Some(a) = get_ssa(ssa) else {
@@ -2529,10 +3809,10 @@ pub unsafe extern "win64" fn ScriptStringCPtoX(
             if hr < 0 {
                 return hr;
             }
-            p_x.write_unaligned(x_acc + local_x);
+            p_x.write_unaligned(x_acc.saturating_add(local_x));
             return S_OK;
         }
-        x_acc = x_acc.saturating_add(run.abc.abc_b as i32);
+        x_acc = x_acc.saturating_add(run.width);
     }
     if icp < 0 {
         p_x.write_unaligned(0);
@@ -2548,7 +3828,7 @@ pub unsafe extern "win64" fn ScriptStringXtoCP(
     pi_ch: *mut i32,
     pi_trailing: *mut i32,
 ) -> HRESULT {
-    if pi_ch.is_null() || pi_trailing.is_null() {
+    if !gdi32::guest_buffer(pi_ch, 1, true) || !gdi32::guest_buffer(pi_trailing, 1, true) {
         return E_INVALIDARG;
     }
     let Some(a) = get_ssa(ssa) else {
@@ -2568,12 +3848,12 @@ pub unsafe extern "win64" fn ScriptStringXtoCP(
     let mut x_acc = 0i32;
     for &log_idx in &a.vis_to_log {
         let run = &a.runs[log_idx as usize];
-        let run_w = run.abc.abc_b as i32;
-        if i_x < x_acc + run_w {
+        let run_w = run.width;
+        if i_x < x_acc.saturating_add(run_w) {
             let mut local_cp = 0i32;
             let mut local_tr = 0i32;
             let hr = ScriptXtoCP(
-                i_x - x_acc,
+                i_x.saturating_sub(x_acc),
                 run.char_len as i32,
                 run.glyphs.len() as i32,
                 run.log_clust.as_ptr(),
@@ -2612,6 +3892,9 @@ pub unsafe extern "win64" fn ScriptStringGetLogicalWidths(
     let Some(a) = get_ssa(ssa) else {
         return E_INVALIDARG;
     };
+    if !gdi32::guest_buffer(pi_dx, a.out_chars as usize, true) {
+        return E_INVALIDARG;
+    }
     for run in &a.runs {
         let hr = ScriptGetLogicalWidths(
             &run.item.a,
@@ -2636,15 +3919,17 @@ pub unsafe extern "win64" fn ScriptStringGetOrder(ssa: *mut c_void, pu_order: *m
     let Some(a) = get_ssa(ssa) else {
         return E_INVALIDARG;
     };
+    if a.flags & SSA_GLYPHS == 0 || !gdi32::guest_buffer(pu_order, a.out_chars as usize, true) {
+        return E_INVALIDARG;
+    }
     let mut vis_pos = 0u32;
     for &log_idx in &a.vis_to_log {
         let run = &a.runs[log_idx as usize];
-        let rtl = run.item.a.f_rtl();
-        for k in 0..run.char_len {
-            let log_ch = run.item.i_char_pos as usize + if rtl { run.char_len - 1 - k } else { k };
-            pu_order.add(log_ch).write_unaligned(vis_pos);
-            vis_pos += 1;
+        for (k, &glyph) in run.log_clust.iter().enumerate() {
+            let ch = run.item.i_char_pos as usize + k;
+            pu_order.add(ch).write_unaligned(vis_pos + u32::from(glyph));
         }
+        vis_pos += run.glyphs.len() as u32;
     }
     S_OK
 }
@@ -2655,42 +3940,200 @@ pub unsafe extern "win64" fn ScriptStringOut(
     i_y: i32,
     u_options: u32,
     prc: *const RECT,
-    _i_min_sel: i32,
-    _i_max_sel: i32,
-    _f_disabled: BOOL,
+    i_min_sel: i32,
+    i_max_sel: i32,
+    f_disabled: BOOL,
 ) -> HRESULT {
     let Some(a) = get_ssa(ssa) else {
         return E_INVALIDARG;
     };
-    if a.hdc == 0 {
-        return S_OK;
+    if a.hdc == 0
+        || a.flags & SSA_GLYPHS == 0
+        || u_options & !6 != 0
+        || (u_options & 4 != 0 && prc.is_null())
+        || (!prc.is_null() && u_options != 0 && !gdi32::guest_buffer(prc, 1, false))
+    {
+        return E_INVALIDARG;
     }
-    let mut cur_x = i_x;
-    for &log_idx in &a.vis_to_log {
-        let run = &a.runs[log_idx as usize];
-        let mut c_ptr = a.cache;
-        let hr = ScriptTextOut(
+    // A caller-supplied opaque rectangle covers the whole string once,
+    // not once per run where it would erase the preceding output.
+    if u_options & 2 != 0
+        && !prc.is_null()
+        && gdi32::ExtTextOutW(
             a.hdc,
-            &mut c_ptr,
-            cur_x,
+            i_x,
             i_y,
-            u_options,
-            prc,
-            &run.item.a,
+            2,
+            prc.cast(),
             std::ptr::null(),
             0,
-            run.glyphs.as_ptr(),
-            run.glyphs.len() as isize,
-            run.advances.as_ptr(),
             std::ptr::null(),
-            run.goffsets.as_ptr(),
-        );
-        if hr < 0 {
-            return hr;
+        ) == FALSE
+    {
+        return E_FAIL;
+    }
+    let mut x = i_x;
+    for &log_idx in &a.vis_to_log {
+        let run = &a.runs[log_idx as usize];
+        let base = run.item.i_char_pos;
+        let first = i_min_sel.saturating_sub(base).clamp(0, run.char_len as i32) as usize;
+        let end = i_max_sel.saturating_sub(base).clamp(0, run.char_len as i32) as usize;
+        let n = run.glyphs.len();
+        // A partial-cluster selection still colors its complete glyph.
+        let (lo, hi) = if first < end {
+            let a = run.log_clust[first] as usize;
+            let b = run.log_clust[end - 1] as usize;
+            let next = run
+                .log_clust
+                .iter()
+                .map(|&c| c as usize)
+                .filter(|&c| c > a.max(b))
+                .min()
+                .unwrap_or(n);
+            (a.min(b), next)
+        } else {
+            (0, 0)
+        };
+        let reverse = run.item.a.f_rtl() && run.item.a.f_logical_order();
+        let mut spans = [(0, lo, false), (lo, hi, true), (hi, n, false)];
+        if reverse {
+            spans.reverse();
         }
-        cur_x = cur_x.saturating_add(run.abc.abc_b as i32);
+        for (mut start, mut stop, selected) in spans {
+            if start == stop {
+                continue;
+            }
+            let saved = if selected {
+                use crate::user32::misc::GetSysColor;
+                let mode = gdi32::SetBkMode(a.hdc, 2);
+                let bk = gdi32::SetBkColor(a.hdc, GetSysColor(13));
+                let fg = if f_disabled == FALSE {
+                    Some(gdi32::SetTextColor(a.hdc, GetSysColor(14)))
+                } else {
+                    None
+                };
+                Some((mode, bk, fg))
+            } else {
+                None
+            };
+            let mut hr = S_OK;
+            while start < stop {
+                // ExtTextOutW accepts at most 8192 glyphs on each call.
+                let from = if reverse {
+                    stop.saturating_sub(8192).max(start)
+                } else {
+                    start
+                };
+                let to = if reverse {
+                    stop
+                } else {
+                    (start + 8192).min(stop)
+                };
+                let mut cache = a.cache as *mut c_void;
+                hr = ScriptTextOut(
+                    a.hdc,
+                    &mut cache,
+                    x,
+                    i_y,
+                    u_options & 4,
+                    prc,
+                    &run.item.a,
+                    std::ptr::null(),
+                    0,
+                    run.glyphs.as_ptr().add(from),
+                    (to - from) as isize,
+                    run.advances.as_ptr().add(from),
+                    std::ptr::null(),
+                    run.goffsets.as_ptr().add(from),
+                );
+                if hr != S_OK {
+                    break;
+                }
+                for &advance in &run.advances[from..to] {
+                    x = x.saturating_add(advance);
+                }
+                if reverse {
+                    stop = from;
+                } else {
+                    start = to;
+                }
+            }
+            if let Some((mode, bk, fg)) = saved {
+                gdi32::SetBkMode(a.hdc, mode);
+                gdi32::SetBkColor(a.hdc, bk);
+                if let Some(fg) = fg {
+                    gdi32::SetTextColor(a.hdc, fg);
+                }
+            }
+            if hr != S_OK {
+                return hr;
+            }
+        }
     }
     S_OK
+}
+
+// Wine 12.0-rc2 dlls/gdi32/uniscribe/{usp10,shape}.c, Copyright
+// 2005 Steven Edwards for CodeWeavers, 2006 Hans Leidekker, 2010
+// CodeWeavers, Aric Stewart. LGPL-2.1-or-later. Preserve the distinction
+// between a bad argument, a cache miss and a short result buffer.
+unsafe fn checked_analysis(
+    psa: *const SCRIPT_ANALYSIS,
+) -> Result<Option<SCRIPT_ANALYSIS>, HRESULT> {
+    if psa.is_null() {
+        return Ok(None);
+    }
+    if !gdi32::guest_buffer(psa, 1, false) {
+        return Err(E_INVALIDARG);
+    }
+    let analysis = psa.read_unaligned();
+    if analysis.script() as usize >= SCRIPT_TABLE.len() {
+        return Err(E_INVALIDARG);
+    }
+    Ok(Some(analysis))
+}
+
+unsafe fn font_query<T: Copy>(
+    hdc: usize,
+    psc: *mut *mut c_void,
+    psa: *const SCRIPT_ANALYSIS,
+    capacity: i32,
+    out: *mut T,
+    count: *mut i32,
+    query: impl FnOnce(&opentype::Layout, Option<SCRIPT_ANALYSIS>) -> Result<Vec<T>, HRESULT>,
+) -> HRESULT {
+    if capacity <= 0 || !gdi32::guest_buffer(out, 1, true) || !gdi32::guest_buffer(count, 1, true) {
+        return E_INVALIDARG;
+    }
+    let analysis = match checked_analysis(psa) {
+        Ok(analysis) => analysis,
+        Err(hr) => return hr,
+    };
+    let cache = match ensure_cache(hdc, psc) {
+        Ok(cache) => cache,
+        Err(hr) => return hr,
+    };
+    let values = match cache.layout(hdc).and_then(|layout| query(layout, analysis)) {
+        Ok(values) => values,
+        Err(hr) => {
+            count.write_unaligned(0);
+            return hr;
+        }
+    };
+    let n = values.len().min(capacity as usize);
+    if !gdi32::guest_buffer(out, n, true) {
+        return E_INVALIDARG;
+    }
+    for (i, value) in values.iter().take(n).enumerate() {
+        out.add(i).write_unaligned(*value);
+    }
+    if n < values.len() {
+        count.write_unaligned(0);
+        E_OUTOFMEMORY
+    } else {
+        count.write_unaligned(n as i32);
+        S_OK
+    }
 }
 
 pub unsafe extern "win64" fn ScriptGetFontScriptTags(
@@ -2701,168 +4144,1206 @@ pub unsafe extern "win64" fn ScriptGetFontScriptTags(
     p_script_tags: *mut u32,
     pc_tags: *mut i32,
 ) -> HRESULT {
-    if pc_tags.is_null() || c_max_tags < 0 {
-        return E_INVALIDARG;
-    }
-    if let Err(hr) = ensure_cache(hdc, psc) {
-        return hr;
-    }
-    let tags: &[u32] = if !psa.is_null() {
-        let sc = psa.read_unaligned().script();
-        &[script_ot_tag(sc)]
-    } else {
-        &[ot_tag(b"DFLT"), ot_tag(b"latn"), ot_tag(b"grek"), ot_tag(b"cyrl"), ot_tag(b"arab"), ot_tag(b"hebr")]
-    };
-    pc_tags.write_unaligned(tags.len() as i32);
-    if c_max_tags < tags.len() as i32 {
-        return E_OUTOFMEMORY;
-    }
-    if !p_script_tags.is_null() {
-        for (i, &t) in tags.iter().enumerate() {
-            p_script_tags.add(i).write_unaligned(t);
-        }
-    }
-    S_OK
+    font_query(
+        hdc,
+        psc,
+        psa,
+        c_max_tags,
+        p_script_tags,
+        pc_tags,
+        |layout, sa| layout.tags(opentype::Query::Scripts, sa),
+    )
 }
 
 pub unsafe extern "win64" fn ScriptGetFontLanguageTags(
     hdc: usize,
     psc: *mut *mut c_void,
-    _psa: *const SCRIPT_ANALYSIS,
-    _tag_script: u32,
+    psa: *const SCRIPT_ANALYSIS,
+    tag_script: u32,
     c_max_tags: i32,
     p_lang_tags: *mut u32,
     pc_tags: *mut i32,
 ) -> HRESULT {
-    if pc_tags.is_null() || c_max_tags < 0 {
-        return E_INVALIDARG;
-    }
-    if let Err(hr) = ensure_cache(hdc, psc) {
-        return hr;
-    }
-    let tags = [ot_tag(b"dflt")];
-    pc_tags.write_unaligned(tags.len() as i32);
-    if c_max_tags < tags.len() as i32 {
-        return E_OUTOFMEMORY;
-    }
-    if !p_lang_tags.is_null() {
-        p_lang_tags.write_unaligned(tags[0]);
-    }
-    S_OK
+    font_query(
+        hdc,
+        psc,
+        psa,
+        c_max_tags,
+        p_lang_tags,
+        pc_tags,
+        |layout, sa| layout.tags(opentype::Query::Languages(tag_script), sa),
+    )
 }
 
 pub unsafe extern "win64" fn ScriptGetFontFeatureTags(
     hdc: usize,
     psc: *mut *mut c_void,
-    _psa: *const SCRIPT_ANALYSIS,
-    _tag_script: u32,
-    _tag_lang_sys: u32,
+    psa: *const SCRIPT_ANALYSIS,
+    tag_script: u32,
+    tag_lang_sys: u32,
     c_max_tags: i32,
     p_feature_tags: *mut u32,
     pc_tags: *mut i32,
 ) -> HRESULT {
-    if pc_tags.is_null() || c_max_tags < 0 {
-        return E_INVALIDARG;
-    }
-    if let Err(hr) = ensure_cache(hdc, psc) {
-        return hr;
-    }
-    let tags = [ot_tag(b"liga"), ot_tag(b"kern"), ot_tag(b"ccmp"), ot_tag(b"locl")];
-    pc_tags.write_unaligned(tags.len() as i32);
-    if c_max_tags < tags.len() as i32 {
-        return E_OUTOFMEMORY;
-    }
-    if !p_feature_tags.is_null() {
-        for (i, &t) in tags.iter().enumerate() {
-            p_feature_tags.add(i).write_unaligned(t);
-        }
-    }
-    S_OK
+    font_query(
+        hdc,
+        psc,
+        psa,
+        c_max_tags,
+        p_feature_tags,
+        pc_tags,
+        |layout, sa| layout.tags(opentype::Query::Features(tag_script, tag_lang_sys), sa),
+    )
 }
 
 pub unsafe extern "win64" fn ScriptGetFontAlternateGlyphs(
     hdc: usize,
     psc: *mut *mut c_void,
-    _psa: *const SCRIPT_ANALYSIS,
-    _tag_script: u32,
-    _tag_lang_sys: u32,
-    _tag_feature: u32,
+    psa: *const SCRIPT_ANALYSIS,
+    tag_script: u32,
+    tag_lang_sys: u32,
+    tag_feature: u32,
     w_glyph_id: u16,
     c_max_alternates: i32,
     p_alternates: *mut u16,
     pc_alternates: *mut i32,
 ) -> HRESULT {
-    if pc_alternates.is_null() || c_max_alternates < 0 {
-        return E_INVALIDARG;
-    }
-    if let Err(hr) = ensure_cache(hdc, psc) {
-        return hr;
-    }
-    pc_alternates.write_unaligned(1);
-    if c_max_alternates < 1 {
-        return E_OUTOFMEMORY;
-    }
-    if !p_alternates.is_null() {
-        p_alternates.write_unaligned(w_glyph_id);
-    }
-    S_OK
+    font_query(
+        hdc,
+        psc,
+        psa,
+        c_max_alternates,
+        p_alternates,
+        pc_alternates,
+        |layout, sa| {
+            layout.check_script(tag_script, sa)?;
+            layout.alternates(tag_script, tag_lang_sys, tag_feature, w_glyph_id)
+        },
+    )
 }
 
 pub unsafe extern "win64" fn ScriptSubstituteSingleGlyph(
     hdc: usize,
     psc: *mut *mut c_void,
-    _psa: *const SCRIPT_ANALYSIS,
-    _tag_script: u32,
-    _tag_lang_sys: u32,
-    _tag_feature: u32,
-    _l_parameter: i32,
+    psa: *const SCRIPT_ANALYSIS,
+    tag_script: u32,
+    tag_lang_sys: u32,
+    tag_feature: u32,
+    l_parameter: i32,
     w_glyph_id: u16,
     pw_out_glyph_id: *mut u16,
 ) -> HRESULT {
-    if pw_out_glyph_id.is_null() {
+    if l_parameter < 0 || !gdi32::guest_buffer(pw_out_glyph_id, 1, true) {
         return E_INVALIDARG;
     }
-    if let Err(hr) = ensure_cache(hdc, psc) {
-        return hr;
+    let analysis = match checked_analysis(psa) {
+        Ok(sa) => sa,
+        Err(hr) => return hr,
+    };
+    let cache = match ensure_cache(hdc, psc) {
+        Ok(cache) => cache,
+        Err(hr) => return hr,
+    };
+    let selected = cache.layout(hdc).and_then(|layout| {
+        layout.check_script(tag_script, analysis)?;
+        layout.substitution(
+            tag_script,
+            tag_lang_sys,
+            tag_feature,
+            w_glyph_id,
+            l_parameter as usize,
+        )
+    });
+    match selected {
+        Ok(glyph) => {
+            pw_out_glyph_id.write_unaligned(glyph);
+            S_OK
+        }
+        Err(hr) => hr,
     }
-    pw_out_glyph_id.write_unaligned(w_glyph_id);
-    S_OK
 }
 
 pub unsafe extern "win64" fn ScriptPositionSingleGlyph(
     hdc: usize,
     psc: *mut *mut c_void,
-    _psa: *const SCRIPT_ANALYSIS,
-    _tag_script: u32,
-    _tag_lang_sys: u32,
-    _tag_feature: u32,
-    _l_parameter: i32,
+    psa: *const SCRIPT_ANALYSIS,
+    tag_script: u32,
+    tag_lang_sys: u32,
+    tag_feature: u32,
+    l_parameter: i32,
     w_glyph_id: u16,
     i_advance: isize,
     g_offset_packed: u64,
     pi_out_advance: *mut i32,
     p_out_goffset: *mut GOFFSET,
 ) -> HRESULT {
-    let i_advance = i_advance as i32;
-    if pi_out_advance.is_null() || p_out_goffset.is_null() {
+    if !matches!(l_parameter, 0 | 1)
+        || !gdi32::guest_buffer(pi_out_advance, 1, true)
+        || !gdi32::guest_buffer(p_out_goffset, 1, true)
+    {
         return E_INVALIDARG;
     }
-    let _ = w_glyph_id;
-    if let Err(hr) = ensure_cache(hdc, psc) {
-        return hr;
-    }
-    let g_offset = GOFFSET {
-        du: g_offset_packed as i32,
-        dv: (g_offset_packed >> 32) as i32,
+    let analysis = match checked_analysis(psa) {
+        Ok(sa) => sa,
+        Err(hr) => return hr,
     };
-    pi_out_advance.write_unaligned(i_advance);
-    p_out_goffset.write_unaligned(g_offset);
+    let cache = match ensure_cache(hdc, psc) {
+        Ok(cache) => cache,
+        Err(hr) => return hr,
+    };
+    let adjustment = cache.layout(hdc).and_then(|layout| {
+        layout.check_script(tag_script, analysis)?;
+        layout.position(
+            tag_script,
+            tag_lang_sys,
+            tag_feature,
+            w_glyph_id,
+            cache.height,
+            l_parameter != 0,
+        )
+    });
+    let [x, y, advance] = match adjustment {
+        Ok(values) => values,
+        Err(hr) => return hr,
+    };
+    pi_out_advance.write_unaligned((i_advance as i32).saturating_add(advance));
+    p_out_goffset.write_unaligned(GOFFSET {
+        du: (g_offset_packed as i32).saturating_add(x),
+        dv: ((g_offset_packed >> 32) as i32).saturating_add(y),
+    });
     S_OK
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wine12_string_clip_trims_visual_output_and_invalidates_stale_handles() {
+        unsafe {
+            use std::ptr::{null, null_mut};
+            let dc = gdi32::CreateCompatibleDC(0);
+            assert_ne!(gdi32::SetBkMode(dc, 1), 0);
+            let text = [65u16, 66, 67];
+            let widths = [10, 13, 15];
+            let mut bytes = [0xa5u8; 10];
+            let out = bytes.as_mut_ptr().add(1).cast::<*mut c_void>();
+            assert_eq!(
+                ScriptStringAnalyse(
+                    dc,
+                    text.as_ptr().cast(),
+                    3,
+                    6,
+                    -1,
+                    SSA_GLYPHS | SSA_CLIP,
+                    11,
+                    null(),
+                    null(),
+                    widths.as_ptr(),
+                    null(),
+                    null(),
+                    out
+                ),
+                S_OK
+            );
+            let handle = out.read_unaligned();
+            assert!(!handle.is_null());
+            assert_eq!(ScriptStringValidate(handle), S_OK);
+            assert_eq!(*ScriptString_pcOutChars(handle), 1);
+            assert_eq!((*ScriptString_pSize(handle)).cx, 10);
+            let mut order = [99u32; 3];
+            let mut dx = [99; 3];
+            assert_eq!(ScriptStringGetOrder(handle, order.as_mut_ptr()), S_OK);
+            assert_eq!(ScriptStringGetLogicalWidths(handle, dx.as_mut_ptr()), S_OK);
+            assert_eq!(order, [0, 99, 99]);
+            assert_eq!(dx, [10, 99, 99]);
+            assert_eq!(gdi32::BeginPath(dc), TRUE);
+            assert_eq!(
+                ScriptStringOut(handle, 20, 10, 0, null(), 0, 0, FALSE),
+                S_OK
+            );
+            let clipped = recorded_glyphs(dc);
+            assert_eq!(gdi32::BeginPath(dc), TRUE);
+            assert_eq!(
+                gdi32::ExtTextOutW(dc, 20, 10, 0, null(), text.as_ptr(), 1, widths.as_ptr()),
+                TRUE
+            );
+            assert_eq!(clipped, recorded_glyphs(dc));
+            assert_eq!(ScriptStringFree(out), S_OK);
+            assert!(out.read_unaligned().is_null());
+            assert_eq!((bytes[0], bytes[9]), (0xa5, 0xa5));
+            assert!(ScriptString_pSize(handle).is_null());
+            assert_eq!(ScriptStringValidate(handle), E_INVALIDARG);
+            let mut stale = handle;
+            assert_eq!(ScriptStringFree(&mut stale), E_INVALIDARG);
+            assert_eq!(stale, handle);
+            assert_eq!(
+                ScriptStringValidate(usize::MAX as *mut c_void),
+                E_INVALIDARG
+            );
+            let mut analysis = null_mut();
+            assert_eq!(
+                ScriptStringAnalyse(
+                    0,
+                    text.as_ptr().cast(),
+                    3,
+                    6,
+                    -1,
+                    SSA_BREAK,
+                    0,
+                    null(),
+                    null(),
+                    null(),
+                    null(),
+                    null(),
+                    &mut analysis
+                ),
+                S_OK
+            );
+            assert_eq!(
+                ScriptStringOut(analysis, 0, 0, 0, null(), 0, 0, FALSE),
+                E_INVALIDARG
+            );
+            assert_eq!(ScriptStringFree(&mut analysis), S_OK);
+            assert_eq!(gdi32::DeleteDC(dc), TRUE);
+        }
+    }
+
+    #[test]
+    fn wine12_string_analysis_expands_near_and_far_tabs_and_justifies_spaces() {
+        unsafe {
+            use std::ptr::{null, null_mut};
+            let dc = gdi32::CreateCompatibleDC(0);
+            let text = [65u16, 9, 66];
+            let widths = [10, 3, 7];
+            for (step, expected) in [(32, [10, 18, 7]), (-32, [10, 11, 7])] {
+                let tab = SCRIPT_TABDEF {
+                    c_tab_stops: 1,
+                    i_scale: 4,
+                    p_tab_stops: &step,
+                    i_tab_origin: 4,
+                };
+                let mut handle = null_mut();
+                assert_eq!(
+                    ScriptStringAnalyse(
+                        dc,
+                        text.as_ptr().cast(),
+                        3,
+                        6,
+                        -1,
+                        SSA_GLYPHS | SSA_TAB,
+                        0,
+                        null(),
+                        null(),
+                        widths.as_ptr(),
+                        &tab,
+                        null(),
+                        &mut handle
+                    ),
+                    S_OK
+                );
+                let mut dx = [0; 3];
+                assert_eq!(ScriptStringGetLogicalWidths(handle, dx.as_mut_ptr()), S_OK);
+                assert_eq!(dx, expected);
+                assert_eq!(
+                    (*ScriptString_pSize(handle)).cx,
+                    expected.iter().sum::<i32>()
+                );
+                assert_eq!(ScriptStringFree(&mut handle), S_OK);
+            }
+            let tab = SCRIPT_TABDEF {
+                c_tab_stops: 1,
+                i_scale: 4,
+                p_tab_stops: null(),
+                i_tab_origin: 0,
+            };
+            let mut handle = null_mut();
+            assert_eq!(
+                ScriptStringAnalyse(
+                    dc,
+                    text.as_ptr().cast(),
+                    3,
+                    6,
+                    -1,
+                    SSA_GLYPHS | SSA_TAB,
+                    0,
+                    null(),
+                    null(),
+                    widths.as_ptr(),
+                    &tab,
+                    null(),
+                    &mut handle
+                ),
+                E_INVALIDARG
+            );
+            assert!(handle.is_null());
+            for (target, expected) in [(30, [10, 13, 7]), (17, [10, 0, 7]), (8, [5, 0, 3])] {
+                assert_eq!(
+                    ScriptStringAnalyse(
+                        dc,
+                        b"A B".as_ptr().cast(),
+                        3,
+                        6,
+                        0,
+                        SSA_GLYPHS | SSA_FIT,
+                        target,
+                        null(),
+                        null(),
+                        widths.as_ptr(),
+                        null(),
+                        null(),
+                        &mut handle
+                    ),
+                    S_OK
+                );
+                let mut dx = [0; 3];
+                assert_eq!(ScriptStringGetLogicalWidths(handle, dx.as_mut_ptr()), S_OK);
+                assert_eq!(dx, expected);
+                assert_eq!((*ScriptString_pSize(handle)).cx, target);
+                assert_eq!(ScriptStringFree(&mut handle), S_OK);
+            }
+            assert_eq!(gdi32::DeleteDC(dc), TRUE);
+        }
+    }
+
+    #[test]
+    fn wine12_string_password_repeats_one_input_unit_and_clipping_keeps_whole_clusters() {
+        unsafe {
+            use std::ptr::{null, null_mut};
+            let dc = gdi32::CreateCompatibleDC(0);
+            let mut handle = null_mut();
+            let mask = 35u16;
+            assert_eq!(
+                ScriptStringAnalyse(
+                    dc,
+                    (&mask as *const u16).cast(),
+                    4,
+                    9,
+                    -1,
+                    SSA_GLYPHS | SSA_PASSWORD,
+                    0,
+                    null(),
+                    null(),
+                    null(),
+                    null(),
+                    null(),
+                    &mut handle
+                ),
+                S_OK
+            );
+            let mut width = 0;
+            assert_eq!(gdi32::GetCharWidth32W(dc, 35, 35, &mut width), TRUE);
+            assert_eq!((*ScriptString_pSize(handle)).cx, 4 * width);
+            assert_eq!(get_ssa(handle).unwrap().chars, [mask; 4]);
+            assert_eq!(ScriptStringFree(&mut handle), S_OK);
+            let pair = [0xd83du16, 0xde00, 65];
+            let widths = [7, 7, 10];
+            for (limit, chars) in [(8, 0), (14, 2)] {
+                assert_eq!(
+                    ScriptStringAnalyse(
+                        dc,
+                        pair.as_ptr().cast(),
+                        3,
+                        9,
+                        -1,
+                        SSA_GLYPHS | SSA_CLIP,
+                        limit,
+                        null(),
+                        null(),
+                        widths.as_ptr(),
+                        null(),
+                        null(),
+                        &mut handle
+                    ),
+                    S_OK
+                );
+                assert_eq!(*ScriptString_pcOutChars(handle), chars);
+                assert_eq!((*ScriptString_pSize(handle)).cx, 7 * chars);
+                assert_eq!(ScriptStringFree(&mut handle), S_OK);
+            }
+            let mut rtl = SCRIPT_ANALYSIS::default();
+            rtl.set_f_rtl(true);
+            rtl.set_script(SCRIPT_ARABIC);
+            let (_, log, _) = shape_chars_core(&[0x628, 0x650, 0x62a], &rtl);
+            assert_eq!(log, [1, 1, 0]);
+            assert_eq!(gdi32::DeleteDC(dc), TRUE);
+        }
+    }
+
+    #[test]
+    fn wine12_string_selection_colors_only_selected_cells_and_restores_the_dc() {
+        unsafe {
+            use std::ptr::{null, null_mut};
+            let dc = gdi32::CreateCompatibleDC(0);
+            let bitmap = gdi32::CreateCompatibleBitmap(dc, 64, 32);
+            let old = gdi32::SelectObject(dc, bitmap);
+            let background = 0x00253148;
+            let foreground = 0x0099bbcc;
+            gdi32::SetTextColor(dc, foreground);
+            gdi32::SetBkColor(dc, background);
+            gdi32::SetBkMode(dc, 1);
+            let mut handle = null_mut();
+            let cells = [32u16; 3];
+            let widths = [12; 3];
+            assert_eq!(
+                ScriptStringAnalyse(
+                    dc,
+                    cells.as_ptr().cast(),
+                    3,
+                    6,
+                    -1,
+                    SSA_GLYPHS,
+                    0,
+                    null(),
+                    null(),
+                    widths.as_ptr(),
+                    null(),
+                    null(),
+                    &mut handle
+                ),
+                S_OK
+            );
+            let rect = RECT {
+                left: 2,
+                top: 2,
+                right: 45,
+                bottom: 20,
+            };
+            assert_eq!(
+                ScriptStringOut(handle, 4, 4, 4, null(), 1, 2, FALSE),
+                E_INVALIDARG
+            );
+            assert_eq!(ScriptStringOut(handle, 4, 4, 6, &rect, 1, 2, FALSE), S_OK);
+            assert_eq!(gdi32::GetPixel(dc, 10, 8), background);
+            assert_eq!(
+                gdi32::GetPixel(dc, 22, 8),
+                crate::user32::misc::GetSysColor(13)
+            );
+            assert_eq!(gdi32::GetPixel(dc, 34, 8), background);
+            assert_eq!(gdi32::GetPixel(dc, 46, 8), 0);
+            assert_eq!(gdi32::GetBkMode(dc), 1);
+            assert_eq!(gdi32::GetBkColor(dc), background);
+            assert_eq!(gdi32::GetTextColor(dc), foreground);
+            assert_eq!(ScriptStringFree(&mut handle), S_OK);
+            assert_eq!(gdi32::SelectObject(dc, old), bitmap);
+            assert_eq!(gdi32::DeleteObject(bitmap), TRUE);
+            assert_eq!(gdi32::DeleteDC(dc), TRUE);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wine12_place_composes_edge_bearings_and_adjusts_logical_width() {
+        unsafe {
+            let dc = gdi32::CreateCompatibleDC(0);
+            let mut raw = [0u8; 60];
+            raw[..4].copy_from_slice(&(-24i32).to_le_bytes());
+            raw[28..33].copy_from_slice(b"Arial");
+            let font = gdi32::CreateFontIndirectA(raw.as_ptr());
+            let previous = gdi32::SelectObject(dc, font);
+            let mut cache = std::ptr::null_mut();
+            let mut sa = SCRIPT_ANALYSIS::default();
+            sa.set_script(SCRIPT_LATIN);
+            let chars = [65u16; 2];
+            let mut ids = [0u16; 2];
+            assert_eq!(
+                gdi32::GetGlyphIndicesW(dc, chars.as_ptr(), 2, ids.as_mut_ptr(), 0),
+                2
+            );
+            let mut single = ABC::default();
+            assert_eq!(
+                gdi32::GetCharABCWidthsI(dc, 0, 1, ids.as_ptr(), (&mut single as *mut ABC).cast()),
+                TRUE
+            );
+            // The physical A glyph overhangs its cell at this size. Only
+            // the outermost bearings belong to the composite AA run.
+            assert!(single.abc_a < 0 || single.abc_c < 0);
+            let vis = [SCRIPT_VISATTR::new(0, true, false, false); 2];
+            let mut widths = [0i32; 2];
+            let mut offsets = [GOFFSET::default(); 2];
+            let mut bytes = [0xaau8; 14];
+            let composite = bytes.as_mut_ptr().add(1).cast::<ABC>();
+            for indexed in [true, false] {
+                sa.set_f_no_glyph_index(!indexed);
+                let input = if indexed { ids } else { chars };
+                assert_eq!(
+                    ScriptPlace(
+                        dc,
+                        &mut cache,
+                        input.as_ptr(),
+                        2,
+                        vis.as_ptr(),
+                        &mut sa,
+                        widths.as_mut_ptr(),
+                        offsets.as_mut_ptr(),
+                        composite
+                    ),
+                    S_OK
+                );
+                assert_eq!(widths, [single.advance(); 2]);
+                let abc = composite.read_unaligned();
+                assert_eq!(abc.abc_a, single.abc_a);
+                assert_eq!(abc.abc_c, single.abc_c);
+                assert_eq!(abc.abc_b, single.abc_b + single.advance() as u32);
+                assert_eq!(abc.advance(), widths.iter().sum::<i32>());
+            }
+            let custom = [30i32, 31];
+            let log = [0u16, 1];
+            assert_eq!(
+                ScriptApplyLogicalWidth(
+                    custom.as_ptr(),
+                    2,
+                    2,
+                    log.as_ptr(),
+                    vis.as_ptr(),
+                    widths.as_ptr(),
+                    &sa,
+                    composite,
+                    widths.as_mut_ptr()
+                ),
+                S_OK
+            );
+            assert_eq!(widths, custom);
+            let abc = composite.read_unaligned();
+            assert_eq!(abc.advance(), 61);
+            assert_eq!((abc.abc_a, abc.abc_c), (single.abc_a, single.abc_c));
+            let invalid = [0u16, 2];
+            assert_eq!(
+                ScriptApplyLogicalWidth(
+                    custom.as_ptr(),
+                    2,
+                    2,
+                    invalid.as_ptr(),
+                    vis.as_ptr(),
+                    widths.as_ptr(),
+                    &sa,
+                    composite,
+                    widths.as_mut_ptr()
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(widths, custom);
+            assert_eq!(composite.read_unaligned(), abc);
+            assert_eq!((bytes[0], bytes[13]), (0xaa, 0xaa));
+            assert_eq!(ScriptFreeCache(&mut cache), S_OK);
+            assert_eq!(gdi32::SelectObject(dc, previous), font);
+            assert_eq!(gdi32::DeleteObject(font), TRUE);
+            assert_eq!(gdi32::DeleteDC(dc), TRUE);
+        }
+    }
+
+    #[test]
+    fn wine12_cmap_and_abc_cache_store_physical_indices_and_report_misses() {
+        unsafe {
+            let dc = gdi32::CreateCompatibleDC(0);
+            let mut cache = std::ptr::null_mut();
+            let mut glyph_buffer = [0xccu8; 6];
+            let glyphs = glyph_buffer.as_mut_ptr().add(1).cast::<u16>();
+            let text = [0x41u16, 0x56];
+            let mut expected = [0; 2];
+            assert_eq!(
+                gdi32::GetGlyphIndicesW(dc, text.as_ptr(), 2, expected.as_mut_ptr(), 0),
+                2
+            );
+            assert_eq!(
+                ScriptGetCMap(dc, &mut cache, text.as_ptr(), 2, 0, glyphs),
+                S_OK
+            );
+            assert_eq!(glyphs.cast::<[u16; 2]>().read_unaligned(), expected);
+            assert_eq!((glyph_buffer[0], glyph_buffer[5]), (0xcc, 0xcc));
+            assert_eq!(
+                ScriptGetCMap(0, &mut cache, &0x51u16, 1, 0, glyphs),
+                E_PENDING
+            );
+            assert_eq!(
+                ScriptGetCMap(dc, &mut cache, &u16::MAX, 1, 0, glyphs),
+                S_FALSE
+            );
+            assert_eq!(glyphs.read_unaligned(), 0);
+            let mut abc = ABC::default();
+            let mut direct = ABC::default();
+            assert_eq!(
+                ScriptGetGlyphABCWidth(0, &mut cache, expected[0], &mut abc),
+                E_PENDING
+            );
+            assert_eq!(
+                ScriptGetGlyphABCWidth(dc, &mut cache, expected[0], &mut abc),
+                S_OK
+            );
+            assert_eq!(
+                gdi32::GetCharABCWidthsI(
+                    dc,
+                    0,
+                    1,
+                    expected.as_ptr(),
+                    (&mut direct as *mut ABC).cast()
+                ),
+                TRUE
+            );
+            assert_eq!(abc, direct);
+            assert!(abc.advance() > 0);
+            assert_eq!(gdi32::DeleteDC(dc), TRUE);
+            abc = ABC::default();
+            assert_eq!(
+                ScriptGetGlyphABCWidth(0, &mut cache, expected[0], &mut abc),
+                S_OK
+            );
+            assert_eq!(abc, direct);
+            assert_eq!(
+                ScriptGetCMap(0, &mut cache, text.as_ptr(), 2, 0, glyphs),
+                S_OK
+            );
+            assert_eq!(glyphs.cast::<[u16; 2]>().read_unaligned(), expected);
+            assert_eq!(ScriptFreeCache(&mut cache), S_OK);
+        }
+    }
+
+    unsafe fn recorded_glyphs(dc: usize) -> (Vec<gdi32::POINT>, Vec<u8>) {
+        assert_eq!(gdi32::EndPath(dc), TRUE);
+        let n = gdi32::GetPath(dc, std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        assert!(n > 0);
+        let mut points = vec![gdi32::POINT::default(); n as usize];
+        let mut types = vec![0; n as usize];
+        assert_eq!(
+            gdi32::GetPath(dc, points.as_mut_ptr(), types.as_mut_ptr(), n),
+            n
+        );
+        (points, types)
+    }
+
+    #[test]
+    fn wine12_logical_widths_follow_visual_cluster_starts_and_preserve_negative_sums() {
+        unsafe {
+            let base = SCRIPT_VISATTR::new(0, true, false, false);
+            let mark = SCRIPT_VISATTR::new(0, false, true, true);
+            let sa = SCRIPT_ANALYSIS::default();
+            let map = [0u16, 1, 2];
+            // The visual cluster boundaries and the character map need
+            // not coincide. Exercise the overlapping suffixes covered by
+            // Wine's usp10/tests/usp10.c test_ScriptGetLogicalWidths.
+            for (vis, expected) in [
+                ([base, base, base], [5, 11, 16]),
+                ([mark, mark, mark], [32, 27, 16]),
+                ([base, base, mark], [5, 27, 16]),
+                ([mark, base, mark], [5, 27, 16]),
+            ] {
+                let mut data = [0xeeu8; 14];
+                let p = data.as_mut_ptr().add(1).cast::<i32>();
+                p.cast::<[i32; 3]>().write_unaligned([5, 11, 16]);
+                assert_eq!(
+                    ScriptGetLogicalWidths(&sa, 3, 3, p, map.as_ptr(), vis.as_ptr(), p),
+                    S_OK
+                );
+                assert_eq!(p.cast::<[i32; 3]>().read_unaligned(), expected);
+                assert_eq!((data[0], data[13]), (0xee, 0xee));
+            }
+            let map = [0u16, 0, 2];
+            let vis = [base, mark, base];
+            let advances = [2, -7, 4];
+            let mut widths = [0; 3];
+            assert_eq!(
+                ScriptGetLogicalWidths(
+                    &sa,
+                    3,
+                    3,
+                    advances.as_ptr(),
+                    map.as_ptr(),
+                    vis.as_ptr(),
+                    widths.as_mut_ptr()
+                ),
+                S_OK
+            );
+            assert_eq!(widths, [-3, -2, 4]);
+            assert_eq!(
+                ScriptApplyLogicalWidth(
+                    widths.as_ptr(),
+                    3,
+                    3,
+                    map.as_ptr(),
+                    vis.as_ptr(),
+                    advances.as_ptr(),
+                    &sa,
+                    std::ptr::null_mut(),
+                    widths.as_mut_ptr()
+                ),
+                S_OK
+            );
+            assert_eq!(widths, advances);
+            let invalid = [0u16, 2, 1];
+            assert_eq!(
+                ScriptGetLogicalWidths(
+                    &sa,
+                    3,
+                    3,
+                    advances.as_ptr(),
+                    invalid.as_ptr(),
+                    vis.as_ptr(),
+                    widths.as_mut_ptr()
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(widths, advances);
+            let overflow = [i32::MAX, 1, 2];
+            assert_eq!(
+                ScriptGetLogicalWidths(
+                    &sa,
+                    3,
+                    3,
+                    overflow.as_ptr(),
+                    [0u16, 2, 2].as_ptr(),
+                    vis.as_ptr(),
+                    widths.as_mut_ptr()
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(widths, advances);
+        }
+    }
+
+    #[test]
+    fn wine12_caret_edges_snap_thai_and_interpolate_arabic_across_large_advances() {
+        unsafe {
+            let mut sa = SCRIPT_ANALYSIS::default();
+            let map = [0u16; 3];
+            let vis = SCRIPT_VISATTR::new(0, true, false, false);
+            let width = i32::MAX;
+            for rtl in [false, true] {
+                sa.set_f_rtl(rtl);
+                for script in [SCRIPT_THAI, SCRIPT_ARABIC, SCRIPT_HEBREW] {
+                    sa.set_script(script);
+                    let snap = script == SCRIPT_THAI;
+                    let mut x = -1;
+                    let mut cp = -1;
+                    let mut tr = -1;
+                    assert_eq!(
+                        ScriptCPtoX(1, TRUE, 3, 1, map.as_ptr(), &vis, &width, &sa, &mut x),
+                        S_OK
+                    );
+                    let distance = if snap { width } else { 1_431_655_764 };
+                    assert_eq!(x, if rtl { width - distance } else { distance });
+                    let near_end = if rtl { 0 } else { width - 1 };
+                    assert_eq!(
+                        ScriptXtoCP(
+                            near_end,
+                            3,
+                            1,
+                            map.as_ptr(),
+                            &vis,
+                            &width,
+                            &sa,
+                            &mut cp,
+                            &mut tr
+                        ),
+                        S_OK
+                    );
+                    assert_eq!((cp, tr), if snap { (0, 3) } else { (2, 1) });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wine12_justify_prefers_connecting_glyphs_and_respects_kashida_minimum() {
+        unsafe {
+            let mut sa = SCRIPT_ANALYSIS::default();
+            sa.set_script(SCRIPT_ARABIC);
+            let (_, _, vis) = shape_chars_core(&[0x633, 0x640, 0x628, 32, 0x628, 0x627], &sa);
+            assert_eq!(
+                vis.iter().map(|v| v.justification()).collect::<Vec<_>>(),
+                [
+                    SCRIPT_JUSTIFY_ARABIC_SEEN,
+                    SCRIPT_JUSTIFY_ARABIC_KASHIDA,
+                    SCRIPT_JUSTIFY_ARABIC_BA,
+                    SCRIPT_JUSTIFY_ARABIC_BLANK,
+                    SCRIPT_JUSTIFY_NONE,
+                    SCRIPT_JUSTIFY_ARABIC_ALEF,
+                ]
+            );
+            let mut widths = [10i32; 6];
+            assert_eq!(
+                ScriptJustify(vis.as_ptr(), widths.as_ptr(), 6, 15, 7, widths.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(widths, [25, 10, 10, 10, 10, 10]);
+            assert_eq!(
+                ScriptJustify(vis.as_ptr(), widths.as_ptr(), 6, 5, 7, widths.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(widths, [25, 10, 10, 15, 10, 10]);
+            let blanks = [SCRIPT_VISATTR::new(SCRIPT_JUSTIFY_BLANK, true, false, false); 2];
+            let thin = [1, 10];
+            assert_eq!(
+                ScriptJustify(
+                    blanks.as_ptr(),
+                    thin.as_ptr(),
+                    2,
+                    -7,
+                    0,
+                    widths.as_mut_ptr()
+                ),
+                S_OK
+            );
+            assert_eq!(&widths[..2], &[0, 4]);
+            assert_eq!(
+                ScriptJustify(
+                    blanks.as_ptr(),
+                    thin.as_ptr(),
+                    2,
+                    i32::MIN,
+                    0,
+                    widths.as_mut_ptr()
+                ),
+                S_FALSE
+            );
+            assert_eq!(&widths[..2], &thin);
+            let none = [SCRIPT_VISATTR::default(); 2];
+            assert_eq!(
+                ScriptJustify(none.as_ptr(), thin.as_ptr(), 2, 5, 0, widths.as_mut_ptr()),
+                S_FALSE
+            );
+            assert_eq!(&widths[..2], &thin);
+            let capped = [i32::MAX - 3, 8];
+            let rtl = [vis[0], vis[3]];
+            assert_eq!(
+                ScriptJustify(rtl.as_ptr(), capped.as_ptr(), 2, 8, 7, widths.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(&widths[..2], &[i32::MAX - 3, 16]);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wine12_kashida_output_uses_real_extenders_and_exact_extra_width() {
+        unsafe {
+            use std::ptr::{null, null_mut};
+            let dc = gdi32::CreateCompatibleDC(0);
+            let mut raw = [0u8; 60];
+            raw[..4].copy_from_slice(&(-40i32).to_le_bytes());
+            raw[28..37].copy_from_slice(b"Geeza Pro");
+            let font = gdi32::CreateFontIndirectA(raw.as_ptr());
+            let previous = gdi32::SelectObject(dc, font);
+            gdi32::SetTextAlign(dc, 24);
+            gdi32::SetBkMode(dc, 1);
+            let mut cache = null_mut();
+            let mut props = SCRIPT_FONTPROPERTIES {
+                c_bytes: 16,
+                ..Default::default()
+            };
+            assert_eq!(ScriptGetFontProperties(dc, &mut cache, &mut props), S_OK);
+            let k = props.wg_kashida;
+            let width = props.i_kashida_width;
+            assert!(k != 0 && width > 2);
+            let mut sa = SCRIPT_ANALYSIS::default();
+            sa.set_script(SCRIPT_ARABIC);
+            sa.set_f_rtl(true);
+            let mut measured = 0;
+            assert_eq!(gdi32::GetCharWidthI(dc, 0, 1, &k, &mut measured), TRUE);
+            assert_eq!(measured, width);
+            let justified = width * 2 + 2;
+            assert_eq!(gdi32::BeginPath(dc), TRUE);
+            assert_eq!(
+                ScriptTextOut(
+                    dc,
+                    &mut cache,
+                    7,
+                    50,
+                    0,
+                    null(),
+                    &sa,
+                    null(),
+                    0,
+                    &k,
+                    1,
+                    &width,
+                    &justified,
+                    null()
+                ),
+                S_OK
+            );
+            let generated = recorded_glyphs(dc);
+            // One original glyph, then two extenders overlapping for
+            // a requested gap that is two pixels wider than a kashida.
+            let expected = [k, k, k];
+            let advances = [width, 0, 2, 0, width, 0];
+            assert_eq!(gdi32::BeginPath(dc), TRUE);
+            assert_eq!(
+                gdi32::ExtTextOutW(
+                    dc,
+                    7,
+                    50,
+                    0x3010,
+                    null(),
+                    expected.as_ptr(),
+                    3,
+                    advances.as_ptr()
+                ),
+                TRUE
+            );
+            assert_eq!(generated, recorded_glyphs(dc));
+            assert_eq!(
+                ScriptTextOut(
+                    dc,
+                    &mut cache,
+                    7,
+                    50,
+                    0,
+                    null(),
+                    &sa,
+                    null(),
+                    0,
+                    &k,
+                    1,
+                    &width,
+                    &i32::MAX,
+                    null()
+                ),
+                E_OUTOFMEMORY
+            );
+            assert_eq!(ScriptFreeCache(&mut cache), S_OK);
+            assert_eq!(gdi32::SelectObject(dc, previous), font);
+            assert_eq!(gdi32::DeleteObject(font), TRUE);
+            assert_eq!(gdi32::DeleteDC(dc), TRUE);
+        }
+    }
+
+    #[test]
+    fn wine12_script_text_out_applies_glyphs_justified_widths_and_offsets() {
+        unsafe {
+            use std::ptr::null;
+            let dc = gdi32::CreateCompatibleDC(0);
+            let mut cache = std::ptr::null_mut();
+            assert_eq!(gdi32::SetBkMode(dc, 1), 2);
+            assert_eq!(gdi32::SetTextAlign(dc, 24), 0);
+            let mut sa = SCRIPT_ANALYSIS::default();
+            sa.set_script(SCRIPT_LATIN);
+            let text = [0x41u16, 0x4f];
+            let mut glyphs = [0; 2];
+            let mut expected = [0; 2];
+            let mut clusters = [0; 2];
+            let mut vis = [SCRIPT_VISATTR::default(); 2];
+            let mut n = 0;
+            let mut advance = [0; 2];
+            let mut offsets = [GOFFSET::default(); 2];
+            let mut abc = ABC::default();
+            assert_eq!(
+                ScriptShape(
+                    dc,
+                    &mut cache,
+                    text.as_ptr(),
+                    2,
+                    2,
+                    &mut sa,
+                    glyphs.as_mut_ptr(),
+                    clusters.as_mut_ptr(),
+                    vis.as_mut_ptr(),
+                    &mut n
+                ),
+                S_OK
+            );
+            assert_eq!(n, 2);
+            assert_eq!(
+                gdi32::GetGlyphIndicesW(dc, text.as_ptr(), 2, expected.as_mut_ptr(), 0),
+                2
+            );
+            assert_eq!(glyphs, expected);
+            assert!(!sa.f_no_glyph_index());
+            assert_eq!(
+                ScriptPlace(
+                    dc,
+                    &mut cache,
+                    glyphs.as_ptr(),
+                    2,
+                    vis.as_ptr(),
+                    &mut sa,
+                    advance.as_mut_ptr(),
+                    offsets.as_mut_ptr(),
+                    &mut abc
+                ),
+                S_OK
+            );
+            assert_eq!(abc.advance(), advance[0] + advance[1]);
+            for i in 0..2 {
+                let mut individual = ABC::default();
+                assert_eq!(
+                    ScriptGetGlyphABCWidth(0, &mut cache, glyphs[i], &mut individual),
+                    S_OK
+                );
+                assert_eq!(individual.advance(), advance[i]);
+            }
+            offsets = [GOFFSET { du: 2, dv: -3 }, GOFFSET { du: -1, dv: 4 }];
+            let justified = [19i32, 21];
+            assert_eq!(gdi32::BeginPath(dc), TRUE);
+            assert_eq!(
+                ScriptTextOut(
+                    dc,
+                    &mut cache,
+                    10,
+                    50,
+                    0,
+                    null(),
+                    &sa,
+                    null(),
+                    0,
+                    glyphs.as_ptr(),
+                    2,
+                    advance.as_ptr(),
+                    justified.as_ptr(),
+                    offsets.as_ptr()
+                ),
+                S_OK
+            );
+            let run = recorded_glyphs(dc);
+            assert_eq!(gdi32::BeginPath(dc), TRUE);
+            let steps = [16i32, 7, 22, -4];
+            assert_eq!(
+                gdi32::ExtTextOutW(
+                    dc,
+                    12,
+                    47,
+                    0x2010,
+                    null(),
+                    expected.as_ptr(),
+                    2,
+                    steps.as_ptr()
+                ),
+                TRUE
+            );
+            assert_eq!(recorded_glyphs(dc), run);
+
+            sa.set_f_no_glyph_index(true);
+            assert_eq!(
+                ScriptShape(
+                    dc,
+                    &mut cache,
+                    text.as_ptr(),
+                    2,
+                    2,
+                    &mut sa,
+                    glyphs.as_mut_ptr(),
+                    clusters.as_mut_ptr(),
+                    vis.as_mut_ptr(),
+                    &mut n
+                ),
+                S_OK
+            );
+            assert_eq!(glyphs, text);
+            assert_eq!(gdi32::BeginPath(dc), TRUE);
+            assert_eq!(
+                ScriptTextOut(
+                    dc,
+                    &mut cache,
+                    10,
+                    50,
+                    0,
+                    null(),
+                    &sa,
+                    null(),
+                    0,
+                    glyphs.as_ptr(),
+                    2,
+                    advance.as_ptr(),
+                    justified.as_ptr(),
+                    offsets.as_ptr()
+                ),
+                S_OK
+            );
+            assert_eq!(recorded_glyphs(dc), run);
+            assert_eq!(ScriptFreeCache(&mut cache), S_OK);
+            assert_eq!(gdi32::DeleteDC(dc), TRUE);
+        }
+    }
+
+    #[test]
+    fn wine12_shape_joins_arabic_with_font_coverage_and_keeps_surrogates_together() {
+        unsafe {
+            let dc = gdi32::CreateCompatibleDC(0);
+            let mut lf = [0u8; 92];
+            lf[..4].copy_from_slice(&(-24i32).to_le_bytes());
+            for (i, ch) in "Arial".encode_utf16().enumerate() {
+                lf[28 + i * 2..30 + i * 2].copy_from_slice(&ch.to_le_bytes());
+            }
+            let font = gdi32::CreateFontIndirectW(lf.as_ptr());
+            let old = gdi32::SelectObject(dc, font);
+            let mut cache = std::ptr::null_mut();
+            let mut sa = SCRIPT_ANALYSIS::default();
+            sa.set_script(SCRIPT_ARABIC);
+            sa.set_f_rtl(true);
+            let mut glyphs = [0; 4];
+            let mut clust = [0; 4];
+            let mut vis = [SCRIPT_VISATTR::default(); 4];
+            let mut n = 0;
+            let mut expected = [0; 3];
+            let text = [0x633u16, 0x644, 0x645];
+            let forms = [0xfee2u16, 0xfee0, 0xfeb3];
+            assert_eq!(
+                gdi32::GetGlyphIndicesW(dc, forms.as_ptr(), 3, expected.as_mut_ptr(), 0),
+                3
+            );
+            assert!(expected.iter().all(|&g| g != 0));
+            assert_eq!(
+                ScriptShape(
+                    dc,
+                    &mut cache,
+                    text.as_ptr(),
+                    3,
+                    4,
+                    &mut sa,
+                    glyphs.as_mut_ptr(),
+                    clust.as_mut_ptr(),
+                    vis.as_mut_ptr(),
+                    &mut n
+                ),
+                S_OK
+            );
+            assert_eq!(&glyphs[..3], &expected);
+            assert_eq!(&clust[..3], &[2, 1, 0]);
+            sa.set_script(SCRIPT_LATIN);
+            let text = [0x41u16, 0xd83c, 0xdf0d, 0x42];
+            for rtl in [false, true] {
+                sa.set_f_rtl(rtl);
+                assert_eq!(
+                    ScriptShape(
+                        dc,
+                        &mut cache,
+                        text.as_ptr(),
+                        4,
+                        3,
+                        &mut sa,
+                        glyphs.as_mut_ptr(),
+                        clust.as_mut_ptr(),
+                        vis.as_mut_ptr(),
+                        &mut n
+                    ),
+                    S_OK
+                );
+                assert_eq!(n, 3);
+                assert_eq!(clust, if rtl { [2, 1, 1, 0] } else { [0, 1, 1, 2] });
+                let marked = [0x41u16, 0xd83c, 0xdf0d, 0x0301];
+                assert_eq!(
+                    ScriptShape(
+                        dc,
+                        &mut cache,
+                        marked.as_ptr(),
+                        4,
+                        3,
+                        &mut sa,
+                        glyphs.as_mut_ptr(),
+                        clust.as_mut_ptr(),
+                        vis.as_mut_ptr(),
+                        &mut n
+                    ),
+                    S_OK
+                );
+                assert_eq!(n, 3);
+                assert_eq!(clust, if rtl { [2, 0, 0, 0] } else { [0, 1, 1, 1] });
+            }
+            assert_eq!(ScriptFreeCache(&mut cache), S_OK);
+            assert_eq!(gdi32::SelectObject(dc, old), font);
+            assert_eq!(gdi32::DeleteObject(font), TRUE);
+            assert_eq!(gdi32::DeleteDC(dc), TRUE);
+        }
+    }
 
     #[test]
     fn usp10_itemize_bidi_and_layout() {
@@ -2945,7 +5426,7 @@ mod tests {
             );
             assert!(abc.abc_b > 0);
             let sum_adv: i32 = adv[..5].iter().sum();
-            assert_eq!(abc.abc_b as i32, sum_adv);
+            assert_eq!(abc.advance(), sum_adv);
 
             // 3. ScriptCPtoX & ScriptXtoCP round-trip on LTR run.
             let mut x2 = 0i32;
@@ -2977,7 +5458,13 @@ mod tests {
             );
             assert_eq!(ar_ng, 3);
             // Visual order (left-to-right): [Meem final (FEE2), Lam medial (FEE0), Seen initial (FEB3)].
-            assert_eq!(&ar_g[..3], &[0xFEE2, 0xFEE0, 0xFEB3]);
+            let forms = [0xFEE2, 0xFEE0, 0xFEB3];
+            // Verify the contextual forms themselves, even when the stock
+            // font lacks one or more of the corresponding Arabic glyphs.
+            assert_eq!(shape_chars_core(&arabic, &sa_ar).0, forms);
+            let mut expected = [0; 3];
+            assert_eq!(gdi32::GetGlyphIndicesW(hdc, forms.as_ptr(), 3, expected.as_mut_ptr(), 0), 3);
+            assert_eq!(&ar_g[..3], &expected);
             assert_eq!(&ar_lc[..3], &[2, 1, 0]);
 
             // Font properties, height, and logical widths.
@@ -2986,7 +5473,10 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(ScriptGetFontProperties(0, &mut sc, &mut sfp), S_OK);
-            assert_eq!(sfp.wg_blank, b' ' as u16);
+            let mut space = 0u16;
+            assert_eq!(gdi32::GetGlyphIndicesW(hdc, &0x20u16, 1, &mut space, 1), 1);
+            assert_ne!(space, u16::MAX);
+            assert_eq!(sfp.wg_blank, space);
 
             let mut ldx = [0i32; 5];
             assert_eq!(ScriptGetLogicalWidths(&sa, 5, 5, adv.as_ptr(), log_clust.as_ptr(), vis.as_ptr(), ldx.as_mut_ptr()), S_OK);
@@ -3099,10 +5589,13 @@ mod tests {
             let parens: Vec<u16> = "(a)[b]".encode_utf16().collect();
             let mut mapped = [0u16; 6];
             assert_eq!(ScriptGetCMap(hdc, &mut sc, parens.as_ptr(), 6, SGCM_RTL, mapped.as_mut_ptr()), S_OK);
-            assert_eq!(mapped[0], b')' as u16);
-            assert_eq!(mapped[2], b'(' as u16);
-            assert_eq!(mapped[3], b']' as u16);
-            assert_eq!(mapped[5], b'[' as u16);
+            let mirrored: Vec<u16> = ")a(]b[".encode_utf16().collect();
+            let mut expected = [0u16; 6];
+            assert_eq!(gdi32::GetGlyphIndicesW(hdc, mirrored.as_ptr(), 6, expected.as_mut_ptr(), 1), 6);
+            assert!(expected.iter().all(|&g| g != 0 && g != u16::MAX));
+            assert_ne!(expected[0], expected[2]);
+            assert_ne!(expected[3], expected[5]);
+            assert_eq!(mapped, expected);
 
             // ScriptShapeOpenType (including widened 8-byte stack args with dirty upper 32 bits)
             // + ScriptPlaceOpenType (18-arg Win64 varargs thunk) + ScriptJustify.
@@ -3173,7 +5666,7 @@ mod tests {
                 TEST_USP_RSP_HI.store(0, Ordering::Release);
                 assert_eq!(hr, S_OK);
                 assert_eq!(goff[0], GOFFSET { du: 0, dv: 0 });
-                assert_eq!(abc.abc_b as i32, adv.iter().sum::<i32>());
+                assert_eq!(abc.advance(), adv.iter().sum::<i32>());
             }
             #[cfg(target_arch = "x86_64")]
             {
@@ -3199,7 +5692,7 @@ mod tests {
                 ];
                 assert_eq!(script_place_open_type_impl(args.as_ptr()), S_OK);
                 assert_eq!(goff[0], GOFFSET { du: 0, dv: 0 });
-                assert_eq!(abc.abc_b as i32, adv.iter().sum::<i32>());
+                assert_eq!(abc.advance(), adv.iter().sum::<i32>());
             }
             let vis: Vec<SCRIPT_VISATTR> = gprops[..5].iter().map(|p| p.sva).collect();
             let mut just = [0i32; 5];

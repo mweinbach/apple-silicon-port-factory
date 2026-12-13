@@ -42,9 +42,9 @@ use super::{
 };
 
 pub const MF_ACTIVATE_CUSTOM_VIDEO_MIXER_ACTIVATE: Guid =
-    guid("ba491364-be50-451e-95ab-6d40cc8b9204");
+    guid("ba491361-be50-451e-95ab-6d4accc7dad8");
 pub const MF_ACTIVATE_CUSTOM_VIDEO_PRESENTER_ACTIVATE: Guid =
-    guid("ba491365-be50-451e-95ab-6d40cc8b9204");
+    guid("ba491365-be50-451e-95ab-6d4accc7dad8");
 
 const MF_SHUTDOWN_INITIATED: u32 = 0;
 const MF_SHUTDOWN_COMPLETED: u32 = 1;

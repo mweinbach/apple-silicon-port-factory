@@ -1,5 +1,13 @@
 //! Certificate contexts, stores, name formatting, and PKCS#7 message handles for `crypt32.dll`.
 
+mod bundle;
+pub(super) mod control;
+pub(super) mod ctl;
+pub(super) mod lists;
+pub(super) mod links;
+mod query;
+pub(super) mod serialize;
+
 use super::asn1::{
     all_dn_values_lower, encode_der_tlv, parse_cert_der_parts, parse_eku_der_oids,
     PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
@@ -151,15 +159,17 @@ struct StoredKeyProvInfo {
 }
 
 struct RegisteredCert {
-    owned: OwnedCertContext,
+    owned: links::Certificate,
     refcount: usize,
+    // A returned context can outlive its read-only backing store.
+    read_only: bool,
     /// Full peer certificate chain DER (`[leaf, intermediate1, ...]`) when created from TLS.
     peer_chain_der: Vec<Vec<u8>>,
     peer_verify: Option<PeerCertVerifyResult>,
     /// Memory store owned by this peer cert (released when refcount hits 0).
     owned_store: usize,
     /// Arbitrary certificate context properties (`CertSetCertificateContextProperty` / PFX).
-    properties: HashMap<u32, Vec<u8>>,
+    properties: links::Properties,
     /// Deep-copied `CRYPT_KEY_PROV_INFO` when set via `CERT_KEY_PROV_INFO_PROP_ID`.
     key_prov_info: Option<StoredKeyProvInfo>,
     /// Associated PKCS#8 DER private key (from `PFXImportCertStore` or `attach_cert_private_key`).
@@ -167,11 +177,16 @@ struct RegisteredCert {
 }
 
 const CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG: u32 = 0x0000_0001;
+const E_ACCESSDENIED: u32 = 0x8007_0005;
 
 struct RegisteredStore {
+    file: Option<std::sync::Arc<control::FileSource>>,
+    accepts_links: bool,
     properties: HashMap<u32, Vec<u8>>,
+    read_only: bool,
     refcount: usize,
     certs: Vec<usize>,
+    lists: Vec<usize>,
     /// Sibling stores added via `CertAddStoreToCollection`:
     /// `(dwPriority, dwUpdateFlags, store_handle)` ordered from highest priority to lowest.
     siblings: Vec<(u32, u32, usize)>,
@@ -212,6 +227,9 @@ fn resolve_add_target_store_locked(
     let Some(store) = st.stores.get(&store_h) else {
         return Err(err::ERROR_INVALID_HANDLE);
     };
+    if store.read_only {
+        return Err(E_ACCESSDENIED);
+    }
     if !store.is_collection {
         return Ok(store_h);
     }
@@ -236,8 +254,9 @@ fn store_all_cert_handles_locked(st: &StoreState, store_h: usize) -> Option<(Vec
 #[derive(Default)]
 struct StoreState {
     certs: HashMap<usize, RegisteredCert>,
-    /// Map `SubjectPublicKeyInfo` field address -> cert handle for exact DER SPKI lookup.
-    spki_to_cert: HashMap<usize, usize>,
+    lists: HashMap<usize, lists::RegisteredList>,
+    /// Links share the original SPKI storage, independent of any one store handle.
+    spki_to_cert: HashMap<usize, std::sync::Weak<OwnedCertContext>>,
     stores: HashMap<usize, RegisteredStore>,
     /// Enterprise `NTAuth` issuing CA certificates (empty by default on non-domain macOS;
     /// populated when a caller opens the `"NTAUTH"` store and adds authorized issuing CAs).
@@ -362,16 +381,18 @@ fn insert_cert_locked(
 ) -> usize {
     let ptr = owned.as_mut_ptr() as usize;
     let spki = owned.spki_ptr();
-    st.spki_to_cert.insert(spki, ptr);
+    let owned = links::Certificate::new(owned);
+    st.spki_to_cert.insert(spki, std::sync::Arc::downgrade(&owned.original));
     st.certs.insert(
         ptr,
         RegisteredCert {
             owned,
             refcount: 1,
+            read_only: false,
             peer_chain_der,
             peer_verify,
             owned_store,
-            properties: HashMap::new(),
+            properties: links::Properties::default(),
             key_prov_info: None,
             private_key_pkcs8: None,
         },
@@ -398,7 +419,7 @@ pub(super) fn add_der_with_meta_to_store(
     };
     let mut st = STORE_STATE.lock().unwrap();
     let store_key = h_cert_store as usize;
-    if !st.stores.contains_key(&store_key) {
+    if st.stores.get(&store_key).is_none_or(|s| s.read_only) {
         return std::ptr::null_mut();
     }
     let h = insert_cert_locked(&mut st, owned, vec![der.to_vec()], None, 0);
@@ -498,7 +519,7 @@ pub(crate) fn lookup_cert_private_key_and_chain(
         let key = entry.private_key_pkcs8.clone()?;
         let leaf_der = entry.owned.raw_der().to_vec();
         let mut candidates = Vec::new();
-        let store_h = unsafe { (*entry.owned.as_ptr()).h_cert_store as usize };
+        let store_h = entry.owned.store;
         if store_h != 0 {
             if let Some(store) = st.stores.get(&store_h) {
                 for &ch in &store.certs {
@@ -534,7 +555,9 @@ fn release_cert_locked(st: &mut StoreState, handle: usize) -> bool {
         return true;
     }
     let removed = st.certs.remove(&handle).unwrap();
-    st.spki_to_cert.remove(&removed.owned.spki_ptr());
+    if std::sync::Arc::strong_count(&removed.owned.original) == 1 {
+        st.spki_to_cert.remove(&removed.owned.spki_ptr());
+    }
     if removed.owned_store != 0 {
         release_store_locked(st, removed.owned_store);
     }
@@ -553,6 +576,9 @@ fn release_store_locked(st: &mut StoreState, handle: usize) -> bool {
     for cert_h in removed.certs {
         release_cert_locked(st, cert_h);
     }
+    for list_h in removed.lists {
+        lists::unlink(st, list_h);
+    }
     for (_, _, sib_h) in removed.siblings {
         release_store_locked(st, sib_h);
     }
@@ -561,9 +587,8 @@ fn release_store_locked(st: &mut StoreState, handle: usize) -> bool {
 
 pub(super) fn lookup_spki_raw_der(spki_addr: usize) -> Option<Vec<u8>> {
     let st = STORE_STATE.lock().unwrap();
-    let &cert_h = st.spki_to_cert.get(&spki_addr)?;
-    let c = st.certs.get(&cert_h)?;
-    let raw = c.owned.spki_raw_der();
+    let c = st.spki_to_cert.get(&spki_addr)?.upgrade()?;
+    let raw = c.spki_raw_der();
     (!raw.is_empty()).then(|| raw.to_vec())
 }
 
@@ -588,7 +613,7 @@ pub(super) fn lookup_cert_for_chain(
                 for h in handles {
                     if let Some(c) = st.certs.get(&h) {
                         if let Some(raw) = c.properties.get(&CERT_ENHKEY_USAGE_PROP_ID) {
-                            if let Some(oids) = parse_eku_der_oids(raw) {
+                            if let Some(oids) = parse_eku_der_oids(&raw) {
                                 eku_props.insert(c.owned.raw_der().to_vec(), oids);
                             }
                         }
@@ -598,12 +623,12 @@ pub(super) fn lookup_cert_for_chain(
         }
     };
     collect_store(entry.owned_store);
-    let cert_store_h = unsafe { (*entry.owned.as_ptr()).h_cert_store as usize };
+    let cert_store_h = entry.owned.store;
     if cert_store_h != entry.owned_store {
         collect_store(cert_store_h);
     }
     if let Some(raw) = entry.properties.get(&CERT_ENHKEY_USAGE_PROP_ID) {
-        if let Some(oids) = parse_eku_der_oids(raw) {
+        if let Some(oids) = parse_eku_der_oids(&raw) {
             eku_props.insert(entry.owned.raw_der().to_vec(), oids);
         }
     }
@@ -634,9 +659,13 @@ pub(crate) fn register_peer_cert_chain(
     st.stores.insert(
         store_handle,
         RegisteredStore {
+            file: None,
+            accepts_links: false,
             properties: HashMap::new(),
+            read_only: false,
             refcount: 1,
             certs: store_certs,
+            lists: Vec::new(),
             siblings: Vec::new(),
             is_collection: false,
             is_ntauth: false,
@@ -677,7 +706,7 @@ pub(super) fn store_certs_with_eku_props(
         if let Some(c) = st.certs.get(&h) {
             let der = c.owned.raw_der().to_vec();
             if let Some(raw) = c.properties.get(&CERT_ENHKEY_USAGE_PROP_ID) {
-                if let Some(oids) = parse_eku_der_oids(raw) {
+                if let Some(oids) = parse_eku_der_oids(&raw) {
                     eku_props.insert(der.clone(), oids);
                 }
             }
@@ -773,7 +802,9 @@ pub(super) fn cert_free_certificate_context_impl(ctx: *mut c_void) -> BOOL {
     TRUE
 }
 
-fn open_named_system_store(store_name: &str, enum_archived: bool) -> *mut c_void {
+fn open_named_system_store(store_name: &str, flags: u32) -> *mut c_void {
+    let enum_archived = flags & CERT_STORE_ENUM_ARCHIVED_FLAG != 0;
+    let read_only = flags & super::headers::READ_ONLY != 0;
     let upper = store_name.trim().to_ascii_uppercase();
     let seed_roots = matches!(upper.as_str(), "ROOT" | "AUTHROOT" | "CA");
     let is_ntauth = upper == "NTAUTH";
@@ -818,12 +849,23 @@ fn open_named_system_store(store_name: &str, enum_archived: bool) -> *mut c_void
             }
         }
     }
+    if read_only {
+        for handle in &certs {
+            if let Some(cert) = st.certs.get_mut(handle) {
+                cert.read_only = true;
+            }
+        }
+    }
     st.stores.insert(
         id,
         RegisteredStore {
+            file: None,
+            accepts_links: false,
             properties: HashMap::new(),
+            read_only,
             refcount: 1,
             certs,
+            lists: Vec::new(),
             siblings: Vec::new(),
             is_collection: false,
             is_ntauth,
@@ -879,73 +921,15 @@ fn decode_pem_base64(input: &[u8]) -> Option<Vec<u8>> {
 /// Populate `store` from raw bytes in serialized store (`\0\0\0\0CERT`), PKCS#7, DER X.509,
 /// or PEM `-----BEGIN CERTIFICATE-----` format (matching Wine `crypt32/serialize.c` & `file.c`).
 unsafe fn load_certs_into_store_from_bytes(store: *mut c_void, bytes: &[u8]) -> bool {
-    const CERT_CERT_PROP_ID: u32 = 32;
-    const SERIALIZED_HEADER: &[u8; 8] = b"\0\0\0\0CERT";
     if bytes.is_empty() {
         return true;
     }
-    // 1. Windows serialized certificate store (`\0\0\0\0CERT` + 12B prop headers).
-    if bytes.starts_with(SERIALIZED_HEADER) {
-        let mut pos = SERIALIZED_HEADER.len();
-        let mut pending_props: Vec<(u32, Vec<u8>)> = Vec::new();
-        let mut last_cert: *mut c_void = std::ptr::null_mut();
-        while pos + 12 <= bytes.len() {
-            let prop_id = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-            let cb = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap()) as usize;
-            pos += 12;
-            if prop_id == 0 && cb == 0 {
-                break;
-            }
-            if pos.checked_add(cb).is_none_or(|end| end > bytes.len()) {
-                if !last_cert.is_null() {
-                    cert_free_certificate_context_impl(last_cert);
-                }
-                return false;
-            }
-            let data = &bytes[pos..pos + cb];
-            pos += cb;
-            if prop_id == CERT_CERT_PROP_ID {
-                if !last_cert.is_null() {
-                    cert_free_certificate_context_impl(last_cert);
-                    last_cert = std::ptr::null_mut();
-                }
-                let mut added: *mut c_void = std::ptr::null_mut();
-                if add_der_to_store(store, data, CERT_STORE_ADD_ALWAYS, &mut added) != 0
-                    && !added.is_null()
-                {
-                    if !pending_props.is_empty() {
-                        let mut st = STORE_STATE.lock().unwrap();
-                        if let Some(entry) = st.certs.get_mut(&(added as usize)) {
-                            for (pid, pdata) in pending_props.drain(..) {
-                                entry.properties.insert(pid, pdata);
-                            }
-                        }
-                    }
-                    last_cert = added;
-                }
-                pending_props.clear();
-            } else if prop_id < CERT_CERT_PROP_ID || prop_id > 34 {
-                if !last_cert.is_null() {
-                    let mut st = STORE_STATE.lock().unwrap();
-                    if let Some(entry) = st.certs.get_mut(&(last_cert as usize)) {
-                        entry.properties.insert(prop_id, data.to_vec());
-                    }
-                } else {
-                    pending_props.push((prop_id, data.to_vec()));
-                }
-            }
-        }
-        if !last_cert.is_null() {
-            cert_free_certificate_context_impl(last_cert);
-        }
-        return true;
+    if let Some(input) = bytes.strip_prefix(serialize::HEADER) {
+        return serialize::load_store(store, input).is_ok();
     }
     // 2. PKCS#7 / Authenticode bundle.
-    if let Some(parsed) = wintrust::parse_standalone_pkcs7_info(bytes) {
-        for der in &parsed.certs_der {
-            let _ = add_der_to_store(store, der, CERT_STORE_ADD_ALWAYS, std::ptr::null_mut());
-        }
-        return true;
+    if let Some(ok) = bundle::load(store, bytes) {
+        return ok;
     }
     // 3. Single DER X.509 certificate.
     if wintrust::build_owned_cert_context(bytes, std::ptr::null_mut()).is_some() {
@@ -987,7 +971,13 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
     let enum_archived = (dw_flags & CERT_STORE_ENUM_ARCHIVED_FLAG) != 0;
     let prov = lpsz_store_provider as usize;
     let prov_str = if prov > 0xFFFF {
-        Some(crate::strings::from_ansi(lpsz_store_provider))
+        match control::ansi(lpsz_store_provider) {
+            Ok(s) => Some(s),
+            Err(error) => {
+                crate::teb::set_last_error(error);
+                return std::ptr::null_mut();
+            }
+        }
     } else {
         None
     };
@@ -1008,9 +998,14 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
         st.stores.insert(
             id,
             RegisteredStore {
+                file: None,
+                accepts_links: prov == CERT_STORE_PROV_MEMORY
+                    || prov_str.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("Memory")),
                 properties: HashMap::new(),
+                read_only: false,
                 refcount: 1,
                 certs: Vec::new(),
+                lists: Vec::new(),
                 siblings: Vec::new(),
                 is_collection,
                 is_ntauth: false,
@@ -1057,18 +1052,8 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             .is_some_and(|s| s.eq_ignore_ascii_case("PKCS7"));
     if is_pkcs7 {
         const CRYPT_E_ASN1_BADTAG: u32 = 0x8009_310B;
-        if pv_para.is_null() {
+        let Some(bytes) = super::asn1::read_blob_slice(pv_para).filter(|b| !b.is_empty()) else {
             crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-            return std::ptr::null_mut();
-        }
-        let blob = std::ptr::read_unaligned(pv_para as *const CryptDataBlob);
-        if blob.pb_data.is_null() || blob.cb_data == 0 {
-            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-            return std::ptr::null_mut();
-        }
-        let bytes = std::slice::from_raw_parts(blob.pb_data, blob.cb_data as usize);
-        let Some(parsed) = wintrust::parse_standalone_pkcs7_info(bytes) else {
-            crate::teb::set_last_error(CRYPT_E_ASN1_BADTAG);
             return std::ptr::null_mut();
         };
         let store = cert_open_store_with_flags_impl(
@@ -1079,8 +1064,10 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
         if store.is_null() {
             return std::ptr::null_mut();
         }
-        for der in &parsed.certs_der {
-            let _ = add_der_to_store(store, der, CERT_STORE_ADD_ALWAYS, std::ptr::null_mut());
+        if bundle::load(store, bytes) != Some(true) {
+            cert_close_store_impl(store);
+            crate::teb::set_last_error(CRYPT_E_ASN1_BADTAG);
+            return std::ptr::null_mut();
         }
         return store;
     }
@@ -1090,19 +1077,9 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("Serialized"));
     if is_serialized {
-        if pv_para.is_null() {
+        let Some(bytes) = super::asn1::read_blob_slice(pv_para) else {
             crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
             return std::ptr::null_mut();
-        }
-        let blob = std::ptr::read_unaligned(pv_para as *const CryptDataBlob);
-        if blob.pb_data.is_null() && blob.cb_data > 0 {
-            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-            return std::ptr::null_mut();
-        }
-        let bytes = if blob.cb_data == 0 {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(blob.pb_data, blob.cb_data as usize)
         };
         let store = cert_open_store_with_flags_impl(
             CERT_STORE_PROV_MEMORY as *const u8,
@@ -1129,38 +1106,7 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("FileName") || s.eq_ignore_ascii_case("FileNameW"));
     if is_filename_a || is_filename_w {
-        if pv_para.is_null() {
-            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-            return std::ptr::null_mut();
-        }
-        let win_path = if is_filename_a {
-            crate::strings::from_ansi(pv_para as *const u8)
-        } else {
-            crate::strings::from_wide(pv_para as *const u16)
-        };
-        let abs = crate::path::absolute(&win_path);
-        let Some(host) = crate::path::to_host(&abs) else {
-            crate::teb::set_last_error(err::ERROR_FILE_NOT_FOUND);
-            return std::ptr::null_mut();
-        };
-        let Ok(bytes) = std::fs::read(&host) else {
-            crate::teb::set_last_error(err::ERROR_FILE_NOT_FOUND);
-            return std::ptr::null_mut();
-        };
-        let store = cert_open_store_with_flags_impl(
-            CERT_STORE_PROV_MEMORY as *const u8,
-            dw_flags,
-            std::ptr::null(),
-        );
-        if store.is_null() {
-            return std::ptr::null_mut();
-        }
-        if !load_certs_into_store_from_bytes(store, &bytes) {
-            cert_close_store_impl(store);
-            crate::teb::set_last_error(err::ERROR_INVALID_DATA);
-            return std::ptr::null_mut();
-        }
-        return store;
+        return control::open(pv_para, dw_flags, Some(is_filename_w));
     }
 
     let is_file = prov == CERT_STORE_PROV_FILE
@@ -1168,49 +1114,7 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("File"));
     if is_file {
-        let h_file = pv_para as HANDLE;
-        if h_file.is_null() || h_file == INVALID_HANDLE_VALUE {
-            crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
-            return std::ptr::null_mut();
-        }
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let mut got = 0u32;
-            if crate::kernel32::file::ReadFile(
-                h_file,
-                chunk.as_mut_ptr() as *mut c_void,
-                chunk.len() as u32,
-                &mut got,
-                std::ptr::null_mut(),
-            ) == 0
-            {
-                crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
-                return std::ptr::null_mut();
-            }
-            if got == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..got as usize]);
-            if bytes.len() > 64 * 1024 * 1024 {
-                crate::teb::set_last_error(err::ERROR_INVALID_DATA);
-                return std::ptr::null_mut();
-            }
-        }
-        let store = cert_open_store_with_flags_impl(
-            CERT_STORE_PROV_MEMORY as *const u8,
-            dw_flags,
-            std::ptr::null(),
-        );
-        if store.is_null() {
-            return std::ptr::null_mut();
-        }
-        if !load_certs_into_store_from_bytes(store, &bytes) {
-            cert_close_store_impl(store);
-            crate::teb::set_last_error(err::ERROR_INVALID_DATA);
-            return std::ptr::null_mut();
-        }
-        return store;
+        return control::open(pv_para, dw_flags, None);
     }
 
     let is_system_a = prov == CERT_STORE_PROV_SYSTEM_A
@@ -1224,19 +1128,29 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             return std::ptr::null_mut();
         }
         let name = crate::strings::from_ansi(pv_para as *const u8);
-        return open_named_system_store(&name, enum_archived);
+        return open_named_system_store(&name, dw_flags);
     }
 
+    let is_physical = prov == CERT_STORE_PROV_PHYSICAL_W
+        || prov_str.as_deref().is_some_and(|s| {
+            s.eq_ignore_ascii_case("Physical") || s.eq_ignore_ascii_case("PhysicalW")
+        });
+    if is_physical {
+        return match super::headers::physical_store_name(pv_para, dw_flags) {
+            Ok(name) => open_named_system_store(&name, dw_flags),
+            Err(error) => {
+                crate::teb::set_last_error(error);
+                std::ptr::null_mut()
+            }
+        };
+    }
     let is_system_w = prov == CERT_STORE_PROV_SYSTEM_W
         || prov == CERT_STORE_PROV_SYSTEM_REGISTRY_W
-        || prov == CERT_STORE_PROV_PHYSICAL_W
         || prov_str.as_deref().is_some_and(|s| {
             s.eq_ignore_ascii_case("System")
                 || s.eq_ignore_ascii_case("SystemW")
                 || s.eq_ignore_ascii_case("SystemRegistry")
                 || s.eq_ignore_ascii_case("SystemRegistryW")
-                || s.eq_ignore_ascii_case("Physical")
-                || s.eq_ignore_ascii_case("PhysicalW")
         });
     if is_system_w {
         if pv_para.is_null() {
@@ -1244,7 +1158,7 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             return std::ptr::null_mut();
         }
         let name = crate::strings::from_wide(pv_para as *const u16);
-        return open_named_system_store(&name, enum_archived);
+        return open_named_system_store(&name, dw_flags);
     }
 
     log::warn!("CertOpenStore: unrecognized store provider {prov:#x} -> NULL");
@@ -1279,15 +1193,23 @@ pub(super) unsafe fn cert_delete_certificate_from_store_impl(p_cert_context: *mu
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    let cc = std::ptr::read_unaligned(p_cert_context as *const CertContext);
     let cert_h = p_cert_context as usize;
-    let store_h = cc.h_cert_store as usize;
-    let cert_der = if !cc.pb_cert_encoded.is_null() && cc.cb_cert_encoded > 0 {
-        Some(std::slice::from_raw_parts(cc.pb_cert_encoded, cc.cb_cert_encoded as usize).to_vec())
-    } else {
-        None
-    };
     let mut st = STORE_STATE.lock().unwrap();
+    let Some(entry) = st.certs.get(&cert_h) else {
+        return super::crypt_error(err::ERROR_INVALID_HANDLE);
+    };
+    if entry.read_only {
+        // CertDeleteCertificateFromStore consumes the caller's reference on
+        // both success and failure. Keep the store's own reference intact.
+        release_cert_locked(&mut st, cert_h);
+        return super::crypt_error(E_ACCESSDENIED);
+    }
+    let store_h = entry.owned.store;
+    let cert_der = st
+        .stores
+        .get(&store_h)
+        .is_some_and(|s| s.is_ntauth)
+        .then(|| entry.owned.raw_der().to_vec());
     let mut removed_from_store = false;
     let mut removed_from_ntauth = false;
     if store_h != 0 {
@@ -1405,6 +1327,27 @@ pub(super) fn remove_store_from_collection(collection: *mut c_void, sibling: *mu
     }
 }
 
+pub(super) unsafe fn write_bytes(value: &[u8], output: *mut u8, size: *mut u32) -> BOOL {
+    if !super::guest_writable(size, 1) {
+        return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+    }
+    let Ok(needed) = u32::try_from(value.len()) else {
+        return super::crypt_error(err::ERROR_OUTOFMEMORY);
+    };
+    if !output.is_null() {
+        if size.read_unaligned() < needed {
+            size.write_unaligned(needed);
+            return super::crypt_error(err::ERROR_MORE_DATA);
+        }
+        if !super::guest_writable(output, value.len()) {
+            return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+        }
+        std::ptr::copy_nonoverlapping(value.as_ptr(), output, value.len());
+    }
+    size.write_unaligned(needed);
+    TRUE
+}
+
 pub(super) unsafe fn store_property(
     handle: *mut c_void,
     id: u32,
@@ -1428,19 +1371,7 @@ pub(super) unsafe fn store_property(
             return super::crypt_error(CRYPT_E_NOT_FOUND);
         }
     };
-    let needed = value.len() as u32;
-    if !output.is_null() {
-        if size.read_unaligned() < needed {
-            size.write_unaligned(needed);
-            return super::crypt_error(err::ERROR_MORE_DATA);
-        }
-        if !super::guest_writable(output.cast::<u8>(), value.len()) {
-            return super::crypt_error(err::ERROR_INVALID_PARAMETER);
-        }
-        std::ptr::copy_nonoverlapping(value.as_ptr(), output.cast(), value.len());
-    }
-    size.write_unaligned(needed);
-    TRUE
+    write_bytes(&value, output.cast(), size)
 }
 
 pub(super) unsafe fn set_store_property(handle: *mut c_void, id: u32, blob: *const c_void) -> BOOL {
@@ -1459,6 +1390,9 @@ pub(super) unsafe fn set_store_property(handle: *mut c_void, id: u32, blob: *con
     let Some(store) = state.stores.get_mut(&(handle as usize)) else {
         return super::crypt_error(err::ERROR_INVALID_HANDLE);
     };
+    if store.read_only {
+        return super::crypt_error(E_ACCESSDENIED);
+    }
     if let Some(bytes) = bytes {
         store.properties.insert(id, bytes);
     } else {
@@ -1482,13 +1416,7 @@ pub(super) fn next_certificate_property(context: *const c_void, previous: u32) -
     if previous != 0 && !cert.properties.contains_key(&previous) && provider != Some(previous) {
         return 0;
     }
-    cert.properties
-        .keys()
-        .copied()
-        .chain(provider)
-        .filter(|id| *id > previous)
-        .min()
-        .unwrap_or(0)
+    cert.properties.next(previous, provider)
 }
 
 // Enhanced usage overrides affect only the registered context's local
@@ -1540,6 +1468,9 @@ pub(super) unsafe fn set_enhanced_usage(context: *const c_void, usage: *const c_
     let Some(cert) = state.certs.get_mut(&(context as usize)) else {
         return super::crypt_error(err::ERROR_INVALID_HANDLE);
     };
+    if cert.read_only {
+        return super::crypt_error(E_ACCESSDENIED);
+    }
     if let Some(value) = encoded {
         cert.properties.insert(CERT_ENHKEY_USAGE_PROP_ID, value);
     } else {
@@ -1556,8 +1487,11 @@ pub(super) unsafe fn change_enhanced_usage(context: *const c_void, oid: LPCSTR, 
     let Some(cert) = state.certs.get_mut(&(context as usize)) else {
         return super::crypt_error(err::ERROR_INVALID_HANDLE);
     };
+    if cert.read_only {
+        return super::crypt_error(E_ACCESSDENIED);
+    }
     let mut oids = if let Some(value) = cert.properties.get(&CERT_ENHKEY_USAGE_PROP_ID) {
-        let Some(items) = parse_eku_der_oids(value) else {
+        let Some(items) = parse_eku_der_oids(&value) else {
             return super::crypt_error(err::ERROR_INVALID_DATA);
         };
         items
@@ -1663,7 +1597,7 @@ unsafe fn effective_usages(
         st.certs
             .get(&(p_cert_context as usize))
             .and_then(|e| e.properties.get(&CERT_ENHKEY_USAGE_PROP_ID))
-            .map(|raw| parse_eku_der_oids(raw).ok_or(err::ERROR_INVALID_DATA))
+            .map(|raw| parse_eku_der_oids(&raw).ok_or(err::ERROR_INVALID_DATA))
             .transpose()?
     };
 
@@ -1768,12 +1702,7 @@ fn is_non_copyable_cert_prop(prop_id: u32) -> bool {
 }
 
 fn extract_copyable_cert_meta(src: &RegisteredCert) -> CopiedCertMeta {
-    let properties = src
-        .properties
-        .iter()
-        .filter(|(&id, _)| !is_non_copyable_cert_prop(id))
-        .map(|(&id, v)| (id, v.clone()))
-        .collect();
+    let properties = src.properties.snapshot();
     CopiedCertMeta {
         properties,
         key_prov_info: src.key_prov_info.clone(),
@@ -1831,9 +1760,7 @@ unsafe fn add_der_to_store_with_source(
                 let h = st.stores[&store_key].certs[idx];
                 if let Some(c) = st.certs.get_mut(&h) {
                     if let Some(meta) = copied_meta {
-                        for (id, val) in meta.properties {
-                            c.properties.entry(id).or_insert(val);
-                        }
+                        c.properties.extend_missing(meta.properties);
                         if c.key_prov_info.is_none() && meta.key_prov_info.is_some() {
                             c.key_prov_info = meta.key_prov_info;
                         }
@@ -1860,7 +1787,7 @@ unsafe fn add_der_to_store_with_source(
 
     let h = insert_cert_locked(&mut st, owned, vec![der.to_vec()], None, 0);
     if let (Some(meta), Some(entry)) = (copied_meta, st.certs.get_mut(&h)) {
-        entry.properties = meta.properties;
+        entry.properties.extend_missing(meta.properties);
         entry.key_prov_info = meta.key_prov_info;
         entry.private_key_pkcs8 = meta.private_key_pkcs8;
     }
@@ -2127,7 +2054,7 @@ const CERT_ID_SHA1_HASH: u32 = 3;
 
 fn cert_key_identifier_bytes(entry: &RegisteredCert) -> Option<Vec<u8>> {
     if let Some(p) = entry.properties.get(&CERT_KEY_IDENTIFIER_PROP_ID) {
-        return Some(p.clone());
+        return Some(p);
     }
     parse_cert_der_parts(entry.owned.raw_der()).map(|parts| {
         const OID_SKI: &[u8] = &[0x55, 0x1D, 0x0E];
@@ -2146,7 +2073,7 @@ fn cert_key_identifier_bytes(entry: &RegisteredCert) -> Option<Vec<u8>> {
 
 fn cert_signature_hash_bytes(entry: &RegisteredCert) -> Option<Vec<u8>> {
     if let Some(p) = entry.properties.get(&CERT_SIGNATURE_HASH_PROP_ID) {
-        return Some(p.clone());
+        return Some(p);
     }
     parse_cert_der_parts(entry.owned.raw_der()).and_then(|parts| {
         cert_signature_hash_digest(parts.sig_alg_inner).map(|dig| dig.hash(parts.tbs_raw))
@@ -2405,7 +2332,7 @@ unsafe fn cert_matches_find(
             let prop_oids = entry
                 .properties
                 .get(&CERT_ENHKEY_USAGE_PROP_ID)
-                .and_then(|raw| parse_eku_der_oids(raw));
+                .and_then(|raw| parse_eku_der_oids(&raw));
             let effective: Option<Vec<String>> = match (ext_oids, prop_oids) {
                 (Some(ext), Some(prop)) => Some(
                     ext.into_iter()
@@ -2634,7 +2561,7 @@ pub(super) unsafe fn cert_get_subject_certificate_from_store_impl(
 // PKCS#7 Query & Message Handle APIs
 // ---------------------------------------------------------------------------
 
-// Both decode handles and CryptQueryObject handles are reference-counted
+// Encode, decode and CryptQueryObject handles are reference-counted
 // under the same lock. A duplicate shares subsequent streaming updates.
 static MESSAGE_DUPLICATES: LazyLock<Mutex<HashMap<usize, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -2645,7 +2572,7 @@ pub(super) fn duplicate_message(message: *mut c_void) -> *mut c_void {
     }
     let key = message as usize;
     let mut copies = MESSAGE_DUPLICATES.lock().unwrap();
-    if MSGS.with(key, |_| ()).is_none() && !super::pkcs::has_decode_msg(key) {
+    if MSGS.with(key, |_| ()).is_none() && !super::pkcs::has_message(key) {
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         return std::ptr::null_mut();
     }
@@ -2664,7 +2591,7 @@ pub(super) fn crypt_msg_close_impl(h_msg: *mut c_void) -> BOOL {
             }
             return TRUE;
         }
-        if MSGS.remove(key).is_none() && !super::pkcs::try_close_decode_msg(key) {
+        if MSGS.remove(key).is_none() && !super::pkcs::try_close_message(key) {
             log::warn!("CryptMsgClose({h_msg:p}): foreign message ignored");
         }
     }
@@ -2683,121 +2610,57 @@ pub(super) unsafe fn crypt_query_object_impl(
     ph_msg: *mut *mut c_void,
     ppv_context: *mut *mut c_void,
 ) -> BOOL {
-    if !ph_cert_store.is_null() {
-        std::ptr::write_unaligned(ph_cert_store, std::ptr::null_mut());
+    use super::{crypt_error, guest_writable};
+    if !matches!(dw_object_type, CERT_QUERY_OBJECT_FILE | CERT_QUERY_OBJECT_BLOB)
+        || pv_object.is_null()
+        || [pdw_msg_and_cert_encoding_type, pdw_content_type, pdw_format_type]
+            .into_iter()
+            .any(|slot| !slot.is_null() && !guest_writable(slot, 1))
+        || [ph_cert_store, ph_msg, ppv_context]
+            .into_iter()
+            .any(|slot| !slot.is_null() && !guest_writable(slot, 1))
+    {
+        return crypt_error(E_INVALIDARG as u32);
     }
-    if !ph_msg.is_null() {
-        std::ptr::write_unaligned(ph_msg, std::ptr::null_mut());
-    }
-    if !ppv_context.is_null() {
-        std::ptr::write_unaligned(ppv_context, std::ptr::null_mut());
-    }
-    if pv_object.is_null() {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-
-    let bytes = match dw_object_type {
-        CERT_QUERY_OBJECT_FILE => {
-            let win = crate::strings::from_wide(pv_object as *const u16);
-            let abs = crate::path::absolute(&win);
-            let Some(host) = crate::path::to_host(&abs) else {
-                crate::teb::set_last_error(err::ERROR_FILE_NOT_FOUND);
-                return FALSE;
-            };
-            match std::fs::read(&host) {
-                Ok(b) => b,
-                Err(_) => {
-                    crate::teb::set_last_error(err::ERROR_FILE_NOT_FOUND);
-                    return FALSE;
-                }
-            }
+    // Each returned handle owns a reference. Overlapping output slots
+    // could overwrite the only copy of a newly allocated handle.
+    let slots = [
+        (pdw_msg_and_cert_encoding_type as usize, size_of::<u32>()),
+        (pdw_content_type as usize, size_of::<u32>()),
+        (pdw_format_type as usize, size_of::<u32>()),
+        (ph_cert_store as usize, size_of::<usize>()),
+        (ph_msg as usize, size_of::<usize>()),
+        (ppv_context as usize, size_of::<usize>()),
+    ];
+    for (index, &(ptr, size)) in slots.iter().enumerate() {
+        if ptr != 0 && slots[..index].iter().any(|&(other, len)| {
+            other != 0 && other < ptr + size && ptr < other + len
+        }) {
+            return crypt_error(E_INVALIDARG as u32);
         }
-        CERT_QUERY_OBJECT_BLOB => {
-            let blob = std::ptr::read_unaligned(pv_object as *const CryptDataBlob);
-            if blob.pb_data.is_null() || blob.cb_data == 0 {
-                crate::teb::set_last_error(CRYPT_E_NO_MATCH);
-                return FALSE;
-            }
-            std::slice::from_raw_parts(blob.pb_data, blob.cb_data as usize).to_vec()
+    }
+    for slot in [ph_cert_store, ph_msg, ppv_context] {
+        if !slot.is_null() {
+            slot.write_unaligned(std::ptr::null_mut());
         }
-        _ => {
-            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
+    }
+    if !pdw_format_type.is_null() {
+        pdw_format_type.write_unaligned(CERT_QUERY_FORMAT_BINARY);
+    }
+    let query = query::Query {
+        wanted: dw_expected_content_type_flags,
+        encoding: pdw_msg_and_cert_encoding_type,
+        content: pdw_content_type,
+        format: pdw_format_type,
+        store: ph_cert_store,
+        message: ph_msg,
+        context: ppv_context,
     };
-
-    if (dw_expected_format_type_flags & CERT_QUERY_FORMAT_FLAG_BINARY) == 0 {
-        crate::teb::set_last_error(CRYPT_E_NO_MATCH);
-        return FALSE;
+    if dw_object_type == CERT_QUERY_OBJECT_FILE {
+        query.file(pv_object.cast(), dw_expected_format_type_flags)
+    } else {
+        query.blob(pv_object, dw_expected_format_type_flags)
     }
-
-    if let Some(parsed) = wintrust::parse_pkcs7_or_pe_authenticode(&bytes) {
-        let content_type = if parsed.embedded_in_pe {
-            CERT_QUERY_CONTENT_PKCS7_SIGNED_EMBED
-        } else {
-            CERT_QUERY_CONTENT_PKCS7_SIGNED
-        };
-        if (dw_expected_content_type_flags & (1u32 << content_type)) == 0 {
-            crate::teb::set_last_error(CRYPT_E_NO_MATCH);
-            return FALSE;
-        }
-        if !pdw_msg_and_cert_encoding_type.is_null() {
-            std::ptr::write_unaligned(
-                pdw_msg_and_cert_encoding_type,
-                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-            );
-        }
-        if !pdw_content_type.is_null() {
-            std::ptr::write_unaligned(pdw_content_type, content_type);
-        }
-        if !pdw_format_type.is_null() {
-            std::ptr::write_unaligned(pdw_format_type, CERT_QUERY_FORMAT_BINARY);
-        }
-        if !ph_cert_store.is_null() {
-            let store =
-                cert_open_store_impl(CERT_STORE_PROV_MEMORY as *const u8, std::ptr::null());
-            for der in &parsed.certs_der {
-                let _ = add_der_to_store(store, der, CERT_STORE_ADD_ALWAYS, std::ptr::null_mut());
-            }
-            std::ptr::write_unaligned(ph_cert_store, store);
-        }
-        if !ph_msg.is_null() {
-            let id = MSGS.insert(parsed);
-            std::ptr::write_unaligned(ph_msg, id as *mut c_void);
-        }
-        return TRUE;
-    }
-
-    if (dw_expected_content_type_flags & (1u32 << CERT_QUERY_CONTENT_CERT)) != 0 {
-        if let Some(owned) = wintrust::build_owned_cert_context(&bytes, std::ptr::null_mut()) {
-            if !pdw_msg_and_cert_encoding_type.is_null() {
-                std::ptr::write_unaligned(pdw_msg_and_cert_encoding_type, X509_ASN_ENCODING);
-            }
-            if !pdw_content_type.is_null() {
-                std::ptr::write_unaligned(pdw_content_type, CERT_QUERY_CONTENT_CERT);
-            }
-            if !pdw_format_type.is_null() {
-                std::ptr::write_unaligned(pdw_format_type, CERT_QUERY_FORMAT_BINARY);
-            }
-            if !ph_cert_store.is_null() {
-                let store =
-                    cert_open_store_impl(CERT_STORE_PROV_MEMORY as *const u8, std::ptr::null());
-                let _ =
-                    add_der_to_store(store, &bytes, CERT_STORE_ADD_ALWAYS, std::ptr::null_mut());
-                std::ptr::write_unaligned(ph_cert_store, store);
-            }
-            if !ppv_context.is_null() {
-                let mut st = STORE_STATE.lock().unwrap();
-                let h = insert_cert_locked(&mut st, owned, vec![bytes], None, 0);
-                std::ptr::write_unaligned(ppv_context, h as *mut c_void);
-            }
-            return TRUE;
-        }
-    }
-
-    crate::teb::set_last_error(CRYPT_E_NO_MATCH);
-    FALSE
 }
 
 /// Extract `(issuer_raw, serial_be, auth_attrs_raw, unauth_attrs_raw)` from a DER `SignerInfo` SEQUENCE.
@@ -2847,7 +2710,7 @@ pub(super) unsafe fn crypt_msg_get_param_impl(
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if let Some(res) = super::pkcs::try_get_decode_msg_param(
+    if let Some(res) = super::pkcs::try_get_message_param(
         h_crypt_msg as usize,
         dw_param_type,
         dw_index,
@@ -3148,7 +3011,7 @@ pub(super) unsafe fn cert_get_certificate_context_property_impl(
         let st = STORE_STATE.lock().unwrap();
         if let Some(entry) = st.certs.get(&(p_cert_context as usize)) {
             (
-                entry.properties.get(&dw_prop_id).cloned(),
+                entry.properties.get(&dw_prop_id),
                 entry.key_prov_info.clone(),
                 entry.private_key_pkcs8.is_some(),
             )
@@ -3374,22 +3237,7 @@ pub(super) unsafe fn cert_get_certificate_context_property_impl(
         crate::teb::set_last_error(CRYPT_E_NOT_FOUND);
         return FALSE;
     };
-    let need = bytes.len() as u32;
-    if pv_data.is_null() {
-        std::ptr::write_unaligned(pcb_data, need);
-        return TRUE;
-    }
-    let cap = std::ptr::read_unaligned(pcb_data);
-    if cap < need {
-        std::ptr::write_unaligned(pcb_data, need);
-        crate::teb::set_last_error(err::ERROR_MORE_DATA);
-        return FALSE;
-    }
-    if !bytes.is_empty() {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pv_data as *mut u8, bytes.len());
-    }
-    std::ptr::write_unaligned(pcb_data, need);
-    TRUE
+    write_bytes(&bytes, pv_data.cast(), pcb_data)
 }
 
 pub(super) unsafe fn cert_set_certificate_context_property_impl(
@@ -3407,6 +3255,9 @@ pub(super) unsafe fn cert_set_certificate_context_property_impl(
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
+    if entry.read_only {
+        return super::crypt_error(E_ACCESSDENIED);
+    }
     const CERT_NCRYPT_KEY_SPEC: u32 = 0xFFFF_FFFF;
     if pv_data.is_null() {
         if dw_prop_id == CERT_KEY_PROV_INFO_PROP_ID {
@@ -3478,6 +3329,7 @@ pub(super) unsafe fn cert_set_certificate_context_property_impl(
             entry
                 .properties
                 .get(&CERT_KEY_SPEC_PROP_ID)
+                .as_deref()
                 .and_then(|b| b.get(..4))
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .unwrap_or(0)
@@ -3574,8 +3426,11 @@ pub(super) unsafe fn cert_set_certificate_context_property_impl(
         }
         _ => {
             // CRYPT_DATA_BLOB pointer
+            if !super::guest_readable(pv_data.cast::<CryptDataBlob>(), 1) {
+                return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+            }
             let blob = std::ptr::read_unaligned(pv_data as *const CryptDataBlob);
-            if blob.cb_data > 0 && blob.pb_data.is_null() {
+            if !super::guest_readable(blob.pb_data, blob.cb_data as usize) {
                 crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
@@ -3621,55 +3476,16 @@ pub(super) struct CtlContext {
 }
 const _: () = assert!(std::mem::size_of::<CtlContext>() == 64);
 
-struct RegisteredCrl {
-    _der: Box<[u8]>,
-    _info_buf: *mut c_void,
-    _ctx: Box<CrlContext>,
-    refcount: usize,
-}
-unsafe impl Send for RegisteredCrl {}
-impl Drop for RegisteredCrl {
-    fn drop(&mut self) {
-        if !self._info_buf.is_null() {
-            unsafe {
-                crate::kernel32::memory::LocalFree(self._info_buf);
-            }
-        }
-    }
-}
-
-struct RegisteredCtl {
-    _der: Box<[u8]>,
-    _content_der: Box<[u8]>,
-    _info_buf: *mut c_void,
-    _h_crypt_msg: *mut c_void,
-    _ctx: Box<CtlContext>,
-    refcount: usize,
-}
-unsafe impl Send for RegisteredCtl {}
-impl Drop for RegisteredCtl {
-    fn drop(&mut self) {
-        if !self._info_buf.is_null() {
-            unsafe {
-                crate::kernel32::memory::LocalFree(self._info_buf);
-            }
-        }
-        if !self._h_crypt_msg.is_null() {
-            let _ = super::pkcs::try_close_decode_msg(self._h_crypt_msg as usize);
-        }
-    }
-}
-
-static CRLS: LazyLock<Mutex<HashMap<usize, RegisteredCrl>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-static CTLS: LazyLock<Mutex<HashMap<usize, RegisteredCtl>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
 pub(super) unsafe fn cert_create_crl_context_impl(
     dw_cert_encoding_type: u32,
     pb_crl_encoded: *const u8,
     cb_crl_encoded: u32,
 ) -> *mut c_void {
-    if (dw_cert_encoding_type & X509_ASN_ENCODING) == 0
-        || pb_crl_encoded.is_null()
+    if dw_cert_encoding_type & 0xffff != X509_ASN_ENCODING {
+        crate::teb::set_last_error(E_INVALIDARG as u32);
+        return std::ptr::null_mut();
+    }
+    if !super::guest_readable(pb_crl_encoded, cb_crl_encoded as usize)
         || cb_crl_encoded == 0
     {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
@@ -3712,54 +3528,15 @@ pub(super) unsafe fn cert_create_crl_context_impl(
         }
         return std::ptr::null_mut();
     }
-    let der = slice.to_vec().into_boxed_slice();
-    let ctx = Box::new(CrlContext {
-        dw_cert_encoding_type: X509_ASN_ENCODING,
-        pb_crl_encoded: der.as_ptr(),
-        cb_crl_encoded: der.len() as u32,
-        p_crl_info: info_ptr,
-        h_cert_store: std::ptr::null_mut(),
-    });
-    let ptr = &*ctx as *const CrlContext as usize;
-    CRLS.lock().unwrap().insert(
-        ptr,
-        RegisteredCrl {
-            _der: der,
-            _info_buf: info_ptr,
-            _ctx: ctx,
-            refcount: 1,
-        },
-    );
-    ptr as *mut c_void
+    lists::register_crl(dw_cert_encoding_type, slice, info_ptr)
 }
 
 pub(super) fn cert_duplicate_crl_context_impl(ctx: *const c_void) -> *mut c_void {
-    if ctx.is_null() {
-        return std::ptr::null_mut();
-    }
-    let mut map = CRLS.lock().unwrap();
-    if let Some(e) = map.get_mut(&(ctx as usize)) {
-        e.refcount += 1;
-    }
-    ctx as *mut c_void
+    lists::duplicate(lists::Kind::Crl, ctx)
 }
 
 pub(super) fn cert_free_crl_context_impl(ctx: *mut c_void) -> BOOL {
-    if ctx.is_null() {
-        return TRUE;
-    }
-    let mut map = CRLS.lock().unwrap();
-    let key = ctx as usize;
-    if let Some(e) = map.get_mut(&key) {
-        if e.refcount > 1 {
-            e.refcount -= 1;
-        } else {
-            map.remove(&key);
-        }
-    } else {
-        log::debug!("CertFreeCRLContext({ctx:p}): unknown/already-freed context");
-    }
-    TRUE
+    lists::free(lists::Kind::Crl, ctx)
 }
 
 pub(super) unsafe fn cert_create_ctl_context_impl(
@@ -3768,7 +3545,7 @@ pub(super) unsafe fn cert_create_ctl_context_impl(
     cb_ctl_encoded: u32,
 ) -> *mut c_void {
     if (dw_msg_and_cert_encoding_type & (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)) == 0
-        || pb_ctl_encoded.is_null()
+        || !super::guest_readable(pb_ctl_encoded, cb_ctl_encoded as usize)
         || cb_ctl_encoded == 0
     {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
@@ -3846,65 +3623,29 @@ pub(super) unsafe fn cert_create_ctl_context_impl(
             == FALSE
     {
         if !h_crypt_msg.is_null() {
-            let _ = super::pkcs::try_close_decode_msg(h_crypt_msg as usize);
+            let _ = super::pkcs::try_close_message(h_crypt_msg as usize);
         }
         crate::kernel32::memory::LocalFree(p_ctl_info);
         crate::teb::set_last_error(err::ERROR_INVALID_DATA);
         return std::ptr::null_mut();
     }
 
-    let der = slice.to_vec().into_boxed_slice();
-    let content_der = ctl_content_slice.to_vec().into_boxed_slice();
-    let ctx = Box::new(CtlContext {
+    lists::register_ctl(
         dw_msg_and_cert_encoding_type,
-        pb_ctl_encoded: der.as_ptr(),
-        cb_ctl_encoded: der.len() as u32,
+        slice,
         p_ctl_info,
-        h_cert_store: std::ptr::null_mut(),
+        ctl_content_slice,
         h_crypt_msg,
-        pb_ctl_content: content_der.as_ptr(),
-        cb_ctl_content: content_der.len() as u32,
-    });
-    let ptr = &*ctx as *const CtlContext as usize;
-    CTLS.lock().unwrap().insert(
-        ptr,
-        RegisteredCtl {
-            _der: der,
-            _content_der: content_der,
-            _info_buf: p_ctl_info,
-            _h_crypt_msg: h_crypt_msg,
-            _ctx: ctx,
-            refcount: 1,
-        },
-    );
-    ptr as *mut c_void
+    )
 }
 
 pub(super) fn cert_duplicate_ctl_context_impl(ctx: *const c_void) -> *mut c_void {
-    if ctx.is_null() {
-        return std::ptr::null_mut();
-    }
-    let mut map = CTLS.lock().unwrap();
-    if let Some(e) = map.get_mut(&(ctx as usize)) {
-        e.refcount += 1;
-    }
-    ctx as *mut c_void
+    lists::duplicate(lists::Kind::Ctl, ctx)
 }
 
 pub(super) fn cert_free_ctl_context_impl(ctx: *mut c_void) -> BOOL {
-    if ctx.is_null() {
-        return TRUE;
-    }
-    let mut map = CTLS.lock().unwrap();
-    let key = ctx as usize;
-    if let Some(e) = map.get_mut(&key) {
-        if e.refcount > 1 {
-            e.refcount -= 1;
-        } else {
-            map.remove(&key);
-        }
-    } else {
-        log::debug!("CertFreeCTLContext({ctx:p}): unknown/already-freed context");
-    }
-    TRUE
+    lists::free(lists::Kind::Ctl, ctx)
 }
+
+#[cfg(test)]
+mod physical_tests;

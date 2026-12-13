@@ -13,6 +13,8 @@ use super::codecs::{
 };
 use super::E_ACCESSDENIED;
 
+pub(super) mod sink;
+
 /// Supported output container types for `MFCreateSinkWriterFromURL`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ContainerKind {
@@ -189,10 +191,10 @@ impl OutputTarget {
                     if hr < 0 {
                         return Err(hr);
                     }
-                    if written == 0 {
+                    if written == 0 || written > chunk {
                         return Err(E_FAIL);
                     }
-                    let n = (written as usize).min(data.len());
+                    let n = written as usize;
                     *pos = pos.saturating_add(n as u64);
                     data = &data[n..];
                 }
@@ -231,10 +233,20 @@ impl OutputTarget {
                     .map(|r| r as HRESULT)
                     .unwrap_or(E_FAIL)
                 };
-                if hr < 0 {
+                if hr == crate::types::E_NOTIMPL {
+                    // Some IMFByteStream adapters only expose absolute seeks.
+                    let set = unsafe { com_call_slot(*ptr as *mut c_void, 7, target_abs, 0, 0) };
+                    if set < 0 {
+                        return Err(set);
+                    }
+                    new_pos = target_abs;
+                } else if hr < 0 {
                     return Err(hr);
                 }
-                *pos = new_pos.saturating_sub(*base_pos);
+                if new_pos != target_abs {
+                    return Err(E_FAIL);
+                }
+                *pos = offset;
                 Ok(())
             }
             OutputTarget::BufferedByteStream { pos, .. } => {
@@ -269,10 +281,10 @@ impl OutputTarget {
                     if hr < 0 {
                         return Err(hr);
                     }
-                    if written == 0 {
+                    if written == 0 || written > chunk {
                         return Err(E_FAIL);
                     }
-                    let n = (written as usize).min(rem.len());
+                    let n = written as usize;
                     rem = &rem[n..];
                 }
                 let hr = unsafe { com_call_slot(*ptr as *mut c_void, 16, 0, 0, 0) };
@@ -1025,6 +1037,7 @@ pub(crate) struct ContainerMuxer {
     started: bool,
     finalized: bool,
     // Container-specific stream bookmarks
+    direct: Option<Box<sink::Direct>>,
     mp4_mdat_start: u64,
     wave_data_start: u64,
     wave_data_bytes: u64,
@@ -1047,6 +1060,7 @@ impl ContainerMuxer {
             tracks: Vec::new(),
             started: false,
             finalized: false,
+            direct: None,
             mp4_mdat_start: 0,
             wave_data_start: 0,
             wave_data_bytes: 0,
@@ -1429,6 +1443,9 @@ impl ContainerMuxer {
                     }
                 };
                 let bytes = owned_payload.as_deref().unwrap_or(data);
+                if self.fragmented() {
+                    return self.fragment(track_idx, bytes, pts_100ns, dur_100ns, is_keyframe);
+                }
                 let size32 = u32::try_from(bytes.len()).map_err(|_| E_INVALIDARG)?;
                 let offset = self.target.position()?;
                 self.target.write_all(bytes)?;
@@ -2229,7 +2246,7 @@ impl ContainerMuxer {
             .any(|t| matches!(t.format, TrackFormat::VideoHevc { .. }));
         let mut ftyp = Vec::with_capacity(32);
         let mut body = Vec::with_capacity(24);
-        body.extend_from_slice(b"isom");
+        body.extend_from_slice(self.brand());
         body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
         body.extend_from_slice(b"isom");
         body.extend_from_slice(b"iso2");
@@ -2237,6 +2254,10 @@ impl ContainerMuxer {
         body.extend_from_slice(b"mp41");
         write_mp4_box(&mut ftyp, *b"ftyp", &body);
         self.target.write_all(&ftyp)?;
+        if self.fragmented() {
+            // Delay moov until the first packet can supply in-band configuration.
+            return Ok(());
+        }
 
         // Write 16-byte extended-size `mdat` header so >4 GiB recordings work without moving data.
         self.mp4_mdat_start = ftyp.len() as u64;
@@ -2249,6 +2270,9 @@ impl ContainerMuxer {
     }
 
     fn finalize_mp4(&mut self) -> Result<(), HRESULT> {
+        if self.fragmented() {
+            return self.fragment_header();
+        }
         let mdat_end = self.target.position()?;
         let mdat_size = mdat_end.saturating_sub(self.mp4_mdat_start);
 
@@ -2376,13 +2400,8 @@ fn write_mp4_box(out: &mut Vec<u8>, fourcc: [u8; 4], payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-fn build_mp4_trak(
-    track_id: u32,
-    movie_timescale: u32,
-    movie_origin_100ns: i64,
-    tr: &TrackMuxState,
-) -> (Vec<u8>, u32) {
-    let (is_video, media_timescale, default_sample_ticks, width, height) = match &tr.format {
+fn mp4_description(format: &TrackFormat) -> (bool, u32, u32, u32, u32) {
+    match format {
         TrackFormat::VideoH264 {
             width,
             height,
@@ -2414,7 +2433,16 @@ fn build_mp4_trak(
         }
         TrackFormat::AudioAac { sample_rate, .. } => (false, (*sample_rate).max(1), 1024, 0, 0),
         TrackFormat::AudioPcm { sample_rate, .. } => (false, (*sample_rate).max(1), 1024, 0, 0),
-    };
+    }
+}
+
+fn build_mp4_trak(
+    track_id: u32,
+    movie_timescale: u32,
+    movie_origin_100ns: i64,
+    tr: &TrackMuxState,
+) -> (Vec<u8>, u32) {
+    let (is_video, media_timescale, default_sample_ticks, width, height) = mp4_description(&tr.format);
 
     // Compute per-sample durations (`stts`) and optional composition offsets (`ctts`), preserving
     // presentation timestamp gaps and track start offsets (`edts`/`elst`) relative to movie origin.

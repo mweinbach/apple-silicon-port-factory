@@ -24,7 +24,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-const MAX_HEADER_BYTES: usize = 512 * 1024;
+pub(super) const MAX_HEADER_BYTES: usize = 512 * 1024;
 
 fn map_io_error(err: &io::Error) -> u32 {
     if let Some(tls_err) = err.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
@@ -171,7 +171,7 @@ fn read_response_header_block(reader: &mut BufReader<HttpStream>) -> Result<Vec<
     }
 }
 
-fn parse_response_headers(block: &[u8]) -> Result<(String, u16, String, Vec<(String, String)>), u32> {
+pub(super) fn parse_response_headers(block: &[u8]) -> Result<(String, u16, String, Vec<(String, String)>), u32> {
     let text = String::from_utf8_lossy(block);
     let mut lines = text.split('\n');
     let first_line = lines

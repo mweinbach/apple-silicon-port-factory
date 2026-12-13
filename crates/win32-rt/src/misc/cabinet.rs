@@ -10,7 +10,7 @@
 //! - Full FCI (File Compression Interface): `FCICreate`, `FCIAddFile`, `FCIFlushFolder`,
 //!   `FCIFlushCabinet`, `FCIDestroy` producing spec-compliant Microsoft CAB 1.3 archives with
 //!   uncompressed or MSZIP compression and verified `CFDATA` checksums.
-//! - Legacy `Extract` (ordinal 3) and `DllGetVersion` (ordinal 2).
+//! - Legacy `GetDllVersion` (ordinal 1), `DllGetVersion` (ordinal 2) and `Extract` (ordinal 3).
 //! - Windows Compression API (`CreateCompressor`, `Compress`, `CloseCompressor`,
 //!   `CreateDecompressor`, `Decompress`, `CloseDecompressor`) backed by real MSZIP DEFLATE.
 
@@ -34,6 +34,7 @@ use crate::types::*;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[
+    (1, "GetDllVersion"),
     (2, "DllGetVersion"),
     (3, "Extract"),
     (10, "FCICreate"),
@@ -283,13 +284,32 @@ pub(crate) fn mszip_decompress_block(
     expected_uncomp: usize,
     prev_history: &[u8],
 ) -> Result<Vec<u8>, i32> {
-    if expected_uncomp > CB_MAX_CHUNK {
+    inflate_mszip_block(compressed, expected_uncomp, prev_history, false)
+}
+
+/// Decode one length-delimited MSZIP record. The DEFLATE stream must terminate
+/// exactly at the record boundary, even for a record with zero output bytes.
+pub(crate) fn mszip_decompress_block_exact(
+    compressed: &[u8],
+    expected_uncomp: usize,
+    prev_history: &[u8],
+) -> Result<Vec<u8>, i32> {
+    inflate_mszip_block(compressed, expected_uncomp, prev_history, true)
+}
+
+fn inflate_mszip_block(
+    compressed: &[u8],
+    expected_uncomp: usize,
+    prev_history: &[u8],
+    exact: bool,
+) -> Result<Vec<u8>, i32> {
+    if expected_uncomp > CB_MAX_CHUNK || compressed.len().saturating_sub(2) > u32::MAX as usize {
         return Err(FDIERROR_CORRUPT_CABINET);
     }
     if compressed.len() < 2 || compressed[0] != b'C' || compressed[1] != b'K' {
         return Err(FDIERROR_CORRUPT_CABINET);
     }
-    if expected_uncomp == 0 {
+    if expected_uncomp == 0 && !exact {
         return Ok(Vec::new());
     }
 
@@ -319,7 +339,9 @@ pub(crate) fn mszip_decompress_block(
         }
 
         let payload = &compressed[2..];
-        let mut out = vec![0u8; expected_uncomp];
+        // Leave space for inflate to consume the end marker even when the
+        // caller expects no output. Any extra decoded byte still fails below.
+        let mut out = vec![0u8; expected_uncomp + usize::from(exact)];
         strm.next_in = payload.as_ptr();
         strm.avail_in = payload.len() as u32;
         strm.next_out = out.as_mut_ptr();
@@ -327,9 +349,15 @@ pub(crate) fn mszip_decompress_block(
 
         let irc = host_inflate(&mut strm, Z_FINISH);
         let produced = strm.total_out;
+        let accepted = if exact {
+            irc == Z_STREAM_END && strm.avail_in == 0
+        } else {
+            irc == Z_STREAM_END || irc == Z_OK
+        };
         host_inflateEnd(&mut strm);
 
-        if (irc == Z_STREAM_END || irc == Z_OK) && produced == expected_uncomp {
+        if accepted && produced == expected_uncomp {
+            out.truncate(produced);
             Ok(out)
         } else {
             Err(FDIERROR_CORRUPT_CABINET)
@@ -826,6 +854,109 @@ unsafe fn fdi_read_folders_and_files(
     }
 
     Ok((folders, files))
+}
+
+// Layout and parsing rules from Wine 12.0-rc2 dlls/cabinet/fdi.c.
+// Copyright 2000-2002 Stuart Caie, 2002 Patrik Stridvall, 2003 Greg Turner.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// A snapshot for SetupAPI's file-size queries and skip-only cabinet callbacks.
+// The caller owns a seekable guest file handle opened for reading. No output
+// files, decoder, guest callbacks or external cabinet names enter this path.
+pub(super) struct CabinetEntry {
+    pub(super) name: Vec<u8>,
+    pub(super) size: u32,
+    pub(super) date: u16,
+    pub(super) time: u16,
+    pub(super) attributes: u16,
+}
+
+pub(super) unsafe fn read_cabinet_directory(
+    handle: HANDLE,
+    size: u32,
+) -> Result<(FDICABINETINFO, Vec<CabinetEntry>), u32> {
+    let io = FdiIo::HostNative { perf: 0 };
+    let file = handle as isize;
+    if io.call_seek(file, 0, SEEK_SET) != 0 {
+        return Err(ERROR_INVALID_DATA);
+    }
+    let hdr = fdi_parse_header(&io, file, false).ok_or(ERROR_INVALID_DATA)?;
+    let info = hdr.info;
+    if info.hasprev != FALSE || info.hasnext != FALSE {
+        return Err(ERROR_NOT_SUPPORTED);
+    }
+    let end = info.cbCabinet as u64;
+    let table = u64::from(hdr.coff_files);
+    if info.cbCabinet < CFHEAD_SIZEOF as i32
+        || end > u64::from(size)
+        || hdr.folders_offset < CFHEAD_SIZEOF as i32
+        || (hdr.folders_offset as u64)
+            + u64::from(info.cFolders) * (CFFOLD_SIZEOF as u64 + u64::from(hdr.folder_resv))
+            > table
+        || table + u64::from(info.cFiles) * (CFFILE_SIZEOF as u64 + 2) > end
+    {
+        return Err(ERROR_INVALID_DATA);
+    }
+    let (folders, files) =
+        fdi_read_folders_and_files(&io, file, &hdr).map_err(|_| ERROR_INVALID_DATA)?;
+    let after_table = io.call_seek(file, 0, SEEK_CUR);
+    if after_table < 0 || after_table > info.cbCabinet {
+        return Err(ERROR_INVALID_DATA);
+    }
+    // Read only the block headers. Bound each region by the declared
+    // cabinet length and prevent overlap between nonempty folders.
+    let mut order: Vec<_> = folders.iter().enumerate().filter(|(_, f)| f.c_cfdata != 0).collect();
+    order.sort_unstable_by_key(|(_, f)| f.coff_cab_start);
+    let mut previous_end = after_table as u64;
+    let mut unpacked = vec![0u64; folders.len()];
+    for (index, folder) in order {
+        let mut start = u64::from(folder.coff_cab_start);
+        let header = CFDATA_SIZEOF as u64 + u64::from(hdr.block_resv);
+        if start < previous_end || start + header * u64::from(folder.c_cfdata) > end {
+            return Err(ERROR_INVALID_DATA);
+        }
+        for _ in 0..folder.c_cfdata {
+            let mut bytes = [0u8; CFDATA_SIZEOF];
+            if start + header > end
+                || io.call_seek(file, start as i32, SEEK_SET) != start as i32
+                || io.call_read(file, &mut bytes) != CFDATA_SIZEOF as u32
+            {
+                return Err(ERROR_INVALID_DATA);
+            }
+            let stored = u16::from_le_bytes([bytes[4], bytes[5]]);
+            let expanded = u16::from_le_bytes([bytes[6], bytes[7]]);
+            start += header + u64::from(stored);
+            if start > end
+                || stored as usize > CAB_INPUTMAX
+                || expanded as usize > CB_MAX_CHUNK
+                || (folder.type_compress == TCOMP_TYPE_NONE && stored != expanded)
+            {
+                return Err(ERROR_INVALID_DATA);
+            }
+            unpacked[index] += u64::from(expanded);
+        }
+        previous_end = start;
+    }
+    let mut entries = Vec::with_capacity(files.len());
+    for mut member in files {
+        let folder_size = unpacked
+            .get(member.i_folder as usize)
+            .ok_or(ERROR_INVALID_DATA)?;
+        let unpacked_end = u64::from(member.uoff_folder_start) + u64::from(member.cb_file);
+        if unpacked_end > *folder_size
+            || member.name_z.pop() != Some(0)
+            || member.name_z.is_empty()
+        {
+            return Err(ERROR_INVALID_DATA);
+        }
+        entries.push(CabinetEntry {
+            name: member.name_z,
+            size: member.cb_file,
+            date: member.date,
+            time: member.time,
+            attributes: member.attribs,
+        });
+    }
+    Ok((info, entries))
 }
 
 unsafe fn call_fdi_notify(pfnfdin: usize, fdint: i32, fdin: &mut FDINOTIFICATION) -> isize {
@@ -2328,8 +2459,24 @@ pub unsafe extern "win64" fn FCIDestroy(hfci: *mut c_void) -> BOOL {
 }
 
 // ---------------------------------------------------------------------------
-// DllGetVersion (CABINET.2) & Extract (CABINET.3)
+// GetDllVersion (CABINET.1), DllGetVersion (CABINET.2) & Extract (CABINET.3)
 // ---------------------------------------------------------------------------
+
+// Both legacy entry points describe this built-in's existing Windows 10
+// compatibility version. The Wine 12.0-rc2 cabinet.spec lists the first
+// ordinal without its ABI. Microsoft documents a distinct no-argument
+// LPCSTR return at learn.microsoft.com/windows/win32/devnotes/getdllversion.
+const CABINET_FILE_VERSION: (u32, u32) = (10 << 16, (19041 << 16) | 1);
+
+pub unsafe extern "win64" fn GetDllVersion() -> LPCSTR {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let (ms, ls) = CABINET_FILE_VERSION;
+            format!("{}.{}.{}.{}\0", ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff)
+        })
+        .as_ptr()
+}
 
 pub unsafe extern "win64" fn DllGetVersion(info: *mut CABINETDLLVERSIONINFO) {
     if info.is_null() {
@@ -2339,9 +2486,9 @@ pub unsafe extern "win64" fn DllGetVersion(info: *mut CABINETDLLVERSIONINFO) {
     if (cb as usize) < std::mem::size_of::<CABINETDLLVERSIONINFO>() {
         return;
     }
-    // Report Windows 10 cabinet.dll version 10.0.19041.1
-    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*info).dwFileVersionMS), (10 << 16) | 0);
-    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*info).dwFileVersionLS), (19041 << 16) | 1);
+    let (ms, ls) = CABINET_FILE_VERSION;
+    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*info).dwFileVersionMS), ms);
+    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*info).dwFileVersionLS), ls);
 }
 
 unsafe fn extract_fdi_open(psz_file: *mut u8, oflag: i32, _pmode: i32) -> isize {
@@ -3026,6 +3173,7 @@ pub(crate) mod tests {
     #[test]
     fn exports_and_ordinals_present_in_cabinet_table() {
         for sym in [
+            "GetDllVersion",
             "DllGetVersion",
             "Extract",
             "FCICreate",
@@ -3050,6 +3198,37 @@ pub(crate) mod tests {
         assert!(ORDINALS.iter().any(|&(ord, nm)| ord == 10 && nm == "FCICreate"));
         assert!(ORDINALS.iter().any(|&(ord, nm)| ord == 20 && nm == "FDICreate"));
         assert!(ORDINALS.iter().any(|&(ord, nm)| ord == 22 && nm == "FDICopy"));
+    }
+
+    #[test]
+    fn cabinet_version_ordinals_have_distinct_abis_and_share_the_same_version() {
+        type Text = unsafe extern "win64" fn() -> LPCSTR;
+        type Info = unsafe extern "win64" fn(*mut CABINETDLLVERSIONINFO);
+        let text: Text = GetDllVersion;
+        let info: Info = DllGetVersion;
+        let entry = crate::lookup_ordinal("cabinet.dll", 1).unwrap();
+        assert_eq!(entry, text as *const ());
+        assert_eq!(crate::lookup("cabinet.dll", "GetDllVersion"), Some(entry));
+        assert_eq!(crate::lookup_ordinal("cabinet.dll", 2), Some(info as *const ()));
+        unsafe {
+            let get: Text = std::mem::transmute(entry);
+            let version = get();
+            assert_eq!(version, get());
+            assert_eq!(std::ffi::CStr::from_ptr(version.cast()), c"10.0.19041.1");
+            let mut storage = [0xa5u8; 22];
+            let p = storage.as_mut_ptr().add(1);
+            p.cast::<u32>().write_unaligned(19);
+            let before = storage;
+            info(p.cast());
+            assert_eq!(storage, before);
+            p.cast::<u32>().write_unaligned(20);
+            info(p.cast());
+            let ms = p.add(12).cast::<u32>().read_unaligned();
+            let ls = p.add(16).cast::<u32>().read_unaligned();
+            assert_eq!((ms, ls), (10 << 16, (19041 << 16) | 1));
+            assert_eq!(&storage[5..13], &[0xa5; 8]);
+            assert_eq!((storage[0], storage[21]), (0xa5, 0xa5));
+        }
     }
 
     #[test]
@@ -3289,6 +3468,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mszip_exact_requires_one_complete_stream() {
+        for raw in [Vec::new(), b"record".to_vec(), vec![0xa5; CB_MAX_CHUNK]] {
+            let mut input = mszip_compress_block(&raw).unwrap();
+            let exact = |bytes: &[u8]| mszip_decompress_block_exact(bytes, raw.len(), &[]);
+            assert_eq!(exact(&input), Ok(raw.clone()));
+            assert!(exact(&input[..input.len() - 1]).is_err());
+            assert!(mszip_decompress_block_exact(&input, raw.len() + 1, &[]).is_err());
+            if !raw.is_empty() {
+                assert!(mszip_decompress_block_exact(&input, raw.len() - 1, &[]).is_err());
+            }
+            input.extend_from_within(..);
+            assert!(exact(&input).is_err());
+            assert_eq!(mszip_decompress_block(&input, raw.len(), &[]), Ok(raw));
+        }
+    }
+
+    #[test]
     fn mszip_cross_block_history_dict_reserves_corrupt_checksum_and_user_abort() {
         #[link(name = "z")]
         extern "C" {
@@ -3332,6 +3528,7 @@ pub(crate) mod tests {
             assert!(mszip_decompress_block(&comp1, block1.len(), &[]).is_err());
             let decoded = mszip_decompress_block(&comp1, block1.len(), &block0).expect("MSZIP dict inflate");
             assert_eq!(decoded, block1);
+            assert_eq!(mszip_decompress_block_exact(&comp1, block1.len(), &block0).unwrap(), block1);
 
             // 2. FCI cabinet with non-zero reserved header/folder/data areas + checksum corruption test
             {

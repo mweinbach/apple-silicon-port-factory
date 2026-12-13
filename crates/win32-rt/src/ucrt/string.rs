@@ -1,8 +1,7 @@
 //! `<string.h>`, `<wchar.h>` string functions and `<ctype.h>`/`<wctype.h>`.
 //!
-//! Classification and case mapping follow the current CRT locale: in the
-//! "C" locale only ASCII is classified/folded (like ucrt); after
-//! `setlocale(LC_ALL, "")` Unicode rules apply (see [`super::locale`]).
+//! Narrow classification and case mapping follow the CRT locale. Wide
+//! classification uses Unicode tables even in the C locale.
 
 // The wide classification table and selected secure string, case mapping,
 // tokenization and multibyte routines below adapt Wine 12.0-rc2,
@@ -13,7 +12,7 @@
 
 use super::errno::{self, EINVAL, ERANGE, STRUNCATE};
 use super::runtime::invalid_parameter;
-use super::locale::{mb_lead, mb_unit, mbcs_cp};
+use super::locale::{has_ascii_prefix, mb_lead, mb_unit, mbcs_cp};
 use crate::heap;
 use std::ffi::c_void;
 
@@ -31,6 +30,10 @@ pub const _BLANK: u16 = 0x40;
 pub const _HEX: u16 = 0x80;
 pub const _ALPHA: u16 = 0x100;
 pub const _LEADBYTE: u16 = 0x8000;
+
+// The MSVC classification mask combines the C1_ALPHA table bit with
+// _UPPER and _LOWER. The functions return all matching bits.
+pub(super) const ALPHA_MASK: u16 = _ALPHA | _UPPER | _LOWER;
 
 const fn ctype_of(c: u8) -> u16 {
     let mut t = 0;
@@ -98,6 +101,11 @@ const fn build_wctype() -> [u16; 257] {
 }
 
 static WCTYPE: [u16; 257] = build_wctype();
+
+// Wine's ucrtbase.spec exports the complete array (including WEOF) as
+// data. __pwctype_func points one entry past this address.
+// @exports _wctype
+pub const _wctype: *const u16 = WCTYPE.as_ptr();
 
 struct LocaleCaseTables {
     is_c: bool,
@@ -174,7 +182,7 @@ fn tables_for_locale(cp: u32, icu_locale: &str) -> &'static LocaleCaseTables {
     static TABLES: OnceLock<Mutex<HashMap<(u32, String), &'static LocaleCaseTables>>> = OnceLock::new();
     let m = TABLES.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (cp, icu_locale.to_string());
-    let mut g = m.lock().unwrap();
+    let mut g = crate::thread::defer_lock(m);
     if let Some(&tbl) = g.get(&key) {
         return tbl;
     }
@@ -189,6 +197,12 @@ fn tables_for_locale(cp: u32, icu_locale: &str) -> &'static LocaleCaseTables {
     }
     for b in 0u8..=0xFF {
         if cp == 65001 && b >= 0x80 {
+            // Wine dlls/ucrtbase/tests/file.c checks the complete byte
+            // range. Only valid UTF-8 starters have the LC_CTYPE lead
+            // flag. This is independent of _setmbcp and _ismbblead.
+            if (0xc2..=0xf4).contains(&b) {
+                ctype[b as usize + 1] = _LEADBYTE;
+            }
             continue;
         }
         let is_lead = cp != 65001 && unsafe { crate::kernel32::string::IsDBCSLeadByteEx(cp, b) != 0 };
@@ -198,7 +212,8 @@ fn tables_for_locale(cp: u32, icu_locale: &str) -> &'static LocaleCaseTables {
             upper[b as usize] = b;
             continue;
         }
-        let unit = if b < 0x80 {
+        let ascii = b < 0x80 && has_ascii_prefix(cp);
+        let unit = if ascii {
             Some(b as u16)
         } else {
             crate::kernel32::string::decode_cp_to_utf16_strict(cp, &[b], true)
@@ -207,7 +222,7 @@ fn tables_for_locale(cp: u32, icu_locale: &str) -> &'static LocaleCaseTables {
                 .map(|u| u[0])
         };
         let Some(u) = unit else { continue };
-        if b >= 0x80 {
+        if !ascii {
             ctype[b as usize + 1] = crate::kernel32::string::ctype1(u) & 0x1FF;
         }
         // Apply locale-specific ICU case mapping BEFORE any ASCII fallback so Turkic locales
@@ -251,17 +266,42 @@ fn tables_for_locale(cp: u32, icu_locale: &str) -> &'static LocaleCaseTables {
     leaked
 }
 
-/// Called by `ucrt::locale` whenever global `LC_CTYPE` changes so `__pctype_func`, `is*`,
-/// `tolower`/`toupper`, `towlower`/`towupper`, and case-insensitive compares observe the new
-/// tables lock-free.
-pub(super) fn refresh_global_ctype_tables(cp: u32, icu_locale: &str) {
+/// Base pointers for the Win64 _locale_t views. The classification array
+/// includes EOF. The two case tables are indexed by an unsigned byte.
+pub(super) fn locale_table_ptrs(cp: u32, icu_locale: &str) -> (*const u16, *const u8, *const u8) {
+    let tables = tables_for_locale(cp, icu_locale);
+    let ctype = if tables.is_c { &CTYPE } else { &tables.ctype };
+    (ctype.as_ptr(), tables.lower.as_ptr(), tables.upper.as_ptr())
+}
+
+thread_local! {
+    static THREAD_TABLES: std::cell::Cell<Option<&'static LocaleCaseTables>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Classification and folding use immutable tables so opting into a private
+/// LC_CTYPE never updates the global CRT data slots.
+pub(super) fn refresh_ctype_tables(cp: u32, icu_locale: &str, private: bool) {
     let tbl = tables_for_locale(cp, icu_locale);
-    ACTIVE_TABLES.store(tbl as *const LocaleCaseTables as *mut LocaleCaseTables, std::sync::atomic::Ordering::Release);
+    if private {
+        THREAD_TABLES.set(Some(tbl));
+    } else {
+        ACTIVE_TABLES.store(
+            tbl as *const LocaleCaseTables as *mut LocaleCaseTables,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+pub(super) fn clear_thread_ctype_tables() {
+    THREAD_TABLES.set(None);
 }
 
 #[inline]
 fn active_tables() -> &'static LocaleCaseTables {
-    unsafe { &*ACTIVE_TABLES.load(std::sync::atomic::Ordering::Acquire) }
+    THREAD_TABLES.get().unwrap_or_else(|| unsafe {
+        &*ACTIVE_TABLES.load(std::sync::atomic::Ordering::Acquire)
+    })
 }
 
 unsafe fn tables_for_opt_locale(l: *mut c_void) -> &'static LocaleCaseTables {
@@ -274,7 +314,9 @@ unsafe fn tables_for_opt_locale(l: *mut c_void) -> &'static LocaleCaseTables {
 }
 
 pub unsafe extern "win64" fn __pctype_func() -> *const u16 {
-    active_tables().ctype.as_ptr().add(1)
+    let tables = active_tables();
+    let table = if tables.is_c { &CTYPE } else { &tables.ctype };
+    table.as_ptr().add(1)
 }
 pub unsafe extern "win64" fn __pwctype_func() -> *const u16 {
     WCTYPE.as_ptr().add(1)
@@ -315,16 +357,16 @@ macro_rules! ctype_fn {
 }
 
 ctype_fn! {
-    isalpha, _isalpha_l => _ALPHA;
+    isalpha, _isalpha_l => ALPHA_MASK;
     isupper, _isupper_l => _UPPER;
     islower, _islower_l => _LOWER;
     isdigit, _isdigit_l => _DIGIT;
     isxdigit, _isxdigit_l => _HEX;
     isspace, _isspace_l => _SPACE;
     ispunct, _ispunct_l => _PUNCT;
-    isalnum, _isalnum_l => _ALPHA | _DIGIT;
-    isprint, _isprint_l => _ALPHA | _DIGIT | _PUNCT | _BLANK;
-    isgraph, _isgraph_l => _ALPHA | _DIGIT | _PUNCT;
+    isalnum, _isalnum_l => ALPHA_MASK | _DIGIT;
+    isprint, _isprint_l => ALPHA_MASK | _DIGIT | _PUNCT | _BLANK;
+    isgraph, _isgraph_l => ALPHA_MASK | _DIGIT | _PUNCT;
     iscntrl, _iscntrl_l => _CONTROL;
 }
 // @exports isalpha _isalpha_l isupper _isupper_l islower _islower_l isdigit _isdigit_l isxdigit _isxdigit_l
@@ -332,7 +374,7 @@ ctype_fn! {
 // @exports iscntrl _iscntrl_l
 
 pub unsafe extern "win64" fn isblank(c: i32) -> i32 {
-    (c == b' ' as i32 || c == b'\t' as i32) as i32
+    (c == b'\t' as i32 || cls(c) & _BLANK != 0) as i32
 }
 pub unsafe extern "win64" fn __isascii(c: i32) -> i32 {
     ((c as u32) < 0x80) as i32
@@ -364,10 +406,10 @@ pub unsafe extern "win64" fn toupper(c: i32) -> i32 {
     }
 }
 pub unsafe extern "win64" fn _tolower(c: i32) -> i32 {
-    c + 32
+    c.wrapping_add(32)
 }
 pub unsafe extern "win64" fn _toupper(c: i32) -> i32 {
-    c - 32
+    c.wrapping_sub(32)
 }
 pub unsafe extern "win64" fn _tolower_l(c: i32, l: *mut c_void) -> i32 {
     if !(0..=255).contains(&c) {
@@ -391,10 +433,6 @@ pub unsafe extern "win64" fn _toupper_l(c: i32, l: *mut c_void) -> i32 {
 }
 
 // Wide classification
-fn wch(c: u16) -> Option<char> {
-    char::from_u32(c as u32)
-}
-
 #[inline]
 fn wlow_with(tbl: &LocaleCaseTables, c: u16) -> u16 {
     if c < 256 {
@@ -442,34 +480,51 @@ pub fn wctype_bits(c: u16) -> u16 {
     if c < 256 {
         return WCTYPE[c as usize + 1];
     }
-    let k = crate::kernel32::string::ctype1(c);
-    // C1_* and _* share the low 9 bits (UPPER..ALPHA).
-    k & 0x1FF
+    if c == u16::MAX { // WEOF
+        return 0;
+    }
+    // Wine wcs.c forwards the full CTYPE1 word, including C1_DEFINED,
+    // to iswctype for characters outside the fixed CRT byte table.
+    crate::kernel32::string::ctype1(c)
 }
 
-macro_rules! wctype_fn {
-    ($($name:ident => $mask:expr;)*) => {$(
-        pub unsafe extern "win64" fn $name(c: u16) -> i32 { (wctype_bits(c) & ($mask)) as i32 }
-    )*};
+// Keep the wint_t entry points literal. The Win64 ABI pass inserts low-16
+// register guards for these signatures before macro expansion on ARM64.
+pub unsafe extern "win64" fn iswalnum(c: u16) -> i32 {
+    (wctype_bits(c) & (ALPHA_MASK | _DIGIT)) as i32
 }
-
-wctype_fn! {
-    iswalpha => _ALPHA;
-    iswupper => _UPPER;
-    iswlower => _LOWER;
-    iswdigit => _DIGIT;
-    iswxdigit => _HEX;
-    iswspace => _SPACE;
-    iswpunct => _PUNCT;
-    iswalnum => _ALPHA | _DIGIT;
-    iswprint => _ALPHA | _DIGIT | _PUNCT | _BLANK;
-    iswgraph => _ALPHA | _DIGIT | _PUNCT;
-    iswcntrl => _CONTROL;
+pub unsafe extern "win64" fn iswalpha(c: u16) -> i32 {
+    (wctype_bits(c) & ALPHA_MASK) as i32
 }
-// @exports iswalpha iswupper iswlower iswdigit iswxdigit iswspace iswpunct iswalnum iswprint iswgraph iswcntrl
-
+pub unsafe extern "win64" fn iswcntrl(c: u16) -> i32 {
+    (wctype_bits(c) & _CONTROL) as i32
+}
+pub unsafe extern "win64" fn iswdigit(c: u16) -> i32 {
+    (wctype_bits(c) & _DIGIT) as i32
+}
+pub unsafe extern "win64" fn iswgraph(c: u16) -> i32 {
+    (wctype_bits(c) & (ALPHA_MASK | _DIGIT | _PUNCT)) as i32
+}
+pub unsafe extern "win64" fn iswlower(c: u16) -> i32 {
+    (wctype_bits(c) & _LOWER) as i32
+}
+pub unsafe extern "win64" fn iswprint(c: u16) -> i32 {
+    (wctype_bits(c) & (ALPHA_MASK | _DIGIT | _PUNCT | _BLANK)) as i32
+}
+pub unsafe extern "win64" fn iswpunct(c: u16) -> i32 {
+    (wctype_bits(c) & _PUNCT) as i32
+}
+pub unsafe extern "win64" fn iswspace(c: u16) -> i32 {
+    (wctype_bits(c) & _SPACE) as i32
+}
+pub unsafe extern "win64" fn iswupper(c: u16) -> i32 {
+    (wctype_bits(c) & _UPPER) as i32
+}
+pub unsafe extern "win64" fn iswxdigit(c: u16) -> i32 {
+    (wctype_bits(c) & _HEX) as i32
+}
 pub unsafe extern "win64" fn iswblank(c: u16) -> i32 {
-    (c == b' ' as u16 || c == b'\t' as u16 || wch(c) == Some('\u{3000}')) as i32
+    (c == b'\t' as u16 || wctype_bits(c) & _BLANK != 0) as i32
 }
 pub unsafe extern "win64" fn iswctype(c: u16, mask: u16) -> i32 {
     (wctype_bits(c) & mask) as i32
@@ -523,15 +578,18 @@ pub unsafe extern "win64" fn strncmp(a: *const u8, b: *const u8, n: usize) -> i3
     }
     0
 }
-unsafe fn strnicmp_with(a: *const u8, b: *const u8, n: usize, tbl: &LocaleCaseTables) -> i32 {
+pub(crate) unsafe fn checked_strnicmp(
+    a: *const u8, b: *const u8, n: usize, locale: *mut c_void, invalid: fn(&str),
+) -> i32 {
     if n == 0 {
         return 0;
     }
     if a.is_null() || b.is_null() || n > i32::MAX as usize {
         errno::set(EINVAL);
-        invalid_parameter("_strnicmp");
+        invalid("_strnicmp");
         return i32::MAX;
     }
+    let tbl = tables_for_opt_locale(locale);
     for i in 0..n {
         let (x, y) = (tbl.lower[*a.add(i) as usize], tbl.lower[*b.add(i) as usize]);
         if x != y {
@@ -545,16 +603,16 @@ unsafe fn strnicmp_with(a: *const u8, b: *const u8, n: usize, tbl: &LocaleCaseTa
 }
 
 pub unsafe extern "win64" fn _stricmp(a: *const u8, b: *const u8) -> i32 {
-    strnicmp_with(a, b, i32::MAX as usize, active_tables())
+    checked_strnicmp(a, b, i32::MAX as usize, std::ptr::null_mut(), invalid_parameter)
 }
 pub unsafe extern "win64" fn _strnicmp(a: *const u8, b: *const u8, n: usize) -> i32 {
-    strnicmp_with(a, b, n, active_tables())
+    checked_strnicmp(a, b, n, std::ptr::null_mut(), invalid_parameter)
 }
 pub unsafe extern "win64" fn _stricmp_l(a: *const u8, b: *const u8, l: *mut c_void) -> i32 {
-    strnicmp_with(a, b, i32::MAX as usize, tables_for_opt_locale(l))
+    checked_strnicmp(a, b, i32::MAX as usize, l, invalid_parameter)
 }
 pub unsafe extern "win64" fn _strnicmp_l(a: *const u8, b: *const u8, n: usize, l: *mut c_void) -> i32 {
-    strnicmp_with(a, b, n, tables_for_opt_locale(l))
+    checked_strnicmp(a, b, n, l, invalid_parameter)
 }
 pub unsafe extern "win64" fn _strcmpi(a: *const u8, b: *const u8) -> i32 {
     _stricmp(a, b)
@@ -648,8 +706,12 @@ pub unsafe extern "win64" fn _mbscmp_l(s1: *const u8, s2: *const u8, l: *mut c_v
 // The _mbs family uses the snapshot's multibyte code page, independent
 // of LC_CTYPE. Windows treats these as single- or double-byte operations,
 // even when the separate restartable conversion routines support UTF-8.
-// @exports _mbsdup _mbsstr
-pub use self::{_strdup as _mbsdup, strstr as _mbsstr};
+// @exports _mbsdup
+pub use self::_strdup as _mbsdup;
+
+pub unsafe extern "win64" fn _mbsstr(haystack: *const u8, needle: *const u8) -> *mut u8 {
+    super::mbcs::_mbsstr_l(haystack, needle, std::ptr::null_mut())
+}
 
 fn mb_error(name: &str, error: i32) -> i32 {
     errno::set(error);
@@ -705,15 +767,8 @@ pub unsafe extern "win64" fn _mbsdec_l(
     }
 }
 
-pub unsafe extern "win64" fn _mbsninc(mut s: *const u8, count: usize) -> *mut u8 {
-    if s.is_null() { return std::ptr::null_mut(); }
-    let cp = mbcs_cp(std::ptr::null_mut());
-    for _ in 0..count {
-        let (value, width) = mb_at(s, cp, 2);
-        if width == 0 || (value > 255 && width == 1) { break; }
-        s = s.add(width);
-    }
-    s.cast_mut()
+pub unsafe extern "win64" fn _mbsninc(s: *const u8, count: usize) -> *mut u8 {
+    super::mbcs::_mbsninc_l(s, count, std::ptr::null_mut())
 }
 
 pub unsafe extern "win64" fn _mbsnlen_l(s: *const u8, max: usize, l: *mut c_void) -> usize {
@@ -919,8 +974,8 @@ pub unsafe extern "win64" fn _mbstok_l(s: *mut u8, delim: *const u8, l: *mut c_v
     NEXT.with(|next| _mbstok_s_l(s, delim, next.as_ptr(), l))
 }
 
-fn mb_case(value: u32, cp: u32, upper: bool) -> u32 {
-    if value < 128 {
+pub(super) fn mb_case(value: u32, cp: u32, upper: bool) -> u32 {
+    if value < 128 && has_ascii_prefix(cp) {
         let b = value as u8;
         return u32::from(if upper { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() });
     }
@@ -986,6 +1041,11 @@ pub unsafe extern "win64" fn _mbsnicmp_l(a: *const u8, b: *const u8, n: usize, l
 pub unsafe extern "win64" fn _mbsnbcmp_l(a: *const u8, b: *const u8, n: usize, l: *mut c_void) -> i32 {
     mb_cmp(a, b, n, l, true, false)
 }
+// The private UCRT spelling lacks the second underscore in ucrtbase.spec.
+// Stripping "_o_" alone would incorrectly look for mbsnbcmp_l.
+// @exports _o_mbsnbcmp_l
+pub use self::_mbsnbcmp_l as _o_mbsnbcmp_l;
+
 pub unsafe extern "win64" fn _mbsnbicmp_l(a: *const u8, b: *const u8, n: usize, l: *mut c_void) -> i32 {
     mb_cmp(a, b, n, l, true, true)
 }
@@ -1106,7 +1166,7 @@ pub unsafe extern "win64" fn _mbsncpy_s_l(
 
 // Scan by character boundaries, since a trail byte can itself fall in
 // the lead-byte range. Return the terminator offset and any orphan lead.
-unsafe fn mb_end(s: *const u8, size: usize, cp: u32) -> Option<(usize, bool)> {
+pub(super) unsafe fn mb_end(s: *const u8, size: usize, cp: u32) -> Option<(usize, bool)> {
     let mut pos = 0;
     let mut lead = false;
     while pos < size {
@@ -1385,113 +1445,113 @@ pub unsafe extern "win64" fn strncat(d: *mut u8, s: *const u8, n: usize) -> *mut
     d
 }
 
-unsafe fn bad_s(what: &str, d: *mut u8, sz: usize, e: i32) -> i32 {
-    if !d.is_null() && sz > 0 {
-        *d = 0;
+const TRUNCATE: usize = usize::MAX;
+
+// The public entry points have the same argument types across generations,
+// but only UCRT consults a thread-local invalid-parameter handler. Pass the
+// dispatch function down explicitly. A handler can re-enter a different CRT.
+#[derive(Clone, Copy)]
+pub(crate) enum StringOp {
+    Copy,
+    CopyN(usize),
+    Append,
+    AppendN(usize),
+    LegacyAppendN(usize),
+}
+
+pub(crate) unsafe fn checked_assign<T: Copy + Default + PartialEq>(
+    what: &str,
+    d: *mut T,
+    size: usize,
+    s: *const T,
+    op: StringOp,
+    invalid: fn(&str),
+) -> i32 {
+    let fail = |error| {
+        if !d.is_null() && size != 0 {
+            d.write_unaligned(T::default());
+        }
+        errno::set(error);
+        invalid(what);
+        error
+    };
+    if matches!(op, StringOp::CopyN(0) | StringOp::AppendN(0)) && d.is_null() && size == 0 {
+        return 0;
     }
-    errno::set(e);
-    invalid_parameter(what);
-    e
+    if d.is_null() || size == 0 {
+        return fail(EINVAL);
+    }
+    match op {
+        StringOp::CopyN(0) => {
+            d.write_unaligned(T::default());
+            return 0;
+        }
+        // Wine's pre-UCRT append checks the destination pointer first,
+        // but skips its terminator check when no characters are requested.
+        StringOp::LegacyAppendN(0) => return 0,
+        _ => {}
+    }
+    if s.is_null() && !matches!(op, StringOp::AppendN(0)) {
+        return fail(EINVAL);
+    }
+
+    // Keep wchar_t lengths in code units. x86 callers can point at odd
+    // addresses, including an odd destination for the terminating NUL.
+    let width = std::mem::size_of::<T>();
+    let size = size.min(isize::MAX as usize / width);
+    let mut offset = 0;
+    if matches!(op, StringOp::Append | StringOp::AppendN(_) | StringOp::LegacyAppendN(_)) {
+        while offset < size && d.add(offset).read_unaligned() != T::default() {
+            offset += 1;
+        }
+        if offset == size {
+            return fail(EINVAL);
+        }
+    }
+    if matches!(op, StringOp::AppendN(0)) {
+        return 0;
+    }
+    let room = size - offset;
+    let (limit, truncate) = match op {
+        StringOp::CopyN(count) | StringOp::AppendN(count) | StringOp::LegacyAppendN(count) => {
+            (room.min(count), count == TRUNCATE)
+        }
+        _ => (room, false),
+    };
+    let mut len = 0;
+    while len < limit && s.add(len).read_unaligned() != T::default() {
+        len += 1;
+    }
+    let dst = d.add(offset);
+    let result = if len == room {
+        if !truncate {
+            // The release CRT has already copied these units before
+            // resetting the first one. The tail is observable in Wine
+            // dlls/msvcrt/tests/string.c test_strcpy_s and test_strcat_s.
+            std::ptr::copy(s.cast::<u8>(), dst.cast::<u8>(), len * width);
+            return fail(ERANGE);
+        }
+        len -= 1;
+        STRUNCATE
+    } else {
+        0
+    };
+    std::ptr::copy(s.cast::<u8>(), dst.cast::<u8>(), len * width);
+    dst.add(len).write_unaligned(T::default());
+    result
 }
 
 pub unsafe extern "win64" fn strcpy_s(d: *mut u8, sz: usize, s: *const u8) -> i32 {
-    if d.is_null() || sz == 0 {
-        return bad_s("strcpy_s", std::ptr::null_mut(), 0, EINVAL);
-    }
-    if s.is_null() {
-        return bad_s("strcpy_s", d, sz, EINVAL);
-    }
-    let n = strnlen(s, sz);
-    if n >= sz {
-        return bad_s("strcpy_s", d, sz, ERANGE);
-    }
-    std::ptr::copy(s, d, n + 1);
-    0
+    checked_assign("strcpy_s", d, sz, s, StringOp::Copy, invalid_parameter)
 }
 pub unsafe extern "win64" fn strcat_s(d: *mut u8, sz: usize, s: *const u8) -> i32 {
-    if d.is_null() || sz == 0 {
-        return bad_s("strcat_s", std::ptr::null_mut(), 0, EINVAL);
-    }
-    if s.is_null() {
-        return bad_s("strcat_s", d, sz, EINVAL);
-    }
-    let dl = strnlen(d, sz);
-    if dl == sz {
-        return bad_s("strcat_s", d, sz, EINVAL);
-    }
-    let n = strnlen(s, sz - dl);
-    if n >= sz - dl {
-        return bad_s("strcat_s", d, sz, ERANGE);
-    }
-    std::ptr::copy(s, d.add(dl), n + 1);
-    0
+    checked_assign("strcat_s", d, sz, s, StringOp::Append, invalid_parameter)
 }
-const TRUNCATE: usize = usize::MAX;
 pub unsafe extern "win64" fn strncpy_s(d: *mut u8, sz: usize, s: *const u8, count: usize) -> i32 {
-    if count == 0 && d.is_null() && sz == 0 {
-        return 0;
-    }
-    if d.is_null() || sz == 0 {
-        return bad_s("strncpy_s", std::ptr::null_mut(), 0, EINVAL);
-    }
-    if count == 0 {
-        *d = 0;
-        return 0;
-    }
-    if s.is_null() {
-        return bad_s("strncpy_s", d, sz, EINVAL);
-    }
-    let n = strnlen(s, count.min(sz));
-    if count == TRUNCATE {
-        if n >= sz {
-            std::ptr::copy(s, d, sz - 1);
-            *d.add(sz - 1) = 0;
-            return STRUNCATE;
-        }
-        std::ptr::copy(s, d, n);
-        *d.add(n) = 0;
-        return 0;
-    }
-    if n >= sz {
-        return bad_s("strncpy_s", d, sz, ERANGE);
-    }
-    std::ptr::copy(s, d, n);
-    *d.add(n) = 0;
-    0
+    checked_assign("strncpy_s", d, sz, s, StringOp::CopyN(count), invalid_parameter)
 }
 pub unsafe extern "win64" fn strncat_s(d: *mut u8, sz: usize, s: *const u8, count: usize) -> i32 {
-    if d.is_null() || sz == 0 {
-        return bad_s("strncat_s", std::ptr::null_mut(), 0, EINVAL);
-    }
-    if count == 0 {
-        return 0;
-    }
-    if s.is_null() {
-        return bad_s("strncat_s", d, sz, EINVAL);
-    }
-    let dl = strnlen(d, sz);
-    if dl == sz {
-        return bad_s("strncat_s", d, sz, EINVAL);
-    }
-    let avail = sz - dl;
-    if count == TRUNCATE {
-        let n = strnlen(s, avail);
-        if n >= avail {
-            std::ptr::copy(s, d.add(dl), avail - 1);
-            *d.add(sz - 1) = 0;
-            return STRUNCATE;
-        }
-        std::ptr::copy(s, d.add(dl), n);
-        *d.add(dl + n) = 0;
-        return 0;
-    }
-    let n = strnlen(s, count.min(avail));
-    if n >= avail {
-        return bad_s("strncat_s", d, sz, ERANGE);
-    }
-    std::ptr::copy(s, d.add(dl), n);
-    *d.add(dl + n) = 0;
-    0
+    checked_assign("strncat_s", d, sz, s, StringOp::AppendN(count), invalid_parameter)
 }
 
 pub unsafe extern "win64" fn _strdup(s: *const u8) -> *mut u8 {
@@ -1547,10 +1607,15 @@ thread_local! {
     static WCSTOK: std::cell::Cell<*mut u16> = const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
-pub unsafe extern "win64" fn strtok_s(s: *mut u8, delim: *const u8, ctx: *mut *mut u8) -> *mut u8 {
+pub(crate) unsafe fn checked_strtok_s(
+    s: *mut u8,
+    delim: *const u8,
+    ctx: *mut *mut u8,
+    invalid: fn(&str),
+) -> *mut u8 {
     if delim.is_null() || ctx.is_null() || (s.is_null() && ctx.read_unaligned().is_null()) {
         errno::set(EINVAL);
-        invalid_parameter("strtok_s");
+        invalid("strtok_s");
         return std::ptr::null_mut();
     }
     let mut p = if s.is_null() { ctx.read_unaligned() } else { s };
@@ -1568,16 +1633,28 @@ pub unsafe extern "win64" fn strtok_s(s: *mut u8, delim: *const u8, ctx: *mut *m
     ctx.write_unaligned(p);
     start
 }
-pub unsafe extern "win64" fn strtok(s: *mut u8, delim: *const u8) -> *mut u8 {
+
+pub unsafe extern "win64" fn strtok_s(s: *mut u8, delim: *const u8, ctx: *mut *mut u8) -> *mut u8 {
+    checked_strtok_s(s, delim, ctx, invalid_parameter)
+}
+pub(crate) unsafe fn checked_strtok(
+    s: *mut u8,
+    delim: *const u8,
+    invalid: fn(&str),
+) -> *mut u8 {
     STRTOK.with(|c| {
         let mut ctx = c.get();
         if s.is_null() && ctx.is_null() {
             return std::ptr::null_mut();
         }
-        let r = strtok_s(s, delim, &mut ctx);
+        let r = checked_strtok_s(s, delim, &mut ctx, invalid);
         c.set(ctx);
         r
     })
+}
+
+pub unsafe extern "win64" fn strtok(s: *mut u8, delim: *const u8) -> *mut u8 {
+    checked_strtok(s, delim, invalid_parameter)
 }
 
 pub unsafe extern "win64" fn __strncnt(s: *const u8, n: usize) -> usize {
@@ -1590,6 +1667,7 @@ unsafe fn case_string<T: Copy + Default + PartialEq>(
     s: *mut T,
     size: usize,
     what: &str,
+    invalid: fn(&str),
     map: impl Fn(T) -> T,
 ) -> i32 {
     if !s.is_null() && size != 0 {
@@ -1605,13 +1683,34 @@ unsafe fn case_string<T: Copy + Default + PartialEq>(
         s.write_unaligned(T::default());
     }
     errno::set(EINVAL);
-    invalid_parameter(what);
+    invalid(what);
     EINVAL
 }
 
+pub(crate) unsafe fn checked_case_narrow(
+    s: *mut u8, size: usize, locale: *mut c_void, upper: bool, invalid: fn(&str),
+) -> i32 {
+    let table = tables_for_opt_locale(locale);
+    if upper {
+        case_string(s, size, "_strupr_s", invalid, |c| table.upper[c as usize])
+    } else {
+        case_string(s, size, "_strlwr_s", invalid, |c| table.lower[c as usize])
+    }
+}
+
+pub(crate) unsafe fn checked_case_wide(
+    s: *mut u16, size: usize, locale: *mut c_void, upper: bool, invalid: fn(&str),
+) -> i32 {
+    let table = tables_for_opt_locale(locale);
+    if upper {
+        case_string(s, size, "_wcsupr_s", invalid, |c| wup_with(table, c))
+    } else {
+        case_string(s, size, "_wcslwr_s", invalid, |c| wlow_with(table, c))
+    }
+}
+
 pub unsafe extern "win64" fn _strlwr_s_l(s: *mut u8, sz: usize, l: *mut c_void) -> i32 {
-    let tbl = tables_for_opt_locale(l);
-    case_string(s, sz, "_strlwr_s", |c| tbl.lower[c as usize])
+    checked_case_narrow(s, sz, l, false, invalid_parameter)
 }
 pub unsafe extern "win64" fn _strlwr_l(s: *mut u8, l: *mut c_void) -> *mut u8 {
     _strlwr_s_l(s, usize::MAX, l);
@@ -1624,8 +1723,7 @@ pub unsafe extern "win64" fn _strlwr_s(s: *mut u8, sz: usize) -> i32 {
     _strlwr_s_l(s, sz, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn _strupr_s_l(s: *mut u8, sz: usize, l: *mut c_void) -> i32 {
-    let tbl = tables_for_opt_locale(l);
-    case_string(s, sz, "_strupr_s", |c| tbl.upper[c as usize])
+    checked_case_narrow(s, sz, l, true, invalid_parameter)
 }
 pub unsafe extern "win64" fn _strupr_l(s: *mut u8, l: *mut c_void) -> *mut u8 {
     _strupr_s_l(s, usize::MAX, l);
@@ -1653,12 +1751,13 @@ pub unsafe extern "win64" fn _strnset(s: *mut u8, c: i32, n: usize) -> *mut u8 {
 
 // Reserve the last element for the original NUL. Even after the replacement
 // count is exhausted the CRT checks that a terminator exists within size.
-unsafe fn set_bounded<T: Copy + Default + PartialEq>(
+pub(crate) unsafe fn checked_set<T: Copy + Default + PartialEq>(
     what: &str,
     s: *mut T,
     size: usize,
     value: T,
     count: usize,
+    invalid: fn(&str),
 ) -> i32 {
     if s.is_null() && size == 0 && count == 0 {
         return 0;
@@ -1676,21 +1775,21 @@ unsafe fn set_bounded<T: Copy + Default + PartialEq>(
         s.write_unaligned(T::default());
     }
     errno::set(EINVAL);
-    invalid_parameter(what);
+    invalid(what);
     EINVAL
 }
 
 pub unsafe extern "win64" fn _strset_s(s: *mut u8, size: usize, c: i32) -> i32 {
-    set_bounded("_strset_s", s, size, c as u8, usize::MAX)
+    checked_set("_strset_s", s, size, c as u8, usize::MAX, invalid_parameter)
 }
 pub unsafe extern "win64" fn _strnset_s(s: *mut u8, size: usize, c: i32, count: usize) -> i32 {
-    set_bounded("_strnset_s", s, size, c as u8, count)
+    checked_set("_strnset_s", s, size, c as u8, count, invalid_parameter)
 }
 pub unsafe extern "win64" fn _wcsset_s(s: *mut u16, size: usize, c: u16) -> i32 {
-    set_bounded("_wcsset_s", s, size, c, usize::MAX)
+    checked_set("_wcsset_s", s, size, c, usize::MAX, invalid_parameter)
 }
 pub unsafe extern "win64" fn _wcsnset_s(s: *mut u16, size: usize, c: u16, count: usize) -> i32 {
-    set_bounded("_wcsnset_s", s, size, c, count)
+    checked_set("_wcsnset_s", s, size, c, count, invalid_parameter)
 }
 
 pub unsafe extern "win64" fn _swab(src: *const u8, dst: *mut u8, len: i32) {
@@ -1731,70 +1830,68 @@ pub unsafe extern "win64" fn strstr(
     crate::misc::vcruntime140::strstr(haystack, needle)
 }
 
-pub unsafe extern "win64" fn memcpy_s(d: *mut c_void, dsz: usize, s: *const c_void, n: usize) -> i32 {
-    if n == 0 {
+// Per Microsoft Learn memcpy_s and memmove_s, a failed copy clears the
+// destination, while a failed move leaves it untouched. Both count elements,
+// including wchar_t on the wide forms. Zero-length calls may use null pointers.
+pub(crate) unsafe fn checked_memory<T>(
+    what: &str,
+    dst: *mut T,
+    capacity: usize,
+    src: *const T,
+    count: usize,
+    clear_on_error: bool,
+    invalid: fn(&str),
+) -> i32 {
+    if count == 0 {
         return 0;
     }
-    if d.is_null() {
-        errno::set(EINVAL);
-        invalid_parameter("memcpy_s");
-        return EINVAL;
+    let width = std::mem::size_of::<T>();
+    let limit = isize::MAX as usize / width;
+    let problem = if dst.is_null() || src.is_null() {
+        EINVAL
+    } else if capacity < count || count > limit || (width > 1 && capacity > limit) {
+        ERANGE
+    } else {
+        // Preserve the existing CRT tolerance for overlapping byte ranges.
+        std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), count * width);
+        return 0;
+    };
+    if clear_on_error && !dst.is_null() && capacity != 0 && capacity <= limit {
+        let bytes = capacity * width;
+        if crate::kernel32::memory::inaccessible(dst as usize, bytes, true).is_none() {
+            std::ptr::write_bytes(dst.cast::<u8>(), 0, bytes);
+        }
     }
-    if s.is_null() || dsz < n {
-        std::ptr::write_bytes(d as *mut u8, 0, dsz);
-        let e = if s.is_null() { EINVAL } else { ERANGE };
-        errno::set(e);
-        invalid_parameter("memcpy_s");
-        return e;
-    }
-    // Match MSVC tolerance for overlapping/unaligned guest buffers without debug ub_checks panics.
-    std::ptr::copy(s as *const u8, d as *mut u8, n);
-    0
+    errno::set(problem);
+    invalid(what);
+    problem
+}
+
+pub unsafe extern "win64" fn memcpy_s(d: *mut c_void, dsz: usize, s: *const c_void, n: usize) -> i32 {
+    checked_memory("memcpy_s", d.cast::<u8>(), dsz, s.cast(), n, true, invalid_parameter)
 }
 pub unsafe extern "win64" fn memmove_s(d: *mut c_void, dsz: usize, s: *const c_void, n: usize) -> i32 {
-    if n == 0 {
-        return 0;
-    }
-    if d.is_null() || s.is_null() || dsz < n {
-        let e = if dsz < n { ERANGE } else { EINVAL };
-        errno::set(e);
-        invalid_parameter("memmove_s");
-        return e;
-    }
-    std::ptr::copy(s as *const u8, d as *mut u8, n);
-    0
+    checked_memory("memmove_s", d.cast::<u8>(), dsz, s.cast(), n, false, invalid_parameter)
 }
 pub unsafe extern "win64" fn wmemcpy_s(d: *mut u16, dsz: usize, s: *const u16, n: usize) -> i32 {
-    if n == 0 {
-        return 0;
-    }
-    // The interface counts wchar_t units, not bytes.
-    if n > isize::MAX as usize / 2 || dsz > isize::MAX as usize / 2 {
-        errno::set(ERANGE);
-        invalid_parameter("wmemcpy_s");
-        return ERANGE;
-    }
-    memcpy_s(d as _, dsz * 2, s as _, n * 2)
+    checked_memory("wmemcpy_s", d, dsz, s, n, true, invalid_parameter)
 }
 pub unsafe extern "win64" fn wmemmove_s(d: *mut u16, dsz: usize, s: *const u16, n: usize) -> i32 {
-    if n == 0 {
-        return 0;
-    }
-    // The interface counts wchar_t units, not bytes.
-    if n > isize::MAX as usize / 2 || dsz > isize::MAX as usize / 2 {
-        errno::set(ERANGE);
-        invalid_parameter("wmemmove_s");
-        return ERANGE;
-    }
-    memmove_s(d as _, dsz * 2, s as _, n * 2)
+    checked_memory("wmemmove_s", d, dsz, s, n, false, invalid_parameter)
 }
-pub unsafe extern "win64" fn _memicmp_l(a: *const u8, b: *const u8, n: usize, l: *mut c_void) -> i32 {
+pub(crate) unsafe fn checked_memicmp(
+    a: *const u8,
+    b: *const u8,
+    n: usize,
+    l: *mut c_void,
+    invalid: fn(&str),
+) -> i32 {
     if n == 0 {
         return 0;
     }
     if a.is_null() || b.is_null() {
         errno::set(EINVAL);
-        invalid_parameter("_memicmp_l");
+        invalid("_memicmp_l");
         return i32::MAX;
     }
     let tbl = tables_for_opt_locale(l);
@@ -1806,6 +1903,10 @@ pub unsafe extern "win64" fn _memicmp_l(a: *const u8, b: *const u8, n: usize, l:
         }
     }
     0
+}
+
+pub unsafe extern "win64" fn _memicmp_l(a: *const u8, b: *const u8, n: usize, l: *mut c_void) -> i32 {
+    checked_memicmp(a, b, n, l, invalid_parameter)
 }
 pub unsafe extern "win64" fn _memicmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     _memicmp_l(a, b, n, std::ptr::null_mut())
@@ -1835,6 +1936,10 @@ pub unsafe extern "win64" fn wcsnlen(s: *const u16, n: usize) -> usize {
     }
     i
 }
+// tchar.h declares __wcsncnt(const wchar_t *, size_t).
+// @exports __wcsncnt
+pub use self::wcsnlen as __wcsncnt;
+
 pub unsafe extern "win64" fn wcscmp(a: *const u16, b: *const u16) -> i32 {
     wcsncmp(a, b, usize::MAX)
 }
@@ -1850,15 +1955,18 @@ pub unsafe extern "win64" fn wcsncmp(a: *const u16, b: *const u16, n: usize) -> 
     }
     0
 }
-unsafe fn wcsnicmp_with(a: *const u16, b: *const u16, n: usize, tbl: &LocaleCaseTables) -> i32 {
+pub(crate) unsafe fn checked_wcsnicmp(
+    a: *const u16, b: *const u16, n: usize, locale: *mut c_void, invalid: fn(&str),
+) -> i32 {
     if n == 0 {
         return 0;
     }
     if a.is_null() || b.is_null() {
         errno::set(EINVAL);
-        invalid_parameter("_wcsnicmp");
+        invalid("_wcsnicmp");
         return i32::MAX;
     }
+    let tbl = tables_for_opt_locale(locale);
     for i in 0..n {
         let ca = std::ptr::read_unaligned(a.add(i));
         let cb = std::ptr::read_unaligned(b.add(i));
@@ -1874,16 +1982,16 @@ unsafe fn wcsnicmp_with(a: *const u16, b: *const u16, n: usize, tbl: &LocaleCase
 }
 
 pub unsafe extern "win64" fn _wcsicmp(a: *const u16, b: *const u16) -> i32 {
-    wcsnicmp_with(a, b, usize::MAX, active_tables())
+    checked_wcsnicmp(a, b, usize::MAX, std::ptr::null_mut(), invalid_parameter)
 }
 pub unsafe extern "win64" fn _wcsnicmp(a: *const u16, b: *const u16, n: usize) -> i32 {
-    wcsnicmp_with(a, b, n, active_tables())
+    checked_wcsnicmp(a, b, n, std::ptr::null_mut(), invalid_parameter)
 }
 pub unsafe extern "win64" fn _wcsicmp_l(a: *const u16, b: *const u16, l: *mut c_void) -> i32 {
-    wcsnicmp_with(a, b, usize::MAX, tables_for_opt_locale(l))
+    checked_wcsnicmp(a, b, usize::MAX, l, invalid_parameter)
 }
 pub unsafe extern "win64" fn _wcsnicmp_l(a: *const u16, b: *const u16, n: usize, l: *mut c_void) -> i32 {
-    wcsnicmp_with(a, b, n, tables_for_opt_locale(l))
+    checked_wcsnicmp(a, b, n, l, invalid_parameter)
 }
 unsafe fn wide_coll_impl(a: *const u16, b: *const u16, max: Option<usize>, ignore_case: bool) -> i32 {
     super::locale::wide_coll(a, b, max, ignore_case, std::ptr::null_mut())
@@ -1949,113 +2057,17 @@ pub unsafe extern "win64" fn wcsncat(d: *mut u16, s: *const u16, n: usize) -> *m
     d
 }
 
-unsafe fn bad_ws(what: &str, d: *mut u16, sz: usize, e: i32) -> i32 {
-    if !d.is_null() && sz > 0 {
-        d.write_unaligned(0);
-    }
-    errno::set(e);
-    invalid_parameter(what);
-    e
-}
-
 pub unsafe extern "win64" fn wcscpy_s(d: *mut u16, sz: usize, s: *const u16) -> i32 {
-    if d.is_null() || sz == 0 {
-        return bad_ws("wcscpy_s", std::ptr::null_mut(), 0, EINVAL);
-    }
-    if s.is_null() {
-        return bad_ws("wcscpy_s", d, sz, EINVAL);
-    }
-    let n = wcsnlen(s, sz);
-    if n >= sz {
-        return bad_ws("wcscpy_s", d, sz, ERANGE);
-    }
-    copy_wide(s, d, n + 1);
-    0
+    checked_assign("wcscpy_s", d, sz, s, StringOp::Copy, invalid_parameter)
 }
 pub unsafe extern "win64" fn wcscat_s(d: *mut u16, sz: usize, s: *const u16) -> i32 {
-    if d.is_null() || sz == 0 {
-        return bad_ws("wcscat_s", std::ptr::null_mut(), 0, EINVAL);
-    }
-    if s.is_null() {
-        return bad_ws("wcscat_s", d, sz, EINVAL);
-    }
-    let dl = wcsnlen(d, sz);
-    if dl == sz {
-        return bad_ws("wcscat_s", d, sz, EINVAL);
-    }
-    let n = wcsnlen(s, sz - dl);
-    if n >= sz - dl {
-        return bad_ws("wcscat_s", d, sz, ERANGE);
-    }
-    copy_wide(s, d.add(dl), n + 1);
-    0
+    checked_assign("wcscat_s", d, sz, s, StringOp::Append, invalid_parameter)
 }
 pub unsafe extern "win64" fn wcsncpy_s(d: *mut u16, sz: usize, s: *const u16, count: usize) -> i32 {
-    if count == 0 && d.is_null() && sz == 0 {
-        return 0;
-    }
-    if d.is_null() || sz == 0 {
-        return bad_ws("wcsncpy_s", std::ptr::null_mut(), 0, EINVAL);
-    }
-    if count == 0 {
-        d.write_unaligned(0);
-        return 0;
-    }
-    if s.is_null() {
-        return bad_ws("wcsncpy_s", d, sz, EINVAL);
-    }
-    if count == TRUNCATE {
-        let n = wcsnlen(s, sz);
-        if n >= sz {
-            copy_wide(s, d, sz - 1);
-            d.add(sz - 1).write_unaligned(0);
-            return STRUNCATE;
-        }
-        copy_wide(s, d, n);
-        d.add(n).write_unaligned(0);
-        return 0;
-    }
-    let n = wcsnlen(s, count.min(sz));
-    if n >= sz {
-        return bad_ws("wcsncpy_s", d, sz, ERANGE);
-    }
-    copy_wide(s, d, n);
-    d.add(n).write_unaligned(0);
-    0
+    checked_assign("wcsncpy_s", d, sz, s, StringOp::CopyN(count), invalid_parameter)
 }
 pub unsafe extern "win64" fn wcsncat_s(d: *mut u16, sz: usize, s: *const u16, count: usize) -> i32 {
-    if d.is_null() || sz == 0 {
-        return bad_ws("wcsncat_s", std::ptr::null_mut(), 0, EINVAL);
-    }
-    if count == 0 {
-        return 0;
-    }
-    if s.is_null() {
-        return bad_ws("wcsncat_s", d, sz, EINVAL);
-    }
-    let dl = wcsnlen(d, sz);
-    if dl == sz {
-        return bad_ws("wcsncat_s", d, sz, EINVAL);
-    }
-    let avail = sz - dl;
-    if count == TRUNCATE {
-        let n = wcsnlen(s, avail);
-        if n >= avail {
-            copy_wide(s, d.add(dl), avail - 1);
-            d.add(sz - 1).write_unaligned(0);
-            return STRUNCATE;
-        }
-        copy_wide(s, d.add(dl), n);
-        d.add(dl + n).write_unaligned(0);
-        return 0;
-    }
-    let n = wcsnlen(s, count.min(avail));
-    if n >= avail {
-        return bad_ws("wcsncat_s", d, sz, ERANGE);
-    }
-    copy_wide(s, d.add(dl), n);
-    d.add(dl + n).write_unaligned(0);
-    0
+    checked_assign("wcsncat_s", d, sz, s, StringOp::AppendN(count), invalid_parameter)
 }
 
 pub unsafe extern "win64" fn _wcsdup(s: *const u16) -> *mut u16 {
@@ -2104,10 +2116,15 @@ pub unsafe extern "win64" fn wcspbrk(s: *const u16, set: *const u16) -> *const u
         std::ptr::null()
     }
 }
-pub unsafe extern "win64" fn wcstok_s(s: *mut u16, delim: *const u16, ctx: *mut *mut u16) -> *mut u16 {
+pub(crate) unsafe fn checked_wcstok_s(
+    s: *mut u16,
+    delim: *const u16,
+    ctx: *mut *mut u16,
+    invalid: fn(&str),
+) -> *mut u16 {
     if delim.is_null() || ctx.is_null() || (s.is_null() && ctx.read_unaligned().is_null()) {
         errno::set(EINVAL);
-        invalid_parameter("wcstok_s");
+        invalid("wcstok_s");
         return std::ptr::null_mut();
     }
     let mut p = if s.is_null() { ctx.read_unaligned() } else { s };
@@ -2124,6 +2141,10 @@ pub unsafe extern "win64" fn wcstok_s(s: *mut u16, delim: *const u16, ctx: *mut 
     }
     ctx.write_unaligned(p);
     start
+}
+
+pub unsafe extern "win64" fn wcstok_s(s: *mut u16, delim: *const u16, ctx: *mut *mut u16) -> *mut u16 {
+    checked_wcstok_s(s, delim, ctx, invalid_parameter)
 }
 /// ISO `wcstok(s, delim, ctx)` (ucrt exports the 3-argument form).
 pub unsafe extern "win64" fn wcstok(s: *mut u16, delim: *const u16, ctx: *mut *mut u16) -> *mut u16 {
@@ -2142,8 +2163,7 @@ pub unsafe extern "win64" fn _wcstok(s: *mut u16, delim: *const u16) -> *mut u16
 }
 
 pub unsafe extern "win64" fn _wcslwr_s_l(s: *mut u16, sz: usize, l: *mut c_void) -> i32 {
-    let tbl = tables_for_opt_locale(l);
-    case_string(s, sz, "_wcslwr_s", |c| wlow_with(tbl, c))
+    checked_case_wide(s, sz, l, false, invalid_parameter)
 }
 pub unsafe extern "win64" fn _wcslwr_l(s: *mut u16, l: *mut c_void) -> *mut u16 {
     _wcslwr_s_l(s, usize::MAX, l);
@@ -2156,8 +2176,7 @@ pub unsafe extern "win64" fn _wcslwr_s(s: *mut u16, sz: usize) -> i32 {
     _wcslwr_s_l(s, sz, std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn _wcsupr_s_l(s: *mut u16, sz: usize, l: *mut c_void) -> i32 {
-    let tbl = tables_for_opt_locale(l);
-    case_string(s, sz, "_wcsupr_s", |c| wup_with(tbl, c))
+    checked_case_wide(s, sz, l, true, invalid_parameter)
 }
 pub unsafe extern "win64" fn _wcsupr_l(s: *mut u16, l: *mut c_void) -> *mut u16 {
     _wcsupr_s_l(s, usize::MAX, l);
@@ -2351,6 +2370,131 @@ mod tests {
     }
 
     #[test]
+    fn utf8_classification_marks_only_valid_lead_bytes_and_preserves_case() {
+        unsafe {
+            use crate::ucrt::locale::{_create_locale, _free_locale, _isleadbyte_l, _ismbblead_l};
+            let l = _create_locale(2, b".utf8\0".as_ptr());
+            assert!(!l.is_null());
+            for byte in 128..=255 {
+                let lead = if (0xc2..=0xf4).contains(&byte) { 0x8000 } else { 0 };
+                assert_eq!(_isctype_l(byte, -1, l), lead, "{byte:#x}");
+                assert_eq!(_isleadbyte_l(byte, l), lead);
+                assert_eq!(_ismbblead_l(byte as u32, l), 0);
+                assert_eq!(_tolower_l(byte, l), byte);
+                assert_eq!(_toupper_l(byte, l), byte);
+            }
+            _free_locale(l);
+        }
+    }
+
+    #[test]
+    fn wide_blank_has_the_ucrt_unicode_exceptions() {
+        // Wine dlls/ucrtbase/tests/misc.c also distinguishes iswblank
+        // from the generic table query for a horizontal tab.
+        unsafe {
+            for wc in 0..=u16::MAX {
+                let blank = matches!(wc, 0x20 | 0x3000 | 0xfeff);
+                assert_eq!(iswctype(wc, _BLANK) != 0, blank, "{wc:#x}");
+                assert_eq!(iswblank(wc) != 0, wc == 9 || blank, "{wc:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn wide_classifiers_preserve_the_wint_argument_and_mask() {
+        // The Win64 caller owns the unspecified upper 48 bits. Exercise
+        // the actual import targets, including OS-mode aliases and _l
+        // entry points, with these bits set in the AArch64 argument slot.
+        #[cfg(target_arch = "aarch64")]
+        unsafe fn invoke(f: *const (), ch: u16, arg: usize) -> i32 {
+            let result: usize;
+            core::arch::asm!(
+                "blr x16",
+                in("x16") f,
+                inlateout("x0") (0xfeed_beef_cafe_0000usize | ch as usize) => result,
+                in("x1") arg,
+                clobber_abi("C"),
+            );
+            result as i32
+        }
+        unsafe {
+            let address = |name: &str| crate::lookup("ucrtbase.dll", name).unwrap();
+            let generic = address("_o_iswctype");
+            let by_mask: unsafe extern "win64" fn(u16, u16) -> i32 = std::mem::transmute(generic);
+            for (name, mask) in [
+                ("iswalpha", 0x103), ("iswalnum", 0x107), ("iswupper", 1), ("iswlower", 2),
+                ("iswxdigit", 0x80), ("iswdigit", 4), ("iswgraph", 0x117), ("iswprint", 0x157),
+                ("iswcntrl", 0x20), ("iswspace", 8), ("iswpunct", 0x10), ("iswblank", 0x40),
+            ] {
+                let plain = address(name);
+                let os = address(&format!("_o_{name}"));
+                let local = address(&format!("_{name}_l"));
+                let regular: unsafe extern "win64" fn(u16) -> i32 = std::mem::transmute(plain);
+                let alias: unsafe extern "win64" fn(u16) -> i32 = std::mem::transmute(os);
+                let localized: unsafe extern "win64" fn(u16, *mut c_void) -> i32 =
+                    std::mem::transmute(local);
+                for (ch, flags) in [
+                    (9, 0x28u16), (32, 0x48), (0x41, 0x181), (0x61, 0x182), (0x85, 0x28),
+                    (0xaa, 0x112), (0xb2, 0x14), (0x3042, 0x100), (0xffff, 0),
+                ] {
+                    let bits = i32::from(flags & mask);
+                    let expected = if mask == 0x40 { i32::from(ch == 9 || bits != 0) } else { bits };
+                    assert_eq!(by_mask(ch, mask), bits, "{name} {ch:#x}");
+                    assert_eq!(regular(ch), expected);
+                    assert_eq!(alias(ch), expected);
+                    assert_eq!(localized(ch, std::ptr::null_mut()), expected);
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        assert_eq!(invoke(generic, ch, 0xffaa_eecc_dead_0000 | mask as usize), bits);
+                        for f in [plain, os, local] {
+                            assert_eq!(invoke(f, ch, 0), expected, "{name} {ch:#x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ebcdic_classification_uses_the_code_page_for_low_bytes() {
+        let table = tables_for_locale(37, "en_US");
+        // IBM037 has NBSP at 0x41, 'a' at 0x81, 'A' at 0xc1.
+        assert_eq!(mb_unit(37, 0x41), Some(0xa0));
+        assert_eq!(table.ctype[0x41 + 1] & ALPHA_MASK, 0);
+        assert_eq!(table.ctype[0x41 + 1] & _SPACE, _SPACE);
+        assert_eq!(table.lower[0x41], 0x41);
+        assert_eq!(mb_case(0x41, 37, false), 0x41);
+        assert_eq!(table.ctype[0xc1 + 1] & ALPHA_MASK, 0x101);
+        assert_eq!((table.upper[0x81], table.lower[0xc1]), (0xc1, 0x81));
+        assert_eq!(mb_case(0x81, 37, true), 0xc1);
+        assert_eq!(mb_case(0xc1, 37, false), 0x81);
+    }
+
+    #[test]
+    fn wide_data_and_private_multibyte_names_bind_to_the_correct_objects() {
+        unsafe {
+            let table = crate::lookup("ucrtbase.dll", "_wctype").unwrap().cast::<u16>();
+            assert_eq!(table.add(1), __pwctype_func());
+            assert_eq!(table.read_unaligned(), 0);
+            assert_ne!(table.add(1 + 0xc0).read_unaligned() & _UPPER, 0);
+            let count: unsafe extern "win64" fn(*const u16, usize) -> usize =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "__wcsncnt").unwrap());
+            let text = [0xffu8, 65, 0, 66, 0, 0, 0];
+            let wide = text.as_ptr().add(1).cast::<u16>();
+            assert_eq!((count(wide, 1), count(wide, 3)), (1, 2));
+            let cmp: unsafe extern "win64" fn(*const u8, *const u8, usize, *mut c_void) -> i32 =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "_o_mbsnbcmp_l").unwrap());
+            let l = crate::ucrt::locale::_create_locale(2, b"ja-JP\0".as_ptr());
+            assert!(!l.is_null());
+            let a = [0x82u8, 0xa0, 0];
+            let b = [0x82u8, 0xa2, 0];
+            assert_eq!(cmp(a.as_ptr(), b.as_ptr(), 1, l), 0);
+            assert!(cmp(a.as_ptr(), b.as_ptr(), 2, l) < 0);
+            crate::ucrt::locale::_free_locale(l);
+        }
+    }
+
+    #[test]
     fn ctype_table() {
         unsafe {
             assert_ne!(isdigit(b'5' as i32), 0);
@@ -2375,7 +2519,7 @@ mod tests {
             assert_eq!(tolower(b'I' as i32), 0xFD); // 'ı' in CP1254
             assert_eq!(toupper(0xFD), b'I' as i32); // 'ı' -> 'I'
             assert_eq!(tolower(0xDD), b'i' as i32); // 'İ' -> 'i'
-            // UTF-8 locale leaves bytes >= 0x80 unclassified.
+            // A UTF-8 starter is not a printable character on its own.
             assert!(!crate::ucrt::locale::setlocale(0, b"en-US.utf8\0".as_ptr()).is_null());
             assert_eq!(isalpha(0xE4), 0);
             assert_eq!(isprint(0xE4), 0);

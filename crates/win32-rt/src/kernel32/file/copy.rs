@@ -1,5 +1,7 @@
 //! Checked copies of the default data stream. Adapted from Wine 12.0-rc2
 //! dlls/kernelbase/file.c (copy_file) and include/winbase.h.
+//! The legacy callback follows Microsoft Learn, LPPROGRESS_ROUTINE
+//! (winbase.h), including the ninth Win64 argument and stop policy.
 //! Copyright 1993 John Burton, 1996, 2004 Alexandre Julliard, 2008 Jeff Zaroyko.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
@@ -28,7 +30,10 @@ impl CopyHandle {
         {
             return Err(err::ERROR_INVALID_NAME);
         }
-        let handle = create_file(name, access, disposition, 0)?;
+        // Wine allows all three sharing modes on the source, including
+        // reads from an existing FILE_FLAG_DELETE_ON_CLOSE handle.
+        let share = if disposition == OPEN_EXISTING { 7 } else { 3 };
+        let handle = create_file_inner(name, access, share, disposition, 0, 0)?;
         if let Some(file) = get_file(handle).filter(|f| f.kind == FileKind::Disk) {
             return Ok(Self { handle, file });
         }
@@ -36,18 +41,25 @@ impl CopyHandle {
         Err(err::ERROR_INVALID_HANDLE)
     }
 
-    fn discard(&self) {
-        let Some(host) = self.file.host_path.as_ref() else {
-            return;
-        };
-        // A progress callback can rename or replace the output path. Only
-        // discard this transfer's file, never a different file at that name.
-        if !self.file.is_protected_native()
-            && matches!((host.symlink_metadata(), self.file.file().metadata()),
-                (Ok(path), Ok(fd)) if same_file(&path, &fd))
+    fn verify_target(&self) -> Result<(), u32> {
+        let denied = err::ERROR_ACCESS_DENIED;
+        let host = self.file.host_path.as_ref().ok_or(denied)?;
+        let info = self.file.file().metadata().map_err(|e| io_err(&e))?;
+        if self.file.is_protected_native()
+            || !host.metadata().is_ok_and(|named| same_file(&named, &info))
         {
-            let _ = std::fs::remove_file(host);
+            return Err(denied);
         }
+        attrs::validate_open_file(self.file.file(), &self.file.win_path, &info)
+    }
+
+    fn remove(self) -> Result<(), u32> {
+        // Release our own sharing reservation, retaining inode identity
+        // across the last handle close. Guest-held duplicates still count.
+        let pin = self.file.file().try_clone().map_err(|e| io_err(&e))?;
+        let guest = self.file.win_path.clone();
+        drop(self);
+        sharing::remove_pinned(&guest, &pin)
     }
 }
 
@@ -69,7 +81,34 @@ struct Options {
     cancel: *const BOOL,
     callback: usize,
     context: usize,
+    legacy: bool,
+    move_source: bool,
     keep_partial: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Progress {
+    callback: usize,
+    context: usize,
+}
+
+impl Progress {
+    pub(super) fn new(callback: LPCVOID, context: LPVOID) -> Self {
+        Self {
+            callback: callback as usize,
+            context: context as usize,
+        }
+    }
+
+    fn options(self, flags: u32) -> Options {
+        Options {
+            callback: self.callback,
+            context: self.context,
+            legacy: true,
+            flags,
+            ..Options::default()
+        }
+    }
 }
 
 // Win64 COPYFILE2_MESSAGE. For the four data transfer notifications the
@@ -87,11 +126,19 @@ struct Message {
 
 impl Options {
     fn poll(&self) -> Result<(), u32> {
-        if !self.cancel.is_null() && unsafe { self.cancel.read_unaligned() } != FALSE {
-            Err(ERROR_REQUEST_ABORTED)
-        } else {
-            Ok(())
+        if self.cancel.is_null() {
+            return Ok(());
         }
+        use crate::kernel32::memory::{guest_io_accessible, read_guest_io_bytes};
+        let mut flag = [0u8; 4];
+        if !guest_io_accessible(self.cancel as usize, flag.len(), false) {
+            return Err(err::ERROR_NOACCESS);
+        }
+        unsafe { read_guest_io_bytes(self.cancel.cast(), &mut flag) }.map_err(errno_to_win32)?;
+        if BOOL::from_le_bytes(flag) != FALSE {
+            return Err(ERROR_REQUEST_ABORTED);
+        }
+        Ok(())
     }
 
     fn notify(
@@ -105,6 +152,12 @@ impl Options {
         if self.callback == 0 {
             return Ok(());
         }
+        // A previous callback can unload the module that supplied it.
+        if (!self.legacy || matches!(kind, 2 | 3))
+            && !crate::kernel32::threadpool::valid_callback(self.callback)
+        {
+            return Err(err::ERROR_INVALID_PARAMETER);
+        }
         let message = Message {
             kind,
             padding: 0,
@@ -114,23 +167,46 @@ impl Options {
             destination,
             values,
         };
-        let action = unsafe {
-            crate::call_guest8(
-                self.callback,
-                std::ptr::addr_of!(message) as u64,
+        let action = if self.legacy {
+            let (total, transferred, reason) = match kind {
+                3 => (values[0], 0, 1),         // CALLBACK_STREAM_SWITCH
+                2 => (values[2], values[5], 0), // CALLBACK_CHUNK_FINISHED
+                _ => return Ok(()),
+            };
+            let args = [
+                total,
+                transferred,
+                total,
+                transferred,
+                1,
+                reason,
+                source as u64,
+                destination as u64,
                 self.context as u64,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ) as u32
+            ];
+            unsafe { crate::call_guest9(self.callback, args) }.ok_or_else(|| {
+                log::warn!("CopyFileEx requires a dispatcher with nine Win64 argument slots");
+                err::ERROR_NOT_SUPPORTED
+            })? as u32
+        } else {
+            unsafe {
+                crate::call_guest8(
+                    self.callback,
+                    std::ptr::addr_of!(message) as u64,
+                    self.context as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ) as u32
+            }
         };
         match action {
             0 => {}
             1 => return Err(ERROR_REQUEST_ABORTED), // CANCEL
-            2 | 4 => {
+            2 | 4 if action == 2 || !self.legacy => {
                 // STOP or PAUSE
                 self.keep_partial = true;
                 return Err(if action == 2 {
@@ -163,7 +239,11 @@ fn transfer(source: &str, destination: &str, mut options: Options) -> Result<(),
         return Err(err::ERROR_INVALID_PARAMETER);
     }
     if flags & (RESTARTABLE | COPY_SYMLINK) != 0 {
+        log::warn!("CopyFile: restart data and link recreation are unsupported ({flags:#x})");
         return Err(err::ERROR_NOT_SUPPORTED);
+    }
+    if options.callback != 0 && !crate::kernel32::threadpool::valid_callback(options.callback) {
+        return Err(err::ERROR_INVALID_PARAMETER);
     }
     options.poll()?;
     let access = if flags & OPEN_SOURCE_FOR_WRITE != 0 {
@@ -205,10 +285,25 @@ fn transfer(source: &str, destination: &str, mut options: Options) -> Result<(),
             }
         }
         let (hs, hd) = (source.handle, target.handle);
+        // A final QUIET callback may still rename the target. Continue
+        // checking the pinned file even after notifications are disabled.
+        let check_destination = options.callback != 0;
         options.notify(3, hs, hd, [total, total, 0, 0, 0, 0])?;
-        if target.file.is_protected_native() {
-            return Err(err::ERROR_ACCESS_DENIED);
-        }
+        target.verify_target()?;
+        // Check known conflicts before truncating an existing destination.
+        // No registry guard may survive a callback or a second file lookup.
+        drop(ranges::access(
+            &source.file,
+            Some(0),
+            total as usize,
+            false,
+        )?);
+        drop(ranges::access(
+            &target.file,
+            Some(0),
+            total.max(dest_info.len()) as usize,
+            true,
+        )?);
         dst.set_len(0).map_err(|e| io_err(&e))?;
         started = true;
         let mut buffer = vec![0u8; CHUNK_SIZE.min(total as usize)];
@@ -218,10 +313,19 @@ fn transfer(source: &str, destination: &str, mut options: Options) -> Result<(),
             let count = (total - transferred).min(CHUNK_SIZE as u64);
             options.notify(1, hs, hd, [chunk, count, total, total, 0, 0])?;
             let bytes = &mut buffer[..count as usize];
-            src.read_exact_at(bytes, transferred)
-                .map_err(|e| io_err(&e))?;
-            dst.write_all_at(bytes, transferred)
-                .map_err(|e| io_err(&e))?;
+            {
+                let _read = ranges::access(&source.file, Some(transferred), bytes.len(), false)?;
+                src.read_exact_at(bytes, transferred)
+                    .map_err(|e| io_err(&e))?;
+            }
+            {
+                if check_destination {
+                    target.verify_target()?;
+                }
+                let _write = ranges::access(&target.file, Some(transferred), bytes.len(), true)?;
+                dst.write_all_at(bytes, transferred)
+                    .map_err(|e| io_err(&e))?;
+            }
             transferred += count;
             options.notify(
                 2,
@@ -231,6 +335,7 @@ fn transfer(source: &str, destination: &str, mut options: Options) -> Result<(),
             )?;
             chunk += 1;
         }
+        target.verify_target()?;
         let mut times = std::fs::FileTimes::new();
         if let Ok(t) = info.modified() {
             times = times.set_modified(t);
@@ -244,13 +349,21 @@ fn transfer(source: &str, destination: &str, mut options: Options) -> Result<(),
             permissions.set_readonly(true);
             dst.set_permissions(permissions).map_err(|e| io_err(&e))?;
         }
+        let src_name = source.file.win_path.rsplit('\\').next().unwrap_or_default();
+        // Darwin can move a file's birth time backwards when restoring
+        // an older modification time. Record the post-copy identity.
+        let copied = dst.metadata().map_err(|e| io_err(&e))?;
+        attrs::remember(&copied, meta_attrs(&info, src_name), destination);
         options.notify(4, hs, hd, [total, transferred, total, transferred, 0, 0])
     })();
     if !options.keep_partial
         && result.is_err()
         && (created || (started && result == Err(ERROR_REQUEST_ABORTED)))
     {
-        target.discard();
+        let _ = target.remove();
+    } else if result.is_ok() && options.move_source {
+        target.verify_target()?;
+        source.remove()?;
     }
     result
 }
@@ -279,38 +392,46 @@ pub(super) fn report(result: Result<(), u32>) -> BOOL {
     }
 }
 
+pub(super) fn move_across(
+    source: &str,
+    destination: &str,
+    exclusive: bool,
+    progress: Progress,
+) -> Result<(), u32> {
+    let mut options = progress.options(u32::from(exclusive));
+    options.move_source = true;
+    transfer(source, destination, options)
+}
+
 pub(super) unsafe fn legacy(
     source: Option<String>,
     destination: Option<String>,
-    progress: *const c_void,
+    progress: Progress,
     cancel: *const BOOL,
     flags: u32,
 ) -> BOOL {
     let (Some(source), Some(destination)) = (source, destination) else {
         return report(Err(err::ERROR_INVALID_PARAMETER));
     };
-    if !progress.is_null() {
-        // LPPROGRESS_ROUTINE takes nine arguments. The guest bridge supports
-        // eight, and dropping the caller's final context pointer is unsafe.
-        log::warn!("CopyFileEx: nine-argument progress callbacks are unsupported");
-        return report(Err(err::ERROR_NOT_SUPPORTED));
-    }
-    report(transfer(
-        &source,
-        &destination,
-        Options {
-            flags,
-            cancel,
-            ..Options::default()
-        },
-    ))
+    let mut options = progress.options(flags);
+    options.cancel = cancel;
+    report(transfer(&source, &destination, options))
 }
 
 pub(super) unsafe fn extended(src: LPCWSTR, dst: LPCWSTR, params: *const c_void) -> HRESULT {
     let mut options = Options::default();
     if !params.is_null() {
-        // Read fields separately. The guest's Win64 structure may be odd.
-        let p = params.cast::<u8>();
+        // Snapshot the complete packed parameter block before resolving
+        // either path. A guest callback may change its contents later.
+        use crate::kernel32::memory::{guest_io_accessible, read_guest_io_bytes};
+        let mut block = [0u8; 32];
+        if !guest_io_accessible(params as usize, block.len(), false)
+            || read_guest_io_bytes(params.cast(), &mut block).is_err()
+        {
+            set_err(err::ERROR_NOACCESS);
+            return (0x8007_0000 | err::ERROR_NOACCESS) as HRESULT;
+        }
+        let p = block.as_ptr();
         if p.cast::<u32>().read_unaligned() < 32 {
             set_err(err::ERROR_INVALID_PARAMETER);
             return E_INVALIDARG;
@@ -383,6 +504,257 @@ pub(super) fn replace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct LegacyTrace {
+        calls: Vec<[u64; 6]>,
+        action: u32,
+        cancel: *mut BOOL,
+        replace: Option<(PathBuf, PathBuf)>,
+        bad: bool,
+    }
+
+    unsafe extern "win64" fn legacy_progress(
+        size: u64,
+        transferred: u64,
+        stream_size: u64,
+        stream_bytes: u64,
+        stream: u64,
+        reason: u64,
+        source: u64,
+        destination: u64,
+        data: u64,
+    ) -> u64 {
+        let trace = &mut *(data as *mut LegacyTrace);
+        trace
+            .calls
+            .push([size, transferred, stream_size, stream_bytes, stream, reason]);
+        trace.bad |= source == destination
+            || get_file(source as HANDLE).is_none()
+            || get_file(destination as HANDLE).is_none();
+        if reason != 0 {
+            return 0;
+        }
+        if !trace.cancel.is_null() {
+            trace.cancel.write_unaligned(TRUE);
+        }
+        if let Some((old, new)) = trace.replace.take() {
+            trace.bad |= std::fs::rename(&old, &new)
+                .and_then(|()| std::fs::write(&old, b"replacement"))
+                .is_err();
+        }
+        0xaabb_ccdd_0000_0000 | u64::from(trace.action)
+    }
+
+    #[test]
+    fn nine_slot_progress_callbacks_count_real_chunks_and_distinguish_cancel_stop_quiet() {
+        let _dispatcher = crate::tests::install_test_guest_dispatcher(None);
+        let _xmm = crate::tests::install_test_guest_xmm_dispatcher(None);
+        let dir = std::env::temp_dir().join(format!("port-copy-legacy-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _mount = path::tests::scoped_mount_for_test(r"Q:\legacy-progress", &dir);
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let buf = vec![0x51u8; CHUNK_SIZE + 11];
+        std::fs::write(&source, &buf).unwrap();
+        let src = to_wide_z(r"Q:\legacy-progress\source");
+        let dst = to_wide_z(r"Q:\legacy-progress\target");
+        let null = std::ptr::null_mut();
+        let callback = legacy_progress as *const () as LPCVOID;
+        unsafe {
+            for flags in [RESTARTABLE, COPY_SYMLINK] {
+                assert_eq!(
+                    CopyFileExW(
+                        src.as_ptr(),
+                        dst.as_ptr(),
+                        null,
+                        null,
+                        std::ptr::null_mut(),
+                        flags
+                    ),
+                    FALSE
+                );
+                assert_eq!(teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            }
+            assert_eq!(
+                CopyFileExW(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    1usize as LPCVOID,
+                    null,
+                    std::ptr::null_mut(),
+                    0
+                ),
+                FALSE
+            );
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                CopyFileExW(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    null,
+                    null,
+                    1usize as *mut BOOL,
+                    0
+                ),
+                FALSE
+            );
+            assert_eq!(teb::last_error(), err::ERROR_NOACCESS);
+            assert!(!target.exists());
+            let total = buf.len() as u64;
+            let part = CHUNK_SIZE as u64;
+            let mut trace = LegacyTrace::default();
+            let context = std::ptr::addr_of_mut!(trace).cast();
+            for action in [0, 1, 2, 3] {
+                trace = LegacyTrace {
+                    action,
+                    ..LegacyTrace::default()
+                };
+                let ok = CopyFileExW(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    callback,
+                    context,
+                    std::ptr::null_mut(),
+                    FAIL_IF_EXISTS,
+                );
+                if matches!(action, 1 | 2) {
+                    assert_eq!(ok, FALSE);
+                    assert_eq!(teb::last_error(), ERROR_REQUEST_ABORTED);
+                } else {
+                    assert_eq!(ok, TRUE);
+                }
+                assert!(!trace.bad);
+                assert_eq!(trace.calls[0], [total, 0, total, 0, 1, 1]);
+                assert_eq!(trace.calls[1], [total, part, total, part, 1, 0]);
+                assert_eq!(trace.calls.len(), if action == 0 { 3 } else { 2 });
+                if action == 0 {
+                    assert_eq!(trace.calls[2], [total, total, total, total, 1, 0]);
+                }
+                if action == 1 {
+                    assert!(!target.exists());
+                } else {
+                    assert_eq!(
+                        std::fs::read(&target).unwrap(),
+                        if action == 2 {
+                            &buf[..CHUNK_SIZE]
+                        } else {
+                            &buf[..]
+                        }
+                    );
+                    std::fs::remove_file(&target).unwrap();
+                }
+            }
+            let mut raw = [0u8; 6];
+            raw[0] = 0x7e;
+            raw[5] = 0x7e;
+            let flag = raw.as_mut_ptr().add(1).cast::<BOOL>();
+            trace = LegacyTrace {
+                cancel: flag,
+                ..LegacyTrace::default()
+            };
+            assert_eq!(
+                CopyFileExA(
+                    b"Q:\\legacy-progress\\source\0".as_ptr(),
+                    b"Q:\\legacy-progress\\target\0".as_ptr(),
+                    callback,
+                    context,
+                    flag,
+                    0
+                ),
+                FALSE
+            );
+            assert_eq!(
+                (teb::last_error(), trace.calls.len()),
+                (ERROR_REQUEST_ABORTED, 2)
+            );
+            assert_eq!((raw[0], raw[5], flag.read_unaligned()), (0x7e, 0x7e, TRUE));
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(&source).unwrap(), buf);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn copy_callbacks_cannot_unlink_replacements_or_truncate_locked_files() {
+        let _dispatcher = crate::tests::install_test_guest_dispatcher(None);
+        let _xmm = crate::tests::install_test_guest_xmm_dispatcher(None);
+        let dir = std::env::temp_dir().join(format!("port-copy-pinned-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _mount = path::tests::scoped_mount_for_test(r"Q:\pinned-copy", &dir);
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src = r"Q:\pinned-copy\source";
+        let dst = r"Q:\pinned-copy\target";
+        let buf = b"input contents";
+        std::fs::write(&source, buf).unwrap();
+        std::fs::write(&target, b"keep").unwrap();
+        unsafe {
+            for locked in [src, dst] {
+                let h = create_file(locked, GENERIC_READ, OPEN_EXISTING, 0).unwrap();
+                assert_eq!(LockFile(h, 0, 0, 1, 0), TRUE);
+                assert_eq!(plain(src, dst, false), Err(ranges::VIOLATION));
+                assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+                assert!(handles::close(h));
+            }
+            std::fs::remove_file(&target).unwrap();
+            let mut trace = LegacyTrace {
+                action: 1,
+                replace: Some((target.clone(), dir.join("moved-target"))),
+                ..LegacyTrace::default()
+            };
+            let cb = Progress::new(
+                legacy_progress as *const () as LPCVOID,
+                std::ptr::addr_of_mut!(trace).cast(),
+            );
+            assert_eq!(move_across(src, dst, true, cb), Err(ERROR_REQUEST_ABORTED));
+            assert!(!trace.bad);
+            assert_eq!(std::fs::read(&source).unwrap(), buf);
+            assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+            assert_eq!(std::fs::read(dir.join("moved-target")).unwrap(), buf);
+            std::fs::remove_file(&target).unwrap();
+            // QUIET suppresses further callbacks, but cannot permit
+            // another chunk to be written after a target substitution.
+            let moved = dir.join("quiet-target");
+            let data = vec![0x4cu8; CHUNK_SIZE + 7];
+            std::fs::write(&source, &data).unwrap();
+            trace = LegacyTrace {
+                action: 3,
+                replace: Some((target.clone(), moved.clone())),
+                ..LegacyTrace::default()
+            };
+            assert_eq!(
+                move_across(src, dst, true, cb),
+                Err(err::ERROR_ACCESS_DENIED)
+            );
+            assert!(!trace.bad);
+            assert_eq!(trace.calls.len(), 2);
+            assert_eq!(std::fs::read(&source).unwrap(), data);
+            assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+            assert_eq!(std::fs::metadata(moved).unwrap().len(), CHUNK_SIZE as u64);
+            std::fs::remove_file(&target).unwrap();
+            std::fs::write(&source, buf).unwrap();
+            trace = LegacyTrace {
+                replace: Some((source.clone(), dir.join("moved-source"))),
+                ..LegacyTrace::default()
+            };
+            assert_eq!(
+                move_across(src, dst, true, cb),
+                Err(err::ERROR_ACCESS_DENIED)
+            );
+            assert!(!trace.bad);
+            assert_eq!(std::fs::read(&source).unwrap(), b"replacement");
+            assert_eq!(std::fs::read(&target).unwrap(), buf);
+            assert_eq!(std::fs::read(dir.join("moved-source")).unwrap(), buf);
+            std::fs::remove_file(&target).unwrap();
+            trace = LegacyTrace::default();
+            assert_eq!(move_across(src, dst, true, cb), Ok(()));
+            assert_eq!(trace.calls.len(), 2);
+            assert!(!source.exists());
+            assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[derive(Default)]
     struct Trace {

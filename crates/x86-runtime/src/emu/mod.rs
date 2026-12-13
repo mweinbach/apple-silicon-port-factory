@@ -99,6 +99,8 @@ pub use dispatch::{
     unregistered_host_refusal_count, BridgeCallCounters, StrictHostThunkGuard,
 };
 pub(crate) use dispatch::refuse_unregistered_host_text;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use dispatch::take_host_xmm_out;
 #[cfg(target_arch = "aarch64")]
 pub use dispatch::port_static_aot_host_xfer;
 #[cfg(target_arch = "aarch64")]

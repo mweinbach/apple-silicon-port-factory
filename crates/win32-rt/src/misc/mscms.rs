@@ -19,6 +19,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod matrix;
+mod postscript;
+pub(super) use self::matrix::GdiMapper;
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -2423,7 +2427,43 @@ pub unsafe extern "win64" fn EnumColorProfilesA(
     TRUE
 }
 
+pub unsafe extern "win64" fn GetPS2ColorRenderingDictionary(
+    profile: HANDLE,
+    intent: u32,
+    buffer: *mut u8,
+    size: *mut u32,
+    binary: *mut BOOL,
+) -> BOOL {
+    postscript::request(profile, intent, postscript::Operand::Dictionary, buffer, size, binary)
+}
+
+pub unsafe extern "win64" fn GetPS2ColorRenderingIntent(
+    profile: HANDLE,
+    intent: u32,
+    buffer: *mut u8,
+    size: *mut u32,
+) -> BOOL {
+    postscript::request(
+        profile, intent, postscript::Operand::Intent, buffer, size, std::ptr::null_mut(),
+    )
+}
+
+pub unsafe extern "win64" fn GetPS2ColorSpaceArray(
+    profile: HANDLE,
+    intent: u32,
+    kind: u32,
+    buffer: *mut u8,
+    size: *mut u32,
+    binary: *mut BOOL,
+) -> BOOL {
+    postscript::request(profile, intent, postscript::Operand::Space(kind), buffer, size, binary)
+}
+
 fn model_from_log_color_space(pfx: &LogColorSpacePrefix) -> ParsedColorModel {
+    calibrated_rgb(pfx).unwrap_or_else(ParsedColorModel::srgb_default)
+}
+
+fn calibrated_rgb(pfx: &LogColorSpacePrefix) -> Option<ParsedColorModel> {
     if pfx.lcs_cs_type == LCS_CALIBRATED_RGB {
         let f230 = |v: i32| -> f64 { v as f64 / ((1u32 << 30) as f64) };
         let r = [f230(pfx.red.x), f230(pfx.red.y), f230(pfx.red.z)];
@@ -2442,7 +2482,7 @@ fn model_from_log_color_space(pfx: &LogColorSpacePrefix) -> ParsedColorModel {
                     Some(ToneCurve::Gamma(raw as f64 / 65536.0))
                 }
             };
-            return ParsedColorModel {
+            return Some(ParsedColorModel {
                 data_space: SPACE_RGB,
                 to_xyz,
                 from_xyz,
@@ -2450,10 +2490,10 @@ fn model_from_log_color_space(pfx: &LogColorSpacePrefix) -> ParsedColorModel {
                 trc_g: gamma(pfx.gamma_green),
                 trc_b: gamma(pfx.gamma_blue),
                 trc_k: None,
-            };
+            });
         }
     }
-    ParsedColorModel::srgb_default()
+    None
 }
 
 pub unsafe extern "win64" fn CreateColorTransformW(

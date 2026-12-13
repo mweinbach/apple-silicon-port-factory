@@ -14,6 +14,14 @@ mod convert;
 mod factory;
 mod objects;
 
+// Share CPU image codecs with D3DX in-memory saves and GDI+ bitmap storage.
+pub(super) use abi::{
+    GUID_WICPixelFormat1bppIndexed, GUID_WICPixelFormat4bppIndexed,
+    GUID_WICPixelFormat8bppIndexed, GUID_WICPixelFormat16bppBGR555, GUID_WICPixelFormat24bppBGR,
+    GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat48bppRGB,
+    GUID_WICPixelFormat64bppRGBA,
+};
+pub(super) use codecs::{decode_bmp, decode_ico_frame, decode_png, encode_bmp, encode_jpeg, encode_png};
 use abi::*;
 use crate::com::{com_call_add_ref, com_call_release, read_guid, write_guid, write_null_out, Guid};
 use crate::strings::from_wide;
@@ -1702,6 +1710,60 @@ mod tests {
     }
 
     #[test]
+    fn png_encoder_keeps_rgb48_words_through_wic_stream_and_frame_negotiation() {
+        unsafe {
+            let fac = make_factory();
+            let mut memory = [0u8; 512];
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(IWICImagingFactory_CreateStream_Proxy(fac, &mut stream), S_OK);
+            assert_eq!(IWICStream_InitializeFromMemory_Proxy(stream, memory.as_mut_ptr(), 512), S_OK);
+            let mut encoder = std::ptr::null_mut();
+            assert_eq!(
+                IWICImagingFactory_CreateEncoder_Proxy(fac, &GUID_ContainerFormatPng, std::ptr::null(), &mut encoder),
+                S_OK
+            );
+            assert_eq!(IWICBitmapEncoder_Initialize_Proxy(encoder, stream, 2), S_OK);
+            let mut frame = std::ptr::null_mut();
+            assert_eq!(IWICBitmapEncoder_CreateNewFrame_Proxy(encoder, &mut frame, std::ptr::null_mut()), S_OK);
+            assert_eq!(IWICBitmapFrameEncode_Initialize_Proxy(frame, std::ptr::null_mut()), S_OK);
+            assert_eq!(IWICBitmapFrameEncode_SetSize_Proxy(frame, 1, 2), S_OK);
+            let mut format = GUID_WICPixelFormat48bppRGB;
+            assert_eq!(call_slot_n(frame, 6, &[&mut format as *mut Guid as u64]), S_OK);
+            assert_eq!(format, GUID_WICPixelFormat48bppRGB);
+            // Two rows with one padding word. The final row needs no padding.
+            let raw = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xde, 0xad,
+                       0xcd, 0xef, 0xff, 0, 1, 0x80];
+            let write = |size| call_slot_n(frame, 10, &[2, 8, size, raw.as_ptr() as u64]);
+            assert_eq!(write(13), WINCODEC_ERR_INSUFFICIENTBUFFER);
+            assert_eq!(write(14), S_OK);
+            assert_eq!(IWICBitmapFrameEncode_Commit_Proxy(frame), S_OK);
+            assert_eq!(IWICBitmapEncoder_Commit_Proxy(encoder), S_OK);
+            assert_eq!(&memory[24..26], &[16, 2]);
+
+            let mut decoder = std::ptr::null_mut();
+            assert_eq!(
+                IWICImagingFactory_CreateDecoderFromStream_Proxy(fac, stream, std::ptr::null(), 1, &mut decoder),
+                S_OK
+            );
+            let mut result = std::ptr::null_mut();
+            assert_eq!(IWICBitmapDecoder_GetFrame_Proxy(decoder, 0, &mut result), S_OK);
+            let mut decoded_format = GUID_WICPixelFormat32bppBGRA;
+            assert_eq!(IWICBitmapSource_GetPixelFormat_Proxy(result, &mut decoded_format), S_OK);
+            assert_eq!(decoded_format, GUID_WICPixelFormat48bppRGB);
+            let mut decoded = [0u8; 12];
+            assert_eq!(
+                IWICBitmapSource_CopyPixels_Proxy(result, std::ptr::null(), 6, 12, decoded.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(&decoded[..6], &raw[..6]);
+            assert_eq!(&decoded[6..], &raw[8..]);
+            for object in [result, decoder, frame, encoder, stream, fac] {
+                com_call_release(object);
+            }
+        }
+    }
+
+    #[test]
     fn png_encode_and_decode_roundtrip_rgba_gray_and_indexed() {
         unsafe {
             let fac = make_factory();
@@ -1833,6 +1895,21 @@ mod tests {
             ico.extend_from_slice(&(off1 as u32).to_le_bytes());
             ico.extend_from_slice(&dib);
             ico.extend_from_slice(&png_blob);
+
+            // Only the requested payload is expanded for GDI+'s frame selection.
+            // The WIC container decoder must still reject any invalid frame.
+            let (second, count) = codecs::decode_ico_frame(&ico, 1).unwrap();
+            assert_eq!((second.width, second.height, count), (2, 2, 2));
+            assert_eq!(second.pixels, png_bgra);
+            assert!(matches!(codecs::decode_ico_frame(&ico, 2), Err(WINCODEC_ERR_FRAMEMISSING)));
+            assert!(matches!(codecs::decode_ico_frame(&ico[..37], 0), Err(WINCODEC_ERR_BADHEADER)));
+            for offset in [0, 6, 37, u32::MAX] {
+                let mut bad = ico.clone();
+                bad[18..22].copy_from_slice(&offset.to_le_bytes());
+                assert!(matches!(codecs::decode_ico_frame(&bad, 0), Err(WINCODEC_ERR_BADSTREAMDATA)));
+                assert_eq!(codecs::decode_ico_frame(&bad, 1).unwrap().0.pixels, png_bgra);
+                assert!(matches!(codecs::decode_ico(&bad), Err(WINCODEC_ERR_BADSTREAMDATA)));
+            }
 
             let fac = make_factory();
             let mut stream: *mut c_void = std::ptr::null_mut();

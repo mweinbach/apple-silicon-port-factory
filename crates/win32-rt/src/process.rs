@@ -462,6 +462,7 @@ pub fn replace_env(mut vars: Vec<(String, String)>) {
     *ENV.lock().unwrap() = vars;
     ENV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     ENV_INIT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    crate::ucrt::runtime::init_environment_exports();
 }
 
 /// Length-prefixed serialization of `(key, value)` pairs for passing a Windows
@@ -538,6 +539,8 @@ pub fn merge_manifest_args(cmdline: &str) -> String {
 pub fn init(mut cfg: ProcessConfig) {
     cfg.cmdline = merge_manifest_args(&cfg.cmdline);
     let _ = CONFIG.set(cfg);
+    // Static CRT data imports may be read before the first CRT function call.
+    crate::ucrt::runtime::init_data_exports();
     // Begin an NSProcessInfo latency-critical activity so macOS/iOS does not apply App Nap,
     // aggressive timer coalescing, or background E-core throttling to the running game.
     begin_latency_critical_activity();
@@ -869,6 +872,7 @@ pub fn init_env(extra: &[(String, String)]) {
     *ENV.lock().unwrap() = vars;
     ENV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     ENV_INIT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    crate::ucrt::runtime::init_environment_exports();
 }
 
 // Keep environment name comparisons in sync with ntdll's counted

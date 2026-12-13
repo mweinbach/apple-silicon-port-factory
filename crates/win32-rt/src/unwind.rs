@@ -229,8 +229,11 @@ unsafe extern "C" {
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(never)]
 pub unsafe extern "win64" fn RtlCaptureContext(ctx: *mut Context) {
-    // Called directly by guest code: the calling guest frame's context.
-    if guest_caller_context(RtlCaptureContext as *const () as usize, &mut *ctx).is_some() {
+    // Both guest and host paths fill an aligned local before copying into
+    // the caller's output. A capture buffer can begin at an odd guest address.
+    let mut captured = Context::zeroed();
+    if guest_caller_context(RtlCaptureContext as *const () as usize, &mut captured).is_some() {
+        ctx.write_unaligned(captured);
         return;
     }
     let mut fp: u64 = 0;
@@ -263,25 +266,25 @@ pub unsafe extern "win64" fn RtlCaptureContext(ctx: *mut Context) {
     {
         let _ = (&mut nv, &mut fp, &mut lr, &mut sp);
     }
-    *ctx = Context::zeroed();
-    (*ctx).context_flags = 0x10000F;
-    (*ctx).mx_csr = 0x1F80;
+    captured.context_flags = 0x10000F;
+    captured.mx_csr = 0x1F80;
     for (i, v) in nv.iter().enumerate() {
-        (*ctx).vector_register[i / 2][i % 2] = *v;
+        captured.vector_register[i / 2][i % 2] = *v;
     }
     // Note: in this non-naked function on aarch64, x29 points at our frame
     // record `[caller_fp, caller_lr]`, so caller_fp is `[fp]` and caller_lr is `[fp + 8]`.
     if fp != 0 && (fp & 7) == 0 {
         let caller_fp = std::ptr::read_unaligned(fp as *const u64);
         let caller_lr = std::ptr::read_unaligned((fp + 8) as *const u64);
-        (*ctx).gpr[RBP] = caller_fp;
-        (*ctx).rip = if caller_lr != 0 { caller_lr } else { lr };
-        (*ctx).gpr[RSP] = fp + 16;
+        captured.gpr[RBP] = caller_fp;
+        captured.rip = if caller_lr != 0 { caller_lr } else { lr };
+        captured.gpr[RSP] = fp + 16;
     } else {
-        (*ctx).gpr[RBP] = fp;
-        (*ctx).gpr[RSP] = sp;
-        (*ctx).rip = lr;
+        captured.gpr[RBP] = fp;
+        captured.gpr[RSP] = sp;
+        captured.rip = lr;
     }
+    ctx.write_unaligned(captured);
 }
 
 /// Load every register from `ctx` and jump to `ctx.rip`. `ctx` must not live
@@ -381,6 +384,7 @@ pub unsafe extern "win64" fn RtlRestoreContext(ctx: *mut Context, rec: *mut Exce
 
 /// Returns whether the innermost EH record is an emulated region whose in-flight host callout
 /// matches one of `caller_fns`.
+#[cfg(not(target_arch = "x86_64"))]
 pub(crate) unsafe fn has_guest_callout_for(caller_fns: &[usize]) -> bool {
     let Some(h) = eh_hooks() else {
         return false;
@@ -807,7 +811,9 @@ pub unsafe extern "win64" fn RtlLookupFunctionEntry(pc: u64, base: *mut u64, _hi
 
 pub unsafe extern "win64" fn RtlPcToFileHeader(pc: *const c_void, base: *mut *mut c_void) -> *mut c_void {
     let b = crate::try_loader().and_then(|l| l.module_from_address(pc as usize)).unwrap_or(0);
-    *base = b as *mut c_void;
+    if !base.is_null() {
+        base.write_unaligned(b as *mut c_void);
+    }
     b as *mut c_void
 }
 
@@ -1377,7 +1383,9 @@ pub unsafe fn virtual_unwind(
     let mut last_info: u64;
     let mut handler_data_addr: u64;
     loop {
-        let f = &*func;
+        // Both the first entry and a chained RUNTIME_FUNCTION may be
+        // unaligned in guest memory. Borrow the aligned copy for epilog checks.
+        let f = &func.read_unaligned();
         let info = base + f.unwind_rva as u64;
         last_info = info;
         let ver_flags: u8 = rd(info);
@@ -1487,12 +1495,21 @@ pub unsafe extern "win64" fn RtlVirtualUnwind(
     establisher: *mut u64,
     _ctx_ptrs: *mut c_void,
 ) -> *const c_void {
-    let (h, d, f) = virtual_unwind(handler_type, base, pc, func, &mut *ctx);
+    // The guest can supply a CONTEXT at any byte offset. Keep the
+    // aligned hot path, and never form a Rust reference to unaligned data.
+    let (h, d, f) = if ctx.is_aligned() {
+        virtual_unwind(handler_type, base, pc, func, &mut *ctx)
+    } else {
+        let mut copy = ctx.read_unaligned();
+        let result = virtual_unwind(handler_type, base, pc, func, &mut copy);
+        ctx.write_unaligned(copy);
+        result
+    };
     if !establisher.is_null() {
-        *establisher = f;
+        establisher.write_unaligned(f);
     }
     if !handler_data.is_null() {
-        *handler_data = d as *mut c_void;
+        handler_data.write_unaligned(d as *mut c_void);
     }
     h.map_or(std::ptr::null(), |h| h as *const c_void)
 }
@@ -2112,7 +2129,7 @@ pub unsafe fn resume_at(ctx: &Context, cur: Cur) -> ! {
 /// The calling guest frame's context if the innermost record is an emulated region whose
 /// in-flight host call is `host_fn` (i.e. guest code called `host_fn` directly), with its
 /// cursor; else `None`.
-unsafe fn guest_caller_context(host_fn: usize, ctx: &mut Context) -> Option<Cur> {
+pub(crate) unsafe fn guest_caller_context(host_fn: usize, ctx: &mut Context) -> Option<Cur> {
     let h = eh_hooks()?;
     let head = (h.head)();
     if head.is_null() || (*head).kind != EH_EMU_ENTRY || (h.callout_fn)(head) != host_fn {
@@ -2690,6 +2707,26 @@ pub(crate) unsafe fn raise_export_exception(
     code: u32,
     info: &[u64],
 ) {
+    raise_export_exception_with_flags(host, dll, name, code, 0, info);
+}
+
+fn export_exception_record(code: u32, address: u64, flags: u32, info: &[u64]) -> ExceptionRecord {
+    let mut record = guest_exception_record(code, address, info);
+    record.flags = flags & EXCEPTION_NONCONTINUABLE;
+    record
+}
+
+/// Like RaiseException, accept only the noncontinuable flag from the raiser.
+/// Keep the guest-callout check even for noncontinuable failures. A host
+/// caller has no guest handler chain through which to deliver the exception.
+pub(crate) unsafe fn raise_export_exception_with_flags(
+    host: usize,
+    dll: &str,
+    name: &str,
+    code: u32,
+    flags: u32,
+    info: &[u64],
+) {
     let mut caller = Context::zeroed();
     let Some(cursor) = guest_caller_context(host, &mut caller) else {
         log::warn!("unavailable guest callout for {dll}!{name} ({code:#x})");
@@ -2700,7 +2737,7 @@ pub(crate) unsafe fn raise_export_exception(
         loader.get_proc_address(module, crate::ProcName::Name(name))
     });
     let address = pc.map_or(caller.rip, |entry| entry as u64);
-    let mut record = guest_exception_record(code, address, info);
+    let mut record = export_exception_record(code, address, flags, info);
     dispatch_exception_at(&mut record, &mut caller, cursor);
 }
 
@@ -3148,7 +3185,7 @@ unsafe extern "win64" fn raise_exception_impl(ctx: *mut Context, cur: usize) -> 
 context_capturing_export!(RtlUnwindEx => rtl_unwind_ex_impl);
 context_capturing_export!(RtlUnwind => rtl_unwind_impl);
 
-unsafe extern "win64" fn rtl_unwind_impl(ctx: *mut Context, cur: usize) -> u64 {
+pub(crate) unsafe extern "win64" fn rtl_unwind_impl(ctx: *mut Context, cur: usize) -> u64 {
     // RtlUnwind(TargetFrame, TargetIp, ExceptionRecord, ReturnValue)
     let c = &*ctx;
     let mut scratch = Context::zeroed();
@@ -3445,12 +3482,12 @@ unsafe extern "win64" fn capture_backtrace_impl(ctx: *mut Context, cur: usize) -
     let mut n = 0;
     let mut h = 0u32;
     for (i, pc) in frames.into_iter().skip(skip).take(count).enumerate() {
-        *out.add(i) = pc;
+        out.add(i).write_unaligned(pc);
         h = h.wrapping_add(pc as u32);
         n += 1;
     }
     if !hash.is_null() {
-        *hash = h;
+        hash.write_unaligned(h);
     }
     n as u64
 }
@@ -3467,6 +3504,129 @@ pub unsafe extern "win64" fn dispatch_hardware_exception(rec: *mut ExceptionReco
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn rtl_capture_context_accepts_an_unaligned_guest_result() {
+        #[repr(align(16))]
+        struct Capture([u8; CONTEXT_SIZE + 2]);
+
+        unsafe {
+            let mut raw = Capture([0xa5; CONTEXT_SIZE + 2]);
+            let out = raw.0.as_mut_ptr().add(1).cast::<Context>();
+            RtlCaptureContext(out);
+            let context = out.read_unaligned();
+            assert_eq!(context.context_flags, 0x10000f);
+            assert_eq!(context.mx_csr, 0x1f80);
+            assert_ne!(context.rip, 0);
+            assert_ne!(context.rsp(), 0);
+            assert_eq!([raw.0[0], raw.0[CONTEXT_SIZE + 1]], [0xa5; 2]);
+        }
+    }
+
+    #[test]
+    fn capture_stack_backtrace_writes_odd_frame_and_hash_slots() {
+        #[repr(align(8))]
+        struct Storage([u8; 14]);
+
+        unsafe {
+            let mut image = [0x90u8; 96];
+            image[80..84].copy_from_slice(&[1, 0, 0, 0]);
+            let base = image.as_ptr() as u64;
+            let entry = RuntimeFunction { begin_rva: 0, end_rva: 64, unwind_rva: 80 };
+            let stack = [0u64; 2];
+            let mut storage = Storage([0xab; 14]);
+            let out = storage.0.as_mut_ptr().add(1);
+            let mut ctx = Context::zeroed();
+            ctx.rip = base + 11;
+            ctx.gpr[RSP] = stack.as_ptr() as u64;
+            ctx.gpr[RDX] = 1;
+            ctx.gpr[R8] = out as u64;
+            ctx.gpr[R9] = out.add(8) as u64;
+            assert_eq!(RtlAddFunctionTable(&entry, 1, base), 1);
+            let captured = capture_backtrace_impl(&mut ctx, 0);
+            assert_eq!(RtlDeleteFunctionTable(&entry), 1);
+            assert_eq!(captured, 1);
+            assert_eq!(storage.0[1..9], ctx.rip.to_le_bytes());
+            assert_eq!(storage.0[9..13], (ctx.rip as u32).to_le_bytes());
+            assert_eq!([storage.0[0], storage.0[13]], [0xab; 2]);
+        }
+    }
+
+    #[test]
+    fn rtl_pc_to_file_header_clears_unaligned_output_on_unknown_pc() {
+        #[repr(align(8))]
+        struct Buffer([u8; 10]);
+
+        unsafe {
+            let mut bytes = Buffer([0xa5; 10]);
+            let slot = bytes.0.as_mut_ptr().add(1).cast::<*mut c_void>();
+            assert!(RtlPcToFileHeader(std::ptr::null(), slot).is_null());
+            assert!(slot.read_unaligned().is_null());
+            assert_eq!([bytes.0[0], bytes.0[9]], [0xa5; 2]);
+        }
+    }
+
+    #[test]
+    fn rtl_virtual_unwind_handles_unaligned_context_chained_functions_and_results() {
+        #[repr(align(16))]
+        struct Storage<const N: usize>([u8; N]);
+
+        unsafe {
+            let mut image = Storage([0x90u8; 64]);
+            let base = image.0.as_ptr() as u64;
+            let mut first = Storage([0u8; 16]);
+            let func = first.0.as_mut_ptr().add(1).cast::<RuntimeFunction>();
+            func.write_unaligned(RuntimeFunction { begin_rva: 1, end_rva: 16, unwind_rva: 17 });
+            // Version 1, chain to a second unaligned function entry, then
+            // recover its exception handler with no unwind codes.
+            image.0[17..21].copy_from_slice(&[0x21, 0, 0, 0]);
+            image.0.as_mut_ptr().add(21).cast::<RuntimeFunction>().write_unaligned(
+                RuntimeFunction { begin_rva: 1, end_rva: 16, unwind_rva: 37 },
+            );
+            image.0[37..41].copy_from_slice(&[9, 0, 0, 0]);
+            image.0[41..45].copy_from_slice(&48u32.to_le_bytes());
+
+            let mut stack = Storage([0u8; 10]);
+            let rsp = stack.0.as_mut_ptr().add(1).cast::<u64>();
+            rsp.write_unaligned(0x1234_5678_9abc_def0);
+            let mut raw = Storage([0xa5u8; CONTEXT_SIZE + 2]);
+            let guest = raw.0.as_mut_ptr().add(1).cast::<Context>();
+            let mut context = Context::zeroed();
+            context.rip = base + 8;
+            context.gpr[RSP] = rsp as u64;
+            context.gpr[RBX] = 0xabcd;
+            guest.write_unaligned(context);
+
+            let mut out = Storage([0x5au8; 18]);
+            let data = out.0.as_mut_ptr().add(1).cast::<*mut c_void>();
+            let frame = out.0.as_mut_ptr().add(9).cast::<u64>();
+            let handler = RtlVirtualUnwind(
+                UNW_FLAG_EHANDLER, base, context.rip, func, guest, data, frame, std::ptr::null_mut(),
+            );
+            assert_eq!(handler as u64, base + 48);
+            assert_eq!(data.read_unaligned() as u64, base + 45);
+            assert_eq!(frame.read_unaligned(), rsp as u64);
+            let after = guest.read_unaligned();
+            assert_eq!(after.rip, 0x1234_5678_9abc_def0);
+            assert_eq!(after.gpr[RSP], rsp as u64 + 8);
+            assert_eq!(after.gpr[RBX], 0xabcd);
+            assert_eq!([raw.0[0], raw.0[CONTEXT_SIZE + 1]], [0xa5; 2]);
+            assert_eq!([out.0[0], out.0[17]], [0x5a; 2]);
+        }
+    }
+
+    #[test]
+    fn export_exception_preserves_parameters_and_only_the_raise_flag() {
+        let info = [0x1234_5678_9abc_def0, 0xfffd];
+        let rec = export_exception_record(0x8000_0100, 0x1200, u32::MAX, &info);
+        assert_eq!(rec.code, 0x8000_0100);
+        assert_eq!(rec.address as usize, 0x1200);
+        assert_eq!(rec.flags, EXCEPTION_NONCONTINUABLE);
+        assert_eq!(rec.number_parameters, 2);
+        assert_eq!(&rec.information[..2], &info);
+        assert_eq!(export_exception_record(0x8000_0100, 0, 0, &info).flags, 0);
+    }
 
     #[test]
     fn rtl_install_function_table_callback_lookup_delete_out_of_range_and_reentry() {

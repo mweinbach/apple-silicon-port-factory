@@ -4,7 +4,7 @@
 //! Cursor hotspots live in each file entry, outside the DIB/PNG payload.
 
 use super::*;
-use crate::kernel32::{file, memory::inaccessible, threads::CloseHandle};
+use crate::kernel32::{file, threads::CloseHandle};
 use crate::types::err;
 
 const LR_LOADFROMFILE: u32 = 0x10;
@@ -17,50 +17,8 @@ pub unsafe extern "win64" fn LoadCursorFromFileA(name: LPCSTR) -> usize {
     LoadImageA(NULL, name, 2, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
 }
 
-/// Capture an unaligned guest string before opening a file. Probe each guest
-/// page before touching it, including the second byte of a straddling WCHAR.
-unsafe fn file_name(name: *const u8, ansi: bool) -> Option<String> {
-    let start = name as usize;
-    if start <= u16::MAX as usize {
-        return None;
-    }
-    let width = if ansi { 1 } else { 2 };
-    let limit = crate::heap::size(name.cast_mut().cast()).unwrap_or(usize::MAX);
-    let mut checked = start;
-    let mut units = Vec::new();
-    for i in 0..32768usize {
-        let offset = i * width;
-        if offset + width > limit {
-            return None;
-        }
-        let address = start.checked_add(offset)?;
-        let end = address.checked_add(width)?;
-        if end > checked {
-            let span = (4096 - (address & 4095)).max(width).min(limit - offset);
-            checked = address.checked_add(span)?;
-            if inaccessible(address, span, false).is_some() {
-                return None;
-            }
-        }
-        let unit = if ansi {
-            *name.add(offset) as u16
-        } else {
-            name.add(offset).cast::<u16>().read_unaligned()
-        };
-        if unit == 0 {
-            if units.is_empty() {
-                return None;
-            }
-            return if ansi {
-                let bytes = units.into_iter().map(|c| c as u8).collect::<Vec<_>>();
-                Some(String::from_utf8_lossy(&bytes).into_owned())
-            } else {
-                String::from_utf16(&units).ok()
-            };
-        }
-        units.push(unit);
-    }
-    None
+pub(super) unsafe fn file_name(name: *const u8, ansi: bool) -> Option<String> {
+    crate::user32::guest::text(name, ansi, 32768).filter(|s| !s.is_empty())
 }
 
 unsafe fn contents(name: &str) -> Result<Vec<u8>, u32> {
@@ -107,7 +65,14 @@ fn dword(bytes: &[u8], at: usize) -> usize {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
 }
 
-fn decode(bytes: &[u8], icon: bool, cx: i32, cy: i32, flags: u32) -> Option<IconData> {
+pub(super) fn decode(
+    bytes: &[u8],
+    icon: bool,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+    extract: bool,
+) -> Option<(IconData, u32)> {
     let header = bytes.get(..6)?;
     let kind = word(header, 2);
     let count = word(header, 4) as usize;
@@ -167,7 +132,13 @@ fn decode(bytes: &[u8], icon: bool, cx: i32, cy: i32, flags: u32) -> Option<Icon
     };
     let (tw, th) = (want(cx, metric), want(cy, metric + 1));
     let (fw, fh, _, _) = images[0].0;
-    let index = if !icon && tw == 0 && th == 0 {
+    let index = if extract {
+        // PrivateExtractIcons selects the default-size entry even when
+        // the caller wants the native dimensions of the selected image.
+        let w = if tw == 0 { unsafe { super::super::misc::GetSystemMetrics(11) } } else { tw };
+        let h = if th == 0 { unsafe { super::super::misc::GetSystemMetrics(12) } } else { th };
+        icon_api::select_entry(images.iter().map(|v| v.0), true, w, h, 32) as usize
+    } else if !icon && tw == 0 && th == 0 {
         0
     } else {
         let (sw, sh) = if tw == 0 && th == 0 {
@@ -187,7 +158,7 @@ fn decode(bytes: &[u8], icon: bool, cx: i32, cy: i32, flags: u32) -> Option<Icon
     let width = if tw == 0 { data.width } else { tw as u32 };
     let height = if th == 0 { data.height } else { th as u32 };
     resize_icon_data(&mut data, width, height);
-    Some(data)
+    Some((data, index as u32))
 }
 
 pub(super) unsafe fn load(
@@ -210,7 +181,7 @@ pub(super) unsafe fn load(
         if bytes.starts_with(b"RIFF") {
             return Err(err::ERROR_NOT_SUPPORTED);
         }
-        decode(&bytes, icon, cx, cy, flags).ok_or(err::ERROR_INVALID_DATA)
+        decode(&bytes, icon, cx, cy, flags, false).map(|v| v.0).ok_or(err::ERROR_INVALID_DATA)
     })();
     match result {
         Ok(data) => icon_api::install_image(data),

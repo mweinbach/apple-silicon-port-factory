@@ -12,10 +12,30 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex};
 
+mod ssl;
+// @exports SslEnumProtocolProviders SslOpenProvider SslFreeObject SslFreeBuffer
+// @exports SslEnumCipherSuites SslLookupCipherSuiteInfo SslGetCipherSuitePRFHashAlgorithm
+// @exports SslIncrementProviderReferenceCount SslDecrementProviderReferenceCount
+pub use ssl::{
+    NCryptSslCipherSuite, SslDecrementProviderReferenceCount, SslEnumCipherSuites,
+    SslEnumProtocolProviders, SslFreeBuffer, SslFreeObject, SslGetCipherSuitePRFHashAlgorithm,
+    SslIncrementProviderReferenceCount, SslLookupCipherSuiteInfo, SslOpenProvider,
+};
+pub(super) use ssl::{schannel_suite_names, MS_SCHANNEL_PROVIDER};
+
+// Wine 12.0-rc2 dlls/ncrypt/ncrypt.spec and dlls/bcrypt/bcrypt.spec,
+// Wine project authors (LGPL-2.1-or-later). Both DLLs export these CNG
+// functions. They share one guest-local catalog and BCryptFreeBuffer ownership.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "BCryptAddContextFunction", ptr: crate::Ptr(bcrypt::BCryptAddContextFunction as *const ()) },
+    crate::Export { name: "BCryptAddContextFunctionProvider", ptr: crate::Ptr(bcrypt::BCryptAddContextFunctionProvider as *const ()) },
     crate::Export { name: "BCryptCloseAlgorithmProvider", ptr: crate::Ptr(bcrypt::BCryptCloseAlgorithmProvider as *const ()) },
+    crate::Export { name: "BCryptConfigureContext", ptr: crate::Ptr(bcrypt::BCryptConfigureContext as *const ()) },
+    crate::Export { name: "BCryptConfigureContextFunction", ptr: crate::Ptr(bcrypt::BCryptConfigureContextFunction as *const ()) },
+    crate::Export { name: "BCryptCreateContext", ptr: crate::Ptr(bcrypt::BCryptCreateContext as *const ()) },
     crate::Export { name: "BCryptCreateHash", ptr: crate::Ptr(bcrypt::BCryptCreateHash as *const ()) },
     crate::Export { name: "BCryptDecrypt", ptr: crate::Ptr(bcrypt::BCryptDecrypt as *const ()) },
+    crate::Export { name: "BCryptDeleteContext", ptr: crate::Ptr(bcrypt::BCryptDeleteContext as *const ()) },
     crate::Export { name: "BCryptDeriveKey", ptr: crate::Ptr(bcrypt::BCryptDeriveKey as *const ()) },
     crate::Export { name: "BCryptDeriveKeyPBKDF2", ptr: crate::Ptr(bcrypt::BCryptDeriveKeyPBKDF2 as *const ()) },
     crate::Export { name: "BCryptDestroyHash", ptr: crate::Ptr(bcrypt::BCryptDestroyHash as *const ()) },
@@ -25,6 +45,9 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "BCryptDuplicateKey", ptr: crate::Ptr(bcrypt::BCryptDuplicateKey as *const ()) },
     crate::Export { name: "BCryptEncrypt", ptr: crate::Ptr(bcrypt::BCryptEncrypt as *const ()) },
     crate::Export { name: "BCryptEnumAlgorithms", ptr: crate::Ptr(bcrypt::BCryptEnumAlgorithms as *const ()) },
+    crate::Export { name: "BCryptEnumContextFunctionProviders", ptr: crate::Ptr(bcrypt::BCryptEnumContextFunctionProviders as *const ()) },
+    crate::Export { name: "BCryptEnumContextFunctions", ptr: crate::Ptr(bcrypt::BCryptEnumContextFunctions as *const ()) },
+    crate::Export { name: "BCryptEnumContexts", ptr: crate::Ptr(bcrypt::BCryptEnumContexts as *const ()) },
     crate::Export { name: "BCryptEnumProviders", ptr: crate::Ptr(bcrypt::BCryptEnumProviders as *const ()) },
     crate::Export { name: "BCryptEnumRegisteredProviders", ptr: crate::Ptr(bcrypt::BCryptEnumRegisteredProviders as *const ()) },
     crate::Export { name: "BCryptExportKey", ptr: crate::Ptr(bcrypt::BCryptExportKey as *const ()) },
@@ -41,9 +64,19 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "BCryptImportKey", ptr: crate::Ptr(bcrypt::BCryptImportKey as *const ()) },
     crate::Export { name: "BCryptImportKeyPair", ptr: crate::Ptr(bcrypt::BCryptImportKeyPair as *const ()) },
     crate::Export { name: "BCryptOpenAlgorithmProvider", ptr: crate::Ptr(bcrypt::BCryptOpenAlgorithmProvider as *const ()) },
+    crate::Export { name: "BCryptQueryContextConfiguration", ptr: crate::Ptr(bcrypt::BCryptQueryContextConfiguration as *const ()) },
+    crate::Export { name: "BCryptQueryContextFunctionConfiguration", ptr: crate::Ptr(bcrypt::BCryptQueryContextFunctionConfiguration as *const ()) },
+    crate::Export { name: "BCryptQueryContextFunctionProperty", ptr: crate::Ptr(bcrypt::BCryptQueryContextFunctionProperty as *const ()) },
+    crate::Export { name: "BCryptQueryProviderRegistration", ptr: crate::Ptr(bcrypt::BCryptQueryProviderRegistration as *const ()) },
+    crate::Export { name: "BCryptRegisterConfigChangeNotify", ptr: crate::Ptr(bcrypt::BCryptRegisterConfigChangeNotify as *const ()) },
+    crate::Export { name: "BCryptRemoveContextFunction", ptr: crate::Ptr(bcrypt::BCryptRemoveContextFunction as *const ()) },
+    crate::Export { name: "BCryptRemoveContextFunctionProvider", ptr: crate::Ptr(bcrypt::BCryptRemoveContextFunctionProvider as *const ()) },
+    crate::Export { name: "BCryptResolveProviders", ptr: crate::Ptr(bcrypt::BCryptResolveProviders as *const ()) },
     crate::Export { name: "BCryptSecretAgreement", ptr: crate::Ptr(bcrypt::BCryptSecretAgreement as *const ()) },
+    crate::Export { name: "BCryptSetContextFunctionProperty", ptr: crate::Ptr(bcrypt::BCryptSetContextFunctionProperty as *const ()) },
     crate::Export { name: "BCryptSetProperty", ptr: crate::Ptr(bcrypt::BCryptSetProperty as *const ()) },
     crate::Export { name: "BCryptSignHash", ptr: crate::Ptr(bcrypt::BCryptSignHash as *const ()) },
+    crate::Export { name: "BCryptUnregisterConfigChangeNotify", ptr: crate::Ptr(bcrypt::BCryptUnregisterConfigChangeNotify as *const ()) },
     crate::Export { name: "BCryptVerifySignature", ptr: crate::Ptr(bcrypt::BCryptVerifySignature as *const ()) },
 ];
 
@@ -64,6 +97,7 @@ const NTE_NO_MEMORY: SECURITY_STATUS = 0x8009_000Eu32 as i32;
 const NTE_EXISTS: SECURITY_STATUS = 0x8009_000Fu32 as i32;
 const NTE_PERM: SECURITY_STATUS = 0x8009_0010u32 as i32;
 const NTE_NOT_FOUND: SECURITY_STATUS = 0x8009_0011u32 as i32;
+const NTE_BAD_PROVIDER: SECURITY_STATUS = 0x8009_0013u32 as i32;
 const NTE_BAD_KEYSET: SECURITY_STATUS = 0x8009_0016u32 as i32;
 const NTE_INVALID_HANDLE: SECURITY_STATUS = 0x8009_0026u32 as i32;
 const NTE_INVALID_PARAMETER: SECURITY_STATUS = 0x8009_0027u32 as i32;
@@ -644,6 +678,7 @@ struct NcryptState {
     buffers: HashSet<usize>,
     /// Active key enumeration states (also freed via `NCryptFreeBuffer`).
     enums: HashMap<usize, KeyEnumState>,
+    ssl: ssl::ProtocolState,
 }
 
 impl NcryptState {
@@ -654,6 +689,7 @@ impl NcryptState {
             persisted: HashMap::new(),
             buffers: HashSet::new(),
             enums: HashMap::new(),
+            ssl: ssl::ProtocolState::default(),
         }
     }
 
@@ -1094,14 +1130,16 @@ pub unsafe extern "win64" fn NCryptOpenStorageProvider(
     if dw_flags != 0 {
         return NTE_BAD_FLAGS;
     }
-    let name = match crate::strings::from_wide_opt(psz_provider_name) {
-        None => MS_KEY_STORAGE_PROVIDER.to_string(),
-        Some(s) if s.is_empty() => MS_KEY_STORAGE_PROVIDER.to_string(),
-        Some(s) => s,
-    };
+    // The only registered storage provider is the software KSP. In
+    // particular the separately enumerable Schannel catalog is not a KSP.
+    if let Some(name) = crate::strings::read_wide_z_opt(psz_provider_name, 512) {
+        if !name.is_empty() && !name.eq_ignore_ascii_case(MS_KEY_STORAGE_PROVIDER) {
+            return NTE_BAD_PROVIDER;
+        }
+    }
 
     let mut props = HashMap::new();
-    props.insert("Name".to_string(), wide_bytes(&name));
+    props.insert("Name".to_string(), wide_bytes(MS_KEY_STORAGE_PROVIDER));
     props.insert("Impl Type".to_string(), NCRYPT_IMPL_SOFTWARE_FLAG.to_le_bytes().to_vec());
     props.insert("Version".to_string(), 0x0001_0000u32.to_le_bytes().to_vec());
     props.insert("Max Name Length".to_string(), 260u32.to_le_bytes().to_vec());
@@ -3045,6 +3083,41 @@ mod tests {
             assert!(crate::lookup("ncrypt.dll", name).is_some(), "missing {name}");
             assert!(crate::lookup("bcrypt.dll", name).is_some(), "missing {name}");
         }
+    }
+
+    #[test]
+    fn configuration_queries_share_typed_bcrypt_handlers() {
+        type Name = *const u16;
+        type Size = *mut u32;
+        type Out = *mut *mut u8;
+        macro_rules! shared {
+            ($name:ident, $($arg:ty),+) => {{
+                let handler: unsafe extern "win64" fn($($arg),+) -> i32 = bcrypt::$name;
+                for dll in ["bcrypt.dll", "ncrypt.dll"] {
+                    assert_eq!(crate::lookup(dll, stringify!($name)), Some(handler as *const ()));
+                }
+            }};
+        }
+        type Config = *const u8;
+        shared!(BCryptRegisterConfigChangeNotify, *mut crate::types::HANDLE);
+        shared!(BCryptUnregisterConfigChangeNotify, crate::types::HANDLE);
+        shared!(BCryptCreateContext, u32, Name, Config);
+        shared!(BCryptDeleteContext, u32, Name);
+        shared!(BCryptConfigureContext, u32, Name, Config);
+        shared!(BCryptAddContextFunction, u32, Name, u32, Name, u32);
+        shared!(BCryptRemoveContextFunction, u32, Name, u32, Name);
+        shared!(BCryptConfigureContextFunction, u32, Name, u32, Name, Config);
+        shared!(BCryptAddContextFunctionProvider, u32, Name, u32, Name, Name, u32);
+        shared!(BCryptRemoveContextFunctionProvider, u32, Name, u32, Name, Name);
+        shared!(BCryptSetContextFunctionProperty, u32, Name, u32, Name, Name, u32, *const u8);
+        shared!(BCryptQueryContextFunctionProperty, u32, Name, u32, Name, Name, Size, Out);
+        shared!(BCryptEnumContexts, u32, Size, Out);
+        shared!(BCryptEnumContextFunctions, u32, Name, u32, Size, Out);
+        shared!(BCryptEnumContextFunctionProviders, u32, Name, u32, Name, Size, Out);
+        shared!(BCryptQueryContextConfiguration, u32, Name, Size, Out);
+        shared!(BCryptQueryContextFunctionConfiguration, u32, Name, u32, Name, Size, Out);
+        shared!(BCryptQueryProviderRegistration, Name, u32, u32, Size, Out);
+        shared!(BCryptResolveProviders, Name, u32, Name, Name, u32, u32, Size, Out);
     }
 
     #[test]

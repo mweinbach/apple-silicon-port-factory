@@ -26,6 +26,28 @@ use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+// Wine 12.0-rc2 declares only decorated names for these fixed slots.
+// Keep the implementations out of the automatic undecorated export scan.
+mod advise;
+mod columns;
+mod conversation;
+mod idle;
+mod notifications;
+mod store_entry;
+mod threaded;
+mod validation;
+pub(super) use super::ole32::HrIStorageFromStream;
+pub(crate) use advise::HrAllocAdviseSink;
+pub(crate) use columns::{HrAddColumns, HrAddColumnsEx};
+pub(crate) use conversation::ScCreateConversationIndex;
+pub(crate) use idle::{
+    ChangeIdleRoutine, DeregisterIdleRoutine, EnableIdleRoutine, FtgRegisterIdleRoutine,
+    MAPIDeinitIdle, MAPIInitIdle,
+};
+pub(crate) use notifications::{ScCopyNotifications, ScCountNotifications, ScRelocNotifications};
+pub(crate) use store_entry::WrapStoreEntryID;
+pub(crate) use validation::{FBadRestriction, FBadRglpNameID, FBadSortOrderSet};
+
 // ---------------------------------------------------------------------------
 // MAPI constants & status codes (mapidefs.h, mapicode.h, mapi.h)
 // ---------------------------------------------------------------------------
@@ -553,6 +575,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "ScInitMapiUtil@4", ptr: crate::Ptr(ScInitMapiUtil as *const ()) },
     crate::Export { name: "DeinitMapiUtil@0", ptr: crate::Ptr(DeinitMapiUtil as *const ()) },
     crate::Export { name: "ScGenerateMuid@4", ptr: crate::Ptr(ScGenerateMuid as *const ()) },
+    crate::Export { name: "HrAllocAdviseSink@12", ptr: crate::Ptr(HrAllocAdviseSink as *const ()) },
     crate::Export { name: "WrapProgress@20", ptr: crate::Ptr(WrapProgress as *const ()) },
     crate::Export {
         name: "HrThisThreadAdviseSink@8",
@@ -566,6 +589,12 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "HexFromBin@12", ptr: crate::Ptr(HexFromBin as *const ()) },
     crate::Export { name: "SwapPlong@8", ptr: crate::Ptr(SwapPlong as *const ()) },
     crate::Export { name: "SwapPword@8", ptr: crate::Ptr(SwapPword as *const ()) },
+    crate::Export { name: "MAPIInitIdle@4", ptr: crate::Ptr(MAPIInitIdle as *const ()) },
+    crate::Export { name: "MAPIDeinitIdle@0", ptr: crate::Ptr(MAPIDeinitIdle as *const ()) },
+    crate::Export { name: "FtgRegisterIdleRoutine@20", ptr: crate::Ptr(FtgRegisterIdleRoutine as *const ()) },
+    crate::Export { name: "EnableIdleRoutine@8", ptr: crate::Ptr(EnableIdleRoutine as *const ()) },
+    crate::Export { name: "DeregisterIdleRoutine@4", ptr: crate::Ptr(DeregisterIdleRoutine as *const ()) },
+    crate::Export { name: "ChangeIdleRoutine@28", ptr: crate::Ptr(ChangeIdleRoutine as *const ()) },
     crate::Export {
         name: "MAPIGetDefaultMalloc@0",
         ptr: crate::Ptr(MAPIGetDefaultMalloc as *const ()),
@@ -591,6 +620,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         ptr: crate::Ptr(MNLS_IsBadStringPtrW as *const ()),
     },
     crate::Export { name: "FEqualNames@8", ptr: crate::Ptr(FEqualNames as *const ()) },
+    crate::Export { name: "WrapStoreEntryID@24", ptr: crate::Ptr(WrapStoreEntryID as *const ()) },
     crate::Export {
         name: "IsBadBoundedStringPtr@8",
         ptr: crate::Ptr(IsBadBoundedStringPtr as *const ()),
@@ -604,6 +634,8 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     },
     crate::Export { name: "FPropCompareProp@12", ptr: crate::Ptr(FPropCompareProp as *const ()) },
     crate::Export { name: "LPropCompareProp@8", ptr: crate::Ptr(LPropCompareProp as *const ()) },
+    crate::Export { name: "HrAddColumns@16", ptr: crate::Ptr(HrAddColumns as *const ()) },
+    crate::Export { name: "HrAddColumnsEx@20", ptr: crate::Ptr(HrAddColumnsEx as *const ()) },
     crate::Export { name: "FtAddFt@16", ptr: crate::Ptr(FtAddFt as *const ()) },
     crate::Export { name: "FtAdcFt@20", ptr: crate::Ptr(FtAdcFt as *const ()) },
     crate::Export { name: "FtSubFt@16", ptr: crate::Ptr(FtSubFt as *const ()) },
@@ -624,6 +656,9 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "FreeProws@4", ptr: crate::Ptr(FreeProws as *const ()) },
     crate::Export { name: "OpenStreamOnFile@24", ptr: crate::Ptr(OpenStreamOnFile as *const ()) },
     crate::Export { name: "UlFromSzHex@4", ptr: crate::Ptr(UlFromSzHex as *const ()) },
+    crate::Export { name: "ScCountNotifications@12", ptr: crate::Ptr(ScCountNotifications as *const ()) },
+    crate::Export { name: "ScCopyNotifications@16", ptr: crate::Ptr(ScCopyNotifications as *const ()) },
+    crate::Export { name: "ScRelocNotifications@20", ptr: crate::Ptr(ScRelocNotifications as *const ()) },
     crate::Export { name: "ScCountProps@12", ptr: crate::Ptr(ScCountProps as *const ()) },
     crate::Export { name: "ScCopyProps@16", ptr: crate::Ptr(ScCopyProps as *const ()) },
     crate::Export { name: "ScRelocProps@20", ptr: crate::Ptr(ScRelocProps as *const ()) },
@@ -632,6 +667,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "FBadRglpszA@8", ptr: crate::Ptr(FBadRglpszA as *const ()) },
     crate::Export { name: "FBadRglpszW@8", ptr: crate::Ptr(FBadRglpszW as *const ()) },
     crate::Export { name: "FBadRowSet@4", ptr: crate::Ptr(FBadRowSet as *const ()) },
+    crate::Export { name: "FBadRglpNameID@8", ptr: crate::Ptr(FBadRglpNameID as *const ()) },
     crate::Export { name: "FBadPropTag@4", ptr: crate::Ptr(FBadPropTag as *const ()) },
     crate::Export { name: "FBadRow@4", ptr: crate::Ptr(FBadRow as *const ()) },
     crate::Export { name: "FBadProp@4", ptr: crate::Ptr(FBadProp as *const ()) },
@@ -640,12 +676,16 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         name: "WrapCompressedRTFStream@12",
         ptr: crate::Ptr(WrapCompressedRTFStream as *const ()),
     },
+    crate::Export { name: "FBadSortOrderSet@4", ptr: crate::Ptr(FBadSortOrderSet as *const ()) },
     crate::Export { name: "FBadEntryList@4", ptr: crate::Ptr(FBadEntryList as *const ()) },
+    crate::Export { name: "FBadRestriction@4", ptr: crate::Ptr(FBadRestriction as *const ()) },
+    crate::Export { name: "HrIStorageFromStream@16", ptr: crate::Ptr(HrIStorageFromStream as *const ()) },
     crate::Export { name: "CbOfEncoded@4", ptr: crate::Ptr(CbOfEncoded as *const ()) },
     crate::Export {
         name: "HrDispatchNotifications@4",
         ptr: crate::Ptr(HrDispatchNotifications as *const ()),
     },
+    crate::Export { name: "ScCreateConversationIndex@16", ptr: crate::Ptr(ScCreateConversationIndex as *const ()) },
     crate::Export { name: "FGetComponentPath@20", ptr: crate::Ptr(FGetComponentPath as *const ()) },
 ];
 
@@ -671,6 +711,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (33, "ScInitMapiUtil@4"),
     (34, "DeinitMapiUtil@0"),
     (35, "ScGenerateMuid@4"),
+    (36, "HrAllocAdviseSink@12"),
     (41, "WrapProgress@20"),
     (42, "HrThisThreadAdviseSink@8"),
     (43, "ScBinFromHexBounded@12"),
@@ -678,6 +719,12 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (45, "HexFromBin@12"),
     (47, "SwapPlong@8"),
     (48, "SwapPword@8"),
+    (49, "MAPIInitIdle@4"),
+    (50, "MAPIDeinitIdle@0"),
+    (52, "FtgRegisterIdleRoutine@20"),
+    (53, "EnableIdleRoutine@8"),
+    (54, "DeregisterIdleRoutine@4"),
+    (55, "ChangeIdleRoutine@28"),
     (59, "MAPIGetDefaultMalloc@0"),
     (60, "CreateIProp@24"),
     (62, "MNLS_lstrlenW@4"),
@@ -688,6 +735,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (67, "MNLS_WideCharToMultiByte@32"),
     (68, "MNLS_IsBadStringPtrW@8"),
     (72, "FEqualNames@8"),
+    (73, "WrapStoreEntryID@24"),
     (74, "IsBadBoundedStringPtr@8"),
     (75, "HrQueryAllRows@24"),
     (76, "PropCopyMore@16"),
@@ -695,6 +743,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (78, "FPropContainsProp@12"),
     (79, "FPropCompareProp@12"),
     (80, "LPropCompareProp@8"),
+    (81, "HrAddColumns@16"),
+    (82, "HrAddColumnsEx@20"),
     (121, "FtAddFt@16"),
     (122, "FtAdcFt@20"),
     (123, "FtSubFt@16"),
@@ -716,6 +766,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (147, "OpenStreamOnFile@24"),
     (148, "OpenStreamOnFile"),
     (155, "UlFromSzHex@4"),
+    (164, "ScCountNotifications@12"),
+    (165, "ScCopyNotifications@16"),
+    (166, "ScRelocNotifications@20"),
     (170, "ScCountProps@12"),
     (171, "ScCopyProps@16"),
     (172, "ScRelocProps@20"),
@@ -724,13 +777,17 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (175, "FBadRglpszA@8"),
     (176, "FBadRglpszW@8"),
     (177, "FBadRowSet@4"),
+    (178, "FBadRglpNameID@8"),
     (179, "FBadPropTag@4"),
     (180, "FBadRow@4"),
     (181, "FBadProp@4"),
     (182, "FBadColumnSet@4"),
     (185, "WrapCompressedRTFStream@12"),
     (186, "WrapCompressedRTFStream"),
+    (189, "FBadSortOrderSet@4"),
     (190, "FBadEntryList@4"),
+    (191, "FBadRestriction@4"),
+    (194, "HrIStorageFromStream@16"),
     (207, "CbOfEncoded@4"),
     (208, "MAPISendDocuments"),
     (209, "MAPILogon"),
@@ -745,6 +802,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (219, "MAPIResolveName"),
     (235, "cmc_query_configuration"),
     (239, "HrDispatchNotifications@4"),
+    (244, "ScCreateConversationIndex@16"),
     (254, "FGetComponentPath"),
     (255, "FGetComponentPath@20"),
     (256, "MAPISendMailW"),
@@ -973,9 +1031,12 @@ pub unsafe extern "win64" fn MAPIInitialize(lp_init: LPVOID) -> HRESULT {
 }
 
 pub unsafe extern "win64" fn MAPIUninitialize() {
-    let _ = MAPI_INIT_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-        if c > 0 { Some(c - 1) } else { Some(0) }
+    let old = MAPI_INIT_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+        Some(c.saturating_sub(1))
     });
+    if old == Ok(1) {
+        threaded::shutdown();
+    }
 }
 
 pub unsafe extern "win64" fn ScInitMapiUtil(ul_reserved: ULONG) -> SCODE {
@@ -1584,20 +1645,15 @@ pub unsafe extern "win64" fn WrapProgress(
     MAPI_E_NO_SUPPORT
 }
 
-pub unsafe extern "win64" fn HrDispatchNotifications(_flags: ULONG) -> HRESULT {
-    S_OK
+pub unsafe extern "win64" fn HrDispatchNotifications(flags: ULONG) -> HRESULT {
+    threaded::dispatch(flags)
 }
 
 pub unsafe extern "win64" fn HrThisThreadAdviseSink(
     lp_sink: LPVOID,
     lpp_new_sink: *mut LPVOID,
 ) -> HRESULT {
-    if lp_sink.is_null() || lpp_new_sink.is_null() {
-        return E_INVALIDARG;
-    }
-    com_call_add_ref(lp_sink);
-    ptr::write_unaligned(lpp_new_sink, lp_sink);
-    S_OK
+    threaded::wrap(lp_sink, lpp_new_sink)
 }
 
 pub unsafe extern "win64" fn MNLS_lstrlenW(lpsz_str: LPCWSTR) -> ULONG {

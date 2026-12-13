@@ -1,4 +1,9 @@
 //! `DefWindowProc`: the default handling the game falls back to.
+//!
+//! Default frame, cursor and parent forwarding behavior adapted from
+//! Wine 12.0-rc2 dlls/win32u/defwnd.c. Copyright 1993, 1996 Alexandre
+//! Julliard, 1995 Alex Korobka, 2022 Jacek Caban for CodeWeavers.
+//! SPDX-License-Identifier: LGPL-2.1-or-later
 
 use super::message::send_message;
 use super::window::{self, WINDOWPOS};
@@ -33,14 +38,100 @@ const SWP_NOSIZE: u32 = window::SWP_NOSIZE;
 const SWP_NOMOVE: u32 = window::SWP_NOMOVE;
 const SWP_STATECHANGED: u32 = window::SWP_STATECHANGED;
 
-pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        wm::NCCREATE => {
-            let cs = lparam as *const window::CREATESTRUCT;
-            if !cs.is_null() && (*cs).name != 0 && !is_int_resource((*cs).name as *const u16) {
-                window::set_internal_text(hwnd, crate::strings::wide_slice((*cs).name as *const u16).to_vec());
+unsafe fn nonclient_create(hwnd: usize, lparam: LPARAM, ansi: bool) -> LRESULT {
+    let cs = lparam as *const window::CREATESTRUCT;
+    if cs.is_null() {
+        return 1;
+    }
+    if !guest::valid(lparam as usize, std::mem::size_of::<window::CREATESTRUCT>(), false) {
+        set_error(e::NOACCESS);
+        return 0;
+    }
+    let name = std::ptr::addr_of!((*cs).name).read_unaligned();
+    if name > u16::MAX as usize {
+        let Some(text) = window::read_window_text(name as *const u8, ansi) else { return 0 };
+        window::set_internal_text(hwnd, text);
+    }
+    1
+}
+
+fn child_parent(hwnd: usize) -> Option<usize> {
+    let w = window::get(hwnd)?;
+    let d = w.data();
+    (d.style & ws::CHILD != 0 && d.parent != 0 && d.parent != hwnd
+        && d.parent != window::DESKTOP_HWND).then_some(d.parent)
+}
+
+unsafe fn set_hit_cursor(hwnd: usize, target: WPARAM, packed: LPARAM) -> LRESULT {
+    let hit = packed as i16 as isize;
+    // Sizing borders belong to the resizable child. Give its parent the
+    // first opportunity to set cursors for all other hit codes.
+    if !(10..=17).contains(&hit) {
+        if let Some(parent) = child_parent(hwnd) {
+            if send_message(parent, wm::SETCURSOR, target, packed) != 0 {
+                return 1;
             }
-            1
+        }
+    }
+    if hit == HTCLIENT {
+        let Some(w) = window::get(if target == 0 { hwnd } else { target }) else { return 0 };
+        let cursor = *w.class.cursor.lock().unwrap();
+        if cursor == 0 {
+            return 0;
+        }
+        super::cursor::set_cursor(cursor);
+        return 1;
+    }
+    let id = match hit {
+        10 | 11 => 32644, // IDC_SIZEWE
+        12 | 15 => 32645, // IDC_SIZENS
+        13 | 17 => 32642, // IDC_SIZENWSE
+        14 | 16 => 32643, // IDC_SIZENESW
+        _ => 32512,       // IDC_ARROW
+    };
+    let cursor = super::cursor::LoadCursorW(std::ptr::null_mut(), id as LPCWSTR);
+    if cursor != 0 {
+        super::cursor::set_cursor(cursor);
+    }
+    0
+}
+
+pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(result) = super::controls::scroll_window_message(hwnd, msg, wparam, lparam) {
+        return result;
+    }
+    if let Some(result) = window::nonclient_message(hwnd, msg, wparam, lparam) {
+        return result;
+    }
+    match msg {
+        wm::NCCREATE => nonclient_create(hwnd, lparam, false),
+        0x000b => { // WM_SETREDRAW
+            window::set_redraw(hwnd, wparam != 0);
+            0
+        }
+        0x0011 | 0x0013 => 1, // WM_QUERYENDSESSION, WM_QUERYOPEN
+        0x0035 => window::get(hwnd).is_some_and(|w| w.data().nc_activated) as LRESULT,
+        0x0053 => { // WM_HELP
+            let parent = window::GetParent(hwnd as HWND) as usize;
+            if parent != 0 && parent != hwnd {
+                send_message(parent, msg, wparam, lparam);
+            }
+            0
+        }
+        0x0055 => { // WM_NOTIFYFORMAT
+            if window::IsWindowUnicode(hwnd as HWND) != FALSE { 2 } else { 1 }
+        }
+        0x0088 => { // WM_SYNCPAINT
+            window::sync_paint(hwnd);
+            0
+        }
+        0x001f => { // WM_CANCELMODE
+            if hwnd != 0 && super::input::capture_window() == hwnd
+                && window::get(hwnd).is_some_and(|w| w.tid == crate::teb::thread_id())
+            {
+                super::input::ReleaseCapture();
+            }
+            0
         }
         wm::NCCALCSIZE => {
             // lParam: RECT* (wParam FALSE) or NCCALCSIZE_PARAMS* (rgrc[0] first).
@@ -51,9 +142,30 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
                         (d.style, d.exstyle)
                     };
                     let r = lparam as *mut RECT;
+                    if !guest::valid(lparam as usize, std::mem::size_of::<RECT>(), true) {
+                        set_error(e::NOACCESS);
+                        return 0;
+                    }
                     let cur = r.read_unaligned();
                     let s = crate::macos::display::scale_for_rect(&cur);
-                    r.write_unaligned(window::client_from_window_for_scale(&cur, style, exstyle, s));
+                    let mut client = window::client_from_window_for_scale(&cur, style, exstyle, s);
+                    if style & ws::CHILD == 0 {
+                        // Menu measurement may dispatch WM_MEASUREITEM. No
+                        // window or menu guard may cross the callback.
+                        let Some(width) = client.right.checked_sub(client.left) else {
+                            set_error(e::INVALID_PARAMETER);
+                            return 0;
+                        };
+                        let height = super::misc::menu_bar_height(hwnd, width);
+                        // The guest may release the target during an owner-draw
+                        // callback. Revalidate before copying out the result.
+                        if !guest::valid(lparam as usize, std::mem::size_of::<RECT>(), true) {
+                            set_error(e::NOACCESS);
+                            return 0;
+                        }
+                        client.top = client.top.saturating_add(height).min(client.bottom);
+                    }
+                    r.write_unaligned(client);
                 }
             }
             0
@@ -61,50 +173,67 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
         wm::NCHITTEST => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let Some(r) = window::window_rect_screen(hwnd) else { return HTNOWHERE };
-            if !r.contains(x, y) {
-                return HTNOWHERE;
-            }
-            match (window::client_origin_screen(hwnd), window::client_size(hwnd)) {
-                (Some(o), Some((w, h))) if RECT::new(o.x, o.y, o.x + w, o.y + h).contains(x, y) => HTCLIENT,
-                _ => HTCAPTION,
-            }
+            window::default_hit_test(hwnd, POINT { x, y })
         }
-        wm::NCACTIVATE => 1,
-        wm::NCPAINT | wm::NCDESTROY | wm::DESTROY => 0,
+        0x0240 | 0x0119 => super::input::touch::def_message(hwnd, msg, lparam), // WM_TOUCH, WM_GESTURE
+        wm::NCACTIVATE => {
+            if let Some(w) = window::get(hwnd) {
+                w.data().nc_activated = wparam != 0;
+                if lparam != -1 {
+                    window::default_nc_paint(hwnd, 1);
+                }
+            }
+            1
+        }
+        wm::NCPAINT => {
+            window::default_nc_paint(hwnd, wparam);
+            0
+        }
+        0x0317 => window::default_print(hwnd, wparam, lparam), // WM_PRINT
+        wm::NCDESTROY | wm::DESTROY => 0,
         wm::CLOSE => {
             super::window::DestroyWindow(hwnd as HWND);
             0
         }
-        wm::PAINT => {
+        wm::PAINT | 0x0026 /* WM_PAINTICON */ => {
             let mut ps = std::mem::zeroed::<window::PAINTSTRUCT>();
-            window::BeginPaint(hwnd as HWND, &mut ps);
-            window::EndPaint(hwnd as HWND, &ps);
+            let dc = window::BeginPaint(hwnd as HWND, &mut ps);
+            if dc != 0 {
+                window::paint_minimized(hwnd);
+                window::EndPaint(hwnd as HWND, &ps);
+            }
             0
         }
-        wm::ERASEBKGND => {
-            // The class background brush would be painted here. Nothing is
-            // drawn into the Metal layer; report it as erased if a brush exists.
-            window::get(hwnd).map(|w| (w.class.background.load(std::sync::atomic::Ordering::Relaxed) != 0) as LRESULT).unwrap_or(0)
+        wm::ERASEBKGND | 0x0027 /* WM_ICONERASEBKGND */ => {
+            let Some(w) = window::get(hwnd) else { return 0 };
+            let brush = w.class.background.load(std::sync::atomic::Ordering::Relaxed);
+            if brush == 0 || wparam == 0 {
+                return 0;
+            }
+            let mut r = RECT::default();
+            if window::GetClientRect(hwnd as HWND, &mut r) == FALSE {
+                return 0;
+            }
+            super::misc::FillRect(wparam, &r, brush) as LRESULT
         }
         wm::SETTEXT => {
-            let text = if lparam == 0 { Vec::new() } else { crate::strings::wide_slice(lparam as *const u16).to_vec() };
+            let Some(text) = window::read_window_text(lparam as *const u8, false) else { return 0 };
             window::set_internal_text(hwnd, text);
             1
         }
         wm::GETTEXT => {
-            let Some(t) = window::internal_text(hwnd) else { return 0 };
             if wparam == 0 || lparam == 0 {
                 return 0;
             }
-            let n = t.len().min(wparam - 1);
-            std::ptr::copy_nonoverlapping(t.as_ptr(), lparam as *mut u16, n);
-            *(lparam as *mut u16).add(n) = 0;
-            n as LRESULT
+            window::InternalGetWindowText(hwnd as HWND, lparam as LPWSTR, wparam.min(i32::MAX as usize) as i32) as LRESULT
         }
         wm::GETTEXTLENGTH => window::internal_text(hwnd).map(|t| t.len() as LRESULT).unwrap_or(0),
         wm::WINDOWPOSCHANGED => {
             if lparam == 0 {
+                return 0;
+            }
+            if !guest::valid(lparam as usize, std::mem::size_of::<WINDOWPOS>(), false) {
+                set_error(e::NOACCESS);
                 return 0;
             }
             let wp = std::ptr::read_unaligned(lparam as *const WINDOWPOS);
@@ -128,7 +257,10 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
             }
             0
         }
-        wm::WINDOWPOSCHANGING | wm::GETMINMAXINFO | wm::SHOWWINDOW | wm::MOVE | wm::SIZE => 0,
+        wm::SHOWWINDOW => window::default_show_window(hwnd, wparam, lparam),
+        // Keep normal list-box handling when the owner has no override.
+        wm::VKEYTOITEM | wm::CHARTOITEM => -1,
+        wm::WINDOWPOSCHANGING | wm::GETMINMAXINFO | wm::MOVE | wm::SIZE => 0,
         wm::ACTIVATE => {
             // WA_ACTIVE / WA_CLICKACTIVE give the window the keyboard focus.
             if wparam & 0xFFFF != 0 && (wparam >> 16) & 0xFFFF == 0 {
@@ -136,21 +268,23 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
             }
             0
         }
-        wm::MOUSEACTIVATE => 1, // MA_ACTIVATE
-        wm::SETCURSOR => {
-            if (lparam & 0xFFFF) as i16 as isize == HTCLIENT {
-                // Only a non-NULL class cursor is applied; with NULL the
-                // application manages the cursor itself (as on Windows).
-                if let Some(w) = window::get(hwnd) {
-                    let c = *w.class.cursor.lock().unwrap();
-                    if c != 0 {
-                        super::cursor::set_cursor(c);
-                        return 1;
-                    }
-                }
+        wm::MOUSEACTIVATE => {
+            if let Some(parent) = child_parent(hwnd) {
+                let result = send_message(parent, msg, wparam, lparam);
+                if result != 0 { return result; }
             }
-            0
+            // Caption clicks are activated by the subsequent NC press.
+            if (lparam >> 16) as u16 as u32 == wm::LBUTTONDOWN
+                && lparam as i16 as isize == HTCAPTION
+            {
+                3 // MA_NOACTIVATE
+            } else {
+                1 // MA_ACTIVATE
+            }
         }
+        wm::MOUSEWHEEL | wm::MOUSEHWHEEL => child_parent(hwnd)
+            .map_or(0, |parent| send_message(parent, msg, wparam, lparam)),
+        wm::SETCURSOR => set_hit_cursor(hwnd, wparam, lparam),
         wm::SYSCOMMAND => {
             match wparam & 0xFFF0 {
                 SC_CLOSE => {
@@ -185,9 +319,8 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
                         super::input::SetForegroundWindow(lparam as usize as HWND);
                     }
                 }
-                // Window-manager / desktop shell commands: WindowServer owns drag/resize,
-                // scrollbars, menus, screensaver, and display power on macOS/iOS, so
-                // DefWindowProc returns 0 cleanly (matching Windows when disabled/unhandled).
+                // Guest mouse-driven frame and scrollbar commands are handled
+                // above. Native drags and system display power belong to the host.
                 SC_SIZE
                 | SC_MOVE
                 | SC_VSCROLL
@@ -219,7 +352,8 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
             0
         }
         wm::KEYDOWN | wm::KEYUP | wm::SYSKEYUP | wm::CHAR | wm::SYSCHAR | wm::DEADCHAR => 0,
-        wm::GETICON | wm::SETICON => 0,
+        wm::GETICON => window::default_get_icon(hwnd, wparam),
+        wm::SETICON => window::default_set_icon(hwnd, wparam, lparam),
         wm::INPUT => 0,
         _ => 0,
     }
@@ -231,9 +365,13 @@ pub unsafe extern "win64" fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: WPARAM
 
 pub unsafe extern "win64" fn DefWindowProcA(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        wm::SETTEXT if lparam != 0 => {
-            let w = crate::strings::to_wide_z(&crate::strings::from_ansi(lparam as *const u8));
-            def_window_proc(hwnd as usize, msg, wparam, w.as_ptr() as LPARAM)
+        wm::NCCREATE => nonclient_create(hwnd as usize, lparam, true),
+        wm::GETTEXT => window::internal_text_ansi(hwnd, lparam as LPSTR, wparam, false) as LRESULT,
+        wm::GETTEXTLENGTH => window::internal_text_ansi(hwnd, std::ptr::null_mut(), 0, true) as LRESULT,
+        wm::SETTEXT => {
+            let Some(text) = window::read_window_text(lparam as *const u8, true) else { return 0 };
+            window::set_internal_text(hwnd as usize, text);
+            1
         }
         _ => def_window_proc(hwnd as usize, msg, wparam, lparam),
     }

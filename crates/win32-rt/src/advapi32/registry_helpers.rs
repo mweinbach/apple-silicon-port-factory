@@ -80,21 +80,26 @@ pub unsafe extern "win64" fn RegEnumKeyA(
     )
 }
 
-/// Guest process and impersonation tokens currently share one user SID. Give
-/// each caller a distinct closeable reference to that user's actual hive.
+// Wine kernelbase/registry.c opens the current user's SID under HKEY_USERS.
+// All guest tokens here use one SID, with the actual user hive stored under
+// "hkcu". Opening by identity must bypass any RegOverridePredefKey mapping.
+pub(super) unsafe fn open_user_root(root: &str, access: u32, out: *mut HANDLE) -> u32 {
+    if out.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let mut reg = registry().lock().unwrap();
+    if !reg.keys.contains_key(root) {
+        out.write_unaligned(null_mut());
+        return ERROR_FILE_NOT_FOUND;
+    }
+    let key = reg.open_key(root, access);
+    drop(reg);
+    out.write_unaligned(handles::insert(key));
+    ERROR_SUCCESS
+}
+
 pub unsafe extern "win64" fn RegOpenCurrentUser(access: u32, out: *mut HANDLE) -> u32 {
-    const HKCU: HANDLE = 0x8000_0001usize as HANDLE;
-    RegCreateKeyExW(
-        HKCU,
-        null(),
-        0,
-        null_mut(),
-        0,
-        access,
-        null_mut(),
-        out,
-        null_mut(),
-    )
+    open_user_root("hkcu", access, out)
 }
 
 pub unsafe extern "win64" fn RegConnectRegistryW(
@@ -357,8 +362,10 @@ pub unsafe extern "win64" fn RegCopyTreeW(src: HANDLE, sub: LPCWSTR, dst: HANDLE
     for (target, display, values) in entries {
         if !reg.keys.contains_key(&target) {
             if let Some(parent) = parent_reg_path(&target) {
+                reg.record_write(parent);
                 created_in.push(parent.to_owned());
             }
+            reg.record_write(&target);
             if let Some(name) = display {
                 reg.key_names.insert(target.clone(), name);
             }
@@ -366,6 +373,7 @@ pub unsafe extern "win64" fn RegCopyTreeW(src: HANDLE, sub: LPCWSTR, dst: HANDLE
         let dest_values = reg.keys.entry(target.clone()).or_default();
         if !values.is_empty() {
             dest_values.extend(values);
+            reg.record_write(&target);
             written.push(target);
         }
     }
@@ -431,6 +439,9 @@ pub unsafe extern "win64" fn RegRenameKey(key: HANDLE, sub: LPCWSTR, new_name: L
         if let Some(display) = reg.key_names.remove(&name) {
             reg.key_names.insert(renamed.clone(), display);
         }
+        if let Some(metadata) = reg.metadata.remove(&name) {
+            reg.metadata.insert(renamed.clone(), metadata);
+        }
         if let Some(weak) = reg.open_paths.remove(&name) {
             if let Some(path) = weak.upgrade() {
                 *path.write().unwrap() = Some(renamed.clone());
@@ -439,6 +450,8 @@ pub unsafe extern "win64" fn RegRenameKey(key: HANDLE, sub: LPCWSTR, new_name: L
         }
     }
     reg.key_names.insert(new.clone(), new_name);
+    reg.record_write(&new);
+    reg.record_write(parent);
     let fired = reg.take_triggered(&[&old, parent], REG_NOTIFY_CHANGE_NAME);
     for watch in &mut reg.watchers {
         if path_matches_watch(&old, true, &watch.path) {
@@ -671,7 +684,12 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [0, 0, 0, 0, 1, 1, 3, 0]
             );
-            assert_eq!(ft.read_unaligned(), 0);
+            let last_write = ft.read_unaligned();
+            assert_ne!(last_write, 0);
+            assert_eq!(
+                last_write,
+                super::super::registry_key_info(h, None, 1).unwrap().modified
+            );
             field(0).write_unaligned(2);
             assert_eq!(
                 RegEnumValueW(

@@ -7,35 +7,25 @@ use std::cell::Cell;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
-// Wine 12.0-rc2 dlls/comdlg32/commdlg.c uses thread-local extended errors.
+pub(in crate::misc) mod wine_file;
+pub use wine_file::{GetOpenFileNameA, GetOpenFileNameW, GetSaveFileNameA, GetSaveFileNameW};
+// @exports GetOpenFileNameA GetOpenFileNameW GetSaveFileNameA GetSaveFileNameW
+
+mod wine_print;
+pub use wine_print::{PageSetupDlgA, PageSetupDlgW, PrintDlgA, PrintDlgExA, PrintDlgExW, PrintDlgW};
+// @exports PageSetupDlgA PageSetupDlgW PrintDlgA PrintDlgExA PrintDlgExW PrintDlgW
+
+mod wine_find;
+pub use wine_find::{FindTextA, FindTextW, ReplaceTextA, ReplaceTextW};
+// @exports FindTextA FindTextW ReplaceTextA ReplaceTextW
+
+// Wine 12.0-rc2 dlls/comdlg32/cdlg32.c uses thread-local extended errors.
 thread_local! {
     static LAST_COMMDLG_ERR: Cell<u32> = const { Cell::new(0) };
 }
 
 pub unsafe extern "win64" fn CommDlgExtendedError() -> u32 {
     LAST_COMMDLG_ERR.get()
-}
-
-pub unsafe extern "win64" fn GetOpenFileNameW(ofn: *mut u8) -> BOOL {
-    if ofn.is_null() {
-        LAST_COMMDLG_ERR.set(0xFFFF); // CDERR_DIALOGFAILURE
-        return FALSE;
-    }
-    // Zero return (= user cancelled) with CommDlgExtendedError() == 0 is standard Win32 cancel behavior.
-    LAST_COMMDLG_ERR.set(0);
-    FALSE
-}
-
-pub unsafe extern "win64" fn GetOpenFileNameA(ofn: *mut u8) -> BOOL {
-    GetOpenFileNameW(ofn)
-}
-
-pub unsafe extern "win64" fn GetSaveFileNameW(ofn: *mut u8) -> BOOL {
-    GetOpenFileNameW(ofn)
-}
-
-pub unsafe extern "win64" fn GetSaveFileNameA(ofn: *mut u8) -> BOOL {
-    GetOpenFileNameW(ofn)
 }
 
 pub unsafe extern "win64" fn ChooseColorW(_cc: *mut u8) -> BOOL {

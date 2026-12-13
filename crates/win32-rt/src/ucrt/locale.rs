@@ -12,10 +12,13 @@ use super::errno::{self, EILSEQ, EINVAL, ERANGE};
 use super::string as crt;
 use crate::kernel32::string::{self as kstr, ResolvedLocale};
 use crate::strings::*;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub(crate) mod legacy_layout;
 
 const LC_ALL: i32 = 0;
 const LC_COLLATE: i32 = 1;
@@ -34,33 +37,58 @@ static CTYPE_CP: AtomicU32 = AtomicU32::new(0);
 static COLLATE_CP: AtomicU32 = AtomicU32::new(0);
 static MB_CODEPAGE: AtomicI32 = AtomicI32::new(ACP as i32);
 
+// The CRT has independent LC_CTYPE and multibyte settings. On opt-in,
+// snapshot both. Keep immutable category data in a Cell so character,
+// numeric and time operations never take a state lock on the hot path.
+#[derive(Clone, Copy)]
+struct LocaleView {
+    is_c: bool,
+    ctype: u32,
+    collate: u32,
+    decimal: &'static NumericDecimal,
+    time: &'static TimeLocaleNames,
+}
+
+thread_local! {
+    static THREAD_LOCALE: RefCell<Option<LocaleState>> = const { RefCell::new(None) };
+    static THREAD_VIEW: Cell<Option<LocaleView>> = const { Cell::new(None) };
+    static THREAD_MBCP: Cell<Option<i32>> = const { Cell::new(None) };
+    static THREAD_MBCTYPE: Cell<[u8; 257]> = const { Cell::new([0; 257]) };
+    static THREAD_MBCASEMAP: Cell<[u8; 256]> = const { Cell::new([0; 256]) };
+}
+
+pub(crate) fn per_thread_locale() -> bool {
+    THREAD_VIEW.get().is_some()
+}
+
 pub fn c_locale_active() -> bool {
-    C_LOCALE.load(Ordering::Relaxed)
+    THREAD_VIEW.get().map_or_else(|| C_LOCALE.load(Ordering::Relaxed), |v| v.is_c)
 }
 
 /// Multibyte code page of the current CRT `LC_CTYPE` locale (0 = "C": bytes map 1:1).
 pub fn mb_cp() -> u32 {
-    CTYPE_CP.load(Ordering::Relaxed)
+    THREAD_VIEW.get().map_or_else(|| CTYPE_CP.load(Ordering::Relaxed), |v| v.ctype)
 }
 
-/// Multibyte code page for an optional `_locale_t` (falling back to the current global `LC_CTYPE`).
-pub(super) unsafe fn locale_obj_cp(l: *mut c_void) -> u32 {
+/// Multibyte code page for an optional `_locale_t` (falling back to the current `LC_CTYPE`).
+pub(crate) unsafe fn locale_obj_cp(l: *mut c_void) -> u32 {
     if l.is_null() {
         mb_cp()
     } else {
-        let e = &(*(l as *const LocaleObj)).cats[(LC_CTYPE - 1) as usize];
+        let e = &locale_snapshot(l).cats[(LC_CTYPE - 1) as usize];
         if e.is_c { 0 } else { e.cp }
     }
 }
 
-/// `(cp, icu_locale)` for the active global `LC_CTYPE` or an explicit `_locale_t`.
+/// `(cp, icu_locale)` for the active `LC_CTYPE` or an explicit `_locale_t`.
 pub(super) unsafe fn ctype_cp_and_icu(l: *mut c_void) -> (u32, String) {
     let (is_c, cp, bcp47) = if l.is_null() {
-        let st = global_state().lock().unwrap();
-        let e = &st.cats[(LC_CTYPE - 1) as usize];
-        (e.is_c, e.cp, e.bcp47.clone())
+        with_locale_state(|st, _| {
+            let e = &st.cats[(LC_CTYPE - 1) as usize];
+            (e.is_c, e.cp, e.bcp47.clone())
+        })
     } else {
-        let e = &(*(l as *const LocaleObj)).cats[(LC_CTYPE - 1) as usize];
+        let e = &locale_snapshot(l).cats[(LC_CTYPE - 1) as usize];
         (e.is_c, e.cp, e.bcp47.clone())
     };
     if is_c || cp == 0 {
@@ -116,27 +144,33 @@ fn numeric_decimal_for_entry(num: &LocaleEntry) -> &'static NumericDecimal {
 }
 
 /// Active `LC_NUMERIC` narrow decimal separator bytes (encoded in the locale's code page).
-pub(super) unsafe fn numeric_decimal_narrow(l: *mut c_void) -> &'static [u8] {
+pub(crate) unsafe fn numeric_decimal_narrow(l: *mut c_void) -> &'static [u8] {
     if l.is_null() {
-        (*ACTIVE_NUMERIC_DEC.load(Ordering::Acquire)).narrow
+        THREAD_VIEW.get().map_or_else(
+            || (*ACTIVE_NUMERIC_DEC.load(Ordering::Acquire)).narrow,
+            |v| v.decimal.narrow,
+        )
     } else {
-        let e = &(*(l as *const LocaleObj)).cats[(LC_NUMERIC - 1) as usize];
+        let e = &locale_snapshot(l).cats[(LC_NUMERIC - 1) as usize];
         numeric_decimal_for_entry(e).narrow
     }
 }
 
 /// Active `LC_NUMERIC` wide (UTF-16) decimal separator code units.
-pub(super) unsafe fn numeric_decimal_wide(l: *mut c_void) -> &'static [u16] {
+pub(crate) unsafe fn numeric_decimal_wide(l: *mut c_void) -> &'static [u16] {
     if l.is_null() {
-        (*ACTIVE_NUMERIC_DEC.load(Ordering::Acquire)).wide
+        THREAD_VIEW.get().map_or_else(
+            || (*ACTIVE_NUMERIC_DEC.load(Ordering::Acquire)).wide,
+            |v| v.decimal.wide,
+        )
     } else {
-        let e = &(*(l as *const LocaleObj)).cats[(LC_NUMERIC - 1) as usize];
+        let e = &locale_snapshot(l).cats[(LC_NUMERIC - 1) as usize];
         numeric_decimal_for_entry(e).wide
     }
 }
 
 /// Encode `s` into `cp` bytes (`0` or `65001` => UTF-8).
-pub(super) fn encode_in_cp(s: &str, cp: u32) -> Vec<u8> {
+pub(crate) fn encode_in_cp(s: &str, cp: u32) -> Vec<u8> {
     if cp == 0 || cp == 65001 {
         return s.as_bytes().to_vec();
     }
@@ -146,19 +180,20 @@ pub(super) fn encode_in_cp(s: &str, cp: u32) -> Vec<u8> {
         .unwrap_or_else(|_| s.as_bytes().to_vec())
 }
 
-/// `(is_c, cp, bcp47)` for the active global `LC_COLLATE` or an explicit `_locale_t`.
+/// `(is_c, cp, bcp47)` for the active `LC_COLLATE` or an explicit `_locale_t`.
 pub(super) unsafe fn collate_cp_and_bcp47(l: *mut c_void) -> (bool, u32, String) {
     if l.is_null() {
-        let st = global_state().lock().unwrap();
-        let e = &st.cats[(LC_COLLATE - 1) as usize];
-        (e.is_c, e.cp, e.bcp47.clone())
+        with_locale_state(|st, _| {
+            let e = &st.cats[(LC_COLLATE - 1) as usize];
+            (e.is_c, e.cp, e.bcp47.clone())
+        })
     } else {
-        let e = &(*(l as *const LocaleObj)).cats[(LC_COLLATE - 1) as usize];
+        let e = &locale_snapshot(l).cats[(LC_COLLATE - 1) as usize];
         (e.is_c, e.cp, e.bcp47.clone())
     }
 }
 
-pub(super) struct TimeLocaleNames {
+pub(crate) struct TimeLocaleNames {
     pub is_c: bool,
     pub cp: u32,
     pub bcp47: String,
@@ -248,13 +283,16 @@ fn time_names_for_entry(e: &LocaleEntry) -> &'static TimeLocaleNames {
     leaked
 }
 
-/// Active `LC_TIME` localized names/patterns for global locale (`l == NULL`) or explicit `_locale_t`.
-pub(super) unsafe fn time_locale_names(l: *mut c_void) -> &'static TimeLocaleNames {
+/// Active `LC_TIME` localized names/patterns for the active locale (`l == NULL`) or explicit `_locale_t`.
+pub(crate) unsafe fn time_locale_names(l: *mut c_void) -> &'static TimeLocaleNames {
     if l.is_null() {
+        if let Some(view) = THREAD_VIEW.get() {
+            return view.time;
+        }
         let p = ACTIVE_TIME_NAMES.load(Ordering::Acquire);
         if p.is_null() { c_time_names() } else { &*p }
     } else {
-        let e = &(*(l as *const LocaleObj)).cats[(LC_TIME - 1) as usize];
+        let e = &locale_snapshot(l).cats[(LC_TIME - 1) as usize];
         time_names_for_entry(e)
     }
 }
@@ -313,23 +351,73 @@ fn global_state() -> &'static Mutex<LocaleState> {
     })
 }
 
-fn sync_atomics(st: &LocaleState) {
+// Wine dlls/msvcrt/mtdll.h maps _SETLOCALE_LOCK to the same recursive
+// lock exposed through _lock(19) and _unlock(19) by the legacy CRT.
+const SETLOCALE_LOCK: i32 = 19;
+
+struct LocaleGuard(std::marker::PhantomData<*mut ()>);
+
+impl LocaleGuard {
+    fn acquire() -> Self {
+        unsafe { _lock_locales() };
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl Drop for LocaleGuard {
+    fn drop(&mut self) {
+        unsafe { _unlock_locales() };
+    }
+}
+
+fn with_locale_state<T>(f: impl FnOnce(&mut LocaleState, bool) -> T) -> T {
+    if per_thread_locale() {
+        THREAD_LOCALE.with(|slot| f(slot.borrow_mut().as_mut().unwrap(), true))
+    } else {
+        // Keep termination deferred until the recursive _SETLOCALE_LOCK
+        // has been released too, even when a nested allocator lock exits.
+        let _defer = crate::thread::TerminateDeferGuard::enter();
+        let _guard = LocaleGuard::acquire();
+        f(&mut global_state().lock().unwrap(), false)
+    }
+}
+
+fn publish_locale(st: &LocaleState, private: bool) {
+    legacy_layout::update_current(private, true);
     let ctype = &st.cats[(LC_CTYPE - 1) as usize];
     let collate = &st.cats[(LC_COLLATE - 1) as usize];
     let numeric = &st.cats[(LC_NUMERIC - 1) as usize];
-    C_LOCALE.store(ctype.is_c, Ordering::Relaxed);
-    CTYPE_CP.store(ctype.cp, Ordering::Relaxed);
-    COLLATE_CP.store(collate.cp, Ordering::Relaxed);
     let icu_id = if ctype.is_c || ctype.cp == 0 {
         String::new()
     } else {
         kstr::resolve_locale_tag(&ctype.bcp47).map(|r| r.icu_id).unwrap_or_default()
     };
-    super::string::refresh_global_ctype_tables(if ctype.is_c { 0 } else { ctype.cp }, &icu_id);
     let dec = numeric_decimal_for_entry(numeric);
-    ACTIVE_NUMERIC_DEC.store(dec as *const NumericDecimal as *mut NumericDecimal, Ordering::Release);
     let tnames = time_names_for_entry(&st.cats[(LC_TIME - 1) as usize]);
+    let handles = st.cats.each_ref().map(|cat| {
+        if cat.is_c { 0 } else { kstr::resolve_locale_tag(&cat.bcp47).map_or(0, |loc| loc.lcid) }
+    });
+    crt::refresh_ctype_tables(ctype.cp, &icu_id, private);
+    let table = unsafe { crt::__pctype_func() };
+    if private {
+        THREAD_VIEW.set(Some(LocaleView {
+            is_c: ctype.is_c,
+            ctype: ctype.cp,
+            collate: collate.cp,
+            decimal: dec,
+            time: tnames,
+        }));
+        crate::msvcrt::locale::publish_local_locale(ctype.max_char_size(), table, handles);
+        return;
+    }
+    C_LOCALE.store(ctype.is_c, Ordering::Relaxed);
+    CTYPE_CP.store(ctype.cp, Ordering::Relaxed);
+    COLLATE_CP.store(collate.cp, Ordering::Relaxed);
+    ACTIVE_NUMERIC_DEC.store(dec as *const NumericDecimal as *mut NumericDecimal, Ordering::Release);
     ACTIVE_TIME_NAMES.store(tnames as *const TimeLocaleNames as *mut TimeLocaleNames, Ordering::Release);
+    crate::msvcrt::locale::publish_locale(
+        ctype.cp, collate.cp, ctype.max_char_size(), table, handles,
+    );
 }
 
 fn intern_bytes(bytes: &[u8]) -> *mut u8 {
@@ -356,7 +444,7 @@ pub(super) fn intern_in_cp_str(s: &str, cp: u32) -> *const u8 {
     intern_in_cp(s, cp)
 }
 
-pub(super) fn intern_wide_str(s: &str) -> *const u16 {
+pub(crate) fn intern_wide_str(s: &str) -> *const u16 {
     intern_wide(s) as *const u16
 }
 
@@ -591,7 +679,10 @@ fn apply_setlocale(cat: i32, name: Option<&str>) -> Option<String> {
     if !(LC_ALL..=LC_TIME).contains(&cat) {
         return None;
     }
-    let mut st = global_state().lock().unwrap();
+    with_locale_state(|st, private| set_locale_state(st, private, cat, name))
+}
+
+fn set_locale_state(st: &mut LocaleState, private: bool, cat: i32, name: Option<&str>) -> Option<String> {
     if let Some(n) = name {
         if cat == LC_ALL && n.contains(';') && n.contains('=') {
             // Composite string: `LC_COLLATE=...;LC_CTYPE=...;...`
@@ -619,9 +710,9 @@ fn apply_setlocale(cat: i32, name: Option<&str>) -> Option<String> {
                 st.cats[(cat - 1) as usize] = entry;
             }
         }
-        sync_atomics(&st);
+        publish_locale(st, private);
     }
-    Some(format_current_name(&st, cat))
+    Some(format_current_name(st, cat))
 }
 
 pub unsafe extern "win64" fn setlocale(cat: i32, name: *const u8) -> *mut u8 {
@@ -678,9 +769,21 @@ pub struct Lconv {
 unsafe impl Sync for Lconv {}
 unsafe impl Send for Lconv {}
 
-fn lconv_c() -> &'static Lconv {
-    static L: OnceLock<Lconv> = OnceLock::new();
-    L.get_or_init(|| {
+// Wine's __lconv_init switches the eight unavailable C monetary fields
+// from CHAR_MAX to UCHAR_MAX. Publish immutable snapshots so concurrent
+// readers never see a mix of signed and unsigned sentinels.
+static C_MONETARY_MAX: AtomicU8 = AtomicU8::new(i8::MAX as u8);
+
+pub unsafe extern "win64" fn __initialize_lconv_for_unsigned_char() -> i32 {
+    C_MONETARY_MAX.store(u8::MAX, Ordering::Release);
+    0
+}
+
+fn lconv_c(unavailable: u8) -> &'static Lconv {
+    static SIGNED: OnceLock<Lconv> = OnceLock::new();
+    static UNSIGNED: OnceLock<Lconv> = OnceLock::new();
+    let slot = if unavailable == u8::MAX { &UNSIGNED } else { &SIGNED };
+    slot.get_or_init(|| {
         let e = leak_ansi_z("");
         let we = leak_wide_z("");
         Lconv {
@@ -694,14 +797,14 @@ fn lconv_c() -> &'static Lconv {
             mon_grouping: e,
             positive_sign: e,
             negative_sign: e,
-            int_frac_digits: 127,
-            frac_digits: 127,
-            p_cs_precedes: 127,
-            p_sep_by_space: 127,
-            n_cs_precedes: 127,
-            n_sep_by_space: 127,
-            p_sign_posn: 127,
-            n_sign_posn: 127,
+            int_frac_digits: unavailable,
+            frac_digits: unavailable,
+            p_cs_precedes: unavailable,
+            p_sep_by_space: unavailable,
+            n_cs_precedes: unavailable,
+            n_sep_by_space: unavailable,
+            p_sign_posn: unavailable,
+            n_sign_posn: unavailable,
             w_decimal_point: leak_wide_z("."),
             w_thousands_sep: we,
             w_int_curr_symbol: we,
@@ -728,10 +831,11 @@ fn grouping_bytes(s: &str) -> String {
 }
 
 fn build_lconv(num: &LocaleEntry, mon: &LocaleEntry) -> *const Lconv {
+    let unavailable = if mon.is_c { C_MONETARY_MAX.load(Ordering::Acquire) } else { 0 };
     if num.is_c && mon.is_c {
-        return lconv_c();
+        return lconv_c(unavailable);
     }
-    let key = format!("{}|{}|{}|{}", num.bcp47, num.cp, mon.bcp47, mon.cp);
+    let key = format!("{}|{}|{}|{}|{unavailable}", num.bcp47, num.cp, mon.bcp47, mon.cp);
     struct SyncMap(Mutex<HashMap<String, usize>>);
     unsafe impl Sync for SyncMap {}
     static CACHE: OnceLock<SyncMap> = OnceLock::new();
@@ -777,13 +881,13 @@ fn build_lconv(num: &LocaleEntry, mon: &LocaleEntry) -> *const Lconv {
             String::new(),
             String::new(),
             String::new(),
-            127u8,
-            127u8,
-            127u8,
-            127u8,
-            127u8,
-            127u8,
-            127u8,
+            unavailable,
+            unavailable,
+            unavailable,
+            unavailable,
+            unavailable,
+            unavailable,
+            unavailable,
         )
     } else if let Some(loc) = kstr::resolve_locale_tag(&mon.bcp47) {
         let q_u8 = |lctype: u32, def: u8| -> u8 {
@@ -860,21 +964,21 @@ fn build_lconv(num: &LocaleEntry, mon: &LocaleEntry) -> *const Lconv {
 }
 
 pub unsafe extern "win64" fn localeconv() -> *const Lconv {
-    let st = global_state().lock().unwrap();
-    let num = st.cats[(LC_NUMERIC - 1) as usize].clone();
-    let mon = st.cats[(LC_MONETARY - 1) as usize].clone();
-    drop(st);
+    let (num, mon) = with_locale_state(|st, _| (
+        st.cats[(LC_NUMERIC - 1) as usize].clone(),
+        st.cats[(LC_MONETARY - 1) as usize].clone(),
+    ));
     build_lconv(&num, &mon)
 }
 
 pub unsafe extern "win64" fn ___lc_codepage_func() -> u32 {
-    CTYPE_CP.load(Ordering::Relaxed)
+    mb_cp()
 }
 pub unsafe extern "win64" fn ___lc_collate_cp_func() -> u32 {
-    COLLATE_CP.load(Ordering::Relaxed)
+    THREAD_VIEW.get().map_or_else(|| COLLATE_CP.load(Ordering::Relaxed), |v| v.collate)
 }
 pub unsafe extern "win64" fn ___mb_cur_max_func() -> i32 {
-    let cp = CTYPE_CP.load(Ordering::Relaxed);
+    let cp = mb_cp();
     if cp == 0 {
         1
     } else {
@@ -885,20 +989,22 @@ pub unsafe extern "win64" fn ___mb_cur_max_l_func(l: *mut c_void) -> i32 {
     if l.is_null() {
         return ___mb_cur_max_func();
     }
-    let obj = &*(l as *const LocaleObj);
+    let obj = locale_snapshot(l);
     obj.cats[(LC_CTYPE - 1) as usize].max_char_size()
 }
 
 pub unsafe extern "win64" fn ___lc_locale_name_func() -> *const *const u16 {
-    let st = global_state().lock().unwrap();
-    let mut ptrs = [0usize; 6];
-    for i in 0..5 {
-        let e = &st.cats[i];
-        ptrs[i + 1] = if e.is_c { 0 } else { intern_wide(&e.bcp47) as usize };
-    }
-    ptrs[0] = ptrs[LC_CTYPE as usize];
-    let key = ptrs;
-    drop(st);
+    let key = with_locale_state(|st, _| {
+        let mut ptrs = [0usize; 6];
+        for (dst, e) in ptrs[1..].iter_mut().zip(&st.cats) {
+            if !e.is_c {
+                *dst = intern_wide(&e.bcp47) as usize;
+            }
+        }
+        // LC_ALL is a selector, without its own name. See Wine's
+        // msvcr120/tests/msvcr120.c test____lc_locale_name_func.
+        ptrs
+    });
     struct SyncMap(Mutex<HashMap<[usize; 6], usize>>);
     unsafe impl Sync for SyncMap {}
     static CACHE: OnceLock<SyncMap> = OnceLock::new();
@@ -913,32 +1019,146 @@ pub unsafe extern "win64" fn ___lc_locale_name_func() -> *const *const u16 {
     ptr as *const *const u16
 }
 
-static THREAD_LOCALE_MODE: AtomicI32 = AtomicI32::new(2); // _DISABLE_PER_THREAD_LOCALE
-
 pub unsafe extern "win64" fn _configthreadlocale(flag: i32) -> i32 {
-    let old = THREAD_LOCALE_MODE.load(Ordering::Relaxed);
-    if flag == 1 || flag == 2 {
-        THREAD_LOCALE_MODE.store(flag, Ordering::Relaxed);
-    } else if flag != 0 && flag != -1 {
-        return -1;
+    config_thread_locale(flag, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn config_thread_locale(
+    flag: i32,
+    invalid: fn(&str),
+) -> i32 {
+    const ENABLE: i32 = 1;
+    const DISABLE: i32 = 2;
+    let old = if per_thread_locale() { ENABLE } else { DISABLE };
+    match flag {
+        0 => {}
+        ENABLE if old == DISABLE => {
+            let st = with_locale_state(|global, _| LocaleState { cats: global.cats.clone() });
+            set_thread_mbcp(MB_CODEPAGE.load(Ordering::Acquire));
+            publish_locale(&st, true);
+            THREAD_LOCALE.replace(Some(st));
+        }
+        DISABLE if old == ENABLE => {
+            legacy_layout::update_current(true, true);
+            legacy_layout::update_current(true, false);
+            THREAD_VIEW.set(None);
+            THREAD_MBCP.set(None);
+            crt::clear_thread_ctype_tables();
+            THREAD_LOCALE.take();
+        }
+        ENABLE | DISABLE => {}
+        _ => {
+            invalid_locale_param("_configthreadlocale", invalid);
+            return -1;
+        }
     }
     old
 }
-#[inline(never)]
-pub unsafe extern "win64" fn _lock_locales() {}
-#[inline(never)]
-pub unsafe extern "win64" fn _unlock_locales() {}
 
-/// `_locale_t` handles: heap object carrying per-category [`LocaleEntry`] values
-/// (indexed `LC_COLLATE(1) - 1` .. `LC_TIME(5) - 1`, unspecified categories default to `"C"`).
-struct LocaleObj {
-    // Unlike the character-conversion code page, this can be changed by
-    // _setmbcp independently of LC_CTYPE. A snapshot must preserve both.
+pub unsafe extern "win64" fn _lock_locales() {
+    crate::msvcrt::_lock(SETLOCALE_LOCK);
+}
+
+pub unsafe extern "win64" fn _unlock_locales() {
+    crate::msvcrt::_unlock(SETLOCALE_LOCK);
+}
+
+// Win64 corecrt.h exposes the first three fields of __crt_locale_data.
+// _chvalidchk_l and _ischartype_l read this prefix directly, even when
+// no call to a function in this DLL occurs.
+#[repr(C)]
+struct LocalePublic {
+    pctype: *const u16,
+    mb_cur_max: i32,
+    lc_codepage: u32,
+}
+const _: () = assert!(std::mem::size_of::<LocalePublic>() == 16);
+const _: () = assert!(std::mem::offset_of!(LocalePublic, mb_cur_max) == 8);
+const _: () = assert!(std::mem::offset_of!(LocalePublic, lc_codepage) == 12);
+
+enum LocaleStorage {
+    Modern {
+        _info: Box<LocalePublic>,
+        _mb: Box<legacy_layout::MbcInfo>,
+    },
+    Legacy {
+        _views: Box<legacy_layout::LegacyLayout>,
+    },
+}
+
+#[repr(C)]
+struct LocaleHandle {
+    // Exactly the two pointers in the public _locale_tstruct.
+    pair: [usize; 2],
+    _storage: LocaleStorage,
+}
+
+struct LocaleSnapshot {
+    pair: [usize; 2],
     mbcs_codepage: u32,
     cats: [LocaleEntry; 5],
 }
 
-fn build_locale_obj(cat: i32, raw: &str) -> Option<*mut c_void> {
+// Keep Rust strings outside the guest-visible _locale_tstruct. Callers can
+// copy its two pointers to a packed record. Such a borrowed view is valid
+// until the owning locale is freed. Never cast one to a Rust allocation.
+fn live_locales() -> &'static Mutex<HashMap<usize, Arc<LocaleSnapshot>>> {
+    static LIVE: OnceLock<Mutex<HashMap<usize, Arc<LocaleSnapshot>>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe fn locale_snapshot(l: *mut c_void) -> Arc<LocaleSnapshot> {
+    let pair = l.cast::<[usize; 2]>().read_unaligned();
+    let live = live_locales().lock().unwrap();
+    let known = live.get(&(l as usize)).filter(|s| s.pair == pair)
+        .or_else(|| live.values().find(|s| s.pair == pair));
+    if let Some(snapshot) = known {
+        return Arc::clone(snapshot);
+    }
+    drop(live);
+    // Foreign _locale_t internals are not interchangeable between CRTs.
+    // Don't traverse a stale or unrecognized locinfo as a Rust object.
+    log::warn!("unrecognized _locale_t view {l:p}, using C classification");
+    errno::set(EINVAL);
+    static C: OnceLock<Arc<LocaleSnapshot>> = OnceLock::new();
+    Arc::clone(C.get_or_init(|| Arc::new(LocaleSnapshot {
+        pair: [0; 2],
+        mbcs_codepage: 0,
+        cats: std::array::from_fn(|_| LocaleEntry::c_locale()),
+    })))
+}
+
+fn own_locale(
+    cats: [LocaleEntry; 5], mbcs_codepage: u32, version: u16, current: bool,
+) -> Option<*mut c_void> {
+    let (pair, storage) = if version >= 140 {
+        let ctype = &cats[(LC_CTYPE - 1) as usize];
+        let icu = if ctype.is_c {
+            String::new()
+        } else {
+            kstr::resolve_locale_tag(&ctype.bcp47).map(|r| r.icu_id).unwrap_or_default()
+        };
+        let (base, _, _) = crt::locale_table_ptrs(ctype.cp, &icu);
+        let info = Box::new(LocalePublic {
+            pctype: base.wrapping_add(1), // the preceding entry is EOF
+            mb_cur_max: ctype.max_char_size(),
+            lc_codepage: ctype.cp,
+        });
+        let mb = legacy_layout::make_mbcinfo(mbcs_codepage, ctype);
+        let pair = [std::ptr::from_ref(&*info) as usize, std::ptr::from_ref(&*mb) as usize];
+        (pair, LocaleStorage::Modern { _info: info, _mb: mb })
+    } else {
+        let views = Box::new(legacy_layout::new(&cats, mbcs_codepage, version, current)?);
+        let (locinfo, mbcinfo) = views.pointers();
+        ([locinfo as usize, mbcinfo as usize], LocaleStorage::Legacy { _views: views })
+    };
+    let handle = Box::into_raw(Box::new(LocaleHandle { pair, _storage: storage }));
+    let snapshot = Arc::new(LocaleSnapshot { pair, mbcs_codepage, cats });
+    live_locales().lock().unwrap().insert(handle as usize, snapshot);
+    Some(handle.cast())
+}
+
+fn build_locale_obj(cat: i32, raw: &str, version: u16) -> Option<*mut c_void> {
     let mut cats = [
         LocaleEntry::c_locale(),
         LocaleEntry::c_locale(),
@@ -970,36 +1190,55 @@ fn build_locale_obj(cat: i32, raw: &str) -> Option<*mut c_void> {
         }
     }
     let mbcs_codepage = cats[(LC_CTYPE - 1) as usize].cp;
-    Some(Box::into_raw(Box::new(LocaleObj { cats, mbcs_codepage })) as *mut c_void)
+    own_locale(cats, mbcs_codepage, version, false)
 }
 
 pub unsafe extern "win64" fn _create_locale(cat: i32, name: *const u8) -> *mut c_void {
+    create_locale_for(cat, name, 140)
+}
+
+unsafe fn create_locale_for(cat: i32, name: *const u8, version: u16) -> *mut c_void {
     if !(LC_ALL..=LC_TIME).contains(&cat) || name.is_null() {
         return std::ptr::null_mut();
     }
-    build_locale_obj(cat, &from_ansi(name)).unwrap_or(std::ptr::null_mut())
+    build_locale_obj(cat, &from_ansi(name), version).unwrap_or(std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn _wcreate_locale(cat: i32, name: *const u16) -> *mut c_void {
+    wcreate_locale_for(cat, name, 140)
+}
+
+unsafe fn wcreate_locale_for(cat: i32, name: *const u16, version: u16) -> *mut c_void {
     if !(LC_ALL..=LC_TIME).contains(&cat) || name.is_null() {
         return std::ptr::null_mut();
     }
-    build_locale_obj(cat, &from_wide(name)).unwrap_or(std::ptr::null_mut())
+    build_locale_obj(cat, &from_wide(name), version).unwrap_or(std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn _free_locale(l: *mut c_void) {
-    if !l.is_null() {
-        drop(Box::from_raw(l as *mut LocaleObj));
+    if l.is_null() {
+        return;
+    }
+    let owned = live_locales().lock().unwrap().remove(&(l as usize));
+    if owned.is_some() {
+        // Drop the locale after releasing the registry, including any
+        // legacy time snapshot and reference-counted category tables.
+        drop(Box::from_raw(l.cast::<LocaleHandle>()));
+    } else {
+        errno::set(EINVAL);
     }
 }
 pub unsafe extern "win64" fn _get_current_locale() -> *mut c_void {
-    let cats = global_state().lock().unwrap().cats.clone();
-    let mbcs_codepage = MB_CODEPAGE.load(Ordering::Relaxed) as u32;
-    Box::into_raw(Box::new(LocaleObj { cats, mbcs_codepage })) as *mut c_void
+    current_locale_for(140)
+}
+
+unsafe fn current_locale_for(version: u16) -> *mut c_void {
+    let cats = with_locale_state(|st, _| st.cats.clone());
+    own_locale(cats, _getmbcp() as u32, version, true).unwrap_or(std::ptr::null_mut())
 }
 pub unsafe extern "win64" fn __acrt_get_qualified_locale(_a: *const c_void, _b: *mut c_void, _c: *mut c_void) -> i32 {
     0
 }
 pub unsafe extern "win64" fn _getmbcp() -> i32 {
-    MB_CODEPAGE.load(Ordering::Relaxed)
+    THREAD_MBCP.get().unwrap_or_else(|| MB_CODEPAGE.load(Ordering::Acquire))
 }
 pub unsafe extern "win64" fn _setmbcp(cp: i32) -> i32 {
     let resolved = match cp {
@@ -1013,7 +1252,11 @@ pub unsafe extern "win64" fn _setmbcp(cp: i32) -> i32 {
             return -1;
         }
     };
-    publish_mbctype(Some(resolved));
+    if per_thread_locale() {
+        set_thread_mbcp(resolved);
+    } else {
+        publish_mbctype(Some(resolved));
+    }
     0
 }
 
@@ -1022,11 +1265,9 @@ pub unsafe extern "win64" fn _setmbcp(cp: i32) -> i32 {
 /// the standard C character conversion routines, which use LC_CTYPE.
 pub(super) unsafe fn mbcs_cp(l: *mut c_void) -> u32 {
     if l.is_null() {
-        MB_CODEPAGE.load(Ordering::Relaxed) as u32
+        _getmbcp() as u32
     } else {
-        // _locale_t is an opaque host allocation from _create_locale or
-        // _get_current_locale, never a guest-defined struct.
-        (*(l as *const LocaleObj)).mbcs_codepage
+        locale_snapshot(l).mbcs_codepage
     }
 }
 
@@ -1051,13 +1292,21 @@ pub unsafe extern "win64" fn __iswcsymf(c: u16) -> i32 {
     (c == b'_' as u16 || crt::iswalpha(c) != 0) as i32
 }
 
+pub unsafe extern "win64" fn _iswcsym_l(c: u16, l: *mut c_void) -> i32 {
+    (c == b'_' as u16 || _iswalnum_l(c, l) != 0) as i32
+}
+
+pub unsafe extern "win64" fn _iswcsymf_l(c: u16, l: *mut c_void) -> i32 {
+    (c == b'_' as u16 || _iswalpha_l(c, l) != 0) as i32
+}
+
 pub unsafe extern "win64" fn is_wctype(c: u16, mask: u16) -> i32 {
     crt::iswctype(c, mask)
 }
 
 // The public MSVCRT _ALPHA mask includes both case bits, while the
 // kernel's C1_ALPHA and our raw ctype table bit are just 0x0100.
-const ALPHA_MASK: u16 = crt::_ALPHA | crt::_LOWER | crt::_UPPER;
+const ALPHA_MASK: u16 = crt::ALPHA_MASK;
 const GRAPH_MASK: u16 = ALPHA_MASK | crt::_DIGIT | crt::_PUNCT;
 const PRINT_MASK: u16 = GRAPH_MASK | crt::_BLANK;
 
@@ -1098,39 +1347,49 @@ pub unsafe extern "win64" fn towctrans(c: u16, category: u16) -> u16 {
 
 // Wine's wide classification uses the Unicode tables independent of
 // LC_CTYPE. The locale only affects conversion to/from multibyte text.
-macro_rules! wide_classifier {
-    ($($name:ident => $mask:expr;)*) => {$(
-        pub unsafe extern "win64" fn $name(c: u16, l: *mut c_void) -> i32 {
-            crt::_iswctype_l(c, $mask, l)
-        }
-    )*};
+// Use explicit signatures so the ARM64 Win64 pass guards each wint_t.
+pub unsafe extern "win64" fn _iswalnum_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswalnum(c)
 }
-
-wide_classifier! {
-    _iswalnum_l => ALPHA_MASK | crt::_DIGIT;
-    _iswalpha_l => ALPHA_MASK;
-    _iswcntrl_l => crt::_CONTROL;
-    _iswdigit_l => crt::_DIGIT;
-    _iswgraph_l => GRAPH_MASK;
-    _iswlower_l => crt::_LOWER;
-    _iswprint_l => PRINT_MASK;
-    _iswpunct_l => crt::_PUNCT;
-    _iswspace_l => crt::_SPACE;
-    _iswupper_l => crt::_UPPER;
-    _iswxdigit_l => crt::_HEX;
+pub unsafe extern "win64" fn _iswalpha_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswalpha(c)
 }
-// @exports _iswalnum_l _iswalpha_l _iswcntrl_l _iswdigit_l _iswgraph_l _iswlower_l
-// @exports _iswprint_l _iswpunct_l _iswspace_l _iswupper_l _iswxdigit_l
-
-pub unsafe extern "win64" fn _iswblank_l(c: u16, l: *mut c_void) -> i32 {
-    (c == b'\t' as u16 || crt::_iswctype_l(c, crt::_BLANK, l) != 0) as i32
+pub unsafe extern "win64" fn _iswcntrl_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswcntrl(c)
+}
+pub unsafe extern "win64" fn _iswdigit_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswdigit(c)
+}
+pub unsafe extern "win64" fn _iswgraph_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswgraph(c)
+}
+pub unsafe extern "win64" fn _iswlower_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswlower(c)
+}
+pub unsafe extern "win64" fn _iswprint_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswprint(c)
+}
+pub unsafe extern "win64" fn _iswpunct_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswpunct(c)
+}
+pub unsafe extern "win64" fn _iswspace_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswspace(c)
+}
+pub unsafe extern "win64" fn _iswupper_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswupper(c)
+}
+pub unsafe extern "win64" fn _iswxdigit_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswxdigit(c)
+}
+pub unsafe extern "win64" fn _iswblank_l(c: u16, _l: *mut c_void) -> i32 {
+    crt::iswblank(c)
 }
 
 const NLSCMPERROR: i32 = i32::MAX;
 
-fn invalid_locale_param(name: &str) {
+fn invalid_locale_param(name: &str, invalid: fn(&str)) {
     errno::set(EINVAL);
-    super::runtime::invalid_parameter(name);
+    invalid(name);
 }
 
 unsafe fn compare_units(a: &[u16], b: &[u16], tag: &str, ignore_case: bool) -> i32 {
@@ -1154,12 +1413,20 @@ unsafe fn compare_units(a: &[u16], b: &[u16], tag: &str, ignore_case: bool) -> i
 
 // The _mbs collation APIs use the multibyte code page for DBCS,
 // independently of LC_COLLATE. Non-DBCS locales take the strcoll path.
-unsafe fn mb_collate(
-    a: *const u8, b: *const u8, n: usize, ignore_case: bool, l: *mut c_void,
+// Character-counted DBCS prefixes can have different byte lengths.
+pub(super) unsafe fn mb_collate(
+    a: *const u8, b: *const u8, n: usize, m: usize, ignore_case: bool, l: *mut c_void,
 ) -> i32 {
-    if n == 0 { return 0; }
-    if a.is_null() || b.is_null() {
-        invalid_locale_param("_mbscoll_l");
+    checked_mb_collate(a, b, n, m, ignore_case, l, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn checked_mb_collate(
+    a: *const u8, b: *const u8, n: usize, m: usize, ignore_case: bool, l: *mut c_void,
+    invalid: fn(&str),
+) -> i32 {
+    if n == 0 && m == 0 { return 0; }
+    if a.is_null() || b.is_null() || n > i32::MAX as usize || m > i32::MAX as usize {
+        invalid_locale_param("_mbscoll_l", invalid);
         return NLSCMPERROR;
     }
     let cp = mbcs_cp(l);
@@ -1168,9 +1435,9 @@ unsafe fn mb_collate(
         936 => "zh-CN",
         949 => "ko-KR",
         950 => "zh-TW",
-        _ => return narrow_coll(a, b, Some(n), ignore_case, l),
+        _ => return checked_narrow_coll(a, b, Some(n), ignore_case, l, invalid),
     };
-    let (Ok(wa), Ok(wb)) = (decode_collate(a, n, cp), decode_collate(b, n, cp)) else {
+    let (Ok(wa), Ok(wb)) = (decode_collate(a, n, cp), decode_collate(b, m, cp)) else {
         errno::set(EINVAL);
         return NLSCMPERROR;
     };
@@ -1190,12 +1457,12 @@ unsafe fn mb_collate(
 pub unsafe extern "win64" fn _mbsnbcoll_l(
     a: *const u8, b: *const u8, n: usize, l: *mut c_void,
 ) -> i32 {
-    mb_collate(a, b, n, false, l)
+    mb_collate(a, b, n, n, false, l)
 }
 pub unsafe extern "win64" fn _mbsnbicoll_l(
     a: *const u8, b: *const u8, n: usize, l: *mut c_void,
 ) -> i32 {
-    mb_collate(a, b, n, true, l)
+    mb_collate(a, b, n, n, true, l)
 }
 pub unsafe extern "win64" fn _mbscoll_l(a: *const u8, b: *const u8, l: *mut c_void) -> i32 {
     _mbsnbcoll_l(a, b, i32::MAX as usize, l)
@@ -1224,17 +1491,24 @@ unsafe fn decode_collate(s: *const u8, max: usize, cp: u32) -> Result<Vec<u16>, 
 pub(super) unsafe fn narrow_coll(
     a: *const u8, b: *const u8, max: Option<usize>, ignore_case: bool, l: *mut c_void,
 ) -> i32 {
+    checked_narrow_coll(a, b, max, ignore_case, l, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn checked_narrow_coll(
+    a: *const u8, b: *const u8, max: Option<usize>, ignore_case: bool, l: *mut c_void,
+    invalid: fn(&str),
+) -> i32 {
     let n = max.unwrap_or(usize::MAX);
     if n == 0 {
         return 0;
     }
-    if a.is_null() || b.is_null() {
-        invalid_locale_param("_strcoll_l");
+    if a.is_null() || b.is_null() || max.is_some_and(|n| n > i32::MAX as usize) {
+        invalid_locale_param("_strcoll_l", invalid);
         return NLSCMPERROR;
     }
     let (is_c, cp, tag) = collate_cp_and_bcp47(l);
     if is_c {
-        return if ignore_case { crt::_strnicmp_l(a, b, max.unwrap_or(i32::MAX as usize), l) } else { crt::strncmp(a, b, n) };
+        return if ignore_case { crt::checked_strnicmp(a, b, max.unwrap_or(i32::MAX as usize), l, invalid) } else { crt::strncmp(a, b, n) };
     }
     match (decode_collate(a, n, cp), decode_collate(b, n, cp)) {
         (Ok(wa), Ok(wb)) => compare_units(&wa, &wb, &tag, ignore_case),
@@ -1248,17 +1522,24 @@ pub(super) unsafe fn narrow_coll(
 pub(super) unsafe fn wide_coll(
     a: *const u16, b: *const u16, max: Option<usize>, ignore_case: bool, l: *mut c_void,
 ) -> i32 {
+    checked_wide_coll(a, b, max, ignore_case, l, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn checked_wide_coll(
+    a: *const u16, b: *const u16, max: Option<usize>, ignore_case: bool, l: *mut c_void,
+    invalid: fn(&str),
+) -> i32 {
     let n = max.unwrap_or(usize::MAX);
     if n == 0 {
         return 0;
     }
-    if a.is_null() || b.is_null() {
-        invalid_locale_param("_wcscoll_l");
+    if a.is_null() || b.is_null() || max.is_some_and(|n| n > i32::MAX as usize) {
+        invalid_locale_param("_wcscoll_l", invalid);
         return NLSCMPERROR;
     }
     let (is_c, _, tag) = collate_cp_and_bcp47(l);
     if is_c {
-        return if ignore_case { crt::_wcsnicmp_l(a, b, n, l) } else { crt::wcsncmp(a, b, n) };
+        return if ignore_case { crt::checked_wcsnicmp(a, b, n, l, invalid) } else { crt::wcsncmp(a, b, n) };
     }
     // CompareStringEx accepts aligned UTF-16 slices internally. Copy guest
     // code units without imposing a host alignment requirement.
@@ -1296,14 +1577,16 @@ unsafe fn transform<T: Copy + From<u8>>(
     dest: *mut T, src: *const T, n: usize, l: *mut c_void,
     len: impl FnOnce(*const T) -> usize,
     decode: impl FnOnce(*const T, usize, u32) -> Result<Vec<u16>, u32>,
+    invalid: fn(&str),
 ) -> usize {
-    if src.is_null() || (dest.is_null() && n != 0) {
-        invalid_locale_param("_strxfrm_l");
+    // Microsoft Learn strxfrm, wcsxfrm. Reject excessive counts before
+    // reading the source, consulting the locale or padding the output.
+    if src.is_null() || (dest.is_null() && n != 0) || n > i32::MAX as usize {
+        invalid_locale_param("_strxfrm_l", invalid);
         return NLSCMPERROR as usize;
     }
     let (is_c, cp, tag) = collate_cp_and_bcp47(l);
     let len = len(src);
-    let n = n.min(i32::MAX as usize);
     if is_c {
         let copied = n.min(len);
         if copied != 0 {
@@ -1358,13 +1641,27 @@ unsafe fn transform<T: Copy + From<u8>>(
 }
 
 pub unsafe extern "win64" fn _strxfrm_l(dest: *mut u8, src: *const u8, n: usize, l: *mut c_void) -> usize {
+    checked_strxfrm(dest, src, n, l, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn checked_strxfrm(
+    dest: *mut u8, src: *const u8, n: usize, l: *mut c_void,
+    invalid: fn(&str),
+) -> usize {
     transform(dest, src, n, l, |s| crt::strlen(s), |s, len, cp| {
         kstr::decode_cp_to_utf16(cp, std::slice::from_raw_parts(s, len))
-    })
+    }, invalid)
 }
 
 pub unsafe extern "win64" fn _wcsxfrm_l(dest: *mut u16, src: *const u16, n: usize, l: *mut c_void) -> usize {
-    transform(dest, src, n, l, |s| crt::wcslen(s), |s, len, _| Ok(read_wide_slice(s, len)))
+    checked_wcsxfrm(dest, src, n, l, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn checked_wcsxfrm(
+    dest: *mut u16, src: *const u16, n: usize, l: *mut c_void,
+    invalid: fn(&str),
+) -> usize {
+    transform(dest, src, n, l, |s| crt::wcslen(s), |s, len, _| Ok(read_wide_slice(s, len)), invalid)
 }
 
 
@@ -1396,8 +1693,13 @@ fn mb_legal(cp: u32, c: u32) -> bool {
     mb_lead(cp, (c >> 8) as u8) && mb_trail(cp, c as u8)
 }
 
+// IBM EBCDIC code pages have no ASCII-compatible lower half.
+pub(super) fn has_ascii_prefix(cp: u32) -> bool {
+    !matches!(cp, 37 | 500 | 875 | 1026)
+}
+
 pub(super) fn mb_unit(cp: u32, c: u32) -> Option<u16> {
-    if c < 0x80 {
+    if c < 0x80 && has_ascii_prefix(cp) {
         return Some(c as u16);
     }
     if cp == 0 {
@@ -1412,7 +1714,7 @@ pub(super) fn mb_unit(cp: u32, c: u32) -> Option<u16> {
     }
 }
 
-fn build_mbctype(cp: u32) -> [u8; 257] {
+pub(super) fn build_mbctype(cp: u32) -> [u8; 257] {
     let mut table = [0; 257];
     for b in 0..=u8::MAX {
         let mut flags = if mb_trail(cp, b) { MB_TRAIL } else { 0 };
@@ -1455,18 +1757,41 @@ const fn initial_mbctype() -> [AtomicU8; 257] {
 pub(crate) static LEGACY_MBCTYPE: [AtomicU8; 257] = initial_mbctype();
 
 fn publish_mbctype(selected: Option<i32>) {
-    static TABLES: OnceLock<Mutex<HashMap<u32, [u8; 257]>>> = OnceLock::new();
-    let mut tables = TABLES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
-    if selected.is_none() && !tables.is_empty() { return; }
+    static PUBLISHED: Mutex<bool> = Mutex::new(false);
+    let mut published = crate::thread::defer_lock(&PUBLISHED);
+    if selected.is_none() && *published { return; }
     let cp = selected.unwrap_or_else(|| MB_CODEPAGE.load(Ordering::Relaxed));
-    let entry = tables.entry(cp as u32).or_insert_with(|| build_mbctype(cp as u32));
+    let (entry, casemap) = super::mbcs::codepage_tables(cp as u32);
     for (dst, &flags) in LEGACY_MBCTYPE.iter().zip(entry.iter()) {
         dst.store(flags, Ordering::Relaxed);
     }
+    if selected.is_some() {
+        legacy_layout::update_current(false, false);
+    }
+    super::mbcs::publish_mbcasemap(&casemap);
+    *published = true;
     MB_CODEPAGE.store(cp, Ordering::Release);
 }
 
+fn set_thread_mbcp(cp: i32) {
+    if THREAD_MBCP.get() == Some(cp) {
+        return;
+    }
+    legacy_layout::update_current(true, false);
+    let (flags, casemap) = super::mbcs::codepage_tables(cp as u32);
+    THREAD_MBCTYPE.set(flags);
+    THREAD_MBCASEMAP.set(casemap);
+    THREAD_MBCP.set(Some(cp));
+}
+
+pub(super) fn thread_mbcasemap() -> Option<*mut u8> {
+    per_thread_locale().then(|| THREAD_MBCASEMAP.with(|table| table.as_ptr().cast()))
+}
+
 pub unsafe extern "win64" fn __p__mbctype() -> *mut u8 {
+    if per_thread_locale() {
+        return THREAD_MBCTYPE.with(|table| table.as_ptr().cast());
+    }
     publish_mbctype(None);
     LEGACY_MBCTYPE.as_ptr().cast_mut().cast()
 }
@@ -1553,9 +1878,11 @@ unsafe fn follows_lead(s: *const u8, count: usize, cp: u32) -> Option<bool> {
     Some(lead)
 }
 
-unsafe fn mb_position(start: *const u8, pos: *const u8, l: *mut c_void, trail: bool) -> i32 {
+pub(crate) unsafe fn mb_position(
+    start: *const u8, pos: *const u8, l: *mut c_void, trail: bool, invalid: fn(&str),
+) -> i32 {
     if start.is_null() || pos.is_null() {
-        invalid_locale_param(if trail { "_ismbstrail_l" } else { "_ismbslead_l" });
+        invalid_locale_param(if trail { "_ismbstrail_l" } else { "_ismbslead_l" }, invalid);
         return 0;
     }
     let Some(count) = (pos as usize).checked_sub(start as usize) else { return 0 };
@@ -1572,11 +1899,11 @@ unsafe fn mb_position(start: *const u8, pos: *const u8, l: *mut c_void, trail: b
 }
 
 pub unsafe extern "win64" fn _ismbslead_l(start: *const u8, pos: *const u8, l: *mut c_void) -> i32 {
-    mb_position(start, pos, l, false)
+    mb_position(start, pos, l, false, super::runtime::invalid_parameter)
 }
 
 pub unsafe extern "win64" fn _ismbstrail_l(start: *const u8, pos: *const u8, l: *mut c_void) -> i32 {
-    mb_position(start, pos, l, true)
+    mb_position(start, pos, l, true, super::runtime::invalid_parameter)
 }
 
 pub unsafe extern "win64" fn _ismbslead(start: *const u8, pos: *const u8) -> i32 {
@@ -1605,8 +1932,15 @@ pub unsafe extern "win64" fn _mbbtype(c: u8, previous: i32) -> i32 {
 }
 
 pub unsafe extern "win64" fn _mbsbtype_l(s: *const u8, count: usize, l: *mut c_void) -> i32 {
+    checked_mbsbtype(s, count, l, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn checked_mbsbtype(
+    s: *const u8, count: usize, l: *mut c_void,
+    invalid: fn(&str),
+) -> i32 {
     if s.is_null() {
-        invalid_locale_param("_mbsbtype_l");
+        invalid_locale_param("_mbsbtype_l", invalid);
         return MBC_ILLEGAL;
     }
     let cp = mbcs_cp(l);
@@ -1750,6 +2084,177 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modern_locale_handle_publishes_inline_classification_and_supports_packed_views() {
+        unsafe {
+            let create: unsafe extern "win64" fn(i32, *const u8) -> *mut c_void = std::mem::transmute(
+                crate::lookup("ucrtbase.dll", "_create_locale").unwrap(),
+            );
+            let release: unsafe extern "win64" fn(*mut c_void) = std::mem::transmute(
+                crate::lookup("ucrtbase.dll", "_free_locale").unwrap(),
+            );
+            assert!(create(LC_ALL, std::ptr::null()).is_null());
+            assert!(create(6, b"de-DE\0".as_ptr()).is_null());
+            let narrow = create(LC_ALL, b"de-DE\0".as_ptr());
+            let wide = _wcreate_locale(LC_CTYPE, to_wide_z("ja-JP").as_ptr());
+            assert!(!narrow.is_null() && !wide.is_null());
+            let pair = narrow.cast::<[usize; 2]>().read_unaligned();
+            let ctype = (pair[0] as *const LocalePublic).read_unaligned();
+            assert_eq!((ctype.lc_codepage, ctype.mb_cur_max), (1252, 1));
+            assert_eq!(ctype.pctype.offset(-1).read_unaligned(), 0);
+            assert_ne!(ctype.pctype.add(0xe4).read_unaligned() & crt::_ALPHA, 0);
+            let pair = wide.cast::<[usize; 2]>().read_unaligned();
+            let ctype = (pair[0] as *const LocalePublic).read_unaligned();
+            assert_eq!((ctype.lc_codepage, ctype.mb_cur_max), (932, 2));
+            assert_ne!(ctype.pctype.add(0x82).read_unaligned() & crt::_LEADBYTE, 0);
+            assert_eq!((pair[1] as *const u32).add(1).read_unaligned(), 932);
+            assert_ne!(*(pair[1] as *const u8).add(28 + 0x83) & MB_LEAD, 0);
+            let mut packed = [0x66u8; 18];
+            let borrowed = packed.as_mut_ptr().add(1);
+            std::ptr::copy_nonoverlapping(narrow.cast::<u8>(), borrowed, 16);
+            assert_eq!(locale_obj_cp(borrowed.cast()), 1252);
+            assert_eq!(___mb_cur_max_l_func(borrowed.cast()), 1);
+            assert_eq!(numeric_decimal_narrow(borrowed.cast()), b",");
+            assert_ne!(crt::_isalpha_l(0xe4, borrowed.cast()), 0);
+            std::ptr::copy_nonoverlapping(wide.cast::<u8>(), borrowed, 16);
+            assert_eq!(locale_obj_cp(borrowed.cast()), 932);
+            assert_eq!(mbcs_cp(borrowed.cast()), 932);
+            assert_eq!(___mb_cur_max_l_func(borrowed.cast()), 2);
+            assert_ne!(_ismbblead_l(0x82, borrowed.cast()), 0);
+            assert_eq!((packed[0], packed[17]), (0x66, 0x66));
+            release(narrow);
+            release(wide);
+            release(std::ptr::null_mut());
+            let live = live_locales().lock().unwrap();
+            assert!(!live.contains_key(&(narrow as usize)));
+            assert!(!live.contains_key(&(wide as usize)));
+        }
+    }
+
+    #[test]
+    fn private_locale_and_multibyte_codepage_track_only_the_active_thread() {
+        use super::super::mbcs::__p__mbcasemap;
+        unsafe {
+            let config: unsafe extern "win64" fn(i32) -> i32 = std::mem::transmute(
+                crate::lookup("ucrtbase.dll", "_configthreadlocale").unwrap(),
+            );
+            let saved = apply_setlocale(LC_ALL, None).unwrap();
+            let saved_cp = _getmbcp();
+            assert_eq!(config(0), 2);
+            _lock_locales();
+            _lock_locales();
+            let set_c = setlocale(LC_ALL, b"C\0".as_ptr());
+            _unlock_locales();
+            _unlock_locales();
+            assert!(!set_c.is_null());
+            assert_eq!(_setmbcp(1252), 0);
+            let global_mb = __p__mbctype();
+            let global_case = __p__mbcasemap();
+            assert_eq!(config(1), 2);
+            assert_eq!(config(0), 1);
+            assert_eq!(_getmbcp(), 1252);
+            assert_eq!(crt::__pctype_func(), crt::CTYPE.as_ptr().add(1));
+            assert_ne!(__p__mbctype(), global_mb);
+            assert_ne!(__p__mbcasemap(), global_case);
+
+            assert!(!setlocale(LC_ALL, b"de-DE\0".as_ptr()).is_null());
+            assert!(!_wsetlocale(LC_CTYPE, to_wide_z("ja-JP").as_ptr()).is_null());
+            assert_eq!(config(1), 1);
+            assert_eq!(mb_cp(), 932);
+            assert_eq!(___lc_collate_cp_func(), 1252);
+            assert_eq!(___mb_cur_max_func(), 2);
+            let names = ___lc_locale_name_func();
+            assert!(names.read_unaligned().is_null());
+            assert_eq!(from_wide(names.add(1).read_unaligned()), "de-DE");
+            assert_eq!(from_wide(names.add(2).read_unaligned()), "ja-JP");
+            assert_eq!(from_ansi((*localeconv()).decimal_point), ",");
+            assert_eq!(numeric_decimal_narrow(std::ptr::null_mut()), b",");
+            assert_eq!(numeric_decimal_wide(std::ptr::null_mut()), &[44]);
+            assert_eq!(time_locale_names(std::ptr::null_mut()).bcp47, "de-DE");
+            assert_ne!(isleadbyte(0x82), 0);
+            assert_eq!(_ismbblead(0x82), 0);
+            assert_eq!(_setmbcp(_MB_CP_LOCALE), 0);
+            assert_eq!(_getmbcp(), 932);
+            assert_ne!(*__p__mbctype().add(0x83) & MB_LEAD, 0);
+            assert_eq!(*global_mb.add(0x83) & MB_LEAD, 0);
+            let snapshot = _get_current_locale();
+
+            std::thread::spawn(|| {
+                assert_eq!(_configthreadlocale(0), 2);
+                assert!(c_locale_active());
+                assert_eq!(_getmbcp(), 1252);
+                assert_eq!(numeric_decimal_narrow(std::ptr::null_mut()), b".");
+                assert!(time_locale_names(std::ptr::null_mut()).is_c);
+                assert!(!setlocale(LC_ALL, b".UTF8\0".as_ptr()).is_null());
+                assert_eq!(_setmbcp(_MB_CP_LOCALE), 0);
+            }).join().unwrap();
+
+            assert_eq!((mb_cp(), _getmbcp()), (932, 932));
+            assert_eq!(config(2), 1);
+            assert_eq!((mb_cp(), _getmbcp()), (65001, 65001));
+            assert_eq!(config(2), 2);
+            assert_eq!(__p__mbctype(), global_mb);
+            assert_eq!(__p__mbcasemap(), global_case);
+            assert_eq!(___mb_cur_max_l_func(snapshot), 2);
+            assert_eq!(mbcs_cp(snapshot), 932);
+            assert_eq!(numeric_decimal_narrow(snapshot), b",");
+            _free_locale(snapshot);
+            apply_setlocale(LC_ALL, Some(&saved)).unwrap();
+            assert_eq!(_setmbcp(saved_cp), 0);
+        }
+    }
+
+    #[test]
+    fn invalid_locale_mode_dispatches_outside_the_locale_lock_and_preserves_state() {
+        use super::super::runtime::_set_thread_local_invalid_parameter_handler;
+        static MODE: AtomicI32 = AtomicI32::new(-1);
+        unsafe extern "win64" fn invalid(
+            _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+        ) -> u64 {
+            MODE.store(_configthreadlocale(0), Ordering::Relaxed);
+            0
+        }
+        unsafe {
+            let saved = errno::get();
+            let handler = _set_thread_local_invalid_parameter_handler(invalid as *const () as usize);
+            let old = _configthreadlocale(1);
+            let result = _configthreadlocale(99);
+            let error = errno::get();
+            _set_thread_local_invalid_parameter_handler(handler);
+            _configthreadlocale(old);
+            errno::set(saved);
+            assert_eq!(result, -1);
+            assert_eq!(MODE.load(Ordering::Relaxed), 1);
+            assert_eq!(error, EINVAL);
+        }
+    }
+
+    #[test]
+    fn unsigned_char_startup_selects_all_eight_c_monetary_sentinels() {
+        unsafe {
+            let c = parse_single_locale("C").unwrap();
+            let other = parse_single_locale("de-DE").unwrap();
+            let fields = |value: *const Lconv| {
+                std::ptr::addr_of!((*value).int_frac_digits).cast::<[u8; 8]>().read_unaligned()
+            };
+            let previous = C_MONETARY_MAX.swap(127, Ordering::AcqRel);
+            let signed = fields(build_lconv(&c, &c));
+            let international = fields(build_lconv(&c, &other));
+            let mixed = fields(build_lconv(&other, &c));
+            let init: unsafe extern "win64" fn() -> i32 =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "__initialize_lconv_for_unsigned_char").unwrap());
+            let status = init();
+            let unsigned = fields(build_lconv(&c, &c));
+            let mixed_unsigned = fields(build_lconv(&other, &c));
+            let still_international = fields(build_lconv(&c, &other));
+            C_MONETARY_MAX.store(previous, Ordering::Release);
+            assert_eq!(status, 0);
+            assert_eq!((signed, mixed), ([127; 8], [127; 8]));
+            assert_eq!((unsigned, mixed_unsigned), ([255; 8], [255; 8]));
+            assert_eq!(international, still_international);
+        }
+    }
+
+    #[test]
     fn mbcs_snapshot_keeps_its_own_codepage_and_character_boundaries() {
         unsafe {
             let previous = _getmbcp();
@@ -1809,6 +2314,10 @@ mod tests {
             assert_eq!(wctype(b"unknown\0".as_ptr()), 0);
             assert_ne!(_iswupper_l(0x41, loc), 0);
             assert_eq!(_iswlower_l(0x41, loc), 0);
+            assert_eq!(_iswcsym_l(b'1' as u16, loc), 1);
+            assert_eq!(_iswcsymf_l(b'1' as u16, loc), 0);
+            assert_eq!(_iswcsymf_l(b'_' as u16, loc), 1);
+            assert_eq!(_iswcsym_l(b'-' as u16, loc), 0);
             assert_eq!(towctrans(0x41, wctrans(b"tolower\0".as_ptr())), 0x61);
             assert_eq!(towctrans(0x61, wctrans(b"toupper\0".as_ptr())), 0x41);
             _free_locale(loc);

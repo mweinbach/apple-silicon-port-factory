@@ -188,7 +188,7 @@ impl LineCap {
 
 type Table<T> = Mutex<HashMap<usize, T>>;
 
-fn paths() -> &'static Table<PathData> {
+pub(super) fn paths() -> &'static Table<PathData> {
     static PATHS: OnceLock<Table<PathData>> = OnceLock::new();
     PATHS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -902,12 +902,10 @@ pub(super) unsafe extern "win64" fn gdip_create_pen2(
     unit: u32,
     out: *mut Handle,
 ) -> GpStatus {
-    let mut color = 0;
-    let status = GdipGetSolidFillColor(brush, &mut color);
-    if status != STATUS_OK {
-        return status;
+    match snapshot_brush(brush) {
+        Ok(brush) => create_pen(brush, width, unit, out),
+        Err(status) => status,
     }
-    gdip_create_pen1_impl(color, width, unit, out)
 }
 crate::win64_bridge!(fn gdip_create_pen2(Handle,f32,u32,*mut Handle)->GpStatus);
 pub unsafe extern "win64" fn GdipClonePen(h: Handle, out: *mut Handle) -> GpStatus {
@@ -917,30 +915,31 @@ pub unsafe extern "win64" fn GdipClonePen(h: Handle, out: *mut Handle) -> GpStat
     insert(pens(), copy, out)
 }
 pub unsafe extern "win64" fn GdipCloneBrush(h: Handle, out: *mut Handle) -> GpStatus {
-    let Some(copy) = snapshot(brushes(), h) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    insert(brushes(), copy, out)
+    match snapshot_brush(h) {
+        Ok(copy) => insert_brush(copy, out),
+        Err(status) => status,
+    }
 }
 pub unsafe extern "win64" fn GdipGetBrushType(h: Handle, out: *mut u32) -> GpStatus {
-    query(brushes(), h, out, |_| 0) // Only GpSolidFill brushes are constructed here.
+    query(brushes(), h, out, GpBrushObj::kind)
 }
 pub unsafe extern "win64" fn GdipGetPenFillType(h: Handle, out: *mut u32) -> GpStatus {
-    query(pens(), h, out, |_| 0) // PenTypeSolidColor
+    query(pens(), h, out, |pen| pen.brush.kind())
 }
 pub unsafe extern "win64" fn GdipSetPenBrushFill(h: Handle, brush: Handle) -> GpStatus {
     let Some(b) = snapshot(brushes(), brush) else {
         return STATUS_INVALID_PARAMETER;
     };
-    GdipSetPenColor(h, b.color)
+    access(pens(), h, |pen| {
+        pen.brush = b;
+        STATUS_OK
+    })
 }
 pub unsafe extern "win64" fn GdipGetPenBrushFill(h: Handle, out: *mut Handle) -> GpStatus {
-    let mut color = 0;
-    let status = GdipGetPenColor(h, &mut color);
-    if status != STATUS_OK {
-        return status;
-    }
-    GdipCreateSolidFill(color, out)
+    let Some(pen) = snapshot(pens(), h) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    insert_brush(pen.brush, out)
 }
 fn set_pen_cap(h: Handle, cap: Handle, index: usize) -> GpStatus {
     let Some(cap) = snapshot(caps(), cap) else {
@@ -1139,11 +1138,29 @@ impl PathData {
             let m = midpoint(u, v);
             let dx = d.x as f64 - a.x as f64;
             let dy = d.y as f64 - a.y as f64;
-            let area = (m.x as f64 - a.x as f64) * dy - (m.y as f64 - a.y as f64) * dx;
-            let span =
-                (a.x - m.x).abs() + (a.y - m.y).abs() + (d.x - m.x).abs() + (d.y - m.y).abs();
-            if m != a && m != d && span > tolerance && area.abs() > tolerance as f64 * dx.hypot(dy)
-            {
+            let length = dx.hypot(dy);
+            let tol = f64::from(tolerance);
+            let offset = |p: GpPointF| (p.x as f64 - a.x as f64, p.y as f64 - a.y as f64);
+            let area = |p| {
+                let (x, y) = offset(p);
+                x * dy - y * dx
+            };
+            // Keep the usual midpoint test for arcs. At an inflection the
+            // two controls can cancel exactly at t=1/2, or the endpoints
+            // can coincide. In those cases bound the whole control hull
+            // against the finite chord to preserve both lobes of the curve.
+            let outside = |p| {
+                let (x, y) = offset(p);
+                let t = if length == 0.0 {
+                    0.0
+                } else {
+                    ((x * dx + y * dy) / (length * length)).clamp(0.0, 1.0)
+                };
+                (x - t * dx).hypot(y - t * dy) > tol
+            };
+            let split = m != a && m != d && area(m).abs() > tol * length;
+            let folded = area(b) * area(c) <= 0.0 && (outside(b) || outside(c));
+            if split || folded {
                 self.flatten_cubic([a, ab, u, m], 0, tolerance, depth + 1)?;
                 return self.flatten_cubic([m, v, cd, d], flags, tolerance, depth + 1);
             }
@@ -1732,6 +1749,21 @@ pub(super) fn region_path(h: Handle) -> Result<PathData, GpStatus> {
     Ok(result)
 }
 
+// Commit a complete set of closed glyph contours together. A failed
+// reservation must leave the caller's path and figure state unchanged.
+pub(super) fn append_outlines(h: Handle, mut outlines: PathData) -> GpStatus {
+    access(paths(), h, |p| {
+        if !outlines.entries.is_empty() {
+            if let Err(status) = p.reserve(outlines.entries.len()) {
+                return status;
+            }
+            p.entries.append(&mut outlines.entries);
+            p.new_figure = true;
+        }
+        STATUS_OK
+    })
+}
+
 mod iterator;
 pub use iterator::{
     GdipCreatePathIter, GdipDeletePathIter, GdipPathIterCopyData, GdipPathIterEnumerate,
@@ -1756,24 +1788,27 @@ fn paint(graphics: Handle, what: Paint, path: &PathData) -> GpStatus {
         return STATUS_INVALID_PARAMETER;
     };
     let g = entry.lock().unwrap_or_else(|e| e.into_inner());
-    let (flat, color) = match what {
+    if g.dc.is_some() {
+        return STATUS_OBJECT_BUSY;
+    }
+    let (flat, brush) = match what {
         Paint::Pen(h) => {
             let Some(pen) = snapshot(pens(), h) else {
                 return STATUS_INVALID_PARAMETER;
             };
             (
                 raster::widen(path, &pen, &g.device_transform(), g.dpi_x, 0.25),
-                pen.color,
+                pen.brush,
             )
         }
         Paint::Brush(h) => {
             let Some(brush) = snapshot(brushes(), h) else {
                 return STATUS_INVALID_PARAMETER;
             };
-            (path.flattened(&g.device_transform(), 0.25), brush.color)
+            (path.flattened(&g.device_transform(), 0.25), brush)
         }
     };
-    flat.and_then(|p| raster::fill(&g, &p, color))
+    flat.and_then(|p| raster::fill(&g, &p, &brush))
         .map_or_else(|e| e, |_| STATUS_OK)
 }
 
@@ -1871,6 +1906,9 @@ unsafe fn visible(
                 return STATUS_INVALID_PARAMETER;
             };
             let g = entry.lock().unwrap_or_else(|e| e.into_inner());
+            if g.dc.is_some() {
+                return STATUS_OBJECT_BUSY;
+            }
             (g.device_transform(), g.dpi_x)
         };
         point = matrix_transform_pt(&m, x, y);
@@ -2922,3 +2960,30 @@ pub(super) unsafe extern "win64" fn gdip_fill_closed_curve2_i(
     })
 }
 crate::win64_bridge!(fn gdip_fill_closed_curve2_i(Handle,Handle,*const GpPoint,i32,f32,u32)->GpStatus);
+
+#[cfg(test)]
+mod flatten_tests {
+    use super::*;
+
+    #[test]
+    fn flatten_preserves_cubic_inflections_and_loops() {
+        let p = |x, y| GpPointF { x, y };
+        let a = p(0.0, 0.0);
+        let b = p(2.0, 8.0);
+        let c = p(6.0, -8.0);
+        for end in [p(8.0, 0.0), a] {
+            let mut path = PathData::new(0);
+            path.push(a, START).unwrap();
+            path.flatten_cubic([a, b, c, end], CLOSE | MARKER, 0.1, 0).unwrap();
+            assert!(path.entries.iter().any(|v| v.point.y > 2.0));
+            assert!(path.entries.iter().any(|v| v.point.y < -2.0));
+            let last = path.entries.last().unwrap();
+            assert_eq!(last.kind, LINE | CLOSE | MARKER);
+            assert_eq!(last.point, end);
+        }
+        let mut line = PathData::new(0);
+        line.flatten_cubic([a, p(2.0, 0.0), p(6.0, 0.0), p(8.0, 0.0)], 0, 0.1, 0)
+            .unwrap();
+        assert_eq!(line.entries.len(), 1);
+    }
+}

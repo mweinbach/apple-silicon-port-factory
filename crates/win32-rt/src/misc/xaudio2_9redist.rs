@@ -1,4 +1,5 @@
-//! Builtin `xaudio2_9redist.dll` (`xaudio2_9` / `xaudio2_8` / `xaudio2_7`) + X3DAudio runtime.
+//! Builtin `xaudio2_9redist.dll` + X3DAudio runtime. The system 2.8 and 2.9
+//! DLLs share the mixer but have their own ordinal tables and COM identities.
 //!
 //! Implements a real software mixer backed by `crate::audio::backend`'s CoreAudio / Null output
 //! stream (macOS AUHAL and iOS RemoteIO, with automatic `Backend::Null` fallback when headless or
@@ -56,9 +57,13 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (6, "X3DAudioCalculate"),
 ];
 
+// All three DLLs must enter the positional bridge, including by ordinal.
+pub(super) const X3DAUDIO_INITIALIZE_ENTRY: crate::Ptr =
+    crate::Ptr(crate::bridge_entry!(x3daudio_initialize_impl));
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[crate::Export {
     name: "X3DAudioInitialize",
-    ptr: crate::Ptr(crate::bridge_entry!(x3daudio_initialize_impl)),
+    ptr: X3DAUDIO_INITIALIZE_ENTRY,
 }];
 
 unsafe extern "win64" fn x3daudio_initialize_impl(
@@ -86,17 +91,46 @@ pub unsafe fn X3DAudioInitialize(
 
 pub unsafe extern "win64" fn XAudio2Create(
     pp_xaudio2: *mut *mut XAudio2Engine,
-    _flags: u32,
-    _processor: u32,
+    flags: u32,
+    processor: u32,
 ) -> i32 {
-    ensure_vtbls_registered();
+    create_engine(pp_xaudio2, flags, processor, EngineVersion::Redist)
+}
+
+// System DLL identity follows Wine 12.0-rc2 include/xaudio2.idl and
+// dlls/xaudio2_7/xaudio_dll.c (Mark Harmstone and Andrew Eikum, 2015,
+// Ethan Lee, 2018, CodeWeavers, LGPL-2.1-or-later). The version argument
+// to XAudio2CreateWithVersionInfo is independent of the selected DLL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(super) enum EngineVersion {
+    V28,
+    V29,
+    Redist,
+}
+
+pub(super) unsafe fn create_engine(
+    pp_xaudio2: *mut *mut XAudio2Engine,
+    flags: u32,
+    processor: u32,
+    version: EngineVersion,
+) -> i32 {
     if pp_xaudio2.is_null() {
         return E_POINTER;
     }
-    log::info!(target: "audio", "xaudio2_9redist (builtin): XAudio2Create -> S_OK");
+    // System XAudio2Create reserves Flags (the SDK debug flag was removed in 2.8).
+    // https://learn.microsoft.com/windows/win32/api/xaudio2/nf-xaudio2-xaudio2create
+    if version != EngineVersion::Redist && flags != 0 {
+        return mixer::XAUDIO2_E_INVALID_CALL;
+    }
+    if processor != 0 && processor != u32::MAX {
+        log::warn!(target: "audio", "XAudio2Create: processor mask {processor:#x} requested, host schedules mixer threads");
+    }
+    ensure_vtbls_registered();
     let engine = Box::new(XAudio2Engine {
         vtbl: &XAUDIO2_VTBL.0,
         refs: AtomicU32::new(1),
+        version,
         core: EngineCore::new(),
     });
     wr(pp_xaudio2, Box::into_raw(engine));

@@ -491,9 +491,39 @@ const _: () = assert!(std::mem::size_of::<ITfPropertyVtbl>() == 11 * std::mem::s
 
 pub(super) struct PropertyData {
     pub(super) guid_type: Guid,
-    pub(super) value: Mutex<OwnedVariant>,
+    value: Mutex<Arc<OwnedVariant>>,
 }
 
+impl PropertyData {
+    pub(super) fn new(guid_type: Guid) -> Self {
+        Self { guid_type, value: Mutex::default() }
+    }
+
+    fn has_value(&self, application: bool, context: &Mutex<ContextInner>) -> bool {
+        if application && self.guid_type == super::input_scope::GUID_PROP_INPUTSCOPE {
+            return super::context::input_scope_window(context).is_some_and(super::input_scope::has_scope);
+        }
+        !self.value.lock().unwrap().is_empty()
+    }
+
+    // Snapshot the owning reference before any VariantCopy/AddRef. Guest
+    // COM code can re-enter the property and replace its value.
+    fn snapshot(&self, application: bool, context: &Mutex<ContextInner>) -> Arc<OwnedVariant> {
+        if application && self.guid_type == super::input_scope::GUID_PROP_INPUTSCOPE {
+            let scope = super::context::input_scope_window(context)
+                .and_then(super::input_scope::snapshot);
+            return Arc::new(scope.unwrap_or_default());
+        }
+        Arc::clone(&self.value.lock().unwrap())
+    }
+
+    fn replace(&self, value: OwnedVariant) {
+        let old = std::mem::replace(&mut *self.value.lock().unwrap(), Arc::new(value));
+        drop(old);
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct PropertyInner {
     read_only: bool,
     data: Arc<PropertyData>,
@@ -519,27 +549,94 @@ unsafe extern "win64" fn prop_qi(
 }
 
 unsafe extern "win64" fn prop_get_type(this: *mut PropertyObj, pguid: *mut u8) -> HRESULT {
-    if pguid.is_null() {
+    if !valid_output(pguid.cast::<Guid>()) {
         return E_INVALIDARG;
     }
     write_guid(pguid as *mut Guid, ComObj::inner(this).data.guid_type);
     S_OK
 }
 
+// A range from another context cannot select the current window's input
+// hints, even if both contexts share an edit-cookie value. ITfRange owns
+// its context identity. Ask it outside the context lock and balance the
+// GetContext reference before reading any current property values.
+unsafe fn check_property_read(
+    context: &Mutex<ContextInner>,
+    ec: TfEditCookie,
+    range: *mut c_void,
+) -> Result<(), HRESULT> {
+    let expected = {
+        let state = context.lock().unwrap();
+        if !super::context::ctx_cookie_valid(&state, ec) {
+            return Err(TF_E_NOLOCK);
+        }
+        state.live_self
+    };
+    if expected == 0 {
+        return Err(TF_E_DISCONNECTED);
+    }
+    if range.is_null() {
+        return Ok(());
+    }
+    if !valid_interface(range, 25) {
+        return Err(E_INVALIDARG);
+    }
+    let mut owner = std::ptr::null_mut();
+    let hr = com_call_slot(range, 24, std::ptr::addr_of_mut!(owner) as u64, 0, 0);
+    if hr < 0 {
+        return Err(hr);
+    }
+    if !valid_interface(owner, 3) {
+        return Err(E_INVALIDARG);
+    }
+    let same = owner as usize == expected;
+    com_call_release(owner);
+    if !same {
+        return Err(E_INVALIDARG);
+    }
+    Ok(())
+}
+
 unsafe extern "win64" fn prop_enum_ranges(
-    _this: *mut PropertyObj,
+    this: *mut PropertyObj,
     ec: TfEditCookie,
     pp_enum: *mut *mut c_void,
-    _p_target: *mut c_void,
+    p_target: *mut c_void,
 ) -> HRESULT {
-    if pp_enum.is_null() {
+    if !valid_output(pp_enum) {
         return E_INVALIDARG;
     }
     write_null_out(pp_enum);
-    if ec == TF_INVALID_EDIT_COOKIE {
-        return TF_E_NOLOCK;
+    let property = ComObj::inner(this).clone();
+    if let Err(hr) = check_property_read(&property.ctx_state, ec, p_target) {
+        return hr;
     }
-    let en = new_enum_tf_com(IID_IENUMTFRANGES, Vec::new(), 0);
+    let present = property.data.has_value(property.read_only, &property.ctx_state);
+    property_ranges(property.ctx_state, present, p_target, pp_enum)
+}
+
+// The runtime's context-wide values (including a window input scope)
+// are constant across the requested range. With an explicit target,
+// EnumRanges includes empty values too. Without one it omits empty edges.
+unsafe fn property_ranges(
+    context: Arc<Mutex<ContextInner>>,
+    present: bool,
+    target: *mut c_void,
+    pp_enum: *mut *mut c_void,
+) -> HRESULT {
+    let items = if !target.is_null() {
+        let mut cloned: *mut c_void = std::ptr::null_mut();
+        let hr = com_call_slot(target, 23, std::ptr::addr_of_mut!(cloned) as u64, 0, 0);
+        if hr != S_OK || !valid_interface(cloned, 25) {
+            return if hr < 0 { hr } else { E_FAIL };
+        }
+        vec![cloned as usize]
+    } else if present {
+        vec![new_range_obj(context, (0, 0)) as usize]
+    } else {
+        Vec::new()
+    };
+    let en = new_enum_tf_com(IID_IENUMTFRANGES, items, 0);
     std::ptr::write_unaligned(pp_enum, en as *mut c_void);
     S_OK
 }
@@ -547,21 +644,22 @@ unsafe extern "win64" fn prop_enum_ranges(
 unsafe extern "win64" fn prop_get_value(
     this: *mut PropertyObj,
     ec: TfEditCookie,
-    _p_range: *mut c_void,
+    p_range: *mut c_void,
     pvar_value: *mut u8,
 ) -> HRESULT {
-    if pvar_value.is_null() {
+    if !valid_output(pvar_value.cast::<[u8; 24]>()) {
         return E_INVALIDARG;
     }
     std::ptr::write_bytes(pvar_value, 0, 24);
-    if ec == TF_INVALID_EDIT_COOKIE {
-        return TF_E_NOLOCK;
+    let property = ComObj::inner(this).clone();
+    if let Err(hr) = check_property_read(&property.ctx_state, ec, p_range) {
+        return hr;
     }
-    let guard = ComObj::inner(this).data.value.lock().unwrap();
-    if guard.is_empty() {
+    let value = property.data.snapshot(property.read_only, &property.ctx_state);
+    if value.is_empty() {
         return S_FALSE;
     }
-    guard.write_copy_to(pvar_value);
+    value.write_copy_to(pvar_value);
     S_OK
 }
 
@@ -629,14 +727,8 @@ unsafe extern "win64" fn prop_set_value(
     if pvar_value.is_null() {
         return E_INVALIDARG;
     }
-    let new_val = OwnedVariant::from_raw(pvar_value);
-    let old_raw = {
-        let mut guard = ComObj::inner(this).data.value.lock().unwrap();
-        let old = guard.take_raw();
-        *guard = new_val;
-        old
-    };
-    release_variant_raw(old_raw);
+    let property = Arc::clone(&ComObj::inner(this).data);
+    property.replace(OwnedVariant::from_raw(pvar_value));
     S_OK
 }
 
@@ -648,8 +740,7 @@ unsafe extern "win64" fn prop_clear(
     if ec == TF_INVALID_EDIT_COOKIE {
         return TF_E_NOLOCK;
     }
-    let old_raw = ComObj::inner(this).data.value.lock().unwrap().take_raw();
-    release_variant_raw(old_raw);
+    ComObj::inner(this).data.replace(OwnedVariant::default());
     S_OK
 }
 
@@ -723,7 +814,7 @@ unsafe extern "win64" fn enum_pv_clone(
     this: *mut EnumTfPropValObj,
     pp_enum: *mut *mut c_void,
 ) -> HRESULT {
-    if pp_enum.is_null() {
+    if !valid_output(pp_enum) {
         return E_INVALIDARG;
     }
     write_null_out(pp_enum);
@@ -746,12 +837,15 @@ unsafe extern "win64" fn enum_pv_next(
     pc_fetched: *mut u32,
 ) -> HRESULT {
     if !pc_fetched.is_null() {
+        if !valid_output(pc_fetched) {
+            return E_INVALIDARG;
+        }
         std::ptr::write_unaligned(pc_fetched, 0);
     }
     if ul_count > 1 && pc_fetched.is_null() {
         return E_INVALIDARG;
     }
-    if ul_count > 0 && rg_values.is_null() {
+    if !valid_array(rg_values, ul_count, true) {
         return E_INVALIDARG;
     }
     let inner = ComObj::inner(this);
@@ -840,8 +934,10 @@ pub(super) struct ITfReadOnlyPropertyVtbl {
 const _: () =
     assert!(std::mem::size_of::<ITfReadOnlyPropertyVtbl>() == 7 * std::mem::size_of::<usize>());
 
+#[derive(Clone)]
 pub(super) struct TrackedPropertyInner {
-    props: Vec<Arc<PropertyData>>,
+    props: Arc<[Arc<PropertyData>]>,
+    first_app: usize,
     ctx_state: Arc<Mutex<ContextInner>>,
 }
 
@@ -853,7 +949,7 @@ unsafe extern "win64" fn tprop_get_type(
     _this: *mut TrackedPropertyObj,
     pguid: *mut u8,
 ) -> HRESULT {
-    if pguid.is_null() {
+    if !valid_output(pguid.cast::<Guid>()) {
         return E_INVALIDARG;
     }
     write_guid(pguid as *mut Guid, GUID_NULL);
@@ -866,56 +962,37 @@ unsafe extern "win64" fn tprop_enum_ranges(
     pp_enum: *mut *mut c_void,
     p_target: *mut c_void,
 ) -> HRESULT {
-    if pp_enum.is_null() {
+    if !valid_output(pp_enum) {
         return E_INVALIDARG;
     }
     write_null_out(pp_enum);
-    if ec == TF_INVALID_EDIT_COOKIE {
-        return TF_E_NOLOCK;
+    let inner = ComObj::inner(this).clone();
+    if let Err(hr) = check_property_read(&inner.ctx_state, ec, p_target) {
+        return hr;
     }
-    let inner = ComObj::inner(this);
-    let any_set = inner.props.iter().any(|p| !p.value.lock().unwrap().is_empty());
-    let items = if any_set {
-        let r = if !p_target.is_null() {
-            let mut cloned: *mut c_void = std::ptr::null_mut();
-            if com_call_slot(p_target, 23, &mut cloned as *mut *mut c_void as u64, 0, 0) == S_OK
-                && !cloned.is_null()
-            {
-                cloned as usize
-            } else {
-                new_range_obj(Arc::clone(&inner.ctx_state), (0, 0)) as usize
-            }
-        } else {
-            new_range_obj(Arc::clone(&inner.ctx_state), (0, 0)) as usize
-        };
-        vec![r]
-    } else {
-        Vec::new()
-    };
-    let en = new_enum_tf_com(IID_IENUMTFRANGES, items, 0);
-    std::ptr::write_unaligned(pp_enum, en as *mut c_void);
-    S_OK
+    let any_set = inner.props.iter().enumerate()
+        .any(|(i, p)| p.has_value(i >= inner.first_app, &inner.ctx_state));
+    property_ranges(inner.ctx_state, any_set, p_target, pp_enum)
 }
 
 unsafe extern "win64" fn tprop_get_value(
     this: *mut TrackedPropertyObj,
     ec: TfEditCookie,
-    _p_range: *mut c_void,
+    p_range: *mut c_void,
     pvar_value: *mut u8,
 ) -> HRESULT {
-    if pvar_value.is_null() {
+    if !valid_output(pvar_value.cast::<[u8; 24]>()) {
         return E_INVALIDARG;
     }
     std::ptr::write_bytes(pvar_value, 0, 24);
-    if ec == TF_INVALID_EDIT_COOKIE {
-        return TF_E_NOLOCK;
+    let inner = ComObj::inner(this).clone();
+    if let Err(hr) = check_property_read(&inner.ctx_state, ec, p_range) {
+        return hr;
     }
-    let inner = ComObj::inner(this);
-    let mut items = Vec::with_capacity(inner.props.len());
-    for prop in &inner.props {
-        let guard = prop.value.lock().unwrap();
-        items.push((prop.guid_type, guard.clone_owned()));
-    }
+    let snapshots: Vec<_> = inner.props.iter().enumerate()
+        .map(|(i, prop)| (prop.guid_type, prop.snapshot(i >= inner.first_app, &inner.ctx_state)))
+        .collect();
+    let items = snapshots.into_iter().map(|(guid, value)| (guid, value.clone_owned())).collect();
     let enumerator = new_enum_tf_prop_val(items, 0);
     std::ptr::write_unaligned(pvar_value as *mut u16, VT_UNKNOWN);
     std::ptr::write_unaligned(pvar_value.add(8) as *mut usize, enumerator as usize);
@@ -955,6 +1032,7 @@ static ITF_TRACKED_PROPERTY_VTBL: ITfReadOnlyPropertyVtbl = ITfReadOnlyPropertyV
 
 pub(super) fn new_tracked_property_obj(
     props: Vec<Arc<PropertyData>>,
+    first_app: usize,
     ctx_state: Arc<Mutex<ContextInner>>,
 ) -> *mut TrackedPropertyObj {
     register_vtable_ptrs(&[
@@ -968,6 +1046,6 @@ pub(super) fn new_tracked_property_obj(
     ]);
     ComObj::new(
         &ITF_TRACKED_PROPERTY_VTBL as *const ITfReadOnlyPropertyVtbl as *const usize,
-        TrackedPropertyInner { props, ctx_state },
+        TrackedPropertyInner { props: props.into(), first_app, ctx_state },
     )
 }

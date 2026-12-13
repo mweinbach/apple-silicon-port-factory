@@ -14,20 +14,20 @@ const INVALID_TAG: i32 = 1733;
 const MAX_COUNT: usize = 104;
 const MEMORY_SIZE: usize = 44;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Form {
     Encapsulated,
     NonEncapsulated,
 }
 
-struct Union {
+pub(in super::super) struct Union {
     switch: u8,
-    wire_width: usize,
+    pub(in super::super) wire_width: usize,
     native_width: usize,
-    increment: usize,
+    pub(in super::super) increment: usize,
     correlation: Option<Bound>,
-    table: usize,
-    storage: usize,
+    pub(in super::super) table: usize,
+    pub(in super::super) storage: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,7 +64,7 @@ unsafe fn tag_value(base: usize, width: usize) -> Result<u32> {
 }
 
 impl Union {
-    unsafe fn parse(form: Form, stub: usize, format: usize) -> Result<Self> {
+    pub(in super::super) unsafe fn parse(form: Form, stub: usize, format: usize) -> Result<Self> {
         let [fc, flags] = read::<[u8; 2]>(format, 0)?;
         let (switch, increment, correlation, table) = match (form, fc) {
             (Form::Encapsulated, 0x2a) => {
@@ -130,7 +130,7 @@ impl Union {
         }
     }
 
-    unsafe fn arm(&self, stub: usize, tag: u32) -> Result<Arm> {
+    pub(in super::super) unsafe fn select(&self, tag: u32) -> Result<(usize, u16)> {
         // A packed selector consists of a 4-byte tag and a 2-byte arm
         // descriptor. The trailing default has no tag field.
         let count = (read::<u16>(self.table, 2)? & 0x0fff) as usize;
@@ -147,8 +147,19 @@ impl Union {
             }
         }
         let ty = (field as *const u16).read_unaligned();
+        if ty == 0xffff && !matched {
+            return Err(INVALID_TAG);
+        }
+        Ok((field, ty))
+    }
+
+    unsafe fn arm(&self, stub: usize, tag: u32) -> Result<Arm> {
+        let (field, ty) = self.select(tag)?;
+        self.describe(stub, field, ty)
+    }
+
+    unsafe fn describe(&self, stub: usize, field: usize, ty: u16) -> Result<Arm> {
         let arm = match ty {
-            0xffff if !matched => return Err(INVALID_TAG),
             0 => Arm {
                 align: 1,
                 bytes: 0,
@@ -220,6 +231,27 @@ impl Union {
     fn size(&self) -> usize {
         self.increment + self.storage
     }
+}
+
+pub(super) unsafe fn wire_end(form: Form, stub: usize, format: usize) -> Result<usize> {
+    Ok(Union::parse(form, stub, format)?.incoming(stub)?.end)
+}
+
+pub(super) unsafe fn output_size(form: Form, stub: usize, format: usize) -> Result<usize> {
+    // An incomplete [out] argument need not contain a valid switch.
+    // Clear it only if every arm is known to contain no owned resources.
+    let desc = Union::parse(form, stub, format)?;
+    let count = (read::<u16>(desc.table, 2)? & 0x0fff) as usize;
+    let entries = desc.table.checked_add(4).ok_or(BAD)?;
+    access(entries, count * 6 + 2, false)?;
+    for i in 0..=count {
+        let field = entries + i * 6 + if i == count { 0 } else { 4 };
+        let ty = read::<u16>(field, 0)?;
+        if i != count || ty != 0xffff {
+            desc.describe(stub, field, ty)?;
+        }
+    }
+    Ok(desc.size())
 }
 
 pub unsafe fn buffer_size(form: Form, stub: usize, memory: usize, format: usize) -> Result<()> {

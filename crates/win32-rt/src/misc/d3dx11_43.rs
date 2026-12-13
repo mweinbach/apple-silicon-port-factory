@@ -8,20 +8,41 @@
 
 use crate::com::{com_call_release, com_call_slot, write_null_out};
 use crate::d3d11::types::{
-    bind_flag, misc_flag, resource_dim, usage, D3D11_BOX, D3D11_ERROR_FILE_NOT_FOUND,
-    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE1D_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE3D_DESC,
-    DXGI_SAMPLE_DESC,
+    resource_dim, D3D11_BOX, D3D11_ERROR_FILE_NOT_FOUND, D3D11_TEXTURE2D_DESC,
 };
 use crate::misc::d3dcompiler_47::{D3DCompile, D3DPreprocess};
+pub use crate::misc::d3dx10_43::save::D3DX11SaveTextureToMemory;
+// @exports D3DX11SaveTextureToMemory
+pub use crate::misc::d3dx10_43::project::D3DX11SHProjectCubeMap;
+// @exports D3DX11SHProjectCubeMap
+pub use crate::misc::d3dx10_43::texture::{
+    D3DX11CreateAsyncShaderResourceViewProcessor, D3DX11CreateAsyncTextureProcessor,
+};
+// @exports D3DX11CreateAsyncShaderResourceViewProcessor D3DX11CreateAsyncTextureProcessor
 use crate::misc::d3dx10_43::async_io;
+use crate::misc::d3dx10_43::texture::{self, Api, Input};
 use crate::misc::d3dx9_43::image::{
-    decode_image_to_texture, parse_image_info, read_resource_a, read_resource_w, read_win_file_a,
-    read_win_file_w, D3DX11_IMAGE_INFO, D3DX_DEFAULT, DXGI_FORMAT_FROM_FILE,
+    read_resource_a, read_resource_w, read_win_file_a, read_win_file_w, D3DX11_IMAGE_INFO,
+    D3DX_DEFAULT, DXGI_FORMAT_FROM_FILE,
 };
 use crate::types::{BOOL, E_FAIL, E_INVALIDARG, E_NOTIMPL, FALSE, HRESULT, S_OK, TRUE};
 use std::ffi::c_void;
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+unsafe extern "win64" fn d3dx11_compute_normal_map_impl(
+    context: *mut c_void,
+    source: *mut c_void,
+    flags: u32,
+    channel: u32,
+    amplitude: f32,
+    destination: *mut c_void,
+) -> HRESULT {
+    crate::misc::d3dx10_43::normal_map::compute11(context, source, flags, channel, amplitude, destination)
+}
+crate::win64_bridge!(fn d3dx11_compute_normal_map_impl(*mut c_void, *mut c_void, u32, u32, f32, *mut c_void) -> HRESULT);
+
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "D3DX11ComputeNormalMap", ptr: crate::Ptr(crate::bridge_entry!(d3dx11_compute_normal_map_impl)) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 #[repr(C)]
@@ -454,39 +475,13 @@ pub unsafe extern "win64" fn D3DX11GetImageInfoFromMemory(
     info: *mut D3DX11_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    if src_data.is_null() || src_data_size == 0 {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    }
-    if !pump.is_null() {
-        let mut loader: *mut c_void = std::ptr::null_mut();
-        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
-        let hr = async_io::create_async_memory_loader(src_data, src_data_size, &mut loader);
-        if hr < 0 {
-            return hr;
-        }
-        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
-        if hr < 0 {
-            return hr;
-        }
-        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
-    }
-    let slice = std::slice::from_raw_parts(src_data as *const u8, src_data_size);
-    let hr = match parse_image_info(slice).and_then(|p| p.to_d3dx10()) {
-        Ok(i) => {
-            if !info.is_null() {
-                info.write_unaligned(i);
-            }
-            S_OK
-        }
-        Err(_) => E_FAIL,
-    };
-    if !out_hr.is_null() {
-        out_hr.write_unaligned(hr);
-    }
-    hr
+    texture::get_info(
+        Api::D3D11,
+        Input::Memory(src_data, src_data_size),
+        pump,
+        info,
+        out_hr,
+    )
 }
 
 pub unsafe extern "win64" fn D3DX11GetImageInfoFromFileA(
@@ -495,35 +490,7 @@ pub unsafe extern "win64" fn D3DX11GetImageInfoFromFileA(
     info: *mut D3DX11_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    if filename.is_null() {
-        return E_FAIL;
-    }
-    if !pump.is_null() {
-        let mut loader: *mut c_void = std::ptr::null_mut();
-        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
-        let hr = async_io::create_async_file_loader_a(filename, &mut loader);
-        if hr < 0 {
-            return hr;
-        }
-        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
-        if hr < 0 {
-            return hr;
-        }
-        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
-    }
-    let Ok(bytes) = read_win_file_a(filename) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(D3D11_ERROR_FILE_NOT_FOUND);
-        }
-        return D3D11_ERROR_FILE_NOT_FOUND;
-    };
-    D3DX11GetImageInfoFromMemory(
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
-        std::ptr::null_mut(),
-        info,
-        out_hr,
-    )
+    texture::get_info(Api::D3D11, Input::FileA(filename), pump, info, out_hr)
 }
 
 pub unsafe extern "win64" fn D3DX11GetImageInfoFromFileW(
@@ -532,35 +499,7 @@ pub unsafe extern "win64" fn D3DX11GetImageInfoFromFileW(
     info: *mut D3DX11_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    if filename.is_null() {
-        return E_FAIL;
-    }
-    if !pump.is_null() {
-        let mut loader: *mut c_void = std::ptr::null_mut();
-        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
-        let hr = async_io::create_async_file_loader_w(filename, &mut loader);
-        if hr < 0 {
-            return hr;
-        }
-        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
-        if hr < 0 {
-            return hr;
-        }
-        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
-    }
-    let Ok(bytes) = read_win_file_w(filename) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(D3D11_ERROR_FILE_NOT_FOUND);
-        }
-        return D3D11_ERROR_FILE_NOT_FOUND;
-    };
-    D3DX11GetImageInfoFromMemory(
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
-        std::ptr::null_mut(),
-        info,
-        out_hr,
-    )
+    texture::get_info(Api::D3D11, Input::FileW(filename), pump, info, out_hr)
 }
 
 pub unsafe extern "win64" fn D3DX11GetImageInfoFromResourceA(
@@ -570,41 +509,10 @@ pub unsafe extern "win64" fn D3DX11GetImageInfoFromResourceA(
     info: *mut D3DX11_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    if resource.is_null() {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    }
-    if !pump.is_null() {
-        let mut loader: *mut c_void = std::ptr::null_mut();
-        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
-        let hr = async_io::create_async_resource_loader_a(module, resource, &mut loader);
-        if hr < 0 {
-            if !out_hr.is_null() {
-                out_hr.write_unaligned(hr);
-            }
-            return hr;
-        }
-        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
-        if hr < 0 {
-            if !out_hr.is_null() {
-                out_hr.write_unaligned(hr);
-            }
-            return hr;
-        }
-        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
-    }
-    let Ok(bytes) = read_resource_a(module, resource) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    };
-    D3DX11GetImageInfoFromMemory(
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
-        std::ptr::null_mut(),
+    texture::get_info(
+        Api::D3D11,
+        Input::Resource(module, resource as usize, false),
+        pump,
         info,
         out_hr,
     )
@@ -617,41 +525,10 @@ pub unsafe extern "win64" fn D3DX11GetImageInfoFromResourceW(
     info: *mut D3DX11_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    if resource.is_null() {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    }
-    if !pump.is_null() {
-        let mut loader: *mut c_void = std::ptr::null_mut();
-        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
-        let hr = async_io::create_async_resource_loader_w(module, resource, &mut loader);
-        if hr < 0 {
-            if !out_hr.is_null() {
-                out_hr.write_unaligned(hr);
-            }
-            return hr;
-        }
-        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
-        if hr < 0 {
-            if !out_hr.is_null() {
-                out_hr.write_unaligned(hr);
-            }
-            return hr;
-        }
-        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
-    }
-    let Ok(bytes) = read_resource_w(module, resource) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    };
-    D3DX11GetImageInfoFromMemory(
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
-        std::ptr::null_mut(),
+    texture::get_info(
+        Api::D3D11,
+        Input::Resource(module, resource as usize, true),
+        pump,
         info,
         out_hr,
     )
@@ -661,174 +538,25 @@ pub unsafe extern "win64" fn D3DX11GetImageInfoFromResourceW(
 // Texture & SRV Creation
 // ============================================================================
 
-unsafe fn create_d3d11_texture_from_bytes(
-    device: *mut c_void,
-    bytes: &[u8],
-    load_info_ptr: *const D3DX11_IMAGE_LOAD_INFO,
-    out_texture: *mut *mut c_void,
-) -> HRESULT {
-    write_null_out(out_texture);
-    if device.is_null() || out_texture.is_null() || bytes.is_empty() {
-        return E_INVALIDARG;
-    }
-    let li = if load_info_ptr.is_null() {
-        D3DX11_IMAGE_LOAD_INFO::default()
-    } else {
-        load_info_ptr.read_unaligned()
-    };
-
-    let point_filter = (li.Filter & 0xFFFF) == 2; // D3DX11_FILTER_POINT
-    let decoded = match decode_image_to_texture(
-        bytes,
-        li.Width,
-        li.Height,
-        li.MipLevels,
-        li.Format,
-        point_filter,
-    ) {
-        Ok(t) => t,
-        Err(hr) => return hr,
-    };
-
-    if !li.pSrcInfo.is_null() {
-        if let Ok(src_info) = decoded.info.to_d3dx10() {
-            li.pSrcInfo.write_unaligned(src_info);
-        }
-    }
-
-    let d3d_usage = if li.Usage == D3DX_DEFAULT {
-        usage::DEFAULT
-    } else {
-        li.Usage
-    };
-    let d3d_bind = if li.BindFlags == D3DX_DEFAULT {
-        bind_flag::SHADER_RESOURCE
-    } else {
-        li.BindFlags
-    };
-    let d3d_cpu = if li.CpuAccessFlags == D3DX_DEFAULT {
-        0
-    } else {
-        li.CpuAccessFlags
-    };
-    let d3d_misc = if li.MiscFlags == D3DX_DEFAULT {
-        decoded.misc_flags
-    } else {
-        li.MiscFlags | decoded.misc_flags
-    };
-
-    let init_data: Vec<D3D11_SUBRESOURCE_DATA> = decoded
-        .subresources
-        .iter()
-        .map(|s| D3D11_SUBRESOURCE_DATA {
-            pSysMem: s.data.as_ptr() as *const c_void,
-            SysMemPitch: s.row_pitch,
-            SysMemSlicePitch: s.slice_pitch,
-        })
-        .collect();
-    let init_ptr = if init_data.is_empty() {
-        std::ptr::null()
-    } else {
-        init_data.as_ptr()
-    };
-
-    let mut tex: *mut c_void = std::ptr::null_mut();
-    let hr = match decoded.dimension {
-        resource_dim::TEXTURE1D => {
-            let desc = D3D11_TEXTURE1D_DESC {
-                Width: decoded.width,
-                MipLevels: decoded.mip_levels,
-                ArraySize: decoded.array_size,
-                Format: decoded.dxgi_format,
-                Usage: d3d_usage,
-                BindFlags: d3d_bind,
-                CPUAccessFlags: d3d_cpu,
-                MiscFlags: d3d_misc,
-            };
-            // ID3D11Device::CreateTexture1D = slot 4
-            com_call_slot(
-                device,
-                4,
-                &desc as *const D3D11_TEXTURE1D_DESC as u64,
-                init_ptr as u64,
-                &mut tex as *mut *mut c_void as u64,
-            )
-        }
-        resource_dim::TEXTURE3D => {
-            let desc = D3D11_TEXTURE3D_DESC {
-                Width: decoded.width,
-                Height: decoded.height,
-                Depth: decoded.depth,
-                MipLevels: decoded.mip_levels,
-                Format: decoded.dxgi_format,
-                Usage: d3d_usage,
-                BindFlags: d3d_bind,
-                CPUAccessFlags: d3d_cpu,
-                MiscFlags: d3d_misc,
-            };
-            // ID3D11Device::CreateTexture3D = slot 6
-            com_call_slot(
-                device,
-                6,
-                &desc as *const D3D11_TEXTURE3D_DESC as u64,
-                init_ptr as u64,
-                &mut tex as *mut *mut c_void as u64,
-            )
-        }
-        _ => {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: decoded.width,
-                Height: decoded.height,
-                MipLevels: decoded.mip_levels,
-                ArraySize: decoded.array_size,
-                Format: decoded.dxgi_format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: d3d_usage,
-                BindFlags: d3d_bind,
-                CPUAccessFlags: d3d_cpu,
-                MiscFlags: d3d_misc,
-            };
-            // ID3D11Device::CreateTexture2D = slot 5
-            com_call_slot(
-                device,
-                5,
-                &desc as *const D3D11_TEXTURE2D_DESC as u64,
-                init_ptr as u64,
-                &mut tex as *mut *mut c_void as u64,
-            )
-        }
-    };
-    if hr >= 0 {
-        out_texture.write_unaligned(tex);
-    }
-    hr
-}
-
 pub unsafe extern "win64" fn D3DX11CreateTextureFromMemory(
     device: *mut c_void,
     src_data: *const c_void,
     src_data_size: usize,
     load_info: *const D3DX11_IMAGE_LOAD_INFO,
-    _pump: *mut c_void,
+    pump: *mut c_void,
     out_texture: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    write_null_out(out_texture);
-    if device.is_null() || src_data.is_null() || src_data_size == 0 || out_texture.is_null() {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_INVALIDARG);
-        }
-        return E_INVALIDARG;
-    }
-    let slice = std::slice::from_raw_parts(src_data as *const u8, src_data_size);
-    let hr = create_d3d11_texture_from_bytes(device, slice, load_info, out_texture);
-    if !out_hr.is_null() {
-        out_hr.write_unaligned(hr);
-    }
-    hr
+    texture::create(
+        Api::D3D11,
+        device,
+        Input::Memory(src_data, src_data_size),
+        load_info,
+        pump,
+        false,
+        out_texture,
+        out_hr,
+    )
 }
 
 pub unsafe extern "win64" fn D3DX11CreateTextureFromFileA(
@@ -839,19 +567,13 @@ pub unsafe extern "win64" fn D3DX11CreateTextureFromFileA(
     out_texture: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    write_null_out(out_texture);
-    let Ok(bytes) = read_win_file_a(filename) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(D3D11_ERROR_FILE_NOT_FOUND);
-        }
-        return D3D11_ERROR_FILE_NOT_FOUND;
-    };
-    D3DX11CreateTextureFromMemory(
+    texture::create(
+        Api::D3D11,
         device,
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
+        Input::FileA(filename),
         load_info,
         pump,
+        false,
         out_texture,
         out_hr,
     )
@@ -865,19 +587,13 @@ pub unsafe extern "win64" fn D3DX11CreateTextureFromFileW(
     out_texture: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    write_null_out(out_texture);
-    let Ok(bytes) = read_win_file_w(filename) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(D3D11_ERROR_FILE_NOT_FOUND);
-        }
-        return D3D11_ERROR_FILE_NOT_FOUND;
-    };
-    D3DX11CreateTextureFromMemory(
+    texture::create(
+        Api::D3D11,
         device,
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
+        Input::FileW(filename),
         load_info,
         pump,
+        false,
         out_texture,
         out_hr,
     )
@@ -892,19 +608,13 @@ pub unsafe extern "win64" fn D3DX11CreateTextureFromResourceA(
     out_texture: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    write_null_out(out_texture);
-    let Ok(bytes) = read_resource_a(module, resource) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    };
-    D3DX11CreateTextureFromMemory(
+    texture::create(
+        Api::D3D11,
         device,
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
+        Input::Resource(module, resource as usize, false),
         load_info,
         pump,
+        false,
         out_texture,
         out_hr,
     )
@@ -919,19 +629,13 @@ pub unsafe extern "win64" fn D3DX11CreateTextureFromResourceW(
     out_texture: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    write_null_out(out_texture);
-    let Ok(bytes) = read_resource_w(module, resource) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    };
-    D3DX11CreateTextureFromMemory(
+    texture::create(
+        Api::D3D11,
         device,
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
+        Input::Resource(module, resource as usize, true),
         load_info,
         pump,
+        false,
         out_texture,
         out_hr,
     )
@@ -946,46 +650,16 @@ pub unsafe extern "win64" fn D3DX11CreateShaderResourceViewFromMemory(
     out_srv: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    write_null_out(out_srv);
-    if device.is_null() || src_data.is_null() || src_data_size == 0 || out_srv.is_null() {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_INVALIDARG);
-        }
-        return E_INVALIDARG;
-    }
-    let mut tex: *mut c_void = std::ptr::null_mut();
-    let hr = D3DX11CreateTextureFromMemory(
+    texture::create(
+        Api::D3D11,
         device,
-        src_data,
-        src_data_size,
+        Input::Memory(src_data, src_data_size),
         load_info,
         pump,
-        &mut tex,
-        std::ptr::null_mut(),
-    );
-    if hr < 0 || tex.is_null() {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(hr);
-        }
-        return hr;
-    }
-    let mut srv: *mut c_void = std::ptr::null_mut();
-    // ID3D11Device::CreateShaderResourceView = slot 7
-    let hr = com_call_slot(
-        device,
-        7,
-        tex as u64,
-        0, // NULL desc => default view of entire resource
-        &mut srv as *mut *mut c_void as u64,
-    );
-    com_call_release(tex);
-    if hr >= 0 {
-        out_srv.write_unaligned(srv);
-    }
-    if !out_hr.is_null() {
-        out_hr.write_unaligned(hr);
-    }
-    hr
+        true,
+        out_srv,
+        out_hr,
+    )
 }
 
 pub unsafe extern "win64" fn D3DX11CreateShaderResourceViewFromFileA(
@@ -996,19 +670,13 @@ pub unsafe extern "win64" fn D3DX11CreateShaderResourceViewFromFileA(
     out_srv: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    write_null_out(out_srv);
-    let Ok(bytes) = read_win_file_a(filename) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(D3D11_ERROR_FILE_NOT_FOUND);
-        }
-        return D3D11_ERROR_FILE_NOT_FOUND;
-    };
-    D3DX11CreateShaderResourceViewFromMemory(
+    texture::create(
+        Api::D3D11,
         device,
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
+        Input::FileA(filename),
         load_info,
         pump,
+        true,
         out_srv,
         out_hr,
     )
@@ -1022,19 +690,13 @@ pub unsafe extern "win64" fn D3DX11CreateShaderResourceViewFromFileW(
     out_srv: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    write_null_out(out_srv);
-    let Ok(bytes) = read_win_file_w(filename) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(D3D11_ERROR_FILE_NOT_FOUND);
-        }
-        return D3D11_ERROR_FILE_NOT_FOUND;
-    };
-    D3DX11CreateShaderResourceViewFromMemory(
+    texture::create(
+        Api::D3D11,
         device,
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
+        Input::FileW(filename),
         load_info,
         pump,
+        true,
         out_srv,
         out_hr,
     )
@@ -1049,19 +711,13 @@ pub unsafe extern "win64" fn D3DX11CreateShaderResourceViewFromResourceA(
     out_srv: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    write_null_out(out_srv);
-    let Ok(bytes) = read_resource_a(module, resource) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    };
-    D3DX11CreateShaderResourceViewFromMemory(
+    texture::create(
+        Api::D3D11,
         device,
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
+        Input::Resource(module, resource as usize, false),
         load_info,
         pump,
+        true,
         out_srv,
         out_hr,
     )
@@ -1076,19 +732,13 @@ pub unsafe extern "win64" fn D3DX11CreateShaderResourceViewFromResourceW(
     out_srv: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    write_null_out(out_srv);
-    let Ok(bytes) = read_resource_w(module, resource) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    };
-    D3DX11CreateShaderResourceViewFromMemory(
+    texture::create(
+        Api::D3D11,
         device,
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
+        Input::Resource(module, resource as usize, true),
         load_info,
         pump,
+        true,
         out_srv,
         out_hr,
     )
@@ -1098,56 +748,68 @@ pub unsafe extern "win64" fn D3DX11CreateShaderResourceViewFromResourceW(
 // Texture Filtering, Copying & Saving
 // ============================================================================
 
-pub unsafe extern "win64" fn D3DX11FilterTexture(
+unsafe fn filter_texture(
     context: *mut c_void,
     texture: *mut c_void,
-    _src_level: u32,
-    _filter: u32,
-) -> HRESULT {
-    if texture.is_null() {
-        return E_INVALIDARG;
-    }
-    let mut device: *mut c_void = std::ptr::null_mut();
-    // ID3D11DeviceChild::GetDevice = slot 3
-    let _ = com_call_slot(texture, 3, &mut device as *mut *mut c_void as u64, 0, 0);
-    if device.is_null() {
-        return E_FAIL;
-    }
+    src_level: u32,
+    filter: u32,
+) -> Result<(), HRESULT> {
+    use crate::misc::d3dx10_43::{filter::filter11, readback::Owned};
+    use crate::misc::d3dx9_43::checked_method;
+    use std::ptr::{addr_of_mut, null_mut};
 
-    let mut owned_ctx: *mut c_void = std::ptr::null_mut();
-    let ctx = if context.is_null() {
-        // ID3D11Device::GetImmediateContext = slot 40
-        let _ = com_call_slot(device, 40, &mut owned_ctx as *mut *mut c_void as u64, 0, 0);
-        owned_ctx
+    if texture.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    let mut device = None;
+    let explicit_context = !context.is_null();
+    let immediate;
+    let context = if context.is_null() {
+        let parent = Owned::device(texture)?;
+        let get_context = checked_method(parent.object, 40).map_err(|_| E_FAIL)?;
+        let mut raw = null_mut();
+        crate::call_guest8(get_context, parent.object as u64, addr_of_mut!(raw) as u64, 0, 0, 0, 0, 0, 0);
+        immediate = Owned::take(raw)?;
+        device = Some(parent);
+        immediate.object
     } else {
         context
     };
-
-    let mut res_type = 0u32;
-    let _ = com_call_slot(texture, 7, &mut res_type as *mut u32 as u64, 0, 0);
-    let mut can_gen_mips = false;
-    if res_type == resource_dim::TEXTURE2D {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        let _ = com_call_slot(texture, 10, &mut desc as *mut D3D11_TEXTURE2D_DESC as u64, 0, 0);
-        can_gen_mips = (desc.MiscFlags & misc_flag::GENERATE_MIPS) != 0
-            && (desc.BindFlags & bind_flag::SHADER_RESOURCE) != 0;
+    if let Some(hr) = filter11(context, texture, src_level, filter) {
+        return if hr < 0 { Err(hr) } else { Ok(()) };
     }
 
-    if can_gen_mips && !ctx.is_null() {
-        let mut srv: *mut c_void = std::ptr::null_mut();
-        let hr = com_call_slot(device, 7, texture as u64, 0, &mut srv as *mut *mut c_void as u64);
-        if hr >= 0 && !srv.is_null() {
-            // ID3D11DeviceContext::GenerateMips = slot 54
-            let _ = com_call_slot(ctx, 54, srv as u64, 0, 0);
-            com_call_release(srv);
-        }
+    // Only a supported, full-chain, linear filter can delegate to the
+    // caller's GenerateMips. Check every required slot, including Release,
+    // and preserve a failed CreateShaderResourceView HRESULT.
+    let device = match device {
+        Some(device) => device,
+        None => Owned::device(texture)?,
+    };
+    if explicit_context && Owned::device(context)?.object != device.object {
+        return Err(E_INVALIDARG);
     }
+    let create_view = checked_method(device.object, 7).map_err(|_| E_FAIL)?;
+    let mut raw = null_mut();
+    let hr = crate::call_guest8(
+        create_view, device.object as u64, texture as u64, 0, addr_of_mut!(raw) as u64, 0, 0, 0, 0,
+    ) as HRESULT;
+    if hr < 0 {
+        return Err(hr);
+    }
+    let view = Owned::take(raw)?;
+    let generate = checked_method(context, 54).map_err(|_| E_FAIL)?;
+    crate::call_guest8(generate, context as u64, view.object as u64, 0, 0, 0, 0, 0, 0);
+    Ok(())
+}
 
-    if !owned_ctx.is_null() {
-        com_call_release(owned_ctx);
-    }
-    com_call_release(device);
-    S_OK
+pub unsafe extern "win64" fn D3DX11FilterTexture(
+    context: *mut c_void,
+    texture: *mut c_void,
+    src_level: u32,
+    filter: u32,
+) -> HRESULT {
+    filter_texture(context, texture, src_level, filter).err().unwrap_or(S_OK)
 }
 
 pub unsafe extern "win64" fn D3DX11LoadTextureFromTexture(
@@ -1288,20 +950,6 @@ pub unsafe extern "win64" fn D3DX11LoadTextureFromTexture(
     S_OK
 }
 
-pub unsafe extern "win64" fn D3DX11SaveTextureToMemory(
-    context: *mut c_void,
-    texture: *mut c_void,
-    _format: u32,
-    out_buf: *mut *mut c_void,
-    _flags: u32,
-) -> HRESULT {
-    write_null_out(out_buf);
-    if context.is_null() || texture.is_null() || out_buf.is_null() {
-        return E_INVALIDARG;
-    }
-    E_NOTIMPL
-}
-
 pub unsafe extern "win64" fn D3DX11SaveTextureToFileA(
     context: *mut c_void,
     texture: *mut c_void,
@@ -1342,14 +990,14 @@ pub unsafe extern "win64" fn D3DX11CreateAsyncFileLoaderA(
     filename: *const u8,
     out_loader: *mut *mut c_void,
 ) -> HRESULT {
-    async_io::create_async_file_loader_a(filename, out_loader)
+    async_io::create_async_file_loader_a_for(Api::D3D11, filename, out_loader)
 }
 
 pub unsafe extern "win64" fn D3DX11CreateAsyncFileLoaderW(
     filename: *const u16,
     out_loader: *mut *mut c_void,
 ) -> HRESULT {
-    async_io::create_async_file_loader_w(filename, out_loader)
+    async_io::create_async_file_loader_w_for(Api::D3D11, filename, out_loader)
 }
 
 pub unsafe extern "win64" fn D3DX11CreateAsyncResourceLoaderA(
@@ -1357,7 +1005,7 @@ pub unsafe extern "win64" fn D3DX11CreateAsyncResourceLoaderA(
     resource: *const u8,
     out_loader: *mut *mut c_void,
 ) -> HRESULT {
-    async_io::create_async_resource_loader_a(module, resource, out_loader)
+    async_io::create_async_resource_loader_a_for(Api::D3D11, module, resource, out_loader)
 }
 
 pub unsafe extern "win64" fn D3DX11CreateAsyncResourceLoaderW(
@@ -1365,14 +1013,14 @@ pub unsafe extern "win64" fn D3DX11CreateAsyncResourceLoaderW(
     resource: *const u16,
     out_loader: *mut *mut c_void,
 ) -> HRESULT {
-    async_io::create_async_resource_loader_w(module, resource, out_loader)
+    async_io::create_async_resource_loader_w_for(Api::D3D11, module, resource, out_loader)
 }
 
 pub unsafe extern "win64" fn D3DX11CreateAsyncTextureInfoProcessor(
     info: *mut D3DX11_IMAGE_INFO,
     out_proc: *mut *mut c_void,
 ) -> HRESULT {
-    async_io::create_async_texture_info_processor(info, out_proc)
+    texture::make_info_processor(Api::D3D11, info, out_proc)
 }
 
 pub unsafe extern "win64" fn D3DX11CreateThreadPump(
@@ -1391,6 +1039,7 @@ pub unsafe extern "win64" fn D3DX11CreateThreadPump(
 mod tests {
     use super::*;
     use crate::com::register_vtable_once;
+    use crate::d3d11::types::D3D11_SUBRESOURCE_DATA;
     use crate::misc::d3dx9_43::image::{D3DX10_IFF_BMP, D3DX10_IFF_DDS, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::OnceLock;
@@ -1412,6 +1061,73 @@ mod tests {
         b[62..66].copy_from_slice(&[255, 0, 0, 255]);
         b[66..70].copy_from_slice(&[255, 255, 255, 255]);
         b
+    }
+
+    #[test]
+    fn texture_input_failures_leave_the_resource_untouched() {
+        use std::ptr::{null, null_mut};
+        let bmp = make_2x2_bmp();
+        let ptr = bmp.as_ptr().cast();
+        let mut table = null::<usize>();
+        let device = std::ptr::from_mut(&mut table).cast();
+        let sentinel = 0x1234usize as *mut c_void;
+        let mut resource = sentinel;
+        let mut result = 123;
+        unsafe {
+            let load = |dev, bytes, size, out, hr| {
+                D3DX11CreateTextureFromMemory(dev, bytes, size, null(), null_mut(), out, hr)
+            };
+            assert_eq!(
+                load(null_mut(), ptr, bmp.len(), &mut resource, &mut result),
+                E_INVALIDARG
+            );
+            assert_eq!((resource, result), (sentinel, 123));
+            assert_eq!(
+                load(device, null(), bmp.len(), &mut resource, &mut result),
+                E_FAIL
+            );
+            assert_eq!((resource, result), (sentinel, 123));
+            assert_eq!(
+                load(device, ptr, bmp.len(), usize::MAX as _, &mut result),
+                E_INVALIDARG
+            );
+            assert_eq!((resource, result), (sentinel, 123));
+            for (bytes, size) in [(ptr, 0), (ptr, bmp.len() - 1), (usize::MAX as _, bmp.len())] {
+                result = 123;
+                assert_eq!(
+                    load(device, bytes, size, &mut resource, &mut result),
+                    E_FAIL
+                );
+                assert_eq!((resource, result), (sentinel, E_FAIL));
+            }
+            result = 123;
+            assert_eq!(
+                D3DX11CreateShaderResourceViewFromFileA(
+                    device,
+                    b"Z:\\missing.bmp\0".as_ptr(),
+                    null(),
+                    null_mut(),
+                    &mut resource,
+                    &mut result
+                ),
+                D3D11_ERROR_FILE_NOT_FOUND
+            );
+            assert_eq!((resource, result), (sentinel, D3D11_ERROR_FILE_NOT_FOUND));
+            result = 123;
+            assert_eq!(
+                D3DX11CreateTextureFromResourceW(
+                    device,
+                    null_mut(),
+                    null(),
+                    null(),
+                    null_mut(),
+                    &mut resource,
+                    &mut result
+                ),
+                crate::misc::d3dx9_43::image::D3DXERR_INVALIDDATA
+            );
+            assert_eq!((resource, result), (sentinel, 123));
+        }
     }
 
     #[test]
@@ -1663,7 +1379,13 @@ mod tests {
         pe[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
         pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
         pe[0x40..0x44].copy_from_slice(&0x4550u32.to_le_bytes());
-        pe[0xC4..0xC8].copy_from_slice(&16u32.to_le_bytes());
+        // PE32+ with three data directories. Include the RCDATA payload
+        // outside the directory itself in the validated image extent.
+        let image_size = pe.len() as u32;
+        pe[0x54..0x56].copy_from_slice(&136u16.to_le_bytes());
+        pe[0x58..0x5A].copy_from_slice(&0x20Bu16.to_le_bytes());
+        pe[0x90..0x94].copy_from_slice(&image_size.to_le_bytes());
+        pe[0xC4..0xC8].copy_from_slice(&3u32.to_le_bytes());
         pe[0xD8..0xDC].copy_from_slice(&0x100u32.to_le_bytes());
         pe[0xDC..0xE0].copy_from_slice(&0x100u32.to_le_bytes());
 
@@ -1788,6 +1510,9 @@ mod tests {
 
     #[test]
     fn exports_present_in_d3dx11_43_table() {
+        let save: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut *mut c_void, u32) -> HRESULT =
+            D3DX11SaveTextureToMemory;
+        assert_eq!(crate::lookup("d3dx11_43.dll", "D3DX11SaveTextureToMemory"), Some(save as *const ()));
         for sym in [
             "D3DX11CheckVersion",
             "D3DX11CompileFromMemory",

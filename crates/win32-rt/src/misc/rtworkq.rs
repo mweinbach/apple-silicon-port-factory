@@ -1,9 +1,10 @@
-// Ported from Wine 11.23 dlls/rtworkq/queue.c (LGPL-2.1-or-later)
+// Adapted from Wine 11.23 and 12.0-rc2 dlls/rtworkq/queue.c
+// Copyright 2019-2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
 
 //! `rtworkq.dll`: Windows Real-Time Work Queue (RTWorkQ) API.
 //!
 //! Wired directly onto `crate::misc::mfplat`'s real multi-threaded / serial work-queue and
-//! timer scheduler (`MFStartup`/`MFShutdown`, `MFCreateAsyncResult`, `MFInvokeCallback`,
+//! timer scheduler (`MFCreateAsyncResult`, `MFInvokeCallback`,
 //! `MFAllocateWorkQueue`, `MFAllocateSerialWorkQueue`, `MFLockWorkQueue`, `MFUnlockWorkQueue`,
 //! `MFPutWorkItemEx2`, `MFScheduleWorkItemEx`, `MFCancelWorkItem`), extended with:
 //! - Platform lock/startup lifecycle (`RtwqStartup`, `RtwqShutdown`, `RtwqLockPlatform`,
@@ -16,21 +17,19 @@
 //!   `RtwqBegin/EndRegisterWorkQueueWithMMCSS`, `RtwqBegin/EndUnregisterWorkQueueWithMMCSS`,
 //!   `RtwqRegisterPlatformWithMMCSS`, `RtwqUnregisterPlatformFromMMCSS`).
 
-use crate::com::{com_call_add_ref, com_call_release, com_call_slot, write_null_out};
-use crate::kernel32::threads::{
-    CloseHandle, CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
-};
+use crate::com::{com_call_add_ref, com_call_release, com_call_slot, write_null_out, ComPtr};
+use crate::handles::{self, Event, KObject, WaitResult};
+use crate::kernel32::file;
 use crate::misc::mfplat::{
-    self, MFAllocateSerialWorkQueue, MFAllocateWorkQueue, MFCancelWorkItem, MFCreateAsyncResult,
-    MFInvokeCallback, MFLockWorkQueue, MFPutWorkItemEx2, MFScheduleWorkItemEx, MFShutdown,
-    MFStartup, MFUnlockWorkQueue, MFASYNC_CALLBACK_QUEUE_IO, MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION,
+    self, async_work, MFCreateAsyncResult, MFInvokeCallback, MFScheduleWorkItemEx,
+    MFASYNC_CALLBACK_QUEUE_IO, MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION,
     MFASYNC_CALLBACK_QUEUE_MULTITHREADED, MFASYNC_CALLBACK_QUEUE_RT,
-    MFASYNC_CALLBACK_QUEUE_STANDARD, MFASYNC_CALLBACK_QUEUE_TIMER, MFSTARTUP_LITE, MF_VERSION,
+    MFASYNC_CALLBACK_QUEUE_STANDARD, MFASYNC_CALLBACK_QUEUE_TIMER,
 };
 use crate::strings::{from_wide, rd, to_wide, wr};
 use crate::types::{
-    BOOL, DWORD, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, FALSE, HANDLE, HRESULT, INFINITE,
-    LONG, LPCWSTR, LPWSTR, S_OK, TRUE, WAIT_FAILED, WAIT_OBJECT_0,
+    BOOL, DWORD, E_FAIL, E_INVALIDARG, E_POINTER, HANDLE, HRESULT, INFINITE, LONG, LPCWSTR,
+    LPWSTR, S_OK,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -116,10 +115,7 @@ const PERIODIC_PERIOD_MS: u64 = 10;
 struct QueueMeta {
     refs: u32,
     serial_target: Option<u32>,
-    mmcss_class: String,
-    mmcss_task_id: u32,
-    mmcss_priority: i32,
-    long_running: bool,
+    mmcss: Option<MmcssSettings>,
     shared_key: Option<(String, i32)>,
 }
 
@@ -150,44 +146,77 @@ impl Drop for PlatformEventListener {
     }
 }
 
-struct WaitEntry {
-    async_res: usize, // AddRef'd IRtwqAsyncResult*
-    completed: AtomicBool,
-    cancel_event: Mutex<usize>, // Win32 manual-reset event HANDLE (0 once closed)
+// A waiter or cancellation can already be inside a guest GetParameters
+// when shutdown begins. Record the owner so shutdown waits for that dispatch
+// outside state(), except when the callback itself triggered shutdown.
+#[derive(Default)]
+struct WorkerCompletion {
+    state: Mutex<(Option<ThreadId>, bool)>,
+    cv: Condvar,
 }
 
-impl WaitEntry {
-    fn signal_cancel(&self) {
-        let g = self.cancel_event.lock().unwrap_or_else(|e| e.into_inner());
-        if *g != 0 {
-            unsafe {
-                let _ = SetEvent(*g as HANDLE);
-            }
-        }
+impl WorkerCompletion {
+    fn start(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(std::thread::current().id());
     }
 
-    fn close_cancel_event(&self) {
-        let h = {
-            let mut g = self.cancel_event.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = *g;
-            *g = 0;
-            prev
-        };
-        if h != 0 {
-            unsafe {
-                let _ = CloseHandle(h as HANDLE);
-            }
+    fn finish(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let caller = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.1 && state.0 != Some(caller) {
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
+}
+
+// Taking a pending entry transfers the sole result reference to either
+// cancellation or event notification. Retain a marker until all guest
+// callbacks, including Release, have returned.
+enum WaitEntry {
+    Pending {
+        result: ComPtr,
+        priority: LONG,
+        cancel: Arc<Event>,
+        generation: u64,
+    },
+    Dispatching(Arc<WorkerCompletion>),
+}
+
+unsafe fn complete_wait(key: u64, cancelled: bool) -> HRESULT {
+    let completion = Arc::new(WorkerCompletion::default());
+    completion.start();
+    let pending = {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot @ WaitEntry::Pending { .. }) = st.waiting_items.get_mut(&key) else {
+            return RTWQ_E_NOT_FOUND;
+        };
+        std::mem::replace(slot, WaitEntry::Dispatching(Arc::clone(&completion)))
+    };
+    let WaitEntry::Pending { result, priority, cancel, generation } = pending else {
+        unreachable!()
+    };
+    if cancelled {
+        cancel.set();
+        // IRtwqAsyncResult::SetStatus followed by one asynchronous notification.
+        let _ = com_call_slot(result.as_ptr(), 5, RTWQ_E_OPERATION_CANCELLED as u32 as u64, 0, 0);
+    }
+    let _ = async_work::invoke_at_priority(result.as_ptr(), priority, Some(generation));
+    drop(result);
+    completion.finish();
+    state().lock().unwrap_or_else(|e| e.into_inner()).waiting_items.remove(&key);
+    S_OK
 }
 
 struct PeriodicEntry {
     cancelled: AtomicBool,
     wake_mu: Mutex<bool>,
     wake_cv: Condvar,
-    done_mu: Mutex<bool>,
-    done_cv: Condvar,
-    worker_tid: Mutex<Option<ThreadId>>,
+    completion: WorkerCompletion,
 }
 
 impl PeriodicEntry {
@@ -196,62 +225,48 @@ impl PeriodicEntry {
             cancelled: AtomicBool::new(false),
             wake_mu: Mutex::new(false),
             wake_cv: Condvar::new(),
-            done_mu: Mutex::new(false),
-            done_cv: Condvar::new(),
-            worker_tid: Mutex::new(None),
+            completion: WorkerCompletion::default(),
         })
     }
 
-    fn cancel_and_join(&self) {
+    fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        {
-            let mut w = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
-            *w = true;
-            self.wake_cv.notify_all();
-        }
-        // Avoid self-deadlock if called from inside the periodic callback itself.
-        let is_self = {
-            let tid = self.worker_tid.lock().unwrap_or_else(|e| e.into_inner());
-            *tid == Some(std::thread::current().id())
-        };
-        if !is_self {
-            let mut done = self.done_mu.lock().unwrap_or_else(|e| e.into_inner());
-            while !*done {
-                done = self.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
-            }
-        }
+        *self.wake_mu.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.wake_cv.notify_all();
     }
 }
 
 struct RtwqState {
+    generation: u64,
+    timer: Option<Arc<async_work::TimerScheduler>>,
+    cached_result_locks: u32,
     queues: HashMap<u32, QueueMeta>,
     shared_queues: HashMap<(String, i32), u32>,
-    waiting_items: HashMap<u64, Arc<WaitEntry>>,
+    waiting_items: HashMap<u64, WaitEntry>,
     periodic_items: HashMap<u32, Arc<PeriodicEntry>>,
-    mmcss_pending_results: HashMap<usize, u32>, // async_res ptr -> task_id
-    platform_mmcss: Option<(String, u32, i32)>,
+    platform_mmcss: Option<MmcssSettings>,
     platform_events: Vec<Arc<PlatformEventListener>>,
-    deadlines: HashMap<usize, u32>, // token -> queue_id
-    joins: HashMap<usize, (u32, usize)>, // cookie -> (queue_id, h_file)
+    joins: HashMap<usize, IoJoin>,
 }
 
 impl RtwqState {
     fn new() -> Self {
         Self {
+            generation: 0,
+            timer: None,
+            cached_result_locks: 0,
             queues: HashMap::new(),
             shared_queues: HashMap::new(),
             waiting_items: HashMap::new(),
             periodic_items: HashMap::new(),
-            mmcss_pending_results: HashMap::new(),
             platform_mmcss: None,
             platform_events: Vec::new(),
-            deadlines: HashMap::new(),
             joins: HashMap::new(),
         }
     }
 }
 
-static STARTUP_COUNT: AtomicI32 = AtomicI32::new(0);
+static STARTUP_COUNT: AtomicU32 = AtomicU32::new(0);
 static PLATFORM_LOCK: AtomicI32 = AtomicI32::new(0);
 static NEXT_WAIT_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_PERIODIC_KEY: AtomicU32 = AtomicU32::new(1);
@@ -264,8 +279,25 @@ fn state() -> &'static Mutex<RtwqState> {
 }
 
 #[inline]
-fn is_platform_active() -> bool {
+pub(super) fn is_platform_active() -> bool {
     STARTUP_COUNT.load(Ordering::Acquire) > 0 && PLATFORM_LOCK.load(Ordering::Acquire) > 0
+}
+
+pub(super) fn active_timer(create: bool) -> Option<Arc<async_work::TimerScheduler>> {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if !is_platform_active() {
+        return None;
+    }
+    if create {
+        let generation = st.generation;
+        st.timer.get_or_insert_with(|| Arc::new(async_work::TimerScheduler::new(generation)));
+    }
+    st.timer.clone()
+}
+
+pub(super) fn active_generation() -> Option<u64> {
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    is_platform_active().then_some(st.generation)
 }
 
 #[inline]
@@ -284,7 +316,9 @@ fn is_known_standard_queue(q: u32) -> bool {
 /// Normalize a non-private queue ID to a standard MF work queue (per Wine `get_system_queue`:
 /// any non-private undefined ID routes to `RTWQ_CALLBACK_QUEUE_STANDARD`).
 #[inline]
-fn normalize_queue_id(queue_id: u32) -> u32 {
+// Wine 12.0-rc2 dlls/rtworkq/queue.c get_system_queue maps undefined
+// system IDs to STANDARD. Unknown private IDs must still be rejected.
+pub(super) fn normalize_queue_id(queue_id: u32) -> u32 {
     if (queue_id & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) != 0 {
         queue_id
     } else if is_known_standard_queue(queue_id) {
@@ -314,69 +348,153 @@ fn alloc_mmcss_task_id(requested: u32) -> u32 {
 // Platform Lifecycle Exports
 // ============================================================================
 
-pub unsafe extern "win64" fn RtwqStartup() -> HRESULT {
-    let prev = STARTUP_COUNT.fetch_add(1, Ordering::AcqRel);
-    if prev == 0 {
-        PLATFORM_LOCK.fetch_add(1, Ordering::AcqRel);
-        let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+// MFStartup and RtwqStartup share one count. A startup from either DLL
+// can be paired with a shutdown from the other. Serialize only the state
+// changes, never listener callbacks or worker termination.
+pub(super) fn startup_ref_count() -> u32 {
+    STARTUP_COUNT.load(Ordering::Acquire)
+}
 
-        let listeners: Vec<Arc<PlatformEventListener>> = {
-            let st = state().lock().unwrap_or_else(|e| e.into_inner());
-            st.platform_events.clone()
-        };
-        for listener in &listeners {
-            // IRtwqPlatformEvents::InitializationComplete is slot 3.
-            let _ = com_call_slot(listener.ptr as *mut c_void, 3, 0, 0, 0);
+// Unlike startup references, the platform lock count is signed. An
+// explicit unlock can disable a started platform until a matching lock.
+// Wine 12.0-rc2 dlls/mfplat/tests/mfplat.c, test_startup_counts.
+fn change_platform_locks(delta: i32) -> HRESULT {
+    if PLATFORM_LOCK
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(delta))
+        .is_ok()
+    {
+        S_OK
+    } else {
+        E_FAIL
+    }
+}
+
+// Wine's async_result_cache holds one platform lock per cached result.
+// Retain just the locks, never callback pointers or a guest's private data.
+// Live results still carry their locks through a shutdown/startup boundary.
+pub(super) struct AsyncResultLock(());
+
+impl AsyncResultLock {
+    pub(super) fn acquire() -> Result<Self, HRESULT> {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.cached_result_locks != 0 {
+            st.cached_result_locks -= 1;
+        } else if change_platform_locks(1) < 0 {
+            return Err(E_FAIL);
         }
-        drop(listeners);
+        Ok(Self(()))
+    }
+}
+
+impl Drop for AsyncResultLock {
+    fn drop(&mut self) {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        if startup_ref_count() > 0 && st.cached_result_locks < i32::MAX as u32 {
+            st.cached_result_locks += 1;
+        } else {
+            change_platform_locks(-1);
+        }
+    }
+}
+
+pub unsafe extern "win64" fn RtwqStartup() -> HRESULT {
+    let listeners = {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = startup_ref_count();
+        let Some(next) = prev.checked_add(1) else {
+            return E_FAIL;
+        };
+        if prev == 0 && change_platform_locks(1) < 0 {
+            return E_FAIL;
+        }
+        STARTUP_COUNT.store(next, Ordering::Release);
+        if prev != 0 {
+            return S_OK;
+        }
+        st.generation = st.generation.wrapping_add(1);
+        st.platform_events.clone()
+    };
+    for listener in &listeners {
+        // IRtwqPlatformEvents::InitializationComplete
+        let _ = com_call_slot(listener.ptr as *mut c_void, 3, 0, 0, 0);
     }
     S_OK
 }
 
 pub unsafe extern "win64" fn RtwqShutdown() -> HRESULT {
-    let cur = STARTUP_COUNT.load(Ordering::Acquire);
-    if cur <= 0 {
-        return S_OK;
-    }
-    let prev = STARTUP_COUNT.fetch_sub(1, Ordering::AcqRel);
-    if prev == 1 {
-        let (listeners, periodics): (Vec<Arc<PlatformEventListener>>, Vec<Arc<PeriodicEntry>>) = {
-            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-            let evs = st.platform_events.clone();
-            let pers: Vec<Arc<PeriodicEntry>> =
-                st.periodic_items.drain().map(|(_, v)| v).collect();
-            (evs, pers)
+    let (listeners, periodics, waiting, timer, joins, pools) = {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(next) = startup_ref_count().checked_sub(1) else {
+            return S_OK;
         };
-
-        for listener in &listeners {
-            // IRtwqPlatformEvents::ShutdownStart is slot 4.
-            let _ = com_call_slot(listener.ptr as *mut c_void, 4, 0, 0, 0);
+        if next != 0 {
+            STARTUP_COUNT.store(next, Ordering::Release);
+            return S_OK;
         }
-
-        for p in periodics {
-            p.cancel_and_join();
+        if change_platform_locks(-1 - st.cached_result_locks as i32) < 0 {
+            return E_FAIL;
         }
-
-        PLATFORM_LOCK.fetch_sub(1, Ordering::AcqRel);
-        let _ = MFShutdown();
-
-        for listener in &listeners {
-            // IRtwqPlatformEvents::ShutdownComplete is slot 5.
-            let _ = com_call_slot(listener.ptr as *mut c_void, 5, 0, 0, 0);
+        STARTUP_COUNT.store(0, Ordering::Release);
+        st.cached_result_locks = 0;
+        st.platform_mmcss = None;
+        st.queues.retain(|queue, _| queue & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK != 0);
+        {
+            let mut hints = scheduling().lock().unwrap_or_else(|e| e.into_inner());
+            *hints = SchedulingHints::default();
+            hints.publish();
         }
-        drop(listeners);
+        if let Some(timer) = &st.timer {
+            timer.close();
+        }
+        (
+            st.platform_events.clone(),
+            std::mem::take(&mut st.periodic_items),
+            std::mem::take(&mut st.waiting_items),
+            st.timer.take(),
+            std::mem::take(&mut st.joins),
+            async_work::retire_system_queues(),
+        )
+    };
+    for listener in &listeners {
+        // IRtwqPlatformEvents::ShutdownStart
+        let _ = com_call_slot(listener.ptr as *mut c_void, 4, 0, 0, 0);
+    }
+    // Signal all pending work before waiting for a callback to finish.
+    for wait in waiting.values() {
+        if let WaitEntry::Pending { cancel, .. } = wait {
+            cancel.set();
+        }
+    }
+    for periodic in periodics.values() {
+        periodic.cancel();
+    }
+    // Releasing these results may call arbitrary guest COM methods.
+    drop(joins);
+    for wait in waiting.into_values() {
+        if let WaitEntry::Dispatching(completion) = wait {
+            completion.wait();
+        }
+    }
+    for periodic in periodics.into_values() {
+        periodic.completion.wait();
+    }
+    if let Some(timer) = timer {
+        timer.finish_shutdown();
+    }
+    pools.finish_shutdown();
+    for listener in &listeners {
+        // IRtwqPlatformEvents::ShutdownComplete
+        let _ = com_call_slot(listener.ptr as *mut c_void, 5, 0, 0, 0);
     }
     S_OK
 }
 
 pub unsafe extern "win64" fn RtwqLockPlatform() -> HRESULT {
-    PLATFORM_LOCK.fetch_add(1, Ordering::AcqRel);
-    S_OK
+    change_platform_locks(1)
 }
 
 pub unsafe extern "win64" fn RtwqUnlockPlatform() -> HRESULT {
-    PLATFORM_LOCK.fetch_sub(1, Ordering::AcqRel);
-    S_OK
+    change_platform_locks(-1)
 }
 
 pub unsafe extern "win64" fn RtwqGetPlatform() -> HRESULT {
@@ -470,7 +588,10 @@ pub unsafe extern "win64" fn RtwqAllocateWorkQueue(
     let mut qid = 0u32;
     {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        let hr = MFAllocateWorkQueue(&mut qid);
+        if !is_platform_active() {
+            return RTWQ_E_SHUTDOWN;
+        }
+        let hr = async_work::allocate_work_queue(work_queue_type, &mut qid);
         if hr < 0 {
             return hr;
         }
@@ -491,25 +612,43 @@ pub unsafe extern "win64" fn RtwqAllocateSerialWorkQueue(
     if !is_platform_active() {
         return RTWQ_E_SHUTDOWN;
     }
-    let norm_target = normalize_queue_id(dw_target_queue);
+    allocate_serial_queue_inner(normalize_queue_id(dw_target_queue), pdw_work_queue, true)
+}
+
+// MF's internal source reader also uses serial queues prior to RTWQ startup.
+pub(super) unsafe fn allocate_serial_queue(
+    norm_target: DWORD,
+    pdw_work_queue: *mut DWORD,
+) -> HRESULT {
+    allocate_serial_queue_inner(norm_target, pdw_work_queue, false)
+}
+
+unsafe fn allocate_serial_queue_inner(
+    norm_target: DWORD,
+    pdw_work_queue: *mut DWORD,
+    require_active: bool,
+) -> HRESULT {
+    if pdw_work_queue.is_null() {
+        return E_POINTER;
+    }
     let mut qid = 0u32;
     {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        let hr = MFAllocateSerialWorkQueue(norm_target, &mut qid);
+        if require_active && !is_platform_active() {
+            return RTWQ_E_SHUTDOWN;
+        }
+        let hr = async_work::allocate_serial_target(norm_target, &mut qid);
         if hr < 0 {
             return hr;
         }
-        let target_private = if (norm_target & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) != 0 {
+        if (norm_target & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) != 0 {
             // Mirror mfplat's target-queue reference held by the serial queue until closed.
             if let Some(target_meta) = st.queues.get_mut(&norm_target) {
                 target_meta.refs = target_meta.refs.saturating_add(1);
             }
-            Some(norm_target)
-        } else {
-            None
-        };
+        }
         st.queues
-            .insert(qid, QueueMeta::new_private(target_private));
+            .insert(qid, QueueMeta::new_private(Some(norm_target)));
     }
     wr(pdw_work_queue, qid);
     S_OK
@@ -526,7 +665,7 @@ pub unsafe extern "win64" fn RtwqLockSharedWorkQueue(
     }
     wr(pdw_work_queue, RTWQ_CALLBACK_QUEUE_UNDEFINED);
     let class_str = from_wide(usage_class);
-    if class_str.is_empty() && !task_id.is_null() {
+    if class_str.is_empty() && (!task_id.is_null() || base_priority != 0) {
         return E_INVALIDARG;
     }
     if !is_platform_active() {
@@ -536,18 +675,21 @@ pub unsafe extern "win64" fn RtwqLockSharedWorkQueue(
     let req_tid = if !task_id.is_null() { rd(task_id) } else { 0 };
     let key = (class_str.to_ascii_lowercase(), base_priority);
 
-    // Keep MFAllocateWorkQueue / MFLockWorkQueue synchronized under `state()` (mfplat's
+    // Keep allocation and lock bookkeeping synchronized under `state()` (mfplat's
     // work-queue registry never invokes guest COM or re-enters rtworkq) so concurrent
     // LockSharedWorkQueue and UnlockWorkQueue cannot race or poison `shared_queues`.
     let (qid, out_tid) = {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        if !is_platform_active() {
+            return RTWQ_E_SHUTDOWN;
+        }
         let mut reused: Option<(u32, u32)> = None;
         if let Some(&existing_qid) = st.shared_queues.get(&key) {
             if st.queues.contains_key(&existing_qid) {
-                if MFLockWorkQueue(existing_qid) >= 0 {
+                if async_work::lock_work_queue(existing_qid) >= 0 {
                     let meta = st.queues.get_mut(&existing_qid).unwrap();
                     meta.refs = meta.refs.saturating_add(1);
-                    reused = Some((existing_qid, meta.mmcss_task_id));
+                    reused = Some((existing_qid, meta.mmcss.as_ref().map_or(0, |m| m.task_id)));
                 } else {
                     st.shared_queues.remove(&key);
                     st.queues.remove(&existing_qid);
@@ -560,26 +702,27 @@ pub unsafe extern "win64" fn RtwqLockSharedWorkQueue(
         if let Some(pair) = reused {
             pair
         } else {
+            let mmcss = if class_str.is_empty() {
+                None
+            } else {
+                match MmcssSettings::new(class_str, req_tid, base_priority) {
+                    Ok(settings) => Some(settings),
+                    Err(hr) => return hr,
+                }
+            };
             let mut new_qid = 0u32;
-            let hr = MFAllocateWorkQueue(&mut new_qid);
+            let hr = async_work::allocate_work_queue(RTWQ_MULTITHREADED_WORKQUEUE, &mut new_qid);
             if hr < 0 {
                 return hr;
             }
-            let assigned_tid = if !class_str.is_empty() {
-                alloc_mmcss_task_id(req_tid)
-            } else {
-                0
-            };
+            let assigned_tid = mmcss.as_ref().map_or(0, |m| m.task_id);
             st.shared_queues.insert(key.clone(), new_qid);
             st.queues.insert(
                 new_qid,
                 QueueMeta {
                     refs: 1,
                     serial_target: None,
-                    mmcss_class: class_str,
-                    mmcss_task_id: assigned_tid,
-                    mmcss_priority: base_priority,
-                    long_running: false,
+                    mmcss,
                     shared_key: Some(key),
                 },
             );
@@ -599,7 +742,7 @@ pub unsafe extern "win64" fn RtwqLockWorkQueue(dw_work_queue: DWORD) -> HRESULT 
         return S_OK;
     }
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    let hr = MFLockWorkQueue(dw_work_queue);
+    let hr = async_work::lock_work_queue(dw_work_queue);
     if hr >= 0 {
         if let Some(meta) = st.queues.get_mut(&dw_work_queue) {
             meta.refs = meta.refs.saturating_add(1);
@@ -613,7 +756,7 @@ pub unsafe extern "win64" fn RtwqUnlockWorkQueue(dw_work_queue: DWORD) -> HRESUL
         return S_OK;
     }
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    let hr = MFUnlockWorkQueue(dw_work_queue);
+    let (hr, cleanup) = async_work::unlock_work_queue(dw_work_queue);
     if hr >= 0 {
         let mut cur = dw_work_queue;
         loop {
@@ -623,6 +766,7 @@ pub unsafe extern "win64" fn RtwqUnlockWorkQueue(dw_work_queue: DWORD) -> HRESUL
                     None
                 } else {
                     let removed = st.queues.remove(&cur).unwrap();
+                    scheduling().lock().unwrap_or_else(|e| e.into_inner()).remove_queue(cur);
                     if let Some(ref k) = removed.shared_key {
                         if st.shared_queues.get(k) == Some(&cur) {
                             st.shared_queues.remove(k);
@@ -641,6 +785,8 @@ pub unsafe extern "win64" fn RtwqUnlockWorkQueue(dw_work_queue: DWORD) -> HRESUL
             }
         }
     }
+    drop(st);
+    drop(cleanup);
     hr
 }
 
@@ -652,11 +798,10 @@ pub unsafe extern "win64" fn RtwqPutWorkItem(
     if p_result.is_null() {
         return E_INVALIDARG;
     }
-    if !is_platform_active() {
+    let Some(generation) = active_generation() else {
         return RTWQ_E_SHUTDOWN;
-    }
-    let q = normalize_queue_id(dw_queue);
-    MFPutWorkItemEx2(q, l_priority, p_result)
+    };
+    async_work::put_result_at_generation(dw_queue, l_priority, p_result, Some(generation))
 }
 
 // ============================================================================
@@ -665,114 +810,83 @@ pub unsafe extern "win64" fn RtwqPutWorkItem(
 
 unsafe fn put_waiting_work_item_internal(
     events: Vec<usize>,
-    _l_priority: LONG,
-    p_result: *mut c_void,
-    p_key: *mut u64,
+    priority: LONG,
+    result: *mut c_void,
+    key_out: *mut u64,
 ) -> HRESULT {
-    if p_result.is_null() {
+    if result.is_null() {
         return E_INVALIDARG;
     }
-    if !is_platform_active() {
+    let Some(generation) = active_generation() else {
         return RTWQ_E_SHUTDOWN;
+    };
+
+    // Pin event objects before dispatch. Reusing an event handle must not
+    // redirect an outstanding wait to a different object.
+    let cancel = Arc::new(Event::new(true, false, None));
+    let mut objects: Vec<Arc<dyn KObject>> = Vec::with_capacity(events.len() + 1);
+    objects.push(cancel.clone());
+    for event in events {
+        let Some(object) = handles::get_as::<Event>(event as HANDLE) else {
+            return mfplat::E_HANDLE;
+        };
+        objects.push(object);
     }
-    let cancel_ev = CreateEventW(std::ptr::null_mut(), TRUE, FALSE, std::ptr::null());
-    if cancel_ev.is_null() {
-        return E_FAIL;
+    if let Err(hr) = async_work::validate_target(result) {
+        return hr;
     }
-
-    let seq = NEXT_WAIT_SEQ.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF_FFFF_FFFF;
-    let key = WAIT_ITEM_KEY_TAG | seq.max(1);
-
-    com_call_add_ref(p_result);
-    let entry = Arc::new(WaitEntry {
-        async_res: p_result as usize,
-        completed: AtomicBool::new(false),
-        cancel_event: Mutex::new(cancel_ev as usize),
-    });
-
-    if !p_key.is_null() {
-        {
-            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-            st.waiting_items.insert(key, Arc::clone(&entry));
+    let Some(result) = ComPtr::retain(result) else {
+        return E_INVALIDARG;
+    };
+    let key = {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        // AddRef can re-enter shutdown.
+        if !is_platform_active() || st.generation != generation {
+            return RTWQ_E_SHUTDOWN;
         }
-        wr(p_key, key);
+        let key = loop {
+            let seq = NEXT_WAIT_SEQ.fetch_add(1, Ordering::Relaxed) & 0x0000_FFFF_FFFF_FFFF;
+            let candidate = WAIT_ITEM_KEY_TAG | seq;
+            if seq != 0 && !st.waiting_items.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        st.waiting_items.insert(key, WaitEntry::Pending { result, priority, cancel, generation });
+        // Even an already-signaled event must publish the key first.
+        if !key_out.is_null() {
+            wr(key_out, key);
+        }
+        key
+    };
+    // A null event is only completed by cancellation. The map owns
+    // the reference already, so this needs no blocked worker.
+    if objects.len() == 1 {
+        return S_OK;
     }
-
-    let entry_bg = Arc::clone(&entry);
-    let cancel_raw = cancel_ev as usize;
     let spawn_res = crate::thread::spawn(
         Box::new(move || {
-            let mut handles: Vec<HANDLE> = Vec::with_capacity(events.len() + 1);
-            handles.push(cancel_raw as HANDLE);
-            for h in &events {
-                if *h != 0 {
-                    handles.push(*h as HANDLE);
-                }
+            let signaled = matches!(
+                handles::wait_for(&objects, false, INFINITE, false),
+                WaitResult::Object(index) if index != 0
+            );
+            if signaled {
+                let _apartment = async_work::WorkerApartment::enter();
+                unsafe { complete_wait(key, false) };
             }
-
-            let wait_res = unsafe {
-                if handles.len() == 1 {
-                    WaitForSingleObject(handles[0], INFINITE)
-                } else {
-                    let r = WaitForMultipleObjects(
-                        handles.len() as u32,
-                        handles.as_ptr(),
-                        FALSE,
-                        INFINITE,
-                    );
-                    if r == WAIT_FAILED {
-                        // Event handle may have been closed while waiting (Wine test case):
-                        // fall back to waiting solely on cancel_event without spinning.
-                        WaitForSingleObject(handles[0], INFINITE)
-                    } else {
-                        r
-                    }
-                }
-            };
-
-            let signaled_user_event =
-                wait_res >= WAIT_OBJECT_0 + 1 && wait_res < WAIT_OBJECT_0 + handles.len() as u32;
-
-            if signaled_user_event {
-                if !entry_bg.completed.swap(true, Ordering::AcqRel) {
-                    {
-                        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-                        st.waiting_items.remove(&key);
-                    }
-                    unsafe {
-                        let _ = MFInvokeCallback(entry_bg.async_res as *mut c_void);
-                        com_call_release(entry_bg.async_res as *mut c_void);
-                    }
-                }
-            } else if !entry_bg.completed.swap(true, Ordering::AcqRel) {
-                // Cancelled or abandoned without canceller taking ownership.
-                {
-                    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-                    st.waiting_items.remove(&key);
-                }
-                unsafe {
-                    com_call_release(entry_bg.async_res as *mut c_void);
-                }
-            }
-
-            entry_bg.close_cancel_event();
             0
         }),
         128 * 1024,
         false,
         false,
     );
-
     if spawn_res.is_err() {
-        {
-            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-            st.waiting_items.remove(&key);
+        let entry = state().lock().unwrap_or_else(|e| e.into_inner()).waiting_items.remove(&key);
+        if !key_out.is_null() {
+            wr(key_out, 0);
         }
-        entry.close_cancel_event();
-        com_call_release(p_result);
+        drop(entry);
         return E_FAIL;
     }
-
     S_OK
 }
 
@@ -829,25 +943,9 @@ pub unsafe extern "win64" fn RtwqCancelWorkItem(key: u64) -> HRESULT {
         return RTWQ_E_SHUTDOWN;
     }
     if (key & 0xFFFF_0000_0000_0000) == (WAIT_ITEM_KEY_TAG & 0xFFFF_0000_0000_0000) {
-        let entry = {
-            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-            st.waiting_items.remove(&key)
-        };
-        let Some(entry) = entry else {
-            return RTWQ_E_NOT_FOUND;
-        };
-        let won = !entry.completed.swap(true, Ordering::AcqRel);
-        entry.signal_cancel();
-        if won {
-            let ar = entry.async_res as *mut c_void;
-            // IRtwqAsyncResult::SetStatus is vtable slot 5.
-            let _ = com_call_slot(ar, 5, RTWQ_E_OPERATION_CANCELLED as u32 as u64, 0, 0);
-            let _ = MFInvokeCallback(ar);
-            com_call_release(ar);
-        }
-        return S_OK;
+        return complete_wait(key, true);
     }
-    MFCancelWorkItem(key)
+    async_work::cancel_work_item(key)
 }
 
 pub unsafe extern "win64" fn RtwqCancelMultipleWaitingWorkItem(key: u64) -> HRESULT {
@@ -866,30 +964,42 @@ pub unsafe extern "win64" fn RtwqAddPeriodicCallback(
     if callback.is_null() {
         return E_INVALIDARG;
     }
-    if !is_platform_active() {
+    let Some(generation) = active_generation() else {
         return RTWQ_E_SHUTDOWN;
-    }
+    };
 
-    let key = NEXT_PERIODIC_KEY.fetch_add(1, Ordering::Relaxed).max(1);
     let entry = PeriodicEntry::new();
     let cb_addr = callback as usize;
-    let ctx_addr = context as usize;
-    if ctx_addr != 0 {
-        com_call_add_ref(context);
-    }
-
-    {
+    // Keep the context alive until thread creation succeeds or fails. A
+    // failed spawn drops its closure before we can mark the entry finished.
+    let retained_context = ComPtr::retain(context).map(Arc::new);
+    let context = retained_context.clone();
+    let key = {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        if !is_platform_active() || st.generation != generation {
+            return RTWQ_E_SHUTDOWN;
+        }
+        let key = loop {
+            let candidate = NEXT_PERIODIC_KEY.fetch_add(1, Ordering::Relaxed);
+            if candidate != 0 && !st.periodic_items.contains_key(&candidate) {
+                break candidate;
+            }
+        };
         st.periodic_items.insert(key, Arc::clone(&entry));
-    }
+        if !p_key.is_null() {
+            wr(p_key, key);
+        }
+        key
+    };
 
     let entry_bg = Arc::clone(&entry);
     let spawn_res = crate::thread::spawn(
         Box::new(move || {
-            {
-                let mut tid = entry_bg.worker_tid.lock().unwrap_or_else(|e| e.into_inner());
-                *tid = Some(std::thread::current().id());
-            }
+            entry_bg.completion.start();
+            let apartment = async_work::WorkerApartment::enter();
+            let ctx_addr = context.as_deref().map_or(0, ComPtr::as_usize);
+            let period = Duration::from_millis(PERIODIC_PERIOD_MS);
+            let mut next = std::time::Instant::now() + period;
             loop {
                 {
                     let guard = entry_bg.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -898,7 +1008,7 @@ pub unsafe extern "win64" fn RtwqAddPeriodicCallback(
                     }
                     let _ = entry_bg
                         .wake_cv
-                        .wait_timeout(guard, Duration::from_millis(PERIODIC_PERIOD_MS))
+                        .wait_timeout_while(guard, next.saturating_duration_since(std::time::Instant::now()), |wake| !*wake)
                         .unwrap_or_else(|e| e.into_inner());
                 }
                 if entry_bg.cancelled.load(Ordering::Acquire) {
@@ -907,17 +1017,17 @@ pub unsafe extern "win64" fn RtwqAddPeriodicCallback(
                 unsafe {
                     crate::call_guest8(cb_addr, ctx_addr as u64, 0, 0, 0, 0, 0, 0, 0);
                 }
-            }
-            if ctx_addr != 0 {
-                unsafe {
-                    com_call_release(ctx_addr as *mut c_void);
+                // Charge Invoke time to the current period and skip
+                // missed ticks without a burst of catch-up callbacks.
+                next += period;
+                let now = std::time::Instant::now();
+                if next <= now {
+                    next = now + period;
                 }
             }
-            {
-                let mut done = entry_bg.done_mu.lock().unwrap_or_else(|e| e.into_inner());
-                *done = true;
-                entry_bg.done_cv.notify_all();
-            }
+            drop(context);
+            drop(apartment);
+            entry_bg.completion.finish();
             0
         }),
         128 * 1024,
@@ -930,14 +1040,12 @@ pub unsafe extern "win64" fn RtwqAddPeriodicCallback(
             let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
             st.periodic_items.remove(&key);
         }
-        if ctx_addr != 0 {
-            com_call_release(context);
+        // A concurrent shutdown may already be waiting for this worker.
+        entry.completion.finish();
+        if !p_key.is_null() {
+            wr(p_key, 0);
         }
         return E_FAIL;
-    }
-
-    if !p_key.is_null() {
-        wr(p_key, key);
     }
     S_OK
 }
@@ -953,13 +1061,88 @@ pub unsafe extern "win64" fn RtwqRemovePeriodicCallback(key: DWORD) -> HRESULT {
     let Some(entry) = entry else {
         return RTWQ_E_NOT_FOUND;
     };
-    entry.cancel_and_join();
+    entry.cancel();
+    entry.completion.wait();
     S_OK
 }
 
 // ============================================================================
 // MMCSS Registration & Query Exports
 // ============================================================================
+
+// The Begin/End association belongs to the result. This also releases
+// abandoned requests on final Release, without a global pointer cache.
+struct MmcssOperation {
+    task_id: Option<u32>,
+    ended: AtomicBool,
+}
+
+#[derive(Clone)]
+struct MmcssSettings {
+    class: String,
+    task_id: u32,
+    priority: i32,
+    worker_priority: i32,
+}
+
+impl MmcssSettings {
+    fn new(class: String, requested_task: u32, priority: i32) -> Result<Self, HRESULT> {
+        use crate::misc::avrt::{task_class, Class};
+        // Use the same class database as avrt, with ordinary Darwin QoS
+        // for audio queues. Work queue registration never requests a Mach
+        // time constraint or changes the process's audio scheduling policy.
+        let base = match task_class(&class) {
+            Some(Class::Boost(base)) => base,
+            Some(Class::Realtime) => 2,
+            None => return Err(0x8007_060Eu32 as HRESULT), // ERROR_INVALID_TASK_NAME
+        };
+        Ok(Self {
+            class,
+            task_id: alloc_mmcss_task_id(requested_task),
+            priority,
+            worker_priority: base.saturating_add(priority).clamp(-15, 15),
+        })
+    }
+}
+
+impl RtwqState {
+    // The platform registration applies to system queues only. A serial
+    // queue without an override executes on its underlying worker pool.
+    fn queue_mmcss(&self, queue_id: u32) -> Option<&MmcssSettings> {
+        let mut queue = normalize_queue_id(queue_id);
+        loop {
+            let meta = self.queues.get(&queue);
+            if let Some(mmcss) = meta.and_then(|m| m.mmcss.as_ref()) {
+                return Some(mmcss);
+            }
+            if queue & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK == 0 {
+                return self.platform_mmcss.as_ref();
+            }
+            queue = meta?.serial_target?;
+        }
+    }
+}
+
+pub(super) struct WorkerPriorityGuard(());
+
+impl Drop for WorkerPriorityGuard {
+    fn drop(&mut self) {
+        // A callback can call SetThreadPriority. Restore the worker's
+        // current Win32 priority, including changes made in the callback.
+        let priority = crate::thread::current_thread_object()
+            .map_or(0, |thread| thread.priority.load(Ordering::Relaxed));
+        crate::thread::sched::apply_self_qos(priority);
+    }
+}
+
+pub(super) fn scoped_worker_priority(queue: u32) -> Option<WorkerPriorityGuard> {
+    let priority = {
+        let st = state().lock().unwrap_or_else(|e| e.into_inner());
+        st.queue_mmcss(queue)?.worker_priority
+    };
+    crate::thread::sched::apply_self_qos(priority);
+    Some(WorkerPriorityGuard(()))
+}
 
 pub unsafe extern "win64" fn RtwqGetWorkQueueMMCSSClass(
     dw_work_queue: DWORD,
@@ -972,23 +1155,19 @@ pub unsafe extern "win64" fn RtwqGetWorkQueueMMCSSClass(
     if !is_platform_active() {
         return RTWQ_E_SHUTDOWN;
     }
-    let class_str = {
+    let wide = {
         let st = state().lock().unwrap_or_else(|e| e.into_inner());
         if !validate_queue_exists(&st, dw_work_queue) {
             return RTWQ_E_INVALID_WORKQUEUE;
         }
-        let q = normalize_queue_id(dw_work_queue);
-        st.queues
-            .get(&q)
-            .map(|m| m.mmcss_class.clone())
+        st.queue_mmcss(dw_work_queue)
+            .map(|settings| to_wide(&settings.class))
             .unwrap_or_default()
     };
-
-    let wide = to_wide(&class_str);
     let required = (wide.len() + 1) as u32;
-    let cap = rd(pcch_class);
+    let cap = if pwsz_class.is_null() { 0 } else { rd(pcch_class) };
     wr(pcch_class, required);
-    if pwsz_class.is_null() || cap < required {
+    if cap < required {
         return RTWQ_E_BUFFERTOOSMALL;
     }
     for (i, &u) in wide.iter().enumerate() {
@@ -1012,9 +1191,7 @@ pub unsafe extern "win64" fn RtwqGetWorkQueueMMCSSTaskId(
     if !validate_queue_exists(&st, dw_work_queue) {
         return RTWQ_E_INVALID_WORKQUEUE;
     }
-    let q = normalize_queue_id(dw_work_queue);
-    let tid = st.queues.get(&q).map(|m| m.mmcss_task_id).unwrap_or(0);
-    wr(pdw_task_id, tid);
+    wr(pdw_task_id, st.queue_mmcss(dw_work_queue).map_or(0, |m| m.task_id));
     S_OK
 }
 
@@ -1032,10 +1209,100 @@ pub unsafe extern "win64" fn RtwqGetWorkQueueMMCSSPriority(
     if !validate_queue_exists(&st, dw_work_queue) {
         return RTWQ_E_INVALID_WORKQUEUE;
     }
-    let q = normalize_queue_id(dw_work_queue);
-    let prio = st.queues.get(&q).map(|m| m.mmcss_priority).unwrap_or(0);
-    wr(pl_priority, prio);
+    wr(pl_priority, st.queue_mmcss(dw_work_queue).map_or(0, |m| m.priority));
     S_OK
+}
+
+// Keep the queue alive until the control item finishes or fails to enqueue.
+struct QueuePin(DWORD);
+
+impl Drop for QueuePin {
+    fn drop(&mut self) {
+        unsafe { RtwqUnlockWorkQueue(self.0) };
+    }
+}
+
+unsafe fn begin_mmcss(
+    queue: DWORD,
+    settings: Option<MmcssSettings>,
+    callback: *mut c_void,
+    done_state: *mut c_void,
+) -> HRESULT {
+    if callback.is_null() {
+        return E_POINTER;
+    }
+    let Some(generation) = active_generation() else {
+        return RTWQ_E_SHUTDOWN;
+    };
+    let queue = normalize_queue_id(queue);
+    let hr = RtwqLockWorkQueue(queue);
+    if hr < 0 {
+        return hr;
+    }
+    let pin = QueuePin(queue);
+    let mut ar = std::ptr::null_mut();
+    let hr = MFCreateAsyncResult(std::ptr::null_mut(), callback, done_state, &mut ar);
+    if hr < 0 {
+        return hr;
+    }
+    let Some(result) = ComPtr::from_raw(ar) else {
+        return E_FAIL;
+    };
+    let Some(extension) = async_work::async_extension(ar) else {
+        return E_FAIL;
+    };
+    let operation = MmcssOperation {
+        task_id: settings.as_ref().map(|m| m.task_id),
+        ended: AtomicBool::new(false),
+    };
+    if extension.set(Box::new(operation)).is_err() {
+        return E_FAIL;
+    }
+
+    // Commit on the target queue in work item order. The completion
+    // receives this operation's status, even if the platform shut down
+    // between submission and execution.
+    async_work::queue_control_item(
+        queue,
+        result.as_ptr(),
+        Box::new(move || {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            if !is_platform_active() || st.generation != generation {
+                return RTWQ_E_SHUTDOWN;
+            }
+            if !validate_queue_exists(&st, queue) {
+                return RTWQ_E_INVALID_WORKQUEUE;
+            }
+            st.queues.entry(queue).or_default().mmcss = settings;
+            S_OK
+        }),
+        Box::new(move || drop(pin)),
+    )
+}
+
+unsafe fn end_mmcss(result: *mut c_void, registering: bool, out_task_id: *mut DWORD) -> HRESULT {
+    if result.is_null() {
+        return E_POINTER;
+    }
+    let Some(operation) = async_work::async_extension(result)
+        .and_then(|cell| cell.get())
+        .and_then(|value| value.downcast_ref::<MmcssOperation>())
+    else {
+        return E_INVALIDARG;
+    };
+    if registering != operation.task_id.is_some() {
+        return E_INVALIDARG;
+    }
+    if operation.ended.swap(true, Ordering::AcqRel) {
+        return mfplat::MF_E_INVALIDREQUEST;
+    }
+    let hr = com_call_slot(result, 4, 0, 0, 0);
+    if hr >= 0 && !out_task_id.is_null() {
+        if let Some(task_id) = operation.task_id {
+            wr(out_task_id, task_id);
+        }
+    }
+    hr
 }
 
 pub unsafe extern "win64" fn RtwqBeginRegisterWorkQueueWithMMCSS(
@@ -1052,53 +1319,18 @@ pub unsafe extern "win64" fn RtwqBeginRegisterWorkQueueWithMMCSS(
     if !is_platform_active() {
         return RTWQ_E_SHUTDOWN;
     }
-    let class_str = from_wide(wsz_class);
-    let _avrt_hint = crate::misc::avrt::task_class(&class_str);
-    let assigned_tid = alloc_mmcss_task_id(dw_task_id);
-
-    {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        if !validate_queue_exists(&st, dw_work_queue) {
-            return RTWQ_E_INVALID_WORKQUEUE;
-        }
-        let q = normalize_queue_id(dw_work_queue);
-        let entry = st.queues.entry(q).or_default();
-        entry.mmcss_class = class_str;
-        entry.mmcss_task_id = assigned_tid;
-        entry.mmcss_priority = l_priority;
-    }
-
-    let mut ar: *mut c_void = std::ptr::null_mut();
-    let hr = MFCreateAsyncResult(std::ptr::null_mut(), p_done_callback, p_done_state, &mut ar);
-    if hr < 0 {
-        return hr;
-    }
-    {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        st.mmcss_pending_results.insert(ar as usize, assigned_tid);
-    }
-    let q = normalize_queue_id(dw_work_queue);
-    let inv_hr = MFPutWorkItemEx2(q, 0, ar);
-    com_call_release(ar);
-    inv_hr
+    let settings = match MmcssSettings::new(from_wide(wsz_class), dw_task_id, l_priority) {
+        Ok(settings) => settings,
+        Err(hr) => return hr,
+    };
+    begin_mmcss(dw_work_queue, Some(settings), p_done_callback, p_done_state)
 }
 
 pub unsafe extern "win64" fn RtwqEndRegisterWorkQueueWithMMCSS(
     p_result: *mut c_void,
     pdw_task_id: *mut DWORD,
 ) -> HRESULT {
-    if p_result.is_null() {
-        return E_POINTER;
-    }
-    let tid = {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        st.mmcss_pending_results.remove(&(p_result as usize)).unwrap_or(0)
-    };
-    if !pdw_task_id.is_null() {
-        wr(pdw_task_id, tid);
-    }
-    // IRtwqAsyncResult::GetStatus is vtable slot 4.
-    com_call_slot(p_result, 4, 0, 0, 0)
+    end_mmcss(p_result, true, pdw_task_id)
 }
 
 pub unsafe extern "win64" fn RtwqBeginUnregisterWorkQueueWithMMCSS(
@@ -1106,42 +1338,13 @@ pub unsafe extern "win64" fn RtwqBeginUnregisterWorkQueueWithMMCSS(
     p_done_callback: *mut c_void,
     p_done_state: *mut c_void,
 ) -> HRESULT {
-    if p_done_callback.is_null() {
-        return E_POINTER;
-    }
-    if !is_platform_active() {
-        return RTWQ_E_SHUTDOWN;
-    }
-    {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        if !validate_queue_exists(&st, dw_work_queue) {
-            return RTWQ_E_INVALID_WORKQUEUE;
-        }
-        let q = normalize_queue_id(dw_work_queue);
-        if let Some(meta) = st.queues.get_mut(&q) {
-            meta.mmcss_class.clear();
-            meta.mmcss_task_id = 0;
-            meta.mmcss_priority = 0;
-        }
-    }
-    let mut ar: *mut c_void = std::ptr::null_mut();
-    let hr = MFCreateAsyncResult(std::ptr::null_mut(), p_done_callback, p_done_state, &mut ar);
-    if hr < 0 {
-        return hr;
-    }
-    let q = normalize_queue_id(dw_work_queue);
-    let inv_hr = MFPutWorkItemEx2(q, 0, ar);
-    com_call_release(ar);
-    inv_hr
+    begin_mmcss(dw_work_queue, None, p_done_callback, p_done_state)
 }
 
 pub unsafe extern "win64" fn RtwqEndUnregisterWorkQueueWithMMCSS(
     p_result: *mut c_void,
 ) -> HRESULT {
-    if p_result.is_null() {
-        return E_POINTER;
-    }
-    com_call_slot(p_result, 4, 0, 0, 0)
+    end_mmcss(p_result, false, std::ptr::null_mut())
 }
 
 pub unsafe extern "win64" fn RtwqRegisterPlatformWithMMCSS(
@@ -1155,15 +1358,17 @@ pub unsafe extern "win64" fn RtwqRegisterPlatformWithMMCSS(
     if !is_platform_active() {
         return RTWQ_E_SHUTDOWN;
     }
-    let class_str = from_wide(wsz_class);
-    let _avrt_hint = crate::misc::avrt::task_class(&class_str);
-    let req = rd(pdw_task_id);
-    let tid = alloc_mmcss_task_id(req);
-    {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        st.platform_mmcss = Some((class_str, tid, l_priority));
+    let settings = match MmcssSettings::new(from_wide(wsz_class), rd(pdw_task_id), l_priority) {
+        Ok(settings) => settings,
+        Err(hr) => return hr,
+    };
+    let task_id = settings.task_id;
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if !is_platform_active() {
+        return RTWQ_E_SHUTDOWN;
     }
-    wr(pdw_task_id, tid);
+    st.platform_mmcss = Some(settings);
+    wr(pdw_task_id, task_id);
     S_OK
 }
 
@@ -1185,59 +1390,199 @@ pub unsafe extern "win64" fn RtwqUnregisterPlatformWithMMCSS() -> HRESULT {
 // Long-Running, Deadlines & I/O Join Helpers
 // ============================================================================
 
+// Win32 deadlines and long-running work are scheduling hints. Use a local
+// dispatch policy, without requesting a real-time thread or changing QoS.
+// https://learn.microsoft.com/windows/win32/api/rtworkq/nf-rtworkq-rtwqsetdeadline2
+// https://learn.microsoft.com/windows/win32/api/rtworkq/nf-rtworkq-rtwqsetlongrunning
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Deadline {
+    pre_deadline: Duration,
+    deadline: Duration,
+}
+
+impl Deadline {
+    fn from_hns(deadline: i64, pre_deadline: i64) -> Option<Self> {
+        fn duration(hns: i64) -> Option<Duration> {
+            let hns = u64::try_from(hns).ok()?;
+            // Avoid overflowing a u64 when converting long intervals to ns.
+            Some(Duration::new(hns / 10_000_000, (hns % 10_000_000) as u32 * 100))
+        }
+        let deadline = duration(deadline)?;
+        let pre_deadline = if pre_deadline == 0 {
+            deadline
+        } else {
+            duration(pre_deadline)?.min(deadline)
+        };
+        Some(Self { pre_deadline, deadline })
+    }
+}
+
+// Worker dispatch already holds a pool mutex, while closing a queue locks
+// RTWQ state first and then that pool. Keep the hint table independent.
+// Its methods never acquire either lock or call into guest code.
+#[derive(Default)]
+struct SchedulingHints {
+    long_running: std::collections::HashSet<u32>,
+    requests: HashMap<usize, (u32, Deadline)>,
+    earliest: HashMap<u32, Deadline>,
+}
+
+static HAS_DEADLINES: AtomicBool = AtomicBool::new(false);
+static HAS_LONG_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn scheduling() -> &'static Mutex<SchedulingHints> {
+    static HINTS: OnceLock<Mutex<SchedulingHints>> = OnceLock::new();
+    HINTS.get_or_init(Default::default)
+}
+
+impl SchedulingHints {
+    fn publish(&self) {
+        HAS_DEADLINES.store(!self.earliest.is_empty(), Ordering::Release);
+        HAS_LONG_RUNNING.store(!self.long_running.is_empty(), Ordering::Release);
+    }
+
+    fn refresh(&mut self, queue: u32) {
+        // Overlapping registrations allow an application to install a
+        // replacement request before cancelling the previous one.
+        let first = self.requests.values()
+            .filter_map(|(id, deadline)| (*id == queue).then_some(*deadline))
+            .min();
+        if let Some(first) = first {
+            self.earliest.insert(queue, first);
+        } else {
+            self.earliest.remove(&queue);
+        }
+        self.publish();
+    }
+
+    fn remove_queue(&mut self, queue: u32) {
+        self.requests.retain(|_, (id, _)| *id != queue);
+        self.earliest.remove(&queue);
+        self.long_running.remove(&queue);
+        self.publish();
+    }
+}
+
+pub(super) fn long_running(queue: u32) -> bool {
+    HAS_LONG_RUNNING.load(Ordering::Acquire) && scheduling()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .long_running.contains(&queue)
+}
+
+// Among ready items in the same explicit priority class, use the earliest
+// requested dispatch time. A pre-deadline is the first scheduling target,
+// then final deadline and finally FIFO. Re-evaluate on dispatch so cancellation
+// applies to items still waiting in the pool.
+pub(super) fn deadline_index(
+    ready: impl Iterator<Item = (u32, std::time::Instant)>,
+) -> usize {
+    if !HAS_DEADLINES.load(Ordering::Acquire) {
+        return 0;
+    }
+    let hints = scheduling().lock().unwrap_or_else(|e| e.into_inner());
+    ready.enumerate().filter_map(|(index, (queue, submitted))| {
+        let timing = hints.earliest.get(&queue)?;
+        let early = submitted.checked_add(timing.pre_deadline)?;
+        let due = submitted.checked_add(timing.deadline)?;
+        Some((early, due, index))
+    }).min().map_or(0, |(_, _, index)| index)
+}
+
 pub unsafe extern "win64" fn RtwqSetLongRunning(dw_work_queue: DWORD, enable: BOOL) -> HRESULT {
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
     if !is_platform_active() {
         return RTWQ_E_SHUTDOWN;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     if !validate_queue_exists(&st, dw_work_queue) {
         return RTWQ_E_INVALID_WORKQUEUE;
     }
-    let q = normalize_queue_id(dw_work_queue);
-    st.queues.entry(q).or_default().long_running = enable != 0;
+    let queue = normalize_queue_id(dw_work_queue);
+    let mut hints = scheduling().lock().unwrap_or_else(|e| e.into_inner());
+    if enable != 0 {
+        hints.long_running.insert(queue);
+    } else {
+        hints.long_running.remove(&queue);
+    }
+    hints.publish();
     S_OK
 }
 
 pub unsafe extern "win64" fn RtwqSetDeadline(
     dw_work_queue: DWORD,
-    _deadline_100ns: i64,
+    deadline_100ns: i64,
+    p_request: *mut HANDLE,
+) -> HRESULT {
+    RtwqSetDeadline2(dw_work_queue, deadline_100ns, 0, p_request)
+}
+
+pub unsafe extern "win64" fn RtwqSetDeadline2(
+    dw_work_queue: DWORD,
+    deadline_100ns: i64,
+    pre_deadline_100ns: i64,
     p_request: *mut HANDLE,
 ) -> HRESULT {
     if p_request.is_null() {
         return E_POINTER;
     }
     write_null_out(p_request);
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
     if !is_platform_active() {
         return RTWQ_E_SHUTDOWN;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     if !validate_queue_exists(&st, dw_work_queue) {
         return RTWQ_E_INVALID_WORKQUEUE;
     }
-    let tok = NEXT_TOKEN.fetch_add(4, Ordering::Relaxed);
-    st.deadlines.insert(tok, dw_work_queue);
-    wr(p_request, tok as HANDLE);
+    let Some(deadline) = Deadline::from_hns(deadline_100ns, pre_deadline_100ns) else {
+        return E_INVALIDARG;
+    };
+    let queue = normalize_queue_id(dw_work_queue);
+    let mut hints = scheduling().lock().unwrap_or_else(|e| e.into_inner());
+    let token = loop {
+        let token = NEXT_TOKEN.fetch_add(4, Ordering::Relaxed);
+        if token != 0 && !hints.requests.contains_key(&token) {
+            break token;
+        }
+    };
+    hints.requests.insert(token, (queue, deadline));
+    hints.refresh(queue);
+    wr(p_request, token as HANDLE);
     S_OK
-}
-
-pub unsafe extern "win64" fn RtwqSetDeadline2(
-    dw_work_queue: DWORD,
-    deadline_100ns: i64,
-    _pre_deadline_100ns: i64,
-    p_request: *mut HANDLE,
-) -> HRESULT {
-    RtwqSetDeadline(dw_work_queue, deadline_100ns, p_request)
 }
 
 pub unsafe extern "win64" fn RtwqCancelDeadline(h_request: HANDLE) -> HRESULT {
     if h_request.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if st.deadlines.remove(&(h_request as usize)).is_some() {
-        S_OK
+    let mut hints = scheduling().lock().unwrap_or_else(|e| e.into_inner());
+    let Some((queue, _)) = hints.requests.remove(&(h_request as usize)) else {
+        return RTWQ_E_NOT_FOUND;
+    };
+    hints.refresh(queue);
+    S_OK
+}
+
+// MFASYNCRESULT and RTWQASYNCRESULT share the Win64 OVERLAPPED prefix.
+// https://learn.microsoft.com/windows/win32/api/mfapi/ns-mfapi-mfasyncresult
+// https://learn.microsoft.com/windows/win32/api/rtworkq/nf-rtworkq-rtwqjoinworkqueue
+// The binding identity, not a handle number, identifies the object we
+// unbind. A handle can be recycled between Join and Unjoin.
+struct IoJoin {
+    queue: DWORD,
+    binding: Arc<file::IoCompletionBinding>,
+    tap: file::CompletionTap,
+}
+
+impl Drop for IoJoin {
+    fn drop(&mut self) {
+        file::unbind_completion_tap(&self.binding, &self.tap);
+    }
+}
+
+fn win32_hresult(status: u32) -> HRESULT {
+    if status as i32 <= 0 {
+        status as HRESULT
     } else {
-        RTWQ_E_NOT_FOUND
+        (0x8007_0000 | (status & 0xffff)) as HRESULT
     }
 }
 
@@ -1250,15 +1595,50 @@ pub unsafe extern "win64" fn RtwqJoinWorkQueue(
         return E_POINTER;
     }
     write_null_out(p_cookie);
-    if !is_platform_active() {
+    let Some(generation) = active_generation() else {
         return RTWQ_E_SHUTDOWN;
+    };
+    let queue = normalize_queue_id(dw_work_queue);
+    let hr = RtwqLockWorkQueue(queue);
+    if hr < 0 {
+        return hr;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if !validate_queue_exists(&st, dw_work_queue) {
-        return RTWQ_E_INVALID_WORKQUEUE;
-    }
-    let cookie = NEXT_TOKEN.fetch_add(4, Ordering::Relaxed);
-    st.joins.insert(cookie, (dw_work_queue, h_file as usize));
+    let pin = Arc::new(QueuePin(queue));
+    let tap: file::CompletionTap = Arc::new(move |overlapped, error, bytes| {
+        let (hr, bytes) = match u32::try_from(bytes) {
+            Ok(bytes) => (win32_hresult(error), bytes),
+            Err(_) => (win32_hresult(534), 0), // ERROR_ARITHMETIC_OVERFLOW
+        };
+        let result = async_work::capture_io_result(overlapped, hr, bytes)?;
+        let keep_queue = Arc::clone(&pin);
+        Some(Box::new(move || {
+            let hr = async_work::dispatch_io_result(
+                queue, generation, result, Box::new(move || drop(keep_queue)),
+            );
+            if hr < 0 && hr != RTWQ_E_SHUTDOWN {
+                log::warn!(target: "rtworkq", "I/O completion could not be queued on {queue:#x}: {hr:#x}");
+            }
+        }))
+    });
+    let binding = match file::bind_completion_tap(h_file, Arc::clone(&tap)) {
+        Ok(binding) => binding,
+        Err(error) => return win32_hresult(error),
+    };
+    let join = IoJoin { queue, binding, tap };
+    let cookie = {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        if !is_platform_active() || st.generation != generation {
+            return RTWQ_E_SHUTDOWN;
+        }
+        let cookie = loop {
+            let token = NEXT_TOKEN.fetch_add(4, Ordering::Relaxed);
+            if token != 0 && !st.joins.contains_key(&token) {
+                break token;
+            }
+        };
+        st.joins.insert(cookie, join);
+        cookie
+    };
     wr(p_cookie, cookie as HANDLE);
     S_OK
 }
@@ -1270,23 +1650,27 @@ pub unsafe extern "win64" fn RtwqUnjoinWorkQueue(
     if cookie.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(q, _)) = st.joins.get(&(cookie as usize)) {
-        if q == dw_work_queue {
-            st.joins.remove(&(cookie as usize));
-            return S_OK;
+    let removed = {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        let id = cookie as usize;
+        let queue = normalize_queue_id(dw_work_queue);
+        if st.joins.get(&id).is_none_or(|join| join.queue != queue) {
+            return RTWQ_E_NOT_FOUND;
         }
-    }
-    RTWQ_E_NOT_FOUND
+        st.joins.remove(&id)
+    };
+    // Detaching the file and releasing the queue pin both need their own
+    // synchronization, including the RTWQ registry mutex just released.
+    drop(removed);
+    S_OK
 }
-
-// Keep E_NOTIMPL imported cleanly for test / caller parity checks.
-const _: HRESULT = E_NOTIMPL;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::com::{register_vtable, Guid, IID_IUnknown};
+    use crate::kernel32::threads::{CloseHandle, CreateEventW, SetEvent, WaitForSingleObject};
+    use crate::types::{E_NOTIMPL, FALSE, TRUE, WAIT_OBJECT_0};
     use crate::misc::mfplat::IID_IMFAsyncCallback;
     use std::sync::atomic::AtomicI32 as TestAtomicI32;
 
@@ -1297,7 +1681,10 @@ mod tests {
         invoked: AtomicU32,
         last_status: TestAtomicI32,
         last_result: AtomicUsize,
+        reenter_result: AtomicUsize,
         event: HANDLE,
+        gate: HANDLE,
+        serial: u32,
     }
 
     unsafe extern "win64" fn tc_qi(
@@ -1329,6 +1716,9 @@ mod tests {
             let last_res = (&*this).last_result.swap(0, Ordering::AcqRel);
             if last_res != 0 {
                 com_call_release(last_res as *mut c_void);
+            }
+            if !(*this).gate.is_null() {
+                CloseHandle((*this).gate);
             }
             let ev = (&*this).event;
             if !ev.is_null() {
@@ -1388,8 +1778,1024 @@ mod tests {
             invoked: AtomicU32::new(0),
             last_status: TestAtomicI32::new(0),
             last_result: AtomicUsize::new(0),
+            reenter_result: AtomicUsize::new(0),
             event: ev,
+            gate: std::ptr::null_mut(),
+            serial: 0,
         }))
+    }
+
+    unsafe fn release_callback(cb: *mut TestCallback) {
+        // tc_invoke retains a result which in turn owns the callback.
+        // Break that cycle before releasing the test's reference.
+        let result = (*cb).last_result.swap(0, Ordering::AcqRel) as *mut c_void;
+        if !result.is_null() {
+            com_call_release(result);
+        }
+        com_call_release(cb.cast());
+    }
+
+    #[test]
+    fn mfplat_queue_forwarders_share_handlers_and_reference_counts() {
+        let forwarders = [
+            ("MFAddPeriodicCallback", RtwqAddPeriodicCallback as *const ()),
+            ("MFAllocateWorkQueueEx", RtwqAllocateWorkQueue as *const ()),
+            ("MFBeginRegisterWorkQueueWithMMCSSEx", RtwqBeginRegisterWorkQueueWithMMCSS as *const ()),
+            ("MFBeginUnregisterWorkQueueWithMMCSS", RtwqBeginUnregisterWorkQueueWithMMCSS as *const ()),
+            ("MFEndRegisterWorkQueueWithMMCSS", RtwqEndRegisterWorkQueueWithMMCSS as *const ()),
+            ("MFEndUnregisterWorkQueueWithMMCSS", RtwqEndUnregisterWorkQueueWithMMCSS as *const ()),
+            ("MFGetWorkQueueMMCSSClass", RtwqGetWorkQueueMMCSSClass as *const ()),
+            ("MFGetWorkQueueMMCSSPriority", RtwqGetWorkQueueMMCSSPriority as *const ()),
+            ("MFGetWorkQueueMMCSSTaskId", RtwqGetWorkQueueMMCSSTaskId as *const ()),
+            ("MFJoinWorkQueue", RtwqJoinWorkQueue as *const ()),
+            ("MFUnjoinWorkQueue", RtwqUnjoinWorkQueue as *const ()),
+            ("MFLockPlatform", RtwqLockPlatform as *const ()),
+            ("MFLockSharedWorkQueue", RtwqLockSharedWorkQueue as *const ()),
+            ("MFPutWaitingWorkItem", RtwqPutWaitingWorkItem as *const ()),
+            ("MFRegisterPlatformWithMMCSS", RtwqRegisterPlatformWithMMCSS as *const ()),
+            ("MFRemovePeriodicCallback", RtwqRemovePeriodicCallback as *const ()),
+            ("MFUnlockPlatform", RtwqUnlockPlatform as *const ()),
+            ("MFUnregisterPlatformFromMMCSS", RtwqUnregisterPlatformFromMMCSS as *const ()),
+            ("MFBeginRegisterWorkQueueWithMMCSS", mfplat::MFBeginRegisterWorkQueueWithMMCSS as *const ()),
+        ];
+        for (name, address) in forwarders {
+            assert_eq!(crate::lookup("mfplat.dll", name), Some(address), "{name}");
+        }
+        unsafe {
+            let initial = startup_ref_count();
+            assert_eq!(mfplat::MFStartup(mfplat::MF_VERSION, 0), S_OK);
+            let locks = PLATFORM_LOCK.load(Ordering::Acquire);
+            assert!(locks > 0);
+            assert_eq!(RtwqStartup(), S_OK);
+            assert_eq!(startup_ref_count(), initial + 2);
+            assert_eq!(PLATFORM_LOCK.load(Ordering::Acquire), locks);
+            assert_eq!(mfplat::MFShutdown(), S_OK);
+
+            let mut storage = [0xa5u8; 6];
+            let id = storage.as_mut_ptr().add(1).cast::<u32>();
+            for _ in 0..locks {
+                assert_eq!(mfplat::MFUnlockPlatform(), S_OK);
+            }
+            assert_eq!(mfplat::MFAllocateWorkQueue(id), RTWQ_E_SHUTDOWN);
+            assert_eq!(rd(id), 0);
+            assert_eq!(RtwqUnlockPlatform(), S_OK);
+            assert_eq!(PLATFORM_LOCK.load(Ordering::Acquire), -1);
+            assert_eq!(RtwqAllocateWorkQueue(0, id), RTWQ_E_SHUTDOWN);
+            assert_eq!(mfplat::MFLockPlatform(), S_OK);
+            for _ in 0..locks {
+                assert_eq!(RtwqLockPlatform(), S_OK);
+            }
+            assert_eq!(mfplat::MFAllocateWorkQueueEx(3, id), E_INVALIDARG);
+            assert_eq!(mfplat::MFAllocateWorkQueueEx(2, id), S_OK);
+            let q = rd(id);
+            assert_ne!(q & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK, 0);
+            assert_eq!((storage[0], storage[5]), (0xa5, 0xa5));
+            let mut serial = 0;
+            assert_eq!(mfplat::MFAllocateSerialWorkQueue(q, &mut serial), S_OK);
+            assert_eq!(mfplat::MFLockWorkQueue(q), S_OK);
+            assert_eq!(RtwqUnlockWorkQueue(q), S_OK);
+            assert_eq!(mfplat::MFUnlockWorkQueue(q), S_OK);
+            let mut tid = u32::MAX;
+            assert_eq!(RtwqGetWorkQueueMMCSSTaskId(q, &mut tid), S_OK);
+            assert_eq!(tid, 0);
+            assert_eq!(RtwqUnlockWorkQueue(serial), S_OK);
+            assert_eq!(mfplat::MFLockWorkQueue(q), RTWQ_E_INVALID_WORKQUEUE);
+
+            let regular = [0u16];
+            assert_eq!(mfplat::MFLockSharedWorkQueue(regular.as_ptr(), 0, &mut tid, id), E_INVALIDARG);
+            assert_eq!(mfplat::MFLockSharedWorkQueue(regular.as_ptr(), 1, std::ptr::null_mut(), id), E_INVALIDARG);
+            assert_eq!(mfplat::MFLockSharedWorkQueue(regular.as_ptr(), 0, std::ptr::null_mut(), id), S_OK);
+            let shared = rd(id);
+            assert_eq!(RtwqLockSharedWorkQueue(regular.as_ptr(), 0, std::ptr::null_mut(), id), S_OK);
+            assert_eq!(rd(id), shared);
+            assert_eq!(RtwqUnlockWorkQueue(shared), S_OK);
+            assert_eq!(mfplat::MFUnlockWorkQueue(shared), S_OK);
+            assert_eq!(RtwqShutdown(), S_OK);
+            assert_eq!(startup_ref_count(), initial);
+            if initial == 0 {
+                assert_eq!(mfplat::MFShutdown(), S_OK);
+                assert_eq!(startup_ref_count(), 0);
+                assert_eq!(mfplat::MFAllocateWorkQueue(id), RTWQ_E_SHUTDOWN);
+            }
+        }
+    }
+
+    #[test]
+    fn native_result_event_is_owned_and_ignored_when_callback_is_present() {
+        unsafe {
+            assert_eq!(RtwqStartup(), S_OK);
+            let null = std::ptr::null_mut();
+            let cb = make_test_callback();
+            let mut with_callback = null;
+            let mut event_only = null;
+            assert_eq!(MFCreateAsyncResult(null, cb.cast(), null, &mut with_callback), S_OK);
+            assert_eq!(MFCreateAsyncResult(null, null, null, &mut event_only), S_OK);
+            let ignored = CreateEventW(null, FALSE, FALSE, std::ptr::null());
+            let completion = CreateEventW(null, FALSE, FALSE, std::ptr::null());
+            wr(with_callback.cast::<u8>().add(0x38).cast::<HANDLE>(), ignored);
+            wr(event_only.cast::<u8>().add(0x38).cast::<HANDLE>(), completion);
+            assert_eq!(MFInvokeCallback(with_callback), S_OK);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            // A second item on the same single-worker queue confirms that
+            // the callback's full completion path has already returned.
+            assert_eq!(RtwqPutWorkItem(RTWQ_CALLBACK_QUEUE_STANDARD, 0, event_only), S_OK);
+            assert_eq!(WaitForSingleObject(completion, 3000), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(ignored, 0), crate::types::WAIT_TIMEOUT);
+            // MF and RTWQ use the same fallback for undefined system IDs.
+            assert_eq!(mfplat::MFPutWorkItemEx2(6, 0, event_only), S_OK);
+            assert_eq!(WaitForSingleObject(completion, 3000), WAIT_OBJECT_0);
+            assert_eq!(RtwqPutWorkItem(0x0000_ffff, 0, event_only), S_OK);
+            assert_eq!(WaitForSingleObject(completion, 3000), WAIT_OBJECT_0);
+            assert_eq!(mfplat::MFPutWorkItem(0, cb.cast(), null), S_OK);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            assert_eq!(
+                mfplat::MFPutWorkItemEx2(0xdead_0001, 0, event_only),
+                RTWQ_E_INVALID_WORKQUEUE
+            );
+            assert_eq!(RtwqInvokeCallback(event_only), S_OK);
+            assert_eq!(WaitForSingleObject(completion, 0), WAIT_OBJECT_0);
+            release_callback(cb);
+            assert_eq!(com_call_release(with_callback), 0);
+            assert!(handles::get(ignored).is_none());
+            com_call_release(event_only);
+
+            // The writable hEvent field cannot transfer ownership of a
+            // different kernel object, such as a pipe, to a result.
+            let mut reader = null;
+            let mut writer = null;
+            assert_eq!(file::CreatePipe(&mut reader, &mut writer, null, 4096), TRUE);
+            let mut invalid = null;
+            assert_eq!(MFCreateAsyncResult(null, null, null, &mut invalid), S_OK);
+            wr(invalid.cast::<u8>().add(0x38).cast::<HANDLE>(), reader);
+            assert_eq!(RtwqInvokeCallback(invalid), mfplat::E_HANDLE);
+            assert_eq!(RtwqPutWorkItem(1, 0, invalid), mfplat::E_HANDLE);
+            assert_eq!(RtwqPutWaitingWorkItem(null, 0, invalid, null.cast()), mfplat::E_HANDLE);
+            assert_eq!(com_call_release(invalid), 0);
+            assert_eq!(CloseHandle(reader), TRUE);
+            assert_eq!(CloseHandle(writer), TRUE);
+            assert_eq!(RtwqShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn result_locks_and_private_extensions_end_with_their_owner() {
+        struct Token(Arc<AtomicU32>);
+        impl Drop for Token {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+        unsafe {
+            let null = std::ptr::null_mut();
+            let before = startup_ref_count();
+            assert_eq!(RtwqStartup(), S_OK);
+            let base = PLATFORM_LOCK.load(Ordering::Acquire);
+            let cached = state().lock().unwrap().cached_result_locks;
+            let mut first = null;
+            let mut second = null;
+            assert_eq!(MFCreateAsyncResult(null, null, null, &mut first), S_OK);
+            assert_eq!(RtwqCreateAsyncResult(null, null, null, &mut second), S_OK);
+            let peak = base + 2u32.saturating_sub(cached) as i32;
+            assert_eq!(PLATFORM_LOCK.load(Ordering::Acquire), peak);
+            let token = Arc::new(AtomicU32::new(0));
+            let extension = async_work::async_extension(first).unwrap();
+            assert!(extension.set(Box::new(Token(Arc::clone(&token)))).is_ok());
+            assert!(async_work::async_extension(second).unwrap().get().is_none());
+            assert!(async_work::async_extension(null).is_none());
+            let event = CreateEventW(null, FALSE, FALSE, std::ptr::null());
+            wr(first.cast::<u8>().add(0x38).cast::<HANDLE>(), event);
+            assert_eq!(com_call_release(first), 0);
+            assert!(handles::get(event).is_none());
+            assert_eq!(token.load(Ordering::Acquire), 1);
+            assert_eq!(PLATFORM_LOCK.load(Ordering::Acquire), peak);
+            let mut reused = null;
+            assert_eq!(MFCreateAsyncResult(null, null, null, &mut reused), S_OK);
+            assert!(async_work::async_extension(reused).unwrap().get().is_none());
+            assert_eq!(PLATFORM_LOCK.load(Ordering::Acquire), peak);
+            com_call_release(reused);
+            assert_eq!(mfplat::MFShutdown(), S_OK);
+            if before == 0 {
+                assert_eq!(PLATFORM_LOCK.load(Ordering::Acquire), base - cached as i32);
+            }
+            com_call_release(second);
+            if before == 0 {
+                assert_eq!(PLATFORM_LOCK.load(Ordering::Acquire), base - 1 - cached as i32);
+            }
+        }
+    }
+
+    #[test]
+    fn relative_and_absolute_timers_respect_expiry_and_cancellation() {
+        unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(RtwqStartup(), S_OK);
+            let mut result = null;
+            assert_eq!(MFCreateAsyncResult(null, null, null, &mut result), S_OK);
+            let event = CreateEventW(null, FALSE, FALSE, std::ptr::null());
+            wr(result.cast::<u8>().add(0x38).cast::<HANDLE>(), event);
+            let now_ms = (crate::types::now_filetime() / 10_000) as i64;
+            for delay in [i64::MIN, now_ms + 60_000, i64::MAX] {
+                let mut key = 0;
+                assert_eq!(RtwqScheduleWorkItem(result, delay, &mut key), S_OK);
+                assert_eq!(WaitForSingleObject(event, 5), crate::types::WAIT_TIMEOUT);
+                assert_eq!(mfplat::MFCancelWorkItem(key), S_OK);
+            }
+            for delay in [now_ms - 1, 0, -5] {
+                let mut key = 0;
+                assert_eq!(RtwqScheduleWorkItem(result, delay, &mut key), S_OK);
+                assert_eq!(WaitForSingleObject(event, 3000), WAIT_OBJECT_0);
+                assert_eq!(RtwqCancelWorkItem(key), RTWQ_E_NOT_FOUND);
+            }
+            assert_eq!(RtwqShutdown(), S_OK);
+            com_call_release(result);
+        }
+    }
+
+    #[test]
+    fn mixed_dll_wait_and_timer_cancellation_releases_unkeyed_work() {
+        unsafe {
+            let null = std::ptr::null_mut();
+            let initial = startup_ref_count();
+            assert_eq!(mfplat::MFStartup(mfplat::MF_VERSION, 0), S_OK);
+            let cb = make_test_callback();
+            let mut ar = null;
+            assert_eq!(RtwqCreateAsyncResult(null, cb.cast(), null, &mut ar), S_OK);
+            let mut key_bytes = [0x5au8; 10];
+            let key = key_bytes.as_mut_ptr().add(1).cast::<u64>();
+            assert_eq!(mfplat::MFPutWaitingWorkItem(usize::MAX as HANDLE, 0, ar, key), mfplat::E_HANDLE);
+            assert_eq!(mfplat::MFPutWaitingWorkItem(null, 1, ar, key), S_OK);
+            assert_eq!((key_bytes[0], key_bytes[9]), (0x5a, 0x5a));
+            assert_eq!(mfplat::MFCancelWorkItem(rd(key)), S_OK);
+            assert_eq!(RtwqCancelWorkItem(rd(key)), RTWQ_E_NOT_FOUND);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            assert_eq!((*cb).last_status.load(Ordering::Acquire), RTWQ_E_OPERATION_CANCELLED);
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 1);
+
+            let signal = CreateEventW(null, FALSE, FALSE, std::ptr::null());
+            assert_eq!(com_call_slot(ar, 5, 0, 0, 0), S_OK);
+            assert_eq!(mfplat::MFPutWaitingWorkItem(signal, -1, ar, std::ptr::null_mut()), S_OK);
+            assert_eq!(SetEvent(signal), TRUE);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 2);
+            assert_eq!((*cb).last_status.load(Ordering::Acquire), S_OK);
+            CloseHandle(signal);
+            assert_eq!(mfplat::MFScheduleWorkItemEx(ar, -60_000, key), S_OK);
+            assert_eq!(RtwqCancelWorkItem(rd(key)), S_OK);
+            assert_eq!(mfplat::MFCancelWorkItem(rd(key)), RTWQ_E_NOT_FOUND);
+            com_call_release(ar);
+            release_callback(cb);
+
+            // Use a separate callback so no worker from the two completed
+            // notifications can race the final reference count check.
+            let pending = make_test_callback();
+            let mut retained = null;
+            assert_eq!(MFCreateAsyncResult(null, pending.cast(), null, &mut retained), S_OK);
+            if initial == 0 {
+                assert_eq!(mfplat::MFPutWaitingWorkItem(null, 0, retained, std::ptr::null_mut()), S_OK);
+                assert_eq!(RtwqScheduleWorkItem(retained, -60_000, key), S_OK);
+            }
+            com_call_release(retained);
+            assert_eq!(RtwqShutdown(), S_OK);
+            assert_eq!((*pending).invoked.load(Ordering::Acquire), 0);
+            assert_eq!((*pending).refs.load(Ordering::Acquire), 1);
+            if initial == 0 {
+                assert_eq!(mfplat::MFCancelWorkItem(rd(key)), RTWQ_E_SHUTDOWN);
+            }
+            release_callback(pending);
+        }
+    }
+
+    #[test]
+    fn claimed_wait_cannot_be_cancelled_or_reposted_after_restart() {
+        unsafe extern "win64" fn pause_dispatch(
+            this: *mut TestCallback, _: *mut u32, _: *mut u32,
+        ) -> HRESULT {
+            SetEvent((*this).event);
+            let _ = WaitForSingleObject((*this).gate, 5000);
+            E_NOTIMPL
+        }
+        unsafe {
+            if startup_ref_count() != 0 {
+                return;
+            }
+            static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+            let vtbl = VTBL.get_or_init(|| {
+                let mut methods = *tc_vtable();
+                methods[3] = pause_dispatch as *const () as usize;
+                register_vtable(methods)
+            });
+            let null = std::ptr::null_mut();
+            assert_eq!(RtwqStartup(), S_OK);
+            let cb = make_test_callback();
+            (*cb).vtbl = vtbl.as_ptr();
+            (*cb).gate = CreateEventW(null, TRUE, FALSE, std::ptr::null());
+            let signal = CreateEventW(null, FALSE, TRUE, std::ptr::null());
+            let mut result = null;
+            assert_eq!(MFCreateAsyncResult(null, cb.cast(), null, &mut result), S_OK);
+            let mut key = 0;
+            assert_eq!(RtwqPutWaitingWorkItem(signal, 0, result, &mut key), S_OK);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            assert_eq!(RtwqCancelWorkItem(key), RTWQ_E_NOT_FOUND);
+            let (done, completed) = std::sync::mpsc::channel();
+            let shutdown = std::thread::spawn(move || {
+                let _ = done.send(RtwqShutdown());
+            });
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while startup_ref_count() != 0 {
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+            assert!(completed.try_recv().is_err());
+            assert_eq!(RtwqStartup(), S_OK);
+            assert_eq!(SetEvent((*cb).gate), TRUE);
+            assert_eq!(completed.recv_timeout(Duration::from_secs(3)).unwrap(), S_OK);
+            shutdown.join().unwrap();
+            assert_eq!(com_call_release(result), 0);
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 0);
+            assert_eq!(CloseHandle(signal), TRUE);
+            release_callback(cb);
+            assert_eq!(RtwqShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn periodic_callback_can_remove_itself_with_its_published_key() {
+        unsafe extern "win64" fn remove(ctx: *mut TestCallback) {
+            let hr = RtwqRemovePeriodicCallback((*ctx).serial);
+            (*ctx).last_status.store(hr, Ordering::Release);
+            (*ctx).invoked.fetch_add(1, Ordering::AcqRel);
+            SetEvent((*ctx).event);
+        }
+        unsafe {
+            let addr = remove as *const () as usize;
+            crate::register_native_va(addr as u64, addr);
+            let cb = make_test_callback();
+            let key = std::ptr::addr_of_mut!((*cb).serial);
+            assert_eq!(RtwqStartup(), S_OK);
+            assert_eq!(mfplat::MFAddPeriodicCallback(remove as *const c_void, cb.cast(), key), S_OK);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            assert_eq!((*cb).last_status.load(Ordering::Acquire), S_OK);
+            assert_eq!(mfplat::MFRemovePeriodicCallback(rd(key)), RTWQ_E_NOT_FOUND);
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while (*cb).refs.load(Ordering::Acquire) != 1 {
+                assert!(std::time::Instant::now() < until, "periodic callback retained the context");
+                std::thread::yield_now();
+            }
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 1);
+            release_callback(cb);
+            assert_eq!(RtwqShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn mf_periodic_callback_holds_borrowed_context_until_removed() {
+        unsafe extern "win64" fn periodic(ctx: *mut TestCallback) {
+            (*ctx).invoked.fetch_add(1, Ordering::AcqRel);
+            SetEvent((*ctx).event);
+        }
+        unsafe {
+            let ptr = periodic as *const () as usize;
+            crate::register_native_va(ptr as u64, ptr);
+            let context = make_test_callback();
+            let mut key = [0x5au8; 6];
+            let key_ptr = key.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(RtwqStartup(), S_OK);
+            assert_eq!(mfplat::MFAddPeriodicCallback(periodic as *const c_void, context.cast(), key_ptr), S_OK);
+            assert_eq!((key[0], key[5]), (0x5a, 0x5a));
+            assert_eq!((*context).refs.load(Ordering::Acquire), 2);
+            assert_eq!(WaitForSingleObject((*context).event, 3000), WAIT_OBJECT_0);
+            assert_eq!(mfplat::MFRemovePeriodicCallback(rd(key_ptr)), S_OK);
+            assert_eq!((*context).refs.load(Ordering::Acquire), 1);
+            assert!((*context).invoked.load(Ordering::Acquire) > 0);
+            assert_eq!(RtwqRemovePeriodicCallback(rd(key_ptr)), RTWQ_E_NOT_FOUND);
+            release_callback(context);
+            assert_eq!(mfplat::MFShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn mf_mmcss_end_validates_operation_and_reports_registration() {
+        unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(RtwqStartup(), S_OK);
+            let mut q = 0;
+            assert_eq!(mfplat::MFAllocateWorkQueue(&mut q), S_OK);
+            let cb = make_test_callback();
+            let class = crate::strings::to_wide_z("Playback");
+            let mut unrelated = null;
+            assert_eq!(MFCreateAsyncResult(null, null, null, &mut unrelated), S_OK);
+            let mut task_id = 0;
+            assert_eq!(mfplat::MFEndRegisterWorkQueueWithMMCSS(unrelated, &mut task_id), E_INVALIDARG);
+            assert!(async_work::async_extension(cb.cast()).is_none());
+            com_call_release(unrelated);
+            assert_eq!(mfplat::MFBeginRegisterWorkQueueWithMMCSS(q, class.as_ptr(), 71, cb.cast(), null), S_OK);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            let result = (*cb).last_result.load(Ordering::Acquire) as *mut c_void;
+            assert_eq!(mfplat::MFEndUnregisterWorkQueueWithMMCSS(result), E_INVALIDARG);
+            assert_eq!(RtwqEndRegisterWorkQueueWithMMCSS(result, &mut task_id), S_OK);
+            assert_eq!(task_id, 71);
+            assert_eq!(mfplat::MFEndRegisterWorkQueueWithMMCSS(result, &mut task_id), mfplat::MF_E_INVALIDREQUEST);
+            let mut priority = i32::MIN;
+            assert_eq!(mfplat::MFGetWorkQueueMMCSSPriority(q, &mut priority), S_OK);
+            assert_eq!(priority, 0);
+            let mut storage = [0xfdu8; 20];
+            let buf = storage.as_mut_ptr().add(1).cast::<u16>();
+            let mut cap = 8;
+            assert_eq!(mfplat::MFGetWorkQueueMMCSSClass(q, buf, &mut cap), RTWQ_E_BUFFERTOOSMALL);
+            assert_eq!(cap, 9);
+            assert_eq!(storage, [0xfd; 20]);
+            assert_eq!(RtwqGetWorkQueueMMCSSClass(q, buf, &mut cap), S_OK);
+            assert_eq!(from_wide(buf), "Playback");
+            assert_eq!((storage[0], storage[19]), (0xfd, 0xfd));
+            assert_eq!(mfplat::MFBeginUnregisterWorkQueueWithMMCSS(q, cb.cast(), null), S_OK);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            let result = (*cb).last_result.load(Ordering::Acquire) as *mut c_void;
+            assert_eq!(RtwqEndRegisterWorkQueueWithMMCSS(result, &mut task_id), E_INVALIDARG);
+            assert_eq!(mfplat::MFEndUnregisterWorkQueueWithMMCSS(result), S_OK);
+            assert_eq!(mfplat::MFGetWorkQueueMMCSSTaskId(q, &mut task_id), S_OK);
+            assert_eq!(task_id, 0);
+
+            // Metadata checks do not request a host QoS change.
+            assert_eq!(mfplat::MFRegisterPlatformWithMMCSS(class.as_ptr(), &mut task_id, -1), S_OK);
+            let mut system_task = 0;
+            assert_eq!(RtwqGetWorkQueueMMCSSTaskId(RTWQ_CALLBACK_QUEUE_IO, &mut system_task), S_OK);
+            assert_eq!(system_task, task_id);
+            assert_ne!(system_task, 0);
+            assert_eq!(state().lock().unwrap().queue_mmcss(RTWQ_CALLBACK_QUEUE_IO).unwrap().worker_priority, 1);
+            assert_eq!(mfplat::MFGetWorkQueueMMCSSTaskId(q, &mut task_id), S_OK);
+            assert_eq!(task_id, 0);
+            assert_eq!(mfplat::MFUnregisterPlatformFromMMCSS(), S_OK);
+            assert_eq!(RtwqGetWorkQueueMMCSSTaskId(RTWQ_CALLBACK_QUEUE_IO, &mut system_task), S_OK);
+            assert_eq!(system_task, 0);
+            assert_eq!(mfplat::MFUnlockWorkQueue(q), S_OK);
+            release_callback(cb);
+            assert_eq!(RtwqShutdown(), S_OK);
+        }
+    }
+
+    unsafe fn blocking_callback() -> *mut TestCallback {
+        unsafe extern "win64" fn block(this: *mut TestCallback, _: *mut c_void) -> HRESULT {
+            (*this).invoked.fetch_add(1, Ordering::AcqRel);
+            SetEvent((*this).event);
+            let status = WaitForSingleObject((*this).gate, 5000);
+            (*this).last_status.store(status as i32, Ordering::Release);
+            S_OK
+        }
+        static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        let vtbl = VTBL.get_or_init(|| {
+            let mut methods = *tc_vtable();
+            methods[4] = block as *const () as usize;
+            register_vtable(methods)
+        });
+        let cb = make_test_callback();
+        (*cb).vtbl = vtbl.as_ptr();
+        (*cb).gate = CreateEventW(std::ptr::null_mut(), TRUE, FALSE, std::ptr::null());
+        cb
+    }
+
+    #[test]
+    fn shutdown_waits_for_started_system_work_and_retires_timers() {
+        unsafe {
+            if startup_ref_count() != 0 {
+                // This test must never consume another client's startup.
+                return;
+            }
+            assert_eq!(RtwqStartup(), S_OK);
+            let null = std::ptr::null_mut();
+            let cb = blocking_callback();
+            (*cb).last_status.store(E_FAIL, Ordering::Release);
+            let mut result = null;
+            let mut key = 0;
+            assert_eq!(MFCreateAsyncResult(null, cb.cast(), null, &mut result), S_OK);
+            assert_eq!(RtwqScheduleWorkItem(result, -60_000, &mut key), S_OK);
+            let old_timer = active_timer(false).unwrap();
+            assert_eq!(RtwqPutWorkItem(RTWQ_CALLBACK_QUEUE_STANDARD, 0, result), S_OK);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            let (done, completed) = std::sync::mpsc::channel();
+            let shutdown = std::thread::spawn(move || {
+                let _ = done.send(mfplat::MFShutdown());
+            });
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while startup_ref_count() != 0 {
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+            assert!(completed.try_recv().is_err());
+            assert_eq!(SetEvent((*cb).gate), TRUE);
+            assert_eq!(completed.recv_timeout(Duration::from_secs(3)).unwrap(), S_OK);
+            shutdown.join().unwrap();
+            assert_eq!((*cb).last_status.load(Ordering::Acquire) as u32, WAIT_OBJECT_0);
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 1);
+            assert_eq!(RtwqStartup(), S_OK);
+            assert!(active_timer(false).is_none());
+            assert_eq!(RtwqCancelWorkItem(key), RTWQ_E_NOT_FOUND);
+            assert_eq!(RtwqScheduleWorkItem(result, -60_000, &mut key), S_OK);
+            assert!(!Arc::ptr_eq(&old_timer, &active_timer(false).unwrap()));
+            assert_eq!(RtwqCancelWorkItem(key), S_OK);
+            assert_eq!(com_call_release(result), 0);
+            release_callback(cb);
+            assert_eq!(RtwqShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn reentrant_restart_during_addref_cannot_register_into_next_session() {
+        unsafe extern "win64" fn restarting_addref(this: *mut TestCallback) -> u32 {
+            let refs = tc_add_ref(this);
+            if (*this).reenter_result.swap(0, Ordering::AcqRel) != 0 {
+                RtwqShutdown();
+                RtwqStartup();
+            }
+            refs
+        }
+        unsafe {
+            if startup_ref_count() != 0 {
+                return;
+            }
+            static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+            let vtbl = VTBL.get_or_init(|| {
+                let mut methods = *tc_vtable();
+                methods[1] = restarting_addref as *const () as usize;
+                register_vtable(methods)
+            });
+            let null = std::ptr::null_mut();
+            assert_eq!(RtwqStartup(), S_OK);
+            let cb = make_test_callback();
+            (*cb).vtbl = vtbl.as_ptr();
+            let mut result = null;
+            assert_eq!(MFCreateAsyncResult(null, cb.cast(), null, &mut result), S_OK);
+            (*cb).reenter_result.store(1, Ordering::Release);
+            let mut key = 0;
+            assert_eq!(RtwqScheduleWorkItem(result, -5000, &mut key), RTWQ_E_SHUTDOWN);
+            assert!(active_timer(false).is_none());
+            (*cb).reenter_result.store(1, Ordering::Release);
+            assert_eq!(RtwqPutWaitingWorkItem(null, 0, result, &mut key), RTWQ_E_SHUTDOWN);
+            assert_eq!(key, 0);
+            // A private queue deliberately survives a restart until it is
+            // unlocked. A submission interrupted by that restart must not.
+            let mut queue = 0;
+            assert_eq!(RtwqAllocateWorkQueue(RTWQ_STANDARD_WORKQUEUE, &mut queue), S_OK);
+            (*cb).reenter_result.store(1, Ordering::Release);
+            assert_eq!(RtwqPutWorkItem(queue, 0, result), RTWQ_E_SHUTDOWN);
+            (*cb).reenter_result.store(1, Ordering::Release);
+            assert_eq!(mfplat::MFPutWorkItem(queue, cb.cast(), null), RTWQ_E_SHUTDOWN);
+            (*cb).reenter_result.store(1, Ordering::Release);
+            assert_eq!(MFInvokeCallback(result), RTWQ_E_SHUTDOWN);
+            assert_eq!(RtwqUnlockWorkQueue(queue), S_OK);
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 0);
+            assert_eq!(com_call_release(result), 0);
+            assert_eq!((*cb).refs.load(Ordering::Acquire), 1);
+            release_callback(cb);
+            assert_eq!(RtwqShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn deadline_requests_reorder_waiting_lanes_and_cancel_before_dispatch() {
+        unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(RtwqStartup(), S_OK);
+            let (mut target, mut first, mut second) = (0, 0, 0);
+            assert_eq!(mfplat::MFAllocateWorkQueue(&mut target), S_OK);
+            assert_eq!(RtwqAllocateSerialWorkQueue(target, &mut first), S_OK);
+            assert_eq!(RtwqAllocateSerialWorkQueue(target, &mut second), S_OK);
+            let head = blocking_callback();
+            let a = blocking_callback();
+            let b = blocking_callback();
+            assert_eq!(mfplat::MFPutWorkItem(target, head.cast(), null), S_OK);
+            assert_eq!(WaitForSingleObject((*head).event, 3000), WAIT_OBJECT_0);
+            assert_eq!(mfplat::MFPutWorkItem(first, a.cast(), null), S_OK);
+            assert_eq!(mfplat::MFPutWorkItem(second, b.cast(), null), S_OK);
+
+            // Deadlines can be replaced while the underlying pool is busy.
+            let mut first_request = null;
+            let mut buffer = [0x3du8; 10];
+            let replacement = buffer.as_mut_ptr().add(1).cast::<HANDLE>();
+            let mut second_request = null;
+            assert_eq!(RtwqSetDeadline(first, -1, replacement), E_INVALIDARG);
+            assert!(rd(replacement).is_null());
+            assert_eq!(RtwqSetDeadline(first, 600_000_000, &mut first_request), S_OK);
+            assert_eq!(RtwqSetDeadline2(first, 500_000_000, 10_000_000, replacement), S_OK);
+            assert_eq!((buffer[0], buffer[9]), (0x3d, 0x3d));
+            assert_eq!(RtwqSetDeadline(second, 100_000_000, &mut second_request), S_OK);
+            let t = std::time::Instant::now();
+            let jobs = [(first, t), (second, t)];
+            assert_eq!(deadline_index(jobs.into_iter()), 0);
+            assert_eq!(RtwqCancelDeadline(rd(replacement)), S_OK);
+            assert_eq!(RtwqCancelDeadline(rd(replacement)), RTWQ_E_NOT_FOUND);
+            assert_eq!(deadline_index(jobs.into_iter()), 1);
+            assert_eq!(SetEvent((*head).gate), TRUE);
+            assert_eq!(WaitForSingleObject((*b).event, 3000), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject((*a).event, 0), crate::types::WAIT_TIMEOUT);
+            assert_eq!(SetEvent((*b).gate), TRUE);
+            assert_eq!(WaitForSingleObject((*a).event, 3000), WAIT_OBJECT_0);
+            assert_eq!(SetEvent((*a).gate), TRUE);
+            assert_eq!(RtwqCancelDeadline(first_request), S_OK);
+            for queue in [second, first, target] {
+                assert_eq!(RtwqUnlockWorkQueue(queue), S_OK);
+            }
+            assert_eq!(RtwqCancelDeadline(second_request), RTWQ_E_NOT_FOUND);
+            for cb in [head, a, b] {
+                release_callback(cb);
+            }
+            assert_eq!(RtwqShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn multithreaded_long_running_hint_compensates_for_a_busy_pool() {
+        unsafe {
+            assert_eq!(RtwqStartup(), S_OK);
+            let mut queue = 0;
+            assert_eq!(RtwqAllocateWorkQueue(RTWQ_MULTITHREADED_WORKQUEUE, &mut queue), S_OK);
+            let cb = blocking_callback();
+            assert_eq!(RtwqSetLongRunning(queue, TRUE), S_OK);
+            for _ in 0..=async_work::MULTITHREADED_MAX_WORKERS {
+                assert_eq!(mfplat::MFPutWorkItem(queue, cb.cast(), std::ptr::null_mut()), S_OK);
+                assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            }
+            assert_eq!((*cb).invoked.load(Ordering::Acquire) as usize,
+                async_work::MULTITHREADED_MAX_WORKERS + 1);
+            assert_eq!(RtwqSetLongRunning(queue, FALSE), S_OK);
+            assert!(!long_running(queue));
+            assert_eq!(SetEvent((*cb).gate), TRUE);
+            assert_eq!(RtwqUnlockWorkQueue(queue), S_OK);
+            release_callback(cb);
+            assert_eq!(RtwqShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn private_multithreaded_queue_drains_two_blocking_calls_concurrently() {
+        unsafe extern "win64" fn concurrent(this: *mut TestCallback, _: *mut c_void) -> HRESULT {
+            if (*this).invoked.fetch_add(1, Ordering::AcqRel) == 0 {
+                let status = WaitForSingleObject((*this).gate, 3000);
+                (*this).last_status.store(status as i32, Ordering::Release);
+                SetEvent((*this).event);
+            } else {
+                SetEvent((*this).gate);
+            }
+            S_OK
+        }
+        unsafe {
+            static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+            let vtbl = VTBL.get_or_init(|| {
+                let mut methods = *tc_vtable();
+                methods[4] = concurrent as *const () as usize;
+                register_vtable(methods)
+            });
+            let null = std::ptr::null_mut();
+            assert_eq!(mfplat::MFStartup(mfplat::MF_VERSION, 0), S_OK);
+            let cb = make_test_callback();
+            (*cb).vtbl = vtbl.as_ptr();
+            (*cb).gate = CreateEventW(null, FALSE, FALSE, std::ptr::null());
+            let mut q = 0;
+            assert_eq!(mfplat::MFAllocateWorkQueueEx(RTWQ_MULTITHREADED_WORKQUEUE, &mut q), S_OK);
+            assert_eq!(mfplat::MFPutWorkItem(q, cb.cast(), null), S_OK);
+            assert_eq!(mfplat::MFPutWorkItem(q, cb.cast(), null), S_OK);
+            assert_eq!(WaitForSingleObject((*cb).event, 5000), WAIT_OBJECT_0);
+            assert_eq!((*cb).last_status.load(Ordering::Acquire) as u32, WAIT_OBJECT_0);
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 2);
+            assert_eq!(RtwqUnlockWorkQueue(q), S_OK);
+            release_callback(cb);
+            assert_eq!(RtwqShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn window_queue_dispatches_thread_messages_without_an_hwnd() {
+        unsafe extern "win64" fn remember_worker(this: *mut TestCallback, _: *mut c_void) -> HRESULT {
+            (*this).last_status.store(crate::teb::thread_id() as i32, Ordering::Release);
+            SetEvent((*this).event);
+            S_OK
+        }
+        unsafe extern "win64" fn timer(_: HANDLE, _: u32, id: usize, _: u32) {
+            let cb = &*(id as *const TestCallback);
+            if crate::teb::thread_id() == cb.last_status.load(Ordering::Acquire) as u32 {
+                cb.invoked.fetch_add(1, Ordering::AcqRel);
+            }
+            SetEvent(cb.event);
+        }
+        unsafe {
+            static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+            let vtbl = VTBL.get_or_init(|| {
+                let mut methods = *tc_vtable();
+                methods[4] = remember_worker as *const () as usize;
+                register_vtable(methods)
+            });
+            let timer_proc = timer as *const () as usize;
+            crate::register_native_va(timer_proc as u64, timer_proc);
+            assert_eq!(RtwqStartup(), S_OK);
+            let cb = make_test_callback();
+            (*cb).vtbl = vtbl.as_ptr();
+            let mut q = 0;
+            assert_eq!(mfplat::MFAllocateWorkQueueEx(RTWQ_WINDOW_WORKQUEUE, &mut q), S_OK);
+            assert_eq!(mfplat::MFPutWorkItem(q, cb.cast(), std::ptr::null_mut()), S_OK);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            let worker = (*cb).last_status.load(Ordering::Acquire) as u32;
+            assert_ne!(worker, crate::teb::thread_id());
+            // A posted WM_TIMER carries a TIMERPROC and needs no real
+            // window, AppKit connection, input device or system timer.
+            assert_eq!(
+                crate::user32::message::PostThreadMessageW(
+                    worker, crate::user32::wm::TIMER, cb as usize, timer_proc as isize,
+                ),
+                TRUE
+            );
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 1);
+            assert_eq!(mfplat::MFUnlockWorkQueue(q), S_OK);
+            release_callback(cb);
+            assert_eq!(mfplat::MFShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn async_result_addref_may_reenter_get_object_and_get_status() {
+        unsafe extern "win64" fn reentrant_addref(this: *mut TestCallback) -> u32 {
+            let refs = tc_add_ref(this);
+            let result = (*this).reenter_result.swap(0, Ordering::AcqRel) as *mut c_void;
+            if !result.is_null() {
+                let mut nested: *mut c_void = std::ptr::null_mut();
+                let hr = com_call_slot(result, 6, (&mut nested as *mut *mut c_void) as u64, 0, 0);
+                if hr == S_OK && nested == this.cast() && com_call_slot(result, 4, 0, 0, 0) == S_OK {
+                    (*this).invoked.fetch_add(1, Ordering::AcqRel);
+                }
+                if !nested.is_null() {
+                    com_call_release(nested);
+                }
+                (*this).reenter_result.store(result as usize, Ordering::Release);
+            }
+            refs
+        }
+        unsafe {
+            static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+            let vtbl = VTBL.get_or_init(|| {
+                let mut methods = *tc_vtable();
+                methods[1] = reentrant_addref as *const () as usize;
+                register_vtable(methods)
+            });
+            let cb = make_test_callback();
+            (*cb).vtbl = vtbl.as_ptr();
+            let mut result = std::ptr::null_mut();
+            assert_eq!(MFCreateAsyncResult(cb.cast(), cb.cast(), cb.cast(), &mut result), S_OK);
+            (*cb).reenter_result.store(result as usize, Ordering::Release);
+            for slot in [3, 6] {
+                let mut out: *mut c_void = std::ptr::null_mut();
+                assert_eq!(com_call_slot(result, slot, (&mut out as *mut *mut c_void) as u64, 0, 0), S_OK);
+                assert_eq!(out, cb.cast());
+                com_call_release(out);
+            }
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 2);
+            (*cb).reenter_result.store(0, Ordering::Release);
+            com_call_release(result);
+            assert_eq!((*cb).refs.load(Ordering::Acquire), 1);
+            release_callback(cb);
+        }
+    }
+
+    #[test]
+    fn joined_io_honors_overlapped_ownership_suppression_and_queue_lifetime() {
+        unsafe {
+            let null = std::ptr::null_mut();
+            let initial = startup_ref_count();
+            assert_eq!(mfplat::MFStartup(mfplat::MF_VERSION, 0), S_OK);
+            let mut q = 0;
+            assert_eq!(mfplat::MFAllocateWorkQueue(&mut q), S_OK);
+
+            // No socket or external traffic. This is the same retained
+            // completion binding used by external overlapped handles.
+            let h = 0x7274_7771_00b0usize as HANDLE;
+            let mut cookie = usize::MAX as HANDLE;
+            assert_eq!(RtwqJoinWorkQueue(q, h, &mut cookie), mfplat::E_HANDLE);
+            assert!(cookie.is_null());
+            file::register_external_io_handle(h);
+            let mut storage = [0x5au8; 10];
+            let out = storage.as_mut_ptr().add(1).cast::<HANDLE>();
+            assert_eq!(RtwqJoinWorkQueue(q, h, out), S_OK);
+            cookie = rd(out);
+            assert!(!cookie.is_null());
+            assert_eq!((storage[0], storage[9]), (0x5a, 0x5a));
+            assert!(file::handle_has_completion_sink(h));
+            assert_eq!(RtwqJoinWorkQueue(q, h, out), E_INVALIDARG);
+            assert!(rd(out).is_null());
+            assert_eq!(RtwqUnjoinWorkQueue(RTWQ_CALLBACK_QUEUE_STANDARD, cookie), RTWQ_E_NOT_FOUND);
+            assert!(file::handle_has_completion_sink(h));
+            assert_eq!(mfplat::MFUnlockWorkQueue(q), S_OK);
+            assert_eq!(RtwqLockWorkQueue(q), S_OK);
+            assert_eq!(RtwqUnlockWorkQueue(q), S_OK);
+
+            // A stand-alone OVERLAPPED is not an IMFAsyncResult, even if
+            // its surrounding storage happens to be mapped.
+            let mut plain = [0u64; 4];
+            assert!(!file::complete_overlapped_io(h, plain.as_mut_ptr().cast(), 0, 7, false));
+
+            let cb = make_test_callback();
+            let mut ar = null;
+            assert_eq!(MFCreateAsyncResult(null, cb.cast(), null, &mut ar), S_OK);
+            let ov = ar.cast::<u8>().add(8).cast();
+            let event_field = ar.cast::<u8>().add(0x20).cast::<HANDLE>();
+            wr(event_field, 1usize as HANDLE);
+            assert!(!file::complete_overlapped_io(h, ov, 0, 11, false));
+            assert_eq!(rd(ar.cast::<u8>().add(0x34).cast::<u32>()), 0);
+            wr(event_field, null);
+            assert_eq!(file::SetFileCompletionNotificationModes(h, 1), TRUE);
+            assert!(!file::complete_overlapped_io(h, ov, 0, 13, true));
+            assert_eq!(rd(ar.cast::<u8>().add(0x34).cast::<u32>()), 0);
+            assert!(file::complete_overlapped_io(h, ov, 0, 37, false));
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            assert_eq!((*cb).last_status.load(Ordering::Acquire), S_OK);
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 1);
+            assert_eq!(rd(ar.cast::<u8>().add(0x34).cast::<u32>()), 37);
+            assert_eq!(rd(ar.cast::<u8>().add(0x10).cast::<usize>()), 37);
+
+            assert!(file::complete_overlapped_io(h, ov, 0xc000_0120, 0, false));
+            com_call_release(ar);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            assert_eq!((*cb).last_status.load(Ordering::Acquire), win32_hresult(995));
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 2);
+            assert_eq!(RtwqUnjoinWorkQueue(q, cookie), S_OK);
+            assert_eq!(RtwqUnjoinWorkQueue(q, cookie), RTWQ_E_NOT_FOUND);
+            assert!(!file::handle_has_completion_sink(h));
+            release_callback(cb);
+
+            if initial == 0 {
+                assert_eq!(RtwqJoinWorkQueue(RTWQ_CALLBACK_QUEUE_IO, h, &mut cookie), S_OK);
+            }
+            assert_eq!(RtwqShutdown(), S_OK);
+            assert!(!file::handle_has_completion_sink(h));
+            file::unregister_external_io_handle(h);
+        }
+    }
+
+    #[test]
+    fn captured_io_cannot_cross_shutdown_into_a_new_session() {
+        unsafe {
+            if startup_ref_count() != 0 {
+                return;
+            }
+            let null = std::ptr::null_mut();
+            assert_eq!(RtwqStartup(), S_OK);
+            let mut reader = null;
+            let mut writer = null;
+            assert_eq!(file::CreatePipe(&mut reader, &mut writer, null, 4096), TRUE);
+            let mut queue = 0;
+            assert_eq!(mfplat::MFAllocateWorkQueue(&mut queue), S_OK);
+            let mut cookie = null;
+            assert_eq!(RtwqJoinWorkQueue(queue, reader, &mut cookie), S_OK);
+            let cb = make_test_callback();
+            let mut result = null;
+            assert_eq!(MFCreateAsyncResult(null, cb.cast(), null, &mut result), S_OK);
+            // Split pre-publication capture from post-publication dispatch.
+            // This models a shutdown after the kernel pin but before posting.
+            let tap = Arc::clone(&state().lock().unwrap().joins[&(cookie as usize)].tap);
+            let post = tap(result as usize + 8, 0, 4).unwrap();
+            drop(tap);
+            assert_eq!(RtwqUnlockWorkQueue(queue), S_OK);
+            assert_eq!(RtwqShutdown(), S_OK);
+            assert!(!file::handle_has_completion_sink(reader));
+            assert_eq!(RtwqStartup(), S_OK);
+            post();
+            assert_eq!(RtwqLockWorkQueue(queue), RTWQ_E_INVALID_WORKQUEUE);
+            assert_eq!(com_call_release(result), 0);
+            assert_eq!((*cb).invoked.load(Ordering::Acquire), 0);
+            release_callback(cb);
+            assert_eq!(CloseHandle(reader), TRUE);
+            assert_eq!(CloseHandle(writer), TRUE);
+            assert_eq!(RtwqShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn mf_joined_pipe_delivers_the_actual_readfile_completion() {
+        unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(RtwqStartup(), S_OK);
+            let mut queue = 0;
+            assert_eq!(mfplat::MFAllocateWorkQueue(&mut queue), S_OK);
+            let mut reader = null;
+            let mut writer = null;
+            assert_eq!(file::CreatePipe(&mut reader, &mut writer, null, 4096), TRUE);
+            let mut cookie = null;
+            assert_eq!(mfplat::MFJoinWorkQueue(queue, reader, &mut cookie), S_OK);
+            let cb = make_test_callback();
+            let mut ar = null;
+            assert_eq!(RtwqCreateAsyncResult(null, cb.cast(), null, &mut ar), S_OK);
+            let ov = ar.cast::<u8>().add(8).cast();
+            let src = b"rtwq";
+            let mut data = [0u8; 4];
+            let mut written = 0;
+            assert_eq!(file::WriteFile(writer, src.as_ptr().cast(), 4, &mut written, std::ptr::null_mut()), TRUE);
+            assert_eq!(written, 4);
+            let mut read = 0;
+            assert_eq!(file::ReadFile(reader, data.as_mut_ptr().cast(), 4, &mut read, ov), TRUE);
+            assert_eq!(read, 4);
+            assert_eq!(&data, src);
+            assert_eq!(WaitForSingleObject((*cb).event, 3000), WAIT_OBJECT_0);
+            assert_eq!((*cb).last_result.load(Ordering::Acquire), ar as usize);
+            assert_eq!((*cb).last_status.load(Ordering::Acquire), S_OK);
+            assert_eq!(rd(ar.cast::<u8>().add(0x34).cast::<u32>()), 4);
+            assert_eq!(mfplat::MFUnjoinWorkQueue(queue, cookie), S_OK);
+            assert_eq!(CloseHandle(reader), TRUE);
+            assert_eq!(CloseHandle(writer), TRUE);
+            com_call_release(ar);
+            release_callback(cb);
+            assert_eq!(mfplat::MFUnlockWorkQueue(queue), S_OK);
+            assert_eq!(mfplat::MFShutdown(), S_OK);
+        }
+    }
+
+    #[test]
+    fn serial_reply_waits_for_ack_and_preserves_fifo_across_priorities() {
+        unsafe extern "win64" fn reply_mode(
+            this: *mut TestCallback,
+            flags: *mut u32,
+            queue: *mut u32,
+        ) -> HRESULT {
+            wr(flags, 8);
+            wr(queue, (*this).serial);
+            S_OK
+        }
+        unsafe extern "win64" fn acknowledge_immediately(
+            this: *mut TestCallback, result: *mut c_void,
+        ) -> HRESULT {
+            let status = mfplat::MFInvokeCallback(result);
+            (*this).last_status.store(status, Ordering::Release);
+            SetEvent((*this).event);
+            status
+        }
+        unsafe {
+            static DELAYED: OnceLock<[usize; 5]> = OnceLock::new();
+            static INLINE: OnceLock<[usize; 5]> = OnceLock::new();
+            let delayed = DELAYED.get_or_init(|| {
+                let mut methods = *tc_vtable();
+                methods[3] = reply_mode as *const () as usize;
+                register_vtable(methods)
+            });
+            let inline = INLINE.get_or_init(|| {
+                let mut methods = *delayed;
+                methods[4] = acknowledge_immediately as *const () as usize;
+                register_vtable(methods)
+            });
+            let null = std::ptr::null_mut();
+            assert_eq!(RtwqStartup(), S_OK);
+            let mut serial = 0;
+            assert_eq!(mfplat::MFAllocateSerialWorkQueue(RTWQ_CALLBACK_QUEUE_IO, &mut serial), S_OK);
+            let mut nested = 0;
+            assert_eq!(mfplat::MFAllocateSerialWorkQueue(serial, &mut nested), S_OK);
+            let first = make_test_callback();
+            let second = make_test_callback();
+            let third = make_test_callback();
+            for cb in [first, second, third] {
+                (*cb).serial = nested;
+                (*cb).vtbl = delayed.as_ptr();
+            }
+            (*third).vtbl = inline.as_ptr();
+            let mut original = null;
+            assert_eq!(MFCreateAsyncResult(null, first.cast(), null, &mut original), S_OK);
+            assert_eq!(mfplat::MFInvokeCallback(original), S_OK);
+            assert_eq!(WaitForSingleObject((*first).event, 3000), WAIT_OBJECT_0);
+            let token = (*first).last_result.load(Ordering::Acquire) as *mut c_void;
+            assert!(!token.is_null());
+            assert_ne!(token, original);
+            com_call_release(original);
+            assert_eq!(mfplat::MFPutWorkItem2(nested, -1, second.cast(), null), S_OK);
+            assert_eq!(mfplat::MFPutWorkItem2(nested, 1, third.cast(), null), S_OK);
+            assert_eq!(WaitForSingleObject((*second).event, 20), crate::types::WAIT_TIMEOUT);
+            assert_eq!(WaitForSingleObject((*third).event, 0), crate::types::WAIT_TIMEOUT);
+            assert_eq!(RtwqInvokeCallback(token), S_OK);
+            assert_eq!(mfplat::MFInvokeCallback(token), mfplat::MF_E_INVALIDREQUEST);
+            assert_eq!(WaitForSingleObject((*second).event, 3000), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject((*third).event, 0), crate::types::WAIT_TIMEOUT);
+            let next = (*second).last_result.load(Ordering::Acquire) as *mut c_void;
+            assert_eq!(mfplat::MFInvokeCallback(next), S_OK);
+            assert_eq!(WaitForSingleObject((*third).event, 3000), WAIT_OBJECT_0);
+            assert_eq!((*third).last_status.load(Ordering::Acquire), S_OK);
+
+            // Final unlock while a receipt is outstanding must release
+            // both its head and the unstarted tail without invoking either.
+            let fourth = make_test_callback();
+            let fifth = make_test_callback();
+            (*fourth).serial = nested;
+            (*fourth).vtbl = delayed.as_ptr();
+            assert_eq!(mfplat::MFPutWorkItem2(nested, 0, fourth.cast(), null), S_OK);
+            assert_eq!(mfplat::MFPutWorkItem2(nested, 0, fifth.cast(), null), S_OK);
+            assert_eq!(WaitForSingleObject((*fourth).event, 3000), WAIT_OBJECT_0);
+            let stale = (*fourth).last_result.load(Ordering::Acquire) as *mut c_void;
+            assert_eq!(mfplat::MFUnlockWorkQueue(nested), S_OK);
+            assert_eq!(mfplat::MFUnlockWorkQueue(serial), S_OK);
+            assert_eq!(mfplat::MFInvokeCallback(stale), RTWQ_E_INVALID_WORKQUEUE);
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while (*fifth).refs.load(Ordering::Acquire) != 1 {
+                assert!(std::time::Instant::now() < until, "pending item was leaked");
+                std::thread::yield_now();
+            }
+            assert_eq!((*fifth).invoked.load(Ordering::Acquire), 0);
+            for cb in [first, second, third, fourth, fifth] {
+                release_callback(cb);
+            }
+            assert_eq!(RtwqShutdown(), S_OK);
+        }
     }
 
     #[test]
@@ -1448,7 +2854,7 @@ mod tests {
             assert_eq!(RtwqUnlockWorkQueue(sh2), S_OK);
 
             com_call_release(ar);
-            com_call_release(cb as *mut c_void);
+            release_callback(cb);
             assert_eq!(RtwqShutdown(), S_OK);
         }
     }
@@ -1508,7 +2914,7 @@ mod tests {
             assert_eq!(RtwqRemovePeriodicCallback(pkey), RTWQ_E_NOT_FOUND);
 
             com_call_release(ar);
-            com_call_release(cb as *mut c_void);
+            release_callback(cb);
             assert_eq!(RtwqShutdown(), S_OK);
         }
     }
@@ -1566,7 +2972,7 @@ mod tests {
             assert_eq!(RtwqCancelDeadline(dreq), S_OK);
 
             assert_eq!(RtwqUnlockWorkQueue(q), S_OK);
-            com_call_release(cb as *mut c_void);
+            release_callback(cb);
             assert_eq!(RtwqShutdown(), S_OK);
         }
     }
@@ -1700,7 +3106,7 @@ mod tests {
                 RtwqBeginRegisterWorkQueueWithMMCSS(q, cls.as_ptr(), 0, 1, cb as *mut c_void, std::ptr::null_mut()),
                 RTWQ_E_INVALID_WORKQUEUE
             );
-            com_call_release(cb as *mut c_void);
+            release_callback(cb);
 
             // 3. Concurrent LockSharedWorkQueue / UnlockWorkQueue stress test.
             let threads: Vec<_> = (0..4)

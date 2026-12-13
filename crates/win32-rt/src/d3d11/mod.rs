@@ -26,10 +26,21 @@ use com::*;
 use device::D3d11Device;
 use types::*;
 
+// Wine 12.0-rc2 dlls/d3d11/d3d11.spec forwards these adapter calls to
+// GDI32. Sharing the targets keeps handles valid across both DLLs.
+pub use crate::misc::gdi32::{
+    D3DKMTCheckVidPnExclusiveOwnership, D3DKMTCloseAdapter,
+    D3DKMTOpenAdapterFromGdiDisplayName, D3DKMTQueryAdapterInfo,
+};
+
 pub static EXPORTS: &[crate::Export] = exports![
     D3D11CreateDevice,
     D3D11CreateDeviceAndSwapChain,
     D3D11On12CreateDevice,
+    D3DKMTCheckVidPnExclusiveOwnership,
+    D3DKMTCloseAdapter,
+    D3DKMTOpenAdapterFromGdiDisplayName,
+    D3DKMTQueryAdapterInfo,
     CreateDirect3D11DeviceFromDXGIDevice
 ];
 

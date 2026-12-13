@@ -12,12 +12,12 @@ pub(super) struct GraphicsState {
     pub(super) interpolation_mode: i32,
     pub(super) compositing_mode: u32,
     pub(super) pixel_offset: i32,
-    page_scale: f32,
+    pub(super) page_scale: f32,
     pub(super) page_unit: u32,
-    quality: i32,
-    origin: (i32, i32),
-    text_contrast: u32,
-    text_hint: u32,
+    pub(super) quality: i32,
+    pub(super) origin: (i32, i32),
+    pub(super) text_contrast: u32,
+    pub(super) text_hint: u32,
 }
 
 impl Default for GraphicsState {
@@ -62,6 +62,20 @@ pub(super) fn unit_factor(unit: u32, dpi: f32) -> f32 {
 }
 
 impl GpGraphicsObj {
+    // Snapshot only drawing state. A temporary view can change sampling or
+    // transforms without taking ownership of the caller's DC or save stack.
+    pub(super) fn render_view(&self) -> Self {
+        Self {
+            target: self.target.clone(),
+            window: None,
+            dc: None,
+            state: self.state.clone(),
+            saved: Vec::new(),
+            dpi_x: self.dpi_x,
+            dpi_y: self.dpi_y,
+        }
+    }
+
     fn page_transform(&self) -> [f32; 6] {
         // UnitDisplay uses device pixels and ignores PageScale on screens.
         let scale = if self.page_unit == 1 {
@@ -111,15 +125,18 @@ pub(super) fn with_graphics(h: Handle, f: impl FnOnce(&mut GpGraphicsObj) -> GpS
         return STATUS_INVALID_PARAMETER;
     };
     let mut g = entry.lock().unwrap_or_else(|e| e.into_inner());
+    if g.dc.is_some() {
+        return STATUS_OBJECT_BUSY;
+    }
     f(&mut g)
 }
 
-unsafe fn read_property<T>(
+pub(super) unsafe fn read_property<T>(
     h: Handle,
     out: *mut T,
     f: impl FnOnce(&GpGraphicsObj) -> T,
 ) -> GpStatus {
-    if out.is_null() {
+    if !crate::misc::gdi32::guest_buffer(out, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     with_graphics(h, |g| {
@@ -132,10 +149,10 @@ pub unsafe extern "win64" fn GdipGetPageScale(h: Handle, out: *mut f32) -> GpSta
     read_property(h, out, |g| g.page_scale)
 }
 pub(super) unsafe extern "win64" fn gdip_set_page_scale(h: Handle, scale: f32) -> GpStatus {
-    if !scale.is_finite() || scale <= 0.0 {
-        return STATUS_INVALID_PARAMETER;
-    }
     with_graphics(h, |g| {
+        if !scale.is_finite() || scale <= 0.0 {
+            return STATUS_INVALID_PARAMETER;
+        }
         g.page_scale = scale;
         STATUS_OK
     })
@@ -145,10 +162,10 @@ pub unsafe extern "win64" fn GdipGetPageUnit(h: Handle, out: *mut u32) -> GpStat
     read_property(h, out, |g| g.page_unit)
 }
 pub unsafe extern "win64" fn GdipSetPageUnit(h: Handle, unit: u32) -> GpStatus {
-    if !(1..=6).contains(&unit) {
-        return STATUS_INVALID_PARAMETER;
-    }
     with_graphics(h, |g| {
+        if !(1..=6).contains(&unit) {
+            return STATUS_INVALID_PARAMETER;
+        }
         g.page_unit = unit;
         STATUS_OK
     })
@@ -428,6 +445,7 @@ pub unsafe extern "win64" fn GdipFlush(h: Handle, _intention: u32) -> GpStatus {
     with_graphics(h, |g| {
         match &g.target {
             GraphicsTarget::Image(img) => drop(img.lock().unwrap_or_else(|e| e.into_inner())),
+            GraphicsTarget::Recording(r) => drop(r.lock().unwrap_or_else(|e| e.into_inner())),
             GraphicsTarget::Hdc(dc) => {
                 if crate::misc::gdi32::GetObjectType(*dc) == 0 {
                     return STATUS_INVALID_PARAMETER;

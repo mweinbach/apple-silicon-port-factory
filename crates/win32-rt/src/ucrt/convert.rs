@@ -2,7 +2,7 @@
 //! conversion (`mbstowcs` & co., following the CRT locale code page) and
 //! `<stdlib.h>` utilities (qsort, bsearch, rand).
 
-// Numeric, multibyte, and linear search behavior adapted from Wine 12.0-rc2,
+// Numeric, multibyte, and array utility behavior adapted from Wine 12.0-rc2,
 // dlls/msvcrt/{string,wcs,mbcs,misc}.c and dlls/ucrtbase/ucrtbase.spec.
 // Copyright 1996,1998 Marcus Meissner, 1996 Jukka Iivonen, 1997,2000 Uwe Bonnes,
 // 1999 Alexandre Julliard, 2000 Jon Griffiths. LGPL-2.1-or-later.
@@ -21,7 +21,7 @@ fn is_space(c: u32) -> bool {
 }
 
 /// Returns (magnitude, negative, units consumed (0 = no conversion), overflowed u64).
-unsafe fn scan_int(get: &dyn Fn(usize) -> u32, mut base: u32) -> (u64, bool, usize, bool) {
+unsafe fn scan_int(get: &dyn Fn(usize) -> u32, mut base: u32, legacy: bool) -> (u64, bool, usize, bool) {
     let mut i = 0;
     while is_space(get(i)) {
         i += 1;
@@ -43,7 +43,11 @@ unsafe fn scan_int(get: &dyn Fn(usize) -> u32, mut base: u32) -> (u64, bool, usi
             _ => None,
         }
     };
-    if (base == 0 || base == 16) && get(i) == 0x30 && (get(i + 1) | 0x20) == 0x78 && digit(get(i + 2)).is_some_and(|d| d < 16) {
+    // Older CRTs consume a hex prefix before testing for a digit. A
+    // prefix with no digits is then no conversion, even for "-0x".
+    if (base == 0 || base == 16) && get(i) == 0x30 && (get(i + 1) | 0x20) == 0x78
+        && (legacy || digit(get(i + 2)).is_some_and(|d| d < 16))
+    {
         i += 2;
         base = 16;
     } else if base == 0 {
@@ -109,7 +113,7 @@ unsafe fn narrow_space(c: u8, locale: *mut c_void) -> u32 {
     }
 }
 
-unsafe fn narrow_int(c: u8, locale: *mut c_void) -> u32 {
+pub(crate) unsafe fn narrow_int(c: u8, locale: *mut c_void) -> u32 {
     if c.is_ascii_uppercase() {
         super::string::_tolower_l(c.into(), locale) as u32
     } else {
@@ -117,12 +121,12 @@ unsafe fn narrow_int(c: u8, locale: *mut c_void) -> u32 {
     }
 }
 
-unsafe fn wide_int(c: u16, _locale: *mut c_void) -> u32 {
+pub(crate) unsafe fn wide_int(c: u16, _locale: *mut c_void) -> u32 {
     // Like _iswspace_l, the Windows wide classification is locale independent.
     wide_numeric_unit(c)
 }
 
-unsafe fn parse_integer<T: Copy>(
+pub(crate) unsafe fn parse_integer<T: Copy>(
     src: *const T,
     end: *mut *const T,
     base: i32,
@@ -130,24 +134,27 @@ unsafe fn parse_integer<T: Copy>(
     signed: bool,
     max: u64,
     name: &'static str,
+    legacy: Option<fn(&str)>,
 ) -> u64 {
     if src.is_null() || (base != 0 && !(2..=36).contains(&base)) {
-        if !end.is_null() {
+        // Wine msvcrt/{string,wcs}.c validates before initializing endptr.
+        if legacy.is_none() && !end.is_null() {
             end.write_unaligned(src);
         }
         errno::set(EINVAL);
-        invalid_parameter(name);
+        legacy.unwrap_or(invalid_parameter)(name);
         return 0;
     }
     let (magnitude, negative, used, overflow) =
-        scan_int(&|i| get(src.add(i).read_unaligned()), base as u32);
+        scan_int(&|i| get(src.add(i).read_unaligned()), base as u32, legacy.is_some());
     if !end.is_null() {
         end.write_unaligned(src.add(used));
     }
     let limit = max + u64::from(signed && negative);
     if overflow || magnitude > limit {
         errno::set(ERANGE);
-        return if signed && negative { limit.wrapping_neg() } else { max };
+        // Wine's legacy unsigned parsers negate even a saturated maximum.
+        return if negative && (signed || legacy.is_some()) { limit.wrapping_neg() } else { max };
     }
     if negative { magnitude.wrapping_neg() } else { magnitude }
 }
@@ -161,7 +168,7 @@ macro_rules! strto {
             s: *const $unit, end: *mut *const $unit, base: i32, locale: *mut c_void,
         ) -> $result {
             parse_integer(s, end, base, |c| $get(c, locale), <$result>::MIN != 0,
-                          <$result>::MAX as u64, stringify!($localized)) as $result
+                          <$result>::MAX as u64, stringify!($localized), None) as $result
         }
     };
 }
@@ -577,16 +584,44 @@ atof_into!(_atoflt, _atoflt_l, f32);
 // Validate the radix before any division, including for the legacy APIs.
 // Keep all digits on the stack. At most 64 binary digits or 20 signed decimal
 // characters are required for any Win64 integer.
-unsafe fn write_integer<T: From<u8>>(
-    mut magnitude: u64, negative: bool, buf: *mut T, size: usize, radix: i32, name: &'static str,
-) -> i32 {
-    if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
-        if !buf.is_null() && size != 0 {
-            buf.write_unaligned(T::from(0));
+#[derive(Clone, Copy)]
+pub(crate) enum IntegerOutput {
+    Ucrt,
+    Legacy(fn(&str)),
+    // Wine _ultoa_s and _ultow_s report errno alone, and _ui64to*_s
+    // rejects short buffers with EINVAL before writing any digits.
+    LegacyUnsignedLong,
+    LegacyUnsigned64(fn(&str)),
+}
+
+impl IntegerOutput {
+    fn error(self, name: &str, code: i32) -> i32 {
+        errno::set(code);
+        match self {
+            Self::Ucrt => invalid_parameter(name),
+            Self::Legacy(f) | Self::LegacyUnsigned64(f) => f(name),
+            Self::LegacyUnsignedLong => {}
         }
-        errno::set(EINVAL);
-        invalid_parameter(name);
-        return EINVAL;
+        code
+    }
+}
+
+pub(crate) unsafe fn write_integer<T: From<u8>>(
+    mut magnitude: u64, negative: bool, buf: *mut T, size: usize, radix: i32, name: &'static str,
+    policy: IntegerOutput,
+) -> i32 {
+    if buf.is_null() || size == 0 {
+        return policy.error(name, EINVAL);
+    }
+    let sign = usize::from(negative);
+    if matches!(policy, IntegerOutput::Ucrt) && size <= 1 + sign {
+        // UCRT convert/xtoa.cpp checks the minimum size before the radix.
+        buf.write_unaligned(T::from(0));
+        return policy.error(name, ERANGE);
+    }
+    if !(2..=36).contains(&radix) {
+        buf.write_unaligned(T::from(0));
+        return policy.error(name, EINVAL);
     }
     let mut digits = [0u8; 64];
     let mut len = 0;
@@ -604,10 +639,18 @@ unsafe fn write_integer<T: From<u8>>(
         len += 1;
     }
     if len >= size {
+        if matches!(policy, IntegerOutput::LegacyUnsigned64(_)) {
+            return policy.error(name, EINVAL);
+        }
+        // The conversion builds digits least significant first and clears
+        // just the first character on overflow. Preserve the observable tail
+        // and stay inside the provided span, including a one-byte buffer.
+        // Wine dlls/msvcrt/tests/string.c test__itoa_s covers both signs.
+        for i in 1..size {
+            buf.add(i).write_unaligned(T::from(digits[i - sign]));
+        }
         buf.write_unaligned(T::from(0));
-        errno::set(ERANGE);
-        invalid_parameter(name);
-        return ERANGE;
+        return policy.error(name, ERANGE);
     }
     for (i, &digit) in digits[..len].iter().rev().enumerate() {
         buf.add(i).write_unaligned(T::from(digit));
@@ -624,7 +667,7 @@ macro_rules! integer_output {
         pub unsafe extern "win64" fn $secure(v: $value, buf: *mut $unit, size: usize, radix: i32) -> i32 {
             let negative = radix == 10 && (v as i128) < 0;
             let magnitude = if negative { (v as i64).unsigned_abs() } else { v as $unsigned as u64 };
-            write_integer(magnitude, negative, buf, size, radix, stringify!($secure))
+            write_integer(magnitude, negative, buf, size, radix, stringify!($secure), IntegerOutput::Ucrt)
         }
     };
 }
@@ -720,7 +763,7 @@ pub(super) fn wc_encode(c: u16) -> Result<Vec<u8>, ()> {
     wc_encode_cp(mb_cp(), c)
 }
 
-pub(super) fn wc_encode_slice_cp(cp: u32, units: &[u16]) -> Result<Vec<u8>, ()> {
+pub(crate) fn wc_encode_slice_cp(cp: u32, units: &[u16]) -> Result<Vec<u8>, ()> {
     if units.is_empty() {
         return Ok(Vec::new());
     }
@@ -944,80 +987,7 @@ pub unsafe extern "win64" fn mbstowcs_s(ret: *mut usize, dst: *mut u16, sz: usiz
 pub unsafe extern "win64" fn _mbstowcs_s_l(
     ret: *mut usize, dst: *mut u16, sz: usize, src: *const u8, count: usize, l: *mut c_void,
 ) -> i32 {
-    let cp = locale_obj_cp(l);
-    if !ret.is_null() { ret.write_unaligned(0); }
-    if src.is_null() || (dst.is_null() && sz != 0) || (!dst.is_null() && sz == 0) {
-        errno::set(EINVAL);
-        invalid_parameter("mbstowcs_s");
-        return EINVAL;
-    }
-    let bytes = crate::strings::cstr_slice(src);
-    if cp == 0 || (cp == 65001 && bytes.is_ascii()) {
-        let need = bytes.len();
-        if dst.is_null() {
-            if !ret.is_null() {
-                std::ptr::write_unaligned(ret, need + 1);
-            }
-            return 0;
-        }
-        let want = if count == TRUNCATE { need.min(sz - 1) } else { need.min(count) };
-        if want + 1 > sz {
-            std::ptr::write_unaligned(dst, 0);
-            errno::set(super::errno::ERANGE);
-            invalid_parameter("mbstowcs_s");
-            return super::errno::ERANGE;
-        }
-        for (i, &b) in bytes[..want].iter().enumerate() {
-            std::ptr::write_unaligned(dst.add(i), b as u16);
-        }
-        std::ptr::write_unaligned(dst.add(want), 0);
-        if !ret.is_null() {
-            std::ptr::write_unaligned(ret, want + 1);
-        }
-        if count == TRUNCATE && need > want {
-            return super::errno::STRUNCATE;
-        }
-        return 0;
-    }
-    let need = mbs_to_wcs(std::ptr::null_mut(), src, 0, cp);
-    if need == usize::MAX {
-        if !dst.is_null() {
-            std::ptr::write_unaligned(dst, 0);
-        }
-        return EILSEQ;
-    }
-    if dst.is_null() {
-        if !ret.is_null() {
-            std::ptr::write_unaligned(ret, need + 1);
-        }
-        return 0;
-    }
-    let want = if count == TRUNCATE { need.min(sz - 1) } else { need.min(count) };
-    if want + 1 > sz {
-        std::ptr::write_unaligned(dst, 0);
-        errno::set(super::errno::ERANGE);
-        invalid_parameter("mbstowcs_s");
-        return super::errno::ERANGE;
-    }
-    let n = mbs_to_wcs(dst, src, want, cp);
-    if n == usize::MAX {
-        dst.write_unaligned(0);
-        return EILSEQ;
-    }
-    // Never leave a high surrogate as the last unit of a truncated result.
-    let n = if n != 0 && (0xd800..=0xdbff).contains(&dst.add(n - 1).read_unaligned()) {
-        n - 1
-    } else {
-        n
-    };
-    std::ptr::write_unaligned(dst.add(n), 0);
-    if !ret.is_null() {
-        std::ptr::write_unaligned(ret, n + 1);
-    }
-    if count == TRUNCATE && need > want {
-        return super::errno::STRUNCATE;
-    }
-    0
+    secure_convert(ret, dst, sz, src, count, l, None, "mbstowcs_s", mbsrtowcs_cp)
 }
 
 pub unsafe extern "win64" fn wcstombs_s(ret: *mut usize, dst: *mut u8, sz: usize, src: *const u16, count: usize) -> i32 {
@@ -1027,43 +997,52 @@ pub unsafe extern "win64" fn wcstombs_s(ret: *mut usize, dst: *mut u8, sz: usize
 pub unsafe extern "win64" fn _wcstombs_s_l(
     ret: *mut usize, dst: *mut u8, sz: usize, src: *const u16, count: usize, l: *mut c_void,
 ) -> i32 {
-    let cp = locale_obj_cp(l);
+    secure_convert(ret, dst, sz, src, count, l, None, "wcstombs_s", wcsrtombs_cp)
+}
+
+// A finite output limit does not require a terminating source character.
+// Share the restartable one-character decoders so bounded callers never
+// scan beyond the final complete unit or split a multibyte character.
+pub(crate) unsafe fn secure_convert<I: From<u8> + PartialEq, O: From<u8>>(
+    ret: *mut usize, dst: *mut O, size: usize, src: *const I, count: usize, locale: *mut c_void,
+    legacy: Option<fn(&str)>, name: &str,
+    convert: unsafe fn(*mut O, *mut *const I, usize, *mut u32, u32, Option<fn(&str)>) -> usize,
+) -> i32 {
+    let invalid = legacy.unwrap_or(invalid_parameter);
+    if dst.is_null() != (size == 0) {
+        return invalid_argument(name, invalid);
+    }
+    if !dst.is_null() { dst.write_unaligned(O::from(0)); }
     if !ret.is_null() { ret.write_unaligned(0); }
-    if src.is_null() || (dst.is_null() && sz != 0) || (!dst.is_null() && sz == 0) {
-        errno::set(EINVAL);
-        invalid_parameter("wcstombs_s");
-        return EINVAL;
-    }
-    let need = wcs_to_mbs(std::ptr::null_mut(), src, 0, cp);
-    if need == usize::MAX {
-        if !dst.is_null() {
-            *dst = 0;
-        }
-        return EILSEQ;
-    }
-    if dst.is_null() {
-        if !ret.is_null() {
-            std::ptr::write_unaligned(ret, need + 1);
-        }
+    if legacy.is_none() && !dst.is_null() && count == 0 {
+        // UCRT convert/{mbstowcs,wcstombs}.cpp skips source validation
+        // when the non-null destination is asked for no data.
+        if !ret.is_null() { ret.write_unaligned(1); }
         return 0;
     }
-    let want = if count == TRUNCATE { need.min(sz - 1) } else { need.min(count) };
-    if want + 1 > sz {
-        *dst = 0;
-        errno::set(super::errno::ERANGE);
-        invalid_parameter("wcstombs_s");
-        return super::errno::ERANGE;
+    let limit = count.min(size);
+    if src.is_null() || (legacy.is_none() && limit > i32::MAX as usize) {
+        return invalid_argument(name, invalid);
     }
-    let n = wcs_to_mbs(dst, src, want, cp);
-    if n == usize::MAX {
-        dst.write_unaligned(0);
+    let cp = locale_obj_cp(locale);
+    let mut next = src;
+    let capacity = if count == TRUNCATE { size.saturating_sub(1) } else { limit };
+    let used = convert(dst, &mut next, capacity, std::ptr::null_mut(), cp, legacy);
+    if used == usize::MAX {
+        if !dst.is_null() { dst.write_unaligned(O::from(0)); }
         return EILSEQ;
     }
-    *dst.add(n) = 0;
-    if !ret.is_null() {
-        std::ptr::write_unaligned(ret, n + 1);
+    if !dst.is_null() {
+        if used == size {
+            dst.write_unaligned(O::from(0));
+            errno::set(ERANGE);
+            invalid(name);
+            return ERANGE;
+        }
+        dst.add(used).write_unaligned(O::from(0));
     }
-    if count == TRUNCATE && need > want {
+    if !ret.is_null() { ret.write_unaligned(used + 1); }
+    if !dst.is_null() && count == TRUNCATE && !next.is_null() && next.read_unaligned() != I::from(0) {
         return super::errno::STRUNCATE;
     }
     0
@@ -1199,6 +1178,13 @@ pub unsafe extern "win64" fn wctomb_s(ret: *mut i32, d: *mut u8, sz: usize, c: u
 pub unsafe extern "win64" fn _wctomb_s_l(
     ret: *mut i32, d: *mut u8, sz: usize, c: u16, l: *mut c_void,
 ) -> i32 {
+    wctomb_checked(ret, d, sz, c, l, invalid_parameter)
+}
+
+pub(crate) unsafe fn wctomb_checked(
+    ret: *mut i32, d: *mut u8, sz: usize, c: u16, l: *mut c_void,
+    invalid: fn(&str),
+) -> i32 {
     if d.is_null() && sz != 0 {
         if !ret.is_null() { ret.write_unaligned(0); }
         return 0;
@@ -1206,7 +1192,7 @@ pub unsafe extern "win64" fn _wctomb_s_l(
     if !ret.is_null() { ret.write_unaligned(-1); }
     if sz > i32::MAX as usize {
         errno::set(EINVAL);
-        invalid_parameter("_wctomb_s_l");
+        invalid("_wctomb_s_l");
         return EINVAL;
     }
     let cp = locale_obj_cp(l);
@@ -1219,7 +1205,7 @@ pub unsafe extern "win64" fn _wctomb_s_l(
         if b.len() > sz {
             d.write_bytes(0, sz);
             errno::set(ERANGE);
-            invalid_parameter("_wctomb_s_l");
+            invalid("_wctomb_s_l");
             return ERANGE;
         }
         std::ptr::copy_nonoverlapping(b.as_ptr(), d, b.len());
@@ -1271,12 +1257,18 @@ pub unsafe extern "win64" fn mbsinit(st: *const u32) -> i32 {
 pub unsafe extern "win64" fn mbsrtowcs(
     dst: *mut u16, src: *mut *const u8, n: usize, st: *mut u32,
 ) -> usize {
+    mbsrtowcs_cp(dst, src, n, st, mb_cp(), None)
+}
+
+pub(crate) unsafe fn mbsrtowcs_cp(
+    dst: *mut u16, src: *mut *const u8, n: usize, st: *mut u32,
+    cp: u32, legacy: Option<fn(&str)>,
+) -> usize {
     if src.is_null() || src.read_unaligned().is_null() {
         errno::set(EINVAL);
-        invalid_parameter("mbsrtowcs");
+        legacy.unwrap_or(invalid_parameter)("mbsrtowcs");
         return usize::MAX;
     }
-    let cp = mb_cp();
     let mut p = src.read_unaligned();
     let mut done = 0;
     let mut state = if st.is_null() { 0 } else { st.read_unaligned() };
@@ -1287,6 +1279,12 @@ pub unsafe extern "win64" fn mbsrtowcs(
                 src.write_unaligned(std::ptr::null());
             }
             return done;
+        }
+        if state == 0 && (cp == 0 || (cp == 65001 && p.read().is_ascii())) {
+            if !dst.is_null() { dst.add(done).write_unaligned(u16::from(p.read())); }
+            p = p.add(1);
+            done += 1;
+            continue;
         }
         let Fragment::Complete(units, consumed) = decode_fragment(cp, p, 4, state) else {
             if !dst.is_null() { src.write_unaligned(p); }
@@ -1311,13 +1309,24 @@ pub unsafe extern "win64" fn mbsrtowcs(
 pub unsafe extern "win64" fn wcsrtombs(
     dst: *mut u8, src: *mut *const u16, n: usize, st: *mut u32,
 ) -> usize {
+    wcsrtombs_cp(dst, src, n, st, mb_cp(), None)
+}
+
+pub(crate) unsafe fn wcsrtombs_cp(
+    dst: *mut u8, src: *mut *const u16, n: usize, st: *mut u32,
+    cp: u32, legacy: Option<fn(&str)>,
+) -> usize {
     if src.is_null() || src.read_unaligned().is_null() {
         errno::set(EINVAL);
-        invalid_parameter("wcsrtombs");
+        legacy.unwrap_or(invalid_parameter)("wcsrtombs");
         return usize::MAX;
     }
-    let cp = mb_cp();
     let mut p = src.read_unaligned();
+    if legacy.is_some() && cp == 0 && dst.is_null() {
+        // Wine tests/string.c test__wcstombs_s_l counts C-locale units
+        // without checking representability until a write is requested.
+        return crate::strings::wcslen(p);
+    }
     let mut done = 0;
     if !st.is_null() && !dst.is_null() { st.write_unaligned(0); }
     while dst.is_null() || done < n {
@@ -1328,6 +1337,12 @@ pub unsafe extern "win64" fn wcsrtombs(
                 src.write_unaligned(std::ptr::null());
             }
             return done;
+        }
+        if (cp == 0 && c <= 0xff) || (cp == 65001 && c < 0x80) {
+            if !dst.is_null() { dst.add(done).write(c as u8); }
+            p = p.add(1);
+            done += 1;
+            continue;
         }
         let pair = cp == 65001 && (0xd800..=0xdbff).contains(&c);
         let encoded = if pair {
@@ -1354,13 +1369,20 @@ pub unsafe extern "win64" fn wcsrtombs(
 pub unsafe extern "win64" fn mbsrtowcs_s(
     ret: *mut usize, dst: *mut u16, size: usize, src: *mut *const u8, count: usize, st: *mut u32,
 ) -> i32 {
+    mbsrtowcs_checked(ret, dst, size, src, count, st, None)
+}
+
+pub(crate) unsafe fn mbsrtowcs_checked(
+    ret: *mut usize, dst: *mut u16, size: usize, src: *mut *const u8, count: usize, st: *mut u32,
+    legacy: Option<fn(&str)>,
+) -> i32 {
     if !ret.is_null() { ret.write_unaligned(usize::MAX); }
     if dst.is_null() != (size == 0) {
         errno::set(EINVAL);
-        invalid_parameter("mbsrtowcs_s");
+        legacy.unwrap_or(invalid_parameter)("mbsrtowcs_s");
         return EINVAL;
     }
-    let converted = mbsrtowcs(dst, src, count.min(size), st);
+    let converted = mbsrtowcs_cp(dst, src, count.min(size), st, mb_cp(), legacy);
     if converted == usize::MAX {
         if !dst.is_null() { dst.write_unaligned(0); }
         return errno::get();
@@ -1377,14 +1399,21 @@ pub unsafe extern "win64" fn mbsrtowcs_s(
 pub unsafe extern "win64" fn wcsrtombs_s(
     ret: *mut usize, dst: *mut u8, size: usize, src: *mut *const u16, count: usize, st: *mut u32,
 ) -> i32 {
+    wcsrtombs_checked(ret, dst, size, src, count, st, None)
+}
+
+pub(crate) unsafe fn wcsrtombs_checked(
+    ret: *mut usize, dst: *mut u8, size: usize, src: *mut *const u16, count: usize, st: *mut u32,
+    legacy: Option<fn(&str)>,
+) -> i32 {
     if !ret.is_null() { ret.write_unaligned(0); }
     if dst.is_null() != (size == 0) {
         errno::set(EINVAL);
-        invalid_parameter("wcsrtombs_s");
+        legacy.unwrap_or(invalid_parameter)("wcsrtombs_s");
         return EINVAL;
     }
     let capacity = if count == TRUNCATE { size.saturating_sub(1) } else { count.min(size) };
-    let converted = wcsrtombs(dst, src, capacity, st);
+    let converted = wcsrtombs_cp(dst, src, capacity, st, mb_cp(), legacy);
     if converted == usize::MAX {
         if !dst.is_null() { dst.write(0); }
         return errno::get();
@@ -1392,7 +1421,7 @@ pub unsafe extern "win64" fn wcsrtombs_s(
     if !dst.is_null() && converted >= size {
         dst.write(0);
         errno::set(ERANGE);
-        invalid_parameter("wcsrtombs_s");
+        legacy.unwrap_or(invalid_parameter)("wcsrtombs_s");
         return ERANGE;
     }
     if !ret.is_null() { ret.write_unaligned(converted + 1); }
@@ -1411,43 +1440,62 @@ pub unsafe extern "win64" fn wcsrtombs_s(
 // Utility
 // ---------------------------------------------------------------------------
 
-// The linear-search family uses 32-bit element counts and widths even on
-// Win64. Snapshot the length before entering guest code. A secure comparator
+// The CRTs share search and sort implementations but keep different invalid
+// parameter handlers. Dispatch before returning an error to a continuing caller.
+fn invalid_argument(name: &str, invalid: fn(&str)) -> i32 {
+    errno::set(EINVAL);
+    invalid(name);
+    EINVAL
+}
+
+fn checked_span(base: *const u8, count: usize, width: usize) -> Option<usize> {
+    let bytes = count.checked_mul(width)?;
+    (bytes <= isize::MAX as usize && (base as usize).checked_add(bytes).is_some()).then_some(bytes)
+}
+
+fn checked_array(
+    name: &str, base: *const u8, count: usize, width: usize, compare: usize, invalid: fn(&str),
+) -> Option<usize> {
+    if (base.is_null() && count != 0) || width == 0 || compare == 0 {
+        invalid_argument(name, invalid);
+        return None;
+    }
+    let span = checked_span(base, count, width);
+    if span.is_none() {
+        errno::set(ERANGE);
+    }
+    span
+}
+
+// search.h and sec_api/search_s.h keep counts at 32 bits on Win64, but
+// the secure forms take size_t for the element width. A secure comparator
 // receives its context in RCX, including when that context is NULL.
-unsafe fn linear_search(
+pub(crate) unsafe fn linear_search(
     key: *const u8,
     base: *const u8,
     count: *mut u32,
-    width: u32,
+    width: usize,
     compare: usize,
     context: Option<*mut c_void>,
     append: bool,
+    invalid: fn(&str),
 ) -> *mut u8 {
-    if key.is_null() || count.is_null() || width == 0 || compare == 0 {
-        errno::set(EINVAL);
-        if context.is_some() {
-            invalid_parameter("_lfind_s");
-        }
+    let name = match (append, context.is_some()) {
+        (false, false) => "_lfind",
+        (false, true) => "_lfind_s",
+        (true, false) => "_lsearch",
+        (true, true) => "_lsearch_s",
+    };
+    if key.is_null() || count.is_null() || (append && base.is_null()) {
+        invalid_argument(name, invalid);
         return std::ptr::null_mut();
     }
     let n = count.read_unaligned();
-    if base.is_null() {
-        if append || n != 0 {
-            errno::set(EINVAL);
-            if context.is_some() {
-                invalid_parameter("_lfind_s");
-            }
-        }
+    let Some(bytes) = checked_array(name, base, n as usize, width, compare, invalid) else {
         return std::ptr::null_mut();
-    }
-    let stride = width as usize;
-    let bytes = n as usize * stride;
-    if bytes > isize::MAX as usize || (base as usize).checked_add(bytes).is_none() {
-        errno::set(ERANGE);
-        return std::ptr::null_mut();
-    }
+    };
     for i in 0..n as usize {
-        let slot = base.add(i * stride);
+        let slot = base.add(i * width);
         let r = match context {
             Some(ctx) => crate::call_guest8(compare, ctx as u64, key as u64, slot as u64, 0, 0, 0, 0, 0),
             None => crate::call_guest8(compare, key as u64, slot as u64, 0, 0, 0, 0, 0, 0),
@@ -1459,13 +1507,15 @@ unsafe fn linear_search(
     if !append {
         return std::ptr::null_mut();
     }
-    let slot = base.add(bytes).cast_mut();
-    if n == u32::MAX || (slot as usize).checked_add(stride).is_none() {
+    if n == u32::MAX || checked_span(base, n as usize + 1, width).is_none()
+        || checked_span(key, 1, width).is_none()
+    {
         errno::set(ERANGE);
         return std::ptr::null_mut();
     }
-    // As in _lsearch, the caller owns storage for the extra element.
-    std::ptr::copy(key, slot, stride);
+    let slot = base.add(bytes).cast_mut();
+    // The caller owns storage for the extra element.
+    std::ptr::copy(key, slot, width);
     count.write_unaligned(n + 1);
     slot
 }
@@ -1473,74 +1523,78 @@ unsafe fn linear_search(
 pub unsafe extern "win64" fn _lfind(
     key: *const u8, base: *const u8, count: *mut u32, width: u32, compare: usize,
 ) -> *mut u8 {
-    linear_search(key, base, count, width, compare, None, false)
+    linear_search(key, base, count, width as usize, compare, None, false, invalid_parameter)
 }
 
 pub unsafe extern "win64" fn _lfind_s(
-    key: *const u8, base: *const u8, count: *mut u32, width: u32, compare: usize, ctx: *mut c_void,
+    key: *const u8, base: *const u8, count: *mut u32, width: usize, compare: usize, ctx: *mut c_void,
 ) -> *mut u8 {
-    linear_search(key, base, count, width, compare, Some(ctx), false)
+    linear_search(key, base, count, width, compare, Some(ctx), false, invalid_parameter)
 }
 
 pub unsafe extern "win64" fn _lsearch(
     key: *const u8, base: *mut u8, count: *mut u32, width: u32, compare: usize,
 ) -> *mut u8 {
-    linear_search(key, base, count, width, compare, None, true)
+    linear_search(key, base, count, width as usize, compare, None, true, invalid_parameter)
 }
 
-type Cmp = unsafe extern "win64" fn(*const c_void, *const c_void) -> i32;
-type CmpS = unsafe extern "win64" fn(*mut c_void, *const c_void, *const c_void) -> i32;
+pub unsafe extern "win64" fn _lsearch_s(
+    key: *const u8, base: *mut u8, count: *mut u32, width: usize, compare: usize, ctx: *mut c_void,
+) -> *mut u8 {
+    linear_search(key, base, count, width, compare, Some(ctx), true, invalid_parameter)
+}
 
-unsafe fn sort_with(base: *mut u8, n: usize, w: usize, cmp: &mut dyn FnMut(*const c_void, *const c_void) -> i32) {
-    if n < 2 || w == 0 {
+// Win64 function addresses are guest integers. They may be null at entry,
+// and only call_guest8 can dispatch a valid comparator. NTDLL already has
+// the in-place CRT partitioning, tie order and lower-midpoint search. Keep
+// its errno-free behavior separate from the validation required by UCRT.
+pub(crate) unsafe fn sort_with(
+    base: *mut c_void, n: usize, width: usize, compare: usize, context: Option<*mut c_void>, invalid: fn(&str),
+) {
+    let name = if context.is_some() { "qsort_s" } else { "qsort" };
+    if checked_array(name, base.cast(), n, width, compare, invalid).is_none() {
         return;
     }
-    // Sort an index permutation, then apply it (elements may be any size).
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&a, &b| cmp(base.add(a * w) as _, base.add(b * w) as _).cmp(&0));
-    let tmp = std::slice::from_raw_parts(base, n * w).to_vec();
-    for (dst, &src) in idx.iter().enumerate() {
-        std::ptr::copy_nonoverlapping(tmp.as_ptr().add(src * w), base.add(dst * w), w);
+    match context {
+        Some(ctx) => crate::ntdll::qsort_s(base, n, width, compare, ctx),
+        None => crate::ntdll::qsort(base, n, width, compare),
     }
 }
 
-pub unsafe extern "win64" fn qsort(base: *mut c_void, n: usize, w: usize, cmp: Cmp) {
-    sort_with(base as *mut u8, n, w, &mut |a, b| crate::call_guest8(cmp as usize, a as u64, b as u64, 0, 0, 0, 0, 0, 0) as i32);
+pub unsafe extern "win64" fn qsort(base: *mut c_void, n: usize, width: usize, compare: usize) {
+    sort_with(base, n, width, compare, None, invalid_parameter);
 }
-pub unsafe extern "win64" fn qsort_s(base: *mut c_void, n: usize, w: usize, cmp: CmpS, ctx: *mut c_void) {
-    sort_with(base as *mut u8, n, w, &mut |a, b| crate::call_guest8(cmp as usize, ctx as u64, a as u64, b as u64, 0, 0, 0, 0, 0) as i32);
+pub unsafe extern "win64" fn qsort_s(
+    base: *mut c_void, n: usize, width: usize, compare: usize, ctx: *mut c_void,
+) {
+    sort_with(base, n, width, compare, Some(ctx), invalid_parameter);
 }
-pub unsafe extern "win64" fn bsearch(key: *const c_void, base: *const c_void, n: usize, w: usize, cmp: Cmp) -> *mut c_void {
-    let (mut lo, mut hi) = (0usize, n);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let p = (base as *const u8).add(mid * w);
-        let r = crate::call_guest8(cmp as usize, key as u64, p as u64, 0, 0, 0, 0, 0, 0) as i32;
-        if r == 0 {
-            return p as *mut c_void;
-        } else if r < 0 {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
+
+pub(crate) unsafe fn binary_search(
+    key: *const c_void, base: *const c_void, n: usize, width: usize, compare: usize,
+    context: Option<*mut c_void>, invalid: fn(&str),
+) -> *mut c_void {
+    let name = if context.is_some() { "bsearch_s" } else { "bsearch" };
+    if checked_array(name, base.cast(), n, width, compare, invalid).is_none() {
+        return std::ptr::null_mut();
     }
-    std::ptr::null_mut()
-}
-pub unsafe extern "win64" fn bsearch_s(key: *const c_void, base: *const c_void, n: usize, w: usize, cmp: CmpS, ctx: *mut c_void) -> *mut c_void {
-    let (mut lo, mut hi) = (0usize, n);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let p = (base as *const u8).add(mid * w);
-        let r = crate::call_guest8(cmp as usize, ctx as u64, key as u64, p as u64, 0, 0, 0, 0, 0) as i32;
-        if r == 0 {
-            return p as *mut c_void;
-        } else if r < 0 {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
+    // As in Wine and the UCRT, only the comparator interprets the key.
+    // Existing callers may use a null key as an opaque comparison value.
+    match context {
+        Some(ctx) => crate::ntdll::bsearch_s(key, base, n, width, compare, ctx),
+        None => crate::ntdll::bsearch(key, base, n, width, compare),
     }
-    std::ptr::null_mut()
+}
+
+pub unsafe extern "win64" fn bsearch(
+    key: *const c_void, base: *const c_void, n: usize, width: usize, compare: usize,
+) -> *mut c_void {
+    binary_search(key, base, n, width, compare, None, invalid_parameter)
+}
+pub unsafe extern "win64" fn bsearch_s(
+    key: *const c_void, base: *const c_void, n: usize, width: usize, compare: usize, ctx: *mut c_void,
+) -> *mut c_void {
+    binary_search(key, base, n, width, compare, Some(ctx), invalid_parameter)
 }
 
 thread_local! {
@@ -1558,15 +1612,17 @@ pub unsafe extern "win64" fn rand() -> i32 {
 pub unsafe extern "win64" fn srand(seed: u32) {
     RAND_NEXT.with(|s| s.set(seed));
 }
-pub unsafe extern "win64" fn rand_s(out: *mut u32) -> i32 {
+pub(crate) unsafe fn rand_s_with(out: *mut u32, invalid: fn(&str)) -> i32 {
     if out.is_null() {
-        errno::set(EINVAL);
-        return EINVAL;
+        return invalid_argument("rand_s", invalid);
     }
-    if !crate::det_entropy::fill(out as *mut u8, 4) {
-        *out = libc::arc4random();
+    if !crate::det_entropy::fill(out.cast(), 4) {
+        out.write_unaligned(libc::arc4random());
     }
     0
+}
+pub unsafe extern "win64" fn rand_s(out: *mut u32) -> i32 {
+    rand_s_with(out, invalid_parameter)
 }
 
 pub unsafe extern "win64" fn abs(v: i32) -> i32 {
@@ -1584,19 +1640,52 @@ pub unsafe extern "win64" fn _abs64(v: i64) -> i64 {
 pub unsafe extern "win64" fn imaxabs(v: i64) -> i64 {
     v.wrapping_abs()
 }
-/// `div_t div(int, int)`: 8-byte struct returned in RAX.
+// The x86 IDIV fault covers both zero divisors and a quotient too large for
+// its register. Windows NT distinguishes those two cases (Raymond Chen,
+// The Old New Thing, 2014-10-02). The builtin has no instruction to retry:
+// use the same catchable exception path as other native-backed exports,
+// whose continuation is the guest return site. A successful dispatch never
+// returns here. Native callers have no guest context, so the dispatcher
+// warns and we report a domain error without touching a hidden result.
+#[cold]
+unsafe fn divide_fault(host: usize, name: &str, zero: bool) {
+    const STATUS_INTEGER_OVERFLOW: u32 = 0xc000_0095;
+    let code = if zero {
+        crate::unwind::STATUS_INTEGER_DIVIDE_BY_ZERO
+    } else {
+        STATUS_INTEGER_OVERFLOW
+    };
+    crate::unwind::raise_export_exception(host, "ucrtbase.dll", name, code, &[]);
+    errno::set(errno::EDOM);
+}
+
+unsafe fn divide_int(host: usize, name: &str, a: i32, b: i32) -> u64 {
+    let Some(q) = a.checked_div(b) else {
+        divide_fault(host, name, b == 0);
+        return 0;
+    };
+    (q as u32 as u64) | (((a % b) as u32 as u64) << 32)
+}
+
+/// Both Win64 div_t and ldiv_t pack two signed 32-bit fields in RAX.
 pub unsafe extern "win64" fn div(a: i32, b: i32) -> u64 {
-    let q = a.wrapping_div(b);
-    let r = a.wrapping_rem(b);
-    (q as u32 as u64) | ((r as u32 as u64) << 32)
+    divide_int(div as *const () as usize, "div", a, b)
 }
 pub unsafe extern "win64" fn ldiv(a: i32, b: i32) -> u64 {
-    div(a, b)
+    divide_int(ldiv as *const () as usize, "ldiv", a, b)
 }
 /// `lldiv_t` (16 bytes) is returned via hidden pointer in RCX.
 pub unsafe extern "win64" fn lldiv(ret: *mut i64, a: i64, b: i64) -> *mut i64 {
-    ret.write_unaligned(a.wrapping_div(b));
-    ret.add(1).write_unaligned(a.wrapping_rem(b));
+    let Some(q) = a.checked_div(b) else {
+        divide_fault(lldiv as *const () as usize, "lldiv", b == 0);
+        return std::ptr::null_mut();
+    };
+    if ret.is_null() {
+        errno::set(EINVAL);
+        return std::ptr::null_mut();
+    }
+    ret.write_unaligned(q);
+    ret.add(1).write_unaligned(a % b);
     ret
 }
 // Both quotients and remainders are int64_t in the Win64 intmax_t ABI.
@@ -1634,6 +1723,188 @@ pub unsafe extern "win64" fn _byteswap_uint64(v: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn array_callbacks_preserve_secure_slots_and_windows_tie_order() {
+        unsafe fn value(p: u64) -> i32 {
+            if p == 0 { 0 } else { i32::from((p as *const u16).read_unaligned() % 1000) }
+        }
+        unsafe extern "win64" fn plain(a: u64, b: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+            (value(a) - value(b)) as u32 as u64
+        }
+        unsafe extern "win64" fn secure(ctx: u64, a: u64, b: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+            if ctx == 0 {
+                return (value(b) - value(a)) as u32 as u64;
+            }
+            let calls = ctx as *mut u32;
+            calls.write_unaligned(calls.read_unaligned() + 1);
+            (value(a) - value(b)) as u32 as u64
+        }
+        unsafe {
+            type P = *mut c_void;
+            type C = *const c_void;
+            let sort: unsafe extern "win64" fn(P, usize, usize, usize) =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "qsort").unwrap());
+            let sort_s: unsafe extern "win64" fn(P, usize, usize, usize, P) =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "qsort_s").unwrap());
+            let find: unsafe extern "win64" fn(C, C, usize, usize, usize) -> P =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "bsearch").unwrap());
+            let find_s: unsafe extern "win64" fn(C, C, usize, usize, usize, P) -> P =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "bsearch_s").unwrap());
+            let mut storage = [0xccu8; 20];
+            let items = storage.as_mut_ptr().add(1).cast::<u16>();
+            let base = items.cast();
+            let cmp = plain as *const () as usize;
+            let cmp_s = secure as *const () as usize;
+            // Wine dlls/msvcrt/tests/misc.c exercises the two distinct records with key 3.
+            for (i, item) in [1003, 2007, 3006, 4005, 5004, 6003, 7002, 8001, 9000].into_iter().enumerate() {
+                items.add(i).write_unaligned(item);
+            }
+            sort(base, 9, 2, cmp);
+            for (i, item) in [9000, 8001, 7002, 6003, 1003, 5004, 4005, 3006, 2007].into_iter().enumerate() {
+                assert_eq!(items.add(i).read_unaligned(), item);
+            }
+            // A null key is passed to the comparator, which treats it as zero.
+            assert_eq!(find(std::ptr::null(), base, 9, 2, cmp), base);
+            let mut calls = 0u32;
+            let ctx = (&mut calls as *mut u32).cast();
+            let key = 3u16;
+            let key = (&key as *const u16).cast();
+            assert_eq!(find_s(key, base, 8, 2, cmp_s, ctx), items.add(3).cast());
+            assert_eq!(calls, 1);
+            sort_s(base, 8, 2, cmp_s, ctx);
+            assert_eq!(calls, 29);
+            sort_s(base, 9, 2, cmp_s, std::ptr::null_mut());
+            assert_eq!(items.read_unaligned(), 2007);
+            assert_eq!(items.add(8).read_unaligned(), 9000);
+            let found = find_s(key, base, 9, 2, cmp_s, std::ptr::null_mut());
+            assert_eq!(value(found as u64), 3);
+            assert_eq!((storage[0], storage[19]), (0xcc, 0xcc));
+        }
+    }
+
+    #[test]
+    fn invalid_array_and_random_arguments_dispatch_before_guest_access() {
+        use crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler as set_handler;
+        use std::cell::Cell;
+        use std::ptr::null_mut;
+        thread_local! {
+            static INVALID: Cell<u32> = const { Cell::new(0) };
+            static COMPARED: Cell<u32> = const { Cell::new(0) };
+        }
+        unsafe extern "win64" fn invalid(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+            INVALID.set(INVALID.get() + 1);
+            0
+        }
+        unsafe extern "win64" fn compare(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+            COMPARED.set(COMPARED.get() + 1);
+            0
+        }
+        struct Restore(usize, i32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe { set_handler(self.0); }
+                errno::set(self.1);
+            }
+        }
+        unsafe {
+            INVALID.set(0);
+            COMPARED.set(0);
+            let _restore = Restore(set_handler(invalid as *const () as usize), errno::get());
+            let mut data = [7u8, 2, 5];
+            let base = data.as_mut_ptr().cast::<c_void>();
+            let cmp = compare as *const () as usize;
+            let mut n = 0;
+            errno::set(73);
+            qsort(null_mut(), 0, 1, cmp);
+            assert!(bsearch(base, null_mut(), 0, 1, cmp).is_null());
+            assert!(_lfind_s(base.cast(), null_mut(), &mut n, 1, cmp, null_mut()).is_null());
+            assert_eq!((errno::get(), INVALID.get()), (73, 0));
+            qsort(base, 3, 1, 0);
+            qsort_s(null_mut(), 3, 1, cmp, null_mut());
+            assert!(bsearch(base, base, 3, 0, cmp).is_null());
+            assert!(bsearch_s(base, base, 3, 1, 0, null_mut()).is_null());
+            assert_eq!((errno::get(), INVALID.get()), (EINVAL, 4));
+            assert!(_lfind(null_mut(), base.cast(), &mut n, 1, cmp).is_null());
+            assert!(_lsearch_s(base.cast(), null_mut(), &mut n, 1, cmp, null_mut()).is_null());
+            assert_eq!(rand_s(null_mut()), EINVAL);
+            assert_eq!((errno::get(), INVALID.get()), (EINVAL, 7));
+            // Reject multiplication, pointer-offset and address overflow before any comparison.
+            let last = (usize::MAX - 1) as *mut c_void;
+            for (p, count, width) in [(base, usize::MAX, 2), (base, 2, isize::MAX as usize), (last, 2, 1)] {
+                errno::set(73);
+                qsort_s(p, count, width, cmp, null_mut());
+                assert_eq!(errno::get(), ERANGE);
+                errno::set(73);
+                assert!(bsearch(base, p, count, width, cmp).is_null());
+                assert_eq!(errno::get(), ERANGE);
+            }
+            assert!(_lsearch(last.cast(), base.cast(), &mut n, 2, cmp).is_null());
+            assert_eq!((errno::get(), n, COMPARED.get(), INVALID.get()), (ERANGE, 0, 0, 7));
+            assert_eq!(data, [7, 2, 5]);
+        }
+    }
+
+    #[test]
+    fn rand_s_accepts_an_unaligned_word_and_leaves_the_lcg_untouched() {
+        unsafe {
+            let random: unsafe extern "win64" fn(*mut u32) -> i32 =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "rand_s").unwrap());
+            let mut storage = [0xabu8; 6];
+            let out = storage.as_mut_ptr().add(1).cast::<u32>();
+            let seed = RAND_NEXT.get();
+            let saved = errno::get();
+            assert_eq!(random(out), 0);
+            assert_eq!((storage[0], storage[5]), (0xab, 0xab));
+            crate::det_entropy::reset(7);
+            let rc = random(out);
+            crate::det_entropy::reset(0);
+            assert_eq!(rc, 0);
+            assert_eq!(out.read_unaligned(), 0x5932_0dd7);
+            assert_eq!((storage[0], storage[5]), (0xab, 0xab));
+            assert_eq!((RAND_NEXT.get(), errno::get()), (seed, saved));
+        }
+    }
+
+    #[test]
+    fn invalid_native_division_preserves_the_hidden_result_without_guest_context() {
+        unsafe {
+            let old = errno::get();
+            for f in [div, ldiv] {
+                for (a, b) in [(11, 0), (i32::MIN, -1)] {
+                    errno::set(0);
+                    assert_eq!(f(a, b), 0);
+                    assert_eq!(errno::get(), errno::EDOM);
+                }
+            }
+            for f in [lldiv, imaxdiv] {
+                let mut slot = [0xa5u8; 18];
+                let out = slot.as_mut_ptr().add(1).cast::<i64>();
+                for (a, b) in [(11, 0), (i64::MIN, -1)] {
+                    errno::set(0);
+                    assert!(f(out, a, b).is_null());
+                    assert_eq!(errno::get(), errno::EDOM);
+                    assert_eq!(slot, [0xa5; 18]);
+                }
+                assert!(f(std::ptr::null_mut(), 1, 2).is_null());
+                assert_eq!(errno::get(), EINVAL);
+                assert_eq!(f(out, i64::MIN, 1), out);
+                assert_eq!(out.read_unaligned(), i64::MIN);
+                assert_eq!(out.add(1).read_unaligned(), 0);
+                assert_eq!((slot[0], slot[17]), (0xa5, 0xa5));
+            }
+            errno::set(old);
+        }
+    }
+
+    #[test]
+    fn signed_division_packs_quotient_and_remainder_in_rax() {
+        unsafe {
+            assert_eq!(div(-17, 5), 0xffff_fffe_ffff_fffd);
+            assert_eq!(ldiv(17, -5), 0x0000_0002_ffff_fffd);
+            assert_eq!(div(i32::MIN, 1), 0x0000_0000_8000_0000);
+        }
+    }
+
     #[test]
     fn imaxdiv_returns_unaligned_sret_and_signed_remainder() {
         unsafe {
@@ -1727,12 +1998,13 @@ mod tests {
 
     #[test]
     fn linear_search_honors_callback_context_and_inserts_only_on_miss() {
-        unsafe extern "win64" fn cmp(key: *const u8, entry: *const u8) -> i32 {
-            i32::from(*key) - i32::from(*entry)
+        // Direct native tests enter through call_guest8's eight-integer fallback.
+        unsafe extern "win64" fn cmp(key: u64, entry: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+            (i32::from(*(key as *const u8)) - i32::from(*(entry as *const u8))) as u32 as u64
         }
-        unsafe extern "win64" fn cmp_ctx(ctx: *mut u8, key: *const u8, entry: *const u8) -> i32 {
-            *ctx += 1;
-            cmp(key, entry)
+        unsafe extern "win64" fn cmp_ctx(ctx: u64, key: u64, entry: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+            *(ctx as *mut u8) += 1;
+            cmp(key, entry, 0, 0, 0, 0, 0, 0)
         }
         unsafe {
             let mut count_bytes = [0xccu8; 6];
@@ -1752,6 +2024,24 @@ mod tests {
                                  (&mut calls as *mut u8).cast());
             assert_eq!(found, base.add(4));
             assert_eq!(calls, 3);
+            let search: unsafe extern "win64" fn(
+                *const u8, *mut u8, *mut u32, usize, usize, *mut c_void,
+            ) -> *mut u8 = std::mem::transmute(crate::lookup("ucrtbase.dll", "_lsearch_s").unwrap());
+            let cmp = cmp_ctx as *const () as usize;
+            let ctx = (&mut calls as *mut u8).cast();
+            count.write_unaligned(2);
+            storage[4] = 0;
+            storage[5] = 0;
+            assert_eq!(search(key.as_ptr(), base, count, 2, cmp, ctx), base.add(4));
+            assert_eq!(calls, 5);
+            assert_eq!(search(key.as_ptr(), base, count, 2, cmp, ctx), base.add(4));
+            assert_eq!((calls, count.read_unaligned()), (8, 3));
+            let saved = errno::get();
+            assert!(search(key.as_ptr(), base, count, usize::MAX, cmp, ctx).is_null());
+            assert_eq!(errno::get(), ERANGE);
+            errno::set(saved);
+            assert_eq!((calls, count.read_unaligned()), (8, 3));
+            assert_eq!(storage, [1, 10, 2, 20, 3, 30, 0xff]);
             assert_eq!((count_bytes[0], count_bytes[5]), (0xcc, 0xcc));
         }
     }
@@ -1938,11 +2228,16 @@ mod tests {
             assert_eq!(std::ptr::read_unaligned(unaligned_ret), 4);
             assert_eq!(&mb_buf[..4], b"hel\0");
 
-            // Non-null dst with sz == 0 must return EINVAL cleanly (no sz - 1 underflow).
+            // UCRT convert/{mbstowcs,wcstombs}.cpp validates the destination and
+            // capacity pair before resetting the result count or either buffer.
             let prev = crate::ucrt::runtime::_set_invalid_parameter_handler(noop_invalid_param as *const () as usize);
-            assert_eq!(mbstowcs_s(unaligned_ret, unaligned_w, 0, b"hi\0".as_ptr(), TRUNCATE), EINVAL);
-            assert_eq!(wcstombs_s(unaligned_ret, mb_buf.as_mut_ptr(), 0, unaligned_w, TRUNCATE), EINVAL);
+            unaligned_ret.write_unaligned(99);
+            let mb_error = mbstowcs_s(unaligned_ret, unaligned_w, 0, b"hi\0".as_ptr(), 2);
+            let mb_count = unaligned_ret.read_unaligned();
+            let wc_error = wcstombs_s(unaligned_ret, mb_buf.as_mut_ptr(), 0, unaligned_w, TRUNCATE);
             let _ = crate::ucrt::runtime::_set_invalid_parameter_handler(prev);
+            assert_eq!((mb_error, mb_count, unaligned_w.read_unaligned()), (EINVAL, 99, b'h' as u16));
+            assert_eq!((wc_error, unaligned_ret.read_unaligned(), mb_buf[0]), (EINVAL, 99, b'h'));
 
             // UTF-8 locale: ASCII fast path + non-ASCII + surrogate pair + EILSEQ invalid UTF-8.
             assert!(!crate::ucrt::locale::setlocale(2, b".UTF8\0".as_ptr()).is_null());

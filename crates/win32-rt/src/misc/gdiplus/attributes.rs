@@ -2,6 +2,8 @@
 //! Adapted from Wine 12.0-rc2 dlls/gdiplus/{imageattributes,graphics}.c.
 //! Copyright (C) 2007 Google (Evan Stade) and the Wine authors.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
+//! Threshold, identity and CMYK output are local implementations
+//! of the flat API declared by include/gdiplusflat.h and gdipluscolor.h.
 use super::*;
 use crate::misc::gdi32::guest_buffer;
 
@@ -37,11 +39,16 @@ impl ColorTransform {
 
 #[derive(Clone, Default)]
 struct Adjustment {
+    // SetToIdentity suppresses inherited adjustments. Reset restores inheritance.
+    ignore_defaults: bool,
     noop: Option<bool>,
     keys: Option<(u32, u32)>,
     remap: Option<Arc<HashMap<u32, u32>>>,
     matrix: Option<Arc<ColorTransform>>,
     gamma: Option<Arc<[u8; 256]>>,
+    threshold: Option<u8>,
+    output_channel: Option<u32>,
+    profile: Option<Arc<OutputProfile>>,
 }
 
 #[derive(Clone)]
@@ -51,10 +58,10 @@ struct Attributes {
     outside: u32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Effects {
     color: Adjustment,
-    wrap: u32,
+    pub(super) wrap: u32,
     outside: u32,
 }
 
@@ -83,6 +90,29 @@ impl Effects {
                 gamma[green as usize],
                 gamma[blue as usize],
             ]);
+        }
+        if let Some(threshold) = a.threshold {
+            let [alpha, red, green, blue] = color.to_be_bytes();
+            let binary = |v| if v >= threshold { 255 } else { 0 };
+            color = u32::from_be_bytes([alpha, binary(red), binary(green), binary(blue)]);
+        }
+        if let Some(channel) = a.output_channel {
+            // Without a profile use the same RGB -> CMYK conversion as windowscodecs
+            // and mscms. An ink separation is white at zero coverage and
+            // black at full coverage. Pure black is carried by K alone.
+            let [alpha, red, green, blue] = color.to_be_bytes();
+            let max = red.max(green).max(blue);
+            let gray = if let Some(profile) = &a.profile {
+                profile.gray([red, green, blue], channel as usize)
+            } else if channel == 3 {
+                max
+            } else if max == 0 {
+                255
+            } else {
+                let v = [red, green, blue][channel as usize] as u32;
+                ((v * 255 + max as u32 / 2) / max as u32) as u8
+            };
+            color = u32::from_be_bytes([alpha, gray, gray, gray]);
         }
         color
     }
@@ -139,16 +169,28 @@ pub(super) fn effects(h: *const c_void, kind: u32) -> Result<Option<Effects>, Gp
         .adjustments
         .get(kind as usize)
         .ok_or(STATUS_INVALID_PARAMETER)?;
-    let default = &a.adjustments[0];
+    let default = if setting.ignore_defaults {
+        setting
+    } else {
+        &a.adjustments[0]
+    };
     let color = if setting.noop.or(default.noop) == Some(true) {
         Adjustment::default()
     } else {
         Adjustment {
+            ignore_defaults: false,
             noop: None,
             keys: setting.keys.or(default.keys),
             remap: setting.remap.as_ref().or(default.remap.as_ref()).cloned(),
             matrix: setting.matrix.as_ref().or(default.matrix.as_ref()).cloned(),
             gamma: setting.gamma.as_ref().or(default.gamma.as_ref()).cloned(),
+            threshold: setting.threshold.or(default.threshold),
+            output_channel: setting.output_channel.or(default.output_channel),
+            profile: setting
+                .profile
+                .as_ref()
+                .or(default.profile.as_ref())
+                .cloned(),
         }
     };
     Ok(Some(Effects {
@@ -211,6 +253,267 @@ pub unsafe extern "win64" fn GdipDisposeImageAttributes(h: Handle) -> GpStatus {
 pub unsafe extern "win64" fn GdipResetImageAttributes(h: Handle, kind: u32) -> GpStatus {
     modify(h, kind, |a| *a = Adjustment::default())
 }
+pub unsafe extern "win64" fn GdipSetImageAttributesToIdentity(h: Handle, kind: u32) -> GpStatus {
+    modify(h, kind, |a| {
+        *a = Adjustment {
+            ignore_defaults: true,
+            ..Adjustment::default()
+        }
+    })
+}
+
+pub unsafe extern "win64" fn GdipSetImageAttributesOutputChannel(
+    h: Handle,
+    kind: u32,
+    on: BOOL,
+    channel: u32,
+) -> GpStatus {
+    if on != 0 && channel > 3 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    modify(h, kind, |a| a.output_channel = (on != 0).then_some(channel))
+}
+
+// Convert a CMYK ICC profile into an immutable sRGB-to-ink table once. Neither
+// palette adjustment nor rendering keeps borrowed profile data or calls into
+// CoreGraphics with an image or attribute-table lock held.
+struct OutputProfile {
+    shades: Vec<[f32; 4]>,
+}
+
+impl OutputProfile {
+    const EDGE: usize = 33;
+
+    fn gray(&self, rgb: [u8; 3], channel: usize) -> u8 {
+        const N: usize = OutputProfile::EDGE;
+        let xyz = rgb.map(|c| c as f32 * (N - 1) as f32 / 255.0);
+        let [x, y, z] = xyz.map(|v| (v as usize).min(N - 2));
+        let [dx, dy, dz] = [xyz[0] - x as f32, xyz[1] - y as f32, xyz[2] - z as f32];
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let row = |r, g| {
+            let i: usize = (r * N + g) * N + z;
+            lerp(self.shades[i][channel], self.shades[i + 1][channel], dz)
+        };
+        let plane = |r| lerp(row(r, y), row(r, y + 1), dy);
+        lerp(plane(x), plane(x + 1), dx).round() as u8
+    }
+
+    fn from_icc(data: &[u8]) -> Result<Self, GpStatus> {
+        // ICC.1:2022, sections 7.2 and 7.3. Check tag payloads against the
+        // declared profile length before sending guest bytes to a system CMM.
+        // Several tags may legitimately share one aligned payload.
+        if !crate::misc::mscms::is_valid_icc_profile(data) || &data[16..20] != b"CMYK" {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let number =
+            |bytes: &[u8]| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let size = number(data);
+        let count = number(&data[128..]);
+        // is_valid_icc_profile already bounds the complete tag directory.
+        let end = 132 + 12 * count;
+        if count == 0 || size < end || size > data.len() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        for tag in data[132..end].chunks_exact(12) {
+            let offset = number(&tag[4..]);
+            let len = number(&tag[8..]);
+            if offset < end
+                || offset % 4 != 0
+                || len < 8
+                || offset.checked_add(len).is_none_or(|n| n > size)
+            {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+        }
+        Self::from_cmyk(&data[..size])
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn from_cmyk(data: &[u8]) -> Result<Self, GpStatus> {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFDataCreate(alloc: *const c_void, bytes: *const u8, len: isize) -> *const c_void;
+            fn CFRelease(value: *const c_void);
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGColorSpaceCreateWithICCData(data: *const c_void) -> *const c_void;
+            fn CGColorSpaceGetModel(space: *const c_void) -> i32;
+            fn CGColorCreateSRGB(r: f64, g: f64, b: f64, alpha: f64) -> *const c_void;
+            fn CGColorCreateCopyByMatchingToColorSpace(
+                space: *const c_void,
+                intent: i32,
+                color: *const c_void,
+                options: *const c_void,
+            ) -> *const c_void;
+            fn CGColorGetNumberOfComponents(color: *const c_void) -> usize;
+            fn CGColorGetComponents(color: *const c_void) -> *const f64;
+        }
+
+        struct Owned(*const c_void);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CFRelease(self.0) }
+                }
+            }
+        }
+        let mut shades = Vec::new();
+        shades
+            .try_reserve_exact(Self::EDGE.pow(3))
+            .map_err(|_| STATUS_OUT_OF_MEMORY)?;
+        unsafe {
+            let cf_data = Owned(CFDataCreate(
+                std::ptr::null(),
+                data.as_ptr(),
+                data.len() as isize,
+            ));
+            if cf_data.0.is_null() {
+                return Err(STATUS_OUT_OF_MEMORY);
+            }
+            let space = Owned(CGColorSpaceCreateWithICCData(cf_data.0));
+            // kCGColorSpaceModelCMYK, with the four process inks and alpha.
+            if space.0.is_null() || CGColorSpaceGetModel(space.0) != 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            for r in 0..Self::EDGE {
+                for g in 0..Self::EDGE {
+                    for b in 0..Self::EDGE {
+                        let [r, g, b] = [r, g, b].map(|c| c as f64 / (Self::EDGE - 1) as f64);
+                        let rgb = Owned(CGColorCreateSRGB(r, g, b, 1.0));
+                        if rgb.0.is_null() {
+                            return Err(STATUS_OUT_OF_MEMORY);
+                        }
+                        let inks = Owned(CGColorCreateCopyByMatchingToColorSpace(
+                            space.0,
+                            0,
+                            rgb.0,
+                            std::ptr::null(),
+                        ));
+                        if inks.0.is_null() || CGColorGetNumberOfComponents(inks.0) != 5 {
+                            return Err(STATUS_GENERIC_ERROR);
+                        }
+                        let values = CGColorGetComponents(inks.0);
+                        if values.is_null() {
+                            return Err(STATUS_GENERIC_ERROR);
+                        }
+                        let cmyk = values.cast::<[f64; 4]>().read_unaligned();
+                        if !cmyk.iter().all(|v| v.is_finite()) {
+                            return Err(STATUS_GENERIC_ERROR);
+                        }
+                        shades.push(cmyk.map(|ink| (1.0 - ink.clamp(0.0, 1.0) as f32) * 255.0));
+                    }
+                }
+            }
+        }
+        Ok(Self { shades })
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    fn from_cmyk(data: &[u8]) -> Result<Self, GpStatus> {
+        // Do not silently substitute unprofiled CMYK for a requested profile.
+        log::warn!("gdiplus.dll!GdipSetImageAttributesOutputChannelColorProfile cannot load CMYK ICC ({} bytes) on {} without CoreGraphics", data.len(), std::env::consts::OS);
+        Err(STATUS_NOT_IMPLEMENTED)
+    }
+}
+
+const PROFILE_NOT_FOUND: GpStatus = 21;
+
+unsafe fn output_profile(name: *const u16) -> Result<OutputProfile, GpStatus> {
+    use std::io::Read;
+    let mut units = Vec::new();
+    for i in 0..32_768 {
+        let p = name.wrapping_add(i);
+        if !guest_buffer(p, 1, false) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let unit = p.read_unaligned();
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    if units.is_empty() || units.len() == 32_768 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let mut name = String::from_utf16(&units).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    // As in mscms, a bare filename denotes an installed color profile.
+    if !name.contains(['\\', '/', ':']) {
+        let mut dir = [0u16; 260];
+        let mut len = std::mem::size_of_val(&dir) as u32;
+        if crate::misc::mscms::GetColorDirectoryW(std::ptr::null(), dir.as_mut_ptr(), &mut len) == 0
+        {
+            return Err(PROFILE_NOT_FOUND);
+        }
+        let dir =
+            String::from_utf16(&dir[..len as usize / 2 - 1]).map_err(|_| PROFILE_NOT_FOUND)?;
+        name = format!(r"{dir}\{name}");
+    }
+    let host = crate::path::to_host(&name).ok_or(PROFILE_NOT_FOUND)?;
+    let meta = std::fs::metadata(&host).map_err(|_| PROFILE_NOT_FOUND)?;
+    if !meta.is_file() || meta.len() < 132 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let len = usize::try_from(meta.len())
+        .ok()
+        .filter(|&n| n <= MAX_OWNED_BYTES)
+        .ok_or(STATUS_OUT_OF_MEMORY)?;
+    let mut file = std::fs::File::open(host).map_err(|_| STATUS_ACCESS_DENIED)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|_| STATUS_OUT_OF_MEMORY)?;
+    data.resize(len, 0);
+    file.read_exact(&mut data)
+        .map_err(|_| STATUS_GENERIC_ERROR)?;
+    OutputProfile::from_icc(&data)
+}
+
+pub unsafe extern "win64" fn GdipSetImageAttributesOutputChannelColorProfile(
+    h: Handle,
+    kind: u32,
+    on: BOOL,
+    filename: *const u16,
+) -> GpStatus {
+    if on == 0 {
+        return modify(h, kind, |a| a.profile = None);
+    }
+    if !is_initialized() {
+        return STATUS_GDIPLUS_NOT_INITIALIZED;
+    }
+    if h.is_null() || effects(h, kind).is_err() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let profile = match output_profile(filename) {
+        Ok(profile) => Arc::new(profile),
+        Err(err) => return err,
+    };
+    modify(h, kind, |a| a.profile = Some(profile))
+}
+
+pub(super) unsafe extern "win64" fn gdip_set_image_attributes_threshold(
+    h: Handle,
+    kind: u32,
+    on: BOOL,
+    threshold: f32,
+) -> GpStatus {
+    if on != 0 && !(0.0..=1.0).contains(&threshold) {
+        if !threshold.is_finite() {
+            crate::report_boundary_nan(
+                "GdipSetImageAttributesThreshold",
+                0,
+                0,
+                "non-finite threshold",
+            );
+        }
+        return STATUS_INVALID_PARAMETER;
+    }
+    // The first channel code whose normalized value reaches the threshold.
+    modify(h, kind, |a| {
+        a.threshold = (on != 0).then(|| (threshold * 255.0).ceil() as u8)
+    })
+}
+crate::win64_bridge!(fn gdip_set_image_attributes_threshold(Handle,u32,BOOL,f32)->GpStatus);
+
 pub unsafe extern "win64" fn GdipSetImageAttributesNoOp(
     h: Handle,
     kind: u32,
@@ -347,4 +650,260 @@ pub unsafe extern "win64" fn GdipGetImageAttributesAdjustedPalette(
         p.write_unaligned(e.apply(p.read_unaligned()));
     }
     STATUS_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null_mut;
+
+    unsafe fn start() -> (usize, Handle) {
+        let mut token = 0;
+        let mut attr = null_mut();
+        let input = [2u64, 0, 0];
+        assert_eq!(
+            GdiplusStartup(&mut token, input.as_ptr().cast(), null_mut()),
+            STATUS_OK
+        );
+        assert_eq!(GdipCreateImageAttributes(&mut attr), STATUS_OK);
+        (token, attr)
+    }
+
+    unsafe fn adjusted(attr: Handle, kind: u32, argb: u32) -> u32 {
+        let mut bytes = [0xaau8; 14];
+        let p = bytes.as_mut_ptr().add(1).cast::<u32>();
+        p.cast::<[u32; 3]>().write_unaligned([0, 1, argb]);
+        assert_eq!(
+            GdipGetImageAttributesAdjustedPalette(attr, p, kind),
+            STATUS_OK
+        );
+        assert_eq!((bytes[0], bytes[13]), (0xaa, 0xaa));
+        p.add(2).read_unaligned()
+    }
+
+    #[test]
+    fn threshold_uses_xmm3_and_identity_suppresses_inherited_adjustments() {
+        unsafe {
+            let (token, attr) = start();
+            #[cfg(target_arch = "aarch64")]
+            let status = gdip_set_image_attributes_threshold::bridge(
+                attr as u64,
+                0xdead_beef_0000_0000,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0.0,
+                0.0,
+                0.0,
+                f64::from_bits(0.5f32.to_bits() as u64),
+            );
+            #[cfg(not(target_arch = "aarch64"))]
+            let status = gdip_set_image_attributes_threshold(attr, 0, 1, 0.5);
+            assert_eq!(status, STATUS_OK);
+            for invalid in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
+                assert_eq!(
+                    gdip_set_image_attributes_threshold(attr, 0, 1, invalid),
+                    STATUS_INVALID_PARAMETER
+                );
+            }
+            assert_eq!(adjusted(attr, 1, 0x417f80ff), 0x4100ffff);
+            assert_eq!(GdipSetImageAttributesToIdentity(attr, 1), STATUS_OK);
+            assert_eq!(adjusted(attr, 1, 0x417f80ff), 0x417f80ff);
+            assert_eq!(adjusted(attr, 2, 0x417f80ff), 0x4100ffff);
+            let mut clone = null_mut();
+            assert_eq!(GdipCloneImageAttributes(attr, &mut clone), STATUS_OK);
+            assert_eq!(GdipResetImageAttributes(attr, 1), STATUS_OK);
+            assert_eq!(adjusted(attr, 1, 0x417f80ff), 0x4100ffff);
+            assert_eq!(adjusted(clone, 1, 0x417f80ff), 0x417f80ff);
+            assert_eq!(
+                gdip_set_image_attributes_threshold(clone, 1, 1, 1.0),
+                STATUS_OK
+            );
+            assert_eq!(adjusted(clone, 1, 0x417f80ff), 0x410000ff);
+            assert_eq!(
+                gdip_set_image_attributes_threshold(attr, 0, 0, 0.0),
+                STATUS_OK
+            );
+            assert_eq!(adjusted(attr, 1, 0x417f80ff), 0x417f80ff);
+            assert_eq!(
+                GdipSetImageAttributesToIdentity(attr, 5),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(GdipDisposeImageAttributes(attr), STATUS_OK);
+            assert_eq!(GdipDisposeImageAttributes(clone), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn output_channel_cmyk_ink_separation_retains_alpha() {
+        unsafe {
+            let (token, attr) = start();
+            for (channel, gray) in [(0, 255u32), (1, 128), (2, 64), (3, 128)] {
+                assert_eq!(
+                    GdipSetImageAttributesOutputChannel(attr, 1, 1, channel),
+                    STATUS_OK
+                );
+                assert_eq!(
+                    adjusted(attr, 1, 0x44804020),
+                    0x44000000 | (gray * 0x010101)
+                );
+                let black = if channel == 3 { 0x44000000 } else { 0x44ffffff };
+                assert_eq!(adjusted(attr, 1, 0x44000000), black);
+                assert_eq!(adjusted(attr, 2, 0x44804020), 0x44804020);
+            }
+            assert_eq!(
+                GdipSetImageAttributesOutputChannel(attr, 1, 1, 4),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(adjusted(attr, 1, 0x44000000), 0x44000000);
+            assert_eq!(
+                GdipSetImageAttributesOutputChannel(attr, 1, 0, 0),
+                STATUS_OK
+            );
+            assert_eq!(adjusted(attr, 1, 0x44804020), 0x44804020);
+            assert_eq!(GdipDisposeImageAttributes(attr), STATUS_OK);
+            assert_eq!(
+                GdipSetImageAttributesOutputChannel(attr, 1, 1, 0),
+                STATUS_INVALID_PARAMETER
+            );
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn icc_directory_and_payload_bounds_are_checked_before_color_conversion() {
+        let mut header = [0u8; 152];
+        header[..4].copy_from_slice(&152u32.to_be_bytes());
+        header[12..24].copy_from_slice(b"prtrCMYKLab ");
+        header[36..40].copy_from_slice(b"acsp");
+        header[128..132].copy_from_slice(&1u32.to_be_bytes());
+        header[132..136].copy_from_slice(b"B2A0");
+        header[136..140].copy_from_slice(&144u32.to_be_bytes());
+        header[140..144].copy_from_slice(&8u32.to_be_bytes());
+        let reject = |data: &[u8]| {
+            assert!(matches!(
+                OutputProfile::from_icc(data),
+                Err(STATUS_INVALID_PARAMETER)
+            ));
+        };
+        reject(&header[..15]);
+        reject(&header[..144]);
+        for (offset, invalid) in [
+            (0, 143u32),
+            (16, u32::from_be_bytes(*b"RGB ")),
+            (36, 0),
+            (128, 0),
+            (128, u32::MAX),
+            (136, 140),
+            (136, 145),
+            (140, 7),
+            (140, u32::MAX),
+        ] {
+            let mut profile = header;
+            profile[offset..offset + 4].copy_from_slice(&invalid.to_be_bytes());
+            reject(&profile);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        assert!(matches!(
+            OutputProfile::from_icc(&header),
+            Err(STATUS_NOT_IMPLEMENTED)
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cmyk_profile_is_loaded_through_guest_mount_and_survives_clone() {
+        let _mount = crate::path::tests::scoped_mount_for_test(
+            r"P:\GdipEffectProfiles",
+            std::path::Path::new("/System/Library/ColorSync/Profiles"),
+        );
+        let path = |filename: &str| {
+            let name = format!(r"P:\GdipEffectProfiles\{filename}");
+            let mut raw = vec![0xa5];
+            raw.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+            raw
+        };
+        let profile = path("Generic CMYK Profile.icc");
+        let missing = path("Missing-gdiplus-test-profile.icc");
+        let rgb = path("sRGB Profile.icc");
+        unsafe {
+            let (token, attr) = start();
+            let set = |raw: &[u8]| {
+                GdipSetImageAttributesOutputChannelColorProfile(
+                    attr,
+                    0,
+                    1,
+                    raw.as_ptr().add(1).cast(),
+                )
+            };
+            assert_eq!(
+                GdipSetImageAttributesOutputChannel(attr, 1, 1, 3),
+                STATUS_OK
+            );
+            assert_eq!(adjusted(attr, 1, 0x44000000), 0x44000000);
+            assert_eq!(set(&profile), STATUS_OK);
+            let black = adjusted(attr, 1, 0x44000000);
+            // The generic CMYK profile uses a mix of inks for black, while
+            // the unprofiled separation above uses K alone.
+            assert_eq!(black >> 24, 0x44);
+            assert!((1..255).contains(&(black as u8)));
+            assert_eq!(black & 0xffffff, (black & 0xff) * 0x010101);
+            assert_eq!(adjusted(attr, 1, 0xffffffff), 0xffffffff);
+            assert_eq!(set(&missing), PROFILE_NOT_FOUND);
+            assert_eq!(set(&rgb), STATUS_INVALID_PARAMETER);
+            assert_eq!(adjusted(attr, 1, 0x44000000), black);
+            let mut clone = null_mut();
+            assert_eq!(GdipCloneImageAttributes(attr, &mut clone), STATUS_OK);
+            assert_eq!(
+                GdipSetImageAttributesOutputChannelColorProfile(attr, 0, 0, std::ptr::null()),
+                STATUS_OK
+            );
+            assert_eq!(adjusted(attr, 1, 0x44000000), 0x44000000);
+            assert_eq!(GdipDisposeImageAttributes(attr), STATUS_OK);
+            assert_eq!(adjusted(clone, 1, 0x44000000), black);
+            assert_eq!(GdipDisposeImageAttributes(clone), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn new_image_attribute_names_and_ordinals() {
+        for (name, ordinal, ptr) in [
+            (
+                "GdipSetImageAttributesOutputChannel",
+                508,
+                GdipSetImageAttributesOutputChannel as *const (),
+            ),
+            (
+                "GdipSetImageAttributesOutputChannelColorProfile",
+                509,
+                GdipSetImageAttributesOutputChannelColorProfile as *const (),
+            ),
+            (
+                "GdipSetImageAttributesThreshold",
+                511,
+                crate::bridge_entry!(gdip_set_image_attributes_threshold),
+            ),
+            (
+                "GdipSetImageAttributesToIdentity",
+                512,
+                GdipSetImageAttributesToIdentity as *const (),
+            ),
+        ] {
+            assert_eq!(crate::lookup("gdiplus.dll", name), Some(ptr));
+            assert_eq!(crate::lookup_ordinal("gdiplus.dll", ordinal), Some(ptr));
+        }
+    }
 }

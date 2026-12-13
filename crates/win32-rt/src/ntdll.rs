@@ -1,6 +1,6 @@
 //! ntdll.dll: the subset used via direct imports or `GetProcAddress`.
-//! Rtl* exception/unwind functions live in [`crate::unwind`] and are reached
-//! through the kernel32 table (lookup falls back between the two).
+//! NT and kernel32 share the Win64 exception and unwind entry points in
+//! [`crate::unwind`], including the context-capturing assembly thunks.
 
 use crate::heap;
 use crate::strings::*;
@@ -15,6 +15,18 @@ mod atom;
 pub use self::atom::{
     RtlAddAtomToAtomTable, RtlCreateAtomTable, RtlDeleteAtomFromAtomTable, RtlDestroyAtomTable,
     RtlEmptyAtomTable, RtlLookupAtomInAtomTable, RtlPinAtomInAtomTable, RtlQueryAtomInAtomTable,
+};
+
+#[path = "ntdll/balanced.rs"]
+mod balanced;
+// @exports RtlDeleteElementGenericTableAvl RtlEnumerateGenericTableWithoutSplayingAvl
+// @exports RtlInitializeGenericTableAvl RtlInsertElementGenericTableAvl
+// @exports RtlLookupElementGenericTableAvl RtlNumberGenericTableElementsAvl RtlRbInsertNodeEx
+// @exports RtlRbRemoveNode
+pub use self::balanced::{
+    RtlDeleteElementGenericTableAvl, RtlEnumerateGenericTableWithoutSplayingAvl,
+    RtlInitializeGenericTableAvl, RtlInsertElementGenericTableAvl, RtlLookupElementGenericTableAvl,
+    RtlNumberGenericTableElementsAvl, RtlRbInsertNodeEx, RtlRbRemoveNode,
 };
 
 #[path = "ntdll/bitmap.rs"]
@@ -65,6 +77,132 @@ pub use self::compression::{
     RtlCompressBuffer, RtlDecompressBuffer, RtlDecompressFragment, RtlGetCompressionWorkSpaceSize,
 };
 
+#[path = "ntdll/context.rs"]
+mod context;
+// @exports RtlCopyContext RtlCopyExtendedContext RtlGetEnabledExtendedFeatures
+// @exports RtlGetExtendedContextLength RtlGetExtendedContextLength2 RtlGetExtendedFeaturesMask
+// @exports RtlInitializeExtendedContext RtlInitializeExtendedContext2 RtlLocateExtendedFeature
+// @exports RtlLocateExtendedFeature2 RtlLocateLegacyContext RtlSetExtendedFeaturesMask
+// @exports RtlWow64GetCpuAreaInfo
+pub use self::context::{
+    RtlCopyContext, RtlCopyExtendedContext, RtlGetEnabledExtendedFeatures,
+    RtlGetExtendedContextLength, RtlGetExtendedContextLength2, RtlGetExtendedFeaturesMask,
+    RtlInitializeExtendedContext, RtlInitializeExtendedContext2, RtlLocateExtendedFeature,
+    RtlLocateExtendedFeature2, RtlLocateLegacyContext, RtlSetExtendedFeaturesMask,
+    RtlWow64GetCpuAreaInfo,
+};
+
+#[path = "ntdll/counted_cp.rs"]
+mod counted_cp;
+// @exports RtlConsoleMultiByteToUnicodeN RtlUnicodeStringToCountedOemString
+pub use self::counted_cp::{
+    RtlConsoleMultiByteToUnicodeN, RtlUnicodeStringToCountedOemString,
+};
+
+#[path = "ntdll/crt_format.rs"]
+mod crt_format;
+// @exports _snprintf _snprintf_s _snwprintf _swprintf _vscprintf _vscwprintf _vsnprintf
+// @exports _vsnprintf_s _vsnwprintf _vsnwprintf_s _vswprintf sprintf sprintf_s sscanf swprintf
+// @exports swprintf_s vsprintf vsprintf_s vswprintf_s
+pub use self::crt_format::{
+    _snprintf, _snprintf_s, _snwprintf, _swprintf, _vscprintf, _vscwprintf, _vsnprintf,
+    _vsnprintf_s, _vsnwprintf, _vsnwprintf_s, _vswprintf, sprintf, sprintf_s, sscanf, swprintf,
+    swprintf_s, vsprintf, vsprintf_s, vswprintf_s,
+};
+
+#[path = "ntdll/crt_number.rs"]
+mod crt_number;
+// @exports _atoi64 _errno _i64toa _i64toa_s _i64tow _i64tow_s _itoa _itoa_s _itow _itow_s _ltoa
+// @exports _ltoa_s _ltow _ltow_s _ui64toa _ui64toa_s _ui64tow _ui64tow_s _ultoa _ultoa_s _ultow
+// @exports _ultow_s _wcstoi64 _wcstoui64 _wtoi _wtoi64 _wtol abs atan atan2 atoi atol ceil cos fabs
+// @exports floor labs log pow sin sqrt strtol strtoul tan wcstol
+pub use self::crt_number::{
+    _atoi64, _errno, _i64toa, _i64toa_s, _i64tow, _i64tow_s, _itoa, _itoa_s, _itow, _itow_s, _ltoa,
+    _ltoa_s, _ltow, _ltow_s, _ui64toa, _ui64toa_s, _ui64tow, _ui64tow_s, _ultoa, _ultoa_s, _ultow,
+    _ultow_s, _wcstoi64, _wcstoui64, _wtoi, _wtoi64, _wtol, abs, atan, atan2, atoi, atol, ceil, cos,
+    fabs, floor, labs, log, pow, sin, sqrt, strtol, strtoul, tan, wcstol,
+};
+
+#[path = "ntdll/crt_text.rs"]
+mod crt_text;
+// @exports __isascii __iscsym __iscsymf __toascii _memccpy _memicmp _strcmpi _stricmp _strlwr
+// @exports _strlwr_s _strnicmp _strupr _strupr_s _tolower _toupper _wcsicmp _wcslwr _wcslwr_s
+// @exports _wcsnicmp _wcsupr _wcsupr_s isalnum isalpha iscntrl isdigit isgraph islower isprint
+// @exports ispunct isspace isupper iswalnum iswalpha iswascii iswctype iswdigit iswgraph iswlower
+// @exports iswprint iswspace iswxdigit isxdigit memchr memcpy memcpy_s memmove memmove_s strcat
+// @exports strcat_s strchr strcmp strcpy strcpy_s strcspn strlen strncat strncat_s strncmp strncpy
+// @exports strncpy_s strnlen strpbrk strrchr strspn strstr strtok_s tolower toupper towlower
+// @exports towupper wcscat wcscat_s wcschr wcscmp wcscpy wcscpy_s wcscspn wcslen wcsncat_s wcsncmp
+// @exports wcsncpy wcsncpy_s wcsnlen wcspbrk wcsrchr wcsspn wcsstr wcstok wcstok_s wcstombs
+pub use self::crt_text::{
+    __isascii, __iscsym, __iscsymf, __toascii, _memccpy, _memicmp, _strcmpi, _stricmp, _strlwr,
+    _strlwr_s, _strnicmp, _strupr, _strupr_s, _tolower, _toupper, _wcsicmp, _wcslwr, _wcslwr_s,
+    _wcsnicmp, _wcsupr, _wcsupr_s, isalnum, isalpha, iscntrl, isdigit, isgraph, islower, isprint,
+    ispunct, isspace, isupper, iswalnum, iswalpha, iswascii, iswctype, iswdigit, iswgraph, iswlower,
+    iswprint, iswspace, iswxdigit, isxdigit, memchr, memcpy, memcpy_s, memmove, memmove_s, strcat,
+    strcat_s, strchr, strcmp, strcpy, strcpy_s, strcspn, strlen, strncat, strncat_s, strncmp,
+    strncpy, strncpy_s, strnlen, strpbrk, strrchr, strspn, strstr, strtok_s, tolower, toupper,
+    towlower, towupper, wcscat, wcscat_s, wcschr, wcscmp, wcscpy, wcscpy_s, wcscspn, wcslen,
+    wcsncat_s, wcsncmp, wcsncpy, wcsncpy_s, wcsnlen, wcspbrk, wcsrchr, wcsspn, wcsstr, wcstok,
+    wcstok_s, wcstombs,
+};
+
+#[path = "ntdll/crt_util.rs"]
+mod crt_util;
+// @exports _lfind _makepath_s _splitpath _splitpath_s _wmakepath_s _wsplitpath_s bsearch bsearch_s
+// @exports qsort qsort_s
+pub use self::crt_util::{
+    _lfind, _makepath_s, _splitpath, _splitpath_s, _wmakepath_s, _wsplitpath_s, bsearch, bsearch_s,
+    qsort, qsort_s,
+};
+
+#[path = "ntdll/custom_cp.rs"]
+mod custom_cp;
+// @exports RtlCustomCPToUnicodeN RtlInitCodePageTable RtlInitNlsTables RtlUnicodeToCustomCPN
+// @exports RtlUpcaseUnicodeToCustomCPN
+pub use self::custom_cp::{
+    CpTableInfo, NlsTableInfo, RtlCustomCPToUnicodeN, RtlInitCodePageTable, RtlInitNlsTables,
+    RtlUnicodeToCustomCPN, RtlUpcaseUnicodeToCustomCPN,
+};
+
+#[path = "ntdll/debug_print.rs"]
+mod debug_print;
+// @exports DbgPrint DbgPrintEx vDbgPrintEx vDbgPrintExWithPrefix
+pub use self::debug_print::{
+    DbgPrint, DbgPrintEx, vDbgPrintEx, vDbgPrintExWithPrefix,
+};
+
+#[path = "ntdll/descriptor.rs"]
+mod descriptor;
+// @exports RtlAbsoluteToSelfRelativeSD RtlConvertToAutoInheritSecurityObject
+// @exports RtlCopySecurityDescriptor RtlCreateSecurityDescriptor RtlDeleteSecurityObject
+// @exports RtlGetControlSecurityDescriptor RtlGetDaclSecurityDescriptor
+// @exports RtlGetGroupSecurityDescriptor RtlGetOwnerSecurityDescriptor RtlGetSaclSecurityDescriptor
+// @exports RtlLengthSecurityDescriptor RtlMakeSelfRelativeSD RtlNewInstanceSecurityObject
+// @exports RtlNewSecurityObject RtlNewSecurityObjectEx RtlNewSecurityObjectWithMultipleInheritance
+// @exports RtlQuerySecurityObject RtlSelfRelativeToAbsoluteSD RtlSetControlSecurityDescriptor
+// @exports RtlSetDaclSecurityDescriptor RtlSetGroupSecurityDescriptor RtlSetOwnerSecurityDescriptor
+// @exports RtlSetSaclSecurityDescriptor RtlSetSecurityObject RtlValidRelativeSecurityDescriptor
+// @exports RtlValidSecurityDescriptor
+pub use self::descriptor::{
+    RtlAbsoluteToSelfRelativeSD, RtlConvertToAutoInheritSecurityObject, RtlCopySecurityDescriptor,
+    RtlCreateSecurityDescriptor, RtlDeleteSecurityObject, RtlGetControlSecurityDescriptor,
+    RtlGetDaclSecurityDescriptor, RtlGetGroupSecurityDescriptor, RtlGetOwnerSecurityDescriptor,
+    RtlGetSaclSecurityDescriptor, RtlLengthSecurityDescriptor, RtlMakeSelfRelativeSD,
+    RtlNewInstanceSecurityObject, RtlNewSecurityObject, RtlNewSecurityObjectEx,
+    RtlNewSecurityObjectWithMultipleInheritance, RtlQuerySecurityObject,
+    RtlSelfRelativeToAbsoluteSD, RtlSetControlSecurityDescriptor, RtlSetDaclSecurityDescriptor,
+    RtlSetGroupSecurityDescriptor, RtlSetOwnerSecurityDescriptor, RtlSetSaclSecurityDescriptor,
+    RtlSetSecurityObject, RtlValidRelativeSecurityDescriptor, RtlValidSecurityDescriptor,
+};
+
+#[path = "ntdll/digests.rs"]
+mod digests;
+// @exports A_SHAFinal A_SHAInit A_SHAUpdate MD4Final MD4Init MD4Update
+pub use self::digests::{
+    A_SHAFinal, A_SHAInit, A_SHAUpdate, MD4Final, MD4Init, MD4Update,
+};
+
 #[path = "ntdll/environment.rs"]
 mod environment;
 // @exports RtlCreateEnvironment RtlDestroyEnvironment RtlQueryEnvironmentVariable RtlQueryEnvironmentVariable_U
@@ -72,6 +210,28 @@ mod environment;
 pub use self::environment::{
     RtlCreateEnvironment, RtlDestroyEnvironment, RtlExpandEnvironmentStrings, RtlExpandEnvironmentStrings_U,
     RtlQueryEnvironmentVariable, RtlQueryEnvironmentVariable_U, RtlSetEnvironmentVariable,
+};
+
+#[path = "ntdll/format_message.rs"]
+mod format_message;
+// @exports RtlFormatMessage RtlFormatMessageEx
+pub use self::format_message::{
+    RtlFormatMessage, RtlFormatMessageEx,
+};
+
+#[path = "ntdll/frames.rs"]
+mod frames;
+pub(crate) use self::frames::guest_backtrace;
+// @exports RtlGetCallersAddress RtlWalkFrameChain
+pub use self::frames::{
+    RtlGetCallersAddress, RtlWalkFrameChain,
+};
+
+#[path = "ntdll/global_atoms.rs"]
+mod global_atoms;
+// @exports NtAddAtom NtDeleteAtom NtFindAtom NtQueryInformationAtom
+pub use self::global_atoms::{
+    NtAddAtom, NtDeleteAtom, NtFindAtom, NtQueryInformationAtom,
 };
 
 #[path = "ntdll/handle_table.rs"]
@@ -101,6 +261,140 @@ pub use self::integer::{
     RtlLargeIntegerToChar, RtlUnicodeStringToInteger, RtlUniform,
 };
 
+#[path = "ntdll/jobs.rs"]
+mod jobs;
+// @exports NtIsProcessInJob NtQueryInformationJobObject
+pub use self::jobs::{
+    NtIsProcessInJob, NtQueryInformationJobObject,
+};
+
+#[path = "ntdll/keyed.rs"]
+mod keyed;
+pub(crate) use self::keyed::{duplicate_keyed_grant, keyed_identity};
+// @exports NtCreateKeyedEvent NtOpenKeyedEvent NtReleaseKeyedEvent NtWaitForKeyedEvent
+pub use self::keyed::{
+    NtCreateKeyedEvent, NtOpenKeyedEvent, NtReleaseKeyedEvent, NtWaitForKeyedEvent,
+};
+
+#[path = "ntdll/loader_info.rs"]
+mod loader_info;
+pub(crate) use self::loader_info::nul_terminated;
+// @exports LdrDisableThreadCalloutsForDll LdrEnumerateLoadedModules
+// @exports LdrQueryProcessModuleInformation RtlFindExportedRoutineByName RtlLookupFunctionTable
+pub use self::loader_info::{
+    LdrDisableThreadCalloutsForDll, LdrEnumerateLoadedModules, LdrQueryProcessModuleInformation,
+    RtlFindExportedRoutineByName, RtlLookupFunctionTable,
+};
+
+#[path = "ntdll/loader_path.rs"]
+mod loader_path;
+// @exports LdrAddDllDirectory LdrAddRefDll LdrGetDllDirectory LdrGetDllFullName LdrGetDllHandleEx
+// @exports LdrGetDllPath LdrRemoveDllDirectory LdrSetDefaultDllDirectories LdrSetDllDirectory
+// @exports RtlGetExePath RtlGetSearchPath RtlReleasePath RtlSetSearchPathMode
+pub use self::loader_path::{
+    LdrAddDllDirectory, LdrAddRefDll, LdrGetDllDirectory, LdrGetDllFullName, LdrGetDllHandleEx,
+    LdrGetDllPath, LdrRemoveDllDirectory, LdrSetDefaultDllDirectories, LdrSetDllDirectory,
+    RtlGetExePath, RtlGetSearchPath, RtlReleasePath, RtlSetSearchPathMode,
+};
+
+#[path = "ntdll/module_snapshot.rs"]
+mod module_snapshot;
+// @exports RtlCreateQueryDebugBuffer RtlDestroyQueryDebugBuffer RtlQueryProcessDebugInformation
+pub use self::module_snapshot::{
+    RtlCreateQueryDebugBuffer, RtlDestroyQueryDebugBuffer, RtlQueryProcessDebugInformation,
+};
+
+#[path = "ntdll/parameters.rs"]
+mod parameters;
+// @exports RtlAcquirePebLock RtlCreateProcessParameters RtlCreateProcessParametersEx
+// @exports RtlDeNormalizeProcessParams RtlDestroyProcessParameters RtlNormalizeProcessParams
+// @exports RtlReleasePebLock
+pub use self::parameters::{
+    RtlAcquirePebLock, RtlCreateProcessParameters, RtlCreateProcessParametersEx,
+    RtlDeNormalizeProcessParams, RtlDestroyProcessParameters, RtlNormalizeProcessParams,
+    RtlReleasePebLock,
+};
+
+#[path = "ntdll/prefix.rs"]
+mod prefix;
+// @exports PfxFindPrefix PfxInitialize PfxInsertPrefix PfxRemovePrefix
+pub use self::prefix::{
+    PfxFindPrefix, PfxInitialize, PfxInsertPrefix, PfxRemovePrefix,
+};
+
+#[path = "ntdll/registry.rs"]
+mod registry;
+// @exports NtEnumerateKey NtOpenKeyEx NtQueryKey RtlCheckRegistryKey RtlpNtEnumerateSubKey
+// @exports RtlpNtOpenKey
+pub use self::registry::{
+    NtEnumerateKey, NtOpenKeyEx, NtQueryKey, RtlCheckRegistryKey, RtlpNtEnumerateSubKey,
+    RtlpNtOpenKey,
+};
+
+#[path = "ntdll/registry_table.rs"]
+mod registry_table;
+// @exports RtlQueryRegistryValues RtlQueryRegistryValuesEx
+pub use self::registry_table::{
+    RtlQueryRegistryValues, RtlQueryRegistryValuesEx,
+};
+
+#[path = "ntdll/registry_value.rs"]
+mod registry_value;
+// @exports NtEnumerateValueKey NtQueryMultipleValueKey NtQueryValueKey RtlpNtQueryValueKey
+pub use self::registry_value::{
+    NtEnumerateValueKey, NtQueryMultipleValueKey, NtQueryValueKey, RtlpNtQueryValueKey,
+};
+
+#[path = "ntdll/relocation.rs"]
+mod relocation;
+// @exports LdrProcessRelocationBlock
+pub use self::relocation::{
+    LdrProcessRelocationBlock,
+};
+
+#[path = "ntdll/resource.rs"]
+mod resource;
+// @exports RtlAcquireResourceExclusive RtlAcquireResourceShared RtlConvertExclusiveToShared
+// @exports RtlConvertSharedToExclusive RtlDeleteResource RtlDumpResource RtlInitializeResource
+// @exports RtlReleaseResource
+pub use self::resource::{
+    RtlAcquireResourceExclusive, RtlAcquireResourceShared, RtlConvertExclusiveToShared,
+    RtlConvertSharedToExclusive, RtlDeleteResource, RtlDumpResource, RtlInitializeResource,
+    RtlReleaseResource,
+};
+
+#[path = "ntdll/resource_directory.rs"]
+mod resource_directory;
+pub(crate) use self::resource_directory::{ResourceImage, ResourceKey};
+// @exports LdrEnumResources LdrFindResourceDirectory_U
+pub use self::resource_directory::{LdrEnumResources, LdrFindResourceDirectory_U};
+
+#[path = "ntdll/rtl_acl.rs"]
+mod rtl_acl;
+// @exports RtlAddAccessAllowedAce RtlAddAccessAllowedAceEx RtlAddAccessAllowedObjectAce
+// @exports RtlAddAccessDeniedAce RtlAddAccessDeniedAceEx RtlAddAccessDeniedObjectAce RtlAddAce
+// @exports RtlAddAuditAccessAce RtlAddAuditAccessAceEx RtlAddAuditAccessObjectAce
+// @exports RtlAddMandatoryAce RtlAddProcessTrustLabelAce RtlCreateAcl RtlDeleteAce RtlFirstFreeAce
+// @exports RtlGetAce RtlQueryInformationAcl RtlSetInformationAcl RtlValidAcl
+pub use self::rtl_acl::{
+    RtlAddAccessAllowedAce, RtlAddAccessAllowedAceEx, RtlAddAccessAllowedObjectAce,
+    RtlAddAccessDeniedAce, RtlAddAccessDeniedAceEx, RtlAddAccessDeniedObjectAce, RtlAddAce,
+    RtlAddAuditAccessAce, RtlAddAuditAccessAceEx, RtlAddAuditAccessObjectAce, RtlAddMandatoryAce,
+    RtlAddProcessTrustLabelAce, RtlCreateAcl, RtlDeleteAce, RtlFirstFreeAce, RtlGetAce,
+    RtlQueryInformationAcl, RtlSetInformationAcl, RtlValidAcl,
+};
+
+#[path = "ntdll/rtl_heap.rs"]
+mod rtl_heap;
+// @exports RtlCreateHeap RtlDestroyHeap RtlEnumProcessHeaps RtlGetUserInfoHeap RtlLockHeap
+// @exports RtlQueryHeapInformation RtlSetHeapInformation RtlSetUserFlagsHeap RtlSetUserValueHeap
+// @exports RtlUnlockHeap RtlValidateHeap RtlWalkHeap
+pub use self::rtl_heap::{
+    RtlCreateHeap, RtlDestroyHeap, RtlEnumProcessHeaps, RtlGetUserInfoHeap, RtlLockHeap,
+    RtlQueryHeapInformation, RtlSetHeapInformation, RtlSetUserFlagsHeap, RtlSetUserValueHeap,
+    RtlUnlockHeap, RtlValidateHeap, RtlWalkHeap,
+};
+
 #[path = "ntdll/rtl_ip.rs"]
 mod rtl_ip;
 // @exports RtlIpv4AddressToStringA RtlIpv4AddressToStringExA RtlIpv4AddressToStringExW
@@ -120,6 +414,7 @@ pub use self::rtl_ip::{
 
 #[path = "ntdll/rtl_locale.rs"]
 mod rtl_locale;
+pub(crate) use self::rtl_locale::resource_language_order;
 // @exports RtlGetProcessPreferredUILanguages RtlGetSystemPreferredUILanguages
 // @exports RtlGetThreadPreferredUILanguages RtlGetUserPreferredUILanguages RtlIdnToAscii
 // @exports RtlIdnToNameprepUnicode RtlIdnToUnicode RtlIsNormalizedString RtlIsValidLocaleName
@@ -236,12 +531,97 @@ mod rtl_time;
 // @exports RtlTimeToElapsedTimeFields RtlTimeToSecondsSince1970 RtlTimeToSecondsSince1980
 // @exports RtlSecondsSince1970ToTime RtlSecondsSince1980ToTime RtlGetSystemTimePrecise
 // @exports RtlSystemTimeToLocalTime RtlLocalTimeToSystemTime RtlQueryTimeZoneInformation
-// @exports RtlQueryDynamicTimeZoneInformation
+// @exports RtlQueryDynamicTimeZoneInformation RtlCutoverTimeToSystemTime
 pub use self::rtl_time::{
+    RtlCutoverTimeToSystemTime,
     NtGetTickCount, RtlGetSystemTimePrecise, RtlLocalTimeToSystemTime, RtlQueryDynamicTimeZoneInformation,
     RtlQueryTimeZoneInformation, RtlQueryUnbiasedInterruptTime, RtlSecondsSince1970ToTime,
     RtlSecondsSince1980ToTime, RtlSystemTimeToLocalTime, RtlTimeFieldsToTime, RtlTimeToElapsedTimeFields,
     RtlTimeToSecondsSince1970, RtlTimeToSecondsSince1980, RtlTimeToTimeFields, TimeFields,
+};
+
+#[path = "ntdll/rtl_tp.rs"]
+mod rtl_tp;
+// @exports TpAllocCleanupGroup TpAllocIoCompletion TpAllocPool TpAllocTimer TpAllocWait TpAllocWork
+// @exports TpCallbackLeaveCriticalSectionOnCompletion TpCallbackMayRunLong
+// @exports TpCallbackReleaseMutexOnCompletion TpCallbackReleaseSemaphoreOnCompletion
+// @exports TpCallbackSetEventOnCompletion TpCallbackUnloadDllOnCompletion TpCancelAsyncIoOperation
+// @exports TpDisassociateCallback TpIsTimerSet TpPostWork TpQueryPoolStackInformation
+// @exports TpReleaseCleanupGroup TpReleaseCleanupGroupMembers TpReleaseIoCompletion TpReleasePool
+// @exports TpReleaseTimer TpReleaseWait TpReleaseWork TpSetPoolMaxThreads TpSetPoolMinThreads
+// @exports TpSetPoolStackInformation TpSetTimer TpSetTimerEx TpSetWait TpSimpleTryPost
+// @exports TpStartAsyncIoOperation TpWaitForIoCompletion TpWaitForTimer TpWaitForWait TpWaitForWork
+pub use self::rtl_tp::{
+    TpAllocCleanupGroup, TpAllocIoCompletion, TpAllocPool, TpAllocTimer, TpAllocWait, TpAllocWork,
+    TpCallbackLeaveCriticalSectionOnCompletion, TpCallbackMayRunLong,
+    TpCallbackReleaseMutexOnCompletion, TpCallbackReleaseSemaphoreOnCompletion,
+    TpCallbackSetEventOnCompletion, TpCallbackUnloadDllOnCompletion, TpCancelAsyncIoOperation,
+    TpDisassociateCallback, TpIsTimerSet, TpPostWork, TpQueryPoolStackInformation,
+    TpReleaseCleanupGroup, TpReleaseCleanupGroupMembers, TpReleaseIoCompletion, TpReleasePool,
+    TpReleaseTimer, TpReleaseWait, TpReleaseWork, TpSetPoolMaxThreads, TpSetPoolMinThreads,
+    TpSetPoolStackInformation, TpSetTimer, TpSetTimerEx, TpSetWait, TpSimpleTryPost,
+    TpStartAsyncIoOperation, TpWaitForIoCompletion, TpWaitForTimer, TpWaitForWait, TpWaitForWork,
+};
+
+#[path = "ntdll/scatter.rs"]
+mod scatter;
+// @exports NtFlushBuffersFile NtFlushBuffersFileEx NtReadFileScatter NtWriteFileGather
+// @exports RtlSetIoCompletionCallback
+pub use self::scatter::{
+    NtFlushBuffersFile, NtFlushBuffersFileEx, NtReadFileScatter, NtWriteFileGather,
+    RtlSetIoCompletionCallback,
+};
+
+#[path = "ntdll/sections.rs"]
+mod sections;
+// @exports NtCreateSectionEx NtMapViewOfSectionEx NtUnmapViewOfSectionEx
+pub use self::sections::{
+    NtCreateSectionEx, NtMapViewOfSectionEx, NtUnmapViewOfSectionEx,
+};
+
+#[path = "ntdll/short_name.rs"]
+mod short_name;
+// @exports RtlGenerate8dot3Name
+pub use self::short_name::{
+    GenerateNameContext, RtlGenerate8dot3Name,
+};
+
+#[path = "ntdll/sid_copy.rs"]
+mod sid_copy;
+// @exports RtlCopySidAndAttributesArray RtlCreateServiceSid RtlDeriveCapabilitySidsFromName
+pub use self::sid_copy::{
+    RtlCopySidAndAttributesArray, RtlCreateServiceSid, RtlDeriveCapabilitySidsFromName,
+};
+
+#[path = "ntdll/sync_objects.rs"]
+mod sync_objects;
+// @exports NtCancelTimer NtCreateMutant NtCreateSemaphore NtOpenEvent NtOpenMutant NtOpenSemaphore
+// @exports NtOpenTimer NtPulseEvent NtQueryEvent NtQueryIoCompletion NtQueryMutant NtQuerySemaphore
+// @exports NtQueryTimer NtReleaseMutant NtResetEvent NtSetEventBoostPriority NtSetInformationObject
+// @exports NtSetTimer
+pub use self::sync_objects::{
+    NtCancelTimer, NtCreateMutant, NtCreateSemaphore, NtOpenEvent, NtOpenMutant, NtOpenSemaphore,
+    NtOpenTimer, NtPulseEvent, NtQueryEvent, NtQueryIoCompletion, NtQueryMutant, NtQuerySemaphore,
+    NtQueryTimer, NtReleaseMutant, NtResetEvent, NtSetEventBoostPriority, NtSetInformationObject,
+    NtSetTimer,
+};
+
+#[path = "ntdll/system.rs"]
+mod system;
+// @exports NtAreMappedFilesTheSame NtFlushProcessWriteBuffers NtFlushVirtualMemory NtGetWriteWatch
+// @exports NtLockVirtualMemory NtQueryDefaultLocale NtQueryDefaultUILanguage
+// @exports NtQueryInstallUILanguage NtQuerySystemInformationEx NtResetWriteWatch
+// @exports NtSetInformationVirtualMemory NtUnlockVirtualMemory RtlConvertDeviceFamilyInfoToString
+// @exports RtlGetCurrentTransaction RtlSetCurrentTransaction RtlSetUnhandledExceptionFilter
+// @exports RtlWow64GetCurrentMachine RtlWow64GetProcessMachines RtlWow64GetSharedInfoProcess
+// @exports RtlWow64IsWowGuestMachineSupported
+pub use self::system::{
+    NtAreMappedFilesTheSame, NtFlushProcessWriteBuffers, NtFlushVirtualMemory, NtGetWriteWatch,
+    NtLockVirtualMemory, NtQueryDefaultLocale, NtQueryDefaultUILanguage, NtQueryInstallUILanguage,
+    NtQuerySystemInformationEx, NtResetWriteWatch, NtSetInformationVirtualMemory,
+    NtUnlockVirtualMemory, RtlConvertDeviceFamilyInfoToString, RtlGetCurrentTransaction,
+    RtlSetCurrentTransaction, RtlSetUnhandledExceptionFilter, RtlWow64GetCurrentMachine,
+    RtlWow64GetProcessMachines, RtlWow64GetSharedInfoProcess, RtlWow64IsWowGuestMachineSupported,
 };
 
 #[path = "ntdll/trees.rs"]
@@ -257,6 +637,48 @@ pub use self::trees::{
     RtlInsertElementGenericTable, RtlIsGenericTableEmpty, RtlLookupElementGenericTable,
     RtlNumberGenericTableElements, RtlRealPredecessor, RtlRealSuccessor, RtlSplay, RtlSubtreePredecessor,
     RtlSubtreeSuccessor, SplayLinks,
+};
+
+// Wine 12.0-rc2 dlls/ntdll/ntdll.spec and include/winnt.h. The Win64
+// functions in unwind.rs are already the kernel32 targets. Use the same
+// address to preserve caller-context capture and function-table identity.
+// @exports RtlAddFunctionTable RtlAddGrowableFunctionTable RtlCaptureContext RtlCaptureStackBackTrace
+// @exports RtlDeleteFunctionTable RtlDeleteGrowableFunctionTable RtlGrowFunctionTable
+// @exports RtlInstallFunctionTableCallback RtlLookupFunctionEntry RtlRestoreContext RtlUnwind
+// @exports RtlUnwindEx RtlVirtualUnwind VerSetConditionMask
+pub use crate::kernel32::sysinfo::VerSetConditionMask;
+pub use crate::unwind::{
+    RtlAddFunctionTable, RtlAddGrowableFunctionTable, RtlCaptureContext, RtlCaptureStackBackTrace,
+    RtlDeleteFunctionTable, RtlDeleteGrowableFunctionTable, RtlGrowFunctionTable,
+    RtlInstallFunctionTableCallback, RtlLookupFunctionEntry, RtlRestoreContext, RtlUnwind, RtlUnwindEx,
+    RtlVirtualUnwind,
+};
+
+// Wine 12.0-rc2 dlls/ntdll/signal_x86_64.c delegates the native query
+// directly to NtQuerySystemInformation in a 64-bit process.
+// @exports RtlGetNativeSystemInformation NtGetCurrentProcessorNumber
+pub use self::NtQuerySystemInformation as RtlGetNativeSystemInformation;
+pub use crate::kernel32::threads::GetCurrentProcessorNumber as NtGetCurrentProcessorNumber;
+
+#[path = "ntdll/user_security.rs"]
+mod user_security;
+// @exports NtAccessCheck NtPrivilegeCheck RtlFormatCurrentUserKeyPath RtlOpenCurrentUser
+pub use self::user_security::{
+    NtAccessCheck, NtPrivilegeCheck, RtlFormatCurrentUserKeyPath, RtlOpenCurrentUser,
+};
+
+#[path = "ntdll/virtual_unwind.rs"]
+mod virtual_unwind;
+// @exports RtlVirtualUnwind2
+pub use self::virtual_unwind::{
+    RtlVirtualUnwind2,
+};
+
+#[path = "ntdll/volume.rs"]
+mod volume;
+// @exports NtQueryVolumeInformationFile
+pub use self::volume::{
+    NtQueryVolumeInformationFile,
 };
 
 // Wine 12.0-rc2 dlls/ntdll/loader.c exposes these API-set queries directly.
@@ -277,6 +699,7 @@ pub const STATUS_NO_MORE_FILES: NTSTATUS = 0x8000_0006u32 as i32;
 pub const STATUS_NO_MORE_ENTRIES: NTSTATUS = 0x8000_001Au32 as i32;
 pub const STATUS_UNSUCCESSFUL: NTSTATUS = 0xC000_0001u32 as i32;
 pub const STATUS_NOT_IMPLEMENTED: NTSTATUS = 0xC000_0002u32 as i32;
+pub const STATUS_MORE_ENTRIES: NTSTATUS = 0x0000_0105;
 pub const STATUS_INVALID_INFO_CLASS: NTSTATUS = 0xC000_0003u32 as i32;
 pub const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = 0xC000_0004u32 as i32;
 pub const STATUS_ACCESS_VIOLATION: NTSTATUS = 0xC000_0005u32 as i32;
@@ -310,6 +733,13 @@ pub const STATUS_NOT_SUPPORTED: NTSTATUS = 0xC000_00BBu32 as i32;
 pub const STATUS_NOT_A_DIRECTORY: NTSTATUS = 0xC000_0103u32 as i32;
 pub const STATUS_INVALID_ADDRESS: NTSTATUS = 0xC000_0141u32 as i32;
 pub const STATUS_PORT_NOT_SET: NTSTATUS = 0xC000_0353u32 as i32;
+
+pub const STATUS_UNKNOWN_REVISION: NTSTATUS = 0xC000_0058u32 as i32;
+pub const STATUS_REVISION_MISMATCH: NTSTATUS = 0xC000_0059u32 as i32;
+pub const STATUS_INVALID_ACL: NTSTATUS = 0xC000_0077u32 as i32;
+pub const STATUS_INVALID_SECURITY_DESCR: NTSTATUS = 0xC000_0079u32 as i32;
+pub const STATUS_ALLOTTED_SPACE_EXCEEDED: NTSTATUS = 0xC000_0099u32 as i32;
+pub const STATUS_BAD_DESCRIPTOR_FORMAT: NTSTATUS = 0xC000_00E7u32 as i32;
 
 const VER_NT_WORKSTATION: u8 = 1;
 
@@ -347,14 +777,25 @@ pub unsafe extern "win64" fn RtlGetNtVersionNumbers(major: *mut u32, minor: *mut
     }
 }
 
+// Facility handling adapted from Wine 12.0-rc2 dlls/ntdll/error.c,
+// Copyright 2000 Alexandre Julliard, 2002 Andriy Palamarchuk,
+// 2010 André Hentschel. SPDX-License-Identifier: LGPL-2.1-or-later
 pub fn ntstatus_to_win32(s: u32) -> u32 {
+    if s & 0x2000_0000 != 0 {
+        return s; // application-defined status
+    }
+    let s = if s >> 28 == 0xD { s & !0x1000_0000 } else { s };
     match s {
         0 | 0x4000_0010 => 0, // STATUS_SUCCESS | STATUS_RECEIVE_EXPEDITED
         0x0000_00C0 => WAIT_IO_COMPLETION,
         0x0000_0102 => err::ERROR_TIMEOUT,
         0x0000_0103 => err::ERROR_IO_PENDING,
+        0x0000_0123 => 759, // STATUS_PROCESS_NOT_IN_JOB
+        0x0000_0124 => 760, // STATUS_PROCESS_IN_JOB
         0x4000_0000 => 698, // STATUS_OBJECT_NAME_EXISTS -> ERROR_OBJECT_NAME_EXISTS
-        0x8000_0005 => err::ERROR_MORE_DATA,
+        0x4000_0025 => 722, // STATUS_TIMER_RESUME_IGNORED -> ERROR_TIMER_RESUME_IGNORED
+        0x0000_0105 | 0x8000_0005 => err::ERROR_MORE_DATA,
+        0x8000_0002 => err::ERROR_NOACCESS, // STATUS_DATATYPE_MISALIGNMENT
         0x8000_0006 => err::ERROR_NO_MORE_FILES,
         0x8000_001A => err::ERROR_NO_MORE_ITEMS,
         0xC000_0001 => 31,  // STATUS_UNSUCCESSFUL -> ERROR_GEN_FAILURE
@@ -362,7 +803,8 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0xC000_0003 => err::ERROR_INVALID_PARAMETER, // STATUS_INVALID_INFO_CLASS
         0xC000_0004 => 24,  // STATUS_INFO_LENGTH_MISMATCH -> ERROR_BAD_LENGTH
         0xC000_0005 => err::ERROR_NOACCESS,
-        0xC000_0008 => err::ERROR_INVALID_HANDLE,
+        0xC000_0008 | 0xC000_0235 => err::ERROR_INVALID_HANDLE,
+        0xC000_0206 => 1784, // STATUS_INVALID_BUFFER_SIZE -> ERROR_INVALID_USER_BUFFER
         0xC000_000B => err::ERROR_INVALID_PARAMETER, // STATUS_INVALID_CID
         0xC000_000D | 0xC000_00EF..=0xC000_00FA => err::ERROR_INVALID_PARAMETER,
         0xC000_000F => err::ERROR_FILE_NOT_FOUND, // STATUS_NO_SUCH_FILE
@@ -373,17 +815,57 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
             err::ERROR_INVALID_ADDRESS
         }
         0xC000_001A => err::ERROR_INVALID_PARAMETER, // STATUS_UNABLE_TO_FREE_VM
+        0xC000_001F => err::ERROR_ACCESS_DENIED, // STATUS_INVALID_VIEW_SIZE
         0xC000_0022 | 0xC000_00BA => err::ERROR_ACCESS_DENIED, // STATUS_ACCESS_DENIED | STATUS_FILE_IS_A_DIRECTORY
         0xC000_0023 => err::ERROR_INSUFFICIENT_BUFFER,
         0xC000_0024 => err::ERROR_INVALID_HANDLE,
+        0xC000_002A => 158, // STATUS_NOT_LOCKED
         0xC000_0033 => err::ERROR_INVALID_NAME,
         0xC000_0034 => err::ERROR_FILE_NOT_FOUND,
         0xC000_0035 => err::ERROR_ALREADY_EXISTS,
         0xC000_003A => err::ERROR_PATH_NOT_FOUND,
+        0xC000_003B => 161, // STATUS_OBJECT_PATH_SYNTAX_BAD -> ERROR_BAD_PATHNAME
+        0xC000_003C => 1117, // STATUS_DATA_OVERRUN -> ERROR_IO_DEVICE
+        0xC000_003F => 23, // STATUS_CRC_ERROR -> ERROR_CRC
         0xC000_0045 => err::ERROR_INVALID_PARAMETER, // STATUS_INVALID_PAGE_PROTECTION
+        0xC000_0046 => 288, // STATUS_MUTANT_NOT_OWNED -> ERROR_NOT_OWNER
         0xC000_0047 => err::ERROR_TOO_MANY_POSTS,
         0xC000_0049 => err::ERROR_INVALID_PARAMETER, // STATUS_SECTION_NOT_IMAGE
+        0xC000_0054 | 0xC000_0055 => 33, // FILE_LOCK_CONFLICT | LOCK_NOT_GRANTED
+        0x0000_0107 => 1301, // STATUS_SOME_NOT_MAPPED
+        0xC000_0060 => 1313, // STATUS_NO_SUCH_PRIVILEGE
+        0xC000_0073 => 1332, // STATUS_NONE_MAPPED
+        0xC000_00B5 => 121, // STATUS_IO_TIMEOUT -> ERROR_SEM_TIMEOUT
+        0xC000_00CD => 68, // STATUS_TOO_MANY_NAMES
+        0xC000_00D4 => 17, // STATUS_NOT_SAME_DEVICE
+        0xC000_009A => 1450, // STATUS_INSUFFICIENT_RESOURCES
+        0xC000_0106 => 206, // STATUS_NAME_TOO_LONG
+        0xC000_017C => 1018, // STATUS_KEY_DELETED
+        0xC000_017E => 1389, // STATUS_TOO_MANY_SIDS
+        0xC000_0188 => 1502, // STATUS_LOG_FILE_FULL -> ERROR_LOG_FILE_FULL
+        0xC002_0017 => 1722, // RPC_NT_SERVER_UNAVAILABLE
+        0xC000_0058 => 1305, // STATUS_UNKNOWN_REVISION
+        0xC000_0059 => 1306, // STATUS_REVISION_MISMATCH
+        0xC000_005A => 1307, // STATUS_INVALID_OWNER
+        0xC000_005B => 1308, // STATUS_INVALID_PRIMARY_GROUP
+        0xC000_005C => 1309, // STATUS_NO_IMPERSONATION_TOKEN
+        0xC000_007C => 1008, // STATUS_NO_TOKEN
+        0xC000_007F => 112, // STATUS_DISK_FULL
+        0xC000_00A5 => 1346, // STATUS_BAD_IMPERSONATION_LEVEL
+        0xC000_00E6 => 1360, // STATUS_GENERIC_NOT_MAPPED
         0xC000_0061 => err::ERROR_PRIVILEGE_NOT_HELD,
+        0xC000_0077 => 1336, // STATUS_INVALID_ACL
+        0xC000_0079 => 1338, // STATUS_INVALID_SECURITY_DESCR
+        0xC000_0088 => err::ERROR_INVALID_ADDRESS, // STATUS_NOT_MAPPED_DATA
+        0xC000_0089 => 1812, // STATUS_RESOURCE_DATA_NOT_FOUND
+        0xC000_008A => 1813, // STATUS_RESOURCE_TYPE_NOT_FOUND
+        0xC000_008B => 1814, // STATUS_RESOURCE_NAME_NOT_FOUND
+        0xC000_0204 => 1815, // STATUS_RESOURCE_LANG_NOT_FOUND
+        0xC000_0099 => 1344, // STATUS_ALLOTTED_SPACE_EXCEEDED
+        0xC000_00E7 => 1361, // STATUS_BAD_DESCRIPTOR_FORMAT
+        0xC000_011E => 1006, // STATUS_MAPPED_FILE_SIZE_ZERO
+        0xC000_0220 => 1132, // STATUS_MAPPED_ALIGNMENT
+        0xC000_01AC => 1656, // STATUS_NOT_SAME_OBJECT
         0xC000_0716 => err::ERROR_INVALID_NAME, // STATUS_INVALID_IDN_NORMALIZATION
         0xC000_0717 => err::ERROR_NO_UNICODE_TRANSLATION,
         0xC000_0078 => 1337, // STATUS_INVALID_SID -> ERROR_INVALID_SID
@@ -392,11 +874,12 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0xC000_00BB => err::ERROR_NOT_SUPPORTED,
         0xC000_0103 => 267, // STATUS_NOT_A_DIRECTORY -> ERROR_DIRECTORY
         0xC000_0120 => 995,  // STATUS_CANCELLED -> ERROR_OPERATION_ABORTED
+        0xC000_0129 => 565,  // STATUS_TOO_MANY_THREADS
         0xC000_0135 => err::ERROR_MOD_NOT_FOUND,
         0xC000_0139 => err::ERROR_PROC_NOT_FOUND,
         0xC000_014B => err::ERROR_BROKEN_PIPE, // STATUS_PIPE_BROKEN
         0xC000_0185 => 1117, // STATUS_IO_DEVICE_ERROR -> ERROR_IO_DEVICE
-        s if s & 0xFFFF_0000 == 0x8007_0000 => s & 0xFFFF,
+        s if matches!(s >> 16, 0xC001 | 0x8007 | 0xC007) => s & 0xFFFF,
         _ => 317, // ERROR_MR_MID_NOT_FOUND
     }
 }
@@ -421,7 +904,7 @@ pub unsafe extern "win64" fn NtCurrentTeb() -> *mut u8 {
     teb::current()
 }
 
-unsafe fn rusage_process_times_100ns() -> (u64, u64) {
+unsafe fn rusage_process_times_100ns() -> Option<(u64, u64)> {
     let mut ru: libc::rusage = std::mem::zeroed();
     if libc::getrusage(libc::RUSAGE_SELF, &mut ru) == 0 {
         let user = (ru.ru_utime.tv_sec.max(0) as u64)
@@ -430,9 +913,9 @@ unsafe fn rusage_process_times_100ns() -> (u64, u64) {
         let kernel = (ru.ru_stime.tv_sec.max(0) as u64)
             .saturating_mul(10_000_000)
             .saturating_add((ru.ru_stime.tv_usec.max(0) as u64).saturating_mul(10));
-        (kernel, user)
+        Some((kernel, user))
     } else {
-        (0, 0)
+        None
     }
 }
 
@@ -548,9 +1031,11 @@ pub unsafe extern "win64" fn NtQueryInformationProcess(h: HANDLE, class: u32, ou
             if len < 32 || out.is_null() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            std::ptr::write_bytes(out, 0, 32);
+            let Some((kernel, user)) = rusage_process_times_100ns() else {
+                return STATUS_UNSUCCESSFUL;
+            };
             let created = crate::kernel32::time::process_start_filetime();
-            let (kernel, user) = rusage_process_times_100ns();
+            std::ptr::write_bytes(out, 0, 32);
             std::ptr::write_unaligned(out as *mut u64, created); // CreationTime
             std::ptr::write_unaligned(out.add(16) as *mut u64, kernel); // KernelTime
             std::ptr::write_unaligned(out.add(24) as *mut u64, user); // UserTime
@@ -715,12 +1200,16 @@ pub unsafe extern "win64" fn NtQueryInformationProcess(h: HANDLE, class: u32, ou
             STATUS_SUCCESS
         }
         0x22 => {
-            // ProcessExecuteFlags: MEM_EXECUTE_OPTION_DISABLE (DEP enabled)
+            // Win64 ProcessExecuteFlags (Wine 12.0-rc2 dlls/ntdll/unix/process.c).
+            // DEP enabled, thunk emulation disabled, policy permanent.
             put_ret(4);
-            if len < 4 || out.is_null() {
+            if len != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            std::ptr::write_unaligned(out as *mut u32, 0x2F);
+            if out.is_null() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            out.cast::<u32>().write_unaligned(0x0d);
             STATUS_SUCCESS
         }
         0x24 => {
@@ -734,6 +1223,30 @@ pub unsafe extern "win64" fn NtQueryInformationProcess(h: HANDLE, class: u32, ou
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             std::ptr::write_unaligned(out as *mut u32, crate::kernel32::process::process_cookie() as u32);
+            STATUS_SUCCESS
+        }
+        0x2D => {
+            // PHNT ntpsapi.h, ProcessAffinityUpdateMode. Return the same
+            // guest policy bits as QueryProcessAffinityUpdateMode.
+            use crate::kernel32::memory::{guest_io_accessible, write_guest_io_bytes};
+            if !is_self {
+                return STATUS_ACCESS_DENIED;
+            }
+            if !ret.is_null()
+                && (!guest_io_accessible(ret as usize, 4, true)
+                    || write_guest_io_bytes(ret.cast(), &4u32.to_ne_bytes()).is_err())
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if len != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mode = crate::kernel32::process::affinity_update_mode();
+            if !guest_io_accessible(out as usize, 4, true)
+                || write_guest_io_bytes(out, &mode.to_ne_bytes()).is_err()
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
             STATUS_SUCCESS
         }
         0x3D => {
@@ -896,6 +1409,34 @@ pub unsafe extern "win64" fn NtQueryInformationThread(h: HANDLE, class: u32, out
             std::ptr::write_unaligned(out as *mut u32, (live <= 1) as u32);
             STATUS_SUCCESS
         }
+        16 | 20 => {
+            // ThreadIsIoPending, ThreadIsTerminated. Wine 12.0-rc2
+            // dlls/ntdll/unix/thread.c uses an exact four-byte result.
+            if len != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if out.is_null() && class == 16 {
+                return STATUS_ACCESS_DENIED;
+            }
+            let invalid = |p: usize| p == 0 || crate::kernel32::memory::inaccessible(p, 4, true).is_some();
+            if invalid(out as usize) || (!ret.is_null() && invalid(ret as usize)) {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let result = if class == 16 {
+                let Some(t) = tobj.as_ref() else {
+                    return STATUS_NOT_SUPPORTED;
+                };
+                let tid = t.tid.load(std::sync::atomic::Ordering::Acquire) as u32;
+                crate::kernel32::threads::thread_io_pending(tid)
+            } else if let Some(t) = tobj.as_ref() {
+                t.exit_code().is_some()
+            } else {
+                child_thr.as_ref().is_some_and(|t| t.process.current_exit_code().is_some())
+            };
+            out.cast::<u32>().write_unaligned(result as u32);
+            put_ret(4);
+            STATUS_SUCCESS
+        }
         0x11 => {
             // ThreadHideFromDebugger (1 byte)
             let Some(ref t) = tobj else {
@@ -1041,12 +1582,26 @@ pub unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, 
         2 => {
             // SystemPerformanceInformation (312 bytes)
             put_ret(312);
-            if len < 312 || out.is_null() {
+            if len < 312 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            std::ptr::write_bytes(out, 0, len as usize);
-            let avail_pages = (crate::kernel32::sysinfo::available_physical_memory() / 0x1000) as u32;
-            (out.add(8) as *mut u32).write_unaligned(avail_pages); // AvailablePages
+            if out.is_null() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let Some(available) = crate::kernel32::sysinfo::try_available_physical_memory() else {
+                return STATUS_UNSUCCESSFUL;
+            };
+            let Some(times) = crate::kernel32::time::processor_times_100ns() else {
+                return STATUS_UNSUCCESSFUL;
+            };
+            // Wine 12.0-rc2 include/winternl.h: four LARGE_INTEGERs and
+            // three operation counts precede AvailablePages. Offset 8 is
+            // ReadTransferCount. Leave unavailable counters at zero.
+            let idle = times.iter().fold(0u64, |sum, cpu| sum.saturating_add(cpu.idle));
+            let avail_pages = (available / 0x1000).min(u32::MAX as u64) as u32;
+            std::ptr::write_bytes(out, 0, 312);
+            out.cast::<u64>().write_unaligned(idle);
+            out.add(44).cast::<u32>().write_unaligned(avail_pages);
             STATUS_SUCCESS
         }
         3 => {
@@ -1076,57 +1631,23 @@ pub unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, 
             STATUS_SUCCESS
         }
         8 => {
-            // SystemProcessorPerformanceInformation (48 bytes per logical CPU)
-            let ncpus = crate::process::num_cpus().max(1) as usize;
+            // SystemProcessorPerformanceInformation, one 48-byte record per
+            // guest processor. KernelTime includes IdleTime as on Windows.
+            let ncpus = crate::process::num_cpus() as usize;
             let needed = (ncpus * 48) as u32;
             put_ret(needed);
             if len < needed || out.is_null() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            std::ptr::write_bytes(out, 0, needed as usize);
-            const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
-            extern "C" {
-                fn mach_host_self() -> u32;
-                static mach_task_self_: u32;
-                fn host_processor_info(
-                    host: u32,
-                    flavor: i32,
-                    out_processor_count: *mut u32,
-                    out_processor_info: *mut *mut i32,
-                    out_processor_info_cnt: *mut u32,
-                ) -> i32;
-                fn mach_vm_deallocate(task: u32, addr: u64, size: u64) -> i32;
-            }
-            let mut proc_cnt: u32 = 0;
-            let mut info_ptr: *mut i32 = std::ptr::null_mut();
-            let mut info_cnt: u32 = 0;
-            if host_processor_info(
-                mach_host_self(),
-                PROCESSOR_CPU_LOAD_INFO,
-                &mut proc_cnt,
-                &mut info_ptr,
-                &mut info_cnt,
-            ) == 0
-                && !info_ptr.is_null()
-            {
-                let hz = libc::sysconf(libc::_SC_CLK_TCK);
-                let tick_100ns = if hz > 0 { 10_000_000u64 / (hz as u64) } else { 100_000u64 };
-                let fill = (proc_cnt as usize).min(ncpus);
-                for cpu in 0..fill {
-                    let base = info_ptr.add(cpu * 4);
-                    let user_t = (*base.add(0) as u32 as u64).saturating_add(*base.add(3) as u32 as u64);
-                    let sys_t = *base.add(1) as u32 as u64;
-                    let idle_t = *base.add(2) as u32 as u64;
-                    let idle_100ns = idle_t.saturating_mul(tick_100ns);
-                    let kernel_100ns = sys_t.saturating_mul(tick_100ns).saturating_add(idle_100ns);
-                    let user_100ns = user_t.saturating_mul(tick_100ns);
-                    let entry = out.add(cpu * 48);
-                    std::ptr::write_unaligned(entry as *mut i64, idle_100ns as i64);
-                    std::ptr::write_unaligned(entry.add(8) as *mut i64, kernel_100ns as i64);
-                    std::ptr::write_unaligned(entry.add(16) as *mut i64, user_100ns as i64);
-                }
-                let bytes = (info_cnt as u64) * 4;
-                let _ = mach_vm_deallocate(mach_task_self_, info_ptr as u64, bytes);
+            let Some(times) = crate::kernel32::time::processor_times_100ns()
+                .filter(|records| records.len() == ncpus)
+            else {
+                return STATUS_UNSUCCESSFUL;
+            };
+            for (cpu, time) in times.into_iter().enumerate() {
+                out.add(cpu * 48).cast::<[u64; 6]>().write_unaligned([
+                    time.idle, time.kernel, time.user, 0, 0, 0,
+                ]);
             }
             STATUS_SUCCESS
         }
@@ -1143,6 +1664,21 @@ pub unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, 
             std::ptr::copy_nonoverlapping(path.as_ptr(), out.add(48), path.len());
             STATUS_SUCCESS
         }
+        28 => {
+            // SYSTEM_TIME_ADJUSTMENT_QUERY is two DWORDs, a BOOLEAN and
+            // three bytes of padding. Use the same fixed guest increment as
+            // GetSystemTimeAdjustment (Wine 12.0-rc2 unix/system.c).
+            put_ret(12);
+            if len != 12 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if out.is_null() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let increment = crate::kernel32::time::SYSTEM_TIME_INCREMENT;
+            out.cast::<[u32; 3]>().write_unaligned([increment, increment, 1]);
+            STATUS_SUCCESS
+        }
         0x23 => {
             // SystemKernelDebuggerInformation (2 bytes):
             // KdDebuggerEnabled = 0, KdDebuggerNotPresent = 1
@@ -1157,7 +1693,9 @@ pub unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, 
         0x49 => {
             // SystemLogicalProcessorInformation
             let mut io_len = len;
+            let saved = teb::last_error();
             let ok = crate::kernel32::sysinfo::GetLogicalProcessorInformation(out, &mut io_len);
+            teb::set_last_error(saved);
             put_ret(io_len);
             if ok != 0 {
                 STATUS_SUCCESS
@@ -1176,17 +1714,14 @@ pub unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, 
             (out.add(4) as *mut u32).write_unaligned(0x01); // CODEINTEGRITY_OPTION_ENABLED
             STATUS_SUCCESS
         }
-        0x6B => {
-            // SystemLogicalProcessorInformationEx (RelationAll = 0xFFFF)
-            let mut io_len = len;
-            let ok = crate::kernel32::sysinfo::GetLogicalProcessorInformationEx(0xFFFF, out, &mut io_len);
-            put_ret(io_len);
-            if ok != 0 {
-                STATUS_SUCCESS
-            } else {
-                STATUS_INFO_LENGTH_MISMATCH
-            }
+        83 | 107 => {
+            // The non-Ex queries select processor group zero or RelationAll.
+            let query = if class == 83 { 0u32 } else { 0xffff };
+            NtQuerySystemInformationEx(class, std::ptr::addr_of!(query).cast(), 4, out, len, ret)
         }
+        // These classes require a process-handle query in the Ex API.
+        // Preserve ReturnLength on this early validation failure.
+        175 | 181 | 230 => STATUS_INVALID_PARAMETER,
         0x9F => {
             // SystemKernelDebuggerInformationEx (3 bytes: Allowed=0, Enabled=0, Present=0)
             put_ret(3);
@@ -1211,10 +1746,19 @@ pub unsafe extern "win64" fn RtlVerifyVersionInfo(
     type_mask: u32,
     cond_mask: u64,
 ) -> NTSTATUS {
-    if crate::kernel32::sysinfo::VerifyVersionInfoW(v, type_mask, cond_mask) != 0 {
+    // Share the ordered component comparison with kernel32. Preserve both
+    // failure codes in Wine 12.0-rc2 dlls/ntdll/version.c without leaving
+    // the Win32 wrapper's LastError on the calling thread.
+    let saved = teb::last_error();
+    let ok = crate::kernel32::sysinfo::VerifyVersionInfoW(v, type_mask, cond_mask);
+    let error = teb::last_error();
+    teb::set_last_error(saved);
+    if ok != 0 {
         STATUS_SUCCESS
+    } else if error == err::ERROR_BAD_ARGUMENTS {
+        STATUS_INVALID_PARAMETER
     } else {
-        0xC000_0059u32 as i32 // STATUS_REVISION_MISMATCH
+        STATUS_REVISION_MISMATCH
     }
 }
 
@@ -1343,7 +1887,16 @@ pub unsafe extern "win64" fn NtYieldExecution() -> NTSTATUS {
     STATUS_SUCCESS
 }
 
+pub unsafe extern "win64" fn NtCompareObjects(first: HANDLE, second: HANDLE) -> NTSTATUS {
+    crate::kernel32::module::compare_objects(first, second)
+}
+
+const STATUS_HANDLE_NOT_CLOSABLE: NTSTATUS = 0xc000_0235u32 as i32;
+
 pub unsafe extern "win64" fn NtClose(h: HANDLE) -> NTSTATUS {
+    if crate::handles::is_protected_from_close(h) {
+        return STATUS_HANDLE_NOT_CLOSABLE;
+    }
     if crate::kernel32::threads::CloseHandle(h) != 0 {
         STATUS_SUCCESS
     } else {
@@ -1361,8 +1914,8 @@ pub unsafe extern "win64" fn RtlFreeHeap(h: HANDLE, flags: u32, p: *mut c_void) 
 pub unsafe extern "win64" fn RtlReAllocateHeap(h: HANDLE, flags: u32, p: *mut c_void, size: usize) -> *mut c_void {
     crate::kernel32::memory::HeapReAlloc(h, flags, p, size)
 }
-pub unsafe extern "win64" fn RtlSizeHeap(_h: HANDLE, _flags: u32, p: *mut c_void) -> usize {
-    heap::size(p).unwrap_or(usize::MAX)
+pub unsafe extern "win64" fn RtlSizeHeap(h: HANDLE, flags: u32, p: *mut c_void) -> usize {
+    crate::kernel32::memory::HeapSize(h, flags, p)
 }
 
 // Memory
@@ -1417,7 +1970,7 @@ pub unsafe extern "win64" fn RtlInitUnicodeString(us: *mut UNICODE_STRING, s: LP
     if us.is_null() {
         return;
     }
-    let n = if s.is_null() { 0 } else { wcslen(s) };
+    let n = if s.is_null() { 0 } else { crate::strings::wcslen(s) };
     let bytes = n.saturating_mul(2).min(0xFFFC) as u16;
     std::ptr::write_unaligned(
         us,
@@ -1474,7 +2027,7 @@ pub unsafe extern "win64" fn RtlInitAnsiString(dest: *mut ANSI_STRING, src: LPCS
         );
         return;
     }
-    let len = strlen(src).min(0xFFFE) as u16;
+    let len = crate::strings::strlen(src).min(0xFFFE) as u16;
     std::ptr::write_unaligned(
         dest,
         ANSI_STRING {
@@ -1578,23 +2131,12 @@ pub unsafe extern "win64" fn NtAllocateVirtualMemoryEx(
     ext_params: *mut c_void,
     ext_count: u32,
 ) -> NTSTATUS {
-    if base_addr.is_null() || region_size.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let align = match crate::kernel32::memory::parse_extended_alignment(ext_params, ext_count) {
-        Ok(a) => a,
-        Err(_) => return STATUS_INVALID_PARAMETER,
-    };
-    let req_addr = std::ptr::read_unaligned(base_addr) as usize;
-    let req_size = std::ptr::read_unaligned(region_size);
-    match crate::kernel32::memory::nt_virtual_alloc(proc_, req_addr, req_size, alloc_type, page_prot, align) {
-        Ok((out_base, out_size)) => {
-            std::ptr::write_unaligned(base_addr, out_base as *mut c_void);
-            std::ptr::write_unaligned(region_size, out_size);
-            STATUS_SUCCESS
-        }
-        Err(e) => vm_err_to_ntstatus(e),
-    }
+    use crate::kernel32::memory::{nt_virtual_alloc_extended, MEM_COMMIT};
+    let protection = (alloc_type & MEM_COMMIT != 0).then_some(page_prot);
+    system::transform_range(base_addr, region_size, protection, |address, size| {
+        nt_virtual_alloc_extended(proc_, address, size, alloc_type, page_prot, ext_params, ext_count)
+            .map_err(vm_err_to_ntstatus)
+    })
 }
 
 pub unsafe extern "win64" fn RtlQueryWnfStateData(
@@ -1674,19 +2216,56 @@ pub unsafe extern "win64" fn RtlIsProcessorFeaturePresent(f: u32) -> u8 {
     crate::kernel32::sysinfo::processor_feature(f) as u8
 }
 
-pub unsafe extern "win64" fn LdrAddRefDll(_flags: u32, _h: HMODULE) -> NTSTATUS {
-    STATUS_SUCCESS
+// Wine 12.0-rc2 dlls/ntdll/misc.c and ntdll.spec define the same Win64
+// provider APIs as advapi32. All producers share one process-local registry.
+// Copyright 2000 Juergen Schmied, 2010 Marcus Meissner.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// @exports EtwEventActivityIdControl EtwEventEnabled EtwEventProviderEnabled EtwEventSetInformation
+// @exports EtwEventUnregister EtwEventWriteEx EtwEventWriteString EtwEventWriteTransfer
+// @exports EtwGetTraceEnableFlags EtwGetTraceEnableLevel EtwGetTraceLoggerHandle
+// @exports EtwLogTraceEvent EtwRegisterTraceGuidsA EtwTraceMessage EtwTraceMessageVa
+pub use crate::advapi32::{
+    EventActivityIdControl as EtwEventActivityIdControl, EventEnabled as EtwEventEnabled,
+    EventProviderEnabled as EtwEventProviderEnabled, EventSetInformation as EtwEventSetInformation,
+    EventUnregister as EtwEventUnregister, EventWriteEx as EtwEventWriteEx,
+    EventWriteString as EtwEventWriteString, EventWriteTransfer as EtwEventWriteTransfer,
+    GetTraceEnableFlags as EtwGetTraceEnableFlags, GetTraceEnableLevel as EtwGetTraceEnableLevel,
+    GetTraceLoggerHandle as EtwGetTraceLoggerHandle, RegisterTraceGuidsA as EtwRegisterTraceGuidsA,
+    TraceEvent as EtwLogTraceEvent, TraceMessage as EtwTraceMessage,
+    TraceMessageVa as EtwTraceMessageVa,
+};
+
+pub unsafe extern "win64" fn EtwRegisterTraceGuidsW(
+    callback: *const c_void,
+    context: *mut c_void,
+    control: *const u8,
+    count: u32,
+    classes: *mut u8,
+    image: LPCWSTR,
+    resource: LPCWSTR,
+    out: *mut u64,
+) -> u32 {
+    // Local registration does not install MOF resources. The shared
+    // backend rejects either non-null path before reading the strings.
+    crate::advapi32::classic_register(
+        callback, context, control, count, classes, image.cast(), resource.cast(), out,
+    )
 }
 
-pub unsafe extern "win64" fn EtwEventRegister(_g: *const GUID, _cb: *const c_void, _ctx: *mut c_void, h: *mut u64) -> u32 {
-    *h = 0;
-    0
+pub unsafe extern "win64" fn EtwUnregisterTraceGuids(registration: u64) -> u32 {
+    crate::advapi32::classic_unregister(registration)
 }
-pub unsafe extern "win64" fn EtwEventUnregister(_h: u64) -> u32 {
-    0
+
+pub unsafe extern "win64" fn EtwEventRegister(
+    guid: *const GUID, callback: *const c_void, context: *mut c_void, handle: *mut u64,
+) -> u32 {
+    crate::advapi32::EventRegister(guid.cast(), callback, context, handle)
 }
-pub unsafe extern "win64" fn EtwEventWrite(_h: u64, _d: *const c_void, _n: u32, _data: *const c_void) -> u32 {
-    0
+
+pub unsafe extern "win64" fn EtwEventWrite(
+    handle: u64, descriptor: *const c_void, count: u32, data: *const c_void,
+) -> u32 {
+    EtwEventWriteTransfer(handle, descriptor, std::ptr::null(), std::ptr::null(), count, data)
 }
 
 // ---------------------------------------------------------------------------
@@ -1701,30 +2280,15 @@ pub unsafe extern "win64" fn NtAllocateVirtualMemory(
     alloc_type: u32,
     protect: u32,
 ) -> NTSTATUS {
-    if base_addr.is_null() || region_size.is_null() {
+    use crate::kernel32::memory::{nt_virtual_alloc, MEM_COMMIT, MEM_RESERVE_PLACEHOLDER};
+    // MEM_RESERVE_PLACEHOLDER is only valid via NtAllocateVirtualMemoryEx / VirtualAlloc2.
+    if alloc_type & MEM_RESERVE_PLACEHOLDER != 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    // MEM_RESERVE_PLACEHOLDER (0x0004_0000) is only valid via NtAllocateVirtualMemoryEx / VirtualAlloc2.
-    if (alloc_type & 0x0004_0000) != 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let req_addr = std::ptr::read_unaligned(base_addr) as usize;
-    let req_size = std::ptr::read_unaligned(region_size);
-    match crate::kernel32::memory::nt_virtual_alloc(
-        proc_,
-        req_addr,
-        req_size,
-        alloc_type,
-        protect,
-        0x10000,
-    ) {
-        Ok((out_base, out_size)) => {
-            std::ptr::write_unaligned(base_addr, out_base as *mut c_void);
-            std::ptr::write_unaligned(region_size, out_size);
-            STATUS_SUCCESS
-        }
-        Err(e) => vm_err_to_ntstatus(e),
-    }
+    let protection = (alloc_type & MEM_COMMIT != 0).then_some(protect);
+    system::transform_range(base_addr, region_size, protection, |address, size| {
+        nt_virtual_alloc(proc_, address, size, alloc_type, protect, 0x10000).map_err(vm_err_to_ntstatus)
+    })
 }
 
 pub unsafe extern "win64" fn ZwAllocateVirtualMemory(
@@ -1744,19 +2308,21 @@ pub unsafe extern "win64" fn NtFreeVirtualMemory(
     region_size: *mut usize,
     free_type: u32,
 ) -> NTSTATUS {
-    if base_addr.is_null() || region_size.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let req_addr = std::ptr::read_unaligned(base_addr) as usize;
-    let req_size = std::ptr::read_unaligned(region_size);
-    match crate::kernel32::memory::nt_virtual_free(proc_, req_addr, req_size, free_type) {
-        Ok((out_base, out_size)) => {
-            std::ptr::write_unaligned(base_addr, out_base as *mut c_void);
-            std::ptr::write_unaligned(region_size, out_size);
-            STATUS_SUCCESS
+    use crate::kernel32::memory::{
+        free_range, nt_virtual_free, protect_output_accessible, PAGE_NOACCESS,
+    };
+    system::transform_range(base_addr, region_size, None, |address, size| {
+        // A zero-sized release covers the entire allocation, even when
+        // the base page and the parameter slots have different protections.
+        if let Some((start, span)) = free_range(address, size, free_type) {
+            for p in [base_addr as usize, region_size as usize] {
+                if !protect_output_accessible(p, size_of::<usize>(), start, span, PAGE_NOACCESS) {
+                    return Err(STATUS_ACCESS_VIOLATION);
+                }
+            }
         }
-        Err(e) => vm_err_to_ntstatus(e),
-    }
+        nt_virtual_free(proc_, address, size, free_type).map_err(vm_err_to_ntstatus)
+    })
 }
 
 pub unsafe extern "win64" fn ZwFreeVirtualMemory(
@@ -1775,19 +2341,12 @@ pub unsafe extern "win64" fn NtProtectVirtualMemory(
     new_protect: u32,
     old_protect: *mut u32,
 ) -> NTSTATUS {
-    if base_addr.is_null() || region_size.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let req_addr = std::ptr::read_unaligned(base_addr);
-    let req_size = std::ptr::read_unaligned(region_size);
-    match crate::kernel32::memory::nt_virtual_protect(proc_, req_addr, req_size, new_protect, old_protect) {
-        Ok((out_base, out_size)) => {
-            std::ptr::write_unaligned(base_addr, out_base as *mut c_void);
-            std::ptr::write_unaligned(region_size, out_size);
-            STATUS_SUCCESS
-        }
-        Err(e) => vm_err_to_ntstatus(e),
-    }
+    system::transform_range(base_addr, region_size, Some(new_protect), |address, size| {
+        crate::kernel32::memory::nt_virtual_protect(
+            proc_, address as *mut c_void, size, new_protect, old_protect,
+        )
+        .map_err(vm_err_to_ntstatus)
+    })
 }
 
 pub unsafe extern "win64" fn ZwProtectVirtualMemory(
@@ -1808,6 +2367,21 @@ pub unsafe extern "win64" fn NtQueryVirtualMemory(
     len: usize,
     ret_len: *mut usize,
 ) -> NTSTATUS {
+    if info_class == 1 {
+        // MemoryWorkingSetInformation enumerates registered guest mappings.
+        // The PSAPI helper also validates the process and return-length slot.
+        return crate::kernel32::psapi::query_working_set(proc_, info, len, ret_len);
+    }
+    if info_class == 4 {
+        // MemoryWorkingSetExInformation consumes address/flag records.
+        // The shared PSAPI helper validates the pseudo-handle and both buffers.
+        return crate::kernel32::psapi::query_working_set_ex(proc_, info, len, ret_len);
+    }
+    if !ret_len.is_null()
+        && crate::kernel32::memory::inaccessible(ret_len as usize, size_of::<usize>(), true).is_some()
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
     if let Err(e) = crate::kernel32::memory::check_vm_process_handle(proc_) {
         let st = vm_err_to_ntstatus(e);
         if !ret_len.is_null() {
@@ -1817,22 +2391,34 @@ pub unsafe extern "win64" fn NtQueryVirtualMemory(
         return st;
     }
     match info_class {
+        // MemoryRegionInformation and MemoryImageInformation use the same
+        // registered guest views as the Win32 memory queries.
+        3 | 6 => crate::kernel32::memory::query_virtual_memory_details(
+            base_addr, info_class, info, len, ret_len,
+        ),
         0 => {
             // MemoryBasicInformation
+            let saved = teb::last_error();
             let got = crate::kernel32::memory::VirtualQueryEx(
                 proc_,
                 base_addr,
                 info as *mut crate::kernel32::memory::MemoryBasicInformation,
                 len,
             );
+            let error = teb::last_error();
+            teb::set_last_error(saved);
             log::trace!("NtQueryVirtualMemory(Basic, proc={proc_:p}, {base_addr:p}) -> got={got}");
             if !ret_len.is_null() {
                 std::ptr::write_unaligned(ret_len, got);
             }
-            if got == 0 {
-                STATUS_INVALID_PARAMETER
-            } else {
+            if got != 0 {
                 STATUS_SUCCESS
+            } else if error == err::ERROR_NOACCESS {
+                STATUS_ACCESS_VIOLATION
+            } else if error == err::ERROR_INSUFFICIENT_BUFFER {
+                STATUS_INFO_LENGTH_MISMATCH
+            } else {
+                STATUS_INVALID_PARAMETER
             }
         }
         2 => {
@@ -1871,6 +2457,9 @@ pub unsafe extern "win64" fn NtQueryVirtualMemory(
                     "NtQueryVirtualMemory(MemoryMappedFilenameInformation, {base_addr:p}, len={len}) -> STATUS_BUFFER_OVERFLOW (need {needed} for {nt_path:?})"
                 );
                 return STATUS_BUFFER_OVERFLOW;
+            }
+            if crate::kernel32::memory::inaccessible(info as usize, needed, true).is_some() {
+                return STATUS_ACCESS_VIOLATION;
             }
             let out = info as *mut u8;
             std::ptr::write_bytes(out, 0, needed);
@@ -2141,7 +2730,7 @@ pub unsafe extern "win64" fn NtDuplicateObject(
     src_handle: HANDLE,
     dst_proc: HANDLE,
     target_handle: *mut HANDLE,
-    _desired_access: u32,
+    desired_access: u32,
     handle_attributes: u32,
     options: u32,
 ) -> NTSTATUS {
@@ -2156,13 +2745,19 @@ pub unsafe extern "win64" fn NtDuplicateObject(
         target_handle,
         flags,
         options,
+        desired_access,
     ) {
         Ok(()) => STATUS_SUCCESS,
         Err(e) => {
-            if !target_handle.is_null() {
-                std::ptr::write_unaligned(target_handle, std::ptr::null_mut());
+            use crate::kernel32::memory;
+            if !target_handle.is_null()
+                && (!memory::guest_io_accessible(target_handle as usize, 8, true)
+                    || memory::write_guest_io_bytes(target_handle.cast(), &[0; 8]).is_err())
+            {
+                return STATUS_ACCESS_VIOLATION;
             }
             match e {
+                crate::kernel32::threads::DuplicateError::NoAccess => STATUS_ACCESS_VIOLATION,
                 crate::kernel32::threads::DuplicateError::InvalidHandle => STATUS_INVALID_HANDLE,
                 crate::kernel32::threads::DuplicateError::AccessDenied => STATUS_ACCESS_DENIED,
                 crate::kernel32::threads::DuplicateError::InvalidParameter => STATUS_INVALID_PARAMETER,
@@ -2214,37 +2809,18 @@ pub unsafe extern "win64" fn RtlRemoveVectoredContinueHandler(handle: *mut c_voi
 }
 
 pub unsafe extern "win64" fn LdrGetDllHandle(
-    _pw_path: LPCWSTR,
+    pw_path: LPCWSTR,
     _unused: *const c_void,
     module_file_name: *const UNICODE_STRING,
     p_hmodule: *mut HMODULE,
 ) -> NTSTATUS {
-    if module_file_name.is_null() || p_hmodule.is_null() {
-        return STATUS_INVALID_PARAMETER;
+    // LDR_GET_DLL_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT. Share counted names,
+    // live image validation and search path handling with the Ex API.
+    let status = LdrGetDllHandleEx(1, pw_path, std::ptr::null_mut(), module_file_name, p_hmodule);
+    if status != STATUS_SUCCESS && !p_hmodule.is_null() && !module_file_name.is_null() {
+        p_hmodule.write_unaligned(std::ptr::null_mut());
     }
-    let us = std::ptr::read_unaligned(module_file_name);
-    if us.buf.is_null() || us.len == 0 {
-        std::ptr::write_unaligned(p_hmodule, std::ptr::null_mut());
-        return STATUS_INVALID_PARAMETER;
-    }
-    let words = (us.len as usize) / 2;
-    let units = read_wide_slice(us.buf, words);
-    let name = String::from_utf16_lossy(&units);
-    let trimmed = name.trim_end_matches('\0');
-    if trimmed.is_empty() {
-        std::ptr::write_unaligned(p_hmodule, std::ptr::null_mut());
-        return STATUS_INVALID_PARAMETER;
-    }
-    let h = crate::loader()
-        .get_module_handle(Some(trimmed))
-        .map(|base| base as HMODULE)
-        .unwrap_or(std::ptr::null_mut());
-    std::ptr::write_unaligned(p_hmodule, h);
-    if h.is_null() {
-        0xC000_0135u32 as i32 // STATUS_DLL_NOT_FOUND
-    } else {
-        STATUS_SUCCESS
-    }
+    status
 }
 
 pub(crate) unsafe fn nt_continue_with_callers(
@@ -2408,15 +2984,21 @@ unsafe fn object_attributes_name(obj_attr: *const c_void) -> Option<String> {
 
 pub unsafe extern "win64" fn NtCreateSection(
     section_handle: *mut HANDLE,
-    _desired_access: u32,
+    desired_access: u32,
     object_attributes: *const c_void,
     maximum_size: *const i64,
     section_page_protection: u32,
-    _allocation_attributes: u32,
+    allocation_attributes: u32,
     file_handle: HANDLE,
 ) -> NTSTATUS {
     if section_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
+    }
+    if crate::kernel32::memory::inaccessible(section_handle as usize, 8, true).is_some()
+        || (!object_attributes.is_null() && crate::kernel32::memory::inaccessible(object_attributes as usize, 48, false).is_some())
+        || (!maximum_size.is_null() && crate::kernel32::memory::inaccessible(maximum_size as usize, 8, false).is_some())
+    {
+        return STATUS_ACCESS_VIOLATION;
     }
     let max_size = if maximum_size.is_null() {
         0u64
@@ -2429,14 +3011,24 @@ pub unsafe extern "win64" fn NtCreateSection(
     };
     let backing = if file_handle.is_null() { INVALID_HANDLE_VALUE } else { file_handle };
     let name = object_attributes_name(object_attributes);
-    let h = crate::kernel32::file::create_mapping(backing, section_page_protection, max_size, name);
+    let flags = if object_attributes_flags(object_attributes) & OBJ_INHERIT != 0 {
+        crate::handles::HANDLE_FLAG_INHERIT
+    } else {
+        0
+    };
+    let saved = teb::last_error();
+    let h = crate::kernel32::file::create_mapping_with_access(
+        backing, section_page_protection | allocation_attributes, max_size, name, desired_access, flags,
+    );
+    let e = teb::last_error();
+    teb::set_last_error(saved);
     if h.is_null() {
-        let e = teb::last_error();
         log::debug!("NtCreateSection(prot={section_page_protection:#x}, size={max_size:#x}, file={file_handle:p}) failed: win32={e}");
         return match e {
             err::ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE,
             err::ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED,
             err::ERROR_NOT_ENOUGH_MEMORY => STATUS_NO_MEMORY,
+            err::ERROR_NOT_SUPPORTED => STATUS_NOT_SUPPORTED,
             _ => STATUS_INVALID_PARAMETER,
         };
     }
@@ -2483,7 +3075,7 @@ pub unsafe extern "win64" fn NtMapViewOfSection(
     if base_address.is_null() || view_size.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(total_size) = crate::kernel32::file::mapping_size(section_handle) else {
+    let Some((total_size, _, _)) = crate::kernel32::file::mapping_info(section_handle) else {
         return STATUS_INVALID_HANDLE;
     };
     let req_base = std::ptr::read_unaligned(base_address);
@@ -2883,7 +3475,12 @@ pub unsafe extern "win64" fn NtCreateFile(
 ) -> NTSTATUS {
     const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
     const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+    const FILE_NO_INTERMEDIATE_BUFFERING: u32 = 0x0000_0008;
+    const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x0000_0010;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
     const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 
@@ -2950,6 +3547,14 @@ pub unsafe extern "win64" fn NtCreateFile(
     }
     if (create_options & FILE_DELETE_ON_CLOSE) != 0 {
         flags |= FILE_FLAG_DELETE_ON_CLOSE;
+    }
+    // Preserve the unbuffered handle contract for the page-segment IO
+    // path (Wine 12.0-rc2 dlls/kernelbase/file.c and ntdll/unix/file.c).
+    if create_options & FILE_NO_INTERMEDIATE_BUFFERING != 0 {
+        flags |= FILE_FLAG_NO_BUFFERING;
+        if create_options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) == 0 {
+            flags |= FILE_FLAG_OVERLAPPED;
+        }
     }
     #[repr(C)]
     struct SecAttr {
@@ -3143,12 +3748,32 @@ pub unsafe extern "win64" fn ZwQueryFullAttributesFile(
     NtQueryFullAttributesFile(object_attributes, file_info)
 }
 
+// Preserve relative, absolute and infinite timeout conversion while
+// staging potentially unaligned guest fields, including the readable
+// subpage of a protected host page.
+unsafe fn checked_wait_timeout(timeout: *const i64) -> Result<Option<std::time::Duration>, NTSTATUS> {
+    if timeout.is_null() {
+        return Ok(None);
+    }
+    use crate::kernel32::memory;
+    let mut raw = [0u8; 8];
+    if !memory::guest_io_accessible(timeout as usize, 8, false)
+        || memory::read_guest_io_bytes(timeout.cast(), &mut raw).is_err()
+    {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+    Ok(nt_timeout_to_duration(&i64::from_le_bytes(raw)))
+}
+
 pub unsafe extern "win64" fn NtWaitForSingleObject(
     handle: HANDLE,
     alertable: u8,
     timeout: *const i64,
 ) -> NTSTATUS {
-    let dur = nt_timeout_to_duration(timeout);
+    let dur = match checked_wait_timeout(timeout) {
+        Ok(dur) => dur,
+        Err(status) => return status,
+    };
     if handle == crate::handles::CURRENT_PROCESS {
         if alertable != 0 {
             if crate::handles::alertable_sleep_duration(dur) {
@@ -3171,6 +3796,7 @@ pub unsafe extern "win64" fn NtWaitForSingleObject(
         crate::handles::WaitResult::Abandoned(_) => 0x0000_0080, // STATUS_ABANDONED_WAIT_0
         crate::handles::WaitResult::Timeout => 0x0000_0102,      // STATUS_TIMEOUT
         crate::handles::WaitResult::IoCompletion => 0x0000_00C0, // STATUS_USER_APC
+        crate::handles::WaitResult::Failed(err::ERROR_ACCESS_DENIED) => STATUS_ACCESS_DENIED,
         crate::handles::WaitResult::Failed(_) => STATUS_INVALID_HANDLE,
     }
 }
@@ -3195,34 +3821,24 @@ pub unsafe extern "win64" fn NtWaitForMultipleObjects(
         return STATUS_INVALID_PARAMETER;
     }
     let wait_all = wait_type == 0;
-    let mut objs = crate::handles::WaitableList::with_capacity(count as usize);
-    for i in 0..count as usize {
-        let h = std::ptr::read_unaligned(handles.add(i));
-        let Some(obj) = crate::handles::get(h) else {
-            return STATUS_INVALID_HANDLE;
-        };
-        if obj.waitable().is_none() {
-            return STATUS_INVALID_HANDLE;
-        }
-        objs.push(obj);
-    }
-    if wait_all {
-        let slice = objs.as_slice();
-        for i in 0..slice.len() {
-            for j in (i + 1)..slice.len() {
-                if std::sync::Arc::ptr_eq(&slice[i], &slice[j]) {
-                    return STATUS_INVALID_PARAMETER;
-                }
-            }
-        }
-    }
-    let dur = nt_timeout_to_duration(timeout);
+    let objs = match crate::kernel32::threads::resolve_waitables(handles, count as usize, wait_all) {
+        Ok(objs) => objs,
+        Err(err::ERROR_INVALID_PARAMETER) => return STATUS_INVALID_PARAMETER,
+        Err(err::ERROR_NOACCESS) => return STATUS_ACCESS_VIOLATION,
+        Err(err::ERROR_ACCESS_DENIED) => return STATUS_ACCESS_DENIED,
+        Err(_) => return STATUS_INVALID_HANDLE,
+    };
+    let dur = match checked_wait_timeout(timeout) {
+        Ok(dur) => dur,
+        Err(status) => return status,
+    };
     let r = crate::handles::wait_for_duration(objs.as_slice(), wait_all, dur, alertable != 0);
     match r {
         crate::handles::WaitResult::Object(i) => STATUS_WAIT_0 + i as NTSTATUS,
         crate::handles::WaitResult::Abandoned(i) => STATUS_ABANDONED_WAIT_0 + i as NTSTATUS,
         crate::handles::WaitResult::Timeout => STATUS_TIMEOUT,
         crate::handles::WaitResult::IoCompletion => STATUS_USER_APC,
+        crate::handles::WaitResult::Failed(err::ERROR_ACCESS_DENIED) => STATUS_ACCESS_DENIED,
         crate::handles::WaitResult::Failed(_) => STATUS_INVALID_HANDLE,
     }
 }
@@ -3761,6 +4377,9 @@ fn nt_canonical_object_type_name(raw: &'static str) -> &'static str {
 }
 
 fn object_nt_name(obj: &std::sync::Arc<dyn crate::handles::KObject>) -> Option<String> {
+    if let Some(name) = keyed::name(&**obj) {
+        return Some(format!(r"\BaseNamedObjects\{name}"));
+    }
     if let Some(f) = obj.as_any().downcast_ref::<crate::kernel32::file::FileObj>() {
         if !f.win_path.is_empty() {
             return Some(if f.win_path.starts_with('\\') {
@@ -3772,6 +4391,9 @@ fn object_nt_name(obj: &std::sync::Arc<dyn crate::handles::KObject>) -> Option<S
         return None;
     }
     if let Some(ev) = obj.as_any().downcast_ref::<crate::handles::Event>() {
+        if let Some(name) = crate::kernel32::sysinfo::memory_notification_name(ev) {
+            return Some(name.to_owned());
+        }
         return ev.name.as_ref().map(|n| format!("\\BaseNamedObjects\\{n}"));
     }
     if let Some(m) = obj.as_any().downcast_ref::<crate::handles::MutexObj>() {
@@ -3817,20 +4439,23 @@ pub(crate) unsafe fn nt_query_object(
             return STATUS_INVALID_HANDLE;
         };
         let fl = crate::handles::get_flags(handle).unwrap_or(0);
-        let access = obj
-            .as_any()
-            .downcast_ref::<crate::kernel32::file::FileObj>()
-            .map(|f| f.access)
-            .unwrap_or(0x001F_0003);
-        let strong = std::sync::Arc::strong_count(&obj) as u32;
-        let hcnt = strong.saturating_sub(1).max(1);
+        let (access, hcnt, pointers) = keyed::basic_info(&*obj).unwrap_or_else(|| {
+            let access = obj
+                .as_any()
+                .downcast_ref::<crate::kernel32::file::FileObj>()
+                .map(|f| f.access)
+                .or_else(|| crate::kernel32::file::mapping_info(handle).map(|(_, access, _)| access))
+                .unwrap_or(0x001F_0003);
+            let strong = std::sync::Arc::strong_count(&obj) as u32;
+            (access, strong.saturating_sub(1).max(1), strong.max(1))
+        });
         (
             nt_canonical_object_type_name(obj.type_name()),
             object_nt_name(&obj),
             fl,
             access,
             hcnt,
-            strong.max(1),
+            pointers,
         )
     };
 
@@ -3970,12 +4595,17 @@ pub(crate) unsafe fn nt_query_information_file(
     };
     let file_mode_flags = || -> u32 {
         const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
         const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
-        if (f.flags & FILE_FLAG_OVERLAPPED) == 0 {
-            FILE_SYNCHRONOUS_IO_NONALERT
-        } else {
-            0
+        const FILE_NO_INTERMEDIATE_BUFFERING: u32 = 0x0000_0008;
+        let mut options = 0;
+        if f.flags & FILE_FLAG_OVERLAPPED == 0 {
+            options |= FILE_SYNCHRONOUS_IO_NONALERT;
         }
+        if f.flags & FILE_FLAG_NO_BUFFERING != 0 {
+            options |= FILE_NO_INTERMEDIATE_BUFFERING;
+        }
+        options
     };
     let query_pos = || -> Result<i64, NTSTATUS> {
         let pos = libc::lseek(f.fd(), 0, libc::SEEK_CUR);
@@ -4932,7 +5562,7 @@ pub(crate) unsafe fn nt_open_key(
 
 pub(crate) unsafe fn nt_open_section(
     section_handle: *mut HANDLE,
-    _desired_access: u32,
+    desired_access: u32,
     object_attributes: *const c_void,
 ) -> NTSTATUS {
     if section_handle.is_null() {
@@ -4954,7 +5584,7 @@ pub(crate) unsafe fn nt_open_section(
     if let Some(existing) = names.get(&name) {
         if existing.has_open_handles() {
             if existing.as_any().is::<crate::kernel32::file::MappingObj>() {
-                let h = crate::handles::insert_with_flags(existing.clone(), handle_flags);
+                let h = crate::kernel32::file::mapping_handle(existing.clone(), desired_access, handle_flags);
                 drop(names);
                 std::ptr::write_unaligned(section_handle, h);
                 return STATUS_SUCCESS;
@@ -4975,9 +5605,9 @@ pub(crate) unsafe fn nt_query_section(
     section_information_length: usize,
     return_length: *mut usize,
 ) -> NTSTATUS {
+    const SECTION_QUERY: u32 = 1;
     const SECTION_BASIC_INFO_SIZE: usize = 24;
     const SECTION_IMAGE_INFO_SIZE: usize = 64;
-    const SEC_COMMIT: u32 = 0x0800_0000;
 
     if !return_length.is_null() {
         std::ptr::write_unaligned(return_length, 0);
@@ -4994,16 +5624,19 @@ pub(crate) unsafe fn nt_query_section(
             if section_information.is_null() {
                 return STATUS_ACCESS_VIOLATION;
             }
-            let Some(size) = crate::kernel32::file::mapping_size(section_handle) else {
+            let Some((size, access, attributes)) = crate::kernel32::file::mapping_info(section_handle) else {
                 return if crate::handles::get(section_handle).is_some() {
                     STATUS_OBJECT_TYPE_MISMATCH
                 } else {
                     STATUS_INVALID_HANDLE
                 };
             };
+            if access & SECTION_QUERY == 0 {
+                return STATUS_ACCESS_DENIED;
+            }
             std::ptr::write_bytes(section_information, 0, SECTION_BASIC_INFO_SIZE);
             std::ptr::write_unaligned(section_information.add(0) as *mut usize, 0);
-            std::ptr::write_unaligned(section_information.add(8) as *mut u32, SEC_COMMIT);
+            std::ptr::write_unaligned(section_information.add(8) as *mut u32, attributes);
             std::ptr::write_unaligned(section_information.add(16) as *mut i64, size as i64);
             if !return_length.is_null() {
                 std::ptr::write_unaligned(return_length, SECTION_BASIC_INFO_SIZE);
@@ -5021,12 +5654,15 @@ pub(crate) unsafe fn nt_query_section(
             if section_information.is_null() {
                 return STATUS_ACCESS_VIOLATION;
             }
-            if crate::kernel32::file::mapping_size(section_handle).is_none() {
+            let Some((_, access, _)) = crate::kernel32::file::mapping_info(section_handle) else {
                 return if crate::handles::get(section_handle).is_some() {
                     STATUS_OBJECT_TYPE_MISMATCH
                 } else {
                     STATUS_INVALID_HANDLE
                 };
+            };
+            if access & SECTION_QUERY == 0 {
+                return STATUS_ACCESS_DENIED;
             }
             STATUS_SECTION_NOT_IMAGE
         }
@@ -5110,6 +5746,390 @@ pub(crate) unsafe fn nt_wait_for_multiple_objects32(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nt_direct_entries_share_the_win64_context_and_version_targets() {
+        use crate::unwind::{Context, ExceptionRecord};
+        type F = *const pe_image::RuntimeFunction;
+        type P = *mut c_void;
+        type R = *const c_void;
+        macro_rules! shared {
+            ($name:ident, ($($ty:ty),*) -> $result:ty) => {{
+                let _: unsafe extern "win64" fn($($ty),*) -> $result = $name;
+                assert_eq!(crate::lookup("ntdll.dll", stringify!($name)), crate::lookup("kernel32.dll", stringify!($name)));
+            }};
+        }
+        shared!(RtlAddFunctionTable, (F, u32, u64) -> u8);
+        shared!(RtlAddGrowableFunctionTable, (*mut P, F, u32, u32, usize, usize) -> i32);
+        shared!(RtlCaptureContext, (*mut Context) -> ());
+        shared!(RtlDeleteFunctionTable, (F) -> u8);
+        shared!(RtlDeleteGrowableFunctionTable, (P) -> ());
+        shared!(RtlGrowFunctionTable, (P, u32) -> ());
+        shared!(RtlInstallFunctionTableCallback, (u64, u64, u32, R, R, *const u16) -> u8);
+        shared!(RtlLookupFunctionEntry, (u64, *mut u64, P) -> F);
+        shared!(RtlRestoreContext, (*mut Context, *mut ExceptionRecord) -> ());
+        shared!(RtlVirtualUnwind, (u32, u64, u64, F, *mut Context, *mut P, *mut u64, P) -> R);
+        shared!(VerSetConditionMask, (u64, u32, u8) -> u64);
+        // The context-capturing assembly entries are shared by address.
+        for name in [
+            "RtlCaptureStackBackTrace",
+            "RtlUnwind",
+            "RtlUnwindEx",
+            "RtlAddFunctionTable",
+            "RtlAddGrowableFunctionTable",
+            "RtlCaptureContext",
+            "RtlDeleteFunctionTable",
+            "RtlDeleteGrowableFunctionTable",
+            "RtlGrowFunctionTable",
+            "RtlInstallFunctionTableCallback",
+            "RtlLookupFunctionEntry",
+            "RtlRestoreContext",
+            "RtlVirtualUnwind",
+            "VerSetConditionMask",
+        ] {
+            let direct = EXPORTS.iter().find(|e| e.name == name).unwrap();
+            assert_eq!(
+                crate::lookup("kernel32.dll", name),
+                Some(direct.ptr.0),
+                "{name}"
+            );
+            assert_eq!(
+                crate::lookup("ntdll.dll", name),
+                Some(direct.ptr.0),
+                "{name}"
+            );
+        }
+        let _: unsafe extern "win64" fn() -> u32 = NtGetCurrentProcessorNumber;
+        let _: unsafe extern "win64" fn(u32, *mut u8, u32, *mut u32) -> NTSTATUS =
+            RtlGetNativeSystemInformation;
+        let _: unsafe extern "win64" fn(HANDLE, HANDLE) -> NTSTATUS = NtCompareObjects;
+        for (name, dll, original) in [
+            (
+                "NtGetCurrentProcessorNumber",
+                "kernel32.dll",
+                "GetCurrentProcessorNumber",
+            ),
+            (
+                "RtlGetNativeSystemInformation",
+                "ntdll.dll",
+                "NtQuerySystemInformation",
+            ),
+        ] {
+            let direct = EXPORTS.iter().find(|e| e.name == name).unwrap();
+            assert_eq!(crate::lookup(dll, original), Some(direct.ptr.0));
+        }
+    }
+
+    #[test]
+    fn rtl_version_comparisons_distinguish_bad_arguments_from_mismatches() {
+        unsafe {
+            let mut raw = [0x55u8; 286];
+            let v = raw.as_mut_ptr().add(1).cast::<u32>();
+            v.write_unaligned(284);
+            let saved = teb::last_error();
+            teb::set_last_error(0x7234_5678);
+            assert_eq!(RtlGetVersion(v), STATUS_SUCCESS);
+            let equal = VerSetConditionMask(0, 2, 1);
+            assert_eq!(equal, 1 << 3);
+            assert_eq!(RtlVerifyVersionInfo(v.cast(), 2, equal), STATUS_SUCCESS);
+            assert_eq!(
+                RtlVerifyVersionInfo(v.cast(), 2, 0),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                RtlVerifyVersionInfo(v.cast(), 0, equal),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                RtlVerifyVersionInfo(v.cast(), 0x40, VerSetConditionMask(0, 0x40, 1)),
+                STATUS_INVALID_PARAMETER
+            );
+            v.add(1).write_unaligned(teb::OS_MAJOR + 1);
+            assert_eq!(
+                RtlVerifyVersionInfo(v.cast(), 2, equal),
+                STATUS_REVISION_MISMATCH
+            );
+            assert_eq!(
+                RtlVerifyVersionInfo(v.cast(), 2, VerSetConditionMask(0, 2, 4)),
+                STATUS_SUCCESS
+            );
+            assert_eq!(teb::last_error(), 0x7234_5678);
+            teb::set_last_error(saved);
+            assert_eq!([raw[0], raw[285]], [0x55; 2]);
+        }
+    }
+
+    #[test]
+    fn nt_query_process_and_system_share_cpu_time_and_policy_layouts() {
+        use crate::handles::{CURRENT_PROCESS, CURRENT_THREAD};
+        use std::ptr::null_mut;
+        unsafe {
+            let mut raw = [0x55u8; 14];
+            let p = raw.as_mut_ptr().add(1);
+            let mut returned = 0;
+            assert_eq!(
+                NtQueryInformationProcess(CURRENT_PROCESS, 34, p, 8, &mut returned),
+                STATUS_INFO_LENGTH_MISMATCH
+            );
+            assert_eq!(returned, 4);
+            assert_eq!(
+                NtQueryInformationProcess(CURRENT_PROCESS, 34, null_mut(), 4, &mut returned),
+                STATUS_ACCESS_VIOLATION
+            );
+            assert_eq!(raw, [0x55; 14]);
+            assert_eq!(
+                NtQueryInformationProcess(CURRENT_PROCESS, 34, p, 4, &mut returned),
+                STATUS_SUCCESS
+            );
+            assert_eq!(p.cast::<u32>().read_unaligned(), 0x0d);
+            assert_eq!(raw[5], 0x55);
+            assert_eq!(
+                NtQueryInformationProcess(CURRENT_PROCESS, 45, p, 3, &mut returned),
+                STATUS_INFO_LENGTH_MISMATCH
+            );
+            assert_eq!(returned, 4);
+            assert_eq!(
+                NtQueryInformationProcess(CURRENT_PROCESS, 45, p, 4, 1usize as _),
+                STATUS_ACCESS_VIOLATION
+            );
+            assert_eq!(p.cast::<u32>().read_unaligned(), 0x0d);
+            assert_eq!(
+                NtQueryInformationProcess(CURRENT_PROCESS, 45, p, 4, &mut returned),
+                STATUS_SUCCESS
+            );
+            assert_eq!(p.cast::<u32>().read_unaligned(), crate::kernel32::process::affinity_update_mode());
+            assert_eq!([raw[0], raw[5]], [0x55; 2]);
+            assert_eq!(
+                RtlGetNativeSystemInformation(28, p, 11, &mut returned),
+                STATUS_INFO_LENGTH_MISMATCH
+            );
+            assert_eq!(returned, 12);
+            assert_eq!(
+                RtlGetNativeSystemInformation(28, p, 12, &mut returned),
+                STATUS_SUCCESS
+            );
+            assert_eq!(p.cast::<[u32; 3]>().read_unaligned(), [156_250, 156_250, 1]);
+            assert_eq!([raw[0], raw[13]], [0x55; 2]);
+            assert_eq!(
+                NtCompareObjects(CURRENT_PROCESS, CURRENT_PROCESS),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                NtCompareObjects(CURRENT_PROCESS, null_mut()),
+                STATUS_INVALID_HANDLE
+            );
+            let distinct = NtCompareObjects(CURRENT_PROCESS, CURRENT_THREAD);
+            assert_eq!(distinct as u32, 0xc000_01ac);
+            assert_eq!(RtlNtStatusToDosErrorNoTeb(distinct), 1656);
+            for (status, dos) in [
+                (0x0000_0105, 234),
+                (0x0000_0107, 1301),
+                (0xc000_001f, 5),
+                (0xc000_002a, 158),
+                (0xc000_0058, 1305),
+                (0xc000_0059, 1306),
+                (0xc000_0060, 1313),
+                (0xc000_0073, 1332),
+                (0xc000_0077, 1336),
+                (0xc000_0079, 1338),
+                (0xc000_0089, 1812),
+                (0xc000_008a, 1813),
+                (0xc000_008b, 1814),
+                (0xc000_0099, 1344),
+                (0xc000_00b5, 121),
+                (0xc000_00cd, 68),
+                (0xc000_00d4, 17),
+                (0xc000_00e7, 1361),
+                (0xc000_011e, 1006),
+                (0xc000_0129, 565),
+                (0xc000_017e, 1389),
+                (0xc000_0204, 1815),
+                (0xc000_0220, 1132),
+                (0xc002_0017, 1722),
+                (0x8007_0005, 5),
+                (0xc001_0006, 6),
+                (0xc007_2744, 10052),
+                (0xd007_2744, 10052),
+                (0xd000_0022, 5),
+                (0xe007_2744, 0xe007_2744),
+            ] {
+                assert_eq!(ntstatus_to_win32(status), dos, "{status:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn extended_virtual_memory_queries_validate_lengths_pointers_and_private_views() {
+        use crate::handles::CURRENT_PROCESS;
+        use crate::kernel32::memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        use std::ptr::null_mut;
+        unsafe {
+            let base = VirtualAlloc(
+                null_mut(),
+                0x10000,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            );
+            assert!(!base.is_null());
+            let mut raw = [0x5au8; 50];
+            let out = raw.as_mut_ptr().add(1).cast::<c_void>();
+            let mut result = [0x55u8; 10];
+            let ret = result.as_mut_ptr().add(1).cast::<usize>();
+            let query = |class, buf, len, size| {
+                NtQueryVirtualMemory(CURRENT_PROCESS, base, class, buf, len, size)
+            };
+            assert_eq!(query(3, out, 23, ret), STATUS_INFO_LENGTH_MISMATCH);
+            assert_eq!(
+                query(6, 1usize as *mut c_void, 24, ret),
+                STATUS_ACCESS_VIOLATION
+            );
+            assert_eq!(
+                query(3, out, 48, 1usize as *mut usize),
+                STATUS_ACCESS_VIOLATION
+            );
+            assert_eq!(result, [0x55; 10]);
+            assert_eq!(raw, [0x5a; 50]);
+            assert_eq!(query(3, out, 24, ret), STATUS_SUCCESS);
+            assert_eq!(ret.read_unaligned(), 48);
+            assert_eq!(out.cast::<usize>().read_unaligned(), base as usize);
+            assert_eq!(&raw[25..], &[0x5a; 25]);
+            assert_eq!(query(6, out, 48, ret), STATUS_SUCCESS);
+            assert_eq!(ret.read_unaligned(), 24);
+            assert_eq!(out.cast::<[usize; 3]>().read_unaligned(), [0; 3]);
+            assert_eq!(&raw[25..], &[0x5a; 25]);
+            assert_eq!(raw[0], 0x5a);
+            assert_eq!([result[0], result[9]], [0x55; 2]);
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn etw_nt_and_win32_producers_share_activity_and_registration() {
+        use std::ptr::{null, null_mut};
+        type R = *const c_void;
+        type P = *mut c_void;
+        type G = *const u8;
+        macro_rules! check {
+            ($name:ident, ($($ty:ty),*) -> $ret:ty) => {{
+                let _: unsafe extern "win64" fn($($ty),*) -> $ret = $name;
+                let s = stringify!($name);
+                let entry = EXPORTS.iter().find(|e| e.name == s).unwrap();
+                assert_eq!(crate::lookup("ntdll.dll", s), Some(entry.ptr.0));
+            }};
+        }
+        check!(EtwGetTraceEnableFlags, (u64) -> u32);
+        check!(EtwGetTraceEnableLevel, (u64) -> u8);
+        check!(EtwGetTraceLoggerHandle, (G) -> u64);
+        check!(EtwLogTraceEvent, (u64, G) -> u32);
+        check!(EtwTraceMessageVa, (u64, u32, G, u16, G) -> u32);
+        // Alias the real variadic thunk. A fixed-arity adapter would drop
+        // the caller's trailing pointer/size pairs on both architectures.
+        #[cfg(target_arch = "x86_64")]
+        check!(EtwTraceMessage, () -> ());
+        #[cfg(not(target_arch = "x86_64"))]
+        check!(EtwTraceMessage, (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u32);
+        check!(EtwRegisterTraceGuidsA, (R, P, G, u32, *mut u8, LPCSTR, LPCSTR, *mut u64) -> u32);
+        check!(EtwRegisterTraceGuidsW, (R, P, G, u32, *mut u8, LPCWSTR, LPCWSTR, *mut u64) -> u32);
+        check!(EtwUnregisterTraceGuids, (u64) -> u32);
+        check!(EtwEventActivityIdControl, (u32, *mut u8) -> u32);
+        check!(EtwEventRegister, (*const GUID, R, P, *mut u64) -> u32);
+        check!(EtwEventUnregister, (u64) -> u32);
+        check!(EtwEventEnabled, (u64, R) -> u8);
+        check!(EtwEventProviderEnabled, (u64, u8, u64) -> u8);
+        check!(EtwEventSetInformation, (u64, u32, R, u32) -> u32);
+        check!(EtwEventWrite, (u64, R, u32, R) -> u32);
+        check!(EtwEventWriteEx, (u64, R, u64, u32, G, G, u32, R) -> u32);
+        check!(EtwEventWriteString, (u64, u8, u64, LPCWSTR) -> u32);
+        check!(EtwEventWriteTransfer, (u64, R, G, G, u32, R) -> u32);
+        unsafe {
+            let last = teb::last_error();
+            let mut registration = [0xacu8; 10];
+            let slot = registration.as_mut_ptr().add(1).cast::<u64>();
+            let control = [0x27u8; 16];
+            unsafe extern "win64" fn callback(
+                _code: u32, _context: *mut c_void, _len: *mut u32, _buffer: *mut c_void,
+            ) -> u32 {
+                0
+            }
+            let request = callback as *const () as *const c_void;
+            assert_eq!(
+                EtwRegisterTraceGuidsW(null(), null_mut(), control.as_ptr(), 0, null_mut(), null(), null(), slot),
+                err::ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(registration, [0xac; 10]);
+            assert_eq!(
+                EtwRegisterTraceGuidsW(request, null_mut(), control.as_ptr(), 0, null_mut(), null(), null(), slot),
+                0
+            );
+            let first = slot.read_unaligned();
+            assert_ne!(first, 0);
+            assert_eq!(EtwUnregisterTraceGuids(first), 0);
+            assert_eq!(EtwUnregisterTraceGuids(first), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                crate::advapi32::RegisterTraceGuidsA(
+                    request, null_mut(), control.as_ptr(), 0, null_mut(), null(), null(), slot,
+                ),
+                0
+            );
+            assert_eq!(EtwUnregisterTraceGuids(slot.read_unaligned()), 0);
+            assert_eq!([registration[0], registration[9]], [0xac; 2]);
+            assert_eq!(EtwGetTraceLoggerHandle(null()), u64::MAX);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(EtwGetTraceEnableFlags(0), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(EtwGetTraceEnableLevel(0), 0);
+            assert_eq!(EtwLogTraceEvent(0, null()), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(EtwTraceMessageVa(0, 0, null(), 1, null()), err::ERROR_INVALID_HANDLE);
+            teb::set_last_error(last);
+
+            let mut id = [0x23u8; 18];
+            let mut saved = [0u8; 16];
+            assert_eq!(EtwEventActivityIdControl(1, saved.as_mut_ptr()), 0);
+            assert_eq!(EtwEventActivityIdControl(2, id.as_mut_ptr().add(1)), 0);
+            let mut shared = [0u8; 16];
+            assert_eq!(
+                crate::advapi32::EventActivityIdControl(1, shared.as_mut_ptr()),
+                0
+            );
+            assert_eq!(shared, [0x23; 16]);
+            assert_eq!(EtwEventActivityIdControl(4, saved.as_mut_ptr()), 0);
+            assert_eq!(saved, shared);
+
+            let mut bytes = [0x55u8; 10];
+            let out = bytes.as_mut_ptr().add(1).cast::<u64>();
+            assert_eq!(
+                EtwEventRegister(null(), null(), null_mut(), out),
+                err::ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(out.read_unaligned(), 0);
+            assert_eq!(
+                EtwEventRegister(id.as_ptr().add(1).cast(), null(), null_mut(), out),
+                0
+            );
+            let h = out.read_unaligned();
+            assert_ne!(h, 0);
+            assert_eq!([bytes[0], bytes[9]], [0x55; 2]);
+            let descriptor = [0u8; 17];
+            let d = descriptor.as_ptr().add(1).cast::<c_void>();
+            assert_eq!(EtwEventEnabled(h, d), 0);
+            assert_eq!(EtwEventProviderEnabled(h, 5, 0), 0);
+            let traits = [3u8, 0, 0];
+            assert_eq!(EtwEventSetInformation(h, 2, traits.as_ptr().cast(), 3), 0);
+            assert_eq!(EtwEventWrite(h, d, 0, null()), 0);
+            assert_eq!(EtwEventWrite(h, d, 1, null()), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(EtwEventWriteEx(h, d, 0, 0, null(), null(), 0, null()), 0);
+            assert_eq!(
+                EtwEventWriteEx(h, d, 0, 4, null(), null(), 0, null()),
+                err::ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(EtwEventWriteString(h, 5, 0, [97u16, 0].as_ptr()), 0);
+            assert_eq!(crate::advapi32::EventUnregister(h), 0);
+            assert_eq!(EtwEventUnregister(h), err::ERROR_INVALID_HANDLE);
+            assert_eq!(EtwEventWrite(h, d, 0, null()), err::ERROR_INVALID_HANDLE);
+        }
+    }
 
     #[test]
     fn api_set_queries_are_direct_ntdll_exports_with_the_schema_entry_addresses() {
@@ -5976,10 +6996,22 @@ mod tests {
             }
             assert_eq!(crate::kernel32::threads::CloseHandle(child_th), TRUE);
             assert_ne!(std::ptr::read_unaligned(buf.as_ptr() as *const usize), 0);
-            // ThreadActualBasePriority (0x19), 0x0D, and unimplemented ThreadIsIoPending (0x10)
-            // return honest STATUS_INVALID_INFO_CLASS rather than misrouting or fabricating 0.
+            // ThreadActualBasePriority (0x19) and 0x0D remain unsupported.
             assert_eq!(NtQueryInformationThread(crate::handles::CURRENT_THREAD, 0x0D, buf.as_mut_ptr(), 16, &mut ret), STATUS_INVALID_INFO_CLASS);
-            assert_eq!(NtQueryInformationThread(crate::handles::CURRENT_THREAD, 0x10, buf.as_mut_ptr(), 4, &mut ret), STATUS_INVALID_INFO_CLASS);
+            for class in [16, 20] {
+                let me = crate::handles::CURRENT_THREAD;
+                let mut odd = [0x55u8; 6];
+                let result = odd.as_mut_ptr().add(1);
+                ret = 43;
+                assert_eq!(NtQueryInformationThread(me, class, result, 5, &mut ret), STATUS_INFO_LENGTH_MISMATCH);
+                assert_eq!(ret, 43);
+                assert_eq!(NtQueryInformationThread(me, class, 1usize as *mut u8, 4, &mut ret), STATUS_ACCESS_VIOLATION);
+                assert_eq!(NtQueryInformationThread(me, class, result, 4, &mut ret), STATUS_SUCCESS);
+                let pending = crate::kernel32::threads::thread_io_pending(crate::kernel32::threads::GetCurrentThreadId());
+                assert_eq!(result.cast::<u32>().read_unaligned(), u32::from(class == 16 && pending));
+                assert_eq!([odd[0], odd[5]], [0x55; 2]);
+                assert_eq!(ret, 4);
+            }
             assert_eq!(NtQueryInformationThread(crate::handles::CURRENT_THREAD, 0x19, buf.as_mut_ptr(), 16, &mut ret), STATUS_INVALID_INFO_CLASS);
             let mut hidden = 99u8;
             assert_eq!(NtQueryInformationThread(crate::handles::CURRENT_THREAD, 0x11, &mut hidden, 1, &mut ret), STATUS_SUCCESS);
@@ -6310,6 +7342,71 @@ mod tests {
             assert_ne!(h, crate::handles::CURRENT_PROCESS);
             assert_eq!(crate::handles::get_flags(h), Some(crate::handles::HANDLE_FLAG_INHERIT));
             assert_eq!(NtClose(h), STATUS_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn free_virtual_memory_guards_slots_inside_the_released_allocation() {
+        use crate::handles::CURRENT_PROCESS;
+        use crate::kernel32::memory::{
+            VirtualAlloc, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        unsafe {
+            let allocation = VirtualAlloc(std::ptr::null_mut(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!allocation.is_null());
+            let output = allocation.cast::<u8>().add(0x8001);
+            let address = output.cast::<*mut c_void>();
+            let size = output.add(8).cast::<usize>();
+            address.write_unaligned(allocation);
+            size.write_unaligned(0);
+            assert_eq!(NtFreeVirtualMemory(CURRENT_PROCESS, address, size, MEM_RELEASE), STATUS_ACCESS_VIOLATION);
+            assert_eq!(NtFreeVirtualMemory(CURRENT_PROCESS, address, size, MEM_DECOMMIT), STATUS_ACCESS_VIOLATION);
+            assert_eq!(address.read_unaligned(), allocation);
+            assert_eq!(size.read_unaligned(), 0);
+            size.write_unaligned(0x1000);
+            assert_eq!(NtFreeVirtualMemory(CURRENT_PROCESS, address, size, MEM_DECOMMIT), STATUS_SUCCESS);
+            assert_eq!(address.read_unaligned(), allocation);
+            assert_eq!(size.read_unaligned(), 0x1000);
+            let mut base = allocation;
+            let mut total = 0usize;
+            assert_eq!(NtFreeVirtualMemory(CURRENT_PROCESS, &mut base, &mut total, MEM_RELEASE), STATUS_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn protect_virtual_memory_checks_inout_pages_before_mutation() {
+        use crate::handles::CURRENT_PROCESS;
+        use crate::kernel32::memory::{
+            read_guest_io_bytes, VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_READONLY, PAGE_READWRITE,
+        };
+        unsafe {
+            let allocation = VirtualAlloc(std::ptr::null_mut(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!allocation.is_null());
+            let base = allocation.cast::<u8>();
+            let address = base.add(1).cast::<*mut c_void>();
+            let size = base.add(9).cast::<usize>();
+            let mut old = 0x5555_5555;
+            let protect = |a, n, prev| NtProtectVirtualMemory(CURRENT_PROCESS, a, n, PAGE_READONLY, prev);
+
+            address.write_unaligned(base.add(159).cast());
+            size.write_unaligned(83);
+            assert_eq!(protect(1usize as *mut *mut c_void, size, &mut old), STATUS_ACCESS_VIOLATION);
+            assert_eq!(protect(address, 1usize as *mut usize, &mut old), STATUS_ACCESS_VIOLATION);
+            assert_eq!(protect(address, size, &mut old), STATUS_ACCESS_VIOLATION);
+            assert_eq!(old, 0x5555_5555);
+            assert_eq!(size.read_unaligned(), 83);
+            let target = base.add(0x1000);
+            address.write_unaligned(target.add(12).cast());
+            assert_eq!(protect(address, size, &mut old), STATUS_SUCCESS);
+            assert_eq!(old, PAGE_READWRITE);
+            // Read through the same 4 KiB guest staging interface that
+            // tolerates an adjacent subpage sharing this 16 KiB host page.
+            let mut result = [0u8; 16];
+            read_guest_io_bytes(base.add(1), &mut result).unwrap();
+            assert_eq!(usize::from_le_bytes(result[..8].try_into().unwrap()), target as usize);
+            assert_eq!(usize::from_le_bytes(result[8..].try_into().unwrap()), 0x1000);
+            assert_ne!(VirtualFree(allocation, 0, MEM_RELEASE), 0);
         }
     }
 

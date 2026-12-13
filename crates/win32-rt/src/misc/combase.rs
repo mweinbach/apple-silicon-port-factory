@@ -16,7 +16,69 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+
+pub(crate) mod interface;
+pub use interface::{
+    CoDisconnectObject, CoGetInterfaceAndReleaseStream, CoGetMarshalSizeMax, CoGetStandardMarshal,
+    CoMarshalInterThreadInterfaceInStream, CoMarshalInterface, CoReleaseMarshalData,
+    CoUnmarshalInterface, InternalCoStdMarshalObject, WdtpInterfacePointer_UserFree,
+    WdtpInterfacePointer_UserMarshal, WdtpInterfacePointer_UserSize,
+    WdtpInterfacePointer_UserUnmarshal,
+};
+// @exports CoDisconnectObject CoGetInterfaceAndReleaseStream CoGetMarshalSizeMax CoGetStandardMarshal
+// @exports CoMarshalInterThreadInterfaceInStream CoMarshalInterface CoReleaseMarshalData
+// @exports CoUnmarshalInterface InternalCoStdMarshalObject WdtpInterfacePointer_UserFree
+// @exports WdtpInterfacePointer_UserMarshal WdtpInterfacePointer_UserSize
+// @exports WdtpInterfacePointer_UserUnmarshal
+
+mod wait;
+pub use wait::{
+    CoRegisterMessageFilter, CoWaitForMultipleHandles,
+};
+// @exports CoRegisterMessageFilter CoWaitForMultipleHandles
+
+pub(in crate::misc) mod instance;
+pub use instance::{
+    CoGetInstanceFromFile, CoGetInstanceFromIStorage,
+};
+// @exports CoGetInstanceFromFile CoGetInstanceFromIStorage
+
+pub(super) mod lifecycle;
+pub use lifecycle::{RoRegisterForApartmentShutdown, RoUnregisterForApartmentShutdown};
+// @exports RoRegisterForApartmentShutdown RoUnregisterForApartmentShutdown
+pub use lifecycle::{
+    CoRegisterInitializeSpy, CoResumeClassObjects, CoRevokeInitializeSpy, CoSuspendClassObjects,
+};
+// @exports CoRegisterInitializeSpy CoResumeClassObjects CoRevokeInitializeSpy CoSuspendClassObjects
+
+pub(super) mod malloc;
+pub use malloc::{
+    CoRegisterMallocSpy, CoRevokeMallocSpy,
+};
+// @exports CoRegisterMallocSpy CoRevokeMallocSpy
+
+mod parameterized;
+pub use parameterized::{
+    RoFreeParameterizedTypeExtra, RoGetParameterizedTypeInstanceIID,
+    RoParameterizedTypeExtraGetTypeSignature,
+};
+// @exports RoFreeParameterizedTypeExtra RoGetParameterizedTypeInstanceIID
+// @exports RoParameterizedTypeExtraGetTypeSignature
+
+mod call_context;
+pub use call_context::{
+    CoImpersonateClient, CoQueryClientBlanket, CoRevertToSelf,
+};
+// @exports CoImpersonateClient CoQueryClientBlanket CoRevertToSelf
+
+pub(crate) mod bitmap;
+pub use bitmap::{
+    HBITMAP_UserFree, HBITMAP_UserMarshal, HBITMAP_UserSize, HBITMAP_UserUnmarshal,
+    HPALETTE_UserFree, HPALETTE_UserMarshal, HPALETTE_UserSize, HPALETTE_UserUnmarshal,
+};
+// @exports HBITMAP_UserFree HBITMAP_UserMarshal HBITMAP_UserSize HBITMAP_UserUnmarshal
+// @exports HPALETTE_UserFree HPALETTE_UserMarshal HPALETTE_UserSize HPALETTE_UserUnmarshal
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -30,7 +92,6 @@ const E_UNEXPECTED: HRESULT = 0x8000_FFFFu32 as i32;
 const CO_E_NOTINITIALIZED: HRESULT = 0x8004_01F0u32 as i32;
 const CO_E_NOT_SUPPORTED: HRESULT = 0x8000_4021u32 as i32;
 const REGDB_E_CLASSNOTREG: HRESULT = 0x8004_0154u32 as i32;
-const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
 
 // RO_ERROR_REPORTING_FLAGS
@@ -726,32 +787,24 @@ enum AptModel {
     Mta,
 }
 
-#[derive(Clone, Copy, Default)]
-struct ThreadAptState {
-    refs: u32,
-    model: Option<AptModel>,
-    apt_id: u64,
-    context_token: usize,
-}
-
 thread_local! {
-    static THREAD_APT: Cell<ThreadAptState> = const {
-        Cell::new(ThreadAptState {
-            refs: 0,
-            model: None,
-            apt_id: 0,
-            context_token: 0,
-        })
-    };
+    static STA_CONTEXT_TOKEN: Arc<ContextOwner> = Arc::new(ContextOwner(new_context_obj()));
 }
 
-static MAIN_STA_CLAIMED: AtomicU32 = AtomicU32::new(0);
-static ACTIVE_MTA_THREADS: AtomicU32 = AtomicU32::new(0);
+// Hold one native reference throughout the owner's lifetime. Another
+// thread retrieving the main STA pins the owner across QueryInterface.
+struct ContextOwner(usize);
+
+impl Drop for ContextOwner {
+    fn drop(&mut self) {
+        unsafe { context_release(self.0 as *mut ContextObj); }
+    }
+}
+
+static MAIN_STA_TOKEN: Mutex<Option<Arc<ContextOwner>>> = Mutex::new(None);
 static MTA_USAGE_COOKIES: LazyLock<Mutex<HashSet<usize>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static NEXT_COOKIE_ID: AtomicUsize = AtomicUsize::new(0x1000);
-static NEXT_APT_ID: AtomicU64 = AtomicU64::new(1);
-static MTA_APT_ID: LazyLock<u64> = LazyLock::new(|| NEXT_APT_ID.fetch_add(1, Ordering::Relaxed));
 
 // COM apartment context object returned by CoGetContextToken.
 // Dual-vtable layout matching Wine `dlls/combase/combase.c` (`struct thread_context`):
@@ -763,6 +816,7 @@ static MTA_APT_ID: LazyLock<u64> = LazyLock::new(|| NEXT_APT_ID.fetch_add(1, Ord
 struct ContextObj {
     vtbl_obj_context: *const usize,
     vtbl_callback: *const usize,
+    refs: AtomicU32,
 }
 
 static OBJ_CONTEXT_VTBL: OnceLock<[usize; 14]> = OnceLock::new();
@@ -778,10 +832,13 @@ unsafe extern "win64" fn obj_context_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    if ppv.is_null() {
+    if ppv.is_null() || crate::kernel32::memory::inaccessible(ppv as usize, 8, true).is_some() {
         return E_POINTER;
     }
     write_null_out(ppv);
+    if riid.is_null() || crate::kernel32::memory::inaccessible(riid as usize, 16, false).is_some() {
+        return E_INVALIDARG;
+    }
     let Some(iid) = read_guid(riid) else {
         return E_INVALIDARG;
     };
@@ -790,9 +847,11 @@ unsafe extern "win64" fn obj_context_qi(
         || iid == IID_IContext
         || iid == IID_IAgileObject
     {
+        context_add_ref(this);
         std::ptr::write_unaligned(ppv, this as *mut c_void);
         S_OK
     } else if iid == IID_IContextCallback {
+        context_add_ref(this);
         std::ptr::write_unaligned(
             ppv,
             std::ptr::addr_of_mut!((*this).vtbl_callback) as *mut c_void,
@@ -803,12 +862,24 @@ unsafe extern "win64" fn obj_context_qi(
     }
 }
 
-unsafe extern "win64" fn context_add_ref(_this: *mut c_void) -> u32 {
-    2
+unsafe extern "win64" fn context_add_ref(this: *mut ContextObj) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "win64" fn context_release(_this: *mut c_void) -> u32 {
-    1
+unsafe extern "win64" fn context_release(this: *mut ContextObj) -> u32 {
+    let remaining = (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if remaining == 0 {
+        drop(Box::from_raw(this));
+    }
+    remaining
+}
+
+unsafe extern "win64" fn callback_add_ref(this: *mut c_void) -> u32 {
+    context_add_ref(context_from_callback(this))
+}
+
+unsafe extern "win64" fn callback_release(this: *mut c_void) -> u32 {
+    context_release(context_from_callback(this))
 }
 
 unsafe extern "win64" fn obj_context_set_property(
@@ -859,7 +930,7 @@ unsafe extern "win64" fn cb_qi(
 }
 
 unsafe extern "win64" fn context_callback(
-    _this: *mut c_void,
+    this: *mut c_void,
     pfn_callback: *const c_void,
     p_param: *mut c_void,
     _riid: *const Guid,
@@ -869,7 +940,18 @@ unsafe extern "win64" fn context_callback(
     if pfn_callback.is_null() {
         return E_INVALIDARG;
     }
-    crate::call_guest8(pfn_callback as usize, p_param as u64, 0, 0, 0, 0, 0, 0, 0) as HRESULT
+    let Some(active) = current_context_token() else {
+        return CO_E_NOTINITIALIZED;
+    };
+    if active != context_from_callback(this) as usize {
+        log::warn!("IContextCallback cannot switch to another apartment without a COM proxy");
+        return 0x8001_010eu32 as i32; // RPC_E_WRONG_THREAD
+    }
+    let callback = match interface::validate_function(pfn_callback as usize) {
+        Ok(callback) => callback,
+        Err(hr) => return hr,
+    };
+    crate::call_guest8(callback, p_param as u64, 0, 0, 0, 0, 0, 0, 0) as HRESULT
 }
 
 fn obj_context_vtbl() -> *const usize {
@@ -898,8 +980,8 @@ fn context_callback_vtbl() -> *const usize {
     register_vtable_once(&CONTEXT_CALLBACK_VTBL, || {
         [
             cb_qi as *const () as usize,
-            context_add_ref as *const () as usize,
-            context_release as *const () as usize,
+            callback_add_ref as *const () as usize,
+            callback_release as *const () as usize,
             context_callback as *const () as usize,
         ]
     })
@@ -909,81 +991,14 @@ fn new_context_obj() -> usize {
     Box::into_raw(Box::new(ContextObj {
         vtbl_obj_context: obj_context_vtbl(),
         vtbl_callback: context_callback_vtbl(),
+        refs: AtomicU32::new(1),
     })) as usize
 }
 
 static MTA_CONTEXT_TOKEN: LazyLock<usize> = LazyLock::new(new_context_obj);
 
 fn has_implicit_mta() -> bool {
-    if ACTIVE_MTA_THREADS.load(Ordering::Acquire) > 0 {
-        return true;
-    }
-    !MTA_USAGE_COOKIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty()
-}
-
-fn track_apt_init(want_sta: bool) -> HRESULT {
-    THREAD_APT.with(|cell| {
-        let mut st = cell.get();
-        if st.refs == 0 {
-            let model = if want_sta {
-                let is_main = MAIN_STA_CLAIMED
-                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok();
-                AptModel::Sta { is_main }
-            } else {
-                ACTIVE_MTA_THREADS.fetch_add(1, Ordering::AcqRel);
-                AptModel::Mta
-            };
-            st.refs = 1;
-            st.model = Some(model);
-            st.apt_id = match model {
-                AptModel::Mta => *MTA_APT_ID,
-                AptModel::Sta { .. } => NEXT_APT_ID.fetch_add(1, Ordering::Relaxed),
-            };
-            if matches!(model, AptModel::Sta { .. }) && st.context_token == 0 {
-                st.context_token = new_context_obj();
-            }
-            cell.set(st);
-            S_OK
-        } else {
-            let cur_is_sta = matches!(st.model, Some(AptModel::Sta { .. }));
-            if cur_is_sta == want_sta {
-                st.refs = st.refs.saturating_add(1);
-                cell.set(st);
-                S_FALSE
-            } else {
-                RPC_E_CHANGED_MODE
-            }
-        }
-    })
-}
-
-fn track_apt_uninit() {
-    THREAD_APT.with(|cell| {
-        let mut st = cell.get();
-        if st.refs == 0 {
-            return;
-        }
-        st.refs -= 1;
-        if st.refs == 0 {
-            match st.model.take() {
-                Some(AptModel::Sta { is_main }) => {
-                    if is_main {
-                        MAIN_STA_CLAIMED.store(0, Ordering::Release);
-                    }
-                }
-                Some(AptModel::Mta) => {
-                    ACTIVE_MTA_THREADS.fetch_sub(1, Ordering::AcqRel);
-                }
-                None => {}
-            }
-            st.apt_id = 0;
-        }
-        cell.set(st);
-    });
+    PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).mta_users != 0
 }
 
 pub unsafe extern "win64" fn CoIncrementMTAUsage(cookie: *mut *mut c_void) -> HRESULT {
@@ -1009,7 +1024,9 @@ pub unsafe extern "win64" fn CoDecrementMTAUsage(cookie: *mut c_void) -> HRESULT
         .unwrap_or_else(|e| e.into_inner())
         .remove(&(cookie as usize));
     if removed {
-        release_proxy_registry(true);
+        if let Some(id) = release_proxy_registry(true) {
+            retire_apartment(id);
+        }
         S_OK
     } else {
         E_INVALIDARG
@@ -1023,7 +1040,7 @@ pub unsafe extern "win64" fn CoGetApartmentType(
     if apt_type.is_null() || qualifier.is_null() {
         return E_INVALIDARG;
     }
-    let model = THREAD_APT.with(|c| c.get().model);
+    let model = PROXY_APARTMENT.with(|p| p.borrow().as_ref().map(|a| a.model));
     match model {
         Some(AptModel::Mta) => {
             std::ptr::write_unaligned(apt_type, APTTYPE_MTA);
@@ -1054,39 +1071,69 @@ pub unsafe extern "win64" fn CoGetApartmentType(
     }
 }
 
+fn current_context_token() -> Option<usize> {
+    match current_apartment_id()? {
+        ApartmentId::Mta(_) => Some(*MTA_CONTEXT_TOKEN),
+        ApartmentId::Sta(_) => Some(STA_CONTEXT_TOKEN.with(|token| token.0)),
+    }
+}
+
 pub unsafe extern "win64" fn CoGetContextToken(token: *mut usize) -> HRESULT {
-    if token.is_null() {
+    if token.is_null() || crate::kernel32::memory::inaccessible(token as usize, 8, true).is_some() {
         return E_POINTER;
     }
-    let st = THREAD_APT.with(|c| c.get());
-    if let Some(model) = st.model {
-        let tok = match model {
-            AptModel::Mta => *MTA_CONTEXT_TOKEN,
-            AptModel::Sta { .. } => st.context_token,
-        };
-        std::ptr::write_unaligned(token, tok);
-        S_OK
-    } else if has_implicit_mta() {
-        std::ptr::write_unaligned(token, *MTA_CONTEXT_TOKEN);
-        S_OK
-    } else {
-        CO_E_NOTINITIALIZED
+    let Some(context) = current_context_token() else {
+        return CO_E_NOTINITIALIZED;
+    };
+    token.write_unaligned(context);
+    S_OK
+}
+
+// Microsoft Learn CoGetDefaultContext (combaseapi.h) excludes APTTYPE_STA.
+// An apartment's default context has no COM+ configuration services.
+pub unsafe extern "win64" fn CoGetDefaultContext(
+    apartment: i32,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() || crate::kernel32::memory::inaccessible(out as usize, 8, true).is_some() {
+        return E_INVALIDARG;
     }
+    write_null_out(out);
+    if iid.is_null() || crate::kernel32::memory::inaccessible(iid as usize, 16, false).is_some()
+        || !matches!(apartment, APTTYPE_CURRENT | APTTYPE_MTA | 2 | APTTYPE_MAINSTA)
+    {
+        return E_INVALIDARG;
+    }
+    let Some(current) = current_context_token() else {
+        return CO_E_NOTINITIALIZED;
+    };
+    let token = match apartment {
+        APTTYPE_CURRENT => current,
+        APTTYPE_MTA => *MTA_CONTEXT_TOKEN,
+        APTTYPE_MAINSTA => {
+            let main = MAIN_STA_TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(main) = main else {
+                return CO_E_NOTINITIALIZED;
+            };
+            return obj_context_qi(main.0 as *mut ContextObj, iid, out);
+        }
+        _ => {
+            log::warn!("CoGetDefaultContext has no neutral apartment service");
+            return E_NOINTERFACE;
+        }
+    };
+    obj_context_qi(token as *mut ContextObj, iid, out)
 }
 
 pub unsafe extern "win64" fn RoGetApartmentIdentifier(identifier: *mut u64) -> HRESULT {
     if identifier.is_null() {
         return E_INVALIDARG;
     }
-    let st = THREAD_APT.with(|c| c.get());
-    let id = if st.apt_id != 0 {
-        st.apt_id
-    } else if has_implicit_mta() {
-        *MTA_APT_ID
-    } else {
+    let Some(id) = current_apartment_id() else {
         return CO_E_NOTINITIALIZED;
     };
-    std::ptr::write_unaligned(identifier, id);
+    identifier.write_unaligned(id.number());
     S_OK
 }
 
@@ -1103,8 +1150,9 @@ static RO_REGISTERED_FACTORIES: LazyLock<Mutex<HashMap<usize, Vec<(String, Regis
 static NEXT_RO_COOKIE: AtomicUsize = AtomicUsize::new(0x2000);
 
 pub unsafe extern "win64" fn RoInitialize(init_type: u32) -> HRESULT {
+    const COINIT_DISABLE_OLE1DDE: u32 = 4;
     match init_type {
-        0 => CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED),
+        0 => CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE),
         1 => CoInitializeEx(std::ptr::null_mut(), 0),
         _ => E_INVALIDARG,
     }
@@ -2023,19 +2071,10 @@ pub unsafe extern "win64" fn RoGetAgileReference(
 // ---------------------------------------------------------------------------
 
 pub unsafe extern "win64" fn CoInitializeEx(pv_reserved: *mut c_void, dw_coinit: u32) -> HRESULT {
-    if !pv_reserved.is_null() {
-        return E_INVALIDARG;
-    }
-    let hr = ole32::CoInitializeEx(pv_reserved, dw_coinit);
-    if hr >= 0 {
-        let want_sta = (dw_coinit & COINIT_APARTMENTTHREADED) != 0;
-        let _ = track_apt_init(want_sta);
-    }
-    hr
+    ole32::CoInitializeEx(pv_reserved, dw_coinit)
 }
 
 pub unsafe extern "win64" fn CoUninitialize() {
-    track_apt_uninit();
     ole32::CoUninitialize();
 }
 
@@ -2156,8 +2195,8 @@ pub unsafe extern "win64" fn CoFreeUnusedLibraries() {
     ole32::CoFreeUnusedLibraries()
 }
 
-pub unsafe extern "win64" fn CoFreeUnusedLibrariesEx(_dw_unload_delay: u32, _dw_reserved: u32) {
-    ole32::CoFreeUnusedLibraries()
+pub unsafe extern "win64" fn CoFreeUnusedLibrariesEx(dw_unload_delay: u32, dw_reserved: u32) {
+    ole32::CoFreeUnusedLibrariesEx(dw_unload_delay, dw_reserved)
 }
 
 pub unsafe extern "win64" fn CoGetMalloc(
@@ -2212,26 +2251,73 @@ pub unsafe extern "win64" fn CoRevokeClassObject(dw_register: u32) -> HRESULT {
     ole32::CoRevokeClassObject(dw_register)
 }
 
-pub unsafe extern "win64" fn CoSetProxyBlanket(
-    p_proxy: *mut c_void,
-    dw_authn_svc: u32,
-    dw_authz_svc: u32,
-    p_server_princ_name: LPCWSTR,
-    dw_authn_level: u32,
-    dw_imp_level: u32,
-    p_auth_info: *mut c_void,
-    dw_capabilities: u32,
+// Wine 12.0-rc2 dlls/combase/combase.c, CoQueryProxyBlanket,
+// CoSetProxyBlanket and CoCopyProxy, LGPL-2.1-or-later. Copyright 2004-2006
+// Robert Shearman for CodeWeavers, 2005 Juan Lang and the Wine contributors.
+// A proxy owns its IClientSecurity policy. Forward each argument verbatim,
+// including optional outputs and opaque identity handles.
+unsafe fn client_security_method(
+    proxy: *mut c_void, slot: usize,
+) -> Result<(crate::com::ComPtr, usize), HRESULT> {
+    if proxy.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    interface::method(proxy, 0)?;
+    let mut security = std::ptr::null_mut();
+    let hr = com_call_qi(proxy, &IID_ICLIENT_SECURITY, &mut security);
+    if hr < 0 {
+        return Err(hr);
+    }
+    if security.is_null() {
+        return Err(E_NOINTERFACE);
+    }
+    interface::method(security, 2)?;
+    let client = crate::com::ComPtr::from_raw(security).ok_or(E_NOINTERFACE)?;
+    Ok((client, interface::method(security, slot)?))
+}
+
+unsafe fn proxy_blanket(proxy: *mut c_void, slot: usize, args: [u64; 7]) -> HRESULT {
+    let (client, method) = match client_security_method(proxy, slot) {
+        Ok(pair) => pair,
+        Err(hr) => return hr,
+    };
+    let mut slots = [0u64; 9];
+    slots[0] = client.as_ptr() as u64;
+    slots[1] = proxy as u64;
+    slots[2..].copy_from_slice(&args);
+    crate::call_guest9(method, slots).map_or(E_NOTIMPL, |hr| hr as HRESULT)
+}
+
+pub unsafe extern "win64" fn CoQueryProxyBlanket(
+    proxy: *mut c_void,
+    authn_service: *mut u32,
+    authz_service: *mut u32,
+    principal: *mut LPWSTR,
+    authn_level: *mut u32,
+    imp_level: *mut u32,
+    identity: *mut *mut c_void,
+    capabilities: *mut u32,
 ) -> HRESULT {
-    ole32::CoSetProxyBlanket(
-        p_proxy,
-        dw_authn_svc,
-        dw_authz_svc,
-        p_server_princ_name as *mut u16,
-        dw_authn_level,
-        dw_imp_level,
-        p_auth_info,
-        dw_capabilities,
-    )
+    proxy_blanket(proxy, 3, [
+        authn_service as u64, authz_service as u64, principal as u64, authn_level as u64,
+        imp_level as u64, identity as u64, capabilities as u64,
+    ])
+}
+
+pub unsafe extern "win64" fn CoSetProxyBlanket(
+    proxy: *mut c_void,
+    authn_service: u32,
+    authz_service: u32,
+    principal: LPCWSTR,
+    authn_level: u32,
+    imp_level: u32,
+    identity: *mut c_void,
+    capabilities: u32,
+) -> HRESULT {
+    proxy_blanket(proxy, 4, [
+        authn_service as u64, authz_service as u64, principal as u64, authn_level as u64,
+        imp_level as u64, identity as u64, capabilities as u64,
+    ])
 }
 
 pub unsafe extern "win64" fn CoLockObjectExternal(
@@ -2297,7 +2383,11 @@ pub unsafe extern "win64" fn CoAddRefServerProcess() -> u32 {
 }
 
 pub unsafe extern "win64" fn CoReleaseServerProcess() -> u32 {
-    COM_SERVER_REFS.fetch_sub(1, Ordering::AcqRel).wrapping_sub(1)
+    let refs = COM_SERVER_REFS.fetch_sub(1, Ordering::AcqRel).wrapping_sub(1);
+    if refs == 0 {
+        ole32::suspend_class_objects(true);
+    }
+    refs
 }
 
 pub unsafe extern "win64" fn CoEnableCallCancellation(_reserved: *mut c_void) -> HRESULT {
@@ -2324,7 +2414,9 @@ pub unsafe extern "win64" fn CoSwitchCallContext(
     context: *mut c_void,
     previous: *mut *mut c_void,
 ) -> HRESULT {
-    if previous.is_null() {
+    if previous.is_null()
+        || crate::kernel32::memory::inaccessible(previous as usize, 8, true).is_some()
+    {
         return E_POINTER;
     }
     let old = CALL_CONTEXT.with(|state| state.replace(context));
@@ -2340,7 +2432,11 @@ pub unsafe extern "win64" fn CoGetCallContext(
     if context.is_null() {
         return RPC_E_CALL_COMPLETE;
     }
-    if iid.is_null() || out.is_null() {
+    if iid.is_null() || out.is_null()
+        || crate::kernel32::memory::inaccessible(iid as usize, 16, false).is_some()
+        || crate::kernel32::memory::inaccessible(out as usize, 8, true).is_some()
+        || interface::method(context, 0).is_err()
+    {
         return E_POINTER;
     }
     com_call_qi(context, iid, out)
@@ -2372,21 +2468,64 @@ const IID_ICLIENT_SECURITY: Guid = guid("0000013d-0000-0000-c000-000000000046");
 struct ProxyRegistry {
     users: usize,
     mta_users: usize,
+    mta_id: u64,
     classes: HashMap<Guid, Guid>,
 }
 
 static PROXY_REGISTRY: LazyLock<Mutex<ProxyRegistry>> = LazyLock::new(Default::default);
 
-// OLE32 owns the initialization depth for both DLLs. Count each apartment
-// once, and release its process-local registration share on unbalanced thread
-// exit as well. This guard only touches Rust state, never guest COM objects.
+// OLE32 owns the initialization depth for both DLLs. Each STA lifetime
+// and each shared MTA lifetime gets a distinct identity. Reusing a thread
+// ID after CoUninitialize must not revive a stale interface or ROT cookie.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) enum ApartmentId {
+    Sta(u64),
+    Mta(u64),
+}
+
+impl ApartmentId {
+    fn number(self) -> u64 {
+        match self {
+            Self::Sta(n) | Self::Mta(n) => n,
+        }
+    }
+}
+
 struct ProxyApartment {
-    mta: bool,
+    id: Option<ApartmentId>,
+    model: AptModel,
+}
+
+impl ProxyApartment {
+    fn new(mta: bool) -> Self {
+        let model = if mta {
+            AptModel::Mta
+        } else {
+            let token = STA_CONTEXT_TOKEN.with(Arc::clone);
+            let mut main = MAIN_STA_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+            let is_main = main.is_none();
+            if is_main {
+                *main = Some(token);
+            }
+            AptModel::Sta { is_main }
+        };
+        Self { id: Some(retain_proxy_registry(mta)), model }
+    }
+
+    fn release(&mut self) -> Option<ApartmentId> {
+        let id = self.id.take()?;
+        if matches!(self.model, AptModel::Sta { is_main: true }) {
+            drop(MAIN_STA_TOKEN.lock().unwrap_or_else(|e| e.into_inner()).take());
+        }
+        let last_mta = release_proxy_registry(matches!(id, ApartmentId::Mta(_)));
+        last_mta.or_else(|| matches!(id, ApartmentId::Sta(_)).then_some(id))
+    }
 }
 
 impl Drop for ProxyApartment {
     fn drop(&mut self) {
-        release_proxy_registry(self.mta);
+        // Unbalanced host thread exit: no guest callbacks in a late TLS destructor.
+        self.release();
     }
 }
 
@@ -2396,32 +2535,56 @@ thread_local! {
 }
 
 pub(super) fn set_proxy_apartment(mta: Option<bool>) {
-    PROXY_APARTMENT.with(|current| {
-        current.replace(mta.map(|mta| {
-            retain_proxy_registry(mta);
-            ProxyApartment { mta }
-        }));
-    });
+    let previous = PROXY_APARTMENT.with(|current| current.replace(mta.map(ProxyApartment::new)));
+    if let Some(id) = previous.and_then(|mut apartment| apartment.release()) {
+        retire_apartment(id);
+    }
 }
 
-fn retain_proxy_registry(mta: bool) {
+fn retire_apartment(id: ApartmentId) {
+    // Drop guest references only after releasing registry locks and TLS borrows.
+    lifecycle::uninitialize(id);
+    ole32::moniker::uninitialize(id);
+    ole32::builtin::uninitialize(id);
+    interface::uninitialize(id);
+    wait::uninitialize(id);
+    ole32::libraries::uninitialize(id);
+}
+
+fn retain_proxy_registry(mta: bool) -> ApartmentId {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut registry = PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     registry.users += 1;
-    registry.mta_users += usize::from(mta);
+    if !mta {
+        return ApartmentId::Sta(NEXT.fetch_add(1, Ordering::Relaxed));
+    }
+    if registry.mta_users == 0 {
+        registry.mta_id = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    registry.mta_users += 1;
+    ApartmentId::Mta(registry.mta_id)
 }
 
-fn release_proxy_registry(mta: bool) {
+fn release_proxy_registry(mta: bool) -> Option<ApartmentId> {
     let mut registry = PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     registry.users -= 1;
     registry.mta_users -= usize::from(mta);
     if registry.users == 0 {
         registry.classes.clear();
     }
+    (mta && registry.mta_users == 0).then_some(ApartmentId::Mta(registry.mta_id))
+}
+
+pub(super) fn current_apartment_id() -> Option<ApartmentId> {
+    let explicit = PROXY_APARTMENT.with(|current| current.borrow().as_ref().and_then(|a| a.id));
+    explicit.or_else(|| {
+        let registry = PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        (registry.mta_users != 0).then_some(ApartmentId::Mta(registry.mta_id))
+    })
 }
 
 pub unsafe extern "win64" fn InternalIsProcessInitialized() -> BOOL {
-    (PROXY_APARTMENT.with(|current| current.borrow().is_some())
-        || PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).mta_users != 0) as BOOL
+    current_apartment_id().is_some() as BOOL
 }
 
 unsafe fn registry_guid(key: &str, out: *mut Guid) -> Option<HRESULT> {
@@ -2518,14 +2681,11 @@ pub unsafe extern "win64" fn CoCopyProxy(proxy: *mut c_void, copy: *mut *mut c_v
         return E_POINTER;
     }
     copy.write_unaligned(std::ptr::null_mut());
-    let mut security = std::ptr::null_mut();
-    let hr = com_call_qi(proxy, &IID_ICLIENT_SECURITY, &mut security);
-    if hr < 0 || security.is_null() {
-        return if hr < 0 { hr } else { E_NOINTERFACE };
-    }
-    let hr = crate::com::com_call_slot(security, 5, proxy as u64, copy as u64, 0);
-    com_call_release(security);
-    hr
+    let (client, method) = match client_security_method(proxy, 5) {
+        Ok(pair) => pair,
+        Err(hr) => return hr,
+    };
+    crate::call_guest8(method, client.as_ptr() as u64, proxy as u64, copy as u64, 0, 0, 0, 0, 0) as HRESULT
 }
 
 /// Look up the default REG_SZ value of HKCR\CLSID\{...}\ProgID. The runtime
@@ -3356,7 +3516,7 @@ mod tests {
             let null = std::ptr::null_mut();
             assert_eq!(ole32::CoInitialize(null), S_OK);
             assert_eq!(ole32::CoInitialize(null), S_FALSE);
-            assert_eq!(ole32::CoInitializeEx(null, 0), RPC_E_CHANGED_MODE);
+            assert_eq!(ole32::CoInitializeEx(null, 0), 0x8001_0106u32 as i32);
             assert_eq!(CoRegisterPSClsid(&iid, &clsid), S_OK);
             ole32::CoUninitialize();
             std::thread::spawn(move || {
@@ -3435,6 +3595,34 @@ mod tests {
         ) -> HRESULT {
             qi_helper(this, iid, out, &[IID_ICLIENT_SECURITY])
         }
+        unsafe extern "win64" fn query(
+            this: *mut Proxy, proxy: *mut c_void, authn: *mut u32, authz: *mut u32,
+            name: *mut LPWSTR, level: *mut u32, imp: *mut u32,
+            identity: *mut *mut c_void, capabilities: *mut u32,
+        ) -> HRESULT {
+            if this.cast::<c_void>() != proxy || capabilities.is_null() {
+                return E_INVALIDARG;
+            }
+            for (out, value) in [(authn, 10), (authz, 11), (level, 5), (imp, 3)] {
+                if !out.is_null() { out.write_unaligned(value); }
+            }
+            if !name.is_null() { name.write_unaligned(std::ptr::null_mut()); }
+            if !identity.is_null() { identity.write_unaligned(proxy); }
+            capabilities.write_unaligned(0x8000_0007);
+            S_FALSE
+        }
+        unsafe extern "win64" fn set(
+            this: *mut Proxy, proxy: *mut c_void, authn: u32, authz: u32,
+            name: LPCWSTR, level: u32, imp: u32, identity: *mut c_void, capabilities: u32,
+        ) -> HRESULT {
+            if this.cast::<c_void>() == proxy && name.is_null() && identity == proxy
+                && (authn, authz, level, imp, capabilities) == (10, 11, 5, 3, 0x8000_0007)
+            {
+                S_OK
+            } else {
+                E_INVALIDARG
+            }
+        }
         unsafe extern "win64" fn copy(
             this: *mut Proxy, proxy: *mut c_void, out: *mut *mut c_void,
         ) -> HRESULT {
@@ -3446,12 +3634,32 @@ mod tests {
         unsafe {
             let vtable = [
                 qi as *const () as usize, com_add_ref::<()> as *const () as usize,
-                com_release::<()> as *const () as usize, 0, 0, copy as *const () as usize,
+                com_release::<()> as *const () as usize, query as *const () as usize,
+                set as *const () as usize, copy as *const () as usize,
             ];
             for &entry in &vtable {
                 if entry != 0 { crate::register_native_va(entry as u64, entry); }
             }
             let original = ComObj::new(vtable.as_ptr(), ()).cast::<c_void>();
+            let (mut authn, mut authz, mut level, mut imp) = (0, 0, 0, 0);
+            let mut name = 1usize as LPWSTR;
+            let mut identity = std::ptr::null_mut();
+            let mut odd = [0xa5u8; 6];
+            let caps = odd.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(CoQueryProxyBlanket(
+                original, &mut authn, &mut authz, &mut name, &mut level, &mut imp,
+                &mut identity, caps,
+            ), S_FALSE);
+            assert!(name.is_null());
+            assert_eq!(identity, original);
+            assert_eq!(odd, [0xa5, 7, 0, 0, 0x80, 0xa5]);
+            assert_eq!(ole32::CoSetProxyBlanket(
+                original, authn, authz, name, level, imp, identity, caps.read_unaligned(),
+            ), S_OK);
+            assert_eq!(CoSetProxyBlanket(
+                original, authn, authz, name, level, imp, identity, 0,
+            ), E_INVALIDARG);
+            assert_eq!(ComObj::ref_count(original.cast::<Proxy>()), 1);
             let mut other = std::ptr::null_mut();
             assert_eq!(CoCopyProxy(original, &mut other), S_OK);
             assert_ne!(original, other);
@@ -3832,6 +4040,46 @@ mod tests {
     }
 
     #[test]
+    fn default_context_pins_main_sta_and_rejects_cross_apartment_callback() {
+        unsafe {
+            let mut out = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(CoGetDefaultContext(APTTYPE_CURRENT, &IID_IUnknown, &mut out), CO_E_NOTINITIALIZED);
+            assert!(out.is_null());
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED), S_OK);
+            assert_eq!(CoGetDefaultContext(APTTYPE_STA, &IID_IUnknown, &mut out), E_INVALIDARG);
+            assert_eq!(CoGetDefaultContext(2, &IID_IUnknown, &mut out), E_NOINTERFACE);
+            assert_eq!(CoGetDefaultContext(APTTYPE_CURRENT, &Guid::ZERO, &mut out), E_NOINTERFACE);
+            assert!(out.is_null());
+            let mut token = 0usize;
+            assert_eq!(CoGetContextToken(&mut token), S_OK);
+            assert_eq!(CoGetDefaultContext(APTTYPE_CURRENT, &IID_IObjContext, &mut out), S_OK);
+            assert_eq!(out as usize, token);
+            com_call_release(out);
+            let retained = std::thread::spawn(move || {
+                assert_eq!(CoInitializeEx(std::ptr::null_mut(), 0), S_OK);
+                let mut mta = std::ptr::null_mut();
+                let mut main = std::ptr::null_mut();
+                let mut callback = std::ptr::null_mut();
+                assert_eq!(CoGetDefaultContext(APTTYPE_MTA, &IID_IUnknown, &mut mta), S_OK);
+                assert_ne!(mta as usize, token);
+                assert_eq!(CoGetDefaultContext(APTTYPE_MAINSTA, &IID_IUnknown, &mut main), S_OK);
+                assert_eq!(main as usize, token);
+                assert_eq!(com_call_qi(main, &IID_IContextCallback, &mut callback), S_OK);
+                assert_eq!(call_com_args(callback, 3, &[1, 0, 0, 0, 0]), 0x8001_010eu32 as i32);
+                com_call_release(callback);
+                com_call_release(mta);
+                CoUninitialize();
+                main as usize
+            }).join().unwrap();
+            CoUninitialize();
+            assert_eq!(com_call_qi(retained as *mut c_void, &IID_IContext, &mut out), S_OK);
+            assert_eq!(out as usize, token);
+            com_call_release(out);
+            com_call_release(retained as *mut c_void);
+        }
+    }
+
+    #[test]
     fn context_token_obj_context_and_callback_subobjects() {
         unsafe extern "win64" fn test_ctx_cb(param: *mut c_void) -> HRESULT {
             let hit = param as *mut u32;
@@ -3899,6 +4147,8 @@ mod tests {
 
             // IContextCallback::ContextCallback (slot 3) invokes the callback with param.
             let mut marker: u32 = 0;
+            let callback = test_ctx_cb as *const () as usize;
+            crate::register_native_va(callback as u64, callback);
             assert_eq!(
                 call_com_args(
                     cb_iface,
@@ -3915,6 +4165,9 @@ mod tests {
             );
             assert_eq!(marker, 0xCAFE_BABE);
 
+            com_call_release(back);
+            com_call_release(cb_iface);
+            com_call_release(obj_ctx);
             assert_eq!(CoDecrementMTAUsage(cookie), S_OK);
         }
     }
@@ -3958,6 +4211,7 @@ mod tests {
                 S_OK
             );
             assert_eq!(obj_ctx as usize, sta_tok);
+            com_call_release(obj_ctx);
 
             // 4. Transition STA -> uninit -> MTA -> uninit -> STA preserves distinct tokens.
             CoUninitialize();

@@ -98,6 +98,9 @@ fn normalized_value(value: &str) -> Option<String> {
         } else {
             result.push(b as char);
         }
+        if result.len() > super::MAX_BER_LEN {
+            return None;
+        }
     }
     Some(result)
 }
@@ -121,6 +124,19 @@ fn parse_type(text: &str) -> Option<&str> {
 }
 
 fn parse(text: &str, allow_untyped: bool) -> Option<Vec<RelativeName<'_>>> {
+    parse_bounded(text, allow_untyped, super::MAX_BER_LEN)
+}
+
+// The text alone is a poor bound on memory consumption. Even "a=," creates
+// a separate Vec, Attribute and String. Charge both decoded data and records.
+fn parse_bounded(
+    text: &str,
+    allow_untyped: bool,
+    mut budget: usize,
+) -> Option<Vec<RelativeName<'_>>> {
+    if text.len() > budget {
+        return None;
+    }
     if text.is_empty() {
         return Some(Vec::new());
     }
@@ -152,11 +168,19 @@ fn parse(text: &str, allow_untyped: bool) -> Option<Vec<RelativeName<'_>>> {
                 } else {
                     return None;
                 };
-                fields.push(Attribute {
-                    kind,
-                    value: normalized_value(value)?,
-                });
+                budget = budget.checked_sub(std::mem::size_of::<Attribute<'_>>())?;
+                let value = normalized_value(value)?;
+                budget = budget.checked_sub(value.len())?;
+                if fields.is_empty() {
+                    // Most RDNs have just one attribute.
+                    fields.try_reserve_exact(1).ok()?;
+                } else {
+                    fields.try_reserve(1).ok()?;
+                }
+                fields.push(Attribute { kind, value });
                 if b != b'+' {
+                    budget = budget.checked_sub(std::mem::size_of::<RelativeName<'_>>())?;
+                    names.try_reserve(1).ok()?;
                     names.push(std::mem::take(&mut fields));
                 }
                 start = i + 1;
@@ -232,6 +256,11 @@ pub(super) fn to_ufn(text: &str) -> Option<String> {
 // fails. Apply only the RFC's local default schema. Ambiguous multi-valued
 // names and contextual defaults cannot be resolved from the string alone.
 pub(super) fn from_ufn(text: &str) -> Option<String> {
+    // An option in a fully typed name (cn;lang-en=...) is not a separator
+    // between two user-friendly names. Preserve the caller's spelling.
+    if text.contains(';') && parse(text, false).is_some() {
+        return Some(text.to_owned());
+    }
     let mut names = parse(text, true)?;
     if names
         .iter()
@@ -279,4 +308,23 @@ pub(super) fn from_ufn(text: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join(","),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalization_accounts_for_each_field_and_each_relative_name() {
+        let record = std::mem::size_of::<Attribute<'_>>();
+        let rdn = std::mem::size_of::<RelativeName<'_>>();
+        let two = 2 * record + rdn + 1;
+        assert!(parse_bounded("a=+b=x", false, two).is_some());
+        assert!(parse_bounded("a=+b=x", false, two - 1).is_none());
+        assert!(parse_bounded("a=,b=x", false, two).is_none());
+        assert!(parse_bounded("a=,b=x", false, two + rdn).is_some());
+        // UTF-8's two bytes become two hex escape sequences.
+        assert!(parse_bounded("a=é", false, record + rdn + 5).is_none());
+        assert!(parse_bounded("a=é", false, record + rdn + 6).is_some());
+    }
 }

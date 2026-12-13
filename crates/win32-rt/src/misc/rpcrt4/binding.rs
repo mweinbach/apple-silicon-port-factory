@@ -1,7 +1,12 @@
 //! RPC string grammar and owned binding descriptors.
-//! Component grammar adapted from Wine 12.0-rc2 dlls/rpcrt4/rpc_binding.c.
+//! Component grammar and vector release adapted from Wine 12.0-rc2
+//! dlls/rpcrt4/rpc_binding.c.
 //! Copyright 2001 Ove Kåven, TransGaming Technologies, 2003 Mike Hearn,
-//! 2004 Filip Navara, 2006 CodeWeavers. LGPL-2.1-or-later.
+//! 2004 Filip Navara, 2006 CodeWeavers. Protocol matching follows
+//! dlls/rpcrt4/rpc_transport.c, Copyright 2001 Ove Kåven, TransGaming
+//! Technologies, 2003 Mike Hearn, 2004 Filip Navara, 2006 Mike McCormack
+//! and Damjan Jovanovic. Declarations and constants from include/rpcdce.h,
+//! Copyright 2000 Francois Gouget. LGPL-2.1-or-later.
 
 use super::*;
 use std::collections::HashMap;
@@ -25,10 +30,12 @@ pub(super) unsafe fn bounded<T: Unit>(input: *const T, maximum: usize) -> Result
     // Do not probe the page following a valid terminator. A WCHAR that
     // straddles a page boundary requires both bytes to be accessible.
     let width = size_of::<T>();
-    while value.len() < maximum {
+    let limit = crate::heap::size(input.cast_mut().cast())
+        .map_or(maximum, |bytes| maximum.min(bytes / width));
+    while value.len() < limit {
         let offset = value.len().checked_mul(width).ok_or(INVALID_ARG)?;
         let addr = (input as usize).checked_add(offset).ok_or(INVALID_ARG)?;
-        let count = ((4096 - (addr & 4095)) / width).max(1).min(maximum - value.len());
+        let count = ((4096 - (addr & 4095)) / width).max(1).min(limit - value.len());
         if crate::kernel32::memory::inaccessible(addr, count * width, false).is_some() {
             return Err(INVALID_ARG);
         }
@@ -40,7 +47,7 @@ pub(super) unsafe fn bounded<T: Unit>(input: *const T, maximum: usize) -> Result
             value.push(c);
         }
     }
-    Err(STRING_TOO_LONG)
+    Err(if limit < maximum { INVALID_ARG } else { STRING_TOO_LONG })
 }
 
 fn quote<T: Unit>(out: &mut Vec<T>, field: &[T], endpoint: bool) {
@@ -57,7 +64,8 @@ fn quote<T: Unit>(out: &mut Vec<T>, field: &[T], endpoint: bool) {
 fn compose_units<T: Unit>([obj, proto, addr, endpoint, options]: [&[T]; 5]) -> Result<Vec<T>, i32> {
     let mut result = Vec::new();
     if !obj.is_empty() {
-        quote(&mut result, obj, false);
+        object_uuid(obj)?;
+        result.extend_from_slice(obj);
         result.push(T::from(b'@'));
     }
     if !proto.is_empty() {
@@ -81,10 +89,18 @@ fn compose_units<T: Unit>([obj, proto, addr, endpoint, options]: [&[T]; 5]) -> R
 }
 
 pub(super) unsafe fn compose_raw<T: Unit>(inputs: [*const T; 5], out: *mut *mut T) -> i32 {
-    if !writable_slot(out) {
-        return INVALID_ARG;
+    // RpcStringBindingCompose permits a validation-only call. Preserve
+    // the runtime's rejection of a wholly absent request.
+    if out.is_null() {
+        if inputs.iter().all(|input| input.is_null()) {
+            return INVALID_ARG;
+        }
+    } else {
+        if !writable_slot(out) {
+            return INVALID_ARG;
+        }
+        out.write_unaligned(ptr::null_mut());
     }
-    out.write_unaligned(ptr::null_mut());
     let mut fields = [const { Vec::new() }; 5];
     for (field, input) in fields.iter_mut().zip(inputs) {
         *field = match component(input) {
@@ -93,6 +109,7 @@ pub(super) unsafe fn compose_raw<T: Unit>(inputs: [*const T; 5], out: *mut *mut 
         };
     }
     match compose_units(fields.each_ref().map(Vec::as_slice)) {
+        Ok(_) if out.is_null() => OK,
         Ok(value) => put(out, &value),
         Err(e) => e,
     }
@@ -126,19 +143,25 @@ struct Components<T> {
     options: Vec<T>,
 }
 
+// Compose and parse check the same UUID syntax and retain the caller's
+// original case. Only rendering an owned descriptor canonicalizes the UUID.
+fn object_uuid<T: Unit>(object: &[T]) -> Result<Uuid, i32> {
+    let mut text = [0u8; 36];
+    if object.len() != text.len() {
+        return Err(INVALID_STRING_UUID);
+    }
+    for (dst, &src) in text.iter_mut().zip(object) {
+        *dst = u8::try_from(src.into()).map_err(|_| INVALID_STRING_UUID)?;
+    }
+    uuid::parse(std::str::from_utf8(&text).map_err(|_| INVALID_STRING_UUID)?)
+}
+
 // String decomposition is independent of supported transports.
 fn split<T: Unit>(mut s: &[T]) -> Result<Components<T>, i32> {
     let (first, sep) = field(&mut s, b"@:[]")?;
     let (object, id, protocol) = match sep {
         Some(b'@') => {
-            let mut text = [0u8; 36];
-            if first.len() != text.len() {
-                return Err(INVALID_STRING_UUID);
-            }
-            for (dst, &src) in text.iter_mut().zip(&first) {
-                *dst = u8::try_from(src.into()).map_err(|_| INVALID_STRING_UUID)?;
-            }
-            let id = uuid::parse(std::str::from_utf8(&text).map_err(|_| INVALID_STRING_UUID)?)?;
+            let id = object_uuid(&first)?;
             let (protocol, sep) = field(&mut s, b"@:[]")?;
             if sep != Some(b':') {
                 return Err(INVALID_STRING_BINDING);
@@ -148,7 +171,9 @@ fn split<T: Unit>(mut s: &[T]) -> Result<Components<T>, i32> {
         Some(b':') => (Vec::new(), [0; 16], first),
         _ => return Err(INVALID_STRING_BINDING),
     };
-    let (address, sep) = field(&mut s, b"[]:@")?;
+    // After the protocol delimiter, ':' and '@' belong to the address.
+    // MS-RPC accepts IPv6 and protocol-specific names such as host@zone.
+    let (address, sep) = field(&mut s, b"[]")?;
     if !matches!(sep, None | Some(b'[')) {
         return Err(INVALID_STRING_BINDING);
     }
@@ -240,44 +265,67 @@ pub(super) unsafe fn parse_raw<T: Unit>(input: *const T, outputs: [*mut *mut T; 
 
 // Metadata is owned by the handle table. No descriptor is a guest pointer,
 // and an old handle must not become valid again after allocator reuse.
+#[derive(Clone)]
+struct Descriptor {
+    parts: Components<u8>,
+    // RpcMgmtSetComTimeout stores a per-handle hint. The local protocol
+    // ignores it for communication. It is never a timer or a string option.
+    com_timeout: u32,
+}
+
+const BINDING_DEFAULT_TIMEOUT: u32 = 5;
+const BINDING_INFINITE_TIMEOUT: u32 = 10;
+const INVALID_TIMEOUT: i32 = 1709;
+
 #[derive(Default)]
 struct Descriptors {
     last: usize,
-    entries: HashMap<usize, Components<u8>>,
+    entries: HashMap<usize, Descriptor>,
 }
 
 static DESCRIPTORS: LazyLock<Mutex<Descriptors>> = LazyLock::new(Default::default);
 
 impl Descriptors {
-    fn insert(&mut self, parts: Components<u8>) -> Result<usize, i32> {
+    fn insert(&mut self, descriptor: Descriptor) -> Result<usize, i32> {
         let id = self.last.checked_add(1).ok_or(OUT_OF_MEMORY)?;
         self.entries.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
-        self.entries.insert(id, parts);
+        self.entries.insert(id, descriptor);
         self.last = id;
         Ok(id)
     }
 }
 
-fn descriptor(input: String) -> Result<Components<u8>, i32> {
+fn descriptor(input: String) -> Result<Descriptor, i32> {
     if input.len() >= MAX_STRING {
         return Err(STRING_TOO_LONG);
     }
     let mut parts = split(input.as_bytes())?;
-    if !parts.protocol.eq_ignore_ascii_case(b"ncalrpc") {
-        return Err(if parts.protocol.starts_with(b"ncacn_") || parts.protocol.starts_with(b"ncadg_") {
-            1703 // RPC_S_PROTSEQ_NOT_SUPPORTED
-        } else {
-            1704 // RPC_S_INVALID_RPC_PROTSEQ
-        });
+    // Protocol sequence identifiers are case-sensitive in Wine's
+    // dlls/rpcrt4/rpc_transport.c. Only ncalrpc metadata is represented.
+    if parts.protocol != b"ncalrpc" {
+        return Err(protocol::classify(&parts.protocol));
     }
-    if !parts.address.is_empty() && parts.address != b"." && !parts.address.eq_ignore_ascii_case(b"localhost") {
+    // The string binding may explicitly name this guest. Compare only
+    // against the same configured name exposed by GetComputerName.
+    if !parts.address.is_empty()
+        && parts.address != b"."
+        && !parts.address.eq_ignore_ascii_case(b"localhost")
+        && !parts
+            .address
+            .eq_ignore_ascii_case(crate::config::app_config().computer_name.as_bytes())
+    {
         return Err(1707); // RPC_S_INVALID_NET_ADDR
     }
     let endpoint = std::str::from_utf8(&parts.endpoint).map_err(|_| INVALID_STRING_BINDING)?;
     if !parts.options.is_empty() || endpoint.get(..9).is_some_and(|s| s.eq_ignore_ascii_case("security=")) {
         return Err(1724); // RPC_S_INVALID_NETWORK_OPTIONS
     }
-    if endpoint.encode_utf16().count() > 255 {
+    // A local endpoint is a service name. Literal path separators, even
+    // when escaped in the text binding, are not valid ncalrpc endpoints.
+    if endpoint.contains('\\')
+        || endpoint.bytes().any(|byte| byte.is_ascii_whitespace())
+        || endpoint.encode_utf16().count() > 255
+    {
         return Err(1706); // RPC_S_INVALID_ENDPOINT_FORMAT
     }
     // RpcBindingToStringBinding omits a nil object and canonicalizes hex.
@@ -286,7 +334,10 @@ fn descriptor(input: String) -> Result<Components<u8>, i32> {
     } else {
         parts.object.make_ascii_lowercase();
     }
-    Ok(parts)
+    Ok(Descriptor {
+        parts,
+        com_timeout: BINDING_DEFAULT_TIMEOUT,
+    })
 }
 
 unsafe fn publish(out: *mut usize, result: Result<usize, i32>) -> i32 {
@@ -329,18 +380,361 @@ pub(super) fn discard(id: usize) -> bool {
 
 pub(super) fn reset(id: usize) -> i32 {
     let mut registry = crate::thread::defer_lock(&DESCRIPTORS);
-    let Some(parts) = registry.entries.get_mut(&id) else {
+    let Some(descriptor) = registry.entries.get_mut(&id) else {
         return INVALID_BINDING;
     };
-    parts.endpoint.clear();
+    descriptor.parts.endpoint.clear();
     OK
 }
 
 pub(super) fn render(id: usize) -> Result<String, i32> {
     let registry = crate::thread::defer_lock(&DESCRIPTORS);
-    let parts = registry.entries.get(&id).ok_or(INVALID_BINDING)?;
+    let parts = &registry.entries.get(&id).ok_or(INVALID_BINDING)?.parts;
     let text = compose_units([
         &parts.object, &parts.protocol, &parts.address, &parts.endpoint, &parts.options,
     ])?;
     String::from_utf8(text).map_err(|_| INVALID_STRING_BINDING)
+}
+
+pub(super) fn set_com_timeout(id: usize, value: u32) -> i32 {
+    let mut registry = crate::thread::defer_lock(&DESCRIPTORS);
+    let Some(descriptor) = registry.entries.get_mut(&id) else {
+        return INVALID_BINDING;
+    };
+    if value > BINDING_INFINITE_TIMEOUT {
+        return INVALID_TIMEOUT;
+    }
+    descriptor.com_timeout = value;
+    OK
+}
+
+pub(super) unsafe fn inq_com_timeout(id: usize, out: *mut u32) -> i32 {
+    if !writable_slot(out) {
+        return INVALID_ARG;
+    }
+    let registry = crate::thread::defer_lock(&DESCRIPTORS);
+    let Some(descriptor) = registry.entries.get(&id) else {
+        return INVALID_BINDING;
+    };
+    out.write_unaligned(descriptor.com_timeout);
+    OK
+}
+
+// The accepted handles represent ncalrpc only. RpcBindingSetOption documents
+// RPC_S_CANNOT_SUPPORT outside ncacn_*. The specific RPC_C_OPT_DONT_LINGER
+// rule in Microsoft's Binding Option Constants also permits ncalrpc, but
+// requires an association on which a call has already been made. These
+// descriptors have no call association. Never dereference option pointers.
+pub(super) fn set_option(id: usize, option: u32, _value: usize) -> i32 {
+    const DONT_LINGER: u32 = 13;
+    match validate(id) {
+        Err(status) => status,
+        Ok(()) if option == DONT_LINGER => 1701, // RPC_S_WRONG_KIND_OF_BINDING
+        Ok(()) => CANNOT_SUPPORT,
+    }
+}
+
+pub(super) unsafe fn inq_option(id: usize, _option: u32, out: *mut usize) -> i32 {
+    if !writable_slot(out) {
+        return INVALID_ARG;
+    }
+    validate(id).err().unwrap_or(CANNOT_SUPPORT)
+}
+
+pub(super) unsafe fn free_vector(slot: *mut *mut u8) -> i32 {
+    let mut registry = crate::thread::defer_lock(&DESCRIPTORS);
+    let (block, handles) = match vector::addresses(slot) {
+        Ok(Some(vector)) => vector,
+        Ok(None) => return INVALID_ARG,
+        Err(status) => return status,
+    };
+    // RPC_BINDING_VECTOR permits a caller to free selected handles in place,
+    // leaving NULL holes and preserving Count. Validate the entire remaining
+    // set before consuming any handle, with the registry locked throughout.
+    let live = handles.iter().filter(|&&id| id != 0);
+    if live.clone().any(|id| !registry.entries.contains_key(id)) {
+        return INVALID_BINDING;
+    }
+    if let Err(status) = vector::release(slot, block) {
+        return status;
+    }
+    for id in live {
+        registry.entries.remove(id);
+    }
+    OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binding_exports_have_the_win64_option_and_output_widths() {
+        macro_rules! check {
+            ($name:ident($($ty:ty),*)) => {{
+                let entry: unsafe extern "win64" fn($($ty),*) -> i32 = $name;
+                assert_eq!(crate::lookup("rpcrt4.dll", stringify!($name)), Some(entry as *const ()));
+            }};
+        }
+        check!(RpcMgmtSetComTimeout(usize, u32));
+        check!(RpcMgmtInqComTimeout(usize, *mut u32));
+        check!(RpcBindingSetOption(usize, u32, usize));
+        check!(RpcBindingInqOption(usize, u32, *mut usize));
+        check!(RpcBindingVectorFree(*mut *mut u8));
+    }
+
+    unsafe fn local() -> usize {
+        let mut h = 0;
+        assert_eq!(
+            RpcBindingFromStringBindingA(b"ncalrpc:.[local]\0".as_ptr(), &mut h),
+            OK
+        );
+        assert_ne!(h, 0);
+        h
+    }
+
+    #[test]
+    fn communication_timeout_is_a_per_binding_hint_preserved_on_reset() {
+        unsafe {
+            let mut h = local();
+            let mut storage = [0x5au8; 6];
+            let out = storage.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(RpcMgmtInqComTimeout(h, out), OK);
+            assert_eq!(out.read_unaligned(), 5);
+            for value in 0..=10 {
+                assert_eq!(RpcMgmtSetComTimeout(h, value), OK);
+                assert_eq!(RpcMgmtInqComTimeout(h, out), OK);
+                assert_eq!(out.read_unaligned(), value);
+            }
+            for invalid in [11, u32::MAX] {
+                assert_eq!(RpcMgmtSetComTimeout(h, invalid), 1709);
+            }
+            assert_eq!(RpcMgmtInqComTimeout(h, ptr::null_mut()), INVALID_ARG);
+            assert_eq!(RpcMgmtInqComTimeout(h, usize::MAX as *mut u32), INVALID_ARG);
+            let mut copy = 0;
+            assert_eq!(RpcBindingCopy(h, &mut copy), OK);
+            assert_eq!(RpcMgmtSetComTimeout(h, 2), OK);
+            assert_eq!(RpcBindingReset(copy), OK);
+            assert_eq!(RpcMgmtInqComTimeout(copy, out), OK);
+            assert_eq!(out.read_unaligned(), 10);
+            assert_eq!(render(copy).unwrap(), "ncalrpc:.");
+            assert_eq!(RpcMgmtInqComTimeout(h, out), OK);
+            assert_eq!(out.read_unaligned(), 2);
+            assert_eq!(render(h).unwrap(), "ncalrpc:.[local]");
+            let stale = copy;
+            assert_eq!(RpcBindingFree(&mut copy), OK);
+            assert_eq!(RpcMgmtSetComTimeout(stale, 1), INVALID_BINDING);
+            assert_eq!(RpcMgmtInqComTimeout(stale, out), INVALID_BINDING);
+            assert_eq!(out.read_unaligned(), 2);
+            assert_eq!((storage[0], storage[5]), (0x5a, 0x5a));
+            assert_eq!(RpcBindingFree(&mut h), OK);
+        }
+    }
+
+    #[test]
+    fn local_options_distinguish_no_association_from_an_unsupported_transport() {
+        unsafe {
+            let mut h = local();
+            let mut storage = [0xa5u8; 10];
+            let out = storage.as_mut_ptr().add(1).cast::<usize>();
+            // No call has been made on this handle. RPC_C_OPT_DONT_LINGER
+            // needs a live association, even for local RPC.
+            assert_eq!(RpcBindingSetOption(h, 13, 1), 1701);
+            for option in [7, 12, u32::MAX] {
+                assert_eq!(RpcBindingSetOption(h, option, usize::MAX), CANNOT_SUPPORT);
+                assert_eq!(RpcBindingInqOption(h, option, out), CANNOT_SUPPORT);
+            }
+            assert_eq!(RpcBindingInqOption(h, 12, ptr::null_mut()), INVALID_ARG);
+            assert_eq!(
+                RpcBindingInqOption(h, 12, usize::MAX as *mut usize),
+                INVALID_ARG
+            );
+            let stale = h;
+            assert_eq!(RpcBindingFree(&mut h), OK);
+            assert_eq!(RpcBindingSetOption(stale, 13, 1), INVALID_BINDING);
+            assert_eq!(RpcBindingInqOption(stale, 12, out), INVALID_BINDING);
+            assert_eq!(storage, [0xa5; 10]);
+        }
+    }
+
+    unsafe fn make_vector(handles: &[usize]) -> *mut u8 {
+        let block = I_RpcAllocate((8 + size_of_val(handles)) as u32).cast::<u8>();
+        assert!(!block.is_null());
+        block
+            .cast::<[u32; 2]>()
+            .write_unaligned([handles.len() as u32, 0xa5a5a5a5]);
+        for (i, &handle) in handles.iter().enumerate() {
+            block.cast::<usize>().add(i + 1).write_unaligned(handle);
+        }
+        block
+    }
+
+    #[test]
+    fn binding_vectors_release_live_entries_and_accept_multiple_removed_entries() {
+        unsafe {
+            let (a, b, mut unrelated) = (local(), local(), local());
+            let mut storage = [0x5au8; 10];
+            let slot = storage.as_mut_ptr().add(1).cast::<*mut u8>();
+            slot.write_unaligned(make_vector(&[0, b, 0, a]));
+            assert_eq!(RpcBindingVectorFree(slot), OK);
+            assert!(slot.read_unaligned().is_null());
+            assert_eq!((storage[0], storage[9]), (0x5a, 0x5a));
+            assert_eq!(RpcBindingReset(a), INVALID_BINDING);
+            assert_eq!(RpcBindingReset(b), INVALID_BINDING);
+            assert_eq!(RpcBindingFree(&mut unrelated), OK);
+            let mut empty = make_vector(&[]);
+            assert_eq!(RpcBindingVectorFree(&mut empty), OK);
+            assert!(empty.is_null());
+        }
+    }
+
+    #[test]
+    fn malformed_binding_vector_preserves_every_live_handle_and_the_vector() {
+        unsafe {
+            assert_eq!(RpcBindingVectorFree(ptr::null_mut()), INVALID_ARG);
+            let mut empty = ptr::null_mut();
+            assert_eq!(RpcBindingVectorFree(&mut empty), INVALID_ARG);
+            let (h, mut stale) = (local(), local());
+            let block = make_vector(&[h, stale]);
+            let mut slot = block;
+            assert_eq!(RpcBindingFree(&mut stale), OK);
+            assert_eq!(RpcBindingVectorFree(&mut slot), INVALID_BINDING);
+            let tail = block.add(16).cast::<usize>();
+            tail.write_unaligned(h);
+            assert_eq!(RpcBindingVectorFree(&mut slot), INVALID_ARG);
+            block.cast::<u32>().write_unaligned(u32::MAX);
+            assert_eq!(RpcBindingVectorFree(&mut slot), INVALID_ARG);
+            block.cast::<u32>().write_unaligned(2);
+            tail.write_unaligned(block as usize);
+            assert_eq!(RpcBindingVectorFree(tail.cast()), INVALID_ARG);
+            assert_eq!(slot, block);
+            assert_eq!(RpcBindingReset(h), OK);
+            tail.write_unaligned(0);
+            assert_eq!(RpcBindingVectorFree(&mut slot), OK);
+            assert!(slot.is_null());
+            assert_eq!(RpcBindingReset(h), INVALID_BINDING);
+        }
+    }
+
+    #[test]
+    fn compose_checks_uuid_with_or_without_an_output_and_preserves_spelling() {
+        unsafe {
+            let none = ptr::null();
+            let bad = b"00000000-0000-0000-0000-00000000000Z\0";
+            let proto = b"ncalrpc\0".as_ptr();
+            let mut s = ptr::dangling_mut();
+            assert_eq!(
+                RpcStringBindingComposeA(bad.as_ptr(), proto, none, none, none, &mut s),
+                INVALID_STRING_UUID
+            );
+            assert!(s.is_null());
+            let obj = b"6B29FC40-CA47-1067-B31D-00DD010662DA\0";
+            assert_eq!(
+                RpcStringBindingComposeA(obj.as_ptr(), proto, none, none, none, ptr::null_mut()),
+                OK
+            );
+            assert_eq!(
+                RpcStringBindingComposeA(obj.as_ptr(), proto, none, none, none, &mut s),
+                OK
+            );
+            assert_eq!(
+                component(s).unwrap(),
+                b"6B29FC40-CA47-1067-B31D-00DD010662DA@ncalrpc:"
+            );
+            assert_eq!(RpcStringFreeA(&mut s), OK);
+            let mut wide = obj.map(u16::from);
+            let none = ptr::null();
+            assert_eq!(
+                RpcStringBindingComposeW(wide.as_ptr(), none, none, none, none, ptr::null_mut()),
+                OK
+            );
+            wide[0] = 0x0136;
+            assert_eq!(
+                RpcStringBindingComposeW(wide.as_ptr(), none, none, none, none, ptr::null_mut()),
+                INVALID_STRING_UUID
+            );
+            let mut h = local();
+            assert_eq!(RpcBindingToStringBindingA(h, ptr::null_mut()), OK);
+            assert_eq!(RpcBindingToStringBindingW(h, ptr::null_mut()), OK);
+            let stale = h;
+            assert_eq!(RpcBindingFree(&mut h), OK);
+            assert_eq!(
+                RpcBindingToStringBindingA(stale, ptr::null_mut()),
+                INVALID_BINDING
+            );
+            assert_eq!(
+                RpcBindingToStringBindingW(stale, ptr::null_mut()),
+                INVALID_BINDING
+            );
+        }
+    }
+
+    #[test]
+    fn local_machine_name_is_the_configured_guest_identity() {
+        unsafe {
+            let name = crate::config::app_config()
+                .computer_name
+                .to_ascii_lowercase();
+            let input = format!("ncalrpc:{name}[service]");
+            let wide = crate::strings::to_wide_z(&input);
+            let mut h = 0;
+            assert_eq!(RpcBindingFromStringBindingW(wide.as_ptr(), &mut h), OK);
+            assert_eq!(render(h).unwrap(), input);
+            assert_eq!(RpcBindingFree(&mut h), OK);
+
+            let foreign = crate::strings::to_wide_z(&format!("ncalrpc:{name}-other[service]"));
+            assert_eq!(RpcBindingFromStringBindingW(foreign.as_ptr(), &mut h), 1707);
+            assert_eq!(h, 0);
+        }
+    }
+
+    #[test]
+    fn protocol_specific_addresses_parse_without_enabling_remote_bindings() {
+        unsafe {
+            let skip = ptr::null_mut();
+            for (input, expected) in [
+                ("ncacn_ip_tcp:2001:db8::1[443]", "2001:db8::1"),
+                ("ncacn_at_dsp:host@zone[endpoint=app]", "host@zone"),
+            ] {
+                let text = std::ffi::CString::new(input).unwrap();
+                let mut address = ptr::null_mut();
+                assert_eq!(
+                    RpcStringBindingParseA(
+                        text.as_ptr().cast(),
+                        skip,
+                        skip,
+                        &mut address,
+                        skip,
+                        skip
+                    ),
+                    OK
+                );
+                assert_eq!(component(address).unwrap(), expected.as_bytes());
+                assert_eq!(RpcStringFreeA(&mut address), OK);
+                let mut h = 1;
+                assert_eq!(
+                    RpcBindingFromStringBindingA(text.as_ptr().cast(), &mut h),
+                    1703
+                );
+                assert_eq!(h, 0);
+            }
+            for input in [
+                "ncacn_foo:.",
+                "ncadg_unknown:.",
+                "NcAlRpc:.[local]",
+                ":[local]",
+            ] {
+                let text = crate::strings::to_wide_z(input);
+                let mut h = 1;
+                assert_eq!(RpcBindingFromStringBindingW(text.as_ptr(), &mut h), 1704);
+                assert_eq!(h, 0);
+            }
+            for input in [r"ncalrpc:[path\\name]", "ncalrpc:[two words]"] {
+                let text = crate::strings::to_wide_z(input);
+                let mut h = 1;
+                assert_eq!(RpcBindingFromStringBindingW(text.as_ptr(), &mut h), 1706);
+                assert_eq!(h, 0);
+            }
+        }
+    }
 }

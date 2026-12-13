@@ -46,6 +46,13 @@ const HOST_PAGE: usize = 0x1000;
 #[cfg(not(target_arch = "x86_64"))]
 const HOST_PAGE: usize = 0x4000;
 const GRANULARITY: usize = 0x10000;
+const MAX_USER: usize = 0x7fff_fffe_ffff; // GetSystemInfo's upper application address.
+
+// Darwin <sys/mman.h> reports one byte of residency information per host page.
+const MINCORE_INCORE: u8 = 0x01;
+const MINCORE_PAGED_OUT: u8 = 0x20;
+const MINCORE_COPIED: u8 = 0x40;
+const MINCORE_ANONYMOUS: u8 = 0x80;
 
 /// Notified with `[start, end)` whenever guest memory is committed, protected or freed while
 /// executable (before or after the change). The x86-64 interpreter caches decoded code and uses
@@ -84,7 +91,7 @@ unsafe fn host_mprotect(addr: usize, len: usize, prot: i32) -> i32 {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct MemAddressRequirements {
     pub lowest_starting_address: usize,
     pub highest_ending_address: usize,
@@ -98,38 +105,81 @@ pub struct MemExtendedParameter {
     pub value: u64,
 }
 
-pub unsafe fn parse_extended_alignment(ext: *const c_void, count: u32) -> Result<usize, u32> {
+// Wine 12.0-rc2 dlls/ntdll/unix/virtual.c, get_extended_params and
+// NtAllocateVirtualMemoryEx. Copyright 1997, 2002, 2020 Alexandre Julliard.
+// LGPL-2.1-or-later. All descriptors have fixed Win64 layouts.
+pub(super) unsafe fn parse_extended_requirements(
+    ext: *const c_void,
+    count: u32,
+) -> Result<MemAddressRequirements, NtVmError> {
+    const DESCRIPTOR_SIZE: usize = std::mem::size_of::<MemExtendedParameter>();
+    const REQUIREMENTS_SIZE: usize = std::mem::size_of::<MemAddressRequirements>();
+    let mut requirements = MemAddressRequirements::default();
     if count == 0 {
-        return Ok(GRANULARITY);
+        return Ok(requirements);
     }
     if ext.is_null() || count > 6 {
-        return Err(err::ERROR_INVALID_PARAMETER);
+        return Err(NtVmError::InvalidParameter);
     }
-    let mut align = GRANULARITY;
+    let mut buf = [0; 6 * DESCRIPTOR_SIZE];
+    let descriptors = &mut buf[..count as usize * DESCRIPTOR_SIZE];
+    if !guest_io_accessible(ext as usize, descriptors.len(), false)
+        || read_guest_io_bytes(ext.cast(), descriptors).is_err()
+    {
+        return Err(NtVmError::AccessViolation);
+    }
+
     let mut seen = 0u32;
-    // Wine 12.0-rc2 dlls/ntdll/unix/virtual.c, get_extended_params.
-    // Neither the descriptor nor the pointed-to requirements need be aligned.
-    for index in 0..count as usize {
-        let p = ext.cast::<MemExtendedParameter>().add(index).read_unaligned();
-        let ty = (p.ty_flags & 0xff) as u32;
+    for bytes in descriptors.chunks_exact(DESCRIPTOR_SIZE) {
+        let parameter = bytes.as_ptr().cast::<MemExtendedParameter>().read_unaligned();
+        let ty = (parameter.ty_flags & 0xff) as u32;
         if !(1..=6).contains(&ty) || seen & (1 << ty) != 0 {
-            return Err(err::ERROR_INVALID_PARAMETER);
+            return Err(NtVmError::InvalidParameter);
         }
         seen |= 1 << ty;
-        if ty == 1 {
-            if p.value == 0 {
-                return Err(err::ERROR_INVALID_PARAMETER);
-            }
-            let req = (p.value as *const MemAddressRequirements).read_unaligned();
-            if req.alignment != 0 {
-                if !req.alignment.is_power_of_two() || req.alignment < GRANULARITY {
-                    return Err(err::ERROR_INVALID_PARAMETER);
+        match ty {
+            1 => {
+                let address = parameter.value as usize;
+                if address == 0 {
+                    return Err(NtVmError::InvalidParameter);
                 }
-                align = req.alignment;
+                let mut bytes = [0; REQUIREMENTS_SIZE];
+                if !guest_io_accessible(address, bytes.len(), false)
+                    || read_guest_io_bytes(address as *const u8, &mut bytes).is_err()
+                {
+                    return Err(NtVmError::AccessViolation);
+                }
+                requirements = bytes.as_ptr().cast::<MemAddressRequirements>().read_unaligned();
+                let low = requirements.lowest_starting_address;
+                let high = requirements.highest_ending_address;
+                let align = requirements.alignment;
+                // Wine's tests/virtual.c accepts a page-end upper bound.
+                // The lower bound is always allocation-granularity aligned.
+                if (align != 0 && (!align.is_power_of_two() || align < GRANULARITY))
+                    || low > MAX_USER
+                    || low % GRANULARITY != 0
+                    || high > MAX_USER
+                    || (high != 0 && (high <= low || (high + 1) % PAGE != 0))
+                {
+                    return Err(NtVmError::InvalidParameter);
+                }
             }
+            // A preferred NUMA node permits fallback to the sole guest
+            // node. Zero attribute flags add no allocation requirements.
+            2 => {}
+            5 if parameter.value as u32 == 0 => {}
+            // No memory partition, physical-page handle, special attribute
+            // or guest image-machine allocation backend is available.
+            _ => return Err(NtVmError::InvalidParameter),
         }
     }
-    Ok(align)
+    Ok(requirements)
+}
+
+pub unsafe fn parse_extended_alignment(ext: *const c_void, count: u32) -> Result<usize, u32> {
+    parse_extended_requirements(ext, count)
+        .map(|req| req.alignment.max(GRANULARITY))
+        .map_err(NtVmError::to_win32)
 }
 
 #[inline]
@@ -138,6 +188,11 @@ fn is_writable_prot(prot: u32) -> bool {
         prot & 0xFF,
         PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
     )
+}
+
+#[inline]
+fn is_writecopy_prot(prot: u32) -> bool {
+    matches!(prot & 0xff, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)
 }
 
 #[inline]
@@ -204,27 +259,34 @@ struct Alloc {
     size: usize,
     prot: u32,
     kind: u32, // MEM_PRIVATE / MEM_IMAGE / MEM_MAPPED
+    // Only anonymous sections are eligible for MEM_RESET among views.
+    // Missing path metadata alone does not establish pagefile backing.
+    pagefile: bool,
     write_watch: bool,
     placeholder: Placeholder,
+    /// Zero for ordinary views. Only explicit NT data owners request an ID.
+    generation: u64,
 }
 
+#[derive(Default)]
 struct VmState {
     allocs: BTreeMap<usize, Alloc>,
     segs: BTreeMap<usize, Seg>,
     /// Host-page-aligned addresses written inside `MEM_WRITE_WATCH` regions since last reset.
     write_watch_dirty: BTreeSet<usize>,
-    /// Guest-page-aligned (`4 KiB`) addresses whose enclosing host page was advised
-    /// `MADV_FREE_REUSABLE` via `MEM_RESET`. Tracked per guest 4 KiB page so a partial
-    /// `MEM_RESET_UNDO` on one subpage preserves loss tracking for untouched sibling
-    /// subpages on the same 16 KiB host page.
-    reset_discardable: BTreeSet<usize>,
+    /// Half-open 4 KiB guest ranges exposed to possible loss by MEM_RESET.
+    reset_discardable: BTreeMap<usize, usize>,
+    /// Non-overlapping guest lock intervals. Physical pins are shared by
+    /// requested subpages of the same host page.
+    locked: BTreeMap<usize, usize>,
 }
 
 static VM: Mutex<VmState> = Mutex::new(VmState {
     allocs: BTreeMap::new(),
     segs: BTreeMap::new(),
     write_watch_dirty: BTreeSet::new(),
-    reset_discardable: BTreeSet::new(),
+    reset_discardable: BTreeMap::new(),
+    locked: BTreeMap::new(),
 });
 
 #[inline]
@@ -248,6 +310,40 @@ impl VmState {
     fn alloc_containing(&self, addr: usize) -> Option<(usize, Alloc)> {
         let (&b, a) = self.allocs.range(..=addr).next_back()?;
         (addr < b + a.size).then_some((b, *a))
+    }
+    /// A partial guest tail still occupies the end of a host page. Do
+    /// not rediscover that padding as a host stack or heap allocation.
+    fn private_padding_end(&self, addr: usize) -> Option<usize> {
+        if HOST_PAGE == PAGE {
+            return None;
+        }
+        let (&base, view) = self.allocs.range(..=addr).next_back()?;
+        let end = base.checked_add(view.size)?;
+        let host_end = end.checked_next_multiple_of(HOST_PAGE)?;
+        (view.kind == MEM_PRIVATE && (end..host_end).contains(&addr)).then_some(host_end)
+    }
+    /// Scan exact segment boundaries. An image's access flags may change
+    /// before the end of a guest page. Host-owned stack and heap spans are
+    /// eligible only for direct copies, never for a guest staging alias.
+    fn denied_byte(&self, mut at: usize, end: usize, write: bool, guest_only: bool) -> Option<usize> {
+        while at < end {
+            if let Some((_, seg)) = self.segs.range(..=at).next_back().filter(|(_, s)| at < s.end) {
+                if seg.state != MEM_COMMIT
+                    || seg.prot & (PAGE_GUARD | PAGE_NOACCESS) != 0
+                    || (write && !is_writable_prot(seg.prot))
+                {
+                    return Some(at);
+                }
+                at = end.min(seg.end);
+            } else {
+                if guest_only || self.alloc_containing(at).is_some() || self.private_padding_end(at).is_some() {
+                    return Some(at);
+                }
+                // Resume at the next recorded view, if any.
+                at = self.segs.range(at + 1..end).next().map_or(end, |(&next, _)| next);
+            }
+        }
+        None
     }
     /// Split segments so that `at` is a segment boundary.
     fn split(&mut self, at: usize) {
@@ -307,15 +403,107 @@ impl VmState {
         for hp in dirty {
             self.write_watch_dirty.remove(&hp);
         }
-        let res: Vec<usize> = self
-            .reset_discardable
-            .range(start..end)
-            .copied()
-            .collect();
-        for p in res {
-            self.reset_discardable.remove(&p);
+        self.clear_reset(start, end);
+    }
+
+    /// Half-open guest-page intervals. A large sparse reservation must
+    /// not require an allocation for each 4 KiB page.
+    fn insert_interval(ranges: &mut BTreeMap<usize, usize>, mut start: usize, mut end: usize) {
+        if start >= end {
+            return;
+        }
+        if let Some((&left, &right)) = ranges.range(..=start).next_back() {
+            if right >= start {
+                start = left;
+            }
+        }
+        while let Some((&left, &right)) = ranges.range(start..=end).next() {
+            ranges.remove(&left);
+            end = end.max(right);
+        }
+        ranges.insert(start, end);
+    }
+
+    fn remove_interval(ranges: &mut BTreeMap<usize, usize>, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        while let Some((&left, &right)) = ranges.range(..end).next_back() {
+            if right <= start {
+                break;
+            }
+            ranges.remove(&left);
+            if left < start {
+                ranges.insert(left, start);
+            }
+            if right > end {
+                ranges.insert(end, right);
+            }
         }
     }
+
+    fn record_reset(&mut self, start: usize, end: usize) {
+        Self::insert_interval(&mut self.reset_discardable, start, end);
+    }
+
+    fn clear_reset(&mut self, start: usize, end: usize) {
+        Self::remove_interval(&mut self.reset_discardable, start, end);
+    }
+
+    /// Advise only whole host pages inside one validated guest range.
+    unsafe fn reset_registered_pages(&mut self, start: usize, end: usize) -> Result<bool, NtVmError> {
+        const MADV_FREE_REUSABLE: i32 = 7;
+        let first = start.checked_next_multiple_of(HOST_PAGE).ok_or(NtVmError::InvalidParameter)?;
+        // A one-page VirtualAlloc can own just 4 KiB of its 16 KiB backing.
+        // Only when the request reaches the private allocation's exact end
+        // can we include its inaccessible padding. Never cover a live sibling
+        // or round out a file or pagefile view, whose backing may be shared.
+        let last = self.private_padding_end(end).unwrap_or(end & !(HOST_PAGE - 1));
+        if first >= last {
+            return Ok(false);
+        }
+        if self.has_lock(first, last) {
+            return Err(NtVmError::AccessDenied);
+        }
+        // XNU's reusable-page advice also updates the process footprint.
+        // Plain MADV_FREE is available on views that cannot be marked reusable.
+        if libc::madvise(first as LPVOID, last - first, MADV_FREE_REUSABLE) != 0
+            && libc::madvise(first as LPVOID, last - first, libc::MADV_FREE) != 0
+        {
+            return Err(NtVmError::InvalidParameter);
+        }
+        self.record_reset(first, last.min(end));
+        Ok(true)
+    }
+
+    unsafe fn undo_registered_reset(&mut self, start: usize, end: usize) -> Result<(), NtVmError> {
+        const MADV_FREE_REUSE: i32 = 8;
+        let first = self.reset_discardable.range(..=start).next_back().map_or(start, |(&p, _)| p);
+        let mut reused_end = 0;
+        for (&left, &right) in self.reset_discardable.range(first..end) {
+            if right <= start {
+                continue;
+            }
+            let lo = (left.max(start) & !(HOST_PAGE - 1)).max(reused_end);
+            let hi = right.min(end).checked_next_multiple_of(HOST_PAGE).ok_or(NtVmError::InvalidParameter)?;
+            if lo < hi {
+                // Keep the loss record if cancellation itself fails.
+                if libc::madvise(lo as LPVOID, hi - lo, MADV_FREE_REUSE) != 0 {
+                    return Err(NtVmError::ConflictingAddresses);
+                }
+                reused_end = hi;
+            }
+        }
+        if reused_end != 0 {
+            // XNU cannot prove that a reusable page was never purged and
+            // zero-refaulted. Report possible loss only for the guest pages
+            // requested, preserving sibling records for a later undo.
+            self.clear_reset(start, end);
+            return Err(NtVmError::ConflictingAddresses);
+        }
+        Ok(())
+    }
+
     /// Recompute and apply host page protection for `hp` from its surviving committed
     /// 4 KiB subpages: keeps `PROT_NONE` when no subpages are committed or any sibling
     /// is `PAGE_GUARD`/`PAGE_NOACCESS`, strips `PROT_WRITE` whenever any committed
@@ -411,8 +599,8 @@ impl VmState {
         if HOST_PAGE <= PAGE {
             return false;
         }
-        let mut hp = hstart;
-        while hp < hend {
+        // Interior host pages have no guest siblings outside the query.
+        for hp in [hstart, hend - HOST_PAGE] {
             let mut sub = hp;
             while sub < hp + HOST_PAGE {
                 if sub < start_page || sub >= end_page {
@@ -424,7 +612,9 @@ impl VmState {
                 }
                 sub += PAGE;
             }
-            hp += HOST_PAGE;
+            if hstart + HOST_PAGE == hend {
+                break;
+            }
         }
         false
     }
@@ -432,9 +622,9 @@ impl VmState {
     /// inspects EVERY 4 KiB subpage in `[hp, hp + HOST_PAGE)` so a `PAGE_READONLY`
     /// first subpage never prevents stripping `PROT_WRITE` when a sibling subpage is
     /// writable, while preserving `PROT_NONE` if any subpage is `PAGE_GUARD`/`PAGE_NOACCESS`.
-    unsafe fn rearm_write_watch_host_page(&self, hp: usize) {
+    unsafe fn rearm_write_watch_host_page(&self, hp: usize) -> bool {
         if self.has_protected_subpage(hp, None) {
-            return;
+            return true;
         }
         let mut has_writable = false;
         let mut non_write_prot = 0i32;
@@ -450,9 +640,7 @@ impl VmState {
             }
             sub += PAGE;
         }
-        if has_writable {
-            let _ = host_mprotect(hp, HOST_PAGE, non_write_prot);
-        }
+        !has_writable || host_mprotect(hp, HOST_PAGE, non_write_prot) == 0
     }
 }
 
@@ -528,21 +716,25 @@ pub(crate) fn guest_io_accessible(addr: usize, len: usize, write: bool) -> bool 
     }
     let mut at = addr;
     while at < end {
-        // The staging predicates answer whether *any* accessible page needs
-        // staging. Limit each query to one guest page so an allowed prefix
-        // cannot mask a guard or a denied suffix in a multi-page output.
-        let chunk = (PAGE - at % PAGE).min(end - at);
-        if inaccessible(at, chunk, write).is_some() {
-            let staged = if write {
-                needs_io_write_staging(at, chunk)
-            } else {
-                needs_io_read_staging(at, chunk)
-            };
-            if !staged {
-                return false;
-            }
+        // Check contiguous direct buffers one Mach region at a time.
+        // Only the first blocked 4 KiB page needs a staging decision.
+        let Some(blocked) = inaccessible(at, end - at, write) else { return true };
+        let chunk = (PAGE - blocked % PAGE).min(end - blocked);
+        let staged = if write {
+            needs_io_write_staging(blocked, chunk)
+        } else {
+            needs_io_read_staging(blocked, chunk)
+        };
+        if !staged {
+            return false;
         }
-        at += chunk;
+        // A PE can have an unaligned section boundary inside this page.
+        // A readable first byte cannot authorize a denied suffix.
+        let stop = blocked + chunk;
+        if vm_lock().denied_byte(blocked, stop, write, true).is_some() {
+            return false;
+        }
+        at = stop;
     }
     true
 }
@@ -602,12 +794,25 @@ pub fn needs_io_write_staging(addr: usize, len: usize) -> bool {
     false
 }
 
-/// Write `src` into offset `off_in_hp` of host page `hp` via an isolated ephemeral
-/// `mach_vm_remap` alias mapping so the guest mapping at `hp` keeps its exact host
-/// protection (`PROT_READ` / `PROT_NONE`) throughout — concurrent guest threads touching
-/// read-only, no-access, or guard sibling subpages on `hp` are never exposed to a writable window.
+// Never publish this address to the guest. RAII also releases the
+// first edge of a decommit if preparing the second edge fails.
+struct WritableHostPage(u64);
+
 #[cfg(target_vendor = "apple")]
-unsafe fn copy_into_restricted_hpage_via_alias(hp: usize, off_in_hp: usize, src: &[u8]) -> Result<(), i32> {
+impl Drop for WritableHostPage {
+    fn drop(&mut self) {
+        unsafe {
+            extern "C" {
+                static mach_task_self_: libc::mach_port_t;
+                fn mach_vm_deallocate(task: libc::mach_port_t, address: u64, size: u64) -> i32;
+            }
+            let _ = mach_vm_deallocate(mach_task_self_, self.0, HOST_PAGE as u64);
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+unsafe fn writable_hpage_alias(hp: usize) -> Result<WritableHostPage, i32> {
     extern "C" {
         static mach_task_self_: libc::mach_port_t;
         fn mach_vm_remap(
@@ -629,11 +834,6 @@ unsafe fn copy_into_restricted_hpage_via_alias(hp: usize, off_in_hp: usize, src:
             size: u64,
             set_maximum: i32,
             new_protection: i32,
-        ) -> i32;
-        fn mach_vm_deallocate(
-            target_task: libc::mach_port_t,
-            address: u64,
-            size: u64,
         ) -> i32;
     }
     const VM_FLAGS_ANYWHERE: i32 = 1;
@@ -661,20 +861,31 @@ unsafe fn copy_into_restricted_hpage_via_alias(hp: usize, off_in_hp: usize, src:
     {
         return Err(libc::EFAULT);
     }
+    let page = WritableHostPage(alias);
     if mach_vm_protect(task, alias, HOST_PAGE as u64, 0, VM_PROT_READ | VM_PROT_WRITE) != 0 {
-        let _ = mach_vm_deallocate(task, alias, HOST_PAGE as u64);
         return Err(libc::EFAULT);
     }
-    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-    std::ptr::copy_nonoverlapping(src.as_ptr(), (alias as usize + off_in_hp) as *mut u8, src.len());
-    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-    let _ = mach_vm_deallocate(task, alias, HOST_PAGE as u64);
-    Ok(())
+    Ok(page)
 }
 
 #[cfg(not(target_vendor = "apple"))]
-unsafe fn copy_into_restricted_hpage_via_alias(_hp: usize, _off_in_hp: usize, _src: &[u8]) -> Result<(), i32> {
+unsafe fn writable_hpage_alias(_hp: usize) -> Result<WritableHostPage, i32> {
     Err(libc::EFAULT)
+}
+
+/// Write `src` into offset `off_in_hp` of host page `hp` via an isolated ephemeral
+/// `mach_vm_remap` alias mapping so the guest mapping at `hp` keeps its exact host
+/// protection (`PROT_READ` / `PROT_NONE`) throughout — concurrent guest threads touching
+/// read-only, no-access, or guard sibling subpages on `hp` are never exposed to a writable window.
+unsafe fn copy_into_restricted_hpage_via_alias(hp: usize, off_in_hp: usize, src: &[u8]) -> Result<(), i32> {
+    if off_in_hp > HOST_PAGE || src.len() > HOST_PAGE - off_in_hp {
+        return Err(libc::EFAULT);
+    }
+    let alias = writable_hpage_alias(hp)?;
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    std::ptr::copy_nonoverlapping(src.as_ptr(), (alias.0 as *mut u8).add(off_in_hp), src.len());
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
 /// Read `dst.len()` bytes from offset `off_in_hp` of host page `hp` via an isolated ephemeral
@@ -798,41 +1009,28 @@ pub fn needs_io_read_staging(addr: usize, len: usize) -> bool {
 ///
 /// Validates all touched VM-tracked 4 KiB subpages up front and returns `Err(libc::EFAULT)`
 /// if any touched VM subpage is uncommitted, `PAGE_NOACCESS`, or `PAGE_GUARD`.
+///
+/// # Safety
+/// Check unfamiliar buffers with `guest_io_accessible` first. The caller
+/// must keep the mapping stable and the source and destination disjoint.
 pub unsafe fn read_guest_io_bytes(src: *const u8, dst: &mut [u8]) -> Result<(), i32> {
     if dst.is_empty() {
-        return Ok(());
-    }
-    if src.is_null() {
-        return Err(libc::EFAULT);
-    }
-    if !HAS_IO_RESTRICTED_PAGES.load(std::sync::atomic::Ordering::Acquire) {
-        std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
         return Ok(());
     }
     let src_addr = src as usize;
     let Some(src_end) = src_addr.checked_add(dst.len()) else {
         return Err(libc::EFAULT);
     };
+    if src_addr == 0 || src_end > isize::MAX as usize {
+        return Err(libc::EFAULT);
+    }
+    if !HAS_IO_RESTRICTED_PAGES.load(std::sync::atomic::Ordering::Acquire) {
+        std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+        return Ok(());
+    }
     let vm = vm_lock();
-    let mut p = src_addr & !(PAGE - 1);
-    let p_end = src_end.saturating_add(PAGE - 1) & !(PAGE - 1);
-    while p < p_end {
-        if vm.alloc_containing(p).is_some() {
-            let Some((&_s, seg)) = vm.segs.range(..=p).next_back() else {
-                return Err(libc::EFAULT);
-            };
-            if p >= seg.end
-                || seg.state != MEM_COMMIT
-                || (seg.prot & 0xFF) == PAGE_NOACCESS
-                || (seg.prot & PAGE_GUARD) != 0
-            {
-                return Err(libc::EFAULT);
-            }
-        }
-        p = match p.checked_add(PAGE) {
-            Some(next) => next,
-            None => return Err(libc::EFAULT),
-        };
+    if vm.denied_byte(src_addr, src_end, false, false).is_some() {
+        return Err(libc::EFAULT);
     }
     let mut off = 0usize;
     while off < dst.len() {
@@ -858,11 +1056,19 @@ pub unsafe fn read_guest_io_bytes(src: *const u8, dst: &mut [u8]) -> Result<(), 
 ///
 /// Validates all touched VM-tracked 4 KiB subpages before mutating memory and returns
 /// `Err(libc::EFAULT)` if any touched VM subpage is uncommitted, non-writable, or `PAGE_GUARD`.
+///
+/// # Safety
+/// Check unfamiliar buffers with `guest_io_accessible` first. The caller
+/// must keep the mapping stable and the source and destination disjoint.
 pub unsafe fn write_guest_io_bytes(dst: *mut u8, src: &[u8]) -> Result<(), i32> {
     if src.is_empty() {
         return Ok(());
     }
-    if dst.is_null() {
+    let dst_addr = dst as usize;
+    let Some(dst_end) = dst_addr.checked_add(src.len()) else {
+        return Err(libc::EFAULT);
+    };
+    if dst_addr == 0 || dst_end > isize::MAX as usize {
         return Err(libc::EFAULT);
     }
     if !HAS_WRITE_WATCH_PAGES.load(std::sync::atomic::Ordering::Acquire)
@@ -871,35 +1077,13 @@ pub unsafe fn write_guest_io_bytes(dst: *mut u8, src: &[u8]) -> Result<(), i32> 
         std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
         return Ok(());
     }
-    let dst_addr = dst as usize;
-    let Some(dst_end) = dst_addr.checked_add(src.len()) else {
-        return Err(libc::EFAULT);
-    };
     let mut vm = vm_lock();
-    // 1. Validate every touched VM-tracked 4 KiB subpage up front before mutating anything.
-    let mut p = dst_addr & !(PAGE - 1);
-    let p_end = dst_end.saturating_add(PAGE - 1) & !(PAGE - 1);
-    while p < p_end {
-        if vm.alloc_containing(p).is_some() {
-            let Some((&_s, seg)) = vm.segs.range(..=p).next_back() else {
-                return Err(libc::EFAULT);
-            };
-            if p >= seg.end
-                || seg.state != MEM_COMMIT
-                || !is_writable_prot(seg.prot)
-                || (seg.prot & PAGE_GUARD) != 0
-            {
-                return Err(libc::EFAULT);
-            }
-        }
-        p = match p.checked_add(PAGE) {
-            Some(next) => next,
-            None => return Err(libc::EFAULT),
-        };
+    if vm.denied_byte(dst_addr, dst_end, true, false).is_some() {
+        return Err(libc::EFAULT);
     }
-    // 2. Copy host-page by host-page, recording write-watch dirty pages. When a restricted
-    //    sibling shares the 16 KiB host page, copy through an isolated writable alias so the
-    //    guest mapping stays PROT_READ/PROT_NONE throughout.
+    // Copy host-page by host-page, recording write-watch dirty pages. When a restricted
+    // sibling shares the 16 KiB host page, copy through an isolated writable alias so the
+    // guest mapping stays PROT_READ/PROT_NONE throughout.
     let mut off = 0usize;
     while off < src.len() {
         let cur = dst_addr + off;
@@ -928,8 +1112,9 @@ pub unsafe fn write_guest_io_bytes(dst: *mut u8, src: &[u8]) -> Result<(), i32> 
             if touches_ww {
                 vm.write_watch_dirty.insert(hp);
             }
-            if was_clean_ww {
-                let _ = vm.restore_host_page_prot(hp);
+            if was_clean_ww && vm.restore_host_page_prot(hp) != 0 {
+                vm.write_watch_dirty.remove(&hp);
+                return Err(libc::EFAULT);
             }
             std::ptr::copy_nonoverlapping(src.as_ptr().add(off), cur as *mut u8, chunk);
         }
@@ -1042,7 +1227,10 @@ pub unsafe fn consume_guard_page(fault_addr: usize) -> Option<GuardConsumeResult
 /// reports it as MEM_IMAGE with the given per-range protections.
 pub fn register_image(base: usize, size: usize, ranges: &[(usize, usize, u32)]) {
     let mut vm = vm_lock();
-    vm.allocs.insert(base, Alloc { size, prot: PAGE_EXECUTE_WRITECOPY, kind: MEM_IMAGE, write_watch: false, placeholder: Placeholder::Ordinary });
+    vm.allocs.insert(base, Alloc {
+        size, prot: PAGE_EXECUTE_WRITECOPY, kind: MEM_IMAGE, pagefile: false,
+        write_watch: false, placeholder: Placeholder::Ordinary, generation: 0,
+    });
     vm.set_range(base, base + size, MEM_COMMIT, PAGE_READONLY);
     for &(s, e, p) in ranges {
         vm.set_range(s, e, MEM_COMMIT, p);
@@ -1120,9 +1308,22 @@ pub fn update_protection(start: usize, end: usize, prot: u32) {
 
 /// Record a mapped view at `[base, base + size)` in VM tracking (used by MapViewOfFile / MapViewOfFile3).
 pub fn register_mapped_view(base: usize, size: usize, prot: u32) {
+    register_section_view(base, size, prot, false);
+}
+
+pub(super) fn register_section_view(base: usize, size: usize, prot: u32, pagefile: bool) {
+    // Wine kernel32/tests/virtual.c queries a 4090-byte section as 4096
+    // bytes. A page walker advancing by RegionSize must leave the last
+    // guest page. The file layer keeps the original byte extent for I/O.
+    let Some(size) = size.checked_next_multiple_of(PAGE)
+        .filter(|&len| len != 0 && base.checked_add(len).is_some())
+    else { return };
     {
         let mut vm = vm_lock();
-        vm.allocs.insert(base, Alloc { size, prot, kind: MEM_MAPPED, write_watch: false, placeholder: Placeholder::Ordinary });
+        vm.allocs.insert(base, Alloc {
+            size, prot, kind: MEM_MAPPED, pagefile, write_watch: false,
+            placeholder: Placeholder::Ordinary, generation: 0,
+        });
         vm.set_range(base, base + size, MEM_COMMIT, prot);
     }
     if is_exec(prot) {
@@ -1132,8 +1333,9 @@ pub fn register_mapped_view(base: usize, size: usize, prot: u32) {
 
 pub fn unregister_mapped_view(base: usize, size: usize) {
     let mut vm = vm_lock();
-    vm.allocs.remove(&base);
+    let size = vm.allocs.remove(&base).map_or(size, |view| view.size);
     vm.remove_range(base, base + size);
+    vm.clear_reset(base, base + size);
 }
 
 /// Total bytes currently `MEM_COMMIT` inside guest `MEM_PRIVATE` `VirtualAlloc` regions.
@@ -1185,6 +1387,102 @@ unsafe fn reserve_aligned(addr: usize, size: usize, align: usize) -> Option<usiz
         libc::munmap((aligned + size) as *mut c_void, tail);
     }
     Some(aligned)
+}
+
+/// Ask the Darwin allocator to satisfy a large alignment mask directly.
+/// No extra virtual range proportional to the requested alignment is needed.
+#[cfg(target_os = "macos")]
+unsafe fn reserve_large_alignment(size: usize, align: usize) -> Option<usize> {
+    extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_vm_map(
+            task: libc::mach_port_t,
+            address: *mut u64,
+            size: u64,
+            mask: u64,
+            flags: i32,
+            object: libc::mach_port_t,
+            offset: u64,
+            copy: i32,
+            protection: i32,
+            maximum: i32,
+            inheritance: u32,
+        ) -> i32;
+    }
+    if !align.is_power_of_two() || align > MAX_USER || size == 0 {
+        return None;
+    }
+    const VM_FLAGS_ANYWHERE: i32 = 1;
+    const VM_INHERIT_COPY: u32 = 1;
+    // Same maximum as an ordinary MAP_ANON | MAP_PRIVATE reservation.
+    // The actual mapping starts PROT_NONE. Only host_mprotect enables
+    // access, retaining its usual ARM64 W^X restrictions.
+    const VM_PROT_ALL: i32 = 7;
+    let len = size.checked_next_multiple_of(HOST_PAGE)?;
+    let mut address = 0u64;
+    let rc = mach_vm_map(
+        mach_task_self_, &mut address, len as u64, (align - 1) as u64, VM_FLAGS_ANYWHERE,
+        0, 0, 0, libc::PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY,
+    );
+    if rc != 0 {
+        return None;
+    }
+    let base = address as usize;
+    if base == 0 || base % align != 0 || base.checked_add(size - 1).is_none_or(|end| end > MAX_USER) {
+        libc::munmap(base as *mut c_void, len);
+        return None;
+    }
+    Some(base)
+}
+
+/// Reserve one anonymous allocation within the inclusive guest address
+/// limits. Darwin may relocate a hint. Check the returned address before
+/// publishing it and release only the newly owned mapping on failure.
+unsafe fn reserve_bounded(
+    size: usize,
+    requirements: MemAddressRequirements,
+    top_down: bool,
+) -> Option<usize> {
+    let align = requirements.alignment.max(GRANULARITY);
+    let low = requirements.lowest_starting_address.max(GRANULARITY);
+    let high = match requirements.highest_ending_address {
+        0 => MAX_USER,
+        explicit => explicit,
+    };
+    let first = low.checked_next_multiple_of(align)?;
+    let last = (high + 1).checked_sub(size)? & !(align - 1);
+    if first > last {
+        return None;
+    }
+    let len = size.checked_next_multiple_of(HOST_PAGE)?;
+    let fits = |p: usize| (first..=last).contains(&p) && p % align == 0;
+
+    // Try the requested end of the interval first, then the opposite end.
+    // A displaced but unaligned result gives one further nearby hint. This
+    // bounds the work even for huge, sparse intervals and avoids reserving
+    // alignment-sized padding or scanning the host address space.
+    let bottom = if requirements.lowest_starting_address != 0 || first == last { first } else { 0 };
+    let hints = if top_down { [last, bottom] } else { [bottom, last] };
+    for (index, &hint) in hints.iter().enumerate() {
+        if index == 1 && hint == hints[0] {
+            break;
+        }
+        let Some(p) = mmap_reserve(hint, len) else { continue };
+        if fits(p) {
+            return Some(p);
+        }
+        libc::munmap(p as *mut c_void, len);
+        let Some(next) = p.checked_next_multiple_of(align) else { continue };
+        if !fits(next) || next == hint || next == hints[1] {
+            continue;
+        }
+        let Some(q) = mmap_reserve(next, len) else { continue };
+        if fits(q) {
+            return Some(q);
+        }
+        libc::munmap(q as *mut c_void, len);
+    }
+    None
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1264,6 +1562,61 @@ pub(crate) unsafe fn nt_virtual_alloc(
     Ok((nt_base, nt_size))
 }
 
+unsafe fn virtual_alloc_extended(
+    addr: usize, size: usize, ty: u32, prot: u32, ext: *const c_void, count: u32,
+) -> Result<(usize, usize, usize), NtVmError> {
+    let requirements = parse_extended_requirements(ext, count)?;
+    if addr != 0 && (requirements.lowest_starting_address != 0
+        || requirements.highest_ending_address != 0
+        || requirements.alignment != 0)
+    {
+        return Err(NtVmError::InvalidParameter);
+    }
+    let (result, base, len) = virtual_alloc_with_requirements(addr, size, ty, prot, requirements)?;
+    if is_exec(prot) && ty & MEM_COMMIT != 0 {
+        note_code_region(base, base.saturating_add(len));
+    }
+    Ok((result, base, len))
+}
+
+pub(crate) unsafe fn nt_virtual_alloc_extended(
+    proc_: HANDLE, addr: usize, size: usize, ty: u32, prot: u32, ext: *const c_void, count: u32,
+) -> Result<(usize, usize), NtVmError> {
+    check_vm_process_handle(proc_)?;
+    let (_, base, len) = virtual_alloc_extended(addr, size, ty, prot, ext, count)?;
+    Ok((base, len))
+}
+
+impl Alloc {
+    // Wine 12.0-rc2 dlls/ntdll/unix/virtual.c, set_protection. Check the
+    // original grant even when the view has since been made read-only.
+    fn permits_protection(self, requested: u32) -> bool {
+        match self.kind {
+            MEM_PRIVATE => !is_writecopy_prot(requested),
+            MEM_MAPPED => {
+                let original = self.prot & 0xff;
+                let access = requested & 0xff;
+                if access == PAGE_NOACCESS {
+                    return true;
+                }
+                if original == PAGE_NOACCESS || (is_exec(access) && !is_exec(original)) {
+                    return false;
+                }
+                if original == PAGE_EXECUTE {
+                    return access == PAGE_EXECUTE;
+                }
+                // mprotect cannot turn a shared mapping into a private
+                // copy. A successful write-copy upgrade would write the
+                // original file. Only restore the mapping's own write mode.
+                !is_writable_prot(access)
+                    || (is_writable_prot(original) && is_writecopy_prot(access) == is_writecopy_prot(original))
+            }
+            // Loader-managed PE sections have separate per-section rights.
+            _ => true,
+        }
+    }
+}
+
 unsafe fn virtual_alloc_aligned_detailed(
     addr: usize,
     size: usize,
@@ -1271,7 +1624,31 @@ unsafe fn virtual_alloc_aligned_detailed(
     prot: u32,
     align: usize,
 ) -> Result<(usize, usize, usize), NtVmError> {
-    if size == 0 {
+    let requirements = MemAddressRequirements { alignment: align, ..Default::default() };
+    virtual_alloc_with_requirements(addr, size, ty, prot, requirements)
+}
+
+unsafe fn virtual_alloc_with_requirements(
+    addr: usize,
+    size: usize,
+    ty: u32,
+    prot: u32,
+    requirements: MemAddressRequirements,
+) -> Result<(usize, usize, usize), NtVmError> {
+    virtual_alloc_tagged(addr, size, ty, prot, requirements, 0)
+}
+
+unsafe fn virtual_alloc_tagged(
+    addr: usize,
+    size: usize,
+    ty: u32,
+    prot: u32,
+    requirements: MemAddressRequirements,
+    generation: u64,
+) -> Result<(usize, usize, usize), NtVmError> {
+    const SUPPORTED: u32 = MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN | MEM_WRITE_WATCH | MEM_RESET
+        | MEM_RESET_UNDO | MEM_LARGE_PAGES | MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER;
+    if size == 0 || ty & !SUPPORTED != 0 {
         return Err(NtVmError::InvalidParameter);
     }
     if memdiag() && (prot & 0xF0 != 0 || ty & MEM_RESET != 0) {
@@ -1319,74 +1696,39 @@ unsafe fn virtual_alloc_aligned_detailed(
         // Guard pages only apply to committed pages.
         return Err(NtVmError::InvalidParameter);
     }
-    if ty & MEM_RESET != 0 {
-        if addr == 0 {
-            return Err(NtVmError::ConflictingAddresses);
+    if ty & (MEM_RESET | MEM_RESET_UNDO) != 0 {
+        // VirtualAlloc documents both operations as mutually exclusive
+        // with all other allocation flags. Protection is validated above.
+        if !matches!(ty, MEM_RESET | MEM_RESET_UNDO) {
+            return Err(NtVmError::InvalidParameter);
         }
         let start = addr & !(PAGE - 1);
-        let Some(end) = addr.checked_add(size).and_then(|v| v.checked_add(PAGE - 1)).map(|v| v & !(PAGE - 1)) else {
-            return Err(NtVmError::InvalidParameter);
-        };
+        let raw_end = addr.checked_add(size).ok_or(NtVmError::InvalidParameter)?;
+        let end = raw_end.checked_next_multiple_of(PAGE).ok_or(NtVmError::InvalidParameter)?;
         let mut vm = vm_lock();
-        let Some((b, a)) = vm.alloc_containing(start) else {
+        let Some((base, view)) = vm.alloc_containing(start) else {
             return Err(NtVmError::ConflictingAddresses);
         };
-        if end > b + a.size {
+        // Wine kernel32/tests/virtual.c exercises resets on pagefile
+        // sections and reservations. Never discard a file or PE mapping.
+        if end - base > view.size || view.placeholder == Placeholder::Free
+            || (view.kind != MEM_PRIVATE && !(view.kind == MEM_MAPPED && view.pagefile))
+        {
             return Err(NtVmError::ConflictingAddresses);
         }
-        // Record every guest 4 KiB subpage inside every complete host page handed to XNU
-        // `MADV_FREE_REUSABLE`: once marked discardable, XNU can silently purge and zero-refault
-        // the page, so `MEM_RESET_UNDO` cannot guarantee the original contents survived.
-        let mut hp = (addr + HOST_PAGE - 1) & !(HOST_PAGE - 1);
-        let hend = addr.saturating_add(size) & !(HOST_PAGE - 1);
-        while hp < hend {
-            let mut sub = hp;
-            while sub < hp + HOST_PAGE {
-                vm.reset_discardable.insert(sub);
-                sub += PAGE;
-            }
-            hp += HOST_PAGE;
+        if ty == MEM_RESET {
+            // MEM_RESET is advisory. A range smaller than a host page can
+            // keep all its data, and an undo of that range then succeeds.
+            vm.reset_registered_pages(addr, raw_end)?;
+        } else {
+            vm.undo_registered_reset(start, end)?;
         }
-        discard_host_pages(addr, size);
         return Ok((addr, start, end - start));
     }
-    if ty & MEM_RESET_UNDO != 0 {
-        if addr == 0 {
-            return Err(NtVmError::ConflictingAddresses);
-        }
-        let start = addr & !(PAGE - 1);
-        let Some(end) = addr.checked_add(size).and_then(|v| v.checked_add(PAGE - 1)).map(|v| v & !(PAGE - 1)) else {
-            return Err(NtVmError::InvalidParameter);
-        };
-        let mut vm = vm_lock();
-        let Some((b, a)) = vm.alloc_containing(start) else {
-            return Err(NtVmError::ConflictingAddresses);
-        };
-        if end > b + a.size {
-            return Err(NtVmError::ConflictingAddresses);
-        }
-        const MADV_FREE_REUSE: i32 = 8;
-        let discardable: Vec<usize> = vm.reset_discardable.range(start..end).copied().collect();
-        let any_discardable = !discardable.is_empty();
-        let mut reused_hpages = BTreeSet::new();
-        for p in discardable {
-            let hp = p & !(HOST_PAGE - 1);
-            if reused_hpages.insert(hp) {
-                // Cancel MADV_FREE_REUSABLE in XNU so future writes stay retained.
-                let _ = libc::madvise(hp as *mut c_void, HOST_PAGE, MADV_FREE_REUSE);
-            }
-            // Clear only the subpages inside `[start, end)` so untouched sibling subpages
-            // on the same 16 KiB host page retain their loss tracking.
-            vm.reset_discardable.remove(&p);
-        }
-        if any_discardable {
-            // XNU does not expose whether a MADV_FREE_REUSABLE page was purged and
-            // zero-refaulted prior to MADV_FREE_REUSE (`mincore` would still report it
-            // resident). Fail honestly with ERROR_INVALID_ADDRESS per Microsoft Learn so
-            // callers regenerate cached data instead of reusing silently zeroed pages.
-            return Err(NtVmError::ConflictingAddresses);
-        }
-        return Ok((addr, start, end - start));
+    // New reservations (including placeholder replacements) are
+    // anonymous private memory. Write-copy requires a section view.
+    if (ty & MEM_RESERVE != 0 || (addr == 0 && ty & MEM_COMMIT != 0)) && is_writecopy_prot(prot) {
+        return Err(NtVmError::InvalidPageProtection);
     }
     let write_watch = (ty & MEM_WRITE_WATCH) != 0;
     if write_watch {
@@ -1426,16 +1768,39 @@ unsafe fn virtual_alloc_aligned_detailed(
             return Err(NtVmError::InvalidParameter);
         };
         let sz = end - if addr != 0 { a } else { 0 };
-        let base = reserve_aligned(a, sz, align).ok_or(if addr != 0 {
+        // Preserve the guaranteed alignment path for ordinary allocations.
+        // Hints alone can land in small holes even with ample free space.
+        // Avoid alignment-sized padding for oversized alignment requests.
+        let bounded = requirements.lowest_starting_address != 0 || requirements.highest_ending_address != 0;
+        let reserved = if addr == 0 && bounded {
+            reserve_bounded(sz, requirements, ty & MEM_TOP_DOWN != 0)
+        } else if addr == 0 && requirements.alignment > LARGE_PAGE_SIZE {
+            #[cfg(target_os = "macos")]
+            let mapping = reserve_large_alignment(sz, requirements.alignment);
+            #[cfg(not(target_os = "macos"))]
+            let mapping = reserve_bounded(sz, requirements, ty & MEM_TOP_DOWN != 0);
+            mapping
+        } else {
+            reserve_aligned(a, sz, requirements.alignment)
+        };
+        let base = reserved.ok_or(if addr != 0 {
             NtVmError::ConflictingAddresses
         } else {
             NtVmError::NoMemory
         })?;
         let placeholder = if placeholder { Placeholder::Free } else { Placeholder::Ordinary };
-        vm.allocs.insert(base, Alloc { size: sz, prot, kind: MEM_PRIVATE, write_watch, placeholder });
+        vm.allocs.insert(base, Alloc {
+            size: sz, prot, kind: MEM_PRIVATE, pagefile: false, write_watch, placeholder, generation,
+        });
         vm.set_range(base, base + sz, MEM_RESERVE, 0);
         if ty & MEM_COMMIT != 0 {
             if apply_range_host_prot(&vm, base, base + sz, prot, write_watch) != 0 {
+                // No guest pointer was published. Release the entire new
+                // reservation, even if the host protected a prefix first.
+                libc::munmap(base as *mut c_void, sz);
+                vm.allocs.remove(&base);
+                vm.remove_range(base, base + sz);
+                vm.clear_tracking_in(base, base + sz);
                 return Err(NtVmError::InvalidParameter);
             }
             vm.set_range(base, base + sz, MEM_COMMIT, prot);
@@ -1460,6 +1825,9 @@ unsafe fn virtual_alloc_aligned_detailed(
         if end > b + a.size || a.placeholder == Placeholder::Free {
             return Err(NtVmError::ConflictingAddresses);
         }
+        if !a.permits_protection(prot) {
+            return Err(NtVmError::InvalidPageProtection);
+        }
         if apply_range_host_prot(&vm, start, end, prot, a.write_watch) != 0 {
             return Err(NtVmError::InvalidParameter);
         }
@@ -1472,17 +1840,151 @@ unsafe fn virtual_alloc_aligned_detailed(
     Err(NtVmError::InvalidParameter)
 }
 
-unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(usize, usize), NtVmError> {
-    if (ty & MEM_RELEASE) != 0 && (ty & MEM_DECOMMIT) != 0 {
-        return Err(NtVmError::InvalidParameter);
+/// Predict the guest bytes made inaccessible by a free operation for
+/// validating the NT in/out buffers. This snapshot grants no authority:
+/// virtual_free_detailed checks the live allocation again under its lock.
+pub(crate) fn free_range(addr: usize, size: usize, ty: u32) -> Option<(usize, usize)> {
+    let start = addr & !(PAGE - 1);
+    let (base, allocation) = vm_lock().alloc_containing(start)?;
+    if allocation.kind != MEM_PRIVATE {
+        return None;
     }
+    if ty == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) {
+        return (allocation.placeholder == Placeholder::Replaced && addr == base && size == allocation.size)
+            .then_some((addr, size));
+    }
+    if !matches!(ty, MEM_RELEASE | MEM_DECOMMIT) {
+        return None;
+    }
+    if size == 0 {
+        return (start == base).then_some((base, allocation.size));
+    }
+    let end = addr.checked_add(size)?.checked_next_multiple_of(PAGE)?;
+    (end - base <= allocation.size).then_some((start, end - start))
+}
+
+/// Host-only identity for a private data reservation owned by an NT helper.
+/// A guest may still release its mapping through VirtualFree. In that case
+/// the token must never commit to, write to or free a subsequent occupant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuestReservation {
+    base: usize,
+    size: usize,
+    generation: u64,
+}
+
+impl GuestReservation {
+    pub(crate) fn base(self) -> usize {
+        self.base
+    }
+
+    pub(crate) fn size(self) -> usize {
+        self.size
+    }
+
+    fn allocation(self, vm: &VmState) -> Option<Alloc> {
+        let &view = vm.allocs.get(&self.base)?;
+        (view.generation == self.generation && self.generation != 0
+            && view.size == self.size && view.kind == MEM_PRIVATE
+            && view.placeholder == Placeholder::Ordinary && !view.write_watch).then_some(view)
+    }
+
+    /// Commit only fresh guest pages. A caller that changed their state or
+    /// released any part of the original reservation invalidates the request.
+    pub(crate) unsafe fn commit(self, offset: usize, len: usize) -> Result<(), u32> {
+        if len == 0 || (offset | len) & (PAGE - 1) != 0
+            || offset.checked_add(len).is_none_or(|end| end > self.size)
+        {
+            return Err(err::ERROR_INVALID_PARAMETER);
+        }
+        let start = self.base + offset;
+        let end = start + len;
+        let mut vm = vm_lock();
+        self.allocation(&vm).ok_or(err::ERROR_INVALID_ADDRESS)?;
+        let mut at = start;
+        while at < end {
+            let (_, segment) = vm.segs.range(..=at).next_back().ok_or(err::ERROR_INVALID_ADDRESS)?;
+            if at >= segment.end || segment.state != MEM_RESERVE {
+                return Err(err::ERROR_INVALID_ADDRESS);
+            }
+            at = segment.end;
+        }
+        // Apply one host page at a time. On failure, only the prefix
+        // already updated needs restoring from the old guest segments.
+        at = start;
+        while at < end {
+            let host = at & !(HOST_PAGE - 1);
+            let next = end.min(host + HOST_PAGE);
+            if apply_range_host_prot(&vm, at, next, PAGE_READWRITE, false) != 0 {
+                let mut status = err::ERROR_INVALID_PARAMETER;
+                for hp in ((start & !(HOST_PAGE - 1))..host).step_by(HOST_PAGE) {
+                    if vm.restore_host_page_prot(hp) != 0 {
+                        status = err::ERROR_NOACCESS;
+                    }
+                }
+                return Err(status);
+            }
+            at = next;
+        }
+        vm.set_range(start, end, MEM_COMMIT, PAGE_READWRITE);
+        Ok(())
+    }
+
+    /// Run a short, non-allocating host copy with the mapping held stable.
+    /// The closure must not call the guest or acquire additional locks.
+    pub(crate) fn with_writable<R>(self, offset: usize, len: usize, action: impl FnOnce() -> R) -> Option<R> {
+        if offset.checked_add(len)? > self.size {
+            return None;
+        }
+        with_private_rw_owner(Some(self), &[(self.base + offset, len)], action)
+    }
+}
+
+/// Reserve private, initially uncommitted data for a debug buffer.
+/// Return Win32 errors just like virtual_alloc.
+pub(crate) unsafe fn reserve_guest_owned(size: usize) -> Result<GuestReservation, u32> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if size == 0 {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    // Ordinary VirtualAlloc calls use generation zero and never touch this
+    // counter. Fail on exhaustion so a token cannot become valid again.
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let generation = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
+    let requirements = MemAddressRequirements { alignment: GRANULARITY, ..Default::default() };
+    let (_, base, size) = virtual_alloc_tagged(0, size, MEM_RESERVE, PAGE_READWRITE, requirements, generation)
+        .map_err(NtVmError::to_win32)?;
+    Ok(GuestReservation { base, size, generation })
+}
+
+pub(crate) unsafe fn release_guest_owned(token: GuestReservation) -> Result<(), u32> {
     let mut vm = vm_lock();
-    if ty & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+    let allocation = token.allocation(&vm).ok_or(err::ERROR_INVALID_ADDRESS)?;
+    release_private_view(&mut vm, token.base, allocation).map_err(NtVmError::to_win32)
+}
+
+/// Called only after validating the full private extent while holding VM.
+unsafe fn release_private_view(vm: &mut VmState, base: usize, view: Alloc) -> Result<(), NtVmError> {
+    let end = base + view.size;
+    vm.release_locks(base, end)?;
+    if libc::munmap(base as *mut c_void, view.size) != 0 {
+        return Err(NtVmError::UnableToFreeVm);
+    }
+    vm.allocs.remove(&base);
+    vm.remove_range(base, end);
+    vm.clear_tracking_in(base, end);
+    Ok(())
+}
+
+unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(usize, usize), NtVmError> {
+    if addr < PAGE || (!matches!(ty, MEM_RELEASE | MEM_DECOMMIT)
         && ty != (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
-        && ty != (MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+        && ty != (MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS))
     {
         return Err(NtVmError::InvalidParameter);
     }
+    let mut vm = vm_lock();
     if ty == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) {
         // A free region may be split at host-page boundaries. A private
         // replacement may only be restored in full in this implementation.
@@ -1502,6 +2004,7 @@ unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(us
             if addr != b || size != a.size || !addr.is_multiple_of(HOST_PAGE) {
                 return Err(NtVmError::ConflictingAddresses);
             }
+            vm.release_locks(addr, end)?;
             // We own this entire private extent and hold the VM lock. Reset
             // the anonymous backing so a later replacement sees zero pages.
             let p = libc::mmap(addr as *mut c_void, size, libc::PROT_NONE,
@@ -1575,10 +2078,7 @@ unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(us
             if start != b {
                 return Err(NtVmError::FreeVmNotAtBase);
             }
-            libc::munmap(b as *mut c_void, a.size);
-            vm.allocs.remove(&b);
-            vm.remove_range(b, b + a.size);
-            vm.clear_tracking_in(b, b + a.size);
+            release_private_view(&mut vm, b, a)?;
             return Ok((b, a.size));
         }
         // mimalloc over-allocates with VirtualAlloc(MEM_RESERVE) and then trims
@@ -1588,14 +2088,21 @@ unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(us
         let Some(end) = addr.checked_add(size).and_then(|v| v.checked_add(PAGE - 1)).map(|v| v & !(PAGE - 1)) else {
             return Err(NtVmError::UnableToFreeVm);
         };
-        if start < b || end > b + a.size
-            || (a.placeholder != Placeholder::Ordinary
-                && (!start.is_multiple_of(HOST_PAGE)
-                    || (end != b + a.size && !end.is_multiple_of(HOST_PAGE))))
-        {
+        if start < b || end > b + a.size {
             return Err(NtVmError::UnableToFreeVm);
         }
-        if libc::munmap(start as *mut c_void, end - start) != 0 {
+        // Wine 12.0-rc2 ntdll/unix/virtual.c free_pages. A remaining
+        // right-hand allocation must start on a host boundary. The left
+        // allocation can keep a partial last host page. Passing an
+        // unaligned start to munmap could destroy that live prefix.
+        if (end != b + a.size && !end.is_multiple_of(HOST_PAGE))
+            || (a.placeholder != Placeholder::Ordinary && !start.is_multiple_of(HOST_PAGE))
+        {
+            return Err(NtVmError::ConflictingAddresses);
+        }
+        let unmap = start.checked_next_multiple_of(HOST_PAGE).ok_or(NtVmError::UnableToFreeVm)?;
+        vm.release_locks(start, end)?;
+        if unmap < end && libc::munmap(unmap as *mut c_void, end - unmap) != 0 {
             return Err(NtVmError::UnableToFreeVm);
         }
         vm.allocs.remove(&b);
@@ -1607,6 +2114,13 @@ unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(us
         }
         vm.remove_range(start, end);
         vm.clear_tracking_in(start, end);
+        if start < unmap {
+            let hp = start & !(HOST_PAGE - 1);
+            note_hpage_prot_change(hp, hp + HOST_PAGE);
+            if vm.restore_host_page_prot(hp) != 0 {
+                return Err(NtVmError::UnableToFreeVm);
+            }
+        }
         return Ok((start, end - start));
     }
     if ty & MEM_DECOMMIT != 0 {
@@ -1631,58 +2145,60 @@ unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(us
             }
             e
         };
-        let mut touched_partial_hpages = [0usize; 2];
-        let mut touched_partial_count = 0usize;
-        if end > start {
-            // Always release every complete 16 KiB host page inside [start, end) via
-            // `mmap(PROT_NONE, MAP_FIXED)` so physical RAM is returned immediately to
-            // XNU (`phys_footprint` / iOS Jetsam), and only zero any <16 KiB unaligned
-            // head/tail sub-pages so a later recommit reads zero.
-            let inner_start = (start + HOST_PAGE - 1) & !(HOST_PAGE - 1);
-            let inner_end = end & !(HOST_PAGE - 1);
-            if inner_end > inner_start {
-                let p = libc::mmap(
-                    inner_start as *mut c_void,
-                    inner_end - inner_start,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
-                    -1,
-                    0,
-                );
-                if p == libc::MAP_FAILED {
-                    return Err(NtVmError::InvalidParameter);
-                }
-                if start < inner_start {
-                    let _ = host_mprotect(start, inner_start - start, libc::PROT_READ | libc::PROT_WRITE);
-                    std::ptr::write_bytes(start as *mut u8, 0, inner_start - start);
-                    touched_partial_hpages[touched_partial_count] = start & !(HOST_PAGE - 1);
-                    touched_partial_count += 1;
-                }
-                if inner_end < end {
-                    let _ = host_mprotect(inner_end, end - inner_end, libc::PROT_READ | libc::PROT_WRITE);
-                    std::ptr::write_bytes(inner_end as *mut u8, 0, end - inner_end);
-                    touched_partial_hpages[touched_partial_count] = inner_end & !(HOST_PAGE - 1);
-                    touched_partial_count += 1;
-                }
-            } else {
-                // Entire range lies inside one or two partial 16 KiB host pages.
-                let _ = host_mprotect(start, end - start, libc::PROT_READ | libc::PROT_WRITE);
-                std::ptr::write_bytes(start as *mut u8, 0, end - start);
-                let h0 = start & !(HOST_PAGE - 1);
-                let h1 = (end - 1) & !(HOST_PAGE - 1);
-                touched_partial_hpages[touched_partial_count] = h0;
-                touched_partial_count += 1;
-                if h1 != h0 {
-                    touched_partial_hpages[touched_partial_count] = h1;
-                    touched_partial_count += 1;
-                }
+        // The full host pages can be returned to XNU immediately. Prepare
+        // both edge aliases before changing any data. In particular never
+        // open a guest page containing a guard, read-only or clean watched
+        // sibling to zero the bytes being decommitted.
+        let inner_start = start.checked_next_multiple_of(HOST_PAGE).ok_or(NtVmError::InvalidParameter)?;
+        let inner_end = end & !(HOST_PAGE - 1);
+        let mut edges = [None, None];
+        for (slot, (lo, hi)) in edges.iter_mut().zip([
+            (start, end.min(inner_start)),
+            (inner_end.max(inner_start), end),
+        ]) {
+            if lo >= hi {
+                continue;
             }
+            // Already-reserved guest pages need no backing or clearing.
+            if !(lo..hi).step_by(PAGE).any(|sub| {
+                vm.segs.range(..=sub).next_back()
+                    .is_some_and(|(_, seg)| sub < seg.end && seg.state == MEM_COMMIT)
+            }) {
+                continue;
+            }
+            let hp = lo & !(HOST_PAGE - 1);
+            let alias = writable_hpage_alias(hp).map_err(|_| NtVmError::UnableToFreeVm)?;
+            *slot = Some((hp, lo - hp, hi - lo, alias));
+        }
+        vm.release_locks(start, end)?;
+        if inner_start < inner_end {
+            // The private reservation and the VM lock prove ownership of
+            // every replaced page. No partial host page reaches MAP_FIXED.
+            let p = libc::mmap(
+                inner_start as *mut c_void,
+                inner_end - inner_start,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                -1,
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                return Err(NtVmError::InvalidParameter);
+            }
+        }
+        for (_, offset, bytes, alias) in edges.iter().flatten() {
+            std::ptr::write_bytes((alias.0 as *mut u8).add(*offset), 0, *bytes);
         }
         vm.set_range(start, end, MEM_RESERVE, 0);
         vm.clear_tracking_in(start, end);
-        for &hp in &touched_partial_hpages[..touched_partial_count] {
-            vm.restore_host_page_prot(hp);
+        let mut restored = true;
+        for (hp, _, _, alias) in edges.into_iter().flatten() {
+            drop(alias);
+            restored &= vm.restore_host_page_prot(hp) == 0;
             note_hpage_prot_change(hp, hp + HOST_PAGE);
+        }
+        if !restored {
+            return Err(NtVmError::UnableToFreeVm);
         }
         let reported_size = if size == 0 { 0 } else { end - start };
         return Ok((start, reported_size));
@@ -1752,18 +2268,11 @@ pub unsafe extern "win64" fn VirtualAlloc2(proc_: HANDLE, addr: *mut c_void, siz
         }
         return std::ptr::null_mut();
     }
-    let align = match parse_extended_alignment(ext, next) {
-        Ok(a) => a,
+    match virtual_alloc_extended(addr as usize, size, ty, prot, ext, next) {
+        Ok((result, _, _)) => result as *mut c_void,
         Err(e) => {
-            crate::teb::set_last_error(e);
-            return std::ptr::null_mut();
-        }
-    };
-    match virtual_alloc_aligned(addr as usize, size, ty, prot, align) {
-        Ok(p) => p as *mut c_void,
-        Err(e) => {
-            log::debug!("VirtualAlloc2({addr:p}, 0x{size:x}, 0x{ty:x}, 0x{prot:x}, align=0x{align:x}) failed: {e}");
-            crate::teb::set_last_error(e);
+            log::debug!("VirtualAlloc2({addr:p}, 0x{size:x}, 0x{ty:x}, 0x{prot:x}) failed: {e:?}");
+            crate::teb::set_last_error(e.to_win32());
             std::ptr::null_mut()
         }
     }
@@ -1806,6 +2315,196 @@ pub unsafe extern "win64" fn VirtualAllocExNuma(
     VirtualAllocEx(process, addr, size, ty, prot)
 }
 
+// Wine 12.0-rc2 dlls/ntdll/unix/virtual.c (NtFlushVirtualMemory),
+// Copyright 1997, 2002, 2020 Alexandre Julliard, LGPL-2.1-or-later.
+// Callers validate the process. Only registered, shared file views can
+// reach msync. The VM lock prevents unmapping while the syscall runs.
+pub(crate) unsafe fn nt_flush_virtual_memory(address: *mut LPCVOID, size: *mut usize) -> NTSTATUS {
+    use crate::ntdll::{
+        STATUS_ACCESS_VIOLATION, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    };
+    const STATUS_NOT_MAPPED_DATA: NTSTATUS = 0xc000_0088u32 as i32;
+    const WORD: usize = std::mem::size_of::<usize>();
+    let mut start = [0u8; WORD];
+    let mut length = [0u8; WORD];
+    let accessible = |p| guest_io_accessible(p, WORD, false) && guest_io_accessible(p, WORD, true);
+    if !accessible(address as usize) || !accessible(size as usize)
+        || read_guest_io_bytes(address.cast(), &mut start).is_err()
+        || read_guest_io_bytes(size.cast(), &mut length).is_err()
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let start = usize::from_ne_bytes(start);
+    let len = usize::from_ne_bytes(length);
+    let vm = vm_lock();
+    let Some((base, view)) = vm.alloc_containing(start) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if len > view.size - (start - base) || view.placeholder == Placeholder::Free {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let cow = is_writecopy_prot(view.prot);
+    let status = if view.kind != MEM_MAPPED || cow {
+        STATUS_NOT_MAPPED_DATA
+    } else {
+        // FlushViewOfFile covers the entire byte range, including a final
+        // page straddled by an unaligned start. Zero means through the view
+        // end, never a full view length *beyond* an interior pointer.
+        let host_start = start & !(HOST_PAGE - 1);
+        let end = if len == 0 { base + view.size } else { start + len };
+        let Some(host_end) = end.checked_next_multiple_of(HOST_PAGE) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if host_start < base {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if libc::msync(host_start as LPVOID, host_end - host_start, libc::MS_ASYNC) != 0 {
+            // A real I/O error must not turn into Win32 success. Only the
+            // no-shared-data status above is ignored by FlushViewOfFile.
+            STATUS_UNSUCCESSFUL
+        } else {
+            STATUS_SUCCESS
+        }
+    };
+    drop(vm);
+    let rounded = start & !(PAGE - 1);
+    if (len == 0 && write_guest_io_bytes(size.cast(), &view.size.to_ne_bytes()).is_err())
+        || write_guest_io_bytes(address.cast(), &rounded.to_ne_bytes()).is_err()
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    status
+}
+
+// Parameter order and NTSTATUS handling follow Wine 12.0-rc2
+// dlls/ntdll/unix/virtual.c and dlls/kernelbase/memory.c.
+// Copyright 1997, 2002, 2020 Alexandre Julliard, LGPL-2.1-or-later.
+impl VmState {
+    fn watched_range(&self, start: usize, size: usize, reset: bool) -> Result<std::ops::Range<usize>, NTSTATUS> {
+        use crate::ntdll::{STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED};
+        let end = start.checked_add(size).ok_or(STATUS_INVALID_PARAMETER)?;
+        let (base, alloc) = self.alloc_containing(start).ok_or(STATUS_INVALID_PARAMETER)?;
+        if size == 0 || !alloc.write_watch || end - base > alloc.size {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let hstart = start & !(HOST_PAGE - 1);
+        let hend = end.checked_next_multiple_of(HOST_PAGE).ok_or(STATUS_INVALID_PARAMETER)?;
+        let start_page = start & !(PAGE - 1);
+        let end_page = end.checked_next_multiple_of(PAGE).ok_or(STATUS_INVALID_PARAMETER)?;
+        if reset && self.has_committed_sibling_outside(hstart, hend, start_page, end_page) {
+            // Our write traps cover a whole host page. Resetting only one of
+            // its guest subpages would lose writes on a committed sibling.
+            return Err(STATUS_NOT_SUPPORTED);
+        }
+        Ok(hstart..hend)
+    }
+
+    unsafe fn clear_write_watch(&mut self, dirty: &[usize]) -> NTSTATUS {
+        // Keep all dirty bits until every trap has been rearmed. On a
+        // protection failure, restore the original writable-page policy.
+        for (i, &hp) in dirty.iter().enumerate() {
+            if !self.rearm_write_watch_host_page(hp) {
+                for &previous in &dirty[..i] {
+                    self.restore_host_page_prot(previous);
+                }
+                return crate::ntdll::STATUS_UNSUCCESSFUL;
+            }
+        }
+        for &hp in dirty {
+            self.write_watch_dirty.remove(&hp);
+        }
+        crate::ntdll::STATUS_SUCCESS
+    }
+}
+
+fn write_watch_error(operation: &str, status: NTSTATUS) -> NTSTATUS {
+    if status == crate::ntdll::STATUS_NOT_SUPPORTED {
+        log::warn!(
+            "{operation} cannot reset part of a {HOST_PAGE}-byte host page with live guest siblings"
+        );
+    }
+    status
+}
+
+pub(crate) unsafe fn nt_get_write_watch(
+    flags: u32, base: LPVOID, region_size: usize, addresses: *mut LPVOID,
+    count: *mut usize, granularity: *mut u32,
+) -> NTSTATUS {
+    use crate::ntdll::{STATUS_ACCESS_VIOLATION, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
+    // A caller may put the output itself in a write-watched page. Validate
+    // and stage all guest accesses outside VM to avoid a recursive fault.
+    let mut capacity = [0u8; std::mem::size_of::<usize>()];
+    if granularity.is_null() || !guest_io_accessible(count as usize, capacity.len(), false)
+        || read_guest_io_bytes(count.cast(), &mut capacity).is_err()
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let cap = usize::from_ne_bytes(capacity);
+    if cap == 0 || region_size == 0 || flags & !WRITE_WATCH_FLAG_RESET != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if addresses.is_null()
+        || !guest_io_accessible(count as usize, capacity.len(), true)
+        || !guest_io_accessible(granularity as usize, std::mem::size_of::<u32>(), true)
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+
+    let reset = flags & WRITE_WATCH_FLAG_RESET != 0;
+    let mut checked = 0;
+    let dirty = loop {
+        let mut vm = vm_lock();
+        let range = match vm.watched_range(base as usize, region_size, reset) {
+            Ok(range) => range,
+            Err(status) => {
+                drop(vm);
+                return write_watch_error("GetWriteWatch(WRITE_WATCH_FLAG_RESET)", status);
+            }
+        };
+        let dirty: Vec<usize> = vm.write_watch_dirty.range(range).take(cap).copied().collect();
+        if dirty.len() > checked {
+            // Probe only the slots that would be written. If another page
+            // becomes dirty during the probe, check the larger prefix too.
+            checked = dirty.len();
+            drop(vm);
+            if !guest_io_accessible(addresses as usize, std::mem::size_of_val(&dirty[..]), true) {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            continue;
+        }
+        if reset {
+            let status = vm.clear_write_watch(&dirty);
+            if status != STATUS_SUCCESS {
+                return status;
+            }
+        }
+        break dirty;
+    };
+    // usize has the Win64 pointer width and no padding. Addresses and both
+    // scalar outputs can be unaligned or share a restricted host page.
+    let bytes = std::slice::from_raw_parts(dirty.as_ptr().cast::<u8>(), std::mem::size_of_val(&dirty[..]));
+    if write_guest_io_bytes(addresses.cast(), bytes).is_err()
+        || write_guest_io_bytes(count.cast(), &dirty.len().to_ne_bytes()).is_err()
+        || write_guest_io_bytes(granularity.cast(), &(HOST_PAGE as u32).to_ne_bytes()).is_err()
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    STATUS_SUCCESS
+}
+
+pub(crate) unsafe fn nt_reset_write_watch(base: LPVOID, region_size: usize) -> NTSTATUS {
+    let mut vm = vm_lock();
+    let range = match vm.watched_range(base as usize, region_size, true) {
+        Ok(range) => range,
+        Err(status) => {
+            drop(vm);
+            return write_watch_error("ResetWriteWatch", status);
+        }
+    };
+    let dirty: Vec<usize> = vm.write_watch_dirty.range(range).copied().collect();
+    vm.clear_write_watch(&dirty)
+}
+
 pub unsafe extern "win64" fn GetWriteWatch(
     flags: u32,
     base: *mut c_void,
@@ -1814,104 +2513,12 @@ pub unsafe extern "win64" fn GetWriteWatch(
     count: *mut usize,
     granularity: *mut u32,
 ) -> u32 {
-    if (flags & !WRITE_WATCH_FLAG_RESET) != 0
-        || base.is_null()
-        || region_size == 0
-        || addresses.is_null()
-        || count.is_null()
-        || granularity.is_null()
-    {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return u32::MAX;
-    }
-    let start = base as usize;
-    let Some(end) = start.checked_add(region_size) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return u32::MAX;
-    };
-    let hstart = start & !(HOST_PAGE - 1);
-    let hend = (end + HOST_PAGE - 1) & !(HOST_PAGE - 1);
-    // Read caller capacity BEFORE acquiring `VM` so a fault on a clean `MEM_WRITE_WATCH`
-    // or `PAGE_GUARD` output buffer cannot self-deadlock on `VM`.
-    let cap = std::ptr::read_unaligned(count);
-    let start_page = start & !(PAGE - 1);
-    let end_page = (end + PAGE - 1) & !(PAGE - 1);
-    let dirty: Vec<usize> = {
-        let mut vm = vm_lock();
-        let Some((alloc_base, alloc)) = vm.alloc_containing(start_page) else {
-            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-            return u32::MAX;
-        };
-        if !alloc.write_watch || end > alloc_base + alloc.size {
-            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-            return u32::MAX;
-        }
-        if (flags & WRITE_WATCH_FLAG_RESET) != 0
-            && vm.has_committed_sibling_outside(hstart, hend, start_page, end_page)
-        {
-            log::warn!(
-                "GetWriteWatch(WRITE_WATCH_FLAG_RESET, {base:p}, {region_size:#x}): partial {HOST_PAGE}-byte host-page reset would discard sibling dirty pages"
-            );
-            crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
-            return u32::MAX;
-        }
-        let dirty: Vec<usize> = vm.write_watch_dirty.range(hstart..hend).take(cap).copied().collect();
-        if (flags & WRITE_WATCH_FLAG_RESET) != 0 {
-            // Per Microsoft Learn (GetWriteWatch): when WRITE_WATCH_FLAG_RESET is set,
-            // reset only the pages whose addresses were returned in `addresses`.
-            for &hp in &dirty {
-                vm.write_watch_dirty.remove(&hp);
-                vm.rearm_write_watch_host_page(hp);
-            }
-        }
-        dirty
-    };
-    // Write guest output buffers strictly AFTER releasing `VM` so output buffers residing
-    // on clean `MEM_WRITE_WATCH` or `PAGE_GUARD` pages fault cleanly without deadlocking.
-    for (i, &hp) in dirty.iter().enumerate() {
-        std::ptr::write_unaligned(addresses.add(i), hp as *mut c_void);
-    }
-    std::ptr::write_unaligned(count, dirty.len());
-    std::ptr::write_unaligned(granularity, HOST_PAGE as u32);
-    0
+    let status = nt_get_write_watch(flags, base, region_size, addresses, count, granularity);
+    if memory_status(status) == FALSE { u32::MAX } else { 0 }
 }
 
 pub unsafe extern "win64" fn ResetWriteWatch(base: *mut c_void, region_size: usize) -> u32 {
-    if base.is_null() || region_size == 0 {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return u32::MAX;
-    }
-    let start = base as usize;
-    let Some(end) = start.checked_add(region_size) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return u32::MAX;
-    };
-    let start_page = start & !(PAGE - 1);
-    let end_page = (end + PAGE - 1) & !(PAGE - 1);
-    let hstart = start & !(HOST_PAGE - 1);
-    let hend = (end + HOST_PAGE - 1) & !(HOST_PAGE - 1);
-    let mut vm = vm_lock();
-    let Some((alloc_base, alloc)) = vm.alloc_containing(start_page) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return u32::MAX;
-    };
-    if !alloc.write_watch || end > alloc_base + alloc.size {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return u32::MAX;
-    }
-    if vm.has_committed_sibling_outside(hstart, hend, start_page, end_page) {
-        log::warn!(
-            "ResetWriteWatch({base:p}, {region_size:#x}): partial {HOST_PAGE}-byte host-page reset would discard sibling dirty pages"
-        );
-        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
-        return u32::MAX;
-    }
-    let dirty: Vec<usize> = vm.write_watch_dirty.range(hstart..hend).copied().collect();
-    for hp in dirty {
-        vm.write_watch_dirty.remove(&hp);
-        vm.rearm_write_watch_host_page(hp);
-    }
-    0
+    if memory_status(nt_reset_write_watch(base, region_size)) == FALSE { u32::MAX } else { 0 }
 }
 
 pub unsafe extern "win64" fn VirtualFree(addr: *mut c_void, size: usize, ty: u32) -> BOOL {
@@ -1971,6 +2578,34 @@ pub fn hpage_had_prot_change(hpage: usize) -> bool {
     RECENT_HPAGE_PROT[(aligned >> 14) & 511].load(std::sync::atomic::Ordering::Acquire) == aligned
 }
 
+/// Check an in/out scalar before changing protection. A logically writable
+/// 4 KiB sibling in the same reservation can use the VM's staged copy path.
+/// An untracked sibling has no such alias and needs to stay directly writable.
+pub(crate) fn protect_output_accessible(
+    output: usize, bytes: usize, address: usize, size: usize, new_prot: u32,
+) -> bool {
+    if !guest_io_accessible(output, bytes, true) {
+        return false;
+    }
+    if bytes == 0 || size == 0 || (is_writable_prot(new_prot) && new_prot & PAGE_GUARD == 0) {
+        return true;
+    }
+    // The protection operation itself diagnoses an overflowing input range.
+    let Some(last) = address.checked_add(size - 1) else { return true };
+    let output_last = output + (bytes - 1);
+    let first_page = address & !(PAGE - 1);
+    if output <= (last | (PAGE - 1)) && output_last >= first_page {
+        return false;
+    }
+    let lo = output.max(address & !(HOST_PAGE - 1));
+    let hi = output_last.min(last | (HOST_PAGE - 1));
+    if lo > hi {
+        return true;
+    }
+    vm_lock().alloc_containing(first_page)
+        .is_some_and(|(base, view)| lo >= base && hi - base < view.size)
+}
+
 unsafe fn virtual_protect_detailed(
     addr: *mut c_void,
     size: usize,
@@ -1991,6 +2626,9 @@ unsafe fn virtual_protect_detailed(
         return Err(NtVmError::InvalidParameter);
     };
     let end = (last & !(PAGE - 1)) + PAGE;
+    if !protect_output_accessible(old as usize, std::mem::size_of::<u32>(), addr as usize, size, prot) {
+        return Err(NtVmError::AccessViolation);
+    }
     let mut prev = query(start).map(|i| i.protect).unwrap_or(PAGE_READWRITE);
     if memdiag() && (prot | prev) & 0xF0 != 0 {
         memdiag_log(format_args!("VirtualProtect({addr:p}, {size:#x}, {prot:#x}) prev={prev:#x}"));
@@ -1999,6 +2637,9 @@ unsafe fn virtual_protect_detailed(
     let mprotect_rc = {
         let mut vm = vm_lock();
         let tracked = vm.alloc_containing(start);
+        if tracked.is_none() && vm.private_padding_end(start).is_some() {
+            return Err(NtVmError::NotCommitted);
+        }
         let write_watch = tracked.is_some_and(|(_, a)| a.write_watch);
         if let Some((base, alloc)) = tracked {
             let first = vm.segs.range(..=start).next_back().map(|(_, s)| s);
@@ -2007,6 +2648,9 @@ unsafe fn virtual_protect_detailed(
                 || vm.segs.range(start..end).any(|(_, s)| s.state != MEM_COMMIT)
             {
                 return Err(NtVmError::NotCommitted);
+            }
+            if !alloc.permits_protection(prot) {
+                return Err(NtVmError::InvalidPageProtection);
             }
             prev = first.unwrap().prot;
         }
@@ -2052,10 +2696,14 @@ unsafe fn virtual_protect_detailed(
     if mprotect_rc != 0 {
         return Err(NtVmError::ConflictingAddresses);
     }
-    old.write_unaligned(if prev == 0 { PAGE_NOACCESS } else { prev });
+    let previous = if prev == 0 { PAGE_NOACCESS } else { prev };
+    // Never fault while holding VM. The caller's output can share the
+    // newly protected host page or live inside a write-watched region.
+    let copied = write_guest_io_bytes(old.cast(), &previous.to_ne_bytes());
     if is_exec(prot) || is_exec(prev) {
         note_code_region(start, end);
     }
+    copied.map_err(|_| NtVmError::AccessViolation)?;
     Ok((start, end - start))
 }
 
@@ -2071,10 +2719,8 @@ pub(crate) unsafe fn nt_virtual_protect(
 }
 
 pub unsafe extern "win64" fn VirtualProtect(addr: *mut c_void, size: usize, prot: u32, old: *mut u32) -> BOOL {
-    if old.is_null() {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
+    // A null old-protection pointer is ERROR_NOACCESS, like other bad
+    // outputs (Wine 12.0-rc2 dlls/kernel32/tests/virtual.c).
     match virtual_protect_detailed(addr, size, prot, old) {
         Ok(_) => TRUE,
         Err(e) => {
@@ -2088,6 +2734,58 @@ pub unsafe extern "win64" fn VirtualProtect(addr: *mut c_void, size: usize, prot
 /// (fallback when a sibling 4 KiB sub-page is permanently `PAGE_NOACCESS`).
 pub unsafe fn ensure_host_page_readable(addr: usize) {
     let _ = host_mprotect(addr, PAGE, libc::PROT_READ);
+}
+
+/// Hold the lifetime of caller-owned, directly readable and writable
+/// private data during a short host-side copy. The action must not call
+/// guest code, allocate, access the VM registry or acquire another lock.
+pub(crate) fn with_private_rw_ranges<R>(
+    ranges: &[(usize, usize)],
+    action: impl FnOnce() -> R,
+) -> Option<R> {
+    with_private_rw_owner(None, ranges, action)
+}
+
+fn with_private_rw_owner<R>(
+    owner: Option<GuestReservation>,
+    ranges: &[(usize, usize)],
+    action: impl FnOnce() -> R,
+) -> Option<R> {
+    if ranges.is_empty() {
+        return None;
+    }
+    let vm = vm_lock();
+    if let Some(token) = owner {
+        token.allocation(&vm)?;
+    }
+    for &(start, len) in ranges {
+        let end = start.checked_add(len)?;
+        if start == 0 || len == 0 || end > isize::MAX as usize {
+            return None;
+        }
+        let (base, allocation) = vm.alloc_containing(start)?;
+        if allocation.kind != MEM_PRIVATE || allocation.placeholder != Placeholder::Ordinary
+            || allocation.prot != PAGE_READWRITE || allocation.write_watch
+            || end - base > allocation.size
+        {
+            return None;
+        }
+        let mut at = start;
+        while at < end {
+            let (_, seg) = vm.segs.range(..=at).next_back()?;
+            if at >= seg.end || seg.state != MEM_COMMIT || seg.prot != PAGE_READWRITE {
+                return None;
+            }
+            at = end.min(seg.end);
+        }
+        let mut at = start;
+        while at < end {
+            at = end.min(accessible_host_end(at, false)?).min(accessible_host_end(at, true)?);
+        }
+    }
+    let result = action();
+    drop(vm);
+    Some(result)
 }
 
 /// Run `f` while holding the global `VM` mutex so concurrent `VirtualProtect` /
@@ -2121,32 +2819,184 @@ pub struct MemoryBasicInformation {
     pub _pad2: u32,
 }
 
-pub fn query(addr: usize) -> Option<MemoryBasicInformation> {
-    let page = addr & !(PAGE - 1);
-    let vm = vm_lock();
-    if let Some((b, a)) = vm.alloc_containing(page) {
-        let (&s, seg) = vm.segs.range(..=page).next_back()?;
-        let _ = s;
-        // Extend over following contiguous segments with identical state/protection.
-        let mut end = seg.end;
-        for (&ns, n) in vm.segs.range(seg.end..b + a.size) {
-            if ns == end && n.state == seg.state && n.prot == seg.prot {
-                end = n.end;
-            } else {
-                break;
-            }
+impl MemoryBasicInformation {
+    // The protection of each guest page comes from its first byte. A PE
+    // section boundary may be unaligned or carry no whole page of its own.
+    fn registered(base: usize, view: Alloc, start: usize, seg: Seg) -> Option<Self> {
+        let page = start.checked_next_multiple_of(PAGE)?;
+        let end = seg.end.min(base.checked_add(view.size)?).checked_next_multiple_of(PAGE)?;
+        if page >= end {
+            return None;
         }
-        return Some(MemoryBasicInformation {
+        Some(Self {
             base_address: page,
-            allocation_base: b,
-            allocation_protect: a.prot,
+            allocation_base: base,
+            allocation_protect: view.prot,
             partition_id: 0,
             _pad: 0,
             region_size: end - page,
             state: seg.state,
             protect: if seg.state == MEM_COMMIT { seg.prot } else { 0 },
-            ty: a.kind,
+            ty: view.kind,
             _pad2: 0,
+        })
+    }
+
+    fn merge_adjacent(&mut self, next: Self) -> bool {
+        if self.allocation_base != next.allocation_base
+            || self.state != next.state
+            || self.protect != next.protect
+            || self.base_address + self.region_size != next.base_address
+        {
+            return false;
+        }
+        self.region_size += next.region_size;
+        true
+    }
+}
+
+/// Snapshot recorded guest metadata in one pass. No access to the underlying
+/// pages, loader state, thread stacks or fallback Mach regions is needed.
+pub(super) fn snapshot_guest_regions() -> Vec<MemoryBasicInformation> {
+    let vm = vm_lock();
+    let mut regions = Vec::<MemoryBasicInformation>::with_capacity(vm.segs.len());
+    for (&start, &seg) in &vm.segs {
+        let Some((base, view)) = vm.alloc_containing(start) else { continue };
+        let Some(next) = MemoryBasicInformation::registered(base, view, start, seg) else { continue };
+        if !regions.last_mut().is_some_and(|last| last.merge_adjacent(next)) {
+            regions.push(next);
+        }
+    }
+    regions
+}
+
+/// Snapshot both mapping identities under the same registry lock. Unlike
+/// VirtualQuery, do not fall back to host mappings or read any guest bytes.
+/// Private reservations remain distinguishable from unknown addresses.
+pub(crate) fn registered_view_pair(first: usize, second: usize) -> [Option<(usize, u32)>; 2] {
+    let vm = vm_lock();
+    [first, second].map(|addr| vm.alloc_containing(addr).map(|(base, view)| (base, view.kind)))
+}
+
+// Wine 12.0-rc2 dlls/ntdll/unix/virtual.c (fill_working_set_info),
+// Copyright 1997, 2002, 2020 Alexandre Julliard, and include/psapi.h,
+// Copyright 1998 Patrik Stridvall. SPDX-License-Identifier: LGPL-2.1-or-later
+/// Return a PSAPI_WORKING_SET_EX_BLOCK for a registered guest view. Querying
+/// residency must neither fault the page in nor consume a guest guard.
+pub(super) fn working_set_attributes(addr: usize) -> usize {
+    // One host page can cover several independently protected guest pages.
+    let page = addr & !(PAGE - 1);
+    let vm = vm_lock();
+    let Some((base, allocation)) = vm.alloc_containing(page) else {
+        return 0;
+    };
+    let Some((_, segment)) = vm.segs.range(base..=page).next_back() else {
+        return 0;
+    };
+    if page >= segment.end || segment.state != MEM_COMMIT {
+        return 0;
+    }
+    let host = (page & !(HOST_PAGE - 1)) as *const c_void;
+    let mut status = 0;
+    // One byte of address space asks for exactly one residency byte.
+    if unsafe { libc::mincore(host, 1, &mut status) } != 0 {
+        return 0;
+    }
+    let flags = working_set_flags(allocation.kind, segment.prot, status as u8);
+    if flags & 1 != 0 { flags | vm.locked_flag(page) } else { flags }
+}
+
+fn working_set_flags(kind: u32, prot: u32, status: u8) -> usize {
+    const SHARED: usize = 1 << 15;
+    // Registered PE sections are guest image views even when the loader has
+    // materialized them in anonymous host storage. A private COW copy loses
+    // the shared bit. Invalid pages can still identify a shareable view.
+    let shared = status & MINCORE_COPIED == 0
+        && (kind == MEM_IMAGE
+            || (kind == MEM_MAPPED && status & MINCORE_ANONYMOUS == 0));
+    if status & MINCORE_INCORE == 0
+        || prot & PAGE_GUARD != 0
+        || matches!(prot & 0xff, 0 | PAGE_NOACCESS)
+    {
+        return if shared { SHARED } else { 0 };
+    }
+    // The runtime accounts for one local guest process. Host VM reference
+    // counts include file objects and multiple views of the very same page.
+    let sharing = if shared { SHARED | (1 << 1) } else { 0 };
+    1 | sharing | (((prot & 0x7ff) as usize) << 4)
+}
+
+/// Visit resident pages of registered guest mappings in address order.
+/// The callback receives a guest page and its PSAPI_WORKING_SET_EX_BLOCK.
+/// It runs under VM and must not access guest memory or acquire other runtime
+/// locks. PE metadata is already recorded in VM. No loader lock is needed.
+pub(super) fn visit_working_set(mut visit: impl FnMut(usize, usize)) -> Result<(), NTSTATUS> {
+    use crate::ntdll::STATUS_UNSUCCESSFUL;
+    const BATCH: usize = 1024 * 1024;
+    let mut states = [0 as libc::c_char; BATCH / PAGE];
+    let vm = vm_lock();
+    for (&start, seg) in &vm.segs {
+        if seg.state != MEM_COMMIT || start >= seg.end
+            || seg.prot & PAGE_GUARD != 0 || matches!(seg.prot & 0xff, 0 | PAGE_NOACCESS)
+        {
+            continue;
+        }
+        let Some((base, view)) = vm.alloc_containing(start) else { continue };
+        if !matches!(view.kind, MEM_PRIVATE | MEM_IMAGE | MEM_MAPPED) {
+            continue;
+        }
+        // A PE section can start between guest page boundaries. Classify
+        // each page by the protection covering its first byte, exactly once.
+        let first = start.checked_next_multiple_of(PAGE).ok_or(STATUS_UNSUCCESSFUL)?;
+        let end = seg.end.min(base.checked_add(view.size).ok_or(STATUS_UNSUCCESSFUL)?);
+        if first >= end {
+            continue;
+        }
+        let mut host = first & !(HOST_PAGE - 1);
+        while host < end {
+            let bytes = (end - host).min(BATCH);
+            if unsafe { libc::mincore(host as LPCVOID, bytes, states.as_mut_ptr()) } != 0 {
+                return Err(STATUS_UNSUCCESSFUL);
+            }
+            for (i, &status) in states[..bytes.div_ceil(HOST_PAGE)].iter().enumerate() {
+                let flags = working_set_flags(view.kind, seg.prot, status as u8);
+                if flags & 1 != 0 {
+                    let page = host + i * HOST_PAGE;
+                    let limit = end.min(page.saturating_add(HOST_PAGE));
+                    for guest in (first.max(page)..limit).step_by(PAGE) {
+                        visit(guest, flags | vm.locked_flag(guest));
+                    }
+                }
+            }
+            host += bytes;
+        }
+    }
+    Ok(())
+}
+
+pub fn query(addr: usize) -> Option<MemoryBasicInformation> {
+    let page = addr & !(PAGE - 1);
+    let vm = vm_lock();
+    if let Some((base, view)) = vm.alloc_containing(page) {
+        let (_, &seg) = vm.segs.range(base..=page).next_back()?;
+        let mut info = MemoryBasicInformation::registered(base, view, page, seg)?;
+        let limit = base.checked_add(view.size)?;
+        for (&start, &next) in vm.segs.range(seg.end.min(limit)..limit) {
+            if let Some(next) = MemoryBasicInformation::registered(base, view, start, next) {
+                if !info.merge_adjacent(next) {
+                    break;
+                }
+            }
+        }
+        return Some(info);
+    }
+    if let Some(end) = vm.private_padding_end(page) {
+        return Some(MemoryBasicInformation {
+            base_address: page,
+            region_size: end - page,
+            state: MEM_FREE,
+            protect: PAGE_NOACCESS,
+            ..Default::default()
         });
     }
     drop(vm);
@@ -2204,6 +3054,7 @@ extern "C" {
 fn host_query(page: usize) -> Option<MemoryBasicInformation> {
     extern "C" {
         static mach_task_self_: libc::mach_port_t;
+        fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> i32;
     }
     unsafe {
         let mut address: u64 = page as u64;
@@ -2223,6 +3074,10 @@ fn host_query(page: usize) -> Option<MemoryBasicInformation> {
         );
         if rc != 0 {
             return None;
+        }
+        // The returned object name, when present, is a send right.
+        if obj != 0 && obj != u32::MAX {
+            let _ = mach_port_deallocate(task, obj);
         }
         if address as usize > page {
             // Free gap before the next region.
@@ -2320,6 +3175,87 @@ fn region_information(addr: usize) -> Option<RegionInfo> {
     })
 }
 
+// Wine 12.0-rc2 dlls/ntdll/unix/virtual.c (get_memory_image_info),
+// Copyright 1997, 2002, 2020 Alexandre Julliard, LGPL-2.1-or-later.
+fn image_information(addr: usize) -> Option<[usize; 3]> {
+    let page = addr & !(PAGE - 1);
+    let allocation = vm_lock().alloc_containing(page);
+    if let Some((base, view)) = allocation {
+        // Use only guest MEM_IMAGE registrations. They describe full
+        // images and carry no verified signing level. Other allocations,
+        // including reservations, have an empty image record.
+        return Some(if view.kind == MEM_IMAGE {
+            [base, view.size, 0]
+        } else {
+            [0; 3]
+        });
+    }
+    // Stack and heap storage can be addressable without an image record.
+    // Never interpret bytes at a caller-supplied address as a PE header.
+    let info = query(page)?;
+    (info.state != MEM_FREE && info.allocation_base != 0).then_some([0; 3])
+}
+
+/// Shared Win64 MemoryRegionInformation and MemoryImageInformation queries.
+/// Both callers validate current-process handles before entering this helper.
+pub(crate) unsafe fn query_virtual_memory_details(
+    addr: LPCVOID, class: u32, out: LPVOID, len: usize, returned: *mut usize,
+) -> NTSTATUS {
+    use crate::ntdll::{
+        STATUS_ACCESS_VIOLATION, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_ADDRESS,
+        STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    };
+    const PREFIX: usize = 24;
+    const REGION_SIZE: usize = 48;
+    const _: () = assert!(std::mem::size_of::<RegionInfo>() == 32);
+    const _: () = assert!(std::mem::size_of::<[usize; 3]>() == PREFIX);
+    let count = match class {
+        3 if len >= 32 => 32,
+        3 | 6 => PREFIX,
+        _ => return STATUS_INVALID_INFO_CLASS,
+    };
+    if len < PREFIX {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if !guest_io_accessible(out as usize, count, true)
+        || (!returned.is_null() && !guest_io_accessible(returned as usize, std::mem::size_of::<usize>(), true))
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let result_len = if class == 3 {
+        if addr as usize > MAX_USER {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let Some(region) = region_information(addr as usize) else {
+            return STATUS_INVALID_ADDRESS;
+        };
+        // The supported Win64 prefixes have no implicit padding.
+        let data = std::slice::from_raw_parts(std::ptr::addr_of!(region).cast::<u8>(), count);
+        if write_guest_io_bytes(out.cast(), data).is_err() {
+            return STATUS_ACCESS_VIOLATION;
+        }
+        // Wine leaves PartitionId and NodePreference untouched and reports
+        // the native size even for the older Win32-compatible prefixes.
+        REGION_SIZE
+    } else {
+        let image = if addr as usize > MAX_USER { None } else { image_information(addr as usize) };
+        // This class clears the result even on STATUS_INVALID_ADDRESS.
+        let record = image.unwrap_or([0; 3]);
+        let data = std::slice::from_raw_parts(record.as_ptr().cast::<u8>(), PREFIX);
+        if write_guest_io_bytes(out.cast(), data).is_err() {
+            return STATUS_ACCESS_VIOLATION;
+        }
+        if image.is_none() {
+            return STATUS_INVALID_ADDRESS;
+        }
+        PREFIX
+    };
+    if !returned.is_null() && write_guest_io_bytes(returned.cast(), &result_len.to_ne_bytes()).is_err() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    STATUS_SUCCESS
+}
+
 pub unsafe extern "win64" fn QueryVirtualMemoryInformation(
     process: HANDLE,
     addr: *const c_void,
@@ -2339,45 +3275,33 @@ pub unsafe extern "win64" fn QueryVirtualMemoryInformation(
         crate::teb::set_last_error(e.to_win32());
         return FALSE;
     }
-    if out.is_null() {
-        crate::teb::set_last_error(err::ERROR_NOACCESS);
-        return FALSE;
-    }
-    let Some(region) = region_information(addr as usize) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_ADDRESS);
-        return FALSE;
-    };
-    let count = if len >= std::mem::size_of::<RegionInfo>() {
-        32
-    } else {
-        24
-    };
-    std::ptr::copy_nonoverlapping(
-        std::ptr::addr_of!(region).cast::<u8>(),
-        out.cast::<u8>(),
-        count,
-    );
-    if !returned.is_null() {
-        // NtQueryVirtualMemory reports the size including PartitionId and
-        // NodePreference even when the caller requested an older prefix.
-        returned.write_unaligned(48);
-    }
-    TRUE
+    memory_status(query_virtual_memory_details(addr, 3, out, len, returned))
 }
 
 pub unsafe extern "win64" fn VirtualQuery(addr: *const c_void, out: *mut MemoryBasicInformation, len: usize) -> usize {
+    const SIZE: usize = std::mem::size_of::<MemoryBasicInformation>();
     if out.is_null() {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if len < std::mem::size_of::<MemoryBasicInformation>() {
+    if len < SIZE {
         crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    if !guest_io_accessible(out as usize, SIZE, true) {
+        crate::teb::set_last_error(err::ERROR_NOACCESS);
         return 0;
     }
     match query(addr as usize) {
         Some(i) => {
-            std::ptr::write_unaligned(out, i);
-            std::mem::size_of::<MemoryBasicInformation>()
+            // Both Win64 padding fields in MemoryBasicInformation are
+            // explicit and initialized, so all 48 bytes can be staged.
+            let data = std::slice::from_raw_parts(std::ptr::addr_of!(i).cast::<u8>(), SIZE);
+            if write_guest_io_bytes(out.cast(), data).is_err() {
+                crate::teb::set_last_error(err::ERROR_NOACCESS);
+                return 0;
+            }
+            SIZE
         }
         None => {
             crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
@@ -2477,12 +3401,156 @@ pub unsafe extern "win64" fn WriteProcessMemory(
     TRUE
 }
 
-pub unsafe extern "win64" fn VirtualLock(_a: *mut c_void, _s: usize) -> BOOL {
-    TRUE
+// Wine 12.0-rc2 dlls/ntdll/unix/virtual.c (NtLockVirtualMemory and
+// NtUnlockVirtualMemory), Copyright 1997, 2002, 2020 Alexandre Julliard.
+// LGPL-2.1-or-later. Only process-local guest-private memory is eligible.
+// Darwin controls the resource limit. Never raise it or change protection.
+const STATUS_NOT_LOCKED: NTSTATUS = 0xc000_002au32 as i32;
+
+impl VmState {
+    fn has_lock(&self, start: usize, end: usize) -> bool {
+        start < end && self.locked.range(..end).next_back().is_some_and(|(_, &right)| start < right)
+    }
+
+    fn locked_flag(&self, page: usize) -> usize {
+        // PSAPI_WORKING_SET_EX_BLOCK.Locked applies to the guest page.
+        if !self.locked.is_empty() && self.has_lock(page, page + PAGE) { 1 << 22 } else { 0 }
+    }
+
+    // Return the gaps in the host-page coverage of our guest lock
+    // intervals, in descending order. The work depends on prior locks,
+    // never on the number of pages in an untrusted input range.
+    fn unlocked_hosts(&self, first: usize, end: usize) -> Vec<(usize, usize)> {
+        let mut gaps = Vec::new();
+        let mut next = end;
+        for (&left, &right) in self.locked.range(..end).rev() {
+            if right <= first {
+                break;
+            }
+            let covered_end = right.next_multiple_of(HOST_PAGE);
+            if covered_end < next {
+                gaps.push((covered_end, next));
+            }
+            next = next.min(left & !(HOST_PAGE - 1));
+            if next <= first {
+                break;
+            }
+        }
+        if first < next {
+            gaps.push((first, next));
+        }
+        gaps
+    }
+
+    unsafe fn lock_private_pages(&mut self, start: usize, end: usize) -> Result<(), NTSTATUS> {
+        let first = start & !(HOST_PAGE - 1);
+        let last = end.next_multiple_of(HOST_PAGE);
+        let gaps = self.unlocked_hosts(first, last);
+        for (i, &(lo, hi)) in gaps.iter().enumerate() {
+            if libc::mlock(lo as LPCVOID, hi - lo) != 0 {
+                // Roll back only the spans acquired by this call. If a
+                // rollback fails, keep ownership for a later release.
+                for &(a, b) in &gaps[..i] {
+                    if libc::munlock(a as LPCVOID, b - a) != 0 {
+                        Self::insert_interval(&mut self.locked, a.max(start), b.min(end));
+                    }
+                }
+                return Err(crate::ntdll::STATUS_ACCESS_DENIED);
+            }
+        }
+        Self::insert_interval(&mut self.locked, start, end);
+        Ok(())
+    }
+
+    unsafe fn unlock_private_pages(&mut self, start: usize, end: usize) -> Result<(), NTSTATUS> {
+        if !self.locked.range(..=start).next_back().is_some_and(|(_, &right)| end <= right) {
+            return Err(STATUS_NOT_LOCKED);
+        }
+        // A 4 KiB unlock may release its host page only when no remaining
+        // sibling is pinned. Repeated locks have no reference count.
+        let mut first = start & !(HOST_PAGE - 1);
+        let mut last = end.next_multiple_of(HOST_PAGE);
+        if self.has_lock(first, start) {
+            first += HOST_PAGE;
+        }
+        if self.has_lock(end, last) {
+            last -= HOST_PAGE;
+        }
+        if first < last && libc::munlock(first as LPCVOID, last - first) != 0 {
+            return Err(crate::ntdll::STATUS_ACCESS_DENIED);
+        }
+        Self::remove_interval(&mut self.locked, start, end);
+        Ok(())
+    }
+
+    /// Release all held fragments before the backing pages disappear.
+    /// The mutex spans every host operation, including final teardown.
+    unsafe fn release_locks(&mut self, start: usize, end: usize) -> Result<(), NtVmError> {
+        while let Some((&lo, &hi)) = self.locked.range(..end).next_back() {
+            if hi <= start {
+                break;
+            }
+            self.unlock_private_pages(start.max(lo), end.min(hi))
+                .map_err(|_| NtVmError::AccessDenied)?;
+        }
+        Ok(())
+    }
 }
 
-pub unsafe extern "win64" fn VirtualUnlock(_a: *mut c_void, _s: usize) -> BOOL {
-    TRUE
+pub(crate) unsafe fn nt_lock_virtual_memory(
+    address: usize, size: usize, flags: u32, lock: bool,
+) -> Result<(usize, usize), NTSTATUS> {
+    use crate::ntdll::{STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER};
+    const MAP_PROCESS: u32 = 1;
+    if flags != MAP_PROCESS || size == 0 || address == 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let start = address & !(PAGE - 1);
+    let end = address.checked_add(size)
+        .and_then(|raw| raw.checked_next_multiple_of(PAGE))
+        .filter(|&value| value <= isize::MAX as usize)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let mut vm = vm_lock();
+    let Some((base, view)) = vm.alloc_containing(start) else {
+        return Err(STATUS_ACCESS_DENIED);
+    };
+    if view.kind != MEM_PRIVATE || end - base > view.size || view.placeholder == Placeholder::Free {
+        return Err(STATUS_ACCESS_DENIED);
+    }
+    if lock {
+        let mut at = start;
+        while at < end {
+            let Some((_, seg)) = vm.segs.range(..=at).next_back() else { return Err(STATUS_ACCESS_DENIED) };
+            if at >= seg.end || seg.state != MEM_COMMIT || seg.prot & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            at = end.min(seg.end);
+        }
+        // A mixed host page can be inaccessible even if one subpage is
+        // readable. Do not consume or temporarily open a guest guard.
+        let mut at = start;
+        while at < end {
+            at = end.min(accessible_host_end(at, false).ok_or(STATUS_ACCESS_DENIED)?);
+        }
+        vm.lock_private_pages(start, end)?;
+    } else {
+        vm.unlock_private_pages(start, end)?;
+    }
+    Ok((start, end - start))
+}
+
+pub unsafe extern "win64" fn VirtualLock(a: *mut c_void, size: usize) -> BOOL {
+    match nt_lock_virtual_memory(a as usize, size, 1, true) {
+        Ok(_) => TRUE,
+        Err(status) => memory_status(status),
+    }
+}
+
+pub unsafe extern "win64" fn VirtualUnlock(a: *mut c_void, size: usize) -> BOOL {
+    match nt_lock_virtual_memory(a as usize, size, 1, false) {
+        Ok(_) => TRUE,
+        Err(status) => memory_status(status),
+    }
 }
 
 pub unsafe extern "win64" fn FlushInstructionCache(_p: HANDLE, a: *const c_void, s: usize) -> BOOL {
@@ -2495,6 +3563,12 @@ pub unsafe extern "win64" fn FlushInstructionCache(_p: HANDLE, a: *const c_void,
 }
 
 pub unsafe extern "win64" fn FlushProcessWriteBuffers() {
+    let _ = flush_process_write_buffers();
+}
+
+/// The Win32 API returns void, but the NT entry point needs the outcome of
+/// the process-wide barrier. A fence on just the calling core is insufficient.
+pub(crate) unsafe fn flush_process_write_buffers() -> bool {
     // Issue a real process-wide IPI/serialization barrier across every active thread in
     // this task. On Darwin, `thread_suspend` invokes XNU `thread_wait`, delivering a
     // cross-CPU AST/IPI to any core running that thread and waiting until it leaves
@@ -2503,7 +3577,7 @@ pub unsafe extern "win64" fn FlushProcessWriteBuffers() {
     // suspension, and zero heap allocations occur between suspend and resume.
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     #[cfg(target_vendor = "apple")]
-    {
+    let completed = {
         static FLUSH_LOCK: Mutex<()> = Mutex::new(());
         let _g = crate::thread::defer_lock(&FLUSH_LOCK);
         extern "C" {
@@ -2523,49 +3597,208 @@ pub unsafe extern "win64" fn FlushProcessWriteBuffers() {
         let me = mach_thread_self();
         let mut list: *mut libc::mach_port_t = std::ptr::null_mut();
         let mut count: u32 = 0;
-        if task_threads(task, &mut list, &mut count) == 0 && !list.is_null() {
+        // Without a valid self port we could accidentally suspend the caller.
+        let have_self = me != 0 && me != u32::MAX;
+        let mut ok = false;
+        if have_self && task_threads(task, &mut list, &mut count) == 0 && !list.is_null() {
+            ok = count != 0;
             for i in 0..count as usize {
                 let port = *list.add(i);
-                if port != me && thread_suspend(port) == 0 {
-                    let _ = thread_resume(port);
+                // Always resume immediately after a successful suspend. Do
+                // not stop iterating on failure: each send right needs release.
+                if port != me && (thread_suspend(port) != 0 || thread_resume(port) != 0) {
+                    ok = false;
                 }
                 let _ = mach_port_deallocate(task, port);
             }
             let bytes = (count as u64) * (std::mem::size_of::<libc::mach_port_t>() as u64);
             let _ = mach_vm_deallocate(task, list as u64, bytes);
         }
-        let _ = mach_port_deallocate(task, me);
-    }
+        if have_self {
+            let _ = mach_port_deallocate(task, me);
+        }
+        ok
+    };
+    #[cfg(not(target_vendor = "apple"))]
+    let completed = false;
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    completed
 }
 
-pub unsafe extern "win64" fn PrefetchVirtualMemory(_p: HANDLE, _n: usize, _e: *mut c_void, _f: u32) -> BOOL {
-    TRUE
-}
+// Wine 12.0-rc2 dlls/kernelbase/memory.c (PrefetchVirtualMemory) and
+// dlls/ntdll/unix/virtual.c (prefetch_memory), Copyright 1997, 2002, 2020
+// Alexandre Julliard. SPDX-License-Identifier: LGPL-2.1-or-later
 
-/// Release only the complete host pages lying entirely inside `[addr, addr + size)`.
-///
-/// Windows discards at 4 KB granularity but Apple Silicon host pages are 16 KB, and the kernel
-/// rounds an `madvise` range outward to whole host pages. Using `MADV_FREE_REUSABLE` (7 on
-/// Darwin) immediately deducts reclaimed pages from XNU's `phys_footprint` ledger (critical
-/// for staying under iOS Jetsam limits), falling back to `MADV_FREE` if rejected.
-unsafe fn discard_host_pages(addr: usize, size: usize) {
-    const MADV_FREE_REUSABLE: i32 = 7;
-    let start = (addr + HOST_PAGE - 1) & !(HOST_PAGE - 1);
-    let end = (addr + size) & !(HOST_PAGE - 1);
-    if end > start {
-        if libc::madvise(start as *mut c_void, end - start, MADV_FREE_REUSABLE) != 0 {
-            libc::madvise(start as *mut c_void, end - start, libc::MADV_FREE);
+// Darwin MADV_WILLNEED on an untouched private page can instantiate a new
+// zero page. Prefetch is for data already backed by a file or the pager.
+// Coalesce adjacent eligible host pages into one request.
+fn prefetch_residency(
+    base: usize, states: &[libc::c_char], mut advise: impl FnMut(usize, usize) -> bool,
+) -> bool {
+    let needs_io = |value: libc::c_char| {
+        let state = value as u8;
+        state & MINCORE_INCORE == 0
+            && (state & MINCORE_ANONYMOUS == 0 || state & MINCORE_PAGED_OUT != 0)
+    };
+    let mut i = 0;
+    while i < states.len() {
+        if !needs_io(states[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < states.len() && needs_io(states[i]) {
+            i += 1;
+        }
+        if !advise(base + start * HOST_PAGE, (i - start) * HOST_PAGE) {
+            return false;
         }
     }
+    true
 }
 
+fn prefetch_guest_range(start: usize, end: usize) -> bool {
+    // Clip to registered, accessible regions. Windows accepts requests that
+    // overlap holes. Never use a guest-supplied range as a host VM hint.
+    let vm = vm_lock();
+    let first = vm.segs.range(..=start).next_back().map_or(start, |(&base, _)| base);
+    let mut advised_end = 0;
+    for (&base, seg) in vm.segs.range(first..end) {
+        if seg.end <= start || seg.state != MEM_COMMIT || seg.prot & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+            continue;
+        }
+        let Some((view, allocation)) = vm.alloc_containing(base) else { continue };
+        let lo = base.max(start);
+        let hi = seg.end.min(end).min(view + allocation.size);
+        if lo >= hi {
+            continue;
+        }
+        let mut pos = (lo & !(HOST_PAGE - 1)).max(advised_end);
+        let Some(mut limit) = hi.checked_next_multiple_of(HOST_PAGE) else { return false };
+        // Protected 4 KiB siblings can share the first or last host page.
+        if pos < view || vm.has_protected_subpage(pos, None) {
+            pos += HOST_PAGE;
+        }
+        if pos < limit && vm.has_protected_subpage(limit - HOST_PAGE, None) {
+            limit -= HOST_PAGE;
+        }
+        while pos < limit {
+            // Fixed storage bounds each residency query to at most 1 MiB.
+            const BATCH: usize = 1024 * 1024;
+            let mut states = [0 as libc::c_char; BATCH / PAGE];
+            let bytes = (limit - pos).min(BATCH);
+            if unsafe { libc::mincore(pos as *const c_void, bytes, states.as_mut_ptr()) } != 0 {
+                return false;
+            }
+            if !prefetch_residency(pos, &states[..bytes / HOST_PAGE], |addr, size| unsafe {
+                libc::madvise(addr as LPVOID, size, libc::MADV_WILLNEED) == 0
+            }) {
+                return false;
+            }
+            pos += bytes;
+        }
+        advised_end = advised_end.max(limit);
+    }
+    true
+}
+
+pub(crate) unsafe fn prefetch_virtual_memory(
+    process: HANDLE, count: usize, entries: LPCVOID, flags: u32,
+) -> NTSTATUS {
+    use crate::ntdll::{
+        STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_INVALID_HANDLE, STATUS_SUCCESS,
+        STATUS_UNSUCCESSFUL,
+    };
+    const STATUS_INVALID_PARAMETER_3: NTSTATUS = 0xc000_00f1u32 as i32;
+    const STATUS_INVALID_PARAMETER_4: NTSTATUS = 0xc000_00f2u32 as i32;
+    const STATUS_INVALID_PARAMETER_5: NTSTATUS = 0xc000_00f3u32 as i32;
+    let Some(bytes) = count.checked_mul(std::mem::size_of::<[usize; 2]>())
+        .filter(|&n| n != 0 && n <= isize::MAX as usize)
+    else {
+        return STATUS_INVALID_PARAMETER_3;
+    };
+    if flags != 0 {
+        return STATUS_INVALID_PARAMETER_5;
+    }
+    if let Err(e) = check_vm_process_handle(process) {
+        return if e == NtVmError::AccessDenied { STATUS_ACCESS_DENIED } else { STATUS_INVALID_HANDLE };
+    }
+    if entries.is_null() || inaccessible(entries as usize, bytes, false).is_some() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let entry = |index: usize| {
+        let [addr, size] = entries.cast::<[usize; 2]>().add(index).read_unaligned();
+        let end = addr.checked_add(size)?;
+        (size != 0 && end <= isize::MAX as usize).then_some((addr, end))
+    };
+    // Validate the complete array before submitting any advice. Recheck
+    // each pair on use rather than allocating a caller-sized temporary.
+    if (0..count).any(|i| entry(i).is_none()) {
+        return STATUS_INVALID_PARAMETER_4;
+    }
+    for i in 0..count {
+        let Some((start, end)) = entry(i) else { return STATUS_INVALID_PARAMETER_4 };
+        if !prefetch_guest_range(start, end) {
+            return STATUS_UNSUCCESSFUL;
+        }
+    }
+    STATUS_SUCCESS
+}
+
+pub unsafe extern "win64" fn PrefetchVirtualMemory(
+    process: HANDLE, count: usize, entries: LPVOID, flags: u32,
+) -> BOOL {
+    memory_status(prefetch_virtual_memory(process, count, entries, flags))
+}
+
+// Wine 12.0-rc2 dlls/kernelbase/memory.c (DiscardVirtualMemory),
+// Copyright 1997 Alexandre Julliard, LGPL-2.1-or-later. Use the same
+// backend as MEM_RESET after checking the stricter Win32 contract.
 pub unsafe extern "win64" fn DiscardVirtualMemory(a: *mut c_void, s: usize) -> u32 {
     if memdiag() {
         memdiag_log(format_args!("DiscardVirtualMemory({a:p}, {s:#x})"));
     }
-    discard_host_pages(a as usize, s);
-    0
+    let start = a as usize;
+    if s == 0 || (start | s) & (PAGE - 1) != 0 {
+        return err::ERROR_INVALID_PARAMETER;
+    }
+    let Some(end) = start.checked_add(s) else {
+        return err::ERROR_INVALID_PARAMETER;
+    };
+    let mut vm = vm_lock();
+    let Some((base, view)) = vm.alloc_containing(start) else {
+        return err::ERROR_INVALID_ADDRESS;
+    };
+    if view.kind != MEM_PRIVATE || view.placeholder == Placeholder::Free || end - base > view.size {
+        return err::ERROR_INVALID_ADDRESS;
+    }
+    // Validate the full range before any advice. A protected suffix must
+    // leave even a valid, writable prefix untouched.
+    let mut at = start;
+    while at < end {
+        let Some((_, seg)) = vm.segs.range(..=at).next_back() else {
+            return err::ERROR_INVALID_ADDRESS;
+        };
+        if at >= seg.end || seg.state != MEM_COMMIT {
+            return err::ERROR_INVALID_ADDRESS;
+        }
+        if seg.prot != PAGE_READWRITE {
+            return err::ERROR_INVALID_PARAMETER;
+        }
+        at = seg.end;
+    }
+    let outcome = vm.reset_registered_pages(start, end);
+    drop(vm);
+    match outcome {
+        Ok(true) => err::ERROR_SUCCESS,
+        Ok(false) => {
+            log::warn!(
+                "DiscardVirtualMemory requires a complete {HOST_PAGE}-byte host page for discard"
+            );
+            err::ERROR_NOT_SUPPORTED
+        }
+        Err(e) => e.to_win32(),
+    }
 }
 
 pub unsafe extern "win64" fn OfferVirtualMemory(_a: *mut c_void, _s: usize, _p: u32) -> u32 {
@@ -2585,17 +3818,33 @@ pub unsafe extern "win64" fn GetProcessHeap() -> HANDLE {
 }
 
 pub unsafe extern "win64" fn GetProcessHeaps(n: u32, out: *mut HANDLE) -> u32 {
+    // Shared with RtlGetProcessHeaps. Wine 12.0-rc2 dlls/ntdll/heap.c
+    // leaves a short array untouched. The registry lock is released before
+    // checking guest memory, and excess caller capacity is never probed.
     let all = heap::all_heaps();
-    if !out.is_null() && (n as usize) >= all.len() {
-        for (i, &h) in all.iter().enumerate() {
-            std::ptr::write_unaligned(out.add(i), h);
+    if (n as usize) >= all.len() {
+        let len = std::mem::size_of_val(&all[..]);
+        let bytes = std::slice::from_raw_parts(all.as_ptr().cast::<u8>(), len);
+        if !guest_io_accessible(out as usize, len, true) || write_guest_io_bytes(out.cast(), bytes).is_err() {
+            crate::teb::set_last_error(err::ERROR_NOACCESS);
+            return 0;
         }
     }
     all.len() as u32
 }
 
-pub unsafe extern "win64" fn HeapCreate(_opts: u32, _init: usize, _max: usize) -> HANDLE {
-    heap::create_heap()
+// Heap wrappers share NT heap storage and status handling. Adapted from Wine
+// 12.0-rc2 dlls/kernel32/heap.c and dlls/kernelbase/memory.c, Copyright
+// 1995-1997 Alexandre Julliard, 1996 Huw Davies, 1998 Ulrich Weigand,
+// and dlls/ntdll/heap.c, Copyright 1996 Alexandre Julliard, 1998 Ulrich
+// Weigand. SPDX-License-Identifier: LGPL-2.1-or-later
+pub unsafe extern "win64" fn HeapCreate(opts: u32, init: usize, max: usize) -> HANDLE {
+    let null = std::ptr::null_mut();
+    let h = crate::ntdll::RtlCreateHeap(opts, null, max, init, null, null);
+    if h.is_null() {
+        crate::teb::set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
+    }
+    h
 }
 
 pub unsafe extern "win64" fn HeapDestroy(h: HANDLE) -> BOOL {
@@ -2608,52 +3857,52 @@ pub unsafe extern "win64" fn HeapDestroy(h: HANDLE) -> BOOL {
 }
 
 pub unsafe extern "win64" fn HeapAlloc(h: HANDLE, flags: u32, size: usize) -> *mut c_void {
-    let p = heap::alloc_in(h, size, flags & heap::HEAP_ZERO_MEMORY != 0);
-    if p.is_null() {
-        crate::teb::set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
-    }
-    p
+    heap::alloc_with_flags(h, size, flags).unwrap_or_else(|status| {
+        crate::ntdll::RtlSetLastWin32ErrorAndNtStatusFromNtStatus(status);
+        std::ptr::null_mut()
+    })
 }
 
-pub unsafe extern "win64" fn HeapFree(_h: HANDLE, _flags: u32, p: *mut c_void) -> BOOL {
-    if heap::free(p) {
+pub unsafe extern "win64" fn HeapFree(h: HANDLE, flags: u32, p: *mut c_void) -> BOOL {
+    if heap::free_in(h, flags, p) {
         TRUE
     } else {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        crate::ntdll::RtlSetLastWin32ErrorAndNtStatusFromNtStatus(crate::ntdll::STATUS_INVALID_PARAMETER);
         FALSE
     }
 }
 
-pub unsafe extern "win64" fn HeapReAlloc(_h: HANDLE, flags: u32, p: *mut c_void, size: usize) -> *mut c_void {
-    let r = heap::realloc(p, size, flags & heap::HEAP_ZERO_MEMORY != 0, flags & heap::HEAP_REALLOC_IN_PLACE_ONLY != 0);
-    if r.is_null() {
-        crate::teb::set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
-    }
-    r
-}
-
-pub unsafe extern "win64" fn HeapSize(_h: HANDLE, _flags: u32, p: *const c_void) -> usize {
-    heap::size(p as *mut c_void).unwrap_or(usize::MAX)
-}
-
-pub unsafe extern "win64" fn HeapValidate(_h: HANDLE, _f: u32, p: *const c_void) -> BOOL {
+pub unsafe extern "win64" fn HeapReAlloc(h: HANDLE, flags: u32, p: *mut c_void, size: usize) -> *mut c_void {
     if p.is_null() {
-        TRUE
-    } else {
-        heap::is_ours(p as *mut c_void) as BOOL
+        return std::ptr::null_mut();
     }
+    heap::realloc_with_flags(h, p, size, flags).unwrap_or_else(|status| {
+        crate::ntdll::RtlSetLastWin32ErrorAndNtStatusFromNtStatus(status);
+        std::ptr::null_mut()
+    })
+}
+
+pub unsafe extern "win64" fn HeapSize(h: HANDLE, flags: u32, p: *const c_void) -> usize {
+    heap::size_in(h, flags, p).unwrap_or_else(|| {
+        crate::ntdll::RtlSetLastWin32ErrorAndNtStatusFromNtStatus(crate::ntdll::STATUS_INVALID_PARAMETER);
+        usize::MAX
+    })
+}
+
+pub unsafe extern "win64" fn HeapValidate(h: HANDLE, flags: u32, p: *const c_void) -> BOOL {
+    crate::ntdll::RtlValidateHeap(h, flags, p) as BOOL
 }
 
 pub unsafe extern "win64" fn HeapCompact(_h: HANDLE, _f: u32) -> usize {
     0x10_0000
 }
 
-pub unsafe extern "win64" fn HeapLock(_h: HANDLE) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn HeapLock(h: HANDLE) -> BOOL {
+    crate::ntdll::RtlLockHeap(h) as BOOL
 }
 
-pub unsafe extern "win64" fn HeapUnlock(_h: HANDLE) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn HeapUnlock(h: HANDLE) -> BOOL {
+    crate::ntdll::RtlUnlockHeap(h) as BOOL
 }
 
 pub unsafe extern "win64" fn HeapWalk(h: HANDLE, entry: *mut c_void) -> BOOL {
@@ -2661,47 +3910,79 @@ pub unsafe extern "win64" fn HeapWalk(h: HANDLE, entry: *mut c_void) -> BOOL {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    // PROCESS_HEAP_ENTRY (x64, 40 bytes):
-    // +0 lpData(*mut c_void), +8 cbData(u32), +12 cbOverhead(u8),
-    // +13 iRegionIndex(u8), +14 wFlags(u16; 0x0004 = PROCESS_HEAP_ENTRY_BUSY)
+    if inaccessible(entry as usize, 8, false).is_some() {
+        crate::teb::set_last_error(err::ERROR_NOACCESS);
+        return FALSE;
+    }
+    // Win64 PROCESS_HEAP_ENTRY has a 32-bit size and BUSY flag 4.
     let prev = std::ptr::read_unaligned(entry as *const *const c_void);
-    match heap::walk_next(h, prev) {
-        Some((ptr, sz)) => {
+    match heap::walk_checked(h, prev) {
+        Ok((ptr, sz, overhead)) => {
+            if inaccessible(entry as usize, 40, true).is_some() {
+                crate::teb::set_last_error(err::ERROR_NOACCESS);
+                return FALSE;
+            }
             let p = entry as *mut u8;
             std::ptr::write_bytes(p, 0, 40);
             std::ptr::write_unaligned(p as *mut *mut c_void, ptr);
             std::ptr::write_unaligned(p.add(8) as *mut u32, sz.min(u32::MAX as usize) as u32);
-            std::ptr::write_unaligned(p.add(12), 16u8);
-            std::ptr::write_unaligned(p.add(13), 0u8);
-            std::ptr::write_unaligned(p.add(14) as *mut u16, 0x0004u16); // PROCESS_HEAP_ENTRY_BUSY
+            std::ptr::write_unaligned(p.add(12), overhead);
+            std::ptr::write_unaligned(p.add(14) as *mut u16, 0x0004u16);
             TRUE
         }
-        None => {
-            crate::teb::set_last_error(err::ERROR_NO_MORE_ITEMS);
-            FALSE
-        }
+        Err(status) => memory_status(status),
     }
 }
 
-pub unsafe extern "win64" fn HeapSetInformation(_h: HANDLE, _c: u32, _i: *mut c_void, _l: usize) -> BOOL {
+pub unsafe extern "win64" fn HeapSetInformation(h: HANDLE, class: u32, info: *mut c_void, len: usize) -> BOOL {
+    memory_status(crate::ntdll::RtlSetHeapInformation(h, class, info, len))
+}
+
+pub unsafe extern "win64" fn HeapQueryInformation(h: HANDLE, class: u32, info: *mut c_void, len: usize, ret: *mut usize) -> BOOL {
+    memory_status(crate::ntdll::RtlQueryHeapInformation(h, class, info, len, ret))
+}
+
+// Wine 12.0-rc2 dlls/kernelbase/memory.c and include/minwinbase.h,
+// Copyright 1997 Alexandre Julliard, LGPL-2.1-or-later. Private heaps
+// have no uncommitted regions. Sum live host allocation extents under
+// one lock, including allocator overhead in committed bytes only.
+pub unsafe extern "win64" fn HeapSummary(h: HANDLE, flags: u32, summary: LPVOID) -> BOOL {
+    const SIZE: usize = 40; // DWORD cb, four padding bytes, four SIZE_T counts
+    if summary.is_null() || flags != 0 {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let mut cb = [0; 4];
+    if !guest_io_accessible(summary as usize, cb.len(), false)
+        || read_guest_io_bytes(summary.cast(), &mut cb).is_err()
+    {
+        crate::teb::set_last_error(err::ERROR_NOACCESS);
+        return FALSE;
+    }
+    if u32::from_ne_bytes(cb) as usize != SIZE {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !guest_io_accessible(summary as usize, SIZE, true) {
+        crate::teb::set_last_error(err::ERROR_NOACCESS);
+        return FALSE;
+    }
+    let (allocated, committed) = match heap::summary(h) {
+        Ok(totals) => totals,
+        Err(status) => {
+            if status == crate::ntdll::STATUS_NOT_SUPPORTED {
+                log::warn!("HeapSummary cannot total an unindexed process or shadow heap");
+            }
+            return memory_status(status);
+        }
+    };
+    let counts = [allocated, committed, committed, committed];
+    let bytes = std::slice::from_raw_parts(counts.as_ptr().cast::<u8>(), std::mem::size_of_val(&counts));
+    if write_guest_io_bytes(summary.cast::<u8>().add(8), bytes).is_err() {
+        crate::teb::set_last_error(err::ERROR_NOACCESS);
+        return FALSE;
+    }
     TRUE
-}
-
-pub unsafe extern "win64" fn HeapQueryInformation(_h: HANDLE, class: u32, info: *mut c_void, len: usize, ret: *mut usize) -> BOOL {
-    if class == 0 {
-        // HeapCompatibilityInformation: 2 = low-fragmentation heap
-        if !ret.is_null() {
-            *ret = 4;
-        }
-        if len < 4 || info.is_null() {
-            crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
-            return FALSE;
-        }
-        *(info as *mut u32) = 2;
-        return TRUE;
-    }
-    crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-    FALSE
 }
 
 // Local and global memory share a heap. Semantics and the guest-visible slot
@@ -2784,7 +4065,7 @@ impl MovableTable {
         (slot_handle(index) == handle).then_some(index)
     }
 
-    fn insert(&mut self, data: HANDLE, flags: u32, global: bool) -> HANDLE {
+    unsafe fn insert(&mut self, data: HANDLE, flags: u32, global: bool, fresh_size: Option<usize>) -> HANDLE {
         let index = if let Some(index) = self.free.pop() {
             index
         } else if self.entries.len() < GLOBAL_SLOTS.len() {
@@ -2793,6 +4074,24 @@ impl MovableTable {
         } else {
             return memory_error(err::ERROR_NOT_ENOUGH_MEMORY);
         };
+        let handle = slot_handle(index);
+        if !data.is_null() {
+            if let Some(size) = fresh_size {
+                heap::init_user_value(data, size, handle);
+            } else {
+                // GlobalReAlloc(GMEM_MODIFY | GMEM_MOVEABLE) keeps the
+                // existing pointer. Plain process-heap blocks may lack a
+                // user-info tail, in which case by_data retains the mapping.
+                let process = heap::process_heap();
+                let opts = heap::HEAP_NO_SERIALIZE;
+                if crate::ntdll::RtlSetUserValueHeap(process, opts, data, handle) == 0
+                    && !matches!(heap::user_info(process, opts, data, None, None), Ok((None, _)))
+                {
+                    self.free.push(index);
+                    return memory_error(err::ERROR_INVALID_HANDLE);
+                }
+            }
+        }
         let mut attrs = if global { flags & GMEM_DDESHARE } else { 0 };
         if flags & LMEM_DISCARDABLE != 0 {
             attrs |= GMEM_DISCARDABLE;
@@ -2807,7 +4106,7 @@ impl MovableTable {
             self.by_data.insert(data as usize, index);
         }
         block.publish(index);
-        slot_handle(index)
+        handle
     }
 }
 
@@ -2816,32 +4115,70 @@ fn memory_error(error: u32) -> HANDLE {
     std::ptr::null_mut()
 }
 
+// Local and global blocks belong to the process heap. The guest-visible
+// user value is a lookup result only. Ownership stays in MOVABLE, so
+// RtlSetUserValueHeap cannot redirect a later free or reallocation.
+fn local_heap_flags(flags: u32) -> u32 {
+    let zero = if flags & LMEM_ZEROINIT != 0 { heap::HEAP_ZERO_MEMORY } else { 0 };
+    0x200 | heap::HEAP_ADD_USER_INFO | zero
+}
+
+unsafe fn local_pointer(ptr: HANDLE) -> bool {
+    heap::size_in(heap::process_heap(), heap::HEAP_NO_SERIALIZE, ptr).is_some()
+}
+
 /// Recognize a live memory object, including zero-sized HGLOBALs.
 pub(crate) unsafe fn is_global_handle(handle: HANDLE) -> bool {
     let table = crate::thread::defer_lock(&MOVABLE);
-    table.index(handle).is_some() || heap::is_ours(handle)
+    table.index(handle).is_some() || local_pointer(handle)
 }
 
 unsafe fn local_alloc(flags: u32, size: usize, global: bool) -> HANDLE {
     let movable = flags & LMEM_MOVEABLE != 0;
-    let data = if movable && size == 0 {
+    let len = if global && !movable && size == 0 { 1 } else { size };
+    let data = if movable && len == 0 {
         std::ptr::null_mut()
     } else {
-        let len = if global && size == 0 { 1 } else { size };
-        let ptr = heap::alloc(len, flags & LMEM_ZEROINIT != 0);
-        if ptr.is_null() {
-            return memory_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        match heap::alloc_with_flags(heap::process_heap(), len, local_heap_flags(flags)) {
+            Ok(ptr) => ptr,
+            Err(_) => return memory_error(err::ERROR_NOT_ENOUGH_MEMORY),
         }
-        ptr
     };
     if !movable {
+        heap::init_user_value(data, len, data);
         return data;
     }
-    let handle = crate::thread::defer_lock(&MOVABLE).insert(data, flags, global);
+    let handle = heap::with_process_heap_gate(|| {
+        crate::thread::defer_lock(&MOVABLE).insert(data, flags, global, Some(len))
+    });
     if handle.is_null() {
         heap::free(data);
     }
     handle
+}
+
+// MOVABLE is already held. Avoid waiting on the process-heap lock in the
+// opposite order to an application using HeapLock and then GlobalLock.
+unsafe fn resize_local_data(
+    data: HANDLE, size: usize, flags: u32, in_place: bool, slot: Option<HANDLE>,
+) -> HANDLE {
+    let mut opts = local_heap_flags(flags) | heap::HEAP_NO_SERIALIZE;
+    let process = heap::process_heap();
+    let result = if data.is_null() {
+        heap::alloc_with_flags(process, size, opts)
+    } else {
+        if in_place {
+            opts |= heap::HEAP_REALLOC_IN_PLACE_ONLY;
+        }
+        heap::realloc_with_flags(process, data, size, opts)
+    };
+    match result {
+        Ok(ptr) => {
+            heap::init_user_value(ptr, size, slot.unwrap_or(ptr));
+            ptr
+        }
+        Err(_) => memory_error(err::ERROR_NOT_ENOUGH_MEMORY),
+    }
 }
 
 pub unsafe extern "win64" fn LocalAlloc(flags: u32, size: usize) -> HANDLE {
@@ -2853,6 +4190,10 @@ pub unsafe extern "win64" fn GlobalAlloc(flags: u32, size: usize) -> HANDLE {
 }
 
 pub unsafe extern "win64" fn LocalFree(handle: HANDLE) -> HANDLE {
+    heap::with_process_heap_gate(|| local_free(handle))
+}
+
+unsafe fn local_free(handle: HANDLE) -> HANDLE {
     use std::sync::atomic::Ordering::Release;
     if handle.is_null() {
         return handle;
@@ -2860,7 +4201,7 @@ pub unsafe extern "win64" fn LocalFree(handle: HANDLE) -> HANDLE {
     let mut table = crate::thread::defer_lock(&MOVABLE);
     if let Some(index) = table.index(handle) {
         let data = table.entries[index].unwrap().data;
-        if heap::free(data as HANDLE) {
+        if heap::free_in(heap::process_heap(), heap::HEAP_NO_SERIALIZE, data as HANDLE) {
             table.by_data.remove(&data);
             table.entries[index] = None;
             table.free.push(index);
@@ -2869,8 +4210,8 @@ pub unsafe extern "win64" fn LocalFree(handle: HANDLE) -> HANDLE {
             return std::ptr::null_mut();
         }
     } else if !table.by_data.contains_key(&(handle as usize))
-        && heap::is_ours(handle)
-        && heap::free(handle)
+        && local_pointer(handle)
+        && heap::free_in(heap::process_heap(), heap::HEAP_NO_SERIALIZE, handle)
     {
         return std::ptr::null_mut();
     }
@@ -2885,15 +4226,14 @@ pub unsafe extern "win64" fn GlobalFree(handle: HANDLE) -> HANDLE {
 unsafe fn local_realloc(handle: HANDLE, size: usize, flags: u32, global: bool) -> HANDLE {
     let mut table = crate::thread::defer_lock(&MOVABLE);
     let movable = flags & LMEM_MOVEABLE != 0;
-    let zero = flags & LMEM_ZEROINIT != 0;
     let Some(index) = table.index(handle) else {
-        if table.by_data.contains_key(&(handle as usize)) || !heap::is_ours(handle) {
+        if table.by_data.contains_key(&(handle as usize)) || !local_pointer(handle) {
             return memory_error(err::ERROR_INVALID_HANDLE);
         }
         if flags & LMEM_MODIFY != 0 {
             // Only GlobalReAlloc can convert a fixed allocation in place.
             return if global && movable {
-                table.insert(handle, flags, false)
+                table.insert(handle, flags, false, None)
             } else {
                 handle
             };
@@ -2901,11 +4241,7 @@ unsafe fn local_realloc(handle: HANDLE, size: usize, flags: u32, global: bool) -
         if flags & LMEM_DISCARDABLE != 0 {
             return memory_error(err::ERROR_INVALID_PARAMETER);
         }
-        let data = heap::realloc(handle, size, zero, !movable);
-        if data.is_null() {
-            return memory_error(err::ERROR_NOT_ENOUGH_MEMORY);
-        }
-        return data;
+        return resize_local_data(handle, size, flags, !movable, None);
     };
     let mut block = table.entries[index].unwrap();
     if flags & LMEM_MODIFY != 0 {
@@ -2924,19 +4260,16 @@ unsafe fn local_realloc(handle: HANDLE, size: usize, flags: u32, global: bool) -
             if !movable || block.locks != 0 {
                 return memory_error(err::ERROR_INVALID_PARAMETER);
             }
-            if !heap::free(block.data as HANDLE) {
+            if !heap::free_in(heap::process_heap(), heap::HEAP_NO_SERIALIZE, block.data as HANDLE) {
                 return memory_error(err::ERROR_INVALID_HANDLE);
             }
             std::ptr::null_mut()
         } else {
-            let data = heap::realloc(
-                block.data as HANDLE,
-                size,
-                zero,
-                block.locks != 0 && !movable,
+            let data = resize_local_data(
+                block.data as HANDLE, size, flags, block.locks != 0 && !movable, Some(handle),
             );
             if data.is_null() {
-                return memory_error(err::ERROR_NOT_ENOUGH_MEMORY);
+                return data;
             }
             data
         };
@@ -2952,14 +4285,29 @@ unsafe fn local_realloc(handle: HANDLE, size: usize, flags: u32, global: bool) -
 }
 
 pub unsafe extern "win64" fn LocalReAlloc(handle: HANDLE, size: usize, flags: u32) -> HANDLE {
-    local_realloc(handle, size, flags, false)
+    heap::with_process_heap_gate(|| local_realloc(handle, size, flags, false))
 }
 
 pub unsafe extern "win64" fn GlobalReAlloc(handle: HANDLE, size: usize, flags: u32) -> HANDLE {
-    local_realloc(handle, size, flags, true)
+    heap::with_process_heap_gate(|| local_realloc(handle, size, flags, true))
+}
+
+// Wine checks ordinary fixed pointers without taking the process lock.
+// Only movable handles point at the second word of an aligned slot. Always
+// enter the process gate before MOVABLE, including for recursive calls.
+fn with_movable_gate<T>(handle: HANDLE, action: impl FnOnce() -> T) -> T {
+    if handle as usize % std::mem::size_of::<GlobalSlot>() == std::mem::size_of::<usize>() {
+        heap::with_process_heap_gate(action)
+    } else {
+        action()
+    }
 }
 
 pub unsafe extern "win64" fn LocalLock(handle: HANDLE) -> LPVOID {
+    with_movable_gate(handle, || local_lock(handle))
+}
+
+unsafe fn local_lock(handle: HANDLE) -> LPVOID {
     if handle.is_null() {
         return handle;
     }
@@ -2973,7 +4321,7 @@ pub unsafe extern "win64" fn LocalLock(handle: HANDLE) -> LPVOID {
         block.publish(index);
         return block.data as LPVOID;
     }
-    if heap::is_ours(handle) {
+    if local_pointer(handle) {
         return handle;
     }
     memory_error(err::ERROR_INVALID_HANDLE)
@@ -2996,7 +4344,7 @@ unsafe fn local_unlock(handle: HANDLE, global: bool) -> BOOL {
             crate::teb::set_last_error(0);
             return FALSE;
         }
-    } else if !heap::is_ours(handle) {
+    } else if !local_pointer(handle) {
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         return FALSE;
     } else if global {
@@ -3007,14 +4355,18 @@ unsafe fn local_unlock(handle: HANDLE, global: bool) -> BOOL {
 }
 
 pub unsafe extern "win64" fn LocalUnlock(handle: HANDLE) -> BOOL {
-    local_unlock(handle, false)
+    with_movable_gate(handle, || local_unlock(handle, false))
 }
 
 pub unsafe extern "win64" fn GlobalUnlock(handle: HANDLE) -> BOOL {
-    local_unlock(handle, true)
+    with_movable_gate(handle, || local_unlock(handle, true))
 }
 
 pub unsafe extern "win64" fn LocalSize(handle: HANDLE) -> usize {
+    heap::with_process_heap_gate(|| local_size(handle))
+}
+
+unsafe fn local_size(handle: HANDLE) -> usize {
     let table = crate::thread::defer_lock(&MOVABLE);
     let ptr = if let Some(index) = table.index(handle) {
         let data = table.entries[index].unwrap().data;
@@ -3025,7 +4377,7 @@ pub unsafe extern "win64" fn LocalSize(handle: HANDLE) -> usize {
     } else {
         handle
     };
-    heap::size(ptr).unwrap_or_else(|| {
+    heap::size_in(heap::process_heap(), heap::HEAP_NO_SERIALIZE, ptr).unwrap_or_else(|| {
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         0
     })
@@ -3036,17 +4388,19 @@ pub unsafe extern "win64" fn GlobalSize(handle: HANDLE) -> usize {
 }
 
 pub unsafe extern "win64" fn LocalHandle(ptr: *const c_void) -> HANDLE {
+    heap::with_process_heap_gate(|| local_handle(ptr))
+}
+
+unsafe fn local_handle(ptr: *const c_void) -> HANDLE {
     if ptr.is_null() {
         return memory_error(err::ERROR_INVALID_PARAMETER);
     }
     let table = crate::thread::defer_lock(&MOVABLE);
-    if let Some(&index) = table.by_data.get(&(ptr as usize)) {
-        return slot_handle(index);
+    match heap::user_info(heap::process_heap(), heap::HEAP_NO_SERIALIZE, ptr.cast_mut(), None, None) {
+        Ok((Some(value), _)) => value,
+        Ok((None, _)) => table.by_data.get(&(ptr as usize)).map_or(ptr.cast_mut(), |&i| slot_handle(i)),
+        Err(_) => memory_error(err::ERROR_INVALID_HANDLE),
     }
-    if heap::is_ours(ptr.cast_mut()) {
-        return ptr.cast_mut();
-    }
-    memory_error(err::ERROR_INVALID_HANDLE)
 }
 
 pub unsafe extern "win64" fn GlobalHandle(ptr: *const c_void) -> HANDLE {
@@ -3054,13 +4408,17 @@ pub unsafe extern "win64" fn GlobalHandle(ptr: *const c_void) -> HANDLE {
 }
 
 pub unsafe extern "win64" fn GlobalFlags(handle: HANDLE) -> u32 {
+    heap::with_process_heap_gate(|| global_flags(handle))
+}
+
+unsafe fn global_flags(handle: HANDLE) -> u32 {
     let table = crate::thread::defer_lock(&MOVABLE);
     if let Some(index) = table.index(handle) {
         let block = table.entries[index].unwrap();
         let state = if block.data == 0 { GMEM_DISCARDED } else { 0 };
         return block.flags | state | block.locks as u32;
     }
-    if heap::is_ours(handle) {
+    if local_pointer(handle) {
         return 0;
     }
     crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
@@ -3090,6 +4448,80 @@ pub unsafe extern "win64" fn GlobalFix(handle: HANDLE) {
 
 pub unsafe extern "win64" fn GlobalUnfix(handle: HANDLE) {
     GlobalUnlock(handle);
+}
+
+// Resource notifications are waitable events. Wine 12.0-rc2
+// dlls/kernelbase/memory.c (Copyright 1997 Alexandre Julliard,
+// LGPL-2.1-or-later) also accepts ordinary event handles.
+pub unsafe extern "win64" fn QueryMemoryResourceNotification(handle: HANDLE, state: *mut BOOL) -> BOOL {
+    if !guest_io_accessible(state as usize, std::mem::size_of::<BOOL>(), true) {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let signaled = match super::threads::WaitForSingleObject(handle, 0) {
+        WAIT_OBJECT_0 => TRUE,
+        WAIT_TIMEOUT => FALSE,
+        _ => {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    };
+    if write_guest_io_bytes(state.cast(), &signaled.to_ne_bytes()).is_err() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    TRUE
+}
+
+// Win64 entry points for caller-owned contexts. The shared implementation and
+// Wine 12.0-rc2 source attribution are in memory/context.rs.
+pub(crate) mod context;
+
+unsafe fn memory_status(status: NTSTATUS) -> BOOL {
+    if status == crate::ntdll::STATUS_SUCCESS {
+        TRUE
+    } else {
+        crate::ntdll::RtlSetLastWin32ErrorAndNtStatusFromNtStatus(status);
+        FALSE
+    }
+}
+
+pub unsafe extern "win64" fn InitializeContext(
+    buffer: LPVOID, flags: u32, context: *mut *mut u8, length: *mut u32,
+) -> BOOL {
+    InitializeContext2(buffer, flags, context, length, u64::MAX)
+}
+
+pub unsafe extern "win64" fn InitializeContext2(
+    buffer: LPVOID, flags: u32, context: *mut *mut u8, length: *mut u32, compaction_mask: u64,
+) -> BOOL {
+    let status = context::initialize_win32(buffer.cast(), flags, context, length, compaction_mask);
+    if status == crate::ntdll::STATUS_NOT_SUPPORTED {
+        log::warn!("InitializeContext2 cannot provide ARM64 extended state (flags={flags:#x})");
+    }
+    memory_status(status)
+}
+
+pub unsafe extern "win64" fn CopyContext(dst: *mut u8, flags: u32, src: *mut u8) -> BOOL {
+    let status = context::copy(dst, flags, src);
+    if status == crate::ntdll::STATUS_NOT_SUPPORTED {
+        log::warn!("CopyContext cannot copy ARM64 extended state (flags={flags:#x})");
+    }
+    memory_status(status)
+}
+
+pub unsafe extern "win64" fn LocateXStateFeature(
+    context: *mut u8, feature_id: u32, length: *mut u32,
+) -> LPVOID {
+    context::locate_feature(context, feature_id, length).cast()
+}
+
+pub unsafe extern "win64" fn SetXStateFeaturesMask(context: *mut u8, feature_mask: u64) -> BOOL {
+    context::set_features(context, feature_mask)
+}
+
+pub(super) unsafe fn get_xstate_features_mask(context: *const u8, feature_mask: *mut u64) -> BOOL {
+    context::get_features(context, feature_mask)
 }
 
 /// Query the actual host mapping, including shared-cache submaps. The short
@@ -3128,22 +4560,10 @@ pub(crate) fn inaccessible(addr: usize, len: usize, write: bool) -> Option<usize
     while at < end {
         let Some(host_end) = accessible_host_end(at, write) else { return Some(at) };
         let stop = end.min(host_end);
-        let vm = vm_lock();
-        while at < stop {
-            if let Some(seg) = vm.segs.range(..=at).next_back().map(|(_, s)| s).filter(|s| at < s.end) {
-                if seg.state != MEM_COMMIT
-                    || seg.prot & (PAGE_GUARD | PAGE_NOACCESS) != 0
-                    || (write && !is_writable_prot(seg.prot))
-                {
-                    return Some(at);
-                }
-                at = stop.min(seg.end);
-            } else {
-                // Host-owned memory, e.g. a stack or heap buffer. Resume the
-                // guest check at the next recorded boundary, if any.
-                at = vm.segs.range(at + 1..stop).next().map_or(stop, |(&next, _)| next);
-            }
+        if let Some(blocked) = vm_lock().denied_byte(at, stop, write, false) {
+            return Some(blocked);
         }
+        at = stop;
     }
     None
 }
@@ -3156,9 +4576,769 @@ pub unsafe extern "win64" fn IsBadReadPtr(lp: *const c_void, ucb: usize) -> BOOL
     inaccessible(lp as usize, ucb, false).is_some() as BOOL
 }
 
+// Wine 12.0-rc2 dlls/kernel32/virtual.c, Copyright 1997 Alexandre Julliard,
+// LGPL-2.1-or-later. Even IsBadCodePtr asks if one byte can be read.
+pub unsafe extern "win64" fn IsBadCodePtr(code: LPCVOID) -> BOOL {
+    IsBadReadPtr(code, 1)
+}
+
+pub unsafe extern "win64" fn IsBadHugeReadPtr(ptr: LPCVOID, size: usize) -> BOOL {
+    IsBadReadPtr(ptr, size)
+}
+
+pub unsafe extern "win64" fn IsBadHugeWritePtr(ptr: LPVOID, size: usize) -> BOOL {
+    IsBadWritePtr(ptr, size)
+}
+
+/// Copy the readable prefix into `dst`, stopping at the next 4 KiB guest
+/// page boundary. A short read can be resumed at the next byte. Return
+/// zero if nothing could be read. If a guard sibling blocks the entire
+/// host page, hold the reservation while using an isolated read-only alias.
+pub(crate) fn string_page_prefix(addr: usize, dst: &mut [u8]) -> usize {
+    if addr == 0 || addr > isize::MAX as usize || dst.is_empty() {
+        return 0;
+    }
+    let room = dst.len().min(PAGE - (addr & (PAGE - 1)));
+    let dst = &mut dst[..room];
+    let direct = inaccessible(addr, dst.len(), false).map_or(dst.len(), |stop| stop - addr);
+    if direct != 0 {
+        return if crate::crash::safe_read(addr as u64, &mut dst[..direct]) { direct } else { 0 };
+    }
+    if HOST_PAGE <= PAGE {
+        return 0;
+    }
+    let hp = addr & !(HOST_PAGE - 1);
+    let vm = vm_lock();
+    if vm.alloc_containing(addr).is_none() || !vm.has_protected_subpage(hp, None) {
+        return 0;
+    }
+    let Some((_, seg)) = vm.segs.range(..=addr).next_back() else { return 0 };
+    if addr >= seg.end || seg.state != MEM_COMMIT || seg.prot & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+        return 0;
+    }
+    let bytes = dst.len().min(seg.end - addr);
+    if unsafe { copy_from_restricted_hpage_via_alias(hp, addr - hp, &mut dst[..bytes]) }.is_err() {
+        return 0;
+    }
+    bytes
+}
+
+// Probe and snapshot from the same bytes. IsBadStringPtr accepts a readable
+// unterminated prefix, while consumers of a NUL-terminated string require the
+// terminator. A probe passes no output and never allocates.
+fn scan_string<const WIDTH: usize>(
+    mut addr: usize,
+    mut remaining: usize,
+    mut output: Option<&mut Vec<u8>>,
+) -> Result<bool, u32> {
+    if !matches!(WIDTH, 1 | 2 | 4) {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    if addr == 0 {
+        return Err(err::ERROR_NOACCESS);
+    }
+    let mut page = [0u8; PAGE];
+    while remaining != 0 {
+        // Keep the multiplication bounded even for UINT_PTR_MAX. Avoid
+        // looking into a later page when this one contains a terminator.
+        let room = PAGE - (addr & (PAGE - 1));
+        let units = remaining.min((room / WIDTH).max(1));
+        let bytes = units * WIDTH;
+        let mut prefix = string_page_prefix(addr, &mut page[..bytes]);
+        if prefix != 0 && prefix < WIDTH {
+            // An unaligned WCHAR or DWORD may straddle the guest page.
+            // Even a zero prefix needs the rest of the unit before we
+            // can decide that it is a terminator.
+            let next = addr.checked_add(prefix).ok_or(err::ERROR_NOACCESS)?;
+            prefix += string_page_prefix(next, &mut page[prefix..WIDTH]);
+        }
+        let readable = prefix - prefix % WIDTH;
+        if readable == 0 {
+            return Err(err::ERROR_NOACCESS);
+        }
+        let nul = page[..readable].chunks_exact(WIDTH).position(|unit| unit == [0; WIDTH]);
+        if let Some(dst) = output.as_deref_mut() {
+            let used = nul.map_or(readable, |index| index * WIDTH);
+            dst.try_reserve(used).map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
+            dst.extend_from_slice(&page[..used]);
+        }
+        if nul.is_some() {
+            return Ok(true);
+        }
+        addr = addr.checked_add(readable).ok_or(err::ERROR_NOACCESS)?;
+        remaining -= readable / WIDTH;
+    }
+    Ok(false)
+}
+
+/// Read an ANSI string (WIDTH=1), UTF-16 string (WIDTH=2), or DWORD list
+/// (WIDTH=4) at any guest alignment. The limit counts units including the
+/// required zero terminator. Return the original bytes excluding it.
+pub(crate) fn read_terminated_bytes<const WIDTH: usize>(
+    addr: usize,
+    max_units: usize,
+) -> Result<Vec<u8>, u32> {
+    let mut bytes = Vec::new();
+    if scan_string::<WIDTH>(addr, max_units, Some(&mut bytes))? {
+        Ok(bytes)
+    } else {
+        Err(err::ERROR_INSUFFICIENT_BUFFER)
+    }
+}
+
+/// Decode a checked snapshot with the runtime's read_ansi_z/read_wide_z
+/// loss policy. Callers requiring a specific code page use the bytes above.
+pub(crate) fn read_terminated_text(addr: usize, wide: bool, max_units: usize) -> Result<String, u32> {
+    let bytes = if wide {
+        read_terminated_bytes::<2>(addr, max_units)?
+    } else {
+        match String::from_utf8(read_terminated_bytes::<1>(addr, max_units)?) {
+            Ok(text) => return Ok(text),
+            Err(e) => e.into_bytes(),
+        }
+    };
+    // A single code unit emits at most three UTF-8 bytes, including
+    // U+FFFD. A valid surrogate pair consumes two units for four bytes.
+    let units = if wide { bytes.len() / 2 } else { bytes.len() };
+    let mut text = String::new();
+    let capacity = units.checked_mul(3).ok_or(err::ERROR_NOT_ENOUGH_MEMORY)?;
+    text.try_reserve_exact(capacity).map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
+    if wide {
+        let words = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        for ch in char::decode_utf16(words) {
+            text.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+    } else {
+        for chunk in bytes.utf8_chunks() {
+            text.push_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+    }
+    Ok(text)
+}
+
+pub unsafe extern "win64" fn IsBadStringPtrA(ptr: LPCSTR, max: usize) -> BOOL {
+    scan_string::<1>(ptr as usize, max, None).is_err() as BOOL
+}
+
+pub unsafe extern "win64" fn IsBadStringPtrW(ptr: LPCWSTR, max: usize) -> BOOL {
+    scan_string::<2>(ptr as usize, max, None).is_err() as BOOL
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_filters_resident_and_unbacked_pages_and_coalesces_adjacent_requests() {
+        let states = [0, 1, 0x80, 0x80 | 0x20, 0, 0x81, 0].map(|s| s as libc::c_char);
+        let mut requests = Vec::new();
+        assert!(prefetch_residency(0, &states, |addr, len| {
+            requests.push((addr, len));
+            true
+        }));
+        assert_eq!(requests, [(0, HOST_PAGE), (3 * HOST_PAGE, 2 * HOST_PAGE), (6 * HOST_PAGE, HOST_PAGE)]);
+        assert!(!prefetch_residency(0, &states, |_, _| false));
+        assert!(prefetch_residency(0, &states[1..3], |_, _| unreachable!()));
+    }
+
+    #[test]
+    fn prefetch_validates_unaligned_entries_before_advising_local_guest_views() {
+        use crate::handles::CURRENT_PROCESS;
+        unsafe {
+            let mut bytes = [0xceu8; 34];
+            let entries = bytes.as_mut_ptr().add(1).cast::<[usize; 2]>();
+            let call = |count| PrefetchVirtualMemory(CURRENT_PROCESS, count, entries.cast(), 0);
+            assert_eq!(call(0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(call(usize::MAX), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(PrefetchVirtualMemory(CURRENT_PROCESS, 1, NULL, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+            assert_eq!(PrefetchVirtualMemory(NULL, 1, entries.cast(), 0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(PrefetchVirtualMemory(CURRENT_PROCESS, 1, entries.cast(), 1), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            entries.write_unaligned([0, PAGE]);
+            assert_eq!(call(1), TRUE); // Unmapped ranges are advisory misses.
+            entries.add(1).write_unaligned([usize::MAX - 4, 16]);
+            assert_eq!(call(2), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            let base = virtual_alloc(0, 2 * HOST_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+            let guard = base + HOST_PAGE;
+            let mut old = 0;
+            assert_eq!(VirtualProtect(guard as LPVOID, HOST_PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old), TRUE);
+            entries.write_unaligned([base + 7, 2 * HOST_PAGE - 7]);
+            entries.add(1).write_unaligned([base, 0]);
+            assert_eq!(call(2), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            entries.add(1).write_unaligned([guard, HOST_PAGE]);
+            crate::teb::set_last_error(0x1234);
+            assert_eq!(call(2), TRUE);
+            assert_eq!(crate::teb::last_error(), 0x1234);
+            assert_eq!(query(guard).unwrap().protect, PAGE_READWRITE | PAGE_GUARD);
+            assert_eq!((bytes[0], bytes[33]), (0xce, 0xce));
+            assert_eq!(VirtualFree(base as LPVOID, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn working_set_image_noaccess_retains_only_the_shared_bit() {
+        unsafe {
+            // A read-only, anonymous mapping models how the loader registers
+            // a PE header. No executable mappings are needed for this check.
+            let image = libc::mmap(
+                NULL, HOST_PAGE, libc::PROT_READ, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0,
+            );
+            assert_ne!(image, libc::MAP_FAILED);
+            let base = image as usize;
+            assert_eq!(image.cast::<u8>().read_volatile(), 0);
+            assert_eq!(working_set_attributes(base), 0);
+            register_image(base, HOST_PAGE, &[]);
+            assert_eq!(working_set_attributes(base + 9), 0x8003 | (PAGE_READONLY as usize) << 4);
+            let mut old = 0;
+            assert_eq!(VirtualProtect(image, HOST_PAGE, PAGE_NOACCESS, &mut old), TRUE);
+            assert_eq!(old, PAGE_READONLY);
+            assert_eq!(working_set_attributes(base), 0x8000);
+            unregister_mapped_view(base, HOST_PAGE);
+            assert_eq!(libc::munmap(image, HOST_PAGE), 0);
+        }
+    }
+
+    #[test]
+    fn guest_region_snapshot_matches_virtual_query_and_outlives_the_views() {
+        unsafe {
+            let h = HOST_PAGE;
+            let raw = libc::mmap(NULL, 6 * h, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
+            assert_ne!(raw, libc::MAP_FAILED);
+            let base = raw as usize;
+            let neighbor = base + 5 * h;
+            let end = neighbor + h;
+            let guard = PAGE_READWRITE | PAGE_GUARD;
+            // Two adjacent registrations have the same final/initial
+            // protection but must remain distinct allocation records.
+            register_image(base, 5 * h, &[
+                (base, base + h, PAGE_READONLY),
+                (base + h, base + 2 * h, PAGE_READONLY),
+                (base + 3 * h, base + 4 * h, guard),
+            ]);
+            vm_lock().set_range(base + 2 * h, base + 3 * h, MEM_RESERVE, 0);
+            register_image(neighbor, h, &[]);
+            assert_eq!(working_set_attributes(base) & 1, 0);
+            let captured: Vec<_> = snapshot_guest_regions().into_iter()
+                .filter(|info| (base..end).contains(&info.base_address))
+                .collect();
+            assert_eq!(captured.len(), 5);
+            for record in &captured {
+                let current = query(record.base_address).unwrap();
+                assert_eq!(record.base_address, current.base_address);
+                assert_eq!(record.allocation_base, current.allocation_base);
+                assert_eq!(record.region_size, current.region_size);
+                assert_eq!(record.state, current.state);
+                assert_eq!(record.protect, current.protect);
+                assert_eq!(record.ty, MEM_IMAGE);
+            }
+            assert_eq!(query(base + PAGE).unwrap().region_size, 2 * h - PAGE);
+            assert_eq!(working_set_attributes(base) & 1, 0);
+            unregister_mapped_view(base, 5 * h);
+            unregister_mapped_view(neighbor, h);
+            assert_eq!(libc::munmap(raw, 6 * h), 0);
+            assert_eq!(captured[0].region_size, 2 * h);
+            assert_eq!(captured[1].state, MEM_RESERVE);
+            assert_eq!(captured[1].protect, 0);
+            assert_eq!(captured[2].protect, guard);
+            assert_eq!(captured[3].allocation_base, base);
+            assert_eq!(captured[4].allocation_base, neighbor);
+        }
+    }
+
+    #[test]
+    fn short_mapped_views_report_the_final_guest_page_and_remove_it_on_unmap() {
+        unsafe {
+            let raw = libc::mmap(NULL, 4090, libc::PROT_READ, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
+            assert_ne!(raw, libc::MAP_FAILED);
+            let base = raw as usize;
+            register_mapped_view(base, 4090, PAGE_READONLY);
+            let info = query(base + 4089).unwrap();
+            assert_eq!(info.allocation_base, base);
+            assert_eq!(info.base_address, base);
+            assert_eq!(info.region_size, PAGE);
+            assert_eq!(info.state, MEM_COMMIT);
+            assert_eq!(info.protect, PAGE_READONLY);
+            assert_eq!(info.ty, MEM_MAPPED);
+            let mut native = [0usize; 4];
+            assert_eq!(query_virtual_memory_details(
+                raw, 3, native.as_mut_ptr().cast(), std::mem::size_of_val(&native), std::ptr::null_mut(),
+            ), 0);
+            assert_eq!(native[2], PAGE);
+            assert_eq!(
+                registered_view_pair(base, base + PAGE - 1),
+                [Some((base, MEM_MAPPED)); 2],
+            );
+            assert_eq!(registered_view_pair(0, usize::MAX), [None, None]);
+            unregister_mapped_view(base, 4090);
+            let vm = vm_lock();
+            assert!(vm.alloc_containing(base + PAGE - 1).is_none());
+            assert!(vm.segs.range(base..base + PAGE).next().is_none());
+            drop(vm);
+            assert_eq!(libc::munmap(raw, 4090), 0);
+        }
+    }
+
+    #[test]
+    fn working_set_snapshot_tracks_guest_pages_across_host_batches_and_skips_gaps() {
+        unsafe {
+            // Only the first and final host pages have been touched. The
+            // mapped extent is long enough to cross a residency query batch.
+            let bytes = 1024 * 1024 + 5 * HOST_PAGE;
+            let raw = libc::mmap(
+                NULL, bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0,
+            );
+            assert_ne!(raw, libc::MAP_FAILED);
+            let base = raw as usize;
+            raw.cast::<u8>().write_volatile(0x5a);
+            raw.cast::<u8>().add(bytes - 1).write_volatile(0x6c);
+            register_image(base, bytes, &[]);
+            {
+                let mut vm = vm_lock();
+                // Split at an unaligned section boundary. An empty committed
+                // interval has no pages, even if its host page is resident.
+                vm.set_range(base + 3, base + 2 * PAGE, MEM_COMMIT, PAGE_READWRITE);
+                vm.set_range(base + 2 * PAGE, base + 3 * PAGE, MEM_RESERVE, 0);
+                vm.set_range(base + 2 * PAGE, base + 2 * PAGE, MEM_COMMIT, PAGE_READWRITE);
+                vm.set_range(base + 3 * PAGE, base + 4 * PAGE, MEM_COMMIT, PAGE_NOACCESS);
+                vm.set_range(base + 4 * PAGE, base + 5 * PAGE, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
+            }
+            assert_eq!(
+                registered_view_pair(base + 1, base + 4 * PAGE + 1),
+                [Some((base, MEM_IMAGE)); 2],
+            );
+            let mut pages = Vec::new();
+            visit_working_set(|address, flags| {
+                if address >= base && address < base + bytes {
+                    pages.push((address, flags));
+                }
+            }).unwrap();
+            let expected: Vec<_> = (base..base + bytes).step_by(PAGE)
+                .map(|address| (address, working_set_attributes(address)))
+                .filter(|(_, flags)| flags & 1 != 0)
+                .collect();
+            assert_eq!(pages, expected);
+            assert_eq!(pages.first().unwrap().0, base);
+            assert_eq!(pages.last().unwrap().0, base + bytes - PAGE);
+            assert!(pages.iter().all(|(addr, _)| !(base + 2 * PAGE..base + 5 * PAGE).contains(addr)));
+            assert_eq!(vm_lock().segs[&(base + 4 * PAGE)].prot, PAGE_READWRITE | PAGE_GUARD);
+            unregister_mapped_view(base, bytes);
+            assert_eq!(libc::munmap(raw, bytes), 0);
+        }
+    }
+
+    #[test]
+    fn native_flush_limits_unaligned_ranges_to_registered_shared_views() {
+        use crate::kernel32::file::{CreateFileMappingW, FlushViewOfFile, MapViewOfFile, UnmapViewOfFile};
+        use crate::kernel32::threads::CloseHandle;
+        use crate::ntdll::{STATUS_ACCESS_VIOLATION, STATUS_INVALID_PARAMETER};
+        unsafe {
+            let len = 2 * HOST_PAGE;
+            let file = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, len as u32, std::ptr::null());
+            assert!(!file.is_null());
+            let shared = MapViewOfFile(file, 2, 0, 0, 0).cast::<u8>(); // FILE_MAP_WRITE
+            assert!(!shared.is_null());
+            shared.add(HOST_PAGE).write_volatile(0x36);
+            let mut args = [0xadu8; 18];
+            let addr = args.as_mut_ptr().add(1).cast::<LPCVOID>();
+            let size = args.as_mut_ptr().add(9).cast::<usize>();
+            addr.write_unaligned(shared.add(HOST_PAGE + 5).cast());
+            size.write_unaligned(0);
+            assert_eq!(nt_flush_virtual_memory(std::ptr::null_mut(), size), STATUS_ACCESS_VIOLATION);
+            assert_eq!(nt_flush_virtual_memory(addr, size), 0);
+            assert_eq!(addr.read_unaligned() as usize, shared as usize + HOST_PAGE);
+            assert_eq!(size.read_unaligned(), len);
+            assert_eq!(nt_flush_virtual_memory(addr, size), STATUS_INVALID_PARAMETER);
+            assert_eq!((args[0], args[17]), (0xad, 0xad));
+            assert_eq!(FlushViewOfFile(shared.add(HOST_PAGE - 1).cast(), 2), TRUE);
+            assert_eq!(FlushViewOfFile(shared.add(HOST_PAGE).cast(), usize::MAX), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            let copy = MapViewOfFile(file, 1, 0, 0, 0).cast::<u8>(); // FILE_MAP_COPY
+            assert!(!copy.is_null());
+            copy.add(HOST_PAGE).write_volatile(0x74);
+            addr.write_unaligned(copy.cast());
+            assert_eq!(nt_flush_virtual_memory(addr, size) as u32, 0xc000_0088);
+            assert_eq!(FlushViewOfFile(copy.cast(), len), TRUE);
+            assert_eq!(shared.add(HOST_PAGE).read_volatile(), 0x36);
+            assert_eq!(UnmapViewOfFile(copy.cast()), TRUE);
+            assert_eq!(UnmapViewOfFile(shared.cast()), TRUE);
+            assert_eq!(FlushViewOfFile(shared.cast(), 0), FALSE);
+            assert_eq!(CloseHandle(file), TRUE);
+        }
+    }
+
+    #[test]
+    fn working_set_shared_file_copies_become_private_on_write() {
+        use crate::kernel32::file::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile};
+        use crate::kernel32::threads::CloseHandle;
+        unsafe {
+            let mapping = CreateFileMappingW(
+                INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, HOST_PAGE as u32, std::ptr::null(),
+            );
+            assert!(!mapping.is_null());
+            const FILE_MAP_WRITE: u32 = 2;
+            const FILE_MAP_COPY: u32 = 1;
+            let shared = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0).cast::<u8>();
+            assert!(!shared.is_null());
+            let mut range = [shared as usize + 3, HOST_PAGE - 3];
+            assert_eq!(PrefetchVirtualMemory(crate::handles::CURRENT_PROCESS, 1, range.as_mut_ptr().cast(), 0), TRUE);
+            shared.write_volatile(0x64);
+            let copy = MapViewOfFile(mapping, FILE_MAP_COPY, 0, 0, 0).cast::<u8>();
+            assert!(!copy.is_null());
+            assert_eq!(copy.read_volatile(), 0x64);
+            let shared_flags = 0x8003 | (PAGE_READWRITE as usize) << 4;
+            let copy_flags = 1 | (PAGE_WRITECOPY as usize) << 4;
+            assert_eq!(working_set_attributes(shared as usize), shared_flags);
+            assert_eq!(working_set_attributes(copy as usize), 0x8002 | copy_flags);
+            copy.write_volatile(0xab);
+            assert_eq!(shared.read_volatile(), 0x64);
+            assert_eq!(working_set_attributes(copy as usize), copy_flags);
+            assert_eq!(working_set_attributes(shared as usize), shared_flags);
+            let mut seen = [0; 2];
+            visit_working_set(|addr, flags| {
+                if addr == shared as usize {
+                    seen[0] = flags;
+                } else if addr == copy as usize {
+                    seen[1] = flags;
+                }
+            }).unwrap();
+            assert_eq!(seen, [shared_flags, copy_flags]);
+
+            const FILE_MAP_READ: u32 = 4;
+            let read = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+            assert!(!read.is_null());
+            let mut previous = 0xabcd;
+            for denied in [PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READ] {
+                assert_eq!(VirtualProtect(read, HOST_PAGE, denied, &mut previous), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(previous, 0xabcd);
+                assert_eq!(query(read as usize).unwrap().protect, PAGE_READONLY);
+            }
+            assert_eq!(VirtualProtect(shared.cast(), HOST_PAGE, PAGE_WRITECOPY, &mut previous), FALSE);
+            assert_eq!(VirtualProtect(copy.cast(), HOST_PAGE, PAGE_READWRITE, &mut previous), FALSE);
+            assert_eq!(previous, 0xabcd);
+            for (ptr, original) in [(shared, PAGE_READWRITE), (copy, PAGE_WRITECOPY)] {
+                assert_eq!(VirtualProtect(ptr.cast(), HOST_PAGE, PAGE_READONLY, &mut previous), TRUE);
+                assert_eq!(previous, original);
+                assert_eq!(VirtualProtect(ptr.cast(), HOST_PAGE, original, &mut previous), TRUE);
+                assert_eq!(previous, PAGE_READONLY);
+            }
+            copy.write_volatile(0xcd);
+            assert_eq!(shared.read_volatile(), 0x64);
+            assert_eq!(UnmapViewOfFile(read), TRUE);
+            assert_eq!(UnmapViewOfFile(copy.cast()), TRUE);
+            assert_eq!(UnmapViewOfFile(shared.cast()), TRUE);
+            assert_eq!(CloseHandle(mapping), TRUE);
+        }
+    }
+
+    #[test]
+    fn notification_and_heap_records_preserve_inaccessible_siblings() {
+        use crate::kernel32::threads::{CloseHandle, CreateEventW};
+        unsafe {
+            let event = CreateEventW(NULL, FALSE, TRUE, std::ptr::null());
+            let heap = HeapCreate(0, 0, 0);
+            assert!(!event.is_null() && !heap.is_null());
+            let item = HeapAlloc(heap, 0, 37);
+            assert!(!item.is_null());
+            let p = virtual_alloc(0, HOST_PAGE * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+            let bytes = p as *mut u8;
+            std::ptr::write_bytes(bytes, 0xa7, 96);
+            bytes.add(9).cast::<u32>().write_unaligned(40);
+            let mut old = 0;
+            let guard = bytes.add(PAGE);
+            assert_eq!(VirtualProtect(guard.cast(), PAGE, PAGE_NOACCESS, &mut old), TRUE);
+            assert_eq!(QueryMemoryResourceNotification(event, guard.cast()), FALSE);
+            assert_eq!(QueryMemoryResourceNotification(event, bytes.add(1).cast()), TRUE);
+            assert_eq!(HeapSummary(heap, 0, bytes.add(9).cast()), TRUE);
+            let mut result = [0; 96];
+            assert!(read_guest_io_bytes(bytes, &mut result).is_ok());
+            assert_eq!(i32::from_ne_bytes(result[1..5].try_into().unwrap()), TRUE);
+            assert_eq!(usize::from_ne_bytes(result[17..25].try_into().unwrap()), 37);
+            assert_eq!(&result[13..17], &[0xa7; 4]);
+            assert_eq!((result[0], result[5], result[49]), (0xa7, 0xa7, 0xa7));
+            assert_eq!(query(guard as usize).unwrap().protect, PAGE_NOACCESS);
+            assert_eq!(HeapFree(heap, 0, item), TRUE);
+            assert_eq!(HeapDestroy(heap), TRUE);
+            assert_eq!(CloseHandle(event), TRUE);
+            virtual_free(p, 0, MEM_RELEASE).unwrap();
+        }
+    }
+
+    #[test]
+    fn memory_notification_polls_events_without_blocking_and_preserves_bad_outputs() {
+        use crate::kernel32::threads::{CloseHandle, CreateEventW, SetEvent};
+        unsafe {
+            let event = CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+            assert!(!event.is_null());
+            let mut buf = [0xacu8; 6];
+            let state = buf.as_mut_ptr().add(1).cast::<BOOL>();
+            assert_eq!(QueryMemoryResourceNotification(NULL, state), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(buf, [0xac; 6]);
+            assert_eq!(QueryMemoryResourceNotification(event, state), TRUE);
+            assert_eq!(state.read_unaligned(), FALSE);
+            assert_eq!(SetEvent(event), TRUE);
+            assert_eq!(QueryMemoryResourceNotification(event, std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            crate::teb::set_last_error(0x5544);
+            assert_eq!(QueryMemoryResourceNotification(event, state), TRUE);
+            assert_eq!(state.read_unaligned(), TRUE);
+            assert_eq!(crate::teb::last_error(), 0x5544);
+            assert_eq!(QueryMemoryResourceNotification(event, state), TRUE);
+            assert_eq!(state.read_unaligned(), FALSE);
+            assert_eq!((buf[0], buf[5]), (0xac, 0xac));
+            assert_eq!(CloseHandle(event), TRUE);
+            assert_eq!(QueryMemoryResourceNotification(event, state), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn bad_pointer_variants_respect_width_limits_terminators_and_guards() {
+        unsafe {
+            assert_eq!(IsBadCodePtr(std::ptr::null()), TRUE);
+            assert_eq!(IsBadHugeReadPtr(std::ptr::null(), 0), FALSE);
+            assert_eq!(IsBadHugeWritePtr(std::ptr::null_mut(), 0), FALSE);
+            assert_eq!(IsBadHugeReadPtr((usize::MAX - 1) as LPCVOID, 3), TRUE);
+            assert_eq!(IsBadStringPtrA(std::ptr::null(), 0), TRUE);
+            assert_eq!(IsBadStringPtrW(std::ptr::null(), 0), TRUE);
+            assert_eq!(IsBadStringPtrW(usize::MAX as LPCWSTR, 1), TRUE);
+
+            let base = virtual_alloc(0, 3 * HOST_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+            let ro = base + HOST_PAGE;
+            let guard = ro + HOST_PAGE;
+            let mut old = 0;
+            std::ptr::write_bytes(base as *mut u8, b'!', 2 * HOST_PAGE);
+            // UTF-16 NUL at an odd address across a readable page boundary.
+            ((ro - 1) as *mut u16).write_unaligned(0);
+            assert_eq!(VirtualProtect(ro as LPVOID, HOST_PAGE, PAGE_READONLY, &mut old), TRUE);
+            assert_eq!(VirtualProtect(guard as LPVOID, HOST_PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old), TRUE);
+            crate::teb::set_last_error(0x6789);
+            assert_eq!(IsBadCodePtr(ro as LPCVOID), FALSE);
+            assert_eq!(IsBadCodePtr(guard as LPCVOID), TRUE);
+            assert_eq!(IsBadHugeReadPtr((ro - 1) as LPCVOID, 2), FALSE);
+            assert_eq!(IsBadHugeWritePtr((ro - 1) as LPVOID, 2), TRUE);
+            assert_eq!(IsBadStringPtrA((ro - 8) as LPCSTR, usize::MAX), FALSE);
+            assert_eq!(IsBadStringPtrW((ro - 7) as LPCWSTR, usize::MAX), FALSE);
+            assert_eq!(IsBadStringPtrW((guard - 3) as LPCWSTR, 1), FALSE);
+            assert_eq!(IsBadStringPtrW((guard - 3) as LPCWSTR, 2), TRUE);
+            assert_eq!(IsBadStringPtrA((guard - 3) as LPCSTR, 3), FALSE);
+            assert_eq!(IsBadStringPtrA((guard - 3) as LPCSTR, 4), TRUE);
+            assert_eq!(IsBadStringPtrA(guard as LPCSTR, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), 0x6789);
+            assert_ne!(query(guard).unwrap().protect & PAGE_GUARD, 0);
+            assert_eq!(VirtualFree(base as LPVOID, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn staged_io_does_not_authorize_an_unaligned_denied_section_suffix() {
+        if HOST_PAGE == PAGE {
+            return;
+        }
+        unsafe {
+            let mapping = libc::mmap(
+                NULL, HOST_PAGE, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0,
+            );
+            assert_ne!(mapping, libc::MAP_FAILED);
+            let base = mapping as usize;
+            register_image(base, HOST_PAGE, &[
+                (base, base + 17, PAGE_READWRITE),
+                (base + 17, base + 32, PAGE_NOACCESS),
+                (base + 32, base + PAGE, PAGE_READONLY),
+            ]);
+            let mut old = 0;
+            let guard = base + PAGE;
+            let guarded = PAGE_READWRITE | PAGE_GUARD;
+            assert_eq!(VirtualProtect(guard as LPVOID, PAGE, guarded, &mut old), TRUE);
+            for write in [false, true] {
+                assert!(guest_io_accessible(base + 3, 14, write));
+                assert!(!guest_io_accessible(base + 3, 15, write));
+                assert!(!guest_io_accessible(base + 17, 1, write));
+            }
+            assert!(guest_io_accessible(base + 32, 1, false));
+            assert!(!guest_io_accessible(base + 32, 1, true));
+            let ptr = (base + 3) as *mut u8;
+            let mut bytes = [0xabu8; 15];
+            assert_eq!(read_guest_io_bytes(ptr, &mut bytes), Err(libc::EFAULT));
+            assert_eq!(bytes, [0xab; 15]);
+            assert_eq!(write_guest_io_bytes(ptr, &[0x35; 14]), Ok(()));
+            assert_eq!(write_guest_io_bytes(ptr, &[0x67; 15]), Err(libc::EFAULT));
+            assert_eq!(write_guest_io_bytes((base + 32) as *mut u8, &[0x91]), Err(libc::EFAULT));
+            assert_eq!(read_guest_io_bytes(ptr, &mut bytes[..14]), Ok(()));
+            assert_eq!(&bytes[..14], &[0x35; 14]);
+            assert_eq!(bytes[14], 0xab);
+            assert_eq!(query(guard).unwrap().protect, guarded);
+            unregister_mapped_view(base, HOST_PAGE);
+            assert_eq!(libc::munmap(mapping, HOST_PAGE), 0);
+        }
+    }
+
+    #[test]
+    fn terminated_snapshots_handle_odd_split_units_guards_and_lossy_decoding() {
+        unsafe {
+            let base = virtual_alloc(0, 8 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+            std::ptr::write_bytes(base as *mut u8, 0x5a, 8 * PAGE);
+            let split = base + PAGE - 1;
+            let guard = base + 2 * PAGE;
+            let empty = base + 4 * PAGE - 1;
+            let words = [0xd834u16, 0xdd1e, 0xdc01, 0];
+            for (i, w) in words.iter().enumerate() {
+                ((split + 2 * i) as *mut u16).write_unaligned(*w);
+            }
+            (empty as *mut u16).write_unaligned(0);
+            let ansi = [b'A', 0xf0, 0x90, b'B', 0xff, 0];
+            std::ptr::copy_nonoverlapping(ansi.as_ptr(), base as *mut u8, ansi.len());
+            let mut previous = 0;
+            let guarded = PAGE_READWRITE | PAGE_GUARD;
+            assert_eq!(VirtualProtect(guard as LPVOID, PAGE, guarded, &mut previous), TRUE);
+            let too_short = err::ERROR_INSUFFICIENT_BUFFER;
+            let denied = err::ERROR_NOACCESS;
+
+            assert_eq!(read_terminated_bytes::<2>(empty, 1), Ok(vec![]));
+            assert_eq!(read_terminated_bytes::<2>(empty, 0), Err(too_short));
+            assert_eq!(read_terminated_bytes::<1>(empty, 1), Ok(vec![]));
+            assert_eq!(read_terminated_bytes::<2>(split, 3), Err(too_short));
+            assert_eq!(read_terminated_bytes::<2>(split, 4), Ok(vec![0x34, 0xd8, 0x1e, 0xdd, 1, 0xdc]));
+            assert_eq!(read_terminated_text(split, true, usize::MAX).unwrap(), String::from_utf16_lossy(&words[..3]));
+            assert_eq!(read_terminated_text(base, false, ansi.len()).unwrap(), String::from_utf8_lossy(&ansi[..5]));
+            assert_eq!(read_terminated_bytes::<1>(base, 5), Err(too_short));
+            assert_eq!(read_terminated_bytes::<2>(guard - 5, 2), Err(too_short));
+            assert_eq!(read_terminated_bytes::<2>(guard - 5, 3), Err(denied));
+            assert_eq!(read_terminated_bytes::<1>(guard - 2, 2), Err(too_short));
+            assert_eq!(read_terminated_bytes::<1>(guard - 2, 3), Err(denied));
+            assert_eq!(read_terminated_bytes::<1>(0, 1), Err(denied));
+            assert_eq!(read_terminated_bytes::<2>(usize::MAX, usize::MAX), Err(denied));
+            assert_eq!(read_terminated_bytes::<3>(empty, 1), Err(err::ERROR_INVALID_PARAMETER));
+            assert_eq!(query(guard).unwrap().protect, guarded);
+            assert_eq!(VirtualFree(base as LPVOID, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn terminated_integer_lists_require_a_complete_zero_unit_at_each_page_split() {
+        unsafe {
+            let p = virtual_alloc(0, 8 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+            let guard = p + 7 * PAGE;
+            let value = 0xff00_0051u32;
+            for n in 1..4 {
+                let item = p + n * PAGE - n;
+                let term = p + (n + 3) * PAGE - n;
+                (item as *mut u32).write_unaligned(value);
+                ((term - 4) as *mut u32).write_unaligned(value);
+            }
+            let mut old = 0;
+            let guarded = PAGE_GUARD | PAGE_READWRITE;
+            assert_eq!(VirtualProtect(guard as LPVOID, PAGE, guarded, &mut old), TRUE);
+            for n in 1..4 {
+                let item = p + n * PAGE - n;
+                let term = p + (n + 3) * PAGE - n;
+                let short = err::ERROR_INSUFFICIENT_BUFFER;
+                assert_eq!(read_terminated_bytes::<4>(item, 1), Err(short));
+                assert_eq!(read_terminated_bytes::<4>(item, 2), Ok(value.to_le_bytes().to_vec()));
+                assert_eq!(read_terminated_bytes::<4>(term - 4, 2), Ok(value.to_le_bytes().to_vec()));
+                assert_eq!(read_terminated_bytes::<4>(term, 1), Ok(vec![]));
+                assert_eq!(read_terminated_bytes::<4>(guard - n, 1), Err(err::ERROR_NOACCESS));
+            }
+            assert_eq!(read_terminated_bytes::<4>(guard - 4, usize::MAX), Ok(vec![]));
+            assert_eq!(query(guard).unwrap().protect, guarded);
+            virtual_free(p, 0, MEM_RELEASE).unwrap();
+        }
+    }
+
+    #[test]
+    fn string_probe_reads_only_accessible_guest_subpages_of_a_protected_host_page() {
+        if HOST_PAGE == PAGE {
+            return;
+        }
+        unsafe {
+            let base = virtual_alloc(0, HOST_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+            let guard = base + PAGE;
+            let mut old = 0;
+            std::ptr::write_bytes(base as *mut u8, 0x4c, HOST_PAGE);
+            ((guard - 3) as *mut u16).write_unaligned(0);
+            ((guard + PAGE) as *mut u8).write(0);
+            assert_eq!(VirtualProtect(guard as LPVOID, PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old), TRUE);
+            let mut prefix = [0xac; 16];
+            assert_eq!(string_page_prefix(guard - 3, &mut prefix), 3);
+            assert_eq!(&prefix[..4], &[0, 0, 0x4c, 0xac]);
+            assert_eq!(string_page_prefix(guard, &mut prefix), 0);
+            assert_eq!(string_page_prefix(usize::MAX, &mut prefix), 0);
+            assert_eq!(string_page_prefix(base, &mut []), 0);
+            assert_eq!(IsBadStringPtrA(base as LPCSTR, usize::MAX), FALSE);
+            assert_eq!(IsBadStringPtrW((base + 1) as LPCWSTR, usize::MAX), FALSE);
+            assert_eq!(IsBadStringPtrA((guard - 1) as LPCSTR, 1), FALSE);
+            assert_eq!(IsBadStringPtrA((guard - 1) as LPCSTR, 2), TRUE);
+            assert_eq!(IsBadStringPtrW((guard - 1) as LPCWSTR, 1), TRUE);
+            assert_eq!(IsBadStringPtrA((guard + PAGE) as LPCSTR, 1), FALSE);
+            assert_eq!(query(guard).unwrap().protect, PAGE_READWRITE | PAGE_GUARD);
+            assert_eq!(accessible_host_end(base, false), None);
+            assert_eq!(working_set_attributes(base), 1 | (PAGE_READWRITE as usize) << 4);
+            assert_eq!(working_set_attributes(guard), 0);
+            assert_eq!(working_set_attributes(guard + PAGE), 1 | (PAGE_READWRITE as usize) << 4);
+            assert_eq!(query(guard).unwrap().protect, PAGE_READWRITE | PAGE_GUARD);
+            assert_eq!(VirtualFree(base as LPVOID, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn memory_entry_points_are_registered_with_their_guest_signatures() {
+        let code: unsafe extern "win64" fn(LPCVOID) -> BOOL = IsBadCodePtr;
+        let read: unsafe extern "win64" fn(LPCVOID, usize) -> BOOL = IsBadHugeReadPtr;
+        let write: unsafe extern "win64" fn(LPVOID, usize) -> BOOL = IsBadHugeWritePtr;
+        let ansi: unsafe extern "win64" fn(LPCSTR, usize) -> BOOL = IsBadStringPtrA;
+        let wide: unsafe extern "win64" fn(LPCWSTR, usize) -> BOOL = IsBadStringPtrW;
+        for (name, ptr) in [
+            ("IsBadCodePtr", code as *const ()),
+            ("IsBadHugeReadPtr", read as *const ()),
+            ("IsBadHugeWritePtr", write as *const ()),
+            ("IsBadStringPtrA", ansi as *const ()),
+            ("IsBadStringPtrW", wide as *const ()),
+        ] {
+            assert_eq!(crate::lookup("kernel32.dll", name), Some(ptr), "{name}");
+        }
+        let init: unsafe extern "win64" fn(LPVOID, u32, *mut *mut u8, *mut u32) -> BOOL = InitializeContext;
+        let init2: unsafe extern "win64" fn(LPVOID, u32, *mut *mut u8, *mut u32, u64) -> BOOL = InitializeContext2;
+        let copy: unsafe extern "win64" fn(*mut u8, u32, *mut u8) -> BOOL = CopyContext;
+        let locate: unsafe extern "win64" fn(*mut u8, u32, *mut u32) -> LPVOID = LocateXStateFeature;
+        let set_mask: unsafe extern "win64" fn(*mut u8, u64) -> BOOL = SetXStateFeaturesMask;
+        let summary: unsafe extern "win64" fn(HANDLE, u32, LPVOID) -> BOOL = HeapSummary;
+        let prefetch: unsafe extern "win64" fn(HANDLE, usize, LPVOID, u32) -> BOOL = PrefetchVirtualMemory;
+        let query: unsafe extern "win64" fn(HANDLE, *mut BOOL) -> BOOL = QueryMemoryResourceNotification;
+        let heaps: unsafe extern "win64" fn(u32, *mut HANDLE) -> u32 = GetProcessHeaps;
+        let discard: unsafe extern "win64" fn(LPVOID, usize) -> u32 = DiscardVirtualMemory;
+        let reset: unsafe extern "win64" fn(LPVOID, usize) -> u32 = ResetWriteWatch;
+        let watch: unsafe extern "win64" fn(u32, LPVOID, usize, *mut LPVOID, *mut usize, *mut u32) -> u32 = GetWriteWatch;
+        for (name, ptr) in [
+            ("InitializeContext", init as *const ()),
+            ("InitializeContext2", init2 as *const ()),
+            ("CopyContext", copy as *const ()),
+            ("LocateXStateFeature", locate as *const ()),
+            ("SetXStateFeaturesMask", set_mask as *const ()),
+            ("HeapSummary", summary as *const ()),
+            ("PrefetchVirtualMemory", prefetch as *const ()),
+            ("QueryMemoryResourceNotification", query as *const ()),
+            ("GetProcessHeaps", heaps as *const ()),
+            ("DiscardVirtualMemory", discard as *const ()),
+            ("GetWriteWatch", watch as *const ()),
+            ("ResetWriteWatch", reset as *const ()),
+        ] {
+            for dll in ["kernel32.dll", "kernelbase.dll"] {
+                assert_eq!(crate::lookup(dll, name), Some(ptr), "{dll}!{name}");
+            }
+        }
+    }
 
     #[test]
     fn direct_buffer_probe_stops_at_first_denied_byte_without_consuming_guard() {
@@ -3184,6 +5364,70 @@ mod tests {
     }
 
     #[test]
+    fn native_virtual_details_preserve_prefixes_and_report_protected_image_metadata() {
+        use crate::ntdll::{
+            STATUS_ACCESS_VIOLATION, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_ADDRESS,
+            STATUS_SUCCESS,
+        };
+        unsafe {
+            let image = libc::mmap(
+                NULL, HOST_PAGE, libc::PROT_NONE, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0,
+            );
+            assert_ne!(image, libc::MAP_FAILED);
+            let base = image as usize;
+            let target = (base + 7) as LPCVOID;
+            register_image(base, HOST_PAGE, &[(base, base + HOST_PAGE, PAGE_NOACCESS)]);
+            let mut buf = [0xacu8; 50];
+            let mut side = [0xceu8; 10];
+            let out = buf.as_mut_ptr().add(1);
+            let returned = side.as_mut_ptr().add(1).cast::<usize>();
+            let details = |class, len| query_virtual_memory_details(target, class, out.cast(), len, returned);
+            for class in [3, 6] {
+                assert_eq!(details(class, 23), STATUS_INFO_LENGTH_MISMATCH);
+                assert_eq!(
+                    query_virtual_memory_details(target, class, image, 24, returned),
+                    STATUS_ACCESS_VIOLATION
+                );
+                assert_eq!(
+                    query_virtual_memory_details(target, class, out.cast(), 24, image.cast()),
+                    STATUS_ACCESS_VIOLATION
+                );
+                assert_eq!(buf, [0xac; 50]);
+                assert_eq!(side, [0xce; 10]);
+            }
+            assert_eq!(details(6, 48), STATUS_SUCCESS);
+            assert_eq!(returned.read_unaligned(), 24);
+            assert_eq!(out.cast::<[usize; 3]>().read_unaligned(), [base, HOST_PAGE, 0]);
+            assert_eq!(&buf[25..], &[0xac; 25]);
+            assert_eq!(details(3, 24), STATUS_SUCCESS);
+            assert_eq!(returned.read_unaligned(), 48);
+            assert_eq!(out.cast::<usize>().read_unaligned(), base);
+            assert_eq!(out.add(16).cast::<usize>().read_unaligned(), HOST_PAGE);
+            assert_eq!(&buf[25..], &[0xac; 25]);
+            assert_eq!(details(3, 48), STATUS_SUCCESS);
+            assert_eq!(out.add(24).cast::<usize>().read_unaligned(), 0);
+            assert_eq!(&buf[33..], &[0xac; 17]);
+            assert_eq!((buf[0], side[0], side[9]), (0xac, 0xce, 0xce));
+            unregister_mapped_view(base, HOST_PAGE);
+            assert_eq!(libc::munmap(image, HOST_PAGE), 0);
+
+            let previous = buf;
+            returned.write_unaligned(0xdead);
+            assert_eq!(
+                query_virtual_memory_details(std::ptr::null(), 3, out.cast(), 48, returned),
+                STATUS_INVALID_ADDRESS
+            );
+            assert_eq!(buf, previous);
+            assert_eq!(
+                query_virtual_memory_details(std::ptr::null(), 6, out.cast(), 48, returned),
+                STATUS_INVALID_ADDRESS
+            );
+            assert_eq!(out.cast::<[usize; 3]>().read_unaligned(), [0; 3]);
+            assert_eq!(returned.read_unaligned(), 0xdead);
+        }
+    }
+
+    #[test]
     fn virtual_region_reports_whole_reservation_and_private_commit() {
         unsafe {
             let process = crate::handles::CURRENT_PROCESS;
@@ -3199,6 +5443,13 @@ mod tests {
             let out = buf.as_mut_ptr().add(1);
             let mut size = [0xceu8; 10];
             let result = size.as_mut_ptr().add(1).cast::<usize>();
+            // A valid reservation without an image has an empty class 6 record.
+            let mut image = [usize::MAX; 3];
+            assert_eq!(
+                query_virtual_memory_details(addr, 6, image.as_mut_ptr().cast(), 24, std::ptr::null_mut()),
+                crate::ntdll::STATUS_SUCCESS
+            );
+            assert_eq!(image, [0; 3]);
             assert_eq!(
                 QueryVirtualMemoryInformation(process, addr, 0, out.cast(), 23, result),
                 FALSE
@@ -3329,6 +5580,117 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn oversized_alignment_reserves_just_the_owned_guest_extent() {
+        unsafe {
+            for alignment in [1 << 22, 1 << 26, 1 << 30] {
+                let req = MemAddressRequirements { alignment, ..Default::default() };
+                let param = MemExtendedParameter { ty_flags: 1, value: std::ptr::addr_of!(req) as u64 };
+                let result = virtual_alloc_extended(
+                    0, PAGE, MEM_RESERVE, PAGE_READWRITE, std::ptr::addr_of!(param).cast(), 1,
+                );
+                let (ptr, base, len) = result.unwrap();
+                assert_eq!(ptr, base);
+                assert_eq!(base % alignment, 0);
+                assert_eq!(len, PAGE);
+                assert_eq!(query(base).unwrap().region_size, PAGE);
+                assert_eq!(accessible_host_end(base, false), None);
+                assert_eq!(virtual_alloc(base, PAGE, MEM_COMMIT, PAGE_READWRITE), Ok(base));
+                let byte = base as *mut u8;
+                assert_eq!(byte.read_volatile(), 0);
+                byte.write_volatile(0x73);
+                assert_eq!(byte.read_volatile(), 0x73);
+                virtual_free(base, 0, MEM_RELEASE).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn extended_allocation_respects_inclusive_limits_and_never_replaces_an_occupied_page() {
+        unsafe {
+            // Leave two allocation-granularity slots between owned guards.
+            let g = GRANULARITY;
+            let outer = reserve_aligned(0, 4 * g, 2 * g).unwrap();
+            let low = outer + g;
+            let top = outer + 2 * g;
+            assert_eq!(libc::munmap(low as LPVOID, 2 * g), 0);
+            let mut req = MemAddressRequirements {
+                lowest_starting_address: low,
+                highest_ending_address: top + PAGE - 1,
+                alignment: 2 * g,
+            };
+            let mut param = MemExtendedParameter { ty_flags: 1, value: std::ptr::addr_of_mut!(req) as u64 };
+            let descriptor = std::ptr::addr_of_mut!(param).cast();
+            let flags = MEM_RESERVE | MEM_COMMIT;
+            let alloc = |base, len, mode| VirtualAlloc2(NULL, base, len, mode, PAGE_READWRITE, descriptor, 1);
+            // The only aligned slot has room for exactly one guest page.
+            assert!(alloc(NULL, 2 * PAGE, flags).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_ENOUGH_MEMORY);
+            let p = alloc(NULL, PAGE, flags | MEM_TOP_DOWN);
+            assert_eq!(p as usize, top);
+            p.cast::<u32>().write_unaligned(0x12ab_98cd);
+            assert!(alloc(NULL, PAGE, flags).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_ENOUGH_MEMORY);
+            assert!(alloc(p, PAGE, MEM_COMMIT).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(p.cast::<u32>().read_unaligned(), 0x12ab_98cd);
+
+            std::ptr::addr_of_mut!(req.alignment).write_unaligned(g);
+            let q = alloc(NULL, PAGE, flags);
+            assert_eq!(q as usize, low);
+            assert_eq!(VirtualFree(p, 0, MEM_RELEASE), TRUE);
+            assert_eq!(VirtualFree(q, 0, MEM_RELEASE), TRUE);
+            assert_eq!(libc::munmap(outer as LPVOID, g), 0);
+            assert_eq!(libc::munmap((outer + 3 * g) as LPVOID, g), 0);
+        }
+    }
+
+    #[test]
+    fn extended_inputs_are_checked_at_both_levels_and_can_use_a_readable_guard_sibling() {
+        unsafe {
+            let g = GRANULARITY;
+            let flags = MEM_RESERVE | MEM_COMMIT;
+            let base = virtual_alloc(0, 4 * PAGE, flags, PAGE_READWRITE).unwrap();
+            let req = (base + 1) as *mut MemAddressRequirements;
+            let param = (base + 65) as *mut MemExtendedParameter;
+            let guard = base + PAGE;
+            let invalid = Err(err::ERROR_INVALID_PARAMETER);
+            let denied = Err(err::ERROR_NOACCESS);
+            param.write_unaligned(MemExtendedParameter { ty_flags: 1, value: req as u64 });
+            for (low, high, align) in [
+                (g + PAGE, 0, 0), (g, g - 1, 0), (0, g, 0), (0, g - 2, 0),
+                (0, MAX_USER + PAGE, 0), (MAX_USER + 1, 0, 0), (0, 0, g / 2), (0, 0, 3 * g),
+            ] {
+                req.write_unaligned(MemAddressRequirements {
+                    lowest_starting_address: low,
+                    highest_ending_address: high,
+                    alignment: align,
+                });
+                assert_eq!(parse_extended_alignment(param.cast(), 1), invalid);
+            }
+            req.write_unaligned(MemAddressRequirements { alignment: 2 * g, ..Default::default() });
+            let mut old = 0;
+            let guarded = PAGE_READWRITE | PAGE_GUARD;
+            assert_eq!(VirtualProtect(guard as LPVOID, PAGE, guarded, &mut old), TRUE);
+            assert_eq!(parse_extended_alignment(param.cast(), 1), Ok(2 * g));
+            assert_eq!(parse_extended_alignment((guard - 1) as LPCVOID, 1), denied);
+            let mut nested = MemExtendedParameter { ty_flags: 1, value: (guard - 1) as u64 };
+            assert_eq!(parse_extended_alignment(std::ptr::addr_of!(nested).cast(), 1), denied);
+            assert_eq!(query(guard).unwrap().protect, guarded);
+            for unsupported in [0, 3, 4, 5, 6, 7, 32] {
+                nested = MemExtendedParameter { ty_flags: unsupported, value: 1 };
+                assert_eq!(parse_extended_alignment(std::ptr::addr_of!(nested).cast(), 1), invalid);
+            }
+            assert_eq!(parse_extended_alignment(usize::MAX as LPCVOID, 1), denied);
+            assert_eq!(parse_extended_alignment(usize::MAX as LPCVOID, 7), invalid);
+            assert_eq!(parse_extended_alignment(usize::MAX as LPCVOID, 0), Ok(g));
+            assert!(VirtualAlloc(NULL, PAGE, flags | 0x0040_0000 /* MEM_PHYSICAL */, PAGE_READWRITE).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(VirtualFree(base as LPVOID, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
     #[test]
     fn extended_parameters_validate_unaligned_requirements_and_duplicates() {
         unsafe {
@@ -3386,6 +5748,112 @@ mod tests {
                 parse_extended_alignment(params.cast(), 1),
                 Err(err::ERROR_INVALID_PARAMETER)
             );
+        }
+    }
+
+    #[test]
+    fn local_heap_user_info_survives_promotion_resize_and_discard() {
+        unsafe fn check_tag(data: HANDLE, expected: HANDLE) {
+            let mut user = std::ptr::null_mut();
+            let mut flags = 0;
+            assert_eq!(crate::ntdll::RtlGetUserInfoHeap(GetProcessHeap(), 0, data, &mut user, &mut flags), 1);
+            assert_eq!((user, flags), (expected, 0x200));
+            assert_eq!(LocalHandle(data), expected);
+        }
+        unsafe {
+            let fixed = LocalAlloc(LMEM_ZEROINIT, 31);
+            assert!(!fixed.is_null());
+            check_tag(fixed, fixed);
+            assert_eq!(LocalReAlloc(fixed, 17, 0), fixed);
+            check_tag(fixed, fixed);
+            let handle = GlobalReAlloc(fixed, 0, LMEM_MOVEABLE | LMEM_MODIFY);
+            assert!(!handle.is_null() && handle != fixed);
+            check_tag(fixed, handle);
+
+            let sentinel = 0x1234usize as HANDLE;
+            assert_eq!(crate::ntdll::RtlSetUserValueHeap(GetProcessHeap(), 0, fixed, sentinel), 1);
+            assert_eq!(GlobalHandle(fixed), sentinel);
+            // The mutable user value must never take ownership of a block.
+            assert_eq!(GlobalLock(handle), fixed);
+            assert_eq!(GlobalUnlock(handle), FALSE);
+            assert_eq!(GlobalReAlloc(handle, 97, LMEM_MOVEABLE | LMEM_ZEROINIT), handle);
+            let resized = GlobalLock(handle);
+            assert!(!resized.is_null());
+            check_tag(resized, handle);
+            assert_eq!(std::slice::from_raw_parts(resized.cast::<u8>(), 97), &[0; 97]);
+            assert_eq!(GlobalUnlock(handle), FALSE);
+            assert_eq!(GlobalReAlloc(handle, 0, LMEM_MOVEABLE), handle);
+            assert_eq!(LocalReAlloc(handle, 21, 0), handle);
+            let restored = LocalLock(handle);
+            check_tag(restored, handle);
+            assert_eq!(LocalUnlock(handle), FALSE);
+            assert!(LocalFree(handle).is_null());
+
+            let movable = GlobalAlloc(LMEM_MOVEABLE, 19);
+            assert!(!movable.is_null());
+            let data = GlobalLock(movable);
+            check_tag(data, movable);
+            assert_eq!(GlobalUnlock(movable), FALSE);
+            assert!(GlobalFree(movable).is_null());
+        }
+    }
+
+    #[test]
+    fn explicit_process_heap_lock_precedes_the_movable_table() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+        unsafe {
+            let process = GetProcessHeap();
+            let block = GlobalAlloc(LMEM_MOVEABLE, 29);
+            assert!(!block.is_null());
+            assert_eq!(HeapLock(process), TRUE);
+            // Same-thread operations remain recursive.
+            let data = GlobalLock(block);
+            assert!(!data.is_null());
+            assert_eq!(LocalSize(block), 29);
+            assert_eq!(LocalHandle(data), block);
+            assert_eq!(GlobalFlags(block), 1);
+            assert_eq!(GlobalUnlock(block), FALSE);
+            let (ready_tx, ready_rx) = channel();
+            let (done_tx, done_rx) = channel();
+            let raw = block as usize;
+            let worker = std::thread::spawn(move || {
+                ready_tx.send(()).unwrap();
+                done_tx.send(GlobalSize(raw as HANDLE)).unwrap();
+            });
+            let ready = ready_rx.recv_timeout(Duration::from_secs(5));
+            let blocked = done_rx.recv_timeout(Duration::from_millis(30));
+            let unlocked = HeapUnlock(process);
+            assert!(ready.is_ok());
+            assert_eq!(unlocked, TRUE);
+            assert_eq!(blocked, Err(RecvTimeoutError::Timeout));
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(29));
+            worker.join().unwrap();
+            assert!(GlobalFree(block).is_null());
+        }
+    }
+
+    #[test]
+    fn local_handle_accepts_process_blocks_and_never_frees_a_private_heap_block() {
+        unsafe {
+            let process = GetProcessHeap();
+            let ordinary = HeapAlloc(process, 0, 20);
+            assert!(!ordinary.is_null());
+            assert_eq!(GlobalHandle(ordinary), ordinary);
+            assert!(LocalFree(ordinary).is_null());
+
+            let private = HeapCreate(0, 0, 0);
+            let block = HeapAlloc(private, 0, 23);
+            assert!(!private.is_null() && !block.is_null());
+            assert!(!is_global_handle(block));
+            assert!(GlobalHandle(block).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(LocalFree(block), block);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert!(LocalReAlloc(block, 42, LMEM_MOVEABLE).is_null());
+            assert_eq!(HeapSize(private, 0, block), 23);
+            assert_eq!(HeapFree(private, 0, block), TRUE);
+            assert_eq!(HeapDestroy(private), TRUE);
         }
     }
 
@@ -3622,6 +6090,269 @@ mod tests {
     }
 
     #[test]
+    fn owned_data_reservations_require_fresh_commits_and_keep_existing_protections() {
+        unsafe {
+            let h = HOST_PAGE;
+            let invalid = err::ERROR_INVALID_PARAMETER;
+            let stale = err::ERROR_INVALID_ADDRESS;
+            assert_eq!(reserve_guest_owned(0), Err(invalid));
+            let token = reserve_guest_owned(3 * h - 1).unwrap();
+            let p = token.base();
+            assert_eq!(token.size(), 3 * h);
+            assert_eq!(query(p).unwrap().state, MEM_RESERVE);
+            assert_eq!(token.with_writable(0, 1, || true), None);
+            assert_eq!(token.commit(1, PAGE), Err(invalid));
+            assert_eq!(token.commit(0, PAGE - 1), Err(invalid));
+            assert_eq!(token.commit(3 * h, PAGE), Err(invalid));
+            assert_eq!(token.commit(h, 2 * h), Ok(()));
+            let tail = (p + 2 * h + 1) as *mut u32;
+            assert_eq!(token.with_writable(2 * h + 1, 4, || tail.write_unaligned(0x1234)), Some(()));
+            assert_eq!(token.commit(0, h + PAGE), Err(stale));
+            assert_eq!(query(p).unwrap().state, MEM_RESERVE);
+            let mut old = 0;
+            assert_eq!(VirtualProtect((p + h) as LPVOID, PAGE, PAGE_NOACCESS, &mut old), TRUE);
+            assert_eq!(token.commit(h, PAGE), Err(stale));
+            assert_eq!(query(p + h).unwrap().protect, PAGE_NOACCESS);
+            assert_eq!(token.with_writable(h, 1, || true), None);
+            assert_eq!(token.with_writable(3 * h - 1, 2, || true), None);
+            assert_eq!(token.with_writable(usize::MAX, 2, || true), None);
+            assert_eq!(tail.read_unaligned(), 0x1234);
+            release_guest_owned(token).unwrap();
+            assert_eq!(release_guest_owned(token), Err(stale));
+        }
+    }
+
+    #[test]
+    fn owned_tokens_do_not_touch_a_new_reservation_reusing_the_same_base() {
+        unsafe {
+            let len = 2 * HOST_PAGE;
+            let stale = err::ERROR_INVALID_ADDRESS;
+            let token = reserve_guest_owned(len).unwrap();
+            let p = token.base();
+            token.commit(0, len).unwrap();
+            virtual_free(p, 0, MEM_RELEASE).unwrap();
+            assert_eq!(virtual_alloc(p, len, MEM_RESERVE, PAGE_READWRITE), Ok(p));
+            assert_eq!(virtual_alloc(p, PAGE, MEM_COMMIT, PAGE_READWRITE), Ok(p));
+            let live = (p + 1) as *mut u32;
+            live.write_unaligned(0x6789);
+            assert_eq!(token.commit(HOST_PAGE, PAGE), Err(stale));
+            assert_eq!(token.with_writable(1, 4, || live.write_unaligned(0)), None);
+            assert_eq!(release_guest_owned(token), Err(stale));
+            assert_eq!(query(p + HOST_PAGE).unwrap().state, MEM_RESERVE);
+            assert_eq!(live.read_unaligned(), 0x6789);
+            virtual_free(p, 0, MEM_RELEASE).unwrap();
+
+            let partial = reserve_guest_owned(len).unwrap();
+            partial.commit(0, len).unwrap();
+            virtual_free(partial.base() + HOST_PAGE, HOST_PAGE, MEM_RELEASE).unwrap();
+            assert_eq!(release_guest_owned(partial), Err(stale));
+            assert_eq!(partial.with_writable(0, 1, || true), None);
+            virtual_free(partial.base(), 0, MEM_RELEASE).unwrap();
+        }
+    }
+
+    #[test]
+    fn private_rw_ranges_require_direct_access_to_each_original_private_span() {
+        unsafe {
+            let alloc = MEM_COMMIT | MEM_RESERVE;
+            let p = virtual_alloc(0, HOST_PAGE, alloc, PAGE_READWRITE).unwrap();
+            let src = (p + 1) as *mut u32;
+            let dst = (p + HOST_PAGE - 5) as *mut u32;
+            src.write_unaligned(0x13579bdf);
+            dst.write_unaligned(0);
+            let spans = [(src as usize, 4), (dst as usize, 4)];
+            assert_eq!(with_private_rw_ranges(&spans, || {
+                dst.write_unaligned(src.read_unaligned());
+            }), Some(()));
+            assert_eq!(dst.read_unaligned(), 0x13579bdf);
+            for invalid in [(p, 0), (p + HOST_PAGE - 1, 2), (0, 1), (usize::MAX, 2)] {
+                assert_eq!(with_private_rw_ranges(&[spans[0], invalid], || true), None);
+            }
+            assert_eq!(with_private_rw_ranges(&[], || true), None);
+
+            let mut old = 0;
+            let last = (p + HOST_PAGE - PAGE) as LPVOID;
+            assert_eq!(VirtualProtect(last, PAGE, PAGE_READONLY, &mut old), TRUE);
+            assert_eq!(with_private_rw_ranges(&spans, || true), None);
+            assert_eq!(VirtualProtect(last, PAGE, PAGE_GUARD | PAGE_READWRITE, &mut old), TRUE);
+            assert_eq!(with_private_rw_ranges(&spans[..1], || true), None);
+            assert_eq!(query(last as usize).unwrap().protect, PAGE_GUARD | PAGE_READWRITE);
+            virtual_free(p, 0, MEM_RELEASE).unwrap();
+
+            // Changing an originally read-only region to writable or dirtying
+            // a write-watched page must not make either eligible for direct I/O.
+            for (flags, prot) in [(alloc, PAGE_READONLY), (alloc | MEM_WRITE_WATCH, PAGE_READWRITE)] {
+                let p = virtual_alloc(0, HOST_PAGE, flags, prot).unwrap();
+                if prot == PAGE_READONLY {
+                    assert_eq!(VirtualProtect(p as LPVOID, HOST_PAGE, PAGE_READWRITE, &mut old), TRUE);
+                } else {
+                    assert!(write_guest_io_bytes(p as *mut u8, &[1]).is_ok());
+                }
+                assert_eq!(with_private_rw_ranges(&[(p, 1)], || true), None);
+                virtual_free(p, 0, MEM_RELEASE).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn lock_validation_never_pins_an_invalid_or_inaccessible_page() {
+        use crate::ntdll::{STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER};
+        unsafe {
+            let p = virtual_alloc(0, HOST_PAGE, MEM_RESERVE, PAGE_NOACCESS).unwrap();
+            for (address, len, flags) in [(0, 1, 1), (p, 0, 1), (usize::MAX, 2, 1), (p, 1, 0), (p, 1, 3)] {
+                assert_eq!(nt_lock_virtual_memory(address, len, flags, true), Err(STATUS_INVALID_PARAMETER));
+            }
+            assert_eq!(nt_lock_virtual_memory(p + 1, 1, 1, true), Err(STATUS_ACCESS_DENIED));
+            virtual_alloc(p, HOST_PAGE, MEM_COMMIT, PAGE_READWRITE).unwrap();
+            assert_eq!(nt_lock_virtual_memory(p + 1, HOST_PAGE, 1, true), Err(STATUS_ACCESS_DENIED));
+            assert_eq!(nt_lock_virtual_memory(p + 1, 1, 1, false), Err(STATUS_NOT_LOCKED));
+            assert_eq!(VirtualUnlock(p as LPVOID, 1), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_NOT_LOCKED);
+            let mut old = 0;
+            for prot in [PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD] {
+                assert_eq!(VirtualProtect(p as LPVOID, PAGE, prot, &mut old), TRUE);
+                assert_eq!(VirtualLock(p as LPVOID, 1), FALSE);
+                assert_eq!(query(p).unwrap().protect, prot);
+                if HOST_PAGE > PAGE {
+                    assert_eq!(nt_lock_virtual_memory(p + PAGE, 1, 1, true), Err(STATUS_ACCESS_DENIED));
+                }
+            }
+            assert!(!vm_lock().has_lock(p, p + HOST_PAGE));
+            virtual_free(p, 0, MEM_RELEASE).unwrap();
+        }
+    }
+
+    #[test]
+    fn lock_coverage_tracks_guest_owners_and_reports_only_unpinned_host_spans() {
+        // Exercise sparse windows and host siblings without pinning memory.
+        let h = HOST_PAGE;
+        let mut vm = VmState::default();
+        VmState::insert_interval(&mut vm.locked, h, h + PAGE);
+        VmState::insert_interval(&mut vm.locked, 2 * h - PAGE, 2 * h);
+        VmState::insert_interval(&mut vm.locked, 4 * h, 5 * h);
+        let wide = 1usize << 40;
+        assert_eq!(vm.unlocked_hosts(0, wide), [(5 * h, wide), (2 * h, 4 * h), (0, h)]);
+        assert!(vm.unlocked_hosts(h, 2 * h).is_empty());
+        assert_eq!(vm.locked_flag(h), 1 << 22);
+        assert_eq!(vm.locked_flag(2 * h), 0);
+        if h > PAGE {
+            VmState::remove_interval(&mut vm.locked, h, h + PAGE);
+            assert_eq!(vm.locked_flag(h), 0);
+            assert_eq!(vm.locked_flag(2 * h - PAGE), 1 << 22);
+            assert!(vm.unlocked_hosts(h, 2 * h).is_empty());
+        }
+        VmState::remove_interval(&mut vm.locked, h, 2 * h);
+        assert_eq!(vm.unlocked_hosts(0, 5 * h), [(0, 4 * h)]);
+    }
+
+    #[test]
+    fn virtual_queries_stage_unaligned_watched_results_and_keep_reserved_fields_intact() {
+        unsafe {
+            let flags = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+            let p = virtual_alloc(0, HOST_PAGE * 2, flags, PAGE_READWRITE).unwrap();
+            let bytes = p as *mut u8;
+            assert!(write_guest_io_bytes(bytes, &[0xac; 192]).is_ok());
+            assert_eq!(nt_reset_write_watch(bytes.cast(), HOST_PAGE), 0);
+            let mut old = 0;
+            let guarded = PAGE_READONLY | PAGE_GUARD;
+            assert_eq!(VirtualProtect(bytes.add(PAGE).cast(), PAGE, guarded, &mut old), TRUE);
+            assert_eq!(VirtualQuery(bytes.cast(), bytes.add(1).cast(), 48), 48);
+            assert!(vm_lock().write_watch_dirty.contains(&p));
+            let region = bytes.add(57).cast();
+            let returned = bytes.add(113).cast();
+            assert_eq!(query_virtual_memory_details(bytes.cast(), 3, region, 48, returned), 0);
+            assert_eq!(query_virtual_memory_details(bytes.cast(), 6, bytes.add(129).cast(), 24, NULL.cast()), 0);
+            let mut result = [0; 192];
+            assert!(read_guest_io_bytes(bytes, &mut result).is_ok());
+            let word = |i| usize::from_ne_bytes(result[i..i + 8].try_into().unwrap());
+            assert_eq!((word(1), word(9), word(25)), (p, p, PAGE));
+            assert_eq!((word(57), word(73), word(81), word(113)), (p, HOST_PAGE * 2, HOST_PAGE * 2, 48));
+            assert_eq!(&result[89..113], &[0xac; 24]);
+            assert_eq!(&result[129..153], &[0; 24]);
+            assert_eq!((result[0], result[49], result[128], result[153]), (0xac, 0xac, 0xac, 0xac));
+            assert_eq!(query(p + PAGE).unwrap().protect, guarded);
+            virtual_free(p, 0, MEM_RELEASE).unwrap();
+        }
+    }
+
+    #[test]
+    fn partial_release_preserves_surviving_allocations_and_marks_host_padding_free() {
+        unsafe {
+            let h = HOST_PAGE;
+            let p = virtual_alloc(0, 4 * h, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+            std::ptr::write_bytes(p as *mut u8, 0x67, 4 * h);
+            assert_eq!(free_range(p + 1, 0, MEM_RELEASE), Some((p, 4 * h)));
+            assert_eq!(free_range(p + PAGE, 0, MEM_DECOMMIT), None);
+            assert_eq!(free_range(p + PAGE - 1, 2, MEM_DECOMMIT), Some((p, 2 * PAGE)));
+            assert_eq!(free_range(p, usize::MAX, MEM_RELEASE), None);
+            assert_eq!(virtual_free_detailed(p, h, MEM_RELEASE | 0x100), Err(NtVmError::InvalidParameter));
+            if h > PAGE {
+                // A right-hand allocation cannot begin inside a live host
+                // page. The failed trim leaves both protection and data.
+                assert_eq!(virtual_free_detailed(p, PAGE, MEM_RELEASE), Err(NtVmError::ConflictingAddresses));
+                assert_eq!(query(p).unwrap().region_size, 4 * h);
+                assert_eq!((p as *const u8).read(), 0x67);
+                let mut old = 0;
+                assert_eq!(VirtualProtect((p + PAGE) as LPVOID, PAGE, PAGE_NOACCESS, &mut old), TRUE);
+            }
+            // Keep one 4 KiB left page, release through the next host
+            // boundary, then trim one complete host page from the right.
+            assert_eq!(virtual_free_detailed(p + PAGE, 2 * h - PAGE, MEM_RELEASE), Ok((p + PAGE, 2 * h - PAGE)));
+            assert_eq!(query(p).unwrap().region_size, PAGE);
+            assert_eq!(query(p + 2 * h).unwrap().allocation_base, p + 2 * h);
+            assert_eq!((p as *const u8).read(), 0x67);
+            assert_eq!(((p + 2 * h) as *const u8).read(), 0x67);
+            if h > PAGE {
+                assert_eq!(query(p + PAGE).unwrap().state, MEM_FREE);
+                assert_eq!(inaccessible(p + PAGE, 1, false), Some(p + PAGE));
+                assert_eq!(inaccessible(p + PAGE - 1, 2, true), Some(p + PAGE));
+                let mut old = 0;
+                assert_eq!(VirtualProtect((p + PAGE) as LPVOID, PAGE, PAGE_READWRITE, &mut old), FALSE);
+            }
+            virtual_free(p + 3 * h, h, MEM_RELEASE).unwrap();
+            assert_eq!(query(p + 2 * h).unwrap().region_size, h);
+            virtual_free(p + 2 * h, 0, MEM_RELEASE).unwrap();
+            virtual_free(p, 0, MEM_RELEASE).unwrap();
+        }
+    }
+
+    #[test]
+    fn decommit_two_partial_edges_zeros_only_owned_bytes_while_guards_stay_armed() {
+        if HOST_PAGE == PAGE {
+            return;
+        }
+        unsafe {
+            let p = virtual_alloc(0, 2 * HOST_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+            std::ptr::write_bytes(p as *mut u8, 0x73, 2 * HOST_PAGE);
+            let guarded = PAGE_READWRITE | PAGE_GUARD;
+            let guards = [p + PAGE, p + 2 * HOST_PAGE - PAGE];
+            let mut old = 0;
+            for addr in guards {
+                assert_eq!(VirtualProtect(addr as LPVOID, PAGE, guarded, &mut old), TRUE);
+            }
+            let lo = p + 2 * PAGE;
+            let hi = p + 2 * HOST_PAGE - 2 * PAGE;
+            virtual_free(lo, hi - lo, MEM_DECOMMIT).unwrap();
+            assert_eq!(query(lo).unwrap().state, MEM_RESERVE);
+            assert_eq!(query(hi - 1).unwrap().state, MEM_RESERVE);
+            assert_eq!(virtual_alloc(lo, hi - lo, MEM_COMMIT, PAGE_READWRITE), Ok(lo));
+            let mut snapshot = vec![0x5a; hi - lo];
+            assert!(read_guest_io_bytes(lo as *const u8, &mut snapshot).is_ok());
+            assert!(snapshot.iter().all(|&b| b == 0));
+            for addr in guards {
+                assert_eq!(query(addr).unwrap().protect, guarded);
+                assert_eq!(accessible_host_end(addr, false), None);
+            }
+            for addr in [p, hi] {
+                let mut byte = [0];
+                assert!(read_guest_io_bytes(addr as *const u8, &mut byte).is_ok());
+                assert_eq!(byte, [0x73]);
+            }
+            virtual_free(p, 0, MEM_RELEASE).unwrap();
+        }
+    }
+
+    #[test]
     fn decommit_unaligned_releases_inner_host_pages_and_preserves_neighbors() {
         unsafe {
             let p = virtual_alloc(0, 0x20000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
@@ -3643,6 +6374,76 @@ mod tests {
             assert_eq!(*(p as *const u8), 0x5A);
             assert_eq!(*((p + 0x11000) as *const u8), 0x5A);
             virtual_free(p, 0, MEM_RELEASE).unwrap();
+        }
+    }
+
+    #[test]
+    fn heap_summary_tracks_live_bytes_preserves_padding_and_rejects_unindexed_heaps() {
+        unsafe {
+            let h = HeapCreate(0, 0, 0);
+            assert!(!h.is_null());
+            let mut buf = [0xceu8; 42];
+            let summary = buf.as_mut_ptr().add(1);
+            let counts = summary.add(8).cast::<[usize; 4]>();
+            assert_eq!(HeapSummary(h, 0, std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            summary.cast::<u32>().write_unaligned(39);
+            assert_eq!(HeapSummary(h, 0, summary.cast()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            summary.cast::<u32>().write_unaligned(40);
+            assert_eq!(HeapSummary(h, 1, summary.cast()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(HeapSummary(GetProcessHeap(), 0, summary.cast()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            assert_eq!(&buf[5..], &[0xce; 37]);
+            assert_eq!(HeapSummary(h, 0, summary.cast()), TRUE);
+            assert_eq!(counts.read_unaligned(), [0; 4]);
+            let first = HeapAlloc(h, 0, 257);
+            let second = HeapAlloc(h, 0, 514);
+            assert!(!first.is_null() && !second.is_null());
+            assert_eq!(HeapSummary(h, 0, summary.cast()), TRUE);
+            let [allocated, committed, reserved, maximum] = counts.read_unaligned();
+            assert_eq!(allocated, 771);
+            assert!(committed >= allocated);
+            assert_eq!((reserved, maximum), (committed, committed));
+            assert_eq!(HeapFree(h, 0, first), TRUE);
+            let second = HeapReAlloc(h, 0, second, 768);
+            assert!(!second.is_null());
+            assert_eq!(HeapSummary(h, 0, summary.cast()), TRUE);
+            assert_eq!(counts.read_unaligned()[0], 768);
+            assert_eq!(summary.cast::<u32>().read_unaligned(), 40);
+            assert_eq!(&buf[5..9], &[0xce; 4]);
+            assert_eq!((buf[0], buf[41]), (0xce, 0xce));
+            assert_eq!(HeapDestroy(h), TRUE);
+            let before = buf;
+            assert_eq!(HeapSummary(h, 0, summary.cast()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(buf, before);
+        }
+    }
+
+    #[test]
+    fn process_heap_array_checks_the_full_output_before_writing() {
+        unsafe {
+            let before = GetProcessHeaps(0, std::ptr::null_mut());
+            let heap = HeapCreate(0, 0, 0);
+            assert!(!heap.is_null());
+            let count = GetProcessHeaps(0, std::ptr::null_mut());
+            assert_eq!(count, before + 1);
+            let mut raw = vec![0xceu8; 2 + count as usize * std::mem::size_of::<HANDLE>()];
+            let out = raw.as_mut_ptr().add(1).cast::<HANDLE>();
+            assert_eq!(GetProcessHeaps(count - 1, out), count);
+            assert!(raw.iter().all(|&byte| byte == 0xce));
+            assert_eq!(GetProcessHeaps(count, (usize::MAX - 2) as *mut HANDLE), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+            crate::teb::set_last_error(0x7654);
+            assert_eq!(GetProcessHeaps(u32::MAX, out), count);
+            assert_eq!(crate::teb::last_error(), 0x7654);
+            assert_eq!(out.read_unaligned(), GetProcessHeap());
+            assert!((1..count as usize).any(|i| out.add(i).read_unaligned() == heap));
+            assert_eq!((raw[0], *raw.last().unwrap()), (0xce, 0xce));
+            assert_eq!(HeapDestroy(heap), TRUE);
+            assert_eq!(GetProcessHeaps(0, std::ptr::null_mut()), before);
         }
     }
 
@@ -3851,6 +6652,116 @@ mod tests {
     }
 
     #[test]
+    fn private_allocations_reject_copy_on_write_without_changing_existing_protections() {
+        unsafe {
+            let flags = MEM_RESERVE | MEM_COMMIT;
+            let private = VirtualAlloc(NULL, HOST_PAGE, flags, PAGE_READWRITE);
+            assert!(!private.is_null());
+            let mut previous = 0xabcd;
+            for prot in [PAGE_WRITECOPY, PAGE_EXECUTE_WRITECOPY, PAGE_WRITECOPY | PAGE_GUARD] {
+                assert!(VirtualAlloc(NULL, HOST_PAGE, flags, prot).is_null());
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                assert!(VirtualAlloc(private, HOST_PAGE, MEM_COMMIT, prot).is_null());
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(VirtualProtect(private, HOST_PAGE, prot, &mut previous), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(previous, 0xabcd);
+                assert_eq!(query(private as usize).unwrap().protect, PAGE_READWRITE);
+            }
+            assert_eq!(VirtualFree(private, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn protection_outputs_reject_inaccessible_storage_and_stage_a_writable_sibling() {
+        unsafe {
+            let base = VirtualAlloc(NULL, 2 * HOST_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!base.is_null());
+            let p = base.cast::<u8>();
+            let out = p.add(PAGE + 1).cast::<u32>();
+            assert_eq!(VirtualProtect(base, PAGE, PAGE_READONLY, std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+            assert_eq!(VirtualProtect(base, PAGE, PAGE_READONLY, p.add(PAGE - 1).cast()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+            assert_eq!(VirtualProtect(base, PAGE, PAGE_READONLY, usize::MAX as *mut u32), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+            assert_eq!(query(base as usize).unwrap().protect, PAGE_READWRITE);
+            assert_eq!(VirtualProtect(base, PAGE, PAGE_READONLY, out), TRUE);
+            assert_eq!(out.read_unaligned(), PAGE_READWRITE);
+            let guarded = PAGE_READWRITE | PAGE_GUARD;
+            assert_eq!(VirtualProtect(base, PAGE, guarded, out), TRUE);
+            let mut bytes = [0u8; 4];
+            assert!(read_guest_io_bytes(out.cast(), &mut bytes).is_ok());
+            assert_eq!(u32::from_ne_bytes(bytes), PAGE_READONLY);
+            assert_eq!(VirtualProtect(base, PAGE, PAGE_READWRITE, p.add(1).cast()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+            assert_eq!(query(base as usize).unwrap().protect, guarded);
+            let mut old = 0;
+            assert_eq!(VirtualProtect(base, PAGE, PAGE_READWRITE, &mut old), TRUE);
+            assert_eq!(old, guarded);
+            assert_eq!(VirtualFree(base, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn write_watch_checked_native_outputs_preserve_unreported_dirty_pages() {
+        use crate::ntdll::{STATUS_ACCESS_VIOLATION, STATUS_INVALID_PARAMETER};
+        unsafe {
+            let len = 3 * HOST_PAGE;
+            let base = VirtualAlloc(NULL, len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+            assert!(!base.is_null());
+            assert_eq!(
+                registered_view_pair(base as usize, base as usize + len - 1),
+                [Some((base as usize, MEM_PRIVATE)); 2],
+            );
+            let mut raw = [0xceu8; 30];
+            let out = raw.as_mut_ptr().add(1).cast::<LPVOID>();
+            let count = raw.as_mut_ptr().add(17).cast::<usize>();
+            let granularity = raw.as_mut_ptr().add(25).cast::<u32>();
+            count.write_unaligned(0);
+            assert_eq!(GetWriteWatch(0, base, len, out, count, granularity), u32::MAX);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(nt_get_write_watch(0, base, len, std::ptr::null_mut(), count, granularity), STATUS_INVALID_PARAMETER);
+            assert_eq!(nt_get_write_watch(0, base, len, out, count, std::ptr::null_mut()), STATUS_ACCESS_VIOLATION);
+            assert_eq!(nt_reset_write_watch(base, usize::MAX), STATUS_INVALID_PARAMETER);
+            count.write_unaligned(2);
+            assert_eq!(GetWriteWatch(0, base, len, out, std::ptr::null_mut(), granularity), u32::MAX);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+            assert!(try_handle_write_watch_fault(base as usize + 3, true));
+            assert!(try_handle_write_watch_fault(base as usize + 2 * HOST_PAGE + 7, true));
+            let bad = (usize::MAX - 3) as *mut LPVOID;
+            assert_eq!(nt_get_write_watch(1, base, len, bad, count, granularity), STATUS_ACCESS_VIOLATION);
+            assert_eq!(count.read_unaligned(), 2);
+            assert_eq!(granularity.read_unaligned(), 0xcece_cece);
+
+            count.write_unaligned(1);
+            crate::teb::set_last_error(0x4321);
+            assert_eq!(nt_get_write_watch(1, base, len, out, count, granularity), 0);
+            assert_eq!(crate::teb::last_error(), 0x4321);
+            assert_eq!(out.read_unaligned(), base);
+            assert_eq!(out.add(1).cast::<usize>().read_unaligned(), usize::from_ne_bytes([0xce; 8]));
+            assert_eq!(count.read_unaligned(), 1);
+            assert_eq!(granularity.read_unaligned(), HOST_PAGE as u32);
+            assert_eq!(nt_get_write_watch(0, base, len, out, count, granularity), 0);
+            assert_eq!(out.read_unaligned() as usize, base as usize + 2 * HOST_PAGE);
+            assert_eq!(nt_reset_write_watch(base, len), 0);
+
+            // A scalar written to a clean watched page must itself count
+            // as a write. Do not issue a direct store through a trapped page.
+            let watched = base.cast::<u8>().add(HOST_PAGE + 1).cast::<u32>();
+            assert_eq!(GetWriteWatch(0, base, len, out, count, watched), 0);
+            assert_eq!(count.read_unaligned(), 0);
+            assert_eq!(watched.read_unaligned(), HOST_PAGE as u32);
+            count.write_unaligned(2);
+            assert_eq!(nt_get_write_watch(1, base, len, out, count, granularity), 0);
+            assert_eq!(count.read_unaligned(), 1);
+            assert_eq!(out.read_unaligned() as usize, base as usize + HOST_PAGE);
+            assert_eq!((raw[0], raw[29]), (0xce, 0xce));
+            assert_eq!(VirtualFree(base, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
     fn write_watch_tracks_resets_and_validates() {
         unsafe {
             // MEM_WRITE_WATCH without MEM_RESERVE fails with ERROR_INVALID_PARAMETER.
@@ -4011,6 +6922,145 @@ mod tests {
 
             assert_eq!(VirtualFree(base, 0, MEM_RELEASE), TRUE);
             assert_eq!(VirtualFree(plain, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn reset_loss_intervals_coalesce_split_and_match_individual_guest_pages() {
+        let mut vm = VmState::default();
+        let wide = 1usize << 40;
+        vm.record_reset(PAGE, wide);
+        vm.record_reset(wide, 2 * wide);
+        assert_eq!(vm.reset_discardable.len(), 1);
+        vm.clear_reset(wide, wide + PAGE);
+        assert_eq!(vm.reset_discardable.get(&PAGE), Some(&wide));
+        assert_eq!(vm.reset_discardable.get(&(wide + PAGE)), Some(&(2 * wide)));
+        vm.clear_reset(0, 2 * wide);
+        assert!(vm.reset_discardable.is_empty());
+
+        let mut model = [false; 64];
+        let mut seed = 0x51a3_8b1du32;
+        for _ in 0..512 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let lo = ((seed >> 16) % 64) as usize;
+            let hi = lo + (seed as usize % (65 - lo));
+            let marked = seed & 0x200 != 0;
+            if marked {
+                vm.record_reset(lo * PAGE, hi * PAGE);
+            } else {
+                vm.clear_reset(lo * PAGE, hi * PAGE);
+            }
+            model[lo..hi].fill(marked);
+            let mut actual = [false; 64];
+            let mut previous = None;
+            for (&start, &end) in &vm.reset_discardable {
+                assert!(start < end && previous.is_none_or(|last| last < start));
+                actual[start / PAGE..end / PAGE].fill(true);
+                previous = Some(end);
+            }
+            assert_eq!(actual, model);
+        }
+    }
+
+    #[test]
+    fn discard_uses_owned_tail_padding_and_keeps_loss_records_inside_the_allocation() {
+        unsafe {
+            for len in [PAGE, HOST_PAGE + PAGE] {
+                let base = virtual_alloc(0, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+                let tail = base + len - PAGE;
+                (base as *mut u8).write_volatile(0x6b);
+                assert_eq!(DiscardVirtualMemory(tail as LPVOID, PAGE), err::ERROR_SUCCESS);
+                if tail != base {
+                    assert_eq!((base as *const u8).read_volatile(), 0x6b);
+                }
+                {
+                    let vm = vm_lock();
+                    assert_eq!(vm.reset_discardable.get(&tail), Some(&(base + len)));
+                }
+                assert_eq!(query(tail).unwrap().state, MEM_COMMIT);
+                virtual_free(base, 0, MEM_RELEASE).unwrap();
+                assert!(!vm_lock().reset_discardable.contains_key(&tail));
+            }
+            if HOST_PAGE > PAGE {
+                let base = virtual_alloc(0, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+                (base as *mut u8).write_volatile(0x45);
+                assert_eq!(
+                    DiscardVirtualMemory((base + PAGE) as LPVOID, PAGE),
+                    err::ERROR_NOT_SUPPORTED,
+                );
+                assert_eq!((base as *const u8).read_volatile(), 0x45);
+                virtual_free(base, 0, MEM_RELEASE).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn discard_validates_the_whole_range_and_preserves_committed_protection() {
+        unsafe {
+            let len = 3 * HOST_PAGE;
+            let base = VirtualAlloc(NULL, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!base.is_null());
+            let p = base.cast::<u8>();
+            p.write_volatile(0x57);
+            p.add(2 * HOST_PAGE).write_volatile(0x8a);
+            let middle = p.add(HOST_PAGE).cast::<c_void>();
+            let mut old = 0;
+            assert_eq!(VirtualProtect(middle, HOST_PAGE, PAGE_READONLY, &mut old), TRUE);
+            assert_eq!(DiscardVirtualMemory(base, len), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(p.read_volatile(), 0x57);
+            assert_eq!(DiscardVirtualMemory(middle, len), err::ERROR_INVALID_ADDRESS);
+            assert_eq!(DiscardVirtualMemory(p.add(1).cast(), PAGE), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(DiscardVirtualMemory(base, PAGE - 1), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(DiscardVirtualMemory(NULL, PAGE), err::ERROR_INVALID_ADDRESS);
+            if HOST_PAGE > PAGE {
+                assert_eq!(DiscardVirtualMemory(base, PAGE), err::ERROR_NOT_SUPPORTED);
+            }
+            assert!(VirtualAlloc(base, len, MEM_RESET | MEM_COMMIT, PAGE_NOACCESS).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert!(VirtualAlloc(base, len, MEM_RESET | MEM_RESET_UNDO, PAGE_NOACCESS).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(VirtualProtect(middle, HOST_PAGE, PAGE_READWRITE, &mut old), TRUE);
+            crate::teb::set_last_error(0xa55a);
+            assert_eq!(DiscardVirtualMemory(middle, HOST_PAGE), err::ERROR_SUCCESS);
+            assert_eq!(crate::teb::last_error(), 0xa55a);
+            assert_eq!(p.read_volatile(), 0x57);
+            assert_eq!(p.add(2 * HOST_PAGE).read_volatile(), 0x8a);
+            let info = query(middle as usize).unwrap();
+            assert_eq!(info.state, MEM_COMMIT);
+            assert_eq!(info.protect, PAGE_READWRITE);
+            assert!(VirtualAlloc(middle, HOST_PAGE, MEM_RESET_UNDO, PAGE_NOACCESS).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_ADDRESS);
+            assert_eq!(VirtualFree(base, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn memory_reset_requires_confirmed_pagefile_origin_for_shared_views() {
+        use crate::kernel32::file::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile};
+        use crate::kernel32::threads::CloseHandle;
+        unsafe {
+            let file = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, HOST_PAGE as u32, std::ptr::null());
+            assert!(!file.is_null());
+            let view = MapViewOfFile(file, 2, 0, 0, 0);
+            assert!(!view.is_null());
+            assert_eq!(VirtualAlloc(view, HOST_PAGE, MEM_RESET, PAGE_READONLY), view);
+            assert_eq!(UnmapViewOfFile(view), TRUE);
+            assert_eq!(CloseHandle(file), TRUE);
+            assert!(!vm_lock().reset_discardable.range(..=view as usize).next_back()
+                .is_some_and(|(_, &end)| end > view as usize));
+
+            // Registration without confirmed anonymous origin must not
+            // become discardable just because no path has been recorded.
+            let external = libc::mmap(
+                NULL, HOST_PAGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0,
+            );
+            assert_ne!(external, libc::MAP_FAILED);
+            register_mapped_view(external as usize, HOST_PAGE, PAGE_READWRITE);
+            assert!(VirtualAlloc(external, HOST_PAGE, MEM_RESET, PAGE_READWRITE).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_ADDRESS);
+            assert_eq!(DiscardVirtualMemory(external, HOST_PAGE), err::ERROR_INVALID_ADDRESS);
+            unregister_mapped_view(external as usize, HOST_PAGE);
+            assert_eq!(libc::munmap(external, HOST_PAGE), 0);
         }
     }
 
@@ -4364,6 +7414,19 @@ mod tests {
             let q = std::ptr::read_unaligned(unaligned);
             assert_eq!(q.allocation_base, p as usize);
             assert_eq!(q.state, MEM_COMMIT);
+
+            // A partial output crossing into a protected page must not
+            // write a prefix or consume the guard on the second page.
+            let guard = p.cast::<u8>().add(HOST_PAGE);
+            let partial = guard.sub(mbi_sz - 1);
+            partial.write(0x78);
+            assert_eq!(VirtualProtect(guard.cast(), HOST_PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old), TRUE);
+            assert_eq!(VirtualQuery(p, partial.cast(), mbi_sz), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+            assert_eq!(partial.read(), 0x78);
+            assert_eq!(query(guard as usize).unwrap().protect, PAGE_READWRITE | PAGE_GUARD);
+            // A larger supplied capacity alone does not enlarge the write.
+            assert_eq!(VirtualQuery(p, guard.sub(mbi_sz).cast(), mbi_sz + 1), mbi_sz);
 
             // MEM_DECOMMIT exceeding allocation size must fail without corrupting neighbors.
             assert_eq!(VirtualFree(p, 0x20000, MEM_DECOMMIT), FALSE);

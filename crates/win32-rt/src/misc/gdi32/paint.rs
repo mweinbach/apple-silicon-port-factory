@@ -37,7 +37,7 @@ unsafe fn gradient_rect(dc: &DcState, bm: &BitmapData, a: Vertex, b: Vertex, ver
             let color = std::array::from_fn(|i| {
                 ((i64::from(a.color[i]) * (len - t) + i64::from(b.color[i]) * t) / len / 256) as u8
             });
-            bm.set_rgba(x, y, color);
+            dc.bounds.write_pixel(bm, x, y, dc.icm_pixel(color));
         }
     }
 }
@@ -86,7 +86,7 @@ unsafe fn gradient_triangle(dc: &DcState, bm: &BitmapData, mut v: [Vertex; 3]) {
                     / 256)
                     .clamp(0, 255) as u8
             });
-            bm.set_rgba(x, y, color);
+            dc.bounds.write_pixel(bm, x, y, dc.icm_pixel(color));
         }
     }
 }
@@ -125,6 +125,9 @@ pub unsafe extern "win64" fn GdiGradientFill(
         crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
         return FALSE;
     };
+    if !bm.valid_pixels(true) {
+        return FALSE;
+    }
     // Validate the entire mesh before touching the destination. This also
     // protects a later primitive if the caller stores its data in the DIB.
     let mut transformed = Vec::new();
@@ -345,7 +348,7 @@ pub(super) unsafe fn plot(bm: &BitmapData, dc: &DcState, x: i32, y: i32, src: [u
         return;
     }
     if dc.rop2 == 13 {
-        bm.set_rgba(x, y, src);
+        dc.bounds.write_pixel(bm, x, y, src);
         return;
     }
     let Some(mut d) = bm.get_rgba(x, y) else {
@@ -369,10 +372,23 @@ pub(super) unsafe fn plot(bm: &BitmapData, dc: &DcState, x: i32, y: i32, src: [u
         }
         d[i] = color;
     }
-    bm.set_rgba(x, y, d);
+    dc.bounds.write_pixel(bm, x, y, d);
 }
 
 pub(super) fn brush_at(dc: &DcState, brush: &BrushData, x: i32, y: i32) -> Option<[u8; 4]> {
+    if let Some(pattern) = &brush.pattern {
+        let value = pattern.pixel(dc, x, y)?;
+        return Some(
+            if matches!(
+                brush.style,
+                pattern::BS_DIBPATTERN | pattern::BS_DIBPATTERNPT
+            ) {
+                dc.icm_pixel(value)
+            } else {
+                value
+            },
+        );
+    }
     if brush.style == BS_NULL {
         return None;
     }
@@ -380,12 +396,12 @@ pub(super) fn brush_at(dc: &DcState, brush: &BrushData, x: i32, y: i32) -> Optio
         if dc.bk_mode == 1 {
             return None;
         }
-        return Some(colorref_to_rgba(dc.bk_color));
+        return Some(colorref_to_rgba(dc.icm_color(dc.bk_color)));
     }
     Some(colorref_to_rgba(brush.color))
 }
 
-unsafe fn fill_region(
+pub(super) unsafe fn fill_region(
     dc: &DcState,
     bm: &BitmapData,
     r: &RegionData,
@@ -398,7 +414,7 @@ unsafe fn fill_region(
                 if invert {
                     if dc.accepts(x, y) {
                         if let Some([r, g, b, a]) = bm.get_rgba(x, y) {
-                            bm.set_rgba(x, y, [!r, !g, !b, a]);
+                            dc.bounds.write_pixel(bm, x, y, [!r, !g, !b, a]);
                         }
                     }
                 } else if let Some(color) = brush_at(dc, brush, x, y) {
@@ -417,6 +433,9 @@ unsafe fn region_blt(hdc: usize, hrgn: usize, hbrush: Option<usize>, invert: boo
     let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
         return FALSE;
     };
+    if !bm.valid_pixels(true) {
+        return FALSE;
+    }
     let handle = hbrush.unwrap_or(dc.brush);
     if !matches!(m.get(&handle), Some(Obj::Brush(_)))
         && stock_index(handle).and_then(stock_brush).is_none()
@@ -424,8 +443,18 @@ unsafe fn region_blt(hdc: usize, hrgn: usize, hbrush: Option<usize>, invert: boo
         return FALSE;
     }
     let brush = dc.brush(&m, handle);
+    fill_logical_region(dc, bm, r, &brush, invert)
+}
+
+pub(super) unsafe fn fill_logical_region(
+    dc: &DcState,
+    bm: &BitmapData,
+    r: &RegionData,
+    brush: &BrushData,
+    invert: bool,
+) -> BOOL {
     if dc.world_to_vport.is_identity() {
-        fill_region(dc, bm, r, &brush, invert);
+        fill_region(dc, bm, r, brush, invert);
     } else {
         let figures: Vec<_> = r
             .rects
@@ -444,7 +473,7 @@ unsafe fn region_blt(hdc: usize, hrgn: usize, hbrush: Option<usize>, invert: boo
         let Some(mapped) = RegionData::contours(&figures, true, Some(bounds(bm))) else {
             return FALSE;
         };
-        fill_region(dc, bm, &mapped, &brush, invert);
+        fill_region(dc, bm, &mapped, brush, invert);
     }
     TRUE
 }
@@ -458,7 +487,7 @@ pub unsafe extern "win64" fn InvertRgn(hdc: usize, hrgn: usize) -> BOOL {
     region_blt(hdc, hrgn, None, true)
 }
 
-fn bounds(bm: &BitmapData) -> GdiRect {
+pub(super) fn bounds(bm: &BitmapData) -> GdiRect {
     GdiRect {
         left: 0,
         top: 0,
@@ -470,7 +499,14 @@ fn bounds(bm: &BitmapData) -> GdiRect {
 // Rasterize one segment, excluding its final pixel. Parametrizing by
 // the major axis clips extreme guest coordinates without iterating over
 // off-screen points and retains the original dash phase after clipping.
-unsafe fn line(dc: &DcState, bm: &BitmapData, pen: &PenData, a: POINT, b: POINT, phase: &mut i64) {
+pub(super) unsafe fn line(
+    dc: &DcState,
+    bm: &BitmapData,
+    pen: &PenData,
+    a: POINT,
+    b: POINT,
+    phase: &mut i64,
+) {
     if pen.style == PS_NULL {
         return;
     }
@@ -490,36 +526,66 @@ unsafe fn line(dc: &DcState, bm: &BitmapData, pen: &PenData, a: POINT, b: POINT,
     } else {
         ((start - limit + 1).max(0), (start + 1).min(len))
     };
-    let color = colorref_to_rgba(pen.color);
     let width = (pen.width as i64).abs().max(1);
     let extent = if steep { bm.width } else { bm.height } as i64;
     for i in first..end {
         let u = start + major.signum() * i;
         let off = (i as i128 * minor.abs() as i128 + len as i128 / 2) / len as i128;
         let v = base + minor.signum() * off as i64;
-        let pattern = *phase + i;
-        let on = match pen.style {
-            1 => pattern % 8 < 6,
-            2 => pattern % 3 == 0,
-            3 => matches!(pattern % 11, 0..=5 | 8),
-            4 => matches!(pattern % 14, 0..=5 | 8 | 11),
-            _ => true,
-        };
-        if !on && dc.bk_mode == 1 {
-            continue;
-        }
-        let c = if on {
-            color
-        } else {
-            colorref_to_rgba(dc.bk_color)
-        };
+        let on = pen.ink(*phase + i);
         let lo = v - width / 2;
         for t in lo.max(0)..(lo + width).min(extent) {
             let (x, y) = if steep { (t, u) } else { (u, t) };
-            plot(bm, dc, x as i32, y as i32, c);
+            if let Some(c) = pen.sample(dc, x as i32, y as i32, on) {
+                plot(bm, dc, x as i32, y as i32, c);
+            }
         }
     }
+    dc.bounds.line_end(dc, bm, b);
     *phase = phase.wrapping_add(len);
+}
+
+/// Prepare the stroke before committing any fill. A geometric pen covers a
+/// region, so subtract its footprint to avoid applying XOR twice at joints.
+pub(super) unsafe fn paint_figures(
+    dc: &DcState,
+    bm: &BitmapData,
+    pen: Option<&PenData>,
+    figures: &[Vec<POINT>],
+    closed: impl Fn(usize) -> bool,
+    fill: Option<(&BrushData, RegionData)>,
+) -> BOOL {
+    if let Some(pen) = pen.filter(|p| p.geometric()) {
+        let Some(stroke) = path::stroke_region(dc, bm, pen, figures, closed) else {
+            return FALSE;
+        };
+        if let Some((brush, region)) = fill {
+            let Some(interior) = RegionData::subtract(&region, &stroke) else {
+                return FALSE;
+            };
+            fill_region(dc, bm, &interior, brush, false);
+        }
+        let Some(ext) = &pen.extended else {
+            return FALSE;
+        };
+        fill_region(dc, bm, &stroke, &ext.brush, false);
+        return TRUE;
+    }
+    if let Some((brush, region)) = fill {
+        fill_region(dc, bm, &region, brush, false);
+    }
+    if let Some(pen) = pen.filter(|p| p.style != PS_NULL) {
+        for (i, figure) in figures.iter().enumerate() {
+            let mut phase = 0;
+            for pts in figure.windows(2) {
+                line(dc, bm, pen, pts[0], pts[1], &mut phase);
+            }
+            if closed(i) && figure.len() > 1 {
+                line(dc, bm, pen, figure[figure.len() - 1], figure[0], &mut phase);
+            }
+        }
+    }
+    TRUE
 }
 
 unsafe fn draw_figures(
@@ -530,12 +596,20 @@ unsafe fn draw_figures(
     update: bool,
 ) -> BOOL {
     let mut m = objs().lock().unwrap();
+    if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
+        if dc.recording() {
+            return dc.path_figures(&figures, closed, from_current, false);
+        }
+    }
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
         return FALSE;
     };
     let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
         return FALSE;
     };
+    if !bm.valid_pixels(true) {
+        return FALSE;
+    }
     let pen = dc.pen(&m);
     let Some(last) = figures.last().and_then(|p| p.last()).copied() else {
         return FALSE;
@@ -548,24 +622,18 @@ unsafe fn draw_figures(
             *p = dc.device_point(*p);
         }
     }
-    if closed {
-        let brush = dc.brush(&m, dc.brush);
-        if brush.style != BS_NULL {
-            let Some(r) = RegionData::contours(&figures, dc.poly_fill == 2, Some(bounds(bm)))
-            else {
-                return FALSE;
-            };
-            fill_region(dc, bm, &r, &brush, false);
-        }
-    }
-    for figure in &figures {
-        let mut phase = 0;
-        for pts in figure.windows(2) {
-            line(dc, bm, &pen, pts[0], pts[1], &mut phase);
-        }
-        if closed {
-            line(dc, bm, &pen, *figure.last().unwrap(), figure[0], &mut phase);
-        }
+    let brush = dc.brush(&m, dc.brush);
+    let fill = if closed && brush.style != BS_NULL {
+        let Some(region) = RegionData::contours(&figures, dc.poly_fill == 2, Some(bounds(bm)))
+        else {
+            return FALSE;
+        };
+        Some((&brush, region))
+    } else {
+        None
+    };
+    if paint_figures(dc, bm, Some(&pen), &figures, |_| closed, fill) == FALSE {
+        return FALSE;
     }
     if update {
         if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
@@ -626,7 +694,7 @@ pub unsafe extern "win64" fn PolyPolygon(
     draw_figures(hdc, figures, true, false, false)
 }
 
-fn cubic(points: &mut Vec<POINT>, v: [[f64; 2]; 4], depth: u32) -> bool {
+pub(super) fn cubic(points: &mut Vec<POINT>, v: [[f64; 2]; 4], depth: u32) -> bool {
     let [a, b, c, d] = v;
     let bend = |u: [f64; 2], v: [f64; 2], w: [f64; 2]| {
         (u[0] - 2.0 * v[0] + w[0])
@@ -656,6 +724,21 @@ unsafe fn bezier(hdc: usize, points: *const POINT, count: u32, from_current: boo
     if n < 3 + offset || n > MAX_POINTS || (n - offset) % 3 != 0 || !guest_buffer(points, n, false)
     {
         return FALSE;
+    }
+    {
+        let mut m = objs().lock().unwrap();
+        if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
+            if dc.recording() {
+                let mut control = Vec::new();
+                if control.try_reserve_exact(n).is_err() {
+                    return FALSE;
+                }
+                for i in 0..n {
+                    control.push(points.add(i).read_unaligned());
+                }
+                return dc.path_figures(&[control], false, from_current, true);
+            }
+        }
     }
     let mut first = POINT::default();
     if GetCurrentPositionEx(hdc, &mut first) == FALSE {

@@ -91,6 +91,23 @@ pub(in super::super) fn destroy(key: usize) {
 }
 
 impl Table {
+    fn check_output<T>(&self, slot: *mut T) -> Result<()> {
+        // A query can relocate both exposed arrays. Checking the slot's
+        // mapping before growth alone could authorize a stale write.
+        // Also keep outputs out of the public header and bucket heads.
+        let start = slot as usize;
+        let end = start.checked_add(size_of::<T>()).ok_or(INVALID_ARG)?;
+        let overlaps = |addr: usize, bytes: usize| start < addr + bytes && addr < end;
+        if overlaps(self.header.as_ref() as *const Header as usize, size_of::<Header>())
+            || overlaps(self.pointers.as_ptr() as usize, std::mem::size_of_val(self.pointers.as_slice()))
+            || overlaps(self.states.as_ptr() as usize, self.states.len())
+            || overlaps(self.buckets.as_ptr() as usize, std::mem::size_of_val(self.buckets.as_slice()))
+        {
+            return Err(INVALID_ARG);
+        }
+        Ok(())
+    }
+
     fn ensure(&mut self, id: u32) -> Result<()> {
         let old = self.pointers.len();
         if (id as usize) < old {
@@ -154,13 +171,17 @@ pub(in super::super) unsafe fn query_pointer(key: usize, pointer: usize, phase: 
     if !super::super::writable_slot(out) {
         return Err(INVALID_ARG);
     }
-    if pointer == 0 {
-        out.write_unaligned(0);
-        return Ok(1);
-    }
     let (id, seen) = {
         let mut tables = crate::thread::defer_lock(&TABLES);
+        if pointer == 0 {
+            if let Some(table) = tables.get(&key) {
+                table.check_output(out)?;
+            }
+            out.write_unaligned(0);
+            return Ok(1);
+        }
         let table = tables.get_mut(&key).ok_or(INVALID_ARG)?;
+        table.check_output(out)?;
         if let Some(&index) = table.lookup.get(&pointer) {
             let entry = &mut table.entries[index];
             (entry.id, mark(&mut entry.state, phase))
@@ -189,6 +210,7 @@ pub(in super::super) unsafe fn query_id(key: usize, id: u32, phase: u8, out: *mu
     let (pointer, seen) = {
         let mut tables = crate::thread::defer_lock(&TABLES);
         let table = tables.get_mut(&key).ok_or(INVALID_ARG)?;
+        table.check_output(out)?;
         table.ensure(id)?;
         table.header.next_id = table.header.next_id.max(id + 1);
         (table.pointers[id as usize], mark(&mut table.states[id as usize], phase))

@@ -19,8 +19,118 @@ use std::sync::{Mutex, OnceLock};
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+mod callbacks;
+mod function_entry;
+pub use function_entry::{
+    SymRegisterFunctionEntryCallback64 as SymRegisterFunctionEntryCallback,
+    SymRegisterFunctionEntryCallback64,
+};
+// @exports SymRegisterFunctionEntryCallback SymRegisterFunctionEntryCallback64
+use callbacks::{cancel_symbol_search, Registration};
+pub use callbacks::{
+    SymEnumProcesses, SymRegisterCallback64, SymRegisterCallback64 as SymRegisterCallback,
+    SymRegisterCallbackW64,
+};
+// @exports SymEnumProcesses SymRegisterCallback SymRegisterCallback64 SymRegisterCallbackW64
+mod file_index;
+mod home_local;
+pub use home_local::{
+    SymGetHomeDirectory, SymGetHomeDirectoryW, SymGetSymbolFile, SymGetSymbolFileW,
+    SymSetHomeDirectory, SymSetHomeDirectoryW, SymSrvIsStore, SymSrvIsStoreW,
+};
+// @exports SymGetHomeDirectory SymGetHomeDirectoryW SymGetSymbolFile SymGetSymbolFileW SymSetHomeDirectory
+// @exports SymSetHomeDirectoryW SymSrvIsStore SymSrvIsStoreW
+mod offsets;
+pub use offsets::SymGetFileLineOffsets64;
+// @exports SymGetFileLineOffsets64
+pub(crate) mod paths_local;
+mod inline_sites;
+pub use inline_sites::{SymAddrIncludeInlineTrace, SymCompareInlineTrace, SymQueryInlineTrace};
+// @exports SymAddrIncludeInlineTrace SymCompareInlineTrace SymQueryInlineTrace
+mod type_info;
+pub use type_info::{
+    SymEnumTypes, SymEnumTypesW, SymEnumTypesByName, SymEnumTypesByNameW,
+    SymGetTypeFromName, SymGetTypeFromNameW, SymGetTypeInfo, SymGetTypeInfoEx,
+};
+// @exports SymEnumTypes SymEnumTypesW SymEnumTypesByName SymEnumTypesByNameW
+// @exports SymGetTypeFromName SymGetTypeFromNameW SymGetTypeInfo SymGetTypeInfoEx
+mod source_tokens;
+pub use source_tokens::{
+    SymAddSourceStream, SymAddSourceStreamA, SymAddSourceStreamW, SymEnumSourceFileTokens,
+    SymGetSourceFile, SymGetSourceFileW, SymGetSourceFileFromToken, SymGetSourceFileFromTokenW,
+    SymGetSourceFileToken, SymGetSourceFileTokenW, SymGetSourceVarFromToken,
+    SymGetSourceVarFromTokenW,
+};
+// @exports SymAddSourceStream SymAddSourceStreamA SymAddSourceStreamW SymEnumSourceFileTokens
+// @exports SymGetSourceFile SymGetSourceFileW SymGetSourceFileFromToken SymGetSourceFileFromTokenW
+// @exports SymGetSourceFileToken SymGetSourceFileTokenW SymGetSourceVarFromToken SymGetSourceVarFromTokenW
+mod source_lines;
+pub use source_lines::{
+    SymEnumLines, SymEnumLinesW, SymEnumSourceFiles, SymEnumSourceFilesW, SymEnumSourceLines,
+    SymEnumSourceLinesW, SymGetLineFromInlineContext, SymGetLineFromInlineContextW,
+    SymGetLineFromName64, SymGetLineFromName64 as SymGetLineFromName, SymGetLineFromNameW64,
+    SymGetLineNext64, SymGetLineNext64 as SymGetLineNext, SymGetLineNextW64,
+    SymGetLinePrev64, SymGetLinePrev64 as SymGetLinePrev, SymGetLinePrevW64,
+};
+// @exports SymEnumLines SymEnumLinesW SymEnumSourceFiles SymEnumSourceFilesW
+// @exports SymEnumSourceLines SymEnumSourceLinesW SymGetLineFromInlineContext SymGetLineFromInlineContextW
+// @exports SymGetLineFromName SymGetLineFromName64 SymGetLineFromNameW64
+// @exports SymGetLineNext SymGetLineNext64 SymGetLineNextW64 SymGetLinePrev SymGetLinePrev64 SymGetLinePrevW64
+pub use file_index::{
+    SymSrvGetFileIndexes, SymSrvGetFileIndexesW, SymSrvGetFileIndexInfo, SymSrvGetFileIndexInfoW,
+    SymSrvGetFileIndexString, SymSrvGetFileIndexStringW,
+};
+pub use paths_local::{
+    EnumDirTree, EnumDirTreeW, FindDebugInfoFile, FindDebugInfoFileEx, FindDebugInfoFileExW,
+    FindExecutableImage, FindExecutableImageEx, FindExecutableImageExW, FindFileInPath,
+    FindFileInSearchPath, MakeSureDirectoryPathExists, SearchTreeForFile, SearchTreeForFileW,
+    SymFindDebugInfoFile, SymFindDebugInfoFileW, SymFindExecutableImage, SymFindExecutableImageW,
+    SymFindFileInPath, SymFindFileInPathW,
+};
+// @exports SymSrvGetFileIndexes SymSrvGetFileIndexesW SymSrvGetFileIndexInfo SymSrvGetFileIndexInfoW
+// @exports SymSrvGetFileIndexString SymSrvGetFileIndexStringW
+// @exports EnumDirTree EnumDirTreeW FindDebugInfoFile FindDebugInfoFileEx FindDebugInfoFileExW
+// @exports FindExecutableImage FindExecutableImageEx FindExecutableImageExW FindFileInPath
+// @exports FindFileInSearchPath MakeSureDirectoryPathExists SearchTreeForFile SearchTreeForFileW
+// @exports SymFindDebugInfoFile SymFindDebugInfoFileW SymFindExecutableImage SymFindExecutableImageW
+// @exports SymFindFileInPath SymFindFileInPathW
+mod module_file;
+pub use module_file::{SymLoadModuleEx, SymLoadModuleExW};
+// @exports SymLoadModuleEx SymLoadModuleExW
+mod supplement;
+pub use supplement::{
+    SymSrvDeltaName, SymSrvDeltaNameW, SymSrvGetSupplement, SymSrvGetSupplementW,
+};
+// @exports SymSrvDeltaName SymSrvDeltaNameW SymSrvGetSupplement SymSrvGetSupplementW
+mod symbols;
+pub use symbols::{
+    SymAddSymbol, SymAddSymbolW, SymDeleteSymbol, SymDeleteSymbolW, SymEnumSymbols,
+    SymEnumSymbolsForAddr, SymEnumSymbolsForAddrW, SymEnumSymbolsW,
+    SymEnumerateSymbols64, SymEnumerateSymbols64 as SymEnumerateSymbols,
+    SymEnumerateSymbolsW64, SymEnumerateSymbolsW64 as SymEnumerateSymbolsW,
+    SymFromIndex, SymFromIndexW, SymFromInlineContext, SymFromInlineContextW,
+    SymFromName, SymFromNameW, SymGetSymFromName64, SymGetSymFromName64 as SymGetSymFromName,
+    SymGetSymNext64, SymGetSymNext64 as SymGetSymNext, SymGetSymPrev64, SymGetSymPrev64 as SymGetSymPrev,
+    SymGetScope, SymGetScopeW, SymSetContext, SymSetScopeFromAddr, SymSetScopeFromIndex,
+    SymSetScopeFromInlineContext,
+    SymNext, SymNextW, SymPrev, SymPrevW, SymSearch, SymSearchW,
+};
+// @exports SymAddSymbol SymAddSymbolW SymDeleteSymbol SymDeleteSymbolW
+// @exports SymEnumSymbols SymEnumSymbolsForAddr SymEnumSymbolsForAddrW SymEnumSymbolsW
+// @exports SymEnumerateSymbols SymEnumerateSymbols64 SymEnumerateSymbolsW SymEnumerateSymbolsW64
+// @exports SymFromIndex SymFromIndexW SymFromInlineContext SymFromInlineContextW
+// @exports SymFromName SymFromNameW SymGetSymFromName SymGetSymFromName64
+// @exports SymGetSymNext SymGetSymNext64 SymGetSymPrev SymGetSymPrev64
+// @exports SymGetScope SymGetScopeW SymSetContext SymSetScopeFromAddr SymSetScopeFromIndex
+// @exports SymSetScopeFromInlineContext
+// @exports SymNext SymNextW SymPrev SymPrevW SymSearch SymSearchW
 mod images;
 mod matching;
+mod undname;
+pub use undname::{
+    SymUnDName64, SymUnDName64 as SymUnDName, UnDecorateSymbolName, UnDecorateSymbolNameW,
+};
+// @exports SymUnDName SymUnDName64 UnDecorateSymbolName UnDecorateSymbolNameW
 pub(crate) use images::image_directory_data;
 pub use images::{
     ExtensionApiVersion, GetTimestampForLoadedLibrary, ImageDirectoryEntryToData,
@@ -43,6 +153,7 @@ pub use self::{
     EnumerateLoadedModules64 as EnumerateLoadedModules, EnumerateLoadedModules64 as EnumerateLoadedModulesEx,
     EnumerateLoadedModulesW64 as EnumerateLoadedModulesExW, StackWalk64 as StackWalk,
     SymFunctionTableAccess64 as SymFunctionTableAccess, SymGetLineFromAddr64 as SymGetLineFromAddr,
+    SymGetLineFromAddrW64 as SymGetLineFromAddrW,
     SymGetModuleBase64 as SymGetModuleBase, SymGetModuleInfo64 as SymGetModuleInfo,
     SymGetModuleInfoW64 as SymGetModuleInfoW, SymGetSymFromAddr64 as SymGetSymFromAddr,
     SymLoadModule64 as SymLoadModule, SymEnumerateModules64 as SymEnumerateModules,
@@ -51,6 +162,7 @@ pub use self::{
 // @exports EnumerateLoadedModules EnumerateLoadedModulesEx EnumerateLoadedModulesExW StackWalk
 // @exports SymFunctionTableAccess SymGetLineFromAddr SymGetModuleBase SymGetModuleInfo
 // @exports SymGetModuleInfoW SymGetSymFromAddr SymLoadModule SymEnumerateModules SymUnloadModule
+// @exports SymGetLineFromAddrW
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_INVALID_ADDRESS: u32 = 487;
@@ -62,11 +174,18 @@ static OPTIONS: AtomicU32 = AtomicU32::new(0);
 #[derive(Clone, Debug)]
 struct PdbLineEntry {
     rva: u32,
+    end_rva: u32,
     line: u32,
     file_idx: usize,
+    obj_idx: usize,
+    block_idx: usize,
 }
 
 struct PdbLineCache {
+    inline: inline_sites::Table,
+    types: Option<type_info::TypeTable>,
+    objects: Vec<String>,
+    key_base: usize,
     /// Cached NUL-terminated ANSI & UTF-16 file paths kept at stable heap addresses
     /// for the lifetime of the `SymState` entry (`IMAGEHLP_LINE64::FileName` pointers).
     ansi_files: Vec<Box<[u8]>>,
@@ -84,10 +203,32 @@ struct SymModule {
 
 #[derive(Default)]
 struct SymState {
+    scope: Option<symbols::Scope>,
+    registration: Option<Registration>,
+    function_provider: Option<std::sync::Arc<function_entry::Provider>>,
+    records: HashMap<u64, symbols::Store>,
+    last_index: u32,
     search_path: String,
     modules: Vec<SymModule>,
     /// Per-module identity -> parsed PDB line info (`None` = searched and not found).
-    pdb_lines: HashMap<SymModule, Option<PdbLineCache>>,
+    pdb_lines: HashMap<SymModule, Option<std::sync::Arc<PdbLineCache>>>,
+}
+
+impl SymState {
+    fn line_cache(&mut self, module: &SymModule) -> Option<std::sync::Arc<PdbLineCache>> {
+        if let Some(store) = self.records.get_mut(&module.base) {
+            store.resolve();
+            // The address of a virtual or file-backed module is a logical
+            // base only. Its bytes need not exist in guest memory.
+            if store.offline() {
+                return self.pdb_lines.get(module).cloned().flatten();
+            }
+        }
+        self.pdb_lines
+            .entry(module.clone())
+            .or_insert_with(|| load_pdb_for_module(module, &self.search_path).map(std::sync::Arc::new))
+            .clone()
+    }
 }
 
 fn sym_table() -> &'static Mutex<HashMap<usize, SymState>> {
@@ -102,6 +243,7 @@ fn proc_key(process: HANDLE) -> usize {
 /// Returns the new option mask (as Windows does).
 pub unsafe extern "win64" fn SymSetOptions(opts: u32) -> u32 {
     OPTIONS.store(opts, Ordering::Relaxed);
+    callbacks::options_changed(opts);
     opts
 }
 
@@ -225,6 +367,11 @@ fn init_sym_state(process: HANDLE, search_path: Option<String>, invade: bool) ->
         Vec::new()
     };
     let st = SymState {
+        scope: None,
+        records: HashMap::new(),
+        last_index: 0,
+        registration: None,
+        function_provider: None,
         search_path: search_path.unwrap_or_else(default_symbol_path),
         modules,
         pdb_lines: HashMap::new(),
@@ -268,6 +415,10 @@ pub unsafe extern "win64" fn SymUnloadModule64(process: HANDLE, address: u64) ->
     };
     let module = state.modules.remove(index);
     state.pdb_lines.remove(&module);
+    if state.scope.is_some_and(|scope| scope.base == module.base) {
+        state.scope = None;
+    }
+    state.records.remove(&module.base);
     TRUE
 }
 
@@ -381,6 +532,10 @@ pub unsafe extern "win64" fn SymLoadModule64(
     st.modules.retain(|m| m.base != base);
     // Invalidate any cached PDB lines (or negative lookup) previously stored for this base address.
     st.pdb_lines.retain(|m, _| m.base != base);
+    if st.scope.is_some_and(|scope| scope.base == base) {
+        st.scope = None;
+    }
+    st.records.remove(&base);
     st.modules.push(SymModule {
         base,
         size: size_of_dll,
@@ -430,7 +585,8 @@ pub unsafe extern "win64" fn SymGetModuleInfo64(
         return FALSE;
     };
     let cb = std::ptr::read_unaligned(module_info as *const u32) as usize;
-    if cb < 584 {
+    let cb = cb.min(1680);
+    if cb < 584 || crate::kernel32::memory::inaccessible(module_info as usize, cb, true).is_some() {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -446,6 +602,7 @@ pub unsafe extern "win64" fn SymGetModuleInfo64(
     copy_ascii(module_info.add(36), 32, &m.module_name);
     copy_ascii(module_info.add(68), 256, &m.image_name);
     copy_ascii(module_info.add(324), 256, &m.image_name);
+    symbols::module_fields(process, &m, module_info, cb, false);
     TRUE
 }
 
@@ -463,7 +620,8 @@ pub unsafe extern "win64" fn SymGetModuleInfoW64(
         return FALSE;
     };
     let cb = std::ptr::read_unaligned(module_info as *const u32) as usize;
-    if cb < 1124 {
+    let cb = cb.min(3264);
+    if cb < 1124 || crate::kernel32::memory::inaccessible(module_info as usize, cb, true).is_some() {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -474,6 +632,7 @@ pub unsafe extern "win64" fn SymGetModuleInfoW64(
     crate::strings::write_wide_z(module_info.add(36) as *mut u16, 32, &m.module_name);
     crate::strings::write_wide_z(module_info.add(100) as *mut u16, 256, &m.image_name);
     crate::strings::write_wide_z(module_info.add(612) as *mut u16, 256, &m.image_name);
+    symbols::module_fields(process, &m, module_info, cb, true);
     TRUE
 }
 
@@ -494,6 +653,9 @@ pub unsafe extern "win64" fn SymFromAddr(
     displacement: *mut u64,
     symbol: *mut u8,
 ) -> BOOL {
+    if let Some(result) = symbols::by_address(process, addr, displacement, symbol, symbols::Layout::Ansi) {
+        return result;
+    }
     if symbol.is_null() {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -524,6 +686,9 @@ pub unsafe extern "win64" fn SymFromAddrW(
     displacement: *mut u64,
     symbol: *mut u8,
 ) -> BOOL {
+    if let Some(result) = symbols::by_address(process, addr, displacement, symbol, symbols::Layout::Wide) {
+        return result;
+    }
     if symbol.is_null() {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -558,6 +723,9 @@ pub unsafe extern "win64" fn SymGetSymFromAddr64(
     displacement: *mut u64,
     symbol: *mut u8,
 ) -> BOOL {
+    if let Some(result) = symbols::by_address(process, addr, displacement, symbol, symbols::Layout::Legacy) {
+        return result;
+    }
     if symbol.is_null() {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -806,7 +974,9 @@ unsafe fn sw_lookup_rf(
     // FunctionTableAccessRoutine64 return a PVOID to a RUNTIME_FUNCTION in the
     // caller's own address space (not a target-process address).
     if !use_custom_ft && !use_custom_mb {
-        let (base, rf_ptr) = crate::unwind::lookup_function_entry(pc)?;
+        let Some((base, rf_ptr)) = crate::unwind::lookup_function_entry(pc) else {
+            return function_entry::fallback(h_process, pc, None);
+        };
         let mut raw = [0u8; 12];
         if !crate::crash::safe_read(rf_ptr as u64, &mut raw) {
             return None;
@@ -821,7 +991,11 @@ unsafe fn sw_lookup_rf(
         SymFunctionTableAccess64(h_process, pc) as u64
     };
     if rf_addr == 0 {
-        return None;
+        return function_entry::fallback(
+            h_process,
+            pc,
+            use_custom_mb.then_some(mod_base_cb as usize),
+        );
     }
     let base = if use_custom_mb {
         crate::call_guest8(mod_base_cb as usize, h_process as u64, pc, 0, 0, 0, 0, 0, 0)
@@ -899,6 +1073,24 @@ unsafe fn sw_fill_params(
     }
 }
 
+// A stack-walk callback can invalidate an output even on the first
+// frame. Check again just before each write to the caller's storage.
+fn sw_available<T>(p: *mut u8) -> bool {
+    use crate::kernel32::memory::inaccessible;
+    !p.is_null()
+        && inaccessible(p as usize, std::mem::size_of::<T>(), false).is_none()
+        && inaccessible(p as usize, std::mem::size_of::<T>(), true).is_none()
+}
+
+unsafe fn sw_store_frame(p: *mut u8, frame: StackFrame64) -> BOOL {
+    if !sw_available::<StackFrame64>(p) {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    p.cast::<StackFrame64>().write_unaligned(frame);
+    TRUE
+}
+
 pub unsafe extern "win64" fn StackWalk64(
     machine_type: u32,
     h_process: HANDLE,
@@ -910,7 +1102,10 @@ pub unsafe extern "win64" fn StackWalk64(
     get_module_base_routine: *const c_void,
     _translate_address: *const c_void,
 ) -> BOOL {
-    if stack_frame.is_null() || machine_type != IMAGE_FILE_MACHINE_AMD64 {
+    if machine_type != IMAGE_FILE_MACHINE_AMD64
+        || !sw_available::<StackFrame64>(stack_frame)
+        || (!context_record.is_null() && !sw_available::<Context>(context_record))
+    {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -971,8 +1166,7 @@ pub unsafe extern "win64" fn StackWalk64(
         sf.virtual_ = TRUE;
         sf.reserved[0] = STACKWALK_INIT_MAGIC;
         sf.reserved[1] = 1;
-        std::ptr::write_unaligned(stack_frame as *mut StackFrame64, sf);
-        return TRUE;
+        return sw_store_frame(stack_frame, sf);
     }
 
     // Subsequent call: advance one frame from the current context.
@@ -980,7 +1174,7 @@ pub unsafe extern "win64" fn StackWalk64(
     if sf.addr_return.offset == 0 || depth >= STACKWALK_MAX_DEPTH {
         sf.addr_pc = flat_addr(0);
         sf.addr_return = flat_addr(0);
-        std::ptr::write_unaligned(stack_frame as *mut StackFrame64, sf);
+        sw_store_frame(stack_frame, sf);
         return FALSE;
     }
 
@@ -995,11 +1189,15 @@ pub unsafe extern "win64" fn StackWalk64(
     ) {
         sf.addr_pc = flat_addr(0);
         sf.addr_return = flat_addr(0);
-        std::ptr::write_unaligned(stack_frame as *mut StackFrame64, sf);
+        sw_store_frame(stack_frame, sf);
         return FALSE;
     }
 
     if !context_record.is_null() {
+        if !sw_available::<Context>(context_record) {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         std::ptr::write_unaligned(context_record as *mut Context, ctx);
     }
 
@@ -1031,8 +1229,7 @@ pub unsafe extern "win64" fn StackWalk64(
     };
     sf.addr_return = flat_addr(next_rip);
     sf.reserved[1] = depth + 1;
-    std::ptr::write_unaligned(stack_frame as *mut StackFrame64, sf);
-    TRUE
+    sw_store_frame(stack_frame, sf)
 }
 
 // ============================================================================
@@ -1744,10 +1941,21 @@ impl<'a> MsfFile<'a> {
         let dir_bytes = read_le_u32(data, 44)? as usize;
         let block_map_addr = read_le_u32(data, 52)? as usize;
         let dir_blocks = dir_bytes.div_ceil(block_size);
+        let block_count = read_le_u32(data, 40)? as usize;
+        if block_count == 0 || block_count > data.len() / block_size ||
+            block_map_addr >= block_count || dir_blocks > block_count ||
+            dir_blocks > block_size / 4
+        {
+            return None;
+        }
         let map_off = block_map_addr.checked_mul(block_size)?;
-        let mut dir_buf = Vec::with_capacity(dir_blocks * block_size);
+        let mut dir_buf = Vec::new();
+        dir_buf.try_reserve_exact(dir_blocks * block_size).ok()?;
         for i in 0..dir_blocks {
             let blk = read_le_u32(data, map_off + i * 4)? as usize;
+            if blk >= block_count {
+                return None;
+            }
             let start = blk.checked_mul(block_size)?;
             dir_buf.extend_from_slice(data.get(start..start + block_size)?);
         }
@@ -1764,6 +1972,7 @@ impl<'a> MsfFile<'a> {
             pos += 4;
         }
         let mut streams = Vec::with_capacity(num_streams);
+        let mut remaining_blocks = block_count;
         for raw_sz in sizes {
             if raw_sz == u32::MAX || raw_sz == 0 {
                 streams.push((0, Vec::new()));
@@ -1771,9 +1980,17 @@ impl<'a> MsfFile<'a> {
             }
             let sz = raw_sz as usize;
             let nblocks = sz.div_ceil(block_size);
+            remaining_blocks = remaining_blocks.checked_sub(nblocks)?;
+            if nblocks > dir_buf.len().saturating_sub(pos) / 4 {
+                return None;
+            }
             let mut blocks = Vec::with_capacity(nblocks);
             for _ in 0..nblocks {
-                blocks.push(read_le_u32(&dir_buf, pos)?);
+                let block = read_le_u32(&dir_buf, pos)?;
+                if block as usize >= block_count {
+                    return None;
+                }
+                blocks.push(block);
                 pos += 4;
             }
             streams.push((sz, blocks));
@@ -1786,7 +2003,8 @@ impl<'a> MsfFile<'a> {
         if *sz == 0 {
             return Some(Vec::new());
         }
-        let mut out = Vec::with_capacity(blocks.len() * self.block_size);
+        let mut out = Vec::new();
+        out.try_reserve_exact(blocks.len().checked_mul(self.block_size)?).ok()?;
         for &blk in blocks {
             let start = (blk as usize).checked_mul(self.block_size)?;
             out.extend_from_slice(self.data.get(start..start + self.block_size)?);
@@ -1886,7 +2104,31 @@ fn parse_pdb_line_cache(
             return None;
         }
     }
-    let names_stream_idx = parse_pdb_names_stream_index(&pdb_info)?;
+    let types = type_info::parse_tpi(&msf);
+    if let Some(mut cache) = parse_c13(&msf, &pdb_info, fallback_sec_rvas, types.as_ref()) {
+        cache.types = types;
+        return Some(cache);
+    }
+    // Some PDBs contain a type stream but no source-level records.
+    Some(PdbLineCache {
+        inline: inline_sites::Table::default(),
+        types: Some(types?),
+        objects: Vec::new(),
+        key_base: 0,
+        ansi_files: Vec::new(),
+        wide_files: Vec::new(),
+        lines: Vec::new(),
+    })
+}
+
+fn parse_c13(
+    msf: &MsfFile<'_>,
+    pdb_info: &[u8],
+    fallback_sec_rvas: &[u32],
+    types: Option<&type_info::TypeTable>,
+) -> Option<PdbLineCache> {
+    let pdb_bytes = msf.data;
+    let names_stream_idx = parse_pdb_names_stream_index(pdb_info)?;
     let names_stream = msf.read_stream(names_stream_idx)?;
     // `/names` header: Signature(0xEFFEEFFE), HashVersion(4), ByteSize(4), then NUL-terminated strings.
     if names_stream.len() < 12 || read_le_u32(&names_stream, 0)? != 0xEFFE_EFFE {
@@ -1916,28 +2158,21 @@ fn parse_pdb_line_cache(
         .checked_add(src_info_sz)?
         .checked_add(type_server_sz)?
         .checked_add(ec_sz)?;
-    let mut sec_rvas: Vec<u32> = Vec::new();
-    if opt_dbg_sz >= 12 {
-        if let Some(off) = opt_dbg_off.checked_add(10) {
-            if let Some(sec_hdr_idx) = read_le_u16(&dbi, off) {
-                if sec_hdr_idx != 0xFFFF {
-                    if let Some(sec_stream) = msf.read_stream(sec_hdr_idx as usize) {
-                        for chunk in sec_stream.chunks_exact(40) {
-                            sec_rvas.push(u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if sec_rvas.is_empty() {
-        sec_rvas.extend_from_slice(fallback_sec_rvas);
-    }
+    let debug = dbi.get(opt_dbg_off..opt_dbg_off.checked_add(opt_dbg_sz)?)?;
+    let (sec_rvas, maps) = source_lines::Maps::sections(msf, debug, fallback_sec_rvas)?;
 
     let mut file_map: HashMap<String, usize> = HashMap::new();
+    // DBI modules have separate streams. Bound total decoded bytes by the
+    // original file even if several records reference the same stream.
+    let mut stream_budget = pdb_bytes.len();
+    let mut names_budget = str_table.len();
+    let mut file_offsets = HashMap::<u32, usize>::new();
     let mut ansi_files: Vec<Box<[u8]>> = Vec::new();
     let mut wide_files: Vec<Box<[u16]>> = Vec::new();
     let mut lines: Vec<PdbLineEntry> = Vec::new();
+    let mut objects = Vec::new();
+    let mut inline = inline_sites::Table::new(pdb_bytes.len());
+    let mut locals = inline_sites::LocalReader::new(types, pdb_bytes.len());
 
     let mut intern_file = |name: String| -> usize {
         if let Some(&idx) = file_map.get(&name) {
@@ -1963,104 +2198,128 @@ fn parse_pdb_line_cache(
         let sym_sz = read_le_u32(mod_info, mpos + 36)? as usize;
         let c11_sz = read_le_u32(mod_info, mpos + 40)? as usize;
         let c13_sz = read_le_u32(mod_info, mpos + 44)? as usize;
-        // Skip ModuleName and ObjFileName (two NUL-terminated strings after fixed 64-byte header), align to 4.
-        let mut npos = mpos + 64;
-        for _ in 0..2 {
-            while let Some(&b) = mod_info.get(npos) {
-                npos += 1;
-                if b == 0 {
-                    break;
-                }
-            }
-        }
-        mpos = npos.checked_add(3)? & !3;
+        // DBI names follow the fixed header and must both terminate in this substream.
+        let names = mod_info.get(mpos + 64..)?;
+        let name_len = names.iter().position(|&b| b == 0)?;
+        let obj = names.get(name_len + 1..)?;
+        let obj_len = obj.iter().position(|&b| b == 0)?;
+        let obj_idx = objects.len();
+        // For a static library the first name identifies the member
+        // (the compiland) and the second names its containing archive.
+        let compiland = if name_len == 0 { &obj[..obj_len] } else { &names[..name_len] };
+        objects.push(String::from_utf8_lossy(compiland).into_owned());
+        mpos = (mpos + 64 + name_len + 1 + obj_len + 1 + 3) & !3;
 
         if mod_stream == 0xFFFF || c13_sz == 0 {
             continue;
         }
+        stream_budget = stream_budget.checked_sub(msf.streams.get(mod_stream as usize)?.0)?;
         let Some(ms) = msf.read_stream(mod_stream as usize) else {
             continue;
         };
-        let c13_start = sym_sz.saturating_add(c11_sz);
-        let Some(c13) = ms.get(c13_start..c13_start.saturating_add(c13_sz).min(ms.len())) else {
+        let c13_start = sym_sz.checked_add(c11_sz)?;
+        let c13 = ms.get(c13_start..c13_start.checked_add(c13_sz)?)?;
+
+        // Pass 1: line blocks and inline sites share one checksum table.
+        let mut chksms = None;
+        let mut rest = c13;
+        while !rest.is_empty() {
+            let (stype, body) = source_lines::subsection(&mut rest)?;
+            if stype == DEBUG_S_FILECHKSMS {
+                if chksms.is_some() {
+                    return None;
+                }
+                chksms = Some(source_lines::Checksums::parse(body)?);
+            }
+        }
+        let Some(chksms) = chksms else {
             continue;
         };
 
-        // Pass 1: find DEBUG_S_FILECHKSMS subsection (`file_id` offset -> filename string).
-        let mut chksms_slice: Option<&[u8]> = None;
-        let mut spos = 0usize;
-        while spos + 8 <= c13.len() {
-            let stype = read_le_u32(c13, spos)?;
-            let slen = read_le_u32(c13, spos + 4)? as usize;
-            let body_start = spos + 8;
-            let body_end = body_start.saturating_add(slen).min(c13.len());
-            if stype == DEBUG_S_FILECHKSMS {
-                chksms_slice = Some(&c13[body_start..body_end]);
-                break;
-            }
-            spos = (body_end + 3) & !3;
-        }
-        let Some(chksms) = chksms_slice else {
-            continue;
+        let mut file_index = |file_id: usize| -> Option<usize> {
+            // Repeated references to one long filename are common. Scan
+            // each offset once, and reject malformed overlapping strings
+            // that expand beyond the declared /names table.
+            let name_off = chksms.name_offset(file_id)?;
+            Some(match file_offsets.get(&name_off) {
+                Some(&index) => index,
+                None => {
+                    let tail = str_table.get(name_off as usize..)?;
+                    let nul = tail.iter().take(32768 * 4).position(|&b| b == 0)?;
+                    names_budget = names_budget.checked_sub(nul + 1)?;
+                    let index = intern_file(String::from_utf8_lossy(&tail[..nul]).into_owned());
+                    file_offsets.insert(name_off, index);
+                    index
+                }
+            })
         };
+
+        // A compiland's checksum table also lists headers without machine
+        // code. SymEnumSourceFiles must see them even when no line refers
+        // to their file ID. Interning once preserves the PDB's file order.
+        for file_id in chksms.ids() {
+            file_index(file_id)?;
+        }
 
         // Pass 2: parse all DEBUG_S_LINES subsections.
-        spos = 0;
-        while spos + 8 <= c13.len() {
-            let stype = read_le_u32(c13, spos)?;
-            let slen = read_le_u32(c13, spos + 4)? as usize;
-            let body_start = spos + 8;
-            let body_end = body_start.saturating_add(slen).min(c13.len());
-            spos = (body_end + 3) & !3;
-            if stype != DEBUG_S_LINES || body_end - body_start < 12 {
+        rest = c13;
+        while !rest.is_empty() {
+            let (stype, body) = source_lines::subsection(&mut rest)?;
+            if stype != DEBUG_S_LINES {
                 continue;
             }
-            let body = &c13[body_start..body_end];
             let off_con = read_le_u32(body, 0)?;
             let seg_con = read_le_u16(body, 4)?;
             let flags = read_le_u16(body, 6)?;
             let has_cols = (flags & 1) != 0;
-            let sec_rva = if seg_con >= 1 {
-                sec_rvas.get((seg_con - 1) as usize).copied().unwrap_or(0)
-            } else {
-                0
+            let Some(&sec_rva) = seg_con.checked_sub(1).and_then(|seg| sec_rvas.get(seg as usize)) else {
+                continue;
             };
+            let contribution = sec_rva.checked_add(off_con)?;
+            let end_rva = contribution.checked_add(read_le_u32(body, 8)?)?;
             let mut bpos = 12usize;
-            while bpos + 12 <= body.len() {
+            while bpos < body.len() {
                 let file_id = read_le_u32(body, bpos)? as usize;
                 let n_lines = read_le_u32(body, bpos + 4)? as usize;
                 let cb_block = read_le_u32(body, bpos + 8)? as usize;
                 if cb_block < 12 || bpos + cb_block > body.len() {
-                    break;
+                    return None;
                 }
-                let file_name = read_le_u32(chksms, file_id)
-                    .and_then(|name_off| {
-                        let tail = str_table.get(name_off as usize..)?;
-                        let nul = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-                        Some(String::from_utf8_lossy(&tail[..nul]).into_owned())
-                    })
-                    .unwrap_or_default();
-                let file_idx = intern_file(file_name);
+                let file_idx = file_index(file_id)?;
                 let line_rec_start = bpos + 12;
                 let max_lines = (cb_block - 12) / if has_cols { 12 } else { 8 };
-                for li in 0..n_lines.min(max_lines) {
+                let block_idx = lines.len();
+                if n_lines > max_lines || block_idx.checked_add(n_lines)? > pdb_bytes.len() / 8 {
+                    return None;
+                }
+                lines.try_reserve(n_lines).ok()?;
+                for li in 0..n_lines {
                     let lpos = line_rec_start + li * 8;
                     let off = read_le_u32(body, lpos)?;
                     let raw_line = read_le_u32(body, lpos + 4)?;
                     let line_num = raw_line & 0x00FF_FFFF;
-                    let rva = sec_rva.wrapping_add(off_con).wrapping_add(off);
-                    lines.push(PdbLineEntry { rva, line: line_num, file_idx });
+                    let rva = contribution.checked_add(off)?;
+                    if rva < end_rva {
+                        lines.push(PdbLineEntry { rva, end_rva, line: line_num, file_idx, obj_idx, block_idx });
+                    }
                 }
                 bpos += cb_block;
             }
         }
+        inline.add_module(ms.get(..sym_sz)?, c13, &sec_rvas, &mut locals, &mut file_index);
     }
 
-    if lines.is_empty() {
+    lines.sort_by_key(|e| e.rva);
+    if let Some(maps) = &maps {
+        lines = maps.translate(&lines, pdb_bytes.len())?;
+        inline.remap(maps);
+    }
+    if ansi_files.is_empty() {
         return None;
     }
-    lines.sort_by_key(|e| e.rva);
-    Some(PdbLineCache { ansi_files, wide_files, lines })
+    let key_base = source_lines::reserve_keys(lines.len())?;
+    inline.finish(msf);
+    Some(PdbLineCache { inline, types: None, ansi_files, wide_files, objects, key_base, lines })
 }
 
 fn push_unique_path(out: &mut Vec<PathBuf>, p: PathBuf) {
@@ -2204,12 +2463,10 @@ unsafe fn sym_get_line_impl(
     line_out: *mut u8,
     wide: bool,
 ) -> BOOL {
-    if line_out.is_null() {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let cb = std::ptr::read_unaligned(line_out as *const u32);
-    if cb < 40 {
+    if source_lines::validate_line(line_out).is_err()
+        || (!displacement.is_null()
+            && crate::kernel32::memory::inaccessible(displacement as usize, 4, true).is_some())
+    {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2222,12 +2479,7 @@ unsafe fn sym_get_line_impl(
 
     let mut tbl = sym_table().lock().unwrap();
     let st = tbl.entry(key).or_default();
-    let search_path = st.search_path.clone();
-    let cache = st
-        .pdb_lines
-        .entry(m.clone())
-        .or_insert_with(|| load_pdb_for_module(&m, &search_path));
-    let Some(cache) = cache.as_ref() else {
+    let Some(cache) = st.line_cache(&m) else {
         crate::teb::set_last_error(ERROR_INVALID_ADDRESS);
         return FALSE;
     };
@@ -2241,6 +2493,12 @@ unsafe fn sym_get_line_impl(
         Err(i) => i - 1,
     };
     let entry = &cache.lines[idx];
+    // DEBUG_S_LINES.cbCon is an exclusive byte extent. A symbol gap is not
+    // part of the preceding line just because no later line was recorded.
+    if rva >= entry.end_rva {
+        crate::teb::set_last_error(ERROR_INVALID_ADDRESS);
+        return FALSE;
+    }
     let line_addr = m.base.saturating_add(entry.rva as u64);
     let disp = qw_addr.saturating_sub(line_addr) as u32;
     if !displacement.is_null() {
@@ -2248,7 +2506,7 @@ unsafe fn sym_get_line_impl(
     }
     // IMAGEHLP_LINE64 / IMAGEHLP_LINEW64 (40 bytes on x64):
     // +0 SizeOfStruct(u32), +8 Key(ptr), +16 LineNumber(u32), +24 FileName(ptr), +32 Address(u64).
-    std::ptr::write_unaligned(line_out.add(8) as *mut usize, 0);
+    std::ptr::write_unaligned(line_out.add(8) as *mut usize, cache.key_base + idx);
     std::ptr::write_unaligned(line_out.add(16) as *mut u32, entry.line);
     let name_ptr = if wide {
         cache.wide_files[entry.file_idx].as_ptr() as usize
@@ -2596,7 +2854,7 @@ mod tests {
         build_minimal_pdb_with_id(src_file, seg_offset, line_num, [0u8; 16], 1)
     }
 
-    fn build_minimal_pdb_with_id(
+    pub(super) fn build_minimal_pdb_with_id(
         src_file: &str,
         seg_offset: u32,
         line_num: u32,
@@ -2672,6 +2930,9 @@ mod tests {
         opt_dbg[10..12].copy_from_slice(&5u16.to_le_bytes()); // section hdr stream = 5
 
         let mut s3 = vec![0u8; 64];
+        s3[..4].copy_from_slice(&u32::MAX.to_le_bytes()); // DBI signature
+        s3[4..8].copy_from_slice(&19990903u32.to_le_bytes()); // DBI v7
+        s3[8..12].copy_from_slice(&age.to_le_bytes());
         s3[24..28].copy_from_slice(&(mod_info.len() as u32).to_le_bytes());
         s3[48..52].copy_from_slice(&(opt_dbg.len() as u32).to_le_bytes());
         s3.extend_from_slice(&mod_info);
@@ -2766,6 +3027,20 @@ mod tests {
             assert_eq!(crate::strings::from_ansi(fname_a), "src\\engine.cpp");
             assert_eq!((line_a.as_ptr().add(32) as *const u64).read_unaligned(), base + 0x1240);
 
+            let before = line_a;
+            assert_eq!(
+                SymGetLineFromAddr64(proc, base + 0x1250, 1usize as *mut u32, line_a.as_mut_ptr()),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(line_a, before);
+            assert_eq!(
+                SymGetLineFromAddrW64(proc, base + 0x1250, &mut disp, 1usize as *mut u8),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(disp, 0x10);
+
             // Wide variant returns UTF-16 filename and same metadata.
             let mut line_w = [0u8; 40];
             (line_w.as_mut_ptr() as *mut u32).write_unaligned(40);
@@ -2776,6 +3051,10 @@ mod tests {
             assert_eq!(disp, 0);
             let fname_w = (line_w.as_ptr().add(24) as *const *const u16).read_unaligned();
             assert_eq!(crate::strings::from_wide(fname_w), "src\\engine.cpp");
+
+            // One byte past the end of the contribution stays unmapped.
+            assert_eq!(SymGetLineFromAddr64(proc, base + 0x1340, &mut disp, line_a.as_mut_ptr()), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_ADDRESS);
 
             // Address outside any loaded module -> FALSE, ERROR_MOD_NOT_FOUND.
             assert_eq!(

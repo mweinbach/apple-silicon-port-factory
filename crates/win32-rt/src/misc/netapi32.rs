@@ -1,17 +1,33 @@
 // Ported from Wine 11.23 dlls/netapi32/, dlls/netutils/, dlls/wkscli/ (LGPL-2.1-or-later)
-//! `netapi32.dll`: Windows LAN Manager / NetAPI32 runtime backed by real POSIX
-//! host/user/group queries, `win32-rt` process heap buffers, and thread-safe
-//! local SAM user/group/share state.
+// Additional contracts and tests adapted from Wine 12.0-rc2
+// dlls/netapi32/{netapi32.c,netapi32.spec,tests/apibuf.c,tests/access.c,tests/ds.c},
+// dlls/netutils/{main.c,netutils.spec} and include/{lmaccess,lmshare,lmerr}.h.
+// Copyright (c) 2001 Mike McCormack, 2002 Andriy Palamarchuk, 2003 Juan Lang,
+// 2005-2006 Paul Vriens, 2006 Robert Reif, 2013 Hans Leidekker for CodeWeavers,
+// 2020 Dmitry Timoshkov and the Wine project authors. LGPL-2.1-or-later.
+//! Windows LAN Manager and NetAPI32 services for the guest. User, group and
+//! membership queries share samlib's in-process account domain and aliases.
+//! NetAPI-owned records and shares are local to the running process.
 
 use crate::strings::{read_wide_z, write_wide_z, DEFAULT_MAX_STR_LEN};
 use crate::types::{
-    err::*, BOOL, DWORD, FILETIME, GUID, HRESULT, LONG, LPCSTR, LPCWSTR, LPVOID, LPWSTR, TRUE,
+    err::*, BOOL, DWORD, FILETIME, GUID, HRESULT, LONG, LPCSTR, LPCWSTR, LPSTR, LPVOID, LPWSTR,
 };
-use std::ffi::{c_void, CStr, CString};
 use std::sync::{Mutex, OnceLock};
+
+mod accounts;
+mod dav;
+mod paths;
+mod shares;
+mod users;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
+
+// Wine's netapi32.spec forwards directly to NTDLL. Keep the target's
+// pointer-sized descriptor slot intact on Win64.
+// @exports NetpDeleteSecurityObject
+pub use crate::ntdll::RtlDeleteSecurityObject as NetpDeleteSecurityObject;
 
 // ---------------------------------------------------------------------------
 // Constants & error codes (lmcons.h / lmerr.h / lmaccess.h / lmserver.h / lmshare.h)
@@ -19,6 +35,10 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 
 pub const NERR_SUCCESS: DWORD = 0;
 pub const NERR_BASE: DWORD = 2100;
+const NERR_SERVER_NOT_STARTED: DWORD = NERR_BASE + 14;
+const NERR_DUPLICATE_SHARE: DWORD = NERR_BASE + 18;
+const NERR_BUF_TOO_SMALL: DWORD = NERR_BASE + 23;
+const NERR_WKSTA_NOT_STARTED: DWORD = NERR_BASE + 38;
 pub const NERR_INTERNAL_ERROR: DWORD = NERR_BASE + 40;
 pub const NERR_BAD_USERNAME: DWORD = NERR_BASE + 102;
 pub const NERR_GROUP_NOT_FOUND: DWORD = NERR_BASE + 120;
@@ -27,6 +47,7 @@ pub const NERR_GROUP_EXISTS: DWORD = NERR_BASE + 123;
 pub const NERR_USER_EXISTS: DWORD = NERR_BASE + 124;
 pub const NERR_PASSWORD_TOO_SHORT: DWORD = NERR_BASE + 145;
 pub const NERR_NET_NAME_NOT_FOUND: DWORD = NERR_BASE + 210;
+const NERR_DEVICE_NOT_SHARED: DWORD = NERR_BASE + 211;
 pub const NERR_INVALID_COMPUTER: DWORD = NERR_BASE + 251;
 pub const NERR_DC_NOT_FOUND: DWORD = NERR_BASE + 353;
 
@@ -74,10 +95,6 @@ pub const NET_SETUP_UNKNOWN_STATUS: u32 = 0;
 pub const NET_SETUP_UNJOINED: u32 = 1;
 pub const NET_SETUP_WORKGROUP_NAME: u32 = 2;
 pub const NET_SETUP_DOMAIN_NAME: u32 = 3;
-
-// DSROLE_PRIMARY_DOMAIN_INFO_LEVEL
-const DSROLE_PRIMARY_DOMAIN_INFO_BASIC_LEVEL: u32 = 1;
-const DSROLE_ROLE_STANDALONE_WORKSTATION: u32 = 0;
 
 // Windows OS version reported by win32-rt (Windows 10.0)
 const WIN_VER_MAJOR: DWORD = 10;
@@ -210,6 +227,16 @@ pub struct UserInfo23 {
     pub usri23_comment: LPWSTR,
     pub usri23_flags: DWORD,
     pub usri23_user_sid: *mut u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UserInfo24 {
+    pub usri24_internet_identity: BOOL,
+    pub usri24_flags: DWORD,
+    pub usri24_internet_provider_name: LPWSTR,
+    pub usri24_internet_principal_name: LPWSTR,
+    pub usri24_user_sid: *mut u8,
 }
 
 #[repr(C)]
@@ -356,6 +383,15 @@ pub struct ShareInfo2 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct ShareInfo501 {
+    pub shi501_netname: LPWSTR,
+    pub shi501_type: DWORD,
+    pub shi501_remark: LPWSTR,
+    pub shi501_flags: DWORD,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct ShareInfo502 {
     pub shi502_netname: LPWSTR,
     pub shi502_type: DWORD,
@@ -367,6 +403,22 @@ pub struct ShareInfo502 {
     pub shi502_passwd: LPWSTR,
     pub shi502_reserved: DWORD,
     pub shi502_security_descriptor: LPVOID,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ShareInfo503 {
+    pub shi503_netname: LPWSTR,
+    pub shi503_type: DWORD,
+    pub shi503_remark: LPWSTR,
+    pub shi503_permissions: DWORD,
+    pub shi503_max_uses: DWORD,
+    pub shi503_current_uses: DWORD,
+    pub shi503_path: LPWSTR,
+    pub shi503_passwd: LPWSTR,
+    pub shi503_servername: LPWSTR,
+    pub shi503_reserved: DWORD,
+    pub shi503_security_descriptor: LPVOID,
 }
 
 #[repr(C)]
@@ -399,6 +451,13 @@ pub struct NetDisplayUser {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct UserModalsInfo1 {
+    pub usrmod1_role: DWORD,
+    pub usrmod1_primary: LPWSTR,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct UserModalsInfo2 {
     pub usrmod2_domain_name: LPWSTR,
     pub usrmod2_domain_id: *mut u8,
@@ -423,16 +482,7 @@ pub struct NetValidateOutputArg {
     pub validation_status: DWORD,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct DsRolePrimaryDomainInfoBasic {
-    pub machine_role: u32,
-    pub flags: u32,
-    pub domain_name_flat: LPWSTR,
-    pub domain_name_dns: LPWSTR,
-    pub domain_forest_name: LPWSTR,
-    pub domain_guid: GUID,
-}
+pub use crate::misc::dsrole::DsRolePrimaryDomainInfoBasic;
 
 const _: () = {
     assert!(std::mem::size_of::<UserInfo0>() == 8);
@@ -444,9 +494,14 @@ const _: () = {
     assert!(std::mem::size_of::<UserInfo11>() == 128);
     assert!(std::mem::size_of::<UserInfo20>() == 32);
     assert!(std::mem::size_of::<UserInfo23>() == 40);
+    assert!(std::mem::size_of::<UserInfo24>() == 32);
     assert!(std::mem::size_of::<WkstaInfo100>() == 32);
     assert!(std::mem::size_of::<WkstaInfo101>() == 40);
     assert!(std::mem::size_of::<WkstaInfo102>() == 48);
+    assert!(std::mem::offset_of!(WkstaInfo101, wki101_lanroot) == 32);
+    assert!(std::mem::offset_of!(WkstaInfo102, wki102_logged_on_users) == 40);
+    assert!(std::mem::size_of::<UserModalsInfo1>() == 16);
+    assert!(std::mem::size_of::<UserModalsInfo2>() == 16);
     assert!(std::mem::size_of::<WkstaUserInfo0>() == 8);
     assert!(std::mem::size_of::<WkstaUserInfo1>() == 32);
     assert!(std::mem::size_of::<WkstaUserInfo1101>() == 8);
@@ -458,13 +513,19 @@ const _: () = {
     assert!(std::mem::size_of::<ShareInfo0>() == 8);
     assert!(std::mem::size_of::<ShareInfo1>() == 24);
     assert!(std::mem::size_of::<ShareInfo2>() == 56);
+    assert!(std::mem::size_of::<ShareInfo501>() == 32);
     assert!(std::mem::size_of::<ShareInfo502>() == 72);
+    assert!(std::mem::size_of::<ShareInfo503>() == 80);
+    assert!(std::mem::offset_of!(ShareInfo501, shi501_flags) == 24);
+    assert!(std::mem::offset_of!(ShareInfo502, shi502_reserved) == 56);
+    assert!(std::mem::offset_of!(ShareInfo503, shi503_servername) == 56);
+    assert!(std::mem::offset_of!(ShareInfo503, shi503_security_descriptor) == 72);
     assert!(std::mem::size_of::<TimeOfDayInfo>() == 48);
     assert!(std::mem::size_of::<DsRolePrimaryDomainInfoBasic>() == 48);
 };
 
 // ---------------------------------------------------------------------------
-// POSIX host/user/group queries + in-memory SAM state
+// NetAPI records kept separately from the read-only SAM projection
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -490,14 +551,13 @@ struct LocalGroupRecord {
 
 #[derive(Clone, Debug)]
 struct ShareRecord {
+    guest_created: bool,
     netname: String,
     share_type: DWORD,
     remark: String,
-    permissions: DWORD,
     max_uses: DWORD,
     current_uses: DWORD,
     path: String,
-    passwd: String,
 }
 
 struct SamState {
@@ -514,24 +574,22 @@ fn sam_state() -> &'static Mutex<SamState> {
             added_groups: Vec::new(),
             shares: vec![
                 ShareRecord {
+                    guest_created: false,
                     netname: "IPC$".to_string(),
                     share_type: STYPE_IPC | STYPE_SPECIAL,
                     remark: "Remote IPC".to_string(),
-                    permissions: 0,
                     max_uses: SHI_USES_UNLIMITED,
                     current_uses: 0,
                     path: String::new(),
-                    passwd: String::new(),
                 },
                 ShareRecord {
+                    guest_created: false,
                     netname: "C$".to_string(),
                     share_type: STYPE_DISKTREE | STYPE_SPECIAL,
                     remark: "Default share".to_string(),
-                    permissions: 0,
                     max_uses: SHI_USES_UNLIMITED,
                     current_uses: 0,
                     path: "C:\\".to_string(),
-                    passwd: String::new(),
                 },
             ],
         })
@@ -544,298 +602,6 @@ fn host_computer_name() -> String {
         return cfg;
     }
     "WORKSTATION".to_string()
-}
-
-struct PosixPasswdInfo {
-    name: String,
-    full_name: String,
-    home_dir: String,
-    uid: u32,
-}
-
-fn posix_getpwuid_reentrant(uid: libc::uid_t) -> Option<PosixPasswdInfo> {
-    unsafe {
-        let mut buf_len: usize = 1024;
-        while buf_len <= 65_536 {
-            let mut pwd: libc::passwd = std::mem::zeroed();
-            let mut buf = vec![0 as libc::c_char; buf_len];
-            let mut result: *mut libc::passwd = std::ptr::null_mut();
-            let rc = libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result);
-            if rc == 0 {
-                if result.is_null() {
-                    return None;
-                }
-                let name = if !pwd.pw_name.is_null() {
-                    CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned()
-                } else {
-                    String::new()
-                };
-                let full_name = if !pwd.pw_gecos.is_null() {
-                    CStr::from_ptr(pwd.pw_gecos)
-                        .to_string_lossy()
-                        .split(',')
-                        .next()
-                        .unwrap_or("")
-                        .to_string()
-                } else {
-                    String::new()
-                };
-                let home_dir = if !pwd.pw_dir.is_null() {
-                    CStr::from_ptr(pwd.pw_dir).to_string_lossy().into_owned()
-                } else {
-                    String::new()
-                };
-                return Some(PosixPasswdInfo {
-                    name,
-                    full_name,
-                    home_dir,
-                    uid: pwd.pw_uid,
-                });
-            }
-            if rc != libc::ERANGE {
-                return None;
-            }
-            buf_len *= 2;
-        }
-    }
-    None
-}
-
-fn posix_getpwnam_reentrant(c_user: &CStr) -> Option<PosixPasswdInfo> {
-    unsafe {
-        let mut buf_len: usize = 1024;
-        while buf_len <= 65_536 {
-            let mut pwd: libc::passwd = std::mem::zeroed();
-            let mut buf = vec![0 as libc::c_char; buf_len];
-            let mut result: *mut libc::passwd = std::ptr::null_mut();
-            let rc = libc::getpwnam_r(
-                c_user.as_ptr(),
-                &mut pwd,
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut result,
-            );
-            if rc == 0 {
-                if result.is_null() || pwd.pw_name.is_null() {
-                    return None;
-                }
-                let name = CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned();
-                let full_name = if !pwd.pw_gecos.is_null() {
-                    CStr::from_ptr(pwd.pw_gecos)
-                        .to_string_lossy()
-                        .split(',')
-                        .next()
-                        .unwrap_or("")
-                        .to_string()
-                } else {
-                    String::new()
-                };
-                let home_dir = if !pwd.pw_dir.is_null() {
-                    CStr::from_ptr(pwd.pw_dir).to_string_lossy().into_owned()
-                } else {
-                    String::new()
-                };
-                return Some(PosixPasswdInfo {
-                    name,
-                    full_name,
-                    home_dir,
-                    uid: pwd.pw_uid,
-                });
-            }
-            if rc != libc::ERANGE {
-                return None;
-            }
-            buf_len *= 2;
-        }
-    }
-    None
-}
-
-fn posix_getgrgid_name_reentrant(gid: libc::gid_t) -> Option<String> {
-    unsafe {
-        let mut buf_len: usize = 1024;
-        while buf_len <= 65_536 {
-            let mut grp: libc::group = std::mem::zeroed();
-            let mut buf = vec![0 as libc::c_char; buf_len];
-            let mut result: *mut libc::group = std::ptr::null_mut();
-            let rc = libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut result);
-            if rc == 0 {
-                if result.is_null() || grp.gr_name.is_null() {
-                    return None;
-                }
-                let gname = CStr::from_ptr(grp.gr_name).to_string_lossy().into_owned();
-                return (!gname.is_empty()).then_some(gname);
-            }
-            if rc != libc::ERANGE {
-                return None;
-            }
-            buf_len *= 2;
-        }
-    }
-    None
-}
-
-fn current_posix_user() -> UserRecord {
-    let uid = unsafe { libc::geteuid() };
-    if let Some(pw) = posix_getpwuid_reentrant(uid) {
-        let name = if pw.name.is_empty() {
-            std::env::var("USER").unwrap_or_else(|_| "player".into())
-        } else {
-            pw.name
-        };
-        let home_dir = if pw.home_dir.is_empty() {
-            std::env::var("HOME").unwrap_or_else(|_| "C:\\Users\\Default".into())
-        } else {
-            pw.home_dir
-        };
-        let rid = 1000u32.saturating_add(uid);
-        return UserRecord {
-            name,
-            password: String::new(),
-            full_name: pw.full_name,
-            comment: String::new(),
-            usr_comment: String::new(),
-            home_dir,
-            script_path: String::new(),
-            priv_level: USER_PRIV_ADMIN,
-            flags: UF_SCRIPT | UF_NORMAL_ACCOUNT | UF_DONT_EXPIRE_PASSWD,
-            password_age: 0,
-            rid,
-        };
-    }
-    let name = std::env::var("USER").unwrap_or_else(|_| "player".into());
-    let home_dir = std::env::var("HOME").unwrap_or_else(|_| "C:\\Users\\Default".into());
-    UserRecord {
-        name,
-        password: String::new(),
-        full_name: String::new(),
-        comment: String::new(),
-        usr_comment: String::new(),
-        home_dir,
-        script_path: String::new(),
-        priv_level: USER_PRIV_ADMIN,
-        flags: UF_SCRIPT | UF_NORMAL_ACCOUNT | UF_DONT_EXPIRE_PASSWD,
-        password_age: 0,
-        rid: 1001,
-    }
-}
-
-fn lookup_posix_user_by_name(username: &str) -> Option<UserRecord> {
-    let cur = current_posix_user();
-    if cur.name.eq_ignore_ascii_case(username) {
-        return Some(cur);
-    }
-    if username.eq_ignore_ascii_case("Administrator") {
-        return Some(UserRecord {
-            name: "Administrator".to_string(),
-            password: String::new(),
-            full_name: "Administrator".to_string(),
-            comment: "Built-in account for administering the computer/domain".to_string(),
-            usr_comment: String::new(),
-            home_dir: String::new(),
-            script_path: String::new(),
-            priv_level: USER_PRIV_ADMIN,
-            flags: UF_SCRIPT | UF_NORMAL_ACCOUNT | UF_DONT_EXPIRE_PASSWD,
-            password_age: 0,
-            rid: DOMAIN_USER_RID_ADMIN,
-        });
-    }
-    if username.eq_ignore_ascii_case("Guest") {
-        return Some(UserRecord {
-            name: "Guest".to_string(),
-            password: String::new(),
-            full_name: "Guest".to_string(),
-            comment: "Built-in account for guest access".to_string(),
-            usr_comment: String::new(),
-            home_dir: String::new(),
-            script_path: String::new(),
-            priv_level: USER_PRIV_GUEST,
-            flags: UF_SCRIPT | UF_NORMAL_ACCOUNT | UF_ACCOUNTDISABLE | UF_DONT_EXPIRE_PASSWD,
-            password_age: 0,
-            rid: DOMAIN_USER_RID_GUEST,
-        });
-    }
-    if let Ok(c_user) = CString::new(username) {
-        if let Some(pw) = posix_getpwnam_reentrant(&c_user) {
-            return Some(UserRecord {
-                name: pw.name,
-                password: String::new(),
-                full_name: pw.full_name,
-                comment: String::new(),
-                usr_comment: String::new(),
-                home_dir: pw.home_dir,
-                script_path: String::new(),
-                priv_level: USER_PRIV_USER,
-                flags: UF_SCRIPT | UF_NORMAL_ACCOUNT | UF_DONT_EXPIRE_PASSWD,
-                password_age: 0,
-                rid: 1000u32.saturating_add(pw.uid),
-            });
-        }
-    }
-    None
-}
-
-fn find_user(username: &str) -> Option<UserRecord> {
-    let state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(u) = state
-        .added_users
-        .iter()
-        .find(|u| u.name.eq_ignore_ascii_case(username))
-    {
-        return Some(u.clone());
-    }
-    drop(state);
-    lookup_posix_user_by_name(username)
-}
-
-fn all_local_users() -> Vec<UserRecord> {
-    let mut list = vec![current_posix_user()];
-    let state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
-    for u in &state.added_users {
-        if !list.iter().any(|x| x.name.eq_ignore_ascii_case(&u.name)) {
-            list.push(u.clone());
-        }
-    }
-    list
-}
-
-fn all_local_groups() -> Vec<LocalGroupRecord> {
-    let mut groups = vec![
-        LocalGroupRecord {
-            name: "Administrators".to_string(),
-            comment: "Administrators have complete and unrestricted access to the computer".to_string(),
-        },
-        LocalGroupRecord {
-            name: "Users".to_string(),
-            comment: "Standard local users".to_string(),
-        },
-        LocalGroupRecord {
-            name: "Guests".to_string(),
-            comment: "Guests have limited access".to_string(),
-        },
-    ];
-    // Append current user's real POSIX group names when available.
-    let mut gids = [0 as libc::gid_t; 32];
-    let ng = unsafe { libc::getgroups(gids.len() as libc::c_int, gids.as_mut_ptr()) };
-    if ng > 0 {
-        for &gid in &gids[..(ng as usize).min(gids.len())] {
-            if let Some(gname) = posix_getgrgid_name_reentrant(gid) {
-                if !groups.iter().any(|g| g.name.eq_ignore_ascii_case(&gname)) {
-                    groups.push(LocalGroupRecord {
-                        name: gname,
-                        comment: "POSIX group".to_string(),
-                    });
-                }
-            }
-        }
-    }
-    let state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
-    for g in &state.added_groups {
-        if !groups.iter().any(|x| x.name.eq_ignore_ascii_case(&g.name)) {
-            groups.push(g.clone());
-        }
-    }
-    groups
 }
 
 /// Build a valid Windows NT Account SID: `S-1-5-21-1000-2000-3000-<rid>` (28 bytes).
@@ -865,46 +631,60 @@ fn make_domain_sid() -> [u8; 24] {
     sid
 }
 
+fn local_server_name(input: &str, local: &str) -> Result<bool, DWORD> {
+    if input.is_empty() {
+        return Ok(true);
+    }
+    if input.starts_with('\\') && !input.starts_with("\\\\") {
+        return Err(ERROR_INVALID_NAME);
+    }
+    let bare = input.strip_prefix("\\\\").unwrap_or(input);
+    if bare.is_empty() || bare.encode_utf16().count() > 260 {
+        return Err(ERROR_INVALID_NAME);
+    }
+    Ok(accounts::compare(bare, local).is_eq()
+        || bare.eq_ignore_ascii_case("localhost")
+        || bare == "."
+        || bare == "127.0.0.1")
+}
+
 unsafe fn validate_servername(server: LPCWSTR) -> Result<bool, DWORD> {
     if server.is_null() {
         return Ok(true);
     }
-    let s = read_wide_z(server, 260);
-    if s.is_empty() {
-        return Ok(true);
-    }
-    if s.starts_with('\\') && !s.starts_with("\\\\") {
-        return Err(ERROR_INVALID_NAME);
-    }
-    if s == "\\\\" {
-        return Err(ERROR_INVALID_NAME);
-    }
-    let bare = s.strip_prefix("\\\\").unwrap_or(&s);
-    let local = host_computer_name();
-    Ok(bare.eq_ignore_ascii_case(&local)
-        || bare.eq_ignore_ascii_case("localhost")
-        || bare == "."
-        || bare == "127.0.0.1")
+    // Allow a UNC prefix and one unit to detect truncation. A bad UTF-16
+    // sequence must not match a configured name via replacement characters.
+    let raw = crate::strings::read_wide_units_z(server, 2 + 260 + 1);
+    let name = String::from_utf16(&raw).map_err(|_| ERROR_INVALID_NAME)?;
+    local_server_name(&name, &host_computer_name())
 }
 
 /// Helper to pack fixed structs + trailing UTF-16 strings + optional binary blobs
 /// into a single `NetApiBufferAllocate` allocation.
 struct NetBufPacker {
     base: *mut u8,
-    cursor: usize,
+    capacity: usize,
+    cursor: Option<usize>,
 }
 
 impl NetBufPacker {
     unsafe fn alloc(total_bytes: usize, header_bytes: usize) -> Result<Self, DWORD> {
         let mut raw: LPVOID = std::ptr::null_mut();
-        let st = NetApiBufferAllocate(total_bytes as DWORD, &mut raw);
+        if header_bytes > total_bytes {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        // NetApiBufferAllocate takes a DWORD. Never zero or pack an untruncated
+        // host length after a shorter guest allocation.
+        let bytes = DWORD::try_from(total_bytes).map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+        let st = NetApiBufferAllocate(bytes, &mut raw);
         if st != NERR_SUCCESS {
             return Err(st);
         }
         std::ptr::write_bytes(raw as *mut u8, 0, total_bytes);
         Ok(Self {
             base: raw as *mut u8,
-            cursor: header_bytes,
+            capacity: total_bytes,
+            cursor: Some(header_bytes),
         })
     }
 
@@ -912,21 +692,60 @@ impl NetBufPacker {
         self.base
     }
 
+    // A size/serialization mismatch invalidates the whole allocation. Keep
+    // failure latched so later fields cannot publish an incomplete record.
+    unsafe fn reserve(&mut self, len: usize) -> Option<*mut u8> {
+        let start = self.cursor?;
+        self.cursor = start.checked_add(len).filter(|&end| end <= self.capacity);
+        self.cursor.map(|_| self.base.add(start))
+    }
+
     unsafe fn push_wstr(&mut self, s: &str) -> LPWSTR {
-        let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-        let ptr = self.base.add(self.cursor) as *mut u16;
-        for (i, &u) in units.iter().enumerate() {
-            std::ptr::write_unaligned(ptr.add(i), u);
+        let Some(ptr) = self.reserve(wstr_bytes(s)) else {
+            return std::ptr::null_mut();
+        };
+        let ptr = ptr.cast::<u16>();
+        for (i, unit) in s.encode_utf16().chain([0]).enumerate() {
+            ptr.add(i).write_unaligned(unit);
         }
-        self.cursor += units.len() * 2;
         ptr
     }
 
     unsafe fn push_bytes(&mut self, bytes: &[u8]) -> *mut u8 {
-        let ptr = self.base.add(self.cursor);
+        let Some(ptr) = self.reserve(bytes.len()) else {
+            return std::ptr::null_mut();
+        };
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-        self.cursor += bytes.len();
         ptr
+    }
+
+    fn finish(mut self) -> Result<*mut u8, DWORD> {
+        if self.cursor != Some(self.capacity) {
+            return Err(NERR_INTERNAL_ERROR);
+        }
+        Ok(std::mem::replace(&mut self.base, std::ptr::null_mut()))
+    }
+
+    unsafe fn publish(self, out: *mut *mut u8) -> DWORD {
+        match self.finish() {
+            Ok(base) => {
+                out.write_unaligned(base);
+                NERR_SUCCESS
+            }
+            Err(e) => {
+                out.write_unaligned(std::ptr::null_mut());
+                e
+            }
+        }
+    }
+}
+
+// Until finish transfers ownership, the block is private to the serializer.
+impl Drop for NetBufPacker {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            unsafe { NetApiBufferFree(self.base.cast()) };
+        }
     }
 }
 
@@ -985,10 +804,10 @@ pub unsafe extern "win64" fn NetApiBufferReallocate(
     } else {
         crate::heap::realloc(old_buffer, new_byte_count as usize, false, false)
     };
+    std::ptr::write_unaligned(new_buffer, p);
     if p.is_null() {
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    std::ptr::write_unaligned(new_buffer, p);
     NERR_SUCCESS
 }
 
@@ -996,226 +815,89 @@ pub unsafe extern "win64" fn NetApiBufferSize(buffer: LPVOID, byte_count: *mut D
     if buffer.is_null() || byte_count.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let sz = crate::heap::size(buffer).unwrap_or(0) as DWORD;
+    let sz = crate::heap::size(buffer)
+        .and_then(|size| DWORD::try_from(size).ok())
+        .filter(|&size| size != DWORD::MAX)
+        .unwrap_or(0);
     std::ptr::write_unaligned(byte_count, sz);
     NERR_SUCCESS
+}
+
+// Wine 12 lists these helpers without prototypes. The Win32 MinGW
+// netapi32.def entries are all stdcall @4. The corresponding Apress C#
+// Programmer's Handbook Netapi32.cs declarations take one string pointer.
+// Use the guest RTL's counted OEM conversions (currently UTF-8). Their
+// allocated strings use the same process heap as NetApiBufferFree.
+pub unsafe extern "win64" fn NetpAllocWStrFromStr(oem: LPCSTR) -> LPWSTR {
+    use crate::ntdll::{RtlInitAnsiStringEx, RtlOemStringToUnicodeString, STATUS_SUCCESS};
+    let mut input = std::mem::zeroed();
+    let mut result = std::mem::zeroed();
+    if oem.is_null()
+        || RtlInitAnsiStringEx(&mut input, oem) != STATUS_SUCCESS
+        || RtlOemStringToUnicodeString(&mut result, &input, 1) != STATUS_SUCCESS
+    {
+        return std::ptr::null_mut();
+    }
+    result.buf
+}
+
+pub unsafe extern "win64" fn NetpAllocStrFromWStr(unicode: LPCWSTR) -> LPSTR {
+    use crate::ntdll::{RtlInitUnicodeStringEx, RtlUnicodeStringToOemString, STATUS_SUCCESS};
+    let mut input = std::mem::zeroed();
+    let mut result = std::mem::zeroed();
+    if unicode.is_null()
+        || RtlInitUnicodeStringEx(&mut input, unicode) != STATUS_SUCCESS
+        || RtlUnicodeStringToOemString(&mut result, &input, 1) != STATUS_SUCCESS
+    {
+        return std::ptr::null_mut();
+    }
+    result.buf
+}
+
+pub unsafe extern "win64" fn NetpAllocWStrFromWStr(unicode: LPCWSTR) -> LPWSTR {
+    if unicode.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(len) = (0..DEFAULT_MAX_STR_LEN).find(|&i| unicode.add(i).read_unaligned() == 0) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(bytes) = DWORD::try_from((len + 1) * 2) else {
+        return std::ptr::null_mut();
+    };
+    let mut raw = std::ptr::null_mut();
+    if NetApiBufferAllocate(bytes, &mut raw) != NERR_SUCCESS {
+        return std::ptr::null_mut();
+    }
+    // Copy the original code units including the terminator. An odd guest
+    // address and an unpaired surrogate must both survive the duplication.
+    std::ptr::copy_nonoverlapping(unicode.cast::<u8>(), raw.cast::<u8>(), bytes as usize);
+    raw.cast()
+}
+
+// The configuration string array is a REG_MULTI_SZ, ending with an empty
+// entry. Do not read a second WCHAR for an empty list.
+pub unsafe extern "win64" fn NetpTStrArrayEntryCount(array: LPCWSTR) -> DWORD {
+    if array.is_null() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut start_of_entry = true;
+    for i in 0..DEFAULT_MAX_STR_LEN {
+        let nul = array.add(i).read_unaligned() == 0;
+        if nul {
+            if start_of_entry {
+                return count;
+            }
+            count += 1;
+        }
+        start_of_entry = nul;
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
 // User APIs
 // ---------------------------------------------------------------------------
-
-unsafe fn build_user_info_single(user: &UserRecord, level: DWORD) -> Result<*mut u8, DWORD> {
-    let empty = "";
-    match level {
-        0 => {
-            let hdr = std::mem::size_of::<UserInfo0>();
-            let total = hdr + wstr_bytes(&user.name);
-            let mut p = NetBufPacker::alloc(total, hdr)?;
-            let name = p.push_wstr(&user.name);
-            std::ptr::write_unaligned(p.base() as *mut UserInfo0, UserInfo0 { usri0_name: name });
-            Ok(p.base())
-        }
-        1 => {
-            let hdr = std::mem::size_of::<UserInfo1>();
-            let total = hdr
-                + wstr_bytes(&user.name)
-                + wstr_bytes(empty)
-                + wstr_bytes(&user.home_dir)
-                + wstr_bytes(&user.comment)
-                + wstr_bytes(&user.script_path);
-            let mut p = NetBufPacker::alloc(total, hdr)?;
-            let info = UserInfo1 {
-                usri1_name: p.push_wstr(&user.name),
-                usri1_password: p.push_wstr(empty),
-                usri1_password_age: user.password_age,
-                usri1_priv: user.priv_level,
-                usri1_home_dir: p.push_wstr(&user.home_dir),
-                usri1_comment: p.push_wstr(&user.comment),
-                usri1_flags: user.flags,
-                usri1_script_path: p.push_wstr(&user.script_path),
-            };
-            std::ptr::write_unaligned(p.base() as *mut UserInfo1, info);
-            Ok(p.base())
-        }
-        2 | 3 | 4 => {
-            let hdr = match level {
-                2 => std::mem::size_of::<UserInfo2>(),
-                3 => std::mem::size_of::<UserInfo3>(),
-                _ => std::mem::size_of::<UserInfo4>(),
-            };
-            let logon_srv = format!("\\\\{}", host_computer_name());
-            let sid = make_user_sid(user.rid);
-            let extra_sid = if level == 4 { sid.len() } else { 0 };
-            let extra_strings = if level >= 3 {
-                wstr_bytes(empty) + wstr_bytes(empty)
-            } else {
-                0
-            };
-            let total = hdr
-                + wstr_bytes(&user.name)
-                + wstr_bytes(empty)
-                + wstr_bytes(&user.home_dir)
-                + wstr_bytes(&user.comment)
-                + wstr_bytes(&user.script_path)
-                + wstr_bytes(&user.full_name)
-                + wstr_bytes(&user.usr_comment)
-                + wstr_bytes(empty)
-                + wstr_bytes(empty)
-                + wstr_bytes(&logon_srv)
-                + extra_strings
-                + extra_sid;
-            let mut p = NetBufPacker::alloc(total, hdr)?;
-            let base = UserInfo2 {
-                usri2_name: p.push_wstr(&user.name),
-                usri2_password: p.push_wstr(empty),
-                usri2_password_age: user.password_age,
-                usri2_priv: user.priv_level,
-                usri2_home_dir: p.push_wstr(&user.home_dir),
-                usri2_comment: p.push_wstr(&user.comment),
-                usri2_flags: user.flags,
-                usri2_script_path: p.push_wstr(&user.script_path),
-                usri2_auth_flags: 0,
-                usri2_full_name: p.push_wstr(&user.full_name),
-                usri2_usr_comment: p.push_wstr(&user.usr_comment),
-                usri2_parms: p.push_wstr(empty),
-                usri2_workstations: p.push_wstr(empty),
-                usri2_last_logon: 0,
-                usri2_last_logoff: 0,
-                usri2_acct_expires: u32::MAX,
-                usri2_max_storage: u32::MAX,
-                usri2_units_per_week: 168,
-                usri2_logon_hours: std::ptr::null_mut(),
-                usri2_bad_pw_count: 0,
-                usri2_num_logons: 1,
-                usri2_logon_server: p.push_wstr(&logon_srv),
-                usri2_country_code: 0,
-                usri2_code_page: 0,
-            };
-            match level {
-                2 => std::ptr::write_unaligned(p.base() as *mut UserInfo2, base),
-                3 => {
-                    let info3 = UserInfo3 {
-                        base,
-                        usri3_user_id: user.rid,
-                        usri3_primary_group_id: DOMAIN_GROUP_RID_USERS,
-                        usri3_profile: p.push_wstr(empty),
-                        usri3_home_dir_drive: p.push_wstr(empty),
-                        usri3_password_expired: 0,
-                    };
-                    std::ptr::write_unaligned(p.base() as *mut UserInfo3, info3);
-                }
-                _ => {
-                    let profile = p.push_wstr(empty);
-                    let drive = p.push_wstr(empty);
-                    let sid_ptr = p.push_bytes(&sid);
-                    let info4 = UserInfo4 {
-                        base,
-                        usri4_user_sid: sid_ptr,
-                        usri4_primary_group_id: DOMAIN_GROUP_RID_USERS,
-                        usri4_profile: profile,
-                        usri4_home_dir_drive: drive,
-                        usri4_password_expired: 0,
-                    };
-                    std::ptr::write_unaligned(p.base() as *mut UserInfo4, info4);
-                }
-            }
-            Ok(p.base())
-        }
-        10 => {
-            let hdr = std::mem::size_of::<UserInfo10>();
-            let total = hdr
-                + wstr_bytes(&user.name)
-                + wstr_bytes(&user.comment)
-                + wstr_bytes(&user.usr_comment)
-                + wstr_bytes(&user.full_name);
-            let mut p = NetBufPacker::alloc(total, hdr)?;
-            let info = UserInfo10 {
-                usri10_name: p.push_wstr(&user.name),
-                usri10_comment: p.push_wstr(&user.comment),
-                usri10_usr_comment: p.push_wstr(&user.usr_comment),
-                usri10_full_name: p.push_wstr(&user.full_name),
-            };
-            std::ptr::write_unaligned(p.base() as *mut UserInfo10, info);
-            Ok(p.base())
-        }
-        11 => {
-            let hdr = std::mem::size_of::<UserInfo11>();
-            let logon_srv = format!("\\\\{}", host_computer_name());
-            let total = hdr
-                + wstr_bytes(&user.name)
-                + wstr_bytes(&user.comment)
-                + wstr_bytes(&user.usr_comment)
-                + wstr_bytes(&user.full_name)
-                + wstr_bytes(&user.home_dir)
-                + wstr_bytes(empty)
-                + wstr_bytes(&logon_srv)
-                + wstr_bytes(empty);
-            let mut p = NetBufPacker::alloc(total, hdr)?;
-            let info = UserInfo11 {
-                usri11_name: p.push_wstr(&user.name),
-                usri11_comment: p.push_wstr(&user.comment),
-                usri11_usr_comment: p.push_wstr(&user.usr_comment),
-                usri11_full_name: p.push_wstr(&user.full_name),
-                usri11_priv: user.priv_level,
-                usri11_auth_flags: 0,
-                usri11_password_age: user.password_age,
-                usri11_home_dir: p.push_wstr(&user.home_dir),
-                usri11_parms: p.push_wstr(empty),
-                usri11_last_logon: 0,
-                usri11_last_logoff: 0,
-                usri11_bad_pw_count: 0,
-                usri11_num_logons: 1,
-                usri11_logon_server: p.push_wstr(&logon_srv),
-                usri11_country_code: 0,
-                usri11_workstations: p.push_wstr(empty),
-                usri11_max_storage: u32::MAX,
-                usri11_units_per_week: 168,
-                usri11_logon_hours: std::ptr::null_mut(),
-                usri11_code_page: 0,
-            };
-            std::ptr::write_unaligned(p.base() as *mut UserInfo11, info);
-            Ok(p.base())
-        }
-        20 => {
-            let hdr = std::mem::size_of::<UserInfo20>();
-            let total = hdr
-                + wstr_bytes(&user.name)
-                + wstr_bytes(&user.full_name)
-                + wstr_bytes(&user.comment);
-            let mut p = NetBufPacker::alloc(total, hdr)?;
-            let info = UserInfo20 {
-                usri20_name: p.push_wstr(&user.name),
-                usri20_full_name: p.push_wstr(&user.full_name),
-                usri20_comment: p.push_wstr(&user.comment),
-                usri20_flags: user.flags,
-                usri20_user_id: user.rid,
-            };
-            std::ptr::write_unaligned(p.base() as *mut UserInfo20, info);
-            Ok(p.base())
-        }
-        23 => {
-            let hdr = std::mem::size_of::<UserInfo23>();
-            let sid = make_user_sid(user.rid);
-            let total = hdr
-                + wstr_bytes(&user.name)
-                + wstr_bytes(&user.full_name)
-                + wstr_bytes(&user.comment)
-                + sid.len();
-            let mut p = NetBufPacker::alloc(total, hdr)?;
-            let info = UserInfo23 {
-                usri23_name: p.push_wstr(&user.name),
-                usri23_full_name: p.push_wstr(&user.full_name),
-                usri23_comment: p.push_wstr(&user.comment),
-                usri23_flags: user.flags,
-                usri23_user_sid: p.push_bytes(&sid),
-            };
-            std::ptr::write_unaligned(p.base() as *mut UserInfo23, info);
-            Ok(p.base())
-        }
-        _ => Err(ERROR_INVALID_LEVEL),
-    }
-}
 
 pub unsafe extern "win64" fn NetUserGetInfo(
     servername: LPCWSTR,
@@ -1226,21 +908,29 @@ pub unsafe extern "win64" fn NetUserGetInfo(
     if username.is_null() || bufptr.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
+    bufptr.write_unaligned(std::ptr::null_mut());
     match validate_servername(servername) {
         Ok(true) => {}
         Ok(false) => return NERR_INVALID_COMPUTER,
         Err(e) => return e,
     }
-    let uname = read_wide_z(username, DEFAULT_MAX_STR_LEN);
-    let Some(user) = find_user(&uname) else {
+    if let Err(e) = users::header(level, true) {
+        return e;
+    }
+    let name = read_wide_z(username, DEFAULT_MAX_STR_LEN);
+    let users = match accounts::users(level, Some(&name)) {
+        Ok(rows) => rows,
+        Err(e) => return e,
+    };
+    let Some(user) = users.first() else {
         return NERR_USER_NOT_FOUND;
     };
-    match build_user_info_single(&user, level) {
-        Ok(ptr) => {
-            std::ptr::write_unaligned(bufptr, ptr);
+    match users::pack(std::slice::from_ref(user), level, MAX_PREFERRED_LENGTH) {
+        Ok((buf, 1)) => {
+            bufptr.write_unaligned(buf);
             NERR_SUCCESS
         }
+        Ok(_) => ERROR_NOT_ENOUGH_MEMORY,
         Err(e) => e,
     }
 }
@@ -1258,250 +948,54 @@ pub unsafe extern "win64" fn NetUserEnum(
     if bufptr.is_null() || entriesread.is_null() || totalentries.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    std::ptr::write_unaligned(entriesread, 0);
-    std::ptr::write_unaligned(totalentries, 0);
-
+    bufptr.write_unaligned(std::ptr::null_mut());
+    entriesread.write_unaligned(0);
+    totalentries.write_unaligned(0);
     match validate_servername(servername) {
         Ok(true) => {}
         Ok(false) => return NERR_INVALID_COMPUTER,
         Err(e) => return e,
     }
-
-    let users: Vec<UserRecord> = all_local_users()
-        .into_iter()
-        .filter(|u| {
-            if filter == 0 || (filter & FILTER_NORMAL_ACCOUNT) != 0 {
-                (u.flags & UF_NORMAL_ACCOUNT) != 0
-            } else {
-                false
-            }
-        })
-        .collect();
-
-    let start = if !resume_handle.is_null() {
-        std::ptr::read_unaligned(resume_handle) as usize
-    } else {
-        0
-    };
-    let slice = if start < users.len() { &users[start..] } else { &[] };
-    std::ptr::write_unaligned(totalentries, slice.len() as DWORD);
-
-    let item_size = match level {
-        0 => std::mem::size_of::<UserInfo0>(),
-        1 => std::mem::size_of::<UserInfo1>(),
-        2 => std::mem::size_of::<UserInfo2>(),
-        3 => std::mem::size_of::<UserInfo3>(),
-        10 => std::mem::size_of::<UserInfo10>(),
-        11 => std::mem::size_of::<UserInfo11>(),
-        20 => std::mem::size_of::<UserInfo20>(),
-        _ => return ERROR_INVALID_LEVEL,
-    };
-
-    if slice.is_empty() {
-        if !resume_handle.is_null() {
-            std::ptr::write_unaligned(resume_handle, 0);
-        }
-        return NERR_SUCCESS;
+    if let Err(e) = users::header(level, false) {
+        return e;
     }
-
-    let entry_bytes = |u: &UserRecord| -> usize {
-        match level {
-            0 => item_size + wstr_bytes(&u.name),
-            1 => {
-                item_size
-                    + wstr_bytes(&u.name)
-                    + wstr_bytes("")
-                    + wstr_bytes(&u.home_dir)
-                    + wstr_bytes(&u.comment)
-                    + wstr_bytes(&u.script_path)
-            }
-            2 | 3 => {
-                let logon = format!("\\\\{}", host_computer_name());
-                item_size
-                    + wstr_bytes(&u.name)
-                    + wstr_bytes("")
-                    + wstr_bytes(&u.home_dir)
-                    + wstr_bytes(&u.comment)
-                    + wstr_bytes(&u.script_path)
-                    + wstr_bytes(&u.full_name)
-                    + wstr_bytes(&u.usr_comment)
-                    + wstr_bytes("")
-                    + wstr_bytes("")
-                    + wstr_bytes(&logon)
-                    + if level == 3 { wstr_bytes("") * 2 } else { 0 }
-            }
-            10 => {
-                item_size
-                    + wstr_bytes(&u.name)
-                    + wstr_bytes(&u.comment)
-                    + wstr_bytes(&u.usr_comment)
-                    + wstr_bytes(&u.full_name)
-            }
-            11 => {
-                let logon = format!("\\\\{}", host_computer_name());
-                item_size
-                    + wstr_bytes(&u.name)
-                    + wstr_bytes(&u.comment)
-                    + wstr_bytes(&u.usr_comment)
-                    + wstr_bytes(&u.full_name)
-                    + wstr_bytes(&u.home_dir)
-                    + wstr_bytes("")
-                    + wstr_bytes(&logon)
-                    + wstr_bytes("")
-            }
-            20 => {
-                item_size
-                    + wstr_bytes(&u.name)
-                    + wstr_bytes(&u.full_name)
-                    + wstr_bytes(&u.comment)
-            }
-            _ => 0,
-        }
-    };
-
-    let mut fit = 0usize;
-    let mut total_bytes = 0usize;
-    for u in slice {
-        let eb = entry_bytes(u);
-        if prefmaxlen != MAX_PREFERRED_LENGTH && total_bytes + eb > prefmaxlen as usize {
-            break;
-        }
-        total_bytes += eb;
-        fit += 1;
-    }
-
-    if fit == 0 {
-        return ERROR_MORE_DATA;
-    }
-
-    let hdr_bytes = fit * item_size;
-    let mut p = match NetBufPacker::alloc(total_bytes, hdr_bytes) {
-        Ok(p) => p,
+    let mut users = match accounts::users(level, None) {
+        Ok(rows) => rows,
         Err(e) => return e,
     };
-    let logon = format!("\\\\{}", host_computer_name());
 
-    for (i, u) in slice[..fit].iter().enumerate() {
-        match level {
-            0 => {
-                let info = UserInfo0 { usri0_name: p.push_wstr(&u.name) };
-                std::ptr::write_unaligned((p.base() as *mut UserInfo0).add(i), info);
-            }
-            1 => {
-                let info = UserInfo1 {
-                    usri1_name: p.push_wstr(&u.name),
-                    usri1_password: p.push_wstr(""),
-                    usri1_password_age: u.password_age,
-                    usri1_priv: u.priv_level,
-                    usri1_home_dir: p.push_wstr(&u.home_dir),
-                    usri1_comment: p.push_wstr(&u.comment),
-                    usri1_flags: u.flags,
-                    usri1_script_path: p.push_wstr(&u.script_path),
-                };
-                std::ptr::write_unaligned((p.base() as *mut UserInfo1).add(i), info);
-            }
-            2 | 3 => {
-                let base = UserInfo2 {
-                    usri2_name: p.push_wstr(&u.name),
-                    usri2_password: p.push_wstr(""),
-                    usri2_password_age: u.password_age,
-                    usri2_priv: u.priv_level,
-                    usri2_home_dir: p.push_wstr(&u.home_dir),
-                    usri2_comment: p.push_wstr(&u.comment),
-                    usri2_flags: u.flags,
-                    usri2_script_path: p.push_wstr(&u.script_path),
-                    usri2_auth_flags: 0,
-                    usri2_full_name: p.push_wstr(&u.full_name),
-                    usri2_usr_comment: p.push_wstr(&u.usr_comment),
-                    usri2_parms: p.push_wstr(""),
-                    usri2_workstations: p.push_wstr(""),
-                    usri2_last_logon: 0,
-                    usri2_last_logoff: 0,
-                    usri2_acct_expires: u32::MAX,
-                    usri2_max_storage: u32::MAX,
-                    usri2_units_per_week: 168,
-                    usri2_logon_hours: std::ptr::null_mut(),
-                    usri2_bad_pw_count: 0,
-                    usri2_num_logons: 1,
-                    usri2_logon_server: p.push_wstr(&logon),
-                    usri2_country_code: 0,
-                    usri2_code_page: 0,
-                };
-                if level == 2 {
-                    std::ptr::write_unaligned((p.base() as *mut UserInfo2).add(i), base);
-                } else {
-                    let info3 = UserInfo3 {
-                        base,
-                        usri3_user_id: u.rid,
-                        usri3_primary_group_id: DOMAIN_GROUP_RID_USERS,
-                        usri3_profile: p.push_wstr(""),
-                        usri3_home_dir_drive: p.push_wstr(""),
-                        usri3_password_expired: 0,
-                    };
-                    std::ptr::write_unaligned((p.base() as *mut UserInfo3).add(i), info3);
-                }
-            }
-            10 => {
-                let info = UserInfo10 {
-                    usri10_name: p.push_wstr(&u.name),
-                    usri10_comment: p.push_wstr(&u.comment),
-                    usri10_usr_comment: p.push_wstr(&u.usr_comment),
-                    usri10_full_name: p.push_wstr(&u.full_name),
-                };
-                std::ptr::write_unaligned((p.base() as *mut UserInfo10).add(i), info);
-            }
-            11 => {
-                let info = UserInfo11 {
-                    usri11_name: p.push_wstr(&u.name),
-                    usri11_comment: p.push_wstr(&u.comment),
-                    usri11_usr_comment: p.push_wstr(&u.usr_comment),
-                    usri11_full_name: p.push_wstr(&u.full_name),
-                    usri11_priv: u.priv_level,
-                    usri11_auth_flags: 0,
-                    usri11_password_age: u.password_age,
-                    usri11_home_dir: p.push_wstr(&u.home_dir),
-                    usri11_parms: p.push_wstr(""),
-                    usri11_last_logon: 0,
-                    usri11_last_logoff: 0,
-                    usri11_bad_pw_count: 0,
-                    usri11_num_logons: 1,
-                    usri11_logon_server: p.push_wstr(&logon),
-                    usri11_country_code: 0,
-                    usri11_workstations: p.push_wstr(""),
-                    usri11_max_storage: u32::MAX,
-                    usri11_units_per_week: 168,
-                    usri11_logon_hours: std::ptr::null_mut(),
-                    usri11_code_page: 0,
-                };
-                std::ptr::write_unaligned((p.base() as *mut UserInfo11).add(i), info);
-            }
-            20 => {
-                let info = UserInfo20 {
-                    usri20_name: p.push_wstr(&u.name),
-                    usri20_full_name: p.push_wstr(&u.full_name),
-                    usri20_comment: p.push_wstr(&u.comment),
-                    usri20_flags: u.flags,
-                    usri20_user_id: u.rid,
-                };
-                std::ptr::write_unaligned((p.base() as *mut UserInfo20).add(i), info);
-            }
-            _ => {}
-        }
+    // lmaccess.h maps FILTER_TEMP_DUPLICATE_ACCOUNT, FILTER_NORMAL_ACCOUNT
+    // and the three trust-account filter bits to their UF_* bits at +8.
+    if filter != 0 {
+        let mask = (filter & 0x3b) << 8;
+        users.retain(|user| user.flags & mask != 0);
     }
-
-    std::ptr::write_unaligned(bufptr, p.base());
-    std::ptr::write_unaligned(entriesread, fit as DWORD);
-    if fit < slice.len() {
-        if !resume_handle.is_null() {
-            std::ptr::write_unaligned(resume_handle, (start + fit) as DWORD);
-        }
-        ERROR_MORE_DATA
+    if users.len() > DWORD::MAX as usize {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    let start = if resume_handle.is_null() {
+        0
     } else {
-        if !resume_handle.is_null() {
-            std::ptr::write_unaligned(resume_handle, 0);
-        }
+        resume_handle.read_unaligned() as usize
+    };
+    let remaining = users.get(start..).unwrap_or_default();
+    totalentries.write_unaligned(remaining.len() as DWORD);
+    let (buffer, count) = match users::pack(remaining, level, prefmaxlen) {
+        Ok(page) => page,
+        Err(e) => return e,
+    };
+    bufptr.write_unaligned(buffer);
+    entriesread.write_unaligned(count as DWORD);
+    let more = count < remaining.len();
+    if !resume_handle.is_null() {
+        resume_handle.write_unaligned(if more { (start + count) as DWORD } else { 0 });
+    }
+    if !more {
         NERR_SUCCESS
+    } else if count == 0 {
+        NERR_BUF_TOO_SMALL
+    } else {
+        ERROR_MORE_DATA
     }
 }
 
@@ -1648,92 +1142,38 @@ pub unsafe extern "win64" fn NetUserGetGroups(
     entriesread: *mut DWORD,
     totalentries: *mut DWORD,
 ) -> DWORD {
-    if username.is_null() || bufptr.is_null() || entriesread.is_null() || totalentries.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    std::ptr::write_unaligned(entriesread, 0);
-    std::ptr::write_unaligned(totalentries, 0);
-    match validate_servername(servername) {
-        Ok(true) => {}
-        Ok(false) => return NERR_INVALID_COMPUTER,
-        Err(e) => return e,
-    }
-    if level != 0 {
-        return ERROR_INVALID_LEVEL;
-    }
-    let uname = read_wide_z(username, DEFAULT_MAX_STR_LEN);
-    if find_user(&uname).is_none() {
-        return NERR_USER_NOT_FOUND;
-    }
-    let gname = "None";
-    let hdr = std::mem::size_of::<LocalGroupUsersInfo0>();
-    let total = hdr + wstr_bytes(gname);
-    std::ptr::write_unaligned(totalentries, 1);
-    if prefmaxlen != MAX_PREFERRED_LENGTH && (prefmaxlen as usize) < total {
-        return ERROR_MORE_DATA;
-    }
-    let mut p = match NetBufPacker::alloc(total, hdr) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    let s = p.push_wstr(gname);
-    std::ptr::write_unaligned(
-        p.base() as *mut LocalGroupUsersInfo0,
-        LocalGroupUsersInfo0 { lgrui0_name: s },
-    );
-    std::ptr::write_unaligned(bufptr, p.base());
-    std::ptr::write_unaligned(entriesread, 1);
-    NERR_SUCCESS
+    enumerate_accounts(
+        servername,
+        accounts::Query::UserGroups(username),
+        level,
+        bufptr,
+        prefmaxlen,
+        entriesread,
+        totalentries,
+        std::ptr::null_mut(),
+    )
 }
 
 pub unsafe extern "win64" fn NetUserGetLocalGroups(
     servername: LPCWSTR,
     username: LPCWSTR,
     level: DWORD,
-    _flags: DWORD,
+    flags: DWORD,
     bufptr: *mut *mut u8,
     prefmaxlen: DWORD,
     entriesread: *mut DWORD,
     totalentries: *mut DWORD,
 ) -> DWORD {
-    if username.is_null() || bufptr.is_null() || entriesread.is_null() || totalentries.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    std::ptr::write_unaligned(entriesread, 0);
-    std::ptr::write_unaligned(totalentries, 0);
-    match validate_servername(servername) {
-        Ok(true) => {}
-        Ok(false) => return NERR_INVALID_COMPUTER,
-        Err(e) => return e,
-    }
-    if level != 0 {
-        return ERROR_INVALID_LEVEL;
-    }
-    let uname = read_wide_z(username, DEFAULT_MAX_STR_LEN);
-    if find_user(&uname).is_none() {
-        return NERR_USER_NOT_FOUND;
-    }
-    let gname = "Administrators";
-    let hdr = std::mem::size_of::<LocalGroupUsersInfo0>();
-    let total = hdr + wstr_bytes(gname);
-    std::ptr::write_unaligned(totalentries, 1);
-    if prefmaxlen != MAX_PREFERRED_LENGTH && (prefmaxlen as usize) < total {
-        return ERROR_MORE_DATA;
-    }
-    let mut p = match NetBufPacker::alloc(total, hdr) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    let s = p.push_wstr(gname);
-    std::ptr::write_unaligned(
-        p.base() as *mut LocalGroupUsersInfo0,
-        LocalGroupUsersInfo0 { lgrui0_name: s },
-    );
-    std::ptr::write_unaligned(bufptr, p.base());
-    std::ptr::write_unaligned(entriesread, 1);
-    NERR_SUCCESS
+    enumerate_accounts(
+        servername,
+        accounts::Query::UserAliases(username, flags),
+        level,
+        bufptr,
+        prefmaxlen,
+        entriesread,
+        totalentries,
+        std::ptr::null_mut(),
+    )
 }
 
 pub unsafe extern "win64" fn NetUserModalsGet(
@@ -1751,6 +1191,28 @@ pub unsafe extern "win64" fn NetUserModalsGet(
         Err(e) => return e,
     }
     match level {
+        1 => {
+            // USER_MODALS_INFO_1 describes the logon service. A standalone
+            // workstation does not run a Netlogon domain controller, even
+            // though its own local account database is authoritative.
+            const UAS_ROLE_STANDALONE: DWORD = 0;
+            let primary = match accounts::replica_source() {
+                Ok(primary) => primary,
+                Err(e) => return e,
+            };
+            let header = std::mem::size_of::<UserModalsInfo1>();
+            let mut p = match NetBufPacker::alloc(header + wstr_bytes(&primary), header) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            p.base()
+                .cast::<UserModalsInfo1>()
+                .write_unaligned(UserModalsInfo1 {
+                    usrmod1_role: UAS_ROLE_STANDALONE,
+                    usrmod1_primary: p.push_wstr(&primary),
+                });
+            p.publish(bufptr)
+        }
         2 => {
             let domain = host_computer_name();
             let sid = make_domain_sid();
@@ -1769,10 +1231,9 @@ pub unsafe extern "win64" fn NetUserModalsGet(
                     usrmod2_domain_id: sid_ptr,
                 },
             );
-            std::ptr::write_unaligned(bufptr, p.base());
-            NERR_SUCCESS
+            p.publish(bufptr)
         }
-        0 | 1 | 3 => NERR_INTERNAL_ERROR,
+        0 | 3 => NERR_INTERNAL_ERROR,
         _ => ERROR_INVALID_LEVEL,
     }
 }
@@ -1780,6 +1241,20 @@ pub unsafe extern "win64" fn NetUserModalsGet(
 // ---------------------------------------------------------------------------
 // Join / Workstation / Server APIs
 // ---------------------------------------------------------------------------
+
+unsafe fn allocate_name(value: &str, out: *mut LPWSTR) -> DWORD {
+    let Ok(bytes) = DWORD::try_from(wstr_bytes(value)) else {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    };
+    let mut raw = std::ptr::null_mut();
+    let status = NetApiBufferAllocate(bytes, &mut raw);
+    if status != NERR_SUCCESS {
+        return status;
+    }
+    write_wide_z(raw.cast(), bytes as usize / 2, value);
+    out.write_unaligned(raw.cast());
+    NERR_SUCCESS
+}
 
 pub unsafe extern "win64" fn NetGetJoinInformation(
     server: LPCWSTR,
@@ -1794,16 +1269,11 @@ pub unsafe extern "win64" fn NetGetJoinInformation(
         Ok(false) => return NERR_INVALID_COMPUTER,
         Err(e) => return e,
     }
-    let bytes = wstr_bytes(DEFAULT_WORKGROUP);
-    let mut raw: LPVOID = std::ptr::null_mut();
-    let st = NetApiBufferAllocate(bytes as DWORD, &mut raw);
-    if st != NERR_SUCCESS {
-        return st;
+    let status = allocate_name(DEFAULT_WORKGROUP, name_buffer);
+    if status == NERR_SUCCESS {
+        buffer_type.write_unaligned(NET_SETUP_WORKGROUP_NAME);
     }
-    write_wide_z(raw as *mut u16, bytes / 2, DEFAULT_WORKGROUP);
-    std::ptr::write_unaligned(name_buffer, raw as LPWSTR);
-    std::ptr::write_unaligned(buffer_type, NET_SETUP_WORKGROUP_NAME);
-    NERR_SUCCESS
+    status
 }
 
 pub unsafe extern "win64" fn NetWkstaGetInfo(
@@ -1814,38 +1284,99 @@ pub unsafe extern "win64" fn NetWkstaGetInfo(
     if bufptr.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
+    bufptr.write_unaligned(std::ptr::null_mut());
     match validate_servername(servername) {
         Ok(true) => {}
         Ok(false) => return ERROR_INVALID_LEVEL,
         Err(e) => return e,
     }
+    let header = match level {
+        100 => std::mem::size_of::<WkstaInfo100>(),
+        101 => std::mem::size_of::<WkstaInfo101>(),
+        102 => std::mem::size_of::<WkstaInfo102>(),
+        _ => return ERROR_INVALID_LEVEL,
+    };
     let comp = host_computer_name();
-    let langroup = DEFAULT_WORKGROUP;
     let lanroot = "C:\\Windows";
-    match level {
-        100 | 101 | 102 => {
-            let hdr = std::mem::size_of::<WkstaInfo102>();
-            let total = hdr + wstr_bytes(&comp) + wstr_bytes(langroup) + wstr_bytes(lanroot);
-            let mut p = match NetBufPacker::alloc(total, hdr) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let info = WkstaInfo102 {
-                wki102_platform_id: PLATFORM_ID_NT,
-                wki102_computername: p.push_wstr(&comp),
-                wki102_langroup: p.push_wstr(langroup),
-                wki102_ver_major: WIN_VER_MAJOR,
-                wki102_ver_minor: WIN_VER_MINOR,
-                wki102_lanroot: p.push_wstr(lanroot),
-                wki102_logged_on_users: 1,
-            };
-            std::ptr::write_unaligned(p.base() as *mut WkstaInfo102, info);
-            std::ptr::write_unaligned(bufptr, p.base());
-            NERR_SUCCESS
-        }
-        _ => ERROR_INVALID_LEVEL,
+    let mut bytes = header + wstr_bytes(&comp) + wstr_bytes(DEFAULT_WORKGROUP);
+    if level != 100 {
+        bytes += wstr_bytes(lanroot);
     }
+    let mut p = match NetBufPacker::alloc(bytes, header) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    // The first five members form the common WKSTA_INFO_100 prefix.
+    p.base()
+        .cast::<WkstaInfo100>()
+        .write_unaligned(WkstaInfo100 {
+            wki100_platform_id: PLATFORM_ID_NT,
+            wki100_computername: p.push_wstr(&comp),
+            wki100_langroup: p.push_wstr(DEFAULT_WORKGROUP),
+            wki100_ver_major: WIN_VER_MAJOR,
+            wki100_ver_minor: WIN_VER_MINOR,
+        });
+    if level != 100 {
+        let info = p.base().cast::<WkstaInfo101>();
+        std::ptr::addr_of_mut!((*info).wki101_lanroot).write_unaligned(p.push_wstr(lanroot));
+    }
+    if level == 102 {
+        let info = p.base().cast::<WkstaInfo102>();
+        // NetWkstaUserEnum exposes one current process identity.
+        std::ptr::addr_of_mut!((*info).wki102_logged_on_users).write_unaligned(1);
+    }
+    p.publish(bufptr)
+}
+
+unsafe fn workstation_user(level: DWORD, max_bytes: DWORD, bufptr: *mut *mut u8) -> DWORD {
+    let header = match level {
+        0 => std::mem::size_of::<WkstaUserInfo0>(),
+        1 => std::mem::size_of::<WkstaUserInfo1>(),
+        1101 => std::mem::size_of::<WkstaUserInfo1101>(),
+        _ => return ERROR_INVALID_LEVEL,
+    };
+    let name = match accounts::current_name() {
+        Ok(name) => name,
+        Err(e) => return e,
+    };
+    let computer = host_computer_name();
+    let size = header
+        + match level {
+            0 => wstr_bytes(&name),
+            1 => wstr_bytes(&name) + 2 * wstr_bytes(&computer) + wstr_bytes(""),
+            _ => wstr_bytes(""),
+        };
+    if size > max_bytes as usize {
+        return ERROR_MORE_DATA;
+    }
+    let mut buf = match NetBufPacker::alloc(size, header) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match level {
+        0 => buf
+            .base()
+            .cast::<WkstaUserInfo0>()
+            .write_unaligned(WkstaUserInfo0 {
+                wkui0_username: buf.push_wstr(&name),
+            }),
+        1 => buf
+            .base()
+            .cast::<WkstaUserInfo1>()
+            .write_unaligned(WkstaUserInfo1 {
+                wkui1_username: buf.push_wstr(&name),
+                wkui1_logon_domain: buf.push_wstr(&computer),
+                wkui1_oth_domains: buf.push_wstr(""),
+                wkui1_logon_server: buf.push_wstr(&computer),
+            }),
+        _ => buf
+            .base()
+            .cast::<WkstaUserInfo1101>()
+            .write_unaligned(WkstaUserInfo1101 {
+                wkui1101_oth_domains: buf.push_wstr(""),
+            }),
+    }
+    buf.publish(bufptr)
 }
 
 pub unsafe extern "win64" fn NetWkstaUserGetInfo(
@@ -1856,58 +1387,8 @@ pub unsafe extern "win64" fn NetWkstaUserGetInfo(
     if !reserved.is_null() || bufptr.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    let user = current_posix_user();
-    let comp = host_computer_name();
-    match level {
-        0 => {
-            let hdr = std::mem::size_of::<WkstaUserInfo0>();
-            let total = hdr + wstr_bytes(&user.name);
-            let mut p = match NetBufPacker::alloc(total, hdr) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let info = WkstaUserInfo0 {
-                wkui0_username: p.push_wstr(&user.name),
-            };
-            std::ptr::write_unaligned(p.base() as *mut WkstaUserInfo0, info);
-            std::ptr::write_unaligned(bufptr, p.base());
-            NERR_SUCCESS
-        }
-        1 => {
-            let hdr = std::mem::size_of::<WkstaUserInfo1>();
-            let total =
-                hdr + wstr_bytes(&user.name) + wstr_bytes(&comp) + wstr_bytes("") + wstr_bytes(&comp);
-            let mut p = match NetBufPacker::alloc(total, hdr) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let info = WkstaUserInfo1 {
-                wkui1_username: p.push_wstr(&user.name),
-                wkui1_logon_domain: p.push_wstr(&comp),
-                wkui1_oth_domains: p.push_wstr(""),
-                wkui1_logon_server: p.push_wstr(&comp),
-            };
-            std::ptr::write_unaligned(p.base() as *mut WkstaUserInfo1, info);
-            std::ptr::write_unaligned(bufptr, p.base());
-            NERR_SUCCESS
-        }
-        1101 => {
-            let hdr = std::mem::size_of::<WkstaUserInfo1101>();
-            let total = hdr + wstr_bytes("");
-            let mut p = match NetBufPacker::alloc(total, hdr) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let info = WkstaUserInfo1101 {
-                wkui1101_oth_domains: p.push_wstr(""),
-            };
-            std::ptr::write_unaligned(p.base() as *mut WkstaUserInfo1101, info);
-            std::ptr::write_unaligned(bufptr, p.base());
-            NERR_SUCCESS
-        }
-        _ => ERROR_INVALID_LEVEL,
-    }
+    bufptr.write_unaligned(std::ptr::null_mut());
+    workstation_user(level, MAX_PREFERRED_LENGTH, bufptr)
 }
 
 pub unsafe extern "win64" fn NetWkstaUserEnum(
@@ -1922,44 +1403,32 @@ pub unsafe extern "win64" fn NetWkstaUserEnum(
     if bufptr.is_null() || entriesread.is_null() || totalentries.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    std::ptr::write_unaligned(entriesread, 0);
-    std::ptr::write_unaligned(totalentries, 0);
+    bufptr.write_unaligned(std::ptr::null_mut());
+    entriesread.write_unaligned(0);
+    totalentries.write_unaligned(0);
     match validate_servername(servername) {
         Ok(true) => {}
         Ok(false) => return NERR_INVALID_COMPUTER,
         Err(e) => return e,
     }
-    if !resume_handle.is_null() && std::ptr::read_unaligned(resume_handle) > 0 {
-        std::ptr::write_unaligned(resume_handle, 0);
-        return NERR_SUCCESS;
-    }
     if !matches!(level, 0 | 1) {
         return ERROR_INVALID_LEVEL;
     }
-    let user = current_posix_user();
-    let comp = host_computer_name();
-    let total = if level == 0 {
-        std::mem::size_of::<WkstaUserInfo0>() + wstr_bytes(&user.name)
-    } else {
-        std::mem::size_of::<WkstaUserInfo1>()
-            + wstr_bytes(&user.name)
-            + wstr_bytes(&comp)
-            + wstr_bytes("")
-            + wstr_bytes(&comp)
-    };
-    std::ptr::write_unaligned(totalentries, 1);
-    if prefmaxlen != MAX_PREFERRED_LENGTH && (prefmaxlen as usize) < total {
-        return ERROR_MORE_DATA;
+    if !resume_handle.is_null() && resume_handle.read_unaligned() > 0 {
+        resume_handle.write_unaligned(0);
+        return NERR_SUCCESS;
     }
-    let st = NetWkstaUserGetInfo(std::ptr::null(), level, bufptr);
-    if st == NERR_SUCCESS {
-        std::ptr::write_unaligned(entriesread, 1);
+    let status = workstation_user(level, prefmaxlen, bufptr);
+    if matches!(status, NERR_SUCCESS | ERROR_MORE_DATA) {
+        totalentries.write_unaligned(1);
+    }
+    if status == NERR_SUCCESS {
+        entriesread.write_unaligned(1);
         if !resume_handle.is_null() {
-            std::ptr::write_unaligned(resume_handle, 0);
+            resume_handle.write_unaligned(0);
         }
     }
-    st
+    status
 }
 
 pub unsafe extern "win64" fn NetServerGetInfo(
@@ -1978,7 +1447,21 @@ pub unsafe extern "win64" fn NetServerGetInfo(
     }
     let comp = host_computer_name();
     match level {
-        100 | 101 => {
+        100 => {
+            let hdr = std::mem::size_of::<ServerInfo100>();
+            let mut p = match NetBufPacker::alloc(hdr + wstr_bytes(&comp), hdr) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            p.base()
+                .cast::<ServerInfo100>()
+                .write_unaligned(ServerInfo100 {
+                    sv100_platform_id: PLATFORM_ID_NT,
+                    sv100_name: p.push_wstr(&comp),
+                });
+            p.publish(bufptr)
+        }
+        101 => {
             let hdr = std::mem::size_of::<ServerInfo101>();
             let total = hdr + wstr_bytes(&comp) + wstr_bytes("");
             let mut p = match NetBufPacker::alloc(total, hdr) {
@@ -1994,8 +1477,7 @@ pub unsafe extern "win64" fn NetServerGetInfo(
                 sv101_comment: p.push_wstr(""),
             };
             std::ptr::write_unaligned(p.base() as *mut ServerInfo101, info);
-            std::ptr::write_unaligned(bufptr, p.base());
-            NERR_SUCCESS
+            p.publish(bufptr)
         }
         102 => {
             let hdr = std::mem::size_of::<ServerInfo102>();
@@ -2021,10 +1503,414 @@ pub unsafe extern "win64" fn NetServerGetInfo(
                 sv102_userpath: p.push_wstr(userpath),
             };
             std::ptr::write_unaligned(p.base() as *mut ServerInfo102, info);
-            std::ptr::write_unaligned(bufptr, p.base());
-            NERR_SUCCESS
+            p.publish(bufptr)
         }
         _ => ERROR_INVALID_LEVEL,
+    }
+}
+
+// The guest drive namespace is the source of truth. Do not scan host volumes
+// or try to open a connection to a remote server.
+pub unsafe extern "win64" fn NetServerDiskEnum(
+    servername: LPCWSTR,
+    level: DWORD,
+    bufptr: *mut *mut u8,
+    _prefmaxlen: DWORD,
+    entriesread: *mut DWORD,
+    totalentries: *mut DWORD,
+    resume_handle: *mut DWORD,
+) -> DWORD {
+    if bufptr.is_null() || entriesread.is_null() || totalentries.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    bufptr.write_unaligned(std::ptr::null_mut());
+    entriesread.write_unaligned(0);
+    totalentries.write_unaligned(0);
+    if level != 0 {
+        return ERROR_INVALID_LEVEL;
+    }
+    match validate_servername(servername) {
+        Ok(true) => {}
+        Ok(false) => {
+            log::warn!("netapi32!NetServerDiskEnum: remote target unsupported");
+            return ERROR_NOT_SUPPORTED;
+        }
+        Err(e) => return e,
+    }
+
+    // The documented Windows implementation ignores prefmaxlen. Each entry
+    // has three WCHARs, unlike the four returned by GetLogicalDriveStringsW.
+    let mask = crate::kernel32::file::GetLogicalDrives() & 0x03ff_ffff;
+    let start = if resume_handle.is_null() {
+        0
+    } else {
+        resume_handle.read_unaligned()
+    };
+    let count = mask.count_ones().saturating_sub(start);
+    if count != 0 {
+        let mut raw = std::ptr::null_mut();
+        let status = NetApiBufferAllocate((3 * count + 1) * 2, &mut raw);
+        if status != NERR_SUCCESS {
+            return status;
+        }
+        let mut dest = raw.cast::<u16>();
+        for i in (0..26u8)
+            .filter(|&i| mask & (1 << i) != 0)
+            .skip(start as usize)
+        {
+            dest.write_unaligned(u16::from(b'A' + i));
+            dest.add(1).write_unaligned(u16::from(b':'));
+            dest.add(2).write_unaligned(0);
+            dest = dest.add(3);
+        }
+        dest.write_unaligned(0);
+        bufptr.write_unaligned(raw.cast());
+    }
+    entriesread.write_unaligned(count);
+    totalentries.write_unaligned(count);
+    if !resume_handle.is_null() {
+        resume_handle.write_unaligned(0);
+    }
+    NERR_SUCCESS
+}
+
+// NetRemoteComputerSupports is also used to query the local redirector.
+// The in-process backend speaks Unicode. It provides no remote protocols.
+pub unsafe extern "win64" fn NetRemoteComputerSupports(
+    servername: LPCWSTR,
+    options_wanted: DWORD,
+    options_supported: *mut DWORD,
+) -> DWORD {
+    const SUPPORTS_UNICODE: DWORD = 0x10;
+    const SUPPORTS_LOCAL: DWORD = 0x20;
+    if options_wanted == 0 || options_supported.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    match validate_servername(servername) {
+        Ok(true) => {}
+        Ok(false) => {
+            log::warn!("netapi32!NetRemoteComputerSupports: remote target unsupported");
+            return ERROR_NOT_SUPPORTED;
+        }
+        Err(e) => return e,
+    }
+    // SUPPORTS_LOCAL requests all local features, including Unicode.
+    let requested = if options_wanted & SUPPORTS_LOCAL != 0 {
+        options_wanted | SUPPORTS_UNICODE
+    } else {
+        options_wanted
+    };
+    options_supported.write_unaligned(requested & SUPPORTS_UNICODE);
+    NERR_SUCCESS
+}
+
+// Wine 12.0-rc2 dlls/wkscli/wkscli.spec, lmjoin.h (Netapi32.dll).
+// [MS-WKST] 3.2.4.16 and Appendix B <89>-<93>. DNS machine names
+// require a syntax check only. Even a workgroup check would require
+// registering a NetBIOS name, which the guest cannot do offline.
+pub unsafe extern "win64" fn NetValidateName(
+    server: LPCWSTR,
+    name: LPCWSTR,
+    account: LPCWSTR,
+    password: LPCWSTR,
+    name_type: i32,
+) -> DWORD {
+    use crate::misc::dnsapi;
+    const NET_SETUP_DNS_MACHINE: i32 = 5;
+    const ERROR_INVALID_COMPUTERNAME: DWORD = 1210;
+    const RPC_E_REMOTE_DISABLED: DWORD = 0x8001_011c;
+
+    if name.is_null() || !(1..=NET_SETUP_DNS_MACHINE).contains(&name_type) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if name_type != NET_SETUP_DNS_MACHINE || !account.is_null() || !password.is_null() {
+        log::warn!("netapi32!NetValidateName: only local DNS syntax checks without credentials are supported");
+        return ERROR_NOT_SUPPORTED;
+    }
+    match validate_servername(server) {
+        Ok(true) => {}
+        Ok(false) => return RPC_E_REMOTE_DISABLED,
+        Err(_) => return ERROR_INVALID_COMPUTERNAME,
+    }
+
+    // Copy once and terminate the bounded snapshot for DNSAPI. A standalone
+    // root label and control characters are invalid in this WKST mode.
+    let mut units = crate::strings::read_wide_units_z(name, 256);
+    if units.len() > 255 || units.first() == Some(&u16::from(b'.')) || units.iter().any(|&u| u < 32)
+    {
+        return ERROR_INVALID_NAME;
+    }
+    units.push(0);
+    let status = dnsapi::DnsValidateName_W(units.as_ptr(), dnsapi::DNS_NAME_HOSTNAME_FULL);
+    // The generic parser accepts DEL. It is outside the RFC 1035 host alphabet.
+    if status == 0 && units.contains(&0x7f) {
+        return dnsapi::DNS_ERROR_NON_RFC_NAME as DWORD;
+    }
+    status as DWORD
+}
+
+// LAN Manager names. Wine 12's netapi32.spec lists the I_NetName entry
+// points, but the C stubs treat the last two arguments as opaque pointers.
+// The Win64 arguments are two DWORDs (NameType, Flags). See [MS-SRVS]
+// 2.2.2.8 and 3.1.4.32-34, and the MinGW netapi32.def entry points.
+const NAMETYPE_COMPUTER: DWORD = 4;
+const NAMETYPE_DOMAIN: DWORD = 6;
+const NAMETYPE_MESSAGE: DWORD = 10;
+const NAMETYPE_MESSAGEDEST: DWORD = 11;
+const NAME_LM2: DWORD = 0x8000_0000;
+const NAME_ALREADY_CANONICAL: DWORD = 1;
+
+unsafe fn checked_name(name: LPCWSTR, kind: DWORD) -> Result<Vec<u16>, DWORD> {
+    if name.is_null() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let limit = match kind {
+        1 | 3 => 256, // user, group
+        2 | 12 => {
+            log::warn!("netapi32!NetpwName: name type {kind} unsupported");
+            return Err(ERROR_NOT_SUPPORTED);
+        }
+        NAMETYPE_COMPUTER | 8 | NAMETYPE_MESSAGEDEST => 260,
+        5 => 16, // event
+        NAMETYPE_DOMAIN | NAMETYPE_MESSAGE | 13 => 15,
+        7 | 9 => 80, // service, share
+        _ => return Err(ERROR_INVALID_PARAMETER),
+    };
+    let units = crate::strings::read_wide_units_z(name, limit + 1);
+    let space = u16::from(b' ');
+    let star = u16::from(b'*');
+    if units.len() > limit || units.iter().all(|&u| u == space || u == u16::from(b'.')) {
+        return Err(ERROR_INVALID_NAME);
+    }
+    let invalid = b"\"/\\[]:|<>+=;,?";
+    if units
+        .iter()
+        .any(|&u| u < 32 || (u < 128 && invalid.contains(&(u as u8))))
+    {
+        return Err(ERROR_INVALID_NAME);
+    }
+    match kind {
+        NAMETYPE_COMPUTER
+            if units[0] == space || units.last() == Some(&space) || units.contains(&star) =>
+        {
+            return Err(ERROR_INVALID_NAME);
+        }
+        NAMETYPE_DOMAIN if units.contains(&star) || units.contains(&space) => {
+            return Err(ERROR_INVALID_NAME);
+        }
+        NAMETYPE_MESSAGEDEST
+            if units[..units.len() - 1].contains(&star)
+                || (units.len() == limit && units.last() != Some(&star)) =>
+        {
+            return Err(ERROR_INVALID_NAME);
+        }
+        _ => {}
+    }
+    Ok(units)
+}
+
+// [MS-SRVS] ITYPE_UNC_COMPNAME is a bare UNC computer component. Apply
+// the computer-name restrictions as well as the lexical path grammar.
+pub unsafe extern "win64" fn NetpIsUncComputerNameValid(computer: LPCWSTR) -> BOOL {
+    if paths::path_type(computer, 0) != Ok(paths::UNC_COMPUTER) {
+        return 0;
+    }
+    BOOL::from(checked_name(computer.add(2), NAMETYPE_COMPUTER).is_ok())
+}
+
+pub unsafe extern "win64" fn NetpwNameValidate(
+    name: LPCWSTR,
+    name_type: DWORD,
+    flags: DWORD,
+) -> DWORD {
+    if flags != 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    match checked_name(name, name_type) {
+        Ok(_) => NERR_SUCCESS,
+        Err(e) => e,
+    }
+}
+
+pub unsafe extern "win64" fn I_NetNameValidate(
+    servername: LPCWSTR,
+    name: LPCWSTR,
+    name_type: DWORD,
+    flags: DWORD,
+) -> DWORD {
+    match validate_servername(servername) {
+        Ok(true) => NetpwNameValidate(name, name_type, flags),
+        Ok(false) => NERR_INVALID_COMPUTER,
+        Err(e) => e,
+    }
+}
+
+pub unsafe extern "win64" fn NetpwNameCompare(
+    name1: LPCWSTR,
+    name2: LPCWSTR,
+    name_type: DWORD,
+    flags: DWORD,
+) -> LONG {
+    if flags & !(NAME_LM2 | NAME_ALREADY_CANONICAL) != 0 {
+        return ERROR_INVALID_PARAMETER as LONG;
+    }
+    let legacy = flags & NAME_LM2 != 0;
+    let already_canonical = flags & NAME_ALREADY_CANONICAL != 0;
+    let key = |name| -> Result<Vec<u16>, DWORD> {
+        let mut units = checked_name(name, name_type)?;
+        if !already_canonical {
+            let canonical_limit = match (legacy, name_type) {
+                (true, 1 | 3) => 20,
+                (true, NAMETYPE_COMPUTER | 7) => 15,
+                (true, 9) => 12,
+                (_, NAMETYPE_COMPUTER | 8 | NAMETYPE_MESSAGEDEST) => 259,
+                _ => units.len(),
+            };
+            units.truncate(canonical_limit);
+        }
+        // LM2 canonicalization itself uppercases message names, but the
+        // comparison of pre-canonicalized LM2 message names is case sensitive.
+        if !(already_canonical
+            && legacy
+            && matches!(name_type, NAMETYPE_MESSAGE | NAMETYPE_MESSAGEDEST))
+        {
+            for unit in &mut units {
+                *unit = crate::strings::wupper(*unit);
+            }
+        }
+        Ok(units)
+    };
+    let (left, right) = match key(name1).and_then(|a| key(name2).map(|b| (a, b))) {
+        Ok(pair) => pair,
+        Err(ERROR_NOT_SUPPORTED) => return ERROR_NOT_SUPPORTED as LONG,
+        Err(_) => return ERROR_INVALID_PARAMETER as LONG,
+    };
+    match left.cmp(&right) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+pub unsafe extern "win64" fn I_NetNameCompare(
+    servername: LPCWSTR,
+    name1: LPCWSTR,
+    name2: LPCWSTR,
+    name_type: DWORD,
+    flags: DWORD,
+) -> LONG {
+    match validate_servername(servername) {
+        Ok(true) => NetpwNameCompare(name1, name2, name_type, flags),
+        Ok(false) => NERR_INVALID_COMPUTER as LONG,
+        Err(e) => e as LONG,
+    }
+}
+
+// LAN Manager path helpers. NetpwPath* runs locally. I_NetPath* adds a
+// server argument and rejects nonlocal targets before looking at paths.
+// The signatures agree with MinGW's netapi32.def and [MS-SRVS] 3.1.4.29-31.
+pub unsafe extern "win64" fn NetpwPathType(
+    name: LPCWSTR,
+    path_type: *mut DWORD,
+    flags: DWORD,
+) -> DWORD {
+    if path_type.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    match paths::path_type(name, flags) {
+        Ok(kind) => {
+            path_type.write_unaligned(kind);
+            NERR_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+pub unsafe extern "win64" fn I_NetPathType(
+    servername: LPCWSTR,
+    name: LPCWSTR,
+    path_type: *mut DWORD,
+    flags: DWORD,
+) -> DWORD {
+    match validate_servername(servername) {
+        Ok(true) => NetpwPathType(name, path_type, flags),
+        Ok(false) => NERR_INVALID_COMPUTER,
+        Err(e) => e,
+    }
+}
+
+pub unsafe extern "win64" fn NetpwPathCanonicalize(
+    name: LPCWSTR,
+    out: LPWSTR,
+    out_bytes: DWORD,
+    prefix: LPCWSTR,
+    path_type: *mut DWORD,
+    flags: DWORD,
+) -> DWORD {
+    if path_type.is_null() || (out.is_null() && out_bytes != 0) || out_bytes > 64_000 || flags != 0
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let (canonical, new_type) = match paths::canonicalize(name, prefix, path_type.read_unaligned())
+    {
+        Ok(pair) => pair,
+        Err(e) => return e,
+    };
+    // The output size is measured in bytes, including a WCHAR terminator.
+    // Length has already been checked against MAX_PATH, even with a prefix.
+    if (out_bytes as usize) / 2 <= canonical.len() {
+        return NERR_BUF_TOO_SMALL;
+    }
+    for (i, unit) in canonical.into_iter().chain([0]).enumerate() {
+        out.add(i).write_unaligned(unit);
+    }
+    path_type.write_unaligned(new_type);
+    NERR_SUCCESS
+}
+
+pub unsafe extern "win64" fn I_NetPathCanonicalize(
+    servername: LPCWSTR,
+    name: LPCWSTR,
+    out: LPWSTR,
+    out_bytes: DWORD,
+    prefix: LPCWSTR,
+    path_type: *mut DWORD,
+    flags: DWORD,
+) -> DWORD {
+    match validate_servername(servername) {
+        Ok(true) => NetpwPathCanonicalize(name, out, out_bytes, prefix, path_type, flags),
+        Ok(false) => NERR_INVALID_COMPUTER,
+        Err(e) => e,
+    }
+}
+
+pub unsafe extern "win64" fn NetpwPathCompare(
+    name1: LPCWSTR,
+    name2: LPCWSTR,
+    _path_type: DWORD,
+    flags: DWORD,
+) -> LONG {
+    // Windows determines both types when canonicalizing. When flags is 1,
+    // it ignores the path_type hint ([MS-SRVS] Appendix B <116>-<117>).
+    match paths::compare(name1, name2, flags) {
+        Ok(std::cmp::Ordering::Less) => -1,
+        Ok(std::cmp::Ordering::Equal) => 0,
+        Ok(std::cmp::Ordering::Greater) => 1,
+        Err(e) => e as LONG,
+    }
+}
+
+pub unsafe extern "win64" fn I_NetPathCompare(
+    servername: LPCWSTR,
+    name1: LPCWSTR,
+    name2: LPCWSTR,
+    path_type: DWORD,
+    flags: DWORD,
+) -> LONG {
+    match validate_servername(servername) {
+        Ok(true) => NetpwPathCompare(name1, name2, path_type, flags),
+        Ok(false) => NERR_INVALID_COMPUTER as LONG,
+        Err(e) => e as LONG,
     }
 }
 
@@ -2032,16 +1918,7 @@ pub unsafe extern "win64" fn NetpGetComputerName(buffer: *mut LPWSTR) -> DWORD {
     if buffer.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let comp = host_computer_name();
-    let bytes = wstr_bytes(&comp);
-    let mut raw: LPVOID = std::ptr::null_mut();
-    let st = NetApiBufferAllocate(bytes as DWORD, &mut raw);
-    if st != NERR_SUCCESS {
-        return st;
-    }
-    write_wide_z(raw as *mut u16, bytes / 2, &comp);
-    std::ptr::write_unaligned(buffer, raw as LPWSTR);
-    NERR_SUCCESS
+    allocate_name(&host_computer_name(), buffer)
 }
 
 // ---------------------------------------------------------------------------
@@ -2057,86 +1934,16 @@ pub unsafe extern "win64" fn NetLocalGroupEnum(
     totalentries: *mut DWORD,
     resumehandle: *mut usize,
 ) -> DWORD {
-    if bufptr.is_null() || entriesread.is_null() || totalentries.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    std::ptr::write_unaligned(entriesread, 0);
-    std::ptr::write_unaligned(totalentries, 0);
-    match validate_servername(servername) {
-        Ok(true) => {}
-        Ok(false) => return NERR_INVALID_COMPUTER,
-        Err(e) => return e,
-    }
-    let item_size = match level {
-        0 => std::mem::size_of::<LocalGroupInfo0>(),
-        1 => std::mem::size_of::<LocalGroupInfo1>(),
-        _ => return ERROR_INVALID_LEVEL,
-    };
-
-    let groups = all_local_groups();
-    let start = if !resumehandle.is_null() {
-        std::ptr::read_unaligned(resumehandle)
-    } else {
-        0
-    };
-    let slice = if start < groups.len() { &groups[start..] } else { &[] };
-    std::ptr::write_unaligned(totalentries, slice.len() as DWORD);
-    if slice.is_empty() {
-        if !resumehandle.is_null() {
-            std::ptr::write_unaligned(resumehandle, 0);
-        }
-        return NERR_SUCCESS;
-    }
-
-    let mut fit = 0usize;
-    let mut total_bytes = 0usize;
-    for g in slice {
-        let eb = if level == 0 {
-            item_size + wstr_bytes(&g.name)
-        } else {
-            item_size + wstr_bytes(&g.name) + wstr_bytes(&g.comment)
-        };
-        if prefmaxlen != MAX_PREFERRED_LENGTH && total_bytes + eb > prefmaxlen as usize {
-            break;
-        }
-        total_bytes += eb;
-        fit += 1;
-    }
-    if fit == 0 {
-        return ERROR_MORE_DATA;
-    }
-
-    let mut p = match NetBufPacker::alloc(total_bytes, fit * item_size) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    for (i, g) in slice[..fit].iter().enumerate() {
-        if level == 0 {
-            let info = LocalGroupInfo0 { lgrpi0_name: p.push_wstr(&g.name) };
-            std::ptr::write_unaligned((p.base() as *mut LocalGroupInfo0).add(i), info);
-        } else {
-            let info = LocalGroupInfo1 {
-                lgrpi1_name: p.push_wstr(&g.name),
-                lgrpi1_comment: p.push_wstr(&g.comment),
-            };
-            std::ptr::write_unaligned((p.base() as *mut LocalGroupInfo1).add(i), info);
-        }
-    }
-
-    std::ptr::write_unaligned(bufptr, p.base());
-    std::ptr::write_unaligned(entriesread, fit as DWORD);
-    if fit < slice.len() {
-        if !resumehandle.is_null() {
-            std::ptr::write_unaligned(resumehandle, start + fit);
-        }
-        ERROR_MORE_DATA
-    } else {
-        if !resumehandle.is_null() {
-            std::ptr::write_unaligned(resumehandle, 0);
-        }
-        NERR_SUCCESS
-    }
+    enumerate_accounts(
+        servername,
+        accounts::Query::Aliases,
+        level,
+        bufptr,
+        prefmaxlen,
+        entriesread,
+        totalentries,
+        resumehandle,
+    )
 }
 
 pub unsafe extern "win64" fn NetLocalGroupGetInfo(
@@ -2148,46 +1955,89 @@ pub unsafe extern "win64" fn NetLocalGroupGetInfo(
     if groupname.is_null() || bufptr.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
+    bufptr.write_unaligned(std::ptr::null_mut());
     match validate_servername(servername) {
         Ok(true) => {}
         Ok(false) => return NERR_INVALID_COMPUTER,
         Err(e) => return e,
     }
+    let (layout, aliases) = match accounts::Query::Aliases.fetch(level) {
+        Ok(rows) => rows,
+        Err(e) => return e,
+    };
     let name = read_wide_z(groupname, DEFAULT_MAX_STR_LEN);
-    let groups = all_local_groups();
-    let Some(g) = groups.iter().find(|x| x.name.eq_ignore_ascii_case(&name)) else {
+    let Some(alias) = aliases
+        .into_iter()
+        .find(|row| accounts::compare(&row.name, &name).is_eq())
+    else {
         return NERR_GROUP_NOT_FOUND;
     };
-    match level {
-        0 => {
-            let hdr = std::mem::size_of::<LocalGroupInfo0>();
-            let mut p = match NetBufPacker::alloc(hdr + wstr_bytes(&g.name), hdr) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let info = LocalGroupInfo0 { lgrpi0_name: p.push_wstr(&g.name) };
-            std::ptr::write_unaligned(p.base() as *mut LocalGroupInfo0, info);
-            std::ptr::write_unaligned(bufptr, p.base());
+    match layout.pack(&[alias], 0, MAX_PREFERRED_LENGTH) {
+        Ok((buf, 1)) => {
+            bufptr.write_unaligned(buf);
             NERR_SUCCESS
         }
-        1 => {
-            let hdr = std::mem::size_of::<LocalGroupInfo1>();
-            let total = hdr + wstr_bytes(&g.name) + wstr_bytes(&g.comment);
-            let mut p = match NetBufPacker::alloc(total, hdr) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let info = LocalGroupInfo1 {
-                lgrpi1_name: p.push_wstr(&g.name),
-                lgrpi1_comment: p.push_wstr(&g.comment),
-            };
-            std::ptr::write_unaligned(p.base() as *mut LocalGroupInfo1, info);
-            std::ptr::write_unaligned(bufptr, p.base());
-            NERR_SUCCESS
-        }
-        _ => ERROR_INVALID_LEVEL,
+        Ok(_) => ERROR_NOT_ENOUGH_MEMORY,
+        Err(e) => e,
     }
+}
+
+// Only process-local NetAPI aliases are writable. Neither an OS group nor a
+// built-in alias can be renamed through this table.
+const ERROR_NO_SUCH_ALIAS: DWORD = 1376;
+const ERROR_ALIAS_EXISTS: DWORD = 1379;
+const MAXCOMMENTSZ: usize = 256;
+
+unsafe fn parameter_error(out: *mut DWORD, field: DWORD) -> DWORD {
+    if !out.is_null() {
+        out.write_unaligned(field);
+    }
+    ERROR_INVALID_PARAMETER
+}
+
+unsafe fn checked_alias(name: LPCWSTR, parm_err: *mut DWORD) -> Result<String, DWORD> {
+    match checked_name(name, 3) {
+        Ok(units)
+            if !units.contains(&u16::from(b'*')) && units.last() != Some(&u16::from(b'.')) =>
+        {
+            String::from_utf16(&units).map_err(|_| parameter_error(parm_err, 1))
+        }
+        _ => Err(parameter_error(parm_err, 1)),
+    }
+}
+
+unsafe fn checked_comment(
+    comment: LPCWSTR,
+    limit: usize,
+    parm_err: *mut DWORD,
+    field: DWORD,
+) -> Result<String, DWORD> {
+    let units = crate::strings::read_wide_units_z(comment, limit + 1);
+    if units.len() > limit {
+        return Err(parameter_error(parm_err, field));
+    }
+    String::from_utf16(&units).map_err(|_| parameter_error(parm_err, field))
+}
+
+// Check the process-local part of the namespace under the same lock as
+// insertion or rename. An alias can change the casing of its own name.
+fn check_local_alias(state: &SamState, name: &str, except: Option<usize>) -> Result<(), DWORD> {
+    if state
+        .added_groups
+        .iter()
+        .enumerate()
+        .any(|(i, group)| Some(i) != except && accounts::compare(&group.name, name).is_eq())
+    {
+        return Err(ERROR_ALIAS_EXISTS);
+    }
+    if state
+        .added_users
+        .iter()
+        .any(|user| accounts::compare(&user.name, name).is_eq())
+    {
+        return Err(NERR_USER_EXISTS);
+    }
+    Ok(())
 }
 
 pub unsafe extern "win64" fn NetLocalGroupAdd(
@@ -2197,7 +2047,7 @@ pub unsafe extern "win64" fn NetLocalGroupAdd(
     parm_err: *mut DWORD,
 ) -> DWORD {
     if !parm_err.is_null() {
-        std::ptr::write_unaligned(parm_err, 0);
+        parm_err.write_unaligned(0);
     }
     if buf.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -2207,37 +2057,94 @@ pub unsafe extern "win64" fn NetLocalGroupAdd(
         Ok(false) => return NERR_INVALID_COMPUTER,
         Err(e) => return e,
     }
-    let (name, comment) = match level {
-        0 => {
-            let info = std::ptr::read_unaligned(buf as *const LocalGroupInfo0);
-            if info.lgrpi0_name.is_null() {
-                return ERROR_INVALID_PARAMETER;
-            }
-            (read_wide_z(info.lgrpi0_name, DEFAULT_MAX_STR_LEN), String::new())
+    if !matches!(level, 0 | 1) {
+        return ERROR_INVALID_LEVEL;
+    }
+    let name = match checked_alias(buf.cast::<LPWSTR>().read_unaligned(), parm_err) {
+        Ok(text) => text,
+        Err(e) => return e,
+    };
+    let comment = if level == 1 {
+        let ptr = buf.cast::<LPWSTR>().add(1).read_unaligned();
+        match checked_comment(ptr, MAXCOMMENTSZ, parm_err, 2) {
+            Ok(text) => text,
+            Err(e) => return e,
         }
-        1 => {
-            let info = std::ptr::read_unaligned(buf as *const LocalGroupInfo1);
-            if info.lgrpi1_name.is_null() {
-                return ERROR_INVALID_PARAMETER;
-            }
-            let c = if info.lgrpi1_comment.is_null() {
-                String::new()
-            } else {
-                read_wide_z(info.lgrpi1_comment, DEFAULT_MAX_STR_LEN)
-            };
-            (read_wide_z(info.lgrpi1_name, DEFAULT_MAX_STR_LEN), c)
+    } else {
+        String::new()
+    };
+    if let Err(e) = accounts::check_new_alias(&name) {
+        return e;
+    }
+    let mut state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = check_local_alias(&state, &name, None) {
+        return e;
+    }
+    state.added_groups.push(LocalGroupRecord { name, comment });
+    NERR_SUCCESS
+}
+
+pub unsafe extern "win64" fn NetLocalGroupSetInfo(
+    servername: LPCWSTR,
+    groupname: LPCWSTR,
+    level: DWORD,
+    buf: *const u8,
+    parm_err: *mut DWORD,
+) -> DWORD {
+    if !parm_err.is_null() {
+        parm_err.write_unaligned(0);
+    }
+    if groupname.is_null() || buf.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    match validate_servername(servername) {
+        Ok(true) => {}
+        Ok(false) => return NERR_INVALID_COMPUTER,
+        Err(e) => return e,
+    }
+    let name = read_wide_z(groupname, DEFAULT_MAX_STR_LEN);
+    match accounts::sam_alias_exists(&name) {
+        Ok(true) => return ERROR_ACCESS_DENIED,
+        Ok(false) => {}
+        Err(e) => return e,
+    }
+    // LOCALGROUP_INFO_1 updates only its comment. The name field is ignored.
+    let change = match level {
+        0 => checked_alias(buf.cast::<LPWSTR>().read_unaligned(), parm_err),
+        1 | 1002 => {
+            let ptr = buf
+                .cast::<LPWSTR>()
+                .add(usize::from(level == 1))
+                .read_unaligned();
+            checked_comment(ptr, MAXCOMMENTSZ, parm_err, 2)
         }
         _ => return ERROR_INVALID_LEVEL,
     };
+    let change = match change {
+        Ok(value) => value,
+        Err(e) => return e,
+    };
+    let available = if level == 0 {
+        accounts::check_new_alias(&change)
+    } else {
+        Ok(())
+    };
     let mut state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
-    if state
+    let Some(pos) = state
         .added_groups
         .iter()
-        .any(|g| g.name.eq_ignore_ascii_case(&name))
-    {
-        return NERR_GROUP_EXISTS;
+        .position(|g| accounts::compare(&g.name, &name).is_eq())
+    else {
+        return ERROR_NO_SUCH_ALIAS;
+    };
+    if level == 0 {
+        if let Err(e) = available.and_then(|_| check_local_alias(&state, &change, Some(pos))) {
+            return e;
+        }
+        state.added_groups[pos].name = change;
+    } else {
+        state.added_groups[pos].comment = change;
     }
-    state.added_groups.push(LocalGroupRecord { name, comment });
     NERR_SUCCESS
 }
 
@@ -2255,7 +2162,7 @@ pub unsafe extern "win64" fn NetLocalGroupDel(servername: LPCWSTR, groupname: LP
     let Some(pos) = state
         .added_groups
         .iter()
-        .position(|g| g.name.eq_ignore_ascii_case(&name))
+        .position(|g| accounts::compare(&g.name, &name).is_eq())
     else {
         return NERR_GROUP_NOT_FOUND;
     };
@@ -2273,51 +2180,74 @@ pub unsafe extern "win64" fn NetLocalGroupGetMembers(
     totalentries: *mut DWORD,
     resumehandle: *mut usize,
 ) -> DWORD {
-    if localgroupname.is_null() || bufptr.is_null() || entriesread.is_null() || totalentries.is_null()
-    {
-        return ERROR_INVALID_PARAMETER;
-    }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    std::ptr::write_unaligned(entriesread, 0);
-    std::ptr::write_unaligned(totalentries, 0);
-    match validate_servername(servername) {
-        Ok(true) => {}
-        Ok(false) => return NERR_INVALID_COMPUTER,
-        Err(e) => return e,
-    }
-    if !resumehandle.is_null() {
-        std::ptr::write_unaligned(resumehandle, 0);
-    }
-    if level == 3 {
-        let user = current_posix_user();
-        let dom_user = format!("{}\\{}", host_computer_name(), user.name);
-        let hdr = std::mem::size_of::<LocalGroupMembersInfo3>();
-        let total = hdr + wstr_bytes(&dom_user);
-        std::ptr::write_unaligned(totalentries, 1);
-        if prefmaxlen != MAX_PREFERRED_LENGTH && (prefmaxlen as usize) < total {
-            return ERROR_MORE_DATA;
-        }
-        let mut p = match NetBufPacker::alloc(total, hdr) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let info = LocalGroupMembersInfo3 {
-            lgrmi3_domainandname: p.push_wstr(&dom_user),
-        };
-        std::ptr::write_unaligned(p.base() as *mut LocalGroupMembersInfo3, info);
-        std::ptr::write_unaligned(bufptr, p.base());
-        std::ptr::write_unaligned(entriesread, 1);
-        return NERR_SUCCESS;
-    }
-    if matches!(level, 0..=2) {
-        return NERR_SUCCESS;
-    }
-    ERROR_INVALID_LEVEL
+    enumerate_accounts(
+        servername,
+        accounts::Query::AliasMembers(localgroupname),
+        level,
+        bufptr,
+        prefmaxlen,
+        entriesread,
+        totalentries,
+        resumehandle,
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Share APIs
 // ---------------------------------------------------------------------------
+
+// Match only an actual shared device from this process's share table. A
+// share name is not a device name, and IPC$ has no device path.
+pub unsafe extern "win64" fn NetShareCheck(
+    servername: LPCWSTR,
+    device: LPCWSTR,
+    share_type: *mut DWORD,
+) -> DWORD {
+    if device.is_null() || share_type.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    match validate_servername(servername) {
+        Ok(true) => {}
+        Ok(false) => return NERR_INVALID_COMPUTER,
+        Err(e) => return e,
+    }
+    let input = read_wide_z(device, DEFAULT_MAX_STR_LEN);
+    let name = input.trim_end_matches('\\');
+    if name.is_empty() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let found = sam_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shares
+        .iter()
+        .find(|s| {
+            let candidate = s.path.trim_end_matches('\\');
+            if accounts::compare(candidate, name).is_eq() {
+                return true;
+            }
+            // A shared directory also shares its containing volume. Require
+            // a drive root and separator, never an arbitrary path prefix.
+            let bytes = name.as_bytes();
+            bytes.len() == 2
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && candidate.as_bytes().get(2) == Some(&b'\\')
+                && candidate
+                    .get(..2)
+                    .is_some_and(|drive| drive.eq_ignore_ascii_case(name))
+        })
+        // [MS-SRVS] NetrShareCheck clears the STYPE_CLUSTER_* bits. The
+        // public lmshare.h API also exposes STYPE_SPECIAL and STYPE_TEMPORARY.
+        .map(|s| s.share_type & !shares::CLUSTER_BITS);
+    match found {
+        Some(kind) => {
+            share_type.write_unaligned(kind);
+            NERR_SUCCESS
+        }
+        None => NERR_DEVICE_NOT_SHARED,
+    }
+}
 
 pub unsafe extern "win64" fn NetShareEnum(
     servername: LPCWSTR,
@@ -2331,131 +2261,48 @@ pub unsafe extern "win64" fn NetShareEnum(
     if bufptr.is_null() || entriesread.is_null() || totalentries.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    std::ptr::write_unaligned(entriesread, 0);
-    std::ptr::write_unaligned(totalentries, 0);
+    bufptr.write_unaligned(std::ptr::null_mut());
+    entriesread.write_unaligned(0);
+    totalentries.write_unaligned(0);
     match validate_servername(servername) {
         Ok(true) => {}
         Ok(false) => return NERR_INVALID_COMPUTER,
         Err(e) => return e,
     }
-    let item_size = match level {
-        0 => std::mem::size_of::<ShareInfo0>(),
-        1 => std::mem::size_of::<ShareInfo1>(),
-        2 => std::mem::size_of::<ShareInfo2>(),
-        502 => std::mem::size_of::<ShareInfo502>(),
-        _ => return ERROR_INVALID_LEVEL,
-    };
-
-    let shares = sam_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .shares
-        .clone();
-    let start = if !resume_handle.is_null() {
-        std::ptr::read_unaligned(resume_handle) as usize
-    } else {
-        0
-    };
-    let slice = if start < shares.len() { &shares[start..] } else { &[] };
-    std::ptr::write_unaligned(totalentries, slice.len() as DWORD);
-    if slice.is_empty() {
-        if !resume_handle.is_null() {
-            std::ptr::write_unaligned(resume_handle, 0);
-        }
-        return NERR_SUCCESS;
-    }
-
-    let entry_bytes = |s: &ShareRecord| -> usize {
-        match level {
-            0 => item_size + wstr_bytes(&s.netname),
-            1 => item_size + wstr_bytes(&s.netname) + wstr_bytes(&s.remark),
-            2 | 502 => {
-                item_size
-                    + wstr_bytes(&s.netname)
-                    + wstr_bytes(&s.remark)
-                    + wstr_bytes(&s.path)
-                    + wstr_bytes(&s.passwd)
-            }
-            _ => 0,
-        }
-    };
-
-    let mut fit = 0usize;
-    let mut total_bytes = 0usize;
-    for s in slice {
-        let eb = entry_bytes(s);
-        if prefmaxlen != MAX_PREFERRED_LENGTH && total_bytes + eb > prefmaxlen as usize {
-            break;
-        }
-        total_bytes += eb;
-        fit += 1;
-    }
-    if fit == 0 {
-        return ERROR_MORE_DATA;
-    }
-
-    let mut p = match NetBufPacker::alloc(total_bytes, fit * item_size) {
-        Ok(p) => p,
+    let layout = match shares::Layout::new(level, false) {
+        Ok(layout) => layout,
         Err(e) => return e,
     };
-    for (i, s) in slice[..fit].iter().enumerate() {
-        match level {
-            0 => {
-                let info = ShareInfo0 { shi0_netname: p.push_wstr(&s.netname) };
-                std::ptr::write_unaligned((p.base() as *mut ShareInfo0).add(i), info);
-            }
-            1 => {
-                let info = ShareInfo1 {
-                    shi1_netname: p.push_wstr(&s.netname),
-                    shi1_type: s.share_type,
-                    shi1_remark: p.push_wstr(&s.remark),
-                };
-                std::ptr::write_unaligned((p.base() as *mut ShareInfo1).add(i), info);
-            }
-            2 => {
-                let info = ShareInfo2 {
-                    shi2_netname: p.push_wstr(&s.netname),
-                    shi2_type: s.share_type,
-                    shi2_remark: p.push_wstr(&s.remark),
-                    shi2_permissions: s.permissions,
-                    shi2_max_uses: s.max_uses,
-                    shi2_current_uses: s.current_uses,
-                    shi2_path: p.push_wstr(&s.path),
-                    shi2_passwd: p.push_wstr(&s.passwd),
-                };
-                std::ptr::write_unaligned((p.base() as *mut ShareInfo2).add(i), info);
-            }
-            502 => {
-                let info = ShareInfo502 {
-                    shi502_netname: p.push_wstr(&s.netname),
-                    shi502_type: s.share_type,
-                    shi502_remark: p.push_wstr(&s.remark),
-                    shi502_permissions: s.permissions,
-                    shi502_max_uses: s.max_uses,
-                    shi502_current_uses: s.current_uses,
-                    shi502_path: p.push_wstr(&s.path),
-                    shi502_passwd: p.push_wstr(&s.passwd),
-                    shi502_reserved: 0,
-                    shi502_security_descriptor: std::ptr::null_mut(),
-                };
-                std::ptr::write_unaligned((p.base() as *mut ShareInfo502).add(i), info);
-            }
-            _ => {}
+    let start = if resume_handle.is_null() {
+        0
+    } else {
+        resume_handle.read_unaligned()
+    };
+    let rows = {
+        let state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
+        if state.shares.len() > DWORD::MAX as usize {
+            return ERROR_NOT_ENOUGH_MEMORY;
         }
+        state
+            .shares
+            .get(start as usize..)
+            .unwrap_or_default()
+            .to_vec()
+    };
+    let (base, count) = match layout.pack(&rows, prefmaxlen) {
+        Ok(page) => page,
+        Err(e) => return e,
+    };
+    let total = rows.len() as DWORD;
+    bufptr.write_unaligned(base);
+    entriesread.write_unaligned(count);
+    totalentries.write_unaligned(total);
+    if !resume_handle.is_null() {
+        resume_handle.write_unaligned(if count < total { start + count } else { 0 });
     }
-
-    std::ptr::write_unaligned(bufptr, p.base());
-    std::ptr::write_unaligned(entriesread, fit as DWORD);
-    if fit < slice.len() {
-        if !resume_handle.is_null() {
-            std::ptr::write_unaligned(resume_handle, (start + fit) as DWORD);
-        }
+    if count < total {
         ERROR_MORE_DATA
     } else {
-        if !resume_handle.is_null() {
-            std::ptr::write_unaligned(resume_handle, 0);
-        }
         NERR_SUCCESS
     }
 }
@@ -2466,81 +2313,41 @@ pub unsafe extern "win64" fn NetShareGetInfo(
     level: DWORD,
     bufptr: *mut *mut u8,
 ) -> DWORD {
-    if netname.is_null() || bufptr.is_null() {
+    if bufptr.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
+    bufptr.write_unaligned(std::ptr::null_mut());
     match validate_servername(servername) {
         Ok(true) => {}
         Ok(false) => return NERR_INVALID_COMPUTER,
         Err(e) => return e,
     }
     let target = read_wide_z(netname, DEFAULT_MAX_STR_LEN);
+    if target.is_empty() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let layout = match shares::Layout::new(level, true) {
+        Ok(layout) => layout,
+        Err(e) => return e,
+    };
     let share = {
         let state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
         state
             .shares
             .iter()
-            .find(|s| s.netname.eq_ignore_ascii_case(&target))
+            .find(|s| accounts::compare(&s.netname, &target).is_eq())
             .cloned()
     };
-    let Some(s) = share else {
+    let Some(row) = share else {
         return NERR_NET_NAME_NOT_FOUND;
     };
-    match level {
-        0 => {
-            let hdr = std::mem::size_of::<ShareInfo0>();
-            let mut p = match NetBufPacker::alloc(hdr + wstr_bytes(&s.netname), hdr) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let info = ShareInfo0 { shi0_netname: p.push_wstr(&s.netname) };
-            std::ptr::write_unaligned(p.base() as *mut ShareInfo0, info);
-            std::ptr::write_unaligned(bufptr, p.base());
+    match layout.pack(&[row], MAX_PREFERRED_LENGTH) {
+        Ok((base, 1)) => {
+            bufptr.write_unaligned(base);
             NERR_SUCCESS
         }
-        1 => {
-            let hdr = std::mem::size_of::<ShareInfo1>();
-            let total = hdr + wstr_bytes(&s.netname) + wstr_bytes(&s.remark);
-            let mut p = match NetBufPacker::alloc(total, hdr) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let info = ShareInfo1 {
-                shi1_netname: p.push_wstr(&s.netname),
-                shi1_type: s.share_type,
-                shi1_remark: p.push_wstr(&s.remark),
-            };
-            std::ptr::write_unaligned(p.base() as *mut ShareInfo1, info);
-            std::ptr::write_unaligned(bufptr, p.base());
-            NERR_SUCCESS
-        }
-        2 => {
-            let hdr = std::mem::size_of::<ShareInfo2>();
-            let total = hdr
-                + wstr_bytes(&s.netname)
-                + wstr_bytes(&s.remark)
-                + wstr_bytes(&s.path)
-                + wstr_bytes(&s.passwd);
-            let mut p = match NetBufPacker::alloc(total, hdr) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let info = ShareInfo2 {
-                shi2_netname: p.push_wstr(&s.netname),
-                shi2_type: s.share_type,
-                shi2_remark: p.push_wstr(&s.remark),
-                shi2_permissions: s.permissions,
-                shi2_max_uses: s.max_uses,
-                shi2_current_uses: s.current_uses,
-                shi2_path: p.push_wstr(&s.path),
-                shi2_passwd: p.push_wstr(&s.passwd),
-            };
-            std::ptr::write_unaligned(p.base() as *mut ShareInfo2, info);
-            std::ptr::write_unaligned(bufptr, p.base());
-            NERR_SUCCESS
-        }
-        _ => ERROR_INVALID_LEVEL,
+        Ok(_) => ERROR_NOT_ENOUGH_MEMORY,
+        Err(e) => e,
     }
 }
 
@@ -2551,7 +2358,7 @@ pub unsafe extern "win64" fn NetShareAdd(
     parm_err: *mut DWORD,
 ) -> DWORD {
     if !parm_err.is_null() {
-        std::ptr::write_unaligned(parm_err, 0);
+        parm_err.write_unaligned(0);
     }
     if buf.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -2561,56 +2368,36 @@ pub unsafe extern "win64" fn NetShareAdd(
         Ok(false) => return NERR_INVALID_COMPUTER,
         Err(e) => return e,
     }
-    if !matches!(level, 2 | 502) {
-        return ERROR_INVALID_LEVEL;
-    }
-    let si = std::ptr::read_unaligned(buf as *const ShareInfo2);
-    if si.shi2_netname.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let netname = read_wide_z(si.shi2_netname, DEFAULT_MAX_STR_LEN);
-    if netname.is_empty() {
-        return ERROR_INVALID_PARAMETER;
-    }
+    let record = match shares::read(level, buf, parm_err) {
+        Ok(row) => row,
+        Err(e) => return e,
+    };
     let mut state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
     if state
         .shares
         .iter()
-        .any(|s| s.netname.eq_ignore_ascii_case(&netname))
+        .any(|s| accounts::compare(&s.netname, &record.netname).is_eq())
     {
-        return ERROR_ALREADY_EXISTS;
+        return NERR_DUPLICATE_SHARE;
     }
-    state.shares.push(ShareRecord {
-        netname,
-        share_type: si.shi2_type,
-        remark: if si.shi2_remark.is_null() {
-            String::new()
-        } else {
-            read_wide_z(si.shi2_remark, DEFAULT_MAX_STR_LEN)
-        },
-        permissions: si.shi2_permissions,
-        max_uses: si.shi2_max_uses,
-        current_uses: 0,
-        path: if si.shi2_path.is_null() {
-            String::new()
-        } else {
-            read_wide_z(si.shi2_path, DEFAULT_MAX_STR_LEN)
-        },
-        passwd: if si.shi2_passwd.is_null() {
-            String::new()
-        } else {
-            read_wide_z(si.shi2_passwd, DEFAULT_MAX_STR_LEN)
-        },
-    });
+    state.shares.push(record);
     NERR_SUCCESS
 }
 
-pub unsafe extern "win64" fn NetShareDel(
+// [MS-SRVS] 3.1.4.11. Change only metadata on an in-process share.
+// Levels 1/2/502/503 ignore name, path, permissions and password fields.
+pub unsafe extern "win64" fn NetShareSetInfo(
     servername: LPCWSTR,
     netname: LPCWSTR,
-    _reserved: DWORD,
+    level: DWORD,
+    buf: *const u8,
+    parm_err: *mut DWORD,
 ) -> DWORD {
-    if netname.is_null() {
+    use shares::{LM20_MAXCOMMENTSZ, SHARE_REMARK_PARMNUM};
+    if !parm_err.is_null() {
+        parm_err.write_unaligned(0);
+    }
+    if netname.is_null() || buf.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
     match validate_servername(servername) {
@@ -2618,63 +2405,212 @@ pub unsafe extern "win64" fn NetShareDel(
         Ok(false) => return NERR_INVALID_COMPUTER,
         Err(e) => return e,
     }
-    let target = read_wide_z(netname, DEFAULT_MAX_STR_LEN);
+    let name = read_wide_z(netname, DEFAULT_MAX_STR_LEN);
+    if name.is_empty() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let (remark, uses) = match level {
+        1 => {
+            let ptr = std::ptr::addr_of!((*buf.cast::<ShareInfo1>()).shi1_remark);
+            (Some(ptr.read_unaligned()), None)
+        }
+        2 | 502 | 503 => {
+            if shares::has_descriptor(level, buf) {
+                log::warn!("netapi32!NetShareSetInfo: security descriptor updates unsupported");
+                return ERROR_NOT_SUPPORTED;
+            }
+            if level == 503 && shares::scope(buf) == shares::Scope::Named {
+                log::warn!("netapi32!NetShareSetInfo: named server scopes unsupported");
+                return ERROR_NOT_SUPPORTED;
+            }
+            let info = buf.cast::<ShareInfo2>();
+            let text = std::ptr::addr_of!((*info).shi2_remark).read_unaligned();
+            let limit = std::ptr::addr_of!((*info).shi2_max_uses).read_unaligned();
+            (Some(text), Some(limit))
+        }
+        1004 => (Some(buf.cast::<LPWSTR>().read_unaligned()), None),
+        1006 => (None, Some(buf.cast::<DWORD>().read_unaligned())),
+        1005 | 1501 => {
+            log::warn!("netapi32!NetShareSetInfo: information level {level} unsupported");
+            return ERROR_NOT_SUPPORTED;
+        }
+        _ => return ERROR_INVALID_LEVEL,
+    };
+    let remark = match remark {
+        Some(text) => {
+            match checked_comment(text, LM20_MAXCOMMENTSZ, parm_err, SHARE_REMARK_PARMNUM) {
+                Ok(value) => Some(value),
+                Err(e) => return e,
+            }
+        }
+        None => None,
+    };
     let mut state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pos) = state
+    let Some(share) = state
         .shares
-        .iter()
-        .position(|s| s.netname.eq_ignore_ascii_case(&target))
+        .iter_mut()
+        .find(|s| accounts::compare(&s.netname, &name).is_eq())
     else {
         return NERR_NET_NAME_NOT_FOUND;
     };
-    state.shares.remove(pos);
+    if !share.guest_created || share.share_type & STYPE_SPECIAL != 0 {
+        return ERROR_ACCESS_DENIED;
+    }
+    if let Some(text) = remark {
+        share.remark = text;
+    }
+    if let Some(limit) = uses {
+        share.max_uses = limit;
+    }
     NERR_SUCCESS
+}
+
+pub unsafe extern "win64" fn NetShareDel(
+    servername: LPCWSTR,
+    netname: LPCWSTR,
+    reserved: DWORD,
+) -> DWORD {
+    if reserved != 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    delete_share(servername, netname, None)
+}
+
+unsafe fn delete_share(servername: LPCWSTR, netname: LPCWSTR, scoped: Option<*const u8>) -> DWORD {
+    match validate_servername(servername) {
+        Ok(true) => {}
+        Ok(false) => return NERR_INVALID_COMPUTER,
+        Err(e) => return e,
+    }
+    // The local share table never holds names longer than 80 UTF-16 units.
+    let units = crate::strings::read_wide_units_z(netname, 81);
+    if units.is_empty() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Ok(target) = String::from_utf16(&units) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if scoped.is_some_and(|info| shares::scope(info) != shares::Scope::Unscoped) {
+        return NERR_NET_NAME_NOT_FOUND;
+    }
+    let mut state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
+    shares::remove(&mut state.shares, &target)
+}
+
+// Wine 12.0-rc2 dlls/srvcli/srvcli.spec, include/lmshare.h.
+// NetShareDelEx uses only the first pointer for levels 0/1/2/502. At
+// level 503 the scope is part of the key ([MS-SRVS] 3.1.6.1).
+pub unsafe extern "win64" fn NetShareDelEx(
+    servername: LPCWSTR,
+    level: DWORD,
+    buf: *const u8,
+) -> DWORD {
+    if !matches!(level, 0 | 1 | 2 | 502 | 503) {
+        return ERROR_INVALID_LEVEL;
+    }
+    if buf.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let name = buf.cast::<LPCWSTR>().read_unaligned();
+    delete_share(servername, name, (level == 503).then_some(buf))
 }
 
 // ---------------------------------------------------------------------------
 // Additional NetAPI32 / Directory / WebDAV / TOD / Display Info APIs
 // ---------------------------------------------------------------------------
 
+// TIME_OF_DAY_INFO contains two independent clocks. Calendar fields and
+// hundredths are UTC wall time. The millisecond counter tracks guest uptime.
+unsafe fn local_time_of_day(filetime: u64, uptime: DWORD) -> Result<TimeOfDayInfo, DWORD> {
+    let ticks = filetime
+        .checked_sub(crate::types::EPOCH_DIFF_100NS)
+        .ok_or(ERROR_INVALID_DATA)?;
+    let elapsed = DWORD::try_from(ticks / 10_000_000).map_err(|_| ERROR_INVALID_DATA)?;
+    let seconds = libc::time_t::from(elapsed);
+    let mut utc: libc::tm = std::mem::zeroed();
+    let mut local: libc::tm = std::mem::zeroed();
+    if libc::gmtime_r(&seconds, &mut utc).is_null() {
+        return Err(ERROR_INVALID_DATA);
+    }
+    // Windows reports minutes west of UTC. A time zone of -1 is unknown.
+    let west = if libc::localtime_r(&seconds, &mut local).is_null() {
+        -1
+    } else {
+        -(local.tm_gmtoff / 60) as LONG
+    };
+    Ok(TimeOfDayInfo {
+        tod_elapsedt: elapsed,
+        tod_msecs: uptime,
+        tod_hours: utc.tm_hour as DWORD,
+        tod_mins: utc.tm_min as DWORD,
+        tod_secs: utc.tm_sec as DWORD,
+        tod_hunds: ((ticks % 10_000_000) / 100_000) as DWORD,
+        tod_timezone: west,
+        // The kernel increment is in 100 ns units. NetAPI reports 100 us.
+        tod_tinterval: crate::kernel32::time::SYSTEM_TIME_INCREMENT / 1_000,
+        tod_day: utc.tm_mday as DWORD,
+        tod_month: (utc.tm_mon + 1) as DWORD,
+        tod_year: (utc.tm_year + 1900) as DWORD,
+        tod_weekday: utc.tm_wday as DWORD,
+    })
+}
+
 pub unsafe extern "win64" fn NetRemoteTOD(servername: LPCWSTR, bufptr: *mut *mut u8) -> DWORD {
     if bufptr.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
+    bufptr.write_unaligned(std::ptr::null_mut());
     match validate_servername(servername) {
         Ok(true) => {}
         Ok(false) => return ERROR_NO_BROWSER_SERVERS_FOUND,
         Err(e) => return e,
     }
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
-    let mut tm_utc: libc::tm = std::mem::zeroed();
-    let mut tm_loc: libc::tm = std::mem::zeroed();
-    libc::gmtime_r(&ts.tv_sec, &mut tm_utc);
-    libc::localtime_r(&ts.tv_sec, &mut tm_loc);
-    // Windows tod_timezone: minutes WEST of UTC (positive west, negative east).
-    let tz_mins = -(tm_loc.tm_gmtoff / 60) as LONG;
-
-    let mut raw: LPVOID = std::ptr::null_mut();
-    let st = NetApiBufferAllocate(std::mem::size_of::<TimeOfDayInfo>() as DWORD, &mut raw);
-    if st != NERR_SUCCESS {
-        return st;
-    }
-    let tod = TimeOfDayInfo {
-        tod_elapsedt: ts.tv_sec as DWORD,
-        tod_msecs: (ts.tv_nsec / 1_000_000) as DWORD,
-        tod_hours: tm_utc.tm_hour as DWORD,
-        tod_mins: tm_utc.tm_min as DWORD,
-        tod_secs: tm_utc.tm_sec as DWORD,
-        tod_hunds: (ts.tv_nsec / 10_000_000) as DWORD,
-        tod_timezone: tz_mins,
-        tod_tinterval: 310,
-        tod_day: tm_utc.tm_mday as DWORD,
-        tod_month: (tm_utc.tm_mon + 1) as DWORD,
-        tod_year: (tm_utc.tm_year + 1900) as DWORD,
-        tod_weekday: tm_utc.tm_wday as DWORD,
+    let info = match local_time_of_day(
+        crate::types::now_filetime(),
+        crate::kernel32::time::GetTickCount(),
+    ) {
+        Ok(info) => info,
+        Err(e) => return e,
     };
-    std::ptr::write_unaligned(raw as *mut TimeOfDayInfo, tod);
-    std::ptr::write_unaligned(bufptr, raw as *mut u8);
+    let mut raw = std::ptr::null_mut();
+    let status = NetApiBufferAllocate(std::mem::size_of::<TimeOfDayInfo>() as DWORD, &mut raw);
+    if status != NERR_SUCCESS {
+        return status;
+    }
+    raw.cast::<TimeOfDayInfo>().write_unaligned(info);
+    bufptr.write_unaligned(raw.cast());
+    NERR_SUCCESS
+}
+
+// Use exactly the same order, account filters and zero-based continuation
+// positions for the prefix search and the subsequent display query.
+pub unsafe extern "win64" fn NetGetDisplayInformationIndex(
+    servername: LPCWSTR,
+    level: DWORD,
+    prefix: LPCWSTR,
+    index: *mut DWORD,
+) -> DWORD {
+    if prefix.is_null() || index.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    match validate_servername(servername) {
+        Ok(true) => {}
+        Ok(false) => return NERR_INVALID_COMPUTER,
+        Err(e) => return e,
+    }
+    let rows = match accounts::display(level) {
+        Ok(rows) => rows,
+        Err(e) => return e,
+    };
+    let prefix = read_wide_z(prefix, DEFAULT_MAX_STR_LEN);
+    let start = rows.partition_point(|row| accounts::compare(&row.name, &prefix).is_lt());
+    if start == rows.len() {
+        return ERROR_NO_MORE_ITEMS;
+    }
+    let Ok(position) = DWORD::try_from(start) else {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    };
+    index.write_unaligned(position);
     NERR_SUCCESS
 }
 
@@ -2683,100 +2619,86 @@ pub unsafe extern "win64" fn NetQueryDisplayInformation(
     level: DWORD,
     index: DWORD,
     entries_requested: DWORD,
-    _prefmaxlen: DWORD,
+    prefmaxlen: DWORD,
     returned_entry_count: *mut DWORD,
     sorted_buffer: *mut LPVOID,
 ) -> DWORD {
     if returned_entry_count.is_null() || sorted_buffer.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(returned_entry_count, 0);
-    std::ptr::write_unaligned(sorted_buffer, std::ptr::null_mut());
+    returned_entry_count.write_unaligned(0);
+    sorted_buffer.write_unaligned(std::ptr::null_mut());
     match validate_servername(servername) {
         Ok(true) => {}
         Ok(false) => return ERROR_ACCESS_DENIED,
         Err(e) => return e,
     }
-    if level != 1 {
-        return if matches!(level, 2 | 3) {
-            NERR_SUCCESS
-        } else {
-            ERROR_INVALID_LEVEL
-        };
-    }
-    let mut users = all_local_users();
-    for builtin in ["Administrator", "Guest"] {
-        if !users.iter().any(|u| u.name.eq_ignore_ascii_case(builtin)) {
-            if let Some(u) = lookup_posix_user_by_name(builtin) {
-                users.push(u);
-            }
-        }
-    }
-    let start = index as usize;
-    if start >= users.len() || entries_requested == 0 {
-        return NERR_SUCCESS;
-    }
-    let count = (users.len() - start).min(entries_requested as usize);
-    let slice = &users[start..start + count];
-    let hdr = count * std::mem::size_of::<NetDisplayUser>();
-    let str_bytes: usize = slice
-        .iter()
-        .map(|u| wstr_bytes(&u.name) + wstr_bytes(&u.comment) + wstr_bytes(&u.full_name))
-        .sum();
-    let mut p = match NetBufPacker::alloc(hdr + str_bytes, hdr) {
-        Ok(p) => p,
+    let layout = match level {
+        1 => accounts::Layout::DisplayUser,
+        2 => accounts::Layout::DisplayMachine,
+        3 => accounts::Layout::DisplayGroup,
+        _ => return ERROR_INVALID_LEVEL,
+    };
+    let rows = match accounts::display(level) {
+        Ok(rows) => rows,
         Err(e) => return e,
     };
-    for (i, u) in slice.iter().enumerate() {
-        let info = NetDisplayUser {
-            usri1_name: p.push_wstr(&u.name),
-            usri1_comment: p.push_wstr(&u.comment),
-            usri1_flags: u.flags,
-            usri1_full_name: p.push_wstr(&u.full_name),
-            usri1_user_id: u.rid,
-            usri1_next_index: (start + i + 1) as DWORD,
-        };
-        std::ptr::write_unaligned((p.base() as *mut NetDisplayUser).add(i), info);
+    let start = index as usize;
+    if start >= rows.len() || entries_requested == 0 {
+        return NERR_SUCCESS;
     }
-    std::ptr::write_unaligned(returned_entry_count, count as DWORD);
-    std::ptr::write_unaligned(sorted_buffer, p.base() as LPVOID);
-    if start + count < users.len() {
+    // Windows 2000 and later return at most 100 objects per display call.
+    let limit = (rows.len() - start).min(entries_requested.min(100) as usize);
+    let page = &rows[start..start + limit];
+    let (buffer, count) = match layout.pack(page, start, prefmaxlen) {
+        Ok(page) => page,
+        Err(e) => return e,
+    };
+    sorted_buffer.write_unaligned(buffer.cast());
+    returned_entry_count.write_unaligned(count as DWORD);
+    if start + count < rows.len() {
         ERROR_MORE_DATA
     } else {
         NERR_SUCCESS
     }
 }
 
+// NetStatisticsGet reports LAN Manager service counters (lmstats.h).
+// A local share catalog and a guest account domain do not start those
+// services. Never supply an unmeasured STAT_* record to the caller.
 pub unsafe extern "win64" fn NetStatisticsGet(
-    _server: LPCWSTR,
+    server: LPCWSTR,
     service: LPCWSTR,
     level: DWORD,
-    _options: DWORD,
+    options: DWORD,
     bufptr: *mut *mut u8,
 ) -> DWORD {
-    if service.is_null() || bufptr.is_null() {
+    if bufptr.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
+    bufptr.write_unaligned(std::ptr::null_mut());
+    if service.is_null() || options != 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
     if level != 0 {
         return ERROR_INVALID_LEVEL;
     }
-    let svc = read_wide_z(service, 128);
-    let size = if svc.eq_ignore_ascii_case("LanmanWorkstation") {
-        184 // sizeof(STAT_WORKSTATION_0)
-    } else if svc.eq_ignore_ascii_case("LanmanServer") {
-        68 // sizeof(STAT_SERVER_0)
-    } else {
-        return NERR_INTERNAL_ERROR;
-    };
-    let mut raw: LPVOID = std::ptr::null_mut();
-    let st = NetApiBufferAllocate(size, &mut raw);
-    if st != NERR_SUCCESS {
-        return st;
+    match validate_servername(server) {
+        Ok(true) => {}
+        Ok(false) => return NERR_INVALID_COMPUTER,
+        Err(e) => return e,
     }
-    std::ptr::write_bytes(raw as *mut u8, 0, size as usize);
-    std::ptr::write_unaligned(bufptr, raw as *mut u8);
-    NERR_SUCCESS
+    // lmsname.h defines only SERVICE_WORKSTATION and SERVICE_SERVER here.
+    let service = read_wide_z(service, 128);
+    if service.eq_ignore_ascii_case("LanmanWorkstation") {
+        log::warn!("netapi32!NetStatisticsGet: workstation service is not running");
+        NERR_WKSTA_NOT_STARTED
+    } else if service.eq_ignore_ascii_case("LanmanServer") {
+        log::warn!("netapi32!NetStatisticsGet: server service is not running");
+        NERR_SERVER_NOT_STARTED
+    } else {
+        ERROR_INVALID_PARAMETER
+    }
 }
 
 pub unsafe extern "win64" fn NetValidatePasswordPolicy(
@@ -2812,45 +2734,28 @@ pub unsafe extern "win64" fn NetValidatePasswordPolicyFree(output_arg: *mut LPVO
     NERR_SUCCESS
 }
 
+// Wine 12.0-rc2 dlls/netapi32/netapi32.spec forwards both exports to
+// dsrole.dll. Validate the guest server here before requesting the local
+// role so that no host name resolution is needed.
 pub unsafe extern "win64" fn DsRoleGetPrimaryDomainInformation(
     server: LPCWSTR,
     info_level: u32,
     buffer: *mut *mut u8,
 ) -> DWORD {
+    use crate::misc::dsrole;
     if buffer.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(buffer, std::ptr::null_mut());
+    buffer.write_unaligned(std::ptr::null_mut());
     match validate_servername(server) {
-        Ok(true) => {}
-        Ok(false) => return ERROR_BAD_NETPATH,
-        Err(e) => return e,
+        Ok(true) => dsrole::DsRoleGetPrimaryDomainInformation(std::ptr::null(), info_level, buffer),
+        Ok(false) => ERROR_BAD_NETPATH,
+        Err(e) => e,
     }
-    if info_level != DSROLE_PRIMARY_DOMAIN_INFO_BASIC_LEVEL {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let hdr = std::mem::size_of::<DsRolePrimaryDomainInfoBasic>();
-    let total = hdr + wstr_bytes(DEFAULT_WORKGROUP);
-    let mut p = match NetBufPacker::alloc(total, hdr) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    let wg = p.push_wstr(DEFAULT_WORKGROUP);
-    let info = DsRolePrimaryDomainInfoBasic {
-        machine_role: DSROLE_ROLE_STANDALONE_WORKSTATION,
-        flags: 0,
-        domain_name_flat: wg,
-        domain_name_dns: std::ptr::null_mut(),
-        domain_forest_name: std::ptr::null_mut(),
-        domain_guid: GUID { data1: 0, data2: 0, data3: 0, data4: [0; 8] },
-    };
-    std::ptr::write_unaligned(p.base() as *mut DsRolePrimaryDomainInfoBasic, info);
-    std::ptr::write_unaligned(buffer, p.base());
-    NERR_SUCCESS
 }
 
 pub unsafe extern "win64" fn DsRoleFreeMemory(buffer: LPVOID) {
-    NetApiBufferFree(buffer);
+    crate::misc::dsrole::DsRoleFreeMemory(buffer);
 }
 
 pub unsafe extern "win64" fn NetGetDCName(
@@ -3000,48 +2905,210 @@ pub unsafe extern "win64" fn NetServerEnumEx(
     )
 }
 
+// This process owns share metadata, but has no transport that can create
+// an SMB session. Only publish an empty page while that invariant holds.
+// [MS-SRVS] NetrSessionEnum (opnum 12) defines separate outcomes for a
+// missing qualifier and for a resume index beyond the end of the list.
+fn session_page_status(
+    shares: &[ShareRecord],
+    resume: DWORD,
+    client_filter: bool,
+    user_filter: bool,
+) -> DWORD {
+    const NERR_CLIENT_NAME_NOT_FOUND: DWORD = NERR_BASE + 212;
+    if shares.iter().any(|share| share.current_uses != 0) {
+        log::warn!("netapi32!NetSessionEnum: connected session details unsupported");
+        return ERROR_NOT_SUPPORTED;
+    }
+    if resume != 0 {
+        return NERR_SUCCESS;
+    }
+    if client_filter {
+        NERR_CLIENT_NAME_NOT_FOUND
+    } else if user_filter {
+        NERR_USER_NOT_FOUND
+    } else {
+        NERR_SUCCESS
+    }
+}
+
 pub unsafe extern "win64" fn NetSessionEnum(
-    _servername: LPCWSTR,
-    _unc_client: LPCWSTR,
-    _username: LPCWSTR,
-    _level: DWORD,
+    servername: LPCWSTR,
+    unc_client: LPCWSTR,
+    username: LPCWSTR,
+    level: DWORD,
     bufptr: *mut *mut u8,
     _prefmaxlen: DWORD,
     entriesread: *mut DWORD,
     totalentries: *mut DWORD,
-    _resume_handle: *mut DWORD,
+    resume_handle: *mut DWORD,
 ) -> DWORD {
     if !bufptr.is_null() {
-        std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
+        bufptr.write_unaligned(std::ptr::null_mut());
     }
     if !entriesread.is_null() {
-        std::ptr::write_unaligned(entriesread, 0);
+        entriesread.write_unaligned(0);
     }
     if !totalentries.is_null() {
-        std::ptr::write_unaligned(totalentries, 0);
+        totalentries.write_unaligned(0);
     }
-    NERR_SUCCESS
+    if bufptr.is_null() || entriesread.is_null() || totalentries.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if !matches!(level, 0 | 1 | 2 | 10 | 502) {
+        return ERROR_INVALID_LEVEL;
+    }
+    if validate_servername(servername) != Ok(true) {
+        return NERR_INVALID_COMPUTER;
+    }
+    // 1,024 code units including the terminator. Empty qualifiers are
+    // equivalent to absent qualifiers. Never resolve client or user names.
+    const LIMIT: usize = 1024;
+    let client = crate::strings::read_wide_units_z(unc_client, LIMIT);
+    if !client.is_empty() && !client.starts_with(&[u16::from(b'\\'); 2]) {
+        return NERR_INVALID_COMPUTER;
+    }
+    let user = crate::strings::read_wide_units_z(username, LIMIT);
+    if client.len() == LIMIT || user.len() == LIMIT {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let resume = if resume_handle.is_null() {
+        0
+    } else {
+        resume_handle.read_unaligned()
+    };
+    let state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
+    session_page_status(&state.shares, resume, !client.is_empty(), !user.is_empty())
+}
+
+pub unsafe extern "win64" fn NetGroupGetInfo(
+    servername: LPCWSTR,
+    groupname: LPCWSTR,
+    level: DWORD,
+    bufptr: *mut *mut u8,
+) -> DWORD {
+    if groupname.is_null() || bufptr.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    bufptr.write_unaligned(std::ptr::null_mut());
+    match validate_servername(servername) {
+        Ok(true) => {}
+        Ok(false) => return NERR_INVALID_COMPUTER,
+        Err(e) => return e,
+    }
+    let layout = match accounts::Layout::group(level) {
+        Ok(layout) => layout,
+        Err(e) => return e,
+    };
+    let group = match accounts::group(&read_wide_z(groupname, DEFAULT_MAX_STR_LEN)) {
+        Ok(group) => group,
+        Err(e) => return e,
+    };
+    match layout.pack(&[group], 0, MAX_PREFERRED_LENGTH) {
+        Ok((buffer, 1)) => {
+            bufptr.write_unaligned(buffer);
+            NERR_SUCCESS
+        }
+        Ok(_) => ERROR_NOT_ENOUGH_MEMORY,
+        Err(e) => e,
+    }
+}
+
+// The public Win64 lmaccess.h ABI uses PDWORD_PTR for both global group
+// enumerators, even though the Wine NetGroupEnum stub declares LPDWORD.
+unsafe fn enumerate_accounts(
+    servername: LPCWSTR,
+    query: accounts::Query,
+    level: DWORD,
+    bufptr: *mut *mut u8,
+    prefmaxlen: DWORD,
+    entriesread: *mut DWORD,
+    totalentries: *mut DWORD,
+    resume_handle: *mut usize,
+) -> DWORD {
+    if bufptr.is_null() || entriesread.is_null() || totalentries.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    bufptr.write_unaligned(std::ptr::null_mut());
+    entriesread.write_unaligned(0);
+    totalentries.write_unaligned(0);
+    match validate_servername(servername) {
+        Ok(true) => {}
+        Ok(false) => return NERR_INVALID_COMPUTER,
+        Err(e) => return e,
+    }
+    let (layout, rows) = match query.fetch(level) {
+        Ok(rows) => rows,
+        Err(e) => return e,
+    };
+    let start = if resume_handle.is_null() {
+        0
+    } else {
+        resume_handle.read_unaligned()
+    };
+    let remaining = rows.get(start..).unwrap_or_default();
+    let Ok(total) = DWORD::try_from(remaining.len()) else {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    };
+    let (buffer, count) = match layout.pack(remaining, start, prefmaxlen) {
+        Ok(page) => page,
+        Err(e) => return e,
+    };
+    bufptr.write_unaligned(buffer);
+    entriesread.write_unaligned(count as DWORD);
+    totalentries.write_unaligned(total);
+    let more = count < remaining.len();
+    if !resume_handle.is_null() {
+        resume_handle.write_unaligned(if more { start + count } else { 0 });
+    }
+    if more {
+        ERROR_MORE_DATA
+    } else {
+        NERR_SUCCESS
+    }
 }
 
 pub unsafe extern "win64" fn NetGroupEnum(
-    _servername: LPCWSTR,
-    _level: DWORD,
+    servername: LPCWSTR,
+    level: DWORD,
     bufptr: *mut *mut u8,
-    _prefmaxlen: DWORD,
+    prefmaxlen: DWORD,
     entriesread: *mut DWORD,
     totalentries: *mut DWORD,
-    _resume_handle: *mut DWORD,
+    resume_handle: *mut usize,
 ) -> DWORD {
-    if !bufptr.is_null() {
-        std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    }
-    if !entriesread.is_null() {
-        std::ptr::write_unaligned(entriesread, 0);
-    }
-    if !totalentries.is_null() {
-        std::ptr::write_unaligned(totalentries, 0);
-    }
-    NERR_SUCCESS
+    enumerate_accounts(
+        servername,
+        accounts::Query::Groups,
+        level,
+        bufptr,
+        prefmaxlen,
+        entriesread,
+        totalentries,
+        resume_handle,
+    )
+}
+
+pub unsafe extern "win64" fn NetGroupGetUsers(
+    servername: LPCWSTR,
+    groupname: LPCWSTR,
+    level: DWORD,
+    bufptr: *mut *mut u8,
+    prefmaxlen: DWORD,
+    entriesread: *mut DWORD,
+    totalentries: *mut DWORD,
+    resume_handle: *mut usize,
+) -> DWORD {
+    enumerate_accounts(
+        servername,
+        accounts::Query::Members(groupname),
+        level,
+        bufptr,
+        prefmaxlen,
+        entriesread,
+        totalentries,
+        resume_handle,
+    )
 }
 
 pub unsafe extern "win64" fn NetUseEnum(
@@ -3103,63 +3170,7 @@ pub unsafe extern "win64" fn DavGetHTTPFromUNCPath(
     buf: LPWSTR,
     buflen: *mut DWORD,
 ) -> DWORD {
-    if unc_path.is_null() || buflen.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let s = read_wide_z(unc_path, DEFAULT_MAX_STR_LEN);
-    let Some(rest) = s.strip_prefix("\\\\") else {
-        return ERROR_INVALID_PARAMETER;
-    };
-    if rest.is_empty() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let (host_part, path_part) = match rest.find(['\\', '/']) {
-        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
-        None => (rest, ""),
-    };
-    let mut parts = host_part.split('@');
-    let server = parts.next().unwrap_or("");
-    if server.is_empty() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let mut ssl = false;
-    let mut port: Option<u16> = None;
-    for tag in parts {
-        if tag.eq_ignore_ascii_case("SSL") {
-            ssl = true;
-        } else if let Ok(p) = tag.parse::<u16>() {
-            if p == 0 {
-                return ERROR_INVALID_PARAMETER;
-            }
-            port = Some(p);
-        } else {
-            return ERROR_INVALID_PARAMETER;
-        }
-    }
-    let mut out = String::from(if ssl { "https://" } else { "http://" });
-    out.push_str(server);
-    if let Some(p) = port {
-        let is_default = (ssl && p == 443) || (!ssl && p == 80);
-        if !is_default {
-            out.push(':');
-            out.push_str(&p.to_string());
-        }
-    }
-    let clean_path = path_part.trim_end_matches(['\\', '/']);
-    if !clean_path.is_empty() {
-        out.push('/');
-        for ch in clean_path.chars() {
-            out.push(if ch == '\\' { '/' } else { ch });
-        }
-    }
-    let needed = (out.encode_utf16().count() + 1) as DWORD;
-    let avail = std::ptr::read_unaligned(buflen);
-    std::ptr::write_unaligned(buflen, needed);
-    if buf.is_null() || avail < needed {
-        return ERROR_INSUFFICIENT_BUFFER;
-    }
-    write_wide_z(buf, needed as usize, &out);
-    ERROR_SUCCESS
+    dav::convert(unc_path, buf, buflen, dav::http)
 }
 
 pub unsafe extern "win64" fn DavGetUNCFromHTTPPath(
@@ -3167,59 +3178,7 @@ pub unsafe extern "win64" fn DavGetUNCFromHTTPPath(
     buf: LPWSTR,
     buflen: *mut DWORD,
 ) -> DWORD {
-    if http_path.is_null() || buflen.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let s = read_wide_z(http_path, DEFAULT_MAX_STR_LEN);
-    let (ssl, rest) = if let Some(r) = s.strip_prefix("http://") {
-        (false, r)
-    } else if let Some(r) = s.strip_prefix("https://") {
-        (true, r)
-    } else if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
-        (false, &s[7..])
-    } else if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
-        (true, &s[8..])
-    } else {
-        return ERROR_INVALID_PARAMETER;
-    };
-    let (host_port, raw_path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    if raw_path.contains("//") {
-        return ERROR_BAD_NET_NAME;
-    }
-    let (server, port_str) = match host_port.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (host_port, None),
-    };
-    if server.is_empty() {
-        return ERROR_BAD_NET_NAME;
-    }
-    let mut out = format!("\\\\{server}");
-    if ssl {
-        out.push_str("@SSL");
-    }
-    if let Some(p) = port_str {
-        let is_default = (!ssl && p == "80") || (ssl && p == "443");
-        if !p.is_empty() && !is_default {
-            out.push('@');
-            out.push_str(p);
-        }
-    }
-    out.push_str("\\DavWWWRoot");
-    let clean_path = raw_path.trim_end_matches('/');
-    for ch in clean_path.chars() {
-        out.push(if ch == '/' { '\\' } else { ch });
-    }
-    let needed = (out.encode_utf16().count() + 1) as DWORD;
-    let avail = std::ptr::read_unaligned(buflen);
-    std::ptr::write_unaligned(buflen, needed);
-    if buf.is_null() || avail < needed {
-        return ERROR_INSUFFICIENT_BUFFER;
-    }
-    write_wide_z(buf, needed as usize, &out);
-    ERROR_SUCCESS
+    dav::convert(http_path, buf, buflen, dav::unc)
 }
 
 /// Win64 `NCB` layout (`nb30.h`, `_WIN64`).
@@ -3276,16 +3235,22 @@ pub unsafe extern "win64" fn NetpNetBiosStatusToApiStatus(nb_status: DWORD) -> D
     }
 }
 
-// Keep unused-import guard clean.
-#[allow(dead_code)]
-fn _keep_cvoid_ref(_: *mut c_void, _: BOOL) -> BOOL {
-    TRUE
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::misc::dsrole::DSROLE_ROLE_STANDALONE_WORKSTATION;
     use crate::strings::to_wide_z;
+
+    // Exercise each export through its registered pointer. The same Rust function can
+    // have different addresses in separate optimized codegen units.
+    macro_rules! resolve {
+        ($name:ident, $abi:ty) => {{
+            let _: $abi = $name;
+            let entry = crate::lookup("netapi32.dll", stringify!($name)).expect(stringify!($name));
+            assert!(!entry.is_null());
+            std::mem::transmute::<*const (), $abi>(entry)
+        }};
+    }
 
     #[test]
     fn netbios_status_mapping_uses_the_full_dword() {
@@ -3318,6 +3283,229 @@ mod tests {
     }
 
     #[test]
+    fn netp_string_allocations_roundtrip_odd_inputs_and_free_on_the_netapi_heap() {
+        unsafe {
+            let from_oem = resolve!(
+                NetpAllocWStrFromStr,
+                unsafe extern "win64" fn(LPCSTR) -> LPWSTR
+            );
+            let to_oem = resolve!(
+                NetpAllocStrFromWStr,
+                unsafe extern "win64" fn(LPCWSTR) -> LPSTR
+            );
+            let duplicate = resolve!(
+                NetpAllocWStrFromWStr,
+                unsafe extern "win64" fn(LPCWSTR) -> LPWSTR
+            );
+            let saved = crate::teb::last_error();
+            crate::teb::set_last_error(0xabcde);
+            assert!(from_oem(std::ptr::null()).is_null());
+            assert!(to_oem(std::ptr::null()).is_null());
+            assert!(duplicate(std::ptr::null()).is_null());
+
+            let mut storage = [0xbbu8; 66];
+            let input = storage.as_mut_ptr().add(1).cast::<u16>();
+            for text in ["", "café", "部門😀"] {
+                write_wide_z(input, 32, text);
+                let copy = duplicate(input);
+                let oem = to_oem(input);
+                assert!(!copy.is_null() && !oem.is_null());
+                input.write_unaligned(0x7b);
+                assert_eq!(read_wide_z(copy, 32), text);
+                let mut expected = text.as_bytes().to_vec();
+                expected.push(0);
+                assert_eq!(std::slice::from_raw_parts(oem, expected.len()), expected);
+                let decoded = from_oem(oem);
+                assert!(!decoded.is_null());
+                assert_eq!(NetApiBufferFree(oem.cast()), NERR_SUCCESS);
+                assert_eq!(read_wide_z(decoded, 32), text);
+                for allocation in [copy, decoded] {
+                    let mut size = 0;
+                    assert_eq!(NetApiBufferSize(allocation.cast(), &mut size), NERR_SUCCESS);
+                    assert!(size as usize >= wstr_bytes(text));
+                    assert_eq!(NetApiBufferFree(allocation.cast()), NERR_SUCCESS);
+                }
+            }
+            input.write_unaligned(0xd800);
+            input.add(1).write_unaligned(0);
+            let copy = duplicate(input);
+            assert!(!copy.is_null());
+            assert_eq!(copy.read_unaligned(), 0xd800);
+            assert_eq!(copy.add(1).read_unaligned(), 0);
+            assert_eq!(NetApiBufferFree(copy.cast()), NERR_SUCCESS);
+            assert_eq!((storage[0], storage[65]), (0xbb, 0xbb));
+            // Both source and destination must fit the RTL counted lengths.
+            let mut too_many_bytes = vec![b'x'; 0x10000];
+            too_many_bytes[0xffff] = 0;
+            assert!(from_oem(too_many_bytes.as_ptr()).is_null());
+            too_many_bytes[0x7fff] = 0;
+            assert!(from_oem(too_many_bytes.as_ptr()).is_null());
+            assert!(to_oem(to_wide_z(&"x".repeat(0x7fff)).as_ptr()).is_null());
+            assert!(to_oem(to_wide_z(&"語".repeat(22_000)).as_ptr()).is_null());
+            assert_eq!(crate::teb::last_error(), 0xabcde);
+            crate::teb::set_last_error(saved);
+        }
+    }
+
+    #[test]
+    fn configuration_string_count_stops_at_the_empty_entry() {
+        unsafe {
+            let count = resolve!(
+                NetpTStrArrayEntryCount,
+                unsafe extern "win64" fn(LPCWSTR) -> DWORD
+            );
+            assert_eq!(count(std::ptr::null()), 0);
+            assert_eq!(count([0u16].as_ptr()), 0);
+            let mut storage = [0xa5u8; 66];
+            let input = storage.as_mut_ptr().add(1).cast::<u16>();
+            for (text, entries) in [("\0junk", 0), ("a\0", 1), ("étage\0語\0😀\0\0ignored", 3)]
+            {
+                write_wide_z(input, 32, text);
+                assert_eq!(count(input), entries);
+            }
+            assert_eq!((storage[0], storage[65]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn workstation_names_use_the_same_unicode_comparison_as_qualified_accounts() {
+        let machine = "Büro機";
+        for server in ["", ".", "localhost", r"\\127.0.0.1", "BÜRO機", r"\\büro機"] {
+            assert_eq!(local_server_name(server, machine), Ok(true));
+        }
+        assert_eq!(local_server_name(r"\\büro機2", machine), Ok(false));
+        assert_eq!(
+            local_server_name(r"\büro機", machine),
+            Err(ERROR_INVALID_NAME)
+        );
+        assert_eq!(local_server_name(r"\\", machine), Err(ERROR_INVALID_NAME));
+        unsafe {
+            assert_eq!(
+                validate_servername([0xd800, 0].as_ptr()),
+                Err(ERROR_INVALID_NAME)
+            );
+            let long = to_wide_z(&format!(r"\\{}", "x".repeat(261)));
+            assert_eq!(validate_servername(long.as_ptr()), Err(ERROR_INVALID_NAME));
+        }
+    }
+
+    #[test]
+    fn setup_dns_machine_validation_is_local_and_syntactic_only() {
+        unsafe {
+            let validate = resolve!(
+                NetValidateName,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, i32) -> DWORD
+            );
+            assert_eq!(
+                crate::lookup("wkscli.dll", "NetValidateName"),
+                crate::lookup("netapi32.dll", "NetValidateName")
+            );
+            let nil = std::ptr::null();
+            let local = to_wide_z(r"\\localhost");
+            let mut storage = [0x65u8; 516];
+            let input = storage.as_mut_ptr().add(1).cast::<u16>();
+            let check = |text: &str| {
+                write_wide_z(input, 257, text);
+                validate(local.as_ptr(), input, nil, nil, 5)
+            };
+            let saved = crate::teb::last_error();
+            crate::teb::set_last_error(0xabcd);
+            for host in ["pc", "work-42.example.invalid", "node.example.invalid."] {
+                assert_eq!(check(host), NERR_SUCCESS, "{host}");
+            }
+            let label = "x".repeat(63);
+            // RFC 1035 section 2.3.4 counts each label length and the
+            // terminating root. Four 63-byte labels would take 257 octets.
+            let limit = format!("{label}.{label}.{label}.{}", "x".repeat(61));
+            assert_eq!(check(&limit), NERR_SUCCESS);
+            assert_eq!(check(&format!("{limit}.")), NERR_SUCCESS);
+            for suffix in ["x", "x.", "xx", "xx."] {
+                assert_eq!(check(&format!("{limit}{suffix}")), ERROR_INVALID_NAME);
+            }
+            assert_eq!(check(&"x".repeat(64)), ERROR_INVALID_NAME);
+            for host in ["", ".", ".name", "pc..example", "pc\t", "!bad\u{1f}"] {
+                assert_eq!(check(host), ERROR_INVALID_NAME, "{host}");
+            }
+            for host in ["pc name", "*.example", "pc@name", "name/host"] {
+                assert_eq!(check(host), 9560, "{host}");
+            }
+            for host in ["pc_name", "hôte", "pc\u{7f}"] {
+                assert_eq!(check(host), 9556, "{host}");
+            }
+            assert_eq!((storage[0], storage[515]), (0x65, 0x65));
+            let name = to_wide_z("pc.example.invalid");
+            let name = name.as_ptr();
+            assert_eq!(validate(nil, name, nil, nil, 5), NERR_SUCCESS);
+            assert_eq!(validate(nil, nil, nil, nil, 5), ERROR_INVALID_PARAMETER);
+            for kind in [i32::MIN, -1, 0, 6, i32::MAX] {
+                assert_eq!(validate(nil, name, nil, nil, kind), ERROR_INVALID_PARAMETER);
+            }
+            for kind in 1..=4 {
+                assert_eq!(validate(nil, name, nil, nil, kind), ERROR_NOT_SUPPORTED);
+            }
+            for (account, password) in [(name, nil), (nil, name), (name, name)] {
+                assert_eq!(
+                    validate(nil, name, account, password, 5),
+                    ERROR_NOT_SUPPORTED
+                );
+            }
+            assert_eq!(
+                validate(
+                    to_wide_z(r"\\elsewhere.invalid").as_ptr(),
+                    name,
+                    nil,
+                    nil,
+                    5
+                ),
+                0x8001_011c
+            );
+            assert_eq!(
+                validate(to_wide_z(r"\bad").as_ptr(), name, nil, nil, 5),
+                1210
+            );
+            assert_eq!(crate::teb::last_error(), 0xabcd);
+            crate::teb::set_last_error(saved);
+        }
+    }
+
+    #[test]
+    fn unc_computer_predicate_only_accepts_a_single_computer_component() {
+        unsafe {
+            let is_unc = resolve!(
+                NetpIsUncComputerNameValid,
+                unsafe extern "win64" fn(LPCWSTR) -> BOOL
+            );
+            assert_eq!(is_unc(std::ptr::null()), 0);
+            let mut storage = [0x55u8; 526];
+            let name = storage.as_mut_ptr().add(1).cast::<u16>();
+            for valid in [r"\\workstation", r"\\test.invalid", r"\\hôte"] {
+                write_wide_z(name, 262, valid);
+                assert_eq!(is_unc(name), 1, "{valid}");
+            }
+            for invalid in [
+                "",
+                r"\\",
+                "workstation",
+                r"\workstation",
+                r"\\.",
+                r"\\*",
+                r"\\host\",
+                r"\\host\share",
+                r"\\host/path",
+                r"\\ host",
+                r"\\host ",
+                r"\\bad?host",
+            ] {
+                write_wide_z(name, 262, invalid);
+                assert_eq!(is_unc(name), 0, "{invalid}");
+            }
+            write_wide_z(name, 262, &format!(r"\\{}", "a".repeat(259)));
+            assert_eq!(is_unc(name), 0);
+            assert_eq!((storage[0], storage[525]), (0x55, 0x55));
+        }
+    }
+
+    #[test]
     fn buffer_alloc_size_realloc_free() {
         unsafe {
             let mut ptr: LPVOID = std::ptr::null_mut();
@@ -3340,6 +3528,2176 @@ mod tests {
 
             assert_eq!(NetApiBufferFree(std::ptr::null_mut()), NERR_SUCCESS);
             assert_eq!(NetApiBufferSize(std::ptr::null_mut(), &mut sz), ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn buffer_boundaries_preserve_last_error_and_payload() {
+        unsafe {
+            let mut block_slot = [0xedu8; 10];
+            let mut size_slot = [0xedu8; 6];
+            let out = block_slot.as_mut_ptr().add(1).cast::<LPVOID>();
+            let size = size_slot.as_mut_ptr().add(1).cast::<DWORD>();
+            let saved = crate::teb::last_error();
+            crate::teb::set_last_error(0xdead_beef);
+            assert_eq!(
+                NetApiBufferAllocate(0, std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(crate::teb::last_error(), 0xdead_beef);
+            crate::teb::set_last_error(saved);
+
+            assert_eq!(NetApiBufferAllocate(0, out), NERR_SUCCESS);
+            let zero = out.read_unaligned();
+            assert!(!zero.is_null());
+            assert_eq!(NetApiBufferSize(zero, size), NERR_SUCCESS);
+            assert_eq!(size.read_unaligned(), 0);
+            assert_eq!(NetApiBufferFree(zero), NERR_SUCCESS);
+
+            assert_eq!(
+                NetApiBufferReallocate(std::ptr::null_mut(), 7, out),
+                NERR_SUCCESS
+            );
+            let original = out.read_unaligned();
+            original.cast::<u8>().add(6).write(0x41);
+            assert_eq!(NetApiBufferReallocate(original, 41, out), NERR_SUCCESS);
+            let resized = out.read_unaligned();
+            assert_eq!(resized.cast::<u8>().add(6).read(), 0x41);
+            assert_eq!(NetApiBufferSize(resized, size), NERR_SUCCESS);
+            assert_eq!(size.read_unaligned(), 41);
+            assert_eq!(NetApiBufferReallocate(resized, 0, out), NERR_SUCCESS);
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(
+                [block_slot[0], block_slot[9], size_slot[0], size_slot[5]],
+                [0xed; 4]
+            );
+
+            assert!(matches!(
+                NetBufPacker::alloc(1 << 32, 0),
+                Err(ERROR_NOT_ENOUGH_MEMORY)
+            ));
+            assert!(matches!(
+                NetBufPacker::alloc(4, 5),
+                Err(ERROR_INVALID_PARAMETER)
+            ));
+        }
+    }
+
+    #[test]
+    fn packing_rejects_size_mismatches_before_publishing_guest_pointers() {
+        unsafe {
+            let mut short = NetBufPacker::alloc(13, 8).unwrap();
+            let mut out = short.base();
+            // A supplementary character and terminator need six bytes.
+            assert!(short.push_wstr("😀").is_null());
+            assert!(short.push_bytes(&[1]).is_null());
+            assert_eq!(short.publish(&mut out), NERR_INTERNAL_ERROR);
+            assert!(out.is_null());
+
+            let mut overflow = NetBufPacker::alloc(16, 8).unwrap();
+            assert!(overflow.reserve(usize::MAX).is_none());
+            assert_eq!(overflow.finish(), Err(NERR_INTERNAL_ERROR));
+            let mut missing = NetBufPacker::alloc(16, 8).unwrap();
+            assert!(!missing.push_bytes(&[1, 2, 3, 4]).is_null());
+            assert_eq!(missing.finish(), Err(NERR_INTERNAL_ERROR));
+
+            let mut exact = NetBufPacker::alloc(17, 8).unwrap();
+            let bytes = exact.push_bytes(&[1, 2, 3]);
+            let name = exact.push_wstr("😀");
+            assert_eq!(exact.publish(&mut out), NERR_SUCCESS);
+            assert_eq!(bytes, out.add(8));
+            assert_eq!(name, out.add(11).cast::<u16>());
+            assert_eq!(read_wide_z(name, 3), "😀");
+            assert_eq!(NetApiBufferFree(out.cast()), NERR_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn disk_list_uses_guest_mounts_and_win32_entry_width() {
+        unsafe {
+            let disk_enum = resolve!(
+                NetServerDiskEnum,
+                unsafe extern "win64" fn(
+                    LPCWSTR,
+                    DWORD,
+                    *mut *mut u8,
+                    DWORD,
+                    *mut DWORD,
+                    *mut DWORD,
+                    *mut DWORD,
+                ) -> DWORD
+            );
+            let mask = crate::kernel32::file::GetLogicalDrives();
+            let expected: Vec<_> = (0..26u8)
+                .filter(|&i| mask & (1 << i) != 0)
+                .map(|i| u16::from(b'A' + i))
+                .collect();
+            let mut storage = [0xa5u8; 22];
+            let out = storage.as_mut_ptr().add(1).cast::<*mut u8>();
+            let read = storage.as_mut_ptr().add(9).cast::<DWORD>();
+            let total = read.add(1);
+            let resume = total.add(1);
+            resume.write_unaligned(0);
+            let local = to_wide_z(r"\\localhost");
+            assert_eq!(
+                disk_enum(local.as_ptr(), 0, out, 1, read, total, resume),
+                NERR_SUCCESS
+            );
+            let count = expected.len() as DWORD;
+            assert!(count >= 1);
+            assert_eq!(
+                (read.read_unaligned(), total.read_unaligned()),
+                (count, count)
+            );
+            assert_eq!(resume.read_unaligned(), 0);
+            let raw = out.read_unaligned();
+            let mut size = 0;
+            assert_eq!(NetApiBufferSize(raw.cast(), &mut size), NERR_SUCCESS);
+            assert_eq!(size, 6 * count + 2);
+            for (i, &drive) in expected.iter().enumerate() {
+                let record = raw.cast::<[u16; 3]>().add(i).read_unaligned();
+                assert_eq!(record, [drive, u16::from(b':'), 0]);
+            }
+            assert_eq!(
+                raw.cast::<u16>().add(expected.len() * 3).read_unaligned(),
+                0
+            );
+            assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+
+            resume.write_unaligned(count);
+            assert_eq!(
+                disk_enum(std::ptr::null(), 0, out, 0, read, total, resume),
+                NERR_SUCCESS
+            );
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(
+                (
+                    read.read_unaligned(),
+                    total.read_unaligned(),
+                    resume.read_unaligned()
+                ),
+                (0, 0, 0)
+            );
+            let remote = to_wide_z(r"\\outside.invalid");
+            assert_eq!(
+                disk_enum(remote.as_ptr(), 0, out, 0, read, total, resume),
+                ERROR_NOT_SUPPORTED
+            );
+            assert_eq!(
+                disk_enum(local.as_ptr(), 1, out, 0, read, total, resume),
+                ERROR_INVALID_LEVEL
+            );
+            assert_eq!((storage[0], storage[21]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn share_and_capability_queries_only_write_on_success() {
+        unsafe {
+            let share = resolve!(
+                NetShareCheck,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, *mut DWORD) -> DWORD
+            );
+            let supports = resolve!(
+                NetRemoteComputerSupports,
+                unsafe extern "win64" fn(LPCWSTR, DWORD, *mut DWORD) -> DWORD
+            );
+            let mut storage = [0xfcu8; 6];
+            let out = storage.as_mut_ptr().add(1).cast::<DWORD>();
+            let local = std::ptr::null();
+            let remote = to_wide_z(r"\\outside.invalid");
+            assert_eq!(share(local, to_wide_z("c:").as_ptr(), out), NERR_SUCCESS);
+            assert_eq!(out.read_unaligned(), STYPE_DISKTREE | STYPE_SPECIAL);
+            assert_eq!(
+                share(local, to_wide_z("IPC$").as_ptr(), out),
+                NERR_DEVICE_NOT_SHARED
+            );
+            assert_eq!(share(local, std::ptr::null(), out), ERROR_INVALID_PARAMETER);
+            assert_eq!(out.read_unaligned(), STYPE_SPECIAL);
+            assert_eq!(supports(local, 0x0e, out), NERR_SUCCESS);
+            assert_eq!(out.read_unaligned(), 0);
+            assert_eq!(supports(local, u32::MAX, out), NERR_SUCCESS);
+            assert_eq!(out.read_unaligned(), 0x10);
+            assert_eq!(supports(local, 0, out), ERROR_INVALID_PARAMETER);
+            assert_eq!(supports(remote.as_ptr(), 0x10, out), ERROR_NOT_SUPPORTED);
+            assert_eq!(out.read_unaligned(), 0x10);
+            assert_eq!((storage[0], storage[5]), (0xfc, 0xfc));
+        }
+    }
+
+    #[test]
+    fn display_index_matches_sorted_pages_and_prefix_lower_bounds() {
+        unsafe {
+            let search = resolve!(
+                NetGetDisplayInformationIndex,
+                unsafe extern "win64" fn(LPCWSTR, DWORD, LPCWSTR, *mut DWORD) -> DWORD
+            );
+            let server = std::ptr::null();
+            let mut storage = [0xddu8; 32];
+            let prefix = storage.as_mut_ptr().add(1).cast::<u16>();
+            let index = storage.as_mut_ptr().add(15).cast::<DWORD>();
+            let count = index.add(1);
+            let out = storage.as_mut_ptr().add(23).cast::<LPVOID>();
+            write_wide_z(prefix, 7, "gUe");
+            assert_eq!(search(server, 1, prefix, index), NERR_SUCCESS);
+            let start = index.read_unaligned();
+            assert_eq!(
+                NetQueryDisplayInformation(server, 1, start, 1, 0, count, out),
+                ERROR_MORE_DATA
+            );
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(count.read_unaligned(), 0);
+
+            let status = NetQueryDisplayInformation(server, 1, start, 1, MAX_PREFERRED_LENGTH, count, out);
+            assert!(matches!(status, NERR_SUCCESS | ERROR_MORE_DATA));
+            assert_eq!(count.read_unaligned(), 1);
+            let buf = out.read_unaligned();
+            let entry = buf.cast::<NetDisplayUser>().read_unaligned();
+            assert!(read_wide_z(entry.usri1_name, 256)
+                .to_uppercase()
+                .starts_with("GUE"));
+            assert_eq!(entry.usri1_next_index, start + 1);
+            assert_ne!(entry.usri1_flags & UF_NORMAL_ACCOUNT, 0);
+            assert_eq!(NetApiBufferFree(buf), NERR_SUCCESS);
+
+            // The next alphabetically greater entry is also a valid result.
+            write_wide_z(prefix, 7, "A");
+            assert_eq!(search(server, 1, prefix, index), NERR_SUCCESS);
+            let start = index.read_unaligned();
+            let status = NetQueryDisplayInformation(server, 1, start, 1000, MAX_PREFERRED_LENGTH, count, out);
+            assert!(matches!(status, NERR_SUCCESS | ERROR_MORE_DATA));
+            let count_read = count.read_unaligned();
+            assert!((2..=100).contains(&count_read));
+            let buf = out.read_unaligned();
+            let mut prev = String::from("A");
+            for i in 0..count_read {
+                let user = buf.cast::<NetDisplayUser>().add(i as usize).read_unaligned();
+                let name = read_wide_z(user.usri1_name, 256);
+                assert!(!accounts::compare(&name, &prev).is_lt());
+                assert_eq!(user.usri1_next_index, start + i + 1);
+                prev = name;
+            }
+            assert_eq!(NetApiBufferFree(buf), NERR_SUCCESS);
+            write_wide_z(prefix, 7, "\u{ffff}");
+            assert_eq!(search(server, 1, prefix, index), ERROR_NO_MORE_ITEMS);
+            assert_eq!(search(server, 4, prefix, index), ERROR_INVALID_LEVEL);
+            assert_eq!(
+                search(server, 1, std::ptr::null(), index),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                search(to_wide_z(r"\\outside.invalid").as_ptr(), 1, prefix, index),
+                NERR_INVALID_COMPUTER
+            );
+            assert_eq!((storage[0], storage[31]), (0xdd, 0xdd));
+        }
+    }
+
+    #[test]
+    fn global_group_info_and_display_share_the_sam_rid_and_sid() {
+        unsafe {
+            let info = resolve!(
+                NetGroupGetInfo,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, DWORD, *mut *mut u8) -> DWORD
+            );
+            let server = std::ptr::null();
+            let name = to_wide_z("nOnE");
+            let mut buf = std::ptr::null_mut();
+            for level in 0..=3 {
+                assert_eq!(info(server, name.as_ptr(), level, &mut buf), NERR_SUCCESS);
+                assert_eq!(read_wide_z(buf.cast::<LPWSTR>().read_unaligned(), 32), "None");
+                if level != 0 {
+                    assert_eq!(
+                        read_wide_z(buf.add(8).cast::<LPWSTR>().read_unaligned(), 64),
+                        "Ordinary users"
+                    );
+                }
+                if level == 2 {
+                    assert_eq!(buf.add(16).cast::<[DWORD; 2]>().read_unaligned(), [513, 7]);
+                } else if level == 3 {
+                    let sid = buf.add(16).cast::<*mut u8>().read_unaligned();
+                    assert_eq!(sid, buf.add(32));
+                    assert_eq!(sid.cast::<[u8; 28]>().read_unaligned(), make_user_sid(513));
+                    assert_eq!(buf.add(24).cast::<DWORD>().read_unaligned(), 7);
+                }
+                assert_eq!(NetApiBufferFree(buf.cast()), NERR_SUCCESS);
+            }
+            let (mut index, mut count) = (u32::MAX, 0);
+            assert_eq!(
+                NetGetDisplayInformationIndex(server, 3, name.as_ptr(), &mut index),
+                NERR_SUCCESS
+            );
+            let mut page = std::ptr::null_mut();
+            let status =
+                NetQueryDisplayInformation(server, 3, index, 1, MAX_PREFERRED_LENGTH, &mut count, &mut page);
+            assert!(matches!(status, NERR_SUCCESS | ERROR_MORE_DATA));
+            assert_eq!(count, 1);
+            let fields = page.cast::<u8>().add(16).cast::<[DWORD; 3]>().read_unaligned();
+            assert_eq!(fields, [513, 7, index + 1]);
+            assert_eq!(NetApiBufferFree(page), NERR_SUCCESS);
+            assert_eq!(info(server, name.as_ptr(), 4, &mut buf), ERROR_INVALID_LEVEL);
+            assert!(buf.is_null());
+            assert_eq!(
+                info(server, to_wide_z("Administrators").as_ptr(), 1, &mut buf),
+                NERR_GROUP_NOT_FOUND
+            );
+            assert!(buf.is_null());
+        }
+    }
+
+    #[test]
+    fn global_group_member_paging_uses_pointer_sized_resume_and_complete_records() {
+        unsafe {
+            let groups = resolve!(
+                NetGroupEnum,
+                unsafe extern "win64" fn(
+                    LPCWSTR,
+                    DWORD,
+                    *mut *mut u8,
+                    DWORD,
+                    *mut DWORD,
+                    *mut DWORD,
+                    *mut usize,
+                ) -> DWORD
+            );
+            let members = resolve!(
+                NetGroupGetUsers,
+                unsafe extern "win64" fn(
+                    LPCWSTR,
+                    LPCWSTR,
+                    DWORD,
+                    *mut *mut u8,
+                    DWORD,
+                    *mut DWORD,
+                    *mut DWORD,
+                    *mut usize,
+                ) -> DWORD
+            );
+            let mut storage = [0xa5u8; 26];
+            let out = storage.as_mut_ptr().add(1).cast::<*mut u8>();
+            let read = storage.as_mut_ptr().add(9).cast::<DWORD>();
+            let total = read.add(1);
+            let resume = storage.as_mut_ptr().add(17).cast::<usize>();
+            let server = std::ptr::null();
+            resume.write_unaligned(1usize << 32);
+            assert_eq!(
+                groups(server, 0, out, MAX_PREFERRED_LENGTH, read, total, resume),
+                NERR_SUCCESS
+            );
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(
+                (
+                    read.read_unaligned(),
+                    total.read_unaligned(),
+                    resume.read_unaligned()
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(groups(server, 0, out, 1, read, total, resume), ERROR_MORE_DATA);
+            assert!(total.read_unaligned() >= 1);
+            assert_eq!(read.read_unaligned(), 0);
+            assert_eq!(
+                groups(server, 0, out, MAX_PREFERRED_LENGTH, read, total, resume),
+                NERR_SUCCESS
+            );
+            let raw = out.read_unaligned();
+            assert_eq!(read_wide_z(raw.cast::<LPWSTR>().read_unaligned(), 40), "None");
+            assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+            let name = to_wide_z("None");
+            let first_size = (16 + wstr_bytes("Administrator")) as DWORD;
+            assert_eq!(
+                members(server, name.as_ptr(), 1, out, first_size - 1, read, total, resume),
+                ERROR_MORE_DATA
+            );
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(resume.read_unaligned(), 0);
+            assert_eq!(
+                members(server, name.as_ptr(), 1, out, first_size, read, total, resume),
+                ERROR_MORE_DATA
+            );
+            assert_eq!((read.read_unaligned(), resume.read_unaligned()), (1, 1));
+            let entries = total.read_unaligned();
+            let raw = out.read_unaligned();
+            assert_eq!(
+                read_wide_z(raw.cast::<LPWSTR>().read_unaligned(), 40),
+                "Administrator"
+            );
+            assert_eq!(raw.add(8).cast::<DWORD>().read_unaligned(), 7);
+            assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+            assert_eq!(
+                members(
+                    server,
+                    name.as_ptr(),
+                    0,
+                    out,
+                    MAX_PREFERRED_LENGTH,
+                    read,
+                    total,
+                    resume
+                ),
+                NERR_SUCCESS
+            );
+            assert_eq!(
+                (
+                    read.read_unaligned(),
+                    total.read_unaligned(),
+                    resume.read_unaligned()
+                ),
+                (entries - 1, entries - 1, 0)
+            );
+            let raw = out.read_unaligned();
+            assert_eq!(read_wide_z(raw.cast::<LPWSTR>().read_unaligned(), 40), "Guest");
+            assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+            assert_eq!(
+                members(server, name.as_ptr(), 2, out, 0, read, total, resume),
+                ERROR_INVALID_LEVEL
+            );
+            assert_eq!(
+                members(server, std::ptr::null(), 0, out, 0, read, total, resume),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!((storage[0], storage[25]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn lan_manager_names_check_utf16_lengths_and_per_type_rules() {
+        unsafe {
+            let validate = resolve!(
+                NetpwNameValidate,
+                unsafe extern "win64" fn(LPCWSTR, DWORD, DWORD) -> DWORD
+            );
+            let via_server = resolve!(
+                I_NetNameValidate,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, DWORD, DWORD) -> DWORD
+            );
+            let local = to_wide_z(r"\\localhost");
+            let mut storage = [0xebu8; 526];
+            let name = storage.as_mut_ptr().add(1).cast::<u16>();
+            for (kind, limit) in [
+                (1, 256),
+                (3, 256),
+                (4, 260),
+                (5, 16),
+                (6, 15),
+                (7, 80),
+                (8, 260),
+                (9, 80),
+                (10, 15),
+                (11, 260),
+                (13, 15),
+            ] {
+                let mut text = "a".repeat(limit - 1);
+                text.push(if kind == NAMETYPE_MESSAGEDEST { '*' } else { 'a' });
+                write_wide_z(name, 262, &text);
+                assert_eq!(
+                    via_server(local.as_ptr(), name, kind, 0),
+                    NERR_SUCCESS,
+                    "kind {kind}"
+                );
+                text.insert(0, 'a');
+                write_wide_z(name, 262, &text);
+                assert_eq!(validate(name, kind, 0), ERROR_INVALID_NAME, "kind {kind}");
+            }
+            assert_eq!((storage[0], storage[525]), (0xeb, 0xeb));
+            for kind in [2, 12] {
+                assert_eq!(validate(name, kind, 0), ERROR_NOT_SUPPORTED);
+                assert_eq!(NetpwNameCompare(name, name, kind, 0), ERROR_NOT_SUPPORTED as LONG);
+            }
+            for (kind, input) in [
+                (1, ""),
+                (1, ". ."),
+                (3, "bad\u{1f}"),
+                (4, " host"),
+                (4, "host "),
+                (4, "*"),
+                (6, "two words"),
+                (9, "a/b"),
+                (9, "a:b"),
+                (11, "a*b"),
+                (11, "**"),
+                (13, "abcdefghijklmn😀"),
+            ] {
+                assert_eq!(validate(to_wide_z(input).as_ptr(), kind, 0), ERROR_INVALID_NAME);
+            }
+            assert_eq!(validate(to_wide_z("日本*").as_ptr(), 11, 0), NERR_SUCCESS);
+            assert_eq!(validate(to_wide_z("a").as_ptr(), 14, 0), ERROR_INVALID_PARAMETER);
+            assert_eq!(validate(to_wide_z("a").as_ptr(), 1, 1), ERROR_INVALID_PARAMETER);
+            assert_eq!(validate(std::ptr::null(), 1, 0), ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                via_server(to_wide_z(r"\\outside.invalid").as_ptr(), name, 1, 0),
+                NERR_INVALID_COMPUTER
+            );
+        }
+    }
+
+    #[test]
+    fn lan_manager_comparison_obeys_legacy_limits_and_signed_ordering() {
+        unsafe {
+            let compare = resolve!(
+                NetpwNameCompare,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, DWORD, DWORD) -> LONG
+            );
+            let via_server = resolve!(
+                I_NetNameCompare,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, DWORD) -> LONG
+            );
+            let a = to_wide_z("équipe");
+            let b = to_wide_z("ÉQUIPE");
+            assert_eq!(via_server(std::ptr::null(), a.as_ptr(), b.as_ptr(), 3, 0), 0);
+            assert_eq!(compare(a.as_ptr(), b.as_ptr(), 10, NAME_LM2), 0);
+            assert_eq!(
+                compare(a.as_ptr(), b.as_ptr(), 10, NAME_LM2 | NAME_ALREADY_CANONICAL),
+                1
+            );
+            let a = to_wide_z("abcdefghijkl-A");
+            let b = to_wide_z("abcdefghijkl-B");
+            assert_eq!(compare(a.as_ptr(), b.as_ptr(), 9, 0), -1);
+            assert_eq!(compare(b.as_ptr(), a.as_ptr(), 9, 0), 1);
+            assert_eq!(compare(a.as_ptr(), b.as_ptr(), 9, NAME_LM2), 0);
+            assert_eq!(
+                compare(a.as_ptr(), b.as_ptr(), 9, 2),
+                ERROR_INVALID_PARAMETER as LONG
+            );
+            assert_eq!(
+                compare(a.as_ptr(), to_wide_z("bad:name").as_ptr(), 9, 0),
+                ERROR_INVALID_PARAMETER as LONG
+            );
+        }
+    }
+
+    #[test]
+    fn lan_manager_path_types_are_lexical_and_bound_the_input() {
+        unsafe {
+            let classify = resolve!(
+                NetpwPathType,
+                unsafe extern "win64" fn(LPCWSTR, *mut DWORD, DWORD) -> DWORD
+            );
+            let local = resolve!(
+                I_NetPathType,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, *mut DWORD, DWORD) -> DWORD
+            );
+            let mut data = [0xceu8; 6];
+            let kind = data.as_mut_ptr().add(1).cast::<DWORD>();
+            let server = to_wide_z(r"\\.");
+            for (name, expected) in [
+                (r"\\node", 4144),
+                (r"\\*", 4145),
+                (r"\\node\share", 4096),
+                (r"\\node\share\?.txt", 4097),
+                (r"\\.\C:\f*", 8199),
+                (r"\data\file", 8194),
+                (r"\data\*", 8195),
+                (r"c:\name", 8198),
+                (r"c:\dir\*.ext", 8199),
+                (r"folder\name", 8192),
+                (r"folder\?", 8193),
+                ("a:", 16384),
+                (r"\dev\Lpt9:", 16400),
+                ("COM1", 16416),
+            ] {
+                let path = to_wide_z(name);
+                assert_eq!(local(server.as_ptr(), path.as_ptr(), kind, 0), NERR_SUCCESS);
+                assert_eq!(kind.read_unaligned(), expected, "{name}");
+            }
+            let wide = to_wide_z("é.txt");
+            assert_eq!(classify(wide.as_ptr(), kind, 1), ERROR_NOT_SUPPORTED);
+            assert_eq!(classify(wide.as_ptr(), kind, 0), NERR_SUCCESS);
+            let legal = to_wide_z("file1234.txt");
+            assert_eq!(classify(legal.as_ptr(), kind, 1), NERR_SUCCESS);
+            assert_eq!(kind.read_unaligned(), 8192);
+            assert_eq!(
+                classify(to_wide_z("filename2.txt").as_ptr(), kind, 1),
+                ERROR_INVALID_NAME
+            );
+            assert_eq!(
+                classify(
+                    to_wide_z(&format!(r"{}\{}", "a".repeat(130), "b".repeat(129))).as_ptr(),
+                    kind,
+                    0
+                ),
+                NERR_SUCCESS
+            );
+            assert_eq!(
+                classify(
+                    to_wide_z(&format!(r"{}\{}", "a".repeat(130), "b".repeat(130))).as_ptr(),
+                    kind,
+                    0
+                ),
+                ERROR_INVALID_NAME
+            );
+            for invalid in [
+                "",
+                r"\\",
+                r"\\.",
+                r"\\host\",
+                r"\\*\folder",
+                r"\dev\bogus",
+                r"bad<name",
+                r".\a:.",
+            ] {
+                assert_eq!(
+                    classify(to_wide_z(invalid).as_ptr(), kind, 0),
+                    ERROR_INVALID_NAME
+                );
+            }
+            assert_eq!(classify(legal.as_ptr(), kind, 2), ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                classify(legal.as_ptr(), std::ptr::null_mut(), 0),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                local(
+                    to_wide_z(r"\\other.invalid").as_ptr(),
+                    legal.as_ptr(),
+                    kind,
+                    0
+                ),
+                NERR_INVALID_COMPUTER
+            );
+            assert_eq!(kind.read_unaligned(), 8192);
+            assert_eq!((data[0], data[5]), (0xce, 0xce));
+        }
+    }
+
+    #[test]
+    fn lan_manager_path_canonicalization_validates_byte_capacity_before_writing() {
+        unsafe {
+            let canonical = resolve!(
+                NetpwPathCanonicalize,
+                unsafe extern "win64" fn(
+                    LPCWSTR,
+                    LPWSTR,
+                    DWORD,
+                    LPCWSTR,
+                    *mut DWORD,
+                    DWORD,
+                ) -> DWORD
+            );
+            let local = resolve!(
+                I_NetPathCanonicalize,
+                unsafe extern "win64" fn(
+                    LPCWSTR,
+                    LPCWSTR,
+                    LPWSTR,
+                    DWORD,
+                    LPCWSTR,
+                    *mut DWORD,
+                    DWORD,
+                ) -> DWORD
+            );
+            let mut storage = [0xa5u8; 116];
+            let kind = storage.as_mut_ptr().add(1).cast::<DWORD>();
+            let out = storage.as_mut_ptr().add(5).cast::<u16>();
+            let name = to_wide_z(r"one/.././二.txt");
+            let prefix = to_wide_z(r"c:\Base");
+            let expected = r"c:\Base\二.txt";
+            let required = (to_wide_z(expected).len() * 2) as DWORD;
+            kind.write_unaligned(8192);
+            assert_eq!(
+                canonical(name.as_ptr(), out, required - 1, prefix.as_ptr(), kind, 0),
+                NERR_BUF_TOO_SMALL
+            );
+            assert_eq!(kind.read_unaligned(), 8192);
+            assert!(storage[5..].iter().all(|&b| b == 0xa5));
+            assert_eq!(
+                local(
+                    std::ptr::null(),
+                    name.as_ptr(),
+                    out,
+                    required,
+                    prefix.as_ptr(),
+                    kind,
+                    0
+                ),
+                NERR_SUCCESS
+            );
+            assert_eq!(kind.read_unaligned(), 8198);
+            assert_eq!(read_wide_z(out, 48), expected);
+            assert_eq!(storage[0], 0xa5);
+            assert!(storage[5 + required as usize..].iter().all(|&b| b == 0xa5));
+            let no_prefix = std::ptr::null();
+            let invalid = to_wide_z("bad|prefix");
+            kind.write_unaligned(0);
+            assert_eq!(
+                canonical(name.as_ptr(), out, 64, invalid.as_ptr(), kind, 0),
+                ERROR_INVALID_NAME
+            );
+            assert_eq!(
+                canonical(name.as_ptr(), out, 64, no_prefix, kind, 2),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                canonical(name.as_ptr(), out, 64001, no_prefix, kind, 0),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(kind.read_unaligned(), 0);
+            assert_eq!(read_wide_z(out, 48), expected);
+
+            // In-place normalization must not overwrite any part of the
+            // name until the complete UTF-16 input has been consumed.
+            for (from, to, expected) in [
+                ("com3:", "COM3", 16416),
+                ("f:", "F:", 16384),
+                (r"c:/a/../b", r"c:\b", 8198),
+                (r"\\node\share\a\b\..\c", r"\\node\share\a\c", 4096),
+            ] {
+                kind.write_unaligned(0);
+                write_wide_z(out, 48, from);
+                assert_eq!(canonical(out, out, 96, no_prefix, kind, 0), NERR_SUCCESS);
+                assert_eq!(read_wide_z(out, 48), to);
+                assert_eq!(kind.read_unaligned(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn lan_manager_path_comparison_honors_precanonicalized_names() {
+        unsafe {
+            let compare = resolve!(
+                NetpwPathCompare,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, DWORD, DWORD) -> LONG
+            );
+            let local = resolve!(
+                I_NetPathCompare,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, DWORD) -> LONG
+            );
+            let left = to_wide_z("a/b/../x");
+            let right = to_wide_z(r"a\x");
+            let first = to_wide_z(r"a\w");
+            assert_eq!(
+                local(std::ptr::null(), left.as_ptr(), right.as_ptr(), 0, 0),
+                0
+            );
+            assert_eq!(compare(left.as_ptr(), right.as_ptr(), 8192, 1), -1);
+            assert_eq!(compare(first.as_ptr(), right.as_ptr(), 0, 0), -1);
+            assert_eq!(compare(right.as_ptr(), first.as_ptr(), 0, 0), 1);
+            assert_eq!(compare(to_wide_z("A:").as_ptr(), first.as_ptr(), 0, 0), 1);
+            assert_eq!(
+                compare(to_wide_z("|").as_ptr(), first.as_ptr(), 0, 0),
+                ERROR_INVALID_NAME as LONG
+            );
+            assert_eq!(
+                compare(left.as_ptr(), right.as_ptr(), 0, 2),
+                ERROR_INVALID_PARAMETER as LONG
+            );
+            assert_eq!(
+                local(
+                    to_wide_z(r"\\other.invalid").as_ptr(),
+                    left.as_ptr(),
+                    right.as_ptr(),
+                    0,
+                    0
+                ),
+                NERR_INVALID_COMPUTER as LONG
+            );
+        }
+    }
+
+    #[test]
+    fn local_alias_namespace_rejects_alias_group_and_user_collisions() {
+        unsafe {
+            let add = resolve!(
+                NetLocalGroupAdd,
+                unsafe extern "win64" fn(LPCWSTR, DWORD, *const u8, *mut DWORD) -> DWORD
+            );
+            let set = resolve!(
+                NetLocalGroupSetInfo,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, DWORD, *const u8, *mut DWORD) -> DWORD
+            );
+            let server = std::ptr::null();
+            let original = to_wide_z("NetApiUniqueAlias");
+            let other = to_wide_z("NetApiOtherAlias");
+            let mut storage = [0x3au8; 10];
+            let input = storage.as_mut_ptr().add(1);
+            let mut field = 99;
+            for name in [&original, &other] {
+                input.cast::<LPCWSTR>().write_unaligned(name.as_ptr());
+                assert_eq!(add(server, 0, input, &mut field), NERR_SUCCESS);
+            }
+            for (candidate, expected) in [
+                ("uSERS", ERROR_ALIAS_EXISTS),
+                ("NetApiOTHERAlias", ERROR_ALIAS_EXISTS),
+                ("nONE", NERR_GROUP_EXISTS),
+                ("gUEST", NERR_USER_EXISTS),
+            ] {
+                let text = to_wide_z(candidate);
+                input.cast::<LPCWSTR>().write_unaligned(text.as_ptr());
+                field = 77;
+                assert_eq!(add(server, 0, input, &mut field), expected);
+                assert_eq!(field, 0);
+                assert_eq!(
+                    set(server, original.as_ptr(), 0, input, &mut field),
+                    expected
+                );
+                assert_eq!(field, 0);
+            }
+            let casing = to_wide_z("NETAPIUNIQUEALIAS");
+            input.cast::<LPCWSTR>().write_unaligned(casing.as_ptr());
+            assert_eq!(
+                set(server, original.as_ptr(), 0, input, &mut field),
+                NERR_SUCCESS
+            );
+            let mut info = std::ptr::null_mut();
+            assert_eq!(
+                NetLocalGroupGetInfo(server, original.as_ptr(), 0, &mut info),
+                NERR_SUCCESS
+            );
+            let text = info.cast::<LPCWSTR>().read_unaligned();
+            assert_eq!(read_wide_z(text, 64), "NETAPIUNIQUEALIAS");
+            assert_eq!(NetApiBufferFree(info.cast()), NERR_SUCCESS);
+            assert_eq!(NetLocalGroupDel(server, original.as_ptr()), NERR_SUCCESS);
+            assert_eq!(NetLocalGroupDel(server, other.as_ptr()), NERR_SUCCESS);
+            assert_eq!((storage[0], storage[9]), (0x3a, 0x3a));
+        }
+    }
+
+    #[test]
+    fn local_alias_metadata_rename_and_comment_use_distinct_levels() {
+        unsafe {
+            let set = resolve!(
+                NetLocalGroupSetInfo,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, DWORD, *const u8, *mut DWORD) -> DWORD
+            );
+            let server = std::ptr::null();
+            let old = to_wide_z("netapi-alias-before");
+            let new = to_wide_z("netapi-alias-after");
+            let comment = to_wide_z("A local label");
+            let mut field_bytes = [0xbau8; 6];
+            let field = field_bytes.as_mut_ptr().add(1).cast::<DWORD>();
+            let mut storage = [0xaau8; 18];
+            let input = storage.as_mut_ptr().add(1);
+            let slot = input.cast::<LPCWSTR>();
+            slot.write_unaligned(old.as_ptr());
+            assert_eq!(NetLocalGroupAdd(server, 0, input, field), NERR_SUCCESS);
+            slot.write_unaligned(new.as_ptr());
+            slot.add(1).write_unaligned(comment.as_ptr());
+            assert_eq!(set(server, old.as_ptr(), 1, input, field), NERR_SUCCESS);
+            assert_eq!(set(server, old.as_ptr(), 0, input, field), NERR_SUCCESS);
+            assert_eq!(set(server, old.as_ptr(), 1, input, field), ERROR_NO_SUCH_ALIAS);
+            let mut buf = std::ptr::null_mut();
+            assert_eq!(
+                NetLocalGroupGetInfo(server, new.as_ptr(), 1, &mut buf),
+                NERR_SUCCESS
+            );
+            let info = buf.cast::<LocalGroupInfo1>().read_unaligned();
+            assert_eq!(read_wide_z(info.lgrpi1_comment, 64), "A local label");
+            NetApiBufferFree(buf.cast());
+
+            let invalid = to_wide_z("bad*alias");
+            slot.write_unaligned(invalid.as_ptr());
+            assert_eq!(
+                set(server, new.as_ptr(), 0, input, field),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(field.read_unaligned(), 1);
+            let too_long = to_wide_z(&"x".repeat(MAXCOMMENTSZ + 1));
+            slot.write_unaligned(too_long.as_ptr());
+            assert_eq!(
+                set(server, new.as_ptr(), 1002, input, field),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(field.read_unaligned(), 2);
+            slot.write_unaligned(std::ptr::null());
+            assert_eq!(set(server, new.as_ptr(), 1002, input, field), NERR_SUCCESS);
+            assert_eq!(
+                NetLocalGroupGetInfo(server, new.as_ptr(), 1, &mut buf),
+                NERR_SUCCESS
+            );
+            let info = buf.cast::<LocalGroupInfo1>().read_unaligned();
+            assert_eq!(info.lgrpi1_comment.read_unaligned(), 0);
+            NetApiBufferFree(buf.cast());
+            assert_eq!(NetLocalGroupDel(server, new.as_ptr()), NERR_SUCCESS);
+            assert_eq!((field_bytes[0], field_bytes[5]), (0xba, 0xba));
+            assert_eq!((storage[0], storage[17]), (0xaa, 0xaa));
+        }
+    }
+
+    #[test]
+    fn extended_share_views_charge_full_bytes_and_match_direct_queries() {
+        unsafe {
+            let enumerate = resolve!(
+                NetShareEnum,
+                unsafe extern "win64" fn(
+                    LPCWSTR,
+                    DWORD,
+                    *mut *mut u8,
+                    DWORD,
+                    *mut DWORD,
+                    *mut DWORD,
+                    *mut DWORD,
+                ) -> DWORD
+            );
+            let get = resolve!(
+                NetShareGetInfo,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, DWORD, *mut *mut u8) -> DWORD
+            );
+            let server = std::ptr::null();
+            let key = to_wide_z("ipc$");
+            let mut slots = [0xadu8; 22];
+            let base = slots.as_mut_ptr();
+            let output = base.add(1).cast::<*mut u8>();
+            let count = base.add(9).cast::<DWORD>();
+            let total = base.add(13).cast::<DWORD>();
+            let resume = base.add(17).cast::<DWORD>();
+            for (level, width) in [(0, 8), (1, 24), (2, 56), (501, 32), (502, 72), (503, 80)] {
+                let bytes = width
+                    + wstr_bytes("IPC$")
+                    + if level == 0 {
+                        0
+                    } else {
+                        wstr_bytes("Remote IPC")
+                    }
+                    + if level == 503 { wstr_bytes("*") } else { 0 };
+                resume.write_unaligned(0);
+                for size in [bytes - 1, bytes] {
+                    assert_eq!(
+                        enumerate(server, level, output, size as DWORD, count, total, resume),
+                        ERROR_MORE_DATA
+                    );
+                    let expected = DWORD::from(size == bytes);
+                    assert_eq!(count.read_unaligned(), expected);
+                    assert_eq!(resume.read_unaligned(), expected);
+                    assert!(total.read_unaligned() >= 2);
+                    assert_eq!(output.read_unaligned().is_null(), size < bytes);
+                }
+                let first = output.read_unaligned();
+                assert_eq!(get(server, key.as_ptr(), level, output), NERR_SUCCESS);
+                for ptr in [first, output.read_unaligned()] {
+                    assert!(!ptr.is_null());
+                    let row = ptr.cast::<ShareInfo0>().read_unaligned();
+                    assert_eq!(row.shi0_netname.cast::<u8>(), ptr.add(width));
+                    assert_eq!(read_wide_z(row.shi0_netname, 5), "IPC$");
+                    if level != 0 {
+                        let summary = ptr.cast::<ShareInfo1>().read_unaligned();
+                        assert_eq!(summary.shi1_type, STYPE_IPC | STYPE_SPECIAL);
+                        assert_eq!(read_wide_z(summary.shi1_remark, 16), "Remote IPC");
+                    }
+                    if matches!(level, 2 | 502 | 503) {
+                        let details = ptr.cast::<ShareInfo2>().read_unaligned();
+                        assert!(details.shi2_path.is_null() && details.shi2_passwd.is_null());
+                        assert_eq!(details.shi2_max_uses, SHI_USES_UNLIMITED);
+                    }
+                    if level == 501 {
+                        assert_eq!(ptr.cast::<ShareInfo501>().read_unaligned().shi501_flags, 0);
+                    }
+                    if level == 502 {
+                        let row = ptr.cast::<ShareInfo502>().read_unaligned();
+                        assert!(row.shi502_security_descriptor.is_null());
+                        assert_eq!(row.shi502_reserved, 0);
+                    }
+                    if level == 503 {
+                        let row = ptr.cast::<ShareInfo503>().read_unaligned();
+                        assert_eq!(read_wide_z(row.shi503_servername, 2), "*");
+                        assert_eq!(row.shi503_servername.cast::<u8>(), ptr.add(bytes - 4));
+                        assert!(row.shi503_security_descriptor.is_null());
+                        assert_eq!(row.shi503_reserved, 0);
+                    }
+                    assert_eq!(NetApiBufferFree(ptr.cast()), NERR_SUCCESS);
+                }
+                let remaining = total.read_unaligned() - 1;
+                assert_eq!(
+                    enumerate(
+                        server,
+                        level,
+                        output,
+                        MAX_PREFERRED_LENGTH,
+                        count,
+                        total,
+                        resume
+                    ),
+                    NERR_SUCCESS
+                );
+                assert_eq!(count.read_unaligned(), remaining);
+                assert_eq!(total.read_unaligned(), remaining);
+                assert_eq!(resume.read_unaligned(), 0);
+                let rest = output.read_unaligned();
+                assert!(!rest.is_null());
+                assert_eq!(read_wide_z(rest.cast::<LPWSTR>().read_unaligned(), 3), "C$");
+                assert_eq!(NetApiBufferFree(rest.cast()), NERR_SUCCESS);
+            }
+            assert_eq!(get(server, key.as_ptr(), 1005, output), NERR_SUCCESS);
+            let flags = output.read_unaligned();
+            assert!(!flags.is_null());
+            assert_eq!(flags.cast::<DWORD>().read_unaligned(), 0);
+            assert_eq!(NetApiBufferFree(flags.cast()), NERR_SUCCESS);
+            assert_eq!(
+                enumerate(server, 1005, output, 0, count, total, resume),
+                ERROR_INVALID_LEVEL
+            );
+            assert_eq!(
+                get(server, [0u16].as_ptr(), 1, output),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                get(server, std::ptr::null(), 2, output),
+                ERROR_INVALID_PARAMETER
+            );
+            assert!(output.read_unaligned().is_null());
+            assert_eq!((slots[0], slots[21]), (0xad, 0xad));
+        }
+    }
+
+    #[test]
+    fn share_add_validates_metadata_before_inserting_an_unscoped_record() {
+        unsafe {
+            let add = resolve!(
+                NetShareAdd,
+                unsafe extern "win64" fn(LPCWSTR, DWORD, *const u8, *mut DWORD) -> DWORD
+            );
+            let server = std::ptr::null();
+            let name = to_wide_z("NetApiMetadata");
+            let path = to_wide_z(r"Q:\資料");
+            let remark = to_wide_z("metadata");
+            let scope = to_wide_z("*");
+            let mut input = [0xabu8; 82];
+            let mut error = [0xcau8; 6];
+            let field = error.as_mut_ptr().add(1).cast::<DWORD>();
+            let ptr = input.as_mut_ptr().add(1).cast::<ShareInfo503>();
+            let row = ShareInfo503 {
+                shi503_netname: name.as_ptr().cast_mut(),
+                shi503_type: STYPE_DISKTREE | shares::CLUSTER_BITS,
+                shi503_remark: std::ptr::null_mut(),
+                shi503_permissions: u32::MAX,
+                shi503_max_uses: 2,
+                shi503_current_uses: 99,
+                shi503_path: path.as_ptr().cast_mut(),
+                // Use an ordinary test string in the ignored field.
+                shi503_passwd: remark.as_ptr().cast_mut(),
+                shi503_servername: scope.as_ptr().cast_mut(),
+                shi503_reserved: 0,
+                shi503_security_descriptor: std::ptr::null_mut(),
+            };
+            let long_name = to_wide_z(&"a".repeat(81));
+            let long_remark = to_wide_z(&"b".repeat(49));
+            let invalid_path = to_wide_z(r"C:\temp\..\invalid");
+            for (bad, expected) in [
+                (
+                    ShareInfo503 {
+                        shi503_netname: long_name.as_ptr().cast_mut(),
+                        ..row
+                    },
+                    1,
+                ),
+                (
+                    ShareInfo503 {
+                        shi503_type: 4,
+                        ..row
+                    },
+                    3,
+                ),
+                (
+                    ShareInfo503 {
+                        shi503_remark: long_remark.as_ptr().cast_mut(),
+                        ..row
+                    },
+                    4,
+                ),
+                (
+                    ShareInfo503 {
+                        shi503_path: invalid_path.as_ptr().cast_mut(),
+                        ..row
+                    },
+                    8,
+                ),
+                (
+                    ShareInfo503 {
+                        shi503_path: std::ptr::null_mut(),
+                        ..row
+                    },
+                    8,
+                ),
+            ] {
+                ptr.write_unaligned(bad);
+                assert_eq!(add(server, 503, ptr.cast(), field), ERROR_INVALID_PARAMETER);
+                assert_eq!(field.read_unaligned(), expected);
+            }
+            ptr.write_unaligned(ShareInfo503 {
+                shi503_security_descriptor: error.as_mut_ptr().cast(),
+                ..row
+            });
+            assert_eq!(add(server, 503, ptr.cast(), field), ERROR_NOT_SUPPORTED);
+            ptr.write_unaligned(ShareInfo503 {
+                shi503_servername: name.as_ptr().cast_mut(),
+                ..row
+            });
+            assert_eq!(add(server, 503, ptr.cast(), field), ERROR_NOT_SUPPORTED);
+            assert_eq!(
+                NetShareSetInfo(server, name.as_ptr(), 503, ptr.cast(), field),
+                ERROR_NOT_SUPPORTED
+            );
+            ptr.write_unaligned(row);
+            assert_eq!(add(server, 503, ptr.cast(), field), NERR_SUCCESS);
+            assert_eq!(field.read_unaligned(), 0);
+            assert_eq!(add(server, 503, ptr.cast(), field), NERR_DUPLICATE_SHARE);
+            ptr.write_unaligned(ShareInfo503 {
+                shi503_max_uses: 7,
+                shi503_remark: remark.as_ptr().cast_mut(),
+                shi503_path: std::ptr::null_mut(),
+                ..row
+            });
+            assert_eq!(
+                NetShareSetInfo(server, name.as_ptr(), 503, ptr.cast(), field),
+                NERR_SUCCESS
+            );
+            let mut out = std::ptr::null_mut();
+            for level in [2, 502, 503] {
+                assert_eq!(
+                    NetShareGetInfo(server, name.as_ptr(), level, &mut out),
+                    NERR_SUCCESS
+                );
+                assert!(!out.is_null());
+                let result = out.cast::<ShareInfo2>().read_unaligned();
+                assert_eq!(read_wide_z(result.shi2_netname, 80), "NetApiMetadata");
+                assert_eq!(read_wide_z(result.shi2_remark, 10), "metadata");
+                assert_eq!(read_wide_z(result.shi2_path, 32), r"Q:\資料");
+                assert_eq!(result.shi2_type, STYPE_DISKTREE);
+                assert_eq!(result.shi2_max_uses, 7);
+                assert_eq!((result.shi2_permissions, result.shi2_current_uses), (0, 0));
+                assert!(result.shi2_passwd.is_null());
+                assert_eq!(NetApiBufferFree(out.cast()), NERR_SUCCESS);
+            }
+            assert_eq!(NetShareDel(server, name.as_ptr(), 0), NERR_SUCCESS);
+            assert_eq!(
+                NetShareGetInfo(server, name.as_ptr(), 1005, &mut out),
+                NERR_NET_NAME_NOT_FOUND
+            );
+            assert!(out.is_null());
+            assert_eq!(
+                (input[0], input[81], error[0], error[5]),
+                (0xab, 0xab, 0xca, 0xca)
+            );
+        }
+    }
+
+    #[test]
+    fn extended_share_removal_matches_only_guest_created_metadata_and_scope() {
+        unsafe {
+            let delete = resolve!(
+                NetShareDelEx,
+                unsafe extern "win64" fn(LPCWSTR, DWORD, *const u8) -> DWORD
+            );
+            assert_eq!(
+                crate::lookup("srvcli.dll", "NetShareDelEx"),
+                crate::lookup("netapi32.dll", "NetShareDelEx")
+            );
+            let basic = resolve!(
+                NetShareDel,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, DWORD) -> DWORD
+            );
+            let server = std::ptr::null();
+            let mut snapshot = sam_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shares
+                .clone();
+            let initial = snapshot.len();
+            for protected in ["ipc$", "c$"] {
+                assert_eq!(
+                    shares::remove(&mut snapshot, protected),
+                    ERROR_ACCESS_DENIED
+                );
+            }
+            assert_eq!(snapshot.len(), initial);
+
+            let name = to_wide_z("NetApiScopedMétadata");
+            let key = to_wide_z("netapiscopedmÉtadata");
+            let path = to_wide_z(r"S:\NetApiOnly");
+            let wildcard = to_wide_z("*");
+            let other = to_wide_z("elsewhere.invalid");
+            let mut storage = [0x3cu8; 82];
+            let row = storage.as_mut_ptr().add(1).cast::<ShareInfo503>();
+            let scope = std::ptr::addr_of_mut!((*row).shi503_servername);
+            let ptr = row.cast::<u8>();
+            assert_eq!(delete(server, 0, std::ptr::null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(delete(server, 501, ptr), ERROR_INVALID_LEVEL);
+            ptr.cast::<LPCWSTR>().write_unaligned(std::ptr::null());
+            assert_eq!(delete(server, 1, ptr), ERROR_INVALID_PARAMETER);
+            let empty = [0u16];
+            ptr.cast::<LPCWSTR>().write_unaligned(empty.as_ptr());
+            assert_eq!(delete(server, 503, ptr), ERROR_INVALID_PARAMETER);
+            assert_eq!(basic(server, empty.as_ptr(), 0), ERROR_INVALID_PARAMETER);
+            for level in [0, 1, 2, 502, 503] {
+                let info = ShareInfo2 {
+                    shi2_netname: name.as_ptr().cast_mut(),
+                    shi2_type: STYPE_DISKTREE,
+                    shi2_remark: std::ptr::null_mut(),
+                    shi2_permissions: 0,
+                    shi2_max_uses: SHI_USES_UNLIMITED,
+                    shi2_current_uses: 0,
+                    shi2_path: path.as_ptr().cast_mut(),
+                    shi2_passwd: std::ptr::null_mut(),
+                };
+                assert_eq!(
+                    NetShareAdd(
+                        server,
+                        2,
+                        std::ptr::addr_of!(info).cast(),
+                        std::ptr::null_mut()
+                    ),
+                    NERR_SUCCESS
+                );
+                ptr.cast::<LPCWSTR>().write_unaligned(key.as_ptr());
+                assert_eq!(basic(server, key.as_ptr(), 1), ERROR_INVALID_PARAMETER);
+                scope.write_unaligned(other.as_ptr().cast_mut());
+                assert_eq!(delete(server, 503, ptr), NERR_NET_NAME_NOT_FOUND);
+                scope.write_unaligned(std::ptr::null_mut());
+                assert_eq!(delete(server, 503, ptr), NERR_NET_NAME_NOT_FOUND);
+                if level == 503 {
+                    scope.write_unaligned(wildcard.as_ptr().cast_mut());
+                }
+                assert_eq!(delete(other.as_ptr(), level, ptr), NERR_INVALID_COMPUTER);
+                // Every other field, including the descriptor, is ignored.
+                assert_eq!(delete(server, level, ptr), NERR_SUCCESS, "level {level}");
+                assert_eq!(delete(server, level, ptr), NERR_NET_NAME_NOT_FOUND);
+            }
+            assert_eq!((storage[0], storage[81]), (0x3c, 0x3c));
+        }
+    }
+
+    #[test]
+    fn local_share_update_commits_after_validating_all_requested_fields() {
+        unsafe {
+            let set = resolve!(
+                NetShareSetInfo,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, DWORD, *const u8, *mut DWORD) -> DWORD
+            );
+            let server = std::ptr::null();
+            let name = to_wide_z("NetApiShareInfo");
+            let path = to_wide_z(r"R:\NetApiShareInfo");
+            let label = to_wide_z("local metadata");
+            let too_long = to_wide_z(&"x".repeat(49));
+            let mut data = ShareInfo2 {
+                shi2_netname: name.as_ptr().cast_mut(),
+                shi2_type: STYPE_DISKTREE,
+                shi2_remark: std::ptr::null_mut(),
+                shi2_permissions: 0,
+                shi2_max_uses: SHI_USES_UNLIMITED,
+                shi2_current_uses: 0,
+                shi2_path: path.as_ptr().cast_mut(),
+                shi2_passwd: std::ptr::null_mut(),
+            };
+            let mut field = 0;
+            let mut storage = [0xedu8; 58];
+            let ptr = storage.as_mut_ptr().add(1);
+            ptr.cast::<ShareInfo2>().write_unaligned(data);
+            assert_eq!(NetShareAdd(server, 2, ptr, &mut field), NERR_SUCCESS);
+            let mut kind = u32::MAX;
+            assert_eq!(
+                NetShareCheck(server, to_wide_z("r:").as_ptr(), &mut kind),
+                NERR_SUCCESS
+            );
+            assert_eq!(kind, STYPE_DISKTREE);
+            assert_eq!(
+                NetShareCheck(server, path.as_ptr(), &mut kind),
+                NERR_SUCCESS
+            );
+            assert_eq!(
+                NetShareCheck(server, to_wide_z(r"R:\NetApi").as_ptr(), &mut kind),
+                NERR_DEVICE_NOT_SHARED
+            );
+            ptr.cast::<LPCWSTR>().write_unaligned(label.as_ptr());
+            assert_eq!(
+                set(server, name.as_ptr(), 1004, ptr, &mut field),
+                NERR_SUCCESS
+            );
+            ptr.cast::<DWORD>().write_unaligned(10);
+            assert_eq!(
+                set(server, name.as_ptr(), 1006, ptr, &mut field),
+                NERR_SUCCESS
+            );
+            let mut extended = [0u8; std::mem::size_of::<ShareInfo503>() + 1];
+            let slot = extended.as_mut_ptr().add(1).cast::<ShareInfo502>();
+            std::ptr::addr_of_mut!((*slot).shi502_security_descriptor).write_unaligned(ptr.cast());
+            let scoped = slot.cast::<ShareInfo503>();
+            std::ptr::addr_of_mut!((*scoped).shi503_security_descriptor).write_unaligned(ptr.cast());
+            for level in [502, 503, 1005, 1501] {
+                assert_eq!(
+                    set(server, name.as_ptr(), level, slot.cast(), &mut field),
+                    ERROR_NOT_SUPPORTED
+                );
+            }
+            data.shi2_max_uses = 5;
+            data.shi2_remark = too_long.as_ptr().cast_mut();
+            ptr.cast::<ShareInfo2>().write_unaligned(data);
+            assert_eq!(
+                set(server, name.as_ptr(), 2, ptr, &mut field),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(field, 4);
+            let mut raw = std::ptr::null_mut();
+            assert_eq!(
+                NetShareGetInfo(server, name.as_ptr(), 2, &mut raw),
+                NERR_SUCCESS
+            );
+            let saved = raw.cast::<ShareInfo2>().read_unaligned();
+            assert_eq!(saved.shi2_max_uses, 10);
+            assert_eq!(read_wide_z(saved.shi2_remark, 64), "local metadata");
+            NetApiBufferFree(raw.cast());
+            data.shi2_remark = std::ptr::null_mut();
+            ptr.cast::<ShareInfo2>().write_unaligned(data);
+            assert_eq!(set(server, name.as_ptr(), 2, ptr, &mut field), NERR_SUCCESS);
+            assert_eq!(
+                NetShareGetInfo(server, name.as_ptr(), 2, &mut raw),
+                NERR_SUCCESS
+            );
+            let saved = raw.cast::<ShareInfo2>().read_unaligned();
+            assert_eq!(saved.shi2_max_uses, 5);
+            assert_eq!(saved.shi2_remark.read_unaligned(), 0);
+            NetApiBufferFree(raw.cast());
+            assert_eq!(NetShareDel(server, name.as_ptr(), 0), NERR_SUCCESS);
+            assert_eq!(
+                set(server, name.as_ptr(), 2, ptr, &mut field),
+                NERR_NET_NAME_NOT_FOUND
+            );
+            assert_eq!((storage[0], storage[57]), (0xed, 0xed));
+        }
+    }
+
+    #[test]
+    fn aliases_read_real_member_sids_names_and_qualified_names() {
+        unsafe {
+            let alias = to_wide_z("Administrators");
+            let mut out = std::ptr::null_mut();
+            let mut storage = [0xabu8; 10];
+            let resume = storage.as_mut_ptr().add(1).cast::<usize>();
+            let (mut count, mut total) = (0, 0);
+            let local = std::ptr::null();
+            let qualified = format!("{}\\Administrator", host_computer_name());
+            let max = MAX_PREFERRED_LENGTH;
+            for level in 0..=3 {
+                resume.write_unaligned(0);
+                assert_eq!(
+                    NetLocalGroupGetMembers(
+                        local,
+                        alias.as_ptr(),
+                        level,
+                        &mut out,
+                        max,
+                        &mut count,
+                        &mut total,
+                        resume
+                    ),
+                    NERR_SUCCESS
+                );
+                assert!(count >= 1 && count == total);
+                assert_eq!(resume.read_unaligned(), 0);
+                if level < 3 {
+                    let sid = out.cast::<*mut u8>().read_unaligned();
+                    assert_eq!(sid as usize & 3, 0);
+                    assert_eq!(
+                        sid.cast::<[u8; 28]>().read_unaligned(),
+                        make_user_sid(DOMAIN_USER_RID_ADMIN)
+                    );
+                }
+                if level == 1 || level == 2 {
+                    assert_eq!(out.add(8).cast::<DWORD>().read_unaligned(), 1);
+                    let name = out.add(16).cast::<LPWSTR>().read_unaligned();
+                    assert_eq!(
+                        read_wide_z(name, 512),
+                        if level == 1 { "Administrator" } else { &qualified }
+                    );
+                } else if level == 3 {
+                    assert_eq!(read_wide_z(out.cast::<LPWSTR>().read_unaligned(), 512), qualified);
+                }
+                NetApiBufferFree(out.cast());
+            }
+            assert_eq!(
+                NetLocalGroupGetMembers(
+                    local,
+                    alias.as_ptr(),
+                    0,
+                    &mut out,
+                    35,
+                    &mut count,
+                    &mut total,
+                    resume
+                ),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(count, 0);
+            assert!(out.is_null());
+            let missing = to_wide_z("__no_process_alias__");
+            assert_eq!(
+                NetLocalGroupGetMembers(
+                    local,
+                    missing.as_ptr(),
+                    3,
+                    &mut out,
+                    max,
+                    &mut count,
+                    &mut total,
+                    resume
+                ),
+                ERROR_NO_SUCH_ALIAS
+            );
+            assert!(out.is_null());
+            assert_eq!(total, 0);
+            assert_eq!((storage[0], storage[9]), (0xab, 0xab));
+        }
+    }
+
+    #[test]
+    fn global_and_local_membership_use_separate_catalogs() {
+        unsafe {
+            let (mut count, mut total) = (0, 0);
+            let mut out = std::ptr::null_mut();
+            let local = std::ptr::null();
+            let user = to_wide_z("Administrator");
+            let max = MAX_PREFERRED_LENGTH;
+            assert_eq!(
+                NetUserGetGroups(local, user.as_ptr(), 1, &mut out, max, &mut count, &mut total),
+                NERR_SUCCESS
+            );
+            assert!(count >= 1 && count == total);
+            assert_eq!(read_wide_z(out.cast::<LPWSTR>().read_unaligned(), 64), "None");
+            assert_eq!(out.add(8).cast::<DWORD>().read_unaligned(), 7);
+            NetApiBufferFree(out.cast());
+
+            let qualified = to_wide_z(&format!("{}\\Administrator", host_computer_name()));
+            assert_eq!(
+                NetUserGetLocalGroups(
+                    local,
+                    qualified.as_ptr(),
+                    0,
+                    1,
+                    &mut out,
+                    max,
+                    &mut count,
+                    &mut total
+                ),
+                NERR_SUCCESS
+            );
+            assert!(count >= 1 && count == total);
+            assert_eq!(
+                read_wide_z(out.cast::<LPWSTR>().read_unaligned(), 64),
+                "Administrators"
+            );
+            NetApiBufferFree(out.cast());
+            assert_eq!(
+                NetUserGetLocalGroups(local, user.as_ptr(), 0, 2, &mut out, max, &mut count, &mut total),
+                ERROR_INVALID_PARAMETER
+            );
+            let guest = to_wide_z("Guest");
+            assert_eq!(
+                NetUserGetLocalGroups(local, guest.as_ptr(), 0, 0, &mut out, max, &mut count, &mut total),
+                NERR_SUCCESS
+            );
+            assert_eq!((count, total), (0, 0));
+            assert!(out.is_null());
+            let missing = to_wide_z("__no_process_account__");
+            assert_eq!(
+                NetUserGetGroups(local, missing.as_ptr(), 0, &mut out, max, &mut count, &mut total),
+                NERR_USER_NOT_FOUND
+            );
+            let remote = to_wide_z(r"outside.invalid\Administrator");
+            assert_eq!(
+                NetUserGetLocalGroups(
+                    local,
+                    remote.as_ptr(),
+                    0,
+                    0,
+                    &mut out,
+                    max,
+                    &mut count,
+                    &mut total
+                ),
+                NERR_DC_NOT_FOUND
+            );
+        }
+    }
+
+    #[test]
+    fn account_views_share_guest_rid_sid_flags_and_public_data() {
+        unsafe {
+            let info = resolve!(
+                NetUserGetInfo,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, DWORD, *mut *mut u8) -> DWORD
+            );
+            let mut storage = [0xc7u8; 22];
+            let name = storage.as_mut_ptr().add(1).cast::<u16>();
+            write_wide_z(name, 6, "gUeSt");
+            let output = storage.as_mut_ptr().add(13).cast::<*mut u8>();
+            let server = std::ptr::null();
+            let sid = make_user_sid(DOMAIN_USER_RID_GUEST);
+            for level in [1, 3, 4, 20, 23, 24] {
+                assert_eq!(info(server, name, level, output), NERR_SUCCESS);
+                let raw = output.read_unaligned();
+                assert!(!raw.is_null());
+                if level != 24 {
+                    let username = raw.cast::<LPWSTR>().read_unaligned();
+                    assert_eq!(read_wide_z(username, 16), "Guest");
+                }
+                let user_sid = match level {
+                    1 => {
+                        let user = raw.cast::<UserInfo1>().read_unaligned();
+                        assert!(user.usri1_password.is_null());
+                        assert_ne!(user.usri1_flags & UF_ACCOUNTDISABLE, 0);
+                        assert_eq!(user.usri1_priv, USER_PRIV_GUEST);
+                        None
+                    }
+                    3 => {
+                        let user = raw.cast::<UserInfo3>().read_unaligned();
+                        assert!(user.base.usri2_password.is_null());
+                        assert_eq!(user.usri3_user_id, DOMAIN_USER_RID_GUEST);
+                        assert_eq!(user.usri3_primary_group_id, DOMAIN_GROUP_RID_USERS);
+                        None
+                    }
+                    4 => Some(raw.cast::<UserInfo4>().read_unaligned().usri4_user_sid),
+                    20 => {
+                        let user = raw.cast::<UserInfo20>().read_unaligned();
+                        assert_eq!(user.usri20_user_id, DOMAIN_USER_RID_GUEST);
+                        assert_ne!(user.usri20_flags & UF_ACCOUNTDISABLE, 0);
+                        None
+                    }
+                    23 => Some(raw.cast::<UserInfo23>().read_unaligned().usri23_user_sid),
+                    _ => {
+                        let user = raw.cast::<UserInfo24>().read_unaligned();
+                        assert_eq!((user.usri24_internet_identity, user.usri24_flags), (0, 0));
+                        assert!(user.usri24_internet_provider_name.is_null());
+                        assert!(user.usri24_internet_principal_name.is_null());
+                        Some(user.usri24_user_sid)
+                    }
+                };
+                if let Some(pointer) = user_sid {
+                    assert_eq!(pointer as usize % 4, 0);
+                    let mut bytes = 0;
+                    assert_eq!(NetApiBufferSize(raw.cast(), &mut bytes), NERR_SUCCESS);
+                    assert!((pointer as usize) >= raw as usize);
+                    assert!((pointer as usize) + sid.len() <= raw as usize + bytes as usize);
+                    assert_eq!(pointer.cast::<[u8; 28]>().read_unaligned(), sid);
+                }
+                assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+            }
+            assert_eq!(info(server, name, 25, output), ERROR_INVALID_LEVEL);
+            assert!(output.read_unaligned().is_null());
+            assert_eq!(
+                info(
+                    server,
+                    to_wide_z("__no_process_account__").as_ptr(),
+                    24,
+                    output
+                ),
+                NERR_USER_NOT_FOUND
+            );
+            assert!(output.read_unaligned().is_null());
+            assert_eq!((storage[0], storage[21]), (0xc7, 0xc7));
+        }
+    }
+
+    #[test]
+    fn account_enumeration_resumes_in_dwords_and_agrees_with_direct_queries() {
+        unsafe {
+            let enumerate = resolve!(
+                NetUserEnum,
+                unsafe extern "win64" fn(
+                    LPCWSTR,
+                    DWORD,
+                    DWORD,
+                    *mut *mut u8,
+                    DWORD,
+                    *mut DWORD,
+                    *mut DWORD,
+                    *mut DWORD,
+                ) -> DWORD
+            );
+            let mut slots = [0xb0u8; 22];
+            let ptr = slots.as_mut_ptr().add(1).cast::<*mut u8>();
+            let read = slots.as_mut_ptr().add(9).cast::<DWORD>();
+            let total = read.add(1);
+            let resume = read.add(2);
+            resume.write_unaligned(0);
+            let local = std::ptr::null();
+            assert_eq!(
+                enumerate(local, 0, FILTER_NORMAL_ACCOUNT, ptr, 0, read, total, resume),
+                NERR_BUF_TOO_SMALL
+            );
+            assert!(ptr.read_unaligned().is_null());
+            assert_eq!(read.read_unaligned(), 0);
+            assert_eq!(resume.read_unaligned(), 0);
+            let initial = total.read_unaligned();
+            assert!(initial >= 2);
+            let first_bytes =
+                (std::mem::size_of::<UserInfo0>() + wstr_bytes("Administrator")) as DWORD;
+            assert_eq!(
+                enumerate(
+                    local,
+                    0,
+                    FILTER_NORMAL_ACCOUNT,
+                    ptr,
+                    first_bytes,
+                    read,
+                    total,
+                    resume
+                ),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(read.read_unaligned(), 1);
+            assert_eq!(resume.read_unaligned(), 1);
+            let first = ptr.read_unaligned();
+            assert_eq!(
+                read_wide_z(first.cast::<LPWSTR>().read_unaligned(), 32),
+                "Administrator"
+            );
+            assert_eq!(NetApiBufferFree(first.cast()), NERR_SUCCESS);
+            assert_eq!(
+                enumerate(
+                    local,
+                    0,
+                    FILTER_NORMAL_ACCOUNT,
+                    ptr,
+                    MAX_PREFERRED_LENGTH,
+                    read,
+                    total,
+                    resume
+                ),
+                NERR_SUCCESS
+            );
+            assert_eq!(
+                (read.read_unaligned(), total.read_unaligned()),
+                (initial - 1, initial - 1)
+            );
+            assert_eq!(resume.read_unaligned(), 0);
+            let rest = ptr.read_unaligned();
+            assert_eq!(
+                read_wide_z(rest.cast::<LPWSTR>().read_unaligned(), 32),
+                "Guest"
+            );
+            assert_eq!(NetApiBufferFree(rest.cast()), NERR_SUCCESS);
+            for level in [1, 2, 3, 10, 11, 20] {
+                assert_eq!(
+                    enumerate(
+                        local,
+                        level,
+                        0,
+                        ptr,
+                        MAX_PREFERRED_LENGTH,
+                        read,
+                        total,
+                        resume
+                    ),
+                    NERR_SUCCESS
+                );
+                let base = ptr.read_unaligned();
+                let stride = users::header(level, false).unwrap();
+                for i in 0..read.read_unaligned() as usize {
+                    let entry = base.add(i * stride);
+                    let name = entry.cast::<LPWSTR>().read_unaligned();
+                    let mut direct = std::ptr::null_mut();
+                    assert_eq!(
+                        NetUserGetInfo(local, name, level, &mut direct),
+                        NERR_SUCCESS
+                    );
+                    let direct_name = direct.cast::<LPWSTR>().read_unaligned();
+                    assert_eq!(read_wide_z(name, 257), read_wide_z(direct_name, 257));
+                    if matches!(level, 1..=3) {
+                        assert!(entry.cast::<LPWSTR>().add(1).read_unaligned().is_null());
+                    }
+                    assert_eq!(NetApiBufferFree(direct.cast()), NERR_SUCCESS);
+                }
+                assert_eq!(NetApiBufferFree(base.cast()), NERR_SUCCESS);
+            }
+            assert_eq!(
+                enumerate(local, 24, 0, ptr, 0, read, total, resume),
+                ERROR_INVALID_LEVEL
+            );
+            assert!(ptr.read_unaligned().is_null());
+            assert_eq!((slots[0], slots[21]), (0xb0, 0xb0));
+        }
+    }
+
+    #[test]
+    fn local_alias_page_names_and_comments_match_sam_lookup() {
+        unsafe {
+            let local = std::ptr::null();
+            let mut buf = std::ptr::null_mut();
+            let (mut count, mut total) = (0, 0);
+            let mut resume = 1usize << 32;
+            assert_eq!(
+                NetLocalGroupEnum(
+                    local,
+                    1,
+                    &mut buf,
+                    MAX_PREFERRED_LENGTH,
+                    &mut count,
+                    &mut total,
+                    &mut resume
+                ),
+                NERR_SUCCESS
+            );
+            assert_eq!((count, total, resume), (0, 0, 0));
+            assert!(buf.is_null());
+            assert_eq!(
+                NetLocalGroupEnum(
+                    local,
+                    1,
+                    &mut buf,
+                    MAX_PREFERRED_LENGTH,
+                    &mut count,
+                    &mut total,
+                    &mut resume
+                ),
+                NERR_SUCCESS
+            );
+            assert!(count >= 3);
+            for i in 0..count as usize {
+                let entry = buf.cast::<LocalGroupInfo1>().add(i).read_unaligned();
+                let mut direct = std::ptr::null_mut();
+                assert_eq!(
+                    NetLocalGroupGetInfo(local, entry.lgrpi1_name, 1, &mut direct),
+                    NERR_SUCCESS
+                );
+                let got = direct.cast::<LocalGroupInfo1>().read_unaligned();
+                assert_eq!(
+                    read_wide_z(got.lgrpi1_name, 257),
+                    read_wide_z(entry.lgrpi1_name, 257)
+                );
+                assert_eq!(
+                    read_wide_z(got.lgrpi1_comment, 257),
+                    read_wide_z(entry.lgrpi1_comment, 257)
+                );
+                assert_eq!(NetApiBufferFree(direct.cast()), NERR_SUCCESS);
+            }
+            assert_eq!(NetApiBufferFree(buf.cast()), NERR_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn session_query_validates_empty_local_pages_filters_and_resume() {
+        unsafe {
+            let enumerate = resolve!(
+                NetSessionEnum,
+                unsafe extern "win64" fn(
+                    LPCWSTR,
+                    LPCWSTR,
+                    LPCWSTR,
+                    DWORD,
+                    *mut *mut u8,
+                    DWORD,
+                    *mut DWORD,
+                    *mut DWORD,
+                    *mut DWORD,
+                ) -> DWORD
+            );
+            let mut slots = [0xcdu8; 22];
+            let out = slots.as_mut_ptr().add(1).cast::<*mut u8>();
+            let count = slots.as_mut_ptr().add(9).cast::<DWORD>();
+            let total = count.add(1);
+            let resume = count.add(2);
+            let nil = std::ptr::null();
+            let none = std::ptr::null_mut();
+            let empty = [0u16];
+            let client = to_wide_z(r"\\client.invalid");
+            let user = to_wide_z("missing");
+            let run = |client, user, level, cursor| {
+                out.write_unaligned(out.cast::<u8>());
+                count.write_unaligned(u32::MAX);
+                total.write_unaligned(u32::MAX);
+                resume.write_unaligned(cursor);
+                let status = enumerate(nil, client, user, level, out, 0, count, total, resume);
+                assert!(out.read_unaligned().is_null());
+                assert_eq!((count.read_unaligned(), total.read_unaligned()), (0, 0));
+                assert_eq!(resume.read_unaligned(), cursor);
+                status
+            };
+            for level in [0, 1, 2, 10, 502] {
+                assert_eq!(run(nil, nil, level, 0), NERR_SUCCESS);
+                assert_eq!(run(empty.as_ptr(), empty.as_ptr(), level, 0), NERR_SUCCESS);
+            }
+            assert_eq!(run(nil, nil, 501, 0), ERROR_INVALID_LEVEL);
+            assert_eq!(run(user.as_ptr(), nil, 10, 0), NERR_INVALID_COMPUTER);
+            assert_eq!(run(client.as_ptr(), nil, 10, 0), 2312);
+            assert_eq!(run(nil, user.as_ptr(), 10, 0), NERR_USER_NOT_FOUND);
+            assert_eq!(run(client.as_ptr(), user.as_ptr(), 10, 0), 2312);
+            assert_eq!(run(client.as_ptr(), nil, 10, 1), NERR_SUCCESS);
+            let limit = to_wide_z(&format!(r"\\{}", "x".repeat(1021)));
+            let over = to_wide_z(&format!(r"\\{}", "x".repeat(1022)));
+            assert_eq!(run(limit.as_ptr(), nil, 10, 0), 2312);
+            assert_eq!(run(over.as_ptr(), nil, 10, 0), ERROR_INVALID_PARAMETER);
+            assert_eq!(run(nil, limit.as_ptr(), 10, 0), NERR_USER_NOT_FOUND);
+            assert_eq!(run(nil, over.as_ptr(), 10, 0), ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                enumerate(client.as_ptr(), nil, nil, 10, out, 0, count, total, none),
+                NERR_INVALID_COMPUTER
+            );
+            assert_eq!(
+                enumerate(
+                    nil,
+                    nil,
+                    nil,
+                    10,
+                    std::ptr::null_mut(),
+                    0,
+                    count,
+                    total,
+                    none
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                enumerate(nil, nil, nil, 10, out, 0, none, total, none),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                enumerate(nil, nil, nil, 10, out, 0, count, none, none),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!((slots[0], slots[21]), (0xcd, 0xcd));
+            let mut sample =
+                sam_state().lock().unwrap_or_else(|e| e.into_inner()).shares[0].clone();
+            sample.current_uses = 1;
+            assert_eq!(
+                session_page_status(&[sample], 0, false, false),
+                ERROR_NOT_SUPPORTED
+            );
+        }
+    }
+
+    #[test]
+    fn service_statistics_never_publish_unmeasured_counters() {
+        unsafe {
+            let query = resolve!(
+                NetStatisticsGet,
+                unsafe extern "win64" fn(LPCWSTR, LPCWSTR, DWORD, DWORD, *mut *mut u8) -> DWORD
+            );
+            let local = to_wide_z(r"\\localhost");
+            let remote = to_wide_z(r"\\offline.invalid");
+            let mut slot = [0x5du8; 10];
+            let out = slot.as_mut_ptr().add(1).cast::<*mut u8>();
+            let mut text = [0xadu8; 66];
+            let service = text.as_mut_ptr().add(1).cast::<u16>();
+            for (name, code) in [("LanmanServer", 2114), ("lanmanWORKSTATION", 2138)] {
+                write_wide_z(service, 32, name);
+                for server in [std::ptr::null(), local.as_ptr()] {
+                    out.write_unaligned(slot.as_mut_ptr());
+                    assert_eq!(query(server, service, 0, 0, out), code);
+                    assert!(out.read_unaligned().is_null());
+                }
+            }
+            for (server, level, options, code) in [
+                (local.as_ptr(), 1, 0, ERROR_INVALID_LEVEL),
+                (local.as_ptr(), 0, 1, ERROR_INVALID_PARAMETER),
+                (remote.as_ptr(), 0, 0, NERR_INVALID_COMPUTER),
+            ] {
+                out.write_unaligned(slot.as_mut_ptr());
+                assert_eq!(query(server, service, level, options, out), code);
+                assert!(out.read_unaligned().is_null());
+            }
+            write_wide_z(service, 32, "Unknown");
+            assert_eq!(
+                query(local.as_ptr(), service, 0, 0, out),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                query(local.as_ptr(), std::ptr::null(), 0, 0, out),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                query(local.as_ptr(), service, 0, 0, std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                (slot[0], slot[9], text[0], text[65]),
+                (0x5d, 0x5d, 0xad, 0xad)
+            );
+        }
+    }
+
+    #[test]
+    fn remote_tod_separates_guest_uptime_from_utc_fractional_seconds() {
+        unsafe {
+            let query = resolve!(
+                NetRemoteTOD,
+                unsafe extern "win64" fn(LPCWSTR, *mut *mut u8) -> DWORD
+            );
+            let fixed =
+                local_time_of_day(crate::types::unix_to_filetime(0, 987_654_321), 0x1234_5678)
+                    .unwrap();
+            assert_eq!(
+                (
+                    fixed.tod_year,
+                    fixed.tod_month,
+                    fixed.tod_day,
+                    fixed.tod_weekday
+                ),
+                (1970, 1, 1, 4)
+            );
+            assert_eq!(
+                (
+                    fixed.tod_hours,
+                    fixed.tod_mins,
+                    fixed.tod_secs,
+                    fixed.tod_hunds
+                ),
+                (0, 0, 0, 98)
+            );
+            assert_eq!((fixed.tod_elapsedt, fixed.tod_msecs), (0, 0x1234_5678));
+            assert_eq!(
+                fixed.tod_tinterval,
+                crate::kernel32::time::SYSTEM_TIME_INCREMENT / 1_000
+            );
+            assert_eq!(local_time_of_day(0, 0).err(), Some(ERROR_INVALID_DATA));
+
+            let mut slot = [0x5du8; 10];
+            let output = slot.as_mut_ptr().add(1).cast::<*mut u8>();
+            let before = crate::kernel32::time::GetTickCount();
+            assert_eq!(query(std::ptr::null(), output), NERR_SUCCESS);
+            let after = crate::kernel32::time::GetTickCount();
+            let raw = output.read_unaligned();
+            let info = raw.cast::<TimeOfDayInfo>().read_unaligned();
+            assert!(info.tod_msecs.wrapping_sub(before) <= after.wrapping_sub(before));
+            assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+            assert_eq!(
+                query(to_wide_z(r"\\outside.invalid").as_ptr(), output),
+                ERROR_NO_BROWSER_SERVERS_FOUND
+            );
+            assert!(output.read_unaligned().is_null());
+            assert_eq!((slot[0], slot[9]), (0x5d, 0x5d));
+        }
+    }
+
+    // Wine 12.0-rc2 dlls/netapi32/tests/ds.c, including its two todo_wine
+    // cases. [MS-DSSP] initializes an ordinary workstation with no upgrade,
+    // no previous server role and an idle domain operation.
+    #[test]
+    fn local_role_queries_share_all_three_levels_and_free_with_dsrole() {
+        use crate::misc::dsrole;
+        unsafe {
+            let query = resolve!(
+                DsRoleGetPrimaryDomainInformation,
+                unsafe extern "win64" fn(LPCWSTR, DWORD, *mut *mut u8) -> DWORD
+            );
+            let free = resolve!(DsRoleFreeMemory, unsafe extern "win64" fn(LPVOID));
+            let server = std::ptr::null();
+            let mut slot = [0x85u8; 10];
+            let output = slot.as_mut_ptr().add(1).cast::<*mut u8>();
+            let saved = crate::teb::last_error();
+            crate::teb::set_last_error(0xaabb);
+            assert_eq!(
+                query(server, 1, std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            for level in [0, 4, u32::MAX] {
+                assert_eq!(query(server, level, output), ERROR_INVALID_PARAMETER);
+                assert!(output.read_unaligned().is_null());
+            }
+            assert_eq!(
+                query(to_wide_z(r"\\elsewhere.invalid").as_ptr(), 2, output),
+                ERROR_BAD_NETPATH
+            );
+            assert!(output.read_unaligned().is_null());
+            let local = to_wide_z(r"\\localhost");
+            assert_eq!(query(local.as_ptr(), 1, output), NERR_SUCCESS);
+            let raw = output.read_unaligned();
+            assert!(!raw.is_null());
+            let role = raw.cast::<DsRolePrimaryDomainInfoBasic>().read_unaligned();
+            assert_eq!(
+                (role.machine_role, role.flags),
+                (DSROLE_ROLE_STANDALONE_WORKSTATION, 0)
+            );
+            assert_eq!(read_wide_z(role.domain_name_flat, 32), DEFAULT_WORKGROUP);
+            assert!(role.domain_name_dns.is_null() && role.domain_forest_name.is_null());
+            dsrole::DsRoleFreeMemory(raw.cast());
+            assert_eq!(query(server, 2, output), NERR_SUCCESS);
+            let raw = output.read_unaligned();
+            assert!(!raw.is_null());
+            let upgrade = raw
+                .cast::<dsrole::DsRoleUpgradeStatusInfo>()
+                .read_unaligned();
+            assert_eq!(upgrade.operation_state, 0);
+            assert_eq!(upgrade.previous_server_state, dsrole::DSROLE_SERVER_UNKNOWN);
+            free(raw.cast());
+            assert_eq!(query(local.as_ptr(), 3, output), NERR_SUCCESS);
+            let raw = output.read_unaligned();
+            assert!(!raw.is_null());
+            let state = raw
+                .cast::<dsrole::DsRoleOperationStateInfo>()
+                .read_unaligned();
+            assert_eq!(state.operation_state, dsrole::DSROLE_OPERATION_IDLE);
+            free(raw.cast());
+            free(std::ptr::null_mut());
+            assert_eq!((slot[0], slot[9]), (0x85, 0x85));
+            assert_eq!(crate::teb::last_error(), 0xaabb);
+            crate::teb::set_last_error(saved);
+        }
+    }
+
+    #[test]
+    fn workstation_server_and_account_names_have_level_specific_headers() {
+        unsafe {
+            let computer = resolve!(
+                NetpGetComputerName,
+                unsafe extern "win64" fn(*mut LPWSTR) -> DWORD
+            );
+            let join = resolve!(
+                NetGetJoinInformation,
+                unsafe extern "win64" fn(LPCWSTR, *mut LPWSTR, *mut DWORD) -> DWORD
+            );
+            type Query = unsafe extern "win64" fn(LPCWSTR, DWORD, *mut *mut u8) -> DWORD;
+            let wksta = resolve!(NetWkstaGetInfo, Query);
+            let server = resolve!(NetServerGetInfo, Query);
+            let modals = resolve!(NetUserModalsGet, Query);
+            let mut storage = [0x7cu8; 14];
+            let slot = storage.as_mut_ptr().add(1).cast::<*mut u8>();
+            let status = storage.as_mut_ptr().add(9).cast::<DWORD>();
+            let local = to_wide_z(r"\\localhost");
+            assert_eq!(computer(std::ptr::null_mut()), ERROR_INVALID_PARAMETER);
+            assert_eq!(computer(slot.cast()), NERR_SUCCESS);
+            let raw = slot.read_unaligned();
+            assert!(!raw.is_null());
+            let name = read_wide_z(raw.cast(), DEFAULT_MAX_STR_LEN);
+            assert_eq!(name, host_computer_name());
+            assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+            assert_eq!(join(local.as_ptr(), slot.cast(), status), NERR_SUCCESS);
+            let raw = slot.read_unaligned();
+            assert!(!raw.is_null());
+            let group = read_wide_z(raw.cast(), 32);
+            assert_eq!(status.read_unaligned(), NET_SETUP_WORKGROUP_NAME);
+            assert_eq!(group, DEFAULT_WORKGROUP);
+            assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+
+            for (level, workstation_header, server_header) in
+                [(100, 32, 16), (101, 40, 40), (102, 48, 72)]
+            {
+                assert_eq!(wksta(local.as_ptr(), level, slot), NERR_SUCCESS);
+                let raw = slot.read_unaligned();
+                assert!(!raw.is_null());
+                let model = raw.cast::<WkstaInfo100>().read_unaligned();
+                assert_eq!(
+                    model.wki100_computername.cast::<u8>(),
+                    raw.add(workstation_header)
+                );
+                assert_eq!(
+                    read_wide_z(model.wki100_computername, DEFAULT_MAX_STR_LEN),
+                    name
+                );
+                assert_eq!(read_wide_z(model.wki100_langroup, 32), group);
+                if level >= 101 {
+                    let extra = raw.cast::<WkstaInfo101>().read_unaligned();
+                    assert_eq!(read_wide_z(extra.wki101_lanroot, 32), r"C:\Windows");
+                }
+                if level == 102 {
+                    assert_eq!(
+                        raw.cast::<WkstaInfo102>()
+                            .read_unaligned()
+                            .wki102_logged_on_users,
+                        1
+                    );
+                }
+                assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+
+                assert_eq!(server(local.as_ptr(), level, slot), NERR_SUCCESS);
+                let raw = slot.read_unaligned();
+                assert!(!raw.is_null());
+                let model = raw.cast::<ServerInfo100>().read_unaligned();
+                assert_eq!(model.sv100_name.cast::<u8>(), raw.add(server_header));
+                assert_eq!(read_wide_z(model.sv100_name, DEFAULT_MAX_STR_LEN), name);
+                assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+            }
+
+            assert_eq!(modals(local.as_ptr(), 1, slot), NERR_SUCCESS);
+            let raw = slot.read_unaligned();
+            assert!(!raw.is_null());
+            let role = raw.cast::<UserModalsInfo1>().read_unaligned();
+            assert_eq!(role.usrmod1_role, 0);
+            assert_eq!(role.usrmod1_primary.cast::<u8>(), raw.add(16));
+            assert_eq!(role.usrmod1_primary.read_unaligned(), 0);
+            assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+
+            assert_eq!(modals(local.as_ptr(), 2, slot), NERR_SUCCESS);
+            let raw = slot.read_unaligned();
+            assert!(!raw.is_null());
+            let account = raw.cast::<UserModalsInfo2>().read_unaligned();
+            assert_eq!(
+                read_wide_z(account.usrmod2_domain_name, DEFAULT_MAX_STR_LEN),
+                name
+            );
+            assert_eq!(
+                account
+                    .usrmod2_domain_id
+                    .cast::<[u8; 24]>()
+                    .read_unaligned(),
+                make_domain_sid()
+            );
+            assert_eq!(NetApiBufferFree(raw.cast()), NERR_SUCCESS);
+
+            let remote = to_wide_z(r"\\offline.invalid");
+            assert_eq!(modals(remote.as_ptr(), 1, slot), NERR_INVALID_COMPUTER);
+            assert!(slot.read_unaligned().is_null());
+            for query in [wksta, server, modals] {
+                assert_eq!(query(local.as_ptr(), 999, slot), ERROR_INVALID_LEVEL);
+                assert!(slot.read_unaligned().is_null());
+                assert_eq!(
+                    query(local.as_ptr(), 1, std::ptr::null_mut()),
+                    ERROR_INVALID_PARAMETER
+                );
+            }
+            assert_eq!((storage[0], storage[13]), (0x7c, 0x7c));
+        }
+    }
+
+    #[test]
+    fn workstation_snapshot_honors_preferred_length_and_resume() {
+        unsafe {
+            let mut direct = std::ptr::null_mut();
+            let server = std::ptr::null();
+            assert_eq!(NetWkstaUserGetInfo(server, 1, &mut direct), NERR_SUCCESS);
+            let record = direct.cast::<WkstaUserInfo1>().read_unaligned();
+            let name = read_wide_z(record.wkui1_username, 257);
+            let domain = read_wide_z(record.wkui1_logon_domain, 261);
+            let bytes = (std::mem::size_of::<WkstaUserInfo1>()
+                + wstr_bytes(&name)
+                + 2 * wstr_bytes(&domain)
+                + wstr_bytes("")) as DWORD;
+            assert_eq!(NetApiBufferFree(direct.cast()), NERR_SUCCESS);
+            let (mut count, mut total, mut resume) = (0, 0, 0);
+            let mut page = std::ptr::null_mut();
+            assert_eq!(
+                NetWkstaUserEnum(
+                    server,
+                    1,
+                    &mut page,
+                    bytes - 1,
+                    &mut count,
+                    &mut total,
+                    &mut resume
+                ),
+                ERROR_MORE_DATA
+            );
+            assert_eq!((count, total, resume), (0, 1, 0));
+            assert!(page.is_null());
+            assert_eq!(
+                NetWkstaUserEnum(
+                    server,
+                    1,
+                    &mut page,
+                    bytes,
+                    &mut count,
+                    &mut total,
+                    &mut resume
+                ),
+                NERR_SUCCESS
+            );
+            assert_eq!((count, total, resume), (1, 1, 0));
+            let user = page.cast::<WkstaUserInfo1>().read_unaligned();
+            assert_eq!(read_wide_z(user.wkui1_username, 257), name);
+            assert_eq!(read_wide_z(user.wkui1_logon_domain, 261), domain);
+            assert_eq!(NetApiBufferFree(page.cast()), NERR_SUCCESS);
+            resume = 1;
+            assert_eq!(
+                NetWkstaUserEnum(
+                    server,
+                    1,
+                    &mut page,
+                    bytes,
+                    &mut count,
+                    &mut total,
+                    &mut resume
+                ),
+                NERR_SUCCESS
+            );
+            assert_eq!((count, total, resume), (0, 0, 0));
+            assert!(page.is_null());
         }
     }
 
@@ -3507,6 +5865,71 @@ mod tests {
             assert_eq!(ncb.ncb_retcode, 0x23);
             assert_eq!(ncb.ncb_cmd_cplt, 0x23);
             assert_eq!(ncb.ncb_name[15], b'Z');
+        }
+    }
+
+    #[test]
+    fn dav_path_conversions_follow_windows_port_and_length_rules() {
+        unsafe {
+            type Convert = unsafe extern "win64" fn(LPCWSTR, LPWSTR, *mut DWORD) -> DWORD;
+            let http = resolve!(DavGetHTTPFromUNCPath, Convert);
+            let unc = resolve!(DavGetUNCFromHTTPPath, Convert);
+            let mut storage = [0xadu8; 134];
+            let size = storage.as_mut_ptr().add(1).cast::<DWORD>();
+            let out = storage.as_mut_ptr().add(5).cast::<u16>();
+            // Include the Win10 1709+ results marked todo_wine in
+            // dlls/netapi32/tests/access.c, including duplicate final slashes.
+            for (convert, input, expected) in [
+                (http, r"\\a\b", "http://a/b"),
+                (http, r"//a/b", "http://a/b"),
+                (http, r"\\a@ssl@443\b", "https://a/b"),
+                (http, r"\\a@SSL@80\b\", "https://a:80/b"),
+                (http, r"\\a@8080\café", "http://a:8080/café"),
+                (unc, "https://host:443", r"\\host@SSL\DavWWWRoot"),
+                (unc, "http://server:80/path//", r"\\server\DavWWWRoot\path"),
+                (unc, "HTTP://server:81/🦊", r"\\server@81\DavWWWRoot\🦊"),
+            ] {
+                let input = to_wide_z(input);
+                let required = to_wide_z(expected).len() as DWORD;
+                storage.fill(0xad);
+                size.write_unaligned(0);
+                assert_eq!(
+                    convert(input.as_ptr(), std::ptr::null_mut(), size),
+                    ERROR_INSUFFICIENT_BUFFER
+                );
+                assert_eq!(size.read_unaligned(), required);
+                size.write_unaligned(required - 1);
+                assert_eq!(
+                    convert(input.as_ptr(), out, size),
+                    ERROR_INSUFFICIENT_BUFFER
+                );
+                assert!(storage[5..].iter().all(|&v| v == 0xad));
+                assert_eq!(convert(input.as_ptr(), out, size), ERROR_SUCCESS);
+                assert_eq!(size.read_unaligned(), required);
+                assert_eq!(read_wide_z(out, 64), expected);
+                assert!(storage[5 + required as usize * 2..]
+                    .iter()
+                    .all(|&v| v == 0xad));
+                assert_eq!(storage[0], 0xad);
+            }
+            storage.fill(0xad);
+            for (convert, path, code) in [
+                (http, r"\\host@80@SSL\path", ERROR_INVALID_PARAMETER),
+                (http, r"\\host@tls\path", ERROR_INVALID_PARAMETER),
+                (http, r"\\.\a", ERROR_BAD_NET_NAME),
+                (http, r"\\host\path\\", ERROR_BAD_NET_NAME),
+                (http, r"\\host\path:", ERROR_BAD_NET_NAME),
+                (unc, r"\\host\path", ERROR_INVALID_PARAMETER),
+                (unc, "http:host", ERROR_BAD_NET_NAME),
+                (unc, "http://", ERROR_BAD_NETPATH),
+                (unc, "http://host:65537", ERROR_BAD_NETPATH),
+                (unc, "http://host:/path", ERROR_BAD_NETPATH),
+            ] {
+                size.write_unaligned(64);
+                assert_eq!(convert(to_wide_z(path).as_ptr(), out, size), code, "{path}");
+                assert_eq!(size.read_unaligned(), 64);
+                assert!(storage[5..].iter().all(|&v| v == 0xad));
+            }
         }
     }
 

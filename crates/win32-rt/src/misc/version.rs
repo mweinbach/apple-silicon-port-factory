@@ -4,6 +4,12 @@
 //! (via `crate::path::to_host`) and implements `GetFileVersionInfoSize{A,W,ExA,ExW}`,
 //! `GetFileVersionInfo{A,W,ExA,ExW}`, and `VerQueryValue{A,W}` for `\`,
 //! `\VarFileInfo\Translation`, and `\StringFileInfo\<langcp>\<key>`.
+//!
+//! Resource language order and query semantics adapted from Wine 12.0-rc2
+//! dlls/kernelbase/version.c and dlls/version/tests/info.c. Copyright
+//! 1996,1997 Marcus Meissner, 1997 David Cuthbert, 1999 Ulrich Weigand,
+//! 2005 Paul Vriens, 2004 Stefan Leichter, 2017 Akihiro Sagawa.
+//! Adapted portions LGPL-2.1-or-later.
 
 use crate::types::*;
 
@@ -12,11 +18,9 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 
 const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
 const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;
-const RT_VERSION: u32 = 16;
-
-/// Magic marker placed after the UTF-16 `VS_VERSIONINFO` block when `GetFileVersionInfoA`
-/// reserves trailing space for ANSI string copies (matching Windows' double-sized A buffer).
-const ANSI_POOL_MAGIC: u32 = 0x5641_4E53; // "VANS"
+mod info;
+mod pe;
+pub(crate) use pe::version_resource;
 
 #[inline]
 fn align4(v: usize) -> usize {
@@ -29,125 +33,57 @@ fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
-#[inline]
-fn rd_u32(b: &[u8], off: usize) -> Option<u32> {
-    let s = b.get(off..off + 4)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+const LOCALIZED: u32 = 1;
+
+pub(crate) fn load_version_blob(win_file: &str) -> Option<Vec<u8>> {
+    load_version(win_file, LOCALIZED).ok()
 }
 
-/// Extract the first `RT_VERSION` (type 16) resource blob from raw PE32/PE32+ file bytes.
-fn extract_rt_version_from_pe(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 0x40 || rd_u16(data, 0)? != 0x5A4D {
-        return None;
-    }
-    let pe_off = rd_u32(data, 0x3C)? as usize;
-    if rd_u32(data, pe_off)? != 0x0000_4550 {
-        return None;
-    }
-    let n_sec = rd_u16(data, pe_off + 6)? as usize;
-    let opt_sz = rd_u16(data, pe_off + 20)? as usize;
-    let opt_off = pe_off + 24;
-    let magic = rd_u16(data, opt_off)?;
-    let dd_off = match magic {
-        0x10B => opt_off + 96,  // PE32
-        0x20B => opt_off + 112, // PE32+
-        _ => return None,
-    };
-    let nrva_off = match magic {
-        0x10B => opt_off + 92,
-        0x20B => opt_off + 108,
-        _ => return None,
-    };
-    let nrva = rd_u32(data, nrva_off)? as usize;
-    if nrva <= 2 {
-        return None;
-    }
-    let rsrc_rva = rd_u32(data, dd_off + 2 * 8)?;
-    let rsrc_size = rd_u32(data, dd_off + 2 * 8 + 4)?;
-    if rsrc_rva == 0 || rsrc_size == 0 {
-        return None;
-    }
+fn open_version_file(win_file: &str) -> Result<std::fs::File, u32> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const ERROR_BAD_PATHNAME: u32 = 161;
 
-    let sec_base = opt_off + opt_sz;
-    let mut secs = Vec::with_capacity(n_sec);
-    for i in 0..n_sec {
-        let s = sec_base + i * 40;
-        let vsize = rd_u32(data, s + 8)?;
-        let va = rd_u32(data, s + 12)?;
-        let rsize = rd_u32(data, s + 16)?;
-        let roff = rd_u32(data, s + 20)?;
-        secs.push((va, vsize, roff, rsize));
-    }
-
-    let rva_to_off = |rva: u32| -> Option<usize> {
-        for &(va, vsize, roff, rsize) in &secs {
-            let span = vsize.max(rsize);
-            if rva >= va && rva < va.saturating_add(span) {
-                let delta = rva - va;
-                if delta < rsize {
-                    return Some((roff + delta) as usize);
-                }
-            }
-        }
-        None
-    };
-
-    let root = rva_to_off(rsrc_rva)?;
-
-    // Level 1: find RT_VERSION (id == 16).
-    let find_entry = |dir_off: usize, want_id: Option<u32>| -> Option<u32> {
-        let named = rd_u16(data, dir_off + 12)? as usize;
-        let ids = rd_u16(data, dir_off + 14)? as usize;
-        let entries = dir_off + 16;
-        for i in 0..named.saturating_add(ids) {
-            let e = entries + i * 8;
-            let name_or_id = rd_u32(data, e)?;
-            let off = rd_u32(data, e + 4)?;
-            match want_id {
-                Some(id) => {
-                    if (name_or_id & 0x8000_0000) == 0 && name_or_id == id {
-                        return Some(off);
-                    }
-                }
-                None => return Some(off),
-            }
-        }
-        None
-    };
-
-    let type_off = find_entry(root, Some(RT_VERSION))?;
-    if type_off & 0x8000_0000 == 0 {
-        return None;
-    }
-    let name_dir = root.checked_add((type_off & 0x7FFF_FFFF) as usize)?;
-    // Level 2: first version resource name/ID (typically 1).
-    let name_off = find_entry(name_dir, Some(1)).or_else(|| find_entry(name_dir, None))?;
-    if name_off & 0x8000_0000 == 0 {
-        return None;
-    }
-    let lang_dir = root.checked_add((name_off & 0x7FFF_FFFF) as usize)?;
-    // Level 3: prefer en-US (0x0409), neutral (0), or first available language.
-    let data_entry_off = find_entry(lang_dir, Some(0x0409))
-        .or_else(|| find_entry(lang_dir, Some(0)))
-        .or_else(|| find_entry(lang_dir, None))?;
-    if data_entry_off & 0x8000_0000 != 0 {
-        return None;
-    }
-    let de = root.checked_add(data_entry_off as usize)?;
-    let blob_rva = rd_u32(data, de)?;
-    let blob_size = rd_u32(data, de + 4)? as usize;
-    let blob_off = rva_to_off(blob_rva)?;
-    let blob = data.get(blob_off..blob_off.checked_add(blob_size)?)?;
-    Some(blob.to_vec())
-}
-
-fn load_version_blob(win_file: &str) -> Option<Vec<u8>> {
     if win_file.is_empty() {
-        return None;
+        return Err(ERROR_BAD_PATHNAME);
     }
-    let host = crate::path::to_host(win_file)?;
-    let bytes = std::fs::read(&host).ok()?;
-    extract_rt_version_from_pe(&bytes)
+    let host = crate::path::to_host(win_file).ok_or(err::ERROR_FILE_NOT_FOUND)?;
+    if crate::path::device_name(win_file).is_some()
+        || crate::path::is_host_private_keystore_path(&host)
+    {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    let io_error = |e: std::io::Error| errno_to_win32(e.raw_os_error().unwrap_or(libc::EIO));
+    if !host.metadata().map_err(io_error)?.is_file() {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(host)
+        .map_err(io_error)?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    Ok(file)
+}
+
+fn load_version(win_file: &str, flags: u32) -> Result<Vec<u8>, u32> {
+    use std::os::fd::AsFd;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const SHARE_READ_WRITE: u32 = 3;
+
+    let file = open_version_file(win_file)?;
+    let _lease = crate::kernel32::file::reserve_file_share(
+        file.as_fd(), GENERIC_READ, SHARE_READ_WRITE,
+    )?;
+    let preferred = if flags & LOCALIZED != 0 {
+        crate::ntdll::resource_language_order(0).into_iter().map(u32::from).collect::<Vec<_>>()
+    } else {
+        vec![0x409, 0]
+    };
+    version_resource(&file, &preferred).map_err(|e| {
+        if e == pe::ERROR_FILE_INVALID { ERROR_RESOURCE_DATA_NOT_FOUND } else { e }
+    })
 }
 
 /// Parsed node inside a UTF-16 `VS_VERSIONINFO` tree.
@@ -170,10 +106,16 @@ fn parse_node(block: &[u8], off: usize, limit: usize) -> Option<VerNode> {
     }
     let w_value_len = rd_u16(block, off + 2)? as usize;
     let w_type = rd_u16(block, off + 4)?;
-    let end_off = (off + w_length).min(limit).min(block.len());
+    let end_off = off.checked_add(w_length)?;
+    if end_off > limit || end_off > block.len() || w_type > 1 {
+        return None;
+    }
     let mut pos = off + 6;
     let mut key_u16 = Vec::new();
-    while pos + 2 <= end_off {
+    loop {
+        if pos + 2 > end_off {
+            return None;
+        }
         let ch = rd_u16(block, pos)?;
         pos += 2;
         if ch == 0 {
@@ -182,10 +124,17 @@ fn parse_node(block: &[u8], off: usize, limit: usize) -> Option<VerNode> {
         key_u16.push(ch);
     }
     let key = String::from_utf16_lossy(&key_u16);
-    let value_off = align4(pos).min(end_off);
+    let mut value_off = align4(pos);
     let is_string = w_type == 1;
     let value_bytes = if is_string { w_value_len * 2 } else { w_value_len };
-    let children_off = align4(value_off.saturating_add(value_bytes)).min(end_off);
+    if value_off.checked_add(value_bytes)? > end_off && value_bytes != 0 {
+        return None;
+    }
+    let children_off = align4(value_off + value_bytes).min(end_off);
+    if value_off >= end_off {
+        // Empty leaf values point to their own key terminator.
+        value_off = pos - 2;
+    }
     Some(VerNode {
         key,
         value_off,
@@ -199,7 +148,7 @@ fn parse_node(block: &[u8], off: usize, limit: usize) -> Option<VerNode> {
 /// Find a value in a UTF-16 `VS_VERSIONINFO` block for a sub-block path like
 /// `"\\"`, `"\\VarFileInfo\\Translation"`, or `"\\StringFileInfo\\040904b0\\FileVersion"`.
 /// Returns `(byte_offset, raw_len, is_string)`.
-fn query_ver_node(block: &[u8], sub: &str) -> Option<(usize, usize, bool)> {
+pub(crate) fn query_ver_node(block: &[u8], sub: &str) -> Option<(usize, usize, bool)> {
     let root = parse_node(block, 0, block.len())?;
     let trimmed = sub.trim_start_matches('\\');
     if trimmed.is_empty() {
@@ -237,237 +186,44 @@ fn query_ver_node(block: &[u8], sub: &str) -> Option<(usize, usize, bool)> {
     None
 }
 
-/// Populate the trailing ANSI string pool inside a `GetFileVersionInfoA` buffer so
-/// `VerQueryValueA` can return pointers directly inside the caller's buffer.
-fn populate_ansi_pool(dst: &mut [u8], raw_len: usize) {
-    let hdr_off = align4(raw_len);
-    if dst.len() < hdr_off + 8 {
-        return;
-    }
-    dst[hdr_off..hdr_off + 4].copy_from_slice(&ANSI_POOL_MAGIC.to_le_bytes());
-    dst[hdr_off + 4..hdr_off + 8].copy_from_slice(&(raw_len as u32).to_le_bytes());
-    let pool_base = hdr_off + 8;
-
-    fn walk(src: &[u8], dst: &mut [u8], pool_base: usize, start: usize, end: usize) {
-        let mut p = align4(start);
-        while p + 6 <= end {
-            let Some(node) = parse_node(src, p, end) else { break };
-            if node.is_string && node.value_len_raw > 0 && node.value_off < end {
-                let words = node.value_len_raw.min((node.end_off - node.value_off) / 2);
-                let mut u16s = Vec::with_capacity(words);
-                for i in 0..words {
-                    if let Some(ch) = rd_u16(src, node.value_off + i * 2) {
-                        u16s.push(ch);
-                    }
-                }
-                let slot = pool_base + node.value_off / 2;
-                let max_bytes = words.max(1);
-                if slot + max_bytes <= dst.len() {
-                    let s = String::from_utf16_lossy(&u16s);
-                    let trimmed = s.trim_end_matches('\0');
-                    let bytes: Vec<u8> = trimmed.chars().map(|c| if (c as u32) < 0x100 { c as u8 } else { b'?' }).collect();
-                    let n = bytes.len().min(max_bytes - 1);
-                    dst[slot..slot + n].copy_from_slice(&bytes[..n]);
-                    dst[slot + n] = 0;
-                }
-            }
-            if node.children_off < node.end_off {
-                walk(src, dst, pool_base, node.children_off, node.end_off);
-            }
-            let next = align4(node.end_off);
-            if next <= p {
-                break;
-            }
-            p = next;
-        }
-    }
-
-    let snapshot = dst[..raw_len].to_vec();
-    if let Some(root) = parse_node(&snapshot, 0, raw_len) {
-        walk(&snapshot, dst, pool_base, root.children_off, root.end_off);
-    }
-}
-
 pub unsafe extern "win64" fn GetFileVersionInfoSizeW(file: LPCWSTR, handle: *mut u32) -> u32 {
-    if !handle.is_null() {
-        std::ptr::write_unaligned(handle, 0);
-    }
-    let Some(path) = crate::strings::from_wide_opt(file) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    let Some(blob) = load_version_blob(&path) else {
-        log::debug!("GetFileVersionInfoSizeW({path:?}) -> 0 (no RT_VERSION)");
-        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
-        return 0;
-    };
-    let total = align4(blob.len()) + 8 + align4((blob.len() + 1) / 2);
-    crate::teb::set_last_error(0);
-    total as u32
+    info::size(file as usize, true, LOCALIZED, handle)
 }
 
 pub unsafe extern "win64" fn GetFileVersionInfoSizeA(file: LPCSTR, handle: *mut u32) -> u32 {
-    if !handle.is_null() {
-        std::ptr::write_unaligned(handle, 0);
-    }
-    let Some(path) = crate::strings::from_ansi_opt(file) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    let Some(blob) = load_version_blob(&path) else {
-        log::debug!("GetFileVersionInfoSizeA({path:?}) -> 0 (no RT_VERSION)");
-        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
-        return 0;
-    };
-    let total = align4(blob.len()) + 8 + align4((blob.len() + 1) / 2);
-    crate::teb::set_last_error(0);
-    total as u32
+    info::size(file as usize, false, LOCALIZED, handle)
 }
 
-pub unsafe extern "win64" fn GetFileVersionInfoSizeExW(_flags: u32, file: LPCWSTR, handle: *mut u32) -> u32 {
-    GetFileVersionInfoSizeW(file, handle)
+pub unsafe extern "win64" fn GetFileVersionInfoSizeExW(flags: u32, file: LPCWSTR, handle: *mut u32) -> u32 {
+    info::size(file as usize, true, flags, handle)
 }
 
-pub unsafe extern "win64" fn GetFileVersionInfoSizeExA(_flags: u32, file: LPCSTR, handle: *mut u32) -> u32 {
-    GetFileVersionInfoSizeA(file, handle)
-}
-
-unsafe fn fill_version_info(path: &str, len: u32, data: *mut u8) -> BOOL {
-    if data.is_null() || len == 0 {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let Some(blob) = load_version_blob(path) else {
-        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
-        return FALSE;
-    };
-    let cap = len as usize;
-    let copy_n = blob.len().min(cap);
-    let dst = std::slice::from_raw_parts_mut(data, cap);
-    dst[..copy_n].copy_from_slice(&blob[..copy_n]);
-    if copy_n < cap {
-        dst[copy_n..].fill(0);
-    }
-    if copy_n == blob.len() {
-        populate_ansi_pool(dst, blob.len());
-    }
-    crate::teb::set_last_error(0);
-    TRUE
+pub unsafe extern "win64" fn GetFileVersionInfoSizeExA(flags: u32, file: LPCSTR, handle: *mut u32) -> u32 {
+    info::size(file as usize, false, flags, handle)
 }
 
 pub unsafe extern "win64" fn GetFileVersionInfoW(file: LPCWSTR, _handle: u32, len: u32, data: *mut u8) -> BOOL {
-    let Some(path) = crate::strings::from_wide_opt(file) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    fill_version_info(&path, len, data)
+    info::fill(file as usize, true, LOCALIZED, len, data)
 }
 
 pub unsafe extern "win64" fn GetFileVersionInfoA(file: LPCSTR, _handle: u32, len: u32, data: *mut u8) -> BOOL {
-    let Some(path) = crate::strings::from_ansi_opt(file) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    fill_version_info(&path, len, data)
+    info::fill(file as usize, false, LOCALIZED, len, data)
 }
 
-pub unsafe extern "win64" fn GetFileVersionInfoExW(_flags: u32, file: LPCWSTR, handle: u32, len: u32, data: *mut u8) -> BOOL {
-    GetFileVersionInfoW(file, handle, len, data)
+pub unsafe extern "win64" fn GetFileVersionInfoExW(flags: u32, file: LPCWSTR, _handle: u32, len: u32, data: *mut u8) -> BOOL {
+    info::fill(file as usize, true, flags, len, data)
 }
 
-pub unsafe extern "win64" fn GetFileVersionInfoExA(_flags: u32, file: LPCSTR, handle: u32, len: u32, data: *mut u8) -> BOOL {
-    GetFileVersionInfoA(file, handle, len, data)
+pub unsafe extern "win64" fn GetFileVersionInfoExA(flags: u32, file: LPCSTR, _handle: u32, len: u32, data: *mut u8) -> BOOL {
+    info::fill(file as usize, false, flags, len, data)
 }
 
 pub unsafe extern "win64" fn VerQueryValueW(block: *const u8, sub: LPCWSTR, out: *mut *mut u8, len: *mut u32) -> BOOL {
-    if !len.is_null() {
-        std::ptr::write_unaligned(len, 0);
-    }
-    if block.is_null() || sub.is_null() {
-        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
-        return FALSE;
-    }
-    let root_len = std::ptr::read_unaligned(block as *const u16) as usize;
-    if root_len < 6 {
-        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
-        return FALSE;
-    }
-    let slice = std::slice::from_raw_parts(block, root_len);
-    let sub_str = crate::strings::from_wide(sub);
-    let Some((off, raw_len, _is_str)) = query_ver_node(slice, &sub_str) else {
-        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
-        return FALSE;
-    };
-    if !out.is_null() {
-        std::ptr::write_unaligned(out, block.add(off) as *mut u8);
-    }
-    if !len.is_null() {
-        std::ptr::write_unaligned(len, raw_len as u32);
-    }
-    TRUE
+    info::query(block, sub as usize, true, out, len)
 }
 
 pub unsafe extern "win64" fn VerQueryValueA(block: *const u8, sub: LPCSTR, out: *mut *mut u8, len: *mut u32) -> BOOL {
-    if !len.is_null() {
-        std::ptr::write_unaligned(len, 0);
-    }
-    if block.is_null() {
-        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
-        return FALSE;
-    }
-    let root_len = std::ptr::read_unaligned(block as *const u16) as usize;
-    if root_len < 6 {
-        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
-        return FALSE;
-    }
-    let slice = std::slice::from_raw_parts(block, root_len);
-    let sub_str = if sub.is_null() {
-        String::new()
-    } else {
-        crate::strings::from_ansi(sub)
-    };
-    let Some((off, raw_len, is_str)) = query_ver_node(slice, &sub_str) else {
-        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
-        return FALSE;
-    };
-    if !is_str || raw_len == 0 {
-        if !out.is_null() {
-            std::ptr::write_unaligned(out, block.add(off) as *mut u8);
-        }
-        if !len.is_null() {
-            std::ptr::write_unaligned(len, raw_len as u32);
-        }
-        return TRUE;
-    }
-    // String value: look up the ANSI pool placed right after the raw UTF-16 resource.
-    let mut hdr_off = align4(root_len);
-    // The raw resource may have trailing padding beyond root.wLength; scan up to 64 bytes for magic.
-    let mut found_pool = None;
-    for delta in (0..=64).step_by(4) {
-        let p = hdr_off + delta;
-        let magic = std::ptr::read_unaligned(block.add(p) as *const u32);
-        if magic == ANSI_POOL_MAGIC {
-            hdr_off = p;
-            found_pool = Some(hdr_off + 8);
-            break;
-        }
-    }
-    let Some(pool_base) = found_pool else {
-        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
-        return FALSE;
-    };
-    let ansi_ptr = block.add(pool_base + off / 2);
-    let mut n = 0usize;
-    while n < raw_len && *ansi_ptr.add(n) != 0 {
-        n += 1;
-    }
-    if !out.is_null() {
-        std::ptr::write_unaligned(out, ansi_ptr as *mut u8);
-    }
-    if !len.is_null() {
-        std::ptr::write_unaligned(len, (n + 1) as u32);
-    }
-    TRUE
+    info::query(block, sub as usize, false, out, len)
 }
 
 // Wine 12.0-rc2 dlls/kernelbase/locale.c, VerLanguageNameA/W.
@@ -477,29 +233,11 @@ pub unsafe extern "win64" fn VerQueryValueA(block: *const u8, sub: LPCSTR, out: 
 const LOCALE_SENGLANGUAGE: u32 = 0x1001;
 
 pub unsafe extern "win64" fn VerLanguageNameA(lang: u32, dst: LPSTR, cap: u32) -> u32 {
-    crate::kernel32::string::GetLocaleInfoA(lang & 0xffff, LOCALE_SENGLANGUAGE, dst, cap as i32)
-        as u32
+    info::language(lang, dst, false, cap)
 }
 
 pub unsafe extern "win64" fn VerLanguageNameW(lang: u32, dst: LPWSTR, cap: u32) -> u32 {
-    use crate::kernel32::string::GetLocaleInfoW;
-    let lcid = lang & 0xffff;
-    if dst.is_null() || cap == 0 || cap > i32::MAX as u32 {
-        return GetLocaleInfoW(lcid, LOCALE_SENGLANGUAGE, dst, cap as i32) as u32;
-    }
-    // Stage the locale query in aligned storage when the guest output is
-    // packed. The caller's stated capacity need not fit in host memory.
-    let needed = GetLocaleInfoW(lcid, LOCALE_SENGLANGUAGE, std::ptr::null_mut(), 0);
-    if needed <= 0 {
-        return 0;
-    }
-    let capacity = needed.min(cap as i32);
-    let mut tmp = vec![0u16; capacity as usize];
-    let written = GetLocaleInfoW(lcid, LOCALE_SENGLANGUAGE, tmp.as_mut_ptr(), capacity);
-    if written > 0 {
-        std::ptr::copy_nonoverlapping(tmp.as_ptr().cast::<u8>(), dst.cast(), written as usize * 2);
-    }
-    written as u32
+    info::language(lang, dst.cast(), true, cap)
 }
 
 // VerFindFile adapted from Wine 12.0-rc2 dlls/kernelbase/version.c.
@@ -511,7 +249,7 @@ const VFF_FILEINUSE: u32 = 2;
 const VFF_BUFFTOOSMALL: u32 = 4;
 
 unsafe fn version_file_exists(directory: Option<&str>, filename: &str, exclusive: bool) -> bool {
-    use crate::kernel32::file::{CreateFileW, SearchPathW};
+    use crate::kernel32::file::{is_file_in_use, SearchPathW};
     use crate::strings::to_wide_z;
     use std::ptr::{null, null_mut};
 
@@ -521,7 +259,7 @@ unsafe fn version_file_exists(directory: Option<&str>, filename: &str, exclusive
         } else {
             "\\"
         };
-        to_wide_z(&format!("{dir}{separator}{filename}"))
+        format!("{dir}{separator}{filename}")
     } else {
         let name = to_wide_z(filename);
         let mut buf = vec![0u16; 260];
@@ -536,25 +274,14 @@ unsafe fn version_file_exists(directory: Option<&str>, filename: &str, exclusive
         if n == 0 || n >= 260 {
             return false;
         }
-        buf
+        String::from_utf16_lossy(&buf[..n as usize])
     };
-    const OPEN_EXISTING: u32 = 3;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-    let share = if exclusive { 0 } else { 3 }; // FILE_SHARE_READ | FILE_SHARE_WRITE
-    let file = CreateFileW(
-        path.as_ptr(),
-        0,
-        share,
-        null_mut(),
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        null_mut(),
-    );
-    if file == INVALID_HANDLE_VALUE || file.is_null() {
+    // A zero-access metadata handle does not participate in share denial.
+    // Probe the already-opened inode for conflicting data leases explicitly.
+    let Ok(file) = open_version_file(&path) else {
         return false;
-    }
-    crate::kernel32::threads::CloseHandle(file);
-    true
+    };
+    !exclusive || matches!(is_file_in_use(&file), Ok(false))
 }
 
 unsafe fn version_directories(
@@ -612,28 +339,6 @@ unsafe fn version_directories(
     (current.to_owned(), dest.to_owned(), status)
 }
 
-unsafe fn write_version_dir<T: Copy + Default>(dst: *mut T, size: *mut u32, text: &[T]) -> u32 {
-    if dst.is_null() || size.is_null() {
-        return 0;
-    }
-    let cap = size.read_unaligned() as usize;
-    if cap != 0 {
-        let n = (cap - 1).min(text.len());
-        std::ptr::copy_nonoverlapping(
-            text.as_ptr().cast::<u8>(),
-            dst.cast(),
-            n * std::mem::size_of::<T>(),
-        );
-        dst.add(n).write_unaligned(T::default());
-    }
-    size.write_unaligned((text.len() + 1) as u32);
-    if cap <= text.len() {
-        VFF_BUFFTOOSMALL
-    } else {
-        0
-    }
-}
-
 pub unsafe extern "win64" fn VerFindFileA(
     flags: u32,
     filename: LPCSTR,
@@ -644,12 +349,10 @@ pub unsafe extern "win64" fn VerFindFileA(
     dest: LPSTR,
     dest_len: *mut u32,
 ) -> u32 {
-    let filename = crate::strings::from_ansi_opt(filename);
-    let app = crate::strings::from_ansi_opt(app_dir);
-    let (cur, dir, status) = version_directories(flags, filename.as_deref(), app.as_deref(), true);
-    status
-        | write_version_dir(dest, dest_len, dir.as_bytes())
-        | write_version_dir(current, current_len, cur.as_bytes())
+    info::find_file(
+        flags, false, filename as usize, app_dir as usize,
+        (current, current_len), (dest, dest_len),
+    )
 }
 
 pub unsafe extern "win64" fn VerFindFileW(
@@ -662,17 +365,17 @@ pub unsafe extern "win64" fn VerFindFileW(
     dest: LPWSTR,
     dest_len: *mut u32,
 ) -> u32 {
-    let filename = crate::strings::from_wide_opt(filename);
-    let app = crate::strings::from_wide_opt(app_dir);
-    let (cur, dir, status) = version_directories(flags, filename.as_deref(), app.as_deref(), false);
-    status
-        | write_version_dir(dest, dest_len, &crate::strings::to_wide(&dir))
-        | write_version_dir(current, current_len, &crate::strings::to_wide(&cur))
+    info::find_file(
+        flags, true, filename as usize, app_dir as usize,
+        (current.cast(), current_len), (dest.cast(), dest_len),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::info::populate_ansi_pool;
+    mod inputs;
 
     #[test]
     fn language_names_use_locale_info_and_accept_packed_buffers() {

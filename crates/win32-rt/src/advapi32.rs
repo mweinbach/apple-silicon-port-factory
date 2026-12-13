@@ -1,8 +1,7 @@
 //! advapi32.dll
 //!
-//! * ETW (`Event*`): providers register fine; no trace session can ever be
-//!   enabled, so writes are dropped exactly as on Windows with no listener.
-//! * Event log (`RegisterEventSourceW`/`ReportEventW`): forwarded to `log`.
+//! * ETW: process-local providers, real-time trace sessions and consumers.
+//! * Event log: guest-local records, notification and sequential/seek readers.
 //! * Registry: guest key and value storage, enumeration and change notifications.
 //! * Tokens/privileges: a process token exists with full `GetTokenInformation`
 //!   coverage; no privilege can be enabled (AdjustTokenPrivileges reports
@@ -36,6 +35,13 @@ pub use self::sid::{
     GetWindowsAccountDomainSid, InitializeSid, IsValidSid, IsWellKnownSid, MapGenericMask,
 };
 
+#[path = "advapi32/registry_info.rs"]
+mod registry_info;
+pub(crate) use self::registry_info::{
+    registry_key_info, registry_native_open, registry_value_batch, registry_value_info,
+    registry_values_snapshot, RegistryKeyInfo,
+};
+
 #[path = "advapi32/registry_helpers.rs"]
 mod registry_helpers;
 // @exports RegCreateKeyW RegCreateKeyA RegEnumKeyW RegEnumKeyA RegOpenCurrentUser RegConnectRegistryW
@@ -47,6 +53,231 @@ pub use self::registry_helpers::{
     RegDeleteKeyValueA, RegDeleteKeyValueW, RegEnumKeyA, RegEnumKeyW, RegOpenCurrentUser, RegQueryValueA,
     RegQueryValueW, RegRenameKey, RegSetKeyValueA, RegSetKeyValueW, RegSetValueA, RegSetValueW,
 };
+
+#[path = "advapi32/registry_extra.rs"]
+mod registry_extra;
+// @exports RegDisablePredefinedCache RegLoadMUIStringW RegOpenUserClassesRoot RegOverridePredefKey
+pub use self::registry_extra::{
+    RegDisablePredefinedCache, RegLoadMUIStringW, RegOpenUserClassesRoot, RegOverridePredefKey,
+};
+
+#[path = "advapi32/providers.rs"]
+mod providers;
+// @exports CryptContextAddRef CryptHashSessionKey CryptReleaseContext SystemFunction040
+// @exports SystemFunction041
+pub use self::providers::{
+    CryptContextAddRef, CryptHashSessionKey, CryptReleaseContext, SystemFunction040,
+    SystemFunction041,
+};
+
+#[path = "advapi32/acl.rs"]
+mod acl;
+// @exports AddAccessAllowedAce AddAccessAllowedAceEx AddAccessAllowedObjectAce AddAccessDeniedAce
+// @exports AddAccessDeniedAceEx AddAccessDeniedObjectAce AddAce AddAuditAccessAce
+// @exports AddAuditAccessAceEx AddAuditAccessObjectAce AddMandatoryAce DeleteAce FindFirstFreeAce
+// @exports GetAce GetAclInformation GetAuditedPermissionsFromAclA GetAuditedPermissionsFromAclW
+// @exports GetEffectiveRightsFromAclA GetEffectiveRightsFromAclW InitializeAcl IsValidAcl
+// @exports SetAclInformation SetEntriesInAclA SetEntriesInAclW
+pub use self::acl::{
+    AddAccessAllowedAce, AddAccessAllowedAceEx, AddAccessAllowedObjectAce, AddAccessDeniedAce,
+    AddAccessDeniedAceEx, AddAccessDeniedObjectAce, AddAce, AddAuditAccessAce, AddAuditAccessAceEx,
+    AddAuditAccessObjectAce, AddMandatoryAce, DeleteAce, FindFirstFreeAce, GetAce,
+    GetAclInformation, GetAuditedPermissionsFromAclA, GetAuditedPermissionsFromAclW,
+    GetEffectiveRightsFromAclA, GetEffectiveRightsFromAclW, InitializeAcl, IsValidAcl,
+    SetAclInformation, SetEntriesInAclA, SetEntriesInAclW,
+};
+
+#[path = "advapi32/perf.rs"]
+mod perf;
+// @exports PerfAddCounters PerfCloseQueryHandle PerfCreateInstance PerfDeleteInstance
+// @exports PerfOpenQueryHandle PerfQueryCounterData PerfSetCounterRefValue PerfSetCounterSetInfo
+// @exports PerfSetULongCounterValue PerfSetULongLongCounterValue PerfStartProvider
+// @exports PerfStartProviderEx PerfStopProvider
+pub use self::perf::{
+    PerfAddCounters, PerfCloseQueryHandle, PerfCreateInstance, PerfDeleteInstance,
+    PerfOpenQueryHandle, PerfQueryCounterData, PerfSetCounterRefValue, PerfSetCounterSetInfo,
+    PerfSetULongCounterValue, PerfSetULongLongCounterValue, PerfStartProvider, PerfStartProviderEx,
+    PerfStopProvider,
+};
+
+#[path = "advapi32/trustee.rs"]
+mod trustee;
+// @exports BuildExplicitAccessWithNameA BuildSecurityDescriptorA BuildTrusteeWithNameA
+// @exports BuildTrusteeWithNameW BuildTrusteeWithObjectsAndNameA BuildTrusteeWithObjectsAndNameW
+// @exports BuildTrusteeWithObjectsAndSidA BuildTrusteeWithObjectsAndSidW BuildTrusteeWithSidA
+// @exports BuildTrusteeWithSidW GetExplicitEntriesFromAclA GetExplicitEntriesFromAclW
+// @exports GetTrusteeFormA GetTrusteeFormW GetTrusteeNameA GetTrusteeNameW GetTrusteeTypeA
+// @exports GetTrusteeTypeW LookupSecurityDescriptorPartsA LookupSecurityDescriptorPartsW
+pub use self::trustee::{
+    BuildExplicitAccessWithNameA, BuildSecurityDescriptorA, BuildTrusteeWithNameA,
+    BuildTrusteeWithNameW, BuildTrusteeWithObjectsAndNameA, BuildTrusteeWithObjectsAndNameW,
+    BuildTrusteeWithObjectsAndSidA, BuildTrusteeWithObjectsAndSidW, BuildTrusteeWithSidA,
+    BuildTrusteeWithSidW, GetExplicitEntriesFromAclA, GetExplicitEntriesFromAclW, GetTrusteeFormA,
+    GetTrusteeFormW, GetTrusteeNameA, GetTrusteeNameW, GetTrusteeTypeA, GetTrusteeTypeW,
+    LookupSecurityDescriptorPartsA, LookupSecurityDescriptorPartsW,
+};
+
+#[path = "advapi32/names.rs"]
+mod names;
+// @exports IsTokenRestricted LookupAccountNameA LookupAccountNameW LookupAccountSidA
+// @exports LookupAccountSidLocalA LookupAccountSidLocalW LookupAccountSidW
+// @exports LookupPrivilegeDisplayNameA LookupPrivilegeDisplayNameW LookupPrivilegeNameA
+// @exports LookupPrivilegeNameW LookupPrivilegeValueA LookupPrivilegeValueW LsaNtStatusToWinError
+pub use self::names::{
+    IsTokenRestricted, LookupAccountNameA, LookupAccountNameW, LookupAccountSidA,
+    LookupAccountSidLocalA, LookupAccountSidLocalW, LookupAccountSidW, LookupPrivilegeDisplayNameA,
+    LookupPrivilegeDisplayNameW, LookupPrivilegeNameA, LookupPrivilegeNameW, LookupPrivilegeValueA,
+    LookupPrivilegeValueW, LsaNtStatusToWinError,
+};
+
+#[path = "advapi32/descriptor.rs"]
+pub(crate) mod descriptor;
+// @exports GetPrivateObjectSecurity GetSecurityDescriptorControl GetSecurityDescriptorDacl
+// @exports GetSecurityDescriptorGroup GetSecurityDescriptorLength GetSecurityDescriptorOwner
+// @exports GetSecurityDescriptorSacl InitializeSecurityDescriptor IsValidSecurityDescriptor
+// @exports MakeAbsoluteSD MakeSelfRelativeSD SetSecurityDescriptorControl
+// @exports SetSecurityDescriptorDacl SetSecurityDescriptorGroup SetSecurityDescriptorOwner
+// @exports SetSecurityDescriptorSacl
+pub use self::descriptor::{
+    GetPrivateObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorGroup, GetSecurityDescriptorLength, GetSecurityDescriptorOwner,
+    GetSecurityDescriptorSacl, InitializeSecurityDescriptor, IsValidSecurityDescriptor,
+    MakeAbsoluteSD, MakeSelfRelativeSD, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+    SetSecurityDescriptorGroup, SetSecurityDescriptorOwner, SetSecurityDescriptorSacl,
+};
+
+#[path = "advapi32/eventlog.rs"]
+mod eventlog;
+// @exports ClearEventLogA ClearEventLogW CloseEventLog DeregisterEventSource
+// @exports ElfDeregisterEventSource ElfRegisterEventSourceW ElfReportEventW
+// @exports GetEventLogInformation GetNumberOfEventLogRecords GetOldestEventLogRecord
+// @exports NotifyChangeEventLog OpenEventLogA OpenEventLogW ReadEventLogA ReadEventLogW
+// @exports RegisterEventSourceA RegisterEventSourceW ReportEventA ReportEventW
+pub use self::eventlog::{
+    ClearEventLogA, ClearEventLogW, CloseEventLog, DeregisterEventSource, ElfDeregisterEventSource,
+    ElfRegisterEventSourceW, ElfReportEventW, GetEventLogInformation,
+    GetNumberOfEventLogRecords, GetOldestEventLogRecord, NotifyChangeEventLog, OpenEventLogA,
+    OpenEventLogW, ReadEventLogA, ReadEventLogW, RegisterEventSourceA, RegisterEventSourceW,
+    ReportEventA, ReportEventW,
+};
+
+#[path = "advapi32/etw.rs"]
+mod etw;
+// @exports CloseTrace ControlTraceA ControlTraceW EnableTrace EnableTraceEx EnableTraceEx2
+// @exports EnumerateTraceGuids EnumerateTraceGuidsEx EventActivityIdControl EventEnabled
+// @exports EventProviderEnabled EventRegister EventSetInformation EventUnregister EventWriteEx
+// @exports EventWriteString EventWriteTransfer FlushTraceA FlushTraceW OpenTraceA OpenTraceW
+// @exports ProcessTrace QueryAllTracesA QueryAllTracesW QueryTraceA QueryTraceW StartTraceA
+// @exports StartTraceW StopTraceA StopTraceW TraceSetInformation UpdateTraceA UpdateTraceW
+pub use self::etw::{
+    CloseTrace, ControlTraceA, ControlTraceW, EnableTrace, EnableTraceEx, EnableTraceEx2,
+    EnumerateTraceGuids, EnumerateTraceGuidsEx, EventActivityIdControl, EventEnabled,
+    EventProviderEnabled, EventRegister, EventSetInformation, EventUnregister, EventWriteEx,
+    EventWriteString, EventWriteTransfer, FlushTraceA, FlushTraceW, OpenTraceA, OpenTraceW,
+    ProcessTrace, QueryAllTracesA, QueryAllTracesW, QueryTraceA, QueryTraceW, StartTraceA,
+    StartTraceW, StopTraceA, StopTraceW, TraceSetInformation, UpdateTraceA, UpdateTraceW,
+};
+
+// @exports GetTraceEnableFlags GetTraceEnableLevel GetTraceLoggerHandle RegisterTraceGuidsA
+// @exports TraceEvent TraceEventInstance TraceMessage TraceMessageVa
+pub use self::etw::classic::{
+    GetTraceEnableFlags, GetTraceEnableLevel, GetTraceLoggerHandle, RegisterTraceGuidsA,
+    TraceEvent, TraceEventInstance, TraceMessage, TraceMessageVa,
+};
+pub(crate) use self::etw::classic::{classic_register, classic_register_host, classic_unregister};
+
+#[path = "advapi32/sddl.rs"]
+mod sddl;
+// @exports ConvertSecurityDescriptorToStringSecurityDescriptorA
+// @exports ConvertSecurityDescriptorToStringSecurityDescriptorW
+// @exports ConvertStringSecurityDescriptorToSecurityDescriptorA
+// @exports ConvertStringSecurityDescriptorToSecurityDescriptorW
+pub use self::sddl::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorA,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorA,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW,
+};
+
+#[path = "advapi32/hardware.rs"]
+mod hardware;
+pub(crate) use self::hardware::{current_hw_profile_id, hardware_profile_name};
+// @exports GetCurrentHwProfileA GetCurrentHwProfileW
+pub use self::hardware::{
+    GetCurrentHwProfileA, GetCurrentHwProfileW,
+};
+
+#[path = "advapi32/service_query.rs"]
+mod service_query;
+// @exports EnumDependentServicesA EnumDependentServicesW EnumServiceGroupW
+// @exports EnumServicesStatusA EnumServicesStatusExA
+// @exports EnumServicesStatusExW EnumServicesStatusW GetServiceDisplayNameA GetServiceDisplayNameW
+// @exports GetServiceKeyNameA GetServiceKeyNameW QueryServiceConfig2A QueryServiceConfig2W
+// @exports QueryServiceConfigA QueryServiceConfigW LockServiceDatabase UnlockServiceDatabase
+// @exports QueryServiceLockStatusA QueryServiceLockStatusW
+pub use self::service_query::{
+    EnumDependentServicesA, EnumDependentServicesW, EnumServiceGroupW, EnumServicesStatusA,
+    EnumServicesStatusExA, EnumServicesStatusExW, EnumServicesStatusW, GetServiceDisplayNameA,
+    GetServiceDisplayNameW, GetServiceKeyNameA, GetServiceKeyNameW, LockServiceDatabase,
+    QueryServiceConfig2A, QueryServiceConfig2W, QueryServiceConfigA, QueryServiceConfigW,
+    QueryServiceLockStatusA, QueryServiceLockStatusW, UnlockServiceDatabase,
+};
+
+#[path = "advapi32/policy.rs"]
+mod policy;
+// @exports LsaClose LsaEnumeratePrivileges LsaFreeMemory LsaLookupNames LsaLookupNames2
+// @exports LsaLookupPrivilegeDisplayName
+// @exports LsaLookupPrivilegeName LsaLookupSids LsaOpenPolicy
+pub use self::policy::{
+    LsaClose, LsaEnumeratePrivileges, LsaFreeMemory, LsaLookupNames, LsaLookupNames2,
+    LsaLookupPrivilegeDisplayName,
+    LsaLookupPrivilegeName, LsaLookupSids, LsaOpenPolicy,
+};
+
+#[path = "advapi32/private_object.rs"]
+pub(crate) mod private_object;
+// @exports ConvertToAutoInheritPrivateObjectSecurity CreatePrivateObjectSecurity
+// @exports CreatePrivateObjectSecurityEx CreatePrivateObjectSecurityWithMultipleInheritance
+// @exports DestroyPrivateObjectSecurity SetPrivateObjectSecurity SetPrivateObjectSecurityEx
+pub use self::private_object::{
+    ConvertToAutoInheritPrivateObjectSecurity, CreatePrivateObjectSecurity,
+    CreatePrivateObjectSecurityEx, CreatePrivateObjectSecurityWithMultipleInheritance,
+    DestroyPrivateObjectSecurity, SetPrivateObjectSecurity, SetPrivateObjectSecurityEx,
+};
+
+#[path = "advapi32/access.rs"]
+mod access;
+pub(crate) use self::access::{access_check, privilege_check};
+// @exports AccessCheck AccessCheckByType
+pub use self::access::{
+    AccessCheck, AccessCheckByType,
+};
+
+#[path = "advapi32/encryption_status.rs"]
+mod encryption_status;
+// @exports FileEncryptionStatusA FileEncryptionStatusW
+pub use self::encryption_status::{
+    FileEncryptionStatusA, FileEncryptionStatusW,
+};
+
+#[path = "advapi32/service_notify.rs"]
+mod service_notify;
+// @exports NotifyServiceStatusChangeW
+pub use self::service_notify::{
+    NotifyServiceStatusChangeW,
+};
+
+// Wine 12 dlls/advapi32/advapi32.spec forwards only these spellings to
+// the providers below. Share their Win64 entry points and registration
+// state, including classic trace handles created through NTDLL.
+// @exports EventWrite RegisterTraceGuidsW UnregisterTraceGuids
+pub use crate::ntdll::{
+    EtwEventWrite as EventWrite, EtwRegisterTraceGuidsW as RegisterTraceGuidsW,
+    EtwUnregisterTraceGuids as UnregisterTraceGuids,
+};
+// @exports SystemFunction003 SystemFunction006 SystemFunction007 SystemFunction008 SystemFunction009
+pub use crate::misc::cryptbase::SystemFunction003;
+pub use crate::misc::cryptsp::{SystemFunction006, SystemFunction007, SystemFunction008, SystemFunction009};
 
 pub static EXPORTS: &[crate::Export] = include!(concat!(env!("OUT_DIR"), "/advapi32_exports.rs"));
 
@@ -67,104 +298,15 @@ fn err<T>(e: u32, v: T) -> T {
     v
 }
 
+// Wine 12.0-rc2 imports the first entry from kernelbase and forwards the
+// second to kernel32. All three DLLs read the guest registry's same DST data.
+// @exports EnumDynamicTimeZoneInformation GetDynamicTimeZoneInformationEffectiveYears
+pub use crate::misc::kernelbase::EnumDynamicTimeZoneInformation;
+pub use crate::kernel32::time::GetDynamicTimeZoneInformationEffectiveYears;
+
 /// The Win32 wrapper widens the native BOOLEAN result to BOOL.
 pub unsafe extern "win64" fn IsTextUnicode(data: *const c_void, bytes: i32, tests: *mut i32) -> BOOL {
     crate::ntdll::RtlIsTextUnicode(data, bytes, tests) as BOOL
-}
-
-// ------------------------------------------------------------------- ETW
-
-static NEXT_REG: AtomicU64 = AtomicU64::new(1);
-
-/// `EventRegister(provider_guid, enable_cb, ctx, *REGHANDLE)`. The enable
-/// callback is never invoked because no session exists.
-pub unsafe extern "win64" fn EventRegister(guid: *const u8, _cb: *const c_void, _ctx: *mut c_void, handle: *mut u64) -> u32 {
-    if handle.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let h = NEXT_REG.fetch_add(1, Ordering::Relaxed);
-    *handle = h;
-    if !guid.is_null() {
-        log::debug!("EventRegister({}) -> {h} (no ETW sessions; events are dropped)", crate::misc::guid_string(guid));
-    }
-    ERROR_SUCCESS
-}
-
-pub unsafe extern "win64" fn EventUnregister(_h: u64) -> u32 {
-    ERROR_SUCCESS
-}
-
-/// Provider traits / decode guid: accepted, nothing consumes them.
-pub unsafe extern "win64" fn EventSetInformation(_h: u64, _class: u32, _info: *const c_void, _len: u32) -> u32 {
-    ERROR_SUCCESS
-}
-
-/// No session is listening, so the event is dropped (Windows behaves the
-/// same and returns ERROR_SUCCESS).
-pub unsafe extern "win64" fn EventWriteTransfer(_h: u64, _desc: *const c_void, _act: *const u8, _rel: *const u8, _n: u32, _data: *const c_void) -> u32 {
-    ERROR_SUCCESS
-}
-
-/// No ETW trace sessions are enabled on Apple platforms, so every event is disabled.
-pub unsafe extern "win64" fn EventEnabled(_reg_handle: u64, _event_descriptor: *const c_void) -> u8 {
-    0
-}
-
-/// Extended ETW write: validates handle/descriptor arguments and drops the event
-/// with `ERROR_SUCCESS` because no ETW trace session is enabled.
-pub unsafe extern "win64" fn EventWriteEx(
-    reg_handle: u64,
-    event_descriptor: *const c_void,
-    _filter: u64,
-    _flags: u32,
-    _activity_id: *const u8,
-    _related_activity_id: *const u8,
-    user_data_count: u32,
-    user_data: *const c_void,
-) -> u32 {
-    if reg_handle == 0 {
-        return ERROR_INVALID_HANDLE;
-    }
-    if event_descriptor.is_null()
-        || user_data_count > 128
-        || (user_data_count > 0 && user_data.is_null())
-    {
-        return ERROR_INVALID_PARAMETER;
-    }
-    ERROR_SUCCESS
-}
-
-// ------------------------------------------------------------- event log
-
-pub unsafe extern "win64" fn RegisterEventSourceW(_server: LPCWSTR, source: LPCWSTR) -> HANDLE {
-    let name: &'static str = Box::leak(crate::strings::from_wide_opt(source).unwrap_or_default().into_boxed_str());
-    handles::insert(Arc::new(handles::Opaque(name)))
-}
-
-pub unsafe extern "win64" fn DeregisterEventSource(h: HANDLE) -> BOOL {
-    if handles::close(h) {
-        TRUE
-    } else {
-        err(ERROR_INVALID_HANDLE, FALSE)
-    }
-}
-
-/// Logged through `log` (target `eventlog`).
-pub unsafe extern "win64" fn ReportEventW(h: HANDLE, ty: u16, cat: u16, id: u32, _sid: *mut c_void, n: u16, _data_len: u32, strings: *const LPCWSTR, _data: *mut c_void) -> BOOL {
-    let src = handles::get(h).map(|o| o.type_name()).unwrap_or("?");
-    let mut msg = String::new();
-    if !strings.is_null() {
-        for i in 0..n as usize {
-            if let Some(s) = crate::strings::from_wide_opt(*strings.add(i)) {
-                if !msg.is_empty() {
-                    msg.push_str(" | ");
-                }
-                msg.push_str(&s);
-            }
-        }
-    }
-    log::info!(target: "eventlog", "[{src}] type={ty:#x} cat={cat} id={id:#x}: {msg}");
-    TRUE
 }
 
 // -------------------------------------------------------------- registry
@@ -270,6 +412,7 @@ struct Registry {
     keys: std::collections::BTreeMap<String, std::collections::BTreeMap<String, RegValue>>,
     /// Original-case leaf key name keyed by lowercased full registry path.
     key_names: std::collections::BTreeMap<String, String>,
+    metadata: std::collections::BTreeMap<String, registry_info::Metadata>,
     watchers: Vec<RegWatcher>,
     open_paths: std::collections::BTreeMap<String, std::sync::Weak<RegPath>>,
 }
@@ -352,9 +495,22 @@ impl Registry {
         let mut reg = Self {
             keys,
             key_names: std::collections::BTreeMap::new(),
+            metadata: std::collections::BTreeMap::new(),
             watchers: Vec::new(),
             open_paths: std::collections::BTreeMap::new(),
         };
+        // Wine 12.0-rc2 dlls/msi/msiserver.idl, coclass MsiInstaller.
+        // The built-in COM class has a single unversioned ProgID.
+        reg.seed_sz(
+            r"HKCR\WindowsInstaller.Installer\CLSID",
+            "",
+            "{000C1090-0000-0000-C000-000000000046}",
+        );
+        reg.seed_sz(
+            r"HKCR\CLSID\{000C1090-0000-0000-C000-000000000046}\ProgID",
+            "",
+            "WindowsInstaller.Installer",
+        );
         // Pre-populate standard .NET Framework 4.8 & .NET 8.0 keys so games, launchers,
         // and installers checking for .NET prerequisites succeed automatically.
         for sub in [
@@ -504,7 +660,16 @@ impl Registry {
             gpu_dev_id
         );
         let disp_class = "hklm\\system\\currentcontrolset\\control\\class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+        // Class metadata from Wine 12.0-rc2 loader/wine.inf.in [ControlClass],
+        // Copyright 2004 Chris Morgan, Brian Vincent, Alexandre Julliard
+        // (LGPL-2.1-or-later). A class registration creates no device.
         reg.seed_sz(disp_class, "Class", "Display");
+        reg.seed_sz(disp_class, "", "Display adapters");
+        // CM_CRP_DEVTYPE, Wine 12 dlls/cfgmgr32/tests/cfgmgr32.c.
+        reg.seed_dword(disp_class, "DevType", 0x23); // FILE_DEVICE_VIDEO
+        let hid_class = r"hklm\system\currentcontrolset\control\class\{745a17a0-74d3-11d0-b6fe-00a0c90f57da}";
+        reg.seed_sz(hid_class, "Class", "HIDClass");
+        reg.seed_sz(hid_class, "", "Human Interface Devices");
         let disp_adapter = format!("{disp_class}\\0000");
         reg.seed_sz(&disp_adapter, "DriverVersion", crate::dxgi::adapter::UMD_DRIVER_VERSION_STR);
         reg.seed_sz(&disp_adapter, "DriverDate", crate::dxgi::adapter::UMD_DRIVER_DATE_STR);
@@ -528,6 +693,19 @@ impl Registry {
         reg.seed_sz(kbd_us, "Layout File", "KBDUS.DLL");
         reg.seed_sz(kbd_us, "Layout Text", "US");
         reg.seed_sz(kbd_us, "Layout Display Name", "US");
+
+        // Seed the same guest-visible time zone data used by the time APIs.
+        // Explicit application overrides are loaded afterwards.
+        crate::kernel32::time::for_each_zone_value(|path, name, ty, data| {
+            let key = path.to_ascii_lowercase();
+            if !reg.keys.contains_key(&key) {
+                reg.ensure_hierarchy(path);
+            }
+            reg.keys.entry(key).or_default().insert(
+                name.to_ascii_lowercase(),
+                RegValue { name: name.to_owned(), ty, data: data.to_vec() },
+            );
+        });
 
         // Automatically load any Steam post-install registry manifest (`steam_registry.tsv`
         // or `AW2_REGISTRY_TSV`) generated from `installscript.vdf`.
@@ -663,10 +841,14 @@ fn resolve_key_path(h: HANDLE) -> Result<String, u32> {
 // Open handles retain their requested access. Predefined roots, GENERIC_ALL
 // and MAXIMUM_ALLOWED are unrestricted in this process-local registry.
 fn resolve_key_with_access(h: HANDLE, required: u32) -> Result<String, u32> {
-    if let Some(root) = predefined_name(h) {
-        return Ok(root.to_ascii_lowercase());
-    }
-    let key = handles::get_as::<RegKey>(h).ok_or(ERROR_INVALID_HANDLE)?;
+    let key = if let Some(root) = predefined_name(h) {
+        match registry_extra::overridden_key(h) {
+            Some(key) => key,
+            None => return Ok(root.to_ascii_lowercase()),
+        }
+    } else {
+        handles::get_as::<RegKey>(h).ok_or(ERROR_INVALID_HANDLE)?
+    };
     let path = key.path.read().unwrap().clone().ok_or(ERROR_KEY_DELETED)?;
     let mut access = key.access;
     if access & (0x1000_0000 | 0x0200_0000) != 0 {
@@ -736,7 +918,7 @@ pub unsafe extern "win64" fn RegOpenKeyExA(key: HANDLE, sub: LPCSTR, opts: u32, 
     RegOpenKeyExW(key, w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()), opts, sam, out)
 }
 
-pub unsafe extern "win64" fn RegCreateKeyExW(key: HANDLE, sub: LPCWSTR, _r: u32, _class: LPWSTR, _opts: u32, sam: u32, _sa: *mut c_void, out: *mut HANDLE, disp: *mut u32) -> u32 {
+pub unsafe extern "win64" fn RegCreateKeyExW(key: HANDLE, sub: LPCWSTR, _r: u32, class: LPWSTR, _opts: u32, sam: u32, _sa: *mut c_void, out: *mut HANDLE, disp: *mut u32) -> u32 {
     if out.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
@@ -749,6 +931,10 @@ pub unsafe extern "win64" fn RegCreateKeyExW(key: HANDLE, sub: LPCWSTR, _r: u32,
         Err(error) => return error,
     };
     let sub_str = crate::strings::from_wide_opt(sub).unwrap_or_default();
+    let class = crate::strings::from_wide_opt(class).unwrap_or_default();
+    if class.encode_utf16().count() > (u16::MAX / 2) as usize {
+        return ERROR_INVALID_PARAMETER;
+    }
     let mut cur = base;
     let mut created_parents: Vec<String> = Vec::new();
     let mut reg = registry().lock().unwrap();
@@ -762,10 +948,15 @@ pub unsafe extern "win64" fn RegCreateKeyExW(key: HANDLE, sub: LPCWSTR, _r: u32,
         cur.push_str(&seg.to_ascii_lowercase());
         existed = reg.keys.contains_key(&cur);
         if !existed {
+            reg.record_write(&parent);
             created_parents.push(parent);
             reg.keys.insert(cur.clone(), std::collections::BTreeMap::new());
             reg.key_names.insert(cur.clone(), seg.to_string());
+            reg.record_write(&cur);
         }
+    }
+    if !existed && !class.is_empty() {
+        reg.metadata.entry(cur.clone()).or_default().class = class;
     }
     // Match the observed parent path of every newly created key (including intermediates)
     // in a single pass under the registry lock so each one-shot watcher fires at most once,
@@ -1234,6 +1425,7 @@ pub unsafe extern "win64" fn RegSetValueExW(key: HANDLE, name: LPCWSTR, _r: u32,
         return ERROR_KEY_DELETED;
     };
     vals.insert(name_str.to_ascii_lowercase(), RegValue { name: name_str.clone(), ty, data: bytes });
+    reg.record_write(&path);
     let fired = reg.take_triggered(&[&path], REG_NOTIFY_CHANGE_LAST_SET);
     drop(reg);
     signal_reg_events(fired);
@@ -1252,6 +1444,8 @@ pub unsafe extern "win64" fn RegNotifyChangeKeyValue(
     event: HANDLE,
     async_flag: BOOL,
 ) -> u32 {
+    // A root remap retires the previous watcher set under the same lock.
+    let mut reg = registry().lock().unwrap();
     let path = match resolve_key_path(key) {
         Ok(path) => path,
         Err(error) => return error,
@@ -1265,34 +1459,26 @@ pub unsafe extern "win64" fn RegNotifyChangeKeyValue(
     if notify_bits == 0 || (filter & !valid_mask) != 0 {
         return ERROR_INVALID_PARAMETER;
     }
-    if async_flag != 0 {
+    let ev = if async_flag != 0 {
         let Some(ev) = handles::get_as::<handles::Event>(event) else {
             return ERROR_INVALID_PARAMETER;
         };
-        let mut reg = registry().lock().unwrap();
-        reg.watchers.push(RegWatcher {
-            key_handle: key as usize,
-            path,
-            watch_subtree: watch_subtree != 0,
-            filter: notify_bits,
-            event: ev,
-        });
-        return ERROR_SUCCESS;
+        ev
+    } else {
+        Arc::new(handles::Event::new(true, false, None))
+    };
+    reg.watchers.push(RegWatcher {
+        key_handle: key as usize,
+        path,
+        watch_subtree: watch_subtree != 0,
+        filter: notify_bits,
+        event: Arc::clone(&ev),
+    });
+    drop(reg);
+    if async_flag == 0 {
+        let obj: Arc<dyn handles::KObject> = ev;
+        let _ = handles::wait_for(&[obj], false, INFINITE, false);
     }
-    // Synchronous mode: register a one-shot internal event and wait until signaled by a matching mutation or RegCloseKey.
-    let ev = Arc::new(handles::Event::new(true, false, None));
-    {
-        let mut reg = registry().lock().unwrap();
-        reg.watchers.push(RegWatcher {
-            key_handle: key as usize,
-            path,
-            watch_subtree: watch_subtree != 0,
-            filter: notify_bits,
-            event: Arc::clone(&ev),
-        });
-    }
-    let obj: Arc<dyn handles::KObject> = ev;
-    let _ = handles::wait_for(&[obj], false, INFINITE, false);
     ERROR_SUCCESS
 }
 
@@ -1323,7 +1509,9 @@ pub unsafe extern "win64" fn RegDeleteKeyExW(key: HANDLE, sub: LPCWSTR, _sam: u3
     reg.retire_key(&full);
     reg.keys.remove(&full);
     reg.key_names.remove(&full);
+    reg.metadata.remove(&full);
     let fired = if let Some(parent) = parent_reg_path(&full) {
+        reg.record_write(parent);
         reg.take_triggered(&[&full, parent], REG_NOTIFY_CHANGE_NAME)
     } else {
         reg.take_triggered(&[&full], REG_NOTIFY_CHANGE_NAME)
@@ -1363,11 +1551,17 @@ pub unsafe extern "win64" fn RegDeleteTreeW(key: HANDLE, sub: LPCWSTR) -> u32 {
     }
     reg.keys.retain(|k, _| !k.starts_with(&prefix));
     reg.key_names.retain(|k, _| !k.starts_with(&prefix));
+    reg.metadata.retain(|k, _| !k.starts_with(&prefix));
     if !sub_str.is_empty() {
         reg.keys.remove(&full);
         reg.key_names.remove(&full);
+        reg.metadata.remove(&full);
+        if let Some(parent) = parent_reg_path(&full) {
+            reg.record_write(parent);
+        }
     } else if let Some(vals) = reg.keys.get_mut(&full) {
         vals.clear();
+        reg.record_write(&full);
     }
     let fired = if let Some(parent) = parent_reg_path(&full) {
         reg.take_triggered(&[&full, parent], REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET)
@@ -1409,70 +1603,56 @@ fn direct_subkeys(reg: &Registry, path: &str) -> Vec<String> {
     subkeys
 }
 
+fn configured_hive(machine: bool) -> HANDLE {
+    if machine { 0x8000_0002usize as HANDLE } else { 0x8000_0001usize as HANDLE }
+}
+
+/// Read a guest DWORD without expanding the value or coercing another type.
+pub(crate) fn registry_dword(machine: bool, sub: &str, field: &str) -> Result<Option<u32>, u32> {
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let root = resolve_key_with_access(configured_hive(machine), 1 /* KEY_QUERY_VALUE */)?;
+    let key = join_reg_path(&root, sub);
+    let Some(value) = reg.keys.get(&key).and_then(|values| values.get(&field.to_ascii_lowercase())) else {
+        return Ok(None);
+    };
+    if value.ty != REG_DWORD || value.data.len() != 4 {
+        return Err(crate::types::err::ERROR_INVALID_DATA);
+    }
+    Ok(Some(u32::from_le_bytes(value.data.as_slice().try_into().unwrap())))
+}
+
+/// Snapshot a guest REG_MULTI_SZ under the selected HKLM/HKCU view. The
+/// consumer interprets terminators and empty entries according to its API.
+pub(crate) fn registry_multi_string(machine: bool, sub: &str, field: &str) -> Result<Option<Vec<u16>>, u32> {
+    const KEY_QUERY_VALUE: u32 = 1;
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let root = resolve_key_with_access(configured_hive(machine), KEY_QUERY_VALUE)?;
+    let key = join_reg_path(&root, sub);
+    let Some(value) = reg.keys.get(&key).and_then(|values| values.get(&field.to_ascii_lowercase())) else {
+        return Ok(None);
+    };
+    if value.ty != REG_MULTI_SZ || value.data.len() & 1 != 0 {
+        return Err(crate::types::err::ERROR_INVALID_DATA);
+    }
+    Ok(Some(value.data.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()))
+}
+
+/// Snapshot only direct store names. Keep the predefined hive resolution
+/// and traversal together so that a concurrent remap cannot mix namespaces.
+pub(crate) fn system_certificate_store_names(machine: bool) -> Result<Vec<String>, u32> {
+    const KEY_ENUMERATE_SUB_KEYS: u32 = 8;
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let root = resolve_key_with_access(configured_hive(machine), KEY_ENUMERATE_SUB_KEYS)?;
+    let path = join_reg_path(&root, r"Software\Microsoft\SystemCertificates");
+    Ok(direct_subkeys(&reg, &path))
+}
+
 pub unsafe extern "win64" fn RegEnumKeyExW(key: HANDLE, idx: u32, name: LPWSTR, cch: *mut u32, _r: *mut u32, class: LPWSTR, ccls: *mut u32, ft: *mut u64) -> u32 {
-    let path = match resolve_key_path(key) {
-        Ok(path) => path,
-        Err(error) => return error,
-    };
-    if cch.is_null() || name.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let reg = registry().lock().unwrap();
-    let subkeys = direct_subkeys(&reg, &path);
-    let Some(sub) = subkeys.get(idx as usize) else {
-        return ERROR_NO_MORE_ITEMS;
-    };
-    let wide: Vec<u16> = sub.encode_utf16().collect();
-    let cap = std::ptr::read_unaligned(cch) as usize;
-    if cap <= wide.len() {
-        return ERROR_MORE_DATA;
-    }
-    std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), name.cast::<u8>(), wide.len() * 2);
-    std::ptr::write_unaligned(name.add(wide.len()), 0);
-    std::ptr::write_unaligned(cch, wide.len() as u32);
-    if !ccls.is_null() {
-        if !class.is_null() && std::ptr::read_unaligned(ccls) > 0 {
-            std::ptr::write_unaligned(class, 0);
-        }
-        std::ptr::write_unaligned(ccls, 0);
-    }
-    if !ft.is_null() {
-        std::ptr::write_unaligned(ft, 0);
-    }
-    ERROR_SUCCESS
+    registry_info::enumerate(key, idx, true, name.cast(), cch, class.cast(), ccls, ft)
 }
 
 pub unsafe extern "win64" fn RegEnumKeyExA(key: HANDLE, idx: u32, name: LPSTR, cch: *mut u32, _r: *mut u32, class: LPSTR, ccls: *mut u32, ft: *mut u64) -> u32 {
-    let path = match resolve_key_path(key) {
-        Ok(path) => path,
-        Err(error) => return error,
-    };
-    if cch.is_null() || name.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let reg = registry().lock().unwrap();
-    let subkeys = direct_subkeys(&reg, &path);
-    let Some(sub) = subkeys.get(idx as usize) else {
-        return ERROR_NO_MORE_ITEMS;
-    };
-    let bytes = sub.as_bytes();
-    let cap = std::ptr::read_unaligned(cch) as usize;
-    if cap <= bytes.len() {
-        return ERROR_MORE_DATA;
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), name, bytes.len());
-    *name.add(bytes.len()) = 0;
-    std::ptr::write_unaligned(cch, bytes.len() as u32);
-    if !ccls.is_null() {
-        if !class.is_null() && std::ptr::read_unaligned(ccls) > 0 {
-            *class = 0;
-        }
-        std::ptr::write_unaligned(ccls, 0);
-    }
-    if !ft.is_null() {
-        std::ptr::write_unaligned(ft, 0);
-    }
-    ERROR_SUCCESS
+    registry_info::enumerate(key, idx, false, name.cast(), cch, class.cast(), ccls, ft)
 }
 
 pub unsafe extern "win64" fn RegEnumValueW(
@@ -1592,45 +1772,10 @@ pub unsafe extern "win64" fn RegQueryInfoKeyW(
     sec_desc: *mut u32,
     ft: *mut u64,
 ) -> u32 {
-    if !class.is_null() && ccls.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let path = match resolve_key_path(key) {
-        Ok(path) => path,
-        Err(error) => return error,
-    };
-    let reg = registry().lock().unwrap();
-    let Some(vals) = reg.keys.get(&path) else {
-        return ERROR_FILE_NOT_FOUND;
-    };
-    let subs = direct_subkeys(&reg, &path);
-    if !class.is_null() && ccls.read_unaligned() > 0 {
-        class.write_unaligned(0);
-    }
-    for p in [ccls, max_class, sec_desc] {
-        if !p.is_null() {
-            p.write_unaligned(0);
-        }
-    }
-    if !subkeys.is_null() {
-        subkeys.write_unaligned(subs.len() as u32);
-    }
-    if !max_subkey.is_null() {
-        max_subkey.write_unaligned(subs.iter().map(|s| s.encode_utf16().count() as u32).max().unwrap_or(0));
-    }
-    if !values.is_null() {
-        values.write_unaligned(vals.len() as u32);
-    }
-    if !max_value_name.is_null() {
-        max_value_name.write_unaligned(vals.values().map(|v| v.name.encode_utf16().count() as u32).max().unwrap_or(0));
-    }
-    if !max_value_len.is_null() {
-        max_value_len.write_unaligned(vals.values().map(|v| v.data.len() as u32).max().unwrap_or(0));
-    }
-    if !ft.is_null() {
-        ft.write_unaligned(0);
-    }
-    ERROR_SUCCESS
+    registry_info::query(
+        key, true, class.cast(), ccls, subkeys, max_subkey, max_class, values,
+        max_value_name, max_value_len, sec_desc, ft,
+    )
 }
 
 // ------------------------------------------------------- tokens / privs
@@ -1652,6 +1797,7 @@ const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
 const SE_PRIVILEGE_ENABLED_BY_DEFAULT: u32 = 0x0000_0001;
 const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
 const TOKEN_MANDATORY_POLICY_NO_WRITE_UP: u32 = 1;
+const TOKEN_DEFAULT_DACL: [u8; 8] = [ACL_REVISION, 0, 8, 0, 0, 0, 0, 0];
 
 struct TokenObj {
     token_type: u32,
@@ -1814,7 +1960,20 @@ fn token_is_elevated() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-fn token_user_sid() -> Vec<u8> {
+// SetSystemTime and SetLocalTime require the calling process to hold
+// SeSystemtimePrivilege, even when disabled. Both temporary activation
+// and clock updates are outside the guest runtime.
+pub(crate) fn has_systemtime_privilege() -> bool {
+    token_default_privileges().iter().any(|&(luid, _)| luid == 12)
+}
+
+// RtlNewInstanceSecurityObject compares the same ModifiedId returned by
+// GetTokenInformation(TokenStatistics). Query access is required in both.
+pub(crate) fn token_modified_id(token: HANDLE) -> Result<u64, u32> {
+    TokenObj::resolve(token, 0x0008).map(|tok| tok.modified_id)
+}
+
+pub(crate) fn token_user_sid() -> Vec<u8> {
     // S-1-5-1000 (consistent with existing TokenUser SID layout)
     build_sid(5, &[1000])
 }
@@ -1906,19 +2065,15 @@ pub unsafe extern "win64" fn AllocateLocallyUniqueId(luid: *mut u64) -> BOOL {
     if luid.is_null() {
         return err(ERROR_INVALID_PARAMETER, FALSE);
     }
-    *luid = NEXT_LUID.fetch_add(1, Ordering::Relaxed);
+    luid.write_unaligned(NEXT_LUID.fetch_add(1, Ordering::Relaxed));
     TRUE
 }
 
-pub unsafe extern "win64" fn PrivilegeCheck(token: HANDLE, _privs: *mut c_void, result: *mut BOOL) -> BOOL {
-    if let Err(e) = TokenObj::resolve(token, 0x0008) {
-        return err(e, FALSE);
+pub unsafe extern "win64" fn PrivilegeCheck(token: HANDLE, privs: *mut c_void, result: *mut BOOL) -> BOOL {
+    match privilege_check(token, privs.cast(), result.cast(), true) {
+        Ok(()) => TRUE,
+        Err(code) => err(code, FALSE),
     }
-    if result.is_null() {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    *result = FALSE;
-    TRUE
 }
 
 pub unsafe extern "win64" fn OpenProcessToken(process: HANDLE, access: u32, out: *mut HANDLE) -> BOOL {
@@ -2110,8 +2265,7 @@ pub unsafe extern "win64" fn GetTokenInformation(
             }
             std::ptr::write_bytes(buf, 0, need as usize);
             let acl = buf.add(8);
-            *acl = 2; // ACL_REVISION
-            std::ptr::write_unaligned(acl.add(2) as *mut u16, 8); // AclSize
+            std::ptr::copy_nonoverlapping(TOKEN_DEFAULT_DACL.as_ptr(), acl, TOKEN_DEFAULT_DACL.len());
             std::ptr::write_unaligned(buf as *mut usize, acl as usize);
             TRUE
         }
@@ -2497,25 +2651,18 @@ const PRIVILEGES: &[(&str, u32)] = &[
     ("SeChangeNotifyPrivilege", 23),
     ("SeRemoteShutdownPrivilege", 24),
     ("SeUndockPrivilege", 25),
+    ("SeSyncAgentPrivilege", 26),
+    ("SeEnableDelegationPrivilege", 27),
     ("SeManageVolumePrivilege", 28),
     ("SeImpersonatePrivilege", 29),
     ("SeCreateGlobalPrivilege", 30),
+    ("SeTrustedCredManAccessPrivilege", 31),
+    ("SeRelabelPrivilege", 32),
     ("SeIncreaseWorkingSetPrivilege", 33),
     ("SeTimeZonePrivilege", 34),
     ("SeCreateSymbolicLinkPrivilege", 35),
+    ("SeDelegateSessionUserImpersonatePrivilege", 36),
 ];
-
-pub unsafe extern "win64" fn LookupPrivilegeValueA(_system: LPCSTR, name: LPCSTR, luid: *mut u64) -> BOOL {
-    let n = crate::strings::from_ansi_opt(name).unwrap_or_default();
-    match PRIVILEGES.iter().find(|(p, _)| p.eq_ignore_ascii_case(&n)) {
-        Some((_, v)) if !luid.is_null() => {
-            *luid = *v as u64;
-            TRUE
-        }
-        Some(_) => err(ERROR_INVALID_PARAMETER, FALSE),
-        None => err(ERROR_NO_SUCH_PRIVILEGE, FALSE),
-    }
-}
 
 /// The token holds no adjustable privileges (standard user): Windows returns
 /// TRUE with last error ERROR_NOT_ALL_ASSIGNED in that case.
@@ -2534,6 +2681,17 @@ pub unsafe extern "win64" fn AdjustTokenPrivileges(token: HANDLE, disable_all: B
     }
     log::debug!("AdjustTokenPrivileges: {} privilege(s) requested -> ERROR_NOT_ALL_ASSIGNED", *new);
     err(ERROR_NOT_ALL_ASSIGNED, TRUE)
+}
+
+// Wine 12.0-rc2 dlls/advapi32/advapi.c, Copyright 1995 Sven Verdoolaege
+// (LGPL-2.1-or-later). Use the built-in MSI resolver directly. Its optional
+// argument-offset output is not exposed by this three-parameter interface.
+pub unsafe extern "win64" fn CommandLineFromMsiDescriptor(
+    descriptor: LPCWSTR,
+    out: LPWSTR,
+    len: *mut u32,
+) -> u32 {
+    crate::misc::msi::MsiProvideComponentFromDescriptorW(descriptor, out, len, std::ptr::null_mut())
 }
 
 // ------------------------------------------------------------------ user
@@ -2575,84 +2733,6 @@ pub unsafe extern "win64" fn GetUserNameA(buf: LPSTR, size: *mut u32) -> BOOL {
     }
     crate::strings::write_ansi_trunc(&u, buf, *size as usize);
     *size = needed;
-    TRUE
-}
-
-pub unsafe extern "win64" fn InitializeSecurityDescriptor(
-    p_sec_desc: *mut u8,
-    revision: u32,
-) -> BOOL {
-    if p_sec_desc.is_null() || revision != 1 {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    std::ptr::write_bytes(p_sec_desc, 0, 40);
-    *p_sec_desc = 1;
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetSecurityDescriptorDacl(
-    p_sec_desc: *mut u8,
-    _dacl_present: BOOL,
-    _dacl: *const u8,
-    _dacl_defaulted: BOOL,
-) -> BOOL {
-    if p_sec_desc.is_null() {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetSecurityDescriptorSacl(
-    p_sec_desc: *mut u8,
-    _sacl_present: BOOL,
-    _sacl: *const u8,
-    _sacl_defaulted: BOOL,
-) -> BOOL {
-    if p_sec_desc.is_null() {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    TRUE
-}
-
-pub unsafe extern "win64" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-    sddl: LPCWSTR,
-    revision: u32,
-    out_sd: *mut *mut c_void,
-    out_size: *mut u32,
-) -> BOOL {
-    if sddl.is_null() || out_sd.is_null() || revision != 1 {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    let sd = crate::heap::alloc(40, true) as *mut u8;
-    if sd.is_null() {
-        return err(crate::types::err::ERROR_NOT_ENOUGH_MEMORY, FALSE);
-    }
-    *sd = 1; // SECURITY_DESCRIPTOR_REVISION
-    std::ptr::write_unaligned(out_sd, sd as *mut c_void);
-    if !out_size.is_null() {
-        std::ptr::write_unaligned(out_size, 40);
-    }
-    TRUE
-}
-
-pub unsafe extern "win64" fn ConvertStringSecurityDescriptorToSecurityDescriptorA(
-    sddl: LPCSTR,
-    revision: u32,
-    out_sd: *mut *mut c_void,
-    out_size: *mut u32,
-) -> BOOL {
-    if sddl.is_null() || out_sd.is_null() || revision != 1 {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    let sd = crate::heap::alloc(40, true) as *mut u8;
-    if sd.is_null() {
-        return err(crate::types::err::ERROR_NOT_ENOUGH_MEMORY, FALSE);
-    }
-    *sd = 1;
-    std::ptr::write_unaligned(out_sd, sd as *mut c_void);
-    if !out_size.is_null() {
-        std::ptr::write_unaligned(out_size, 40);
-    }
     TRUE
 }
 
@@ -2775,12 +2855,13 @@ fn resolve_account_name_to_sid(name: &str) -> Result<Vec<u8>, u32> {
     if let Some(sid) = parse_string_sid(trimmed) {
         return Ok(sid);
     }
+    if let Some((sid, _, _)) = names::known_account(trimmed) {
+        return Ok(sid);
+    }
+    // Never accept a mismatched qualified domain just because the unqualified
+    // name or SDDL alias would be recognized.
     let upper = trimmed.to_ascii_uppercase();
-    let short = upper
-        .strip_prefix("NT AUTHORITY\\")
-        .or_else(|| upper.strip_prefix("BUILTIN\\"))
-        .or_else(|| upper.strip_prefix(".\\"))
-        .unwrap_or(upper.as_str());
+    let short = upper.strip_prefix(".\\").unwrap_or(upper.as_str());
     match short {
         "EVERYONE" | "WORLD" | "WD" => Ok(build_sid(1, &[0])),
         "CURRENT_USER" => Ok(token_user_sid()),
@@ -2806,9 +2887,9 @@ fn resolve_account_name_to_sid(name: &str) -> Result<Vec<u8>, u32> {
     }
 }
 
-/// Resolves an x64 `TRUSTEE_W` (32 bytes) to binary SID bytes.
-unsafe fn resolve_trustee_w(trustee: *const u8) -> Result<Vec<u8>, u32> {
-    if trustee.is_null() {
+/// Resolve the x64 TRUSTEE_A/W layout. Only the name form requires decoding.
+unsafe fn resolve_trustee(trustee: *const u8, ansi: bool) -> Result<Vec<u8>, u32> {
+    if trustee.is_null() || crate::kernel32::memory::inaccessible(trustee as usize, 32, false).is_some() {
         return Err(ERROR_INVALID_PARAMETER);
     }
     let p_mult = std::ptr::read_unaligned(trustee as *const usize);
@@ -2819,12 +2900,24 @@ unsafe fn resolve_trustee_w(trustee: *const u8) -> Result<Vec<u8>, u32> {
     let form = std::ptr::read_unaligned(trustee.add(12) as *const u32);
     let name_or_sid = std::ptr::read_unaligned(trustee.add(24) as *const usize);
     match form {
-        TRUSTEE_IS_SID => read_sid_bytes(name_or_sid as *const u8),
+        TRUSTEE_IS_SID => {
+            let sid = name_or_sid as *const u8;
+            if crate::ntdll::RtlValidSid(sid) == 0
+                || crate::kernel32::memory::inaccessible(name_or_sid, crate::ntdll::RtlLengthSid(sid) as usize, false).is_some()
+            {
+                return Err(ERROR_INVALID_SID);
+            }
+            read_sid_bytes(sid)
+        }
         TRUSTEE_IS_NAME => {
-            if name_or_sid == 0 {
+            if !acl::readable_name(name_or_sid as *const u8, ansi) {
                 return Err(ERROR_INVALID_PARAMETER);
             }
-            let name = crate::strings::from_wide(name_or_sid as LPCWSTR);
+            let name = if ansi {
+                crate::strings::from_ansi(name_or_sid as LPCSTR)
+            } else {
+                crate::strings::from_wide(name_or_sid as LPCWSTR)
+            };
             resolve_account_name_to_sid(&name)
         }
         _ => Err(ERROR_INVALID_PARAMETER),
@@ -2854,7 +2947,10 @@ unsafe fn parse_acl_bytes(ptr: *const u8) -> Result<(u8, Vec<ParsedAce>), u32> {
     let rev = std::ptr::read_unaligned(ptr);
     let acl_size = std::ptr::read_unaligned(ptr.add(2) as *const u16) as usize;
     let ace_count = std::ptr::read_unaligned(ptr.add(4) as *const u16) as usize;
-    if (rev != ACL_REVISION && rev != ACL_REVISION_DS) || acl_size < 8 {
+    if !(ACL_REVISION..=ACL_REVISION_DS).contains(&rev)
+        || acl_size < 8
+        || ace_count > (acl_size - 8) / 4
+    {
         return Err(ERROR_INVALID_SECURITY_DESCR);
     }
     let mut aces = Vec::with_capacity(ace_count);
@@ -2867,7 +2963,7 @@ unsafe fn parse_acl_bytes(ptr: *const u8) -> Result<(u8, Vec<ParsedAce>), u32> {
         let ace_type = std::ptr::read_unaligned(ace_ptr);
         let ace_flags = std::ptr::read_unaligned(ace_ptr.add(1));
         let ace_size = std::ptr::read_unaligned(ace_ptr.add(2) as *const u16) as usize;
-        if ace_size < 4 || off + ace_size > acl_size {
+        if ace_size < 4 || ace_size % 4 != 0 || off + ace_size > acl_size {
             return Err(ERROR_INVALID_SECURITY_DESCR);
         }
         match ace_type {
@@ -2875,11 +2971,12 @@ unsafe fn parse_acl_bytes(ptr: *const u8) -> Result<(u8, Vec<ParsedAce>), u32> {
                 if ace_size < 16 {
                     return Err(ERROR_INVALID_SECURITY_DESCR);
                 }
-                let mask = std::ptr::read_unaligned(ace_ptr.add(4) as *const u32);
-                let sid = read_sid_bytes(ace_ptr.add(8))?;
-                if 8 + sid.len() > ace_size {
+                // A corrupt SID count must never make us read past this ACE.
+                if 16 + 4 * usize::from(ace_ptr.add(9).read()) > ace_size {
                     return Err(ERROR_INVALID_SECURITY_DESCR);
                 }
+                let mask = std::ptr::read_unaligned(ace_ptr.add(4) as *const u32);
+                let sid = read_sid_bytes(ace_ptr.add(8))?;
                 aces.push(ParsedAce {
                     ace_type,
                     ace_flags,
@@ -2904,133 +3001,6 @@ unsafe fn parse_acl_bytes(ptr: *const u8) -> Result<(u8, Vec<ParsedAce>), u32> {
     Ok((rev, aces))
 }
 
-unsafe fn apply_explicit_access_entries(
-    aces: &mut Vec<ParsedAce>,
-    entries: *const u8,
-    count: u32,
-    is_audit: bool,
-) -> Result<(), u32> {
-    for i in 0..(count as usize) {
-        let ea = entries.add(i * 48);
-        let perms = std::ptr::read_unaligned(ea as *const u32);
-        let mode = std::ptr::read_unaligned(ea.add(4) as *const u32);
-        let inheritance = std::ptr::read_unaligned(ea.add(8) as *const u32);
-        if mode == NOT_USED_ACCESS {
-            continue;
-        }
-        let sid = resolve_trustee_w(ea.add(16))?;
-        // Mask to explicit inheritance flags (bits 0..=3); never mark an explicit entry INHERITED_ACE (0x10).
-        let inh_flags = (inheritance & 0x0F) as u8;
-        match (is_audit, mode) {
-            (false, GRANT_ACCESS) => {
-                if let Some(existing) = aces.iter_mut().find(|a| {
-                    a.raw_body.is_none()
-                        && (a.ace_flags & INHERITED_ACE) == 0
-                        && a.ace_type == ACCESS_ALLOWED_ACE_TYPE
-                        && a.ace_flags == inh_flags
-                        && a.sid == sid
-                }) {
-                    existing.mask |= perms;
-                } else {
-                    // Canonical DACL order & SetEntriesInAclW: place new explicit allow ACEs
-                    // after explicit deny ACEs, before existing allow ACEs and all inherited ACEs.
-                    let insert_pos = aces
-                        .iter()
-                        .position(|a| (a.ace_flags & INHERITED_ACE) != 0 || !is_deny_ace_type(a.ace_type))
-                        .unwrap_or(aces.len());
-                    aces.insert(
-                        insert_pos,
-                        ParsedAce {
-                            ace_type: ACCESS_ALLOWED_ACE_TYPE,
-                            ace_flags: inh_flags,
-                            mask: perms,
-                            sid,
-                            raw_body: None,
-                        },
-                    );
-                }
-            }
-            (false, SET_ACCESS) => {
-                // Replace existing explicit ACEs for this trustee while preserving inherited ACEs;
-                // insert the new explicit allow ahead of existing allow and inherited entries.
-                aces.retain(|a| {
-                    (a.ace_flags & INHERITED_ACE) != 0 || a.raw_body.is_some() || a.sid != sid
-                });
-                let insert_pos = aces
-                    .iter()
-                    .position(|a| (a.ace_flags & INHERITED_ACE) != 0 || !is_deny_ace_type(a.ace_type))
-                    .unwrap_or(aces.len());
-                aces.insert(
-                    insert_pos,
-                    ParsedAce {
-                        ace_type: ACCESS_ALLOWED_ACE_TYPE,
-                        ace_flags: inh_flags,
-                        mask: perms,
-                        sid,
-                        raw_body: None,
-                    },
-                );
-            }
-            (false, DENY_ACCESS) => {
-                // Canonical Windows ACL order places explicit deny ACEs ahead of allow and inherited ACEs.
-                let insert_pos = aces
-                    .iter()
-                    .position(|a| (a.ace_flags & INHERITED_ACE) != 0 || !is_deny_ace_type(a.ace_type))
-                    .unwrap_or(aces.len());
-                aces.insert(
-                    insert_pos,
-                    ParsedAce {
-                        ace_type: ACCESS_DENIED_ACE_TYPE,
-                        ace_flags: inh_flags,
-                        mask: perms,
-                        sid,
-                        raw_body: None,
-                    },
-                );
-            }
-            (_, REVOKE_ACCESS) => {
-                aces.retain(|a| {
-                    (a.ace_flags & INHERITED_ACE) != 0 || a.raw_body.is_some() || a.sid != sid
-                });
-            }
-            (true, SET_AUDIT_SUCCESS) => {
-                let insert_pos = aces
-                    .iter()
-                    .position(|a| (a.ace_flags & INHERITED_ACE) != 0)
-                    .unwrap_or(aces.len());
-                aces.insert(
-                    insert_pos,
-                    ParsedAce {
-                        ace_type: SYSTEM_AUDIT_ACE_TYPE,
-                        ace_flags: inh_flags | SUCCESSFUL_ACCESS_ACE_FLAG,
-                        mask: perms,
-                        sid,
-                        raw_body: None,
-                    },
-                );
-            }
-            (true, SET_AUDIT_FAILURE) => {
-                let insert_pos = aces
-                    .iter()
-                    .position(|a| (a.ace_flags & INHERITED_ACE) != 0)
-                    .unwrap_or(aces.len());
-                aces.insert(
-                    insert_pos,
-                    ParsedAce {
-                        ace_type: SYSTEM_AUDIT_ACE_TYPE,
-                        ace_flags: inh_flags | FAILED_ACCESS_ACE_FLAG,
-                        mask: perms,
-                        sid,
-                        raw_body: None,
-                    },
-                );
-            }
-            _ => return Err(ERROR_INVALID_PARAMETER),
-        }
-    }
-    Ok(())
-}
-
 fn serialize_acl(base_rev: u8, aces: &[ParsedAce]) -> Result<Vec<u8>, u32> {
     if aces.len() > u16::MAX as usize {
         return Err(ERROR_INVALID_PARAMETER);
@@ -3051,13 +3021,10 @@ fn serialize_acl(base_rev: u8, aces: &[ParsedAce]) -> Result<Vec<u8>, u32> {
             out.push(0);
         }
         let ace_size = out.len() - start;
-        if ace_size > u16::MAX as usize {
+        if out.len() > u16::MAX as usize {
             return Err(ERROR_INVALID_PARAMETER);
         }
         out[start + 2..start + 4].copy_from_slice(&(ace_size as u16).to_le_bytes());
-    }
-    if out.len() > u16::MAX as usize {
-        return Err(ERROR_INVALID_PARAMETER);
     }
     let total_len = out.len() as u16;
     let rev = if base_rev == ACL_REVISION_DS
@@ -3065,7 +3032,7 @@ fn serialize_acl(base_rev: u8, aces: &[ParsedAce]) -> Result<Vec<u8>, u32> {
     {
         ACL_REVISION_DS
     } else {
-        ACL_REVISION
+        base_rev.max(ACL_REVISION)
     };
     out[0] = rev;
     out[1] = 0;
@@ -3073,6 +3040,24 @@ fn serialize_acl(base_rev: u8, aces: &[ParsedAce]) -> Result<Vec<u8>, u32> {
     out[4..6].copy_from_slice(&(aces.len() as u16).to_le_bytes());
     out[6..8].copy_from_slice(&0u16.to_le_bytes());
     Ok(out)
+}
+
+// SECURITY_DESCRIPTOR_RELATIVE stores DWORD offsets, including when the
+// input SID or ACL itself was not aligned. A present NULL ACL has offset 0.
+fn pack_relative_parts(control: u16, parts: &[Vec<u8>; 4], order: &[usize]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 20];
+    bytes[0] = 1;
+    bytes[2..4].copy_from_slice(&(control | SE_SELF_RELATIVE).to_le_bytes());
+    for &i in order {
+        let part = &parts[i];
+        if !part.is_empty() {
+            let offset = bytes.len() as u32;
+            bytes[4 + 4 * i..8 + 4 * i].copy_from_slice(&offset.to_le_bytes());
+            bytes.extend_from_slice(part);
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+        }
+    }
+    bytes
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3087,168 +3072,75 @@ pub unsafe extern "win64" fn BuildSecurityDescriptorW(
     p_size_new_sd: *mut u32,
     p_new_sd: *mut *mut c_void,
 ) -> u32 {
+    build_security_descriptor(
+        p_owner, p_group, c_access_entries, p_access_entries, c_audit_entries, p_audit_entries,
+        p_old_sd, p_size_new_sd, p_new_sd, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_security_descriptor(
+    p_owner: *const u8,
+    p_group: *const u8,
+    c_access_entries: u32,
+    p_access_entries: *const u8,
+    c_audit_entries: u32,
+    p_audit_entries: *const u8,
+    p_old_sd: *const u8,
+    p_size_new_sd: *mut u32,
+    p_new_sd: *mut *mut c_void,
+    ansi: bool,
+) -> u32 {
+    use acl::MergeTarget;
+    use crate::kernel32::memory::inaccessible;
     if p_size_new_sd.is_null()
         || p_new_sd.is_null()
+        || inaccessible(p_size_new_sd as usize, 4, true).is_some()
+        || inaccessible(p_new_sd as usize, std::mem::size_of::<*mut c_void>(), true).is_some()
         || (c_access_entries > 0 && p_access_entries.is_null())
         || (c_audit_entries > 0 && p_audit_entries.is_null())
     {
         return ERROR_INVALID_PARAMETER;
     }
 
-    let mut owner_sid: Option<Vec<u8>> = None;
-    let mut group_sid: Option<Vec<u8>> = None;
-    let mut dacl_present = false;
-    let mut dacl_rev: u8 = ACL_REVISION;
-    let mut dacl_aces: Option<Vec<ParsedAce>> = None;
-    let mut sacl_present = false;
-    let mut sacl_rev: u8 = ACL_REVISION;
-    let mut sacl_aces: Option<Vec<ParsedAce>> = None;
-    let mut ctrl_flags: u16 = 0;
-
-    if !p_old_sd.is_null() {
-        let rev = std::ptr::read_unaligned(p_old_sd);
-        if rev != 1 {
-            return ERROR_INVALID_SECURITY_DESCR;
-        }
-        let old_ctrl = std::ptr::read_unaligned(p_old_sd.add(2) as *const u16);
-        let (old_owner, old_group, old_sacl, old_dacl) = if (old_ctrl & SE_SELF_RELATIVE) != 0 {
-            let off = |at: usize| -> *const u8 {
-                let v = std::ptr::read_unaligned(p_old_sd.add(at) as *const u32);
-                if v == 0 { std::ptr::null() } else { p_old_sd.add(v as usize) }
-            };
-            (off(4), off(8), off(12), off(16))
-        } else {
-            let ptr = |at: usize| -> *const u8 {
-                std::ptr::read_unaligned(p_old_sd.add(at) as *const *const u8)
-            };
-            (ptr(8), ptr(16), ptr(24), ptr(32))
-        };
-
-        if !old_owner.is_null() {
-            owner_sid = match read_sid_bytes(old_owner) {
-                Ok(s) => Some(s),
-                Err(e) => return e,
-            };
-            ctrl_flags |= old_ctrl & SE_OWNER_DEFAULTED;
-        }
-        if !old_group.is_null() {
-            group_sid = match read_sid_bytes(old_group) {
-                Ok(s) => Some(s),
-                Err(e) => return e,
-            };
-            ctrl_flags |= old_ctrl & SE_GROUP_DEFAULTED;
-        }
-        if (old_ctrl & SE_DACL_PRESENT) != 0 {
-            dacl_present = true;
-            ctrl_flags |= old_ctrl & SE_DACL_DEFAULTED;
-            if !old_dacl.is_null() {
-                match parse_acl_bytes(old_dacl) {
-                    Ok((rev, a)) => {
-                        dacl_rev = rev;
-                        dacl_aces = Some(a);
-                    }
-                    Err(e) => return e,
-                }
-            }
-        }
-        if (old_ctrl & SE_SACL_PRESENT) != 0 {
-            sacl_present = true;
-            ctrl_flags |= old_ctrl & SE_SACL_DEFAULTED;
-            if !old_sacl.is_null() {
-                match parse_acl_bytes(old_sacl) {
-                    Ok((rev, a)) => {
-                        sacl_rev = rev;
-                        sacl_aces = Some(a);
-                    }
-                    Err(e) => return e,
-                }
-            }
-        }
-    }
-
-    if !p_owner.is_null() {
-        owner_sid = match resolve_trustee_w(p_owner) {
-            Ok(s) => Some(s),
-            Err(e) => return e,
-        };
-        ctrl_flags &= !SE_OWNER_DEFAULTED;
-    }
-    if !p_group.is_null() {
-        group_sid = match resolve_trustee_w(p_group) {
-            Ok(s) => Some(s),
-            Err(e) => return e,
-        };
-        ctrl_flags &= !SE_GROUP_DEFAULTED;
-    }
-    if c_access_entries > 0 {
-        let mut aces = dacl_aces.unwrap_or_default();
-        if let Err(e) = apply_explicit_access_entries(&mut aces, p_access_entries, c_access_entries, false) {
-            return e;
-        }
-        dacl_present = true;
-        dacl_aces = Some(aces);
-        ctrl_flags &= !SE_DACL_DEFAULTED;
-    }
-    if c_audit_entries > 0 {
-        let mut aces = sacl_aces.unwrap_or_default();
-        if let Err(e) = apply_explicit_access_entries(&mut aces, p_audit_entries, c_audit_entries, true) {
-            return e;
-        }
-        sacl_present = true;
-        sacl_aces = Some(aces);
-        ctrl_flags &= !SE_SACL_DEFAULTED;
-    }
-
-    // Pack self-relative SECURITY_DESCRIPTOR_RELATIVE (20-byte header + aligned payloads).
-    let mut buf = vec![0u8; 20];
-    let append_aligned = |dst: &mut Vec<u8>, bytes: &[u8]| -> u32 {
-        while dst.len() % 4 != 0 {
-            dst.push(0);
-        }
-        let off = dst.len() as u32;
-        dst.extend_from_slice(bytes);
-        off
-    };
-
-    let mut control = SE_SELF_RELATIVE | ctrl_flags;
-    let owner_off = owner_sid.as_deref().map_or(0, |s| append_aligned(&mut buf, s));
-    let group_off = group_sid.as_deref().map_or(0, |s| append_aligned(&mut buf, s));
-    let sacl_off = if sacl_present {
-        control |= SE_SACL_PRESENT;
-        match &sacl_aces {
-            Some(aces) => match serialize_acl(sacl_rev, aces) {
-                Ok(acl) => append_aligned(&mut buf, &acl),
-                Err(e) => return e,
-            },
-            None => 0,
-        }
+    // Wine 12.0-rc2 dlls/advapi32/security.c, BuildSecurityDescriptorW
+    // accepts a self-relative old descriptor. Snapshot all four components
+    // before building or publishing anything, including the nested ACLs.
+    let (mut control, mut parts) = if p_old_sd.is_null() {
+        (0, Default::default())
     } else {
-        0
-    };
-    let dacl_off = if dacl_present {
-        control |= SE_DACL_PRESENT;
-        match &dacl_aces {
-            Some(aces) => match serialize_acl(dacl_rev, aces) {
-                Ok(acl) => append_aligned(&mut buf, &acl),
-                Err(e) => return e,
-            },
-            None => 0,
+        match descriptor::read_parts(p_old_sd) {
+            Some((flags, bytes)) if flags & SE_SELF_RELATIVE != 0 => (flags & !0x4000, bytes),
+            _ => return ERROR_INVALID_SECURITY_DESCR,
         }
-    } else {
-        0
     };
-    while buf.len() % 4 != 0 {
-        buf.push(0);
+    for (i, trustee, defaulted) in [
+        (0, p_owner, SE_OWNER_DEFAULTED),
+        (1, p_group, SE_GROUP_DEFAULTED),
+    ] {
+        if !trustee.is_null() {
+            parts[i] = match resolve_trustee(trustee, ansi) {
+                Ok(sid) => sid,
+                Err(e) => return e,
+            };
+            control &= !defaulted;
+        }
+    }
+    for (i, count, entries, kind, present, defaulted) in [
+        (3, c_access_entries, p_access_entries, MergeTarget::DescriptorAccess, SE_DACL_PRESENT, SE_DACL_DEFAULTED),
+        (2, c_audit_entries, p_audit_entries, MergeTarget::DescriptorAudit, SE_SACL_PRESENT, SE_SACL_DEFAULTED),
+    ] {
+        if count != 0 {
+            let old = if parts[i].is_empty() { std::ptr::null() } else { parts[i].as_ptr() };
+            parts[i] = match acl::merge_entries(count, entries, old, ansi, kind) {
+                Ok(bytes) => bytes,
+                Err(e) => return e,
+            };
+            control = (control | present) & !defaulted;
+        }
     }
 
-    buf[0] = 1; // SECURITY_DESCRIPTOR_REVISION
-    buf[1] = 0;
-    buf[2..4].copy_from_slice(&control.to_le_bytes());
-    buf[4..8].copy_from_slice(&owner_off.to_le_bytes());
-    buf[8..12].copy_from_slice(&group_off.to_le_bytes());
-    buf[12..16].copy_from_slice(&sacl_off.to_le_bytes());
-    buf[16..20].copy_from_slice(&dacl_off.to_le_bytes());
-
+    let buf = pack_relative_parts(control, &parts, &[0, 1, 2, 3]);
     let sd = crate::heap::alloc(buf.len(), false) as *mut u8;
     if sd.is_null() {
         return crate::types::err::ERROR_NOT_ENOUGH_MEMORY;
@@ -3260,35 +3152,7 @@ pub unsafe extern "win64" fn BuildSecurityDescriptorW(
 }
 
 pub unsafe extern "win64" fn CheckTokenMembership(token: HANDLE, sid: *const c_void, is_member: *mut BOOL) -> BOOL {
-    if is_member.is_null() || sid.is_null() {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    if !token.is_null() {
-        match TokenObj::resolve(token, 0x0008) {
-            Ok(t) if t.token_type == TOKEN_IMPERSONATION => {}
-            Ok(_) => return err(1309, FALSE), // ERROR_NO_IMPERSONATION_TOKEN
-            Err(e) => return err(e, FALSE),
-        }
-    }
-    let groups = token_default_groups();
-    let enabled = groups
-        .iter()
-        .any(|(group, flags)| (flags & SE_GROUP_ENABLED) != 0 && EqualSid(sid.cast(), group.as_ptr()) != 0);
-    is_member.write_unaligned(enabled as BOOL);
-    TRUE
-}
-
-pub unsafe extern "win64" fn LookupPrivilegeValueW(_system: LPCWSTR, name: LPCWSTR, luid: *mut u64) -> BOOL {
-    let a = crate::strings::from_wide_opt(name).map(|s| {
-        let mut b = s.into_bytes();
-        b.push(0);
-        b
-    });
-    LookupPrivilegeValueA(
-        std::ptr::null(),
-        a.as_ref().map_or(std::ptr::null(), |b| b.as_ptr()),
-        luid,
-    )
+    access::check_membership(token, sid.cast(), is_member)
 }
 
 pub unsafe extern "win64" fn GetSecurityInfo(
@@ -3348,19 +3212,6 @@ pub unsafe extern "win64" fn SetNamedSecurityInfoW(
     0
 }
 
-pub unsafe extern "win64" fn SetEntriesInAclW(
-    _count: u32,
-    _entries: *mut c_void,
-    _old_acl: *mut c_void,
-    new_acl: *mut *mut c_void,
-) -> u32 {
-    if !new_acl.is_null() {
-        let p = crate::heap::alloc(16, true);
-        std::ptr::write_unaligned(new_acl, p);
-    }
-    0
-}
-
 pub unsafe extern "win64" fn RegOpenKeyW(key: HANDLE, sub: LPCWSTR, out: *mut HANDLE) -> u32 {
     if out.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -3394,13 +3245,13 @@ pub unsafe extern "win64" fn RegCreateKeyExA(
     out: *mut HANDLE,
     disp: *mut u32,
 ) -> u32 {
-    let _ = class;
+    let mut class = crate::strings::from_ansi_opt(class).map(|s| crate::strings::to_wide_z(&s));
     let w = crate::strings::from_ansi_opt(sub).map(|s| crate::strings::to_wide_z(&s));
     RegCreateKeyExW(
         key,
         w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
         r,
-        std::ptr::null_mut(),
+        class.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
         opts,
         sam,
         sa,
@@ -3451,6 +3302,7 @@ pub unsafe extern "win64" fn RegDeleteValueW(key: HANDLE, name: LPCWSTR) -> u32 
         .to_ascii_lowercase();
     if let Some(vals) = reg.keys.get_mut(&path) {
         if vals.remove(&name_str).is_some() {
+            reg.record_write(&path);
             let fired = reg.take_triggered(&[&path], REG_NOTIFY_CHANGE_LAST_SET);
             drop(reg);
             signal_reg_events(fired);
@@ -3483,7 +3335,7 @@ pub unsafe extern "win64" fn RegQueryInfoKeyA(
     key: HANDLE,
     class: LPSTR,
     ccls: *mut u32,
-    r: *mut u32,
+    _r: *mut u32,
     subkeys: *mut u32,
     max_subkey: *mut u32,
     max_class: *mut u32,
@@ -3493,28 +3345,10 @@ pub unsafe extern "win64" fn RegQueryInfoKeyA(
     sec_desc: *mut u32,
     ft: *mut u64,
 ) -> u32 {
-    if !class.is_null() && ccls.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let write_class = !class.is_null() && ccls.read_unaligned() > 0;
-    let status = RegQueryInfoKeyW(
-        key,
-        std::ptr::null_mut(),
-        ccls,
-        r,
-        subkeys,
-        max_subkey,
-        max_class,
-        values,
-        max_value_name,
-        max_value_len,
-        sec_desc,
-        ft,
-    );
-    if status == ERROR_SUCCESS && write_class {
-        class.write(0);
-    }
-    status
+    registry_info::query(
+        key, false, class.cast(), ccls, subkeys, max_subkey, max_class, values,
+        max_value_name, max_value_len, sec_desc, ft,
+    )
 }
 
 // ------------------------------------------------------- profile directory queries
@@ -3645,25 +3479,35 @@ enum ServiceHandler {
 }
 
 struct ServiceEntry {
+    // A stable resume cursor survives records being removed between pages.
+    sequence: u32,
     name: String,
+    load_group: String,
+    dependencies: Vec<String>,
     display_name: std::sync::Mutex<String>,
     binary_path: std::sync::Mutex<String>,
     description: std::sync::Mutex<String>,
     start_type: std::sync::atomic::AtomicU32,
     error_control: std::sync::atomic::AtomicU32,
     status: std::sync::Mutex<SERVICE_STATUS>,
+    notifications: std::sync::Mutex<service_notify::Notifications>,
     handler: std::sync::Mutex<Option<ServiceHandler>>,
 }
 
 impl ServiceEntry {
     fn new(name: String, display_name: String, binary_path: String, service_type: u32, start_type: u32, error_control: u32) -> Self {
+        static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         Self {
+            sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
             name,
+            load_group: String::new(),
+            dependencies: Vec::new(),
             display_name: std::sync::Mutex::new(display_name),
             binary_path: std::sync::Mutex::new(binary_path),
             description: std::sync::Mutex::new(String::new()),
             start_type: std::sync::atomic::AtomicU32::new(start_type),
             error_control: std::sync::atomic::AtomicU32::new(error_control),
+            notifications: std::sync::Mutex::default(),
             status: std::sync::Mutex::new(SERVICE_STATUS {
                 dwServiceType: if service_type == 0 { SERVICE_WIN32_OWN_PROCESS } else { service_type },
                 dwCurrentState: SERVICE_STOPPED,
@@ -3674,7 +3518,7 @@ impl ServiceEntry {
     }
 }
 
-struct ScmObj;
+struct ScmObj { access: u32 }
 impl handles::KObject for ScmObj {
     fn type_name(&self) -> &'static str {
         "SCManager"
@@ -3685,6 +3529,7 @@ impl handles::KObject for ScmObj {
 }
 
 struct ServiceHandleObj {
+    access: u32,
     entry: Arc<ServiceEntry>,
 }
 impl handles::KObject for ServiceHandleObj {
@@ -3712,6 +3557,35 @@ fn services() -> &'static std::sync::Mutex<std::collections::HashMap<String, Arc
     static SVCS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Arc<ServiceEntry>>>> =
         std::sync::OnceLock::new();
     SVCS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// PowerSettingRegisterNotification takes an SC_HANDLE from OpenService,
+/// unlike user32's RegisterPowerSettingNotification status handle. Resolve
+/// the live guest handler for each notification without extending the lifetime
+/// of the service or holding locks across delivery.
+pub(crate) fn power_event_handler(
+    handle: HANDLE,
+) -> Result<Arc<dyn Fn() -> Option<(usize, usize)> + Send + Sync>, u32> {
+    const SERVICE_RUNNING: u32 = 4;
+    const SERVICE_ACCEPT_POWEREVENT: u32 = 0x40;
+    let object = handles::get_as::<ServiceHandleObj>(handle).ok_or(ERROR_INVALID_HANDLE)?;
+    let weak = Arc::downgrade(&object.entry);
+    let name = object.entry.name.to_ascii_lowercase();
+    Ok(Arc::new(move || {
+        let entry = weak.upgrade()?;
+        if !Arc::ptr_eq(services().lock().unwrap().get(&name)?, &entry) {
+            return None;
+        }
+        let status = *entry.status.lock().unwrap();
+        if status.dwCurrentState != SERVICE_RUNNING || status.dwControlsAccepted & SERVICE_ACCEPT_POWEREVENT == 0 {
+            return None;
+        }
+        let handler = *entry.handler.lock().unwrap();
+        match handler {
+            Some(ServiceHandler::Ex(proc, context)) if proc != 0 => Some((proc, context)),
+            _ => None,
+        }
+    }))
 }
 
 static DISPATCHER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3749,13 +3623,13 @@ fn is_local_machine(machine: Option<&str>) -> bool {
 pub unsafe extern "win64" fn OpenSCManagerW(
     machine_name: LPCWSTR,
     _database_name: LPCWSTR,
-    _desired_access: u32,
+    desired_access: u32,
 ) -> HANDLE {
     let m = crate::strings::from_wide_opt(machine_name);
     if !is_local_machine(m.as_deref()) {
         return err(ERROR_ACCESS_DENIED, std::ptr::null_mut());
     }
-    handles::insert(Arc::new(ScmObj))
+    handles::insert(Arc::new(ScmObj { access: desired_access }))
 }
 
 pub unsafe extern "win64" fn OpenSCManagerA(
@@ -3771,14 +3645,14 @@ pub unsafe extern "win64" fn CreateServiceW(
     h_sc_manager: HANDLE,
     service_name: LPCWSTR,
     display_name: LPCWSTR,
-    _desired_access: u32,
+    desired_access: u32,
     service_type: u32,
     start_type: u32,
     error_control: u32,
     binary_path: LPCWSTR,
-    _load_order_group: LPCWSTR,
+    load_order_group: LPCWSTR,
     _tag_id: *mut u32,
-    _dependencies: LPCWSTR,
+    dependencies: LPCWSTR,
     _service_start_name: LPCWSTR,
     _password: LPCWSTR,
 ) -> HANDLE {
@@ -3792,15 +3666,25 @@ pub unsafe extern "win64" fn CreateServiceW(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| name.clone());
     let bin = crate::strings::from_wide_opt(binary_path).unwrap_or_default();
+    // Preserve query metadata in the existing guest-only record. The account
+    // and password fields are not retained or inspected.
+    let group = crate::strings::from_wide_opt(load_order_group).unwrap_or_default();
+    let deps = match service_query::dependencies(dependencies.cast(), true) {
+        Ok(names) => names,
+        Err(code) => return err(code, std::ptr::null_mut()),
+    };
     let key = name.to_ascii_lowercase();
     let mut map = services().lock().unwrap();
     if map.contains_key(&key) {
         return err(ERROR_SERVICE_EXISTS, std::ptr::null_mut());
     }
-    let entry = Arc::new(ServiceEntry::new(name, disp, bin, service_type, start_type, error_control));
+    let mut metadata = ServiceEntry::new(name, disp, bin, service_type, start_type, error_control);
+    metadata.load_group = group;
+    metadata.dependencies = deps;
+    let entry = Arc::new(metadata);
     map.insert(key, Arc::clone(&entry));
     drop(map);
-    handles::insert(Arc::new(ServiceHandleObj { entry }))
+    handles::insert(Arc::new(ServiceHandleObj { entry, access: desired_access }))
 }
 
 pub unsafe extern "win64" fn CreateServiceA(
@@ -3812,15 +3696,20 @@ pub unsafe extern "win64" fn CreateServiceA(
     start_type: u32,
     error_control: u32,
     binary_path: LPCSTR,
-    _load_order_group: LPCSTR,
+    load_order_group: LPCSTR,
     tag_id: *mut u32,
-    _dependencies: LPCSTR,
+    dependencies: LPCSTR,
     _service_start_name: LPCSTR,
     _password: LPCSTR,
 ) -> HANDLE {
     let wn = crate::strings::from_ansi_opt(service_name).map(|s| crate::strings::to_wide_z(&s));
     let wd = crate::strings::from_ansi_opt(display_name).map(|s| crate::strings::to_wide_z(&s));
     let wb = crate::strings::from_ansi_opt(binary_path).map(|s| crate::strings::to_wide_z(&s));
+    let group = crate::strings::from_ansi_opt(load_order_group).map(|s| crate::strings::to_wide_z(&s));
+    let deps = match service_query::ansi_dependencies(dependencies) {
+        Ok(names) => names,
+        Err(code) => return err(code, std::ptr::null_mut()),
+    };
     CreateServiceW(
         h_sc_manager,
         wn.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
@@ -3830,9 +3719,9 @@ pub unsafe extern "win64" fn CreateServiceA(
         start_type,
         error_control,
         wb.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-        std::ptr::null(),
+        group.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
         tag_id,
-        std::ptr::null(),
+        deps.as_ptr(),
         std::ptr::null(),
         std::ptr::null(),
     )
@@ -3841,7 +3730,7 @@ pub unsafe extern "win64" fn CreateServiceA(
 pub unsafe extern "win64" fn OpenServiceW(
     h_sc_manager: HANDLE,
     service_name: LPCWSTR,
-    _desired_access: u32,
+    desired_access: u32,
 ) -> HANDLE {
     if handles::get_as::<ScmObj>(h_sc_manager).is_none() {
         return err(ERROR_INVALID_HANDLE, std::ptr::null_mut());
@@ -3852,7 +3741,7 @@ pub unsafe extern "win64" fn OpenServiceW(
     let key = name.to_ascii_lowercase();
     let entry = services().lock().unwrap().get(&key).cloned();
     match entry {
-        Some(entry) => handles::insert(Arc::new(ServiceHandleObj { entry })),
+        Some(entry) => handles::insert(Arc::new(ServiceHandleObj { entry, access: desired_access })),
         None => err(ERROR_SERVICE_DOES_NOT_EXIST, std::ptr::null_mut()),
     }
 }
@@ -3867,21 +3756,26 @@ pub unsafe extern "win64" fn OpenServiceA(
 }
 
 pub unsafe extern "win64" fn CloseServiceHandle(h_sc_object: HANDLE) -> BOOL {
-    if handles::get_as::<ScmObj>(h_sc_object).is_some()
-        || handles::get_as::<ServiceHandleObj>(h_sc_object).is_some()
-    {
-        handles::close(h_sc_object);
-        TRUE
+    let closed = if let Some(svc) = handles::get_as::<ServiceHandleObj>(h_sc_object) {
+        service_notify::close(h_sc_object, &svc)
     } else {
-        err(ERROR_INVALID_HANDLE, FALSE)
-    }
+        handles::get_as::<ScmObj>(h_sc_object).is_some() && handles::close(h_sc_object)
+    };
+    if closed { TRUE } else { err(ERROR_INVALID_HANDLE, FALSE) }
 }
 
 pub unsafe extern "win64" fn DeleteService(h_service: HANDLE) -> BOOL {
     let Some(svc) = handles::get_as::<ServiceHandleObj>(h_service) else {
         return err(ERROR_INVALID_HANDLE, FALSE);
     };
-    services().lock().unwrap().remove(&svc.entry.name.to_ascii_lowercase());
+    let name = svc.entry.name.to_ascii_lowercase();
+    let mut table = services().lock().unwrap();
+    if !table.get(&name).is_some_and(|live| Arc::ptr_eq(live, &svc.entry)) {
+        return err(service_notify::ERROR_SERVICE_MARKED_FOR_DELETE, FALSE);
+    }
+    table.remove(&name);
+    drop(table);
+    service_notify::removed(&svc.entry);
     TRUE
 }
 
@@ -3944,7 +3838,7 @@ pub unsafe extern "win64" fn SetServiceStatus(
         return err(ERROR_INVALID_HANDLE, FALSE);
     };
     let st = std::ptr::read_unaligned(lp_service_status);
-    *sh.entry.status.lock().unwrap() = st;
+    service_notify::update(&sh.entry, st);
     TRUE
 }
 
@@ -3961,6 +3855,20 @@ pub unsafe extern "win64" fn QueryServiceStatus(
     let st = *svc.entry.status.lock().unwrap();
     std::ptr::write_unaligned(lp_service_status, st);
     TRUE
+}
+
+fn process_status(st: SERVICE_STATUS) -> SERVICE_STATUS_PROCESS {
+    SERVICE_STATUS_PROCESS {
+        dwServiceType: st.dwServiceType,
+        dwCurrentState: st.dwCurrentState,
+        dwControlsAccepted: st.dwControlsAccepted,
+        dwWin32ExitCode: st.dwWin32ExitCode,
+        dwServiceSpecificExitCode: st.dwServiceSpecificExitCode,
+        dwCheckPoint: st.dwCheckPoint,
+        dwWaitHint: st.dwWaitHint,
+        dwProcessId: if st.dwCurrentState == SERVICE_STOPPED { 0 } else { std::process::id() },
+        dwServiceFlags: 0,
+    }
 }
 
 pub unsafe extern "win64" fn QueryServiceStatusEx(
@@ -3982,17 +3890,7 @@ pub unsafe extern "win64" fn QueryServiceStatusEx(
         return err(ERROR_INSUFFICIENT_BUFFER, FALSE);
     }
     let st = *svc.entry.status.lock().unwrap();
-    let ssp = SERVICE_STATUS_PROCESS {
-        dwServiceType: st.dwServiceType,
-        dwCurrentState: st.dwCurrentState,
-        dwControlsAccepted: st.dwControlsAccepted,
-        dwWin32ExitCode: st.dwWin32ExitCode,
-        dwServiceSpecificExitCode: st.dwServiceSpecificExitCode,
-        dwCheckPoint: st.dwCheckPoint,
-        dwWaitHint: st.dwWaitHint,
-        dwProcessId: if st.dwCurrentState == SERVICE_STOPPED { 0 } else { std::process::id() },
-        dwServiceFlags: 0,
-    };
+    let ssp = process_status(st);
     std::ptr::write_unaligned(lp_buffer as *mut SERVICE_STATUS_PROCESS, ssp);
     TRUE
 }
@@ -4060,75 +3958,6 @@ pub unsafe extern "win64" fn ChangeServiceConfig2W(
         return TRUE;
     }
     err(ERROR_CALL_NOT_IMPLEMENTED, FALSE)
-}
-
-pub unsafe extern "win64" fn QueryServiceConfig2W(
-    h_service: HANDLE,
-    info_level: u32,
-    lp_buffer: *mut u8,
-    cb_buf_size: u32,
-    pcb_bytes_needed: *mut u32,
-) -> BOOL {
-    if pcb_bytes_needed.is_null() {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    let Some(svc) = handles::get_as::<ServiceHandleObj>(h_service) else {
-        return err(ERROR_INVALID_HANDLE, FALSE);
-    };
-    if info_level == SERVICE_CONFIG_DESCRIPTION {
-        let desc = svc.entry.description.lock().unwrap().clone();
-        let desc_units = desc.encode_utf16().count() + 1;
-        let need = (8 + desc_units * 2) as u32;
-        std::ptr::write_unaligned(pcb_bytes_needed, need);
-        if lp_buffer.is_null() || cb_buf_size < need {
-            return err(ERROR_INSUFFICIENT_BUFFER, FALSE);
-        }
-        let str_dst = lp_buffer.add(8) as *mut u16;
-        crate::strings::write_wide_z(str_dst, desc_units, &desc);
-        std::ptr::write_unaligned(lp_buffer as *mut LPWSTR, str_dst);
-        return TRUE;
-    }
-    err(ERROR_CALL_NOT_IMPLEMENTED, FALSE)
-}
-
-pub unsafe extern "win64" fn QueryServiceConfigW(
-    h_service: HANDLE,
-    lp_config: *mut u8,
-    cb_buf_size: u32,
-    pcb_bytes_needed: *mut u32,
-) -> BOOL {
-    if pcb_bytes_needed.is_null() {
-        return err(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    let Some(svc) = handles::get_as::<ServiceHandleObj>(h_service) else {
-        return err(ERROR_INVALID_HANDLE, FALSE);
-    };
-    let bin = svc.entry.binary_path.lock().unwrap().clone();
-    let disp = svc.entry.display_name.lock().unwrap().clone();
-    let bin_units = bin.encode_utf16().count() + 1;
-    let disp_units = disp.encode_utf16().count() + 1;
-    // QUERY_SERVICE_CONFIGW on x64 is 64 bytes:
-    // 0: dwServiceType, 4: dwStartType, 8: dwErrorControl, 12: pad,
-    // 16: lpBinaryPathName, 24: lpLoadOrderGroup, 32: dwTagId, 36: pad,
-    // 40: lpDependencies, 48: lpServiceStartName, 56: lpDisplayName
-    let header_sz = 64usize;
-    let need = (header_sz + (bin_units + disp_units) * 2) as u32;
-    std::ptr::write_unaligned(pcb_bytes_needed, need);
-    if lp_config.is_null() || cb_buf_size < need {
-        return err(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    }
-    std::ptr::write_bytes(lp_config, 0, header_sz);
-    let st = *svc.entry.status.lock().unwrap();
-    (lp_config as *mut u32).write_unaligned(st.dwServiceType);
-    (lp_config.add(4) as *mut u32).write_unaligned(svc.entry.start_type.load(Ordering::Relaxed));
-    (lp_config.add(8) as *mut u32).write_unaligned(svc.entry.error_control.load(Ordering::Relaxed));
-    let bin_dst = lp_config.add(header_sz) as *mut u16;
-    crate::strings::write_wide_z(bin_dst, bin_units, &bin);
-    let disp_dst = bin_dst.add(bin_units);
-    crate::strings::write_wide_z(disp_dst, disp_units, &disp);
-    (lp_config.add(16) as *mut LPWSTR).write_unaligned(bin_dst);
-    (lp_config.add(56) as *mut LPWSTR).write_unaligned(disp_dst);
-    TRUE
 }
 
 fn dispatch_service_entries(entries: Vec<(String, usize, bool)>) -> BOOL {
@@ -4386,6 +4215,7 @@ struct CapiContainerKeys {
 }
 
 struct CapiProvider {
+    refs: u32,
     prov_type: u32,
     prov_name: String,
     container: String,
@@ -4482,6 +4312,14 @@ fn capi_alg_to_sym(alg_id: u32) -> Option<(SymAlg, usize)> {
         CALG_RC4 => Some((SymAlg::Rc4, 16)),
         _ => None,
     }
+}
+
+/// Algorithm identifiers accepted by the runtime's software RSA/AES
+/// provider. Key-spec selectors are not algorithm identifiers.
+pub(crate) fn default_provider_supports(alg: u32) -> bool {
+    capi_alg_to_digest(alg).is_some()
+        || capi_alg_to_sym(alg).is_some()
+        || matches!(alg, CALG_RSA_KEYX | CALG_RSA_SIGN)
 }
 
 fn capi_valid_sym_key_len(alg_id: u32, sym_alg: SymAlg, cb_key: usize) -> bool {
@@ -5238,9 +5076,14 @@ unsafe fn crypt_acquire_context_impl(
     dw_flags: u32,
 ) -> BOOL {
     let cname = container.unwrap_or_default();
-    let prov_name = provider
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| capi_default_provider_name(dw_prov_type).to_string());
+    let prov_name = match provider.filter(|s| !s.is_empty()) {
+        Some(name) => name,
+        None => match crate::misc::cryptsp::acquire_provider_name(dw_prov_type) {
+            Ok(Some(name)) => name.to_owned(),
+            Ok(None) => capi_default_provider_name(dw_prov_type).to_owned(),
+            Err(code) => return err(code, FALSE),
+        },
+    };
     let prov_key = prov_name.to_ascii_lowercase();
     let machine = (dw_flags & CRYPT_MACHINE_KEYSET) != 0;
     if (dw_flags & CRYPT_DELETEKEYSET) != 0 {
@@ -5297,6 +5140,7 @@ unsafe fn crypt_acquire_context_impl(
     }
     let h = NEXT_CAPI_HANDLE.fetch_add(1, Ordering::Relaxed) as usize;
     let prov = CapiProvider {
+        refs: 1,
         prov_type: dw_prov_type,
         prov_name,
         container: cname,
@@ -5339,14 +5183,6 @@ pub unsafe extern "win64" fn CryptAcquireContextA(
         dw_prov_type,
         dw_flags,
     )
-}
-
-pub unsafe extern "win64" fn CryptReleaseContext(h_prov: usize, _dw_flags: u32) -> BOOL {
-    if capi_providers().lock().unwrap().remove(&h_prov).is_some() {
-        TRUE
-    } else {
-        err(NTE_BAD_UID, FALSE)
-    }
 }
 
 pub unsafe extern "win64" fn CryptGetProvParam(
@@ -6652,6 +6488,29 @@ pub unsafe extern "win64" fn CryptVerifySignatureA(
     crypt_verify_signature_impl(h_hash, pb_signature, dw_sig_len, h_pub_key, dw_flags)
 }
 
+// Exact local-buffer forwards in Wine 12.0-rc2 dlls/advapi32/advapi32.spec.
+// SystemFunction017 and 019 are imports of 013, not new cryptographic algorithms.
+// @exports A_SHAFinal A_SHAInit A_SHAUpdate MD4Final MD4Init MD4Update
+pub use crate::ntdll::{A_SHAFinal, A_SHAInit, A_SHAUpdate, MD4Final, MD4Init, MD4Update};
+
+// @exports SystemFunction001 SystemFunction002 SystemFunction004 SystemFunction005
+pub use crate::misc::cryptbase::{
+    SystemFunction001, SystemFunction002, SystemFunction004, SystemFunction005,
+};
+
+// @exports SystemFunction010 SystemFunction011 SystemFunction012 SystemFunction013 SystemFunction014
+// @exports SystemFunction015 SystemFunction016 SystemFunction017 SystemFunction018 SystemFunction019
+// @exports SystemFunction020 SystemFunction021 SystemFunction022 SystemFunction023 SystemFunction024
+// @exports SystemFunction025 SystemFunction026 SystemFunction027 SystemFunction030 SystemFunction031
+// @exports SystemFunction032
+pub use crate::misc::cryptsp::{
+    SystemFunction010, SystemFunction011, SystemFunction012, SystemFunction013,
+    SystemFunction013 as SystemFunction017, SystemFunction013 as SystemFunction019,
+    SystemFunction014, SystemFunction015, SystemFunction016, SystemFunction018, SystemFunction020,
+    SystemFunction021, SystemFunction022, SystemFunction023, SystemFunction024, SystemFunction025,
+    SystemFunction026, SystemFunction027, SystemFunction030, SystemFunction031, SystemFunction032,
+};
+
 /// `RtlGenRandom` alias exported by advapi32.dll as `SystemFunction036`.
 pub unsafe extern "win64" fn SystemFunction036(buf: *mut c_void, len: u32) -> u8 {
     if !buf.is_null() && crate::det_entropy::fill(buf as *mut u8, len as usize) {
@@ -6667,10 +6526,16 @@ pub unsafe extern "win64" fn CryptGenRandom(_h_prov: usize, len: u32, buf: *mut 
     crate::ntdll::RtlGenRandom(buf as *mut c_void, len) as BOOL
 }
 
-/// No legacy CSP registry entries are enumerated.
-pub unsafe extern "win64" fn CryptEnumProvidersW() -> BOOL {
-    err(ERROR_NO_MORE_ITEMS, FALSE)
-}
+// Wine 12.0-rc2 dlls/cryptsp/cryptsp.spec imports these APIs from advapi32.
+// Use a single implementation of the process-local CSP catalog in both DLLs.
+// @exports CryptEnumProvidersA CryptEnumProvidersW CryptEnumProviderTypesA CryptEnumProviderTypesW
+// @exports CryptGetDefaultProviderA CryptGetDefaultProviderW CryptSetProviderA CryptSetProviderW
+// @exports CryptSetProviderExA CryptSetProviderExW
+pub use crate::misc::cryptsp::{
+    CryptEnumProviderTypesA, CryptEnumProviderTypesW, CryptEnumProvidersA, CryptEnumProvidersW,
+    CryptGetDefaultProviderA, CryptGetDefaultProviderW, CryptSetProviderA, CryptSetProviderExA,
+    CryptSetProviderExW, CryptSetProviderW,
+};
 
 /// Windows x64 `CREDENTIALW` (80 bytes).
 #[repr(C)]
@@ -7396,12 +7261,89 @@ pub unsafe extern "win64" fn CredFree(p: *mut c_void) {
     }
 }
 
+/// Isolated data record for guest power notification tests. No service is
+/// installed or started. The guard removes only the record it inserted.
+#[cfg(test)]
+pub(crate) fn test_power_service(proc_addr: usize, context: usize) -> (HANDLE, HANDLE, impl Drop) {
+    struct Fixture {
+        key: String,
+        entry: Arc<ServiceEntry>,
+        service: HANDLE,
+        status: HANDLE,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let mut table = services().lock().unwrap();
+            if table.get(&self.key).is_some_and(|current| Arc::ptr_eq(current, &self.entry)) {
+                table.remove(&self.key);
+            }
+            drop(table);
+            handles::close(self.status);
+            handles::close(self.service);
+        }
+    }
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut table = services().lock().unwrap();
+    let key = loop {
+        let key = format!("power-notify-test-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        if !table.contains_key(&key) {
+            break key;
+        }
+    };
+    let entry = Arc::new(ServiceEntry::new(key.clone(), key.clone(), String::new(), SERVICE_WIN32_OWN_PROCESS, 3, 1));
+    *entry.handler.lock().unwrap() = Some(ServiceHandler::Ex(proc_addr, context));
+    {
+        let mut status = entry.status.lock().unwrap();
+        status.dwCurrentState = 4;
+        status.dwControlsAccepted = 0x40;
+    }
+    table.insert(key.clone(), entry.clone());
+    drop(table);
+    let service = handles::insert(Arc::new(ServiceHandleObj { access: 4, entry: entry.clone() }));
+    let status = handles::insert(Arc::new(ServiceStatusHandleObj { entry: entry.clone() }));
+    (service, status, Fixture { key, entry, service, status })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn registry_is_empty() {
+    fn default_provider_reports_real_algorithm_ids_only() {
+        for id in [CALG_SHA_256, CALG_MD5, CALG_AES_128, CALG_3DES, CALG_RC4, CALG_RSA_SIGN, CALG_RSA_KEYX] {
+            assert!(default_provider_supports(id));
+        }
+        for id in [0, AT_KEYEXCHANGE, AT_SIGNATURE, u32::MAX] {
+            assert!(!default_provider_supports(id));
+        }
+    }
+
+    #[test]
+    fn msi_command_line_passes_descriptor_errors_without_publishing_data() {
+        let resolve: unsafe extern "win64" fn(LPCWSTR, LPWSTR, *mut u32) -> u32 =
+            CommandLineFromMsiDescriptor;
+        assert_eq!(
+            crate::lookup("advapi32.dll", "CommandLineFromMsiDescriptor"),
+            Some(resolve as *const ())
+        );
+        let invalid = crate::strings::to_wide_z("not-an-msi-descriptor");
+        let mut raw = [0xabu8; 18];
+        unsafe {
+            let len = raw.as_mut_ptr().add(1).cast::<u32>();
+            let out = raw.as_mut_ptr().add(5).cast::<u16>();
+            len.write_unaligned(6);
+            let initial = raw;
+            for input in [std::ptr::null(), invalid.as_ptr()] {
+                assert_eq!(resolve(input, out, len), ERROR_INVALID_PARAMETER);
+                assert_eq!(raw, initial);
+            }
+        }
+    }
+
+    #[test]
+    fn registry_seeds_and_missing_vendor_key() {
         unsafe {
             let hkcr = 0xFFFF_FFFF_8000_0000usize as HANDLE;
             let hklm = 0xFFFF_FFFF_8000_0002usize as HANDLE;
@@ -7414,7 +7356,19 @@ mod tests {
                 RegQueryInfoKeyW(hkcr, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut n, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()),
                 0
             );
-            assert_eq!(n, 0);
+            assert!(n >= 2);
+            let guid = "{000C1090-0000-0000-C000-000000000046}";
+            let progid = "WindowsInstaller.Installer";
+            for (path, expected) in [
+                (format!(r"{progid}\CLSID"), guid),
+                (format!(r"CLSID\{guid}\ProgID"), progid),
+            ] {
+                let key = registry_native_open(hkcr, &path, 1, false).unwrap();
+                let (name, kind, data) = registry_value_info(key, Some(""), 0).unwrap();
+                let encoded: Vec<_> = expected.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+                assert_eq!((name.as_str(), kind, data), ("", REG_SZ, encoded));
+                assert_eq!(RegCloseKey(key), ERROR_SUCCESS);
+            }
 
             // Verify pre-populated .NET Framework 4.8 key (Release = 528040)
             let ndp_sub = crate::strings::to_wide_z("SOFTWARE\\Microsoft\\NET Framework Setup\\NDP\\v4\\Full");
@@ -9627,6 +9581,27 @@ mod tests {
             assert!(crate::kernel32::memory::LocalFree(sd_ptr).is_null());
             assert!(crate::kernel32::memory::LocalFree(merged_ptr).is_null());
             assert!(crate::kernel32::memory::LocalFree(empty_ptr).is_null());
+        }
+    }
+
+    #[test]
+    fn acl_reader_bounds_aces_before_reading_sid_and_keeps_revision() {
+        unsafe {
+            let mut buf = [0u8; 25];
+            let acl = &mut buf[1..];
+            acl[0] = 3;
+            acl[2] = 24;
+            acl[4] = 1;
+            acl[10] = 16;
+            acl[16] = 1;
+            let (rev, entries) = parse_acl_bytes(acl.as_ptr()).unwrap();
+            assert_eq!(rev, 3);
+            assert_eq!(serialize_acl(rev, &entries).unwrap(), acl);
+            acl[17] = 15; // No space for any SID subauthorities.
+            assert_eq!(parse_acl_bytes(acl.as_ptr()), Err(ERROR_INVALID_SECURITY_DESCR));
+            acl[17] = 0;
+            acl[4] = 5; // Even five ACE_HEADERs cannot fit.
+            assert_eq!(parse_acl_bytes(acl.as_ptr()), Err(ERROR_INVALID_SECURITY_DESCR));
         }
     }
 

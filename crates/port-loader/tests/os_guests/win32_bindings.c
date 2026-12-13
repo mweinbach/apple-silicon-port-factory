@@ -206,7 +206,8 @@ static int invalid_parameter_callbacks(void) {
     size_t converted = 99;
     WCHAR text[4] = {0x5555, 0x5555, 0x5555, 0x5555};
     CHECK(mbstowcs_s(&converted, text, 0, "ab", 2) == 22 && *_errno() == 22);
-    CHECK(!converted && text[0] == 0x5555);
+    // UCRT validates the destination and size pair before initializing either output.
+    CHECK(converted == 99 && text[0] == 0x5555);
     CHECK(mbstowcs_s(&converted, text, 4, "abc", 2) == 0 && converted == 3);
     CHECK(text[0] == L'a' && text[1] == L'b' && !text[2] && text[3] == 0x5555);
     CHECK(local_calls == 1 && global_calls == 2 && !wrong_arguments);

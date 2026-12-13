@@ -11,14 +11,17 @@ use crate::com::{
     read_guid, register_vtable, write_guid, write_null_out, Guid, IID_IClassFactory, IID_IUnknown,
 };
 use crate::misc::mf::{
+    check_hr, compressed_audio::{self, Framing, Kind as AudioKind},
     IID_IMFClockStateSink, IID_IMFMediaSink, IID_IMFStreamSink, MEDIASINK_FIXED_STREAMS,
     MEDIASINK_RATELESS, ME_STREAM_SINK_PAUSED, ME_STREAM_SINK_STARTED, ME_STREAM_SINK_STOPPED,
 };
-use crate::misc::mfasfsrcsnk::{IID_IMFByteStreamHandler, IID_IMFFinalizableMediaSink};
+use crate::misc::mfasfsrcsnk::IID_IMFFinalizableMediaSink;
+use crate::misc::mfreadwrite::{Mp4Mode, Mp4Sink};
 use crate::misc::mferror::{
-    MF_E_INVALIDINDEX, MF_E_INVALIDSTREAMNUMBER, MF_E_NOT_FOUND, MF_E_NOT_INITIALIZED,
+    MF_E_INVALIDMEDIATYPE, MF_E_INVALIDREQUEST, MF_E_NOTACCEPTING,
+    MF_E_INVALIDINDEX, MF_E_INVALIDSTREAMNUMBER, MF_E_NOT_INITIALIZED,
     MF_E_NO_CLOCK, MF_E_NO_MORE_TYPES, MF_E_SHUTDOWN, MF_E_STREAMSINKS_FIXED,
-    MF_E_STREAMSINK_REMOVED, MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
+    MF_E_STREAMSINK_REMOVED,
 };
 use crate::misc::mfplat::format_helpers::{
     mediatype_guid, MF_MEDIA_TYPE_AUDIO, MF_MEDIA_TYPE_VIDEO,
@@ -52,7 +55,6 @@ pub const CLSID_MF3GPSinkClassFactory: Guid = guid("e54cdfaf-2381-4cad-ab99-f385
 
 pub const IID_IMFSinkClassFactory: Guid = guid("37aa1c3b-620f-477e-bef9-ac4aa85be95d");
 
-const MF_OBJECT_MEDIASOURCE: u32 = 0;
 const MFBYTESTREAM_IS_WRITABLE: u32 = 0x0000_0002;
 const GUID_NULL: Guid = Guid::ZERO;
 
@@ -153,40 +155,38 @@ unsafe fn read_sample_bytes(sample: *mut c_void) -> Result<Vec<u8>, HRESULT> {
     let out = if lhr < 0 {
         Err(lhr)
     } else {
-        let mut bytes = vec![0u8; cur_len as usize];
-        if cur_len > 0 && !data_ptr.is_null() {
-            std::ptr::copy_nonoverlapping(data_ptr, bytes.as_mut_ptr(), cur_len as usize);
-        }
-        let _ = com_call_slot(buf, 4, 0, 0, 0);
-        Ok(bytes)
+        let mut bytes = Vec::new();
+        let result = if cur_len > max_len || (cur_len != 0 && data_ptr.is_null()) {
+            Err(E_FAIL)
+        } else if bytes.try_reserve_exact(cur_len as usize).is_err() {
+            Err(E_OUTOFMEMORY)
+        } else {
+            if cur_len != 0 {
+                bytes.extend_from_slice(std::slice::from_raw_parts(data_ptr, cur_len as usize));
+            }
+            Ok(bytes)
+        };
+        let unlocked = com_call_slot(buf, 4, 0, 0, 0);
+        result.and_then(|bytes| check_hr(unlocked).map(|_| bytes))
     };
     com_call_release(buf);
     out
 }
 
-unsafe fn bs_write_all(bs: *mut c_void, data: &[u8]) -> HRESULT {
-    let mut written = 0u32;
-    com_call_slot(
-        bs,
-        12,
-        data.as_ptr() as u64,
-        data.len() as u64,
-        (&mut written as *mut u32) as u64,
-    )
-}
-
-unsafe fn bs_get_pos(bs: *mut c_void) -> Result<u64, HRESULT> {
-    let mut pos = 0u64;
-    let hr = com_call_slot(bs, 6, (&mut pos as *mut u64) as u64, 0, 0);
-    if hr < 0 {
-        Err(hr)
-    } else {
-        Ok(pos)
+unsafe fn bs_write_all(bs: *mut c_void, mut data: &[u8]) -> HRESULT {
+    while !data.is_empty() {
+        let size = data.len().min(u32::MAX as usize);
+        let mut written = 0u32;
+        let hr = com_call_slot(bs, 12, data.as_ptr() as u64, size as u64, &mut written as *mut u32 as u64);
+        if hr < 0 {
+            return hr;
+        }
+        if written == 0 || written as usize > size {
+            return E_FAIL;
+        }
+        data = &data[written as usize..];
     }
-}
-
-unsafe fn bs_set_pos(bs: *mut c_void, pos: u64) -> HRESULT {
-    com_call_slot(bs, 7, pos, 0, 0)
+    S_OK
 }
 
 // ============================================================================
@@ -195,19 +195,62 @@ unsafe fn bs_set_pos(bs: *mut c_void, pos: u64) -> HRESULT {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ContainerKind {
+    Audio(AudioKind),
     Mp3,
     Mpeg4,
     FMpeg4,
     ThreeGp,
 }
 
+/// The transcode profile negotiator and fixed-stream sink must agree on
+/// which coded elementary streams this muxer can describe.
+pub(crate) fn mp4_supports_subtype(three_gp: bool, major: Guid, subtype: Guid) -> bool {
+    use crate::misc::mfreadwrite::{
+        MFAudioFormat_AAC, MFAudioFormat_Float, MFAudioFormat_PCM, MFVideoFormat_H264,
+        MFVideoFormat_HEVC,
+    };
+    if major == MF_MEDIA_TYPE_VIDEO {
+        subtype == MFVideoFormat_H264 || (!three_gp && subtype == MFVideoFormat_HEVC)
+    } else if major == MF_MEDIA_TYPE_AUDIO {
+        subtype == MFAudioFormat_AAC
+            || (!three_gp && (subtype == MFAudioFormat_Float || subtype == MFAudioFormat_PCM))
+    } else {
+        false
+    }
+}
+
 impl ContainerKind {
-    fn ftyp_brand(self) -> Option<&'static [u8; 4]> {
+    fn mp4_mode(self) -> Option<Mp4Mode> {
         match self {
-            Self::Mp3 => None,
-            Self::Mpeg4 => Some(b"isom"),
-            Self::FMpeg4 => Some(b"iso5"),
-            Self::ThreeGp => Some(b"3gp4"),
+            Self::Mpeg4 => Some(Mp4Mode::File),
+            Self::FMpeg4 => Some(Mp4Mode::Fragmented),
+            Self::ThreeGp => Some(Mp4Mode::ThreeGp),
+            _ => None,
+        }
+    }
+
+    unsafe fn framing(self, mt: *mut c_void, major: Guid) -> Result<Framing, HRESULT> {
+        if media_type_major(mt) != Some(major) {
+            return Err(MF_E_INVALIDMEDIATYPE);
+        }
+        match self {
+            Self::Audio(kind) => kind.framing(mt),
+            Self::Mp3 if compressed_audio::subtype(mt)? != mediatype_guid(0x55) => {
+                Err(MF_E_INVALIDMEDIATYPE)
+            }
+            Self::Mpeg4 | Self::FMpeg4 | Self::ThreeGp => {
+                // Profiles can still negotiate rate, dimensions and codec
+                // configuration before ProcessSample. Require a declared,
+                // supported codec now and validate its full description when
+                // opening the muxer, before writing even the file header.
+                let subtype = compressed_audio::subtype(mt)?;
+                if !mp4_supports_subtype(self == Self::ThreeGp, major, subtype) {
+                    log::warn!(target:"mf", "Unsupported media subtype for the requested MP4 or 3GP container");
+                    return Err(MF_E_INVALIDMEDIATYPE);
+                }
+                Ok(Framing::PassThrough)
+            }
+            Self::Mp3 => Ok(Framing::PassThrough),
         }
     }
 }
@@ -215,6 +258,7 @@ impl ContainerKind {
 struct ContainerStream {
     id: u32,
     major_type: Guid,
+    framing: Framing,
     media_type: Arc<OwnedCom>,
     event_queue: Arc<OwnedCom>,
 }
@@ -223,13 +267,37 @@ struct ContainerSinkState {
     kind: ContainerKind,
     shutdown: bool,
     finalized: bool,
-    header_written: bool,
-    mdat_size_offset: u64,
-    mdat_payload_bytes: u64,
+    writing: bool,
+    started: bool,
+    muxer: Option<Mp4Sink>,
     bytestream: Arc<OwnedCom>,
     event_queue: Arc<OwnedCom>,
     clock: Option<Arc<OwnedCom>>,
     streams: Vec<ContainerStream>,
+}
+
+// Hold the muxer outside the state lock throughout a guest byte-stream call.
+// Media types can change until the first packet. Only the first write needs
+// a snapshot of their attributes.
+struct OutputPass {
+    muxer: Option<Mp4Sink>,
+    setup: Option<(Mp4Mode, Vec<Arc<OwnedCom>>)>,
+}
+
+impl OutputPass {
+    fn take(st: &mut ContainerSinkState) -> Self {
+        let setup = st.kind.mp4_mode().filter(|_| st.muxer.is_none())
+            .map(|mode| (mode, st.streams.iter().map(|s| s.media_type.clone()).collect()));
+        Self { muxer: st.muxer.take(), setup }
+    }
+
+    unsafe fn prepare(&mut self, stream: *mut c_void) -> Result<(), HRESULT> {
+        if let Some((mode, types)) = self.setup.take() {
+            let pointers: Vec<_> = types.iter().map(|mt| mt.as_ptr()).collect();
+            self.muxer = Some(Mp4Sink::open(stream, mode, &pointers)?);
+        }
+        Ok(())
+    }
 }
 
 #[repr(C)]
@@ -538,74 +606,6 @@ unsafe extern "win64" fn csink_shutdown(this: usize) -> HRESULT {
     S_OK
 }
 
-unsafe fn csink_ensure_header(obj: &ContainerSinkObj) -> HRESULT {
-    let (kind, bs) = {
-        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.header_written {
-            return S_OK;
-        }
-        (st.kind, Arc::clone(&st.bytestream))
-    };
-    if let Some(brand) = kind.ftyp_brand() {
-        // ISO BMFF 'ftyp' box (24 bytes): size(4) + "ftyp"(4) + major_brand(4) + minor_ver(4) + compat[2](8)
-        let mut ftyp = [0u8; 24];
-        ftyp[0..4].copy_from_slice(&24u32.to_be_bytes());
-        ftyp[4..8].copy_from_slice(b"ftyp");
-        ftyp[8..12].copy_from_slice(brand);
-        ftyp[12..16].copy_from_slice(&0x0000_0200u32.to_be_bytes());
-        ftyp[16..20].copy_from_slice(brand);
-        ftyp[20..24].copy_from_slice(b"mp41");
-        let hr = bs_write_all(bs.as_ptr(), &ftyp);
-        if hr < 0 {
-            return hr;
-        }
-        let mdat_off = bs_get_pos(bs.as_ptr()).unwrap_or(24);
-        let mut mdat_hdr = [0u8; 8];
-        mdat_hdr[0..4].copy_from_slice(&8u32.to_be_bytes());
-        mdat_hdr[4..8].copy_from_slice(b"mdat");
-        let mhr = bs_write_all(bs.as_ptr(), &mdat_hdr);
-        if mhr < 0 {
-            return mhr;
-        }
-        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.header_written = true;
-        st.mdat_size_offset = mdat_off;
-    } else {
-        obj.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .header_written = true;
-    }
-    S_OK
-}
-
-/// Build a minimal valid ISO BMFF `moov` box containing an `mvhd` box.
-fn build_minimal_moov_box() -> Vec<u8> {
-    // mvhd (version 0): 108 bytes total
-    let mut mvhd = [0u8; 108];
-    mvhd[0..4].copy_from_slice(&108u32.to_be_bytes());
-    mvhd[4..8].copy_from_slice(b"mvhd");
-    // timescale = 1000
-    mvhd[20..24].copy_from_slice(&1000u32.to_be_bytes());
-    // rate = 0x00010000 (1.0)
-    mvhd[28..32].copy_from_slice(&0x0001_0000u32.to_be_bytes());
-    // volume = 0x0100 (1.0)
-    mvhd[32..34].copy_from_slice(&0x0100u16.to_be_bytes());
-    // unity matrix
-    mvhd[44..48].copy_from_slice(&0x0001_0000u32.to_be_bytes());
-    mvhd[60..64].copy_from_slice(&0x0001_0000u32.to_be_bytes());
-    mvhd[76..80].copy_from_slice(&0x4000_0000u32.to_be_bytes());
-    // next_track_ID = 2
-    mvhd[104..108].copy_from_slice(&2u32.to_be_bytes());
-
-    let total = (8 + mvhd.len()) as u32;
-    let mut moov = Vec::with_capacity(total as usize);
-    moov.extend_from_slice(&total.to_be_bytes());
-    moov.extend_from_slice(b"moov");
-    moov.extend_from_slice(&mvhd);
-    moov
-}
-
 unsafe extern "win64" fn csink_begin_finalize(
     this: usize,
     p_callback: *mut c_void,
@@ -619,47 +619,25 @@ unsafe extern "win64" fn csink_begin_finalize(
         if st.shutdown {
             return MF_E_SHUTDOWN;
         }
+        if st.writing {
+            return MF_E_NOTACCEPTING;
+        }
         if st.finalized {
             Err(E_INVALIDARG)
         } else {
             st.finalized = true;
-            Ok((
-                st.kind,
-                st.header_written,
-                Arc::clone(&st.bytestream),
-                st.mdat_size_offset,
-                st.mdat_payload_bytes,
-            ))
+            Ok((Arc::clone(&st.bytestream), OutputPass::take(&mut st)))
         }
     };
     let status = match prep {
         Err(e) => e,
-        Ok((kind, hdr_written, bs, mdat_off, payload_bytes)) => {
-            let mut st_hr = S_OK;
-            if !hdr_written {
-                st_hr = csink_ensure_header(obj);
+        Ok((bs, mut pass)) => pass.prepare(bs.as_ptr()).and_then(|()| {
+            match pass.muxer {
+                Some(muxer) => muxer.finalize(),
+                // MP3, ADTS and AC-3 have no container trailer.
+                None => Ok(()),
             }
-            if st_hr >= 0 && kind.ftyp_brand().is_some() {
-                let mdat_off = if hdr_written {
-                    mdat_off
-                } else {
-                    obj.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .mdat_size_offset
-                };
-                if let Ok(end_pos) = bs_get_pos(bs.as_ptr()) {
-                    let mdat_total = 8u64.saturating_add(payload_bytes).min(u32::MAX as u64) as u32;
-                    if bs_set_pos(bs.as_ptr(), mdat_off) >= 0 {
-                        let _ = bs_write_all(bs.as_ptr(), &mdat_total.to_be_bytes());
-                    }
-                    let _ = bs_set_pos(bs.as_ptr(), end_pos);
-                }
-                let moov = build_minimal_moov_box();
-                st_hr = bs_write_all(bs.as_ptr(), &moov);
-            }
-            st_hr
-        }
+        }).map_or_else(|hr| hr, |_| S_OK),
     };
     if !p_callback.is_null() {
         let mut ar: *mut c_void = std::ptr::null_mut();
@@ -1045,35 +1023,73 @@ unsafe extern "win64" fn css_process_sample(this: usize, p_sample: *mut c_void) 
     let Some(parent) = sink_from_offset(ss.parent_sink, 0) else {
         return MF_E_STREAMSINK_REMOVED;
     };
-    let bytes = match read_sample_bytes(p_sample) {
-        Ok(b) => b,
-        Err(hr) => return hr,
+    let (bs, framing, mut pass) = {
+        let mut st = parent.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            return MF_E_STREAMSINK_REMOVED;
+        }
+        if st.finalized {
+            return MF_E_INVALIDREQUEST;
+        }
+        if st.writing {
+            return MF_E_NOTACCEPTING;
+        }
+        let Some(framing) = st.streams.iter().find(|s| s.id == ss.stream_id).map(|s| s.framing) else {
+            return MF_E_STREAMSINK_REMOVED;
+        };
+        st.writing = true;
+        (Arc::clone(&st.bytestream), framing, OutputPass::take(&mut st))
     };
-    let hdr_hr = csink_ensure_header(parent);
-    if hdr_hr < 0 {
-        return hdr_hr;
+    // Do not lock across a guest sample or stream callback. Reentrant
+    // ProcessSample and BeginFinalize observe writing until the packet is done.
+    let result = (|| {
+        let bytes = framing.packet(read_sample_bytes(p_sample)?)?;
+        if parent.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown {
+            return Err(MF_E_STREAMSINK_REMOVED);
+        }
+        pass.prepare(bs.as_ptr())?;
+        if let Some(muxer) = &mut pass.muxer {
+            return muxer.sample((ss.stream_id - 1) as usize, p_sample, &bytes);
+        }
+        check_hr(bs_write_all(bs.as_ptr(), &bytes))?;
+        Ok(bytes.len() as u64)
+    })();
+    let mut st = parent.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.writing = false;
+    st.started |= result.is_ok() || pass.muxer.as_ref().is_some_and(Mp4Sink::started);
+    st.muxer = pass.muxer;
+    result.map_or_else(|hr| hr, |_| S_OK)
+}
+unsafe extern "win64" fn css_place_marker(
+    this: usize,
+    marker_type: u32,
+    marker_val: *const u8,
+    ctx_val: *const u8,
+) -> HRESULT {
+    let Some(ss) = stream_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let Some(parent) = sink_from_offset(ss.parent_sink, 0) else {
+        return MF_E_STREAMSINK_REMOVED;
+    };
+    if marker_type > 3 || (marker_type >= 2 && marker_val.is_null()) {
+        return E_INVALIDARG;
     }
-    let bs = {
+    {
         let st = parent.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return MF_E_STREAMSINK_REMOVED;
         }
-        Arc::clone(&st.bytestream)
-    };
-    let whr = bs_write_all(bs.as_ptr(), &bytes);
-    if whr >= 0 {
-        let mut st = parent.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.mdat_payload_bytes = st.mdat_payload_bytes.saturating_add(bytes.len() as u64);
+        if st.finalized {
+            return MF_E_INVALIDREQUEST;
+        }
+        if st.writing {
+            return MF_E_NOTACCEPTING;
+        }
     }
-    whr
-}
-unsafe extern "win64" fn css_place_marker(
-    _this: usize,
-    _marker_type: u32,
-    _marker_val: *const u8,
-    _ctx_val: *const u8,
-) -> HRESULT {
-    E_NOTIMPL
+    // The compressed sink writes synchronously, so all prior packets have
+    // been consumed when this event is queued. The queue copies the context.
+    css_queue_event(this, crate::misc::mf::ME_STREAM_SINK_MARKER, &GUID_NULL, S_OK, ctx_val)
 }
 unsafe extern "win64" fn css_flush(this: usize) -> HRESULT {
     let Some(ss) = stream_from_offset(this, 0) else {
@@ -1135,10 +1151,23 @@ unsafe extern "win64" fn cth_is_supported(
     if p_mt.is_null() {
         return E_POINTER;
     }
-    if stream_from_offset(this, OFF_TH).is_none() {
+    let Some(ss) = stream_from_offset(this, OFF_TH) else {
         return E_INVALIDARG;
-    }
-    S_OK
+    };
+    let Some(parent) = sink_from_offset(ss.parent_sink, 0) else {
+        return MF_E_STREAMSINK_REMOVED;
+    };
+    let (kind, major) = {
+        let st = parent.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            return MF_E_STREAMSINK_REMOVED;
+        }
+        let Some(stream) = st.streams.iter().find(|s| s.id == ss.stream_id) else {
+            return MF_E_STREAMSINK_REMOVED;
+        };
+        (st.kind, stream.major_type)
+    };
+    kind.framing(p_mt, major).map_or_else(|hr| hr, |_| S_OK)
 }
 unsafe extern "win64" fn cth_get_count(this: usize, pdw: *mut u32) -> HRESULT {
     if pdw.is_null() {
@@ -1178,12 +1207,33 @@ unsafe extern "win64" fn cth_set_current(this: usize, p_mt: *mut c_void) -> HRES
         Ok(c) => c,
         Err(hr) => return hr,
     };
+    let (kind, major) = {
+        let st = parent.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stream) = st.streams.iter().find(|s| s.id == ss.stream_id) else {
+            return MF_E_STREAMSINK_REMOVED;
+        };
+        (st.kind, stream.major_type)
+    };
+    let framing = match kind.framing(cloned.as_ptr(), major) {
+        Ok(value) => value,
+        Err(hr) => return hr,
+    };
     let old = {
         let mut st = parent.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            return MF_E_STREAMSINK_REMOVED;
+        }
+        if st.writing || st.finalized || st.started {
+            return MF_E_INVALIDREQUEST;
+        }
         let Some(stream) = st.streams.iter_mut().find(|s| s.id == ss.stream_id) else {
             return MF_E_STREAMSINK_REMOVED;
         };
-        std::mem::replace(&mut stream.media_type, cloned)
+        stream.framing = framing;
+        let old = std::mem::replace(&mut stream.media_type, cloned);
+        // A rejected first sample can leave a prepared muxer. Replace it
+        // outside the lock if the caller changes the preliminary media type.
+        (old, st.muxer.take())
     };
     drop(old);
     S_OK
@@ -1276,6 +1326,9 @@ unsafe fn create_container_sink(
     if (caps & MFBYTESTREAM_IS_WRITABLE) == 0 {
         return E_INVALIDARG;
     }
+    if kind.mp4_mode().is_some() && caps & 4 == 0 {
+        return crate::misc::mferror::MF_E_BYTESTREAM_NOT_SEEKABLE;
+    }
     let Some(bs) = OwnedCom::retain(p_byte_stream) else {
         return E_POINTER;
     };
@@ -1301,7 +1354,24 @@ unsafe fn create_container_sink(
             Ok(c) => c,
             Err(hr) => return hr,
         };
-        let major = media_type_major(mt_ptr).unwrap_or(default_major);
+        if matches!(kind, ContainerKind::Mp3) {
+            // IMFSinkClassFactory also accepts a partial audio type. Supply the
+            // same default as MFCreateMP3MediaSink on our private copy only.
+            let key = &MF_MT_SUBTYPE as *const Guid as u64;
+            let mut subtype = Guid::ZERO;
+            let hr = com_call_slot(mt_owned.as_ptr(), 10, key, &mut subtype as *mut Guid as u64, 0);
+            if hr == crate::misc::mfplat::MF_E_ATTRIBUTENOTFOUND {
+                let mp3 = mediatype_guid(0x55);
+                let hr = com_call_slot(mt_owned.as_ptr(), 24, key, &mp3 as *const Guid as u64, 0);
+                if hr < 0 {
+                    return hr;
+                }
+            }
+        }
+        let framing = match kind.framing(mt_owned.as_ptr(), default_major) {
+            Ok(value) => value,
+            Err(hr) => return hr,
+        };
         let mut seq: *mut c_void = std::ptr::null_mut();
         let shr = MFCreateEventQueue(&mut seq);
         if shr < 0 || seq.is_null() {
@@ -1312,7 +1382,8 @@ unsafe fn create_container_sink(
         };
         streams.push(ContainerStream {
             id: next_id,
-            major_type: major,
+            major_type: default_major,
+            framing,
             media_type: mt_owned,
             event_queue: seq_owned,
         });
@@ -1328,9 +1399,9 @@ unsafe fn create_container_sink(
             kind,
             shutdown: false,
             finalized: false,
-            header_written: false,
-            mdat_size_offset: 0,
-            mdat_payload_bytes: 0,
+            writing: false,
+            started: false,
+            muxer: None,
             bytestream: bs,
             event_queue: eq_owned,
             clock: None,
@@ -1339,167 +1410,6 @@ unsafe fn create_container_sink(
     });
     std::ptr::write_unaligned(pp_sink, Box::into_raw(obj) as *mut c_void);
     S_OK
-}
-
-// ============================================================================
-// MPEG-4 Byte Stream Handler (IMFByteStreamHandler, 7 slots)
-// ============================================================================
-
-#[repr(C)]
-struct Mp4ByteStreamHandlerObj {
-    vtbl: *const usize,
-    refs: AtomicU32,
-}
-
-#[inline]
-unsafe fn mp4_bsh_ref<'a>(this: usize) -> Option<&'a Mp4ByteStreamHandlerObj> {
-    if this == 0 {
-        None
-    } else {
-        Some(&*(this as *const Mp4ByteStreamHandlerObj))
-    }
-}
-
-unsafe extern "win64" fn mp4_bsh_qi(
-    this: usize,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    write_null_out(ppv);
-    let Some(iid) = read_guid(riid) else {
-        return E_POINTER;
-    };
-    let Some(obj) = mp4_bsh_ref(this) else {
-        return E_INVALIDARG;
-    };
-    if iid == IID_IUnknown || iid == IID_IMFByteStreamHandler {
-        obj.refs.fetch_add(1, Ordering::AcqRel);
-        std::ptr::write_unaligned(ppv, this as *mut c_void);
-        S_OK
-    } else {
-        E_NOINTERFACE
-    }
-}
-unsafe extern "win64" fn mp4_bsh_add_ref(this: usize) -> u32 {
-    mp4_bsh_ref(this).map_or(0, |o| o.refs.fetch_add(1, Ordering::AcqRel) + 1)
-}
-unsafe extern "win64" fn mp4_bsh_release(this: usize) -> u32 {
-    let Some(obj) = mp4_bsh_ref(this) else {
-        return 0;
-    };
-    let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
-    if prev == 1 {
-        let _ = Box::from_raw(this as *mut Mp4ByteStreamHandlerObj);
-        0
-    } else {
-        prev - 1
-    }
-}
-unsafe extern "win64" fn mp4_bsh_begin_create_object(
-    this: usize,
-    p_byte_stream: *mut c_void,
-    _pwsz_url: *const u16,
-    _dw_flags: u32,
-    _p_props: *mut c_void,
-    pp_cancel_cookie: *mut *mut c_void,
-    p_callback: *mut c_void,
-    punk_state: *mut c_void,
-) -> HRESULT {
-    if !pp_cancel_cookie.is_null() {
-        write_null_out(pp_cancel_cookie);
-    }
-    if mp4_bsh_ref(this).is_none() {
-        return E_INVALIDARG;
-    }
-    if p_byte_stream.is_null() || p_callback.is_null() {
-        return E_INVALIDARG;
-    }
-    let mut probe = [0u8; 16];
-    let mut bytes_read = 0u32;
-    let rhr = com_call_slot(
-        p_byte_stream,
-        9,
-        probe.as_mut_ptr() as u64,
-        probe.len() as u64,
-        (&mut bytes_read as *mut u32) as u64,
-    );
-    let is_isobmff = rhr >= 0
-        && bytes_read >= 8
-        && matches!(&probe[4..8], b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide");
-    let status = if is_isobmff {
-        E_NOTIMPL
-    } else {
-        MF_E_UNSUPPORTED_BYTESTREAM_TYPE
-    };
-    let mut ar: *mut c_void = std::ptr::null_mut();
-    let hr = MFCreateAsyncResult(std::ptr::null_mut(), p_callback, punk_state, &mut ar);
-    if hr < 0 {
-        return hr;
-    }
-    let _ = com_call_slot(ar, 5, status as u32 as u64, 0, 0);
-    let phr = MFPutWorkItemEx(MFASYNC_CALLBACK_QUEUE_STANDARD, ar);
-    com_call_release(ar);
-    phr
-}
-unsafe extern "win64" fn mp4_bsh_end_create_object(
-    this: usize,
-    p_result: *mut c_void,
-    p_object_type: *mut u32,
-    pp_object: *mut *mut c_void,
-) -> HRESULT {
-    if mp4_bsh_ref(this).is_none() {
-        return E_INVALIDARG;
-    }
-    if p_result.is_null() || p_object_type.is_null() || pp_object.is_null() {
-        return E_POINTER;
-    }
-    write_null_out(pp_object);
-    std::ptr::write_unaligned(p_object_type, MF_OBJECT_MEDIASOURCE);
-    let status = com_call_slot(p_result, 4, 0, 0, 0);
-    if status < 0 {
-        return status;
-    }
-    let mut obj: *mut c_void = std::ptr::null_mut();
-    let hr = com_call_slot(p_result, 6, (&mut obj as *mut *mut c_void) as u64, 0, 0);
-    if hr < 0 {
-        return hr;
-    }
-    std::ptr::write_unaligned(pp_object, obj);
-    S_OK
-}
-unsafe extern "win64" fn mp4_bsh_cancel(this: usize, _cookie: *mut c_void) -> HRESULT {
-    if mp4_bsh_ref(this).is_none() {
-        return E_INVALIDARG;
-    }
-    MF_E_NOT_FOUND
-}
-unsafe extern "win64" fn mp4_bsh_get_max_bytes(this: usize, pqw: *mut u64) -> HRESULT {
-    if pqw.is_null() {
-        return E_POINTER;
-    }
-    if mp4_bsh_ref(this).is_none() {
-        return E_INVALIDARG;
-    }
-    std::ptr::write_unaligned(pqw, 16);
-    S_OK
-}
-
-fn mp4_bsh_vtable() -> &'static [usize; 7] {
-    static VTBL: OnceLock<[usize; 7]> = OnceLock::new();
-    VTBL.get_or_init(|| {
-        register_vtable([
-            mp4_bsh_qi as *const () as usize,
-            mp4_bsh_add_ref as *const () as usize,
-            mp4_bsh_release as *const () as usize,
-            mp4_bsh_begin_create_object as *const () as usize,
-            mp4_bsh_end_create_object as *const () as usize,
-            mp4_bsh_cancel as *const () as usize,
-            mp4_bsh_get_max_bytes as *const () as usize,
-        ])
-    })
 }
 
 // ============================================================================
@@ -1604,11 +1514,11 @@ unsafe extern "win64" fn cf_create_instance(
     };
     match obj.target {
         FactoryTarget::Mpeg4Handler => {
-            let h = Box::new(Mp4ByteStreamHandlerObj {
-                vtbl: mp4_bsh_vtable().as_ptr(),
-                refs: AtomicU32::new(1),
-            });
-            let ptr = Box::into_raw(h) as *mut c_void;
+            let mut ptr = std::ptr::null_mut();
+            let hr = crate::misc::mf::source_resolver::create_handler(
+                crate::misc::mf::open_mp4_stream, 0, &mut ptr,
+            );
+            if hr < 0 { return hr; }
             let hr = com_call_qi(ptr, riid, ppv);
             com_call_release(ptr);
             hr
@@ -1669,8 +1579,8 @@ unsafe extern "win64" fn scf_create_media_sink(
         return E_INVALIDARG;
     };
     match obj.target {
-        FactoryTarget::Sink(ContainerKind::Mp3) => create_container_sink(
-            ContainerKind::Mp3,
+        FactoryTarget::Sink(kind @ (ContainerKind::Mp3 | ContainerKind::Audio(_))) => create_container_sink(
+            kind,
             p_bs,
             std::ptr::null_mut(),
             p_audio_mt,
@@ -1756,6 +1666,19 @@ pub unsafe extern "win64" fn DllRegisterServer() -> HRESULT {
 
 pub unsafe extern "win64" fn DllUnregisterServer() -> HRESULT {
     S_OK
+}
+
+pub(crate) unsafe fn create_audio_sink(
+    kind: AudioKind,
+    stream: *mut c_void,
+    audio_type: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(out);
+    if audio_type.is_null() {
+        return E_POINTER;
+    }
+    create_container_sink(ContainerKind::Audio(kind), stream, std::ptr::null_mut(), audio_type, out)
 }
 
 pub unsafe extern "win64" fn MFCreateMP3MediaSink(
@@ -1858,6 +1781,7 @@ mod tests {
     struct MemByteStream {
         vtbl: *const usize,
         refs: AtomicU32,
+        write_limit: AtomicU32,
         inner: Mutex<(Vec<u8>, usize)>,
     }
 
@@ -1929,6 +1853,7 @@ mod tests {
         S_OK
     }
     unsafe extern "win64" fn mbs_write(this: usize, pb: *const u8, cb: u32, pcb: *mut u32) -> HRESULT {
+        let cb = cb.min((*(this as *const MemByteStream)).write_limit.load(Ordering::Acquire));
         let mut g = (*(this as *const MemByteStream)).inner.lock().unwrap();
         let pos = g.1;
         let end = pos + cb as usize;
@@ -1978,8 +1903,207 @@ mod tests {
         Box::into_raw(Box::new(MemByteStream {
             vtbl: vt.as_ptr(),
             refs: AtomicU32::new(1),
+            write_limit: AtomicU32::new(u32::MAX),
             inner: Mutex::new((Vec::new(), 0)),
         }))
+    }
+
+    unsafe fn audio_type(subtype: Guid) -> crate::com::ComPtr {
+        let mt = crate::misc::mf::receive_com(|p| MFCreateMediaType(p)).unwrap();
+        for (key, value) in [(MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO), (MF_MT_SUBTYPE, subtype)] {
+            assert_eq!(
+                com_call_slot(mt.as_ptr(), 24, &key as *const Guid as u64, &value as *const Guid as u64, 0),
+                S_OK
+            );
+        }
+        mt
+    }
+
+    unsafe fn packet_sample(bytes: &[u8]) -> crate::com::ComPtr {
+        use crate::misc::mf::receive_com;
+        let sample = receive_com(|p| MFCreateSample(p)).unwrap();
+        let buf = receive_com(|p| MFCreateMemoryBuffer(bytes.len() as u32, p)).unwrap();
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        assert_eq!(com_call_slot(buf.as_ptr(), 3, &mut ptr as *mut _ as u64, 0, 0), S_OK);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        assert_eq!(com_call_slot(buf.as_ptr(), 4, 0, 0, 0), S_OK);
+        assert_eq!(com_call_slot(buf.as_ptr(), 6, bytes.len() as u64, 0, 0), S_OK);
+        assert_eq!(com_call_slot(sample.as_ptr(), 42, buf.as_ptr() as u64, 0, 0), S_OK);
+        sample
+    }
+
+    #[test]
+    fn typed_sinks_write_indexed_aac_and_fragment_decode_times() {
+        use crate::com::ComPtr;
+        use crate::misc::mf::receive_com;
+        use crate::misc::mfreadwrite::{
+            MFAudioFormat_AAC, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+        };
+        type Factory = unsafe extern "win64" fn(
+            *mut c_void, *mut c_void, *mut c_void, *mut *mut c_void,
+        ) -> HRESULT;
+        let factories: [(Factory, &[u8; 4]); 3] = [
+            (MFCreateMPEG4MediaSink, b"isom"),
+            (MFCreate3GPMediaSink, b"3gp6"),
+            (MFCreateFMPEG4MediaSink, b"iso6"),
+        ];
+        let frame = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
+        unsafe {
+            let mt = audio_type(MFAudioFormat_AAC);
+            for (key, value) in [(MF_MT_AUDIO_NUM_CHANNELS, 2), (MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000)] {
+                assert_eq!(com_call_slot(mt.as_ptr(), 21, &key as *const _ as u64, value, 0), S_OK);
+            }
+            for (factory, brand) in factories {
+                let raw = make_mem_bs();
+                (*raw).write_limit.store(5, Ordering::Release);
+                let bs = ComPtr::from_raw(raw.cast()).unwrap();
+                let sink = receive_com(|p| factory(bs.as_ptr(), std::ptr::null_mut(), mt.as_ptr(), p)).unwrap();
+                let stream = receive_com(|p| com_call_slot(sink.as_ptr(), 7, 0, p as u64, 0)).unwrap();
+                let packet = packet_sample(&frame);
+                assert_eq!(
+                    com_call_slot(stream.as_ptr(), 10, packet.as_ptr() as u64, 0, 0),
+                    crate::misc::mferror::MF_E_NO_SAMPLE_TIMESTAMP
+                );
+                assert!((*raw).inner.lock().unwrap().0.is_empty());
+                for pts in [0u64, 213333, 426666] {
+                    assert_eq!(com_call_slot(packet.as_ptr(), 36, pts, 0, 0), S_OK);
+                    assert_eq!(com_call_slot(packet.as_ptr(), 38, 213333, 0, 0), S_OK);
+                    assert_eq!(com_call_slot(stream.as_ptr(), 10, packet.as_ptr() as u64, 0, 0), S_OK);
+                }
+                assert_eq!(com_call_slot(sink.as_ptr(), 12, 0, 0, 0), S_OK);
+                let (data, position) = (*raw).inner.lock().unwrap().clone();
+                assert_eq!(position, data.len());
+                assert_eq!(&data[8..12], brand);
+                let positions = |name: &[u8; 4]| data.windows(4).enumerate()
+                    .filter_map(|(i, word)| (word == name).then_some(i)).collect::<Vec<_>>();
+                let u32_at = |i: usize| u32::from_be_bytes(data[i..i+4].try_into().unwrap());
+                for name in [b"moov", b"trak", b"mp4a", b"esds"] {
+                    assert_eq!(positions(name).len(), 1);
+                }
+                if brand == b"iso6" {
+                    assert_eq!(positions(b"mvex").len(), 1);
+                    assert_eq!(positions(b"moof").len(), 3);
+                    assert_eq!(positions(b"mdat").len(), 3);
+                    for (i, &start) in positions(b"moof").iter().enumerate() {
+                        let base = positions(b"tfdt")[i];
+                        assert_eq!(u32_at(base + 12), 1024 * i as u32);
+                        let run = positions(b"trun")[i];
+                        assert_eq!(u32_at(run + 8), 1);
+                        assert_eq!(u32_at(run + 16), 1024);
+                        assert_eq!(u32_at(run + 20), 6);
+                        let offset = start - 4 + u32_at(run + 12) as usize;
+                        assert_eq!(&data[offset..offset+6], &frame);
+                    }
+                } else {
+                    assert!(positions(b"moof").is_empty());
+                    let table = positions(b"stco")[0];
+                    assert_eq!(u32_at(table + 8), 3);
+                    for i in 0..3 {
+                        let offset = u32_at(table + 12 + i * 4) as usize;
+                        assert_eq!(&data[offset..offset+6], &frame);
+                    }
+                }
+                assert_eq!(com_call_slot(sink.as_ptr(), 11, 0, 0, 0), S_OK);
+            }
+        }
+    }
+
+    #[test]
+    fn typed_3gp_sink_rejects_raw_pcm_before_any_output() {
+        use crate::com::ComPtr;
+        use crate::misc::mfreadwrite::{MFAudioFormat_PCM, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND};
+        unsafe {
+            let mt = audio_type(MFAudioFormat_PCM);
+            for (key, value) in [(MF_MT_AUDIO_NUM_CHANNELS, 2), (MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000)] {
+                assert_eq!(com_call_slot(mt.as_ptr(), 21, &key as *const _ as u64, value, 0), S_OK);
+            }
+            let raw = make_mem_bs();
+            let bs = ComPtr::from_raw(raw.cast()).unwrap();
+            let mut sink = bs.as_ptr();
+            assert_eq!(
+                MFCreate3GPMediaSink(bs.as_ptr(), std::ptr::null_mut(), mt.as_ptr(), &mut sink),
+                MF_E_INVALIDMEDIATYPE
+            );
+            assert!(sink.is_null());
+            assert!((*raw).inner.lock().unwrap().0.is_empty());
+        }
+    }
+
+    #[test]
+    fn compressed_sinks_negotiate_and_write_complete_transport_packets() {
+        use crate::com::ComPtr;
+        use crate::misc::mf::{receive_com, MFCreateAC3MediaSink, MFCreateADTSMediaSink};
+        use crate::misc::mfplat::MF_MT_USER_DATA;
+        use crate::misc::mfreadwrite::{MFAudioFormat_AAC, MF_MT_AAC_PAYLOAD_TYPE};
+        type Factory = unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
+        let ac3 = guid("e06d802c-db46-11cf-b4d1-00805f6cbbea");
+        let ddplus = guid("a7fb87af-2d02-42fb-a4d4-05cd93843bdd");
+        let payload = [1u8, 2, 3, 4];
+        let adts = [0xff, 0xf1, 0x50, 0x80, 0x01, 0x7f, 0xfc, 1, 2, 3, 4];
+        let cases: &[(&str, Factory, Guid, u64, &[u8], &[u8])] = &[
+            ("MFCreateAC3MediaSink", MFCreateAC3MediaSink, ac3, 0, &payload, &payload),
+            ("MFCreateAC3MediaSink", MFCreateAC3MediaSink, ddplus, 0, &payload, &payload),
+            ("MFCreateADTSMediaSink", MFCreateADTSMediaSink, MFAudioFormat_AAC, 0, &payload, &adts),
+            ("MFCreateADTSMediaSink", MFCreateADTSMediaSink, MFAudioFormat_AAC, 1, &adts, &adts),
+        ];
+        unsafe {
+            for &(name, factory, subtype, mode, input, expected) in cases {
+                assert_eq!(crate::lookup("mf.dll", name), Some(factory as *const ()));
+                let raw = make_mem_bs();
+                let bs = ComPtr::from_raw(raw.cast()).unwrap();
+                (*raw).write_limit.store(2, Ordering::Release);
+                let bad = audio_type(mediatype_guid(1));
+                let mut buf = [0xffu8; 9];
+                let out = buf.as_mut_ptr().add(1).cast::<*mut c_void>();
+                assert_eq!(factory(bs.as_ptr(), bad.as_ptr(), out), MF_E_INVALIDMEDIATYPE);
+                assert!(out.read_unaligned().is_null());
+                let mt = audio_type(subtype);
+                if subtype == MFAudioFormat_AAC {
+                    let key = &MF_MT_AAC_PAYLOAD_TYPE as *const Guid as u64;
+                    assert_eq!(com_call_slot(mt.as_ptr(), 21, key, 2, 0), S_OK);
+                    assert_eq!(factory(bs.as_ptr(), mt.as_ptr(), out), MF_E_INVALIDMEDIATYPE);
+                    assert_eq!(com_call_slot(mt.as_ptr(), 21, key, mode, 0), S_OK);
+                    if mode == 0 {
+                        assert_eq!(factory(bs.as_ptr(), mt.as_ptr(), out), MF_E_INVALIDMEDIATYPE);
+                        let mut config = [0u8; 14];
+                        config[12..].copy_from_slice(&[0x12, 0x10]); // AAC-LC, 44100 Hz, stereo
+                        assert_eq!(com_call_slot(mt.as_ptr(), 26, &MF_MT_USER_DATA as *const Guid as u64,
+                            config.as_ptr() as u64, config.len() as u64), S_OK);
+                    }
+                }
+                assert_eq!(factory(bs.as_ptr(), mt.as_ptr(), out), S_OK);
+                assert_eq!(buf[0], 0xff);
+                let sink = ComPtr::from_raw(out.read_unaligned()).unwrap();
+                drop(mt);
+                let ss = receive_com(|p| com_call_slot(sink.as_ptr(), 7, 0, p as u64, 0)).unwrap();
+                let handler = receive_com(|p| com_call_slot(ss.as_ptr(), 9, p as u64, 0, 0)).unwrap();
+                assert_eq!(com_call_slot(handler.as_ptr(), 3, bad.as_ptr() as u64, 0, 0), MF_E_INVALIDMEDIATYPE);
+                assert_eq!(com_call_slot(handler.as_ptr(), 6, bad.as_ptr() as u64, 0, 0), MF_E_INVALIDMEDIATYPE);
+                if subtype == MFAudioFormat_AAC && mode == 0 {
+                    let too_long = packet_sample(&vec![0u8; 8185]);
+                    assert_eq!(com_call_slot(ss.as_ptr(), 10, too_long.as_ptr() as u64, 0, 0), MF_E_INVALIDMEDIATYPE);
+                    assert!((*raw).inner.lock().unwrap().0.is_empty());
+                }
+                let packet = packet_sample(input);
+                assert_eq!(com_call_slot(ss.as_ptr(), 10, packet.as_ptr() as u64, 0, 0), S_OK);
+                assert_eq!(com_call_slot(sink.as_ptr(), 12, 0, 0, 0), S_OK);
+                assert_eq!(com_call_slot(ss.as_ptr(), 10, packet.as_ptr() as u64, 0, 0), MF_E_INVALIDREQUEST);
+                assert_eq!((*raw).inner.lock().unwrap().0.as_slice(), expected);
+                assert_eq!(com_call_slot(sink.as_ptr(), 11, 0, 0, 0), S_OK);
+                assert_eq!(com_call_slot(ss.as_ptr(), 10, packet.as_ptr() as u64, 0, 0), MF_E_STREAMSINK_REMOVED);
+            }
+        }
+    }
+
+    #[test]
+    fn byte_stream_zero_progress_is_not_a_successful_write() {
+        unsafe {
+            let stream = make_mem_bs();
+            (*stream).write_limit.store(0, Ordering::Release);
+            assert_eq!(bs_write_all(stream.cast(), &[1]), E_FAIL);
+            assert!((*stream).inner.lock().unwrap().0.is_empty());
+            com_call_release(stream.cast());
+        }
     }
 
     #[test]
@@ -2027,7 +2151,23 @@ mod tests {
                 0,
             );
 
-            let mut sink: *mut c_void = std::ptr::null_mut();
+            // An untyped stream cannot yield an MP4 sample description.
+            let mut sink = bs;
+            assert_eq!(
+                MFCreateMPEG4MediaSink(bs, vmt, std::ptr::null_mut(), &mut sink),
+                MF_E_INVALIDMEDIATYPE
+            );
+            assert!(sink.is_null());
+            assert!((*bs_raw).inner.lock().unwrap().0.is_empty());
+            use crate::misc::mfreadwrite::{MFVideoFormat_H264, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE};
+            assert_eq!(com_call_slot(vmt, 24, &MF_MT_SUBTYPE as *const _ as u64,
+                &MFVideoFormat_H264 as *const _ as u64, 0), S_OK);
+            for (key, value) in [
+                (MF_MT_FRAME_SIZE, (16u64 << 32) | 16),
+                (MF_MT_FRAME_RATE, (25u64 << 32) | 1),
+            ] {
+                assert_eq!(com_call_slot(vmt, 22, &key as *const _ as u64, value, 0), S_OK);
+            }
             assert_eq!(
                 MFCreateMPEG4MediaSink(bs, vmt, std::ptr::null_mut(), &mut sink),
                 S_OK
@@ -2042,45 +2182,43 @@ mod tests {
                 S_OK
             );
 
-            let mut sample: *mut c_void = std::ptr::null_mut();
-            assert_eq!(MFCreateSample(&mut sample), S_OK);
-            let mut buf: *mut c_void = std::ptr::null_mut();
-            assert_eq!(MFCreateMemoryBuffer(12, &mut buf), S_OK);
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            let mut max_l = 0u32;
-            let mut cur_l = 0u32;
-            assert_eq!(
-                com_call_slot(
-                    buf,
-                    3,
-                    (&mut ptr as *mut *mut u8) as u64,
-                    (&mut max_l as *mut u32) as u64,
-                    (&mut cur_l as *mut u32) as u64,
-                ),
-                S_OK
-            );
-            std::ptr::copy_nonoverlapping(b"MP4PAYLOAD!!".as_ptr(), ptr, 12);
-            let _ = com_call_slot(buf, 4, 0, 0, 0);
-            let _ = com_call_slot(buf, 6, 12, 0, 0);
-            let _ = com_call_slot(sample, 42, buf as u64, 0, 0);
-            com_call_release(buf);
-
-            assert_eq!(com_call_slot(ss, 10, sample as u64, 0, 0), S_OK);
-            com_call_release(sample);
+            // A synthetic 16x16 black H.264 Baseline frame at 25 fps.
+            let sps = [0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x1e, 0xc0, 0x44, 0x00, 0x00, 0x03,
+                0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xca, 0x3c, 0x48, 0x99, 0x20];
+            let pps = [0x68, 0xcb, 0x83, 0xcb, 0x20];
+            let idr = [0x65, 0x88, 0x84, 0x04, 0xbc, 0x98, 0xa0, 0x00, 0x38, 0xa3, 0x80];
+            let mut annex_b = Vec::new();
+            let mut avcc = Vec::new();
+            for nal in [sps.as_slice(), pps.as_slice(), idr.as_slice()] {
+                annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                annex_b.extend_from_slice(nal);
+                avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                avcc.extend_from_slice(nal);
+            }
+            let sample = packet_sample(&annex_b);
+            assert_eq!(com_call_slot(sample.as_ptr(), 36, 0, 0, 0), S_OK);
+            assert_eq!(com_call_slot(sample.as_ptr(), 38, 400000, 0, 0), S_OK);
+            assert_eq!(com_call_slot(ss, 10, sample.as_ptr() as u64, 0, 0), S_OK);
             com_call_release(ss);
 
             // Finalize synchronously (null callback)
             assert_eq!(com_call_slot(sink, 12, 0, 0, 0), S_OK);
 
-            // Verify ftyp + mdat(size=20) + payload + moov boxes were written
+            // The indexed muxer emits an extended mdat size and normalized
+            // length-prefixed NAL units. Check exact atom boundaries.
             let data = (*bs_raw).inner.lock().unwrap().0.clone();
             assert_eq!(&data[4..8], b"ftyp");
             assert_eq!(&data[8..12], b"isom");
-            assert_eq!(&data[28..32], b"mdat");
-            let mdat_sz = u32::from_be_bytes([data[24], data[25], data[26], data[27]]);
-            assert_eq!(mdat_sz, 20);
-            assert_eq!(&data[32..44], b"MP4PAYLOAD!!");
-            assert_eq!(&data[48..52], b"moov");
+            let start = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+            assert_eq!(&data[start..start + 8], b"\x00\x00\x00\x01mdat");
+            let mdat_size = u64::from_be_bytes(data[start + 8..start + 16].try_into().unwrap());
+            assert_eq!(mdat_size as usize, avcc.len() + 16);
+            let end = start + mdat_size as usize;
+            assert_eq!(&data[start + 16..end], avcc.as_slice());
+            assert_eq!(&data[end + 4..end + 8], b"moov");
+            for atom in [b"trak", b"avc1", b"avcC", b"stsz", b"stts"] {
+                assert!(data[end..].windows(4).any(|w| w == atom));
+            }
 
             assert_eq!(com_call_slot(sink, 11, 0, 0, 0), S_OK); // Shutdown
             com_call_release(sink);
@@ -2127,9 +2265,34 @@ mod tests {
                 Some(S_OK as u64)
             );
             assert!(!s1_scf.is_null());
+            {
+                use crate::misc::mf::receive_com;
+                let ss = receive_com(|p| com_call_slot(s1_scf, 7, 0, p as u64, 0)).unwrap();
+                let handler = receive_com(|p| com_call_slot(ss.as_ptr(), 9, p as u64, 0, 0)).unwrap();
+                let current = receive_com(|p| com_call_slot(handler.as_ptr(), 7, p as u64, 0, 0)).unwrap();
+                assert_eq!(compressed_audio::subtype(current.as_ptr()), Ok(mediatype_guid(0x55)));
+                assert!(compressed_audio::subtype(amt).is_err());
+                let pcm = audio_type(mediatype_guid(1));
+                let mut rejected = s1_scf;
+                assert_eq!(
+                    com_call_slot_raw(mp3_scf, 3, &[
+                        bs as u64, 0, pcm.as_ptr() as u64, &mut rejected as *mut *mut c_void as u64,
+                    ]).map(|v| v as HRESULT),
+                    Some(MF_E_INVALIDMEDIATYPE),
+                );
+                assert!(rejected.is_null());
+            }
             com_call_release(s1_scf);
             com_call_release(mp3_scf);
 
+            use crate::misc::mfreadwrite::{
+                MFAudioFormat_AAC, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+            };
+            assert_eq!(com_call_slot(amt, 24, &MF_MT_SUBTYPE as *const _ as u64,
+                &MFAudioFormat_AAC as *const _ as u64, 0), S_OK);
+            for (key, value) in [(MF_MT_AUDIO_NUM_CHANNELS, 2), (MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000)] {
+                assert_eq!(com_call_slot(amt, 21, &key as *const _ as u64, value, 0), S_OK);
+            }
             let mut s2: *mut c_void = std::ptr::null_mut();
             assert_eq!(MFCreateFMPEG4MediaSink(bs, std::ptr::null_mut(), amt, &mut s2), S_OK);
             com_call_release(s2);

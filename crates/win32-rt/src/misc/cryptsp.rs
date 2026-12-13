@@ -1,10 +1,13 @@
 // Ported from Wine 11.23 dlls/cryptsp/ (LGPL-2.1-or-later)
+// CSP default and enumeration semantics adapted from Wine 12.0-rc2
+// dlls/advapi32/crypt.c, Copyright 1999 Ian Schmidt, 2001 Travis Michielsen.
+// SPDX-License-Identifier: LGPL-2.1-or-later
 
 //! `cryptsp.dll`: Windows Cryptographic Service Provider API router.
 //!
 //! Forwards core CryptoAPI (CAPI) exports directly to `crate::advapi32`,
-//! implements provider enumeration/defaults, refcounting, session-key hashing,
-//! and forwards `SystemFunction006`..`035` to `crate::misc::cryptbase`.
+//! implements the process-local provider catalog and defaults shared by both
+//! DLLs, and forwards `SystemFunction006`..`035` to `crate::misc::cryptbase`.
 
 use crate::advapi32;
 use crate::misc::cryptbase::{self, UnicodeString, Ustring};
@@ -24,8 +27,14 @@ const PP_PROVTYPE: u32 = 16;
 const PP_CLIENT_HWND: u32 = 1;
 const PP_KEYEXCHANGE_PIN: u32 = 32;
 const PP_SIGNATURE_PIN: u32 = 33;
-const PLAINTEXTKEYBLOB: u8 = 0x08;
-const CRYPT_LITTLE_ENDIAN: u32 = 0x0000_0001;
+const NTE_BAD_FLAGS: u32 = 0x8009_0009;
+const NTE_BAD_PROVIDER: u32 = 0x8009_0013;
+const NTE_BAD_PROV_TYPE: u32 = 0x8009_0014;
+const NTE_PROV_TYPE_ENTRY_BAD: u32 = 0x8009_0018;
+
+const CRYPT_MACHINE_DEFAULT: u32 = 1;
+const CRYPT_USER_DEFAULT: u32 = 2;
+const CRYPT_DELETE_DEFAULT: u32 = 4;
 
 const PROV_RSA_FULL: u32 = 1;
 const PROV_DSS: u32 = 3;
@@ -58,14 +67,69 @@ fn default_provider_name(prov_type: u32) -> Option<&'static str> {
     }
 }
 
-fn prov_extra_refs() -> &'static Mutex<HashMap<usize, u32>> {
-    static REFS: OnceLock<Mutex<HashMap<usize, u32>>> = OnceLock::new();
-    REFS.get_or_init(|| Mutex::new(HashMap::new()))
+// Keep machine and user preferences distinct. The names refer only to the
+// catalog above. A stored None marks a deleted default, unlike an untouched
+// scope that still has its built-in entry.
+type ProviderDefaults = HashMap<(u32, bool), Option<&'static str>>;
+
+fn default_prov_overrides() -> &'static Mutex<ProviderDefaults> {
+    static OVERRIDES: OnceLock<Mutex<ProviderDefaults>> = OnceLock::new();
+    OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn default_prov_overrides() -> &'static Mutex<HashMap<u32, String>> {
-    static OVERRIDES: OnceLock<Mutex<HashMap<u32, String>>> = OnceLock::new();
-    OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()))
+pub(crate) fn acquire_provider_name(prov_type: u32) -> Result<Option<&'static str>, u32> {
+    let defaults = default_prov_overrides().lock().unwrap();
+    if let Some(Some(name)) = defaults.get(&(prov_type, true)) {
+        return Ok(Some(*name));
+    }
+    match defaults.get(&(prov_type, false)) {
+        Some(Some(name)) => Ok(Some(*name)),
+        Some(None) => Err(NTE_PROV_TYPE_ENTRY_BAD),
+        None => Ok(default_provider_name(prov_type)),
+    }
+}
+
+fn query_default(prov_type: u32, flags: u32) -> Result<&'static str, u32> {
+    if flags & !(CRYPT_USER_DEFAULT | CRYPT_MACHINE_DEFAULT) != 0 {
+        return Err(NTE_BAD_FLAGS);
+    }
+    if prov_type > 999 {
+        return Err(NTE_BAD_PROV_TYPE);
+    }
+    let user = flags & CRYPT_USER_DEFAULT != 0;
+    match default_prov_overrides().lock().unwrap().get(&(prov_type, user)) {
+        Some(Some(name)) => Ok(*name),
+        Some(None) => Err(NTE_PROV_TYPE_ENTRY_BAD),
+        None => default_provider_name(prov_type).ok_or(NTE_PROV_TYPE_NOT_DEF),
+    }
+}
+
+unsafe fn set_default(name: &str, prov_type: u32, flags: u32) -> BOOL {
+    if prov_type > 999 {
+        return set_err(NTE_BAD_PROV_TYPE);
+    }
+    if flags & !(CRYPT_MACHINE_DEFAULT | CRYPT_USER_DEFAULT | CRYPT_DELETE_DEFAULT) != 0
+        || flags == CRYPT_DELETE_DEFAULT
+    {
+        return set_err(NTE_BAD_FLAGS);
+    }
+    if default_provider_name(prov_type).is_none() {
+        return set_err(NTE_BAD_PROVIDER);
+    }
+    let value = if flags & CRYPT_DELETE_DEFAULT != 0 {
+        None
+    } else {
+        let Some(&(_, canonical)) = BUILTIN_PROVIDERS
+            .iter()
+            .find(|(ty, provider)| *ty == prov_type && name.eq_ignore_ascii_case(provider))
+        else {
+            return set_err(NTE_BAD_PROVIDER);
+        };
+        Some(canonical)
+    };
+    let user = flags & CRYPT_USER_DEFAULT != 0;
+    default_prov_overrides().lock().unwrap().insert((prov_type, user), value);
+    TRUE
 }
 
 unsafe fn set_err(code: u32) -> BOOL {
@@ -144,34 +208,10 @@ pub unsafe extern "win64" fn CryptContextAddRef(
     pdw_reserved: *const u32,
     dw_flags: u32,
 ) -> BOOL {
-    if !pdw_reserved.is_null() || dw_flags != 0 {
-        return set_err(err::ERROR_INVALID_PARAMETER);
-    }
-    let mut pt = 0u32;
-    let mut len = 4u32;
-    if advapi32::CryptGetProvParam(h_prov, PP_PROVTYPE, &mut pt as *mut u32 as *mut u8, &mut len, 0)
-        == FALSE
-    {
-        return set_err(NTE_BAD_UID);
-    }
-    let mut refs = prov_extra_refs().lock().unwrap();
-    *refs.entry(h_prov).or_insert(0) += 1;
-    TRUE
+    advapi32::CryptContextAddRef(h_prov, pdw_reserved, dw_flags)
 }
 
 pub unsafe extern "win64" fn CryptReleaseContext(h_prov: usize, dw_flags: u32) -> BOOL {
-    {
-        let mut refs = prov_extra_refs().lock().unwrap();
-        if let Some(cnt) = refs.get_mut(&h_prov) {
-            if *cnt > 0 {
-                *cnt -= 1;
-                if *cnt == 0 {
-                    refs.remove(&h_prov);
-                }
-                return TRUE;
-            }
-        }
-    }
     advapi32::CryptReleaseContext(h_prov, dw_flags)
 }
 
@@ -212,42 +252,7 @@ pub unsafe extern "win64" fn CryptHashSessionKey(
     h_key: usize,
     dw_flags: u32,
 ) -> BOOL {
-    let mut blob_len = 0u32;
-    if advapi32::CryptExportKey(
-        h_key,
-        0,
-        PLAINTEXTKEYBLOB as u32,
-        0,
-        std::ptr::null_mut(),
-        &mut blob_len,
-    ) == FALSE
-    {
-        return FALSE;
-    }
-    if blob_len < 12 {
-        return set_err(err::ERROR_INVALID_DATA);
-    }
-    let mut blob = vec![0u8; blob_len as usize];
-    if advapi32::CryptExportKey(
-        h_key,
-        0,
-        PLAINTEXTKEYBLOB as u32,
-        0,
-        blob.as_mut_ptr(),
-        &mut blob_len,
-    ) == FALSE
-    {
-        return FALSE;
-    }
-    let key_len = u32::from_le_bytes(blob[8..12].try_into().unwrap()) as usize;
-    if 12 + key_len > blob.len() {
-        return set_err(err::ERROR_INVALID_DATA);
-    }
-    let mut material = blob[12..12 + key_len].to_vec();
-    if (dw_flags & CRYPT_LITTLE_ENDIAN) == 0 {
-        material.reverse();
-    }
-    advapi32::CryptHashData(h_hash, material.as_ptr(), material.len() as u32, 0)
+    advapi32::CryptHashSessionKey(h_hash, h_key, dw_flags)
 }
 
 pub unsafe extern "win64" fn CryptGetHashParam(
@@ -458,8 +463,11 @@ pub unsafe extern "win64" fn CryptEnumProvidersA(
     psz_prov_name: LPSTR,
     pcb_prov_name: *mut u32,
 ) -> BOOL {
-    if !pdw_reserved.is_null() || dw_flags != 0 || pdw_prov_type.is_null() || pcb_prov_name.is_null() {
+    if !pdw_reserved.is_null() || pdw_prov_type.is_null() || pcb_prov_name.is_null() {
         return set_err(err::ERROR_INVALID_PARAMETER);
+    }
+    if dw_flags != 0 {
+        return set_err(NTE_BAD_FLAGS);
     }
     let Some(&(pt, name)) = BUILTIN_PROVIDERS.get(dw_index as usize) else {
         return set_err(err::ERROR_NO_MORE_ITEMS);
@@ -476,8 +484,11 @@ pub unsafe extern "win64" fn CryptEnumProvidersW(
     psz_prov_name: LPWSTR,
     pcb_prov_name: *mut u32,
 ) -> BOOL {
-    if !pdw_reserved.is_null() || dw_flags != 0 || pdw_prov_type.is_null() || pcb_prov_name.is_null() {
+    if !pdw_reserved.is_null() || pdw_prov_type.is_null() || pcb_prov_name.is_null() {
         return set_err(err::ERROR_INVALID_PARAMETER);
+    }
+    if dw_flags != 0 {
+        return set_err(NTE_BAD_FLAGS);
     }
     let Some(&(pt, name)) = BUILTIN_PROVIDERS.get(dw_index as usize) else {
         return set_err(err::ERROR_NO_MORE_ITEMS);
@@ -494,8 +505,11 @@ pub unsafe extern "win64" fn CryptEnumProviderTypesA(
     psz_type_name: LPSTR,
     pcb_type_name: *mut u32,
 ) -> BOOL {
-    if !pdw_reserved.is_null() || dw_flags != 0 || pdw_prov_type.is_null() || pcb_type_name.is_null() {
+    if !pdw_reserved.is_null() || pdw_prov_type.is_null() || pcb_type_name.is_null() {
         return set_err(err::ERROR_INVALID_PARAMETER);
+    }
+    if dw_flags != 0 {
+        return set_err(NTE_BAD_FLAGS);
     }
     let Some(&(pt, name)) = BUILTIN_PROV_TYPES.get(dw_index as usize) else {
         return set_err(err::ERROR_NO_MORE_ITEMS);
@@ -512,8 +526,11 @@ pub unsafe extern "win64" fn CryptEnumProviderTypesW(
     psz_type_name: LPWSTR,
     pcb_type_name: *mut u32,
 ) -> BOOL {
-    if !pdw_reserved.is_null() || dw_flags != 0 || pdw_prov_type.is_null() || pcb_type_name.is_null() {
+    if !pdw_reserved.is_null() || pdw_prov_type.is_null() || pcb_type_name.is_null() {
         return set_err(err::ERROR_INVALID_PARAMETER);
+    }
+    if dw_flags != 0 {
+        return set_err(NTE_BAD_FLAGS);
     }
     let Some(&(pt, name)) = BUILTIN_PROV_TYPES.get(dw_index as usize) else {
         return set_err(err::ERROR_NO_MORE_ITEMS);
@@ -525,17 +542,16 @@ pub unsafe extern "win64" fn CryptEnumProviderTypesW(
 pub unsafe extern "win64" fn CryptGetDefaultProviderA(
     dw_prov_type: u32,
     pdw_reserved: *const u32,
-    _dw_flags: u32,
+    dw_flags: u32,
     psz_prov_name: LPSTR,
     pcb_prov_name: *mut u32,
 ) -> BOOL {
     if !pdw_reserved.is_null() || pcb_prov_name.is_null() {
         return set_err(err::ERROR_INVALID_PARAMETER);
     }
-    let override_name = default_prov_overrides().lock().unwrap().get(&dw_prov_type).cloned();
-    let name = match override_name.as_deref().or_else(|| default_provider_name(dw_prov_type)) {
-        Some(n) => n,
-        None => return set_err(NTE_PROV_TYPE_NOT_DEF),
+    let name = match query_default(dw_prov_type, dw_flags) {
+        Ok(n) => n,
+        Err(code) => return set_err(code),
     };
     write_ansi_sized(name, psz_prov_name, pcb_prov_name)
 }
@@ -543,55 +559,52 @@ pub unsafe extern "win64" fn CryptGetDefaultProviderA(
 pub unsafe extern "win64" fn CryptGetDefaultProviderW(
     dw_prov_type: u32,
     pdw_reserved: *const u32,
-    _dw_flags: u32,
+    dw_flags: u32,
     psz_prov_name: LPWSTR,
     pcb_prov_name: *mut u32,
 ) -> BOOL {
     if !pdw_reserved.is_null() || pcb_prov_name.is_null() {
         return set_err(err::ERROR_INVALID_PARAMETER);
     }
-    let override_name = default_prov_overrides().lock().unwrap().get(&dw_prov_type).cloned();
-    let name = match override_name.as_deref().or_else(|| default_provider_name(dw_prov_type)) {
-        Some(n) => n,
-        None => return set_err(NTE_PROV_TYPE_NOT_DEF),
+    let name = match query_default(dw_prov_type, dw_flags) {
+        Ok(n) => n,
+        Err(code) => return set_err(code),
     };
     write_wide_sized(name, psz_prov_name, pcb_prov_name)
 }
 
 pub unsafe extern "win64" fn CryptSetProviderA(psz_prov_name: LPCSTR, dw_prov_type: u32) -> BOOL {
-    CryptSetProviderExA(psz_prov_name, dw_prov_type, std::ptr::null(), 0)
+    CryptSetProviderExA(psz_prov_name, dw_prov_type, std::ptr::null(), CRYPT_USER_DEFAULT)
 }
 
 pub unsafe extern "win64" fn CryptSetProviderW(psz_prov_name: LPCWSTR, dw_prov_type: u32) -> BOOL {
-    CryptSetProviderExW(psz_prov_name, dw_prov_type, std::ptr::null(), 0)
+    CryptSetProviderExW(psz_prov_name, dw_prov_type, std::ptr::null(), CRYPT_USER_DEFAULT)
 }
 
 pub unsafe extern "win64" fn CryptSetProviderExA(
     psz_prov_name: LPCSTR,
     dw_prov_type: u32,
     pdw_reserved: *const u32,
-    _dw_flags: u32,
+    dw_flags: u32,
 ) -> BOOL {
-    if !pdw_reserved.is_null() || psz_prov_name.is_null() || dw_prov_type == 0 {
+    if !pdw_reserved.is_null() || psz_prov_name.is_null() {
         return set_err(err::ERROR_INVALID_PARAMETER);
     }
     let name = crate::strings::from_ansi(psz_prov_name);
-    default_prov_overrides().lock().unwrap().insert(dw_prov_type, name);
-    TRUE
+    set_default(&name, dw_prov_type, dw_flags)
 }
 
 pub unsafe extern "win64" fn CryptSetProviderExW(
     psz_prov_name: LPCWSTR,
     dw_prov_type: u32,
     pdw_reserved: *const u32,
-    _dw_flags: u32,
+    dw_flags: u32,
 ) -> BOOL {
-    if !pdw_reserved.is_null() || psz_prov_name.is_null() || dw_prov_type == 0 {
+    if !pdw_reserved.is_null() || psz_prov_name.is_null() {
         return set_err(err::ERROR_INVALID_PARAMETER);
     }
     let name = crate::strings::from_wide(psz_prov_name);
-    default_prov_overrides().lock().unwrap().insert(dw_prov_type, name);
-    TRUE
+    set_default(&name, dw_prov_type, dw_flags)
 }
 
 // ============================================================================
@@ -788,6 +801,43 @@ mod tests {
     const CALG_AES_128: u32 = 0x0000_660E;
     const CRYPT_EXPORTABLE: u32 = 0x0000_0001;
     const HP_HASHVAL: u32 = 0x0002;
+
+    #[test]
+    fn local_provider_preferences_are_scoped_and_used_by_acquire() {
+        use std::ptr::{null, null_mut};
+        struct Restore(ProviderDefaults);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *default_prov_overrides().lock().unwrap() = std::mem::take(&mut self.0);
+            }
+        }
+        let _restore = Restore(std::mem::take(&mut *default_prov_overrides().lock().unwrap()));
+        unsafe {
+            let machine = crate::strings::to_wide_z(BUILTIN_PROVIDERS[1].1);
+            let user = b"Microsoft Base Cryptographic Provider v1.0\0";
+            assert_eq!(advapi32::CryptSetProviderExW(machine.as_ptr(), 1, null(), CRYPT_MACHINE_DEFAULT), TRUE);
+            assert_eq!(advapi32::CryptSetProviderA(user.as_ptr(), 1), TRUE);
+            let mut len = 0;
+            assert_eq!(CryptGetDefaultProviderA(1, null(), CRYPT_USER_DEFAULT, null_mut(), &mut len), TRUE);
+            assert_eq!(len, user.len() as u32);
+            assert_eq!(query_default(1, CRYPT_MACHINE_DEFAULT), Ok(BUILTIN_PROVIDERS[1].1));
+            let mut prov = 0;
+            assert_eq!(CryptAcquireContextA(&mut prov, null(), null(), 1, CRYPT_VERIFYCONTEXT), TRUE);
+            let mut data = [0u8; 128];
+            len = data.len() as u32;
+            assert_eq!(CryptGetProvParam(prov, 4, data.as_mut_ptr(), &mut len, 0), TRUE);
+            assert_eq!(&data[..len as usize], user);
+            assert_eq!(CryptReleaseContext(prov, 0), TRUE);
+            assert_eq!(CryptSetProviderExA(user.as_ptr(), 1, null(), CRYPT_DELETE_DEFAULT), FALSE);
+            assert_eq!(crate::teb::last_error(), NTE_BAD_FLAGS);
+            assert_eq!(CryptSetProviderA(b"not installed\0".as_ptr(), 1), FALSE);
+            assert_eq!(crate::teb::last_error(), NTE_BAD_PROVIDER);
+            assert_eq!(CryptSetProviderExA(user.as_ptr(), 1, null(), CRYPT_USER_DEFAULT | CRYPT_DELETE_DEFAULT), TRUE);
+            assert_eq!(query_default(1, CRYPT_USER_DEFAULT), Err(NTE_PROV_TYPE_ENTRY_BAD));
+            assert_eq!(acquire_provider_name(1), Ok(Some(BUILTIN_PROVIDERS[1].1)));
+            assert_eq!(query_default(1000, 0), Err(NTE_BAD_PROV_TYPE));
+        }
+    }
 
     #[test]
     fn capi_context_hash_addref_and_encrypt_roundtrip() {

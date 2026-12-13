@@ -4,8 +4,8 @@
 //! Default process ANSI/OEM code page is UTF-8 (65001, matching Windows 10 1903+
 //! "Use Unicode UTF-8 for worldwide language support"), while explicit Windows
 //! code pages (1250–1258, 932, 936, 949, 950, 437, 850, 866, 28591, etc.) and
-//! arbitrary Windows LCIDs / BCP-47 locale names are resolved dynamically via
-//! `libicucore`.
+//! the installed LCIDs and locale names are resolved through the ICU data
+//! and the Windows-specific NLS profiles under this module.
 
 use crate::strings::*;
 use crate::teb;
@@ -23,6 +23,7 @@ pub const CP_ACP: u32 = 0;
 pub const CP_OEMCP: u32 = 1;
 pub const CP_MACCP: u32 = 2;
 pub const CP_THREAD_ACP: u32 = 3;
+const CP_SYMBOL: u32 = 42;
 pub const CP_UTF7: u32 = 65000;
 pub const CP_UTF8: u32 = 65001;
 
@@ -46,6 +47,8 @@ mod icu {
 
     pub const UDAT_ERAS: i32 = 0;
     pub const UDAT_MONTHS: i32 = 1;
+    pub const UDAT_STANDALONE_MONTHS: i32 = 10;
+    pub const UDAT_STANDALONE_SHORT_MONTHS: i32 = 11;
     pub const UDAT_SHORT_MONTHS: i32 = 2;
     pub const UDAT_WEEKDAYS: i32 = 3;
     pub const UDAT_SHORT_WEEKDAYS: i32 = 4;
@@ -54,25 +57,25 @@ mod icu {
 
     pub const UNUM_DECIMAL: i32 = 1;
     pub const UNUM_CURRENCY: i32 = 2;
+    pub const UNUM_PERCENT: i32 = 3;
+    pub const UNUM_CURRENCY_ACCOUNTING: i32 = 12;
 
     pub const UNUM_DECIMAL_SEPARATOR_SYMBOL: i32 = 0;
     pub const UNUM_GROUPING_SEPARATOR_SYMBOL: i32 = 1;
     pub const UNUM_PERCENT_SYMBOL: i32 = 3;
-    pub const UNUM_ZERO_DIGIT_SYMBOL: i32 = 4;
     pub const UNUM_MINUS_SIGN_SYMBOL: i32 = 6;
     pub const UNUM_CURRENCY_SYMBOL: i32 = 8;
     pub const UNUM_INTL_CURRENCY_SYMBOL: i32 = 9;
-    pub const UNUM_MONETARY_SEPARATOR_SYMBOL: i32 = 10;
     pub const UNUM_PERMILL_SYMBOL: i32 = 12;
     pub const UNUM_INFINITY_SYMBOL: i32 = 14;
     pub const UNUM_NAN_SYMBOL: i32 = 15;
-    pub const UNUM_MONETARY_GROUPING_SEPARATOR_SYMBOL: i32 = 17;
 
     pub const UNUM_MAX_FRACTION_DIGITS: i32 = 6;
     pub const UNUM_GROUPING_SIZE: i32 = 10;
     pub const UNUM_SECONDARY_GROUPING_SIZE: i32 = 15;
 
     pub const UCAL_FIRST_DAY_OF_WEEK: i32 = 1;
+    pub const UCAL_MINIMAL_DAYS_IN_FIRST_WEEK: i32 = 2;
 
     pub const UCOL_CASE_FIRST: i32 = 2;
     pub const UCOL_STRENGTH: i32 = 5;
@@ -106,7 +109,43 @@ mod icu {
         *mut i32,
     );
 
+    type SearchOpen = unsafe extern "C" fn(
+        *const u16, i32, *const u16, i32, *const c_void, *mut c_void, *mut i32,
+    ) -> *mut c_void;
+    type SearchStep = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
+
+    pub struct SearchApi {
+        pub open: SearchOpen,
+        pub set_attribute: unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32),
+        pub first: SearchStep,
+        pub last: SearchStep,
+        pub next: SearchStep,
+        pub previous: SearchStep,
+        pub length: unsafe extern "C" fn(*const c_void) -> i32,
+        pub close: unsafe extern "C" fn(*mut c_void),
+    }
+
+    type CharName = unsafe extern "C" fn(i32, i32, *mut c_char, i32, *mut i32) -> i32;
+    type Decomposition = unsafe extern "C" fn(*const c_void, i32, *mut u16, i32, *mut i32) -> i32;
+
+    pub struct CharacterApi {
+        pub direction: unsafe extern "C" fn(i32) -> i32,
+        pub name: CharName,
+        pub nfkd: unsafe extern "C" fn(*mut i32) -> *const c_void,
+        pub raw: Decomposition,
+    }
+
+    type ComposePair = unsafe extern "C" fn(*const c_void, i32, i32) -> i32;
+    type CollatorVersion = unsafe extern "C" fn(*const c_void, *mut u8);
+    type CollatorLocale = unsafe extern "C" fn(*const c_void, i32, *mut i32) -> *const c_char;
+
     pub struct IcuNls {
+        pub decomposition: Option<Decomposition>,
+        pub compose_pair: Option<ComposePair>,
+        pub ucol_version: Option<CollatorVersion>,
+        pub ucol_locale: Option<CollatorLocale>,
+        pub search: Option<SearchApi>,
+        pub characters: Option<CharacterApi>,
         pub uloc_to_language_tag: unsafe extern "C" fn(*const c_char, *mut c_char, i32, i8, *mut i32) -> i32,
         pub uloc_for_language_tag: unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32, *mut i32) -> i32,
         pub uloc_get_lcid: unsafe extern "C" fn(*const c_char) -> u32,
@@ -114,7 +153,6 @@ mod icu {
         pub uloc_get_language: unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32,
         pub uloc_get_country: unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32,
         pub uloc_get_script: unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32,
-        pub uloc_get_parent: unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32,
         pub uloc_get_iso3_language: unsafe extern "C" fn(*const c_char) -> *const c_char,
         pub uloc_get_iso3_country: unsafe extern "C" fn(*const c_char) -> *const c_char,
         pub uloc_get_display_name: unsafe extern "C" fn(*const c_char, *const c_char, *mut u16, i32, *mut i32) -> i32,
@@ -205,7 +243,30 @@ mod icu {
                     std::mem::transmute::<*mut c_void, $ty>(p)
                 }};
             }
+            // An older system ICU may lack string search. Resolve it
+            // independently so basic conversions remain available there.
+            let search = (|| Some(SearchApi {
+                open: sym!(c"usearch_openFromCollator", SearchOpen),
+                set_attribute: sym!(c"usearch_setAttribute", unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32)),
+                first: sym!(c"usearch_first", SearchStep),
+                last: sym!(c"usearch_last", SearchStep),
+                next: sym!(c"usearch_next", SearchStep),
+                previous: sym!(c"usearch_previous", SearchStep),
+                length: sym!(c"usearch_getMatchedLength", unsafe extern "C" fn(*const c_void) -> i32),
+                close: sym!(c"usearch_close", unsafe extern "C" fn(*mut c_void)),
+            }))();
             Some(IcuNls {
+                decomposition: (|| Some(sym!(c"unorm2_getDecomposition", Decomposition)))(),
+                compose_pair: (|| Some(sym!(c"unorm2_composePair", ComposePair)))(),
+                ucol_version: (|| Some(sym!(c"ucol_getVersion", CollatorVersion)))(),
+                ucol_locale: (|| Some(sym!(c"ucol_getLocaleByType", CollatorLocale)))(),
+                search,
+                characters: (|| Some(CharacterApi {
+                    direction: sym!(c"u_charDirection", unsafe extern "C" fn(i32) -> i32),
+                    name: sym!(c"u_charName", CharName),
+                    nfkd: sym!(c"unorm2_getNFKDInstance", unsafe extern "C" fn(*mut i32) -> *const c_void),
+                    raw: sym!(c"unorm2_getRawDecomposition", Decomposition),
+                }))(),
                 uloc_to_language_tag: sym!(c"uloc_toLanguageTag", unsafe extern "C" fn(*const c_char, *mut c_char, i32, i8, *mut i32) -> i32),
                 uloc_for_language_tag: sym!(c"uloc_forLanguageTag", unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32, *mut i32) -> i32),
                 uloc_get_lcid: sym!(c"uloc_getLCID", unsafe extern "C" fn(*const c_char) -> u32),
@@ -213,7 +274,6 @@ mod icu {
                 uloc_get_language: sym!(c"uloc_getLanguage", unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32),
                 uloc_get_country: sym!(c"uloc_getCountry", unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32),
                 uloc_get_script: sym!(c"uloc_getScript", unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32),
-                uloc_get_parent: sym!(c"uloc_getParent", unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32),
                 uloc_get_iso3_language: sym!(c"uloc_getISO3Language", unsafe extern "C" fn(*const c_char) -> *const c_char),
                 uloc_get_iso3_country: sym!(c"uloc_getISO3Country", unsafe extern "C" fn(*const c_char) -> *const c_char),
                 uloc_get_display_name: sym!(c"uloc_getDisplayName", unsafe extern "C" fn(*const c_char, *const c_char, *mut u16, i32, *mut i32) -> i32),
@@ -352,66 +412,122 @@ mod icu {
     }
 }
 
-/// Map a Windows code page number to its ICU converter name.
-pub(crate) fn icu_cp_name(cp: u32) -> Option<&'static str> {
-    match cp {
-        65001 => Some("UTF-8"),
-        65000 => Some("UTF-7"),
-        1200 => Some("UTF-16LE"),
-        1201 => Some("UTF-16BE"),
-        20127 => Some("US-ASCII"),
-        1250 => Some("windows-1250"),
-        1251 => Some("windows-1251"),
-        1252 => Some("windows-1252"),
-        1253 => Some("windows-1253"),
-        1254 => Some("windows-1254"),
-        1255 => Some("windows-1255"),
-        1256 => Some("windows-1256"),
-        1257 => Some("windows-1257"),
-        1258 => Some("windows-1258"),
-        932 => Some("windows-932"),
-        936 => Some("windows-936"),
-        949 => Some("windows-949"),
-        950 => Some("windows-950"),
-        874 => Some("windows-874"),
-        437 => Some("IBM437"),
-        737 => Some("IBM737"),
-        775 => Some("IBM775"),
-        850 => Some("IBM850"),
-        852 => Some("IBM852"),
-        855 => Some("IBM855"),
-        857 => Some("IBM857"),
-        860 => Some("IBM860"),
-        861 => Some("IBM861"),
-        862 => Some("IBM862"),
-        863 => Some("IBM863"),
-        865 => Some("IBM865"),
-        866 => Some("IBM866"),
-        869 => Some("IBM869"),
-        28591 => Some("ISO-8859-1"),
-        28592 => Some("ISO-8859-2"),
-        28593 => Some("ISO-8859-3"),
-        28594 => Some("ISO-8859-4"),
-        28595 => Some("ISO-8859-5"),
-        28596 => Some("ISO-8859-6"),
-        28597 => Some("ISO-8859-7"),
-        28598 => Some("ISO-8859-8"),
-        28599 => Some("ISO-8859-9"),
-        28605 => Some("ISO-8859-15"),
-        _ => None,
-    }
+mod bestfit;
+mod codepages;
+mod dbcs;
+mod utf7;
+
+// Wine 12.0-rc2 dlls/kernelbase/locale.c, codepage_names. See codepages.rs.
+// Each ICU name chooses the base converter. The Windows-specific maps
+// in codepages.rs and dbcs.rs supply the final character assignments.
+// UTF-16 names are available to internal converters, but do not have a
+// multibyte NLS code page table. Aliases are selectors, not page IDs.
+macro_rules! code_pages {
+    ($($cp:literal => ($name:literal, $label:literal)),+ $(,)?) => {
+        const CODE_PAGES: &[u32] = &[$($cp),+];
+
+        pub(crate) fn icu_cp_name(cp: u32) -> Option<&'static str> {
+            match cp {
+                $($cp => Some($name),)+
+                1200 => Some("UTF-16LE"),
+                1201 => Some("UTF-16BE"),
+                _ => None,
+            }
+        }
+
+        fn code_page_label(cp: u32) -> &'static str {
+            match cp {
+                $($cp => $label,)+
+                _ => "",
+            }
+        }
+    };
+}
+
+code_pages! {
+    37 => ("IBM037", "IBM EBCDIC US Canada"),
+    437 => ("IBM437", "OEM United States"),
+    500 => ("IBM500", "IBM EBCDIC International"),
+    708 => ("ISO-8859-6", "Arabic ASMO"),
+    720 => ("windows-720", "Arabic (Transparent ASMO)"),
+    737 => ("IBM737", "OEM Greek 437G"),
+    775 => ("IBM775", "OEM Baltic"),
+    850 => ("IBM850", "OEM Multilingual Latin 1"),
+    852 => ("IBM852", "OEM Slovak Latin 2"),
+    855 => ("IBM855", "OEM Cyrillic"),
+    857 => ("IBM857", "OEM Turkish"),
+    860 => ("IBM860", "OEM Portuguese"),
+    861 => ("IBM861", "OEM Icelandic"),
+    862 => ("IBM862", "OEM Hebrew"),
+    863 => ("IBM863", "OEM Canadian French"),
+    864 => ("IBM864", "OEM Arabic"),
+    865 => ("IBM865", "OEM Nordic"),
+    866 => ("IBM866", "OEM Russian"),
+    869 => ("IBM869", "OEM Greek"),
+    874 => ("windows-874", "ANSI/OEM Thai"),
+    875 => ("IBM875", "IBM EBCDIC Greek"),
+    932 => ("windows-932", "ANSI/OEM Japanese Shift-JIS"),
+    936 => ("windows-936", "ANSI/OEM Simplified Chinese GBK"),
+    949 => ("windows-949", "ANSI/OEM Korean Unified Hangul"),
+    950 => ("windows-950", "ANSI/OEM Traditional Chinese Big5"),
+    1026 => ("IBM1026", "IBM EBCDIC Latin 5 Turkish"),
+    1250 => ("windows-1250", "ANSI Eastern Europe"),
+    1251 => ("windows-1251", "ANSI Cyrillic"),
+    1252 => ("windows-1252", "ANSI Latin 1"),
+    1253 => ("windows-1253", "ANSI Greek"),
+    1254 => ("windows-1254", "ANSI Turkish"),
+    1255 => ("windows-1255", "ANSI Hebrew"),
+    1256 => ("windows-1256", "ANSI Arabic"),
+    1257 => ("windows-1257", "ANSI Baltic"),
+    1258 => ("windows-1258", "ANSI/OEM Viet Nam"),
+    1361 => ("windows-949", "Korean Johab"),
+    10000 => ("macintosh", "Mac Roman"),
+    10001 => ("windows-932", "Mac Japanese"),
+    10002 => ("windows-950", "Mac Traditional Chinese"),
+    10003 => ("EUC-KR", "Mac Korean"),
+    10004 => ("ISO-8859-6", "Mac Arabic"),
+    10005 => ("macintosh", "Mac Hebrew"),
+    10006 => ("windows-10006", "Mac Greek"),
+    10007 => ("windows-10007", "Mac Cyrillic"),
+    10008 => ("windows-936", "Mac Simplified Chinese"),
+    10010 => ("macintosh", "Mac Romanian"),
+    10017 => ("windows-10007", "Mac Ukrainian"),
+    10021 => ("windows-874", "Mac Thai"),
+    10029 => ("windows-10029", "Mac Latin 2"),
+    10079 => ("macintosh", "Mac Icelandic"),
+    10081 => ("windows-10081", "Mac Turkish"),
+    10082 => ("macintosh", "Mac Croatian"),
+    20127 => ("US-ASCII", "US-ASCII (7bit)"),
+    20866 => ("KOI8-R", "Russian KOI8"),
+    20932 => ("ibm-954", "EUC-JP"),
+    20949 => ("EUC-KR", "Korean Wansung"),
+    21866 => ("KOI8-U", "Ukrainian KOI8"),
+    28591 => ("ISO-8859-1", "ISO 8859-1 Latin 1"),
+    28592 => ("ISO-8859-2", "ISO 8859-2 Latin 2 (East European)"),
+    28593 => ("ISO-8859-3", "ISO 8859-3 Latin 3 (South European)"),
+    28594 => ("ISO-8859-4", "ISO 8859-4 Latin 4 (Baltic old)"),
+    28595 => ("ISO-8859-5", "ISO 8859-5 Cyrillic"),
+    28596 => ("ISO-8859-6", "ISO 8859-6 Arabic"),
+    28597 => ("ISO-8859-7", "ISO 8859-7 Greek"),
+    28598 => ("ISO-8859-8", "ISO 8859-8 Hebrew"),
+    28599 => ("ISO-8859-9", "ISO 8859-9 Latin 5 (Turkish)"),
+    28603 => ("ISO-8859-13", "ISO 8859-13 Latin 7 (Baltic)"),
+    28605 => ("ISO-8859-15", "ISO 8859-15 Latin 9 (Euro)"),
+    65000 => ("UTF-7", "65000 (UTF-7)"),
+    65001 => ("UTF-8", "65001 (UTF-8)"),
 }
 
 pub fn resolve_cp(cp: u32) -> u32 {
     match cp {
-        CP_ACP | CP_OEMCP | CP_MACCP | CP_THREAD_ACP => ACP,
+        CP_ACP | CP_OEMCP => ACP,
+        CP_MACCP => 10000, // LOCALE_IDEFAULTMACCODEPAGE of the system locale
+        CP_THREAD_ACP => THREAD_LOCALE.with(|id| lcid_code_page(id.get())),
         c => c,
     }
 }
 
 pub fn valid_cp(cp: u32) -> bool {
-    let c = resolve_cp(cp);
-    icu_cp_name(c).is_some()
+    codepages::installed(resolve_cp(cp))
 }
 
 pub unsafe extern "win64" fn GetACP() -> u32 {
@@ -421,25 +537,20 @@ pub unsafe extern "win64" fn GetOEMCP() -> u32 {
     ACP
 }
 pub unsafe extern "win64" fn IsValidCodePage(cp: u32) -> BOOL {
-    valid_cp(cp) as BOOL
+    codepages::installed(cp) as BOOL
 }
 pub unsafe extern "win64" fn IsDBCSLeadByte(_b: u8) -> BOOL {
     FALSE
 }
 pub unsafe extern "win64" fn IsDBCSLeadByteEx(cp: u32, b: u8) -> BOOL {
-    let is_lead = match resolve_cp(cp) {
-        932 => (0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b),
-        936 | 949 | 950 => (0x81..=0xFE).contains(&b),
-        _ => false,
-    };
-    is_lead as BOOL
+    dbcs::is_lead(resolve_cp(cp), b) as BOOL
 }
 
 pub(crate) fn cp_max_char_size(cp: u32) -> u32 {
     match resolve_cp(cp) {
         65001 => 4,
         65000 => 5,
-        932 | 936 | 949 | 950 => 2,
+        c if !dbcs::lead_ranges(c).is_empty() => 2,
         c => {
             if let (Some(a), Some(name)) = (icu::api(), icu_cp_name(c)) {
                 let cn = icu::c_str(name);
@@ -464,56 +575,45 @@ pub unsafe extern "win64" fn GetCPInfo(cp: u32, info: *mut u8) -> BOOL {
         return FALSE;
     }
     let c = resolve_cp(cp);
-    std::ptr::write_bytes(info, 0, 20);
+    std::ptr::write_bytes(info, 0, 18);
     (info as *mut u32).write_unaligned(cp_max_char_size(c));
-    *info.add(4) = b'?';
-    // Populate LeadByte ranges for DBCS Windows codepages.
-    match c {
-        932 => {
-            *info.add(6) = 0x81;
-            *info.add(7) = 0x9F;
-            *info.add(8) = 0xE0;
-            *info.add(9) = 0xFC;
-        }
-        936 | 949 | 950 => {
-            *info.add(6) = 0x81;
-            *info.add(7) = 0xFE;
-        }
-        _ => {}
+    *info.add(4) = codepages::default_byte(c);
+    for (i, &(first, last)) in dbcs::lead_ranges(c).iter().enumerate() {
+        info.add(6 + i * 2).write(first);
+        info.add(7 + i * 2).write(last);
+    }
+    TRUE
+}
+
+// CPINFOEXA/W share the first 24 bytes, including UnicodeDefaultChar.
+// Only the trailing MAX_PATH-element CodePageName changes character width.
+unsafe fn cp_info_ex(cp: u32, info: *mut u8, wide: bool) -> BOOL {
+    if GetCPInfo(cp, info) == 0 {
+        return FALSE;
+    }
+    let c = resolve_cp(cp);
+    let replacement = match c {
+        CP_UTF7 | CP_UTF8 => 0xfffd,
+        _ => dbcs::replacement(c),
+    };
+    info.add(18).cast::<u16>().write_unaligned(replacement);
+    info.add(20).cast::<u32>().write_unaligned(c);
+    let name = code_page_label(c);
+    if wide {
+        write_wide_trunc(name, info.add(24) as *mut u16, 260);
+    } else if !write_ansi_buf(name, info.add(24), 260).0 {
+        set_err(err::ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
     }
     TRUE
 }
 
 pub unsafe extern "win64" fn GetCPInfoExW(cp: u32, _flags: u32, info: *mut u8) -> BOOL {
-    if GetCPInfo(cp, info) == 0 {
-        return FALSE;
-    }
-    let c = resolve_cp(cp);
-    (info.add(18) as *mut u16).write_unaligned(if c == 65001 { 0xFFFD } else { b'?' as u16 });
-    (info.add(20) as *mut u32).write_unaligned(c);
-    let name = match c {
-        65001 => "65001 (UTF-8)",
-        1250 => "1250  (ANSI - Central Europe)",
-        1251 => "1251  (ANSI - Cyrillic)",
-        1252 => "1252  (ANSI - Latin I)",
-        1253 => "1253  (ANSI - Greek)",
-        1254 => "1254  (ANSI - Turkish)",
-        1255 => "1255  (ANSI - Hebrew)",
-        1256 => "1256  (ANSI - Arabic)",
-        1257 => "1257  (ANSI - Baltic)",
-        1258 => "1258  (ANSI - Viet Nam)",
-        932 => "932   (ANSI/OEM - Japanese Shift-JIS)",
-        936 => "936   (ANSI/OEM - Simplified Chinese GBK)",
-        949 => "949   (ANSI/OEM - Korean)",
-        950 => "950   (ANSI/OEM - Traditional Chinese Big5)",
-        437 => "437   (OEM - United States)",
-        850 => "850   (OEM - Multilingual Latin I)",
-        866 => "866   (OEM - Russian)",
-        28591 => "28591 (ISO 8859-1 Latin I)",
-        _ => icu_cp_name(c).unwrap_or(""),
-    };
-    write_wide_trunc(name, info.add(24) as *mut u16, 260);
-    TRUE
+    cp_info_ex(cp, info, true)
+}
+
+pub unsafe extern "win64" fn GetCPInfoExA(cp: u32, _flags: u32, info: *mut u8) -> BOOL {
+    cp_info_ex(cp, info, false)
 }
 
 pub(crate) fn decode_cp_to_utf16(cp: u32, src: &[u8]) -> Result<Vec<u16>, u32> {
@@ -521,6 +621,15 @@ pub(crate) fn decode_cp_to_utf16(cp: u32, src: &[u8]) -> Result<Vec<u16>, u32> {
 }
 
 pub(crate) fn decode_cp_to_utf16_strict(cp: u32, src: &[u8], strict: bool) -> Result<Vec<u16>, u32> {
+    if cp == CP_UTF7 {
+        return Ok(utf7::decode(src));
+    }
+    if let Some(page) = codepages::single_byte(cp) {
+        return page.decode(src, strict);
+    }
+    if !dbcs::lead_ranges(cp).is_empty() {
+        return dbcs::page(cp).ok_or(err::ERROR_INVALID_PARAMETER)?.decode(src, strict);
+    }
     if let (Some(a), Some(name)) = (icu::api(), icu_cp_name(cp)) {
         let cn = icu::c_str(name);
         unsafe {
@@ -607,6 +716,12 @@ unsafe extern "C" fn track_from_u_subst_cb(
 }
 
 pub(crate) fn encode_utf16_to_cp(cp: u32, src: &[u16], default: Option<u8>) -> Result<(Vec<u8>, bool), u32> {
+    if cp == CP_UTF7 {
+        return utf7::bytes(src);
+    }
+    if !matches!(cp, CP_UTF8 | 1200 | 1201) && CODE_PAGES.binary_search(&cp).is_ok() {
+        return codepages::encode_scalars(cp, src, default);
+    }
     if let (Some(a), Some(name)) = (icu::api(), icu_cp_name(cp)) {
         let cn = icu::c_str(name);
         unsafe {
@@ -693,7 +808,12 @@ pub(crate) fn encode_utf16_to_cp(cp: u32, src: &[u16], default: Option<u8>) -> R
 pub unsafe fn mb_to_wide(cp: u32, flags: u32, src: &[u8]) -> Result<Vec<u16>, u32> {
     let cp = resolve_cp(cp);
     match cp {
-        65001 | 1200 => {
+        CP_SYMBOL if flags != 0 => Err(err::ERROR_INVALID_FLAGS),
+        CP_SYMBOL => Ok(src.iter()
+            .map(|&b| if b < 0x20 { u16::from(b) } else { 0xf000 + u16::from(b) })
+            .collect()),
+        CP_UTF7 if flags != 0 => Err(err::ERROR_INVALID_FLAGS),
+        CP_UTF8 => {
             let s = match std::str::from_utf8(src) {
                 Ok(s) => Cow::Borrowed(s),
                 Err(_) if flags & MB_ERR_INVALID_CHARS != 0 => return Err(err::ERROR_NO_UNICODE_TRANSLATION),
@@ -701,7 +821,8 @@ pub unsafe fn mb_to_wide(cp: u32, flags: u32, src: &[u8]) -> Result<Vec<u16>, u3
             };
             Ok(s.encode_utf16().collect())
         }
-        c if valid_cp(c) => decode_cp_to_utf16_strict(c, src, (flags & MB_ERR_INVALID_CHARS) != 0),
+        CP_UTF7 => Ok(utf7::decode(src)),
+        c if valid_cp(c) => codepages::decode(c, flags, src, usize::MAX).map(|(units, _)| units),
         _ => Err(err::ERROR_INVALID_PARAMETER),
     }
 }
@@ -711,12 +832,23 @@ pub unsafe extern "win64" fn MultiByteToWideChar(cp: u32, flags: u32, src: *cons
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
+    if flags & !0x0f != 0 {
+        set_err(if cp == CP_SYMBOL || valid_cp(cp) { err::ERROR_INVALID_FLAGS } else { err::ERROR_INVALID_PARAMETER });
+        return 0;
+    }
     let bytes = if n < 0 {
         std::slice::from_raw_parts(src, strlen(src) + 1)
     } else {
         std::slice::from_raw_parts(src, n as usize)
     };
-    let w = match mb_to_wide(cp, flags, bytes) {
+    let cp = resolve_cp(cp);
+    let converted = if flags & 2 != 0 && !matches!(cp, CP_SYMBOL | CP_UTF7 | CP_UTF8) && valid_cp(cp) {
+        let limit = if cap == 0 { usize::MAX } else { cap as usize };
+        codepages::decode(cp, flags, bytes, limit)
+    } else {
+        mb_to_wide(cp, flags, bytes).map(|w| (w, true))
+    };
+    let (w, complete) = match converted {
         Ok(w) => w,
         Err(e) => {
             set_err(e);
@@ -730,7 +862,7 @@ pub unsafe extern "win64" fn MultiByteToWideChar(cp: u32, flags: u32, src: *cons
     // output convention on insufficient capacity without a typed copy.
     let count = w.len().min(cap as usize);
     std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), dst.cast(), count * 2);
-    if count < w.len() {
+    if !complete || count < w.len() {
         set_err(err::ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
@@ -740,7 +872,11 @@ pub unsafe extern "win64" fn MultiByteToWideChar(cp: u32, flags: u32, src: *cons
 pub unsafe fn wide_to_mb(cp: u32, flags: u32, src: &[u16], default: Option<u8>) -> Result<(Vec<u8>, bool), u32> {
     let cp = resolve_cp(cp);
     match cp {
-        65001 => {
+        CP_UTF7 if default.is_some() => Err(err::ERROR_INVALID_PARAMETER),
+        CP_UTF7 if flags != 0 => Err(err::ERROR_INVALID_FLAGS),
+        CP_UTF7 => utf7::bytes(src),
+        CP_UTF8 => {
+            let mut used = false;
             let mut out = Vec::with_capacity(src.len());
             for r in char::decode_utf16(src.iter().copied()) {
                 match r {
@@ -749,12 +885,18 @@ pub unsafe fn wide_to_mb(cp: u32, flags: u32, src: &[u16], default: Option<u8>) 
                         out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
                     }
                     Err(_) if flags & WC_ERR_INVALID_CHARS != 0 => return Err(err::ERROR_NO_UNICODE_TRANSLATION),
-                    Err(_) => out.extend_from_slice("\u{FFFD}".as_bytes()),
+                    Err(_) => {
+                        used = true;
+                        out.extend_from_slice("\u{FFFD}".as_bytes());
+                    }
                 }
             }
-            Ok((out, false))
+            Ok((out, used))
         }
-        c if valid_cp(c) => encode_utf16_to_cp(c, src, default),
+        c if valid_cp(c) => {
+            let default = default.unwrap_or_else(|| codepages::default_byte(c));
+            codepages::encode(c, flags, src, u16::from(default), usize::MAX).map(|out| (out.bytes, out.used))
+        }
         _ => Err(err::ERROR_INVALID_PARAMETER),
     }
 }
@@ -773,8 +915,26 @@ pub unsafe extern "win64" fn WideCharToMultiByte(
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
+    if cp == CP_UTF7 && (!default_char.is_null() || !used_default.is_null()) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if flags & !0x06f0 != 0 || (cp == CP_UTF7 && flags != 0) {
+        set_err(if cp == CP_SYMBOL || valid_cp(cp) { err::ERROR_INVALID_FLAGS } else { err::ERROR_INVALID_PARAMETER });
+        return 0;
+    }
     let count = if n < 0 { wcslen(src) + 1 } else { n as usize };
+    if cp == CP_SYMBOL {
+        return codepages::encode_symbol(flags, src, count, dst, cap as usize, default_char, used_default);
+    }
+    if cp == CP_UTF7 {
+        return utf7::write(&read_wide_slice(src, count), dst, cap as usize);
+    }
     let w = wide_units(src, count);
+    let cp = resolve_cp(cp);
+    if cp != CP_UTF8 {
+        return codepages::write(cp, flags, &w, dst, cap as usize, default_char, used_default);
+    }
     let def = if default_char.is_null() { None } else { Some(*default_char) };
     let (b, used) = match wide_to_mb(cp, flags, &w, def) {
         Ok(r) => r,
@@ -1100,6 +1260,21 @@ fn ord_to_cstr(o: Ordering) -> i32 {
     }
 }
 
+// Wine kernelbase/locale.c CompareStringEx accepts the same mask for
+// CompareStringW. The ANSI entry point separately rejects numeric sort.
+const COMPARE_FLAGS: u32 = NORM_IGNORECASE
+    | NORM_IGNORENONSPACE
+    | NORM_IGNORESYMBOLS
+    | SORT_STRINGSORT
+    | NORM_IGNOREKANATYPE
+    | NORM_IGNOREWIDTH
+    | NORM_LINGUISTIC_CASING
+    | LINGUISTIC_IGNORECASE
+    | LINGUISTIC_IGNOREDIACRITIC
+    | SORT_DIGITSASNUMBERS
+    | 0x1000_0000
+    | LOCALE_USE_CP_ACP;
+
 pub unsafe extern "win64" fn CompareStringEx(
     locale: LPCWSTR,
     flags: u32,
@@ -1111,6 +1286,10 @@ pub unsafe extern "win64" fn CompareStringEx(
     _res: *mut c_void,
     _lparam: isize,
 ) -> i32 {
+    if flags & !COMPARE_FLAGS != 0 {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return 0;
+    }
     if a.is_null() || b.is_null() {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
@@ -1119,17 +1298,20 @@ pub unsafe extern "win64" fn CompareStringEx(
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     };
-    let _ = NORM_LINGUISTIC_CASING;
     let icu_loc = if loc.invariant { "" } else { loc.icu_id.as_str() };
     ord_to_cstr(compare_for_locale(icu_loc, &wslice(a, na), &wslice(b, nb), flags))
 }
 
 pub unsafe extern "win64" fn CompareStringW(lcid: u32, flags: u32, a: LPCWSTR, na: i32, b: LPCWSTR, nb: i32) -> i32 {
+    if flags & !COMPARE_FLAGS != 0 {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return 0;
+    }
     if a.is_null() || b.is_null() {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Some(loc) = resolve_lcid(lcid) else {
+    let Some(loc) = locale_names::sort_by_id(lcid) else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     };
@@ -1142,12 +1324,65 @@ pub unsafe extern "win64" fn CompareStringA(lcid: u32, flags: u32, a: LPCSTR, na
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let conv = |p: LPCSTR, n: i32| -> Vec<u16> {
-        let s = if n < 0 { cstr_slice(p) } else { std::slice::from_raw_parts(p, n as usize) };
-        String::from_utf8_lossy(s).encode_utf16().collect()
+    if flags & (!COMPARE_FLAGS | SORT_DIGITSASNUMBERS) != 0 {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return 0;
+    }
+    let Some(loc) = locale_names::sort_by_id(lcid) else {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
     };
-    let (wa, wb) = (conv(a, na), conv(b, nb));
-    CompareStringW(lcid, flags, wa.as_ptr(), wa.len() as i32, wb.as_ptr(), wb.len() as i32)
+    let cp = if flags & LOCALE_USE_CP_ACP != 0 { ACP } else { lcid_code_page(lcid) };
+    let conv = |p: LPCSTR, n: i32| {
+        let bytes = if n < 0 { cstr_slice(p) } else { std::slice::from_raw_parts(p, n as usize) };
+        mb_to_wide(cp, 0, bytes)
+    };
+    match (conv(a, na), conv(b, nb)) {
+        (Ok(wa), Ok(wb)) => ord_to_cstr(compare_for_locale(&loc.icu_id, &wa, &wb, flags)),
+        (Err(e), _) | (_, Err(e)) => {
+            set_err(e);
+            0
+        }
+    }
+}
+
+mod version;
+
+pub unsafe extern "win64" fn GetNLSVersion(function: u32, lcid: u32, info: *mut u8) -> BOOL {
+    version::for_lcid(function, lcid, info)
+}
+
+pub unsafe extern "win64" fn GetNLSVersionEx(function: u32, name: LPCWSTR, info: *mut u8) -> BOOL {
+    version::for_name(function, name, info)
+}
+
+pub unsafe extern "win64" fn IsValidNLSVersion(function: u32, name: LPCWSTR, info: *const u8) -> u32 {
+    version::valid(function, name, info)
+}
+
+pub unsafe extern "win64" fn IsNLSDefinedString(
+    function: u32, _flags: u32, info: *const u8, src: LPCWSTR, n: i32,
+) -> BOOL {
+    version::defined(function, info, src, n)
+}
+
+mod search;
+
+pub unsafe extern "win64" fn FindNLSString(
+    lcid: u32, flags: u32, src: LPCWSTR, n: i32, value: LPCWSTR, m: i32, found: *mut i32,
+) -> i32 {
+    search::find(locale_names::sort_by_id(lcid), flags, src, n, value, m, found)
+}
+
+pub unsafe extern "win64" fn FindNLSStringEx(
+    name: LPCWSTR, flags: u32, src: LPCWSTR, n: i32, value: LPCWSTR, m: i32,
+    found: *mut i32, version: *mut c_void, reserved: *mut c_void, handle: isize,
+) -> i32 {
+    if !version.is_null() || !reserved.is_null() || handle != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    search::find(resolve_locale_name_w(name), flags, src, n, value, m, found)
 }
 
 // Wine 12.0-rc2 dlls/kernelbase/locale.c, CompareStringOrdinal and
@@ -1766,6 +2001,11 @@ pub unsafe extern "win64" fn LCMapStringEx(
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
+    let flags = flags & !LOCALE_USE_CP_ACP;
+    if src == dst.cast_const() && flags & !(LCMAP_LOWERCASE | LCMAP_UPPERCASE) != 0 {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return 0;
+    }
     let Some(loc) = resolve_locale_name_w(locale) else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
@@ -1934,7 +2174,7 @@ pub unsafe extern "win64" fn LCMapStringEx(
 }
 
 pub unsafe extern "win64" fn LCMapStringW(lcid: u32, flags: u32, src: LPCWSTR, n: i32, dst: LPWSTR, cap: i32) -> i32 {
-    let Some(loc) = resolve_lcid(lcid) else {
+    let Some(loc) = locale_names::sort_by_id(lcid) else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     };
@@ -1947,41 +2187,39 @@ pub unsafe extern "win64" fn LCMapStringA(lcid: u32, flags: u32, src: LPCSTR, n:
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    const LOCALE_USE_CP_ACP_FLAG: u32 = 0x4000_0000;
-    let bytes = if n < 0 { std::slice::from_raw_parts(src, strlen(src) + 1) } else { std::slice::from_raw_parts(src, n as usize) };
-    let cp = if (flags & LOCALE_USE_CP_ACP_FLAG) != 0 {
-        ACP
+    if (flags & LCMAP_SORTKEY != 0 && src == dst.cast_const())
+        || (flags & LCMAP_SORTKEY == 0 && flags & SORT_STRINGSORT != 0)
+    {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return 0;
+    }
+    let cp = if flags & LOCALE_USE_CP_ACP != 0 { ACP } else { lcid_code_page(lcid) };
+    let bytes = if n < 0 {
+        std::slice::from_raw_parts(src, strlen(src) + 1)
     } else {
-        resolve_lcid(lcid)
-            .and_then(|loc| locale_info_for(&loc, 0x1004))
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&c| c != 0 && valid_cp(c))
-            .unwrap_or(ACP)
+        std::slice::from_raw_parts(src, n as usize)
     };
-    let w = decode_cp_to_utf16(cp, bytes)
-        .unwrap_or_else(|_| String::from_utf8_lossy(bytes).encode_utf16().collect());
-    let inner_flags = flags & !LOCALE_USE_CP_ACP_FLAG;
+    let w = match mb_to_wide(cp, 0, bytes) {
+        Ok(w) => w,
+        Err(e) => {
+            set_err(e);
+            return 0;
+        }
+    };
+    let inner_flags = flags & !LOCALE_USE_CP_ACP;
     if inner_flags & (LCMAP_SORTKEY | LCMAP_HASH) != 0 {
-        return LCMapStringW(lcid, inner_flags, w.as_ptr(), w.len() as i32, dst as LPWSTR, cap);
+        return LCMapStringW(lcid, inner_flags, w.as_ptr(), w.len() as i32, dst.cast(), cap);
     }
     let need = LCMapStringW(lcid, inner_flags, w.as_ptr(), w.len() as i32, std::ptr::null_mut(), 0);
     if need <= 0 {
         return 0;
     }
     let mut out = vec![0u16; need as usize];
-    LCMapStringW(lcid, inner_flags, w.as_ptr(), w.len() as i32, out.as_mut_ptr(), need);
-    let b = encode_utf16_to_cp(cp, &out, Some(b'?'))
-        .map(|(v, _)| v)
-        .unwrap_or_else(|_| String::from_utf16_lossy(&out).into_bytes());
-    if cap == 0 {
-        return b.len() as i32;
-    }
-    if b.len() > cap as usize {
-        set_err(err::ERROR_INSUFFICIENT_BUFFER);
+    let count = LCMapStringW(lcid, inner_flags, w.as_ptr(), w.len() as i32, out.as_mut_ptr(), need);
+    if count <= 0 {
         return 0;
     }
-    std::ptr::copy_nonoverlapping(b.as_ptr(), dst, b.len());
-    b.len() as i32
+    WideCharToMultiByte(cp, 0, out.as_ptr(), count, dst, cap, std::ptr::null(), std::ptr::null_mut())
 }
 
 // ---------------------------------------------------------------------------
@@ -1999,93 +2237,36 @@ pub const C1_XDIGIT: u16 = 0x80;
 pub const C1_ALPHA: u16 = 0x100;
 pub const C1_DEFINED: u16 = 0x200;
 
-/// CT_CTYPE1 classification of a UTF-16 unit.
-pub fn ctype1(c: u16) -> u16 {
-    let Some(ch) = char::from_u32(c as u32) else {
-        return 0; // lone surrogate
-    };
-    let mut t = C1_DEFINED;
-    if ch.is_uppercase() {
-        t |= C1_UPPER;
-    }
-    if ch.is_lowercase() {
-        t |= C1_LOWER;
-    }
-    if ch.is_ascii_digit() || (ch.is_numeric() && ch.to_digit(10).is_some()) {
-        t |= C1_DIGIT;
-    }
-    if ch.is_whitespace() || (0x09..=0x0D).contains(&c) {
-        t |= C1_SPACE;
-    }
-    if c == 0x20 || c == 0x09 || c == 0xA0 || c == 0x3000 {
-        t |= C1_BLANK;
-    }
-    if ch.is_control() {
-        t |= C1_CNTRL;
-    }
-    if ch.is_ascii_hexdigit() {
-        t |= C1_XDIGIT;
-    }
-    if ch.is_alphabetic() {
-        t |= C1_ALPHA;
-    }
-    if !ch.is_alphanumeric() && !ch.is_whitespace() && !ch.is_control() && c != 0 {
-        t |= C1_PUNCT;
-    }
-    if c == 0 {
-        t |= C1_CNTRL;
-    }
-    t
-}
-
-fn ctype2(c: u16) -> u16 {
-    let Some(ch) = char::from_u32(c as u32) else { return 0 };
-    if ch.is_alphabetic() {
-        1 // C2_LEFTTORIGHT
-    } else if ch.is_ascii_digit() {
-        3 // C2_EUROPENUMBER
-    } else if ch.is_whitespace() {
-        0xA // C2_WHITESPACE
-    } else {
-        0xB // C2_OTHERNEUTRAL
-    }
-}
-
-fn ctype3(c: u16) -> u16 {
-    let Some(ch) = char::from_u32(c as u32) else { return 0 };
-    let mut t = 0;
-    if ch.is_alphabetic() {
-        t |= 0x8000; // C3_ALPHA
-    }
-    if !ch.is_alphanumeric() && !ch.is_whitespace() && !ch.is_control() {
-        t |= 0x8; // C3_SYMBOL
-    }
-    if (0x300..0x370).contains(&c) {
-        t |= 0x1; // C3_NONSPACING
-    }
-    if (0xFF00..0xFFEF).contains(&c) || (0x3000..0x30FF).contains(&c) {
-        t |= 0x80; // C3_FULLWIDTH
-    }
-    t
-}
+mod ctype;
+pub use ctype::ctype1;
 
 pub unsafe extern "win64" fn GetStringTypeW(info: u32, src: LPCWSTR, n: i32, out: *mut u16) -> BOOL {
-    if src.is_null() || out.is_null() {
+    if src.is_null() || out.is_null() || n < -1 {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    let s = if n < 0 { std::slice::from_raw_parts(src, wcslen(src) + 1) } else { std::slice::from_raw_parts(src, n as usize) };
-    let f = match info {
-        1 => ctype1,
-        2 => ctype2,
-        4 => ctype3,
-        _ => {
-            set_err(err::ERROR_INVALID_FLAGS);
+    if !matches!(info, 1 | 2 | 4) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let count = if n == -1 { wcslen(src) + 1 } else { n as usize };
+    if info == 1 {
+        if icu::api().is_none() {
+            set_err(err::ERROR_NOT_SUPPORTED);
             return FALSE;
         }
-    };
-    for (i, &c) in s.iter().enumerate() {
-        *out.add(i) = f(c);
+        for i in 0..count {
+            out.add(i).write_unaligned(ctype1(src.add(i).read_unaligned()));
+        }
+    } else {
+        let Some((api, chars)) = icu::api().and_then(|a| a.characters.as_ref().map(|chars| (a, chars))) else {
+            set_err(err::ERROR_NOT_SUPPORTED);
+            return FALSE;
+        };
+        for i in 0..count {
+            let unit = src.add(i).read_unaligned();
+            out.add(i).write_unaligned(ctype::extended(unit, info, api, chars));
+        }
     }
     TRUE
 }
@@ -2094,37 +2275,36 @@ pub unsafe extern "win64" fn GetStringTypeExW(_lcid: u32, info: u32, src: LPCWST
     GetStringTypeW(info, src, n, out)
 }
 
-/// ANSI version: one output word per input *byte*. With ACP = UTF-8,
-/// multi-byte sequences classify each byte (continuation bytes = 0), which
-/// matches Windows' behaviour for DBCS trail bytes closely enough.
-pub unsafe extern "win64" fn GetStringTypeA(_lcid: u32, info: u32, src: LPCSTR, n: i32, out: *mut u16) -> BOOL {
-    if src.is_null() || out.is_null() {
+// Wine 12 kernelbase/locale.c writes one WORD per decoded UTF-16 unit,
+// which can be fewer WORDs than input bytes for DBCS and UTF-8.
+pub unsafe extern "win64" fn GetStringTypeA(lcid: u32, info: u32, src: LPCSTR, n: i32, out: *mut u16) -> BOOL {
+    if src.is_null() || out.is_null() || n < -1 || !matches!(info, 1 | 2 | 4) {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    let s = if n < 0 { std::slice::from_raw_parts(src, strlen(src) + 1) } else { std::slice::from_raw_parts(src, n as usize) };
-    for (i, &b) in s.iter().enumerate() {
-        let c = if b < 0x80 { b as u16 } else { 0xFFFF };
-        *out.add(i) = if c == 0xFFFF {
-            0
-        } else {
-            match info {
-                1 => ctype1(c),
-                2 => ctype2(c),
-                4 => ctype3(c),
-                _ => 0,
-            }
-        };
+    let cp = lcid_code_page(lcid);
+    let count = if n == -1 { strlen(src) + 1 } else { n as usize };
+    match mb_to_wide(cp, 0, std::slice::from_raw_parts(src, count)) {
+        Ok(units) => GetStringTypeW(info, units.as_ptr(), units.len() as i32, out),
+        Err(error) => {
+            set_err(error);
+            FALSE
+        }
     }
-    TRUE
 }
 
 pub unsafe extern "win64" fn GetStringTypeExA(lcid: u32, info: u32, src: LPCSTR, n: i32, out: *mut u16) -> BOOL {
     GetStringTypeA(lcid, info, src, n, out)
 }
 
-pub unsafe extern "win64" fn FoldStringW(_flags: u32, src: LPCWSTR, n: i32, dst: LPWSTR, cap: i32) -> i32 {
-    LCMapStringW(0x400, 0, src, n, dst, cap)
+mod fold;
+
+pub unsafe extern "win64" fn FoldStringA(flags: u32, src: LPCSTR, n: i32, dst: LPSTR, cap: i32) -> i32 {
+    fold::ansi(flags, src, n, dst, cap)
+}
+
+pub unsafe extern "win64" fn FoldStringW(flags: u32, src: LPCWSTR, n: i32, dst: LPWSTR, cap: i32) -> i32 {
+    fold::wide(flags, src, n, dst, cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -2197,9 +2377,21 @@ fn icu_to_bcp47(icu_id: &str) -> String {
 }
 
 pub(crate) fn resolve_lcid(lcid: u32) -> Option<ResolvedLocale> {
+    if let Some(&(id, name, icu_id)) = locale_data::ALTERNATE_SORTS.iter()
+        .chain(locale_data::WINDOWS_NAMES)
+        .find(|entry| entry.0 == lcid)
+    {
+        if (id == 0x040a || id > 0xffff) && !locale_names::valid_id(id) {
+            return None;
+        }
+        return Some(ResolvedLocale { invariant: false, lcid: id, icu_id: icu_id.into(), bcp47: name.into() });
+    }
+    if lcid > 0x000f_ffff {
+        return None;
+    }
     let base = lcid & 0xFFFF;
     match base {
-        0 | LOCALE_USER_DEFAULT | LOCALE_SYSTEM_DEFAULT | LOCALE_CUSTOM_DEFAULT | LCID_EN_US | 0x09 => {
+        0 | LOCALE_USER_DEFAULT | LOCALE_SYSTEM_DEFAULT | LOCALE_CUSTOM_DEFAULT | 0x1000 | 0x1400 | LCID_EN_US | 0x09 => {
             return Some(ResolvedLocale::en_us());
         }
         LOCALE_INVARIANT => return Some(ResolvedLocale::invariant_loc()),
@@ -2235,6 +2427,15 @@ pub(crate) fn resolve_locale_tag(name: &str) -> Option<ResolvedLocale> {
     if lc == "!x-sys-default-locale" || lc == "en-us" || lc == "en_us" {
         return Some(ResolvedLocale::en_us());
     }
+    if let Some(&(id, _, _)) = locale_data::ALTERNATE_SORTS.iter()
+        .chain(locale_data::WINDOWS_NAMES)
+        .find(|entry| locale_data::same_name(entry.1, trimmed))
+    {
+        return resolve_lcid(id);
+    }
+    if let Some(alias) = locale_data::alias(&lc.replace('_', "-")) {
+        return resolve_locale_tag(alias);
+    }
     // Validate BCP-47 syntax before passing to ICU so arbitrary garbage is rejected cleanly.
     let norm = trimmed.replace('_', "-");
     let mut parts = norm.split('-');
@@ -2254,7 +2455,7 @@ pub(crate) fn resolve_locale_tag(name: &str) -> Option<ResolvedLocale> {
         let icu_id = icu::call_ascii_str(|b, cap, st| {
             (a.uloc_for_language_tag)(c_in.as_ptr(), b, cap, &mut parsed_len, st)
         })
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty() && parsed_len as usize == norm.len())?;
         // Verify ICU actually recognizes the primary language (uloc_getISO3Language is non-empty).
         let c_icu = icu::c_str(&icu_id);
         let iso3 = (a.uloc_get_iso3_language)(c_icu.as_ptr());
@@ -2276,8 +2477,7 @@ unsafe fn resolve_locale_name_w(name: LPCWSTR) -> Option<ResolvedLocale> {
     if name.is_null() {
         return Some(ResolvedLocale::en_us());
     }
-    let s = from_wide(name);
-    resolve_locale_tag(&s)
+    locale_names::named(&from_wide(name))
 }
 
 /// Convert an ICU date/time pattern to a Windows NLS picture string.
@@ -2311,7 +2511,8 @@ fn icu_pattern_to_win(pat: &str, force_4digit_year: bool) -> String {
                     out.push_str("ddd");
                 }
             }
-            'a' => out.push_str("tt"),
+            'a' | 'B' => out.push_str("tt"),
+            '\u{202f}' => out.push(' '),
             'y' => {
                 if force_4digit_year || n != 2 {
                     out.push_str("yyyy");
@@ -2335,83 +2536,6 @@ fn icu_pattern_to_win(pat: &str, force_4digit_year: bool) -> String {
         i += n;
     }
     out.trim().to_string()
-}
-
-/// Documented Windows `LOCALE_IDEFAULTANSICODEPAGE` (`0x1004`).
-/// Returns `0` for Unicode-only locales (Indic, Georgian, Armenian, Ethiopic, Khmer, Lao,
-/// Burmese, Tibetan, Sinhala, Maltese, etc.) per the Windows NLS contract.
-fn default_ansi_cp_for(lang: &str, country: &str, script: &str) -> u32 {
-    match lang {
-        "ja" => 932,
-        "zh" => match script {
-            "Hant" => 950,
-            "Hans" => 936,
-            _ => match country {
-                "TW" | "HK" | "MO" => 950,
-                _ => 936,
-            },
-        },
-        "ko" => 949,
-        "th" => 874,
-        "el" => 1253,
-        "he" | "iw" => 1255,
-        "vi" => 1258,
-        "et" | "lv" | "lt" => 1257,
-        "ar" | "fa" | "ur" | "ps" | "ug" | "prs" | "ckb" => 1256,
-        "sd" => if script == "Deva" { 0 } else { 1256 },
-        "ku" => if script == "Latn" { 1254 } else { 1256 },
-        "tr" => 1254,
-        "az" | "uz" => match script {
-            "Cyrl" => 1251,
-            "Arab" => 1256,
-            _ => 1254,
-        },
-        "sr" => if script == "Latn" { 1250 } else { 1251 },
-        "bs" => if script == "Cyrl" { 1251 } else { 1250 },
-        "mn" => if script == "Mong" { 0 } else { 1251 },
-        "ru" | "uk" | "bg" | "be" | "mk" | "kk" | "ky" | "tt" | "ba" | "sah" | "tg" => 1251,
-        "pl" | "cs" | "sk" | "hu" | "ro" | "hr" | "sl" | "sq" | "dsb" | "hsb" | "tk" => 1250,
-        "iu" | "tzm" => if script == "Latn" { 1252 } else { 0 },
-        "en" | "de" | "fr" | "es" | "it" | "pt" | "nl" | "sv" | "fi" | "da" | "nb" | "nn"
-        | "no" | "is" | "fo" | "af" | "eu" | "ca" | "gl" | "id" | "ms" | "sw" | "ga" | "gd"
-        | "cy" | "br" | "co" | "fy" | "lb" | "oc" | "rm" | "st" | "tn" | "xh" | "zu" | "fil"
-        | "ha" | "ig" | "yo" | "quz" | "qu" | "mi" | "se" | "smj" | "smn" | "sms" | "sma"
-        | "arn" | "moh" | "kl" | "rw" | "wo" | "gsw" | "als" | "nso" | "qut" | "jv" | "su"
-        | "mg" | "sn" | "so" | "om" | "ny" | "eo" | "ia" | "la" => {
-            if !script.is_empty() && script != "Latn" {
-                0
-            } else {
-                1252
-            }
-        }
-        _ => 0,
-    }
-}
-
-/// Documented Windows `LOCALE_IDEFAULTCODEPAGE` (`0x0B`, OEM code page).
-/// Returns `1` (`CP_OEMCP`) for Unicode-only locales per the Windows NLS contract.
-fn default_oem_cp_for(lang: &str, country: &str, script: &str) -> u32 {
-    let ansi = default_ansi_cp_for(lang, country, script);
-    if ansi == 0 {
-        return 1;
-    }
-    match ansi {
-        932 => 932,
-        936 => 936,
-        949 => 949,
-        950 => 950,
-        874 => 874,
-        1250 => 852,
-        1251 => 866,
-        1253 => 737,
-        1254 => 857,
-        1255 => 862,
-        1256 => 720,
-        1257 => 775,
-        1258 => 1258,
-        1252 if lang == "en" && country == "US" => 437,
-        _ => 850,
-    }
 }
 
 /// Infer the ISO 15924 script tag for a locale when `uloc_getScript` does not carry an explicit
@@ -2526,8 +2650,7 @@ fn build_locale_signature(loc: &ResolvedLocale) -> Option<[u32; 8]> {
         (l, c, sc)
     };
     let script = infer_script(&lang, &country, &explicit_script);
-    let ansi_cp = default_ansi_cp_for(&lang, &country, &explicit_script);
-    let oem_cp = default_oem_cp_for(&lang, &country, &explicit_script);
+    let [ansi_cp, oem_cp, _, _] = locale_data::code_pages(&loc.bcp47);
 
     let mut sig = [0u32; 8];
     let set_usb = |s: &mut [u32; 8], bit: u32| {
@@ -2624,54 +2747,6 @@ fn build_locale_signature(loc: &ResolvedLocale) -> Option<[u32; 8]> {
     Some(sig)
 }
 
-fn extract_sep(pat: &str, fallback: &str) -> String {
-    let mut in_quote = false;
-    for ch in pat.chars() {
-        if ch == '\'' {
-            in_quote = !in_quote;
-            continue;
-        }
-        if !in_quote && matches!(ch, '/' | '.' | '-' | ':' | ' ') {
-            return ch.to_string();
-        }
-    }
-    fallback.to_string()
-}
-
-fn date_order(pat: &str) -> &'static str {
-    let mut m = usize::MAX;
-    let mut d = usize::MAX;
-    let mut y = usize::MAX;
-    for (i, ch) in pat.chars().enumerate() {
-        if ch == 'M' && m == usize::MAX {
-            m = i;
-        } else if ch == 'd' && d == usize::MAX {
-            d = i;
-        } else if ch == 'y' && y == usize::MAX {
-            y = i;
-        }
-    }
-    if y < m && y < d {
-        "2" // YMD
-    } else if d < m {
-        "1" // DMY
-    } else {
-        "0" // MDY
-    }
-}
-
-#[derive(Clone, Copy)]
-struct CurrencyPlacement {
-    p_cs_precedes: u8,
-    p_sep_by_space: u8,
-    n_cs_precedes: u8,
-    n_sep_by_space: u8,
-    p_sign_posn: u8,
-    n_sign_posn: u8,
-    win_icurrency: u8,
-    win_inegcurr: u8,
-}
-
 fn parse_currency_subpattern(sub: &str, is_neg: bool) -> (u8, u8, u8) {
     let chars: Vec<char> = sub.chars().filter(|&c| c != '\'').collect();
     let curr_pos = chars.iter().position(|&c| c == '¤');
@@ -2708,12 +2783,12 @@ fn parse_currency_subpattern(sub: &str, is_neg: bool) -> (u8, u8, u8) {
     (cs_precedes, sep_by_space, sign_posn)
 }
 
-fn parse_currency_pattern(pat: &str) -> CurrencyPlacement {
+fn parse_currency_pattern(pat: &str) -> (u8, u8) {
     let (pos_sub, neg_sub_owned) = match pat.split_once(';') {
         Some((p, n)) => (p, n.to_string()),
         None => (pat, format!("-{pat}")),
     };
-    let (p_cs_precedes, p_sep_by_space, p_sign_posn) = parse_currency_subpattern(pos_sub, false);
+    let (p_cs_precedes, p_sep_by_space, _) = parse_currency_subpattern(pos_sub, false);
     let (n_cs_precedes, n_sep_by_space, n_sign_posn) = parse_currency_subpattern(&neg_sub_owned, true);
     let win_icurrency = match (p_cs_precedes, p_sep_by_space) {
         (1, 0) => 0, // $1.1
@@ -2740,15 +2815,23 @@ fn parse_currency_pattern(pat: &str) -> CurrencyPlacement {
         (0, 1, 0) => 15, // (1.1 $)
         _ => 1,
     };
-    CurrencyPlacement {
-        p_cs_precedes,
-        p_sep_by_space,
-        n_cs_precedes,
-        n_sep_by_space,
-        p_sign_posn,
-        n_sign_posn,
-        win_icurrency,
-        win_inegcurr,
+    (win_icurrency, win_inegcurr)
+}
+
+fn best_calendar_pattern(date_cloc: &CStr, skel: &str) -> Option<String> {
+    let a = icu::api()?;
+    unsafe {
+        let mut st = 0i32;
+        let pg = (a.udatpg_open)(date_cloc.as_ptr(), &mut st);
+        if pg.is_null() || st > 0 {
+            return None;
+        }
+        let sk: Vec<u16> = skel.encode_utf16().collect();
+        let raw = icu::call_u16_str(|b, cap, s| {
+            (a.udatpg_get_best_pattern)(pg, sk.as_ptr(), sk.len() as i32, b, cap, s)
+        });
+        (a.udatpg_close)(pg);
+        raw.map(|p| icu_pattern_to_win(&p, true))
     }
 }
 
@@ -2758,19 +2841,65 @@ pub(crate) fn locale_info_for(loc: &ResolvedLocale, lctype: u32) -> Option<Strin
         return locale_info_en_or_inv(lctype, true).map(|c| c.into_owned());
     }
     let t = lctype & 0x0FFF_FFFF & !0x0800_0000;
+    if matches!(t, 0x0b | 0x1004 | 0x1011 | 0x1012) {
+        let [ansi, oem, mac, ebcdic] = locale_data::code_pages(&loc.bcp47);
+        return Some(match t {
+            0x0b => oem.to_string(),
+            0x1004 => ansi.to_string(),
+            0x1011 => mac.to_string(),
+            _ => format!("{ebcdic:03}"),
+        });
+    }
+    if loc.lcid == LCID_EN_US && lctype & LOCALE_NOUSEROVERRIDE == 0 {
+        if let Some(value) = settings::query(t).ok()? {
+            return Some(value);
+        }
+    }
     // Fast path for en-US fallback if ICU isn't loaded.
     let Some(a) = icu::api() else {
         return locale_info_en_or_inv(lctype, false).map(|c| c.into_owned());
     };
-    let cloc = icu::c_str(&loc.icu_id);
+    // GetLocaleInfoEx preserves the neutral name and its parent. The
+    // language ID, sort target and regional fields instead describe its
+    // default specific locale. GetLocaleInfoA/W select that locale up front.
+    let neutral = locale_names::neutral_default(loc);
+    match t {
+        0x01 | 0x09 => {
+            let id = neutral.and_then(locale_names::by_name).unwrap_or(loc.lcid);
+            return Some(format!("{:04x}", id & 0xffff));
+        }
+        0x59 => return Some(loc.bcp47.split('-').next()?.to_owned()),
+        0x5c => return Some(loc.bcp47.clone()),
+        0x6d => return Some(locale_data::parent(&loc.bcp47).into()),
+        0x6e if loc.lcid > 0xffff => return Some(loc.bcp47.split('_').next()?.to_owned()),
+        0x6e | 0x7b => return Some(neutral.unwrap_or(&loc.bcp47).to_owned()),
+        0x71 => return Some((neutral.is_some() as u8).to_string()),
+        0x1013 => return Some(locale_data::sort_name(loc.lcid).into()),
+        _ => {}
+    }
+    let region = match t {
+        0x02 | 0x03 | 0x04 | 0x67 | 0x6c | 0x6f | 0x72 | 0x73 | 0x7a | 0x1001 => None,
+        _ => neutral.filter(|name| !name.is_empty()).and_then(locale_names::named),
+    };
+    let icu_id = &region.as_ref().unwrap_or(loc).icu_id;
+    let cloc = icu::c_str(icu_id);
     // `LOCALE_ICALENDARTYPE` (`0x1009`) reports Gregorian (`1`), so date symbols and patterns
     // must query `@calendar=gregorian` rather than a locale's non-Gregorian ICU default
     // (e.g. Islamic for `ar-SA` or Buddhist for `th-TH`). Keep `cloc` clean for display names.
-    let date_cloc = icu::c_str(&gregorian_icu_id(&loc.icu_id));
+    let date_cloc = icu::c_str(&gregorian_icu_id(icu_id));
     let en_us = c"en_US";
 
+    // The NLS separator and sign fields use CLDR's Latin numbering
+    // system even when the native digit set is non-Latin.
+    let symbols = if matches!(t, 0x0e | 0x0f | 0x16 | 0x17 | 0x69..=0x6b | 0x76 | 0x77) {
+        let sep = if icu_id.contains('@') { ';' } else { '@' };
+        Some(icu::c_str(&format!("{icu_id}{sep}numbers=latn")))
+    } else {
+        None
+    };
     let num_sym = |style: i32, sym: i32| -> Option<String> {
         unsafe {
+            let cloc = symbols.as_ref().unwrap_or(&cloc);
             let mut st = 0i32;
             let nf = (a.unum_open)(style, std::ptr::null(), 0, cloc.as_ptr(), std::ptr::null_mut(), &mut st);
             if nf.is_null() || st > 0 {
@@ -2793,10 +2922,17 @@ pub(crate) fn locale_info_for(loc: &ResolvedLocale, lctype: u32) -> Option<Strin
             Some(v)
         }
     };
-    let curr_placement = || -> CurrencyPlacement {
+    let name = loc.bcp47.split('_').next()?;
+    let primary = name.split('-').next()?;
+    let curr_placement = || -> (u8, u8) {
+        if let Some(placement) = locale_data::currency_order(name) {
+            return placement;
+        }
+        // Wine tools/make_unicode prefers CLDR accounting patterns so that
+        // US negative amounts use parentheses, as required by LOCALE_INEGCURR.
         unsafe {
             let mut st = 0i32;
-            let nf = (a.unum_open)(icu::UNUM_CURRENCY, std::ptr::null(), 0, cloc.as_ptr(), std::ptr::null_mut(), &mut st);
+            let nf = (a.unum_open)(icu::UNUM_CURRENCY_ACCOUNTING, std::ptr::null(), 0, cloc.as_ptr(), std::ptr::null_mut(), &mut st);
             if !nf.is_null() && st <= 0 {
                 let pat = icu::call_u16_str(|b, cap, s| (a.unum_to_pattern)(nf, 0, b, cap, s));
                 (a.unum_close)(nf);
@@ -2819,21 +2955,7 @@ pub(crate) fn locale_info_for(loc: &ResolvedLocale, lctype: u32) -> Option<Strin
             raw.map(|p| icu_pattern_to_win(&p, force4y))
         }
     };
-    let best_pat = |skel: &str| -> Option<String> {
-        unsafe {
-            let mut st = 0i32;
-            let pg = (a.udatpg_open)(date_cloc.as_ptr(), &mut st);
-            if pg.is_null() || st > 0 {
-                return None;
-            }
-            let sk: Vec<u16> = skel.encode_utf16().collect();
-            let raw = icu::call_u16_str(|b, cap, s| {
-                (a.udatpg_get_best_pattern)(pg, sk.as_ptr(), sk.len() as i32, b, cap, s)
-            });
-            (a.udatpg_close)(pg);
-            raw.map(|p| icu_pattern_to_win(&p, true))
-        }
-    };
+    let best_pat = |skel: &str| best_calendar_pattern(&date_cloc, skel);
     let date_sym = |sym_type: i32, idx: i32| -> Option<String> {
         unsafe {
             let mut st = 0i32;
@@ -2851,29 +2973,39 @@ pub(crate) fn locale_info_for(loc: &ResolvedLocale, lctype: u32) -> Option<Strin
     let script = unsafe { icu::call_ascii_str(|b, cap, s| (a.uloc_get_script)(cloc.as_ptr(), b, cap, s)) }.unwrap_or_default();
 
     let s: String = match t {
-        0x01 | 0x09 => format!("{:04x}", loc.lcid & 0xFFFF),
         0x02 | 0x72 => unsafe {
             icu::call_u16_str(|b, cap, s| (a.uloc_get_display_name)(cloc.as_ptr(), en_us.as_ptr(), b, cap, s))
                 .unwrap_or_else(|| loc.bcp47.clone())
         },
-        0x03 => unsafe {
-            let p = (a.uloc_get_iso3_language)(cloc.as_ptr());
-            let iso3 = if p.is_null() { "" } else { CStr::from_ptr(p).to_str().unwrap_or("") };
-            if lang == "en" && country == "US" {
-                "ENU".into()
-            } else {
-                iso3.to_ascii_uppercase()
+        0x03 | 0x67 | 0x7a => {
+            // Windows uses distinct language IDs for Dari and Quechua
+            // and uses Kurdish for ICU's Central Kurdish data locale.
+            let iso3 = match primary {
+                "ku" => "kur",
+                "prs" | "quz" => primary,
+                _ => unsafe {
+                    let p = (a.uloc_get_iso3_language)(cloc.as_ptr());
+                    if p.is_null() { return None; }
+                    CStr::from_ptr(p).to_str().ok()?
+                },
+            };
+            match t {
+                0x03 => locale_data::abbreviated_language(loc.lcid, iso3),
+                0x7a => locale_data::open_type_language(&loc.bcp47, iso3),
+                _ => iso3.into(),
             }
-        },
+        }
         0x04 => unsafe {
             icu::call_u16_str(|b, cap, s| (a.uloc_get_display_language)(cloc.as_ptr(), cloc.as_ptr(), b, cap, s))
                 .unwrap_or_else(|| lang.clone())
         },
-        0x05 | 0x0A => geo_by_iso2(&country).map(|g| g.dialing.to_string()).unwrap_or_else(|| "1".into()),
-        0x06 | 0x75 | 0x1002 => unsafe {
+        0x05 | 0x0A => geo_by_iso2(&country).map(|g| g.dialing).filter(|&n| n != 0).unwrap_or(1).to_string(),
+        0x06 | 0x1002 => unsafe {
             icu::call_u16_str(|b, cap, s| (a.uloc_get_display_country)(cloc.as_ptr(), en_us.as_ptr(), b, cap, s))
                 .unwrap_or_default()
         },
+        0x07 | 0x68 if country.len() == 3 => country, // UN M.49 region
+        0x07 | 0x68 if matches!(country.as_str(), "EA" | "IC") => String::new(),
         0x07 | 0x68 => unsafe {
             let p = (a.uloc_get_iso3_country)(cloc.as_ptr());
             if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().to_ascii_uppercase() }
@@ -2882,18 +3014,34 @@ pub(crate) fn locale_info_for(loc: &ResolvedLocale, lctype: u32) -> Option<Strin
             icu::call_u16_str(|b, cap, s| (a.uloc_get_display_country)(cloc.as_ptr(), cloc.as_ptr(), b, cap, s))
                 .unwrap_or_default()
         },
-        0x0B => default_oem_cp_for(&lang, &country, &script).to_string(),
-        0x0C => {
-            let dec = num_sym(icu::UNUM_DECIMAL, icu::UNUM_DECIMAL_SEPARATOR_SYMBOL).unwrap_or_else(|| ".".into());
-            if dec == "," { ";".into() } else { ",".into() }
-        }
+        0x0C => locale_data::list_separator(name).into(),
+        // Wine 12's CLDR data classifies these additional territories
+        // under the US measurement system.
+        0x0D if matches!(country.as_str(), "BS" | "BZ" | "KY" | "PR" | "PW") => "1".into(),
         0x0D => unsafe {
             let mut st = 0i32;
             let ms = (a.ulocdata_get_measurement_system)(cloc.as_ptr(), &mut st);
             if st <= 0 && ms == icu::UMS_US { "1".into() } else { "0".into() }
         },
-        0x0E => num_sym(icu::UNUM_DECIMAL, icu::UNUM_DECIMAL_SEPARATOR_SYMBOL).unwrap_or_else(|| ".".into()),
-        0x0F => num_sym(icu::UNUM_DECIMAL, icu::UNUM_GROUPING_SEPARATOR_SYMBOL).unwrap_or_else(|| ",".into()),
+        0x0E | 0x16 => {
+            if t == 0x16 && name == "fr-CH" {
+                ".".into()
+            } else if let Some((decimal, _)) = locale_data::separators(name) {
+                decimal.into()
+            } else {
+                num_sym(icu::UNUM_DECIMAL, icu::UNUM_DECIMAL_SEPARATOR_SYMBOL)?
+            }
+        },
+        0x0F | 0x17 => {
+            if t == 0x17 && name == "de-AT" {
+                ".".into()
+            } else if let Some((_, group)) = locale_data::separators(name) {
+                group.into()
+            } else {
+                num_sym(icu::UNUM_DECIMAL, icu::UNUM_GROUPING_SEPARATOR_SYMBOL)?
+                    .replace('\u{202f}', "\u{00a0}")
+            }
+        },
         0x10 | 0x18 => {
             let style = if t == 0x18 { icu::UNUM_CURRENCY } else { icu::UNUM_DECIMAL };
             let g1 = num_attr(style, icu::UNUM_GROUPING_SIZE).unwrap_or(3).max(0);
@@ -2906,46 +3054,35 @@ pub(crate) fn locale_info_for(loc: &ResolvedLocale, lctype: u32) -> Option<Strin
                 format!("{g1};0")
             }
         }
-        0x11 => "2".into(),
+        0x11 => if primary == "nqo" { "3" } else { "2" }.into(),
         0x12 => "1".into(),
-        0x13 => {
-            let zero = num_sym(icu::UNUM_DECIMAL, icu::UNUM_ZERO_DIGIT_SYMBOL)
-                .and_then(|s| s.chars().next())
-                .unwrap_or('0');
-            let base = zero as u32;
-            (0..10u32).filter_map(|d| char::from_u32(base + d)).collect()
-        }
-        0x14 => num_sym(icu::UNUM_CURRENCY, icu::UNUM_CURRENCY_SYMBOL).unwrap_or_else(|| "$".into()),
-        0x15 => num_sym(icu::UNUM_CURRENCY, icu::UNUM_INTL_CURRENCY_SYMBOL).unwrap_or_else(|| "USD".into()),
-        0x16 => num_sym(icu::UNUM_CURRENCY, icu::UNUM_MONETARY_SEPARATOR_SYMBOL)
-            .or_else(|| num_sym(icu::UNUM_DECIMAL, icu::UNUM_DECIMAL_SEPARATOR_SYMBOL))
-            .unwrap_or_else(|| ".".into()),
-        0x17 => num_sym(icu::UNUM_CURRENCY, icu::UNUM_MONETARY_GROUPING_SEPARATOR_SYMBOL)
-            .or_else(|| num_sym(icu::UNUM_DECIMAL, icu::UNUM_GROUPING_SEPARATOR_SYMBOL))
-            .unwrap_or_else(|| ",".into()),
+        0x13 => locale_data::native_digits(name),
+        0x14 => locale_data::currency_symbol(name, &country).map(str::to_owned)
+            .or_else(|| num_sym(icu::UNUM_CURRENCY, icu::UNUM_CURRENCY_SYMBOL))?,
+        0x15 => match country.as_str() {
+            "001" | "150" | "419" => "XDR".into(),
+            "029" => "XCD".into(),
+            "VE" => "VES".into(),
+            _ => num_sym(icu::UNUM_CURRENCY, icu::UNUM_INTL_CURRENCY_SYMBOL)?,
+        },
+        0x19 | 0x1A if matches!(country.as_str(), "PK" | "RS") => "2".into(),
         0x19 | 0x1A => num_attr(icu::UNUM_CURRENCY, icu::UNUM_MAX_FRACTION_DIGITS).unwrap_or(2).max(0).to_string(),
-        0x1B => curr_placement().win_icurrency.to_string(),
-        0x1C => curr_placement().win_inegcurr.to_string(),
-        0x1D => {
+        0x1B => curr_placement().0.to_string(),
+        0x1C => curr_placement().1.to_string(),
+        0x1D | 0x21 | 0x24 | 0x26 | 0x27 => {
             let p = date_pat(icu::UDAT_NONE, icu::UDAT_SHORT, true).unwrap_or_else(|| "M/d/yyyy".into());
-            extract_sep(&p, "/")
+            settings::from_picture(t, &p)?
         }
-        0x1E => {
+        0x1E | 0x23 | 0x25 | 0x1005 => {
             let p = date_pat(icu::UDAT_MEDIUM, icu::UDAT_NONE, false).unwrap_or_else(|| "h:mm:ss tt".into());
-            extract_sep(&p, ":")
+            settings::from_picture(t, &p)?
         }
         0x1F => date_pat(icu::UDAT_NONE, icu::UDAT_SHORT, true).unwrap_or_else(|| "M/d/yyyy".into()),
         0x20 => date_pat(icu::UDAT_NONE, icu::UDAT_FULL, true).unwrap_or_else(|| "dddd, MMMM d, yyyy".into()),
-        0x21 | 0x22 => {
-            let p = date_pat(icu::UDAT_NONE, icu::UDAT_SHORT, true).unwrap_or_else(|| "M/d/yyyy".into());
-            date_order(&p).into()
+        0x22 => {
+            let p = date_pat(icu::UDAT_NONE, icu::UDAT_FULL, true).unwrap_or_else(|| "dddd, MMMM d, yyyy".into());
+            settings::from_picture(t, &p)?
         }
-        0x23 => {
-            let p = date_pat(icu::UDAT_SHORT, icu::UDAT_NONE, false).unwrap_or_default();
-            if p.contains('H') { "1".into() } else { "0".into() }
-        }
-        0x24 | 0x25 | 0x27 => "0".into(),
-        0x26 => "1".into(),
         0x28 => date_sym(icu::UDAT_AM_PMS, 0).unwrap_or_else(|| "AM".into()),
         0x29 => date_sym(icu::UDAT_AM_PMS, 1).unwrap_or_else(|| "PM".into()),
         0x2A..=0x30 => {
@@ -2958,22 +3095,29 @@ pub(crate) fn locale_info_for(loc: &ResolvedLocale, lctype: u32) -> Option<Strin
             let icu_d = ((win_d + 1) % 7) + 1;
             date_sym(icu::UDAT_SHORT_WEEKDAYS, icu_d).unwrap_or_default()
         }
-        0x38..=0x43 => date_sym(icu::UDAT_MONTHS, (t - 0x38) as i32).unwrap_or_default(),
-        0x44..=0x4F => date_sym(icu::UDAT_SHORT_MONTHS, (t - 0x44) as i32).unwrap_or_default(),
+        0x38..=0x4F => {
+            let short = t >= 0x44;
+            let genitive = lctype & LOCALE_RETURN_GENITIVE_NAMES != 0;
+            let idx = (t - if short { 0x44 } else { 0x38 }) as i32;
+            let ordinary = if short { icu::UDAT_SHORT_MONTHS } else { icu::UDAT_MONTHS };
+            let standalone = if short { icu::UDAT_STANDALONE_SHORT_MONTHS } else { icu::UDAT_STANDALONE_MONTHS };
+            date_sym(if genitive { ordinary } else { standalone }, idx)
+                .filter(|s| !s.is_empty()).or_else(|| date_sym(ordinary, idx)).unwrap_or_default()
+        }
         0x50 => String::new(),
-        0x51 => num_sym(icu::UNUM_DECIMAL, icu::UNUM_MINUS_SIGN_SYMBOL).unwrap_or_else(|| "-".into()),
-        0x52 => curr_placement().p_sign_posn.to_string(),
-        0x53 => curr_placement().n_sign_posn.to_string(),
-        0x54 => curr_placement().p_cs_precedes.to_string(),
-        0x55 => curr_placement().p_sep_by_space.to_string(),
-        0x56 => curr_placement().n_cs_precedes.to_string(),
-        0x57 => curr_placement().n_sep_by_space.to_string(),
-        0x59 => lang,
+        0x51 => "-".into(),
+        0x52..=0x57 => {
+            let (positive, negative) = curr_placement();
+            let order = if matches!(t, 0x54 | 0x55) { positive } else { negative };
+            settings::from_currency(t, order as usize)?
+        }
         0x5A => country,
-        0x5B => geo_by_iso2(&country).map(|g| g.geoid.to_string()).unwrap_or_else(|| "244".into()),
-        0x5C | 0x6E | 0x7A | 0x7B => loc.bcp47.clone(),
+        0x5B if country == "SJ" => "125".into(),
+        0x5B => geo_by_iso2(&country).map_or(0, |g| g.geoid).to_string(),
         0x5D => "HH:mm:ss".into(),
-        0x5E => format!("{:04x}:{:08x}", loc.lcid & 0xFFFF, loc.lcid & 0xFFFF),
+        // The guest has the US keyboard installed independently of
+        // the queried language. Wine locale.nls uses the same default.
+        0x5E => "0409:00000409".into(),
         0x60..=0x66 => {
             let win_d = (t - 0x60) as i32;
             let icu_d = ((win_d + 1) % 7) + 1;
@@ -2981,10 +3125,6 @@ pub(crate) fn locale_info_for(loc: &ResolvedLocale, lctype: u32) -> Option<Strin
                 .or_else(|| date_sym(icu::UDAT_SHORT_WEEKDAYS, icu_d))
                 .unwrap_or_default()
         }
-        0x67 => unsafe {
-            let p = (a.uloc_get_iso3_language)(cloc.as_ptr());
-            if p.is_null() { lang } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
-        },
         0x69 => num_sym(icu::UNUM_DECIMAL, icu::UNUM_NAN_SYMBOL).unwrap_or_else(|| "NaN".into()),
         0x6A => num_sym(icu::UNUM_DECIMAL, icu::UNUM_INFINITY_SYMBOL).unwrap_or_else(|| "Infinity".into()),
         0x6B => {
@@ -2992,28 +3132,48 @@ pub(crate) fn locale_info_for(loc: &ResolvedLocale, lctype: u32) -> Option<Strin
             let inf = num_sym(icu::UNUM_DECIMAL, icu::UNUM_INFINITY_SYMBOL).unwrap_or_else(|| "Infinity".into());
             format!("{neg}{inf}")
         }
-        0x6C => {
-            let sc = infer_script(&lang, &country, &script);
-            format!("{sc};")
-        }
-        0x6D => unsafe {
-            icu::call_ascii_str(|b, cap, s| (a.uloc_get_parent)(cloc.as_ptr(), b, cap, s))
-                .map(|p| if p.is_empty() || p == "root" { String::new() } else { icu_to_bcp47(&p) })
-                .unwrap_or_default()
-        },
-        0x6F | 0x74 | 0x1001 => unsafe {
+        0x6C => locale_data::scripts(name).map(str::to_owned)
+            .unwrap_or_else(|| format!("{};", infer_script(&lang, &country, &script))),
+        0x6F | 0x1001 => unsafe {
             icu::call_u16_str(|b, cap, s| (a.uloc_get_display_language)(cloc.as_ptr(), en_us.as_ptr(), b, cap, s))
                 .unwrap_or_else(|| lang.clone())
         },
+        0x70 if matches!(primary, "ja" | "ko" | "zh") => "2".into(),
+        0x70 if name.starts_with("mn-Mong") => "3".into(),
+        0x70 if primary == "ku" => "1".into(),
         0x70 => unsafe {
             let mut st = 0i32;
             let orient = (a.uloc_get_char_orientation)(cloc.as_ptr(), &mut st);
             if st <= 0 && orient == icu::ULOC_LAYOUT_RTL { "1".into() } else { "0".into() }
         },
-        0x71 => if country.is_empty() { "1".into() } else { "0".into() },
         0x73 => unsafe {
             icu::call_u16_str(|b, cap, s| (a.uloc_get_display_name)(cloc.as_ptr(), cloc.as_ptr(), b, cap, s))
                 .unwrap_or_else(|| loc.bcp47.clone())
+        },
+        0x74 | 0x75 if matches!(primary, "blo" | "co" | "sma" | "smj" | "sms") => "0".into(),
+        0x74 | 0x75 if primary == "ku" || matches!(name, "en-CZ" | "en-FR" | "en-LT" | "en-SK") => "1".into(),
+        0x74 | 0x75 => unsafe {
+            // Wine tools/make_unicode parse_percent_format uses the
+            // positive CLDR picture for both NLS percent-order fields.
+            let mut status = 0;
+            let fmt = (a.unum_open)(icu::UNUM_PERCENT, std::ptr::null(), 0, cloc.as_ptr(), std::ptr::null_mut(), &mut status);
+            if fmt.is_null() {
+                return None;
+            }
+            let pat = icu::call_u16_str(|b, cap, s| (a.unum_to_pattern)(fmt, 0, b, cap, s));
+            (a.unum_close)(fmt);
+            let pat = pat?;
+            let (left, right) = pat.split_once('%')?;
+            let order = if left.contains('0') {
+                u8::from(left.ends_with('0'))
+            } else if right.starts_with('#') {
+                2
+            } else if t == 0x74 {
+                7
+            } else {
+                3
+            };
+            order.to_string()
         },
         0x76 => num_sym(icu::UNUM_DECIMAL, icu::UNUM_PERCENT_SYMBOL).unwrap_or_else(|| "%".into()),
         0x77 => num_sym(icu::UNUM_DECIMAL, icu::UNUM_PERMILL_SYMBOL).unwrap_or_else(|| "\u{2030}".into()),
@@ -3023,8 +3183,6 @@ pub(crate) fn locale_info_for(loc: &ResolvedLocale, lctype: u32) -> Option<Strin
         0x7E => date_sym(icu::UDAT_AM_PMS, 0).and_then(|s| s.chars().next()).map(|c| c.to_string()).unwrap_or_else(|| "A".into()),
         0x7F => date_sym(icu::UDAT_AM_PMS, 1).and_then(|s| s.chars().next()).map(|c| c.to_string()).unwrap_or_else(|| "P".into()),
         0x1003 => date_pat(icu::UDAT_MEDIUM, icu::UDAT_NONE, false).unwrap_or_else(|| "h:mm:ss tt".into()),
-        0x1004 => default_ansi_cp_for(&lang, &country, &script).to_string(),
-        0x1005 => "1".into(),
         0x1006 => best_pat("yMMMM").unwrap_or_else(|| "MMMM yyyy".into()),
         0x1007 => unsafe {
             // LOCALE_SENGCURRNAME
@@ -3065,32 +3223,45 @@ pub(crate) fn locale_info_for(loc: &ResolvedLocale, lctype: u32) -> Option<Strin
             }
         },
         0x1009 => "1".into(), // LOCALE_ICALENDARTYPE (1 = Gregorian)
-        0x100A => "1".into(), // LOCALE_IOPTIONALCALENDAR
-        0x100B => "1".into(), // LOCALE_IPAPERSIZE (1=Letter for US/CA, 9=A4 elsewhere)
-        0x100C => unsafe {
-            // LOCALE_IFIRSTDAYOFWEEK: 0=Mon..6=Sun (ICU: 1=Sun, 2=Mon..7=Sat)
+        // CLDR US-Letter territories in Wine tools/make_unicode.
+        0x100A => if matches!(country.as_str(), "BZ" | "CA" | "CL" | "CO" | "CR" | "GT" | "MX" | "NI" | "PA" | "PH" | "PR" | "SV" | "US" | "VE") {
+            "1".into() // LOCALE_IPAPERSIZE, DMPAPER_LETTER
+        } else {
+            "9".into() // DMPAPER_A4
+        },
+        0x100B => "0".into(), // no optional calendar installed
+        0x100C | 0x100D if country == "CN" => "0".into(),
+        0x100D if country == "SI" => "0".into(),
+        0x100C if matches!(country.as_str(), "DZ" | "JO") => "5".into(),
+        0x100C | 0x100D => unsafe {
             let mut st = 0i32;
             let cal = (a.ucal_open)(std::ptr::null(), 0, cloc.as_ptr(), 0, &mut st);
-            if !cal.is_null() && st <= 0 {
-                let fdow = (a.ucal_get_attribute)(cal, icu::UCAL_FIRST_DAY_OF_WEEK);
-                (a.ucal_close)(cal);
-                if (1..=7).contains(&fdow) {
-                    ((fdow + 5) % 7).to_string()
-                } else {
-                    "0".into()
-                }
-            } else {
-                "6".into()
+            if cal.is_null() || st > 0 {
+                return None;
+            }
+            let attr = if t == 0x100c { icu::UCAL_FIRST_DAY_OF_WEEK } else { icu::UCAL_MINIMAL_DAYS_IN_FIRST_WEEK };
+            let value = (a.ucal_get_attribute)(cal, attr);
+            (a.ucal_close)(cal);
+            match (t, value) {
+                (0x100c, 1..=7) => ((value + 5) % 7).to_string(), // ICU Sun=1, Windows Mon=0
+                (0x100d, 1) => "0".into(),
+                (0x100d, 4) => "2".into(),
+                (0x100d, 7) => "1".into(),
+                _ => return None,
             }
         },
-        0x100D => "0".into(),     // LOCALE_IFIRSTWEEKOFYEAR
-        0x100E => String::new(),  // LOCALE_SSORTNAME
-        0x100F => "1".into(),     // LOCALE_IDIGITSUBSTITUTION / legacy
-        0x1010 => "1".into(),
-        0x1011 => "10000".into(), // LOCALE_IDEFAULTMACCODEPAGE
-        0x1012 => "037".into(),   // LOCALE_IDEFAULTEBCDICCODEPAGE
-        0x1013 => String::new(),  // LOCALE_SSORTNAME
-        0x1014 => "1".into(),     // LOCALE_IDIGITSUBSTITUTION (1=None)
+        0x100E | 0x100F => String::new(), // no 13th Gregorian month
+        0x1010 => match name {
+            "fa" | "fa-IR" | "nqo" | "nqo-GN" | "prs" | "prs-AF" | "sd" | "sd-Arab" | "sd-Arab-PK" => "3",
+            "hr" | "hr-HR" | "km" | "km-KH" | "pa-Arab" | "pa-Arab-PK" => "2",
+            _ => "1",
+        }.into(),
+        0x1014 => {
+            // Wine tools/make_unicode selects contextual substitution
+            // if the native zero falls in the Arabic Unicode block.
+            let zero = locale_data::native_digits(name).chars().next()?;
+            u8::from(!matches!(zero, '\u{0600}'..='\u{06ff}')).to_string()
+        }
         0x1015..=0x1018 => String::new(),
         _ => return None,
     };
@@ -3109,16 +3280,17 @@ fn locale_info_en_or_inv(lctype: u32, invariant: bool) -> Option<Cow<'static, st
         ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let t = lctype & 0x0FFF_FFFF & !0x0800_0000;
     Some(match t {
-        0x01 | 0x09 => B(if invariant { "007f" } else { "0409" }),
+        0x01 => B(if invariant { "007f" } else { "0409" }),
+        0x09 => B("0409"),
         0x02 | 0x72 => B(if invariant { "Invariant Language (Invariant Country)" } else { "English (United States)" }),
         0x03 => B(if invariant { "IVL" } else { "ENU" }),
-        0x04 | 0x6F | 0x74 | 0x1001 => B(if invariant { "Invariant Language" } else { "English" }),
+        0x04 | 0x6F | 0x1001 => B(if invariant { "Invariant Language" } else { "English" }),
         0x05 | 0x0A => B("1"),
-        0x06 | 0x08 | 0x75 | 0x1002 => B(if invariant { "Invariant Country" } else { "United States" }),
-        0x07 | 0x68 => B(if invariant { "IVC" } else { "USA" }),
+        0x06 | 0x08 | 0x1002 => B(if invariant { "Invariant Country" } else { "United States" }),
+        0x07 | 0x68 => B(if invariant { "" } else { "USA" }),
         0x0B => B("437"),
         0x0C => B(","),
-        0x0D => B("1"),
+        0x0D => B(if invariant { "0" } else { "1" }),
         0x0E | 0x16 => B("."),
         0x0F | 0x17 => B(","),
         0x10 | 0x18 => B("3;0"),
@@ -3132,27 +3304,30 @@ fn locale_info_en_or_inv(lctype: u32, invariant: bool) -> Option<Cow<'static, st
         0x1E => B(":"),
         0x1F => B(if invariant { "MM/dd/yyyy" } else { "M/d/yyyy" }),
         0x20 => B(if invariant { "dddd, dd MMMM yyyy" } else { "dddd, MMMM d, yyyy" }),
-        0x21..=0x25 | 0x27 => B("0"),
-        0x26 => B("1"),
+        0x21 => B("0"),
+        0x22 | 0x23 | 0x25..=0x27 => B(if invariant { "1" } else { "0" }),
+        0x24 => B("1"),
         0x28 => B("AM"),
         0x29 => B("PM"),
         0x2A..=0x30 => B(DAYS[(t - 0x2A) as usize]),
         0x31..=0x37 => B(&DAYS[(t - 0x31) as usize][..3]),
         0x38..=0x43 => B(MONTHS[(t - 0x38) as usize]),
         0x44..=0x4F => B(&MONTHS[(t - 0x44) as usize][..3]),
-        0x50 => B(""),
+        0x50 => B(if invariant { "+" } else { "" }),
         0x51 => B("-"),
         0x52 => B("3"),
         0x53 => B("0"),
-        0x54..=0x57 => B("1"),
+        0x54 | 0x56 => B("1"),
+        0x55 | 0x57 => B("0"),
         0x59 => B(if invariant { "iv" } else { "en" }),
         0x5A => B(if invariant { "IV" } else { "US" }),
         0x5B => B("244"),
-        0x5C | 0x6E | 0x7A | 0x7B => B(if invariant { "" } else { LOCALE_NAME }),
+        0x5C | 0x6E | 0x7B => B(if invariant { "" } else { LOCALE_NAME }),
+        0x7A => B(if invariant { "dflt" } else { "ENG " }),
         0x5D => B("HH:mm:ss"),
         0x5E => B("0409:00000409"),
         0x60..=0x66 => B(&DAYS[(t - 0x60) as usize][..2]),
-        0x67 => B("eng"),
+        0x67 => B(if invariant { "ivl" } else { "eng" }),
         0x69 => B("NaN"),
         0x6A => B("Infinity"),
         0x6B => B("-Infinity"),
@@ -3160,6 +3335,7 @@ fn locale_info_en_or_inv(lctype: u32, invariant: bool) -> Option<Cow<'static, st
         0x6D => B(if invariant { "" } else { "en" }),
         0x70 | 0x71 => B("0"),
         0x73 => B(if invariant { "Invariant Language (Invariant Country)" } else { "English (United States)" }),
+        0x74 | 0x75 => B(if invariant { "0" } else { "1" }),
         0x76 => B("%"),
         0x77 => B("\u{2030}"),
         0x78 => B("MMMM d"),
@@ -3169,15 +3345,18 @@ fn locale_info_en_or_inv(lctype: u32, invariant: bool) -> Option<Cow<'static, st
         0x7F => B("P"),
         0x1003 => B(if invariant { "HH:mm:ss" } else { "h:mm:ss tt" }),
         0x1004 => B("1252"),
-        0x1005 => B("1"),
-        0x1006 => B("MMMM yyyy"),
+        0x1005 => B("0"),
+        0x1006 => B(if invariant { "yyyy MMMM" } else { "MMMM yyyy" }),
         0x1007 => B(if invariant { "International Monetary Fund" } else { "US Dollar" }),
         0x1008 => B(if invariant { "International Monetary Fund" } else { "US Dollar" }),
-        0x1009 | 0x100A | 0x100B => B("1"),
+        0x1009 => B("1"),
+        0x100A => B(if invariant { "9" } else { "1" }),
+        0x100B => B("0"),
         0x100C => B("6"),
         0x100D => B("0"),
-        0x100E | 0x1013 => B(""),
-        0x100F | 0x1010 | 0x1014 => B("1"),
+        0x100E | 0x100F => B(""),
+        0x1013 => B(if invariant { "Maths Alphanumerics" } else { "Default" }),
+        0x1010 | 0x1014 => B("1"),
         0x1011 => B("10000"),
         0x1012 => B("037"),
         0x1015..=0x1018 => B(""),
@@ -3185,7 +3364,9 @@ fn locale_info_en_or_inv(lctype: u32, invariant: bool) -> Option<Cow<'static, st
     })
 }
 
+const LOCALE_NOUSEROVERRIDE: u32 = 0x8000_0000;
 const LOCALE_RETURN_NUMBER: u32 = 0x2000_0000;
+const LOCALE_RETURN_GENITIVE_NAMES: u32 = 0x1000_0000;
 const LOCALE_FONTSIGNATURE: u32 = 0x0058;
 
 unsafe fn get_locale_info_resolved(loc: &ResolvedLocale, lctype: u32, out: *mut u16, cap: i32) -> i32 {
@@ -3194,6 +3375,14 @@ unsafe fn get_locale_info_resolved(loc: &ResolvedLocale, lctype: u32, out: *mut 
         return 0;
     }
     let base_type = lctype & 0x0FFF_FFFF & !0x0800_0000;
+    if lctype & LOCALE_RETURN_NUMBER != 0 && !matches!(
+        base_type, 0x01 | 0x05 | 0x09..=0x0b | 0x0d | 0x11 | 0x12 | 0x19..=0x1c | 0x21..=0x27
+        | 0x52..=0x57 | 0x5b | 0x70 | 0x71 | 0x74 | 0x75 | 0x1004 | 0x1005 | 0x1009..=0x100d
+        | 0x1010..=0x1012 | 0x1014
+    ) {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return 0;
+    }
     if base_type == LOCALE_FONTSIGNATURE {
         // LOCALESIGNATURE is 16 WCHARs (32 bytes): lsUsb[4], lsCsbDefault[2], lsCsbSupported[2].
         let Some(sig) = build_locale_signature(loc) else {
@@ -3216,10 +3405,10 @@ unsafe fn get_locale_info_resolved(loc: &ResolvedLocale, lctype: u32, out: *mut 
         return 0;
     };
     if (lctype & LOCALE_RETURN_NUMBER) != 0 {
-        let n: u32 = if (lctype & 0xFFFF) == 0x01 || (lctype & 0xFFFF) == 0x09 {
-            u32::from_str_radix(&v, 16).unwrap_or(0)
-        } else {
-            v.parse().unwrap_or(0)
+        let radix = if matches!(base_type, 0x01 | 0x09) { 16 } else { 10 };
+        let Ok(n) = u32::from_str_radix(&v, radix) else {
+            set_err(err::ERROR_INVALID_FLAGS);
+            return 0;
         };
         if cap == 0 {
             return 2;
@@ -3248,8 +3437,25 @@ pub unsafe fn locale_name_supported(name: LPCWSTR) -> Option<bool> {
     resolve_locale_name_w(name).map(|l| l.invariant)
 }
 
+mod settings;
+
+// SetLocaleInfo writes current-user settings even when the supplied LCID
+// differs. The A entry point uses it to select the input encoding.
+pub unsafe extern "win64" fn SetLocaleInfoW(_lcid: u32, lctype: u32, value: LPCWSTR) -> BOOL {
+    settings::wide(lctype, value)
+}
+
+pub unsafe extern "win64" fn SetLocaleInfoA(lcid: u32, lctype: u32, value: LPCSTR) -> BOOL {
+    settings::ansi(lcid, lctype, value)
+}
+
+pub unsafe extern "win64" fn InvalidateNLSCache() -> BOOL {
+    settings::invalidate();
+    TRUE
+}
+
 pub unsafe extern "win64" fn GetLocaleInfoW(lcid: u32, lctype: u32, out: *mut u16, cap: i32) -> i32 {
-    let Some(loc) = resolve_lcid(lcid) else {
+    let Some(loc) = locale_names::specific_by_id(lcid) else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     };
@@ -3264,65 +3470,60 @@ pub unsafe extern "win64" fn GetLocaleInfoEx(name: LPCWSTR, lctype: u32, out: *m
     get_locale_info_resolved(&loc, lctype, out, cap)
 }
 
+const LOCALE_USE_CP_ACP: u32 = 0x4000_0000;
+
+// kernelbase/locale.c's get_lcid_codepage gives the configured ACP
+// precedence for the actual system LCID. The distinct kernel32/locale.c
+// helper used by number/currency output always reads the locale profile.
+fn lcid_code_page(lcid: u32) -> u32 {
+    if lcid == LCID_EN_US {
+        ACP
+    } else {
+        locale_names::specific_by_id(lcid).map_or(ACP, |loc| locale_ansi_code_page(&loc, 0))
+    }
+}
+
+fn locale_ansi_code_page(loc: &ResolvedLocale, flags: u32) -> u32 {
+    if flags & LOCALE_USE_CP_ACP != 0 {
+        return ACP;
+    }
+    let ansi = locale_data::code_pages(&loc.bcp47)[0];
+    if ansi != 0 && valid_cp(ansi) { ansi } else { ACP }
+}
+
 pub unsafe extern "win64" fn GetLocaleInfoA(lcid: u32, lctype: u32, out: *mut u8, cap: i32) -> i32 {
     if cap < 0 || (cap > 0 && out.is_null()) {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Some(loc) = resolve_lcid(lcid) else {
+    if lctype & 0xffff == 0x79 || lctype & LOCALE_RETURN_GENITIVE_NAMES != 0 {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return 0;
+    }
+    let Some(loc) = locale_names::specific_by_id(lcid) else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     };
-    if (lctype & LOCALE_RETURN_NUMBER) != 0 {
-        let mut tmp = [0u16; 2];
-        let r = get_locale_info_resolved(&loc, lctype, tmp.as_mut_ptr(), 2);
-        if r == 0 {
-            return 0;
+    if lctype & LOCALE_RETURN_NUMBER != 0 || lctype & 0xffff == LOCALE_FONTSIGNATURE {
+        let mut tmp = [0u16; 16];
+        let bytes = get_locale_info_resolved(&loc, lctype, tmp.as_mut_ptr(), 16) * 2;
+        if bytes == 0 || cap == 0 {
+            return bytes;
         }
-        if cap == 0 {
-            return 4;
-        }
-        if cap < 4 {
+        if cap < bytes {
             set_err(err::ERROR_INSUFFICIENT_BUFFER);
             return 0;
         }
-        std::ptr::copy_nonoverlapping(tmp.as_ptr() as *const u8, out, 4);
-        return 4;
+        std::ptr::copy_nonoverlapping(tmp.as_ptr().cast::<u8>(), out, bytes as usize);
+        return bytes;
     }
     let Some(v) = locale_info_for(&loc, lctype) else {
         set_err(err::ERROR_INVALID_FLAGS);
         return 0;
     };
-    const LOCALE_USE_CP_ACP: u32 = 0x4000_0000;
-    let cp = if (lctype & LOCALE_USE_CP_ACP) != 0 {
-        ACP
-    } else {
-        locale_info_for(&loc, 0x1004)
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&c| c != 0 && valid_cp(c))
-            .unwrap_or(ACP)
-    };
-    let encoded: Vec<u8> = if cp == 65001 {
-        v.into_bytes()
-    } else {
-        let units = to_wide(&v);
-        encode_utf16_to_cp(cp, &units, Some(b'?'))
-            .map(|(b, _)| b)
-            .unwrap_or_else(|_| v.into_bytes())
-    };
-    let need = encoded.len() as i32 + 1;
-    if cap == 0 {
-        return need;
-    }
-    if need > cap {
-        set_err(err::ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    if !encoded.is_empty() {
-        std::ptr::copy_nonoverlapping(encoded.as_ptr(), out, encoded.len());
-    }
-    *out.add(encoded.len()) = 0;
-    need
+    let cp = locale_ansi_code_page(&loc, lctype);
+    let wide = to_wide_z(&v);
+    WideCharToMultiByte(cp, 0, wide.as_ptr(), wide.len() as i32, out, cap, std::ptr::null(), std::ptr::null_mut())
 }
 
 std::thread_local! {
@@ -3339,6 +3540,10 @@ pub unsafe extern "win64" fn GetThreadLocale() -> u32 {
     THREAD_LOCALE.with(|c| c.get())
 }
 pub unsafe extern "win64" fn SetThreadLocale(l: u32) -> BOOL {
+    if !matches!(l, 0 | LOCALE_USER_DEFAULT | LOCALE_SYSTEM_DEFAULT) && !locale_names::valid_id(l) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     let Some(loc) = resolve_lcid(l) else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -3358,14 +3563,54 @@ pub unsafe extern "win64" fn GetUserDefaultUILanguage() -> u16 {
 pub unsafe extern "win64" fn GetSystemDefaultUILanguage() -> u16 {
     LCID_EN_US as u16
 }
+// Wine 12 kernelbase/locale.c projects the leading ID of the merged
+// preference list. Keep this in sync with native resource selection.
 pub unsafe extern "win64" fn GetThreadUILanguage() -> u16 {
-    LCID_EN_US as u16
+    const ID_WITH_UI_FALLBACK: u32 = 4 | 0x10 | 0x20;
+    let mut size = 0;
+    let count = std::ptr::null_mut();
+    if GetThreadPreferredUILanguages(ID_WITH_UI_FALLBACK, count, std::ptr::null_mut(), &mut size) == FALSE {
+        return 0;
+    }
+    let mut languages = vec![0u16; size as usize];
+    if GetThreadPreferredUILanguages(ID_WITH_UI_FALLBACK, count, languages.as_mut_ptr(), &mut size) == FALSE {
+        return 0;
+    }
+    let first = languages.split(|&c| c == 0).next().unwrap_or_default();
+    u16::from_str_radix(&String::from_utf16_lossy(first), 16).unwrap_or_default()
 }
-pub unsafe extern "win64" fn SetThreadUILanguage(l: u16) -> u16 {
-    l
+
+pub unsafe extern "win64" fn SetThreadUILanguage(language: u16) -> u16 {
+    if language == 0 {
+        return GetThreadUILanguage();
+    }
+    let id = match u32::from(language) {
+        LOCALE_USER_DEFAULT | LOCALE_SYSTEM_DEFAULT | LOCALE_CUSTOM_DEFAULT | 0x1000 | 0x1400 => {
+            ConvertDefaultLocale(language.into())
+        }
+        id => id,
+    };
+    if !locale_names::valid_id(id) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(locale) = locale_names::specific_by_id(id) else {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let mut list = to_wide_z(&locale.bcp47);
+    list.push(0);
+    if SetThreadPreferredUILanguages(8, list.as_ptr(), std::ptr::null_mut()) == FALSE {
+        return 0;
+    }
+    id as u16
 }
 
 unsafe fn put_name(out: *mut u16, cap: i32, s: &str) -> i32 {
+    if cap < 0 || (cap > 0 && out.is_null()) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let w = to_wide_z(s);
     if cap == 0 {
         return w.len() as i32;
@@ -3385,8 +3630,24 @@ pub unsafe extern "win64" fn GetSystemDefaultLocaleName(out: *mut u16, cap: i32)
     put_name(out, cap, LOCALE_NAME)
 }
 
-pub unsafe extern "win64" fn LCIDToLocaleName(lcid: u32, out: *mut u16, cap: i32, _flags: u32) -> i32 {
-    match resolve_lcid(lcid) {
+const LOCALE_ALLOW_NEUTRAL_NAMES: u32 = 0x0800_0000;
+
+pub unsafe extern "win64" fn LCIDToLocaleName(lcid: u32, out: *mut u16, cap: i32, flags: u32) -> i32 {
+    if !matches!(lcid, 0 | LOCALE_USER_DEFAULT | LOCALE_SYSTEM_DEFAULT) && !locale_names::valid_id(lcid) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let id = if flags & LOCALE_ALLOW_NEUTRAL_NAMES != 0 {
+        if lcid == 0x09 {
+            return put_name(out, cap, "en");
+        }
+        lcid
+    } else if let Some(name) = locale_data::specific_name(lcid) {
+        return put_name(out, cap, name);
+    } else {
+        locale_data::specific_lcid(lcid)
+    };
+    match resolve_lcid(id) {
         Some(loc) => put_name(out, cap, &loc.bcp47),
         None => {
             set_err(err::ERROR_INVALID_PARAMETER);
@@ -3395,9 +3656,16 @@ pub unsafe extern "win64" fn LCIDToLocaleName(lcid: u32, out: *mut u16, cap: i32
     }
 }
 
-pub unsafe extern "win64" fn LocaleNameToLCID(name: LPCWSTR, _flags: u32) -> u32 {
-    match resolve_locale_name_w(name) {
-        Some(loc) => loc.lcid,
+pub unsafe extern "win64" fn LocaleNameToLCID(name: LPCWSTR, flags: u32) -> u32 {
+    if name.is_null() {
+        return GetUserDefaultLCID();
+    }
+    let name = from_wide(name);
+    if name.eq_ignore_ascii_case("!x-sys-default-locale") {
+        return GetSystemDefaultLCID();
+    }
+    match locale_names::id_for_name(&name, flags & LOCALE_ALLOW_NEUTRAL_NAMES != 0) {
+        Some(id) => id,
         None => {
             set_err(err::ERROR_INVALID_PARAMETER);
             0
@@ -3406,94 +3674,184 @@ pub unsafe extern "win64" fn LocaleNameToLCID(name: LPCWSTR, _flags: u32) -> u32
 }
 
 pub unsafe extern "win64" fn ResolveLocaleName(name: LPCWSTR, out: *mut u16, cap: i32) -> i32 {
-    match resolve_locale_name_w(name) {
-        Some(loc) => put_name(out, cap, &loc.bcp47),
-        None => put_name(out, cap, LOCALE_NAME),
+    if cap < 0 || (cap > 0 && out.is_null()) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
     }
+    let resolved = if name.is_null() { Some(LOCALE_NAME) } else { locale_names::resolve(&from_wide(name)) };
+    let Some(tag) = resolved else {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    // Unlike LCIDToLocaleName, this routine writes a terminated prefix
+    // when the output buffer is short.
+    if cap > 0 && write_wide_trunc(tag, out, cap as usize).0 {
+        set_err(err::ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    (tag.len() + 1) as i32
 }
 
 pub unsafe extern "win64" fn IsValidLocale(lcid: u32, _flags: u32) -> BOOL {
-    resolve_lcid(lcid).is_some() as BOOL
+    locale_names::valid_id(lcid) as BOOL
 }
 pub unsafe extern "win64" fn IsValidLocaleName(name: LPCWSTR) -> BOOL {
-    resolve_locale_name_w(name).is_some() as BOOL
+    (!name.is_null() && locale_names::by_name(&from_wide(name)).is_some()) as BOOL
+}
+
+// The kernel32 and kernelbase NLS entry points share the callback bridges in
+// enumerate. Keep the public declarations here for the kernel32 export scan.
+mod enumerate;
+mod locale_data;
+mod locale_names;
+pub(crate) use enumerate::installed_ui_languages;
+
+/// MLang's RFC1766 table uses the same Windows language group assignments
+/// as EnumLanguageGroupLocalesA/W.
+pub(crate) fn language_group_lcids() -> impl Iterator<Item = u32> {
+    locale_data::LANGUAGE_GROUPS.iter().flat_map(|(_, ids)| ids.iter().copied())
+}
+
+pub unsafe extern "win64" fn ConvertDefaultLocale(lcid: u32) -> u32 {
+    match lcid {
+        0 | LOCALE_USER_DEFAULT | LOCALE_CUSTOM_DEFAULT | 0x1000 => GetUserDefaultLCID(),
+        LOCALE_SYSTEM_DEFAULT => GetSystemDefaultLCID(),
+        0x1400 => u32::from(GetUserDefaultUILanguage()),
+        _ => locale_data::specific_lcid(lcid),
+    }
+}
+
+// Wine 12.0-rc2 dlls/kernelbase/locale.c and kernelbase.spec expose
+// these four common dispatchers only from kernelbase. Parameter widths
+// follow the C LONG_PTR declarations for Win64 guest callbacks.
+pub(crate) unsafe extern "win64" fn internal_enum_system_code_pages(callback: usize, flags: u32, unicode: BOOL) -> BOOL {
+    enumerate::code_pages(callback, flags, unicode != FALSE)
+}
+
+pub(crate) unsafe extern "win64" fn internal_enum_ui_languages(
+    callback: usize, flags: u32, param: isize, unicode: BOOL,
+) -> BOOL {
+    enumerate::ui_languages(callback, flags, param, unicode != FALSE)
+}
+
+pub(crate) unsafe extern "win64" fn internal_enum_system_language_groups(
+    callback: usize, flags: u32, param: isize, unicode: BOOL,
+) -> BOOL {
+    enumerate::language_groups(callback, flags, param, unicode != FALSE)
+}
+
+pub(crate) unsafe extern "win64" fn internal_enum_language_group_locales(
+    callback: usize, group: u32, flags: u32, param: isize, unicode: BOOL,
+) -> BOOL {
+    enumerate::group_locales(callback, group, flags, param, unicode != FALSE)
+}
+
+pub unsafe extern "win64" fn EnumSystemCodePagesA(callback: usize, flags: u32) -> BOOL {
+    internal_enum_system_code_pages(callback, flags, FALSE)
+}
+
+pub unsafe extern "win64" fn EnumSystemCodePagesW(callback: usize, flags: u32) -> BOOL {
+    internal_enum_system_code_pages(callback, flags, TRUE)
+}
+
+pub unsafe extern "win64" fn EnumUILanguagesA(callback: usize, flags: u32, param: isize) -> BOOL {
+    internal_enum_ui_languages(callback, flags, param, FALSE)
+}
+
+pub unsafe extern "win64" fn EnumUILanguagesW(callback: usize, flags: u32, param: isize) -> BOOL {
+    internal_enum_ui_languages(callback, flags, param, TRUE)
+}
+
+pub unsafe extern "win64" fn IsValidLanguageGroup(group: u32, _flags: u32) -> BOOL {
+    // NLS language groups are installed together in this runtime.
+    (1..=locale_data::LANGUAGE_GROUPS.len() as u32).contains(&group) as BOOL
+}
+
+pub unsafe extern "win64" fn EnumSystemLanguageGroupsA(callback: usize, flags: u32, param: isize) -> BOOL {
+    internal_enum_system_language_groups(callback, flags, param, FALSE)
+}
+
+pub unsafe extern "win64" fn EnumSystemLanguageGroupsW(callback: usize, flags: u32, param: isize) -> BOOL {
+    internal_enum_system_language_groups(callback, flags, param, TRUE)
+}
+
+pub unsafe extern "win64" fn EnumLanguageGroupLocalesA(callback: usize, group: u32, flags: u32, param: isize) -> BOOL {
+    internal_enum_language_group_locales(callback, group, flags, param, FALSE)
+}
+
+pub unsafe extern "win64" fn EnumLanguageGroupLocalesW(callback: usize, group: u32, flags: u32, param: isize) -> BOOL {
+    internal_enum_language_group_locales(callback, group, flags, param, TRUE)
+}
+
+pub unsafe extern "win64" fn EnumDateFormatsA(callback: usize, lcid: u32, flags: u32) -> BOOL {
+    enumerate::formats(callback, locale_names::specific_by_id(lcid), flags, false, enumerate::Format::Date)
+}
+
+pub unsafe extern "win64" fn EnumDateFormatsW(callback: usize, lcid: u32, flags: u32) -> BOOL {
+    enumerate::formats(callback, locale_names::specific_by_id(lcid), flags, true, enumerate::Format::Date)
+}
+
+pub unsafe extern "win64" fn EnumDateFormatsExA(callback: usize, lcid: u32, flags: u32) -> BOOL {
+    enumerate::formats(callback, locale_names::specific_by_id(lcid), flags, false, enumerate::Format::DateEx)
+}
+
+pub unsafe extern "win64" fn EnumDateFormatsExW(callback: usize, lcid: u32, flags: u32) -> BOOL {
+    enumerate::formats(callback, locale_names::specific_by_id(lcid), flags, true, enumerate::Format::DateEx)
+}
+
+pub unsafe extern "win64" fn EnumDateFormatsExEx(callback: usize, name: LPCWSTR, flags: u32, param: isize) -> BOOL {
+    enumerate::formats(callback, resolve_locale_name_w(name), flags, true, enumerate::Format::DateExEx(param))
+}
+
+pub unsafe extern "win64" fn EnumTimeFormatsA(callback: usize, lcid: u32, flags: u32) -> BOOL {
+    enumerate::formats(callback, locale_names::specific_by_id(lcid), flags, false, enumerate::Format::Time)
+}
+
+pub unsafe extern "win64" fn EnumTimeFormatsW(callback: usize, lcid: u32, flags: u32) -> BOOL {
+    enumerate::formats(callback, locale_names::specific_by_id(lcid), flags, true, enumerate::Format::Time)
+}
+
+pub unsafe extern "win64" fn EnumTimeFormatsEx(callback: usize, name: LPCWSTR, flags: u32, param: isize) -> BOOL {
+    enumerate::formats(callback, resolve_locale_name_w(name), flags, true, enumerate::Format::TimeEx(param))
+}
+
+pub unsafe extern "win64" fn EnumCalendarInfoA(callback: usize, lcid: u32, cal: u32, ty: u32) -> BOOL {
+    enumerate::calendars(callback, locale_names::specific_by_id(lcid), cal, ty, false, enumerate::Calendar::Basic)
+}
+
+pub unsafe extern "win64" fn EnumCalendarInfoW(callback: usize, lcid: u32, cal: u32, ty: u32) -> BOOL {
+    enumerate::calendars(callback, locale_names::specific_by_id(lcid), cal, ty, true, enumerate::Calendar::Basic)
+}
+
+pub unsafe extern "win64" fn EnumCalendarInfoExA(callback: usize, lcid: u32, cal: u32, ty: u32) -> BOOL {
+    enumerate::calendars(callback, locale_names::specific_by_id(lcid), cal, ty, false, enumerate::Calendar::Ex)
+}
+
+pub unsafe extern "win64" fn EnumCalendarInfoExW(callback: usize, lcid: u32, cal: u32, ty: u32) -> BOOL {
+    enumerate::calendars(callback, locale_names::specific_by_id(lcid), cal, ty, true, enumerate::Calendar::Ex)
+}
+
+pub unsafe extern "win64" fn EnumCalendarInfoExEx(
+    callback: usize, name: LPCWSTR, cal: u32, _reserved: LPCWSTR, ty: u32, param: isize,
+) -> BOOL {
+    enumerate::calendars(callback, resolve_locale_name_w(name), cal, ty, true, enumerate::Calendar::ExEx(param))
 }
 
 type LocaleEnumProcW = unsafe extern "win64" fn(*mut u16) -> BOOL;
 type LocaleEnumProcEx = unsafe extern "win64" fn(*mut u16, u32, isize) -> BOOL;
 
-pub unsafe extern "win64" fn EnumSystemLocalesW(f: Option<LocaleEnumProcW>, _flags: u32) -> BOOL {
-    if let Some(f) = f {
-        if let Some(a) = icu::api() {
-            let count = (a.uloc_count_available)();
-            let mut seen = std::collections::HashSet::new();
-            for i in 0..count {
-                let p = (a.uloc_get_available)(i);
-                if p.is_null() {
-                    continue;
-                }
-                let lcid = (a.uloc_get_lcid)(p);
-                if lcid != 0 && seen.insert(lcid) {
-                    let mut s = to_wide_z(&format!("{lcid:08x}"));
-                    if crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 0, 0, 0, 0, 0, 0, 0) as BOOL == FALSE {
-                        break;
-                    }
-                }
-            }
-            return TRUE;
-        }
-        let mut s = to_wide_z("00000409");
-        crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 0, 0, 0, 0, 0, 0, 0);
-    }
-    TRUE
+pub unsafe extern "win64" fn EnumSystemLocalesW(f: Option<LocaleEnumProcW>, flags: u32) -> BOOL {
+    enumerate::locales(f.map_or(0, |f| f as usize), flags, true, None)
 }
-pub unsafe extern "win64" fn EnumSystemLocalesA(f: Option<unsafe extern "win64" fn(*mut u8) -> BOOL>, _flags: u32) -> BOOL {
-    if let Some(f) = f {
-        if let Some(a) = icu::api() {
-            let count = (a.uloc_count_available)();
-            let mut seen = std::collections::HashSet::new();
-            for i in 0..count {
-                let p = (a.uloc_get_available)(i);
-                if p.is_null() {
-                    continue;
-                }
-                let lcid = (a.uloc_get_lcid)(p);
-                if lcid != 0 && seen.insert(lcid) {
-                    let mut s = format!("{lcid:08x}\0").into_bytes();
-                    if crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 0, 0, 0, 0, 0, 0, 0) as BOOL == FALSE {
-                        break;
-                    }
-                }
-            }
-            return TRUE;
-        }
-        let mut s = *b"00000409\0";
-        crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 0, 0, 0, 0, 0, 0, 0);
-    }
-    TRUE
+pub unsafe extern "win64" fn EnumSystemLocalesA(f: Option<unsafe extern "win64" fn(*mut u8) -> BOOL>, flags: u32) -> BOOL {
+    enumerate::locales(f.map_or(0, |f| f as usize), flags, false, None)
 }
-pub unsafe extern "win64" fn EnumSystemLocalesEx(f: Option<LocaleEnumProcEx>, _flags: u32, lparam: isize, _r: *mut c_void) -> BOOL {
-    if let Some(f) = f {
-        if let Some(a) = icu::api() {
-            let count = (a.uloc_count_available)();
-            for i in 0..count {
-                let p = (a.uloc_get_available)(i);
-                if p.is_null() {
-                    continue;
-                }
-                let icu_id = CStr::from_ptr(p).to_string_lossy();
-                let tag = icu_to_bcp47(&icu_id);
-                let mut s = to_wide_z(&tag);
-                if crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 1, lparam as u64, 0, 0, 0, 0, 0) as BOOL == FALSE {
-                    break;
-                }
-            }
-            return TRUE;
-        }
-        let mut s = to_wide_z(LOCALE_NAME);
-        crate::call_guest8(f as usize, s.as_mut_ptr() as u64, 1, lparam as u64, 0, 0, 0, 0, 0);
+pub unsafe extern "win64" fn EnumSystemLocalesEx(f: Option<LocaleEnumProcEx>, flags: u32, param: isize, reserved: *mut c_void) -> BOOL {
+    if !reserved.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
-    TRUE
+    enumerate::locales(f.map_or(0, |f| f as usize), flags, true, Some(param))
 }
 
 // Native and Win32 callers share the same ordered, per-thread and per-process
@@ -4109,77 +4467,7 @@ pub unsafe extern "win64" fn GetGeoInfoA(geo: i32, ty: u32, out: *mut u8, cap: i
 // Date / time formatting
 // ---------------------------------------------------------------------------
 
-fn format_picture(pic: &str, st: &SYSTEMTIME) -> String {
-    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-    const MONTHS: [&str; 12] =
-        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-    let chars: Vec<char> = pic.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\'' {
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\'' {
-                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                        out.push('\'');
-                        i += 2;
-                        continue;
-                    }
-                    break;
-                }
-                out.push(chars[i]);
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        let mut n = 1;
-        while i + n < chars.len() && chars[i + n] == c {
-            n += 1;
-        }
-        let h12 = if st.wHour % 12 == 0 { 12 } else { st.wHour % 12 };
-        match c {
-            'd' => match n {
-                1 => out.push_str(&st.wDay.to_string()),
-                2 => out.push_str(&format!("{:02}", st.wDay)),
-                3 => out.push_str(&DAYS[st.wDayOfWeek as usize % 7][..3]),
-                _ => out.push_str(DAYS[st.wDayOfWeek as usize % 7]),
-            },
-            'M' => {
-                let m = (st.wMonth.max(1) - 1) as usize % 12;
-                match n {
-                    1 => out.push_str(&st.wMonth.to_string()),
-                    2 => out.push_str(&format!("{:02}", st.wMonth)),
-                    3 => out.push_str(&MONTHS[m][..3]),
-                    _ => out.push_str(MONTHS[m]),
-                }
-            }
-            'y' => match n {
-                1 => out.push_str(&(st.wYear % 100).to_string()),
-                2 => out.push_str(&format!("{:02}", st.wYear % 100)),
-                _ => out.push_str(&format!("{:04}", st.wYear)),
-            },
-            'g' => out.push_str("A.D."),
-            'h' => out.push_str(&if n == 1 { h12.to_string() } else { format!("{h12:02}") }),
-            'H' => out.push_str(&if n == 1 { st.wHour.to_string() } else { format!("{:02}", st.wHour) }),
-            'm' => out.push_str(&if n == 1 { st.wMinute.to_string() } else { format!("{:02}", st.wMinute) }),
-            's' => out.push_str(&if n == 1 { st.wSecond.to_string() } else { format!("{:02}", st.wSecond) }),
-            't' => {
-                let s = if st.wHour < 12 { "AM" } else { "PM" };
-                out.push_str(if n == 1 { &s[..1] } else { s });
-            }
-            _ => {
-                for _ in 0..n {
-                    out.push(c);
-                }
-            }
-        }
-        i += n;
-    }
-    out
-}
+mod datetime;
 
 unsafe fn current_or(st: *const SYSTEMTIME) -> SYSTEMTIME {
     if st.is_null() {
@@ -4187,11 +4475,15 @@ unsafe fn current_or(st: *const SYSTEMTIME) -> SYSTEMTIME {
         crate::kernel32::time::GetLocalTime(&mut s);
         s
     } else {
-        *st
+        st.read_unaligned()
     }
 }
 
 unsafe fn out_wide(s: &str, out: *mut u16, cap: i32) -> i32 {
+    if cap < 0 || (cap > 0 && out.is_null()) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let w = to_wide_z(s);
     if cap == 0 {
         return w.len() as i32;
@@ -4200,7 +4492,7 @@ unsafe fn out_wide(s: &str, out: *mut u16, cap: i32) -> i32 {
         set_err(err::ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    std::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len());
+    std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), out.cast(), w.len() * 2);
     w.len() as i32
 }
 
@@ -4212,67 +4504,33 @@ const TIME_NOTIMEMARKER: u32 = 0x4;
 const TIME_FORCE24HOURFORMAT: u32 = 0x8;
 
 pub unsafe extern "win64" fn GetDateFormatEx(
-    _locale: LPCWSTR,
-    flags: u32,
-    st: *const SYSTEMTIME,
-    fmt: LPCWSTR,
-    out: *mut u16,
-    cap: i32,
-    _cal: LPCWSTR,
+    locale: LPCWSTR, flags: u32, st: *const SYSTEMTIME, fmt: LPCWSTR, out: LPWSTR, cap: i32, calendar: LPCWSTR,
 ) -> i32 {
-    let st = current_or(st);
-    let pic = match from_wide_opt(fmt) {
-        Some(f) => f,
-        None if flags & DATE_LONGDATE != 0 => "dddd, MMMM d, yyyy".into(),
-        None if flags & DATE_YEARMONTH != 0 => "MMMM yyyy".into(),
-        None => "M/d/yyyy".into(),
-    };
-    out_wide(&format_picture(&pic, &st), out, cap)
-}
-
-pub unsafe extern "win64" fn GetDateFormatW(_lcid: u32, flags: u32, st: *const SYSTEMTIME, fmt: LPCWSTR, out: *mut u16, cap: i32) -> i32 {
-    GetDateFormatEx(std::ptr::null(), flags, st, fmt, out, cap, std::ptr::null())
-}
-
-pub unsafe extern "win64" fn GetDateFormatA(lcid: u32, flags: u32, st: *const SYSTEMTIME, fmt: LPCSTR, out: *mut u8, cap: i32) -> i32 {
-    let f = from_ansi_opt(fmt).map(|s| to_wide_z(&s));
-    let mut w = [0u16; 256];
-    let n = GetDateFormatW(lcid, flags, st, f.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()), w.as_mut_ptr(), 256);
-    if n == 0 {
+    if !calendar.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let s = String::from_utf16_lossy(&w[..n as usize - 1]);
-    if cap == 0 {
-        return s.len() as i32 + 1;
-    }
-    if s.len() as i32 + 1 > cap {
-        set_err(err::ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    write_ansi_buf(&s, out, cap as usize);
-    s.len() as i32 + 1
+    datetime::wide(resolve_locale_name_w(locale), datetime::Kind::Date, flags, st, fmt, out, cap)
 }
 
-pub unsafe extern "win64" fn GetTimeFormatEx(_locale: LPCWSTR, flags: u32, st: *const SYSTEMTIME, fmt: LPCWSTR, out: *mut u16, cap: i32) -> i32 {
-    let st = current_or(st);
-    let mut pic = from_wide_opt(fmt).unwrap_or_else(|| "h:mm:ss tt".into());
-    if flags & TIME_FORCE24HOURFORMAT != 0 {
-        pic = pic.replace('h', "H");
-    }
-    if flags & TIME_NOTIMEMARKER != 0 {
-        pic = pic.replace(" tt", "").replace('t', "");
-    }
-    if flags & (TIME_NOSECONDS | TIME_NOMINUTESORSECONDS) != 0 {
-        pic = pic.replace(":ss", "").replace(":s", "");
-    }
-    if flags & TIME_NOMINUTESORSECONDS != 0 {
-        pic = pic.replace(":mm", "").replace(":m", "");
-    }
-    out_wide(&format_picture(&pic, &st), out, cap)
+pub unsafe extern "win64" fn GetDateFormatW(lcid: u32, flags: u32, st: *const SYSTEMTIME, fmt: LPCWSTR, out: LPWSTR, cap: i32) -> i32 {
+    datetime::wide(locale_names::specific_by_id(lcid), datetime::Kind::Date, flags, st, fmt, out, cap)
 }
 
-pub unsafe extern "win64" fn GetTimeFormatW(_lcid: u32, flags: u32, st: *const SYSTEMTIME, fmt: LPCWSTR, out: *mut u16, cap: i32) -> i32 {
-    GetTimeFormatEx(std::ptr::null(), flags, st, fmt, out, cap)
+pub unsafe extern "win64" fn GetDateFormatA(lcid: u32, flags: u32, st: *const SYSTEMTIME, fmt: LPCSTR, out: LPSTR, cap: i32) -> i32 {
+    datetime::ansi(lcid, datetime::Kind::Date, flags, st, fmt, out, cap)
+}
+
+pub(super) unsafe fn time_format_ansi(lcid: u32, flags: u32, st: *const SYSTEMTIME, fmt: LPCSTR, out: LPSTR, cap: i32) -> i32 {
+    datetime::ansi(lcid, datetime::Kind::Time, flags, st, fmt, out, cap)
+}
+
+pub unsafe extern "win64" fn GetTimeFormatEx(locale: LPCWSTR, flags: u32, st: *const SYSTEMTIME, fmt: LPCWSTR, out: LPWSTR, cap: i32) -> i32 {
+    datetime::wide(resolve_locale_name_w(locale), datetime::Kind::Time, flags, st, fmt, out, cap)
+}
+
+pub unsafe extern "win64" fn GetTimeFormatW(lcid: u32, flags: u32, st: *const SYSTEMTIME, fmt: LPCWSTR, out: LPWSTR, cap: i32) -> i32 {
+    datetime::wide(locale_names::specific_by_id(lcid), datetime::Kind::Time, flags, st, fmt, out, cap)
 }
 
 /// Parse a Windows `LOCALE_SGROUPING` string into right-to-left group sizes.
@@ -4307,16 +4565,9 @@ fn parse_numberfmt_grouping(g: u32) -> Vec<usize> {
     if g == 0 {
         return Vec::new();
     }
-    let s = g.to_string();
-    let mut out = Vec::with_capacity(s.len());
-    for b in s.bytes() {
-        let d = (b - b'0') as usize;
-        out.push(d);
-        if d == 0 {
-            break;
-        }
-    }
-    out
+    // An interior zero contributes an empty group. Only the final zero
+    // terminates grouping (203 -> 1,234,567,,89 while 230 -> 1234,567,89).
+    g.to_string().bytes().map(|b| (b - b'0') as usize).collect()
 }
 
 fn format_number_string(
@@ -4326,8 +4577,7 @@ fn format_number_string(
     groups: &[usize],
     dec_sep: &str,
     thou_sep: &str,
-    neg_order: u32,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     if raw.is_empty() {
         return None;
     }
@@ -4344,7 +4594,10 @@ fn format_number_string(
         }
         None => (rest, ""),
     };
-    if !int_raw.bytes().all(|b| b.is_ascii_digit()) || !frac_raw.bytes().all(|b| b.is_ascii_digit()) {
+    if (int_raw.is_empty() && frac_raw.is_empty())
+        || !int_raw.bytes().all(|b| b.is_ascii_digit())
+        || !frac_raw.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     // Round half-up to `num_digits` fractional digits.
@@ -4405,7 +4658,7 @@ fn format_number_string(
         let mut gi = 0usize;
         while end > 0 {
             let sz = groups[gi.min(groups.len() - 1)];
-            if sz == 0 {
+            if sz == 0 && gi + 1 == groups.len() {
                 let chunk: String = int_trimmed[..end].iter().map(|&d| (b'0' + d) as char).collect();
                 rev_chunks.push(chunk);
                 break;
@@ -4430,94 +4683,68 @@ fn format_number_string(
         }
     }
 
-    if !neg {
-        Some(body)
-    } else {
-        Some(match neg_order {
-            0 => format!("({body})"),
-            1 => format!("-{body}"),
-            2 => format!("- {body}"),
-            3 => format!("{body}-"),
-            4 => format!("{body} -"),
-            _ => return None,
-        })
-    }
+    Some((body, neg))
 }
+
+mod numbers;
 
 pub unsafe extern "win64" fn GetNumberFormatEx(
-    locale: LPCWSTR,
-    flags: u32,
-    value: LPCWSTR,
-    fmt: *const c_void,
-    out: *mut u16,
-    cap: i32,
+    locale: LPCWSTR, flags: u32, value: LPCWSTR, fmt: *const c_void, out: LPWSTR, cap: i32,
 ) -> i32 {
-    if value.is_null() || cap < 0 || (cap > 0 && out.is_null()) {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let Some(loc) = resolve_locale_name_w(locale) else {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    let (num_digits, leading_zero, groups, dec_sep, thou_sep, neg_order) = if !fmt.is_null() {
-        if flags != 0 {
-            set_err(err::ERROR_INVALID_FLAGS);
-            return 0;
-        }
-        // Win64 NUMBERFMTW layout (40 bytes):
-        //   0: UINT NumDigits
-        //   4: UINT LeadingZero
-        //   8: UINT Grouping
-        //  16: LPWSTR lpDecimalSep
-        //  24: LPWSTR lpThousandSep
-        //  32: UINT NegativeOrder
-        let p = fmt as *const u8;
-        let num_digits = std::ptr::read_unaligned(p as *const u32);
-        let leading_zero = std::ptr::read_unaligned(p.add(4) as *const u32);
-        let grouping = std::ptr::read_unaligned(p.add(8) as *const u32);
-        let dec_ptr = std::ptr::read_unaligned(p.add(16) as *const LPCWSTR);
-        let thou_ptr = std::ptr::read_unaligned(p.add(24) as *const LPCWSTR);
-        let neg_order = std::ptr::read_unaligned(p.add(32) as *const u32);
-        if dec_ptr.is_null() || thou_ptr.is_null() || num_digits > 9 || leading_zero > 1 || neg_order > 4 {
-            set_err(err::ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        (
-            num_digits as usize,
-            leading_zero != 0,
-            parse_numberfmt_grouping(grouping),
-            from_wide(dec_ptr),
-            from_wide(thou_ptr),
-            neg_order,
-        )
-    } else {
-        let nd = locale_info_for(&loc, 0x11).and_then(|s| s.parse::<usize>().ok()).unwrap_or(2);
-        let lz = locale_info_for(&loc, 0x12).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1) != 0;
-        let gr = locale_info_for(&loc, 0x10).map(|s| parse_locale_grouping(&s)).unwrap_or_else(|| vec![3]);
-        let ds = locale_info_for(&loc, 0x0E).unwrap_or_else(|| ".".into());
-        let ts = locale_info_for(&loc, 0x0F).unwrap_or_else(|| ",".into());
-        let no = locale_info_for(&loc, 0x1005).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
-        (nd, lz, gr, ds, ts, no)
-    };
-    let raw = from_wide(value);
-    let Some(formatted) = format_number_string(&raw, num_digits, leading_zero, &groups, &dec_sep, &thou_sep, neg_order) else {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    out_wide(&formatted, out, cap)
+    numbers::wide(resolve_locale_name_w(locale), flags, value, fmt, out, cap, numbers::Style::Number)
 }
 
-pub unsafe extern "win64" fn GetNumberFormatW(lcid: u32, flags: u32, value: LPCWSTR, fmt: *const c_void, out: *mut u16, cap: i32) -> i32 {
-    let Some(loc) = resolve_lcid(lcid) else {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    let name_w = to_wide_z(&loc.bcp47);
-    GetNumberFormatEx(name_w.as_ptr(), flags, value, fmt, out, cap)
+pub unsafe extern "win64" fn GetNumberFormatW(lcid: u32, flags: u32, value: LPCWSTR, fmt: *const c_void, out: LPWSTR, cap: i32) -> i32 {
+    numbers::wide(locale_names::specific_by_id(lcid), flags, value, fmt, out, cap, numbers::Style::Number)
+}
+
+pub unsafe extern "win64" fn GetNumberFormatA(lcid: u32, flags: u32, value: LPCSTR, fmt: *const c_void, out: LPSTR, cap: i32) -> i32 {
+    numbers::ansi(lcid, flags, value, fmt, out, cap, numbers::Style::Number)
+}
+
+pub unsafe extern "win64" fn GetCurrencyFormatEx(
+    locale: LPCWSTR, flags: u32, value: LPCWSTR, fmt: *const c_void, out: LPWSTR, cap: i32,
+) -> i32 {
+    numbers::wide(resolve_locale_name_w(locale), flags, value, fmt, out, cap, numbers::Style::Currency)
+}
+
+pub unsafe extern "win64" fn GetCurrencyFormatW(lcid: u32, flags: u32, value: LPCWSTR, fmt: *const c_void, out: LPWSTR, cap: i32) -> i32 {
+    numbers::wide(locale_names::specific_by_id(lcid), flags, value, fmt, out, cap, numbers::Style::Currency)
+}
+
+pub unsafe extern "win64" fn GetCurrencyFormatA(lcid: u32, flags: u32, value: LPCSTR, fmt: *const c_void, out: LPSTR, cap: i32) -> i32 {
+    numbers::ansi(lcid, flags, value, fmt, out, cap, numbers::Style::Currency)
 }
 
 const CAL_RETURN_NUMBER: u32 = 0x2000_0000;
+const CAL_ITWODIGITYEARMAX: u32 = 0x30;
+
+pub unsafe extern "win64" fn SetCalendarInfoA(lcid: u32, cal: u32, ty: u32, data: LPCSTR) -> BOOL {
+    settings::set_year(lcid, cal, ty, data, false)
+}
+
+pub unsafe extern "win64" fn SetCalendarInfoW(lcid: u32, cal: u32, ty: u32, data: LPCWSTR) -> BOOL {
+    settings::set_year(lcid, cal, ty, data.cast(), true)
+}
+
+unsafe fn gregorian_era(loc: &ResolvedLocale) -> String {
+    let cal_loc = loc.with_gregorian_calendar();
+    if let Some(a) = icu::api() {
+        let cloc = icu::c_str(&cal_loc.icu_id);
+        let mut st = 0i32;
+        let df = (a.udat_open)(icu::UDAT_NONE, icu::UDAT_SHORT, cloc.as_ptr(), std::ptr::null(), 0, std::ptr::null(), 0, &mut st);
+        if !df.is_null() && st <= 0 {
+            let s = icu::call_u16_str(|b, c, e| (a.udat_get_symbols)(df, icu::UDAT_ERAS, 1, b, c, e));
+            (a.udat_close)(df);
+            if let Some(s) = s {
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    "A.D.".into()
+}
 
 pub unsafe extern "win64" fn GetCalendarInfoEx(
     locale: LPCWSTR,
@@ -4528,7 +4755,10 @@ pub unsafe extern "win64" fn GetCalendarInfoEx(
     cap: i32,
     val: *mut u32,
 ) -> i32 {
-    if cap < 0 || (cap > 0 && out.is_null()) {
+    let return_num = ty & CAL_RETURN_NUMBER != 0;
+    if (return_num && (!out.is_null() || cap != 0 || val.is_null()))
+        || (!return_num && (cap < 0 || (cap > 0 && out.is_null()) || !val.is_null()))
+    {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -4536,6 +4766,23 @@ pub unsafe extern "win64" fn GetCalendarInfoEx(
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     };
+    if ty & !(0xffff | LOCALE_NOUSEROVERRIDE | CAL_RETURN_NUMBER | LOCALE_RETURN_GENITIVE_NAMES | LOCALE_USE_CP_ACP) != 0 {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return 0;
+    }
+    // Two-digit-year cutoffs are per calendar, independent of the
+    // locale's list of calendars for date and month formatting.
+    if ty & 0xffff == CAL_ITWODIGITYEARMAX {
+        let Some(year) = settings::year(cal, ty) else {
+            set_err(err::ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if return_num {
+            val.write_unaligned(year);
+            return 2;
+        }
+        return out_wide(&year.to_string(), out, cap);
+    }
     // Only Gregorian calendars (`CAL_GREGORIAN = 1`, `CAL_GREGORIAN_US = 2`) are backed here;
     // reject non-Gregorian or unknown calendar IDs (e.g. `CAL_JAPAN = 3`) honestly with
     // `ERROR_INVALID_PARAMETER` rather than returning fabricated Gregorian data.
@@ -4552,44 +4799,28 @@ pub unsafe extern "win64" fn GetCalendarInfoEx(
     };
     cal_loc.icu_id = gregorian_icu_id(if cal_loc.invariant { "en_US" } else { cal_loc.icu_id.as_str() });
     let cal_id = cal;
-    let return_num = (ty & CAL_RETURN_NUMBER) != 0;
     let base = ty & 0xFFFF;
-    let era_str = || -> String {
-        if let Some(a) = icu::api() {
-            let cloc = icu::c_str(&cal_loc.icu_id);
-            let mut st = 0i32;
-            let df = (a.udat_open)(icu::UDAT_NONE, icu::UDAT_SHORT, cloc.as_ptr(), std::ptr::null(), 0, std::ptr::null(), 0, &mut st);
-            if !df.is_null() && st <= 0 {
-                let s = icu::call_u16_str(|b, c, e| (a.udat_get_symbols)(df, icu::UDAT_ERAS, 1, b, c, e));
-                (a.udat_close)(df);
-                if let Some(s) = s {
-                    if !s.is_empty() {
-                        return s;
-                    }
-                }
-            }
-        }
-        "A.D.".into()
-    };
-
+    if return_num && !matches!(base, 0x01 | 0x03) {
+        set_err(err::ERROR_INVALID_FLAGS);
+        return 0;
+    }
     let res_str: String = match base {
         0x01 => cal_id.to_string(),                                      // CAL_ICALINTVALUE
         0x02 => "Gregorian Calendar".into(),                             // CAL_SCALNAME
         0x03 => "0".into(),                                              // CAL_IYEAROFFSETRANGE
-        0x04 => era_str(),                                               // CAL_SERASTRING
-        0x05 => locale_info_for(&cal_loc, 0x1F).unwrap_or_else(|| "M/d/yyyy".into()), // CAL_SSHORTDATE
-        0x06 => locale_info_for(&cal_loc, 0x20).unwrap_or_else(|| "dddd, MMMM d, yyyy".into()), // CAL_SLONGDATE
+        0x04 => gregorian_era(&cal_loc),                                               // CAL_SERASTRING
+        0x05 => locale_info_for(&cal_loc, 0x1F | LOCALE_NOUSEROVERRIDE).unwrap_or_else(|| "M/d/yyyy".into()), // CAL_SSHORTDATE
+        0x06 => locale_info_for(&cal_loc, 0x20 | LOCALE_NOUSEROVERRIDE).unwrap_or_else(|| "dddd, MMMM d, yyyy".into()), // CAL_SLONGDATE
         0x07..=0x0D => locale_info_for(&cal_loc, 0x2A + (base - 0x07)).unwrap_or_default(), // CAL_SDAYNAME1..7
         0x0E..=0x14 => locale_info_for(&cal_loc, 0x31 + (base - 0x0E)).unwrap_or_default(), // CAL_SABBREVDAYNAME1..7
-        0x15..=0x20 => locale_info_for(&cal_loc, 0x38 + (base - 0x15)).unwrap_or_default(), // CAL_SMONTHNAME1..12
+        0x15..=0x20 => locale_info_for(&cal_loc, (0x38 + (base - 0x15)) | (ty & LOCALE_RETURN_GENITIVE_NAMES)).unwrap_or_default(), // CAL_SMONTHNAME1..12
         0x21 => String::new(),                                           // CAL_SMONTHNAME13 (Gregorian has 12)
-        0x22..=0x2D => locale_info_for(&cal_loc, 0x44 + (base - 0x22)).unwrap_or_default(), // CAL_SABBREVMONTHNAME1..12
+        0x22..=0x2D => locale_info_for(&cal_loc, (0x44 + (base - 0x22)) | (ty & LOCALE_RETURN_GENITIVE_NAMES)).unwrap_or_default(), // CAL_SABBREVMONTHNAME1..12
         0x2E => String::new(),                                           // CAL_SABBREVMONTHNAME13
-        0x2F => locale_info_for(&cal_loc, 0x1006).unwrap_or_else(|| "MMMM yyyy".into()), // CAL_SYEARMONTH
-        0x30 => "2049".into(),                                           // CAL_ITWODIGITYEARMAX
+        0x2F => locale_info_for(&cal_loc, 0x1006 | LOCALE_NOUSEROVERRIDE).unwrap_or_else(|| "MMMM yyyy".into()), // CAL_SYEARMONTH
         0x31..=0x37 => locale_info_for(&cal_loc, 0x60 + (base - 0x31)).unwrap_or_default(), // CAL_SSHORTESTDAYNAME1..7
         0x38 => locale_info_for(&cal_loc, 0x78).unwrap_or_else(|| "MMMM d".into()), // CAL_SMONTHDAY
-        0x39 => era_str(),                                               // CAL_SABBREVERASTRING
+        0x39 => gregorian_era(&cal_loc),                                               // CAL_SABBREVERASTRING
         0x3A => locale_info_for(&cal_loc, 0x7C).unwrap_or_else(|| "MMMM d, yyyy".into()), // CAL_SRELATIVELONGDATE
         0x3B => "A.D.".into(),                                           // CAL_SENGLISHERANAME
         0x3C => "AD".into(),                                             // CAL_SENGLISHABBREVERANAME
@@ -4600,11 +4831,10 @@ pub unsafe extern "win64" fn GetCalendarInfoEx(
     };
 
     if return_num {
-        if val.is_null() {
-            set_err(err::ERROR_INVALID_PARAMETER);
+        let Ok(n) = res_str.parse::<u32>() else {
+            set_err(err::ERROR_INVALID_FLAGS);
             return 0;
-        }
-        let n = res_str.parse::<u32>().unwrap_or(0);
+        };
         std::ptr::write_unaligned(val, n);
         return 2;
     }
@@ -4612,12 +4842,37 @@ pub unsafe extern "win64" fn GetCalendarInfoEx(
 }
 
 pub unsafe extern "win64" fn GetCalendarInfoW(lcid: u32, cal: u32, ty: u32, out: *mut u16, cap: i32, val: *mut u32) -> i32 {
-    let Some(loc) = resolve_lcid(lcid) else {
+    let Some(loc) = locale_names::specific_by_id(lcid) else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;
     };
     let name_w = to_wide_z(&loc.bcp47);
     GetCalendarInfoEx(name_w.as_ptr(), cal, std::ptr::null(), ty, out, cap, val)
+}
+
+pub unsafe extern "win64" fn GetCalendarInfoA(
+    lcid: u32, cal: u32, ty: u32, out: LPSTR, cap: i32, val: *mut u32,
+) -> i32 {
+    if ty & CAL_RETURN_NUMBER != 0 {
+        // The result is a DWORD. The ANSI API reports its size in bytes,
+        // while the wide API returns its size in WCHARs.
+        return 2 * GetCalendarInfoW(lcid, cal, ty, out.cast(), cap, val);
+    }
+    if cap < 0 || (cap > 0 && out.is_null()) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(loc) = locale_names::specific_by_id(lcid) else {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let mut text = [0u16; 256];
+    let len = GetCalendarInfoW(lcid, cal, ty, text.as_mut_ptr(), text.len() as i32, val);
+    if len == 0 {
+        return 0;
+    }
+    let cp = locale_ansi_code_page(&loc, ty);
+    WideCharToMultiByte(cp, 0, text.as_ptr(), len, out, cap, std::ptr::null(), std::ptr::null_mut())
 }
 
 // ---------------------------------------------------------------------------
@@ -5128,6 +5383,95 @@ pub unsafe extern "win64" fn PathCchAppendEx(path: LPWSTR, size: usize, more: LP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn string_types_and_numeric_locale_accept_unaligned_guests() {
+        #[repr(align(8))]
+        struct Buffer([u8; 24]);
+        let mut raw = Buffer([0xcd; 24]);
+        unsafe {
+            let src = raw.0.as_mut_ptr().add(1).cast::<u16>();
+            let dst = raw.0.as_mut_ptr().add(9).cast::<u16>();
+            src.write_unaligned(b'A' as u16);
+            src.add(1).write_unaligned(b'7' as u16);
+            src.add(2).write_unaligned(0);
+            assert_eq!(GetStringTypeW(1, src, -1, dst), TRUE);
+            assert_eq!(read_wide_slice(dst, 3), [ctype1(65), ctype1(55), ctype1(0)]);
+            assert_eq!(GetStringTypeA(0x409, 1, b"5".as_ptr(), 1, dst), TRUE);
+            assert_eq!(dst.read_unaligned(), ctype1(53));
+            let number = raw.0.as_mut_ptr().add(17).cast::<u16>();
+            assert_eq!(GetLocaleInfoW(0x409, LOCALE_RETURN_NUMBER | 1, number, 2), 2);
+            assert_eq!(number.cast::<u32>().read_unaligned(), 0x409);
+            for index in [0, 7, 8, 15, 16, 21] {
+                assert_eq!(raw.0[index], 0xcd);
+            }
+        }
+    }
+
+    #[test]
+    fn ansi_character_types_count_converted_units_and_keep_trailing_guards() {
+        #[repr(align(2))]
+        struct Buffer([u8; 10]);
+        let mut buf = Buffer([0xcd; 10]);
+        unsafe {
+            let out = buf.0.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(GetStringTypeA(0x411, 1, b"\x82\xa0A\0".as_ptr(), -1, out), TRUE);
+            assert_eq!(read_wide_slice(out, 3), [C1_ALPHA | C1_DEFINED, ctype1(65), ctype1(0)]);
+            assert_eq!(out.add(3).read_unaligned(), 0xcdcd);
+            buf.0.fill(0xcd);
+            assert_eq!(GetStringTypeExA(0x407, 1, b"\xe9".as_ptr(), 1, out), TRUE);
+            assert_eq!(out.read_unaligned(), C1_LOWER | C1_ALPHA | C1_DEFINED);
+            assert_eq!(GetStringTypeA(GetSystemDefaultLCID(), 1, "é".as_ptr(), 2, out), TRUE);
+            assert_eq!(out.read_unaligned(), ctype1(0xe9));
+            assert_eq!(out.add(1).read_unaligned(), 0xcdcd);
+            let before = buf.0;
+            for (ty, len) in [(3, 1), (1, -2)] {
+                assert_eq!(GetStringTypeExA(0x407, ty, b"z".as_ptr(), len, out), FALSE);
+                assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(GetStringTypeW(ty, &65, len, out), FALSE);
+                assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            }
+            assert_eq!(buf.0, before);
+        }
+    }
+
+    #[test]
+    fn thread_ui_language_tracks_the_preferred_list_and_query_does_not_reset_it() {
+        use std::ptr::null_mut;
+        const MUI_LANGUAGE_NAME: u32 = 8;
+        const THREAD_NAMES: u32 = MUI_LANGUAGE_NAME | 0x40;
+        struct Restore(Vec<u16>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe { SetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, self.0.as_ptr(), null_mut()) };
+            }
+        }
+
+        unsafe {
+            let mut size = 0;
+            assert_eq!(GetThreadPreferredUILanguages(THREAD_NAMES, null_mut(), null_mut(), &mut size), TRUE);
+            let mut saved = vec![0; size as usize];
+            assert_eq!(GetThreadPreferredUILanguages(THREAD_NAMES, null_mut(), saved.as_mut_ptr(), &mut size), TRUE);
+            let _restore = Restore(saved);
+            let locale = GetThreadLocale();
+            let pair = to_wide_z("fr-BE\0de-DE\0");
+            assert_eq!(SetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, pair.as_ptr(), null_mut()), TRUE);
+            assert_eq!(GetThreadUILanguage(), 0x080c);
+            assert_eq!(SetThreadUILanguage(0), 0x080c);
+            assert_eq!(SetThreadUILanguage(0x0813), 0x0813);
+            assert_eq!(SetThreadUILanguage(0), 0x0813);
+            let mut one = [0u16; 12];
+            let mut count = 0;
+            let mut size = one.len() as u32;
+            assert_eq!(GetThreadPreferredUILanguages(THREAD_NAMES, &mut count, one.as_mut_ptr(), &mut size), TRUE);
+            assert_eq!((count, size, &one[..7]), (1, 7, to_wide_z("nl-BE\0").as_slice()));
+            assert_eq!(SetThreadUILanguage(0xffff), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(GetThreadUILanguage(), 0x0813);
+            assert_eq!(GetThreadLocale(), locale);
+        }
+    }
+
     #[test]
     fn locale_enumeration_stops_on_false_with_dirty_upper_register_bits() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5205,6 +5549,53 @@ mod tests {
         }
     }
     #[test]
+    fn ansi_comparison_and_mapping_use_locale_code_pages_and_validate_flags() {
+        unsafe {
+            for (id, a, b) in [
+                (0x0407, &b"\xc0"[..], &b"\xc1"[..]),
+                (0x0411, &b"\x82\xa0"[..], &b"\x82\xa2"[..]),
+            ] {
+                // Malformed UTF-8 would collapse both strings into identical
+                // sequences of replacement characters. The selected Windows
+                // encoding instead distinguishes these accents and kana.
+                let cmp = CompareStringA(id, 0, a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32);
+                assert!(matches!(cmp, CSTR_LESS_THAN | CSTR_GREATER_THAN), "{id:x}");
+            }
+            let empty = b"\0".as_ptr();
+            assert_eq!(CompareStringA(0x409, 0, empty, -1, empty, 0), CSTR_EQUAL);
+            assert_eq!(CompareStringA(0x409, SORT_DIGITSASNUMBERS, empty, -1, empty, -1), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_FLAGS);
+            let w = to_wide_z("a");
+            assert_eq!(CompareStringW(0x409, 0x8000_0000, w.as_ptr(), -1, w.as_ptr(), -1), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_FLAGS);
+
+            let mut buf = [0xabu8; 8];
+            let dp = buf.as_mut_ptr().add(1);
+            for (id, flags, lower, upper) in [
+                (0x0407, 0, &b"\xe9\0"[..], &b"\xc9\0"[..]),
+                (0x0407, LOCALE_USE_CP_ACP, "é\0".as_bytes(), "É\0".as_bytes()),
+                (0x0409, 0, "é\0".as_bytes(), "É\0".as_bytes()),
+                (0x0411, 0, &b"\x82\x81\0"[..], &b"\x82\x60\0"[..]),
+            ] {
+                buf.fill(0xab);
+                let flags = flags | LCMAP_UPPERCASE;
+                let n = LCMapStringA(id, flags, lower.as_ptr(), -1, std::ptr::null_mut(), 0);
+                assert_eq!(n as usize, upper.len(), "{id:x}");
+                assert_eq!(LCMapStringA(id, flags, lower.as_ptr(), -1, dp, n), n);
+                assert_eq!(&buf[1..=n as usize], upper);
+                assert_eq!((buf[0], buf[1 + n as usize]), (0xab, 0xab));
+                buf.fill(0xab);
+                assert_eq!(LCMapStringA(id, flags, lower.as_ptr(), -1, dp, n - 1), 0);
+                assert_eq!(teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+                assert_eq!(&buf[1..n as usize], &upper[..upper.len() - 1]);
+                assert_eq!(buf[n as usize], 0xab);
+            }
+            assert_eq!(LCMapStringA(0x409, LCMAP_SORTKEY, dp, 1, dp, 4), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_FLAGS);
+        }
+    }
+
+    #[test]
     fn compare() {
         let w = |s: &str| to_wide(s);
         assert_eq!(compare_linguistic(&w("apple"), &w("Apple"), 0), Ordering::Less);
@@ -5238,9 +5629,20 @@ mod tests {
     #[test]
     fn date_picture() {
         let st = SYSTEMTIME { wYear: 2023, wMonth: 10, wDayOfWeek: 5, wDay: 27, wHour: 13, wMinute: 5, wSecond: 9, wMilliseconds: 0 };
-        assert_eq!(format_picture("dddd, MMMM d, yyyy", &st), "Friday, October 27, 2023");
-        assert_eq!(format_picture("h:mm:ss tt", &st), "1:05:09 PM");
-        assert_eq!(format_picture("'at' HH", &st), "at 13");
+        let format_picture = |pic: &str, date: bool| unsafe {
+            let mut buf = [0u16; 64];
+            let fmt = to_wide_z(pic);
+            let n = if date {
+                GetDateFormatW(LCID_EN_US, 0, &st, fmt.as_ptr(), buf.as_mut_ptr(), 64)
+            } else {
+                GetTimeFormatW(LCID_EN_US, 0, &st, fmt.as_ptr(), buf.as_mut_ptr(), 64)
+            };
+            assert!(n > 0);
+            from_wide(buf.as_ptr())
+        };
+        assert_eq!(format_picture("dddd, MMMM d, yyyy", true), "Friday, October 27, 2023");
+        assert_eq!(format_picture("h:mm:ss tt", false), "1:05:09 PM");
+        assert_eq!(format_picture("'at' HH", false), "at 13");
     }
     #[test]
     fn path_cch_extensions_and_separators_are_bounded_and_unaligned() {

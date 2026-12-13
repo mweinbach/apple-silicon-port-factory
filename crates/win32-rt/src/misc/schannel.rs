@@ -2,8 +2,8 @@
 
 //! `schannel.dll`: Windows Schannel TLS/SSL Security Support Provider.
 //!
-//! Forwards core SSPI entry points directly to `crate::misc::secur32`,
-//! implements `EnumerateSecurityPackagesA/W`, `SpLsaModeInitialize`,
+//! Forwards core SSPI entry points, including `EnumerateSecurityPackagesA/W`,
+//! directly to `crate::misc::secur32`. Implements `SpLsaModeInitialize`,
 //! `SpUserModeInitialize`, `SslEmptyCacheA/W`, `SslCrackCertificate`,
 //! `SslFreeCertificate`, `SslGenerateRandomBits`, and `SslGetMaximumKeySize`.
 
@@ -18,10 +18,7 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 const STATUS_SUCCESS: NTSTATUS = 0;
 const STATUS_INVALID_PARAMETER: NTSTATUS = 0xC000_000Du32 as NTSTATUS;
 
-const SEC_E_OK: i32 = 0;
-const SEC_E_INSUFFICIENT_MEMORY: i32 = 0x8009_0300u32 as i32;
 const SEC_E_UNSUPPORTED_FUNCTION: i32 = 0x8009_0302u32 as i32;
-const SEC_E_INVALID_TOKEN: i32 = 0x8009_0308u32 as i32;
 
 const SECPKG_INTERFACE_VERSION: u32 = 0x0001_0000;
 const SECPKG_INTERFACE_VERSION_8: u32 = 0x0080_0000;
@@ -34,7 +31,8 @@ const SECPKG_FLAG_EXTENDED_ERROR: u32 = 0x0000_0080;
 const SECPKG_FLAG_IMPERSONATION: u32 = 0x0000_0100;
 const SECPKG_FLAG_ACCEPT_WIN32_NAME: u32 = 0x0000_0200;
 const SECPKG_FLAG_STREAM: u32 = 0x0000_0400;
-const SECPKG_FLAG_MUTUAL_AUTH: u32 = 0x0000_2000;
+// Wine 12.0-rc2 include/sspi.h assigns 0x2000 to SECPKG_FLAG_LOGON.
+const SECPKG_FLAG_MUTUAL_AUTH: u32 = 0x0001_0000;
 
 const SCHANNEL_CAPS: u32 = SECPKG_FLAG_MUTUAL_AUTH
     | SECPKG_FLAG_INTEGRITY
@@ -50,14 +48,21 @@ const UNISP_RPC_ID: u16 = 14;
 const SCHANNEL_MAX_TOKEN: u32 = 0x4000;
 const X509_ASN_ENCODING: u32 = 0x0000_0001;
 
-const UNISP_NAME_A: &str = "Microsoft Unified Security Protocol Provider";
+// Provider names and metadata from Wine 12.0-rc2 dlls/secur32/schannel.c
+// and include/sspi.h. Copyright (C) 2004-2005 Juan Lang and 2008 Henri
+// Verbeet (LGPL-2.1-or-later). Use this runtime's mutual-auth capability.
+pub(super) const UNISP_NAME_A: &str = "Microsoft Unified Security Protocol Provider";
 const SCHANNEL_NAME_A: &str = "Schannel";
 const SCHANNEL_COMMENT_A: &str = "Schannel Security Package";
+pub(super) const SCHANNEL_PACKAGES: [(&str, &str); 2] = [
+    (UNISP_NAME_A, UNISP_NAME_A),
+    (SCHANNEL_NAME_A, SCHANNEL_COMMENT_A),
+];
 
 /// Win64 `SecPkgInfoA` / `SecPkgInfoW` (32 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct SecPkgInfo {
+pub(super) struct SecPkgInfo {
     f_capabilities: u32,
     w_version: u16,
     w_rpcid: u16,
@@ -67,6 +72,23 @@ struct SecPkgInfo {
     comment: usize,
 }
 const _: () = assert!(std::mem::size_of::<SecPkgInfo>() == 32);
+const _: () = assert!(std::mem::offset_of!(SecPkgInfo, name) == 16);
+
+impl SecPkgInfo {
+    // Provider callbacks use static strings, whereas the SSPI enumeration
+    // and query functions supply strings inside a FreeContextBuffer block.
+    pub(super) fn schannel(name: usize, comment: usize) -> Self {
+        Self {
+            f_capabilities: SCHANNEL_CAPS,
+            w_version: 1,
+            w_rpcid: UNISP_RPC_ID,
+            cb_max_token: SCHANNEL_MAX_TOKEN,
+            _pad: 0,
+            name,
+            comment,
+        }
+    }
+}
 
 /// Win64 `SECPKG_FUNCTION_TABLE` (38 function pointers = 304 bytes).
 #[repr(C)]
@@ -109,18 +131,7 @@ unsafe extern "win64" fn sp_get_info_unified(pkg: *mut SecPkgInfo) -> NTSTATUS {
     }
     static NAME: OnceLock<usize> = OnceLock::new();
     let name = *NAME.get_or_init(|| static_wide_z(UNISP_NAME_A));
-    std::ptr::write_unaligned(
-        pkg,
-        SecPkgInfo {
-            f_capabilities: SCHANNEL_CAPS,
-            w_version: 1,
-            w_rpcid: UNISP_RPC_ID,
-            cb_max_token: SCHANNEL_MAX_TOKEN,
-            _pad: 0,
-            name,
-            comment: name,
-        },
-    );
+    pkg.write_unaligned(SecPkgInfo::schannel(name, name));
     STATUS_SUCCESS
 }
 
@@ -132,18 +143,7 @@ unsafe extern "win64" fn sp_get_info_schannel(pkg: *mut SecPkgInfo) -> NTSTATUS 
     static COMMENT: OnceLock<usize> = OnceLock::new();
     let name = *NAME.get_or_init(|| static_wide_z(SCHANNEL_NAME_A));
     let comment = *COMMENT.get_or_init(|| static_wide_z(SCHANNEL_COMMENT_A));
-    std::ptr::write_unaligned(
-        pkg,
-        SecPkgInfo {
-            f_capabilities: SCHANNEL_CAPS,
-            w_version: 1,
-            w_rpcid: UNISP_RPC_ID,
-            cb_max_token: SCHANNEL_MAX_TOKEN,
-            _pad: 0,
-            name,
-            comment,
-        },
-    );
+    pkg.write_unaligned(SecPkgInfo::schannel(name, comment));
     STATUS_SUCCESS
 }
 
@@ -365,104 +365,20 @@ pub unsafe extern "win64" fn UnsealMessage(
     secur32::DecryptMessage(ph_context, p_message, message_seq_no, pf_qop)
 }
 
+// The two exports in Wine 12.0-rc2 dlls/schannel/schannel.spec forward
+// to secur32, as do the corresponding QuerySecurityPackageInfo functions.
 pub unsafe extern "win64" fn EnumerateSecurityPackagesA(
     pc_packages: *mut u32,
     pp_package_info: *mut *mut c_void,
 ) -> i32 {
-    if pc_packages.is_null() || pp_package_info.is_null() {
-        return SEC_E_INVALID_TOKEN;
-    }
-    let s0 = UNISP_NAME_A.as_bytes();
-    let s1 = SCHANNEL_NAME_A.as_bytes();
-    let s2 = SCHANNEL_COMMENT_A.as_bytes();
-    let hdr_sz = 2 * std::mem::size_of::<SecPkgInfo>();
-    let total = hdr_sz + s0.len() + 1 + s1.len() + 1 + s2.len() + 1;
-    let buf = crate::heap::alloc(total, true) as *mut u8;
-    if buf.is_null() {
-        return SEC_E_INSUFFICIENT_MEMORY;
-    }
-    let p0 = buf.add(hdr_sz);
-    std::ptr::copy_nonoverlapping(s0.as_ptr(), p0, s0.len());
-    let p1 = p0.add(s0.len() + 1);
-    std::ptr::copy_nonoverlapping(s1.as_ptr(), p1, s1.len());
-    let p2 = p1.add(s1.len() + 1);
-    std::ptr::copy_nonoverlapping(s2.as_ptr(), p2, s2.len());
-
-    let infos = [
-        SecPkgInfo {
-            f_capabilities: SCHANNEL_CAPS,
-            w_version: 1,
-            w_rpcid: UNISP_RPC_ID,
-            cb_max_token: SCHANNEL_MAX_TOKEN,
-            _pad: 0,
-            name: p0 as usize,
-            comment: p0 as usize,
-        },
-        SecPkgInfo {
-            f_capabilities: SCHANNEL_CAPS,
-            w_version: 1,
-            w_rpcid: UNISP_RPC_ID,
-            cb_max_token: SCHANNEL_MAX_TOKEN,
-            _pad: 0,
-            name: p1 as usize,
-            comment: p2 as usize,
-        },
-    ];
-    std::ptr::write_unaligned(buf as *mut SecPkgInfo, infos[0]);
-    std::ptr::write_unaligned(buf.add(std::mem::size_of::<SecPkgInfo>()) as *mut SecPkgInfo, infos[1]);
-    std::ptr::write_unaligned(pc_packages, 2);
-    std::ptr::write_unaligned(pp_package_info, buf as *mut c_void);
-    SEC_E_OK
+    secur32::EnumerateSecurityPackagesA(pc_packages, pp_package_info)
 }
 
 pub unsafe extern "win64" fn EnumerateSecurityPackagesW(
     pc_packages: *mut u32,
     pp_package_info: *mut *mut c_void,
 ) -> i32 {
-    if pc_packages.is_null() || pp_package_info.is_null() {
-        return SEC_E_INVALID_TOKEN;
-    }
-    let w0: Vec<u16> = UNISP_NAME_A.encode_utf16().chain(std::iter::once(0)).collect();
-    let w1: Vec<u16> = SCHANNEL_NAME_A.encode_utf16().chain(std::iter::once(0)).collect();
-    let w2: Vec<u16> = SCHANNEL_COMMENT_A.encode_utf16().chain(std::iter::once(0)).collect();
-    let hdr_sz = 2 * std::mem::size_of::<SecPkgInfo>();
-    let total = hdr_sz + (w0.len() + w1.len() + w2.len()) * 2;
-    let buf = crate::heap::alloc(total, true) as *mut u8;
-    if buf.is_null() {
-        return SEC_E_INSUFFICIENT_MEMORY;
-    }
-    let p0 = buf.add(hdr_sz);
-    std::ptr::copy_nonoverlapping(w0.as_ptr() as *const u8, p0, w0.len() * 2);
-    let p1 = p0.add(w0.len() * 2);
-    std::ptr::copy_nonoverlapping(w1.as_ptr() as *const u8, p1, w1.len() * 2);
-    let p2 = p1.add(w1.len() * 2);
-    std::ptr::copy_nonoverlapping(w2.as_ptr() as *const u8, p2, w2.len() * 2);
-
-    let infos = [
-        SecPkgInfo {
-            f_capabilities: SCHANNEL_CAPS,
-            w_version: 1,
-            w_rpcid: UNISP_RPC_ID,
-            cb_max_token: SCHANNEL_MAX_TOKEN,
-            _pad: 0,
-            name: p0 as usize,
-            comment: p0 as usize,
-        },
-        SecPkgInfo {
-            f_capabilities: SCHANNEL_CAPS,
-            w_version: 1,
-            w_rpcid: UNISP_RPC_ID,
-            cb_max_token: SCHANNEL_MAX_TOKEN,
-            _pad: 0,
-            name: p1 as usize,
-            comment: p2 as usize,
-        },
-    ];
-    std::ptr::write_unaligned(buf as *mut SecPkgInfo, infos[0]);
-    std::ptr::write_unaligned(buf.add(std::mem::size_of::<SecPkgInfo>()) as *mut SecPkgInfo, infos[1]);
-    std::ptr::write_unaligned(pc_packages, 2);
-    std::ptr::write_unaligned(pp_package_info, buf as *mut c_void);
-    SEC_E_OK
+    secur32::EnumerateSecurityPackagesW(pc_packages, pp_package_info)
 }
 
 pub unsafe extern "win64" fn ImpersonateSecurityContext(_ph_context: *mut c_void) -> i32 {
@@ -654,6 +570,52 @@ pub unsafe extern "win64" fn CloseSslPerformanceData() -> u32 {
 mod tests {
     use super::*;
 
+    const SEC_E_OK: i32 = 0;
+
+    #[test]
+    fn schannel_enumeration_matches_secur32_queries_and_buffer_ownership() {
+        type Enumerate = unsafe extern "win64" fn(*mut u32, *mut *mut c_void) -> i32;
+        let methods: [(bool, Enumerate); 2] = [
+            (false, EnumerateSecurityPackagesA),
+            (true, EnumerateSecurityPackagesW),
+        ];
+        unsafe {
+            for (wide, enumerate) in methods {
+                let mut count = 0;
+                let mut packages = std::ptr::null_mut();
+                assert_eq!(enumerate(&mut count, &mut packages), SEC_E_OK);
+                assert_eq!(count, 2);
+                for index in 0..count as usize {
+                    let pkg = packages.cast::<SecPkgInfo>().add(index).read_unaligned();
+                    let mut one = std::ptr::null_mut();
+                    let status = if wide {
+                        secur32::QuerySecurityPackageInfoW(pkg.name as *const u16, &mut one)
+                    } else {
+                        secur32::QuerySecurityPackageInfoA(pkg.name as *const u8, &mut one)
+                    };
+                    assert_eq!(status, SEC_E_OK);
+                    let info = one.cast::<SecPkgInfo>().read_unaligned();
+                    assert_eq!(pkg.f_capabilities, 0x0001_07b3);
+                    assert_eq!(info.f_capabilities, pkg.f_capabilities);
+                    assert_eq!(info.w_version, pkg.w_version);
+                    assert_eq!(info.w_rpcid, pkg.w_rpcid);
+                    assert_eq!(info.cb_max_token, pkg.cb_max_token);
+                    let text = |p: usize| {
+                        if wide {
+                            crate::strings::from_wide(p as *const u16)
+                        } else {
+                            crate::strings::from_ansi(p as *const u8)
+                        }
+                    };
+                    assert_eq!(text(info.name), text(pkg.name));
+                    assert_eq!(text(info.comment), text(pkg.comment));
+                    assert_eq!(FreeContextBuffer(one), SEC_E_OK);
+                }
+                assert_eq!(secur32::FreeContextBuffer(packages), SEC_E_OK);
+            }
+        }
+    }
+
     #[test]
     fn lsa_and_user_mode_tables_and_enumerate_packages() {
         unsafe {
@@ -676,6 +638,8 @@ mod tests {
             let mut info1 = std::mem::zeroed::<SecPkgInfo>();
             assert_eq!(get0(&mut info0), STATUS_SUCCESS);
             assert_eq!(get1(&mut info1), STATUS_SUCCESS);
+            assert_eq!(info0.f_capabilities, 0x0001_07b3);
+            assert_eq!(info1.f_capabilities, 0x0001_07b3);
             assert_eq!(crate::strings::from_wide(info0.name as *const u16), UNISP_NAME_A);
             assert_eq!(crate::strings::from_wide(info1.name as *const u16), SCHANNEL_NAME_A);
 

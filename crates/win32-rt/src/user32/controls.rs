@@ -1,4 +1,4 @@
-//! Built-in USER32 control classes: `BUTTON`, `EDIT`, and `STATIC`.
+//! Built-in USER32 control classes and scrollbar state.
 //!
 //! Provides default Win32 window procedures (`button_wndproc`, `edit_wndproc`,
 //! `static_wndproc`, `default_control_wndproc`) and main-thread-safe native
@@ -17,6 +17,17 @@ use crate::macos::NativeControlKind;
 use crate::types::*;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+
+mod caret;
+mod combo;
+mod edit;
+mod editing;
+mod labels;
+mod list;
+mod mdi;
+mod owner;
+mod paint;
+mod scroll;
 
 // ---------------------------------------------------------------------------
 // Button styles, states, and notifications
@@ -241,6 +252,7 @@ pub(crate) struct NormalizedEdit {
 /// Enforce `ES_NUMBER`, `ES_UPPERCASE`, `ES_LOWERCASE`, and `EM_LIMITTEXT` on the
 /// inserted/replaced range between `prev` and `next` without deleting existing text
 /// outside that range.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn apply_native_edit_constraints(
     prev: &[u16],
     next: &[u16],
@@ -248,6 +260,18 @@ pub(crate) fn apply_native_edit_constraints(
     sel_end: usize,
     style: u32,
     limit: usize,
+) -> NormalizedEdit {
+    normalize_native_input(prev, next, sel_start, sel_end, style, limit, None)
+}
+
+fn normalize_native_input(
+    prev: &[u16],
+    next: &[u16],
+    sel_start: usize,
+    sel_end: usize,
+    style: u32,
+    limit: usize,
+    filter: Option<&editing::InputFilter>,
 ) -> NormalizedEdit {
     let lo_in = sel_start.min(sel_end).min(next.len());
     let hi_in = sel_start.max(sel_end).min(next.len());
@@ -285,7 +309,9 @@ pub(crate) fn apply_native_edit_constraints(
         suffix -= 1;
     }
 
-    let raw_inserted = &next[prefix..next.len() - suffix];
+    let attempted = &next[prefix..next.len() - suffix];
+    let filtered = filter.map(|f| f.apply(attempted));
+    let raw_inserted = filtered.as_deref().unwrap_or(attempted);
     let mut inserted: Vec<u16> = Vec::with_capacity(raw_inserted.len());
 
     if (style & ES_NUMBER) != 0 {
@@ -319,7 +345,7 @@ pub(crate) fn apply_native_edit_constraints(
     // If the user attempted to insert/replace with non-empty input and style or
     // limit constraints rejected every inserted unit, reject the edit intact
     // rather than deleting the previously selected span.
-    if !raw_inserted.is_empty() && inserted.is_empty() {
+    if !attempted.is_empty() && inserted.is_empty() {
         let prev_sel_end = prev.len() - suffix;
         return NormalizedEdit {
             units: prev.to_vec(),
@@ -380,6 +406,8 @@ pub const SS_CENTERIMAGE: u32 = 0x0200;
 
 pub const STN_CLICKED: usize = 0;
 pub const STN_DBLCLK: usize = 1;
+pub const STN_ENABLE: usize = 2;
+pub const STN_DISABLE: usize = 3;
 
 pub const IMAGE_BITMAP: u32 = 0;
 pub const IMAGE_ICON: u32 = 1;
@@ -440,6 +468,8 @@ struct ButtonState {
     other_bits: u16,
     check: u32,
     pushed: bool,
+    // A captured press survives pointer motion outside the client area.
+    pointer_down: bool,
     image: usize,
     image_type: u32,
     font: usize,
@@ -448,6 +478,20 @@ struct ButtonState {
 #[derive(Clone, Debug)]
 struct EditState {
     word_break_proc: usize,
+    word_break_ansi: bool,
+    undo: Option<editing::Undo>,
+    filter: Option<std::sync::Arc<editing::InputFilter>>,
+    insert_observer: Option<(fn(usize, u32), u32)>,
+    notifying_insert: bool,
+    pending_high: Option<u16>,
+    reversed: bool,
+    margins: (u16, u16),
+    tabs: std::sync::Arc<[i32]>,
+    format: Option<RECT>,
+    scroll_x: i32,
+    scroll_y: i32,
+    wheel_remainder: i32,
+    ime_status: u16,
     sel_start: usize,
     sel_end: usize,
     limit: usize,
@@ -460,6 +504,20 @@ impl Default for EditState {
     fn default() -> Self {
         Self {
             word_break_proc: 0,
+            word_break_ansi: false,
+            undo: None,
+            filter: None,
+            insert_observer: None,
+            notifying_insert: false,
+            pending_high: None,
+            reversed: false,
+            margins: (0, 0),
+            tabs: Default::default(),
+            format: None,
+            scroll_x: 0,
+            scroll_y: 0,
+            wheel_remainder: 0,
+            ime_status: 0,
             sel_start: 0,
             sel_end: 0,
             limit: DEFAULT_EDIT_LIMIT,
@@ -472,6 +530,9 @@ impl Default for EditState {
 
 #[derive(Default, Clone, Debug)]
 struct StaticState {
+    // Only bitmaps loaded by the control itself need cleanup. STM_SETIMAGE
+    // transfers the old handle to the caller and borrows the replacement.
+    loaded_bitmap: bool,
     image: usize,
     image_type: u32,
     font: usize,
@@ -498,6 +559,9 @@ pub(super) fn button_word(h: usize, replacement: Option<u16>) -> u16 {
         }
         (old, st.check)
     };
+    if replacement.is_some_and(|next| old != next) {
+        labels::invalidate(h);
+    }
     if replacement.is_some() && (old & 3) as u32 != check && is_native_control(h) {
         crate::macos::control_set_check(h, check);
     }
@@ -514,11 +578,82 @@ fn static_states() -> &'static Mutex<HashMap<usize, StaticState>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Capture transient wide control text, including isolated WCHARs. Null
+/// represents an empty value for SETTEXT, REPLACESEL and list insertions.
+unsafe fn input_text(lp: LPARAM) -> Option<Vec<u16>> {
+    if lp == 0 {
+        return Some(Vec::new());
+    }
+    let Some(text) = guest::wide_units(lp as *const u16, 1 << 20) else {
+        set_error(e::NOACCESS);
+        return None;
+    };
+    Some(text)
+}
+
+/// Install owned character sets on a live edit. An absent pair removes
+/// the constraint. No guest interface or AppKit object is retained.
+pub(crate) fn set_edit_input_filter(
+    hwnd: usize, allowed: Option<Vec<u16>>, denied: Option<Vec<u16>>,
+) -> bool {
+    let filter = editing::InputFilter::new(allowed, denied);
+    let mut states = edit_states().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = states.get_mut(&hwnd) else { return false };
+    state.filter = filter;
+    state.pending_high = None;
+    true
+}
+
+/// A helper that intends to append using WM_SETTEXT must honor the user
+/// input filter even though programmatic text replacement bypasses it.
+pub(crate) fn edit_accepts_insert(hwnd: usize, suffix: &[u16]) -> bool {
+    let filter = {
+        let states = edit_states().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = states.get(&hwnd) else { return false };
+        state.filter.clone()
+    };
+    filter.is_none_or(|f| f.apply(suffix) == suffix)
+}
+
+/// Native helpers such as shell auto-completion can observe committed
+/// insertions on the owner thread. WM_SETTEXT, undo and pure deletions do
+/// not trigger this callback. Nothing is registered on the AppKit side.
+pub(crate) fn set_edit_insert_observer(
+    hwnd: usize, observer: Option<fn(usize, u32)>, flags: u32,
+) -> bool {
+    let mut states = edit_states().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = states.get_mut(&hwnd) else { return false };
+    state.insert_observer = observer.map(|callback| (callback, flags));
+    true
+}
+
+fn notify_edit_insert(hwnd: usize) {
+    let (callback, flags) = {
+        let mut states = edit_states().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = states.get_mut(&hwnd) else { return };
+        let Some(observer) = state.insert_observer else { return };
+        if state.notifying_insert { return; }
+        state.notifying_insert = true;
+        observer
+    };
+    // An observer may replace the selection, install a new observer, or
+    // destroy the control during the callback. Never hold the map lock.
+    callback(hwnd, flags);
+    if let Some(state) = edit_states().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&hwnd) {
+        state.notifying_insert = false;
+    }
+}
+
 /// Remove per-control state when an HWND is freed.
 pub(crate) fn forget_control(hwnd: usize) {
+    destroy_window_caret(hwnd);
+    combo::forget(hwnd);
+    list::forget(hwnd);
+    scroll::forget(hwnd);
+    mdi::forget(hwnd);
     button_states().lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd);
     edit_states().lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd);
-    static_states().lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd);
+    labels::forget_static(hwnd);
 }
 
 fn notify_parent_command(hwnd: usize, code: usize) {
@@ -540,6 +675,20 @@ fn notify_parent_command(hwnd: usize, code: usize) {
 
 fn is_native_control(hwnd: usize) -> bool {
     window::get(hwnd).is_some_and(|w| w.data().native_control)
+}
+
+// Radio selection controls which member participates in dialog tab traversal.
+// Like Wine 12.0-rc2 dlls/user32/button.c, update this bit without sending
+// style-changing messages from inside BM_SETCHECK.
+fn radio_tab_stop(h: usize, checked: bool) {
+    if let Some(w) = window::get(h) {
+        let mut data = w.data();
+        if checked {
+            data.style |= ws::TABSTOP;
+        } else {
+            data.style &= !ws::TABSTOP;
+        }
+    }
 }
 
 fn uncheck_sibling_auto_radios(hwnd: usize, parent: usize) {
@@ -580,6 +729,8 @@ fn uncheck_sibling_auto_radios(hwnd: usize, parent: usize) {
                 .entry(sib)
                 .or_default()
                 .check = BST_UNCHECKED;
+            radio_tab_stop(sib, false);
+            labels::invalidate(sib);
             if is_native_control(sib) {
                 crate::macos::control_set_check(sib, BST_UNCHECKED);
             }
@@ -630,6 +781,7 @@ fn activate_button_click(hwnd: usize, native_check_override: Option<u32>) {
             if native && native_check_override.is_none() {
                 crate::macos::control_set_check(hwnd, BST_CHECKED);
             }
+            radio_tab_stop(hwnd, true);
             uncheck_sibling_auto_radios(hwnd, parent);
         }
         BS_CHECKBOX | BS_3STATE | BS_RADIOBUTTON => {
@@ -649,6 +801,7 @@ fn activate_button_click(hwnd: usize, native_check_override: Option<u32>) {
         _ => {}
     }
 
+    labels::invalidate(hwnd);
     notify_parent_command(hwnd, BN_CLICKED);
 }
 
@@ -698,20 +851,22 @@ pub fn native_edit_text_changed(hwnd: usize, text: String, sel_start: usize, sel
         } else {
             (raw_units, sel_start, sel_end)
         };
-        let limit = edit_states()
+        let (limit, filter) = edit_states()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&hwnd)
-            .map(|s| s.limit)
-            .unwrap_or(DEFAULT_EDIT_LIMIT);
-        let norm = apply_native_edit_constraints(
+            .map(|s| (s.limit, s.filter.clone()))
+            .unwrap_or((DEFAULT_EDIT_LIMIT, None));
+        let norm = normalize_native_input(
             &prev_units,
             &next_units,
             sel_start,
             sel_end,
             style,
             limit,
+            filter.as_deref(),
         );
+        let inserted = norm.text_changed && editing::remember_native(hwnd, &prev_units, &norm.units);
         if norm.reconcile_native {
             // Reconcile the displayed native AppKit text + selection with the normalized Win32 text.
             window::set_internal_text(hwnd, norm.units);
@@ -727,12 +882,15 @@ pub fn native_edit_text_changed(hwnd: usize, text: String, sel_start: usize, sel
             if norm.text_changed {
                 st.modified = true;
             }
+            st.reversed = false;
             st.sel_start = norm.sel_start;
             st.sel_end = norm.sel_end;
         }
+        edit::sync(hwnd);
         if norm.text_changed {
             notify_parent_command(hwnd, EN_UPDATE);
             notify_parent_command(hwnd, EN_CHANGE);
+            if inserted { notify_edit_insert(hwnd); }
         }
     });
 }
@@ -750,6 +908,9 @@ pub fn native_edit_selection_changed(hwnd: usize, sel_start: usize, sel_end: usi
         let st = map.entry(hwnd).or_default();
         st.sel_start = lo;
         st.sel_end = hi;
+        st.reversed = sel_start > sel_end;
+        drop(map);
+        edit::sync(hwnd);
     });
 }
 
@@ -783,6 +944,25 @@ pub fn native_static_clicked(hwnd: usize) {
 // BUTTON window procedure
 // ---------------------------------------------------------------------------
 
+fn button_hit(h: usize, point: LPARAM) -> bool {
+    let x = point as i16 as i32;
+    let y = (point >> 16) as i16 as i32;
+    window::client_size(h).is_some_and(|(cw, ch)| x >= 0 && y >= 0 && x < cw && y < ch)
+}
+
+unsafe fn end_button_press(h: usize, release: bool) -> bool {
+    let (armed, pressed) = {
+        let mut states = button_states().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = states.get_mut(&h) else { return false };
+        let armed = std::mem::take(&mut state.pointer_down);
+        let pressed = armed && std::mem::take(&mut state.pushed);
+        (armed, pressed)
+    };
+    if pressed { labels::invalidate(h); }
+    if release && armed && input::GetCapture() == h as HWND { input::ReleaseCapture(); }
+    pressed
+}
+
 pub(crate) unsafe extern "win64" fn button_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -791,6 +971,17 @@ pub(crate) unsafe extern "win64" fn button_wndproc(
 ) -> LRESULT {
     let h = hwnd as usize;
     match msg {
+        wm::PAINT | paint::PRINTCLIENT | wm::ERASEBKGND => labels::paint_control(h, msg, wparam, true),
+        wm::SETTEXT => {
+            let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if result != 0 { labels::invalidate(h); }
+            result
+        }
+        wm::ENABLE => {
+            if wparam == 0 { end_button_press(h, true); }
+            labels::invalidate(h);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         wm::CREATE => {
             button_states().lock().unwrap_or_else(|e| e.into_inner()).entry(h).or_default();
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -804,13 +995,22 @@ pub(crate) unsafe extern "win64" fn button_wndproc(
                 .unwrap_or(BST_UNCHECKED) as LRESULT
         }
         wm::BM_SETCHECK => {
-            let check = (wparam as u32) & 0x3;
+            let Some(kind) = window::get(h).map(|w| w.data().style & BS_TYPEMASK) else { return 0 };
+            let check = match kind {
+                BS_CHECKBOX | BS_AUTOCHECKBOX | BS_RADIOBUTTON | BS_AUTORADIOBUTTON => wparam.min(1) as u32,
+                BS_3STATE | BS_AUTO3STATE => wparam.min(2) as u32,
+                _ => (wparam as u32) & 3,
+            };
+            if matches!(kind, BS_RADIOBUTTON | BS_AUTORADIOBUTTON) {
+                radio_tab_stop(h, check != 0);
+            }
             button_states()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(h)
                 .or_default()
                 .check = check;
+            labels::invalidate(h);
             if is_native_control(h) {
                 crate::macos::control_set_check(h, check);
             }
@@ -818,6 +1018,8 @@ pub(crate) unsafe extern "win64" fn button_wndproc(
         }
         wm::BM_GETSTATE => button_word(h, None) as LRESULT,
         wm::SETFOCUS | wm::KILLFOCUS => {
+            if msg == wm::KILLFOCUS { end_button_press(h, true); }
+            if !window::exists(h) { return 0; }
             {
                 let mut buttons = button_states().lock().unwrap_or_else(|e| e.into_inner());
                 let st = buttons.entry(h).or_default();
@@ -827,6 +1029,7 @@ pub(crate) unsafe extern "win64" fn button_wndproc(
                     st.other_bits &= !(BST_FOCUS as u16);
                 }
             }
+            labels::invalidate(h);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         wm::BM_SETSTATE => {
@@ -836,17 +1039,20 @@ pub(crate) unsafe extern "win64" fn button_wndproc(
                 .entry(h)
                 .or_default()
                 .pushed = wparam != 0;
+            labels::invalidate(h);
             0
         }
         wm::BM_SETSTYLE => {
             let new_style = window::get(h).map(|w| {
                 let mut d = w.data();
-                d.style = (d.style & !0xFFFF) | ((wparam as u32) & 0xFFFF);
+                d.style = (d.style & !BS_TYPEMASK) | ((wparam as u32) & BS_TYPEMASK);
                 (d.style, d.native_control)
             });
             if let Some((style, true)) = new_style {
                 crate::macos::control_set_style(h, style);
             }
+            misc::NotifyWinEvent(0x800a /* EVENT_OBJECT_STATECHANGE */, hwnd, -4 /* OBJID_CLIENT */, 0);
+            if lparam != 0 { window::InvalidateRect(hwnd, std::ptr::null(), TRUE); }
             0
         }
         wm::BM_CLICK => {
@@ -868,49 +1074,49 @@ pub(crate) unsafe extern "win64" fn button_wndproc(
             let prev = st.image;
             st.image_type = wparam as u32;
             st.image = lparam as usize;
+            drop(map);
+            labels::invalidate(h);
             prev as LRESULT
         }
-        wm::LBUTTONDOWN => {
-            let enabled = window::get(h).is_some_and(|w| w.data().enabled);
-            if enabled {
-                input::set_focus(h);
-                input::SetCapture(hwnd);
-                button_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry(h)
-                    .or_default()
-                    .pushed = true;
+        wm::LBUTTONDOWN | wm::LBUTTONDBLCLK => {
+            let Some(style) = window::get(h).filter(|w| w.data().enabled).map(|w| w.data().style) else { return 0 };
+            if msg == wm::LBUTTONDBLCLK && (style & 0x4000 /* BS_NOTIFY */ != 0
+                || matches!(style & BS_TYPEMASK, BS_RADIOBUTTON | BS_USERBUTTON | 11 /* BS_OWNERDRAW */))
+            {
+                notify_parent_command(h, 5 /* BN_DOUBLECLICKED */);
+                return 0;
             }
+            input::SetCapture(hwnd);
+            if input::GetCapture() != hwnd { return 0; }
+            input::set_focus(h);
+            if input::GetCapture() != hwnd || !window::get(h).is_some_and(|w| w.data().enabled) {
+                if input::GetCapture() == hwnd { input::ReleaseCapture(); }
+                return 0;
+            }
+            if let Some(st) = button_states().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&h) {
+                st.pointer_down = true;
+                st.pushed = true;
+            }
+            labels::invalidate(h);
+            0
+        }
+        wm::MOUSEMOVE if wparam & 1 != 0 && input::GetCapture() == hwnd => {
+            let inside = button_hit(h, lparam);
+            let changed = {
+                let mut states = button_states().lock().unwrap_or_else(|e| e.into_inner());
+                states.get_mut(&h).is_some_and(|st| st.pointer_down && std::mem::replace(&mut st.pushed, inside) != inside)
+            };
+            if changed { labels::invalidate(h); }
             0
         }
         wm::LBUTTONUP => {
-            let was_pushed = {
-                let mut map = button_states().lock().unwrap_or_else(|e| e.into_inner());
-                let st = map.entry(h).or_default();
-                let was = st.pushed;
-                st.pushed = false;
-                was
-            };
-            if input::GetCapture() == hwnd {
-                input::ReleaseCapture();
-            }
-            if was_pushed {
-                let x = (lparam & 0xFFFF) as i16 as i32;
-                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                let inside = window::client_size(h)
-                    .is_some_and(|(cw, ch)| x >= 0 && y >= 0 && x < cw && y < ch);
-                let enabled = window::get(h).is_some_and(|w| w.data().enabled);
-                if inside && enabled {
-                    activate_button_click(h, None);
-                }
+            if end_button_press(h, true) && button_hit(h, lparam) && window::get(h).is_some_and(|w| w.data().enabled) {
+                activate_button_click(h, None);
             }
             0
         }
-        wm::CAPTURECHANGED => {
-            if let Some(st) = button_states().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&h) {
-                st.pushed = false;
-            }
+        wm::CAPTURECHANGED | 0x001f /* WM_CANCELMODE */ => {
+            end_button_press(h, msg != wm::CAPTURECHANGED);
             0
         }
         wm::KEYUP if wparam == VK_SPACE => {
@@ -926,6 +1132,7 @@ pub(crate) unsafe extern "win64" fn button_wndproc(
                 .entry(h)
                 .or_default()
                 .font = wparam;
+            if lparam != 0 { labels::invalidate(h); }
             0
         }
         wm::GETFONT => {
@@ -987,54 +1194,6 @@ fn edit_line_ranges(text: &[u16]) -> Vec<(usize, usize)> {
     lines
 }
 
-fn edit_replace_selection(hwnd: usize, insert: &[u16], respect_limit: bool) {
-    let mut text = window::internal_text(hwnd).unwrap_or_default();
-    let (sel_start, sel_end, limit) = {
-        let mut map = edit_states().lock().unwrap_or_else(|e| e.into_inner());
-        let st = map.entry(hwnd).or_default();
-        let lo = st.sel_start.min(st.sel_end).min(text.len());
-        let hi = st.sel_start.max(st.sel_end).min(text.len());
-        (lo, hi, st.limit)
-    };
-    let mut to_insert = insert;
-    if respect_limit && limit > 0 {
-        let base_len = text.len() - (sel_end - sel_start);
-        let avail = limit.saturating_sub(base_len);
-        if to_insert.len() > avail {
-            let mut end = avail;
-            if end > 0 {
-                let prev = to_insert[end - 1];
-                let next = to_insert[end];
-                // Never split a UTF-16 surrogate pair or a CRLF pair at the limit boundary.
-                if (0xD800..=0xDBFF).contains(&prev)
-                    || (prev == b'\r' as u16 && next == b'\n' as u16)
-                {
-                    end -= 1;
-                }
-            }
-            to_insert = &to_insert[..end];
-        }
-        if !insert.is_empty() && to_insert.is_empty() {
-            return;
-        }
-    }
-    text.splice(sel_start..sel_end, to_insert.iter().copied());
-    let new_caret = sel_start + to_insert.len();
-    window::set_internal_text(hwnd, text);
-    {
-        let mut map = edit_states().lock().unwrap_or_else(|e| e.into_inner());
-        let st = map.entry(hwnd).or_default();
-        st.sel_start = new_caret;
-        st.sel_end = new_caret;
-        st.modified = true;
-    }
-    if is_native_control(hwnd) {
-        crate::macos::control_set_selection(hwnd, new_caret, new_caret);
-    }
-    notify_parent_command(hwnd, EN_UPDATE);
-    notify_parent_command(hwnd, EN_CHANGE);
-}
-
 pub(crate) unsafe extern "win64" fn edit_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1042,6 +1201,22 @@ pub(crate) unsafe extern "win64" fn edit_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     let h = hwnd as usize;
+    if matches!(msg, wm::CHAR | wm::KEYDOWN) && matches!(wparam, VK_RETURN | 0x1b) {
+        if let Some((parent, true)) = combo::edit_owner(h) {
+            return send_message(parent, wm::KEYDOWN, wparam, lparam);
+        }
+    }
+    if msg == wm::SYSKEYDOWN && matches!(wparam, 0x26 | 0x28) && lparam & (1 << 29) != 0 {
+        if let Some((parent, _)) = combo::edit_owner(h) {
+            return send_message(parent, msg, wparam, lparam);
+        }
+    }
+    if let Some(result) = editing::message(h, msg, wparam, lparam) {
+        return result;
+    }
+    if let Some(result) = edit::message(h, msg, wparam, lparam) {
+        return result;
+    }
     match msg {
         wm::CREATE => {
             let style = window::get(h).map(|w| w.data().style).unwrap_or(0);
@@ -1051,148 +1226,45 @@ pub(crate) unsafe extern "win64" fn edit_wndproc(
                 st.password_char = b'*' as u16;
             }
             drop(map);
+            if style & (ws::HSCROLL | ws::VSCROLL) != 0 { edit::sync(h); }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         wm::SETTEXT => {
-            let res = DefWindowProcW(hwnd, msg, wparam, lparam);
+            let Some(text) = input_text(lparam) else { return 0 };
+            window::set_internal_text(h, text);
             {
                 let mut map = edit_states().lock().unwrap_or_else(|e| e.into_inner());
                 let st = map.entry(h).or_default();
                 st.sel_start = 0;
                 st.sel_end = 0;
+                st.reversed = false;
+                st.undo = None;
+                st.pending_high = None;
                 st.modified = false;
+                st.scroll_x = 0;
+                st.scroll_y = 0;
             }
             if is_native_control(h) {
                 crate::macos::control_set_selection(h, 0, 0);
             }
+            edit::sync(h);
+            window::InvalidateRect(hwnd, std::ptr::null(), FALSE);
             notify_parent_command(h, EN_UPDATE);
             notify_parent_command(h, EN_CHANGE);
-            res
-        }
-        wm::CHAR => {
-            let style = window::get(h).map(|w| w.data().style).unwrap_or(0);
-            if (style & ES_READONLY) != 0 {
-                return 0;
-            }
-            let ch = (wparam & 0xFFFF) as u16;
-            match ch {
-                0x08 => {
-                    // Backspace: delete selection, or one code unit before caret.
-                    let mut text = window::internal_text(h).unwrap_or_default();
-                    let (mut lo, hi) = {
-                        let mut map = edit_states().lock().unwrap_or_else(|e| e.into_inner());
-                        let st = map.entry(h).or_default();
-                        (
-                            st.sel_start.min(st.sel_end).min(text.len()),
-                            st.sel_start.max(st.sel_end).min(text.len()),
-                        )
-                    };
-                    if lo == hi {
-                        if lo == 0 {
-                            return 0;
-                        }
-                        lo -= 1;
-                        // Treat CRLF and UTF-16 surrogate pairs as one editing unit.
-                        if lo > 0
-                            && ((text[lo - 1] == b'\r' as u16 && text[lo] == b'\n' as u16)
-                                || ((0xD800..=0xDBFF).contains(&text[lo - 1])
-                                    && (0xDC00..=0xDFFF).contains(&text[lo])))
-                        {
-                            lo -= 1;
-                        }
-                    }
-                    text.drain(lo..hi);
-                    window::set_internal_text(h, text);
-                    {
-                        let mut map = edit_states().lock().unwrap_or_else(|e| e.into_inner());
-                        let st = map.entry(h).or_default();
-                        st.sel_start = lo;
-                        st.sel_end = lo;
-                        st.modified = true;
-                    }
-                    if is_native_control(h) {
-                        crate::macos::control_set_selection(h, lo, lo);
-                    }
-                    notify_parent_command(h, EN_UPDATE);
-                    notify_parent_command(h, EN_CHANGE);
-                }
-                0x0D => {
-                    if (style & ES_MULTILINE) != 0 {
-                        edit_replace_selection(h, &[b'\r' as u16, b'\n' as u16], true);
-                    }
-                }
-                c if c >= 0x20 => {
-                    if (style & ES_NUMBER) != 0 && !(b'0' as u16..=b'9' as u16).contains(&c) {
-                        return 0;
-                    }
-                    let mapped = if (style & ES_UPPERCASE) != 0 && (b'a' as u16..=b'z' as u16).contains(&c) {
-                        c - 32
-                    } else if (style & ES_LOWERCASE) != 0 && (b'A' as u16..=b'Z' as u16).contains(&c) {
-                        c + 32
-                    } else {
-                        c
-                    };
-                    edit_replace_selection(h, &[mapped], true);
-                }
-                _ => {}
-            }
-            0
-        }
-        wm::KEYDOWN if wparam == VK_DELETE => {
-            let style = window::get(h).map(|w| w.data().style).unwrap_or(0);
-            if (style & ES_READONLY) != 0 {
-                return 0;
-            }
-            let mut text = window::internal_text(h).unwrap_or_default();
-            let (lo, mut hi) = {
-                let mut map = edit_states().lock().unwrap_or_else(|e| e.into_inner());
-                let st = map.entry(h).or_default();
-                (
-                    st.sel_start.min(st.sel_end).min(text.len()),
-                    st.sel_start.max(st.sel_end).min(text.len()),
-                )
-            };
-            if lo == hi {
-                if hi >= text.len() {
-                    return 0;
-                }
-                hi += 1;
-                // Treat CRLF and UTF-16 surrogate pairs as one editing unit.
-                if hi < text.len()
-                    && ((text[hi - 1] == b'\r' as u16 && text[hi] == b'\n' as u16)
-                        || ((0xD800..=0xDBFF).contains(&text[hi - 1])
-                            && (0xDC00..=0xDFFF).contains(&text[hi])))
-                {
-                    hi += 1;
-                }
-            }
-            text.drain(lo..hi);
-            window::set_internal_text(h, text);
-            {
-                let mut map = edit_states().lock().unwrap_or_else(|e| e.into_inner());
-                let st = map.entry(h).or_default();
-                st.sel_start = lo;
-                st.sel_end = lo;
-                st.modified = true;
-            }
-            if is_native_control(h) {
-                crate::macos::control_set_selection(h, lo, lo);
-            }
-            notify_parent_command(h, EN_UPDATE);
-            notify_parent_command(h, EN_CHANGE);
-            0
+            1
         }
         wm::SETFOCUS => {
+            edit::focus(h);
             notify_parent_command(h, EN_SETFOCUS);
             0
         }
         wm::KILLFOCUS => {
+            destroy_window_caret(h);
             notify_parent_command(h, EN_KILLFOCUS);
             0
         }
         0x00d0 => { // EM_SETWORDBREAKPROC
-            edit_states().lock().unwrap_or_else(|e| e.into_inner())
-                .entry(h).or_default().word_break_proc = lparam as usize;
+            edit::set_word_break(h, lparam as usize, false);
             0
         }
         0x00d1 => { // EM_GETWORDBREAKPROC
@@ -1200,6 +1272,12 @@ pub(crate) unsafe extern "win64" fn edit_wndproc(
                 .get(&h).map_or(0, |s| s.word_break_proc as LRESULT)
         }
         wm::EM_GETSEL => {
+            if (wparam != 0 && !guest::valid(wparam, 4, true))
+                || (lparam != 0 && !guest::valid(lparam as usize, 4, true))
+            {
+                set_error(e::NOACCESS);
+                return 0;
+            }
             let len = window::internal_text(h).map(|t| t.len()).unwrap_or(0);
             let (start, end) = {
                 let map = edit_states().lock().unwrap_or_else(|e| e.into_inner());
@@ -1213,37 +1291,18 @@ pub(crate) unsafe extern "win64" fn edit_wndproc(
             if lparam != 0 {
                 (lparam as *mut u32).write_unaligned(end as u32);
             }
-            make_long((start as u32 & 0xFFFF) as i32, (end as u32 & 0xFFFF) as i32)
+            if end > u16::MAX as usize { -1 } else { make_long(start as i32, end as i32) }
         }
         wm::EM_SETSEL => {
-            let len = window::internal_text(h).map(|t| t.len()).unwrap_or(0);
-            let (sel_start, sel_end) = {
-                let mut map = edit_states().lock().unwrap_or_else(|e| e.into_inner());
-                let st = map.entry(h).or_default();
-                let wp = wparam as isize;
-                if wp == -1 {
-                    // Remove selection, keep caret at previous end.
-                    let caret = st.sel_end.min(len);
-                    st.sel_start = caret;
-                    st.sel_end = caret;
-                } else {
-                    let start = (wp.max(0) as usize).min(len);
-                    let end = if lparam == -1 {
-                        len
-                    } else {
-                        (lparam.max(0) as usize).min(len)
-                    };
-                    st.sel_start = start.min(end);
-                    st.sel_end = start.max(end);
-                }
-                (st.sel_start, st.sel_end)
-            };
-            if is_native_control(h) {
-                crate::macos::control_set_selection(h, sel_start, sel_end);
+            if wparam as i32 == -1 {
+                let end = edit_states().lock().unwrap_or_else(|e| e.into_inner())
+                    .get(&h).map_or(0, EditState::active_end);
+                editing::select(h, end, end);
+            } else {
+                editing::select(h, wparam as u32 as usize, lparam as u32 as usize);
             }
-            0
+            1
         }
-        wm::EM_SCROLLCARET => 1,
         wm::EM_GETMODIFY => {
             edit_states()
                 .lock()
@@ -1260,83 +1319,6 @@ pub(crate) unsafe extern "win64" fn edit_wndproc(
                 .or_default()
                 .modified = wparam != 0;
             0
-        }
-        wm::EM_GETLINECOUNT => {
-            let text = window::internal_text(h).unwrap_or_default();
-            edit_line_ranges(&text).len() as LRESULT
-        }
-        wm::EM_LINEINDEX => {
-            let text = window::internal_text(h).unwrap_or_default();
-            let lines = edit_line_ranges(&text);
-            let wp = wparam as isize;
-            if wp == -1 {
-                let caret = edit_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&h)
-                    .map(|s| s.sel_start.min(text.len()))
-                    .unwrap_or(0);
-                for &(start, end) in &lines {
-                    if caret >= start && caret <= end {
-                        return start as LRESULT;
-                    }
-                }
-                lines.last().map(|l| l.0 as LRESULT).unwrap_or(0)
-            } else if wp < 0 || (wp as usize) >= lines.len() {
-                -1
-            } else {
-                lines[wp as usize].0 as LRESULT
-            }
-        }
-        wm::EM_LINELENGTH => {
-            let text = window::internal_text(h).unwrap_or_default();
-            let lines = edit_line_ranges(&text);
-            let idx = if (wparam as isize) == -1 {
-                edit_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&h)
-                    .map(|s| s.sel_start.min(text.len()))
-                    .unwrap_or(0)
-            } else {
-                wparam.min(text.len())
-            };
-            for &(start, end) in &lines {
-                if idx >= start && idx <= end {
-                    return (end - start) as LRESULT;
-                }
-            }
-            0
-        }
-        wm::EM_REPLACESEL => {
-            let insert = if lparam == 0 {
-                Vec::new()
-            } else {
-                crate::strings::wide_vec_unaligned(lparam as *const u16)
-            };
-            edit_replace_selection(h, &insert, false);
-            0
-        }
-        wm::EM_GETLINE => {
-            if lparam == 0 {
-                return 0;
-            }
-            let max_chars = (lparam as *const u16).read_unaligned() as usize;
-            if max_chars == 0 {
-                return 0;
-            }
-            let text = window::internal_text(h).unwrap_or_default();
-            let lines = edit_line_ranges(&text);
-            let Some(&(start, end)) = lines.get(wparam) else {
-                return 0;
-            };
-            let line = &text[start..end];
-            let n = line.len().min(max_chars);
-            let dst = lparam as *mut u16;
-            for (i, &u) in line[..n].iter().enumerate() {
-                dst.add(i).write_unaligned(u);
-            }
-            n as LRESULT
         }
         wm::EM_LIMITTEXT => {
             let limit = if wparam == 0 { DEFAULT_EDIT_LIMIT } else { wparam };
@@ -1401,6 +1383,7 @@ pub(crate) unsafe extern "win64" fn edit_wndproc(
                 if native {
                     crate::macos::control_set_password_mode(h, pw != 0);
                 }
+                edit::sync(h);
             }
             0
         }
@@ -1419,6 +1402,9 @@ pub(crate) unsafe extern "win64" fn edit_wndproc(
                 .entry(h)
                 .or_default()
                 .font = wparam;
+            if input::focus_window() == h { edit::focus(h); }
+            edit::sync(h);
+            if lparam as u16 != 0 { window::InvalidateRect(hwnd, std::ptr::null(), TRUE); }
             0
         }
         wm::GETFONT => {
@@ -1430,19 +1416,30 @@ pub(crate) unsafe extern "win64" fn edit_wndproc(
                 .unwrap_or(0)
         }
         wm::GETDLGCODE => {
-            let mut code = DLGC_WANTARROWS | DLGC_WANTCHARS;
-            if h != 0 && lparam != 0 {
-                let style = window::get(h).map(|w| w.data().style).unwrap_or(0);
-                if (style & ES_WANTRETURN) != 0 {
-                    let m = (lparam as *const MSG).read_unaligned();
-                    if m.message == wm::KEYDOWN && m.wparam == VK_RETURN {
-                        code |= DLGC_WANTMESSAGE;
-                    }
+            let mut code = DLGC_WANTARROWS | DLGC_WANTCHARS | 8 /* DLGC_HASSETSEL */;
+            let style = window::get(h).map(|w| w.data().style).unwrap_or(0);
+            if style & ES_MULTILINE != 0 {
+                code |= DLGC_WANTMESSAGE;
+            }
+            let dropped = lparam != 0 && matches!(combo::edit_owner(h), Some((_, true)));
+            if lparam != 0 && (dropped || style & ES_WANTRETURN != 0) {
+                if !guest::valid(lparam as usize, std::mem::size_of::<MSG>(), false) {
+                    set_error(e::NOACCESS);
+                    return code;
+                }
+                let m = (lparam as *const MSG).read_unaligned();
+                if m.message == wm::KEYDOWN && (m.wparam == VK_RETURN || (dropped && m.wparam == 0x1b)) {
+                    code |= DLGC_WANTMESSAGE;
                 }
             }
             code
         }
+        wm::SIZE => {
+            edit::sync(h);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         wm::NCDESTROY => {
+            destroy_window_caret(h);
             edit_states().lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -1462,58 +1459,28 @@ pub(crate) unsafe extern "win64" fn static_wndproc(
 ) -> LRESULT {
     let h = hwnd as usize;
     match msg {
+        wm::PAINT | paint::PRINTCLIENT | wm::ERASEBKGND => labels::paint_control(h, msg, wparam, false),
+        wm::SETTEXT => {
+            let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if result != 0 { labels::invalidate(h); }
+            result
+        }
+        wm::ENABLE => {
+            labels::invalidate(h);
+            if window::get(h).is_some_and(|w| w.data().style & SS_NOTIFY != 0) {
+                notify_parent_command(h, if wparam != 0 { STN_ENABLE } else { STN_DISABLE });
+            }
+            0
+        }
         wm::CREATE => {
             static_states().lock().unwrap_or_else(|e| e.into_inner()).entry(h).or_default();
+            labels::load_static_image(h, lparam);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        wm::STM_SETICON => {
-            let prev = {
-                let mut map = static_states().lock().unwrap_or_else(|e| e.into_inner());
-                let st = map.entry(h).or_default();
-                let prev = st.image;
-                st.image_type = IMAGE_ICON;
-                st.image = wparam;
-                prev
-            };
-            if is_native_control(h) {
-                crate::macos::control_set_icon(h, cursor::icon_payload(wparam));
-            }
-            prev as LRESULT
-        }
-        wm::STM_GETICON => {
-            static_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&h)
-                .filter(|s| s.image_type == IMAGE_ICON)
-                .map(|s| s.image as LRESULT)
-                .unwrap_or(0)
-        }
-        wm::STM_SETIMAGE => {
-            let ty = wparam as u32;
-            let handle = lparam as usize;
-            let prev = {
-                let mut map = static_states().lock().unwrap_or_else(|e| e.into_inner());
-                let st = map.entry(h).or_default();
-                let prev = st.image;
-                st.image_type = ty;
-                st.image = handle;
-                prev
-            };
-            if ty == IMAGE_ICON && is_native_control(h) {
-                crate::macos::control_set_icon(h, cursor::icon_payload(handle));
-            }
-            prev as LRESULT
-        }
-        wm::STM_GETIMAGE => {
-            static_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&h)
-                .filter(|s| s.image_type == wparam as u32)
-                .map(|s| s.image as LRESULT)
-                .unwrap_or(0)
-        }
+        wm::STM_SETICON => labels::set_static_image(h, IMAGE_ICON, wparam, false),
+        wm::STM_GETICON => labels::static_image(h, IMAGE_ICON),
+        wm::STM_SETIMAGE => labels::set_static_image(h, wparam as u32, lparam as usize, false),
+        wm::STM_GETIMAGE => labels::static_image(h, wparam as u32),
         wm::LBUTTONDOWN => {
             let should_notify = window::get(h).is_some_and(|w| {
                 let d = w.data();
@@ -1541,6 +1508,7 @@ pub(crate) unsafe extern "win64" fn static_wndproc(
                 .entry(h)
                 .or_default()
                 .font = wparam;
+            if lparam != 0 { labels::invalidate(h); }
             0
         }
         wm::GETFONT => {
@@ -1553,7 +1521,7 @@ pub(crate) unsafe extern "win64" fn static_wndproc(
         }
         wm::GETDLGCODE => DLGC_STATIC,
         wm::NCDESTROY => {
-            static_states().lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
+            labels::forget_static(h);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1570,7 +1538,263 @@ pub(crate) unsafe extern "win64" fn default_control_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(w) = window::get(hwnd as usize) {
+        if w.class.name.eq_ignore_ascii_case("MDIClient") {
+            return mdi::wndproc(hwnd, msg, wparam, lparam);
+        }
+        if w.class.name.eq_ignore_ascii_case("ComboBox") {
+            return combo::wndproc(hwnd, msg, wparam, lparam);
+        }
+        if w.class.name.eq_ignore_ascii_case("ListBox") || w.class.name.eq_ignore_ascii_case("ComboLBox") {
+            return list::wndproc(hwnd, msg, wparam, lparam);
+        }
+        if w.class.name.eq_ignore_ascii_case("ScrollBar") {
+            return scroll::wndproc(hwnd, msg, wparam, lparam);
+        }
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub(super) fn directory_target(h: usize, combo: bool) -> bool {
+    let list = if combo { combo::list_handle(h).unwrap_or(0) } else { h };
+    list::accepts_directory(list)
+}
+
+pub(super) fn directory_selection(h: usize, combo: bool) -> Option<Vec<u16>> {
+    let list = if combo { combo::list_handle(h)? } else { h };
+    list::selected_text(list)
+}
+
+pub(super) unsafe fn control_message_input_a(
+    hwnd: HWND, msg: u32, lparam: LPARAM,
+) -> Option<Result<Vec<u16>, ()>> {
+    if msg == mdi::WM_MDICREATE && lparam != 0 {
+        return Some(mdi::capture_ansi(lparam));
+    }
+    if lparam != 0 && matches!(msg, 0x145 | 0x18d | 0x196) && dialog::unicode(hwnd as usize).is_some() {
+        // CB_DIR, LB_DIR and LB_ADDFILE may be forwarded via a dialog.
+        return Some(guest::text(lparam as *const u8, true, 1 << 20)
+            .map(|s| crate::strings::to_wide_z(&s)).ok_or_else(|| set_error(e::NOACCESS)));
+    }
+    list::input_ansi(hwnd, msg, lparam)
+}
+
+pub(super) unsafe fn send_list_message_a(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+) -> Option<LRESULT> {
+    list::get_ansi(hwnd, msg, wparam, lparam)
+}
+
+pub(super) fn floating_combo_list(hwnd: usize) -> bool {
+    combo::floating_list(hwnd)
+}
+
+pub(super) fn floating_combo_lists() -> Vec<usize> {
+    combo::floating_lists()
+}
+
+pub(super) unsafe fn draw_window_scrollbars(hwnd: usize, dc: usize, outer: RECT) -> bool {
+    scroll::draw_nonclient(hwnd, dc, outer)
+}
+
+pub(super) unsafe fn scroll_window_message(
+    hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM,
+) -> Option<LRESULT> {
+    scroll::window_message(hwnd, msg, wparam, lparam)
+}
+
+pub(super) fn caret_info(tid: u32) -> Option<(usize, RECT, bool)> {
+    caret::info(tid)
+}
+
+pub(super) fn toggle_caret(hwnd: usize) {
+    caret::toggle(hwnd);
+}
+
+pub(super) fn paint_caret(hwnd: usize, painting: bool) {
+    caret::paint(hwnd, painting);
+}
+
+pub(super) fn destroy_window_caret(hwnd: usize) {
+    caret::destroy(Some(hwnd));
+}
+
+// A/W share this Win64 layout. The creation hook keeps an owned copy alive
+// while CREATESTRUCT.lpCreateParams points to the original arguments.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct MdiCreate {
+    pub(super) class: usize,
+    pub(super) title: usize,
+    instance: usize,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    style: u32,
+    padding: u32,
+    param: LPARAM,
+}
+const _: () = assert!(std::mem::size_of::<MdiCreate>() == 56);
+
+pub(super) unsafe fn prepare_mdi_child(a: &mut window::CreateArgs) -> Option<Box<MdiCreate>> {
+    mdi::prepare(a)
+}
+
+pub(super) unsafe fn mdi_child_created(hwnd: usize) {
+    mdi::created(hwnd);
+}
+
+pub unsafe extern "win64" fn CalcChildScroll(hwnd: HWND, bar: i32) {
+    mdi::calc_scroll(hwnd, bar);
+}
+
+pub unsafe extern "win64" fn ScrollChildren(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
+    mdi::scroll_children(hwnd, msg, wp, lp);
+}
+
+pub unsafe extern "win64" fn CreateMDIWindowW(
+    class: LPCWSTR, title: LPCWSTR, style: u32, x: i32, y: i32, width: i32, height: i32,
+    parent: HWND, instance: HINSTANCE, param: LPARAM,
+) -> HWND {
+    let args = MdiCreate {
+        class: class as usize, title: title as usize, instance: instance as usize,
+        x, y, width, height, style, padding: 0, param,
+    };
+    mdi::create(args, parent, false)
+}
+
+pub unsafe extern "win64" fn CreateMDIWindowA(
+    class: LPCSTR, title: LPCSTR, style: u32, x: i32, y: i32, width: i32, height: i32,
+    parent: HWND, instance: HINSTANCE, param: LPARAM,
+) -> HWND {
+    let args = MdiCreate {
+        class: class as usize, title: title as usize, instance: instance as usize,
+        x, y, width, height, style, padding: 0, param,
+    };
+    mdi::create(args, parent, true)
+}
+
+pub unsafe extern "win64" fn DefFrameProcA(
+    hwnd: HWND, client: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
+) -> LRESULT {
+    mdi::frame(hwnd, client, msg, wp, lp, true)
+}
+
+pub unsafe extern "win64" fn DefFrameProcW(
+    hwnd: HWND, client: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
+) -> LRESULT {
+    mdi::frame(hwnd, client, msg, wp, lp, false)
+}
+
+pub unsafe extern "win64" fn DefMDIChildProcA(
+    hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
+) -> LRESULT {
+    mdi::child(hwnd, msg, wp, lp, true)
+}
+
+pub unsafe extern "win64" fn DefMDIChildProcW(
+    hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
+) -> LRESULT {
+    mdi::child(hwnd, msg, wp, lp, false)
+}
+
+pub unsafe extern "win64" fn TranslateMDISysAccel(hwnd: HWND, msg: *const MSG) -> BOOL {
+    mdi::translate(hwnd, msg)
+}
+
+// Wine 12.0-rc2 user32.spec exports EditWndProc as the ANSI edit procedure.
+pub unsafe extern "win64" fn EditWndProc(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+) -> LRESULT {
+    edit::ansi(hwnd, msg, wparam, lparam)
+}
+
+pub unsafe extern "win64" fn CreateCaret(hwnd: HWND, bitmap: usize, width: i32, height: i32) -> BOOL {
+    caret::create(hwnd as usize, bitmap, width, height)
+}
+
+pub unsafe extern "win64" fn DestroyCaret() -> BOOL {
+    caret::destroy(None)
+}
+
+pub unsafe extern "win64" fn GetCaretPos(pos: *mut POINT) -> BOOL {
+    caret::get_pos(pos)
+}
+
+pub unsafe extern "win64" fn SetCaretPos(x: i32, y: i32) -> BOOL {
+    caret::set_pos(x, y)
+}
+
+pub unsafe extern "win64" fn GetCaretBlinkTime() -> u32 {
+    caret::blink()
+}
+
+pub unsafe extern "win64" fn SetCaretBlinkTime(time: u32) -> BOOL {
+    caret::set_blink(time);
+    TRUE
+}
+
+pub unsafe extern "win64" fn ShowCaret(hwnd: HWND) -> BOOL {
+    caret::visible(hwnd as usize, true)
+}
+
+pub unsafe extern "win64" fn HideCaret(hwnd: HWND) -> BOOL {
+    caret::visible(hwnd as usize, false)
+}
+
+pub unsafe extern "win64" fn GetListBoxInfo(hwnd: HWND) -> u32 {
+    if !window::exists(hwnd as usize) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    send_message(hwnd as usize, list::LB_GETLISTBOXINFO, 0, 0) as u32
+}
+
+pub unsafe extern "win64" fn GetComboBoxInfo(hwnd: HWND, info: *mut u8) -> BOOL {
+    combo::info(hwnd, info)
+}
+
+pub(crate) unsafe fn nt_get_scroll_info(hwnd: HWND, bar: i32, info: *mut u8) -> BOOL {
+    scroll::nt_get_info(hwnd, bar, info)
+}
+
+pub unsafe extern "win64" fn GetScrollInfo(hwnd: HWND, bar: i32, info: *mut u8) -> BOOL {
+    scroll::get_info(hwnd, bar, info)
+}
+
+pub unsafe extern "win64" fn SetScrollInfo(hwnd: HWND, bar: i32, info: *const u8, redraw: BOOL) -> i32 {
+    scroll::set_info(hwnd, bar, info, redraw)
+}
+
+pub unsafe extern "win64" fn GetScrollPos(hwnd: HWND, bar: i32) -> i32 {
+    scroll::get_pos(hwnd, bar)
+}
+
+pub unsafe extern "win64" fn SetScrollPos(hwnd: HWND, bar: i32, pos: i32, redraw: BOOL) -> i32 {
+    scroll::set_pos(hwnd, bar, pos, redraw)
+}
+
+pub unsafe extern "win64" fn GetScrollRange(hwnd: HWND, bar: i32, min: *mut i32, max: *mut i32) -> BOOL {
+    scroll::get_range(hwnd, bar, min, max)
+}
+
+pub unsafe extern "win64" fn SetScrollRange(
+    hwnd: HWND, bar: i32, min: i32, max: i32, redraw: BOOL,
+) -> BOOL {
+    scroll::set_range(hwnd, bar, min, max, redraw)
+}
+
+pub unsafe extern "win64" fn ShowScrollBar(hwnd: HWND, bar: i32, show: BOOL) -> BOOL {
+    scroll::show(hwnd, bar, show)
+}
+
+pub unsafe extern "win64" fn EnableScrollBar(hwnd: HWND, bar: u32, flags: u32) -> BOOL {
+    scroll::enable(hwnd, bar as i32, flags)
+}
+
+pub unsafe extern "win64" fn GetScrollBarInfo(hwnd: HWND, object: i32, info: *mut u8) -> BOOL {
+    scroll::get_bar_info(hwnd, object, info)
 }
 
 #[cfg(test)]
@@ -1590,6 +1814,18 @@ mod tests {
     };
 
     static COMMAND_LOG: Mutex<Vec<(u16, u16, usize)>> = Mutex::new(Vec::new());
+
+    // Test HWNDs run on short-lived owner threads. Unwind on the owner
+    // thread, before a later activation can message the stale active HWND.
+    pub(super) struct WindowGuard(pub(super) HWND);
+
+    impl Drop for WindowGuard {
+        fn drop(&mut self) {
+            if window::exists(self.0 as usize) {
+                unsafe { DestroyWindow(self.0); }
+            }
+        }
+    }
 
     unsafe extern "win64" fn parent_capture_proc(
         hwnd: HWND,
@@ -1649,6 +1885,7 @@ mod tests {
         assert!(!crate::macos::active(), "unit tests must stay headless");
         std::thread::spawn(|| unsafe {
             let (parent, parent_cls) = make_parent("TestBuiltinClassesParent");
+            let _parent_guard = WindowGuard(parent);
 
             // Query GetClassInfoW / GetClassInfoExW / GetClassInfoExA directly without
             // ever calling DialogBox* or CreateDialog*.
@@ -1776,6 +2013,7 @@ mod tests {
         std::thread::spawn(|| unsafe {
             COMMAND_LOG.lock().unwrap().clear();
             let (parent, parent_cls) = make_parent("TestButtonBehaviorParent");
+            let _parent_guard = WindowGuard(parent);
 
             let btn_cls = crate::strings::to_wide_z("BUTTON");
             let h_ok = CreateWindowExW(
@@ -1875,6 +2113,19 @@ mod tests {
             SendMessageW(h_ok, wm::LBUTTONUP, 0, make_long(500, 500));
             assert!(COMMAND_LOG.lock().unwrap().is_empty(), "release outside must not fire BN_CLICKED");
 
+            // Capture follows a drag outside and back. Cancellation must
+            // discard the armed press before a subsequent button-up arrives.
+            SendMessageW(h_ok, wm::LBUTTONDOWN, 1, make_long(15, 10));
+            SendMessageW(h_ok, wm::MOUSEMOVE, 1, make_long(-1, 10));
+            assert_eq!(SendMessageW(h_ok, wm::BM_GETSTATE, 0, 0) as u32 & BST_PUSHED, 0);
+            assert_eq!(input::GetCapture(), h_ok);
+            SendMessageW(h_ok, wm::MOUSEMOVE, 1, make_long(15, 10));
+            assert_ne!(SendMessageW(h_ok, wm::BM_GETSTATE, 0, 0) as u32 & BST_PUSHED, 0);
+            SendMessageW(h_ok, 0x1f /* WM_CANCELMODE */, 0, 0);
+            assert!(input::GetCapture().is_null());
+            SendMessageW(h_ok, wm::LBUTTONUP, 0, make_long(15, 10));
+            assert!(COMMAND_LOG.lock().unwrap().is_empty());
+
             // EnableWindow(FALSE) blocks mouse and keyboard activation.
             assert_eq!(EnableWindow(h_ok, FALSE), FALSE);
             assert_eq!(IsWindowEnabled(h_ok), FALSE);
@@ -1915,6 +2166,8 @@ mod tests {
             SendMessageW(h_r2, wm::BM_CLICK, 0, 0);
             assert_eq!(SendMessageW(h_r1, wm::BM_GETCHECK, 0, 0), BST_UNCHECKED as LRESULT);
             assert_eq!(SendMessageW(h_r2, wm::BM_GETCHECK, 0, 0), BST_CHECKED as LRESULT);
+            assert_eq!(window::get(h_r1 as usize).unwrap().data().style & ws::TABSTOP, 0);
+            assert_ne!(window::get(h_r2 as usize).unwrap().data().style & ws::TABSTOP, 0);
 
             // Native AppKit callback bridge delivers BN_CLICKED on the owning thread's queue poll.
             COMMAND_LOG.lock().unwrap().clear();
@@ -1944,6 +2197,7 @@ mod tests {
         std::thread::spawn(|| unsafe {
             COMMAND_LOG.lock().unwrap().clear();
             let (parent, parent_cls) = make_parent("TestEditBehaviorParent");
+            let _parent_guard = WindowGuard(parent);
 
             let h_edit = CreateWindowExW(
                 0,
@@ -2069,6 +2323,7 @@ mod tests {
         std::thread::spawn(|| unsafe {
             COMMAND_LOG.lock().unwrap().clear();
             let (parent, parent_cls) = make_parent("TestStaticBehaviorParent");
+            let _parent_guard = WindowGuard(parent);
 
             let h_lbl = CreateWindowExW(
                 0,
@@ -2111,13 +2366,17 @@ mod tests {
             // SS_NOTIFY click delivers STN_CLICKED when enabled, suppressed when disabled.
             SendMessageW(h_lbl, wm::LBUTTONDOWN, 1, make_long(5, 5));
             assert_eq!(*COMMAND_LOG.lock().unwrap(), vec![(300, STN_CLICKED as u16, h_lbl as usize)]);
+            COMMAND_LOG.lock().unwrap().clear();
             EnableWindow(h_lbl, FALSE);
+            assert_eq!(*COMMAND_LOG.lock().unwrap(), vec![(300, STN_DISABLE as u16, h_lbl as usize)]);
             COMMAND_LOG.lock().unwrap().clear();
             SendMessageW(h_lbl, wm::LBUTTONDOWN, 1, make_long(5, 5));
             assert!(COMMAND_LOG.lock().unwrap().is_empty());
 
             // Native static click bridge when re-enabled.
             EnableWindow(h_lbl, TRUE);
+            assert_eq!(*COMMAND_LOG.lock().unwrap(), vec![(300, STN_ENABLE as u16, h_lbl as usize)]);
+            COMMAND_LOG.lock().unwrap().clear();
             native_static_clicked(h_lbl as usize);
             let mut msg = MSG::default();
             let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE);
@@ -2313,6 +2572,7 @@ mod tests {
         std::thread::spawn(|| unsafe {
             COMMAND_LOG.lock().unwrap().clear();
             let (parent, parent_cls) = make_parent("TestEditSelLimitParent");
+            let _parent_guard = WindowGuard(parent);
 
             let h_edit = CreateWindowExW(
                 0,
@@ -2405,6 +2665,7 @@ mod tests {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         std::thread::spawn(|| unsafe {
             let (parent, parent_cls) = make_parent("TestEditStyleConstraintsParent");
+            let _parent_guard = WindowGuard(parent);
             let edit_cls = crate::strings::to_wide_z("EDIT");
 
             let h_lim = CreateWindowExW(
@@ -2509,6 +2770,7 @@ mod tests {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         std::thread::spawn(|| unsafe {
             let (parent, parent_cls) = make_parent("TestNestedContainerVisParent");
+            let _parent_guard = WindowGuard(parent);
 
             // Create an intermediate child container (e.g. a dialog tab page) with nested controls.
             let page = CreateWindowExW(
@@ -2628,6 +2890,7 @@ mod tests {
             use crate::macos::{capture_control_ops, RecordedControlOp};
 
             let (parent, parent_cls) = make_parent("FocusAndPasswordParent");
+            let _parent_guard = WindowGuard(parent);
             let custom_child = CreateWindowExW(
                 0,
                 parent_cls.as_ptr(),
@@ -2907,6 +3170,66 @@ mod tests {
     }
 
     #[test]
+    fn multiline_edit_scroll_notifications_track_committed_positions_and_bounds() {
+        const EM_SCROLL: u32 = 0xb5;
+        const EM_GETTHUMB: u32 = 0xbe;
+        const EM_GETFIRSTVISIBLELINE: u32 = 0xce;
+        const WM_HSCROLL: u32 = 0x114;
+        const WM_VSCROLL: u32 = 0x115;
+        const EN_VSCROLL: u16 = 0x602;
+        const EN_HSCROLL: u16 = 0x601;
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::active());
+        std::thread::spawn(|| unsafe {
+            let (parent, class) = make_parent("EditScrollParent");
+            let _parent_guard = WindowGuard(parent);
+            let hwnd = CreateWindowExW(
+                0, crate::strings::to_wide_z("Edit").as_ptr(),
+                crate::strings::to_wide_z("A").as_ptr(),
+                ws::CHILD | ws::VISIBLE | ws::VSCROLL | ws::HSCROLL | ES_MULTILINE,
+                5, 8, 120, 80, parent, 632, std::ptr::null_mut(), std::ptr::null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let send = |msg, wp, lp| SendMessageW(hwnd, msg, wp, lp);
+            for action in 0..=3 {
+                assert_eq!(send(EM_SCROLL, action, 0), 0);
+            }
+            let text = "a long line for horizontal scrolling\r\n".repeat(20);
+            assert_eq!(SetWindowTextW(hwnd, crate::strings::to_wide_z(&text).as_ptr()), TRUE);
+            let mut info = [28i32, 7, 0, 0, 0, 0, 0];
+            assert_eq!(GetScrollInfo(hwnd, 1, info.as_mut_ptr().cast()), TRUE);
+            assert_eq!((info[2], info[3], info[5]), (0, 20, 0));
+            assert!((1..19).contains(&info[4]));
+            COMMAND_LOG.lock().unwrap().clear();
+            assert_eq!(send(EM_SCROLL, 1, 0), make_long(1, 1));
+            assert_eq!(send(EM_GETFIRSTVISIBLELINE, 0, 0), 1);
+            assert_eq!(GetScrollPos(hwnd, 1), 1);
+            assert_eq!(send(WM_VSCROLL, 5 | 2 << 16, 0), 0); // SB_THUMBTRACK
+            assert_eq!(send(EM_GETFIRSTVISIBLELINE, 0, 0), 2);
+            assert_eq!(GetScrollPos(hwnd, 1), 1);
+            assert_eq!(COMMAND_LOG.lock().unwrap().len(), 1);
+            assert_eq!(send(WM_VSCROLL, 4 | 2 << 16, 0), 0); // SB_THUMBPOSITION
+            assert_eq!(GetScrollPos(hwnd, 1), 2);
+            assert_eq!(send(EM_GETTHUMB, 0, 0), 2);
+            send(WM_HSCROLL, 1, 0);
+            let horizontal = GetScrollPos(hwnd, 0);
+            assert!(horizontal > 0);
+            assert_eq!(send(EM_GETTHUMB, 0, 0), make_long(2, horizontal));
+            let events = COMMAND_LOG.lock().unwrap().clone();
+            assert_eq!(events, [
+                (632, EN_VSCROLL, hwnd as usize),
+                (632, EN_VSCROLL, hwnd as usize),
+                (632, EN_HSCROLL, hwnd as usize),
+            ]);
+            send(WM_VSCROLL, 7, 0);
+            assert_eq!(GetScrollPos(hwnd, 1), 21 - info[4]);
+            assert_eq!(send(EM_SCROLL, 1, 0), 0);
+            assert_eq!(DestroyWindow(parent), TRUE);
+            assert_eq!(UnregisterClassW(class.as_ptr(), std::ptr::null_mut()), TRUE);
+        }).join().unwrap();
+    }
+
+    #[test]
     fn native_multiline_edits_normalize_crlf_and_translate_selections() {
         // Pure-helper bidirectional conversion and offset translation.
         let nat: Vec<u16> = "a\nb\nc".encode_utf16().collect();
@@ -2957,6 +3280,7 @@ mod tests {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         std::thread::spawn(|| unsafe {
             let (parent, parent_cls) = make_parent("MultilineCrlfParent");
+            let _parent_guard = WindowGuard(parent);
             let edit = CreateWindowExW(
                 0,
                 crate::strings::to_wide_z("EDIT").as_ptr(),

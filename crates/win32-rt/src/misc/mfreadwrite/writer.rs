@@ -396,6 +396,13 @@ unsafe fn parse_media_type(mt: *mut c_void) -> Result<ParsedMediaType, HRESULT> 
     })
 }
 
+/// The fixed-stream MP4 sink receives encoded packets directly. Share the
+/// codec metadata parser with the URL writer without starting an encoder.
+pub(super) unsafe fn mp4_sink_track(mt: *mut c_void) -> Result<TrackFormat, HRESULT> {
+    let parsed = parse_media_type(mt)?;
+    validate_target_for_container(ContainerKind::Mp4, 0, &parsed)
+}
+
 fn validate_target_for_container(
     kind: ContainerKind,
     existing_streams: usize,

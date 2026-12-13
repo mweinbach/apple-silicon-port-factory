@@ -102,7 +102,7 @@ fn next_atom(pattern: &mut &[u16]) -> Option<(Atom, Repeat)> {
 // Each entry records whether the prefix ending at that UTF-16 offset matches.
 // The previous row is consumed in place. This avoids recursive backtracking on
 // long runs of repeated expressions such as "*a*a*a*".
-fn matches(mut text: Vec<u16>, mut pattern: Vec<u16>, sensitive: BOOL) -> bool {
+pub(super) fn matches(mut text: Vec<u16>, mut pattern: Vec<u16>, sensitive: BOOL) -> bool {
     if sensitive == FALSE {
         for unit in text.iter_mut().chain(&mut pattern) {
             *unit = upper(*unit);

@@ -46,13 +46,27 @@ impl Win32Category {
 
     pub fn for_dll(dll: &str) -> Self {
         match dll {
-            "kernel32.dll" | "ntdll.dll" | "advapi32.dll" | "userenv.dll" | "bcrypt.dll"
+            "kernel32.dll" | "kernelbase.dll" | "ntdll.dll" | "advapi32.dll" | "userenv.dll" | "bcrypt.dll"
             | "crypt32.dll" | "secur32.dll" | "wintrust.dll" | "version.dll" | "dbghelp.dll"
-            | "normaliz.dll" => Self::CoreOs,
+            | "mscat32.dll" | "softpub.dll" | "sfc.dll" | "sfc_os.dll" | "tbs.dll"
+            | "psapi.dll" | "normaliz.dll" => Self::CoreOs,
             "ucrtbase.dll"
             | "msvcrt.dll"
+            | "msvcr80.dll"
+            | "msvcr90.dll"
+            | "msvcr100.dll"
+            | "msvcr110.dll"
+            | "msvcr120.dll"
             | "vcruntime140.dll"
             | "vcruntime140_1.dll"
+            | "msvcp60.dll"
+            | "msvcp70.dll"
+            | "msvcp71.dll"
+            | "msvcp80.dll"
+            | "msvcp90.dll"
+            | "msvcp100.dll"
+            | "msvcp110.dll"
+            | "msvcp120.dll"
             | "msvcp140.dll"
             | "msvcp140_codecvt_ids.dll"
             | "mfc140u.dll"
@@ -63,8 +77,9 @@ impl Win32Category {
             | "shcore.dll" | "shlwapi.dll" | "ole32.dll" | "oleaut32.dll" | "dwmapi.dll" | "hid.dll"
             | "setupapi.dll" | "xinput1_1.dll" | "xinput1_2.dll" | "xinput1_3.dll"
             | "xinput1_4.dll" | "xinput9_1_0.dll" | "xinputuap.dll" | "dinput8.dll"
+            | "atl80.dll" | "atl90.dll" | "atl100.dll"
             | "comctl32.dll" | "comdlg32.dll" | "uxtheme.dll" | "imm32.dll" => Self::WindowInputCom,
-            "ws2_32.dll" | "winhttp.dll" | "wininet.dll" | "wldap32.dll" | "iphlpapi.dll"
+            "ws2_32.dll" | "wsock32.dll" | "winhttp.dll" | "wininet.dll" | "wldap32.dll" | "iphlpapi.dll"
             | "rpcrt4.dll" | "libcurl.dll" => Self::NetRpc,
             "d3d12.dll"
             | "d3d12core.dll"
@@ -92,6 +107,8 @@ impl Win32Category {
             | "mfreadwrite.dll"
             | "evr.dll"
             | "avifil32.dll"
+            | "xaudio2_8.dll"
+            | "xaudio2_9.dll"
             | "xaudio2_9redist.dll"
             | "mediadecoders_windowsdesktop.dll" => Self::GraphicsMediaAudio,
             _ => Self::EngineMiddleware,
@@ -191,6 +208,13 @@ impl Win32Database {
             &[src_root.join("msvcrt.rs")],
             &mut entries,
         );
+        scan_extra_exports_and_ordinals(
+            workspace_root,
+            &src_root,
+            "msvcrt.dll",
+            &src_root.join("msvcrt.rs"),
+            &mut entries,
+        );
         scan_dll_table(
             workspace_root,
             &src_root,
@@ -203,6 +227,13 @@ impl Win32Database {
             &src_root,
             "user32.dll",
             &rs_files(&src_root.join("user32")),
+            &mut entries,
+        );
+        scan_extra_exports_and_ordinals(
+            workspace_root,
+            &src_root,
+            "user32.dll",
+            &src_root.join("user32/mod.rs"),
             &mut entries,
         );
 
@@ -315,7 +346,11 @@ impl Win32Database {
         let mut by_dll_sym = HashMap::new();
         let mut by_dll_ord = HashMap::new();
         for (idx, e) in entries.iter().enumerate() {
-            by_dll_sym.insert((e.dll.clone(), e.symbol.clone()), idx);
+            // Keep hidden slots out of every name path, including fallback
+            // providers and _o_ wrappers.
+            if !port_manifest::dll_map::ordinal_only_key(&e.symbol, e.ordinal) {
+                by_dll_sym.insert((e.dll.clone(), e.symbol.clone()), idx);
+            }
             if let Some(ord) = e.ordinal {
                 by_dll_ord.insert((e.dll.clone(), ord), idx);
             }
@@ -328,7 +363,7 @@ impl Win32Database {
     }
 
     /// Resolve an import `(dll, ImportName)` using Wine-style API-set normalization and
-    /// `kernel32 <-> ntdll` / `msvcrt -> ucrtbase` forwarding.
+    /// `kernel32 <-> ntdll`, `msvcrt -> ucrtbase`, and versioned CRT and D3DX forwards.
     pub fn resolve(&self, dll: &str, name: &ImportName) -> Option<&Win32ApiEntry> {
         let c = canonical_dll(dll);
         match name {
@@ -336,22 +371,16 @@ impl Win32Database {
                 if let Some(&idx) = self.by_dll_sym.get(&(c.clone(), sym.clone())) {
                     return Some(&self.entries[idx]);
                 }
-                // Windows 10+ UCRT (`api-ms-win-crt-private-l1-1-0.dll` / `ucrtbase.dll`)
-                // exports OS-mode `_o_<fn>` wrappers with identical ABI to `<fn>`.
                 if c == "ucrtbase.dll" {
-                    if let Some(base) = sym.strip_prefix("_o_") {
-                        if !base.is_empty() && !base.starts_with("_o_") {
-                            if let Some(&idx) = self.by_dll_sym.get(&(c.clone(), base.to_string())) {
-                                return Some(&self.entries[idx]);
-                            }
-                        }
-                    }
+                    let base = port_manifest::crt_forwards::optional_os_mode_base(sym)?;
+                    let idx = self.by_dll_sym.get(&(c, base.to_string()))?;
+                    return Some(&self.entries[*idx]);
                 }
                 let fallback = match c.as_str() {
                     "kernel32.dll" => Some("ntdll.dll"),
                     "ntdll.dll" => Some("kernel32.dll"),
-                    "msvcrt.dll" => Some("ucrtbase.dll"),
-                    _ => None,
+                    _ => port_manifest::crt_forwards::provider(&c, sym)
+                        .or_else(|| port_manifest::d3dx_forwards::provider(&c, sym)),
                 };
                 if let Some(fb) = fallback {
                     if let Some(&idx) = self.by_dll_sym.get(&(fb.to_string(), sym.clone())) {
@@ -1172,8 +1201,18 @@ fn extract_ptr_target_ident(ptr_expr: &str) -> Option<&str> {
 /// Link targets used by the Win32 catalog. Direct functions and stub-generating macros
 /// use the same scanner as win32-sync. CRT macros and public re-exports also declare
 /// functions; the export table itself only references them.
-pub(crate) fn catalog_rust_items(src: &str) -> BTreeSet<String> {
-    let mut items: BTreeSet<_> = analyze_file_impl_kinds(src).into_keys().collect();
+pub(crate) fn catalog_rust_items(src: &str, module_dir: &Path) -> BTreeSet<String> {
+    let mut items = analyze_file_impl_kinds(src).into_keys().collect();
+    collect_catalog_exports(src, module_dir, &mut items);
+    items.extend(extra_exports(src).map(|(sym, _)| format!("EXTRA_EXPORTS[{sym}]")));
+    items
+}
+
+/// Verify re-exports against actual declarations. An `@exports` comment
+/// tells the build which symbols to reference but does not define them.
+/// For a local glob import follow only the declared child, never arbitrary
+/// paths or unrelated files in the directory.
+fn collect_catalog_exports(src: &str, module_dir: &Path, items: &mut BTreeSet<String>) {
     let mask = mask_non_code(src);
     let code = std::str::from_utf8(&mask).unwrap_or("");
     let add_names = |items: &mut BTreeSet<String>, list: &str| {
@@ -1187,9 +1226,49 @@ pub(crate) fn catalog_rust_items(src: &str) -> BTreeSet<String> {
     for line in code.split_inclusive('\n') {
         let rest = &code[offset..];
         offset += line.len();
-        if line.starts_with("pub use ") {
-            if let Some((list, _)) = rest.split_once(';') {
-                add_names(&mut items, list);
+        let public = rest.strip_prefix("pub ").or_else(|| rest.strip_prefix("pub(crate) "));
+        if let Some(def) = public {
+            if let Some(list) = def.strip_prefix("use ").and_then(|s| s.split_once(';').map(|v| v.0)) {
+                if let Some(child) = list.trim().strip_suffix("::*") {
+                    let child = child.strip_prefix("self::").unwrap_or(child);
+                    if child.is_empty() || !child.bytes().all(is_ident_byte) {
+                        continue;
+                    }
+                    let declaration = format!("mod {child};");
+                    if !code.lines().any(|line| {
+                        line.strip_prefix("pub ").or_else(|| line.strip_prefix("pub(crate) "))
+                            .unwrap_or(line).trim_end() == declaration
+                    }) {
+                        continue;
+                    }
+                    let base = module_dir.join(child);
+                    if let Ok(text) = fs::read_to_string(base.with_extension("rs"))
+                        .or_else(|_| fs::read_to_string(base.join("mod.rs")))
+                    {
+                        let before_tests = text.split("#[cfg(test)]").next().unwrap_or("");
+                        collect_catalog_exports(before_tests, &base, items);
+                    }
+                } else {
+                    for part in list.split(',') {
+                        let renamed = part.rsplit("::").next().unwrap_or(part);
+                        let Some(ident) = renamed.trim_matches(|c: char| c.is_whitespace() || c == '{' || c == '}')
+                            .split_whitespace().last() else { continue };
+                        if ident != "_" && ident.bytes().all(is_ident_byte) {
+                            items.insert(ident.to_string());
+                        }
+                    }
+                }
+            } else {
+                let line = def.lines().next().unwrap_or("");
+                let declaration = line.strip_prefix("const ")
+                    .or_else(|| line.strip_prefix("static mut "))
+                    .or_else(|| line.strip_prefix("static "))
+                    .or_else(|| line.split_once("fn ").map(|(_, tail)| tail));
+                if let Some(name) = declaration.and_then(|s| s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next()) {
+                    if !name.is_empty() && name != "fn" {
+                        items.insert(name.to_string());
+                    }
+                }
             }
         } else if let Some((name, args)) = line.split_once('!') {
             if name.is_empty()
@@ -1209,12 +1288,10 @@ pub(crate) fn catalog_rust_items(src: &str) -> BTreeSet<String> {
                 _ => continue,
             };
             if let Some(end) = find_matching_delim(rest.as_bytes(), open, delim, close) {
-                add_names(&mut items, &rest[open + 1..end]);
+                add_names(items, &rest[open + 1..end]);
             }
         }
     }
-    items.extend(extra_exports(src).map(|(sym, _)| format!("EXTRA_EXPORTS[{sym}]")));
-    items
 }
 
 fn scan_dll_table(
@@ -1880,6 +1957,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidden_slots_cannot_be_named_through_another_provider() {
+        let db = Win32Database::from_entries(
+            ["ntdll.dll", "ucrtbase.dll"].into_iter().map(|dll| Win32ApiEntry {
+                dll: dll.into(),
+                symbol: "#77".into(),
+                ordinal: Some(77),
+                category: Win32Category::CoreOs,
+                impl_kind: ImplKind::Real,
+                rust_path: "fixture::entry".into(),
+                source_file: "fixture.rs".into(),
+            }).collect()
+        );
+        let named = |name: &str| ImportName::Name { hint: 0, name: name.into() };
+        assert!(db.resolve("ntdll.dll", &ImportName::Ordinal(77)).is_some());
+        assert!(db.resolve("ucrtbase.dll", &ImportName::Ordinal(77)).is_some());
+        for dll in ["ntdll.dll", "kernel32.dll", "ucrtbase.dll", "msvcrt.dll"] {
+            assert!(db.resolve(dll, &named("#77")).is_none());
+        }
+        assert!(db.resolve("ucrtbase.dll", &named("_o_#77")).is_none());
+    }
+
+    #[test]
+    fn d3dx_audit_respects_sdk_boundaries_and_local_version_checks() {
+        let db = Win32Database::from_entries(
+            ["D3DXSHMultiply5", "D3DXCheckVersion", "NewProviderOnly"]
+                .into_iter()
+                .map(|symbol| Win32ApiEntry {
+                    dll: "d3dx9_43.dll".into(),
+                    symbol: symbol.into(),
+                    ordinal: None,
+                    category: Win32Category::for_dll("d3dx9_43.dll"),
+                    impl_kind: ImplKind::Real,
+                    rust_path: "fixture::entry".into(),
+                    source_file: "fixture.rs".into(),
+                })
+                .collect(),
+        );
+        let named = |name: &str| ImportName::Name { hint: 0, name: name.into() };
+        let product = named("D3DXSHMultiply5");
+        assert!(db.resolve("d3dx9_31.dll", &product).is_none());
+        assert_eq!(db.resolve("D3DX9_32", &product).unwrap().dll, "d3dx9_43.dll");
+        for symbol in ["D3DXCheckVersion", "NewProviderOnly"] {
+            assert!(db.resolve("d3dx9_42.dll", &named(symbol)).is_none());
+        }
+    }
+
+    #[test]
     fn canonical_dll_matches_port_manifest_truth() {
         assert_eq!(canonical_dll("libxess.dll"), "libxess.dll");
         assert_eq!(canonical_dll("openal32.dll"), "openal32.dll");
@@ -2253,6 +2377,17 @@ pub extern "win64" fn Shared() {{}}
             assert!(std::ptr::eq(by_ordinal, db.resolve(dll, &by_name).unwrap()));
         }
 
+        // Wine marks these USER32 slots as -noname. The catalog key identifies
+        // the slot and must never become a public name or a second alias.
+        for (slot, name) in [(2561, "EnableMouseInPointerForThread"), (2582, "ScheduleDispatchNotification")] {
+            let hidden = db.resolve("user32.dll", &ImportName::Ordinal(slot)).unwrap();
+            assert_eq!(hidden.symbol, format!("#{slot}"));
+            for spelling in [format!("#{slot}"), name.to_owned(), format!("NtUser{name}")] {
+                let import = ImportName::Name { hint: 0, name: spelling };
+                assert!(db.resolve("user32.dll", &import).is_none(), "{name}");
+            }
+        }
+
         let tsv = db.format_tsv();
         let mut lines = tsv.lines();
         assert_eq!(
@@ -2384,6 +2519,14 @@ pub extern "win64" fn Shared() {{}}
             ]
         );
 
+        let named = |symbol: &str| ImportName::Name { hint: 0, name: symbol.into() };
+        for dll in ["msvcr80.dll", "msvcr90.dll", "msvcr100.dll", "msvcr110.dll"] {
+            assert_eq!(db.resolve(dll, &named("malloc")).unwrap().dll, "msvcr120.dll");
+            assert!(db.resolve(dll, &ImportName::Ordinal(1)).is_none());
+        }
+        assert_eq!(db.resolve("msvcr80.dll", &named("_amsg_exit")).unwrap().dll, "msvcr80.dll");
+        assert!(db.resolve("msvcr80.dll", &named("__crtCapturePreviousContext")).is_none());
+
         // OS-mode `_o_*` aliases resolve on api-ms-win-crt-private-l1-1-0.dll / ucrtbase.dll,
         // while rejecting empty/double prefixes and msvcrt.dll!_o_*.
         let o_malloc = db
@@ -2392,8 +2535,19 @@ pub extern "win64" fn Shared() {{}}
                 &ImportName::Name { hint: 0, name: "_o_malloc".into() },
             )
             .expect("api-ms-win-crt-private-l1-1-0.dll!_o_malloc must resolve");
-        assert_eq!(o_malloc.symbol, "malloc");
+        assert_eq!(o_malloc.symbol, "_o_malloc");
         assert_eq!(o_malloc.impl_kind, ImplKind::Real);
+        assert_eq!(
+            db.resolve("msvcrt.dll", &named("expm1")).unwrap().dll,
+            "ucrtbase.dll"
+        );
+        for symbol in ["_except1", "__CxxFrameHandler4", "__conio_common_vcscanf"] {
+            assert!(db.resolve("ucrtbase.dll", &named(symbol)).is_some());
+            assert!(db.resolve("msvcrt.dll", &named(symbol)).is_none());
+        }
+        for invalid in ["_o__wctype", "_o__mbcasemap", "_o___dcrt_initial_narrow_environment"] {
+            assert!(db.resolve("ucrtbase.dll", &named(invalid)).is_none());
+        }
         assert!(db
             .resolve(
                 "api-ms-win-crt-private-l1-1-0.dll",

@@ -256,6 +256,13 @@ impl Profile {
     }
 }
 
+/// Parse a caller's pinned snapshot with the same section rules as the
+/// profile APIs, without re-opening the path. Each entry includes its
+/// terminator. The final extra NUL belongs to the public multi-string API.
+pub(crate) fn section_from_bytes(bytes: &[u8], section: &str) -> Result<String, u32> {
+    Ok(Profile::decode(bytes)?.list(Some(section), true))
+}
+
 struct IniHandle(HANDLE);
 
 impl Drop for IniHandle {
@@ -853,6 +860,25 @@ pub unsafe extern "win64" fn GetPrivateProfileStructW(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_sections_preserve_entries_and_reject_damaged_input() {
+        let text = "[other]\r\na=b\r\n[ .ShellClassInfo ]\n;note\nIconFile = 図.ico\nIconIndex=0\n";
+        let bytes: Vec<u8> = std::iter::once(0xfeffu16)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for data in [bytes.as_slice(), text.as_bytes()] {
+            assert_eq!(
+                section_from_bytes(data, ".shellclassinfo").unwrap(),
+                "IconFile=図.ico\0IconIndex=0\0",
+            );
+            assert!(section_from_bytes(data, "absent").unwrap().is_empty());
+        }
+        for malformed in [&bytes[..bytes.len() - 1], b"[x]\nA=\0B\n", &[0xff, 0xfe, 0, 0xd8]] {
+            assert_eq!(section_from_bytes(malformed, "x"), Err(err::ERROR_INVALID_DATA));
+        }
+    }
 
     #[test]
     fn ordered_keys_comments_bom_and_case() {

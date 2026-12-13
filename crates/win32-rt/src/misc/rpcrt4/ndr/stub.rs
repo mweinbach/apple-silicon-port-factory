@@ -3,10 +3,13 @@
 //! Technologies, and ndr_marshall.c, Copyright 2002 Greg Turner and
 //! 2003-2006 CodeWeavers. LGPL-2.1-or-later.
 
-use super::super::{NdrOleAllocate, INVALID_ARG, OUT_OF_MEMORY};
-use super::{inaccessible, message, ptr, read, Result, BAD, UNSUPPORTED};
+use super::super::{guest_callback, ss, INVALID_ARG, OUT_OF_MEMORY};
+use super::{message, ptr, read, Result, BAD, UNSUPPORTED};
 
+pub(in super::super) mod channel;
+pub(in super::super) mod clear;
 pub(in super::super) mod complex;
+pub(in super::super) mod correlation;
 pub(in super::super) mod pointers;
 pub(in super::super) mod unions;
 pub(in super::super) mod values;
@@ -28,21 +31,31 @@ const MSG_BUFFER: usize = 16;
 const MSG_LENGTH: usize = 24;
 const INVALID_BUFFER: i32 = 1784;
 
-fn access(base: usize, bytes: usize, write: bool) -> Result<()> {
-    if base == 0 || inaccessible(base, bytes, write).is_some() {
+pub(in super::super) fn access(base: usize, bytes: usize, write: bool) -> Result<()> {
+    if !super::super::accessible(base, bytes, write) {
         return Err(BAD);
     }
     Ok(())
 }
 
 // Check the entire affected range with access() before writing any field.
-unsafe fn set<T: Copy>(base: usize, offset: usize, value: T) {
+pub(in super::super) unsafe fn set<T: Copy>(base: usize, offset: usize, value: T) {
     ((base + offset) as *mut T).write_unaligned(value);
+}
+
+fn separate_descriptors(stub: usize, msg: usize) -> Result<()> {
+    if stub < msg.checked_add(80).ok_or(BAD)?
+        && msg < stub.checked_add(MEMORY_LIST + 8).ok_or(BAD)?
+    {
+        return Err(BAD);
+    }
+    Ok(())
 }
 
 pub(in super::super) unsafe fn initialize(msg: usize, stub: usize, desc: usize, op: Option<u32>) -> Result<()> {
     access(stub, MEMORY_LIST + 8, true)?;
     access(msg, 80, op.is_some())?;
+    separate_descriptors(stub, msg)?;
     let [interface, allocate, free] = read::<[usize; 3]>(desc, 0)?;
     if let Some(op) = op {
         set(msg, 0, 0usize); // Handle
@@ -65,6 +78,7 @@ pub(in super::super) unsafe fn initialize(msg: usize, stub: usize, desc: usize, 
         set(stub, END, end);
         set(stub, 176, 0usize); // FullPtrXlatTables
     }
+    correlation::reset(stub);
     set(stub, RPC_MSG, msg);
     // As observed by Wine's test_server_init, the server input's bounds
     // live in BufferStart/End. BufferLength starts at zero for the reply.
@@ -87,11 +101,38 @@ pub(in super::super) unsafe fn initialize(msg: usize, stub: usize, desc: usize, 
     Ok(())
 }
 
+// If callers narrowed BufferStart/End into a local allocation, dropping it
+// must not turn that range into a standalone borrowed window. Preserve
+// unrelated input bounds (in particular a server's original request).
+unsafe fn explicit_bounds(stub: usize) -> Result<(usize, usize)> {
+    let [start, end] = read::<[usize; 2]>(stub, START)?;
+    let end = if end == 0 {
+        start.saturating_add(read::<u32>(stub, LENGTH)? as usize)
+    } else {
+        end
+    };
+    Ok((start, end))
+}
+
+unsafe fn forget_retired(stub: usize, (start, end): (usize, usize), (base, limit): (usize, usize)) {
+    if (base..limit).contains(&start) || (start < limit && base < end) {
+        set(stub, START, [0usize; 2]);
+    }
+}
+
 pub(in super::super) unsafe fn get_buffer(stub: usize, size: u32, handle: usize) -> Result<*mut u8> {
     access(stub, FLAGS + 2, true)?;
     let msg = read(stub, RPC_MSG)?;
+    separate_descriptors(stub, msg)?;
+    if read::<usize>(stub, CHANNEL)? != 0 {
+        return Err(INVALID_ARG);
+    }
     let flags = read::<u16>(stub, FLAGS)?;
-    let addr = message::get_for_stub(msg, handle, size)?;
+    let bounds = explicit_bounds(stub)?;
+    let (addr, old) = message::get_for_stub(stub, msg, handle, size)?;
+    if let Some(retired) = old {
+        forget_retired(stub, bounds, retired);
+    }
     set(stub, BUFFER, addr);
     set(stub, LENGTH, size);
     set(stub, FLAGS, flags | BUFFER_VALID);
@@ -102,55 +143,64 @@ pub(in super::super) unsafe fn free_buffer(stub: usize) -> Result<()> {
     access(stub, FLAGS + 2, true)?;
     let flags = read::<u16>(stub, FLAGS)?;
     if flags & BUFFER_VALID != 0 {
-        // Windows leaves the numeric pointer and length fields intact.
-        // The ownership bit is what makes a second NdrFreeBuffer a no-op.
-        message::release(read(stub, RPC_MSG)?)?;
+        // Windows leaves the numeric cursor and length fields intact.
+        // The ownership bit makes a second NdrFreeBuffer a no-op.
+        let bounds = explicit_bounds(stub)?;
+        let retired = message::release(stub, read(stub, RPC_MSG)?)?;
+        forget_retired(stub, bounds, retired);
         set(stub, FLAGS, flags & !BUFFER_VALID);
     }
-    Ok(())
-}
-
-pub(in super::super) unsafe fn correlation_initialize(stub: usize, cache: usize) -> Result<()> {
-    access(stub, 304, true)?;
-    let flags = read::<u16>(stub, FLAGS)?;
-    // The cache is borrowed from the caller. A nonzero descriptor increment
-    // (for example for range-enabled descriptors) must survive initialization.
-    if read::<u8>(stub, 96)? == 0 {
-        set(stub, 96, 2u8);
-    }
-    set(stub, FLAGS, flags | 1 << 5); // fHasNewCorrDesc
-    set(stub, 296, cache); // pCorrInfo
     Ok(())
 }
 
 // Local proxy/stub metadata queries adapted from Wine 12.0-rc2
 // dlls/rpcrt4/cpsf.c and cstub.c, Copyright 2001 Ove Kåven, TransGaming
 // Technologies, 2009 Alexandre Julliard. LGPL-2.1-or-later.
+enum RefOp {
+    Read,
+    Add,
+    Release,
+}
+
 pub(in super::super) unsafe fn refs(object: usize, increment: bool) -> Result<u32> {
+    update_refs(object, if increment { RefOp::Add } else { RefOp::Read })
+}
+
+pub(in super::super) unsafe fn release_ref(object: usize) -> Result<u32> {
+    update_refs(object, RefOp::Release)
+}
+
+unsafe fn update_refs(object: usize, op: RefOp) -> Result<u32> {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
     static UNALIGNED_REFS: Mutex<()> = Mutex::new(());
 
     // CStdPSFactoryBuffer and CStdStubBuffer both have RefCount after lpVtbl.
-    access(object, 12, increment)?;
+    access(object, 12, !matches!(op, RefOp::Read))?;
     let count = (object + 8) as *mut u32;
     if count.is_aligned() {
         let atomic = AtomicU32::from_ptr(count);
-        return Ok(if increment {
-            atomic.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
-        } else {
-            atomic.load(Ordering::SeqCst)
+        return Ok(match op {
+            RefOp::Add => atomic.fetch_add(1, Ordering::SeqCst).wrapping_add(1),
+            RefOp::Read => atomic.load(Ordering::SeqCst),
+            RefOp::Release => {
+                let old = atomic.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .map_err(|_| BAD)?;
+                old - 1
+            }
         });
     }
     // An ARM atomic access would trap on an unaligned guest object. Serialize
     // the fallback with other local reference operations on these objects.
     let _guard = crate::thread::defer_lock(&UNALIGNED_REFS);
-    let mut value = count.read_unaligned();
-    if increment {
-        value = value.wrapping_add(1);
-        count.write_unaligned(value);
-    }
-    Ok(value)
+    let value = count.read_unaligned();
+    let next = match op {
+        RefOp::Read => return Ok(value),
+        RefOp::Add => value.wrapping_add(1),
+        RefOp::Release => value.checked_sub(1).ok_or(BAD)?,
+    };
+    count.write_unaligned(next);
+    Ok(next)
 }
 
 pub(in super::super) unsafe fn query_interface(object: usize, iid: usize, out: usize) -> Result<i32> {
@@ -165,9 +215,11 @@ pub(in super::super) unsafe fn query_interface(object: usize, iid: usize, out: u
     }
     let vtable = read::<usize>(object, 0)?;
     let add_ref = read::<usize>(vtable, 8)?;
-    if add_ref == super::super::CStdStubBuffer_AddRef as *const () as usize {
+    if add_ref == super::super::CStdStubBuffer_AddRef as *const () as usize
+        || super::super::builtin_thunk("rpcrt4.dll", "CStdStubBuffer_AddRef") == Some(add_ref)
+    {
         refs(object, true)?;
-    } else if crate::unwind::is_validated_guest_callback_target(add_ref) {
+    } else if guest_callback(add_ref) {
         crate::call_guest8(add_ref, object as u64, 0, 0, 0, 0, 0, 0, 0);
         access(out, size_of::<usize>(), true)?;
     } else {
@@ -185,19 +237,24 @@ pub(in super::super) unsafe fn supports_iid(stub: usize, iid: usize) -> Result<b
     Ok(read::<[u8; 16]>(iid, 0)? == read::<[u8; 16]>(supported, 0)?)
 }
 
-pub(in super::super) unsafe fn allocate(stub: usize, len: usize) -> Result<*mut u8> {
+fn allocation_layout(len: usize) -> Result<(u32, usize)> {
     let aligned = len.checked_next_multiple_of(8).ok_or(BAD)?;
     let stored_size = u32::try_from(aligned).map_err(|_| BAD)?;
-    let total = aligned.checked_add(24).ok_or(BAD)?;
+    Ok((stored_size, aligned.checked_add(24).ok_or(BAD)?))
+}
+
+unsafe fn allocation_node(addr: usize, stored_size: u32, previous: usize) -> usize {
+    let node = addr + stored_size as usize;
+    set(node, 0, [0x4d45_4d4c_u32, stored_size, 0]); // MEML, size, reserved
+    set(node, 16, previous);
+    node
+}
+
+pub(in super::super) unsafe fn allocate(stub: usize, len: usize) -> Result<*mut u8> {
+    let (stored_size, total) = allocation_layout(len)?;
     access(stub, MEMORY_LIST + 8, true)?;
     let allocator = read::<usize>(stub, ALLOC)?;
-    let addr = if allocator == NdrOleAllocate as *const () as usize {
-        NdrOleAllocate(total) as usize
-    } else if crate::unwind::is_validated_guest_callback_target(allocator) {
-        crate::call_guest8(allocator, total as u64, 0, 0, 0, 0, 0, 0, 0) as usize
-    } else {
-        return Err(BAD);
-    };
+    let addr = ss::alloc_callback(allocator, total)?;
     if addr == 0 {
         return Err(OUT_OF_MEMORY);
     }
@@ -205,10 +262,7 @@ pub(in super::super) unsafe fn allocate(stub: usize, len: usize) -> Result<*mut 
     access(stub, MEMORY_LIST + 8, true)?;
     access(addr, total, true)?;
     let previous = read::<usize>(stub, MEMORY_LIST)?;
-    let node = addr + aligned;
-    set(node, 0, [0x4d45_4d4c_u32, stored_size, 0]); // MEML, size, reserved
-    set(node, 16, previous);
-    set(stub, MEMORY_LIST, node);
+    set(stub, MEMORY_LIST, allocation_node(addr, stored_size, previous));
     Ok(addr as *mut u8)
 }
 
@@ -246,22 +300,48 @@ pub(in super::super) unsafe fn marshal_info(callback: usize, level: u32, info: u
     Ok(())
 }
 
-struct Window {
-    cursor: usize,
-    aligned: usize,
-    next: usize,
+// A server may borrow its request buffer. The caller can describe that
+// storage with BufferEnd or with BufferStart and BufferLength alone.
+unsafe fn borrowed_bounds(stub: usize) -> Result<std::ops::Range<usize>> {
+    let [start, mut end] = read::<[usize; 2]>(stub, START)?;
+    if start == 0 {
+        return Ok(0..0);
+    }
+    if end == 0 {
+        end = start.checked_add(read::<u32>(stub, LENGTH)? as usize).ok_or(BAD)?;
+    }
+    if end < start {
+        return Err(BAD);
+    }
+    if let Some(size) = crate::heap::size(start as _) {
+        end = end.min(start.saturating_add(size));
+    }
+    Ok(start..end)
+}
+
+pub(in super::super) struct Window {
+    pub(in super::super) cursor: usize,
+    pub(in super::super) aligned: usize,
+    pub(in super::super) next: usize,
+    pub(in super::super) limit: usize,
 }
 
 // NdrGetBuffer sets BufferValid and owns the active output. On a server
 // BufferStart/End still describe borrowed input and must not authorize or
 // block access to the separately allocated reply.
-unsafe fn window(stub: usize, align: usize, len: usize, writing: bool) -> Result<Window> {
+pub(in super::super) unsafe fn window(stub: usize, align: usize, len: usize, writing: bool) -> Result<Window> {
     access(stub, BUFFER + 8, true)?;
     let cursor = read::<usize>(stub, BUFFER)?;
     let start = read::<usize>(stub, START)?;
     let end = read::<usize>(stub, END)?;
     let (start, end) = if read::<u16>(stub, FLAGS)? & BUFFER_VALID != 0 {
-        let (base, limit) = message::owned_bounds(read(stub, RPC_MSG)?)?;
+        let msg = read(stub, RPC_MSG)?;
+        let channel = read::<usize>(stub, CHANNEL)?;
+        let (base, limit) = if channel != 0 {
+            channel::bounds(stub, msg, channel)?
+        } else {
+            message::owned_bounds(stub, msg)?
+        };
         if read::<u8>(stub, IS_CLIENT)? == 0 && start != base {
             (base, limit)
         } else {
@@ -269,6 +349,12 @@ unsafe fn window(stub: usize, align: usize, len: usize, writing: bool) -> Result
             // enlarge its allocation, even when the allocator rounded up.
             (base.max(start), if end == 0 { limit } else { end.min(limit) })
         }
+    } else if writing && read::<u8>(stub, IS_CLIENT)? == 0 && read::<usize>(stub, CHANNEL)? != 0 {
+        // A server's channel supplies its reply without transferring
+        // ownership to the stub. BufferStart/End still bound the request.
+        let (base, limit) = message_bounds(stub)?;
+        let requested = base.checked_add(read::<u32>(stub, LENGTH)? as usize).ok_or(BAD)?;
+        (base, limit.min(requested))
     } else if end != 0 {
         (start, end)
     } else if start != 0 {
@@ -278,14 +364,19 @@ unsafe fn window(stub: usize, align: usize, len: usize, writing: bool) -> Result
     };
     let aligned = cursor.checked_next_multiple_of(align).ok_or(BAD)?;
     let next = aligned.checked_add(len).ok_or(BAD)?;
+    let end = if start == 0 {
+        end
+    } else {
+        crate::heap::size(start as _).map_or(end, |n| end.min(start.saturating_add(n)))
+    };
     if cursor < start || next > end {
         return Err(BAD);
     }
     access(cursor, next - cursor, writing)?;
-    Ok(Window { cursor, aligned, next })
+    Ok(Window { cursor, aligned, next, limit: end })
 }
 
-fn scalar_layout(format: u8) -> Result<(usize, usize)> {
+pub(in super::super) fn scalar_layout(format: u8) -> Result<(usize, usize)> {
     Ok(match format {
         0x01..=0x04 => (1, 1),
         0x05..=0x07 => (2, 2),

@@ -8,6 +8,13 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 mod checksum;
+pub(crate) use checksum::file_checksums;
+mod mapped;
+pub use mapped::{
+    GetImageConfigInformation, GetImageUnusedHeaderBytes, ImageLoad, ImageUnload, MapAndLoad,
+    UnMapAndLoad,
+};
+// @exports GetImageConfigInformation GetImageUnusedHeaderBytes ImageLoad ImageUnload MapAndLoad UnMapAndLoad
 pub use checksum::{CheckSumMappedFile, MapFileAndCheckSumA, MapFileAndCheckSumW};
 // @exports CheckSumMappedFile MapFileAndCheckSumA MapFileAndCheckSumW
 
@@ -21,7 +28,7 @@ pub use super::dbghelp::{
     SymGetLineFromAddr, SymGetLineFromAddr64, SymGetModuleBase, SymGetModuleBase64, SymGetModuleInfo,
     SymGetModuleInfo64, SymGetModuleInfoW, SymGetModuleInfoW64, SymGetOptions, SymGetSearchPath,
     SymGetSymFromAddr, SymGetSymFromAddr64, SymInitialize, SymLoadModule, SymLoadModule64, SymMatchFileName,
-    SymMatchString, SymSetOptions, SymSetSearchPath, SymUnloadModule, SymUnloadModule64,
+    SymMatchString, SymSetContext, SymSetOptions, SymSetSearchPath, SymUnloadModule, SymUnloadModule64,
 };
 // @exports EnumerateLoadedModules EnumerateLoadedModules64 GetTimestampForLoadedLibrary
 // @exports ImageDirectoryEntryToData ImageDirectoryEntryToDataEx ImageNtHeader ImageRvaToSection ImageRvaToVa
@@ -30,7 +37,35 @@ pub use super::dbghelp::{
 // @exports SymGetLineFromAddr64 SymGetModuleBase SymGetModuleBase64 SymGetModuleInfo SymGetModuleInfo64
 // @exports SymGetModuleInfoW SymGetModuleInfoW64 SymGetOptions SymGetSearchPath SymGetSymFromAddr
 // @exports SymGetSymFromAddr64 SymInitialize SymLoadModule SymLoadModule64 SymMatchFileName SymMatchString
-// @exports SymSetOptions SymSetSearchPath SymUnloadModule SymUnloadModule64
+// @exports SymSetContext SymSetOptions SymSetSearchPath SymUnloadModule SymUnloadModule64
+pub use super::dbghelp::{SymUnDName, SymUnDName64, UnDecorateSymbolName};
+// @exports SymUnDName SymUnDName64 UnDecorateSymbolName
+pub use super::dbghelp::{SymRegisterCallback, SymRegisterCallback64};
+// @exports SymRegisterCallback SymRegisterCallback64
+pub use super::dbghelp::{SymRegisterFunctionEntryCallback, SymRegisterFunctionEntryCallback64};
+// @exports SymRegisterFunctionEntryCallback SymRegisterFunctionEntryCallback64
+pub use super::dbghelp::{
+    FindDebugInfoFile, FindDebugInfoFileEx, FindExecutableImage, FindExecutableImageEx,
+    FindFileInPath, FindFileInSearchPath, MakeSureDirectoryPathExists, SearchTreeForFile,
+    SymFindFileInPath,
+};
+// @exports FindDebugInfoFile FindDebugInfoFileEx FindExecutableImage FindExecutableImageEx
+// @exports FindFileInPath FindFileInSearchPath MakeSureDirectoryPathExists SearchTreeForFile SymFindFileInPath
+pub use super::dbghelp::{
+    SymEnumSourceFiles, SymGetLineFromName, SymGetLineFromName64, SymGetLineNext,
+    SymGetLineNext64, SymGetLinePrev, SymGetLinePrev64,
+};
+// @exports SymEnumSourceFiles SymGetLineFromName SymGetLineFromName64
+// @exports SymGetLineNext SymGetLineNext64 SymGetLinePrev SymGetLinePrev64
+pub use super::dbghelp::{
+    SymEnumSymbols, SymEnumerateSymbols, SymEnumerateSymbols64, SymEnumerateSymbolsW,
+    SymEnumerateSymbolsW64, SymFromName, SymGetSymFromName, SymGetSymFromName64, SymGetSymNext,
+    SymGetSymNext64, SymGetSymPrev, SymGetSymPrev64,
+};
+// @exports SymEnumSymbols SymEnumerateSymbols SymEnumerateSymbols64 SymEnumerateSymbolsW SymEnumerateSymbolsW64
+// @exports SymFromName SymGetSymFromName SymGetSymFromName64 SymGetSymNext SymGetSymNext64 SymGetSymPrev SymGetSymPrev64
+pub use super::dbghelp::{SymEnumTypes, SymGetTypeFromName, SymGetTypeInfo};
+// @exports SymEnumTypes SymGetTypeFromName SymGetTypeInfo
 
 const CERT_SECTION_TYPE_ANY: u16 = 0x00FF;
 
@@ -251,7 +286,46 @@ mod tests {
         for (name, target) in [
             ("SymGetModuleInfoW", "SymGetModuleInfoW64"),
             ("StackWalk", "StackWalk64"),
+            ("SymUnDName", "SymUnDName64"),
+            ("SymUnDName64", "SymUnDName64"),
+            ("UnDecorateSymbolName", "UnDecorateSymbolName"),
+            ("SymRegisterCallback", "SymRegisterCallback64"),
+            ("SymRegisterCallback64", "SymRegisterCallback64"),
+            ("SymRegisterFunctionEntryCallback", "SymRegisterFunctionEntryCallback64"),
+            ("SymRegisterFunctionEntryCallback64", "SymRegisterFunctionEntryCallback64"),
+            ("FindDebugInfoFile", "FindDebugInfoFile"),
+            ("FindDebugInfoFileEx", "FindDebugInfoFileEx"),
+            ("FindExecutableImage", "FindExecutableImage"),
+            ("FindExecutableImageEx", "FindExecutableImageEx"),
+            ("FindFileInPath", "FindFileInPath"),
+            ("FindFileInSearchPath", "FindFileInSearchPath"),
+            ("MakeSureDirectoryPathExists", "MakeSureDirectoryPathExists"),
+            ("SearchTreeForFile", "SearchTreeForFile"),
+            ("SymFindFileInPath", "SymFindFileInPath"),
+            ("SymEnumSourceFiles", "SymEnumSourceFiles"),
+            ("SymGetLineFromName", "SymGetLineFromName64"),
+            ("SymGetLineFromName64", "SymGetLineFromName64"),
+            ("SymGetLineNext", "SymGetLineNext64"),
+            ("SymGetLineNext64", "SymGetLineNext64"),
+            ("SymGetLinePrev", "SymGetLinePrev64"),
+            ("SymGetLinePrev64", "SymGetLinePrev64"),
+            ("SymEnumSymbols", "SymEnumSymbols"),
+            ("SymEnumerateSymbols", "SymEnumerateSymbols64"),
+            ("SymEnumerateSymbols64", "SymEnumerateSymbols64"),
+            ("SymEnumerateSymbolsW", "SymEnumerateSymbolsW64"),
+            ("SymEnumerateSymbolsW64", "SymEnumerateSymbolsW64"),
+            ("SymFromName", "SymFromName"),
+            ("SymGetSymFromName", "SymGetSymFromName64"),
+            ("SymGetSymFromName64", "SymGetSymFromName64"),
+            ("SymGetSymNext", "SymGetSymNext64"),
+            ("SymGetSymNext64", "SymGetSymNext64"),
+            ("SymGetSymPrev", "SymGetSymPrev64"),
+            ("SymGetSymPrev64", "SymGetSymPrev64"),
+            ("SymEnumTypes", "SymEnumTypes"),
+            ("SymGetTypeFromName", "SymGetTypeFromName"),
+            ("SymGetTypeInfo", "SymGetTypeInfo"),
             ("SymLoadModule", "SymLoadModule64"),
+            ("SymSetContext", "SymSetContext"),
             ("SymMatchString", "SymMatchStringA"),
             ("ImageDirectoryEntryToDataEx", "ImageDirectoryEntryToDataEx"),
             ("SymEnumerateModules", "SymEnumerateModules64"),

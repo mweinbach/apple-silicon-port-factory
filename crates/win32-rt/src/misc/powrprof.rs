@@ -1,9 +1,14 @@
 //! powrprof.dll: power management, platform role, battery state, and processor power queries.
 
+mod battery;
+mod effective;
+mod policy;
+mod scheme;
+
 use crate::types::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -49,9 +54,16 @@ const POWER_INFORMATION_LEVEL_MAX: u32 = 100;
 
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
+const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
 const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+
+fn accessible<T>(pointer: *const T, write: bool) -> bool {
+    !pointer.is_null()
+        && crate::kernel32::memory::inaccessible(pointer as usize, std::mem::size_of::<T>(), write)
+            .is_none()
+}
 
 const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
 const DEVICE_NOTIFY_SERVICE_HANDLE: u32 = 1;
@@ -91,36 +103,24 @@ const GUID_POWER_SAVING_STATUS: [u8; 16] = [
     0xC0, 0x58, 0x09, 0xE0, 0x13, 0xC2, 0xCE, 0x4A, 0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5,
 ];
 
-const BATTERY_UNKNOWN_TIME: u32 = 0xFFFF_FFFF;
+use battery::BatterySnapshot;
 
-// Balanced power scheme GUID: {381b4222-f694-41f0-9685-ff5bb260df2e}
-const GUID_TYPICAL_POWER_SAVINGS: [u8; 16] = [
-    0x22, 0x42, 0x1B, 0x38, 0x94, 0xF6, 0xF0, 0x41, 0x96, 0x85, 0xFF, 0x5B, 0xB2, 0x60, 0xDF, 0x2E,
-];
+const BALANCED_SCHEME: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+const GUID_TYPICAL_POWER_SAVINGS: [u8; 16] = crate::com::guid(BALANCED_SCHEME).to_bytes();
 
-#[derive(Clone, Copy, Debug)]
-struct BatterySnapshot {
-    ac_online: bool,
-    battery_present: bool,
-    charging: bool,
-    discharging: bool,
-    max_capacity: u32,
-    remaining_capacity: u32,
-    rate: i32,
-    estimated_time: u32,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 #[allow(dead_code)]
 enum PowerNotifyKind {
+    EffectiveMode(Mutex<effective::State>),
     SuspendResume,
     Setting([u8; 16]),
 }
 
-#[derive(Clone, Debug)]
 enum PowerNotifyTarget {
     Window(usize),
-    Service,
+    // The virtual SCM resolves the current HandlerEx at dispatch time.
+    // Keeping the registration alive must not keep the service alive.
+    Service(Arc<dyn Fn() -> Option<(usize, usize)> + Send + Sync>),
     Callback { func: usize, context: usize },
 }
 
@@ -217,7 +217,7 @@ fn is_mobile_host() -> bool {
     if cfg!(target_os = "ios") {
         return true;
     }
-    host_model().starts_with("MacBook")
+    policy::lid_present() || host_model().starts_with("MacBook")
 }
 
 fn host_cpu_count() -> u32 {
@@ -246,7 +246,7 @@ fn host_cpu_mhz() -> u32 {
 
 #[cfg(target_os = "macos")]
 mod macos_power {
-    use super::{BatterySnapshot, BATTERY_UNKNOWN_TIME};
+    use super::{battery, BatterySnapshot};
     use std::ffi::{c_char, c_void, CStr};
     use std::sync::OnceLock;
 
@@ -373,62 +373,55 @@ mod macos_power {
                 return None;
             }
 
-            let count = (a.cf_array_get_count)(list);
-            if count <= 0 {
-                // Desktop Mac with no battery/UPS power sources -> AC line online, no battery.
-                (a.cf_release)(list);
-                (a.cf_release)(blob);
-                return Some(BatterySnapshot {
-                    ac_online: true,
-                    battery_present: false,
-                    charging: false,
-                    discharging: false,
-                    max_capacity: 0,
-                    remaining_capacity: 0,
-                    rate: 0,
-                    estimated_time: BATTERY_UNKNOWN_TIME,
-                });
-            }
-
-            let mut found: Option<BatterySnapshot> = None;
-            for i in 0..count {
-                let ps = (a.cf_array_get_value_at_index)(list, i);
-                if ps.is_null() {
-                    continue;
+            // Read the active provider and the source dictionaries from
+            // the same immutable IOPS snapshot, then release both objects
+            // even when required fields are missing.
+            let found = (|| {
+                let supply = battery::supply(blob)?;
+                let count = (a.cf_array_get_count)(list);
+                if count < 0 {
+                    return None;
                 }
-                let desc = (a.get_ps_desc)(blob, ps);
-                if desc.is_null() {
-                    continue;
+                let mut samples = Vec::new();
+                for i in 0..count {
+                    let ps = (a.cf_array_get_value_at_index)(list, i);
+                    if ps.is_null() {
+                        return None;
+                    }
+                    let desc = (a.get_ps_desc)(blob, ps);
+                    if desc.is_null() {
+                        return None;
+                    }
+                    if !dict_bool(a, desc, c"Is Present")? {
+                        continue;
+                    }
+                    let ups = match dict_string(a, desc, c"Type")?.as_str() {
+                        "InternalBattery" => false,
+                        "UPS" => true,
+                        _ => continue,
+                    };
+                    let state = dict_string(a, desc, c"Power Source State")?;
+                    // kIOPSOffLineValue describes a disconnected source. It
+                    // cannot contribute stale capacity or presence readings.
+                    if state == "Off Line" {
+                        continue;
+                    }
+                    let source = battery::Sample::connected(
+                        ups,
+                        &state,
+                        dict_bool(a, desc, c"Is Charging")?,
+                    )?;
+                    samples.push(battery::Sample {
+                        maximum: dict_i32(a, desc, c"Max Capacity"),
+                        remaining: dict_i32(a, desc, c"Current Capacity"),
+                        current_ma: dict_i32(a, desc, c"Current"),
+                        voltage_mv: dict_i32(a, desc, c"Voltage"),
+                        minutes: dict_i32(a, desc, c"Time to Empty"),
+                        ..source
+                    });
                 }
-                let present = dict_bool(a, desc, c"Is Present").unwrap_or(true);
-                let state = dict_string(a, desc, c"Power Source State").unwrap_or_default();
-                let ac_online = state != "Battery Power";
-                let charging = dict_bool(a, desc, c"Is Charging").unwrap_or(false);
-                let cur_cap = dict_i32(a, desc, c"Current Capacity").unwrap_or(100).max(0) as u32;
-                let max_cap = dict_i32(a, desc, c"Max Capacity").unwrap_or(100).max(0) as u32;
-                let tte_mins = dict_i32(a, desc, c"Time to Empty").unwrap_or(-1);
-                let estimated_time = if !ac_online && tte_mins > 0 {
-                    (tte_mins as u32).saturating_mul(60)
-                } else {
-                    BATTERY_UNKNOWN_TIME
-                };
-                let rate = dict_i32(a, desc, c"Current").unwrap_or(0);
-                let discharging = present && !ac_online && !charging;
-                found = Some(BatterySnapshot {
-                    ac_online,
-                    battery_present: present,
-                    charging,
-                    discharging,
-                    max_capacity: max_cap,
-                    remaining_capacity: if max_cap > 0 { cur_cap.min(max_cap) } else { cur_cap },
-                    rate,
-                    estimated_time,
-                });
-                if present {
-                    break;
-                }
-            }
-
+                BatterySnapshot::from_samples(supply, &samples)
+            })();
             (a.cf_release)(list);
             (a.cf_release)(blob);
             found
@@ -538,18 +531,6 @@ mod macos_power {
         type CfRunLoopCurFn = unsafe extern "C" fn() -> *mut c_void;
         type CfRunLoopAddSrcFn = unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void);
         type CfRunLoopRunFn = unsafe extern "C" fn();
-        type CfNotifGetLocalFn = unsafe extern "C" fn() -> *mut c_void;
-        type CfNotifAddObserverFn = unsafe extern "C" fn(
-            *mut c_void,
-            *const c_void,
-            unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, *const c_void, *const c_void),
-            *const c_void,
-            *const c_void,
-            isize,
-        );
-        type CfStrCreateFn = unsafe extern "C" fn(*const c_void, *const c_char, u32) -> *const c_void;
-        type CfReleaseFn = unsafe extern "C" fn(*const c_void);
-
         let (Some(io_reg), Some(io_allow), Some(io_port_src), Some(cf_cur), Some(cf_add), Some(cf_run)) = (
             sym_opt!(iokit, c"IORegisterForSystemPower", IoRegFn),
             sym_opt!(iokit, c"IOAllowPowerChange", IoAllowFn),
@@ -623,42 +604,25 @@ mod macos_power {
                 super::dispatch_display_power_state(on);
             }
         }
-        unsafe extern "C" fn low_power_mode_cb(
-            _center: *mut c_void,
-            _observer: *mut c_void,
-            _name: *const c_void,
-            _object: *const c_void,
-            _user_info: *const c_void,
-        ) {
-            if let Some(saving) = super::query_low_power_mode() {
-                super::dispatch_low_power_mode(saving);
-            }
-        }
         unsafe extern "C" fn ps_change_cb(_ctx: *mut c_void) {
             if let Some(snap) = query_battery() {
-                let ac_val: u32 = if snap.ac_online { 0 } else { 1 };
-                super::dispatch_power_setting_change(super::GUID_ACDC_POWER_SOURCE, &ac_val.to_le_bytes());
-                let pct: u32 = if snap.battery_present && snap.max_capacity > 0 {
-                    ((snap.remaining_capacity as u64 * 100) / snap.max_capacity as u64).min(100) as u32
-                } else {
-                    100
-                };
                 super::dispatch_power_setting_change(
-                    super::GUID_BATTERY_PERCENTAGE_REMAINING,
-                    &pct.to_le_bytes(),
+                    super::GUID_ACDC_POWER_SOURCE,
+                    &(snap.supply as u32).to_le_bytes(),
                 );
-            }
-            if let Some(saving) = super::query_low_power_mode() {
-                super::dispatch_low_power_mode(saving);
+                if let Some(pct) = snap.percentage() {
+                    super::dispatch_power_setting_change(
+                        super::GUID_BATTERY_PERCENTAGE_REMAINING,
+                        &pct.to_le_bytes(),
+                    );
+                }
             }
         }
 
-        // Seed initial display and low-power state before observing changes.
+        // Low Power Mode uses the shared Foundation observer.
+        // Seed the display state before observing screen changes.
         if let Some(on) = query_display_power_on() {
             super::seed_display_power_state(on);
-        }
-        if let Some(saving) = super::query_low_power_mode() {
-            super::seed_low_power_mode(saving);
         }
 
         let ctx = Box::into_raw(Box::new(RootCtx { root_port: 0, io_allow }));
@@ -705,30 +669,6 @@ mod macos_power {
                 let _ = reg_reconfig(cg_display_reconfig_cb, std::ptr::null_mut());
             }
         }
-        if let (Some(get_local), Some(add_obs), Some(cf_str), Some(cf_rel)) = (
-            sym_opt!(cf, c"CFNotificationCenterGetLocalCenter", CfNotifGetLocalFn),
-            sym_opt!(cf, c"CFNotificationCenterAddObserver", CfNotifAddObserverFn),
-            sym_opt!(cf, c"CFStringCreateWithCString", CfStrCreateFn),
-            sym_opt!(cf, c"CFRelease", CfReleaseFn),
-        ) {
-            let center = get_local();
-            let name = cf_str(
-                std::ptr::null(),
-                c"NSProcessInfoPowerStateDidChangeNotification".as_ptr(),
-                K_CFSTRING_ENCODING_UTF8,
-            );
-            if !center.is_null() && !name.is_null() {
-                add_obs(
-                    center,
-                    ctx as *const c_void,
-                    low_power_mode_cb,
-                    name,
-                    std::ptr::null(),
-                    4, // CFNotificationSuspensionBehaviorDeliverImmediately
-                );
-                cf_rel(name);
-            }
-        }
         if let Some(iops_src_fn) = sym_opt!(iokit, c"IOPSNotificationCreateRunLoopSource", IopsNotifySourceFn) {
             let ps_src = iops_src_fn(ps_change_cb, std::ptr::null_mut());
             if !ps_src.is_null() {
@@ -754,33 +694,13 @@ fn query_battery_state() -> Option<BatterySnapshot> {
         }
         let enabled: Bool = msg_send![dev, isBatteryMonitoringEnabled];
         if !enabled.as_bool() {
-            let _: () = msg_send![dev, setBatteryMonitoringEnabled: Bool::YES];
+            // A read-only guest query must not enable monitoring in the host app.
+            return None;
         }
         // UIDeviceBatteryState: 0 = Unknown, 1 = Unplugged, 2 = Charging, 3 = Full
         let state: isize = msg_send![dev, batteryState];
         let level: f32 = msg_send![dev, batteryLevel];
-        if state == 0 && level < 0.0 {
-            return None;
-        }
-        let max_capacity = 100u32;
-        let remaining_capacity = if level >= 0.0 && level.is_finite() {
-            (level.clamp(0.0, 1.0) * 100.0).round() as u32
-        } else {
-            100
-        };
-        let ac_online = matches!(state, 2 | 3);
-        let charging = state == 2;
-        let discharging = state == 1;
-        Some(BatterySnapshot {
-            ac_online,
-            battery_present: true,
-            charging,
-            discharging,
-            max_capacity,
-            remaining_capacity,
-            rate: 0,
-            estimated_time: BATTERY_UNKNOWN_TIME,
-        })
+        BatterySnapshot::mobile(state, level)
     }
 }
 
@@ -792,20 +712,6 @@ fn query_battery_state() -> Option<BatterySnapshot> {
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn query_battery_state() -> Option<BatterySnapshot> {
     None
-}
-
-fn fallback_battery_state() -> BatterySnapshot {
-    let mobile = is_mobile_host();
-    BatterySnapshot {
-        ac_online: true,
-        battery_present: mobile,
-        charging: false,
-        discharging: false,
-        max_capacity: if mobile { 100 } else { 0 },
-        remaining_capacity: if mobile { 100 } else { 0 },
-        rate: 0,
-        estimated_time: BATTERY_UNKNOWN_TIME,
-    }
 }
 
 pub unsafe extern "win64" fn PowerDeterminePlatformRole() -> u32 {
@@ -820,27 +726,77 @@ pub unsafe extern "win64" fn PowerDeterminePlatformRoleEx(_version: u32) -> u32 
     PowerDeterminePlatformRole()
 }
 
-pub unsafe extern "win64" fn GetPwrCapabilities(out: *mut c_void) -> u8 {
-    if out.is_null() {
-        return 0;
-    }
-    let bat = query_battery_state().unwrap_or_else(fallback_battery_state);
-    // SYSTEM_POWER_CAPABILITIES is 76 bytes on Windows x64.
-    let buf = out as *mut u8;
-    std::ptr::write_bytes(buf, 0, 76);
-    buf.add(0).write_unaligned(1); // PowerButtonPresent
-    buf.add(1).write_unaligned(1); // SleepButtonPresent
-    buf.add(2).write_unaligned(if is_mobile_host() { 1 } else { 0 }); // LidPresent
-    buf.add(3).write_unaligned(1); // SystemS1
-    buf.add(4).write_unaligned(1); // SystemS2
-    buf.add(5).write_unaligned(1); // SystemS3
-    buf.add(6).write_unaligned(1); // SystemS4
-    buf.add(7).write_unaligned(1); // SystemS5
-    buf.add(10).write_unaligned(if bat.battery_present { 1 } else { 0 }); // SystemBatteriesPresent
-    buf.add(16).write_unaligned(1); // ProcessorThrottle
-    buf.add(17).write_unaligned(5); // ProcessorMinThrottle
-    buf.add(18).write_unaligned(100); // ProcessorMaxThrottle
-    1
+pub unsafe extern "win64" fn GetPwrCapabilities(out: *mut c_void) -> BOOLEAN {
+    let status = CallNtPowerInformation(
+        SYSTEM_POWER_CAPABILITIES,
+        std::ptr::null(),
+        0,
+        out,
+        policy::CAPABILITIES_SIZE as u32,
+    );
+    crate::teb::set_last_error(crate::ntdll::RtlNtStatusToDosError(status));
+    (status == STATUS_SUCCESS) as BOOLEAN
+}
+
+pub unsafe extern "win64" fn CanUserWritePwrScheme() -> BOOLEAN {
+    policy::can_write()
+}
+
+pub unsafe extern "win64" fn GetPwrDiskSpindownRange(max: *mut u32, min: *mut u32) -> BOOLEAN {
+    policy::disk_spindown_range(max, min)
+}
+
+pub unsafe extern "win64" fn GetActivePwrScheme(out: *mut u32) -> BOOLEAN {
+    policy::GUEST.active(out)
+}
+
+pub unsafe extern "win64" fn ReadGlobalPwrPolicy(out: *mut u8) -> BOOLEAN {
+    policy::GUEST.global(out)
+}
+
+pub unsafe extern "win64" fn ReadPwrScheme(id: u32, out: *mut u8) -> BOOLEAN {
+    policy::GUEST.read(id, out)
+}
+
+pub unsafe extern "win64" fn ReadProcessorPwrScheme(id: u32, out: *mut u8) -> BOOLEAN {
+    policy::GUEST.processor(id, out)
+}
+
+pub unsafe extern "win64" fn WriteGlobalPwrPolicy(data: *const u8) -> BOOLEAN {
+    policy::GUEST.write_global(data)
+}
+
+pub unsafe extern "win64" fn WritePwrScheme(
+    id: *const u32,
+    name: *const u16,
+    description: *const u16,
+    data: *const u8,
+) -> BOOLEAN {
+    policy::GUEST.write(id, name, description, data)
+}
+
+pub unsafe extern "win64" fn WriteProcessorPwrScheme(id: u32, data: *const u8) -> BOOLEAN {
+    policy::GUEST.write_processor(id, data)
+}
+
+pub unsafe extern "win64" fn GetCurrentPowerPolicies(global: *mut u8, policy: *mut u8) -> BOOLEAN {
+    policy::GUEST.current(global, policy)
+}
+
+pub unsafe extern "win64" fn EnumPwrSchemes(callback: usize, context: isize) -> BOOLEAN {
+    policy::GUEST.enumerate(callback, context)
+}
+
+pub unsafe extern "win64" fn IsPwrHibernateAllowed() -> BOOLEAN {
+    policy::PowerStates::current().can_hibernate() as BOOLEAN
+}
+
+pub unsafe extern "win64" fn IsPwrShutdownAllowed() -> BOOLEAN {
+    policy::PowerStates::current().can_shutdown() as BOOLEAN
+}
+
+pub unsafe extern "win64" fn IsPwrSuspendAllowed() -> BOOLEAN {
+    policy::PowerStates::current().can_suspend() as BOOLEAN
 }
 
 /// Convert a Unix-epoch calendar `(tv_sec, tv_usec)` timestamp into the current
@@ -965,33 +921,17 @@ pub unsafe extern "win64" fn CallNtPowerInformation(
             );
             STATUS_NOT_IMPLEMENTED
         }
-        SYSTEM_POWER_CAPABILITIES => {
-            if out_buf.is_null() || out_len < 76 {
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-            GetPwrCapabilities(out_buf);
-            STATUS_SUCCESS
-        }
+        SYSTEM_POWER_CAPABILITIES => battery::write_snapshot(
+            "SystemPowerCapabilities",
+            out_buf,
+            out_len,
+            query_battery_state,
+            |snapshot| {
+                policy::PowerStates::current().capabilities(policy::lid_present(), snapshot.batteries)
+            },
+        ),
         SYSTEM_BATTERY_STATE => {
-            // SYSTEM_BATTERY_STATE is 32 bytes on Windows x64.
-            if out_buf.is_null() || out_len < 32 {
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-            let snap = query_battery_state().unwrap_or_else(fallback_battery_state);
-            let buf = out_buf as *mut u8;
-            std::ptr::write_bytes(buf, 0, 32);
-            buf.add(0).write_unaligned(snap.ac_online as u8);
-            buf.add(1).write_unaligned(snap.battery_present as u8);
-            buf.add(2).write_unaligned(snap.charging as u8);
-            buf.add(3).write_unaligned(snap.discharging as u8);
-            buf.add(7).write_unaligned(if snap.battery_present { 1 } else { 0 }); // Tag
-            (buf.add(8) as *mut u32).write_unaligned(snap.max_capacity);
-            (buf.add(12) as *mut u32).write_unaligned(snap.remaining_capacity);
-            (buf.add(16) as *mut u32).write_unaligned(snap.rate as u32);
-            (buf.add(20) as *mut u32).write_unaligned(snap.estimated_time);
-            (buf.add(24) as *mut u32).write_unaligned(snap.max_capacity / 10); // DefaultAlert1
-            (buf.add(28) as *mut u32).write_unaligned(snap.max_capacity / 5); // DefaultAlert2
-            STATUS_SUCCESS
+            battery::write_state(out_buf, out_len, query_battery_state)
         }
         PROCESSOR_INFORMATION => {
             // PROCESSOR_POWER_INFORMATION: 6 x u32 = 24 bytes per logical processor.
@@ -1098,11 +1038,14 @@ pub unsafe extern "win64" fn CallNtPowerInformation(
 }
 
 pub unsafe extern "win64" fn PowerGetActiveScheme(
-    _user_root_power_key: *mut c_void,
+    user_root_power_key: *mut c_void,
     active_policy_guid: *mut *mut c_void,
 ) -> u32 {
-    if active_policy_guid.is_null() {
+    if !user_root_power_key.is_null() || active_policy_guid.is_null() {
         return err::ERROR_INVALID_PARAMETER;
+    }
+    if !accessible(active_policy_guid, true) {
+        return err::ERROR_NOACCESS;
     }
     let mem = crate::kernel32::memory::LocalAlloc(0, 16) as *mut u8;
     if mem.is_null() {
@@ -1113,30 +1056,80 @@ pub unsafe extern "win64" fn PowerGetActiveScheme(
     0 // ERROR_SUCCESS
 }
 
-pub unsafe extern "win64" fn PowerReadACValueIndex(
-    _root_power_key: *mut c_void,
-    _scheme_guid: *const c_void,
-    _subgroup_guid: *const c_void,
-    _setting_guid: *const c_void,
-    ac_value_index: *mut u32,
+pub unsafe extern "win64" fn PowerEnumerate(
+    root: HANDLE,
+    scheme: *const c_void,
+    subgroup: *const c_void,
+    accessor: u32,
+    index: u32,
+    buf: *mut u8,
+    size: *mut u32,
 ) -> u32 {
-    if !ac_value_index.is_null() {
-        std::ptr::write_unaligned(ac_value_index, 0);
-    }
-    err::ERROR_FILE_NOT_FOUND
+    scheme::enumerate(root, scheme, subgroup, accessor, index, buf, size)
+}
+
+pub unsafe extern "win64" fn PowerReadACValueIndex(
+    root: HANDLE,
+    scheme: *const c_void,
+    subgroup: *const c_void,
+    setting: *const c_void,
+    out: *mut u32,
+) -> u32 {
+    scheme::index(scheme::Source::Ac, root, scheme, subgroup, setting, out)
 }
 
 pub unsafe extern "win64" fn PowerReadDCValueIndex(
-    _root_power_key: *mut c_void,
-    _scheme_guid: *const c_void,
-    _subgroup_guid: *const c_void,
-    _setting_guid: *const c_void,
-    dc_value_index: *mut u32,
+    root: HANDLE,
+    scheme: *const c_void,
+    subgroup: *const c_void,
+    setting: *const c_void,
+    out: *mut u32,
 ) -> u32 {
-    if !dc_value_index.is_null() {
-        std::ptr::write_unaligned(dc_value_index, 0);
-    }
-    err::ERROR_FILE_NOT_FOUND
+    scheme::index(scheme::Source::Dc, root, scheme, subgroup, setting, out)
+}
+
+pub unsafe extern "win64" fn PowerWriteACValueIndex(
+    root: HANDLE,
+    scheme: *const c_void,
+    subgroup: *const c_void,
+    setting: *const c_void,
+    value: u32,
+) -> u32 {
+    scheme::write_index(&policy::GUEST, scheme::Source::Ac, root, scheme, subgroup, setting, value)
+}
+
+pub unsafe extern "win64" fn PowerWriteDCValueIndex(
+    root: HANDLE,
+    scheme: *const c_void,
+    subgroup: *const c_void,
+    setting: *const c_void,
+    value: u32,
+) -> u32 {
+    scheme::write_index(&policy::GUEST, scheme::Source::Dc, root, scheme, subgroup, setting, value)
+}
+
+pub unsafe extern "win64" fn PowerReadACValue(
+    root: HANDLE,
+    scheme: *const c_void,
+    subgroup: *const c_void,
+    setting: *const c_void,
+    ty: *mut u32,
+    buf: *mut u8,
+    size: *mut u32,
+) -> u32 {
+    scheme::value(scheme::Source::Ac, root, scheme, subgroup, setting, ty, buf, size)
+}
+
+pub unsafe extern "win64" fn PowerReadDCValue(
+    root: HANDLE,
+    scheme: *const c_void,
+    subgroup: *const c_void,
+    setting: *const c_void,
+    ty: *mut u32,
+    buf: *mut u8,
+    size: *mut u32,
+) -> u32 {
+    scheme::value(scheme::Source::Dc, root, scheme, subgroup, setting, ty, buf, size)
 }
 
 unsafe fn parse_notify_target(flags: u32, recipient: HANDLE) -> Result<PowerNotifyTarget, u32> {
@@ -1145,9 +1138,14 @@ unsafe fn parse_notify_target(flags: u32, recipient: HANDLE) -> Result<PowerNoti
     }
     match flags {
         DEVICE_NOTIFY_WINDOW_HANDLE => Ok(PowerNotifyTarget::Window(recipient as usize)),
-        DEVICE_NOTIFY_SERVICE_HANDLE => Ok(PowerNotifyTarget::Service),
+        DEVICE_NOTIFY_SERVICE_HANDLE => {
+            crate::advapi32::power_event_handler(recipient).map(PowerNotifyTarget::Service)
+        }
         DEVICE_NOTIFY_CALLBACK => {
             // DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS: { PDEVICE_NOTIFY_CALLBACK_ROUTINE Callback; PVOID Context; }
+            if !accessible(recipient.cast::<[usize; 2]>(), false) {
+                return Err(err::ERROR_NOACCESS);
+            }
             let p = recipient as *const usize;
             let func = std::ptr::read_unaligned(p);
             let context = std::ptr::read_unaligned(p.add(1));
@@ -1183,8 +1181,13 @@ fn query_display_power_on() -> Option<bool> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+fn low_power_mode() -> bool {
+    objc2_foundation::NSProcessInfo::processInfo().isLowPowerModeEnabled()
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn query_low_power_mode() -> Option<bool> {
-    Some(objc2_foundation::NSProcessInfo::processInfo().isLowPowerModeEnabled())
+    Some(low_power_mode())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -1195,7 +1198,7 @@ fn query_low_power_mode() -> Option<bool> {
 // 2 = unknown, 0 = off/disabled, 1 = on/enabled
 #[cfg(any(target_os = "macos", test))]
 static LAST_DISPLAY_POWER_STATE: AtomicU8 = AtomicU8::new(2);
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 static LAST_LOW_POWER_MODE: AtomicU8 = AtomicU8::new(2);
 
 #[cfg(any(target_os = "macos", test))]
@@ -1204,7 +1207,7 @@ fn seed_display_power_state(on: bool) {
     let _ = LAST_DISPLAY_POWER_STATE.compare_exchange(2, val, Ordering::AcqRel, Ordering::Acquire);
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn seed_low_power_mode(saving: bool) {
     let val = if saving { 1u8 } else { 0u8 };
     let _ = LAST_LOW_POWER_MODE.compare_exchange(2, val, Ordering::AcqRel, Ordering::Acquire);
@@ -1221,28 +1224,47 @@ pub(crate) fn dispatch_display_power_state(on: bool) {
     dispatch_power_setting_change(GUID_MONITOR_POWER_ON, &payload);
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) fn dispatch_low_power_mode(saving: bool) {
-    let val = if saving { 1u8 } else { 0u8 };
-    if LAST_LOW_POWER_MODE.swap(val, Ordering::AcqRel) == val {
+    // The same observation feeds effective-mode callbacks and power-setting
+    // recipients. A nested observation from either callback must follow
+    // the original event on both channels, without holding a guest lock.
+    use std::collections::VecDeque;
+    struct Pending {
+        delivering: bool,
+        values: VecDeque<bool>,
+    }
+    static CHANGES: Mutex<Pending> = Mutex::new(Pending {
+        delivering: false,
+        values: VecDeque::new(),
+    });
+    let mut changes = CHANGES.lock().unwrap();
+    if changes.values.back() != Some(&saving) {
+        changes.values.push_back(saving);
+    }
+    if changes.delivering {
         return;
     }
-    let payload = (val as u32).to_le_bytes();
-    dispatch_power_setting_change(GUID_POWER_SAVING_STATUS, &payload);
+    changes.delivering = true;
+    while let Some(saving) = changes.values.pop_front() {
+        drop(changes);
+        effective::changed(saving);
+        let val = u8::from(saving);
+        if LAST_LOW_POWER_MODE.swap(val, Ordering::AcqRel) != val {
+            let payload = u32::from(val).to_le_bytes();
+            dispatch_power_setting_change(GUID_POWER_SAVING_STATUS, &payload);
+        }
+        changes = CHANGES.lock().unwrap();
+    }
+    changes.delivering = false;
 }
 
 fn current_power_setting_value(guid: [u8; 16]) -> Option<Vec<u8>> {
     if guid == GUID_ACDC_POWER_SOURCE {
-        let snap = query_battery_state().unwrap_or_else(fallback_battery_state);
-        let v: u32 = if snap.ac_online { 0 } else { 1 };
-        Some(v.to_le_bytes().to_vec())
+        let source = query_battery_state()?.supply as u32;
+        Some(source.to_le_bytes().to_vec())
     } else if guid == GUID_BATTERY_PERCENTAGE_REMAINING {
-        let snap = query_battery_state().unwrap_or_else(fallback_battery_state);
-        let pct: u32 = if snap.battery_present && snap.max_capacity > 0 {
-            ((snap.remaining_capacity as u64 * 100) / snap.max_capacity as u64).min(100) as u32
-        } else {
-            100
-        };
+        let pct = query_battery_state()?.percentage()?;
         Some(pct.to_le_bytes().to_vec())
     } else if guid == GUID_POWERSCHEME_PERSONALITY {
         Some(GUID_TYPICAL_POWER_SAVINGS.to_vec())
@@ -1254,7 +1276,7 @@ fn current_power_setting_value(guid: [u8; 16]) -> Option<Vec<u8>> {
         Some(v.to_le_bytes().to_vec())
     } else if guid == GUID_POWER_SAVING_STATUS {
         let saving = query_low_power_mode()?;
-        #[cfg(any(target_os = "macos", test))]
+        #[cfg(any(target_os = "macos", target_os = "ios", test))]
         seed_low_power_mode(saving);
         let v: u32 = if saving { 1 } else { 0 };
         Some(v.to_le_bytes().to_vec())
@@ -1312,7 +1334,29 @@ unsafe fn deliver_to_entry(entry: &Arc<PowerNotification>, pbt_type: u32, settin
                 });
             }
         }
-        PowerNotifyTarget::Service => {}
+        PowerNotifyTarget::Service(ref resolve) => {
+            // winsvc.h LPHANDLER_FUNCTION_EX: control, event type,
+            // POWERBROADCAST_SETTING pointer, then the service's context.
+            const SERVICE_CONTROL_POWEREVENT: u64 = 0x0d;
+            let Some(_guard) = entry.try_begin_delivery() else {
+                return;
+            };
+            let Some((handler, context)) = resolve() else {
+                return;
+            };
+            let _ = crate::teb::current();
+            let _ = crate::call_guest8(
+                handler,
+                SERVICE_CONTROL_POWEREVENT,
+                pbt_type as u64,
+                setting_buf.map_or(0, |bytes| bytes.as_ptr() as u64),
+                context as u64,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
     }
 }
 
@@ -1330,7 +1374,7 @@ pub(crate) fn dispatch_suspend_resume_event(pbt_type: u32) {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) fn dispatch_power_setting_change(guid: [u8; 16], data: &[u8]) {
     let entries: Vec<Arc<PowerNotification>> = {
         let map = notifications().lock().unwrap();
@@ -1348,26 +1392,52 @@ pub(crate) fn dispatch_power_setting_change(guid: [u8; 16], data: &[u8]) {
     }
 }
 
+pub unsafe extern "win64" fn PowerRegisterForEffectivePowerModeNotifications(
+    version: u32,
+    callback: usize,
+    context: *const c_void,
+    handle: *mut HANDLE,
+) -> HRESULT {
+    effective::register(version, callback, context, handle, || {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if effective::ensure_observer() {
+            return Some(low_power_mode);
+        }
+        None
+    })
+}
+
+pub unsafe extern "win64" fn PowerUnregisterFromEffectivePowerModeNotifications(
+    handle: HANDLE,
+) -> HRESULT {
+    effective::unregister(handle)
+}
+
 pub unsafe extern "win64" fn PowerRegisterSuspendResumeNotification(
     flags: u32,
     recipient: HANDLE,
     registration_handle: *mut *mut c_void,
 ) -> u32 {
-    if registration_handle.is_null() {
+    // SERVICE_HANDLE is specific to the power-setting API. Services receive
+    // ordinary suspend/resume events through their service control handler.
+    if registration_handle.is_null() || flags == DEVICE_NOTIFY_SERVICE_HANDLE {
         return err::ERROR_INVALID_PARAMETER;
+    }
+    if !accessible(registration_handle, true) {
+        return err::ERROR_NOACCESS;
     }
     let target = match parse_notify_target(flags, recipient) {
         Ok(t) => t,
         Err(e) => return e,
     };
     let handle = NEXT_NOTIFY_HANDLE.fetch_add(4, Ordering::Relaxed);
-    notifications().lock().unwrap().insert(
-        handle,
-        PowerNotification::new(PowerNotifyKind::SuspendResume, target),
-    );
+    {
+        let mut registrations = notifications().lock().unwrap();
+        registration_handle.write_unaligned(handle as *mut c_void);
+        registrations.insert(handle, PowerNotification::new(PowerNotifyKind::SuspendResume, target));
+    }
     #[cfg(target_os = "macos")]
     macos_power::ensure_power_monitor_started();
-    std::ptr::write_unaligned(registration_handle, handle as *mut c_void);
     0 // ERROR_SUCCESS
 }
 
@@ -1398,28 +1468,14 @@ pub unsafe extern "win64" fn PowerUnregisterSuspendResumeNotification(
 }
 
 pub unsafe extern "win64" fn PowerReadFriendlyName(
-    _root_power_key: *mut c_void,
-    _scheme_guid: *const c_void,
-    _subgroup_guid: *const c_void,
-    _setting_guid: *const c_void,
+    root: HANDLE,
+    scheme: *const c_void,
+    subgroup: *const c_void,
+    setting: *const c_void,
     buf: *mut u8,
-    buf_size: *mut u32,
+    size: *mut u32,
 ) -> u32 {
-    if buf_size.is_null() {
-        return err::ERROR_INVALID_PARAMETER;
-    }
-    let name: Vec<u16> = "Balanced\0".encode_utf16().collect();
-    let need = (name.len() * 2) as u32;
-    let cap = std::ptr::read_unaligned(buf_size);
-    std::ptr::write_unaligned(buf_size, need);
-    if buf.is_null() {
-        return 0;
-    }
-    if cap < need {
-        return err::ERROR_MORE_DATA;
-    }
-    std::ptr::copy_nonoverlapping(name.as_ptr() as *const u8, buf, need as usize);
-    0
+    scheme::friendly_name(root, scheme, subgroup, setting, buf, size)
 }
 
 pub unsafe extern "win64" fn PowerSettingRegisterNotification(
@@ -1431,18 +1487,27 @@ pub unsafe extern "win64" fn PowerSettingRegisterNotification(
     if setting_guid.is_null() || registration_handle.is_null() {
         return err::ERROR_INVALID_PARAMETER;
     }
+    if !accessible(setting_guid.cast::<[u8; 16]>(), false) || !accessible(registration_handle, true) {
+        return err::ERROR_NOACCESS;
+    }
     let target = match parse_notify_target(flags, recipient) {
         Ok(t) => t,
         Err(e) => return e,
     };
     let mut guid = [0u8; 16];
     std::ptr::copy_nonoverlapping(setting_guid as *const u8, guid.as_mut_ptr(), 16);
+    if guid == GUID_POWER_SAVING_STATUS && !cfg!(test) && !effective::ensure_observer() {
+        return err::ERROR_NOT_SUPPORTED;
+    }
     let handle = NEXT_NOTIFY_HANDLE.fetch_add(4, Ordering::Relaxed);
     let entry = PowerNotification::new(PowerNotifyKind::Setting(guid), target);
-    notifications().lock().unwrap().insert(handle, Arc::clone(&entry));
+    {
+        let mut registrations = notifications().lock().unwrap();
+        registration_handle.write_unaligned(handle as *mut c_void);
+        registrations.insert(handle, Arc::clone(&entry));
+    }
     #[cfg(target_os = "macos")]
     macos_power::ensure_power_monitor_started();
-    std::ptr::write_unaligned(registration_handle, handle as *mut c_void);
 
     // Windows immediately delivers the initial value of the registered power setting.
     if let Some(val) = current_power_setting_value(guid) {
@@ -1482,6 +1547,8 @@ pub unsafe extern "win64" fn PowerSettingUnregisterNotification(
 mod tests {
     use super::*;
 
+    mod service;
+
     #[test]
     fn platform_role_and_processor_power_info() {
         unsafe {
@@ -1502,6 +1569,11 @@ mod tests {
             assert!(max_mhz > 0);
 
             let mut guid_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                PowerGetActiveScheme(INVALID_HANDLE_VALUE, &mut guid_ptr),
+                err::ERROR_INVALID_PARAMETER
+            );
+            assert!(guid_ptr.is_null());
             assert_eq!(PowerGetActiveScheme(std::ptr::null_mut(), &mut guid_ptr), 0);
             assert!(!guid_ptr.is_null());
             let got = std::slice::from_raw_parts(guid_ptr as *const u8, 16);
@@ -1941,7 +2013,7 @@ mod tests {
                 assert_eq!(evs.len(), 1);
                 assert_eq!(evs[0].0, 0xCAFE_BABE);
                 assert_eq!(evs[0].1, PBT_POWERSETTINGCHANGE);
-                assert!(matches!(evs[0].2, Some(0) | Some(1)));
+                assert!(matches!(evs[0].2, Some(0..=2))); // PoAc, PoDc or PoHot
             }
 
             // Dispatch a battery percentage setting change and suspend/resume event.
@@ -2066,7 +2138,7 @@ mod tests {
                 assert_eq!(*guid, GUID_ACDC_POWER_SOURCE);
                 assert_eq!(data.len(), 4);
                 let val = u32::from_le_bytes(data[..4].try_into().unwrap());
-                assert!(val == 0 || val == 1, "unexpected initial AC/DC value {val:#x}");
+                assert!(val <= 2, "unexpected initial power source value {val:#x}");
             }
 
             // 2. Dispatch a subsequent change from another thread (mirrors IOKit callback thread).

@@ -134,7 +134,7 @@ fn vec2_len(v: D3DXVECTOR2) -> f32 {
 }
 
 #[inline]
-fn vec3_dot(a: D3DXVECTOR3, b: D3DXVECTOR3) -> f32 {
+pub(super) fn vec3_dot(a: D3DXVECTOR3, b: D3DXVECTOR3) -> f32 {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
 
@@ -144,17 +144,17 @@ fn vec3_len_sq(v: D3DXVECTOR3) -> f32 {
 }
 
 #[inline]
-fn vec3_len(v: D3DXVECTOR3) -> f32 {
+pub(super) fn vec3_len(v: D3DXVECTOR3) -> f32 {
     vec3_len_sq(v).sqrt()
 }
 
 #[inline]
-fn vec3_sub(a: D3DXVECTOR3, b: D3DXVECTOR3) -> D3DXVECTOR3 {
+pub(super) fn vec3_sub(a: D3DXVECTOR3, b: D3DXVECTOR3) -> D3DXVECTOR3 {
     D3DXVECTOR3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
 }
 
 #[inline]
-fn vec3_cross(a: D3DXVECTOR3, b: D3DXVECTOR3) -> D3DXVECTOR3 {
+pub(super) fn vec3_cross(a: D3DXVECTOR3, b: D3DXVECTOR3) -> D3DXVECTOR3 {
     D3DXVECTOR3 {
         x: a.y * b.z - a.z * b.y,
         y: a.z * b.x - a.x * b.z,
@@ -163,7 +163,7 @@ fn vec3_cross(a: D3DXVECTOR3, b: D3DXVECTOR3) -> D3DXVECTOR3 {
 }
 
 #[inline]
-fn vec3_normalize_val(v: D3DXVECTOR3) -> D3DXVECTOR3 {
+pub(super) fn vec3_normalize_val(v: D3DXVECTOR3) -> D3DXVECTOR3 {
     let norm = vec3_len(v);
     if norm == 0.0 {
         D3DXVECTOR3 { x: 0.0, y: 0.0, z: 0.0 }

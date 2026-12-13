@@ -194,7 +194,7 @@ impl<'a> ParsedDxbc<'a> {
 
     // The blob APIs use vkd3d_shader_parse_dxbc with checksum checking enabled.
     // Keep this separate from reflection, which also inspects unsigned input.
-    fn parse_signed(bytes: &'a [u8]) -> Option<Self> {
+    pub(super) fn parse_signed(bytes: &'a [u8]) -> Option<Self> {
         let parsed = Self::parse(bytes)?;
         if parsed.version != 1u32.to_le_bytes()
             || le_u32(bytes, 24)? as usize != bytes.len()

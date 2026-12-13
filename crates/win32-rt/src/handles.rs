@@ -39,8 +39,20 @@ pub trait KObject: Any + Send + Sync {
     fn waitable(&self) -> Option<&dyn Waitable> {
         None
     }
+    /// Error when waitable() is absent. A per-handle access grant can
+    /// distinguish missing SYNCHRONIZE from an intrinsically invalid wait.
+    fn wait_error(&self) -> u32 {
+        err::ERROR_INVALID_HANDLE
+    }
     /// Called when a handle table entry referencing this object is opened (created or duplicated).
     fn on_handle_open(&self) {}
+    /// Whether this particular handle may be closed, e.g. a desktop can
+    /// reject its selected handle while permitting a duplicate. Called
+    /// under the table write lock. Must not block, acquire the table or
+    /// invoke guest code.
+    fn can_close(&self, _handle: HANDLE) -> bool {
+        true
+    }
     /// Called after a handle table entry referencing this object is closed (outside the handle table lock).
     fn on_handle_close(&self) {}
     /// True while at least one handle table entry references this object.
@@ -1261,6 +1273,11 @@ pub fn close(h: HANDLE) -> bool {
             if (cur & SLOT_LIVE) == 0 || (cur & HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0 {
                 return false;
             }
+            // The table write lock excludes insertions and removals. Fast
+            // readers can still hold shared references to the object.
+            if unsafe { (*slot.obj.get()).as_ref() }.is_some_and(|obj| !obj.can_close(h)) {
+                return false;
+            }
             slot.state.store(0, Ordering::Release);
             // Pair with reader's `pinned.store(hv); fence(SeqCst); slot.state.load(Acquire)`.
             std::sync::atomic::fence(Ordering::SeqCst);
@@ -1275,6 +1292,9 @@ pub fn close(h: HANDLE) -> bool {
                 .get(&hv)
                 .is_some_and(|&f| (f & HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0)
             {
+                return false;
+            }
+            if t.map.get(&hv).is_some_and(|obj| !obj.can_close(h)) {
                 return false;
             }
             let r = t.map.remove(&hv);
@@ -1443,7 +1463,7 @@ pub fn wait_for_duration(
     for o in objs {
         if o.waitable().is_none() {
             log::warn!("wait on non-waitable object type {}", o.type_name());
-            return WaitResult::Failed(err::ERROR_INVALID_HANDLE);
+            return WaitResult::Failed(o.wait_error());
         }
     }
     if objs.len() == 1 && !wait_all && !alertable {
@@ -2548,6 +2568,19 @@ impl Event {
     /// for auto-reset) and leave the event non-signaled.
     pub fn pulse(&self) {
         self.signaled.store(false, Ordering::Release);
+        self.notify_pulse();
+    }
+
+    /// Preserve the pre-pulse state for the native event API. Its transition
+    /// to nonsignaled must be a single operation with respect to SetEvent.
+    pub(crate) fn pulse_returning_prev(&self) -> bool {
+        let previous = self.signaled.swap(false, Ordering::AcqRel);
+        self.notify_pulse();
+        previous
+    }
+
+    #[inline]
+    fn notify_pulse(&self) {
         std::sync::atomic::fence(Ordering::SeqCst);
         let wake = wait_trace::enabled().then(|| {
             wait_trace::record_signal_and_stamp(
@@ -2741,11 +2774,17 @@ impl Waitable for MutexObj {
 
 impl MutexObj {
     pub fn release(&self, tid: u32) -> bool {
+        self.release_returning_depth(tid).is_some()
+    }
+
+    /// Read the previous recursion depth under the same guard as release.
+    pub(crate) fn release_returning_depth(&self, tid: u32) -> Option<u32> {
         let g = wait_lock();
         let s = self.state.get(&g);
-        if s.0 != tid {
-            return false;
+        if s.0 != tid || s.1 == 0 {
+            return None;
         }
+        let previous = s.1;
         s.1 -= 1;
         if s.1 == 0 {
             s.0 = 0;
@@ -2763,7 +2802,7 @@ impl MutexObj {
             });
             notify_object_key_with_wake(obj_key(self), 1, wake.as_ref());
         }
-        true
+        Some(previous)
     }
 }
 
@@ -2875,6 +2914,11 @@ impl Semaphore {
     #[inline(always)]
     fn available_count(&self, order: Ordering) -> u32 {
         self.state.load(order) as u32
+    }
+
+    /// Read the actual count, excluding units reserved by wait-all.
+    pub(crate) fn current_count(&self) -> i32 {
+        self.available_count(Ordering::Acquire) as i32
     }
 
     /// Take one unit if available (no lock, single CAS).
@@ -3623,6 +3667,28 @@ mod tests {
         assert!(close(h));
         assert!(!close(h));
         assert!(get(h).is_none(), "closed WaitableTimer must not be returned from HCACHE");
+    }
+
+    #[test]
+    fn object_close_veto_is_per_handle_and_leaves_flags_alone() {
+        struct Selected(AtomicUsize);
+        impl KObject for Selected {
+            fn type_name(&self) -> &'static str { "Selected" }
+            fn as_any(&self) -> &dyn Any { self }
+            fn can_close(&self, handle: HANDLE) -> bool {
+                self.0.load(Ordering::Acquire) != handle as usize
+            }
+        }
+        let object = Arc::new(Selected(AtomicUsize::new(0)));
+        let handle = insert(object.clone());
+        let copy = duplicate(handle).unwrap();
+        object.0.store(handle as usize, Ordering::Release);
+        assert!(!close(handle));
+        assert_eq!(get_flags(handle), Some(0));
+        assert!(get(handle).is_some());
+        assert!(close(copy));
+        object.0.store(0, Ordering::Release);
+        assert!(close(handle));
     }
 
     #[test]

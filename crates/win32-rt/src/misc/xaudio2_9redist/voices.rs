@@ -7,7 +7,7 @@ use super::mixer::{
     QueuedSourceBuffer, SourceVoice, SourceVoiceState, SubmixVoice, SubmixVoiceState, VoiceFilter,
     VoiceHeader, VoiceKind, VoiceSend, XAudio2Buffer, XAudio2Engine, XAudio2FilterParameters,
     XAudio2PerformanceData, XAudio2VoiceDetails, XAudio2VoiceSends, XAudio2VoiceState,
-    E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_IXAUDIO2, IID_IXAUDIO2_7, S_OK,
+    E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_IXAUDIO2, IID_IXAUDIO2_7, IID_IXAUDIO2_8, S_OK,
     XAUDIO2_DEFAULT_FREQ_RATIO, XAUDIO2_END_OF_STREAM, XAUDIO2_E_INVALID_CALL,
     XAUDIO2_LOOP_INFINITE, XAUDIO2_MAX_AUDIO_CHANNELS, XAUDIO2_MAX_FREQ_RATIO,
     XAUDIO2_MAX_QUEUED_BUFFERS,
@@ -164,7 +164,12 @@ pub(super) unsafe extern "win64" fn xa2_query_interface(
     let Some(iid) = GUID::read(riid) else {
         return E_POINTER;
     };
-    if iid == IID_IUnknown || iid == IID_IXAUDIO2 || iid == IID_IXAUDIO2_7 {
+    let supported = match (*this).version {
+        super::EngineVersion::V28 => iid == IID_IXAUDIO2_8,
+        super::EngineVersion::V29 => iid == IID_IXAUDIO2,
+        super::EngineVersion::Redist => iid == IID_IXAUDIO2 || iid == IID_IXAUDIO2_7,
+    };
+    if iid == IID_IUnknown || supported {
         (*this).refs.fetch_add(1, Ordering::AcqRel);
         wr(ppv, this as *mut c_void);
         return S_OK;

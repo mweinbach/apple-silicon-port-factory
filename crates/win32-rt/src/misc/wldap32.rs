@@ -15,14 +15,73 @@ use std::ptr;
 use std::time::Duration;
 
 mod ber;
+mod codec;
+mod compare;
+mod controls;
 mod dn;
+mod entries;
+mod lifecycle;
+mod options;
+mod pages;
+mod results;
+mod search;
+mod state;
+mod wire;
+
+pub use codec::LdapTimeval;
+use codec::*;
+pub use compare::*;
+// @exports ldap_compareA ldap_compareW ldap_compare_extA ldap_compare_extW ldap_compare_ext_sA
+// @exports ldap_compare_ext_sW ldap_compare_sA ldap_compare_sW
+pub use controls::*;
+// @exports ldap_create_page_controlA ldap_create_page_controlW ldap_create_sort_controlA
+// @exports ldap_create_sort_controlW ldap_create_vlv_controlA ldap_create_vlv_controlW
+// @exports ldap_encode_sort_controlA ldap_encode_sort_controlW ldap_parse_page_controlA
+// @exports ldap_parse_page_controlW ldap_parse_sort_controlA ldap_parse_sort_controlW
+// @exports ldap_parse_vlv_controlA ldap_parse_vlv_controlW
+pub use entries::*;
+// @exports ldap_count_entries ldap_first_attributeA ldap_first_attributeW ldap_get_dnA
+// @exports ldap_get_dnW ldap_get_valuesA ldap_get_valuesW ldap_get_values_lenA
+// @exports ldap_get_values_lenW ldap_next_attributeA ldap_next_attributeW
+pub use lifecycle::*;
+// @exports ldap_cleanup ldap_startup
+pub use options::*;
+// @exports ldap_get_optionA ldap_get_optionW ldap_perror ldap_set_optionA ldap_set_optionW
+pub use pages::*;
+// @exports ldap_get_next_page ldap_get_next_page_s ldap_get_paged_count ldap_search_abandon_page
+// @exports ldap_search_init_pageA ldap_search_init_pageW
+pub use results::*;
+// @exports ldap_conn_from_msg ldap_count_references ldap_first_reference ldap_next_reference
+// @exports ldap_parse_extended_resultA ldap_parse_extended_resultW ldap_parse_referenceA
+// @exports ldap_parse_referenceW ldap_parse_resultA ldap_parse_resultW ldap_result2error
+pub use search::*;
+// @exports ldap_searchA ldap_searchW ldap_search_extA ldap_search_extW ldap_search_ext_sA
+// @exports ldap_search_ext_sW ldap_search_sA ldap_search_sW ldap_search_stA ldap_search_stW
+pub use state::*;
+// @exports cldap_openA cldap_openW ldap_first_entry ldap_initA ldap_initW ldap_msgfree
+// @exports ldap_next_entry ldap_openA ldap_openW ldap_sslinitA ldap_sslinitW ldap_unbind
+// @exports ldap_unbind_s
+pub use wire::*;
+// @exports ldap_abandon ldap_connect ldap_result
 
 // The unsuffixed Wine exports and their A forms occupy distinct ordinals
 // but share one implementation address, including the legacy low slots.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export {
+        name: "cldap_open",
+        ptr: crate::Ptr(cldap_openA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_compare",
+        ptr: crate::Ptr(ldap_compareA as *const ()),
+    },
+    crate::Export {
         name: "ldap_err2string",
         ptr: crate::Ptr(ldap_err2stringA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_open",
+        ptr: crate::Ptr(ldap_openA as *const ()),
     },
     crate::Export {
         name: "ldap_get_dn",
@@ -41,6 +100,10 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         ptr: crate::Ptr(ldap_next_attributeA as *const ()),
     },
     crate::Export {
+        name: "ldap_get_values",
+        ptr: crate::Ptr(ldap_get_valuesA as *const ()),
+    },
+    crate::Export {
         name: "ldap_get_values_len",
         ptr: crate::Ptr(ldap_get_values_lenA as *const ()),
     },
@@ -57,12 +120,32 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         ptr: crate::Ptr(ldap_explode_dnA as *const ()),
     },
     crate::Export {
+        name: "ldap_search",
+        ptr: crate::Ptr(ldap_searchA as *const ()),
+    },
+    crate::Export {
         name: "ldap_search_s",
         ptr: crate::Ptr(ldap_search_sA as *const ()),
     },
     crate::Export {
+        name: "ldap_search_st",
+        ptr: crate::Ptr(ldap_search_stA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_compare_s",
+        ptr: crate::Ptr(ldap_compare_sA as *const ()),
+    },
+    crate::Export {
         name: "ldap_simple_bind_s",
         ptr: crate::Ptr(ldap_simple_bind_sA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_compare_ext",
+        ptr: crate::Ptr(ldap_compare_extA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_compare_ext_s",
+        ptr: crate::Ptr(ldap_compare_ext_sA as *const ()),
     },
     crate::Export {
         name: "ldap_control_free",
@@ -73,12 +156,48 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         ptr: crate::Ptr(ldap_controls_freeA as *const ()),
     },
     crate::Export {
+        name: "ldap_create_page_control",
+        ptr: crate::Ptr(ldap_create_page_controlA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_create_sort_control",
+        ptr: crate::Ptr(ldap_create_sort_controlA as *const ()),
+    },
+    crate::Export {
         name: "ldap_free_controls",
         ptr: crate::Ptr(ldap_free_controlsA as *const ()),
     },
     crate::Export {
+        name: "ldap_get_option",
+        ptr: crate::Ptr(ldap_get_optionA as *const ()),
+    },
+    crate::Export {
         name: "ldap_init",
         ptr: crate::Ptr(ldap_initA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_parse_page_control",
+        ptr: crate::Ptr(ldap_parse_page_controlA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_parse_reference",
+        ptr: crate::Ptr(ldap_parse_referenceA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_parse_result",
+        ptr: crate::Ptr(ldap_parse_resultA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_parse_sort_control",
+        ptr: crate::Ptr(ldap_parse_sort_controlA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_search_ext",
+        ptr: crate::Ptr(ldap_search_extA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_search_ext_s",
+        ptr: crate::Ptr(ldap_search_ext_sA as *const ()),
     },
     crate::Export {
         name: "ldap_escape_filter_element",
@@ -89,8 +208,16 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         ptr: crate::Ptr(ldap_memfreeA as *const ()),
     },
     crate::Export {
+        name: "ldap_search_init_page",
+        ptr: crate::Ptr(ldap_search_init_pageA as *const ()),
+    },
+    crate::Export {
         name: "ldap_set_option",
         ptr: crate::Ptr(ldap_set_optionA as *const ()),
+    },
+    crate::Export {
+        name: "ldap_sslinit",
+        ptr: crate::Ptr(ldap_sslinitA as *const ()),
     },
     crate::Export {
         name: "ldap_ufn2dn",
@@ -99,37 +226,74 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
+    (10, "ldap_abandon"),
+    (12, "ldap_get_optionW"),
+    (13, "ldap_unbind"),
+    (14, "ldap_set_optionW"),
     (16, "LdapGetLastError"),
+    (17, "cldap_open"),
     (18, "LdapMapErrorToWin32"),
+    (19, "ldap_compare"),
+    (21, "ldap_result2error"),
     (22, "ldap_err2string"),
+    (25, "ldap_open"),
     (26, "ldap_first_entry"),
     (27, "ldap_next_entry"),
+    (28, "cldap_openW"),
     (29, "LdapUTF8ToUnicode"),
     (30, "ldap_get_dn"),
     (31, "ldap_dn2ufn"),
     (32, "ldap_first_attribute"),
     (33, "ldap_next_attribute"),
+    (34, "ldap_get_values"),
     (35, "ldap_get_values_len"),
+    (36, "ldap_count_entries"),
     (37, "ldap_count_values"),
     (38, "ldap_value_free"),
     (39, "ldap_explode_dn"),
+    (40, "ldap_result"),
     (41, "ldap_msgfree"),
+    (43, "ldap_search"),
     (46, "ldap_unbind_s"),
     (50, "ldap_search_s"),
+    (51, "ldap_search_st"),
+    (52, "ldap_compare_s"),
     (53, "LdapUnicodeToUTF8"),
     (54, "ber_bvfree"),
+    (55, "cldap_openA"),
     (60, "ldap_simple_bind_s"),
+    (75, "ldap_compareA"),
+    (76, "ldap_compareW"),
     (77, "ldap_count_values_len"),
+    (78, "ldap_compare_ext"),
     (79, "ldap_value_free_len"),
+    (80, "ldap_compare_extA"),
+    (81, "ldap_compare_extW"),
+    (82, "ldap_perror"),
+    (83, "ldap_compare_ext_s"),
+    (84, "ldap_compare_ext_sA"),
+    (85, "ldap_compare_ext_sW"),
+    (86, "ldap_compare_sA"),
+    (87, "ldap_compare_sW"),
+    (88, "ldap_connect"),
     (89, "ldap_control_free"),
     (90, "ldap_control_freeA"),
     (91, "ldap_control_freeW"),
     (92, "ldap_controls_free"),
     (93, "ldap_controls_freeA"),
     (94, "ldap_controls_freeW"),
+    (95, "ldap_count_references"),
     (96, "ldap_count_valuesA"),
     (97, "ldap_count_valuesW"),
+    (98, "ldap_create_page_control"),
+    (99, "ldap_create_page_controlA"),
+    (100, "ldap_create_page_controlW"),
+    (101, "ldap_create_sort_control"),
+    (102, "ldap_create_sort_controlA"),
+    (103, "ldap_create_sort_controlW"),
     (114, "ldap_dn2ufnW"),
+    (115, "ldap_encode_sort_controlA"),
+    (116, "ldap_encode_sort_controlW"),
     (117, "ldap_err2stringA"),
     (118, "ldap_err2stringW"),
     (119, "ldap_escape_filter_elementA"),
@@ -137,22 +301,70 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (121, "ldap_explode_dnA"),
     (122, "ldap_explode_dnW"),
     (126, "ldap_first_attributeA"),
+    (127, "ldap_first_attributeW"),
+    (128, "ldap_first_reference"),
     (129, "ldap_free_controls"),
     (130, "ldap_free_controlsA"),
     (131, "ldap_free_controlsW"),
     (132, "ldap_get_dnA"),
+    (133, "ldap_get_dnW"),
+    (134, "ldap_get_next_page"),
+    (135, "ldap_get_next_page_s"),
+    (136, "ldap_get_option"),
+    (137, "ldap_get_optionA"),
+    (138, "ldap_get_paged_count"),
+    (139, "ldap_get_valuesA"),
+    (140, "ldap_get_valuesW"),
     (141, "ldap_get_values_lenA"),
+    (142, "ldap_get_values_lenW"),
     (143, "ldap_init"),
     (144, "ldap_initA"),
+    (145, "ldap_initW"),
     (146, "ldap_memfreeA"),
     (147, "ldap_memfreeW"),
     (166, "ldap_next_attributeA"),
+    (167, "ldap_next_attributeW"),
+    (168, "ldap_next_reference"),
+    (169, "ldap_openA"),
+    (170, "ldap_openW"),
+    (171, "ldap_parse_page_control"),
+    (172, "ldap_parse_page_controlA"),
+    (173, "ldap_parse_page_controlW"),
+    (174, "ldap_parse_reference"),
+    (175, "ldap_parse_referenceA"),
+    (176, "ldap_parse_referenceW"),
+    (177, "ldap_parse_result"),
+    (178, "ldap_parse_resultA"),
+    (179, "ldap_parse_resultW"),
+    (180, "ldap_parse_sort_control"),
+    (181, "ldap_parse_sort_controlA"),
+    (182, "ldap_parse_sort_controlW"),
+    (189, "ldap_searchA"),
+    (190, "ldap_searchW"),
+    (191, "ldap_search_abandon_page"),
+    (192, "ldap_search_ext"),
+    (193, "ldap_search_extA"),
+    (194, "ldap_search_extW"),
+    (195, "ldap_search_ext_s"),
+    (196, "ldap_search_ext_sA"),
     (197, "ldap_escape_filter_element"),
     (200, "ldap_memfree"),
+    (201, "ldap_startup"),
+    (202, "ldap_cleanup"),
+    (203, "ldap_search_ext_sW"),
+    (204, "ldap_search_init_page"),
+    (205, "ldap_search_init_pageA"),
+    (206, "ldap_search_init_pageW"),
     (207, "ldap_search_sA"),
+    (208, "ldap_search_sW"),
+    (209, "ldap_search_stA"),
+    (210, "ldap_search_stW"),
     (211, "ldap_set_option"),
     (212, "ldap_set_optionA"),
     (215, "ldap_simple_bind_sA"),
+    (217, "ldap_sslinit"),
+    (218, "ldap_sslinitA"),
+    (219, "ldap_sslinitW"),
     (220, "ldap_ufn2dn"),
     (221, "ldap_ufn2dnA"),
     (222, "ldap_ufn2dnW"),
@@ -173,6 +385,13 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (309, "ber_flatten"),
     (310, "ber_printf"),
     (311, "ber_scanf"),
+    (312, "ldap_conn_from_msg"),
+    (317, "ldap_parse_extended_resultW"),
+    (318, "ldap_parse_extended_resultA"),
+    (319, "ldap_create_vlv_controlW"),
+    (320, "ldap_create_vlv_controlA"),
+    (321, "ldap_parse_vlv_controlW"),
+    (322, "ldap_parse_vlv_controlA"),
 ];
 
 // Standard LDAP result / client error codes (winldap.h / RFC 4511)
@@ -197,6 +416,8 @@ const LDAP_PARAM_ERROR: u32 = 0x59;
 const LDAP_NO_MEMORY: u32 = 0x5A;
 const LDAP_CONNECT_ERROR: u32 = 0x5B;
 const LDAP_NOT_SUPPORTED: u32 = 0x5C;
+const LDAP_CONTROL_NOT_FOUND: u32 = 0x5D;
+const LDAP_NO_RESULTS_RETURNED: u32 = 0x5E;
 
 // Option identifiers (winldap.h)
 const LDAP_OPT_DEREF: i32 = 0x02;
@@ -395,223 +616,8 @@ fn map_io_err(e: &io::Error) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// RFC 4515 LDAP Search Filter parser -> RFC 4511 BER Filter
+// Guest value types. Session and result ownership lives in state.rs.
 // ---------------------------------------------------------------------------
-
-fn unescape_ldap_value(s: &str) -> Result<Vec<u8>, u32> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            if i + 2 >= bytes.len() {
-                return Err(LDAP_FILTER_ERROR);
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| LDAP_FILTER_ERROR)?;
-            let v = u8::from_str_radix(hex, 16).map_err(|_| LDAP_FILTER_ERROR)?;
-            out.push(v);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    Ok(out)
-}
-
-fn encode_filter_str(raw: &str) -> Result<Vec<u8>, u32> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return encode_filter_str("(objectClass=*)");
-    }
-    let (ber, rest) = parse_filter_node(trimmed)?;
-    if !rest.trim().is_empty() {
-        return Err(LDAP_FILTER_ERROR);
-    }
-    Ok(ber)
-}
-
-fn parse_filter_node(s: &str) -> Result<(Vec<u8>, &str), u32> {
-    let s = s.trim_start();
-    if !s.starts_with('(') {
-        // Tolerate bare `attr=val` filters by wrapping them.
-        let inner = encode_simple_filter(s)?;
-        return Ok((inner, ""));
-    }
-    // Find matching closing paren
-    let bytes = s.as_bytes();
-    let mut depth = 0i32;
-    let mut end = None;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth -= 1;
-            if depth == 0 {
-                end = Some(idx);
-                break;
-            }
-        }
-    }
-    let end = end.ok_or(LDAP_FILTER_ERROR)?;
-    let inner = &s[1..end];
-    let rest = &s[end + 1..];
-    if inner.is_empty() {
-        return Err(LDAP_FILTER_ERROR);
-    }
-    let first = inner.as_bytes()[0];
-    if first == b'&' || first == b'|' {
-        let tag = if first == b'&' { 0xA0 } else { 0xA1 };
-        let mut children = Vec::new();
-        let mut cur = inner[1..].trim();
-        if cur.is_empty() {
-            return Err(LDAP_FILTER_ERROR);
-        }
-        while !cur.is_empty() {
-            let (child, rem) = parse_filter_node(cur)?;
-            children.extend_from_slice(&child);
-            cur = rem.trim();
-        }
-        return Ok((ber_tlv(tag, &children), rest));
-    }
-    if first == b'!' {
-        let (child, rem) = parse_filter_node(&inner[1..])?;
-        if !rem.trim().is_empty() {
-            return Err(LDAP_FILTER_ERROR);
-        }
-        return Ok((ber_tlv(0xA2, &child), rest));
-    }
-    Ok((encode_simple_filter(inner)?, rest))
-}
-
-fn encode_simple_filter(expr: &str) -> Result<Vec<u8>, u32> {
-    let (attr, op, val) = if let Some((a, v)) = expr.split_once(">=") {
-        (a.trim(), ">=", v)
-    } else if let Some((a, v)) = expr.split_once("<=") {
-        (a.trim(), "<=", v)
-    } else if let Some((a, v)) = expr.split_once("~=") {
-        (a.trim(), "~=", v)
-    } else if let Some((a, v)) = expr.split_once('=') {
-        (a.trim(), "=", v)
-    } else {
-        return Err(LDAP_FILTER_ERROR);
-    };
-    if attr.is_empty() {
-        return Err(LDAP_FILTER_ERROR);
-    }
-    if op == "=" && val == "*" {
-        // present [7] AttributeDescription
-        return Ok(ber_tlv(0x87, attr.as_bytes()));
-    }
-    if op == "=" && val.contains('*') {
-        // substrings [4] SEQUENCE { type, SEQUENCE OF CHOICE { [0] initial, [1] any, [2] final } }
-        let parts: Vec<&str> = val.split('*').collect();
-        let mut seq_body = Vec::new();
-        for (i, part) in parts.iter().enumerate() {
-            if part.is_empty() {
-                continue;
-            }
-            let unesc = unescape_ldap_value(part)?;
-            let tag = if i == 0 {
-                0x80 // initial
-            } else if i + 1 == parts.len() {
-                0x82 // final
-            } else {
-                0x81 // any
-            };
-            seq_body.extend_from_slice(&ber_tlv(tag, &unesc));
-        }
-        let mut body = ber_octet_string(attr.as_bytes());
-        body.extend_from_slice(&ber_tlv(TAG_SEQUENCE, &seq_body));
-        return Ok(ber_tlv(0xA4, &body));
-    }
-    let tag = match op {
-        "=" => 0xA3,  // equalityMatch
-        ">=" => 0xA5, // greaterOrEqual
-        "<=" => 0xA6, // lessOrEqual
-        "~=" => 0xA8, // approxMatch
-        _ => return Err(LDAP_FILTER_ERROR),
-    };
-    let val_bytes = unescape_ldap_value(val)?;
-    let mut ava = ber_octet_string(attr.as_bytes());
-    ava.extend_from_slice(&ber_octet_string(&val_bytes));
-    Ok(ber_tlv(tag, &ava))
-}
-
-// ---------------------------------------------------------------------------
-// LDAP Session, Messages, Entries, Attributes, and BerVal ABI
-// ---------------------------------------------------------------------------
-
-struct LdapSession {
-    host: String,
-    port: u16,
-    protocol_version: u32,
-    size_limit: u32,
-    time_limit: u32,
-    deref_aliases: u32,
-    io_timeout_secs: u64,
-    next_msg_id: i64,
-    stream: Option<TcpStream>,
-}
-
-impl LdapSession {
-    fn ensure_connected(&mut self) -> Result<&mut TcpStream, u32> {
-        if is_offline() {
-            return Err(LDAP_SERVER_DOWN);
-        }
-        if self.stream.is_none() {
-            let host = if self.host.is_empty() { "127.0.0.1" } else { self.host.as_str() };
-            let addr_str = format!("{host}:{}", self.port);
-            let mut addrs = addr_str.to_socket_addrs().map_err(|_| LDAP_SERVER_DOWN)?;
-            let timeout = Duration::from_secs(self.io_timeout_secs.max(1));
-            let mut last_err = LDAP_SERVER_DOWN;
-            let mut connected = None;
-            for addr in addrs.by_ref() {
-                match TcpStream::connect_timeout(&addr, timeout) {
-                    Ok(s) => {
-                        let _ = s.set_read_timeout(Some(timeout));
-                        let _ = s.set_write_timeout(Some(timeout));
-                        connected = Some(s);
-                        break;
-                    }
-                    Err(e) => last_err = map_io_err(&e),
-                }
-            }
-            let stream = connected.ok_or(last_err)?;
-            self.stream = Some(stream);
-        }
-        Ok(self.stream.as_mut().unwrap())
-    }
-
-    fn alloc_msg_id(&mut self) -> i64 {
-        let id = self.next_msg_id;
-        self.next_msg_id = if id >= i32::MAX as i64 { 1 } else { id + 1 };
-        id
-    }
-}
-
-struct LdapEntryNode {
-    dn: String,
-    attrs: Vec<(String, Vec<Vec<u8>>)>,
-    next: *mut LdapEntryNode,
-}
-
-struct LdapMessage {
-    first: *mut LdapEntryNode,
-    msg_type: u32,
-}
-
-impl Drop for LdapMessage {
-    fn drop(&mut self) {
-        let mut cur = self.first;
-        while !cur.is_null() {
-            unsafe {
-                let node = Box::from_raw(cur);
-                cur = node.next;
-            }
-        }
-    }
-}
 
 #[repr(C)]
 pub struct BerVal {
@@ -632,37 +638,6 @@ pub struct LdapControl<T> {
 const _: () = assert!(std::mem::size_of::<LdapControl<u8>>() == 32);
 const _: () = assert!(std::mem::offset_of!(LdapControl<u16>, value) == 8);
 const _: () = assert!(std::mem::offset_of!(LdapControl<u16>, critical) == 24);
-
-fn parse_host_and_port(raw_host: &str, default_port: u32) -> (String, u16) {
-    let port_fallback = if default_port == 0 { 389 } else { default_port.min(65535) as u16 };
-    let first = raw_host.split_whitespace().next().unwrap_or("").trim();
-    if first.is_empty() {
-        return ("127.0.0.1".into(), port_fallback);
-    }
-    let stripped = first
-        .strip_prefix("ldap://")
-        .or_else(|| first.strip_prefix("LDAP://"))
-        .unwrap_or(first)
-        .trim_end_matches('/');
-    if let Some(rest) = stripped.strip_prefix('[') {
-        if let Some((ip, after)) = rest.split_once(']') {
-            if let Some(pstr) = after.strip_prefix(':') {
-                if let Ok(p) = pstr.parse::<u16>() {
-                    return (ip.to_string(), p);
-                }
-            }
-            return (ip.to_string(), port_fallback);
-        }
-    }
-    if let Some((h, pstr)) = stripped.rsplit_once(':') {
-        if !h.contains(':') {
-            if let Ok(p) = pstr.parse::<u16>() {
-                return (h.to_string(), p);
-            }
-        }
-    }
-    (stripped.to_string(), port_fallback)
-}
 
 unsafe fn alloc_heap_bytes(bytes: &[u8]) -> LPSTR {
     let Some(size) = bytes.len().checked_add(1) else {
@@ -702,10 +677,11 @@ unsafe fn alloc_berval(bytes: &[u8]) -> *mut BerVal {
         let data = bv.add(1).cast::<u8>();
         ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
         data.add(bytes.len()).write(0);
-        bv.write_unaligned(BerVal {
-            bv_len: bytes.len() as u32,
-            bv_val: data,
-        });
+        // A typed struct copy can leave Win64's padding between ULONG and
+        // PCHAR uninitialized. Initialize the four bytes as well as the fields.
+        ptr::addr_of_mut!((*bv).bv_len).write_unaligned(bytes.len() as u32);
+        bv.cast::<u8>().add(4).write_bytes(0, 4);
+        ptr::addr_of_mut!((*bv).bv_val).write_unaligned(data);
     }
     bv
 }
@@ -797,34 +773,36 @@ unsafe fn count_values<T>(values: *const *mut T) -> u32 {
     }
 }
 
+unsafe fn free_caller<T>(p: *mut T) {
+    // A scalar release never dereferences the payload. Claim even empty
+    // allocations through the same guard that protects vector owners.
+    drop(GuestBlock::take_caller(p.cast::<()>()));
+}
+
 unsafe fn free_array<T>(values: *mut *mut T, mut release: impl FnMut(*mut T)) {
-    if !values.is_null() {
-        // Owned vectors are allocated by alloc_values. Never walk past the
-        // actual allocation even if a guest overwrote its NULL sentinel.
-        let Some(bytes) = crate::heap::size(values.cast()) else {
-            return;
-        };
-        if let Some(count) = terminated_len(values, bytes, |p| p.is_null()) {
-            for i in 0..count {
-                release(values.add(i).read_unaligned());
-            }
+    let Some((_owner, bytes)) = GuestBlock::take_caller(values) else {
+        return;
+    };
+    // Never walk beyond the allocation if a guest overwrote the sentinel.
+    if let Some(count) = terminated_len(values, bytes.min(MAX_BER_LEN), |p| p.is_null()) {
+        for i in 0..count {
+            release(values.add(i).read_unaligned());
         }
-        crate::heap::free(values.cast());
     }
 }
 
 unsafe fn free_values<T>(values: *mut *mut T) {
-    free_array(values, |p| {
-        crate::heap::free(p.cast());
-    });
+    free_array(values, |p| free_caller(p));
 }
 
 unsafe fn free_control<T>(control: *mut LdapControl<T>) {
+    let Some((_owner, _)) = GuestBlock::take_caller(control) else {
+        return;
+    };
     if guest_span(control, 1, false) {
         let fields = control.read_unaligned();
-        crate::heap::free(fields.oid.cast());
-        crate::heap::free(fields.value.bv_val.cast());
-        crate::heap::free(control.cast());
+        free_caller(fields.oid);
+        free_caller(fields.value.bv_val);
     }
 }
 
@@ -841,6 +819,9 @@ unsafe fn alloc_values<T, I: ExactSizeIterator>(
     else {
         return ptr::null_mut();
     };
+    if size > MAX_BER_LEN {
+        return ptr::null_mut();
+    }
     let values = crate::heap::alloc(size, false).cast::<*mut T>();
     if !values.is_null() {
         values.write_unaligned(ptr::null_mut());
@@ -857,166 +838,87 @@ unsafe fn alloc_values<T, I: ExactSizeIterator>(
     values
 }
 
-fn parse_ldap_result_code(body: &[u8]) -> Result<u32, u32> {
-    let (res_code_elem, _) = ber_decode_one(body)?;
-    if res_code_elem.tag != TAG_ENUMERATED {
-        return Err(LDAP_DECODING_ERROR);
-    }
-    let code = ber_decode_int(res_code_elem.val)?;
-    Ok(code.max(0) as u32)
-}
-
+// A search response carries text for the DN and attribute descriptions,
+// but OCTET STRING values are binary. Bound expansion before allocating
+// thousands of tiny values or attribute records from a short packet.
 fn parse_search_result_entry(body: &[u8]) -> Result<LdapEntryNode, u32> {
-    let (dn_elem, rest) = ber_decode_one(body)?;
-    if dn_elem.tag != TAG_OCTET_STRING {
+    let (name, rest) = ber_decode_one(body)?;
+    let (list, tail) = ber_decode_one(rest)?;
+    if name.tag != TAG_OCTET_STRING
+        || name.val.contains(&0)
+        || list.tag != TAG_SEQUENCE
+        || !tail.is_empty()
+    {
         return Err(LDAP_DECODING_ERROR);
     }
-    let dn = String::from_utf8_lossy(dn_elem.val).into_owned();
-    let (attrs_seq, _) = ber_decode_one(rest)?;
-    if attrs_seq.tag != TAG_SEQUENCE {
-        return Err(LDAP_DECODING_ERROR);
-    }
-
+    let dn = std::str::from_utf8(name.val)
+        .map_err(|_| LDAP_DECODING_ERROR)?
+        .to_owned();
     let mut attrs = Vec::new();
-    let mut cur = attrs_seq.val;
+    let mut budget = MAX_BER_LEN;
+    let mut cur = list.val;
     while !cur.is_empty() {
-        let (pa_elem, next_cur) = ber_decode_one(cur)?;
-        cur = next_cur;
-        if pa_elem.tag != TAG_SEQUENCE {
+        let (item, rest) = ber_decode_one(cur)?;
+        cur = rest;
+        let (key, tail) = ber_decode_one(item.val)?;
+        let (values, end) = ber_decode_one(tail)?;
+        if item.tag != TAG_SEQUENCE
+            || key.tag != TAG_OCTET_STRING
+            || key.val.is_empty()
+            || key.val.contains(&0)
+            || values.tag != TAG_SET
+            || !end.is_empty()
+        {
             return Err(LDAP_DECODING_ERROR);
         }
-        let (name_elem, pa_rest) = ber_decode_one(pa_elem.val)?;
-        if name_elem.tag != TAG_OCTET_STRING {
-            return Err(LDAP_DECODING_ERROR);
-        }
-        let attr_name = String::from_utf8_lossy(name_elem.val).into_owned();
-        let (vals_set, _) = ber_decode_one(pa_rest)?;
-        if vals_set.tag != TAG_SET {
-            return Err(LDAP_DECODING_ERROR);
-        }
-        let mut vals = Vec::new();
-        let mut vcur = vals_set.val;
-        while !vcur.is_empty() {
-            let (v_elem, next_v) = ber_decode_one(vcur)?;
-            vcur = next_v;
-            if v_elem.tag != TAG_OCTET_STRING {
+        budget = budget
+            .checked_sub(std::mem::size_of::<(String, Vec<Vec<u8>>)>())
+            .ok_or(LDAP_NO_MEMORY)?;
+        // Some servers include a range option (e.g. member;range=0-1499).
+        // Preserve it verbatim for callers retrieving subsequent ranges.
+        let key = std::str::from_utf8(key.val).map_err(|_| LDAP_DECODING_ERROR)?;
+        let mut data = Vec::new();
+        let mut rest = values.val;
+        while !rest.is_empty() {
+            let (v, next) = ber_decode_one(rest)?;
+            if v.tag != TAG_OCTET_STRING {
                 return Err(LDAP_DECODING_ERROR);
             }
-            vals.push(v_elem.val.to_vec());
+            budget = budget
+                .checked_sub(std::mem::size_of::<Vec<u8>>())
+                .ok_or(LDAP_NO_MEMORY)?;
+            data.try_reserve(1).map_err(|_| LDAP_NO_MEMORY)?;
+            data.push(v.val.to_vec());
+            rest = next;
         }
-        attrs.push((attr_name, vals));
+        attrs.try_reserve(1).map_err(|_| LDAP_NO_MEMORY)?;
+        attrs.push((key.to_owned(), data));
     }
-
-    Ok(LdapEntryNode {
-        dn,
-        attrs,
-        next: std::ptr::null_mut(),
-    })
+    Ok(LdapEntryNode { dn, attrs })
 }
 
-// ---------------------------------------------------------------------------
-// Exported wldap32.dll functions
-// ---------------------------------------------------------------------------
-
-pub unsafe extern "win64" fn ldap_initA(host_name: LPCSTR, port_number: u32) -> usize {
-    let raw_host = crate::strings::from_ansi_opt(host_name).unwrap_or_default();
-    let (host, port) = parse_host_and_port(&raw_host, port_number);
-    let session = Box::new(LdapSession {
-        host,
-        port,
-        protocol_version: 3,
-        size_limit: 0,
-        time_limit: 0,
-        deref_aliases: 0,
-        io_timeout_secs: 10,
-        next_msg_id: 1,
-        stream: None,
-    });
-    Box::into_raw(session) as usize
-}
-
-pub unsafe extern "win64" fn ldap_set_optionA(
-    ld: usize,
-    option: i32,
-    invalue: *const c_void,
-) -> u32 {
-    if ld == 0 {
+pub unsafe extern "win64" fn ldap_simple_bind_sA(ld: usize, dn: LPCSTR, passwd: LPCSTR) -> u32 {
+    let Some(owner) = session(ld) else {
+        return LDAP_PARAM_ERROR;
+    };
+    let mut session = owner.lock().unwrap_or_else(|e| e.into_inner());
+    if session.closed {
         return LDAP_PARAM_ERROR;
     }
-    let session = &mut *(ld as *mut LdapSession);
-    match option {
-        LDAP_OPT_PROTOCOL_VERSION => {
-            if invalue.is_null() {
-                return LDAP_PARAM_ERROR;
-            }
-            let ver = std::ptr::read_unaligned(invalue as *const u32);
-            if ver != 2 && ver != 3 {
-                return LDAP_PARAM_ERROR;
-            }
-            session.protocol_version = ver;
-            LDAP_SUCCESS
-        }
-        LDAP_OPT_SIZELIMIT => {
-            if !invalue.is_null() {
-                session.size_limit = std::ptr::read_unaligned(invalue as *const u32);
-            }
-            LDAP_SUCCESS
-        }
-        LDAP_OPT_TIMELIMIT | LDAP_OPT_SEND_TIMEOUT => {
-            if !invalue.is_null() {
-                let secs = std::ptr::read_unaligned(invalue as *const u32);
-                session.time_limit = secs;
-                if secs > 0 {
-                    session.io_timeout_secs = secs as u64;
-                }
-            }
-            LDAP_SUCCESS
-        }
-        LDAP_OPT_NETWORK_TIMEOUT => {
-            if !invalue.is_null() {
-                // timeval { tv_sec: i32/i64, tv_usec: i32 }
-                let secs = std::ptr::read_unaligned(invalue as *const i32);
-                if secs > 0 {
-                    session.io_timeout_secs = secs as u64;
-                }
-            }
-            LDAP_SUCCESS
-        }
-        LDAP_OPT_DEREF => {
-            if !invalue.is_null() {
-                session.deref_aliases = std::ptr::read_unaligned(invalue as *const u32);
-            }
-            LDAP_SUCCESS
-        }
-        LDAP_OPT_REFERRALS | LDAP_OPT_TCP_KEEPALIVE => LDAP_SUCCESS,
-        LDAP_OPT_SSL => {
-            let on = (invalue as usize) == 1
-                || (!invalue.is_null()
-                    && (invalue as usize) > 0x1000
-                    && std::ptr::read_unaligned(invalue as *const u32) != 0);
-            if on {
-                LDAP_NOT_SUPPORTED
-            } else {
-                LDAP_SUCCESS
-            }
-        }
-        _ => LDAP_SUCCESS,
+    // Do not inspect any credential data on a blocked or unsupported session.
+    if is_offline() {
+        return LDAP_SERVER_DOWN;
     }
-}
-
-pub unsafe extern "win64" fn ldap_simple_bind_sA(
-    ld: usize,
-    dn: LPCSTR,
-    passwd: LPCSTR,
-) -> u32 {
-    if ld == 0 {
-        return LDAP_PARAM_ERROR;
+    if session.transport != Transport::Tcp {
+        return LDAP_NOT_SUPPORTED;
     }
-    let session = &mut *(ld as *mut LdapSession);
+    if !session.pending.is_empty() || !session.input.is_empty() {
+        return LDAP_OPERATIONS_ERROR;
+    }
     let dn_str = crate::strings::from_ansi_opt(dn).unwrap_or_default();
     let pw_str = crate::strings::from_ansi_opt(passwd).unwrap_or_default();
 
-    let msg_id = session.alloc_msg_id();
+    let msg_id = i64::from(session.alloc_msg_id());
     let version = session.protocol_version as i64;
     let mut bind_body = ber_integer(version);
     bind_body.extend_from_slice(&ber_octet_string(dn_str.as_bytes()));
@@ -1060,247 +962,7 @@ pub unsafe extern "win64" fn ldap_simple_bind_sA(
     if op.tag != TAG_BIND_RESPONSE {
         return LDAP_PROTOCOL_ERROR;
     }
-    parse_ldap_result_code(op.val).unwrap_or(LDAP_DECODING_ERROR)
-}
-
-pub unsafe extern "win64" fn ldap_search_sA(
-    ld: usize,
-    base: LPCSTR,
-    scope: u32,
-    filter: LPCSTR,
-    attrs: *const LPCSTR,
-    attrsonly: u32,
-    res: *mut usize,
-) -> u32 {
-    if !res.is_null() {
-        std::ptr::write_unaligned(res, 0);
-    }
-    if ld == 0 || res.is_null() {
-        return LDAP_PARAM_ERROR;
-    }
-    let session = &mut *(ld as *mut LdapSession);
-    let base_str = crate::strings::from_ansi_opt(base).unwrap_or_default();
-    let filter_str = crate::strings::from_ansi_opt(filter).unwrap_or_else(|| "(objectClass=*)".into());
-    let filter_ber = match encode_filter_str(&filter_str) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-
-    let mut attr_list_ber = Vec::new();
-    if !attrs.is_null() {
-        let mut i = 0usize;
-        loop {
-            let ap = std::ptr::read_unaligned(attrs.add(i));
-            if ap.is_null() {
-                break;
-            }
-            let a = crate::strings::from_ansi(ap);
-            attr_list_ber.extend_from_slice(&ber_octet_string(a.as_bytes()));
-            i += 1;
-        }
-    }
-
-    let msg_id = session.alloc_msg_id();
-    let mut req_body = ber_octet_string(base_str.as_bytes());
-    req_body.extend_from_slice(&ber_enumerated(scope.min(2) as i64));
-    req_body.extend_from_slice(&ber_enumerated(session.deref_aliases.min(3) as i64));
-    req_body.extend_from_slice(&ber_integer(session.size_limit as i64));
-    req_body.extend_from_slice(&ber_integer(session.time_limit as i64));
-    req_body.extend_from_slice(&ber_boolean(attrsonly != 0));
-    req_body.extend_from_slice(&filter_ber);
-    req_body.extend_from_slice(&ber_tlv(TAG_SEQUENCE, &attr_list_ber));
-
-    let mut msg_body = ber_integer(msg_id);
-    msg_body.extend_from_slice(&ber_tlv(TAG_SEARCH_REQUEST, &req_body));
-    let packet = ber_tlv(TAG_SEQUENCE, &msg_body);
-
-    let stream = match session.ensure_connected() {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    if let Err(e) = stream.write_all(&packet) {
-        session.stream = None;
-        return map_io_err(&e);
-    }
-
-    let mut first: *mut LdapEntryNode = std::ptr::null_mut();
-    let mut tail: *mut LdapEntryNode = std::ptr::null_mut();
-
-    let final_code = loop {
-        let raw = match read_ber_message_from_stream(stream) {
-            Ok(r) => r,
-            Err(e) => {
-                session.stream = None;
-                let _ = Box::new(LdapMessage {
-                    first,
-                    msg_type: TAG_SEARCH_RESULT_DONE as u32,
-                });
-                return e;
-            }
-        };
-        let (seq, _) = match ber_decode_one(&raw) {
-            Ok(v) if v.0.tag == TAG_SEQUENCE => v,
-            _ => {
-                let _ = Box::new(LdapMessage {
-                    first,
-                    msg_type: TAG_SEARCH_RESULT_DONE as u32,
-                });
-                return LDAP_DECODING_ERROR;
-            }
-        };
-        let (id_elem, rest) = match ber_decode_one(seq.val) {
-            Ok(v) if v.0.tag == TAG_INTEGER => v,
-            _ => {
-                let _ = Box::new(LdapMessage {
-                    first,
-                    msg_type: TAG_SEARCH_RESULT_DONE as u32,
-                });
-                return LDAP_DECODING_ERROR;
-            }
-        };
-        if ber_decode_int(id_elem.val).ok() != Some(msg_id) {
-            continue;
-        }
-        let (op, _) = match ber_decode_one(rest) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = Box::new(LdapMessage {
-                    first,
-                    msg_type: TAG_SEARCH_RESULT_DONE as u32,
-                });
-                return e;
-            }
-        };
-        match op.tag {
-            TAG_SEARCH_RESULT_ENTRY => match parse_search_result_entry(op.val) {
-                Ok(node) => {
-                    let raw_node = Box::into_raw(Box::new(node));
-                    if first.is_null() {
-                        first = raw_node;
-                        tail = raw_node;
-                    } else {
-                        (&mut *tail).next = raw_node;
-                        tail = raw_node;
-                    }
-                }
-                Err(e) => {
-                    let _ = Box::new(LdapMessage {
-                        first,
-                        msg_type: TAG_SEARCH_RESULT_DONE as u32,
-                    });
-                    return e;
-                }
-            },
-            TAG_SEARCH_RESULT_REF => {
-                // Skip search continuation references.
-            }
-            TAG_SEARCH_RESULT_DONE => {
-                break parse_ldap_result_code(op.val).unwrap_or(LDAP_DECODING_ERROR);
-            }
-            _ => {
-                let _ = Box::new(LdapMessage {
-                    first,
-                    msg_type: TAG_SEARCH_RESULT_DONE as u32,
-                });
-                return LDAP_PROTOCOL_ERROR;
-            }
-        }
-    };
-
-    let msg = Box::into_raw(Box::new(LdapMessage {
-        first,
-        msg_type: TAG_SEARCH_RESULT_DONE as u32,
-    }));
-    std::ptr::write_unaligned(res, msg as usize);
-    final_code
-}
-
-pub unsafe extern "win64" fn ldap_first_entry(_ld: usize, res: usize) -> usize {
-    if res == 0 {
-        return 0;
-    }
-    let msg = &*(res as *const LdapMessage);
-    msg.first as usize
-}
-
-pub unsafe extern "win64" fn ldap_next_entry(_ld: usize, entry: usize) -> usize {
-    if entry == 0 {
-        return 0;
-    }
-    let node = &*(entry as *const LdapEntryNode);
-    node.next as usize
-}
-
-pub unsafe extern "win64" fn ldap_get_dnA(_ld: usize, entry: usize) -> *mut u8 {
-    if entry == 0 {
-        return std::ptr::null_mut();
-    }
-    let node = &*(entry as *const LdapEntryNode);
-    alloc_heap_cstr(&node.dn)
-}
-
-pub unsafe extern "win64" fn ldap_first_attributeA(
-    _ld: usize,
-    entry: usize,
-    ptr: *mut usize,
-) -> *mut u8 {
-    if !ptr.is_null() {
-        std::ptr::write_unaligned(ptr, 0);
-    }
-    if entry == 0 || ptr.is_null() {
-        return std::ptr::null_mut();
-    }
-    let node = &*(entry as *const LdapEntryNode);
-    if node.attrs.is_empty() {
-        return std::ptr::null_mut();
-    }
-    let name = alloc_heap_cstr(&node.attrs[0].0);
-    if !name.is_null() {
-        ptr.write_unaligned(ber::Element::Attributes(1).into_handle());
-    }
-    name
-}
-
-pub unsafe extern "win64" fn ldap_next_attributeA(
-    _ld: usize,
-    entry: usize,
-    ber: usize,
-) -> *mut u8 {
-    if entry == 0 || ber == 0 {
-        return std::ptr::null_mut();
-    }
-    let node = &*(entry as *const LdapEntryNode);
-    let Some(ber::Element::Attributes(index)) = ber::Element::get(ber) else {
-        return ptr::null_mut();
-    };
-    let Some((name, _)) = node.attrs.get(*index) else {
-        return ptr::null_mut();
-    };
-    *index += 1;
-    alloc_heap_cstr(name)
-}
-
-pub unsafe extern "win64" fn ldap_get_values_lenA(
-    _ld: usize,
-    entry: usize,
-    attr: LPCSTR,
-) -> *mut *mut BerVal {
-    if entry == 0 || attr.is_null() {
-        return std::ptr::null_mut();
-    }
-    let target = crate::strings::from_ansi(attr);
-    let node = &*(entry as *const LdapEntryNode);
-    let Some((_, values)) = node
-        .attrs
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(&target))
-    else {
-        return std::ptr::null_mut();
-    };
-    if values.is_empty() {
-        return std::ptr::null_mut();
-    }
-    alloc_values(values.iter(), |bytes| alloc_berval(bytes))
+    results::parse_result(op.tag, op.val).map_or_else(|e| e, |r| r.code)
 }
 
 pub unsafe extern "win64" fn ldap_count_values_len(values: *const *mut BerVal) -> u32 {
@@ -1366,29 +1028,19 @@ pub unsafe extern "win64" fn ber_bvdup(source: *const BerVal) -> *mut BerVal {
 }
 
 pub unsafe extern "win64" fn ber_bvfree(value: *mut BerVal) {
-    crate::heap::free(value.cast());
+    free_caller(value);
 }
 
 pub unsafe extern "win64" fn ber_bvecfree(values: *mut *mut BerVal) {
     free_values(values);
 }
 
-pub unsafe extern "win64" fn ldap_msgfree(msg: usize) -> u32 {
-    if msg == 0 {
-        return 0;
-    }
-    let boxed = Box::from_raw(msg as *mut LdapMessage);
-    boxed.msg_type
-}
-
 pub unsafe extern "win64" fn ldap_memfreeA(p: *mut u8) {
-    if !p.is_null() {
-        crate::heap::free(p as *mut c_void);
-    }
+    free_caller(p);
 }
 
 pub unsafe extern "win64" fn ldap_memfreeW(p: LPWSTR) {
-    crate::heap::free(p.cast());
+    free_caller(p);
 }
 
 pub unsafe extern "win64" fn ber_alloc_t(options: i32) -> usize {
@@ -1413,13 +1065,12 @@ pub unsafe extern "win64" fn ber_free(ber: usize, _freebuf: i32) {
 }
 
 pub unsafe extern "win64" fn ber_flatten(ber: usize, output: *mut *mut BerVal) -> i32 {
-    if output.is_null() {
+    if !guest_span(output, 1, true) {
         return -1;
     }
-    let Some(element) = ber::Element::get(ber) else {
+    let Some(copy) = ber::Element::with(ber, |element| element.flatten()) else {
         return -1;
     };
-    let copy = element.flatten();
     if copy.is_null() {
         return -1;
     }
@@ -1428,11 +1079,11 @@ pub unsafe extern "win64" fn ber_flatten(ber: usize, output: *mut *mut BerVal) -
 }
 
 pub unsafe extern "win64" fn ber_peek_tag(ber: usize, len: *mut u32) -> u32 {
-    ber::Element::decoder(ber).map_or(ber::ERROR, |d| d.tag(len, false))
+    ber::Element::decode(ber, |d| d.tag(len, false))
 }
 
 pub unsafe extern "win64" fn ber_skip_tag(ber: usize, len: *mut u32) -> u32 {
-    ber::Element::decoder(ber).map_or(ber::ERROR, |d| d.tag(len, true))
+    ber::Element::decode(ber, |d| d.tag(len, true))
 }
 
 pub unsafe extern "win64" fn ber_first_element(
@@ -1440,11 +1091,11 @@ pub unsafe extern "win64" fn ber_first_element(
     len: *mut u32,
     opaque: *mut LPSTR,
 ) -> u32 {
-    ber::Element::decoder(ber).map_or(ber::ERROR, |d| d.first(len, opaque))
+    ber::Element::decode(ber, |d| d.first(len, opaque))
 }
 
 pub unsafe extern "win64" fn ber_next_element(ber: usize, len: *mut u32, opaque: LPSTR) -> u32 {
-    ber::Element::decoder(ber).map_or(ber::ERROR, |d| d.next(len, opaque))
+    ber::Element::decode(ber, |d| d.next(len, opaque))
 }
 
 win64_varargs_thunk!(ber_printf => ber_printf_impl);
@@ -1456,21 +1107,6 @@ win64_varargs_thunk!(ber_scanf => ber_scanf_impl);
 unsafe extern "win64" fn ber_scanf_impl(slots: *const u64) -> i32 {
     // The thunk returns the same 32-bit EAX bits for LBER_ERROR and -1.
     ber::format(slots, false)
-}
-
-pub unsafe extern "win64" fn ldap_unbind_s(ld: usize) -> u32 {
-    if ld == 0 {
-        return LDAP_PARAM_ERROR;
-    }
-    let mut session = Box::from_raw(ld as *mut LdapSession);
-    if let Some(ref mut stream) = session.stream {
-        let msg_id = session.next_msg_id;
-        let mut body = ber_integer(msg_id);
-        body.extend_from_slice(&ber_tlv(TAG_UNBIND_REQUEST, &[]));
-        let pkt = ber_tlv(TAG_SEQUENCE, &body);
-        let _ = stream.write_all(&pkt);
-    }
-    LDAP_SUCCESS
 }
 
 // Both variants take raw bytes, including embedded zeros, even though the
@@ -1539,19 +1175,8 @@ pub unsafe extern "win64" fn ldap_escape_filter_elementW(
 }
 
 fn check_filter(text: &str) -> u32 {
-    // WinLDAP checks whether the filter can be encoded locally.
-    // Bound the depth before entering the recursive RFC 4515 encoder.
-    let mut depth = 0usize;
-    for b in text.bytes() {
-        match b {
-            b'(' if depth >= 128 => return LDAP_FILTER_ERROR,
-            b'(' => depth += 1,
-            b')' if depth == 0 => return LDAP_FILTER_ERROR,
-            b')' => depth -= 1,
-            _ => {}
-        }
-    }
-    if depth != 0 || text.trim().is_empty() || encode_filter_str(text).is_err() {
+    // The RFC 4515 encoder validates quoting and enforces its nesting limit.
+    if encode_filter_str(text).is_err() {
         LDAP_FILTER_ERROR
     } else {
         LDAP_SUCCESS
@@ -1562,18 +1187,20 @@ pub unsafe extern "win64" fn ldap_check_filterA(ld: usize, filter: LPCSTR) -> u3
     if ld == 0 || filter.is_null() {
         return LDAP_PARAM_ERROR;
     }
-    check_filter(&crate::strings::from_ansi(filter))
+    read_text(filter).map_or_else(|err| err, |text| check_filter(&text))
 }
 
 pub unsafe extern "win64" fn ldap_check_filterW(ld: usize, filter: LPCWSTR) -> u32 {
     if ld == 0 || filter.is_null() {
         return LDAP_PARAM_ERROR;
     }
-    check_filter(&crate::strings::from_wide(filter))
+    read_text(filter).map_or_else(|err| err, |text| check_filter(&text))
 }
 
 pub unsafe extern "win64" fn ldap_explode_dnA(dn: LPCSTR, notypes: u32) -> *mut LPSTR {
-    let Some(names) = crate::strings::from_ansi_opt(dn).and_then(|s| dn::explode(&s, notypes != 0))
+    let Some(names) = read_text(dn)
+        .ok()
+        .and_then(|s| dn::explode(&s, notypes != 0))
     else {
         return ptr::null_mut();
     };
@@ -1581,7 +1208,9 @@ pub unsafe extern "win64" fn ldap_explode_dnA(dn: LPCSTR, notypes: u32) -> *mut 
 }
 
 pub unsafe extern "win64" fn ldap_explode_dnW(dn: LPCWSTR, notypes: u32) -> *mut LPWSTR {
-    let Some(names) = crate::strings::from_wide_opt(dn).and_then(|s| dn::explode(&s, notypes != 0))
+    let Some(names) = read_text(dn)
+        .ok()
+        .and_then(|s| dn::explode(&s, notypes != 0))
     else {
         return ptr::null_mut();
     };
@@ -1589,47 +1218,46 @@ pub unsafe extern "win64" fn ldap_explode_dnW(dn: LPCWSTR, notypes: u32) -> *mut
 }
 
 pub unsafe extern "win64" fn ldap_dn2ufnA(dn: LPCSTR) -> LPSTR {
-    match crate::strings::from_ansi_opt(dn).and_then(|s| dn::to_ufn(&s)) {
+    match read_text(dn).ok().and_then(|s| dn::to_ufn(&s)) {
         Some(name) => alloc_heap_cstr(&name),
         None => ptr::null_mut(),
     }
 }
 
 pub unsafe extern "win64" fn ldap_dn2ufnW(dn: LPCWSTR) -> LPWSTR {
-    match crate::strings::from_wide_opt(dn).and_then(|s| dn::to_ufn(&s)) {
+    match read_text(dn).ok().and_then(|s| dn::to_ufn(&s)) {
         Some(name) => alloc_heap_wstr(&name),
         None => ptr::null_mut(),
     }
 }
 
-unsafe fn convert_ufn<T>(
-    read: impl FnOnce() -> Option<String>,
-    dst: *mut *mut T,
-    allocate: unsafe fn(&str) -> *mut T,
-) -> u32 {
-    if dst.is_null() {
+unsafe fn convert_ufn<T: Copy>(name: *const T, dst: *mut *mut T) -> u32 {
+    if !guest_span(dst, 1, true) {
         return LDAP_PARAM_ERROR;
     }
-    let name = read();
-    dst.write_unaligned(ptr::null_mut());
-    let Some(text) = name else {
+    if name.is_null() {
+        dst.write_unaligned(ptr::null_mut());
         return LDAP_SUCCESS;
+    }
+    let Ok(text) = read_text(name) else {
+        return LDAP_PARAM_ERROR;
     };
     let value = dn::from_ufn(&text).unwrap_or(text);
-    let result = allocate(&value);
-    if result.is_null() {
-        return LDAP_NO_MEMORY;
-    }
+    let result = alloc_text(&value);
     dst.write_unaligned(result);
-    LDAP_SUCCESS
+    if result.is_null() {
+        LDAP_NO_MEMORY
+    } else {
+        LDAP_SUCCESS
+    }
 }
 
 pub unsafe extern "win64" fn ldap_ufn2dnA(name: LPCSTR, dn: *mut LPSTR) -> u32 {
-    convert_ufn(|| crate::strings::from_ansi_opt(name), dn, alloc_heap_cstr)
+    convert_ufn(name, dn)
 }
 
 pub unsafe extern "win64" fn ldap_ufn2dnW(name: LPCWSTR, dn: *mut LPWSTR) -> u32 {
-    convert_ufn(|| crate::strings::from_wide_opt(name), dn, alloc_heap_wstr)
+    convert_ufn(name, dn)
 }
 
 pub unsafe extern "win64" fn LdapGetLastError() -> u32 {
@@ -1868,24 +1496,44 @@ mod tests {
             assert_eq!(crate::lookup_ordinal(dll, ordinal), Some(ptr), "{name}");
         }
         for &(alias, ansi) in &[
+            (17, 55),
+            (19, 75),
             (22, 117),
+            (25, 169),
             (30, 132),
             (31, 232),
             (32, 126),
             (33, 166),
+            (34, 139),
             (35, 141),
             (37, 96),
             (38, 223),
             (39, 121),
+            (43, 189),
             (50, 207),
+            (51, 209),
+            (52, 86),
             (60, 215),
+            (78, 80),
+            (83, 84),
             (89, 90),
             (92, 93),
+            (98, 99),
+            (101, 102),
             (129, 130),
+            (136, 137),
             (143, 144),
+            (171, 172),
+            (174, 175),
+            (177, 178),
+            (180, 181),
+            (192, 193),
+            (195, 196),
             (197, 119),
             (200, 146),
+            (204, 205),
             (211, 212),
+            (217, 218),
             (220, 221),
         ] {
             assert_eq!(
@@ -2214,6 +1862,15 @@ mod tests {
             ldap_memfreeW(dn);
             assert_eq!(ldap_ufn2dnW(ptr::null(), out), LDAP_SUCCESS);
             assert!(out.read_unaligned().is_null());
+            for (text, expected) in [
+                (c"cn;lang-en=Lee,o=Org,C=US", "cn;lang-en=Lee,o=Org,C=US"),
+                (c"Lee;Design;Example;US", "CN=Lee,OU=Design,O=Example,C=US"),
+            ] {
+                let mut copy = ptr::null_mut();
+                assert_eq!(ldap_ufn2dnA(text.as_ptr().cast(), &mut copy), LDAP_SUCCESS);
+                assert_eq!(crate::strings::from_ansi(copy), expected);
+                ldap_memfreeA(copy);
+            }
             let broken = b"cn=unfinished\\\0";
             let mut copy = ptr::null_mut();
             assert_eq!(ldap_ufn2dnA(broken.as_ptr(), &mut copy), LDAP_SUCCESS);
@@ -2224,6 +1881,31 @@ mod tests {
                 ldap_ufn2dnA(broken.as_ptr(), ptr::null_mut()),
                 LDAP_PARAM_ERROR
             );
+        }
+    }
+
+    #[test]
+    fn local_vector_release_keeps_headers_and_borrowed_strings_alive() {
+        unsafe {
+            let ld = ldap_initA(c"directory.invalid".as_ptr().cast(), 0);
+            let mut host: LPSTR = ptr::null_mut();
+            assert_eq!(
+                ldap_get_optionA(ld, 0x30, ptr::from_mut(&mut host).cast()),
+                LDAP_SUCCESS
+            );
+            let list = crate::heap::alloc(4 * std::mem::size_of::<usize>(), true).cast::<LPSTR>();
+            assert!(!list.is_null());
+            // Even a damaged vector must not release itself before its
+            // remaining slots have been read, or take the session with it.
+            list.write_unaligned(list.cast());
+            list.add(1).write_unaligned(ld as LPSTR);
+            list.add(2).write_unaligned(host);
+            list.add(3).write_unaligned(ptr::null_mut());
+            assert_eq!(ldap_value_freeA(list), LDAP_SUCCESS);
+            assert!(is_internal(ld));
+            assert!(is_internal(host as usize));
+            assert_eq!(read_text(host).unwrap(), "directory.invalid");
+            assert_eq!(ldap_unbind(ld), LDAP_SUCCESS);
         }
     }
 
@@ -2274,6 +1956,7 @@ mod tests {
             assert!(!copy.is_null());
             data.fill(0);
             assert_eq!(berval_bytes(copy), Some(&[1, 0, 255, 3][..]));
+            assert_eq!(copy.cast::<u8>().add(4).cast::<u32>().read_unaligned(), 0);
             assert_eq!(copy.read_unaligned().bv_val, copy.add(1).cast::<u8>());
             assert_eq!(copy.read_unaligned().bv_val.add(4).read(), 0);
 
@@ -2355,6 +2038,25 @@ mod tests {
     fn local_ber_arm64_thunk_register_and_stack_slots() {
         unsafe {
             let writer = ber_alloc_t(1);
+            // With no active guest stack the direct-call thunk owns twelve
+            // slots including the handle and the format itself.
+            assert_eq!(
+                ber_printf(
+                    writer as u64,
+                    c"iiiiiiiiiii".as_ptr() as u64,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10
+                ),
+                -1
+            );
             let fmt = c"{iiii}".as_ptr() as u64;
             assert_eq!(
                 ber_printf(writer as u64, fmt, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0),
@@ -2682,6 +2384,52 @@ mod tests {
     }
 
     #[test]
+    fn local_ber_handles_and_owned_outputs_reject_stale_and_overlapping_slots() {
+        unsafe {
+            let reader = reader_for(b"\x30\x06\x04\x01x\x04\x01y");
+            let mut pair = [usize::MAX; 2];
+            let first = pair.as_mut_ptr().cast::<u8>();
+            assert_eq!(
+                ber_first_element(reader, first.cast(), first.add(1).cast()),
+                ber::ERROR
+            );
+            for offset in [0, 1, 7] {
+                assert_eq!(
+                    format_ber(
+                        false,
+                        reader,
+                        c"{aa}",
+                        &[first as u64, first.add(offset) as u64]
+                    ),
+                    -1
+                );
+                assert_eq!(pair, [usize::MAX; 2]);
+            }
+            let (mut a, mut b) = (ptr::null_mut::<u8>(), ptr::null_mut::<u8>());
+            assert_eq!(
+                format_ber(false, reader, c"{aa}", &[slot(&mut a), slot(&mut b)]),
+                0
+            );
+            assert_eq!(crate::strings::from_ansi(a), "x");
+            assert_eq!(crate::strings::from_ansi(b), "y");
+            ldap_memfreeA(a);
+            ldap_memfreeA(b);
+            ber_free(reader, 1);
+            let other = reader_for(b"\x02\x01\x05\x02\x01\x06");
+            for stale in [reader, 1, usize::MAX] {
+                assert_eq!(ber_peek_tag(stale, first.cast()), ber::ERROR);
+                assert_eq!(format_ber(false, stale, c"x", &[]), -1);
+                ber_free(stale, 1);
+            }
+            let mut value = 0i32;
+            let both = slot(&mut value);
+            assert_eq!(format_ber(false, other, c"ii", &[both, both]), 0);
+            assert_eq!(value, 6);
+            ber_free(other, 1);
+        }
+    }
+
+    #[test]
     fn local_ber_integer_and_length_boundaries() {
         unsafe {
             let nums = [
@@ -2927,7 +2675,12 @@ mod tests {
             ldap_memfreeA(dn2_ptr);
             assert_eq!(ldap_next_entry(ld, e2), 0);
 
-            assert_eq!(ldap_msgfree(msg), TAG_SEARCH_RESULT_DONE as u32);
+            assert_eq!(
+                message(msg).unwrap().msg_type,
+                TAG_SEARCH_RESULT_DONE as u32
+            );
+            assert_eq!(ldap_msgfree(msg), LDAP_SUCCESS);
+            assert!(message(msg).is_none());
             assert_eq!(ldap_unbind_s(ld), LDAP_SUCCESS);
         }
 
@@ -2943,6 +2696,94 @@ mod tests {
                 Some(v) => std::env::set_var("PORT_OFFLINE", v),
                 None => std::env::remove_var("PORT_OFFLINE"),
             }
+        }
+    }
+
+    #[test]
+    fn offline_search_compare_and_paging_leave_no_outstanding_requests() {
+        let _guard = EnvGuard {
+            prev: std::env::var("PORT_OFFLINE").ok(),
+        };
+        std::env::set_var("PORT_OFFLINE", "1");
+        unsafe {
+            let ld = ldap_initW(ptr::null(), 0);
+            assert_ne!(ld, 0);
+            assert_eq!(ldap_connect(ld, ptr::null()), LDAP_SERVER_DOWN);
+            let mut reply = usize::MAX;
+            let filter = crate::strings::to_wide_z("(objectClass=*)");
+            assert_eq!(
+                ldap_search_sW(
+                    ld,
+                    ptr::null(),
+                    0,
+                    filter.as_ptr(),
+                    ptr::null(),
+                    0,
+                    &mut reply
+                ),
+                LDAP_SERVER_DOWN
+            );
+            assert_eq!(reply, 0);
+            let mut id = 0xfeedbeef;
+            let filter = c"(objectClass=*)".as_ptr().cast();
+            assert_eq!(
+                ldap_search_extA(
+                    ld,
+                    ptr::null(),
+                    0,
+                    filter,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    0,
+                    &mut id
+                ),
+                LDAP_SERVER_DOWN
+            );
+            assert_eq!(id, 0xfeedbeef);
+            assert_eq!(
+                ldap_compare_sW(
+                    ld,
+                    ptr::null(),
+                    crate::strings::to_wide_z("cn").as_ptr(),
+                    crate::strings::to_wide_z("Example").as_ptr()
+                ),
+                LDAP_SERVER_DOWN
+            );
+            let page = ldap_search_init_pageA(
+                ld,
+                ptr::null(),
+                0,
+                filter,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                0,
+                0,
+                ptr::null(),
+            );
+            assert_ne!(page, 0);
+            let mut count = 77;
+            reply = usize::MAX;
+            assert_eq!(
+                ldap_get_next_page_s(ld, page, ptr::null(), 10, &mut count, &mut reply),
+                LDAP_SERVER_DOWN
+            );
+            assert_eq!((count, reply), (77, 0));
+            assert_eq!(ldap_get_next_page(ld, page, 10, &mut id), LDAP_SERVER_DOWN);
+            assert_eq!(id, 0xfeedbeef);
+            assert_eq!(LdapGetLastError(), LDAP_SERVER_DOWN);
+            assert_eq!(ldap_search_abandon_page(ld, page), LDAP_SUCCESS);
+            {
+                let owner = session(ld).unwrap();
+                let state = owner.lock().unwrap();
+                assert!(state.stream.is_none());
+                assert!(state.pending.is_empty() && state.pages.is_empty());
+            }
+            assert_eq!(ldap_unbind(ld), LDAP_SUCCESS);
         }
     }
 

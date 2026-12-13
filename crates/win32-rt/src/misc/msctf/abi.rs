@@ -28,6 +28,37 @@ pub(super) fn guid_as_ptr(g: &Guid) -> *const u8 {
     (g as *const Guid) as *const u8
 }
 
+// Probe before invoking a guest callback or transferring ownership to an
+// output array. The pointer need not be naturally aligned on Win64.
+pub(super) fn valid_array<T>(pointer: *const T, count: u32, writable: bool) -> bool {
+    count == 0
+        || (!pointer.is_null()
+            && (count as usize)
+                .checked_mul(std::mem::size_of::<T>())
+                .is_some_and(|bytes| {
+                    crate::kernel32::memory::inaccessible(pointer as usize, bytes, writable)
+                        .is_none()
+                }))
+}
+
+pub(super) fn valid_output<T>(out: *mut T) -> bool {
+    valid_array(out, 1, true)
+}
+
+pub(super) unsafe fn valid_interface(object: *mut c_void, slots: u32) -> bool {
+    // Check both indirections before dispatching through a caller-provided
+    // vtable. Never accept a reference we have no way to retain or release.
+    let raw = object.cast::<*const usize>();
+    if !valid_array(raw, 1, false) {
+        return false;
+    }
+    let table = raw.read_unaligned();
+    slots >= 3
+        && valid_array(table, slots, false)
+        && table.add(1).read_unaligned() != 0
+        && table.add(2).read_unaligned() != 0
+}
+
 pub(super) const GUID_NULL: Guid = Guid::ZERO;
 
 // Standard COM IIDs
@@ -46,6 +77,9 @@ pub(super) const CLSID_TF_DISPLAYATTRIBUTEMGR: Guid =
     Guid::new(0x3CE74DE4, 0x53D3, 0x4D74, [0x8B, 0x83, 0x43, 0x1B, 0x38, 0x28, 0xBA, 0x53]);
 pub(super) const CLSID_TF_LANGBARMGR: Guid =
     Guid::new(0xEBB08C45, 0x6C4A, 0x4FDC, [0xAE, 0x53, 0x4E, 0xB8, 0xC4, 0xC7, 0xDB, 0x8E]);
+
+pub(super) const CLSID_TF_LANGBARITEMMGR: Guid =
+    crate::com::guid("b9931692-a2b3-4fab-bf33-9ec6f9fb96ac");
 
 // TSF Category / Profile GUIDs
 pub(super) const GUID_TFCAT_TIP_KEYBOARD: Guid =
@@ -133,6 +167,11 @@ pub(super) const IID_IENUMTFDISPLAYATTRIBUTEINFO: Guid =
     Guid::new(0x7CEF04D7, 0xCB75, 0x4E80, [0xA7, 0xAB, 0x5F, 0x5B, 0xC7, 0xD3, 0x32, 0xDE]);
 pub(super) const IID_ITFLANGBARMGR: Guid =
     Guid::new(0x87955690, 0xE627, 0x11D2, [0x8D, 0xDB, 0x00, 0x10, 0x5A, 0x27, 0x99, 0xB5]);
+
+pub(super) const IID_ITFLANGBARITEMMGR: Guid =
+    crate::com::guid("ba468c55-9956-4fb1-a59d-52a7dd7cc6aa");
+pub(super) const IID_IENUMTFLANGBARITEMS: Guid =
+    crate::com::guid("583f34d0-de25-11d2-afdd-00105a2799b5");
 
 // HRESULTs
 pub(super) const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as i32;
@@ -437,6 +476,14 @@ impl OwnedVariant {
         u16::from_le_bytes([self.0[0], self.0[1]]) == VT_EMPTY
     }
 
+    /// Transfer one existing IUnknown reference into a Win64 VARIANT.
+    pub(super) unsafe fn adopt_unknown(object: *mut c_void) -> Self {
+        let mut raw = [0u8; 24];
+        raw[..2].copy_from_slice(&VT_UNKNOWN.to_le_bytes());
+        raw.as_mut_ptr().add(8).cast::<*mut c_void>().write_unaligned(object);
+        Self(raw)
+    }
+
     pub(super) unsafe fn from_raw(src: *const u8) -> Self {
         let mut raw = [0u8; 24];
         std::ptr::copy_nonoverlapping(src, raw.as_mut_ptr(), 24);
@@ -687,7 +734,7 @@ unsafe extern "win64" fn enum_tf_com_clone(
     this: *mut EnumTfComObj,
     pp_enum: *mut *mut c_void,
 ) -> HRESULT {
-    if pp_enum.is_null() {
+    if !valid_output(pp_enum) {
         return E_INVALIDARG;
     }
     write_null_out(pp_enum);
@@ -711,12 +758,19 @@ unsafe extern "win64" fn enum_tf_com_next(
     pc_fetched: *mut u32,
 ) -> HRESULT {
     if !pc_fetched.is_null() {
+        if !valid_output(pc_fetched) {
+            return E_INVALIDARG;
+        }
         std::ptr::write_unaligned(pc_fetched, 0);
     }
-    if ul_count > 1 && pc_fetched.is_null() {
+    // ctfutb.h explicitly permits a null count for a language-bar batch.
+    if ul_count > 1
+        && pc_fetched.is_null()
+        && ComObj::inner(this).enum_iid != IID_IENUMTFLANGBARITEMS
+    {
         return E_INVALIDARG;
     }
-    if ul_count > 0 && rg_out.is_null() {
+    if !valid_array(rg_out, ul_count, true) {
         return E_INVALIDARG;
     }
     let inner = ComObj::inner(this);

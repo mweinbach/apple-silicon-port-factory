@@ -1,6 +1,8 @@
 // Ported from Wine 11.23 dlls/urlmon/ and dlls/iertutil/ (LGPL-2.1-or-later)
 // Wine 12.0-rc2 dlls/urlmon/format.c (Copyright 2005 Jacek Caban)
 // and dlls/urlmon/urlmon_main.c (Copyright 2000 Patrik Stridvall).
+// Wine 12.0-rc2 dlls/iertutil/uri.c (Copyright 2010 Jacek Caban,
+// 2010 Thomas Mullaly, 2026 Zhiyi Zhang).
 // Adapted to native COM dispatch and unaligned Win64 structures, LGPL-2.1-or-later.
 //! urlmon.dll: `IUri` COM object (`CreateUri`, `CreateUriWithFragment`,
 //! `CreateUriFromMultiByteString`), URL parsing/combining/comparing
@@ -26,6 +28,83 @@ use std::io::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
+mod encoding;
+mod file_protocol;
+mod session;
+use session::build_user_agent;
+
+mod security;
+pub use security::{CoInternetCreateSecurityManager, CompareSecurityIds};
+// @exports CoInternetCreateSecurityManager CompareSecurityIds
+
+mod zones;
+pub use zones::CoInternetCreateZoneManager;
+// @exports CoInternetCreateZoneManager
+
+mod features;
+pub(in crate::misc) use features::IsInternetESCEnabledLocal;
+pub use features::{
+    CoInternetIsFeatureEnabled, CoInternetIsFeatureEnabledForUrl,
+    CoInternetIsFeatureZoneElevationEnabled, CoInternetSetFeatureEnabled,
+};
+// @exports CoInternetIsFeatureEnabled CoInternetIsFeatureEnabledForUrl CoInternetIsFeatureZoneElevationEnabled
+// @exports CoInternetSetFeatureEnabled
+
+mod binding;
+pub(crate) use binding::create_bind_context;
+pub use binding::{BindAsyncMoniker, CreateAsyncBindCtx, CreateAsyncBindCtxEx};
+// @exports BindAsyncMoniker CreateAsyncBindCtx CreateAsyncBindCtxEx
+
+mod links;
+pub use links::{
+    HlinkGoBack, HlinkGoForward,
+    HlinkNavigateMoniker, HlinkNavigateString, HlinkSimpleNavigateToMoniker,
+    HlinkSimpleNavigateToString,
+};
+// @exports HlinkGoBack HlinkGoForward
+// @exports HlinkNavigateMoniker HlinkNavigateString HlinkSimpleNavigateToMoniker HlinkSimpleNavigateToString
+
+mod mime;
+use mime::{detected_mime, sniff_mime_from_url};
+
+mod media;
+pub use media::{
+    CoGetClassObjectFromURL, FindMediaType, FindMediaTypeClass, GetClassFileOrMime, RegisterMediaTypeClass,
+    RegisterMediaTypes,
+};
+// @exports CoGetClassObjectFromURL FindMediaType FindMediaTypeClass GetClassFileOrMime RegisterMediaTypeClass RegisterMediaTypes
+
+mod stream;
+pub use stream::{
+    URLOpenBlockingStreamA, URLOpenBlockingStreamW, URLOpenPullStreamA,
+    URLOpenPullStreamW, URLOpenStreamA, URLOpenStreamW,
+};
+// @exports URLOpenPullStreamA URLOpenPullStreamW
+// @exports URLOpenBlockingStreamA URLOpenBlockingStreamW URLOpenStreamA URLOpenStreamW
+
+mod cache;
+pub use cache::{URLDownloadToCacheFileA, URLDownloadToCacheFileW};
+// @exports URLDownloadToCacheFileA URLDownloadToCacheFileW
+
+mod callback;
+pub use callback::{RegisterBindStatusCallback, RevokeBindStatusCallback};
+// @exports RegisterBindStatusCallback RevokeBindStatusCallback
+
+mod builder;
+pub use builder::CreateIUriBuilder;
+// @exports CreateIUriBuilder
+
+mod uri_ops;
+pub use uri_ops::{PrivateCoInternetCombineIUri, PrivateCoInternetParseIUri};
+// The iertutil.dll alias resolves these Wine 12.0-rc2 implementations through URLMON.
+// @exports PrivateCoInternetCombineIUri PrivateCoInternetParseIUri
+
+mod protocol;
+pub use protocol::{
+    CoInternetGetSecurityUrl, CoInternetGetSecurityUrlEx, CoInternetQueryInfo, MkParseDisplayNameEx,
+};
+// @exports CoInternetGetSecurityUrl CoInternetGetSecurityUrlEx CoInternetQueryInfo MkParseDisplayNameEx
+
 unsafe fn com_call_slot(obj: *mut c_void, slot: usize, args: &[u64]) -> Option<u64> {
     if obj.is_null() {
         return None;
@@ -37,6 +116,22 @@ unsafe fn com_call_slot(obj: *mut c_void, slot: usize, args: &[u64]) -> Option<u
     let method = std::ptr::read_unaligned(vtbl.add(slot));
     if method == 0 {
         return None;
+    }
+    // ProcessUrlAction and ProcessUrlActionEx/Ex2 use eight and nine
+    // arguments after this. Never omit the reserved or PUAFOUT stack slots.
+    match args.len() {
+        8 => {
+            let mut slots = [obj as u64; 9];
+            slots[1..].copy_from_slice(args);
+            return crate::call_guest9(method, slots);
+        }
+        9 => {
+            let mut slots = [obj as u64; 10];
+            slots[1..].copy_from_slice(args);
+            return crate::call_guest10(method, slots);
+        }
+        0..=7 => {}
+        _ => return None,
     }
     let a = |i: usize| args.get(i).copied().unwrap_or(0);
     Some(crate::call_guest8(
@@ -83,15 +178,36 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         name: "InitVariantFromGUIDAsString",
         ptr: crate::Ptr(propsys::InitVariantFromGUIDAsString as *const ()),
     },
+    // These Wine 12.0-rc2 dlls/urlmon/urlmon.spec entries are ordinal-only.
+    crate::Export {
+        name: "#108",
+        ptr: crate::Ptr(IsInternetESCEnabledLocal as *const ()),
+    },
+    crate::Export {
+        name: "#363",
+        ptr: crate::Ptr(propsys::InitVariantFromResource as *const ()),
+    },
+    crate::Export {
+        name: "#387",
+        ptr: crate::Ptr(propsys::VariantToUInt32WithDefault as *const ()),
+    },
+    crate::Export {
+        name: "#445",
+        ptr: crate::Ptr(session::map_browser_emulation_mode_to_user_agent as *const ()),
+    },
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
+    (108, "#108"),
     (328, "VariantCompare"),
     (329, "VariantToGUID"),
     (331, "InitPropVariantFromBuffer"),
     (335, "InitVariantFromBuffer"),
     (350, "PropVariantToGUID"),
     (362, "InitVariantFromGUIDAsString"),
+    (363, "#363"),
+    (387, "#387"),
+    (445, "#445"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -156,6 +272,9 @@ const URI_CREATE_ALLOW_IMPLICIT_FILE_SCHEME: u32 = 0x0004;
 const URI_CREATE_NOFRAG: u32 = 0x0008;
 const URI_CREATE_NO_CANONICALIZE: u32 = 0x0010;
 const URI_CREATE_FILE_USE_DOS_PATH: u32 = 0x0020;
+const URI_CREATE_NO_DECODE_EXTRA_INFO: u32 = 0x0080;
+const URI_CREATE_NO_CRACK_UNKNOWN_SCHEMES: u32 = 0x0400;
+const URI_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS: u32 = 0x8000;
 
 // URL_SCHEME
 const URL_SCHEME_UNKNOWN: u32 = 0;
@@ -181,7 +300,6 @@ const URL_SCHEME_WILDCARD: u32 = 23;
 
 // URLZONE
 const URLZONE_LOCAL_MACHINE: u32 = 0;
-const URLZONE_INTRANET: u32 = 1;
 const URLZONE_INTERNET: u32 = 3;
 
 // PARSEACTION
@@ -223,9 +341,6 @@ const BINDSTATUS_ENDDOWNLOADDATA: u32 = 6;
 // URL_DONT_SIMPLIFY / URL_UNESCAPE
 const URL_DONT_SIMPLIFY: u32 = 0x0800_0000;
 const URL_UNESCAPE_FLAG: u32 = 0x1000_0000;
-
-// Feature count
-const FEATURE_ENTRY_COUNT: usize = 28;
 
 // ---------------------------------------------------------------------------
 // URI Parsing, Domain Extraction & Canonicalization
@@ -300,7 +415,7 @@ fn classify_host(host: &str) -> u32 {
 }
 
 /// Ported from Wine 11.23 `dlls/urlmon/uri.c` (`find_domain_name`).
-fn extract_domain_name(host: &str) -> Option<String> {
+pub(super) fn extract_domain_name(host: &str) -> Option<String> {
     const RECOGNIZED_TLDS: &[&str] = &["com", "edu", "gov", "int", "mil", "net", "org"];
     if host.len() < 4 || classify_host(host) == URI_HOST_IPV4 || classify_host(host) == URI_HOST_IPV6
     {
@@ -396,6 +511,14 @@ fn normalize_dot_segments(path: &str) -> String {
     out
 }
 
+fn normalize_uri_path(scheme: u32, path: &str) -> String {
+    // A drive prefix is a root, not a segment that ".." can consume.
+    if scheme == URL_SCHEME_FILE && path.strip_prefix('/').is_some_and(is_dos_drive_path) {
+        return format!("{}{}", &path[..3], normalize_dot_segments(&path[3..]));
+    }
+    normalize_dot_segments(path)
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -440,8 +563,138 @@ fn is_dos_drive_path(s: &str) -> bool {
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
 }
 
+/// Parsed and builder-generated components enter the same canonicalization
+/// path. A builder may specify a DWORD port or a host containing a literal
+/// colon. Joining and reparsing the text would lose those distinctions.
+struct UriComponents {
+    scheme_name: Option<String>,
+    user_name: Option<String>,
+    password: Option<String>,
+    host: Option<String>,
+    explicit_port: Option<u32>,
+    path: String,
+    query: Option<String>,
+    fragment: Option<String>,
+    has_authority: bool,
+}
+
+impl UriComponents {
+    fn scheme(&self) -> u32 {
+        self.scheme_name
+            .as_deref()
+            .map_or(URL_SCHEME_UNKNOWN, scheme_from_name)
+    }
+
+    fn user_info(&self) -> Option<String> {
+        match &self.password {
+            Some(pass) => Some(format!(
+                "{}:{pass}",
+                self.user_name.as_deref().unwrap_or_default()
+            )),
+            None => self.user_name.clone(),
+        }
+    }
+
+    fn authority(&self, display: bool) -> Option<String> {
+        if !self.has_authority {
+            return None;
+        }
+        let mut out = String::new();
+        if !display || self.scheme() == URL_SCHEME_UNKNOWN {
+            if let Some(user_info) = self.user_info() {
+                out.push_str(&user_info);
+                out.push('@');
+            }
+        }
+        if let Some(host) = &self.host {
+            out.push_str(host);
+        }
+        if let Some(port) = self.explicit_port {
+            if Some(port) != default_port_for_scheme(self.scheme()) {
+                out.push(':');
+                out.push_str(&port.to_string());
+            }
+        }
+        (!out.is_empty() || self.host.is_some()).then_some(out)
+    }
+
+    fn serialize(&self, display: bool) -> String {
+        let mut s = String::new();
+        if let Some(name) = &self.scheme_name {
+            s.push_str(name);
+            s.push(':');
+        }
+        if self.has_authority {
+            s.push_str("//");
+            if let Some(auth) = self.authority(display) {
+                s.push_str(&auth);
+            }
+            if !self.path.is_empty() && !self.path.starts_with('/') {
+                s.push('/');
+            }
+        }
+        s.push_str(&self.path);
+        if let Some(query) = &self.query {
+            s.push_str(query);
+        }
+        if let Some(fragment) = &self.fragment {
+            s.push_str(fragment);
+        }
+        s
+    }
+}
+
+// Extra information uses the RFC 3986 unreserved set for decoding. Escaped
+// delimiters stay escaped, even when the other characters are canonicalized.
+fn canonical_extra_info(input: &str, flags: u32) -> String {
+    let unreserved = |ch: char| ch.is_ascii_alphanumeric() || "-._~".contains(ch);
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            let mut next = chars.clone();
+            if let (Some(hi), Some(lo)) = (next.next(), next.next()) {
+                if let (Some(a), Some(b)) = (hi.to_digit(16), lo.to_digit(16)) {
+                    let decoded = char::from((a * 16 + b) as u8);
+                    if unreserved(decoded) {
+                        out.push(decoded);
+                        chars = next;
+                        continue;
+                    }
+                }
+            }
+        } else if flags & URI_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS == 0
+            && ch.is_ascii()
+            && !unreserved(ch)
+            && !":/?#[]@!$&'()*+,;=\\".contains(ch)
+        {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[ch as usize >> 4] as char);
+            out.push(HEX[ch as usize & 15] as char);
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+
+fn valid_percent_escapes(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    while let Some(ch) = bytes.next() {
+        if ch == b'%' && !(bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+            && bytes.next().is_some_and(|b| b.is_ascii_hexdigit()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Clone, Debug)]
 struct ParsedUri {
+    create_flags: u32,
     raw_uri: String,
     absolute_uri: Option<String>,
     display_uri: Option<String>,
@@ -460,7 +713,6 @@ struct ParsedUri {
     path_and_query: Option<String>,
     fragment: Option<String>,
     extension: Option<String>,
-    zone: Option<u32>,
     is_relative: bool,
     has_authority: bool,
 }
@@ -518,10 +770,16 @@ impl ParsedUri {
         }
 
         if scheme_name.is_none() {
-            if !allow_rel {
+            // Wine 12.0-rc2 dlls/iertutil/uri.c gives the implicit wildcard
+            // precedence over a relative URI (CoInternetGetSecurityUrlEx).
+            if allow_wild {
+                scheme_name = Some("*".to_string());
+                scheme_val = URL_SCHEME_WILDCARD;
+            } else if allow_rel {
+                is_relative = true;
+            } else {
                 return Err(E_INVALIDARG);
             }
-            is_relative = true;
         }
 
         let is_hier = matches!(
@@ -536,17 +794,33 @@ impl ParsedUri {
             }
         }
 
+        if scheme_val == URL_SCHEME_FILE {
+            // A DOS drive after file:// is a path, never a host and port.
+            if rest_owned.strip_prefix("//").is_some_and(is_dos_drive_path) {
+                rest_owned.insert(2, '/');
+            } else if is_dos_drive_path(&rest_owned) {
+                rest_owned.insert_str(0, "///");
+            } else if rest_owned.starts_with("////") {
+                rest_owned = format!("//{}", rest_owned.trim_start_matches('/'));
+            }
+        }
+
         let mut has_authority = false;
-        let mut user_info: Option<String> = None;
         let mut user_name: Option<String> = None;
         let mut password: Option<String> = None;
         let mut host: Option<String> = None;
-        let mut host_type: Option<u32> = None;
-        let mut domain: Option<String> = None;
         let mut explicit_port: Option<u32> = None;
-        let mut path_str: String;
+        let path_str: String;
 
-        if let Some(after_slashes) = rest_owned.strip_prefix("//") {
+        if scheme_name.is_some()
+            && scheme_val == URL_SCHEME_UNKNOWN
+            && flags & URI_CREATE_NO_CRACK_UNKNOWN_SCHEMES != 0
+            && rest_owned.starts_with("//")
+        {
+            // Wine 12 iertutil/uri.c treats the authority as opaque path
+            // text. Preserve its two slashes without creating a host.
+            path_str = format!("/.{rest_owned}");
+        } else if let Some(after_slashes) = rest_owned.strip_prefix("//") {
             has_authority = true;
             let slash_pos = after_slashes.find('/').unwrap_or(after_slashes.len());
             let auth_slice = &after_slashes[..slash_pos];
@@ -554,9 +828,8 @@ impl ParsedUri {
 
             let hostport = if let Some(at) = auth_slice.rfind('@') {
                 let ui = &auth_slice[..at];
-                user_info = Some(ui.to_string());
                 if let Some((u, p)) = ui.split_once(':') {
-                    user_name = Some(u.to_string());
+                    user_name = (!u.is_empty()).then(|| u.to_string());
                     password = Some(p.to_string());
                 } else {
                     user_name = Some(ui.to_string());
@@ -570,8 +843,10 @@ impl ParsedUri {
                 if let Some(end_b) = hostport.find(']') {
                     let h = &hostport[..=end_b];
                     let after = &hostport[end_b + 1..];
-                    let p = after.strip_prefix(':');
-                    (h, p)
+                    if !after.is_empty() && !after.starts_with(':') {
+                        return Err(E_INVALIDARG);
+                    }
+                    (h, after.strip_prefix(':'))
                 } else {
                     return Err(E_INVALIDARG);
                 }
@@ -592,15 +867,7 @@ impl ParsedUri {
             }
 
             if !h_part.is_empty() {
-                let h_canon = if no_canon {
-                    h_part.to_string()
-                } else {
-                    h_part.to_ascii_lowercase()
-                };
-                let ht = classify_host(&h_canon);
-                domain = extract_domain_name(&h_canon);
-                host = Some(h_canon);
-                host_type = Some(ht);
+                host = Some(h_part.to_owned());
             } else if scheme_val == URL_SCHEME_HTTP || scheme_val == URL_SCHEME_HTTPS {
                 return Err(E_INVALIDARG);
             }
@@ -608,151 +875,128 @@ impl ParsedUri {
             path_str = rest_owned;
         }
 
-        // Canonicalize path
-        if has_authority && path_str.is_empty() && matches!(scheme_val, URL_SCHEME_HTTP | URL_SCHEME_HTTPS | URL_SCHEME_FTP) {
-            path_str = "/".to_string();
+        Ok(Self::compose(
+            UriComponents {
+                scheme_name,
+                user_name,
+                password,
+                host,
+                explicit_port,
+                path: path_str,
+                query,
+                fragment,
+                has_authority,
+            },
+            raw_uri,
+            flags,
+        ))
+    }
+
+    fn compose(mut parts: UriComponents, raw_uri: String, flags: u32) -> Self {
+        let scheme = parts.scheme();
+        let is_relative = parts.scheme_name.is_none();
+        let no_canon = flags & URI_CREATE_NO_CANONICALIZE != 0;
+        if let Some(name) = parts.scheme_name.as_mut() {
+            name.make_ascii_lowercase();
         }
-        if !no_canon && (is_hier || is_relative) && !path_str.is_empty() {
-            path_str = normalize_dot_segments(&path_str);
-            path_str = percent_encode_spaces(&path_str);
+        if !no_canon {
+            if let Some(host) = parts.host.as_mut() {
+                host.make_ascii_lowercase();
+            }
+            if parts.has_authority && parts.path.is_empty() && scheme != URL_SCHEME_WILDCARD {
+                parts.path.push('/');
+            }
+            if (is_relative
+                || matches!(
+                    scheme,
+                    URL_SCHEME_HTTP
+                        | URL_SCHEME_HTTPS
+                        | URL_SCHEME_FTP
+                        | URL_SCHEME_FILE
+                        | URL_SCHEME_GOPHER
+                ))
+                && !parts.path.is_empty()
+            {
+                parts.path = normalize_uri_path(scheme, &parts.path.replace('\\', "/"));
+                if flags & URI_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS == 0 {
+                    parts.path = percent_encode_spaces(&parts.path);
+                }
+            }
         }
-
-        // Extract extension from last path segment
-        let extension = {
-            let last_seg = path_str.rsplit('/').next().unwrap_or("");
-            if let Some(dot) = last_seg.rfind('.') {
-                if dot + 1 < last_seg.len() {
-                    Some(last_seg[dot..].to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
+        if scheme != URL_SCHEME_UNKNOWN && flags & URI_CREATE_NO_DECODE_EXTRA_INFO == 0 {
+            for value in [&mut parts.query, &mut parts.fragment]
+                .into_iter()
+                .flatten()
+            {
+                *value = canonical_extra_info(value, flags);
             }
-        };
-
-        let def_port = default_port_for_scheme(scheme_val);
-        let port = explicit_port.or(def_port);
-
-        // Build authority string (host[:non-default-port])
-        let authority = if let Some(ref h) = host {
-            let mut a = h.clone();
-            if let Some(p) = explicit_port {
-                if Some(p) != def_port {
-                    a.push(':');
-                    a.push_str(&p.to_string());
-                }
-            }
-            Some(a)
+        }
+        let absolute_uri = (!is_relative).then(|| parts.serialize(false));
+        let display_uri = if scheme == URL_SCHEME_FILE && flags & URI_CREATE_FILE_USE_DOS_PATH != 0
+        {
+            absolute_uri
+                .as_deref()
+                .and_then(file_url_to_dos_path)
+                .map(|path| format!("file://{path}"))
+                .unwrap_or_else(|| parts.serialize(true))
         } else {
-            None
+            parts.serialize(true)
         };
-
-        let path_opt = if path_str.is_empty() && !has_authority && is_relative && query.is_none() && fragment.is_none() {
-            Some(String::new())
-        } else if !path_str.is_empty() {
-            Some(path_str.clone())
+        let user_info = parts.user_info();
+        let authority = parts.authority(false);
+        let port = parts
+            .explicit_port
+            .or_else(|| default_port_for_scheme(scheme));
+        let domain = parts.host.as_deref().and_then(extract_domain_name);
+        let host_type = parts
+            .host
+            .as_deref()
+            .map_or(URI_HOST_UNKNOWN, classify_host);
+        let path = if parts.path.is_empty()
+            && !(is_relative
+                && !parts.has_authority
+                && parts.query.is_none()
+                && parts.fragment.is_none())
+        {
+            None
         } else {
-            None
+            Some(parts.path)
         };
-
-        let path_and_query = match (&path_opt, &query) {
+        let extension = path
+            .as_deref()
+            .and_then(|p| p.rsplit('/').next())
+            .and_then(|name| name.rfind('.').map(|dot| &name[dot..]))
+            .filter(|ext| ext.len() > 1)
+            .map(str::to_owned);
+        let path_and_query = match (&path, &parts.query) {
             (Some(p), Some(q)) => Some(format!("{p}{q}")),
             (Some(p), None) => Some(p.clone()),
             (None, Some(q)) => Some(q.clone()),
             (None, None) => None,
         };
-
-        let (absolute_uri, display_uri) = if let Some(ref sname) = scheme_name {
-            let mut abs = format!("{sname}:");
-            let mut disp = format!("{sname}:");
-            if has_authority {
-                abs.push_str("//");
-                disp.push_str("//");
-                if let Some(ref ui) = user_info {
-                    abs.push_str(ui);
-                    abs.push('@');
-                    if let Some(ref u) = user_name {
-                        disp.push_str(u);
-                        disp.push('@');
-                    }
-                }
-                if let Some(ref h) = host {
-                    abs.push_str(h);
-                    disp.push_str(h);
-                }
-                if let Some(p) = explicit_port {
-                    if Some(p) != def_port {
-                        let ps = format!(":{p}");
-                        abs.push_str(&ps);
-                        disp.push_str(&ps);
-                    }
-                }
-            }
-            if let Some(ref pq) = path_and_query {
-                abs.push_str(pq);
-                disp.push_str(pq);
-            }
-            if let Some(ref f) = fragment {
-                abs.push_str(f);
-                disp.push_str(f);
-            }
-            let disp_final = if scheme_val == URL_SCHEME_FILE
-                && (flags & URI_CREATE_FILE_USE_DOS_PATH) != 0
-            {
-                file_url_to_dos_path(&abs).unwrap_or(disp)
-            } else {
-                disp
-            };
-            (Some(abs), Some(disp_final))
-        } else {
-            let mut rel = String::new();
-            if let Some(ref pq) = path_and_query {
-                rel.push_str(pq);
-            }
-            if let Some(ref f) = fragment {
-                rel.push_str(f);
-            }
-            (None, Some(rel))
-        };
-
-        let zone = if is_relative {
-            None
-        } else if scheme_val == URL_SCHEME_FILE {
-            Some(URLZONE_LOCAL_MACHINE)
-        } else if let Some(ref h) = host {
-            if h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || !h.contains('.') {
-                Some(URLZONE_INTRANET)
-            } else {
-                Some(URLZONE_INTERNET)
-            }
-        } else {
-            Some(URLZONE_INTERNET)
-        };
-
-        Ok(Self {
+        Self {
             raw_uri,
             absolute_uri,
-            display_uri,
+            display_uri: Some(display_uri),
             authority,
-            scheme_name,
-            scheme: scheme_val,
+            scheme_name: parts.scheme_name,
+            scheme,
             user_info,
-            user_name,
-            password,
-            host,
-            host_type,
+            user_name: parts.user_name,
+            password: parts.password,
+            host: parts.host,
+            host_type: Some(host_type),
             domain,
             port,
-            path: path_opt,
-            query,
+            path,
+            query: parts.query,
             path_and_query,
-            fragment,
+            fragment: parts.fragment,
             extension,
-            zone,
             is_relative,
-            has_authority,
-        })
+            has_authority: parts.has_authority,
+            create_flags: normalized_create_flags(flags),
+        }
     }
 
     fn string_prop(&self, prop: u32) -> Option<&str> {
@@ -763,7 +1007,9 @@ impl ParsedUri {
             URI_PROPERTY_DOMAIN => self.domain.as_deref(),
             URI_PROPERTY_EXTENSION => self.extension.as_deref(),
             URI_PROPERTY_FRAGMENT => self.fragment.as_deref(),
-            URI_PROPERTY_HOST => self.host.as_deref(),
+            URI_PROPERTY_HOST => self.host.as_deref().map(|host| {
+                host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host)
+            }),
             URI_PROPERTY_PASSWORD => self.password.as_deref(),
             URI_PROPERTY_PATH => self.path.as_deref(),
             URI_PROPERTY_PATH_AND_QUERY => self.path_and_query.as_deref(),
@@ -780,14 +1026,7 @@ impl ParsedUri {
         match prop {
             URI_PROPERTY_HOST_TYPE => self.host_type,
             URI_PROPERTY_PORT => self.port,
-            URI_PROPERTY_SCHEME => {
-                if self.is_relative {
-                    None
-                } else {
-                    Some(self.scheme)
-                }
-            }
-            URI_PROPERTY_ZONE => self.zone,
+            URI_PROPERTY_SCHEME => Some(self.scheme),
             _ => None,
         }
     }
@@ -830,104 +1069,31 @@ fn file_url_to_dos_path(url: &str) -> Option<String> {
     Some(dec)
 }
 
-fn combine_urls_rfc3986(base: &str, relative: &str, flags: u32) -> Result<String, HRESULT> {
-    let rel_trim = relative.trim();
-    if rel_trim.is_empty() {
-        return Ok(base.to_string());
-    }
-    // Check if relative already has a scheme
-    if let Some(colon) = rel_trim.find(':') {
-        let cand = &rel_trim[..colon];
-        if !cand.contains('/') && !cand.contains('\\') && is_valid_scheme_str(cand) {
-            let p = ParsedUri::parse(
-                rel_trim,
-                if (flags & URL_DONT_SIMPLIFY) != 0 {
-                    URI_CREATE_NO_CANONICALIZE
-                } else {
-                    0
-                },
-            )?;
-            return Ok(p.absolute_uri.unwrap_or_else(|| rel_trim.to_string()));
-        }
-    }
-
-    let base_parsed = ParsedUri::parse(base, URI_CREATE_ALLOW_IMPLICIT_FILE_SCHEME)?;
-    let scheme = base_parsed.scheme_name.as_deref().unwrap_or("http");
-
-    // Scheme-relative URL ("//host/path")
-    if let Some(after_slashes) = rel_trim.strip_prefix("//") {
-        let full = format!("{scheme}://{after_slashes}");
-        let p = ParsedUri::parse(&full, 0)?;
-        return Ok(p.absolute_uri.unwrap_or(full));
-    }
-
-    // Fragment-only ("#frag")
-    if rel_trim.starts_with('#') {
-        let b = base_parsed.absolute_uri.as_deref().unwrap_or(base);
-        let no_frag = b.split('#').next().unwrap_or(b);
-        return Ok(format!("{no_frag}{rel_trim}"));
-    }
-
-    // Query-only ("?query")
-    if rel_trim.starts_with('?') {
-        let b = base_parsed.absolute_uri.as_deref().unwrap_or(base);
-        let no_qf = b.split(['?', '#']).next().unwrap_or(b);
-        return Ok(format!("{no_qf}{rel_trim}"));
-    }
-
-    let (rel_path_q, rel_frag) = match rel_trim.find('#') {
-        Some(i) => (&rel_trim[..i], Some(&rel_trim[i..])),
-        None => (rel_trim, None),
-    };
-    let (rel_path, rel_query) = match rel_path_q.find('?') {
-        Some(i) => (&rel_path_q[..i], Some(&rel_path_q[i..])),
-        None => (rel_path_q, None),
-    };
-
-    let rel_path_norm = rel_path.replace('\\', "/");
-    let merged_path = if rel_path_norm.starts_with('/') {
-        rel_path_norm
-    } else {
-        let base_path = base_parsed.path.as_deref().unwrap_or("/");
-        if let Some(last_slash) = base_path.rfind('/') {
-            format!("{}{}", &base_path[..=last_slash], rel_path_norm)
+// Offline binding is limited to local drive paths. Never convert a remote
+// URL or UNC name into an implicit host filesystem access.
+fn local_file_path(parsed: &ParsedUri) -> Result<String, HRESULT> {
+    if parsed.scheme != URL_SCHEME_FILE {
+        return Err(if matches!(parsed.scheme, URL_SCHEME_HTTP | URL_SCHEME_HTTPS | URL_SCHEME_FTP) {
+            INET_E_DOWNLOAD_FAILURE
         } else {
-            format!("/{rel_path_norm}")
-        }
-    };
-
-    let final_path = if (flags & URL_DONT_SIMPLIFY) != 0 {
-        merged_path
-    } else {
-        normalize_dot_segments(&merged_path)
-    };
-
-    let mut out = format!("{scheme}:");
-    if base_parsed.has_authority {
-        out.push_str("//");
-        if let Some(ref ui) = base_parsed.user_info {
-            out.push_str(ui);
-            out.push('@');
-        }
-        if let Some(ref auth) = base_parsed.authority {
-            out.push_str(auth);
-        }
+            INET_E_UNKNOWN_PROTOCOL
+        });
     }
-    out.push_str(&final_path);
-    if let Some(q) = rel_query {
-        out.push_str(q);
+    let path = parsed.absolute_uri.as_deref().and_then(file_url_to_dos_path)
+        .ok_or(INET_E_INVALID_URL)?;
+    if !is_dos_drive_path(&path) || path.len() < 3 || path.contains('\0') {
+        return Err(INET_E_INVALID_URL);
     }
-    if let Some(f) = rel_frag {
-        out.push_str(f);
-    }
-    Ok(out)
+    Ok(path)
 }
 
 // ---------------------------------------------------------------------------
 // IUri COM Object (28 vtable slots matching urlmon.idl)
 // ---------------------------------------------------------------------------
 
+#[repr(C)]
 struct UriInner {
+    factory_vtbl: *const usize,
     parsed: ParsedUri,
 }
 
@@ -943,6 +1109,12 @@ unsafe extern "win64" fn uri_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
+    if !this.is_null() && !ppv.is_null() && read_guid(riid) == Some(builder::IID_IUriBuilderFactory) {
+        ComObj::add_ref(this);
+        let iface = std::ptr::addr_of_mut!((*this).inner.factory_vtbl);
+        std::ptr::write_unaligned(ppv, iface.cast());
+        return S_OK;
+    }
     qi_helper(this, riid, ppv, &[IID_IUri])
 }
 
@@ -950,29 +1122,35 @@ unsafe extern "win64" fn uri_get_property_bstr(
     this: *mut ComObj<UriInner>,
     uri_prop: u32,
     pbstr: *mut *mut u16,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
     if pbstr.is_null() {
         return E_POINTER;
+    }
+    if uri_prop == URI_PROPERTY_ZONE {
+        let empty = SysAllocStringLen(std::ptr::null(), 0);
+        std::ptr::write_unaligned(pbstr, empty);
+        return if empty.is_null() { E_OUTOFMEMORY } else { S_FALSE };
     }
     if uri_prop > URI_PROPERTY_STRING_LAST {
         write_null_out(pbstr);
         return E_INVALIDARG;
     }
     let parsed = &ComObj::inner(this).parsed;
-    match parsed.string_prop(uri_prop) {
-        Some(s) => {
-            let b = alloc_bstr_str(s);
+    match encoding::property(parsed, uri_prop, flags, false) {
+        Err(hr) => hr,
+        Ok(Some(s)) => {
+            let b = alloc_bstr_str(&s);
             if b.is_null() {
                 return E_OUTOFMEMORY;
             }
             std::ptr::write_unaligned(pbstr, b);
             S_OK
         }
-        None => {
+        Ok(None) => {
             let b = SysAllocStringLen(std::ptr::null(), 0);
             std::ptr::write_unaligned(pbstr, b);
-            S_FALSE
+            if b.is_null() { E_OUTOFMEMORY } else { S_FALSE }
         }
     }
 }
@@ -981,7 +1159,7 @@ unsafe extern "win64" fn uri_get_property_length(
     this: *mut ComObj<UriInner>,
     uri_prop: u32,
     pcch: *mut u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
     if pcch.is_null() {
         return E_POINTER;
@@ -991,12 +1169,16 @@ unsafe extern "win64" fn uri_get_property_length(
         return E_INVALIDARG;
     }
     let parsed = &ComObj::inner(this).parsed;
-    match parsed.string_prop(uri_prop) {
-        Some(s) => {
+    match encoding::property(parsed, uri_prop, flags, true) {
+        Err(hr) => {
+            std::ptr::write_unaligned(pcch, 0);
+            hr
+        }
+        Ok(Some(s)) => {
             std::ptr::write_unaligned(pcch, s.encode_utf16().count() as u32);
             S_OK
         }
-        None => {
+        Ok(None) => {
             std::ptr::write_unaligned(pcch, 0);
             S_FALSE
         }
@@ -1010,7 +1192,14 @@ unsafe extern "win64" fn uri_get_property_dword(
     _flags: u32,
 ) -> HRESULT {
     if pdw.is_null() {
-        return E_POINTER;
+        return E_INVALIDARG;
+    }
+    // Wine 12 dlls/iertutil/uri.c and the IUri tests distinguish this
+    // unsupported property from IInternetSecurityManager::MapUrlToZone.
+    // Never infer a zone from a file scheme or a dotless hostname.
+    if uri_prop == URI_PROPERTY_ZONE {
+        std::ptr::write_unaligned(pdw, u32::MAX);
+        return E_NOTIMPL;
     }
     if !(URI_PROPERTY_HOST_TYPE..=URI_PROPERTY_DWORD_LAST).contains(&uri_prop) {
         std::ptr::write_unaligned(pdw, 0);
@@ -1035,7 +1224,7 @@ unsafe extern "win64" fn uri_has_property(
     pf_has: *mut BOOL,
 ) -> HRESULT {
     if pf_has.is_null() {
-        return E_POINTER;
+        return E_INVALIDARG;
     }
     if uri_prop > URI_PROPERTY_DWORD_LAST {
         std::ptr::write_unaligned(pf_has, FALSE);
@@ -1207,6 +1396,28 @@ unsafe fn iuri_get_canonical_string(iuri: *mut c_void) -> Option<String> {
 // CreateUri, CreateUriWithFragment, CreateUriFromMultiByteString
 // ---------------------------------------------------------------------------
 
+fn normalized_create_flags(mut flags: u32) -> u32 {
+    // IUriBuilder compares effective flags, including the defaults for
+    // canonicalization, extra information, unknown schemes, HTML and IE.
+    for (negative, default) in [
+        (URI_CREATE_NO_CANONICALIZE, 0x0100),
+        (URI_CREATE_NO_DECODE_EXTRA_INFO, 0x0040),
+        (0x0400, 0x0200),
+        (0x1000, 0x0800),
+        (0x2000, 0x4000),
+    ] {
+        if flags & negative == 0 {
+            flags |= default;
+        }
+    }
+    flags
+}
+
+fn conflicting_create_flags(flags: u32) -> bool {
+    // Each mask pairs a Uri_CREATE option and its explicit negative.
+    [0x00c0, 0x0110, 0x0600, 0x1800, 0x6000].iter().any(|&pair| flags & pair == pair)
+}
+
 pub unsafe extern "win64" fn CreateUri(
     pwz_uri: LPCWSTR,
     dw_flags: u32,
@@ -1214,10 +1425,10 @@ pub unsafe extern "win64" fn CreateUri(
     pp_uri: *mut *mut c_void,
 ) -> HRESULT {
     if pp_uri.is_null() {
-        return E_POINTER;
+        return E_INVALIDARG;
     }
     write_null_out(pp_uri);
-    if pwz_uri.is_null() || dw_reserved != 0 {
+    if pwz_uri.is_null() || dw_reserved != 0 || conflicting_create_flags(dw_flags) {
         return E_INVALIDARG;
     }
     let s = strings::from_wide(pwz_uri);
@@ -1225,7 +1436,14 @@ pub unsafe extern "win64" fn CreateUri(
         Ok(p) => p,
         Err(hr) => return hr,
     };
-    let obj = ComObj::new(uri_vtbl(), UriInner { parsed });
+    new_uri(parsed, pp_uri)
+}
+
+unsafe fn new_uri(parsed: ParsedUri, pp_uri: *mut *mut c_void) -> HRESULT {
+    let obj = ComObj::new(uri_vtbl(), UriInner {
+        factory_vtbl: builder::factory_vtable(),
+        parsed,
+    });
     std::ptr::write_unaligned(pp_uri, obj as *mut c_void);
     S_OK
 }
@@ -1263,22 +1481,28 @@ pub unsafe extern "win64" fn CreateUriWithFragment(
 
 pub unsafe extern "win64" fn CreateUriFromMultiByteString(
     psz_ansi_input_uri: LPCSTR,
-    _dw_encoding_flags: u32,
-    _dw_code_page: u32,
+    dw_encoding_flags: u32,
+    dw_code_page: u32,
     dw_create_flags: u32,
     dw_reserved: usize,
     pp_uri: *mut *mut c_void,
 ) -> HRESULT {
     if pp_uri.is_null() {
-        return E_POINTER;
-    }
-    write_null_out(pp_uri);
-    if psz_ansi_input_uri.is_null() || dw_reserved != 0 {
         return E_INVALIDARG;
     }
-    let s = strings::from_ansi(psz_ansi_input_uri);
-    let w = strings::to_wide_z(&s);
-    CreateUri(w.as_ptr(), dw_create_flags, 0, pp_uri)
+    write_null_out(pp_uri);
+    if psz_ansi_input_uri.is_null() || dw_reserved != 0 || conflicting_create_flags(dw_create_flags) {
+        return E_INVALIDARG;
+    }
+    let bytes = strings::read_ansi_bytes_z(psz_ansi_input_uri, strings::DEFAULT_MAX_STR_LEN);
+    let text = match encoding::multibyte(&bytes, dw_encoding_flags, dw_code_page, dw_create_flags) {
+        Ok(text) => text,
+        Err(hr) => return hr,
+    };
+    match ParsedUri::parse(&text, dw_create_flags) {
+        Ok(parsed) => new_uri(parsed, pp_uri),
+        Err(hr) => hr,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,7 +1535,7 @@ unsafe fn write_parse_result(
 
 fn parse_url_action(url: &str, action: u32, flags: u32) -> Result<String, HRESULT> {
     match action {
-        PARSE_CANONICALIZE | PARSE_FRIENDLY => {
+        PARSE_FRIENDLY => {
             let cf = if (flags & URL_DONT_SIMPLIFY) != 0 {
                 URI_CREATE_NO_CANONICALIZE
             } else {
@@ -1324,25 +1548,9 @@ fn parse_url_action(url: &str, action: u32, flags: u32) -> Result<String, HRESUL
             }
             Ok(res)
         }
-        PARSE_SCHEMA => {
-            let Some(idx) = url.find(':') else {
-                return Ok(String::new());
-            };
-            Ok(url[..idx].to_string())
-        }
-        PARSE_DOMAIN | PARSE_SERVER | PARSE_SITE => {
+        PARSE_SERVER | PARSE_SITE => {
             let p = ParsedUri::parse(url, URI_CREATE_ALLOW_IMPLICIT_FILE_SCHEME).map_err(|_| E_FAIL)?;
             p.host.ok_or(E_FAIL)
-        }
-        PARSE_ROOTDOCUMENT => {
-            let p = ParsedUri::parse(url, 0).map_err(|_| E_FAIL)?;
-            if matches!(p.scheme, URL_SCHEME_HTTP | URL_SCHEME_HTTPS | URL_SCHEME_FTP) {
-                let s = p.scheme_name.as_deref().unwrap_or("http");
-                let h = p.host.as_deref().ok_or(E_FAIL)?;
-                Ok(format!("{s}://{h}"))
-            } else {
-                Err(E_FAIL)
-            }
         }
         PARSE_DOCUMENT => {
             let no_frag = url.split('#').next().unwrap_or(url);
@@ -1355,24 +1563,14 @@ fn parse_url_action(url: &str, action: u32, flags: u32) -> Result<String, HRESUL
                 Ok(String::new())
             }
         }
-        PARSE_ENCODE | PARSE_UNESCAPE | PARSE_DECODE => Ok(percent_decode(url)),
+        PARSE_DECODE => Ok(percent_decode(url)),
         PARSE_ESCAPE => Ok(percent_encode_spaces(url)),
-        PARSE_PATH_FROM_URL => file_url_to_dos_path(url).ok_or(E_INVALIDARG),
         PARSE_URL_FROM_PATH => {
             let norm = url.replace('\\', "/");
             if is_dos_drive_path(url) {
                 Ok(format!("file:///{}", percent_encode_spaces(&norm)))
             } else {
                 Ok(format!("file://{}", percent_encode_spaces(&norm)))
-            }
-        }
-        PARSE_SECURITY_URL | PARSE_SECURITY_DOMAIN => {
-            let p = ParsedUri::parse(url, 0).map_err(|_| E_FAIL)?;
-            let s = p.scheme_name.as_deref().ok_or(E_FAIL)?;
-            if let Some(ref h) = p.host {
-                Ok(format!("{s}:{h}"))
-            } else {
-                Ok(format!("{s}:"))
             }
         }
         PARSE_MIME => sniff_mime_from_url(url).ok_or(E_FAIL),
@@ -1392,12 +1590,7 @@ pub unsafe extern "win64" fn CoInternetParseUrl(
     if pwz_url.is_null() {
         return E_INVALIDARG;
     }
-    let url = strings::from_wide(pwz_url);
-    let insufficient = if parse_action == PARSE_SCHEMA { E_POINTER } else { S_FALSE };
-    match parse_url_action(&url, parse_action, dw_flags) {
-        Ok(res) => write_parse_result(&res, psz_result, cch_result, pcch_result, insufficient),
-        Err(hr) => hr,
-    }
+    protocol::parse_string(pwz_url, parse_action, dw_flags, psz_result, cch_result, pcch_result)
 }
 
 pub unsafe extern "win64" fn CoInternetParseIUri(
@@ -1416,14 +1609,14 @@ pub unsafe extern "win64" fn CoInternetParseIUri(
         std::ptr::write_unaligned(pcch_result, 0);
         return E_INVALIDARG;
     }
-    let Some(url) = iuri_get_canonical_string(p_iuri) else {
-        std::ptr::write_unaligned(pcch_result, 0);
-        return E_NOTIMPL;
-    };
-    match parse_url_action(&url, parse_action, dw_flags) {
-        Ok(res) => write_parse_result(&res, pwz_result, cch_result, pcch_result, E_POINTER),
-        Err(hr) => hr,
+    if let Some(hr) = uri_ops::parse_registered(
+        p_iuri, parse_action, dw_flags, pwz_result, cch_result, pcch_result,
+    ) {
+        return hr;
     }
+    PrivateCoInternetParseIUri(
+        p_iuri, parse_action, dw_flags, pwz_result, cch_result, pcch_result, _dw_reserved,
+    )
 }
 
 pub unsafe extern "win64" fn CoInternetCombineUrl(
@@ -1433,17 +1626,15 @@ pub unsafe extern "win64" fn CoInternetCombineUrl(
     pwz_result: *mut u16,
     cch_result: u32,
     pcch_result: *mut u32,
-    _dw_reserved: u32,
+    dw_reserved: u32,
 ) -> HRESULT {
     if pwz_base_url.is_null() || pwz_relative_url.is_null() {
         return E_INVALIDARG;
     }
-    let base = strings::from_wide(pwz_base_url);
-    let rel = strings::from_wide(pwz_relative_url);
-    match combine_urls_rfc3986(&base, &rel, dw_combine_flags) {
-        Ok(res) => write_parse_result(&res, pwz_result, cch_result, pcch_result, E_POINTER),
-        Err(hr) => hr,
-    }
+    protocol::combine_strings(
+        pwz_base_url, pwz_relative_url, dw_combine_flags,
+        pwz_result, cch_result, pcch_result, dw_reserved,
+    )
 }
 
 pub unsafe extern "win64" fn CoInternetCombineUrlEx(
@@ -1463,16 +1654,7 @@ pub unsafe extern "win64" fn CoInternetCombineUrlEx(
     if p_base_uri.is_null() {
         return E_INVALIDARG;
     }
-    let Some(base) = iuri_get_canonical_string(p_base_uri) else {
-        return E_NOTIMPL;
-    };
-    let rel = strings::from_wide(pwz_relative_url);
-    let combined = match combine_urls_rfc3986(&base, &rel, dw_combine_flags) {
-        Ok(c) => c,
-        Err(hr) => return hr,
-    };
-    let w = strings::to_wide_z(&combined);
-    CreateUri(w.as_ptr(), URI_CREATE_ALLOW_RELATIVE, 0, pp_combined_uri)
+    uri_ops::combine_url(p_base_uri, pwz_relative_url, dw_combine_flags, pp_combined_uri)
 }
 
 pub unsafe extern "win64" fn CoInternetCombineIUri(
@@ -1489,166 +1671,26 @@ pub unsafe extern "win64" fn CoInternetCombineIUri(
     if p_base_uri.is_null() || p_relative_uri.is_null() {
         return E_INVALIDARG;
     }
-    let Some(base) = iuri_get_canonical_string(p_base_uri) else {
-        return E_NOTIMPL;
-    };
-    let Some(rel) = iuri_get_canonical_string(p_relative_uri) else {
-        return E_NOTIMPL;
-    };
-    let combined = match combine_urls_rfc3986(&base, &rel, dw_combine_flags) {
-        Ok(c) => c,
-        Err(hr) => return hr,
-    };
-    let w = strings::to_wide_z(&combined);
-    CreateUri(w.as_ptr(), URI_CREATE_ALLOW_RELATIVE, 0, pp_combined_uri)
+    uri_ops::combine(p_base_uri, p_relative_uri, dw_combine_flags, pp_combined_uri)
 }
 
 pub unsafe extern "win64" fn CoInternetCompareUrl(
     pwz_url1: LPCWSTR,
     pwz_url2: LPCWSTR,
-    _dw_compare_flags: u32,
+    dw_compare_flags: u32,
 ) -> HRESULT {
     if pwz_url1.is_null() || pwz_url2.is_null() {
         return E_INVALIDARG;
     }
-    let u1 = strings::from_wide(pwz_url1);
-    let u2 = strings::from_wide(pwz_url2);
-    let c1 = ParsedUri::parse(&u1, URI_CREATE_ALLOW_RELATIVE)
-        .ok()
-        .and_then(|p| p.absolute_uri)
-        .unwrap_or(u1);
-    let c2 = ParsedUri::parse(&u2, URI_CREATE_ALLOW_RELATIVE)
-        .ok()
-        .and_then(|p| p.absolute_uri)
-        .unwrap_or(u2);
-    if c1 == c2 { S_OK } else { S_FALSE }
+    protocol::compare_strings(pwz_url1, pwz_url2, dw_compare_flags)
 }
 
 // ---------------------------------------------------------------------------
-// FindMimeFromData (Wine 11.23 dlls/urlmon/mimefilter.c)
+// FindMimeFromData (Wine 12.0-rc2 dlls/urlmon/mimefilter.c)
 // ---------------------------------------------------------------------------
-
-fn sniff_mime_from_url(url: &str) -> Option<String> {
-    let no_qf = url.split(['?', '#']).next().unwrap_or(url);
-    let dot = no_qf.rfind('.')?;
-    let ext = no_qf[dot..].to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        ".html" | ".htm" => "text/html",
-        ".xml" => "text/xml",
-        ".txt" | ".log" | ".ini" | ".cfg" => "text/plain",
-        ".css" => "text/css",
-        ".js" | ".mjs" => "application/javascript",
-        ".json" => "application/json",
-        ".svg" => "image/svg+xml",
-        ".png" => "image/png",
-        ".jpg" | ".jpeg" => "image/jpeg",
-        ".gif" => "image/gif",
-        ".bmp" => "image/bmp",
-        ".webp" => "image/webp",
-        ".ico" => "image/x-icon",
-        ".tif" | ".tiff" => "image/tiff",
-        ".pdf" => "application/pdf",
-        ".zip" => "application/x-zip-compressed",
-        ".gz" => "application/x-gzip-compressed",
-        ".wav" => "audio/wav",
-        ".mp3" => "audio/mpeg",
-        ".ogg" => "audio/ogg",
-        ".mp4" => "video/mp4",
-        ".avi" => "video/avi",
-        ".wasm" => "application/wasm",
-        ".exe" | ".dll" => "application/x-msdownload",
-        _ => return None,
-    };
-    Some(mime.to_string())
-}
-
-fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
-fn sniff_mime_from_bytes(buf: &[u8]) -> &'static str {
-    if contains_ascii_ci(buf, b"<html")
-        || contains_ascii_ci(buf, b"<head")
-        || contains_ascii_ci(buf, b"<body")
-        || contains_ascii_ci(buf, b"<!doctype html")
-    {
-        return "text/html";
-    }
-    if contains_ascii_ci(buf, b"<?xml ") {
-        return "text/xml";
-    }
-    if buf.len() > 5 && buf.starts_with(b"{\\rtf") {
-        return "text/richtext";
-    }
-    if buf.len() > 4 && buf.starts_with(b".snd") {
-        return "audio/basic";
-    }
-    if buf.len() > 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WAVE" {
-        return "audio/wav";
-    }
-    if buf.len() >= 6
-        && (buf[..6].eq_ignore_ascii_case(b"GIF87a") || buf[..6].eq_ignore_ascii_case(b"GIF89a"))
-    {
-        return "image/gif";
-    }
-    if buf.len() > 2 && buf[0] == 0xFF && buf[1] == 0xD8 {
-        return "image/pjpeg";
-    }
-    if buf.len() >= 4
-        && (&buf[0..4] == b"MM\x00*" || &buf[0..4] == b"II*\x00" || &buf[0..4] == b"II*\xFF")
-    {
-        return "image/tiff";
-    }
-    if buf.len() >= 8 && &buf[0..8] == b"\x89PNG\r\n\x1A\n" {
-        return "image/x-png";
-    }
-    if buf.len() >= 14 && &buf[0..2] == b"BM" && buf[6..10] == [0, 0, 0, 0] {
-        return "image/bmp";
-    }
-    if buf.len() > 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"AVI " {
-        return "video/avi";
-    }
-    if buf.len() > 4 && buf[0] == 0 && buf[1] == 0 && buf[2] == 1 && (buf[3] == 0xB3 || buf[3] == 0xBA)
-    {
-        return "video/mpeg";
-    }
-    if buf.len() > 2 && buf.starts_with(b"%!") {
-        return "application/postscript";
-    }
-    if buf.len() > 4 && buf.starts_with(b"%PDF") {
-        return "application/pdf";
-    }
-    if buf.len() > 2 && buf.starts_with(b"PK") {
-        return "application/x-zip-compressed";
-    }
-    if buf.len() > 2 && buf[0] == 0x1F && buf[1] == 0x8B {
-        return "application/x-gzip-compressed";
-    }
-    if buf.len() > 4 && buf[0..4] == [0xCA, 0xFE, 0xBA, 0xBE] {
-        return "application/java";
-    }
-    if buf.len() > 2 && buf.starts_with(b"MZ") {
-        return "application/x-msdownload";
-    }
-    let check_len = buf.len().saturating_sub(1);
-    let is_text = buf[..check_len]
-        .iter()
-        .all(|&b| b >= 0x20 || b == b'\n' || b == b'\r' || b == b'\t');
-    if is_text {
-        "text/plain"
-    } else {
-        "application/octet-stream"
-    }
-}
 
 unsafe fn alloc_cotask_mime(mime: &str) -> Result<*mut u16, HRESULT> {
-    let base = mime.split(';').next().unwrap_or(mime);
-    let w = strings::to_wide_z(base);
+    let w = strings::to_wide_z(mime);
     let mem = CoTaskMemAlloc(w.len() * 2) as *mut u16;
     if mem.is_null() {
         return Err(E_OUTOFMEMORY);
@@ -1670,40 +1712,15 @@ pub unsafe extern "win64" fn FindMimeFromData(
     if ppwz_mime_out.is_null() || (pwz_url.is_null() && p_buffer.is_null()) {
         return E_INVALIDARG;
     }
-    write_null_out(ppwz_mime_out);
-
     let url_opt = strings::from_wide_opt(pwz_url);
     let proposed_opt = strings::from_wide_opt(pwz_mime_proposed);
 
-    let detected: String = if !p_buffer.is_null() && cb_size > 0 {
-        let slice = std::slice::from_raw_parts(p_buffer as *const u8, cb_size as usize);
-        let sniffed = sniff_mime_from_bytes(slice);
-        if sniffed == "text/plain" || sniffed == "application/octet-stream" {
-            if let Some(ref prop) = proposed_opt {
-                if prop != "text/plain" && prop != "application/octet-stream" {
-                    prop.clone()
-                } else if let Some(ref u) = url_opt {
-                    sniff_mime_from_url(u).unwrap_or_else(|| sniffed.to_string())
-                } else {
-                    sniffed.to_string()
-                }
-            } else if let Some(ref u) = url_opt {
-                sniff_mime_from_url(u).unwrap_or_else(|| sniffed.to_string())
-            } else {
-                sniffed.to_string()
-            }
-        } else {
-            sniffed.to_string()
-        }
-    } else if let Some(prop) = proposed_opt {
-        prop
-    } else if let Some(ref u) = url_opt {
-        match sniff_mime_from_url(u) {
-            Some(m) => m,
-            None => return E_FAIL,
-        }
-    } else {
-        return E_FAIL;
+    let bytes = (!p_buffer.is_null()).then(|| {
+        std::slice::from_raw_parts(p_buffer.cast::<u8>(), cb_size as usize)
+    });
+    let detected = match detected_mime(url_opt.as_deref(), bytes, proposed_opt.as_deref()) {
+        Ok(mime) => mime,
+        Err(hr) => return hr,
     };
 
     match alloc_cotask_mime(&detected) {
@@ -1741,27 +1758,6 @@ pub unsafe extern "win64" fn IsValidURL(
 }
 
 static CUSTOM_USER_AGENT: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
-
-fn build_user_agent(option: u32) -> String {
-    let custom = CUSTOM_USER_AGENT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let version = option & 0xFFFF;
-    if version < 7 {
-        if let Some(ua) = custom {
-            return ua;
-        }
-    }
-    let ver = if version < 7 { 11 } else { version.min(11) };
-    if ver >= 11 {
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; Trident/7.0; rv:11.0) like Gecko".to_string()
-    } else if ver >= 9 {
-        format!("Mozilla/5.0 (compatible; MSIE {ver}.0; Windows NT 10.0; Win64; x64; Trident/7.0)")
-    } else {
-        format!("Mozilla/4.0 (compatible; MSIE {ver}.0; Windows NT 10.0; Win64; x64; Trident/7.0)")
-    }
-}
 
 pub unsafe extern "win64" fn ObtainUserAgentString(
     dw_option: u32,
@@ -1813,7 +1809,7 @@ pub unsafe extern "win64" fn UrlMkGetSessionOption(
                 return E_INVALIDARG;
             }
             std::ptr::write_unaligned(pdw_buffer_length, 4);
-            std::ptr::write_unaligned(p_buffer as *mut u32, URL_ENCODING_ENABLE_UTF8);
+            std::ptr::write_unaligned(p_buffer as *mut u32, session::url_encoding());
             S_OK
         }
         _ => E_INVALIDARG,
@@ -1831,9 +1827,14 @@ pub unsafe extern "win64" fn UrlMkSetSessionOption(
             if p_buffer.is_null() || dw_buffer_length == 0 {
                 return E_INVALIDARG;
             }
-            let raw = std::slice::from_raw_parts(p_buffer as *const u8, dw_buffer_length as usize);
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            let s = String::from_utf8_lossy(&raw[..end]).into_owned();
+            // A NUL may end a short string before an oversized count.
+            // Never form a slice over the caller's entire declared range.
+            let count = dw_buffer_length as usize;
+            let raw = strings::read_ansi_bytes_z(p_buffer.cast(), count.min(strings::DEFAULT_MAX_STR_LEN));
+            if count > strings::DEFAULT_MAX_STR_LEN && raw.len() == strings::DEFAULT_MAX_STR_LEN {
+                return E_INVALIDARG;
+            }
+            let s = String::from_utf8_lossy(&raw).into_owned();
             *CUSTOM_USER_AGENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
             S_OK
         }
@@ -1843,12 +1844,10 @@ pub unsafe extern "win64" fn UrlMkSetSessionOption(
 
 // IInternetSession COM object
 struct RegisteredHandler {
-    cf: *mut c_void,
+    cf: Arc<OwnedComPtr>,
     _clsid: Guid,
     key: String,
 }
-
-unsafe impl Send for RegisteredHandler {}
 
 struct InternetSessionState {
     namespaces: Vec<RegisteredHandler>,
@@ -1893,7 +1892,7 @@ unsafe extern "win64" fn session_register_ns(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .namespaces
-        .push(RegisteredHandler { cf: p_cf, _clsid: clsid, key: proto });
+        .push(RegisteredHandler { cf: Arc::new(OwnedComPtr(p_cf)), _clsid: clsid, key: proto });
     S_OK
 }
 
@@ -1908,15 +1907,13 @@ unsafe extern "win64" fn session_unregister_ns(
     let proto = strings::from_wide(psz_protocol).to_ascii_lowercase();
     let removed = {
         let mut st = INTERNET_SESSION_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(idx) = st.namespaces.iter().position(|h| h.cf == p_cf && h.key == proto) {
+        if let Some(idx) = st.namespaces.iter().rposition(|h| h.cf.0 == p_cf && h.key == proto) {
             Some(st.namespaces.remove(idx))
         } else {
             None
         }
     };
-    if let Some(h) = removed {
-        com_call_release(h.cf);
-    }
+    drop(removed); // Release outside the session lock.
     S_OK
 }
 
@@ -1936,7 +1933,7 @@ unsafe extern "win64" fn session_register_mime(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .mime_filters
-        .push(RegisteredHandler { cf: p_cf, _clsid: clsid, key: mime });
+        .push(RegisteredHandler { cf: Arc::new(OwnedComPtr(p_cf)), _clsid: clsid, key: mime });
     S_OK
 }
 
@@ -1951,30 +1948,26 @@ unsafe extern "win64" fn session_unregister_mime(
     let mime = strings::from_wide(pwz_type).to_ascii_lowercase();
     let removed = {
         let mut st = INTERNET_SESSION_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(idx) = st.mime_filters.iter().position(|h| h.cf == p_cf && h.key == mime) {
+        if let Some(idx) = st.mime_filters.iter().rposition(|h| h.cf.0 == p_cf && h.key == mime) {
             Some(st.mime_filters.remove(idx))
         } else {
             None
         }
     };
-    if let Some(h) = removed {
-        com_call_release(h.cf);
-    }
+    drop(removed); // Release outside the session lock.
     S_OK
 }
 
 unsafe extern "win64" fn session_create_binding(
     _this: *mut ComObj<InternetSessionInner>,
-    _p_bc: *mut c_void,
-    _sz_url: LPCWSTR,
-    _p_unk_outer: *mut c_void,
-    pp_unk: *mut *mut c_void,
-    pp_prot: *mut *mut c_void,
-    _dw_option: u32,
+    context: *mut c_void,
+    url: LPCWSTR,
+    outer: *mut c_void,
+    unknown: *mut *mut c_void,
+    protocol: *mut *mut c_void,
+    options: u32,
 ) -> HRESULT {
-    write_null_out(pp_unk);
-    write_null_out(pp_prot);
-    INET_E_UNKNOWN_PROTOCOL
+    file_protocol::create(context, url, outer, unknown, protocol, options)
 }
 
 unsafe extern "win64" fn session_set_option(
@@ -2029,42 +2022,6 @@ pub unsafe extern "win64" fn CoInternetGetSession(
     }
     let obj = ComObj::new(session_vtbl(), InternetSessionInner);
     std::ptr::write_unaligned(pp_session, obj as *mut c_void);
-    S_OK
-}
-
-static FEATURE_FLAGS: LazyLock<Mutex<[bool; FEATURE_ENTRY_COUNT]>> = LazyLock::new(|| {
-    let mut arr = [false; FEATURE_ENTRY_COUNT];
-    arr[0] = true;  // FEATURE_OBJECT_CACHING
-    arr[6] = true;  // FEATURE_BEHAVIORS
-    arr[7] = true;  // FEATURE_DISABLE_MK_PROTOCOL
-    arr[18] = true; // FEATURE_GET_URL_DOM_FILEPATH_UNENCODED
-    arr[22] = true; // FEATURE_DISABLE_LEGACY_COMPRESSION
-    arr[24] = true; // FEATURE_XMLHTTP
-    Mutex::new(arr)
-});
-
-pub unsafe extern "win64" fn CoInternetIsFeatureEnabled(
-    feature_entry: u32,
-    _dw_flags: u32,
-) -> HRESULT {
-    let idx = feature_entry as usize;
-    if idx >= FEATURE_ENTRY_COUNT {
-        return E_FAIL;
-    }
-    let enabled = FEATURE_FLAGS.lock().unwrap_or_else(|e| e.into_inner())[idx];
-    if enabled { S_OK } else { S_FALSE }
-}
-
-pub unsafe extern "win64" fn CoInternetSetFeatureEnabled(
-    feature_entry: u32,
-    _dw_flags: u32,
-    f_enable: BOOL,
-) -> HRESULT {
-    let idx = feature_entry as usize;
-    if idx >= FEATURE_ENTRY_COUNT {
-        return E_FAIL;
-    }
-    FEATURE_FLAGS.lock().unwrap_or_else(|e| e.into_inner())[idx] = f_enable != FALSE;
     S_OK
 }
 
@@ -2458,7 +2415,7 @@ fn moniker_vtbl() -> *const usize {
             mk_save as *const () as usize,
             mk_get_size_max as *const () as usize,
             mk_not_impl as *const () as usize, // BindToObject
-            mk_not_impl as *const () as usize, // BindToStorage
+            stream::bind_to_storage as *const () as usize, // BindToStorage
             mk_reduce as *const () as usize,
             mk_compose_with as *const () as usize,
             mk_not_impl as *const () as usize, // Enum
@@ -2708,7 +2665,7 @@ pub unsafe extern "win64" fn URLDownloadToFileW(
 
     // 2. HTTP / HTTPS download backed by `crate::misc::winhttp` (rustls TLS 1.2/1.3)
     if parsed.scheme == URL_SCHEME_HTTP || parsed.scheme == URL_SCHEME_HTTPS {
-        let ua = strings::to_wide_z(&build_user_agent(0));
+        let ua = strings::to_wide_z(&session::download_user_agent());
         let h_inet = winhttp::InternetOpenW(ua.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0);
         if h_inet == 0 {
             return INET_E_DOWNLOAD_FAILURE;
@@ -3075,7 +3032,10 @@ pub unsafe extern "win64" fn CopyBindInfo(src: *const u8, dst: *mut u8) -> HRESU
     }
     let src_size = src.cast::<u32>().read_unaligned() as usize;
     let dst_size = dst.cast::<u32>().read_unaligned() as usize;
-    if src_size < 4 || dst_size < 4 {
+    // Wine tests/misc.c passes a readable DWORD whose value is 1. A
+    // nonzero source smaller than cbSize contains no fields to duplicate.
+    // The destination still needs the full DWORD to retain its own size.
+    if src_size == 0 || dst_size < 4 {
         return E_INVALIDARG;
     }
     if std::ptr::eq(src, dst) {
@@ -3265,6 +3225,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wine12_urlmon_registrations_and_propsys_ordinals() {
+        let builder: unsafe extern "win64" fn(*mut c_void, u32, usize, *mut *mut c_void) -> HRESULT = CreateIUriBuilder;
+        assert_eq!(crate::lookup("iertutil.dll", "CreateIUriBuilder"), Some(builder as *const ()));
+        assert_eq!(crate::lookup("urlmon.dll", "CreateIUriBuilder"), Some(builder as *const ()));
+        let back: unsafe extern "win64" fn(*mut c_void) -> HRESULT = HlinkGoBack;
+        let forward: unsafe extern "win64" fn(*mut c_void) -> HRESULT = HlinkGoForward;
+        let nav_name: unsafe extern "win64" fn(*mut c_void, LPCWSTR) -> HRESULT = HlinkNavigateString;
+        let nav_mk: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT = HlinkNavigateMoniker;
+        let simple_name: unsafe extern "win64" fn(LPCWSTR, LPCWSTR, LPCWSTR, *mut c_void, *mut c_void, *mut c_void, u32, u32) -> HRESULT = HlinkSimpleNavigateToString;
+        let simple_mk: unsafe extern "win64" fn(*mut c_void, LPCWSTR, LPCWSTR, *mut c_void, *mut c_void, *mut c_void, u32, u32) -> HRESULT = HlinkSimpleNavigateToMoniker;
+        let register_media: unsafe extern "win64" fn(u32, *const LPCSTR, *mut u16) -> HRESULT = RegisterMediaTypes;
+        let find_media: unsafe extern "win64" fn(LPCSTR, *mut u16) -> HRESULT = FindMediaType;
+        let register_class: unsafe extern "win64" fn(*mut c_void, u32, *const LPCSTR, *const Guid, u32) -> HRESULT = RegisterMediaTypeClass;
+        let find_class: unsafe extern "win64" fn(*mut c_void, LPCSTR, *mut Guid, u32) -> HRESULT = FindMediaTypeClass;
+        let installed_class: unsafe extern "win64" fn(*const Guid, LPCWSTR, u32, u32, LPCWSTR, *mut c_void, u32, *mut c_void, *const Guid, *mut *mut c_void) -> HRESULT = CoGetClassObjectFromURL;
+        let class_or_mime: unsafe extern "win64" fn(*mut c_void, LPCWSTR, *const c_void, u32, LPCWSTR, u32, *mut Guid) -> HRESULT = GetClassFileOrMime;
+        for (name, address) in [
+            ("HlinkGoBack", back as *const ()),
+            ("HlinkGoForward", forward as *const ()),
+            ("HlinkNavigateString", nav_name as *const ()),
+            ("HlinkNavigateMoniker", nav_mk as *const ()),
+            ("HlinkSimpleNavigateToString", simple_name as *const ()),
+            ("HlinkSimpleNavigateToMoniker", simple_mk as *const ()),
+            ("RegisterMediaTypes", register_media as *const ()),
+            ("FindMediaType", find_media as *const ()),
+            ("RegisterMediaTypeClass", register_class as *const ()),
+            ("FindMediaTypeClass", find_class as *const ()),
+            ("CoGetClassObjectFromURL", installed_class as *const ()),
+            ("GetClassFileOrMime", class_or_mime as *const ()),
+        ] {
+            assert_eq!(crate::lookup("urlmon.dll", name), Some(address), "{name}");
+        }
+        let pull_a: unsafe extern "win64" fn(*mut c_void, LPCSTR, u32, *mut c_void) -> HRESULT = URLOpenPullStreamA;
+        let pull_w: unsafe extern "win64" fn(*mut c_void, LPCWSTR, u32, *mut c_void) -> HRESULT = URLOpenPullStreamW;
+        assert_eq!(crate::lookup("urlmon.dll", "URLOpenPullStreamA"), Some(pull_a as *const ()));
+        assert_eq!(crate::lookup("urlmon.dll", "URLOpenPullStreamW"), Some(pull_w as *const ()));
+        let compare: unsafe extern "win64" fn(*const u8, u32, *const u8, u32, u32) -> HRESULT = CompareSecurityIds;
+        assert_eq!(crate::lookup("urlmon.dll", "CompareSecurityIds"), Some(compare as *const ()));
+        let security_factory: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void, u32) -> HRESULT = CoInternetCreateSecurityManager;
+        assert_eq!(crate::lookup("urlmon.dll", "CoInternetCreateSecurityManager"), Some(security_factory as *const ()));
+        let zone_factory: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void, u32) -> HRESULT = CoInternetCreateZoneManager;
+        assert_eq!(crate::lookup("urlmon.dll", "CoInternetCreateZoneManager"), Some(zone_factory as *const ()));
+        for (name, address) in [
+            ("URLOpenBlockingStreamA", URLOpenBlockingStreamA as *const ()),
+            ("URLOpenBlockingStreamW", URLOpenBlockingStreamW as *const ()),
+            ("URLOpenStreamA", URLOpenStreamA as *const ()),
+            ("URLOpenStreamW", URLOpenStreamW as *const ()),
+            ("URLDownloadToCacheFileA", URLDownloadToCacheFileA as *const ()),
+            ("URLDownloadToCacheFileW", URLDownloadToCacheFileW as *const ()),
+            ("BindAsyncMoniker", BindAsyncMoniker as *const ()),
+            ("CreateAsyncBindCtx", CreateAsyncBindCtx as *const ()),
+            ("CreateAsyncBindCtxEx", CreateAsyncBindCtxEx as *const ()),
+            ("RegisterBindStatusCallback", RegisterBindStatusCallback as *const ()),
+            ("RevokeBindStatusCallback", RevokeBindStatusCallback as *const ()),
+            ("CoInternetGetSecurityUrl", CoInternetGetSecurityUrl as *const ()),
+            ("CoInternetGetSecurityUrlEx", CoInternetGetSecurityUrlEx as *const ()),
+            ("CoInternetQueryInfo", CoInternetQueryInfo as *const ()),
+            ("MkParseDisplayNameEx", MkParseDisplayNameEx as *const ()),
+            ("CoInternetIsFeatureEnabled", CoInternetIsFeatureEnabled as *const ()),
+            ("CoInternetSetFeatureEnabled", CoInternetSetFeatureEnabled as *const ()),
+            ("CoInternetIsFeatureEnabledForUrl", CoInternetIsFeatureEnabledForUrl as *const ()),
+            ("CoInternetIsFeatureZoneElevationEnabled", CoInternetIsFeatureZoneElevationEnabled as *const ()),
+        ] {
+            assert_eq!(crate::lookup("urlmon.dll", name), Some(address), "{name}");
+        }
+        assert_eq!(crate::lookup("iertutil.dll", "PrivateCoInternetParseIUri"), Some(PrivateCoInternetParseIUri as *const ()));
+        assert_eq!(crate::lookup("iertutil.dll", "PrivateCoInternetCombineIUri"), Some(PrivateCoInternetCombineIUri as *const ()));
+        let ua: unsafe extern "win64" fn(*const c_void, *mut LPWSTR) -> HRESULT =
+            session::map_browser_emulation_mode_to_user_agent;
+        assert_eq!(crate::lookup_ordinal("urlmon.dll", 445), Some(ua as *const ()));
+        assert_eq!(crate::lookup("urlmon.dll", "MapBrowserEmulationModeToUserAgent"), None);
+        let esc: unsafe extern "win64" fn() -> BOOL = IsInternetESCEnabledLocal;
+        assert_eq!(crate::lookup_ordinal("urlmon.dll", 108), Some(esc as *const ()));
+        assert_eq!(crate::lookup("urlmon.dll", "IsInternetESCEnabledLocal"), None);
+        let init: unsafe extern "win64" fn(HINSTANCE, u32, *mut u8) -> HRESULT = propsys::InitVariantFromResource;
+        let convert: unsafe extern "win64" fn(*const u8, u32) -> u32 = propsys::VariantToUInt32WithDefault;
+        for (ordinal, name, address) in [
+            (363, "InitVariantFromResource", init as *const ()),
+            (387, "VariantToUInt32WithDefault", convert as *const ()),
+        ] {
+            assert_eq!(crate::lookup("propsys.dll", name), Some(address));
+            assert_eq!(crate::lookup_ordinal("urlmon.dll", ordinal), Some(address));
+            assert_eq!(crate::lookup("urlmon.dll", name), None);
+        }
+        let mut value = [0u8; 25];
+        let variant = unsafe { value.as_mut_ptr().add(1) };
+        unsafe {
+            assert_eq!(convert(variant, 77), 77);
+            variant.cast::<u16>().write_unaligned(19); // VT_UI4
+            variant.add(8).cast::<u32>().write_unaligned(1234);
+            assert_eq!(convert(variant, 77), 1234);
+        }
+    }
+
+    #[test]
     fn extract_routes_to_cabinet_ordinal_three_and_preserves_member_checks() {
         use crate::misc::cabinet::{self, EXTRACT_EXTRACTFILES, SESSION};
         use crate::path::tests::scoped_mount_for_test;
@@ -3350,6 +3405,26 @@ mod tests {
             assert_eq!((data[0], data[65], count[0], count[5]), (0xcc, 0xcc, 0xcc, 0xcc));
             assert_eq!(RegisterFormatEnumerator(std::ptr::null_mut(), std::ptr::null_mut(), 0), E_INVALIDARG);
             assert_eq!(RevokeFormatEnumerator(std::ptr::null_mut(), std::ptr::null_mut()), E_INVALIDARG);
+        }
+    }
+
+    #[test]
+    fn copy_bind_info_short_source_clears_only_the_declared_destination() {
+        unsafe {
+            let mut header = [0u8; 5];
+            let src = header.as_mut_ptr().add(1);
+            for size in 0..=3 {
+                let mut destination = [0x5au8; 134];
+                let dst = destination.as_mut_ptr().add(1);
+                src.cast::<u32>().write_unaligned(size);
+                dst.cast::<u32>().write_unaligned(132);
+                let hr = CopyBindInfo(src, dst);
+                assert_eq!(hr, if size == 0 { E_INVALIDARG } else { S_OK });
+                assert_eq!(dst.cast::<u32>().read_unaligned(), 132);
+                let expected = if size == 0 { 0x5a } else { 0 };
+                assert!(destination[5..133].iter().all(|&b| b == expected));
+                assert_eq!((destination[0], destination[133]), (0x5a, 0x5a));
+            }
         }
     }
 

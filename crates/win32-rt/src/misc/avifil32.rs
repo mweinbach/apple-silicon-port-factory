@@ -1,26 +1,57 @@
-//! avifil32.dll: pure-Rust Video for Windows RIFF `AVI ` writer and reader
+//! avifil32.dll: native Video for Windows RIFF `AVI ` and `WAVE` writer and reader
 //! producing standard `RIFF`/`AVI ` (`hdrl`/`avih`/`strl`/`strh`/`strf`/`movi`/`idx1`)
 //! files through `crate::path::to_host`.
 //!
 //! Stream and metadata contracts adapted from Wine 12.0-rc2,
-//! dlls/avifil32/{api,avifile}.c and include/vfw.h.
+//! dlls/avifil32/{api,avifile}.c, avifil32.idl and include/vfw.h.
 //! Copyright 1999 Marcus Meissner, 2002-2003 Michael Günnewig.
 //! LGPL-2.1-or-later. This implementation uses the existing native RIFF
-//! reader and opaque stream handles. No external codec is used for raw reads.
+//! reader and registered COM interfaces. Native IGetFrame reads RGB, packed
+//! YUV and Microsoft RLE video, including inter-frame changes and palettes.
 
+mod custom_file;
+mod edit;
 mod frame;
+mod handler;
+mod interfaces;
+mod metadata;
+mod palette;
+mod persist;
+mod reader;
+mod rle;
+mod save;
+mod wave;
 
+use crate::com::{guid, Guid};
 use crate::types::*;
+use crate::va::win64_varargs_thunk;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{Read, Seek, Write};
-use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::os::fd::{AsFd, AsRawFd};
 use std::sync::{Arc, LazyLock, Mutex};
+
+// Public data exports from include/vfw.h. These are directly addressable
+// GUIDs, including when obtained via GetProcAddress.
+static CLSID_AVI_SIMPLE_UNMARSHAL: Guid = guid("00020009-0000-0000-c000-000000000046");
+static IID_AVI_FILE: Guid = guid("00020020-0000-0000-c000-000000000046");
+static IID_AVI_STREAM: Guid = guid("00020021-0000-0000-c000-000000000046");
+static IID_GET_FRAME: Guid = guid("00020023-0000-0000-c000-000000000046");
+static IID_AVI_EDIT_STREAM: Guid = guid("00020024-0000-0000-c000-000000000046");
 
 // The undecorated VfW entry points are the ANSI variants in avifil32.spec.
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "CLSID_AVISimpleUnMarshal", ptr: crate::Ptr(&CLSID_AVI_SIMPLE_UNMARSHAL as *const Guid as *const ()) },
+    crate::Export { name: "IID_IAVIFile", ptr: crate::Ptr(&IID_AVI_FILE as *const Guid as *const ()) },
+    crate::Export { name: "IID_IAVIStream", ptr: crate::Ptr(&IID_AVI_STREAM as *const Guid as *const ()) },
+    crate::Export { name: "IID_IGetFrame", ptr: crate::Ptr(&IID_GET_FRAME as *const Guid as *const ()) },
+    crate::Export { name: "IID_IAVIEditStream", ptr: crate::Ptr(&IID_AVI_EDIT_STREAM as *const Guid as *const ()) },
+    crate::Export { name: "EditStreamSetInfo", ptr: crate::Ptr(EditStreamSetInfoA as *const ()) },
+    crate::Export { name: "EditStreamSetName", ptr: crate::Ptr(EditStreamSetNameA as *const ()) },
+    crate::Export { name: "AVISave", ptr: crate::Ptr(AVISaveA as *const ()) },
+    crate::Export { name: "AVISaveV", ptr: crate::Ptr(AVISaveVA as *const ()) },
+    crate::Export { name: "AVIBuildFilter", ptr: crate::Ptr(AVIBuildFilterA as *const ()) },
     crate::Export { name: "AVIFileCreateStream", ptr: crate::Ptr(AVIFileCreateStreamA as *const ()) },
     crate::Export { name: "AVIFileInfo", ptr: crate::Ptr(AVIFileInfoA as *const ()) },
     crate::Export { name: "AVIFileOpen", ptr: crate::Ptr(AVIFileOpenA as *const ()) },
@@ -42,15 +73,20 @@ const AVIERR_READONLY: i32 = 0x8004_4072u32 as i32;
 const AVIERR_NODATA: i32 = 0x8004_4073u32 as i32;
 const AVIERR_BUFFERTOOSMALL: i32 = 0x8004_4074u32 as i32;
 const AVIERR_BADHANDLE: i32 = 0x8004_406Cu32 as i32;
+const AVIERR_BADFLAGS: i32 = 0x8004_4069u32 as i32;
 const AVIERR_BADPARAM: i32 = 0x8004_406Au32 as i32;
 
 const OF_WRITE: u32 = 0x0001;
 const OF_READWRITE: u32 = 0x0002;
+const OF_PARSE: u32 = 0x0100;
 const OF_CREATE: u32 = 0x1000;
 
 const AVIF_HASINDEX: u32 = 0x0000_0010;
+const AVIF_MUSTUSEINDEX: u32 = 0x0000_0020;
+const AVISTREAMINFO_FORMATCHANGES: u32 = 0x0001_0000;
 const AVIF_ISINTERLEAVED: u32 = 0x0000_0100;
 const AVIIF_KEYFRAME: u32 = 0x0000_0010;
+const AVIIF_COMPUSE: u32 = 0x0fff_0000;
 const AVICOMPRESSF_VALID: u32 = 0x0000_0008;
 
 const FCC_VIDS: u32 = u32::from_le_bytes(*b"vids");
@@ -59,11 +95,11 @@ const FCC_DIB: u32 = u32::from_le_bytes(*b"DIB ");
 const FCC_RGB: u32 = u32::from_le_bytes(*b"RGB ");
 const FCC_RAW: u32 = u32::from_le_bytes(*b"RAW ");
 
-static AVI_INIT_REFS: AtomicU32 = AtomicU32::new(0);
-static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0x4156_0001);
-
-fn alloc_handle() -> usize {
-    NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)
+thread_local! {
+    // Each call to AVIFileInit has a matching exit on the same apartment.
+    // Keep a failed attempt in the stack as well, so an MTA caller cannot
+    // accidentally release a later, unrelated STA initialization.
+    static AVI_INIT_REFS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Debug)]
@@ -81,13 +117,17 @@ struct AviStreamData {
     dw_suggested_buffer_size: u32,
     dw_quality: u32,
     dw_sample_size: u32,
-    rc_frame: [i16; 4],
-    name: String,
+    rc_frame: [i32; 4],
+    dw_edit_count: u32,
+    name: Vec<u8>, // strn payload, including any terminators
     // (file chunk index, byte offset in this stream). RIFF padding and other
     // interleaved streams are never included in the logical byte offset.
     index: Vec<(usize, u64)>,
     byte_length: u64,
+    changes: Vec<palette::Change>,
     format: Vec<u8>,
+    extra: Vec<metadata::Extra>,
+    streaming: Option<metadata::Streaming>,
     width: u32,
     height: u32,
 }
@@ -109,10 +149,14 @@ impl Default for AviStreamData {
             dw_quality: 0,
             dw_sample_size: 0,
             rc_frame: [0; 4],
-            name: String::new(),
+            dw_edit_count: 0,
+            name: Vec::new(),
             index: Vec::new(),
             byte_length: 0,
+            changes: Vec::new(),
             format: Vec::new(),
+            extra: Vec::new(),
+            streaming: None,
             width: 0,
             height: 0,
         }
@@ -120,38 +164,60 @@ impl Default for AviStreamData {
 }
 
 #[derive(Debug)]
-struct AviChunk {
+struct AviChunk<T = Arc<Vec<u8>>> {
     stream_idx: usize,
+    // Existing files may use different two-character types per sample.
+    suffix: Option<[u8; 2]>,
     payload_offset: Option<u64>,
     flags: u32,
-    data: Vec<u8>,
+    data: T,
 }
 
 struct AviFileState {
-    output: Option<std::fs::File>,
+    storage: edit::Storage,
+    backing: Option<OpenedFile>,
     writable: bool,
     dirty: bool,
     flags: u32,
     streams: Vec<AviStreamData>,
     chunks: Vec<AviChunk>,
+    layout: metadata::Layout,
 }
 
 impl AviFileState {
+    fn can_write(&self) -> bool {
+        self.writable && !self.backing.as_ref().is_some_and(|f| f.saving)
+    }
+
+    fn encoded(&self) -> Result<Vec<u8>, HRESULT> {
+        if self.layout.unsupported_edits {
+            log::warn!("avifil32: refusing a lossy rewrite of extended media layout");
+            return Err(AVIERR_UNSUPPORTED);
+        }
+        if self.wave() {
+            if self.streams.is_empty() {
+                Ok(Vec::new())
+            } else {
+                wave::serialize(&self.streams, &self.chunks, &self.layout.top)
+            }
+        } else {
+            serialize_riff_avi(&self.streams, &self.chunks, &self.layout, self.flags)
+        }
+    }
+
     fn flush_to_disk(&mut self) -> Result<(), i32> {
         if !self.writable || !self.dirty {
             return Ok(());
         }
+        if !self.can_write() {
+            return Err(AVIERR_READONLY);
+        }
         // Keep writing to the object that passed the guard at open, even if
         // its path is later exchanged for a symlink or another file.
-        let file = self.output.as_mut().ok_or(AVIERR_FILEWRITE)?;
-        if crate::path::is_protected_fd(file.as_raw_fd()) {
-            return Err(AVIERR_FILEWRITE);
-        }
-        let bytes = serialize_riff_avi(&self.streams, &self.chunks);
-        file.rewind()
-            .and_then(|_| file.write_all(&bytes))
-            .and_then(|_| file.set_len(bytes.len() as u64))
-            .map_err(|_| AVIERR_FILEWRITE)?;
+        let bytes = self.encoded()?;
+        let opened = self.backing.as_mut().ok_or(AVIERR_FILEWRITE)?;
+        write_file(&mut opened.file, &bytes)?;
+        metadata::refresh_offsets(&bytes, &mut self.chunks);
         self.dirty = false;
         Ok(())
     }
@@ -159,19 +225,36 @@ impl AviFileState {
 
 impl Drop for AviFileState {
     fn drop(&mut self) {
-        let _ = self.flush_to_disk();
+        if let Err(hr) = self.flush_to_disk() {
+            log::warn!("avifil32: final write failed with HRESULT {hr:#x}");
+        }
     }
 }
 
+enum FileTarget {
+    Native(Arc<Mutex<AviFileState>>),
+    Handler(Arc<crate::com::ComPtr>),
+}
+
 struct AviFileEntry {
+    _interface: Box<[usize; 2]>,
     refs: u32,
-    state: Arc<Mutex<AviFileState>>,
+    target: FileTarget,
+}
+
+enum StreamTarget {
+    Native {
+        file: Arc<Mutex<AviFileState>>,
+        stream_idx: usize,
+        adapter: Option<(edit::Retained, save::Encoding)>,
+    },
+    Handler(Arc<crate::com::ComPtr>),
 }
 
 struct AviStreamEntry {
+    _interfaces: Box<[usize; 3]>,
     refs: u32,
-    file: Arc<Mutex<AviFileState>>,
-    stream_idx: usize,
+    target: StreamTarget,
 }
 
 static AVI_FILES: LazyLock<Mutex<HashMap<usize, AviFileEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -218,66 +301,88 @@ fn stream_chunk_fourcc(stream_idx: usize, stream: &AviStreamData) -> [u8; 4] {
     [d0, d1, suffix[0], suffix[1]]
 }
 
+// The AVI main header has a DWORD microsecond period. Keep the exact
+// rational clock in strh, but reject values that would wrap on disk.
+fn frame_period(stream: &AviStreamData) -> Result<u32, HRESULT> {
+    if stream.dw_rate == 0 || stream.dw_scale == 0 {
+        return Err(AVIERR_BADFORMAT);
+    }
+    let period = u64::from(stream.dw_scale) * 1_000_000 / u64::from(stream.dw_rate);
+    u32::try_from(period.max(1)).map_err(|_| AVIERR_BADSIZE)
+}
+
 /// Serialize streams and sample chunks into a valid RIFF `AVI ` container
 /// containing `LIST hdrl` (`avih` + `LIST strl` (`strh` + `strf`)), `LIST movi`,
 /// and `idx1`.
-fn serialize_riff_avi(streams: &[AviStreamData], chunks: &[AviChunk]) -> Vec<u8> {
+fn serialize_riff_avi(
+    streams: &[AviStreamData],
+    chunks: &[AviChunk],
+    layout: &metadata::Layout,
+    flags: u32,
+) -> Result<Vec<u8>, i32> {
+    // Classic RIFF has 32-bit length fields. Bound the complete output
+    // (including list headers, index entries and padding) before allocation.
+    let footprint = |n: usize| 8 + n + (n & 1);
+    let mut size = 12 + 12 + footprint(56) + 12 + 8; // RIFF, hdrl, avih, movi, idx1
+    for stream in streams {
+        size += 12 + footprint(56) + footprint(stream.format.len());
+        if !stream.name.is_empty() {
+            size += footprint(stream.name.len());
+        }
+        for extra in &stream.extra {
+            size += footprint(extra.payload.len());
+        }
+    }
+    for extra in layout.header.iter().chain(&layout.top) {
+        size += footprint(extra.payload.len());
+    }
+    for chunk in chunks {
+        size += footprint(chunk.data.len()) + 16;
+    }
+    let records = layout.ranges(chunks.len()).count();
+    size += records * (12 + 16);
+    if size > u32::MAX as usize {
+        return Err(AVIERR_BADSIZE);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).map_err(|_| AVIERR_MEMORY)?;
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((size - 8) as u32).to_le_bytes());
+    out.extend_from_slice(b"AVI ");
     let primary_video = streams.iter().find(|s| s.fcc_type == FCC_VIDS).or_else(|| streams.first());
 
-    let microsec_per_frame = primary_video
-        .map(|s| {
-            if s.dw_rate > 0 && s.dw_scale > 0 {
-                ((s.dw_scale as u64).saturating_mul(1_000_000) / (s.dw_rate as u64)).max(1) as u32
-            } else {
-                33_333
-            }
-        })
-        .unwrap_or(33_333);
-
+    let microsec_per_frame = primary_video.map(frame_period).transpose()?.unwrap_or(0);
     let total_frames = primary_video.map(|s| s.dw_length).unwrap_or(0);
     let max_chunk_size = chunks
         .iter()
         .map(|c| c.data.len() as u32)
+        .chain(layout.ranges(chunks.len()).map(|r| metadata::record_size(&chunks[r])))
         .max()
         .or_else(|| streams.iter().map(|s| s.dw_suggested_buffer_size).max())
         .unwrap_or(0);
 
-    let (width, height) = primary_video
-        .map(|s| {
-            let w = if s.width > 0 {
-                s.width
-            } else {
-                (s.rc_frame[2] as i32 - s.rc_frame[0] as i32).max(0) as u32
-            };
-            let h = if s.height > 0 {
-                s.height
-            } else {
-                (s.rc_frame[3] as i32 - s.rc_frame[1] as i32).max(0) as u32
-            };
-            (w, h)
-        })
-        .unwrap_or((0, 0));
-
-    let max_bytes_per_sec = if microsec_per_frame > 0 {
-        ((max_chunk_size as u64).saturating_mul(1_000_000) / (microsec_per_frame as u64))
-            .min(u32::MAX as u64) as u32
-    } else {
-        0
-    };
+    let (width, height) = metadata::dimensions(streams);
+    let max_bytes_per_sec = metadata::bytes_per_second(streams);
+    let initial_frames = streams
+        .iter()
+        .map(|s| s.dw_initial_frames)
+        .max()
+        .unwrap_or(0)
+        .max(layout.main.initial_frames);
 
     // MainAVIHeader (`avih`, 56 bytes)
     let mut avih = Vec::with_capacity(56);
     avih.extend_from_slice(&microsec_per_frame.to_le_bytes());
     avih.extend_from_slice(&max_bytes_per_sec.to_le_bytes());
     avih.extend_from_slice(&0u32.to_le_bytes()); // dwPaddingGranularity
-    avih.extend_from_slice(&(AVIF_HASINDEX | AVIF_ISINTERLEAVED).to_le_bytes());
+    avih.extend_from_slice(&(flags | AVIF_HASINDEX).to_le_bytes());
     avih.extend_from_slice(&total_frames.to_le_bytes());
-    avih.extend_from_slice(&0u32.to_le_bytes()); // dwInitialFrames
+    avih.extend_from_slice(&initial_frames.to_le_bytes());
     avih.extend_from_slice(&(streams.len() as u32).to_le_bytes());
     avih.extend_from_slice(&max_chunk_size.to_le_bytes());
     avih.extend_from_slice(&width.to_le_bytes());
     avih.extend_from_slice(&height.to_le_bytes());
-    avih.extend_from_slice(&[0u8; 16]); // dwReserved[4]
+    avih.extend_from_slice(&layout.main.reserved);
     debug_assert_eq!(avih.len(), 56);
 
     // `hdrl` body
@@ -302,60 +407,73 @@ fn serialize_riff_avi(streams: &[AviStreamData], chunks: &[AviChunk]) -> Vec<u8>
         strh.extend_from_slice(&s.dw_quality.to_le_bytes());
         strh.extend_from_slice(&s.dw_sample_size.to_le_bytes());
         for coord in s.rc_frame {
+            let coord = i16::try_from(coord).map_err(|_| AVIERR_BADSIZE)?;
             strh.extend_from_slice(&coord.to_le_bytes());
         }
         debug_assert_eq!(strh.len(), 56);
         push_chunk(&mut strl_body, *b"strh", &strh);
         push_chunk(&mut strl_body, *b"strf", &s.format);
+        for extra in &s.extra {
+            extra.emit(&mut strl_body);
+        }
         if !s.name.is_empty() {
-            let mut bytes = s.name.as_bytes().to_vec();
-            bytes.push(0);
-            push_chunk(&mut strl_body, *b"strn", &bytes);
+            push_chunk(&mut strl_body, *b"strn", &s.name);
         }
         push_list(&mut hdrl_body, *b"strl", &strl_body);
     }
 
-    // `movi` body + `idx1` index
-    let mut movi_body = Vec::new();
-    let mut idx1_body = Vec::with_capacity(chunks.len() * 16);
-    for c in chunks {
-        let Some(stream) = streams.get(c.stream_idx) else {
-            continue;
-        };
-        let ckid = stream_chunk_fourcc(c.stream_idx, stream);
-        // Offset relative to the start of the "movi" FourCC (4 bytes before movi_body).
-        let chunk_offset = (4 + movi_body.len()) as u32;
-        push_chunk(&mut movi_body, ckid, &c.data);
-
-        let idx_flags = if (c.flags & AVIIF_KEYFRAME) != 0 {
-            AVIIF_KEYFRAME
-        } else {
-            0
-        };
-        idx1_body.extend_from_slice(&ckid);
-        idx1_body.extend_from_slice(&idx_flags.to_le_bytes());
-        idx1_body.extend_from_slice(&chunk_offset.to_le_bytes());
-        idx1_body.extend_from_slice(&(c.data.len() as u32).to_le_bytes());
+    for extra in &layout.header {
+        extra.emit(&mut hdrl_body);
     }
+    push_list(&mut out, *b"hdrl", &hdrl_body);
 
-    let mut avi_body = Vec::new();
-    push_list(&mut avi_body, *b"hdrl", &hdrl_body);
-    push_list(&mut avi_body, *b"movi", &movi_body);
-    push_chunk(&mut avi_body, *b"idx1", &idx1_body);
-
-    let mut out = Vec::with_capacity(12 + avi_body.len());
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&((4 + avi_body.len()) as u32).to_le_bytes());
-    out.extend_from_slice(b"AVI ");
-    out.extend_from_slice(&avi_body);
-    out
+    // Index offsets are relative to the movi FourCC. LIST rec wrappers
+    // have their own index entry and shift all nested sample offsets.
+    out.extend_from_slice(b"LIST");
+    out.extend_from_slice(&[0; 4]);
+    let movie = out.len();
+    out.extend_from_slice(b"movi");
+    let mut index = Vec::new();
+    index.try_reserve_exact((chunks.len() + records) * 16).map_err(|_| AVIERR_MEMORY)?;
+    let mut entry = |id: [u8; 4], flags: u32, offset: usize, len: u32| {
+        index.extend_from_slice(&id);
+        index.extend_from_slice(&flags.to_le_bytes());
+        index.extend_from_slice(&(offset as u32).to_le_bytes());
+        index.extend_from_slice(&len.to_le_bytes());
+    };
+    let mut ranges = layout.ranges(chunks.len()).peekable();
+    for (slot, chunk) in chunks.iter().enumerate() {
+        if let Some(range) = ranges.next_if(|range| range.start == slot) {
+            let payload = metadata::record_size(&chunks[range]) - 8;
+            entry(*b"rec ", 1, out.len() - movie, payload); // AVIIF_LIST
+            out.extend_from_slice(b"LIST");
+            out.extend_from_slice(&payload.to_le_bytes());
+            out.extend_from_slice(b"rec ");
+        }
+        let stream = streams.get(chunk.stream_idx).ok_or(AVIERR_BADFORMAT)?;
+        let mut id = stream_chunk_fourcc(chunk.stream_idx, stream);
+        if let Some(suffix) = chunk.suffix {
+            id[2..].copy_from_slice(&suffix);
+        }
+        entry(id, chunk.flags, out.len() - movie, chunk.data.len() as u32);
+        push_chunk(&mut out, id, &chunk.data);
+    }
+    let movie_size = (out.len() - movie) as u32;
+    out[movie - 4..movie].copy_from_slice(&movie_size.to_le_bytes());
+    push_chunk(&mut out, *b"idx1", &index);
+    for extra in &layout.top {
+        extra.emit(&mut out);
+    }
+    debug_assert_eq!(out.len(), size);
+    Ok(out)
 }
 
 #[derive(Debug)]
-struct ParsedAvi {
+struct ParsedAvi<T = Arc<Vec<u8>>> {
     flags: u32,
     streams: Vec<AviStreamData>,
-    chunks: Vec<AviChunk>,
+    chunks: Vec<AviChunk<T>>,
+    layout: metadata::Layout,
     width: u32,
     height: u32,
     total_frames: u32,
@@ -383,20 +501,15 @@ fn read_le_i32(data: &[u8], off: usize) -> Option<i32> {
     Some(i32::from_le_bytes(slice.try_into().ok()?))
 }
 
-fn parse_strl_list(body: &[u8]) -> Option<AviStreamData> {
+fn parse_strl_list(body: &[u8], unsupported_edits: &mut bool) -> Option<AviStreamData> {
     let mut stream = AviStreamData::default();
-    let mut got_strh = false;
-    let mut pos = 0usize;
-    while pos + 8 <= body.len() {
-        let id = &body[pos..pos + 4];
-        let sz = read_le_u32(body, pos + 4)? as usize;
-        let payload_start = pos + 8;
-        let payload_end = payload_start.checked_add(sz)?;
-        if payload_end > body.len() {
-            return None;
-        }
-        let payload = &body[payload_start..payload_end];
-        if id == b"strh" && payload.len() >= 56 {
+    let (mut got_strh, mut got_strf, mut got_strn) = (false, false, false);
+    for child in metadata::children(body) {
+        let metadata::Child { id, payload, .. } = child.ok()?;
+        if id == b"strh" {
+            if got_strh || payload.len() < 56 {
+                return None;
+            }
             stream.fcc_type = read_le_u32(payload, 0)?;
             stream.fcc_handler = read_le_u32(payload, 4)?;
             stream.dw_flags = read_le_u32(payload, 8)?;
@@ -411,65 +524,88 @@ fn parse_strl_list(body: &[u8]) -> Option<AviStreamData> {
             stream.dw_quality = read_le_u32(payload, 40)?;
             stream.dw_sample_size = read_le_u32(payload, 44)?;
             stream.rc_frame = [
-                read_le_i16(payload, 48)?,
-                read_le_i16(payload, 50)?,
-                read_le_i16(payload, 52)?,
-                read_le_i16(payload, 54)?,
+                i32::from(read_le_i16(payload, 48)?),
+                i32::from(read_le_i16(payload, 50)?),
+                i32::from(read_le_i16(payload, 52)?),
+                i32::from(read_le_i16(payload, 54)?),
             ];
+            *unsupported_edits |= payload.len() != 56 || frame_period(&stream).is_err();
             got_strh = true;
         } else if id == b"strn" {
-            let end = payload.iter().position(|&byte| byte == 0).unwrap_or(payload.len());
-            stream.name = String::from_utf8_lossy(&payload[..end]).into_owned();
-        } else if id == b"strf" {
-            stream.format = payload.to_vec();
-            if stream.fcc_type == FCC_VIDS && payload.len() >= 12 {
-                stream.width = read_le_i32(payload, 4).unwrap_or(0).unsigned_abs();
-                stream.height = read_le_i32(payload, 8).unwrap_or(0).unsigned_abs();
+            if got_strn {
+                return None;
             }
+            got_strn = true;
+            stream.name = payload.to_vec();
+        } else if id == b"strf" {
+            if got_strf {
+                return None;
+            }
+            got_strf = true;
+            stream.format = payload.to_vec();
+        } else {
+            *unsupported_edits |= metadata::has_offsets(id, payload);
+            metadata::Extra::collect(&mut stream.extra, id, payload);
         }
-        pos = payload_end + (sz & 1);
+    }
+    if stream.fcc_type == FCC_VIDS && stream.format.len() >= 12 {
+        stream.width = read_le_i32(&stream.format, 4)?.unsigned_abs();
+        stream.height = read_le_i32(&stream.format, 8)?.unsigned_abs();
     }
     got_strh.then_some(stream)
 }
 
-// An AVI movie can interleave streams either directly in movi or in
-// record lists. Only one level of rec records is defined by the format.
-fn parse_movi(body: &[u8], base: usize, chunks: &mut Vec<AviChunk>, records: bool) -> Result<(), i32> {
-    let mut pos = 0;
-    while pos + 8 <= body.len() {
-        let id = &body[pos..pos + 4];
-        let size = read_le_u32(body, pos + 4).ok_or(AVIERR_BADFORMAT)? as usize;
-        let start = pos + 8;
-        let end = start.checked_add(size).ok_or(AVIERR_BADFORMAT)?;
-        let data = body.get(start..end).ok_or(AVIERR_BADFORMAT)?;
-        if id == b"LIST" && data.starts_with(b"rec ") {
-            if !records {
-                return Err(AVIERR_BADFORMAT);
+// Only one level of rec records is defined. Unknown movie data may include
+// palette changes or OpenDML indexes. Expose the ordinary samples for reads,
+// but report that we cannot faithfully reconstruct this movie on a rewrite.
+fn parse_movi<'a>(
+    body: &'a [u8],
+    base: usize,
+    chunks: &mut Vec<AviChunk<&'a [u8]>>,
+    mut records: Option<&mut Vec<std::ops::Range<usize>>>,
+) -> Result<bool, i32> {
+    let mut unsupported_edits = false;
+    for child in metadata::children(body) {
+        let metadata::Child { id, start, payload } = child?;
+        if id == b"LIST" && payload.starts_with(b"rec ") {
+            let records = records.as_deref_mut().ok_or(AVIERR_BADFORMAT)?;
+            let first = chunks.len();
+            unsupported_edits |= parse_movi(&payload[4..], base + start + 4, chunks, None)?;
+            if first < chunks.len() {
+                records.push(first..chunks.len());
             }
-            parse_movi(&data[4..], base + start + 4, chunks, false)?;
-        } else if id[0].is_ascii_digit() && id[1].is_ascii_digit() && &id[2..] != b"pc" {
+        } else if id[0].is_ascii_digit() && id[1].is_ascii_digit()
+            && (&id[2..] != b"pc" || palette::span(payload).is_some())
+        {
             let stream_idx = usize::from(id[0] - b'0') * 10 + usize::from(id[1] - b'0');
+            chunks.try_reserve(1).map_err(|_| AVIERR_MEMORY)?;
             chunks.push(AviChunk {
                 stream_idx,
+                suffix: Some([id[2], id[3]]),
                 payload_offset: Some((base + start) as u64),
-                flags: if &id[2..] == b"db" || &id[2..] == b"wb" { AVIIF_KEYFRAME } else { 0 },
-                data: data.to_vec(),
+                flags: match &id[2..] {
+                    b"db" | b"wb" => AVIIF_KEYFRAME,
+                    b"pc" => palette::NO_TIME,
+                    _ => 0,
+                },
+                data: payload,
             });
+        } else if !matches!(id, b"JUNK" | b"padd") {
+            unsupported_edits = true;
         }
-        pos = end + (size & 1);
     }
-    Ok(())
+    Ok(unsupported_edits)
 }
 
-fn parse_riff_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
+// First borrow the physical samples from the input while validating the
+// layout. Only file handles and editable streams need their own sample copy.
+fn scan_riff_avi(bytes: &[u8]) -> Result<ParsedAvi<&[u8]>, i32> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"AVI " {
         return Err(AVIERR_BADFORMAT);
     }
     let riff_size = read_le_u32(bytes, 4).ok_or(AVIERR_BADFORMAT)? as usize;
     let end = 8usize.checked_add(riff_size).ok_or(AVIERR_BADFORMAT)?;
-    if end < 12 || end > bytes.len() {
-        return Err(AVIERR_BADFORMAT);
-    }
+    let body = bytes.get(12..end).ok_or(AVIERR_BADFORMAT)?;
 
     let mut flags = 0u32;
     let mut streams = Vec::new();
@@ -482,55 +618,63 @@ fn parse_riff_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
     let mut movi_base = None;
     let mut index = None;
     let mut got_avih = false;
+    let mut layout = metadata::Layout {
+        unsupported_edits: bytes.len() != end, // e.g. trailing RIFF AVIX segments
+        ..Default::default()
+    };
 
-    let mut pos = 12usize;
-    while pos + 8 <= end {
-        let id = &bytes[pos..pos + 4];
-        let sz = read_le_u32(bytes, pos + 4).ok_or(AVIERR_BADFORMAT)? as usize;
-        let payload_start = pos + 8;
-        let payload_end = payload_start.checked_add(sz).ok_or(AVIERR_BADFORMAT)?;
-        if payload_end > end {
-            return Err(AVIERR_BADFORMAT);
-        }
-        let payload = &bytes[payload_start..payload_end];
-
-        if id == b"LIST" && payload.len() >= 4 {
-            let list_type = &payload[0..4];
-            let list_body = &payload[4..];
-            if list_type == b"hdrl" {
-                let mut hpos = 0usize;
-                while hpos + 8 <= list_body.len() {
-                    let hid = &list_body[hpos..hpos + 4];
-                    let hsz = read_le_u32(list_body, hpos + 4).ok_or(AVIERR_BADFORMAT)? as usize;
-                    let hs = hpos + 8;
-                    let he = hs.checked_add(hsz).ok_or(AVIERR_BADFORMAT)?;
-                    if he > list_body.len() {
+    for child in metadata::children(body) {
+        let metadata::Child { id, start, payload } = child?;
+        if id == b"LIST" && payload.starts_with(b"hdrl") {
+            if got_avih {
+                return Err(AVIERR_BADFORMAT);
+            }
+            for header in metadata::children(&payload[4..]) {
+                let metadata::Child { id, payload, .. } = header?;
+                if id == b"avih" {
+                    if got_avih || payload.len() < 56 {
                         return Err(AVIERR_BADFORMAT);
                     }
-                    let hp = &list_body[hs..he];
-                    if hid == b"avih" && hp.len() >= 56 {
-                        microsec_per_frame = read_le_u32(hp, 0).unwrap_or(0);
-                        flags = read_le_u32(hp, 12).unwrap_or(0);
-                        total_frames = read_le_u32(hp, 16).unwrap_or(0);
-                        width = read_le_u32(hp, 32).unwrap_or(0);
-                        height = read_le_u32(hp, 36).unwrap_or(0);
-                        got_avih = true;
-                    } else if hid == b"LIST" && hp.len() >= 4 && &hp[0..4] == b"strl" {
-                        streams.push(parse_strl_list(&hp[4..]).ok_or(AVIERR_BADFORMAT)?);
-                    }
-                    hpos = he + (hsz & 1);
+                    microsec_per_frame = read_le_u32(payload, 0).unwrap();
+                    layout.main.max_bytes_per_sec = read_le_u32(payload, 4).unwrap();
+                    layout.main.initial_frames = read_le_u32(payload, 20).unwrap();
+                    layout.main.suggested_buffer = read_le_u32(payload, 28).unwrap();
+                    layout.main.reserved.copy_from_slice(&payload[40..56]);
+                    flags = read_le_u32(payload, 12).unwrap();
+                    total_frames = read_le_u32(payload, 16).unwrap();
+                    width = read_le_u32(payload, 32).unwrap();
+                    height = read_le_u32(payload, 36).unwrap();
+                    layout.unsupported_edits |= payload.len() != 56
+                        || flags & AVIF_MUSTUSEINDEX != 0;
+                    got_avih = true;
+                } else if id == b"LIST" && payload.starts_with(b"strl") {
+                    let stream = parse_strl_list(&payload[4..], &mut layout.unsupported_edits)
+                        .ok_or(AVIERR_BADFORMAT)?;
+                    streams.push(stream);
+                } else {
+                    layout.unsupported_edits |= metadata::has_offsets(id, payload);
+                    metadata::Extra::collect(&mut layout.header, id, payload);
                 }
-            } else if list_type == b"movi" {
-                movi_base = Some(payload_start);
-                parse_movi(list_body, payload_start + 4, &mut chunks, true)?;
             }
+            if !got_avih {
+                return Err(AVIERR_BADFORMAT);
+            }
+        } else if id == b"LIST" && payload.starts_with(b"movi") {
+            if movi_base.replace(12 + start).is_some() {
+                return Err(AVIERR_BADFORMAT);
+            }
+            layout.unsupported_edits |= parse_movi(
+                &payload[4..], 12 + start + 4, &mut chunks, Some(&mut layout.records),
+            )?;
         } else if id == b"idx1" {
-            index = Some(payload);
+            if index.replace(payload).is_some() || payload.len() % 16 != 0 {
+                return Err(AVIERR_BADFORMAT);
+            }
+        } else {
+            layout.unsupported_edits |= metadata::has_offsets(id, payload);
+            metadata::Extra::collect(&mut layout.top, id, payload);
         }
-
-        pos = payload_end + (sz & 1);
     }
-
     if !got_avih {
         return Err(AVIERR_BADFORMAT);
     }
@@ -548,6 +692,10 @@ fn parse_riff_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
                 };
                 if bytes.get(header..header + 4) == Some(&entry[..4]) && chunks[i].data.len() == size {
                     chunks[i].flags = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+                    // Split frames and untimed samples require an index-aware editor.
+                    if !chunks[i].palette() {
+                        layout.unsupported_edits |= chunks[i].flags & !(AVIIF_KEYFRAME | AVIIF_COMPUSE) != 0;
+                    }
                     idx1_count += 1;
                     break;
                 }
@@ -556,20 +704,39 @@ fn parse_riff_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
     }
     if idx1_count == 0 {
         flags &= !AVIF_HASINDEX;
+    } else {
+        flags |= AVIF_HASINDEX;
     }
     for (i, chunk) in chunks.iter().enumerate() {
         let stream = streams.get_mut(chunk.stream_idx).ok_or(AVIERR_BADFORMAT)?;
+        if chunk.palette() {
+            match palette::index(stream, i, chunk.data) {
+                Ok(()) => {}
+                Err(AVIERR_UNSUPPORTED) => {
+                    stream.dw_flags |= AVISTREAMINFO_FORMATCHANGES;
+                    layout.unsupported_edits = true;
+                }
+                Err(hr) => return Err(hr),
+            }
+            continue;
+        }
+        stream.index.try_reserve(1).map_err(|_| AVIERR_MEMORY)?;
         stream.index.push((i, stream.byte_length));
         stream.byte_length += chunk.data.len() as u64;
+        stream.dw_suggested_buffer_size = stream.dw_suggested_buffer_size.max(chunk.data.len() as u32);
     }
     for stream in &mut streams {
+        layout.unsupported_edits |= stream.dw_flags & AVISTREAMINFO_FORMATCHANGES != 0
+            && stream.changes.is_empty();
         if stream.fcc_type == FCC_VIDS && stream.rc_frame == [0; 4] {
             let w = if stream.width == 0 { width } else { stream.width };
             let h = if stream.height == 0 { height } else { stream.height };
-            stream.rc_frame = [0, 0, w.min(i16::MAX as u32) as i16, h.min(i16::MAX as u32) as i16];
+            stream.rc_frame = [0, 0, w.min(i16::MAX as u32) as i32, h.min(i16::MAX as u32) as i32];
         }
     }
+    layout.next_record = chunks.len();
     Ok(ParsedAvi {
+        layout,
         flags,
         streams,
         chunks,
@@ -581,7 +748,171 @@ fn parse_riff_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
     })
 }
 
-fn open_avi_file(win_path: &str, mode: u32) -> Result<usize, i32> {
+fn parse_riff_avi(bytes: &[u8]) -> Result<ParsedAvi, HRESULT> {
+    let parsed = scan_riff_avi(bytes)?;
+    let mut chunks = Vec::new();
+    chunks
+        .try_reserve_exact(parsed.chunks.len())
+        .map_err(|_| AVIERR_MEMORY)?;
+    for chunk in parsed.chunks {
+        let mut data = Vec::new();
+        data.try_reserve_exact(chunk.data.len())
+            .map_err(|_| AVIERR_MEMORY)?;
+        data.extend_from_slice(chunk.data);
+        chunks.push(AviChunk {
+            stream_idx: chunk.stream_idx,
+            suffix: chunk.suffix,
+            payload_offset: chunk.payload_offset,
+            flags: chunk.flags,
+            data: Arc::new(data),
+        });
+    }
+    Ok(ParsedAvi {
+        flags: parsed.flags,
+        streams: parsed.streams,
+        chunks,
+        layout: parsed.layout,
+        width: parsed.width,
+        height: parsed.height,
+        total_frames: parsed.total_frames,
+        microsec_per_frame: parsed.microsec_per_frame,
+        idx1_count: parsed.idx1_count,
+    })
+}
+
+/// A physical RIFF sample payload. Audio payloads can contain many complete
+/// sample blocks. Offsets exclude the chunk header and lengths exclude padding.
+#[derive(Debug)]
+pub(crate) struct AviFrame {
+    pub(crate) offset: usize,
+    pub(crate) length: usize,
+    pub(crate) key: bool,
+}
+
+/// Owned format metadata and sample coordinates, without any caller buffers.
+#[derive(Debug)]
+pub(crate) struct AviTrack {
+    pub(crate) fcc_type: u32,
+    pub(crate) fcc_handler: u32,
+    pub(crate) rate: u32,
+    pub(crate) scale: u32,
+    pub(crate) start: u32,
+    pub(crate) length: u32,
+    pub(crate) sample_size: u32,
+    pub(crate) format: Vec<u8>,
+    pub(crate) frames: Vec<AviFrame>,
+}
+
+/// Inspect a single classic AVI for media readers. No sample bytes are
+/// copied or retained and no file handles or guest objects are created.
+pub(crate) fn inspect_avi(bytes: &[u8]) -> Result<Vec<AviTrack>, HRESULT> {
+    let parsed = scan_riff_avi(bytes)?;
+    if parsed.layout.unsupported_edits {
+        log::warn!("avifil32: extended, fragmented or non-linear AVI requires a different reader");
+        return Err(AVIERR_UNSUPPORTED);
+    }
+    let mut tracks = Vec::new();
+    tracks
+        .try_reserve_exact(parsed.streams.len())
+        .map_err(|_| AVIERR_MEMORY)?;
+    for s in parsed.streams {
+        if !s.changes.is_empty() || s.dw_flags & AVISTREAMINFO_FORMATCHANGES != 0 {
+            log::warn!("avifil32: fixed-format track inspection cannot represent palette changes");
+            return Err(AVIERR_UNSUPPORTED);
+        }
+        if s.dw_rate == 0 || s.dw_scale == 0 {
+            return Err(AVIERR_BADFORMAT);
+        }
+        match s.fcc_type {
+            FCC_AUDS => {
+                let (rate, block) = wave::clock(&s.format)?;
+                if block != s.dw_sample_size
+                    || u64::from(rate) * u64::from(s.dw_scale)
+                        != u64::from(block) * u64::from(s.dw_rate)
+                    || s.byte_length != u64::from(s.dw_length) * u64::from(block)
+                {
+                    return Err(AVIERR_BADFORMAT);
+                }
+            }
+            FCC_VIDS => {
+                frame::dimensions(&s.format)?;
+                if s.dw_length as usize != s.index.len() {
+                    return Err(AVIERR_BADFORMAT);
+                }
+            }
+            other => {
+                log::warn!("avifil32: track inspection does not handle stream type {other:#x}");
+                return Err(AVIERR_UNSUPPORTED);
+            }
+        }
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(s.index.len())
+            .map_err(|_| AVIERR_MEMORY)?;
+        for (slot, _) in s.index {
+            let c = parsed.chunks.get(slot).ok_or(AVIERR_BADFORMAT)?;
+            let length = c.data.len();
+            let suffix = c.suffix.ok_or(AVIERR_BADFORMAT)?;
+            let valid = if s.fcc_type == FCC_AUDS {
+                &suffix == b"wb" && length % s.dw_sample_size as usize == 0
+            } else {
+                matches!(&suffix, b"db" | b"dc")
+                    && (s.dw_sample_size == 0 || length == s.dw_sample_size as usize)
+            };
+            if !valid {
+                return Err(AVIERR_BADFORMAT);
+            }
+            frames.push(AviFrame {
+                offset: c.payload_offset.ok_or(AVIERR_BADFORMAT)? as usize,
+                length,
+                key: c.flags & AVIIF_KEYFRAME != 0,
+            });
+        }
+        tracks.push(AviTrack {
+            fcc_type: s.fcc_type,
+            fcc_handler: s.fcc_handler,
+            rate: s.dw_rate,
+            scale: s.dw_scale,
+            start: s.dw_start,
+            length: s.dw_length,
+            sample_size: s.dw_sample_size,
+            format: s.format,
+            frames,
+        });
+    }
+    Ok(tracks)
+}
+
+// Sharing belongs to the descriptor, not a pathname or the caller's first
+// IAVIFile. A surviving stream keeps this lease through the final flush.
+struct OpenedFile {
+    file: std::fs::File,
+    _share: Arc<crate::kernel32::file::FileShareLease>,
+    deferred: Option<reader::Stamp>,
+    name: String,
+    saving: bool,
+}
+
+fn guarded_open(win_path: &str, mode: u32) -> Result<OpenedFile, i32> {
+    // OF_* conversion adapted from Wine 12.0-rc2 dlls/winmm/mmio.c.
+    // Copyright 1998 Andrew Taylor, 1998 Ove Kåven, 2000,2002 Eric Pouech.
+    // LGPL-2.1-or-later.
+    if mode & !(OF_CREATE | OF_PARSE | 0x70 | 3) != 0 || mode & 3 == 3 {
+        return Err(AVIERR_BADFLAGS);
+    }
+    let access = match mode & 3 {
+        _ if mode & OF_CREATE != 0 => 0xc000_0000, // GENERIC_READ | GENERIC_WRITE
+        0 => 0x8000_0000,
+        OF_WRITE => 0x4000_0000,
+        _ => 0xc000_0000,
+    };
+    let share = match mode & 0x70 {
+        0x10 => 0, // OF_SHARE_EXCLUSIVE
+        0x20 => 1, // OF_SHARE_DENY_WRITE
+        0x30 => 2, // OF_SHARE_DENY_READ
+        0 | 0x40 => 3, // OF_SHARE_COMPAT or OF_SHARE_DENY_NONE
+        _ => return Err(AVIERR_BADFLAGS),
+    };
     if win_path.is_empty() {
         return Err(AVIERR_FILEOPEN);
     }
@@ -600,7 +931,7 @@ fn open_avi_file(win_path: &str, mode: u32) -> Result<usize, i32> {
     // entry with O_CREAT, which could create an unchecked destination.
     let new_leaf = create && host_path.symlink_metadata()
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(!create)
         .write(writable)
         .create_new(new_leaf)
@@ -611,41 +942,116 @@ fn open_avi_file(win_path: &str, mode: u32) -> Result<usize, i32> {
     {
         return Err(AVIERR_FILEOPEN);
     }
-    let mut flags = AVIF_HASINDEX | AVIF_ISINTERLEAVED;
-    let (streams, chunks, dirty) = if create {
-        file.set_len(0).map_err(|_| AVIERR_FILEOPEN)?;
-        (Vec::new(), Vec::new(), true)
+    let lease = crate::kernel32::file::reserve_file_share(file.as_fd(), access, share)
+        .map_err(|_| AVIERR_FILEOPEN)?;
+    Ok(OpenedFile {
+        file,
+        _share: lease,
+        deferred: None,
+        name: win_path.to_owned(),
+        saving: false,
+    })
+}
+
+fn write_file(file: &mut std::fs::File, bytes: &[u8]) -> Result<(), i32> {
+    if crate::path::is_protected_fd(file.as_raw_fd()) {
+        return Err(AVIERR_FILEWRITE);
+    }
+    file.rewind()
+        .and_then(|_| file.write_all(bytes))
+        .and_then(|_| file.set_len(bytes.len() as u64))
+        .map_err(|_| AVIERR_FILEWRITE)
+}
+
+fn open_avi_file(win_path: &str, mode: u32, handler: *const u8) -> Result<usize, i32> {
+    let class = Container::requested_class(win_path, handler)?;
+    let Some(kind) = Container::from_class(class) else {
+        return unsafe { custom_file::open(win_path, mode, &class) };
+    };
+    let mut opened = guarded_open(win_path, mode)?;
+    let create = mode & OF_CREATE != 0;
+    let writable = mode & (OF_CREATE | OF_WRITE | OF_READWRITE) != 0;
+    let reader::Contents { flags, streams, chunks, layout } = if create {
+        opened.file.set_len(0).map_err(|_| AVIERR_FILEOPEN)?;
+        reader::Contents {
+            flags: if kind == Container::Wave { 0 } else { AVIF_HASINDEX },
+            streams: Vec::new(),
+            chunks: Vec::new(),
+            layout: metadata::Layout::default(),
+        }
     } else {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|_| AVIERR_FILEREAD)?;
-        let parsed = parse_riff_avi(&bytes)?;
-        log::debug!(
-            "avifil32: parsed {:?} ({}x{}, {} frames, {} us/frame, {} idx1 entries)",
-            host_path,
-            parsed.width,
-            parsed.height,
-            parsed.total_frames,
-            parsed.microsec_per_frame,
-            parsed.idx1_count,
-        );
-        flags = parsed.flags;
-        (parsed.streams, parsed.chunks, false)
+        // Writable opens validate the entire layout before the first edit.
+        opened.read_contents(kind, writable, !writable && mode & OF_PARSE != 0)?
     };
 
     let state = Arc::new(Mutex::new(AviFileState {
-        output: writable.then_some(file),
+        storage: edit::Storage::File(kind),
+        backing: Some(opened),
         writable,
-        dirty,
+        dirty: create,
         flags,
         streams,
         chunks,
+        layout,
     }));
-    let handle = alloc_handle();
-    AVI_FILES
-        .lock()
-        .unwrap()
-        .insert(handle, AviFileEntry { refs: 1, state });
-    Ok(handle)
+    Ok(insert_file(state))
+}
+
+fn insert_file(state: Arc<Mutex<AviFileState>>) -> usize {
+    register_file(FileTarget::Native(state))
+}
+
+fn register_file(target: FileTarget) -> usize {
+    let interface = interfaces::file();
+    let mut files = AVI_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    if let FileTarget::Handler(obj) = &target {
+        if let Some((&handle, entry)) = files.iter_mut().find(|(_, entry)| {
+            matches!(&entry.target, FileTarget::Handler(other) if other.as_ptr() == obj.as_ptr())
+        }) {
+            entry.refs = entry.refs.saturating_add(1);
+            drop(files); // Release the duplicate guest reference outside the lock.
+            return handle;
+        }
+    }
+    let handle = interface.as_ptr() as usize;
+    files.insert(handle, AviFileEntry { _interface: interface, refs: 1, target });
+    handle
+}
+
+fn insert_stream(file: Arc<Mutex<AviFileState>>, stream_idx: usize) -> usize {
+    register_target(StreamTarget::Native { file, stream_idx, adapter: None })
+}
+
+fn register_target(target: StreamTarget) -> usize {
+    let interfaces = interfaces::stream();
+    let mut streams = AVI_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    if let StreamTarget::Native { file, stream_idx, adapter: None } = &target {
+        // Repeated lookups return the live stream itself. Its compression
+        // adapter is a distinct interface and must never win this lookup.
+        if let Some((&handle, entry)) = streams.iter_mut().find(|(_, entry)| {
+            matches!(&entry.target, StreamTarget::Native { file: other, stream_idx: i, adapter: None }
+                if i == stream_idx && Arc::ptr_eq(other, file))
+        }) {
+            entry.refs = entry.refs.saturating_add(1);
+            return handle;
+        }
+    }
+    if let StreamTarget::Handler(obj) = &target {
+        if let Some((&handle, entry)) = streams.iter_mut().find(|(_, entry)| {
+            matches!(&entry.target, StreamTarget::Handler(other) if other.as_ptr() == obj.as_ptr())
+        }) {
+            entry.refs = entry.refs.saturating_add(1);
+            drop(streams);
+            return handle;
+        }
+    }
+    let handle = interfaces.as_ptr() as usize;
+    streams.insert(handle, AviStreamEntry {
+        _interfaces: interfaces,
+        refs: 1,
+        target,
+    });
+    handle
 }
 
 unsafe fn parse_stream_info_header(psi: *const u8, wide: bool) -> AviStreamData {
@@ -665,27 +1071,15 @@ unsafe fn parse_stream_info_header(psi: *const u8, wide: bool) -> AviStreamData 
     let right = std::ptr::read_unaligned(psi.add(60) as *const i32);
     let bottom = std::ptr::read_unaligned(psi.add(64) as *const i32);
 
-    let name = if wide {
-        let text = (0..64)
-            .map(|i| psi.add(76 + 2 * i).cast::<u16>().read_unaligned())
-            .take_while(|&unit| unit != 0)
-            .collect::<Vec<_>>();
-        String::from_utf16_lossy(&text)
-    } else {
-        let text = (0..64)
-            .map(|i| psi.add(76 + i).read())
-            .take_while(|&byte| byte != 0)
-            .collect::<Vec<_>>();
-        String::from_utf8_lossy(&text).into_owned()
-    };
+    let name = edit::read_name(psi.add(76), wide);
     AviStreamData {
-        fcc_type: if fcc_type == 0 { FCC_VIDS } else { fcc_type },
+        fcc_type,
         fcc_handler,
         dw_flags,
         w_priority,
         w_language,
-        dw_scale: if dw_scale == 0 { 1 } else { dw_scale },
-        dw_rate: if dw_rate == 0 { 30 } else { dw_rate },
+        dw_scale,
+        dw_rate,
         dw_start,
         // Creation bounds are reservation hints. Only written samples count.
         dw_length: 0,
@@ -693,16 +1087,15 @@ unsafe fn parse_stream_info_header(psi: *const u8, wide: bool) -> AviStreamData 
         dw_suggested_buffer_size: 0,
         dw_quality,
         dw_sample_size,
-        rc_frame: [
-            left.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            top.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            right.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            bottom.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        ],
+        dw_edit_count: 0,
+        rc_frame: [left, top, right, bottom],
         name,
         index: Vec::new(),
         byte_length: 0,
+        changes: Vec::new(),
         format: Vec::new(),
+        extra: Vec::new(),
+        streaming: None,
         width: right.saturating_sub(left).max(0) as u32,
         height: bottom.saturating_sub(top).max(0) as u32,
     }
@@ -713,56 +1106,123 @@ unsafe fn create_stream_common(pfile: usize, ppavi: *mut usize, psi: *const u8, 
         return AVIERR_BADPARAM;
     }
     std::ptr::write_unaligned(ppavi, 0);
-    let file_state = {
-        let files = AVI_FILES.lock().unwrap();
-        let Some(entry) = files.get(&pfile) else {
-            return AVIERR_BADHANDLE;
-        };
-        Arc::clone(&entry.state)
+    let Some(file_state) = file_for(pfile) else {
+        return custom_file::create_stream(pfile, ppavi, psi, wide);
     };
-
-    let info = parse_stream_info_header(psi, wide);
+    let mut header = [0u8; 204];
+    let size = if wide { 204 } else { 140 };
+    if !crate::crash::safe_read(psi as u64, &mut header[..size]) {
+        return AVIERR_BADPARAM;
+    }
+    let mut info = parse_stream_info_header(header.as_ptr(), wide);
     let stream_idx = {
         let mut st = file_state.lock().unwrap();
-        if !st.writable {
+        if st.collection() {
+            return AVIERR_UNSUPPORTED;
+        }
+        if !st.can_write() {
             return AVIERR_READONLY;
         }
         let idx = st.streams.len();
+        if st.wave() {
+            if info.fcc_type != FCC_AUDS || idx != 0 {
+                log::warn!("avifil32!AVIFileCreateStream: WAVE requires one audio stream");
+                return AVIERR_UNSUPPORTED;
+            }
+            info.fcc_handler = 0;
+            info.dw_flags = 0;
+            info.dw_start = 0;
+            info.dw_initial_frames = 0;
+            info.rc_frame = [0; 4];
+        } else if info.fcc_type == 0 {
+            return AVIERR_BADFORMAT;
+        } else if info.rc_frame.iter().any(|&value| i16::try_from(value).is_err()) {
+            return AVIERR_BADSIZE;
+        } else if let Err(hr) = frame_period(&info) {
+            return hr;
+        } else if info.dw_flags & AVISTREAMINFO_FORMATCHANGES != 0 {
+            log::warn!("avifil32!AVIFileCreateStream: use SetFormat to append DIB palette changes");
+            return AVIERR_UNSUPPORTED;
+        }
         if idx >= 100 {
-            return AVIERR_UNSUPPORTED; // Classic AVI chunk identifiers use two decimal digits.
+            log::warn!("avifil32!AVIFileCreateStream: stream index {idx} exceeds two decimal digits");
+            return AVIERR_UNSUPPORTED;
         }
         st.streams.push(info);
         st.dirty = true;
         idx
     };
 
-    let shandle = alloc_handle();
-    AVI_STREAMS.lock().unwrap().insert(
-        shandle,
-        AviStreamEntry {
-            refs: 1,
-            file: file_state,
-            stream_idx,
-        },
-    );
-    std::ptr::write_unaligned(ppavi, shandle);
+    ppavi.write_unaligned(insert_stream(file_state, stream_idx));
     AVIERR_OK
 }
 
 pub unsafe extern "win64" fn AVIFileInit() {
-    AVI_INIT_REFS.fetch_add(1, Ordering::Relaxed);
+    let hr = crate::misc::ole32::OleInitialize(std::ptr::null_mut());
+    AVI_INIT_REFS.with_borrow_mut(|calls| calls.push(hr >= 0));
 }
 
 pub unsafe extern "win64" fn AVIFileExit() {
-    let _ = AVI_INIT_REFS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-        Some(v.saturating_sub(1))
-    });
+    // Release the borrow before invoking any COM uninitialization spies.
+    if AVI_INIT_REFS.with_borrow_mut(Vec::pop) == Some(true) {
+        crate::misc::ole32::OleUninitialize();
+    }
 }
 
 const CLSID_AVI_FILE: crate::com::Guid = crate::com::guid("00020000-0000-0000-c000-000000000046");
 
-unsafe fn native_handler(handler: *const u8) -> bool {
-    crate::com::read_guid_from_bytes(handler).is_none_or(|clsid| clsid == CLSID_AVI_FILE)
+const CLSID_WAV_FILE: Guid = guid("00020003-0000-0000-c000-000000000046");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Avi,
+    Wave,
+}
+
+impl Container {
+    fn requested_class(name: &str, handler: *const u8) -> Result<Guid, HRESULT> {
+        if handler.is_null() {
+            return Ok(if name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("wav")) {
+                CLSID_WAV_FILE
+            } else {
+                CLSID_AVI_FILE
+            });
+        }
+        let mut bytes = [0; 16];
+        if !crate::crash::safe_read(handler as u64, &mut bytes) {
+            return Err(AVIERR_BADPARAM);
+        }
+        if bytes == [0; 16] {
+            log::warn!("avifil32!AVIFileOpen/AVISave: GUID_NULL is not a file handler");
+            return Err(AVIERR_UNSUPPORTED);
+        }
+        Ok(Guid::from_bytes(bytes))
+    }
+
+    fn from_class(class: Guid) -> Option<Self> {
+        match class {
+            CLSID_AVI_FILE => Some(Self::Avi),
+            CLSID_WAV_FILE => Some(Self::Wave),
+            _ => None,
+        }
+    }
+}
+
+// Snapshot the guest name before opening the resolved descriptor. A path
+// without a terminator must never be truncated into a different filename.
+// The NT path length is measured in WCHARs. The runtime ACP is UTF-8.
+fn guest_path(address: usize, wide: bool) -> Result<String, HRESULT> {
+    let capacity = if wide { 32768 } else { 3 * 32767 + 1 };
+    let name = crate::kernel32::memory::read_terminated_text(address, wide, capacity)
+        .map_err(|code| match code {
+            err::ERROR_NOT_ENOUGH_MEMORY => AVIERR_MEMORY,
+            err::ERROR_INSUFFICIENT_BUFFER => AVIERR_BADSIZE,
+            _ => AVIERR_BADPARAM,
+        })?;
+    if !wide && name.encode_utf16().count() > 32767 {
+        return Err(AVIERR_BADSIZE);
+    }
+    Ok(name)
 }
 
 pub unsafe extern "win64" fn AVIFileOpenA(
@@ -775,11 +1235,11 @@ pub unsafe extern "win64" fn AVIFileOpenA(
         return AVIERR_BADPARAM;
     }
     std::ptr::write_unaligned(ppfile, 0);
-    if !native_handler(pclsid_handler) {
-        return AVIERR_UNSUPPORTED;
-    }
-    let win_path = crate::strings::from_ansi(sz_file);
-    match open_avi_file(&win_path, mode) {
+    let win_path = match guest_path(sz_file as usize, false) {
+        Ok(name) => name,
+        Err(hr) => return hr,
+    };
+    match open_avi_file(&win_path, mode, pclsid_handler) {
         Ok(h) => {
             std::ptr::write_unaligned(ppfile, h);
             AVIERR_OK
@@ -798,11 +1258,11 @@ pub unsafe extern "win64" fn AVIFileOpenW(
         return AVIERR_BADPARAM;
     }
     std::ptr::write_unaligned(ppfile, 0);
-    if !native_handler(pclsid_handler) {
-        return AVIERR_UNSUPPORTED;
-    }
-    let win_path = crate::strings::from_wide(sz_file);
-    match open_avi_file(&win_path, mode) {
+    let win_path = match guest_path(sz_file as usize, true) {
+        Ok(name) => name,
+        Err(hr) => return hr,
+    };
+    match open_avi_file(&win_path, mode, pclsid_handler) {
         Ok(h) => {
             std::ptr::write_unaligned(ppfile, h);
             AVIERR_OK
@@ -829,20 +1289,262 @@ pub unsafe extern "win64" fn AVIFileCreateStreamW(
 
 fn file_for(handle: usize) -> Option<Arc<Mutex<AviFileState>>> {
     let files = AVI_FILES.lock().unwrap_or_else(|e| e.into_inner());
-    Some(Arc::clone(&files.get(&handle)?.state))
+    match &files.get(&handle)?.target {
+        FileTarget::Native(file) => Some(Arc::clone(file)),
+        FileTarget::Handler(_) => None,
+    }
+}
+
+fn native_stream(
+    handle: usize,
+) -> Option<(Arc<Mutex<AviFileState>>, usize, Option<save::Encoding>)> {
+    let streams = AVI_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    match &streams.get(&handle)?.target {
+        StreamTarget::Native { file, stream_idx, adapter } => {
+            Some((Arc::clone(file), *stream_idx, adapter.as_ref().map(|a| a.1)))
+        }
+        StreamTarget::Handler(_) => None,
+    }
+}
+
+fn stream_for(handle: usize) -> Option<(Arc<Mutex<AviFileState>>, usize)> {
+    native_stream(handle).map(|(file, index, _)| (file, index))
 }
 
 fn with_stream<T>(
     handle: usize,
     read: impl FnOnce(&AviFileState, &AviStreamData) -> T,
 ) -> Option<T> {
-    let (file, index) = {
-        let streams = AVI_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = streams.get(&handle)?;
-        (Arc::clone(&entry.file), entry.stream_idx)
-    };
+    let (file, index) = stream_for(handle)?;
     let state = file.lock().unwrap_or_else(|e| e.into_inner());
     Some(read(&state, state.streams.get(index)?))
+}
+
+// Validate the actual byte span to be written, including unaligned fields
+// that straddle a guest page. Callers may omit optional LONG outputs.
+fn writable_output(out: *mut u8, count: usize) -> bool {
+    !out.is_null() && crate::kernel32::memory::inaccessible(out as usize, count, true).is_none()
+}
+
+fn counter_valid(out: *mut i32) -> bool {
+    out.is_null() || writable_output(out.cast(), 4)
+}
+
+pub unsafe extern "win64" fn AVIBuildFilterA(out: *mut u8, count: i32, _saving: BOOL) -> i32 {
+    metadata::filter(out, count, false)
+}
+
+pub unsafe extern "win64" fn AVIBuildFilterW(out: *mut u16, count: i32, _saving: BOOL) -> i32 {
+    metadata::filter(out.cast(), count, true)
+}
+
+pub unsafe extern "win64" fn AVIFileReadData(
+    file: usize,
+    kind: u32,
+    out: *mut u8,
+    size: *mut i32,
+) -> i32 {
+    let Some(file) = file_for(file) else {
+        return custom_file::invoke(file, 7, &[kind as u64, out as u64, size as u64]);
+    };
+    let state = file.lock().unwrap_or_else(|e| e.into_inner());
+    if state.collection() {
+        return AVIERR_UNSUPPORTED;
+    }
+    let layout = &state.layout;
+    metadata::read(layout.header.iter().chain(&layout.top), kind, out, size, false)
+}
+
+pub unsafe extern "win64" fn AVIFileWriteData(
+    file: usize,
+    kind: u32,
+    data: *const u8,
+    size: i32,
+) -> i32 {
+    let Some(file) = file_for(file) else {
+        return custom_file::invoke(file, 6, &[kind as u64, data as u64, size as u64]);
+    };
+    let mut state = file.lock().unwrap_or_else(|e| e.into_inner());
+    metadata::write(&mut state, None, kind, data, size)
+}
+
+pub unsafe extern "win64" fn AVIFileEndRecord(file: usize) -> i32 {
+    let Some(file) = file_for(file) else {
+        return custom_file::invoke(file, 8, &[]);
+    };
+    let mut state = file.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.can_write() {
+        return AVIERR_READONLY;
+    }
+    if state.wave() {
+        // A WAVE file has only a single data chunk. Commit it without
+        // introducing AVI record markers or interleaving flags.
+        return state.flush_to_disk().err().unwrap_or(AVIERR_OK);
+    }
+    let end = state.chunks.len();
+    if let Err(hr) = state.layout.end_record(end) {
+        return hr;
+    }
+    state.flags |= AVIF_ISINTERLEAVED;
+    state.dirty = true;
+    AVIERR_OK
+}
+
+pub unsafe extern "win64" fn AVIStreamCreate(
+    out: *mut usize,
+    first: i32,
+    second: i32,
+    clsid: *const Guid,
+) -> i32 {
+    // The public LONG arguments are sign-extended into LPARAM slots.
+    handler::create(out, first as isize, second as isize, clsid)
+}
+
+pub unsafe extern "win64" fn AVIStreamReadData(
+    stream: usize,
+    kind: u32,
+    out: *mut u8,
+    size: *mut i32,
+) -> i32 {
+    with_stream(stream, |file, s| {
+        if file.wave() {
+            metadata::read(file.layout.top.iter(), kind, out, size, false)
+        } else {
+            metadata::read(s.extra.iter(), kind, out, size, true)
+        }
+    })
+    .unwrap_or_else(|| handler::invoke(stream, 11, &[kind as u64, out as u64, size as u64]))
+}
+
+pub unsafe extern "win64" fn AVIStreamWriteData(
+    stream: usize,
+    kind: u32,
+    data: *const u8,
+    size: i32,
+) -> i32 {
+    let Some((file, index)) = stream_for(stream) else {
+        return handler::invoke(stream, 12, &[kind as u64, data as u64, size as u64]);
+    };
+    let mut state = file.lock().unwrap_or_else(|e| e.into_inner());
+    metadata::write(&mut state, Some(index), kind, data, size)
+}
+
+pub unsafe extern "win64" fn AVIStreamBeginStreaming(
+    stream: usize,
+    start: i32,
+    end: i32,
+    rate: i32,
+) -> i32 {
+    let Some((file, index)) = stream_for(stream) else {
+        return handler::streaming(stream, 3, &[start as u64, end as u64, rate as u64]);
+    };
+    let mut state = file.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(hr) = state.ensure_samples() {
+        return hr;
+    }
+    let Some(s) = state.streams.get_mut(index) else {
+        return AVIERR_BADHANDLE;
+    };
+    s.begin_streaming(start, end);
+    AVIERR_OK
+}
+
+pub unsafe extern "win64" fn AVIStreamEndStreaming(stream: usize) -> i32 {
+    let Some((file, index)) = stream_for(stream) else {
+        return handler::streaming(stream, 4, &[]);
+    };
+    let mut state = file.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = state.streams.get_mut(index) else {
+        return AVIERR_BADHANDLE;
+    };
+    s.streaming = None;
+    AVIERR_OK
+}
+
+pub unsafe extern "win64" fn AVIMakeStreamFromClipboard(
+    format: u32,
+    memory: HANDLE,
+    out: *mut usize,
+) -> HRESULT {
+    edit::from_global(format, memory, out)
+}
+
+pub unsafe extern "win64" fn AVIMakeFileFromStreams(
+    out: *mut usize,
+    count: i32,
+    handles: *const usize,
+) -> i32 {
+    if out.is_null() || handles.is_null() || count < 0 {
+        return AVIERR_BADPARAM;
+    }
+    out.write_unaligned(0);
+    let state = match edit::collection(handles, count as usize) {
+        Ok(state) => state,
+        Err(hr) => return hr,
+    };
+    out.write_unaligned(insert_file(state));
+    AVIERR_OK
+}
+
+pub unsafe extern "win64" fn CreateEditableStream(out: *mut usize, source: usize) -> i32 {
+    edit::create(out, source, false)
+}
+
+pub unsafe extern "win64" fn EditStreamClone(source: usize, out: *mut usize) -> i32 {
+    edit::create(out, source, true)
+}
+
+pub unsafe extern "win64" fn EditStreamCopy(
+    stream: usize,
+    start: *mut i32,
+    count: *mut i32,
+    out: *mut usize,
+) -> i32 {
+    edit::copy_or_cut(stream, start, count, out, false)
+}
+
+pub unsafe extern "win64" fn EditStreamCut(
+    stream: usize,
+    start: *mut i32,
+    count: *mut i32,
+    out: *mut usize,
+) -> i32 {
+    edit::copy_or_cut(stream, start, count, out, true)
+}
+
+pub unsafe extern "win64" fn EditStreamPaste(
+    dest: usize,
+    start: *mut i32,
+    count: *mut i32,
+    source: usize,
+    from: i32,
+    length: i32,
+) -> i32 {
+    edit::paste(dest, start, count, source, from, length)
+}
+
+pub unsafe extern "win64" fn EditStreamSetInfoA(
+    stream: usize,
+    info: *const u8,
+    size: i32,
+) -> i32 {
+    edit::set_info(stream, info, size, false)
+}
+
+pub unsafe extern "win64" fn EditStreamSetInfoW(
+    stream: usize,
+    info: *const u8,
+    size: i32,
+) -> i32 {
+    edit::set_info(stream, info, size, true)
+}
+
+pub unsafe extern "win64" fn EditStreamSetNameA(stream: usize, name: LPCSTR) -> i32 {
+    edit::set_name(stream, name as usize, false)
+}
+
+pub unsafe extern "win64" fn EditStreamSetNameW(stream: usize, name: LPCWSTR) -> i32 {
+    edit::set_name(stream, name as usize, true)
 }
 
 pub unsafe extern "win64" fn AVIFileAddRef(file: usize) -> u32 {
@@ -870,7 +1572,7 @@ pub unsafe extern "win64" fn AVIFileGetStream(
     ordinal: i32,
 ) -> i32 {
     let Some(file) = file_for(file) else {
-        return AVIERR_BADHANDLE;
+        return custom_file::stream(file, out, kind, ordinal);
     };
     if out.is_null() || ordinal < 0 {
         return AVIERR_BADPARAM;
@@ -878,6 +1580,23 @@ pub unsafe extern "win64" fn AVIFileGetStream(
     out.write_unaligned(0);
     let index = {
         let state = file.lock().unwrap_or_else(|e| e.into_inner());
+        if let edit::Storage::Collection(handles) = &state.storage {
+            // Info may reenter this file through a custom COM stream.
+            // Keep the collection alive while releasing its lock.
+            let handles: Vec<_> = handles.iter().map(edit::Retained::handle).collect();
+            drop(state);
+            let found = handles.into_iter()
+                .filter(|&h| kind == 0 || handler::with_header(h, |s| s.fcc_type == kind) == Some(true))
+                .nth(ordinal as usize);
+            let Some(handle) = found else {
+                return AVIERR_NODATA;
+            };
+            if AVIStreamAddRef(handle) == 0 {
+                return AVIERR_BADHANDLE;
+            }
+            out.write_unaligned(handle);
+            return AVIERR_OK;
+        }
         state
             .streams
             .iter()
@@ -889,27 +1608,7 @@ pub unsafe extern "win64" fn AVIFileGetStream(
     let Some(stream_idx) = index else {
         return AVIERR_NODATA;
     };
-    let mut streams = AVI_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
-    // Repeated lookups of a live IAVIStream return the same retained identity.
-    if let Some((&handle, entry)) = streams
-        .iter_mut()
-        .filter(|(_, e)| e.stream_idx == stream_idx && Arc::ptr_eq(&e.file, &file))
-        .min_by_key(|(&handle, _)| handle)
-    {
-        entry.refs = entry.refs.saturating_add(1);
-        out.write_unaligned(handle);
-    } else {
-        let handle = alloc_handle();
-        streams.insert(
-            handle,
-            AviStreamEntry {
-                refs: 1,
-                file,
-                stream_idx,
-            },
-        );
-        out.write_unaligned(handle);
-    }
+    out.write_unaligned(insert_stream(file, stream_idx));
     AVIERR_OK
 }
 
@@ -930,11 +1629,7 @@ unsafe fn open_stream(
     if ordinal < 0 || mode & OF_CREATE != 0 {
         return AVIERR_BADPARAM;
     }
-    // There is no dispatch to a custom COM file handler in this native reader.
-    if !native_handler(handler) {
-        return AVIERR_UNSUPPORTED;
-    }
-    let file = match open_avi_file(name, mode) {
+    let file = match open_avi_file(name, mode, handler) {
         Ok(file) => file,
         Err(hr) => return hr,
     };
@@ -954,14 +1649,13 @@ pub unsafe extern "win64" fn AVIStreamOpenFromFileA(
     if out.is_null() || name.is_null() {
         return AVIERR_BADPARAM;
     }
-    open_stream(
-        out,
-        &crate::strings::from_ansi(name),
-        kind,
-        ordinal,
-        mode,
-        handler,
-    )
+    match guest_path(name as usize, false) {
+        Ok(name) => open_stream(out, &name, kind, ordinal, mode, handler),
+        Err(hr) => {
+            out.write_unaligned(0);
+            hr
+        }
+    }
 }
 
 pub unsafe extern "win64" fn AVIStreamOpenFromFileW(
@@ -975,20 +1669,19 @@ pub unsafe extern "win64" fn AVIStreamOpenFromFileW(
     if out.is_null() || name.is_null() {
         return AVIERR_BADPARAM;
     }
-    open_stream(
-        out,
-        &crate::strings::from_wide(name),
-        kind,
-        ordinal,
-        mode,
-        handler,
-    )
+    match guest_path(name as usize, true) {
+        Ok(name) => open_stream(out, &name, kind, ordinal, mode, handler),
+        Err(hr) => {
+            out.write_unaligned(0);
+            hr
+        }
+    }
 }
 
 // AVIFILEINFO and AVISTREAMINFO both consist of a fixed header followed by
 // a 64-character name. Win64 embeds RECT using four LONG fields, unlike
 // the four signed 16-bit coordinates in an on-disk AVI stream header.
-unsafe fn write_info(out: *mut u8, capacity: i32, wide: bool, header: &[u32], name: &str) -> i32 {
+unsafe fn write_info(out: *mut u8, capacity: i32, wide: bool, header: &[u32], name: &[u8]) -> i32 {
     if out.is_null() {
         return AVIERR_BADPARAM;
     }
@@ -1001,18 +1694,36 @@ unsafe fn write_info(out: *mut u8, capacity: i32, wide: bool, header: &[u32], na
     for (slot, word) in bytes.chunks_exact_mut(4).zip(header) {
         slot.copy_from_slice(&word.to_le_bytes());
     }
+    let name = &name[..name.len().min(256)];
+    let name = name.split(|&byte| byte == 0).next().unwrap_or_default();
     if wide {
-        for (slot, unit) in bytes[text_at..]
-            .chunks_exact_mut(2)
-            .zip(name.encode_utf16().take(63))
-        {
-            slot.copy_from_slice(&unit.to_le_bytes());
+        // Older AVI writers often use Windows-1252 for the ANSI strn.
+        let name = crate::strings::decode_cp(0, name)
+            .or_else(|_| crate::strings::decode_cp(1252, name))
+            .unwrap_or_default();
+        let mut cursor = text_at;
+        for ch in name.chars() {
+            if cursor + ch.len_utf16() * 2 > size - 2 {
+                break;
+            }
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                bytes[cursor..cursor + 2].copy_from_slice(&unit.to_le_bytes());
+                cursor += 2;
+            }
         }
     } else {
-        let n = name.len().min(63);
-        bytes[text_at..text_at + n].copy_from_slice(&name.as_bytes()[..n]);
+        let mut n = name.len().min(63);
+        if let Ok(text) = std::str::from_utf8(name) {
+            while !text.is_char_boundary(n) {
+                n -= 1;
+            }
+        }
+        bytes[text_at..text_at + n].copy_from_slice(&name[..n]);
     }
     let count = size.min(capacity as usize);
+    if !writable_output(out, count) {
+        return AVIERR_BADPARAM;
+    }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, count);
     if count < size {
         AVIERR_BUFFERTOOSMALL
@@ -1023,13 +1734,25 @@ unsafe fn write_info(out: *mut u8, capacity: i32, wide: bool, header: &[u32], na
 
 unsafe fn file_info(file: usize, out: *mut u8, capacity: i32, wide: bool) -> i32 {
     let Some(file) = file_for(file) else {
-        return AVIERR_BADHANDLE;
+        return custom_file::info(file, out, capacity, wide);
     };
     let state = file.lock().unwrap_or_else(|e| e.into_inner());
     let mut info = [0u32; 11];
+    info[0] = metadata::bytes_per_second(&state.streams);
     info[1] = state.flags;
     info[2] = 1 | if state.writable { 2 } else { 0 };
     info[3] = state.streams.len() as u32;
+    if !state.writable {
+        // A properties-only open has not enumerated physical records.
+        if state.layout.main.max_bytes_per_sec != 0 {
+            info[0] = state.layout.main.max_bytes_per_sec;
+        }
+        info[4] = state.layout.main.suggested_buffer;
+    }
+    (info[5], info[6]) = metadata::dimensions(&state.streams);
+    for range in state.layout.ranges(state.chunks.len()) {
+        info[4] = info[4].max(metadata::record_size(&state.chunks[range]));
+    }
     if let Some(first) = state.streams.first() {
         info[7] = first.dw_scale;
         info[8] = first.dw_rate;
@@ -1037,27 +1760,19 @@ unsafe fn file_info(file: usize, out: *mut u8, capacity: i32, wide: bool) -> i32
     }
     for s in &state.streams {
         info[4] = info[4].max(s.dw_suggested_buffer_size);
-        if s.fcc_type == FCC_VIDS {
-            let [left, top, right, bottom] = s.rc_frame.map(i32::from);
-            info[5] = info[5].max(s.width).max((right - left).max(0) as u32);
-            info[6] = info[6].max(s.height).max((bottom - top).max(0) as u32);
-        }
         if s.dw_scale == 0 || s.dw_rate == 0 || info[7] == 0 {
             continue;
         }
-        let size = if s.dw_sample_size == 0 {
-            s.dw_suggested_buffer_size
-        } else {
-            s.dw_sample_size
-        };
-        let rate = (u64::from(size) * u64::from(s.dw_rate) + u64::from(s.dw_scale / 2))
-            / u64::from(s.dw_scale);
-        info[0] = info[0].saturating_add(rate.min(u64::from(u32::MAX)) as u32);
         let length = u128::from(s.dw_length) * u128::from(s.dw_scale) * u128::from(info[8])
             / (u128::from(s.dw_rate) * u128::from(info[7]));
         info[9] = info[9].max(length.min(u128::from(u32::MAX)) as u32);
     }
-    write_info(out, capacity, wide, &info, "AVI")
+    if state.wave() {
+        info[4] = state.streams.first().map_or(0, |s| s.byte_length as u32);
+        write_info(out, capacity, wide, &info, b"Waveform")
+    } else {
+        write_info(out, capacity, wide, &info, b"AVI")
+    }
 }
 
 pub unsafe extern "win64" fn AVIFileInfoA(file: usize, out: *mut u8, capacity: i32) -> i32 {
@@ -1068,32 +1783,43 @@ pub unsafe extern "win64" fn AVIFileInfoW(file: usize, out: *mut u8, capacity: i
     file_info(file, out, capacity, true)
 }
 
+impl AviStreamData {
+    fn info_words(&self, writable: bool) -> [u32; 19] {
+        [
+            self.fcc_type,
+            self.fcc_handler,
+            self.dw_flags,
+            1 | if writable { 2 } else { 0 },
+            u32::from(self.w_priority) | (u32::from(self.w_language) << 16),
+            self.dw_scale,
+            self.dw_rate,
+            self.dw_start,
+            self.dw_length,
+            self.dw_initial_frames,
+            self.dw_suggested_buffer_size,
+            self.dw_quality,
+            self.dw_sample_size,
+            self.rc_frame[0] as u32,
+            self.rc_frame[1] as u32,
+            self.rc_frame[2] as u32,
+            self.rc_frame[3] as u32,
+            self.dw_edit_count,
+            self.changes.len() as u32,
+        ]
+    }
+}
+
 unsafe fn stream_info(stream: usize, out: *mut u8, capacity: i32, wide: bool) -> i32 {
-    with_stream(stream, |file, s| {
-        let info = [
-            s.fcc_type,
-            s.fcc_handler,
-            s.dw_flags,
-            1 | if file.writable { 2 } else { 0 },
-            u32::from(s.w_priority) | (u32::from(s.w_language) << 16),
-            s.dw_scale,
-            s.dw_rate,
-            s.dw_start,
-            s.dw_length,
-            s.dw_initial_frames,
-            s.dw_suggested_buffer_size,
-            s.dw_quality,
-            s.dw_sample_size,
-            s.rc_frame[0] as u32,
-            s.rc_frame[1] as u32,
-            s.rc_frame[2] as u32,
-            s.rc_frame[3] as u32,
-            0,
-            0,
-        ];
+    let adapter = native_stream(stream).and_then(|(_, _, adapter)| adapter);
+    reader::with_format(stream, |file, s| {
+        let mut info = s.info_words(file.writable);
+        if let Some(save::Encoding::Mrle { handler, quality }) = adapter {
+            info[1] = handler;
+            info[11] = quality;
+        }
         write_info(out, capacity, wide, &info, &s.name)
     })
-    .unwrap_or(AVIERR_BADHANDLE)
+    .unwrap_or_else(|| handler::info(stream, out, capacity, wide))
 }
 
 pub unsafe extern "win64" fn AVIStreamInfoA(stream: usize, out: *mut u8, capacity: i32) -> i32 {
@@ -1105,11 +1831,11 @@ pub unsafe extern "win64" fn AVIStreamInfoW(stream: usize, out: *mut u8, capacit
 }
 
 pub unsafe extern "win64" fn AVIStreamStart(stream: usize) -> i32 {
-    with_stream(stream, |_, s| s.dw_start as i32).unwrap_or(0)
+    handler::with_header(stream, |s| s.dw_start as i32).unwrap_or(0)
 }
 
 pub unsafe extern "win64" fn AVIStreamLength(stream: usize) -> i32 {
-    with_stream(stream, |_, s| s.dw_length as i32).unwrap_or(0)
+    handler::with_header(stream, |s| s.dw_length as i32).unwrap_or(0)
 }
 
 fn convert_time(s: &AviStreamData, value: i32, to_time: bool) -> i32 {
@@ -1141,11 +1867,11 @@ fn convert_time(s: &AviStreamData, value: i32, to_time: bool) -> i32 {
 }
 
 pub unsafe extern "win64" fn AVIStreamSampleToTime(stream: usize, sample: i32) -> i32 {
-    with_stream(stream, |_, s| convert_time(s, sample, true)).unwrap_or(-1)
+    handler::with_header(stream, |s| convert_time(s, sample, true)).unwrap_or(-1)
 }
 
 pub unsafe extern "win64" fn AVIStreamTimeToSample(stream: usize, time_ms: i32) -> i32 {
-    with_stream(stream, |_, s| convert_time(s, time_ms, false)).unwrap_or(-1)
+    handler::with_header(stream, |s| convert_time(s, time_ms, false)).unwrap_or(-1)
 }
 
 pub unsafe extern "win64" fn AVIStreamReadFormat(
@@ -1154,8 +1880,8 @@ pub unsafe extern "win64" fn AVIStreamReadFormat(
     out: *mut u8,
     size: *mut i32,
 ) -> i32 {
-    with_stream(stream, |_, s| {
-        if size.is_null() {
+    reader::with_format(stream, |file, s| {
+        if !writable_output(size.cast(), 4) {
             return AVIERR_BADPARAM;
         }
         let Ok(required) = i32::try_from(s.format.len()) else {
@@ -1166,28 +1892,37 @@ pub unsafe extern "win64" fn AVIStreamReadFormat(
         } else {
             size.read_unaligned()
         };
+        if capacity > 0 && !writable_output(out, capacity.min(required) as usize) {
+            return AVIERR_BADPARAM;
+        }
         size.write_unaligned(required);
         if capacity <= 0 {
             return AVIERR_OK;
         }
-        if s.dw_flags & 0x0001_0000 != 0 && i64::from(position) > i64::from(s.dw_start) {
-            return AVIERR_UNSUPPORTED; // Per-sample palette changes are not decoded.
-        }
-        std::ptr::copy_nonoverlapping(s.format.as_ptr(), out, capacity.min(required) as usize);
+        let relative = (position.max(0) as u32).saturating_sub(s.dw_start);
+        let format = match palette::at(s, &file.chunks, relative) {
+            Ok(format) => format,
+            Err(hr) => return hr,
+        };
+        std::ptr::copy_nonoverlapping(format.as_ptr(), out, capacity.min(required) as usize);
         if capacity < required {
             AVIERR_BUFFERTOOSMALL
         } else {
             AVIERR_OK
         }
     })
-    .unwrap_or(AVIERR_BADHANDLE)
+    .unwrap_or_else(|| handler::invoke(stream, 6, &[position as u64, out as u64, size as u64]))
 }
 
 pub unsafe extern "win64" fn AVIStreamGetFrameOpen(
     stream: usize,
     wanted: *const crate::misc::msvfw32::BitmapInfoHeader,
 ) -> *mut c_void {
-    frame::open(stream, wanted)
+    if stream_for(stream).is_some() {
+        frame::open(stream, wanted)
+    } else {
+        handler::frame_reader(stream, wanted)
+    }
 }
 
 pub unsafe extern "win64" fn AVIStreamGetFrame(reader: *mut c_void, position: i32) -> *mut c_void {
@@ -1207,15 +1942,22 @@ pub unsafe extern "win64" fn AVIStreamRead(
     bytes_read: *mut i32,
     samples_read: *mut i32,
 ) -> i32 {
-    with_stream(stream, |file, s| {
-        let report = |bytes: i32, samples: i32| {
-            if !bytes_read.is_null() {
-                bytes_read.write_unaligned(bytes);
-            }
-            if !samples_read.is_null() {
-                samples_read.write_unaligned(samples);
-            }
-        };
+    if !counter_valid(bytes_read) || !counter_valid(samples_read) {
+        return AVIERR_BADPARAM;
+    }
+    let report = |bytes: i32, samples: i32| {
+        if !bytes_read.is_null() {
+            bytes_read.write_unaligned(bytes);
+        }
+        if !samples_read.is_null() {
+            samples_read.write_unaligned(samples);
+        }
+    };
+    let failed = |hr| {
+        report(0, 0);
+        hr
+    };
+    reader::with_samples(stream, failed, |file, s| {
         report(0, 0);
         let relative = i64::from(start) - i64::from(s.dw_start);
         if relative < 0 || relative > i64::from(s.dw_length) {
@@ -1229,12 +1971,32 @@ pub unsafe extern "win64" fn AVIStreamRead(
         }
         let position = relative as usize;
         let unit = s.dw_sample_size as usize;
-        let count = match (samples, unit) {
+        let mut count = match (samples, unit) {
             (-1, 0) => 1,
             (-1, size) => capacity as usize / size,
             (n, _) => n as usize,
         }
         .min(s.dw_length as usize - position);
+        if file.wave() {
+            if unit == 0 {
+                return AVIERR_BADFORMAT;
+            }
+            if (buffer.is_null() || capacity == 0) && bytes_read.is_null() && samples_read.is_null() {
+                return AVIERR_BADPARAM;
+            }
+            if capacity > 0 {
+                // Never split a multichannel sample at the caller's last byte.
+                let fit = capacity as usize / unit;
+                if fit == 0 && count > 0 && !buffer.is_null() {
+                    return AVIERR_BUFFERTOOSMALL;
+                }
+                count = if samples == 0 {
+                    fit.min(s.dw_length as usize - position)
+                } else {
+                    count.min(fit)
+                };
+            }
+        }
         if count == 0 {
             return AVIERR_OK;
         }
@@ -1251,6 +2013,9 @@ pub unsafe extern "win64" fn AVIStreamRead(
                 if capacity < len {
                     return AVIERR_BUFFERTOOSMALL;
                 }
+                if !writable_output(buffer, frame.len()) {
+                    return AVIERR_BADPARAM;
+                }
                 std::ptr::copy_nonoverlapping(frame.as_ptr(), buffer, frame.len());
             }
             report(len, 1);
@@ -1266,15 +2031,17 @@ pub unsafe extern "win64" fn AVIStreamRead(
         if offset + bytes as u64 > s.byte_length {
             return AVIERR_FILEREAD;
         }
-        if buffer.is_null() {
+        if buffer.is_null() || (file.wave() && capacity == 0) {
             report(bytes as i32, count as i32);
             return AVIERR_OK;
         }
         let target = bytes.min(capacity as usize);
-        let first = s
-            .index
-            .partition_point(|&(_, start)| start <= offset)
-            .saturating_sub(1);
+        if !writable_output(buffer, target) {
+            return AVIERR_BADPARAM;
+        }
+        let Some(first) = s.chunk_slot(position as u64) else {
+            return AVIERR_FILEREAD;
+        };
         let mut copied = 0;
         for &(index, base) in &s.index[first..] {
             let data = &file.chunks[index].data;
@@ -1297,7 +2064,10 @@ pub unsafe extern "win64" fn AVIStreamRead(
             AVIERR_OK
         }
     })
-    .unwrap_or(AVIERR_BADHANDLE)
+    .unwrap_or_else(|| handler::invoke(stream, 8, &[
+        start as u64, samples as u64, buffer as u64, capacity as u64,
+        bytes_read as u64, samples_read as u64,
+    ]))
 }
 
 pub unsafe extern "win64" fn AVIStreamFindSample(stream: usize, position: i32, flags: u32) -> i32 {
@@ -1306,7 +2076,11 @@ pub unsafe extern "win64" fn AVIStreamFindSample(stream: usize, position: i32, f
     const FIND_FROM_START: u32 = 8;
     const FIND_KEY: u32 = 0x10;
     const FIND_ANY: u32 = 0x20;
-    let found = with_stream(stream, |file, s| -> Option<i32> {
+    const FIND_FORMAT: u32 = 0x40;
+    let found = reader::with_samples(stream, |_| None, |file, s| -> Option<i32> {
+        if file.wave() {
+            return wave::find(file, s, position, flags);
+        }
         let forward = flags & (FIND_NEXT | FIND_FROM_START) != 0;
         if flags & (FIND_NEXT | FIND_PREV) == (FIND_NEXT | FIND_PREV) || flags & !0xf07d != 0 {
             return None;
@@ -1316,18 +2090,15 @@ pub unsafe extern "win64" fn AVIStreamFindSample(stream: usize, position: i32, f
         } else {
             u64::try_from(i64::from(position) - i64::from(s.dw_start)).ok()?
         };
+        if flags & 0xf0 == FIND_FORMAT {
+            return palette::find(s, &file.chunks, relative, forward, flags);
+        }
         if relative >= u64::from(s.dw_length) {
             return None;
         }
         let unit = u64::from(s.dw_sample_size);
         let byte_pos = relative * unit;
-        let mut slot = if unit == 0 {
-            relative as usize
-        } else {
-            s.index
-                .partition_point(|&(_, base)| base <= byte_pos)
-                .checked_sub(1)?
-        };
+        let mut slot = s.chunk_slot(relative)?;
         let initial = slot;
         loop {
             let &(index, base) = s.index.get(slot)?;
@@ -1336,7 +2107,7 @@ pub unsafe extern "win64" fn AVIStreamFindSample(stream: usize, position: i32, f
                 0 => true,
                 FIND_KEY => chunk.flags & AVIIF_KEYFRAME != 0,
                 FIND_ANY => !chunk.data.is_empty(),
-                _ => return None, // Palette change and unknown index kinds.
+                _ => return None, // Unknown or mutually exclusive index kinds.
             };
             if matches {
                 let offset = if unit != 0 && slot == initial {
@@ -1370,59 +2141,108 @@ pub unsafe extern "win64" fn AVIStreamFindSample(stream: usize, position: i32, f
             };
         }
     });
-    found.flatten().unwrap_or(-1)
+    match found {
+        Some(position) => position.unwrap_or(-1),
+        None => handler::find(stream, position, flags),
+    }
+}
+
+const CLSID_ICM_STREAM: Guid = guid("00020001-0000-0000-c000-000000000046");
+const CLSID_ACM_STREAM: Guid = guid("0002000f-0000-0000-c000-000000000046");
+
+// A built-in adapter takes independently described raw data. Check
+// again at SetFormat and Write because the caller may still own the source
+// interface and can set its initial format after the adapter was created.
+fn accepts_raw(kind: u32, format: &[u8]) -> bool {
+    match kind {
+        FCC_VIDS => frame::dimensions(format).is_ok() && read_le_u32(format, 16) == Some(0),
+        FCC_AUDS => wave::clock(format).is_ok(),
+        _ => false,
+    }
 }
 
 pub unsafe extern "win64" fn AVIMakeCompressedStream(
     pps_compressed: *mut usize,
     ps_source: usize,
     lp_options: *const u8,
-    _pclsid_handler: *const u8,
+    pclsid_handler: *const u8,
 ) -> i32 {
     if pps_compressed.is_null() {
         return AVIERR_BADPARAM;
     }
-    std::ptr::write_unaligned(pps_compressed, 0);
-
-    let (file, stream_idx) = {
-        let streams = AVI_STREAMS.lock().unwrap();
-        let Some(entry) = streams.get(&ps_source) else {
-            return AVIERR_BADHANDLE;
-        };
-        (Arc::clone(&entry.file), entry.stream_idx)
+    pps_compressed.write_unaligned(0);
+    let retained = match edit::Retained::new(ps_source) {
+        Ok(source) => source,
+        Err(hr) => return hr,
     };
-
-    let handler = if lp_options.is_null() {
-        FCC_DIB
+    let expected = if pclsid_handler.is_null() {
+        None
     } else {
-        std::ptr::read_unaligned(lp_options.add(4) as *const u32)
-    };
-
-    // Uncompressed RGB/DIB passthrough is supported directly; external binary codecs are unavailable.
-    let uncompressed = handler == 0 || handler == FCC_DIB || handler == FCC_RGB || handler == FCC_RAW;
-    if !uncompressed {
-        return AVIERR_NOCOMPRESSOR;
-    }
-
-    {
-        let mut st = file.lock().unwrap();
-        if let Some(s) = st.streams.get_mut(stream_idx) {
-            if s.fcc_type == FCC_VIDS {
-                s.fcc_handler = if handler == 0 { FCC_DIB } else { handler };
+        let mut bytes = [0; 16];
+        if !crate::crash::safe_read(pclsid_handler as u64, &mut bytes) {
+            return AVIERR_BADPARAM;
+        }
+        match Guid::from_bytes(bytes) {
+            CLSID_ICM_STREAM => Some(FCC_VIDS),
+            CLSID_ACM_STREAM => Some(FCC_AUDS),
+            class => {
+                // Private compressor Create takes the source and options as
+                // full pointer-sized LPARAMs, unlike AVIStreamCreate.
+                return handler::create(
+                    pps_compressed,
+                    ps_source as isize,
+                    lp_options as isize,
+                    &class,
+                );
             }
         }
-    }
-
-    let out_handle = alloc_handle();
-    AVI_STREAMS.lock().unwrap().insert(
-        out_handle,
-        AviStreamEntry {
-            refs: 1,
-            file,
-            stream_idx,
-        },
-    );
-    std::ptr::write_unaligned(pps_compressed, out_handle);
+    };
+    let Some((file, stream_idx)) = stream_for(ps_source) else {
+        return handler::unsupported(ps_source);
+    };
+    let encoding = {
+        let st = file.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = st.streams.get(stream_idx) else {
+            return AVIERR_BADHANDLE;
+        };
+        let encoding = match save::options(lp_options as usize, s) {
+            Ok((_, encoding)) => encoding,
+            Err(hr) => return hr,
+        };
+        let supported = match encoding {
+            // An MRLE writer wraps an empty variable-size video stream.
+            // Existing RGB recordings can be transcoded with AVISave.
+            save::Encoding::Mrle { .. } => {
+                s.fcc_type == FCC_VIDS
+                    && st.can_write()
+                    && !st.editable()
+                    && s.format.is_empty()
+                    && s.index.is_empty()
+            }
+            // Decompression is available through GetFrame and AVISave.
+            // This write adapter cannot stand in for a live decoded stream.
+            save::Encoding::Unpack { .. } => false,
+            save::Encoding::Raw => {
+                matches!(s.fcc_type, FCC_VIDS | FCC_AUDS)
+                    && (s.fcc_type != FCC_VIDS
+                        || matches!(s.fcc_handler, 0 | FCC_DIB | FCC_RGB | FCC_RAW))
+                    && (s.format.is_empty() || accepts_raw(s.fcc_type, &s.format))
+            }
+        };
+        if !supported || expected.is_some_and(|kind| kind != s.fcc_type) {
+            log::warn!(
+                "avifil32!AVIMakeCompressedStream: no native adapter for type={:#x}, handler={:#x}",
+                s.fcc_type, s.fcc_handler
+            );
+            return AVIERR_NOCOMPRESSOR;
+        }
+        encoding
+    };
+    pps_compressed.write_unaligned(register_target(StreamTarget::Native {
+        file,
+        stream_idx,
+        adapter: Some((retained, encoding)),
+    }));
     AVIERR_OK
 }
 
@@ -1450,53 +2270,106 @@ pub unsafe extern "win64" fn AVIStreamSetFormat(
     lp_format: *const u8,
     cb_format: i32,
 ) -> i32 {
+    let Some((file, stream_idx, adapter)) = native_stream(pavi) else {
+        return handler::invoke(pavi, 7, &[position as u64, lp_format as u64, cb_format as u64]);
+    };
     if lp_format.is_null() || cb_format <= 0 {
         return AVIERR_BADPARAM;
     }
-    let (file, stream_idx) = {
-        let streams = AVI_STREAMS.lock().unwrap();
-        let Some(entry) = streams.get(&pavi) else {
-            return AVIERR_BADHANDLE;
-        };
-        (Arc::clone(&entry.file), entry.stream_idx)
-    };
 
-    let mut st = file.lock().unwrap();
-    if !st.writable {
+    let mut state = file.lock().unwrap();
+    let st = &mut *state;
+    if st.editable() {
+        return AVIERR_UNSUPPORTED;
+    }
+    if !st.can_write() {
         return AVIERR_READONLY;
     }
+    let wave = st.wave();
     let Some(stream) = st.streams.get_mut(stream_idx) else {
         return AVIERR_BADHANDLE;
     };
     if position < 0 {
         return AVIERR_BADPARAM;
     }
-    let fmt = match copy_avi_input(lp_format, cb_format as usize) {
+    let mut fmt = match copy_avi_input(lp_format, cb_format as usize) {
         Ok(fmt) => fmt,
         Err(hr) => return hr,
     };
-    if !stream.format.is_empty() || !stream.index.is_empty() {
-        // We only emit a single initial strf. Never retroactively change
-        // the size or encoding of previously indexed samples.
-        return if stream.format == fmt { AVIERR_OK } else { AVIERR_UNSUPPORTED };
+    match adapter {
+        Some(save::Encoding::Raw) if !accepts_raw(stream.fcc_type, &fmt) => {
+            log::warn!("avifil32!AVIStreamSetFormat: encoded input is unsupported by this adapter");
+            return AVIERR_NOCOMPRESSOR;
+        }
+        Some(save::Encoding::Mrle { handler, .. }) => {
+            if (!stream.format.is_empty() && stream.fcc_handler != handler)
+                || stream.dw_sample_size != 0
+                || stream.extra.iter().any(|e| e.id == *b"strd")
+            {
+                log::warn!("avifil32!AVIStreamSetFormat: incompatible MRLE destination");
+                return AVIERR_NOCOMPRESSOR;
+            }
+            if let Err(hr) = rle::configure(&mut fmt) {
+                return hr;
+            }
+        }
+        _ => {}
     }
-    if stream.fcc_type == FCC_AUDS {
-        let Some(block_align) = read_le_u16(&fmt, 12) else {
+    if !stream.format.is_empty() || !stream.index.is_empty() {
+        return match palette::set(stream, &mut st.chunks, stream_idx, position as u32, &fmt) {
+            Ok(changed) => {
+                st.dirty |= changed;
+                AVIERR_OK
+            }
+            Err(AVIERR_UNSUPPORTED) => {
+                log::warn!("avifil32!AVIStreamSetFormat: unsupported format change at sample {position}");
+                AVIERR_UNSUPPORTED
+            }
+            Err(hr) => hr,
+        };
+    }
+    if wave {
+        if position != 0 {
+            log::warn!("avifil32!AVIStreamSetFormat: WAVE initial format must be at sample zero");
+            return AVIERR_UNSUPPORTED;
+        }
+        let (rate, block) = match wave::clock(&fmt) {
+            Ok(clock) => clock,
+            Err(hr) => return hr,
+        };
+        stream.dw_sample_size = block;
+        stream.dw_scale = block;
+        stream.dw_rate = rate;
+    } else if stream.fcc_type == FCC_AUDS {
+        let Some(block) = read_le_u16(&fmt, 12).filter(|&n| n != 0) else {
             return AVIERR_BADFORMAT;
         };
-        stream.dw_sample_size = u32::from(block_align);
+        if matches!(read_le_u16(&fmt, 0), Some(1 | 3)) {
+            if let Err(hr) = wave::clock(&fmt) {
+                return hr;
+            }
+        }
+        stream.dw_sample_size = u32::from(block);
+    } else if stream.fcc_type == FCC_VIDS {
+        let (width, height) = match frame::dimensions(&fmt) {
+            Ok(size) => size,
+            Err(hr) => return hr,
+        };
+        // rcFrame is in movie coordinates. Extend its bounds relative to
+        // the supplied origin without silently narrowing the on-disk RECT.
+        let [left, top, right, bottom] = stream.rc_frame;
+        let right = i64::from(right).max(i64::from(left) + i64::from(width));
+        let bottom = i64::from(bottom).max(i64::from(top) + i64::from(height));
+        if right > i64::from(i16::MAX) || bottom > i64::from(i16::MAX) {
+            return AVIERR_BADSIZE;
+        }
+        stream.width = width;
+        stream.height = height;
+        stream.rc_frame = [left, top, right as i32, bottom as i32];
     }
-    if stream.fcc_type == FCC_VIDS && fmt.len() >= 12 {
-        let w = read_le_i32(&fmt, 4).unwrap_or(0).unsigned_abs();
-        let h = read_le_i32(&fmt, 8).unwrap_or(0).unsigned_abs();
-        if w > 0 {
-            stream.width = w;
-            stream.rc_frame[2] = w.min(i16::MAX as u32) as i16;
-        }
-        if h > 0 {
-            stream.height = h;
-            stream.rc_frame[3] = h.min(i16::MAX as u32) as i16;
-        }
+    if let Some(save::Encoding::Mrle { handler, quality }) = adapter {
+        stream.fcc_handler = handler;
+        stream.dw_quality = quality;
     }
     stream.format = fmt;
     st.dirty = true;
@@ -1513,6 +2386,15 @@ pub unsafe extern "win64" fn AVIStreamWrite(
     pl_samp_written: *mut i32,
     pl_bytes_written: *mut i32,
 ) -> i32 {
+    let Some((file, stream_idx, adapter)) = native_stream(pavi) else {
+        return handler::invoke(pavi, 9, &[
+            start as u64, lsamples as u64, lp_buffer as u64, cb_buffer as u64,
+            dw_flags as u64, pl_samp_written as u64, pl_bytes_written as u64,
+        ]);
+    };
+    if !counter_valid(pl_samp_written) || !counter_valid(pl_bytes_written) {
+        return AVIERR_BADPARAM;
+    }
     if !pl_samp_written.is_null() {
         std::ptr::write_unaligned(pl_samp_written, 0);
     }
@@ -1524,25 +2406,50 @@ pub unsafe extern "win64" fn AVIStreamWrite(
     {
         return AVIERR_BADPARAM;
     }
-    let (file, stream_idx) = {
-        let streams = AVI_STREAMS.lock().unwrap();
-        let Some(entry) = streams.get(&pavi) else {
-            return AVIERR_BADHANDLE;
-        };
-        (Arc::clone(&entry.file), entry.stream_idx)
-    };
 
-    let mut st = file.lock().unwrap();
-    if !st.writable {
+    let mut state = file.lock().unwrap();
+    let st = &mut *state;
+    if st.editable() {
+        return AVIERR_UNSUPPORTED;
+    }
+    if !st.can_write() {
         return AVIERR_READONLY;
     }
     let chunk_index = st.chunks.len();
+    let wave = st.wave();
     let Some(stream) = st.streams.get_mut(stream_idx) else {
         return AVIERR_BADHANDLE;
     };
+    if matches!(stream.fcc_type, FCC_AUDS | FCC_VIDS) && stream.format.is_empty() {
+        return AVIERR_BADFORMAT;
+    }
+    match adapter {
+        Some(save::Encoding::Raw) if !accepts_raw(stream.fcc_type, &stream.format) => {
+            log::warn!("avifil32!AVIStreamWrite: original stream changed to a non-raw format");
+            return AVIERR_NOCOMPRESSOR;
+        }
+        Some(save::Encoding::Mrle { handler, .. })
+            if stream.fcc_handler != handler
+                || stream.dw_sample_size != 0
+                || stream.extra.iter().any(|e| e.id == *b"strd") =>
+        {
+            log::warn!("avifil32!AVIStreamWrite: destination no longer accepts MRLE");
+            return AVIERR_NOCOMPRESSOR;
+        }
+        _ => {}
+    }
+    if wave && start >= 0 && start as u32 > stream.dw_length {
+        log::warn!("avifil32!AVIStreamWrite: WAVE write beyond end, sample={start}");
+        return AVIERR_UNSUPPORTED;
+    }
+    if !wave && dw_flags & !(AVIIF_KEYFRAME | AVIIF_COMPUSE) != 0 {
+        log::warn!("avifil32!AVIStreamWrite: unsupported AVI sample flags={dw_flags:#x}");
+        return AVIERR_UNSUPPORTED;
+    }
     let n_samples = lsamples as u32;
     if stream.dw_sample_size == 0 {
         if n_samples > 1 {
+            log::warn!("avifil32!AVIStreamWrite: variable-size writes require single frames, count={n_samples}");
             return AVIERR_UNSUPPORTED;
         }
     } else if u64::from(n_samples) * u64::from(stream.dw_sample_size) != cb_buffer as u64 {
@@ -1551,37 +2458,83 @@ pub unsafe extern "win64" fn AVIStreamWrite(
     if n_samples == 0 {
         return if cb_buffer == 0 { AVIERR_OK } else { AVIERR_BADPARAM };
     }
-    let first = if stream.dw_length == 0 && start >= 0 { start as u32 } else { stream.dw_start };
-    if start >= 0 && Some(start as u32) != first.checked_add(stream.dw_length) {
-        return AVIERR_UNSUPPORTED; // Sequential appends only.
+    let mut bytes_written = cb_buffer;
+    if wave && start >= 0 && (start as u32) < stream.dw_length {
+        let range = start as u32..(start as u32 + n_samples).min(stream.dw_length);
+        let data = match copy_avi_input(lp_buffer, cb_buffer as usize) {
+            Ok(data) => data,
+            Err(hr) => return hr,
+        };
+        if let Err(hr) = edit::replace_wave(st, range, data) {
+            return hr;
+        }
+    } else {
+        let first = if stream.dw_length == 0 && start >= 0 { start as u32 } else { stream.dw_start };
+        if start >= 0 && Some(start as u32) != first.checked_add(stream.dw_length) {
+            log::warn!("avifil32!AVIStreamWrite: non-sequential AVI write, sample={start}");
+            return AVIERR_UNSUPPORTED;
+        }
+        let Some(length) = stream.dw_length.checked_add(n_samples) else {
+            return AVIERR_BADSIZE;
+        };
+        let encode = matches!(adapter, Some(save::Encoding::Mrle { .. }));
+        if encode {
+            if let Err(hr) = rle::check_size(&stream.format, cb_buffer as usize) {
+                return hr;
+            }
+        } else if stream.byte_length + cb_buffer as u64 > u64::from(u32::MAX) {
+            return AVIERR_BADSIZE;
+        }
+        let mut data = match copy_avi_input(lp_buffer, cb_buffer as usize) {
+            Ok(data) => data,
+            Err(hr) => return hr,
+        };
+        if encode {
+            data = match rle::encode(&stream.format, &data) {
+                Ok(encoded) => encoded,
+                Err(hr) => return hr,
+            };
+            if stream.byte_length + data.len() as u64 > u64::from(u32::MAX) {
+                return AVIERR_BADSIZE;
+            }
+            bytes_written = data.len() as i32;
+        }
+        if stream.index.try_reserve(1).is_err() || st.chunks.try_reserve(1).is_err() {
+            return AVIERR_MEMORY;
+        }
+        stream.dw_start = first;
+        stream.dw_length = length;
+        stream.index.push((chunk_index, stream.byte_length));
+        stream.byte_length += data.len() as u64;
+        if wave {
+            stream.dw_suggested_buffer_size = stream.byte_length as u32;
+        } else {
+            stream.dw_suggested_buffer_size = stream.dw_suggested_buffer_size.max(bytes_written as u32);
+        }
+        st.chunks.push(AviChunk {
+            stream_idx,
+            suffix: None,
+            payload_offset: None,
+            flags: if wave {
+                AVIIF_KEYFRAME
+            } else if adapter.is_some() && stream.fcc_type == FCC_VIDS {
+                dw_flags | AVIIF_KEYFRAME
+            } else {
+                dw_flags
+            },
+            data: Arc::new(data),
+        });
+        st.dirty = true;
+        if wave {
+            wave::update_fact(st);
+        }
     }
-    let Some(length) = stream.dw_length.checked_add(n_samples) else {
-        return AVIERR_BADSIZE;
-    };
-    let data = match copy_avi_input(lp_buffer, cb_buffer as usize) {
-        Ok(data) => data,
-        Err(hr) => return hr,
-    };
-    stream.dw_start = first;
-    stream.dw_length = length;
-    stream.index.push((chunk_index, stream.byte_length));
-    stream.byte_length += data.len() as u64;
-    if (cb_buffer as u32) > stream.dw_suggested_buffer_size {
-        stream.dw_suggested_buffer_size = cb_buffer as u32;
-    }
-    st.chunks.push(AviChunk {
-        stream_idx,
-        payload_offset: None,
-        flags: dw_flags,
-        data,
-    });
-    st.dirty = true;
 
     if !pl_samp_written.is_null() {
         std::ptr::write_unaligned(pl_samp_written, n_samples as i32);
     }
     if !pl_bytes_written.is_null() {
-        std::ptr::write_unaligned(pl_bytes_written, cb_buffer);
+        std::ptr::write_unaligned(pl_bytes_written, bytes_written);
     }
     AVIERR_OK
 }
@@ -1599,8 +2552,10 @@ pub unsafe extern "win64" fn AVIFileRelease(pfile: usize) -> u32 {
             return entry.refs;
         }
     };
-    if let Some(entry) = removed {
-        let _ = entry.state.lock().unwrap().flush_to_disk();
+    if let Some(AviFileEntry { target: FileTarget::Native(state), .. }) = removed {
+        if let Err(hr) = state.lock().unwrap_or_else(|e| e.into_inner()).flush_to_disk() {
+            log::warn!("avifil32!AVIFileRelease: write failed with HRESULT {hr:#x}");
+        }
     }
     0
 }
@@ -1618,72 +2573,81 @@ pub unsafe extern "win64" fn AVIStreamRelease(pavi: usize) -> u32 {
             return entry.refs;
         }
     };
-    if let Some(entry) = removed {
-        let _ = entry.file.lock().unwrap().flush_to_disk();
+    // Dropping a custom handler can run guest Release, so it happens
+    // only after the registry lock above has been dropped.
+    if let Some(AviStreamEntry { target: StreamTarget::Native { file, .. }, .. }) = removed {
+        if let Err(hr) = file.lock().unwrap_or_else(|e| e.into_inner()).flush_to_disk() {
+            log::warn!("avifil32!AVIStreamRelease: write failed with HRESULT {hr:#x}");
+        }
     }
     0
 }
 
+pub unsafe extern "win64" fn AVISaveVA(
+    name: LPCSTR,
+    handler: *const u8,
+    callback: usize,
+    count: i32,
+    streams: *const usize,
+    options: *const *const u8,
+) -> i32 {
+    save::vector(name, false, handler, callback, count, streams, options, 1)
+}
+
+pub unsafe extern "win64" fn AVISaveVW(
+    name: LPCWSTR,
+    handler: *const u8,
+    callback: usize,
+    count: i32,
+    streams: *const usize,
+    options: *const *const u8,
+) -> i32 {
+    save::vector(name.cast(), true, handler, callback, count, streams, options, 1)
+}
+
+win64_varargs_thunk!(AVISaveA => save_ansi);
+unsafe extern "win64" fn save_ansi(slots: *const u64) -> i32 {
+    save::variadic(slots, false)
+}
+
+win64_varargs_thunk!(AVISaveW => save_wide);
+unsafe extern "win64" fn save_wide(slots: *const u64) -> i32 {
+    save::variadic(slots, true)
+}
+
 pub unsafe extern "win64" fn AVISaveOptions(
     _hwnd: HWND,
-    _ui_flags: u32,
+    ui_flags: u32,
     n_streams: i32,
     ppavi: *const usize,
     plp_options: *const *mut u8,
-) -> BOOL {
-    if n_streams <= 0 || plp_options.is_null() {
-        return FALSE;
+) -> isize {
+    // The Windows SDK declares INT_PTR. Only a positive confirmation in
+    // the modal compressor dialog may commit new caller options.
+    if n_streams <= 0 || ppavi.is_null() || plp_options.is_null() {
+        return AVIERR_BADPARAM as isize;
     }
     for i in 0..n_streams as usize {
-        let opts = std::ptr::read_unaligned(plp_options.add(i));
-        if opts.is_null() {
-            continue;
+        let Some(handle) = crate::crash::read_u64(ppavi.wrapping_add(i) as u64) else {
+            return AVIERR_BADPARAM as isize;
+        };
+        if !AVI_STREAMS.lock().unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(handle as usize))
+        {
+            return AVIERR_BADHANDLE as isize;
         }
-        let mut fcc_type = FCC_VIDS;
-        if !ppavi.is_null() {
-            let s = std::ptr::read_unaligned(ppavi.add(i));
-            let streams = AVI_STREAMS.lock().unwrap();
-            if let Some(entry) = streams.get(&s) {
-                let st = entry.file.lock().unwrap();
-                if let Some(sd) = st.streams.get(entry.stream_idx) {
-                    fcc_type = sd.fcc_type;
-                }
-            }
-        }
-        std::ptr::write_unaligned(opts.add(0) as *mut u32, fcc_type);
-        std::ptr::write_unaligned(
-            opts.add(4) as *mut u32,
-            if fcc_type == FCC_VIDS { FCC_DIB } else { 0 },
-        );
-        let flags = std::ptr::read_unaligned(opts.add(20) as *const u32);
-        std::ptr::write_unaligned(opts.add(20) as *mut u32, flags | AVICOMPRESSF_VALID);
     }
-    TRUE
+    log::warn!(
+        "avifil32!AVISaveOptions: compression dialog unavailable, cancelling {n_streams} stream(s), flags={ui_flags:#x}"
+    );
+    FALSE as isize
 }
 
 pub unsafe extern "win64" fn AVISaveOptionsFree(n_streams: i32, plp_options: *const *mut u8) -> i32 {
-    if n_streams <= 0 || plp_options.is_null() {
-        return AVIERR_OK;
+    match save::free_options(n_streams, plp_options) {
+        Ok(()) => AVIERR_OK,
+        Err(hr) => hr,
     }
-    for i in 0..n_streams as usize {
-        let opts = std::ptr::read_unaligned(plp_options.add(i));
-        if opts.is_null() {
-            continue;
-        }
-        let lp_format = std::ptr::read_unaligned(opts.add(24) as *const *mut c_void);
-        if !lp_format.is_null() && crate::heap::is_ours(lp_format) {
-            crate::heap::free(lp_format);
-            std::ptr::write_unaligned(opts.add(24) as *mut usize, 0);
-            std::ptr::write_unaligned(opts.add(32) as *mut u32, 0);
-        }
-        let lp_parms = std::ptr::read_unaligned(opts.add(40) as *const *mut c_void);
-        if !lp_parms.is_null() && crate::heap::is_ours(lp_parms) {
-            crate::heap::free(lp_parms);
-            std::ptr::write_unaligned(opts.add(40) as *mut usize, 0);
-            std::ptr::write_unaligned(opts.add(48) as *mut u32, 0);
-        }
-    }
-    AVIERR_OK
 }
 
 #[cfg(test)]
@@ -1701,6 +2665,54 @@ mod tests {
         hdr[16..20].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
         hdr[20..24].copy_from_slice(&img_size.to_le_bytes());
         hdr
+    }
+
+    #[test]
+    fn init_and_exit_balance_only_the_current_threads_successful_ole_calls() {
+        use crate::misc::ole32::{
+            ole_initialized, CoInitializeEx, CoUninitialize, OleInitialize, OleUninitialize,
+        };
+        use std::ptr::null_mut;
+        const CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
+        // A fresh thread also isolates the test from any caller-owned COM state.
+        std::thread::spawn(|| unsafe {
+            assert_eq!(CoInitializeEx(null_mut(), 0), S_OK);
+            AVIFileInit();
+            assert!(!ole_initialized());
+            assert_eq!(CoInitializeEx(null_mut(), 2), CHANGED_MODE);
+            AVIFileExit();
+            assert_eq!(CoInitializeEx(null_mut(), 2), CHANGED_MODE);
+            AVIFileInit();
+            CoUninitialize();
+
+            // A rejected OLE call must not later remove an unrelated STA.
+            assert_eq!(OleInitialize(null_mut()), S_OK);
+            AVIFileExit();
+            AVIFileExit();
+            assert!(ole_initialized());
+            OleUninitialize();
+            assert!(!ole_initialized());
+
+            AVIFileInit();
+            AVIFileInit();
+            assert!(ole_initialized());
+            assert_eq!(CoInitializeEx(null_mut(), 0), CHANGED_MODE);
+            AVIFileExit();
+            assert!(ole_initialized());
+            std::thread::spawn(|| {
+                AVIFileExit();
+                assert_eq!(CoInitializeEx(null_mut(), 0), S_OK);
+                CoUninitialize();
+            })
+            .join()
+            .unwrap();
+            AVIFileExit();
+            assert!(!ole_initialized());
+            assert_eq!(CoInitializeEx(null_mut(), 0), S_OK);
+            CoUninitialize();
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -1818,8 +2830,8 @@ mod tests {
             assert_eq!(parsed.streams[0].format, bih);
             assert_eq!(parsed.chunks.len(), 2);
             assert_eq!(parsed.idx1_count, 2);
-            assert_eq!(parsed.chunks[0].data, frame0);
-            assert_eq!(parsed.chunks[1].data, frame1);
+            assert_eq!(parsed.chunks[0].data.as_slice(), frame0);
+            assert_eq!(parsed.chunks[1].data.as_slice(), frame1);
             assert_eq!(parsed.chunks[0].flags, AVIIF_KEYFRAME);
 
             // Re-open in read-only mode via AVIFileOpenA
@@ -1989,6 +3001,35 @@ mod tests {
     }
 
     #[test]
+    fn guest_names_cross_pages_without_truncating_or_dereferencing_invalid_paths() {
+        let mut bytes = vec![0u8; 8200];
+        let offset = 4095 - (bytes.as_ptr() as usize & 4095);
+        bytes[offset..offset + 4].copy_from_slice(&[0xa9, 3, 0, 0]);
+        assert_eq!(guest_path(bytes.as_ptr() as usize + offset, true).unwrap(), "Ω");
+        let too_long = vec![b'x' as u16; 32768];
+        assert_eq!(guest_path(too_long.as_ptr() as usize, true), Err(AVIERR_BADSIZE));
+        unsafe {
+            let mut out = 9;
+            assert_eq!(
+                AVIFileOpenW(&mut out, 1usize as LPCWSTR, OF_CREATE, std::ptr::null()),
+                AVIERR_BADPARAM
+            );
+            assert_eq!(out, 0);
+            out = 9;
+            assert_eq!(
+                AVIStreamOpenFromFileA(&mut out, 1usize as LPCSTR, FCC_VIDS, 0, 0, std::ptr::null()),
+                AVIERR_BADPARAM
+            );
+            assert_eq!(out, 0);
+            let option = std::ptr::null();
+            assert_eq!(
+                AVISaveVA(1usize as LPCSTR, std::ptr::null(), 0, 1, &out, &option),
+                AVIERR_BADPARAM
+            );
+        }
+    }
+
+    #[test]
     fn stream_lookup_never_creates_or_truncates_and_flush_keeps_the_open_file() {
         let root = std::env::temp_dir().join(format!("win32_avi_lookup_{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -2053,8 +3094,9 @@ mod tests {
         };
         let chunk = |stream_idx, data| AviChunk {
             stream_idx,
-            data,
+            data: Arc::new(data),
             flags: AVIIF_KEYFRAME,
+            suffix: None,
             payload_offset: None,
         };
         let raw = serialize_riff_avi(
@@ -2064,26 +3106,32 @@ mod tests {
                 chunk(1, vec![0xa5, 0xa5, 0xa5]),
                 chunk(0, vec![4, 5, 6, 7, 8, 9]),
             ],
-        );
+            &metadata::Layout::default(),
+            AVIF_ISINTERLEAVED,
+        ).unwrap();
         let parsed = parse_riff_avi(&raw).unwrap();
-        let file = alloc_handle();
         let state = Arc::new(Mutex::new(AviFileState {
-            output: None,
+            storage: edit::Storage::File(Container::Avi),
+            backing: None,
             writable: false,
             dirty: false,
             flags: parsed.flags,
             streams: parsed.streams,
             chunks: parsed.chunks,
+            layout: parsed.layout,
         }));
-        AVI_FILES
-            .lock()
-            .unwrap()
-            .insert(file, AviFileEntry { refs: 1, state });
+        let file = insert_file(state);
         unsafe {
             use std::ptr::null_mut;
             let mut stream = 0;
             assert_eq!(AVIFileGetStream(file, &mut stream, 0, 1), AVIERR_OK);
             assert_eq!(AVIStreamLength(stream), 1);
+            let mut copied = 9;
+            assert_eq!(
+                AVIStreamRead(stream, 0, 1, 1usize as *mut u8, 3, &mut copied, null_mut()),
+                AVIERR_BADPARAM
+            );
+            assert_eq!(copied, 0);
             assert_eq!(AVIStreamRelease(stream), 0);
             assert_eq!(
                 AVIFileGetStream(file, &mut stream, FCC_AUDS, 1),
@@ -2093,6 +3141,14 @@ mod tests {
             assert_eq!(AVIFileGetStream(file, &mut stream, FCC_AUDS, 0), AVIERR_OK);
             assert_eq!(AVIFileRelease(file), 0);
             assert_eq!((AVIStreamStart(stream), AVIStreamLength(stream)), (3, 5));
+            assert_eq!(
+                AVIStreamRead(stream, 3, 1, 1usize as *mut u8, 2, &mut copied, null_mut()),
+                AVIERR_BADPARAM
+            );
+            assert_eq!(
+                AVIStreamRead(stream, 3, 1, null_mut(), 0, 1usize as *mut i32, null_mut()),
+                AVIERR_BADPARAM
+            );
             assert_eq!(AVIStreamSampleToTime(stream, 4), 1);
             assert_eq!(AVIStreamTimeToSample(stream, 0), 3);
             assert_eq!(AVIStreamTimeToSample(stream, 1), 8);
@@ -2167,15 +3223,16 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(Mutex::new(AviFileState {
-            output: None, writable: false, dirty: false, flags: 0,
+            storage: edit::Storage::File(Container::Avi),
+            backing: None, writable: false, dirty: false, flags: 0,
             streams: vec![stream],
-            chunks: vec![AviChunk { stream_idx: 0, payload_offset: None,
-                flags: AVIIF_KEYFRAME, data: vec![16,128,235,128] }],
+            layout: metadata::Layout::default(),
+            chunks: vec![AviChunk { stream_idx: 0, suffix: None, payload_offset: None,
+                flags: AVIIF_KEYFRAME, data: Arc::new(vec![16,128,235,128]) }],
         }));
-        let handle = alloc_handle();
-        AVI_STREAMS.lock().unwrap().insert(handle,
-            AviStreamEntry { refs: 1, file: state.clone(), stream_idx: 0 });
+        let handle = insert_stream(Arc::clone(&state), 0);
         unsafe {
+            assert!(AVIStreamGetFrameOpen(handle, 2usize as *const BitmapInfoHeader).is_null());
             let wrong = make_bitmap_info_header(4, 1, 24);
             assert!(AVIStreamGetFrameOpen(handle, wrong.as_ptr().cast()).is_null());
             let reader = AVIStreamGetFrameOpen(handle, 1usize as *const BitmapInfoHeader);
@@ -2186,7 +3243,7 @@ mod tests {
             assert!(!dib.is_null());
             assert_eq!(dib.add(14).cast::<u16>().read_unaligned(), 24);
             assert_eq!(std::slice::from_raw_parts(dib.add(40), 8), [0,0,0,255,255,255,0,0]);
-            state.lock().unwrap().chunks[0].data.truncate(3);
+            Arc::make_mut(&mut state.lock().unwrap().chunks[0].data).truncate(3);
             assert!(AVIStreamGetFrame(reader, 3).is_null());
             assert_eq!(AVIStreamGetFrameClose(reader), 0);
             assert_eq!(AVIStreamAddRef(handle), 0);
@@ -2203,7 +3260,9 @@ mod tests {
         let mut records = Vec::new();
         push_list(&mut records, *b"rec ", &data);
         let mut chunks = Vec::new();
-        parse_movi(&records, 100, &mut chunks, true).unwrap();
+        let mut ranges = Vec::new();
+        parse_movi(&records, 100, &mut chunks, Some(&mut ranges)).unwrap();
+        assert_eq!(ranges, [0..1]);
         assert_eq!(chunks.len(), 1);
         assert_eq!(
             (chunks[0].stream_idx, chunks[0].payload_offset),
@@ -2211,11 +3270,11 @@ mod tests {
         );
         assert_eq!(chunks[0].data, [1, 2]);
         assert_eq!(
-            parse_movi(&records, 0, &mut Vec::new(), false),
+            parse_movi(&records, 0, &mut Vec::new(), None),
             Err(AVIERR_BADFORMAT)
         );
         assert_eq!(
-            parse_movi(&records[..records.len() - 1], 0, &mut Vec::new(), true),
+            parse_movi(&records[..records.len() - 1], 0, &mut Vec::new(), Some(&mut ranges)),
             Err(AVIERR_BADFORMAT)
         );
 
@@ -2226,11 +3285,14 @@ mod tests {
         };
         let frame = |flags| AviChunk {
             stream_idx: 0,
+            suffix: None,
             payload_offset: None,
             flags,
-            data: vec![1],
+            data: Arc::new(vec![1]),
         };
-        let mut raw = serialize_riff_avi(&[stream], &[frame(AVIIF_KEYFRAME), frame(0)]);
+        let mut raw = serialize_riff_avi(
+            &[stream], &[frame(AVIIF_KEYFRAME), frame(0)], &metadata::Layout::default(), 0,
+        ).unwrap();
         let index = raw.windows(4).position(|id| id == b"idx1").unwrap() + 8;
         raw[index..index + 32].rotate_left(16);
         let parsed = parse_riff_avi(&raw).unwrap();

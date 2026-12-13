@@ -33,13 +33,14 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_USER_BUFFER: u32 = 1784;
 const ERROR_INVALID_FLAGS: u32 = 1004;
 const ERROR_NOT_FOUND: u32 = 1168;
-const ERROR_NO_SUCH_DEVICE_INTERFACE: u32 = 0xE000_022E;
+const ERROR_NO_SUCH_DEVICE_INTERFACE: u32 = 0xE000_0225;
 
 const DIGCF_ALLCLASSES: u32 = 0x4;
 const DIGCF_DEVICEINTERFACE: u32 = 0x10;
 const DIODI_NO_ADD: u32 = 0x1;
 const DIREG_DRV: u32 = 2;
 const SPINT_ACTIVE: u32 = 1;
+const SPINT_REMOVED: u32 = 4;
 const REG_SZ: u32 = 1;
 const REG_MULTI_SZ: u32 = 7;
 const SPDRP_BASE_CONTAINERID: u32 = 0x24;
@@ -141,6 +142,9 @@ fn guid_to_bytes(g: &GUID) -> [u8; 16] {
 
 #[derive(Clone)]
 enum DevEntry {
+    // The existing CM tree root can be opened explicitly. It is neither a
+    // physical device nor a candidate for HID/display enumeration.
+    Root,
     Hid {
         dev: Arc<Device>,
         hid_index: usize,
@@ -152,49 +156,70 @@ enum DevEntry {
 impl DevEntry {
     fn class_guid(&self) -> &'static [u8; 16] {
         match self {
+            DevEntry::Root => &[0; 16],
             DevEntry::Hid { .. } => &GUID_HIDCLASS,
             DevEntry::Display(_) => &GUID_DEVCLASS_DISPLAY,
         }
     }
 
-    fn interface_guid(&self) -> &'static [u8; 16] {
+    fn interface_guid(&self) -> Option<&'static [u8; 16]> {
         match self {
-            DevEntry::Hid { .. } => &GUID_DEVINTERFACE_HID,
-            DevEntry::Display(_) => &GUID_DEVINTERFACE_DISPLAY_ADAPTER,
+            DevEntry::Root => None,
+            DevEntry::Hid { .. } => Some(&GUID_DEVINTERFACE_HID),
+            DevEntry::Display(_) => Some(&GUID_DEVINTERFACE_DISPLAY_ADAPTER),
+        }
+    }
+
+    fn interface_active(&self) -> bool {
+        match self {
+            DevEntry::Root => false,
+            DevEntry::Hid { dev, .. } => dev.connected(),
+            DevEntry::Display(_) => true,
         }
     }
 
     fn dev_inst(&self) -> u32 {
         match self {
+            DevEntry::Root => cfgmgr::ROOT_DEVINST,
             DevEntry::Hid { dev, .. } => dev.inst,
             DevEntry::Display(_) => DISPLAY_DEVINST,
         }
     }
 
-    fn interface_path(&self) -> &str {
+    fn interface_path(&self) -> Option<&str> {
         match self {
-            DevEntry::Hid { dev, .. } => &dev.path,
-            DevEntry::Display(d) => &d.interface_path,
+            DevEntry::Root => None,
+            DevEntry::Hid { dev, .. } => Some(&dev.path),
+            DevEntry::Display(d) => Some(&d.interface_path),
         }
     }
 
     fn instance_id(&self) -> String {
         match self {
-            DevEntry::Hid { dev, hid_index, .. } => {
-                format!("HID\\VID_{:04X}&PID_{:04X}\\{hid_index}", dev.desc.vendor_id, dev.desc.product_id)
-            }
+            DevEntry::Root => cfgmgr::ROOT_ID.to_owned(),
+            DevEntry::Hid { dev, hid_index, .. } => hid_instance_id(dev, *hid_index),
             DevEntry::Display(d) => d.instance_id.clone(),
         }
     }
 }
 
-/// Snapshot HID devices with their unfiltered index and USB DualSense slot so
+// Use the HID registry's monotonic index. A vector position would renumber
+// every later device when a different controller disconnects.
+fn hid_index(dev: &Device) -> usize {
+    dev.inst.saturating_sub(1) as usize
+}
+
+fn hid_instance_id(dev: &Device, index: usize) -> String {
+    format!("HID\\VID_{:04X}&PID_{:04X}\\{index}", dev.desc.vendor_id, dev.desc.product_id)
+}
+
+/// Snapshot HID devices with their original index and USB DualSense slot so
 /// instance-ID filtering and single-interface opens preserve stable identity.
 fn hid_entries_with_identity(devs: Vec<Arc<Device>>) -> Vec<DevEntry> {
     let mut ds_slot = 0u32;
     devs.into_iter()
-        .enumerate()
-        .map(|(hid_index, dev)| {
+        .map(|dev| {
+            let hid_index = hid_index(&dev);
             let dualsense_slot = if is_dualsense_usb(&dev) {
                 let slot = ds_slot;
                 ds_slot += 1;
@@ -223,20 +248,12 @@ fn hid_container_guid(d: &Device, dualsense_slot: u32) -> GUID {
 /// Deterministic Windows container GUID for `entry`.
 /// USB DualSense controllers share [`dualsense_usb_container_id`] with their
 /// paired USB audio-haptics endpoint in `audio::mmdevapi`.
-fn device_container_guid(entry: &DevEntry) -> GUID {
+fn device_container_guid(entry: &DevEntry) -> Option<GUID> {
     match entry {
-        DevEntry::Hid { dev, dualsense_slot, .. } => hid_container_guid(dev, *dualsense_slot),
-        DevEntry::Display(_) => INTERNAL_CONTAINER_GUID,
+        DevEntry::Root => None,
+        DevEntry::Hid { dev, dualsense_slot, .. } => Some(hid_container_guid(dev, *dualsense_slot)),
+        DevEntry::Display(_) => Some(INTERNAL_CONTAINER_GUID),
     }
-}
-
-struct DevSet {
-    devices: Vec<DevEntry>,
-}
-
-fn sets() -> &'static Mutex<HashMap<usize, DevSet>> {
-    static S: OnceLock<Mutex<HashMap<usize, DevSet>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn set_err(e: u32) {
@@ -244,7 +261,7 @@ fn set_err(e: u32) {
 }
 
 unsafe fn read_guid(p: *const u8) -> Option<[u8; 16]> {
-    if p.is_null() {
+    if !cfgmgr::accessible(p as usize, 16, false) {
         return None;
     }
     let mut g = [0u8; 16];
@@ -252,66 +269,44 @@ unsafe fn read_guid(p: *const u8) -> Option<[u8; 16]> {
     Some(g)
 }
 
-fn with_set<R>(set: *mut c_void, f: impl FnOnce(&DevSet) -> R) -> Option<R> {
-    sets().lock().unwrap().get(&(set as usize)).map(f)
-}
+mod devices;
+pub use devices::{
+    SetupDiCreateDeviceInfoList, SetupDiCreateDeviceInfoListExA, SetupDiCreateDeviceInfoListExW,
+    SetupDiDestroyDeviceInfoList, SetupDiGetDeviceInfoListClass, SetupDiGetDeviceInfoListDetailA,
+    SetupDiGetDeviceInfoListDetailW, SetupDiGetClassDevsW, SetupDiGetClassDevsA,
+    SetupDiGetClassDevsExA, SetupDiGetClassDevsExW, SetupDiEnumDeviceInfo,
+    SetupDiEnumDeviceInterfaces, SetupDiOpenDeviceInfoA, SetupDiOpenDeviceInfoW,
+    SetupDiOpenDeviceInterfaceW, SetupDiCreateDeviceInterfaceA, SetupDiCreateDeviceInterfaceW,
+    SetupDiDeleteDeviceInfo, SetupDiDeleteDeviceInterfaceData,
+    SetupDiSetSelectedDevice, SetupDiGetSelectedDevice, SetupDiGetDeviceInterfaceDetailW,
+    SetupDiGetDeviceInterfaceDetailA, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInstanceIdA,
+    SetupDiGetDeviceRegistryPropertyW, SetupDiGetDeviceRegistryPropertyA,
+};
+// @exports SetupDiCreateDeviceInfoList SetupDiCreateDeviceInfoListExA
+// @exports SetupDiCreateDeviceInfoListExW SetupDiDestroyDeviceInfoList
+// @exports SetupDiGetDeviceInfoListClass SetupDiGetDeviceInfoListDetailA
+// @exports SetupDiGetDeviceInfoListDetailW SetupDiGetClassDevsW
+// @exports SetupDiGetClassDevsA SetupDiGetClassDevsExA
+// @exports SetupDiGetClassDevsExW SetupDiEnumDeviceInfo
+// @exports SetupDiEnumDeviceInterfaces SetupDiOpenDeviceInfoA
+// @exports SetupDiOpenDeviceInfoW SetupDiOpenDeviceInterfaceW
+// @exports SetupDiCreateDeviceInterfaceA SetupDiCreateDeviceInterfaceW
+// @exports SetupDiDeleteDeviceInfo SetupDiDeleteDeviceInterfaceData
+// @exports SetupDiSetSelectedDevice SetupDiGetSelectedDevice
+// @exports SetupDiGetDeviceInterfaceDetailW SetupDiGetDeviceInterfaceDetailA
+// @exports SetupDiGetDeviceInstanceIdW SetupDiGetDeviceInstanceIdA
+// @exports SetupDiGetDeviceRegistryPropertyW SetupDiGetDeviceRegistryPropertyA
 
-unsafe fn get_class_devs(guid: *const u8, enumerator: Option<String>, flags: u32) -> *mut c_void {
-    let g = read_guid(guid);
-    let enum_upper = enumerator
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty());
-
-    let hid_class_ok = (flags & DIGCF_DEVICEINTERFACE != 0 && g == Some(GUID_DEVINTERFACE_HID))
-        || (flags & (DIGCF_DEVICEINTERFACE | DIGCF_ALLCLASSES) == 0 && g == Some(GUID_HIDCLASS))
-        || (flags & DIGCF_ALLCLASSES != 0);
-    let hid_enum_ok = match enum_upper.as_deref() {
-        None | Some("HID") => true,
-        Some(e) => e.starts_with("HID\\"),
-    };
-
-    let disp_class_ok = (flags & DIGCF_DEVICEINTERFACE != 0 && g == Some(GUID_DEVINTERFACE_DISPLAY_ADAPTER))
-        || (flags & (DIGCF_DEVICEINTERFACE | DIGCF_ALLCLASSES) == 0 && g == Some(GUID_DEVCLASS_DISPLAY))
-        || (flags & DIGCF_ALLCLASSES != 0);
-    let disp_enum_ok = match enum_upper.as_deref() {
-        None | Some("PCI") => true,
-        Some(e) => e.starts_with("PCI\\"),
-    };
-
-    let mut devices = Vec::new();
-    if hid_class_ok && hid_enum_ok {
-        hid::ensure_started();
-        for entry in hid_entries_with_identity(hid::devices()) {
-            if let Some(ref e) = enum_upper {
-                if e.starts_with("HID\\") && !entry.instance_id().to_ascii_uppercase().starts_with(e) {
-                    continue;
-                }
-            }
-            devices.push(entry);
-        }
-    }
-    if disp_class_ok && disp_enum_ok {
-        let disp = primary_display_adapter();
-        let matches_inst = match enum_upper.as_deref() {
-            None | Some("PCI") => true,
-            Some(e) => disp.instance_id.to_ascii_uppercase().starts_with(e),
-        };
-        if matches_inst {
-            devices.push(DevEntry::Display(disp));
-        }
-    }
-
-    log::debug!(
-        "SetupDiGetClassDevs(flags={flags:#x}, enum={enum_upper:?}, hid={}, display={}) -> {} device(s)",
-        hid_class_ok && hid_enum_ok,
-        disp_class_ok && disp_enum_ok,
-        devices.len()
-    );
-    // A unique, never-dereferenced address serves as HDEVINFO.
-    let key = Box::into_raw(Box::new(0u64)) as usize;
-    sets().lock().unwrap().insert(key, DevSet { devices });
-    key as *mut c_void
-}
+mod install;
+pub use install::{
+    SetupDiGetDeviceInstallParamsA, SetupDiGetDeviceInstallParamsW, SetupDiSetDeviceInstallParamsA,
+    SetupDiSetDeviceInstallParamsW, SetupDiSetClassInstallParamsA, SetupDiSetClassInstallParamsW,
+    SetupDiGetClassInstallParamsA, SetupDiGetClassInstallParamsW,
+};
+// @exports SetupDiGetDeviceInstallParamsA SetupDiGetDeviceInstallParamsW
+// @exports SetupDiSetDeviceInstallParamsA SetupDiSetDeviceInstallParamsW
+// @exports SetupDiSetClassInstallParamsA SetupDiSetClassInstallParamsW
+// @exports SetupDiGetClassInstallParamsA SetupDiGetClassInstallParamsW
 
 // Enumerate the setup classes exposed by get_class_devs, independent of whether
 // a device is currently connected. The capacity and required size count GUIDs.
@@ -324,200 +319,22 @@ unsafe fn class_guids_from_name(name: Option<String>, out: *mut u8, capacity: u3
         set_err(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    let guid = if name.eq_ignore_ascii_case("HIDClass") {
-        Some(GUID_HIDCLASS)
-    } else if name.eq_ignore_ascii_case("Display") {
-        Some(GUID_DEVCLASS_DISPLAY)
-    } else {
-        None
-    };
-    required.write_unaligned(u32::from(guid.is_some()));
-    if let Some(guid) = guid {
-        if capacity == 0 {
-            set_err(ERROR_INSUFFICIENT_BUFFER);
-            return FALSE;
-        }
-        out.cast::<[u8; 16]>().write_unaligned(guid);
-    }
-    set_err(0);
-    TRUE
+    cfgmgr::write_class_list(Some(&name), 0, out, capacity, required)
 }
 
 pub unsafe extern "win64" fn SetupDiClassGuidsFromNameA(name: LPCSTR, out: *mut u8, capacity: u32, required: *mut u32) -> BOOL {
-    class_guids_from_name(crate::strings::from_ansi_opt(name), out, capacity, required)
+    class_guids_from_name(devices::optional_input(name).ok().flatten(), out, capacity, required)
 }
 
 pub unsafe extern "win64" fn SetupDiClassGuidsFromNameW(name: LPCWSTR, out: *mut u8, capacity: u32, required: *mut u32) -> BOOL {
-    class_guids_from_name(crate::strings::from_wide_opt(name), out, capacity, required)
-}
-
-pub unsafe extern "win64" fn SetupDiGetClassDevsW(guid: *const u8, enumr: *const u16, _hwnd: HWND, flags: u32) -> *mut c_void {
-    let enumerator = crate::strings::from_wide_opt(enumr);
-    get_class_devs(guid, enumerator, flags)
-}
-
-pub unsafe extern "win64" fn SetupDiDestroyDeviceInfoList(set: *mut c_void) -> BOOL {
-    if sets().lock().unwrap().remove(&(set as usize)).is_some() {
-        drop(Box::from_raw(set as *mut u64));
-        TRUE
-    } else {
-        set_err(ERROR_INVALID_HANDLE);
-        FALSE
-    }
-}
-
-/// SP_DEVINFO_DATA { DWORD cbSize; GUID ClassGuid; DWORD DevInst; ULONG_PTR Reserved; } (32 bytes)
-unsafe fn fill_devinfo(out: *mut u8, d: &DevEntry, idx: usize) {
-    std::ptr::copy_nonoverlapping(d.class_guid().as_ptr(), out.add(4), 16);
-    (out.add(20) as *mut u32).write_unaligned(d.dev_inst());
-    (out.add(24) as *mut usize).write_unaligned(idx + 1);
-}
-
-/// Index of the device a SP_DEVINFO_DATA refers to (Reserved = index + 1).
-unsafe fn devinfo_index(data: *const u8) -> Option<usize> {
-    if data.is_null() || (data as *const u32).read_unaligned() != 32 {
-        return None;
-    }
-    let r = (data.add(24) as *const usize).read_unaligned();
-    r.checked_sub(1)
-}
-
-pub unsafe extern "win64" fn SetupDiEnumDeviceInfo(set: *mut c_void, idx: u32, data: *mut u8) -> BOOL {
-    if data.is_null() || (data as *const u32).read_unaligned() != 32 {
-        set_err(ERROR_INVALID_USER_BUFFER);
-        return FALSE;
-    }
-    let r = with_set(set, |s| {
-        let Some(d) = s.devices.get(idx as usize) else {
-            return Err(ERROR_NO_MORE_ITEMS);
-        };
-        fill_devinfo(data, d, idx as usize);
-        Ok(())
-    });
-    match r {
-        Some(Ok(())) => {
-            set_err(0);
-            TRUE
-        }
-        Some(Err(e)) => {
-            set_err(e);
-            FALSE
-        }
-        None => {
-            set_err(ERROR_INVALID_HANDLE);
-            FALSE
-        }
-    }
-}
-
-/// SP_DEVICE_INTERFACE_DATA { DWORD cbSize; GUID InterfaceClassGuid; DWORD Flags; ULONG_PTR Reserved; } (32 bytes)
-pub unsafe extern "win64" fn SetupDiEnumDeviceInterfaces(set: *mut c_void, dev: *const u8, guid: *const u8, idx: u32, data: *mut u8) -> BOOL {
-    if data.is_null() || (data as *const u32).read_unaligned() != 32 {
-        set_err(ERROR_INVALID_USER_BUFFER);
-        return FALSE;
-    }
-    let Some(target_guid) = read_guid(guid) else {
-        set_err(ERROR_NO_MORE_ITEMS);
-        return FALSE;
-    };
-    if target_guid != GUID_DEVINTERFACE_HID && target_guid != GUID_DEVINTERFACE_DISPLAY_ADAPTER {
-        set_err(ERROR_NO_MORE_ITEMS);
-        return FALSE;
-    }
-    let r = with_set(set, |s| {
-        let di = if dev.is_null() {
-            s.devices
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| *e.interface_guid() == target_guid)
-                .nth(idx as usize)
-                .map(|(i, _)| i)
-                .ok_or(ERROR_NO_MORE_ITEMS)?
-        } else {
-            match (devinfo_index(dev), idx) {
-                (Some(i), 0) => match s.devices.get(i) {
-                    Some(e) if *e.interface_guid() == target_guid => i,
-                    _ => return Err(ERROR_NO_MORE_ITEMS),
-                },
-                (Some(_), _) => return Err(ERROR_NO_MORE_ITEMS),
-                (None, _) => return Err(ERROR_INVALID_PARAMETER),
-            }
-        };
-        std::ptr::copy_nonoverlapping(target_guid.as_ptr(), data.add(4), 16);
-        (data.add(20) as *mut u32).write_unaligned(SPINT_ACTIVE);
-        (data.add(24) as *mut usize).write_unaligned(di + 1);
-        Ok(())
-    });
-    match r {
-        Some(Ok(())) => {
-            set_err(0);
-            TRUE
-        }
-        Some(Err(e)) => {
-            set_err(e);
-            FALSE
-        }
-        None => {
-            set_err(ERROR_INVALID_HANDLE);
-            FALSE
-        }
-    }
-}
-
-/// SP_DEVICE_INTERFACE_DETAIL_DATA_W { DWORD cbSize (= 8 on x64); WCHAR DevicePath[]; }
-pub unsafe extern "win64" fn SetupDiGetDeviceInterfaceDetailW(
-    set: *mut c_void,
-    iface: *const u8,
-    detail: *mut u8,
-    size: u32,
-    required: *mut u32,
-    devinfo: *mut u8,
-) -> BOOL {
-    let Some(di) = devinfo_index(iface) else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let Some(dev) = with_set(set, |s| s.devices.get(di).cloned()) else {
-        set_err(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let Some(dev) = dev else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let path: Vec<u16> = dev.interface_path().encode_utf16().chain(std::iter::once(0)).collect();
-    let need = 4 + 2 * path.len() as u32;
-    if !required.is_null() {
-        std::ptr::write_unaligned(required, need);
-    }
-    if detail.is_null() {
-        set_err(if size == 0 { ERROR_INSUFFICIENT_BUFFER } else { ERROR_INVALID_USER_BUFFER });
-        return FALSE;
-    }
-    if (detail as *const u32).read_unaligned() != 8 {
-        set_err(ERROR_INVALID_USER_BUFFER);
-        return FALSE;
-    }
-    if size < need {
-        set_err(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    std::ptr::copy_nonoverlapping(path.as_ptr() as *const u8, detail.add(4), path.len() * 2);
-    if !devinfo.is_null() {
-        if (devinfo as *const u32).read_unaligned() != 32 {
-            set_err(ERROR_INVALID_USER_BUFFER);
-            return FALSE;
-        }
-        fill_devinfo(devinfo, &dev, di);
-    }
-    set_err(0);
-    TRUE
+    class_guids_from_name(devices::optional_input(name).ok().flatten(), out, capacity, required)
 }
 
 /// Registry properties of a HID or PCI Display device node.
 fn property(entry: &DevEntry, prop: u32) -> Option<(u32, Vec<String>)> {
     let sz = |s: String| Some((REG_SZ, vec![s]));
     match entry {
+        DevEntry::Root => None,
         DevEntry::Hid { dev: d, .. } => {
             let x = &d.desc;
             match prop {
@@ -545,7 +362,7 @@ fn property(entry: &DevEntry, prop: u32) -> Option<(u32, Vec<String>)> {
                 0x08 => sz("{745a17a0-74d3-11d0-b6fe-00a0c90f57da}".into()),             // SPDRP_CLASSGUID
                 0x0B => sz("(Standard system devices)".into()),                          // SPDRP_MFG
                 0x16 => sz("HID".into()),                                                // SPDRP_ENUMERATOR_NAME
-                SPDRP_BASE_CONTAINERID => sz(format_guid(&device_container_guid(entry))),
+                SPDRP_BASE_CONTAINERID => sz(format_guid(&device_container_guid(entry)?)),
                 _ => None,
             }
         }
@@ -578,272 +395,6 @@ fn property(entry: &DevEntry, prop: u32) -> Option<(u32, Vec<String>)> {
     }
 }
 
-pub unsafe extern "win64" fn SetupDiGetDeviceRegistryPropertyW(
-    set: *mut c_void,
-    devinfo: *const u8,
-    prop: u32,
-    reg_type: *mut u32,
-    buf: *mut u8,
-    size: u32,
-    required: *mut u32,
-) -> BOOL {
-    let Some(di) = devinfo_index(devinfo) else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let Some(res) = with_set(set, |s| match s.devices.get(di) {
-        Some(entry) => Ok(property(entry, prop)),
-        None => Err(ERROR_INVALID_PARAMETER),
-    }) else {
-        set_err(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let prop_val = match res {
-        Ok(v) => v,
-        Err(e) => {
-            set_err(e);
-            return FALSE;
-        }
-    };
-    let Some((ty, strings)) = prop_val else {
-        log::debug!("SetupDiGetDeviceRegistryPropertyW(prop={prop:#x}): not present");
-        set_err(ERROR_INVALID_DATA);
-        return FALSE;
-    };
-    let mut w: Vec<u16> = Vec::new();
-    for s in &strings {
-        w.extend(s.encode_utf16());
-        w.push(0);
-    }
-    if ty == REG_MULTI_SZ {
-        w.push(0);
-    }
-    let need = (w.len() * 2) as u32;
-    if !required.is_null() {
-        std::ptr::write_unaligned(required, need);
-    }
-    if !reg_type.is_null() {
-        std::ptr::write_unaligned(reg_type, ty);
-    }
-    if buf.is_null() || size < need {
-        set_err(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, buf, need as usize);
-    set_err(0);
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetupDiGetClassDevsA(
-    guid: *const u8,
-    enumr: *const u8,
-    _hwnd: HWND,
-    flags: u32,
-) -> *mut c_void {
-    let enumerator = crate::strings::from_ansi_opt(enumr);
-    get_class_devs(guid, enumerator, flags)
-}
-
-pub unsafe extern "win64" fn SetupDiGetDeviceInterfaceDetailA(
-    set: *mut c_void,
-    iface: *const u8,
-    detail: *mut u8,
-    size: u32,
-    required: *mut u32,
-    devinfo: *mut u8,
-) -> BOOL {
-    let Some(di) = devinfo_index(iface) else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let Some(dev) = with_set(set, |s| s.devices.get(di).cloned()) else {
-        set_err(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let Some(dev) = dev else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let bytes = dev.interface_path().as_bytes();
-    let need = 4 + bytes.len() as u32 + 1;
-    if !required.is_null() {
-        std::ptr::write_unaligned(required, need);
-    }
-    if detail.is_null() {
-        set_err(if size == 0 { ERROR_INSUFFICIENT_BUFFER } else { ERROR_INVALID_USER_BUFFER });
-        return FALSE;
-    }
-    if (detail as *const u32).read_unaligned() != 8 {
-        set_err(ERROR_INVALID_USER_BUFFER);
-        return FALSE;
-    }
-    if size < need {
-        set_err(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), detail.add(4), bytes.len());
-    *detail.add(4 + bytes.len()) = 0;
-    if !devinfo.is_null() {
-        if (devinfo as *const u32).read_unaligned() != 32 {
-            set_err(ERROR_INVALID_USER_BUFFER);
-            return FALSE;
-        }
-        fill_devinfo(devinfo, &dev, di);
-    }
-    set_err(0);
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetupDiGetDeviceRegistryPropertyA(
-    set: *mut c_void,
-    devinfo: *const u8,
-    prop: u32,
-    reg_type: *mut u32,
-    buf: *mut u8,
-    size: u32,
-    required: *mut u32,
-) -> BOOL {
-    let Some(di) = devinfo_index(devinfo) else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let Some(res) = with_set(set, |s| match s.devices.get(di) {
-        Some(entry) => Ok(property(entry, prop)),
-        None => Err(ERROR_INVALID_PARAMETER),
-    }) else {
-        set_err(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let prop_val = match res {
-        Ok(v) => v,
-        Err(e) => {
-            set_err(e);
-            return FALSE;
-        }
-    };
-    let Some((ty, strings)) = prop_val else {
-        set_err(ERROR_INVALID_DATA);
-        return FALSE;
-    };
-    let mut b: Vec<u8> = Vec::new();
-    if prop == SPDRP_BASE_CONTAINERID {
-        // Windows returns SPDRP_BASE_CONTAINERID as a UTF-16LE string even from the ANSI API.
-        for s in &strings {
-            for u in s.encode_utf16().chain(std::iter::once(0)) {
-                b.extend_from_slice(&u.to_le_bytes());
-            }
-        }
-    } else {
-        for s in &strings {
-            b.extend_from_slice(s.as_bytes());
-            b.push(0);
-        }
-        if ty == REG_MULTI_SZ {
-            b.push(0);
-        }
-    }
-    let need = b.len() as u32;
-    if !required.is_null() {
-        std::ptr::write_unaligned(required, need);
-    }
-    if !reg_type.is_null() {
-        std::ptr::write_unaligned(reg_type, ty);
-    }
-    if buf.is_null() || size < need {
-        set_err(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    std::ptr::copy_nonoverlapping(b.as_ptr(), buf, b.len());
-    set_err(0);
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetupDiGetDeviceInstanceIdW(
-    set: *mut c_void,
-    devinfo: *const u8,
-    id: *mut u16,
-    size: u32,
-    required: *mut u32,
-) -> BOOL {
-    let Some(di) = devinfo_index(devinfo) else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let Some(Some(dev)) = with_set(set, |s| s.devices.get(di).cloned()) else {
-        set_err(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let s = dev.instance_id();
-    let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-    if !required.is_null() {
-        std::ptr::write_unaligned(required, w.len() as u32);
-    }
-    if id.is_null() || (size as usize) < w.len() {
-        set_err(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    std::ptr::copy_nonoverlapping(w.as_ptr(), id, w.len());
-    set_err(0);
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetupDiGetDeviceInstanceIdA(
-    set: *mut c_void,
-    devinfo: *const u8,
-    id: *mut u8,
-    size: u32,
-    required: *mut u32,
-) -> BOOL {
-    let Some(di) = devinfo_index(devinfo) else {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    };
-    let Some(Some(dev)) = with_set(set, |s| s.devices.get(di).cloned()) else {
-        set_err(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let s = dev.instance_id();
-    let need = s.len() as u32 + 1;
-    if !required.is_null() {
-        std::ptr::write_unaligned(required, need);
-    }
-    if id.is_null() || size < need {
-        set_err(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    std::ptr::copy_nonoverlapping(s.as_ptr(), id, s.len());
-    *id.add(s.len()) = 0;
-    set_err(0);
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetupDiOpenDevRegKey(
-    set: *mut c_void,
-    devinfo: *const u8,
-    _scope: u32,
-    _hw_profile: u32,
-    key_type: u32,
-    sam: u32,
-) -> HANDLE {
-    if key_type == DIREG_DRV {
-        if let Some(di) = devinfo_index(devinfo) {
-            let is_display = with_set(set, |s| matches!(s.devices.get(di), Some(DevEntry::Display(_))));
-            if is_display == Some(true) {
-                let sub = crate::strings::to_wide_z(DISPLAY_DRIVER_REG_SUBKEY);
-                let mut hkey: HANDLE = std::ptr::null_mut();
-                const HKEY_LOCAL_MACHINE: HANDLE = 0x8000_0002usize as HANDLE;
-                let rc = crate::advapi32::RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, sam, &mut hkey);
-                if rc == 0 && !hkey.is_null() {
-                    set_err(0);
-                    return hkey;
-                }
-            }
-        }
-    }
-    set_err(2); // ERROR_FILE_NOT_FOUND
-    INVALID_HANDLE_VALUE
-}
-
 pub unsafe extern "win64" fn SetupDiGetDevicePropertyW(
     set: *mut c_void,
     devinfo: *const u8,
@@ -855,72 +406,6 @@ pub unsafe extern "win64" fn SetupDiGetDevicePropertyW(
     flags: u32,
 ) -> BOOL {
     cfgmgr::setup_property(set, devinfo, prop_key, prop_type, buf, size, required, flags, false)
-}
-
-pub unsafe extern "win64" fn SetupDiOpenDeviceInterfaceW(
-    set: *mut c_void,
-    device_path: LPCWSTR,
-    open_flags: u32,
-    data: *mut u8,
-) -> BOOL {
-    if device_path.is_null() {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (open_flags & !DIODI_NO_ADD) != 0 {
-        set_err(ERROR_INVALID_FLAGS);
-        return FALSE;
-    }
-    if !data.is_null() && (data as *const u32).read_unaligned() != 32 {
-        set_err(ERROR_INVALID_USER_BUFFER);
-        return FALSE;
-    }
-    let target = crate::strings::from_wide(device_path);
-    let can_add = (open_flags & DIODI_NO_ADD) == 0;
-    if can_add {
-        hid::ensure_started();
-    }
-    let snapshot = if can_add { Some(hid_entries_with_identity(hid::devices())) } else { None };
-    let mut map = sets().lock().unwrap();
-    let Some(s) = map.get_mut(&(set as usize)) else {
-        set_err(ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let found_idx = s
-        .devices
-        .iter()
-        .position(|d| d.interface_path().eq_ignore_ascii_case(&target))
-        .or_else(|| {
-            if let Some(entry) = snapshot
-                .into_iter()
-                .flatten()
-                .find(|e| e.interface_path().eq_ignore_ascii_case(&target))
-            {
-                let idx = s.devices.len();
-                s.devices.push(entry);
-                return Some(idx);
-            }
-            if can_add {
-                let disp = primary_display_adapter();
-                if disp.interface_path.eq_ignore_ascii_case(&target) {
-                    let idx = s.devices.len();
-                    s.devices.push(DevEntry::Display(disp));
-                    return Some(idx);
-                }
-            }
-            None
-        });
-    let Some(di) = found_idx else {
-        set_err(ERROR_NO_SUCH_DEVICE_INTERFACE);
-        return FALSE;
-    };
-    if !data.is_null() {
-        std::ptr::copy_nonoverlapping(s.devices[di].interface_guid().as_ptr(), data.add(4), 16);
-        (data.add(20) as *mut u32).write_unaligned(SPINT_ACTIVE);
-        (data.add(24) as *mut usize).write_unaligned(di + 1);
-    }
-    set_err(0);
-    TRUE
 }
 
 pub unsafe extern "win64" fn SetupDiGetDeviceInterfacePropertyW(
@@ -936,126 +421,79 @@ pub unsafe extern "win64" fn SetupDiGetDeviceInterfacePropertyW(
     cfgmgr::setup_property(set, iface, prop_key, prop_type, buf, size, required, flags, true)
 }
 
+pub use inf::store::{DriverStoreFindDriverPackageA, DriverStoreFindDriverPackageW};
+// @exports DriverStoreFindDriverPackageA DriverStoreFindDriverPackageW
+
 pub unsafe extern "win64" fn SetupGetInfDriverStoreLocationW(
-    _file_name: LPCWSTR,
-    _alt_platform: *const c_void,
-    _locale_name: LPCWSTR,
-    _return_buf: LPWSTR,
-    _return_buf_size: u32,
+    file_name: LPCWSTR,
+    alt_platform: *const c_void,
+    locale_name: LPCWSTR,
+    return_buf: LPWSTR,
+    return_buf_size: u32,
     required: *mut u32,
 ) -> BOOL {
-    if !required.is_null() {
-        std::ptr::write_unaligned(required, 0);
-    }
-    set_err(2); // ERROR_FILE_NOT_FOUND
-    FALSE
+    inf::store::location(file_name, alt_platform, locale_name, return_buf, return_buf_size, required)
 }
 
-pub unsafe extern "win64" fn SetupDiSetDeviceInstallParamsA(
-    _set: *mut c_void,
-    _devinfo: *const u8,
-    _params: *const u8,
-) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetupDiSetDeviceInstallParamsW(
-    _set: *mut c_void,
-    _devinfo: *const u8,
-    _params: *const u8,
-) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetupDiGetDeviceInstallParamsA(
-    _set: *mut c_void,
-    _devinfo: *const u8,
-    params: *mut u8,
-) -> BOOL {
-    if params.is_null() {
-        set_err(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let cb = (params as *const u32).read_unaligned() as usize;
-    if cb > 4 {
-        std::ptr::write_bytes(params.add(4), 0, cb - 4);
-    }
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetupDiGetDeviceInstallParamsW(
-    set: *mut c_void,
-    devinfo: *const u8,
-    params: *mut u8,
-) -> BOOL {
-    SetupDiGetDeviceInstallParamsA(set, devinfo, params)
-}
-
-pub unsafe extern "win64" fn SetupDiBuildDriverInfoList(
-    _set: *mut c_void,
-    _devinfo: *mut u8,
-    _driver_type: u32,
-) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetupDiDestroyDriverInfoList(
-    _set: *mut c_void,
-    _devinfo: *mut u8,
-    _driver_type: u32,
-) -> BOOL {
-    TRUE
-}
-
-pub unsafe extern "win64" fn SetupDiEnumDriverInfoA(
-    _set: *mut c_void,
-    _devinfo: *mut u8,
-    _driver_type: u32,
-    _index: u32,
-    _data: *mut u8,
-) -> BOOL {
-    set_err(ERROR_NO_MORE_ITEMS);
-    FALSE
-}
-
-pub unsafe extern "win64" fn SetupDiEnumDriverInfoW(
-    set: *mut c_void,
-    devinfo: *mut u8,
-    driver_type: u32,
-    index: u32,
-    data: *mut u8,
-) -> BOOL {
-    SetupDiEnumDriverInfoA(set, devinfo, driver_type, index, data)
-}
-
-pub unsafe extern "win64" fn SetupDiGetDriverInfoDetailA(
-    _set: *mut c_void,
-    _devinfo: *mut u8,
-    _drv_data: *mut u8,
-    _detail: *mut u8,
-    _detail_size: u32,
-    required: *mut u32,
-) -> BOOL {
-    if !required.is_null() {
-        std::ptr::write_unaligned(required, 0);
-    }
-    set_err(ERROR_NO_MORE_ITEMS);
-    FALSE
-}
-
-pub unsafe extern "win64" fn SetupDiGetDriverInfoDetailW(
-    set: *mut c_void,
-    devinfo: *mut u8,
-    drv_data: *mut u8,
-    detail: *mut u8,
-    detail_size: u32,
-    required: *mut u32,
-) -> BOOL {
-    SetupDiGetDriverInfoDetailA(set, devinfo, drv_data, detail, detail_size, required)
-}
+mod drivers;
+pub use drivers::*;
+// @exports SetupDiBuildDriverInfoList SetupDiDestroyDriverInfoList
+// @exports SetupDiEnumDriverInfoA SetupDiEnumDriverInfoW
+// @exports SetupDiGetDriverInfoDetailA SetupDiGetDriverInfoDetailW
+// @exports SetupDiCancelDriverInfoSearch SetupDiSelectBestCompatDrv SetupDiCallClassInstaller
+// @exports SetupDiGetSelectedDriverA SetupDiGetSelectedDriverW
+// @exports SetupDiSetSelectedDriverA SetupDiSetSelectedDriverW
+// @exports SetupDiGetDriverInstallParamsA SetupDiGetDriverInstallParamsW
+// @exports SetupDiSetDriverInstallParamsA SetupDiSetDriverInstallParamsW
 
 mod cfgmgr;
+pub(crate) use cfgmgr::notify_hid_change;
 pub use cfgmgr::{
+    SetupDiGetClassBitmapIndex, SetupDiLoadClassIcon, SetupDiGetClassImageList,
+    SetupDiGetClassImageListExA, SetupDiGetClassImageListExW,
+    SetupDiGetClassImageIndex, SetupDiDestroyClassImageList,
+    DevCreateObjectQuery, DevCreateObjectQueryEx, DevCloseObjectQuery,
+    DevCreateObjectQueryFromId, DevCreateObjectQueryFromIdEx,
+    DevCreateObjectQueryFromIds, DevCreateObjectQueryFromIdsEx,
+    DevFindProperty, DevFreeObjects, DevFreeObjectProperties,
+    DevGetObjects, DevGetObjectsEx, DevGetObjectProperties, DevGetObjectPropertiesEx,
+    CM_Register_Notification, CM_Unregister_Notification,
+    SetupDiGetHwProfileList, SetupDiGetHwProfileListExA, SetupDiGetHwProfileListExW,
+    SetupDiGetHwProfileFriendlyNameA, SetupDiGetHwProfileFriendlyNameW,
+    SetupDiGetHwProfileFriendlyNameExA, SetupDiGetHwProfileFriendlyNameExW,
+    CM_Get_HW_Prof_FlagsA, CM_Get_HW_Prof_Flags_ExA,
+    CM_Get_HW_Prof_FlagsW, CM_Get_HW_Prof_Flags_ExW,
+    CM_Is_Dock_Station_Present, CM_Is_Dock_Station_Present_Ex,
+    SetupDiDeleteDevRegKey, SetupDiDeleteDeviceInterfaceRegKey,
+    CM_Delete_DevNode_Key, CM_Delete_DevNode_Key_Ex,
+    CM_Delete_Device_Interface_KeyA, CM_Delete_Device_Interface_Key_ExA,
+    CM_Delete_Device_Interface_KeyW, CM_Delete_Device_Interface_Key_ExW,
+    SetupDiSetDevicePropertyW, SetupDiSetDeviceInterfacePropertyW,
+    SetupDiSetDeviceRegistryPropertyA, SetupDiSetDeviceRegistryPropertyW,
+    CM_Set_Class_PropertyW, CM_Set_Class_Property_ExW,
+    CM_Set_DevNode_PropertyW, CM_Set_DevNode_Property_ExW,
+    CM_Set_Device_Interface_PropertyW, CM_Set_Device_Interface_Property_ExW,
+    CM_Set_DevNode_Registry_PropertyA, CM_Set_DevNode_Registry_Property_ExA,
+    CM_Set_DevNode_Registry_PropertyW, CM_Set_DevNode_Registry_Property_ExW,
+    CM_Open_Class_KeyA, CM_Open_Class_Key_ExA,
+    CM_Open_Class_KeyW, CM_Open_Class_Key_ExW,
+    SetupDiOpenClassRegKey, SetupDiOpenClassRegKeyExA,
+    SetupDiOpenClassRegKeyExW, CM_Open_DevNode_Key,
+    CM_Open_DevNode_Key_Ex, SetupDiOpenDevRegKey,
+    SetupDiCreateDevRegKeyA, SetupDiCreateDevRegKeyW,
+    CM_Open_Device_Interface_KeyA, CM_Open_Device_Interface_Key_ExA,
+    CM_Open_Device_Interface_KeyW, CM_Open_Device_Interface_Key_ExW,
+    SetupDiOpenDeviceInterfaceRegKey, SetupDiCreateDeviceInterfaceRegKeyA,
+    SetupDiCreateDeviceInterfaceRegKeyW, CM_Get_Class_Registry_PropertyA,
+    CM_Get_Class_Registry_PropertyW, SetupDiGetClassRegistryPropertyW,
+    CM_Get_DevNode_Custom_PropertyA, CM_Get_DevNode_Custom_Property_ExA,
+    CM_Get_DevNode_Custom_PropertyW, CM_Get_DevNode_Custom_Property_ExW,
+    SetupDiGetCustomDevicePropertyA, SetupDiGetCustomDevicePropertyW,
+    CM_Connect_MachineA, CM_Connect_MachineW, CM_Disconnect_Machine,
+    CM_Get_Class_PropertyW, CM_Get_Class_Property_ExW,
+    CM_Get_Class_Property_Keys, CM_Get_Class_Property_Keys_Ex,
+    SetupDiGetClassDescriptionA, SetupDiGetClassDescriptionW,
+    SetupDiGetClassDescriptionExA, SetupDiGetClassDescriptionExW,
     CM_Get_Version_Ex, CM_Is_Version_Available, CM_Is_Version_Available_Ex,
     CM_Get_Class_NameA, CM_Get_Class_Name_ExA,
     CM_Get_Class_NameW, CM_Get_Class_Name_ExW,
@@ -1097,6 +535,51 @@ pub use cfgmgr::{
     SetupDiBuildClassInfoListExA, SetupDiBuildClassInfoListExW,
 };
 
+// @exports DevCreateObjectQuery DevCreateObjectQueryEx DevCloseObjectQuery
+// @exports DevCreateObjectQueryFromId DevCreateObjectQueryFromIdEx
+// @exports DevCreateObjectQueryFromIds DevCreateObjectQueryFromIdsEx
+// @exports DevFindProperty DevFreeObjects DevFreeObjectProperties
+// @exports DevGetObjects DevGetObjectsEx DevGetObjectProperties DevGetObjectPropertiesEx
+// @exports CM_Register_Notification CM_Unregister_Notification
+// @exports SetupDiGetHwProfileList SetupDiGetHwProfileListExA SetupDiGetHwProfileListExW
+// @exports SetupDiGetHwProfileFriendlyNameA SetupDiGetHwProfileFriendlyNameW
+// @exports SetupDiGetHwProfileFriendlyNameExA SetupDiGetHwProfileFriendlyNameExW
+// @exports CM_Get_HW_Prof_FlagsA CM_Get_HW_Prof_Flags_ExA
+// @exports CM_Get_HW_Prof_FlagsW CM_Get_HW_Prof_Flags_ExW
+// @exports CM_Is_Dock_Station_Present CM_Is_Dock_Station_Present_Ex
+// @exports SetupDiDeleteDevRegKey SetupDiDeleteDeviceInterfaceRegKey
+// @exports CM_Delete_DevNode_Key CM_Delete_DevNode_Key_Ex
+// @exports CM_Delete_Device_Interface_KeyA CM_Delete_Device_Interface_Key_ExA
+// @exports CM_Delete_Device_Interface_KeyW CM_Delete_Device_Interface_Key_ExW
+// @exports SetupDiSetDevicePropertyW SetupDiSetDeviceInterfacePropertyW
+// @exports SetupDiSetDeviceRegistryPropertyA SetupDiSetDeviceRegistryPropertyW
+// @exports CM_Set_Class_PropertyW CM_Set_Class_Property_ExW
+// @exports CM_Set_DevNode_PropertyW CM_Set_DevNode_Property_ExW
+// @exports CM_Set_Device_Interface_PropertyW CM_Set_Device_Interface_Property_ExW
+// @exports CM_Set_DevNode_Registry_PropertyA CM_Set_DevNode_Registry_Property_ExA
+// @exports CM_Set_DevNode_Registry_PropertyW CM_Set_DevNode_Registry_Property_ExW
+// @exports CM_Open_Class_KeyA CM_Open_Class_Key_ExA
+// @exports CM_Open_Class_KeyW CM_Open_Class_Key_ExW
+// @exports SetupDiOpenClassRegKey SetupDiOpenClassRegKeyExA
+// @exports SetupDiOpenClassRegKeyExW CM_Open_DevNode_Key
+// @exports CM_Open_DevNode_Key_Ex SetupDiOpenDevRegKey
+// @exports SetupDiCreateDevRegKeyA SetupDiCreateDevRegKeyW
+// @exports CM_Open_Device_Interface_KeyA CM_Open_Device_Interface_Key_ExA
+// @exports CM_Open_Device_Interface_KeyW CM_Open_Device_Interface_Key_ExW
+// @exports SetupDiOpenDeviceInterfaceRegKey SetupDiCreateDeviceInterfaceRegKeyA
+// @exports SetupDiCreateDeviceInterfaceRegKeyW CM_Get_Class_Registry_PropertyA
+// @exports CM_Get_Class_Registry_PropertyW SetupDiGetClassRegistryPropertyW
+// @exports CM_Get_DevNode_Custom_PropertyA CM_Get_DevNode_Custom_Property_ExA
+// @exports CM_Get_DevNode_Custom_PropertyW CM_Get_DevNode_Custom_Property_ExW
+// @exports SetupDiGetCustomDevicePropertyA SetupDiGetCustomDevicePropertyW
+// @exports CM_Connect_MachineA CM_Connect_MachineW CM_Disconnect_Machine
+// @exports CM_Get_Class_PropertyW CM_Get_Class_Property_ExW
+// @exports CM_Get_Class_Property_Keys CM_Get_Class_Property_Keys_Ex
+// @exports SetupDiGetClassBitmapIndex SetupDiLoadClassIcon SetupDiGetClassImageList
+// @exports SetupDiGetClassImageListExA SetupDiGetClassImageListExW
+// @exports SetupDiGetClassImageIndex SetupDiDestroyClassImageList
+// @exports SetupDiGetClassDescriptionA SetupDiGetClassDescriptionW
+// @exports SetupDiGetClassDescriptionExA SetupDiGetClassDescriptionExW
 // @exports CM_MapCrToWin32Err CM_Get_Version
 // @exports CM_Get_Version_Ex CM_Is_Version_Available CM_Is_Version_Available_Ex
 // @exports CM_Get_Class_NameA CM_Get_Class_Name_ExA
@@ -1136,6 +619,71 @@ pub use cfgmgr::{
 // @exports SetupDiClassNameFromGuidExA SetupDiClassNameFromGuidExW
 // @exports SetupDiClassGuidsFromNameExA SetupDiClassGuidsFromNameExW
 // @exports SetupDiBuildClassInfoListExA SetupDiBuildClassInfoListExW
+
+mod strings;
+pub use strings::*;
+// @exports StringTableInitialize StringTableInitializeEx StringTableDuplicate StringTableDestroy
+// @exports StringTableAddString StringTableAddStringEx StringTableLookUpString StringTableLookUpStringEx
+// @exports StringTableGetExtraData StringTableSetExtraData StringTableStringFromId StringTableStringFromIdEx StringTableTrim
+// @exports pSetupStringTableInitialize pSetupStringTableInitializeEx pSetupStringTableDuplicate pSetupStringTableDestroy
+// @exports pSetupStringTableAddString pSetupStringTableAddStringEx pSetupStringTableLookUpString pSetupStringTableLookUpStringEx
+// @exports pSetupStringTableGetExtraData pSetupStringTableSetExtraData
+// @exports MyMalloc MyRealloc MyFree pSetupMalloc pSetupRealloc pSetupFree
+// @exports DuplicateString MultiByteToUnicode UnicodeToMultiByte CaptureStringArg CaptureAndConvertAnsiArg
+// @exports SetupGetNonInteractiveMode SetupSetNonInteractiveMode
+
+mod file_sections;
+mod diskspace;
+pub use diskspace::*;
+// @exports SetupCreateDiskSpaceListA SetupCreateDiskSpaceListW SetupDestroyDiskSpaceList
+// @exports SetupDuplicateDiskSpaceListA SetupDuplicateDiskSpaceListW
+// @exports SetupAddToDiskSpaceListA SetupAddToDiskSpaceListW
+// @exports SetupQueryDrivesInDiskSpaceListA SetupQueryDrivesInDiskSpaceListW
+// @exports SetupQuerySpaceRequiredOnDriveA SetupQuerySpaceRequiredOnDriveW
+// @exports SetupAdjustDiskSpaceListA SetupAdjustDiskSpaceListW
+// @exports SetupRemoveFromDiskSpaceListA SetupRemoveFromDiskSpaceListW
+
+// @exports SetupAddSectionToDiskSpaceListA SetupAddSectionToDiskSpaceListW
+// @exports SetupRemoveSectionFromDiskSpaceListA SetupRemoveSectionFromDiskSpaceListW
+// @exports SetupAddInstallSectionToDiskSpaceListA SetupAddInstallSectionToDiskSpaceListW
+// @exports SetupRemoveInstallSectionFromDiskSpaceListA SetupRemoveInstallSectionFromDiskSpaceListW
+
+mod read_only;
+pub use read_only::*;
+// @exports FileExists QueryRegistryValue OpenAndMapFileForRead UnmapAndCloseFile
+
+mod queue;
+pub use queue::*;
+// @exports SetupOpenFileQueue SetupCloseFileQueue SetupGetFileQueueCount SetupGetFileQueueFlags SetupSetFileQueueFlags
+// @exports pSetupGetQueueFlags pSetupSetQueueFlags
+// @exports SetupQueueCopyA SetupQueueCopyW SetupQueueCopyIndirectA SetupQueueCopyIndirectW
+// @exports SetupQueueDeleteA SetupQueueDeleteW SetupQueueRenameA SetupQueueRenameW
+// @exports SetupScanFileQueueA SetupScanFileQueueW
+// @exports SetupQueueDefaultCopyA SetupQueueDefaultCopyW SetupQueueCopySectionA SetupQueueCopySectionW
+// @exports SetupQueueDeleteSectionA SetupQueueDeleteSectionW SetupQueueRenameSectionA SetupQueueRenameSectionW
+// @exports SetupInstallFilesFromInfSectionA SetupInstallFilesFromInfSectionW
+// @exports SetupInitDefaultQueueCallback SetupInitDefaultQueueCallbackEx SetupTermDefaultQueueCallback
+// @exports SetupCommitFileQueue SetupCommitFileQueueA SetupCommitFileQueueW
+// @exports SetupDefaultQueueCallbackA SetupDefaultQueueCallbackW
+// @exports SetupSetPlatformPathOverrideA SetupSetPlatformPathOverrideW SetupSetDirectoryIdExA SetupSetDirectoryIdExW
+
+mod compression;
+pub use compression::*;
+// @exports SetupGetFileCompressionInfoA SetupGetFileCompressionInfoW SetupGetFileCompressionInfoExA SetupGetFileCompressionInfoExW
+// @exports SetupIterateCabinetA SetupIterateCabinetW
+
+mod source_list;
+pub use source_list::*;
+// @exports SetupSetSourceListA SetupSetSourceListW SetupCancelTemporarySourceList
+// @exports SetupAddToSourceListA SetupAddToSourceListW SetupRemoveFromSourceListA SetupRemoveFromSourceListW
+// @exports SetupQuerySourceListA SetupQuerySourceListW SetupFreeSourceListA SetupFreeSourceListW
+// @exports SetupPromptForDiskA SetupPromptForDiskW
+
+pub use inf::file_log::{
+    SetupInitializeFileLogA, SetupInitializeFileLogW, SetupQueryFileLogA, SetupQueryFileLogW,
+    SetupTerminateFileLog,
+};
+// @exports SetupInitializeFileLogA SetupInitializeFileLogW SetupQueryFileLogA SetupQueryFileLogW SetupTerminateFileLog
 
 mod inf;
 pub use inf::{
@@ -1212,6 +760,7 @@ mod tests {
     #[test]
     fn setupdi_clears_last_error_on_success_and_reports_product_desc() {
         let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _backend = hid::tests::preserve_backend();
         hid::tests::install_fake_dualsense(0xD5_0099);
         let _ds = FakeDualSenseGuard(0xD5_0099);
         unsafe {
@@ -1263,6 +812,7 @@ mod tests {
     #[test]
     fn enumerates_hid_devices_like_windows() {
         let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _backend = hid::tests::preserve_backend();
         hid::tests::install_fake_dualsense(0xD5_0002);
         let _ds = FakeDualSenseGuard(0xD5_0002);
         unsafe {
@@ -1322,6 +872,7 @@ mod tests {
         backend::force_backend(Some(Backend::Null));
         backend::force_output_devices(Some(vec![backend::null_device(), backend::dualsense_usb_device(0)]));
 
+        let _backend = hid::tests::preserve_backend();
         hid::tests::install_fake_dualsense(0xD5_0042);
         let _ds = FakeDualSenseGuard(0xD5_0042);
 
@@ -1493,6 +1044,7 @@ mod tests {
     #[test]
     fn open_device_interface_and_get_interface_property_w() {
         let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _backend = hid::tests::preserve_backend();
         hid::tests::install_fake_dualsense(0xD5_0099);
         let _ds = FakeDualSenseGuard(0xD5_0099);
         unsafe {
@@ -1566,6 +1118,7 @@ mod tests {
     #[test]
     fn enumerates_pci_display_adapter_and_opens_driver_key() {
         let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _backend = hid::tests::preserve_backend();
         hid::tests::install_fake_dualsense(0xD5_00B1);
         let _ds = FakeDualSenseGuard(0xD5_00B1);
         let expected = primary_display_adapter();
@@ -1681,6 +1234,7 @@ mod tests {
     #[test]
     fn filtered_hid_snapshot_preserves_instance_id_and_dualsense_slot() {
         let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _backend = hid::tests::preserve_backend();
         hid::tests::install_fake_dualsense(0xD5_00C1);
         let _ds1 = FakeDualSenseGuard(0xD5_00C1);
         hid::tests::install_fake_dualsense(0xD5_00C2);
@@ -1697,7 +1251,7 @@ mod tests {
                 assert!(*dualsense_slot >= 1, "second USB DualSense must have nonzero slot");
                 (second.instance_id(), dev.inst, *dualsense_slot, dev.path.clone())
             }
-            DevEntry::Display(_) => unreachable!(),
+            DevEntry::Display(_) | DevEntry::Root => unreachable!(),
         };
         let expected_cid = dualsense_usb_container_id(expected_slot);
         let expected_cid_bytes = guid_to_bytes(&expected_cid);

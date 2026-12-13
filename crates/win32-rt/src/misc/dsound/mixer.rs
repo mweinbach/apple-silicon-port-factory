@@ -356,7 +356,13 @@ impl MixerRuntime {
             self.wake.1.notify_all();
         }
         if let Some(t) = self.mixer_thread.take() {
-            let _ = t.join();
+            // The worker upgrades a Weak for each render pass. If clients
+            // release their last reference during that pass, this destructor
+            // runs on the mixer itself. Dropping that handle detaches only
+            // this final pass. Other callers still wait for the worker.
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
         }
         self.control.stop();
         drop(self.stream.take());
@@ -543,6 +549,8 @@ fn spawn_dsound_mixer(
                         quantums += 1;
                     }
                 }
+                // Do not keep the device alive across an idle wait.
+                drop(eng);
                 if stop_worker.load(Ordering::Acquire) {
                     break;
                 }
@@ -582,5 +590,47 @@ impl DsCaptureCore {
             initialized: AtomicBool::new(initialized),
             device: Mutex::new(device),
         })
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn last_device_reference_can_drop_on_the_mixer() {
+        let _audio = crate::audio::audio_test_lock();
+        backend::force_backend(Some(Backend::Null));
+        let dev = backend::null_device();
+        let core = DsDeviceCore::new(dev.clone(), true, true);
+        let shared = StreamShared::new(Ring::new(8192, 2));
+        let stream = OutputStream::open(&dev, 48_000, 2, shared, 512).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let weak = Arc::downgrade(&core);
+        let (ready, entered) = sync_channel(0);
+        let (release, resume) = sync_channel(0);
+        let (finished, done) = sync_channel(0);
+        let worker = std::thread::spawn(move || {
+            let engine = weak.upgrade().unwrap();
+            ready.send(()).unwrap();
+            resume.recv().unwrap();
+            // DsDeviceCore::drop runs here after all client references vanish.
+            drop(engine);
+            finished.send(()).unwrap();
+        });
+        *core.runtime.lock().unwrap() = Some(MixerRuntime {
+            sample_rate: 48_000,
+            stop_flag: stop.clone(),
+            wake: Arc::new((Mutex::new(()), Condvar::new())),
+            control: stream.control(),
+            mixer_thread: Some(worker),
+            stream: Some(stream),
+        });
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(core);
+        release.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(stop.load(Ordering::Acquire));
     }
 }

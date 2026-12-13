@@ -15,6 +15,29 @@ mod reflect;
 
 pub(crate) use reflect::reflect_for_d3d10;
 
+// Compiler 33 through 39 accept D3D10 tokenized programs. Require a real,
+// signed DXBC container before passing it to the common reflection decoder.
+pub(super) unsafe fn compiler_10_input<'a>(
+    data: *const c_void,
+    size: usize,
+) -> Result<(&'a [u8], bool), HRESULT> {
+    if !(32..=u32::MAX as usize).contains(&size) {
+        return Err(E_INVALIDARG);
+    }
+    let bytes = guest_bytes(data, size).ok_or(E_INVALIDARG)?;
+    let dxbc = dxbc::ParsedDxbc::parse_signed(bytes).ok_or(E_INVALIDARG)?;
+    let code = dxbc.part(b"SHDR").ok_or(E_FAIL)?;
+    let token = crate::strings::le_u32(code, 0).ok_or(E_FAIL)?;
+    let words = crate::strings::le_u32(code, 4).ok_or(E_FAIL)? as usize;
+    if token >> 16 > 2 || !matches!(token & 0xffff, 0x40 | 0x41)
+        || words < 3 || words * 4 != code.len()
+        || dxbc.part(b"SHEX").is_some() || dxbc.part(b"DXIL").is_some()
+    {
+        return Err(E_FAIL);
+    }
+    Ok((bytes, dxbc.part(b"Aon9").is_some()))
+}
+
 use crate::com::write_null_out;
 use crate::d3d12::blob;
 use crate::d3d12::com::{self, Guid, Obj};

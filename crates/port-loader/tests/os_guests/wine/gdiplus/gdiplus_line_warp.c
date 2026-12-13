@@ -1,0 +1,194 @@
+// Mixed XMM3, stack float slots and real GDI+ bitmap/path readback via the Win64 loader.
+#undef _WIN32_WINNT
+#include "check.h"
+
+#define API(ord, name, ...)                                               \
+    int(WINAPI * name)(__VA_ARGS__) = (void *)GetProcAddress(lib, #name); \
+    CHECK(name && (void *)name == (void *)GetProcAddress(lib, MAKEINTRESOURCEA(ord)))
+
+typedef struct {
+    float x, y;
+} Pt;
+typedef struct {
+    float x, y, w, h;
+} RectF;
+typedef struct {
+    int x, y, w, h;
+} RectI;
+
+int main(void) {
+    HMODULE lib = LoadLibraryW(L"gdiplus.dll");
+    CHECK(lib);
+    API(609, GdiplusStartup, ULONG_PTR *, const void *, void *);
+    void(WINAPI * GdiplusShutdown)(ULONG_PTR) = (void *)GetProcAddress(lib, "GdiplusShutdown");
+    CHECK(GdiplusShutdown);
+    API(90, GdipCreateHatchBrush, int, UINT, UINT, void **);
+    API(92, GdipCreateLineBrush, const Pt *, const Pt *, UINT, UINT, int, void **);
+    API(93, GdipCreateLineBrushFromRect, const RectF *, UINT, UINT, int, int, void **);
+    API(94, GdipCreateLineBrushFromRectI, const RectI *, UINT, UINT, int, int, void **);
+    API(95, GdipCreateLineBrushFromRectWithAngle, const RectF *, UINT, UINT, float, BOOL, int, void **);
+    API(96, GdipCreateLineBrushFromRectWithAngleI, const RectI *, UINT, UINT, float, BOOL, int, void **);
+    API(97, GdipCreateLineBrushI, const POINT *, const POINT *, UINT, UINT, int, void **);
+    API(263, GdipGetHatchBackgroundColor, void *, UINT *);
+    API(264, GdipGetHatchForegroundColor, void *, UINT *);
+    API(265, GdipGetHatchStyle, void *, int *);
+    API(287, GdipGetLineBlend, void *, float *, float *, int);
+    API(288, GdipGetLineBlendCount, void *, int *);
+    API(289, GdipGetLineColors, void *, void *);
+    API(290, GdipGetLineGammaCorrection, void *, BOOL *);
+    API(291, GdipGetLinePresetBlend, void *, UINT *, float *, int);
+    API(292, GdipGetLinePresetBlendCount, void *, int *);
+    API(293, GdipGetLineRect, void *, RectF *);
+    API(294, GdipGetLineRectI, void *, RectI *);
+    API(296, GdipGetLineTransform, void *, void *);
+    API(297, GdipGetLineWrapMode, void *, int *);
+    API(426, GdipMultiplyLineTransform, void *, const void *, int);
+    API(459, GdipResetLineTransform, void *);
+    API(468, GdipRotateLineTransform, void *, float, int);
+    API(479, GdipScaleLineTransform, void *, float, float, int);
+    API(517, GdipSetLineBlend, void *, const float *, const float *, int);
+    API(518, GdipSetLineColors, void *, UINT, UINT);
+    API(519, GdipSetLineGammaCorrection, void *, BOOL);
+    API(520, GdipSetLineLinearBlend, void *, float, float);
+    API(521, GdipSetLinePresetBlend, void *, const UINT *, const float *, int);
+    API(522, GdipSetLineSigmaBlend, void *, float, float);
+    API(523, GdipSetLineTransform, void *, const void *);
+    API(524, GdipSetLineWrapMode, void *, int);
+    API(593, GdipTranslateLineTransform, void *, float, float, int);
+    API(603, GdipWarpPath, void *, void *, const Pt *, int, float, float, float, float, int, float);
+    API(101, GdipCreateMatrix, void **);
+    API(300, GdipGetMatrixElements, void *, float *);
+    API(136, GdipDeleteMatrix, void *);
+    API(130, GdipDeleteBrush, void *);
+    API(73, GdipCreateBitmapFromScan0, int, int, int, int, void *, void **);
+    API(275, GdipGetImageGraphicsContext, void *, void **);
+    API(564, GdipSetRenderingOrigin, void *, int, int);
+    API(219, GdipFillRectangleI, void *, void *, int, int, int, int);
+    API(38, GdipBitmapGetPixel, void *, int, int, UINT *);
+    API(135, GdipDeleteGraphics, void *);
+    API(143, GdipDisposeImage, void *);
+    API(107, GdipCreatePath2, const Pt *, const BYTE *, int, int, void **);
+    API(330, GdipGetPathPoints, void *, Pt *, int);
+    API(137, GdipDeletePath, void *);
+    API(605, GdipWindingModeOutline, void *, void *, float);
+    API(356, GdipGetPointCount, void *, int *);
+    API(311, GdipGetPathFillMode, void *, int *);
+    API(332, GdipGetPathTypes, void *, BYTE *, int);
+
+    ULONG_PTR token = 0;
+    uint64_t input[3] = {1, 0, 0};
+    CHECK(!GdiplusStartup(&token, input, NULL));
+    const UINT black = 0xff000000, white = 0xffffffff, red = 0xffff0000;
+    void *line = NULL, *hatch = NULL, *matrix = NULL, *bmp = NULL, *graphics = NULL, *path = NULL;
+    const RectI ri = {0, 0, 8, 4};
+    const RectF rf = {0, 0, 8, 4};
+    RectI ir;
+    RectF fr;
+    const Pt a = {0, 0}, b = {8, 0};
+    const POINT p = {0, 0}, q = {8, 0};
+    int value = 0;
+    UINT color = 0;
+    CHECK(GdipCreateLineBrush(&a, &a, black, white, 0, &line) == 3);
+    CHECK(!GdipCreateLineBrush(&a, &b, black, white, 0, &line));
+    CHECK(!GdipGetLineRect(line, &fr) && fr.y == -4 && fr.w == 8);
+    CHECK(!GdipDeleteBrush(line));
+    CHECK(!GdipCreateLineBrushFromRect(&rf, black, white, 2, 0, &line));
+    CHECK(!GdipDeleteBrush(line));
+    CHECK(!GdipCreateLineBrushFromRectI(&ri, black, white, 1, 0, &line));
+    CHECK(!GdipGetLineRectI(line, &ir) && ir.h == 4);
+    CHECK(!GdipDeleteBrush(line));
+    CHECK(!GdipCreateLineBrushFromRectWithAngle(&rf, black, white, 90, TRUE, 1, &line));
+    CHECK(!GdipCreateMatrix(&matrix));
+    CHECK(!GdipGetLineTransform(line, matrix));
+    float m[6];
+    CHECK(!GdipGetMatrixElements(matrix, m) && m[1] == 0.5f && m[2] == -2);
+    CHECK(!GdipDeleteBrush(line));
+    CHECK(!GdipCreateLineBrushFromRectWithAngleI(&ri, black, white, -90, FALSE, 2, &line));
+    CHECK(!GdipGetLineTransform(line, matrix));
+    CHECK(!GdipGetMatrixElements(matrix, m) && m[1] == -0.5f && m[2] == 2);
+    CHECK(!GdipDeleteBrush(line));
+    CHECK(GdipCreateLineBrushI(&p, &q, black, white, 4, &line) == 2);
+    CHECK(!GdipCreateLineBrushI(&p, &q, black, white, 0, &line));
+    CHECK(!GdipSetLineTransform(line, matrix));
+    CHECK(!GdipMultiplyLineTransform(line, matrix, 1));
+    CHECK(!GdipDeleteMatrix(matrix));
+    CHECK(!GdipScaleLineTransform(line, 3.0f, 0.5f, 1));
+    CHECK(!GdipRotateLineTransform(line, 30, 0));
+    CHECK(!GdipTranslateLineTransform(line, 2.0f, 3.0f, 1));
+    CHECK(!GdipResetLineTransform(line));
+    CHECK(!GdipSetLineColors(line, red, white));
+    BYTE raw[10] = {0};
+    UINT read[3] = {0};
+    CHECK(!GdipGetLineColors(line, raw + 1));
+    memcpy(read, raw + 1, 8);
+    CHECK(read[0] == red && read[1] == white && !raw[0] && !raw[9]);
+    CHECK(!GdipSetLineWrapMode(line, 1) && GdipSetLineWrapMode(line, 4) == 2);
+    CHECK(!GdipGetLineWrapMode(line, &value) && value == 1);
+    CHECK(!GdipSetLineGammaCorrection(line, TRUE));
+    CHECK(!GdipGetLineGammaCorrection(line, &value) && value);
+    CHECK(!GdipSetLineGammaCorrection(line, FALSE));
+    CHECK(!GdipSetLineSigmaBlend(line, 0.5f, 0.75f));
+    CHECK(!GdipGetLineBlendCount(line, &value) && value == 33);
+    CHECK(!GdipSetLineLinearBlend(line, 0.25f, 0.5f));
+    float factors[3], positions[3];
+    CHECK(GdipGetLineBlend(line, factors, positions, 2) == 5);
+    CHECK(!GdipGetLineBlend(line, factors, positions, 3) && factors[1] == 0.5f && positions[1] == 0.25f);
+    const UINT colors[3] = {black, red, white};
+    const float ramp[3] = {0, 1, 0}, stops[3] = {0, 0.5f, 1};
+    CHECK(!GdipSetLineBlend(line, ramp, stops, 3));
+    CHECK(!GdipSetLinePresetBlend(line, colors, stops, 3));
+    CHECK(!GdipGetLinePresetBlendCount(line, &value) && value == 3);
+    CHECK(!GdipGetLinePresetBlend(line, read, positions, 3) && read[1] == red);
+    CHECK(GdipCreateHatchBrush(53, red, white, &hatch) == 2);
+    CHECK(!GdipCreateHatchBrush(1, red, white, &hatch));
+    CHECK(!GdipGetHatchStyle(hatch, &value) && value == 1);
+    CHECK(!GdipGetHatchForegroundColor(hatch, &color) && color == red);
+    CHECK(!GdipGetHatchBackgroundColor(hatch, &color) && color == white);
+    CHECK(!GdipCreateBitmapFromScan0(10, 4, 0, 0x26200a, NULL, &bmp));
+    CHECK(!GdipGetImageGraphicsContext(bmp, &graphics));
+    CHECK(!GdipSetRenderingOrigin(graphics, 2, 0));
+    CHECK(!GdipFillRectangleI(graphics, line, 0, 0, 10, 2));
+    CHECK(!GdipFillRectangleI(graphics, hatch, 0, 2, 10, 2));
+    CHECK(!GdipBitmapGetPixel(bmp, 0, 1, &color) && color == black);
+    CHECK(!GdipBitmapGetPixel(bmp, 2, 1, &color) && color == red);
+    CHECK(!GdipBitmapGetPixel(bmp, 4, 1, &color) && color == white);
+    CHECK(!GdipBitmapGetPixel(bmp, 2, 3, &color) && color == red);
+    CHECK(!GdipBitmapGetPixel(bmp, 0, 3, &color) && color == white);
+    CHECK(!GdipDeleteGraphics(graphics) && !GdipDisposeImage(bmp));
+    CHECK(!GdipDeleteBrush(hatch) && !GdipDeleteBrush(line));
+
+    const Pt original[3] = {{1, 2}, {2, 4}, {3, 6}};
+    const Pt dest[4] = {{0, 0}, {12, 0}, {0, 8}, {6, 8}};
+    const BYTE kinds[3] = {0, 1, 1};
+    Pt result[3];
+    CHECK(!GdipCreatePath2(original, kinds, 3, 0, &path));
+    CHECK(!GdipWarpPath(path, NULL, dest, 4, 1, 2, 2, 4, 1, 0.25f));
+    CHECK(!GdipGetPathPoints(path, result, 3));
+    CHECK(result[1].x == 4.5f && result[1].y == 4 && result[2].x == 6 && result[2].y == 8);
+    CHECK(!GdipDeletePath(path));
+    const Pt squares[8] = {{0, 0}, {10, 0}, {10, 10}, {0, 10}, {5, 0}, {15, 0}, {15, 10}, {5, 10}};
+    const BYTE closed[8] = {0, 1, 1, 0x81, 0, 1, 1, 0x81};
+    CHECK(!GdipCreatePath2(squares, closed, 8, 1, &path));
+    CHECK(!GdipWindingModeOutline(path, NULL, 0.25f));
+    int n_vertices = -1, fill_mode = 0;
+    CHECK(!GdipGetPathFillMode(path, &fill_mode) && fill_mode == 1);
+    CHECK(!GdipGetPointCount(path, &n_vertices) && n_vertices >= 4 && n_vertices <= 8);
+    Pt outline[8] = {0};
+    BYTE outline_types[8] = {0};
+    CHECK(!GdipGetPathPoints(path, outline, n_vertices));
+    CHECK(!GdipGetPathTypes(path, outline_types, n_vertices));
+    CHECK(outline_types[0] == 0 && outline_types[n_vertices - 1] == 0x81);
+    float double_area = 0.0f;
+    for (int i = 0; i < n_vertices; ++i) {
+        int j = (i + 1) % n_vertices;
+        CHECK(i == 0 || (outline_types[i] & 7) == 1);
+        double_area += outline[i].x * outline[j].y - outline[j].x * outline[i].y;
+    }
+    CHECK(double_area == 300 || double_area == -300);
+    CHECK(!GdipDeletePath(path));
+    GdiplusShutdown(token);
+    CHECK(FreeLibrary(lib));
+    puts("gdiplus_line_warp: OK");
+    puts("PASS gdiplus_line_warp");
+    return 0;
+}

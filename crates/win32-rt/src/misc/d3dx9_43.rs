@@ -6,28 +6,293 @@
 
 #![allow(non_camel_case_types, non_snake_case)]
 
+pub(super) mod adjacency;
+mod animation_controller;
+pub(crate) mod dxt;
+mod fill;
+pub use animation_controller::D3DXCreateAnimationController;
+// @exports D3DXCreateAnimationController
+mod filter;
+pub use filter::D3DXFilterTexture;
+// @exports D3DXFilterTexture
+mod frame;
+pub use frame::{
+    D3DXFrameAppendChild, D3DXFrameCalculateBoundingSphere, D3DXFrameDestroy, D3DXFrameFind,
+    D3DXFrameNumNamedMatrices, D3DXFrameRegisterNamedMatrices,
+};
+// @exports D3DXFrameAppendChild D3DXFrameCalculateBoundingSphere D3DXFrameDestroy
+// @exports D3DXFrameFind D3DXFrameNumNamedMatrices D3DXFrameRegisterNamedMatrices
 pub(crate) mod image;
+mod keyframes;
+use keyframes::create_keyframes;
+mod prt;
+mod requirements;
 pub(crate) mod math;
 mod mesh;
+mod gutter;
+mod xfile;
+pub use xfile::D3DXFileCreate;
+// @exports D3DXFileCreate
+mod xmesh;
+pub use xmesh::{
+    D3DXLoadMeshFromXA, D3DXLoadMeshFromXInMemory, D3DXLoadMeshFromXResource, D3DXLoadMeshFromXW,
+    D3DXLoadMeshFromXof, D3DXLoadPatchMeshFromXof, D3DXLoadSkinMeshFromXof,
+};
+// @exports D3DXLoadMeshFromXA D3DXLoadMeshFromXInMemory D3DXLoadMeshFromXResource D3DXLoadMeshFromXW
+// @exports D3DXLoadMeshFromXof D3DXLoadPatchMeshFromXof D3DXLoadSkinMeshFromXof
+mod xanimation;
+mod xhierarchy;
+pub use xhierarchy::{
+    D3DXLoadMeshHierarchyFromXA, D3DXLoadMeshHierarchyFromXInMemory, D3DXLoadMeshHierarchyFromXW,
+};
+// @exports D3DXLoadMeshHierarchyFromXA D3DXLoadMeshHierarchyFromXInMemory D3DXLoadMeshHierarchyFromXW
+mod mesh_cpu;
+pub use mesh_cpu::D3DXValidPatchMesh;
+// @exports D3DXValidPatchMesh
+mod mesh_clean;
+pub use mesh_clean::D3DXCleanMesh;
+// @exports D3DXCleanMesh
+mod mesh_parts;
+pub use mesh_parts::{D3DXConcatenateMeshes, D3DXSplitMesh};
+// @exports D3DXConcatenateMeshes D3DXSplitMesh
+pub(super) mod mesh_object;
+pub use mesh_object::{D3DXCreateMesh, D3DXCreateMeshFVF};
+// @exports D3DXCreateMesh D3DXCreateMeshFVF
+mod primitives;
+pub(crate) mod sh_high;
+pub(super) mod sh_project;
+pub use sh_project::D3DXSHProjectCubeMap;
+// @exports D3DXSHProjectCubeMap
+mod atlas_pack;
+use atlas_pack::pack;
+mod imt;
+pub use imt::{
+    D3DXComputeIMTFromPerTexelSignal, D3DXComputeIMTFromPerVertexSignal, D3DXComputeIMTFromTexture,
+};
+// @exports D3DXComputeIMTFromPerTexelSignal D3DXComputeIMTFromPerVertexSignal D3DXComputeIMTFromTexture
+use imt::compute_imt_from_signal;
+mod simplify;
+pub use simplify::D3DXSimplifyMesh;
+// @exports D3DXSimplifyMesh
+mod patch_object;
+pub use patch_object::{
+    D3DXCreateNPatchMesh, D3DXCreatePatchMesh,
+};
+// @exports D3DXCreateNPatchMesh D3DXCreatePatchMesh
+mod tessellate;
+use tessellate::tessellate_npatches;
+pub use tessellate::{
+    D3DXTessellateRectPatch, D3DXTessellateTriPatch,
+};
+// @exports D3DXTessellateRectPatch D3DXTessellateTriPatch
+mod tangent;
+pub use tangent::{
+    D3DXComputeTangent, D3DXComputeTangentFrame, D3DXComputeTangentFrameEx,
+};
+// @exports D3DXComputeTangent D3DXComputeTangentFrame D3DXComputeTangentFrameEx
+pub(super) mod normal_map;
+mod radiance;
+mod mesh_weld;
+pub use mesh_weld::D3DXWeldVertices;
+// @exports D3DXWeldVertices
+mod mesh_strip;
+pub use mesh_strip::{
+    D3DXConvertMeshSubsetToSingleStrip, D3DXConvertMeshSubsetToStrips,
+};
+// @exports D3DXConvertMeshSubsetToSingleStrip D3DXConvertMeshSubsetToStrips
+pub(super) mod skin;
+pub use skin::{D3DXCreateSkinInfo, D3DXCreateSkinInfoFVF, D3DXCreateSkinInfoFromBlendedMesh};
+// @exports D3DXCreateSkinInfo D3DXCreateSkinInfoFVF D3DXCreateSkinInfoFromBlendedMesh
+pub(super) mod surface_load;
+pub use surface_load::{
+    D3DXLoadSurfaceFromFileA, D3DXLoadSurfaceFromFileInMemory, D3DXLoadSurfaceFromFileW,
+    D3DXLoadSurfaceFromMemory, D3DXLoadSurfaceFromResourceA, D3DXLoadSurfaceFromResourceW,
+    D3DXLoadSurfaceFromSurface,
+};
+// @exports D3DXLoadSurfaceFromFileA D3DXLoadSurfaceFromFileInMemory D3DXLoadSurfaceFromFileW
+// @exports D3DXLoadSurfaceFromMemory D3DXLoadSurfaceFromResourceA D3DXLoadSurfaceFromResourceW
+// @exports D3DXLoadSurfaceFromSurface
+mod surface_save;
+pub use surface_save::{D3DXSaveSurfaceToFileInMemory, D3DXSaveTextureToFileInMemory};
+// @exports D3DXSaveSurfaceToFileInMemory D3DXSaveTextureToFileInMemory
+mod texture_load;
+pub use texture_load::{
+    D3DXCreateCubeTextureFromFileA, D3DXCreateCubeTextureFromFileExA,
+    D3DXCreateCubeTextureFromFileExW, D3DXCreateCubeTextureFromFileInMemory,
+    D3DXCreateCubeTextureFromFileInMemoryEx, D3DXCreateCubeTextureFromFileW,
+    D3DXCreateCubeTextureFromResourceA, D3DXCreateCubeTextureFromResourceExA,
+    D3DXCreateCubeTextureFromResourceExW, D3DXCreateCubeTextureFromResourceW,
+    D3DXCreateTextureFromFileA, D3DXCreateTextureFromFileExA, D3DXCreateTextureFromFileExW,
+    D3DXCreateTextureFromFileInMemory, D3DXCreateTextureFromFileInMemoryEx,
+    D3DXCreateTextureFromFileW, D3DXCreateTextureFromResourceA, D3DXCreateTextureFromResourceExA,
+    D3DXCreateTextureFromResourceExW, D3DXCreateTextureFromResourceW,
+    D3DXCreateVolumeTextureFromFileA, D3DXCreateVolumeTextureFromFileExA,
+    D3DXCreateVolumeTextureFromFileExW, D3DXCreateVolumeTextureFromFileInMemory,
+    D3DXCreateVolumeTextureFromFileInMemoryEx, D3DXCreateVolumeTextureFromFileW,
+    D3DXCreateVolumeTextureFromResourceA, D3DXCreateVolumeTextureFromResourceExA,
+    D3DXCreateVolumeTextureFromResourceExW, D3DXCreateVolumeTextureFromResourceW,
+};
+// @exports D3DXCreateCubeTextureFromFileA D3DXCreateCubeTextureFromFileExA D3DXCreateCubeTextureFromFileExW
+// @exports D3DXCreateCubeTextureFromFileInMemory D3DXCreateCubeTextureFromFileInMemoryEx
+// @exports D3DXCreateCubeTextureFromFileW D3DXCreateCubeTextureFromResourceA
+// @exports D3DXCreateCubeTextureFromResourceExA D3DXCreateCubeTextureFromResourceExW
+// @exports D3DXCreateCubeTextureFromResourceW D3DXCreateTextureFromFileA D3DXCreateTextureFromFileExA
+// @exports D3DXCreateTextureFromFileExW D3DXCreateTextureFromFileInMemory
+// @exports D3DXCreateTextureFromFileInMemoryEx D3DXCreateTextureFromFileW D3DXCreateTextureFromResourceA
+// @exports D3DXCreateTextureFromResourceExA D3DXCreateTextureFromResourceExW D3DXCreateTextureFromResourceW
+// @exports D3DXCreateVolumeTextureFromFileA D3DXCreateVolumeTextureFromFileExA
+// @exports D3DXCreateVolumeTextureFromFileExW D3DXCreateVolumeTextureFromFileInMemory
+// @exports D3DXCreateVolumeTextureFromFileInMemoryEx D3DXCreateVolumeTextureFromFileW
+// @exports D3DXCreateVolumeTextureFromResourceA D3DXCreateVolumeTextureFromResourceExA
+// @exports D3DXCreateVolumeTextureFromResourceExW D3DXCreateVolumeTextureFromResourceW
+pub(super) mod volume_load;
+pub use volume_load::{
+    D3DBOX, D3DXLoadVolumeFromFileA, D3DXLoadVolumeFromFileInMemory, D3DXLoadVolumeFromFileW,
+    D3DXLoadVolumeFromMemory, D3DXLoadVolumeFromResourceA, D3DXLoadVolumeFromResourceW,
+    D3DXLoadVolumeFromVolume, D3DXSaveVolumeToFileInMemory,
+};
+// @exports D3DXLoadVolumeFromFileA D3DXLoadVolumeFromFileInMemory D3DXLoadVolumeFromFileW
+// @exports D3DXLoadVolumeFromMemory D3DXLoadVolumeFromResourceA D3DXLoadVolumeFromResourceW
+// @exports D3DXLoadVolumeFromVolume D3DXSaveVolumeToFileInMemory
 pub(crate) mod shader;
 
 use crate::com::write_null_out;
 use crate::d3d12::blob;
 use crate::misc::d3d9::D3DVERTEXELEMENT9;
 use crate::types::{BOOL, FALSE, HRESULT, S_OK, TRUE};
-use image::{parse_image_info, read_resource_a, read_resource_w, read_win_file_a, read_win_file_w, D3DERR_INVALIDCALL, D3DXERR_INVALIDDATA, D3DXIMAGE_INFO};
+use image::{D3DERR_INVALIDCALL, D3DXIMAGE_INFO};
+use surface_load::{FileSource, Name};
 use math::{D3DVIEWPORT9, D3DXCOLOR, D3DXFLOAT16, D3DXMATRIX, D3DXPLANE, D3DXQUATERNION, D3DXVECTOR2, D3DXVECTOR3, D3DXVECTOR4};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static DEBUG_MUTE: AtomicBool = AtomicBool::new(false);
-static CPU_OPTIMIZATIONS: AtomicBool = AtomicBool::new(true);
 
 pub static ORDINALS: &[(u16, &str)] = &[];
+
+/// Check the entire guest array before a read or write. A null base is
+/// accepted only for a zero-length range. Callers may require stricter rules.
+pub(super) fn checked_range<T>(ptr: *const T, count: usize, write: bool) -> Result<(), HRESULT> {
+    let bytes = count
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or(D3DERR_INVALIDCALL)?;
+    if bytes != 0 && (ptr.is_null() || crate::kernel32::memory::inaccessible(ptr as usize, bytes, write).is_some()) {
+        return Err(D3DERR_INVALIDCALL);
+    }
+    Ok(())
+}
+
+/// Look up a method of a caller-owned COM object. No vtable or object
+/// references escape into the guest callback. The address must still be
+/// invoked through the Win64 dispatcher for the specific method signature.
+pub(super) unsafe fn checked_method(object: *mut c_void, slot: usize) -> Result<usize, HRESULT> {
+    use crate::kernel32::memory::inaccessible;
+    use std::mem::size_of;
+    if object.is_null() || inaccessible(object as usize, size_of::<usize>(), false).is_some() {
+        return Err(D3DERR_INVALIDCALL);
+    }
+    let table = object.cast::<*const usize>().read_unaligned();
+    let bytes = slot.checked_add(1)
+        .and_then(|n| n.checked_mul(size_of::<usize>()))
+        .ok_or(D3DERR_INVALIDCALL)?;
+    if table.is_null() || inaccessible(table as usize, bytes, false).is_some() {
+        return Err(D3DERR_INVALIDCALL);
+    }
+    let entry = table.add(slot).read_unaligned();
+    if entry == 0 || inaccessible(entry, 1, false).is_some() || crate::is_unregistered_host_text(entry) {
+        return Err(D3DERR_INVALIDCALL);
+    }
+    Ok(entry)
+}
 
 // ============================================================================
 // Float-Bridged Exports (Win64 XMM ABI exact on aarch64)
 // ============================================================================
+
+unsafe extern "win64" fn d3dx_compute_normal_map_impl(
+    dst: *mut c_void,
+    src: *mut c_void,
+    palette: *const [u8; 4],
+    flags: u32,
+    channel: u32,
+    amplitude: f32,
+) -> HRESULT {
+    normal_map::compute(dst, src, palette, flags, channel, amplitude)
+}
+crate::win64_bridge!(fn d3dx_compute_normal_map_impl(*mut c_void, *mut c_void, *const [u8; 4], u32, u32, f32) -> HRESULT);
+
+unsafe extern "win64" fn d3dx_create_texture_gutter_helper_impl(
+    width: u32,
+    height: u32,
+    mesh: *mut c_void,
+    gutter_size: f32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    gutter::create(width, height, mesh, gutter_size, out)
+}
+crate::win64_bridge!(fn d3dx_create_texture_gutter_helper_impl(u32, u32, *mut c_void, f32, *mut *mut c_void) -> HRESULT);
+
+unsafe extern "win64" fn d3dx_create_box_impl(
+    device: *mut c_void,
+    width: f32,
+    height: f32,
+    depth: f32,
+    out: *mut *mut c_void,
+    adjacency: *mut *mut c_void,
+) -> HRESULT {
+    primitives::create_box(device, width, height, depth, out, adjacency)
+}
+crate::win64_bridge!(fn d3dx_create_box_impl(*mut c_void, f32, f32, f32, *mut *mut c_void, *mut *mut c_void) -> HRESULT);
+
+unsafe extern "win64" fn d3dx_create_cylinder_impl(
+    device: *mut c_void,
+    radius1: f32,
+    radius2: f32,
+    length: f32,
+    slices: u32,
+    stacks: u32,
+    out: *mut *mut c_void,
+    adjacency: *mut *mut c_void,
+) -> HRESULT {
+    primitives::create_cylinder(device, radius1, radius2, length, slices, stacks, out, adjacency)
+}
+crate::win64_bridge!(fn d3dx_create_cylinder_impl(*mut c_void, f32, f32, f32, u32, u32, *mut *mut c_void, *mut *mut c_void) -> HRESULT);
+
+unsafe extern "win64" fn d3dx_create_polygon_impl(
+    device: *mut c_void,
+    length: f32,
+    sides: u32,
+    out: *mut *mut c_void,
+    adjacency: *mut *mut c_void,
+) -> HRESULT {
+    primitives::create_polygon(device, length, sides, out, adjacency)
+}
+crate::win64_bridge!(fn d3dx_create_polygon_impl(*mut c_void, f32, u32, *mut *mut c_void, *mut *mut c_void) -> HRESULT);
+
+unsafe extern "win64" fn d3dx_create_sphere_impl(
+    device: *mut c_void,
+    radius: f32,
+    slices: u32,
+    stacks: u32,
+    out: *mut *mut c_void,
+    adjacency: *mut *mut c_void,
+) -> HRESULT {
+    primitives::create_sphere(device, radius, slices, stacks, out, adjacency)
+}
+crate::win64_bridge!(fn d3dx_create_sphere_impl(*mut c_void, f32, u32, u32, *mut *mut c_void, *mut *mut c_void) -> HRESULT);
+
+unsafe extern "win64" fn d3dx_create_torus_impl(
+    device: *mut c_void,
+    inner: f32,
+    outer: f32,
+    sides: u32,
+    rings: u32,
+    out: *mut *mut c_void,
+    adjacency: *mut *mut c_void,
+) -> HRESULT {
+    primitives::create_torus(device, inner, outer, sides, rings, out, adjacency)
+}
+crate::win64_bridge!(fn d3dx_create_torus_impl(*mut c_void, f32, f32, u32, u32, *mut *mut c_void, *mut *mut c_void) -> HRESULT);
 
 unsafe extern "win64" fn d3dx_color_adjust_contrast_impl(
     out: *mut D3DXCOLOR,
@@ -552,6 +817,17 @@ unsafe extern "win64" fn d3dx_sphere_bound_probe_impl(
 crate::win64_bridge!(fn d3dx_sphere_bound_probe_impl(*const D3DXVECTOR3, f32, *const D3DXVECTOR3, *const D3DXVECTOR3) -> BOOL);
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "D3DXComputeIMTFromSignal", ptr: crate::Ptr(crate::bridge_entry!(compute_imt_from_signal)) },
+    crate::Export { name: "D3DXComputeNormalMap", ptr: crate::Ptr(crate::bridge_entry!(d3dx_compute_normal_map_impl)) },
+    crate::Export { name: "D3DXTessellateNPatches", ptr: crate::Ptr(crate::bridge_entry!(tessellate_npatches)) },
+    crate::Export { name: "D3DXCreateTextureGutterHelper", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_texture_gutter_helper_impl)) },
+    crate::Export { name: "D3DXUVAtlasPack", ptr: crate::Ptr(crate::bridge_entry!(pack)) },
+    crate::Export { name: "D3DXCreateBox", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_box_impl)) },
+    crate::Export { name: "D3DXCreateCylinder", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_cylinder_impl)) },
+    crate::Export { name: "D3DXCreatePolygon", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_polygon_impl)) },
+    crate::Export { name: "D3DXCreateSphere", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_sphere_impl)) },
+    crate::Export { name: "D3DXCreateTorus", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_torus_impl)) },
+    crate::Export { name: "D3DXCreateKeyframedAnimationSet", ptr: crate::Ptr(crate::bridge_entry!(create_keyframes)) },
     crate::Export { name: "D3DXColorAdjustContrast", ptr: crate::Ptr(crate::bridge_entry!(d3dx_color_adjust_contrast_impl)) },
     crate::Export { name: "D3DXColorAdjustSaturation", ptr: crate::Ptr(crate::bridge_entry!(d3dx_color_adjust_saturation_impl)) },
     crate::Export { name: "D3DXFresnelTerm", ptr: crate::Ptr(crate::bridge_entry!(d3dx_fresnel_term_impl)) },
@@ -1105,6 +1381,22 @@ pub unsafe extern "win64" fn D3DXSHMultiply4(
     math::sh_multiply4(out, a, b)
 }
 
+pub unsafe extern "win64" fn D3DXSHMultiply5(
+    out: *mut f32,
+    a: *const f32,
+    b: *const f32,
+) -> *mut f32 {
+    sh_high::sh_multiply5(out, a, b)
+}
+
+pub unsafe extern "win64" fn D3DXSHMultiply6(
+    out: *mut f32,
+    a: *const f32,
+    b: *const f32,
+) -> *mut f32 {
+    sh_high::sh_multiply6(out, a, b)
+}
+
 pub unsafe extern "win64" fn D3DXSHRotate(
     out: *mut f32,
     order: u32,
@@ -1172,6 +1464,219 @@ pub unsafe extern "win64" fn D3DXFVFFromDeclarator(
     mesh::to_fvf(decl, fvf)
 }
 
+pub unsafe extern "win64" fn D3DXFillTexture(
+    texture: *mut c_void,
+    function: *const c_void,
+    data: *mut c_void,
+) -> HRESULT {
+    fill::fill_texture(texture, function, data)
+}
+
+pub unsafe extern "win64" fn D3DXFillCubeTexture(
+    texture: *mut c_void,
+    function: *const c_void,
+    data: *mut c_void,
+) -> HRESULT {
+    fill::fill_cube(texture, function, data)
+}
+
+pub unsafe extern "win64" fn D3DXFillVolumeTexture(
+    texture: *mut c_void,
+    function: *const c_void,
+    data: *mut c_void,
+) -> HRESULT {
+    fill::fill_volume(texture, function, data)
+}
+
+pub unsafe extern "win64" fn D3DXGetDriverLevel(device: *mut c_void) -> u32 {
+    requirements::driver_level(device)
+}
+
+pub unsafe extern "win64" fn D3DXCheckTextureRequirements(
+    device: *mut c_void,
+    width: *mut u32,
+    height: *mut u32,
+    levels: *mut u32,
+    usage: u32,
+    format: *mut u32,
+    pool: u32,
+) -> HRESULT {
+    requirements::check_texture(device, width, height, levels, usage, format, pool)
+}
+
+pub unsafe extern "win64" fn D3DXCheckCubeTextureRequirements(
+    device: *mut c_void,
+    size: *mut u32,
+    levels: *mut u32,
+    usage: u32,
+    format: *mut u32,
+    pool: u32,
+) -> HRESULT {
+    requirements::check_cube(device, size, levels, usage, format, pool)
+}
+
+pub unsafe extern "win64" fn D3DXCheckVolumeTextureRequirements(
+    device: *mut c_void,
+    width: *mut u32,
+    height: *mut u32,
+    depth: *mut u32,
+    levels: *mut u32,
+    usage: u32,
+    format: *mut u32,
+    pool: u32,
+) -> HRESULT {
+    requirements::check_volume(device, width, height, depth, levels, usage, format, pool)
+}
+
+pub unsafe extern "win64" fn D3DXCreateTexture(
+    device: *mut c_void,
+    width: u32,
+    height: u32,
+    levels: u32,
+    usage: u32,
+    format: u32,
+    pool: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    requirements::create_texture(device, width, height, levels, usage, format, pool, out)
+}
+
+pub unsafe extern "win64" fn D3DXCreateCubeTexture(
+    device: *mut c_void,
+    size: u32,
+    levels: u32,
+    usage: u32,
+    format: u32,
+    pool: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    requirements::create_cube(device, size, levels, usage, format, pool, out)
+}
+
+pub unsafe extern "win64" fn D3DXCreateVolumeTexture(
+    device: *mut c_void,
+    width: u32,
+    height: u32,
+    depth: u32,
+    levels: u32,
+    usage: u32,
+    format: u32,
+    pool: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    requirements::create_volume(device, width, height, depth, levels, usage, format, pool, out)
+}
+
+pub unsafe extern "win64" fn D3DXCreatePRTBuffer(
+    samples: u32,
+    coefficients: u32,
+    channels: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    prt::create_buffer(samples, coefficients, channels, out)
+}
+
+pub unsafe extern "win64" fn D3DXCreatePRTBufferTex(
+    width: u32,
+    height: u32,
+    coefficients: u32,
+    channels: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    prt::create_buffer_tex(width, height, coefficients, channels, out)
+}
+
+pub unsafe extern "win64" fn D3DXValidMesh(
+    mesh: *mut c_void,
+    adjacency: *const u32,
+    errors: *mut *mut c_void,
+) -> HRESULT {
+    mesh_cpu::valid_mesh(mesh, adjacency, errors)
+}
+
+pub unsafe extern "win64" fn D3DXComputeNormals(
+    mesh: *mut c_void,
+    adjacency: *const u32,
+) -> HRESULT {
+    mesh_cpu::compute_normals(mesh, adjacency)
+}
+
+pub unsafe extern "win64" fn D3DXIntersect(
+    mesh: *mut c_void,
+    position: *const D3DXVECTOR3,
+    direction: *const D3DXVECTOR3,
+    hit: *mut BOOL,
+    face: *mut u32,
+    u: *mut f32,
+    v: *mut f32,
+    distance: *mut f32,
+    all_hits: *mut *mut c_void,
+    count: *mut u32,
+) -> HRESULT {
+    mesh_cpu::intersect(mesh, None, position, direction, hit, face, u, v, distance, all_hits, count)
+}
+
+pub unsafe extern "win64" fn D3DXIntersectSubset(
+    mesh: *mut c_void,
+    attribute_id: u32,
+    position: *const D3DXVECTOR3,
+    direction: *const D3DXVECTOR3,
+    hit: *mut BOOL,
+    face: *mut u32,
+    u: *mut f32,
+    v: *mut f32,
+    distance: *mut f32,
+    all_hits: *mut *mut c_void,
+    count: *mut u32,
+) -> HRESULT {
+    mesh_cpu::intersect(
+        mesh, Some(attribute_id), position, direction, hit, face, u, v, distance, all_hits, count,
+    )
+}
+
+pub unsafe extern "win64" fn D3DXOptimizeFaces(
+    indices: *const c_void,
+    face_count: u32,
+    vertex_count: u32,
+    indices32: BOOL,
+    remap: *mut u32,
+) -> HRESULT {
+    mesh_cpu::optimize_faces(indices, face_count, vertex_count, indices32, remap)
+}
+
+pub unsafe extern "win64" fn D3DXOptimizeVertices(
+    indices: *const c_void,
+    face_count: u32,
+    vertex_count: u32,
+    indices32: BOOL,
+    remap: *mut u32,
+) -> HRESULT {
+    mesh_cpu::optimize_vertices(indices, face_count, vertex_count, indices32, remap)
+}
+
+pub unsafe extern "win64" fn D3DXGenerateOutputDecl(
+    out: *mut D3DVERTEXELEMENT9,
+    input: *const D3DVERTEXELEMENT9,
+) -> HRESULT {
+    mesh_cpu::generate_output_decl(out, input)
+}
+
+pub unsafe extern "win64" fn D3DXRectPatchSize(
+    segments: *const f32,
+    triangles: *mut u32,
+    vertices: *mut u32,
+) -> HRESULT {
+    mesh_cpu::rect_patch_size(segments, triangles, vertices)
+}
+
+pub unsafe extern "win64" fn D3DXTriPatchSize(
+    segments: *const f32,
+    triangles: *mut u32,
+    vertices: *mut u32,
+) -> HRESULT {
+    mesh_cpu::tri_patch_size(segments, triangles, vertices)
+}
+
 pub unsafe extern "win64" fn D3DXGetFVFVertexSize(fvf: u32) -> u32 {
     mesh::fvf_size(fvf)
 }
@@ -1204,11 +1709,6 @@ pub unsafe extern "win64" fn D3DXDebugMute(mute: BOOL) -> BOOL {
     if prev { TRUE } else { FALSE }
 }
 
-pub unsafe extern "win64" fn D3DXCpuOptimizations(enable: BOOL) -> BOOL {
-    let prev = CPU_OPTIMIZATIONS.swap(enable != 0, Ordering::Relaxed);
-    if prev { TRUE } else { FALSE }
-}
-
 pub unsafe extern "win64" fn D3DXCreateBuffer(
     num_bytes: u32,
     out_buf: *mut *mut c_void,
@@ -1238,43 +1738,21 @@ pub unsafe extern "win64" fn D3DXGetImageInfoFromFileInMemory(
     data_size: u32,
     info: *mut D3DXIMAGE_INFO,
 ) -> HRESULT {
-    if data.is_null() || data_size == 0 || info.is_null() {
-        return D3DERR_INVALIDCALL;
-    }
-    let slice = std::slice::from_raw_parts(data as *const u8, data_size as usize);
-    match parse_image_info(slice).and_then(|p| p.to_d3dx9()) {
-        Ok(i) => {
-            info.write_unaligned(i);
-            S_OK
-        }
-        Err(hr) => hr,
-    }
+    surface_load::image_info(FileSource::Memory(data, data_size), info)
 }
 
 pub unsafe extern "win64" fn D3DXGetImageInfoFromFileA(
     filename: *const u8,
     info: *mut D3DXIMAGE_INFO,
 ) -> HRESULT {
-    if filename.is_null() || info.is_null() {
-        return D3DERR_INVALIDCALL;
-    }
-    let Ok(bytes) = read_win_file_a(filename) else {
-        return D3DXERR_INVALIDDATA;
-    };
-    D3DXGetImageInfoFromFileInMemory(bytes.as_ptr() as *const c_void, bytes.len() as u32, info)
+    surface_load::image_info(FileSource::File(Name::Ansi(filename)), info)
 }
 
 pub unsafe extern "win64" fn D3DXGetImageInfoFromFileW(
     filename: *const u16,
     info: *mut D3DXIMAGE_INFO,
 ) -> HRESULT {
-    if filename.is_null() || info.is_null() {
-        return D3DERR_INVALIDCALL;
-    }
-    let Ok(bytes) = read_win_file_w(filename) else {
-        return D3DXERR_INVALIDDATA;
-    };
-    D3DXGetImageInfoFromFileInMemory(bytes.as_ptr() as *const c_void, bytes.len() as u32, info)
+    surface_load::image_info(FileSource::File(Name::Wide(filename)), info)
 }
 
 pub unsafe extern "win64" fn D3DXGetImageInfoFromResourceA(
@@ -1282,13 +1760,7 @@ pub unsafe extern "win64" fn D3DXGetImageInfoFromResourceA(
     resource: *const u8,
     info: *mut D3DXIMAGE_INFO,
 ) -> HRESULT {
-    if info.is_null() {
-        return D3DERR_INVALIDCALL;
-    }
-    let Ok(bytes) = read_resource_a(module, resource) else {
-        return D3DXERR_INVALIDDATA;
-    };
-    D3DXGetImageInfoFromFileInMemory(bytes.as_ptr() as *const c_void, bytes.len() as u32, info)
+    surface_load::image_info(FileSource::Resource(module, Name::Ansi(resource)), info)
 }
 
 pub unsafe extern "win64" fn D3DXGetImageInfoFromResourceW(
@@ -1296,13 +1768,7 @@ pub unsafe extern "win64" fn D3DXGetImageInfoFromResourceW(
     resource: *const u16,
     info: *mut D3DXIMAGE_INFO,
 ) -> HRESULT {
-    if info.is_null() {
-        return D3DERR_INVALIDCALL;
-    }
-    let Ok(bytes) = read_resource_w(module, resource) else {
-        return D3DXERR_INVALIDDATA;
-    };
-    D3DXGetImageInfoFromFileInMemory(bytes.as_ptr() as *const c_void, bytes.len() as u32, info)
+    surface_load::image_info(FileSource::Resource(module, Name::Wide(resource)), info)
 }
 
 // ============================================================================
@@ -2202,6 +2668,44 @@ mod tests {
             "D3DXGetFVFVertexSize",
             "D3DXGetDeclLength",
             "D3DXGetDeclVertexSize",
+            "D3DXComputeNormals",
+            "D3DXValidMesh",
+            "D3DXValidPatchMesh",
+            "D3DXFillTexture",
+            "D3DXFillCubeTexture",
+            "D3DXFillVolumeTexture",
+            "D3DXCreateAnimationController",
+            "D3DXComputeNormalMap",
+            "D3DXCreateBox",
+            "D3DXCreateCylinder",
+            "D3DXCreatePolygon",
+            "D3DXCreateSphere",
+            "D3DXCreateTorus",
+            "D3DXGetDriverLevel",
+            "D3DXCheckTextureRequirements",
+            "D3DXCheckCubeTextureRequirements",
+            "D3DXCheckVolumeTextureRequirements",
+            "D3DXCreateTexture",
+            "D3DXCreateCubeTexture",
+            "D3DXCreateVolumeTexture",
+            "D3DXCreatePRTBuffer",
+            "D3DXCreatePRTBufferTex",
+            "D3DXCreateKeyframedAnimationSet",
+            "D3DXIntersect",
+            "D3DXIntersectSubset",
+            "D3DXOptimizeFaces",
+            "D3DXOptimizeVertices",
+            "D3DXGenerateOutputDecl",
+            "D3DXRectPatchSize",
+            "D3DXTriPatchSize",
+            "D3DXFrameAppendChild",
+            "D3DXFrameCalculateBoundingSphere",
+            "D3DXFrameDestroy",
+            "D3DXFrameFind",
+            "D3DXFrameNumNamedMatrices",
+            "D3DXFrameRegisterNamedMatrices",
+            "D3DXSHMultiply5",
+            "D3DXSHMultiply6",
             "D3DXCheckVersion",
             "D3DXCreateBuffer",
             "D3DXCompileShader",

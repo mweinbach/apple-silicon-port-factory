@@ -10,13 +10,26 @@
 mod asn1;
 mod chain;
 mod decode;
+mod distribution;
+mod format;
+mod headers;
+mod oid;
 mod pkcs;
+mod provider;
+mod rdn;
+mod sip;
 mod store;
 
 use crate::types::*;
+use store::lists::{self, Kind as ListKind};
+use store::serialize::{self, Kind as ElementKind};
 use std::ffi::c_void;
 use std::sync::Arc;
 
+pub(super) use sip::message::sip_with_image;
+// The built-in read-only PE SIP provider is shared with WinTrust.
+// @exports CryptSIPCreateIndirectData
+pub use super::wintrust::CryptSIPCreateIndirectData;
 pub(crate) use asn1::{cert_eku_oids, dpapi_protect_bytes, dpapi_unprotect_bytes};
 pub(crate) use chain::{
     check_chain_revocation_error, verify_cert_signed_by_der, verify_peer_chain_error,
@@ -35,7 +48,19 @@ pub(crate) use store::{
     register_peer_cert_chain, store_certs_der, PeerCertVerifyResult,
 };
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+// Wine 12.0-rc2 dlls/crypt32/crypt32.spec explicitly forwards both U
+// names to Unicode functions. include/winbase.h types the seventh CreateFileW
+// argument as HANDLE (pointer-sized on Win64), as in the Crypt32 declaration.
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "CreateFileU",
+        ptr: crate::Ptr(crate::kernel32::file::CreateFileW as *const ()),
+    },
+    crate::Export {
+        name: "CryptAcquireContextU",
+        ptr: crate::Ptr(crate::advapi32::CryptAcquireContextW as *const ()),
+    },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 #[allow(dead_code)]
@@ -105,6 +130,35 @@ pub unsafe extern "win64" fn CryptImportPublicKeyInfoEx2(
 // Certificate Contexts & Stores
 // ---------------------------------------------------------------------------
 
+// Wine 12.0-rc2 dlls/crypt32/cert.c, Copyright 2004-2006 Juan Lang,
+// LGPL-2.1-or-later. Only the default copy-and-decode creation mode is supported.
+pub unsafe extern "win64" fn CertCreateContext(
+    kind: u32,
+    encoding: u32,
+    encoded: *const u8,
+    len: u32,
+    flags: u32,
+    parameters: *const c_void,
+) -> *mut c_void {
+    if flags != 0 || !parameters.is_null() {
+        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+        return std::ptr::null_mut();
+    }
+    if !guest_readable(encoded, len as usize) {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    match kind {
+        1 => CertCreateCertificateContext(encoding, encoded, len),
+        2 => CertCreateCRLContext(encoding, encoded, len),
+        3 => CertCreateCTLContext(encoding, encoded, len),
+        _ => {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 pub unsafe extern "win64" fn CertCreateCertificateContext(
     dw_cert_encoding_type: u32,
     pb_cert_encoded: *const u8,
@@ -135,6 +189,24 @@ pub unsafe extern "win64" fn CertOpenStore(
     store::cert_open_store_with_flags_impl(lpsz_store_provider, dw_flags, pv_para)
 }
 
+pub unsafe extern "win64" fn CertEnumSystemStore(
+    flags: u32,
+    location: *mut c_void,
+    argument: *mut c_void,
+    callback: usize,
+) -> BOOL {
+    headers::stores(flags, location, argument, callback)
+}
+
+pub unsafe extern "win64" fn CertEnumPhysicalStore(
+    name: *const c_void,
+    flags: u32,
+    argument: *mut c_void,
+    callback: usize,
+) -> BOOL {
+    headers::physical(name, flags, argument, callback)
+}
+
 pub unsafe extern "win64" fn CertOpenSystemStoreA(
     _h_prov: usize,
     sz_subsystem_protocol: LPCSTR,
@@ -155,6 +227,24 @@ pub unsafe extern "win64" fn CertDeleteCertificateFromStore(p_cert_context: *mut
 
 pub unsafe extern "win64" fn CertDuplicateStore(store_h: *mut c_void) -> *mut c_void {
     store::cert_duplicate_store_impl(store_h)
+}
+
+pub unsafe extern "win64" fn I_CertUpdateStore(
+    target: *mut c_void,
+    source: *mut c_void,
+    _unknown0: u32,
+    _unknown1: u32,
+) -> BOOL {
+    store::control::update(target, source)
+}
+
+pub unsafe extern "win64" fn CertControlStore(
+    store: *mut c_void,
+    flags: u32,
+    control: u32,
+    arg: *const c_void,
+) -> BOOL {
+    store::control::control(store, flags, control, arg)
 }
 
 pub unsafe extern "win64" fn CertCloseStore(store_h: *mut c_void, _flags: u32) -> BOOL {
@@ -198,6 +288,15 @@ pub unsafe extern "win64" fn CertAddCertificateContextToStore(
     )
 }
 
+pub unsafe extern "win64" fn CertAddCertificateLinkToStore(
+    h_cert_store: *mut c_void,
+    p_cert_context: *const c_void,
+    dw_add_disposition: u32,
+    pp_store_context: *mut *mut c_void,
+) -> BOOL {
+    store::links::add_link(h_cert_store, p_cert_context, dw_add_disposition, pp_store_context)
+}
+
 pub unsafe extern "win64" fn CertAddEncodedCertificateToStore(
     h_cert_store: *mut c_void,
     dw_cert_encoding_type: u32,
@@ -214,6 +313,59 @@ pub unsafe extern "win64" fn CertAddEncodedCertificateToStore(
         dw_add_disposition,
         pp_cert_context,
     )
+}
+
+pub unsafe extern "win64" fn CertSerializeCertificateStoreElement(
+    context: *const c_void,
+    _flags: u32,
+    output: *mut u8,
+    size: *mut u32,
+) -> BOOL {
+    serialize::element(ElementKind::Certificate, context, output, size)
+}
+
+pub unsafe extern "win64" fn CertSerializeCRLStoreElement(
+    context: *const c_void,
+    _flags: u32,
+    output: *mut u8,
+    size: *mut u32,
+) -> BOOL {
+    serialize::element(ElementKind::Crl, context, output, size)
+}
+
+pub unsafe extern "win64" fn CertSerializeCTLStoreElement(
+    context: *const c_void,
+    _flags: u32,
+    output: *mut u8,
+    size: *mut u32,
+) -> BOOL {
+    serialize::element(ElementKind::Ctl, context, output, size)
+}
+
+pub unsafe extern "win64" fn CertAddSerializedElementToStore(
+    store: *mut c_void,
+    bytes: *const u8,
+    len: u32,
+    disposition: u32,
+    flags: u32,
+    context_types: u32,
+    content_type: *mut u32,
+    context: *mut *mut c_void,
+) -> BOOL {
+    serialize::add_element(
+        store, bytes, len, disposition, flags, context_types, content_type, context,
+    )
+}
+
+pub unsafe extern "win64" fn CertSaveStore(
+    store: *mut c_void,
+    encoding: u32,
+    format: u32,
+    destination: u32,
+    target: *mut c_void,
+    flags: u32,
+) -> BOOL {
+    serialize::save(store, encoding, format, destination, target, flags)
 }
 
 pub unsafe extern "win64" fn CertEnumCertificatesInStore(
@@ -295,15 +447,12 @@ pub unsafe extern "win64" fn CryptEncodeObject(
     output: *mut u8,
     size: *mut u32,
 ) -> BOOL {
-    CryptEncodeObjectEx(
-        encoding,
-        object_type,
-        info,
-        0,
-        std::ptr::null(),
-        output.cast(),
-        size,
-    )
+    if let Some(result) = oid::encode(
+        false, encoding, object_type, info, 0, std::ptr::null(), output.cast(), size,
+    ) {
+        return result;
+    }
+    asn1::crypt_encode_object_ex_impl(encoding, object_type, info, 0, output.cast(), size)
 }
 
 pub unsafe extern "win64" fn CertAlgIdToOID(id: u32) -> LPCSTR {
@@ -328,6 +477,12 @@ pub unsafe extern "win64" fn CertOIDToAlgId(oid: LPCSTR) -> u32 {
     } else {
         std::ptr::addr_of!((*info).dw_value).read_unaligned()
     }
+}
+
+/// WinTrust's usage list borrows the same process-lifetime descriptors as
+/// CryptEnumOIDInfo(CRYPT_ENHKEY_USAGE_OID_GROUP_ID).
+pub(super) fn known_usage_oids() -> impl Iterator<Item = *const c_void> {
+    decode::oid_info_group(7).map(|info| info.cast())
 }
 
 pub unsafe extern "win64" fn CryptEnumOIDInfo(
@@ -596,15 +751,37 @@ pub unsafe extern "win64" fn CryptHashToBeSigned(
     )
 }
 
+pub unsafe extern "win64" fn CryptFormatObject(
+    encoding: u32,
+    format_type: u32,
+    format_flags: u32,
+    format: *mut c_void,
+    object_type: LPCSTR,
+    encoded: *const u8,
+    length: u32,
+    output: *mut c_void,
+    size: *mut u32,
+) -> BOOL {
+    format::object(
+        encoding, format_type, format_flags, format, object_type, encoded, length, output, size,
+    )
+}
+
 pub unsafe extern "win64" fn CryptEncodeObjectEx(
     dw_cert_encoding_type: u32,
     lpsz_struct_type: *const u8,
     pv_struct_info: *const c_void,
     dw_flags: u32,
-    _p_encode_para: *const c_void,
+    p_encode_para: *const c_void,
     pv_encoded: *mut c_void,
     pcb_encoded: *mut u32,
 ) -> BOOL {
+    if let Some(result) = oid::encode(
+        true, dw_cert_encoding_type, lpsz_struct_type, pv_struct_info, dw_flags,
+        p_encode_para, pv_encoded, pcb_encoded,
+    ) {
+        return result;
+    }
     asn1::crypt_encode_object_ex_impl(
         dw_cert_encoding_type,
         lpsz_struct_type,
@@ -655,6 +832,104 @@ pub unsafe extern "win64" fn CryptDecodeObjectEx(
         pv_struct_info,
         pcb_struct_info,
     )
+}
+
+// Wine 12.0-rc2 dlls/crypt32/{oid.c,crypt32.rc}, Copyright 2002 Mike
+// McCormack for CodeWeavers, 2005-2006 Juan Lang and 2018 Dmitry Timoshkov,
+// LGPL-2.1-or-later. The English resources have process lifetime.
+pub unsafe extern "win64" fn CryptFindLocalizedName(name: LPCWSTR) -> LPCWSTR {
+    const NAMES: [(&str, &str); 6] = [
+        ("ROOT", "Trusted Root Certification Authorities"),
+        ("MY", "Personal"),
+        ("CA", "Intermediate Certification Authorities"),
+        ("ADDRESSBOOK", "Other People"),
+        ("TrustedPublisher", "Trusted Publishers"),
+        ("Disallowed", "Untrusted Certificates"),
+    ];
+    static LABELS: std::sync::LazyLock<[Vec<u16>; NAMES.len()]> =
+        std::sync::LazyLock::new(|| NAMES.map(|(_, text)| crate::strings::to_wide_z(text)));
+    for (i, (key, _)) in NAMES.iter().enumerate() {
+        if oid::wide_matches(name, key.as_bytes()) {
+            return LABELS[i].as_ptr();
+        }
+    }
+    std::ptr::null()
+}
+
+pub unsafe extern "win64" fn CryptInitOIDFunctionSet(name: LPCSTR, _flags: u32) -> *mut c_void {
+    oid::init(name)
+}
+
+pub unsafe extern "win64" fn CryptEnumOIDFunction(
+    encoding: u32,
+    name: LPCSTR,
+    key: LPCSTR,
+    flags: u32,
+    argument: *mut c_void,
+    callback: usize,
+) -> BOOL {
+    oid::enumerate(encoding, name, key, flags, argument, callback)
+}
+
+pub unsafe extern "win64" fn CryptInstallOIDFunctionAddress(
+    _module: *mut c_void,
+    encoding: u32,
+    name: LPCSTR,
+    count: u32,
+    entries: *const c_void,
+    flags: u32,
+) -> BOOL {
+    oid::install(encoding, name, count, entries, flags)
+}
+
+pub unsafe extern "win64" fn CryptGetDefaultOIDDllList(
+    set: *mut c_void,
+    encoding: u32,
+    output: LPWSTR,
+    size: *mut u32,
+) -> BOOL {
+    oid::defaults::list(set, encoding, output, size)
+}
+
+pub unsafe extern "win64" fn CryptGetDefaultOIDFunctionAddress(
+    set: *mut c_void,
+    encoding: u32,
+    dll: LPCWSTR,
+    flags: u32,
+    function: *mut *mut c_void,
+    reference: *mut *mut c_void,
+) -> BOOL {
+    oid::defaults::address(set, encoding, dll, flags, function, reference)
+}
+
+pub unsafe extern "win64" fn CryptGetOIDFunctionAddress(
+    set: *mut c_void,
+    encoding: u32,
+    key: LPCSTR,
+    flags: u32,
+    function: *mut *mut c_void,
+    reference: *mut *mut c_void,
+) -> BOOL {
+    oid::address(set, encoding, key, flags, function, reference)
+}
+
+pub unsafe extern "win64" fn CryptFreeOIDFunctionAddress(
+    reference: *mut c_void,
+    flags: u32,
+) -> BOOL {
+    oid::release(reference, flags)
+}
+
+pub unsafe extern "win64" fn CryptGetOIDFunctionValue(
+    encoding: u32,
+    name: LPCSTR,
+    key: LPCSTR,
+    field: LPCWSTR,
+    value_type: *mut u32,
+    output: *mut u8,
+    size: *mut u32,
+) -> BOOL {
+    oid::value(encoding, name, key, field, value_type, output, size)
 }
 
 pub unsafe extern "win64" fn CryptFindOIDInfo(
@@ -903,7 +1178,7 @@ pub unsafe extern "win64" fn CryptQueryObject(
     pv_object: *const c_void,
     dw_expected_content_type_flags: u32,
     dw_expected_format_type_flags: u32,
-    _dw_flags: u32,
+    dw_flags: u32,
     pdw_msg_and_cert_encoding_type: *mut u32,
     pdw_content_type: *mut u32,
     pdw_format_type: *mut u32,
@@ -911,6 +1186,9 @@ pub unsafe extern "win64" fn CryptQueryObject(
     ph_msg: *mut *mut c_void,
     ppv_context: *mut *mut c_void,
 ) -> BOOL {
+    if dw_flags != 0 {
+        return crypt_error(E_INVALIDARG as u32);
+    }
     store::crypt_query_object_impl(
         dw_object_type,
         pv_object,
@@ -933,6 +1211,45 @@ pub unsafe extern "win64" fn CryptMsgGetParam(
     pcb_data: *mut u32,
 ) -> BOOL {
     store::crypt_msg_get_param_impl(h_crypt_msg, dw_param_type, dw_index, pv_data, pcb_data)
+}
+
+// Adapted from Wine 12.0-rc2 dlls/crypt32/main.c, Copyright 2002 Mike
+// McCormack for CodeWeavers, 2005 Juan Lang (LGPL-2.1-or-later). Crypt32's
+// private TLS helpers deliberately share the guest kernel32 slot namespace.
+pub unsafe extern "win64" fn I_CryptAllocTls() -> u32 {
+    crate::kernel32::threads::TlsAlloc()
+}
+
+pub unsafe extern "win64" fn I_CryptGetTls(index: u32) -> *mut c_void {
+    crate::kernel32::threads::TlsGetValue(index)
+}
+
+pub unsafe extern "win64" fn I_CryptSetTls(index: u32, value: *mut c_void) -> BOOL {
+    crate::kernel32::threads::TlsSetValue(index, value)
+}
+
+pub unsafe extern "win64" fn I_CryptDetachTls(index: u32) -> *mut c_void {
+    let value = I_CryptGetTls(index);
+    I_CryptSetTls(index, std::ptr::null_mut());
+    value
+}
+
+pub unsafe extern "win64" fn I_CryptFreeTls(index: u32, _reserved: u32) -> BOOL {
+    if crate::kernel32::threads::TlsFree(index) == FALSE {
+        return crypt_error(E_INVALIDARG as u32);
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn I_CryptGetDefaultCryptProv(alg: u32) -> usize {
+    provider::default_provider(alg)
+}
+
+pub unsafe extern "win64" fn I_CryptReadTrustedPublisherDWORDValueFromRegistry(
+    name: LPCWSTR,
+    value: *mut u32,
+) -> BOOL {
+    provider::publisher_dword(name, value)
 }
 
 pub unsafe extern "win64" fn CryptMemAlloc(cb: u32) -> *mut c_void {
@@ -986,6 +1303,179 @@ pub unsafe extern "win64" fn CertSetCertificateContextProperty(
     store::cert_set_certificate_context_property_impl(p_cert_context, dw_prop_id, dw_flags, pv_data)
 }
 
+// CRL and CTL metadata and store membership are implemented together in store/lists.rs.
+pub unsafe extern "win64" fn CertEnumCRLContextProperties(
+    context: *const c_void,
+    previous: u32,
+) -> u32 {
+    lists::next_property(ListKind::Crl, context, previous)
+}
+
+pub unsafe extern "win64" fn CertGetCRLContextProperty(
+    context: *const c_void,
+    id: u32,
+    output: *mut c_void,
+    size: *mut u32,
+) -> BOOL {
+    lists::get_property(ListKind::Crl, context, id, output, size)
+}
+
+pub unsafe extern "win64" fn CertSetCRLContextProperty(
+    context: *const c_void,
+    id: u32,
+    flags: u32,
+    data: *const c_void,
+) -> BOOL {
+    lists::set_property(ListKind::Crl, context, id, flags, data)
+}
+
+pub unsafe extern "win64" fn CertEnumCTLContextProperties(
+    context: *const c_void,
+    previous: u32,
+) -> u32 {
+    lists::next_property(ListKind::Ctl, context, previous)
+}
+
+pub unsafe extern "win64" fn CertGetCTLContextProperty(
+    context: *const c_void,
+    id: u32,
+    output: *mut c_void,
+    size: *mut u32,
+) -> BOOL {
+    lists::get_property(ListKind::Ctl, context, id, output, size)
+}
+
+pub unsafe extern "win64" fn CertSetCTLContextProperty(
+    context: *const c_void,
+    id: u32,
+    flags: u32,
+    data: *const c_void,
+) -> BOOL {
+    lists::set_property(ListKind::Ctl, context, id, flags, data)
+}
+
+pub unsafe extern "win64" fn CertAddCRLContextToStore(
+    store: *mut c_void,
+    context: *const c_void,
+    disposition: u32,
+    output: *mut *mut c_void,
+) -> BOOL {
+    lists::add_context(ListKind::Crl, store, context, disposition, output)
+}
+
+pub unsafe extern "win64" fn CertAddCTLContextToStore(
+    store: *mut c_void,
+    context: *const c_void,
+    disposition: u32,
+    output: *mut *mut c_void,
+) -> BOOL {
+    lists::add_context(ListKind::Ctl, store, context, disposition, output)
+}
+
+pub unsafe extern "win64" fn CertAddEncodedCRLToStore(
+    store: *mut c_void,
+    encoding: u32,
+    encoded: *const u8,
+    len: u32,
+    disposition: u32,
+    output: *mut *mut c_void,
+) -> BOOL {
+    lists::add_encoded(ListKind::Crl, store, encoding, encoded, len, disposition, output)
+}
+
+pub unsafe extern "win64" fn CertAddEncodedCTLToStore(
+    store: *mut c_void,
+    encoding: u32,
+    encoded: *const u8,
+    len: u32,
+    disposition: u32,
+    output: *mut *mut c_void,
+) -> BOOL {
+    lists::add_encoded(ListKind::Ctl, store, encoding, encoded, len, disposition, output)
+}
+
+pub unsafe extern "win64" fn CertDeleteCRLFromStore(context: *const c_void) -> BOOL {
+    lists::delete(ListKind::Crl, context)
+}
+
+pub unsafe extern "win64" fn CertDeleteCTLFromStore(context: *const c_void) -> BOOL {
+    lists::delete(ListKind::Ctl, context)
+}
+
+pub unsafe extern "win64" fn CertEnumCRLsInStore(
+    store: *mut c_void,
+    previous: *const c_void,
+) -> *mut c_void {
+    lists::find(ListKind::Crl, store, 0, 0, std::ptr::null(), previous)
+}
+
+pub unsafe extern "win64" fn CertEnumCTLsInStore(
+    store: *mut c_void,
+    previous: *const c_void,
+) -> *mut c_void {
+    lists::find(ListKind::Ctl, store, 0, 0, std::ptr::null(), previous)
+}
+
+pub unsafe extern "win64" fn CertFindCRLInStore(
+    store: *mut c_void,
+    _encoding: u32,
+    flags: u32,
+    find_type: u32,
+    param: *const c_void,
+    previous: *const c_void,
+) -> *mut c_void {
+    lists::find(ListKind::Crl, store, flags, find_type, param, previous)
+}
+
+pub unsafe extern "win64" fn CertFindCTLInStore(
+    store: *mut c_void,
+    _encoding: u32,
+    flags: u32,
+    find_type: u32,
+    param: *const c_void,
+    previous: *const c_void,
+) -> *mut c_void {
+    lists::find(ListKind::Ctl, store, flags, find_type, param, previous)
+}
+
+pub unsafe extern "win64" fn CertFindSubjectInCTL(
+    _encoding: u32,
+    subject_type: u32,
+    subject: *const c_void,
+    ctl: *const c_void,
+    flags: u32,
+) -> *mut c_void {
+    store::ctl::find_subject(subject_type, subject, ctl, flags)
+}
+
+pub unsafe extern "win64" fn CertFindCertificateInCRL(
+    cert: *const c_void,
+    crl: *const c_void,
+    flags: u32,
+    reserved: *const c_void,
+    output: *mut *mut c_void,
+) -> BOOL {
+    lists::find_certificate(cert, crl, flags, reserved, output)
+}
+
+pub unsafe extern "win64" fn CertIsValidCRLForCertificate(
+    cert: *const c_void,
+    crl: *const c_void,
+    flags: u32,
+    reserved: *const c_void,
+) -> BOOL {
+    lists::crl::compatible(cert, crl, flags, reserved)
+}
+
+pub unsafe extern "win64" fn CertGetCRLFromStore(
+    store: *mut c_void,
+    issuer: *const c_void,
+    previous: *const c_void,
+    flags: *mut u32,
+) -> *mut c_void {
+    lists::crl::get(store, issuer, previous, flags)
+}
+
 pub unsafe extern "win64" fn CertCreateCRLContext(
     dw_cert_encoding_type: u32,
     pb_crl_encoded: *const u8,
@@ -1016,6 +1506,109 @@ pub unsafe extern "win64" fn CertDuplicateCTLContext(ctx: *const c_void) -> *mut
 
 pub unsafe extern "win64" fn CertFreeCTLContext(ctx: *mut c_void) -> BOOL {
     store::cert_free_ctl_context_impl(ctx)
+}
+
+// Local Data and DigestedData messages use PKCS#7's fixed data OID.
+// Like Wine 12.0-rc2 dlls/crypt32/msg.c, these two message types ignore
+// the caller's inner object ID. No signing or key provider is selected.
+pub unsafe extern "win64" fn CryptMsgOpenToEncode(
+    encoding: u32,
+    flags: u32,
+    message_type: u32,
+    info: *const c_void,
+    _inner_oid: LPCSTR,
+    stream: *const c_void,
+) -> *mut c_void {
+    pkcs::data::open(encoding, flags, message_type, info, stream)
+}
+
+pub unsafe extern "win64" fn CryptMsgCalculateEncodedLength(
+    encoding: u32,
+    flags: u32,
+    message_type: u32,
+    info: *const c_void,
+    inner_oid: LPCSTR,
+    data_length: u32,
+) -> u32 {
+    pkcs::data::length(encoding, flags, message_type, info, inner_oid, data_length)
+}
+
+pub unsafe extern "win64" fn CryptMsgControl(
+    message: *mut c_void,
+    _flags: u32,
+    control_type: u32,
+    _parameters: *const c_void,
+) -> BOOL {
+    pkcs::data::control(message, control_type)
+}
+
+// Only Data and DigestedData are recognized here. They consume neither
+// the decryption settings nor the signature-verification settings.
+pub unsafe extern "win64" fn CryptDecodeMessage(
+    allowed: u32,
+    _decryption: *const c_void,
+    _verification: *const c_void,
+    index: u32,
+    encoded: *const u8,
+    encoded_len: u32,
+    previous: u32,
+    message_type: *mut u32,
+    inner_type: *mut u32,
+    content: *mut u8,
+    content_len: *mut u32,
+    exchange: *mut *const c_void,
+    signer: *mut *const c_void,
+) -> BOOL {
+    pkcs::data::decode_message(
+        allowed, index, encoded, encoded_len, previous, message_type, inner_type,
+        content, content_len, exchange, signer,
+    )
+}
+
+pub unsafe extern "win64" fn CryptHashMessage(
+    parameters: *const c_void,
+    detached: BOOL,
+    count: u32,
+    slices: *const *const u8,
+    lengths: *const u32,
+    encoded: *mut u8,
+    encoded_len: *mut u32,
+    digest: *mut u8,
+    digest_len: *mut u32,
+) -> BOOL {
+    pkcs::data::hash(
+        parameters, detached, count, slices, lengths, encoded, encoded_len, digest, digest_len,
+    )
+}
+
+pub unsafe extern "win64" fn CryptVerifyMessageHash(
+    parameters: *const c_void,
+    encoded: *const u8,
+    encoded_len: u32,
+    content: *mut u8,
+    content_len: *mut u32,
+    digest: *mut u8,
+    digest_len: *mut u32,
+) -> BOOL {
+    pkcs::data::verify(
+        parameters, encoded, encoded_len, None, content, content_len, digest, digest_len,
+    )
+}
+
+pub unsafe extern "win64" fn CryptVerifyDetachedMessageHash(
+    parameters: *const c_void,
+    encoded: *const u8,
+    encoded_len: u32,
+    count: u32,
+    slices: *const *const u8,
+    lengths: *const u32,
+    digest: *mut u8,
+    digest_len: *mut u32,
+) -> BOOL {
+    pkcs::data::verify(
+        parameters, encoded, encoded_len, Some((count, slices, lengths)),
+        std::ptr::null_mut(), std::ptr::null_mut(), digest, digest_len,
+    )
 }
 
 pub unsafe extern "win64" fn CryptMsgOpenToDecode(
@@ -1063,6 +1656,48 @@ pub unsafe extern "win64" fn CryptVerifyMessageSignature(
         pcb_decoded,
         pp_signer_cert,
     )
+}
+
+pub(super) fn sip_readable_file(
+    handle: HANDLE,
+) -> Result<Arc<crate::kernel32::file::FileObj>, u32> {
+    sip::readable_file(handle)
+}
+
+pub(super) unsafe fn sip_is_catalog(handle: HANDLE, name: LPCWSTR) -> Result<bool, u32> {
+    sip::identify(handle, name).map(|subject| subject == sip::Subject::Catalog)
+}
+
+// The Crypt32 dispatcher and WinTrust's public provider share the three
+// local, built-in SIP subject types. No provider DLL is activated.
+pub unsafe extern "win64" fn CryptSIPGetSignedDataMsg(
+    subject: *const c_void,
+    encoding: *mut u32,
+    index: u32,
+    size: *mut u32,
+    data: *mut u8,
+) -> BOOL {
+    sip::message::get(subject, encoding, index, size, data)
+}
+
+pub unsafe extern "win64" fn CryptSIPRetrieveSubjectGuid(
+    name: LPCWSTR,
+    handle: HANDLE,
+    output: *mut GUID,
+) -> BOOL {
+    sip::retrieve(name, handle, output, false)
+}
+
+pub unsafe extern "win64" fn CryptSIPRetrieveSubjectGuidForCatalogFile(
+    name: LPCWSTR,
+    handle: HANDLE,
+    output: *mut GUID,
+) -> BOOL {
+    sip::retrieve(name, handle, output, true)
+}
+
+pub unsafe extern "win64" fn PFXIsPFXBlob(blob: *const c_void) -> BOOL {
+    headers::pfx(blob)
 }
 
 pub unsafe extern "win64" fn PFXImportCertStore(
@@ -1224,6 +1859,15 @@ pub unsafe extern "win64" fn CertFindAttribute(
 ) -> *mut c_void {
     // CRYPT_ATTRIBUTE has a pointer, DWORD, padding and a value-array pointer.
     asn1::find_oid_entry(oid, count, attributes, 24)
+}
+
+pub unsafe extern "win64" fn CertIsRDNAttrsInCertificateName(
+    encoding: u32,
+    flags: u32,
+    name: *const c_void,
+    rdn: *const c_void,
+) -> BOOL {
+    rdn::contains(encoding, flags, name, rdn)
 }
 
 pub unsafe extern "win64" fn CertFindRDNAttr(

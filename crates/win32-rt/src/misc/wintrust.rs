@@ -1,5 +1,5 @@
 //! wintrust.dll: PE Authenticode verification (`WinVerifyTrust`), provider state helpers,
-//! and catalog/SFC/TBS exports.
+//! initialization status callbacks and catalog metadata.
 //!
 //! `WinVerifyTrust` (`WINTRUST_ACTION_GENERIC_VERIFY_V2`, `WTD_CHOICE_FILE`) implements real
 //! cryptographic PE Authenticode verification:
@@ -17,6 +17,68 @@ use super::bcrypt::{Digest, RsaPublicKey};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex};
+
+// WinTrust supplies the file-format provider for Crypt32's SIP query.
+pub use super::crypt32::CryptSIPGetSignedDataMsg;
+// @exports CryptSIPGetSignedDataMsg
+
+mod asn1;
+pub use asn1::{
+    CryptSIPCreateIndirectData,
+    WVTAsn1CatMemberInfoDecode, WVTAsn1CatMemberInfoEncode,
+    WVTAsn1CatNameValueDecode, WVTAsn1CatNameValueEncode,
+    WVTAsn1SpcFinancialCriteriaInfoDecode, WVTAsn1SpcFinancialCriteriaInfoEncode,
+    WVTAsn1SpcIndirectDataContentDecode, WVTAsn1SpcIndirectDataContentEncode,
+    WVTAsn1SpcLinkDecode, WVTAsn1SpcLinkEncode,
+    WVTAsn1SpcPeImageDataDecode, WVTAsn1SpcPeImageDataEncode,
+    WVTAsn1SpcSigInfoDecode, WVTAsn1SpcSigInfoEncode,
+    WVTAsn1SpcSpAgencyInfoDecode, WVTAsn1SpcSpAgencyInfoEncode,
+    WVTAsn1SpcSpOpusInfoDecode, WVTAsn1SpcSpOpusInfoEncode,
+    WVTAsn1SpcStatementTypeDecode, WVTAsn1SpcStatementTypeEncode,
+};
+// @exports CryptSIPCreateIndirectData
+// @exports WVTAsn1CatMemberInfoDecode WVTAsn1CatMemberInfoEncode
+// @exports WVTAsn1CatNameValueDecode WVTAsn1CatNameValueEncode
+// @exports WVTAsn1SpcFinancialCriteriaInfoDecode WVTAsn1SpcFinancialCriteriaInfoEncode
+// @exports WVTAsn1SpcIndirectDataContentDecode WVTAsn1SpcIndirectDataContentEncode
+// @exports WVTAsn1SpcLinkDecode WVTAsn1SpcLinkEncode
+// @exports WVTAsn1SpcPeImageDataDecode WVTAsn1SpcPeImageDataEncode
+// @exports WVTAsn1SpcSigInfoDecode WVTAsn1SpcSigInfoEncode
+// @exports WVTAsn1SpcSpAgencyInfoDecode WVTAsn1SpcSpAgencyInfoEncode
+// @exports WVTAsn1SpcSpOpusInfoDecode WVTAsn1SpcSpOpusInfoEncode
+// @exports WVTAsn1SpcStatementTypeDecode WVTAsn1SpcStatementTypeEncode
+
+mod admin;
+pub use admin::{
+    CryptCATAdminAcquireContext, CryptCATAdminAcquireContext2,
+    CryptCATAdminCalcHashFromFileHandle, CryptCATAdminCalcHashFromFileHandle2,
+    CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+    CryptCATAdminReleaseContext, CryptCATAdminResolveCatalogPath, CryptCATCatalogInfoFromContext,
+};
+// @exports CryptCATAdminAcquireContext CryptCATAdminAcquireContext2
+// @exports CryptCATAdminCalcHashFromFileHandle CryptCATAdminCalcHashFromFileHandle2
+// @exports CryptCATAdminEnumCatalogFromHash CryptCATAdminReleaseCatalogContext
+// @exports CryptCATAdminReleaseContext CryptCATAdminResolveCatalogPath CryptCATCatalogInfoFromContext
+
+mod catalog;
+pub use catalog::{
+    CryptCATClose, CryptCATEnumerateAttr, CryptCATEnumerateCatAttr, CryptCATEnumerateMember,
+    CryptCATGetAttrInfo, CryptCATGetCatAttrInfo, CryptCATGetMemberInfo, CryptCATOpen, IsCatalogFile,
+};
+// @exports CryptCATClose CryptCATEnumerateAttr CryptCATEnumerateCatAttr CryptCATEnumerateMember
+// @exports CryptCATGetAttrInfo CryptCATGetCatAttrInfo CryptCATGetMemberInfo CryptCATOpen IsCatalogFile
+
+// Shared input restrictions and CTL parsing for Crypt32's SIP classifier.
+pub(super) use asn1::guest_wide_string;
+pub(super) use catalog::{catalog_file_attributes, catalog_format, guest_path as catalog_guest_path};
+
+mod initialization;
+pub use initialization::{SoftpubDefCertInit, SoftpubInitialize};
+// @exports SoftpubDefCertInit SoftpubInitialize
+
+mod usages;
+pub use usages::WTHelperGetKnownUsages;
+// @exports WTHelperGetKnownUsages
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -1413,6 +1475,10 @@ impl OwnedCertContext {
 
     pub fn as_mut_ptr(&self) -> *mut CertContext {
         &*self.cert_context as *const CertContext as *mut CertContext
+    }
+
+    pub(super) fn info_ptr(&self) -> *mut CertInfo {
+        std::ptr::from_ref(&*self.cert_info).cast_mut()
     }
 
     pub fn spki_ptr(&self) -> usize {
@@ -3672,142 +3738,6 @@ pub unsafe extern "win64" fn WTHelperGetFileHandle(data: *const c_void) -> *mut 
     file.add(0x10).cast::<*mut c_void>().read_unaligned()
 }
 
-pub unsafe extern "win64" fn CryptCATAdminAcquireContext(
-    ph_cat_admin: *mut *mut c_void,
-    _pg_subsystem: *const u8,
-    _flags: u32,
-) -> i32 {
-    if !ph_cat_admin.is_null() {
-        std::ptr::write_unaligned(ph_cat_admin, std::ptr::null_mut());
-    }
-    crate::teb::set_last_error(crate::types::err::ERROR_CALL_NOT_IMPLEMENTED);
-    0
-}
-
-pub unsafe extern "win64" fn CryptCATAdminAcquireContext2(
-    ph_cat_admin: *mut *mut c_void,
-    _pg_subsystem: *const u8,
-    _hash_alg: *const u16,
-    _strong_hash_policy: *const c_void,
-    _flags: u32,
-) -> i32 {
-    if !ph_cat_admin.is_null() {
-        std::ptr::write_unaligned(ph_cat_admin, std::ptr::null_mut());
-    }
-    crate::teb::set_last_error(crate::types::err::ERROR_CALL_NOT_IMPLEMENTED);
-    0
-}
-
-pub unsafe extern "win64" fn CryptCATAdminReleaseContext(_h: *mut c_void, _flags: u32) -> i32 {
-    1
-}
-
-pub unsafe extern "win64" fn CryptCATAdminCalcHashFromFileHandle(
-    _h_file: *mut c_void,
-    pcb_hash: *mut u32,
-    _pb_hash: *mut u8,
-    _flags: u32,
-) -> i32 {
-    if !pcb_hash.is_null() {
-        std::ptr::write_unaligned(pcb_hash, 0);
-    }
-    crate::teb::set_last_error(crate::types::err::ERROR_CALL_NOT_IMPLEMENTED);
-    0
-}
-
-pub unsafe extern "win64" fn CryptCATAdminCalcHashFromFileHandle2(
-    _h_cat_admin: *mut c_void,
-    _h_file: *mut c_void,
-    pcb_hash: *mut u32,
-    _pb_hash: *mut u8,
-    _flags: u32,
-) -> i32 {
-    if !pcb_hash.is_null() {
-        std::ptr::write_unaligned(pcb_hash, 0);
-    }
-    crate::teb::set_last_error(crate::types::err::ERROR_CALL_NOT_IMPLEMENTED);
-    0
-}
-
-pub unsafe extern "win64" fn CryptCATAdminEnumCatalogFromHash(
-    _h_cat_admin: *mut c_void,
-    _pb_hash: *const u8,
-    _cb_hash: u32,
-    _flags: u32,
-    _ph_prev: *mut *mut c_void,
-) -> *mut c_void {
-    crate::teb::set_last_error(crate::types::err::ERROR_NOT_FOUND);
-    std::ptr::null_mut()
-}
-
-pub unsafe extern "win64" fn CryptCATAdminReleaseCatalogContext(
-    _h_cat_admin: *mut c_void,
-    _h_cat_info: *mut c_void,
-    _flags: u32,
-) -> i32 {
-    1
-}
-
-pub unsafe extern "win64" fn CryptCATCatalogInfoFromContext(
-    _h_cat_info: *mut c_void,
-    _ps_cat_info: *mut c_void,
-    _flags: u32,
-) -> i32 {
-    crate::teb::set_last_error(crate::types::err::ERROR_INVALID_HANDLE);
-    0
-}
-
-pub unsafe extern "win64" fn SfcIsFileProtected(
-    _rpc_handle: *mut c_void,
-    _prot_file_name: *const u16,
-) -> i32 {
-    0 // FALSE (file is not protected by Windows Resource Protection)
-}
-
-const TBS_E_INVALID_CONTEXT: u32 = 0x8028_4004;
-const TBS_E_TPM_NOT_FOUND: u32 = 0x8028_400F;
-
-// TPM Base Services (TBS, `tbs.h`): Apple Silicon has no TCG TPM 2.0 device or Windows
-// TBS kernel driver (`tbs.sys`). Per Microsoft Learn (`Tbsi_Context_Create`,
-// `Tbsip_Context_Close`, `Tbsip_Submit_Command`, `Tbsi_GetDeviceInfo`), Windows machines
-// without a TPM return `TBS_E_TPM_NOT_FOUND` (0x8028400F) on context creation, device
-// queries, and command submission, and `TBS_E_INVALID_CONTEXT` (0x80284004) when closing
-// any handle since no valid TBS context can exist.
-pub unsafe extern "win64" fn Tbsi_Context_Create(
-    _context_params: *const c_void,
-    ph_context: *mut *mut c_void,
-) -> u32 {
-    if !ph_context.is_null() {
-        std::ptr::write_unaligned(ph_context, std::ptr::null_mut());
-    }
-    TBS_E_TPM_NOT_FOUND
-}
-
-pub unsafe extern "win64" fn Tbsip_Context_Close(h_context: *mut c_void) -> u32 {
-    log::debug!("Tbsip_Context_Close({h_context:p}) -> TBS_E_INVALID_CONTEXT (no TPM on Apple Silicon)");
-    TBS_E_INVALID_CONTEXT
-}
-
-pub unsafe extern "win64" fn Tbsip_Submit_Command(
-    _h_context: *mut c_void,
-    _locality: u32,
-    _priority: u32,
-    _command_buf: *const u8,
-    _command_buf_len: u32,
-    _result_buf: *mut u8,
-    result_buf_len: *mut u32,
-) -> u32 {
-    if !result_buf_len.is_null() {
-        std::ptr::write_unaligned(result_buf_len, 0);
-    }
-    log::debug!("Tbsip_Submit_Command -> TBS_E_TPM_NOT_FOUND (no TPM on Apple Silicon)");
-    TBS_E_TPM_NOT_FOUND
-}
-
-pub unsafe extern "win64" fn Tbsi_GetDeviceInfo(_size: u32, _info: *mut c_void) -> u32 {
-    TBS_E_TPM_NOT_FOUND
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3841,30 +3771,6 @@ mod tests {
             buf = rest;
         }
         Some(out)
-    }
-
-    #[test]
-    fn tbs_reports_tpm_not_found() {
-        unsafe {
-            let mut ctx = 0x1234usize as *mut c_void;
-            assert_eq!(Tbsi_Context_Create(std::ptr::null(), &mut ctx), TBS_E_TPM_NOT_FOUND);
-            assert!(ctx.is_null());
-            assert_eq!(Tbsip_Context_Close(ctx), TBS_E_INVALID_CONTEXT);
-            let mut out_len = 99u32;
-            assert_eq!(
-                Tbsip_Submit_Command(
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                    &mut out_len
-                ),
-                TBS_E_TPM_NOT_FOUND
-            );
-            assert_eq!(out_len, 0);
-        }
     }
 
     #[test]
@@ -3975,12 +3881,8 @@ mod tests {
     }
 
     #[test]
-    fn win_verify_trust_actions_and_choices_and_tbs() {
+    fn win_verify_trust_actions_and_choices() {
         unsafe {
-            // Non-null TBS handle still returns TBS_E_INVALID_CONTEXT (no TPM on Apple Silicon)
-            assert_eq!(Tbsip_Context_Close(0x1234usize as *mut c_void), TBS_E_INVALID_CONTEXT);
-            assert_eq!(Tbsi_GetDeviceInfo(0, std::ptr::null_mut()), TBS_E_TPM_NOT_FOUND);
-
             // Unknown action GUID returns TRUST_E_ACTION_UNKNOWN
             let unknown_guid = [0xAAu8; 16];
             let mut wtd = [0u8; 0x58];
@@ -6470,7 +6372,12 @@ mod tests {
         base_pe[0..2].copy_from_slice(b"MZ");
         base_pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
         base_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        base_pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // IMAGE_FILE_MACHINE_AMD64
+        base_pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes()); // SizeOfOptionalHeader
         base_pe[0x98..0x9A].copy_from_slice(&0x20Bu16.to_le_bytes());
+        // The file-based SIP reader requires an advertised security directory.
+        // Include NumberOfRvaAndSizes in the image hash before signing.
+        base_pe[0x104..0x108].copy_from_slice(&16u32.to_le_bytes());
         let pe_hash = Digest::Sha256.hash_slices(&[
             &base_pe[..0xD8],       // before CheckSum (+0x80 + 24 + 64 = 0xD8)
             &base_pe[0xDC..0x128],  // CheckSum+4 .. SecurityDir (+0x80 + 24 + 112 + 32 = 0x128)
@@ -6875,10 +6782,15 @@ mod tests {
             let mut enc = 0u32;
             let mut ctype = 0u32;
             let mut ftype = 0u32;
+            // Keep the W: WinVerifyTrust exercise above. The read-only SIP
+            // file query accepts paths on the local C: drive only. Mount the
+            // same fixture under an isolated prefix without replacing C:.
+            crate::path::add_mount(r"C:\WinTrustNested", &temp_dir);
+            let query_path = crate::strings::to_wide_z(r"C:\WinTrustNested\dual_signed.dll");
             assert_eq!(
                 crypt32::CryptQueryObject(
                     1,      // CERT_QUERY_OBJECT_FILE
-                    win_path_w.as_ptr() as *const c_void,
+                    query_path.as_ptr() as *const c_void,
                     1 << 10, // CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED
                     1 << 1,  // CERT_QUERY_FORMAT_FLAG_BINARY
                     0,

@@ -3631,6 +3631,7 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "?iword@ios@@QEBAAEAJH@Z", ptr: Ptr(ios_iword as *const ()) },
     Export { name: "?lock@ios@@QEAAXXZ", ptr: Ptr(ios_lock as *const ()) },
     Export { name: "?lockbuf@ios@@QEAAXXZ", ptr: Ptr(ios_lockbuf as *const ()) },
+    Export { name: "?lockc@ios@@KAXXZ", ptr: Ptr(ios_lockc as *const ()) },
     Export { name: "?lockc@ios@@SAXXZ", ptr: Ptr(ios_lockc as *const ()) },
     Export { name: "?lockptr@ios@@IEAAPEAU_CRT_CRITICAL_SECTION@@XZ", ptr: Ptr(ios_lockptr as *const ()) },
     Export { name: "?precision@ios@@QEAAHH@Z", ptr: Ptr(ios_precision_set as *const ()) },
@@ -3646,6 +3647,7 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "?tie@ios@@QEBAPEAVostream@@XZ", ptr: Ptr(ios_tie_get as *const ()) },
     Export { name: "?unlock@ios@@QEAAXXZ", ptr: Ptr(ios_unlock as *const ()) },
     Export { name: "?unlockbuf@ios@@QEAAXXZ", ptr: Ptr(ios_unlockbuf as *const ()) },
+    Export { name: "?unlockc@ios@@KAXXZ", ptr: Ptr(ios_unlockc as *const ()) },
     Export { name: "?unlockc@ios@@SAXXZ", ptr: Ptr(ios_unlockc as *const ()) },
     Export { name: "?unsetf@ios@@QEAAJJ@Z", ptr: Ptr(ios_unsetf as *const ()) },
     Export { name: "?width@ios@@QEAAHH@Z", ptr: Ptr(ios_width_set as *const ()) },
@@ -3934,6 +3936,27 @@ pub static EXTRA_EXPORTS: &[Export] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Wine 12.0-rc2 dlls/msvcirt/msvcirt.spec and msvcirt.c (Alexandre Julliard,
+    // Iván Matellanes, LGPL-2.1-or-later). Both access spellings use the static lock.
+    #[test]
+    fn protected_ios_class_lock_is_recursive_and_shared() {
+        let find = |name: &str| EXTRA_EXPORTS.iter().find(|e| e.name == name).unwrap().ptr.0;
+        unsafe {
+            let lock: unsafe extern "win64" fn() = std::mem::transmute(find("?lockc@ios@@KAXXZ"));
+            let unlock: unsafe extern "win64" fn() = std::mem::transmute(find("?unlockc@ios@@KAXXZ"));
+            assert_eq!(find("?lockc@ios@@KAXXZ"), find("?lockc@ios@@SAXXZ"));
+            assert_eq!(find("?unlockc@ios@@KAXXZ"), find("?unlockc@ios@@SAXXZ"));
+            let cs = IOS_STATIC_LOCK.0.get();
+            lock();
+            ios_lockc();
+            let depth = (*cs).recursion_count.load(Ordering::Relaxed);
+            unlock();
+            ios_unlockc();
+            assert_eq!(depth, 2);
+            assert_eq!((*cs).recursion_count.load(Ordering::Relaxed), 0);
+        }
+    }
 
     #[test]
     fn msvcirt_strstream_format_and_parse_roundtrip() {

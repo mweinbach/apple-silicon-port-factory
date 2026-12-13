@@ -13,6 +13,10 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod madcap;
+// @exports McastApiStartup McastApiCleanup McastGenUID
+pub use madcap::{McastApiCleanup, McastApiStartup, McastClientUid, McastGenUID};
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 

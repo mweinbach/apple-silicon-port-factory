@@ -1,4 +1,11 @@
 // Ported from Wine 11.23 dlls/propsys/ (LGPL-2.1-or-later)
+// Updated against Wine 12.0-rc2, dlls/propsys/{propsys.spec,propsys_main.c,
+// propvar.c,propstore.c,propsys_store.idl,tests/propsys.c} and include/{rpcproxy.h,propsys.idl}.
+// propstore.c copyright 2012 Vincent Povirk for CodeWeavers.
+// Tests copyright 2006 Paul Vriens, 2010 Andrew Nguyen, 2012 Vincent Povirk.
+// Copyright 1997, 2002 Alexandre Julliard, 2008 James Hawkins for CodeWeavers,
+// 2001 Ove Kaaven, 2009 Maarten Lankhorst, 2026 Alistair Leslie-Hughes.
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! propsys.dll: Windows Property System (`PSStringFromPropertyKey`,
 //! `PSPropertyKeyFromString`, `PSCreateMemoryPropertyStore` / `IPropertyStore` /
 //! `IPropertyStoreCache` / `INamedPropertyStore`, `IPropertyDescription`,
@@ -15,8 +22,7 @@ use crate::misc::ole32::{
 };
 use crate::misc::oleaut32::{
     SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetDim,
-    SafeArrayGetElement, SafeArrayUnaccessData, SysAllocString, SysAllocStringLen, SysFreeString,
-    SysStringLen, VariantInit,
+    SafeArrayUnaccessData, SysAllocString, SysAllocStringLen, SysStringLen, VariantInit,
 };
 use crate::strings;
 use crate::types::*;
@@ -24,17 +30,113 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod schema;
+use schema::Description as SystemPropDesc;
+
+mod proxy;
+pub use proxy::GetProxyDllInfo;
+// @exports GetProxyDllInfo
+
+mod canonical;
+mod coercion;
+mod conversion;
+mod collections;
+pub use collections::*;
+// @exports InitPropVariantFromBooleanVector InitPropVariantFromDoubleVector InitPropVariantFromFileTimeVector
+// @exports InitPropVariantFromInt16Vector InitPropVariantFromInt32Vector InitPropVariantFromInt64Vector
+// @exports InitPropVariantFromPropVariantVectorElem InitPropVariantFromStringAsVector
+// @exports InitPropVariantFromUInt16Vector InitPropVariantFromUInt32Vector InitPropVariantFromUInt64Vector
+// @exports InitPropVariantVectorFromPropVariant InitVariantFromBooleanArray InitVariantFromDoubleArray
+// @exports InitVariantFromFileTimeArray InitVariantFromInt16Array InitVariantFromInt32Array
+// @exports InitVariantFromInt64Array InitVariantFromStringArray InitVariantFromUInt16Array
+// @exports InitVariantFromUInt32Array InitVariantFromUInt64Array InitVariantFromVariantArrayElem
+// @exports PropVariantGetBooleanElem PropVariantGetDoubleElem PropVariantGetElementCount
+// @exports PropVariantGetFileTimeElem PropVariantGetInt16Elem PropVariantGetInt32Elem PropVariantGetInt64Elem
+// @exports PropVariantGetStringElem PropVariantGetUInt16Elem PropVariantGetUInt32Elem
+// @exports PropVariantGetUInt64Elem PropVariantToBooleanVector PropVariantToBooleanVectorAlloc
+// @exports PropVariantToDoubleVector PropVariantToDoubleVectorAlloc PropVariantToFileTimeVector
+// @exports PropVariantToFileTimeVectorAlloc PropVariantToInt16Vector PropVariantToInt16VectorAlloc
+// @exports PropVariantToInt32Vector PropVariantToInt32VectorAlloc PropVariantToInt64Vector
+// @exports PropVariantToInt64VectorAlloc PropVariantToStringVector PropVariantToStringVectorAlloc
+// @exports PropVariantToUInt16Vector PropVariantToUInt16VectorAlloc PropVariantToUInt32Vector
+// @exports PropVariantToUInt32VectorAlloc PropVariantToUInt64Vector PropVariantToUInt64VectorAlloc
+// @exports VariantGetBooleanElem VariantGetDoubleElem VariantGetElementCount VariantGetInt16Elem
+// @exports VariantGetInt32Elem VariantGetInt64Elem VariantGetStringElem VariantGetUInt16Elem
+// @exports VariantGetUInt32Elem VariantGetUInt64Elem VariantToBooleanArray VariantToBooleanArrayAlloc
+// @exports VariantToBuffer VariantToDoubleArray VariantToDoubleArrayAlloc VariantToInt16Array
+// @exports VariantToInt16ArrayAlloc VariantToInt32Array VariantToInt32ArrayAlloc VariantToInt64Array
+// @exports VariantToInt64ArrayAlloc VariantToStringArray VariantToStringArrayAlloc VariantToUInt16Array
+// @exports VariantToUInt16ArrayAlloc VariantToUInt32Array VariantToUInt32ArrayAlloc VariantToUInt64Array
+// @exports VariantToUInt64ArrayAlloc
+
+mod storage;
+pub use storage::*;
+// @exports PSGetNamedPropertyFromPropertyStorage PSGetPropertyFromPropertyStorage
+
+mod serialization;
+
+// Shared by Ole32's caller-allocated conversion API and the propsys
+// task-allocator API. The caller owns a valid Win64 PROPVARIANT.
+pub(in crate::misc) unsafe fn encode_property(value: *const u8) -> Result<Vec<u8>, HRESULT> {
+    if value.is_null() { return Err(E_POINTER); }
+    let mut packet = serialization::Packet::default();
+    packet.property(value)?;
+    Ok(packet.0)
+}
+
+pub use serialization::*;
+// @exports StgSerializePropVariant StgDeserializePropVariant
+
+mod changes;
+pub use changes::*;
+// @exports PSCreateSimplePropertyChange PSCreatePropertyChangeArray
+
+mod multiplex;
+pub use multiplex::*;
+// @exports PSCreateMultiplexPropertyStore PSCreateDelayedMultiplexPropertyStore
+
+mod handlers;
+pub use handlers::*;
+// @exports PSGetItemPropertyHandler PSGetItemPropertyHandlerWithCreateObject PSLookupPropertyHandlerCLSID
+
+mod adapter;
+pub use adapter::PSCreateAdapterFromPropertyStore;
+// @exports PSCreateAdapterFromPropertyStore
+
+mod structured;
+pub use structured::PSCreatePropertyStoreFromPropertySetStorage;
+// @exports PSCreatePropertyStoreFromPropertySetStorage
+
+mod properties;
+pub use properties::*;
+// @exports PSGetPropertyDescriptionListFromString PSEnumeratePropertyDescriptions
+// @exports PSGetPropertyValue PSSetPropertyValue PSFormatPropertyValue PSFormatForDisplay PSFormatForDisplayAlloc
+
+mod scalars;
+pub use scalars::*;
+// @exports InitPropVariantFromStrRet InitVariantFromStrRet PropVariantToStrRet VariantToStrRet
+// @exports VariantToDosDateTime VariantToFileTime
+// @exports ClearPropVariantArray ClearVariantArray InitPropVariantFromResource InitVariantFromResource
+// @exports VariantToBoolean VariantToDouble VariantToInt16 VariantToUInt16 VariantToInt32 VariantToUInt32
+// @exports VariantToInt64 VariantToUInt64 VariantToStringAlloc
+// @exports VariantToInt16WithDefault VariantToUInt16WithDefault VariantToInt32WithDefault
+// @exports VariantToUInt32WithDefault VariantToInt64WithDefault VariantToUInt64WithDefault VariantToBooleanWithDefault
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export {
         name: "InitPropVariantFromDouble",
         ptr: crate::Ptr(crate::bridge_entry!(init_prop_variant_from_double_impl)),
     },
     crate::Export {
+        name: "VariantToDoubleWithDefault",
+        ptr: crate::Ptr(crate::bridge_entry!(variant_to_double_with_default_impl)),
+    },
+    crate::Export {
         name: "PropVariantToDoubleWithDefault",
         ptr: crate::Ptr(crate::bridge_entry!(prop_variant_to_double_with_default_impl)),
     },
 ];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[(3, "GetProxyDllInfo")];
 
 // ---------------------------------------------------------------------------
 // Constants, IIDs, CLSIDs, and VARTYPE definitions
@@ -92,9 +194,11 @@ const PVCF_USESTRCMPIC: i32 = 0x0000_0010;
 // PROPDESC_TYPE_FLAGS
 const PDTF_MULTIPLEVALUES: u32 = 0x0001;
 const PDTF_ISINNATE: u32 = 0x0002;
+const PDTF_ISSYSTEMPROPERTY: u32 = 0x8000_0000;
 
 // PSC_STATE
 const PSC_NORMAL: u32 = 0;
+const STG_E_ACCESSDENIED: HRESULT = 0x8003_0005u32 as i32;
 
 pub(crate) const CLSID_InMemoryPropertyStore: Guid =
     guid("9a02e012-6303-4e1e-b9a1-630f802592c5");
@@ -177,10 +281,12 @@ unsafe fn alloc_cotask_wide_units(units: &[u16]) -> *mut u16 {
 }
 
 // ---------------------------------------------------------------------------
-// Standard Windows System Property Descriptions (Wine 11.23 propsys_main.c)
+// System property keys checked against Wine 12.0-rc2 include/propkey.h.
+// Copyright 2010 Maarten Lankhorst for CodeWeavers. Types and search
+// metadata come from the corresponding Microsoft property descriptions.
 // ---------------------------------------------------------------------------
 
-struct SystemPropDesc {
+struct BuiltinProperty {
     canonical_name: &'static str,
     fmtid: Guid,
     pid: u32,
@@ -192,6 +298,8 @@ const FMTID_DEVICE_PROP: Guid = guid("a45c254e-df1c-4efd-8020-67d146a850e0");
 const FMTID_DEV_CONTAINER: Guid = guid("8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c");
 const FMTID_DEV_INSTANCE: Guid = guid("78c34fc8-104a-4aca-9ea4-524d52996e57");
 const FMTID_DEV_IFACE: Guid = guid("026e516e-b814-414b-83cd-856d6fef4822");
+const FMTID_DEV_STATUS: Guid = guid("540b947e-8b40-45bc-a8a2-6a0b894cbda2");
+const FMTID_DEV_OBJECT: Guid = guid("13673f42-a3d6-49f6-b4da-ae46e0c5237c");
 const FMTID_DEV_PROBLEM: Guid = guid("4340a6c5-93fa-4706-972c-7b648008a5a7");
 const FMTID_DEV_EXTRA: Guid = guid("51236583-0c4a-4fe8-b81f-166aec13f510");
 const FMTID_BT_IFACE: Guid = guid("2bd67d8b-8beb-48d5-87e0-6cda3428040a");
@@ -199,75 +307,164 @@ const FMTID_AEP_ID: Guid = guid("3b2ce006-5e61-4fde-bab8-9b8aac9b26df");
 const FMTID_AEP: Guid = guid("a35996ab-11cf-4935-8b61-a6761081ecdf");
 const FMTID_AEP_BLE: Guid = guid("995ef0b0-7eb3-4a8b-b9ce-068bb3f4af69");
 const FMTID_AEP_CONTAINER: Guid = guid("0bba1ede-7566-4f47-90ec-25fc567ced2a");
-const FMTID_AEP_SERVICE: Guid = guid("6a0a8e78-bba6-4fc4-a709-1e33cd09d67e");
+const FMTID_AEP_SERVICE: Guid = guid("c9c141a9-1b4c-4f17-a9d1-f298538cadb8");
 const FMTID_DEV_MODEL: Guid = guid("656a3bb3-ecc0-43fd-8477-4ae0404a96cd");
 const FMTID_SUMMARY_INFO: Guid = guid("f29f85e0-4ff9-1068-ab91-08002b27b3d9");
 const FMTID_FILE_NAME: Guid = guid("41cf5ae0-f75a-4806-bd87-59c7d9248eb9");
 const FMTID_FILE_EXT: Guid = guid("e4f10a3c-49e6-405d-8288-a23bd4eeaa6c");
 const FMTID_ITEM_PATH: Guid = guid("e3e0584c-b788-4a5a-bb20-7f5a44c9acdd");
+// Microsoft WinSDK propkey.h and the System.Audio.* schema specify
+// 8B70 for both SampleRate and SampleSize. Wine 12.0-rc2's header has
+// 8B80 for those two IDs, which would miss Windows-created properties.
+const FMTID_AUDIO: Guid = guid("64440490-4c8b-11d1-8b70-080036b11a03");
+const FMTID_VIDEO: Guid = guid("64440491-4c8b-11d1-8b70-080036b11a03");
+const FMTID_IMAGE: Guid = guid("6444048f-4c8b-11d1-8b70-080036b11a03");
+const FMTID_VOLUME: Guid = guid("9b174b35-40ff-11d2-a27e-00c04fc30871");
+// AppUserModel and PropList identities from WinSDK propkey.h and
+// Wine 12.0-rc2 include/propkey.h. The NonPersonal and XPDetailsPanel
+// entries use separate format IDs despite sharing the PropList prefix.
+const FMTID_APP_USER_MODEL: Guid = guid("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3");
+const FMTID_PROP_LIST: Guid = guid("c9944a21-a406-48fe-8225-aec7e24c211b");
+const FMTID_NON_PERSONAL: Guid = guid("49d1091f-082e-493f-b23f-d2308aa9668c");
+const FMTID_XP_PANEL: Guid = guid("f2275480-f782-4291-bd94-f13693513aec");
+const FMTID_PRIORITY: Guid = guid("9c1fcf74-2d97-41ba-b4ae-cb2e3661a6e4");
+const FMTID_MEDIA_SUMMARY: Guid = guid("64440492-4c8b-11d1-8b70-080036b11a03");
+const FMTID_VERSION: Guid = guid("0cef7d53-fa64-11d1-a203-0000f81fedee");
+const FMTID_DOCUMENT_SUMMARY: Guid = guid("d5cdd502-2e9c-101b-9397-08002b2cf9ae");
 const FMTID_PARSING_NAME: Guid = guid("28636aa6-953d-11d2-b5d6-00c04fd918d0");
 
-const SYSTEM_PROPERTIES: &[SystemPropDesc] = &[
-    SystemPropDesc { canonical_name: "System.Devices.ContainerId", fmtid: FMTID_DEV_CONTAINER, pid: 2, vt: VT_CLSID },
-    SystemPropDesc { canonical_name: "System.Devices.InterfaceClassGuid", fmtid: FMTID_DEV_IFACE, pid: 4, vt: VT_CLSID },
-    SystemPropDesc { canonical_name: "System.Devices.DeviceInstanceId", fmtid: FMTID_DEV_INSTANCE, pid: 256, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.InterfaceEnabled", fmtid: FMTID_DEV_IFACE, pid: 3, vt: VT_BOOL },
-    SystemPropDesc { canonical_name: "System.Devices.ClassGuid", fmtid: FMTID_DEVICE_PROP, pid: 10, vt: VT_CLSID },
-    SystemPropDesc { canonical_name: "System.Devices.CompatibleIds", fmtid: FMTID_DEVICE_PROP, pid: 4, vt: VT_VECTOR | VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.DeviceCapabilities", fmtid: FMTID_DEVICE_PROP, pid: 17, vt: VT_UI2 },
-    SystemPropDesc { canonical_name: "System.Devices.DeviceHasProblem", fmtid: FMTID_DEV_PROBLEM, pid: 6, vt: VT_BOOL },
-    SystemPropDesc { canonical_name: "System.Devices.DeviceManufacturer", fmtid: FMTID_DEVICE_PROP, pid: 13, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.HardwareIds", fmtid: FMTID_DEVICE_PROP, pid: 3, vt: VT_VECTOR | VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.Parent", fmtid: FMTID_DEV_PROBLEM, pid: 8, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.FriendlyName", fmtid: FMTID_DEVICE_PROP, pid: 14, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.DeviceDesc", fmtid: FMTID_DEVICE_PROP, pid: 2, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.ItemNameDisplay", fmtid: FMTID_STORAGE, pid: 10, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Size", fmtid: FMTID_STORAGE, pid: 12, vt: VT_UI8 },
-    SystemPropDesc { canonical_name: "System.FileAttributes", fmtid: FMTID_STORAGE, pid: 13, vt: VT_UI4 },
-    SystemPropDesc { canonical_name: "System.DateModified", fmtid: FMTID_STORAGE, pid: 14, vt: VT_FILETIME },
-    SystemPropDesc { canonical_name: "System.DateCreated", fmtid: FMTID_STORAGE, pid: 15, vt: VT_FILETIME },
-    SystemPropDesc { canonical_name: "System.DateAccessed", fmtid: FMTID_STORAGE, pid: 16, vt: VT_FILETIME },
-    SystemPropDesc { canonical_name: "System.FileName", fmtid: FMTID_FILE_NAME, pid: 100, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.FileExtension", fmtid: FMTID_FILE_EXT, pid: 100, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.ItemPathDisplay", fmtid: FMTID_ITEM_PATH, pid: 7, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.ParsingName", fmtid: FMTID_PARSING_NAME, pid: 24, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Title", fmtid: FMTID_SUMMARY_INFO, pid: 2, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Author", fmtid: FMTID_SUMMARY_INFO, pid: 4, vt: VT_VECTOR | VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Keywords", fmtid: FMTID_SUMMARY_INFO, pid: 5, vt: VT_VECTOR | VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Comment", fmtid: FMTID_SUMMARY_INFO, pid: 6, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.Category", fmtid: FMTID_DEV_INSTANCE, pid: 91, vt: VT_VECTOR | VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.CategoryIds", fmtid: FMTID_DEV_INSTANCE, pid: 90, vt: VT_VECTOR | VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.CategoryPlural", fmtid: FMTID_DEV_INSTANCE, pid: 92, vt: VT_VECTOR | VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.Connected", fmtid: FMTID_DEV_CONTAINER, pid: 55, vt: VT_BOOL },
-    SystemPropDesc { canonical_name: "System.Devices.GlyphIcon", fmtid: FMTID_DEV_EXTRA, pid: 100, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.DevObjectType", fmtid: FMTID_DEV_INSTANCE, pid: 4, vt: VT_UI4 },
-    SystemPropDesc { canonical_name: "System.DeviceInterface.Bluetooth.DeviceAddress", fmtid: FMTID_BT_IFACE, pid: 1, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.Aep.AepId", fmtid: FMTID_AEP_ID, pid: 8, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.Aep.ProtocolId", fmtid: FMTID_AEP_ID, pid: 5, vt: VT_CLSID },
-    SystemPropDesc { canonical_name: "System.Devices.Aep.IsPaired", fmtid: FMTID_AEP, pid: 16, vt: VT_BOOL },
-    SystemPropDesc { canonical_name: "System.Devices.Aep.IsConnected", fmtid: FMTID_AEP, pid: 8, vt: VT_BOOL },
-    SystemPropDesc { canonical_name: "System.Devices.Aep.Bluetooth.Le.AddressType", fmtid: FMTID_AEP_BLE, pid: 4, vt: VT_UI1 },
-    SystemPropDesc { canonical_name: "System.Devices.Aep.DeviceAddress", fmtid: FMTID_AEP, pid: 12, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.AepContainer.IsPaired", fmtid: FMTID_AEP_CONTAINER, pid: 4, vt: VT_BOOL },
-    SystemPropDesc { canonical_name: "System.Devices.AepService.ProtocolId", fmtid: FMTID_AEP_SERVICE, pid: 3, vt: VT_CLSID },
-    SystemPropDesc { canonical_name: "System.Devices.ModelName", fmtid: FMTID_DEV_MODEL, pid: 12288, vt: VT_LPWSTR },
-    SystemPropDesc { canonical_name: "System.Devices.Manufacturer", fmtid: FMTID_DEV_MODEL, pid: 8192, vt: VT_LPWSTR },
+const SYSTEM_PROPERTIES: &[BuiltinProperty] = &[
+    BuiltinProperty { canonical_name: "System.Devices.ContainerId", fmtid: FMTID_DEV_CONTAINER, pid: 2, vt: VT_CLSID },
+    BuiltinProperty { canonical_name: "System.Devices.InterfaceClassGuid", fmtid: FMTID_DEV_IFACE, pid: 4, vt: VT_CLSID },
+    BuiltinProperty { canonical_name: "System.Devices.DeviceInstanceId", fmtid: FMTID_DEV_INSTANCE, pid: 256, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.InterfaceEnabled", fmtid: FMTID_DEV_IFACE, pid: 3, vt: VT_BOOL },
+    BuiltinProperty { canonical_name: "System.Devices.ClassGuid", fmtid: FMTID_DEVICE_PROP, pid: 10, vt: VT_CLSID },
+    BuiltinProperty { canonical_name: "System.Devices.CompatibleIds", fmtid: FMTID_DEVICE_PROP, pid: 4, vt: VT_VECTOR | VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.DeviceCapabilities", fmtid: FMTID_DEVICE_PROP, pid: 17, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.Devices.DeviceHasProblem", fmtid: FMTID_DEV_STATUS, pid: 6, vt: VT_BOOL },
+    BuiltinProperty { canonical_name: "System.Devices.DeviceManufacturer", fmtid: FMTID_DEVICE_PROP, pid: 13, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.HardwareIds", fmtid: FMTID_DEVICE_PROP, pid: 3, vt: VT_VECTOR | VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.Parent", fmtid: FMTID_DEV_PROBLEM, pid: 8, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.FriendlyName", fmtid: FMTID_DEV_MODEL, pid: 12288, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.DeviceDescription1", fmtid: FMTID_DEV_INSTANCE, pid: 81, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.DeviceDescription2", fmtid: FMTID_DEV_INSTANCE, pid: 82, vt: VT_LPWSTR },
+    // Keep the pre-existing DEVPKEY_Device_DeviceDesc lookup separate from
+    // the similarly named PKEY_Devices_DeviceDescription1 and 2.
+    BuiltinProperty { canonical_name: "System.Devices.DeviceDesc", fmtid: FMTID_DEVICE_PROP, pid: 2, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.ItemNameDisplay", fmtid: FMTID_STORAGE, pid: 10, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Size", fmtid: FMTID_STORAGE, pid: 12, vt: VT_UI8 },
+    BuiltinProperty { canonical_name: "System.FileAttributes", fmtid: FMTID_STORAGE, pid: 13, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.DateModified", fmtid: FMTID_STORAGE, pid: 14, vt: VT_FILETIME },
+    BuiltinProperty { canonical_name: "System.DateCreated", fmtid: FMTID_STORAGE, pid: 15, vt: VT_FILETIME },
+    BuiltinProperty { canonical_name: "System.DateAccessed", fmtid: FMTID_STORAGE, pid: 16, vt: VT_FILETIME },
+    BuiltinProperty { canonical_name: "System.FileName", fmtid: FMTID_FILE_NAME, pid: 100, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.FileExtension", fmtid: FMTID_FILE_EXT, pid: 100, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.ItemPathDisplay", fmtid: FMTID_ITEM_PATH, pid: 7, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.ParsingName", fmtid: FMTID_PARSING_NAME, pid: 24, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.AppUserModel.RelaunchCommand", fmtid: FMTID_APP_USER_MODEL, pid: 2, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.AppUserModel.RelaunchIconResource", fmtid: FMTID_APP_USER_MODEL, pid: 3, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.AppUserModel.RelaunchDisplayNameResource", fmtid: FMTID_APP_USER_MODEL, pid: 4, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.AppUserModel.ID", fmtid: FMTID_APP_USER_MODEL, pid: 5, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.AppUserModel.IsDestListSeparator", fmtid: FMTID_APP_USER_MODEL, pid: 6, vt: VT_BOOL },
+    BuiltinProperty { canonical_name: "System.AppUserModel.ExcludeFromShowInNewInstall", fmtid: FMTID_APP_USER_MODEL, pid: 8, vt: VT_BOOL },
+    BuiltinProperty { canonical_name: "System.AppUserModel.PreventPinning", fmtid: FMTID_APP_USER_MODEL, pid: 9, vt: VT_BOOL },
+    BuiltinProperty { canonical_name: "System.AppUserModel.IsDualMode", fmtid: FMTID_APP_USER_MODEL, pid: 11, vt: VT_BOOL },
+    BuiltinProperty { canonical_name: "System.AppUserModel.StartPinOption", fmtid: FMTID_APP_USER_MODEL, pid: 12, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.AppUserModel.ToastActivatorCLSID", fmtid: FMTID_APP_USER_MODEL, pid: 26, vt: VT_CLSID },
+    BuiltinProperty { canonical_name: "System.AppUserModel.VisualElementsManifestHintPath", fmtid: FMTID_APP_USER_MODEL, pid: 31, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.AppUserModel.UninstallCommand", fmtid: FMTID_APP_USER_MODEL, pid: 37, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.AppUserModel.SettingsCommand", fmtid: FMTID_APP_USER_MODEL, pid: 38, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.FullDetails", fmtid: FMTID_PROP_LIST, pid: 2, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.TileInfo", fmtid: FMTID_PROP_LIST, pid: 3, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.InfoTip", fmtid: FMTID_PROP_LIST, pid: 4, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.QuickTip", fmtid: FMTID_PROP_LIST, pid: 5, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.PreviewTitle", fmtid: FMTID_PROP_LIST, pid: 6, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.PreviewDetails", fmtid: FMTID_PROP_LIST, pid: 8, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.ExtendedTileInfo", fmtid: FMTID_PROP_LIST, pid: 9, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.FileOperationPrompt", fmtid: FMTID_PROP_LIST, pid: 10, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.ConflictPrompt", fmtid: FMTID_PROP_LIST, pid: 11, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.ContentViewModeForBrowse", fmtid: FMTID_PROP_LIST, pid: 13, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.ContentViewModeForSearch", fmtid: FMTID_PROP_LIST, pid: 14, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.NonPersonal", fmtid: FMTID_NON_PERSONAL, pid: 100, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.PropList.XPDetailsPanel", fmtid: FMTID_XP_PANEL, pid: 0, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Media.Duration", fmtid: FMTID_AUDIO, pid: 3, vt: VT_UI8 },
+    BuiltinProperty { canonical_name: "System.Audio.EncodingBitrate", fmtid: FMTID_AUDIO, pid: 4, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.Audio.SampleRate", fmtid: FMTID_AUDIO, pid: 5, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.Audio.SampleSize", fmtid: FMTID_AUDIO, pid: 6, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.Video.FrameWidth", fmtid: FMTID_VIDEO, pid: 3, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.Video.FrameHeight", fmtid: FMTID_VIDEO, pid: 4, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.Video.FrameRate", fmtid: FMTID_VIDEO, pid: 6, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.Image.HorizontalSize", fmtid: FMTID_IMAGE, pid: 3, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.Image.VerticalSize", fmtid: FMTID_IMAGE, pid: 4, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.PercentFull", fmtid: FMTID_VOLUME, pid: 5, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.Priority", fmtid: FMTID_PRIORITY, pid: 5, vt: VT_UI2 },
+    BuiltinProperty { canonical_name: "System.FlagStatus", fmtid: FMTID_ITEM_PATH, pid: 12, vt: VT_I4 },
+    BuiltinProperty { canonical_name: "System.Importance", fmtid: FMTID_ITEM_PATH, pid: 11, vt: VT_I4 },
+    BuiltinProperty { canonical_name: "System.Rating", fmtid: FMTID_MEDIA_SUMMARY, pid: 9, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.FileDescription", fmtid: FMTID_VERSION, pid: 3, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.FileVersion", fmtid: FMTID_VERSION, pid: 4, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.InternalName", fmtid: FMTID_VERSION, pid: 5, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.OriginalFileName", fmtid: FMTID_VERSION, pid: 6, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Software.ProductName", fmtid: FMTID_VERSION, pid: 7, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Trademarks", fmtid: FMTID_VERSION, pid: 9, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Company", fmtid: FMTID_DOCUMENT_SUMMARY, pid: 15, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Copyright", fmtid: FMTID_MEDIA_SUMMARY, pid: 11, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Title", fmtid: FMTID_SUMMARY_INFO, pid: 2, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Author", fmtid: FMTID_SUMMARY_INFO, pid: 4, vt: VT_VECTOR | VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Keywords", fmtid: FMTID_SUMMARY_INFO, pid: 5, vt: VT_VECTOR | VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Comment", fmtid: FMTID_SUMMARY_INFO, pid: 6, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.Category", fmtid: FMTID_DEV_INSTANCE, pid: 91, vt: VT_VECTOR | VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.CategoryIds", fmtid: FMTID_DEV_INSTANCE, pid: 90, vt: VT_VECTOR | VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.CategoryPlural", fmtid: FMTID_DEV_INSTANCE, pid: 92, vt: VT_VECTOR | VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.Connected", fmtid: FMTID_DEV_INSTANCE, pid: 55, vt: VT_BOOL },
+    BuiltinProperty { canonical_name: "System.Devices.GlyphIcon", fmtid: FMTID_DEV_EXTRA, pid: 123, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.DevObjectType", fmtid: FMTID_DEV_OBJECT, pid: 2, vt: VT_UI4 },
+    BuiltinProperty { canonical_name: "System.DeviceInterface.Bluetooth.DeviceAddress", fmtid: FMTID_BT_IFACE, pid: 1, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.Aep.AepId", fmtid: FMTID_AEP_ID, pid: 8, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.Aep.ProtocolId", fmtid: FMTID_AEP_ID, pid: 5, vt: VT_CLSID },
+    BuiltinProperty { canonical_name: "System.Devices.Aep.IsPaired", fmtid: FMTID_AEP, pid: 16, vt: VT_BOOL },
+    BuiltinProperty { canonical_name: "System.Devices.Aep.IsConnected", fmtid: FMTID_AEP, pid: 7, vt: VT_BOOL },
+    BuiltinProperty { canonical_name: "System.Devices.Aep.Bluetooth.Le.AddressType", fmtid: FMTID_AEP_BLE, pid: 4, vt: VT_UI1 },
+    BuiltinProperty { canonical_name: "System.Devices.Aep.DeviceAddress", fmtid: FMTID_AEP, pid: 12, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.AepContainer.IsPaired", fmtid: FMTID_AEP_CONTAINER, pid: 4, vt: VT_BOOL },
+    BuiltinProperty { canonical_name: "System.Devices.AepService.ProtocolId", fmtid: FMTID_AEP_SERVICE, pid: 5, vt: VT_CLSID },
+    BuiltinProperty { canonical_name: "System.Devices.ModelName", fmtid: FMTID_DEV_MODEL, pid: 8194, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.Devices.Manufacturer", fmtid: FMTID_DEV_MODEL, pid: 8192, vt: VT_LPWSTR },
 ];
 
-fn find_system_prop_by_name(name: &str) -> Option<&'static SystemPropDesc> {
+// IShellItem2::GetPropertyDescriptionList uses the registered value
+// named by the PropList suffix. XPDetailsPanel is an obsolete WebView
+// property and has no supported registration in this shell.
+pub(in crate::misc) fn property_list_registration_name(
+    fmtid: [u8; 16],
+    pid: u32,
+) -> Option<&'static str> {
+    if fmtid != FMTID_PROP_LIST.to_bytes() && fmtid != FMTID_NON_PERSONAL.to_bytes() {
+        return None;
+    }
+    SYSTEM_PROPERTIES.iter()
+        .find(|entry| entry.pid == pid && entry.fmtid.to_bytes() == fmtid)?
+        .canonical_name.strip_prefix("System.PropList.")
+}
+
+fn find_system_prop_by_name(name: &str) -> Option<SystemPropDesc> {
     SYSTEM_PROPERTIES
         .iter()
         .find(|p| p.canonical_name.eq_ignore_ascii_case(name))
+        .map(SystemPropDesc::builtin)
+        .or_else(|| schema::find(|p| p.canonical_name.eq_ignore_ascii_case(name)))
 }
 
-fn find_system_prop_by_key(pk: PropertyKey) -> Option<&'static SystemPropDesc> {
+fn find_system_prop_by_key(pk: PropertyKey) -> Option<SystemPropDesc> {
     SYSTEM_PROPERTIES
         .iter()
         .find(|p| p.fmtid == pk.fmtid && p.pid == pk.pid)
+        .map(SystemPropDesc::builtin)
+        .or_else(|| schema::find(|p| p.fmtid == pk.fmtid && p.pid == pk.pid))
 }
 
 // ---------------------------------------------------------------------------
-// PSStringFromPropertyKey & PSPropertyKeyFromString (Wine 11.23 propsys_main.c)
+// PSStringFromPropertyKey & PSPropertyKeyFromString (Wine 12.0-rc2 propsys_main.c)
 // ---------------------------------------------------------------------------
 
 pub unsafe extern "win64" fn PSStringFromPropertyKey(
@@ -297,7 +494,16 @@ pub unsafe extern "win64" fn PSStringFromPropertyKey(
         std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, psz as *mut u8, wide.len() * 2);
         S_OK
     } else {
-        std::ptr::write_unaligned(psz, 0);
+        // The native short-buffer case leaves the staged GUID and space,
+        // clears the initial and first PID characters, then writes the PID
+        // backwards starting with the penultimate digit.
+        std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), psz.cast::<u8>(), GUIDSTRING_MAX * 2);
+        psz.write_unaligned(0);
+        psz.add(GUIDSTRING_MAX).write_unaligned(0);
+        let digits = &wide[GUIDSTRING_MAX..wide.len() - 1];
+        for (i, &ch) in digits.iter().rev().skip(1).take(cap - GUIDSTRING_MAX - 1).enumerate() {
+            psz.add(GUIDSTRING_MAX + 1 + i).write_unaligned(ch);
+        }
         E_NOT_SUFFICIENT_BUFFER
     }
 }
@@ -311,37 +517,46 @@ fn hex_nibble(ch: u16) -> Option<u8> {
     }
 }
 
-fn parse_braced_guid_u16(units: &[u16]) -> Option<Guid> {
-    if units.len() < GUID_STR_LEN {
-        return None;
-    }
-    if units[0] != b'{' as u16
-        || units[9] != b'-' as u16
-        || units[14] != b'-' as u16
-        || units[19] != b'-' as u16
-        || units[24] != b'-' as u16
-        || units[37] != b'}' as u16
-    {
-        return None;
-    }
-    let read_hex = |start: usize, count: usize| -> Option<u64> {
-        let mut v = 0u64;
-        for i in 0..count {
-            let n = hex_nibble(units[start + i])?;
-            v = (v << 4) | (n as u64);
-        }
-        Some(v)
+// The PROPERTYKEY parser publishes each validated GUID field even on
+// failure. Delimiters after Data2, Data3, Data4[1] and Data4[7] belong
+// to the validation of the preceding field.
+fn parse_guid_fields(units: &[u16], guid: &mut Guid) -> Option<()> {
+    let hex = |start: usize, n: usize| {
+        units.get(start..start + n)?.iter().try_fold(0u32, |v, &ch| {
+            Some((v << 4) | u32::from(hex_nibble(ch)?))
+        })
     };
-    let d1 = read_hex(1, 8)? as u32;
-    let d2 = read_hex(10, 4)? as u16;
-    let d3 = read_hex(15, 4)? as u16;
-    let mut d4 = [0u8; 8];
-    d4[0] = read_hex(20, 2)? as u8;
-    d4[1] = read_hex(22, 2)? as u8;
-    for i in 0..6 {
-        d4[2 + i] = read_hex(25 + i * 2, 2)? as u8;
+    if *units.first()? != b'{' as u16 {
+        return None;
     }
-    Some(Guid::new(d1, d2, d3, d4))
+    guid.d1 = hex(1, 8)?;
+    if *units.get(9)? != b'-' as u16 || *units.get(14)? != b'-' as u16 {
+        return None;
+    }
+    guid.d2 = hex(10, 4)? as u16;
+    if *units.get(19)? != b'-' as u16 {
+        return None;
+    }
+    guid.d3 = hex(15, 4)? as u16;
+    guid.d4[0] = hex(20, 2)? as u8;
+    if *units.get(24)? != b'-' as u16 {
+        return None;
+    }
+    guid.d4[1] = hex(22, 2)? as u8;
+    for i in 2..7 {
+        guid.d4[i] = hex(25 + (i - 2) * 2, 2)? as u8;
+    }
+    if *units.get(37)? != b'}' as u16 {
+        return None;
+    }
+    guid.d4[7] = hex(35, 2)? as u8;
+    Some(())
+}
+
+fn parse_braced_guid_u16(units: &[u16]) -> Option<Guid> {
+    let mut guid = Guid::default();
+    parse_guid_fields(units, &mut guid)?;
+    Some(guid)
 }
 
 pub unsafe extern "win64" fn PSPropertyKeyFromString(
@@ -351,11 +566,13 @@ pub unsafe extern "win64" fn PSPropertyKeyFromString(
     if psz_string.is_null() || pkey.is_null() {
         return E_POINTER;
     }
-    write_pkey(pkey, PropertyKey::default());
     let units = strings::wide_vec_unaligned(psz_string);
-    let Some(fmtid) = parse_braced_guid_u16(&units) else {
+    let mut fmtid = Guid::default();
+    let valid = parse_guid_fields(&units, &mut fmtid).is_some();
+    write_pkey(pkey, PropertyKey { fmtid, pid: 0 });
+    if !valid {
         return E_INVALIDARG;
-    };
+    }
 
     let mut pos = GUID_STR_LEN;
     if pos >= units.len() {
@@ -436,14 +653,32 @@ impl Drop for OwnedPropVariant {
     }
 }
 
+#[derive(Clone)]
 struct StoredProp {
     val: Arc<OwnedPropVariant>,
     state: u32,
 }
 
+#[derive(Default, Clone)]
 struct MemoryPropertyStoreInner {
+    readonly: bool,
+    dirty_new_values: bool,
+    dirty: bool,
+    revision: u64,
     entries: Vec<(PropertyKey, StoredProp)>,
     named: Vec<(String, StoredProp)>,
+}
+
+impl MemoryPropertyStoreInner {
+    // Wine 12 propstore.c enumerates formats in first-seen order, then
+    // values in insertion order. Keep each section contiguous so GetAt
+    // order also survives IPersistSerializedPropStorage save and reload.
+    fn insert(&mut self, key: PropertyKey, value: StoredProp) {
+        let pos = self.entries.iter()
+            .rposition(|(k, _)| k.fmtid == key.fmtid)
+            .map_or(self.entries.len(), |index| index + 1);
+        self.entries.insert(pos, (key, value));
+    }
 }
 
 #[repr(C)]
@@ -451,8 +686,14 @@ struct MemoryPropertyStoreObj {
     vtbl_store: *const usize, // IPropertyStore / IPropertyStoreCache (12 slots)
     vtbl_named: *const usize, // INamedPropertyStore (7 slots)
     vtbl_caps: *const usize,  // IPropertyStoreCapabilities (4 slots)
+    vtbl_persist: *const usize, // IPersistSerializedPropStorage[2] (8 slots)
+    vtbl_stream: *const usize, // IPersistStream (8 slots)
+    vtbl_bag: *const usize, // IPropertyBag (5 slots)
     refs: AtomicU32,
     inner: Mutex<MemoryPropertyStoreInner>,
+    // Nondelegating IUnknown of the aggregated free-threaded marshaler.
+    // IMarshal references count against this outer object.
+    marshaler: OnceLock<crate::com::ComPtr>,
 }
 
 static PROP_STORE_VTBL: OnceLock<[usize; 12]> = OnceLock::new();
@@ -475,9 +716,40 @@ unsafe extern "win64" fn propstore_qi(
         propstore_add_ref(this);
         std::ptr::write_unaligned(ppv, this as *mut c_void);
         S_OK
+    } else if iid == crate::com::IID_IMarshal {
+        let inner = &(*this).marshaler;
+        if inner.get().is_none() {
+            let mut raw = std::ptr::null_mut();
+            let hr = crate::misc::ole32::CoCreateFreeThreadedMarshaler(this.cast(), &mut raw);
+            if hr < 0 {
+                return hr;
+            }
+            let Some(owned) = crate::com::ComPtr::from_raw(raw) else {
+                return E_NOINTERFACE;
+            };
+            // A concurrent first query can win. Drop the spare inner
+            // IUnknown and always query the one retained by the store.
+            let _ = inner.set(owned);
+        }
+        let Some(marshaler) = inner.get() else {
+            return E_NOINTERFACE;
+        };
+        com_call_qi(marshaler.as_ptr(), riid, ppv)
     } else if iid == IID_INamedPropertyStore {
         propstore_add_ref(this);
         std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_named) as *mut c_void);
+        S_OK
+    } else if iid == storage::IID_PERSIST || iid == storage::IID_PERSIST2 {
+        propstore_add_ref(this);
+        std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_persist).cast());
+        S_OK
+    } else if iid == storage::bag::IID {
+        propstore_add_ref(this);
+        std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_bag).cast());
+        S_OK
+    } else if iid == crate::com::IID_IPersist || iid == crate::misc::olepro32::IID_IPersistStream {
+        propstore_add_ref(this);
+        std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_stream).cast());
         S_OK
     } else if iid == IID_IPropertyStoreCapabilities {
         propstore_add_ref(this);
@@ -530,6 +802,17 @@ unsafe extern "win64" fn propstore_get_at(
     S_OK
 }
 
+// Wine 12 PropertyStore_LookupValue rejects the string-keyed SPS1
+// section on every numeric property and cache method. Named entries
+// remain accessible through INamedPropertyStore.
+unsafe fn numeric_store_key(key: *const u8) -> Result<PropertyKey, HRESULT> {
+    let pk = read_pkey(key).ok_or(E_POINTER)?;
+    if pk.fmtid == FMTID_NAMED_PROPERTIES {
+        return Err(E_FAIL);
+    }
+    Ok(pk)
+}
+
 unsafe extern "win64" fn propstore_get_value(
     this: *mut MemoryPropertyStoreObj,
     key: *const u8,
@@ -538,12 +821,10 @@ unsafe extern "win64" fn propstore_get_value(
     if pv.is_null() {
         return E_POINTER;
     }
-    let Some(pk) = read_pkey(key) else {
-        return E_POINTER;
+    let pk = match numeric_store_key(key) {
+        Ok(pk) => pk,
+        Err(hr) => return hr,
     };
-    if pk.fmtid == FMTID_NAMED_PROPERTIES {
-        return E_FAIL;
-    }
     let found = {
         let guard = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -565,15 +846,16 @@ unsafe extern "win64" fn propstore_set_value(
     key: *const u8,
     propvar: *const u8,
 ) -> HRESULT {
-    let Some(pk) = read_pkey(key) else {
-        return E_POINTER;
+    let pk = match numeric_store_key(key) {
+        Ok(pk) => pk,
+        Err(hr) => return hr,
     };
     if propvar.is_null() {
         return E_POINTER;
     }
-    if pk.fmtid == FMTID_NAMED_PROPERTIES {
-        return E_FAIL;
-    }
+    // This implementation is also a cache. Wine 12 test_propertystore
+    // observes that a VT_EMPTY replacement keeps the key enumerable
+    // after Commit, unlike a file-backed property's deletion.
     let mut copied = [0u8; 24];
     let hr = PropVariantCopy(copied.as_mut_ptr(), propvar);
     if hr < 0 {
@@ -582,10 +864,19 @@ unsafe extern "win64" fn propstore_set_value(
     let new_val = Arc::new(OwnedPropVariant { raw: copied });
     let old_val = {
         let mut guard = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.readonly {
+            return STG_E_ACCESSDENIED;
+        }
+        guard.revision = guard.revision.wrapping_add(1);
         if let Some((_, existing)) = guard.entries.iter_mut().find(|(k, _)| *k == pk) {
-            Some(std::mem::replace(&mut existing.val, new_val))
+            let old = std::mem::replace(&mut existing.val, new_val);
+            guard.dirty = true;
+            Some(old)
         } else {
-            guard.entries.push((pk, StoredProp { val: new_val, state: PSC_NORMAL }));
+            if guard.dirty_new_values {
+                guard.dirty = true;
+            }
+            guard.insert(pk, StoredProp { val: new_val, state: PSC_NORMAL });
             None
         }
     };
@@ -593,7 +884,11 @@ unsafe extern "win64" fn propstore_set_value(
     S_OK
 }
 
-unsafe extern "win64" fn propstore_commit(_this: *mut MemoryPropertyStoreObj) -> HRESULT {
+unsafe extern "win64" fn propstore_commit(this: *mut MemoryPropertyStoreObj) -> HRESULT {
+    if (*this).inner.lock().unwrap_or_else(|e| e.into_inner()).readonly {
+        return STG_E_ACCESSDENIED;
+    }
+    // The in-memory store commits changes immediately.
     S_OK
 }
 
@@ -605,9 +900,12 @@ unsafe extern "win64" fn propstore_get_state(
     if pstate.is_null() {
         return E_POINTER;
     }
-    let Some(pk) = read_pkey(key) else {
-        std::ptr::write_unaligned(pstate, PSC_NORMAL);
-        return E_POINTER;
+    let pk = match numeric_store_key(key) {
+        Ok(pk) => pk,
+        Err(hr) => {
+            std::ptr::write_unaligned(pstate, PSC_NORMAL);
+            return hr;
+        }
     };
     let guard = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, val)) = guard.entries.iter().find(|(k, _)| *k == pk) {
@@ -628,10 +926,13 @@ unsafe extern "win64" fn propstore_get_value_and_state(
     if pv.is_null() || pstate.is_null() {
         return E_POINTER;
     }
-    let Some(pk) = read_pkey(key) else {
-        pv_init(pv);
-        std::ptr::write_unaligned(pstate, PSC_NORMAL);
-        return E_POINTER;
+    let pk = match numeric_store_key(key) {
+        Ok(pk) => pk,
+        Err(hr) => {
+            pv_init(pv);
+            std::ptr::write_unaligned(pstate, PSC_NORMAL);
+            return hr;
+        }
     };
     let found = {
         let guard = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -662,10 +963,14 @@ unsafe extern "win64" fn propstore_set_state(
     key: *const u8,
     state: u32,
 ) -> HRESULT {
-    let Some(pk) = read_pkey(key) else {
-        return E_POINTER;
+    let pk = match numeric_store_key(key) {
+        Ok(pk) => pk,
+        Err(hr) => return hr,
     };
     let mut guard = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.readonly {
+        return STG_E_ACCESSDENIED;
+    }
     if let Some((_, val)) = guard.entries.iter_mut().find(|(k, _)| *k == pk) {
         val.state = state;
         S_OK
@@ -680,12 +985,10 @@ unsafe extern "win64" fn propstore_set_value_and_state(
     propvar: *const u8,
     state: u32,
 ) -> HRESULT {
-    let Some(pk) = read_pkey(key) else {
-        return E_POINTER;
+    let pk = match numeric_store_key(key) {
+        Ok(pk) => pk,
+        Err(hr) => return hr,
     };
-    if pk.fmtid == FMTID_NAMED_PROPERTIES {
-        return E_FAIL;
-    }
     let mut copied = [0u8; 24];
     if !propvar.is_null() {
         let hr = PropVariantCopy(copied.as_mut_ptr(), propvar);
@@ -696,11 +999,18 @@ unsafe extern "win64" fn propstore_set_value_and_state(
     let new_val = Arc::new(OwnedPropVariant { raw: copied });
     let old_val = {
         let mut guard = (*this).inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.readonly {
+            return STG_E_ACCESSDENIED;
+        }
+        guard.revision = guard.revision.wrapping_add(1);
+        if state == 2 { // PSC_DIRTY
+            guard.dirty = true;
+        }
         if let Some((_, existing)) = guard.entries.iter_mut().find(|(k, _)| *k == pk) {
             existing.state = state;
             Some(std::mem::replace(&mut existing.val, new_val))
         } else {
-            guard.entries.push((pk, StoredProp { val: new_val, state }));
+            guard.insert(pk, StoredProp { val: new_val, state });
             None
         }
     };
@@ -727,6 +1037,13 @@ unsafe extern "win64" fn named_add_ref(p: *mut c_void) -> u32 {
 unsafe extern "win64" fn named_release(p: *mut c_void) -> u32 {
     propstore_release(store_from_named(p))
 }
+// Match property names with the same one-to-one UTF-16 uppercase
+// mapping used by CompareStringOrdinal. Retain original spelling in
+// the store and when serializing or enumerating the keys.
+fn folded_name(name: &str) -> impl Iterator<Item = u16> + '_ {
+    name.encode_utf16().map(strings::wupper)
+}
+
 unsafe extern "win64" fn named_get_value(
     p: *mut c_void,
     name: LPCWSTR,
@@ -742,7 +1059,7 @@ unsafe extern "win64" fn named_get_value(
         guard
             .named
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+            .find(|(k, _)| folded_name(k).eq(folded_name(&key)))
             .map(|(_, val)| Arc::clone(&val.val))
     };
     if let Some(arc) = found {
@@ -770,11 +1087,20 @@ unsafe extern "win64" fn named_set_value(
     let obj = store_from_named(p);
     let old_val = {
         let mut guard = (*obj).inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.readonly {
+            return STG_E_ACCESSDENIED;
+        }
+        guard.revision = guard.revision.wrapping_add(1);
         if let Some((_, existing)) =
-            guard.named.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&key))
+            guard.named.iter_mut().find(|(k, _)| folded_name(k).eq(folded_name(&key)))
         {
-            Some(std::mem::replace(&mut existing.val, new_val))
+            let old = std::mem::replace(&mut existing.val, new_val);
+            guard.dirty = true;
+            Some(old)
         } else {
+            if guard.dirty_new_values {
+                guard.dirty = true;
+            }
             guard.named.push((key, StoredProp { val: new_val, state: PSC_NORMAL }));
             None
         }
@@ -802,8 +1128,10 @@ unsafe extern "win64" fn named_get_at(p: *mut c_void, idx: u32, name: *mut *mut 
         return E_INVALIDARG;
     };
     let w = strings::to_wide_z(k);
-    std::ptr::write_unaligned(name, SysAllocString(w.as_ptr()));
-    S_OK
+    drop(guard);
+    let allocated = SysAllocString(w.as_ptr());
+    std::ptr::write_unaligned(name, allocated);
+    if allocated.is_null() { E_OUTOFMEMORY } else { S_OK }
 }
 
 unsafe extern "win64" fn caps_qi(p: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
@@ -815,8 +1143,19 @@ unsafe extern "win64" fn caps_add_ref(p: *mut c_void) -> u32 {
 unsafe extern "win64" fn caps_release(p: *mut c_void) -> u32 {
     propstore_release(store_from_caps(p))
 }
-unsafe extern "win64" fn caps_is_writable(_p: *mut c_void, _key: *const u8) -> HRESULT {
-    S_OK
+unsafe extern "win64" fn caps_is_writable(p: *mut c_void, key: *const u8) -> HRESULT {
+    let Some(pk) = read_pkey(key) else {
+        return E_POINTER;
+    };
+    if pk.fmtid == FMTID_NAMED_PROPERTIES {
+        return S_FALSE;
+    }
+    let obj = store_from_caps(p);
+    if (*obj).inner.lock().unwrap_or_else(|e| e.into_inner()).readonly {
+        S_FALSE
+    } else {
+        S_OK
+    }
 }
 
 fn prop_store_vtbl() -> *const usize {
@@ -875,11 +1214,12 @@ pub(crate) unsafe fn create_memory_property_store(
         vtbl_store: prop_store_vtbl(),
         vtbl_named: named_prop_store_vtbl(),
         vtbl_caps: prop_caps_vtbl(),
+        vtbl_persist: storage::vtable(),
+        vtbl_stream: storage::stream::vtable(),
+        vtbl_bag: storage::bag::vtable(),
         refs: AtomicU32::new(1),
-        inner: Mutex::new(MemoryPropertyStoreInner {
-            entries: Vec::new(),
-            named: Vec::new(),
-        }),
+        inner: Mutex::new(MemoryPropertyStoreInner::default()),
+        marshaler: OnceLock::new(),
     }));
     let hr = propstore_qi(obj, riid, ppv);
     propstore_release(obj);
@@ -895,24 +1235,39 @@ pub unsafe extern "win64" fn PSCreateMemoryPropertyStore(
 
 pub unsafe extern "win64" fn PSCreatePropertyStoreFromObject(
     obj: *mut c_void,
-    _access: u32,
+    access: u32,
     riid: *const u8,
     ret: *mut *mut c_void,
 ) -> HRESULT {
-    if obj.is_null() || ret.is_null() {
+    write_null_out(ret);
+    if obj.is_null() || ret.is_null() || riid.is_null() {
         return E_POINTER;
     }
-    write_null_out(ret);
-    let Some(iid) = read_guid(riid as *const Guid) else {
-        return E_INVALIDARG;
-    };
-    if iid == IID_IPropertyStore {
-        let hr = com_call_qi(obj, &iid, ret);
-        if hr >= 0 {
-            return hr;
+    let mut ptr = std::ptr::null_mut::<c_void>();
+    let hr = com_call_qi(obj, &IID_IPropertyStore, &mut ptr);
+    if hr >= 0 {
+        let Some(store) = crate::com::ComPtr::from_raw(ptr) else {
+            return E_NOINTERFACE;
+        };
+        // Wine's test_PSCreatePropertyStoreFromObject observes a distinct
+        // controlling unknown for IID_IUnknown but the original pointer
+        // when querying IPropertyStore directly.
+        if read_guid(riid.cast()) == Some(IID_IUnknown) {
+            return PSCreateAdapterFromPropertyStore(store.as_ptr(), riid, ret);
         }
+        return com_call_qi(store.as_ptr(), riid.cast(), ret);
     }
-    E_NOTIMPL
+    if hr != E_NOINTERFACE {
+        return hr;
+    }
+    let hr = com_call_qi(obj, &structured::IID_SETS, &mut ptr);
+    if hr < 0 {
+        return hr;
+    }
+    let Some(sets) = crate::com::ComPtr::from_raw(ptr) else {
+        return E_NOINTERFACE;
+    };
+    PSCreatePropertyStoreFromPropertySetStorage(sets.as_ptr(), access, riid, ret)
 }
 
 // ---------------------------------------------------------------------------
@@ -920,17 +1275,19 @@ pub unsafe extern "win64" fn PSCreatePropertyStoreFromObject(
 // ---------------------------------------------------------------------------
 
 struct PropertyDescInner {
-    desc: &'static SystemPropDesc,
+    desc: SystemPropDesc,
+    view_flags: u32,
+    primary: Option<crate::com::ComPtr>,
 }
 
-static PROP_DESC_VTBL: OnceLock<[usize; 24]> = OnceLock::new();
+static PROP_DESC_VTBL: OnceLock<[usize; 28]> = OnceLock::new();
 
 unsafe extern "win64" fn propdesc_qi(
     this: *mut ComObj<PropertyDescInner>,
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    qi_helper(this, riid, ppv, &[IID_IPropertyDescription])
+    properties::related::query(this, riid, ppv)
 }
 
 unsafe extern "win64" fn propdesc_get_key(
@@ -940,7 +1297,7 @@ unsafe extern "win64" fn propdesc_get_key(
     if pkey.is_null() {
         return E_POINTER;
     }
-    let d = ComObj::inner(this).desc;
+    let d = &ComObj::inner(this).desc;
     write_pkey(pkey, PropertyKey { fmtid: d.fmtid, pid: d.pid });
     S_OK
 }
@@ -952,7 +1309,7 @@ unsafe extern "win64" fn propdesc_get_canonical_name(
     if name.is_null() {
         return E_POINTER;
     }
-    let mem = alloc_cotask_wide(ComObj::inner(this).desc.canonical_name);
+    let mem = alloc_cotask_wide(&ComObj::inner(this).desc.canonical_name);
     if mem.is_null() {
         return E_OUTOFMEMORY;
     }
@@ -979,11 +1336,19 @@ unsafe extern "win64" fn propdesc_get_type_flags(
     if flags.is_null() {
         return E_POINTER;
     }
-    let mut tf = PDTF_ISINNATE;
-    if (ComObj::inner(this).desc.vt & VT_VECTOR) != 0 {
-        tf |= PDTF_MULTIPLEVALUES;
-    }
+    let tf = properties::type_flags(&ComObj::inner(this).desc);
     std::ptr::write_unaligned(flags, mask & tf);
+    S_OK
+}
+
+unsafe extern "win64" fn propdesc_get_view_flags(
+    this: *mut ComObj<PropertyDescInner>,
+    flags: *mut u32,
+) -> HRESULT {
+    if flags.is_null() {
+        return E_POINTER;
+    }
+    flags.write_unaligned(ComObj::inner(this).view_flags);
     S_OK
 }
 
@@ -991,65 +1356,80 @@ unsafe extern "win64" fn propdesc_coerce(
     this: *mut ComObj<PropertyDescInner>,
     propvar: *mut u8,
 ) -> HRESULT {
-    if propvar.is_null() {
-        return E_POINTER;
-    }
-    let target_vt = ComObj::inner(this).desc.vt;
-    coerce_propvar_to_vt(propvar, target_vt)
+    canonical::coerce(Ok(&ComObj::inner(this).desc), propvar)
 }
 
 unsafe extern "win64" fn propdesc_format_for_display(
-    _this: *mut ComObj<PropertyDescInner>,
+    this: *mut ComObj<PropertyDescInner>,
     propvar: *const u8,
-    _flags: u32,
+    flags: i32,
     display: *mut *mut u16,
 ) -> HRESULT {
-    PropVariantToStringAlloc(propvar, display)
+    let entry = ComObj::inner(this);
+    let flags = if entry.view_flags & 0x0200 != 0 { flags & !1 } else { flags };
+    properties::format_alloc(Some(&entry.desc), propvar, flags, display)
 }
 
 unsafe extern "win64" fn propdesc_is_canonical(
     this: *mut ComObj<PropertyDescInner>,
     propvar: *const u8,
 ) -> HRESULT {
-    if propvar.is_null() {
-        return E_POINTER;
-    }
-    let vt = pv_vt(propvar);
-    if vt == VT_EMPTY || vt == ComObj::inner(this).desc.vt {
-        S_OK
-    } else {
-        S_FALSE
-    }
-}
-
-unsafe extern "win64" fn propdesc_not_impl() -> HRESULT {
-    E_NOTIMPL
+    canonical::check(&ComObj::inner(this).desc, propvar)
 }
 
 fn prop_desc_vtbl() -> *const usize {
+    use properties::metadata;
     register_vtable_once(&PROP_DESC_VTBL, || {
-        let mut t = [propdesc_not_impl as *const () as usize; 24];
-        t[0] = propdesc_qi as *const () as usize;
-        t[1] = com_add_ref::<PropertyDescInner> as *const () as usize;
-        t[2] = com_release::<PropertyDescInner> as *const () as usize;
-        t[3] = propdesc_get_key as *const () as usize;
-        t[4] = propdesc_get_canonical_name as *const () as usize;
-        t[5] = propdesc_get_type as *const () as usize;
-        t[6] = propdesc_get_canonical_name as *const () as usize; // GetDisplayName
-        t[8] = propdesc_get_type_flags as *const () as usize;
-        t[21] = propdesc_coerce as *const () as usize;
-        t[22] = propdesc_format_for_display as *const () as usize;
-        t[23] = propdesc_is_canonical as *const () as usize;
-        t
+        [
+            propdesc_qi as *const () as usize,
+            com_add_ref::<PropertyDescInner> as *const () as usize,
+            com_release::<PropertyDescInner> as *const () as usize,
+            propdesc_get_key as *const () as usize,
+            propdesc_get_canonical_name as *const () as usize,
+            propdesc_get_type as *const () as usize,
+            properties::display_name as *const () as usize,
+            metadata::edit_invitation as *const () as usize,
+            propdesc_get_type_flags as *const () as usize,
+            propdesc_get_view_flags as *const () as usize,
+            metadata::column_width as *const () as usize,
+            properties::display_type as *const () as usize,
+            metadata::column_state as *const () as usize,
+            metadata::grouping_range as *const () as usize,
+            metadata::relative_type as *const () as usize,
+            metadata::relative_description as *const () as usize,
+            metadata::sort_description as *const () as usize,
+            metadata::sort_label as *const () as usize,
+            metadata::aggregation as *const () as usize,
+            metadata::condition as *const () as usize,
+            properties::ranges::enum_types as *const () as usize,
+            propdesc_coerce as *const () as usize,
+            propdesc_format_for_display as *const () as usize,
+            propdesc_is_canonical as *const () as usize,
+            // IPropertyDescriptionSearchInfo extends IPropertyDescription.
+            metadata::search_info as *const () as usize,
+            metadata::column_index as *const () as usize,
+            propdesc_get_canonical_name as *const () as usize, // GetProjectionString
+            metadata::max_size as *const () as usize,
+        ]
     })
 }
 
 unsafe fn create_propdesc(
-    desc: &'static SystemPropDesc,
+    desc: SystemPropDesc,
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    let obj = ComObj::new(prop_desc_vtbl(), PropertyDescInner { desc });
+    let flags = desc.view_flags();
+    create_propdesc_with_flags(desc, flags, riid, ppv)
+}
+
+unsafe fn create_propdesc_with_flags(
+    desc: SystemPropDesc,
+    view_flags: u32,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let obj = ComObj::new(prop_desc_vtbl(), PropertyDescInner { desc, view_flags, primary: None });
     let hr = propdesc_qi(obj, riid, ppv);
     com_release(obj);
     hr
@@ -1088,23 +1468,23 @@ unsafe extern "win64" fn propsys_get_desc_by_name(
 
 unsafe extern "win64" fn propsys_format_display(
     _this: *mut ComObj<PropertySystemInner>,
-    _key: *const u8,
+    key: *const u8,
     propvar: *const u8,
-    _flags: u32,
+    flags: i32,
     dest: *mut u16,
     dest_len: u32,
 ) -> HRESULT {
-    PropVariantToString(propvar, dest, dest_len)
+    PSFormatForDisplay(key, propvar, flags, dest, dest_len)
 }
 
 unsafe extern "win64" fn propsys_format_display_alloc(
     _this: *mut ComObj<PropertySystemInner>,
-    _key: *const u8,
+    key: *const u8,
     propvar: *const u8,
-    _flags: u32,
+    flags: i32,
     text: *mut *mut u16,
 ) -> HRESULT {
-    PropVariantToStringAlloc(propvar, text)
+    PSFormatForDisplayAlloc(key, propvar, flags, text)
 }
 
 unsafe extern "win64" fn propsys_register_schema(
@@ -1133,8 +1513,8 @@ fn prop_sys_vtbl() -> *const usize {
             com_release::<PropertySystemInner> as *const () as usize,
             propsys_get_desc as *const () as usize,
             propsys_get_desc_by_name as *const () as usize,
-            propdesc_not_impl as *const () as usize, // GetPropertyDescriptionListFromString
-            propdesc_not_impl as *const () as usize, // EnumeratePropertyDescriptions
+            properties::get_list as *const () as usize,
+            properties::enumerate as *const () as usize,
             propsys_format_display as *const () as usize,
             propsys_format_display_alloc as *const () as usize,
             propsys_register_schema as *const () as usize,
@@ -1227,7 +1607,7 @@ pub unsafe extern "win64" fn PSGetNameFromPropertyKey(
     let Some(desc) = find_system_prop_by_key(pk) else {
         return TYPE_E_ELEMENTNOTFOUND;
     };
-    let mem = alloc_cotask_wide(desc.canonical_name);
+    let mem = alloc_cotask_wide(&desc.canonical_name);
     if mem.is_null() {
         return E_OUTOFMEMORY;
     }
@@ -1235,16 +1615,16 @@ pub unsafe extern "win64" fn PSGetNameFromPropertyKey(
     S_OK
 }
 
-pub unsafe extern "win64" fn PSRegisterPropertySchema(_psz_path: LPCWSTR) -> HRESULT {
-    S_OK
+pub unsafe extern "win64" fn PSRegisterPropertySchema(path: LPCWSTR) -> HRESULT {
+    schema::register(path)
 }
 
-pub unsafe extern "win64" fn PSUnregisterPropertySchema(_psz_path: LPCWSTR) -> HRESULT {
-    E_NOTIMPL
+pub unsafe extern "win64" fn PSUnregisterPropertySchema(path: LPCWSTR) -> HRESULT {
+    schema::unregister(path)
 }
 
 pub unsafe extern "win64" fn PSRefreshPropertySchema() -> HRESULT {
-    S_OK
+    schema::refresh()
 }
 
 // ---------------------------------------------------------------------------
@@ -1300,6 +1680,10 @@ unsafe fn propvar_convert_number(
         return Err(E_INVALIDARG);
     }
     let vt = pv_vt(pv);
+    if vt & (VT_VECTOR | VT_ARRAY) != 0 {
+        let single = collections::single(pv)?;
+        return propvar_convert_number(single.raw.as_ptr(), dest_bits, dest_signed);
+    }
     let (val, src_signed): (i128, bool) = match vt {
         VT_I1 => (std::ptr::read_unaligned(pv.add(8) as *const i8) as i128, true),
         VT_UI1 => (std::ptr::read_unaligned(pv.add(8)) as i128, false),
@@ -1468,31 +1852,49 @@ pub unsafe extern "win64" fn PropVariantToUInt64(propvar_in: *const u8, ret: *mu
 }
 
 pub unsafe extern "win64" fn PropVariantToInt16WithDefault(propvar_in: *const u8, def: i16) -> i16 {
+    if propvar_in.is_null() || pv_vt(propvar_in) == VT_EMPTY {
+        return def;
+    }
     let mut v = 0i16;
     if PropVariantToInt16(propvar_in, &mut v) >= 0 { v } else { def }
 }
 
 pub unsafe extern "win64" fn PropVariantToUInt16WithDefault(propvar_in: *const u8, def: u16) -> u16 {
+    if propvar_in.is_null() || pv_vt(propvar_in) == VT_EMPTY {
+        return def;
+    }
     let mut v = 0u16;
     if PropVariantToUInt16(propvar_in, &mut v) >= 0 { v } else { def }
 }
 
 pub unsafe extern "win64" fn PropVariantToInt32WithDefault(propvar_in: *const u8, def: i32) -> i32 {
+    if propvar_in.is_null() || pv_vt(propvar_in) == VT_EMPTY {
+        return def;
+    }
     let mut v = 0i32;
     if PropVariantToInt32(propvar_in, &mut v) >= 0 { v } else { def }
 }
 
 pub unsafe extern "win64" fn PropVariantToUInt32WithDefault(propvar_in: *const u8, def: u32) -> u32 {
+    if propvar_in.is_null() || pv_vt(propvar_in) == VT_EMPTY {
+        return def;
+    }
     let mut v = 0u32;
     if PropVariantToUInt32(propvar_in, &mut v) >= 0 { v } else { def }
 }
 
 pub unsafe extern "win64" fn PropVariantToInt64WithDefault(propvar_in: *const u8, def: i64) -> i64 {
+    if propvar_in.is_null() || pv_vt(propvar_in) == VT_EMPTY {
+        return def;
+    }
     let mut v = 0i64;
     if PropVariantToInt64(propvar_in, &mut v) >= 0 { v } else { def }
 }
 
 pub unsafe extern "win64" fn PropVariantToUInt64WithDefault(propvar_in: *const u8, def: u64) -> u64 {
+    if propvar_in.is_null() || pv_vt(propvar_in) == VT_EMPTY {
+        return def;
+    }
     let mut v = 0u64;
     if PropVariantToUInt64(propvar_in, &mut v) >= 0 { v } else { def }
 }
@@ -1501,6 +1903,9 @@ pub unsafe extern "win64" fn PropVariantToBooleanWithDefault(
     propvar_in: *const u8,
     def: BOOL,
 ) -> BOOL {
+    if propvar_in.is_null() || pv_vt(propvar_in) == VT_EMPTY {
+        return def;
+    }
     let mut v = FALSE;
     if PropVariantToBoolean(propvar_in, &mut v) >= 0 { v } else { def }
 }
@@ -1514,6 +1919,13 @@ pub unsafe extern "win64" fn PropVariantToDouble(propvar_in: *const u8, ret: *mu
         return E_INVALIDARG;
     }
     match pv_vt(propvar_in) {
+        vt if vt & (VT_VECTOR | VT_ARRAY) != 0 => match collections::single(propvar_in) {
+            Ok(single) => PropVariantToDouble(single.raw.as_ptr(), ret),
+            Err(hr) => {
+                ret.write_unaligned(0.0);
+                hr
+            }
+        },
         VT_R8 => {
             std::ptr::write_unaligned(ret, std::ptr::read_unaligned(propvar_in.add(8) as *const f64));
             S_OK
@@ -1525,40 +1937,11 @@ pub unsafe extern "win64" fn PropVariantToDouble(propvar_in: *const u8, ret: *mu
             );
             S_OK
         }
-        VT_LPWSTR | VT_BSTR => {
-            let p = std::ptr::read_unaligned(propvar_in.add(8) as *const *const u16);
-            if p.is_null() {
-                std::ptr::write_unaligned(ret, 0.0);
-                return DISP_E_TYPEMISMATCH;
-            }
-            match strings::from_wide(p).trim().parse::<f64>() {
-                Ok(v) => {
-                    std::ptr::write_unaligned(ret, v);
-                    S_OK
-                }
-                Err(_) => {
-                    std::ptr::write_unaligned(ret, 0.0);
-                    DISP_E_TYPEMISMATCH
-                }
-            }
+        VT_UI8 => {
+            ret.write_unaligned(propvar_in.add(8).cast::<u64>().read_unaligned() as f64);
+            S_OK
         }
-        VT_LPSTR => {
-            let p = std::ptr::read_unaligned(propvar_in.add(8) as *const *const u8);
-            if p.is_null() {
-                std::ptr::write_unaligned(ret, 0.0);
-                return DISP_E_TYPEMISMATCH;
-            }
-            match strings::from_ansi(p).trim().parse::<f64>() {
-                Ok(v) => {
-                    std::ptr::write_unaligned(ret, v);
-                    S_OK
-                }
-                Err(_) => {
-                    std::ptr::write_unaligned(ret, 0.0);
-                    DISP_E_TYPEMISMATCH
-                }
-            }
-        }
+        VT_LPWSTR | VT_BSTR | VT_LPSTR => coercion::double_from_string(propvar_in, 0, ret),
         _ => match propvar_convert_number(propvar_in, 64, true) {
             Ok(v) => {
                 std::ptr::write_unaligned(ret, v as f64);
@@ -1572,12 +1955,26 @@ pub unsafe extern "win64" fn PropVariantToDouble(propvar_in: *const u8, ret: *mu
     }
 }
 
+crate::win64_bridge!(fn variant_to_double_with_default_impl(*const u8, f64) -> f64);
+
+unsafe extern "win64" fn variant_to_double_with_default_impl(var: *const u8, default: f64) -> f64 {
+    let mut value = 0.0;
+    if var.is_null() || pv_vt(var) == VT_EMPTY || VariantToDouble(var, &mut value) < 0 {
+        default
+    } else {
+        value
+    }
+}
+
 crate::win64_bridge!(fn prop_variant_to_double_with_default_impl(*const u8, f64) -> f64);
 
 unsafe extern "win64" fn prop_variant_to_double_with_default_impl(
     propvar_in: *const u8,
     dbl_default: f64,
 ) -> f64 {
+    if propvar_in.is_null() || pv_vt(propvar_in) == VT_EMPTY {
+        return dbl_default;
+    }
     let mut v = 0.0f64;
     if PropVariantToDouble(propvar_in, &mut v) >= 0 {
         v
@@ -1595,9 +1992,27 @@ pub unsafe extern "win64" fn PropVariantToBoolean(propvar_in: *const u8, ret: *m
         return E_INVALIDARG;
     }
     match pv_vt(propvar_in) {
+        vt if vt & (VT_VECTOR | VT_ARRAY) != 0 => {
+            return match collections::single(propvar_in) {
+                Ok(single) => PropVariantToBoolean(single.raw.as_ptr(), ret),
+                Err(hr) => hr,
+            };
+        }
         VT_BOOL => {
             let b = std::ptr::read_unaligned(propvar_in.add(8) as *const i16);
             std::ptr::write_unaligned(ret, (b == VARIANT_TRUE) as BOOL);
+            return S_OK;
+        }
+        VT_UI8 => {
+            ret.write_unaligned(BOOL::from(propvar_in.add(8).cast::<u64>().read_unaligned() != 0));
+            return S_OK;
+        }
+        VT_R4 | VT_R8 => {
+            let mut v = 0.0;
+            let hr = PropVariantToDouble(propvar_in, &mut v);
+            if hr < 0 { return hr; }
+            if !v.is_finite() { return HRESULT_ARITHMETIC_OVERFLOW; }
+            ret.write_unaligned(BOOL::from(v != 0.0));
             return S_OK;
         }
         VT_LPWSTR | VT_BSTR => {
@@ -1653,13 +2068,32 @@ pub unsafe extern "win64" fn PropVariantToStringAlloc(
         return E_INVALIDARG;
     }
     let s: Option<String> = match pv_vt(propvar_in) {
+        vt if vt & (VT_VECTOR | VT_ARRAY) != 0 => {
+            return collections::format_collection(propvar_in, ret);
+        }
+        VT_DATE | VT_FILETIME => {
+            let mut converted = [0u8; 24];
+            let hr = PropVariantChangeType(converted.as_mut_ptr(), propvar_in, 0, VT_LPWSTR);
+            if hr >= 0 {
+                // Transfer the CoTaskMem string to the caller.
+                ret.write_unaligned(converted.as_ptr().add(8).cast::<LPWSTR>().read_unaligned());
+            }
+            return hr;
+        }
         VT_EMPTY | VT_NULL => Some(String::new()),
         VT_LPSTR => {
             let p = std::ptr::read_unaligned(propvar_in.add(8) as *const *const u8);
             if p.is_null() {
                 return S_OK;
             }
-            Some(strings::from_ansi(p))
+            let units = match coercion::decode_ansi(p) {
+                Ok(v) => v,
+                Err(hr) => return hr,
+            };
+            let mem = alloc_cotask_wide_units(&units[..units.len() - 1]);
+            if mem.is_null() { return E_OUTOFMEMORY; }
+            ret.write_unaligned(mem);
+            return S_OK;
         }
         VT_LPWSTR | VT_BSTR => {
             let p = std::ptr::read_unaligned(propvar_in.add(8) as *const *const u16);
@@ -1720,10 +2154,13 @@ pub unsafe extern "win64" fn PropVariantToString(
     ret: *mut u16,
     cch: u32,
 ) -> HRESULT {
-    if ret.is_null() || cch == 0 {
+    if ret.is_null() {
         return E_INVALIDARG;
     }
     std::ptr::write_unaligned(ret, 0);
+    if cch == 0 {
+        return E_INVALIDARG;
+    }
     let mut alloc_str: *mut u16 = std::ptr::null_mut();
     let mut hr = PropVariantToStringAlloc(propvar_in, &mut alloc_str);
     if hr >= 0 {
@@ -1806,9 +2243,15 @@ pub unsafe extern "win64" fn PropVariantToGUID(propvar: *const u8, out_guid: *mu
             std::ptr::copy_nonoverlapping(p, out_guid, 16);
             S_OK
         }
+        vt if vt == (VT_ARRAY | VT_UI1) => {
+            if VariantGetElementCount(propvar) != 16 {
+                return E_INVALIDARG;
+            }
+            VariantToBuffer(propvar, out_guid.cast(), 16)
+        }
         VT_BSTR | VT_LPWSTR => {
             let p = std::ptr::read_unaligned(propvar.add(8) as *const *const u16);
-            if p.is_null() {
+            if p.is_null() || (pv_vt(propvar) == VT_BSTR && SysStringLen(p) as usize != GUID_STR_LEN) {
                 return E_INVALIDARG;
             }
             let units = strings::wide_vec_unaligned(p);
@@ -1834,42 +2277,25 @@ pub unsafe extern "win64" fn PropVariantToBuffer(
         return E_INVALIDARG;
     }
     match pv_vt(propvar_in) {
-        vt if vt == (VT_VECTOR | VT_UI1) => {
-            let c_elems = std::ptr::read_unaligned(propvar_in.add(8) as *const u32);
-            let p_elems = std::ptr::read_unaligned(propvar_in.add(16) as *const *const u8);
-            if cb > c_elems {
+        vt if vt == VT_BLOB || vt == (VT_VECTOR | VT_UI1) => {
+            let count = propvar_in.add(8).cast::<u32>().read_unaligned();
+            let data = propvar_in.add(16).cast::<*const u8>().read_unaligned();
+            if cb > count || (cb != 0 && data.is_null()) {
                 return E_FAIL;
             }
-            if cb > 0 {
-                if p_elems.is_null() {
-                    return E_FAIL;
-                }
-                std::ptr::copy_nonoverlapping(p_elems, ret as *mut u8, cb as usize);
+            if cb != 0 {
+                std::ptr::copy(data, ret.cast::<u8>(), cb as usize);
             }
             S_OK
         }
-        VT_BLOB => {
-            let c_elems = std::ptr::read_unaligned(propvar_in.add(8) as *const u32);
-            let p_elems = std::ptr::read_unaligned(propvar_in.add(16) as *const *const u8);
-            if cb > c_elems {
-                return E_FAIL;
-            }
-            if cb > 0 {
-                if p_elems.is_null() {
-                    return E_FAIL;
-                }
-                std::ptr::copy_nonoverlapping(p_elems, ret as *mut u8, cb as usize);
-            }
-            S_OK
-        }
-        vt if vt == (VT_ARRAY | VT_UI1) => E_NOTIMPL,
+        vt if vt == (VT_ARRAY | VT_UI1) => VariantToBuffer(propvar_in, ret, cb),
         _ => E_INVALIDARG,
     }
 }
 
 pub unsafe extern "win64" fn PropVariantToFileTime(
     propvar: *const u8,
-    _flags: i32,
+    flags: i32,
     timestamp: *mut FILETIME,
 ) -> HRESULT {
     if propvar.is_null() || timestamp.is_null() {
@@ -1878,111 +2304,10 @@ pub unsafe extern "win64" fn PropVariantToFileTime(
     match pv_vt(propvar) {
         VT_FILETIME => {
             let ft = std::ptr::read_unaligned(propvar.add(8) as *const FILETIME);
-            std::ptr::write_unaligned(timestamp, ft);
-            S_OK
+            scalars::filetime_out(ft, flags, timestamp)
         }
-        VT_EMPTY => E_INVALIDARG,
-        _ => E_NOTIMPL,
-    }
-}
-
-pub unsafe extern "win64" fn PropVariantToUInt32Vector(
-    propvar: *const u8,
-    buffer: *mut u32,
-    size: u32,
-    count: *mut u32,
-) -> HRESULT {
-    if propvar.is_null() || count.is_null() {
-        return E_INVALIDARG;
-    }
-    std::ptr::write_unaligned(count, 0);
-    if pv_vt(propvar) != (VT_VECTOR | VT_UI4) {
-        return E_INVALIDARG;
-    }
-    let c_elems = std::ptr::read_unaligned(propvar.add(8) as *const u32);
-    let p_elems = std::ptr::read_unaligned(propvar.add(16) as *const *const u32);
-    let n = c_elems.min(size);
-    if n > 0 {
-        if buffer.is_null() || p_elems.is_null() {
-            return E_INVALIDARG;
-        }
-        std::ptr::copy_nonoverlapping(p_elems as *const u8, buffer as *mut u8, n as usize * 4);
-    }
-    std::ptr::write_unaligned(count, n);
-    if c_elems > size {
-        STRSAFE_E_INSUFFICIENT_BUFFER
-    } else {
-        S_OK
-    }
-}
-
-pub unsafe extern "win64" fn PropVariantGetStringElem(
-    propvar: *const u8,
-    idx: u32,
-    ret: *mut *mut u16,
-) -> HRESULT {
-    if propvar.is_null() || ret.is_null() {
-        return E_INVALIDARG;
-    }
-    write_null_out(ret);
-    let wstr: LPCWSTR = match pv_vt(propvar) {
-        VT_BSTR | VT_LPWSTR => {
-            if idx != 0 {
-                return E_INVALIDARG;
-            }
-            std::ptr::read_unaligned(propvar.add(8) as *const LPCWSTR)
-        }
-        vt if vt == (VT_BSTR | VT_VECTOR) || vt == (VT_LPWSTR | VT_VECTOR) => {
-            let c_elems = std::ptr::read_unaligned(propvar.add(8) as *const u32);
-            let p_elems = std::ptr::read_unaligned(propvar.add(16) as *const *const LPCWSTR);
-            if idx >= c_elems || p_elems.is_null() {
-                return E_INVALIDARG;
-            }
-            std::ptr::read_unaligned(p_elems.add(idx as usize))
-        }
-        vt if vt == (VT_BSTR | VT_ARRAY) => {
-            let psa = std::ptr::read_unaligned(propvar.add(8) as *const *mut u8);
-            if psa.is_null() || SafeArrayGetDim(psa as *const u16) != 1 {
-                return E_INVALIDARG;
-            }
-            let mut l = idx as i32;
-            let mut elem: *mut u16 = std::ptr::null_mut();
-            let hr = SafeArrayGetElement(psa, &mut l, &mut elem as *mut *mut u16 as *mut c_void);
-            if hr < 0 {
-                return hr;
-            }
-            let units = strings::wide_vec_unaligned(elem);
-            SysFreeString(elem);
-            let mem = alloc_cotask_wide_units(&units);
-            if mem.is_null() {
-                return E_OUTOFMEMORY;
-            }
-            std::ptr::write_unaligned(ret, mem);
-            return S_OK;
-        }
-        _ => return E_INVALIDARG,
-    };
-
-    let units = strings::wide_vec_unaligned(wstr);
-    let mem = alloc_cotask_wide_units(&units);
-    if mem.is_null() {
-        return E_OUTOFMEMORY;
-    }
-    std::ptr::write_unaligned(ret, mem);
-    S_OK
-}
-
-pub unsafe extern "win64" fn PropVariantGetElementCount(propvar: *const u8) -> u32 {
-    if propvar.is_null() {
-        return 0;
-    }
-    let vt = pv_vt(propvar);
-    if vt == VT_EMPTY || vt == VT_NULL {
-        0
-    } else if (vt & VT_VECTOR) != 0 {
-        std::ptr::read_unaligned(propvar.add(8) as *const u32)
-    } else {
-        1
+        VT_DATE => VariantToFileTime(propvar, flags, timestamp),
+        _ => E_INVALIDARG,
     }
 }
 
@@ -2179,18 +2504,22 @@ pub unsafe extern "win64" fn InitPropVariantFromStringVector(
     count: u32,
     ppropvar: *mut u8,
 ) -> HRESULT {
-    if ppropvar.is_null() || (count > 0 && strs.is_null()) {
+    if ppropvar.is_null() {
         return E_INVALIDARG;
     }
     pv_init(ppropvar);
-    let arr = CoTaskMemAlloc((count.max(1) as usize) * std::mem::size_of::<*mut u16>())
-        as *mut *mut u16;
+    if count != 0 && strs.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(bytes) = count.max(1).checked_mul(std::mem::size_of::<LPWSTR>() as u32) else {
+        return HRESULT_ARITHMETIC_OVERFLOW;
+    };
+    let arr = CoTaskMemAlloc(bytes as usize).cast::<LPWSTR>();
     if arr.is_null() {
         return E_OUTOFMEMORY;
     }
-    if count > 0 {
-        std::ptr::write_bytes(arr, 0, count as usize);
-    }
+    // Publish each completed pointer by increasing cElems. On failure,
+    // PropVariantClear visits only that initialized prefix.
     pv_set_vt(ppropvar, VT_VECTOR | VT_LPWSTR);
     std::ptr::write_unaligned(ppropvar.add(8) as *mut u32, 0);
     std::ptr::write_unaligned(ppropvar.add(16) as *mut *mut *mut u16, arr);
@@ -2288,8 +2617,10 @@ pub unsafe extern "win64" fn InitVariantFromFileTime(
     if crate::kernel32::time::FileTimeToSystemTime(ft, &mut st) == FALSE {
         return E_INVALIDARG;
     }
-    let mut vtime: f64 = 0.0;
-    if crate::misc::oleaut32::SystemTimeToVariantTime(&st as *const SYSTEMTIME as *const u16, &mut vtime) == FALSE {
+    // Wine 12 dlls/propsys/tests/propsys.c compares this result to the
+    // Automation conversion exactly, including its whole-second precision.
+    let mut vtime = 0.0;
+    if crate::misc::oleaut32::SystemTimeToVariantTime((&raw const st).cast(), &mut vtime) == FALSE {
         return E_INVALIDARG;
     }
     pv_set_vt(pvar, VT_DATE);
@@ -2304,34 +2635,22 @@ pub unsafe extern "win64" fn InitVariantFromFileTime(
 pub unsafe extern "win64" fn PropVariantChangeType(
     ppropvar_dest: *mut u8,
     propvar_src: *const u8,
-    _flags: i32,
+    flags: i32,
     vt: u16,
 ) -> HRESULT {
-    if ppropvar_dest.is_null() || propvar_src.is_null() {
+    if ppropvar_dest.is_null() || propvar_src.is_null() || std::ptr::eq(propvar_src, ppropvar_dest) {
         return E_INVALIDARG;
     }
     let src_vt = pv_vt(propvar_src);
+    pv_init(ppropvar_dest);
+    if flags & !0x1f != 0 {
+        return E_INVALIDARG;
+    }
     if vt == src_vt {
         return PropVariantCopy(ppropvar_dest, propvar_src);
     }
-    pv_init(ppropvar_dest);
-
-    if src_vt == VT_FILETIME && vt == VT_LPSTR {
-        let ft = std::ptr::read_unaligned(propvar_src.add(8) as *const FILETIME);
-        let mut st = SYSTEMTIME::default();
-        let _ = crate::kernel32::time::FileTimeToSystemTime(&ft, &mut st);
-        let text = format!(
-            "{:04}/{:02}/{:02}:{:02}:{:02}:{:02}.{:03}\0",
-            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
-        );
-        let mem = CoTaskMemAlloc(text.len()) as *mut u8;
-        if mem.is_null() {
-            return E_OUTOFMEMORY;
-        }
-        std::ptr::copy_nonoverlapping(text.as_ptr(), mem, text.len());
-        pv_set_vt(ppropvar_dest, VT_LPSTR);
-        std::ptr::write_unaligned(ppropvar_dest.add(8) as *mut *mut u8, mem);
-        return S_OK;
+    if let Some(hr) = coercion::special(ppropvar_dest, propvar_src, flags, vt) {
+        return hr;
     }
 
     match vt {
@@ -2410,6 +2729,9 @@ pub unsafe extern "win64" fn PropVariantChangeType(
             let mut v = 0.0f64;
             let hr = PropVariantToDouble(propvar_src, &mut v);
             if hr >= 0 {
+                if v.is_finite() && v.abs() > f32::MAX as f64 {
+                    return HRESULT_ARITHMETIC_OVERFLOW;
+                }
                 pv_set_vt(ppropvar_dest, VT_R4);
                 std::ptr::write_unaligned(ppropvar_dest.add(8) as *mut f32, v as f32);
             }
@@ -2454,30 +2776,7 @@ pub unsafe extern "win64" fn PropVariantChangeType(
             }
             hr
         }
-        VT_LPSTR => {
-            let mut ws: *mut u16 = std::ptr::null_mut();
-            let hr = PropVariantToStringAlloc(propvar_src, &mut ws);
-            if hr < 0 {
-                return hr;
-            }
-            let text = if ws.is_null() {
-                String::new()
-            } else {
-                let s = strings::from_wide(ws);
-                CoTaskMemFree(ws as *mut c_void);
-                s
-            };
-            let bytes = text.as_bytes();
-            let mem = CoTaskMemAlloc(bytes.len() + 1) as *mut u8;
-            if mem.is_null() {
-                return E_OUTOFMEMORY;
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem, bytes.len());
-            std::ptr::write_unaligned(mem.add(bytes.len()), 0);
-            pv_set_vt(ppropvar_dest, VT_LPSTR);
-            std::ptr::write_unaligned(ppropvar_dest.add(8) as *mut *mut u8, mem);
-            S_OK
-        }
+        VT_LPSTR => coercion::narrow(ppropvar_dest, propvar_src),
         VT_CLSID => {
             let mut g = [0u8; 16];
             let hr = PropVariantToGUID(propvar_src, g.as_mut_ptr());
@@ -2491,35 +2790,14 @@ pub unsafe extern "win64" fn PropVariantChangeType(
     }
 }
 
-unsafe fn coerce_propvar_to_vt(propvar: *mut u8, target_vt: u16) -> HRESULT {
-    let cur_vt = pv_vt(propvar);
-    if cur_vt == VT_EMPTY || cur_vt == target_vt {
-        return S_OK;
-    }
-    let mut converted = [0u8; 24];
-    let hr = PropVariantChangeType(converted.as_mut_ptr(), propvar, 0, target_vt);
-    if hr < 0 {
-        return hr;
-    }
-    let _ = PropVariantClear(propvar);
-    std::ptr::copy_nonoverlapping(converted.as_ptr(), propvar, 24);
-    S_OK
-}
-
 pub unsafe extern "win64" fn PSCoerceToCanonicalValue(
     key: *const u8,
     ppropvar: *mut u8,
 ) -> HRESULT {
-    if key.is_null() || ppropvar.is_null() {
-        return E_POINTER;
-    }
-    let Some(pk) = read_pkey(key) else {
-        return E_INVALIDARG;
-    };
-    let Some(desc) = find_system_prop_by_key(pk) else {
-        return TYPE_E_ELEMENTNOTFOUND;
-    };
-    coerce_propvar_to_vt(ppropvar, desc.vt)
+    let desc = read_pkey(key)
+        .ok_or(E_POINTER)
+        .and_then(|pk| find_system_prop_by_key(pk).ok_or(TYPE_E_ELEMENTNOTFOUND));
+    canonical::coerce(desc.as_ref().map_err(|hr| *hr), ppropvar)
 }
 
 unsafe fn propvar_is_empty_or_null(pv: *const u8) -> bool {
@@ -2532,6 +2810,16 @@ unsafe fn propvar_is_empty_or_null(pv: *const u8) -> bool {
     }
     if vt == VT_CLSID {
         return std::ptr::read_unaligned(pv.add(8) as *const *const u8).is_null();
+    }
+    if vt & !VT_TYPEMASK == VT_ARRAY {
+        let array = pv.add(8).cast::<*const u8>().read_unaligned();
+        if array.is_null() {
+            return true;
+        }
+        // Wine's isemptyornull tests each cElements field. An all-zero
+        // SAFEARRAY is empty for PROPVARIANT comparison only.
+        let dims = SafeArrayGetDim(array.cast()) as usize;
+        return (0..dims).all(|i| array.add(24 + i * 8).cast::<u32>().read_unaligned() == 0);
     }
     if (vt & VT_VECTOR) != 0 {
         return std::ptr::read_unaligned(pv.add(8) as *const u32) == 0;
@@ -2550,7 +2838,7 @@ fn ord_to_i32(o: std::cmp::Ordering) -> i32 {
 pub unsafe extern "win64" fn PropVariantCompareEx(
     propvar1: *const u8,
     propvar2: *const u8,
-    _unit: i32,
+    unit: i32,
     flags: i32,
 ) -> i32 {
     let empty_gt = (flags & PVCF_TREATEMPTYASGREATERTHAN) != 0;
@@ -2612,6 +2900,8 @@ pub unsafe extern "win64" fn PropVariantCompareEx(
             let b = std::ptr::read_unaligned(pv2.add(8) as *const i64);
             ord_to_i32(a.cmp(&b))
         }
+        VT_DATE => coercion::compare_dates(propvar1, pv2, unit),
+        VT_FILETIME if (1..=6).contains(&unit) => coercion::compare_dates(propvar1, pv2, unit),
         VT_UI8 | VT_FILETIME => {
             let a = std::ptr::read_unaligned(propvar1.add(8) as *const u64);
             let b = std::ptr::read_unaligned(pv2.add(8) as *const u64);
@@ -2632,24 +2922,7 @@ pub unsafe extern "win64" fn PropVariantCompareEx(
             let b = std::ptr::read_unaligned(pv2.add(8) as *const f64);
             if a > b { 1 } else if a < b { -1 } else { 0 }
         }
-        VT_BSTR | VT_LPWSTR => {
-            let s1 = strings::from_wide(std::ptr::read_unaligned(propvar1.add(8) as *const LPCWSTR));
-            let s2 = strings::from_wide(std::ptr::read_unaligned(pv2.add(8) as *const LPCWSTR));
-            if (flags & (PVCF_USESTRCMPI | PVCF_USESTRCMPIC)) != 0 {
-                ord_to_i32(s1.to_lowercase().cmp(&s2.to_lowercase()))
-            } else {
-                ord_to_i32(s1.cmp(&s2))
-            }
-        }
-        VT_LPSTR => {
-            let s1 = strings::from_ansi(std::ptr::read_unaligned(propvar1.add(8) as *const LPCSTR));
-            let s2 = strings::from_ansi(std::ptr::read_unaligned(pv2.add(8) as *const LPCSTR));
-            if (flags & (PVCF_USESTRCMPI | PVCF_USESTRCMPIC)) != 0 {
-                ord_to_i32(s1.to_ascii_lowercase().cmp(&s2.to_ascii_lowercase()))
-            } else {
-                ord_to_i32(s1.cmp(&s2))
-            }
-        }
+        VT_BSTR | VT_LPWSTR | VT_LPSTR => coercion::compare_strings(propvar1, pv2, flags),
         VT_CLSID => {
             let p1 = std::ptr::read_unaligned(propvar1.add(8) as *const *const u8);
             let p2 = std::ptr::read_unaligned(pv2.add(8) as *const *const u8);
@@ -2665,6 +2938,9 @@ pub unsafe extern "win64" fn PropVariantCompareEx(
             let s1 = if c1 > 0 && !p1.is_null() { std::slice::from_raw_parts(p1, c1) } else { &[] };
             let s2 = if c2 > 0 && !p2.is_null() { std::slice::from_raw_parts(p2, c2) } else { &[] };
             ord_to_i32(s1.cmp(s2))
+        }
+        vt if matches!(vt & !VT_TYPEMASK, VT_VECTOR | VT_ARRAY) => {
+            collections::compare(propvar1, pv2, unit, flags)
         }
         _ => -1,
     };
@@ -2698,67 +2974,15 @@ fn validate_variant_type(vt: u16) -> HRESULT {
 }
 
 pub unsafe extern "win64" fn PropVariantToVariant(propvar: *const u8, var: *mut u8) -> HRESULT {
-    if propvar.is_null() || var.is_null() {
-        return E_INVALIDARG;
-    }
-    VariantInit(var);
-    let vt = pv_vt(propvar);
-    match vt {
-        VT_EMPTY | VT_NULL => {
-            pv_set_vt(var, vt);
-            S_OK
-        }
-        VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_I8 | VT_UI8 | VT_BOOL | VT_R4
-        | VT_R8 => {
-            std::ptr::copy_nonoverlapping(propvar, var, 24);
-            S_OK
-        }
-        VT_LPSTR | VT_LPWSTR | VT_BSTR | VT_CLSID => {
-            let mut bstr: *mut u16 = std::ptr::null_mut();
-            let hr = PropVariantToBSTR(propvar, &mut bstr);
-            if hr >= 0 {
-                pv_set_vt(var, VT_BSTR);
-                std::ptr::write_unaligned(var.add(8) as *mut *mut u16, bstr);
-            }
-            hr
-        }
-        _ => E_INVALIDARG,
-    }
+    conversion::to_variant(propvar, var, 0)
 }
 
 pub unsafe extern "win64" fn VariantToPropVariant(var: *const u8, propvar: *mut u8) -> HRESULT {
-    if var.is_null() || propvar.is_null() {
-        return E_INVALIDARG;
-    }
-    let vt = pv_vt(var);
-    let hr = validate_variant_type(vt);
-    if hr < 0 {
-        return hr;
-    }
-    pv_init(propvar);
-    match vt {
-        VT_EMPTY | VT_NULL => {
-            pv_set_vt(propvar, vt);
-            S_OK
-        }
-        VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_I8 | VT_UI8 | VT_BOOL | VT_R4
-        | VT_R8 => {
-            std::ptr::copy_nonoverlapping(var, propvar, 24);
-            S_OK
-        }
-        VT_BSTR => {
-            let src = std::ptr::read_unaligned(var.add(8) as *const *const u16);
-            let dup = SysAllocString(src);
-            pv_set_vt(propvar, VT_BSTR);
-            std::ptr::write_unaligned(propvar.add(8) as *mut *mut u16, dup);
-            S_OK
-        }
-        _ => E_INVALIDARG,
-    }
+    conversion::to_property(var, propvar)
 }
 
 pub unsafe extern "win64" fn VariantCompare(var1: *const u8, var2: *const u8) -> i32 {
-    PropVariantCompareEx(var1, var2, 0, 0)
+    coercion::compare_variants(var1, var2)
 }
 
 pub unsafe extern "win64" fn VariantToGUID(pvar: *const u8, out_guid: *mut u8) -> HRESULT {
@@ -2789,7 +3013,27 @@ pub unsafe extern "win64" fn VariantToGUID(pvar: *const u8, out_guid: *mut u8) -
 }
 
 pub unsafe extern "win64" fn VariantToString(var: *const u8, ret: *mut u16, cch: u32) -> HRESULT {
-    PropVariantToString(var, ret, cch)
+    if ret.is_null() {
+        return E_INVALIDARG;
+    }
+    ret.write_unaligned(0);
+    if cch == 0 {
+        return E_INVALIDARG;
+    }
+    let mut text = std::ptr::null_mut();
+    let hr = VariantToStringAlloc(var, &mut text);
+    if hr < 0 {
+        return hr;
+    }
+    let len = strings::wcslen(text);
+    let hr = if len >= cch as usize {
+        STRSAFE_E_INSUFFICIENT_BUFFER
+    } else {
+        std::ptr::copy_nonoverlapping(text.cast::<u8>(), ret.cast::<u8>(), 2 * (len + 1));
+        S_OK
+    };
+    CoTaskMemFree(text.cast());
+    hr
 }
 
 pub unsafe extern "win64" fn VariantToStringWithDefault(
@@ -2888,6 +3132,9 @@ pub unsafe extern "win64" fn DllGetClassObject(
     let Some(clsid) = read_guid(rclsid as *const Guid) else {
         return E_INVALIDARG;
     };
+    if clsid == proxy::CLSID {
+        return proxy::class_object(rclsid, riid, ppv);
+    }
     let is_store = if clsid == CLSID_InMemoryPropertyStore {
         true
     } else if clsid == CLSID_PropertySystem {
@@ -2908,7 +3155,57 @@ pub unsafe extern "win64" fn DllCanUnloadNow() -> HRESULT {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::misc::oleaut32::SysFreeString;
     use crate::com::{com_call_release, com_call_slot};
+
+    #[test]
+    fn property_key_partial_fields_and_staged_pid_match_native_failures() {
+        unsafe {
+            let text = "{12345678-90AB-CDEF-0123-456789ABCDEF}";
+            let expected = guid("12345678-90ab-cdef-0123-456789abcdef").to_bytes();
+            let mut storage = [0xccu8; 22];
+            let p = storage.as_mut_ptr().add(1);
+            for (n, fields) in [(0, 0), (8, 0), (9, 4), (14, 4), (15, 6), (19, 6),
+                (20, 8), (22, 9), (24, 9), (25, 10), (33, 14), (37, 15), (38, 16)]
+            {
+                let input = strings::to_wide_z(&text[..n]);
+                assert_eq!(PSPropertyKeyFromString(input.as_ptr(), p), E_INVALIDARG);
+                let mut partial = [0u8; 20];
+                partial[..fields].copy_from_slice(&expected[..fields]);
+                assert_eq!(p.cast::<[u8; 20]>().read_unaligned(), partial, "prefix {n}");
+            }
+            for (suffix, id) in [(" -1", 1), (" - -2", u32::MAX - 1), (",-1", u32::MAX),
+                (", - 2", 0), (",,7", 0), (" 4294967296", 0)]
+            {
+                let input = strings::to_wide_z(&format!("{text}{suffix}"));
+                assert_eq!(PSPropertyKeyFromString(input.as_ptr(), p), S_OK);
+                assert_eq!(read_pkey(p).unwrap().pid, id, "{suffix}");
+            }
+            assert_eq!([storage[0], storage[21]], [0xcc; 2]);
+            p.add(16).cast::<u32>().write_unaligned(u32::MAX);
+            for cap in 40..=50usize {
+                let mut raw = [0xabu8; 103];
+                let out = raw.as_mut_ptr().add(1).cast::<u16>();
+                let hr = PSStringFromPropertyKey(p, out, cap as u32);
+                assert_eq!([raw[0], raw[cap * 2 + 1]], [0xab; 2]);
+                if cap == 50 {
+                    assert_eq!(hr, S_OK);
+                    assert_eq!(strings::from_wide(out), format!("{text} 4294967295"));
+                } else {
+                    assert_eq!(hr, E_NOT_SUFFICIENT_BUFFER);
+                    if cap == 40 {
+                        assert!(raw.iter().all(|&b| b == 0xab));
+                    } else {
+                        assert_eq!(out.read_unaligned(), 0);
+                        assert_eq!(strings::from_wide(out.add(1)), format!("{} ", &text[1..]));
+                        for (i, ch) in "927694924".encode_utf16().take(cap - 40).enumerate() {
+                            assert_eq!(out.add(40 + i).read_unaligned(), ch);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn property_key_string_roundtrip() {
@@ -2935,6 +3232,51 @@ mod tests {
                 PSStringFromPropertyKey(&pk as *const PropertyKey as *const u8, small.as_mut_ptr(), 20),
                 E_NOT_SUFFICIENT_BUFFER
             );
+        }
+    }
+
+    #[test]
+    fn memory_cache_distinguishes_missing_numeric_keys_from_named_sections() {
+        unsafe {
+            let mut store = std::ptr::null_mut();
+            let iid = IID_IPropertyStoreCache.to_bytes();
+            assert_eq!(PSCreateMemoryPropertyStore(iid.as_ptr(), &mut store), S_OK);
+            let mut caps = std::ptr::null_mut();
+            assert_eq!(com_call_qi(store, &IID_IPropertyStoreCapabilities, &mut caps), S_OK);
+            assert_eq!(com_call_slot(caps, 3, 0, 0, 0), E_POINTER);
+            let mut key = [0u8; 21];
+            let k = key.as_mut_ptr().add(1);
+            for (fmtid, expected) in [
+                (FMTID_STORAGE, TYPE_E_ELEMENTNOTFOUND),
+                (FMTID_NAMED_PROPERTIES, E_FAIL),
+            ] {
+                write_pkey(k, PropertyKey { fmtid, pid: 42 });
+                let writable = if fmtid == FMTID_NAMED_PROPERTIES { S_FALSE } else { S_OK };
+                assert_eq!(com_call_slot(caps, 3, k as u64, 0, 0), writable);
+                let mut value = [0xabu8; 26];
+                let mut state = [0xcdu8; 6];
+                let v = value.as_mut_ptr().add(1);
+                let p = state.as_mut_ptr().add(1).cast::<u32>();
+                assert_eq!(com_call_slot(store, 8, k as u64, p as u64, 0), expected);
+                assert_eq!(p.read_unaligned(), PSC_NORMAL);
+                p.write_unaligned(2);
+                assert_eq!(com_call_slot(store, 9, k as u64, v as u64, p as u64), expected);
+                assert_eq!(p.read_unaligned(), PSC_NORMAL);
+                assert_eq!(v.cast::<u16>().read_unaligned(), VT_EMPTY);
+                assert_eq!((state[0], state[5]), (0xcd, 0xcd));
+                assert_eq!((value[0], value[25]), (0xab, 0xab));
+                assert_eq!(com_call_slot(store, 10, k as u64, 2, 0), expected);
+                if fmtid == FMTID_NAMED_PROPERTIES {
+                    for slot in [5, 6, 11] {
+                        assert_eq!(com_call_slot(store, slot, k as u64, v as u64, 0), E_FAIL);
+                    }
+                }
+            }
+            com_call_release(caps);
+            let mut count = 10u32;
+            assert_eq!(com_call_slot(store, 3, (&mut count as *mut u32) as u64, 0, 0), S_OK);
+            assert_eq!(count, 0);
+            com_call_release(store);
         }
     }
 
@@ -3164,6 +3506,17 @@ mod tests {
             let mut ncount: u32 = 0;
             assert_eq!(com_call_slot(store, 5, (&mut ncount as *mut u32) as u64, 0, 0), S_OK);
             assert_eq!(ncount, 1);
+            let mut output = [0xabu8; 10];
+            let name = output.as_mut_ptr().add(1).cast::<*mut u16>();
+            assert_eq!(com_call_slot(store, 6, 0, name as u64, 0), S_OK);
+            let allocated = name.read_unaligned();
+            assert!(!allocated.is_null());
+            assert_eq!(SysStringLen(allocated), 6);
+            assert_eq!(strings::from_wide(allocated), "Author");
+            crate::misc::oleaut32::SysFreeString(allocated);
+            assert_eq!(com_call_slot(store, 6, 1, name as u64, 0), E_INVALIDARG);
+            assert!(name.read_unaligned().is_null());
+            assert_eq!((output[0], output[9]), (0xab, 0xab));
             // GetNamedValue (slot 3)
             let mut pv_out = [0u8; 24];
             assert_eq!(

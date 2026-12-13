@@ -4964,3 +4964,218 @@ fn schannel_tls13_preserves_trailing_app_data_across_buffer_too_small() {
         crypt32::CertFreeCertificateContext(server_cert);
     }
 }
+
+// Package discovery and local name checks based on Wine 12.0-rc2
+// dlls/secur32/tests/secur32.c, Copyright 2006 Robert Reif (LGPL-2.1-or-later).
+#[test]
+fn local_sspi_exports_match_the_function_table_and_legacy_aliases() {
+    type Enumerate = unsafe extern "win64" fn(*mut u32, *mut *mut c_void) -> i32;
+    type Seal = unsafe extern "win64" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
+    type Unseal = unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut u32) -> i32;
+    type UserA = unsafe extern "win64" fn(u32, *mut u8, *mut u32) -> u8;
+    type UserW = unsafe extern "win64" fn(u32, *mut u16, *mut u32) -> u8;
+    let seal: Seal = EncryptMessage;
+    let unseal: Unseal = DecryptMessage;
+    let enum_a: Enumerate = EnumerateSecurityPackagesA;
+    let enum_w: Enumerate = EnumerateSecurityPackagesW;
+    let user_a: UserA = GetUserNameExA;
+    let user_w: UserW = GetUserNameExW;
+    for dll in ["secur32.dll", "sspicli.dll", "security.dll"] {
+        for (name, func) in [
+            ("EnumerateSecurityPackagesA", enum_a as *const ()),
+            ("EnumerateSecurityPackagesW", enum_w as *const ()),
+            ("SealMessage", seal as *const ()),
+            ("UnsealMessage", unseal as *const ()),
+        ] {
+            assert_eq!(crate::lookup(dll, name), Some(func), "{dll}!{name}");
+        }
+    }
+    for dll in ["secur32.dll", "sspicli.dll"] {
+        assert_eq!(
+            crate::lookup(dll, "GetUserNameExA"),
+            Some(user_a as *const ())
+        );
+        assert_eq!(
+            crate::lookup(dll, "GetUserNameExW"),
+            Some(user_w as *const ())
+        );
+    }
+    unsafe {
+        for (p, enumerate) in [
+            (InitSecurityInterfaceA(), enum_a),
+            (InitSecurityInterfaceW(), enum_w),
+        ] {
+            let table = &*p.cast::<SecurityFunctionTable>();
+            assert_eq!(table.slots[0], enumerate as usize);
+            assert_eq!(table.slots[24], seal as usize);
+            assert_eq!(table.slots[25], unseal as usize);
+        }
+    }
+}
+
+#[test]
+fn sspi_local_free_releases_local_storage() {
+    use crate::kernel32::memory::{LocalAlloc, LocalFlags, LocalSize};
+    let release: unsafe extern "win64" fn(*mut c_void) = SspiLocalFree;
+    for dll in ["secur32.dll", "sspicli.dll"] {
+        assert_eq!(
+            crate::lookup(dll, "SspiLocalFree"),
+            Some(release as *const ())
+        );
+    }
+    unsafe {
+        // A movable handle stays addressable after freeing its data, so the
+        // handle table can prove release without reading freed storage.
+        let handle = LocalAlloc(2, 24);
+        assert!(!handle.is_null());
+        assert_eq!(LocalSize(handle), 24);
+        release(handle);
+        assert_eq!(LocalFlags(handle), 0x8000); // LMEM_INVALID_HANDLE
+        assert_eq!(
+            crate::teb::last_error(),
+            crate::types::err::ERROR_INVALID_HANDLE
+        );
+        crate::teb::set_last_error(0x1234);
+        release(std::ptr::null_mut());
+        assert_eq!(crate::teb::last_error(), 0x1234);
+    }
+}
+
+#[test]
+fn packages_are_queryable_independent_snapshots_with_unaligned_outputs() {
+    use std::ptr::null_mut;
+    unsafe {
+        for wide in [false, true] {
+            let enumerate = if wide {
+                EnumerateSecurityPackagesW
+            } else {
+                EnumerateSecurityPackagesA
+            };
+            let mut outputs = [0xabu8; 15];
+            let count = outputs.as_mut_ptr().add(1).cast::<u32>();
+            let out = outputs.as_mut_ptr().add(6).cast::<*mut c_void>();
+            assert_eq!(enumerate(count, null_mut()), schannel::SEC_E_INVALID_TOKEN);
+            assert_eq!(enumerate(null_mut(), out), schannel::SEC_E_INVALID_TOKEN);
+            assert_eq!(outputs, [0xab; 15]);
+            assert_eq!(enumerate(count, out), SEC_E_OK);
+            assert_eq!(count.read_unaligned(), 2);
+            assert_eq!([outputs[0], outputs[5], outputs[14]], [0xab; 3]);
+            let list = out.read_unaligned();
+            let unified = "Microsoft Unified Security Protocol Provider";
+            let expected = [
+                (unified, unified),
+                ("Schannel", "Schannel Security Package"),
+            ];
+            for (index, (name, comment)) in expected.into_iter().enumerate() {
+                let check = |base: *mut c_void, records: usize, i: usize| {
+                    let record = base.cast::<u8>().add(i * 32);
+                    assert_eq!(record.cast::<u32>().read_unaligned(), 0x0001_07b3);
+                    assert_eq!(record.add(4).cast::<u16>().read_unaligned(), 1);
+                    assert_eq!(record.add(6).cast::<u16>().read_unaligned(), 14);
+                    assert_eq!(record.add(8).cast::<u32>().read_unaligned(), 16384);
+                    let bytes = crate::heap::size(base).unwrap();
+                    for (offset, text) in [(16, name), (24, comment)] {
+                        let p = record.add(offset).cast::<*mut u8>().read_unaligned();
+                        let len = (text.len() + 1) * if wide { 2 } else { 1 };
+                        assert!(p as usize >= base as usize + records * 32);
+                        assert!(p as usize + len <= base as usize + bytes);
+                        let actual = if wide {
+                            crate::strings::from_wide(p.cast())
+                        } else {
+                            crate::strings::from_ansi(p)
+                        };
+                        assert_eq!(actual, text);
+                    }
+                };
+                check(list, 2, index);
+                let mut input = vec![0xff];
+                for c in name.to_ascii_lowercase().bytes().chain([0]) {
+                    input.push(c);
+                    if wide {
+                        input.push(0);
+                    }
+                }
+                let address = input.as_ptr().add(1);
+                let status = if wide {
+                    QuerySecurityPackageInfoW(address.cast(), out)
+                } else {
+                    QuerySecurityPackageInfoA(address, out)
+                };
+                assert_eq!(status, SEC_E_OK);
+                let one = out.read_unaligned();
+                assert_ne!(list, one);
+                check(one, 1, 0);
+                // Overwriting the returned strings must not alter the provider.
+                one.cast::<u8>()
+                    .add(16)
+                    .cast::<*mut u8>()
+                    .read_unaligned()
+                    .write(0);
+                check(list, 2, index);
+                assert_eq!(FreeContextBuffer(one), SEC_E_OK);
+            }
+            out.write_unaligned(list);
+            assert_eq!(
+                QuerySecurityPackageInfoA(b"missing\0".as_ptr(), out),
+                SEC_E_SECPKG_NOT_FOUND
+            );
+            assert_eq!(
+                QuerySecurityPackageInfoW(std::ptr::null(), out),
+                SEC_E_SECPKG_NOT_FOUND
+            );
+            assert_eq!(out.read_unaligned(), list);
+            assert_eq!(FreeContextBuffer(list), SEC_E_OK);
+        }
+    }
+}
+
+#[test]
+fn sam_names_report_lengths_in_ansi_bytes_or_wide_units_without_truncating() {
+    use crate::types::err::{ERROR_INVALID_PARAMETER, ERROR_MORE_DATA};
+    use std::ptr::null_mut;
+    unsafe {
+        let mut lengths = [0x77u8; 6];
+        let size = lengths.as_mut_ptr().add(1).cast::<u32>();
+        assert_eq!(GetUserNameExW(2, null_mut(), null_mut()), 0);
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(GetUserNameExA(4, null_mut(), size), 0);
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(GetUserNameExW(8, null_mut(), size), 0);
+        assert_eq!(crate::teb::last_error(), ERROR_NONE_MAPPED);
+        assert_eq!(lengths, [0x77; 6]);
+        let expected = r"NODE\Guest 🦀";
+        for wide in [false, true] {
+            let count = if wide {
+                expected.encode_utf16().count()
+            } else {
+                expected.len()
+            };
+            let mut storage = [0xccu8; 64];
+            let buf = storage.as_mut_ptr().add(1);
+            size.write_unaligned(0);
+            assert_eq!(
+                write_sam_name("NODE", "Guest 🦀", null_mut(), size, wide),
+                0
+            );
+            assert_eq!(crate::teb::last_error(), ERROR_MORE_DATA);
+            assert_eq!(size.read_unaligned(), count as u32 + 1);
+            size.write_unaligned(count as u32);
+            assert_eq!(write_sam_name("NODE", "Guest 🦀", buf, size, wide), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_MORE_DATA);
+            assert_eq!(storage, [0xcc; 64]);
+            crate::teb::set_last_error(0x1234);
+            assert_eq!(write_sam_name("NODE", "Guest 🦀", buf, size, wide), 1);
+            assert_eq!(crate::teb::last_error(), 0x1234);
+            assert_eq!(size.read_unaligned(), count as u32);
+            assert_eq!([lengths[0], lengths[5]], [0x77; 2]);
+            let value = if wide {
+                crate::strings::from_wide(buf.cast())
+            } else {
+                crate::strings::from_ansi(buf)
+            };
+            assert_eq!(value, expected);
+            assert_eq!(storage[0], 0xcc);
+            assert_eq!(storage[1 + (count + 1) * if wide { 2 } else { 1 }], 0xcc);
+        }
+    }
+}

@@ -12,6 +12,7 @@ const DI_IMAGE: u32 = 0x02;
 const DI_NORMAL: u32 = DI_MASK | DI_IMAGE;
 const DI_COMPAT: u32 = 0x04;
 const DI_DEFAULTSIZE: u32 = 0x08;
+const DI_NOMIRROR: u32 = 0x10;
 const SM_CXICON: i32 = 11;
 const SM_CYICON: i32 = 12;
 const ERROR_INVALID_ICON_HANDLE: u32 = 1414;
@@ -112,7 +113,7 @@ pub unsafe extern "win64" fn DrawIcon(hdc: usize, x: i32, y: i32, icon: usize) -
 }
 
 /// Static icons ignore the animation step. The cursor owner currently
-/// exposes only static frames. No RTL DC layout is synthesized here.
+/// exposes only static frames. DI_NOMIRROR preserves source orientation.
 pub unsafe extern "win64" fn DrawIconEx(
     hdc: usize,
     x: i32,
@@ -148,13 +149,14 @@ pub unsafe extern "win64" fn DrawIconEx(
         crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
         return FALSE;
     };
-    let Some((x, y, w, h)) = dc.device_transfer(x, y, width, height) else {
+    let orientation = if flags & DI_NOMIRROR != 0 { 0x8000_0000 } else { 0 };
+    let Some((x, y, w, h)) = dc.device_transfer_rop(x, y, width, height, orientation) else {
         return FALSE;
     };
     if w == 0 || h == 0 {
         return TRUE;
     }
-    if !matches!(bm.bpp, 1 | 8 | 16 | 24 | 32) || !bm.valid_pixels(true) {
+    if !matches!(bm.bpp, 1 | 4 | 8 | 16 | 24 | 32) || !bm.valid_pixels(true) {
         crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
         return FALSE;
     }
@@ -203,7 +205,7 @@ pub unsafe extern "win64" fn DrawIconEx(
                 }
             }
             let result = frame.pixel(sx, sy, under, mode, alpha);
-            if !bm.set_rgba(dx, dy, result) {
+            if !dc.bounds.write_pixel(bm, dx, dy, result) {
                 return FALSE;
             }
         }

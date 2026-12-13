@@ -2198,6 +2198,11 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
         x86_runtime::exe::set_host_text_range(ts, te);
     }
     w::set_guest_dispatcher(x86_runtime::exe::call_va8);
+    w::set_guest_wide_dispatcher(|addr, [a, b, c, d, e, f, g, h, i, j, k, l]| unsafe {
+        // Publish a fresh stack-argument window instead of inheriting the
+        // stack slots of the Win32 function that invoked the callback.
+        x86_runtime::exe::call_va12(addr, a, b, c, d, e, f, g, h, i, j, k, l)
+    });
     w::set_guest_xmm_dispatcher(x86_runtime::simd_ops::call_va8_xmm);
     w::set_native_va_registrar(x86_runtime::exe::register_native_address);
     w::set_incoming_rsp_reader(x86_runtime::emu::peek_incoming_rsp);

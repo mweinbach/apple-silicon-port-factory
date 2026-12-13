@@ -8,6 +8,11 @@
 //! the macOS frame actually used: a captioned window has a title bar of
 //! the real AppKit height and no side borders; everything else is
 //! borderless (see [`nc_insets`]).
+//!
+//! Scrollbar geometry and placement handling adapted from Wine 12.0-rc2
+//! dlls/win32u/defwnd.c and dlls/win32u/window.c. Copyright 1993, 1994, 1996
+//! Alexandre Julliard, 1995 Alex Korobka, 2022 Jacek Caban for CodeWeavers.
+//! LGPL-2.1-or-later.
 
 use super::class::{self, Class, ClassName};
 use super::message::{self, send_message};
@@ -16,6 +21,120 @@ use crate::types::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+
+// Wine 12.0-rc2 window operations are implemented in the individual modules
+// below. The user32 export scanner reads the immediate directory only.
+mod animation;
+// @exports AnimateWindow DrawAnimatedRects
+pub use animation::{AnimateWindow, DrawAnimatedRects};
+
+mod dce;
+pub(super) use dce::window_from_dc;
+
+mod startup;
+pub(crate) use startup::modify_startup_info_flags;
+
+mod encoding;
+pub(super) use encoding::dispatch_converted_proc;
+
+mod flash;
+mod tracking;
+pub(super) use tracking::track_mouse_move;
+
+// Queue owner only, called outside the queue's wait lock. INFINITE means
+// no pending work. Returning a relative delay preserves the caller's own
+// wait timeout and avoids creating guest-visible WM_TIMER messages.
+pub(super) fn poll_window_timers() -> u32 {
+    tracking::poll_mouse_tracking().min(flash::poll())
+}
+
+mod deferred;
+// @exports BeginDeferWindowPos DeferWindowPos EndDeferWindowPos
+pub use deferred::{BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos};
+
+mod desktop;
+// @exports GetShellWindow SetShellWindow SetShellWindowEx GetProgmanWindow SetProgmanWindow
+// @exports GetTaskmanWindow SetTaskmanWindow PaintDesktop
+// @exports RegisterShellHookWindow DeregisterShellHookWindow
+pub use desktop::{
+    DeregisterShellHookWindow, GetProgmanWindow, GetShellWindow, GetTaskmanWindow, PaintDesktop,
+    RegisterShellHookWindow, SetProgmanWindow, SetShellWindow, SetShellWindowEx, SetTaskmanWindow,
+};
+pub(super) use desktop::{last_active_popup, notify_shell_activation, remember_active_popup};
+
+mod drawing;
+// @exports IsWindowRedirectedForPrint LockWindowUpdate PrintWindow
+pub use drawing::{IsWindowRedirectedForPrint, LockWindowUpdate, PrintWindow};
+pub(super) use drawing::{default_nc_paint, default_print, paint_minimized};
+
+mod hit;
+pub(super) use hit::default_hit_test;
+// @exports ChildWindowFromPoint ChildWindowFromPointEx RealChildWindowFromPoint WindowFromPhysicalPoint
+// @exports LogicalToPhysicalPointForPerMonitorDPI PhysicalToLogicalPointForPerMonitorDPI
+pub use hit::{
+    ChildWindowFromPoint, ChildWindowFromPointEx, LogicalToPhysicalPointForPerMonitorDPI,
+    PhysicalToLogicalPointForPerMonitorDPI, RealChildWindowFromPoint, WindowFromPhysicalPoint,
+};
+
+mod layered;
+// @exports SetLayeredWindowAttributes GetLayeredWindowAttributes UpdateLayeredWindow UpdateLayeredWindowIndirect
+pub use layered::{
+    GetLayeredWindowAttributes, SetLayeredWindowAttributes, UpdateLayeredWindow,
+    UpdateLayeredWindowIndirect, UPDATELAYEREDWINDOWINFO,
+};
+pub(crate) use layered::update_layered_window;
+
+mod layout;
+// @exports ArrangeIconicWindows CascadeChildWindows CascadeWindows TileChildWindows TileWindows
+pub use layout::{ArrangeIconicWindows, CascadeChildWindows, CascadeWindows, TileChildWindows, TileWindows};
+
+mod nonclient;
+// @exports IsWindowArranged SetWindowCompositionAttribute
+pub use nonclient::{IsWindowArranged, SetWindowCompositionAttribute};
+pub(super) use nonclient::{move_size_window, nonclient_message};
+
+mod owned;
+// @exports AnyPopup ShowOwnedPopups OpenIcon SwitchToThisWindow InternalGetWindowText
+// @exports InternalGetWindowIcon GetTitleBarInfo
+pub use owned::{
+    AnyPopup, GetTitleBarInfo, InternalGetWindowIcon, InternalGetWindowText, OpenIcon,
+    ShowOwnedPopups, SwitchToThisWindow, TITLEBARINFO,
+};
+pub(super) use owned::{default_get_icon, default_set_icon, default_show_window};
+
+mod paint;
+// @exports SetWindowRgn GetWindowRgn GetWindowRgnBox GetUpdateRgn ExcludeUpdateRgn
+// @exports UpdateWindow GetUpdateRect InvalidateRgn ValidateRgn InvalidateRect ValidateRect RedrawWindow
+// @exports BeginPaint EndPaint
+pub use paint::{
+    BeginPaint, EndPaint, ExcludeUpdateRgn, GetUpdateRect, GetUpdateRgn, GetWindowRgn,
+    GetWindowRgnBox, InvalidateRect, InvalidateRgn, RedrawWindow, SetWindowRgn, UpdateWindow,
+    ValidateRect, ValidateRgn,
+};
+pub(super) use paint::{consume_internal_paint, set_redraw, sync_paint};
+pub(crate) use paint::invalidate_frame;
+
+mod placement;
+// @exports GetInternalWindowPos SetInternalWindowPos
+pub use placement::{GetInternalWindowPos, SetInternalWindowPos};
+
+mod scroll;
+// @exports ScrollDC ScrollWindow ScrollWindowEx
+pub use scroll::{ScrollDC, ScrollWindow, ScrollWindowEx};
+
+fn guest_buffer<T>(p: *const T, count: usize, write: bool) -> bool {
+    let Some(bytes) = count.checked_mul(std::mem::size_of::<T>()) else {
+        set_error(e::INVALID_PARAMETER);
+        return false;
+    };
+    if crate::kernel32::memory::inaccessible(p as usize, bytes, write).is_some()
+        || unsafe { crate::heap::size(p as *mut _) }.is_some_and(|len| len < bytes)
+    {
+        set_error(e::NOACCESS);
+        return false;
+    }
+    true
+}
 
 pub const GWLP_WNDPROC: i32 = -4;
 pub const GWLP_HINSTANCE: i32 = -6;
@@ -28,6 +147,7 @@ pub const GWLP_USERDATA: i32 = -21;
 pub const SWP_NOSIZE: u32 = 0x0001;
 pub const SWP_NOMOVE: u32 = 0x0002;
 pub const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOREDRAW: u32 = 0x0008;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_FRAMECHANGED: u32 = 0x0020;
 pub const SWP_SHOWWINDOW: u32 = 0x0040;
@@ -67,30 +187,52 @@ pub const DESKTOP_HWND: usize = 0x0001_0010;
 
 pub struct WinData {
     pub wndproc: usize,
+    // None inherits the original class registration. Subclassing changes
+    // the receiver encoding without changing the class or its siblings.
+    proc_ansi: Option<bool>,
     pub style: u32,
     pub exstyle: u32,
     pub parent: usize,
     pub owner: usize,
+    last_active_popup: usize,
     pub id: usize,
     pub instance: usize,
     pub userdata: usize,
     pub help_id: u32,
     pub extra: Vec<u8>,
     pub text: Vec<u16>,
+    icons: owned::WindowIcons,
+    // Outer window coordinates. None is rectangular, Some(empty) clips all pixels.
+    shape: Option<crate::misc::gdi32::RegionData>,
+    layer: layered::Layer,
+    // Only popups hidden in response to SW_PARENTCLOSING are reopened.
+    hidden_by_owner: bool,
+    shell_announced: bool,
+    shell_flashing: bool,
+    flash_serial: u64,
+    pressed_caption: usize,
+    gesture: Option<nonclient::Gesture>,
+    // A snapped window keeps its target through minimize and maximize.
+    // The normal rectangle remains the pre-snap placement.
+    arranged: Option<RECT>,
+    close_pending: bool,
+    animating: bool,
     pub rect: RECT,
     pub client: RECT,
     /// Window rect to return to from minimized/maximized.
     pub normal: RECT,
+    min_pos: POINT,
     pub visible: bool,
     pub minimized: bool,
     pub maximized: bool,
+    restore_maximized: bool,
     pub enabled: bool,
     pub topmost: bool,
     pub native: bool,
     pub native_control: bool,
     pub message_only: bool,
     pub destroying: bool,
-    pub erase_pending: bool,
+    paint: paint::PaintState,
     pub nc_activated: bool,
     /// Set by `SetWindowLong(GWL_STYLE / GWL_EXSTYLE)` so the next `SetWindowPos` /
     /// `MoveWindow` flushes style mask changes to AppKit even without `SWP_FRAMECHANGED`.
@@ -101,6 +243,10 @@ pub struct Window {
     pub hwnd: usize,
     pub tid: u32,
     pub class: Arc<Class>,
+    print_depth: AtomicUsize,
+    // A native swapchain need not allocate a GDI frame. Nonclient
+    // rendering begins with the first request for a window DC.
+    outer_dc: AtomicUsize,
     // DPI metadata is captured at creation, not read from the caller
     // querying this window from a potentially different UI thread.
     pub(super) dpi_context: u32,
@@ -114,15 +260,19 @@ impl Window {
     }
 }
 
+#[derive(Default)]
 struct Table {
-    map: HashMap<usize, Arc<Window>>,
+    map: super::meter::UserMap<usize, Arc<Window>>,
+    desktop: desktop::Shell,
     /// Top-level windows, front to back.
     zorder: Vec<usize>,
+    /// Child windows in front-to-back order, filtered by parent on lookup.
+    children: Vec<usize>,
 }
 
 fn table() -> &'static RwLock<Table> {
     static T: OnceLock<RwLock<Table>> = OnceLock::new();
-    T.get_or_init(|| RwLock::new(Table { map: HashMap::new(), zorder: Vec::new() }))
+    T.get_or_init(|| RwLock::new(Table::default()))
 }
 
 static NEXT_HWND: AtomicUsize = AtomicUsize::new(0x0001_0040);
@@ -133,6 +283,14 @@ pub fn get(hwnd: usize) -> Option<Arc<Window>> {
 
 pub fn exists(hwnd: usize) -> bool {
     table().read().unwrap().map.contains_key(&hwnd)
+}
+
+pub(super) fn caption_button_pressed(hwnd: usize, index: usize) -> bool {
+    (2..=5).contains(&index) && get(hwnd).is_some_and(|w| w.data().pressed_caption == index)
+}
+
+pub(crate) fn window_shape(hwnd: usize) -> Option<crate::misc::gdi32::RegionData> {
+    get(hwnd).and_then(|w| w.data().shape.clone())
 }
 
 pub fn any_window_of_class(atom: ATOM) -> bool {
@@ -147,11 +305,66 @@ pub fn windows_of_thread(tid: u32) -> Vec<usize> {
     table().read().unwrap().map.values().filter(|w| w.tid == tid).map(|w| w.hwnd).collect()
 }
 
-fn bring_to_front(hwnd: usize) {
-    let mut t = table().write().unwrap();
-    if let Some(i) = t.zorder.iter().position(|&h| h == hwnd) {
-        t.zorder.remove(i);
-        t.zorder.insert(0, hwnd);
+// Z-order groups adapted from Wine 12.0-rc2 server/window.c link_window,
+// copyright 2001 Alexandre Julliard, LGPL-2.1-or-later. The table lock
+// serializes order with WS_EX_TOPMOST. Inspect one window at a time.
+fn reorder(t: &mut Table, hwnd: usize, mut after: usize, child: bool) {
+    if hwnd == after {
+        return;
+    }
+    let Some(win) = t.map.get(&hwnd) else { return };
+    let (parent, owner, mut topmost) = {
+        let d = win.data();
+        (d.parent, d.owner, d.topmost)
+    };
+    if after == HWND_NOTOPMOST {
+        if !topmost {
+            return;
+        }
+        topmost = false;
+        after = HWND_TOP;
+    }
+    let order = if child { &mut t.children } else { &mut t.zorder };
+    let Some(old) = order.iter().position(|&h| h == hwnd) else { return };
+    let sibling_topmost = |h: usize| {
+        if h == hwnd { return None; }
+        let d = t.map.get(&h)?.data();
+        (d.parent == parent).then_some(d.topmost)
+    };
+    let next = match after {
+        HWND_TOPMOST => {
+            topmost = true;
+            0
+        }
+        HWND_BOTTOM => {
+            topmost = false;
+            order.len()
+        }
+        HWND_TOP if topmost => 0,
+        HWND_TOP => order.iter().position(|&h| {
+            let Some(pinned) = sibling_topmost(h) else { return false };
+            if pinned && h == owner { topmost = true; }
+            !pinned || topmost
+        }).unwrap_or(order.len()),
+        other => {
+            let Some(index) = order.iter().position(|&h| h == other) else { return };
+            let Some(pinned) = sibling_topmost(other) else { return };
+            if !pinned {
+                topmost = false;
+            } else if order[index + 1..].iter().copied().find_map(sibling_topmost) == Some(true) {
+                topmost = true;
+            }
+            index + 1
+        }
+    };
+    order.remove(old);
+    order.insert(next - usize::from(next > old), hwnd);
+    let mut d = win.data();
+    d.topmost = topmost;
+    if topmost {
+        d.exstyle |= ws::EX_TOPMOST;
+    } else {
+        d.exstyle &= !ws::EX_TOPMOST;
     }
 }
 
@@ -176,7 +389,7 @@ fn is_top_level(d: &WinData) -> bool {
     d.style & ws::CHILD == 0 && !d.message_only
 }
 
-fn message_only_windows() -> Vec<usize> {
+pub(crate) fn message_only_windows() -> Vec<usize> {
     let t = table().read().unwrap();
     let mut v: Vec<usize> = t
         .map
@@ -199,11 +412,17 @@ fn require(hwnd: usize) -> Option<Arc<Window>> {
 /// Call the window's current window procedure (on the calling thread).
 pub fn call_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(w) = get(hwnd) else { return 0 };
-    let p = w.data().wndproc;
+    let (p, ansi) = {
+        let d = w.data();
+        (d.wndproc, encoding::proc_is_ansi(&w, &d))
+    };
     if p == 0 {
         return 0;
     }
-    unsafe { super::dispatch_wndproc(p, hwnd as HWND, msg, wparam, lparam) }
+    if p == super::WNDPROC_HANDLE_DEF_DLG_A && super::dialog::unicode(hwnd) == Some(false) {
+        return unsafe { super::dialog::dispatch_ansi(hwnd as HWND, msg, wparam, lparam) };
+    }
+    unsafe { dispatch_converted_proc(p, hwnd as HWND, msg, wparam, lparam, false, ansi) }
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +469,11 @@ fn nc_insets_for_scale_menu(style: u32, exstyle: u32, menu: bool, s: f64) -> (i3
     // Captionless border/dialog styles. Top-level WS_CAPTION windows on macOS
     // use AppKit's borderless side/bottom frame so CreateWindowEx + GetClientRect
     // round-trip cleanly.
-    if !has_caption {
+    if has_caption && style & (ws::CHILD | ws::THICKFRAME) == (ws::CHILD | ws::THICKFRAME) {
+        // Captioned MDI children have their own guest frame. Unlike the
+        // native top-level caption these borders are actual size targets.
+        border += (4.0 * scale).round() as i32;
+    } else if !has_caption {
         if (style & ws::THICKFRAME) != 0 {
             border += (4.0 * scale).round() as i32;
         } else if (style & ws::DLGFRAME) != 0 {
@@ -261,7 +484,9 @@ fn nc_insets_for_scale_menu(style: u32, exstyle: u32, menu: bool, s: f64) -> (i3
     }
 
     let mut top = border;
-    if has_caption && (style & ws::CHILD) == 0 {
+    // Captioned children (notably MDI windows) reserve the same title
+    // height. Their maximized outer frame extends above the parent client.
+    if has_caption {
         let cap_pt = if (exstyle & ws::EX_TOOLWINDOW) != 0 {
             22.0
         } else {
@@ -282,9 +507,31 @@ pub fn nc_insets(style: u32, exstyle: u32) -> (i32, i32, i32, i32) {
     nc_insets_for_scale(style, exstyle, scale())
 }
 
+// Scrollbars consume client space at WM_NCCALCSIZE time. AdjustWindowRectEx
+// only accounts for the surrounding frame and menu.
+const SCROLLBAR_EXTENT: i32 = 17; // SM_CXVSCROLL and SM_CYHSCROLL
+fn left_scrollbar(exstyle: u32) -> bool {
+    const LEFTSCROLLBAR: u32 = 0x4000;
+    const LAYOUTRTL: u32 = 0x0040_0000;
+    (exstyle & LEFTSCROLLBAR != 0) ^ (exstyle & LAYOUTRTL != 0)
+}
+
 pub fn client_from_window_for_scale(r: &RECT, style: u32, exstyle: u32, s: f64) -> RECT {
     let (l, t, rr, b) = nc_insets_for_scale(style, exstyle, s);
-    let mut c = RECT::new(r.left + l, r.top + t, r.right - rr, r.bottom - b);
+    let mut c = RECT::new(
+        r.left.saturating_add(l), r.top.saturating_add(t),
+        r.right.saturating_sub(rr), r.bottom.saturating_sub(b),
+    );
+    if style & ws::VSCROLL != 0 && c.right.saturating_sub(c.left) >= SCROLLBAR_EXTENT {
+        if left_scrollbar(exstyle) {
+            c.left += SCROLLBAR_EXTENT;
+        } else {
+            c.right -= SCROLLBAR_EXTENT;
+        }
+    }
+    if style & ws::HSCROLL != 0 && c.bottom.saturating_sub(c.top) > SCROLLBAR_EXTENT {
+        c.bottom -= SCROLLBAR_EXTENT;
+    }
     if c.right < c.left {
         c.right = c.left;
     }
@@ -299,8 +546,19 @@ pub fn client_from_window(r: &RECT, style: u32, exstyle: u32) -> RECT {
 }
 
 pub fn window_from_client_for_scale(c: &RECT, style: u32, exstyle: u32, s: f64) -> RECT {
-    let (l, t, r, b) = nc_insets_for_scale(style, exstyle, s);
-    RECT::new(c.left - l, c.top - t, c.right + r, c.bottom + b)
+    let (mut l, t, mut r, mut b) = nc_insets_for_scale(style, exstyle, s);
+    if style & ws::VSCROLL != 0 {
+        if left_scrollbar(exstyle) {
+            l += SCROLLBAR_EXTENT;
+        } else {
+            r += SCROLLBAR_EXTENT;
+        }
+    }
+    if style & ws::HSCROLL != 0 {
+        b += SCROLLBAR_EXTENT;
+    }
+    RECT::new(c.left.saturating_sub(l), c.top.saturating_sub(t),
+              c.right.saturating_add(r), c.bottom.saturating_add(b))
 }
 
 pub fn window_from_client(c: &RECT, style: u32, exstyle: u32) -> RECT {
@@ -312,9 +570,13 @@ unsafe fn adjust(r: *mut RECT, style: u32, menu: BOOL, exstyle: u32, s: f64) -> 
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
+    if !guest_buffer(r, 1, true) {
+        return FALSE;
+    }
     let cur = r.read_unaligned();
     let (l, t, rr, b) = nc_insets_for_scale_menu(style, exstyle, menu != 0, s);
-    r.write_unaligned(RECT::new(cur.left - l, cur.top - t, cur.right + rr, cur.bottom + b));
+    r.write_unaligned(RECT::new(cur.left.saturating_sub(l), cur.top.saturating_sub(t),
+                                cur.right.saturating_add(rr), cur.bottom.saturating_add(b)));
     TRUE
 }
 
@@ -505,22 +767,13 @@ pub struct CreateArgs {
     pub name_ptr: usize,
 }
 
-fn default_rect(style: u32, a: &CreateArgs) -> (i32, i32, i32, i32) {
-    let work = super::monitor::primary_work_area();
-    let (mut x, mut y, mut w, mut h) = (a.x, a.y, a.w, a.h);
-    if x == CW_USEDEFAULT {
-        x = work.left + work.width() / 8;
-        y = work.top + work.height() / 8;
-    }
-    if w == CW_USEDEFAULT {
-        w = work.width() * 3 / 4;
-        h = work.height() * 3 / 4;
-    }
-    if style & ws::CHILD != 0 && (a.x == CW_USEDEFAULT || a.w == CW_USEDEFAULT) {
-        (0, 0, 0, 0)
+fn default_rect(style: u32, a: &CreateArgs) -> (i32, i32, i32, i32, i32) {
+    let work = if a.parent != 0 && a.parent != HWND_MESSAGE {
+        super::monitor::work_area_for_window(a.parent)
     } else {
-        (x, y, w.max(0), h.max(0))
-    }
+        super::monitor::primary_work_area()
+    };
+    startup::info().coordinates(style, a.x, a.y, a.w, a.h, work)
 }
 
 fn single_surface_top_level_rect(style: u32) -> Option<RECT> {
@@ -622,11 +875,23 @@ fn initial_top_level_rect(rect: RECT, style: u32, exstyle: u32) -> RECT {
     rect
 }
 
-pub unsafe fn create_window(a: CreateArgs) -> usize {
+const EX_NOINHERITLAYOUT: u32 = 0x0010_0000;
+const EX_LAYOUTRTL: u32 = 0x0040_0000;
+const EX_MDICHILD: u32 = 0x0000_0040;
+
+pub unsafe fn create_window(mut a: CreateArgs) -> usize {
     let Some(cls) = class::find(&a.class) else {
         log::warn!("CreateWindowEx: class {} not registered", a.class);
         set_error(e::CANNOT_FIND_WND_CLASS);
         return 0;
+    };
+    // CREATESTRUCT.lpCreateParams points at this allocation throughout
+    // WM_NCCREATE / WM_CREATE. Keep it alive until creation callbacks finish.
+    let mdi = if a.exstyle & EX_MDICHILD != 0 {
+        let Some(params) = super::controls::prepare_mdi_child(&mut a) else { return 0 };
+        Some(params)
+    } else {
+        None
     };
     let mut style = a.style;
     let mut exstyle = a.exstyle;
@@ -636,6 +901,22 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
         set_error(e::INVALID_WINDOW_HANDLE);
         return 0;
     }
+    // An owner is not a layout parent. Apply process defaults only for
+    // parentless windows and inherit a layout only for actual child windows.
+    if !message_only {
+        if parent == 0 {
+            if super::misc::process_layout() & 1 != 0 {
+                exstyle |= EX_LAYOUTRTL;
+            }
+        } else if style & (ws::CHILD | ws::POPUP) == ws::CHILD {
+            if let Some(parent) = get(parent) {
+                let layout = parent.data().exstyle & (EX_LAYOUTRTL | EX_NOINHERITLAYOUT);
+                if layout == EX_LAYOUTRTL {
+                    exstyle |= EX_LAYOUTRTL;
+                }
+            }
+        }
+    }
     // Overlapped windows always get a caption (Windows forces WS_CLIPSIBLINGS|WS_CAPTION).
     if style & (ws::CHILD | ws::POPUP) == 0 && !message_only {
         style |= ws::CAPTION;
@@ -643,18 +924,15 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
     if !message_only {
         (style, exstyle) = normalize_top_level_style(style, exstyle);
     }
-    let (x, y, w, h) = default_rect(style, &a);
+    let (x, y, w, h, initial_show) = default_rect(style, &a);
     let tid = crate::teb::thread_id();
     let _ = message::current_queue();
     let hwnd = NEXT_HWND.fetch_add(4, Ordering::Relaxed);
-    let mut rect = RECT::new(x, y, x + w, y + h);
+    let mut rect = RECT::new(x, y, x.saturating_add(w), y.saturating_add(h));
     if !message_only {
         if let Some(locked) = single_surface_top_level_rect(style) {
             rect = locked;
-        } else if style & ws::CHILD != 0 {
-            // Child coordinates are relative to the parent's client area.
-            rect = RECT::new(x, y, x + w, y + h);
-        } else {
+        } else if style & ws::CHILD == 0 {
             rect = initial_top_level_rect(rect, style, exstyle);
         }
     }
@@ -664,34 +942,52 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
     let win = Arc::new(Window {
         hwnd,
         tid,
+        print_depth: AtomicUsize::new(0),
+        outer_dc: AtomicUsize::new(0),
         dpi_context: super::misc::thread_dpi_context(),
         dpi_hosting: super::misc::thread_dpi_hosting(),
         class: cls.clone(),
         d: Mutex::new(WinData {
             wndproc: cls.wndproc.load(Ordering::Relaxed),
+            proc_ansi: None,
             style: style & !ws::VISIBLE,
             exstyle,
             parent: if style & ws::CHILD != 0 { parent } else { 0 },
             owner: if style & ws::CHILD == 0 { parent } else { 0 },
+            last_active_popup: hwnd,
             id: if style & ws::CHILD != 0 { a.menu } else { 0 },
             instance: a.instance,
             userdata: 0,
             help_id: 0,
             extra: vec![0; cls.wnd_extra as usize],
             text: Vec::new(),
+            icons: owned::WindowIcons::default(),
+            shape: None,
+            layer: layered::Layer::default(),
+            hidden_by_owner: false,
+            shell_announced: false,
+            shell_flashing: false,
+            flash_serial: 0,
+            pressed_caption: 0,
+            gesture: None,
+            arranged: None,
+            close_pending: false,
+            animating: false,
             rect,
             client,
             normal: rect,
+            min_pos: placement::EMPTY_POSITION,
             visible: false,
             minimized: false,
             maximized: false,
+            restore_maximized: false,
             enabled: style & ws::DISABLED == 0,
             topmost,
             native: false,
             native_control: false,
             message_only,
             destroying: false,
-            erase_pending: true,
+            paint: paint::PaintState::default(),
             nc_activated: false,
             style_dirty: false,
         }),
@@ -699,11 +995,17 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
     {
         let mut t = table().write().unwrap();
         t.map.insert(hwnd, win.clone());
-        if style & ws::CHILD == 0 && !message_only {
-            t.zorder.insert(0, hwnd);
+        if style & ws::CHILD != 0 {
+            t.children.push(hwnd);
+            if topmost {
+                reorder(&mut t, hwnd, HWND_TOPMOST, true);
+            }
+        } else if !message_only {
+            t.zorder.push(hwnd);
+            reorder(&mut t, hwnd, HWND_TOP, false);
         }
     }
-    if style & ws::CHILD == 0 && a.menu != 0 && super::misc::SetMenu(hwnd as HWND, a.menu) == FALSE {
+    if style & ws::CHILD == 0 && a.menu != 0 && super::misc::attach_menu(hwnd as HWND, a.menu) == FALSE {
         free_window(hwnd);
         return 0;
     }
@@ -728,7 +1030,7 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
         exstyle,
     };
     let name_z: Vec<u16> = a.name.iter().copied().chain(std::iter::once(0)).collect();
-    if cs.name != 0 {
+    if cs.name > u16::MAX as usize {
         cs.name = name_z.as_ptr() as usize;
     }
     let csp = &mut cs as *mut CREATESTRUCT as LPARAM;
@@ -745,6 +1047,9 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
     // WM_NCCALCSIZE: let the window compute its client area.
     let mut r = rect;
     send_message(hwnd, wm::NCCALCSIZE, 0, &mut r as *mut RECT as LPARAM);
+    if !exists(hwnd) {
+        return 0;
+    }
     win.data().client = r;
 
     if style & ws::CHILD == 0 {
@@ -813,10 +1118,17 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
         } else if style & ws::MAXIMIZE != 0 {
             SW_MAXIMIZE
         } else {
-            SW_SHOW
+            initial_show
         };
         show_window_impl(&win, cmd, true);
     }
+    if mdi.is_some() && exists(hwnd) {
+        super::controls::mdi_child_created(hwnd);
+    }
+    if !exists(hwnd) {
+        return 0;
+    }
+    desktop::created(&win);
     hwnd
 }
 
@@ -922,13 +1234,16 @@ pub(crate) fn root_top_level_and_rect(hwnd: usize) -> Option<(usize, RECT)> {
     if !is_child {
         return None;
     }
+    let mut child = rect;
     for _ in 0..64 {
         let pw = get(cur)?;
         let pd = pw.data();
+        let dx = child_layout_offset(&pd, child)?;
         if (pd.style & ws::CHILD) == 0 {
-            return Some((cur, rect));
+            return Some((cur, translate_rect(rect, dx, 0)?));
         }
-        rect = rect.offset(pd.client.left, pd.client.top);
+        rect = translate_rect(rect, pd.client.left.checked_add(dx)?, pd.client.top)?;
+        child = pd.rect;
         cur = pd.parent;
     }
     None
@@ -938,8 +1253,13 @@ fn free_window(hwnd: usize) {
     let w = {
         let mut t = table().write().unwrap();
         t.zorder.retain(|&h| h != hwnd);
+        t.children.retain(|&h| h != hwnd);
+        t.desktop.forget(hwnd);
         t.map.remove(&hwnd)
     };
+    // Retire touch ownership before purging the queue. Late delivery must
+    // not enqueue new input destined for this destroyed HWND.
+    super::misc::forget_window_settings(hwnd);
     if let Some(w) = w {
         if let Some(q) = message::queue_of(w.tid) {
             q.purge_window(hwnd);
@@ -955,6 +1275,12 @@ fn free_window(hwnd: usize) {
             crate::macos::control_destroy(hwnd);
         }
     }
+    drawing::forget(hwnd);
+    tracking::forget(hwnd);
+    flash::forget(hwnd);
+    dce::forget(hwnd);
+    crate::misc::gdi32::forget_window_dc(hwnd);
+    crate::misc::shell32::forget_window_properties(hwnd);
     super::input::forget_window(hwnd);
     super::misc::forget_window_menus(hwnd);
     super::misc::forget_clipboard_window(hwnd);
@@ -965,6 +1291,34 @@ fn free_window(hwnd: usize) {
     super::dialog::forget_dialog(hwnd);
     super::controls::forget_control(hwnd);
     forget_window_props(hwnd);
+}
+
+/// Keep guest text bounded as in SendMessageA. UTF-16 text can contain
+/// unpaired surrogate units and must round-trip through GetWindowTextW.
+pub(super) unsafe fn read_window_text(ptr: *const u8, ansi: bool) -> Option<Vec<u16>> {
+    const MAX_UNITS: usize = 16 * 1024 * 1024;
+    let units = if ptr.is_null() {
+        Some(Vec::new())
+    } else if ansi {
+        guest::text(ptr, true, MAX_UNITS).map(|s| s.encode_utf16().collect())
+    } else {
+        guest::wide_units(ptr.cast(), MAX_UNITS)
+    };
+    if units.is_none() {
+        set_error(e::NOACCESS);
+    }
+    units
+}
+
+unsafe fn read_class_name(ptr: *const u8, ansi: bool) -> Option<ClassName> {
+    if is_int_resource(ptr.cast()) {
+        return Some(ClassName::Atom(ptr as usize as ATOM));
+    }
+    let Some(name) = guest::text(ptr, ansi, 65_536) else {
+        set_error(e::NOACCESS);
+        return None;
+    };
+    Some(ClassName::Name(name))
 }
 
 pub unsafe fn create_window_w(
@@ -985,10 +1339,20 @@ pub unsafe fn create_window_w(
         set_error(e::CANNOT_FIND_WND_CLASS);
         return std::ptr::null_mut();
     }
+    let Some(class_name) = read_class_name(class.cast(), false) else {
+        return std::ptr::null_mut();
+    };
+    let window_name = if is_int_resource(name) {
+        Vec::new()
+    } else if let Some(text) = read_window_text(name.cast(), false) {
+        text
+    } else {
+        return std::ptr::null_mut();
+    };
     let a = CreateArgs {
         exstyle,
-        class: ClassName::from_w(class),
-        name: if name.is_null() { Vec::new() } else { crate::strings::wide_slice(name).to_vec() },
+        class: class_name,
+        name: window_name,
         style,
         x,
         y,
@@ -1039,11 +1403,21 @@ pub unsafe extern "win64" fn CreateWindowExA(
     let cls_ptr = if is_int_resource(class as *const u16) {
         class as *const u16
     } else {
-        cls_w = crate::strings::to_wide_z(&crate::strings::from_ansi(class));
+        let Some(ClassName::Name(s)) = read_class_name(class, true) else {
+            return std::ptr::null_mut();
+        };
+        cls_w = crate::strings::to_wide_z(&s);
         cls_w.as_ptr()
     };
-    let name_w = crate::strings::from_ansi_opt(name).map(|s| crate::strings::to_wide_z(&s));
-    let name_ptr = name_w.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+    let mut name_w;
+    let name_ptr = if is_int_resource(name.cast()) {
+        name.cast()
+    } else {
+        let Some(units) = read_window_text(name, true) else { return std::ptr::null_mut() };
+        name_w = units;
+        name_w.push(0);
+        name_w.as_ptr()
+    };
     create_window_w(exstyle, cls_ptr, name_ptr, style, x, y, w, h, parent, menu, inst, param)
 }
 
@@ -1062,6 +1436,7 @@ pub unsafe extern "win64" fn DestroyWindow(hwnd: HWND) -> BOOL {
         d.destroying = true;
     }
     log::info!("DestroyWindow {hwnd:#x}");
+    desktop::destroyed(&w);
     // Hide first (sends WINDOWPOSCHANGING/CHANGED), then deactivate.
     if w.data().visible {
         set_window_pos_impl(&w, 0, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE, true);
@@ -1083,6 +1458,7 @@ pub unsafe extern "win64" fn DestroyWindow(hwnd: HWND) -> BOOL {
     for c in children {
         DestroyWindow(c as HWND);
     }
+    super::controls::destroy_window_caret(hwnd);
     send_message(hwnd, wm::NCDESTROY, 0, 0);
     free_window(hwnd);
     TRUE
@@ -1121,7 +1497,20 @@ pub unsafe extern "win64" fn IsWindowEnabled(hwnd: HWND) -> BOOL {
 }
 
 pub unsafe extern "win64" fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL {
+    if matches!(hwnd as usize, 0xffff | usize::MAX) {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
     let Some(w) = require(hwnd as usize) else { return FALSE };
+    if enable == 0 {
+        // The owner must see WM_CANCELMODE before WS_DISABLED changes.
+        // A resize or control tracker can synchronously release capture.
+        send_message(hwnd as usize, 0x001f, 0, 0);
+        if !exists(hwnd as usize) {
+            set_error(e::INVALID_WINDOW_HANDLE);
+            return FALSE;
+        }
+    }
     let (was_disabled, native_control) = {
         let mut d = w.data();
         let was = !d.enabled;
@@ -1136,12 +1525,15 @@ pub unsafe extern "win64" fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL {
     if native_control {
         crate::macos::control_set_enabled(hwnd as usize, effective_child_enabled(hwnd as usize));
     }
-    if enable == 0 {
-        super::input::clear_focus_if_in_subtree(hwnd as usize);
-    }
     if was_disabled == (enable != 0) {
+        super::misc::dispatch_win_event(0x800a, hwnd as usize, 0, 0); // EVENT_OBJECT_STATECHANGE
+        if enable == 0 {
+            super::input::clear_focus_if_in_subtree(hwnd as usize);
+        }
         sync_descendant_native_controls(hwnd as usize, false, false, true);
-        send_message(hwnd as usize, wm::ENABLE, (enable != 0) as usize, 0);
+        if exists(hwnd as usize) {
+            send_message(hwnd as usize, wm::ENABLE, (enable != 0) as usize, 0);
+        }
     }
     was_disabled as BOOL
 }
@@ -1168,9 +1560,9 @@ unsafe fn set_window_pos_core(
     sync_native: bool,
 ) -> bool {
     let hwnd = w.hwnd;
-    let (old_rect, old_client, style, exstyle, was_visible, style_dirty) = {
+    let (old_rect, old_client, style, was_visible, style_dirty) = {
         let d = w.data();
-        (d.rect, d.client, d.style, d.exstyle, d.visible, d.style_dirty)
+        (d.rect, d.client, d.style, d.visible, d.style_dirty)
     };
     let mut wp = WINDOWPOS {
         hwnd,
@@ -1181,7 +1573,7 @@ unsafe fn set_window_pos_core(
         cy: if flags & SWP_NOSIZE != 0 { old_rect.height() } else { cy.max(0) },
         flags,
     };
-    let req_rect = RECT::new(wp.x, wp.y, wp.x + wp.cx, wp.y + wp.cy);
+    let req_rect = RECT::new(wp.x, wp.y, wp.x.saturating_add(wp.cx), wp.y.saturating_add(wp.cy));
     if wp.x == old_rect.left && wp.y == old_rect.top {
         wp.flags |= SWP_NOMOVE;
     }
@@ -1196,13 +1588,25 @@ unsafe fn set_window_pos_core(
     }
     if wp.flags & SWP_NOSENDCHANGING == 0 {
         send_message(hwnd, wm::WINDOWPOSCHANGING, 0, &mut wp as *mut WINDOWPOS as LPARAM);
+        if !exists(hwnd) {
+            return false;
+        }
     }
     flags = wp.flags;
-    let new_rect = RECT::new(wp.x, wp.y, wp.x + wp.cx, wp.y + wp.cy);
+    if flags & SWP_NOMOVE != 0 {
+        (wp.x, wp.y) = (old_rect.left, old_rect.top);
+    }
+    if flags & SWP_NOSIZE != 0 {
+        (wp.cx, wp.cy) = (old_rect.width(), old_rect.height());
+    }
+    let new_rect = RECT::new(wp.x, wp.y, wp.x.saturating_add(wp.cx.max(0)), wp.y.saturating_add(wp.cy.max(0)));
     let mut new_client = old_client;
     if new_rect != old_rect || style_dirty || flags & SWP_FRAMECHANGED != 0 {
         let mut r = new_rect;
         send_message(hwnd, wm::NCCALCSIZE, 0, &mut r as *mut RECT as LPARAM);
+        if !exists(hwnd) {
+            return false;
+        }
         new_client = r;
     }
     // If client origin or size changed (for example, toggling WS_CAPTION while
@@ -1214,8 +1618,12 @@ unsafe fn set_window_pos_core(
     if new_client.width() != old_client.width() || new_client.height() != old_client.height() {
         wp.flags &= !SWP_NOSIZE;
     }
-    let (native, native_control, minimized) = {
+    let (native, native_control, minimized, before) = {
         let mut d = w.data();
+        let before = paint::Previous::capture_position(&d, flags);
+        if !d.minimized && !d.maximized && d.arranged != Some(new_rect) {
+            d.arranged = None;
+        }
         d.rect = new_rect;
         d.client = new_client;
         d.style_dirty = false;
@@ -1227,30 +1635,29 @@ unsafe fn set_window_pos_core(
             d.visible = false;
             d.style &= !ws::VISIBLE;
         }
-        if flags & SWP_NOZORDER == 0 {
-            match after {
-                HWND_TOPMOST => d.topmost = true,
-                HWND_NOTOPMOST => d.topmost = false,
-                _ => {}
-            }
+        if d.minimized && flags & SWP_NOMOVE == 0 && (wp.x != MINIMIZED_POS || wp.y != MINIMIZED_POS) {
+            d.min_pos = POINT { x: wp.x, y: wp.y };
         }
-        (d.native, d.native_control, d.minimized)
+        (d.native, d.native_control, d.minimized, before)
     };
-    let _ = (style, exstyle);
-    if flags & SWP_NOZORDER == 0 && (after == HWND_TOP || after == HWND_TOPMOST) {
-        bring_to_front(hwnd);
+    if flags & SWP_NOZORDER == 0 {
+        // A guest can change insert_after in WM_WINDOWPOSCHANGING. Retain
+        // the same host takeover policy as the original request.
+        if wp.insert_after == HWND_TOPMOST && normalize_top_level_style(style, ws::EX_TOPMOST).1 == 0 {
+            wp.insert_after = HWND_TOP;
+        }
+        reorder(&mut table().write().unwrap(), hwnd, wp.insert_after, style & ws::CHILD != 0);
     }
     if native {
         crate::macos::set_window_logical_client(hwnd, new_client);
-        let d = w.data();
         if style_dirty || flags & SWP_FRAMECHANGED != 0 || flags & SWP_NOZORDER == 0 {
-            crate::macos::window_set_style(hwnd, native_desc(w, &d));
+            let desc = native_desc(w, &w.data());
+            crate::macos::window_set_style(hwnd, desc);
         }
         let should_sync_frame = sync_native || new_rect != req_rect;
         if should_sync_frame && (new_client != old_client || style_dirty || flags & SWP_FRAMECHANGED != 0) && !minimized {
-            crate::macos::window_set_frame(hwnd, d.client);
+            crate::macos::window_set_frame(hwnd, new_client);
         }
-        drop(d);
         if flags & SWP_HIDEWINDOW != 0 {
             crate::macos::window_show(hwnd, false, false);
         }
@@ -1274,18 +1681,19 @@ unsafe fn set_window_pos_core(
             sync_descendant_native_controls(hwnd, moved_or_resized, vis_changed, false);
         }
     }
-    if flags & SWP_SHOWWINDOW != 0 || (new_client != old_client && w.data().visible) {
-        invalidate(w);
-    }
+    paint::geometry_changed(w, before, paint::Change::Position(flags));
     if flags & SWP_HIDEWINDOW != 0 {
-        if let Some(q) = message::queue_of(w.tid) {
-            q.validate(hwnd);
-        }
         super::input::clear_focus_if_in_subtree(hwnd);
         super::input::window_hidden(hwnd);
     }
-    if !internal && flags & SWP_NOACTIVATE == 0 && w.data().visible && is_top_level(&w.data()) {
-        super::input::set_active_window(hwnd, false);
+    if !internal && flags & SWP_NOACTIVATE == 0 {
+        let activate = {
+            let d = w.data();
+            d.visible && is_top_level(&d)
+        };
+        if activate {
+            super::input::set_active_window(hwnd, false);
+        }
     }
     send_message(hwnd, wm::WINDOWPOSCHANGED, 0, &mut wp as *mut WINDOWPOS as LPARAM);
     true
@@ -1294,6 +1702,7 @@ unsafe fn set_window_pos_core(
 /// Broadcast `WM_DISPLAYCHANGE` to all top-level windows without blocking on
 /// cross-thread window owners.
 pub fn broadcast_display_change(bpp: u32, width: i32, height: i32) {
+    super::input::touch::display_changed();
     let cur_tid = if crate::macos::is_main_thread() { 0 } else { crate::teb::thread_id() };
     let lp = make_long(width, height);
     for hwnd in top_level_windows() {
@@ -1327,6 +1736,7 @@ pub unsafe fn apply_dxgi_geometry(
     let (old_rect, old_client) = {
         let mut d = w.data();
         let old = (d.rect, d.client);
+        d.arranged = None;
         d.rect = new_rect;
         d.client = new_client;
         old
@@ -1387,6 +1797,7 @@ pub unsafe fn resize_window_client(hwnd: usize, client_w: i32, client_h: i32) ->
     let updated_client = client_from_window_for_scale(&updated_rect, style, exstyle, s);
     {
         let mut d = w.data();
+        d.arranged = None;
         d.rect = updated_rect;
         d.client = updated_client;
     }
@@ -1412,16 +1823,35 @@ pub unsafe fn resize_window_client(hwnd: usize, client_w: i32, client_h: i32) ->
     true
 }
 
-fn invalidate(w: &Window) {
-    w.data().erase_pending = true;
-    if let Some(q) = message::queue_of(w.tid) {
-        q.invalidate(w.hwnd);
-    }
-}
-
 pub unsafe extern "win64" fn SetWindowPos(hwnd: HWND, after: HWND, mut x: i32, mut y: i32, mut cx: i32, mut cy: i32, mut flags: u32) -> BOOL {
     let Some(w) = require(hwnd as usize) else { return FALSE };
     let mut a = after as usize;
+    if flags & SWP_NOZORDER == 0 {
+        a = match a {
+            0xffff => HWND_TOPMOST,
+            0xfffe => HWND_NOTOPMOST,
+            other => other,
+        };
+        if !matches!(a, HWND_TOP | HWND_BOTTOM | HWND_TOPMOST | HWND_NOTOPMOST) {
+            if require(a).is_none() {
+                return FALSE;
+            }
+            // Windows ignores an insert-after window from another sibling group.
+            if GetAncestor(hwnd, 1) != GetAncestor(a as HWND, 1) {
+                return TRUE;
+            }
+        }
+    }
+    // Wine's set_window_pos narrows the requested geometry before sending
+    // WM_WINDOWPOSCHANGING. In particular, an extreme size cannot wrap x + cx.
+    if flags & SWP_NOMOVE == 0 {
+        x = x.clamp(i16::MIN as i32, i16::MAX as i32);
+        y = y.clamp(i16::MIN as i32, i16::MAX as i32);
+    }
+    if flags & SWP_NOSIZE == 0 {
+        cx = cx.clamp(0, i16::MAX as i32);
+        cy = cy.clamp(0, i16::MAX as i32);
+    }
     if crate::macos::single_surface_mode() {
         let (top_level, style) = {
             let d = w.data();
@@ -1455,7 +1885,7 @@ pub unsafe extern "win64" fn SetWindowPos(hwnd: HWND, after: HWND, mut x: i32, m
                 let ry = if flags & SWP_NOMOVE != 0 { old_rect.top } else { y };
                 let rw = if flags & SWP_NOSIZE != 0 { old_rect.width() } else { cx.max(0) };
                 let rh = if flags & SWP_NOSIZE != 0 { old_rect.height() } else { cy.max(0) };
-                let req = RECT::new(rx, ry, rx + rw, ry + rh);
+                let req = RECT::new(rx, ry, rx.saturating_add(rw), ry.saturating_add(rh));
                 let snapped = snap_borderless_fullscreen_rect(req, style);
                 if snapped != req {
                     x = snapped.left;
@@ -1469,8 +1899,8 @@ pub unsafe extern "win64" fn SetWindowPos(hwnd: HWND, after: HWND, mut x: i32, m
     }
     log::debug!("SetWindowPos {:#x} after={a:#x} ({x},{y} {cx}x{cy}) flags={flags:#x}", hwnd as usize);
     if w.tid != crate::teb::thread_id() {
-        // Cross-thread: performed by the owner thread, like Windows does
-        // (synchronously unless SWP_ASYNCWINDOWPOS).
+        // The existing owner-thread queue performs cross-thread changes
+        // asynchronously. Never invoke a foreign WndProc on this thread.
         let h = hwnd as usize;
         if let Some(q) = message::queue_of(w.tid) {
             q.call(move || {
@@ -1478,51 +1908,60 @@ pub unsafe extern "win64" fn SetWindowPos(hwnd: HWND, after: HWND, mut x: i32, m
                     set_window_pos_impl(&w, a, x, y, cx, cy, flags, false);
                 }
             });
+            return TRUE;
         }
-        return TRUE;
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
     }
     set_window_pos_impl(&w, a, x, y, cx, cy, flags, false) as BOOL
 }
 
-pub unsafe extern "win64" fn MoveWindow(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, _repaint: BOOL) -> BOOL {
-    SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+pub unsafe extern "win64" fn MoveWindow(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, repaint: BOOL) -> BOOL {
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    if repaint == FALSE {
+        flags |= SWP_NOREDRAW;
+    }
+    SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, flags)
 }
 
 pub unsafe extern "win64" fn BringWindowToTop(hwnd: HWND) -> BOOL {
     SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
 }
 
-pub unsafe extern "win64" fn SetLayeredWindowAttributes(
-    hwnd: HWND,
-    _key: u32,
-    _alpha: u8,
-    _flags: u32,
-) -> BOOL {
-    if require(hwnd as usize).is_none() {
+/// Microsoft Learn, EndTask. Only windows in this runtime's window table
+/// are eligible. The WM_CLOSE path can run arbitrary guest code, so release
+/// the window guard before sending and check for destruction afterward.
+pub unsafe extern "win64" fn EndTask(hwnd: HWND, shutdown: BOOL, force: BOOL) -> BOOL {
+    if shutdown != FALSE {
+        set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    TRUE
-}
-
-pub unsafe extern "win64" fn GetLayeredWindowAttributes(
-    hwnd: HWND,
-    key: *mut u32,
-    alpha: *mut u8,
-    flags: *mut u32,
-) -> BOOL {
-    if require(hwnd as usize).is_none() {
+    let Some(w) = require(hwnd as usize) else { return FALSE };
+    if crate::macos::is_main_thread() {
+        log::warn!("EndTask cannot wait for guest window dispatch on the host main thread");
+        set_error(e::NOT_SUPPORTED);
         return FALSE;
     }
-    if !key.is_null() {
-        std::ptr::write_unaligned(key, 0);
+    {
+        let mut d = w.data();
+        if d.destroying || d.close_pending {
+            set_error(170); // ERROR_BUSY
+            return FALSE;
+        }
+        d.close_pending = true;
     }
-    if !alpha.is_null() {
-        std::ptr::write_unaligned(alpha, 255);
+    let delivered = message::send_message_timeout(w.hwnd, wm::CLOSE, 0, 0, 5_000);
+    w.data().close_pending = false;
+    if !exists(w.hwnd) {
+        return TRUE;
     }
-    if !flags.is_null() {
-        std::ptr::write_unaligned(flags, 0x2); // LWA_ALPHA
+    if force != FALSE {
+        log::warn!("EndTask cannot forcibly destroy a window that did not close on WM_CLOSE");
+        set_error(e::NOT_SUPPORTED);
+    } else if delivered.is_some() {
+        set_error(1223); // ERROR_CANCELLED
     }
-    TRUE
+    FALSE
 }
 
 const FLASHW_STOP: u32 = 0;
@@ -1562,73 +2001,75 @@ pub unsafe extern "win64" fn FlashWindowEx(info_ptr: *const u8) -> BOOL {
         set_error(e::NOACCESS);
         return FALSE;
     }
-    let info = (info_ptr as *const FLASHWINFO).read_unaligned();
-    if info.cb_size != std::mem::size_of::<FLASHWINFO>() as u32 || info.hwnd == 0 {
+    if !guest_buffer(info_ptr.cast::<u32>(), 1, false) {
+        return FALSE;
+    }
+    if info_ptr.cast::<u32>().read_unaligned() != std::mem::size_of::<FLASHWINFO>() as u32 {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    let Some(w) = get(info.hwnd) else {
+    if !guest_buffer(info_ptr.cast::<FLASHWINFO>(), 1, false) {
+        return FALSE;
+    }
+    let info = info_ptr.cast::<FLASHWINFO>();
+    let hwnd = std::ptr::addr_of!((*info).hwnd).read_unaligned();
+    if hwnd == 0 {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    let Some(w) = get(hwnd) else {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     };
-    if info.hwnd == DESKTOP_HWND {
+    if hwnd == DESKTOP_HWND {
         return FALSE;
     }
-    let is_iconic = w.data().minimized;
-    if is_iconic {
-        let mut d = w.data();
-        if (info.dw_flags & FLASHW_CAPTION) != 0 && !d.nc_activated {
-            d.nc_activated = true;
-        } else if info.dw_flags == FLASHW_STOP {
-            d.nc_activated = false;
-        }
-        return TRUE;
+    let flags = std::ptr::addr_of!((*info).dw_flags).read_unaligned();
+    if flags == FLASHW_STOP {
+        return flash::start(&w, flags, 0, 0);
     }
-    let fg = super::input::GetForegroundWindow() as usize;
-    let wparam = {
-        let mut d = w.data();
-        let next = if info.dw_flags != FLASHW_STOP {
-            !d.nc_activated
-        } else {
-            info.hwnd == fg
-        };
-        if info.dw_flags == FLASHW_STOP || (info.dw_flags & FLASHW_CAPTION) != 0 {
-            d.nc_activated = next;
-        }
-        next
-    };
-    if info.dw_flags == FLASHW_STOP || (info.dw_flags & FLASHW_CAPTION) != 0 {
-        // Non-blocking across threads (Wine 11.23 send_notify_message fix).
-        let _ = message::SendNotifyMessageW(info.hwnd as HWND, wm::NCACTIVATE, wparam as WPARAM, 0);
-    }
-    if wparam { TRUE } else { FALSE }
-}
-
-pub unsafe extern "win64" fn SetWindowRgn(hwnd: HWND, _hrgn: usize, _redraw: BOOL) -> i32 {
-    if require(hwnd as usize).is_none() { 0 } else { 1 }
+    let count = std::ptr::addr_of!((*info).u_count).read_unaligned();
+    let timeout = std::ptr::addr_of!((*info).dw_timeout).read_unaligned();
+    flash::start(&w, flags, count, timeout)
 }
 
 pub unsafe extern "win64" fn TrackMouseEvent(tme: *mut u8) -> BOOL {
-    if tme.is_null() {
-        set_error(e::INVALID_PARAMETER);
-        return FALSE;
-    }
-    TRUE
+    tracking::track(tme)
 }
 
 pub unsafe extern "win64" fn GetDoubleClickTime() -> u32 {
-    500
+    super::misc::double_click_time()
 }
 
 /// ShowWindow core; returns the previous visibility.
 pub unsafe fn show_window_impl(w: &Arc<Window>, cmd: i32, from_guest: bool) -> bool {
     let hwnd = w.hwnd;
-    let (was_visible, minimized, maximized, native) = {
+    let (was_visible, minimized, maximized, native, style, owner, message_only) = {
         let d = w.data();
-        (d.visible, d.minimized, d.maximized, d.native)
+        (d.visible, d.minimized, d.maximized, d.native, d.style, d.owner, d.message_only)
+    };
+    let child = style & ws::CHILD != 0;
+    let cmd = if from_guest && !message_only {
+        startup::info().show_command(style, owner, cmd)
+    } else {
+        cmd
     };
     log::debug!("ShowWindow {hwnd:#x} cmd={cmd} (visible={was_visible} min={minimized} max={maximized})");
     let activate = !matches!(cmd, SW_SHOWNOACTIVATE | SW_SHOWNA | SW_SHOWMINNOACTIVE | SW_HIDE | SW_MINIMIZE | SW_FORCEMINIMIZE);
+    if minimized && matches!(cmd, SW_SHOWNORMAL | SW_RESTORE | SW_SHOWDEFAULT | SW_SHOWNOACTIVATE | SW_MAXIMIZE) {
+        // Give the owner a chance to veto reopening the icon. A callback
+        // may close or restore the target before returning to us.
+        if send_message(hwnd, 0x0013, 0, 0) == 0 || !exists(hwnd) || !w.data().minimized {
+            return was_visible;
+        }
+    }
+    let cmd = if minimized && matches!(cmd, SW_SHOWNORMAL | SW_RESTORE | SW_SHOWDEFAULT)
+        && w.data().restore_maximized
+    {
+        SW_MAXIMIZE
+    } else {
+        cmd
+    };
     match cmd {
         SW_HIDE => {
             if !was_visible {
@@ -1643,25 +2084,30 @@ pub unsafe fn show_window_impl(w: &Arc<Window>, cmd: i32, from_guest: bool) -> b
                 send_message(hwnd, wm::SHOWWINDOW, 1, 0);
             }
             if !minimized {
-                let r = {
+                let pos = {
                     let mut d = w.data();
-                    if !d.maximized {
+                    if !d.maximized && d.arranged.is_none() {
                         d.normal = d.rect;
                     }
+                    d.restore_maximized = d.maximized;
+                    d.maximized = false;
                     d.minimized = true;
-                    d.style |= ws::MINIMIZE;
-                    d.rect
+                    d.style = (d.style | ws::MINIMIZE) & !ws::MAXIMIZE;
+                    d.min_pos
                 };
-                let _ = r;
                 if native && from_guest {
                     crate::macos::window_minimize(hwnd, true);
                 }
-                let (mw, mh) = (160, (crate::macos::titlebar_height_pt() * scale()) as i32);
+                let (mw, mh) = if child {
+                    (misc::GetSystemMetrics(57), misc::GetSystemMetrics(58))
+                } else {
+                    (160, (crate::macos::titlebar_height_pt() * scale()) as i32)
+                };
                 set_window_pos_impl(
                     w,
                     0,
-                    MINIMIZED_POS,
-                    MINIMIZED_POS,
+                    if pos == placement::EMPTY_POSITION { MINIMIZED_POS } else { pos.x },
+                    if pos == placement::EMPTY_POSITION { MINIMIZED_POS } else { pos.y },
                     mw,
                     mh,
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_STATECHANGED | if was_visible { 0 } else { SWP_SHOWWINDOW },
@@ -1677,22 +2123,24 @@ pub unsafe fn show_window_impl(w: &Arc<Window>, cmd: i32, from_guest: bool) -> b
             if !was_visible {
                 send_message(hwnd, wm::SHOWWINDOW, 1, 0);
             }
-            let (style, exstyle) = {
+            let Some(r) = placement::maximize_bounds(w) else {
+                return was_visible;
+            };
+            {
                 let mut d = w.data();
-                if !d.maximized && !d.minimized {
+                if !d.maximized && !d.minimized && d.arranged.is_none() {
                     d.normal = d.rect;
+                }
+                if d.minimized {
+                    d.restore_maximized = true;
                 }
                 d.maximized = true;
                 d.minimized = false;
                 d.style = (d.style | ws::MAXIMIZE) & !ws::MINIMIZE;
-                (d.style, d.exstyle)
-            };
-            if minimized && native {
+            }
+            if minimized && native && from_guest {
                 crate::macos::window_minimize(hwnd, false);
             }
-            let work = super::monitor::work_area_for_window(hwnd);
-            let s = super::monitor::scale_for_window(hwnd);
-            let r = window_from_client_for_scale(&work, style, exstyle, s);
             set_window_pos_impl(
                 w,
                 0,
@@ -1709,15 +2157,19 @@ pub unsafe fn show_window_impl(w: &Arc<Window>, cmd: i32, from_guest: bool) -> b
             if !was_visible {
                 send_message(hwnd, wm::SHOWWINDOW, 1, 0);
             }
-            let restore = matches!(cmd, SW_SHOWNORMAL | SW_RESTORE | SW_SHOWDEFAULT | SW_SHOWNOACTIVATE) && (minimized || maximized);
-            let restore = restore || (cmd == SW_SHOW && minimized && false);
+            let restore = matches!(cmd, SW_SHOWNORMAL | SW_RESTORE | SW_SHOWDEFAULT | SW_SHOWNOACTIVATE)
+                && (minimized || maximized || w.data().arranged.is_some());
             if restore {
                 let n = {
                     let mut d = w.data();
+                    if !d.minimized && !d.maximized {
+                        d.arranged = None;
+                    }
                     d.minimized = false;
                     d.maximized = false;
+                    d.restore_maximized = false;
                     d.style &= !(ws::MINIMIZE | ws::MAXIMIZE);
-                    d.normal
+                    d.arranged.unwrap_or(d.normal)
                 };
                 if minimized && native && from_guest {
                     crate::macos::window_minimize(hwnd, false);
@@ -1740,13 +2192,21 @@ pub unsafe fn show_window_impl(w: &Arc<Window>, cmd: i32, from_guest: bool) -> b
                     0,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW | if activate { 0 } else { SWP_NOACTIVATE | SWP_NOZORDER },
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW | if activate && !child {
+                        0
+                    } else {
+                        SWP_NOACTIVATE | SWP_NOZORDER
+                    },
                     true,
                 );
             }
         }
     }
-    if activate && w.data().visible && is_top_level(&w.data()) {
+    let visible_top = {
+        let d = w.data();
+        d.visible && is_top_level(&d)
+    };
+    if activate && visible_top {
         super::input::set_active_window(hwnd, false);
     }
     was_visible
@@ -1782,59 +2242,75 @@ pub unsafe extern "win64" fn ShowWindowAsync(hwnd: HWND, cmd: i32) -> BOOL {
     TRUE
 }
 
-pub unsafe extern "win64" fn UpdateWindow(hwnd: HWND) -> BOOL {
-    let Some(w) = require(hwnd as usize) else { return FALSE };
-    let pending = message::queue_of(w.tid).is_some() && w.data().visible;
-    if pending && w.tid == crate::teb::thread_id() {
-        // Send WM_PAINT directly if the window is invalid.
-        let invalid = {
-            let mut m = MSG::default();
-            message::retrieve(
-                message::Filter { hwnd: hwnd as usize, min: wm::PAINT, max: wm::PAINT, kinds: message::QS_PAINT },
-                false,
-                false,
-            )
-            .map(|x| {
-                m = x;
-                true
-            })
-            .unwrap_or(false)
-        };
-        if invalid {
-            send_message(hwnd as usize, wm::PAINT, 0, 0);
-        }
-    }
-    TRUE
-}
-
 // ---------------------------------------------------------------------------
 // Geometry queries
 // ---------------------------------------------------------------------------
 
-/// Screen offset of a window's coordinate space (0 for top-level).
-fn parent_client_origin(d: &WinData) -> POINT {
-    if d.style & ws::CHILD == 0 {
-        return POINT::default();
-    }
-    match get(d.parent) {
-        Some(p) => {
-            let pd = p.data();
-            let o = parent_client_origin(&pd);
-            POINT { x: o.x + pd.client.left, y: o.y + pd.client.top }
-        }
-        None => POINT::default(),
-    }
+/// Screen coordinates of both rectangles from one ancestry walk. The table
+/// and window locks are never nested while moving from a child to its
+/// parent. A malformed or concurrently changing hierarchy has a depth bound.
+#[derive(Clone, Copy)]
+struct ScreenRects {
+    outer: RECT,
+    client: RECT,
+    style: u32,
+    exstyle: u32,
 }
 
-/// Screen coordinates of the client-area origin.
+fn translate_rect(r: RECT, x: i32, y: i32) -> Option<RECT> {
+    Some(RECT::new(
+        r.left.checked_add(x)?, r.top.checked_add(y)?,
+        r.right.checked_add(x)?, r.bottom.checked_add(y)?,
+    ))
+}
+
+fn child_layout_offset(parent: &WinData, child: RECT) -> Option<i32> {
+    if parent.exstyle & EX_LAYOUTRTL == 0 {
+        return Some(0);
+    }
+    let width = parent.client.right.checked_sub(parent.client.left)?;
+    width.checked_sub(child.right)?.checked_sub(child.left)
+}
+
+/// Convert a child's stored logical placement to physical parent-client
+/// coordinates for clipping, native control geometry, hit testing and GDI.
+fn physical_child_rects(parent: usize, outer: RECT, client: RECT) -> Option<(RECT, RECT)> {
+    let p = get(parent)?;
+    let dx = child_layout_offset(&p.data(), outer)?;
+    Some((translate_rect(outer, dx, 0)?, translate_rect(client, dx, 0)?))
+}
+
+fn screen_rects(hwnd: usize) -> Option<ScreenRects> {
+    let w = get(hwnd)?;
+    let (mut rects, mut parent) = {
+        let d = w.data();
+        (ScreenRects { outer: d.rect, client: d.client, style: d.style, exstyle: d.exstyle },
+         if d.style & ws::CHILD != 0 { d.parent } else { 0 })
+    };
+    let mut child = rects.outer;
+    for _ in 0..64 {
+        if parent == 0 || parent == DESKTOP_HWND {
+            return Some(rects);
+        }
+        let w = get(parent)?;
+        let d = w.data();
+        let x = d.client.left.checked_add(child_layout_offset(&d, child)?)?;
+        rects.outer = translate_rect(rects.outer, x, d.client.top)?;
+        rects.client = translate_rect(rects.client, x, d.client.top)?;
+        child = d.rect;
+        parent = if d.style & ws::CHILD != 0 { d.parent } else { 0 };
+    }
+    None
+}
+
+/// Unmirrored screen location of the top-left client pixel. USER32 point
+/// mapping uses the right edge for logical coordinates of RTL windows.
 pub fn client_origin_screen(hwnd: usize) -> Option<POINT> {
     if hwnd == DESKTOP_HWND {
         return Some(POINT::default());
     }
-    let w = get(hwnd)?;
-    let d = w.data();
-    let o = parent_client_origin(&d);
-    Some(POINT { x: o.x + d.client.left, y: o.y + d.client.top })
+    let client = screen_rects(hwnd)?.client;
+    Some(POINT { x: client.left, y: client.top })
 }
 
 pub fn client_size(hwnd: usize) -> Option<(i32, i32)> {
@@ -1854,10 +2330,7 @@ pub fn window_rect_screen(hwnd: usize) -> Option<RECT> {
     if hwnd == DESKTOP_HWND {
         return Some(super::misc::virtual_screen());
     }
-    let w = get(hwnd)?;
-    let d = w.data();
-    let o = parent_client_origin(&d);
-    Some(d.rect.offset(o.x, o.y))
+    Some(screen_rects(hwnd)?.outer)
 }
 
 pub unsafe extern "win64" fn GetWindowRect(hwnd: HWND, out: *mut RECT) -> BOOL {
@@ -1867,6 +2340,9 @@ pub unsafe extern "win64" fn GetWindowRect(hwnd: HWND, out: *mut RECT) -> BOOL {
     }
     match window_rect_screen(hwnd as usize) {
         Some(r) => {
+            if !guest_buffer(out, 1, true) {
+                return FALSE;
+            }
             std::ptr::write_unaligned(out, r);
             TRUE
         }
@@ -1884,6 +2360,9 @@ pub unsafe extern "win64" fn GetClientRect(hwnd: HWND, out: *mut RECT) -> BOOL {
     }
     match client_size(hwnd as usize) {
         Some((w, h)) => {
+            if !guest_buffer(out, 1, true) {
+                return FALSE;
+            }
             std::ptr::write_unaligned(out, RECT::new(0, 0, w, h));
             TRUE
         }
@@ -1894,65 +2373,106 @@ pub unsafe extern "win64" fn GetClientRect(hwnd: HWND, out: *mut RECT) -> BOOL {
     }
 }
 
+// Wine 12.0-rc2 dlls/win32u/{window,sysparams}.c. Rectangle queries
+// use zero for unscaled coordinates. For point mapping zero requests each
+// origin in its own monitor coordinates before subtracting them.
+pub(crate) unsafe fn map_window_rect_dpi(hwnd: HWND, r: RECT, dpi: Option<u32>) -> Option<RECT> {
+    let target = dpi.unwrap_or_else(|| match super::misc::thread_dpi_context() & 0xf {
+        0 => 96,
+        1 => self::dpi(),
+        _ => 0,
+    });
+    if target == 0 {
+        return Some(r);
+    }
+    let source = GetDpiForWindow(hwnd);
+    Some(RECT::new(
+        hit::mul_div(r.left, target, source)?,
+        hit::mul_div(r.top, target, source)?,
+        hit::mul_div(r.right, target, source)?,
+        hit::mul_div(r.bottom, target, source)?,
+    ))
+}
+
+unsafe fn mapping_origin(hwnd: HWND, dpi: Option<u32>) -> Option<(POINT, bool)> {
+    if hwnd.is_null() || hwnd as usize == DESKTOP_HWND {
+        return Some((POINT::default(), false));
+    }
+    let r = screen_rects(hwnd as usize)?;
+    let mirror = r.exstyle & EX_LAYOUTRTL != 0;
+    let mut pt = POINT { x: if mirror { r.client.right } else { r.client.left }, y: r.client.top };
+    if let Some(dpi) = dpi {
+        let source = GetDpiForWindow(hwnd);
+        let target = if dpi == 0 { super::monitor::dpi_for_window(hwnd as usize) } else { dpi };
+        pt.x = hit::mul_div(pt.x, target, source)?;
+        pt.y = hit::mul_div(pt.y, target, source)?;
+    }
+    Some((pt, mirror))
+}
+
+unsafe fn map_points(from: HWND, to: HWND, pts: *mut POINT, n: u32) -> Option<i32> {
+    map_points_dpi(from, to, pts, n, None)
+}
+
+pub(crate) unsafe fn map_points_dpi(
+    from: HWND, to: HWND, pts: *mut POINT, n: u32, dpi: Option<u32>,
+) -> Option<i32> {
+    if n > 0 && pts.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return None;
+    }
+    if n != 0 && !guest_buffer(pts, n as usize, true) {
+        return None;
+    }
+    let (Some((a, src_rtl)), Some((b, dst_rtl))) = (mapping_origin(from, dpi), mapping_origin(to, dpi)) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return None;
+    };
+    // Wine's get_windows_offset returns a source-relative translation.
+    // Mirroring happens after applying it, with a rectangle-specific swap.
+    let dx = if src_rtl { b.x.wrapping_sub(a.x) } else { a.x.wrapping_sub(b.x) };
+    let dy = a.y.wrapping_sub(b.y);
+    let mirror = src_rtl != dst_rtl;
+    for i in 0..n as usize {
+        let p = pts.add(i);
+        let mut pt = p.read_unaligned();
+        pt.x = pt.x.wrapping_add(dx);
+        pt.y = pt.y.wrapping_add(dy);
+        if mirror {
+            pt.x = pt.x.wrapping_neg();
+        }
+        p.write_unaligned(pt);
+    }
+    if mirror && n == 2 {
+        let left = std::ptr::addr_of_mut!((*pts).x);
+        let right = std::ptr::addr_of_mut!((*pts.add(1)).x);
+        let tmp = left.read_unaligned();
+        left.write_unaligned(right.read_unaligned());
+        right.write_unaligned(tmp);
+    }
+    Some(make_long(dx, dy) as i32)
+}
+
 pub unsafe extern "win64" fn ClientToScreen(hwnd: HWND, p: *mut POINT) -> BOOL {
-    if p.is_null() {
+    if hwnd.is_null() {
+        set_error(e::INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    match client_origin_screen(hwnd as usize) {
-        Some(o) => {
-            let mut pt = std::ptr::read_unaligned(p);
-            pt.x += o.x;
-            pt.y += o.y;
-            std::ptr::write_unaligned(p, pt);
-            TRUE
-        }
-        None => {
-            set_error(e::INVALID_WINDOW_HANDLE);
-            FALSE
-        }
-    }
+    map_points(hwnd, std::ptr::null_mut(), p, 1).is_some() as BOOL
 }
 
 pub unsafe extern "win64" fn ScreenToClient(hwnd: HWND, p: *mut POINT) -> BOOL {
-    if p.is_null() {
+    if hwnd.is_null() {
+        set_error(e::INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    match client_origin_screen(hwnd as usize) {
-        Some(o) => {
-            let mut pt = std::ptr::read_unaligned(p);
-            pt.x -= o.x;
-            pt.y -= o.y;
-            std::ptr::write_unaligned(p, pt);
-            TRUE
-        }
-        None => {
-            set_error(e::INVALID_WINDOW_HANDLE);
-            FALSE
-        }
-    }
+    map_points(std::ptr::null_mut(), hwnd, p, 1).is_some() as BOOL
 }
 
 pub unsafe extern "win64" fn MapWindowPoints(from: HWND, to: HWND, pts: *mut POINT, n: u32) -> i32 {
-    if n > 0 && pts.is_null() {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let o1 = if from.is_null() { Some(POINT::default()) } else { client_origin_screen(from as usize) };
-    let o2 = if to.is_null() { Some(POINT::default()) } else { client_origin_screen(to as usize) };
-    let (Some(a), Some(b)) = (o1, o2) else {
-        set_error(e::INVALID_WINDOW_HANDLE);
-        return 0;
-    };
-    let (dx, dy) = (a.x - b.x, a.y - b.y);
-    for i in 0..n as usize {
-        let ptr = pts.add(i);
-        let mut pt = std::ptr::read_unaligned(ptr);
-        pt.x += dx;
-        pt.y += dy;
-        std::ptr::write_unaligned(ptr, pt);
-    }
+    let Some(offset) = map_points(from, to, pts, n) else { return 0 };
     set_error(0);
-    make_long(dx, dy) as i32
+    offset
 }
 
 #[repr(C)]
@@ -1971,27 +2491,10 @@ pub unsafe extern "win64" fn GetWindowPlacement(hwnd: HWND, out: *mut WINDOWPLAC
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    let d = w.data();
-    let work = super::monitor::primary_work_area();
-    let normal = if d.minimized || d.maximized { d.normal } else { d.rect };
-    std::ptr::write_unaligned(
-        out,
-        WINDOWPLACEMENT {
-            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-            flags: 0,
-            show_cmd: if d.minimized {
-                SW_SHOWMINIMIZED as u32
-            } else if d.maximized {
-                SW_MAXIMIZE as u32
-            } else {
-                SW_SHOWNORMAL as u32
-            },
-            min_pos: POINT { x: -1, y: -1 },
-            max_pos: POINT { x: -1, y: -1 },
-            // Workspace coordinates: relative to the work area origin.
-            normal: normal.offset(-work.left, -work.top),
-        },
-    );
+    if !guest_buffer(out, 1, true) {
+        return FALSE;
+    }
+    out.write_unaligned(placement::snapshot(&w, true));
     TRUE
 }
 
@@ -2001,22 +2504,16 @@ pub unsafe extern "win64" fn SetWindowPlacement(hwnd: HWND, p: *const WINDOWPLAC
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    let wp = std::ptr::read_unaligned(p);
+    if !guest_buffer(p, 1, false) {
+        return FALSE;
+    }
+    let wp = p.read_unaligned();
     if wp.length as usize != std::mem::size_of::<WINDOWPLACEMENT>() {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    let work = super::monitor::primary_work_area();
-    let style = w.data().style;
-    let n = single_surface_top_level_rect(style)
-        .unwrap_or_else(|| wp.normal.offset(work.left, work.top));
-    w.data().normal = n;
-    let cmd = wp.show_cmd as i32;
-    if !w.data().minimized && !w.data().maximized {
-        set_window_pos_impl(&w, 0, n.left, n.top, n.width(), n.height(), SWP_NOZORDER | SWP_NOACTIVATE, true);
-    }
-    show_window_impl(&w, cmd, true);
-    TRUE
+    let minimum = (wp.flags & placement::WPF_SETMINPOSITION != 0).then_some(wp.min_pos);
+    placement::set(&w, wp.show_cmd, Some(wp.normal), minimum, Some(wp.max_pos), wp.flags, true)
 }
 
 #[repr(C)]
@@ -2039,76 +2536,85 @@ pub unsafe extern "win64" fn GetWindowInfo(hwnd: HWND, out: *mut WINDOWINFO) -> 
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    let d = w.data();
+    if !guest_buffer(out, 1, true) {
+        return FALSE;
+    }
+    let Some(r) = screen_rects(w.hwnd) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
     let active = super::input::active_window() == hwnd as usize;
-    let cx = ((d.client.left - d.rect.left).max(0)) as u32;
-    let cy = ((d.rect.bottom - d.client.bottom).max(0)) as u32;
-    std::ptr::write_unaligned(
-        out,
-        WINDOWINFO {
-            cb_size: std::mem::size_of::<WINDOWINFO>() as u32,
-            rc_window: d.rect,
-            rc_client: d.client,
-            dw_style: d.style,
-            dw_ex_style: d.exstyle,
-            dw_window_status: if active { 1 } else { 0 },
-            cx_window_borders: cx,
-            cy_window_borders: cy,
-            atom_window_type: 0,
-            w_creator_version: 0x0A00,
-        },
-    );
+    let cx = r.client.left.saturating_sub(r.outer.left).max(0) as u32;
+    let cy = r.outer.bottom.saturating_sub(r.client.bottom).max(0) as u32;
+    // cbSize is an ignored input field. Leave it untouched without reading
+    // potentially uninitialized guest bytes.
+    std::ptr::addr_of_mut!((*out).rc_window).write_unaligned(r.outer);
+    std::ptr::addr_of_mut!((*out).rc_client).write_unaligned(r.client);
+    std::ptr::addr_of_mut!((*out).dw_style).write_unaligned(r.style);
+    std::ptr::addr_of_mut!((*out).dw_ex_style).write_unaligned(r.exstyle);
+    std::ptr::addr_of_mut!((*out).dw_window_status).write_unaligned(active as u32);
+    std::ptr::addr_of_mut!((*out).cx_window_borders).write_unaligned(cx);
+    std::ptr::addr_of_mut!((*out).cy_window_borders).write_unaligned(cy);
+    std::ptr::addr_of_mut!((*out).atom_window_type).write_unaligned(w.class.atom);
+    std::ptr::addr_of_mut!((*out).w_creator_version).write_unaligned(0x0400);
     TRUE
 }
 
-pub unsafe extern "win64" fn SetWindowDisplayAffinity(hwnd: HWND, _affinity: u32) -> BOOL {
-    if require(hwnd as usize).is_none() {
+pub unsafe extern "win64" fn SetWindowDisplayAffinity(hwnd: HWND, affinity: u32) -> BOOL {
+    let Some(w) = require(hwnd as usize) else { return FALSE };
+    if !is_top_level(&w.data()) || !matches!(affinity, 0 | 1 | 0x11) {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if affinity != 0 {
+        // Restricting PrintWindow alone would still expose pixels through
+        // shared bitmap handles, GDI+ and native capture. Do not advertise
+        // a restriction unless every relevant capture path can enforce it.
+        log::warn!("SetWindowDisplayAffinity: cannot enforce affinity {affinity:#x} across GDI and native capture paths");
+        set_error(e::NOT_SUPPORTED);
         return FALSE;
     }
     TRUE
 }
 
 pub unsafe extern "win64" fn GetWindowDisplayAffinity(hwnd: HWND, affinity: *mut u32) -> BOOL {
-    if require(hwnd as usize).is_none() {
+    if require(hwnd as usize).is_none() || !guest_buffer(affinity, 1, true) {
         return FALSE;
     }
-    if !affinity.is_null() {
-        std::ptr::write_unaligned(affinity, 0);
-    }
+    affinity.write_unaligned(0); // WDA_NONE is the only effective mode.
     TRUE
 }
 
 pub unsafe extern "win64" fn WindowFromPoint(p: POINT) -> HWND {
-    for h in top_level_windows() {
-        let Some(w) = get(h) else { continue };
-        let d = w.data();
-        if d.visible && !d.minimized && d.rect.contains(p.x, p.y) {
-            return h as HWND;
-        }
-    }
-    std::ptr::null_mut()
+    hit::window_from_point(p)
 }
 
 pub unsafe extern "win64" fn GetDesktopWindow() -> HWND {
     DESKTOP_HWND as HWND
 }
 
-pub unsafe extern "win64" fn GetShellWindow() -> HWND {
-    DESKTOP_HWND as HWND
-}
-
 pub unsafe extern "win64" fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32 {
     let Some(w) = require(hwnd as usize) else { return 0 };
     if !pid.is_null() {
+        if !guest_buffer(pid, 1, true) {
+            return 0;
+        }
         std::ptr::write_unaligned(pid, libc::getpid() as u32);
     }
     w.tid
 }
 
 pub unsafe extern "win64" fn GetParent(hwnd: HWND) -> HWND {
+    if hwnd as usize == DESKTOP_HWND { return std::ptr::null_mut(); }
     let Some(w) = require(hwnd as usize) else { return std::ptr::null_mut() };
     let d = w.data();
-    (if d.style & ws::CHILD != 0 { d.parent } else { d.owner }) as HWND
+    (if d.style & ws::POPUP != 0 {
+        d.owner
+    } else if d.style & ws::CHILD != 0 {
+        d.parent
+    } else {
+        0
+    }) as HWND
 }
 
 pub unsafe extern "win64" fn IsChild(parent: HWND, hwnd: HWND) -> BOOL {
@@ -2116,6 +2622,9 @@ pub unsafe extern "win64" fn IsChild(parent: HWND, hwnd: HWND) -> BOOL {
 }
 
 pub unsafe extern "win64" fn GetAncestor(hwnd: HWND, flags: u32) -> HWND {
+    if hwnd as usize == DESKTOP_HWND || !matches!(flags, 1..=3) {
+        return std::ptr::null_mut();
+    }
     let Some(w) = require(hwnd as usize) else { return std::ptr::null_mut() };
     match flags {
         1 => {
@@ -2138,7 +2647,7 @@ pub unsafe extern "win64" fn GetAncestor(hwnd: HWND, flags: u32) -> HWND {
                 let d = w.data();
                 if d.style & ws::CHILD != 0 {
                     cur = d.parent;
-                } else if flags == 3 && d.owner != 0 {
+                } else if flags == 3 && d.style & ws::POPUP != 0 && d.owner != 0 {
                     cur = d.owner;
                 } else {
                     break;
@@ -2155,11 +2664,13 @@ const GW_HWNDNEXT: u32 = 2;
 const GW_HWNDPREV: u32 = 3;
 const GW_OWNER: u32 = 4;
 const GW_CHILD: u32 = 5;
+const GW_ENABLEDPOPUP: u32 = 6;
 
 fn siblings_of(hwnd: usize) -> Vec<usize> {
     let Some(w) = get(hwnd) else { return Vec::new() };
     let d = w.data();
     if d.style & ws::CHILD == 0 {
+        drop(d);
         return top_level_windows();
     }
     let parent = d.parent;
@@ -2168,18 +2679,12 @@ fn siblings_of(hwnd: usize) -> Vec<usize> {
 }
 
 pub(crate) fn children_of(parent: usize) -> Vec<usize> {
-    let t = table().read().unwrap();
-    let mut v: Vec<usize> = t
-        .map
-        .values()
-        .filter(|c| {
-            let d = c.data();
-            d.style & ws::CHILD != 0 && d.parent == parent
-        })
-        .map(|c| c.hwnd)
-        .collect();
-    v.sort();
-    v
+    let mut order = table().read().unwrap().children.clone();
+    order.retain(|&hwnd| get(hwnd).is_some_and(|w| {
+        let d = w.data();
+        d.style & ws::CHILD != 0 && d.parent == parent
+    }));
+    order
 }
 
 pub unsafe extern "win64" fn GetWindow(hwnd: HWND, cmd: u32) -> HWND {
@@ -2197,6 +2702,20 @@ pub unsafe extern "win64" fn GetWindow(hwnd: HWND, cmd: u32) -> HWND {
             }
         }
         GW_OWNER => get(h).map(|w| w.data().owner).filter(|&o| o != 0),
+        GW_ENABLEDPOPUP => {
+            // Wine win32u/window.c get_window_relative returns the first
+            // enabled, visible owned top-level window in Z order. It may
+            // also be an overlapped window without the WS_POPUP bit.
+            if !get(h).is_some_and(|w| is_top_level(&w.data())) {
+                return std::ptr::null_mut();
+            }
+            top_level_windows().into_iter().find(|&candidate| {
+                get(candidate).is_some_and(|w| {
+                    let d = w.data();
+                    d.owner == h && d.visible && d.enabled && !d.destroying
+                })
+            })
+        }
         GW_HWNDFIRST => siblings_of(h).first().copied(),
         GW_HWNDLAST => siblings_of(h).last().copied(),
         GW_HWNDNEXT | GW_HWNDPREV => {
@@ -2252,64 +2771,85 @@ pub unsafe extern "win64" fn EnumThreadWindows(tid: u32, cb: usize, lparam: LPAR
     TRUE
 }
 
-unsafe fn find_window_ex(parent: usize, child_after: usize, class: Option<ClassName>, title: Option<String>) -> usize {
+// Window search follows Wine 12.0-rc2 dlls/win32u/window.c and
+// server/window.c. Copyright 1993, 1994, 2001 Alexandre Julliard.
+// LGPL-2.1-or-later.
+unsafe fn find_window_ex(
+    parent: usize, child_after: usize, class: *const u8, title: *const u8, ansi: bool,
+) -> HWND {
+    let class = if class.is_null() {
+        None
+    } else {
+        let Some(name) = read_class_name(class, ansi) else { return std::ptr::null_mut() };
+        Some(name)
+    };
+    let title = if title.is_null() {
+        None
+    } else {
+        let Some(text) = read_window_text(title, ansi) else { return std::ptr::null_mut() };
+        Some(text)
+    };
     let list = if parent == 0 || parent == DESKTOP_HWND {
-        top_level_windows()
+        let mut list = top_level_windows();
+        // FindWindowEx without a parent or starting sibling searches
+        // ordinary top-level windows first, then message-only roots.
+        if parent == 0 && child_after == 0 {
+            list.extend(message_only_windows());
+        }
+        list
     } else if parent == HWND_MESSAGE {
         message_only_windows()
     } else if exists(parent) {
         children_of(parent)
     } else {
         set_error(e::INVALID_WINDOW_HANDLE);
-        return 0;
+        return std::ptr::null_mut();
     };
     let start = if child_after == 0 {
         0
     } else {
         match list.iter().position(|&x| x == child_after) {
             Some(idx) => idx + 1,
-            None => return 0,
+            None => return std::ptr::null_mut(),
         }
     };
+    use crate::strings::wupper;
     for &h in &list[start..] {
         let Some(w) = get(h) else { continue };
         if let Some(c) = &class {
             let ok = match c {
                 ClassName::Atom(a) => w.class.atom == *a,
-                ClassName::Name(n) => w.class.name.eq_ignore_ascii_case(n),
+                ClassName::Name(n) => w.class.name.encode_utf16().map(wupper).eq(n.encode_utf16().map(wupper)),
             };
             if !ok {
                 continue;
             }
         }
         if let Some(t) = &title {
-            if String::from_utf16_lossy(&w.data().text) != *t {
+            let d = w.data();
+            if d.text.len() != t.len() || !d.text.iter().copied().map(wupper).eq(t.iter().copied().map(wupper)) {
                 continue;
             }
         }
-        return h;
+        return h as HWND;
     }
-    0
+    std::ptr::null_mut()
 }
 
 pub unsafe extern "win64" fn FindWindowW(class: LPCWSTR, title: LPCWSTR) -> HWND {
-    let c = (!class.is_null()).then(|| ClassName::from_w(class));
-    find_window_ex(0, 0, c, crate::strings::from_wide_opt(title)) as HWND
+    find_window_ex(DESKTOP_HWND, 0, class.cast(), title.cast(), false)
 }
 
 pub unsafe extern "win64" fn FindWindowA(class: LPCSTR, title: LPCSTR) -> HWND {
-    let c = (!class.is_null()).then(|| ClassName::from_a(class));
-    find_window_ex(0, 0, c, crate::strings::from_ansi_opt(title)) as HWND
+    find_window_ex(DESKTOP_HWND, 0, class.cast(), title.cast(), true)
 }
 
 pub unsafe extern "win64" fn FindWindowExW(parent: HWND, child_after: HWND, class: LPCWSTR, title: LPCWSTR) -> HWND {
-    let c = (!class.is_null()).then(|| ClassName::from_w(class));
-    find_window_ex(parent as usize, child_after as usize, c, crate::strings::from_wide_opt(title)) as HWND
+    find_window_ex(parent as usize, child_after as usize, class.cast(), title.cast(), false)
 }
 
 pub unsafe extern "win64" fn FindWindowExA(parent: HWND, child_after: HWND, class: LPCSTR, title: LPCSTR) -> HWND {
-    let c = (!class.is_null()).then(|| ClassName::from_a(class));
-    find_window_ex(parent as usize, child_after as usize, c, crate::strings::from_ansi_opt(title)) as HWND
+    find_window_ex(parent as usize, child_after as usize, class.cast(), title.cast(), true)
 }
 
 // ---------------------------------------------------------------------------
@@ -2363,7 +2903,11 @@ pub unsafe extern "win64" fn SetWindowWord(hwnd: HWND, index: i32, value: u16) -
     window_word(hwnd as usize, index, Some(value))
 }
 
-fn get_long(hwnd: usize, idx: i32, size: usize) -> isize {
+pub(crate) fn get_long(hwnd: usize, idx: i32, size: usize) -> isize {
+    if !matches!(size, 4 | 8) {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
     let Some(w) = require(hwnd) else { return 0 };
     if idx >= 0 && is_button(&w) {
         set_error(e::INVALID_INDEX);
@@ -2401,13 +2945,52 @@ struct STYLESTRUCT {
     new: u32,
 }
 
-fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
+// Keep the GWLP_HWNDPARENT validity check and write together. Otherwise
+// simultaneous A->B and B->A owner changes can both see an acyclic chain.
+fn replace_parent_slot(hwnd: usize, new: usize) -> isize {
+    let t = table().write().unwrap();
+    let Some(w) = t.map.get(&hwnd) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return 0;
+    };
+    let mut candidate = new;
+    for _ in 0..=t.map.len() {
+        if candidate == 0 || candidate == DESKTOP_HWND {
+            let mut d = w.data();
+            let old = if d.style & ws::CHILD != 0 {
+                std::mem::replace(&mut d.parent, if new == DESKTOP_HWND { 0 } else { new })
+            } else {
+                std::mem::replace(&mut d.owner, new)
+            };
+            set_error(0);
+            return old as isize;
+        }
+        if candidate == hwnd {
+            break;
+        }
+        let Some(target) = t.map.get(&candidate) else {
+            set_error(e::INVALID_WINDOW_HANDLE);
+            return 0;
+        };
+        let d = target.data();
+        candidate = if d.style & ws::CHILD != 0 { d.parent } else { d.owner };
+    }
+    set_error(e::INVALID_PARAMETER);
+    0
+}
+
+pub(crate) fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
+    if !matches!(size, 4 | 8) {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
     let Some(w) = require(hwnd) else { return 0 };
     if idx >= 0 && is_button(&w) {
         set_error(e::INVALID_INDEX);
         return 0;
     }
     match idx {
+        GWLP_HWNDPARENT => replace_parent_slot(hwnd, val as usize),
         GWL_STYLE | GWL_EXSTYLE => {
             let old = {
                 let d = w.data();
@@ -2420,11 +3003,17 @@ fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
             let mut ss = STYLESTRUCT { old, new: val as u32 };
             let which = if idx == GWL_STYLE { -16isize } else { -20isize } as usize;
             send_message(hwnd, 0x007C, which, &mut ss as *mut STYLESTRUCT as LPARAM); // WM_STYLECHANGING
+            if !exists(hwnd) {
+                set_error(e::INVALID_WINDOW_HANDLE);
+                return 0;
+            }
             let (sync_ctrl, sync_child_vis, sync_child_en, clear_focus) = {
                 let mut d = w.data();
                 if idx == GWL_STYLE {
                     let was_vis = d.visible;
                     let was_en = d.enabled;
+                    // A style change alone cannot restore a minimized window.
+                    ss.new |= d.style & ws::MINIMIZE;
                     let (s, _) = normalize_top_level_style(ss.new, d.exstyle);
                     ss.new = s;
                     // WS_VISIBLE changes the visibility state directly (no messages).
@@ -2444,9 +3033,15 @@ fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
                         lost_focus_eligibility,
                     )
                 } else {
+                    // WS_EX_TOPMOST is controlled by SetWindowPos. A raw
+                    // style write cannot move an HWND between Z-order groups.
+                    ss.new = (ss.new & !ws::EX_TOPMOST) | (d.exstyle & ws::EX_TOPMOST);
                     let (_, ex) = normalize_top_level_style(d.style, ss.new);
                     ss.new = ex;
                     if d.exstyle != ss.new {
+                        if (d.exstyle ^ ss.new) & layered::EX_LAYERED != 0 {
+                            d.layer = layered::Layer::default();
+                        }
                         d.exstyle = ss.new;
                         d.style_dirty = true;
                     }
@@ -2470,14 +3065,6 @@ fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
             old as i32 as isize
         }
         _ => {
-            // Check target window validity before locking `w.data()` to preserve lock order
-            // (table RwLock -> Window Mutex).
-            let new_h = val as usize;
-            let new_parent_valid = idx == GWLP_HWNDPARENT
-                && new_h != 0
-                && new_h != DESKTOP_HWND
-                && new_h != hwnd
-                && exists(new_h);
             let mut d = w.data();
             let old;
             match idx {
@@ -2488,21 +3075,6 @@ fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
                 GWLP_HINSTANCE => {
                     old = d.instance as isize;
                     d.instance = val as usize;
-                }
-                GWLP_HWNDPARENT => {
-                    if d.style & ws::CHILD != 0 && d.parent != 0 {
-                        old = d.parent as isize;
-                        if new_h == DESKTOP_HWND || new_h == 0 {
-                            d.parent = 0;
-                        } else if new_parent_valid {
-                            d.parent = new_h;
-                        }
-                    } else {
-                        old = d.owner as isize;
-                        if new_h != hwnd {
-                            d.owner = new_h;
-                        }
-                    }
                 }
                 GWLP_ID => {
                     old = d.id as isize;
@@ -2533,28 +3105,38 @@ fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
 }
 
 pub unsafe extern "win64" fn GetWindowLongPtrW(hwnd: HWND, idx: i32) -> isize {
-    get_long(hwnd as usize, idx, 8)
+    encoding::long_pointer(hwnd, idx, None, false)
 }
 pub unsafe extern "win64" fn GetWindowLongPtrA(hwnd: HWND, idx: i32) -> isize {
-    get_long(hwnd as usize, idx, 8)
+    encoding::long_pointer(hwnd, idx, None, true)
 }
 pub unsafe extern "win64" fn GetWindowLongW(hwnd: HWND, idx: i32) -> i32 {
+    // USER32 Win64 rejects pointer-only slots before entering NtUser.
+    // The corresponding LONG_PTR APIs retain the full handle or procedure.
+    if matches!(idx, GWLP_WNDPROC | GWLP_HINSTANCE | GWLP_HWNDPARENT) {
+        set_error(e::INVALID_INDEX);
+        return 0;
+    }
     get_long(hwnd as usize, idx, 4) as i32
 }
 pub unsafe extern "win64" fn GetWindowLongA(hwnd: HWND, idx: i32) -> i32 {
-    get_long(hwnd as usize, idx, 4) as i32
+    GetWindowLongW(hwnd, idx)
 }
 pub unsafe extern "win64" fn SetWindowLongPtrW(hwnd: HWND, idx: i32, v: isize) -> isize {
-    set_long(hwnd as usize, idx, v, 8)
+    encoding::long_pointer(hwnd, idx, Some(v), false)
 }
 pub unsafe extern "win64" fn SetWindowLongPtrA(hwnd: HWND, idx: i32, v: isize) -> isize {
-    set_long(hwnd as usize, idx, v, 8)
+    encoding::long_pointer(hwnd, idx, Some(v), true)
 }
 pub unsafe extern "win64" fn SetWindowLongW(hwnd: HWND, idx: i32, v: i32) -> i32 {
+    if matches!(idx, GWLP_WNDPROC | GWLP_HINSTANCE | GWLP_HWNDPARENT) {
+        set_error(e::INVALID_INDEX);
+        return 0;
+    }
     set_long(hwnd as usize, idx, v as isize, 4) as i32
 }
 pub unsafe extern "win64" fn SetWindowLongA(hwnd: HWND, idx: i32, v: i32) -> i32 {
-    set_long(hwnd as usize, idx, v as isize, 4) as i32
+    SetWindowLongW(hwnd, idx, v)
 }
 
 const GCLP_MENUNAME: i32 = -8;
@@ -2663,6 +3245,8 @@ unsafe fn write_window_name(name: &str, out: *mut u8, cap: usize, wide: bool) ->
         let mut n = 0;
         let mut truncated = false;
         let dst = out.cast::<u16>();
+        let units = name.encode_utf16().take(cap - 1).count() + 1;
+        if !guest_buffer(dst, units, true) { return (0, false); }
         for unit in name.encode_utf16() {
             if n == cap - 1 { truncated = true; break; }
             dst.add(n).write_unaligned(unit);
@@ -2673,6 +3257,7 @@ unsafe fn write_window_name(name: &str, out: *mut u8, cap: usize, wide: bool) ->
     } else {
         let mut n = name.len().min(cap - 1);
         while !name.is_char_boundary(n) { n -= 1; }
+        if !guest_buffer(out, n + 1, true) { return (0, false); }
         std::ptr::copy_nonoverlapping(name.as_ptr(), out, n);
         out.add(n).write(0);
         (n, n != name.len())
@@ -2732,15 +3317,19 @@ pub fn internal_text(hwnd: usize) -> Option<Vec<u16>> {
 
 pub fn set_internal_text(hwnd: usize, text: Vec<u16>) {
     if let Some(w) = get(hwnd) {
-        let (native, native_control) = {
+        let (native, native_control, changed) = {
             let mut d = w.data();
+            let changed = d.text != text;
             d.text = text.clone();
-            (d.native, d.native_control)
+            (d.native, d.native_control, changed)
         };
         if native {
             crate::macos::window_set_title(hwnd, String::from_utf16_lossy(&text));
         } else if native_control {
             crate::macos::control_set_text(hwnd, String::from_utf16_lossy(&text));
+        }
+        if changed {
+            desktop::redraw(&w);
         }
     }
 }
@@ -2763,8 +3352,10 @@ pub unsafe extern "win64" fn SetWindowTextW(hwnd: HWND, text: LPCWSTR) -> BOOL {
 }
 
 pub unsafe extern "win64" fn SetWindowTextA(hwnd: HWND, text: LPCSTR) -> BOOL {
-    let w = crate::strings::to_wide_z(&crate::strings::from_ansi_opt(text).unwrap_or_default());
-    SetWindowTextW(hwnd, w.as_ptr())
+    if require(hwnd as usize).is_none() {
+        return FALSE;
+    }
+    message::SendMessageA(hwnd, wm::SETTEXT, 0, text as LPARAM) as BOOL
 }
 
 pub unsafe extern "win64" fn GetWindowTextW(hwnd: HWND, buf: LPWSTR, cap: i32) -> i32 {
@@ -2775,22 +3366,44 @@ pub unsafe extern "win64" fn GetWindowTextW(hwnd: HWND, buf: LPWSTR, cap: i32) -
     if w.tid == crate::teb::thread_id() {
         return send_message(hwnd as usize, wm::GETTEXT, cap as usize, buf as LPARAM) as i32;
     }
-    let t = w.data().text.clone();
-    let n = t.len().min(cap as usize - 1);
-    std::ptr::copy_nonoverlapping(t.as_ptr(), buf, n);
-    *buf.add(n) = 0;
-    n as i32
+    InternalGetWindowText(hwnd, buf, cap)
 }
 
-pub unsafe extern "win64" fn GetWindowTextA(hwnd: HWND, buf: LPSTR, cap: i32) -> i32 {
-    if buf.is_null() || cap <= 0 {
-        return 0;
-    }
+pub(super) unsafe fn internal_text_ansi(hwnd: HWND, buf: LPSTR, cap: usize, length_only: bool) -> i32 {
     let Some(t) = internal_text(hwnd as usize) else {
         set_error(e::INVALID_WINDOW_HANDLE);
         return 0;
     };
-    crate::strings::write_ansi_trunc(&String::from_utf16_lossy(&t), buf, cap as usize).1 as i32
+    // The runtime's ANSI encoding is UTF-8. Do not split a multibyte
+    // character at the caller's byte limit.
+    let text = String::from_utf16_lossy(&t);
+    if length_only {
+        return text.len().min(i32::MAX as usize) as i32;
+    }
+    if buf.is_null() || cap == 0 {
+        return 0;
+    }
+    let mut n = text.len().min(cap - 1).min(i32::MAX as usize);
+    while !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    if !guest_buffer(buf, n + 1, true) {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(text.as_ptr(), buf, n);
+    buf.add(n).write(0);
+    n as i32
+}
+
+pub unsafe extern "win64" fn GetWindowTextA(hwnd: HWND, buf: LPSTR, cap: i32) -> i32 {
+    let Some(w) = require(hwnd as usize) else { return 0 };
+    if buf.is_null() || cap <= 0 {
+        return 0;
+    }
+    if w.tid == crate::teb::thread_id() {
+        return message::SendMessageA(hwnd, wm::GETTEXT, cap as usize, buf as LPARAM) as i32;
+    }
+    internal_text_ansi(hwnd, buf, cap as usize, false)
 }
 
 pub unsafe extern "win64" fn GetWindowTextLengthW(hwnd: HWND) -> i32 {
@@ -2817,94 +3430,20 @@ pub struct PAINTSTRUCT {
 }
 const _: () = assert!(std::mem::size_of::<PAINTSTRUCT>() == 72);
 
-pub unsafe extern "win64" fn InvalidateRect(hwnd: HWND, _r: *const RECT, erase: BOOL) -> BOOL {
-    if hwnd.is_null() {
-        // Whole desktop: invalidate all our windows.
-        for h in top_level_windows() {
-            if let Some(w) = get(h) {
-                invalidate(&w);
-            }
-        }
-        return TRUE;
-    }
-    let Some(w) = require(hwnd as usize) else { return FALSE };
-    if w.data().visible {
-        invalidate(&w);
-        if erase == 0 {
-            w.data().erase_pending = false;
-        }
-    }
-    TRUE
-}
-
-pub unsafe extern "win64" fn ValidateRect(hwnd: HWND, _r: *const RECT) -> BOOL {
-    let Some(w) = require(hwnd as usize) else { return FALSE };
-    if let Some(q) = message::queue_of(w.tid) {
-        q.validate(w.hwnd);
-    }
-    TRUE
-}
-
-pub unsafe extern "win64" fn RedrawWindow(hwnd: HWND, _r: *const RECT, _rgn: usize, flags: u32) -> BOOL {
-    const RDW_INVALIDATE: u32 = 1;
-    const RDW_VALIDATE: u32 = 8;
-    const RDW_UPDATENOW: u32 = 0x100;
-    if flags & RDW_INVALIDATE != 0 {
-        InvalidateRect(hwnd, std::ptr::null(), TRUE);
-    }
-    if flags & RDW_VALIDATE != 0 {
-        ValidateRect(hwnd, std::ptr::null());
-    }
-    if flags & RDW_UPDATENOW != 0 && !hwnd.is_null() {
-        UpdateWindow(hwnd);
-    }
-    TRUE
-}
-
-pub unsafe extern "win64" fn GetUpdateRect(hwnd: HWND, r: *mut RECT, _erase: BOOL) -> BOOL {
-    let Some((w, h)) = client_size(hwnd as usize) else { return FALSE };
-    if !r.is_null() {
-        *r = RECT::new(0, 0, w, h);
-    }
-    TRUE
-}
-
-pub unsafe extern "win64" fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> usize {
-    let Some(w) = require(hwnd as usize) else { return 0 };
-    if let Some(q) = message::queue_of(w.tid) {
-        q.validate(w.hwnd);
-    }
-    let erase = std::mem::replace(&mut w.data().erase_pending, false);
-    let hdc = crate::misc::gdi32::window_dc(hwnd as usize);
-    let erased = if erase { send_message(hwnd as usize, wm::ERASEBKGND, hdc, 0) != 0 } else { true };
-    let (cw, ch) = client_size(hwnd as usize).unwrap_or((0, 0));
-    if !ps.is_null() {
-        std::ptr::write_bytes(ps, 0, 1);
-        (*ps).hdc = hdc;
-        (*ps).erase = (!erased) as BOOL;
-        (*ps).rc_paint = RECT::new(0, 0, cw, ch);
-    }
-    hdc
-}
-
-pub unsafe extern "win64" fn EndPaint(_hwnd: HWND, _ps: *const PAINTSTRUCT) -> BOOL {
-    TRUE
-}
-
 pub unsafe extern "win64" fn GetDC(hwnd: HWND) -> usize {
-    crate::misc::gdi32::window_dc(hwnd as usize)
+    dce::acquire(hwnd, 0, dce::DCX_USESTYLE)
 }
 
 pub unsafe extern "win64" fn GetWindowDC(hwnd: HWND) -> usize {
-    crate::misc::gdi32::window_dc(hwnd as usize)
+    dce::acquire(hwnd, 0, dce::DCX_USESTYLE | dce::DCX_WINDOW)
 }
 
-pub unsafe extern "win64" fn GetDCEx(hwnd: HWND, _clip: usize, _flags: u32) -> usize {
-    crate::misc::gdi32::window_dc(hwnd as usize)
+pub unsafe extern "win64" fn GetDCEx(hwnd: HWND, clip: usize, flags: u32) -> usize {
+    dce::acquire(hwnd, clip, flags)
 }
 
-pub unsafe extern "win64" fn ReleaseDC(_hwnd: HWND, _hdc: usize) -> i32 {
-    1
+pub unsafe extern "win64" fn ReleaseDC(_hwnd: HWND, hdc: usize) -> i32 {
+    dce::release(hdc)
 }
 
 // ---------------------------------------------------------------------------
@@ -2975,34 +3514,52 @@ pub(crate) fn create_virtual_dialog_hwnd(
     let win = Arc::new(Window {
         hwnd,
         tid,
+        print_depth: AtomicUsize::new(0),
+        outer_dc: AtomicUsize::new(0),
         dpi_context: super::misc::thread_dpi_context(),
         dpi_hosting: super::misc::thread_dpi_hosting(),
         class: cls,
         d: Mutex::new(WinData {
             wndproc,
+            proc_ansi: None,
             style,
             exstyle: 0,
             parent: 0,
             owner: if owner != 0 && exists(owner) { owner } else { 0 },
+            last_active_popup: hwnd,
             id: 0,
             instance: 0,
             userdata: 0,
             help_id: 0,
             extra: Vec::new(),
             text: title.encode_utf16().collect(),
+            icons: owned::WindowIcons::default(),
+            shape: None,
+            layer: layered::Layer::default(),
+            hidden_by_owner: false,
+            shell_announced: false,
+            shell_flashing: false,
+            flash_serial: 0,
+            pressed_caption: 0,
+            gesture: None,
+            arranged: None,
+            close_pending: false,
+            animating: false,
             rect,
             client: rect,
             normal: rect,
+            min_pos: placement::EMPTY_POSITION,
             visible: false,
             minimized: false,
             maximized: false,
+            restore_maximized: false,
             enabled: true,
             topmost: false,
             native: false,
             native_control: false,
             message_only: false,
             destroying: false,
-            erase_pending: false,
+            paint: paint::PaintState::default(),
             nc_activated: false,
             style_dirty: false,
         }),
@@ -3051,7 +3608,7 @@ enum PropLookup {
     Atom(u16),
 }
 
-unsafe fn resolve_prop_a(lp_string: LPCSTR, create: bool) -> PropLookup {
+unsafe fn resolve_prop(lp_string: *const u8, ansi: bool, create: bool) -> PropLookup {
     let addr = lp_string as usize;
     if addr == 0 {
         return PropLookup::Invalid;
@@ -3059,31 +3616,12 @@ unsafe fn resolve_prop_a(lp_string: LPCSTR, create: bool) -> PropLookup {
     if addr <= 0xFFFF {
         return PropLookup::Atom(addr as u16);
     }
-    let s = crate::strings::from_ansi(lp_string);
-    if s.is_empty() {
+    // String atoms have at most 255 UTF-16 code units. ANSI guest strings
+    // use UTF-8, so allow room for multibyte sequences and check after decoding.
+    let Some(s) = guest::text(lp_string, ansi, if ansi { 1024 } else { 256 }) else {
         return PropLookup::Invalid;
-    }
-    if create {
-        let atom = crate::kernel32::process::global_add_atom(&s);
-        if atom == 0 { PropLookup::Invalid } else { PropLookup::Atom(atom) }
-    } else {
-        match crate::kernel32::process::global_find_atom(&s) {
-            Some(atom) => PropLookup::Atom(atom),
-            None => PropLookup::Missing,
-        }
-    }
-}
-
-unsafe fn resolve_prop_w(lp_string: LPCWSTR, create: bool) -> PropLookup {
-    let addr = lp_string as usize;
-    if addr == 0 {
-        return PropLookup::Invalid;
-    }
-    if addr <= 0xFFFF {
-        return PropLookup::Atom(addr as u16);
-    }
-    let s = crate::strings::from_wide(lp_string);
-    if s.is_empty() {
+    };
+    if s.is_empty() || s.encode_utf16().count() > 255 {
         return PropLookup::Invalid;
     }
     if create {
@@ -3172,27 +3710,27 @@ fn remove_prop_impl(hwnd: usize, key: PropLookup) -> usize {
 }
 
 pub unsafe extern "win64" fn SetPropA(hwnd: HWND, lp_string: LPCSTR, h_data: usize) -> BOOL {
-    set_prop_impl(hwnd as usize, resolve_prop_a(lp_string, true), h_data, lp_string as usize > 0xffff)
+    set_prop_impl(hwnd as usize, resolve_prop(lp_string.cast(), true, true), h_data, lp_string as usize > 0xffff)
 }
 
 pub unsafe extern "win64" fn GetPropA(hwnd: HWND, lp_string: LPCSTR) -> usize {
-    get_prop_impl(hwnd as usize, resolve_prop_a(lp_string, false))
+    get_prop_impl(hwnd as usize, resolve_prop(lp_string.cast(), true, false))
 }
 
 pub unsafe extern "win64" fn RemovePropA(hwnd: HWND, lp_string: LPCSTR) -> usize {
-    remove_prop_impl(hwnd as usize, resolve_prop_a(lp_string, false))
+    remove_prop_impl(hwnd as usize, resolve_prop(lp_string.cast(), true, false))
 }
 
 pub unsafe extern "win64" fn SetPropW(hwnd: HWND, lp_string: LPCWSTR, h_data: usize) -> BOOL {
-    set_prop_impl(hwnd as usize, resolve_prop_w(lp_string, true), h_data, lp_string as usize > 0xffff)
+    set_prop_impl(hwnd as usize, resolve_prop(lp_string.cast(), false, true), h_data, lp_string as usize > 0xffff)
 }
 
 pub unsafe extern "win64" fn GetPropW(hwnd: HWND, lp_string: LPCWSTR) -> usize {
-    get_prop_impl(hwnd as usize, resolve_prop_w(lp_string, false))
+    get_prop_impl(hwnd as usize, resolve_prop(lp_string.cast(), false, false))
 }
 
 pub unsafe extern "win64" fn RemovePropW(hwnd: HWND, lp_string: LPCWSTR) -> usize {
-    remove_prop_impl(hwnd as usize, resolve_prop_w(lp_string, false))
+    remove_prop_impl(hwnd as usize, resolve_prop(lp_string.cast(), false, false))
 }
 
 // Wine 12.0-rc2 dlls/user32/property.c, LGPL-2.1-or-later.
@@ -3233,7 +3771,17 @@ pub unsafe extern "win64" fn EnumPropsA(hwnd: HWND, callback: usize) -> i32 {
     enum_props(hwnd, callback, 0, false)
 }
 pub unsafe extern "win64" fn IsWindowUnicode(hwnd: HWND) -> BOOL {
-    require(hwnd as usize).is_some_and(|w| w.class.unicode) as BOOL
+    require(hwnd as usize).is_some_and(|w| {
+        let (proc, ansi) = {
+            let d = w.data();
+            (d.wndproc, encoding::proc_is_ansi(&w, &d))
+        };
+        if matches!(proc, WNDPROC_HANDLE_DEF_DLG_A | WNDPROC_HANDLE_DEF_DLG_W) {
+            super::dialog::unicode(w.hwnd).unwrap_or(!ansi)
+        } else {
+            !ansi
+        }
+    }) as BOOL
 }
 
 /// For DPI-aware processes on Windows 8.1/10/11, logical and physical screen
@@ -3247,7 +3795,7 @@ pub unsafe extern "win64" fn LogicalToPhysicalPoint(hwnd: HWND, lp_point: *mut P
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    TRUE
+    guest_buffer(lp_point, 1, true) as BOOL
 }
 
 /// For DPI-aware processes on Windows 8.1/10/11, physical and logical screen
@@ -3261,13 +3809,15 @@ pub unsafe extern "win64" fn PhysicalToLogicalPoint(hwnd: HWND, lp_point: *mut P
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    TRUE
+    guest_buffer(lp_point, 1, true) as BOOL
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    mod operations;
 
     #[test]
     fn ansi_class_is_distinct_from_an_invalid_or_unicode_window() {

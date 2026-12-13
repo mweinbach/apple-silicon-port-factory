@@ -13,7 +13,39 @@
 //! lengths, OAEP labels, and 512/1024-bit keys.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ffi::c_void;
+use std::sync::{LazyLock, Mutex};
+
+mod configuration;
+// @exports BCryptRegisterConfigChangeNotify BCryptUnregisterConfigChangeNotify
+// @exports BCryptCreateContext BCryptDeleteContext BCryptConfigureContext
+// @exports BCryptAddContextFunction BCryptRemoveContextFunction BCryptConfigureContextFunction
+// @exports BCryptAddContextFunctionProvider BCryptRemoveContextFunctionProvider
+// @exports BCryptSetContextFunctionProperty BCryptQueryContextFunctionProperty
+pub use configuration::custom::{
+    BCryptAddContextFunction, BCryptAddContextFunctionProvider, BCryptConfigureContext,
+    BCryptConfigureContextFunction, BCryptCreateContext, BCryptDeleteContext,
+    BCryptQueryContextFunctionProperty, BCryptRegisterConfigChangeNotify, BCryptRemoveContextFunction,
+    BCryptRemoveContextFunctionProvider, BCryptSetContextFunctionProperty,
+    BCryptUnregisterConfigChangeNotify,
+};
+// @exports BCryptEnumContexts BCryptEnumContextFunctions BCryptEnumContextFunctionProviders
+// @exports BCryptQueryContextConfiguration BCryptQueryContextFunctionConfiguration
+// @exports BCryptQueryProviderRegistration BCryptResolveProviders
+pub use configuration::{
+    BCryptEnumContextFunctionProviders, BCryptEnumContextFunctions, BCryptEnumContexts,
+    BCryptQueryContextConfiguration, BCryptQueryContextFunctionConfiguration,
+    BCryptQueryProviderRegistration, BCryptResolveProviders,
+};
+
+mod interfaces;
+// @exports GetCipherInterface GetHashInterface GetAsymmetricEncryptionInterface
+// @exports GetSecretAgreementInterface GetSignatureInterface GetRngInterface
+pub use interfaces::{
+    GetAsymmetricEncryptionInterface, GetCipherInterface, GetHashInterface,
+    GetRngInterface, GetSecretAgreementInterface, GetSignatureInterface,
+};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -3330,6 +3362,26 @@ fn cng_algorithms() -> impl Iterator<Item = &'static Alg> {
         .filter(|a| !a.hmac && a.mode == CipherMode::Cbc)
 }
 
+// The same allocation can be returned through bcrypt.dll or an ncrypt.dll
+// forward. Caller-owned query buffers, NCrypt buffers and Ssl cursors are
+// never owned by BCryptFreeBuffer.
+static PROVIDER_BUFFERS: LazyLock<Mutex<HashSet<usize>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+unsafe fn provider_buffer(size: usize, zero: bool) -> *mut u8 {
+    let buffer = crate::heap::alloc(size, zero);
+    if !buffer.is_null() {
+        let mut owned = crate::thread::defer_lock(&PROVIDER_BUFFERS);
+        if owned.try_reserve(1).is_err() {
+            drop(owned);
+            crate::heap::free(buffer);
+            return std::ptr::null_mut();
+        }
+        owned.insert(buffer as usize);
+    }
+    buffer.cast()
+}
+
 pub unsafe extern "win64" fn BCryptEnumAlgorithms(
     operations: u32,
     count: *mut u32,
@@ -3337,7 +3389,12 @@ pub unsafe extern "win64" fn BCryptEnumAlgorithms(
     flags: u32,
 ) -> i32 {
     // BCRYPT_*_OPERATION is the bit at (BCRYPT_*_INTERFACE - 1).
-    if count.is_null() || out.is_null() || operations & !0x7f != 0 || flags != 0 {
+    if count.is_null()
+        || out.is_null()
+        || configuration::overlaps(out, count.cast(), 4)
+        || operations & !0x7f != 0
+        || flags != 0
+    {
         return STATUS_INVALID_PARAMETER;
     }
     let mut algorithms: Vec<_> = cng_algorithms()
@@ -3349,7 +3406,7 @@ pub unsafe extern "win64" fn BCryptEnumAlgorithms(
         .iter()
         .map(|a| (a.name.len() + 1) * 2)
         .sum::<usize>();
-    let buf = crate::heap::alloc((header_len + names_len).max(1), true).cast::<u8>();
+    let buf = provider_buffer((header_len + names_len).max(1), true);
     if buf.is_null() {
         return STATUS_NO_MEMORY;
     }
@@ -3378,17 +3435,22 @@ pub unsafe extern "win64" fn BCryptEnumProviders(
     flags: u32,
 ) -> i32 {
     // A BCRYPT_PROVIDER_NAME contains exactly one PWSTR.
-    if algorithm.is_null() || count.is_null() || out.is_null() || flags != 0 {
+    if algorithm.is_null()
+        || count.is_null()
+        || out.is_null()
+        || configuration::overlaps(out, count.cast(), 4)
+        || flags != 0
+    {
         return STATUS_INVALID_PARAMETER;
     }
-    let id = crate::strings::from_wide(algorithm);
+    let id = crate::strings::read_wide_z(algorithm, 512);
     if !cng_algorithms().any(|a| a.name.eq_ignore_ascii_case(&id))
         && !id.eq_ignore_ascii_case("FIPS186DSARNG")
     {
         return STATUS_NOT_FOUND;
     }
     let name = wide_bytes(MS_PRIMITIVE_PROVIDER);
-    let buf = crate::heap::alloc(8 + name.len(), false).cast::<u8>();
+    let buf = provider_buffer(8 + name.len(), false);
     if buf.is_null() {
         return STATUS_NO_MEMORY;
     }
@@ -3404,53 +3466,15 @@ pub unsafe extern "win64" fn BCryptEnumRegisteredProviders(
     size: *mut u32,
     out: *mut *mut u8,
 ) -> i32 {
-    if size.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let names = [
-        wide_bytes(MS_PRIMITIVE_PROVIDER),
-        wide_bytes(super::ncrypt::MS_KEY_STORAGE_PROVIDER),
-    ];
-    // Win64 CRYPT_PROVIDERS: count at 0, PWSTR * at 8, followed by a
-    // self-contained pointer vector and the UTF-16 strings it references.
-    let strings_offset = 16 + 8 * names.len();
-    let need = strings_offset + names.iter().map(Vec::len).sum::<usize>();
-    let mut buf = if out.is_null() {
-        std::ptr::null_mut()
-    } else {
-        out.read_unaligned()
-    };
-    let cap = if buf.is_null() {
-        0
-    } else {
-        size.read_unaligned() as usize
-    };
-    size.write_unaligned(need as u32);
-    if out.is_null() || (!buf.is_null() && cap < need) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    if buf.is_null() {
-        buf = crate::heap::alloc(need, false).cast();
-        if buf.is_null() {
-            return STATUS_NO_MEMORY;
-        }
-        out.write_unaligned(buf);
-    }
-    let array = buf.add(16).cast::<*mut u16>();
-    buf.cast::<u32>().write_unaligned(names.len() as u32);
-    buf.add(4).cast::<u32>().write_unaligned(0);
-    buf.add(8).cast::<*mut *mut u16>().write_unaligned(array);
-    let mut dest = buf.add(strings_offset);
-    for (i, name) in names.iter().enumerate() {
-        array.add(i).write_unaligned(dest.cast());
-        std::ptr::copy_nonoverlapping(name.as_ptr(), dest, name.len());
-        dest = dest.add(name.len());
-    }
-    STATUS_SUCCESS
+    configuration::registered_providers(size, out)
 }
 
 pub unsafe extern "win64" fn BCryptFreeBuffer(buf: *mut c_void) {
-    if !buf.is_null() {
+    if buf.is_null() {
+        return;
+    }
+    let owned = crate::thread::defer_lock(&PROVIDER_BUFFERS).remove(&(buf as usize));
+    if owned {
         crate::heap::free(buf);
     }
 }
@@ -5507,7 +5531,7 @@ mod tests {
                 BCryptEnumRegisteredProviders(&mut size, &mut dest),
                 STATUS_SUCCESS
             );
-            assert_eq!(dest.cast::<u32>().read_unaligned(), 2);
+            assert_eq!(dest.cast::<u32>().read_unaligned(), 3);
             let names = dest.add(8).cast::<*mut *mut u16>().read_unaligned();
             assert_eq!(
                 crate::strings::from_wide(names.read_unaligned()),
@@ -5516,6 +5540,10 @@ mod tests {
             assert_eq!(
                 crate::strings::from_wide(names.add(1).read_unaligned()),
                 super::super::ncrypt::MS_KEY_STORAGE_PROVIDER
+            );
+            assert_eq!(
+                crate::strings::from_wide(names.add(2).read_unaligned()),
+                super::super::ncrypt::MS_SCHANNEL_PROVIDER
             );
             assert_eq!((raw[0], raw[need + 1]), (0xa5, 0xa5));
             dest = std::ptr::null_mut();

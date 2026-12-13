@@ -1,6 +1,6 @@
 //! winmm.dll: PCM playback, multimedia timers, RIFF/mmio streams, driver notifications and joystick APIs.
 //!
-//! Driver callbacks, multimedia errors, task helpers and RIFF I/O adapted from
+//! Driver callbacks, waveform audio, multimedia errors, task helpers and RIFF I/O adapted from
 //! Wine 12.0-rc2, dlls/winmm/{driver.c,winmm.c,waveform.c,mci.c,playsound.c,
 //! mmio.c,winmm.rc,tests/mmio.c} and dlls/kernel32/sync.c (LGPL-2.1-or-later).
 //! Copyright 1993-1994 Martin Ayotte, 1998 Marcus Meissner, 1998-2002 Eric Pouech,
@@ -14,6 +14,30 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod playsound;
+
+mod low_level;
+pub use low_level::*;
+// @exports auxGetNumDevs auxGetDevCapsA auxGetDevCapsW auxGetVolume auxSetVolume auxOutMessage midiInGetNumDevs
+// @exports midiInGetDevCapsA midiInGetDevCapsW midiInOpen midiInClose midiInGetID midiInPrepareHeader
+// @exports midiInUnprepareHeader midiInAddBuffer midiInStart midiInStop midiInReset midiInMessage
+// @exports midiOutGetNumDevs midiOutGetDevCapsA midiOutGetDevCapsW midiOutOpen midiOutClose midiOutGetID
+// @exports midiOutGetVolume midiOutSetVolume midiOutPrepareHeader midiOutUnprepareHeader midiOutShortMsg
+// @exports midiOutLongMsg midiOutReset midiOutCachePatches midiOutCacheDrumPatches midiOutMessage midiConnect
+// @exports midiDisconnect midiStreamOpen midiStreamClose midiStreamOut midiStreamPause midiStreamRestart
+// @exports midiStreamStop midiStreamPosition midiStreamProperty
+
+mod drivers;
+pub use drivers::*;
+// @exports CloseDriver GetDriverFlags GetDriverModuleHandle OpenDriver OpenDriverA SendDriverMessage
+// @exports DrvClose DrvGetModuleHandle DrvOpen DrvOpenA DrvSendMessage
+
+mod mci;
+pub use mci::*;
+// @exports mciDriverYield mciExecute mciGetCreatorTask mciGetDeviceIDA mciGetDeviceIDW
+// @exports mciGetDeviceIDFromElementIDA mciGetDeviceIDFromElementIDW
+// @exports mciGetDriverData mciGetYieldProc mciSendCommandA mciSendCommandW
+// @exports mciSendStringA mciSendStringW mciSetDriverData mciSetYieldProc
+// @exports mciLoadCommandResource mciFreeCommandResource
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[crate::Export {
     name: "PlaySound",
@@ -579,124 +603,2279 @@ pub unsafe extern "win64" fn mciGetErrorStringW(code: u32, dst: *mut u16, cap: u
     (code >= 256 && multimedia_error(code).is_some_and(|text| copy_error(dst, cap, text))) as BOOL
 }
 
-pub unsafe extern "win64" fn waveOutGetNumDevs() -> u32 {
+// ---------------------------------------------------------------------------
+// Waveform audio. Win64 layouts and queue semantics follow Wine 12.0-rc2,
+// dlls/winmm/waveform.c, tests/{capture,wave,mixer}.c and include/{mmsystem,mmddk}.h.
+// Additional reference copyrights: 1998 Luiz Otavio L. Zorzella, 1999 Eric
+// Pouech, 2002 Francois Gouget, 2004 Robert Reif and the Wine project.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// ---------------------------------------------------------------------------
+
+use crate::audio::{
+    audioclient::{self, CaptureObj, ClientObj},
+    backend::{self, OutputStream, StreamShared},
+    com::{IID_IAudioCaptureClient, AUDCLNT_S_BUFFER_EMPTY},
+    format::{self, SampleType, WaveFormat},
+    mmdevapi::Endpoint,
+    ring::Ring,
+};
+use std::collections::VecDeque;
+
+const MMSYSERR_ERROR: u32 = 1;
+const MMSYSERR_BADDEVICEID: u32 = 2;
+const MMSYSERR_NOMEM: u32 = 7;
+const MMSYSERR_INVALFLAG: u32 = 10;
+const WAVERR_BADFORMAT: u32 = 32;
+const WAVERR_STILLPLAYING: u32 = 33;
+const WAVERR_UNPREPARED: u32 = 34;
+const WHDR_DONE: u32 = 1;
+const WHDR_PREPARED: u32 = 2;
+const WHDR_BEGINLOOP: u32 = 4;
+const WHDR_ENDLOOP: u32 = 8;
+const WHDR_INQUEUE: u32 = 16;
+const WAVE_MAPPER: u32 = u32::MAX;
+const WAVE_FORMAT_QUERY: u32 = 1;
+const CALLBACK_TYPEMASK: u32 = 0x0007_0000;
+const WOM_OPEN: u32 = 0x3bb;
+const WOM_CLOSE: u32 = 0x3bc;
+const WOM_DONE: u32 = 0x3bd;
+const WIM_OPEN: u32 = 0x3be;
+const WIM_CLOSE: u32 = 0x3bf;
+const WIM_DATA: u32 = 0x3c0;
+
+#[repr(C, packed)]
+struct WaveHeader {
+    data: usize,
+    bytes: u32,
+    recorded: u32,
+    user: usize,
+    flags: u32,
+    loops: u32,
+    next: usize,
+    reserved: usize,
+}
+
+const WAVE_HEADER_SIZE: usize = std::mem::size_of::<WaveHeader>();
+const _: () = assert!(WAVE_HEADER_SIZE == 48);
+const _: () = assert!(std::mem::offset_of!(WaveHeader, flags) == 24);
+const _: () = assert!(std::mem::offset_of!(WaveHeader, next) == 32);
+
+fn mm_writable<T>(ptr: *mut T, len: usize) -> bool {
+    !ptr.is_null() && crate::kernel32::memory::inaccessible(ptr as usize, len, true).is_none()
+}
+
+fn enumerate_wave_endpoints(input: bool) -> Result<Vec<Arc<Endpoint>>, u32> {
+    let devices = if input {
+        backend::input_devices()
+    } else if backend::use_null_in_headless_mode() && backend::backend() != backend::Backend::Null {
+        vec![backend::null_device()]
+    } else {
+        backend::output_devices_preserving_session().map_err(|error| {
+            log::warn!("winmm.dll!waveOut cannot enumerate the active audio session: {error}");
+            MMSYSERR_NODRIVER
+        })?
+    };
+    Ok(devices
+        .into_iter()
+        .map(|dev| {
+            if input {
+                Endpoint::new_capture(dev)
+            } else {
+                Endpoint::new(dev)
+            }
+        })
+        .filter(|ep| crate::audio::devnotify::endpoint_present(&ep.id))
+        .map(Arc::new)
+        .collect())
+}
+
+fn wave_endpoints(input: bool) -> Vec<Arc<Endpoint>> {
+    enumerate_wave_endpoints(input).unwrap_or_default()
+}
+
+fn wave_mapper(id: usize) -> bool {
+    id == usize::MAX || id == WAVE_MAPPER as usize || id == u16::MAX as usize
+}
+
+unsafe fn wave_format(src: *const u8) -> Result<WaveFormat, u32> {
+    // Legacy PCMWAVEFORMAT ends at offset 16, even when passed as WAVEFORMATEX.
+    let mut raw = [0u8; 40];
+    if !crate::crash::safe_read(src as u64, &mut raw[..16]) {
+        return Err(MMSYSERR_INVALPARAM);
+    }
+    let tag = u16::from_le_bytes([raw[0], raw[1]]);
+    if tag == format::WAVE_FORMAT_PCM {
+        let channels = u16::from_le_bytes([raw[2], raw[3]]);
+        let rate = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        if rate == 0 {
+            return Err(MMSYSERR_INVALPARAM);
+        }
+        // WinMM repairs stale align/rate fields on integer PCM and rounds
+        // partial bytes up before asking the audio backend about the format.
+        let bits = u16::from_le_bytes([raw[14], raw[15]]);
+        let bits = bits.checked_add(7).ok_or(WAVERR_BADFORMAT)? & !7;
+        let align = channels.checked_mul(bits / 8).ok_or(WAVERR_BADFORMAT)?;
+        let avg = rate.checked_mul(align as u32).ok_or(WAVERR_BADFORMAT)?;
+        raw[8..12].copy_from_slice(&avg.to_le_bytes());
+        raw[12..14].copy_from_slice(&align.to_le_bytes());
+        raw[14..16].copy_from_slice(&bits.to_le_bytes());
+    } else if tag == format::WAVE_FORMAT_EXTENSIBLE {
+        if !crate::crash::safe_read(src as u64, &mut raw[..18]) {
+            return Err(MMSYSERR_INVALPARAM);
+        }
+        if u16::from_le_bytes([raw[16], raw[17]]) < 22 {
+            return Err(WAVERR_BADFORMAT);
+        }
+        if !crate::crash::safe_read(src as u64, &mut raw) {
+            return Err(MMSYSERR_INVALPARAM);
+        }
+    }
+    WaveFormat::from_ptr(raw.as_ptr().cast()).map_err(|error| {
+        log::warn!("winmm.dll!waveInOpen/waveOutOpen unsupported format {tag:#x} ({error:?})");
+        WAVERR_BADFORMAT
+    })
+}
+
+// Capture uses the runtime's own IAudioCaptureClient. Its normal endpoint policy
+// supplies paced AUDCLNT_BUFFERFLAGS_SILENT packets, without microphone access.
+// The only COM objects here are created locally and never published to the guest.
+// All calls and releases are serialized by WaveState.
+struct WaveCapture {
+    client: *mut ClientObj,
+    reader: *mut CaptureObj,
+}
+
+unsafe impl Send for WaveCapture {}
+
+impl Drop for WaveCapture {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.reader.is_null() {
+                CaptureObj::release(self.reader);
+            }
+            ClientObj::release(self.client);
+        }
+    }
+}
+
+impl WaveCapture {
+    unsafe fn open(endpoint: Arc<Endpoint>, fmt: WaveFormat) -> Result<Self, u32> {
+        use crate::audio::com::GUID;
+        use std::ffi::c_void;
+        let mut input = Self {
+            client: audioclient::new_client(endpoint),
+            reader: std::ptr::null_mut(),
+        };
+        let ext = fmt.to_extensible();
+        let hr = audioclient::initialize(
+            ClientObj::inner(input.client),
+            audioclient::AUDCLNT_SHAREMODE_SHARED,
+            audioclient::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            0,
+            0,
+            std::ptr::addr_of!(ext.Format),
+            None,
+        );
+        if hr < 0 {
+            return Err(MMSYSERR_NODRIVER);
+        }
+        // IAudioClient::GetService (slot 14).
+        let get: unsafe extern "win64" fn(*mut ClientObj, *const GUID, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(input.client_slot(14));
+        let mut service = std::ptr::null_mut();
+        if get(input.client, &IID_IAudioCaptureClient, &mut service) < 0 || service.is_null() {
+            return Err(MMSYSERR_NODRIVER);
+        }
+        input.reader = service.cast();
+        Ok(input)
+    }
+
+    unsafe fn client_slot(&self, slot: usize) -> usize {
+        let v = (*self.client).vtbl as *const _ as *const usize;
+        v.add(slot).read()
+    }
+
+    // IAudioClient::{Start,Stop,Reset} (slots 10-12).
+    unsafe fn control(&mut self, slot: usize) -> bool {
+        let call: unsafe extern "win64" fn(*mut ClientObj) -> HRESULT = std::mem::transmute(self.client_slot(slot));
+        call(self.client) >= 0
+    }
+
+    unsafe fn read(&mut self, queue: &mut WaveQueue) -> Result<(), u32> {
+        let v = (*self.reader).vtbl as *const _ as *const usize;
+        let get: unsafe extern "win64" fn(
+            *mut CaptureObj,
+            *mut *mut u8,
+            *mut u32,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        ) -> HRESULT = std::mem::transmute(v.add(3).read());
+        let release: unsafe extern "win64" fn(*mut CaptureObj, u32) -> HRESULT = std::mem::transmute(v.add(4).read());
+        loop {
+            let (mut pcm, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+            let hr = get(
+                self.reader,
+                &mut pcm,
+                &mut frames,
+                &mut flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if hr == AUDCLNT_S_BUFFER_EMPTY {
+                return Ok(());
+            }
+            if hr < 0 {
+                return Err(MMSYSERR_NODRIVER);
+            }
+            let silent = flags & audioclient::AUDCLNT_BUFFERFLAGS_SILENT != 0;
+            let valid = frames != 0 && (silent || !pcm.is_null());
+            if valid {
+                queue.capture(pcm, frames as usize, silent);
+            }
+            if release(self.reader, frames) < 0 || !valid {
+                return Err(MMSYSERR_ERROR);
+            }
+        }
+    }
+}
+
+// The guest must keep each submitted buffer alive until WHDR_DONE. Snapshot
+// its prepared size and address instead of following guest lpNext pointers.
+#[derive(Clone, Copy)]
+struct WaveBuffer {
+    header: usize,
+    data: usize,
+    frames: usize,
+    flags: u32,
+    loops: u32,
+    begin: Option<u64>,
+    finish: Option<u64>,
+}
+
+struct WaveQueue {
+    fmt: WaveFormat,
+    mixer: Arc<WaveMixer>,
+    buffers: VecDeque<WaveBuffer>,
+    notifications: VecDeque<(u32, usize)>,
+    position: u64,
+    captured: usize,
+}
+
+impl WaveQueue {
+    unsafe fn complete(&mut self, input: bool) {
+        let buf = self.buffers.pop_front().unwrap();
+        let header = buf.header as *mut WaveHeader;
+        let flags = std::ptr::addr_of_mut!((*header).flags);
+        std::ptr::addr_of_mut!((*header).next).write_unaligned(0);
+        flags.write_unaligned((flags.read_unaligned() & !WHDR_INQUEUE) | WHDR_DONE);
+        self.notifications
+            .push_back((if input { WIM_DATA } else { WOM_DONE }, buf.header));
+        self.captured = 0;
+    }
+
+    unsafe fn capture(&mut self, pcm: *const u8, frames: usize, silent: bool) {
+        let align = self.fmt.block_align as usize;
+        let gain = self.mixer.gain();
+        let mut used = 0;
+        while let Some(buf) = self.buffers.front() {
+            let n = (frames - used).min(buf.frames - self.captured);
+            let dst = (buf.data as *mut u8).add(self.captured * align);
+            if silent || gain == 0.0 {
+                // Unsigned 8-bit PCM is centered at 128.
+                let zero = if self.fmt.sample == SampleType::U8 { 128 } else { 0 };
+                std::ptr::write_bytes(dst, zero, n * align);
+            } else {
+                std::ptr::copy_nonoverlapping(pcm.add(used * align), dst, n * align);
+                wave_scale_capture(std::slice::from_raw_parts_mut(dst, n * align), self.fmt.sample, gain);
+            }
+            self.captured += n;
+            self.position += n as u64;
+            used += n;
+            let header = buf.header as *mut WaveHeader;
+            std::ptr::addr_of_mut!((*header).recorded).write_unaligned((self.captured * align) as u32);
+            if self.captured == buf.frames {
+                self.complete(true);
+            }
+            if used == frames {
+                break;
+            }
+        }
+    }
+}
+
+struct WaveLoop {
+    start: usize,
+    remaining: u32,
+    first_frame: u64,
+}
+
+// Playback rate and pitch are independent unsigned 16.16 ratios. Rate advances
+// the source clock. Pitch advances two overlapping read heads. Align each
+// incoming grain to the previous one by normalized stereo correlation (WSOLA)
+// and crossfade over one hop. Unity never resamples or searches for overlap.
+const WAVE_UNITY: u32 = 1 << 16;
+
+struct WaveTempo {
+    rate: u32,
+    pitch: u32,
+    hop: u32,
+    phase: u32,
+    heads: [i64; 2],
+    cursor: u64,
+    base: u64,
+    source: VecDeque<[f32; 2]>,
+    output: Vec<f32>,
+    // Each queued backend frame records its source position. Rate changes,
+    // stall silence and decoded lookahead must not advance GetPosition early.
+    clock: VecDeque<u64>,
+    played: u64,
+}
+
+impl WaveTempo {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            rate: WAVE_UNITY,
+            pitch: WAVE_UNITY,
+            hop: (sample_rate / 80).clamp(32, 2048),
+            phase: 0,
+            heads: [0; 2],
+            cursor: 0,
+            base: 0,
+            source: VecDeque::new(),
+            output: Vec::new(),
+            clock: VecDeque::new(),
+            played: 0,
+        }
+    }
+
+    fn reset(&mut self, position: u64) {
+        self.phase = 0;
+        self.heads = [0; 2];
+        self.cursor = position << 16;
+        self.base = position;
+        self.source.clear();
+        self.clock.clear();
+        self.played = position;
+    }
+
+    fn set(&mut self, pitch: bool, value: u32) -> u32 {
+        if value == 0 {
+            return MMSYSERR_INVALPARAM;
+        }
+        // Keep the overlap and read-ahead bounded for this software driver.
+        if !(WAVE_UNITY / 2..=WAVE_UNITY * 2).contains(&value) {
+            let api = if pitch {
+                "waveOutSetPitch"
+            } else {
+                "waveOutSetPlaybackRate"
+            };
+            log::warn!("winmm.dll!{api} unsupported 16.16 ratio {value:#x}, expected 0x8000..=0x20000");
+            return MMSYSERR_NOTSUPPORTED;
+        }
+        let control = if pitch { &mut self.pitch } else { &mut self.rate };
+        if *control != value {
+            *control = value;
+            self.phase = 0;
+            self.heads = [0; 2];
+        }
+        0
+    }
+
+    fn position(&self, padding: usize) -> u64 {
+        let done = self.clock.len().saturating_sub(padding);
+        if done == 0 {
+            self.played
+        } else {
+            self.clock[done - 1]
+        }
+    }
+
+    fn needed(&self, frames: usize) -> usize {
+        if frames == 0 {
+            return 0;
+        }
+        let future = if self.rate != self.pitch {
+            3 * self.hop as u64
+        } else {
+            1
+        };
+        let end = (self.cursor + frames as u64 * self.rate as u64).div_ceil(WAVE_UNITY as u64);
+        (end + future).saturating_sub(self.base + self.source.len() as u64) as usize
+    }
+
+    fn feed(&mut self, pcm: &[f32]) {
+        self.source
+            .extend(pcm.chunks_exact(2).map(|frame| [frame[0], frame[1]]));
+    }
+
+    fn sample(&self, shift: i64) -> Option<[f32; 2]> {
+        let pos = self.cursor.checked_add_signed(shift)?;
+        let i = (pos >> 16).checked_sub(self.base)? as usize;
+        let a = *self.source.get(i)?;
+        let frac = pos as u16;
+        if frac == 0 {
+            return Some(a);
+        }
+        let b = self.source.get(i + 1).copied().unwrap_or(a);
+        Some(Self::blend(a, b, frac as f32 / WAVE_UNITY as f32))
+    }
+
+    #[inline]
+    fn blend(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    }
+
+    fn match_head(&self, previous: i64, ideal: i64) -> i64 {
+        let radius = (self.hop / 3) as i64;
+        let mut best = ideal;
+        let mut high = -2.0f64;
+        let step = (radius / 64).max(1);
+        let mut delta = -radius;
+        while delta <= radius {
+            let candidate = ideal + (delta << 16);
+            let (mut dot, mut power_a, mut power_b, mut pairs) = (0.0f64, 0.0f64, 0.0f64, 0);
+            for n in 0..24 {
+                let t = n * self.hop as i64 * self.pitch as i64 / 24;
+                let (Some(a), Some(b)) = (self.sample(previous + t), self.sample(candidate + t)) else {
+                    continue;
+                };
+                for ch in 0..2 {
+                    let (a, b) = (a[ch] as f64, b[ch] as f64);
+                    dot += a * b;
+                    power_a += a * a;
+                    power_b += b * b;
+                }
+                pairs += 1;
+            }
+            if pairs >= 8 && power_a * power_b > 1e-20 {
+                // Prefer the nominal time when equivalent alignments exist.
+                let distance = delta as f64 / radius as f64;
+                let score = dot / (power_a * power_b).sqrt() - 0.005 * distance * distance;
+                if score > high {
+                    high = score;
+                    best = candidate;
+                }
+            }
+            delta += step;
+        }
+        best
+    }
+
+    fn next(&mut self) -> [f32; 2] {
+        let direct = self.source[((self.cursor >> 16) - self.base) as usize];
+        if self.pitch == self.rate {
+            return if self.cursor as u16 == 0 {
+                direct
+            } else {
+                self.sample(0).unwrap_or(direct)
+            };
+        }
+        let difference = self.pitch as i64 - self.rate as i64;
+        if self.phase == 0 {
+            self.heads[1] = self.match_head(self.heads[0], -(self.hop as i64) * difference);
+        }
+        let shift = self.phase as i64 * difference;
+        let frame = match (self.sample(self.heads[0] + shift), self.sample(self.heads[1] + shift)) {
+            (Some(a), Some(b)) => {
+                let x = self.phase as f32 / self.hop as f32;
+                Self::blend(a, b, x * x * (3.0 - 2.0 * x))
+            }
+            (Some(frame), None) | (None, Some(frame)) => frame,
+            _ => direct,
+        };
+        self.phase += 1;
+        if self.phase == self.hop {
+            self.heads[0] = self.heads[1] + self.hop as i64 * difference;
+            self.phase = 0;
+        }
+        frame
+    }
+
+    fn render(&mut self, ring: &Ring, frames: usize, volume: u32, gain: f32) {
+        let padding = ring.len();
+        self.played = self.position(padding);
+        self.clock.drain(..self.clock.len().saturating_sub(padding));
+        let left = (volume & 0xffff) as f32 * gain / 65535.0;
+        let right = (volume >> 16) as f32 * gain / 65535.0;
+        let end = (self.base + self.source.len() as u64) << 16;
+        self.output.clear();
+        for _ in 0..frames.min(ring.free()) {
+            if self.cursor >= end {
+                break;
+            }
+            let [l, r] = self.next();
+            self.output.extend_from_slice(&[l * left, r * right]);
+            self.cursor = (self.cursor + self.rate as u64).min(end);
+            self.clock.push_back(self.cursor >> 16);
+        }
+        ring.push(&self.output);
+        // Bound the history retained for overlap matching, even for a loop
+        // spanning days or a long streaming recording.
+        let keep_from = (self.cursor >> 16).saturating_sub(2 * self.hop as u64);
+        let discard = keep_from.saturating_sub(self.base);
+        self.source.drain(..discard as usize);
+        self.base += discard;
+    }
+
+    // Discard decoded look-ahead beyond a loop break. When queued audio
+    // already crosses the boundary, retain the exact unplayed PCM prefix,
+    // including any rate/pitch/gain changes that contributed to those samples.
+    fn limit(&mut self, ring: &Ring, frame: u64) {
+        if self.cursor < frame << 16 {
+            self.source.truncate((frame - self.base) as usize);
+            return;
+        }
+        let padding = ring.len();
+        self.played = self.position(padding);
+        self.clock.drain(..self.clock.len().saturating_sub(padding));
+        if let Some(i) = self.clock.iter().position(|&n| n >= frame) {
+            self.clock[i] = frame;
+            if i + 1 < self.clock.len() {
+                // Consumer stopped by break_loop.
+                self.output.resize((i + 1) * 2, 0.0);
+                let kept = ring.pop_into(&mut self.output);
+                ring.clear();
+                ring.push(&self.output[..kept * 2]);
+                self.clock.truncate(kept);
+            }
+        }
+        self.cursor = frame << 16;
+        self.idle();
+    }
+
+    fn idle(&mut self) {
+        self.phase = 0;
+        self.heads = [0; 2];
+        self.source.clear();
+        self.base = self.cursor >> 16;
+    }
+}
+
+struct WaveRender {
+    tempo: WaveTempo,
+    stream: OutputStream,
+    shared: Arc<StreamShared>,
+    matrix: Vec<f32>,
+    target: usize,
+    pcm: Vec<f32>,
+    stereo: Vec<f32>,
+    volume: u32,
+    sent: u64,
+    index: usize,
+    offset: usize,
+    looping: Option<WaveLoop>,
+}
+
+impl WaveRender {
+    // The ring is in client frames. CoreAudio grants frames at the endpoint
+    // rate. Match WASAPI's two slices, converter slack and one 10 ms refill.
+    fn target_frames(rate: u32, endpoint_rate: u32, frames: u32) -> usize {
+        let slice = (frames as u64 * rate as u64).div_ceil(endpoint_rate as u64);
+        (2 * (slice + 16) + rate.div_ceil(100) as u64) as usize
+    }
+
+    fn open(ep: &Endpoint, fmt: WaveFormat) -> Result<Self, u32> {
+        // The null clock consumes io_request directly at the client rate.
+        // A fixed 512-frame request would stall a 1 kHz stream for 512 ms.
+        let null = ep.info.id == 0 || backend::backend() == backend::Backend::Null;
+        let (rate, largest) = if null {
+            (fmt.rate, fmt.rate.div_ceil(100))
+        } else {
+            if ep.info.rate < 1000 {
+                return Err(MMSYSERR_NODRIVER);
+            }
+            (ep.info.rate, backend::MAX_SLICE)
+        };
+        let capacity = Self::target_frames(fmt.rate, rate, largest).max(8192);
+        let shared = StreamShared::new(Ring::new(capacity, 2));
+        let stream =
+            OutputStream::open_preserving_device_period(&ep.info, fmt.rate, 2, shared.clone()).map_err(|error| {
+                log::warn!("winmm.dll!waveOutOpen could not open the output stream: {error}");
+                MMSYSERR_NODRIVER
+            })?;
+        let rate = if stream.kind == backend::Backend::Null {
+            fmt.rate
+        } else {
+            rate
+        };
+        let target = Self::target_frames(fmt.rate, rate, stream.io_frames).min(capacity);
+        Ok(Self {
+            tempo: WaveTempo::new(fmt.rate),
+            stream,
+            shared,
+            target,
+            matrix: format::channel_matrix(fmt.channels, fmt.mask, 2, 3),
+            pcm: Vec::new(),
+            stereo: Vec::new(),
+            volume: u32::MAX,
+            sent: 0,
+            index: 0,
+            offset: 0,
+            looping: None,
+        })
+    }
+
+    fn reset(&mut self, position: u64) {
+        self.shared.ring.clear(); // caller stopped the stream
+        self.sent = position;
+        self.tempo.reset(position);
+        self.index = 0;
+        self.offset = 0;
+        self.looping = None;
+    }
+
+    fn position(&self) -> u64 {
+        self.tempo.position(self.shared.ring.len())
+    }
+
+    // Stop replay at the end of the pass the device is actually consuming.
+    // Decode can be several short passes ahead of the audible cursor.
+    fn break_loop(&mut self, q: &mut WaveQueue, running: bool) -> Result<(), u32> {
+        let position = self.position();
+        let active = q.buffers.iter().position(|buf| {
+            buf.begin.is_some_and(|start| start <= position) && buf.finish.is_none_or(|end| position < end)
+        });
+        let Some(start) = active else {
+            // A paused stream may have queued its first loop before the worker
+            // has filled the ring. Leave later unrelated loops untouched.
+            if let Some(first) = q.buffers.front_mut() {
+                if first.begin.is_none() && first.flags & WHDR_BEGINLOOP != 0 {
+                    first.loops = 1;
+                    if !q.buffers.iter().any(|buf| buf.flags & WHDR_ENDLOOP != 0) {
+                        q.buffers.back_mut().unwrap().flags |= WHDR_ENDLOOP;
+                    }
+                }
+            }
+            return Ok(());
+        };
+        let end = (start..q.buffers.len())
+            .find(|&i| q.buffers[i].flags & WHDR_ENDLOOP != 0)
+            .unwrap_or(q.buffers.len() - 1);
+        // An unfinished loop cannot retain already-submitted blocks forever.
+        // Mark only our snapshot so the guest can reuse its header unchanged.
+        q.buffers[end].flags |= WHDR_ENDLOOP;
+        if self.index > end && self.looping.as_ref().is_some_and(|r| r.start == start) {
+            // The decoder exhausted an unterminated loop before the break.
+            // It cannot revisit the new end marker. Retire this pass as the
+            // remaining samples drain, even if the ring is already empty.
+            self.looping = None;
+            for buf in q.buffers.range_mut(start..=end) {
+                buf.finish = Some(self.sent);
+            }
+            return Ok(());
+        }
+        let begin = q.buffers[start].begin.unwrap();
+        let span: u64 = q.buffers.range(start..=end).map(|buf| buf.frames as u64).sum();
+        let finish = |played: u64| {
+            if span == 0 {
+                return begin;
+            }
+            begin + ((played - begin) / span + 1) * span
+        };
+        let limit = finish(position);
+        if q.buffers[start].finish == Some(limit) {
+            return Ok(());
+        }
+        if limit > self.sent {
+            if let Some(repeat) = &mut self.looping {
+                repeat.remaining = 1;
+            }
+            return Ok(());
+        }
+        // A live consumer must stop before we replace its queued audio.
+        let stop = running && self.tempo.cursor >> 16 >= limit;
+        if stop {
+            self.stream.stop();
+        }
+        q.position = self.position();
+        let limit = finish(q.position);
+        if q.buffers[start].finish.is_none_or(|n| limit < n) && limit <= self.sent {
+            self.tempo.limit(&self.shared.ring, limit);
+            self.sent = limit;
+            self.index = end + 1;
+            self.offset = 0;
+            self.looping = None;
+            for buf in q.buffers.range_mut(start..=end) {
+                buf.finish = Some(limit);
+            }
+            // Subsequent blocks, including later independent loops, will be
+            // decoded again from their still-owned guest buffers.
+            for buf in q.buffers.range_mut(self.index..) {
+                buf.begin = None;
+                buf.finish = None;
+            }
+        } else if self.looping.as_ref().is_some_and(|r| r.start == start) {
+            self.looping.as_mut().unwrap().remaining = 1;
+        }
+        if stop {
+            self.stream.start().map_err(|_| MMSYSERR_NODRIVER)?;
+        }
+        Ok(())
+    }
+
+    unsafe fn fill(&mut self, q: &mut WaveQueue) -> Result<(), u32> {
+        if self.shared.invalid.load(Ordering::Acquire) {
+            return Err(MMSYSERR_NODRIVER);
+        }
+        let align = q.fmt.block_align as usize;
+        let output_frames = self.target.saturating_sub(self.shared.ring.len());
+        let mut free = self.tempo.needed(output_frames);
+        let gain = q.mixer.gain() as f32;
+        while let Some(buf) = q.buffers.get(self.index).copied() {
+            if self.offset == 0 && self.looping.is_none() && buf.flags & WHDR_BEGINLOOP != 0 {
+                q.buffers[self.index].begin = Some(self.sent);
+                self.looping = Some(WaveLoop {
+                    start: self.index,
+                    remaining: buf.loops,
+                    first_frame: self.sent,
+                });
+            }
+            let n = free.min(buf.frames - self.offset);
+            if n != 0 {
+                let src = std::slice::from_raw_parts((buf.data + self.offset * align) as *const u8, n * align);
+                format::decode_pcm_buffer_f32(q.fmt.sample, src, &mut self.pcm);
+                format::apply_matrix(&self.matrix, q.fmt.channels as usize, 2, &self.pcm, &mut self.stereo);
+                self.tempo.feed(&self.stereo);
+                self.sent += n as u64;
+                self.offset += n;
+                free -= n;
+            }
+            if self.offset != buf.frames {
+                break;
+            }
+            self.offset = 0;
+            // A multi-header loop retains all its buffers until the final pass.
+            // Never iterate a cycle containing no complete PCM frames.
+            if let Some(repeat) = &mut self.looping {
+                if buf.flags & WHDR_ENDLOOP != 0 {
+                    if repeat.remaining > 1 && repeat.first_frame != self.sent {
+                        repeat.remaining -= 1;
+                        repeat.first_frame = self.sent;
+                        self.index = repeat.start;
+                        continue;
+                    }
+                    for i in repeat.start..=self.index {
+                        q.buffers[i].finish = Some(self.sent);
+                    }
+                    self.looping = None;
+                }
+            } else {
+                q.buffers[self.index].finish = Some(self.sent);
+            }
+            self.index += 1;
+        }
+        let volume = q.mixer.render_volume(self.volume);
+        self.tempo.render(&self.shared.ring, output_frames, volume, gain);
+        Ok(())
+    }
+
+    unsafe fn pump(&mut self, q: &mut WaveQueue) -> Result<(), u32> {
+        self.fill(q)?;
+        // Only consumed samples count. Ring padding and host underrun silence
+        // are not playback position and must not cause premature WOM_DONE.
+        q.position = self.position();
+        while q
+            .buffers
+            .front()
+            .and_then(|b| b.finish)
+            .is_some_and(|n| n <= q.position)
+        {
+            q.complete(false);
+            self.index -= 1;
+            if let Some(repeat) = &mut self.looping {
+                repeat.start -= 1;
+            }
+        }
+        if q.buffers.is_empty() {
+            self.tempo.idle();
+        }
+        Ok(())
+    }
+}
+
+enum WaveIo {
+    In(WaveCapture),
+    Out(Box<WaveRender>),
+    Closed,
+}
+
+struct WaveState {
+    io: WaveIo,
+    queue: WaveQueue,
+    prepared: HashMap<usize, (usize, u32)>,
+    running: bool,
+    paused: bool,
+    failed: bool,
+    dispatcher: Option<std::thread::ThreadId>,
+}
+
+impl WaveState {
+    unsafe fn start(&mut self) -> u32 {
+        if self.failed {
+            return MMSYSERR_NODRIVER;
+        }
+        if !self.running {
+            self.running = match &mut self.io {
+                WaveIo::In(port) => port.control(10),
+                WaveIo::Out(port) => {
+                    // An output device may pull its first slice synchronously
+                    // in start(). Prefill without completing any guest headers.
+                    port.fill(&mut self.queue).is_ok() && port.stream.start().is_ok()
+                }
+                WaveIo::Closed => return MMSYSERR_INVALHANDLE,
+            };
+            if !self.running {
+                return MMSYSERR_NODRIVER;
+            }
+        }
+        0
+    }
+
+    unsafe fn stop(&mut self) -> u32 {
+        if self.running {
+            self.running = false;
+            match &mut self.io {
+                WaveIo::In(port) => {
+                    if !port.control(11) {
+                        self.failed = true;
+                    }
+                }
+                WaveIo::Out(port) => port.stream.stop(),
+                WaveIo::Closed => return MMSYSERR_INVALHANDLE,
+            }
+        }
+        if self.failed {
+            MMSYSERR_NODRIVER
+        } else {
+            0
+        }
+    }
+
+    unsafe fn tick(&mut self) {
+        let result = match &mut self.io {
+            WaveIo::Out(port) => port.pump(&mut self.queue),
+            WaveIo::In(port) => port.read(&mut self.queue),
+            WaveIo::Closed => return,
+        };
+        if result.is_err() {
+            // Return ownership even on device loss. Later writes/start/position
+            // fail until the client reopens, while unprepare and close still work.
+            self.lose_device();
+        } else if self.queue.buffers.is_empty() && matches!(self.io, WaveIo::Out(_)) {
+            self.stop();
+        }
+    }
+
+    unsafe fn lose_device(&mut self) {
+        self.failed = true;
+        self.stop();
+        self.return_buffers();
+    }
+
+    unsafe fn return_buffers(&mut self) {
+        let input = matches!(self.io, WaveIo::In(_));
+        while !self.queue.buffers.is_empty() {
+            self.queue.complete(input);
+        }
+    }
+
+    unsafe fn reset(&mut self) -> u32 {
+        let status = self.stop();
+        self.paused = false;
+        match &mut self.io {
+            WaveIo::Out(port) => port.reset(0),
+            WaveIo::In(port) => {
+                if !port.control(12) {
+                    self.failed = true;
+                }
+            }
+            WaveIo::Closed => return MMSYSERR_INVALHANDLE,
+        }
+        self.queue.position = 0;
+        self.return_buffers();
+        if self.failed {
+            MMSYSERR_NODRIVER
+        } else {
+            status
+        }
+    }
+}
+
+// Pin a CALLBACK_EVENT object, so recycling its guest handle can never wake
+// an unrelated waiter. Window and thread callbacks are posted asynchronously.
+#[derive(Clone)]
+struct MmCallback {
+    kind: u32,
+    callback: usize,
+    instance: usize,
+    event: Option<Arc<crate::handles::Event>>,
+}
+
+impl MmCallback {
+    unsafe fn new(kind: u32, callback: usize, instance: usize, mixer: bool) -> Result<Self, u32> {
+        match kind {
+            0 | 2 | 5 => {}
+            1 => {
+                if callback != 0 && crate::user32::window::IsWindow(callback as HWND) == FALSE {
+                    return Err(MMSYSERR_INVALPARAM);
+                }
+            }
+            3 if !mixer => {}
+            _ => return Err(MMSYSERR_INVALFLAG),
+        }
+        let event = if kind == 5 && callback != 0 {
+            Some(crate::handles::get_as::<crate::handles::Event>(callback as HANDLE).ok_or(MMSYSERR_INVALPARAM)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            kind,
+            callback,
+            instance,
+            event,
+        })
+    }
+
+    unsafe fn notify(&self, device: usize, msg: u32, param: usize) {
+        if let Some(event) = &self.event {
+            event.set();
+        } else if self.kind != 0 && self.callback != 0 {
+            DriverCallback(self.callback, self.kind, device as HANDLE, msg, self.instance, param, 0);
+        }
+    }
+}
+
+struct WavePort {
+    handle: usize,
+    device_id: u32,
+    endpoint: Arc<Endpoint>,
+    callback: MmCallback,
+    state: Mutex<WaveState>,
+    changed: Condvar,
+}
+
+// mixerOpen accepts a UINT that may contain an HWAVE, HMIDI or HMIXER
+// handle. Share a 32-bit, non-recycling namespace across the classes,
+// excluding numeric device IDs and mapper sentinels.
+fn next_mm_handle() -> Option<usize> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4d58_0000);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(4))
+        .ok()
+        .map(|h| h as usize)
+}
+
+static WAVE_PORTS: Mutex<BTreeMap<usize, Arc<WavePort>>> = Mutex::new(BTreeMap::new());
+
+fn wave_port(handle: usize, input: bool) -> Option<Arc<WavePort>> {
+    WAVE_PORTS
+        .lock()
+        .unwrap()
+        .get(&handle)
+        .filter(|p| p.endpoint.is_capture() == input)
+        .cloned()
+}
+
+impl WavePort {
+    // One dispatcher per port, including during reset/close. Guest callbacks
+    // can re-enter: take no lock across DriverCallback, and let an outer drain
+    // deliver any notifications queued by a nested call on the same thread.
+    fn dispatch(&self) {
+        let id = std::thread::current().id();
+        let mut state = self.state.lock().unwrap();
+        while let Some(owner) = state.dispatcher {
+            if owner == id {
+                return;
+            }
+            state = self.changed.wait(state).unwrap();
+        }
+        state.dispatcher = Some(id);
+        while let Some((msg, header)) = state.queue.notifications.pop_front() {
+            drop(state);
+            unsafe { self.callback.notify(self.handle, msg, header) };
+            state = self.state.lock().unwrap();
+        }
+        state.dispatcher = None;
+        self.changed.notify_all();
+    }
+
+    fn run(&self) {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if matches!(state.io, WaveIo::Closed) {
+                return;
+            }
+            if !state.running {
+                state = self.changed.wait(state).unwrap();
+                continue;
+            }
+            unsafe { state.tick() };
+            if !state.queue.notifications.is_empty() {
+                drop(state);
+                self.dispatch();
+                state = self.state.lock().unwrap();
+            } else if state.running {
+                state = self.changed.wait_timeout(state, Duration::from_millis(3)).unwrap().0;
+            }
+        }
+    }
+}
+
+fn wave_action(handle: usize, input: bool, action: impl FnOnce(&mut WaveState) -> u32) -> u32 {
+    let Some(port) = wave_port(handle, input) else {
+        return MMSYSERR_INVALHANDLE;
+    };
+    let mut state = port.state.lock().unwrap();
+    if matches!(state.io, WaveIo::Closed) {
+        return MMSYSERR_INVALHANDLE;
+    }
+    let was_running = state.running;
+    let status = action(&mut state);
+    if state.running != was_running {
+        port.changed.notify_all();
+    }
+    status
+}
+
+unsafe fn wave_open(
+    out: *mut usize,
+    id: u32,
+    src: *const u8,
+    callback: usize,
+    instance: usize,
+    flags: u32,
+    input: bool,
+) -> u32 {
+    let query = flags & WAVE_FORMAT_QUERY != 0;
+    if (!query && !mm_writable(out, 8)) || src.is_null() {
+        return MMSYSERR_INVALPARAM;
+    }
+    let kind = (flags & CALLBACK_TYPEMASK) >> 16;
+    if flags & !(CALLBACK_TYPEMASK | 0x1f) != 0 {
+        return MMSYSERR_INVALFLAG;
+    }
+    let callback = match MmCallback::new(kind, callback, instance, false) {
+        Ok(cb) => cb,
+        Err(err) => return err,
+    };
+    if !query && !input {
+        out.write_unaligned(0);
+    }
+    let mapper = wave_mapper(id as usize);
+    let index = if mapper { 0 } else { id as usize };
+    let endpoints = match enumerate_wave_endpoints(input) {
+        Ok(list) => list,
+        Err(error) => return error,
+    };
+    let Some(endpoint) = endpoints.into_iter().nth(index) else {
+        return MMSYSERR_BADDEVICEID;
+    };
+    let fmt = match wave_format(src) {
+        Ok(fmt) => fmt,
+        Err(err) => return err,
+    };
+    if query {
+        return 0; // No handle, stream, worker, or callback on a format query.
+    }
+    let io = if input {
+        match WaveCapture::open(endpoint.clone(), fmt) {
+            Ok(port) => WaveIo::In(port),
+            Err(err) => return err,
+        }
+    } else {
+        match WaveRender::open(&endpoint, fmt) {
+            Ok(port) => WaveIo::Out(Box::new(port)),
+            Err(err) => return err,
+        }
+    };
+    let mixer = WaveMixer::for_endpoint(&endpoint);
+    let Some(handle) = next_mm_handle() else {
+        return MMSYSERR_NOMEM;
+    };
+    let port = Arc::new(WavePort {
+        handle,
+        device_id: if mapper { WAVE_MAPPER } else { id },
+        endpoint,
+        callback,
+        state: Mutex::new(WaveState {
+            io,
+            queue: WaveQueue {
+                fmt,
+                mixer,
+                buffers: VecDeque::new(),
+                notifications: VecDeque::from([(if input { WIM_OPEN } else { WOM_OPEN }, 0)]),
+                position: 0,
+                captured: 0,
+            },
+            prepared: HashMap::new(),
+            running: false,
+            paused: false,
+            failed: false,
+            dispatcher: None,
+        }),
+        changed: Condvar::new(),
+    });
+    let worker = port.clone();
+    // Function callbacks require the normal TEB/TLS and guest exception barrier.
+    if crate::thread::spawn(
+        Box::new(move || {
+            worker.run();
+            0
+        }),
+        0,
+        false,
+        false,
+    )
+    .is_err()
+    {
+        return MMSYSERR_NOMEM;
+    }
+    WAVE_PORTS.lock().unwrap().insert(handle, port.clone());
+    out.write_unaligned(handle);
+    port.dispatch();
     0
+}
+
+unsafe fn wave_close(handle: usize, input: bool) -> u32 {
+    let Some(port) = wave_port(handle, input) else {
+        return MMSYSERR_INVALHANDLE;
+    };
+    let old = {
+        let mut state = port.state.lock().unwrap();
+        if matches!(state.io, WaveIo::Closed) {
+            return MMSYSERR_INVALHANDLE;
+        }
+        if !state.queue.buffers.is_empty() {
+            return WAVERR_STILLPLAYING;
+        }
+        state.stop();
+        state
+            .queue
+            .notifications
+            .push_back((if input { WIM_CLOSE } else { WOM_CLOSE }, 0));
+        std::mem::replace(&mut state.io, WaveIo::Closed)
+    };
+    WAVE_PORTS.lock().unwrap().remove(&handle);
+    port.changed.notify_all();
+    drop(old);
+    port.dispatch();
+    0
+}
+
+unsafe fn wave_reset(handle: usize, input: bool) -> u32 {
+    let Some(port) = wave_port(handle, input) else {
+        return MMSYSERR_INVALHANDLE;
+    };
+    let status = port.state.lock().unwrap().reset();
+    port.dispatch();
+    status
+}
+
+unsafe fn wave_prepare(handle: usize, ptr: *mut u8, size: u32, input: bool, prepare: bool) -> u32 {
+    if (size as usize) < WAVE_HEADER_SIZE || !mm_writable(ptr, WAVE_HEADER_SIZE) {
+        return MMSYSERR_INVALPARAM;
+    }
+    wave_action(handle, input, |state| {
+        let hdr = ptr.cast::<WaveHeader>();
+        let flags = std::ptr::addr_of_mut!((*hdr).flags);
+        let old = flags.read_unaligned();
+        let addr = hdr as usize;
+        if !prepare {
+            if old & WHDR_INQUEUE != 0 || state.queue.buffers.iter().any(|b| b.header == addr) {
+                return WAVERR_STILLPLAYING;
+            }
+            if state.prepared.remove(&addr).is_none() && old & WHDR_PREPARED != 0 {
+                return WAVERR_UNPREPARED;
+            }
+            flags.write_unaligned(old & !WHDR_PREPARED);
+            return 0;
+        }
+        if state.prepared.contains_key(&addr) {
+            return 0;
+        }
+        if old & WHDR_PREPARED != 0 {
+            return WAVERR_UNPREPARED;
+        }
+        let data = std::ptr::addr_of!((*hdr).data).read_unaligned();
+        let bytes = std::ptr::addr_of!((*hdr).bytes).read_unaligned();
+        if data == 0 || crate::kernel32::memory::inaccessible(data, bytes as usize, input).is_some() {
+            return MMSYSERR_INVALPARAM;
+        }
+        state.prepared.insert(addr, (data, bytes));
+        flags.write_unaligned((old & !(WHDR_INQUEUE | WHDR_DONE)) | WHDR_PREPARED);
+        0
+    })
+}
+
+unsafe fn wave_submit(handle: usize, ptr: *mut u8, size: u32, input: bool) -> u32 {
+    if (size as usize) < WAVE_HEADER_SIZE || !mm_writable(ptr, WAVE_HEADER_SIZE) {
+        return MMSYSERR_INVALPARAM;
+    }
+    wave_action(handle, input, |state| {
+        if state.failed {
+            return MMSYSERR_NODRIVER;
+        }
+        let hdr = ptr.cast::<WaveHeader>();
+        let addr = hdr as usize;
+        let flags = std::ptr::addr_of_mut!((*hdr).flags);
+        let old = flags.read_unaligned();
+        let Some(&(data, max_bytes)) = state.prepared.get(&addr) else {
+            return WAVERR_UNPREPARED;
+        };
+        if old & WHDR_PREPARED == 0 || data != std::ptr::addr_of!((*hdr).data).read_unaligned() {
+            return WAVERR_UNPREPARED;
+        }
+        if old & WHDR_INQUEUE != 0 || state.queue.buffers.iter().any(|b| b.header == addr) {
+            return WAVERR_STILLPLAYING;
+        }
+        let bytes = std::ptr::addr_of!((*hdr).bytes).read_unaligned();
+        if bytes > max_bytes || crate::kernel32::memory::inaccessible(data, bytes as usize, input).is_some() {
+            return MMSYSERR_INVALPARAM;
+        }
+        let previous = state.queue.buffers.back().map(|b| b.header);
+        state.queue.buffers.push_back(WaveBuffer {
+            header: addr,
+            data,
+            frames: bytes as usize / state.queue.fmt.block_align as usize,
+            flags: old,
+            loops: if old & WHDR_BEGINLOOP != 0 {
+                std::ptr::addr_of!((*hdr).loops).read_unaligned()
+            } else {
+                0
+            },
+            begin: None,
+            finish: None,
+        });
+        if input {
+            std::ptr::addr_of_mut!((*hdr).recorded).write_unaligned(0);
+        } else if previous.is_none() && !state.paused {
+            let status = state.start();
+            if status != 0 {
+                // Only the new buffer was staged. The guest still owns it,
+                // and an earlier completed stream retains its sample clock.
+                state.queue.buffers.pop_back();
+                if let WaveIo::Out(port) = &mut state.io {
+                    port.reset(state.queue.position);
+                    state.failed = port.shared.invalid.load(Ordering::Acquire);
+                }
+                return status;
+            }
+        }
+        if let Some(last) = previous {
+            std::ptr::addr_of_mut!((*(last as *mut WaveHeader)).next).write_unaligned(addr);
+        }
+        std::ptr::addr_of_mut!((*hdr).next).write_unaligned(0);
+        flags.write_unaligned((old & !WHDR_DONE) | WHDR_INQUEUE);
+        0
+    })
+}
+
+fn mm_put_name(dst: &mut [u8], name: &str, wide: bool) {
+    dst.fill(0);
+    let slots = dst.len() / if wide { 2 } else { 1 };
+    let mut units: Vec<_> = name.encode_utf16().take(slots.saturating_sub(1)).collect();
+    if units.last().is_some_and(|unit| (0xd800..=0xdbff).contains(unit)) {
+        units.pop();
+    }
+    if wide {
+        for (pair, unit) in dst.chunks_exact_mut(2).zip(units) {
+            pair.copy_from_slice(&unit.to_le_bytes());
+        }
+        return;
+    }
+    // Drop complete characters to fit. CP_ACP can use multiple bytes per
+    // character, so truncating a byte vector could split a DBCS lead/trail pair.
+    while !units.is_empty() {
+        let Ok((bytes, _)) = (unsafe { crate::kernel32::string::wide_to_mb(0, 0, &units, None) }) else {
+            return;
+        };
+        if bytes.len() < slots {
+            dst[..bytes.len()].copy_from_slice(&bytes);
+            return;
+        }
+        if units.pop().is_some_and(|unit| (0xdc00..=0xdfff).contains(&unit)) {
+            units.pop();
+        }
+    }
+}
+
+fn mm_caps_prefix(dst: &mut [u8], name: &str, wide: bool) -> usize {
+    let end = if wide { 72 } else { 40 };
+    dst[..2].copy_from_slice(&0xffu16.to_le_bytes());
+    dst[2..4].copy_from_slice(&0xffu16.to_le_bytes());
+    dst[4..8].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+    mm_put_name(&mut dst[8..end], name, wide);
+    end
+}
+
+unsafe fn mm_copy_caps(dst: *mut u8, size: u32, src: &[u8]) -> u32 {
+    let n = src.len().min(size as usize);
+    if !mm_writable(dst, n) {
+        return MMSYSERR_INVALPARAM;
+    }
+    std::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
+    0
+}
+
+unsafe fn wave_caps(id: usize, dst: *mut u8, size: u32, input: bool, wide: bool) -> u32 {
+    if dst.is_null() {
+        return MMSYSERR_INVALPARAM;
+    }
+    let mapper = wave_mapper(id);
+    let name = if let Some(port) = wave_port(id, input) {
+        port.endpoint.friendly_name()
+    } else {
+        let Some(ep) = wave_endpoints(input).into_iter().nth(if mapper { 0 } else { id }) else {
+            return MMSYSERR_BADDEVICEID;
+        };
+        if mapper {
+            "Sound Mapper".into()
+        } else {
+            ep.friendly_name()
+        }
+    };
+    // WAVEOUTCAPSA/W = 52/84 bytes. WAVEINCAPSA/W omit dwSupport.
+    let mut bytes = [0u8; 84];
+    let tail = mm_caps_prefix(&mut bytes, &name, wide);
+    let formats: u32 = if mapper { u32::MAX } else { 0x000f_ffff };
+    bytes[tail..tail + 4].copy_from_slice(&formats.to_le_bytes());
+    bytes[tail + 4..tail + 6].copy_from_slice(&2u16.to_le_bytes());
+    bytes[tail + 8..tail + 12].copy_from_slice(&0x2fu32.to_le_bytes()); // pitch, rate, stereo volume, sample position
+    mm_copy_caps(dst, size, &bytes[..tail + if input { 8 } else { 12 }])
+}
+
+unsafe fn wave_get_id(handle: usize, out: *mut u32, input: bool) -> u32 {
+    if !mm_writable(out, 4) {
+        return MMSYSERR_INVALPARAM;
+    }
+    let Some(port) = wave_port(handle, input) else {
+        return MMSYSERR_INVALHANDLE;
+    };
+    out.write_unaligned(port.device_id);
+    0
+}
+
+unsafe fn wave_position(handle: usize, dst: *mut u8, size: u32, input: bool) -> u32 {
+    if size == 0 || dst.is_null() {
+        return MMSYSERR_INVALPARAM;
+    }
+    if size < 12 {
+        return MMSYSERR_ERROR;
+    }
+    if !mm_writable(dst, 8) {
+        return MMSYSERR_INVALPARAM;
+    }
+    wave_action(handle, input, |state| {
+        if state.failed {
+            return MMSYSERR_NODRIVER;
+        }
+        let frames = match &state.io {
+            WaveIo::Out(port) => port.position(),
+            _ => state.queue.position,
+        } as u32;
+        let time = dst.cast::<u32>();
+        let value = if time.read_unaligned() == 2 {
+            // TIME_SAMPLES
+            frames
+        } else {
+            time.write_unaligned(4); // TIME_BYTES is the fallback for unsupported units.
+            frames.wrapping_mul(state.queue.fmt.block_align as u32)
+        };
+        time.add(1).write_unaligned(value);
+        0
+    })
+}
+
+// DRV_QUERYDEVICEINTERFACE uses the same SWD interface paths accepted by
+// ActivateAudioInterfaceAsync. Its length is a ULONG byte count, unlike the
+// pointer-sized DRV_QUERYFUNCTIONINSTANCEIDSIZE result. The waveform mapper
+// itself has no endpoint and returns just the terminator.
+unsafe fn mm_endpoint_interface(endpoint: Option<(usize, &Endpoint)>, msg: u32, p1: usize, p2: usize) -> u32 {
+    use crate::audio::activate::{DEVINTERFACE_AUDIO_CAPTURE, DEVINTERFACE_AUDIO_RENDER};
+    // The current activation path recognizes the capture interface class as
+    // the default input. Never issue a path that resolves to another device.
+    if let Some((id, ep)) = endpoint {
+        if ep.is_capture() && id != 0 {
+            log::warn!("winmm.dll!waveInMessage/mixerMessage cannot activate capture interface {id} for {msg:#x}");
+            return MMSYSERR_NOTSUPPORTED;
+        }
+    }
+    let interface = endpoint.map_or_else(String::new, |(_, ep)| {
+        let class = if ep.is_capture() {
+            DEVINTERFACE_AUDIO_CAPTURE
+        } else {
+            DEVINTERFACE_AUDIO_RENDER
+        };
+        format!(
+            r"\\?\SWD#MMDEVAPI#{}#{}",
+            ep.id,
+            format!("{class:?}").to_ascii_lowercase()
+        )
+    });
+    let units = crate::strings::to_wide_z(&interface);
+    let size = units.len() * 2;
+    if msg == 0x80d {
+        if !mm_writable(p1 as *mut u32, 4) {
+            return MMSYSERR_INVALPARAM;
+        }
+        (p1 as *mut u32).write_unaligned(size as u32);
+    } else {
+        if p2 < size || !mm_writable(p1 as *mut u8, size) {
+            return MMSYSERR_INVALPARAM;
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr().cast::<u8>(), p1 as *mut u8, size);
+    }
+    0
+}
+
+fn mm_unhandled_message(api: &str, msg: u32) -> u32 {
+    log::warn!("winmm.dll!{api} unsupported driver message {msg:#x}");
+    MMSYSERR_NOTSUPPORTED
+}
+
+unsafe fn mm_preferred(id: Option<u32>, p1: usize, p2: usize) -> u32 {
+    if !mm_writable(p1 as *mut u32, 4) || !mm_writable(p2 as *mut u32, 4) {
+        return MMSYSERR_INVALPARAM;
+    }
+    (p1 as *mut u32).write_unaligned(id.unwrap_or(u32::MAX));
+    (p2 as *mut u32).write_unaligned(0);
+    0
+}
+
+unsafe fn wave_message(id: usize, msg: u32, p1: usize, p2: usize, input: bool) -> u32 {
+    let api = if input { "waveInMessage" } else { "waveOutMessage" };
+    // System-intercepted queries take IDs cast to handles, never an open
+    // stream. Preserve Wine's compatibility with numeric IDs for mapper calls.
+    if id > u16::MAX as usize && !wave_mapper(id) {
+        return if wave_port(id, input).is_some() {
+            mm_unhandled_message(api, msg)
+        } else {
+            MMSYSERR_INVALHANDLE
+        };
+    }
+    match msg {
+        // DRVM_MAPPER_PREFERRED_GET / DRVM_MAPPER_CONSOLEVOICECOM_GET.
+        // The runtime uses the first device for all default endpoint roles.
+        0x2015 | 0x2017 => {
+            let endpoints = wave_endpoints(input);
+            if !wave_mapper(id) && id >= endpoints.len() {
+                return MMSYSERR_INVALHANDLE;
+            }
+            mm_preferred((!endpoints.is_empty()).then_some(0), p1, p2)
+        }
+        0x80c | 0x80d => {
+            if wave_mapper(id) {
+                return mm_endpoint_interface(None, msg, p1, p2);
+            }
+            let Some(ep) = wave_endpoints(input).into_iter().nth(id) else {
+                return MMSYSERR_INVALHANDLE;
+            };
+            mm_endpoint_interface(Some((id, &ep)), msg, p1, p2)
+        }
+        // DRV_QUERYMAPPABLE, DRV_QUERYFUNCTIONINSTANCEID[SIZE].
+        0x805 | 0x811 | 0x812 => {
+            let Some(ep) = wave_endpoints(input).into_iter().nth(id) else {
+                return MMSYSERR_INVALHANDLE;
+            };
+            if msg == 0x805 {
+                return 0;
+            }
+            let units = crate::strings::to_wide_z(&ep.id);
+            let len = units.len() * 2;
+            if msg == 0x812 {
+                if !mm_writable(p1 as *mut usize, 8) {
+                    return MMSYSERR_INVALPARAM;
+                }
+                (p1 as *mut usize).write_unaligned(len);
+            } else {
+                if p2 < len {
+                    return MMSYSERR_ERROR;
+                }
+                if !mm_writable(p1 as *mut u8, len) {
+                    return MMSYSERR_INVALPARAM;
+                }
+                std::ptr::copy_nonoverlapping(units.as_ptr().cast::<u8>(), p1 as *mut u8, len);
+            }
+            0
+        }
+        _ => mm_unhandled_message(api, msg),
+    }
+}
+
+pub unsafe extern "win64" fn waveOutGetNumDevs() -> u32 {
+    wave_endpoints(false).len() as u32
 }
 
 pub unsafe extern "win64" fn waveOutOpen(
-    phwo: *mut usize,
-    _device_id: u32,
-    _pwfx: *const u8,
-    _callback: usize,
-    _instance: usize,
-    _fdw_open: u32,
+    out: *mut usize,
+    id: u32,
+    fmt: *const u8,
+    callback: usize,
+    instance: usize,
+    flags: u32,
 ) -> u32 {
-    if !phwo.is_null() {
-        phwo.write_unaligned(0);
+    wave_open(out, id, fmt, callback, instance, flags, false)
+}
+
+pub unsafe extern "win64" fn waveOutClose(handle: usize) -> u32 {
+    wave_close(handle, false)
+}
+
+pub unsafe extern "win64" fn waveOutPrepareHeader(handle: usize, header: *mut u8, size: u32) -> u32 {
+    wave_prepare(handle, header, size, false, true)
+}
+
+pub unsafe extern "win64" fn waveOutUnprepareHeader(handle: usize, header: *mut u8, size: u32) -> u32 {
+    wave_prepare(handle, header, size, false, false)
+}
+
+pub unsafe extern "win64" fn waveOutWrite(handle: usize, header: *mut u8, size: u32) -> u32 {
+    wave_submit(handle, header, size, false)
+}
+
+pub unsafe extern "win64" fn waveOutPause(handle: usize) -> u32 {
+    wave_action(handle, false, |state| {
+        state.paused = true;
+        state.stop()
+    })
+}
+
+// Restart and loop cancellation can restart the backend with guest buffers
+// already owned. Return those buffers exactly once if the device was lost.
+unsafe fn wave_out_control(handle: usize, action: impl FnOnce(&mut WaveState) -> u32) -> u32 {
+    let status = wave_action(handle, false, |state| {
+        if state.failed {
+            return MMSYSERR_NODRIVER;
+        }
+        let status = action(state);
+        if status == MMSYSERR_NODRIVER {
+            state.lose_device();
+        }
+        status
+    });
+    if status == MMSYSERR_NODRIVER {
+        if let Some(port) = wave_port(handle, false) {
+            port.dispatch();
+        }
     }
-    MMSYSERR_NODRIVER
+    status
 }
 
-pub unsafe extern "win64" fn waveOutClose(_hwo: usize) -> u32 {
-    MMSYSERR_INVALHANDLE
+pub unsafe extern "win64" fn waveOutRestart(handle: usize) -> u32 {
+    wave_out_control(handle, |state| {
+        state.paused = false;
+        if state.queue.buffers.is_empty() {
+            0
+        } else {
+            state.start()
+        }
+    })
 }
 
-pub unsafe extern "win64" fn waveOutPrepareHeader(_hwo: usize, _pwh: *mut u8, _cbwh: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
+pub unsafe extern "win64" fn waveOutReset(handle: usize) -> u32 {
+    wave_reset(handle, false)
 }
 
-pub unsafe extern "win64" fn waveOutUnprepareHeader(_hwo: usize, _pwh: *mut u8, _cbwh: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
+pub unsafe extern "win64" fn waveOutBreakLoop(handle: usize) -> u32 {
+    wave_out_control(handle, |state| {
+        let WaveIo::Out(port) = &mut state.io else {
+            return MMSYSERR_INVALHANDLE;
+        };
+        port.break_loop(&mut state.queue, state.running).err().unwrap_or(0)
+    })
 }
 
-pub unsafe extern "win64" fn waveOutWrite(_hwo: usize, _pwh: *mut u8, _cbwh: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
+unsafe fn wave_get_ratio(handle: usize, dst: *mut u32, pitch: bool) -> u32 {
+    if !mm_writable(dst, 4) {
+        return MMSYSERR_INVALPARAM;
+    }
+    wave_action(handle, false, |state| {
+        let WaveIo::Out(port) = &state.io else {
+            return MMSYSERR_INVALHANDLE;
+        };
+        dst.write_unaligned(if pitch { port.tempo.pitch } else { port.tempo.rate });
+        0
+    })
 }
 
-pub unsafe extern "win64" fn waveOutPause(_hwo: usize) -> u32 {
-    MMSYSERR_INVALHANDLE
+fn wave_set_ratio(handle: usize, value: u32, pitch: bool) -> u32 {
+    wave_action(handle, false, |state| {
+        let WaveIo::Out(port) = &mut state.io else {
+            return MMSYSERR_INVALHANDLE;
+        };
+        port.tempo.set(pitch, value)
+    })
 }
 
-pub unsafe extern "win64" fn waveOutRestart(_hwo: usize) -> u32 {
-    MMSYSERR_INVALHANDLE
+pub unsafe extern "win64" fn waveOutGetPitch(handle: usize, dst: *mut u32) -> u32 {
+    wave_get_ratio(handle, dst, true)
 }
 
-pub unsafe extern "win64" fn waveOutReset(_hwo: usize) -> u32 {
-    MMSYSERR_INVALHANDLE
+pub unsafe extern "win64" fn waveOutSetPitch(handle: usize, value: u32) -> u32 {
+    wave_set_ratio(handle, value, true)
 }
 
-pub unsafe extern "win64" fn waveOutSetVolume(_hwo: usize, _dw_volume: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
+pub unsafe extern "win64" fn waveOutGetPlaybackRate(handle: usize, dst: *mut u32) -> u32 {
+    wave_get_ratio(handle, dst, false)
 }
 
-pub unsafe extern "win64" fn waveOutGetVolume(_hwo: usize, _pdw_volume: *mut u32) -> u32 {
-    MMSYSERR_INVALHANDLE
+pub unsafe extern "win64" fn waveOutSetPlaybackRate(handle: usize, value: u32) -> u32 {
+    wave_set_ratio(handle, value, false)
 }
 
-pub unsafe extern "win64" fn waveOutGetPosition(_hwo: usize, _pmmt: *mut u8, _cbmmt: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
+// Numeric IDs address a shared stereo control for this endpoint. HWAVEOUT
+// handles address each stream's own gain. Neither changes the host device.
+fn wave_device_volume(id: usize) -> Option<Arc<WaveMixer>> {
+    let index = if wave_mapper(id) { 0 } else { id };
+    let endpoint = wave_endpoints(false).into_iter().nth(index)?;
+    Some(WaveMixer::for_endpoint(&endpoint))
 }
 
-pub unsafe extern "win64" fn waveOutGetDevCapsW(_device_id: usize, _pwoc: *mut u8, _cbwoc: u32) -> u32 {
-    MMSYSERR_NODRIVER
+pub unsafe extern "win64" fn waveOutSetVolume(handle: usize, volume: u32) -> u32 {
+    if handle <= u16::MAX as usize || wave_mapper(handle) {
+        let Some(device) = wave_device_volume(handle) else {
+            return MMSYSERR_INVALHANDLE;
+        };
+        device.volume.store(volume, Ordering::Release);
+        return 0;
+    }
+    wave_action(handle, false, |state| {
+        let WaveIo::Out(port) = &mut state.io else {
+            return MMSYSERR_INVALHANDLE;
+        };
+        port.volume = volume;
+        0
+    })
 }
 
-pub unsafe extern "win64" fn waveOutGetDevCapsA(_device_id: usize, _pwoc: *mut u8, _cbwoc: u32) -> u32 {
-    MMSYSERR_NODRIVER
+pub unsafe extern "win64" fn waveOutGetVolume(handle: usize, out: *mut u32) -> u32 {
+    if !mm_writable(out, 4) {
+        return MMSYSERR_INVALPARAM;
+    }
+    if handle <= u16::MAX as usize || wave_mapper(handle) {
+        let Some(device) = wave_device_volume(handle) else {
+            return MMSYSERR_INVALHANDLE;
+        };
+        out.write_unaligned(device.volume.load(Ordering::Acquire));
+        return 0;
+    }
+    wave_action(handle, false, |state| {
+        let WaveIo::Out(port) = &state.io else {
+            return MMSYSERR_INVALHANDLE;
+        };
+        out.write_unaligned(port.volume);
+        0
+    })
 }
 
-pub unsafe extern "win64" fn waveOutMessage(_hwo: usize, _msg: u32, _dw1: usize, _dw2: usize) -> u32 {
-    MMSYSERR_NODRIVER
+pub unsafe extern "win64" fn waveOutGetPosition(handle: usize, dst: *mut u8, size: u32) -> u32 {
+    wave_position(handle, dst, size, false)
+}
+
+pub unsafe extern "win64" fn waveOutGetID(handle: usize, out: *mut u32) -> u32 {
+    wave_get_id(handle, out, false)
+}
+
+pub unsafe extern "win64" fn waveOutGetDevCapsW(id: usize, dst: *mut u8, size: u32) -> u32 {
+    wave_caps(id, dst, size, false, true)
+}
+
+pub unsafe extern "win64" fn waveOutGetDevCapsA(id: usize, dst: *mut u8, size: u32) -> u32 {
+    wave_caps(id, dst, size, false, false)
+}
+
+pub unsafe extern "win64" fn waveOutMessage(id: usize, msg: u32, p1: usize, p2: usize) -> u32 {
+    wave_message(id, msg, p1, p2, false)
 }
 
 pub unsafe extern "win64" fn waveInGetNumDevs() -> u32 {
-    0
+    wave_endpoints(true).len() as u32
 }
 
-pub unsafe extern "win64" fn waveInGetDevCapsA(_device_id: usize, _pwic: *mut u8, _cbwic: u32) -> u32 {
-    MMSYSERR_NODRIVER
+pub unsafe extern "win64" fn waveInGetDevCapsA(id: usize, dst: *mut u8, size: u32) -> u32 {
+    wave_caps(id, dst, size, true, false)
+}
+
+pub unsafe extern "win64" fn waveInGetDevCapsW(id: usize, dst: *mut u8, size: u32) -> u32 {
+    wave_caps(id, dst, size, true, true)
 }
 
 pub unsafe extern "win64" fn waveInOpen(
-    phwi: *mut usize,
-    _device_id: u32,
-    _pwfx: *const u8,
-    _callback: usize,
-    _instance: usize,
-    _fdw_open: u32,
+    out: *mut usize,
+    id: u32,
+    fmt: *const u8,
+    callback: usize,
+    instance: usize,
+    flags: u32,
 ) -> u32 {
-    if !phwi.is_null() {
-        phwi.write_unaligned(0);
+    wave_open(out, id, fmt, callback, instance, flags, true)
+}
+
+pub unsafe extern "win64" fn waveInClose(handle: usize) -> u32 {
+    wave_close(handle, true)
+}
+
+pub unsafe extern "win64" fn waveInPrepareHeader(handle: usize, header: *mut u8, size: u32) -> u32 {
+    wave_prepare(handle, header, size, true, true)
+}
+
+pub unsafe extern "win64" fn waveInUnprepareHeader(handle: usize, header: *mut u8, size: u32) -> u32 {
+    wave_prepare(handle, header, size, true, false)
+}
+
+pub unsafe extern "win64" fn waveInAddBuffer(handle: usize, header: *mut u8, size: u32) -> u32 {
+    wave_submit(handle, header, size, true)
+}
+
+pub unsafe extern "win64" fn waveInStart(handle: usize) -> u32 {
+    wave_action(handle, true, |state| state.start())
+}
+
+pub unsafe extern "win64" fn waveInStop(handle: usize) -> u32 {
+    let Some(port) = wave_port(handle, true) else {
+        return MMSYSERR_INVALHANDLE;
+    };
+    let status = {
+        let mut state = port.state.lock().unwrap();
+        if matches!(state.io, WaveIo::Closed) {
+            return MMSYSERR_INVALHANDLE;
+        }
+        let status = state.stop();
+        state.tick(); // drain packets already available when the endpoint stopped
+        if state.queue.captured != 0 {
+            state.queue.complete(true);
+        }
+        if state.failed {
+            MMSYSERR_NODRIVER
+        } else {
+            status
+        }
+    };
+    port.dispatch();
+    status
+}
+
+pub unsafe extern "win64" fn waveInReset(handle: usize) -> u32 {
+    wave_reset(handle, true)
+}
+
+pub unsafe extern "win64" fn waveInGetPosition(handle: usize, dst: *mut u8, size: u32) -> u32 {
+    wave_position(handle, dst, size, true)
+}
+
+pub unsafe extern "win64" fn waveInGetID(handle: usize, out: *mut u32) -> u32 {
+    wave_get_id(handle, out, true)
+}
+
+pub unsafe extern "win64" fn waveInMessage(id: usize, msg: u32, p1: usize, p2: usize) -> u32 {
+    wave_message(id, msg, p1, p2, true)
+}
+
+// ---------------------------------------------------------------------------
+// Mixer topology and object routing follow Wine 12.0-rc2 dlls/winmm/waveform.c.
+// Every wave endpoint has a destination and one connected source. Apply both
+// controls in the WinMM stream, never to host hardware or other applications.
+// ---------------------------------------------------------------------------
+
+const MIXERR_INVALLINE: u32 = 1024;
+const MIXERR_INVALCONTROL: u32 = 1025;
+const MIXER_OBJECT_MASK: u32 = 0xf000_0000;
+const MIXER_OBJECT_HMIXER: u32 = 0x8000_0000;
+const MIXER_DESTINATION: u32 = 0xffff_0000;
+const MIXER_VOLUME: u32 = 0x5003_0001;
+const MIXER_MUTE: u32 = 0x2001_0002;
+const MM_MIXM_CONTROL_CHANGE: u32 = 0x3d1;
+
+// Destination volume/mute, then source volume/mute. These are session gains
+// for the endpoint. They stay attached across close/reopen and are shared by
+// all mixer handles and active wave streams referring to the same endpoint.
+struct WaveMixer {
+    controls: [AtomicU32; 4],
+    volume: AtomicU32,
+}
+
+static WAVE_MIXERS: Mutex<BTreeMap<String, Arc<WaveMixer>>> = Mutex::new(BTreeMap::new());
+
+impl WaveMixer {
+    fn unity() -> Self {
+        Self {
+            controls: [0xffffu32.into(), 0u32.into(), 0xffffu32.into(), 0u32.into()],
+            volume: u32::MAX.into(),
+        }
     }
-    MMSYSERR_NODRIVER
+
+    fn for_endpoint(ep: &Endpoint) -> Arc<Self> {
+        WAVE_MIXERS
+            .lock()
+            .unwrap()
+            .entry(ep.id.clone())
+            .or_insert_with(|| Arc::new(Self::unity()))
+            .clone()
+    }
+
+    fn render_volume(&self, stream: u32) -> u32 {
+        let device = self.volume.load(Ordering::Acquire);
+        let channel = |a: u32, b: u32| (a * b + 0x7fff) / 0xffff;
+        channel(stream & 0xffff, device & 0xffff) | (channel(stream >> 16, device >> 16) << 16)
+    }
+
+    fn gain(&self) -> f64 {
+        if self.controls[1].load(Ordering::Relaxed) != 0 || self.controls[3].load(Ordering::Relaxed) != 0 {
+            return 0.0;
+        }
+        let master = self.controls[0].load(Ordering::Relaxed) as f64;
+        let source = self.controls[2].load(Ordering::Relaxed) as f64;
+        (master * source) / (65535.0 * 65535.0)
+    }
 }
 
-pub unsafe extern "win64" fn waveInClose(_hwi: usize) -> u32 {
-    MMSYSERR_INVALHANDLE
+// Scale captured PCM in its native representation, including packed 24-bit
+// samples. Unity bypasses conversion, preserving integer and float bits.
+fn wave_scale_capture(bytes: &mut [u8], sample: SampleType, gain: f64) {
+    if gain == 1.0 {
+        return;
+    }
+    for slot in bytes.chunks_exact_mut(sample.bytes_per_sample()) {
+        match sample {
+            SampleType::U8 => slot[0] = ((slot[0] as f64 - 128.0) * gain + 128.0).round() as u8,
+            SampleType::I16 => {
+                let x = i16::from_le_bytes([slot[0], slot[1]]);
+                slot.copy_from_slice(&((x as f64 * gain).round() as i16).to_le_bytes());
+            }
+            SampleType::I24 => {
+                let x = i32::from_le_bytes([0, slot[0], slot[1], slot[2]]) >> 8;
+                slot.copy_from_slice(&((x as f64 * gain).round() as i32).to_le_bytes()[..3]);
+            }
+            SampleType::I32 => {
+                let x = i32::from_le_bytes((&*slot).try_into().unwrap());
+                slot.copy_from_slice(&((x as f64 * gain).round() as i32).to_le_bytes());
+            }
+            SampleType::F32 => {
+                let x = f32::from_le_bytes((&*slot).try_into().unwrap());
+                slot.copy_from_slice(&(x * gain as f32).to_le_bytes());
+            }
+            SampleType::F64 => {
+                let x = f64::from_le_bytes((&*slot).try_into().unwrap());
+                slot.copy_from_slice(&(x * gain).to_le_bytes());
+            }
+        }
+    }
 }
 
-pub unsafe extern "win64" fn waveInPrepareHeader(_hwi: usize, _pwh: *mut u8, _cbwh: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
+#[derive(Clone)]
+struct MixerDevice {
+    id: u32,
+    wave_id: u32,
+    endpoint: Arc<Endpoint>,
 }
 
-pub unsafe extern "win64" fn waveInUnprepareHeader(_hwi: usize, _pwh: *mut u8, _cbwh: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
+struct MixerHandle {
+    device: MixerDevice,
+    callback: MmCallback,
 }
 
-pub unsafe extern "win64" fn waveInAddBuffer(_hwi: usize, _pwh: *mut u8, _cbwh: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
+static MIXER_HANDLES: Mutex<BTreeMap<usize, MixerHandle>> = Mutex::new(BTreeMap::new());
+
+fn mixer_device(id: usize, flags: u32) -> Option<MixerDevice> {
+    let kind = flags & MIXER_OBJECT_MASK;
+    if matches!(kind, 0 | MIXER_OBJECT_HMIXER) {
+        // Windows also accepts an open HMIXER when the object bits are zero.
+        if let Some(mixer) = MIXER_HANDLES.lock().unwrap().get(&id) {
+            return Some(mixer.device.clone());
+        }
+        if kind == MIXER_OBJECT_HMIXER || id > u16::MAX as usize {
+            return None;
+        }
+    } else if !matches!(kind, 0x1000_0000 | 0x2000_0000 | 0x9000_0000 | 0xa000_0000) {
+        // AUX and MIDI objects are resolved by the registered mixer driver.
+        // Do not query host endpoints to reject a stale handle or bad flag.
+        return None;
+    }
+    let outputs = wave_endpoints(false);
+    let offset = outputs.len();
+    let (input, index) = match kind {
+        0 if id < offset => (false, id),
+        0 => (true, id - offset),
+        0x1000_0000 | 0x2000_0000 => (kind == 0x2000_0000, if wave_mapper(id) { 0 } else { id }),
+        0x9000_0000 | 0xa000_0000 => {
+            let port = wave_port(id, kind == 0xa000_0000)?;
+            let input = port.endpoint.is_capture();
+            let endpoints = if input { wave_endpoints(true) } else { outputs };
+            let wave_id = endpoints.iter().position(|ep| ep.id == port.endpoint.id)?;
+            return Some(MixerDevice {
+                id: (wave_id + if input { offset } else { 0 }) as u32,
+                wave_id: wave_id as u32,
+                endpoint: port.endpoint.clone(),
+            });
+        }
+        _ => return None,
+    };
+    let endpoints = if input { wave_endpoints(true) } else { outputs };
+    let endpoint = endpoints.into_iter().nth(index)?;
+    Some(MixerDevice {
+        id: (index + if input { offset } else { 0 }) as u32,
+        wave_id: index as u32,
+        endpoint,
+    })
 }
 
-pub unsafe extern "win64" fn waveInStart(_hwi: usize) -> u32 {
-    MMSYSERR_INVALHANDLE
+unsafe fn mixer_wave_count() -> u32 {
+    waveOutGetNumDevs() + waveInGetNumDevs()
 }
 
-pub unsafe extern "win64" fn waveInReset(_hwi: usize) -> u32 {
-    MMSYSERR_INVALHANDLE
+pub unsafe extern "win64" fn mixerGetNumDevs() -> u32 {
+    mixer_wave_count() + low_level::mixer_count()
 }
 
-pub unsafe extern "win64" fn waveInMessage(_hwi: usize, _msg: u32, _dw1: usize, _dw2: usize) -> u32 {
-    MMSYSERR_NODRIVER
+pub unsafe extern "win64" fn mixerMessage(id: usize, msg: u32, p1: usize, p2: usize) -> u32 {
+    low_level::mixer_message(id, msg, p1, p2)
+}
+
+unsafe fn mixer_caps(id: usize, dst: *mut u8, size: u32, wide: bool) -> u32 {
+    if dst.is_null() {
+        return MMSYSERR_INVALPARAM;
+    }
+    let Some(device) = mixer_device(id, 0) else {
+        return low_level::mixer_caps(id, dst, size, wide);
+    };
+    let mut bytes = [0u8; 80];
+    let tail = mm_caps_prefix(&mut bytes, &device.endpoint.friendly_name(), wide);
+    bytes[tail + 4..tail + 8].copy_from_slice(&1u32.to_le_bytes());
+    mm_copy_caps(dst, size, &bytes[..tail + 8])
+}
+
+pub unsafe extern "win64" fn mixerGetDevCapsA(id: usize, dst: *mut u8, size: u32) -> u32 {
+    mixer_caps(id, dst, size, false)
+}
+
+pub unsafe extern "win64" fn mixerGetDevCapsW(id: usize, dst: *mut u8, size: u32) -> u32 {
+    mixer_caps(id, dst, size, true)
+}
+
+pub unsafe extern "win64" fn mixerOpen(out: *mut usize, id: u32, callback: usize, instance: usize, flags: u32) -> u32 {
+    if !mm_writable(out, 8) {
+        return MMSYSERR_INVALPARAM;
+    }
+    let kind = (flags & CALLBACK_TYPEMASK) >> 16;
+    if flags & !(MIXER_OBJECT_MASK | CALLBACK_TYPEMASK) != 0 {
+        return MMSYSERR_INVALFLAG;
+    }
+    let callback = match MmCallback::new(kind, callback, instance, true) {
+        Ok(cb) => cb,
+        Err(err) => return err,
+    };
+    let Some(device) = mixer_device(id as usize, flags) else {
+        return low_level::mixer_open(out, id, callback.callback, callback.instance, flags);
+    };
+    let Some(handle) = next_mm_handle() else {
+        return MMSYSERR_NOMEM;
+    };
+    MIXER_HANDLES
+        .lock()
+        .unwrap()
+        .insert(handle, MixerHandle { device, callback });
+    out.write_unaligned(handle);
+    0
+}
+
+pub unsafe extern "win64" fn mixerClose(handle: usize) -> u32 {
+    let removed = MIXER_HANDLES.lock().unwrap().remove(&handle);
+    if removed.is_some() {
+        0
+    } else {
+        low_level::mixer_close(handle)
+    }
+}
+
+pub unsafe extern "win64" fn mixerGetID(object: usize, dst: *mut u32, flags: u32) -> u32 {
+    if !mm_writable(dst, 4) {
+        return MMSYSERR_INVALPARAM;
+    }
+    if flags & !MIXER_OBJECT_MASK != 0 {
+        return MMSYSERR_INVALFLAG;
+    }
+    let Some(device) = mixer_device(object, flags) else {
+        return low_level::mixer_id(object, dst, flags);
+    };
+    dst.write_unaligned(device.id);
+    0
+}
+
+fn mixer_struct(ptr: *const u8, size: usize, write: bool) -> bool {
+    !ptr.is_null()
+        && crate::kernel32::memory::inaccessible(ptr as usize, 4, false).is_none()
+        && unsafe { ptr.cast::<u32>().read_unaligned() as usize } >= size
+        && crate::kernel32::memory::inaccessible(ptr as usize, size, write).is_none()
+}
+
+// MIXER_GETLINEINFOF_TARGETTYPE identifies a target using the capability
+// prefix (wMid, wPid, vDriverVersion and szPname). dwDeviceID is output.
+// Ignore padding after the first terminated product name.
+fn same_mixer_target(left: &[u8], right: &[u8], wide: bool) -> bool {
+    let width = if wide { 2 } else { 1 };
+    let nonzero = |unit: &&[u8]| unit.iter().any(|&v| v != 0);
+    left[..8] == right[..8]
+        && left[8..]
+            .chunks_exact(width)
+            .take_while(nonzero)
+            .eq(right[8..].chunks_exact(width).take_while(nonzero))
+}
+
+// Win64, pack(1): dwUser occupies bytes 20..28 and the fixed fields end at
+// 44. szShortName[16], szName[64] and Target.szPname[32] differ by charset.
+unsafe fn mixer_line(object: usize, dst: *mut u8, flags: u32, wide: bool) -> u32 {
+    let width = if wide { 2 } else { 1 };
+    let target = 44 + 80 * width;
+    let size = target + 16 + 32 * width; // MIXERLINEA 172, MIXERLINEW 284
+    if !mixer_struct(dst, size, true) {
+        return MMSYSERR_INVALPARAM;
+    }
+    if flags & !(MIXER_OBJECT_MASK | 0xf) != 0 || flags & 0xf > 4 {
+        return MMSYSERR_INVALFLAG;
+    }
+    let Some(device) = mixer_device(object, flags) else {
+        return low_level::mixer_line(object, dst, flags, wide);
+    };
+    let input = device.endpoint.is_capture();
+    let (dest_component, src_component, target_type) = if input {
+        (7u32, 0x1003u32, 2u32) // WAVEIN <- MICROPHONE
+    } else {
+        (4u32, 0x1008u32, 1u32) // SPEAKERS <- WAVEOUT
+    };
+    let get = |offset: usize| dst.add(offset).cast::<u32>().read_unaligned();
+    let source = match flags & 0xf {
+        0 if get(4) == 0 => false,
+        1 if get(4) == 0 && get(8) == 0 => true,
+        2 if get(12) == MIXER_DESTINATION => false,
+        2 if get(12) == 0 => true,
+        3 if get(28) == dest_component => false,
+        3 if get(28) == src_component => true,
+        4 if get(target) == target_type => {
+            let mut identity = [0u8; 72];
+            let n = mm_caps_prefix(&mut identity, &device.endpoint.friendly_name(), wide);
+            let requested = std::slice::from_raw_parts(dst.add(target + 8), n);
+            if !same_mixer_target(requested, &identity[..n], wide) {
+                return MIXERR_INVALLINE;
+            }
+            !input
+        }
+        _ => return MIXERR_INVALLINE,
+    };
+    let mut line = [0u8; 284];
+    line[..4].copy_from_slice(&get(0).to_le_bytes());
+    line[8..12].copy_from_slice(&(if source { 0u32 } else { u32::MAX }).to_le_bytes());
+    line[12..16].copy_from_slice(&(if source { 0 } else { MIXER_DESTINATION }).to_le_bytes());
+    line[16..20].copy_from_slice(&(if source { 0x8000_0001u32 } else { 1 }).to_le_bytes());
+    line[28..32].copy_from_slice(&(if source { src_component } else { dest_component }).to_le_bytes());
+    line[32..36].copy_from_slice(&(if source { 1u32 } else { 2 }).to_le_bytes());
+    line[36..40].copy_from_slice(&u32::from(!source).to_le_bytes());
+    line[40..44].copy_from_slice(&2u32.to_le_bytes());
+    let short = if source {
+        if input {
+            "Microphone"
+        } else {
+            "Wave"
+        }
+    } else {
+        "Volume"
+    };
+    mm_put_name(&mut line[44..44 + 16 * width], short, wide);
+    mm_put_name(
+        &mut line[44 + 16 * width..target],
+        if source { short } else { "Master Volume" },
+        wide,
+    );
+    if source != input {
+        line[target..target + 4].copy_from_slice(&target_type.to_le_bytes());
+        line[target + 4..target + 8].copy_from_slice(&device.wave_id.to_le_bytes());
+        mm_caps_prefix(&mut line[target + 8..size], &device.endpoint.friendly_name(), wide);
+    }
+    std::ptr::copy_nonoverlapping(line.as_ptr(), dst, size);
+    0
+}
+
+pub unsafe extern "win64" fn mixerGetLineInfoA(object: usize, line: *mut u8, flags: u32) -> u32 {
+    mixer_line(object, line, flags, false)
+}
+
+pub unsafe extern "win64" fn mixerGetLineInfoW(object: usize, line: *mut u8, flags: u32) -> u32 {
+    mixer_line(object, line, flags, true)
+}
+
+#[repr(C, packed)]
+struct MixerLineControls {
+    size: u32,
+    line: u32,
+    selector: u32,
+    count: u32,
+    stride: u32,
+    array: *mut u8,
+}
+
+const _: () = assert!(std::mem::size_of::<MixerLineControls>() == 28);
+const _: () = assert!(std::mem::offset_of!(MixerLineControls, array) == 20);
+
+unsafe fn mixer_controls(object: usize, ptr: *mut u8, flags: u32, wide: bool) -> u32 {
+    let query = flags & 0xf;
+    if flags & !(MIXER_OBJECT_MASK | 0xf) != 0 || query > 2 {
+        return MMSYSERR_INVALFLAG;
+    }
+    if !mixer_struct(ptr, 28, false) {
+        return MMSYSERR_INVALPARAM;
+    }
+    if mixer_device(object, flags).is_none() {
+        return low_level::mixer_controls(object, ptr, flags, wide);
+    }
+    let ctrl = ptr.cast::<MixerLineControls>();
+    let count = std::ptr::addr_of!((*ctrl).count).read_unaligned() as usize;
+    let stride = std::ptr::addr_of!((*ctrl).stride).read_unaligned() as usize;
+    let array = std::ptr::addr_of!((*ctrl).array).read_unaligned();
+    let width = if wide { 2 } else { 1 };
+    let bounds = 20 + 80 * width;
+    let size = bounds + 48; // MIXERCONTROLA 148, MIXERCONTROLW 228
+    if count != (if query == 0 { 2 } else { 1 }) || stride < size || !mm_writable(array, (count - 1) * stride + size) {
+        return MMSYSERR_INVALPARAM;
+    }
+    let first = if query == 1 {
+        // ONEBYID: the control ID identifies its line.
+        let id = std::ptr::addr_of!((*ctrl).selector).read_unaligned();
+        if id > 3 {
+            return MIXERR_INVALCONTROL;
+        }
+        id
+    } else {
+        let base = match std::ptr::addr_of!((*ctrl).line).read_unaligned() {
+            MIXER_DESTINATION => 0,
+            0 => 2,
+            _ => return MIXERR_INVALLINE,
+        };
+        if query == 0 {
+            base
+        } else {
+            match std::ptr::addr_of!((*ctrl).selector).read_unaligned() {
+                MIXER_VOLUME => base,
+                MIXER_MUTE => base + 1,
+                kind => {
+                    log::warn!("winmm.dll!mixerGetLineControls unsupported endpoint control type {kind:#x}");
+                    return MMSYSERR_NOTSUPPORTED;
+                }
+            }
+        }
+    };
+    for i in 0..count {
+        let id = first + i as u32;
+        let mute = id & 1 != 0;
+        let name = if mute { "Mute" } else { "Volume" };
+        let mut control = [0u8; 228];
+        control[..4].copy_from_slice(&(size as u32).to_le_bytes());
+        control[4..8].copy_from_slice(&id.to_le_bytes());
+        control[8..12].copy_from_slice(&(if mute { MIXER_MUTE } else { MIXER_VOLUME }).to_le_bytes());
+        control[12..16].copy_from_slice(&1u32.to_le_bytes()); // MIXERCONTROL_CONTROLF_UNIFORM
+        mm_put_name(&mut control[20..20 + 16 * width], name, wide);
+        mm_put_name(&mut control[20 + 16 * width..bounds], name, wide);
+        control[bounds + 4..bounds + 8].copy_from_slice(&(if mute { 1u32 } else { 0xffff }).to_le_bytes());
+        if !mute {
+            control[bounds + 24..bounds + 28].copy_from_slice(&65536u32.to_le_bytes());
+        }
+        std::ptr::copy_nonoverlapping(control.as_ptr(), array.add(i * stride), size);
+    }
+    0
+}
+
+pub unsafe extern "win64" fn mixerGetLineControlsA(object: usize, ptr: *mut u8, flags: u32) -> u32 {
+    mixer_controls(object, ptr, flags, false)
+}
+
+pub unsafe extern "win64" fn mixerGetLineControlsW(object: usize, ptr: *mut u8, flags: u32) -> u32 {
+    mixer_controls(object, ptr, flags, true)
+}
+
+#[repr(C, packed)]
+struct MixerDetails {
+    size: u32,
+    id: u32,
+    channels: u32,
+    multiple_items: u32,
+    owner_hi: u32, // high word of the HWND union, ignored for uniform controls
+    stride: u32,
+    value: *mut u32,
+}
+
+const _: () = assert!(std::mem::size_of::<MixerDetails>() == 32);
+const _: () = assert!(std::mem::offset_of!(MixerDetails, value) == 24);
+
+unsafe fn mixer_details(object: usize, ptr: *mut u8, flags: u32, set: bool, wide: bool) -> u32 {
+    if flags & !(MIXER_OBJECT_MASK | 0xf) != 0 || flags & 0xf > 1 {
+        return MMSYSERR_INVALFLAG;
+    }
+    if !mixer_struct(ptr, 32, false) {
+        return MMSYSERR_INVALPARAM;
+    }
+    let Some(device) = mixer_device(object, flags) else {
+        return low_level::mixer_details(object, ptr, flags, set, wide);
+    };
+    if flags & 1 != 0 {
+        // Wave endpoints only expose scalar volume and mute controls.
+        let api = if set {
+            "mixerSetControlDetails"
+        } else {
+            "mixerGetControlDetails"
+        };
+        log::warn!("winmm.dll!{api} unsupported custom/list request {flags:#x} for a waveform endpoint");
+        return MMSYSERR_NOTSUPPORTED;
+    }
+    let info = ptr.cast::<MixerDetails>();
+    let id = std::ptr::addr_of!((*info).id).read_unaligned();
+    let value = std::ptr::addr_of!((*info).value).read_unaligned();
+    if value.is_null()
+        || std::ptr::addr_of!((*info).channels).read_unaligned() != 1
+        || std::ptr::addr_of!((*info).multiple_items).read_unaligned() != 0
+        || std::ptr::addr_of!((*info).stride).read_unaligned() < 4
+        || crate::kernel32::memory::inaccessible(value as usize, 4, !set).is_some()
+    {
+        return MMSYSERR_INVALPARAM;
+    }
+    let mixer = WaveMixer::for_endpoint(&device.endpoint);
+    let Some(control) = mixer.controls.get(id as usize) else {
+        return MIXERR_INVALCONTROL;
+    };
+    if !set {
+        value.write_unaligned(control.load(Ordering::Acquire));
+        return 0;
+    }
+    let mut new = value.read_unaligned();
+    if id & 1 != 0 {
+        new = u32::from(new != 0);
+    } else if new > 65535 {
+        return MMSYSERR_INVALPARAM;
+    }
+    if control.swap(new, Ordering::AcqRel) != new {
+        let subscribers: Vec<_> = MIXER_HANDLES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, h)| {
+                h.device.endpoint.id == device.endpoint.id && h.callback.kind != 0 && h.callback.callback != 0
+            })
+            .map(|(&handle, h)| (handle, h.callback.clone()))
+            .collect();
+        for (handle, callback) in subscribers {
+            callback.notify(handle, MM_MIXM_CONTROL_CHANGE, id as usize);
+        }
+    }
+    0
+}
+
+pub unsafe extern "win64" fn mixerGetControlDetailsA(object: usize, ptr: *mut u8, flags: u32) -> u32 {
+    mixer_details(object, ptr, flags, false, false)
+}
+
+pub unsafe extern "win64" fn mixerGetControlDetailsW(object: usize, ptr: *mut u8, flags: u32) -> u32 {
+    mixer_details(object, ptr, flags, false, true)
+}
+
+pub unsafe extern "win64" fn mixerSetControlDetails(object: usize, ptr: *mut u8, flags: u32) -> u32 {
+    mixer_details(object, ptr, flags, true, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -3344,6 +5523,1214 @@ pub unsafe extern "win64" fn joyConfigChanged(dw_flags: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::kernel32::threads::{CloseHandle, CreateEventW, WaitForSingleObject};
+
+    fn wave_test_backend() -> crate::audio::AudioTestGuard {
+        let guard = crate::audio::audio_test_lock();
+        backend::force_backend(Some(backend::Backend::Null));
+        backend::force_output_devices(Some(vec![backend::null_device()]));
+        backend::force_input_devices(Some(vec![backend::null_capture_device()]));
+        guard
+    }
+
+    // Header storage and PCM data must outlive the stream even on a failed assertion.
+    struct TestWave(usize, bool);
+
+    impl Drop for TestWave {
+        fn drop(&mut self) {
+            unsafe {
+                wave_reset(self.0, self.1);
+                wave_close(self.0, self.1);
+            }
+        }
+    }
+
+    fn wave_test_pcm(bits: u16) -> [u8; 17] {
+        let mut fmt = [0u8; 17]; // unaligned, no cbSize
+        fmt[1..3].copy_from_slice(&1u16.to_le_bytes());
+        fmt[3..5].copy_from_slice(&1u16.to_le_bytes());
+        fmt[5..9].copy_from_slice(&48000u32.to_le_bytes());
+        fmt[9..13].copy_from_slice(&(48000 * u32::from(bits / 8)).to_le_bytes());
+        fmt[13..15].copy_from_slice(&(bits / 8).to_le_bytes());
+        fmt[15..17].copy_from_slice(&bits.to_le_bytes());
+        fmt
+    }
+
+    fn wave_test_buffer(storage: &mut [u8; 50], samples: &mut [u8], flags: u32, loops: u32) -> *mut u8 {
+        storage[1..9].copy_from_slice(&(samples.as_mut_ptr() as usize).to_le_bytes());
+        storage[9..13].copy_from_slice(&(samples.len() as u32).to_le_bytes());
+        storage[25..29].copy_from_slice(&flags.to_le_bytes());
+        storage[29..33].copy_from_slice(&loops.to_le_bytes());
+        storage[1..].as_mut_ptr()
+    }
+
+    #[test]
+    fn winmm_wave_caps_queries_and_registration() {
+        let _audio = wave_test_backend();
+        unsafe {
+            let caps: unsafe extern "win64" fn(usize, *mut u8, u32) -> u32 = waveInGetDevCapsW;
+            let pos: unsafe extern "win64" fn(usize, *mut u8, u32) -> u32 = waveInGetPosition;
+            let input_id: unsafe extern "win64" fn(usize, *mut u32) -> u32 = waveInGetID;
+            let output_id: unsafe extern "win64" fn(usize, *mut u32) -> u32 = waveOutGetID;
+            let stop: unsafe extern "win64" fn(usize) -> u32 = waveInStop;
+            let cancel: unsafe extern "win64" fn(usize) -> u32 = waveOutBreakLoop;
+            let pitch: unsafe extern "win64" fn(usize, *mut u32) -> u32 = waveOutGetPitch;
+            let set_pitch: unsafe extern "win64" fn(usize, u32) -> u32 = waveOutSetPitch;
+            let rate: unsafe extern "win64" fn(usize, *mut u32) -> u32 = waveOutGetPlaybackRate;
+            let set_rate: unsafe extern "win64" fn(usize, u32) -> u32 = waveOutSetPlaybackRate;
+            for (name, ptr) in [
+                ("waveInGetDevCapsW", caps as *const ()),
+                ("waveInGetPosition", pos as *const ()),
+                ("waveInGetID", input_id as *const ()),
+                ("waveOutGetID", output_id as *const ()),
+                ("waveInStop", stop as *const ()),
+                ("waveOutBreakLoop", cancel as *const ()),
+                ("waveOutGetPitch", pitch as *const ()),
+                ("waveOutSetPitch", set_pitch as *const ()),
+                ("waveOutGetPlaybackRate", rate as *const ()),
+                ("waveOutSetPlaybackRate", set_rate as *const ()),
+            ] {
+                assert_eq!(crate::lookup("winmm.dll", name), Some(ptr), "{name}");
+            }
+            assert_eq!((waveOutGetNumDevs(), waveInGetNumDevs()), (1, 1));
+            let mut raw = [0xa5u8; 130];
+            let dst = raw.as_mut_ptr().add(1);
+            assert_eq!(caps(0, std::ptr::null_mut(), 80), MMSYSERR_INVALPARAM);
+            assert_eq!(caps(1, dst, 80), MMSYSERR_BADDEVICEID);
+            assert_eq!(caps(0, dst, 4), 0);
+            assert_eq!(&raw[..6], &[0xa5, 0xff, 0, 0xff, 0, 0xa5]);
+            assert_eq!(caps(0, dst, 128), 0);
+            assert_eq!(dst.add(72).cast::<u32>().read_unaligned(), 0x000f_ffff);
+            assert_eq!(dst.add(76).cast::<u16>().read_unaligned(), 2);
+            assert_eq!(raw[81], 0xa5);
+            assert!(crate::strings::from_wide(dst.add(8).cast()).starts_with("Microphone"));
+            assert_eq!(waveOutGetDevCapsA(usize::MAX, dst, 52), 0);
+            assert_eq!(dst.add(40).cast::<u32>().read_unaligned(), u32::MAX);
+            assert_eq!(dst.add(48).cast::<u32>().read_unaligned(), 0x2f);
+            assert_eq!(waveInMessage(0, 0x812, dst as usize, 0), 0);
+            let n = dst.cast::<usize>().read_unaligned();
+            assert!(n < 128 && n > 2);
+            assert_eq!(waveInMessage(0, 0x811, dst as usize, n - 1), MMSYSERR_ERROR);
+            assert_eq!(waveInMessage(0, 0x811, dst as usize, n), 0);
+            assert_eq!(
+                crate::strings::from_wide(dst.cast()),
+                Endpoint::new_capture(backend::null_capture_device()).id
+            );
+            assert_eq!(waveOutMessage(0, 0x2015, 0, 0), MMSYSERR_INVALPARAM);
+            assert_eq!(waveOutMessage(0, 0x2015, dst as usize, dst.add(4) as usize), 0);
+            assert_eq!(dst.cast::<u64>().read_unaligned(), 0);
+            let fmt = wave_test_pcm(16);
+            let mut handle = 0x9876_1234_5678usize;
+            assert_eq!(
+                waveOutOpen(&mut handle, WAVE_MAPPER, fmt.as_ptr().add(1), 0, 0, WAVE_FORMAT_QUERY),
+                0
+            );
+            assert_eq!(handle, 0x9876_1234_5678);
+            assert_eq!(waveInOpen(std::ptr::null_mut(), 0, fmt.as_ptr().add(1), 0, 0, 1), 0);
+            assert_eq!(
+                waveOutOpen(&mut handle, 0, std::ptr::null(), 0, 0, 1),
+                MMSYSERR_INVALPARAM
+            );
+            assert_eq!(
+                waveOutOpen(&mut handle, 0, fmt.as_ptr().add(1), 0, 0, 0x40001),
+                MMSYSERR_INVALFLAG
+            );
+            let bad = wave_test_pcm(0);
+            assert_eq!(
+                waveOutOpen(&mut handle, 0, bad.as_ptr().add(1), 0, 0, 0),
+                WAVERR_BADFORMAT
+            );
+            assert_eq!(handle, 0);
+            assert_eq!(pos(99, dst, 11), MMSYSERR_ERROR);
+            assert_eq!(pos(99, dst, 12), MMSYSERR_INVALHANDLE);
+            assert_eq!(input_id(99, std::ptr::null_mut()), MMSYSERR_INVALPARAM);
+            assert_eq!(output_id(99, dst.cast()), MMSYSERR_INVALHANDLE);
+            assert_eq!(stop(99), MMSYSERR_INVALHANDLE);
+            assert_eq!(cancel(99), MMSYSERR_INVALHANDLE);
+            backend::force_output_devices(Some(vec![]));
+            assert_eq!(waveOutGetNumDevs(), 0);
+            assert_eq!(
+                waveOutOpen(&mut handle, WAVE_MAPPER, fmt.as_ptr().add(1), 0, 0, 1),
+                MMSYSERR_BADDEVICEID
+            );
+        }
+    }
+
+    #[test]
+    fn winmm_waveout_queue_pause_loop_position_and_reset() {
+        let _audio = wave_test_backend();
+        unsafe {
+            let fmt = wave_test_pcm(16);
+            let mut pcm = [0x21u8; 512];
+            let mut hdr = [0xabu8; 50];
+            let wave = wave_test_buffer(&mut hdr, &mut pcm, WHDR_BEGINLOOP | WHDR_ENDLOOP | WHDR_DONE, 3);
+            let event = CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+            let mut raw = [0xcdu8; 14];
+            let odd = raw.as_mut_ptr().add(1);
+            assert_eq!(
+                waveOutOpen(odd.cast(), WAVE_MAPPER, fmt.as_ptr().add(1), event as usize, 0, 0x50000),
+                0
+            );
+            let h = odd.cast::<usize>().read_unaligned();
+            let _close = TestWave(h, false);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0); // WOM_OPEN
+            assert_eq!(waveInGetID(h, odd.cast()), MMSYSERR_INVALHANDLE);
+            assert_eq!(waveOutGetID(h, odd.cast()), 0);
+            assert_eq!(odd.cast::<u32>().read_unaligned(), WAVE_MAPPER);
+            assert_eq!(waveOutGetDevCapsW(h, odd, 8), 0);
+            assert_eq!(waveOutGetPitch(h, odd.cast()), 0);
+            assert_eq!(odd.cast::<u32>().read_unaligned(), WAVE_UNITY);
+            assert_eq!(waveOutSetPitch(h, 0), MMSYSERR_INVALPARAM);
+            assert_eq!(waveOutSetPitch(h, 0x8000), 0);
+            assert_eq!(waveOutSetPlaybackRate(h, 0x20000), 0);
+            assert_eq!(waveOutSetPlaybackRate(h, 0x20001), MMSYSERR_NOTSUPPORTED);
+            assert_eq!(waveOutGetPitch(h, odd.cast()), 0);
+            assert_eq!(odd.cast::<u32>().read_unaligned(), 0x8000);
+            assert_eq!(waveOutGetPlaybackRate(h, odd.cast()), 0);
+            assert_eq!(odd.cast::<u32>().read_unaligned(), 0x20000);
+            assert_eq!(waveOutSetPitch(h, WAVE_UNITY), 0);
+            assert_eq!(waveOutSetPlaybackRate(h, WAVE_UNITY), 0);
+            assert_eq!(waveOutSetVolume(h, 0x2468_1357), 0);
+            assert_eq!(waveOutGetVolume(h, odd.cast()), 0);
+            assert_eq!(odd.cast::<u32>().read_unaligned(), 0x2468_1357);
+            assert_eq!(waveOutPause(h), 0);
+            assert_eq!(waveOutWrite(h, wave, 48), WAVERR_UNPREPARED);
+            assert_eq!(waveOutPrepareHeader(h, wave, 47), MMSYSERR_INVALPARAM);
+            assert_eq!(waveOutPrepareHeader(h, wave, 48), 0);
+            let flags = wave.add(24).cast::<u32>();
+            assert_eq!(flags.read_unaligned(), WHDR_BEGINLOOP | WHDR_ENDLOOP | WHDR_PREPARED);
+            wave.add(8).cast::<u32>().write_unaligned(513);
+            assert_eq!(waveOutWrite(h, wave, 48), MMSYSERR_INVALPARAM);
+            wave.add(8).cast::<u32>().write_unaligned(512);
+            assert_eq!(waveOutWrite(h, wave, 48), 0);
+            assert_eq!(waveOutWrite(h, wave, 48), WAVERR_STILLPLAYING);
+            assert_eq!(waveOutUnprepareHeader(h, wave, 48), WAVERR_STILLPLAYING);
+            assert_eq!(waveOutClose(h), WAVERR_STILLPLAYING);
+            odd.cast::<u32>().write_unaligned(2);
+            assert_eq!(waveOutGetPosition(h, odd, 12), 0);
+            assert_eq!(odd.add(4).cast::<u32>().read_unaligned(), 0);
+            assert_eq!(WaitForSingleObject(event, 20), WAIT_TIMEOUT);
+            assert_eq!(waveOutRestart(h), 0);
+            assert_eq!(WaitForSingleObject(event, 5000), WAIT_OBJECT_0); // WOM_DONE
+            assert_eq!(flags.read_unaligned() & (WHDR_DONE | WHDR_INQUEUE), WHDR_DONE);
+            assert_eq!(waveOutGetPosition(h, odd, 12), 0);
+            assert_eq!(odd.add(4).cast::<u32>().read_unaligned(), 768);
+            odd.cast::<u32>().write_unaligned(1);
+            assert_eq!(waveOutGetPosition(h, odd, 12), 0);
+            assert_eq!(odd.cast::<u32>().read_unaligned(), 4);
+            assert_eq!(odd.add(4).cast::<u32>().read_unaligned(), 1536);
+            assert_eq!(waveOutReset(h), 0);
+            assert_eq!(waveOutPause(h), 0);
+            assert_eq!(waveOutWrite(h, wave, 48), 0);
+            assert_eq!(waveOutBreakLoop(h), 0);
+            assert_eq!(waveOutRestart(h), 0);
+            assert_eq!(WaitForSingleObject(event, 5000), WAIT_OBJECT_0);
+            assert_eq!(waveOutGetPosition(h, odd, 12), 0);
+            assert_eq!(odd.add(4).cast::<u32>().read_unaligned(), 512);
+            assert_eq!(waveOutPause(h), 0);
+            assert_eq!(waveOutWrite(h, wave, 48), 0);
+            assert_eq!(waveOutReset(h), 0);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0);
+            assert_eq!(waveOutGetPosition(h, odd, 12), 0);
+            assert_eq!(odd.add(4).cast::<u32>().read_unaligned(), 0);
+            assert_eq!(waveOutUnprepareHeader(h, wave, 48), 0);
+            assert_eq!(waveOutUnprepareHeader(h, wave, 48), 0);
+            assert_eq!(waveOutClose(h), 0);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0); // WOM_CLOSE
+            assert_eq!(waveOutRestart(h), MMSYSERR_INVALHANDLE);
+            assert_eq!(CloseHandle(event), TRUE);
+            assert_eq!((raw[0], raw[9], hdr[0], hdr[49]), (0xcd, 0xcd, 0xab, 0xab));
+        }
+    }
+
+    #[test]
+    fn winmm_wavein_paced_packets_stop_releases_only_partial_reset_returns_rest() {
+        let _audio = wave_test_backend();
+        unsafe {
+            let fmt = wave_test_pcm(8);
+            let mut data = vec![0x77u8; 96002];
+            let mut second_data = [0x77u8; 32];
+            let mut first = [0u8; 50];
+            let mut second = [0u8; 50];
+            let a = wave_test_buffer(&mut first, &mut data[1..96001], 0, 0);
+            let b = wave_test_buffer(&mut second, &mut second_data, 0, 0);
+            let event = CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+            let mut h = 0;
+            assert_eq!(
+                waveInOpen(&mut h, 0, fmt.as_ptr().add(1), event as usize, 0, 0x50000),
+                0
+            );
+            let _close = TestWave(h, true);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0);
+            let mut time = [0xccu8; 14];
+            let dst = time.as_mut_ptr().add(1);
+            assert_eq!(waveInGetID(h, dst.cast()), 0);
+            assert_eq!(dst.cast::<u32>().read_unaligned(), 0);
+            assert_eq!(waveOutClose(h), MMSYSERR_INVALHANDLE);
+            assert_eq!(waveInAddBuffer(h, a, 48), WAVERR_UNPREPARED);
+            for p in [a, b] {
+                assert_eq!(waveInPrepareHeader(h, p, 48), 0);
+                assert_eq!(waveInAddBuffer(h, p, 48), 0);
+            }
+            assert_eq!(waveInAddBuffer(h, b, 48), WAVERR_STILLPLAYING);
+            assert_eq!(waveInStop(h), 0);
+            assert_eq!(waveInClose(h), WAVERR_STILLPLAYING);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+            assert_eq!(waveInStart(h), 0);
+            dst.cast::<u32>().write_unaligned(2);
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert_eq!(waveInGetPosition(h, dst, 12), 0);
+                if dst.add(4).cast::<u32>().read_unaligned() > 0 {
+                    break;
+                }
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(waveInStop(h), 0);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0);
+            let n = a.add(12).cast::<u32>().read_unaligned() as usize;
+            assert!(n > 0 && n < 96000);
+            assert_eq!(waveInGetPosition(h, dst, 12), 0);
+            assert_eq!(dst.add(4).cast::<u32>().read_unaligned(), n as u32);
+            assert!(data[1..=n].iter().all(|&byte| byte == 128));
+            assert_eq!((data[0], data[n + 1]), (0x77, 0x77));
+            assert_eq!(waveInUnprepareHeader(h, a, 48), 0);
+            assert_eq!(waveInUnprepareHeader(h, b, 48), WAVERR_STILLPLAYING);
+            assert_eq!(waveInReset(h), 0);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0);
+            assert_eq!(b.add(12).cast::<u32>().read_unaligned(), 0);
+            assert_eq!(second_data, [0x77; 32]);
+            assert_eq!(waveInGetPosition(h, dst, 12), 0);
+            assert_eq!(dst.add(4).cast::<u32>().read_unaligned(), 0);
+            assert_eq!(waveInUnprepareHeader(h, b, 48), 0);
+            assert_eq!(waveInClose(h), 0);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0);
+            assert_eq!(CloseHandle(event), TRUE);
+            assert_eq!(waveInStart(h), MMSYSERR_INVALHANDLE);
+            assert_eq!((time[0], time[9]), (0xcc, 0xcc));
+        }
+    }
+
+    #[test]
+    fn winmm_wave_queue_pcm_loop_and_split_capture_offline() {
+        let _audio = wave_test_backend();
+        unsafe {
+            let fmt = wave_format(wave_test_pcm(16).as_ptr().add(1)).unwrap();
+            let mut q = WaveQueue {
+                fmt,
+                mixer: Arc::new(WaveMixer::unity()),
+                buffers: VecDeque::new(),
+                notifications: VecDeque::new(),
+                position: 0,
+                captured: 0,
+            };
+            let mut first = [0u8; 50];
+            let mut second = [0u8; 50];
+            let mut a = [0, 0x40, 0, 0xc0];
+            let mut b = [0, 0x20];
+            let p1 = wave_test_buffer(&mut first, &mut a, WHDR_PREPARED | WHDR_INQUEUE, 2);
+            let p2 = wave_test_buffer(&mut second, &mut b, WHDR_PREPARED | WHDR_INQUEUE, 0);
+            let buffers = [
+                WaveBuffer {
+                    header: p1 as usize,
+                    data: a.as_ptr() as usize,
+                    frames: 2,
+                    flags: WHDR_BEGINLOOP,
+                    loops: 2,
+                    begin: None,
+                    finish: None,
+                },
+                WaveBuffer {
+                    header: p2 as usize,
+                    data: b.as_ptr() as usize,
+                    frames: 1,
+                    flags: WHDR_ENDLOOP,
+                    loops: 0,
+                    begin: None,
+                    finish: None,
+                },
+            ];
+            q.buffers.extend(buffers);
+            let mut port = WaveRender::open(&Endpoint::new(backend::null_device()), fmt).unwrap();
+            port.volume = 0xffff; // Left only. Inspect the actual converted PCM before backend consumption.
+            port.pump(&mut q).unwrap();
+            assert!(q.notifications.is_empty());
+            assert_eq!(q.position, 0);
+            let mut out = [0.0f32; 12];
+            assert_eq!(port.shared.ring.pop_into(&mut out[..6]), 3);
+            port.pump(&mut q).unwrap();
+            assert_eq!(q.position, 3);
+            assert!(q.notifications.is_empty());
+            assert_eq!(port.shared.ring.pop_into(&mut out[6..]), 3);
+            assert_eq!(out, [0.5, 0.0, -0.5, 0.0, 0.25, 0.0, 0.5, 0.0, -0.5, 0.0, 0.25, 0.0]);
+            port.pump(&mut q).unwrap();
+            assert_eq!(q.position, 6);
+            assert!(q.buffers.is_empty());
+            assert_eq!(q.notifications.pop_front(), Some((WOM_DONE, p1 as usize)));
+            assert_eq!(q.notifications.pop_front(), Some((WOM_DONE, p2 as usize)));
+            q.position = 0;
+            q.buffers.extend(buffers);
+            q.capture([1u8, 2].as_ptr(), 1, false);
+            assert_eq!(p1.add(12).cast::<u32>().read_unaligned(), 2);
+            assert!(q.notifications.is_empty());
+            q.capture([3u8, 4, 5, 6, 7, 8].as_ptr(), 3, false);
+            assert_eq!(a, [1, 2, 3, 4]);
+            assert_eq!(b, [5, 6]);
+            assert_eq!(q.position, 3);
+            assert_eq!(q.notifications.pop_front(), Some((WIM_DATA, p1 as usize)));
+            assert_eq!(q.notifications.pop_front(), Some((WIM_DATA, p2 as usize)));
+        }
+    }
+
+    #[test]
+    fn winmm_mixer_line_ids_controls_and_software_gain_offline() {
+        let _audio = wave_test_backend();
+        unsafe {
+            assert_eq!(mixerGetNumDevs(), 2);
+            let mut interface = [0xaau8; 6];
+            let buf = interface.as_mut_ptr().add(1);
+            assert_eq!(mixerMessage(0, 0x80d, buf as usize, 0), 0);
+            assert!(buf.cast::<u32>().read_unaligned() > 2);
+            assert_eq!((interface[0], interface[5]), (0xaa, 0xaa));
+            assert_eq!(mixerMessage(0, 0x80c, buf as usize, 1), MMSYSERR_INVALPARAM);
+            assert_eq!(mixerMessage(0, 0x4000, 0, 0), MMSYSERR_NOTSUPPORTED);
+            assert_eq!(mixerMessage(2, 0x4000, 0, 0), MMSYSERR_INVALHANDLE);
+            let mut raw = [0xcdu8; 288];
+            let dst = raw.as_mut_ptr().add(1);
+            let word = |offset: usize| dst.add(offset).cast::<u32>();
+            let mut id = u32::MAX;
+            assert_eq!(mixerGetID(0, &mut id, 0x2000_0000), 0); // waveIn #0 follows the output
+            assert_eq!(id, 1);
+            assert_eq!(mixerGetID(0, &mut id, 0x1000_0000), 0);
+            assert_eq!(id, 0);
+            assert_eq!(mixerGetID(0, &mut id, 0x1000_0001), MMSYSERR_INVALFLAG);
+            assert_eq!(mixerGetDevCapsW(2, dst, 80), MMSYSERR_BADDEVICEID);
+            assert_eq!(mixerGetDevCapsW(1, dst, 200), 0);
+            assert_eq!(word(76).read_unaligned(), 1);
+            assert_eq!(raw[81], 0xcd);
+            assert_eq!(mixerGetDevCapsA(0, dst, 48), 0);
+            assert_eq!(word(44).read_unaligned(), 1);
+            assert_eq!(mixerOpen(dst.cast(), 0, 0, 0, 0x30000), MMSYSERR_INVALFLAG);
+            assert_eq!(mixerOpen(dst.cast(), 2, 0, 0, 0), MMSYSERR_BADDEVICEID);
+            assert_eq!(mixerOpen(dst.cast(), 0, 0, 0, 0), 0);
+            let h = dst.cast::<usize>().read_unaligned();
+            assert_eq!(mixerGetID(h, &mut id, MIXER_OBJECT_HMIXER), 0);
+            assert_eq!(id, 0);
+            word(0).write_unaligned(283);
+            assert_eq!(mixerGetLineInfoW(h, dst, 0), MMSYSERR_INVALPARAM);
+            word(0).write_unaligned(284);
+            word(4).write_unaligned(0);
+            assert_eq!(mixerGetLineInfoW(h, dst, 0x80), MMSYSERR_INVALFLAG);
+            assert_eq!(mixerGetLineInfoW(h, dst, MIXER_OBJECT_HMIXER), 0);
+            assert_eq!(word(12).read_unaligned(), MIXER_DESTINATION);
+            assert_eq!(word(28).read_unaligned(), 4);
+            assert_eq!(word(36).read_unaligned(), 1);
+            assert_eq!(word(40).read_unaligned(), 2);
+            assert_eq!((raw[0], raw[285]), (0xcd, 0xcd));
+            word(8).write_unaligned(0);
+            assert_eq!(mixerGetLineInfoW(h, dst, 1), 0);
+            assert_eq!(word(12).read_unaligned(), 0);
+            assert_eq!(word(16).read_unaligned(), 0x8000_0001);
+            assert_eq!(word(28).read_unaligned(), 0x1008);
+            assert_eq!(word(204).read_unaligned(), 1);
+            word(208).write_unaligned(42); // output field, not a selector
+            assert_eq!(mixerGetLineInfoW(h, dst, 4), 0);
+            assert_eq!(word(208).read_unaligned(), 0);
+            word(212).write_unaligned(0);
+            assert_eq!(mixerGetLineInfoW(h, dst, 4), MIXERR_INVALLINE);
+            assert_eq!(mixerGetLineInfoW(0, dst, 0x1000_0001), 0);
+            assert_eq!(word(28).read_unaligned(), 0x1008);
+            word(0).write_unaligned(172);
+            word(28).write_unaligned(0x1003);
+            assert_eq!(mixerGetLineInfoA(h, dst, 3), MIXERR_INVALLINE);
+            assert_eq!(mixerGetLineInfoA(1, dst, 3), 0);
+            assert_eq!(word(28).read_unaligned(), 0x1003);
+            word(12).write_unaligned(MIXER_DESTINATION);
+            assert_eq!(mixerGetLineInfoA(1, dst, 2), 0);
+            assert_eq!(word(28).read_unaligned(), 7);
+            assert_eq!(word(124).read_unaligned(), 2);
+            let mut array = [0xabu8; 462];
+            let controls = array.as_mut_ptr().add(1);
+            word(0).write_unaligned(28);
+            word(4).write_unaligned(MIXER_DESTINATION);
+            word(12).write_unaligned(2);
+            word(16).write_unaligned(227);
+            dst.add(20).cast::<usize>().write_unaligned(controls as usize);
+            assert_eq!(mixerGetLineControlsW(h, dst, 0), MMSYSERR_INVALPARAM);
+            word(16).write_unaligned(230);
+            assert_eq!(mixerGetLineControlsW(h, dst, 0), 0);
+            assert_eq!(controls.cast::<u32>().read_unaligned(), 228);
+            assert_eq!(controls.add(8).cast::<u32>().read_unaligned(), MIXER_VOLUME);
+            assert_eq!(controls.add(184).cast::<u32>().read_unaligned(), 65535);
+            assert_eq!(controls.add(230 + 8).cast::<u32>().read_unaligned(), MIXER_MUTE);
+            assert_eq!((array[0], array[229], array[230], array[459]), (0xab, 0xab, 0xab, 0xab));
+            word(4).write_unaligned(0);
+            word(8).write_unaligned(MIXER_MUTE);
+            word(12).write_unaligned(1);
+            word(16).write_unaligned(148);
+            assert_eq!(mixerGetLineControlsA(h, dst, 2), 0);
+            assert_eq!(controls.add(4).cast::<u32>().read_unaligned(), 3);
+            assert_eq!(mixerGetLineControlsA(0, dst, 0x1000_0002), 0);
+            assert_eq!(controls.add(4).cast::<u32>().read_unaligned(), 3);
+            word(8).write_unaligned(2);
+            assert_eq!(mixerGetLineControlsA(h, dst, 1), 0);
+            assert_eq!(controls.add(8).cast::<u32>().read_unaligned(), MIXER_VOLUME);
+            word(8).write_unaligned(9);
+            assert_eq!(mixerGetLineControlsA(h, dst, 1), MIXERR_INVALCONTROL);
+            assert_eq!(mixerGetLineControlsA(h, dst, 2), MMSYSERR_NOTSUPPORTED);
+            assert_eq!(controls.add(8).cast::<u32>().read_unaligned(), MIXER_VOLUME);
+
+            let value = controls.cast::<u32>();
+            word(0).write_unaligned(32);
+            word(4).write_unaligned(0);
+            word(8).write_unaligned(1);
+            word(12).write_unaligned(0);
+            word(20).write_unaligned(4);
+            dst.add(24).cast::<usize>().write_unaligned(controls as usize);
+            assert_eq!(mixerGetControlDetailsW(h, dst, MIXER_OBJECT_HMIXER), 0);
+            assert_eq!(
+                mixerGetControlDetailsW(h, dst, MIXER_OBJECT_HMIXER | 1),
+                MMSYSERR_NOTSUPPORTED
+            );
+            assert_eq!(
+                mixerSetControlDetails(h, dst, MIXER_OBJECT_HMIXER | 1),
+                MMSYSERR_NOTSUPPORTED
+            );
+            assert_eq!(value.read_unaligned(), 65535);
+            value.write_unaligned(65536);
+            assert_eq!(mixerSetControlDetails(h, dst, 0), MMSYSERR_INVALPARAM);
+            value.write_unaligned(32768);
+            assert_eq!(mixerSetControlDetails(h, dst, 0), 0);
+            value.write_unaligned(0);
+            assert_eq!(mixerGetControlDetailsA(0, dst, 0), 0);
+            assert_eq!(value.read_unaligned(), 32768);
+            let mixer = WaveMixer::for_endpoint(&wave_endpoints(false)[0]);
+            assert!((mixer.gain() - 0.5).abs() < 0.00001);
+            assert_eq!(WaveMixer::for_endpoint(&wave_endpoints(true)[0]).gain(), 1.0);
+            word(4).write_unaligned(3);
+            value.write_unaligned(1);
+            assert_eq!(mixerSetControlDetails(h, dst, 0), 0);
+            assert_eq!(mixer.gain(), 0.0);
+            value.write_unaligned(0);
+            assert_eq!(mixerSetControlDetails(h, dst, 0), 0);
+            word(4).write_unaligned(0);
+            value.write_unaligned(65535);
+            assert_eq!(mixerSetControlDetails(h, dst, 0), 0);
+            assert_eq!(mixer.gain(), 1.0);
+            word(4).write_unaligned(4);
+            assert_eq!(mixerGetControlDetailsW(h, dst, 0), MIXERR_INVALCONTROL);
+            word(20).write_unaligned(3);
+            assert_eq!(mixerGetControlDetailsW(h, dst, 0), MMSYSERR_INVALPARAM);
+            assert_eq!(mixerClose(h), 0);
+            assert_eq!(mixerClose(h), MMSYSERR_INVALHANDLE);
+            assert_eq!(mixerGetID(h, &mut id, MIXER_OBJECT_HMIXER), MMSYSERR_INVALHANDLE);
+            let mut signed = [0, 0, 0x80, 0, 0, 0x40];
+            wave_scale_capture(&mut signed, SampleType::I24, 0.5);
+            assert_eq!(signed, [0, 0, 0xc0, 0, 0, 0x20]);
+            let mut unsigned = [0, 128, 254];
+            wave_scale_capture(&mut unsigned, SampleType::U8, 0.5);
+            assert_eq!(unsigned, [64, 128, 191]);
+        }
+    }
+
+    #[test]
+    fn winmm_mixer_exports_and_control_change_events() {
+        let _audio = wave_test_backend();
+        unsafe {
+            type Get = unsafe extern "win64" fn(usize, *mut u8, u32) -> u32;
+            let entries: [(&str, Get); 9] = [
+                ("mixerGetDevCapsA", mixerGetDevCapsA),
+                ("mixerGetDevCapsW", mixerGetDevCapsW),
+                ("mixerGetLineInfoA", mixerGetLineInfoA),
+                ("mixerGetLineInfoW", mixerGetLineInfoW),
+                ("mixerGetLineControlsA", mixerGetLineControlsA),
+                ("mixerGetLineControlsW", mixerGetLineControlsW),
+                ("mixerGetControlDetailsA", mixerGetControlDetailsA),
+                ("mixerGetControlDetailsW", mixerGetControlDetailsW),
+                ("mixerSetControlDetails", mixerSetControlDetails),
+            ];
+            for (name, function) in entries {
+                assert_eq!(crate::lookup("winmm.dll", name), Some(function as *const ()));
+            }
+            let open: unsafe extern "win64" fn(*mut usize, u32, usize, usize, u32) -> u32 = mixerOpen;
+            let close: unsafe extern "win64" fn(usize) -> u32 = mixerClose;
+            let get_id: unsafe extern "win64" fn(usize, *mut u32, u32) -> u32 = mixerGetID;
+            let count: unsafe extern "win64" fn() -> u32 = mixerGetNumDevs;
+            let message: unsafe extern "win64" fn(usize, u32, usize, usize) -> u32 = mixerMessage;
+            for (name, ptr) in [
+                ("mixerMessage", message as *const ()),
+                ("mixerOpen", open as *const ()),
+                ("mixerClose", close as *const ()),
+                ("mixerGetID", get_id as *const ()),
+                ("mixerGetNumDevs", count as *const ()),
+            ] {
+                assert_eq!(crate::lookup("winmm.dll", name), Some(ptr));
+            }
+            let mut h = 0;
+            let event = CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+            assert_eq!(open(&mut h, 0, event as usize, 0, 0x50000), 0);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+            let mut value: u32 = 1;
+            let mut details = MixerDetails {
+                size: 32,
+                id: 1,
+                channels: 1,
+                multiple_items: 0,
+                owner_hi: 0,
+                stride: 4,
+                value: &mut value,
+            };
+            let dst = std::ptr::addr_of_mut!(details).cast::<u8>();
+            assert_eq!(mixerSetControlDetails(0, dst, 0), 0);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0);
+            assert_eq!(mixerSetControlDetails(0, dst, 0), 0);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+            assert_eq!(close(h), 0);
+            details.value.write_unaligned(0);
+            assert_eq!(mixerSetControlDetails(0, dst, 0), 0);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+            assert_eq!(CloseHandle(event), TRUE);
+        }
+    }
+
+    #[test]
+    fn winmm_waveout_converts_endpoint_periods_to_client_frames_offline() {
+        let _audio = wave_test_backend();
+        assert_eq!(WaveRender::target_frames(44_100, 48_000, 512), 1415);
+        assert_eq!(WaveRender::target_frames(48_000, 44_100, 512), 1628);
+        assert_eq!(WaveRender::target_frames(192_000, 44_100, 1024), 10870);
+        assert_eq!(WaveRender::target_frames(768_000, 48_000, 4096), 138784);
+        let ep = Endpoint::new(backend::null_device());
+        for rate in [1000u32, 44_100, 192_000, 768_000] {
+            let mut raw = wave_test_pcm(16);
+            raw[5..9].copy_from_slice(&rate.to_le_bytes());
+            let fmt = unsafe { wave_format(raw.as_ptr().add(1)) }.unwrap();
+            let output = WaveRender::open(&ep, fmt).unwrap();
+            let period = rate.div_ceil(100);
+            assert_eq!(output.stream.kind, backend::Backend::Null);
+            assert_eq!(output.stream.io_frames, period);
+            assert_eq!(output.target, (3 * period + 32) as usize);
+            assert!(output.shared.ring.capacity() >= output.target);
+        }
+    }
+
+    #[test]
+    fn winmm_waveout_rate_and_pitch_are_independent_offline() {
+        const HZ: u32 = 48000;
+        let samples: Vec<_> = (0..HZ)
+            .flat_map(|i| {
+                let x = (i as f32 * std::f32::consts::TAU * 440.0 / HZ as f32).sin() * 0.75;
+                [x, -x]
+            })
+            .collect();
+        for (rate, pitch) in [
+            (1.0, 1.0),
+            (1.0, 2.0),
+            (1.0, 0.5),
+            (2.0, 1.0),
+            (0.5, 1.0),
+            (1.5, 1.25),
+            (0.5, 2.0),
+            (2.0, 0.5),
+        ] {
+            let mut tempo = WaveTempo::new(HZ);
+            assert_eq!(tempo.set(false, (rate * 65536.0) as u32), 0);
+            assert_eq!(tempo.set(true, (pitch * 65536.0) as u32), 0);
+            let ring = Ring::new(512, 2);
+            let mut input = 0;
+            let mut output = Vec::new();
+            let mut last = 0;
+            while input < samples.len() || tempo.position(0) < HZ as u64 {
+                let end = (input + tempo.needed(512) * 2).min(samples.len());
+                tempo.feed(&samples[input..end]);
+                input = end;
+                tempo.render(&ring, 512, u32::MAX, 1.0);
+                assert_eq!(tempo.position(ring.len()), last);
+                let mut chunk = [0.0f32; 1024];
+                let n = ring.pop_into(&mut chunk);
+                assert!(n > 0);
+                output.extend(chunk[..2 * n].chunks_exact(2).map(|frame| {
+                    assert!(frame[0].is_finite() && frame[0].abs() <= 0.751);
+                    assert!((frame[0] + frame[1]).abs() < 0.00001);
+                    frame[0]
+                }));
+                last = tempo.position(0);
+                assert!(output.len() <= 2 * HZ as usize);
+            }
+            assert_eq!(last, HZ as u64);
+            assert_eq!(output.len(), (HZ as f64 / rate).ceil() as usize);
+            if rate == 1.0 && pitch == 1.0 {
+                assert!(output.iter().copied().eq(samples.iter().copied().step_by(2)));
+            }
+            // Ignore the two boundary grains when measuring the tone.
+            let interior = &output[1200..output.len() - 1200];
+            let crossings = interior
+                .windows(2)
+                .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
+                .count();
+            let measured = crossings as f64 * HZ as f64 / interior.len() as f64;
+            assert!(
+                (measured - 440.0 * pitch).abs() < 5.0,
+                "rate {rate}, pitch {pitch}, measured {measured}"
+            );
+        }
+    }
+
+    #[test]
+    fn winmm_waveout_position_preserves_queued_rate_changes_offline() {
+        let ring = Ring::new(16, 2);
+        let mut tempo = WaveTempo::new(44100);
+        tempo.feed(&[0.25f32; 24]);
+        tempo.render(&ring, 4, u32::MAX, 1.0);
+        assert_eq!(tempo.position(ring.len()), 0);
+        assert_eq!(ring.discard(2), 2);
+        assert_eq!(tempo.position(ring.len()), 2);
+        assert_eq!(tempo.set(false, WAVE_UNITY * 2), 0);
+        tempo.render(&ring, 2, u32::MAX, 1.0);
+        assert_eq!(tempo.position(ring.len()), 2);
+        assert_eq!(ring.discard(2), 2);
+        assert_eq!(tempo.position(ring.len()), 4);
+        assert_eq!(ring.discard(1), 1);
+        assert_eq!(tempo.position(ring.len()), 6);
+        assert_eq!(tempo.set(false, WAVE_UNITY / 2), 0);
+        tempo.render(&ring, 10, u32::MAX, 1.0);
+        assert_eq!(ring.len(), 9);
+        assert_eq!(ring.discard(3), 3);
+        assert_eq!(tempo.position(ring.len()), 9);
+        assert_eq!(ring.discard(6), 6);
+        assert_eq!(tempo.position(ring.len()), 12);
+        tempo.reset(0);
+        assert_eq!(tempo.rate, WAVE_UNITY / 2);
+        assert_eq!(tempo.position(0), 0);
+    }
+
+    #[test]
+    fn winmm_waveout_break_loop_keeps_whole_active_pass_offline() {
+        let _audio = wave_test_backend();
+        unsafe {
+            let fmt = wave_format(wave_test_pcm(16).as_ptr().add(1)).unwrap();
+            let mut port = WaveRender::open(&Endpoint::new(backend::null_device()), fmt).unwrap();
+            // The entire four-pass loop and the following block fit within a
+            // single refill. Break at each possible position in its first 12
+            // frames and inspect both the PCM and the return of each header.
+            for played in 0..12usize {
+                port.reset(0);
+                let mut q = WaveQueue {
+                    fmt,
+                    mixer: Arc::new(WaveMixer::unity()),
+                    buffers: VecDeque::new(),
+                    notifications: VecDeque::new(),
+                    position: 0,
+                    captured: 0,
+                };
+                let mut headers = [[0u8; 50]; 3];
+                let mut a = [0, 0x40, 0, 0xc0];
+                let mut b = [0, 0x20];
+                let mut c = [0, 0x10];
+                let mut addresses = Vec::new();
+                for (header, (data, flags)) in headers.iter_mut().zip([
+                    (a.as_mut_slice(), WHDR_BEGINLOOP),
+                    (b.as_mut_slice(), WHDR_ENDLOOP),
+                    (c.as_mut_slice(), 0),
+                ]) {
+                    let ptr = wave_test_buffer(header, data, WHDR_PREPARED | WHDR_INQUEUE | flags, 4);
+                    q.buffers.push_back(WaveBuffer {
+                        header: ptr as usize,
+                        data: data.as_ptr() as usize,
+                        frames: data.len() / 2,
+                        flags,
+                        loops: 4,
+                        begin: None,
+                        finish: None,
+                    });
+                    addresses.push(ptr as usize);
+                }
+                port.pump(&mut q).unwrap();
+                assert_eq!(port.shared.ring.len(), 13);
+                assert_eq!(port.shared.ring.discard(played), played);
+                port.break_loop(&mut q, false).unwrap();
+                port.pump(&mut q).unwrap();
+                let remaining = 3 - played % 3;
+                assert_eq!(port.shared.ring.len(), remaining + 1);
+                assert_eq!(q.position, played as u64);
+                let mut pair = [0.0; 2];
+                for i in 0..remaining {
+                    assert!(q.notifications.is_empty());
+                    assert_eq!(port.shared.ring.pop_into(&mut pair), 1);
+                    let x = [0.5, -0.5, 0.25][(played + i) % 3];
+                    assert_eq!(pair, [x, x]);
+                    port.pump(&mut q).unwrap();
+                }
+                assert_eq!(q.notifications.pop_front(), Some((WOM_DONE, addresses[0])));
+                assert_eq!(q.notifications.pop_front(), Some((WOM_DONE, addresses[1])));
+                assert!(q.notifications.is_empty());
+                assert_eq!(port.shared.ring.pop_into(&mut pair), 1);
+                assert_eq!(pair, [0.125, 0.125]);
+                port.pump(&mut q).unwrap();
+                assert_eq!(q.notifications.pop_front(), Some((WOM_DONE, addresses[2])));
+                assert_eq!(q.position, (played + remaining + 1) as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn winmm_waveout_break_releases_unterminated_loop_after_underrun_offline() {
+        let _audio = wave_test_backend();
+        unsafe {
+            let fmt = wave_format(wave_test_pcm(16).as_ptr().add(1)).unwrap();
+            let mut port = WaveRender::open(&Endpoint::new(backend::null_device()), fmt).unwrap();
+            // The client breaks a loop before submitting an ENDLOOP header.
+            // Its last queued block may already have left the render ring.
+            for played in 0..=2 {
+                port.reset(0);
+                let mut q = WaveQueue {
+                    fmt,
+                    mixer: Arc::new(WaveMixer::unity()),
+                    buffers: VecDeque::new(),
+                    notifications: VecDeque::new(),
+                    position: 0,
+                    captured: 0,
+                };
+                let mut header = [0u8; 50];
+                let mut data = [0, 0x40, 0, 0xc0];
+                let flags = WHDR_PREPARED | WHDR_INQUEUE | WHDR_BEGINLOOP;
+                let ptr = wave_test_buffer(&mut header, &mut data, flags, 4);
+                q.buffers.push_back(WaveBuffer {
+                    header: ptr as usize,
+                    data: data.as_ptr() as usize,
+                    frames: 2,
+                    flags,
+                    loops: 4,
+                    begin: None,
+                    finish: None,
+                });
+                port.pump(&mut q).unwrap();
+                assert_eq!(port.shared.ring.discard(played), played);
+                port.pump(&mut q).unwrap();
+                assert!(q.notifications.is_empty());
+                port.break_loop(&mut q, false).unwrap();
+                port.pump(&mut q).unwrap();
+                if played < 2 {
+                    assert!(q.notifications.is_empty());
+                    assert_eq!(port.shared.ring.discard(2), 2 - played);
+                    port.pump(&mut q).unwrap();
+                }
+                assert_eq!(q.notifications.pop_front(), Some((WOM_DONE, ptr as usize)));
+                assert!(q.notifications.is_empty() && q.buffers.is_empty() && port.looping.is_none());
+                assert_eq!(q.position, 2);
+                assert_eq!(
+                    ptr.add(24).cast::<u32>().read_unaligned(),
+                    WHDR_PREPARED | WHDR_DONE | WHDR_BEGINLOOP
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn winmm_waveout_device_volume_scales_each_instance_offline() {
+        let _audio = wave_test_backend();
+        unsafe {
+            struct RestoreVolume(Arc<WaveMixer>, u32);
+            impl Drop for RestoreVolume {
+                fn drop(&mut self) {
+                    self.0.volume.store(self.1, Ordering::Release);
+                }
+            }
+            let fmt = wave_format(wave_test_pcm(16).as_ptr().add(1)).unwrap();
+            let mut primary = backend::null_device();
+            primary.uid = "test-winmm-primary".into();
+            let mut secondary = backend::null_device();
+            secondary.uid = "test-winmm-secondary".into();
+            backend::force_output_devices(Some(vec![primary.clone(), secondary.clone()]));
+            let endpoint = Endpoint::new(primary.clone());
+            let mixer = WaveMixer::for_endpoint(&endpoint);
+            let other = WaveMixer::for_endpoint(&Endpoint::new(secondary.clone()));
+            let _restore = RestoreVolume(mixer.clone(), mixer.volume.load(Ordering::Acquire));
+            let _restore_other = RestoreVolume(other.clone(), other.volume.load(Ordering::Acquire));
+            let mut raw = [0xceu8; 6];
+            let volume = raw.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(waveOutSetVolume(0, 0xffff_8000), 0);
+            assert_eq!(waveOutSetVolume(1, 0x1843_2065), 0);
+            assert_eq!(waveOutGetVolume(WAVE_MAPPER as usize, volume), 0);
+            assert_eq!(volume.read_unaligned(), 0xffff_8000);
+            assert_eq!(waveOutGetVolume(1, volume), 0);
+            assert_eq!(volume.read_unaligned(), 0x1843_2065);
+            // IDs follow enumeration order. The stored gain follows the endpoint.
+            backend::force_output_devices(Some(vec![secondary, primary]));
+            assert_eq!(waveOutGetVolume(0, volume), 0);
+            assert_eq!(volume.read_unaligned(), 0x1843_2065);
+            assert_eq!(waveOutSetVolume(usize::MAX, 0x4444_9999), 0);
+            assert_eq!(waveOutGetVolume(1, volume), 0);
+            assert_eq!(volume.read_unaligned(), 0xffff_8000);
+            assert_eq!(waveOutGetVolume(2, volume), MMSYSERR_INVALHANDLE);
+            assert_eq!(volume.read_unaligned(), 0xffff_8000);
+            assert_eq!(waveOutSetVolume(2, 0), MMSYSERR_INVALHANDLE);
+            assert_eq!(other.volume.load(Ordering::Acquire), 0x4444_9999);
+            assert_eq!((raw[0], raw[5]), (0xce, 0xce));
+            let mut port = WaveRender::open(&endpoint, fmt).unwrap();
+            let mut q = WaveQueue {
+                fmt,
+                mixer,
+                buffers: VecDeque::new(),
+                notifications: VecDeque::new(),
+                position: 0,
+                captured: 0,
+            };
+            let mut header = [0u8; 50];
+            let mut data = [0, 0x40];
+            for (instance, left) in [(0xffff_ffff, 0x8000u32), (0xffff_8000, 0x4000), (0xffff_0000, 0)] {
+                port.volume = instance;
+                let ptr = wave_test_buffer(&mut header, &mut data, WHDR_PREPARED | WHDR_INQUEUE, 0);
+                q.buffers.push_back(WaveBuffer {
+                    header: ptr as usize,
+                    data: data.as_ptr() as usize,
+                    frames: 1,
+                    flags: 0,
+                    loops: 0,
+                    begin: None,
+                    finish: None,
+                });
+                port.pump(&mut q).unwrap();
+                let mut pair = [0.0; 2];
+                assert_eq!(port.shared.ring.pop_into(&mut pair), 1);
+                assert_eq!(pair, [0.5 * left as f32 / 65535.0, 0.5]);
+                port.pump(&mut q).unwrap();
+                assert_eq!(q.notifications.pop_front(), Some((WOM_DONE, ptr as usize)));
+            }
+        }
+    }
+
+    #[test]
+    fn winmm_wave_and_mixer_interface_paths_are_endpoint_specific() {
+        let _audio = wave_test_backend();
+        unsafe {
+            type Message = unsafe extern "win64" fn(usize, u32, usize, usize) -> u32;
+            let cases: [(Message, usize, bool); 4] = [
+                (waveOutMessage, 0, false),
+                (waveInMessage, 0, true),
+                (mixerMessage, 0, false),
+                (mixerMessage, 1, true),
+            ];
+            for (call, id, input) in cases {
+                let mut bytes = [0xacu8; 258];
+                let ptr = bytes.as_mut_ptr().add(1);
+                assert_eq!(call(id, 0x80d, ptr as usize, 0), 0);
+                let len = ptr.cast::<u32>().read_unaligned() as usize;
+                assert!((6..=256).contains(&len));
+                assert_eq!(bytes[5], 0xac);
+                assert_eq!(call(id, 0x80c, ptr as usize, len - 1), MMSYSERR_INVALPARAM);
+                assert_eq!(ptr.cast::<u32>().read_unaligned() as usize, len);
+                assert_eq!(call(id, 0x80c, ptr as usize, len), 0);
+                assert_eq!((bytes[0], bytes[len + 1]), (0xac, 0xac));
+                let path = crate::strings::from_wide(ptr.cast());
+                let ep = wave_endpoints(input).remove(0);
+                assert!(path.contains(&format!("#MMDEVAPI#{}#", ep.id)));
+                assert_eq!((path.encode_utf16().count() + 1) * 2, len);
+                if !input {
+                    assert_eq!(
+                        crate::audio::activate::parse_path(&path),
+                        crate::audio::activate::Target::Id(ep.id.clone())
+                    );
+                }
+            }
+            let mut size = 0u32;
+            assert_eq!(
+                waveOutMessage(usize::MAX, 0x80d, std::ptr::addr_of_mut!(size) as usize, 0),
+                0
+            );
+            assert_eq!(size, 2);
+            assert_eq!(
+                waveInMessage(1, 0x80d, std::ptr::addr_of_mut!(size) as usize, 0),
+                MMSYSERR_INVALHANDLE
+            );
+            let mut secondary = backend::null_capture_device();
+            secondary.uid = "test-second-input".into();
+            backend::force_input_devices(Some(vec![backend::null_capture_device(), secondary]));
+            assert_eq!(
+                waveInMessage(1, 0x80d, std::ptr::addr_of_mut!(size) as usize, 0),
+                MMSYSERR_NOTSUPPORTED
+            );
+            assert_eq!(
+                mixerMessage(2, 0x80d, std::ptr::addr_of_mut!(size) as usize, 0),
+                MMSYSERR_NOTSUPPORTED
+            );
+            assert_eq!(size, 2);
+        }
+    }
+
+    #[test]
+    fn winmm_waveout_function_callback_reenters_after_header_return_offline() {
+        const INSTANCE: usize = 0xfedc_ba98_7654_3210;
+        static CALLS: Mutex<Vec<(usize, u32, usize, usize, usize)>> = Mutex::new(Vec::new());
+        static NESTED: Mutex<Option<(u32, u32, u32)>> = Mutex::new(None);
+        unsafe extern "win64" fn notify(h: HANDLE, msg: u32, instance: usize, p1: usize, p2: usize) {
+            let handle = h as usize;
+            crate::thread::defer_lock(&CALLS).push((handle, msg, instance, p1, p2));
+            if msg == WOM_DONE && p1 != 0 {
+                let hdr = p1 as *mut u8;
+                let flags = hdr.add(24).cast::<u32>().read_unaligned();
+                let release = waveOutUnprepareHeader(handle, hdr, 48);
+                let close = waveOutClose(handle);
+                *crate::thread::defer_lock(&NESTED) = Some((flags, release, close));
+            }
+        }
+        let _audio = wave_test_backend();
+        crate::thread::defer_lock(&CALLS).clear();
+        *crate::thread::defer_lock(&NESTED) = None;
+        unsafe {
+            let fmt = wave_test_pcm(16);
+            let mut data = [0x44u8; 512];
+            let mut storage = [0xceu8; 50];
+            let hdr = wave_test_buffer(&mut storage, &mut data, 0, 0);
+            let mut h = 0;
+            assert_eq!(
+                waveOutOpen(
+                    &mut h,
+                    0,
+                    fmt.as_ptr().add(1),
+                    notify as *const () as usize,
+                    INSTANCE,
+                    0x30000
+                ),
+                0
+            );
+            let _close = TestWave(h, false);
+            let mut result = [0x33u32; 2];
+            assert_eq!(
+                waveOutMessage(
+                    h,
+                    0x2015,
+                    result.as_mut_ptr() as usize,
+                    result.as_mut_ptr().add(1) as usize
+                ),
+                MMSYSERR_NOTSUPPORTED
+            );
+            assert_eq!(result, [0x33, 0x33]);
+            assert_eq!(waveOutPause(h), 0);
+            assert_eq!(waveOutPrepareHeader(h, hdr, 48), 0);
+            assert_eq!(waveOutWrite(h, hdr, 48), 0);
+            assert_eq!(waveOutReset(h), 0);
+            assert_eq!(
+                *crate::thread::defer_lock(&NESTED),
+                Some((WHDR_DONE | WHDR_PREPARED, 0, 0))
+            );
+            assert_eq!(
+                &*crate::thread::defer_lock(&CALLS),
+                &[
+                    (h, WOM_OPEN, INSTANCE, 0, 0),
+                    (h, WOM_DONE, INSTANCE, hdr as usize, 0),
+                    (h, WOM_CLOSE, INSTANCE, 0, 0),
+                ]
+            );
+            assert_eq!(waveOutClose(h), MMSYSERR_INVALHANDLE);
+            assert_eq!(hdr.add(24).cast::<u32>().read_unaligned(), WHDR_DONE);
+            assert_eq!((storage[0], storage[49]), (0xce, 0xce));
+        }
+    }
+
+    #[test]
+    fn winmm_waveout_device_loss_returns_all_headers_before_close_offline() {
+        let _audio = wave_test_backend();
+        unsafe {
+            let fmt = wave_test_pcm(16);
+            let mut data = [[0x44u8; 128]; 2];
+            let mut storage = [[0xceu8; 50]; 2];
+            let mut h = 0;
+            assert_eq!(waveOutOpen(&mut h, 0, fmt.as_ptr().add(1), 0, 0, 0), 0);
+            let _close = TestWave(h, false);
+            assert_eq!(waveOutPause(h), 0);
+            let mut headers = [std::ptr::null_mut(); 2];
+            for i in 0..2 {
+                headers[i] = wave_test_buffer(&mut storage[i], &mut data[i], 0, 0);
+                assert_eq!(waveOutPrepareHeader(h, headers[i], 48), 0);
+                assert_eq!(waveOutWrite(h, headers[i], 48), 0);
+            }
+            let port = wave_port(h, false).unwrap();
+            {
+                // Inject a lost backend before the paused stream starts.
+                let mut state = port.state.lock().unwrap();
+                let WaveIo::Out(output) = &state.io else {
+                    panic!("expected render port")
+                };
+                output.shared.invalid.store(true, Ordering::Release);
+                state.tick();
+                assert!(state.failed && !state.running && state.queue.buffers.is_empty());
+                assert_eq!(
+                    state.queue.notifications.iter().copied().collect::<Vec<_>>(),
+                    headers.map(|ptr| (WOM_DONE, ptr as usize))
+                );
+            }
+            port.dispatch();
+            let mut time = [0x7fu8; 12];
+            assert_eq!(waveOutGetPosition(h, time.as_mut_ptr(), 12), MMSYSERR_NODRIVER);
+            assert_eq!(time, [0x7f; 12]);
+            for hdr in headers {
+                assert_eq!(hdr.add(24).cast::<u32>().read_unaligned(), WHDR_PREPARED | WHDR_DONE);
+                assert_eq!(waveOutWrite(h, hdr, 48), MMSYSERR_NODRIVER);
+                assert_eq!(waveOutUnprepareHeader(h, hdr, 48), 0);
+            }
+            assert_eq!(waveOutRestart(h), MMSYSERR_NODRIVER);
+            assert_eq!(waveOutBreakLoop(h), MMSYSERR_NODRIVER);
+            assert_eq!(waveOutReset(h), MMSYSERR_NODRIVER);
+            assert_eq!(waveOutClose(h), 0);
+        }
+    }
+
+    #[test]
+    fn winmm_wave_device_names_preserve_character_boundaries_offline() {
+        let mut bytes = [0xedu8; 10];
+        mm_put_name(&mut bytes[1..9], "AB\u{1f3b5}", true);
+        assert_eq!(bytes, [0xed, b'A', 0, b'B', 0, 0, 0, 0, 0, 0xed]);
+        let name = "AB\u{3042}";
+        let units = name.encode_utf16().collect::<Vec<_>>();
+        let (encoded, _) = unsafe { crate::kernel32::string::wide_to_mb(0, 0, &units, None) }.unwrap();
+        mm_put_name(&mut bytes[1..5], name, false);
+        assert_eq!(&bytes[1..3], b"AB");
+        assert_eq!(bytes[3], if encoded.len() == 3 { encoded[2] } else { 0 });
+        assert_eq!((bytes[0], bytes[4], bytes[9]), (0xed, 0, 0xed));
+    }
+
+    #[test]
+    fn winmm_waveout_failed_initial_submit_keeps_guest_header_offline() {
+        let _audio = wave_test_backend();
+        unsafe {
+            for paused in [false, true] {
+                let fmt = wave_test_pcm(16);
+                let mut bytes = [0xabu8; 256];
+                let mut storage = [0xf3u8; 50];
+                let hdr = wave_test_buffer(&mut storage, &mut bytes, 0, 0);
+                let mut h = 0;
+                assert_eq!(waveOutOpen(&mut h, 0, fmt.as_ptr().add(1), 0, 0, 0), 0);
+                let _close = TestWave(h, false);
+                assert_eq!(waveOutPrepareHeader(h, hdr, 48), 0);
+                let saved = storage;
+                if paused {
+                    assert_eq!(waveOutPause(h), 0);
+                    assert_eq!(waveOutWrite(h, hdr, 48), 0);
+                }
+                let port = wave_port(h, false).unwrap();
+                {
+                    let state = port.state.lock().unwrap();
+                    let WaveIo::Out(output) = &state.io else {
+                        panic!("expected render port")
+                    };
+                    output.shared.invalid.store(true, Ordering::Release);
+                }
+                if paused {
+                    assert_eq!(waveOutRestart(h), MMSYSERR_NODRIVER);
+                    assert_eq!(hdr.add(24).cast::<u32>().read_unaligned(), WHDR_PREPARED | WHDR_DONE);
+                } else {
+                    assert_eq!(waveOutWrite(h, hdr, 48), MMSYSERR_NODRIVER);
+                    assert_eq!(storage, saved);
+                }
+                {
+                    let state = port.state.lock().unwrap();
+                    assert!(state.failed && !state.running && state.queue.buffers.is_empty());
+                    assert!(state.queue.notifications.is_empty());
+                }
+                assert_eq!(waveOutUnprepareHeader(h, hdr, 48), 0);
+                assert_eq!(waveOutClose(h), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn winmm_waveout_repeated_pause_break_reset_returns_headers_once_offline() {
+        static DONE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        unsafe extern "win64" fn completion(_: HANDLE, msg: u32, _: usize, ptr: usize, _: usize) {
+            if msg == WOM_DONE {
+                crate::thread::defer_lock(&DONE).push(ptr);
+            }
+        }
+        let _audio = wave_test_backend();
+        crate::thread::defer_lock(&DONE).clear();
+        unsafe {
+            let fmt = wave_test_pcm(16);
+            let mut data = [[0x27u8; 256]; 2];
+            let mut storage = [[0xacu8; 50]; 2];
+            let a = wave_test_buffer(&mut storage[0], &mut data[0], WHDR_BEGINLOOP, 3);
+            let b = wave_test_buffer(&mut storage[1], &mut data[1], WHDR_ENDLOOP, 0);
+            let mut h = 0;
+            assert_eq!(
+                waveOutOpen(
+                    &mut h,
+                    0,
+                    fmt.as_ptr().add(1),
+                    completion as *const () as usize,
+                    0,
+                    0x30000
+                ),
+                0
+            );
+            let _close = TestWave(h, false);
+            for header in [a, b] {
+                assert_eq!(waveOutPrepareHeader(h, header, 48), 0);
+            }
+            for round in 0..32 {
+                assert_eq!(waveOutPause(h), 0);
+                for header in [a, b] {
+                    assert_eq!(waveOutWrite(h, header, 48), 0);
+                }
+                assert_eq!(waveOutRestart(h), 0);
+                if round % 2 == 0 {
+                    assert_eq!(waveOutBreakLoop(h), 0);
+                }
+                if round % 3 == 0 {
+                    assert_eq!(waveOutPause(h), 0);
+                }
+                assert_eq!(waveOutReset(h), 0);
+                let mut completed = crate::thread::defer_lock(&DONE);
+                assert_eq!(&*completed, &[a as usize, b as usize]);
+                completed.clear();
+                for header in [a, b] {
+                    let flags = header.add(24).cast::<u32>().read_unaligned();
+                    assert_eq!(flags & (WHDR_INQUEUE | WHDR_DONE), WHDR_DONE);
+                    assert_eq!(header.add(32).cast::<usize>().read_unaligned(), 0);
+                }
+            }
+            for header in [a, b] {
+                assert_eq!(waveOutUnprepareHeader(h, header, 48), 0);
+            }
+            assert_eq!(waveOutClose(h), 0);
+        }
+    }
+
+    #[test]
+    fn winmm_wave_extensible_queries_validate_format_without_opening_offline() {
+        let _audio = wave_test_backend();
+        unsafe {
+            let expected = WaveFormat::float_mix(48_000, 6, 0x3f);
+            let mut bytes = [0xceu8; 42];
+            bytes[1..41].copy_from_slice(&expected.extensible_bytes());
+            let src = bytes.as_mut_ptr().add(1);
+            let fmt = wave_format(src).unwrap();
+            assert_eq!(
+                (fmt.rate, fmt.channels, fmt.mask, fmt.sample),
+                (48_000, 6, 0x3f, SampleType::F32)
+            );
+            type Open = unsafe extern "win64" fn(*mut usize, u32, *const u8, usize, usize, u32) -> u32;
+            for call in [waveInOpen as Open, waveOutOpen] {
+                let mut handle = 0xbeef_a55a_5aa5_ccdd;
+                assert_eq!(call(&mut handle, 0, src, 0, 0, WAVE_FORMAT_QUERY), 0);
+                assert_eq!(handle, 0xbeef_a55a_5aa5_ccdd);
+                src.add(16).cast::<u16>().write_unaligned(21);
+                assert_eq!(call(&mut handle, 0, src, 0, 0, WAVE_FORMAT_QUERY), WAVERR_BADFORMAT);
+                src.add(16).cast::<u16>().write_unaligned(22);
+                src.add(18).cast::<u16>().write_unaligned(33);
+                assert_eq!(call(&mut handle, 0, src, 0, 0, WAVE_FORMAT_QUERY), WAVERR_BADFORMAT);
+                src.add(18).cast::<u16>().write_unaligned(32);
+                let original = src.add(24).read();
+                src.add(24).write(original ^ 0xff);
+                assert_eq!(call(&mut handle, 0, src, 0, 0, WAVE_FORMAT_QUERY), WAVERR_BADFORMAT);
+                src.add(24).write(original);
+                src.cast::<u16>().write_unaligned(0x55); // MPEG Layer III requires a decoder.
+                assert_eq!(call(&mut handle, 0, src, 0, 0, WAVE_FORMAT_QUERY), WAVERR_BADFORMAT);
+                src.cast::<u16>().write_unaligned(format::WAVE_FORMAT_EXTENSIBLE);
+                assert_eq!(handle, 0xbeef_a55a_5aa5_ccdd);
+                assert_eq!((bytes[0], bytes[41]), (0xce, 0xce));
+            }
+        }
+    }
 
     #[test]
     fn winmm_system_time_and_driver_callbacks() {

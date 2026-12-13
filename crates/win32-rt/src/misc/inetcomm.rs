@@ -8,7 +8,7 @@
 //! RFC-2822 date / Message-ID helpers, and `DllGetClassObject`.
 
 use crate::com::{
-    com_add_ref, com_call_add_ref, com_call_qi, com_call_release, com_release, guid, qi_helper,
+    com_add_ref, com_call_qi, com_call_release, com_release, guid, qi_helper,
     read_guid, register_vtable_once, write_guid, write_null_out, ComObj, Guid, IID_IClassFactory,
     IID_IMalloc, IID_IPersist, IID_IStream, IID_IUnknown,
 };
@@ -26,6 +26,27 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod data;
+use data::parts::{get_body as msg_get_body, with_body};
+mod dates;
+mod headers;
+mod parameters;
+mod properties;
+mod schema;
+mod table;
+// @exports MimeOleCreateHeaderTable
+pub use table::MimeOleCreateHeaderTable;
+// @exports MimeOleEncodeHeader MimeOleDecodeHeader
+pub use headers::{MimeOleDecodeHeader, MimeOleEncodeHeader, Rfc1522Info};
+// @exports MimeOleGetPropA MimeOleGetPropW MimeOleSetPropA MimeOleSetPropW
+// @exports MimeOleGetBodyPropA MimeOleGetBodyPropW MimeOleSetBodyPropA MimeOleSetBodyPropW
+pub use properties::{
+    MimeOleGetBodyPropA, MimeOleGetBodyPropW, MimeOleGetPropA, MimeOleGetPropW,
+    MimeOleSetBodyPropA, MimeOleSetBodyPropW, MimeOleSetPropA, MimeOleSetPropW,
+};
+// @exports MimeOleInetDateToFileTime
+pub use dates::MimeOleInetDateToFileTime;
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -36,12 +57,14 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as i32;
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
 
+const MIME_E_NO_DATA: HRESULT = 0x800C_CE05u32 as i32;
 pub const MIME_E_NOT_FOUND: HRESULT = 0x800C_CE05u32 as i32;
 pub const MIME_E_BUFFER_TOO_SMALL: HRESULT = 0x800C_CE06u32 as i32;
 pub const MIME_E_INVALID_HANDLE: HRESULT = 0x800C_CE09u32 as i32;
 pub const MIME_E_NOT_INITIALIZED: HRESULT = 0x800C_CE0Bu32 as i32;
 pub const MIME_E_INVALID_OPTION_ID: HRESULT = 0x800C_CE20u32 as i32;
 pub const MIME_E_INVALID_HEADER_NAME: HRESULT = 0x800C_CE21u32 as i32;
+const MIME_E_INVALID_BODYTYPE: HRESULT = 0x800C_CE2Eu32 as i32;
 pub const MIME_E_INVALID_CHARSET_TYPE: HRESULT = 0x800C_CE31u32 as i32;
 
 pub const CLSID_IMimeBody: Guid = guid("fd853cdb-7f86-11d0-8252-00c04fd85ab4");
@@ -77,8 +100,8 @@ const CHARSET_HEADER: DWORD = 1;
 const CHARSET_WEB: DWORD = 2;
 
 const IET_BINARY: DWORD = 0;
-const IET_7BIT: DWORD = 2;
-const IET_8BIT: DWORD = 3;
+const IET_7BIT: DWORD = 4;
+const IET_8BIT: DWORD = 5;
 
 const VT_EMPTY: u16 = 0;
 const VT_UI4: u16 = 19;
@@ -116,7 +139,7 @@ pub struct CODEPAGEINFO {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct BODYOFFSETS {
     pub cbBoundaryStart: DWORD,
     pub cbHeaderStart: DWORD,
@@ -174,15 +197,7 @@ unsafe fn alloc_cotask_wide(s: &str) -> LPWSTR {
 }
 
 unsafe fn prop_name_from_arg(psz_name: LPCSTR) -> Option<String> {
-    if psz_name.is_null() {
-        return None;
-    }
-    let raw = psz_name as usize;
-    // PID_IS_ID: values < 0x10000 are numeric property IDs (MAKEINTRESOURCE-style).
-    if raw < 0x10000 {
-        return Some(format!("#pid:{raw}"));
-    }
-    Some(strings::from_ansi(psz_name).to_ascii_lowercase())
+    properties::header_name(psz_name).ok().map(|name| name.to_ascii_lowercase())
 }
 
 // ---------------------------------------------------------------------------
@@ -207,7 +222,7 @@ const BUILTIN_CHARSETS: &[BuiltinCharset] = &[
     },
     BuiltinCharset {
         name: "iso-8859-1",
-        aliases: &["latin1", "l1", "iso_8859-1", "iso8859-1", "windows-1252", "cp1252"],
+        aliases: &["latin1", "l1", "iso_8859-1", "iso8859-1"],
         cpi_windows: 1252,
         cpi_internet: 28591,
         max_char_size: 1,
@@ -221,7 +236,7 @@ const BUILTIN_CHARSETS: &[BuiltinCharset] = &[
     },
     BuiltinCharset {
         name: "windows-1252",
-        aliases: &["x-ansi", "ansi"],
+        aliases: &["x-ansi", "ansi", "cp1252"],
         cpi_windows: 1252,
         cpi_internet: 1252,
         max_char_size: 1,
@@ -561,23 +576,22 @@ unsafe extern "win64" fn internat_can_convert_codepages(
 
 unsafe extern "win64" fn internat_decode_header(
     _this: LPVOID,
-    _h_charset: HCHARSET,
-    _psz_data: LPCSTR,
-    _p_decoded: LPVOID,
-    _p_rfc1522: LPVOID,
+    h_charset: HCHARSET,
+    psz_data: LPCSTR,
+    p_decoded: *mut PROPVARIANT_MINI,
+    p_rfc1522: *mut Rfc1522Info,
 ) -> HRESULT {
-    E_NOTIMPL
+    MimeOleDecodeHeader(h_charset, psz_data, p_decoded, p_rfc1522)
 }
 
 unsafe extern "win64" fn internat_encode_header(
     _this: LPVOID,
-    _h_charset: HCHARSET,
-    _p_data: LPVOID,
+    h_charset: HCHARSET,
+    p_data: *const PROPVARIANT_MINI,
     ppsz_encoded: *mut LPSTR,
-    _p_rfc1522: LPVOID,
+    p_rfc1522: *mut Rfc1522Info,
 ) -> HRESULT {
-    write_null_out(ppsz_encoded);
-    E_NOTIMPL
+    MimeOleEncodeHeader(h_charset, p_data, ppsz_encoded, p_rfc1522)
 }
 
 unsafe extern "win64" fn internat_convert_buffer(
@@ -860,10 +874,6 @@ unsafe extern "win64" fn alloc_free_stub1(_this: LPVOID, _p: LPVOID) -> HRESULT 
     S_OK
 }
 
-unsafe extern "win64" fn alloc_free_stub2(_this: LPVOID, _n: ULONG, _p: LPVOID) -> HRESULT {
-    S_OK
-}
-
 unsafe extern "win64" fn alloc_release_objects(
     _this: LPVOID,
     c_objects: ULONG,
@@ -902,12 +912,12 @@ fn alloc_vtbl() -> *const usize {
             alloc_get_size as *const () as usize,
             alloc_did_alloc as *const () as usize,
             alloc_heap_minimize as *const () as usize,
-            alloc_free_stub2 as *const () as usize, // FreeParamInfoArray
+            parameters::free as *const () as usize, // FreeParamInfoArray
             alloc_free_stub1 as *const () as usize, // FreeAddressList
             alloc_free_stub1 as *const () as usize, // FreeAddressProps
             alloc_release_objects as *const () as usize,
-            alloc_free_stub2 as *const () as usize, // FreeEnumHeaderRowArray
-            alloc_free_stub2 as *const () as usize, // FreeEnumPropertyArray
+            table::free_rows as *const () as usize,
+            table::free_properties as *const () as usize, // FreeEnumPropertyArray
             alloc_free_stub1 as *const () as usize, // FreeThumbprint
             alloc_prop_variant_clear as *const () as usize,
         ]
@@ -927,6 +937,7 @@ fn alloc_singleton() -> LPVOID {
 struct PropSchemaState {
     by_name: HashMap<String, DWORD>,
     by_id: HashMap<DWORD, String>,
+    definitions: HashMap<DWORD, schema::Definition>,
     next_id: DWORD,
 }
 
@@ -935,38 +946,20 @@ impl PropSchemaState {
         let mut st = Self {
             by_name: HashMap::new(),
             by_id: HashMap::new(),
+            definitions: HashMap::new(),
             next_id: 0x100,
         };
-        for &(id, name) in &[
-            (1, "Received"),
-            (2, "Date"),
-            (3, "From"),
-            (4, "Subject"),
-            (5, "Sender"),
-            (6, "To"),
-            (7, "Cc"),
-            (8, "Bcc"),
-            (9, "Reply-To"),
-            (10, "Message-ID"),
-            (11, "In-Reply-To"),
-            (12, "References"),
-            (13, "Content-Type"),
-            (14, "Content-Transfer-Encoding"),
-            (15, "Content-ID"),
-            (16, "Content-Description"),
-            (17, "Content-Disposition"),
-            (18, "Content-Location"),
-            (19, "MIME-Version"),
-        ] {
+        for &(id, name) in properties::HEADERS.iter().chain(properties::DERIVED) {
             st.by_name.insert(name.to_ascii_lowercase(), id);
             st.by_id.insert(id, name.to_string());
+            st.definitions.insert(id, schema::Definition::builtin(id));
         }
         st
     }
 }
 
 struct PropSchemaInner {
-    state: Mutex<PropSchemaState>,
+    state: &'static Mutex<PropSchemaState>,
 }
 
 unsafe extern "win64" fn schema_qi(
@@ -980,43 +973,22 @@ unsafe extern "win64" fn schema_qi(
 unsafe extern "win64" fn schema_register_property(
     this: *mut ComObj<PropSchemaInner>,
     psz_name: LPCSTR,
-    _dw_flags: DWORD,
-    _dw_default_idx: DWORD,
-    _vt_default: u16,
-    pdw_prop_id: *mut DWORD,
+    flags: DWORD,
+    row: DWORD,
+    kind: u16,
+    id: *mut DWORD,
 ) -> HRESULT {
-    if this.is_null() || psz_name.is_null() {
-        return E_INVALIDARG;
-    }
-    let name = strings::from_ansi(psz_name);
-    if name.is_empty() {
-        return MIME_E_INVALID_HEADER_NAME;
-    }
-    let lower = name.to_ascii_lowercase();
-    let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    let id = if let Some(&existing) = st.by_name.get(&lower) {
-        existing
-    } else {
-        let id = st.next_id;
-        st.next_id += 1;
-        st.by_name.insert(lower, id);
-        st.by_id.insert(id, name);
-        id
-    };
-    if !pdw_prop_id.is_null() {
-        ptr::write_unaligned(pdw_prop_id, id);
-    }
-    S_OK
+    schema::register(this, psz_name, flags, row, kind, id, false)
 }
 
 unsafe extern "win64" fn schema_modify_property(
-    _this: *mut ComObj<PropSchemaInner>,
-    _psz_name: LPCSTR,
-    _dw_flags: DWORD,
-    _dw_default_idx: DWORD,
-    _vt_default: u16,
+    this: *mut ComObj<PropSchemaInner>,
+    name: LPCSTR,
+    flags: DWORD,
+    row: DWORD,
+    kind: u16,
 ) -> HRESULT {
-    S_OK
+    schema::register(this, name, flags, row, kind, ptr::null_mut(), true)
 }
 
 unsafe extern "win64" fn schema_get_property_id(
@@ -1024,10 +996,13 @@ unsafe extern "win64" fn schema_get_property_id(
     psz_name: LPCSTR,
     pdw_prop_id: *mut DWORD,
 ) -> HRESULT {
-    if this.is_null() || psz_name.is_null() || pdw_prop_id.is_null() {
+    if this.is_null() || psz_name.is_null() || !table::writable(pdw_prop_id) {
         return E_INVALIDARG;
     }
-    let lower = strings::from_ansi(psz_name).to_ascii_lowercase();
+    let lower = match properties::readable_name(psz_name) {
+        Ok(name) => name.to_ascii_lowercase(),
+        Err(hr) => return hr,
+    };
     let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&id) = st.by_name.get(&lower) {
         ptr::write_unaligned(pdw_prop_id, id);
@@ -1042,7 +1017,7 @@ unsafe extern "win64" fn schema_get_property_name(
     dw_prop_id: DWORD,
     ppsz_name: *mut LPSTR,
 ) -> HRESULT {
-    if this.is_null() || ppsz_name.is_null() {
+    if this.is_null() || !table::writable(ppsz_name) {
         return E_INVALIDARG;
     }
     write_null_out(ppsz_name);
@@ -1093,37 +1068,19 @@ fn schema_vtbl() -> *const usize {
 
 struct MimeBodyState {
     dirty: bool,
-    props: HashMap<String, String>,
+    membership: data::parts::Membership,
+    props: table::Rows,
     charset: usize,
     encoding: DWORD,
     display_name: String,
     offsets: BODYOFFSETS,
     handle: usize,
-    data_stream: LPVOID,
+    data: Option<std::sync::Arc<data::Source>>,
     options: HashMap<DWORD, u64>,
 }
 
 struct MimeBodyInner {
     state: Mutex<MimeBodyState>,
-}
-
-unsafe impl Send for MimeBodyInner {}
-unsafe impl Sync for MimeBodyInner {}
-
-impl Drop for MimeBodyInner {
-    fn drop(&mut self) {
-        let stream = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let s = st.data_stream;
-            st.data_stream = ptr::null_mut();
-            s
-        };
-        if !stream.is_null() {
-            unsafe {
-                com_call_release(stream);
-            }
-        }
-    }
 }
 
 fn new_mime_body_obj(handle: usize) -> *mut ComObj<MimeBodyInner> {
@@ -1133,7 +1090,8 @@ fn new_mime_body_obj(handle: usize) -> *mut ComObj<MimeBodyInner> {
         MimeBodyInner {
             state: Mutex::new(MimeBodyState {
                 dirty: false,
-                props: HashMap::new(),
+                membership: data::parts::Membership::Free,
+                props: table::Rows::default(),
                 charset: default_cs,
                 encoding: IET_7BIT,
                 display_name: String::new(),
@@ -1144,7 +1102,7 @@ fn new_mime_body_obj(handle: usize) -> *mut ComObj<MimeBodyInner> {
                     cbBodyEnd: 0,
                 },
                 handle,
-                data_stream: ptr::null_mut(),
+                data: None,
                 options: HashMap::new(),
             }),
         },
@@ -1183,150 +1141,22 @@ unsafe extern "win64" fn body_is_dirty(this: *mut ComObj<MimeBodyInner>) -> HRES
     if dirty { S_OK } else { S_FALSE }
 }
 
-unsafe extern "win64" fn body_load(this: *mut ComObj<MimeBodyInner>, p_stm: LPVOID) -> HRESULT {
-    if this.is_null() || p_stm.is_null() {
-        return E_INVALIDARG;
-    }
-    com_call_add_ref(p_stm);
-    let old = {
-        let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = st.data_stream;
-        st.data_stream = p_stm;
-        st.dirty = false;
-        prev
-    };
-    if !old.is_null() {
-        com_call_release(old);
-    }
-    S_OK
-}
-
-unsafe extern "win64" fn body_save(
-    this: *mut ComObj<MimeBodyInner>,
-    p_stm: LPVOID,
-    f_clear_dirty: BOOL,
-) -> HRESULT {
-    if this.is_null() || p_stm.is_null() {
-        return E_INVALIDARG;
-    }
-    if f_clear_dirty != 0 {
-        (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).dirty = false;
-    }
-    S_OK
-}
-
-unsafe extern "win64" fn body_get_size_max(
-    _this: *mut ComObj<MimeBodyInner>,
-    pcb_size: *mut u64,
-) -> HRESULT {
-    if !pcb_size.is_null() {
-        ptr::write_unaligned(pcb_size, 0);
-    }
-    E_NOTIMPL
-}
-
-unsafe extern "win64" fn body_init_new(this: *mut ComObj<MimeBodyInner>) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    let old = {
-        let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.props.clear();
-        st.dirty = false;
-        let prev = st.data_stream;
-        st.data_stream = ptr::null_mut();
-        prev
-    };
-    if !old.is_null() {
-        com_call_release(old);
-    }
-    S_OK
-}
-
-unsafe extern "win64" fn body_get_prop_info(
-    _this: *mut ComObj<MimeBodyInner>,
-    _psz_name: LPCSTR,
-    _p_info: LPVOID,
-) -> HRESULT {
-    E_NOTIMPL
-}
-
-unsafe extern "win64" fn body_set_prop_info(
-    _this: *mut ComObj<MimeBodyInner>,
-    _psz_name: LPCSTR,
-    _p_info: LPVOID,
-) -> HRESULT {
-    E_NOTIMPL
-}
-
 unsafe extern "win64" fn body_get_prop(
     this: *mut ComObj<MimeBodyInner>,
     psz_name: LPCSTR,
-    _dw_flags: DWORD,
+    dw_flags: DWORD,
     p_value: *mut PROPVARIANT_MINI,
 ) -> HRESULT {
-    if this.is_null() || p_value.is_null() {
-        return E_INVALIDARG;
-    }
-    let Some(key) = prop_name_from_arg(psz_name) else {
-        return E_INVALIDARG;
-    };
-    let val = {
-        let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.props.get(&key).cloned()
-    };
-    let Some(s) = val else {
-        return MIME_E_NOT_FOUND;
-    };
-    let mut pv = ptr::read_unaligned(p_value);
-    if pv.vt == VT_LPWSTR {
-        let wp = alloc_cotask_wide(&s);
-        if wp.is_null() {
-            return E_OUTOFMEMORY;
-        }
-        pv.val_lo = wp as usize as u64;
-    } else {
-        let ap = alloc_cotask_ansi(&s);
-        if ap.is_null() {
-            return E_OUTOFMEMORY;
-        }
-        pv.vt = VT_LPSTR;
-        pv.val_lo = ap as usize as u64;
-    }
-    ptr::write_unaligned(p_value, pv);
-    S_OK
+    properties::get_native(this, psz_name, dw_flags, p_value)
 }
 
 unsafe extern "win64" fn body_set_prop(
     this: *mut ComObj<MimeBodyInner>,
     psz_name: LPCSTR,
-    _dw_flags: DWORD,
+    dw_flags: DWORD,
     p_value: *const PROPVARIANT_MINI,
 ) -> HRESULT {
-    if this.is_null() || p_value.is_null() {
-        return E_INVALIDARG;
-    }
-    let Some(key) = prop_name_from_arg(psz_name) else {
-        return E_INVALIDARG;
-    };
-    let pv = ptr::read_unaligned(p_value);
-    let val_str = match pv.vt {
-        VT_LPSTR => {
-            let p = pv.val_lo as usize as *const u8;
-            if p.is_null() { String::new() } else { strings::from_ansi(p) }
-        }
-        VT_LPWSTR => {
-            let p = pv.val_lo as usize as *const u16;
-            if p.is_null() { String::new() } else { strings::from_wide(p) }
-        }
-        VT_UI4 => format!("{}", pv.val_lo as u32),
-        VT_EMPTY => String::new(),
-        _ => return E_INVALIDARG,
-    };
-    let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.props.insert(key, val_str);
-    st.dirty = true;
-    S_OK
+    properties::put_native(this, psz_name, dw_flags, p_value, false)
 }
 
 unsafe extern "win64" fn body_append_prop(
@@ -1335,7 +1165,7 @@ unsafe extern "win64" fn body_append_prop(
     dw_flags: DWORD,
     p_value: *const PROPVARIANT_MINI,
 ) -> HRESULT {
-    body_set_prop(this, psz_name, dw_flags, p_value)
+    properties::put_native(this, psz_name, dw_flags, p_value, true)
 }
 
 unsafe extern "win64" fn body_delete_prop(
@@ -1349,7 +1179,10 @@ unsafe extern "win64" fn body_delete_prop(
         return E_INVALIDARG;
     };
     let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    if st.props.remove(&key).is_some() {
+    if let Err(hr) = st.membership.check_write() {
+        return hr;
+    }
+    if st.props.remove(&key) {
         st.dirty = true;
         S_OK
     } else {
@@ -1357,67 +1190,31 @@ unsafe extern "win64" fn body_delete_prop(
     }
 }
 
-unsafe extern "win64" fn body_copy_props(
-    _this: *mut ComObj<MimeBodyInner>,
-    _c_names: ULONG,
-    _prgsz_name: *const LPCSTR,
-    _p_dest: LPVOID,
-) -> HRESULT {
-    E_NOTIMPL
-}
-
-unsafe extern "win64" fn body_move_props(
-    _this: *mut ComObj<MimeBodyInner>,
-    _c_names: ULONG,
-    _prgsz_name: *const LPCSTR,
-    _p_dest: LPVOID,
-) -> HRESULT {
-    E_NOTIMPL
-}
-
-unsafe extern "win64" fn body_delete_except(
-    this: *mut ComObj<MimeBodyInner>,
-    c_names: ULONG,
-    prgsz_name: *const LPCSTR,
-) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    let mut keep = Vec::new();
-    if !prgsz_name.is_null() {
-        for i in 0..(c_names as usize) {
-            let p = ptr::read_unaligned(prgsz_name.add(i));
-            if let Some(k) = prop_name_from_arg(p) {
-                keep.push(k);
-            }
-        }
-    }
-    let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.props.retain(|k, _| keep.iter().any(|x| x == k));
-    st.dirty = true;
-    S_OK
-}
-
 unsafe extern "win64" fn body_query_prop(
     this: *mut ComObj<MimeBodyInner>,
     psz_name: LPCSTR,
     psz_criteria: LPCSTR,
-    f_sub_string: BOOL,
-    f_case_sensitive: BOOL,
+    f_sub_string: u8,
+    f_case_sensitive: u8,
 ) -> HRESULT {
     if this.is_null() || psz_criteria.is_null() {
         return E_INVALIDARG;
     }
-    let Some(key) = prop_name_from_arg(psz_name) else {
-        return E_INVALIDARG;
+    let key = match properties::readable_name(psz_name) {
+        Ok(key) => key,
+        Err(hr) => return hr,
     };
-    let criteria = strings::from_ansi(psz_criteria);
-    let val = {
+    let criteria = match properties::text(psz_criteria as usize, false) {
+        Ok(value) => value,
+        Err(hr) => return hr,
+    };
+    let v = {
         let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.props.get(&key).cloned()
-    };
-    let Some(v) = val else {
-        return S_FALSE;
+        match properties::read(&st.props, &key, false) {
+            Ok(mut header) => header.values.remove(0).0,
+            Err(MIME_E_NOT_FOUND) => return S_FALSE,
+            Err(hr) => return hr,
+        }
     };
     let matched = if f_case_sensitive != 0 {
         if f_sub_string != 0 { v.contains(&criteria) } else { v == criteria }
@@ -1433,7 +1230,7 @@ unsafe extern "win64" fn body_get_charset(
     this: *mut ComObj<MimeBodyInner>,
     ph_charset: *mut HCHARSET,
 ) -> HRESULT {
-    if this.is_null() || ph_charset.is_null() {
+    if this.is_null() || !table::writable(ph_charset) {
         return E_INVALIDARG;
     }
     let cs = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).charset;
@@ -1449,20 +1246,18 @@ unsafe extern "win64" fn body_set_charset(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).charset = h_charset as usize;
-    S_OK
-}
-
-unsafe extern "win64" fn body_get_parameters(
-    _this: *mut ComObj<MimeBodyInner>,
-    _psz_name: LPCSTR,
-    pc_params: *mut ULONG,
-    pprg_param: *mut LPVOID,
-) -> HRESULT {
-    if !pc_params.is_null() {
-        ptr::write_unaligned(pc_params, 0);
+    if charset_state().lock().unwrap_or_else(|e| e.into_inner()).get_info(h_charset).is_none() {
+        return MIME_E_INVALID_HANDLE;
     }
-    write_null_out(pprg_param);
+    let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(hr) = st.membership.check_write() {
+        return hr;
+    }
+    if st.charset != h_charset as usize {
+        st.charset = h_charset as usize;
+        st.props.changed();
+        st.dirty = true;
+    }
     S_OK
 }
 
@@ -1476,23 +1271,30 @@ unsafe extern "win64" fn body_is_content_type(
     }
     let ct = {
         let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.props
-            .get("content-type")
-            .cloned()
-            .unwrap_or_else(|| "text/plain".to_string())
+        match st.props.first("content-type") {
+            Ok(Some(value)) => value,
+            Ok(None) => "text/plain".to_string(),
+            Err(hr) => return hr,
+        }
     };
-    let main = ct.split(';').next().unwrap_or("").trim();
+    let main = properties::without_comments(parameters::primary(&ct));
     let mut parts = main.splitn(2, '/');
     let pri = parts.next().unwrap_or("text").trim();
     let sub = parts.next().unwrap_or("plain").trim();
     if !psz_pri_type.is_null() {
-        let want_pri = strings::from_ansi(psz_pri_type);
+        let want_pri = match properties::text(psz_pri_type as usize, false) {
+            Ok(text) => text,
+            Err(hr) => return hr,
+        };
         if !pri.eq_ignore_ascii_case(&want_pri) {
             return S_FALSE;
         }
     }
     if !psz_sub_type.is_null() {
-        let want_sub = strings::from_ansi(psz_sub_type);
+        let want_sub = match properties::text(psz_sub_type as usize, false) {
+            Ok(text) => text,
+            Err(hr) => return hr,
+        };
         if !sub.eq_ignore_ascii_case(&want_sub) {
             return S_FALSE;
         }
@@ -1505,6 +1307,9 @@ unsafe extern "win64" fn body_bind_to_object(
     riid: *const Guid,
     ppv: *mut LPVOID,
 ) -> HRESULT {
+    if read_guid(riid) == Some(table::IID_IMimeHeaderTable) {
+        return table::from_body(this, ppv);
+    }
     body_qi(this, riid, ppv)
 }
 
@@ -1512,12 +1317,12 @@ unsafe extern "win64" fn body_clone(
     this: *mut ComObj<MimeBodyInner>,
     pp_clone: *mut LPVOID,
 ) -> HRESULT {
-    if this.is_null() || pp_clone.is_null() {
+    if this.is_null() || !table::writable(pp_clone) {
         return E_INVALIDARG;
     }
     let (props, charset, encoding, display_name) = {
         let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        (st.props.clone(), st.charset, st.encoding, st.display_name.clone())
+        (st.props.detached(), st.charset, st.encoding, st.display_name.clone())
     };
     let cloned = new_mime_body_obj(0);
     {
@@ -1539,14 +1344,15 @@ unsafe extern "win64" fn body_set_option(
     if this.is_null() || p_value.is_null() {
         return E_INVALIDARG;
     }
-    let pv = ptr::read_unaligned(p_value);
-    (*this)
-        .inner
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .options
-        .insert(oid, pv.val_lo);
+    if crate::kernel32::memory::inaccessible(p_value as usize, 24, false).is_some() {
+        return E_INVALIDARG;
+    }
+    let value = ptr::addr_of!((*p_value).val_lo).read_unaligned();
+    let mut state = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(hr) = state.membership.check_write() {
+        return hr;
+    }
+    state.options.insert(oid, value);
     S_OK
 }
 
@@ -1555,7 +1361,7 @@ unsafe extern "win64" fn body_get_option(
     oid: DWORD,
     p_value: *mut PROPVARIANT_MINI,
 ) -> HRESULT {
-    if this.is_null() || p_value.is_null() {
+    if this.is_null() || !table::writable(p_value) {
         return E_INVALIDARG;
     }
     let v = (*this)
@@ -1578,31 +1384,27 @@ unsafe extern "win64" fn body_get_option(
     }
 }
 
-unsafe extern "win64" fn body_enum_props(
-    _this: *mut ComObj<MimeBodyInner>,
-    _dw_flags: DWORD,
-    pp_enum: *mut LPVOID,
-) -> HRESULT {
-    write_null_out(pp_enum);
-    E_NOTIMPL
-}
-
 unsafe extern "win64" fn body_is_type(this: *mut ComObj<MimeBodyInner>, bodytype: DWORD) -> HRESULT {
-    // IBT_EMPTY = 0, IBT_CSETTAGGED = 1, IBT_ATTACHMENT = 2, IBT_AUTO = 3
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let has_stream = !(*this)
-        .inner
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .data_stream
-        .is_null();
-    if bodytype == 0 {
-        return if !has_stream { S_OK } else { S_FALSE };
-    }
-    S_FALSE
+    // IMSGBODYTYPE, Wine 12.0-rc2 include/mimeole.idl. This in-memory
+    // provider has no automatic attachment or secure message processing.
+    let state = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    let matched = match bodytype {
+        0 | 4 => false,
+        1 => match state.props.first("Content-Disposition") {
+            Ok(value) => value.is_some_and(|s| parameters::primary(&s).eq_ignore_ascii_case("attachment")),
+            Err(hr) => return hr,
+        },
+        2 => state.data.is_none(),
+        3 => match state.props.first("Content-Type") {
+            Ok(value) => value.is_some_and(|s| parameters::find(&s, "charset").is_some()),
+            Err(hr) => return hr,
+        },
+        _ => return MIME_E_INVALID_BODYTYPE,
+    };
+    if matched { S_OK } else { S_FALSE }
 }
 
 unsafe extern "win64" fn body_set_display_name(
@@ -1612,8 +1414,15 @@ unsafe extern "win64" fn body_set_display_name(
     if this.is_null() || psz_display.is_null() {
         return E_INVALIDARG;
     }
-    (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).display_name =
-        strings::from_ansi(psz_display);
+    let display = match properties::text(psz_display as usize, false) {
+        Ok(display) => display,
+        Err(hr) => return hr,
+    };
+    let mut state = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(hr) = state.membership.check_write() {
+        return hr;
+    }
+    state.display_name = display;
     S_OK
 }
 
@@ -1621,7 +1430,7 @@ unsafe extern "win64" fn body_get_display_name(
     this: *mut ComObj<MimeBodyInner>,
     ppsz_display: *mut LPSTR,
 ) -> HRESULT {
-    if this.is_null() || ppsz_display.is_null() {
+    if this.is_null() || !table::writable(ppsz_display) {
         return E_INVALIDARG;
     }
     let name = (*this)
@@ -1643,133 +1452,23 @@ unsafe extern "win64" fn body_get_offsets(
     this: *mut ComObj<MimeBodyInner>,
     p_offsets: *mut BODYOFFSETS,
 ) -> HRESULT {
-    if this.is_null() || p_offsets.is_null() {
+    if this.is_null() || !table::writable(p_offsets) {
         return E_INVALIDARG;
     }
     let off = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).offsets;
     ptr::write_unaligned(p_offsets, off);
-    S_OK
+    if off.cbBodyEnd == 0 { MIME_E_NO_DATA } else { S_OK }
 }
 
 unsafe extern "win64" fn body_get_current_encoding(
     this: *mut ComObj<MimeBodyInner>,
     piet: *mut DWORD,
 ) -> HRESULT {
-    if this.is_null() || piet.is_null() {
+    if this.is_null() || !table::writable(piet) {
         return E_INVALIDARG;
     }
     let enc = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).encoding;
     ptr::write_unaligned(piet, enc);
-    S_OK
-}
-
-unsafe extern "win64" fn body_set_current_encoding(
-    this: *mut ComObj<MimeBodyInner>,
-    iet: DWORD,
-) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).encoding = iet;
-    S_OK
-}
-
-unsafe extern "win64" fn body_get_estimated_size(
-    _this: *mut ComObj<MimeBodyInner>,
-    _iet: DWORD,
-    pcb_size: *mut ULONG,
-) -> HRESULT {
-    if pcb_size.is_null() {
-        return E_INVALIDARG;
-    }
-    ptr::write_unaligned(pcb_size, 0);
-    S_OK
-}
-
-unsafe extern "win64" fn body_get_data_here(
-    _this: *mut ComObj<MimeBodyInner>,
-    _iet: DWORD,
-    _p_stream: LPVOID,
-) -> HRESULT {
-    E_NOTIMPL
-}
-
-unsafe extern "win64" fn body_get_data(
-    this: *mut ComObj<MimeBodyInner>,
-    _iet: DWORD,
-    pp_stream: *mut LPVOID,
-) -> HRESULT {
-    if this.is_null() || pp_stream.is_null() {
-        return E_INVALIDARG;
-    }
-    write_null_out(pp_stream);
-    let stream = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).data_stream;
-    if stream.is_null() {
-        return CreateStreamOnHGlobal(ptr::null_mut(), TRUE, pp_stream);
-    }
-    com_call_add_ref(stream);
-    ptr::write_unaligned(pp_stream, stream);
-    S_OK
-}
-
-unsafe extern "win64" fn body_set_data(
-    this: *mut ComObj<MimeBodyInner>,
-    iet: DWORD,
-    psz_pri_type: LPCSTR,
-    psz_sub_type: LPCSTR,
-    riid: *const Guid,
-    p_object: LPVOID,
-) -> HRESULT {
-    if this.is_null() || p_object.is_null() {
-        return E_INVALIDARG;
-    }
-    let mut stream: LPVOID = ptr::null_mut();
-    let use_iid = read_guid(riid).unwrap_or(IID_IStream);
-    if use_iid == IID_IStream || use_iid == IID_IUnknown {
-        let hr = com_call_qi(p_object, &IID_IStream, &mut stream);
-        if hr < 0 || stream.is_null() {
-            com_call_add_ref(p_object);
-            stream = p_object;
-        }
-    } else {
-        return E_NOINTERFACE;
-    }
-    let old = {
-        let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.encoding = iet;
-        if !psz_pri_type.is_null() && !psz_sub_type.is_null() {
-            let ct = format!(
-                "{}/{}",
-                strings::from_ansi(psz_pri_type),
-                strings::from_ansi(psz_sub_type)
-            );
-            st.props.insert("content-type".to_string(), ct);
-        }
-        st.dirty = true;
-        let prev = st.data_stream;
-        st.data_stream = stream;
-        prev
-    };
-    if !old.is_null() {
-        com_call_release(old);
-    }
-    S_OK
-}
-
-unsafe extern "win64" fn body_empty_data(this: *mut ComObj<MimeBodyInner>) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    let old = {
-        let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.dirty = true;
-        let prev = st.data_stream;
-        st.data_stream = ptr::null_mut();
-        prev
-    };
-    if !old.is_null() {
-        com_call_release(old);
-    }
     S_OK
 }
 
@@ -1799,12 +1498,12 @@ unsafe extern "win64" fn body_get_handle(
     this: *mut ComObj<MimeBodyInner>,
     ph_body: *mut HBODY,
 ) -> HRESULT {
-    if this.is_null() || ph_body.is_null() {
+    if this.is_null() || !table::writable(ph_body) {
         return E_INVALIDARG;
     }
     let h = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).handle;
     ptr::write_unaligned(ph_body, h as HBODY);
-    S_OK
+    if h == 0 { MIME_E_NO_DATA } else { S_OK }
 }
 
 fn body_vtbl() -> *const usize {
@@ -1816,40 +1515,40 @@ fn body_vtbl() -> *const usize {
             com_release::<MimeBodyInner> as *const () as usize,
             body_get_class_id as *const () as usize,
             body_is_dirty as *const () as usize,
-            body_load as *const () as usize,
-            body_save as *const () as usize,
-            body_get_size_max as *const () as usize,
-            body_init_new as *const () as usize,
-            body_get_prop_info as *const () as usize,
-            body_set_prop_info as *const () as usize,
+            data::body_load as *const () as usize,
+            data::body_save as *const () as usize,
+            data::body_size as *const () as usize,
+            data::init_new as *const () as usize,
+            table::metadata::get as *const () as usize,
+            table::metadata::set as *const () as usize,
             body_get_prop as *const () as usize,
             body_set_prop as *const () as usize,
             body_append_prop as *const () as usize,
             body_delete_prop as *const () as usize,
-            body_copy_props as *const () as usize,
-            body_move_props as *const () as usize,
-            body_delete_except as *const () as usize,
+            table::batch::copy as *const () as usize,
+            table::batch::move_props as *const () as usize,
+            table::batch::delete_except as *const () as usize,
             body_query_prop as *const () as usize,
             body_get_charset as *const () as usize,
             body_set_charset as *const () as usize,
-            body_get_parameters as *const () as usize,
+            parameters::get as *const () as usize,
             body_is_content_type as *const () as usize,
             body_bind_to_object as *const () as usize,
             body_clone as *const () as usize,
             body_set_option as *const () as usize,
             body_get_option as *const () as usize,
-            body_enum_props as *const () as usize,
+            table::enumerate_properties as *const () as usize,
             body_is_type as *const () as usize,
             body_set_display_name as *const () as usize,
             body_get_display_name as *const () as usize,
             body_get_offsets as *const () as usize,
             body_get_current_encoding as *const () as usize,
-            body_set_current_encoding as *const () as usize,
-            body_get_estimated_size as *const () as usize,
-            body_get_data_here as *const () as usize,
-            body_get_data as *const () as usize,
-            body_set_data as *const () as usize,
-            body_empty_data as *const () as usize,
+            data::set_encoding as *const () as usize,
+            data::estimate as *const () as usize,
+            data::get_data_here as *const () as usize,
+            data::get_data as *const () as usize,
+            data::set_data as *const () as usize,
+            data::empty as *const () as usize,
             body_copy_to as *const () as usize,
             body_get_transmit_info as *const () as usize,
             body_save_to_file as *const () as usize,
@@ -1911,62 +1610,11 @@ unsafe extern "win64" fn msg_is_dirty(this: *mut ComObj<MimeMessageInner>) -> HR
     body_is_dirty((*this).inner.root_body)
 }
 
-unsafe extern "win64" fn msg_load(this: *mut ComObj<MimeMessageInner>, p_stm: LPVOID) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    body_load((*this).inner.root_body, p_stm)
-}
-
-unsafe extern "win64" fn msg_save(
-    this: *mut ComObj<MimeMessageInner>,
-    p_stm: LPVOID,
-    f_clear_dirty: BOOL,
-) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    body_save((*this).inner.root_body, p_stm, f_clear_dirty)
-}
-
-unsafe extern "win64" fn msg_get_size_max(
-    this: *mut ComObj<MimeMessageInner>,
-    pcb: *mut u64,
-) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    body_get_size_max((*this).inner.root_body, pcb)
-}
-
 unsafe extern "win64" fn msg_init_new(this: *mut ComObj<MimeMessageInner>) -> HRESULT {
     if this.is_null() {
         return E_INVALIDARG;
     }
-    body_init_new((*this).inner.root_body)
-}
-
-unsafe extern "win64" fn msg_get_message_source(
-    this: *mut ComObj<MimeMessageInner>,
-    pp_stream: *mut LPVOID,
-    _dw_flags: DWORD,
-) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    body_get_data((*this).inner.root_body, IET_BINARY, pp_stream)
-}
-
-unsafe extern "win64" fn msg_get_message_size(
-    _this: *mut ComObj<MimeMessageInner>,
-    pcb_size: *mut ULONG,
-    _dw_flags: DWORD,
-) -> HRESULT {
-    if pcb_size.is_null() {
-        return E_INVALIDARG;
-    }
-    ptr::write_unaligned(pcb_size, 0);
-    S_OK
+    data::reset((*this).inner.root_body, true)
 }
 
 unsafe extern "win64" fn msg_get_flags(
@@ -1981,56 +1629,13 @@ unsafe extern "win64" fn msg_get_flags(
     S_OK
 }
 
-unsafe extern "win64" fn msg_commit(_this: *mut ComObj<MimeMessageInner>, _dw: DWORD) -> HRESULT {
-    S_OK
-}
-
-unsafe extern "win64" fn msg_hands_off_storage(_this: *mut ComObj<MimeMessageInner>) -> HRESULT {
-    S_OK
-}
-
 unsafe extern "win64" fn msg_bind_to_object(
     this: *mut ComObj<MimeMessageInner>,
-    _h_body: HBODY,
+    h_body: HBODY,
     riid: *const Guid,
     ppv: *mut LPVOID,
 ) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    body_qi((*this).inner.root_body, riid, ppv)
-}
-
-unsafe extern "win64" fn msg_get_body(
-    this: *mut ComObj<MimeMessageInner>,
-    location: DWORD,
-    _h_pivot: HBODY,
-    ph_body: *mut HBODY,
-) -> HRESULT {
-    if this.is_null() || ph_body.is_null() {
-        return E_INVALIDARG;
-    }
-    // IBL_ROOT = 0
-    if location == 0 {
-        ptr::write_unaligned(ph_body, 1usize as HBODY);
-        S_OK
-    } else {
-        write_null_out(ph_body);
-        MIME_E_NOT_FOUND
-    }
-}
-
-unsafe extern "win64" fn msg_count_bodies(
-    _this: *mut ComObj<MimeMessageInner>,
-    _h_parent: HBODY,
-    _f_recurse: BOOL,
-    pc_bodies: *mut ULONG,
-) -> HRESULT {
-    if pc_bodies.is_null() {
-        return E_INVALIDARG;
-    }
-    ptr::write_unaligned(pc_bodies, 1);
-    S_OK
+    with_body(this, h_body, |body| body_bind_to_object(body, riid, ppv))
 }
 
 unsafe extern "win64" fn msg_get_charset(
@@ -2056,76 +1661,58 @@ unsafe extern "win64" fn msg_set_charset(
 
 unsafe extern "win64" fn msg_is_body_type(
     this: *mut ComObj<MimeMessageInner>,
-    _h_body: HBODY,
+    h_body: HBODY,
     bt: DWORD,
 ) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    body_is_type((*this).inner.root_body, bt)
+    with_body(this, h_body, |body| body_is_type(body, bt))
 }
 
 unsafe extern "win64" fn msg_is_content_type(
     this: *mut ComObj<MimeMessageInner>,
-    _h_body: HBODY,
+    h_body: HBODY,
     pri: LPCSTR,
     sub: LPCSTR,
 ) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    body_is_content_type((*this).inner.root_body, pri, sub)
+    with_body(this, h_body, |body| body_is_content_type(body, pri, sub))
 }
 
 unsafe extern "win64" fn msg_query_body_prop(
     this: *mut ComObj<MimeMessageInner>,
-    _h_body: HBODY,
+    h_body: HBODY,
     name: LPCSTR,
     crit: LPCSTR,
-    sub: BOOL,
-    cs: BOOL,
+    sub: u8,
+    cs: u8,
 ) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    body_query_prop((*this).inner.root_body, name, crit, sub, cs)
+    with_body(this, h_body, |body| body_query_prop(body, name, crit, sub, cs))
 }
 
 unsafe extern "win64" fn msg_get_body_prop(
     this: *mut ComObj<MimeMessageInner>,
-    _h_body: HBODY,
+    h_body: HBODY,
     name: LPCSTR,
     flags: DWORD,
     pv: *mut PROPVARIANT_MINI,
 ) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    body_get_prop((*this).inner.root_body, name, flags, pv)
+    with_body(this, h_body, |body| body_get_prop(body, name, flags, pv))
 }
 
 unsafe extern "win64" fn msg_set_body_prop(
     this: *mut ComObj<MimeMessageInner>,
-    _h_body: HBODY,
+    h_body: HBODY,
     name: LPCSTR,
     flags: DWORD,
     pv: *const PROPVARIANT_MINI,
 ) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    body_set_prop((*this).inner.root_body, name, flags, pv)
+    with_body(this, h_body, |body| body_set_prop(body, name, flags, pv))
 }
 
 unsafe extern "win64" fn msg_delete_body_prop(
     this: *mut ComObj<MimeMessageInner>,
-    _h_body: HBODY,
+    h_body: HBODY,
     name: LPCSTR,
 ) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    body_delete_prop((*this).inner.root_body, name)
+    with_body(this, h_body, |body| body_delete_prop(body, name))
 }
 
 unsafe extern "win64" fn msg_set_option(
@@ -2188,8 +1775,8 @@ unsafe extern "win64" fn msg_query_prop(
     this: *mut ComObj<MimeMessageInner>,
     name: LPCSTR,
     crit: LPCSTR,
-    sub: BOOL,
-    cs: BOOL,
+    sub: u8,
+    cs: u8,
 ) -> HRESULT {
     if this.is_null() {
         return E_INVALIDARG;
@@ -2218,29 +1805,29 @@ fn msg_vtbl() -> *const usize {
             com_release::<MimeMessageInner> as *const () as usize,
             msg_get_class_id as *const () as usize,
             msg_is_dirty as *const () as usize,
-            msg_load as *const () as usize,
-            msg_save as *const () as usize,
-            msg_get_size_max as *const () as usize,
+            data::message_load as *const () as usize,
+            data::message_save as *const () as usize,
+            data::message_size_max as *const () as usize,
             msg_init_new as *const () as usize,
-            msg_get_message_source as *const () as usize,
-            msg_get_message_size as *const () as usize,
+            data::message_source as *const () as usize,
+            data::message_size as *const () as usize,
             ni, // LoadOffsetTable
             ni, // SaveOffsetTable
             msg_get_flags as *const () as usize,
-            msg_commit as *const () as usize,
-            msg_hands_off_storage as *const () as usize,
+            data::commit as *const () as usize,
+            data::hands_off as *const () as usize,
             msg_bind_to_object as *const () as usize,
             ni, // SaveBody
             ni, // InsertBody
             msg_get_body as *const () as usize,
             ni, // DeleteBody
             ni, // MoveBody
-            msg_count_bodies as *const () as usize,
-            ni, // FindFirst
-            ni, // FindNext
+            data::parts::count as *const () as usize,
+            data::text::first as *const () as usize, // FindFirst
+            data::text::next as *const () as usize, // FindNext
             ni, // ResolveURL
             ni, // ToMultipart
-            ni, // GetBodyOffsets
+            data::body_offsets as *const () as usize,
             msg_get_charset as *const () as usize,
             msg_set_charset as *const () as usize,
             msg_is_body_type as *const () as usize,
@@ -2256,12 +1843,12 @@ fn msg_vtbl() -> *const usize {
             msg_set_prop as *const () as usize,
             msg_delete_prop as *const () as usize,
             msg_query_prop as *const () as usize,
-            ni, // GetTextBody
-            ni, // SetTextBody
+            data::text::get as *const () as usize, // GetTextBody
+            data::text::set as *const () as usize, // SetTextBody
             ni, // AttachObject
             ni, // AttachFile
             ni, // AttachURL
-            ni, // GetAttachments
+            data::parts::attachments as *const () as usize,
             ni, // GetAddressTable
             ni, // GetSender
             ni, // GetAddressTypes
@@ -2422,6 +2009,29 @@ pub unsafe extern "win64" fn MimeOleCreateMessage(
     S_OK
 }
 
+/// Microsoft Learn, MimeOleClearDirtyTree. IPersistStreamInit::IsDirty reads
+/// the root dirty bit. Loaded multipart children are immutable. There
+/// is no public setter for an arbitrary foreign tree's internal dirty flags.
+pub unsafe extern "win64" fn MimeOleClearDirtyTree(tree: LPVOID) -> HRESULT {
+    use crate::kernel32::memory::inaccessible;
+    if tree.is_null() || inaccessible(tree as usize, 8, false).is_some() {
+        return E_INVALIDARG;
+    }
+    type Message = ComObj<MimeMessageInner>;
+    if !tree.cast::<Message>().is_aligned()
+        || inaccessible(tree as usize, std::mem::size_of::<Message>(), false).is_some()
+    {
+        return E_INVALIDARG;
+    }
+    let Some(message) = Message::from_iface(tree, msg_vtbl()) else {
+        log::warn!("inetcomm MimeOleClearDirtyTree unsupported foreign message tree");
+        return E_NOINTERFACE;
+    };
+    let root = message.inner.root_body;
+    (*root).inner.state.lock().unwrap_or_else(|e| e.into_inner()).dirty = false;
+    S_OK
+}
+
 pub unsafe extern "win64" fn MimeOleCreateBody(pp_body: *mut LPVOID) -> HRESULT {
     if pp_body.is_null() {
         return E_POINTER;
@@ -2446,6 +2056,16 @@ pub unsafe extern "win64" fn MimeOleCreatePropertySet(
     let obj = new_mime_body_obj(0);
     ptr::write_unaligned(pp_property_set, obj as LPVOID);
     S_OK
+}
+
+/// Wine 12.0-rc2 include/mimeole.idl:1566 declares an IStream factory.
+/// Use OLE's byte-addressed in-memory stream, with a separate backing store
+/// per call and ownership transferred to the returned reference.
+pub unsafe extern "win64" fn MimeOleCreateByteStream(pp_stream: *mut LPVOID) -> HRESULT {
+    if !table::writable(pp_stream) {
+        return E_INVALIDARG;
+    }
+    CreateStreamOnHGlobal(ptr::null_mut(), TRUE, pp_stream)
 }
 
 pub unsafe extern "win64" fn MimeOleCreateVirtualStream(pp_stream: *mut LPVOID) -> HRESULT {
@@ -2477,7 +2097,7 @@ pub unsafe extern "win64" fn MimeOleGetPropertySchema(pp_schema: *mut LPVOID) ->
     if pp_schema.is_null() {
         return E_POINTER;
     }
-    let obj = ComObj::new(schema_vtbl(), PropSchemaInner { state: Mutex::new(PropSchemaState::new()) });
+    let obj = ComObj::new(schema_vtbl(), PropSchemaInner { state: properties::schema() });
     ptr::write_unaligned(pp_schema, obj as LPVOID);
     S_OK
 }
@@ -2564,40 +2184,7 @@ pub unsafe extern "win64" fn MimeOleFileTimeToInetDate(
     psz_date: LPSTR,
     cch_max: DWORD,
 ) -> HRESULT {
-    if pft.is_null() || psz_date.is_null() || cch_max < 32 {
-        return E_INVALIDARG;
-    }
-    let ft = ptr::read_unaligned(pft).to_u64();
-    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
-    let unix_secs = ft.saturating_sub(EPOCH_DIFF_100NS) / 10_000_000;
-    let t = unix_secs as libc::time_t;
-    let mut tm: libc::tm = std::mem::zeroed();
-    if libc::gmtime_r(&t, &mut tm).is_null() {
-        return E_INVALIDARG;
-    }
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let wday = DAYS[(tm.tm_wday as usize) % 7];
-    let mon = MONTHS[(tm.tm_mon as usize) % 12];
-    let formatted = format!(
-        "{}, {:02} {} {:04} {:02}:{:02}:{:02} +0000",
-        wday,
-        tm.tm_mday,
-        mon,
-        tm.tm_year + 1900,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    );
-    let b = formatted.as_bytes();
-    if b.len() + 1 > cch_max as usize {
-        return MIME_E_BUFFER_TOO_SMALL;
-    }
-    ptr::copy_nonoverlapping(b.as_ptr(), psz_date, b.len());
-    ptr::write_unaligned(psz_date.add(b.len()), 0);
-    S_OK
+    dates::format_date(pft, psz_date, cch_max)
 }
 
 pub unsafe extern "win64" fn MimeGetAddressFormatW(

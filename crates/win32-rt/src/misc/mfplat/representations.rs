@@ -83,7 +83,7 @@ const _: () = {
 // A Media Foundation format block with no palette includes one inline
 // MFPaletteEntry and tail padding. With a palette, the ABI uses one extra
 // entry after the declared palette, then any private codec bytes.
-fn video_fixed_size(entries: u32) -> Option<u32> {
+pub(super) fn video_fixed_size(entries: u32) -> Option<u32> {
     match entries {
         0 => Some(size_of::<VideoFormat>() as u32),
         1..=256 => Some(offset_of!(VideoFormat, first_palette_entry) as u32 + 4 * (entries + 1)),

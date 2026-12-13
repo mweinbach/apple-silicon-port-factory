@@ -1,6 +1,8 @@
 //! `ThreadMgrObj`: `ITfThreadMgr` (14) / `ITfThreadMgrEx` (16) / `ITfThreadMgr2` (17)
 //! + `ITfSource` (5) + `ITfSourceSingle` (5) + `ITfUIElementMgr` (8)
-//! + `ITfCompartmentMgr` (6) + `ITfKeystrokeMgr` (17).
+//! + `ITfCompartmentMgr` (6) + `ITfKeystrokeMgr` (17) + `ITfLangBarItemMgr` (15).
+
+mod langbar;
 
 use super::abi::*;
 use super::context::{
@@ -153,6 +155,20 @@ pub(super) struct ThreadMgrState {
     preserved_keys: HashMap<Guid, PreservedKeyEntry>,
 }
 
+impl ThreadMgrState {
+    /// A document may be shared. Prefer the focused association and never
+    /// select a window arbitrarily from a hash table of several candidates.
+    pub(super) fn associated_window(&self, document: usize, focus: usize) -> Option<usize> {
+        if self.hwnd_focus.get(&focus) == Some(&document) {
+            return Some(focus);
+        }
+        let mut matches = self.hwnd_focus.iter()
+            .filter_map(|(&hwnd, &dm)| (dm == document).then_some(hwnd));
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+}
+
 impl Default for ThreadMgrState {
     fn default() -> Self {
         Self {
@@ -182,11 +198,13 @@ pub(super) struct ThreadMgrObj {
     vtbl_ui_elem: *const ITfUIElementMgrVtbl,
     vtbl_comp_mgr: *const ITfCompartmentMgrVtbl,
     vtbl_keystroke: *const ITfKeystrokeMgrVtbl,
+    vtbl_langbar: *const langbar::Vtbl,
     refs: AtomicU32,
     tid: u32,
     state: Arc<Mutex<ThreadMgrState>>,
     sinks: Arc<Mutex<SinkTable>>,
     compartments: Mutex<CompartmentMap>,
+    langbar: Arc<Mutex<langbar::State>>,
 }
 
 static NEXT_CLIENT_ID: AtomicU32 = AtomicU32::new(1);
@@ -216,6 +234,7 @@ pub(super) fn tm_supports_iid(iid: &Guid) -> bool {
         || *iid == IID_ITFUIELEMENTMGR
         || *iid == IID_ITFCOMPARTMENTMGR
         || *iid == IID_ITFKEYSTROKEMGR
+        || *iid == IID_ITFLANGBARITEMMGR
 }
 
 pub(super) unsafe fn tm_qi_common(
@@ -245,6 +264,10 @@ pub(super) unsafe fn tm_qi_common(
             (
                 IID_ITFCOMPARTMENTMGR,
                 b.add(std::mem::offset_of!(ThreadMgrObj, vtbl_comp_mgr)) as *mut c_void,
+            ),
+            (
+                IID_ITFLANGBARITEMMGR,
+                b.add(std::mem::offset_of!(ThreadMgrObj, vtbl_langbar)) as *mut c_void,
             ),
             (
                 IID_ITFKEYSTROKEMGR,
@@ -1223,6 +1246,7 @@ static ITF_KEYSTROKE_MGR_VTBL: ITfKeystrokeMgrVtbl = ITfKeystrokeMgrVtbl {
 };
 
 fn register_thread_mgr_vtables() {
+    langbar::register();
     register_vtable_ptrs(&[
         tm_qi as *const () as usize,
         tm_add_ref as *const () as usize,
@@ -1323,11 +1347,13 @@ pub(super) unsafe fn get_or_create_thread_mgr() -> *mut ThreadMgrObj {
         vtbl_ui_elem: &ITF_UI_ELEMENT_MGR_VTBL,
         vtbl_comp_mgr: &ITF_THREAD_MGR_CM_VTBL,
         vtbl_keystroke: &ITF_KEYSTROKE_MGR_VTBL,
+        vtbl_langbar: &langbar::VTABLE,
         refs: AtomicU32::new(1),
         tid,
         state: Arc::new(Mutex::new(ThreadMgrState::default())),
         sinks: Arc::new(Mutex::new(SinkTable::default())),
         compartments: Mutex::new(CompartmentMap::default()),
+        langbar: Arc::default(),
     }));
     reg.insert(tid, ptr as usize);
     ptr

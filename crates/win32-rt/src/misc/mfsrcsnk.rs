@@ -2,6 +2,10 @@
 //! `mfsrcsnk.dll`: Media Foundation WAVE Media Sink (`MFCreateWAVEMediaSink`), AVI/WAV/MP3
 //! Byte Stream Handlers, and forwarding entry points for ASF/MP3/MPEG-4 media sinks.
 
+mod avi;
+mod wave;
+pub(crate) use avi::open_avi_stream;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,25 +19,25 @@ use crate::misc::mf::{
     MEDIASINK_RATELESS, ME_STREAM_SINK_PAUSED, ME_STREAM_SINK_STARTED, ME_STREAM_SINK_STOPPED,
 };
 use crate::misc::mfasfsrcsnk::{
-    self, CLSID_AsfByteStreamPlugin, IID_IMFByteStreamHandler, IID_IMFFinalizableMediaSink,
+    self, CLSID_AsfByteStreamPlugin, IID_IMFFinalizableMediaSink,
 };
 use crate::misc::mferror::{
-    MF_E_INVALIDINDEX, MF_E_INVALIDSTREAMNUMBER, MF_E_NOT_FOUND, MF_E_NO_CLOCK, MF_E_SHUTDOWN,
-    MF_E_STREAMSINKS_FIXED, MF_E_STREAMSINK_REMOVED, MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
+    MF_E_INVALIDINDEX, MF_E_INVALIDSTREAMNUMBER, MF_E_NO_CLOCK, MF_E_SHUTDOWN,
+    MF_E_STREAMSINKS_FIXED, MF_E_STREAMSINK_REMOVED,
 };
 use crate::misc::mfmp4srcsnk::{
     self, CLSID_MF3GPSinkClassFactory, CLSID_MFFMPEG4SinkClassFactory, CLSID_MFMP3SinkClassFactory,
     CLSID_MFMPEG4SinkClassFactory, CLSID_MPEG4ByteStreamHandlerPlugin, IID_IMFSinkClassFactory,
 };
 use crate::misc::mfplat::format_helpers::MF_MEDIA_TYPE_AUDIO;
+use crate::misc::mfplat::sink_io;
 use crate::misc::mfplat::{
-    IID_IMFMediaEventGenerator, IID_IMFMediaTypeHandler, MFCreateAsyncResult, MFCreateEventQueue,
-    MFCreateMediaType, MFCreateWaveFormatExFromMFMediaType, MFPutWorkItemEx,
-    MFASYNC_CALLBACK_QUEUE_STANDARD,
+    IID_IMFMediaEventGenerator, IID_IMFMediaTypeHandler, MFCreateEventQueue,
+    MFCreateMediaType, MFCreateWaveFormatExFromMFMediaType,
 };
 use crate::misc::ole32::CoTaskMemFree;
 use crate::types::{
-    BOOL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HRESULT,
+    BOOL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, HRESULT,
     S_FALSE, S_OK,
 };
 
@@ -52,14 +56,11 @@ pub const CLSID_WAVByteStreamPlugin: Guid = guid("42c9b9f5-16fc-47ef-af22-da05f7
 pub const CLSID_MP3ByteStreamPlugin: Guid = guid("a82e50ba-8e92-41eb-9df2-433f50ec2993");
 pub const CLSID_MFWAVESinkClassFactory: Guid = guid("36f99745-23c9-4c9c-8dd5-cc31ce964390");
 
-const MF_OBJECT_MEDIASOURCE: u32 = 0;
 const MFBYTESTREAM_IS_WRITABLE: u32 = 0x0000_0002;
 const GUID_NULL: Guid = Guid::ZERO;
 
 const SINK_SHUT_DOWN: u32 = 0x1;
-const SINK_HEADER_WRITTEN: u32 = 0x2;
-const SINK_DATA_CHUNK_STARTED: u32 = 0x4;
-const SINK_DATA_FINALIZED: u32 = 0x8;
+const SINK_CLOCK_STARTED: u32 = 0x2;
 
 static SERVER_LOCKS: AtomicU64 = AtomicU64::new(0);
 
@@ -106,64 +107,6 @@ impl Drop for OwnedCom {
     }
 }
 
-unsafe fn bs_write(bs: *mut c_void, data: &[u8]) -> HRESULT {
-    let mut written = 0u32;
-    com_call_slot(
-        bs,
-        12,
-        data.as_ptr() as u64,
-        data.len() as u64,
-        (&mut written as *mut u32) as u64,
-    )
-}
-
-unsafe fn bs_get_pos(bs: *mut c_void) -> Result<u64, HRESULT> {
-    let mut pos = 0u64;
-    let hr = com_call_slot(bs, 6, (&mut pos as *mut u64) as u64, 0, 0);
-    if hr < 0 {
-        Err(hr)
-    } else {
-        Ok(pos)
-    }
-}
-
-unsafe fn bs_set_pos(bs: *mut c_void, pos: u64) -> HRESULT {
-    com_call_slot(bs, 7, pos, 0, 0)
-}
-
-unsafe fn read_sample_bytes(sample: *mut c_void) -> Result<Vec<u8>, HRESULT> {
-    let mut buf: *mut c_void = std::ptr::null_mut();
-    let hr = com_call_slot(sample, 41, (&mut buf as *mut *mut c_void) as u64, 0, 0);
-    if hr < 0 || buf.is_null() {
-        if !buf.is_null() {
-            com_call_release(buf);
-        }
-        return Err(if hr < 0 { hr } else { E_FAIL });
-    }
-    let mut data_ptr: *mut u8 = std::ptr::null_mut();
-    let mut max_len = 0u32;
-    let mut cur_len = 0u32;
-    let lhr = com_call_slot(
-        buf,
-        3,
-        (&mut data_ptr as *mut *mut u8) as u64,
-        (&mut max_len as *mut u32) as u64,
-        (&mut cur_len as *mut u32) as u64,
-    );
-    let res = if lhr < 0 {
-        Err(lhr)
-    } else {
-        let mut out = vec![0u8; cur_len as usize];
-        if cur_len > 0 && !data_ptr.is_null() {
-            std::ptr::copy_nonoverlapping(data_ptr, out.as_mut_ptr(), cur_len as usize);
-        }
-        let _ = com_call_slot(buf, 4, 0, 0, 0);
-        Ok(out)
-    };
-    com_call_release(buf);
-    res
-}
-
 // ============================================================================
 // WAVE Media Sink (Ported from Wine 11.23 dlls/mfsrcsnk/wave.c)
 // ============================================================================
@@ -172,14 +115,11 @@ struct WaveSinkState {
     flags: u32,
     event_queue: Arc<OwnedCom>,
     stream_event_queue: Arc<OwnedCom>,
-    clock: Option<Arc<OwnedCom>>,
+    clock: sink_io::ClockSlot,
     media_type: Arc<OwnedCom>,
-    fmt_bytes: Vec<u8>, // 18-byte WAVEFORMATEX (or extended)
+    format: Arc<wave::Format>,
     bytestream: Arc<OwnedCom>,
-    riff_size_offset: u64,
-    data_size_offset: u64,
-    data_length: u32,
-    full_length: u32,
+    writer: Option<wave::Writer>,
 }
 
 #[repr(C)]
@@ -406,25 +346,11 @@ unsafe extern "win64" fn wave_sink_set_presentation_clock(
     let Some(obj) = wave_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    let new_clk = OwnedCom::retain(p_clock);
-    let old_clk = {
-        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        if (st.flags & SINK_SHUT_DOWN) != 0 {
-            drop(st);
-            drop(new_clk);
-            return MF_E_SHUTDOWN;
-        }
-        std::mem::replace(&mut st.clock, new_clk.clone())
-    };
-    let clk_sink = (this + WAVE_OFF_CLOCK) as u64;
-    if let Some(old) = old_clk {
-        let _ = com_call_slot(old.as_ptr(), 12, clk_sink, 0, 0);
-    }
-    if let Some(clk) = new_clk {
-        let _ = com_call_slot(clk.as_ptr(), 11, clk_sink, 0, 0);
-    }
-    S_OK
+    sink_io::replace_clock(&obj.state, this + WAVE_OFF_CLOCK, p_clock, |st| {
+        (st.flags & SINK_SHUT_DOWN == 0).then_some(&mut st.clock)
+    })
 }
+
 unsafe extern "win64" fn wave_sink_get_presentation_clock(
     this: usize,
     pp_clock: *mut *mut c_void,
@@ -441,12 +367,13 @@ unsafe extern "win64" fn wave_sink_get_presentation_clock(
         if (st.flags & SINK_SHUT_DOWN) != 0 {
             return MF_E_SHUTDOWN;
         }
-        st.clock.clone()
+        st.clock.current.clone()
     };
     let Some(clk) = clk else {
         return MF_E_NO_CLOCK;
     };
-    std::ptr::write_unaligned(pp_clock, clk.clone_raw());
+    com_call_add_ref(clk.as_ptr());
+    std::ptr::write_unaligned(pp_clock, clk.as_ptr());
     S_OK
 }
 unsafe extern "win64" fn wave_sink_shutdown(this: usize) -> HRESULT {
@@ -458,98 +385,20 @@ unsafe extern "win64" fn wave_sink_shutdown(this: usize) -> HRESULT {
         if (st.flags & SINK_SHUT_DOWN) != 0 {
             return MF_E_SHUTDOWN;
         }
+        if st.clock.changing || st.writer.is_none() {
+            return crate::misc::mferror::MF_E_NOTACCEPTING;
+        }
         st.flags |= SINK_SHUT_DOWN;
         (
             Arc::clone(&st.event_queue),
             Arc::clone(&st.stream_event_queue),
-            st.clock.take(),
+            st.clock.current.take(),
         )
     };
     let _ = com_call_slot(eq.as_ptr(), 9, 0, 0, 0);
     let _ = com_call_slot(seq.as_ptr(), 9, 0, 0, 0);
     if let Some(clk) = old_clk {
         let _ = com_call_slot(clk.as_ptr(), 12, (this + WAVE_OFF_CLOCK) as u64, 0, 0);
-    }
-    S_OK
-}
-
-unsafe fn wave_write_at(bs: *mut c_void, data: &[u8], offset: u64) -> HRESULT {
-    let saved_pos = match bs_get_pos(bs) {
-        Ok(p) => p,
-        Err(hr) => return hr,
-    };
-    let hr = bs_set_pos(bs, offset);
-    if hr < 0 {
-        return hr;
-    }
-    let whr = bs_write(bs, data);
-    let _ = bs_set_pos(bs, saved_pos);
-    whr
-}
-
-unsafe fn wave_ensure_header_and_data_chunk(obj: &WaveSinkObj) -> HRESULT {
-    let (need_hdr, need_data, bs, fmt_bytes) = {
-        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            (st.flags & SINK_HEADER_WRITTEN) == 0,
-            (st.flags & SINK_DATA_CHUNK_STARTED) == 0,
-            Arc::clone(&st.bytestream),
-            st.fmt_bytes.clone(),
-        )
-    };
-    let mut added_len = 0u32;
-    let mut riff_off = None;
-    let mut data_off = None;
-
-    if need_hdr {
-        // Matches Wine wave.c: "RIFF" + 4B size + "WAVE" + "JUNK"(28 zeros) + "fmt " + 4B size + fmt
-        let hr = bs_write(bs.as_ptr(), b"RIFF");
-        if hr < 0 {
-            return hr;
-        }
-        added_len += 4;
-        riff_off = Some(bs_get_pos(bs.as_ptr()).unwrap_or(4));
-        let mut hdr = Vec::with_capacity(4 + 4 + 36 + 8 + fmt_bytes.len());
-        hdr.extend_from_slice(&0u32.to_le_bytes()); // RIFF size placeholder
-        hdr.extend_from_slice(b"WAVE");
-        hdr.extend_from_slice(b"JUNK");
-        hdr.extend_from_slice(&28u32.to_le_bytes());
-        hdr.extend_from_slice(&[0u8; 28]);
-        hdr.extend_from_slice(b"fmt ");
-        hdr.extend_from_slice(&(fmt_bytes.len() as u32).to_le_bytes());
-        hdr.extend_from_slice(&fmt_bytes);
-        let hr2 = bs_write(bs.as_ptr(), &hdr);
-        if hr2 < 0 {
-            return hr2;
-        }
-        added_len += hdr.len() as u32;
-    }
-
-    if need_data {
-        let hr = bs_write(bs.as_ptr(), b"data");
-        if hr < 0 {
-            return hr;
-        }
-        added_len += 4;
-        data_off = Some(bs_get_pos(bs.as_ptr()).unwrap_or(0));
-        let hr2 = bs_write(bs.as_ptr(), &0u32.to_le_bytes());
-        if hr2 < 0 {
-            return hr2;
-        }
-        added_len += 4;
-    }
-
-    if added_len > 0 || riff_off.is_some() || data_off.is_some() {
-        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ro) = riff_off {
-            st.riff_size_offset = ro;
-            st.flags |= SINK_HEADER_WRITTEN;
-        }
-        if let Some(doff) = data_off {
-            st.data_size_offset = doff;
-            st.flags |= SINK_DATA_CHUNK_STARTED;
-        }
-        st.full_length = st.full_length.saturating_add(added_len);
     }
     S_OK
 }
@@ -562,69 +411,13 @@ unsafe extern "win64" fn wave_sink_begin_finalize(
     let Some(obj) = wave_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    let already_or_params = {
-        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        if (st.flags & SINK_SHUT_DOWN) != 0 {
-            return MF_E_SHUTDOWN;
-        }
-        if (st.flags & SINK_DATA_FINALIZED) != 0 {
-            None
-        } else {
-            st.flags |= SINK_DATA_FINALIZED;
-            Some((
-                Arc::clone(&st.bytestream),
-                (st.flags & SINK_HEADER_WRITTEN) != 0,
-                st.riff_size_offset,
-                st.data_size_offset,
-                st.full_length,
-                st.data_length,
-            ))
-        }
-    };
-    let status = match already_or_params {
-        None => E_INVALIDARG,
-        Some((bs, hdr_written, mut riff_off, mut data_off, mut full_len, data_len)) => {
-            let mut st_hr = S_OK;
-            if !hdr_written {
-                st_hr = wave_ensure_header_and_data_chunk(obj);
-                let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-                riff_off = st.riff_size_offset;
-                data_off = st.data_size_offset;
-                full_len = st.full_length;
-            }
-            if st_hr >= 0 {
-                let riff_size = full_len.saturating_sub(8);
-                st_hr = wave_write_at(bs.as_ptr(), &riff_size.to_le_bytes(), riff_off);
-                if st_hr >= 0 {
-                    st_hr = wave_write_at(bs.as_ptr(), &data_len.to_le_bytes(), data_off);
-                }
-            }
-            st_hr
-        }
-    };
-
-    if !p_callback.is_null() {
-        let mut ar: *mut c_void = std::ptr::null_mut();
-        let hr = MFCreateAsyncResult(std::ptr::null_mut(), p_callback, punk_state, &mut ar);
-        if hr < 0 {
-            return hr;
-        }
-        let _ = com_call_slot(ar, 5, status as u32 as u64, 0, 0);
-        let phr = MFPutWorkItemEx(MFASYNC_CALLBACK_QUEUE_STANDARD, ar);
-        com_call_release(ar);
-        return phr;
-    }
-    status
+    sink_io::begin_finalize(this, p_callback, punk_state, || {
+        wave::run(obj, wave::Operation::Finalize)
+    }).map_or_else(|hr| hr, |_| S_OK)
 }
 
-unsafe extern "win64" fn wave_sink_end_finalize(
-    _this: usize,
-    p_result: *mut c_void,
-) -> HRESULT {
-    if p_result.is_null() {
-        return E_INVALIDARG;
-    }
-    com_call_slot(p_result, 4, 0, 0, 0)
+unsafe extern "win64" fn wave_sink_end_finalize(this: usize, result: *mut c_void) -> HRESULT {
+    sink_io::end_finalize(this, result)
 }
 
 fn wave_sink_vtable() -> &'static [usize; 14] {
@@ -747,14 +540,30 @@ unsafe extern "win64" fn wave_clk_release(this: usize) -> u32 {
 }
 
 unsafe fn wave_queue_stream_event(obj: &WaveSinkObj, met: u32) -> HRESULT {
-    let seq = Arc::clone(&obj.state.lock().unwrap_or_else(|e| e.into_inner()).stream_event_queue);
-    com_call_slot_raw(
-        seq.as_ptr(),
-        7,
-        &[met as u64, &GUID_NULL as *const Guid as u64, S_OK as u32 as u64, 0],
-    )
-    .map(|r| r as HRESULT)
-    .unwrap_or(E_FAIL)
+    let seq = {
+        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.flags & SINK_SHUT_DOWN != 0 {
+            return MF_E_SHUTDOWN;
+        }
+        match met {
+            ME_STREAM_SINK_STARTED => st.flags |= SINK_CLOCK_STARTED,
+            ME_STREAM_SINK_PAUSED | ME_STREAM_SINK_STOPPED => st.flags &= !SINK_CLOCK_STARTED,
+            crate::misc::mf::ME_STREAM_SINK_REQUEST_SAMPLE if st.flags & SINK_CLOCK_STARTED == 0 => return S_OK,
+            _ => (),
+        }
+        st.stream_event_queue.clone()
+    };
+    let send = |kind: u32| {
+        com_call_slot_raw(seq.as_ptr(), 7,
+            &[kind as u64, &GUID_NULL as *const Guid as u64, S_OK as u64, 0])
+            .map(|r| r as HRESULT).unwrap_or(E_FAIL)
+    };
+    let hr = send(met);
+    if hr >= 0 && met == ME_STREAM_SINK_STARTED {
+        send(crate::misc::mf::ME_STREAM_SINK_REQUEST_SAMPLE)
+    } else {
+        hr
+    }
 }
 
 unsafe extern "win64" fn wave_clk_on_start(this: usize, _systime: i64, _offset: i64) -> HRESULT {
@@ -782,11 +591,12 @@ unsafe extern "win64" fn wave_clk_on_restart(this: usize, _systime: i64) -> HRES
     wave_queue_stream_event(obj, ME_STREAM_SINK_STARTED)
 }
 
-unsafe extern "win64" fn wave_clk_on_set_rate(this: usize, _systime: i64, _rate: f32) -> HRESULT {
-    if wave_from_offset(this, WAVE_OFF_CLOCK).is_none() {
-        return E_INVALIDARG;
-    }
-    E_NOTIMPL
+unsafe extern "win64" fn wave_clk_on_set_rate(this: usize, _systime: i64, rate: f32) -> HRESULT {
+    let Some(obj) = wave_from_offset(this, WAVE_OFF_CLOCK) else { return E_INVALIDARG };
+    if !rate.is_finite() { return E_INVALIDARG; }
+    // Rateless archives consume at the producer's speed. Rate changes
+    // complete synchronously without rescaling already timestamped samples.
+    wave_queue_stream_event(obj, sink_io::RATE_CHANGED)
 }
 crate::win64_bridge!(fn wave_clk_on_set_rate(usize, i64, f32) -> HRESULT);
 
@@ -936,47 +746,44 @@ unsafe extern "win64" fn wave_ss_get_media_type_handler(
     std::ptr::write_unaligned(pp_th, (this - WAVE_OFF_STREAM + WAVE_OFF_TH) as *mut c_void);
     S_OK
 }
-unsafe extern "win64" fn wave_ss_process_sample(this: usize, p_sample: *mut c_void) -> HRESULT {
-    if p_sample.is_null() {
+unsafe extern "win64" fn wave_ss_process_sample(this: usize, sample: *mut c_void) -> HRESULT {
+    if sample.is_null() {
         return E_POINTER;
     }
     let Some(obj) = wave_from_offset(this, WAVE_OFF_STREAM) else {
         return E_INVALIDARG;
     };
-    let bs = {
-        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        if (st.flags & SINK_SHUT_DOWN) != 0 {
-            return MF_E_STREAMSINK_REMOVED;
-        }
-        Arc::clone(&st.bytestream)
-    };
-    let hdr_hr = wave_ensure_header_and_data_chunk(obj);
-    if hdr_hr < 0 {
-        return hdr_hr;
+    if let Err(hr) = wave::run(obj, wave::Operation::Sample(sample)) {
+        return hr;
     }
-    let bytes = match read_sample_bytes(p_sample) {
-        Ok(b) => b,
-        Err(hr) => return hr,
-    };
-    let whr = bs_write(bs.as_ptr(), &bytes);
-    if whr >= 0 {
-        let len = bytes.len() as u32;
-        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.data_length = st.data_length.saturating_add(len);
-        st.full_length = st.full_length.saturating_add(len);
-    }
-    whr
+    wave_queue_stream_event(obj, crate::misc::mf::ME_STREAM_SINK_REQUEST_SAMPLE)
 }
+
 unsafe extern "win64" fn wave_ss_place_marker(
-    _this: usize,
-    _marker_type: u32,
-    _marker_val: *const u8,
-    _ctx_val: *const u8,
+    this: usize,
+    kind: u32,
+    _value: *const u8,
+    context: *const u8,
 ) -> HRESULT {
-    E_NOTIMPL
+    let Some(obj) = wave_from_offset(this, WAVE_OFF_STREAM) else {
+        return E_INVALIDARG;
+    };
+    if kind > 3 {
+        return E_INVALIDARG;
+    }
+    if let Err(hr) = wave::marker_ready(obj) {
+        return hr;
+    }
+    // All previously accepted samples have already been written. The event
+    // queue copies the context PROPVARIANT before returning to the writer.
+    wave_ss_queue_event(this, crate::misc::mf::ME_STREAM_SINK_MARKER, &GUID_NULL, S_OK, context)
 }
-unsafe extern "win64" fn wave_ss_flush(_this: usize) -> HRESULT {
-    E_NOTIMPL
+
+unsafe extern "win64" fn wave_ss_flush(this: usize) -> HRESULT {
+    let Some(obj) = wave_from_offset(this, WAVE_OFF_STREAM) else {
+        return E_INVALIDARG;
+    };
+    wave::run(obj, wave::Operation::Flush).map_or_else(|hr| hr, |_| S_OK)
 }
 
 fn wave_stream_vtable() -> &'static [usize; 13] {
@@ -1021,18 +828,28 @@ unsafe extern "win64" fn wave_th_release(this: usize) -> u32 {
     wave_release_base(this - WAVE_OFF_TH)
 }
 unsafe extern "win64" fn wave_th_is_supported(
-    _this: usize,
-    _in_type: *mut c_void,
-    pp_out: *mut *mut c_void,
+    this: usize,
+    media: *mut c_void,
+    closest: *mut *mut c_void,
 ) -> HRESULT {
-    if !pp_out.is_null() {
-        write_null_out(pp_out);
+    if !closest.is_null() {
+        write_null_out(closest);
     }
-    E_NOTIMPL
+    let Some(obj) = wave_from_offset(this, WAVE_OFF_TH) else {
+        return E_INVALIDARG;
+    };
+    wave::supports(obj, media).map_or_else(|hr| hr, |_| S_OK)
 }
-unsafe extern "win64" fn wave_th_get_count(_this: usize, pdw: *mut u32) -> HRESULT {
+
+unsafe extern "win64" fn wave_th_get_count(this: usize, pdw: *mut u32) -> HRESULT {
     if pdw.is_null() {
         return E_POINTER;
+    }
+    let Some(obj) = wave_from_offset(this, WAVE_OFF_TH) else {
+        return E_INVALIDARG;
+    };
+    if obj.state.lock().unwrap_or_else(|e| e.into_inner()).flags & SINK_SHUT_DOWN != 0 {
+        return MF_E_STREAMSINK_REMOVED;
     }
     std::ptr::write_unaligned(pdw, 1);
     S_OK
@@ -1051,8 +868,9 @@ unsafe extern "win64" fn wave_th_get_by_index(
     }
     wave_th_get_current(this, pp_mt)
 }
-unsafe extern "win64" fn wave_th_set_current(_this: usize, _mt: *mut c_void) -> HRESULT {
-    E_NOTIMPL
+unsafe extern "win64" fn wave_th_set_current(this: usize, mt: *mut c_void) -> HRESULT {
+    // A fixed archive stream cannot switch its WAVE format mid-file.
+    wave_th_is_supported(this, mt, std::ptr::null_mut())
 }
 unsafe extern "win64" fn wave_th_get_current(this: usize, pp_mt: *mut *mut c_void) -> HRESULT {
     if pp_mt.is_null() {
@@ -1069,8 +887,7 @@ unsafe extern "win64" fn wave_th_get_current(this: usize, pp_mt: *mut *mut c_voi
         }
         Arc::clone(&st.media_type)
     };
-    std::ptr::write_unaligned(pp_mt, mt.clone_raw());
-    S_OK
+    wave::get_type(&mt, pp_mt)
 }
 unsafe extern "win64" fn wave_th_get_major_type(this: usize, p_guid: *mut Guid) -> HRESULT {
     if p_guid.is_null() {
@@ -1115,174 +932,37 @@ enum SrcSnkKind {
     WaveSinkFactory,
 }
 
-#[repr(C)]
-struct GenericByteStreamHandlerObj {
-    vtbl: *const usize,
-    refs: AtomicU32,
-    kind: SrcSnkKind,
+unsafe fn open_audio<const MP3: bool>(stream: *mut c_void) -> Result<crate::com::ComPtr, HRESULT> {
+    crate::misc::mf::open_audio_stream(stream, MP3)
 }
 
-#[inline]
-unsafe fn gbsh_ref<'a>(this: usize) -> Option<&'a GenericByteStreamHandlerObj> {
-    if this == 0 {
-        None
-    } else {
-        Some(&*(this as *const GenericByteStreamHandlerObj))
-    }
+// The public mf.dll entry point takes REFIID, LPVOID*. It has no import
+// library. Use the same handler as CLSID_MP3ByteStreamPlugin activation.
+// https://learn.microsoft.com/windows/win32/medfound/mfcreatemp3bytestreamplugin
+pub(super) unsafe extern "win64" fn create_mp3_plugin(
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    // Resolving MP3 requires an index of the complete seekable stream.
+    create_plugin(open_audio::<true>, 0, iid, out)
 }
 
-unsafe extern "win64" fn gbsh_qi(
-    this: usize,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
+unsafe fn create_plugin(
+    open: unsafe fn(*mut c_void) -> Result<crate::com::ComPtr, HRESULT>,
+    max_probe: u64,
+    iid: *const Guid,
+    out: *mut *mut c_void,
 ) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
+    if out.is_null() { return E_POINTER; }
+    write_null_out(out);
+    if iid.is_null() { return E_POINTER; }
+    let handler = crate::misc::mf::receive_com(|slot| {
+        crate::misc::mf::source_resolver::create_handler(open, max_probe, slot)
+    });
+    match handler {
+        Ok(ptr) => com_call_qi(ptr.as_ptr(), iid, out),
+        Err(hr) => hr,
     }
-    write_null_out(ppv);
-    let Some(iid) = read_guid(riid) else {
-        return E_POINTER;
-    };
-    let Some(obj) = gbsh_ref(this) else {
-        return E_INVALIDARG;
-    };
-    if iid == IID_IUnknown || iid == IID_IMFByteStreamHandler {
-        obj.refs.fetch_add(1, Ordering::AcqRel);
-        std::ptr::write_unaligned(ppv, this as *mut c_void);
-        S_OK
-    } else {
-        E_NOINTERFACE
-    }
-}
-unsafe extern "win64" fn gbsh_add_ref(this: usize) -> u32 {
-    gbsh_ref(this).map_or(0, |o| o.refs.fetch_add(1, Ordering::AcqRel) + 1)
-}
-unsafe extern "win64" fn gbsh_release(this: usize) -> u32 {
-    let Some(obj) = gbsh_ref(this) else {
-        return 0;
-    };
-    let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
-    if prev == 1 {
-        let _ = Box::from_raw(this as *mut GenericByteStreamHandlerObj);
-        0
-    } else {
-        prev - 1
-    }
-}
-unsafe extern "win64" fn gbsh_begin_create_object(
-    this: usize,
-    p_byte_stream: *mut c_void,
-    _pwsz_url: *const u16,
-    _dw_flags: u32,
-    _p_props: *mut c_void,
-    pp_cancel_cookie: *mut *mut c_void,
-    p_callback: *mut c_void,
-    punk_state: *mut c_void,
-) -> HRESULT {
-    if !pp_cancel_cookie.is_null() {
-        write_null_out(pp_cancel_cookie);
-    }
-    let Some(obj) = gbsh_ref(this) else {
-        return E_INVALIDARG;
-    };
-    if p_byte_stream.is_null() || p_callback.is_null() {
-        return E_INVALIDARG;
-    }
-    let mut probe = [0u8; 16];
-    let mut bytes_read = 0u32;
-    let rhr = com_call_slot(
-        p_byte_stream,
-        9,
-        probe.as_mut_ptr() as u64,
-        probe.len() as u64,
-        (&mut bytes_read as *mut u32) as u64,
-    );
-    let matches_magic = rhr >= 0
-        && match obj.kind {
-            SrcSnkKind::AviHandler => {
-                bytes_read >= 12 && &probe[0..4] == b"RIFF" && &probe[8..12] == b"AVI "
-            }
-            SrcSnkKind::WavHandler => {
-                bytes_read >= 12 && &probe[0..4] == b"RIFF" && &probe[8..12] == b"WAVE"
-            }
-            SrcSnkKind::Mp3Handler => {
-                bytes_read >= 3
-                    && (&probe[0..3] == b"ID3"
-                        || (probe[0] == 0xFF && (probe[1] & 0xE0) == 0xE0))
-            }
-            SrcSnkKind::WaveSinkFactory => false,
-        };
-    let status = if matches_magic {
-        E_NOTIMPL
-    } else {
-        MF_E_UNSUPPORTED_BYTESTREAM_TYPE
-    };
-    let mut ar: *mut c_void = std::ptr::null_mut();
-    let hr = MFCreateAsyncResult(std::ptr::null_mut(), p_callback, punk_state, &mut ar);
-    if hr < 0 {
-        return hr;
-    }
-    let _ = com_call_slot(ar, 5, status as u32 as u64, 0, 0);
-    let phr = MFPutWorkItemEx(MFASYNC_CALLBACK_QUEUE_STANDARD, ar);
-    com_call_release(ar);
-    phr
-}
-unsafe extern "win64" fn gbsh_end_create_object(
-    this: usize,
-    p_result: *mut c_void,
-    p_object_type: *mut u32,
-    pp_object: *mut *mut c_void,
-) -> HRESULT {
-    if gbsh_ref(this).is_none() {
-        return E_INVALIDARG;
-    }
-    if p_result.is_null() || p_object_type.is_null() || pp_object.is_null() {
-        return E_POINTER;
-    }
-    write_null_out(pp_object);
-    std::ptr::write_unaligned(p_object_type, MF_OBJECT_MEDIASOURCE);
-    let status = com_call_slot(p_result, 4, 0, 0, 0);
-    if status < 0 {
-        return status;
-    }
-    let mut obj: *mut c_void = std::ptr::null_mut();
-    let hr = com_call_slot(p_result, 6, (&mut obj as *mut *mut c_void) as u64, 0, 0);
-    if hr < 0 {
-        return hr;
-    }
-    std::ptr::write_unaligned(pp_object, obj);
-    S_OK
-}
-unsafe extern "win64" fn gbsh_cancel(this: usize, _cookie: *mut c_void) -> HRESULT {
-    if gbsh_ref(this).is_none() {
-        return E_INVALIDARG;
-    }
-    MF_E_NOT_FOUND
-}
-unsafe extern "win64" fn gbsh_get_max_bytes(this: usize, pqw: *mut u64) -> HRESULT {
-    if pqw.is_null() {
-        return E_POINTER;
-    }
-    if gbsh_ref(this).is_none() {
-        return E_INVALIDARG;
-    }
-    std::ptr::write_unaligned(pqw, 16);
-    S_OK
-}
-
-fn gbsh_vtable() -> &'static [usize; 7] {
-    static VTBL: OnceLock<[usize; 7]> = OnceLock::new();
-    VTBL.get_or_init(|| {
-        register_vtable([
-            gbsh_qi as *const () as usize,
-            gbsh_add_ref as *const () as usize,
-            gbsh_release as *const () as usize,
-            gbsh_begin_create_object as *const () as usize,
-            gbsh_end_create_object as *const () as usize,
-            gbsh_cancel as *const () as usize,
-            gbsh_get_max_bytes as *const () as usize,
-        ])
-    })
 }
 
 // --- IClassFactory + IMFSinkClassFactory ---
@@ -1379,17 +1059,10 @@ unsafe extern "win64" fn ssf_cf_create_instance(
     };
     match obj.kind {
         SrcSnkKind::WaveSinkFactory => ssf_qi_common(this, riid, ppv),
-        handler_kind => {
-            let h = Box::new(GenericByteStreamHandlerObj {
-                vtbl: gbsh_vtable().as_ptr(),
-                refs: AtomicU32::new(1),
-                kind: handler_kind,
-            });
-            let ptr = Box::into_raw(h) as *mut c_void;
-            let hr = com_call_qi(ptr, riid, ppv);
-            com_call_release(ptr);
-            hr
-        }
+        SrcSnkKind::Mp3Handler => create_mp3_plugin(riid, ppv),
+        // A WAVE object ends by the RIFF u32 size plus its signature and length field.
+        SrcSnkKind::WavHandler => create_plugin(open_audio::<false>, u32::MAX as u64 + 8, riid, ppv),
+        SrcSnkKind::AviHandler => create_plugin(open_avi_stream, avi::MAX_SCAN, riid, ppv),
     }
 }
 unsafe extern "win64" fn ssf_cf_lock_server(_this: usize, f_lock: BOOL) -> HRESULT {
@@ -1546,43 +1219,13 @@ pub unsafe extern "win64" fn MFCreateWAVEMediaSink(
         return E_INVALIDARG;
     }
 
-    let mut wf_ptr: *mut u8 = std::ptr::null_mut();
-    let mut wf_size = 0u32;
-    let whr = MFCreateWaveFormatExFromMFMediaType(
-        p_audio_media_type,
-        &mut wf_ptr,
-        &mut wf_size,
-        0,
-    );
-    if whr < 0 || wf_ptr.is_null() || wf_size < 18 {
-        if !wf_ptr.is_null() {
-            CoTaskMemFree(wf_ptr as *mut c_void);
-        }
-        return if whr < 0 { whr } else { E_INVALIDARG };
+    if caps & 0x4 == 0 { // MFBYTESTREAM_IS_SEEKABLE
+        log::warn!("MFCreateWAVEMediaSink: RIFF size updates require seekable output");
+        return crate::misc::mferror::MF_E_BYTESTREAM_NOT_SEEKABLE;
     }
-    // Copy first 18 bytes (sizeof(WAVEFORMATEX)) as Wine does, then update derived fields.
-    let mut fmt_bytes = vec![0u8; 18];
-    std::ptr::copy_nonoverlapping(wf_ptr, fmt_bytes.as_mut_ptr(), 18);
-    CoTaskMemFree(wf_ptr as *mut c_void);
-
-    let channels = u16::from_le_bytes([fmt_bytes[2], fmt_bytes[3]]);
-    let sample_rate =
-        u32::from_le_bytes([fmt_bytes[4], fmt_bytes[5], fmt_bytes[6], fmt_bytes[7]]);
-    let bits_per_sample = u16::from_le_bytes([fmt_bytes[14], fmt_bytes[15]]);
-    let block_align = channels.saturating_mul(bits_per_sample) / 8;
-    let avg_bytes = sample_rate.saturating_mul(block_align as u32);
-    fmt_bytes[8..12].copy_from_slice(&avg_bytes.to_le_bytes());
-    fmt_bytes[12..14].copy_from_slice(&block_align.to_le_bytes());
-    fmt_bytes[16..18].copy_from_slice(&0u16.to_le_bytes()); // cbSize = 0 for base WAVEFORMATEX
-
-    let mut mt_clone: *mut c_void = std::ptr::null_mut();
-    let mhr = MFCreateMediaType(&mut mt_clone);
-    if mhr < 0 || mt_clone.is_null() {
-        return if mhr < 0 { mhr } else { E_OUTOFMEMORY };
-    }
-    let _ = com_call_slot(p_audio_media_type, 32, mt_clone as u64, 0, 0);
-    let Some(mt_owned) = OwnedCom::from_raw(mt_clone) else {
-        return E_OUTOFMEMORY;
+    let (mt_owned, format) = match wave::Format::prepare(p_audio_media_type) {
+        Ok(pair) => pair,
+        Err(hr) => return hr,
     };
 
     let Some(bs_owned) = OwnedCom::retain(p_target_byte_stream) else {
@@ -1618,14 +1261,11 @@ pub unsafe extern "win64" fn MFCreateWAVEMediaSink(
             flags: 0,
             event_queue: eq_owned,
             stream_event_queue: seq_owned,
-            clock: None,
+            clock: sink_io::ClockSlot::default(),
             media_type: mt_owned,
-            fmt_bytes,
+            format,
             bytestream: bs_owned,
-            riff_size_offset: 0,
-            data_size_offset: 0,
-            data_length: 0,
-            full_length: 0,
+            writer: Some(wave::Writer::default()),
         }),
     });
     std::ptr::write_unaligned(pp_media_sink, Box::into_raw(obj) as *mut c_void);
@@ -1733,7 +1373,11 @@ pub unsafe extern "win64" fn MFCreateASFIndexer(pp_i_indexer: *mut *mut c_void) 
 
 #[cfg(test)]
 mod tests {
+    mod archive;
+
     use super::*;
+    use crate::types::E_NOTIMPL;
+    use std::sync::atomic::{AtomicI32, AtomicUsize};
     use crate::misc::mfplat::format_helpers::{
         MF_AUDIO_FORMAT_PCM, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
         MF_MT_AUDIO_SAMPLES_PER_SECOND,
@@ -1745,6 +1389,11 @@ mod tests {
         vtbl: *const usize,
         refs: AtomicU32,
         inner: Mutex<(Vec<u8>, usize)>,
+        caps: u32,
+        limit: u32,
+        flushes: AtomicU32,
+        reenter: AtomicUsize,
+        status: AtomicI32,
     }
 
     unsafe extern "win64" fn tbs_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
@@ -1772,8 +1421,8 @@ mod tests {
             prev - 1
         }
     }
-    unsafe extern "win64" fn tbs_caps(_this: usize, pdw: *mut u32) -> HRESULT {
-        std::ptr::write_unaligned(pdw, 0x07);
+    unsafe extern "win64" fn tbs_caps(this: usize, pdw: *mut u32) -> HRESULT {
+        std::ptr::write_unaligned(pdw, (*(this as *const TestByteStream)).caps);
         S_OK
     }
     unsafe extern "win64" fn tbs_get_len(this: usize, pqw: *mut u64) -> HRESULT {
@@ -1815,7 +1464,14 @@ mod tests {
         S_OK
     }
     unsafe extern "win64" fn tbs_write(this: usize, pb: *const u8, cb: u32, pcb: *mut u32) -> HRESULT {
-        let mut g = (*(this as *const TestByteStream)).inner.lock().unwrap();
+        let stream = &*(this as *const TestByteStream);
+        let target = stream.reenter.swap(0, Ordering::AcqRel);
+        if target != 0 {
+            let hr = com_call_slot(target as *mut c_void, 12, 0, 0, 0);
+            stream.status.store(hr, Ordering::Release);
+        }
+        let cb = cb.min(stream.limit);
+        let mut g = stream.inner.lock().unwrap();
         let p = g.1;
         let end = p + cb as usize;
         if g.0.len() < end {
@@ -1832,6 +1488,10 @@ mod tests {
     }
     unsafe extern "win64" fn tbs_unimpl(_this: usize) -> HRESULT {
         E_NOTIMPL
+    }
+    unsafe extern "win64" fn tbs_flush(this: usize) -> HRESULT {
+        (*(this as *const TestByteStream)).flushes.fetch_add(1, Ordering::AcqRel);
+        S_OK
     }
     unsafe extern "win64" fn tbs_ok(_this: usize) -> HRESULT {
         S_OK
@@ -1857,7 +1517,7 @@ mod tests {
                 tbs_unimpl as *const () as usize,
                 tbs_unimpl as *const () as usize,
                 tbs_unimpl as *const () as usize,
-                tbs_ok as *const () as usize,
+                tbs_flush as *const () as usize,
                 tbs_ok as *const () as usize,
             ])
         });
@@ -1865,6 +1525,11 @@ mod tests {
             vtbl: vt.as_ptr(),
             refs: AtomicU32::new(1),
             inner: Mutex::new((Vec::new(), 0)),
+            caps: 7,
+            limit: u32::MAX,
+            flushes: AtomicU32::new(0),
+            reenter: AtomicUsize::new(0),
+            status: AtomicI32::new(0),
         }))
     }
 

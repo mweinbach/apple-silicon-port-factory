@@ -15,6 +15,7 @@ use crate::sync::{
     LeaveCriticalSection,
 };
 use crate::types::*;
+use super::msvcp140::legacy::floating::poly;
 use crate::{Export, Ptr};
 use std::ffi::{c_char, c_void};
 use std::sync::Mutex;
@@ -384,23 +385,26 @@ pub(crate) unsafe extern "win64" fn msvcm_towupper(ch: u16, _ct: *const c_void) 
     }
 }
 
+// Wine 12.0-rc2 msvcm80.spec and msvcm90.spec decorate both char
+// conversion overloads with int* state and const _Cvtvec*. The VC8/9
+// native helpers understand this version's two-DWORD locale snapshot.
 pub(crate) unsafe extern "win64" fn msvcm_mbrtowc(
     pwc: *mut u16,
     s: *const u8,
     n: usize,
     pst: *mut i32,
-    _cvt: *const c_void,
+    cvt: *const u64,
 ) -> i32 {
-    crate::ucrt::convert::mbrtowc(pwc, s, n, pst as *mut u32) as i32
+    super::msvcp140::codecvt::legacy::mbrtowc_100(pwc, s, n, pst.cast(), cvt)
 }
 
 pub(crate) unsafe extern "win64" fn msvcm_wcrtomb(
     s: *mut u8,
     wc: u16,
     pst: *mut i32,
-    _cvt: *const c_void,
+    cvt: *const u64,
 ) -> i32 {
-    crate::ucrt::convert::wcrtomb(s, wc, pst as *mut u32) as i32
+    super::msvcp140::codecvt::legacy::wcrtomb_100(s, wc, pst.cast(), cvt)
 }
 
 pub(crate) unsafe extern "win64" fn msvcm_stolx(
@@ -668,6 +672,15 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "?_uncaught_exception_m@std@@YA_NXZ", ptr: Ptr(__uncaught_exception as *const ()) },
     Export { name: "?_beginthread@@YA_KP6MXPEAX@ZI0@Z", ptr: Ptr(crate::ucrt::runtime::_beginthread as *const ()) },
     Export { name: "?_beginthreadex@@YA_KPEAXIP6MI0@Z0IPEAI@Z", ptr: Ptr(crate::ucrt::runtime::_beginthreadex as *const ()) },
+
+    // Binary floating-point decomposition and polynomial evaluation
+    Export { name: "?_Dnorm@@YAFPEAG@Z", ptr: Ptr(super::msvcp140::legacy::floating::dnorm as *const ()) },
+    Export { name: "?_FDnorm@@YAFPEAG@Z", ptr: Ptr(super::msvcp140::legacy::floating::fdnorm as *const ()) },
+    Export { name: "?_Dunscale@@YAFPEAFPEAN@Z", ptr: Ptr(super::msvcp140::legacy::floating::dunscale as *const ()) },
+    Export { name: "?_FDunscale@@YAFPEAFPEAM@Z", ptr: Ptr(super::msvcp140::legacy::floating::fdunscale as *const ()) },
+    Export { name: "?_LDunscale@@YAFPEAFPEAO@Z", ptr: Ptr(super::msvcp140::legacy::floating::dunscale as *const ()) },
+    Export { name: "?_Poly@@YANNPEBNH@Z", ptr: Ptr(crate::bridge_entry!(poly)) },
+    Export { name: "?_LPoly@@YAOOPEBOH@Z", ptr: Ptr(crate::bridge_entry!(poly)) },
 ];
 
 #[cfg(test)]
@@ -678,6 +691,64 @@ mod tests {
 
     unsafe extern "win64" fn test_once_fn() {
         ONCE_HITS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn mixed_mode_converters_use_vc8_vc9_page_and_integer_state() {
+        type Decode = unsafe extern "win64" fn(*mut u16, *const u8, usize, *mut i32, *const u64) -> i32;
+        type Encode = unsafe extern "win64" fn(*mut u8, u16, *mut i32, *const u64) -> i32;
+        use crate::ucrt::errno;
+
+        unsafe {
+            let saved = errno::get();
+            for dll in ["msvcm80.dll", "msvcm90.dll"] {
+                let mut words = [u64::MAX; 3];
+                let buf = words.as_mut_ptr().cast::<u8>();
+                let cvt = buf.add(1).cast::<u64>();
+                let state = buf.add(11).cast::<i32>();
+                let wide = buf.add(17).cast::<u16>();
+                cvt.write_unaligned((932u64 << 32) | 0x0411);
+                for name in [
+                    "?_Mbrtowc@@YAHPEAGPEBD_KPEAHPEBU_Cvtvec@@@Z",
+                    "?_Mbrtowc@@YAHPEA_WPEBD_KPEAHPEBU_Cvtvec@@@Z",
+                ] {
+                    let decode: Decode = std::mem::transmute(crate::lookup(dll, name).unwrap());
+                    let src = [0x82, 0xa0, 0x81, 0x20];
+                    state.write_unaligned(0);
+                    wide.write_unaligned(0xffff);
+                    assert_eq!(decode(wide, src.as_ptr(), 1, state, cvt), -2);
+                    assert_eq!(state.read_unaligned(), 0x82);
+                    assert_eq!(wide.read_unaligned(), 0xffff);
+                    assert_eq!(decode(wide, src.as_ptr().add(1), 1, state, cvt), 2);
+                    assert_eq!(state.read_unaligned(), 0);
+                    assert_eq!(wide.read_unaligned(), 0x3042);
+                    assert_eq!(decode(wide, src.as_ptr().add(2), 2, state, cvt), -1);
+                    assert_eq!(errno::get(), errno::EILSEQ);
+                    assert_eq!(wide.read_unaligned(), 0x3042);
+                }
+                for name in [
+                    "?_Wcrtomb@@YAHPEADGPEAHPEBU_Cvtvec@@@Z",
+                    "?_Wcrtomb@@YAHPEAD_WPEAHPEBU_Cvtvec@@@Z",
+                    "?__Wcrtomb_lk@@YAHPEAD_WPEAHPEBU_Cvtvec@@@Z",
+                ] {
+                    let encode: Encode = std::mem::transmute(crate::lookup(dll, name).unwrap());
+                    let mut output = [0xcc; 5];
+                    state.write_unaligned(0x33445566);
+                    cvt.write_unaligned((932u64 << 32) | 0x0411);
+                    assert_eq!(encode(output.as_mut_ptr(), 0x3042, state, cvt), 2);
+                    assert_eq!(output, [0x82, 0xa0, 0xcc, 0xcc, 0xcc]);
+                    cvt.write_unaligned(0);
+                    assert_eq!(encode(output.as_mut_ptr(), 0x3042, state, cvt), -1);
+                    assert_eq!(errno::get(), errno::EILSEQ);
+                    assert_eq!(output, [0x82, 0xa0, 0xcc, 0xcc, 0xcc]);
+                    assert_eq!(state.read_unaligned(), 0x33445566);
+                }
+                for i in [0, 9, 10, 15, 16, 19] {
+                    assert_eq!(buf.add(i).read(), 0xff);
+                }
+            }
+            errno::set(saved);
+        }
     }
 
     #[test]

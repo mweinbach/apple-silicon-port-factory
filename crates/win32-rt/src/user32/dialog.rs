@@ -13,11 +13,20 @@ use crate::kernel32::process::MulDiv;
 use crate::misc::gdi32;
 use super::input;
 use super::message::{self, send_message, DispatchMessageA, DispatchMessageW, GetMessageW, PostQuitMessage, SendMessageA, SendMessageW, TranslateMessage};
-use super::window::{self, CreateWindowExW, DestroyWindow, EnableWindow, GetWindowLongPtrW, GetWindowTextA, GetWindowTextW, SetWindowLongPtrW, SetWindowTextA, SetWindowTextW, ShowWindow, SW_HIDE, SW_SHOWNORMAL};
+use super::window::{self, CreateWindowExW, DestroyWindow, EnableWindow, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowTextA, SetWindowTextW, ShowWindow, SW_HIDE, SW_SHOWNORMAL};
 use super::*;
 use crate::types::*;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+
+mod aliases;
+pub(super) use aliases::{call_proc_alias, is_proc_alias, proc_alias, proc_slot, unwrap_proc_alias};
+mod directory;
+pub(super) use directory::{removed_directory_input, retain_directory_input, take_directory_input};
+mod encoding;
+mod navigation;
+
+pub(super) use encoding::{dispatch_ansi, dispatch_wide_to_ansi};
 
 pub const DWLP_MSGRESULT: i32 = 0;
 pub const DWLP_DLGPROC: i32 = 8;
@@ -29,6 +38,7 @@ const RT_DIALOG: usize = 5;
 
 #[allow(dead_code)]
 const DS_FIXEDSYS: u32 = 0x0000_0008;
+const DS_NOFAILCREATE: u32 = 0x0000_0010;
 const DS_SETFONT: u32 = 0x0000_0040;
 #[allow(dead_code)]
 const DS_SHELLFONT: u32 = DS_SETFONT | DS_FIXEDSYS;
@@ -59,6 +69,9 @@ const MAX_TEMPLATE_STR_LEN: usize = 4096;
 
 #[derive(Debug)]
 struct DialogState {
+    proc_ansi: bool,
+    cleanup: Option<fn(usize)>,
+    unicode: Option<bool>,
     ended: bool,
     result: isize,
     def_id: u16,
@@ -71,10 +84,33 @@ fn dialogs() -> &'static Mutex<HashMap<usize, DialogState>> {
     D.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Clean up dialog metadata when an HWND is freed.
+/// The predefined dialog class has a per-window A/W procedure. Custom
+/// classes keep the encoding chosen at class registration.
+pub(super) fn unicode(hwnd: usize) -> Option<bool> {
+    dialogs().lock().unwrap_or_else(|e| e.into_inner()).get(&hwnd).and_then(|d| d.unicode)
+}
+
+/// A modeless common dialog may be subclassed by its caller. Keep one
+/// native teardown hook independent of the guest-mutable DWLP_DLGPROC.
+pub(crate) fn set_dialog_cleanup(hwnd: usize, cleanup: fn(usize)) -> bool {
+    let mut map = dialogs().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(dialog) = map.get_mut(&hwnd) else { return false };
+    if dialog.cleanup.is_some() { return false; }
+    dialog.cleanup = Some(cleanup);
+    true
+}
+
+/// Clean up dialog metadata when an HWND is freed. Removing the record
+/// first makes WM_NCDESTROY and the final window teardown idempotent.
 pub(crate) fn forget_dialog(hwnd: usize) {
+    aliases::forget(hwnd);
+    directory::forget(hwnd);
     let dialog = dialogs().lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd);
-    if let Some(dialog) = dialog.filter(|d| d.font != 0) {
+    let Some(dialog) = dialog else { return };
+    if let Some(cleanup) = dialog.cleanup {
+        cleanup(hwnd);
+    }
+    if dialog.font != 0 {
         unsafe { gdi32::DeleteObject(dialog.font); }
     }
 }
@@ -124,20 +160,38 @@ struct ParsedTemplate {
 pub(super) struct TemplateCursor {
     base: *const u8,
     off: usize,
-    limit: Option<usize>,
+    limit: usize,
+    checked: usize,
 }
 
 impl TemplateCursor {
     pub(super) fn new(base: *const u8, limit: Option<usize>) -> Self {
-        Self { base, off: 0, limit }
+        let mut limit = limit.unwrap_or(usize::MAX);
+        if limit != 0 && unsafe { guest::valid(base as usize, 1, false) } {
+            if let Some(size) = unsafe { crate::heap::size(base.cast_mut().cast()) } {
+                limit = limit.min(size);
+            }
+        } else {
+            limit = 0;
+        }
+        Self { base, off: 0, limit, checked: 0 }
     }
 
-    fn check(&self, need: usize) -> Result<(), ()> {
+    fn check(&mut self, need: usize) -> Result<(), ()> {
         let end = self.off.checked_add(need).ok_or(())?;
-        if let Some(lim) = self.limit {
-            if end > lim {
+        if end > self.limit {
+            return Err(());
+        }
+        if end > self.checked {
+            // Indirect templates have no caller-supplied length. Validate the
+            // actual pages before reading, including odd WORD/DWORD crossings.
+            let addr = (self.base as usize).checked_add(self.checked).ok_or(())?;
+            let page = 4096 - (addr & 4095);
+            let length = (end - self.checked).max(page).min(self.limit - self.checked);
+            if addr.checked_add(length).is_none() || !unsafe { guest::valid(addr, length, false) } {
                 return Err(());
             }
+            self.checked += length;
         }
         Ok(())
     }
@@ -174,14 +228,8 @@ impl TemplateCursor {
     }
 
     pub(super) fn align_dword(&mut self) -> Result<(), ()> {
-        let aligned = (self.off + 3) & !3;
-        if let Some(lim) = self.limit {
-            if aligned > lim {
-                return Err(());
-            }
-        }
-        self.off = aligned;
-        Ok(())
+        let aligned = self.off.checked_add(3).ok_or(())? & !3;
+        self.skip(aligned - self.off)
     }
 
     pub(super) unsafe fn read_wide_z(&mut self) -> Result<Vec<u16>, ()> {
@@ -355,7 +403,12 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
             (None, true) => return Err(()),
         };
 
-        let (_ititle_ord, ititle) = cur.read_sz_or_ord()?;
+        let (ititle_ord, mut ititle) = cur.read_sz_or_ord()?;
+        // A resource caption reaches a Unicode control as the two-word
+        // ordinal marker followed by NUL (Wine dialog.c, DIALOG_CreateControls).
+        if let Some(id) = ititle_ord.filter(|id| *id != 0) {
+            ititle.extend([0xffff, id]);
+        }
 
         let extra_count = cur.read_u16()? as usize;
         let payload_len = if extra_count == 0 {
@@ -410,7 +463,7 @@ unsafe fn parse_dialog_template(ptr: *const u8, limit: Option<usize>) -> Result<
     })
 }
 
-unsafe fn dialog_font_units(font: usize) -> Option<(i32, i32)> {
+pub(super) unsafe fn dialog_font_units(font: usize) -> Option<(i32, i32)> {
     let dc = gdi32::CreateCompatibleDC(0);
     if dc == 0 { return None; }
     let old = if font != 0 { gdi32::SelectObject(dc, font) } else { 0 };
@@ -489,28 +542,36 @@ unsafe fn first_focusable_control(hdlg: usize) -> usize {
         .unwrap_or(0)
 }
 
-unsafe fn def_dlg_proc_impl(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+/// Validate a four-argument DLGPROC before dispatch. Callers still need to
+/// ensure execution on the dialog owner thread, away from AppKit callbacks.
+pub(crate) fn valid_dialog_proc(proc: usize) -> bool {
+    if let Some(target) = resolve_typed_wndproc(proc) {
+        // A default dialog procedure stored as its own DLGPROC would
+        // immediately recurse through this very slot.
+        let ptr = target as *const ();
+        return ptr != DefDlgProcW as *const () && ptr != DefDlgProcA as *const ();
+    }
+    crate::has_guest_dispatcher() && is_validated_guest_wndproc_target(proc)
+}
+
+unsafe fn def_dlg_proc_impl(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, ansi: bool) -> LRESULT {
     let h = hdlg as usize;
     if !window::exists(h) {
         return 0;
     }
 
-    let dlgproc = GetWindowLongPtrW(hdlg, DWLP_DLGPROC) as usize;
+    let dlgproc = aliases::raw_proc(h);
     // Clear DWLP_MSGRESULT before invoking the dialog procedure (Win32 contract).
     let _ = SetWindowLongPtrW(hdlg, DWLP_MSGRESULT, 0);
 
     if dlgproc != 0 {
-        let handled = crate::call_guest8(
-            dlgproc,
-            h as u64,
-            msg as u64,
-            wparam as u64,
-            lparam as u64,
-            0,
-            0,
-            0,
-            0,
-        ) as isize;
+        // DWLP_DLGPROC is guest-writable and can change after creation.
+        // Use the same typed-host or validated guest bridge as WNDPROC.
+        if !valid_dialog_proc(dlgproc) || !misc::can_invoke_guest_hooks_on_this_thread() {
+            set_error(e::INVALID_PARAMETER);
+            return 0;
+        }
+        let handled = dispatch_wndproc(dlgproc, hdlg, msg, wparam, lparam);
         if handled != 0 {
             if returns_direct_result(msg) {
                 return handled;
@@ -543,36 +604,14 @@ unsafe fn def_dlg_proc_impl(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             forget_dialog(h);
             DefWindowProcW(hdlg, msg, wparam, lparam)
         }
-        DM_GETDEFID => {
-            let def_id = dialogs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&h)
-                .map(|s| s.def_id)
-                .unwrap_or(0);
-            if def_id != 0 {
-                ((DC_HASDEFID << 16) | def_id as usize) as LRESULT
-            } else {
-                0
-            }
-        }
+        DM_GETDEFID => navigation::default_id(h),
         DM_SETDEFID => {
-            if let Some(st) = dialogs().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&h) {
-                st.def_id = (wparam & 0xFFFF) as u16;
-            }
+            navigation::set_default_id(h, wparam as u16);
             1
         }
         wm::NEXTDLGCTL => {
-            let target = if (lparam & 0xFFFF) != 0 {
-                wparam
-            } else {
-                let prev = (wparam != 0) as BOOL;
-                GetNextDlgTabItem(hdlg, input::GetFocus(), prev) as usize
-            };
-            if target != 0 && window::exists(target) {
-                input::set_focus(target);
-            }
-            1
+            navigation::next_control(h, wparam, lparam);
+            0
         }
         wm::SETFOCUS => {
             let ctrl = first_focusable_control(h);
@@ -581,22 +620,33 @@ unsafe fn def_dlg_proc_impl(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             0
         }
+        _ if ansi => encoding::default_ansi(hdlg, msg, wparam, lparam),
         _ => DefWindowProcW(hdlg, msg, wparam, lparam),
     }
 }
 
 pub unsafe extern "win64" fn DefDlgProcW(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    def_dlg_proc_impl(hdlg, msg, wparam, lparam)
+    def_dlg_proc_impl(hdlg, msg, wparam, lparam, false)
 }
 
 pub unsafe extern "win64" fn DefDlgProcA(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        wm::SETTEXT if lparam != 0 => {
-            let w = crate::strings::to_wide_z(&crate::strings::from_ansi(lparam as *const u8));
-            def_dlg_proc_impl(hdlg, msg, wparam, w.as_ptr() as LPARAM)
-        }
-        _ => def_dlg_proc_impl(hdlg, msg, wparam, lparam),
-    }
+    // A direct DefDlgProcA passes the caller's original pointer to the
+    // DLGPROC. Conversion for a wide sender belongs at the dispatch boundary.
+    def_dlg_proc_impl(hdlg, msg, wparam, lparam, true)
+}
+
+/// Create a modeless dialog from an already loaded RT_DIALOG resource.
+/// The template parser is bounded by the resource size even when the next
+/// resource is mapped into the same page.
+pub(crate) unsafe fn create_modeless_dialog(
+    hinstance: HINSTANCE,
+    tmpl_ptr: *const u8,
+    tmpl_limit: usize,
+    hwnd_parent: HWND,
+    dlg_proc: usize,
+    init_param: LPARAM,
+) -> HWND {
+    create_dialog_indirect_internal(hinstance, tmpl_ptr, Some(tmpl_limit), hwnd_parent, dlg_proc, init_param, false, false)
 }
 
 unsafe fn create_dialog_indirect_internal(
@@ -607,12 +657,17 @@ unsafe fn create_dialog_indirect_internal(
     dlg_proc: usize,
     init_param: LPARAM,
     modal: bool,
+    ansi: bool,
 ) -> HWND {
     let Ok(tmpl) = parse_dialog_template(tmpl_ptr, tmpl_limit) else {
         set_error(e::INVALID_DATA);
         return std::ptr::null_mut();
     };
 
+    if dlg_proc != 0 && !valid_dialog_proc(dlg_proc) {
+        set_error(e::INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
     let want_visible = (tmpl.style & ws::VISIBLE) != 0;
     let create_style = tmpl.style & !ws::VISIBLE;
 
@@ -679,17 +734,25 @@ unsafe fn create_dialog_indirect_internal(
     if tmpl.help_id != 0 { window::SetWindowContextHelpId(hdlg, tmpl.help_id); }
 
     let h = hdlg as usize;
+    let mut unicode = None;
     // Ensure at least DLGWINDOWEXTRA bytes even for custom dialog classes.
     if let Some(w) = window::get(h) {
         let mut d = w.data();
         if d.extra.len() < DLGWINDOWEXTRA as usize {
             d.extra.resize(DLGWINDOWEXTRA as usize, 0);
         }
+        if w.class.atom == class::ATOM_DIALOG && d.wndproc == WNDPROC_HANDLE_DEF_DLG_W {
+            unicode = Some(!ansi);
+            if ansi { d.wndproc = WNDPROC_HANDLE_DEF_DLG_A; }
+        }
     }
 
     dialogs().lock().unwrap_or_else(|e| e.into_inner()).insert(
         h,
         DialogState {
+            proc_ansi: ansi,
+            cleanup: None,
+            unicode,
             ended: false,
             result: 0,
             def_id: 0,
@@ -699,7 +762,11 @@ unsafe fn create_dialog_indirect_internal(
     );
 
     if dlg_proc != 0 {
-        SetWindowLongPtrW(hdlg, DWLP_DLGPROC, dlg_proc as isize);
+        if ansi {
+            window::SetWindowLongPtrA(hdlg, DWLP_DLGPROC, dlg_proc as isize);
+        } else {
+            SetWindowLongPtrW(hdlg, DWLP_DLGPROC, dlg_proc as isize);
+        }
     }
 
     if font != 0 { send_message(h, wm::SETFONT, font, 0); }
@@ -746,8 +813,20 @@ unsafe fn create_dialog_indirect_internal(
             hinstance,
             item.extra_ptr as LPVOID,
         );
+        if !window::exists(h) {
+            // A child creation callback can destroy its parent.
+            return std::ptr::null_mut();
+        }
         if child.is_null() {
             log::warn!("dialog {h:#x}: failed to create child control id={}", item.id);
+            if tmpl.style & DS_NOFAILCREATE == 0 {
+                // Wine dialog.c DIALOG_CreateControls32 rolls back before
+                // WM_INITDIALOG. Normal destruction releases previous children,
+                // the dialog font, and any attached menu or procedure aliases.
+                DestroyWindow(hdlg);
+                set_error(0);
+                return std::ptr::null_mut();
+            }
         } else {
             if item.help_id != 0 { window::SetWindowContextHelpId(child, item.help_id); }
             if font != 0 { send_message(child as usize, wm::SETFONT, font, 0); }
@@ -838,13 +917,14 @@ unsafe fn find_dialog_resource_a(hinstance: HINSTANCE, tmpl_name: LPCSTR) -> Opt
     Some((ptr, sz))
 }
 
-unsafe fn run_modal_dialog(
+pub(super) unsafe fn run_modal_dialog(
     hinstance: HINSTANCE,
     tmpl_ptr: *const u8,
     tmpl_limit: Option<usize>,
     hwnd_parent: HWND,
     dlg_proc: usize,
     init_param: LPARAM,
+    ansi: bool,
 ) -> isize {
     let owner_h = hwnd_parent as usize;
     let disabled_owner = if owner_h != 0 && window::exists(owner_h) {
@@ -862,6 +942,7 @@ unsafe fn run_modal_dialog(
         dlg_proc,
         init_param,
         true,
+        ansi,
     );
     if hdlg.is_null() {
         if disabled_owner && window::exists(owner_h) {
@@ -931,7 +1012,7 @@ pub unsafe extern "win64" fn CreateDialogIndirectParamW(
     lp_dialog_func: usize,
     lparam_init: LPARAM,
 ) -> HWND {
-    create_dialog_indirect_internal(hinstance, lp_template, None, hwnd_parent, lp_dialog_func, lparam_init, false)
+    create_dialog_indirect_internal(hinstance, lp_template, None, hwnd_parent, lp_dialog_func, lparam_init, false, false)
 }
 
 pub unsafe extern "win64" fn CreateDialogIndirectParamA(
@@ -941,7 +1022,25 @@ pub unsafe extern "win64" fn CreateDialogIndirectParamA(
     lp_dialog_func: usize,
     lparam_init: LPARAM,
 ) -> HWND {
-    create_dialog_indirect_internal(hinstance, lp_template, None, hwnd_parent, lp_dialog_func, lparam_init, false)
+    create_dialog_indirect_internal(hinstance, lp_template, None, hwnd_parent, lp_dialog_func, lparam_init, false, true)
+}
+
+// Wine 12.0-rc2 dlls/user32/dialog.c (Alexandre Julliard, 1993, 1994,
+// 1996, LGPL-2.1-or-later). A zero flag selects W, all other values select
+// A. In both cases the in-memory dialog template uses UTF-16 strings.
+pub unsafe extern "win64" fn CreateDialogIndirectParamAorW(
+    instance: HINSTANCE,
+    template: *const u8,
+    owner: HWND,
+    proc: usize,
+    param: LPARAM,
+    flags: u32,
+) -> HWND {
+    if flags == 0 {
+        CreateDialogIndirectParamW(instance, template, owner, proc, param)
+    } else {
+        CreateDialogIndirectParamA(instance, template, owner, proc, param)
+    }
 }
 
 pub unsafe extern "win64" fn CreateDialogParamW(
@@ -954,7 +1053,7 @@ pub unsafe extern "win64" fn CreateDialogParamW(
     let Some((ptr, sz)) = find_dialog_resource_w(hinstance, lp_template_name) else {
         return std::ptr::null_mut();
     };
-    create_dialog_indirect_internal(hinstance, ptr, Some(sz), hwnd_parent, lp_dialog_func, dw_init_param, false)
+    create_modeless_dialog(hinstance, ptr, sz, hwnd_parent, lp_dialog_func, dw_init_param)
 }
 
 pub unsafe extern "win64" fn CreateDialogParamA(
@@ -967,7 +1066,7 @@ pub unsafe extern "win64" fn CreateDialogParamA(
     let Some((ptr, sz)) = find_dialog_resource_a(hinstance, lp_template_name) else {
         return std::ptr::null_mut();
     };
-    create_dialog_indirect_internal(hinstance, ptr, Some(sz), hwnd_parent, lp_dialog_func, dw_init_param, false)
+    create_dialog_indirect_internal(hinstance, ptr, Some(sz), hwnd_parent, lp_dialog_func, dw_init_param, false, true)
 }
 
 pub unsafe extern "win64" fn DialogBoxIndirectParamW(
@@ -977,7 +1076,7 @@ pub unsafe extern "win64" fn DialogBoxIndirectParamW(
     lp_dialog_func: usize,
     dw_init_param: LPARAM,
 ) -> isize {
-    run_modal_dialog(hinstance, h_dialog_template, None, hwnd_parent, lp_dialog_func, dw_init_param)
+    run_modal_dialog(hinstance, h_dialog_template, None, hwnd_parent, lp_dialog_func, dw_init_param, false)
 }
 
 pub unsafe extern "win64" fn DialogBoxIndirectParamA(
@@ -987,7 +1086,22 @@ pub unsafe extern "win64" fn DialogBoxIndirectParamA(
     lp_dialog_func: usize,
     dw_init_param: LPARAM,
 ) -> isize {
-    run_modal_dialog(hinstance, h_dialog_template, None, hwnd_parent, lp_dialog_func, dw_init_param)
+    run_modal_dialog(hinstance, h_dialog_template, None, hwnd_parent, lp_dialog_func, dw_init_param, true)
+}
+
+pub unsafe extern "win64" fn DialogBoxIndirectParamAorW(
+    instance: HINSTANCE,
+    template: *const u8,
+    owner: HWND,
+    proc: usize,
+    param: LPARAM,
+    flags: u32,
+) -> isize {
+    if flags == 0 {
+        DialogBoxIndirectParamW(instance, template, owner, proc, param)
+    } else {
+        DialogBoxIndirectParamA(instance, template, owner, proc, param)
+    }
 }
 
 pub unsafe extern "win64" fn DialogBoxParamW(
@@ -1000,7 +1114,7 @@ pub unsafe extern "win64" fn DialogBoxParamW(
     let Some((ptr, sz)) = find_dialog_resource_w(hinstance, lp_template_name) else {
         return -1;
     };
-    run_modal_dialog(hinstance, ptr, Some(sz), hwnd_parent, lp_dialog_func, dw_init_param)
+    run_modal_dialog(hinstance, ptr, Some(sz), hwnd_parent, lp_dialog_func, dw_init_param, false)
 }
 
 pub unsafe extern "win64" fn DialogBoxParamA(
@@ -1013,7 +1127,7 @@ pub unsafe extern "win64" fn DialogBoxParamA(
     let Some((ptr, sz)) = find_dialog_resource_a(hinstance, lp_template_name) else {
         return -1;
     };
-    run_modal_dialog(hinstance, ptr, Some(sz), hwnd_parent, lp_dialog_func, dw_init_param)
+    run_modal_dialog(hinstance, ptr, Some(sz), hwnd_parent, lp_dialog_func, dw_init_param, true)
 }
 
 pub unsafe extern "win64" fn EndDialog(hdlg: HWND, n_result: isize) -> BOOL {
@@ -1093,12 +1207,12 @@ pub unsafe extern "win64" fn GetDlgItemTextW(hdlg: HWND, id: i32, buf: LPWSTR, c
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
-    let item = GetDlgItem(hdlg, id);
-    if item.is_null() {
-        buf.write_unaligned(0);
+    if !guest::valid(buf as usize, cch_max as usize * 2, true) {
+        set_error(e::NOACCESS);
         return 0;
     }
-    GetWindowTextW(item, buf, cch_max).max(0) as u32
+    buf.write_unaligned(0);
+    SendDlgItemMessageW(hdlg, id, wm::GETTEXT, cch_max as WPARAM, buf as LPARAM) as u32
 }
 
 pub unsafe extern "win64" fn GetDlgItemTextA(hdlg: HWND, id: i32, buf: LPSTR, cch_max: i32) -> u32 {
@@ -1106,12 +1220,12 @@ pub unsafe extern "win64" fn GetDlgItemTextA(hdlg: HWND, id: i32, buf: LPSTR, cc
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
-    let item = GetDlgItem(hdlg, id);
-    if item.is_null() {
-        buf.write_unaligned(0);
+    if !guest::valid(buf as usize, cch_max as usize, true) {
+        set_error(e::NOACCESS);
         return 0;
     }
-    GetWindowTextA(item, buf, cch_max).max(0) as u32
+    buf.write_unaligned(0);
+    SendDlgItemMessageA(hdlg, id, wm::GETTEXT, cch_max as WPARAM, buf as LPARAM) as u32
 }
 
 pub unsafe extern "win64" fn SetDlgItemInt(hdlg: HWND, id: i32, value: u32, signed: BOOL) -> BOOL {
@@ -1124,40 +1238,52 @@ pub unsafe extern "win64" fn SetDlgItemInt(hdlg: HWND, id: i32, value: u32, sign
     SetDlgItemTextW(hdlg, id, w.as_ptr())
 }
 
+// Wine dlls/user32/dialog.c uses strtol/strtoul on a 30-byte buffer.
+// Parse the decimal prefix with the guest's 32-bit LONG limits, including
+// unsigned negation and a successful zero distinct from conversion failure.
+fn item_integer(bytes: &[u8], signed: bool) -> Option<u32> {
+    let mut start = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
+    let negative = bytes[start] == b'-';
+    if negative || bytes[start] == b'+' { start += 1; }
+    let digits = bytes[start..].iter().take_while(|b| b.is_ascii_digit());
+    let mut value = 0u32;
+    let mut any = false;
+    for &digit in digits {
+        any = true;
+        value = value.checked_mul(10)?.checked_add(u32::from(digit - b'0'))?;
+    }
+    if !any || (signed && value > i32::MAX as u32 + u32::from(negative)) {
+        return None;
+    }
+    Some(if negative { value.wrapping_neg() } else { value })
+}
+
 pub unsafe extern "win64" fn GetDlgItemInt(
     hdlg: HWND,
     id: i32,
     translated: *mut BOOL,
     signed: BOOL,
 ) -> u32 {
+    let writable = || guest::valid(translated as usize, std::mem::size_of::<BOOL>(), true);
     if !translated.is_null() {
+        if !writable() {
+            set_error(e::NOACCESS);
+            return 0;
+        }
         translated.write_unaligned(FALSE);
     }
-    let item = GetDlgItem(hdlg, id);
-    if item.is_null() {
-        return 0;
-    }
-    let mut buf = [0u16; 64];
-    let n = GetWindowTextW(item, buf.as_mut_ptr(), buf.len() as i32);
-    if n <= 0 {
-        return 0;
-    }
-    let s = String::from_utf16_lossy(&buf[..n as usize]);
-    let trimmed = s.trim();
-    if signed != 0 {
-        if let Ok(v) = trimmed.parse::<i32>() {
-            if !translated.is_null() {
-                translated.write_unaligned(TRUE);
-            }
-            return v as u32;
+    let mut buf = [0u8; 30];
+    let count = GetDlgItemTextA(hdlg, id, buf.as_mut_ptr(), buf.len() as i32) as usize;
+    let Some(value) = item_integer(&buf[..count.min(buf.len() - 1)], signed != 0) else { return 0 };
+    // WM_GETTEXT can reenter the caller and invalidate its output buffer.
+    if !translated.is_null() {
+        if !writable() {
+            set_error(e::NOACCESS);
+            return 0;
         }
-    } else if let Ok(v) = trimmed.parse::<u32>() {
-        if !translated.is_null() {
-            translated.write_unaligned(TRUE);
-        }
-        return v;
+        translated.write_unaligned(TRUE);
     }
-    0
+    value
 }
 
 pub unsafe extern "win64" fn SendDlgItemMessageW(
@@ -1186,6 +1312,50 @@ pub unsafe extern "win64" fn SendDlgItemMessageA(
         return 0;
     }
     SendMessageA(item, msg, wparam, lparam)
+}
+
+pub unsafe extern "win64" fn DlgDirListW(
+    hdlg: HWND, spec: LPWSTR, list: i32, label: i32, flags: u32,
+) -> BOOL {
+    directory::list(hdlg, spec.cast(), list, label, flags, false, true)
+}
+
+pub unsafe extern "win64" fn DlgDirListA(
+    hdlg: HWND, spec: LPSTR, list: i32, label: i32, flags: u32,
+) -> BOOL {
+    directory::list(hdlg, spec, list, label, flags, false, false)
+}
+
+pub unsafe extern "win64" fn DlgDirListComboBoxW(
+    hdlg: HWND, spec: LPWSTR, combo: i32, label: i32, flags: u32,
+) -> BOOL {
+    directory::list(hdlg, spec.cast(), combo, label, flags, true, true)
+}
+
+pub unsafe extern "win64" fn DlgDirListComboBoxA(
+    hdlg: HWND, spec: LPSTR, combo: i32, label: i32, flags: u32,
+) -> BOOL {
+    directory::list(hdlg, spec, combo, label, flags, true, false)
+}
+
+pub unsafe extern "win64" fn DlgDirSelectExW(hdlg: HWND, out: LPWSTR, cap: i32, list: i32) -> BOOL {
+    directory::select(hdlg, out.cast(), cap, list, false, true)
+}
+
+pub unsafe extern "win64" fn DlgDirSelectExA(hdlg: HWND, out: LPSTR, cap: i32, list: i32) -> BOOL {
+    directory::select(hdlg, out, cap, list, false, false)
+}
+
+pub unsafe extern "win64" fn DlgDirSelectComboBoxExW(
+    hdlg: HWND, out: LPWSTR, cap: i32, combo: i32,
+) -> BOOL {
+    directory::select(hdlg, out.cast(), cap, combo, true, true)
+}
+
+pub unsafe extern "win64" fn DlgDirSelectComboBoxExA(
+    hdlg: HWND, out: LPSTR, cap: i32, combo: i32,
+) -> BOOL {
+    directory::select(hdlg, out, cap, combo, true, false)
 }
 
 pub unsafe extern "win64" fn CheckDlgButton(hdlg: HWND, id_button: i32, u_check: u32) -> BOOL {
@@ -1334,6 +1504,10 @@ unsafe fn is_dialog_message_impl(hdlg: HWND, lp_msg: *mut MSG, unicode: bool) ->
     if !window::exists(h) || lp_msg.is_null() {
         return FALSE;
     }
+    if !guest::valid(lp_msg as usize, std::mem::size_of::<MSG>(), false) {
+        set_error(e::NOACCESS);
+        return FALSE;
+    }
     let msg = lp_msg.read_unaligned();
     if msg.hwnd != h && !window::is_child_of(msg.hwnd, h) {
         return FALSE;
@@ -1451,6 +1625,12 @@ unsafe fn is_dialog_message_impl(hdlg: HWND, lp_msg: *mut MSG, unicode: bool) ->
         }
     }
 
+    if matches!(msg.message, wm::CHAR | wm::SYSCHAR) && navigation::accelerator(h, &msg, lp_msg) {
+        return TRUE;
+    }
+    // A control may have re-entered or freed the original MSG while
+    // answering WM_GETDLGCODE. Dispatch from our validated snapshot.
+    let lp_msg = &msg as *const MSG;
     TranslateMessage(lp_msg);
     if unicode {
         DispatchMessageW(lp_msg);
@@ -1694,6 +1874,136 @@ mod tests {
     }
 
     #[test]
+    fn dialog_proc_opposite_encoding_tokens_convert_restore_and_expire() {
+        use message::{CallWindowProcA, CallWindowProcW};
+        use window::{GetWindowLongPtrA, IsWindowUnicode, SetWindowLongPtrA};
+        unsafe extern "win64" fn wide(_: HWND, msg: u32, _: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == wm::SETTEXT && lp != 0 {
+                return (lp as *const u16).read_unaligned() as LRESULT;
+            }
+            0
+        }
+        unsafe extern "win64" fn narrow(_: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == wm::SETTEXT && lp != 0 {
+                return (lp as *const u16).read_unaligned() as LRESULT;
+            }
+            if msg == wm::GETTEXT && wp >= 5 && lp != 0 {
+                crate::strings::write_ansi_buf("💾", lp as LPSTR, wp);
+                return 4;
+            }
+            0
+        }
+        let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::active());
+        std::thread::spawn(|| unsafe {
+            let tmpl = build_std_template();
+            let null = std::ptr::null_mut();
+            let w = register_typed_host_wndproc(wide);
+            let a = register_typed_host_wndproc(narrow);
+            let h = CreateDialogIndirectParamW(null, tmpl.as_ptr(), null, w, 0);
+            assert!(!h.is_null());
+            assert_eq!(GetWindowLongPtrW(h, DWLP_DLGPROC), w as isize);
+            let wa = GetWindowLongPtrA(h, DWLP_DLGPROC) as usize;
+            assert!(is_proc_alias(wa));
+            assert_eq!(GetWindowLongPtrA(h, DWLP_DLGPROC) as usize, wa);
+            assert_eq!(CallWindowProcA(wa, h, wm::SETTEXT, 0, c"AB".as_ptr() as LPARAM), 0x41);
+            assert_eq!(SetWindowLongPtrA(h, DWLP_DLGPROC, a as isize) as usize, wa);
+            assert_eq!(IsWindowUnicode(h), TRUE);
+            assert_eq!(GetWindowLongPtrA(h, DWLP_DLGPROC), a as isize);
+            let aw = GetWindowLongPtrW(h, DWLP_DLGPROC) as usize;
+            assert!(is_proc_alias(aw));
+            assert_ne!(aw, wa);
+            let input = crate::strings::to_wide_z("AB");
+            assert_eq!(CallWindowProcW(aw, h, wm::SETTEXT, 0, input.as_ptr() as LPARAM), 0x4241);
+            let mut out = [0xccu8; 8];
+            let ptr = out.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(CallWindowProcW(aw, h, wm::GETTEXT, 3, ptr as LPARAM), 2);
+            assert_eq!(crate::strings::from_wide(ptr), "💾");
+            assert_eq!((out[0], out[7]), (0xcc, 0xcc));
+            // A token is scoped to the originating HWND, and cannot be
+            // installed as an ordinary WNDPROC or reused after teardown.
+            let item = GetDlgItem(h, 101);
+            assert_eq!(CallWindowProcW(aw, item, wm::SETTEXT, 0, input.as_ptr() as LPARAM), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            assert_eq!(SetWindowLongPtrW(h, window::GWLP_WNDPROC, aw as isize), 0);
+            assert_eq!(SetWindowLongPtrW(h, DWLP_DLGPROC, -2), 0);
+            assert_eq!(GetWindowLongPtrA(h, DWLP_DLGPROC), a as isize);
+            assert_eq!(SetWindowLongPtrA(h, DWLP_DLGPROC, wa as isize), a as isize);
+            assert_eq!(GetWindowLongPtrW(h, DWLP_DLGPROC), w as isize);
+            assert_eq!(DestroyWindow(h), TRUE);
+            assert_eq!(CallWindowProcA(wa, h, wm::SETTEXT, 0, c"AB".as_ptr() as LPARAM), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            assert_eq!(CallWindowProcA(usize::MAX - 1, h, wm::SETTEXT, 0, 1), 0);
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn modeless_cleanup_runs_once_after_dlgproc_replacement() {
+        static CLEANED: AtomicUsize = AtomicUsize::new(0);
+        fn cleanup(hwnd: usize) {
+            // The callback must be outside the dialog map lock.
+            assert!(unicode(hwnd).is_none());
+            assert_eq!(CLEANED.swap(hwnd, Ordering::SeqCst), 0);
+        }
+        let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::active());
+        std::thread::spawn(|| unsafe {
+            CLEANED.store(0, Ordering::SeqCst);
+            let tmpl = build_std_template();
+            let hdlg = CreateDialogIndirectParamW(
+                std::ptr::null_mut(), tmpl.as_ptr(), std::ptr::null_mut(),
+                register_typed_host_wndproc(modeless_dlg_proc), 0x4242,
+            );
+            assert!(!hdlg.is_null());
+            let hwnd = hdlg as usize;
+            assert!(set_dialog_cleanup(hwnd, cleanup));
+            assert!(!set_dialog_cleanup(hwnd, cleanup));
+            SetWindowLongPtrW(hdlg, DWLP_DLGPROC, 0);
+            assert_eq!(DestroyWindow(hdlg), TRUE);
+            forget_dialog(hwnd);
+            assert_eq!(CLEANED.load(Ordering::SeqCst), hwnd);
+            assert!(!set_dialog_cleanup(hwnd, cleanup));
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn dialog_item_decimal_prefix_limits_and_unaligned_status() {
+        let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::active());
+        std::thread::spawn(|| unsafe {
+            let tmpl = build_std_template();
+            let h = CreateDialogIndirectParamW(
+                std::ptr::null_mut(), tmpl.as_ptr(), std::ptr::null_mut(), 0, 0,
+            );
+            assert!(!h.is_null());
+            let mut status = [0xa5u8; 6];
+            let ok = status.as_mut_ptr().add(1).cast::<BOOL>();
+            for (text, signed, expected, success) in [
+                ("  -2147483648rest", TRUE, 0x8000_0000u32, TRUE),
+                ("2147483648", TRUE, 0, FALSE),
+                ("-2147483649", TRUE, 0, FALSE),
+                ("+42 px", TRUE, 42, TRUE),
+                ("+0", TRUE, 0, TRUE),
+                ("-1", FALSE, u32::MAX, TRUE),
+                ("4294967296", FALSE, 0, FALSE),
+                ("--2", FALSE, 0, FALSE),
+            ] {
+                assert_ne!(SetDlgItemTextW(h, 101, crate::strings::to_wide_z(text).as_ptr()), FALSE);
+                assert_eq!(GetDlgItemInt(h, 101, ok, signed), expected, "{text}");
+                assert_eq!(ok.read_unaligned(), success, "{text}");
+                assert_eq!((status[0], status[5]), (0xa5, 0xa5));
+            }
+            assert_eq!(GetDlgItemInt(h, 101, 1 as *mut BOOL, TRUE), 0);
+            assert_eq!(crate::teb::last_error(), e::NOACCESS);
+            assert_eq!(GetDlgItemTextW(h, -1, 1 as LPWSTR, 3), 0);
+            assert_eq!(crate::teb::last_error(), e::NOACCESS);
+            assert_eq!(GetDlgItemTextA(h, -1, 1 as LPSTR, 3), 0);
+            assert_eq!(crate::teb::last_error(), e::NOACCESS);
+            assert_eq!(DestroyWindow(h), TRUE);
+        }).join().unwrap();
+    }
+
+    #[test]
     fn modeless_std_template_controls_items_and_dwlp_msgresult() {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!crate::macos::active(), "unit tests must stay headless");
@@ -1707,7 +2017,7 @@ mod tests {
                 std::ptr::null_mut(),
                 tmpl.as_ptr(),
                 std::ptr::null_mut(),
-                modeless_dlg_proc as *const () as usize,
+                register_typed_host_wndproc(modeless_dlg_proc),
                 0x4242,
             );
             assert!(!hdlg.is_null());
@@ -1716,7 +2026,7 @@ mod tests {
 
             // Dialog title parsed from template.
             let mut title_buf = [0u16; 32];
-            let tlen = GetWindowTextW(hdlg, title_buf.as_mut_ptr(), 32);
+            let tlen = window::GetWindowTextW(hdlg, title_buf.as_mut_ptr(), 32);
             assert_eq!(String::from_utf16_lossy(&title_buf[..tlen as usize]), "Modeless Test");
 
             // Child controls exist with expected IDs and initial text.
@@ -1825,7 +2135,7 @@ mod tests {
                 std::ptr::null_mut(),
                 tmpl.as_ptr(),
                 owner,
-                modal_dlg_proc as *const () as usize,
+                register_typed_host_wndproc(modal_dlg_proc),
                 0x9876,
             );
             assert_eq!(res, 777);
@@ -1842,6 +2152,102 @@ mod tests {
     }
 
     #[test]
+    fn dialog_encoding_is_per_window_and_direct_procedures_preserve_arguments() {
+        static TEXT_POINTER: AtomicUsize = AtomicUsize::new(0);
+        static FIRST_WORD: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "win64" fn observe(_: HWND, msg: u32, _: WPARAM, lp: LPARAM) -> isize {
+            if msg == wm::SETTEXT && lp != 0 {
+                TEXT_POINTER.store(lp as usize, Ordering::SeqCst);
+                FIRST_WORD.store((lp as *const u16).read_unaligned() as usize, Ordering::SeqCst);
+            }
+            0
+        }
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::active());
+        std::thread::spawn(|| unsafe {
+            let data = build_std_template();
+            let null = std::ptr::null_mut();
+            let proc = register_typed_host_wndproc(observe);
+            let a = CreateDialogIndirectParamAorW(null, data.as_ptr(), null, proc, 0, 2);
+            let w = CreateDialogIndirectParamAorW(null, data.as_ptr(), null, proc, 0, 0);
+            assert!(!a.is_null() && !w.is_null());
+            assert_eq!(window::IsWindowUnicode(a), FALSE);
+            assert_eq!(window::IsWindowUnicode(w), TRUE);
+            assert_eq!(GetWindowLongPtrW(a, window::GWLP_WNDPROC) as usize, WNDPROC_HANDLE_DEF_DLG_A);
+            assert_eq!(GetWindowLongPtrW(w, window::GWLP_WNDPROC) as usize, WNDPROC_HANDLE_DEF_DLG_W);
+            let text = crate::strings::to_wide_z("ABé");
+            let ansi = "ABé\0".as_ptr() as LPARAM;
+            let wide = text.as_ptr() as LPARAM;
+            for (dlg, first) in [(a, 0x4241), (w, 0x0041)] {
+                assert_eq!(SendMessageW(dlg, wm::SETTEXT, 0, wide), 1);
+                assert_eq!(FIRST_WORD.load(Ordering::SeqCst), first);
+                assert_eq!(SendMessageA(dlg, wm::SETTEXT, 0, ansi), 1);
+                assert_eq!(FIRST_WORD.load(Ordering::SeqCst), first);
+                assert_eq!(DefDlgProcW(dlg, wm::SETTEXT, 0, wide), 1);
+                assert_eq!(TEXT_POINTER.load(Ordering::SeqCst), wide as usize);
+                assert_eq!(DefDlgProcA(dlg, wm::SETTEXT, 0, ansi), 1);
+                assert_eq!(TEXT_POINTER.load(Ordering::SeqCst), ansi as usize);
+                let mut out = [0xccu8; 17];
+                let p = out.as_mut_ptr().add(1);
+                assert_eq!(SendMessageW(dlg, wm::GETTEXT, 7, p as LPARAM), 3);
+                assert_eq!(&out[..10], b"\xccA\0B\0\xe9\0\0\0\xcc");
+                out.fill(0xcc);
+                assert_eq!(DefDlgProcA(dlg, wm::GETTEXT, 7, p as LPARAM), 4);
+                assert_eq!(&out[1..6], "ABé\0".as_bytes());
+                assert_eq!(out[6], 0xcc);
+                assert_eq!(DestroyWindow(dlg), TRUE);
+            }
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn indirect_a_or_w_preserves_pointer_sized_init_and_modal_results() {
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::active(), "unit tests must stay headless");
+        std::thread::spawn(|| unsafe {
+            unsafe extern "win64" fn end_on_init(h: HWND, msg: u32, _: WPARAM, p: LPARAM) -> isize {
+                if msg == wm::INITDIALOG {
+                    EndDialog(h, p);
+                    return 1;
+                }
+                0
+            }
+
+            let mut data = vec![0xff];
+            data.extend(build_std_template());
+            let template = data.as_ptr().add(1);
+            let null = std::ptr::null_mut();
+            let init: LPARAM = 0x1122_3344_8765_4321;
+            for flags in [0, 2] {
+                let h = CreateDialogIndirectParamAorW(
+                    null, template, null, register_typed_host_wndproc(modeless_dlg_proc), init, flags,
+                );
+                assert!(!h.is_null());
+                assert!(!GetDlgItem(h, 101).is_null());
+                assert_eq!(INIT_PARAM_SEEN.load(Ordering::SeqCst), init);
+                assert_eq!(DestroyWindow(h), TRUE);
+
+                assert_eq!(DialogBoxIndirectParamAorW(
+                    null, template, null, register_typed_host_wndproc(end_on_init), init, flags,
+                ), init);
+                assert!(CreateDialogIndirectParamAorW(
+                    null, std::ptr::null(), null, 0, 0, flags,
+                ).is_null());
+                assert_eq!(DialogBoxIndirectParamAorW(
+                    null, std::ptr::null(), null, 0, 0, flags,
+                ), -1);
+                assert_eq!(crate::teb::last_error(), e::INVALID_DATA);
+            }
+            for (name, function) in [
+                ("CreateDialogIndirectParamAorW", CreateDialogIndirectParamAorW as *const ()),
+                ("DialogBoxIndirectParamAorW", DialogBoxIndirectParamAorW as *const ()),
+            ] {
+                assert!(super::super::EXPORTS.iter().any(|e| e.name == name && e.ptr.0 == function));
+            }
+        }).join().unwrap();
+    }
+
+    #[test]
     fn malformed_templates_and_missing_resources_return_honest_errors() {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         std::thread::spawn(|| unsafe {
@@ -1855,6 +2261,36 @@ mod tests {
             );
             assert!(h_null.is_null());
             assert_eq!(crate::teb::last_error(), e::INVALID_DATA);
+
+            for ptr in [1usize, usize::MAX - 1] {
+                assert!(CreateDialogIndirectParamAorW(
+                    std::ptr::null_mut(), ptr as *const u8, std::ptr::null_mut(), 0, 0, 0,
+                ).is_null());
+                assert_eq!(crate::teb::last_error(), e::INVALID_DATA);
+            }
+            let short = crate::heap::alloc(7, true).cast::<u8>();
+            assert!(!short.is_null());
+            assert!(CreateDialogIndirectParamW(
+                std::ptr::null_mut(), short, std::ptr::null_mut(), 0, 0,
+            ).is_null());
+            assert_eq!(crate::teb::last_error(), e::INVALID_DATA);
+            assert!(crate::heap::free(short.cast()));
+
+            let template = build_std_template();
+            let raw = modeless_dlg_proc as *const () as usize;
+            assert!(CreateDialogIndirectParamAorW(
+                std::ptr::null_mut(), template.as_ptr(), std::ptr::null_mut(), raw, 0, 1,
+            ).is_null());
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            let h = CreateDialogIndirectParamW(
+                std::ptr::null_mut(), template.as_ptr(), std::ptr::null_mut(), 0, 0,
+            );
+            assert!(!h.is_null());
+            SetWindowLongPtrW(h, DWLP_DLGPROC, raw as isize);
+            assert_eq!(DefDlgProcW(h, wm::USER, 0, 0), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            SetWindowLongPtrW(h, DWLP_DLGPROC, 0);
+            assert_eq!(DestroyWindow(h), TRUE);
 
             // Corrupt DLGTEMPLATEEX (signature=0xFFFF with bad dlgVer=2).
             let bad_ex = [2u8, 0, 0xFF, 0xFF, 0, 0, 0, 0];
@@ -1944,8 +2380,7 @@ mod tests {
         assert!(!crate::macos::active(), "unit tests must stay headless");
         std::thread::spawn(|| unsafe {
             let ctrl_proc_handle = super::super::register_typed_host_wndproc(dlgcode_test_ctrl_proc);
-            let dlg_proc_va = dlgcode_test_dlg_proc as *const () as usize;
-            crate::register_native_va(dlg_proc_va as u64, dlg_proc_va);
+            let dlg_proc_va = register_typed_host_wndproc(dlgcode_test_dlg_proc);
 
             let tmpl = build_std_template();
             let hdlg = CreateDialogIndirectParamW(
@@ -2146,6 +2581,74 @@ mod tests {
     }
 
     #[test]
+    fn missing_child_rolls_back_unless_dialog_allows_partial_creation() {
+        static INITIALIZED: AtomicUsize = AtomicUsize::new(0);
+        static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "win64" fn observe(hwnd: HWND, msg: u32, _: WPARAM, _: LPARAM) -> LRESULT {
+            match msg {
+                wm::INITDIALOG => INITIALIZED.store(hwnd as usize, Ordering::SeqCst),
+                wm::DESTROY => DESTROYED.store(hwnd as usize, Ordering::SeqCst),
+                _ => {}
+            }
+            0
+        }
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::active());
+        std::thread::spawn(|| unsafe {
+            let mut b = build_std_header(ws::POPUP, 3, "Creation");
+            push_std_item(&mut b, 91, None, "First", 0, &[]);
+            push_std_item(&mut b, 92, Some("UnregisteredDialogChildProbe"), "Absent", 0, &[]);
+            push_std_item(&mut b, 93, None, "Last", 0, &[]);
+            let proc = super::super::register_typed_host_wndproc(observe);
+            let create = |bytes: &[u8]| create_modeless_dialog(
+                std::ptr::null_mut(), bytes.as_ptr(), bytes.len(), std::ptr::null_mut(), proc, 0,
+            );
+            INITIALIZED.store(0, Ordering::SeqCst);
+            DESTROYED.store(0, Ordering::SeqCst);
+            assert!(create(&b).is_null());
+            assert_eq!(INITIALIZED.load(Ordering::SeqCst), 0);
+            let old = DESTROYED.load(Ordering::SeqCst);
+            assert_ne!(old, 0);
+            assert!(!window::exists(old));
+            assert!(!dialogs().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&old));
+            b[..4].copy_from_slice(&(ws::POPUP | DS_NOFAILCREATE).to_le_bytes());
+            let dlg = create(&b);
+            assert!(!dlg.is_null());
+            assert_eq!(INITIALIZED.load(Ordering::SeqCst), dlg as usize);
+            assert!(!GetDlgItem(dlg, 91).is_null());
+            assert!(GetDlgItem(dlg, 92).is_null());
+            assert!(!GetDlgItem(dlg, 93).is_null());
+            assert_eq!(DestroyWindow(dlg), TRUE);
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn dialog_ordinal_icon_caption_loads_a_real_shared_static_resource() {
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::active());
+        std::thread::spawn(|| unsafe {
+            let mut b = build_std_header(ws::POPUP, 1, "Icon");
+            align4(&mut b);
+            push_u32(&mut b, ws::CHILD | controls::SS_ICON);
+            push_u32(&mut b, 0);
+            for word in [4, 4, 16, 16, 77, 0xffff, 0x82, 0xffff, 32513, 0] {
+                push_u16(&mut b, word);
+            }
+            let dlg = create_modeless_dialog(std::ptr::null_mut(), b.as_ptr(), b.len(), std::ptr::null_mut(), 0, 0);
+            assert!(!dlg.is_null());
+            let control = GetDlgItem(dlg, 77);
+            assert!(!control.is_null());
+            let icon = send_message(control as usize, wm::STM_GETICON, 0, 0) as usize;
+            assert_ne!(icon, 0);
+            let (width, height) = cursor::icon_dimensions(icon).unwrap();
+            assert_eq!(window::client_size(control as usize), Some((width as i32, height as i32)));
+            assert_eq!(send_message(control as usize, wm::STM_GETIMAGE, 2, 0) as usize, icon);
+            assert_eq!(DestroyWindow(dlg), TRUE);
+            assert_eq!(cursor::icon_dimensions(icon), Some((width, height)));
+        }).join().unwrap();
+    }
+
+    #[test]
     fn dialog_template_ds_fixedsys_without_ds_setfont_has_no_font_block() {
         unsafe {
             // 1. Standard zero-control template with DS_FIXEDSYS alone (no DS_SETFONT).
@@ -2219,7 +2722,7 @@ mod tests {
         lparam: LPARAM,
     ) -> LRESULT {
         if msg == wm::CREATE && lparam != 0 {
-            let cs = &*(lparam as *const window::CREATESTRUCT);
+            let cs = (lparam as *const window::CREATESTRUCT).read_unaligned();
             CREATE_PARAM_PTR.store(cs.create_params, Ordering::SeqCst);
             if cs.create_params != 0 {
                 let v = (cs.create_params as *const u32).read_unaligned();
@@ -2560,8 +3063,7 @@ mod tests {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!crate::macos::active(), "unit tests must stay headless");
         std::thread::spawn(|| unsafe {
-            let dlg_proc_va = vis_focus_dlg_proc as *const () as usize;
-            crate::register_native_va(dlg_proc_va as u64, dlg_proc_va);
+            let dlg_proc_va = register_typed_host_wndproc(vis_focus_dlg_proc);
 
             let make_tab_msg = |hwnd: HWND| MSG {
                 hwnd: hwnd as usize,
@@ -2763,12 +3265,68 @@ mod tests {
     }
 
     #[test]
+    fn dialog_mnemonics_select_edit_text_click_buttons_and_preserve_logical_default() {
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::active());
+        std::thread::spawn(|| unsafe {
+            let mut template = build_std_header(ws::POPUP | ws::CAPTION, 5, "Navigation");
+            let child = ws::CHILD | ws::VISIBLE;
+            let tab = child | ws::TABSTOP;
+            let notify = 0x4000; // BS_NOTIFY must survive BM_SETSTYLE.
+            push_std_ctrl(&mut template, 700, 0x0082, child, "&&Prefix &Name");
+            push_std_ctrl(&mut template, 701, 0x0081, tab, "Value");
+            push_std_ctrl(&mut template, 1, 0x0080, tab | notify | BS_DEFPUSHBUTTON, "&Save");
+            push_std_ctrl(&mut template, 2, 0x0080, tab, "E&xit");
+            push_std_ctrl(&mut template, 3, 0x0080, tab | ws::DISABLED, "&Disabled");
+            let dlg = CreateDialogIndirectParamW(
+                std::ptr::null_mut(), template.as_ptr(), std::ptr::null_mut(),
+                register_typed_host_wndproc(close_and_enter_dlg_proc), 0,
+            );
+            assert!(!dlg.is_null());
+            let edit = GetDlgItem(dlg, 701);
+            let save = GetDlgItem(dlg, 1);
+            let exit = GetDlgItem(dlg, 2);
+            let code = |h| SendMessageW(h, wm::GETDLGCODE, 0, 0);
+            let key = |h: HWND, message, ch: u8| {
+                let mut msg = MSG { hwnd: h as usize, message, wparam: ch as usize, ..MSG::default() };
+                IsDialogMessageW(dlg, &mut msg)
+            };
+            assert_eq!(SendMessageW(dlg, wm::NEXTDLGCTL, exit as usize, 1), 0);
+            assert_eq!(input::GetFocus(), exit);
+            assert_ne!(code(exit) & DLGC_DEFPUSHBUTTON, 0);
+            assert_ne!(code(save) & DLGC_UNDEFPUSHBUTTON, 0);
+            assert_ne!(window::GetWindowLongW(save, -16) as u32 & notify, 0);
+            assert_eq!(SendMessageW(dlg, DM_GETDEFID, 0, 0), make_long(1, DC_HASDEFID as i32));
+            assert_eq!(key(exit, wm::SYSCHAR, b'p'), TRUE);
+            assert_eq!(input::GetFocus(), exit);
+            assert_eq!(key(exit, wm::SYSCHAR, b'n'), TRUE);
+            assert_eq!(input::GetFocus(), edit);
+            assert_eq!(SendMessageW(edit, wm::EM_GETSEL, 0, 0), make_long(0, 5));
+            assert_ne!(code(save) & DLGC_DEFPUSHBUTTON, 0);
+            assert_eq!(key(edit, wm::CHAR, b's'), TRUE);
+            assert_eq!(window::internal_text(edit as usize).unwrap(), [b's' as u16]);
+            CLOSE_TEST_CMD_COUNT.store(0, Ordering::SeqCst);
+            assert_eq!(key(edit, wm::SYSCHAR, b'd'), TRUE);
+            assert_eq!(CLOSE_TEST_CMD_COUNT.load(Ordering::SeqCst), 0);
+            assert_eq!(key(edit, wm::SYSCHAR, b'S'), TRUE);
+            assert_eq!(CLOSE_TEST_CMD_WPARAM.load(Ordering::SeqCst), 1);
+            assert_eq!(CLOSE_TEST_CMD_LPARAM.load(Ordering::SeqCst), save as LPARAM);
+            assert_eq!(SendMessageW(dlg, DM_SETDEFID, 2, 0), 1);
+            assert_ne!(code(exit) & DLGC_DEFPUSHBUTTON, 0);
+            assert_ne!(code(save) & DLGC_UNDEFPUSHBUTTON, 0);
+            assert_eq!(SendMessageW(dlg, DM_GETDEFID, 0, 0), make_long(2, DC_HASDEFID as i32));
+            assert_eq!(IsDialogMessageW(dlg, 1usize as *mut MSG), FALSE);
+            assert_eq!(crate::teb::last_error(), e::NOACCESS);
+            assert_eq!(DestroyWindow(dlg), TRUE);
+        }).join().unwrap();
+    }
+
+    #[test]
     fn dialog_wm_close_posts_cancellable_idcancel_and_respects_disabled_or_handled_close() {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!crate::macos::active(), "unit tests must stay headless");
         std::thread::spawn(|| unsafe {
-            let dlg_proc_va = close_and_enter_dlg_proc as *const () as usize;
-            crate::register_native_va(dlg_proc_va as u64, dlg_proc_va);
+            let dlg_proc_va = register_typed_host_wndproc(close_and_enter_dlg_proc);
 
             let mut tmpl = build_std_header(ws::POPUP | ws::CAPTION | ws::SYSMENU, 2, "CloseTest");
             push_std_ctrl(&mut tmpl, IDOK as u16, 0x0080, ws::CHILD | ws::VISIBLE | ws::TABSTOP | BS_DEFPUSHBUTTON, "OK");
@@ -2858,8 +3416,7 @@ mod tests {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!crate::macos::active(), "unit tests must stay headless");
         std::thread::spawn(|| unsafe {
-            let dlg_proc_va = close_and_enter_dlg_proc as *const () as usize;
-            crate::register_native_va(dlg_proc_va as u64, dlg_proc_va);
+            let dlg_proc_va = register_typed_host_wndproc(close_and_enter_dlg_proc);
 
             let mut tmpl = build_std_header(ws::POPUP | ws::CAPTION, 6, "EnterFocusTest");
             push_std_ctrl(&mut tmpl, 601, 0x0081, ws::CHILD | ws::VISIBLE | ws::TABSTOP, "Edit");

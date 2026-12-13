@@ -1,7 +1,10 @@
-//! `mf.dll`: Microsoft Media Foundation pipeline objects (topology, sample grabber sink,
-//! presentation clock, and media session).
+//! Microsoft Media Foundation pipeline objects in `mf.dll`.
 //!
-//! Provides real ref-counted COM implementations building on [`crate::misc::mfplat`]:
+//! The factories build on [`crate::misc::mfplat`] and expose the following COM interfaces.
+//! - `MFCreateSourceResolver` handles local files, byte streams and registered handlers.
+//! - Aggregate and sequencer sources share presentation and stream descriptors.
+//! - Transcode topologies connect registered encoders to typed media sinks.
+//! - The standard quality manager handles timing and quality events from clocked pipelines.
 //! - `MFCreateSampleCopierMFT` (synchronous video sample and metadata copier)
 //! - `MFCreateTopologyNode` (`IMFTopologyNode` inheriting `IMFAttributes`)
 //! - `MFCreateTopology` (`IMFTopology` inheriting `IMFAttributes` + `IMFCollection`)
@@ -10,28 +13,74 @@
 //! - `MFCreateMediaSession` (`IMFMediaSession` inheriting `IMFMediaEventGenerator` +
 //!   `IMFPresentationClock` + `IMFGetService`)
 
+mod aggregate;
+mod asf_activation;
+mod asf_index;
+mod asf_selector;
+mod audio_renderer;
+pub(crate) mod compressed_audio;
 mod media_helpers;
+mod proxy;
+mod quality;
 mod sample_copier;
 mod sample_grabber;
+mod sequencer;
 mod session;
 pub mod source_reader;
+pub(crate) mod source_resolver;
 mod topo_loader;
 mod topology;
+mod transcode;
+mod transcode_sink;
+mod transcode_topology;
 mod video_renderer;
+mod wave_source;
+mod wm_encoder;
+
+pub(crate) use transcode::writer_encoder;
+pub(crate) use wave_source::{open_indexed_stream, open_mp4_stream, IndexedSample, IndexedStream};
 
 use std::ffi::c_void;
 
-use crate::com::{guid, Guid};
+use crate::com::{guid, ComPtr, Guid};
 use crate::types::{BOOL, HRESULT};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+pub use aggregate::MFCreateAggregateSource;
+// @exports MFCreateAggregateSource
+pub use asf_activation::{MFCreateASFMediaSinkActivate, MFCreateASFStreamingMediaSinkActivate};
+// @exports MFCreateASFMediaSinkActivate MFCreateASFStreamingMediaSinkActivate
+pub use asf_index::MFCreateASFIndexerByteStream;
+// @exports MFCreateASFIndexerByteStream
+pub use asf_selector::MFCreateASFStreamSelector;
+// @exports MFCreateASFStreamSelector
+pub use audio_renderer::{MFCreateAudioRenderer, MFCreateAudioRendererActivate};
+// @exports MFCreateAudioRenderer MFCreateAudioRendererActivate
+
+// The Windows SDK exposes these factories through mf.dll. Keep the exact
+// entry points used by the split sink DLLs (mfidl.h and wmcontainer.h).
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "MFCreate3GPMediaSink", ptr: crate::Ptr(super::mfmp4srcsnk::MFCreate3GPMediaSink as *const ()) },
+    crate::Export { name: "MFCreateASFContentInfo", ptr: crate::Ptr(super::mfasfsrcsnk::MFCreateASFContentInfo as *const ()) },
+    crate::Export { name: "MFCreateASFIndexer", ptr: crate::Ptr(super::mfasfsrcsnk::MFCreateASFIndexer as *const ()) },
+    crate::Export { name: "MFCreateASFMediaSink", ptr: crate::Ptr(super::mfasfsrcsnk::MFCreateASFMediaSink as *const ()) },
+    crate::Export { name: "MFCreateASFStreamingMediaSink", ptr: crate::Ptr(super::mfasfsrcsnk::MFCreateASFStreamingMediaSink as *const ()) },
+    crate::Export { name: "MFCreateASFMultiplexer", ptr: crate::Ptr(super::mfasfsrcsnk::MFCreateASFMultiplexer as *const ()) },
+    crate::Export { name: "MFCreateASFProfile", ptr: crate::Ptr(super::mfasfsrcsnk::MFCreateASFProfile as *const ()) },
+    crate::Export { name: "MFCreateASFProfileFromPresentationDescriptor", ptr: crate::Ptr(super::mfasfsrcsnk::MFCreateASFProfileFromPresentationDescriptor as *const ()) },
+    crate::Export { name: "MFCreateASFSplitter", ptr: crate::Ptr(super::mfasfsrcsnk::MFCreateASFSplitter as *const ()) },
+    crate::Export { name: "MFCreateFMPEG4MediaSink", ptr: crate::Ptr(super::mfmp4srcsnk::MFCreateFMPEG4MediaSink as *const ()) },
+    crate::Export { name: "MFCreateMP3ByteStreamPlugin", ptr: crate::Ptr(super::mfsrcsnk::create_mp3_plugin as *const ()) },
+    crate::Export { name: "MFCreateMP3MediaSink", ptr: crate::Ptr(super::mfmp4srcsnk::MFCreateMP3MediaSink as *const ()) },
+    crate::Export { name: "MFCreateMPEG4MediaSink", ptr: crate::Ptr(super::mfmp4srcsnk::MFCreateMPEG4MediaSink as *const ()) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 // ============================================================================
 // Media Foundation Pipeline Constants, HRESULTs & IIDs (mfidl.h / mfobjects.h)
 // ============================================================================
 
-pub const MF_E_UNSUPPORTED_TIME_FORMAT: HRESULT = 0xC00D_36F6u32 as HRESULT;
+pub use super::mferror::MF_E_UNSUPPORTED_TIME_FORMAT;
 pub const MF_E_END_OF_STREAM: HRESULT = 0xC00D_3E84u32 as HRESULT;
 pub const MF_E_TOPO_UNSUPPORTED: HRESULT = 0xC00D_5214u32 as HRESULT;
 pub const MF_E_CLOCK_NO_TIME_SOURCE: HRESULT = 0xC00D_9C41u32 as HRESULT;
@@ -113,6 +162,33 @@ pub const IID_IMFStreamSink: Guid = guid("0a97b3cf-8e7c-4a3d-8f8c-0c843dc247fb")
 pub const IID_IMFSampleGrabberSinkCallback: Guid = guid("8c7b80bf-ee42-4b59-b1df-55668e1bdca8");
 pub const IID_IMFSampleGrabberSinkCallback2: Guid = guid("ca86aa50-c46e-429e-ab27-16d6ac6844cb");
 
+/// Direct mfsrcsnk byte-stream handlers must match their advertised codec.
+pub(crate) unsafe fn open_audio_stream(
+    stream: *mut c_void,
+    mp3: bool,
+) -> Result<ComPtr, HRESULT> {
+    let stream = ComPtr::retain(stream).ok_or(crate::types::E_POINTER)?;
+    let handler = if mp3 { wave_source::Handler::Mp3 } else { wave_source::Handler::Wave };
+    wave_source::open_type(&stream, handler)
+}
+
+/// Own a successful interface result immediately, including on later errors.
+pub(crate) unsafe fn receive_com(
+    call: impl FnOnce(*mut *mut c_void) -> HRESULT,
+) -> Result<ComPtr, HRESULT> {
+    let mut value = std::ptr::null_mut();
+    let hr = call(&mut value);
+    if hr < 0 {
+        Err(hr)
+    } else {
+        ComPtr::from_raw(value).ok_or(super::mfplat::E_UNEXPECTED)
+    }
+}
+
+pub(crate) fn check_hr(hr: HRESULT) -> Result<(), HRESULT> {
+    if hr < 0 { Err(hr) } else { Ok(()) }
+}
+
 /// Build the empty collection exposed by mfplat.dll from the same implementation
 /// used by IMFTopology::GetSourceNodeCollection and GetOutputNodeCollection.
 pub(crate) unsafe fn create_collection(out: *mut *mut c_void) -> HRESULT {
@@ -127,6 +203,101 @@ pub(crate) unsafe fn create_collection(out: *mut *mut c_void) -> HRESULT {
 // Win64 Export Facade
 // ============================================================================
 
+/// mfidl.h's named-store factory returns INamedPropertyStore directly.
+pub unsafe extern "win64" fn CreateNamedPropertyStore(out: *mut *mut c_void) -> HRESULT {
+    const IID_NAMED_PROPERTY_STORE: Guid = guid("71604b0f-97b0-4764-8577-2f13e98a1422");
+    super::propsys::create_memory_property_store(&IID_NAMED_PROPERTY_STORE, out)
+}
+
+pub unsafe extern "win64" fn MFCreateSourceResolver(out: *mut *mut c_void) -> HRESULT {
+    source_resolver::create(out)
+}
+
+pub unsafe extern "win64" fn MFCreateProxyLocator(
+    protocol: *const u16,
+    properties: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    proxy::create(protocol, properties, out)
+}
+
+pub unsafe extern "win64" fn MFCreateStandardQualityManager(out: *mut *mut c_void) -> HRESULT {
+    quality::create(out)
+}
+
+pub unsafe extern "win64" fn MFCreateAC3MediaSink(
+    stream: *mut c_void,
+    audio_type: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    super::mfmp4srcsnk::create_audio_sink(compressed_audio::Kind::Ac3, stream, audio_type, out)
+}
+
+pub unsafe extern "win64" fn MFCreateADTSMediaSink(
+    stream: *mut c_void,
+    audio_type: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    super::mfmp4srcsnk::create_audio_sink(compressed_audio::Kind::Adts, stream, audio_type, out)
+}
+
+pub unsafe extern "win64" fn MFCreateTranscodeProfile(out: *mut *mut c_void) -> HRESULT {
+    transcode::create_profile(out)
+}
+
+pub unsafe extern "win64" fn MFCreateWMAEncoderActivate(
+    media_type: *mut c_void,
+    config: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    wm_encoder::create(media_type, config, out, false)
+}
+
+pub unsafe extern "win64" fn MFCreateWMVEncoderActivate(
+    media_type: *mut c_void,
+    config: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    wm_encoder::create(media_type, config, out, true)
+}
+
+pub unsafe extern "win64" fn MFCreateTranscodeSinkActivate(out: *mut *mut c_void) -> HRESULT {
+    transcode_sink::create(out)
+}
+
+pub unsafe extern "win64" fn MFCreateTranscodeTopology(
+    source: *mut c_void,
+    name: *const u16,
+    profile: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    transcode_topology::create(source, name, profile, out)
+}
+
+pub unsafe extern "win64" fn MFTranscodeGetAudioOutputAvailableTypes(
+    subtype: *const Guid,
+    flags: u32,
+    config: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    transcode::audio_types(subtype, flags, config, out)
+}
+
+pub unsafe extern "win64" fn MFGetSupportedMimeTypes(out: *mut u8) -> HRESULT {
+    source_resolver::handler_strings(out, false)
+}
+
+pub unsafe extern "win64" fn MFGetSupportedSchemes(out: *mut u8) -> HRESULT {
+    source_resolver::handler_strings(out, true)
+}
+
+pub unsafe extern "win64" fn MFCreatePresentationDescriptorFromASFProfile(
+    profile: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    super::mfasfsrcsnk::presentation_descriptor_from_profile(profile, out)
+}
+
 pub unsafe extern "win64" fn MFCreateSampleCopierMFT(out: *mut *mut c_void) -> HRESULT {
     sample_copier::create(out)
 }
@@ -137,6 +308,13 @@ pub unsafe extern "win64" fn MFCreateSimpleTypeHandler(out: *mut *mut c_void) ->
 
 pub unsafe extern "win64" fn MFRequireProtectedEnvironment(descriptor: *mut c_void) -> HRESULT {
     media_helpers::require_protected_environment(descriptor)
+}
+
+pub unsafe extern "win64" fn MFCreateSequencerSource(
+    reserved: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    sequencer::create(reserved, out)
 }
 
 pub unsafe extern "win64" fn MFCreateSequencerSegmentOffset(
@@ -228,4 +406,4 @@ pub unsafe extern "win64" fn MFCreateVideoRendererActivate(
 // ============================================================================
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

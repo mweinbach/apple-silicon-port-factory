@@ -747,7 +747,9 @@ pub(crate) unsafe fn call_host_dispatched_in(
     if is_game_repl && is_float_ret {
         r_gpr = c.rax_in.get();
     }
-    let r_xmm = if is_float_ret || is_plain_xmm {
+    let r_xmm = if flags & super::routes::DF_INT_RET != 0 {
+        xmm[0]
+    } else if is_float_ret || is_plain_xmm {
         raw_q0
     } else {
         match tls_xmm {
@@ -770,7 +772,19 @@ pub unsafe fn call_host_with_xmm(
     stack_args: [u64; 8],
 ) -> (u64, u128) {
     let (r_gpr, raw_q0) = call_host_with_xmm_raw(host_fn, gpr, xmm, stack_args);
-    (r_gpr, crate::simd_ops::take_tls_xmm_out(raw_q0))
+    (r_gpr, take_host_xmm_out(host_fn, xmm[0], raw_q0))
+}
+
+/// Direct Win64 calls and the signal bridge do not carry dispatch flags.
+/// Consume nested TLS results just as the ordinary reentrant bridge does.
+#[inline]
+pub(crate) fn take_host_xmm_out(host_fn: usize, input: u128, raw_q0: u128) -> u128 {
+    let reported = crate::simd_ops::take_tls_xmm_out(raw_q0);
+    match super::routes::crt_callback_abi(host_fn) {
+        super::routes::DF_INT_RET => input,
+        DF_FLOAT_RET => raw_q0,
+        _ => reported,
+    }
 }
 
 #[cold]

@@ -269,6 +269,8 @@ pub struct FieldRvaRow {
 
 #[derive(Debug, Clone, Copy)]
 pub struct AssemblyRow {
+    /// Assembly.PublicKey index into #Blob. Zero denotes an unsigned assembly.
+    pub public_key: u32,
     pub name: u32,
 }
 
@@ -670,11 +672,14 @@ fn parse_pe_headers(
     } else {
         (opt_off + 96, opt_off + 92)
     };
+    let clr_dd_off = dd_base + 14 * 8;
+    if clr_dd_off + 8 > opt_off + opt_size {
+        return Err(err("PE optional header does not contain the CLR directory"));
+    }
     let nrva = rd_u32(data, nrva_off)? as usize;
     if nrva <= 14 {
         return Err(err("PE has no COM/CLR descriptor directory (index 14)"));
     }
-    let clr_dd_off = dd_base + 14 * 8;
     let cor20_rva = rd_u32(data, clr_dd_off)?;
     let cor20_size = rd_u32(data, clr_dd_off + 4)?;
     if cor20_rva == 0 || cor20_size < 72 {
@@ -698,9 +703,18 @@ fn parse_pe_headers(
 
     let cor_off = rva_to_off_with(&sections, size_of_headers, data.len(), cor20_rva)
         .ok_or_else(|| err(format!("IMAGE_COR20_HEADER RVA 0x{cor20_rva:x} unmapped")))?;
+    let last_rva = cor20_rva
+        .checked_add(cor20_size - 1)
+        .ok_or_else(|| err("CLR directory RVA range overflow"))?;
+    let last = rva_to_off_with(&sections, size_of_headers, data.len(), last_rva);
+    if last != Some(cor_off + cor20_size as usize - 1) {
+        return Err(err("CLR directory extends beyond its mapped image bytes"));
+    }
     let cb = rd_u32(data, cor_off)?;
-    if cb < 72 {
-        return Err(err(format!("IMAGE_COR20_HEADER cb too small ({cb})")));
+    if !(72..=cor20_size).contains(&cb) {
+        return Err(err(format!(
+            "invalid IMAGE_COR20_HEADER cb {cb} for directory size {cor20_size}"
+        )));
     }
     let cor20 = Cor20Header {
         metadata_rva: rd_u32(data, cor_off + 8)?,
@@ -1115,10 +1129,10 @@ impl AssemblyImage {
                 table::ASSEMBLY => {
                     for _ in 0..n {
                         cur += 16; // HashAlgId(4) + version(8) + flags(4)
-                        let _pk = rd_idx(t, &mut cur, sz.blob_wide)?;
+                        let public_key = rd_idx(t, &mut cur, sz.blob_wide)?;
                         let name = rd_idx(t, &mut cur, sz.str_wide)?;
                         let _culture = rd_idx(t, &mut cur, sz.str_wide)?;
-                        self.assemblies.push(AssemblyRow { name });
+                        self.assemblies.push(AssemblyRow { public_key, name });
                     }
                 }
                 table::ASSEMBLY_PROCESSOR => {
@@ -2266,6 +2280,55 @@ pub(crate) mod test_asm {
 
             pe.extend_from_slice(&text);
             pe
+        }
+    }
+
+    #[test]
+    fn cli_directory_and_cor20_header_respect_their_declared_bounds() {
+        for is_pe32_plus in [false, true] {
+            let mut builder = TestAsmBuilder::new("HeaderBounds");
+            builder.is_pe32_plus = is_pe32_plus;
+            let bytes = builder.build();
+            let pe = rd_u32(&bytes, 0x3c).unwrap() as usize;
+            let optional = pe + 24;
+            let directories = if is_pe32_plus { 112 } else { 96 };
+            let clr = optional + directories + 14 * 8;
+            let (_, _, _, _, cor) = parse_pe_headers(&bytes).unwrap();
+            assert_eq!(rd_u32(&bytes, clr + 4).unwrap(), 72);
+            assert_eq!(rd_u32(&bytes, cor).unwrap(), 72);
+
+            // The first 24 bytes contain every COR20 field we use. The
+            // declared structure and its entire directory still have to fit.
+            for (at, n) in [
+                (cor, 73u32),
+                (cor, u32::MAX),
+                (clr + 4, bytes.len() as u32),
+                (clr + 4, u32::MAX),
+            ] {
+                let mut malformed = bytes.clone();
+                malformed[at..at + 4].copy_from_slice(&n.to_le_bytes());
+                assert!(AssemblyImage::parse(&malformed).is_err(), "{at:x} {n}");
+                assert!(read_assembly_version_from_bytes(&malformed).is_err());
+            }
+
+            let mut short = bytes.clone();
+            let partial = (directories + 14 * 8 + 4) as u16;
+            short[pe + 20..pe + 22].copy_from_slice(&partial.to_le_bytes());
+            let error = read_assembly_version_from_bytes(&short).unwrap_err();
+            assert!(error.0.contains("optional header"));
+
+            // A valid image can omit the final reserved PE directory.
+            let mut exact = bytes;
+            let section = optional + rd_u16(&exact, pe + 20).unwrap() as usize;
+            let size = (directories + 15 * 8) as u16;
+            exact[pe + 20..pe + 22].copy_from_slice(&size.to_le_bytes());
+            let count = optional + directories - 4;
+            exact[count..count + 4].copy_from_slice(&15u32.to_le_bytes());
+            exact.copy_within(section..section + 40, clr + 8);
+            assert_eq!(
+                AssemblyImage::parse(&exact).unwrap().assembly_name(),
+                "HeaderBounds"
+            );
         }
     }
 

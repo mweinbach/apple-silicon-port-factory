@@ -15,7 +15,7 @@ const ACTUAL_COUNT: usize = 116;
 
 // FC_RANGE's low and high bounds are packed 32-bit fields. Both must be
 // interpreted using the declared memory type, including narrowed signed types.
-pub unsafe fn range(stub: usize, slot: usize, format: usize, force: bool) -> Result<*mut u8> {
+pub(super) unsafe fn range_value(stub: usize, format: usize) -> Result<(Window, [u8; 4], usize)> {
     let [fc, flags] = read::<[u8; 2]>(format, 0)?;
     if fc != 0xb7 {
         return Err(INTERNAL_ERROR);
@@ -46,6 +46,11 @@ pub unsafe fn range(stub: usize, slot: usize, format: usize, force: bool) -> Res
     if !(cast(low)..=cast(high)).contains(&cast(u32::from_le_bytes(bytes))) {
         return Err(INVALID_BOUND);
     }
+    Ok((wire, bytes, native))
+}
+
+pub unsafe fn range(stub: usize, slot: usize, format: usize, force: bool) -> Result<*mut u8> {
+    let (wire, bytes, native) = range_value(stub, format)?;
     access(slot, size_of::<usize>(), true)?;
     let mut dst = read::<usize>(slot, 0)?;
     if force || dst == 0 {
@@ -88,7 +93,7 @@ impl Kind {
         matches!(self, ConformantString | NonConformantString)
     }
 
-    fn conformant(self) -> bool {
+    pub(in super::super) fn conformant(self) -> bool {
         matches!(
             self,
             ConformantArray
@@ -99,7 +104,7 @@ impl Kind {
         )
     }
 
-    fn varying(self) -> bool {
+    pub(in super::super) fn varying(self) -> bool {
         self.string()
             || matches!(
                 self,
@@ -113,14 +118,14 @@ impl Kind {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Bound {
+pub(in super::super) enum Bound {
     Fixed(usize),
     Terminator,
     Correlation { ty: u8, op: u8, offset: i16 },
 }
 
 impl Bound {
-    pub(super) unsafe fn parse(format: usize, at: usize) -> Result<Self> {
+    pub(in super::super) unsafe fn parse(format: usize, at: usize) -> Result<Self> {
         let [ty, op, lo, hi] = read::<[u8; 4]>(format, at)?;
         if ty == 0x40 {
             // FC_CONSTANT_CONFORMANCE, 24-bit unsigned constant
@@ -139,7 +144,21 @@ impl Bound {
         })
     }
 
-    pub(super) unsafe fn get(self, stub: usize, memory: usize, variance: bool) -> Result<usize> {
+    // A failed call can leave a partially written value. Its own contents
+    // are never authoritative for sizing [out] storage during cleanup.
+    pub(super) unsafe fn output_count(self, stub: usize) -> Result<usize> {
+        match self {
+            Self::Fixed(n) => Ok(n),
+            Self::Correlation { ty, .. }
+                if ty & 0xf0 == 0x20 && read::<usize>(stub, 136)? != 0 =>
+            {
+                self.get(stub, 0, false)
+            }
+            _ => Err(UNSUPPORTED),
+        }
+    }
+
+    pub(in super::super) unsafe fn get(self, stub: usize, memory: usize, variance: bool) -> Result<usize> {
         let (ty, op, offset) = match self {
             Self::Fixed(n) => return Ok(n),
             Self::Terminator => return Err(BAD),
@@ -192,6 +211,7 @@ impl Bound {
 // Check accessibility in page-sized pieces and stop at the first NUL,
 // including when an unaligned WCHAR straddles a page boundary.
 unsafe fn terminated_units(memory: usize, unit: usize, maximum: usize) -> Result<usize> {
+    let maximum = crate::heap::size(memory as _).map_or(maximum, |bytes| maximum.min(bytes / unit));
     let mut used = 0;
     while used < maximum {
         let addr = memory.checked_add(used * unit).ok_or(BAD)?;
@@ -209,34 +229,38 @@ unsafe fn terminated_units(memory: usize, unit: usize, maximum: usize) -> Result
     Err(INVALID_BOUND)
 }
 
-struct Layout {
+#[derive(Clone)]
+pub(in super::super) struct Layout {
     kind: Kind,
+    checks: correlation::Checks,
     alignment: usize,
     // For a conformant structure the array follows a fixed-size record.
     // Its conformance precedes the record, but its variance follows it.
-    fixed: usize,
+    pub(in super::super) fixed: usize,
     tail_alignment: usize,
-    text: bool,
-    unit: usize,
-    maximum: Bound,
-    actual: Option<Bound>,
+    pub(in super::super) text: bool,
+    pub(in super::super) unit: usize,
+    // Nested pointer-free element type, needed for per-field byte swapping.
+    pub(in super::super) embedded: Option<usize>,
+    pub(in super::super) maximum: Bound,
+    pub(in super::super) actual: Option<Bound>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Counts {
-    maximum: usize,
-    offset: usize,
-    actual: usize,
+pub(in super::super) struct Counts {
+    pub(in super::super) maximum: usize,
+    pub(in super::super) offset: usize,
+    pub(in super::super) actual: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Span {
+pub(in super::super) struct Span {
     cursor: usize,
-    header: usize,
-    body: usize,
-    variance: usize,
-    data: usize,
-    end: usize,
+    pub(in super::super) header: usize,
+    pub(in super::super) body: usize,
+    pub(in super::super) variance: usize,
+    pub(in super::super) data: usize,
+    pub(in super::super) end: usize,
 }
 
 fn scalar_width(fc: u8) -> Result<usize> {
@@ -250,8 +274,13 @@ fn scalar_width(fc: u8) -> Result<usize> {
 }
 
 impl Layout {
-    unsafe fn parse(stub: usize, format: usize, kind: Kind) -> Result<Self> {
+    pub(in super::super) unsafe fn parse(stub: usize, format: usize, kind: Kind) -> Result<Self> {
+        Self::parse_nested(stub, format, kind, 0)
+    }
+
+    unsafe fn parse_nested(stub: usize, format: usize, kind: Kind, depth: u8) -> Result<Self> {
         let [fc, flags] = read::<[u8; 2]>(format, 0)?;
+        let mut checks = correlation::Checks::default();
         if kind.string() {
             let unit = match (kind, fc) {
                 (ConformantString, 0x22) | (NonConformantString, 0x26) => 1,
@@ -260,17 +289,19 @@ impl Layout {
             };
             let maximum = match (kind, flags) {
                 (NonConformantString, _) => Bound::Fixed(read::<u16>(format, 2)? as usize),
-                (ConformantString, 0x44) => Bound::parse(format, 2)?,
+                (ConformantString, 0x44) => checks.parse(stub, format, 2, false)?,
                 (ConformantString, 0x5c | 0) => Bound::Terminator,
                 _ => return Err(UNSUPPORTED),
             };
             return Ok(Self {
                 kind,
+                checks,
                 alignment: unit,
                 fixed: 0,
                 tail_alignment: unit,
                 text: true,
                 unit,
+                embedded: None,
                 maximum,
                 actual: None,
             });
@@ -306,7 +337,7 @@ impl Layout {
                 (ConformantVaryingStruct, 0x22 | 0x25) => ConformantString,
                 _ => return Err(UNSUPPORTED),
             };
-            let array = Self::parse(stub, tail, tail_kind)?;
+            let array = Self::parse_nested(stub, tail, tail_kind, depth)?;
             return Ok(Self {
                 kind,
                 fixed,
@@ -319,6 +350,34 @@ impl Layout {
             n @ (0 | 2) => Ok(n as usize + 4),
             _ => Err(UNSUPPORTED),
         };
+        let mut embedded = None;
+        let mut element = |at: usize| -> Result<usize> {
+            let fc = read::<u8>(format, at)?;
+            if fc != 0x4c {
+                return scalar_width(fc);
+            }
+            // FC_EMBEDDED_COMPLEX has a signed offset relative to its
+            // own short field. Only records with identical wire and native
+            // strides can be copied by this flat array path. Bound nesting
+            // even when the descriptor points back into its own header.
+            if depth >= 16 || read::<u8>(format, at + 1)? != 0 {
+                return Err(UNSUPPORTED);
+            }
+            let field = format.checked_add(at + 2).ok_or(BAD)?;
+            let target = field
+                .checked_add_signed(read::<i16>(field, 0)? as isize)
+                .ok_or(BAD)?;
+            let end = at + 4 + usize::from(read::<u8>(format, at + 4)? == 0x5c);
+            if read::<u8>(format, end)? != 0x5b {
+                return Err(BAD);
+            }
+            let (align, size) = flat_nested(stub, target, depth + 1)?;
+            if align > alignment || size == 0 || size % align != 0 {
+                return Err(BAD);
+            }
+            embedded = Some(target);
+            Ok(size)
+        };
         let mut actual = None;
         let (unit, maximum) = match (kind, fc) {
             (SimpleStruct, 0x15) => (1, Bound::Fixed(word(2)?)),
@@ -329,21 +388,21 @@ impl Layout {
                 } else {
                     (dword(2)?, 6)
                 };
-                let unit = scalar_width(read(format, at)?)?;
+                let unit = element(at)?;
                 if size % unit != 0 {
                     return Err(BAD);
                 }
                 (unit, Bound::Fixed(size / unit))
             }
             (ConformantArray, 0x1b) | (ConformantVaryingArray, 0x1c) => {
-                let maximum = Bound::parse(format, 4)?;
+                let maximum = checks.parse(stub, format, 4, false)?;
                 let stride = stride()?;
                 let mut at = 4 + stride;
                 if kind.varying() {
-                    actual = Some(Bound::parse(format, at)?);
+                    actual = Some(checks.parse(stub, format, at, true)?);
                     at += stride;
                 }
-                let unit = scalar_width(read(format, at)?)?;
+                let unit = element(at)?;
                 if word(2)? != unit {
                     return Err(UNSUPPORTED);
                 }
@@ -355,8 +414,8 @@ impl Layout {
                 } else {
                     (dword(2)?, dword(6)?, 10)
                 };
-                actual = Some(Bound::parse(format, at + 2)?);
-                let unit = scalar_width(read(format, at + 2 + stride()?)?)?;
+                actual = Some(checks.parse(stub, format, at + 2, true)?);
+                let unit = element(at + 2 + stride()?)?;
                 if word(at)? != unit || elements.checked_mul(unit) != Some(size) {
                     return Err(BAD);
                 }
@@ -370,17 +429,19 @@ impl Layout {
         }
         Ok(Self {
             kind,
+            checks,
             alignment,
             fixed: 0,
             tail_alignment: alignment,
             text: false,
             unit,
+            embedded,
             maximum,
             actual,
         })
     }
 
-    fn validate(&self, counts: Counts) -> Result<Counts> {
+    pub(in super::super) fn validate(&self, counts: Counts) -> Result<Counts> {
         let Counts {
             maximum,
             offset,
@@ -411,7 +472,7 @@ impl Layout {
         Ok(counts)
     }
 
-    unsafe fn input_counts(&self, stub: usize, memory: usize) -> Result<Counts> {
+    pub(in super::super) unsafe fn input_counts(&self, stub: usize, memory: usize) -> Result<Counts> {
         if self.fixed != 0 && memory == 0 {
             return Err(BAD);
         }
@@ -438,7 +499,7 @@ impl Layout {
         })
     }
 
-    fn span(&self, cursor: usize, counts: Counts) -> Result<Span> {
+    pub(in super::super) fn span(&self, cursor: usize, counts: Counts) -> Result<Span> {
         let header = if self.kind.header() == 0 {
             cursor
         } else {
@@ -488,7 +549,18 @@ impl Layout {
     }
 
     unsafe fn wire(&self, stub: usize) -> Result<(Counts, Span)> {
-        let cursor = read::<usize>(stub, BUFFER)?;
+        let bounds = window(stub, 1, 0, false)?;
+        self.wire_at(stub, bounds.cursor, bounds.limit)
+    }
+
+    // A deferred referent can start later in the same validated window.
+    // Inspect it without changing the stub's published cursor or counts.
+    pub(in super::super) unsafe fn wire_at(
+        &self,
+        stub: usize,
+        cursor: usize,
+        limit: usize,
+    ) -> Result<(Counts, Span)> {
         let prefix = self.span(
             cursor,
             Counts {
@@ -497,9 +569,10 @@ impl Layout {
                 actual: 0,
             },
         )?;
-        if window(stub, 1, prefix.data - cursor, false)?.cursor != cursor {
+        if prefix.data > limit {
             return Err(BAD);
         }
+        access(cursor, prefix.data - cursor, false)?;
         let maximum = if self.kind.conformant() {
             read::<u32>(prefix.header, 0)? as usize
         } else if let Bound::Fixed(n) = self.maximum {
@@ -519,9 +592,10 @@ impl Layout {
             actual,
         })?;
         let span = self.span(prefix.cursor, counts)?;
-        if window(stub, 1, span.end - span.cursor, false)?.cursor != span.cursor {
+        if span.end > limit {
             return Err(BAD);
         }
+        access(cursor, span.end - cursor, false)?;
         if self.fixed != 0 {
             // Negative offsets in a flat conformant structure refer back
             // into its fixed fields. Check those scalar counts without
@@ -554,6 +628,7 @@ impl Layout {
                 return Err(INVALID_BOUND);
             }
         }
+        self.checks.validate(stub, maximum, actual, self.fixed != 0)?;
         Ok((counts, span))
     }
 
@@ -575,13 +650,38 @@ impl Layout {
     }
 }
 
-pub(super) unsafe fn flat_arm(stub: usize, format: usize) -> Result<(usize, usize)> {
+// A failed call may leave the output incomplete. Only use a declared
+// capacity or a separately supplied size argument. Never scan the output
+// for an uninitialized terminator or follow a pointer inside it.
+pub(in super::super::super) unsafe fn output_size(stub: usize, format: usize, kind: Kind) -> Result<usize> {
+    let layout = Layout::parse(stub, format, kind)?;
+    let maximum = layout.maximum.output_count(stub)?;
+    if maximum > (LIMIT - layout.fixed) / layout.unit {
+        return Err(INVALID_BOUND);
+    }
+    Ok(layout.fixed + maximum * layout.unit)
+}
+
+// A transmit-as callback needs storage sized for the maximum even when
+// only a varying slice is present on the wire. Do not commit the cursor
+// until the conversion has succeeded.
+pub(in super::super) unsafe fn wire_extent(kind: Kind, stub: usize, format: usize) -> Result<(usize, usize)> {
+    let layout = Layout::parse(stub, format, kind)?;
+    let (counts, span) = layout.wire(stub)?;
+    Ok((layout.fixed + counts.maximum * layout.unit, span.end))
+}
+
+pub(in super::super) unsafe fn flat_arm(stub: usize, format: usize) -> Result<(usize, usize)> {
+    flat_nested(stub, format, 0)
+}
+
+unsafe fn flat_nested(stub: usize, format: usize, depth: u8) -> Result<(usize, usize)> {
     let kind = match read::<u8>(format, 0)? {
         0x15 => SimpleStruct,
         0x1d | 0x1e => FixedArray,
         _ => return Err(UNSUPPORTED),
     };
-    let layout = Layout::parse(stub, format, kind)?;
+    let layout = Layout::parse_nested(stub, format, kind, depth)?;
     let counts = layout.input_counts(stub, 0)?;
     Ok((layout.alignment, counts.maximum * layout.unit))
 }
@@ -639,6 +739,9 @@ pub unsafe fn marshal(kind: Kind, stub: usize, memory: usize, format: usize) -> 
         return Err(BAD);
     }
     let bytes = span.end - span.data;
+    if layout.fixed != 0 {
+        access(memory, layout.fixed.checked_add(bytes).ok_or(BAD)?, false)?;
+    }
     let fixed = prefix_bytes(memory, layout.fixed)?;
     if bytes != 0 {
         let source = memory.checked_add(layout.fixed).ok_or(BAD)?;
@@ -677,6 +780,7 @@ pub unsafe fn unmarshal(
         && read::<u8>(stub, IS_CLIENT)? == 0
         && (!kind.varying() || (kind == ConformantString && counts.actual == counts.maximum));
     if borrow {
+        layout.checks.enqueue(stub, counts.maximum, counts.actual, None)?;
         dst = span.body;
     } else {
         let capacity = layout.fixed + counts.maximum * layout.unit;
@@ -694,6 +798,7 @@ pub unsafe fn unmarshal(
         let bytes = span.end - span.data;
         access(dst, capacity, true)?;
         let fixed = prefix_bytes(span.body, layout.fixed)?;
+        layout.checks.enqueue(stub, counts.maximum, counts.actual, (!fresh).then_some((dst, capacity)))?;
         if bytes != 0 {
             ptr::copy(span.data as *const u8, (dst + offset) as *mut u8, bytes);
         }
@@ -719,7 +824,7 @@ pub unsafe fn unmarshal(
 pub unsafe fn free(kind: Kind, stub: usize, memory: usize, format: usize) -> Result<()> {
     // The caller owns the top-level object. These entry points traverse
     // embedded pointers only. The validated, flat formats below have none.
-    // Reject FC_PP and complex elements before altering correlation state.
+    // Reject FC_PP and pointer-bearing elements before altering correlation state.
     let layout = Layout::parse(stub, format, kind)?;
     if kind.conformant() || kind.varying() {
         access(stub, ACTUAL_COUNT + 4, true)?;
@@ -730,3 +835,6 @@ pub unsafe fn free(kind: Kind, stub: usize, memory: usize, format: usize) -> Res
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod embedded;

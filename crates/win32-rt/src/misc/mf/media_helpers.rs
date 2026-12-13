@@ -208,19 +208,36 @@ unsafe extern "win64" fn offset_qi(
     qi_helper(this, iid, out, &[])
 }
 
-pub(super) unsafe fn create_segment_offset(id: u32, offset: i64, out: *mut u8) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
+fn offset_vtable() -> *const usize {
     static VTABLE: OnceLock<[usize; 3]> = OnceLock::new();
-    let vtbl = register_vtable_once(&VTABLE, || {
+    register_vtable_once(&VTABLE, || {
         [
             offset_qi as *const () as usize,
             com_add_ref::<SegmentOffset> as *const () as usize,
             com_release::<SegmentOffset> as *const () as usize,
         ]
-    });
-    let object = ComObj::new(vtbl, SegmentOffset { id, offset });
+    })
+}
+
+pub(super) unsafe fn segment_offset(value: *const u8) -> Option<(u32, i64)> {
+    if value.is_null() || value.cast::<u16>().read_unaligned() != 13 {
+        return None;
+    }
+    let object = value.add(8).cast::<*const ComObj<SegmentOffset>>().read_unaligned();
+    if object.is_null() || std::ptr::addr_of!((*object).vtbl).read_unaligned() != offset_vtable() {
+        return None;
+    }
+    Some((
+        std::ptr::addr_of!((*object).inner.id).read_unaligned(),
+        std::ptr::addr_of!((*object).inner.offset).read_unaligned(),
+    ))
+}
+
+pub(super) unsafe fn create_segment_offset(id: u32, offset: i64, out: *mut u8) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let object = ComObj::new(offset_vtable(), SegmentOffset { id, offset });
     out.cast::<u16>().write_unaligned(13); // VT_UNKNOWN
     out.add(8)
         .cast::<*mut c_void>()

@@ -263,6 +263,8 @@ pub fn prewarm_aot(work_dir: &Path, exe_path: &Path, aot_dir: &Path) -> String {
         .env("TRANSLATOR_HOME", &drive_c)
         .env("PORT_HEADLESS", "1")
         .env("AW2_HEADLESS", "1")
+        .env("PORT_AUDIO_BACKEND", "null")
+        .stdin(Stdio::null())
         .env("RUST_LOG", "info")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -327,6 +329,10 @@ pub fn run_guest(
         .env("TRANSLATOR_HOME", &drive_c)
         .env("PORT_HEADLESS", "1")
         .env("AW2_HEADLESS", "1")
+        // A host override must not select a physical endpoint in headless
+        // corpus tests. A console probe must not inherit the caller's TTY.
+        .env("PORT_AUDIO_BACKEND", "null")
+        .stdin(Stdio::null())
         .env("PORT_AOT_GUARD", "0")
         .env("RUST_LOG", "info")
         .stdout(Stdio::piped())

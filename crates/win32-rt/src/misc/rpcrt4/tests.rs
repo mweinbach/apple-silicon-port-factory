@@ -293,6 +293,28 @@ fn binding_copies_are_independent_and_preserve_address_and_object() {
 }
 
 #[test]
+fn uuid_and_binding_heap_extents_cover_the_entire_slot_and_terminator() {
+    unsafe {
+        let short = I_RpcAllocate(15).cast::<u8>();
+        assert!(!short.is_null());
+        short.write_bytes(0x41, 15);
+        let mut status = -1;
+        assert_eq!(UuidHash(short, &mut status), 0);
+        assert_eq!(status, INVALID_ARG);
+        assert_eq!(UuidCreateNil(short), INVALID_ARG);
+        assert_eq!(short.cast::<[u8; 15]>().read_unaligned(), [0x41; 15]);
+        assert_eq!(binding::component(short), Err(INVALID_ARG));
+        assert_eq!(binding::component(short.cast::<u16>()), Err(INVALID_ARG));
+        short.add(14).write(0);
+        assert_eq!(binding::component(short).unwrap(), [0x41; 14]);
+        assert_eq!(binding::component(short.cast::<u16>()), Err(INVALID_ARG));
+        short.add(12).cast::<u16>().write_unaligned(0);
+        assert_eq!(binding::component(short.cast::<u16>()).unwrap(), [0x4141; 6]);
+        I_RpcFree(short.cast());
+    }
+}
+
+#[test]
 fn uuid_strings_preserve_existing_format_and_round_trip_unaligned_slots() {
     unsafe {
         let uuid = [
@@ -372,7 +394,99 @@ fn ndr_empty_buffer_ownership_survives_binding_release_and_rejects_substitution(
         slot.write_unaligned(original);
         assert_eq!(RpcBindingFree(&mut handle), OK);
         assert_eq!(ndr::stub::free_buffer(address), Ok(()));
-        assert_eq!(ndr::message::release(msg.as_mut_ptr() as usize), Err(INVALID_ARG));
+        assert_eq!(ndr::message::release(address, msg.as_mut_ptr() as usize), Err(INVALID_ARG));
+    }
+}
+
+#[test]
+fn ndr_reply_ownership_rejects_copied_stubs_and_retires_only_local_bounds() {
+    unsafe {
+        let mut raw_msg = [0u8; 81];
+        let mut raw_stub = [0u8; 401];
+        let msg = raw_msg.as_mut_ptr().add(1);
+        let stub = raw_stub.as_mut_ptr().add(1);
+        let owner = stub as usize;
+        let desc = [0usize; 3];
+        let mut binding = 0;
+        assert_eq!(RpcBindingFromStringBindingA(b"ncalrpc:[unused]\0".as_ptr(), &mut binding), OK);
+        assert_eq!(
+            ndr::stub::initialize(owner + 24, owner, desc.as_ptr() as usize, Some(0)),
+            Err(BAD_STUB_DATA)
+        );
+        assert_eq!(raw_stub, [0; 401]);
+        NdrClientInitializeNew(msg, stub, desc.as_ptr().cast(), 0);
+        let request = NdrGetBuffer(stub, 9, binding) as usize;
+        assert_ne!(request, 0);
+        let bounds = stub.add(16).cast::<[usize; 2]>();
+        bounds.write_unaligned([request + 1, request + 9]);
+        stub.add(8).cast::<usize>().write_unaligned(request + 1);
+        let mut copy = raw_stub;
+        let copied = copy.as_mut_ptr().add(1) as usize;
+        assert_eq!(ndr::stub::free_buffer(copied), Err(INVALID_ARG));
+        assert_eq!(ndr::stub::get_buffer(copied, 8, binding), Err(INVALID_ARG));
+        assert_eq!(ndr::stub::window(copied, 1, 1, true).err(), Some(BAD_STUB_DATA));
+        assert_eq!(ndr::stub::window(owner, 1, 8, true).unwrap().limit, request + 9);
+        assert_eq!(copy, raw_stub);
+
+        let next = NdrGetBuffer(stub, 10, binding) as usize;
+        assert_ne!(next, 0);
+        assert_ne!(next, request);
+        assert_eq!(bounds.read_unaligned(), [0, 0]);
+        bounds.write_unaligned([next + 1, 0]);
+        stub.add(8).cast::<usize>().write_unaligned(next + 2);
+        let byte = [0x5au8];
+        assert_eq!(ndr::stub::simple(owner, byte.as_ptr() as usize, 1, true), Ok(()));
+        assert_eq!(*((next + 2) as *const u8), 0x5a);
+        NdrFreeBuffer(stub);
+        assert_eq!(bounds.read_unaligned(), [0, 0]);
+        assert_eq!(stub.add(8).cast::<usize>().read_unaligned(), next + 3);
+        assert_eq!(stub.add(40).cast::<u32>().read_unaligned(), 10);
+        assert_eq!(ndr::stub::simple(owner, byte.as_ptr() as usize, 1, true), Err(BAD_STUB_DATA));
+        assert_eq!(RpcBindingFree(&mut binding), OK);
+    }
+}
+
+#[test]
+fn ndr_heap_bounds_survive_descriptor_offsets_and_interior_wire_cursors() {
+    unsafe {
+        use ndr::stub::values::{self, Kind};
+
+        let short = NdrOleAllocate(7).cast::<u8>();
+        assert!(!short.is_null());
+        short.write_bytes(0x61, 7);
+        let base = short as usize;
+        assert_eq!(ndr::read::<u32>(base, 3), Ok(0x6161_6161));
+        assert_eq!(ndr::read::<u32>(base, 4), Err(BAD_STUB_DATA));
+
+        let mut storage = [0u8; 401];
+        let mut wire = [u64::MAX; 4];
+        let stub = storage.as_mut_ptr().add(1);
+        let start = value_buffer(stub, &mut wire, 0);
+        let message = stub as usize;
+        let fmt = [0x22u8, 0x5c];
+        let encode = || values::marshal(Kind::ConformantString, message, base, fmt.as_ptr() as usize);
+        assert_eq!(encode(), Err(1734));
+        assert_eq!(wire, [u64::MAX; 4]);
+        assert_eq!(ndr::read::<usize>(message, 8), Ok(start));
+        short.add(6).write(0);
+        assert!(encode().unwrap().is_null());
+        assert_eq!(ndr::read::<[u32; 3]>(start, 0), Ok([7, 0, 7]));
+        assert_eq!(ndr::read::<[u8; 7]>(start, 12), Ok(*b"aaaaaa\0"));
+
+        // A descriptor with a forged end cannot authorize access to the
+        // adjacent byte in the allocator's rounded-up host region.
+        ndr::stub::set(message, 8, [base + 4, base, base + 8]);
+        let mut scalar = 0xfeed_faceu32;
+        for writing in [false, true] {
+            assert_eq!(
+                ndr::stub::simple(message, ptr::addr_of_mut!(scalar) as usize, 8, writing),
+                Err(BAD_STUB_DATA)
+            );
+            assert_eq!(scalar, 0xfeed_face);
+            assert_eq!(ndr::read::<usize>(message, 8), Ok(base + 4));
+            assert_eq!(short.cast::<[u8; 7]>().read_unaligned(), *b"aaaaaa\0");
+        }
+        NdrOleFree(short.cast());
     }
 }
 
@@ -515,6 +629,34 @@ fn rpc_allocators_interface_id_and_async_initialization() {
 }
 
 #[test]
+fn full_pointer_queries_reject_table_aliases_before_growth_or_phase_changes() {
+    unsafe {
+        use ndr::full_pointer;
+
+        let table = NdrFullPointerXlatInit(1, 1);
+        assert!(!table.is_null());
+        let key = table as usize;
+        let header = table.cast::<[u8; 48]>().read_unaligned();
+        let pointers = table.cast::<usize>().read_unaligned();
+        let states = table.add(8).cast::<usize>().read_unaligned();
+        let buckets = table.add(24).cast::<usize>().read_unaligned();
+        for addr in [key + 39, pointers, pointers + 1, states, buckets] {
+            assert_eq!(full_pointer::query_pointer(key, 123, 1, addr as _), Err(INVALID_ARG));
+            assert_eq!(full_pointer::query_pointer(key, 0, 1, addr as _), Err(INVALID_ARG));
+            assert_eq!(full_pointer::query_id(key, 2, 1, addr as _), Err(INVALID_ARG));
+            assert_eq!(table.cast::<[u8; 48]>().read_unaligned(), header);
+        }
+        let mut id = 0;
+        assert_eq!(full_pointer::query_pointer(key, 123, 1, &mut id), Ok(0));
+        assert_eq!(id, 1);
+        let mut resolved = 0;
+        assert_eq!(full_pointer::query_id(key, 1, 1, &mut resolved), Ok(1));
+        assert_eq!(resolved, 123);
+        NdrFullPointerXlatFree(table);
+    }
+}
+
+#[test]
 fn full_pointer_tables_track_identity_phases_and_free_once() {
     unsafe {
         assert!(NdrFullPointerXlatInit(u32::MAX, 1).is_null());
@@ -651,7 +793,7 @@ fn ndr_initialization_and_buffers_respect_caller_fields_and_ownership() {
         stub.add(16).cast::<[usize; 2]>().write_unaligned([0, 0]);
         let mut duplicate = raw_msg;
         assert_eq!(
-            ndr::message::release(duplicate.as_mut_ptr().add(1) as usize),
+            ndr::message::release(stub as usize, duplicate.as_mut_ptr().add(1) as usize),
             Err(INVALID_ARG)
         );
         NdrFreeBuffer(stub);
@@ -659,7 +801,7 @@ fn ndr_initialization_and_buffers_respect_caller_fields_and_ownership() {
         assert_eq!(msg.add(24).cast::<u32>().read_unaligned(), 10);
         assert_eq!(stub.add(40).cast::<u32>().read_unaligned(), 10);
         assert_eq!(stub.add(192).cast::<u16>().read_unaligned(), 0);
-        assert_eq!(ndr::message::release(msg as usize), Err(INVALID_ARG));
+        assert_eq!(ndr::message::release(stub as usize, msg as usize), Err(INVALID_ARG));
         assert_eq!(
             ndr::stub::simple(stub as usize, scalar.as_ptr() as usize, 8, true),
             Err(BAD_STUB_DATA)
@@ -700,6 +842,7 @@ fn ndr_initialization_and_buffers_respect_caller_fields_and_ownership() {
             Err(BAD_STUB_DATA)
         );
         NdrFreeBuffer(stub);
+        assert_eq!(stub.add(16).cast::<[usize; 2]>().read_unaligned(), [start, start + 16]);
         assert_eq!(RpcBindingFree(&mut h), OK);
     }
 }
@@ -2037,6 +2180,86 @@ fn ndr_dereferenced_output_uses_separate_slot_and_referent_lifetimes() {
             pointers::buffer_size(stub as usize, cell as usize, cycle.as_ptr() as usize),
             Err(CANNOT_SUPPORT)
         );
+    }
+}
+
+#[test]
+fn ndr_indirect_narrow_scalars_and_records_keep_wire_and_native_sizes_separate() {
+    unsafe {
+        for (inner, value, native, encoded, borrowed) in [
+            (&[0x12u8, 8, 13, 0x5c][..], 0x1234u64, 4, 6, false),
+            (&[0x12, 8, 0xb8, 0x5c], 0xffff_ffff_8000_0001, 8, 8, false),
+            (&[0x12, 8, 0xb9, 0x5c], 0x8000_0001, 8, 8, false),
+            // Object pointers always allocate, even for a flat record.
+            (&[0x13, 0, 2, 0, 0x15, 3, 8, 0, 9, 9, 0x5b], 0x1122_3344_5566_7788, 8, 12, false),
+            (&[0x12, 0, 2, 0, 0x1d, 3, 8, 0, 9, 0x5b], 0x1122_3344_5566_7788, 8, 12, true),
+        ] {
+            let mut raw = [0u8; 401];
+            let stub = raw.as_mut_ptr().add(1);
+            let mut wire = [u64::MAX; 4];
+            let base = value_buffer(stub, &mut wire, 0);
+            let cursor = stub.add(8).cast::<usize>();
+            stub.add(128).cast::<usize>().write_unaligned(NdrOleFree as *const () as usize);
+            let mut descriptor = vec![0x11u8, 0x10, 2, 0];
+            descriptor.extend_from_slice(inner);
+            let fmt = descriptor.as_ptr();
+            let mut slot = [0xbbu8; 10];
+            let cell = slot.as_mut_ptr().add(1);
+            cell.cast::<usize>().write_unaligned(ptr::addr_of!(value) as usize);
+            NdrPointerBufferSize(stub, cell, fmt);
+            assert_eq!(stub.add(40).cast::<u32>().read_unaligned(), encoded);
+            assert!(NdrPointerMarshall(stub, cell, fmt).is_null());
+            assert_eq!(cursor.read_unaligned(), base + encoded as usize);
+            assert_eq!(wire[0] as u32, 0x20000);
+            cursor.write_unaligned(base);
+            assert_eq!(NdrPointerMemorySize(stub, fmt), 8 + native as u32);
+            cursor.write_unaligned(base);
+            let mut outer = ptr::null_mut();
+            assert!(NdrPointerUnmarshall(stub, &mut outer, fmt, 0).is_null());
+            assert_eq!(crate::heap::size(outer.cast()), Some(32));
+            let referent = outer.cast::<*mut u8>().read_unaligned();
+            assert_eq!(referent as usize == base + 4, borrowed);
+            if !borrowed {
+                assert_eq!(crate::heap::size(referent.cast()), Some(32));
+            }
+            assert_eq!(std::slice::from_raw_parts(referent, native), &value.to_le_bytes()[..native]);
+            assert_eq!((slot[0], slot[9]), (0xbb, 0xbb));
+            NdrPointerFree(stub, outer, fmt);
+            assert_eq!(crate::heap::size(outer.cast()), None);
+            if !borrowed {
+                assert_eq!(crate::heap::size(referent.cast()), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn ndr_indirect_rejects_invalid_referents_before_allocating_the_slot() {
+    unsafe {
+        let mut raw = [0u8; 401];
+        let stub = raw.as_mut_ptr().add(1);
+        let mut wire = [0u64; 2];
+        wire[0] = 1 | (9u64 << 32);
+        let base = value_buffer(stub, &mut wire, 0);
+        stub.add(24).cast::<usize>().write_unaligned(base + 8);
+        let mut output = 0usize;
+        for (target, status) in [
+            (&[0x15u8, 3, 8, 0, 8, 8, 0x5b][..], BAD_STUB_DATA),
+            (&[0xb7, 9, 1, 0, 0, 0, 3, 0, 0, 0], 1734), // wire value outside range
+            (&[0x1b, 3, 4, 0, 0x40, 0, 2, 0, 9, 0x5b], 1734), // count mismatch
+            (&[0x1a, 3, 8, 0, 0, 0, 0, 0, 8, 8, 0x5b], BAD_STUB_DATA),
+            (&[0x2a, 0x48, 4, 0, 0, 0, 0xff, 0xff], 1733), // no matching arm
+        ] {
+            let mut desc = vec![0x11u8, 0x10, 2, 0, 0x12, 0, 2, 0];
+            desc.extend_from_slice(target);
+            assert_eq!(
+                pointers::unmarshal(stub as usize, ptr::addr_of_mut!(output) as usize, desc.as_ptr() as usize),
+                Err(status)
+            );
+            assert_eq!(output, 0);
+            assert_eq!(stub.add(8).cast::<usize>().read_unaligned(), base);
+            assert_eq!(stub.add(312).cast::<usize>().read_unaligned(), 0);
+        }
     }
 }
 

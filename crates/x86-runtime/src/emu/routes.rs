@@ -658,6 +658,9 @@ pub const DF_PLAIN_XMM: u32 = 1024;
 /// in addition to register/stack args 1..8. Eligible for widened `xfer_plain` (not 8-arg
 /// in-block `plain_call` or `table` plain-host caching).
 pub const DF_PLAIN_STACK: u32 = 2048;
+/// Full bridge with a known scalar integer result. Preserve the caller's xmm0
+/// even if a guest invalid-parameter handler returns with a transient FP value.
+pub(super) const DF_INT_RET: u32 = 4096;
 
 /// ABI fixup flags of a call target (independent of which host fn implements it).
 #[cold]
@@ -693,6 +696,61 @@ fn dispatch_flags(target_va: u64) -> u32 {
     f
 }
 
+/// These conversions and formatters may invoke a guest invalid-parameter
+/// handler. Keep their return register contract on the full reentrant bridge.
+/// Classify the resolved host address so aliases and API sets agree.
+pub(super) fn crt_callback_abi(h: usize) -> u32 {
+    static ABI: std::sync::OnceLock<Box<[(usize, u32)]>> = std::sync::OnceLock::new();
+    let table = ABI.get_or_init(|| {
+        let integer = &[
+            "strtol", "strtoll", "strtoul", "strtoull", "strtoimax", "strtoumax",
+            "_strtoi64", "_strtoui64", "wcstol", "wcstoll", "wcstoul", "wcstoull",
+            "wcstoimax", "wcstoumax", "_wcstoi64", "_wcstoui64", "atoi", "atol",
+            "atoll", "_atoi64", "_wtoi", "_wtol", "_wtoll", "_wtoi64",
+        ];
+        let float = &["strtod", "strtof", "strtold", "atof", "wcstod", "wcstof", "wcstold", "_wtof"];
+        // Dynamic lookup includes process-local DLL policy and registered
+        // overrides. Never cache their addresses as permanent CRT builtins.
+        let mut contracts = std::collections::HashMap::new();
+        for (names, flags) in [(integer.as_slice(), DF_INT_RET), (float.as_slice(), DF_FLOAT_RET)] {
+            for &name in names {
+                contracts.insert(name.to_owned(), flags);
+                contracts.insert(format!("_{}_l", name.trim_start_matches('_')), flags);
+            }
+        }
+        for name in [
+            "__stdio_common_vsprintf", "__stdio_common_vswprintf",
+            "__stdio_common_vsprintf_s", "__stdio_common_vswprintf_s",
+            "__stdio_common_vsnprintf_s", "__stdio_common_vsnwprintf_s",
+            "__stdio_common_vsscanf", "__stdio_common_vswscanf", "__stdio_common_vswprintf_p",
+            "__stdio_common_vfprintf", "__stdio_common_vfprintf_s", "__stdio_common_vfprintf_p",
+            "__stdio_common_vfwprintf", "__stdio_common_vfwprintf_s", "__stdio_common_vfwprintf_p",
+            "__stdio_common_vfscanf", "__stdio_common_vfwscanf",
+            "__conio_common_vcprintf", "__conio_common_vcprintf_s", "__conio_common_vcprintf_p",
+            "__conio_common_vcwprintf", "__conio_common_vcwprintf_s", "__conio_common_vcwprintf_p",
+            "__conio_common_vcscanf", "__conio_common_vcwscanf",
+        ] {
+            contracts.insert(name.to_owned(), DF_INT_RET);
+        }
+        let mut entries = Vec::new();
+        for dll in win32_rt::builtin_dlls() {
+            if !matches!(dll.name, "ucrtbase.dll" | "msvcrt.dll" | "msvcr120.dll" | "crtdll.dll") {
+                continue;
+            }
+            for export in dll.exports {
+                let name = export.name.strip_prefix("_o_").unwrap_or(export.name);
+                if let Some(&flags) = contracts.get(name) {
+                    entries.push((export.ptr.0 as usize, flags));
+                }
+            }
+        }
+        entries.sort_unstable();
+        entries.dedup();
+        entries.into_boxed_slice()
+    });
+    table.binary_search_by_key(&h, |&(p, _)| p).map_or(0, |i| table[i].1)
+}
+
 #[cold]
 #[inline(never)]
 fn resolve_dispatch_slow(va: u64) -> (usize, u32) {
@@ -710,6 +768,9 @@ fn resolve_dispatch_slow(va: u64) -> (usize, u32) {
             dll_route_note(va, "dispatched (DF_IAT)");
             return (slot, f | DF_IAT);
         }
+    }
+    if h != 0 && f & DF_GAME_REPL == 0 {
+        f |= crt_callback_abi(h);
     }
     if f == DF_VALID | DF_HOST {
         if is_plain_builtin(h) || crate::hooks::is_extra_plain_native(h) {
@@ -798,39 +859,6 @@ fn is_plain_builtin(h: usize) -> bool {
                 ],
             ),
             (
-                &["ucrtbase.dll", "api-ms-win-crt-convert-l1-1-0.dll", "msvcrt.dll"],
-                &[
-                    "_strtoui64",
-                    "_strtoi64",
-                    "_strtoui64_l",
-                    "_strtoi64_l",
-                    "strtoull",
-                    "strtoll",
-                    "strtoul",
-                    "strtol",
-                    "_strtol_l",
-                    "_strtoul_l",
-                    "strtoimax",
-                    "strtoumax",
-                    "_wcstoui64",
-                    "_wcstoi64",
-                    "wcstoull",
-                    "wcstoll",
-                    "wcstoul",
-                    "wcstol",
-                    "wcstoimax",
-                    "wcstoumax",
-                    "atoi",
-                    "atol",
-                    "atoll",
-                    "_atoi64",
-                    "_wtoi",
-                    "_wtol",
-                    "_wtoll",
-                    "_wtoi64",
-                ],
-            ),
-            (
                 &["ucrtbase.dll", "api-ms-win-crt-stdio-l1-1-0.dll", "msvcrt.dll"],
                 &[
                     "__acrt_iob_func",
@@ -858,11 +886,7 @@ fn is_plain_builtin(h: usize) -> bool {
                     "getc",
                     "_fgetc_nolock",
                     "_getc_nolock",
-                    "fputc",
-                    "putc",
-                    "_fputc_nolock",
-                    "_putc_nolock",
-                    "fputs",
+                    // fputc and fputs can dispatch a guest invalid-parameter handler.
                     "fgets",
                     "ungetc",
                     "_ungetc_nolock",
@@ -870,15 +894,8 @@ fn is_plain_builtin(h: usize) -> bool {
             ),
             (
                 &["ucrtbase.dll", "api-ms-win-crt-heap-l1-1-0.dll", "msvcrt.dll"],
-                &[
-                    "_aligned_free",
-                    "_aligned_realloc",
-                    "_aligned_offset_realloc",
-                    "_aligned_recalloc",
-                    "_aligned_msize",
-                    "_expand",
-                    "_get_heap_handle",
-                ],
+                // Keep checked resize and size queries on the guest callback path.
+                &["_aligned_free", "_get_heap_handle"],
             ),
             (
                 &["ucrtbase.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "msvcrt.dll"],
@@ -1026,7 +1043,7 @@ fn is_plain_builtin(h: usize) -> bool {
     table.binary_search(&h).is_ok()
 }
 
-/// Pure floating-point (and FP-formatting stdio) leaf builtins (`DF_PLAIN | DF_PLAIN_XMM`):
+/// Pure floating-point leaf builtins (`DF_PLAIN | DF_PLAIN_XMM`):
 /// `<= 8` GPR args + `xmm0..3`, returns `(rax, xmm0)`, runs under IEEE-754 `host_fpcr`,
 /// never calls guest code or raises SEH.
 fn is_plain_xmm_builtin(h: usize) -> bool {
@@ -1036,46 +1053,6 @@ fn is_plain_xmm_builtin(h: usize) -> bool {
     static SORTED: std::sync::OnceLock<Box<[usize]>> = std::sync::OnceLock::new();
     let table = SORTED.get_or_init(|| {
         let mut v = win32_rt::pure_float_math_fns().to_vec();
-        // Stdio formatting/scanning helpers may perform host f64 conversions (%f/%g/strtod)
-        // that depend on IEEE-754 rounding/denormal FPCR rather than guest MXCSR.
-        const EXTRA_FPCR_EXPORTS: &[(&[&str], &[&str])] = &[
-            (
-                &["ucrtbase.dll", "api-ms-win-crt-stdio-l1-1-0.dll", "msvcrt.dll"],
-                &[
-                    "__stdio_common_vsprintf",
-                    "__stdio_common_vswprintf",
-                    "__stdio_common_vsprintf_s",
-                    "__stdio_common_vswprintf_s",
-                    "__stdio_common_vsnprintf_s",
-                    "__stdio_common_vsnwprintf_s",
-                    "__stdio_common_vsscanf",
-                    "__stdio_common_vswscanf",
-                ],
-            ),
-            (
-                &["ucrtbase.dll", "api-ms-win-crt-convert-l1-1-0.dll", "msvcrt.dll"],
-                &[
-                    "strtod",
-                    "strtof",
-                    "strtold",
-                    "_strtod_l",
-                    "_strtof_l",
-                    "atof",
-                    "_atof_l",
-                    "wcstod",
-                    "wcstof",
-                ],
-            ),
-        ];
-        for &(dlls, names) in EXTRA_FPCR_EXPORTS {
-            for &dll in dlls {
-                for &name in names {
-                    if let Some(p) = win32_rt::lookup(dll, name) {
-                        v.push(p as usize);
-                    }
-                }
-            }
-        }
         v.retain(|&p| p != 0);
         v.sort_unstable();
         v.dedup();
@@ -1311,6 +1288,11 @@ unsafe extern "win64" fn aligned_malloc_try(
     size: usize,
     align: usize,
 ) -> *mut core::ffi::c_void {
+    // The UCRT calls the invalid-parameter handler on a zero request.
+    // Let the real export distinguish that case from older CRT behavior.
+    if size == 0 {
+        return core::ptr::null_mut();
+    }
     aligned_offset_malloc_try(size, align, 0)
 }
 

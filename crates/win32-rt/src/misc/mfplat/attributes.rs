@@ -7,11 +7,11 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::com::{
     com_call_add_ref, com_call_qi, com_call_release, com_call_slot, read_guid, register_vtable, write_null_out,
-    Guid, IID_IUnknown,
+    ComPtr, Guid, IID_IUnknown,
 };
 use crate::misc::ole32::{CoTaskMemAlloc, CoTaskMemFree};
 use crate::strings::{read_wide_units_z, DEFAULT_MAX_STR_LEN};
@@ -85,15 +85,6 @@ impl AttrValue {
                 com_call_release(p as *mut c_void);
             }
         }
-    }
-
-    unsafe fn clone_retained(&self) -> AttrValue {
-        if let AttrValue::Unknown(p) = *self {
-            if p != 0 {
-                com_call_add_ref(p as *mut c_void);
-            }
-        }
-        self.clone()
     }
 }
 
@@ -252,9 +243,37 @@ pub(super) unsafe fn clear_propvariant_local(pv: *mut u8) {
     std::ptr::write_bytes(pv, 0, 24);
 }
 
+// Pin an object's reference between reading the store and calling its AddRef.
+// Either AddRef or Release may call back into the store. Recursive LockStore
+// does not make the inner Vec mutex reentrant.
+#[derive(Clone)]
+enum StoredValue {
+    Value(AttrValue),
+    Object(Arc<ComPtr>),
+}
+
+impl StoredValue {
+    // A non-null VT_UNKNOWN is transferred with one owned reference.
+    unsafe fn take(value: AttrValue) -> Self {
+        if let AttrValue::Unknown(ptr) = value {
+            if let Some(object) = ComPtr::from_raw(ptr as *mut c_void) {
+                return Self::Object(Arc::new(object));
+            }
+        }
+        Self::Value(value)
+    }
+
+    fn retained(self) -> AttrValue {
+        match self {
+            Self::Value(value) => value,
+            Self::Object(object) => AttrValue::Unknown(object.as_ref().clone().into_raw() as usize),
+        }
+    }
+}
+
 pub(crate) struct AttrStore {
     lock: ReentrantLock,
-    items: Mutex<Vec<(Guid, AttrValue)>>,
+    items: Mutex<Vec<(Guid, StoredValue)>>,
 }
 
 impl AttrStore {
@@ -265,65 +284,56 @@ impl AttrStore {
         }
     }
 
-    fn set_item(&self, key: Guid, val: AttrValue) {
-        self.lock.with_lock(|| {
+    unsafe fn set_item(&self, key: Guid, val: AttrValue) {
+        let val = StoredValue::take(val);
+        let old = self.lock.with_lock(|| {
             let mut items = self.items.lock().unwrap();
             if let Some((_, existing)) = items.iter_mut().find(|(k, _)| *k == key) {
-                let old = std::mem::replace(existing, val);
-                unsafe { old.release_if_unk() };
+                Some(std::mem::replace(existing, val))
             } else {
                 items.push((key, val));
+                None
             }
         });
+        drop(old);
     }
 
     fn delete_item(&self, key: &Guid) {
-        self.lock.with_lock(|| {
+        let old = self.lock.with_lock(|| {
             let mut items = self.items.lock().unwrap();
-            if let Some(idx) = items.iter().position(|(k, _)| k == key) {
-                let (_, old) = items.remove(idx);
-                unsafe { old.release_if_unk() };
-            }
+            let idx = items.iter().position(|(k, _)| k == key)?;
+            Some(items.remove(idx))
         });
+        drop(old);
     }
 
     fn delete_all(&self) {
-        self.lock.with_lock(|| {
-            let mut items = self.items.lock().unwrap();
-            for (_, old) in items.drain(..) {
-                unsafe { old.release_if_unk() };
-            }
+        let old = self.lock.with_lock(|| std::mem::take(&mut *self.items.lock().unwrap()));
+        drop(old);
+    }
+
+    unsafe fn replace_all(&self, items: Vec<(Guid, AttrValue)>) {
+        let next = items.into_iter().map(|(k, v)| (k, StoredValue::take(v))).collect();
+        let old = self.lock.with_lock(|| {
+            std::mem::replace(&mut *self.items.lock().unwrap(), next)
         });
+        drop(old);
     }
 
     fn get_clone(&self, key: &Guid) -> Option<AttrValue> {
-        self.lock.with_lock(|| {
+        let value = self.lock.with_lock(|| {
             let items = self.items.lock().unwrap();
             items
                 .iter()
                 .find(|(k, _)| k == key)
-                .map(|(_, v)| unsafe { v.clone_retained() })
-        })
+                .map(|(_, v)| v.clone())
+        });
+        value.map(StoredValue::retained)
     }
 
     fn snapshot_keys_and_values(&self) -> Vec<(Guid, AttrValue)> {
-        self.lock.with_lock(|| {
-            let items = self.items.lock().unwrap();
-            items
-                .iter()
-                .map(|(k, v)| (*k, unsafe { v.clone_retained() }))
-                .collect()
-        })
-    }
-}
-
-impl Drop for AttrStore {
-    fn drop(&mut self) {
-        if let Ok(mut items) = self.items.lock() {
-            for (_, v) in items.drain(..) {
-                unsafe { v.release_if_unk() };
-            }
-        }
+        let snapshot = self.lock.with_lock(|| self.items.lock().unwrap().clone());
+        snapshot.into_iter().map(|(k, v)| (k, v.retained())).collect()
     }
 }
 
@@ -1223,13 +1233,12 @@ unsafe extern "win64" fn attr_get_item_by_index(
     };
     let entry = h.attrs.lock.with_lock(|| {
         let items = h.attrs.items.lock().unwrap();
-        items
-            .get(index as usize)
-            .map(|(k, v)| (*k, v.clone_retained()))
+        items.get(index as usize).cloned()
     });
     let Some((k, v)) = entry else {
         return E_INVALIDARG;
     };
+    let v = v.retained();
     std::ptr::write_unaligned(out_key, k);
     let hr = if out_pv.is_null() {
         S_OK
@@ -1254,10 +1263,7 @@ unsafe extern "win64" fn attr_copy_all_items(this: usize, dest: *mut c_void) -> 
     let dst_vt = std::ptr::read_unaligned(dest as *const *const usize);
     if is_our_attr_vtable(dst_vt) {
         let dh = &*(attr_owner(dest as usize) as *const AttrHeader);
-        dh.attrs.delete_all();
-        for (k, v) in snap {
-            dh.attrs.set_item(k, v);
-        }
+        dh.attrs.replace_all(snap);
         return S_OK;
     }
     let hr = com_call_slot(dest, 20, 0, 0, 0);
@@ -1550,7 +1556,7 @@ impl AttributeBlob {
                 let items = store.items.lock().unwrap();
                 let mut blob = Self::new(items.len() as u32)?;
                 for (key, item) in items.iter() {
-                    if !matches!(item, AttrValue::Unknown(_)) {
+                    if let StoredValue::Value(item) = item {
                         blob.push(*key, item.clone())?;
                     }
                 }
@@ -1759,12 +1765,7 @@ pub(super) unsafe fn init_from_blob(dest: *mut c_void, data: *const u8, size: u3
     };
     if is_our_attr_vtable(dest.cast::<*const usize>().read_unaligned()) {
         let store = &(*(attr_owner(dest as usize) as *const AttrHeader)).attrs;
-        let previous = store.lock.with_lock(|| {
-            std::mem::replace(&mut *store.items.lock().unwrap(), items)
-        });
-        for (_, old) in previous {
-            old.release_if_unk();
-        }
+        store.replace_all(items);
         return S_OK;
     }
     let hr = com_call_slot(dest, 20, 0, 0, 0); // DeleteAllItems

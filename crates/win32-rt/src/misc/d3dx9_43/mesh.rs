@@ -38,8 +38,8 @@ const USAGE_COLOR: u8 = 10;
 
 // Indexed by D3DDECLTYPE, excluding UNUSED. Packed 10:10:10 and half
 // float formats occupy whole DWORDs.
-const TYPE_SIZE: [u16; 17] = [4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8];
-const END: Element = Element {
+pub(super) const TYPE_SIZE: [u16; 17] = [4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8];
+pub(super) const END: Element = Element {
     stream: 0xff,
     offset: 0,
     elem_type: 17,
@@ -257,6 +257,62 @@ pub(super) unsafe fn decl_stats(decl: *const Element, stream: u32) -> (u32, u32)
         }
     }
     (0, 0)
+}
+
+// ID3DXSkinInfo and ID3DXMesh keep their own validated stream-zero
+// declaration, even if its attributes cannot be represented by an FVF.
+pub(super) const MAX_DECLARATION: usize = 65;
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    pub(super) elements: [Element; MAX_DECLARATION],
+    pub(super) count: usize,
+    pub(super) stride: usize,
+    pub(super) fvf: u32,
+}
+
+impl Layout {
+    pub(super) unsafe fn read(data: *const Element) -> Result<Self, HRESULT> {
+        let mut elements = [END; MAX_DECLARATION];
+        let mut stride = 0;
+        for count in 0..MAX_DECLARATION {
+            let ptr = data.wrapping_add(count);
+            super::checked_range(ptr, 1, false)?;
+            let elem = ptr.read_unaligned();
+            elements[count] = elem;
+            if elem.stream == 0xff {
+                let mut fvf = 0;
+                // Valid declarations need not have an FVF equivalent.
+                if to_fvf(elements.as_ptr(), &mut fvf) < 0 {
+                    fvf = 0;
+                }
+                return Ok(Self {
+                    elements,
+                    count,
+                    stride,
+                    fvf,
+                });
+            }
+            if elem.stream != 0 {
+                return Err(D3DERR_INVALIDCALL);
+            }
+            let size = TYPE_SIZE
+                .get(elem.elem_type as usize)
+                .ok_or(D3DERR_INVALIDCALL)?;
+            stride = stride.max(elem.offset as usize + *size as usize);
+        }
+        Err(D3DERR_INVALIDCALL)
+    }
+
+    pub(super) unsafe fn from_fvf(fvf: u32) -> Result<Self, HRESULT> {
+        let mut elements = [END; MAX_DECLARATION];
+        let hr = from_fvf(fvf, elements.as_mut_ptr());
+        if hr < 0 { return Err(hr); }
+        Self::read(elements.as_ptr())
+    }
+
+    pub(super) fn attributes(&self) -> &[Element] {
+        &self.elements[..self.count]
+    }
 }
 
 #[cfg(test)]

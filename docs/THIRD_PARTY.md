@@ -50,22 +50,38 @@ existing checkout at its current revision. The runtime and ordinary builds work 
 ./scripts/third_party.sh wine-12
 python3 tools/wine_exports.py --since wine-11.23 gdiplus vcomp vcomp90 vcomp100 vcomp110 vcomp120 vcomp140 fwpuclnt
 python3 tools/wine_exports.py --summary shcore shlwapi wininet oleaut32
-python3 tools/wine_exports.py --check-bound-ordinals
 python3 -B -W error -m unittest tools.test_wine_exports
+python3 -B tools/wine_nls_bestfit.py --check
 cargo opsdb -- win32-sync
-cargo test -p win32-rt --target aarch64-apple-darwin --test export_catalog -- --test-threads=1
+python3 -B tools/wine_exports.py --all-dlls --check-bound-ordinals
+cargo opsdb -- doctor
+cargo test -p win32-rt --target aarch64-apple-darwin --test export_catalog --test wine_reference -- --include-ignored --test-threads=1 --nocapture
+cargo test -p win32-rt --example wine_gaps -- --test-threads=1
+mkdir -p out
+python3 -B tools/wine_exports.py --all-dlls | cargo run --quiet -p win32-rt --example wine_gaps > out/wine-gaps.tsv
 PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test os_guest_corpus -- win32_ --test-threads=1
+PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test wine_guest_corpus -- --test-threads=1
+PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test wine_abi_guests -- --ignored --test-threads=1
 ```
 
-The Python report compares x86-64 declarations and explicit ordinals against
-`db/win32_apis.tsv`. It leaves automatic ordinals unassigned and does not follow DLL aliases.
-The ordinal check scans every catalog DLL with a matching spec by default. It fails if
-a public named binding lacks its explicit Wine ordinal or a different name occupies that
-slot. It reports how many DLLs lack a matching spec. Pass specific DLL names to require
-those specs. The Rust registry test checks name and ordinal resolution in both directions.
-The two Windows guest programs exercise selected calls through the x64 ABI, including
-callbacks and stack arguments, in the interpreter, JIT and prewarmed AOT paths. See
-[Wine 12 binding coverage](WINE_BINDINGS.md) for the scope and limitations of these checks.
+The Python scanner compares literal DLLs in `db/win32_apis.tsv` to the optional
+checkout. An `@` means the declaration gives no fixed ordinal. By default
+`--check-bound-ordinals` scans matching catalog DLLs. Add `--all-dlls` to include
+every x64 DLL spec, even where the runtime has no provider yet. The checker rejects
+missing or conflicting slots for bound names. It reports the ODBC32 #86 spelling
+difference separately.
+
+The Rust tests follow DLL aliases and selected forwards, compare the registry to
+the catalog in both directions, and check the export list used for PE synthesis.
+`wine_gaps` reads the full TSV on stdin. It emits unresolved public names, vacant
+anonymous slots and mismatched ordinals, plus the original spec line for review.
+The report stays in the ignored `out/` directory.
+
+The Windows corpus requires Zig. The compiler ABI fixtures require Clang with
+the MSVC Windows target and `lld-link` on the search path. Both harnesses use
+private virtual drives. With `PORT_TEST_INTERP_LOOPS=1` they exercise interpreter,
+live JIT and prewarmed AOT execution. See [Wine 12 binding coverage](WINE_BINDINGS.md)
+for the definitions of the counts and the limits of the tests.
 
 ### Alan Wake 2 / engine middleware references
 Pinned to match the versions shipped by Alan Wake 2 v1.2.10:

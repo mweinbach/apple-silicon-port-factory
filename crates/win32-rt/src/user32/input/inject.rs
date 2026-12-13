@@ -286,6 +286,21 @@ pub(crate) fn mouse(dx: i32, dy: i32, data: u32, flags: u32, time: u32, extra: u
         }
         if code == wm::MOUSEMOVE {
             cursor::set_cached_pos(pt);
+            // Capture accepted packets before queue coalescing. For an
+            // absolute input preserve sub-pixel device data if the original
+            // coordinate still maps to the final, possibly clipped pixel.
+            let absolute = if flags & ABSOLUTE != 0 {
+                let screen = misc::virtual_screen();
+                let requested = POINT {
+                    x: normalize(dx, screen.left, screen.width()),
+                    y: normalize(dy, screen.top, screen.height()),
+                };
+                (requested == pt && (flags & VIRTUALDESK != 0 || screen == super::super::monitor::primary_rect()))
+                    .then_some(POINT { x: dx.clamp(0, 65535), y: dy.clamp(0, 65535) })
+            } else {
+                None
+            };
+            super::pointer::record_move(pt, time, extra, absolute);
         }
         crate::misc::gameinput::on_mouse_changed();
         msg.wparam |= mk_state();

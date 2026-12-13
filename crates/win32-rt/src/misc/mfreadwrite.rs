@@ -1,13 +1,18 @@
 //! Windows Media Foundation Read/Write (`mfreadwrite.dll`).
 //!
-//! Wraps an existing IMFMediaSource in the native IMFSourceReader pipeline.
+//! Opens supported local audio and video files, registered handler URLs,
+//! byte streams and IMFMediaSource objects through IMFSourceReader.
+//! Wraps existing media sinks with an event-driven IMFSinkWriterEx,
+//! including passthrough, PCM conversion and synchronous registered encoders.
 //! Implements `MFCreateSinkWriterFromURL` returning a real `IMFSinkWriter` /
 //! `IMFSinkWriterEx` COM object backed by Apple VideoToolbox (H.264/HEVC),
 //! Apple AudioToolbox (AAC-LC), and pure-Rust ISO BMFF MP4 / RIFF WAVE / RIFF AVI
 //! container muxers writing to host files or guest `IMFByteStream`s.
 
 mod codecs;
+mod media_sink;
 mod muxer;
+pub(crate) use muxer::sink::{Mp4Mode, Mp4Sink};
 mod writer;
 
 use std::ffi::c_void;
@@ -110,6 +115,22 @@ const _: () = {
 // Win64 Export Facade
 // ============================================================================
 
+pub unsafe extern "win64" fn MFCreateSourceReaderFromURL(
+    url: *const u16,
+    attributes: *mut c_void,
+    reader: *mut *mut c_void,
+) -> HRESULT {
+    super::mf::source_resolver::create_reader(None, url, attributes, reader)
+}
+
+pub unsafe extern "win64" fn MFCreateSourceReaderFromByteStream(
+    stream: *mut c_void,
+    attributes: *mut c_void,
+    reader: *mut *mut c_void,
+) -> HRESULT {
+    super::mf::source_resolver::create_reader(Some(stream), std::ptr::null(), attributes, reader)
+}
+
 /// Entry point corresponding to Wine 12.0-rc2 dlls/mfreadwrite/reader.c.
 /// The reader owns its source unless the disconnect attribute is set.
 pub unsafe extern "win64" fn MFCreateSourceReaderFromMediaSource(
@@ -118,6 +139,14 @@ pub unsafe extern "win64" fn MFCreateSourceReaderFromMediaSource(
     reader: *mut *mut c_void,
 ) -> HRESULT {
     super::mf::source_reader::create_source_reader_from_media_source(source, attributes, reader)
+}
+
+pub unsafe extern "win64" fn MFCreateSinkWriterFromMediaSink(
+    sink: *mut c_void,
+    attributes: *mut c_void,
+    writer: *mut *mut c_void,
+) -> HRESULT {
+    media_sink::create(sink, attributes, writer)
 }
 
 pub unsafe extern "win64" fn MFCreateSinkWriterFromURL(

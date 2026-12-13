@@ -5,7 +5,7 @@
 use super::*;
 use crate::strings::{from_ansi_opt, from_wide_opt};
 
-fn user_product(user: &str, code: &str, branch: &str) -> Option<Key> {
+pub(super) fn user_product(user: &str, code: &str, branch: &str) -> Option<Key> {
     Key::open(
         HKLM,
         &format!(r"{INSTALLER}\UserData\{user}\Products\{code}\{branch}"),
@@ -22,17 +22,21 @@ fn registered(mode: Context, user: &str, kind: &str, product: &str) -> Option<Ke
     Key::open(root, &path)
 }
 
+pub(super) fn product_context(current: &str, code: &str) -> Option<Context> {
+    [Context::Managed, Context::User, Context::Machine]
+        .into_iter()
+        .find(|&mode| {
+            (!current.is_empty() || matches!(mode, Context::Machine))
+                && registered(mode, current, "Products", code).is_some()
+        })
+}
+
 pub(in crate::misc::msi) fn product_state(product: &str) -> INSTALLSTATE {
     let Some(code) = packed(product) else {
         return INSTALLSTATE_INVALIDARG;
     };
     let current = user_sid().unwrap_or_default();
-    let mode = [Context::Managed, Context::User, Context::Machine]
-        .into_iter()
-        .find(|&mode| {
-            (!current.is_empty() || matches!(mode, Context::Machine))
-                && registered(mode, &current, "Products", &code).is_some()
-        });
+    let mode = product_context(&current, &code);
     let sid = if matches!(mode, Some(Context::Machine)) {
         LOCAL_SYSTEM
     } else {
@@ -57,20 +61,7 @@ pub(in crate::misc::msi) fn product_state(product: &str) -> INSTALLSTATE {
 }
 
 fn windows_installer_value(key: &Key) -> Option<u32> {
-    let mut installed = 0u32;
-    let mut bytes = 4;
-    let rc = unsafe {
-        RegGetValueW(
-            key.0,
-            std::ptr::null(),
-            to_wide_z("WindowsInstaller").as_ptr(),
-            0x10,
-            null_mut(),
-            (&mut installed as *mut u32).cast(),
-            &mut bytes,
-        )
-    };
-    (rc == ERROR_SUCCESS && bytes == 4).then_some(installed)
+    product::dword(key, "WindowsInstaller").ok().flatten()
 }
 
 fn is_source(path: &str) -> bool {
@@ -122,24 +113,20 @@ pub(in crate::misc::msi) fn feature_state(
     })
 }
 
-pub(in crate::misc::msi) fn component_path(
+/// Return the Installer registration without touching the filesystem.
+/// AppSearch and costing validate mount scope before checking a key path.
+pub(in crate::misc::msi) fn component_registration(
     product: &str,
     component: &str,
     sid: Option<&str>,
     context: u32,
-) -> Result<(INSTALLSTATE, String), INSTALLSTATE> {
+) -> Result<(bool, String), INSTALLSTATE> {
     let code = packed(product).ok_or(INSTALLSTATE_INVALIDARG)?;
     let comp = packed(component).ok_or(INSTALLSTATE_INVALIDARG)?;
-    if context == 0 || context & !7 != 0 || (context == 4 && sid.is_some()) {
-        return Err(INSTALLSTATE_INVALIDARG);
-    }
+    let sid = enumeration_user(sid, context).map_err(|_| INSTALLSTATE_INVALIDARG)?;
     let user = if context & 3 != 0 { user_sid() } else { None };
-    if let Some(sid) = sid {
-        if !sid.eq_ignore_ascii_case("S-1-1-0")
-            && !user.as_ref().is_some_and(|u| u.eq_ignore_ascii_case(sid))
-        {
-            return Err(INSTALLSTATE_UNKNOWN);
-        }
+    if sid.is_some_and(|sid| !user.as_ref().is_some_and(|u| u.eq_ignore_ascii_case(sid))) {
+        return Err(INSTALLSTATE_UNKNOWN);
     }
     // When both keys exist MSI resolves a machine component first.
     for candidate in [(context & 4 != 0).then_some(LOCAL_SYSTEM), user.as_deref()]
@@ -152,6 +139,16 @@ pub(in crate::misc::msi) fn component_path(
         let Some(path) = key.text(&code).map_err(|_| INSTALLSTATE_BADCONFIG)? else {
             continue;
         };
+        // Both user contexts share the same component value. An explicit
+        // context must not resolve a product owned solely by the other one.
+        if candidate != LOCAL_SYSTEM
+            && context & 3 != 3
+            && component::client_contexts(candidate, &code).map_err(|_| INSTALLSTATE_BADCONFIG)?
+                & context
+                == 0
+        {
+            continue;
+        }
         let has_product = if candidate == LOCAL_SYSTEM {
             registered(Context::Machine, candidate, "Products", &code).is_some()
         } else {
@@ -163,34 +160,25 @@ pub(in crate::misc::msi) fn component_path(
                 .as_ref()
                 .and_then(windows_installer_value)
                 .is_some();
-        let present = installed
-            && !path.is_empty()
-            && crate::path::to_host(&path).is_some_and(|p| p.exists());
-        return Ok((
-            if present {
-                INSTALLSTATE_LOCAL
-            } else {
-                INSTALLSTATE_ABSENT
-            },
-            path,
-        ));
-    }
-    if context & 4 != 0 {
-        let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(path) = st
-            .products
-            .get(&product.to_ascii_uppercase())
-            .and_then(|p| {
-                p.components
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(component))
-                    .map(|(_, v)| v.clone())
-            })
-        {
-            return Ok((INSTALLSTATE_LOCAL, path));
-        }
+        return Ok((installed, path));
     }
     Err(INSTALLSTATE_UNKNOWN)
+}
+
+pub(in crate::misc::msi) fn component_path(
+    product: &str,
+    component: &str,
+    sid: Option<&str>,
+    context: u32,
+) -> Result<(INSTALLSTATE, String), INSTALLSTATE> {
+    let (installed, path) = component_registration(product, component, sid, context)?;
+    let present = installed && feature::installed_path_exists(&path);
+    let state = if present {
+        INSTALLSTATE_LOCAL
+    } else {
+        INSTALLSTATE_ABSENT
+    };
+    Ok((state, path))
 }
 
 unsafe fn query_component(
@@ -272,4 +260,40 @@ pub unsafe extern "win64" fn MsiQueryComponentStateW(
     )
     .err()
     .unwrap_or(ERROR_SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::Fixture;
+    use super::*;
+
+    #[test]
+    fn component_registration_respects_owner_context_before_any_file_lookup() {
+        let product = "{DBCCE99F-DE12-4889-A3EC-A52027842B8D}";
+        let component = "{F19D9643-8D14-402D-9395-3B05D07F6448}";
+        let code = packed(product).unwrap();
+        let id = packed(component).unwrap();
+        let sid = user_sid().unwrap();
+        let query = |user, mask| component_registration(product, component, user, mask);
+        let user_path = r"Q:\User\tool.dll";
+        let machine_path = r"Q:\Machine\tool.dll";
+        let key = |user: &str| format!(r"{INSTALLER}\UserData\{user}\Components\{id}");
+        unsafe {
+            let _managed = Fixture::new(HKLM, Context::Managed.key(&sid, "Products", &code).1);
+            let _user = Fixture::with_value(key(&sid), &code, user_path);
+            assert_eq!(query(None, 2), Err(INSTALLSTATE_UNKNOWN));
+            assert_eq!(query(Some(&sid), 1), Ok((true, user_path.to_owned())));
+            assert_eq!(query(Some(LOCAL_SYSTEM), 7), Err(INSTALLSTATE_INVALIDARG));
+            assert_eq!(query(Some(&sid), 4), Err(INSTALLSTATE_INVALIDARG));
+            assert_eq!(query(None, 8), Err(INSTALLSTATE_INVALIDARG));
+            let _machine = Fixture::with_value(key(LOCAL_SYSTEM), &code, machine_path);
+            assert_eq!(query(None, 4), Ok((false, machine_path.to_owned())));
+            let _product = Fixture::new(HKLM, Context::Machine.key("", "Products", &code).1);
+            assert_eq!(
+                query(Some("s-1-1-0"), 7),
+                Ok((true, machine_path.to_owned()))
+            );
+            assert_eq!(query(None, 3), Ok((true, user_path.to_owned())));
+        }
+    }
 }

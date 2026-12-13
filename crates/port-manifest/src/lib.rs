@@ -7,6 +7,8 @@
 //! `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-apple-darwin`.
 
 pub mod api_sets;
+pub mod crt_forwards;
+pub mod d3dx_forwards;
 pub mod dll_map;
 pub mod knobs;
 pub mod manifest;

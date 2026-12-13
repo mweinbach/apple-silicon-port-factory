@@ -14,14 +14,17 @@
 //!   category sets, GUID descriptions, and GUID DWORDs.
 //! - `CLSID_TF_DisplayAttributeMgr`: `ITfDisplayAttributeMgr` (6 slots),
 //!   `ITfDisplayAttributeInfo` (8 slots), `IEnumTfDisplayAttributeInfo`.
-//! - `CLSID_TF_LangBarMgr`: `ITfLangBarMgr` (12 slots).
+//! - `CLSID_TF_LangBarMgr`: `ITfLangBarMgr` (12 slots) and per-thread
+//!   `ITfLangBarItemMgr` (15 slots) with `IEnumTfLangBarItems`.
 //! - Standard `msctf.dll` entry points: `TF_CreateThreadMgr`, `TF_GetThreadMgr`,
 //!   `TF_CreateInputProcessorProfiles`, `TF_CreateDisplayAttributeMgr`,
-//!   `TF_CreateCategoryMgr`, `TF_CreateLangBarMgr`,
-//!   `TF_InvalidAssemblyListCacheIfExist`, `SetInputScope`, `SetInputScopes`.
+//!   `TF_CreateCategoryMgr`, `TF_CreateLangBarMgr`, `TF_CreateLangBarItemMgr`,
+//!   `TF_InvalidAssemblyListCacheIfExist`, `SetInputScope`, `SetInputScopes`,
+//!   `SetInputScopeXML` and `ITfInputScope` through `GUID_PROP_INPUTSCOPE`.
 
 mod abi;
 mod context;
+mod input_scope;
 mod profiles;
 mod range;
 mod thread_mgr;
@@ -29,7 +32,8 @@ mod thread_mgr;
 use abi::{
     read_guid_from_bytes, write_null_out, CLASS_E_NOAGGREGATION, CLSID_TF_CATEGORYMGR,
     CLSID_TF_DISPLAYATTRIBUTEMGR, CLSID_TF_INPUTPROCESSORPROFILES, CLSID_TF_LANGBARMGR,
-    CLSID_TF_THREADMGR, IID_ITFCATEGORYMGR, IID_ITFDISPLAYATTRIBUTEMGR, IID_ITFLANGBARMGR,
+    CLSID_TF_LANGBARITEMMGR, CLSID_TF_THREADMGR, IID_ITFCATEGORYMGR, IID_ITFDISPLAYATTRIBUTEMGR,
+    IID_ITFLANGBARITEMMGR, IID_ITFLANGBARMGR,
     IID_IUNKNOWN,
 };
 use profiles::{
@@ -41,19 +45,10 @@ use thread_mgr::{
     tm_supports_iid,
 };
 use crate::types::*;
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{LazyLock, Mutex};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
-
-// ---------------------------------------------------------------------------
-// Per-HWND InputScope storage (`SetInputScope`, `SetInputScopes`)
-// ---------------------------------------------------------------------------
-
-static INPUT_SCOPES: LazyLock<Mutex<HashMap<usize, Vec<i32>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 // ---------------------------------------------------------------------------
 // COM class factory entry point (wired into ole32.rs)
@@ -72,11 +67,12 @@ pub unsafe fn create_instance(
         || cls == CLSID_TF_INPUTPROCESSORPROFILES
         || cls == CLSID_TF_CATEGORYMGR
         || cls == CLSID_TF_DISPLAYATTRIBUTEMGR
-        || cls == CLSID_TF_LANGBARMGR;
+        || cls == CLSID_TF_LANGBARMGR
+        || cls == CLSID_TF_LANGBARITEMMGR;
     if !is_tsf {
         return None;
     }
-    if out.is_null() {
+    if !abi::valid_output(out) {
         return Some(E_POINTER);
     }
     write_null_out(out);
@@ -87,7 +83,10 @@ pub unsafe fn create_instance(
         return Some(E_INVALIDARG);
     };
 
-    if cls == CLSID_TF_THREADMGR {
+    if cls == CLSID_TF_THREADMGR || cls == CLSID_TF_LANGBARITEMMGR {
+        if cls == CLSID_TF_LANGBARITEMMGR && want != IID_ITFLANGBARITEMMGR && want != IID_IUNKNOWN {
+            return Some(E_NOINTERFACE);
+        }
         if !tm_supports_iid(&want) {
             return Some(E_NOINTERFACE);
         }
@@ -198,49 +197,46 @@ pub unsafe extern "win64" fn TF_CreateLangBarMgr(pppbm: *mut *mut c_void) -> HRE
     S_OK
 }
 
+pub unsafe extern "win64" fn TF_CreateLangBarItemMgr(out: *mut *mut c_void) -> HRESULT {
+    if !abi::valid_output(out) {
+        return E_INVALIDARG;
+    }
+    let base = get_or_create_thread_mgr();
+    let hr = tm_qi_common(base, abi::guid_as_ptr(&IID_ITFLANGBARITEMMGR), out);
+    tm_release_common(base);
+    hr
+}
+
 pub unsafe extern "win64" fn TF_InvalidAssemblyListCacheIfExist() -> HRESULT {
     S_OK
 }
 
 pub unsafe extern "win64" fn SetInputScope(hwnd: HWND, inputscope: i32) -> HRESULT {
-    if hwnd.is_null() {
-        return E_INVALIDARG;
-    }
-    let mut map = INPUT_SCOPES.lock().unwrap();
-    if inputscope == 0 {
-        map.remove(&(hwnd as usize));
-    } else {
-        map.insert(hwnd as usize, vec![inputscope]);
-    }
-    S_OK
+    input_scope::set(hwnd, inputscope)
 }
 
 pub unsafe extern "win64" fn SetInputScopes(
     hwnd: HWND,
     p_input_scopes: *const i32,
     c_input_scopes: u32,
-    _ppsz_phrase_list: *const LPCWSTR,
-    _c_phrases: u32,
-    _psz_reg_exp: LPCWSTR,
-    _psz_srgs: LPCWSTR,
+    ppsz_phrase_list: *const LPCWSTR,
+    c_phrases: u32,
+    psz_reg_exp: LPCWSTR,
+    psz_srgs: LPCWSTR,
 ) -> HRESULT {
-    if hwnd.is_null() {
-        return E_INVALIDARG;
-    }
-    if c_input_scopes > 0 && p_input_scopes.is_null() {
-        return E_INVALIDARG;
-    }
-    let mut scopes = Vec::with_capacity(c_input_scopes as usize);
-    for i in 0..c_input_scopes as usize {
-        scopes.push(std::ptr::read_unaligned(p_input_scopes.add(i)));
-    }
-    let mut map = INPUT_SCOPES.lock().unwrap();
-    if scopes.is_empty() {
-        map.remove(&(hwnd as usize));
-    } else {
-        map.insert(hwnd as usize, scopes);
-    }
-    S_OK
+    input_scope::set_many(
+        hwnd,
+        p_input_scopes,
+        c_input_scopes,
+        ppsz_phrase_list,
+        c_phrases,
+        psz_reg_exp,
+        psz_srgs,
+    )
+}
+
+pub unsafe extern "win64" fn SetInputScopeXML(hwnd: HWND, xml: LPCWSTR) -> HRESULT {
+    input_scope::set_xml(hwnd, xml)
 }
 
 #[cfg(test)]

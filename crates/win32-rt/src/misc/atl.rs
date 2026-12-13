@@ -1036,62 +1036,46 @@ pub unsafe extern "win64" fn AtlWaitWithMessageLoop(handle: HANDLE) -> BOOL {
 // Persistence, TypeLib & Category Helpers
 // ---------------------------------------------------------------------------
 
+pub(super) mod persist;
+
 pub unsafe extern "win64" fn AtlIPersistStreamInit_Load(
     p_stm: *mut c_void,
     p_map: *const c_void,
     p_this: *mut c_void,
     p_unk: *mut c_void,
 ) -> HRESULT {
-    if p_stm.is_null() {
-        return E_POINTER;
-    }
-    if p_map.is_null() || p_this.is_null() || p_unk.is_null() {
-        return S_OK;
-    }
-    S_OK
+    persist::stream_load(ATL_VER_30, p_stm, p_map, p_this, p_unk)
 }
 
 pub unsafe extern "win64" fn AtlIPersistStreamInit_Save(
     p_stm: *mut c_void,
-    _f_clear_dirty: BOOL,
+    f_clear_dirty: BOOL,
     p_map: *const c_void,
     p_this: *mut c_void,
     p_unk: *mut c_void,
 ) -> HRESULT {
-    if p_stm.is_null() {
-        return E_POINTER;
-    }
-    if p_map.is_null() || p_this.is_null() || p_unk.is_null() {
-        return S_OK;
-    }
-    S_OK
+    persist::stream_save(ATL_VER_30, p_stm, f_clear_dirty, p_map, p_this, p_unk)
 }
 
 pub unsafe extern "win64" fn AtlIPersistPropertyBag_Load(
     p_prop_bag: *mut c_void,
-    _p_error_log: *mut c_void,
-    _p_map: *const c_void,
-    _p_this: *mut c_void,
-    _p_unk: *mut c_void,
+    p_error_log: *mut c_void,
+    p_map: *const c_void,
+    p_this: *mut c_void,
+    p_unk: *mut c_void,
 ) -> HRESULT {
-    if p_prop_bag.is_null() {
-        return E_POINTER;
-    }
-    S_OK
+    persist::bag_load(ATL_VER_30, p_prop_bag, p_error_log, p_map, p_this, p_unk)
 }
 
 pub unsafe extern "win64" fn AtlIPersistPropertyBag_Save(
     p_prop_bag: *mut c_void,
-    _f_clear_dirty: BOOL,
-    _f_save_all: BOOL,
-    _p_map: *const c_void,
-    _p_this: *mut c_void,
-    _p_unk: *mut c_void,
+    f_clear_dirty: BOOL,
+    f_save_all: BOOL,
+    p_map: *const c_void,
+    p_this: *mut c_void,
+    p_unk: *mut c_void,
 ) -> HRESULT {
-    if p_prop_bag.is_null() {
-        return E_POINTER;
-    }
-    S_OK
+    persist::bag_save(ATL_VER_30, p_prop_bag, f_clear_dirty, f_save_all, p_map, p_this, p_unk)
 }
 
 pub unsafe extern "win64" fn AtlRegisterClassCategoriesHelper(
@@ -1276,29 +1260,93 @@ pub unsafe extern "win64" fn AtlGetObjectSourceInterface(
     hr
 }
 
+// ATL resource selectors are optional "\N" suffixes (atlbase.h). Validate
+// the guest suffix before appending it to an otherwise trusted module path.
+unsafe fn typelib_suffix(index: LPCWSTR) -> Result<Vec<u16>, HRESULT> {
+    let mut units = Vec::new();
+    if index.is_null() {
+        return Ok(units);
+    }
+    for n in 0..u16::MAX as usize / 2 {
+        let p = index.wrapping_add(n);
+        if crate::kernel32::memory::inaccessible(p as usize, 2, false).is_some() {
+            return Err(E_POINTER);
+        }
+        match (n, p.read_unaligned()) {
+            (1, 0) => return Err(E_INVALIDARG),
+            (_, 0) => return Ok(units),
+            (0, 92) => units.push(92),
+            (1.., ch @ 48..=57) => units.push(ch),
+            _ => return Err(E_INVALIDARG),
+        }
+    }
+    Err(TYPE_E_CANTLOADLIBRARY)
+}
+
+// Type-library loading, sidecar fallback and registration adapted from Wine
+// 12.0-rc2 dlls/atl/atl.c (Stefan Leichter and Jacek Caban for CodeWeavers,
+// Copyright 2012, LGPL-2.1-or-later). Keep the path in the guest namespace.
 pub(crate) unsafe fn atl_load_typelib_impl(
     inst: HINSTANCE,
     lpsz_index: LPCWSTR,
     pbstr_path: *mut *mut u16,
     pp_typelib: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(pp_typelib);
-    if !pbstr_path.is_null() {
-        std::ptr::write_unaligned(pbstr_path, std::ptr::null_mut());
+    if pbstr_path.is_null() || pp_typelib.is_null()
+        || crate::kernel32::memory::inaccessible(pbstr_path as usize, 8, true).is_some()
+        || crate::kernel32::memory::inaccessible(pp_typelib as usize, 8, true).is_some()
+    {
+        return E_POINTER;
     }
-    let mut path_buf = vec![0u16; 260];
+    write_null_out(pp_typelib);
+    write_null_out(pbstr_path);
+    let index = match typelib_suffix(lpsz_index) {
+        Ok(index) => index,
+        Err(hr) => return hr,
+    };
+    let mut path_buf = vec![0u16; u16::MAX as usize / 2];
     let path_len = GetModuleFileNameW(inst, path_buf.as_mut_ptr(), path_buf.len() as u32) as usize;
     if path_len == 0 {
         let err = crate::kernel32::process::GetLastError();
         return if err == 0 { E_FAIL } else { (0x8007_0000u32 | (err & 0xFFFF)) as i32 };
     }
-    let mut full_path = String::from_utf16_lossy(&path_buf[..path_len]);
-    if !lpsz_index.is_null() {
-        full_path.push_str(&read_wide_z(lpsz_index));
+    if path_len >= path_buf.len() {
+        return TYPE_E_CANTLOADLIBRARY;
     }
-    // No built-in oleaut32 TypeLib parser is available yet; fail honestly with TYPE_E_CANTLOADLIBRARY.
-    log::debug!("atl: AtlLoadTypeLib({full_path:?}) -> TYPE_E_CANTLOADLIBRARY");
-    TYPE_E_CANTLOADLIBRARY
+    path_buf.truncate(path_len);
+    if index.len() + path_len >= u16::MAX as usize / 2 {
+        return TYPE_E_CANTLOADLIBRARY;
+    }
+    path_buf.extend_from_slice(&index);
+    path_buf.push(0);
+    let mut lib = std::ptr::null_mut();
+    let mut hr = super::oleaut32::LoadTypeLib(path_buf.as_ptr(), &mut lib);
+    if hr < 0 {
+        // Replace only the filename extension. Do not include a resource
+        // selector or truncate a dotted directory in the fallback path.
+        path_buf.truncate(path_len);
+        if let Some(at) = path_buf.iter().rposition(|&ch| matches!(ch, 46 | 47 | 92)) {
+            if path_buf[at] == b'.' as u16 {
+                path_buf.truncate(at);
+            }
+        }
+        path_buf.extend(".tlb\0".encode_utf16());
+        hr = super::oleaut32::LoadTypeLib(path_buf.as_ptr(), &mut lib);
+    }
+    if hr < 0 {
+        return hr;
+    }
+    if lib.is_null() {
+        return TYPE_E_CANTLOADLIBRARY;
+    }
+    let path = SysAllocString(path_buf.as_ptr());
+    if path.is_null() {
+        com_call_release(lib);
+        return E_OUTOFMEMORY;
+    }
+    pbstr_path.write_unaligned(path);
+    pp_typelib.write_unaligned(lib);
+    S_OK
 }
 
 pub(crate) unsafe fn atl_register_typelib_impl(inst: HINSTANCE, index: LPCWSTR) -> HRESULT {
@@ -1308,11 +1356,39 @@ pub(crate) unsafe fn atl_register_typelib_impl(inst: HINSTANCE, index: LPCWSTR) 
     if hr < 0 {
         return hr;
     }
-    if !tlib.is_null() {
-        com_call_release(tlib);
+    let hr = super::oleaut32::RegisterTypeLib(tlib, path, std::ptr::null());
+    com_call_release(tlib);
+    SysFreeString(path);
+    hr
+}
+
+pub(super) unsafe fn atl_unregister_typelib_impl(inst: HINSTANCE, index: LPCWSTR) -> HRESULT {
+    let mut path = std::ptr::null_mut();
+    let mut lib = std::ptr::null_mut();
+    let hr = atl_load_typelib_impl(inst, index, &mut path, &mut lib);
+    if hr < 0 {
+        return hr;
     }
     SysFreeString(path);
-    E_NOTIMPL
+    // TLIBATTR layout from include/oaidl.idl, borrowed until ReleaseTLibAttr.
+    let mut attr: *const u8 = std::ptr::null();
+    let mut hr = crate::com::com_call_slot(lib, 7, &mut attr as *mut _ as u64, 0, 0);
+    if hr >= 0 {
+        if attr.is_null() {
+            hr = E_FAIL;
+        } else {
+            hr = super::oleaut32::UnRegisterTypeLib(
+                attr.cast(),
+                attr.add(24).cast::<u16>().read_unaligned(),
+                attr.add(26).cast::<u16>().read_unaligned(),
+                attr.add(16).cast::<u32>().read_unaligned(),
+                attr.add(20).cast::<u32>().read_unaligned(),
+            );
+            crate::com::com_call_slot(lib, 12, attr as u64, 0, 0);
+        }
+    }
+    com_call_release(lib);
+    hr
 }
 
 // ---------------------------------------------------------------------------
@@ -3669,12 +3745,13 @@ pub unsafe extern "win64" fn AtlModuleRegisterTypeLib(
 
 pub unsafe extern "win64" fn AtlModuleUnRegisterTypeLib(
     p_m: *mut AtlModuleW,
-    _lpsz_index: LPCWSTR,
+    lpsz_index: LPCWSTR,
 ) -> HRESULT {
     if p_m.is_null() {
         return E_INVALIDARG;
     }
-    E_NOTIMPL
+    let inst = std::ptr::addr_of!((*p_m).h_inst_typelib).read_unaligned();
+    atl_unregister_typelib_impl(inst, lpsz_index)
 }
 
 pub unsafe extern "win64" fn AtlModuleUpdateRegistryFromResourceD(

@@ -20,6 +20,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod frame;
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[
     (248, "OleIconToCursor"),
@@ -1221,24 +1223,36 @@ pub unsafe extern "win64" fn OleIconToCursor(_hinst_exe: HINSTANCE, h_icon: usiz
 pub unsafe extern "win64" fn OleCreatePropertyFrameIndirect(
     lp_params: *const OCPFIPARAMS,
 ) -> HRESULT {
-    if lp_params.is_null() {
+    // Wine 12.0-rc2 dlls/oleaut32/olepropframe.c checks the full
+    // OCPFIPARAMS size and page array even for zero pages. Check the
+    // leading count separately so short structures are safe to reject.
+    use crate::kernel32::memory::inaccessible;
+    let size = std::mem::size_of::<OCPFIPARAMS>();
+    if lp_params.is_null() || inaccessible(lp_params as usize, 4, false).is_some() {
+        return E_POINTER;
+    }
+    if lp_params.cast::<u32>().read_unaligned() as usize != size {
+        return E_INVALIDARG;
+    }
+    if inaccessible(lp_params as usize, size, false).is_some() {
         return E_POINTER;
     }
     let params = std::ptr::read_unaligned(lp_params);
-    if (params.cbStructSize as usize) < std::mem::size_of::<OCPFIPARAMS>() {
-        return E_INVALIDARG;
-    }
-    if params.cObjects > 0 && params.lplpUnk.is_null() {
-        return E_POINTER;
-    }
-    if params.cPages > 0 && params.lpPages.is_null() {
+    if params.lpPages.is_null() || (params.cObjects > 0 && params.lplpUnk.is_null()) {
         return E_POINTER;
     }
     if params.cPages == 0 {
         return S_OK;
     }
-    E_NOTIMPL
+    frame::run(&params)
 }
+
+// The ninth argument starts the Darwin stack tail. Consume its entire
+// Win64 slot so dwReserved and pvReserved remain at SP+8 and SP+16.
+#[cfg(target_arch = "aarch64")]
+type PropertyFrameLcidSlot = u64;
+#[cfg(not(target_arch = "aarch64"))]
+type PropertyFrameLcidSlot = LCID;
 
 pub unsafe extern "win64" fn OleCreatePropertyFrame(
     hwnd_owner: HWND,
@@ -1249,7 +1263,7 @@ pub unsafe extern "win64" fn OleCreatePropertyFrame(
     pp_unk: *mut *mut c_void,
     c_pages: u32,
     p_page_clsid: *const Guid,
-    lcid: LCID,
+    lcid: PropertyFrameLcidSlot,
     _dw_reserved: u32,
     _pv_reserved: *mut c_void,
 ) -> HRESULT {
@@ -1266,7 +1280,7 @@ pub unsafe extern "win64" fn OleCreatePropertyFrame(
         cPages: c_pages,
         _pad2: 0,
         lpPages: p_page_clsid,
-        lcid,
+        lcid: lcid as LCID,
         dispidInitialProperty: 0,
     };
     OleCreatePropertyFrameIndirect(&params)
@@ -1606,6 +1620,31 @@ mod tests {
 
             com_call_release(pic);
             com_call_release(stm);
+        }
+    }
+
+    #[test]
+    fn property_frame_automation_forwards_validate_win64_parameters() {
+        unsafe {
+            assert_eq!(std::mem::size_of::<OCPFIPARAMS>(), 72);
+            let mut bytes = [0u8; 74];
+            let ptr = bytes.as_mut_ptr().add(1).cast::<OCPFIPARAMS>();
+            assert_eq!(OleCreatePropertyFrameIndirect(ptr), E_INVALIDARG);
+            ptr.cast::<u32>().write_unaligned(72);
+            assert_eq!(OleCreatePropertyFrameIndirect(ptr), E_POINTER);
+            std::ptr::addr_of_mut!((*ptr).lpPages).write_unaligned(&IID_IUnknown);
+            assert_eq!(OleCreatePropertyFrameIndirect(ptr), S_OK);
+            std::ptr::addr_of_mut!((*ptr).cPages).write_unaligned(1);
+            assert_eq!(OleCreatePropertyFrameIndirect(ptr), 0x8004_0154u32 as i32);
+            std::ptr::addr_of_mut!((*ptr).cPages).write_unaligned(101);
+            assert_eq!(OleCreatePropertyFrameIndirect(ptr), E_INVALIDARG);
+            for (slot, name, function) in [
+                (416, "OleCreatePropertyFrameIndirect", OleCreatePropertyFrameIndirect as *const ()),
+                (417, "OleCreatePropertyFrame", OleCreatePropertyFrame as *const ()),
+            ] {
+                assert_eq!(crate::lookup("oleaut32.dll", name), Some(function));
+                assert_eq!(crate::lookup_ordinal("oleaut32.dll", slot), Some(function));
+            }
         }
     }
 

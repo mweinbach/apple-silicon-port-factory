@@ -757,10 +757,91 @@ mod tests {
             assert_eq!(lookup_ssn_by_name(non_syscall), None);
         }
 
-        // Every other Nt*/Zw* export must support numbered calls.
+        // A Wine 12 named import and a Windows 19045 numbered service are
+        // separate interfaces. These handlers are available by name only.
+        // Check the native signature, direct registration and public lookup
+        // for every one. Adding numbered dispatch requires moving the entry
+        // into the table above, never silently assigning a guessed index.
+        let mut named_imports = HashSet::new();
+        type P = *mut c_void;
+        type R = *const c_void;
+        macro_rules! named {
+            ($entry:ident, ($($arg:ty),*) -> $ret:ty) => {{
+                let _: unsafe extern "win64" fn($($arg),*) -> $ret = ntdll::$entry;
+                let name = stringify!($entry);
+                assert!(named_imports.insert(name), "duplicate named NT import {name}");
+                let mut entries = ntdll::EXPORTS.iter().filter(|e| e.name == name);
+                let export = entries.next().unwrap_or_else(|| panic!("missing NT export {name}"));
+                assert!(entries.next().is_none(), "duplicate NT export {name}");
+                assert_eq!(crate::lookup("ntdll.dll", name), Some(export.ptr.0), "{name}");
+                assert_eq!(lookup_ssn_by_name(name), None, "{name}");
+                assert_eq!(lookup_ssn_by_name(&format!("Zw{}", &name[2..])), None, "{name}");
+            }};
+        }
+        named!(NtAccessCheck, (*const u8, HANDLE, u32, *const u8, *mut u8, *mut u32, *mut u32, *mut NTSTATUS) -> NTSTATUS);
+        named!(NtAddAtom, (*const u16, u32, *mut u16) -> NTSTATUS);
+        named!(NtDeleteAtom, (u32) -> NTSTATUS);
+        named!(NtFindAtom, (*const u16, u32, *mut u16) -> NTSTATUS);
+        named!(NtQueryInformationAtom, (u32, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtAreMappedFilesTheSame, (R, R) -> NTSTATUS);
+        named!(NtCompareObjects, (HANDLE, HANDLE) -> NTSTATUS);
+        named!(NtCreateSectionEx, (*mut HANDLE, u32, R, *const i64, u32, u32, HANDLE, R, u32) -> NTSTATUS);
+        named!(NtEnumerateValueKey, (HANDLE, u32, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtQueryValueKey, (HANDLE, *const ntdll::UNICODE_STRING, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtQueryMultipleValueKey, (HANDLE, *mut u8, u32, *mut u8, *mut u32, *mut u32) -> NTSTATUS);
+        named!(NtEnumerateKey, (HANDLE, u32, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtQueryKey, (HANDLE, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtOpenKeyEx, (*mut HANDLE, u32, R, u32) -> NTSTATUS);
+        named!(NtIsProcessInJob, (HANDLE, HANDLE) -> NTSTATUS);
+        named!(NtQueryInformationJobObject, (HANDLE, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtLockVirtualMemory, (HANDLE, *mut P, *mut usize, u32) -> NTSTATUS);
+        named!(NtUnlockVirtualMemory, (HANDLE, *mut P, *mut usize, u32) -> NTSTATUS);
+        named!(NtMapViewOfSectionEx, (HANDLE, HANDLE, *mut P, *const i64, *mut usize, u32, u32, R, u32) -> NTSTATUS);
+        named!(NtUnmapViewOfSectionEx, (HANDLE, R, u32) -> NTSTATUS);
+        named!(NtCancelTimer, (HANDLE, *mut u8) -> NTSTATUS);
+        named!(NtOpenTimer, (*mut HANDLE, u32, R) -> NTSTATUS);
+        named!(NtSetTimer, (HANDLE, *const i64, R, P, u8, i32, *mut u8) -> NTSTATUS);
+        named!(NtQueryTimer, (HANDLE, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtCreateMutant, (*mut HANDLE, u32, R, u8) -> NTSTATUS);
+        named!(NtCreateSemaphore, (*mut HANDLE, u32, R, i32, i32) -> NTSTATUS);
+        named!(NtCreateKeyedEvent, (*mut HANDLE, u32, R, u32) -> NTSTATUS);
+        named!(NtOpenKeyedEvent, (*mut HANDLE, u32, R) -> NTSTATUS);
+        named!(NtWaitForKeyedEvent, (HANDLE, R, u8, *const i64) -> NTSTATUS);
+        named!(NtReleaseKeyedEvent, (HANDLE, R, u8, *const i64) -> NTSTATUS);
+        named!(NtOpenEvent, (*mut HANDLE, u32, R) -> NTSTATUS);
+        named!(NtOpenMutant, (*mut HANDLE, u32, R) -> NTSTATUS);
+        named!(NtOpenSemaphore, (*mut HANDLE, u32, R) -> NTSTATUS);
+        named!(NtPrivilegeCheck, (HANDLE, *mut u8, *mut u8) -> NTSTATUS);
+        named!(NtPulseEvent, (HANDLE, *mut i32) -> NTSTATUS);
+        named!(NtQueryEvent, (HANDLE, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtQueryIoCompletion, (HANDLE, u32, *mut u32, u32, *mut u32) -> NTSTATUS);
+        named!(NtQueryMutant, (HANDLE, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtQuerySemaphore, (HANDLE, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtReleaseMutant, (HANDLE, *mut i32) -> NTSTATUS);
+        named!(NtResetEvent, (HANDLE, *mut i32) -> NTSTATUS);
+        named!(NtFlushBuffersFile, (HANDLE, *mut u8) -> NTSTATUS);
+        named!(NtFlushBuffersFileEx, (HANDLE, u32, R, u32, *mut u8) -> NTSTATUS);
+        named!(NtFlushProcessWriteBuffers, () -> NTSTATUS);
+        named!(NtFlushVirtualMemory, (HANDLE, *mut R, *mut usize, *mut u8) -> NTSTATUS);
+        named!(NtGetCurrentProcessorNumber, () -> u32);
+        named!(NtQueryVolumeInformationFile, (HANDLE, *mut u8, *mut u8, u32, u32) -> NTSTATUS);
+        named!(NtGetWriteWatch, (HANDLE, u32, P, usize, *mut P, *mut usize, *mut u32) -> NTSTATUS);
+        named!(NtQueryDefaultLocale, (u8, *mut u32) -> NTSTATUS);
+        named!(NtQueryDefaultUILanguage, (*mut u16) -> NTSTATUS);
+        named!(NtQueryInstallUILanguage, (*mut u16) -> NTSTATUS);
+        named!(NtQuerySystemInformationEx, (u32, *const u8, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtReadFileScatter, (HANDLE, HANDLE, R, P, *mut u8, *const u64, u32, *const i64, *const u32) -> NTSTATUS);
+        named!(NtResetWriteWatch, (HANDLE, P, usize) -> NTSTATUS);
+        named!(NtSetEventBoostPriority, (HANDLE) -> NTSTATUS);
+        named!(NtSetInformationObject, (HANDLE, u32, *const u8, u32) -> NTSTATUS);
+        named!(NtSetInformationVirtualMemory, (HANDLE, u32, usize, R, R, u32) -> NTSTATUS);
+        named!(NtWriteFileGather, (HANDLE, HANDLE, R, P, *mut u8, *const u64, u32, *const i64, *const u32) -> NTSTATUS);
+
+        // No unclassified Nt*/Zw* export can slip through this inventory.
         for exp in crate::ntdll::EXPORTS {
             if (exp.name.starts_with("Nt") || exp.name.starts_with("Zw"))
                 && !USER_MODE_NT_EXPORTS.contains(&exp.name)
+                && !named_imports.contains(exp.name)
             {
                 assert!(
                     lookup_ssn_by_name(exp.name).is_some(),

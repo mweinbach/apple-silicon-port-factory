@@ -1,10 +1,12 @@
-//! Pointer-free complex NDR32 structures and arrays. Adapted from
+//! Checked complex NDR32 structures and arrays. Adapted from
 //! Wine 12.0-rc2 dlls/rpcrt4/ndr_marshall.c, Copyright 2002 Greg Turner,
 //! 2003-2006 CodeWeavers. LGPL-2.1-or-later.
 //!
 //! FC_ALIGNM and FC_STRUCTPAD advance the memory layout only. A raw block
 //! copy would leak padding and give incorrect results for FC_ENUM16 and
 //! the 32-bit wire representations of pointer-sized integers.
+
+pub(super) mod deferred;
 
 use super::super::LIMIT;
 use super::values::Bound;
@@ -21,42 +23,36 @@ pub enum Form {
     Array,
 }
 
-struct Field {
-    memory: usize,
-    wire: usize,
-    native: usize,
-    bytes: usize,
-    fc: u8,
+#[derive(Clone, PartialEq, Eq)]
+pub(in super::super::super) struct Field {
+    pub(in super::super::super) memory: usize,
+    pub(in super::super::super) wire: usize,
+    pub(in super::super::super) native: usize,
+    pub(in super::super::super) bytes: usize,
+    pub(in super::super::super) fc: u8,
 }
 
-struct Plan {
+pub(in super::super) struct Plan {
     form: Form,
     align: usize,
     native: usize,
-    bytes: usize,
-    fields: Vec<Field>,
-    default: usize,
-    maximum: Option<Bound>,
-    actual: Option<Bound>,
+    pub(in super::super) bytes: usize,
+    pub(in super::super) fields: Vec<Field>,
+    checks: correlation::Checks,
+    pub(in super::super) default: usize,
+    pub(in super::super) maximum: Option<Bound>,
+    pub(in super::super) actual: Option<Bound>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Span {
+pub(in super::super) struct Span {
     cursor: usize,
     header: usize,
-    data: usize,
-    end: usize,
+    pub(in super::super) data: usize,
+    pub(in super::super) end: usize,
     maximum: usize,
     offset: usize,
     actual: usize,
-}
-
-unsafe fn bound(format: usize, at: usize) -> Result<Option<Bound>> {
-    if read::<u32>(format, at)? == u32::MAX {
-        Ok(None)
-    } else {
-        Bound::parse(format, at).map(Some)
-    }
 }
 
 fn scratch(length: usize) -> Result<Vec<u8>> {
@@ -66,19 +62,87 @@ fn scratch(length: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+impl Field {
+    pub(in super::super::super) unsafe fn encode(&self, src: usize, dst: usize) -> Result<()> {
+        let value = (src + self.memory) as *const u8;
+        if self.fc == 13 && value.cast::<u32>().read_unaligned() > i16::MAX as u32 {
+            return Err(1781);
+        }
+        ptr::copy_nonoverlapping(value, (dst + self.wire) as *mut u8, self.bytes);
+        Ok(())
+    }
+
+    pub(in super::super::super) unsafe fn decode(&self, src: usize, dst: usize) {
+        let value = (src + self.wire) as *const u8;
+        let target = (dst + self.memory) as *mut u8;
+        ptr::copy_nonoverlapping(value, target, self.bytes);
+        if self.native > self.bytes {
+            let extend = if self.fc == 0xb8 && value.add(3).read() & 0x80 != 0 {
+                0xff
+            } else {
+                0
+            };
+            ptr::write_bytes(target.add(self.bytes), extend, self.native - self.bytes);
+        }
+    }
+}
+
 impl Plan {
-    unsafe fn parse(form: Form, stub: usize, format: usize) -> Result<Self> {
+    pub(in super::super) unsafe fn parse(form: Form, stub: usize, format: usize) -> Result<Self> {
+        Self::parse_body(form, stub, format, None)
+    }
+
+    // An enclosing descriptor owns any pre-existing pointer queue or
+    // split pointer region. Only complete bodies can own a new queue.
+    unsafe fn independent(stub: usize) -> Result<()> {
+        if read::<u32>(stub, 80)? != 0
+            || read::<usize>(stub, 88)? != 0
+            || read::<u32>(stub, 188)? != 0
+        {
+            return Err(UNSUPPORTED);
+        }
+        Ok(())
+    }
+
+    pub(in super::super) unsafe fn pointer_table(stub: usize, relative: u16) -> Result<Option<usize>> {
+        if relative == 0 {
+            return Ok(None);
+        }
+        let offset = 6 + usize::from(relative);
+        if offset <= 8 {
+            return Err(UNSUPPORTED);
+        }
+        Self::independent(stub)?;
+        Ok(Some(offset))
+    }
+
+    pub(in super::super) unsafe fn parse_body(
+        form: Form,
+        stub: usize,
+        format: usize,
+        pointers: Option<usize>,
+    ) -> Result<Self> {
         let [fc, flags] = read::<[u8; 2]>(format, 0)?;
         let align = flags as usize + 1;
         if !matches!(align, 1 | 2 | 4 | 8) {
             return Err(BAD);
         }
         let size = read::<u16>(format, 2)? as usize;
+        let mut checks = correlation::Checks::default();
+        let mut bound = |at, variance| -> Result<Option<Bound>> {
+            if read::<u32>(format, at)? == u32::MAX {
+                Ok(None)
+            } else {
+                checks.parse(stub, format, at, variance).map(Some)
+            }
+        };
         let (mut pos, maximum, actual) = match (form, fc) {
             (Form::Struct, 0x1a) => {
-                // These two offsets are the conformant tail and deferred
-                // pointer descriptors. Neither can be treated as flat.
-                if read::<u32>(format, 4)? != 0 {
+                // Both the converter and deferred codec validate a separate
+                // pointer table. No other caller can opt into those fields.
+                if read::<u16>(format, 4)? != 0
+                    || (pointers.is_none() && read::<u16>(format, 6)? != 0)
+                {
                     return Err(UNSUPPORTED);
                 }
                 (8usize, None, None)
@@ -90,8 +154,8 @@ impl Plan {
                 };
                 (
                     4 + 2 * stride,
-                    bound(format, 4)?,
-                    bound(format, 4 + stride)?,
+                    bound(4, false)?,
+                    bound(4 + stride, true)?,
                 )
             }
             _ => return Err(1766),
@@ -105,11 +169,18 @@ impl Plan {
             if pos > u16::MAX as usize || memory > LIMIT || wire > LIMIT {
                 return Err(BAD);
             }
+            if pointers.is_some_and(|table| pos >= table) {
+                return Err(UNSUPPORTED);
+            }
             let fc = read::<u8>(format, pos)?;
             pos += 1;
             let (bytes, native) = match fc {
                 0x5b => break,    // FC_END
                 0x5c => continue, // FC_PAD
+                0x36 if pointers.is_some() && align >= 4 => {
+                    wire = wire.next_multiple_of(4);
+                    (4, size_of::<usize>()) // inline referent ID, native pointer
+                }
                 0x37..=0x39 => {
                     memory = memory.next_multiple_of(2usize << (fc - 0x37));
                     continue;
@@ -149,6 +220,9 @@ impl Plan {
         if fields.is_empty() || (form == Form::Struct && memory > size) {
             return Err(BAD);
         }
+        if pointers.is_some() && !fields.iter().any(|field| field.fc == 0x36) {
+            return Err(UNSUPPORTED);
+        }
         // Embedded flat records must start at the same relative alignment
         // on every repeated element, or the array needs a variable stride.
         if form == Form::Array && wire % member_align != 0 {
@@ -160,13 +234,14 @@ impl Plan {
             native: if form == Form::Struct { size } else { memory },
             bytes: wire,
             fields,
+            checks,
             default: if form == Form::Struct { 1 } else { size },
             maximum,
             actual,
         })
     }
 
-    fn head(&self, cursor: usize) -> Result<(usize, usize)> {
+    pub(in super::super) fn head(&self, cursor: usize) -> Result<(usize, usize)> {
         let n = usize::from(self.maximum.is_some()) * 4 + usize::from(self.actual.is_some()) * 8;
         let header = if n == 0 {
             cursor
@@ -181,7 +256,7 @@ impl Plan {
         Ok((header, data))
     }
 
-    fn span(&self, cursor: usize, maximum: usize, offset: usize, actual: usize) -> Result<Span> {
+    pub(in super::super) fn span(&self, cursor: usize, maximum: usize, offset: usize, actual: usize) -> Result<Span> {
         if maximum > LIMIT / self.native
             || actual > LIMIT / self.bytes
             || offset > maximum
@@ -240,6 +315,7 @@ impl Plan {
         if window(stub, 1, span.end - cursor, false)?.cursor != cursor {
             return Err(BAD);
         }
+        self.checks.validate(stub, maximum, actual, false)?;
         Ok(span)
     }
 
@@ -251,7 +327,35 @@ impl Plan {
     }
 }
 
+pub(in super::super) unsafe fn deferred_array_plan(stub: usize, format: usize) -> Result<(Plan, usize, bool)> {
+    deferred::array_plan(stub, format)
+}
+
+pub(super) unsafe fn wire_end(form: Form, stub: usize, format: usize) -> Result<usize> {
+    if deferred::present(form, stub, format)? {
+        return deferred::wire_end(stub, format);
+    }
+    Ok(Plan::parse(form, stub, format)?.incoming(stub)?.end)
+}
+
+pub(super) unsafe fn output_size(form: Form, stub: usize, format: usize) -> Result<usize> {
+    let plan = Plan::parse(form, stub, format)?;
+    let capacity = match plan.maximum {
+        Some(bound) => bound.output_count(stub)?,
+        None => plan.default,
+    };
+    if capacity > LIMIT / plan.native
+        || matches!(plan.actual, Some(Bound::Fixed(actual)) if actual > capacity)
+    {
+        return Err(INVALID_BOUND);
+    }
+    Ok(plan.native * capacity)
+}
+
 pub unsafe fn buffer_size(form: Form, stub: usize, memory: usize, format: usize) -> Result<()> {
+    if deferred::present(form, stub, format)? {
+        return deferred::buffer_size(stub, memory, format);
+    }
     access(stub, OFFSET + 8, true)?;
     let plan = Plan::parse(form, stub, format)?;
     let span = plan.outgoing(stub, memory, read::<u32>(stub, LENGTH)? as usize)?;
@@ -262,6 +366,9 @@ pub unsafe fn buffer_size(form: Form, stub: usize, memory: usize, format: usize)
 }
 
 pub unsafe fn memory_size(form: Form, stub: usize, format: usize) -> Result<u32> {
+    if deferred::present(form, stub, format)? {
+        return deferred::memory_size(stub, format);
+    }
     access(stub, OFFSET + 8, true)?;
     let plan = Plan::parse(form, stub, format)?;
     let span = plan.incoming(stub)?;
@@ -276,6 +383,9 @@ pub unsafe fn memory_size(form: Form, stub: usize, format: usize) -> Result<u32>
 }
 
 pub unsafe fn marshal(form: Form, stub: usize, memory: usize, format: usize) -> Result<*mut u8> {
+    if deferred::present(form, stub, format)? {
+        return deferred::marshal(stub, memory, format);
+    }
     access(stub, OFFSET + 8, true)?;
     let plan = Plan::parse(form, stub, format)?;
     let span = plan.outgoing(stub, memory, read(stub, BUFFER)?)?;
@@ -304,11 +414,7 @@ pub unsafe fn marshal(form: Form, stub: usize, memory: usize, format: usize) -> 
         let src = memory + i * plan.native;
         let dst = out + (span.data - span.cursor) + i * plan.bytes;
         for field in &plan.fields {
-            let value = (src + field.memory) as *const u8;
-            if field.fc == 13 && value.cast::<u32>().read_unaligned() > i16::MAX as u32 {
-                return Err(1781);
-            }
-            ptr::copy_nonoverlapping(value, (dst + field.wire) as *mut u8, field.bytes);
+            field.encode(src, dst)?;
         }
     }
     ptr::copy_nonoverlapping(packed.as_ptr(), span.cursor as *mut u8, packed.len());
@@ -324,6 +430,9 @@ pub unsafe fn unmarshal(
     format: usize,
     force: bool,
 ) -> Result<*mut u8> {
+    if deferred::present(form, stub, format)? {
+        return deferred::unmarshal(stub, slot, format, force);
+    }
     access(stub, OFFSET + 8, true)?;
     access(slot, size_of::<usize>(), true)?;
     let plan = Plan::parse(form, stub, format)?;
@@ -353,6 +462,7 @@ pub unsafe fn unmarshal(
         }
     }
     access(dst, capacity, true)?;
+    plan.checks.enqueue(stub, span.maximum, span.actual, (!fresh).then_some((dst, capacity)))?;
     if fresh {
         ptr::write_bytes(dst as *mut u8, 0, capacity);
     }
@@ -360,17 +470,7 @@ pub unsafe fn unmarshal(
         let src = packed.as_ptr() as usize + i * plan.bytes;
         let base = dst + (i + span.offset) * plan.native;
         for field in &plan.fields {
-            let value = (src + field.wire) as *const u8;
-            let target = (base + field.memory) as *mut u8;
-            ptr::copy_nonoverlapping(value, target, field.bytes);
-            if field.native > field.bytes {
-                let extend = if field.fc == 0xb8 && value.add(3).read() & 0x80 != 0 {
-                    0xff
-                } else {
-                    0
-                };
-                ptr::write_bytes(target.add(field.bytes), extend, field.native - field.bytes);
-            }
+            field.decode(src, base);
         }
     }
     set(slot, 0, dst);
@@ -380,6 +480,9 @@ pub unsafe fn unmarshal(
 }
 
 pub unsafe fn free(form: Form, stub: usize, memory: usize, format: usize) -> Result<()> {
+    if deferred::present(form, stub, format)? {
+        return deferred::free(stub, memory, format);
+    }
     access(stub, OFFSET + 8, true)?;
     // The validated field plan rejects deferred pointers. The enclosing
     // allocation remains the caller's, including alignment-only padding.

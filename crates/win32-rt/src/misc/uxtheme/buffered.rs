@@ -54,7 +54,7 @@ fn paint_buffer<T>(p: *const T, write: bool) -> bool {
     guest_io_accessible(p as usize, std::mem::size_of::<T>(), write)
 }
 
-unsafe fn input<T: Copy>(p: *const T) -> Result<T, u32> {
+pub(super) unsafe fn input<T: Copy>(p: *const T) -> Result<T, u32> {
     if !paint_buffer(p, false) {
         return Err(err::ERROR_INVALID_PARAMETER);
     }
@@ -68,7 +68,7 @@ unsafe fn input<T: Copy>(p: *const T) -> Result<T, u32> {
 }
 
 // Only used with the padding-free ABI fields HDC, pointer, LONG and RECT.
-unsafe fn output<T: Copy>(p: *mut T, value: T) -> bool {
+pub(super) unsafe fn output<T: Copy>(p: *mut T, value: T) -> bool {
     if !paint_buffer(p, true) {
         return false;
     }

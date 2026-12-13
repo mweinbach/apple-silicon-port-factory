@@ -24,11 +24,39 @@ use crate::types::*;
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::fd::{BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 
 mod addrinfo;
+mod address;
+mod address_change;
+mod address_list;
+mod bind_options;
+mod blocking;
+mod catalog;
+mod conditional;
+mod event_control;
+mod ip_options;
+pub(super) mod namespace;
+mod notification;
+mod post;
+mod socket_options;
+mod socket_query;
+mod socket_state;
+mod udp;
+
+// @exports WSAInstallServiceClassA WSAInstallServiceClassW WSARemoveServiceClass
+// @exports WSAGetServiceClassInfoA WSAGetServiceClassInfoW WSAGetServiceClassNameByClassIdA WSAGetServiceClassNameByClassIdW
+// @exports WSASetServiceA WSASetServiceW WSALookupServiceBeginA WSALookupServiceBeginW WSALookupServiceNextA WSALookupServiceNextW WSALookupServiceEnd WSANSPIoctl WSCWriteNameSpaceOrder
+pub use namespace::{
+    WSAGetServiceClassInfoA, WSAGetServiceClassInfoW, WSAGetServiceClassNameByClassIdA,
+    WSAGetServiceClassNameByClassIdW, WSAInstallServiceClassA, WSAInstallServiceClassW,
+    WSALookupServiceBeginA, WSALookupServiceBeginW, WSALookupServiceEnd, WSALookupServiceNextA,
+    WSALookupServiceNextW, WSANSPIoctl, WSARemoveServiceClass, WSASetServiceA, WSASetServiceW,
+    WSCWriteNameSpaceOrder,
+};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[
@@ -70,8 +98,12 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (106, "WSAAsyncGetServByPort"),
     (107, "WSAAsyncGetServByName"),
     (108, "WSACancelAsyncRequest"),
+    (109, "WSASetBlockingHook"),
+    (110, "WSAUnhookBlockingHook"),
     (111, "WSAGetLastError"),
     (112, "WSASetLastError"),
+    (113, "WSACancelBlockingCall"),
+    (114, "WSAIsBlocking"),
     (115, "WSAStartup"),
     (116, "WSACleanup"),
     (151, "__WSAFDIsSet"),
@@ -104,6 +136,7 @@ const WSAEADDRINUSE: u32 = 10048;
 const WSAEADDRNOTAVAIL: u32 = 10049;
 const WSAENETDOWN: u32 = 10050;
 const WSAENETUNREACH: u32 = 10051;
+const WSAENETRESET: u32 = 10052;
 const WSAECONNABORTED: u32 = 10053;
 const WSAECONNRESET: u32 = 10054;
 const WSAENOBUFS: u32 = 10055;
@@ -116,6 +149,7 @@ const WSAEHOSTDOWN: u32 = 10064;
 const WSAEHOSTUNREACH: u32 = 10065;
 const WSAVERNOTSUPPORTED: u32 = 10092;
 const WSANOTINITIALISED: u32 = 10093;
+const WSASERVICE_NOT_FOUND: u32 = 10108;
 const WSATYPE_NOT_FOUND: u32 = 10109;
 const WSAHOST_NOT_FOUND: u32 = 11001;
 const WSATRY_AGAIN: u32 = 11002;
@@ -130,43 +164,40 @@ const INVALID_SOCKET: usize = usize::MAX;
 
 const TF_DISCONNECT: u32 = 0x01;
 const TF_REUSE_SOCKET: u32 = 0x02;
+const WSA_FLAG_OVERLAPPED: u32 = 0x01;
 const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SocketMeta {
     fd: i32,
+    shared: Arc<socket_state::Shared>,
+    // The guest descriptor group keeps its event registration when
+    // AcceptEx or DisconnectEx replaces the underlying native endpoint.
+    selection: Arc<event_control::Selection>,
+    overlapped: bool,
     family: i32,
     sock_type: i32,
     protocol: i32,
     bound: bool,
-    listening: bool,
     connecting: bool,
-    connected: bool,
-    /// Guest-visible nonblocking state (`ioctlsocket(FIONBIO)` / `WSAEventSelect`).
-    /// The underlying POSIX fd is kept permanently `O_NONBLOCK` so overlapped and
-    /// reactor I/O never block in Darwin XNU `sosend` and never toggle `F_SETFL`
-    /// concurrently with other operations.
-    guest_nonblocking: bool,
     handle_flags: u32,
     /// Default multicast destination set by `WSAJoinLeaf` (`JL_SENDER_ONLY` / `JL_BOTH`).
     /// Retained separately instead of calling POSIX `connect(2)` so bidirectional (`JL_BOTH`)
     /// UDP sockets remain unconnected on Darwin and continue receiving multicast datagrams
     /// whose source IP is a sender's unicast address rather than the group address.
     mcast_dest: Option<(libc::sockaddr_storage, libc::socklen_t)>,
-    /// Per-socket control-message reception state (Wine 11.23 server/sock.c, LGPL-2.1-or-later).
-    /// Darwin delivers IPv4 ECN via `IP_RECVTOS` and IPv6 ECN via `IPV6_RECVTCLASS`, so we track
-    /// `IP_RECVTOS` / `IPV6_RECVTCLASS` separately from `IP_RECVECN` / `IPV6_RECVECN`.
-    recv_tos: bool,
-    recv_tclass: bool,
-    recv_ecn: bool,
 }
 
+// A new successful startup must not race the preceding generation's
+// final cleanup and have its sockets or subscriptions removed by it.
+static STARTUP_GATE: Mutex<()> = Mutex::new(());
 static STARTUPS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static NEXT_SOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x10000);
 static SOCKETS: LazyLock<Mutex<HashMap<usize, SocketMeta>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-const DUP_SOCK_MAGIC_MASK: u32 = 0xD05C_0000;
+const DUP_SOCK_PREFIX: u32 = 0xD000_0000;
+const DUP_SOCK_MASK: u32 = 0xff00_0000;
 static NEXT_DUP_TOKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-static DUP_SOCKETS: LazyLock<Mutex<HashMap<u32, (i32, i32, i32, i32, bool, bool, bool)>>> =
+static DUP_SOCKETS: LazyLock<Mutex<HashMap<u32, (OwnedFd, SocketMeta)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static CANCEL_HOOK_INIT: OnceLock<()> = OnceLock::new();
 
@@ -193,6 +224,7 @@ fn errno_to_wsa(e: i32) -> u32 {
         libc::EADDRNOTAVAIL => WSAEADDRNOTAVAIL,
         libc::ENETDOWN => WSAENETDOWN,
         libc::ENETUNREACH => WSAENETUNREACH,
+        libc::ENETRESET => WSAENETRESET,
         libc::ECONNABORTED => WSAECONNABORTED,
         libc::ECONNRESET => WSAECONNRESET,
         libc::ENOBUFS | libc::ENOMEM => WSAENOBUFS,
@@ -207,13 +239,24 @@ fn errno_to_wsa(e: i32) -> u32 {
     }
 }
 
+fn receive_status(error: i32) -> usize {
+    let code = errno_to_wsa(error);
+    if code == WSAENETRESET {
+        // NTSTATUS_FROM_WIN32 preserves the datagram network notification
+        // through both the generic IOCP path and WSAGetOverlappedResult.
+        0xc007_0000usize | code as usize
+    } else {
+        win32_to_ntstatus(code)
+    }
+}
+
 fn last_errno_wsa() -> u32 {
     let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
     errno_to_wsa(e)
 }
 
 fn win_af_to_posix(af: i32) -> Option<i32> {
-    match af as u16 {
+    match u16::try_from(af).ok()? {
         AF_UNSPEC => Some(libc::AF_UNSPEC),
         AF_INET => Some(libc::AF_INET),
         AF_INET6 => Some(libc::AF_INET6),
@@ -232,11 +275,34 @@ fn posix_af_to_win(af: i32) -> u16 {
 }
 
 fn lookup_meta(s: usize) -> Option<SocketMeta> {
-    SOCKETS.lock().unwrap().get(&s).copied()
+    SOCKETS.lock().unwrap().get(&s).cloned()
 }
 
 fn lookup_fd(s: usize) -> Option<i32> {
-    lookup_meta(s).map(|m| m.fd)
+    SOCKETS.lock().unwrap().get(&s).map(|m| m.fd)
+}
+
+/// Copy only this runtime's guest-owned sockets for IP Helper and NSI.
+/// The table lock excludes closesocket and descriptor replacement until
+/// every duplicate is acquired. Callers query the owned descriptors after
+/// the lock is released. Family, type and protocol are Darwin values.
+pub(super) fn snapshot_guest_sockets() -> Result<Vec<(OwnedFd, i32, i32, i32)>, u32> {
+    let sockets = SOCKETS.lock().unwrap();
+    let mut snapshot = Vec::new();
+    snapshot.try_reserve(sockets.len()).map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
+    let mut seen = std::collections::HashSet::new();
+    seen.try_reserve(sockets.len()).map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
+    for meta in sockets.values() {
+        // Shared descriptors still represent a single TCP or UDP endpoint.
+        if !seen.insert(Arc::as_ptr(&meta.shared)) {
+            continue;
+        }
+        let copy = unsafe { BorrowedFd::borrow_raw(meta.fd) }
+            .try_clone_to_owned()
+            .map_err(|e| errno_to_win32(e.raw_os_error().unwrap_or(libc::EINVAL)))?;
+        snapshot.push((copy, meta.family, meta.sock_type, meta.protocol));
+    }
+    Ok(snapshot)
 }
 
 fn ntstatus_to_wsa(status: usize) -> u32 {
@@ -252,9 +318,10 @@ fn ntstatus_to_wsa(status: usize) -> u32 {
         0xC000_013C => WSAESHUTDOWN,
         0x8000_0005 => WSAEMSGSIZE,
         0xC000_0008 => WSAENOTSOCK,
-        0xC000_0005 => WSAEFAULT,
+        0xC000_0005 | 0xC000_0023 => WSAEFAULT, // access violation / short buffer
         0xC000_000D => WSAEINVAL,
         0xC000_0022 => WSAEACCES,
+        0xC000_00BB => WSAEOPNOTSUPP,
         s => crate::ntdll::ntstatus_to_win32(s),
     }
 }
@@ -291,7 +358,7 @@ fn set_fd_nonblocking(fd: i32) {
 }
 
 fn is_guest_nonblocking(s: usize) -> bool {
-    lookup_meta(s).is_some_and(|m| m.guest_nonblocking)
+    lookup_meta(s).is_some_and(|m| m.nonblocking())
 }
 
 unsafe fn socket_timeout_duration(fd: i32, opt: libc::c_int) -> Option<std::time::Duration> {
@@ -364,47 +431,53 @@ unsafe fn wait_socket_ready(fd: i32, events: i16, timeout_opt: Option<libc::c_in
     wait_socket_ready_until(fd, events, deadline)
 }
 
-fn register_fd_with_mode(
-    fd: i32,
-    family: i32,
-    sock_type: i32,
-    protocol: i32,
-    bound: bool,
-    connected: bool,
-    guest_nonblocking: bool,
-) -> usize {
-    // Suppress SIGPIPE on Darwin sockets and keep the underlying fd permanently O_NONBLOCK.
-    set_nosigpipe(fd);
-    set_fd_nonblocking(fd);
+// Notification handles come from the kernel object table, whereas SOCKET
+// numbers use a separate counter. Reserve a distinct external I/O binding
+// for each so an overlap can never steal another object's IOCP or event.
+pub(super) fn reserve_io_handle(h: HANDLE) -> bool {
+    static REGISTRATION: Mutex<()> = Mutex::new(());
+    let _guard = REGISTRATION.lock().unwrap();
+    if external_io_event(h).is_some() {
+        return false;
+    }
+    register_external_io_handle(h);
+    true
+}
+
+fn new_socket_handle() -> usize {
     CANCEL_HOOK_INIT.get_or_init(|| {
         register_external_cancel_hook(ws2_cancel_io_hook);
     });
-    let h = NEXT_SOCK.fetch_add(4, Ordering::Relaxed);
+    loop {
+        let candidate = NEXT_SOCK.fetch_add(4, Ordering::Relaxed);
+        if crate::handles::get(candidate as HANDLE).is_none() && reserve_io_handle(candidate as HANDLE) {
+            break candidate;
+        }
+    }
+}
+
+fn register_fd(fd: i32, family: i32, sock_type: i32, protocol: i32, overlapped: bool, parent: Option<&SocketMeta>) -> usize {
+    // Suppress SIGPIPE on Darwin sockets and keep the underlying fd permanently O_NONBLOCK.
+    set_nosigpipe(fd);
+    set_fd_nonblocking(fd);
+    let h = new_socket_handle();
     SOCKETS.lock().unwrap().insert(
         h,
         SocketMeta {
             fd,
+            shared: Arc::new(parent.map_or_else(Default::default, socket_state::Shared::accepted)),
+            selection: Arc::new(parent.map_or_else(Default::default, event_control::Selection::accepted)),
+            overlapped,
             family,
             sock_type,
             protocol,
-            bound,
-            listening: false,
+            bound: parent.is_some(),
             connecting: false,
-            connected,
-            guest_nonblocking,
             handle_flags: crate::handles::HANDLE_FLAG_INHERIT,
             mcast_dest: None,
-            recv_tos: false,
-            recv_tclass: false,
-            recv_ecn: false,
         },
     );
-    register_external_io_handle(h as HANDLE);
     h
-}
-
-fn register_fd(fd: i32, family: i32, sock_type: i32, protocol: i32, bound: bool, connected: bool) -> usize {
-    register_fd_with_mode(fd, family, sock_type, protocol, bound, connected, false)
 }
 
 pub(crate) fn set_socket_handle_flags(h: HANDLE, mask: u32, flags: u32) -> bool {
@@ -436,16 +509,18 @@ pub(crate) fn get_socket_handle_flags(h: HANDLE) -> Option<u32> {
 
 /// Convert a Windows `sockaddr` buffer into a Darwin `sockaddr_storage` + length.
 unsafe fn win_to_posix_sockaddr(sa: *const u8, len: i32) -> Result<(libc::sockaddr_storage, libc::socklen_t), u32> {
-    if sa.is_null() || len < 2 {
+    use crate::misc::mswsock::storage::{read, readable};
+    if len < 2 {
         return Err(WSAEFAULT);
     }
     let mut storage: libc::sockaddr_storage = std::mem::zeroed();
-    let family = (sa as *const u16).read_unaligned();
+    let family = read(sa.cast::<u16>())?;
     match family {
         AF_INET => {
             if len < 16 {
                 return Err(WSAEINVAL);
             }
+            readable(sa, 16)?;
             let dst = &mut storage as *mut libc::sockaddr_storage as *mut u8;
             *dst = 16; // sin_len
             *dst.add(1) = libc::AF_INET as u8;
@@ -456,6 +531,7 @@ unsafe fn win_to_posix_sockaddr(sa: *const u8, len: i32) -> Result<(libc::sockad
             if len < 28 {
                 return Err(WSAEINVAL);
             }
+            readable(sa, 28)?;
             let dst = &mut storage as *mut libc::sockaddr_storage as *mut u8;
             *dst = 28; // sin6_len
             *dst.add(1) = libc::AF_INET6 as u8;
@@ -468,35 +544,30 @@ unsafe fn win_to_posix_sockaddr(sa: *const u8, len: i32) -> Result<(libc::sockad
 
 /// Write a Darwin `sockaddr` into a Windows `sockaddr` buffer.
 unsafe fn posix_to_win_sockaddr(src: *const libc::sockaddr, src_len: libc::socklen_t, dst: *mut u8, dst_len: *mut i32) -> Result<(), u32> {
-    if dst.is_null() || dst_len.is_null() {
+    use crate::misc::mswsock::storage::{read, writable};
+    if src.is_null() || src_len < 2 {
         return Err(WSAEFAULT);
     }
-    let af = (*src).sa_family as i32;
-    let src_bytes = src as *const u8;
-    let avail = std::ptr::read_unaligned(dst_len);
-    if af == libc::AF_INET && src_len >= 16 {
-        if avail < 16 {
-            std::ptr::write_unaligned(dst_len, 16);
-            return Err(WSAEFAULT);
-        }
-        std::ptr::write_bytes(dst, 0, 16);
-        (dst as *mut u16).write_unaligned(AF_INET);
-        std::ptr::copy_nonoverlapping(src_bytes.add(2), dst.add(2), 14);
-        std::ptr::write_unaligned(dst_len, 16);
-        Ok(())
-    } else if af == libc::AF_INET6 && src_len >= 28 {
-        if avail < 28 {
-            std::ptr::write_unaligned(dst_len, 28);
-            return Err(WSAEFAULT);
-        }
-        std::ptr::write_bytes(dst, 0, 28);
-        (dst as *mut u16).write_unaligned(AF_INET6);
-        std::ptr::copy_nonoverlapping(src_bytes.add(2), dst.add(2), 26);
-        std::ptr::write_unaligned(dst_len, 28);
-        Ok(())
-    } else {
-        Err(WSAEAFNOSUPPORT)
+    // Wine dlls/ws2_32/tests/sock.c:test_getsockname/test_getpeername
+    // require both output arguments to remain unchanged on short buffers.
+    let af = std::ptr::addr_of!((*src).sa_family).read_unaligned() as i32;
+    let (family, size, payload) = match af {
+        libc::AF_INET if src_len >= 16 => (AF_INET, 16usize, 6),
+        libc::AF_INET6 if src_len >= 28 => (AF_INET6, 28usize, 26),
+        _ => return Err(WSAEAFNOSUPPORT),
+    };
+    if read(dst_len)? < size as i32 {
+        return Err(WSAEFAULT);
     }
+    writable(dst_len, 1)?;
+    writable(dst, size)?;
+    dst.cast::<u16>().write_unaligned(family);
+    std::ptr::copy_nonoverlapping(src.cast::<u8>().add(2), dst.add(2), payload);
+    if family == AF_INET {
+        dst.add(8).write_bytes(0, 8); // Do not expose native sin_zero padding.
+    }
+    dst_len.write_unaligned(size as i32);
+    Ok(())
 }
 
 fn err<T>(e: u32, v: T) -> T {
@@ -509,11 +580,13 @@ fn err<T>(e: u32, v: T) -> T {
 /// WSADATA (x64): wVersion@0 wHighVersion@2 iMaxSockets@4 iMaxUdpDg@6
 /// lpVendorInfo@8 szDescription[257]@16 szSystemStatus[129]@273, size 408.
 pub unsafe extern "win64" fn WSAStartup(ver: u16, data: *mut u8) -> i32 {
+    let (major, minor) = (ver & 0xFF, ver >> 8);
     if data.is_null() {
+        return if major == 0 { WSAVERNOTSUPPORTED } else { WSAEFAULT } as i32;
+    }
+    if crate::misc::mswsock::storage::writable(data, 408).is_err() {
         return WSAEFAULT as i32;
     }
-    std::ptr::write_bytes(data, 0, 408);
-    let (major, minor) = (ver & 0xFF, ver >> 8);
     let negotiated: u16 = match major {
         0 => 0x0202,
         1 => {
@@ -534,29 +607,62 @@ pub unsafe extern "win64" fn WSAStartup(ver: u16, data: *mut u8) -> i32 {
     };
     (data as *mut u16).write_unaligned(negotiated);
     (data.add(2) as *mut u16).write_unaligned(0x0202);
-    let desc = b"WinSock 2.0";
+    // Wine 12.0-rc2 tests/protocol.c test_startup: legacy limits apply
+    // only to 1.x applications and the caller's lpVendorInfo is untouched.
+    data.add(4).cast::<u16>().write_unaligned(if major == 1 { 32767 } else { 0 });
+    data.add(6).cast::<u16>().write_unaligned(if major == 1 { 65467 } else { 0 });
+    let desc = b"WinSock 2.0\0";
     std::ptr::copy_nonoverlapping(desc.as_ptr(), data.add(16), desc.len());
-    let status = b"Running";
+    let status = b"Running\0";
     std::ptr::copy_nonoverlapping(status.as_ptr(), data.add(273), status.len());
     if major == 0 {
         return WSAVERNOTSUPPORTED as i32;
     }
-    STARTUPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let _gate = STARTUP_GATE.lock().unwrap();
+    STARTUPS.fetch_add(1, Ordering::AcqRel);
     0
 }
 
 pub unsafe extern "win64" fn WSACleanup() -> i32 {
-    let prev = STARTUPS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    if prev <= 0 {
-        STARTUPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let _gate = STARTUP_GATE.lock().unwrap();
+    let Ok(prev) = STARTUPS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        (n > 0).then(|| n - 1)
+    }) else {
         return err(WSANOTINITIALISED, SOCKET_ERROR);
-    }
+    };
     if prev == 1 {
         // No resolver may write a guest buffer after the final cleanup.
         ASYNC_TASKS.lock().unwrap().clear();
+        let detached = {
+            let mut sockets = SOCKETS.lock().unwrap();
+            DUP_SOCKETS.lock().unwrap().clear();
+            std::mem::take(&mut *sockets)
+        };
+        release_cleanup_sockets(detached);
         addrinfo::cleanup();
+        blocking::cleanup();
+        namespace::cleanup();
+        notification::cleanup();
+        post::cleanup();
     }
+    crate::teb::set_last_error(0);
     0
+}
+
+pub unsafe extern "win64" fn WSASetBlockingHook(hook: usize) -> usize {
+    blocking::replace(Some(hook)).unwrap_or_else(|code| err(code, 0))
+}
+
+pub unsafe extern "win64" fn WSAUnhookBlockingHook() -> i32 {
+    blocking::replace(None).map_or_else(|code| err(code, SOCKET_ERROR), |_| 0)
+}
+
+pub unsafe extern "win64" fn WSACancelBlockingCall() -> i32 {
+    blocking::cancel()
+}
+
+pub unsafe extern "win64" fn WSAIsBlocking() -> BOOL {
+    i32::from(blocking::active())
 }
 
 pub unsafe extern "win64" fn WSAGetLastError() -> i32 {
@@ -586,47 +692,58 @@ pub unsafe extern "win64" fn ntohs(v: u16) -> u16 {
 
 /// Classic inet_addr: dotted quad with 1-4 parts, decimal/octal/hex.
 fn parse_inet_addr(s: &str) -> Option<u32> {
-    let s = s.trim_end_matches(|c: char| c.is_ascii_whitespace());
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return None;
+    // WS2_32 accepts a single space as INADDR_ANY. Otherwise the first
+    // whitespace ends the address, including when followed by more text.
+    if s == " " {
+        return Some(0);
     }
-    let mut vals = Vec::new();
-    for p in &parts {
-        let v = if let Some(h) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
-            u32::from_str_radix(h, 16).ok()?
-        } else if p.len() > 1 && p.starts_with('0') {
-            u32::from_str_radix(&p[1..], 8).ok()?
-        } else {
-            p.parse::<u32>().ok()?
-        };
-        vals.push(v);
-    }
-    let n = vals.len();
-    for v in &vals[..n - 1] {
-        if *v > 255 {
+    let input = s.split(|c: char| c.is_ascii_whitespace() || c == '\x0b').next()?;
+    let mut parts = input.split('.').peekable();
+    let mut addr = 0u32;
+    let mut shift = 24;
+    while let Some(part) = parts.next() {
+        // Rust's unsigned parser allows a leading '+'. Winsock requires
+        // a digit at the start of each component.
+        if !part.as_bytes().first()?.is_ascii_digit() {
             return None;
         }
+        let value = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if !hex.as_bytes().first()?.is_ascii_hexdigit() {
+                return None;
+            }
+            u32::from_str_radix(hex, 16).ok()?
+        } else if part.starts_with('0') {
+            u32::from_str_radix(part, 8).ok()?
+        } else {
+            part.parse::<u32>().ok()?
+        };
+        if parts.peek().is_none() {
+            // The final component fills all remaining bytes.
+            return (value <= u32::MAX >> (24 - shift)).then_some(addr | value);
+        }
+        if shift == 0 || value > 255 {
+            return None;
+        }
+        addr |= value << shift;
+        shift -= 8;
     }
-    let last_max: u64 = [0xFFFF_FFFF, 0xFF_FFFF, 0xFFFF, 0xFF][n - 1];
-    if vals[n - 1] as u64 > last_max {
-        return None;
-    }
-    let mut a: u32 = 0;
-    for (i, v) in vals[..n - 1].iter().enumerate() {
-        a |= v << (24 - 8 * i);
-    }
-    Some(a | vals[n - 1])
+    None
 }
 
 pub unsafe extern "win64" fn inet_addr(s: *const u8) -> u32 {
     if s.is_null() {
-        return u32::MAX;
+        return err(WSAEFAULT, u32::MAX);
     }
-    match parse_inet_addr(&crate::strings::from_ansi(s)) {
-        Some(a) => a.to_be(),
-        None => u32::MAX, // INADDR_NONE
-    }
+    // Only invalid memory sets WSAEFAULT. Malformed text returns
+    // INADDR_NONE without disturbing the previous thread error.
+    let saved = crate::teb::last_error();
+    let text = match crate::misc::mswsock::storage::string(s, false) {
+        Ok(text) => text,
+        Err(code) => return err(code, u32::MAX),
+    };
+    let result = parse_inet_addr(&text).map_or(u32::MAX, u32::to_be);
+    crate::teb::set_last_error(saved);
+    result
 }
 
 thread_local! {
@@ -668,72 +785,6 @@ pub(super) fn parse_wsa_port(s: &str) -> Option<u16> {
     u16::try_from(val).ok()
 }
 
-/// Parse a BSD / Windows IPv4 component (decimal, `0x` hex, or leading-0 octal).
-fn parse_ipv4_part(s: &str) -> Option<u32> {
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        u32::from_str_radix(hex, 16).ok()
-    } else if s.starts_with('0') && s.len() > 1 {
-        if !s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-            return None;
-        }
-        u32::from_str_radix(s, 8).ok()
-    } else {
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        s.parse::<u32>().ok()
-    }
-}
-
-/// Parse IPv4 address with optional `:port` (including Windows/BSD shorthand like `127.1`, `0x7f000001`).
-/// Based on Wine 11.23 dlls/ws2_32/protocol.c / ntdll `RtlIpv4StringToAddressExW` (LGPL-2.1-or-later).
-fn parse_wsa_ipv4(text: &str) -> Option<(Ipv4Addr, u16)> {
-    let (addr_str, port) = match text.rsplit_once(':') {
-        Some((a, p)) => (a, parse_wsa_port(p)?),
-        None => (text, 0u16),
-    };
-    if let Ok(ip) = addr_str.parse::<Ipv4Addr>() {
-        return Some((ip, port));
-    }
-    let parts: Vec<&str> = addr_str.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return None;
-    }
-    let mut nums = [0u32; 4];
-    for (i, part) in parts.iter().enumerate() {
-        nums[i] = parse_ipv4_part(part)?;
-    }
-    let addr = match parts.len() {
-        1 => Ipv4Addr::from(nums[0]),
-        2 => {
-            if nums[0] > 0xFF || nums[1] > 0x00FF_FFFF {
-                return None;
-            }
-            Ipv4Addr::from((nums[0] << 24) | nums[1])
-        }
-        3 => {
-            if nums[0] > 0xFF || nums[1] > 0xFF || nums[2] > 0xFFFF {
-                return None;
-            }
-            Ipv4Addr::from((nums[0] << 24) | (nums[1] << 16) | nums[2])
-        }
-        4 => {
-            if nums.iter().any(|&v| v > 0xFF) {
-                return None;
-            }
-            Ipv4Addr::new(nums[0] as u8, nums[1] as u8, nums[2] as u8, nums[3] as u8)
-        }
-        _ => return None,
-    };
-    Some((addr, port))
-}
-
 /// Parse IPv6 address with optional `[...]:port` and `%scope_id`.
 /// Based on Wine 11.23 dlls/ws2_32/protocol.c / ntdll `RtlIpv6StringToAddressExW` (LGPL-2.1-or-later).
 pub(super) fn parse_wsa_ipv6(text: &str) -> Option<(Ipv6Addr, u16, u32)> {
@@ -765,177 +816,36 @@ pub(super) fn parse_wsa_ipv6(text: &str) -> Option<(Ipv6Addr, u16, u32)> {
     Some((ip, port, scope))
 }
 
-unsafe fn inet_pton_str(family: i32, text: &str, dst: *mut u8) -> i32 {
-    if text.bytes().any(|b| b.is_ascii_whitespace()) {
-        return 0;
-    }
-    match family as u16 {
-        AF_INET => match text.parse::<Ipv4Addr>() {
-            Ok(a) => {
-                std::ptr::copy_nonoverlapping(a.octets().as_ptr(), dst, 4);
-                1
-            }
-            Err(_) => 0,
-        },
-        AF_INET6 => match text.parse::<Ipv6Addr>() {
-            Ok(a) => {
-                std::ptr::copy_nonoverlapping(a.octets().as_ptr(), dst, 16);
-                1
-            }
-            Err(_) => 0,
-        },
-        _ => err(WSAEAFNOSUPPORT, SOCKET_ERROR),
-    }
-}
-
 pub unsafe extern "win64" fn inet_pton(family: i32, s: *const u8, dst: *mut u8) -> i32 {
-    if s.is_null() || dst.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    let text = crate::strings::from_ansi(s);
-    inet_pton_str(family, &text, dst)
+    address::pton(family, s, dst, false)
 }
 
-/// Based on Wine 11.23 dlls/ws2_32/protocol.c `InetPtonW` (LGPL-2.1-or-later).
 pub unsafe extern "win64" fn InetPtonW(family: i32, s: *const u16, dst: *mut u8) -> i32 {
-    if s.is_null() || dst.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    let text = crate::strings::from_wide(s);
-    inet_pton_str(family, &text, dst)
-}
-
-unsafe fn inet_ntop_string(family: i32, src: *const u8) -> Result<String, u32> {
-    match family as u16 {
-        AF_INET => {
-            let mut b = [0u8; 4];
-            std::ptr::copy_nonoverlapping(src, b.as_mut_ptr(), 4);
-            Ok(Ipv4Addr::from(b).to_string())
-        }
-        AF_INET6 => {
-            let mut b = [0u8; 16];
-            std::ptr::copy_nonoverlapping(src, b.as_mut_ptr(), 16);
-            Ok(Ipv6Addr::from(b).to_string())
-        }
-        _ => Err(WSAEAFNOSUPPORT),
-    }
+    address::pton(family, s.cast(), dst, true)
 }
 
 pub unsafe extern "win64" fn inet_ntop(family: i32, src: *const u8, dst: *mut u8, size: usize) -> *const u8 {
-    if src.is_null() || dst.is_null() {
-        return err(WSAEFAULT, std::ptr::null());
+    match address::ntop(family, src, dst, size, false) {
+        Ok(()) => dst,
+        Err(code) => err(code, std::ptr::null()),
     }
-    let s = match inet_ntop_string(family, src) {
-        Ok(s) => s,
-        Err(e) => return err(e, std::ptr::null()),
-    };
-    if s.len() + 1 > size {
-        return err(WSAEINVAL, std::ptr::null());
-    }
-    std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
-    *dst.add(s.len()) = 0;
-    dst
 }
 
-/// Based on Wine 11.23 dlls/ws2_32/protocol.c `InetNtopW` (LGPL-2.1-or-later).
 pub unsafe extern "win64" fn InetNtopW(family: i32, src: *const u8, dst: *mut u16, size: usize) -> *const u16 {
-    if src.is_null() || dst.is_null() {
-        return err(WSAEFAULT, std::ptr::null());
-    }
-    let s = match inet_ntop_string(family, src) {
-        Ok(s) => s,
-        Err(e) => return err(e, std::ptr::null()),
-    };
-    let w = crate::strings::to_wide_z(&s);
-    if w.len() > size {
-        return err(WSAEINVAL, std::ptr::null());
-    }
-    std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, dst as *mut u8, w.len() * 2);
-    dst
-}
-
-/// sockaddr -> "a.b.c.d[:port]" / "[v6[%scope]]:port".
-unsafe fn sockaddr_to_string(sa: *const u8, len: u32) -> Option<String> {
-    if sa.is_null() || len < 2 {
-        return None;
-    }
-    let family = (sa as *const u16).read_unaligned();
-    match family {
-        AF_INET if len >= 16 => {
-            let port = u16::from_be((sa.add(2) as *const u16).read_unaligned());
-            let a = Ipv4Addr::from((sa.add(4) as *const [u8; 4]).read_unaligned());
-            Some(if port != 0 { format!("{a}:{port}") } else { a.to_string() })
-        }
-        AF_INET6 if len >= 28 => {
-            let port = u16::from_be((sa.add(2) as *const u16).read_unaligned());
-            let a = Ipv6Addr::from((sa.add(8) as *const [u8; 16]).read_unaligned());
-            let scope = (sa.add(24) as *const u32).read_unaligned();
-            let mut s = a.to_string();
-            if scope != 0 {
-                s = format!("{s}%{scope}");
-            }
-            Some(if port != 0 { format!("[{s}]:{port}") } else { s })
-        }
-        _ => None,
+    match address::ntop(family, src, dst.cast(), size, true) {
+        Ok(()) => dst,
+        Err(code) => err(code, std::ptr::null()),
     }
 }
 
-pub unsafe extern "win64" fn WSAAddressToStringW(sa: *const u8, len: u32, _proto: *mut c_void, out: *mut u16, out_len: *mut u32) -> i32 {
-    if out_len.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    let Some(s) = sockaddr_to_string(sa, len) else {
-        return err(WSAEINVAL, SOCKET_ERROR);
-    };
-    let w = crate::strings::to_wide_z(&s);
-    if out.is_null() || (out_len.read_unaligned() as usize) < w.len() {
-        out_len.write_unaligned(w.len() as u32);
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, out as *mut u8, std::mem::size_of_val(w.as_slice()));
-    out_len.write_unaligned(w.len() as u32);
-    0
+pub unsafe extern "win64" fn WSAAddressToStringW(sa: *const u8, len: u32, proto: *mut c_void, out: *mut u16, out_len: *mut u32) -> i32 {
+    address::to_string(sa, len, proto, out.cast(), out_len, true)
+        .map_or_else(|code| err(code, SOCKET_ERROR), |_| 0)
 }
 
-pub unsafe extern "win64" fn WSAStringToAddressW(s: *const u16, family: i32, _proto: *mut c_void, sa: *mut u8, len: *mut i32) -> i32 {
-    if s.is_null() || sa.is_null() || len.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    let text = crate::strings::from_wide(s);
-    match family as u16 {
-        AF_INET => {
-            let Some((ip, port)) = parse_wsa_ipv4(&text) else {
-                return err(WSAEINVAL, SOCKET_ERROR);
-            };
-            if len.read_unaligned() < 16 {
-                len.write_unaligned(16);
-                return err(WSAEFAULT, SOCKET_ERROR);
-            }
-            std::ptr::write_bytes(sa, 0, 16);
-            (sa as *mut u16).write_unaligned(AF_INET);
-            (sa.add(2) as *mut u16).write_unaligned(port.to_be());
-            std::ptr::copy_nonoverlapping(ip.octets().as_ptr(), sa.add(4), 4);
-            len.write_unaligned(16);
-            0
-        }
-        AF_INET6 => {
-            let Some((ip, port, scope)) = parse_wsa_ipv6(&text) else {
-                return err(WSAEINVAL, SOCKET_ERROR);
-            };
-            if len.read_unaligned() < 28 {
-                len.write_unaligned(28);
-                return err(WSAEFAULT, SOCKET_ERROR);
-            }
-            std::ptr::write_bytes(sa, 0, 28);
-            (sa as *mut u16).write_unaligned(AF_INET6);
-            (sa.add(2) as *mut u16).write_unaligned(port.to_be());
-            std::ptr::copy_nonoverlapping(ip.octets().as_ptr(), sa.add(8), 16);
-            (sa.add(24) as *mut u32).write_unaligned(scope);
-            len.write_unaligned(28);
-            0
-        }
-        _ => err(WSAEINVAL, SOCKET_ERROR),
-    }
+pub unsafe extern "win64" fn WSAStringToAddressW(s: *const u16, family: i32, proto: *mut c_void, sa: *mut u8, len: *mut i32) -> i32 {
+    address::from_string(s.cast(), family, proto, sa, len, true)
+        .map_or_else(|code| err(code, SOCKET_ERROR), |_| 0)
 }
 
 // ------------------------------------------------------------ host names
@@ -1799,6 +1709,13 @@ pub unsafe extern "win64" fn getservbyport(port: i32, proto: LPCSTR) -> *mut c_v
 // --------------------------------------------------------------- sockets
 
 pub unsafe extern "win64" fn socket(af: i32, ty: i32, proto: i32) -> usize {
+    // As in Wine 12.0-rc2 dlls/ws2_32/socket.c, socket uses the same
+    // provider selection as WSASocketW, with the calling thread's open type.
+    let flags = if socket_state::default_overlapped() { WSA_FLAG_OVERLAPPED } else { 0 };
+    WSASocketW(af, ty, proto, std::ptr::null(), 0, flags)
+}
+
+unsafe fn open_socket(af: i32, ty: i32, proto: i32, overlapped: bool) -> usize {
     let Some(paf) = win_af_to_posix(af) else {
         return err(WSAEAFNOSUPPORT, INVALID_SOCKET);
     };
@@ -1806,20 +1723,44 @@ pub unsafe extern "win64" fn socket(af: i32, ty: i32, proto: i32) -> usize {
     if fd < 0 {
         return err(last_errno_wsa(), INVALID_SOCKET);
     }
-    register_fd(fd, paf, ty, proto, false, false)
+    // Wine 12.0-rc2 server/sock.c enables DF by default on TCP. Darwin
+    // supports that default on IPv4 but does not retain it for IPv6 TCP.
+    // Only apply this at socket creation, leaving duplicates unchanged.
+    if paf == libc::AF_INET && ty == libc::SOCK_STREAM {
+        let enabled = 1i32;
+        if libc::setsockopt(fd, libc::IPPROTO_IP, libc::IP_DONTFRAG, (&enabled as *const i32).cast(), 4) != 0 {
+            log::warn!("ws2_32: cannot enable the IPv4 TCP IP_DONTFRAGMENT default: {}", std::io::Error::last_os_error());
+        }
+    }
+    register_fd(fd, paf, ty, proto, overlapped, None)
 }
 
 unsafe fn try_open_duplicated_socket(info: *const c_void) -> Option<usize> {
     if info.is_null() {
         return None;
     }
-    // `dwProviderReserved` sits at offset 112 in both WSAPROTOCOL_INFOA and WSAPROTOCOL_INFOW.
-    let token = ((info as *const u8).add(112) as *const u32).read_unaligned();
-    if (token & 0xFFFF_0000) != DUP_SOCK_MAGIC_MASK {
+    // The fixed WSAPROTOCOL_INFOA/W prefix ends at dwProviderReserved.
+    if crate::misc::mswsock::storage::readable(info.cast::<u8>(), 116).is_err() {
+        return Some(err(WSAEFAULT, INVALID_SOCKET));
+    }
+    let token = info.cast::<u8>().add(112).cast::<u32>().read_unaligned();
+    if (token & DUP_SOCK_MASK) != DUP_SOCK_PREFIX {
         return None;
     }
-    let (fd, family, ty, proto, bound, connected, guest_nb) = DUP_SOCKETS.lock().unwrap().remove(&token)?;
-    Some(register_fd_with_mode(fd, family, ty, proto, bound, connected, guest_nb))
+    // A duplication record is single-use. Reject replay rather than falling
+    // through to create an unrelated socket with the same protocol fields.
+    let mut sockets = SOCKETS.lock().unwrap();
+    let Some((fd, mut meta)) = DUP_SOCKETS.lock().unwrap().remove(&token) else {
+        return Some(err(WSAEINVAL, INVALID_SOCKET));
+    };
+    if let Some(current) = sockets.values().find(|m| Arc::ptr_eq(&m.shared, &meta.shared)) {
+        meta = current.clone();
+    }
+    let h = new_socket_handle();
+    meta.fd = fd.into_raw_fd();
+    meta.handle_flags = crate::handles::HANDLE_FLAG_INHERIT;
+    sockets.insert(h, meta);
+    Some(h)
 }
 
 pub unsafe extern "win64" fn WSASocketW(
@@ -1849,10 +1790,14 @@ pub unsafe extern "win64" fn WSASocketW(
         if af == 0 && proto == 0 {
             return err(WSAEINVAL, INVALID_SOCKET);
         }
+        if af == 0 && !info.is_null() {
+            return err(WSAEAFNOSUPPORT, INVALID_SOCKET);
+        }
+        let overlapped = flags & WSA_FLAG_OVERLAPPED != 0;
         if let Some(provider) = find_socket_protocol(af, ty, proto) {
-            socket(provider.family, provider.sock_type, provider.protocol)
+            open_socket(provider.family, provider.sock_type, provider.protocol, overlapped)
         } else {
-            socket(af, ty, proto)
+            open_socket(af, ty, proto, overlapped)
         }
     };
     if s != INVALID_SOCKET && (flags & WSA_FLAG_NO_HANDLE_INHERIT) != 0 {
@@ -1873,13 +1818,19 @@ pub unsafe extern "win64" fn WSASocketA(
 }
 
 unsafe fn duplicate_socket_into_info(s: usize, pid: u32, info: *mut u8, struct_len: usize) -> i32 {
-    let Some(meta) = lookup_meta(s) else {
+    // As for snapshots, a concurrent close must not let dup capture a
+    // newly recycled host descriptor belonging to a different subsystem.
+    let sockets = SOCKETS.lock().unwrap();
+    let Some(meta) = sockets.get(&s).cloned() else {
         return err(WSAENOTSOCK, SOCKET_ERROR);
     };
-    if info.is_null() {
+    if matches!(pid, 0 | u32::MAX) {
+        return err(WSAEINVAL, SOCKET_ERROR);
+    }
+    if crate::misc::mswsock::storage::writable(info, struct_len).is_err() {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
-    if pid != 0 && pid != std::process::id() {
+    if pid != std::process::id() {
         // Native-unsupported: macOS does not permit injecting a socket file descriptor into
         // an arbitrary external process we do not host. Matches Microsoft Learn
         // `WSADuplicateSocketW` behavior when the underlying transport/provider cannot share
@@ -1890,27 +1841,20 @@ unsafe fn duplicate_socket_into_info(s: usize, pid: u32, info: *mut u8, struct_l
     let Some(provider) = socket_protocol(&meta) else {
         return err(WSAEPROTONOSUPPORT, SOCKET_ERROR);
     };
-    let dup_fd = libc::dup(meta.fd);
-    if dup_fd < 0 {
-        return err(last_errno_wsa(), SOCKET_ERROR);
-    }
-    let seq = NEXT_DUP_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xFFFF;
-    let token = DUP_SOCK_MAGIC_MASK | seq.max(1);
-    DUP_SOCKETS
-        .lock()
-        .unwrap()
-        .insert(
-            token,
-            (
-                dup_fd,
-                meta.family,
-                meta.sock_type,
-                meta.protocol,
-                meta.bound,
-                meta.connected,
-                meta.guest_nonblocking,
-            ),
-        );
+    let copy = match BorrowedFd::borrow_raw(meta.fd).try_clone_to_owned() {
+        Ok(copy) => copy,
+        Err(e) => return err(errno_to_wsa(e.raw_os_error().unwrap_or(libc::EINVAL)), SOCKET_ERROR),
+    };
+    // Keep the live descriptor and its reservation covered by SOCKETS
+    // until the pending duplicate owns a reference. Never recycle a token.
+    let Ok(sequence) = NEXT_DUP_TOKEN.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        (n <= !DUP_SOCK_MASK).then(|| n + 1)
+    }) else {
+        return err(WSAENOBUFS, SOCKET_ERROR);
+    };
+    let token = DUP_SOCK_PREFIX | sequence;
+    DUP_SOCKETS.lock().unwrap().insert(token, (copy, meta));
+    drop(sockets);
 
     provider.write_info(info, struct_len == WSA_PROTOCOL_INFOW_SIZE);
     (info.add(112) as *mut u32).write_unaligned(token); // dwProviderReserved
@@ -1930,83 +1874,61 @@ pub unsafe extern "win64" fn closesocket(s: usize) -> i32 {
         return err(WSAENOTSOCK, SOCKET_ERROR);
     };
     async_io_cancel_socket_and_sync(s);
+    release_socket(s, meta).map_or_else(|code| err(code, SOCKET_ERROR), |_| 0)
+}
+
+unsafe fn release_cleanup_sockets(detached: HashMap<usize, SocketMeta>) {
+    if detached.is_empty() {
+        return;
+    }
+    // Final cleanup differs from closesocket. Pending operations receive
+    // STATUS_CANCELLED with no APC, IOCP or event signal.
+    cancel_socket_operations(|s| detached.contains_key(&s), false);
+    for (s, meta) in detached {
+        if let Err(code) = release_socket(s, meta) {
+            log::warn!("WSACleanup could not close socket {s:#x}: WSA error {code}");
+        }
+    }
+}
+
+unsafe fn release_socket(s: usize, meta: SocketMeta) -> Result<(), u32> {
     clear_socket_ov_result_flags(s);
-    event_select_remove_and_sync(s);
+    event_select_remove_and_sync(s, &meta);
     unregister_external_io_handle(s as HANDLE);
     if libc::close(meta.fd) != 0 {
-        return err(last_errno_wsa(), SOCKET_ERROR);
+        return Err(last_errno_wsa());
     }
-    0
+    Ok(())
 }
 
 pub unsafe extern "win64" fn bind(s: usize, name: *const u8, namelen: i32) -> i32 {
-    let Some(fd) = lookup_fd(s) else {
+    if lookup_fd(s).is_none() {
         return err(WSAENOTSOCK, SOCKET_ERROR);
-    };
+    }
     let (storage, plen) = match win_to_posix_sockaddr(name, namelen) {
         Ok(v) => v,
         Err(e) => return err(e, SOCKET_ERROR),
     };
-    if libc::bind(fd, &storage as *const libc::sockaddr_storage as *const libc::sockaddr, plen) != 0 {
-        return err(last_errno_wsa(), SOCKET_ERROR);
-    }
-    if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-        m.bound = true;
-    }
-    0
+    bind_options::bind_socket(s, &storage, plen).map_or_else(|code| err(code, SOCKET_ERROR), |_| 0)
 }
 
 pub unsafe extern "win64" fn listen(s: usize, backlog: i32) -> i32 {
-    let Some(fd) = lookup_fd(s) else {
-        return err(WSAENOTSOCK, SOCKET_ERROR);
-    };
-    if libc::listen(fd, backlog) != 0 {
-        return err(last_errno_wsa(), SOCKET_ERROR);
-    }
-    if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-        m.listening = true;
+    {
+        let sockets = SOCKETS.lock().unwrap();
+        let Some(meta) = sockets.get(&s) else {
+            return err(WSAENOTSOCK, SOCKET_ERROR);
+        };
+        if libc::listen(meta.fd, backlog) != 0 {
+            return err(last_errno_wsa(), SOCKET_ERROR);
+        }
+        meta.mark_listening();
     }
     event_select_on_listen(s);
     0
 }
 
 pub unsafe extern "win64" fn accept(s: usize, addr: *mut u8, addrlen: *mut i32) -> usize {
-    let Some(meta) = lookup_meta(s) else {
-        return err(WSAENOTSOCK, INVALID_SOCKET);
-    };
-    let mut storage: libc::sockaddr_storage = std::mem::zeroed();
-    let mut slen: libc::socklen_t;
-    let cfd = loop {
-        slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        let r = libc::accept(
-            meta.fd,
-            &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr,
-            &mut slen,
-        );
-        if r >= 0 {
-            break r;
-        }
-        let raw_e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
-        if raw_e == libc::EINTR {
-            continue;
-        }
-        if (raw_e == libc::EAGAIN || raw_e == libc::EWOULDBLOCK) && !is_guest_nonblocking(s) {
-            if let Err(we) = wait_socket_ready(meta.fd, libc::POLLIN, Some(libc::SO_RCVTIMEO)) {
-                event_select_rearm_accept(s);
-                return err(errno_to_wsa(we), INVALID_SOCKET);
-            }
-            continue;
-        }
-        event_select_rearm_accept(s);
-        return err(errno_to_wsa(raw_e), INVALID_SOCKET);
-    };
-    event_select_rearm_accept(s);
-    if !addr.is_null() && !addrlen.is_null() {
-        let _ = posix_to_win_sockaddr(&storage as *const libc::sockaddr_storage as *const libc::sockaddr, slen, addr, addrlen);
-    }
-    let child = register_fd(cfd, meta.family, meta.sock_type, meta.protocol, true, true);
-    event_select_inherit_accept(s, child, cfd, meta.sock_type);
-    child
+    conditional::accept(s, addr, addrlen, 0, 0)
 }
 
 pub unsafe extern "win64" fn connect(s: usize, name: *const u8, namelen: i32) -> i32 {
@@ -2024,14 +1946,13 @@ pub unsafe extern "win64" fn connect(s: usize, name: *const u8, namelen: i32) ->
             if is_guest_nonblocking(s) {
                 if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
                     m.connecting = true;
-                    m.connected = false;
+                    m.set_connected(false);
                 }
                 event_select_on_connect_pending(s);
                 return err(WSAEWOULDBLOCK, SOCKET_ERROR);
             }
             // Guest-blocking connect on an always-O_NONBLOCK underlying fd: wait for completion.
-            if let Err(we) = wait_socket_ready(fd, libc::POLLOUT, None) {
-                let wsa = errno_to_wsa(we);
+            if let Err(wsa) = blocking::wait(s, fd, libc::POLLOUT, None) {
                 event_select_on_connect_complete(s, wsa as i32);
                 return err(wsa, SOCKET_ERROR);
             }
@@ -2040,7 +1961,7 @@ pub unsafe extern "win64" fn connect(s: usize, name: *const u8, namelen: i32) ->
                 let wsa = errno_to_wsa(so_err);
                 if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
                     m.connecting = false;
-                    m.connected = false;
+                    m.set_connected(false);
                 }
                 event_select_on_connect_complete(s, wsa as i32);
                 return err(wsa, SOCKET_ERROR);
@@ -2053,7 +1974,7 @@ pub unsafe extern "win64" fn connect(s: usize, name: *const u8, namelen: i32) ->
     }
     if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
         m.connecting = false;
-        m.connected = true;
+        m.set_connected(true);
         m.mcast_dest = None;
     }
     event_select_on_connect_complete(s, 0);
@@ -2072,7 +1993,7 @@ pub unsafe extern "win64" fn shutdown(s: usize, how: i32) -> i32 {
         // Darwin returns ENOTCONN from shutdown() if the remote peer already closed a
         // previously connected TCP socket; Windows returns 0 in that case (only failing
         // with WSAENOTCONN if the socket was never connected).
-        if raw == libc::ENOTCONN && meta.connected {
+        if raw == libc::ENOTCONN && meta.connected() {
             return 0;
         }
         return err(errno_to_wsa(raw), SOCKET_ERROR);
@@ -2081,413 +2002,96 @@ pub unsafe extern "win64" fn shutdown(s: usize, how: i32) -> i32 {
 }
 
 pub unsafe extern "win64" fn getsockname(s: usize, name: *mut u8, namelen: *mut i32) -> i32 {
-    let Some(fd) = lookup_fd(s) else {
-        return err(WSAENOTSOCK, SOCKET_ERROR);
-    };
-    let mut storage: libc::sockaddr_storage = std::mem::zeroed();
-    let mut slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    if libc::getsockname(fd, &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr, &mut slen) != 0 {
-        return err(last_errno_wsa(), SOCKET_ERROR);
-    }
-    match posix_to_win_sockaddr(&storage as *const libc::sockaddr_storage as *const libc::sockaddr, slen, name, namelen) {
-        Ok(()) => 0,
-        Err(e) => err(e, SOCKET_ERROR),
-    }
+    socket_state::get_name(s, name, namelen, false).map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0))
 }
 
 pub unsafe extern "win64" fn getpeername(s: usize, name: *mut u8, namelen: *mut i32) -> i32 {
-    let Some(fd) = lookup_fd(s) else {
-        return err(WSAENOTSOCK, SOCKET_ERROR);
-    };
-    let mut storage: libc::sockaddr_storage = std::mem::zeroed();
-    let mut slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    if libc::getpeername(fd, &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr, &mut slen) != 0 {
-        return err(last_errno_wsa(), SOCKET_ERROR);
-    }
-    match posix_to_win_sockaddr(&storage as *const libc::sockaddr_storage as *const libc::sockaddr, slen, name, namelen) {
-        Ok(()) => 0,
-        Err(e) => err(e, SOCKET_ERROR),
-    }
-}
-
-fn map_sockopt(level: i32, optname: i32) -> Option<(i32, i32)> {
-    const WIN_SOL_SOCKET: i32 = 0xFFFF;
-    const WIN_IPPROTO_IP: i32 = 0;
-    const WIN_IPPROTO_TCP: i32 = 6;
-    const WIN_IPPROTO_IPV6: i32 = 41;
-    match (level, optname) {
-        (WIN_SOL_SOCKET, 0x0004) => Some((libc::SOL_SOCKET, libc::SO_REUSEADDR)),
-        (WIN_SOL_SOCKET, 0x0008) => Some((libc::SOL_SOCKET, libc::SO_KEEPALIVE)),
-        (WIN_SOL_SOCKET, 0x0010) => Some((libc::SOL_SOCKET, libc::SO_DONTROUTE)),
-        (WIN_SOL_SOCKET, 0x0020) => Some((libc::SOL_SOCKET, libc::SO_BROADCAST)),
-        (WIN_SOL_SOCKET, 0x0080) => Some((libc::SOL_SOCKET, libc::SO_LINGER)),
-        (WIN_SOL_SOCKET, 0x0100) => Some((libc::SOL_SOCKET, libc::SO_OOBINLINE)),
-        (WIN_SOL_SOCKET, 0x1001) => Some((libc::SOL_SOCKET, libc::SO_SNDBUF)),
-        (WIN_SOL_SOCKET, 0x1002) => Some((libc::SOL_SOCKET, libc::SO_RCVBUF)),
-        (WIN_SOL_SOCKET, 0x1005) => Some((libc::SOL_SOCKET, libc::SO_SNDTIMEO)),
-        (WIN_SOL_SOCKET, 0x1006) => Some((libc::SOL_SOCKET, libc::SO_RCVTIMEO)),
-        (WIN_SOL_SOCKET, 0x1007) => Some((libc::SOL_SOCKET, libc::SO_ERROR)),
-        (WIN_SOL_SOCKET, 0x1008) => Some((libc::SOL_SOCKET, libc::SO_TYPE)),
-        (WIN_IPPROTO_TCP, 1) => Some((libc::IPPROTO_TCP, libc::TCP_NODELAY)),
-        (WIN_IPPROTO_IPV6, 19) => Some((libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO)),
-        (WIN_IPPROTO_IPV6, 21) => Some((libc::IPPROTO_IPV6, libc::IPV6_RECVHOPLIMIT)),
-        (WIN_IPPROTO_IPV6, 27) => Some((libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)),
-        (WIN_IPPROTO_IPV6, 39) => Some((libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS)),
-        (WIN_IPPROTO_IP, 3) => Some((libc::IPPROTO_IP, libc::IP_TOS)),
-        (WIN_IPPROTO_IP, 4) => Some((libc::IPPROTO_IP, libc::IP_TTL)),
-        (WIN_IPPROTO_IP, 9) => Some((libc::IPPROTO_IP, libc::IP_MULTICAST_IF)),
-        (WIN_IPPROTO_IP, 10) => Some((libc::IPPROTO_IP, libc::IP_MULTICAST_TTL)),
-        (WIN_IPPROTO_IP, 11) => Some((libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP)),
-        (WIN_IPPROTO_IP, 12) => Some((libc::IPPROTO_IP, libc::IP_ADD_MEMBERSHIP)),
-        (WIN_IPPROTO_IP, 13) => Some((libc::IPPROTO_IP, libc::IP_DROP_MEMBERSHIP)),
-        (WIN_IPPROTO_IP, 19) => Some((libc::IPPROTO_IP, libc::IP_PKTINFO)),
-        _ => None,
-    }
+    socket_state::get_name(s, name, namelen, true).map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0))
 }
 
 pub unsafe extern "win64" fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32 {
-    let Some(fd) = lookup_fd(s) else {
-        return err(WSAENOTSOCK, SOCKET_ERROR);
-    };
-    // Windows SO_UPDATE_ACCEPT_CONTEXT (0x700B) / SO_UPDATE_CONNECT_CONTEXT (0x7010).
-    // Note: SO_UPDATE_CONNECT_CONTEXT is commonly called with optval=NULL, optlen=0.
-    if level == 0xFFFF && optname == 0x700B {
-        if optval.is_null() || (optlen as usize) < std::mem::size_of::<usize>() {
-            return err(WSAEFAULT, SOCKET_ERROR);
-        }
-        let listen_sock = std::ptr::read_unaligned(optval as *const usize);
-        if lookup_fd(listen_sock).is_none() {
-            return err(WSAENOTSOCK, SOCKET_ERROR);
-        }
-        if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-            m.connected = true;
-            m.connecting = false;
-            m.bound = true;
-        }
-        return 0;
+    if level == 0xffff && optname == socket_state::OPENTYPE {
+        return socket_state::set_open_type(optval, optlen)
+            .map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0));
     }
-    if level == 0xFFFF && optname == 0x7010 {
-        if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-            m.connected = true;
-            m.connecting = false;
-        }
-        return 0;
+    if let Some(option) = ip_options::option(level, optname) {
+        return option.set(s, optval, optlen).map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0));
+    }
+    if lookup_fd(s).is_none() {
+        return err(WSAENOTSOCK, SOCKET_ERROR);
+    }
+    if level == 0xffff && matches!(optname, 0x700b | 0x7010) {
+        let listener = if optname == 0x700b { // SO_UPDATE_ACCEPT_CONTEXT
+            if optlen < std::mem::size_of::<usize>() as i32 {
+                return err(WSAEFAULT, SOCKET_ERROR);
+            }
+            match crate::misc::mswsock::storage::read(optval.cast::<usize>()) {
+                Ok(listener) => Some(listener),
+                Err(code) => return err(code, SOCKET_ERROR),
+            }
+        } else {
+            None // SO_UPDATE_CONNECT_CONTEXT accepts a NULL option value.
+        };
+        return socket_state::update_context(s, listener).map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0));
     }
     if optval.is_null() || optlen <= 0 {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
-    // Windows SO_DONTLINGER (~SO_LINGER = -129): logical inverse of SO_LINGER.l_onoff.
-    if level == 0xFFFF && (optname == !0x0080i32 || optname == 0xFF7F) {
-        let dont = if optlen >= 4 {
-            std::ptr::read_unaligned(optval as *const u32) != 0
-        } else {
-            std::ptr::read_unaligned(optval) != 0
-        };
-        let mut l = libc::linger { l_onoff: 0, l_linger: 0 };
-        let mut llen = std::mem::size_of::<libc::linger>() as libc::socklen_t;
-        let _ = libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_LINGER,
-            &mut l as *mut libc::linger as *mut c_void,
-            &mut llen,
-        );
-        l.l_onoff = if dont { 0 } else { 1 };
-        if libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_LINGER,
-            &l as *const libc::linger as *const c_void,
-            std::mem::size_of::<libc::linger>() as libc::socklen_t,
-        ) != 0
-        {
-            return err(last_errno_wsa(), SOCKET_ERROR);
-        }
-        return 0;
+    if level == 0xffff && matches!(optname, bind_options::REUSE | bind_options::EXCLUSIVE) {
+        return bind_options::set(s, optname, optval, optlen)
+            .map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0));
     }
-    // Windows SO_EXCLUSIVEADDRUSE (-5) / IP_DONTFRAGMENT (14) / IPV6_DONTFRAG (14)
-    if (level == 0xFFFF && optname == -5) || (level == 0 && optname == 14) || (level == 41 && optname == 14) {
-        return 0;
-    }
-    // Windows IP_RECVTOS (40) / IP_RECVECN (50) and IPV6_RECVTCLASS (39) / IPV6_RECVECN (50).
-    // Based on Wine 11.23 server/sock.c & dlls/ntdll/unix/socket.c (LGPL-2.1-or-later).
-    if (level == 0 && (optname == 40 || optname == 50)) || (level == 41 && (optname == 39 || optname == 50)) {
-        let Some(meta) = lookup_meta(s) else {
-            return err(WSAENOTSOCK, SOCKET_ERROR);
-        };
-        if meta.sock_type != libc::SOCK_DGRAM && meta.sock_type != libc::SOCK_RAW {
-            return err(WSAEINVAL, SOCKET_ERROR);
-        }
-        if level == 41 && meta.family != libc::AF_INET6 {
-            return err(WSAEINVAL, SOCKET_ERROR);
-        }
-        let enable = if optlen >= 4 {
-            std::ptr::read_unaligned(optval as *const u32) != 0
-        } else {
-            std::ptr::read_unaligned(optval) != 0
-        };
-        let next_tos = if (level, optname) == (0, 40) { enable } else { meta.recv_tos };
-        let next_tclass = if (level, optname) == (41, 39) { enable } else { meta.recv_tclass };
-        let next_ecn = if optname == 50 { enable } else { meta.recv_ecn };
-        if level == 0 {
-            let v: libc::c_int = if next_tos || next_ecn { 1 } else { 0 };
-            if libc::setsockopt(fd, libc::IPPROTO_IP, libc::IP_RECVTOS, &v as *const _ as *const c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) != 0 {
-                return err(last_errno_wsa(), SOCKET_ERROR);
-            }
-        } else {
-            let v: libc::c_int = if next_tclass || next_ecn { 1 } else { 0 };
-            if libc::setsockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, &v as *const _ as *const c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) != 0 {
-                return err(last_errno_wsa(), SOCKET_ERROR);
-            }
-        }
-        if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-            match (level, optname) {
-                (0, 40) => m.recv_tos = enable,
-                (41, 39) => m.recv_tclass = enable,
-                (_, 50) => m.recv_ecn = enable,
-                _ => {}
-            }
-        }
-        return 0;
-    }
-    let Some((plevel, popt)) = map_sockopt(level, optname) else {
-        return err(WSAENOPROTOOPT, SOCKET_ERROR);
-    };
-    if plevel == libc::SOL_SOCKET && (popt == libc::SO_SNDTIMEO || popt == libc::SO_RCVTIMEO) {
-        if optlen < 4 {
-            return err(WSAEFAULT, SOCKET_ERROR);
-        }
-        let ms = std::ptr::read_unaligned(optval as *const u32);
-        let tv = libc::timeval { tv_sec: (ms / 1000) as libc::time_t, tv_usec: ((ms % 1000) * 1000) as libc::suseconds_t };
-        if libc::setsockopt(fd, plevel, popt, &tv as *const libc::timeval as *const c_void, std::mem::size_of::<libc::timeval>() as libc::socklen_t) != 0 {
-            return err(last_errno_wsa(), SOCKET_ERROR);
-        }
-        return 0;
-    }
-    if plevel == libc::SOL_SOCKET && popt == libc::SO_LINGER {
-        if optlen < 4 {
-            return err(WSAEFAULT, SOCKET_ERROR);
-        }
-        let onoff = std::ptr::read_unaligned(optval as *const u16) as i32;
-        let linger = std::ptr::read_unaligned(optval.add(2) as *const u16) as i32;
-        let l = libc::linger { l_onoff: onoff, l_linger: linger };
-        if libc::setsockopt(fd, plevel, popt, &l as *const libc::linger as *const c_void, std::mem::size_of::<libc::linger>() as libc::socklen_t) != 0 {
-            return err(last_errno_wsa(), SOCKET_ERROR);
-        }
-        return 0;
-    }
-    if plevel == libc::IPPROTO_IP
-        && (popt == libc::IP_MULTICAST_TTL || popt == libc::IP_MULTICAST_LOOP)
-    {
-        let v = if optlen >= 4 {
-            std::ptr::read_unaligned(optval as *const u32).min(u8::MAX as u32) as u8
-        } else {
-            std::ptr::read_unaligned(optval)
-        };
-        if libc::setsockopt(fd, plevel, popt, &v as *const u8 as *const c_void, 1) != 0 {
-            return err(last_errno_wsa(), SOCKET_ERROR);
-        }
-        return 0;
-    }
-    if libc::setsockopt(fd, plevel, popt, optval as *const c_void, optlen as libc::socklen_t) != 0 {
-        return err(last_errno_wsa(), SOCKET_ERROR);
-    }
-    0
+    socket_options::set(s, level, optname, optval, optlen)
+        .map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0))
 }
 
 pub unsafe extern "win64" fn getsockopt(s: usize, level: i32, optname: i32, optval: *mut u8, optlen: *mut i32) -> i32 {
-    let Some(meta) = lookup_meta(s) else {
-        return err(WSAENOTSOCK, SOCKET_ERROR);
-    };
-    let fd = meta.fd;
-    if level == 0xffff && matches!(optname, 0x2004 | 0x2005) && !optlen.is_null() {
-        let wide = optname == 0x2005; // SO_PROTOCOL_INFOA / SO_PROTOCOL_INFOW
-        let bytes = protocol_info_size(wide) as i32;
-        if optval.is_null() || optlen.read_unaligned() < bytes {
-            optlen.write_unaligned(bytes);
-            return err(WSAEFAULT, SOCKET_ERROR);
-        }
-        let Some(provider) = socket_protocol(&meta) else {
-            return err(WSAEPROTONOSUPPORT, SOCKET_ERROR);
-        };
-        provider.write_info(optval, wide);
-        return 0;
+    if level == 0xffff && optname == socket_state::OPENTYPE {
+        return socket_state::get_open_type(optval, optlen)
+            .map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0));
     }
-    if optval.is_null() || optlen.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
+    if let Some(option) = ip_options::option(level, optname) {
+        return option.get(s, optval, optlen).map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0));
     }
-    let avail = std::ptr::read_unaligned(optlen);
-    if avail <= 0 {
-        return err(WSAEFAULT, SOCKET_ERROR);
+    if level == 0xffff && matches!(optname, socket_state::ACCEPTCONN | socket_state::CONNECT_TIME | socket_state::BSP_STATE) {
+        return socket_state::query(s, optname, optval, optlen)
+            .map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0));
     }
-    if level == 0xffff && optname == 0x2003 { // SO_MAX_MSG_SIZE
-        if avail < 4 {
-            return err(WSAEFAULT, SOCKET_ERROR);
-        }
-        optval.cast::<u32>().write_unaligned(65507);
-        optlen.write_unaligned(4);
-        return 0;
-    }
-    // Windows SO_DONTLINGER (~SO_LINGER = -129): logical inverse of SO_LINGER.l_onoff.
-    if level == 0xFFFF && (optname == !0x0080i32 || optname == 0xFF7F) {
-        let mut l: libc::linger = std::mem::zeroed();
-        let mut llen = std::mem::size_of::<libc::linger>() as libc::socklen_t;
-        if libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_LINGER,
-            &mut l as *mut libc::linger as *mut c_void,
-            &mut llen,
-        ) != 0
-        {
-            return err(last_errno_wsa(), SOCKET_ERROR);
-        }
-        let dont = u32::from(l.l_onoff == 0);
-        if avail >= 4 {
-            std::ptr::write_unaligned(optval as *mut u32, dont);
-            std::ptr::write_unaligned(optlen, 4);
-        } else {
-            std::ptr::write_unaligned(optval, dont as u8);
-            std::ptr::write_unaligned(optlen, 1);
-        }
-        return 0;
-    }
-    // Windows IP_RECVTOS (40) / IP_RECVECN (50) and IPV6_RECVTCLASS (39) / IPV6_RECVECN (50).
-    // Based on Wine 11.23 server/sock.c (LGPL-2.1-or-later).
-    if (level == 0 && (optname == 40 || optname == 50)) || (level == 41 && (optname == 39 || optname == 50)) {
-        let Some(meta) = lookup_meta(s) else {
-            return err(WSAENOTSOCK, SOCKET_ERROR);
-        };
-        if meta.sock_type != libc::SOCK_DGRAM && meta.sock_type != libc::SOCK_RAW {
-            return err(WSAEINVAL, SOCKET_ERROR);
-        }
-        if level == 41 && meta.family != libc::AF_INET6 {
-            return err(WSAEINVAL, SOCKET_ERROR);
-        }
-        let val: u32 = match (level, optname) {
-            (0, 40) => u32::from(meta.recv_tos),
-            (41, 39) => u32::from(meta.recv_tclass),
-            (_, 50) => u32::from(meta.recv_ecn),
-            _ => 0,
-        };
-        if avail >= 4 {
-            std::ptr::write_unaligned(optval as *mut u32, val);
-            std::ptr::write_unaligned(optlen, 4);
-        } else {
-            std::ptr::write_unaligned(optval, val as u8);
-            std::ptr::write_unaligned(optlen, 1);
-        }
-        return 0;
-    }
-    let Some((plevel, popt)) = map_sockopt(level, optname) else {
-        return err(WSAENOPROTOOPT, SOCKET_ERROR);
-    };
-    if plevel == libc::SOL_SOCKET && popt == libc::SO_LINGER {
-        if avail < 4 {
-            return err(WSAEFAULT, SOCKET_ERROR);
-        }
-        let mut l: libc::linger = std::mem::zeroed();
-        let mut llen = std::mem::size_of::<libc::linger>() as libc::socklen_t;
-        if libc::getsockopt(
-            fd,
-            plevel,
-            popt,
-            &mut l as *mut libc::linger as *mut c_void,
-            &mut llen,
-        ) != 0
-        {
-            return err(last_errno_wsa(), SOCKET_ERROR);
-        }
-        std::ptr::write_unaligned(optval as *mut u16, l.l_onoff as u16);
-        std::ptr::write_unaligned(optval.add(2) as *mut u16, l.l_linger as u16);
-        std::ptr::write_unaligned(optlen, 4);
-        return 0;
-    }
-    if plevel == libc::SOL_SOCKET && popt == libc::SO_ERROR {
-        if avail < 4 {
-            return err(WSAEFAULT, SOCKET_ERROR);
-        }
-        let mut e: i32 = 0;
-        let mut l = std::mem::size_of::<i32>() as libc::socklen_t;
-        if libc::getsockopt(fd, plevel, popt, &mut e as *mut i32 as *mut c_void, &mut l) != 0 {
-            return err(last_errno_wsa(), SOCKET_ERROR);
-        }
-        let wsa = if e == 0 { 0i32 } else { errno_to_wsa(e) as i32 };
-        std::ptr::write_unaligned(optval as *mut i32, wsa);
-        std::ptr::write_unaligned(optlen, 4);
-        return 0;
-    }
-    if plevel == libc::SOL_SOCKET && (popt == libc::SO_SNDTIMEO || popt == libc::SO_RCVTIMEO) {
-        if avail < 4 {
-            return err(WSAEFAULT, SOCKET_ERROR);
-        }
-        let mut tv: libc::timeval = std::mem::zeroed();
-        let mut l = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
-        if libc::getsockopt(fd, plevel, popt, &mut tv as *mut libc::timeval as *mut c_void, &mut l) != 0 {
-            return err(last_errno_wsa(), SOCKET_ERROR);
-        }
-        let ms = (tv.tv_sec as u64 * 1000 + tv.tv_usec as u64 / 1000) as u32;
-        std::ptr::write_unaligned(optval as *mut u32, ms);
-        std::ptr::write_unaligned(optlen, 4);
-        return 0;
-    }
-    if plevel == libc::IPPROTO_IP
-        && (popt == libc::IP_MULTICAST_TTL || popt == libc::IP_MULTICAST_LOOP)
-    {
-        let mut v: u8 = 0;
-        let mut l = 1 as libc::socklen_t;
-        if libc::getsockopt(fd, plevel, popt, &mut v as *mut u8 as *mut c_void, &mut l) != 0 {
-            return err(last_errno_wsa(), SOCKET_ERROR);
-        }
-        if avail >= 4 {
-            std::ptr::write_unaligned(optval as *mut u32, v as u32);
-            std::ptr::write_unaligned(optlen, 4);
-        } else {
-            std::ptr::write_unaligned(optval, v);
-            std::ptr::write_unaligned(optlen, 1);
-        }
-        return 0;
-    }
-    let mut l = avail as libc::socklen_t;
-    if libc::getsockopt(fd, plevel, popt, optval as *mut c_void, &mut l) != 0 {
-        return err(last_errno_wsa(), SOCKET_ERROR);
-    }
-    std::ptr::write_unaligned(optlen, l as i32);
-    0
+    socket_options::get(s, level, optname, optval, optlen)
+        .map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0))
 }
 
 pub unsafe extern "win64" fn ioctlsocket(s: usize, cmd: i32, argp: *mut u32) -> i32 {
-    let Some(fd) = lookup_fd(s) else {
+    use crate::misc::mswsock::storage::{read, writable};
+    let Some(meta) = lookup_meta(s) else {
         return err(WSAENOTSOCK, SOCKET_ERROR);
     };
-    if argp.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
     const WIN_FIONBIO: u32 = 0x8004_667E;
     const WIN_FIONREAD: u32 = 0x4004_667F;
     const WIN_SIOCATMARK: u32 = 0x4004_7307;
     match cmd as u32 {
-        WIN_FIONBIO => {
-            if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-                m.guest_nonblocking = argp.read_unaligned() != 0;
+        WIN_FIONBIO => read(argp)
+            .and_then(|value| meta.set_nonblocking(s, value != 0))
+            .map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0)),
+        WIN_FIONREAD | WIN_SIOCATMARK => {
+            if let Err(code) = writable(argp, 1) {
+                return err(code, SOCKET_ERROR);
             }
-            return 0;
-        }
-        WIN_FIONREAD => {
-            let mut val = 0i32;
-            if libc::ioctl(fd, libc::FIONREAD, &mut val) != 0 {
-                return err(last_errno_wsa(), SOCKET_ERROR);
-            }
-            std::ptr::write_unaligned(argp, val as u32);
-            0
-        }
-        WIN_SIOCATMARK => {
-            let mut val = 0i32;
-            if libc::ioctl(fd, libc::SIOCATMARK, &mut val) != 0 {
-                return err(last_errno_wsa(), SOCKET_ERROR);
-            }
-            std::ptr::write_unaligned(argp, u32::from(val != 0));
-            0
+            let result = {
+                let sockets = SOCKETS.lock().unwrap();
+                let Some(current) = sockets.get(&s) else {
+                    return err(WSAENOTSOCK, SOCKET_ERROR);
+                };
+                if cmd as u32 == WIN_FIONREAD {
+                    event_control::bytes_available(current)
+                } else {
+                    event_control::at_mark(current)
+                }
+            };
+            result.map_or_else(|code| err(code, SOCKET_ERROR), |value| {
+                argp.write_unaligned(value);
+                err(0, 0)
+            })
         }
         _ => err(WSAEINVAL, SOCKET_ERROR),
     }
@@ -2515,28 +2119,28 @@ struct WinInterfaceInfo {
 }
 const _: () = assert!(std::mem::size_of::<WinInterfaceInfo>() == 76);
 
+// Win32 interface flags and broadcast layout follow Wine 12.0-rc2
+// dlls/ntdll/unix/socket.c, Copyright 2021 Zebediah Figura for CodeWeavers,
+// LGPL-2.1-or-later. Darwin netmasks may omit the family and trailing zeros.
 unsafe fn write_sockaddr_gen(dst: &mut [u8; 24], sa: *const libc::sockaddr) {
     dst.fill(0);
     if sa.is_null() {
         return;
     }
-    let mut len = 16i32;
-    let _ = posix_to_win_sockaddr(
-        sa,
-        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-        dst.as_mut_ptr(),
-        &mut len,
-    );
+    dst[..2].copy_from_slice(&AF_INET.to_ne_bytes());
+    let bytes = sa.cast::<u8>();
+    let available = (bytes.read() as usize).saturating_sub(4).min(4);
+    if available != 0 {
+        std::ptr::copy_nonoverlapping(bytes.add(4), dst.as_mut_ptr().add(4), available);
+    }
 }
 
-unsafe fn wsa_ioctl_get_interface_list(
-    out_buf: *mut c_void,
-    out_len: u32,
-    bytes_returned: *mut u32,
-) -> i32 {
+// Ok(None) denotes a short buffer, which has distinct overlapped
+// completion semantics. Invalid caller spans fail before submission.
+unsafe fn wsa_ioctl_get_interface_list(out_buf: *mut c_void, out_len: u32) -> Result<Option<u32>, u32> {
     let mut ifa_head: *mut libc::ifaddrs = std::ptr::null_mut();
     if libc::getifaddrs(&mut ifa_head) != 0 {
-        return err(last_errno_wsa(), SOCKET_ERROR);
+        return Err(last_errno_wsa());
     }
     let mut entries: Vec<WinInterfaceInfo> = Vec::new();
     let mut cur = ifa_head;
@@ -2566,27 +2170,28 @@ unsafe fn wsa_ioctl_get_interface_list(
                 netmask: [0; 24],
             };
             write_sockaddr_gen(&mut info.address, ifa.ifa_addr);
-            if (ifa.ifa_flags as i32 & (libc::IFF_BROADCAST | libc::IFF_POINTOPOINT)) != 0 {
-                write_sockaddr_gen(&mut info.broadcast, ifa.ifa_dstaddr);
-            }
             write_sockaddr_gen(&mut info.netmask, ifa.ifa_netmask);
+            if win_flags & 2 != 0 && !ifa.ifa_netmask.is_null() {
+                info.broadcast[..2].copy_from_slice(&AF_INET.to_ne_bytes());
+                for offset in 4..8 {
+                    info.broadcast[offset] = info.address[offset] | !info.netmask[offset];
+                }
+            }
             entries.push(info);
         }
         cur = ifa.ifa_next;
     }
     libc::freeifaddrs(ifa_head);
 
-    let needed = (entries.len() * std::mem::size_of::<WinInterfaceInfo>()) as u32;
-    if !bytes_returned.is_null() {
-        std::ptr::write_unaligned(bytes_returned, needed);
+    let needed = u32::try_from(std::mem::size_of_val(entries.as_slice())).map_err(|_| WSAENOBUFS)?;
+    if out_len < needed {
+        return Ok(None);
     }
-    if out_buf.is_null() || out_len < needed {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
+    crate::misc::mswsock::storage::writable(out_buf.cast::<u8>(), needed as usize)?;
     for (i, entry) in entries.iter().enumerate() {
         std::ptr::write_unaligned((out_buf as *mut WinInterfaceInfo).add(i), *entry);
     }
-    0
+    Ok(Some(needed))
 }
 
 unsafe fn wsa_ioctl_address_list_query(
@@ -2607,15 +2212,12 @@ unsafe fn wsa_ioctl_address_list_query(
             let sa_fam = (*ifa.ifa_addr).sa_family as i32;
             if sa_fam == family && (sa_fam == libc::AF_INET || sa_fam == libc::AF_INET6) {
                 let win_len = if sa_fam == libc::AF_INET { 16usize } else { 28usize };
-                let posix_len = if sa_fam == libc::AF_INET {
-                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
-                } else {
-                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
-                };
+                let posix_len = (*ifa.ifa_addr).sa_len as libc::socklen_t;
                 let mut buf = vec![0u8; win_len];
                 let mut out_l = win_len as i32;
                 if posix_to_win_sockaddr(ifa.ifa_addr, posix_len, buf.as_mut_ptr(), &mut out_l).is_ok() {
                     buf.truncate(out_l as usize);
+                    address_list::normalize_host_scope(&mut buf);
                     addrs.push(buf);
                 }
             }
@@ -2624,115 +2226,12 @@ unsafe fn wsa_ioctl_address_list_query(
     }
     libc::freeifaddrs(ifa_head);
 
-    // Win64 SOCKET_ADDRESS_LIST:
-    // +0: iAddressCount (i32) + 4B pad
-    // +8: SOCKET_ADDRESS[count] (each 16B: lpSockaddr: *mut u8 @+0, iSockaddrLength: i32 @+8, pad 4B)
-    // followed by packed sockaddr payloads.
-    let header_bytes = 8usize + addrs.len().max(1) * 16;
-    let payload_bytes: usize = addrs.iter().map(Vec::len).sum();
-    let needed = (header_bytes + payload_bytes) as u32;
+    let mut needed = 0;
+    let result = address_list::write(&addrs, out_buf, out_len, &mut needed);
     if !bytes_returned.is_null() {
-        std::ptr::write_unaligned(bytes_returned, needed);
+        bytes_returned.write_unaligned(needed);
     }
-    if out_buf.is_null() || out_len < needed {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    let base = out_buf as *mut u8;
-    std::ptr::write_bytes(base, 0, needed as usize);
-    (base as *mut i32).write_unaligned(addrs.len() as i32);
-    let mut data_off = header_bytes;
-    for (i, sa_bytes) in addrs.iter().enumerate() {
-        let sa_ptr = base.add(data_off);
-        std::ptr::copy_nonoverlapping(sa_bytes.as_ptr(), sa_ptr, sa_bytes.len());
-        let entry_ptr = base.add(8 + i * 16);
-        (entry_ptr as *mut usize).write_unaligned(sa_ptr as usize);
-        (entry_ptr.add(8) as *mut i32).write_unaligned(sa_bytes.len() as i32);
-        data_off += sa_bytes.len();
-    }
-    0
-}
-
-unsafe fn wsa_ioctl_routing_interface_query(
-    in_buf: *mut c_void,
-    in_len: u32,
-    out_buf: *mut c_void,
-    out_len: u32,
-    bytes_returned: *mut u32,
-) -> i32 {
-    if in_buf.is_null() || in_len < 16 {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    let (storage, plen) = match win_to_posix_sockaddr(in_buf as *const u8, in_len as i32) {
-        Ok(v) => v,
-        Err(e) => return err(e, SOCKET_ERROR),
-    };
-    let paf = storage.ss_family as i32;
-    let need_len: u32 = if paf == libc::AF_INET6 { 28 } else { 16 };
-    if !bytes_returned.is_null() {
-        std::ptr::write_unaligned(bytes_returned, need_len);
-    }
-    if out_buf.is_null() || out_len < need_len {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    // Probe the kernel routing table via a temporary unconnected UDP socket + connect() + getsockname().
-    let probe_fd = libc::socket(paf, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
-    if probe_fd < 0 {
-        return err(last_errno_wsa(), SOCKET_ERROR);
-    }
-    let mut probe_sa = storage;
-    // Darwin connect(UDP) requires a non-zero destination port when querying a route.
-    if paf == libc::AF_INET {
-        let sin = &mut *(&mut probe_sa as *mut _ as *mut libc::sockaddr_in);
-        if sin.sin_port == 0 {
-            sin.sin_port = 9u16.to_be();
-        }
-    } else if paf == libc::AF_INET6 {
-        let sin6 = &mut *(&mut probe_sa as *mut _ as *mut libc::sockaddr_in6);
-        if sin6.sin6_port == 0 {
-            sin6.sin6_port = 9u16.to_be();
-        }
-    }
-    let rc = libc::connect(
-        probe_fd,
-        &probe_sa as *const libc::sockaddr_storage as *const libc::sockaddr,
-        plen,
-    );
-    if rc != 0 {
-        let e = last_errno_wsa();
-        libc::close(probe_fd);
-        return err(e, SOCKET_ERROR);
-    }
-    let mut local_sa: libc::sockaddr_storage = std::mem::zeroed();
-    let mut local_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    let gsn = libc::getsockname(
-        probe_fd,
-        &mut local_sa as *mut libc::sockaddr_storage as *mut libc::sockaddr,
-        &mut local_len,
-    );
-    let gsn_err = if gsn != 0 { last_errno_wsa() } else { 0 };
-    libc::close(probe_fd);
-    if gsn != 0 {
-        return err(gsn_err, SOCKET_ERROR);
-    }
-    // Zero ephemeral port on returned routing interface address, matching Windows.
-    if local_sa.ss_family as i32 == libc::AF_INET {
-        (*(&mut local_sa as *mut _ as *mut libc::sockaddr_in)).sin_port = 0;
-    } else if local_sa.ss_family as i32 == libc::AF_INET6 {
-        (*(&mut local_sa as *mut _ as *mut libc::sockaddr_in6)).sin6_port = 0;
-    }
-    let mut avail = out_len as i32;
-    if let Err(e) = posix_to_win_sockaddr(
-        &local_sa as *const libc::sockaddr_storage as *const libc::sockaddr,
-        local_len,
-        out_buf as *mut u8,
-        &mut avail,
-    ) {
-        return err(e, SOCKET_ERROR);
-    }
-    if !bytes_returned.is_null() {
-        std::ptr::write_unaligned(bytes_returned, avail as u32);
-    }
-    0
+    result.map_or_else(|code| err(code, SOCKET_ERROR), |_| 0)
 }
 
 // mstcpip.h, secure-socket controls shared by WSAIoctl and fwpuclnt.
@@ -2766,7 +2265,7 @@ pub(super) unsafe fn socket_peer_token(s: usize, peer: *const u8, len: u32) -> i
     let Some(meta) = lookup_meta(s) else {
         return err(WSAENOTSOCK, SOCKET_ERROR);
     };
-    if meta.guest_nonblocking {
+    if meta.nonblocking() {
         return err(WSAEINVAL, SOCKET_ERROR);
     }
     // A TCP connection identifies the peer. UDP needs an explicit address.
@@ -2811,7 +2310,7 @@ unsafe fn security_ioctl(
     let datagram = meta.sock_type == libc::SOCK_DGRAM;
     match control {
         SIO_SET_SECURITY => {
-            if meta.connected {
+            if meta.connected() {
                 return Err(WSAEISCONN);
             }
             if meta.bound {
@@ -2834,7 +2333,7 @@ unsafe fn security_ioctl(
             if input.is_null() {
                 return Err(WSAEFAULT);
             }
-            if meta.connected {
+            if meta.connected() {
                 return Err(WSAEISCONN);
             }
             // SOCKET_PEER_TARGET_NAME ends in a counted UTF-16 string.
@@ -2891,7 +2390,7 @@ unsafe fn security_ioctl(
                 }
                 (protocol, input.add(136).cast::<u32>().read_unaligned())
             };
-            if !datagram && !meta.connected {
+            if !datagram && !meta.connected() {
                 return Err(WSAENOTCONN);
             }
             if protocol == 0 && token_mask == 0 {
@@ -2925,20 +2424,69 @@ pub unsafe extern "win64" fn WSAIoctl(
     let Some(meta) = lookup_meta(s) else {
         return err(WSAENOTSOCK, SOCKET_ERROR);
     };
-    let fd = meta.fd;
+    if matches!(io_control_code, address_change::ADDRESS_LIST | address_change::ROUTING_INTERFACE) {
+        let topic = if io_control_code == address_change::ROUTING_INTERFACE {
+            match address_change::routing(&meta, in_buf, in_len) {
+                Ok(topic) => topic,
+                Err(code) => return err(code, SOCKET_ERROR),
+            }
+        } else {
+            address_change::Topic::Addresses
+        };
+        let (ov, routine) = if meta.overlapped {
+            (overlapped.cast::<OVERLAPPED>(), completion as usize)
+        } else {
+            (std::ptr::null_mut(), 0)
+        };
+        return address_change::request(s, &meta, topic, bytes_returned, ov, routine)
+            .map_or_else(|code| err(code, SOCKET_ERROR), |_| err(0, 0));
+    }
+    if io_control_code == socket_query::BASE_HANDLE {
+        let ov = if meta.overlapped { overlapped } else { std::ptr::null_mut() };
+        return socket_query::base_handle(s, out_buf, out_len, bytes_returned, ov, completion);
+    }
     const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
     const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
-    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
-    const SIO_UDP_NETRESET: u32 = 0x9800_000F;
-    const SIO_IDEAL_SEND_BACKLOG_QUERY: u32 = 0x4004_747B;
-    const SIO_GET_INTERFACE_LIST: u32 = 0x4004_747F;
+    if io_control_code == socket_query::INTERFACE_LIST {
+        let ov = if meta.overlapped { overlapped } else { std::ptr::null_mut() };
+        return socket_query::interface_list(s, out_buf, out_len, bytes_returned, ov, completion);
+    }
     const SIO_ADDRESS_LIST_QUERY: u32 = 0x4800_0016;
     const SIO_ROUTING_INTERFACE_QUERY: u32 = 0xC800_0014;
     const WIN_FIONBIO: u32 = 0x8004_667E;
     const WIN_FIONREAD: u32 = 0x4004_667F;
     const WIN_SIOCATMARK: u32 = 0x4004_7307;
+    use crate::misc::mswsock::storage::{readable, writable};
+    let address_query = matches!(io_control_code, SIO_ADDRESS_LIST_QUERY | SIO_ROUTING_INTERFACE_QUERY);
+    let socket_ioctl = matches!(io_control_code, WIN_FIONBIO | WIN_FIONREAD | WIN_SIOCATMARK);
+    let backlog = io_control_code == socket_query::IDEAL_SEND_BACKLOG;
+    let count_only = address_query || matches!(io_control_code, WIN_FIONREAD | WIN_SIOCATMARK);
     if !bytes_returned.is_null() {
-        std::ptr::write_unaligned(bytes_returned, 0);
+        if let Err(code) = writable(bytes_returned, 1) {
+            return err(code, SOCKET_ERROR);
+        }
+        if !count_only {
+            bytes_returned.write_unaligned(0);
+        }
+    } else if address_query || socket_ioctl || backlog || io_control_code == address_list::SORT {
+        return err(WSAEFAULT, SOCKET_ERROR);
+    }
+    if meta.overlapped && !overlapped.is_null() {
+        if let Err(code) = writable(overlapped.cast::<OVERLAPPED>(), 1) {
+            return err(code, SOCKET_ERROR);
+        }
+    }
+    // ioctlsocket validates exactly one DWORD, including odd-aligned
+    // arguments. Windows ignores the unused direction for these commands.
+    if !socket_ioctl && !backlog && !in_buf.is_null() {
+        if let Err(code) = readable(in_buf.cast::<u8>(), in_len) {
+            return err(code, SOCKET_ERROR);
+        }
+    }
+    if !socket_ioctl && !backlog && !out_buf.is_null() {
+        if let Err(code) = writable(out_buf.cast::<u8>(), out_len as usize) {
+            return err(code, SOCKET_ERROR);
+        }
     }
     let mut transferred = 0;
     let rc = match io_control_code {
@@ -2977,77 +2525,54 @@ pub unsafe extern "win64" fn WSAIoctl(
             if in_buf.is_null() || (in_len as usize) < std::mem::size_of::<WinTcpKeepalive>() {
                 return err(WSAEFAULT, SOCKET_ERROR);
             }
-            let ka = std::ptr::read_unaligned(in_buf as *const WinTcpKeepalive);
-            let on: i32 = i32::from(ka.onoff != 0);
-            if on != 0 {
-                let idle_secs = ka.keepalivetime.div_ceil(1000).max(1) as i32;
-                let _ = libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_KEEPALIVE,
-                    &idle_secs as *const i32 as *const c_void,
-                    std::mem::size_of::<i32>() as libc::socklen_t,
-                );
-                let intvl_secs = ka.keepaliveinterval.div_ceil(1000).max(1) as i32;
-                let _ = libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_KEEPINTVL,
-                    &intvl_secs as *const i32 as *const c_void,
-                    std::mem::size_of::<i32>() as libc::socklen_t,
-                );
-            }
-            if libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_KEEPALIVE,
-                &on as *const i32 as *const c_void,
-                std::mem::size_of::<i32>() as libc::socklen_t,
-            ) != 0
-            {
-                return err(last_errno_wsa(), SOCKET_ERROR);
+            let Ok(ka) = crate::misc::mswsock::storage::read(in_buf.cast::<WinTcpKeepalive>()) else {
+                return err(WSAEFAULT, SOCKET_ERROR);
+            };
+            if let Err(code) = ip_options::keepalive(s, ka) {
+                return err(code, SOCKET_ERROR);
             }
             0
         }
-        SIO_UDP_CONNRESET | SIO_UDP_NETRESET => 0,
-        SIO_IDEAL_SEND_BACKLOG_QUERY => {
-            if out_buf.is_null() || out_len < 4 {
-                return err(WSAEFAULT, SOCKET_ERROR);
+        udp::CONNRESET | udp::NETRESET => {
+            if let Err(code) = udp::configure(&meta, io_control_code, in_buf, in_len) {
+                return err(code, SOCKET_ERROR);
             }
-            let mut sndbuf: i32 = 65536;
-            let mut l = std::mem::size_of::<i32>() as libc::socklen_t;
-            let _ = libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &mut sndbuf as *mut i32 as *mut c_void,
-                &mut l,
-            );
-            let ideal = (sndbuf.max(65536) as u32).min(4 * 1024 * 1024);
-            std::ptr::write_unaligned(out_buf as *mut u32, ideal);
+            0
+        }
+        socket_query::IDEAL_SEND_BACKLOG => {
+            if let Err(code) = socket_query::backlog(s, out_buf, out_len) {
+                return err(code, SOCKET_ERROR);
+            }
             transferred = 4;
             0
         }
-        SIO_GET_INTERFACE_LIST => {
-            let r = wsa_ioctl_get_interface_list(out_buf, out_len, &mut transferred);
-            if !bytes_returned.is_null() {
-                bytes_returned.write_unaligned(transferred);
+        address_list::SORT => {
+            if let Err(code) = address_list::sort(in_buf, in_len, out_buf, out_len, &mut transferred) {
+                if !bytes_returned.is_null() {
+                    bytes_returned.write_unaligned(transferred);
+                }
+                return err(code, SOCKET_ERROR);
             }
-            r
+            0
         }
         SIO_ADDRESS_LIST_QUERY => {
+            if (1..8).contains(&out_len) {
+                return err(WSAEINVAL, SOCKET_ERROR);
+            }
             let r = wsa_ioctl_address_list_query(meta.family, out_buf, out_len, &mut transferred);
-            if !bytes_returned.is_null() {
+            if transferred != 0 {
                 bytes_returned.write_unaligned(transferred);
             }
             r
         }
         SIO_ROUTING_INTERFACE_QUERY => {
-            let r = wsa_ioctl_routing_interface_query(in_buf, in_len, out_buf, out_len, &mut transferred);
-            if !bytes_returned.is_null() {
-                bytes_returned.write_unaligned(transferred);
+            if let Err(code) = address_list::route(in_buf, in_len, out_buf, out_len, &mut transferred) {
+                if transferred != 0 {
+                    bytes_returned.write_unaligned(transferred);
+                }
+                return err(code, SOCKET_ERROR);
             }
-            r
+            0
         }
         WIN_FIONBIO if !in_buf.is_null() && in_len >= 4 => ioctlsocket(s, io_control_code as i32, in_buf as *mut u32),
         WIN_FIONREAD | WIN_SIOCATMARK if !out_buf.is_null() && out_len >= 4 => {
@@ -3055,7 +2580,7 @@ pub unsafe extern "win64" fn WSAIoctl(
             if r == 0 { transferred = 4; }
             r
         }
-        WIN_FIONREAD | WIN_FIONBIO => err(WSAEFAULT, SOCKET_ERROR),
+        WIN_FIONREAD | WIN_FIONBIO | WIN_SIOCATMARK => err(WSAEFAULT, SOCKET_ERROR),
         _ => {
             // Standard Winsock2 behavior for unrecognized or provider-unsupported IOCTL codes.
             log::debug!("WSAIoctl: unrecognized/unsupported code={io_control_code:#x} -> WSAEOPNOTSUPP");
@@ -3066,7 +2591,7 @@ pub unsafe extern "win64" fn WSAIoctl(
         if !bytes_returned.is_null() {
             bytes_returned.write_unaligned(transferred);
         }
-        if !overlapped.is_null() {
+        if meta.overlapped && !overlapped.is_null() {
             let thread = (!completion.is_null()).then(crate::thread::ensure_current_thread_object);
             let binding = lookup_io_completion_binding(s as HANDLE);
             finish_overlapped_op(
@@ -3077,10 +2602,15 @@ pub unsafe extern "win64" fn WSAIoctl(
                 thread.as_ref(),
                 crate::teb::thread_id(),
                 STATUS_SUCCESS,
-                transferred as usize,
+                // Wine tests/sock.c: these synchronous queries
+                // return their output length only through lpcbBytesReturned.
+                if count_only { 0 } else { transferred as usize },
                 0,
                 true,
             );
+        }
+        if address_query || socket_ioctl || backlog || matches!(io_control_code, address_list::SORT | udp::CONNRESET | udp::NETRESET) {
+            crate::teb::set_last_error(0);
         }
     }
     rc
@@ -3091,7 +2621,7 @@ pub unsafe extern "win64" fn send(s: usize, buf: *const u8, len: i32, flags: i32
         return err(WSAENOTSOCK, SOCKET_ERROR);
     };
     let fd = meta.fd;
-    let mcast_dest = if !meta.connected { meta.mcast_dest } else { None };
+    let mcast_dest = if !meta.connected() { meta.mcast_dest } else { None };
     let want = len.max(0) as usize;
     let mut mcast_staging = Vec::new();
     let mcast_io_ptr = if mcast_dest.is_some()
@@ -3127,8 +2657,8 @@ pub unsafe extern "win64" fn send(s: usize, buf: *const u8, len: i32, flags: i32
             continue;
         }
         if (raw_e == libc::EAGAIN || raw_e == libc::EWOULDBLOCK) && !is_guest_nonblocking(s) {
-            if let Err(we) = wait_socket_ready(fd, libc::POLLOUT, Some(libc::SO_SNDTIMEO)) {
-                return err(errno_to_wsa(we), SOCKET_ERROR);
+            if let Err(wsa) = blocking::wait(s, fd, libc::POLLOUT, Some(libc::SO_SNDTIMEO)) {
+                return err(wsa, SOCKET_ERROR);
             }
             continue;
         }
@@ -3178,8 +2708,8 @@ pub unsafe extern "win64" fn sendto(s: usize, buf: *const u8, len: i32, flags: i
             continue;
         }
         if (raw_e == libc::EAGAIN || raw_e == libc::EWOULDBLOCK) && !is_guest_nonblocking(s) {
-            if let Err(we) = wait_socket_ready(fd, libc::POLLOUT, Some(libc::SO_SNDTIMEO)) {
-                return err(errno_to_wsa(we), SOCKET_ERROR);
+            if let Err(wsa) = blocking::wait(s, fd, libc::POLLOUT, Some(libc::SO_SNDTIMEO)) {
+                return err(wsa, SOCKET_ERROR);
             }
             continue;
         }
@@ -3218,7 +2748,7 @@ pub unsafe extern "win64" fn recv(s: usize, buf: *mut u8, len: i32, flags: i32) 
     };
     let win_flags = flags as u32;
     let is_stream = meta.sock_type == libc::SOCK_STREAM;
-    if let Err(e) = validate_waitall_flags(win_flags, is_stream, meta.guest_nonblocking) {
+    if let Err(e) = validate_waitall_flags(win_flags, is_stream, meta.nonblocking()) {
         return err(e, SOCKET_ERROR);
     }
     let pflags = win_msg_flags_to_posix(win_flags);
@@ -3242,13 +2772,14 @@ pub unsafe extern "win64" fn recv(s: usize, buf: *mut u8, len: i32, flags: i32) 
             continue;
         }
         let raw_e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+        let Some(raw_e) = udp::receive_error(s, raw_e) else { continue };
         if raw_e == libc::EINTR {
             continue;
         }
         if (raw_e == libc::EAGAIN || raw_e == libc::EWOULDBLOCK) && !is_guest_nonblocking(s) {
-            if let Err(we) = wait_socket_ready_until(fd, libc::POLLIN, deadline) {
+            if let Err(wsa) = blocking::wait_until(s, fd, libc::POLLIN, deadline) {
                 event_select_rearm_read(s, (pflags & libc::MSG_OOB) != 0);
-                return err(errno_to_wsa(we), SOCKET_ERROR);
+                return err(wsa, SOCKET_ERROR);
             }
             continue;
         }
@@ -3270,7 +2801,7 @@ pub unsafe extern "win64" fn recvfrom(
     };
     let win_flags = flags as u32;
     let is_stream = meta.sock_type == libc::SOCK_STREAM;
-    if let Err(e) = validate_waitall_flags(win_flags, is_stream, meta.guest_nonblocking) {
+    if let Err(e) = validate_waitall_flags(win_flags, is_stream, meta.nonblocking()) {
         return err(e, SOCKET_ERROR);
     }
     let pflags = win_msg_flags_to_posix(win_flags);
@@ -3327,13 +2858,14 @@ pub unsafe extern "win64" fn recvfrom(
             continue;
         }
         let raw_e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+        let Some(raw_e) = udp::receive_error(s, raw_e) else { continue };
         if raw_e == libc::EINTR {
             continue;
         }
         if (raw_e == libc::EAGAIN || raw_e == libc::EWOULDBLOCK) && !is_guest_nonblocking(s) {
-            if let Err(we) = wait_socket_ready_until(fd, libc::POLLIN, deadline) {
+            if let Err(wsa) = blocking::wait_until(s, fd, libc::POLLIN, deadline) {
                 event_select_rearm_read(s, (pflags & libc::MSG_OOB) != 0);
-                return err(errno_to_wsa(we), SOCKET_ERROR);
+                return err(wsa, SOCKET_ERROR);
             }
             continue;
         }
@@ -3484,7 +3016,7 @@ unsafe fn step_overlapped_send(
     to: Option<&(libc::sockaddr_storage, libc::socklen_t)>,
 ) -> OverlappedSendStep {
     // Underlying socket fds are kept permanently `O_NONBLOCK` (while guest blocking mode
-    // lives in `SocketMeta.guest_nonblocking`), so `sendmsg_bufs_from` is genuinely
+    // lives in `SocketMeta::nonblocking()`), so `sendmsg_bufs_from` is genuinely
     // nonblocking on Darwin XNU with zero `F_SETFL` toggling races under concurrency.
     if is_stream {
         if *sent_so_far >= total_len {
@@ -3659,6 +3191,9 @@ unsafe fn submit_overlapped_send(
 
     let step = if is_stream {
         let mut st = ASYNC_IO.inner.lock().unwrap();
+        if lookup_fd(s) != Some(fd) {
+            return err(WSAENOTSOCK, SOCKET_ERROR);
+        }
         if has_prior_stream_write(&st.ops, s) {
             prepare_socket_pending(s, ov, completion as usize);
             ensure_async_io_started(&mut st);
@@ -3765,7 +3300,7 @@ unsafe fn submit_overlapped_send(
             );
             0
         }
-        OverlappedSendStep::Pending => err(WSA_IO_PENDING, SOCKET_ERROR),
+        OverlappedSendStep::Pending => socket_state::pending(s, ov, sent, std::ptr::null_mut()),
         OverlappedSendStep::Error(raw_e) => err(errno_to_wsa(raw_e), SOCKET_ERROR),
     }
 }
@@ -3819,13 +3354,13 @@ unsafe fn send_to(
             Ok(v) => Some(v),
             Err(e) => return err(e, SOCKET_ERROR),
         }
-    } else if !meta.connected {
+    } else if !meta.connected() {
         meta.mcast_dest
     } else {
         None
     };
     let pflags = win_msg_flags_to_posix(flags);
-    if overlapped.is_null() {
+    if overlapped.is_null() || (!meta.overlapped && !completion.is_null()) {
         let n = loop {
             let r = sendmsg_bufs_from(fd, &bufs, 0, pflags, dest.as_ref());
             if r >= 0 {
@@ -3879,6 +3414,7 @@ enum RecvStep {
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn step_overlapped_recv(
+    s: usize,
     fd: i32,
     bufs: &[(usize, usize)],
     total_len: usize,
@@ -3976,6 +3512,7 @@ unsafe fn step_overlapped_recv(
             continue;
         }
         let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+        let Some(e) = udp::receive_error(s, e) else { continue };
         if e == libc::EINTR {
             continue;
         }
@@ -4087,6 +3624,7 @@ unsafe fn sync_wsa_recv(
             continue;
         }
         let raw_e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+        let Some(raw_e) = udp::receive_error(s, raw_e) else { continue };
         if raw_e == libc::EINTR {
             continue;
         }
@@ -4160,10 +3698,14 @@ unsafe fn submit_overlapped_recv(
 
     let step = {
         let mut st = ASYNC_IO.inner.lock().unwrap();
+        if lookup_fd(s) != Some(fd) {
+            return err(WSAENOTSOCK, SOCKET_ERROR);
+        }
         let step = if has_prior_recv(&st.ops, s) {
             RecvStep::Pending
         } else {
             step_overlapped_recv(
+                s,
                 fd,
                 &bufs,
                 total_len,
@@ -4256,7 +3798,7 @@ unsafe fn submit_overlapped_recv(
             );
             0
         }
-        RecvStep::Pending => err(WSA_IO_PENDING, SOCKET_ERROR),
+        RecvStep::Pending => socket_state::pending(s, ov, recvd, flags),
         RecvStep::Error(raw_e) => err(errno_to_wsa(raw_e), SOCKET_ERROR),
     }
 }
@@ -4279,11 +3821,11 @@ pub unsafe extern "win64" fn WSARecv(
     };
     let fl = if flags.is_null() { 0 } else { std::ptr::read_unaligned(flags) };
     let is_stream = meta.sock_type == libc::SOCK_STREAM;
-    if let Err(e) = validate_waitall_flags(fl, is_stream, meta.guest_nonblocking) {
+    if let Err(e) = validate_waitall_flags(fl, is_stream, meta.nonblocking()) {
         return err(e, SOCKET_ERROR);
     }
     let pflags = win_msg_flags_to_posix(fl);
-    if overlapped.is_null() {
+    if overlapped.is_null() || (!meta.overlapped && !completion.is_null()) {
         return sync_wsa_recv(
             s,
             meta.fd,
@@ -4338,11 +3880,11 @@ pub unsafe extern "win64" fn WSARecvFrom(
     };
     let fl = if flags.is_null() { 0 } else { std::ptr::read_unaligned(flags) };
     let is_stream = meta.sock_type == libc::SOCK_STREAM;
-    if let Err(e) = validate_waitall_flags(fl, is_stream, meta.guest_nonblocking) {
+    if let Err(e) = validate_waitall_flags(fl, is_stream, meta.nonblocking()) {
         return err(e, SOCKET_ERROR);
     }
     let pflags = win_msg_flags_to_posix(fl);
-    if overlapped.is_null() {
+    if overlapped.is_null() || (!meta.overlapped && !completion.is_null()) {
         return sync_wsa_recv(s, meta.fd, &bufs, recvd, flags, from, fromlen, is_stream, pflags);
     }
 
@@ -4371,7 +3913,8 @@ pub unsafe extern "win64" fn WSAGetOverlappedResult(
     if lookup_fd(s).is_none() {
         return err(WSAENOTSOCK, FALSE);
     }
-    if ov.is_null() {
+    use crate::misc::mswsock::storage::{readable, writable};
+    if readable(ov, 1).is_err() {
         return err(WSAEFAULT, FALSE);
     }
     let load_internal = || load_ov_internal(ov);
@@ -4387,7 +3930,9 @@ pub unsafe extern "win64" fn WSAGetOverlappedResult(
                 return err(WSAEINVAL, FALSE);
             };
             while load_internal() == STATUS_PENDING {
-                match crate::handles::wait_for(&[Arc::clone(&obj)], false, INFINITE, false) {
+                // Final WSACleanup cancels the OVERLAPPED without setting
+                // hEvent. Periodically recheck Internal even in that case.
+                match crate::handles::wait_for(&[Arc::clone(&obj)], false, 50, false) {
                     crate::handles::WaitResult::Failed(e) => return err(e, FALSE),
                     _ => {}
                 }
@@ -4412,6 +3957,11 @@ pub unsafe extern "win64" fn WSAGetOverlappedResult(
         }
         status = load_internal();
     }
+    if (!cb_transfer.is_null() && writable(cb_transfer, 1).is_err())
+        || (!flags.is_null() && writable(flags, 1).is_err())
+    {
+        return err(WSAEFAULT, FALSE);
+    }
     let bytes = load_ov_internal_high(ov) as u32;
     if !cb_transfer.is_null() {
         std::ptr::write_unaligned(cb_transfer, bytes);
@@ -4434,32 +3984,54 @@ pub struct WinTimeVal {
     pub tv_usec: i32,
 }
 
-unsafe fn read_fd_set(set: *const u8) -> Result<Vec<(usize, i32)>, u32> {
+// FD_SETSIZE is a caller-defined macro, not a fixed ABI limit. Win64
+// aligns the variable array of SOCKETs to offset 8, even for odd-aligned
+// guest buffers. The full count and element range must be readable.
+unsafe fn fd_members(set: *const u8) -> Result<(*const usize, usize), u32> {
+    let n = crate::misc::mswsock::storage::read(set.cast::<u32>())?;
+    let array = set.wrapping_add(8).cast::<usize>();
+    crate::misc::mswsock::storage::readable(array, n)?;
+    Ok((array, n as usize))
+}
+
+fn check_fd_output(set: *mut u8, count: usize) -> Result<(), u32> {
+    if !set.is_null() {
+        crate::misc::mswsock::storage::writable(set.cast::<u32>(), 1)?;
+        if count != 0 {
+            crate::misc::mswsock::storage::writable(set.wrapping_add(8).cast::<usize>(), count)?;
+        }
+    }
+    Ok(())
+}
+
+unsafe fn read_fd_set(set: *mut u8) -> Result<Vec<(usize, i32)>, u32> {
     if set.is_null() {
         return Ok(Vec::new());
     }
-    let n = std::ptr::read_unaligned(set as *const u32) as usize;
-    let arr = set.add(8) as *const usize;
-    let mut out = Vec::with_capacity(n.min(1024));
-    for i in 0..n {
-        let s = std::ptr::read_unaligned(arr.add(i));
-        let Some(fd) = lookup_fd(s) else {
+    let (array, count) = fd_members(set)?;
+    check_fd_output(set, count)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let sockets = SOCKETS.lock().unwrap();
+    for i in 0..count {
+        let s = array.add(i).read_unaligned();
+        let Some(meta) = sockets.get(&s) else {
             return Err(WSAENOTSOCK);
         };
-        out.push((s, fd));
+        // Wine socket.c:add_fd_to_set preserves the first occurrence.
+        if seen.insert(s) {
+            out.push((s, meta.fd));
+        }
     }
     Ok(out)
 }
 
 unsafe fn write_fd_set(set: *mut u8, socks: &[usize]) {
-    if set.is_null() {
-        return;
-    }
-    let n = socks.len();
-    std::ptr::write_unaligned(set as *mut u32, n as u32);
-    let arr = set.add(8) as *mut usize;
-    for (i, &s) in socks.iter().enumerate() {
-        std::ptr::write_unaligned(arr.add(i), s);
+    if !set.is_null() {
+        set.cast::<u32>().write_unaligned(socks.len() as u32);
+        for (i, &s) in socks.iter().enumerate() {
+            set.add(8).cast::<usize>().add(i).write_unaligned(s);
+        }
     }
 }
 
@@ -4488,62 +4060,51 @@ pub unsafe extern "win64" fn select(
     let ms = if timeout.is_null() {
         -1
     } else {
+        if let Err(code) = crate::misc::mswsock::storage::readable(timeout, 1) {
+            return err(code, SOCKET_ERROR);
+        }
         let tv = std::ptr::read_unaligned(timeout);
         if tv.tv_sec < 0 || tv.tv_usec < 0 {
             return err(WSAEINVAL, SOCKET_ERROR);
         }
-        if tv.tv_sec == 0 && tv.tv_usec > 0 && tv.tv_usec < 1000 {
-            1
-        } else {
-            (tv.tv_sec as i64)
-                .saturating_mul(1000)
-                .saturating_add(tv.tv_usec as i64 / 1000)
-                .clamp(0, i32::MAX as i64) as i32
-        }
+        let micros = i64::from(tv.tv_sec) * 1_000_000 + i64::from(tv.tv_usec);
+        ((micros + 999) / 1000).min(i64::from(i32::MAX)) as i32
     };
     let mut pfds: Vec<libc::pollfd> = Vec::new();
-    let mut add = |fd: i32, ev: i16| {
-        if let Some(p) = pfds.iter_mut().find(|p| p.fd == fd) {
-            p.events |= ev;
-        } else {
-            pfds.push(libc::pollfd { fd, events: ev, revents: 0 });
+    let mut positions = HashMap::new();
+    for (set, events) in [(&rlist, libc::POLLIN), (&wlist, libc::POLLOUT), (&elist, libc::POLLPRI)] {
+        for &(_, fd) in set {
+            let index = *positions.entry(fd).or_insert_with(|| {
+                pfds.push(libc::pollfd { fd, events: 0, revents: 0 });
+                pfds.len() - 1
+            });
+            pfds[index].events |= events;
         }
+    }
+    if let Err(code) = blocking::select(&mut pfds, ms, [&rlist, &wlist, &elist]) {
+        return err(code, SOCKET_ERROR);
+    }
+    if pfds.iter().any(|p| p.revents & libc::POLLNVAL != 0) {
+        return err(WSAENOTSOCK, SOCKET_ERROR);
+    }
+    let ready = |set: &[(usize, i32)], events: i16| {
+        set.iter().filter_map(|&(s, fd)| {
+            (pfds[positions[&fd]].revents & events != 0).then_some(s)
+        }).collect::<Vec<_>>()
     };
-    for &(_, fd) in &rlist {
-        add(fd, libc::POLLIN);
-    }
-    for &(_, fd) in &wlist {
-        add(fd, libc::POLLOUT);
-    }
-    for &(_, fd) in &elist {
-        add(fd, libc::POLLPRI);
-    }
-    let rc = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms);
-    if rc < 0 {
-        return err(last_errno_wsa(), SOCKET_ERROR);
-    }
-    let mut r_out = Vec::new();
-    let mut w_out = Vec::new();
-    let mut e_out = Vec::new();
-    for &(s, fd) in &rlist {
-        if pfds.iter().any(|p| p.fd == fd && (p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0) {
-            r_out.push(s);
-        }
-    }
-    for &(s, fd) in &wlist {
-        if pfds.iter().any(|p| p.fd == fd && (p.revents & (libc::POLLOUT | libc::POLLERR)) != 0) {
-            w_out.push(s);
-        }
-    }
-    for &(s, fd) in &elist {
-        if pfds.iter().any(|p| p.fd == fd && (p.revents & (libc::POLLPRI | libc::POLLERR)) != 0) {
-            e_out.push(s);
+    let r_out = ready(&rlist, libc::POLLIN | libc::POLLHUP | libc::POLLERR);
+    let w_out = ready(&wlist, libc::POLLOUT | libc::POLLERR);
+    let e_out = ready(&elist, libc::POLLPRI | libc::POLLERR);
+    // The legacy blocking hook can re-enter the guest during poll.
+    for (out, n) in [(readfds, r_out.len()), (writefds, w_out.len()), (exceptfds, e_out.len())] {
+        if let Err(code) = check_fd_output(out, n) {
+            return err(code, SOCKET_ERROR);
         }
     }
     write_fd_set(readfds, &r_out);
     write_fd_set(writefds, &w_out);
     write_fd_set(exceptfds, &e_out);
-    (r_out.len() + w_out.len() + e_out.len()) as i32
+    err(0, (r_out.len() + w_out.len() + e_out.len()) as i32)
 }
 
 #[repr(C)]
@@ -4566,12 +4127,22 @@ pub unsafe extern "win64" fn WSAPoll(fd_array: *mut WinPollFd, fds: u32, timeout
     if fds == 0 {
         return err(WSAEINVAL, SOCKET_ERROR);
     }
-    if fd_array.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
+    // WSAPOLLFD has four tail padding bytes on Win64. Only revents is
+    // output. Preserve the input fields and padding even on failure.
     let n = fds as usize;
-    let mut pfds = Vec::with_capacity(n);
-    let mut entries = Vec::with_capacity(n);
+    let check = crate::misc::mswsock::storage::readable(fd_array, fds)
+        .and_then(|_| crate::misc::mswsock::storage::writable(fd_array, n));
+    if let Err(code) = check {
+        return err(code, SOCKET_ERROR);
+    }
+    let set_events = |i: usize, value| {
+        std::ptr::addr_of_mut!((*fd_array.add(i)).revents).write_unaligned(value);
+    };
+    let mut pfds = Vec::new();
+    let mut entries = Vec::new();
+    if pfds.try_reserve_exact(n).is_err() || entries.try_reserve_exact(n).is_err() {
+        return err(WSAENOBUFS, SOCKET_ERROR);
+    }
     let mut valid_count = 0usize;
     for i in 0..n {
         let w = std::ptr::read_unaligned(fd_array.add(i));
@@ -4582,18 +4153,15 @@ pub unsafe extern "win64" fn WSAPoll(fd_array: *mut WinPollFd, fds: u32, timeout
         entries.push((w, fd_opt));
     }
     if valid_count == 0 {
-        for (i, &(mut w, _)) in entries.iter().enumerate() {
-            w.revents = WIN_POLLNVAL;
-            std::ptr::write_unaligned(fd_array.add(i), w);
+        for i in 0..n {
+            set_events(i, WIN_POLLNVAL);
         }
         return err(WSAENOTSOCK, SOCKET_ERROR);
     }
-    for (i, &(mut w, fd_opt)) in entries.iter().enumerate() {
-        if w.fd != INVALID_SOCKET && (w.events & !WIN_POLL_VALID_EVENTS) != 0 {
+    for (i, &(w, fd_opt)) in entries.iter().enumerate() {
+        if (w.fd as isize) >= 0 && (w.events & !WIN_POLL_VALID_EVENTS) != 0 {
             for j in 0..n {
-                let mut z = std::ptr::read_unaligned(fd_array.add(j));
-                z.revents = 0;
-                std::ptr::write_unaligned(fd_array.add(j), z);
+                set_events(j, 0);
             }
             return err(WSAEINVAL, SOCKET_ERROR);
         }
@@ -4610,17 +4178,19 @@ pub unsafe extern "win64" fn WSAPoll(fd_array: *mut WinPollFd, fds: u32, timeout
                 pev |= libc::POLLOUT;
             }
         }
-        w.revents = 0;
-        std::ptr::write_unaligned(fd_array.add(i), w);
+        set_events(i, 0);
         pfds.push(libc::pollfd { fd: pfd, events: pev, revents: 0 });
     }
     let rc = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
     if rc < 0 {
         return err(last_errno_wsa(), SOCKET_ERROR);
     }
+    if let Err(code) = crate::misc::mswsock::storage::writable(fd_array, n) {
+        return err(code, SOCKET_ERROR);
+    }
     let mut ready = 0i32;
     for (i, p) in pfds.iter().enumerate() {
-        let (mut w, fd_opt) = entries[i];
+        let (w, fd_opt) = entries[i];
         let rev = if fd_opt.is_none() {
             WIN_POLLNVAL
         } else {
@@ -4648,37 +4218,20 @@ pub unsafe extern "win64" fn WSAPoll(fd_array: *mut WinPollFd, fds: u32, timeout
             }
             r
         };
-        w.revents = rev;
-        std::ptr::write_unaligned(fd_array.add(i), w);
+        set_events(i, rev);
     }
     crate::teb::set_last_error(0);
     ready
 }
 
-pub unsafe extern "win64" fn WSAAddressToStringA(sa: *const u8, len: u32, _proto: *mut c_void, out: *mut u8, out_len: *mut u32) -> i32 {
-    if out_len.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    let Some(s) = sockaddr_to_string(sa, len) else {
-        return err(WSAEINVAL, SOCKET_ERROR);
-    };
-    let need = s.len() + 1;
-    if out.is_null() || (out_len.read_unaligned() as usize) < need {
-        out_len.write_unaligned(need as u32);
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    std::ptr::copy_nonoverlapping(s.as_ptr(), out, s.len());
-    *out.add(s.len()) = 0;
-    out_len.write_unaligned(need as u32);
-    0
+pub unsafe extern "win64" fn WSAAddressToStringA(sa: *const u8, len: u32, proto: *mut c_void, out: *mut u8, out_len: *mut u32) -> i32 {
+    address::to_string(sa, len, proto, out, out_len, false)
+        .map_or_else(|code| err(code, SOCKET_ERROR), |_| 0)
 }
 
 pub unsafe extern "win64" fn WSAStringToAddressA(s: *const u8, family: i32, proto: *mut c_void, sa: *mut u8, len: *mut i32) -> i32 {
-    if s.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    let w = crate::strings::to_wide_z(&crate::strings::from_ansi(s));
-    WSAStringToAddressW(w.as_ptr(), family, proto, sa, len)
+    address::from_string(s, family, proto, sa, len, false)
+        .map_or_else(|code| err(code, SOCKET_ERROR), |_| 0)
 }
 
 pub unsafe extern "win64" fn WSAConnect(
@@ -4697,54 +4250,26 @@ pub unsafe extern "win64" fn WSAAccept(
     s: usize,
     addr: *mut u8,
     addrlen: *mut i32,
-    _cond: *mut c_void,
-    _callback_data: usize,
+    cond: *mut c_void,
+    callback_data: usize,
 ) -> usize {
-    accept(s, addr, addrlen)
+    conditional::accept(s, addr, addrlen, cond as usize, callback_data)
 }
 
 pub unsafe extern "win64" fn WSAHtonl(s: usize, hostlong: u32, lpnetlong: *mut u32) -> i32 {
-    if lookup_meta(s).is_none() {
-        return err(WSAENOTSOCK, SOCKET_ERROR);
-    }
-    if lpnetlong.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    lpnetlong.write_unaligned(hostlong.to_be());
-    0
+    address::byte_order(s, lpnetlong, hostlong.to_be())
 }
 
 pub unsafe extern "win64" fn WSAHtons(s: usize, hostshort: u16, lpnetshort: *mut u16) -> i32 {
-    if lookup_meta(s).is_none() {
-        return err(WSAENOTSOCK, SOCKET_ERROR);
-    }
-    if lpnetshort.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    lpnetshort.write_unaligned(hostshort.to_be());
-    0
+    address::byte_order(s, lpnetshort, hostshort.to_be())
 }
 
 pub unsafe extern "win64" fn WSANtohl(s: usize, netlong: u32, lphostlong: *mut u32) -> i32 {
-    if lookup_meta(s).is_none() {
-        return err(WSAENOTSOCK, SOCKET_ERROR);
-    }
-    if lphostlong.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    lphostlong.write_unaligned(u32::from_be(netlong));
-    0
+    address::byte_order(s, lphostlong, u32::from_be(netlong))
 }
 
 pub unsafe extern "win64" fn WSANtohs(s: usize, netshort: u16, lphostshort: *mut u16) -> i32 {
-    if lookup_meta(s).is_none() {
-        return err(WSAENOTSOCK, SOCKET_ERROR);
-    }
-    if lphostshort.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    lphostshort.write_unaligned(u16::from_be(netshort));
-    0
+    address::byte_order(s, lphostshort, u16::from_be(netshort))
 }
 
 pub unsafe extern "win64" fn WSARecvDisconnect(s: usize, _lp_inbound_disconnect_data: *mut c_void) -> i32 {
@@ -4758,12 +4283,12 @@ pub unsafe extern "win64" fn WSASendDisconnect(s: usize, _lp_outbound_disconnect
 // Wine 12.0-rc2 dlls/ws2_32/socket.c supported_protocols. Advertise only
 // the TCP and UDP providers backed by this runtime. Catalog ID 1003 is
 // reserved for RAW/IP in Windows and must not be reused for TCP/IPv6.
-struct SocketProtocol {
-    family: i32,
-    sock_type: i32,
-    protocol: i32,
-    catalog: u32,
-    name: &'static str,
+pub(super) struct SocketProtocol {
+    pub(super) family: i32,
+    pub(super) sock_type: i32,
+    pub(super) protocol: i32,
+    pub(super) catalog: u32,
+    pub(super) name: &'static str,
 }
 
 const SOCKET_PROTOCOLS: &[SocketProtocol] = &[
@@ -4773,6 +4298,11 @@ const SOCKET_PROTOCOLS: &[SocketProtocol] = &[
     SocketProtocol { family: AF_INET6 as i32, sock_type: libc::SOCK_DGRAM, protocol: libc::IPPROTO_UDP, catalog: 1005, name: "UDP/IPv6" },
 ];
 
+/// The legacy MSWSOCK catalog and Winsock 2 use the same provider order.
+pub(super) fn ordered_protocols() -> [&'static SocketProtocol; SOCKET_PROTOCOLS.len()] {
+    catalog::protocols()
+}
+
 const WSA_PROTOCOL_INFOW_SIZE: usize = 628;
 
 fn protocol_info_size(wide: bool) -> usize {
@@ -4780,7 +4310,7 @@ fn protocol_info_size(wide: bool) -> usize {
 }
 
 fn find_socket_protocol(family: i32, sock_type: i32, protocol: i32) -> Option<&'static SocketProtocol> {
-    SOCKET_PROTOCOLS.iter().find(|p| {
+    ordered_protocols().into_iter().find(|p| {
         (family == 0 || p.family == family) && (sock_type == 0 || p.sock_type == sock_type)
             && (protocol == 0 || p.protocol == protocol)
     })
@@ -4791,13 +4321,18 @@ fn socket_protocol(meta: &SocketMeta) -> Option<&'static SocketProtocol> {
 }
 
 impl SocketProtocol {
+    fn provider_guid(&self) -> crate::com::Guid {
+        if self.family == AF_INET as i32 {
+            crate::com::guid("e70f1aa0-ab8b-11cf-8ca3-00805f48a192")
+        } else {
+            crate::com::guid("f9eab0c0-26d4-11d0-bbbf-00aa006c34e4")
+        }
+    }
+
     unsafe fn write_info(&self, dst: *mut u8, wide: bool) {
         let udp = self.sock_type == libc::SOCK_DGRAM;
-        let (provider, sockaddr_size) = if self.family == AF_INET as i32 {
-            (crate::com::guid("e70f1aa0-ab8b-11cf-8ca3-00805f48a192"), 16)
-        } else {
-            (crate::com::guid("f9eab0c0-26d4-11d0-bbbf-00aa006c34e4"), 28)
-        };
+        let provider = self.provider_guid();
+        let sockaddr_size = if self.family == AF_INET as i32 { 16 } else { 28 };
         dst.write_bytes(0, protocol_info_size(wide));
         let put = |offset: usize, value: u32| dst.add(offset).cast::<u32>().write_unaligned(value);
         put(0, if udp { 0x0002_0609 } else { 0x0002_0066 }); // dwServiceFlags1
@@ -4826,29 +4361,27 @@ unsafe fn enum_protocols_impl(
     lpdw_buffer_length: *mut u32,
     wide: bool,
 ) -> i32 {
-    if lpdw_buffer_length.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
+    use crate::misc::mswsock::{resolver, storage::writable};
+    if let Err(code) = writable(lpdw_buffer_length, 1) {
+        return err(code, SOCKET_ERROR);
     }
-    let mut filter = [lpi_protocols.is_null(); 2];
-    if !lpi_protocols.is_null() {
-        let mut ptr = lpi_protocols;
-        loop {
-            match ptr.read_unaligned() {
-                0 => break,
-                libc::IPPROTO_TCP => filter[0] = true,
-                libc::IPPROTO_UDP => filter[1] = true,
-                _ => {}
-            }
-            ptr = ptr.add(1);
-        }
-    }
-    let matched = SOCKET_PROTOCOLS.iter().filter(|p| filter[usize::from(p.protocol == libc::IPPROTO_UDP)]);
+    let filter = match resolver::protocols(lpi_protocols) {
+        Ok(filter) => filter,
+        Err(code) => return err(code, SOCKET_ERROR),
+    };
+    let matched = ordered_protocols().into_iter()
+        .filter(|p| filter.as_ref().is_none_or(|list| list.contains(&p.protocol)));
     let count = matched.clone().count();
     let stride = protocol_info_size(wide);
     let needed = (count * stride) as u32;
     if buf.is_null() || lpdw_buffer_length.read_unaligned() < needed {
         lpdw_buffer_length.write_unaligned(needed);
         return err(WSAENOBUFS, SOCKET_ERROR);
+    }
+    if needed != 0 {
+        if let Err(code) = writable(buf, needed as usize) {
+            return err(code, SOCKET_ERROR);
+        }
     }
     for (index, provider) in matched.enumerate() {
         provider.write_info(buf.add(index * stride), wide);
@@ -4880,8 +4413,8 @@ pub unsafe extern "win64" fn WSCEnumProtocols(
     length: *mut u32,
     error: *mut i32,
 ) -> i32 {
-    if error.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
+    if let Err(code) = crate::misc::mswsock::storage::writable(error, 1) {
+        return err(code, SOCKET_ERROR);
     }
     let count = WSAEnumProtocolsW(protocols, buffer, length);
     if count == SOCKET_ERROR {
@@ -4897,6 +4430,76 @@ pub unsafe extern "win64" fn WSCEnumProtocols32(
     error: *mut i32,
 ) -> i32 {
     WSCEnumProtocols(protocols, buffer, length, error)
+}
+
+pub unsafe extern "win64" fn WSAProviderConfigChange(
+    handle: *mut HANDLE,
+    overlapped: *mut OVERLAPPED,
+    routine: usize,
+) -> i32 {
+    notification::subscribe(handle, overlapped, routine)
+        .map_or_else(|code| err(code, SOCKET_ERROR), |_| 0)
+}
+
+pub unsafe extern "win64" fn WSCWriteProviderOrder(entries: *const u32, count: u32) -> i32 {
+    catalog::reorder(entries, count)
+}
+
+pub unsafe extern "win64" fn WSCGetProviderPath(
+    provider: *const crate::com::Guid, output: *mut u16, len: *mut i32, error: *mut i32,
+) -> i32 {
+    catalog::path(provider, output, len, error)
+}
+
+pub unsafe extern "win64" fn WSCGetProviderInfo(
+    provider: *const crate::com::Guid, kind: i32, output: *mut u8,
+    size: *mut usize, flags: u32, error: *mut i32,
+) -> i32 {
+    catalog::info(provider, kind, output, size, flags, error)
+}
+
+pub unsafe extern "win64" fn WSCGetApplicationCategory(
+    image: *const u16, image_len: u32, extra: *const u16, extra_len: u32,
+    result: *mut u32, error: *mut i32,
+) -> i32 {
+    use crate::misc::mswsock::storage::writable;
+    if result.is_null() {
+        return catalog::failure(error, WSAEINVAL);
+    }
+    if writable(error, 1).is_err() || writable(result, 1).is_err() {
+        return catalog::failure(error, WSAEFAULT);
+    }
+    let app = match catalog::Application::new(image, image_len, extra, extra_len) {
+        Ok(app) => app,
+        Err(code) => return catalog::failure(error, code),
+    };
+    let Some(mask) = app.categories() else {
+        return catalog::failure(error, WSASERVICE_NOT_FOUND);
+    };
+    result.write_unaligned(mask);
+    0
+}
+
+pub unsafe extern "win64" fn WSCSetApplicationCategory(
+    image: *const u16, image_len: u32, extra: *const u16, extra_len: u32,
+    categories: u32, previous: *mut u32, error: *mut i32,
+) -> i32 {
+    use crate::misc::mswsock::storage::writable;
+    if writable(error, 1).is_err() || (!previous.is_null() && writable(previous, 1).is_err()) {
+        return catalog::failure(error, WSAEFAULT);
+    }
+    let app = match catalog::Application::new(image, image_len, extra, extra_len) {
+        Ok(app) => app,
+        Err(code) => return catalog::failure(error, code),
+    };
+    if !catalog::can_write() {
+        return catalog::failure(error, WSANO_RECOVERY);
+    }
+    let prior = app.set_categories(categories);
+    if !previous.is_null() {
+        previous.write_unaligned(prior.unwrap_or(0));
+    }
+    0
 }
 
 /// Win64 `WSAMSG` (56 bytes).
@@ -5057,9 +4660,7 @@ unsafe fn translate_posix_cmsg_to_win(
     posix_msg: &libc::msghdr,
     win_buf: *mut u8,
     win_cap: usize,
-    recv_tos: bool,
-    recv_tclass: bool,
-    recv_ecn: bool,
+    incoming: socket_options::Incoming,
 ) -> (usize, bool, u32) {
     if win_buf.is_null() || win_cap == 0 || posix_msg.msg_control.is_null() || posix_msg.msg_controllen == 0 {
         return (0, false, 0);
@@ -5114,10 +4715,10 @@ unsafe fn translate_posix_cmsg_to_win(
                 } else {
                     0
                 };
-                if recv_tos || !recv_ecn {
+                if incoming.tos || !incoming.ecn_v4 {
                     translated.push((WIN_IPPROTO_IP_CMSG, WIN_IP_TOS_CMSG, tos.to_ne_bytes().to_vec()));
                 }
-                if recv_ecn {
+                if incoming.ecn_v4 {
                     let ecn = tos & 3;
                     translated.push((WIN_IPPROTO_IP_CMSG, WIN_IP_ECN_CMSG, ecn.to_ne_bytes().to_vec()));
                 }
@@ -5139,10 +4740,10 @@ unsafe fn translate_posix_cmsg_to_win(
                 } else {
                     0
                 };
-                if recv_tclass || !recv_ecn {
+                if incoming.tclass || !incoming.ecn_v6 {
                     translated.push((WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_TCLASS_CMSG, tclass.to_ne_bytes().to_vec()));
                 }
-                if recv_ecn {
+                if incoming.ecn_v6 {
                     let ecn = tclass & 3;
                     translated.push((WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_ECN_CMSG, ecn.to_ne_bytes().to_vec()));
                 }
@@ -5265,6 +4866,7 @@ unsafe fn try_wsa_recvmsg_once(
             break r as usize;
         }
         let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+        let Some(e) = udp::receive_error(s, e) else { continue };
         if e == libc::EINTR {
             continue;
         }
@@ -5316,16 +4918,14 @@ unsafe fn try_wsa_recvmsg_once(
         return Ok((0, status, 0));
     }
     let (ctrunc, extra_flags) = if want_ctrl {
-        let (recv_tos, recv_tclass, recv_ecn) = lookup_meta(s)
-            .map(|m| (m.recv_tos, m.recv_tclass, m.recv_ecn))
-            .unwrap_or((false, false, false));
+        let incoming = lookup_meta(s)
+            .map(|m| *m.shared.incoming.lock().unwrap())
+            .unwrap_or_default();
         let (written, trunc, extra) = translate_posix_cmsg_to_win(
             &pmsg,
             wmsg.control.buf,
             wmsg.control.len as usize,
-            recv_tos,
-            recv_tclass,
-            recv_ecn,
+            incoming,
         );
         wmsg.control.len = written as u32;
         (trunc, extra)
@@ -5441,7 +5041,7 @@ pub unsafe extern "win64" fn WSARecvMsg(
     let is_stream = meta.sock_type == libc::SOCK_STREAM;
     let pflags = win_msg_flags_to_posix(wmsg.dw_flags);
 
-    if lp_overlapped.is_null() {
+    if lp_overlapped.is_null() || !meta.overlapped {
         let deadline = socket_timeout_duration(meta.fd, libc::SO_RCVTIMEO).map(|d| std::time::Instant::now() + d);
         loop {
             match try_wsa_recvmsg_once(s, meta.fd, is_stream, lp_msg, &bufs, pflags) {
@@ -5484,6 +5084,9 @@ pub unsafe extern "win64" fn WSARecvMsg(
 
     let immediate = {
         let mut st = ASYNC_IO.inner.lock().unwrap();
+        if lookup_fd(s) != Some(meta.fd) {
+            return err(WSAENOTSOCK, SOCKET_ERROR);
+        }
         if has_prior_recv(&st.ops, s) {
             prepare_socket_pending(s, ov, lp_completion_routine as usize);
             ensure_async_io_started(&mut st);
@@ -5596,7 +5199,7 @@ pub unsafe extern "win64" fn WSASendMsg(
             Ok(v) => Some(v),
             Err(e) => return err(e, SOCKET_ERROR),
         }
-    } else if !meta.connected {
+    } else if !meta.connected() {
         meta.mcast_dest
     } else {
         None
@@ -5604,7 +5207,7 @@ pub unsafe extern "win64" fn WSASendMsg(
     let ctrl = translate_win_cmsg_to_posix(wmsg.control.buf, wmsg.control.len as usize);
     let pflags = win_msg_flags_to_posix(dw_flags | wmsg.dw_flags);
 
-    if lp_overlapped.is_null() {
+    if lp_overlapped.is_null() || !meta.overlapped {
         let deadline = socket_timeout_duration(meta.fd, libc::SO_SNDTIMEO).map(|d| std::time::Instant::now() + d);
         loop {
             match try_wsa_sendmsg_once(meta.fd, &bufs, to.as_ref(), &ctrl, pflags) {
@@ -5737,13 +5340,7 @@ fn run_async_lookup(job: AsyncLookup) {
         *state = AsyncTaskState::Completed;
         reply
     };
-    if job.hwnd == 0 {
-        // PostMessage(NULL) targets the initiating thread's message queue,
-        // never the private resolver thread.
-        unsafe { crate::user32::message::PostThreadMessageW(job.tid, job.msg, job.handle, reply) };
-    } else {
-        crate::user32::message::post_message(job.hwnd, job.msg, job.handle, reply);
-    }
+    post::send(job.hwnd, job.tid, job.msg, job.handle, reply);
 }
 
 fn submit_async_lookup(
@@ -5797,6 +5394,10 @@ fn submit_async_lookup(
         return err(WSAEWOULDBLOCK, std::ptr::null_mut());
     }
     handle as HANDLE
+}
+
+pub unsafe extern "win64" fn WSApSetPostRoutine(routine: usize) -> i32 {
+    post::set(routine)
 }
 
 pub unsafe extern "win64" fn WSAAsyncGetHostByAddr(
@@ -6037,7 +5638,7 @@ unsafe fn connect_by_name_impl(
     if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
         m.bound = true;
         m.connecting = false;
-        m.connected = true;
+        m.set_connected(true);
     }
     event_select_on_connect_complete(s, 0);
 
@@ -6245,66 +5846,21 @@ pub unsafe extern "win64" fn WSAJoinLeaf(
 }
 
 pub unsafe extern "win64" fn WSAAsyncSelect(s: usize, hwnd: HWND, wmsg: u32, l_event: i32) -> i32 {
-    let Some(meta) = lookup_meta(s) else {
+    if lookup_fd(s).is_none() {
         return err(WSAENOTSOCK, SOCKET_ERROR);
-    };
-    let hwnd_val = hwnd as usize;
-    if hwnd_val == 0 || crate::user32::window::get(hwnd_val).is_none() {
+    }
+    if hwnd.is_null() || crate::user32::window::get(hwnd as usize).is_none() {
         return err(WSAEINVAL, SOCKET_ERROR);
     }
-    // Microsoft Learn: WSAAsyncSelect automatically sets the socket to nonblocking mode,
-    // regardless of the value of lEvent.
-    if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-        m.guest_nonblocking = true;
-    }
-    if l_event == 0 {
-        let mut st = EVENT_SELECT.inner.lock().unwrap();
-        if st.entries.remove(&s).is_some() {
-            let ww = st.wake_w;
-            wake_fd_write(ww);
-        }
-        return 0;
-    }
-    let is_stream = meta.sock_type == libc::SOCK_STREAM;
-    let write_armed = (l_event & FD_WRITE) != 0 && (!is_stream || meta.connected);
-    {
-        let mut st = EVENT_SELECT.inner.lock().unwrap();
-        ensure_event_poller_started(&mut st);
-        st.entries.insert(
-            s,
-            EventSelectEntry {
-                fd: meta.fd,
-                is_stream,
-                event: 0,
-                hwnd: hwnd_val,
-                wmsg,
-                mask: l_event,
-                listening: meta.listening,
-                connecting: meta.connecting,
-                connected: meta.connected,
-                read_fired: false,
-                write_armed,
-                oob_fired: false,
-                accept_fired: false,
-                close_fired: false,
-                pending_events: 0,
-                pending_errors: [0; FD_MAX_EVENTS],
-            },
-        );
-        let ww = st.wake_w;
-        wake_fd_write(ww);
-    }
-    0
+    event_control::select(s, 0, hwnd as usize, wmsg, l_event)
 }
 
-/// fd_set: u32 fd_count @0, SOCKET fd_array[64] @8.
+/// Test membership only. No live socket lookup or LastError change.
 pub unsafe extern "win64" fn __WSAFDIsSet(s: usize, set: *const u8) -> i32 {
-    if set.is_null() {
+    let Ok((array, count)) = fd_members(set) else {
         return 0;
-    }
-    let n = (*(set as *const u32)).min(64) as usize;
-    let arr = set.add(8) as *const usize;
-    (0..n).any(|i| *arr.add(i) == s) as i32
+    };
+    (0..count).rev().any(|i| array.add(i).read_unaligned() == s) as i32
 }
 
 // ---------------------------------------------------------------- events
@@ -6468,33 +6024,38 @@ fn wake_fd_write(wake_w: i32) {
     }
 }
 
-fn ensure_event_poller_started(st: &mut EventSelectInner) {
+fn ensure_event_poller_started(st: &mut EventSelectInner) -> Result<(), u32> {
+    use std::os::fd::{AsRawFd, FromRawFd};
     if st.started {
-        return;
+        return Ok(());
     }
     let mut fds = [-1i32; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        log::warn!("ws2_32: pipe() failed for WSAEventSelect poller");
-        return;
+        return Err(last_errno_wsa());
     }
-    for &fd in &fds {
+    let [rx, tx] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    for fd in [rx.as_raw_fd(), tx.as_raw_fd()] {
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return Err(last_errno_wsa());
             }
             let fdflags = libc::fcntl(fd, libc::F_GETFD);
-            if fdflags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, fdflags | libc::FD_CLOEXEC);
+            if fdflags < 0 || libc::fcntl(fd, libc::F_SETFD, fdflags | libc::FD_CLOEXEC) < 0 {
+                return Err(last_errno_wsa());
             }
         }
     }
-    st.wake_r = fds[0];
-    st.wake_w = fds[1];
-    st.started = true;
-    let _ = std::thread::Builder::new()
+    // The poller cannot observe the table until its caller releases
+    // EVENT_SELECT.inner. On startup failure both pipe ends drop here.
+    std::thread::Builder::new()
         .name("ws2-event-select".into())
-        .spawn(event_select_poller_loop);
+        .spawn(event_select_poller_loop)
+        .map_err(|_| WSAENOBUFS)?;
+    st.wake_r = rx.into_raw_fd();
+    st.wake_w = tx.into_raw_fd();
+    st.started = true;
+    Ok(())
 }
 
 unsafe fn query_so_error(fd: i32) -> i32 {
@@ -6704,7 +6265,7 @@ fn event_select_poller_loop() {
             for &(sock, ok) in &connect_updates {
                 if let Some(m) = socks.get_mut(&sock) {
                     m.connecting = false;
-                    m.connected = ok;
+                    m.set_connected(ok);
                 }
             }
         }
@@ -6714,14 +6275,14 @@ fn event_select_poller_loop() {
             }
         }
         for &(hwnd, wmsg, sock, lparam) in &to_post_msgs {
-            crate::user32::message::post_message(hwnd, wmsg, sock, lparam);
+            post::send(hwnd, 0, wmsg, sock, lparam);
         }
     }
 }
 
-fn event_select_remove_and_sync(s: usize) {
+fn event_select_remove_and_sync(s: usize, meta: &SocketMeta) {
     let mut st = EVENT_SELECT.inner.lock().unwrap();
-    if st.entries.remove(&s).is_none() {
+    if !st.release(s, meta) {
         return;
     }
     if !st.started {
@@ -6746,7 +6307,8 @@ fn event_select_remove_and_sync(s: usize) {
 
 fn event_select_on_listen(s: usize) {
     let mut st = EVENT_SELECT.inner.lock().unwrap();
-    if let Some(entry) = st.entries.get_mut(&s) {
+    let owner = st.owner(s);
+    if let Some(entry) = st.entries.get_mut(&owner) {
         entry.listening = true;
         entry.accept_fired = false;
         let ww = st.wake_w;
@@ -6756,52 +6318,18 @@ fn event_select_on_listen(s: usize) {
 
 fn event_select_rearm_accept(s: usize) {
     let mut st = EVENT_SELECT.inner.lock().unwrap();
-    if let Some(entry) = st.entries.get_mut(&s) {
+    let owner = st.owner(s);
+    if let Some(entry) = st.entries.get_mut(&owner) {
         entry.accept_fired = false;
         let ww = st.wake_w;
         wake_fd_write(ww);
     }
 }
 
-fn event_select_inherit_accept(parent: usize, child: usize, child_fd: i32, sock_type: i32) {
-    let mut st = EVENT_SELECT.inner.lock().unwrap();
-    let Some((event, hwnd, wmsg, mask)) = st.entries.get(&parent).map(|e| (e.event, e.hwnd, e.wmsg, e.mask)) else {
-        return;
-    };
-    if mask == 0 {
-        return;
-    }
-    if let Some(m) = SOCKETS.lock().unwrap().get_mut(&child) {
-        m.guest_nonblocking = true;
-    }
-    st.entries.insert(
-        child,
-        EventSelectEntry {
-            fd: child_fd,
-            is_stream: sock_type == libc::SOCK_STREAM,
-            event,
-            hwnd,
-            wmsg,
-            mask,
-            listening: false,
-            connecting: false,
-            connected: true,
-            read_fired: false,
-            write_armed: (mask & FD_WRITE) != 0,
-            oob_fired: false,
-            accept_fired: false,
-            close_fired: false,
-            pending_events: 0,
-            pending_errors: [0; FD_MAX_EVENTS],
-        },
-    );
-    let ww = st.wake_w;
-    wake_fd_write(ww);
-}
-
 fn event_select_on_connect_pending(s: usize) {
     let mut st = EVENT_SELECT.inner.lock().unwrap();
-    if let Some(entry) = st.entries.get_mut(&s) {
+    let owner = st.owner(s);
+    if let Some(entry) = st.entries.get_mut(&owner) {
         entry.connecting = true;
         entry.connected = false;
         let ww = st.wake_w;
@@ -6813,7 +6341,8 @@ fn event_select_on_connect_complete(s: usize, wsa_err: i32) {
     let mut post_msgs: Vec<(usize, u32, usize, isize)> = Vec::new();
     let ev_to_signal = {
         let mut st = EVENT_SELECT.inner.lock().unwrap();
-        if let Some(entry) = st.entries.get_mut(&s) {
+        let owner = st.owner(s);
+        if let Some(entry) = st.entries.get_mut(&owner) {
             entry.connecting = false;
             entry.connected = wsa_err == 0;
             let mut sig = entry.record(FD_CONNECT_BIT, wsa_err);
@@ -6824,7 +6353,7 @@ fn event_select_on_connect_complete(s: usize, wsa_err: i32) {
                 }
             }
             if sig && entry.hwnd != 0 {
-                entry.drain_async_select_messages(s, &mut post_msgs);
+                entry.drain_async_select_messages(owner, &mut post_msgs);
             }
             let ev = if sig && entry.event != 0 { Some(entry.event) } else { None };
             let ww = st.wake_w;
@@ -6840,13 +6369,14 @@ fn event_select_on_connect_complete(s: usize, wsa_err: i32) {
         }
     }
     for (hwnd, wmsg, sock, lparam) in post_msgs {
-        crate::user32::message::post_message(hwnd, wmsg, sock, lparam);
+        post::send(hwnd, 0, wmsg, sock, lparam);
     }
 }
 
 fn event_select_rearm_write(s: usize) {
     let mut st = EVENT_SELECT.inner.lock().unwrap();
-    if let Some(entry) = st.entries.get_mut(&s) {
+    let owner = st.owner(s);
+    if let Some(entry) = st.entries.get_mut(&owner) {
         if (entry.mask & FD_WRITE) != 0 && !entry.write_armed {
             entry.write_armed = true;
             let ww = st.wake_w;
@@ -6857,7 +6387,8 @@ fn event_select_rearm_write(s: usize) {
 
 fn event_select_rearm_read(s: usize, oob: bool) {
     let mut st = EVENT_SELECT.inner.lock().unwrap();
-    if let Some(entry) = st.entries.get_mut(&s) {
+    let owner = st.owner(s);
+    if let Some(entry) = st.entries.get_mut(&owner) {
         let mut wake = false;
         if oob && entry.oob_fired {
             entry.oob_fired = false;
@@ -6875,54 +6406,15 @@ fn event_select_rearm_read(s: usize, oob: bool) {
 }
 
 pub unsafe extern "win64" fn WSAEventSelect(s: usize, h_event_object: HANDLE, l_network_events: i32) -> i32 {
-    let Some(meta) = lookup_meta(s) else {
+    if lookup_fd(s).is_none() {
         return err(WSAENOTSOCK, SOCKET_ERROR);
-    };
-    if l_network_events != 0 && h_event_object.is_null() {
+    }
+    if (l_network_events != 0 || !h_event_object.is_null())
+        && crate::handles::get_as::<crate::handles::Event>(h_event_object).is_none()
+    {
         return err(WSAEINVAL, SOCKET_ERROR);
     }
-    if l_network_events == 0 {
-        let mut st = EVENT_SELECT.inner.lock().unwrap();
-        if st.entries.remove(&s).is_some() {
-            let ww = st.wake_w;
-            wake_fd_write(ww);
-        }
-        return 0;
-    }
-    // Windows WSAEventSelect automatically puts the socket into non-blocking mode.
-    if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-        m.guest_nonblocking = true;
-    }
-    let is_stream = meta.sock_type == libc::SOCK_STREAM;
-    let write_armed = (l_network_events & FD_WRITE) != 0 && (!is_stream || meta.connected);
-    {
-        let mut st = EVENT_SELECT.inner.lock().unwrap();
-        ensure_event_poller_started(&mut st);
-        st.entries.insert(
-            s,
-            EventSelectEntry {
-                fd: meta.fd,
-                is_stream,
-                event: h_event_object as usize,
-                hwnd: 0,
-                wmsg: 0,
-                mask: l_network_events,
-                listening: meta.listening,
-                connecting: meta.connecting,
-                connected: meta.connected,
-                read_fired: false,
-                write_armed,
-                oob_fired: false,
-                accept_fired: false,
-                close_fired: false,
-                pending_events: 0,
-                pending_errors: [0; FD_MAX_EVENTS],
-            },
-        );
-        let ww = st.wake_w;
-        wake_fd_write(ww);
-    }
-    0
+    event_control::select(s, h_event_object as usize, 0, 0, l_network_events)
 }
 
 pub unsafe extern "win64" fn WSAEnumNetworkEvents(
@@ -6933,16 +6425,17 @@ pub unsafe extern "win64" fn WSAEnumNetworkEvents(
     if lookup_fd(s).is_none() {
         return err(WSAENOTSOCK, SOCKET_ERROR);
     }
-    if lp_network_events.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
-    }
-    if !h_event_object.is_null() {
-        crate::kernel32::threads::ResetEvent(h_event_object);
+    if let Err(code) = crate::misc::mswsock::storage::writable(lp_network_events, 1) {
+        return err(code, SOCKET_ERROR);
     }
     let mut connect_done = None;
     let out = {
         let mut st = EVENT_SELECT.inner.lock().unwrap();
-        if let Some(entry) = st.entries.get_mut(&s) {
+        if !h_event_object.is_null() && crate::kernel32::threads::ResetEvent(h_event_object) == FALSE {
+            return err(WSAEINVAL, SOCKET_ERROR);
+        }
+        let owner = st.owner(s);
+        if let Some(entry) = st.entries.get_mut(&owner) {
             let ev = entry.poll_events();
             if ev != 0 {
                 let mut pfd = libc::pollfd { fd: entry.fd, events: ev, revents: 0 };
@@ -6968,11 +6461,11 @@ pub unsafe extern "win64" fn WSAEnumNetworkEvents(
     if let Some(ok) = connect_done {
         if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
             m.connecting = false;
-            m.connected = ok;
+            m.set_connected(ok);
         }
     }
     std::ptr::write_unaligned(lp_network_events, out);
-    0
+    err(0, 0)
 }
 
 // ------------------------------------------------ overlapped async reactor & extensions
@@ -7286,6 +6779,13 @@ static ASYNC_IO: LazyLock<AsyncIoEngine> = LazyLock::new(|| AsyncIoEngine {
     gen_cv: Condvar::new(),
 });
 
+/// Read-only snapshot for GetThreadIOPendingFlag. Observing the queue
+/// neither starts the reactor nor runs any completion or guest callback.
+pub(crate) fn thread_io_pending(tid: u32) -> bool {
+    let socket_pending = ASYNC_IO.inner.lock().unwrap().ops.iter().any(|op| op.issuing_tid == tid);
+    socket_pending || notification::thread_io_pending(tid) || address_change::thread_io_pending(tid)
+}
+
 /// Per-`(socket_handle, overlapped_ptr)` completion flags for overlapped Winsock operations
 /// (e.g., `MSG_CTRUNC` / `MSG_TRUNC` / `MSG_OOB` returned by `WSARecvMsg`) so both completion
 /// routines and `WSAGetOverlappedResult` observe the exact receive flags rather than deriving
@@ -7420,6 +6920,15 @@ fn ensure_async_io_started(st: &mut AsyncIoInner) {
 
 fn async_io_enqueue(op: PendingSocketOp) {
     let mut st = ASYNC_IO.inner.lock().unwrap();
+    // An operation prepared outside the queue lock can race a final
+    // WSACleanup. Never retain a descriptor that has been detached.
+    if lookup_fd(op.socket_handle).is_none()
+        || op.secondary_socket.is_some_and(|s| lookup_fd(s).is_none())
+    {
+        abort_silently(op.overlapped);
+        ASYNC_IO.gen_cv.notify_all();
+        return;
+    }
     ensure_async_io_started(&mut st);
     st.ops.push(op);
     let ww = st.wake_w;
@@ -7428,13 +6937,30 @@ fn async_io_enqueue(op: PendingSocketOp) {
 
 fn cleanup_cancelled_op(_op: &PendingSocketOp) {}
 
+fn abort_silently(overlapped: usize) {
+    let ov = overlapped as *mut OVERLAPPED;
+    if crate::misc::mswsock::storage::writable(ov, 1).is_ok() {
+        unsafe {
+            store_ov_internal_high(ov, 0);
+            store_ov_internal(ov, STATUS_CANCELLED);
+        }
+    }
+}
+
 fn async_io_cancel_socket_and_sync(s: usize) {
+    cancel_socket_operations(|handle| handle == s, true);
+}
+
+fn cancel_socket_operations(matches_socket: impl Fn(usize) -> bool, notify: bool) {
+    address_change::close(&matches_socket, notify);
     let cancelled: Vec<PendingSocketOp> = {
         let mut st = ASYNC_IO.inner.lock().unwrap();
         let mut removed = Vec::new();
         let mut i = 0;
         while i < st.ops.len() {
-            if st.ops[i].socket_handle == s || st.ops[i].secondary_socket == Some(s) {
+            if matches_socket(st.ops[i].socket_handle)
+                || st.ops[i].secondary_socket.is_some_and(&matches_socket)
+            {
                 removed.push(st.ops.remove(i));
             } else {
                 i += 1;
@@ -7461,6 +6987,10 @@ fn async_io_cancel_socket_and_sync(s: usize) {
     if !cancelled.is_empty() {
         for op in cancelled {
             cleanup_cancelled_op(&op);
+            if !notify {
+                abort_silently(op.overlapped);
+                continue;
+            }
             unsafe {
                 finish_overlapped_op(
                     op.socket_handle,
@@ -7488,6 +7018,7 @@ unsafe fn ws2_cancel_io_hook(h: HANDLE, ov: *mut OVERLAPPED, ex: bool) -> Option
     }
     let cur_tid = crate::kernel32::threads::GetCurrentThreadId();
     let target_ov = ov as usize;
+    let address_cancelled = address_change::cancel_io(s, target_ov, cur_tid, ex);
     let cancelled: Vec<PendingSocketOp> = {
         let mut st = ASYNC_IO.inner.lock().unwrap();
         let mut removed = Vec::new();
@@ -7531,14 +7062,23 @@ unsafe fn ws2_cancel_io_hook(h: HANDLE, ov: *mut OVERLAPPED, ex: bool) -> Option
         let _g = ASYNC_IO.inner.lock().unwrap();
         ASYNC_IO.gen_cv.notify_all();
     }
-    Some(did_cancel)
+    Some(did_cancel || address_cancelled)
 }
 
 unsafe fn try_accept_nonblocking(
+    listener: usize,
     fd: i32,
+    attempt: conditional::Attempt,
     storage: &mut libc::sockaddr_storage,
     slen: &mut libc::socklen_t,
 ) -> Result<i32, i32> {
+    // Exclude close and descriptor replacement for this nonblocking
+    // attempt only. The wait and any condition callback run unlocked.
+    let sockets = SOCKETS.lock().unwrap();
+    let meta = sockets.get(&listener).filter(|m| m.fd == fd).ok_or(libc::ENOTSOCK)?;
+    if let Some(accepted) = meta.shared.deferred.take(attempt, storage, slen)? {
+        return Ok(accepted.into_raw_fd());
+    }
     // Underlying socket fds are permanently O_NONBLOCK.
     let cfd = libc::accept(
         fd,
@@ -7552,10 +7092,14 @@ unsafe fn try_accept_nonblocking(
     }
 }
 
-unsafe fn bind_accepted_fd(s_accept: usize, accepted_fd: i32) -> Result<i32, u32> {
+unsafe fn bind_accepted_fd(listener: usize, s_accept: usize, accepted_fd: i32) -> Result<i32, u32> {
     set_nosigpipe(accepted_fd);
     set_fd_nonblocking(accepted_fd);
     let mut socks = SOCKETS.lock().unwrap();
+    let Some(shared) = socks.get(&listener).map(socket_state::Shared::accepted) else {
+        let _ = libc::close(accepted_fd);
+        return Err(WSAENOTSOCK);
+    };
     let Some(m) = socks.get_mut(&s_accept) else {
         let _ = libc::close(accepted_fd);
         return Err(WSAENOTSOCK);
@@ -7570,10 +7114,10 @@ unsafe fn bind_accepted_fd(s_accept: usize, accepted_fd: i32) -> Result<i32, u32
         let _ = libc::close(accepted_fd);
     }
     set_fd_nonblocking(target_fd);
+    m.shared = Arc::new(shared);
     m.bound = true;
-    m.listening = false;
     m.connecting = false;
-    m.connected = true;
+    m.set_connected(true);
     Ok(target_fd)
 }
 
@@ -7646,10 +7190,10 @@ unsafe fn reuse_socket_fd(s: usize) -> Result<(), u32> {
         let _ = libc::close(new_fd);
     }
     set_fd_nonblocking(m.fd);
+    m.shared = Arc::default();
     m.bound = false;
-    m.listening = false;
     m.connecting = false;
-    m.connected = false;
+    m.set_connected(false);
     Ok(())
 }
 
@@ -7659,7 +7203,7 @@ unsafe fn apply_transmit_post_flags(s: usize, fd: i32, flags: u32) -> Result<(),
         if (flags & TF_REUSE_SOCKET) != 0 {
             reuse_socket_fd(s)?;
         } else if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-            m.connected = false;
+            m.set_connected(false);
             m.connecting = false;
         }
     }
@@ -7685,14 +7229,16 @@ unsafe fn drive_pending_op(op: &mut PendingSocketOp, revents: i16) -> OpStep {
         } => {
             let mut peer_sa: libc::sockaddr_storage = std::mem::zeroed();
             let mut peer_slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            match try_accept_nonblocking(op.poll_fd, &mut peer_sa, &mut peer_slen) {
+            match try_accept_nonblocking(
+                op.socket_handle, op.poll_fd, conditional::Attempt::PollAcceptEx, &mut peer_sa, &mut peer_slen,
+            ) {
                 Ok(cfd) => {
                     let s_acc = *s_accept;
                     let buf_ptr = *out_buf as *mut u8;
                     let rlen = *recv_data_len;
                     let llen = *local_addr_len;
                     let rmlen = *remote_addr_len;
-                    let accept_fd = match bind_accepted_fd(s_acc, cfd) {
+                    let accept_fd = match bind_accepted_fd(op.socket_handle, s_acc, cfd) {
                         Ok(fd) => fd,
                         Err(wsa) => {
                             return OpStep::Complete {
@@ -7777,7 +7323,7 @@ unsafe fn drive_pending_op(op: &mut PendingSocketOp, revents: i16) -> OpStep {
                 if so_err != 0 {
                     if let Some(m) = SOCKETS.lock().unwrap().get_mut(&op.socket_handle) {
                         m.connecting = false;
-                        m.connected = false;
+                        m.set_connected(false);
                     }
                     return OpStep::Complete {
                         nt_status: win32_to_ntstatus(errno_to_wsa(so_err)),
@@ -7786,7 +7332,7 @@ unsafe fn drive_pending_op(op: &mut PendingSocketOp, revents: i16) -> OpStep {
                 }
                 if let Some(m) = SOCKETS.lock().unwrap().get_mut(&op.socket_handle) {
                     m.connecting = false;
-                    m.connected = true;
+                    m.set_connected(true);
                 }
                 *connected = true;
             }
@@ -7860,6 +7406,7 @@ unsafe fn drive_pending_op(op: &mut PendingSocketOp, revents: i16) -> OpStep {
             from_captured,
             msg_flags,
         } => match step_overlapped_recv(
+            op.socket_handle,
             op.poll_fd,
             bufs,
             *total_len,
@@ -7890,7 +7437,7 @@ unsafe fn drive_pending_op(op: &mut PendingSocketOp, revents: i16) -> OpStep {
             }
             RecvStep::Pending => OpStep::Pending,
             RecvStep::Error(e) => OpStep::Complete {
-                nt_status: win32_to_ntstatus(errno_to_wsa(e)),
+                nt_status: receive_status(e),
                 bytes: 0,
             },
         },
@@ -7933,7 +7480,7 @@ unsafe fn drive_pending_op(op: &mut PendingSocketOp, revents: i16) -> OpStep {
             },
             Err(0) => OpStep::Pending,
             Err(e) => OpStep::Complete {
-                nt_status: win32_to_ntstatus(errno_to_wsa(e)),
+                nt_status: receive_status(e),
                 bytes: 0,
             },
         },
@@ -8248,9 +7795,13 @@ unsafe extern "win64" fn ext_accept_ex(
 
     let mut peer_sa: libc::sockaddr_storage = std::mem::zeroed();
     let mut peer_slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    match try_accept_nonblocking(listen_meta.fd, &mut peer_sa, &mut peer_slen) {
+    let result = try_accept_nonblocking(
+        s_listen, listen_meta.fd, conditional::Attempt::SubmitAcceptEx, &mut peer_sa, &mut peer_slen,
+    );
+    event_select_rearm_accept(s_listen);
+    match result {
         Ok(cfd) => {
-            let accept_fd = match bind_accepted_fd(s_accept, cfd) {
+            let accept_fd = match bind_accepted_fd(s_listen, s_accept, cfd) {
                 Ok(fd) => fd,
                 Err(wsa) => return err(wsa, FALSE),
             };
@@ -8420,7 +7971,7 @@ unsafe extern "win64" fn ext_connect_ex(
     if rc == 0 {
         if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
             m.connecting = false;
-            m.connected = true;
+            m.set_connected(true);
         }
         if send_len == 0 {
             if !bytes_sent.is_null() {
@@ -8481,7 +8032,7 @@ unsafe extern "win64" fn ext_connect_ex(
     if raw_e == libc::EINPROGRESS {
         if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
             m.connecting = true;
-            m.connected = false;
+            m.set_connected(false);
         }
         prepare_socket_pending(s, ov, 0);
         async_io_enqueue(PendingSocketOp {
@@ -8526,7 +8077,7 @@ unsafe extern "win64" fn ext_disconnect_ex(
             return err(wsa, FALSE);
         }
     } else if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-        m.connected = false;
+        m.set_connected(false);
         m.connecting = false;
     }
     if !ov.is_null() {
@@ -8635,6 +8186,9 @@ unsafe extern "win64" fn ext_transmit_file(
     let completion_binding = lookup_io_completion_binding(s as HANDLE);
     let step_res = {
         let mut st = ASYNC_IO.inner.lock().unwrap();
+        if lookup_fd(s) != Some(meta.fd) {
+            return err(WSAENOTSOCK, FALSE);
+        }
         if meta.sock_type == libc::SOCK_STREAM && has_prior_stream_write(&st.ops, s) {
             prepare_socket_pending(s, ov, 0);
             ensure_async_io_started(&mut st);
@@ -8693,6 +8247,118 @@ unsafe extern "win64" fn ext_transmit_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_ioctls_validate_spans_and_complete_with_query_length_separate() {
+        use std::ptr::null_mut;
+        unsafe {
+            let s = socket(AF_INET.into(), libc::SOCK_DGRAM, 0);
+            assert_ne!(s, INVALID_SOCKET);
+            let event = WSACreateEvent();
+            assert!(!event.is_null());
+            let mut ov_storage = [0u8; std::mem::size_of::<OVERLAPPED>() + 2];
+            let ov = ov_storage.as_mut_ptr().add(1).cast::<OVERLAPPED>();
+            std::ptr::addr_of_mut!((*ov).h_event).write_unaligned(event);
+            store_ov_internal_high(ov, 99);
+            let mut input = [0u8; 18];
+            let dst = input.as_mut_ptr().add(1);
+            dst.cast::<u16>().write_unaligned(AF_INET);
+            dst.add(4).cast::<[u8; 4]>().write_unaligned([127, 0, 0, 1]);
+            let mut output = [0xa5u8; 18];
+            let out = output.as_mut_ptr().add(1);
+            let mut size = [0xa5u8; 6];
+            let n = size.as_mut_ptr().add(1).cast::<u32>();
+            let query = |input, len, output, capacity, bytes, overlapped| {
+                WSAIoctl(s, 0xc800_0014, input, len, output, capacity, bytes, overlapped, null_mut())
+            };
+            assert_eq!(query(dst.cast(), 16, out.cast(), 16, null_mut(), ov.cast()), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+            assert_eq!(query(dst.cast(), 15, out.cast(), 16, n, null_mut()), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+            assert_eq!(size, [0xa5; 6]);
+            assert_eq!(query(dst.cast(), 16, out.cast(), 15, n, null_mut()), SOCKET_ERROR);
+            assert_eq!((n.read_unaligned(), WSAGetLastError()), (16, WSAEFAULT as i32));
+            assert_eq!(query(dst.cast(), 16, 1usize as *mut c_void, 16, n, null_mut()), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+            assert_eq!(output, [0xa5; 18]);
+            assert_eq!(load_ov_internal_high(ov), 99);
+            assert_eq!(query(dst.cast(), 16, out.cast(), 16, n, ov.cast()), 0);
+            assert_eq!((n.read_unaligned(), WSAGetLastError()), (16, 0));
+            assert_eq!(&output[1..17], &input[1..17]);
+            assert_eq!((output[0], output[17], size[0], size[5]), (0xa5, 0xa5, 0xa5, 0xa5));
+            assert_eq!(load_ov_internal(ov), STATUS_SUCCESS);
+            assert_eq!(load_ov_internal_high(ov), 0);
+            assert_eq!(crate::kernel32::threads::WaitForSingleObject(event, 0), WAIT_OBJECT_0);
+            assert_eq!(WSACloseEvent(event), TRUE);
+            assert_eq!(closesocket(s), 0);
+        }
+    }
+
+    #[test]
+    fn startup_preserves_vendor_pointer_and_negotiates_legacy_limits() {
+        unsafe {
+            assert_eq!(WSAStartup(0, std::ptr::null_mut()), WSAVERNOTSUPPORTED as i32);
+            assert_eq!(WSAStartup(0x0202, std::ptr::null_mut()), WSAEFAULT as i32);
+            for (requested, negotiated, sockets, datagram) in [
+                (0, 0x0202, 0, 0), (1, 1, 32767, 65467), (0xff01, 0x0101, 32767, 65467),
+                (2, 2, 0, 0), (0x0102, 0x0102, 0, 0), (0x0302, 0x0202, 0, 0),
+                (3, 0x0202, 0, 0),
+            ] {
+                let mut bytes = [0xa5u8; 410];
+                let data = bytes.as_mut_ptr().add(1);
+                let result = WSAStartup(requested, data);
+                assert_eq!(result, if requested == 0 { WSAVERNOTSUPPORTED as i32 } else { 0 });
+                assert_eq!(data.cast::<u16>().read_unaligned(), negotiated);
+                assert_eq!(data.add(2).cast::<u16>().read_unaligned(), 0x0202);
+                assert_eq!(data.add(4).cast::<u16>().read_unaligned(), sockets);
+                assert_eq!(data.add(6).cast::<u16>().read_unaligned(), datagram);
+                assert_eq!(&bytes[9..17], &[0xa5; 8]);
+                assert_eq!(&bytes[17..29], b"WinSock 2.0\0");
+                assert_eq!(&bytes[274..282], b"Running\0");
+                assert_eq!((bytes[0], bytes[409]), (0xa5, 0xa5));
+                if result == 0 {
+                    WSASetLastError(123);
+                    assert_eq!(WSACleanup(), 0);
+                    assert_eq!(WSAGetLastError(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guest_snapshot_owns_duplicates_after_close() {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            let s = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(s, INVALID_SOCKET);
+            let fd = lookup_fd(s).unwrap();
+            let ttl = |fd: i32| {
+                let mut value = 0i32;
+                let mut len = 4;
+                assert_eq!(libc::getsockopt(fd, libc::IPPROTO_IP, libc::IP_TTL, (&mut value as *mut i32).cast(), &mut len), 0);
+                value
+            };
+            let set_ttl = |value: i32| {
+                assert_eq!(libc::setsockopt(fd, libc::IPPROTO_IP, libc::IP_TTL, (&value as *const i32).cast(), 4), 0);
+            };
+            set_ttl(123);
+            let mut candidates: Vec<_> = snapshot_guest_sockets().unwrap().into_iter()
+                .filter(|(copy, family, ty, proto)| {
+                    (*family, *ty, *proto) == (libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP)
+                        && ttl(copy.as_raw_fd()) == 123
+                }).collect();
+            // A duplicate shares a socket's options, even after the original
+            // handle is closed. No traffic, bind or DNS lookup is needed.
+            set_ttl(124);
+            assert_eq!(closesocket(s), 0);
+            candidates.retain(|(copy, ..)| ttl(copy.as_raw_fd()) == 124);
+            assert_eq!(candidates.len(), 1);
+            let dup = candidates[0].0.as_raw_fd();
+            assert_ne!(dup, fd);
+            let flags = libc::fcntl(dup, libc::F_GETFD);
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        }
+    }
 
     #[test]
     fn local_hostname_and_empty_node_use_the_guest_identity_and_interface_addresses() {
@@ -8922,6 +8588,25 @@ mod tests {
         assert_eq!(parse_inet_addr("10.0.258"), Some(0x0A00_0102));
         assert_eq!(parse_inet_addr("256.1.1.1"), None);
         assert_eq!(parse_inet_addr("a.b"), None);
+        assert_eq!(parse_inet_addr(" "), Some(0));
+        assert_eq!(parse_inet_addr("1.2.3 .4"), Some(0x0102_0003));
+        assert_eq!(parse_inet_addr("017700000001"), Some(0x7f00_0001));
+        assert_eq!(parse_inet_addr("1.2.65535"), Some(0x0102_ffff));
+        for bad in ["", "  ", " 1", "256.1", "1.2.65536", "1.16777216", "+1", "0x+8", "1.2.3.4.5"] {
+            assert_eq!(parse_inet_addr(bad), None, "{bad}");
+        }
+        unsafe {
+            for addr in [std::ptr::null(), 1usize as *const u8] {
+                WSASetLastError(0x1234);
+                assert_eq!(inet_addr(addr), u32::MAX);
+                assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+            }
+            WSASetLastError(0x4321);
+            assert_eq!(inet_addr(b"192.0.2.1 ignored\0".as_ptr()).to_ne_bytes(), [192, 0, 2, 1]);
+            assert_eq!(WSAGetLastError(), 0x4321);
+            assert_eq!(inet_addr(b"1.2.3.999\0".as_ptr()), u32::MAX);
+            assert_eq!(WSAGetLastError(), 0x4321);
+        }
     }
 
     #[test]
@@ -9094,23 +8779,20 @@ mod tests {
             assert_ne!(cli, INVALID_SOCKET);
             let mut ideal_backlog = 0u32;
             let mut returned = 0u32;
-            assert_eq!(
+            let query_backlog = |out: &mut u32, count: &mut u32| {
                 WSAIoctl(
-                    cli,
-                    0x4004_747B,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut ideal_backlog as *mut u32 as *mut c_void,
-                    4,
-                    &mut returned,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                ),
-                0
-            );
-            assert_eq!(returned, 4);
-            assert!(ideal_backlog >= 65536);
+                    cli, 0x4004_747B, std::ptr::null_mut(), 0,
+                    std::ptr::from_mut(out).cast(), 4, count, std::ptr::null_mut(), std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(query_backlog(&mut ideal_backlog, &mut returned), SOCKET_ERROR);
+            assert_eq!((WSAGetLastError(), returned), (WSAENOTCONN as i32, 0));
             assert_eq!(WSAConnect(cli, sa.as_ptr(), 16, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            assert_eq!(query_backlog(&mut ideal_backlog, &mut returned), 0);
+            assert_eq!(returned, 4);
+            // Wine observed 64 KiB on loopback. Darwin uses the live TCP
+            // windows, which can be smaller even on a healthy connection.
+            assert!((1..=16 * 1024 * 1024).contains(&ideal_backlog));
             let mut peer = [0u8; 16];
             let mut plen = 16i32;
             let acc = accept(srv, peer.as_mut_ptr(), &mut plen);

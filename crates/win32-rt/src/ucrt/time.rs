@@ -1,20 +1,22 @@
 //! ucrt time: `time_t` (64-bit) conversions, `strftime`, timezone globals,
 //! and the `_Gettnames`/`_Getdays`/`_Getmonths` locale tables used by
-//! msvcp140's time facets. Locale data is the "C" locale.
+//! msvcp140's time facets. Locale data follows the active LC_TIME category.
 //!
 //! Local time uses `localtime_r` (reentrant) — never `localtime()`, whose
 //! TSD key aliases a Windows TEB slot under gs.
 
 // Fixed-format strings, timezone queries and calendar conversion adapted
-// from Wine 12.0-rc2 dlls/msvcrt/time.c (LGPL-2.1-or-later).
+// from Wine 12.0-rc2 dlls/msvcrt/{time,locale}.c (LGPL-2.1-or-later).
 // Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
 // 1997, 2000 Uwe Bonnes, 2000 Jon Griffiths, 2004 Hans Leidekker.
 
 use super::errno::{self, EINVAL, ERANGE};
-use crate::strings::{cstr_slice, wide_vec_unaligned};
-use std::cell::RefCell;
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, Ordering};
+
+// @exports _getsystime
+pub use crate::msvcrt::systime::_getsystime;
 
 /// Windows `struct tm`.
 #[repr(C)]
@@ -38,7 +40,7 @@ const MONS: [&str; 12] =
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 // UCRT applies distinct limits to UTC and local calendar conversion.
-const MAX_TIME64: i64 = 0x7_9340_6fff;
+pub(super) const MAX_TIME64: i64 = 0x7_9340_6fff;
 const MIN_GMTIME64: i64 = -43_200;
 const MAX_GMTIME64: i64 = MAX_TIME64 + 1_605_600;
 
@@ -69,28 +71,10 @@ fn from_host(h: &libc::tm) -> Tm {
     }
 }
 
-fn to_host(t: &Tm) -> libc::tm {
-    let mut h: libc::tm = unsafe { std::mem::zeroed() };
-    h.tm_sec = t.tm_sec;
-    h.tm_min = t.tm_min;
-    h.tm_hour = t.tm_hour;
-    h.tm_mday = t.tm_mday;
-    h.tm_mon = t.tm_mon;
-    h.tm_year = t.tm_year;
-    h.tm_isdst = t.tm_isdst;
-    h
-}
-
 thread_local! {
-    static TM_BUF: RefCell<Box<Tm>> = RefCell::new(Box::default());
-}
-
-fn tls_tm(v: Tm) -> *mut Tm {
-    TM_BUF.with(|b| {
-        let mut b = b.borrow_mut();
-        **b = v;
-        &mut **b as *mut Tm
-    })
+    // The wrappers return this address to guest code. Keep no Rust borrow
+    // across a validation callback, which may convert another timestamp.
+    static TM_BUF: UnsafeCell<Tm> = UnsafeCell::new(Tm::default());
 }
 
 fn now() -> i64 {
@@ -134,115 +118,268 @@ fn time_error(error: i32) -> i32 {
     error
 }
 
-fn bad_parameter(name: &str) -> i32 {
-    errno::set(EINVAL);
-    super::runtime::invalid_parameter(name);
-    EINVAL
+// The old calendar routines report bad timestamp ranges via errno only.
+// Microsoft Learn gmtime_s and localtime_s distinguish a null source or
+// destination from an out-of-range value. Only UCRT honors a TLS handler.
+// The pre-VC8 null and short-buffer cases follow Wine dlls/msvcrt/time.c.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TimeCrt {
+    Legacy,
+    Vc,
+    Ucrt,
 }
 
-unsafe fn calendar_time<T: Copy + Into<i64>>(out: *mut Tm, t: *const T, local: bool) -> i32 {
+impl TimeCrt {
+    fn invalid(self, name: &str, error: i32) -> i32 {
+        errno::set(error);
+        match self {
+            Self::Legacy => crate::msvcrt::utility::legacy_invalid(name),
+            Self::Vc => crate::msvcrt::compat::msvcr120_invalid_parameter(name),
+            Self::Ucrt => super::runtime::invalid_parameter(name),
+        }
+        error
+    }
+
+    fn checked_from_vc8(self, name: &str, error: i32) -> i32 {
+        if self == Self::Legacy { time_error(error) } else { self.invalid(name, error) }
+    }
+}
+
+pub(crate) unsafe fn calendar_time<T: Copy + Into<i64>>(
+    out: *mut Tm, t: *const T, local: bool, crt: TimeCrt,
+) -> i32 {
+    let name = if local { "localtime_s" } else { "gmtime_s" };
     if out.is_null() {
-        return time_error(EINVAL);
+        return crt.checked_from_vc8(name, EINVAL);
     }
     if !t.is_null() {
         let seconds = t.read_unaligned().into();
         let range = if local { 0..=MAX_TIME64 } else { MIN_GMTIME64..=MAX_GMTIME64 };
         if range.contains(&seconds) {
-            if let Some(h) = host_tm(seconds, local) {
+            let value = if local {
+                zone::local(seconds).map(|(tm, _)| tm)
+            } else {
+                host_tm(seconds, false)
+            };
+            if let Some(h) = value {
                 out.write_unaligned(from_host(&h));
                 return 0;
             }
         }
     }
-    // An invalid time initializes all nine i32 members to -1.
+    // Invalid inputs initialize all nine i32 members before any callback.
     out.cast::<u8>().write_bytes(0xff, std::mem::size_of::<Tm>());
-    time_error(EINVAL)
+    if t.is_null() { crt.checked_from_vc8(name, EINVAL) } else { time_error(EINVAL) }
 }
 
 pub unsafe extern "win64" fn _gmtime64_s(out: *mut Tm, t: *const i64) -> i32 {
-    calendar_time(out, t, false)
+    calendar_time(out, t, false, TimeCrt::Ucrt)
 }
 pub unsafe extern "win64" fn _gmtime32_s(out: *mut Tm, t: *const i32) -> i32 {
-    calendar_time(out, t, false)
+    calendar_time(out, t, false, TimeCrt::Ucrt)
 }
 pub unsafe extern "win64" fn _localtime64_s(out: *mut Tm, t: *const i64) -> i32 {
-    calendar_time(out, t, true)
+    calendar_time(out, t, true, TimeCrt::Ucrt)
 }
 pub unsafe extern "win64" fn _localtime32_s(out: *mut Tm, t: *const i32) -> i32 {
-    calendar_time(out, t, true)
+    calendar_time(out, t, true, TimeCrt::Ucrt)
 }
 
-unsafe fn calendar_tls<T: Copy + Into<i64>>(t: *const T, local: bool) -> *mut Tm {
-    let mut tm = Tm::default();
-    if calendar_time(&mut tm, t, local) != 0 {
-        return std::ptr::null_mut();
-    }
-    tls_tm(tm)
+pub(crate) unsafe fn calendar_tls<T: Copy + Into<i64>>(
+    t: *const T, local: bool, crt: TimeCrt,
+) -> *mut Tm {
+    let out = TM_BUF.with(|buf| buf.get());
+    if calendar_time(out, t, local, crt) == 0 { out } else { std::ptr::null_mut() }
 }
 
 pub unsafe extern "win64" fn _gmtime64(t: *const i64) -> *mut Tm {
-    calendar_tls(t, false)
+    calendar_tls(t, false, TimeCrt::Ucrt)
 }
 pub unsafe extern "win64" fn _localtime64(t: *const i64) -> *mut Tm {
-    calendar_tls(t, true)
+    calendar_tls(t, true, TimeCrt::Ucrt)
 }
 pub unsafe extern "win64" fn _gmtime32(t: *const i32) -> *mut Tm {
-    if t.is_null() { std::ptr::null_mut() } else { calendar_tls(t, false) }
+    calendar_tls(t, false, TimeCrt::Ucrt)
 }
 pub unsafe extern "win64" fn _localtime32(t: *const i32) -> *mut Tm {
-    if t.is_null() { std::ptr::null_mut() } else { calendar_tls(t, true) }
+    calendar_tls(t, true, TimeCrt::Ucrt)
+}
+
+// The Win64 CRT performs normalization in the requested time_t width.
+// A bad month can carry into an adjacent year. Do the carry before
+// indexing the month table, avoiding overflowing additions on guest ints.
+fn normalize_time(input: &mut Tm, utc: bool, narrow: bool, crt: TimeCrt) -> Option<i64> {
+    let modern = crt == TimeCrt::Ucrt;
+    let last_year = if narrow { 138 } else { 1100 };
+    if modern && !(69..=last_year + 1).contains(&input.tm_year) {
+        return None;
+    }
+    let year = i64::from(input.tm_year) + i64::from(input.tm_mon.div_euclid(12));
+    input.tm_mon = input.tm_mon.rem_euclid(12);
+    if modern {
+        if !(69..=i64::from(last_year + 1)).contains(&year) {
+            return None;
+        }
+    } else if !(70..=1100).contains(&year) {
+        return None;
+    }
+
+    // First compute a wall-clock count, with January 1970 as the origin.
+    // All operands are widened before arithmetic. The worst component
+    // (an i32 day count) still fits in an i64 after scaling to seconds.
+    let year = year + 1900;
+    let leap_days = |y: i64| y / 4 - y / 100 + y / 400;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    const MONTH_START: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let day = (year - 1970) * 365 + leap_days(year - 1) - leap_days(1969)
+        + MONTH_START[input.tm_mon as usize] + i64::from(leap && input.tm_mon > 1)
+        + i64::from(input.tm_mday) - 1;
+    let fit = |n: i64| (!modern || !narrow || i32::try_from(n).is_ok()).then_some(n);
+    let accumulate = |base: i64, scale: i64, component: i32| fit(fit(base * scale)? + i64::from(component));
+    let hour = accumulate(fit(day)?, 24, input.tm_hour)?;
+    let minute = accumulate(hour, 60, input.tm_min)?;
+    let wall = accumulate(minute, 60, input.tm_sec)?;
+    // Account for the possible local offset. The CRT TZ setting and
+    // default Darwin zone use the same paths as our localtime routines.
+    if !(-86_400..=MAX_TIME64 + 86_400).contains(&wall) {
+        return None;
+    }
+    let (seconds, calendar) = if utc {
+        (wall, host_tm(wall, false)?)
+    } else if let (rule, true) = zone::active() {
+        rule.make_time(wall, input.tm_isdst)?
+    } else {
+        let mut h = host_tm(wall, false)?;
+        h.tm_isdst = input.tm_isdst.signum();
+        (unsafe { libc::mktime(&mut h) }, h)
+    };
+    if !(0..=MAX_TIME64).contains(&seconds) {
+        return None;
+    }
+    // The older CRT computes the 64-bit value and writes the normalized
+    // date before narrowing, even if the 32-bit result cannot represent it.
+    let overflow = narrow && i32::try_from(seconds).is_err();
+    if !overflow || !modern {
+        *input = from_host(&calendar);
+    }
+    (!overflow).then_some(seconds)
+}
+
+pub(crate) unsafe fn make_time(tm: *mut Tm, utc: bool, narrow: bool, crt: TimeCrt) -> i64 {
+    use crate::kernel32::memory;
+    if tm.is_null() {
+        crt.checked_from_vc8(if utc { "_mkgmtime" } else { "_mktime" }, EINVAL);
+        return -1;
+    }
+    let mut bytes = [0; std::mem::size_of::<Tm>()];
+    if !memory::guest_io_accessible(tm as usize, bytes.len(), false)
+        || !memory::guest_io_accessible(tm as usize, bytes.len(), true)
+        || memory::read_guest_io_bytes(tm.cast(), &mut bytes).is_err()
+    {
+        errno::set(errno::EFAULT);
+        return -1;
+    }
+    let mut fields = bytes.as_ptr().cast::<Tm>().read_unaligned();
+    let seconds = normalize_time(&mut fields, utc, narrow, crt);
+    bytes.as_mut_ptr().cast::<Tm>().write_unaligned(fields);
+    if memory::write_guest_io_bytes(tm.cast(), &bytes).is_err() {
+        errno::set(errno::EFAULT);
+        return -1;
+    }
+    match seconds {
+        Some(value) => value,
+        None => {
+            errno::set(EINVAL);
+            -1
+        }
+    }
 }
 
 pub unsafe extern "win64" fn _mktime64(tm: *mut Tm) -> i64 {
-    if tm.is_null() {
-        super::errno::set(super::errno::EINVAL);
-        return -1;
-    }
-    let mut h = to_host(&tm.read_unaligned());
-    let t = libc::mktime(&mut h);
-    if t < 0 || t > MAX_TIME64 {
-        super::errno::set(super::errno::EINVAL);
-        return -1;
-    }
-    tm.write_unaligned(from_host(&h));
-    t
+    make_time(tm, false, false, TimeCrt::Ucrt)
 }
 pub unsafe extern "win64" fn _mktime32(tm: *mut Tm) -> i32 {
-    let t = _mktime64(tm);
-    if t > i32::MAX as i64 {
-        return -1;
-    }
-    t as i32
+    make_time(tm, false, true, TimeCrt::Ucrt) as i32
 }
+// Windows CRT time.h passes struct tm by reference and narrows the
+// milliseconds to the WORD in SYSTEMTIME. The in-place calendar conversion
+// remains visible even when the caller lacks SeSystemtimePrivilege.
+pub unsafe extern "win64" fn _setsystime(source: *mut Tm, milliseconds: u32) -> u32 {
+    if source.is_null() {
+        return crate::types::err::ERROR_INVALID_PARAMETER;
+    }
+    // On Apple Silicon the caller's writable page can share a 16 KiB
+    // mapping with a protected page. Normalize a private snapshot and
+    // commit the entire tm before attempting the clock operation.
+    use crate::kernel32::memory;
+    let mut bytes = [0u8; std::mem::size_of::<Tm>()];
+    let no_access = || {
+        crate::teb::set_last_error(crate::types::err::ERROR_NOACCESS);
+        crate::types::err::ERROR_NOACCESS
+    };
+    if !memory::guest_io_accessible(source as usize, bytes.len(), false)
+        || !memory::guest_io_accessible(source as usize, bytes.len(), true)
+        || memory::read_guest_io_bytes(source.cast(), &mut bytes).is_err()
+    {
+        return no_access();
+    }
+    _mktime32(bytes.as_mut_ptr().cast());
+    if memory::write_guest_io_bytes(source.cast(), &bytes).is_err() {
+        return no_access();
+    }
+    let tm = bytes.as_ptr().cast::<Tm>().read_unaligned();
+    let local = crate::types::SYSTEMTIME {
+        wYear: tm.tm_year.wrapping_add(1900) as u16,
+        wMonth: tm.tm_mon.wrapping_add(1) as u16,
+        wDayOfWeek: tm.tm_wday as u16,
+        wDay: tm.tm_mday as u16,
+        wHour: tm.tm_hour as u16,
+        wMinute: tm.tm_min as u16,
+        wSecond: tm.tm_sec as u16,
+        wMilliseconds: milliseconds as u16,
+    };
+    if crate::kernel32::time::SetLocalTime(&local) == 0 {
+        crate::teb::last_error()
+    } else {
+        0
+    }
+}
+
 pub unsafe extern "win64" fn _mkgmtime64(tm: *mut Tm) -> i64 {
-    if tm.is_null() {
-        super::errno::set(super::errno::EINVAL);
-        return -1;
-    }
-    let mut h = to_host(&tm.read_unaligned());
-    let t = libc::timegm(&mut h);
-    if t < 0 || t > MAX_TIME64 {
-        return -1;
-    }
-    h.tm_isdst = 0;
-    tm.write_unaligned(from_host(&h));
-    t
+    make_time(tm, true, false, TimeCrt::Ucrt)
 }
 pub unsafe extern "win64" fn _mkgmtime32(tm: *mut Tm) -> i32 {
-    i32::try_from(_mkgmtime64(tm)).unwrap_or(-1)
+    make_time(tm, true, true, TimeCrt::Ucrt) as i32
 }
 
+// UCRT common_difftime accepts the Unix epoch. A negative operand
+// signals EINVAL without entering the invalid-parameter handler.
 pub extern "win64" fn _difftime64(a: i64, b: i64) -> f64 {
-    a.wrapping_sub(b) as f64
+    if a < 0 || b < 0 {
+        errno::set(EINVAL);
+        return 0.0;
+    }
+    (a - b) as f64
 }
 pub extern "win64" fn _difftime32(a: i32, b: i32) -> f64 {
-    (a as i64 - b as i64) as f64
+    _difftime64(i64::from(a), i64::from(b))
 }
 
-/// `clock()`: milliseconds of wall time since process start (Windows semantics).
+// Start alongside the CRT argument and environment data. Using the
+// guest performance counter preserves the runtime's shadow-clock policy.
+pub(super) fn clock_origin() -> u64 {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *START.get_or_init(crate::kernel32::time::interrupt_time_100ns)
+}
+
+fn clock_millis(start: u64, end: u64) -> i32 {
+    end.checked_sub(start)
+        .and_then(|ticks| i32::try_from(ticks / 10_000).ok())
+        .unwrap_or(-1)
+}
+
 pub extern "win64" fn clock() -> i32 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as i32
+    clock_millis(clock_origin(), crate::kernel32::time::interrupt_time_100ns())
 }
 
 /// `struct __timeb64 { __time64_t time; unsigned short millitm; short timezone; short dstflag; }`
@@ -267,19 +404,22 @@ const _: () = assert!(std::mem::size_of::<Timeb64>() == 16);
 
 unsafe fn current_timeb() -> Option<Timeb64> {
     let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
-    _tzset();
-    let h = host_tm(d.as_secs() as i64, true)?;
+    let (h, west) = zone::local(d.as_secs() as i64)?;
     Some(Timeb64 {
         time: d.as_secs() as i64,
         millitm: d.subsec_millis() as u16,
-        timezone: (TIMEZONE.load(Ordering::Relaxed) / 60) as i16,
+        timezone: (west / 60) as i16,
         dstflag: (h.tm_isdst > 0) as i16,
     })
 }
 
 pub unsafe extern "win64" fn _ftime64_s(tb: *mut Timeb64) -> i32 {
+    ftime64(tb, TimeCrt::Ucrt)
+}
+
+pub(crate) unsafe fn ftime64(tb: *mut Timeb64, crt: TimeCrt) -> i32 {
     if tb.is_null() {
-        return bad_parameter("_ftime64_s");
+        return crt.invalid("_ftime64_s", EINVAL);
     }
     let Some(value) = current_timeb() else { return time_error(EINVAL) };
     tb.write_unaligned(value);
@@ -289,8 +429,12 @@ pub unsafe extern "win64" fn _ftime64(tb: *mut Timeb64) {
     _ftime64_s(tb);
 }
 pub unsafe extern "win64" fn _ftime32_s(tb: *mut Timeb32) -> i32 {
+    ftime32(tb, TimeCrt::Ucrt)
+}
+
+pub(crate) unsafe fn ftime32(tb: *mut Timeb32, crt: TimeCrt) -> i32 {
     if tb.is_null() {
-        return bad_parameter("_ftime32_s");
+        return crt.invalid("_ftime32_s", EINVAL);
     }
     let Some(value) = current_timeb() else { return time_error(EINVAL) };
     tb.write_unaligned(Timeb32 {
@@ -309,93 +453,109 @@ pub unsafe extern "win64" fn _ftime32(tb: *mut Timeb32) {
 // Timezone globals
 // ---------------------------------------------------------------------------
 
-static DAYLIGHT: AtomicI32 = AtomicI32::new(0);
-static TIMEZONE: AtomicI32 = AtomicI32::new(0);
-static DSTBIAS: AtomicI32 = AtomicI32::new(-3600);
+pub(crate) static DAYLIGHT: AtomicI32 = AtomicI32::new(0);
+pub(crate) static TIMEZONE: AtomicI32 = AtomicI32::new(0);
+pub(crate) static DSTBIAS: AtomicI32 = AtomicI32::new(-3600);
 struct TzNames(std::cell::UnsafeCell<[*mut u8; 2]>);
 unsafe impl Sync for TzNames {}
 static TZNAME: TzNames = TzNames(std::cell::UnsafeCell::new([std::ptr::null_mut(); 2]));
 
+pub(crate) const DATA_TZNAME: crate::Ptr = crate::Ptr(TZNAME.0.get().cast());
+
+mod zone;
+
+pub(super) fn initialize_tz() {
+    zone::ensure();
+}
+
 pub unsafe extern "win64" fn _tzset() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let t = now();
-        // Probe January and July to find standard vs daylight offsets.
-        let year_start = t - (t % (365 * 86400));
-        let jan = host_tm(year_start + 15 * 86400, true);
-        let jul = host_tm(year_start + 196 * 86400, true);
-        let (std_tm, dst_tm) = match (jan, jul) {
-            (Some(a), Some(b)) if a.tm_gmtoff <= b.tm_gmtoff => (a, b),
-            (Some(a), Some(b)) => (b, a),
-            _ => return,
-        };
-        TIMEZONE.store(-(std_tm.tm_gmtoff as i32), Ordering::Relaxed);
-        DAYLIGHT.store((dst_tm.tm_gmtoff != std_tm.tm_gmtoff) as i32, Ordering::Relaxed);
-        DSTBIAS.store(-((dst_tm.tm_gmtoff - std_tm.tm_gmtoff) as i32), Ordering::Relaxed);
-        let name = |h: &libc::tm| {
-            if h.tm_zone.is_null() {
-                "UTC".to_string()
-            } else {
-                std::ffi::CStr::from_ptr(h.tm_zone).to_string_lossy().into_owned()
-            }
-        };
-        let names = &mut *TZNAME.0.get();
-        names[0] = crate::strings::leak_ansi_z(&name(&std_tm));
-        names[1] = crate::strings::leak_ansi_z(&name(&dst_tm));
-    });
+    zone::refresh(true);
 }
 
 pub unsafe extern "win64" fn __daylight() -> *mut i32 {
-    _tzset();
+    zone::ensure();
     DAYLIGHT.as_ptr()
 }
 pub unsafe extern "win64" fn __timezone() -> *mut i32 {
-    _tzset();
+    zone::ensure();
     TIMEZONE.as_ptr()
 }
 pub unsafe extern "win64" fn __dstbias() -> *mut i32 {
-    _tzset();
+    zone::ensure();
     DSTBIAS.as_ptr()
 }
 pub unsafe extern "win64" fn __tzname() -> *mut *mut u8 {
-    _tzset();
+    zone::ensure();
     TZNAME.0.get() as *mut *mut u8
 }
-unsafe fn timezone_value(out: *mut i32, value: &AtomicI32, name: &str) -> i32 {
+unsafe fn write_timezone(out: *mut u8, data: &[u8]) -> bool {
+    use crate::kernel32::memory;
+    memory::guest_io_accessible(out as usize, data.len(), true)
+        && memory::write_guest_io_bytes(out, data).is_ok()
+}
+
+pub(crate) unsafe fn timezone_value(
+    out: *mut i32, value: &AtomicI32, name: &str, crt: TimeCrt,
+) -> i32 {
     if out.is_null() {
-        return bad_parameter(name);
+        return crt.invalid(name, EINVAL);
     }
-    _tzset();
-    out.write_unaligned(value.load(Ordering::Relaxed));
-    0
+    zone::ensure();
+    if write_timezone(out.cast(), &value.load(Ordering::Relaxed).to_le_bytes()) {
+        0
+    } else {
+        time_error(errno::EFAULT)
+    }
 }
 
 pub unsafe extern "win64" fn _get_timezone(p: *mut i32) -> i32 {
-    timezone_value(p, &TIMEZONE, "_get_timezone")
+    timezone_value(p, &TIMEZONE, "_get_timezone", TimeCrt::Ucrt)
 }
 pub unsafe extern "win64" fn _get_daylight(p: *mut i32) -> i32 {
-    timezone_value(p, &DAYLIGHT, "_get_daylight")
+    timezone_value(p, &DAYLIGHT, "_get_daylight", TimeCrt::Ucrt)
 }
 pub unsafe extern "win64" fn _get_dstbias(p: *mut i32) -> i32 {
-    timezone_value(p, &DSTBIAS, "_get_dstbias")
+    timezone_value(p, &DSTBIAS, "_get_dstbias", TimeCrt::Ucrt)
 }
 
 pub unsafe extern "win64" fn _get_tzname(len: *mut usize, buf: *mut u8, size: usize, index: i32) -> i32 {
-    if !(0..=1).contains(&index) || len.is_null() || buf.is_null() != (size == 0) {
-        return time_error(EINVAL);
+    tzname_into(len, buf, size, index, TimeCrt::Ucrt)
+}
+
+pub(crate) unsafe fn tzname_into(
+    len: *mut usize, buf: *mut u8, size: usize, index: i32, crt: TimeCrt,
+) -> i32 {
+    if buf.is_null() != (size == 0) {
+        return crt.checked_from_vc8("_get_tzname", EINVAL);
     }
-    let name = __tzname().add(index as usize).read_unaligned();
-    if name.is_null() {
-        return time_error(EINVAL);
+    // The newer CRTs clear valid storage before validating length/index.
+    // Legacy returns with it untouched on invalid input.
+    if crt != TimeCrt::Legacy && !buf.is_null() && !write_timezone(buf, &[0]) {
+        return time_error(errno::EFAULT);
     }
-    let needed = crate::strings::strlen(name) + 1;
-    len.write_unaligned(needed);
+    if !(0..=1).contains(&index) || len.is_null() {
+        return crt.checked_from_vc8("_get_tzname", EINVAL);
+    }
+    let mut name = match zone::name(index as usize) {
+        Ok(Some(name)) => name,
+        Ok(None) => return time_error(EINVAL),
+        Err(error) => return time_error(error),
+    };
+    name.push(0);
+    let needed = name.len();
+    if !write_timezone(len.cast(), &needed.to_le_bytes()) {
+        return time_error(errno::EFAULT);
+    }
     if !buf.is_null() {
         if needed > size {
-            buf.write(0);
+            if !write_timezone(buf, &[0]) {
+                return time_error(errno::EFAULT);
+            }
             return ERANGE;
         }
-        std::ptr::copy(name, buf, needed);
+        if !write_timezone(buf, &name) {
+            return time_error(errno::EFAULT);
+        }
     }
     0
 }
@@ -404,127 +564,138 @@ pub unsafe extern "win64" fn _get_tzname(len: *mut usize, buf: *mut u8, size: us
 // strftime
 // ---------------------------------------------------------------------------
 
-fn iso_week(tm: &Tm) -> (i32, i32) {
-    // ISO 8601 week number and year.
-    let wday = (tm.tm_wday + 6) % 7; // Monday = 0
-    let mut year = tm.tm_year + 1900;
-    let mut week = (tm.tm_yday - wday + 10) / 7;
-    let is_leap = |y: i32| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    if week < 1 {
-        year -= 1;
-        let dec31_yday = if is_leap(year) { 365 } else { 364 };
-        let dec31_wday = (wday - tm.tm_yday - 1).rem_euclid(7);
-        week = (dec31_yday - dec31_wday + 10) / 7;
-    } else {
-        let days_in_year = if is_leap(year) { 366 } else { 365 };
-        if week == 53 && (days_in_year - tm.tm_yday) <= (3 - wday).max(0) {
-            week = 1;
-            year += 1;
-        }
+// Validate only the fields consumed by a conversion. A time-only caller can
+// leave calendar fields out of range. In particular, avoid even adding the
+// year offset or month increment until the relevant bound is known.
+pub(crate) fn valid_time_fields(tm: &Tm, spec: u8) -> bool {
+    let year = (-1900..=8099).contains(&tm.tm_year);
+    let month = (0..=11).contains(&tm.tm_mon);
+    let day = (1..=31).contains(&tm.tm_mday);
+    let weekday = (0..=6).contains(&tm.tm_wday);
+    let yearday = (0..=365).contains(&tm.tm_yday);
+    let hour = (0..=23).contains(&tm.tm_hour);
+    let minute = (0..=59).contains(&tm.tm_min);
+    let second = (0..=60).contains(&tm.tm_sec);
+    match spec {
+        b'a' | b'A' | b'u' | b'w' => weekday,
+        b'b' | b'B' | b'h' | b'm' => month,
+        b'C' | b'Y' | b'y' => year,
+        b'd' | b'e' => day,
+        b'j' => yearday,
+        b'g' | b'G' | b'V' => year && yearday && weekday,
+        b'U' | b'W' => yearday && weekday,
+        b'H' | b'I' | b'p' => hour,
+        b'M' => minute,
+        b'S' => second,
+        b'R' => hour && minute,
+        b'r' | b'T' | b'X' => hour && minute && second,
+        b'D' | b'F' | b'x' => year && month && day,
+        b'c' => year && month && day && hour && minute && second,
+        _ => true,
     }
-    (week, year)
 }
 
-fn format_win_picture(pic: &str, tm: &Tm, names: &super::locale::TimeLocaleNames) -> String {
-    let chars: Vec<char> = pic.chars().collect();
+fn iso_week(tm: &Tm) -> Option<(i32, i32)> {
+    if !valid_time_fields(tm, b'V') {
+        return None;
+    }
+    // The Thursday of this week always belongs to its ISO year.
+    let year_length = |year: i32| {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        365 + i32::from(leap)
+    };
+    let mut year = tm.tm_year + 1900;
+    let mut thursday = tm.tm_yday + 3 - (tm.tm_wday + 6) % 7;
+    if thursday < 0 {
+        year -= 1;
+        thursday += year_length(year);
+    } else if thursday >= year_length(year) {
+        thursday -= year_length(year);
+        year += 1;
+    }
+    Some((1 + thursday / 7, year))
+}
+
+fn format_win_picture(
+    pic: &str,
+    tm: &Tm,
+    names: &super::locale::TimeLocaleNames,
+    limit: usize,
+) -> Result<String, i32> {
+    let mut chars = pic.chars().peekable();
     let mut out = String::new();
-    let mut i = 0;
-    let wd = tm.tm_wday.clamp(0, 6) as usize;
-    let mo = tm.tm_mon.clamp(0, 11) as usize;
-    let year = tm.tm_year + 1900;
-    let h12 = if tm.tm_hour % 12 == 0 { 12 } else { tm.tm_hour % 12 };
-    let ampm = &names.ampm[(tm.tm_hour >= 12) as usize];
-    while i < chars.len() {
-        let ch = chars[i];
+    while let Some(ch) = chars.next() {
+        if out.len() > limit {
+            return Err(ERANGE);
+        }
+        let mut count = 1;
+        while chars.peek() == Some(&ch) {
+            chars.next();
+            count += 1;
+        }
         if ch == '\'' {
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\'' {
-                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                        out.push('\'');
-                        i += 2;
-                    } else {
-                        i += 1;
-                        break;
-                    }
-                } else {
-                    out.push(chars[i]);
-                    i += 1;
-                }
+            if count % 2 != 0 {
+                out.extend(chars.by_ref().take_while(|&c| c != '\''));
             }
             continue;
         }
-        if matches!(ch, 'd' | 'M' | 'y' | 'H' | 'h' | 'm' | 's' | 't') {
-            let start = i;
-            while i < chars.len() && chars[i] == ch {
-                i += 1;
+        // A run longer than a recognized picture keeps its excess letters
+        // as a literal prefix. A lone 'y' is literal in the CRT.
+        let (used, spec) = match ch {
+            'd' if count >= 3 => (count.min(4), b'a'),
+            'd' => (count, b'd'),
+            'M' => (count.min(4), b'm'),
+            'y' if count >= 4 => (4, b'Y'),
+            'y' if count >= 2 => (2, b'y'),
+            'h' | 'H' => (count.min(2), b'H'),
+            'm' => (count.min(2), b'M'),
+            's' => (count.min(2), b'S'),
+            'a' | 'A' | 't' => (count, b'p'),
+            _ => {
+                out.extend(std::iter::repeat_n(ch, count));
+                continue;
             }
-            let n = i - start;
-            match ch {
-                'd' => match n {
-                    1 => out.push_str(&format!("{}", tm.tm_mday)),
-                    2 => out.push_str(&format!("{:02}", tm.tm_mday)),
-                    3 => out.push_str(&names.days_abbr[wd]),
-                    _ => out.push_str(&names.days[wd]),
-                },
-                'M' => match n {
-                    1 => out.push_str(&format!("{}", tm.tm_mon + 1)),
-                    2 => out.push_str(&format!("{:02}", tm.tm_mon + 1)),
-                    3 => out.push_str(&names.mon_abbr[mo]),
-                    _ => out.push_str(&names.mons[mo]),
-                },
-                'y' => {
-                    if n >= 4 {
-                        out.push_str(&format!("{year:04}"));
-                    } else if n == 2 {
-                        out.push_str(&format!("{:02}", year.rem_euclid(100)));
-                    } else {
-                        out.push_str(&format!("{}", year.rem_euclid(100)));
-                    }
+        };
+        if !valid_time_fields(tm, spec) {
+            return Err(EINVAL);
+        }
+        out.extend(std::iter::repeat_n(ch, count - used));
+        let number = |v: i32| format!("{v:0used$}");
+        match ch {
+            'd' if used == 4 => out.push_str(&names.days[tm.tm_wday as usize]),
+            'd' if used == 3 => out.push_str(&names.days_abbr[tm.tm_wday as usize]),
+            'd' => out.push_str(&number(tm.tm_mday)),
+            'M' if used == 4 => out.push_str(&names.mons[tm.tm_mon as usize]),
+            'M' if used == 3 => out.push_str(&names.mon_abbr[tm.tm_mon as usize]),
+            'M' => out.push_str(&number(tm.tm_mon + 1)),
+            'y' if used == 4 => out.push_str(&number(tm.tm_year + 1900)),
+            'y' => out.push_str(&number((tm.tm_year + 1900) % 100)),
+            'H' => out.push_str(&number(tm.tm_hour)),
+            'h' => out.push_str(&number(1 + (tm.tm_hour + 11) % 12)),
+            'm' => out.push_str(&number(tm.tm_min)),
+            's' => out.push_str(&number(tm.tm_sec)),
+            _ => {
+                let marker = &names.ampm[usize::from(tm.tm_hour >= 12)];
+                if ch == 't' && used == 1 {
+                    out.extend(marker.chars().take(1));
+                } else {
+                    out.push_str(marker);
                 }
-                'H' => {
-                    if n >= 2 {
-                        out.push_str(&format!("{:02}", tm.tm_hour));
-                    } else {
-                        out.push_str(&format!("{}", tm.tm_hour));
-                    }
-                }
-                'h' => {
-                    if n >= 2 {
-                        out.push_str(&format!("{h12:02}"));
-                    } else {
-                        out.push_str(&format!("{h12}"));
-                    }
-                }
-                'm' => {
-                    if n >= 2 {
-                        out.push_str(&format!("{:02}", tm.tm_min));
-                    } else {
-                        out.push_str(&format!("{}", tm.tm_min));
-                    }
-                }
-                's' => {
-                    if n >= 2 {
-                        out.push_str(&format!("{:02}", tm.tm_sec));
-                    } else {
-                        out.push_str(&format!("{}", tm.tm_sec));
-                    }
-                }
-                't' => {
-                    if n >= 2 {
-                        out.push_str(ampm);
-                    } else if let Some(first) = ampm.chars().next() {
-                        out.push(first);
-                    }
-                }
-                _ => {}
             }
-        } else {
-            out.push(ch);
-            i += 1;
         }
     }
-    out
+    if out.len() <= limit { Ok(out) } else { Err(ERANGE) }
+}
+
+fn zone_offset(timezone: i32, bias: i32, daylight: bool) -> Option<String> {
+    // Both integers are guest-writable globals. Widen before negation.
+    let west = i64::from(timezone) + if daylight { i64::from(bias) } else { 0 };
+    let minutes = west.abs() / 60;
+    if minutes / 60 > 99 {
+        return None;
+    }
+    let sign = if west < 0 { '+' } else { '-' };
+    Some(format!("{sign}{:02}{:02}", minutes / 60, minutes % 60))
 }
 
 /// Format per C-locale strftime. Returns `None` for invalid input.
@@ -545,175 +716,237 @@ pub fn strftime_str(fmt: &[u32], tm: &Tm) -> Option<String> {
     strftime_str_with_names(fmt, tm, &names)
 }
 
-fn strftime_str_with_names(fmt: &[u32], tm: &Tm, names: &super::locale::TimeLocaleNames) -> Option<String> {
+pub(crate) fn strftime_str_with_names(
+    fmt: &[u32],
+    tm: &Tm,
+    names: &super::locale::TimeLocaleNames,
+) -> Option<String> {
+    render_time(fmt, tm, names, MAX_FORMAT_BYTES).ok()
+}
+
+// Bound nested caller-supplied pictures independently of their own length.
+// Four UTF-8 bytes per input scalar covers a full runtime-sized string.
+const MAX_FORMAT_BYTES: usize = 4 * crate::strings::DEFAULT_MAX_STR_LEN;
+
+fn render_time(
+    fmt: &[u32],
+    tm: &Tm,
+    names: &super::locale::TimeLocaleNames,
+    limit: usize,
+) -> Result<String, i32> {
     let mut out = String::new();
     let mut i = 0;
-    let wd = tm.tm_wday.clamp(0, 6) as usize;
-    let mo = tm.tm_mon.clamp(0, 11) as usize;
     while i < fmt.len() {
+        if out.len() > limit {
+            return Err(ERANGE);
+        }
         let c = fmt[i];
+        i += 1;
         if c != '%' as u32 {
             out.push(char::from_u32(c).unwrap_or('?'));
-            i += 1;
             continue;
         }
-        i += 1;
-        let mut alt = false;
-        if i < fmt.len() && fmt[i] == '#' as u32 {
-            alt = true;
+        let alt = fmt.get(i) == Some(&('#' as u32));
+        i += usize::from(alt);
+        // UCRT accepts the alternate-digit modifier and uses ordinary digits.
+        if fmt.get(i) == Some(&('O' as u32)) {
             i += 1;
         }
-        if i >= fmt.len() {
-            return None;
-        }
-        let spec = char::from_u32(fmt[i]).unwrap_or('?');
+        let spec = u8::try_from(*fmt.get(i).ok_or(EINVAL)?).map_err(|_| EINVAL)?;
         i += 1;
+
+        // Supplied LC_TIME snapshots, including ones copied from C, can
+        // replace these pictures. Validate their individual fields instead
+        // of assuming which parts of the calendar they use.
+        if spec == b'x' || (spec == b'c' && (!names.is_c || alt)) {
+            let picture = if alt { &names.long_date } else { &names.short_date };
+            out.push_str(&format_win_picture(picture, tm, names, limit.saturating_sub(out.len()))?);
+            if spec == b'c' {
+                out.push(' ');
+                out.push_str(&format_win_picture(&names.time_fmt, tm, names, limit.saturating_sub(out.len()))?);
+            }
+            continue;
+        }
+        if spec == b'X' || (spec == b'r' && !names.is_c) {
+            out.push_str(&format_win_picture(&names.time_fmt, tm, names, limit.saturating_sub(out.len()))?);
+            continue;
+        }
+        if !valid_time_fields(tm, spec) {
+            return Err(EINVAL);
+        }
         let num = |v: i32, w: usize| if alt { format!("{v}") } else { format!("{v:0w$}") };
-        let h12 = if tm.tm_hour % 12 == 0 { 12 } else { tm.tm_hour % 12 };
-        let ampm = &names.ampm[(tm.tm_hour >= 12) as usize];
+        let h12 = || 1 + (tm.tm_hour + 11) % 12;
+        let ampm = || &names.ampm[usize::from(tm.tm_hour >= 12)];
         let s = match spec {
-            'a' => names.days_abbr[wd].clone(),
-            'A' => names.days[wd].clone(),
-            'b' | 'h' => names.mon_abbr[mo].clone(),
-            'B' => names.mons[mo].clone(),
-            'c' => {
-                if names.is_c {
-                    if alt {
-                        format!(
-                            "{}, {} {:02}, {} {:02}:{:02}:{:02}",
-                            names.days[wd],
-                            names.mons[mo],
-                            tm.tm_mday,
-                            tm.tm_year + 1900,
-                            tm.tm_hour,
-                            tm.tm_min,
-                            tm.tm_sec
-                        )
-                    } else {
-                        format!(
-                            "{:02}/{:02}/{:02} {:02}:{:02}:{:02}",
-                            tm.tm_mon + 1,
-                            tm.tm_mday,
-                            (tm.tm_year + 1900) % 100,
-                            tm.tm_hour,
-                            tm.tm_min,
-                            tm.tm_sec
-                        )
-                    }
-                } else {
-                    let d = format_win_picture(if alt { &names.long_date } else { &names.short_date }, tm, names);
-                    let t = format_win_picture(&names.time_fmt, tm, names);
-                    format!("{d} {t}")
+            b'a' => names.days_abbr[tm.tm_wday as usize].clone(),
+            b'A' => names.days[tm.tm_wday as usize].clone(),
+            b'b' | b'h' => names.mon_abbr[tm.tm_mon as usize].clone(),
+            b'B' => names.mons[tm.tm_mon as usize].clone(),
+            b'c' => format!(
+                "{} {} {:2} {:02}:{:02}:{:02} {:04}",
+                names.days_abbr.get(tm.tm_wday as usize).ok_or(EINVAL)?,
+                names.mon_abbr[tm.tm_mon as usize],
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec,
+                tm.tm_year + 1900,
+            ),
+            b'C' => num((tm.tm_year + 1900) / 100, 2),
+            b'd' => num(tm.tm_mday, 2),
+            b'D' => format!(
+                "{}/{}/{}", num(tm.tm_mon + 1, 2), num(tm.tm_mday, 2), num((tm.tm_year + 1900) % 100, 2)
+            ),
+            b'e' if alt => tm.tm_mday.to_string(),
+            b'e' => format!("{:2}", tm.tm_mday),
+            b'F' => format!(
+                "{}-{}-{}", num(tm.tm_year + 1900, 4), num(tm.tm_mon + 1, 2), num(tm.tm_mday, 2)
+            ),
+            b'g' => {
+                let year = iso_week(tm).ok_or(EINVAL)?.1;
+                if year < 0 {
+                    return Err(EINVAL);
                 }
+                format!("{:02}", year % 100)
             }
-            'C' => num((tm.tm_year + 1900) / 100, 2),
-            'd' => num(tm.tm_mday, 2),
-            'D' => format!("{:02}/{:02}/{:02}", tm.tm_mon + 1, tm.tm_mday, (tm.tm_year + 1900) % 100),
-            'e' => format!("{:2}", tm.tm_mday),
-            'F' => format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday),
-            'g' => num(iso_week(tm).1 % 100, 2),
-            'G' => format!("{}", iso_week(tm).1),
-            'H' => num(tm.tm_hour, 2),
-            'I' => num(h12, 2),
-            'j' => num(tm.tm_yday + 1, 3),
-            'm' => num(tm.tm_mon + 1, 2),
-            'M' => num(tm.tm_min, 2),
-            'n' => "\n".into(),
-            'p' => ampm.clone(),
-            'r' => format!("{:02}:{:02}:{:02} {}", h12, tm.tm_min, tm.tm_sec, ampm),
-            'R' => format!("{:02}:{:02}", tm.tm_hour, tm.tm_min),
-            'S' => num(tm.tm_sec, 2),
-            't' => "\t".into(),
-            'T' => format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec),
-            'X' => {
-                if names.is_c {
-                    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
-                } else {
-                    format_win_picture(&names.time_fmt, tm, names)
+            b'G' => {
+                let year = iso_week(tm).ok_or(EINVAL)?.1;
+                if !(0..=9999).contains(&year) {
+                    return Err(EINVAL);
                 }
+                format!("{year:04}")
             }
-            'u' => format!("{}", if tm.tm_wday == 0 { 7 } else { tm.tm_wday }),
-            'U' => num((tm.tm_yday + 7 - tm.tm_wday) / 7, 2),
-            'V' => num(iso_week(tm).0, 2),
-            'w' => format!("{}", tm.tm_wday),
-            'W' => num((tm.tm_yday + 7 - (tm.tm_wday + 6) % 7) / 7, 2),
-            'x' => {
-                if names.is_c {
-                    if alt {
-                        format!("{}, {} {:02}, {}", names.days[wd], names.mons[mo], tm.tm_mday, tm.tm_year + 1900)
-                    } else {
-                        format!("{:02}/{:02}/{:02}", tm.tm_mon + 1, tm.tm_mday, (tm.tm_year + 1900) % 100)
-                    }
-                } else {
-                    format_win_picture(if alt { &names.long_date } else { &names.short_date }, tm, names)
-                }
+            b'H' => num(tm.tm_hour, 2),
+            b'I' => num(h12(), 2),
+            b'j' => num(tm.tm_yday + 1, 3),
+            b'm' => num(tm.tm_mon + 1, 2),
+            b'M' => num(tm.tm_min, 2),
+            b'n' => "\n".into(),
+            b'p' => ampm().clone(),
+            b'r' => format!("{}:{}:{} {}", num(h12(), 2), num(tm.tm_min, 2), num(tm.tm_sec, 2), ampm()),
+            b'R' => format!("{}:{}", num(tm.tm_hour, 2), num(tm.tm_min, 2)),
+            b'S' => num(tm.tm_sec, 2),
+            b't' => "\t".into(),
+            b'T' => format!("{}:{}:{}", num(tm.tm_hour, 2), num(tm.tm_min, 2), num(tm.tm_sec, 2)),
+            b'u' => if tm.tm_wday == 0 { 7 } else { tm.tm_wday }.to_string(),
+            b'U' => num((tm.tm_yday + 7 - tm.tm_wday) / 7, 2),
+            b'V' => num(iso_week(tm).ok_or(EINVAL)?.0, 2),
+            b'w' => tm.tm_wday.to_string(),
+            b'W' => num((tm.tm_yday + 7 - (tm.tm_wday + 6) % 7) / 7, 2),
+            b'y' => num((tm.tm_year + 1900) % 100, 2),
+            b'Y' => num(tm.tm_year + 1900, 4),
+            b'z' => {
+                let (rule, _) = zone::active();
+                zone_offset(rule.west, rule.bias, tm.tm_isdst != 0).ok_or(EINVAL)?
             }
-            'y' => num((tm.tm_year + 1900) % 100, 2),
-            'Y' => format!("{}", tm.tm_year + 1900),
-            'z' => {
-                let off = -unsafe {
-                    _tzset();
-                    TIMEZONE.load(Ordering::Relaxed)
-                } + if tm.tm_isdst > 0 { -DSTBIAS.load(Ordering::Relaxed) } else { 0 };
-                format!("{}{:02}{:02}", if off < 0 { '-' } else { '+' }, off.abs() / 3600, (off.abs() % 3600) / 60)
+            b'Z' => {
+                let name = zone::name(usize::from(tm.tm_isdst != 0))?.unwrap_or_default();
+                String::from_utf8_lossy(&name).into_owned()
             }
-            'Z' => unsafe {
-                _tzset();
-                let p = (*TZNAME.0.get())[(tm.tm_isdst > 0) as usize];
-                if p.is_null() {
-                    String::new()
-                } else {
-                    String::from_utf8_lossy(cstr_slice(p)).into_owned()
-                }
-            },
-            '%' => "%".into(),
-            _ => return None,
+            b'%' => "%".into(),
+            _ => return Err(EINVAL),
         };
         out.push_str(&s);
     }
-    Some(out)
+    if out.len() <= limit { Ok(out) } else { Err(ERANGE) }
 }
 
-unsafe fn time_names_from_snapshot(ptr: *mut c_void) -> super::locale::TimeLocaleNames {
-    let d = std::ptr::read_unaligned(ptr as *const LcTimeData);
-    let snapshot_cp = if crate::heap::size(ptr).is_some_and(|sz| sz >= std::mem::size_of::<LcTimeSnapshot>()) {
-        let snap = std::ptr::read_unaligned(ptr as *const LcTimeSnapshot);
-        if snap.magic == LC_TIME_SNAPSHOT_MAGIC {
-            Some(snap.cp)
-        } else {
-            None
+unsafe fn time_names_from_snapshot(ptr: *mut c_void) -> Result<super::locale::TimeLocaleNames, i32> {
+    use crate::kernel32::memory;
+    const HEADER: usize = std::mem::size_of::<LcTimeData>();
+    const TRAILER: usize = std::mem::size_of::<TimeTrailer>();
+    const LIMIT: usize = crate::strings::DEFAULT_MAX_STR_LEN;
+    let base = ptr as usize;
+    let src = ptr.cast::<u8>();
+    if !memory::guest_io_accessible(base, HEADER, false) {
+        return Err(errno::EFAULT);
+    }
+    let mut payload = Vec::new();
+    let mut snapshot = None;
+    if let Some(size) = crate::heap::size(ptr) {
+        if size < HEADER {
+            return Err(errno::EFAULT);
         }
-    } else {
-        None
-    };
-    let read_pair = |w: *const u16, a: *const u8, fallback: &str| -> String {
-        if !w.is_null() {
-            crate::strings::from_wide(w)
-        } else if !a.is_null() {
-            String::from_utf8_lossy(cstr_slice(a)).into_owned()
-        } else {
-            fallback.to_string()
+        // The private trailer identifies our contiguous _Gettnames copy.
+        // Stage that payload once, since it supplies all 43 strings. A
+        // caller may still override a pointer to reference external text.
+        if (HEADER + TRAILER..=LIMIT).contains(&size)
+            && memory::guest_io_accessible(base + HEADER, size - HEADER, false)
+        {
+            let offset = size - TRAILER;
+            let mut tail = [0; TRAILER];
+            memory::read_guest_io_bytes(src.add(offset), &mut tail).map_err(|_| errno::EFAULT)?;
+            let trailer = tail.as_ptr().cast::<TimeTrailer>().read_unaligned();
+            if trailer.magic == LC_TIME_SNAPSHOT_MAGIC {
+                snapshot = Some(trailer);
+                payload.try_reserve_exact(offset - HEADER).map_err(|_| errno::ENOMEM)?;
+                payload.resize(offset - HEADER, 0);
+                memory::read_guest_io_bytes(src.add(HEADER), &mut payload).map_err(|_| errno::EFAULT)?;
+            }
         }
+    }
+    // A VC110+ locale can share this LC_TIME block between threads.
+    // Its atomic reference count may change while we format. Only a
+    // foreign header uses that field as a C-locale hint.
+    let refs = std::mem::offset_of!(LcTimeData, refcount);
+    let after = refs + std::mem::size_of::<i32>();
+    let prefix_len = if snapshot.is_some() { refs } else { after };
+    let mut header = [0; HEADER];
+    memory::read_guest_io_bytes(src, &mut header[..prefix_len]).map_err(|_| errno::EFAULT)?;
+    memory::read_guest_io_bytes(src.add(after), &mut header[after..]).map_err(|_| errno::EFAULT)?;
+    let d = header.as_ptr().cast::<LcTimeData>().read_unaligned();
+    let mut budget = LIMIT;
+    let mut read_pair = |w: *const u16, a: *const u8, fallback: &str| -> Result<String, i32> {
+        if w.is_null() && a.is_null() {
+            return Ok(fallback.to_owned());
+        }
+        let wide = !w.is_null();
+        let address = if wide { w as usize } else { a as usize };
+        let offset = address.checked_sub(base + HEADER);
+        let value = if let Some(bytes) = offset.and_then(|i| payload.get(i..)).filter(|b| !b.is_empty()) {
+            if wide {
+                let len = bytes.chunks_exact(2).position(|w| w == [0, 0]).ok_or(errno::EFAULT)?;
+                let units = bytes.chunks_exact(2).take(len).map(|b| u16::from_le_bytes([b[0], b[1]]));
+                char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
+            } else {
+                let end = bytes.iter().position(|&b| b == 0).ok_or(errno::EFAULT)?;
+                String::from_utf8_lossy(&bytes[..end]).into_owned()
+            }
+        } else {
+            memory::read_terminated_text(address, wide, budget).map_err(time_text_error)?
+        };
+        budget = budget.checked_sub(value.len() + 1).ok_or(ERANGE)?;
+        Ok(value)
     };
-    let bcp47 = if !d.w_ww_locale_name.is_null() {
-        crate::strings::from_wide(d.w_ww_locale_name)
-    } else {
-        String::new()
-    };
-    let days_abbr: [String; 7] = std::array::from_fn(|i| read_pair(d.w_wday_abbr[i], d.wday_abbr[i], DAYS_ABBR[i]));
-    let days: [String; 7] = std::array::from_fn(|i| read_pair(d.w_wday[i], d.wday[i], DAYS[i]));
-    let mon_abbr: [String; 12] = std::array::from_fn(|i| read_pair(d.w_month_abbr[i], d.month_abbr[i], MON_ABBR[i]));
-    let mons: [String; 12] = std::array::from_fn(|i| read_pair(d.w_month[i], d.month[i], MONS[i]));
-    let ampm = [
-        read_pair(d.w_ampm[0], d.ampm[0], "AM"),
-        read_pair(d.w_ampm[1], d.ampm[1], "PM"),
-    ];
-    let short_date = read_pair(d.w_ww_sdatefmt, d.ww_sdatefmt, "MM/dd/yy");
-    let long_date = read_pair(d.w_ww_ldatefmt, d.ww_ldatefmt, "dddd, MMMM dd, yyyy");
-    let time_fmt = read_pair(d.w_ww_timefmt, d.ww_timefmt, "HH:mm:ss");
-    let is_c = bcp47.is_empty();
-    let cp = if let Some(cp) = snapshot_cp {
-        cp
+    fn list<const N: usize>(
+        wide: [*const u16; N],
+        ansi: [*const u8; N],
+        fallback: [&str; N],
+        mut read: impl FnMut(*const u16, *const u8, &str) -> Result<String, i32>,
+    ) -> Result<[String; N], i32> {
+        let mut strings = [const { String::new() }; N];
+        for i in 0..N {
+            strings[i] = read(wide[i], ansi[i], fallback[i])?;
+        }
+        Ok(strings)
+    }
+    let bcp47 = read_pair(d.w_ww_locale_name, std::ptr::null(), "")?;
+    let days_abbr = list(d.w_wday_abbr, d.wday_abbr, DAYS_ABBR, &mut read_pair)?;
+    let days = list(d.w_wday, d.wday, DAYS, &mut read_pair)?;
+    let mon_abbr = list(d.w_month_abbr, d.month_abbr, MON_ABBR, &mut read_pair)?;
+    let mons = list(d.w_month, d.month, MONS, &mut read_pair)?;
+    let ampm = list(d.w_ampm, d.ampm, ["AM", "PM"], &mut read_pair)?;
+    let short_date = read_pair(d.w_ww_sdatefmt, d.ww_sdatefmt, "MM/dd/yy")?;
+    let long_date = read_pair(d.w_ww_ldatefmt, d.ww_ldatefmt, "dddd, MMMM dd, yyyy")?;
+    let time_fmt = read_pair(d.w_ww_timefmt, d.ww_timefmt, "HH:mm:ss")?;
+    // An owned C snapshot can also back an _locale_t. Its refcount then
+    // tracks active users, while the public name remains en-US.
+    let is_c = snapshot.as_ref().map_or_else(
+        || bcp47.is_empty() || (d.refcount == -1 && bcp47 == "en-US"),
+        |tail| tail.is_c != 0,
+    );
+    let cp = if let Some(tail) = snapshot {
+        tail.cp
     } else if is_c {
         0
     } else {
@@ -733,7 +966,8 @@ unsafe fn time_names_from_snapshot(ptr: *mut c_void) -> super::locale::TimeLocal
                 .chain(d.wday.iter().zip(days.iter()))
             {
                 if !ptr_a.is_null() && !s.is_ascii() {
-                    let raw = cstr_slice(*ptr_a);
+                    let raw = memory::read_terminated_bytes::<1>(*ptr_a as usize, LIMIT)
+                        .map_err(time_text_error)?;
                     let cp_enc = super::locale::encode_in_cp(s, default_cp);
                     if raw == s.as_bytes() && raw != cp_enc.as_slice() {
                         is_utf8 = true;
@@ -744,7 +978,7 @@ unsafe fn time_names_from_snapshot(ptr: *mut c_void) -> super::locale::TimeLocal
         }
         if is_utf8 { 65001 } else { default_cp }
     };
-    super::locale::TimeLocaleNames {
+    Ok(super::locale::TimeLocaleNames {
         is_c,
         cp,
         bcp47,
@@ -756,7 +990,114 @@ unsafe fn time_names_from_snapshot(ptr: *mut c_void) -> super::locale::TimeLocal
         short_date,
         long_date,
         time_fmt,
+    })
+}
+
+fn time_text_error(error: u32) -> i32 {
+    match error {
+        crate::types::err::ERROR_NOT_ENOUGH_MEMORY => errno::ENOMEM,
+        crate::types::err::ERROR_INSUFFICIENT_BUFFER => ERANGE,
+        _ => errno::EFAULT,
     }
+}
+
+unsafe fn fail_time_format<const WIDTH: usize>(buf: *mut u8, max: usize, code: i32) -> usize {
+    use crate::kernel32::memory;
+    if !buf.is_null() && max > 0 && memory::guest_io_accessible(buf as usize, WIDTH, true) {
+        let _ = memory::write_guest_io_bytes(buf, &[0; WIDTH]);
+    }
+    errno::set(code);
+    if code == EINVAL {
+        super::runtime::invalid_parameter("strftime: invalid argument, format or calendar field");
+    }
+    0
+}
+
+unsafe fn format_time_checked<const WIDTH: usize>(
+    buf: *mut u8,
+    max: usize,
+    fmt: *const u8,
+    tm: *const Tm,
+    names: &super::locale::TimeLocaleNames,
+) -> usize {
+    use crate::kernel32::memory;
+    let fail = |code| fail_time_format::<WIDTH>(buf, max, code);
+    if buf.is_null() || fmt.is_null() || tm.is_null() || max == 0 {
+        return fail(EINVAL);
+    }
+    let mut fields = [0u8; std::mem::size_of::<Tm>()];
+    if !memory::guest_io_accessible(tm as usize, fields.len(), false)
+        || memory::read_guest_io_bytes(tm.cast(), &mut fields).is_err()
+    {
+        return fail(errno::EFAULT);
+    }
+    let tm = fields.as_ptr().cast::<Tm>().read_unaligned();
+    let raw = match memory::read_terminated_bytes::<WIDTH>(
+        fmt as usize, crate::strings::DEFAULT_MAX_STR_LEN,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => return fail(time_text_error(error)),
+    };
+    let format: Vec<u32> = if WIDTH == 2 {
+        let units = raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER) as u32).collect()
+    } else if names.cp == 0 {
+        raw.iter().copied().map(u32::from).collect()
+    } else if names.cp == 65001 {
+        String::from_utf8_lossy(&raw).chars().map(u32::from).collect()
+    } else {
+        let Ok(wide) = crate::kernel32::string::decode_cp_to_utf16(names.cp, &raw) else {
+            return fail(errno::EILSEQ);
+        };
+        String::from_utf16_lossy(&wide).chars().map(u32::from).collect()
+    };
+    // The final encoded count is checked below. Stop nested expansion
+    // early even if a small caller's buffer sees a long repeated name.
+    let limit = (max - 1).saturating_mul(4).min(MAX_FORMAT_BYTES);
+    let rendered = match render_time(&format, &tm, names, limit) {
+        Ok(text) => text,
+        Err(code) => return fail(code),
+    };
+    let mut bytes = if WIDTH == 2 {
+        rendered.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    } else {
+        super::locale::encode_in_cp(&rendered, names.cp)
+    };
+    let count = bytes.len() / WIDTH;
+    if count >= max {
+        return fail(ERANGE);
+    }
+    bytes.extend_from_slice(&[0; WIDTH]);
+    if !memory::guest_io_accessible(buf as usize, bytes.len(), true)
+        || memory::write_guest_io_bytes(buf, &bytes).is_err()
+    {
+        return fail(errno::EFAULT);
+    }
+    count
+}
+
+unsafe fn format_time_snapshot<const WIDTH: usize>(
+    buf: *mut u8,
+    max: usize,
+    fmt: *const u8,
+    tm: *const Tm,
+    names: *mut c_void,
+) -> usize {
+    if buf.is_null() || fmt.is_null() || tm.is_null() || max == 0 {
+        return fail_time_format::<WIDTH>(buf, max, EINVAL);
+    }
+    let mut snapshot;
+    let active = if names.is_null() {
+        super::locale::time_locale_names(std::ptr::null_mut())
+    } else {
+        snapshot = match time_names_from_snapshot(names) {
+            Ok(value) => value,
+            Err(code) => return fail_time_format::<WIDTH>(buf, max, code),
+        };
+        snapshot.is_c = false; // Explicit snapshots always supply their own pictures.
+        &snapshot
+    };
+    format_time_checked::<WIDTH>(buf, max, fmt, tm, active)
 }
 
 unsafe fn strftime_with_names(
@@ -766,35 +1107,7 @@ unsafe fn strftime_with_names(
     tm: *const Tm,
     names: &super::locale::TimeLocaleNames,
 ) -> usize {
-    if buf.is_null() || fmt.is_null() || tm.is_null() || max == 0 {
-        super::errno::set(super::errno::EINVAL);
-        return 0;
-    }
-    let raw = cstr_slice(fmt);
-    let f: Vec<u32> = if names.cp != 0 && names.cp != 65001 {
-        let w = crate::kernel32::string::decode_cp_to_utf16(names.cp, raw)
-            .unwrap_or_else(|_| String::from_utf8_lossy(raw).encode_utf16().collect());
-        String::from_utf16_lossy(&w).chars().map(|c| c as u32).collect()
-    } else if names.cp == 65001 {
-        String::from_utf8_lossy(raw).chars().map(|c| c as u32).collect()
-    } else {
-        raw.iter().map(|&b| b as u32).collect()
-    };
-    let Some(s) = strftime_str_with_names(&f, &tm.read_unaligned(), names) else {
-        buf.write_unaligned(0);
-        super::errno::set(super::errno::EINVAL);
-        super::runtime::invalid_parameter("strftime: bad format");
-        return 0;
-    };
-    let bytes = super::locale::encode_in_cp(&s, names.cp);
-    if bytes.len() >= max {
-        *buf = 0;
-        super::errno::set(super::errno::ERANGE);
-        return 0;
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
-    *buf.add(bytes.len()) = 0;
-    bytes.len()
+    format_time_checked::<1>(buf, max, fmt, tm, names)
 }
 
 unsafe fn wcsftime_with_names(
@@ -804,25 +1117,7 @@ unsafe fn wcsftime_with_names(
     tm: *const Tm,
     names: &super::locale::TimeLocaleNames,
 ) -> usize {
-    if buf.is_null() || fmt.is_null() || tm.is_null() || max == 0 {
-        super::errno::set(super::errno::EINVAL);
-        return 0;
-    }
-    let f: Vec<u32> = String::from_utf16_lossy(&wide_vec_unaligned(fmt)).chars().map(|c| c as u32).collect();
-    let Some(s) = strftime_str_with_names(&f, &tm.read_unaligned(), names) else {
-        buf.write_unaligned(0);
-        super::errno::set(super::errno::EINVAL);
-        return 0;
-    };
-    let w: Vec<u16> = s.encode_utf16().collect();
-    if w.len() >= max {
-        std::ptr::write_unaligned(buf, 0);
-        super::errno::set(super::errno::ERANGE);
-        return 0;
-    }
-    std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, buf as *mut u8, w.len() * 2);
-    std::ptr::write_unaligned(buf.add(w.len()), 0);
-    w.len()
+    format_time_checked::<2>(buf.cast(), max, fmt.cast(), tm, names)
 }
 
 pub unsafe extern "win64" fn strftime(buf: *mut u8, max: usize, fmt: *const u8, tm: *const Tm) -> usize {
@@ -832,12 +1127,7 @@ pub unsafe extern "win64" fn _strftime_l(buf: *mut u8, max: usize, fmt: *const u
     strftime_with_names(buf, max, fmt, tm, super::locale::time_locale_names(l))
 }
 pub unsafe extern "win64" fn _Strftime(buf: *mut u8, max: usize, fmt: *const u8, tm: *const Tm, names: *mut c_void) -> usize {
-    if names.is_null() {
-        strftime_with_names(buf, max, fmt, tm, super::locale::time_locale_names(std::ptr::null_mut()))
-    } else {
-        let snap = time_names_from_snapshot(names);
-        strftime_with_names(buf, max, fmt, tm, &snap)
-    }
+    format_time_snapshot::<1>(buf, max, fmt, tm, names)
 }
 pub unsafe extern "win64" fn wcsftime(buf: *mut u16, max: usize, fmt: *const u16, tm: *const Tm) -> usize {
     wcsftime_with_names(buf, max, fmt, tm, super::locale::time_locale_names(std::ptr::null_mut()))
@@ -846,12 +1136,7 @@ pub unsafe extern "win64" fn _wcsftime_l(buf: *mut u16, max: usize, fmt: *const 
     wcsftime_with_names(buf, max, fmt, tm, super::locale::time_locale_names(l))
 }
 pub unsafe extern "win64" fn _Wcsftime(buf: *mut u16, max: usize, fmt: *const u16, tm: *const Tm, names: *mut c_void) -> usize {
-    if names.is_null() {
-        wcsftime_with_names(buf, max, fmt, tm, super::locale::time_locale_names(std::ptr::null_mut()))
-    } else {
-        let snap = time_names_from_snapshot(names);
-        wcsftime_with_names(buf, max, fmt, tm, &snap)
-    }
+    format_time_snapshot::<2>(buf.cast(), max, fmt.cast(), tm, names)
 }
 
 // These fixed, locale-independent formats always include their terminator.
@@ -867,17 +1152,20 @@ fn digits2(v: i32) -> [u8; 2] {
     [b'0' + (v / 10 % 10) as u8, b'0' + (v % 10) as u8]
 }
 
-unsafe fn fixed_now<T: From<u8>>(out: *mut T, size: usize, date: bool) -> i32 {
-    if out.is_null() {
-        return time_error(EINVAL);
+pub(crate) unsafe fn fixed_now<T: From<u8>>(
+    out: *mut T, size: usize, date: bool, crt: TimeCrt,
+) -> i32 {
+    let name = if date { "_strdate_s" } else { "_strtime_s" };
+    if out.is_null() || (size == 0 && crt != TimeCrt::Legacy) {
+        return crt.checked_from_vc8(name, EINVAL);
     }
     if size < 9 {
         if size != 0 {
             out.write_unaligned(T::from(0));
         }
-        return time_error(ERANGE);
+        return crt.checked_from_vc8(name, ERANGE);
     }
-    let Some(local) = host_tm(now(), true) else {
+    let Some((local, _)) = zone::local(now()) else {
         out.write_unaligned(T::from(0));
         return time_error(EINVAL);
     };
@@ -897,20 +1185,22 @@ unsafe fn fixed_now<T: From<u8>>(out: *mut T, size: usize, date: bool) -> i32 {
 }
 
 macro_rules! fixed_time {
-    ($plain:ident, $secure:ident, $unit:ty, $date:literal) => {
+    ($plain:ident, $secure:ident, $unit:ty, $date:literal, $crt:path) => {
         pub unsafe extern "win64" fn $plain(out: *mut $unit) -> *mut $unit {
-            if fixed_now(out, 9, $date) == 0 { out } else { std::ptr::null_mut() }
+            if $crate::ucrt::time::fixed_now(out, 9, $date, $crt) == 0 { out } else { std::ptr::null_mut() }
         }
         pub unsafe extern "win64" fn $secure(out: *mut $unit, size: usize) -> i32 {
-            fixed_now(out, size, $date)
+            $crate::ucrt::time::fixed_now(out, size, $date, $crt)
         }
     };
 }
 
-fixed_time!(_strdate, _strdate_s, u8, true);
-fixed_time!(_strtime, _strtime_s, u8, false);
-fixed_time!(_wstrdate, _wstrdate_s, u16, true);
-fixed_time!(_wstrtime, _wstrtime_s, u16, false);
+pub(crate) use fixed_time;
+
+fixed_time!(_strdate, _strdate_s, u8, true, TimeCrt::Ucrt);
+fixed_time!(_strtime, _strtime_s, u8, false, TimeCrt::Ucrt);
+fixed_time!(_wstrdate, _wstrdate_s, u16, true, TimeCrt::Ucrt);
+fixed_time!(_wstrtime, _wstrtime_s, u16, false, TimeCrt::Ucrt);
 // @exports _strdate _strdate_s _strtime _strtime_s _wstrdate _wstrdate_s _wstrtime _wstrtime_s
 
 thread_local! {
@@ -949,86 +1239,92 @@ fn fixed_calendar(tm: Tm, legacy: bool) -> Option<[u8; 26]> {
 }
 
 pub(crate) unsafe fn asctime_into<T: From<u8>>(
-    out: *mut T, size: usize, tm: *const Tm, legacy: bool, secure: bool,
+    out: *mut T, size: usize, tm: *const Tm, crt: TimeCrt, secure: bool,
 ) -> i32 {
     if !out.is_null() && size != 0 {
         out.write_unaligned(T::from(0));
     }
     if !out.is_null() && size >= 26 && !tm.is_null() {
-        if let Some(text) = fixed_calendar(tm.read_unaligned(), legacy) {
+        if let Some(text) = fixed_calendar(tm.read_unaligned(), crt != TimeCrt::Ucrt) {
             write_fixed(out, &text);
             return 0;
         }
     }
-    if secure { bad_parameter("asctime_s") } else { time_error(EINVAL) }
+    if secure { crt.invalid("asctime_s", EINVAL) } else { time_error(EINVAL) }
 }
 
-pub(crate) unsafe fn asctime_narrow(tm: *const Tm, legacy: bool) -> *mut u8 {
+pub(crate) unsafe fn asctime_narrow(tm: *const Tm, crt: TimeCrt) -> *mut u8 {
     let out = ASC.with(|cell| cell.get().cast::<u8>());
-    if asctime_into(out, 26, tm, legacy, false) == 0 { out } else { std::ptr::null_mut() }
+    if asctime_into(out, 26, tm, crt, false) == 0 { out } else { std::ptr::null_mut() }
 }
 
-pub(crate) unsafe fn asctime_wide(tm: *const Tm, legacy: bool) -> *mut u16 {
+pub(crate) unsafe fn asctime_wide(tm: *const Tm, crt: TimeCrt) -> *mut u16 {
     let out = WASC.with(|cell| cell.get().cast::<u16>());
-    if asctime_into(out, 26, tm, legacy, false) == 0 { out } else { std::ptr::null_mut() }
+    if asctime_into(out, 26, tm, crt, false) == 0 { out } else { std::ptr::null_mut() }
 }
 
 pub unsafe extern "win64" fn asctime_s(buf: *mut u8, size: usize, tm: *const Tm) -> i32 {
-    asctime_into(buf, size, tm, false, true)
+    asctime_into(buf, size, tm, TimeCrt::Ucrt, true)
 }
 
 pub unsafe extern "win64" fn _wasctime_s(buf: *mut u16, size: usize, tm: *const Tm) -> i32 {
-    asctime_into(buf, size, tm, false, true)
+    asctime_into(buf, size, tm, TimeCrt::Ucrt, true)
 }
 
 pub unsafe extern "win64" fn asctime(tm: *const Tm) -> *mut u8 {
-    asctime_narrow(tm, false)
+    asctime_narrow(tm, TimeCrt::Ucrt)
 }
 
 pub unsafe extern "win64" fn _wasctime(tm: *const Tm) -> *mut u16 {
-    asctime_wide(tm, false)
+    asctime_wide(tm, TimeCrt::Ucrt)
 }
 
 pub(crate) unsafe fn ctime_into<T: Copy + Into<i64>, U: From<u8>>(
-    out: *mut U, size: usize, seconds: *const T, legacy: bool,
+    out: *mut U, size: usize, seconds: *const T, crt: TimeCrt,
 ) -> i32 {
     let wide = std::mem::size_of::<U>() == 2;
-    if out.is_null() || size == 0 || (!wide && size < 26) {
-        return bad_parameter("ctime_s");
+    // Wine time.c: old narrow ctime_s rejects a short buffer before
+    // writing. UCRT clears any nonempty buffer, narrow or wide, first.
+    if out.is_null() || size == 0 || (crt != TimeCrt::Ucrt && !wide && size < 26) {
+        return crt.invalid("ctime_s", EINVAL);
     }
     out.write_unaligned(U::from(0));
-    if seconds.is_null() {
-        return bad_parameter("ctime_s");
+    if (crt == TimeCrt::Ucrt && size < 26) || seconds.is_null() {
+        return crt.invalid("ctime_s", EINVAL);
     }
     let t = seconds.read_unaligned().into();
     if !(0..=MAX_TIME64).contains(&t) {
-        return if wide { bad_parameter("_wctime_s") } else { time_error(EINVAL) };
+        return if wide && crt != TimeCrt::Ucrt {
+            crt.invalid("_wctime_s", EINVAL)
+        } else {
+            time_error(EINVAL)
+        };
     }
     let mut tm = Tm::default();
-    let rc = _localtime64_s(&mut tm, &t);
+    let rc = calendar_time(&mut tm, &t, true, crt);
     if rc != 0 { return rc; }
-    asctime_into(out, size, &tm, legacy, true)
+    asctime_into(out, size, &tm, crt, true)
 }
 
 // Win64 ctime aliases use a 64-bit timestamp. The older runtimes use zero
 // padding for single-digit days while UCRT uses the C89 space padding.
 macro_rules! calendar_exports {
-    ($name:ident, $secure:ident, $time:ty, $unit:ty, $local:ident, $fmt:ident, $legacy:literal) => {
+    ($name:ident, $secure:ident, $time:ty, $unit:ty, $local:ident, $fmt:ident, $crt:path) => {
         pub unsafe extern "win64" fn $name(t: *const $time) -> *mut $unit {
-            let tm = $crate::ucrt::time::$local(t);
+            let tm = $local(t);
             if tm.is_null() { std::ptr::null_mut() } else { $fmt(tm) }
         }
         pub unsafe extern "win64" fn $secure(out: *mut $unit, size: usize, t: *const $time) -> i32 {
-            $crate::ucrt::time::ctime_into(out, size, t, $legacy)
+            $crate::ucrt::time::ctime_into(out, size, t, $crt)
         }
     };
 }
 pub(crate) use calendar_exports;
 
-calendar_exports!(_ctime32, _ctime32_s, i32, u8, _localtime32, asctime, false);
-calendar_exports!(_ctime64, _ctime64_s, i64, u8, _localtime64, asctime, false);
-calendar_exports!(_wctime32, _wctime32_s, i32, u16, _localtime32, _wasctime, false);
-calendar_exports!(_wctime64, _wctime64_s, i64, u16, _localtime64, _wasctime, false);
+calendar_exports!(_ctime32, _ctime32_s, i32, u8, _localtime32, asctime, TimeCrt::Ucrt);
+calendar_exports!(_ctime64, _ctime64_s, i64, u8, _localtime64, asctime, TimeCrt::Ucrt);
+calendar_exports!(_wctime32, _wctime32_s, i32, u16, _localtime32, _wasctime, TimeCrt::Ucrt);
+calendar_exports!(_wctime64, _wctime64_s, i64, u16, _localtime64, _wasctime, TimeCrt::Ucrt);
 // @exports _ctime32 _ctime32_s _ctime64 _ctime64_s _wctime32 _wctime32_s _wctime64 _wctime64_s
 
 // ---------------------------------------------------------------------------
@@ -1038,6 +1334,10 @@ calendar_exports!(_wctime64, _wctime64_s, i64, u16, _localtime64, _wasctime, fal
 fn malloc_copy(bytes: &[u8]) -> *mut u8 {
     unsafe {
         let p = crate::heap::alloc(bytes.len(), false) as *mut u8;
+        if p.is_null() {
+            errno::set(errno::ENOMEM);
+            return p;
+        }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
         p
     }
@@ -1081,8 +1381,9 @@ pub unsafe extern "win64" fn _W_Getmonths() -> *mut u16 {
     malloc_copy(std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)) as *mut u16
 }
 
-/// `__crt_lc_time_data` for the active `LC_TIME`. The caller frees the block with `free`;
-/// the strings it points to are static.
+/// VC110 and later use a 704-byte prefix followed by 43 terminated
+/// narrow strings and 43 terminated UTF-16 strings. The locale name
+/// pointer in the prefix remains interned.
 #[repr(C)]
 struct LcTimeData {
     wday_abbr: [*const u8; 7],
@@ -1108,22 +1409,42 @@ struct LcTimeData {
 
 const LC_TIME_SNAPSHOT_MAGIC: u64 = 0x544E_414D_4553_4350; // "TNAMESCP"
 
-/// Heap block returned by `_Gettnames`: exact 704-byte `__crt_lc_time_data` prefix followed by
-/// the captured `LC_TIME` code page so `_Strftime` preserves non-default selections (e.g. `.850`).
+const _: () = assert!(std::mem::size_of::<LcTimeData>() == 704);
+const _: () = assert!(std::mem::offset_of!(LcTimeData, refcount) == 348);
+const _: () = assert!(std::mem::offset_of!(LcTimeData, w_wday_abbr) == 352);
+
+impl LcTimeData {
+    fn narrow(&mut self) -> impl Iterator<Item = &mut *const u8> {
+        self.wday_abbr.iter_mut().chain(&mut self.wday)
+            .chain(&mut self.month_abbr).chain(&mut self.month).chain(&mut self.ampm)
+            .chain([&mut self.ww_sdatefmt, &mut self.ww_ldatefmt, &mut self.ww_timefmt])
+    }
+
+    fn wide(&mut self) -> impl Iterator<Item = &mut *const u16> {
+        self.w_wday_abbr.iter_mut().chain(&mut self.w_wday)
+            .chain(&mut self.w_month_abbr).chain(&mut self.w_month).chain(&mut self.w_ampm)
+            .chain([&mut self.w_ww_sdatefmt, &mut self.w_ww_ldatefmt, &mut self.w_ww_timefmt])
+    }
+}
+
+/// Retain non-default code pages (e.g. ".850") after the guest-visible
+/// payload. The first day abbreviation must start at offset 704.
 #[repr(C)]
-struct LcTimeSnapshot {
-    data: LcTimeData,
+struct TimeTrailer {
     magic: u64,
     cp: u32,
-    _pad: u32,
+    is_c: u32,
 }
 
 pub unsafe extern "win64" fn _Gettnames() -> *mut c_void {
-    let names = super::locale::time_locale_names(std::ptr::null_mut());
+    time_snapshot(super::locale::time_locale_names(std::ptr::null_mut()))
+}
+
+pub(super) unsafe fn time_snapshot(names: &super::locale::TimeLocaleNames) -> *mut c_void {
     let cp = names.cp;
     let a = |s: &str| super::locale::intern_in_cp_str(s, cp);
     let w = |s: &str| super::locale::intern_wide_str(s);
-    let d = LcTimeData {
+    let mut d = LcTimeData {
         wday_abbr: std::array::from_fn(|i| a(&names.days_abbr[i])),
         wday: std::array::from_fn(|i| a(&names.days[i])),
         month_abbr: std::array::from_fn(|i| a(&names.mon_abbr[i])),
@@ -1133,7 +1454,7 @@ pub unsafe extern "win64" fn _Gettnames() -> *mut c_void {
         ww_ldatefmt: a(&names.long_date),
         ww_timefmt: a(&names.time_fmt),
         ww_caltype: 1,
-        refcount: 0,
+        refcount: if names.is_c { -1 } else { 1 },
         w_wday_abbr: std::array::from_fn(|i| w(&names.days_abbr[i])),
         w_wday: std::array::from_fn(|i| w(&names.days[i])),
         w_month_abbr: std::array::from_fn(|i| w(&names.mon_abbr[i])),
@@ -1142,17 +1463,47 @@ pub unsafe extern "win64" fn _Gettnames() -> *mut c_void {
         w_ww_sdatefmt: w(&names.short_date),
         w_ww_ldatefmt: w(&names.long_date),
         w_ww_timefmt: w(&names.time_fmt),
-        w_ww_locale_name: w(&names.bcp47),
+        w_ww_locale_name: w(if names.is_c { "en-US" } else { &names.bcp47 }),
     };
-    let snap = LcTimeSnapshot {
-        data: d,
+    let header = std::mem::size_of::<LcTimeData>();
+    let narrow_end = d.narrow().try_fold(header, |n, p| {
+        n.checked_add(crate::strings::strlen(*p))?.checked_add(1)
+    });
+    let total = narrow_end.and_then(|n| {
+        d.wide().try_fold(n, |n, p| {
+            n.checked_add(crate::strings::wcslen(*p).checked_add(1)?.checked_mul(2)?)
+        })
+    }).and_then(|n| n.checked_add(std::mem::size_of::<TimeTrailer>()));
+    let Some(size) = total else {
+        errno::set(errno::ENOMEM);
+        return std::ptr::null_mut();
+    };
+    let block = crate::heap::alloc(size, false).cast::<u8>();
+    if block.is_null() {
+        errno::set(errno::ENOMEM);
+        return std::ptr::null_mut();
+    }
+    let mut cursor = block.add(header);
+    for p in d.narrow() {
+        let bytes = crate::strings::strlen(*p) + 1;
+        std::ptr::copy_nonoverlapping(*p, cursor, bytes);
+        *p = cursor;
+        cursor = cursor.add(bytes);
+    }
+    for p in d.wide() {
+        let bytes = (crate::strings::wcslen(*p) + 1) * 2;
+        // The preceding narrow payload can have an odd byte count.
+        std::ptr::copy_nonoverlapping((*p).cast::<u8>(), cursor, bytes);
+        *p = cursor.cast();
+        cursor = cursor.add(bytes);
+    }
+    block.cast::<LcTimeData>().write_unaligned(d);
+    cursor.cast::<TimeTrailer>().write_unaligned(TimeTrailer {
         magic: LC_TIME_SNAPSHOT_MAGIC,
         cp,
-        _pad: 0,
-    };
-    let p = crate::heap::alloc(std::mem::size_of::<LcTimeSnapshot>(), false) as *mut LcTimeSnapshot;
-    std::ptr::write(p, snap);
-    p as *mut c_void
+        is_c: u32::from(names.is_c),
+    });
+    block.cast()
 }
 pub unsafe extern "win64" fn _W_Gettnames() -> *mut c_void {
     _Gettnames()
@@ -1161,6 +1512,144 @@ pub unsafe extern "win64" fn _W_Gettnames() -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strings::cstr_slice;
+    #[test]
+    fn setsystime_normalizes_before_validation_and_guest_privilege_checks() {
+        use crate::types::err::{ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD};
+        let set: unsafe extern "win64" fn(*mut Tm, u32) -> u32 = _setsystime;
+        assert_eq!(crate::lookup("ucrtbase.dll", "_setsystime"), Some(set as *const ()));
+        let last_error = crate::teb::last_error();
+        let old_errno = errno::get();
+        unsafe {
+            crate::teb::set_last_error(42);
+            errno::set(7);
+            assert_eq!(set(std::ptr::null_mut(), 0), ERROR_INVALID_PARAMETER);
+            assert_eq!((crate::teb::last_error(), errno::get()), (42, 7));
+
+            let mut bytes = [0xabu8; 38];
+            let out = bytes.as_mut_ptr().add(1).cast::<Tm>();
+            let source = Tm {
+                tm_year: 124, tm_mon: 1, tm_mday: 28, tm_hour: 35, tm_min: 61, tm_sec: 120,
+                tm_wday: -1, tm_yday: -1, tm_isdst: -1,
+            };
+            for (ms, error) in [
+                (1000, ERROR_INVALID_PARAMETER), (999, ERROR_PRIVILEGE_NOT_HELD),
+                (0x1_0000 + 999, ERROR_PRIVILEGE_NOT_HELD),
+            ] {
+                out.write_unaligned(source);
+                assert_eq!(set(out, ms), error);
+                assert_eq!(crate::teb::last_error(), error);
+                assert_eq!(errno::get(), 7);
+                let value = out.read_unaligned();
+                assert_eq!((value.tm_year, value.tm_mon, value.tm_mday), (124, 1, 29));
+                assert_eq!((value.tm_hour, value.tm_min, value.tm_sec), (12, 3, 0));
+                assert_eq!((value.tm_wday, value.tm_yday), (4, 59));
+                assert!(matches!(value.tm_isdst, 0 | 1));
+                assert_eq!((bytes[0], bytes[37]), (0xab, 0xab));
+            }
+        }
+        errno::set(old_errno);
+        crate::teb::set_last_error(last_error);
+    }
+
+    #[test]
+    fn setsystime_respects_the_calendar_storage_boundary() {
+        use crate::kernel32::memory::*;
+        use crate::types::err::{ERROR_NOACCESS, ERROR_PRIVILEGE_NOT_HELD};
+        let last_error = crate::teb::last_error();
+        let old_errno = errno::get();
+        unsafe {
+            let base = VirtualAlloc(
+                std::ptr::null_mut(), 0x4000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
+            ).cast::<u8>();
+            assert!(!base.is_null());
+            let guard = base.add(0x1000);
+            let calendar = guard.sub(37).cast::<Tm>();
+            calendar.write_unaligned(Tm {
+                tm_year: 124, tm_mon: 2, tm_mday: 0, tm_hour: 12, tm_isdst: -1,
+                ..Tm::default()
+            });
+            let mut old = 0;
+            let flags = PAGE_READWRITE | PAGE_GUARD;
+            assert_ne!(VirtualProtect(guard.cast(), 0x1000, flags, &mut old), 0);
+            assert_eq!(_setsystime(calendar, 500), ERROR_PRIVILEGE_NOT_HELD);
+            assert_eq!(_setsystime(guard.sub(35).cast(), 0), ERROR_NOACCESS);
+            assert_eq!(query(guard as usize).unwrap().protect, flags);
+            assert_ne!(VirtualProtect(guard.cast(), 0x1000, PAGE_READWRITE, &mut old), 0);
+            let value = calendar.read_unaligned();
+            assert_eq!((value.tm_mon, value.tm_mday, value.tm_yday), (1, 29, 59));
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+        errno::set(old_errno);
+        crate::teb::set_last_error(last_error);
+    }
+
+    #[test]
+    fn gettnames_owns_contiguous_narrow_and_wide_strings_and_trailing_codepage() {
+        use crate::ucrt::locale::{_create_locale, _free_locale, time_locale_names};
+        unsafe {
+            for name in [b"C\0".as_slice(), b"de-DE.850\0", b"de-DE.utf8\0"] {
+                let locale = _create_locale(5, name.as_ptr());
+                assert!(!locale.is_null());
+                let names = time_locale_names(locale);
+                let block = time_snapshot(names);
+                assert!(!block.is_null());
+                _free_locale(locale);
+                let mut d = block.cast::<LcTimeData>().read_unaligned();
+                let mut cursor = block.cast::<u8>().add(704);
+                assert_eq!(d.narrow().count(), 43);
+                for field in d.narrow() {
+                    assert_eq!(*field, cursor.cast_const());
+                    cursor = cursor.add(crate::strings::strlen(*field) + 1);
+                }
+                assert_eq!(d.wide().count(), 43);
+                for field in d.wide() {
+                    assert_eq!((*field).cast::<u8>(), cursor.cast_const());
+                    cursor = cursor.add((crate::strings::wcslen(*field) + 1) * 2);
+                }
+                let n = crate::heap::size(block).unwrap();
+                assert_eq!(
+                    cursor.add(std::mem::size_of::<TimeTrailer>()),
+                    block.cast::<u8>().add(n),
+                );
+                if names.is_c {
+                    let mut packed = [0xabu8; 706];
+                    let foreign = packed.as_mut_ptr().add(1);
+                    std::ptr::copy_nonoverlapping(block.cast::<u8>(), foreign, 704);
+                    assert!(time_names_from_snapshot(foreign.cast()).unwrap().is_c);
+                    assert_eq!((packed[0], packed[705]), (0xab, 0xab));
+
+                    // VC110+ handles share this owned C calendar. Its
+                    // reference count is not a stable locale discriminator.
+                    let field = std::ptr::addr_of_mut!((*block.cast::<LcTimeData>()).refcount);
+                    let refs = std::sync::atomic::AtomicI32::from_ptr(field);
+                    let relaxed = std::sync::atomic::Ordering::Relaxed;
+                    refs.store(2, relaxed);
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            for _ in 0..4096 {
+                                refs.fetch_add(1, relaxed);
+                                refs.fetch_sub(1, relaxed);
+                            }
+                        });
+                        for _ in 0..16 {
+                            let view = time_names_from_snapshot(block).unwrap();
+                            assert!(view.is_c);
+                            assert_eq!(view.days, names.days);
+                        }
+                    });
+                    assert_eq!(refs.load(relaxed), 2);
+                }
+                let view = time_names_from_snapshot(block).unwrap();
+                assert_eq!(view.cp, names.cp);
+                assert_eq!(view.is_c, names.is_c);
+                assert_eq!(view.mons, names.mons);
+                assert_eq!(view.days, names.days);
+                assert!(crate::heap::free(block));
+            }
+        }
+    }
+
     #[test]
     fn narrow_and_wide_fixed_dates_keep_the_win64_layout() {
         unsafe {
@@ -1197,6 +1686,26 @@ mod tests {
         }
     }
 
+    unsafe fn check_time_error(expected: i32, check: impl FnOnce() -> i32) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "win64" fn count(
+            _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+        ) -> u64 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        CALLS.store(0, Ordering::Relaxed);
+        let prior = errno::get();
+        let setter = crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler;
+        let old = setter(count as *const () as usize);
+        let actual = check();
+        let error = errno::get();
+        setter(old);
+        errno::set(prior);
+        assert_eq!((actual, error, CALLS.load(Ordering::Relaxed)), (expected, expected, 1));
+    }
+
     #[test]
     fn fixed_local_time_uses_local_calendar_and_checks_lengths() {
         unsafe {
@@ -1217,7 +1726,7 @@ mod tests {
             assert_eq!(result[0], 0);
 
             let mut buf = [0xddu8; 10];
-            assert_eq!(_strdate_s(buf.as_mut_ptr(), 8), ERANGE);
+            check_time_error(ERANGE, || _strdate_s(buf.as_mut_ptr(), 8));
             assert_eq!(buf[0], 0);
             assert_eq!(_strdate_s(buf.as_mut_ptr(), 9), 0);
             assert_eq!((buf[2], buf[5], buf[8], buf[9]), (b'/', b'/', 0, 0xdd));
@@ -1269,7 +1778,184 @@ mod tests {
                     assert_eq!(buf[0], 0);
                 }
             }
-            assert_eq!(_get_tzname(size, std::ptr::null_mut(), 0, 2), EINVAL);
+            check_time_error(EINVAL, || _get_tzname(size, std::ptr::null_mut(), 0, 2));
+        }
+    }
+
+    #[test]
+    fn calendar_normalization_checks_input_and_result_widths() {
+        let epoch = Tm { tm_year: 70, tm_mday: 1, tm_wday: 4, ..Tm::default() };
+        let input = Tm {
+            tm_year: 71, tm_mon: -13, tm_mday: 31, tm_hour: 23,
+            tm_min: 58, tm_sec: 120, tm_wday: i32::MAX,
+            tm_yday: i32::MIN, tm_isdst: 1,
+        };
+        let saved = errno::get();
+        unsafe {
+            let mut bytes = [0x4fu8; 38];
+            let tm = bytes.as_mut_ptr().add(1).cast::<Tm>();
+            for narrow in [false, true] {
+                tm.write_unaligned(input);
+                errno::set(123);
+                assert_eq!(make_time(tm, true, narrow, TimeCrt::Ucrt), 0);
+                assert_eq!(tm.read_unaligned(), epoch);
+                assert_eq!(errno::get(), 123);
+            }
+            let boundary = Tm {
+                tm_year: 138, tm_mday: 19, tm_hour: 3, tm_min: 14, tm_sec: 7,
+                ..Tm::default()
+            };
+            tm.write_unaligned(boundary);
+            assert_eq!(_mkgmtime32(tm), i32::MAX);
+            let over = Tm { tm_sec: 8, ..boundary };
+            tm.write_unaligned(over);
+            assert_eq!(_mkgmtime32(tm), -1);
+            assert_eq!((errno::get(), tm.read_unaligned()), (EINVAL, over));
+            assert_eq!(_mkgmtime64(tm), 1i64 << 31);
+            let end = Tm {
+                tm_year: 1100, tm_mon: 11, tm_mday: 31, tm_hour: 23,
+                tm_min: 59, tm_sec: 59, ..Tm::default()
+            };
+            tm.write_unaligned(end);
+            assert_eq!(_mkgmtime64(tm), 32_535_215_999);
+            for bad in [
+                Tm { tm_year: i32::MAX, ..end }, Tm { tm_year: i32::MIN, ..end },
+                Tm { tm_mon: i32::MIN, ..epoch }, Tm { tm_mon: i32::MAX, ..end },
+                Tm { tm_mday: i32::MAX, ..epoch }, Tm { tm_hour: i32::MIN, ..epoch },
+                Tm { tm_mday: 33, ..end }, Tm { tm_hour: -1, ..epoch },
+            ] {
+                tm.write_unaligned(bad);
+                errno::set(123);
+                assert_eq!(_mkgmtime64(tm), -1);
+                assert_eq!(errno::get(), EINVAL);
+            }
+            assert_eq!(_mkgmtime64(usize::MAX as *mut Tm), -1);
+            assert_eq!(errno::get(), errno::EFAULT);
+            assert_eq!((bytes[0], bytes[37]), (0x4f, 0x4f));
+        }
+        errno::set(saved);
+    }
+
+    #[test]
+    fn clock_and_difftime_boundaries_do_not_wrap() {
+        let saved = errno::get();
+        errno::set(91);
+        assert_eq!(_difftime32(0, 60), -60.0);
+        assert_eq!(_difftime64(i64::MAX, i64::MAX - 7), 7.0);
+        assert_eq!(errno::get(), 91);
+        assert_eq!(_difftime32(i32::MIN, i32::MAX), 0.0);
+        assert_eq!(errno::get(), EINVAL);
+        errno::set(91);
+        assert_eq!(_difftime64(1, i64::MIN), 0.0);
+        assert_eq!(errno::get(), EINVAL);
+        errno::set(saved);
+        let last = i32::MAX as u64 * 10_000;
+        assert_eq!(clock_millis(0, 9_999), 0);
+        assert_eq!(clock_millis(7, 10_007), 1);
+        assert_eq!(clock_millis(0, last + 9_999), i32::MAX);
+        assert_eq!(clock_millis(0, last + 10_000), -1);
+        assert_eq!(clock_millis(1, 0), -1);
+    }
+
+    #[test]
+    fn strftime_checks_selected_fields_and_uses_the_active_picture() {
+        let epoch = Tm { tm_mday: 1, tm_wday: 4, tm_year: 70, ..Tm::default() };
+        let format = |s: &str| s.chars().map(u32::from).collect::<Vec<_>>();
+        let result = |s: &str, tm: &Tm| strftime_str(&format(s), tm);
+        assert_eq!(result("%c", &epoch).as_deref(), Some("Thu Jan  1 00:00:00 1970"));
+        assert_eq!(result("%#c", &epoch).as_deref(), Some("Thursday, January 01, 1970 00:00:00"));
+        assert_eq!(result("%#D %#F %#R %#T %#r", &epoch).as_deref(),
+                   Some("1/1/70 1970-1-1 0:0 0:0:0 12:0:0 AM"));
+        assert_eq!(result("%Oe %Om %OY %Ou", &epoch).as_deref(), Some(" 1 01 1970 4"));
+        let early = Tm { tm_year: -1893, tm_wday: 2, tm_mday: 2, tm_yday: 1, ..epoch };
+        assert_eq!(result("%Y %#Y %G %#G %g", &early).as_deref(), Some("0007 7 0007 0007 07"));
+        let boundary = Tm { tm_year: 121, tm_wday: 5, ..epoch };
+        assert_eq!(result("%G-W%V-%u", &boundary).as_deref(), Some("2020-W53-5"));
+
+        for value in [i32::MAX, i32::MIN] {
+            let malformed = Tm { tm_year: value, tm_wday: value, tm_yday: value, tm_mon: value, ..epoch };
+            assert_eq!(result("%X", &malformed).as_deref(), Some("00:00:00"));
+            let names = unsafe { super::super::locale::time_locale_names(std::ptr::null_mut()) };
+            assert_eq!(format_win_picture("HH:mm:ss", &malformed, names, 8).as_deref(), Ok("00:00:00"));
+            assert_eq!(format_win_picture("HH:mm:ss", &malformed, names, 7), Err(ERANGE));
+            assert!(result("%G", &malformed).is_none());
+            assert!(result("%U", &malformed).is_none());
+            assert!(result("%x", &malformed).is_none());
+            assert!(result("%j", &malformed).is_none());
+            assert!(zone_offset(value, value, true).is_none());
+        }
+        assert_eq!(zone_offset(18_000, -3600, true).as_deref(), Some("-0400"));
+        assert_eq!(zone_offset(-19_800, 0, false).as_deref(), Some("+0530"));
+    }
+
+    #[test]
+    fn strftime_narrow_and_wide_validate_once_and_keep_adjacent_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "win64" fn invalid(
+            _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+        ) -> u64 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let mut tm = [0x5au8; 38];
+        let mut a = [0xa5u8; 12];
+        let mut w = [0xa5u8; 12];
+        unsafe {
+            let fields = tm.as_mut_ptr().add(1).cast::<Tm>();
+            fields.write_unaligned(Tm { tm_year: -1893, ..Tm::default() });
+            let narrow = a.as_mut_ptr().add(1);
+            let wide = w.as_mut_ptr().add(1).cast::<u16>();
+            let fmt = crate::strings::to_wide_z("%Y");
+            assert_eq!(strftime(narrow, 5, b"%Y\0".as_ptr(), fields), 4);
+            assert_eq!(wcsftime(wide, 5, fmt.as_ptr(), fields), 4);
+            assert_eq!(&a[..7], b"\xa50007\0\xa5");
+            assert_eq!(crate::strings::from_wide(wide), "0007");
+            assert_eq!((w[0], w[11]), (0xa5, 0xa5));
+
+            fields.write_unaligned(Tm { tm_year: i32::MAX, ..Tm::default() });
+            CALLS.store(0, Ordering::Relaxed);
+            let set = super::super::runtime::_set_thread_local_invalid_parameter_handler;
+            let old = set(invalid as *const () as usize);
+            let bad_a = strftime(narrow, 5, b"%Y\0".as_ptr(), fields);
+            let bad_w = wcsftime(wide, 5, fmt.as_ptr(), fields);
+            let bad_error = errno::get();
+            let too_small = strftime(narrow, 1, b"%H\0".as_ptr(), fields);
+            let range_error = errno::get();
+            set(old);
+            assert_eq!((bad_a, bad_w, too_small), (0, 0, 0));
+            assert_eq!((bad_error, range_error), (EINVAL, ERANGE));
+            assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+            assert_eq!((a[1], w[1], w[2], tm[0], tm[37]), (0, 0, 0, 0x5a, 0x5a));
+        }
+    }
+
+    #[test]
+    fn strftime_snapshot_checks_packed_header_and_overridden_strings() {
+        unsafe {
+            let mut packed = [0u8; 706];
+            packed[0] = 0xec;
+            packed[705] = 0xec;
+            let data = packed.as_mut_ptr().add(1).cast::<LcTimeData>();
+            let picture: Vec<_> = "HH:mm:ss\0".encode_utf16().collect();
+            let field = std::ptr::addr_of_mut!((*data).w_ww_timefmt);
+            field.write_unaligned(picture.as_ptr());
+            let tm = Tm { tm_hour: 3, tm_sec: 1, tm_year: i32::MAX, ..Tm::default() };
+            let fmt = b"%X\0".as_ptr();
+            let mut a = [0xabu8; 11];
+            let buf = a.as_mut_ptr().add(1);
+            assert_eq!(_Strftime(buf, 9, fmt, &tm, data.cast()), 8);
+            assert_eq!(&a, b"\xab03:00:01\0\xab");
+            field.write_unaligned(usize::MAX as *const u16);
+            assert_eq!(_Strftime(buf, 9, fmt, &tm, data.cast()), 0);
+            assert_eq!((errno::get(), a[1]), (errno::EFAULT, 0));
+            let mut w = [0xabu8; 20];
+            let wfmt = [b'%' as u16, b'X' as u16, 0];
+            assert_eq!(_Wcsftime(
+                w.as_mut_ptr().add(1).cast(), 9, wfmt.as_ptr(), &tm, usize::MAX as *mut c_void,
+            ), 0);
+            assert_eq!((errno::get(), w[0], w[1], w[2], w[3]), (errno::EFAULT, 0xab, 0, 0, 0xab));
+            assert_eq!((packed[0], packed[705]), (0xec, 0xec));
         }
     }
 

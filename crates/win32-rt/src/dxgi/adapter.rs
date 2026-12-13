@@ -774,6 +774,16 @@ fn output_owners() -> &'static std::sync::Mutex<std::collections::HashMap<u32, V
     OWNERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Read the same guest ownership state used by IDXGIOutput::TakeOwnership.
+/// KMT callers receive the ownership bit, never an owner's device pointer.
+pub(crate) fn monitor_exclusively_owned(monitor_id: u32) -> bool {
+    output_owners()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&monitor_id)
+        .is_some_and(|entries| entries.iter().any(|&(_, _, exclusive)| exclusive))
+}
+
 fn release_monitor_ownership(monitor_id: u32, owner_id: u64) {
     if let Ok(mut map) = output_owners().lock() {
         if let Some(entries) = map.get_mut(&monitor_id) {

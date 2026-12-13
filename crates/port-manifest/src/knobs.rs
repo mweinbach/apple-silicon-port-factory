@@ -1299,7 +1299,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "coreaudio",
         description: "Audio output backend (coreaudio, null, etc.).",
         affects_aot_key: false,
-        crates: &["port-factory", "win32-rt"],
+        crates: &["port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_AUDIO_CHANNELS",

@@ -5,7 +5,7 @@
 //! CodeWeavers and 2008 Google (Lei Zhang).
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
-use crate::kernel32::sysinfo;
+use crate::kernel32::{memory, sysinfo};
 use crate::types::{err::*, BOOL, FALSE, HANDLE, LPCSTR, LPCWSTR, LPSTR, LPVOID, LPWSTR, TRUE};
 use crate::{advapi32 as reg, heap, ntdll, process, strings, teb, Export, Ptr};
 use std::collections::BTreeMap;
@@ -485,6 +485,9 @@ pub unsafe extern "win64" fn CreateEnvironmentBlock(
     if out.is_null() {
         return fail(ERROR_INVALID_PARAMETER);
     }
+    if !memory::guest_io_accessible(out as usize, std::mem::size_of::<LPVOID>(), true) {
+        return fail(ERROR_NOACCESS);
+    }
     let env = match environment(token, inherit != FALSE) {
         Ok(env) => env,
         Err(error) => return fail(error),
@@ -495,7 +498,10 @@ pub unsafe extern "win64" fn CreateEnvironmentBlock(
         return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
     copy_nonoverlapping(block.as_ptr(), ptr.cast::<u16>(), block.len());
-    out.write_unaligned(ptr);
+    if memory::write_guest_io_bytes(out.cast(), &(ptr as usize).to_le_bytes()).is_err() {
+        heap::free(ptr);
+        return fail(ERROR_NOACCESS);
+    }
     TRUE
 }
 
@@ -510,11 +516,14 @@ unsafe fn copy_z<T: Copy>(dst: *mut T, capacity: u32, text: &[T]) -> BOOL {
     if dst.is_null() || (capacity as usize) < text.len() {
         return fail(ERROR_INSUFFICIENT_BUFFER);
     }
-    copy_nonoverlapping(
-        text.as_ptr().cast::<u8>(),
-        dst.cast::<u8>(),
-        std::mem::size_of_val(text),
-    );
+    // Only byte and UTF-16 buffers constructed in this module reach here.
+    // Copy the complete string including its terminator in one operation.
+    let data = std::slice::from_raw_parts(text.as_ptr().cast(), std::mem::size_of_val(text));
+    if !memory::guest_io_accessible(dst as usize, data.len(), true)
+        || memory::write_guest_io_bytes(dst.cast(), data).is_err()
+    {
+        return fail(ERROR_NOACCESS);
+    }
     TRUE
 }
 
@@ -538,10 +547,12 @@ pub unsafe extern "win64" fn ExpandEnvironmentStringsForUserW(
     if src.is_null() || dst.is_null() {
         return fail(ERROR_INVALID_PARAMETER);
     }
-    let input = strings::read_wide_units_z(src, MAX_CHARS);
-    if input.len() == MAX_CHARS {
-        return fail(ERROR_INSUFFICIENT_BUFFER);
-    }
+    let input = match memory::read_terminated_bytes::<2>(src as usize, MAX_CHARS) {
+        Ok(bytes) => bytes.chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect::<Vec<_>>(),
+        Err(error) => return fail(error),
+    };
     match expand_for_user(token, &input) {
         Ok(text) => copy_z(dst, size, &text),
         Err(error) => fail(error),
@@ -557,10 +568,10 @@ pub unsafe extern "win64" fn ExpandEnvironmentStringsForUserA(
     if src.is_null() || dst.is_null() {
         return fail(ERROR_INVALID_PARAMETER);
     }
-    let input = strings::read_ansi_z(src, MAX_CHARS);
-    if input.len() >= MAX_CHARS {
-        return fail(ERROR_INSUFFICIENT_BUFFER);
-    }
+    let input = match memory::read_terminated_text(src as usize, false, MAX_CHARS) {
+        Ok(input) => input,
+        Err(error) => return fail(error),
+    };
     match expand_for_user(token, &strings::to_wide(&input)) {
         Ok(text) => copy_z(dst, size, String::from_utf16_lossy(&text).as_bytes()),
         Err(error) => fail(error),
@@ -578,6 +589,14 @@ impl Directory {
         if size.is_null() || (!wide && matches!(self, Self::Root) && dst.is_null()) {
             return fail(ERROR_INVALID_PARAMETER);
         }
+        let mut raw = [0u8; 4];
+        if !memory::guest_io_accessible(size as usize, 4, true)
+            || (!dst.is_null()
+                && (!memory::guest_io_accessible(size as usize, 4, false)
+                    || memory::read_guest_io_bytes(size.cast(), &mut raw).is_err()))
+        {
+            return fail(ERROR_NOACCESS);
+        }
         let dirs = Profiles::load(&machine_environment(true));
         let value = match self {
             Self::Root => dirs.root,
@@ -586,19 +605,20 @@ impl Directory {
         };
         // Include the terminator in the required capacity. Old userenv
         // versions can write one past the end on an exact-length buffer.
-        let capacity = if dst.is_null() {
-            0
-        } else {
-            size.read_unaligned()
-        };
+        let capacity = u32::from_le_bytes(raw);
+        let needed = if wide { value.encode_utf16().count() } else { value.len() } + 1;
+        let len = needed * if wide { 2 } else { 1 };
+        if ((capacity as usize) >= needed && !memory::guest_io_accessible(dst as usize, len, true))
+            || memory::write_guest_io_bytes(size.cast(), &(needed as u32).to_le_bytes()).is_err()
+        {
+            return fail(ERROR_NOACCESS);
+        }
         if wide {
             let text = strings::to_wide_z(&value);
-            size.write_unaligned(text.len() as u32);
             copy_z(dst.cast(), capacity, &text)
         } else {
             let mut text = value.into_bytes();
             text.push(0);
-            size.write_unaligned(text.len() as u32);
             copy_z(dst, capacity, &text)
         }
     }
@@ -641,7 +661,11 @@ pub unsafe extern "win64" fn GetProfileType(flags: *mut u32) -> BOOL {
     if !matches!(dir.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]) {
         return fail(ERROR_NOT_SUPPORTED);
     }
-    flags.write_unaligned(0);
+    if !memory::guest_io_accessible(flags as usize, 4, true)
+        || memory::write_guest_io_bytes(flags.cast(), &[0; 4]).is_err()
+    {
+        return fail(ERROR_NOACCESS);
+    }
     TRUE
 }
 
@@ -649,6 +673,7 @@ pub unsafe extern "win64" fn GetProfileType(flags: *mut u32) -> BOOL {
 mod tests {
     use super::*;
     use crate::{handles, strings::to_wide_z};
+    mod buffers;
 
     struct GuestVar(&'static str, Option<String>);
 

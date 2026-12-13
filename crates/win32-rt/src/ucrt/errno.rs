@@ -1,6 +1,7 @@
 //! CRT errno (Windows numbering) and strerror.
 
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
+use std::sync::atomic::{AtomicI32, AtomicPtr};
 
 pub const EPERM: i32 = 1;
 pub const ENOENT: i32 = 2;
@@ -41,6 +42,7 @@ pub const ENOSYS: i32 = 40;
 pub const ENOTEMPTY: i32 = 41;
 pub const EILSEQ: i32 = 42;
 pub const STRUNCATE: i32 = 80;
+pub const EOVERFLOW: i32 = 132;
 
 thread_local! {
     static ERRNO: Cell<i32> = const { Cell::new(0) };
@@ -135,7 +137,28 @@ pub unsafe extern "win64" fn _set_doserrno(v: u32) -> i32 {
     0
 }
 
-pub const MESSAGES: [&str; 44] = [
+// Wine 12.0-rc2 dlls/msvcrt/errno.c, Copyright 2000 Jon Griffiths.
+// LGPL-2.1-or-later. Legacy data imports and the two UCRT accessors share
+// one address per object, including before the first CRT call. Keep guest
+// char** storage and C strings writable, separate from Rust string literals.
+struct ErrorBytes<const N: usize>(UnsafeCell<[u8; N]>);
+unsafe impl<const N: usize> Sync for ErrorBytes<N> {}
+
+macro_rules! error_messages {
+    ($($text:literal),+ $(,)?) => {
+        pub const MESSAGES: [&str; 44] = [$($text),+];
+        static SYS_ERRLIST: [AtomicPtr<u8>; MESSAGES.len()] = [
+            $({
+                static MSG: ErrorBytes<{ $text.len() + 1 }> = ErrorBytes(UnsafeCell::new(
+                    *concat!($text, "\0").as_bytes().first_chunk().unwrap(),
+                ));
+                AtomicPtr::new(MSG.0.get().cast())
+            }),+
+        ];
+    };
+}
+
+error_messages! {
     "No error",
     "Operation not permitted",
     "No such file or directory",
@@ -152,7 +175,7 @@ pub const MESSAGES: [&str; 44] = [
     "Permission denied",
     "Bad address",
     "Unknown error",
-    "Resource device",
+    "Device or resource busy",
     "File exists",
     "Improper link",
     "No such device",
@@ -180,7 +203,11 @@ pub const MESSAGES: [&str; 44] = [
     "Directory not empty",
     "Illegal byte sequence",
     "Unknown error", // __sys_nerr is the index of the catch-all entry.
-];
+}
+
+static SYS_NERR: AtomicI32 = AtomicI32::new((MESSAGES.len() - 1) as i32);
+pub(crate) const DATA_SYS_ERRLIST: crate::Ptr = crate::Ptr(SYS_ERRLIST.as_ptr().cast());
+pub(crate) const DATA_SYS_NERR: crate::Ptr = crate::Ptr(SYS_NERR.as_ptr().cast());
 
 pub fn message(e: i32) -> &'static str {
     if e >= 0 && (e as usize) < MESSAGES.len() {
@@ -190,23 +217,11 @@ pub fn message(e: i32) -> &'static str {
     }
 }
 
-fn errlist() -> &'static [usize; 44] {
-    static L: std::sync::OnceLock<[usize; 44]> = std::sync::OnceLock::new();
-    L.get_or_init(|| {
-        let mut a = [0usize; 44];
-        for (i, m) in MESSAGES.iter().enumerate() {
-            a[i] = crate::strings::leak_ansi_z(m) as usize;
-        }
-        a
-    })
-}
-
 pub unsafe extern "win64" fn __sys_errlist() -> *const *const u8 {
-    errlist().as_ptr() as *const *const u8
+    DATA_SYS_ERRLIST.0.cast()
 }
 pub unsafe extern "win64" fn __sys_nerr() -> *const i32 {
-    static N: i32 = 43;
-    &N
+    DATA_SYS_NERR.0.cast()
 }
 
 // Wine 12.0-rc2 dlls/msvcrt/errno.c, Copyright 2000 Jon Griffiths.
@@ -228,27 +243,63 @@ pub unsafe extern "win64" fn strerror(e: i32) -> *const u8 {
 }
 
 pub unsafe extern "win64" fn strerror_s(buf: *mut u8, n: usize, e: i32) -> i32 {
+    strerror_s_impl(buf, n, e, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn strerror_s_impl(buf: *mut u8, n: usize, e: i32, invalid: fn(&str)) -> i32 {
     if buf.is_null() || n == 0 {
         set(EINVAL);
+        invalid("strerror_s: invalid buffer");
         return EINVAL;
     }
     crate::strings::write_ansi_trunc(message(e), buf, n);
     0
 }
 
-pub unsafe extern "win64" fn _strerror(prefix: *const u8) -> *mut u8 {
-    let mut text = Vec::new();
-    if !prefix.is_null() && *prefix != 0 {
-        text.extend_from_slice(crate::strings::cstr_slice(prefix));
+pub(super) fn error_line(mut text: Vec<u8>) -> Vec<u8> {
+    if !text.is_empty() {
         text.extend_from_slice(b": ");
     }
     text.extend_from_slice(message(get()).as_bytes());
-    text.extend_from_slice(b"\n\0");
+    text.push(b'\n');
+    text
+}
+
+pub unsafe extern "win64" fn _strerror(prefix: *const u8) -> *mut u8 {
+    let mut text = error_line(crate::strings::cstr_slice(prefix).to_vec());
+    text.push(0);
     NARROW_MESSAGE.with(|cell| {
         let mut buf = cell.borrow_mut();
         *buf = text;
         buf.as_mut_ptr()
     })
+}
+
+// Microsoft Learn, _strerror_s and __wcserror_s. Use the current errno,
+// allow a 94-character message and always reserve the terminating NUL.
+const MAX_ERROR_PREFIX: usize = 94;
+
+pub unsafe extern "win64" fn _strerror_s(buf: *mut u8, size: usize, prefix: *const u8) -> i32 {
+    if buf.is_null() || size == 0 {
+        set(EINVAL);
+        super::runtime::invalid_parameter("_strerror_s: invalid buffer");
+        return EINVAL;
+    }
+    let mut bytes = Vec::new();
+    if !prefix.is_null() {
+        for i in 0..MAX_ERROR_PREFIX {
+            let ch = prefix.add(i).read_unaligned();
+            if ch == 0 {
+                break;
+            }
+            bytes.push(ch);
+        }
+    }
+    let text = error_line(bytes);
+    let len = text.len().min(size - 1);
+    std::ptr::copy_nonoverlapping(text.as_ptr(), buf, len);
+    buf.add(len).write_unaligned(0);
+    0
 }
 
 pub unsafe extern "win64" fn _wcserror(e: i32) -> *const u16 {
@@ -276,16 +327,9 @@ pub unsafe extern "win64" fn _wcserror_s(buf: *mut u16, n: usize, e: i32) -> i32
     0
 }
 
-unsafe fn prefixed_error(prefix: *const u16) -> Vec<u16> {
-    let mut text = Vec::new();
-    if !prefix.is_null() && prefix.read_unaligned() != 0 {
-        loop {
-            let unit = prefix.add(text.len()).read_unaligned();
-            if unit == 0 {
-                break;
-            }
-            text.push(unit);
-        }
+unsafe fn prefixed_error(prefix: *const u16, maximum: usize) -> Vec<u16> {
+    let mut text = crate::strings::read_wide_units_z(prefix, maximum);
+    if !text.is_empty() {
         text.extend_from_slice(&[b':' as u16, b' ' as u16]);
     }
     text.extend(message(get()).encode_utf16());
@@ -294,7 +338,7 @@ unsafe fn prefixed_error(prefix: *const u16) -> Vec<u16> {
 }
 
 pub unsafe extern "win64" fn __wcserror(prefix: *const u16) -> *mut u16 {
-    let text = prefixed_error(prefix);
+    let text = prefixed_error(prefix, usize::MAX);
     WIDE_MESSAGE.with(|cell| {
         let mut buf = cell.borrow_mut();
         *buf = text;
@@ -303,15 +347,44 @@ pub unsafe extern "win64" fn __wcserror(prefix: *const u16) -> *mut u16 {
 }
 
 pub unsafe extern "win64" fn __wcserror_s(out: *mut u16, count: usize, prefix: *const u16) -> i32 {
-    if out.is_null() {
+    wcserror_s_modern(out, count, prefix, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn wcserror_s_modern(
+    out: *mut u16,
+    count: usize,
+    prefix: *const u16,
+    invalid: fn(&str),
+) -> i32 {
+    if out.is_null() || count == 0 {
         set(EINVAL);
-        super::runtime::invalid_parameter("__wcserror_s: null output");
+        invalid("__wcserror_s: invalid buffer");
         return EINVAL;
     }
-    let text = prefixed_error(prefix);
+    // Copy the prefix before writing, including when it aliases output.
+    let text = prefixed_error(prefix, MAX_ERROR_PREFIX);
+    let units = (text.len() - 1).min(count - 1);
+    std::ptr::copy_nonoverlapping(text.as_ptr().cast::<u8>(), out.cast::<u8>(), units * 2);
+    out.add(units).write_unaligned(0);
+    0
+}
+
+// Older msvcrt follows Wine's ERANGE path instead of truncating.
+pub(crate) unsafe fn wcserror_s_impl(
+    out: *mut u16,
+    count: usize,
+    prefix: *const u16,
+    invalid: fn(&str),
+) -> i32 {
+    if out.is_null() {
+        set(EINVAL);
+        invalid("__wcserror_s: null output");
+        return EINVAL;
+    }
+    let text = prefixed_error(prefix, count);
     if text.len() > count {
         set(ERANGE);
-        super::runtime::invalid_parameter("__wcserror_s: output too small");
+        invalid("__wcserror_s: output too small");
         return ERANGE;
     }
     std::ptr::copy_nonoverlapping(text.as_ptr().cast::<u8>(), out.cast::<u8>(), text.len() * 2);
@@ -321,6 +394,117 @@ pub unsafe extern "win64" fn __wcserror_s(out: *mut u16, count: usize, prefix: *
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_error_data_and_accessors_share_every_slot() {
+        unsafe {
+            assert_eq!(message(EBUSY), "Device or resource busy");
+            assert_eq!(DATA_SYS_NERR.0.cast::<i32>(), __sys_nerr());
+            assert_eq!(DATA_SYS_ERRLIST.0.cast::<*const u8>(), __sys_errlist());
+            assert_eq!(__sys_nerr().read_unaligned() as usize, MESSAGES.len() - 1);
+            for (i, expected) in MESSAGES.iter().enumerate() {
+                let text = __sys_errlist().add(i).read_unaligned();
+                assert_eq!(crate::strings::cstr_slice(text), expected.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn secure_prefixed_message_uses_errno_and_truncates_with_nul() {
+        use crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler as set_handler;
+        unsafe extern "win64" fn ignore(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {}
+        unsafe {
+            let render: unsafe extern "win64" fn(*mut u8, usize, *const u8) -> i32 =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "_strerror_s").unwrap());
+            let mut bytes = [0xccu8; 128];
+            let buf = bytes.as_mut_ptr().add(1);
+            set(ENOENT);
+            let expected = b"\xff: No such file or directory\n\0";
+            assert_eq!(render(buf, expected.len(), b"\xff\0".as_ptr()), 0);
+            assert_eq!(&bytes[1..1 + expected.len()], expected);
+            assert_eq!((bytes[0], bytes[1 + expected.len()]), (0xcc, 0xcc));
+            assert_eq!(render(buf, 6, std::ptr::null()), 0);
+            assert_eq!(&bytes[1..7], b"No su\0");
+            assert_eq!(render(buf, 1, std::ptr::null()), 0);
+            assert_eq!(bytes[1], 0);
+            assert_eq!(get(), ENOENT);
+            let mut long = [b'x'; 101];
+            long[100] = 0;
+            set(EIO);
+            assert_eq!(render(buf, 126, long.as_ptr()), 0);
+            assert_eq!(&bytes[1..95], &long[..94]);
+            assert_eq!(crate::strings::cstr_slice(buf.add(94)), b": Input/output error\n");
+            let old = set_handler(ignore as *const () as usize);
+            let zero = render(buf, 0, std::ptr::null());
+            let null = render(std::ptr::null_mut(), 1, std::ptr::null());
+            set_handler(old);
+            assert_eq!((zero, null, get(), bytes[1]), (EINVAL, EINVAL, EINVAL, b'x'));
+        }
+    }
+
+    #[test]
+    fn modern_secure_errors_bound_prefixes_and_terminate_in_utf16_units() {
+        use crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler as set_handler;
+        unsafe extern "win64" fn ignore(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {}
+        unsafe {
+            let saved = get();
+            let mut raw = [0xccu8; 258];
+            let dst = raw.as_mut_ptr().add(1).cast::<u16>();
+            let mut long = [0x03a9u16; 4097];
+            long[4096] = 0;
+            set(EIO);
+            assert_eq!(__wcserror_s(dst, 128, long.as_ptr()), 0);
+            let expected = format!("{}: Input/output error\n", "Ω".repeat(94));
+            assert_eq!(crate::strings::from_wide(dst), expected);
+            assert_eq!((raw[0], raw[257]), (0xcc, 0xcc));
+            assert_eq!(get(), EIO);
+
+            // Counts are WCHAR units. A short output can end after the
+            // high surrogate. Never consume the caller's extra slot.
+            let pair = [0xd83du16, 0xde00, 0];
+            raw.fill(0xcc);
+            assert_eq!(__wcserror_s(dst, 2, pair.as_ptr()), 0);
+            assert_eq!(&raw[..6], &[0xcc, 0x3d, 0xd8, 0, 0, 0xcc]);
+            dst.cast::<[u16; 3]>().write_unaligned(pair);
+            assert_eq!(__wcserror_s(dst, 128, dst), 0);
+            assert_eq!(crate::strings::from_wide(dst), "😀: Input/output error\n");
+            assert_eq!(__wcserror_s(dst, 1, std::ptr::null()), 0);
+            assert_eq!(dst.read_unaligned(), 0);
+            let before = raw;
+            let old = set_handler(ignore as *const () as usize);
+            let zero = __wcserror_s(dst, 0, std::ptr::null());
+            let null = __wcserror_s(std::ptr::null_mut(), 1, std::ptr::null());
+            let narrow = strerror_s(raw.as_mut_ptr(), 0, EIO);
+            let narrow_null = strerror_s(std::ptr::null_mut(), 2, EIO);
+            set_handler(old);
+            assert_eq!([zero, null, narrow, narrow_null, get()], [EINVAL; 5]);
+            assert_eq!(raw, before);
+            set(saved);
+        }
+    }
+
+    #[test]
+    fn prefixed_wide_errors_report_through_the_calling_crt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn report(_: &str) {
+            assert!(matches!(get(), EINVAL | ERANGE));
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe {
+            let saved = get();
+            CALLS.store(0, Ordering::Relaxed);
+            let mut bytes = [0xa5u8; 5];
+            let dst = bytes.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(wcserror_s_impl(std::ptr::null_mut(), 5, std::ptr::null(), report), EINVAL);
+            assert_eq!(wcserror_s_impl(dst, 2, std::ptr::null(), report), ERANGE);
+            assert_eq!(wcserror_s_modern(dst, 0, std::ptr::null(), report), EINVAL);
+            assert_eq!(strerror_s_impl(std::ptr::null_mut(), 1, EIO, report), EINVAL);
+            assert_eq!(CALLS.load(Ordering::Relaxed), 4);
+            assert_eq!(bytes, [0xa5; 5]);
+            set(saved);
+        }
+    }
 
     #[test]
     fn error_prefix_preserves_odd_pointers_and_current_errno() {

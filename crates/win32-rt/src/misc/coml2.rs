@@ -1044,7 +1044,10 @@ fn execute_flush(backing: StorageBacking, bytes: Option<Vec<u8>>) -> HRESULT {
         StorageBacking::LockBytes(lb_ref) => {
             let lb = lb_ref.as_ptr();
             if lb.is_null() {
-                return S_OK;
+                return STG_E_INVALIDPOINTER;
+            }
+            if bytes.len() > u32::MAX as usize {
+                return STG_E_MEDIUMFULL;
             }
             unsafe {
                 let mut written = 0u32;
@@ -1058,10 +1061,17 @@ fn execute_flush(backing: StorageBacking, bytes: Option<Vec<u8>>) -> HRESULT {
                 if hr < 0 {
                     return hr;
                 }
-                let _ = com_call_slot_raw(lb, 6, &[bytes.len() as u64]); // SetSize
-                let _ = com_call_slot(lb, 5, 0, 0, 0); // Flush
+                // Do not truncate the previous file after a partial write.
+                // A successful Commit requires all three backing operations.
+                if written as usize != bytes.len() {
+                    return STG_E_WRITEFAULT;
+                }
+                let hr = com_call_slot(lb, 6, bytes.len() as u64, 0, 0); // SetSize
+                if hr < 0 {
+                    return hr;
+                }
+                com_call_slot(lb, 5, 0, 0, 0) // Flush
             }
-            S_OK
         }
     }
 }
@@ -1166,7 +1176,10 @@ unsafe extern "win64" fn stg_stm_write(
         }
         entry.mtime = now_filetime();
     }
-    let _ = flush_root(&inner.root);
+    let hr = flush_root(&inner.root);
+    if hr < 0 {
+        return hr;
+    }
     if !pcb_written.is_null() {
         std::ptr::write_unaligned(pcb_written, cb);
     }
@@ -2208,12 +2221,18 @@ unsafe extern "win64" fn stg_create_stream(
             },
         );
     }
-    let _ = flush_root(&inner.root);
+    // A backing callback may release its last IStorage reference.
+    let root = Arc::clone(&inner.root);
+    let storage_path = inner.path.clone();
+    let hr = flush_root(&root);
+    if hr < 0 {
+        return hr;
+    }
     let stm = ComObj::new(
         stg_stream_vtbl(),
         StorageStreamInner {
-            root: Arc::clone(&inner.root),
-            storage_path: inner.path.clone(),
+            root,
+            storage_path,
             stream_name: name,
             pos: Mutex::new(0),
             grf_mode,
@@ -2306,13 +2325,17 @@ unsafe extern "win64" fn stg_create_storage(
         }
         node.substorages.insert(name.clone(), StorageNode::new());
     }
-    let _ = flush_root(&inner.root);
+    let root = Arc::clone(&inner.root);
     let mut sub_path = inner.path.clone();
+    let hr = flush_root(&root);
+    if hr < 0 {
+        return hr;
+    }
     sub_path.push(name.clone());
     let sub = ComObj::new(
         storage_vtbl(),
         StorageInner {
-            root: Arc::clone(&inner.root),
+            root,
             path: sub_path,
             display_name: name,
             grf_mode,
@@ -3574,6 +3597,104 @@ mod tests {
             assert_eq!(FmtIdToPropStgName(std::ptr::null(), buf.as_mut_ptr()), E_INVALIDARG);
             assert_eq!(PropStgNameToFmtId(std::ptr::null(), &mut decoded), STG_E_INVALIDNAME);
             assert_eq!(PropStgNameToFmtId(buf.as_ptr(), std::ptr::null_mut()), E_INVALIDARG);
+        }
+    }
+
+    #[test]
+    fn failed_lockbytes_operations_prevent_publication_and_stop_the_flush() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct Probe {
+            fault: AtomicU32,
+            calls: AtomicU32,
+        }
+        type This = *mut ComObj<Probe>;
+
+        unsafe extern "win64" fn write(
+            this: This,
+            _offset: u64,
+            _bytes: *const u8,
+            len: u32,
+            done: *mut u32,
+        ) -> HRESULT {
+            let p = ComObj::inner(this);
+            p.calls.fetch_or(1, Ordering::SeqCst);
+            let fault = p.fault.load(Ordering::SeqCst);
+            done.write_unaligned(if fault == 1 { len.saturating_sub(1) } else { len });
+            if fault == 0 { STG_E_ACCESSDENIED } else { S_OK }
+        }
+        unsafe extern "win64" fn resize(this: This, _len: u64) -> HRESULT {
+            let p = ComObj::inner(this);
+            p.calls.fetch_or(2, Ordering::SeqCst);
+            if p.fault.load(Ordering::SeqCst) == 2 { STG_E_MEDIUMFULL } else { S_OK }
+        }
+        unsafe extern "win64" fn flush(this: This) -> HRESULT {
+            let p = ComObj::inner(this);
+            p.calls.fetch_or(4, Ordering::SeqCst);
+            if p.fault.load(Ordering::SeqCst) == 3 { E_FAIL } else { S_OK }
+        }
+        static TABLE: OnceLock<[usize; 10]> = OnceLock::new();
+        let table = register_vtable_once(&TABLE, || [
+            0,
+            com_add_ref::<Probe> as *const () as usize,
+            com_release::<Probe> as *const () as usize,
+            0,
+            write as *const () as usize,
+            flush as *const () as usize,
+            resize as *const () as usize,
+            0, 0, 0,
+        ]);
+        unsafe {
+            for (fault, hr, calls) in [
+                (0, STG_E_ACCESSDENIED, 1),
+                (1, STG_E_WRITEFAULT, 1),
+                (2, STG_E_MEDIUMFULL, 3),
+                (3, E_FAIL, 7),
+                (4, S_OK, 7),
+            ] {
+                let probe = ComObj::new(table, Probe {
+                    fault: AtomicU32::new(fault),
+                    calls: AtomicU32::new(0),
+                });
+                let mut out = 1usize as *mut c_void;
+                let mode = STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
+                assert_eq!(StgCreateDocfileOnILockBytes(probe.cast(), mode, 0, &mut out), hr);
+                assert_eq!(ComObj::inner(probe).calls.load(Ordering::SeqCst), calls);
+                if hr < 0 {
+                    assert!(out.is_null());
+                } else {
+                    assert!(!out.is_null());
+                    let p = ComObj::inner(probe);
+                    let doc = out.cast::<ComObj<StorageInner>>();
+                    let name = to_wide_z("First");
+                    let mut child = std::ptr::null_mut();
+                    p.fault.store(1, Ordering::SeqCst);
+                    assert_eq!(
+                        stg_create_stream(doc, name.as_ptr(), mode, 0, 0, &mut child),
+                        STG_E_WRITEFAULT,
+                    );
+                    assert!(child.is_null());
+                    p.fault.store(2, Ordering::SeqCst);
+                    let second = to_wide_z("Second");
+                    assert_eq!(
+                        stg_create_storage(doc, second.as_ptr(), mode, 0, 0, &mut child),
+                        STG_E_MEDIUMFULL,
+                    );
+                    assert!(child.is_null());
+                    p.fault.store(4, Ordering::SeqCst);
+                    assert_eq!(stg_create_stream(doc, name.as_ptr(), mode, 0, 0, &mut child), S_OK);
+                    let mut written = 9;
+                    p.fault.store(3, Ordering::SeqCst);
+                    assert_eq!(stg_stm_write(child.cast(), b"x".as_ptr(), 1, &mut written), E_FAIL);
+                    assert_eq!(written, 0);
+                    assert_eq!(stg_commit(doc, 0), E_FAIL);
+                    p.fault.store(4, Ordering::SeqCst);
+                    assert_eq!(stg_commit(doc, 0), S_OK);
+                    com_call_release(child);
+                    com_call_release(out);
+                }
+                assert_eq!(com_release(probe), 0);
+            }
         }
     }
 

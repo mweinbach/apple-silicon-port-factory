@@ -46,8 +46,7 @@ fn parse(input: &[u16], need_feature: bool) -> Result<Descriptor, u32> {
     let tail = &input[GUID_CHARS..];
     let split = tail
         .iter()
-        .position(|&c| c == b'>' as u16)
-        .or_else(|| tail.iter().position(|&c| c == b'<' as u16))
+        .position(|&c| c == b'>' as u16 || c == b'<' as u16)
         .filter(|&n| n <= MAX_FEATURE)
         .ok_or(ERROR_INVALID_PARAMETER)?;
     let mut used = GUID_CHARS + split + 1;
@@ -63,6 +62,9 @@ fn parse(input: &[u16], need_feature: bool) -> Result<Descriptor, u32> {
         // existing product registration. An unknown product cannot supply it.
         let (feature, _) =
             registration::feature(&product, 0).map_err(|_| ERROR_INVALID_PARAMETER)?;
+        if feature.encode_utf16().count() > MAX_FEATURE {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
         feature.encode_utf16().collect()
     } else {
         tail[..split].to_vec()
@@ -73,6 +75,12 @@ fn parse(input: &[u16], need_feature: bool) -> Result<Descriptor, u32> {
         component,
         used: used as u32,
     })
+}
+
+pub(super) fn advertised_target(input: &[u16]) -> Result<(String, String, String, u32), u32> {
+    let target = parse(input, true)?;
+    let feature = String::from_utf16(&target.feature).map_err(|_| ERROR_INVALID_PARAMETER)?;
+    Ok((target.product, feature, target.component, target.used))
 }
 
 impl Descriptor {
@@ -230,11 +238,9 @@ fn read_shortcut(path: &str, need_feature: bool) -> Result<Descriptor, u32> {
     if path.is_empty() {
         return Err(ERROR_FUNCTION_FAILED);
     }
-    let host = crate::path::to_host(path).ok_or(ERROR_FUNCTION_FAILED)?;
-    if !host.is_file() {
-        return Err(ERROR_FUNCTION_FAILED);
-    }
-    let file = std::fs::File::open(host).map_err(|_| ERROR_FUNCTION_FAILED)?;
+    let file = storage::Location::open(path, false)
+        .and_then(|location| location.read_file())
+        .ok_or(ERROR_FUNCTION_FAILED)?;
     let text = shortcut_descriptor(file).ok_or(ERROR_FUNCTION_FAILED)?;
     parse(&text, need_feature)
 }
@@ -262,6 +268,9 @@ pub unsafe extern "win64" fn MsiGetShortcutTargetA(
         Err(e) => e,
     }
 }
+
+#[cfg(test)]
+pub(super) use self::tests::advertised_shortcut_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -356,6 +365,10 @@ mod tests {
             assert_eq!(code[0], 0);
             assert_eq!(used.read_unaligned(), 24);
         }
+    }
+
+    pub(in crate::misc::msi) fn advertised_shortcut_fixture() -> (Vec<u8>, [&'static str; 3]) {
+        (link_fixture(), [PRODUCT, "Core", COMPONENT])
     }
 
     fn link_fixture() -> Vec<u8> {

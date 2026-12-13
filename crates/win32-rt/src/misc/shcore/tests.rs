@@ -76,6 +76,72 @@ fn shell_stream_helpers_check_counts_and_unaligned_stat_output() {
 }
 
 #[test]
+fn shell_stream_copy_tracks_both_cursors_and_requires_an_exact_transfer() {
+    use super::super::shlwapi::SHCreateMemStream;
+
+    let entry: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) -> HRESULT = IStream_Copy;
+    assert_eq!(
+        crate::lookup("shcore", "IStream_Copy"),
+        Some(entry as *const ())
+    );
+    unsafe {
+        let body: Vec<_> = (0..65551).map(|i| (i % 239) as u8).collect();
+        let src = SHCreateMemStream(body.as_ptr(), body.len() as u32);
+        let dst = SHCreateMemStream(null(), 0);
+        assert!(!src.is_null() && !dst.is_null());
+        assert_eq!(entry(null_mut(), dst, 3), E_POINTER);
+        assert_eq!(entry(src, null_mut(), 3), E_POINTER);
+        assert_eq!(entry(src, 1usize as *mut c_void, 3), E_POINTER);
+        let mut first = 0u8;
+        assert_eq!(IStream_Read(src, (&mut first as *mut u8).cast(), 1), S_OK);
+        assert_eq!(first, body[0]);
+        assert_eq!(IStream_Write(dst, b"x".as_ptr().cast(), 1), S_OK);
+        assert_eq!(entry(src, dst, 0), S_OK);
+        assert_eq!(entry(src, dst, 65541), S_OK);
+        assert_eq!(entry(src, dst, 20), E_FAIL);
+        let mut size = 0;
+        assert_eq!(IStream_Size(dst, &mut size), S_OK);
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(IStream_Reset(dst), S_OK);
+        let mut copied = vec![0xffu8; body.len() + 2];
+        assert_eq!(
+            IStream_Read(dst, copied.as_mut_ptr().add(1).cast(), body.len() as u32),
+            S_OK
+        );
+        assert_eq!((copied[0], copied[1], copied[body.len() + 1]), (0xff, b'x', 0xff));
+        assert_eq!(&copied[2..=body.len()], &body[1..]);
+        assert_eq!(com_call_release(dst), 0);
+        assert_eq!(com_call_release(src), 0);
+    }
+}
+
+#[test]
+fn shell_stream_copy_preserves_write_failure_and_rejects_short_success() {
+    const FULL: HRESULT = 0x8003_0070u32 as i32; // STG_E_MEDIUMFULL
+    unsafe extern "win64" fn write(
+        _this: *mut c_void,
+        _data: *const c_void,
+        count: u32,
+        done: *mut u32,
+    ) -> HRESULT {
+        done.write_unaligned(count.saturating_sub(1));
+        if count == 2 { FULL } else { S_OK }
+    }
+    unsafe {
+        let src = super::super::shlwapi::SHCreateMemStream(b"data!".as_ptr(), 5);
+        let table = crate::com::register_vtable([0, 0, 0, 0, write as *const () as usize]);
+        let mut storage = [0xccu8; 10];
+        let iface = storage.as_mut_ptr().add(1).cast::<*const usize>();
+        iface.write_unaligned(table.as_ptr());
+        assert_eq!(IStream_Copy(src, iface.cast(), 2), FULL);
+        assert_eq!(IStream_Reset(src), S_OK);
+        assert_eq!(IStream_Copy(src, iface.cast(), 5), E_FAIL);
+        assert_eq!((storage[0], storage[9]), (0xcc, 0xcc));
+        assert_eq!(com_call_release(src), 0);
+    }
+}
+
+#[test]
 fn references_keep_external_count_and_borrowed_setter_semantics() {
     unsafe {
         let mut count_storage = [0xafu8; 6];

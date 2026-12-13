@@ -128,6 +128,15 @@ pub(super) fn ansi_prefix(src: &[u8], limit: usize) -> Option<(Vec<u8>, bool)> {
 // Different overlapping offsets must not multiply the work beyond the input
 // payload. Sizing queries count UTF-8 bytes without materializing the output.
 fn convert_list(source: &[u8], wide: bool, capacity: u32) -> Option<(u32, Vec<u8>)> {
+    convert_provider_list(source, true, wide, capacity)
+}
+
+pub(super) fn convert_provider_list(
+    source: &[u8],
+    from_wide: bool,
+    wide: bool,
+    capacity: u32,
+) -> Option<(u32, Vec<u8>)> {
     let list = sized(source, LIST_HEADER)?;
     let count = le_u32(list, 8)? as usize;
     let prefix = LIST_HEADER.checked_add(count.checked_mul(4)?)?;
@@ -135,59 +144,74 @@ fn convert_list(source: &[u8], wide: bool, capacity: u32) -> Option<(u32, Vec<u8
         return None;
     }
     let emit = capacity != 0;
-    let mut size = if wide { list.len() } else { prefix };
+    let convert = from_wide != wide;
+    let mut size = if convert { prefix } else { list.len() };
     if emit && size > capacity as usize {
         return None;
     }
     let mut output = Vec::new();
-    if emit && !wide {
+    if emit && convert {
         output.try_reserve_exact(prefix).ok()?;
         output.extend_from_slice(&list[..prefix]);
     }
     let mut offsets = HashMap::new();
-    let mut remaining = (list.len() - prefix) / 2;
+    let mut remaining = list.len() - prefix;
     for i in 0..count {
         let slot = LIST_HEADER + i * 4;
         let offset = le_u32(list, slot)? as usize;
-        if offset < prefix {
-            return None;
-        }
+        if offset < prefix { return None; }
         let dest = if let Some(&existing) = offsets.get(&offset) {
             existing
         } else {
-            let text = list.get(offset..)?;
-            let units = wide_units(text).take(remaining).position(|u| u == 0)?;
-            remaining -= units + 1;
+            let raw = list.get(offset..)?;
+            let (text, terminator) = if from_wide {
+                let units = wide_units(raw).take(remaining / 2).position(|u| u == 0)?;
+                (&raw[..2 * units], 2)
+            } else {
+                let bytes = raw.iter().take(remaining).position(|&b| b == 0)?;
+                (&raw[..bytes], 1)
+            };
+            remaining -= text.len() + terminator;
             let dest = u32::try_from(size).ok()?;
-            if !wide {
-                let text = &text[..units * 2];
-                let bytes = ansi_size(text)?.checked_add(1)?;
+            if convert {
+                let narrow = if from_wide { "" } else { std::str::from_utf8(text).ok()? };
+                let bytes = if wide {
+                    narrow.encode_utf16().count().checked_add(1)?.checked_mul(2)?
+                } else {
+                    ansi_size(text)?.checked_add(1)?
+                };
                 size = size.checked_add(bytes)?;
                 if size > u32::MAX as usize || (emit && size > capacity as usize) {
                     return None;
                 }
                 if emit {
                     output.try_reserve(bytes).ok()?;
-                    for ch in chars(text) {
-                        output.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                    if wide {
+                        for value in narrow.encode_utf16().chain(std::iter::once(0)) {
+                            output.extend_from_slice(&value.to_le_bytes());
+                        }
+                    } else {
+                        for ch in chars(text) {
+                            output.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                        }
+                        output.push(0);
                     }
-                    output.push(0);
                 }
             }
             offsets.try_reserve(1).ok()?;
             offsets.insert(offset, dest);
             dest
         };
-        if emit && !wide {
+        if emit && convert {
             output[slot..slot + 4].copy_from_slice(&dest.to_le_bytes());
         }
     }
     if emit {
-        if wide {
+        if convert {
+            output[..4].copy_from_slice(&(size as u32).to_le_bytes());
+        } else {
             output.try_reserve_exact(size).ok()?;
             output.extend_from_slice(list);
-        } else {
-            output[..4].copy_from_slice(&(size as u32).to_le_bytes());
         }
     }
     Some((size as u32, output))

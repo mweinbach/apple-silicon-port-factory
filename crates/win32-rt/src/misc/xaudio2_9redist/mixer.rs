@@ -37,6 +37,12 @@ pub(super) const IID_IXAUDIO2: GUID = GUID::new(
     0x4EC3,
     [0xBE, 0x45, 0x1B, 0x2A, 0x3F, 0xE7, 0x21, 0x0D],
 );
+pub(super) const IID_IXAUDIO2_8: GUID = GUID::new(
+    0x60D8_DAC8,
+    0x5AA1,
+    0x4E8E,
+    [0xB5, 0x97, 0x2F, 0x5E, 0x28, 0x83, 0xD4, 0x84],
+);
 pub(super) const IID_IXAUDIO2_7: GUID = GUID::new(
     0x8BCF_1F58,
     0x9FE7,
@@ -1027,6 +1033,7 @@ pub(super) struct SourceVoice(pub(super) VoiceHeader);
 pub struct XAudio2Engine {
     pub vtbl: *const [crate::Ptr; 13],
     pub(super) refs: AtomicU32,
+    pub(super) version: super::EngineVersion,
     pub(super) core: Arc<EngineCore>,
 }
 

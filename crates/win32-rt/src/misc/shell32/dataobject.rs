@@ -109,7 +109,7 @@ unsafe fn cida_pointers(view: &GlobalView) -> Result<Vec<*const u8>, HRESULT> {
     Ok(pointers)
 }
 
-unsafe fn with_cida(
+pub(super) unsafe fn with_cida(
     object: *mut c_void,
     f: impl FnOnce(*const u8, &[*const u8]) -> HRESULT,
 ) -> HRESULT {
