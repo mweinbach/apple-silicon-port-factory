@@ -1,5 +1,7 @@
 use super::*;
 
+mod cells;
+
 const BASE: Passes = Passes {
     cube_centers: true,
     cube_weights: true,
@@ -56,6 +58,13 @@ fn only_the_complete_fixed_compute_path_can_request_unit_taps() {
                         // An outlined helper cannot upgrade either selection.
                         assert_eq!(ordinary, local);
                         assert_eq!(ordinary, owners);
+                        assert_eq!(
+                            ordinary,
+                            tr(Passes {
+                                cube_cell_reads: true,
+                                ..RUN
+                            })
+                        );
                         continue;
                     }
                     assert_eq!(ordinary.access, local.access);
@@ -274,6 +283,24 @@ fn compile_unit_cube_controls_for_each_supported_target() {
     for passes in [
         SOLO,
         RUN,
+        Passes {
+            cube_cell_reads: true,
+            ..SOLO
+        },
+        Passes {
+            cube_cell_reads: true,
+            cube_row_reads: true,
+            ..SOLO
+        },
+        Passes {
+            cube_cell_reads: true,
+            ..RUN
+        },
+        Passes {
+            cube_cell_reads: true,
+            cube_row_reads: true,
+            ..RUN
+        },
         Passes {
             cube_row_reads: true,
             ..RUN

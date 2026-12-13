@@ -297,6 +297,8 @@ pub struct Passes {
     pub cube_unit_solo: bool,
     /// Service those requests on six active lanes at a common mip.
     pub cube_unit_run6: bool,
+    /// Share non-unit cube taps across live lanes with identical mip, face and cell.
+    pub cube_cell_reads: bool,
     /// Specialize compact mip limits from the live compute sampler and view.
     pub live_sampler: bool,
     /// Split signed planar accumulation into two words on compute filters.
@@ -475,6 +477,7 @@ impl Passes {
         cube_row_reads: false,
         cube_unit_solo: false,
         cube_unit_run6: false,
+        cube_cell_reads: false,
         live_sampler: false,
         plane_words: false,
         fixed_axis: false,
@@ -635,6 +638,7 @@ impl Default for Passes {
             cube_row_reads: cfg!(feature = "experimental-cube-row-reads"),
             cube_unit_solo: cfg!(feature = "experimental-cube-unit-solo"),
             cube_unit_run6: cfg!(feature = "experimental-cube-unit-run6"),
+            cube_cell_reads: cfg!(feature = "experimental-cube-cell-reads"),
             live_sampler: cfg!(feature = "experimental-live-sampler"),
             plane_words: cfg!(feature = "experimental-plane-words"),
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),

@@ -1,4 +1,5 @@
-//! A unit cube face has one texel. Share only requests to the same
+//! A unit face has one texel. At larger mips, match the whole signed
+//! cell before sharing taps. Share only requests to the same
 //! dispatch-uniform table entry at the actual, already selected mip.
 //! Keep all checked binding, sampler and control-flow operations in place.
 use super::{Binding, FixedLevel, Kind, Plan, Shader};
@@ -21,6 +22,7 @@ struct Site {
 pub(in crate::native_dxil) struct UnitCube {
     sites: Vec<Site>,
     run6: bool,
+    cells: bool,
 }
 
 // Only ordinary operations with no subgroup, shared memory, derivative,
@@ -169,11 +171,32 @@ impl UnitCube {
                 ));
             }
         }
-        Self { sites, run6 }
+        Self {
+            sites,
+            run6,
+            cells: false,
+        }
+    }
+
+    pub(in crate::native_dxil) fn enable_cells(
+        &mut self,
+        ir: &Shader,
+        changes: &mut Vec<Optimization>,
+    ) {
+        // Use exactly the same fixed-table, inline, terminal sites.
+        // A missing proof must leave the ordinary program unchanged.
+        self.cells = !self.sites.is_empty();
+        for site in &self.sites {
+            changes.push(Optimization::inst(
+                "cube_cell_reads",
+                &ir.blocks[site.block].code[site.instruction],
+                "share positive packed cube taps at an identical mip, face and signed cell",
+            ));
+        }
     }
 
     pub(in crate::native_dxil) fn verify(&self, ir: &Shader, plan: &Plan) -> Result<()> {
-        if self.sites.is_empty() && !self.run6 {
+        if self.sites.is_empty() && !self.lanes() {
             return Ok(());
         }
         if Self::proof(ir, plan).as_ref() != Some(&self.sites) {
@@ -186,11 +209,15 @@ impl UnitCube {
         self.run6
     }
 
+    pub(in crate::native_dxil) fn lanes(&self) -> bool {
+        self.run6() || self.cells
+    }
+
     pub(super) fn parameters(&self, ir: &Shader) -> &'static str {
         match wave::parameters(ir) {
             // Some kernels have no guest wave instructions. Use the
             // physical builtins, never a flattened threadgroup index.
-            "" if self.run6 => ", uint pf_lane [[thread_index_in_simdgroup]], uint pf_width [[threads_per_simdgroup]]",
+            "" if self.lanes() => ", uint pf_lane [[thread_index_in_simdgroup]], uint pf_width [[threads_per_simdgroup]]",
             existing => existing,
         }
     }
@@ -199,23 +226,25 @@ impl UnitCube {
         if self.sites.is_empty() {
             return None;
         }
-        Some(match (rows, self.run6) {
-            (false, false) => include_str!(concat!(
-                env!("OUT_DIR"),
-                "/cube_centers_weighted_shared_unit.metal"
-            )),
-            (false, true) => include_str!(concat!(
-                env!("OUT_DIR"),
-                "/cube_centers_weighted_shared_unit_run6.metal"
-            )),
-            (true, false) => include_str!(concat!(
-                env!("OUT_DIR"),
-                "/cube_centers_weighted_shared_rows_unit.metal"
-            )),
-            (true, true) => include_str!(concat!(
-                env!("OUT_DIR"),
-                "/cube_centers_weighted_shared_rows_unit_run6.metal"
-            )),
+        macro_rules! variant {
+            ($suffix:literal) => {
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/cube_centers_weighted_shared",
+                    $suffix,
+                    ".metal"
+                ))
+            };
+        }
+        Some(match (rows, self.run6, self.cells) {
+            (false, false, false) => variant!("_unit"),
+            (false, true, false) => variant!("_unit_run6"),
+            (true, false, false) => variant!("_rows_unit"),
+            (true, true, false) => variant!("_rows_unit_run6"),
+            (false, false, true) => variant!("_unit_cells"),
+            (false, true, true) => variant!("_unit_run6_cells"),
+            (true, false, true) => variant!("_rows_unit_cells"),
+            (true, true, true) => variant!("_rows_unit_run6_cells"),
         })
     }
 }

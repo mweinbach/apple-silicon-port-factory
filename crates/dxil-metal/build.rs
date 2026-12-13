@@ -85,6 +85,16 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
                         text.push_str(include_str!("src/native_dxil/texture/ellipse.metal"));
                     }
                 }
+                "#if defined(PF_CUBE_RUN6) || defined(PF_CUBE_CELLS)" if name == "cube_centers" => {
+                    let active = variants.iter().enumerate().any(|(i, &(key, _))| {
+                        matches!(key, "PF_CUBE_RUN6" | "PF_CUBE_CELLS") && enabled(i)
+                    });
+                    selected.push(Branch {
+                        active,
+                        seen_else: false,
+                        target_check: false,
+                    });
+                }
                 // The range-independent volume reduction never needs
                 // extrema unless it shares them with the FMA guard.
                 "#if !defined(PF_VOLUME_PLANES) || defined(PF_VOLUME_FMA)"
@@ -139,6 +149,7 @@ fn main() {
             ("PF_CUBE_ROW_READS", "_rows"),
             ("PF_CUBE_UNIT", "_unit"),
             ("PF_CUBE_RUN6", "_run6"),
+            ("PF_CUBE_CELLS", "_cells"),
         ],
     );
     filter_headers(

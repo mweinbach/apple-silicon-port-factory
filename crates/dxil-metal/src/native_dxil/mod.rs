@@ -709,6 +709,9 @@ fn plan_emission(
     }
     if stage == ShaderStage::Compute && passes.cube_unit_solo && plan.shared_cube_taps {
         plan.unit_cube = emit::UnitCube::derive(ir, plan, passes.cube_unit_run6, optimizations);
+        if passes.cube_cell_reads {
+            plan.unit_cube.enable_cells(ir, optimizations);
+        }
     }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.shared_sample_guards {
         plan.sample_guards = texture::SampleGuards::derive(ir, plan, &passes, optimizations);

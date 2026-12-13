@@ -24,7 +24,7 @@ inline bool pf_center_supported(ulong meta, bool linear, uint side) {
 template<class Sum>
 inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
 #if defined(PF_SHARED_CUBE_TAPS)
-#if defined(PF_CUBE_RUN6)
+#if defined(PF_CUBE_RUN6) || defined(PF_CUBE_CELLS)
                                uint face, float2 uv, int side, bool linear, bool use_centers, bool packed_rgb,
                                uint pf_lane, uint pf_width) {
 #else
@@ -66,6 +66,43 @@ inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
 
     float4 first;
     float4 taps_x, taps_y, taps_xy;
+#if defined(PF_CUBE_CELLS)
+    uint pf_owner = pf_lane;
+    bool pf_share = (pf_width == 32u) & packed_rgb & use_centers &
+                    (side > 1) & (m < 128u) & (product != 0u);
+    if (pf_share) {
+        // Offset the signed cell by one. Each axis needs eleven
+        // bits, including the low and high seam regions.
+        uint2 pf_cell = (as_type<uint2>(q) + 256u) >> 8u;
+        uint pf_key = (m << 25u) | (face << 22u) | (pf_cell.y << 11u) | pf_cell.x;
+        // First partition by cell parity. The ballots reduce the
+        // number of intervening lanes. They never establish equality.
+        uint pf_live = uint(ulong(simd_active_threads_mask()));
+        uint pf_peers = pf_live;
+        bool pf_part0 = (pf_key & (1u << 0u)) != 0u;
+        uint pf_vote0 = uint(ulong(simd_ballot(pf_part0)));
+        pf_peers &= pf_part0 ? pf_vote0 : ~pf_vote0;
+        bool pf_part1 = (pf_key & (1u << 11u)) != 0u;
+        uint pf_vote1 = uint(ulong(simd_ballot(pf_part1)));
+        pf_peers &= pf_part1 ? pf_vote1 : ~pf_vote1;
+        // A run begins at the first peer or a change of the complete
+        // key. There is always a start at or below this active lane.
+        uint pf_bit = 1u << pf_lane;
+        uint pf_pre = pf_peers & (pf_bit - 1u);
+        ushort pf_prev = ushort(31u - clz(pf_pre == 0u ? pf_bit : pf_pre));
+        uint pf_prior_key = simd_shuffle(pf_key, pf_prev);
+        uint pf_starts = uint(ulong(simd_ballot((pf_pre == 0u) | (pf_key != pf_prior_key))));
+        pf_owner = 31u - clz(pf_starts & (pf_pre | pf_bit));
+        // A later run can also reuse its first peer if the full key
+        // matches. That peer always fetches its own taps.
+        uint pf_leader = ctz(pf_peers);
+        uint pf_first_key = simd_shuffle(pf_key, ushort(pf_leader));
+        pf_owner = pf_first_key == pf_key ? pf_leader : pf_owner;
+    }
+    if (pf_owner != pf_lane) {
+        first = taps_x = taps_y = taps_xy = float4(0.0f);
+    } else
+#endif
 #if defined(PF_CUBE_UNIT)
     // The compiler has proved a dispatch-uniform cube SRV at this site.
     // A unit face has one address. Positive x and y make all three
@@ -159,6 +196,17 @@ inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
         if (diagonal_weight) taps_xy = read(next);
     }
 #if defined(PF_SHARED_CUBE_TAPS)
+#if defined(PF_CUBE_CELLS)
+    if (pf_share) {
+        // A missing corner diagonal must never be read or observed.
+        if (corner) taps_xy = first;
+        // Exchange raw tap bits. Each lane uses its own weights.
+        first = as_type<float4>(simd_shuffle(as_type<uint4>(first), ushort(pf_owner)));
+        taps_x = as_type<float4>(simd_shuffle(as_type<uint4>(taps_x), ushort(pf_owner)));
+        taps_y = as_type<float4>(simd_shuffle(as_type<uint4>(taps_y), ushort(pf_owner)));
+        taps_xy = as_type<float4>(simd_shuffle(as_type<uint4>(taps_xy), ushort(pf_owner)));
+    }
+#endif
     // Reuse the snapped footprint across formats. A signed half or
     // shared-exponent view still needs its complete signed accumulator.
     // Consume only the same positive-weight taps as pf_cube_spatial.
