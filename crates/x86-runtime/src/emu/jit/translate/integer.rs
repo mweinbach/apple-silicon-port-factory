@@ -191,15 +191,32 @@ impl Tr<'_> {
                 }
             }
         }
-        let Some((lanes, len)) = independent(body, counter) else {
+        // Inside a closed, non-faulting register recurrence there are no
+        // intermediate guest memory events, clock reads or side exits to
+        // separate. Admit exactly one trailing memory fence, never SERIALIZE.
+        // The ordinary trip and every short or partial path retain the fence.
+        let fenced = body.len() > 1 && body[end - 1].kind == K_FLAG_OP && body[end - 1].x == 5;
+        let arithmetic = &body[..end - usize::from(fenced)];
+        let Some((lanes, len)) = independent(arithmetic, counter) else {
             return false;
         };
         let reads_high = lanes[..len]
             .iter()
             .any(|p| p.src == counter && p.width == 64);
         self.fixed_window(wide, c, reads_high, |tr| {
+            // The decoder groups LFENCE with MFENCE and SFENCE. Preserve
+            // execution ordering as well as data ordering on both sides
+            // of the combined arithmetic, even for a load fence.
+            if fenced {
+                tr.a.dsb_ish();
+                tr.a.isb();
+            }
             for lane in &lanes[..len] {
                 lane.emit(&mut tr.a);
+            }
+            if fenced {
+                tr.a.dsb_ish();
+                tr.a.isb();
             }
         });
         true

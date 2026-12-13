@@ -206,3 +206,73 @@ fn counter_windows_cover_every_low_byte_and_power_of_two_crossings() {
         }
     }
 }
+
+#[test]
+fn fenced_windows_require_non_faulting_register_arithmetic() {
+    use crate::emu::aot::VerifyAotBatch;
+    let barriers = |f: fn(&mut CodeAssembler)| {
+        let bytes = loop_bytes(false, f);
+        let p = jit_tests::arena_alloc(512, 16);
+        // SAFETY: compile one private block, without executing its memory operands.
+        let batch = unsafe {
+            core::ptr::write_bytes(p, 0xcc, 512);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            VerifyAotBatch::build_for_text(&[p as u64], 1, &[(p as usize, p as usize + 512)])
+        }
+        .unwrap();
+        let hot = batch.hot_words(p as u64);
+        let serial = hot
+            .windows(2)
+            .filter(|w| *w == [0xd503_3b9f, 0xd503_3fdf])
+            .count();
+        let dmb = hot.iter().filter(|&&w| w == 0xd503_3bbf).count();
+        (serial, dmb)
+    };
+    for f in [
+        (|a: &mut CodeAssembler| {
+            a.add(rax, r9).unwrap();
+            a.lfence().unwrap();
+        }) as fn(&mut CodeAssembler),
+        |a| {
+            a.sub(eax, r9d).unwrap();
+            a.mfence().unwrap();
+        },
+        |a| {
+            a.add(r8, 63).unwrap();
+            a.lea(rax, qword_ptr(rax + 7)).unwrap();
+            a.sfence().unwrap();
+        },
+    ] {
+        assert_eq!(barriers(f), (2, 1));
+        check_kernel(f);
+    }
+    assert_eq!(
+        barriers(|a| {
+            a.add(rax, qword_ptr(rdx)).unwrap();
+            a.lfence().unwrap();
+        }),
+        (0, 1)
+    );
+    assert_eq!(
+        barriers(|a| {
+            a.mov(qword_ptr(rdx), rax).unwrap();
+            a.mfence().unwrap();
+        }),
+        (0, 1)
+    );
+    assert_eq!(
+        barriers(|a| {
+            a.add(rax, r9).unwrap();
+            a.serialize().unwrap();
+        }),
+        (1, 0)
+    );
+    assert_eq!(
+        barriers(|a| {
+            a.sfence().unwrap();
+            a.add(rax, r9).unwrap();
+            a.mfence().unwrap();
+        }),
+        (0, 2)
+    );
+}
