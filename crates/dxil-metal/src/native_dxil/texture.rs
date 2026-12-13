@@ -587,7 +587,13 @@ fn emit_slot(
             writeln!(
                 s,
                 "    v{id} = {}(0);",
-                if op == 72 { "uint4" } else { vector }
+                if op == 72 {
+                    "uint4"
+                } else if let Some(color) = plan.sample_components.get(&id) {
+                    color.msl()
+                } else {
+                    vector
+                }
             )
             .unwrap();
         }

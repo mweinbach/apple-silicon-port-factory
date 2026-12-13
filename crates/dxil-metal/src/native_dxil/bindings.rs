@@ -606,6 +606,7 @@ pub(super) struct Plan {
     /// Result to whether the 2D explicit-zero helper must apply a view floor.
     pub shared_zero_lod: BTreeMap<super::ir::Id, bool>,
     pub level_calls: super::texture::LevelCalls,
+    pub sample_components: BTreeMap<super::ir::Id, super::texture::GradientColor>,
     /// Use paired 32-bit words on an authenticated unsigned view.
     pub rgb_words: bool,
     pub rgb_split: bool,
@@ -752,6 +753,7 @@ impl Plan {
             packed_taps: false,
             shared_zero_lod: Default::default(),
             level_calls: Default::default(),
+            sample_components: Default::default(),
             rgb_words: false,
             rgb_split: false,
             rgb_fold: false,

@@ -2,6 +2,10 @@ use super::*;
 
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/level_calls.dxil");
 
+pub(super) const RED_CUBE: &[u8] = include_bytes!("../fixtures/sample_components.cube.dxil");
+pub(super) const RGB_PLANES: &[u8] = include_bytes!("../fixtures/sample_components.dxil");
+
+mod components;
 mod ordinary;
 
 pub(super) fn layout() -> std::sync::Arc<RootSignature> {

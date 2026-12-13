@@ -572,15 +572,22 @@ pub(in crate::native_dxil) fn shared_zero_lod(
         if std::mem::replace(&mut emitted[usize::from(floor)], true) {
             continue;
         }
+        let color = plan
+            .sample_components
+            .get(&i.result.unwrap())
+            .copied()
+            .unwrap_or_default();
+        let ty = color.msl();
+        let channels = color.suffix();
         let name = zero_name(floor);
         writeln!(
             s,
             "
-static __attribute__((noinline)) float4 {name}(
+static __attribute__((noinline)) {ty} {name}(
     constant PFTexture<texture2d<float, access::sample>>& t,
     constant PFSampler& smp, float2 pf_pos) {{
   if (t.meta == 0ul && {ZERO_BIAS_AND_MIN}) {{
-    return t.tex.sample(smp.state, pf_pos, level(0.0f), int2(0, 0));
+    return t.tex.sample(smp.state, pf_pos, level(0.0f), int2(0, 0)){channels};
   }}
   float4 pf_out;"
         )
@@ -598,7 +605,7 @@ static __attribute__((noinline)) float4 {name}(
             },
             true,
         )?;
-        s.push_str("  return pf_out;\n}\n");
+        writeln!(s, "  return pf_out{channels};\n}}").unwrap();
     }
     Ok(())
 }

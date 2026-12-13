@@ -327,6 +327,7 @@ pub(super) fn source_with_gradients(
     ordered_routing: bool,
 ) -> Result<(String, Vec<FragmentGradient>)> {
     super::texture::LevelCalls::verify_ordinary(ir, plan)?;
+    super::texture::LevelCalls::verify_components(ir, plan)?;
     super::texture::LevelCalls::verify_live_samplers(ir, plan)?;
     plan.unit_cube.verify(ir, plan)?;
     let mut s = preamble_for(plan);
@@ -562,6 +563,8 @@ pub(super) fn body_with(
                 ) {
                     writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
                     writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
+                } else if let Some(color) = plan.sample_components.get(&id) {
+                    writeln!(s, "  {} v{id};", color.msl()).unwrap();
                 } else if plan.prepared_gradients && plan.shared_gradients.contains(&id) {
                     writeln!(s, "  {} v{id};", plan.prepared_color.msl()).unwrap();
                 } else if guards.leader_only.contains(&id) {
@@ -997,6 +1000,11 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         },
         Op::Cast(code) => cast(ir.ty(a[0])?, ty, code, &v(0)?)?,
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
+        Op::Extract(0)
+            if plan.sample_components.get(&a[0]) == Some(&super::texture::GradientColor::Red) =>
+        {
+            v(0)?
+        }
         Op::Extract(0)
             if plan.prepared_gradients
                 && plan.prepared_color == super::texture::GradientColor::Red

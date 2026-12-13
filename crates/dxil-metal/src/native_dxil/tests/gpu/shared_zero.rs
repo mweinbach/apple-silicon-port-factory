@@ -54,7 +54,7 @@ fn texture(g: &Gpu, slot: usize) -> Texture {
     t
 }
 
-fn check(g: &Gpu, k: &Kernel, rs: &RootSignature) {
+fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
     let textures: Vec<_> = (0..4).map(|j| texture(g, j)).collect();
     // The sampler and views vary without relinking the pipeline. Null
     // accesses and fractional view floors require native descriptor checks.
@@ -152,6 +152,18 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature) {
                 } else {
                     [value, 3. * value, 20. - value, 2.]
                 };
+                let expected = if projected {
+                    let [r, g, b, _] = expected;
+                    match sample {
+                        0 => [r; 4],
+                        1 => [r, g, r, g],
+                        2 => [r, g, b, b],
+                        3 => [r, g, g, r],
+                        _ => expected,
+                    }
+                } else {
+                    expected
+                };
                 let first = 4 * (lane * 6 + sample);
                 assert_eq!(&words[first..first+4],&expected.map(f32::to_bits),
                     "lane {lane} sample {sample} linear={linear} bias={bias} min={min_lod} floor={floor} null={missing:?}");
@@ -190,7 +202,7 @@ fn repeated_planes() {
             tr.msl.matches("= pf_compute_level").count(),
             if level_calls && !share_zero_lod { 4 } else { 0 }
         );
-        check(&g, &g.native(&tr), &root);
+        check(&g, &g.native(&tr), &root, false);
     }
 }
 
@@ -201,5 +213,53 @@ fn reference_repeated_planes() {
     let opts = CompileOptions::default();
     let root = layout();
     let req = CompileRequest::new(CODE, Some(&root), &opts);
-    check(&g, &g.reference(&req), &root);
+    check(&g, &g.reference(&req), &root, false);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn rgb_planes() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(
+        crate::native_dxil::tests::level_calls::RGB_PLANES,
+        Some(&rs),
+        &opts,
+    );
+    for (share_zero_lod, sample_components) in [(true, false), (true, true), (false, true)] {
+        let tr = translate_with_passes(
+            &req,
+            Passes {
+                share_zero_lod,
+                level_calls: true,
+                sample_components,
+                rgb_words: true,
+                ..Passes::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tr.optimizations
+                .iter()
+                .filter(|o| o.pass == "sample_components")
+                .count(),
+            if sample_components { 4 } else { 0 }
+        );
+        check(&g, &g.native(&tr), &rs, true);
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and the reference converter"]
+fn reference_rgb_planes() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(
+        crate::native_dxil::tests::level_calls::RGB_PLANES,
+        Some(&rs),
+        &opts,
+    );
+    check(&g, &g.reference(&req), &rs, true);
 }

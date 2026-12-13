@@ -574,6 +574,9 @@ fn plan_emission(
         if passes.level_calls {
             plan.level_calls = texture::LevelCalls::derive(ir, plan, optimizations);
         }
+        if passes.sample_components {
+            texture::LevelCalls::plan_components(ir, plan, optimizations);
+        }
         if passes.ordered_levels || passes.cube_width {
             texture::LevelCalls::plan_ordinary(ir, plan, passes, optimizations);
         }

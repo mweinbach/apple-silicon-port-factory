@@ -74,17 +74,13 @@ impl LevelCalls {
         self.0.contains_key(&id)
     }
 
-    /// A helper can select a live mip interval only when every caller
-    /// qualifies. Never make a lane-selected descriptor uniform.
-    pub(in crate::native_dxil) fn live_samplers<'a>(ir: &'a Shader, plan: &Plan) -> Vec<&'a Inst> {
+    /// Collect exactly the calls emitted for each body. A joined arm
+    /// selects a slot at its join and never calls one of these helpers.
+    fn groups<'a>(ir: &'a Shader, plan: &Plan) -> impl Iterator<Item = Vec<&'a Inst>> {
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         enum Group {
             Zero(bool),
             Level(Id),
-        }
-        if !plan.rgb_words || ir.disable_optimizations || !crate::native_dxil::wave::is_compute(ir)
-        {
-            return Vec::new();
         }
         let mut groups = BTreeMap::<Group, Vec<&Inst>>::new();
         for (b, block) in ir.blocks.iter().enumerate() {
@@ -104,8 +100,92 @@ impl LevelCalls {
                 groups.entry(key).or_default().push(i);
             }
         }
-        let mut sites: Vec<_> = groups
-            .into_values()
+        groups.into_values()
+    }
+
+    /// The return type belongs to the whole helper. Compute the union
+    /// across all calls and all uses, including loop and phi operands.
+    /// Keep the filter itself at full width so that no component can
+    /// change a range check, a tap decision or a fallback.
+    fn components<'a>(ir: &'a Shader, plan: &Plan) -> Vec<(&'a Inst, GradientColor)> {
+        if ir.disable_optimizations
+            || !crate::native_dxil::wave::is_compute(ir)
+            || (plan.shared_zero_lod.is_empty() && plan.level_calls.0.is_empty())
+        {
+            return vec![];
+        }
+        let mut used = optimize::used_lanes(ir);
+        for id in ir.blocks.iter().filter_map(|b| b.exit.operand()) {
+            used[id] = 15;
+        }
+        let mut result = vec![];
+        for calls in Self::groups(ir, plan) {
+            if calls.len() < 2
+                || !calls.iter().all(|i| {
+                    let id = i.result.unwrap();
+                    (plan.shared_zero_lod.contains_key(&id) || plan.level_calls.contains(id))
+                        && !ir.sample_runs.contains(id)
+                        && !plan.sample_guards.contains(i)
+                })
+            {
+                continue;
+            }
+            let mask = calls
+                .iter()
+                .fold(0, |mask, i| mask | used[i.result.unwrap()]);
+            let color = match mask {
+                1 => GradientColor::Red,
+                2..=3 => GradientColor::Rg,
+                4..=7 => GradientColor::Rgb,
+                _ => continue,
+            };
+            result.extend(calls.into_iter().map(|i| (i, color)));
+        }
+        result
+    }
+
+    pub(in crate::native_dxil) fn plan_components(
+        ir: &Shader,
+        plan: &mut Plan,
+        changes: &mut Vec<Optimization>,
+    ) {
+        for (i, color) in Self::components(ir, plan) {
+            plan.sample_components.insert(i.result.unwrap(), color);
+            changes.push(Optimization::inst(
+                "sample_components",
+                i,
+                format!(
+                    "return only the observed {} prefix from the shared filter",
+                    color.msl()
+                ),
+            ));
+        }
+    }
+
+    pub(in crate::native_dxil) fn verify_components(ir: &Shader, plan: &Plan) -> Result<()> {
+        if !plan.sample_components.is_empty() {
+            let sites = Self::components(ir, plan);
+            if sites.len() != plan.sample_components.len()
+                || sites
+                    .iter()
+                    .any(|(i, color)| plan.sample_components.get(&i.result.unwrap()) != Some(color))
+            {
+                return Err(invalid(
+                    "shared sample component uses changed after verification",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A helper can select a live mip interval only when every caller
+    /// qualifies. Never make a lane-selected descriptor uniform.
+    pub(in crate::native_dxil) fn live_samplers<'a>(ir: &'a Shader, plan: &Plan) -> Vec<&'a Inst> {
+        if !plan.rgb_words || ir.disable_optimizations || !crate::native_dxil::wave::is_compute(ir)
+        {
+            return Vec::new();
+        }
+        let mut sites: Vec<_> = Self::groups(ir, plan)
             .filter(|calls| {
                 calls.iter().all(|i| {
                     let Some(level) = FixedLevel::fixed(ir, plan, i) else {
@@ -214,6 +294,13 @@ impl LevelCalls {
             let r = &plan.access[plan.handles[&i.args[0]]];
             let texture = descriptor_type(r, false)?;
             let leader = call.leader;
+            let color = plan
+                .sample_components
+                .get(&leader)
+                .copied()
+                .unwrap_or_default();
+            let ty = color.msl();
+            let channels = color.suffix();
             let coords = if call.layout.cube { "float3" } else { "float2" };
             let (extra, level) = if call.layout.zero_lod {
                 ("", value(ir, i.args[9])?)
@@ -226,9 +313,9 @@ impl LevelCalls {
             writeln!(
                 s,
                 "
-static __attribute__((noinline)) float4 pf_compute_level{leader}(
+static __attribute__((noinline)) {ty} pf_compute_level{leader}(
     constant {texture}& t, constant uint* root, uint pf_slot, {coords} pf_pos{extra}) {{
-  if (is_null_texture(t.tex)) return float4(0);
+  if (is_null_texture(t.tex)) return {ty}(0);
   constant auto& smp = {sampler};
   float4 pf_out;"
             )
@@ -245,7 +332,7 @@ static __attribute__((noinline)) float4 pf_compute_level{leader}(
                 },
                 true,
             )?;
-            s.push_str("  return pf_out;\n}\n");
+            writeln!(s, "  return pf_out{channels};\n}}").unwrap();
         }
         if seen != self.0.len() {
             return Err(invalid("missing compute level call"));

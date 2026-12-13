@@ -10,7 +10,7 @@ fn color_for(image: usize, face: usize, mip: f32) -> [u32; 4] {
     [1. + value, 32. - value, 2. * value + 2., 0.5 + mip].map(f32::to_bits)
 }
 
-fn check_calls(g: &Gpu, k: &Kernel, rs: &RootSignature) {
+fn check_calls(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
     let cubes = [0, 1].map(|j| {
         let tex = image(g, MTLTextureType::TypeCube, false, 2);
         for face in 0..6 {
@@ -107,6 +107,11 @@ fn check_calls(g: &Gpu, k: &Kernel, rs: &RootSignature) {
             .into_iter()
             .enumerate()
             {
+                let rgba = if projected && (j != 2 || i & 1 == 1) {
+                    [rgba[0]; 4]
+                } else {
+                    rgba
+                };
                 let start = (3 * i + j) * 4;
                 assert_eq!(
                     &words[start..start + 4],
@@ -139,7 +144,7 @@ fn repeated_cube_levels() {
             tr.msl.matches("= pf_compute_level").count(),
             if level_calls { 3 } else { 0 }
         );
-        check_calls(&g, &g.native(&tr), &rs);
+        check_calls(&g, &g.native(&tr), &rs, false);
     }
 }
 
@@ -150,5 +155,53 @@ fn reference_repeated_cube_levels() {
     let opts = CompileOptions::default();
     let rs = layout();
     let req = CompileRequest::new(CODE, Some(&rs), &opts);
-    check_calls(&g, &g.reference(&req), &rs);
+    check_calls(&g, &g.reference(&req), &rs, false);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn red_cube() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(
+        crate::native_dxil::tests::level_calls::RED_CUBE,
+        Some(&rs),
+        &opts,
+    );
+    for (share_zero_lod, sample_components) in [(false, false), (false, true)] {
+        let tr = translate_with_passes(
+            &req,
+            Passes {
+                share_zero_lod,
+                level_calls: true,
+                sample_components,
+                rgb_words: true,
+                ..Passes::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tr.optimizations
+                .iter()
+                .filter(|o| o.pass == "sample_components")
+                .count(),
+            if sample_components { 3 } else { 0 }
+        );
+        check_calls(&g, &g.native(&tr), &rs, true);
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and the reference converter"]
+fn reference_red_cube() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(
+        crate::native_dxil::tests::level_calls::RED_CUBE,
+        Some(&rs),
+        &opts,
+    );
+    check_calls(&g, &g.reference(&req), &rs, true);
 }
