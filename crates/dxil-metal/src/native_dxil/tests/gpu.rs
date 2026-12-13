@@ -38,6 +38,7 @@ mod subgroup_captures;
 mod tessellation;
 mod uav;
 mod unsigned64;
+mod wave_predicates;
 mod waves;
 
 type Buffer = Retained<Obj<dyn MTLBuffer>>;

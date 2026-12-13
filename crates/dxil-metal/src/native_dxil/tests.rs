@@ -42,6 +42,7 @@ const SAMPLERS: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.
 mod gpu;
 mod storage;
 mod unsigned64;
+mod wave_predicates;
 mod waves;
 
 fn range(class: Class, reg: u32, count: u32, offset: u32) -> DescriptorRange {

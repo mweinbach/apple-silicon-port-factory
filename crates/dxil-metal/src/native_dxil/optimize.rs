@@ -15,6 +15,7 @@ mod joined_arithmetic;
 mod observed;
 mod pixel_outputs;
 pub(super) mod repeated_texels;
+mod wave_predicates;
 pub(super) use coordinates::{derive as coordinate_bounds, CoordinateCast};
 
 /// Passes run in field order. Repeated rounds expose simplifications after
@@ -26,6 +27,8 @@ pub struct Passes {
     /// Fold WaveGetLaneCount under the final compute pipeline width check.
     pub checked_wave_width: bool,
     pub simplify: bool,
+    /// Fold compute predicates implied by a vote of the same active lanes.
+    pub wave_predicates: bool,
     /// Eliminate inverse bit operations and redundant saturation without reassociation.
     pub scalar_identities: bool,
     /// Use precise Metal saturation for surviving scalar clamps.
@@ -289,6 +292,7 @@ impl Passes {
         repeated_texels: false,
         checked_wave_width: false,
         simplify: false,
+        wave_predicates: false,
         scalar_identities: false,
         native_saturate: false,
         ordered_saturate: false,
@@ -427,6 +431,7 @@ impl Default for Passes {
             repeated_texels: cfg!(feature = "experimental-repeated-texels"),
             checked_wave_width: cfg!(feature = "experimental-checked-wave-width"),
             simplify: true,
+            wave_predicates: cfg!(feature = "experimental-wave-predicates"),
             scalar_identities: cfg!(feature = "experimental-scalar-identities"),
             native_saturate: cfg!(feature = "experimental-native-saturate"),
             ordered_saturate: cfg!(feature = "experimental-ordered-saturate"),
@@ -648,6 +653,10 @@ pub(super) fn run_with(
         if passes.simplify {
             rewrite(ir, Rewrite::Simplify { specialized }, &mut changes)?;
             validate("simplify", ir, &changes)?;
+        }
+        if passes.wave_predicates {
+            wave_predicates::fold(ir, &mut original, &mut changes)?;
+            validate("wave_predicates", ir, &changes)?;
         }
         if passes.scalar_identities {
             let facts = vec![None; ir.values.len()];
@@ -1792,6 +1801,7 @@ fn constant_phi(values: &[Value], id: Id, i: &Inst) -> Option<u32> {
 
 enum Rewrite {
     RepeatedTexels(BTreeMap<Id, Id>),
+    WavePredicates(BTreeMap<Id, Id>),
     Simplify { specialized: bool },
     Identities(Vec<Option<identities::Fact>>),
     CommonExpressions,
@@ -1816,6 +1826,11 @@ fn rewrite(ir: &mut Shader, mut mode: Rewrite, changes: &mut Vec<Optimization>) 
                     return true;
                 };
                 ("repeated_texels", first)
+            } else if let Rewrite::WavePredicates(pairs) = &mode {
+                let Some(&x) = pairs.get(&id) else {
+                    return true;
+                };
+                ("wave_predicates", x)
             } else if let Rewrite::Identities(facts) = &mut mode {
                 let Some(other) = identities::observe(facts, &ir.values, id, i) else {
                     return true;
