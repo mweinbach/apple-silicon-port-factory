@@ -2,21 +2,41 @@
 # Use a new evidence directory for each run. A driver can change precision.
 set -euo pipefail
 if [[ "$#" -lt 1 || "$#" -gt 2 || -z "$1" ]]; then
-    echo "usage: bash $0 NEW_OUTPUT_DIRECTORY [--guarded|--hardware-clamp|--implicit-mip]" >&2
+    echo "usage: bash $0 NEW_OUTPUT_DIRECTORY [--guarded|--hardware-clamp|--implicit-mip|--cells]" >&2
     exit 2
 fi
 mode=${2:---guarded}
 case "$mode" in
-    --guarded|--hardware-clamp|--implicit-mip) ;;
+    --guarded|--hardware-clamp|--implicit-mip|--cells) ;;
     *) echo "unknown comparison $mode" >&2; exit 2 ;;
 esac
 src=$(cd "$(dirname "$0")" && pwd -P)
-inputs=("$src"/{main.mm,check.metal,run.sh})
+source_file=check.metal
+expected_rows=18
+inputs=("$src"/{main.mm,cells.hpp,run.sh})
+if [[ "$mode" == --cells ]]; then
+    source_file=cells.metal
+    expected_rows=4
+    helpers="$src/../../../crates/dxil-metal/src/native_dxil/texture"
+    inputs+=("$helpers"/{lod,rgb,rgb_split,cube,cube_centers}.metal)
+fi
+inputs+=("$src/$source_file")
 umask 077
 mkdir -- "$1"
 cd -- "$1"
 shasum -a256 "${inputs[@]}" >sources.sha256
 cp "${inputs[@]}" .
+if [[ "$mode" == --cells ]]; then
+    # Extract the compiler's signed accumulator dependencies, as in plane-filter.
+    awk '/^struct PFVolumeSum / {on=1} /^template<typename Fetch>/ {exit} on' lod.metal >accumulator.metal
+    grep -q '^inline float4 pf_packed_thirds(PFPlaneSum' accumulator.metal
+    # Alter only a follower's primary red tap, in a separate test copy.
+    awk -v site='        first = as_type<float4>(simd_shuffle(as_type<uint4>(first), ushort(pf_owner)));' '
+        { print }
+        $0 == site { ++hits; print "        if (pf_owner != pf_lane) first.x *= 0.5f;" }
+        END { if (hits != 1) exit 1 }
+    ' cube_centers.metal >fault.metal
+fi
 sw_vers >host
 xcodebuild -version >>host
 xcrun -sdk macosx metal --version >>host
@@ -24,14 +44,18 @@ for dest in iphoneos:ios27.0 iphonesimulator:ios27.0-simulator macosx:macosx27.0
     sdk=${dest%:*}
     triple=${dest#*:}
     xcrun -sdk "$sdk" metal -std=metal4.1 -mtargetos="$triple" -O2 -Wall -Werror \
-        -fno-fast-math -ffp-contract=off -Werror=date-time -c check.metal -o "$sdk.air"
+        -fno-fast-math -ffp-contract=off -Werror=date-time -c "$source_file" -o "$sdk.air"
     xcrun -sdk "$sdk" metallib "$sdk.air" -o "$sdk.metallib"
 done
 xcrun -sdk macosx clang++ -std=c++20 -O2 -mmacosx-version-min=27.0 -Wall -Werror \
     -fobjc-arc -framework Metal -framework Foundation main.mm -o probe
 xcrun metal-objdump --metallib --disassemble macosx.metallib >probe.ll
 grep -q 'call .*@air.block_read_texture_cube' probe.ll
-shasum -a256 probe.ll host *.metal *.air *.metallib run.sh main.mm probe >inputs.sha256
+if [[ "$mode" == --cells ]]; then
+    grep -q 'call .*@air.simd_ballot' probe.ll
+    grep -q 'call .*@air.simd_shuffle' probe.ll
+fi
+shasum -a256 probe.ll host *.metal *.air *.metallib run.sh main.mm cells.hpp probe >inputs.sha256
 shasum -a256 --quiet -c sources.sha256
 unset MTL_DEBUG_LAYER MTL_SHADER_VALIDATION MTL_SHADER_VALIDATION_REPORT_TO_STDERR
 unset MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING MTL_SHADER_VALIDATION_ABORT_ON_FAULT
@@ -52,7 +76,7 @@ for v in 0 1; do
         exit 1
     fi
     grep -q "^mode=$mode " "result-$v.txt"
-    test "$(grep -c '^first=' "result-$v.txt")" = 18
+    test "$(grep -c '^first=' "result-$v.txt")" = "$expected_rows"
 done
 if grep -Eq 'Metal (API|GPU) Validation Enabled' device-0.log; then exit 1; fi
 grep -q 'Metal API Validation Enabled' device-1.log

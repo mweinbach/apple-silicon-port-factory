@@ -94,8 +94,7 @@ struct Probe {
         d.shaderValidation = validation ? MTLShaderValidationEnabled : MTLShaderValidationDisabled;
         pipeline = [device newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone
                                                      reflection:nil error:&error];
-        require(pipeline && pipeline.shaderValidation == d.shaderValidation &&
-                pipeline.maxTotalThreadsPerThreadgroup >= 128, "validated pipeline", error);
+        require(pipeline && pipeline.shaderValidation == d.shaderValidation, "validated pipeline", error);
         input = [device newBufferWithLength:capacity*sizeof(Vector) + 2*guard
                                    options:MTLResourceStorageModeShared];
         output = [device newBufferWithLength:capacity*sizeof(Output) + 2*guard
@@ -103,14 +102,12 @@ struct Probe {
         require(input && output, "shared buffers");
     }
 
-    void run(id<MTLTexture> view, Word first, Word mip) {
-        const Word n = width >> (first + mip);
-        std::vector<Vector> requests;
-        for (Word face = 0; face < 6; ++face)
-            for (Word y = 0; y < n; ++y)
-                for (Word x = 0; x < n; ++x)
-                    requests.push_back({x, y, face, mip});
+    template<class Row>
+    const unsigned char* dispatch(id<MTLTexture> view, const std::vector<Vector>& requests,
+                                  NSUInteger threads) {
+        static_assert(sizeof(Row) <= sizeof(Output));
         const size_t count = requests.size();
+        require(pipeline.maxTotalThreadsPerThreadgroup >= threads, "threadgroup size");
         require(count && count <= capacity, "dispatch size");
         auto in = static_cast<unsigned char*>(input.contents);
         auto out = static_cast<unsigned char*>(output.contents);
@@ -124,7 +121,7 @@ struct Probe {
         [enc setTexture:view atIndex:0];
         [enc setBuffer:input offset:guard atIndex:0];
         [enc setBuffer:output offset:guard atIndex:1];
-        [enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -133,12 +130,24 @@ struct Probe {
         for (size_t i = 0; i < guard; ++i)
             require(in[i] == poison && out[i] == poison &&
                     in[guard + count*sizeof(Vector) + i] == poison &&
-                    out[guard + count*sizeof(Output) + i] == poison, "buffer guard");
+                    out[guard + count*sizeof(Row) + i] == poison, "buffer guard");
+        return out + guard;
+    }
+
+    void run(id<MTLTexture> view, Word first, Word mip) {
+        const Word n = width >> (first + mip);
+        std::vector<Vector> requests;
+        for (Word face = 0; face < 6; ++face)
+            for (Word y = 0; y < n; ++y)
+                for (Word x = 0; x < n; ++x)
+                    requests.push_back({x, y, face, mip});
+        const size_t count = requests.size();
+        const auto out = dispatch<Output>(view, requests, 128);
 
         size_t explicit_errors = 0, implicit_errors = 0, implicit_base = 0, swapped = 0, wrong_mip = 0;
         for (size_t i = 0; i < count; ++i) {
             Output result;
-            memcpy(&result, out + guard + i*sizeof(Output), sizeof(result));
+            memcpy(&result, out + i*sizeof(Output), sizeof(result));
             require(result.echo == requests[i], "request echo");
             const auto [x, y, face, level] = requests[i];
             const auto pixel = reference(x, y, face, first + level);
@@ -165,13 +174,17 @@ struct Probe {
     }
 };
 
+#include "cells.hpp"
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         require(argc == 3 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")), "validation mode");
         const bool hardware = !strcmp(argv[2], "--hardware-clamp");
         const bool implicit = !strcmp(argv[2], "--implicit-mip");
-        require(hardware || implicit || !strcmp(argv[2], "--guarded"), "comparison");
-        Probe probe(argv[1][0] == '1', hardware ? @"hardware_clamp" : @"guarded_pairs");
+        const bool cells = !strcmp(argv[2], "--cells");
+        require(hardware || implicit || cells || !strcmp(argv[2], "--guarded"), "comparison");
+        NSString* name = cells ? @"cube_cells" : hardware ? @"hardware_clamp" : @"guarded_pairs";
+        Probe probe(argv[1][0] == '1', name);
         auto original = make_cube(probe.device);
         for (Word first : {0u, 1u, 3u, 6u}) {
             auto view = first == 0 ? original :
@@ -180,8 +193,12 @@ int main(int argc, char** argv) {
                                                  slices:NSMakeRange(0, 6)];
             require(view && view.width == (width >> first) &&
                     view.mipmapLevelCount == levels - first, "mip view");
-            for (Word mip = 0; mip < levels - first; ++mip)
-                probe.run(view, first, mip);
+            if (cells) {
+                check_cells(probe, view, first);
+            } else {
+                for (Word mip = 0; mip < levels - first; ++mip)
+                    probe.run(view, first, mip);
+            }
         }
         printf("mode=%s positions=%zu explicit_errors=%zu implicit_errors=%zu\n", argv[2],
                probe.positions, probe.mismatches, probe.implicit_mismatches);

@@ -7,7 +7,7 @@ GPU, once with both Metal validators enabled and once without. Use a
 fresh directory for every run. The compiler identity, libraries, AIR,
 source hashes, device logs and both results stay in that directory.
 
-The shader reads two neighboring texels with a single
+The three pair-read comparisons fetch two neighboring texels with a single
 `block_read<2, 1>` or `block_read<1, 2>` call. These are the cube
 dimensions in Table 6.22 of the
 [Metal Shading Language Specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf).
@@ -43,5 +43,23 @@ Only a successful comparison writes `verified.sha256`.
 * `--implicit-mip` also requires that omitting the mip filter from
   the scalar read preserve the requested level.
 
-The test concerns adjacent texel reads. It cannot qualify filtering
-precision, application output, a compiler pass or a timing gain.
+## Sharing filtered cube cells
+
+Run `bash tools/shader-promotion/cube-reads/run.sh NEW_OUTPUT_DIRECTORY --cells`
+on a physical Mac with 32-lane SIMD groups. This separate comparison uses
+the compiler's actual cube filter with cell sharing, paired row reads and
+optional six-lane sharing at the unit mip. It checks all four result words
+against a CPU projection of the signed bilinear footprint. Missing corner
+weights split equally across the three incident faces.
+
+Each group includes 32 requests. The inputs exercise sparse participation,
+different weights in the same cell, different faces and mips with matching
+cell parity, zero fractions, seams, corners and nonzero view bases. Inactive
+lanes must echo their requests. A separate copy of the helper halves only
+a follower's primary red tap. The host predicts the exact altered result
+using lane order and compares every component. The `followers` and `faults`
+counts must agree and be nonzero for views that contain a non-unit level.
+The unit-only view must report zero for both.
+
+These checks cover physical texture reads and the selected filter cases.
+Compiler admission, application output and timing need separate tests.
