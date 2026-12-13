@@ -20,6 +20,9 @@ relevant checks after changing the toolchain, target SDK, device or OS.
 The [earlier coverage report](design/SHADER_KIT_COVERAGE.md) explains
 the original controls and recording limits.
 
+See the [standard compiler recheck](#standard-compiler-recheck-at-258de3361)
+for current archive digests and the latest matched input inventories.
+
 ## Portable compiler at `a6c4f8b2b`
 
 The standard build has compiler identity
@@ -131,6 +134,57 @@ Keep these results tied to this build. Independent cold and warm
 launches, a missing-entry control and real gameplay on the target
 machine are still required for deployment. Later experimental
 compiler options need their own package and readback checks.
+
+## Standard compiler recheck at `258de3361`
+
+The standard arm64 compiler identity is
+`1d8984fd7f72d5bc20d79f086f57b360`. The full kit pins 11 executables
+and the static host library from the same build. Check the compressed
+files against these SHA-256 digests before extraction.
+
+| Archive | SHA-256 |
+| --- | --- |
+| Standalone compiler | `f87b84e6cd1cc82406b6a81ad7391579555807538481fa8b354148450cbd38a8` |
+| Shader kit | `661df4e2bc891f4eb034f0cc7f7b6e138ae91d499bc8db772035826e515a6cfd` |
+
+With repository access denied, each relocated archive passed 11 library
+checks and seven cache-only requests per target and reproduced a Vulkan
+program on each target. These checks used macOS 27, iOS 26 and iOS
+Simulator 26 offline toolchains. The execution results below use an
+M3 Ultra.
+
+* **Direct3D translation.** Both inventories retained their original
+  request and recipe inputs. Alan Wake 2 translated 4,782 standalone
+  requests and all stages of 1,465 recipes. Spider-Man 2 translated
+  20,694 requests and all stages of 6,303 recipes. The totals count
+  records, including repeated stages. Translation ends at source
+  generation. Verify the library and device stages separately.
+* **Dispatches.** The [pinned comparison](../scripts/compare_dispatches.py)
+  with `--require-pins` against `e0f0c6b056` preserved the classification
+  of all 50 captures. Fifteen matched with changed output, six matched
+  without a change, 27 differed and two refused a missing texture.
+  Six of the mismatching captures had different readback bytes between
+  builds. Keep the per-run bytes and error codes. An unchanged count
+  cannot establish output equivalence.
+* **Guest graphics.** In each validation mode, five SM1–3 tests,
+  seven Direct3D 10 tests, seven Direct3D 11 tests and one WGL test
+  passed. Five separate archive tests passed. The advanced guest
+  matched 1,024 pixels per mesh, geometry and tessellation case,
+  24 DXR payloads and both guards, and 16 inline queries.
+  Its loose and sealed archive replays each recorded 17 shader disk
+  hits, 13 pipeline archive hits and zero builds.
+* **Vulkan.** Scalar layout linked all 587 independently valid
+  originals, covering 511 distinct inputs and 33 of 34 groups.
+  Prepared and optimized profiles each linked 592 paths, 516 distinct
+  inputs and 35 of 35 groups. Preserve the five invalid originals and
+  the original group failure. Separately, each Win64 binding mode
+  matched 30,720 compute texels and 1,179,648 pre-present pixels over
+  16 frames. The signed timeline replay also passed. These are checks
+  of the command bridge on one program.
+
+Keep the [lighting experiments](COMPUTE_FILTERS.md) isolated from this
+standard build. Rerun the readback and timing gates for the exact
+compiler, device archive and pipeline selection used by the game.
 
 ## What ran
 
