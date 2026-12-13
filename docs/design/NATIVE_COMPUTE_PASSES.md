@@ -60,6 +60,16 @@ counts, gaps, repeated lanes and wrapped indices. The
 [tail helper](../../crates/dxil-metal/src/native_dxil/emit/partial_record.metal)
 checks each requested word separately.
 
+`experimental-cbv-spans` extends that helper to constant buffer rows
+when the shader already needs it. A singleton, read-only table entry
+with a literal row and the first two, three or four lanes live can share
+one pointer and byte limit check. The last required byte can be before
+the end of the row. A shorter binding still returns every available
+word. Sparse lanes, a possible atomic alias and a byte limit that would
+overflow keep the original access plan. Run
+[the prefix tests](../../crates/dxil-metal/src/native_dxil/tests/gpu/cbv_spans.rs)
+with null bindings and every byte limit in the fixture.
+
 `experimental-observed-halves` allows native half widening only when
 the [use analysis](../../crates/dxil-metal/src/native_dxil/optimize/observed_halves.rs)
 proves the NaN payload unobservable. An escaping bit pattern keeps the
@@ -89,6 +99,44 @@ The [cube read tests](../../tools/shader-promotion/cube-reads/README.md)
 include swapped neighbors and incorrect mip selection. A guard that only
 works on constant-color images cannot pass those controls. A whole
 dispatch must also preserve its output and every resource side effect.
+
+### Keeping exact packed interpolation
+
+`experimental-zero-offset-axis` is a coordinate optimization. At zero
+offset the helper reduces periodic coordinates first. For extents through
+16,384 the magnitude times the extent on an 8-bit fractional grid can be
+rounded by one biased FMA. The signed result still needs the correct
+half-texel shift and address mode. Larger extents keep the original
+rounding. Test negative ties, wrap seams, infinities and NaNs. A nonzero
+texel offset keeps the general calculation.
+
+`experimental-projected-planes` tests the computed XY planes before
+the Z blend. In each active component of an authenticated packed view,
+let `e` be the minimum binary32 exponent field with a floor of 113.
+For snapped fractions `x` and `y`, let `q` be the sum of the trailing
+zero counts of `x | 256` and `y | 256`. The plane grid spacing is
+`2^(e + 1 + q - 150)`. A plane strictly below 2²⁴ times this spacing
+also bounds every contributing intermediate at its own spacing.
+[The proof and the implementation](../../crates/dxil-metal/src/native_dxil/texture/volume_weights.metal)
+require both planes to pass, with a finite upper bound. Equality at the
+cutoff takes the full path. The two exact integers then fit in 24 bits
+each. The final weights sum to 256, so one unsigned 32-bit sum suffices.
+
+`experimental-unscaled-planes` changes the full path. Each exact XY
+product has at most 23 significant bits. Its fractional part lies on a
+2⁻²⁰ grid. The sum of four such fractions stays below four, and the
+whole terms sum to at most 65,024 × 65,536. The helper combines the
+parts before rounding once and retains the special-value handling.
+This option works with or without the projected test.
+
+Use the [filter grid](../../tools/shader-promotion/filter-grid/README.md)
+to distinguish exact point reads from linear sampling. On an M3 Ultra,
+for each of the eight choices of hidden corner, all 255 constructed
+triples produced at least one collision in hardware-filtered packed RGB.
+The exact RGB results in each triple were distinct. Given those seven
+other texels and that sample, the missing result cannot always be
+recovered. This counterexample concerns the constructed inputs. It
+does not estimate a mismatch rate in a game.
 
 ### Sharing code for explicit levels
 
@@ -142,6 +190,10 @@ cargo test --locked -j 1 -p dxil-metal --lib --target aarch64-apple-darwin \
   --features experimental-static-fields,experimental-observed-halves \
   -- static_fields_preserve_every_trailing_word_and_wrapped_index \
   observed_halves_preserve_all_visible_words --ignored --test-threads=1
+cargo test --locked -j 1 -p dxil-metal --lib --target aarch64-apple-darwin \
+  --features experimental-cbv-spans,experimental-zero-offset-axis,experimental-projected-planes,experimental-unscaled-planes \
+  -- dispatch_cbv_spans fixed_axis_matches_independent_addressing \
+  exact_unscaled_fractions_with_and_without_projection --ignored --test-threads=1
 ```
 
 Run device cases first in a fresh process with both validation layers
