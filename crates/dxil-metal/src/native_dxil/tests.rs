@@ -27,6 +27,7 @@ mod sample_run;
 mod shared_vectors;
 mod shared_zero;
 mod level_calls;
+mod repeated_texels;
 mod static_fields;
 mod texture_updates;
 mod structured_words;

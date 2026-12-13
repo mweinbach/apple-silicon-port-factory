@@ -14,12 +14,15 @@ mod identities;
 mod joined_arithmetic;
 mod observed;
 mod pixel_outputs;
+pub(super) mod repeated_texels;
 pub(super) use coordinates::{derive as coordinate_bounds, CoordinateCast};
 
 /// Passes run in field order. Repeated rounds expose simplifications after
 /// constant branches and phi edges disappear. Each changed pass is verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Passes {
+    /// Reuse identical fixed SRV reads dominated by a checked TextureLoad.
+    pub repeated_texels: bool,
     /// Fold WaveGetLaneCount under the final compute pipeline width check.
     pub checked_wave_width: bool,
     pub simplify: bool,
@@ -281,6 +284,7 @@ pub struct Passes {
 
 impl Passes {
     pub const NONE: Self = Self {
+        repeated_texels: false,
         checked_wave_width: false,
         simplify: false,
         scalar_identities: false,
@@ -417,6 +421,7 @@ impl Passes {
 impl Default for Passes {
     fn default() -> Self {
         Self {
+            repeated_texels: cfg!(feature = "experimental-repeated-texels"),
             checked_wave_width: cfg!(feature = "experimental-checked-wave-width"),
             simplify: true,
             scalar_identities: cfg!(feature = "experimental-scalar-identities"),
@@ -610,8 +615,13 @@ pub(super) fn run_with(
     // Bound work on chains of loop-carried phis. Stopping short of a fixed
     // point can leave work for Metal, without changing the result.
     for round in 0..4 {
-        let start = changes.len();
-        let mut checked = start;
+        let mut checked = changes.len();
+        if round == 0 && passes.repeated_texels {
+            let pairs = repeated_texels::derive(ir, plan)?;
+            if !pairs.is_empty() {
+                rewrite(ir, Rewrite::RepeatedTexels(pairs), &mut changes)?;
+            }
+        }
         let mut validate = |name: &str, ir: &Shader, changes: &[Optimization]| -> Result<()> {
             if checked != changes.len() {
                 // A failed postcondition is a compiler error. Never make it
@@ -624,6 +634,8 @@ pub(super) fn run_with(
             }
             Ok(())
         };
+        validate("repeated_texels", ir, &changes)?;
+        let start = changes.len();
         if round == 0 && passes.checked_wave_width && super::wave::is_compute(ir) {
             specialize_width(ir, &mut changes);
             specialized = changes.len() != start;
@@ -1767,6 +1779,7 @@ fn constant_phi(values: &[Value], id: Id, i: &Inst) -> Option<u32> {
 }
 
 enum Rewrite {
+    RepeatedTexels(BTreeMap<Id, Id>),
     Simplify { specialized: bool },
     Identities(Vec<Option<identities::Fact>>),
     CommonExpressions,
@@ -1781,12 +1794,17 @@ fn rewrite(ir: &mut Shader, mut mode: Rewrite, changes: &mut Vec<Optimization>) 
             for id in &mut i.args {
                 *id = canonical(&mut aliases, *id);
             }
-            if !pure(i) {
+            if !matches!(mode, Rewrite::RepeatedTexels(_)) && !pure(i) {
                 expressions.clear();
                 return true;
             }
             let Some(id) = i.result else { return true };
-            let (pass, other) = if let Rewrite::Identities(facts) = &mut mode {
+            let (pass, other) = if let Rewrite::RepeatedTexels(pairs) = &mode {
+                let Some(&first) = pairs.get(&id) else {
+                    return true;
+                };
+                ("repeated_texels", first)
+            } else if let Rewrite::Identities(facts) = &mut mode {
                 let Some(other) = identities::observe(facts, &ir.values, id, i) else {
                     return true;
                 };

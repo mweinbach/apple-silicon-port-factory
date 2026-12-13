@@ -3,6 +3,7 @@
 use super::*;
 
 mod level_calls;
+mod repeated_texels;
 
 fn image(g: &Gpu, ty: MTLTextureType, write: bool, mips: usize) -> Texture {
     let d = MTLTextureDescriptor::new();
