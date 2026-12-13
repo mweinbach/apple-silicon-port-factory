@@ -364,6 +364,8 @@ pub struct Passes {
     pub cbv_spans: bool,
     /// Contract a single-use fast multiply and fast add or subtract.
     pub fuse_products: bool,
+    /// Contract ordered fast product trees used only as output data.
+    pub ordered_products: bool,
     /// Lower non-precise binary32 dx.op.tertiary FMad to one fused operation.
     pub fuse_mad: bool,
     /// Use a scoped reciprocal with a guarded denominator for eligible fast fdiv.
@@ -539,6 +541,7 @@ impl Passes {
         checked_cbv: false,
         cbv_spans: false,
         fuse_products: false,
+        ordered_products: false,
         fuse_mad: false,
         reciprocal: false,
     };
@@ -714,6 +717,7 @@ impl Default for Passes {
             checked_cbv: cfg!(feature = "experimental-checked-cbv"),
             cbv_spans: cfg!(feature = "experimental-cbv-spans"),
             fuse_products: cfg!(feature = "experimental-fused-products"),
+            ordered_products: cfg!(feature = "experimental-ordered-products"),
             fuse_mad: cfg!(feature = "experimental-fused-mad"),
             reciprocal: cfg!(feature = "experimental-reciprocal"),
         }

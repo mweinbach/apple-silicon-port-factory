@@ -574,7 +574,10 @@ pub(super) fn body_with(
             if let Some(id) = i.result {
                 if plan.memory.omitted_value(id)
                     || plan.load_lanes.get(&id) == Some(&0)
-                    || matches!(plan.fusions.get(&id), Some(super::fused::Action::Product))
+                    || matches!(
+                        plan.fusions.get(&id),
+                        Some(super::fused::Action::Product | super::fused::Action::Intermediate)
+                    )
                 {
                     continue;
                 }
@@ -1008,7 +1011,8 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         }
         Op::Binary { code, .. } => match i.result.and_then(|id| plan.fusions.get(&id)) {
             Some(super::fused::Action::Sum(sum)) => sum.expression(ir)?,
-            Some(super::fused::Action::Product) => {
+            Some(super::fused::Action::Chain(chain)) => chain.expression(ir)?,
+            Some(super::fused::Action::Product | super::fused::Action::Intermediate) => {
                 return Err(invalid("unexpected standalone contracted product"));
             }
             None if i.result.is_some_and(|id| plan.reciprocals.contains(&id)) => {

@@ -32,8 +32,12 @@ impl Fused {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+pub(super) mod weighted;
+
+#[derive(Debug, Clone)]
 pub(super) enum Action {
+    Intermediate,
+    Chain(weighted::Chain),
     Product,
     Sum(Fused),
 }

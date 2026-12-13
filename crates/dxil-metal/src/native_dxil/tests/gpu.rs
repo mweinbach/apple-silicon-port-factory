@@ -25,6 +25,7 @@ mod atomics;
 mod defined;
 mod fixed_axis;
 mod fused;
+mod products;
 mod identities;
 mod reciprocal;
 mod descriptors;

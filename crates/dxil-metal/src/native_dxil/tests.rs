@@ -12,6 +12,7 @@ mod threaded_joins;
 mod compute_root_rows;
 mod convergence;
 mod fused;
+mod products;
 mod guarded_floors;
 mod observed_halves;
 mod loop_values;

@@ -556,6 +556,8 @@ fn plan_emission(
         }
         if passes.fuse_products {
             plan.fusions = fused::derive(ir, optimizations);
+        } else if passes.ordered_products && plan.memory.masked_sync.is_none() {
+            plan.fusions = fused::weighted::derive(ir, optimizations);
         }
         if passes.loop_values {
             plan.loop_values = optimize::LoopValues::derive(ir, plan, optimizations);
