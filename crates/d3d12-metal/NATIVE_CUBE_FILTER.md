@@ -285,6 +285,47 @@ Sharing reads was faster in all 96 pairs. It still cost about 487 µs
 over the hardware path on this dispatch. With GPU instrumentation
 also on, the two explicit filters measured 1,652 and 930 µs.
 
+## Hardware point samples on two lighting inputs
+
+A separate M3 Ultra experiment used the original packed cube, directions
+and requested levels from two lighting dispatches. It compared each
+sample before the rest of the shader used the result. Both original
+full-dispatch comparisons remain strict failures.
+
+The reference uses an independent CPU model of the 1/256 spatial grid,
+rotated seams, exact corner weights and the selected mip interpolation.
+The experiment kept those operations in the shader. A Metal nearest
+sampler fetched each positive-weight texel at its center. On a face of
+width `N`, the major component has magnitude `N` and the two minors
+use `2*i + 1 - N` with the face's orientation. On a crossing, the
+outgoing minor becomes the new major and the old major moves to
+magnitude `N - 1`. The major is unique even on the last 1×1 level.
+For powers of two through 1,024 these normalized centers are exact
+binary fractions. The experiment retained explicit reads for other
+widths and retained the original point-filter path.
+
+| Cube SRV | Input rays | RGB components checked | Point fetch differences | Linear sample differences |
+| --- | ---: | ---: | ---: | ---: |
+| t15 | 1,053,889 | 3,161,667 | 0 | 2,909,213 |
+| t7 | 76,888 | 230,664 | 0 | 197,081 |
+
+The differences count individual RGB components against the reference.
+The original explicit reader also matched all 3,392,331 components.
+Reversing a seam direction changed 2,045,275 components. The two runs,
+one with API and shader validation and one without, gave identical
+counts. A separate 32,766-texel check compared the raw point fetch
+and explicit read across all faces and mips of a 64-square cube,
+including infinities and NaNs.
+
+Across the two inputs, 1,038,169 rays had at least two distinct packed
+words among their active taps. Unrestricted hardware linear sampling
+matched all three reference components on only **137** of those rays.
+Every hardware triple in these captures survived a binary16 round trip.
+This observation gives no guarantee about a different device or input.
+The results support testing hardware point fetches with exact arithmetic.
+They establish neither a performance gain nor agreement with the
+recorded final images.
+
 ## Reproduction and limits
 
 The [public physical test](tests/gpu_native_bindings/cube/precision.rs)
