@@ -281,6 +281,8 @@ pub struct Passes {
     pub level_calls: bool,
     /// Share a bounded null base for static root CBV rows in compute.
     pub compute_root_rows: bool,
+    /// Omit only CBV word checks proven redundant on this control path.
+    pub checked_cbv: bool,
     /// Contract a single-use fast multiply and fast add or subtract.
     pub fuse_products: bool,
     /// Lower non-precise binary32 dx.op.tertiary FMad to one fused operation.
@@ -422,6 +424,7 @@ impl Passes {
         share_zero_lod: false,
         level_calls: false,
         compute_root_rows: false,
+        checked_cbv: false,
         fuse_products: false,
         fuse_mad: false,
         reciprocal: false,
@@ -562,6 +565,7 @@ impl Default for Passes {
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             level_calls: cfg!(feature = "experimental-compute-level-calls"),
             compute_root_rows: cfg!(feature = "experimental-compute-root-rows"),
+            checked_cbv: cfg!(feature = "experimental-checked-cbv"),
             fuse_products: cfg!(feature = "experimental-fused-products"),
             fuse_mad: cfg!(feature = "experimental-fused-mad"),
             reciprocal: cfg!(feature = "experimental-reciprocal"),

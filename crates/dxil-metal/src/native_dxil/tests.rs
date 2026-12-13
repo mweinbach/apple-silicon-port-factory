@@ -6,6 +6,7 @@ use crate::{
 };
 
 mod atomics;
+mod checked_cbv;
 mod compute_root_rows;
 mod convergence;
 mod fused;

@@ -515,6 +515,9 @@ fn plan_emission(
 ) {
     if stage == ShaderStage::Compute {
         compute_guards(ir, plan);
+        if passes.checked_cbv {
+            plan.checked_cbv = emit::CheckedCbv::derive(ir, plan, optimizations);
+        }
         if passes.compute_root_rows {
             emit::ConstantRows::plan_compute(ir, plan, optimizations);
         }

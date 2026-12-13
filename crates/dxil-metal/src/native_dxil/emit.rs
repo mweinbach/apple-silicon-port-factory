@@ -8,6 +8,7 @@ use super::{
 };
 use std::fmt::Write;
 
+mod checked_cbv;
 mod constant_rows;
 mod constant_srv;
 mod entry_words;
@@ -19,6 +20,7 @@ mod record_reads;
 mod sample_join;
 mod sample_run;
 mod structured_words;
+pub(super) use checked_cbv::CheckedCbv;
 pub(super) use constant_rows::ConstantRows;
 pub(super) use constant_srv::ConstantSrvs;
 pub(super) use entry_words::EntryWords;
@@ -434,6 +436,7 @@ pub(super) fn body_with(
     plan.sample_guards.declare_footprints(s, ir, plan)?;
     plan.entry_words.verify(ir, plan)?;
     plan.constant_rows.verify(ir, plan)?;
+    plan.checked_cbv.verify(ir, plan)?;
     plan.texture_updates.verify(ir, plan)?;
     plan.output_vectors.declare(s, ir)?;
     let mut blocks = Vec::new();
@@ -1041,12 +1044,16 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             }
             let constant_cbv = i.result.is_some_and(|id| plan.constant_cbv.contains(&id));
             let constant_srv = i.result.is_some_and(|id| plan.constant_srvs.contains(id));
-            let row = i.result.and_then(|id| plan.constant_rows.base(id));
+            let proven = i.result.and_then(|id| plan.checked_cbv.base(id));
+            let row = proven.or_else(|| i.result.and_then(|id| plan.constant_rows.base(id)));
             let prepared = i.result.is_some_and(|id| plan.prepared_reads.contains(&id));
             if prepared && (!plan.prepared_gradients || !(constant_cbv || constant_srv)) {
                 return Err(invalid("prepared load escaped its checked fragment"));
             }
-            if constant_cbv {
+            if proven.is_some() {
+                let slot = table(r, "PFBuffer")?;
+                writeln!(s, "    device uint* words = {slot}.data;").unwrap();
+            } else if constant_cbv {
                 let (Binding::Root { offset }, Kind::ConstantBuffer { bytes }) =
                     (r.binding, r.kind)
                 else {

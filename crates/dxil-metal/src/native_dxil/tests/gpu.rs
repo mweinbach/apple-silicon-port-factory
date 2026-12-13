@@ -10,6 +10,7 @@ use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
 mod case;
+mod checked_cbv;
 mod compute_root_rows;
 mod convergence;
 mod gather;
