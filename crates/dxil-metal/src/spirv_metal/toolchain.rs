@@ -176,6 +176,27 @@ fn check_library_header(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+// A successful linker exit does not prove the input was consumed. Ignoring
+// an incompatible AIR file can still yield a correctly sized MTLB header.
+// Inspect only new shader links here. Header-only deployment probes and
+// compatibility checks on existing artifacts keep their separate contracts.
+fn check_shader_link(bytes: &[u8], target: Option<MetalTarget>) -> Result<(), Error> {
+    if let Some(target) = target {
+        target.check_deployment(bytes)?;
+    }
+    let exports = crate::formats::metal_exports(bytes).map_err(|e| Error::Convert {
+        code: ErrorCode::UnableToVerifyModule,
+        message: format!("invalid metallib link output: {e}"),
+    })?;
+    if exports.is_empty() {
+        return Err(Error::Convert {
+            code: ErrorCode::UnableToVerifyModule,
+            message: "metallib linked no exported functions".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn cache_only() -> bool {
     cache::source_compilation_disabled()
 }
@@ -403,7 +424,8 @@ impl MetalToolchain {
             .finish()
     }
 
-    /// Compile a complete MSL translation unit to a portable library for the resolved SDK.
+    /// Compile a shader translation unit to a portable library for the resolved SDK.
+    /// The library must contain at least one exported function and a nonempty payload.
     pub fn compile(&self, source: &str) -> Result<Vec<u8>, Error> {
         let result = self.compile_resolved(source);
         if self.target.is_some() {
@@ -438,11 +460,7 @@ impl MetalToolchain {
         )?;
         let bytes = fs::read(dir.0.join("shader.metallib"))
             .map_err(|e| Error::Io(format!("read shader.metallib: {e}")))?;
-        if let Some(target) = self.target {
-            target.check_deployment(&bytes)?;
-        } else {
-            check_library_header(&bytes)?;
-        }
+        check_shader_link(&bytes, self.target)?;
         Ok(bytes)
     }
 }
@@ -519,6 +537,61 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_ignored_air_even_with_a_consistent_header() {
+        // Empty function table and no AIR section. Also try a nonempty
+        // payload with no exports, and the expected deployment on both.
+        for size in [92usize, 108] {
+            let mut bytes = vec![0u8; size];
+            bytes[..4].copy_from_slice(b"MTLB");
+            for (at, value) in [
+                (16, size),
+                (24, 88),
+                (40, 92),
+                (56, 92),
+                (72, 92),
+                (80, size - 92),
+            ] {
+                bytes[at..at + 8].copy_from_slice(&(value as u64).to_le_bytes());
+            }
+            for target in [None, Some(MetalTarget::macos(26, 0))] {
+                if let Some(t) = target {
+                    bytes[11..16].copy_from_slice(&[0x81, 26, 0, 0, 0]);
+                    t.check_deployment(&bytes).unwrap();
+                }
+                check_library_header(&bytes).unwrap();
+                let err = check_shader_link(&bytes, target).unwrap_err();
+                assert!(matches!(
+                    err,
+                    Error::Convert {
+                        code: ErrorCode::UnableToVerifyModule,
+                        ..
+                    }
+                ));
+                if size > 92 {
+                    assert!(err.to_string().contains("no exported functions"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Xcode Metal tools"]
+    fn legacy_link_keeps_multiple_exports() {
+        let tools = MetalToolchain::discover_legacy(MslCompileOptions::legacy_msl31()).unwrap();
+        let lib = tools
+            .compile(
+                "kernel void first(device uint* p [[buffer(0)]]) { p[0] = 1u; }\n\
+             kernel void second(device uint* p [[buffer(0)]]) { p[0] = 2u; }",
+            )
+            .unwrap();
+        let names = crate::formats::metal_exports(&lib).unwrap();
+        assert_eq!(
+            names.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
 
     #[test]
     fn explicit_options_and_cache_only_fail_without_spawning() {
