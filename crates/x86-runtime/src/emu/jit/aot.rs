@@ -316,6 +316,12 @@ unsafe fn aot_translate_rec(
     } else {
         None
     };
+    let leaf = if aot_opt_enabled() && opt.joins == 0 {
+        // SAFETY: same text owner and cache as above.
+        unsafe { region::leaf::analyze(bc, &p, &tr_scratch.aot_text) }
+    } else {
+        None
+    };
     let cap = MAX_BLOCK_BYTES / 4;
     // Asm::emit initializes every word below pos. Fixups only read previously emitted
     // words and the copy below ends at pos, so leave the unused tail alone between blocks.
@@ -333,6 +339,11 @@ unsafe fn aot_translate_rec(
     }
     if record_spans {
         tr.pc_map = Some(Vec::with_capacity(p.k + 8));
+    }
+    tr.inline_leaf = leaf.filter(|_| tr.ras_miss != 0);
+    if tr.inline_leaf.is_some() && !budget_light_enabled() && p.k == 1 {
+        // A standalone direct call has no earlier body side exit to refund.
+        tr.budget_len += 2;
     }
     if let Some(plan) = cycle {
         plan.emit(&mut tr);

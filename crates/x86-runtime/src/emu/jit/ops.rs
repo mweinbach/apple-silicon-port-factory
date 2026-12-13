@@ -1886,6 +1886,9 @@ impl Tr<'_> {
                     if pushpop_enabled() {
                         // Plain pre-indexed return-address push (see `pushpop_enabled`).
                         self.mov_lit(T0, fall);
+                        if self.inline_leaf.is_some() {
+                            self.a.mov_rr(true, T3, g(4));
+                        }
                         self.a.str_pre(T0, g(4), -8);
                     } else {
                         self.a.addsub_ri(true, true, false, XA, g(4), 8, false);
@@ -1894,6 +1897,9 @@ impl Tr<'_> {
                         self.a.mov_rr(true, g(4), XA);
                     }
                     if self.ras_miss != 0 {
+                        if self.inline_leaf.is_some_and(|leaf| leaf.emit(self, fall)) {
+                            return;
+                        }
                         // RAS entry (fall, landing pad), then `bl` into the callee (the
                         // landing pad is the word after the `bl`, so the CPU's return
                         // predictor agrees with the RAS).

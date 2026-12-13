@@ -391,6 +391,8 @@ pub(super) struct Tr<'a> {
     pub(super) rdtscp_slow: usize,
     /// Static terminator target needs host dispatch (or is 0 / `__chkstk`).
     pub(super) target_host: bool,
+    /// Register-only callee proved inside the current immutable AOT text.
+    pub(super) inline_leaf: Option<region::leaf::Leaf>,
     /// Optional PE `IMAGE_VOLATILE_METADATA` table for the module containing this block
     /// (`PORT_JIT_VOLATILE_META=1`), enabling safe TSO elision for non-volatile accesses
     /// inside compiler-certified covered ranges.

@@ -633,3 +633,71 @@ fn predicated_periods_require_a_disjoint_accumulator_and_complete_mask() {
         assert_eq!(size(&pair.optimized), size(&pair.baseline));
     }
 }
+
+#[test]
+fn forward_register_leaf_keeps_stack_bytes_flags_and_ret_budget_exits() {
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for leaf in [
+        &[0x48, 0x8d, 0x52, 0xfd, 0xc3][..], // lea rdx,[rdx-3]; ret
+        &[0x8d, 0x81, 0x45, 0x23, 0x01, 0, 0xc3][..], // lea eax,[rcx+0x12345]; ret
+        &[0x49, 0x89, 0xd0, 0xc3][..],       // mov r8,rdx; ret
+    ] {
+        let mut code = vec![0xe8, 11, 0, 0, 0, 0x83, 0xe9, 1, 0x75, 0xf6]; // call; sub ecx,1; jne
+        code.resize(16, 0xcc);
+        code.extend(leaf);
+        for light in [false, true] {
+            for lazy in [false, true] {
+                let pair = Pair::build(&code, &[0, 5, 16], [1, 1], light, lazy);
+                let size = |a: &aot::VerifyAotBatch| a.hot_words(pair.base).len();
+                assert_ne!(size(&pair.optimized), size(&pair.baseline));
+                let mut cpu = Cpu::new_zeroed();
+                cpu.rip = pair.base;
+                cpu.jx.lb_on = 1;
+                cpu.last_bits.fill(16);
+                cpu.cf = true;
+                cpu.pfv = 0x5f;
+                cpu.gpr[0] = u64::MAX;
+                cpu.gpr[2] = 0x1000_0000_0000_0001;
+                for offset in [0, 1, 4, 7] {
+                    let mut stack = [0xa5u8; 64];
+                    let slot = 16 + offset;
+                    cpu.gpr[4] = stack.as_mut_ptr() as u64 + (slot + 8) as u64;
+                    for count in [1, 2, 35] {
+                        cpu.gpr[1] = count;
+                        for budget in (1..=16).chain([174, 175, 176, 1000]) {
+                            stack.fill(0xa5);
+                            let out = pair.check(&mut bc, &mut cache, &cpu, budget);
+                            let mut expected = [0xa5u8; 64];
+                            expected[slot..slot + 8]
+                                .copy_from_slice(&(pair.base + 5).to_le_bytes());
+                            assert_eq!(stack, expected);
+                            if budget == 1000 {
+                                assert_eq!(out.gpr[4], cpu.gpr[4]);
+                                assert_eq!(out.rip, pair.base + 10);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn forward_register_leaf_rejects_stack_aliases_effects_and_adjusted_returns() {
+    for leaf in [
+        &[0x48, 0x89, 0x04, 0x24, 0xc3][..], // mov [rsp],rax; ret
+        &[0x48, 0x89, 0xe0, 0xc3][..],       // mov rax,rsp; ret
+        &[0x48, 0x8d, 0x60, 8, 0xc3][..],    // lea rsp,[rax+8]; ret
+        &[0x48, 0x89, 0xc2, 0xc2, 8, 0][..], // mov rdx,rax; ret 8
+        &[0x48, 0x01, 0xc2, 0xc3][..],       // add rdx,rax; ret
+        &[0x48, 0x8b, 0x10, 0xc3][..],       // mov rdx,[rax]; ret
+    ] {
+        let mut code = vec![0xe8, 3, 0, 0, 0, 0xcc, 0xcc, 0xcc];
+        code.extend(leaf);
+        let pair = Pair::build(&code, &[0, 8], [1, 1], false, false);
+        let size = |a: &aot::VerifyAotBatch| a.hot_words(pair.base).len();
+        assert_eq!(size(&pair.optimized), size(&pair.baseline));
+    }
+}

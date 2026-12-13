@@ -2438,6 +2438,7 @@ pub(super) fn new_tr<'a>(
         rdtsc_slow: st.rdtsc_slow,
         rdtscp_slow: st.rdtscp_slow,
         target_host: p.target_host,
+        inline_leaf: None,
         vol_meta: if mem::volatile_meta_enabled() && !ops.is_empty() {
             let lo = to_mapped_addr(ops[0].ip);
             let last = ops[ops.len() - 1];

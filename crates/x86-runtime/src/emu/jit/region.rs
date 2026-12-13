@@ -5,6 +5,7 @@
 mod bounded;
 pub(super) mod cycles;
 mod facts;
+pub(super) mod leaf;
 
 use super::cache::{prep_block_with, resolved_host, Prep, RESOLVE_REC};
 use super::translate::{op_flags, Term};

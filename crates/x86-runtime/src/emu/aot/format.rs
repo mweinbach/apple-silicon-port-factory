@@ -148,6 +148,7 @@ pub(in crate::emu) fn codegen_hash() -> u64 {
             include_bytes!("../jit/region/bounded.rs"),
             include_bytes!("../jit/region/cycles.rs"),
             include_bytes!("../jit/region/facts.rs"),
+            include_bytes!("../jit/region/leaf.rs"),
             include_bytes!("../fast.rs"),
             include_bytes!("../fast/x87.rs"),
             include_bytes!("../fast/avx512.rs"),
