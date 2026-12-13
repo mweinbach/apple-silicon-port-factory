@@ -787,10 +787,16 @@ fn lower(
     let short_lines = helper && plan.short_gradient_lines && plan.shared_gradients.contains(&id);
     let rgb_plane = if !plan.rgb_words || !matches!(op, Operation::Level(_)) {
         None
-    } else if plan.rgb_split && (dim.cube || dim.axes < 3) {
-        Some("PFRgbSplit")
     } else {
-        Some("PFRgbSum<36>")
+        let sum = if plan.rgb_split && (dim.cube || dim.axes < 3) {
+            "PFRgbSplit"
+        } else {
+            "PFRgbSum<36>"
+        };
+        Some(RgbPlane {
+            sum,
+            centers: plan.cube_centers && dim.cube && !dim.array,
+        })
     };
     let emit_level = |s: &mut String| {
         if dim.cube {
@@ -1077,6 +1083,12 @@ fn lower(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::native_dxil) struct RgbPlane {
+    sum: &'static str,
+    centers: bool,
+}
+
 impl Shape {
     /// Fetch one view-relative mip. The original footprint, rounded array
     /// layer and immediate offset apply independently at each chosen level.
@@ -1087,7 +1099,7 @@ impl Shape {
         offset: &str,
         extra: &str,
         line: bool,
-        rgb_plane: Option<&'static str>,
+        rgb_plane: Option<RgbPlane>,
     ) {
         if self.cube {
             writeln!(s, "          auto pf_cube = pf_cube_project({spatial});").unwrap();
@@ -1097,9 +1109,14 @@ impl Shape {
             )
             .unwrap();
             writeln!(s, "            auto read_texel = [&](uint2 p, uint f) {{ return pf_tex.read(p, f{extra}, m); }};").unwrap();
-            let args = "pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel";
-            if let Some(plane) = rgb_plane {
-                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_cube_spatial<{plane}>({args});").unwrap();
+            let mut args = "pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel";
+            if let Some(RgbPlane { sum, centers }) = rgb_plane {
+                if centers {
+                    writeln!(s, "            uint pf_side = pf_tex.get_width(m);").unwrap();
+                    writeln!(s, "            if (pf_center_supported(t.meta, linear, pf_side)) return pf_center_filter<{sum}>(pf_tex, m, pf_cube.face, pf_cube.uv, int(pf_side));").unwrap();
+                    args = "pf_cube.face, pf_cube.uv, int(pf_side), linear, read_texel";
+                }
+                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_cube_spatial<{sum}>({args});").unwrap();
             }
             writeln!(s, "            return pf_cube_spatial({args});").unwrap();
             writeln!(s, "          }};").unwrap();
@@ -1148,8 +1165,8 @@ impl Shape {
             )
             .unwrap();
         } else {
-            if let Some(plane) = rgb_plane {
-                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_packed_spatial<{plane}, PFRgbSum<44>>({uv}, {args});").unwrap();
+            if let Some(RgbPlane { sum, .. }) = rgb_plane {
+                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_packed_spatial<{sum}, PFRgbSum<44>>({uv}, {args});").unwrap();
             }
             writeln!(s, "            return pf_packed_spatial({uv}, {args});").unwrap();
         }

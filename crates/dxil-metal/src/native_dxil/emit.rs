@@ -214,6 +214,10 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
             } else {
                 super::packed_filter::CUBE_MSL
             });
+            if plan.cube_centers {
+                s.push('\n');
+                s.push_str(include_str!("texture/cube_centers.metal"));
+            }
         }
         if plan.access.iter().any(|a| {
             a.packed_samplers.is_some()

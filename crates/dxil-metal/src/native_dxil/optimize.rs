@@ -243,6 +243,8 @@ pub struct Passes {
     pub rgb_words: bool,
     /// Accumulate exact unsigned plane and cube products as split binary32 values.
     pub rgb_split: bool,
+    /// Transport exact packed cube taps through the point sampler.
+    pub cube_centers: bool,
     /// Split signed planar accumulation into two words on compute filters.
     pub plane_words: bool,
     /// Round packed spatial coordinates with one fused operation on bounded axes.
@@ -382,6 +384,7 @@ impl Passes {
         direct_zero_lod: false,
         rgb_words: false,
         rgb_split: false,
+        cube_centers: false,
         plane_words: false,
         fixed_axis: false,
         volume_weights: false,
@@ -512,6 +515,7 @@ impl Default for Passes {
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
             rgb_words: cfg!(feature = "experimental-rgb-words"),
             rgb_split: cfg!(feature = "experimental-rgb-split"),
+            cube_centers: cfg!(feature = "experimental-cube-centers"),
             plane_words: cfg!(feature = "experimental-plane-words"),
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),
@@ -902,6 +906,19 @@ pub(super) fn rgb_words(
                     "rgb_words",
                     i,
                     "accumulate R11G11B10 spatial samples in paired uints",
+                ));
+            }
+            if passes.cube_centers
+                && matches!(
+                    plan.access[plan.handles[&i.args[0]]].kind,
+                    super::ResourceKind::TextureCube { component: 9 }
+                )
+            {
+                plan.cube_centers = true;
+                changes.push(Optimization::inst(
+                    "cube_centers",
+                    i,
+                    "sample exact packed texels at the centers of power-of-two cube faces",
                 ));
             }
             if passes.volume_weights

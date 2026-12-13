@@ -600,6 +600,7 @@ pub(super) struct Plan {
     /// Use paired 32-bit words on an authenticated unsigned view.
     pub rgb_words: bool,
     pub rgb_split: bool,
+    pub cube_centers: bool,
     /// Use two unsigned words for signed planar and cube sums.
     pub plane_words: bool,
     /// Round packed spatial coordinates with one fused operation on bounded axes.
@@ -711,6 +712,7 @@ impl Plan {
             level_calls: Default::default(),
             rgb_words: false,
             rgb_split: false,
+            cube_centers: false,
             plane_words: false,
             fixed_axis: false,
             native_saturates: None,

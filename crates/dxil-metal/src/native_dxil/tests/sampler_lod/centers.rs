@@ -1,0 +1,167 @@
+use super::*;
+
+#[test]
+fn keep_the_checked_filter_and_original_slot_at_every_site() {
+    assert!(!Passes::NONE.cube_centers);
+    assert_eq!(
+        Passes::default().cube_centers,
+        cfg!(feature = "experimental-cube-centers")
+    );
+    let opts = CompileOptions::default();
+    for (code, outputs) in [(CUBES, 1), (LAYERS, 3)] {
+        let rs = image_root(outputs);
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        let translate = |passes| translate_with_passes(&req, passes).unwrap();
+        assert_eq!(
+            translate(Passes {
+                cube_centers: true,
+                ..Passes::NONE
+            }),
+            translate_unoptimized(&req).unwrap()
+        );
+        for rgb_split in [false, true] {
+            let passes = Passes {
+                rgb_split,
+                ..RGB_WORDS
+            };
+            let before = translate(passes);
+            let mut after = translate(Passes {
+                cube_centers: true,
+                ..passes
+            });
+            if code == LAYERS {
+                assert_eq!(before, after);
+                continue;
+            }
+            // This entry also uses a cube array and both kinds of gather.
+            // Only the non-array explicit cube level may select a point tap.
+            assert_eq!(
+                after
+                    .optimizations
+                    .iter()
+                    .filter(|c| c.pass == "cube_centers")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                after
+                    .msl
+                    .matches("pf_center_supported(t.meta, linear, pf_side)")
+                    .count(),
+                1
+            );
+            let sum = if rgb_split {
+                "PFRgbSplit"
+            } else {
+                "PFRgbSum<36>"
+            };
+            assert!(after
+                .msl
+                .contains(&format!("return pf_center_filter<{sum}>(pf_tex, m,")));
+            assert_eq!(
+                after
+                    .msl
+                    .matches(&format!("return pf_cube_spatial<{sum}>"))
+                    .count(),
+                2
+            );
+            assert_eq!(after.msl.matches("return pf_cube_spatial(").count(), 2);
+            assert!(after
+                .msl
+                .contains("tex.sample(point, pf_center_dir(face, d, u, v), level(float(m)))"));
+            let header = concat!("\n", include_str!("../../texture/cube_centers.metal"));
+            assert_eq!(after.msl.matches(header).count(), 1);
+            after.msl = after
+                .msl
+                .replacen(header, "", 1)
+                .replace(
+                    "int(pf_side), linear, read_texel",
+                    "int(pf_tex.get_width(m)), linear, read_texel",
+                )
+                .split_inclusive('\n')
+                .filter(|line| {
+                    !line.contains("uint pf_side = ") && !line.contains("if (pf_center_supported(")
+                })
+                .collect();
+            after.optimizations.retain(|c| c.pass != "cube_centers");
+            assert_eq!(before, after);
+        }
+        let mut ir = imported(code);
+        ir.disable_optimizations = true;
+        let mut plan = verify::prepare(&mut ir, Some(&rs)).unwrap();
+        let flags = Passes {
+            cube_centers: true,
+            ..RGB_WORDS
+        };
+        assert!(link_access(&mut ir, Some(&rs), &mut plan, Some(flags))
+            .unwrap()
+            .is_empty());
+        assert!(!plan.cube_centers && !plan.rgb_words);
+    }
+}
+
+#[test]
+fn dyadic_centers_survive_seam_rotation_and_half_coordinates() {
+    // The point sampler always sees one strict major of magnitude N.
+    // The two minor projections are odd numerators shifted by -N.
+    // Crossing either edge replaces the old major by +/-(N - 1),
+    // which lands at the first or last texel, including a unit face.
+    for shift in 0..=10 {
+        let side = 1i32 << shift;
+        let n = side as f32;
+        for i in 0..side {
+            let minor = 2 * i + 1 - side;
+            for (component, expected) in [
+                (minor, i),
+                (-minor, side - 1 - i),
+                (side - 1, side - 1),
+                (1 - side, 0),
+            ] {
+                assert!(component.abs() < side);
+                let ratio = component as f32 / n;
+                let unit = ratio * 0.5 + 0.5;
+                assert_eq!(unit * n, expected as f32 + 0.5);
+                // Every center has at most eleven significant binary
+                // digits, even after reflection across the face.
+                assert_eq!((unit * 2048.0).fract(), 0.0);
+            }
+        }
+    }
+    // An odd width cannot use the same representability argument.
+    assert_ne!((0.5f32 / 3.0 * 2048.0).fract(), 0.0);
+}
+
+#[test]
+#[ignore = "requires the offline Metal toolchain"]
+fn compile_centers_with_inline_and_shared_cube_levels() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let opts = CompileOptions::default();
+    for (code, rs, level_calls) in [
+        (CUBES, image_root(1), false),
+        (level_calls::CODE, level_calls::layout(), true),
+    ] {
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        for rgb_split in [false, true] {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    cube_centers: true,
+                    level_calls,
+                    rgb_split,
+                    ..RGB_WORDS
+                },
+            )
+            .unwrap();
+            assert_eq!(t.msl.matches("return pf_center_filter<").count(), 1);
+            assert_eq!(t.msl.contains("= pf_compute_level"), level_calls);
+            for target in [
+                MetalTarget::macos(26, 0),
+                MetalTarget::ios(26, 0),
+                MetalTarget::ios_simulator(26, 0),
+            ] {
+                let tool = MetalToolchain::discover(target).unwrap();
+                assert!(tool.compile(&t.msl).unwrap().starts_with(b"MTLB"));
+            }
+        }
+    }
+}
