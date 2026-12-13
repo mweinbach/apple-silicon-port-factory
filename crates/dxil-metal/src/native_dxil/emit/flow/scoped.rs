@@ -413,6 +413,7 @@ pub(super) enum GuardMode {
     Separate,
     Group,
     Branches,
+    NestedBranches,
     AfterWave(usize),
     Split(super::Split),
 }
@@ -443,7 +444,10 @@ pub(super) fn write(
     // those guards and all helper-lane schedules exactly as planned.
     let (limits, split) = match mode {
         GuardMode::Separate => (None, None),
-        GuardMode::AfterWave(_) | GuardMode::Branches if branches::bounded(loops, blocks.len()) => {
+        GuardMode::AfterWave(_) | GuardMode::Branches | GuardMode::NestedBranches
+            if branches::bounded(loops, blocks.len()) =>
+        {
+            let nested = matches!(mode, GuardMode::NestedBranches);
             let start = if let GuardMode::AfterWave(n) = mode {
                 for &b in &order[..n] {
                     super::selector_block(out, ir, blocks, b, exit, 1)?;
@@ -456,7 +460,11 @@ pub(super) fn write(
                 out,
                 ir,
                 blocks,
-                branches::Entry::Start { start, exit },
+                branches::Entry::Start {
+                    start,
+                    exit,
+                    nested,
+                },
                 &order,
                 loops,
                 &pos,
@@ -465,7 +473,9 @@ pub(super) fn write(
             return Ok(());
         }
         GuardMode::AfterWave(_) => return Err(super::invalid("unbounded wave tail")),
-        GuardMode::Group | GuardMode::Branches => (Some(entry_limits(ir, &order, &pos)), None),
+        GuardMode::Group | GuardMode::Branches | GuardMode::NestedBranches => {
+            (Some(entry_limits(ir, &order, &pos)), None)
+        }
         GuardMode::Split(site) => (None, Some(site)),
     };
     let mut guards = Vec::<Guard>::new();
@@ -882,6 +892,95 @@ mod tests {
     }
 
     #[test]
+    fn include_only_private_arithmetic_exits_in_inner_loops() {
+        let branch = |yes, no| Exit::Branch { cond: 0, yes, no };
+        let mut ir = guarded_graph(vec![
+            Exit::Jump(1),
+            branch(2, 7),
+            branch(3, 5),
+            branch(4, 2),
+            Exit::Jump(6),
+            Exit::Jump(6),
+            branch(1, 7),
+            Exit::Return,
+        ]);
+        let (container, profile, _, _, module) =
+            crate::native_dxil::checked_module(include_bytes!("../../fixtures/waves.dxil"), None)
+                .unwrap();
+        ir.wave = crate::native_dxil::decode::import(&module, &container, profile)
+            .unwrap()
+            .wave;
+        ir.values.extend(
+            [Data::Bits(7), Data::Result]
+                .into_iter()
+                .map(|data| Value { ty: UINT, data }),
+        );
+        let add = || Op::Binary { code: 0, flags: 0 };
+        ir.blocks[4].code.push(Inst {
+            loc: Location {
+                block: 4,
+                instruction: 0,
+            },
+            result: Some(2),
+            op: add(),
+            args: vec![1, 1],
+        });
+        let inside = |ir: &Shader| {
+            let text = render_mode(ir, GuardMode::NestedBranches);
+            let (before, after) = text.split_once("} while (block_id == 2u);").unwrap();
+            assert!(after.contains("visit_5();"));
+            assert_eq!(text.matches("block_id = 4u;").count(), 1);
+            before.contains("visit_4();")
+        };
+        assert!(inside(&ir));
+        let prior = render_mode(&ir, GuardMode::Branches);
+        assert!(prior
+            .split_once("} while (block_id == 2u);")
+            .unwrap()
+            .1
+            .contains("visit_4();"));
+        // Drive the inner branch to the optional-nesting bound. The
+        // continuing edge 3 -> 2 must skip the adjacent private exit 4.
+        for extra in [22, 23] {
+            let first = ir.blocks.len();
+            ir.blocks[0].exit = Exit::Jump(first);
+            for k in 0..extra {
+                ir.blocks.push(Block {
+                    exit: Exit::Jump(if k + 1 == extra { 1 } else { first + k + 1 }),
+                    ..Default::default()
+                });
+            }
+            let text = render_mode(&ir, GuardMode::NestedBranches);
+            let (body, _) = text.split_once("} while (block_id == 2u);").unwrap();
+            let (_, guarded) = body.split_once("if (block_id == 4u) {").unwrap();
+            assert!(guarded.trim_start().starts_with("visit_4();"), "{text}");
+            ir.blocks.truncate(first);
+            ir.blocks[0].exit = Exit::Jump(1);
+        }
+        ir.blocks[4].code[0].op = Op::Binary { code: 4, flags: 0 };
+        assert!(!inside(&ir));
+        ir.blocks[4].code[0].op = add();
+        for opcode in [80, 111, 244, 245] {
+            ir.blocks[3].code.push(Inst {
+                loc: Location {
+                    block: 3,
+                    instruction: 0,
+                },
+                result: None,
+                op: Op::Dx { opcode, callee: 1 },
+                args: vec![1],
+            });
+            assert!(!inside(&ir));
+            ir.blocks[3].code.clear();
+        }
+        ir.disable_optimizations = true;
+        assert!(!inside(&ir));
+        ir.disable_optimizations = false;
+        ir.wave = Default::default();
+        assert!(!inside(&ir));
+    }
+
+    #[test]
     fn edge_regions_follow_every_path_through_crossing_diamonds() {
         // Enumerate every DAG on six ordered blocks with a mandatory
         // successor edge to the next block and one arbitrary forward edge.
@@ -1020,6 +1119,7 @@ mod tests {
         let expected = render_mode(&ir, GuardMode::Group);
         assert_eq!(expected.matches("do {").count(), 24);
         assert_eq!(render_mode(&ir, GuardMode::Branches), expected);
+        assert_eq!(render_mode(&ir, GuardMode::NestedBranches), expected);
     }
 
     #[test]
@@ -1052,6 +1152,97 @@ mod tests {
         let (_, after_outer) = after_inner.split_once("} while (block_id == 1u);").unwrap();
         assert!(after_outer.contains("if (block_id == 6u)"), "{text}");
         assert!(after_outer.contains("visit_7();"), "{text}");
+    }
+
+    #[test]
+    fn nested_bypasses_move_only_fully_defined_dominated_snapshots() {
+        let branch = |yes, no| Exit::Branch { cond: 0, yes, no };
+        let mut ir = guarded_graph(vec![
+            Exit::Jump(1),
+            branch(2, 8),
+            branch(6, 3),
+            branch(4, 5),
+            branch(3, 5),
+            Exit::Jump(6),
+            Exit::Jump(7),
+            branch(1, 8),
+            Exit::Return,
+        ]);
+        let (container, profile, _, _, module) =
+            crate::native_dxil::checked_module(include_bytes!("../../fixtures/waves.dxil"), None)
+                .unwrap();
+        ir.wave = crate::native_dxil::decode::import(&module, &container, profile)
+            .unwrap()
+            .wave;
+        ir.values.extend(
+            [
+                Data::Bits(7),
+                Data::Bits(9),
+                Data::Result,
+                Data::Result,
+                Data::Result,
+                Data::Undef,
+            ]
+            .into_iter()
+            .map(|data| Value { ty: UINT, data }),
+        );
+        let inst = |block, result, op, args| Inst {
+            loc: Location {
+                block,
+                instruction: 0,
+            },
+            result,
+            op,
+            args,
+        };
+        ir.blocks[2].code.push(inst(
+            2,
+            Some(3),
+            Op::Binary { code: 0, flags: 0 },
+            vec![1, 2],
+        ));
+        ir.blocks[5]
+            .code
+            .push(inst(5, Some(4), Op::Phi(vec![3, 4]), vec![3, 1]));
+        ir.blocks[6]
+            .code
+            .push(inst(6, Some(5), Op::Phi(vec![2, 5]), vec![3, 4]));
+        let moved = |ir: &Shader| {
+            let text = render_mode(ir, GuardMode::NestedBranches);
+            let at = |b: usize, id: usize| {
+                text.split_once(&format!("visit_{b}();"))
+                    .unwrap()
+                    .1
+                    .trim_start()
+                    .starts_with(&format!("const auto next{id} = v3;"))
+            };
+            (at(2, 5), at(3, 4))
+        };
+        assert_eq!(moved(&ir), (true, true));
+        ir.disable_optimizations = true;
+        assert_eq!(moved(&ir), (false, false));
+        ir.disable_optimizations = false;
+        ir.blocks[5].code[0].args[1] = 6;
+        assert_eq!(moved(&ir), (false, false));
+        ir.blocks[5].code[0].args[1] = 1;
+        ir.blocks[8].code.push(inst(
+            8,
+            None,
+            Op::Dx {
+                opcode: 111,
+                callee: 1,
+            },
+            vec![],
+        ));
+        assert_eq!(moved(&ir), (false, false));
+        ir.blocks[8].code.clear();
+        // The bypass at 2 can no longer initialize the join at 6.
+        ir.blocks[1].exit = branch(2, 6);
+        ir.blocks[6].code[0].op = Op::Phi(vec![1, 2, 5]);
+        ir.blocks[6].code[0].args = vec![1, 3, 4];
+        assert_eq!(moved(&ir), (false, true));
+        ir.wave = Default::default();
+        assert_eq!(moved(&ir), (false, false));
     }
 
     #[test]

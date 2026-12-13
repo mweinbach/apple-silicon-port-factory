@@ -575,6 +575,7 @@ pub(super) struct Plan {
     pub group_guards: bool,
     /// Place mutually exclusive single-entry regions inside the original edge.
     pub branch_regions: bool,
+    pub nested_branches: bool,
     /// Structured iterations before a subsequent fragment derivative.
     pub quad_read_loops: super::emit::QuadReadLoops,
     /// Fixed offsets within a single checked structured SRV element.
@@ -698,6 +699,7 @@ impl Plan {
             inactive_tests: Vec::new(),
             group_guards: false,
             branch_regions: false,
+            nested_branches: false,
             quad_read_loops: Default::default(),
             record_reads: Default::default(),
             fragment_tail: Default::default(),

@@ -107,6 +107,12 @@ fn transfer(s: &mut String, ir: &Shader, b: usize, exit: &str, depth: usize) -> 
     transfer_with(s, ir, b, exit, depth, None, |_, _, _| Ok(()))
 }
 
+#[derive(Clone, Copy)]
+enum Seed {
+    Literal(usize),
+    Nested(usize),
+}
+
 /// An edge body observes the simultaneous phi copies and the new selector.
 /// In a switch this runs inside the case scope, before its break.
 fn transfer_with(
@@ -115,12 +121,12 @@ fn transfer_with(
     b: usize,
     exit: &str,
     depth: usize,
-    seed: Option<usize>,
+    seed: Option<Seed>,
     mut after: impl FnMut(&mut String, usize, usize) -> Result<()>,
 ) -> Result<()> {
     let mut edge = |s: &mut String, to: usize, depth: usize| -> Result<()> {
         let mut t = String::new();
-        if seed != Some(to) {
+        if !matches!(seed, Some(Seed::Literal(j) | Seed::Nested(j)) if j == to) {
             copies(&mut t, ir, b, to)?;
         }
         writeln!(t, "block_id = {to}u;").unwrap();
@@ -131,7 +137,11 @@ fn transfer_with(
         Exit::Return => indented(s, exit, depth),
         Exit::Jump(to) => edge(s, to, depth)?,
         Exit::Branch { cond, yes, no } => {
-            if let Some(join) = seed {
+            if let Some(Seed::Nested(join)) = seed {
+                let mut incoming = String::new();
+                copy_values(&mut incoming, ir, b, join)?;
+                indented(s, &incoming, depth);
+            } else if let Some(Seed::Literal(join)) = seed {
                 // Only the literal incoming edge moves. Leave the selector
                 // and all loop-exit snapshots at their original sites.
                 let pairs = scoped::literal_pairs(ir, b, join)
@@ -571,6 +581,7 @@ pub(super) fn write(
             let mode = match (split, after_wave) {
                 (Some(site), _) => scoped::GuardMode::Split(site),
                 (_, Some(start)) => scoped::GuardMode::AfterWave(start),
+                _ if plan.nested_branches => scoped::GuardMode::NestedBranches,
                 _ if plan.branch_regions => scoped::GuardMode::Branches,
                 _ if plan.group_guards => scoped::GuardMode::Group,
                 _ => scoped::GuardMode::Separate,

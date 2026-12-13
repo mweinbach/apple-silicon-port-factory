@@ -64,6 +64,8 @@ pub struct Passes {
     pub group_guards: bool,
     /// Emit single-predecessor intervals on their incoming edge in a checked compute loop.
     pub branch_regions: bool,
+    /// Seed dominated bypasses and enclose single-owner arithmetic exits.
+    pub nested_branches: bool,
     /// Vote on ordered descriptor failures once per independent iteration.
     pub quad_read_loops: bool,
     /// Use one quad reduction to select fault, exit or another iteration.
@@ -300,6 +302,7 @@ impl Passes {
         direct_phi_edges: false,
         group_guards: false,
         branch_regions: false,
+        nested_branches: false,
         quad_read_loops: false,
         iteration_vote: false,
         latch_copies: false,
@@ -434,6 +437,7 @@ impl Default for Passes {
             direct_phi_edges: cfg!(feature = "experimental-direct-phi-edges"),
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
+            nested_branches: cfg!(feature = "experimental-nested-branches"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
             iteration_vote: cfg!(feature = "experimental-iteration-vote"),
             latch_copies: cfg!(feature = "experimental-latch-copies"),
@@ -818,6 +822,7 @@ pub(super) fn run_with(
     }
     plan.group_guards = passes.group_guards && super::wave::is_compute(ir);
     plan.branch_regions = passes.branch_regions && super::wave::is_compute(ir);
+    plan.nested_branches = plan.branch_regions && passes.nested_branches;
     if passes.narrow_reads {
         select_lanes(ir, plan, true, &mut changes)?;
     }

@@ -1,7 +1,7 @@
 //! Emit contiguous, single-entry parts of a checked schedule in the branch
 //! that owns them. Keep the selector at every edge, including the last edge
 //! of an arm. Crossing paths can still join at a later guarded block.
-use super::super::{invalid, transfer_with, Exit};
+use super::super::{invalid, transfer_with, Exit, Seed};
 use super::{cfg, entry_limits, indented, unsupported, Result, Shader};
 use std::collections::BTreeMap;
 
@@ -21,12 +21,100 @@ pub(super) fn bounded(loops: &cfg::Loops, count: usize) -> bool {
     true
 }
 
+/// A direct bypass can initialize its forward join before testing the
+/// branch. For a nested loop that avoids carrying last iteration's scratch
+/// through unrelated exits. Keep the exact assignments on every other edge.
+fn nested_bypasses(
+    ir: &Shader,
+    order: &[usize],
+    loops: &cfg::Loops,
+    pos: &[usize],
+) -> Result<BTreeMap<usize, usize>> {
+    use crate::native_dxil::{
+        ir::{Op, FLOAT, UINT},
+        wave,
+    };
+
+    let mut result = BTreeMap::new();
+    // An undef phi edge may have omitted its assignment. Do not introduce
+    // even a private read of such a value, including via another phi.
+    if loops.len() < 2
+        || ir.disable_optimizations
+        || !wave::is_compute(ir)
+        || !ir.refined.is_empty()
+        || ir.blocks.iter().any(|block| {
+            wave::call_site(block).is_some()
+                || block
+                    .code
+                    .iter()
+                    .any(|i| matches!(i.op, Op::Phi(_)) && i.args.iter().any(|&v| ir.undef(v)))
+        })
+    {
+        return Ok(result);
+    }
+    let pred = cfg::predecessors(&ir.blocks)?;
+    let dom = cfg::dominators(&cfg::order(&ir.blocks)?, &pred);
+    let mut parent = vec![None; ir.blocks.len()];
+    for &h in order {
+        if let Some(body) = loops.get(&h) {
+            for &b in body {
+                if h != b {
+                    parent[b] = Some(h);
+                }
+            }
+        }
+    }
+    for (&h, body) in loops {
+        let Some(outer) = parent[h] else { continue };
+        let end = pos[h] + body.len();
+        let mut b = h;
+        for _ in 0..MAX_DEPTH {
+            if b == outer || !loops[&outer].contains(&b) {
+                break;
+            }
+            if let Exit::Branch { yes, no, .. } = ir.blocks[b].exit {
+                for (join, arm) in [(yes, no), (no, yes)] {
+                    // A direct edge plus strict dominance makes b the
+                    // immediate dominator. No use of an old destination
+                    // is then reachable from b before a fresh definition.
+                    if pos[arm] <= pos[b]
+                        || pos[arm] >= end
+                        || pos[join] < end
+                        || !loops[&outer].contains(&join)
+                        || loops.contains_key(&join)
+                        || dom[join] != Some(b)
+                        || pred[join].len() < 2
+                        || pred[join].iter().any(|&p| ir.sample_joins.skip_arm(p))
+                    {
+                        continue;
+                    }
+                    let mut phis = ir.blocks[join]
+                        .code
+                        .iter()
+                        .take_while(|i| matches!(i.op, Op::Phi(_)));
+                    if (1..=4).contains(&phis.clone().count())
+                        && phis.all(|i| {
+                            matches!(i.result.and_then(|v| ir.ty(v).ok()), Some(UINT | FLOAT))
+                        })
+                    {
+                        result.insert(b, join);
+                    }
+                }
+            }
+            let Some(up) = dom[b] else { break };
+            b = up;
+        }
+    }
+    Ok(result)
+}
+
 struct Schedule<'a> {
     ir: &'a Shader,
     blocks: &'a [String],
     exit: &'a str,
     order: &'a [usize],
     defaults: Option<&'a BTreeMap<usize, usize>>,
+    nested: BTreeMap<usize, usize>,
     // All fields below use positions in the loop-contiguous schedule.
     loop_end: Vec<Option<usize>>,
     limit: Vec<usize>,
@@ -38,6 +126,7 @@ pub(super) enum Entry<'a> {
     Start {
         start: usize,
         exit: &'a str,
+        nested: bool,
     },
     /// The first active block may be anywhere in the suffix. A lane
     /// that returned in the masked prefix skips the suffix altogether.
@@ -58,8 +147,12 @@ pub(super) fn write(
     pos: &[usize],
 ) -> Result<()> {
     let n = order.len();
-    let (start, exit, frontier, defaults) = match entry {
-        Entry::Start { start, exit } => {
+    let (start, exit, frontier, defaults, nested) = match entry {
+        Entry::Start {
+            start,
+            exit,
+            nested,
+        } => {
             // A prefix can transfer to any of these forward entries.
             // Never treat the first loop as unconditional on a bypass.
             let frontier = order[..start]
@@ -68,7 +161,7 @@ pub(super) fn write(
                 .map(|to| pos[to])
                 .max()
                 .unwrap_or(0);
-            (start, exit, frontier, None)
+            (start, exit, frontier, None, nested && start == 0)
         }
         Entry::Tail {
             start,
@@ -78,7 +171,7 @@ pub(super) fn write(
             if !(start..=n).contains(&frontier) {
                 return Err(invalid("invalid fragment join boundary"));
             }
-            (start, "block_id = ~0u;", frontier, Some(defaults))
+            (start, "block_id = ~0u;", frontier, Some(defaults), false)
         }
     };
     let mut owner = vec![None; n];
@@ -112,22 +205,107 @@ pub(super) fn write(
             skip[i] = skip[i].max(until);
         }
     }
-    Schedule {
+    let mut schedule = Schedule {
         ir,
         blocks,
         exit,
         order,
         defaults,
+        nested: if nested {
+            nested_bypasses(ir, order, loops, pos)?
+        } else {
+            BTreeMap::new()
+        },
         loop_end,
         limit: entry_limits(ir, order, pos),
         owner,
         skip,
+    };
+    if nested {
+        schedule.include_private_exits(loops, pos);
     }
-    .region(out, start, n, 1, false, frontier)?;
+    schedule.region(out, start, n, 1, false, frontier)?;
     Ok(())
 }
 
 impl Schedule<'_> {
+    /// Include an immediately adjacent, private arithmetic exit in the
+    /// lexical loop. It runs once on its original edge. No lane can reach
+    /// it from another position, and it only jumps forward in this parent.
+    fn include_private_exits(&mut self, loops: &cfg::Loops, pos: &[usize]) {
+        use crate::native_dxil::{
+            ir::{Op, FLOAT, UINT},
+            wave,
+        };
+
+        let ir = self.ir;
+        if loops.len() < 2
+            || ir.disable_optimizations
+            || !wave::is_compute(ir)
+            || ir.blocks.iter().any(|b| wave::call_site(b).is_some())
+        {
+            return;
+        }
+        let mut enclosing_end = vec![0; self.order.len()];
+        for &h in self.order {
+            let Some(body) = loops.get(&h) else { continue };
+            let start = pos[h];
+            let end = start + body.len();
+            let outer_end = enclosing_end[start];
+            for &b in body {
+                enclosing_end[pos[b]] = end;
+            }
+            if end >= outer_end || self.loop_end[end].is_some() {
+                continue;
+            }
+            // The owner's sentinel also excludes duplicate conditional edges.
+            let Some(from) = self.owner[end].filter(|p| (start..end).contains(p)) else {
+                continue;
+            };
+            let exit = &ir.blocks[self.order[end]];
+            if !matches!(ir.blocks[self.order[from]].exit, Exit::Branch { .. })
+                || !matches!(exit.exit, Exit::Jump(to) if end < pos[to] && pos[to] < outer_end)
+                || !(1..=32).contains(&exit.code.len())
+                || body.iter().any(|&b| {
+                    ir.blocks[b].code.iter().any(|i| {
+                        matches!(
+                            i.op,
+                            Op::Dx {
+                                opcode: 80 | 244..=246,
+                                ..
+                            }
+                        )
+                    })
+                })
+                || !exit.code.iter().all(|i| {
+                    matches!(i.result.and_then(|v| ir.ty(v).ok()), Some(UINT | FLOAT))
+                        && match i.op {
+                            Op::Binary {
+                                code: 0..=2 | 10..=12,
+                                ..
+                            }
+                            | Op::Cast(5) => true,
+                            Op::Binary { code: 7 | 8, .. } => {
+                                ir.uint(i.args[1]).is_ok_and(|bits| bits < 32)
+                            }
+                            _ => false,
+                        }
+                })
+            {
+                continue;
+            }
+            // Keep each back edge pending over the extra block, including
+            // when a depth-limited schedule still needs a selector guard.
+            self.loop_end[start] = Some(end + 1);
+            for &b in body {
+                if ir.blocks[b].exit.targets().contains(&h) {
+                    let last = &mut self.skip[pos[b]];
+                    *last = (*last).max(end + 1);
+                }
+            }
+        }
+    }
+
     /// A nonzero initial frontier guards external entries. Return the farthest
     /// destination that a lane can carry out of this interval. Every call
     /// consumes disjoint children, so no block or edge code is duplicated.
@@ -194,7 +372,11 @@ impl Schedule<'_> {
                 }
                 skip = skip.max(self.skip[i]);
                 indented(out, &self.blocks[b], depth + 1);
-                let seed = self.defaults.and_then(|m| m.get(&b).copied());
+                let seed = self
+                    .defaults
+                    .and_then(|m| m.get(&b).copied())
+                    .map(Seed::Literal)
+                    .or_else(|| self.nested.get(&b).copied().map(Seed::Nested));
                 transfer_with(out, self.ir, b, self.exit, depth + 1, seed, |s, to, d| {
                     if let Some((a, z)) = arms.remove(&to) {
                         skip = skip.max(self.region(s, a, z, d, false, 0)?);
