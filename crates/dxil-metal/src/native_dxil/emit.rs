@@ -310,6 +310,13 @@ pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
     Ok(source_with_gradients(ir, plan, entry, false)?.0)
 }
 
+// A checked loop rotation never takes over a scheduled access edge.
+pub(super) fn scheduled_exit(ir: &Shader, b: usize) -> bool {
+    ir.null_regions.get(b).is_some()
+        || ir.sample_joins.skip_arm(b)
+        || ir.sample_joins.priorities.contains_key(&b)
+}
+
 pub(super) fn source_with_gradients(
     ir: &Shader,
     plan: &Plan,
@@ -483,6 +490,9 @@ pub(super) fn body_with(
     plan.entry_words.verify(ir, plan)?;
     plan.constant_rows.verify(ir, plan)?;
     plan.checked_cbv.verify(ir, plan)?;
+    if let Some(rotation) = &plan.rotated_exits {
+        rotation.verify(ir, plan)?;
+    }
     plan.guarded_floors.verify(ir, plan)?;
     plan.observed_halves.verify(ir, plan)?;
     plan.loop_values.declare(s, ir, plan, masked)?;

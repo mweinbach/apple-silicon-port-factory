@@ -5,6 +5,8 @@ use super::*;
 use crate::native_dxil::{graphics, wave};
 use std::collections::BTreeSet;
 
+pub(super) mod rotate;
+
 #[cfg(test)]
 mod tests;
 

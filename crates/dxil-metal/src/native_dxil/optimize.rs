@@ -11,6 +11,7 @@ mod coordinates;
 mod direct_phi_edges;
 mod exit_tails;
 pub(super) use exit_tails::independent_exits;
+pub(super) use exit_tails::rotate::Rotation;
 mod guarded_floors;
 mod guarded_roots;
 mod identities;
@@ -94,6 +95,8 @@ pub struct Passes {
     pub direct_loop_exits: bool,
     /// Take one exit snapshot for matching header and latch values.
     pub carried_exits: bool,
+    /// Share a scalar projection across equivalent early and ordinary loop exits.
+    pub rotated_exits: bool,
     /// Vote on ordered descriptor failures once per independent iteration.
     pub quad_read_loops: bool,
     /// Use one quad reduction to select fault, exit or another iteration.
@@ -385,6 +388,7 @@ impl Passes {
         nested_branches: false,
         direct_loop_exits: false,
         carried_exits: false,
+        rotated_exits: false,
         quad_read_loops: false,
         iteration_vote: false,
         latch_copies: false,
@@ -551,6 +555,7 @@ impl Default for Passes {
             nested_branches: cfg!(feature = "experimental-nested-branches"),
             direct_loop_exits: cfg!(feature = "experimental-direct-loop-exits"),
             carried_exits: cfg!(feature = "experimental-carried-exits"),
+            rotated_exits: cfg!(feature = "experimental-rotated-exits"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
             iteration_vote: cfg!(feature = "experimental-iteration-vote"),
             latch_copies: cfg!(feature = "experimental-latch-copies"),
@@ -848,6 +853,20 @@ pub(super) fn run_with(
         }
         if changes.len() == start {
             break;
+        }
+    }
+    // Run once on the final typed graph, before emission-only plans. A
+    // successful rotation removes only the private arithmetic exit.
+    if passes.rotated_exits && !passes.fuse_products {
+        if let Some(mut rotation) = exit_tails::rotate::fold(ir, plan, &mut changes)? {
+            prune(ir, &mut original, &mut changes)?;
+            let mut verified =
+                check(ir).map_err(|e| invalid(format!("verification after rotated_exits: {e}")))?;
+            verified.memory.retain_storage(&plan.memory);
+            rotation.seal(ir);
+            rotation.verify(ir, &verified)?;
+            verified.rotated_exits = Some(rotation);
+            *plan = verified;
         }
     }
     // The graph still contains every atomic update. Use the last

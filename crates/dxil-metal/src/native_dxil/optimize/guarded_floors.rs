@@ -165,8 +165,7 @@ impl Analysis<'_> {
         .then_some(floor)
     }
 
-    fn digit_max(&self, floor: Id) -> Option<u32> {
-        let product = self.floor(floor)?;
+    fn factor(&self, product: Id) -> Option<(Id, u32)> {
         let mul = self.def(product)?;
         let &[input, scale] = mul.args.as_slice() else {
             return None;
@@ -179,6 +178,27 @@ impl Analysis<'_> {
         // of two and strictly below the rounding midpoint otherwise.
         let bits = bits(&self.ir.values, scale)?;
         let radix = (2u32..=32).find(|&r| (r as f32).to_bits() == bits)?;
+        Some((input, radix))
+    }
+
+    fn digit_max(&self, floor: Id) -> Option<u32> {
+        let product = self.floor(floor)?;
+        // Rotation changes phi(residuals) * r into phi(residuals * r).
+        // Require both real edge products, the same literal radix and
+        // the original seed and backedge proof. Never infer a bound
+        // merely because a selector is marked as rotated.
+        let rotated = self
+            .plan
+            .rotated_exits
+            .as_ref()
+            .is_some_and(|r| r.carries(product));
+        let (input, radix) = if rotated {
+            let phi = self.def(product)?;
+            let &seed = phi.args.first()?;
+            (product, self.factor(seed)?.1)
+        } else {
+            self.factor(product)?
+        };
         let (header, phi) = self.defs[input]?;
         let Op::Phi(edges) = &phi.op else { return None };
         if header == 0
@@ -193,6 +213,15 @@ impl Analysis<'_> {
         let mut seed = false;
         let mut step = false;
         for (&edge, &value) in edges.iter().zip(&phi.args) {
+            let value = if rotated {
+                let (v, r) = self.factor(value)?;
+                if r != radix || self.plan.fusions.contains_key(&value) {
+                    return None;
+                }
+                v
+            } else {
+                value
+            };
             let base = self.residual(value)?;
             if cfg::dominates(&self.parent, header, edge) {
                 if base != floor {
