@@ -1,5 +1,8 @@
 # Signed AOT follow-up for REP MOVSQ, VADDPS and XCHG
 
+For the subsequent measurements on a newer translator, see
+[Signed AOT against Rosetta 2 on 100 x86-64 loops](SIGNED_AOT_ROSETTA.md).
+
 Signed AOT used 26.8% and 27.1% less time than warm JIT on `rep_movsq_64` in the two full-resolution series. `vaddps_four` and `xchg` matched warm JIT. All three passed the 5% limit in both series and both original single-call recordings.
 
 We built all four modes from [`990730d3a4`](https://github.com/mweinbach/apple-silicon-port-factory/commit/990730d3a47f2fc2f09ebd2e5fad44e5acffe0df) and measured them on an Apple M3 Ultra

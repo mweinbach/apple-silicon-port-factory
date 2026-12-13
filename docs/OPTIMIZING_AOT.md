@@ -62,6 +62,13 @@ Both engines improved on packed addition and memory exchange. Each signed ARM64
 module now starts on a 128-byte boundary to keep the position of guest loops
 within a cache line stable when host code changes.
 
+The [signed AOT comparison with Rosetta 2](SIGNED_AOT_ROSETTA.md)
+repeats all four modes on the same M3 Ultra. Signed AOT beat Rosetta 2
+on 100/100 loops, up from 54/100. Both 40-round series had to place the
+entire interval below 1.00. A separate check with longer timings on short
+cases gave 100/100. Across the original design, 91/100 met the 5% warm JIT
+limit. These results cover the timed loops on this Mac.
+
 ## Try it
 
 For standalone JIT and disk AOT, the experimental settings below default to zero.
@@ -254,6 +261,41 @@ needs its own verification.
    accounting bypass the burst path. The newer `PORT_INTERP_LOOPS` path can specialize
    complete loops and short control-flow regions. If both options are enabled, it gets
    the first chance to handle a block. The original 24 handlers remain a fallback.
+
+### Counted loops in translated code
+
+A trip means one execution of the x86 loop body. A single native sequence can
+implement many trips. For example, a loop that adds the same packed integer
+each time can multiply the addend by the trip count, with wraparound in each
+lane. Dividing the elapsed time by that count gives **amortized time per trip**.
+Use a different measurement for the latency of an isolated instruction.
+
+- [Register reductions](../crates/x86-runtime/src/emu/jit/translate/recurrence.rs)
+  check the remaining trips and instruction budget. For selected integer
+  and packed operations, optimized AOT can emit a 512-trip update and a
+  shorter alternative. The shared dynamic path uses a compact 256-trip
+  update for these patterns. A final ordinary iteration publishes live
+  state. A 64-bit read of a 32-bit countdown may need an ordinary first
+  iteration too, since high bits can survive until the first decrement.
+- [Packed floating-point chains](../crates/x86-runtime/src/emu/jit/translate/packed_fp.rs)
+  require an invariant input for each independent destination. The fast
+  path checks that successive rounded results stay evenly spaced, with
+  the same sign and exponent. It verifies both halves of every YMM
+  destination before updating any of them. A failed check preserves
+  the inputs for ordered arithmetic.
+- [Repeated atomic operations](../crates/x86-runtime/src/emu/jit/translate/atomics.rs)
+  keep an ordered memory update for each successful operation. The
+  optimizations for additions and exchanges require a checked address in
+  a private read/write data section. Its range participates in the image
+  identity. The [ordering tests](../crates/x86-runtime/tests/litmus/README.md)
+  cover failed comparisons, interference and the visibility of stores.
+
+To check register results separately from timing on an Apple Silicon Mac
+with Rosetta, run the [differential verifier](../tools/perf/verify_register_loops.py).
+
+```sh
+python3 -B tools/perf/verify_register_loops.py --out-root out/register-verification --seed 712545 --trials 512
+```
 
 ## Verification and promotion
 
