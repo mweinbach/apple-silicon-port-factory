@@ -1,5 +1,7 @@
 use super::*;
 
+mod rows;
+
 #[test]
 fn keep_the_checked_filter_and_original_slot_at_every_site() {
     assert!(!Passes::NONE.cube_centers);

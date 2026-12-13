@@ -267,6 +267,8 @@ pub struct Passes {
     pub cube_weights: bool,
     /// Snap and fetch once for both the narrow RGB and wide cube filters.
     pub shared_cube_taps: bool,
+    /// Read complete, interior horizontal pairs with Metal 4.1.
+    pub cube_row_reads: bool,
     /// Specialize compact mip limits from the live compute sampler and view.
     pub live_sampler: bool,
     /// Split signed planar accumulation into two words on compute filters.
@@ -424,6 +426,7 @@ impl Passes {
         cube_centers: false,
         cube_weights: false,
         shared_cube_taps: false,
+        cube_row_reads: false,
         live_sampler: false,
         plane_words: false,
         fixed_axis: false,
@@ -568,6 +571,7 @@ impl Default for Passes {
             cube_centers: cfg!(feature = "experimental-cube-centers"),
             cube_weights: cfg!(feature = "experimental-cube-weights"),
             shared_cube_taps: cfg!(feature = "experimental-shared-cube-taps"),
+            cube_row_reads: cfg!(feature = "experimental-cube-row-reads"),
             live_sampler: cfg!(feature = "experimental-live-sampler"),
             plane_words: cfg!(feature = "experimental-plane-words"),
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
@@ -1019,6 +1023,14 @@ pub(super) fn rgb_words(
                             i,
                             "share the snapped cube footprint before choosing the exact accumulator",
                         ));
+                        if passes.cube_row_reads {
+                            plan.cube_row_reads = true;
+                            changes.push(Optimization::inst(
+                                "cube_row_reads",
+                                i,
+                                "read pairs of interior cube taps on Metal 4.1",
+                            ));
+                        }
                     }
                 }
             }

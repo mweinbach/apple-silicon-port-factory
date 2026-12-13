@@ -46,18 +46,35 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
         let mut text = String::with_capacity(source.len());
         // Every enclosing condition must be active. A shared cube
         // footprint is only available in the weighted implementation.
-        let mut selected: Vec<(bool, bool)> = Vec::new();
+        // A build option selects one arm. A target-dependent option
+        // keeps both arms under a Metal version check for portable MSL.
+        struct Branch {
+            active: bool,
+            seen_else: bool,
+            target_check: bool,
+        }
+        let mut selected: Vec<Branch> = Vec::new();
         for line in source.split_inclusive('\n') {
             match line.trim() {
                 "#else" => {
                     let Some(branch) = selected.last_mut() else {
                         panic!("unexpected #else in {name}");
                     };
-                    assert!(!branch.1, "duplicate #else in {name}");
-                    *branch = (!branch.0, true);
+                    assert!(!branch.seen_else, "duplicate #else in {name}");
+                    branch.seen_else = true;
+                    if branch.target_check {
+                        text.push_str(line);
+                    } else {
+                        branch.active = !branch.active;
+                    }
                 }
                 "#endif" => {
-                    assert!(selected.pop().is_some(), "unexpected #endif in {name}");
+                    let branch = selected
+                        .pop()
+                        .unwrap_or_else(|| panic!("unexpected #endif in {name}"));
+                    if branch.target_check {
+                        text.push_str(line);
+                    }
                 }
                 // Use identical axis arithmetic in both footprint filters
                 // while keeping ordinary libraries byte-for-byte stable.
@@ -76,9 +93,20 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
                         .iter()
                         .position(|&(key, _)| Some(key) == flag)
                         .unwrap_or_else(|| panic!("unexpected directive in {name}: {directive}"));
-                    selected.push((enabled(index), false));
+                    let active = enabled(index);
+                    let target_check = active
+                        && flag == Some("PF_CUBE_ROW_READS")
+                        && selected.iter().all(|b| b.active);
+                    if target_check {
+                        text.push_str("#if __METAL_VERSION__ >= 410\n");
+                    }
+                    selected.push(Branch {
+                        active,
+                        seen_else: false,
+                        target_check,
+                    });
                 }
-                _ if selected.iter().all(|&(active, _)| active) => text.push_str(line),
+                _ if selected.iter().all(|b| b.active) => text.push_str(line),
                 _ => {}
             }
         }
@@ -95,6 +123,7 @@ fn main() {
         &[
             ("PF_CUBE_WEIGHTS", "_weighted"),
             ("PF_SHARED_CUBE_TAPS", "_shared"),
+            ("PF_CUBE_ROW_READS", "_rows"),
         ],
     );
     filter_headers("volume_weights", &[("PF_VOLUME_FMA", "_fma")]);

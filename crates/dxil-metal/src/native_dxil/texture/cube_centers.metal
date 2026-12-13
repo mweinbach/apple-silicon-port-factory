@@ -28,8 +28,12 @@ inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
 #else
                                uint face, float2 uv, int side, bool linear, bool use_centers) {
 #endif
+#if defined(PF_CUBE_ROW_READS)
+    constexpr sampler pair(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+#else
     constexpr sampler point(coord::normalized, address::clamp_to_edge,
                             filter::nearest, mip_filter::nearest);
+#endif
     float2 p = fma(uv, float2(0.5f * side), float2(0.5f * (side - 1)));
     p = select(p, float2(0.0f), isnan(p));
     // q is in [-128, side*256-128]. Mirroring the negative half
@@ -57,6 +61,17 @@ inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
 
     float4 first;
     float4 taps_x, taps_y, taps_xy;
+#if defined(PF_CUBE_ROW_READS)
+    // Both neighbors and the diagonal contribute. Coordinates within
+    // both pairs stay inside the same face, even in a partial view.
+    if (packed_rgb & use_centers & !any(edge) & (product != 0u)) {
+        auto lo = tex.block_read<2, 1>(pair, int2(home), face, m);
+        auto hi = tex.block_read<2, 1>(pair, int2(home) + int2(0, 1), face, m);
+        first = lo.value<0, 0>();
+        taps_x = lo.value<1, 0>();
+        taps_y = hi.value<0, 0>();
+        taps_xy = hi.value<1, 0>();
+#else
 #if defined(PF_SHARED_CUBE_TAPS)
     if (packed_rgb && use_centers) {
 #else
@@ -75,6 +90,7 @@ inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
         if (weights.x) taps_x = read_center(n - float(edge.x), b.x, a.y);
         if (weights.y) taps_y = read_center(n - float(edge.y), a.x, b.y);
         if (diagonal_weight) taps_xy = read_center(n - float(any(edge)), b.x, b.y);
+#endif
     } else {
         int last = side - 1;
         int2 p0 = int2(home);
