@@ -310,6 +310,12 @@ unsafe fn aot_translate_rec(
     } else {
         OptStats::default()
     };
+    let cycle = if aot_opt_enabled() && opt.joins == 0 {
+        // SAFETY: same exclusive mapping and cache as the region pass above.
+        unsafe { region::cycles::analyze(bc, &p, &tr_scratch.aot_text) }
+    } else {
+        None
+    };
     let cap = MAX_BLOCK_BYTES / 4;
     // Asm::emit initializes every word below pos. Fixups only read previously emitted
     // words and the copy below ends at pos, so leave the unused tail alone between blocks.
@@ -327,6 +333,9 @@ unsafe fn aot_translate_rec(
     }
     if record_spans {
         tr.pc_map = Some(Vec::with_capacity(p.k + 8));
+    }
+    if let Some(plan) = cycle {
+        plan.emit(&mut tr);
     }
     let main = tr.translate_with_guards(p.term, p.live_out, (opt.joins != 0).then_some(&guards));
     let cold_code_end = tr.cold_code_end as u32;

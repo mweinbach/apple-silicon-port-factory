@@ -567,3 +567,69 @@ fn conditional_tests_keep_low_byte_flags_and_memory_guards() {
         }
     }
 }
+
+#[test]
+fn predicated_periods_keep_flags_widths_and_exact_partial_budgets() {
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for (mask, branch, body, wide) in [
+        (1, 0x74, &[0x48, 0x83, 0xc2, 0xfb][..], false), // add rdx,-5
+        (0x81, 0x75, &[0x83, 0xea, 0x7f][..], true),     // sub edx,127
+        (0xff, 0x75, &[0x83, 0xc2, 7, 0x83, 0xea, 7][..], false), // zero net
+    ] {
+        let mut code = vec![0xf7, 0xc1, mask, 0, 0, 0, branch, body.len() as u8]; // test ecx,mask
+        code.extend(body);
+        let tail = code.len();
+        if wide {
+            code.push(0x48);
+        }
+        code.extend([0x83, 0xe9, 1, 0x75, 0]); // sub (r|e)cx,1 / jne start
+        let dist = 0u8.wrapping_sub(code.len() as u8);
+        *code.last_mut().unwrap() = dist;
+        code.push(0xcc);
+        for light in [false, true] {
+            for lazy in [false, true] {
+                let pair = Pair::build(&code, &[0, 8, tail], [2, 2], light, lazy);
+                let size = |a: &aot::VerifyAotBatch| a.hot_words(pair.base).len();
+                assert!(size(&pair.optimized) > size(&pair.baseline));
+                let mut cpu = Cpu::new_zeroed();
+                cpu.jx.lb_on = 1;
+                cpu.last_bits.fill(8);
+                cpu.gpr[2] = 0x1234_5678_ffff_ffff;
+                cpu.cf = true;
+                cpu.pfv = 0xaf;
+                cpu.rip = pair.base;
+                let zeros = 256 >> mask.count_ones();
+                let steps = if branch == 0x74 { 256 - zeros } else { zeros };
+                let cost =
+                    (if light { 2 } else { 4 }) * 256 + steps * if body.len() == 6 { 2 } else { 1 };
+                for count in [0, 1, 255, 256, 257, 258, 511, 1029, 0x1_0000_0107, u64::MAX] {
+                    cpu.gpr[1] = count;
+                    for budget in [1, 2, 3, cost - 1, cost, 2 * cost + 9, 10_000] {
+                        pair.check(&mut bc, &mut cache, &cpu, budget);
+                    }
+                    for budget in cost + 1..=cost + 12 {
+                        pair.check(&mut bc, &mut cache, &cpu, budget);
+                    }
+                }
+                for entry in [8, tail] {
+                    cpu.rip = pair.base + entry as u64;
+                    pair.check(&mut bc, &mut cache, &cpu, 2 * cost + 4);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn predicated_periods_require_a_disjoint_accumulator_and_complete_mask() {
+    for (imm_hi, op) in [(0, 0xc1), (0, 0xc4), (1, 0xc2), (0, 0xd2)] {
+        // Reject counter writes, stack pointers, long periods and ADC.
+        let code = [
+            0xf7, 0xc1, 1, imm_hi, 0, 0, 0x74, 3, 0x83, op, 1, 0x83, 0xe9, 1, 0x75, 0xf0, 0xcc,
+        ];
+        let pair = Pair::build(&code, &[0, 8, 11], [2, 2], true, false);
+        let size = |a: &aot::VerifyAotBatch| a.hot_words(pair.base).len();
+        assert_eq!(size(&pair.optimized), size(&pair.baseline));
+    }
+}

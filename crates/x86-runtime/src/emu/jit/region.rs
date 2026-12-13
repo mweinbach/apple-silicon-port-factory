@@ -2,6 +2,8 @@
 //! jumps keep their original slot (IP, length and budget) but emit no transfer.
 //! No guest memory access, call, fault or flag user is moved across an edge.
 
+mod bounded;
+pub(super) mod cycles;
 mod facts;
 
 use super::cache::{prep_block_with, resolved_host, Prep, RESOLVE_REC};
