@@ -5,6 +5,7 @@
 //! dlls/winhttp/request.c (LGPL-2.1-or-later). Copyright 2004 Mike McCormack,
 //! 2006 Rob Shearman, 2008 and 2011 Hans Leidekker for CodeWeavers, 2009 Juan Lang.
 
+pub(super) mod dav;
 use crate::misc::zlib1::{InflateStreamError, ZlibStream};
 use super::state::{
     find_header, format_url, has_header, is_offline_mode, HttpResponse, Timeouts,
@@ -26,7 +27,7 @@ use std::time::Duration;
 
 pub(super) const MAX_HEADER_BYTES: usize = 512 * 1024;
 
-fn map_io_error(err: &io::Error) -> u32 {
+pub(super) fn map_io_error(err: &io::Error) -> u32 {
     if let Some(tls_err) = err.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
         return match tls_err {
             rustls::Error::InvalidCertificate(cert_err) => match cert_err {
@@ -257,6 +258,7 @@ fn sanitize_header_token(s: &str) -> String {
 
 pub(super) struct RequestSnapshot {
     pub host: String,
+    pub wininet: bool,
     pub port: u16,
     pub is_secure: bool,
     pub verb: String,
@@ -312,7 +314,7 @@ pub(super) fn decode_response(
     Ok(())
 }
 
-fn send_single_http_request(
+pub(super) fn send_single_http_request(
     host: &str,
     port: u16,
     is_secure: bool,
@@ -325,6 +327,8 @@ fn send_single_http_request(
     timeouts: Timeouts,
     security_flags: u32,
     decompression: u32,
+    wininet: bool,
+    upgrade: Option<&mut Option<BufReader<HttpStream>>>,
 ) -> Result<HttpResponse, u32> {
     let mut stream = open_http_stream(host, port, is_secure, timeouts, security_flags)?;
 
@@ -427,7 +431,19 @@ fn send_single_http_request(
         read_to_eof(&mut reader)?
     };
 
+    // Retain the public certificates presented on the final, fully
+    // validated WinINet response. Never surface certs from a request with
+    // relaxed verification as a successful security-information query.
+    let peer_certificates = match reader.get_ref() {
+        HttpStream::Tls(tls) if wininet && TlsVerifyPolicy::from_winhttp_flags(security_flags).is_strict() => {
+            tls.conn.peer_certificates().filter(|certs| !certs.is_empty()).map(|certs| {
+                certs.iter().map(|der| der.as_ref().to_vec()).collect()
+            })
+        }
+        _ => None,
+    };
     let mut response = HttpResponse {
+        peer_certificates,
         version: resp_ver,
         status_code,
         status_text,
@@ -437,6 +453,10 @@ fn send_single_http_request(
     };
     if !no_body && decompression != 0 {
         decode_response(&mut response, decompression, net_tls::DEFAULT_MAX_CHUNK_SIZE)?;
+    }
+    if let (101, Some(out)) = (status_code, upgrade) {
+        // Keep any frame bytes which arrived with the switching response.
+        *out = Some(reader);
     }
     Ok(response)
 }
@@ -481,6 +501,8 @@ pub(super) fn execute_http_request(snap: RequestSnapshot) -> Result<(HttpRespons
             snap.timeouts,
             snap.security_flags,
             snap.decompression,
+            snap.wininet,
+            None,
         )?;
 
         let is_redirect = matches!(resp.status_code, 301 | 302 | 303 | 307 | 308);

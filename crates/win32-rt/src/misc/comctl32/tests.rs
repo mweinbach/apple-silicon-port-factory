@@ -15,6 +15,12 @@ fn common_controls_resolve_by_name_and_fixed_ordinal() {
     assert_eq!(module.name, "comctl32.dll");
     assert!(module.ordinals.windows(2).all(|p| p[0].0 < p[1].0));
     for &(ordinal, name) in module.ordinals {
+        if module.is_ordinal_only(name) {
+            assert!(crate::lookup(dll, name).is_none(), "{name}");
+            let target = module.exports.iter().find(|export| export.name == name).unwrap().ptr.0;
+            assert_eq!(crate::lookup_ordinal(dll, ordinal), Some(target), "{name}");
+            continue;
+        }
         let target = crate::lookup(dll, name).unwrap_or_else(|| panic!("{name}"));
         assert_eq!(crate::lookup_ordinal(dll, ordinal), Some(target), "{name}");
     }
@@ -66,7 +72,20 @@ fn common_controls_resolve_by_name_and_fixed_ordinal() {
     ] {
         assert!(crate::lookup(dll, name).is_none(), "{name}");
     }
-    for ordinal in [12, 163, 164, 380, 381, 383, 389] {
+    // Both Wine versions expose these slots without a public name.
+    for library in [dll, "comctl32_v6.dll"] {
+        for (slot, private) in [
+            (163, "CreatePage"),
+            (164, "CreateProxyPage"),
+            (383, "DoReaderMode"),
+            (389, "SHGetProcessDword"),
+        ] {
+            assert!(crate::lookup_ordinal(library, slot).is_some(), "{library} #{slot}");
+            assert!(crate::lookup(library, private).is_none(), "{library} {private}");
+            assert!(crate::lookup(library, &format!("#{slot}")).is_none(), "{library} #{slot}");
+        }
+    }
+    for ordinal in [12, 380, 381] {
         assert!(crate::lookup_ordinal(dll, ordinal).is_none(), "#{ordinal}");
     }
 }

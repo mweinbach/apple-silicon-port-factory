@@ -5,6 +5,13 @@
 //! `IMetaDataImport` / `IMetaDataTables`), API contract queries, and
 //! `Windows.Foundation.Metadata.ApiInformation` activation factory.
 
+pub use super::combase::interface::buffer::RoGetBufferMarshaler;
+// @exports RoGetBufferMarshaler
+
+mod property_set;
+pub use property_set::{RoCreateNonAgilePropertySet, RoCreatePropertySetSerializer};
+// @exports RoCreateNonAgilePropertySet RoCreatePropertySetSerializer
+
 use crate::com::{
     com_add_ref, com_call_release, com_release, guid, qi_helper, read_guid, register_vtable_once,
     write_null_out, ComObj, Guid, IID_IActivationFactory, IID_IAgileObject, IID_IInspectable,

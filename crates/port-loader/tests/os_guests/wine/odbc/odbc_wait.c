@@ -18,7 +18,7 @@ int main(void) {
     CHECK(get && set && write_profile && read_profile);
     CHECK((void *)get == (void *)GetProcAddress(driver, "ODBCGetTryWaitValue"));
     CHECK((void *)set == (void *)GetProcAddress(driver, "ODBCSetTryWaitValue"));
-    CHECK(!GetProcAddress(driver, "ODBSetTryWaitValue"));
+    CHECK((void *)set == (void *)GetProcAddress(driver, "ODBSetTryWaitValue"));
     DWORD original = get();
     CHECK(original == 120);
     CHECK(set(0xfedcba98) && get() == 0xfedcba98);

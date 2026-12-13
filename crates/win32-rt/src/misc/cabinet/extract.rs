@@ -3,6 +3,9 @@
 //! mutations because CreateFile(CREATE_ALWAYS) follows links and truncates
 //! before a caller can inspect the opened file.
 
+#[path = "cleanup.rs"]
+pub(super) mod cleanup;
+
 use super::{
     ActiveCabStream, ParsedFile, ParsedFolder, CB_MAX_FILENAME, CFFILE_CONTINUED_FROM_PREV,
     CFFILE_CONTINUED_PREV_AND_NEXT, CFFILE_CONTINUED_TO_NEXT, EXTRACT_EXTRACTFILES, FDIERROR_BAD_COMPR_TYPE,
@@ -254,7 +257,7 @@ impl Destination {
 
     // None means list-only. A failure to create a requested file is an error,
     // never the zero FDI notification result reserved for a deliberate skip.
-    pub(super) fn create(&self, name: &str) -> Result<Option<HANDLE>, u32> {
+    pub(super) fn create(&self, name: &str, node: *mut FILELIST) -> Result<Option<HANDLE>, u32> {
         let Some(root) = &self.root else { return Ok(None) };
         if !self.wants(name) {
             return Ok(None);
@@ -265,7 +268,8 @@ impl Destination {
             let dir = parent.as_ref().unwrap_or(root);
             let (win, host, leaf) = dir.child(part)?;
             if names.peek().is_none() {
-                let pending = PendingFile::new(dir, host, leaf)?;
+                let mut pending = PendingFile::new(dir, host, leaf)?;
+                pending.node = node;
                 let file = pending.file.try_clone().map_err(io_error)?;
                 self.pending.set(Some(pending));
                 return Ok(Some(wrap_owned_fd(file.into(), FileKind::Disk, win, 0xc000_0000)));
@@ -359,6 +363,7 @@ impl Directory {
 // continuation, a write, or a flush fails. One member is live at a time.
 // The temporary and final names always refer to the same pinned directory.
 struct PendingFile {
+    node: *mut FILELIST,
     parent: File,
     parent_win: String,
     host: PathBuf,
@@ -412,6 +417,7 @@ impl PendingFile {
             return Err(io_error(io::Error::last_os_error()));
         }
         let pending = Self {
+            node: std::ptr::null_mut(),
             parent,
             parent_win: dir.win.clone(),
             host,
@@ -459,6 +465,7 @@ impl PendingFile {
         if unsafe { libc::renameatx_np(fd, self.temporary.as_ptr(), fd, self.leaf.as_ptr(), flags) } != 0 {
             return Err(io_error(io::Error::last_os_error()));
         }
+        unsafe { cleanup::completed(&self) };
         Ok(())
     }
 }
@@ -487,6 +494,9 @@ impl Drop for PendingFile {
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod cleanup_tests {
+        include!("cleanup_tests.rs");
+    }
     use super::super::{
         Extract, FdiIo, FdiNotify, FolderDecompState, EXTRACT_EXTRACTFILES, EXTRACT_FILLFILELIST,
         FDIERROR_CORRUPT_CABINET, FDIERROR_TARGET_FILE, SESSION,
@@ -848,12 +858,12 @@ pub(super) mod tests {
         let target = Destination::new(&s.Destination, s.Operation, false).unwrap();
         let out = root.0.join("out");
         let leaf = out.join("value.txt");
-        let handle = target.create("value.txt").unwrap().unwrap();
+        let handle = target.create("value.txt", std::ptr::null_mut()).unwrap().unwrap();
         fs::write(&leaf, b"newly created").unwrap();
         assert!(crate::handles::close(handle));
         assert!(target.finish(&[]).is_err());
         assert_eq!(fs::read(&leaf).unwrap(), b"newly created");
-        let handle = target.create("value.txt").unwrap().unwrap();
+        let handle = target.create("value.txt", std::ptr::null_mut()).unwrap().unwrap();
         fs::rename(&leaf, out.join("first")).unwrap();
         fs::write(&leaf, b"replacement").unwrap();
         assert!(crate::handles::close(handle));
@@ -862,7 +872,7 @@ pub(super) mod tests {
         assert_eq!(fs::read(out.join("first")).unwrap(), b"newly created");
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
 
-        let handle = target.create("sub/file.txt").unwrap().unwrap();
+        let handle = target.create("sub/file.txt", std::ptr::null_mut()).unwrap().unwrap();
         let moved = root.0.join("moved");
         fs::rename(out.join("sub"), &moved).unwrap();
         symlink(&moved, out.join("sub")).unwrap();

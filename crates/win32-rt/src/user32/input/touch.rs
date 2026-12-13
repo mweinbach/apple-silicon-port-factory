@@ -22,6 +22,11 @@ mod config;
 mod devices;
 mod injection;
 mod legacy;
+mod proximity;
+
+pub use config::RegisterTouchHitTestingWindow;
+pub use legacy::GetGestureExtraArgs;
+pub use proximity::{EvaluateProximityToRect, PackTouchHitTestingProximityEvaluation};
 
 pub use config::{
     GetGestureConfig, IsTouchWindow, RegisterTouchWindow, SetGestureConfig, UnregisterTouchWindow,

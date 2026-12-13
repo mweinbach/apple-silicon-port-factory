@@ -9,6 +9,7 @@
 //! reader and registered COM interfaces. Native IGetFrame reads RGB, packed
 //! YUV and Microsoft RLE video, including inter-frame changes and palettes.
 
+mod clipboard;
 mod custom_file;
 mod edit;
 mod frame;
@@ -1459,6 +1460,28 @@ pub unsafe extern "win64" fn AVIStreamEndStreaming(stream: usize) -> i32 {
     };
     s.streaming = None;
     AVIERR_OK
+}
+
+pub unsafe extern "win64" fn AVIClearClipboard() -> HRESULT {
+    clipboard::clear().err().unwrap_or(S_OK)
+}
+
+pub unsafe extern "win64" fn AVIGetFromClipboard(out: *mut usize) -> HRESULT {
+    if !writable_output(out.cast(), std::mem::size_of::<usize>()) {
+        return AVIERR_BADHANDLE;
+    }
+    out.write_unaligned(0);
+    match clipboard::get() {
+        Ok(file) => {
+            out.write_unaligned(file);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+pub unsafe extern "win64" fn AVIPutFileOnClipboard(file: usize) -> HRESULT {
+    clipboard::put(file).err().unwrap_or(S_OK)
 }
 
 pub unsafe extern "win64" fn AVIMakeStreamFromClipboard(

@@ -21,7 +21,6 @@ use crate::types::err::{ERROR_INVALID_ADDRESS, ERROR_INVALID_DATA};
 use crate::types::{BOOL, FALSE, HANDLE, LPCSTR, LPCWSTR, LPSTR, LPWSTR, TRUE};
 use std::collections::{HashMap, VecDeque};
 use std::ptr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 const ERROR_INVALID_LEVEL: u32 = 124;
@@ -232,7 +231,7 @@ unsafe fn service_name(
         Err(e) => return err(e, FALSE),
     };
     let found = snapshot().into_iter().find_map(|s| {
-        let display = s.display_name.lock().unwrap();
+        let display = &s.config.lock().unwrap().display_name;
         if by_display {
             (display.to_uppercase() == name).then(|| s.name.clone())
         } else {
@@ -336,26 +335,28 @@ unsafe fn config(
         Ok(e) => e,
         Err(e) => return err(e, FALSE),
     };
+    let cfg = entry.config.lock().unwrap().clone();
+    if inaccessible(needed as usize, 4, true).is_some() {
+        return err(ERROR_INVALID_ADDRESS, FALSE);
+    }
     let (header, strings) = match level {
-        Some(SERVICE_CONFIG_DESCRIPTION) => (
-            8,
-            vec![(0, encode(&entry.description.lock().unwrap(), wide))],
-        ),
+        Some(SERVICE_CONFIG_DESCRIPTION) => (8, vec![(0, encode(&cfg.description, wide))]),
+        Some(3) => (4, Vec::new()),
         Some(_) => return err(ERROR_INVALID_LEVEL, FALSE),
         None => {
-            let mut strings = vec![(16, encode(&entry.binary_path.lock().unwrap(), wide))];
-            if !entry.load_group.is_empty() {
-                strings.push((24, encode(&entry.load_group, wide)));
+            let mut strings = vec![(16, encode(&cfg.binary_path, wide))];
+            if !cfg.load_group.is_empty() {
+                strings.push((24, encode(&cfg.load_group, wide)));
             }
-            if !entry.dependencies.is_empty() {
+            if !cfg.dependencies.is_empty() {
                 let mut multi = Vec::new();
-                for name in &entry.dependencies {
+                for name in &cfg.dependencies {
                     multi.extend(encode(name, wide));
                 }
                 multi.extend(encode("", wide));
                 strings.push((40, multi));
             }
-            strings.push((56, encode(&entry.display_name.lock().unwrap(), wide)));
+            strings.push((56, encode(&cfg.display_name, wide)));
             (64, strings)
         }
     };
@@ -367,19 +368,21 @@ unsafe fn config(
     if output.is_null() || capacity < size32 || size > MAX_CONFIG_BYTES {
         return err(ERROR_INSUFFICIENT_BUFFER, FALSE);
     }
+    if inaccessible(output as usize, size, true).is_some() {
+        return err(ERROR_INVALID_ADDRESS, FALSE);
+    }
     ptr::write_bytes(output, 0, header);
+    if level == Some(3) {
+        output.cast::<u32>().write_unaligned(cfg.delayed as u32);
+    }
     if level.is_none() {
-        output
-            .cast::<u32>()
-            .write_unaligned(entry.status.lock().unwrap().dwServiceType);
-        output
-            .add(4)
-            .cast::<u32>()
-            .write_unaligned(entry.start_type.load(Ordering::Relaxed));
+        output.add(32).cast::<u32>().write_unaligned(cfg.tag);
+        output.cast::<u32>().write_unaligned(cfg.service_type);
+        output.add(4).cast::<u32>().write_unaligned(cfg.start_type);
         output
             .add(8)
             .cast::<u32>()
-            .write_unaligned(entry.error_control.load(Ordering::Relaxed));
+            .write_unaligned(cfg.error_control);
     }
     let mut offset = header;
     for (at, s) in strings {
@@ -451,7 +454,7 @@ fn row(entry: &ServiceEntry, wide: bool, types: u32, states: u32) -> Option<Row>
     Some(Row {
         sequence: entry.sequence,
         key: encode(&entry.name, wide),
-        display: encode(&entry.display_name.lock().unwrap(), wide),
+        display: encode(&entry.config.lock().unwrap().display_name, wide),
         status,
     })
 }
@@ -606,7 +609,10 @@ unsafe fn enumerate(
     };
     let entries = snapshot();
     if group.as_ref().is_some_and(|g| {
-        !g.is_empty() && !entries.iter().any(|e| e.load_group.to_uppercase() == *g)
+        !g.is_empty()
+            && !entries
+                .iter()
+                .any(|e| e.config.lock().unwrap().load_group.to_uppercase() == *g)
     }) {
         return err(ERROR_SERVICE_DOES_NOT_EXIST, FALSE);
     }
@@ -621,7 +627,7 @@ unsafe fn enumerate(
             s.sequence >= cursor
                 && group
                     .as_ref()
-                    .is_none_or(|g| s.load_group.to_uppercase() == *g)
+                    .is_none_or(|g| s.config.lock().unwrap().load_group.to_uppercase() == *g)
         })
         .filter_map(|entry| row(entry, wide, types, states))
         .collect();
@@ -790,16 +796,17 @@ fn dependent_entries(
     let mut groups: HashMap<String, Option<usize>> = HashMap::new();
     for (i, s) in entries.iter().enumerate() {
         by_name.insert(s.name.to_uppercase(), i);
-        if !s.load_group.is_empty() {
+        let cfg = s.config.lock().unwrap();
+        if !cfg.load_group.is_empty() {
             groups
-                .entry(s.load_group.to_uppercase())
+                .entry(cfg.load_group.to_uppercase())
                 .and_modify(|slot| *slot = None)
                 .or_insert(Some(i));
         }
     }
     let mut edges = vec![Vec::new(); entries.len()];
     for (child, s) in entries.iter().enumerate() {
-        for dependency in &s.dependencies {
+        for dependency in &s.config.lock().unwrap().dependencies {
             let parent = if let Some(group) = dependency.strip_prefix('+') {
                 groups.get(&group.to_uppercase()).copied().flatten()
             } else {
@@ -944,12 +951,12 @@ mod tests {
             3,
             1,
         );
-        item.load_group = group.into();
-        item.dependencies = deps.iter().map(|s| s.to_string()).collect();
+        item.config.get_mut().unwrap().load_group = group.into();
+        item.config.get_mut().unwrap().dependencies = deps.iter().map(|s| s.to_string()).collect();
         if running {
             item.status.lock().unwrap().dwCurrentState = 4;
         }
-        *item.description.lock().unwrap() = "Fixture Ω".into();
+        item.config.get_mut().unwrap().description = "Fixture Ω".into();
         Arc::new(item)
     }
 

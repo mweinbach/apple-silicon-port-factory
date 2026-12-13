@@ -60,6 +60,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (115, "WSAStartup"),
     (116, "WSACleanup"),
     (151, "__WSAFDIsSet"),
+    (500, "WEP"),
     (1001, "WsControl"),
     (1100, "inet_network"),
     (1101, "getnetbyname"),
@@ -87,7 +88,7 @@ pub use super::ws2_32::{
     send, sendto, shutdown, socket, WSAAsyncGetHostByAddr, WSAAsyncGetHostByName,
     WSAAsyncGetProtoByName, WSAAsyncGetProtoByNumber, WSAAsyncGetServByName, WSAAsyncGetServByPort,
     WSAAsyncSelect, WSACancelAsyncRequest, WSACancelBlockingCall, WSACleanup, WSAGetLastError,
-    WSAIsBlocking, WSASetBlockingHook, WSASetLastError, WSAStartup, WSAUnhookBlockingHook,
+    WSAIsBlocking, WSASetBlockingHook, WSASetLastError, WSAStartup, WSAUnhookBlockingHook, WEP,
 };
 // @exports accept bind closesocket connect getpeername getsockname htonl htons inet_addr inet_ntoa
 // @exports ioctlsocket listen ntohl ntohs recv recvfrom select send sendto shutdown socket
@@ -95,7 +96,7 @@ pub use super::ws2_32::{
 // @exports WSAAsyncSelect WSAAsyncGetHostByAddr WSAAsyncGetHostByName WSAAsyncGetProtoByNumber
 // @exports WSAAsyncGetProtoByName WSAAsyncGetServByPort WSAAsyncGetServByName WSACancelAsyncRequest
 // @exports WSASetBlockingHook WSAUnhookBlockingHook WSACancelBlockingCall WSAIsBlocking
-// @exports WSAGetLastError WSASetLastError WSAStartup WSACleanup __WSAFDIsSet
+// @exports WSAGetLastError WSASetLastError WSAStartup WSACleanup __WSAFDIsSet WEP
 
 // EnumProtocols uses the Winsock 1.1 PROTOCOL_INFO layout. TransmitFile is a
 // direct PE forwarder. Both winsock.h and mswsock.h specify seven arguments,
@@ -290,6 +291,31 @@ mod tests {
         check!(1140, TransmitFile, (usize, HANDLE, u32, u32, *mut OVERLAPPED, *const c_void, u32) -> BOOL);
         check!(1141, AcceptEx, (usize, usize, *mut u8, u32, u32, u32, *mut u32, *mut OVERLAPPED) -> BOOL);
         check!(1142, GetAcceptExSockaddrs, (*const u8, u32, u32, u32, *mut *mut u8, *mut i32, *mut *mut u8, *mut i32) -> ());
+    }
+
+    #[test]
+    fn wep_is_the_shared_legacy_exit_hook_and_preserves_startup() {
+        type ExitHook = unsafe extern "win64" fn();
+        let _: ExitHook = WEP;
+        // Empty functions can have separate codegen-unit copies. Compare
+        // both registered addresses and call the actual exported pointer.
+        let slot = crate::lookup("ws2_32.dll", "WEP").unwrap();
+        assert!(!crate::is_wine_stub(slot));
+        for dll in [DLL, "ws2_32.dll"] {
+            assert_eq!(crate::lookup_ordinal(dll, 500), Some(slot));
+            assert_eq!(crate::lookup(dll, "WEP"), Some(slot));
+            assert_eq!(crate::lookup_ordinal(dll, 499), None);
+            assert_eq!(crate::lookup_ordinal(dll, 501), None);
+        }
+        unsafe {
+            let mut data = [0u8; 408];
+            assert_eq!(WSAStartup(0x0202, data.as_mut_ptr()), 0);
+            WSASetLastError(0x1234);
+            let hook: ExitHook = std::mem::transmute(slot);
+            hook();
+            assert_eq!(WSAGetLastError(), 0x1234);
+            assert_eq!(WSACleanup(), 0);
+        }
     }
 
     #[test]

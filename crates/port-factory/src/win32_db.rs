@@ -49,6 +49,7 @@ impl Win32Category {
             "kernel32.dll" | "kernelbase.dll" | "ntdll.dll" | "advapi32.dll" | "userenv.dll" | "bcrypt.dll"
             | "crypt32.dll" | "secur32.dll" | "wintrust.dll" | "version.dll" | "dbghelp.dll"
             | "mscat32.dll" | "softpub.dll" | "sfc.dll" | "sfc_os.dll" | "tbs.dll"
+            | "sechost.dll" | "sspicli.dll" | "cryptdll.dll" | "sppc.dll"
             | "psapi.dll" | "normaliz.dll" => Self::CoreOs,
             "ucrtbase.dll"
             | "msvcrt.dll"
@@ -57,6 +58,8 @@ impl Win32Category {
             | "msvcr100.dll"
             | "msvcr110.dll"
             | "msvcr120.dll"
+            | "msvcr120_app.dll"
+            | "msvcp120_app.dll"
             | "vcruntime140.dll"
             | "vcruntime140_1.dll"
             | "msvcp60.dll"
@@ -80,13 +83,21 @@ impl Win32Category {
             | "atl80.dll" | "atl90.dll" | "atl100.dll"
             | "comctl32.dll" | "comdlg32.dll" | "uxtheme.dll" | "imm32.dll" => Self::WindowInputCom,
             "ws2_32.dll" | "wsock32.dll" | "winhttp.dll" | "wininet.dll" | "wldap32.dll" | "iphlpapi.dll"
+            | "icmp.dll" | "davclnt.dll" | "wkscli.dll" | "srvcli.dll" | "netutils.dll"
             | "rpcrt4.dll" | "libcurl.dll" => Self::NetRpc,
             "d3d12.dll"
             | "d3d12core.dll"
             | "dxgi.dll"
             | "dxcore.dll"
             | "d3d11.dll"
+            | "d3dcompiler_40.dll"
+            | "d3dcompiler_41.dll"
+            | "d3dcompiler_42.dll"
+            | "d3dcompiler_43.dll"
+            | "d3dcompiler_46.dll"
             | "d3dcompiler_47.dll"
+            | "winevulkan.dll"
+            | "wined3d.dll"
             | "dwrite.dll"
             | "d2d1.dll"
             | "vulkan_1.dll"
@@ -120,13 +131,13 @@ impl Win32Category {
 /// derived statically from its Rust source definition by `win32-sync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ImplKind {
-    /// Full native implementation (no `stub!`, `failing!`, or `win64_stubs!` in body).
+    /// Native provider with no detected or declared limitation. This is not a parity claim.
     Real,
-    /// Handles real cases/branches, with `stub!` fallback(s) for unsupported sub-cases.
+    /// Handles a subset of the API, including delegated operations with known limits.
     Partial,
     /// Unconditional `stub!` body (or `win64_stubs!` macro), e.g. no-op or unimplemented body.
     Stub,
-    /// Explicit `failing!(...)` macro stub that sets last error and returns a failure sentinel.
+    /// Explicit failure contract, including unavailable guest services.
     Failing,
 }
 
@@ -176,6 +187,94 @@ pub struct Win32Database {
     by_dll_ord: HashMap<(String, u16), usize>,
 }
 
+/// The body scanner cannot infer the capabilities of a helper or a service
+/// behind a re-export. These declarations only restrict native providers.
+/// They never add exports, select runtime routes or exempt stub inventory sites.
+fn apply_provider_limits(entries: &mut [Win32ApiEntry], text: &str) -> Result<()> {
+    let mut rows = text.lines();
+    anyhow::ensure!(
+        rows.next() == Some("dll\tsymbol\timpl_kind\tlimitation"),
+        "invalid provider limits header"
+    );
+    let mut limits = BTreeMap::new();
+    for row in rows {
+        let mut fields = row.split('\t');
+        let (Some(dll), Some(symbol), Some(kind), Some(reason), None) = (
+            fields.next(), fields.next(), fields.next(), fields.next(), fields.next(),
+        ) else {
+            anyhow::bail!("invalid provider limit: {row}");
+        };
+        let kind = match kind {
+            "partial" => ImplKind::Partial,
+            "failing" => ImplKind::Failing,
+            _ => anyhow::bail!("invalid provider classification: {row}"),
+        };
+        anyhow::ensure!(!reason.trim().is_empty(), "missing provider limit: {row}");
+        anyhow::ensure!(
+            limits.insert((dll, symbol), kind).is_none(),
+            "duplicate provider limit: {dll}!{symbol}"
+        );
+    }
+    for entry in entries {
+        if let Some(kind) = limits.remove(&(entry.dll.as_str(), entry.symbol.as_str())) {
+            anyhow::ensure!(
+                matches!(entry.impl_kind, ImplKind::Real | ImplKind::Partial),
+                "provider limit conflicts with a stub: {}!{}", entry.dll, entry.symbol
+            );
+            entry.impl_kind = kind;
+        }
+    }
+    if let Some(((dll, symbol), _)) = limits.first_key_value() {
+        anyhow::bail!("unknown native provider in limits: {dll}!{symbol}");
+    }
+    Ok(())
+}
+
+fn scan_wine_declarations(root: &Path, entries: &mut Vec<Win32ApiEntry>) -> Result<()> {
+    use port_manifest::wine;
+    let manifest = root.join(wine::FILE);
+    // Synthetic scanner fixtures need no supplemental inventory.
+    if !manifest.exists() && !root.join("crates/win32-rt/src/wine_bindings.rs").exists() {
+        return Ok(());
+    }
+    let data = fs::read_to_string(&manifest).with_context(|| format!("read {}", wine::FILE))?;
+    let rows = wine::parse(&data).map_err(anyhow::Error::msg)?;
+    let mut tables = HashMap::new();
+    for (index, e) in entries.iter().enumerate() {
+        tables.entry(e.dll.as_str()).or_insert_with(HashMap::new)
+            .insert(e.symbol.as_str(), Some(index));
+    }
+    // A shared SDK implementation takes the same precedence as a
+    // direct one. Check before inserting any exception thunks.
+    let native = |dll: &str, key: &str| {
+        let get = |provider: &str| tables.get(provider)?.get(key).copied();
+        get(dll).or_else(|| {
+            let donor = port_manifest::crt_forwards::provider(dll, key)
+                .or_else(|| port_manifest::d3dx_forwards::provider(dll, key))?;
+            get(donor)
+        })
+    };
+    // Retain the actual Rust item for doctor and the donor's classification
+    // for readiness. A forward to an exception has no native donor.
+    let extra = wine::additions(&rows, native, |_| None);
+    for (row, donor) in extra {
+        let (impl_kind, rust_path) = match donor {
+            Some(index) => (entries[index].impl_kind, entries[index].rust_path.clone()),
+            None => (ImplKind::Stub, "win32_rt::wine_unavailable::raise".to_owned()),
+        };
+        entries.push(Win32ApiEntry {
+            dll: row.dll.to_owned(),
+            symbol: row.key.to_owned(),
+            ordinal: row.ordinal,
+            category: Win32Category::for_dll(row.dll),
+            impl_kind,
+            rust_path,
+            source_file: wine::FILE.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl Win32Database {
     /// Scan `crates/win32-rt/src` to build the canonical [`Win32Database`].
     pub fn from_workspace_src(workspace_root: &Path) -> Result<Self> {
@@ -192,6 +291,13 @@ impl Win32Database {
             &src_root,
             "ntdll.dll",
             &[src_root.join("ntdll.rs")],
+            &mut entries,
+        );
+        scan_extra_exports_and_ordinals(
+            workspace_root,
+            &src_root,
+            "ntdll.dll",
+            &src_root.join("ntdll.rs"),
             &mut entries,
         );
         scan_dll_table(
@@ -296,6 +402,12 @@ impl Win32Database {
             scan_extra_exports_and_ordinals(workspace_root, &src_root, &dll_name, &f, &mut entries);
         }
 
+        let limits = src_root.join("provider_limits.tsv");
+        if limits.exists() || src_root.join("wine_bindings.rs").exists() {
+            let text = fs::read_to_string(&limits).context("reading Win32 provider limits")?;
+            apply_provider_limits(&mut entries, &text)?;
+        }
+
         // 4. Propagate `impl_kind` across cross-module forwarders (e.g. `sl.interposer.dll`
         //    re-exporting `crate::d3d12::D3D12CreateRootSignatureDeserializer`).
         let mut by_rust_path: HashMap<String, ImplKind> = HashMap::new();
@@ -316,6 +428,7 @@ impl Win32Database {
             }
         }
 
+        scan_wine_declarations(workspace_root, &mut entries)?;
         Ok(Self::from_entries(entries))
     }
 
@@ -371,11 +484,6 @@ impl Win32Database {
                 if let Some(&idx) = self.by_dll_sym.get(&(c.clone(), sym.clone())) {
                     return Some(&self.entries[idx]);
                 }
-                if c == "ucrtbase.dll" {
-                    let base = port_manifest::crt_forwards::optional_os_mode_base(sym)?;
-                    let idx = self.by_dll_sym.get(&(c, base.to_string()))?;
-                    return Some(&self.entries[*idx]);
-                }
                 let fallback = match c.as_str() {
                     "kernel32.dll" => Some("ntdll.dll"),
                     "ntdll.dll" => Some("kernel32.dll"),
@@ -384,7 +492,14 @@ impl Win32Database {
                 };
                 if let Some(fb) = fallback {
                     if let Some(&idx) = self.by_dll_sym.get(&(fb.to_string(), sym.clone())) {
-                        return Some(&self.entries[idx]);
+                        let entry = &self.entries[idx];
+                        if matches!(c.as_str(), "kernel32.dll" | "ntdll.dll")
+                            && entry.source_file == port_manifest::wine::FILE
+                            && entry.impl_kind == ImplKind::Stub
+                        {
+                            return None;
+                        }
+                        return Some(entry);
                     }
                 }
                 None
@@ -2010,7 +2125,7 @@ mod tests {
         assert_eq!(canonical_dll("tbb12.dll"), "tbbmalloc.dll");
         assert_eq!(canonical_dll("libzstd.dll"), "zstd.dll");
         assert_eq!(canonical_dll("lz4.dll"), "lz4.dll");
-        assert_eq!(canonical_dll("sspicli.dll"), "secur32.dll");
+        assert_eq!(canonical_dll("sspicli.dll"), "sspicli.dll");
     }
 
     #[test]
@@ -2340,6 +2455,34 @@ pub extern "win64" fn Shared() {{}}
     }
 
     #[test]
+    fn provider_limits_require_known_keys_and_cannot_promote_a_stub() {
+        let header = "dll\tsymbol\timpl_kind\tlimitation\n";
+        let mut entries = vec![Win32ApiEntry {
+            dll: "demo.dll".into(),
+            symbol: "Query".into(),
+            ordinal: None,
+            category: Win32Category::CoreOs,
+            impl_kind: ImplKind::Real,
+            rust_path: String::new(),
+            source_file: String::new(),
+        }];
+        let row = "demo.dll\tQuery\tpartial\tlocal only\n";
+        for bad in [
+            row.replace("partial", "real"),
+            row.replace("Query", "Other"),
+            row.replace("local only", ""),
+            row.repeat(2),
+        ] {
+            assert!(apply_provider_limits(&mut entries, &format!("{header}{bad}")).is_err());
+        }
+        let input = format!("{header}{row}");
+        apply_provider_limits(&mut entries, &input).unwrap();
+        assert_eq!(entries[0].impl_kind, ImplKind::Partial);
+        entries[0].impl_kind = ImplKind::Stub;
+        assert!(apply_provider_limits(&mut entries, &input).is_err());
+    }
+
+    #[test]
     fn live_workspace_win32_db_invariants_hold_independent_of_stub_counts() {
         let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -2375,6 +2518,24 @@ pub extern "win64" fn Shared() {{}}
             let by_name = ImportName::Name { hint: 0, name: symbol.to_string() };
             assert_eq!(by_ordinal.symbol, symbol);
             assert!(std::ptr::eq(by_ordinal, db.resolve(dll, &by_name).unwrap()));
+        }
+
+        for (dll, name, expected) in [
+            ("sechost.dll", "LsaLookupSids2", ImplKind::Partial),
+            ("secur32.dll", "LsaLogonUser", ImplKind::Failing),
+            ("sspicli.dll", "LsaLogonUser", ImplKind::Failing),
+        ] {
+            let import = ImportName::Name { hint: 0, name: name.into() };
+            assert_eq!(db.resolve(dll, &import).unwrap().impl_kind, expected);
+        }
+        for sdk in 24..=42 {
+            let dll = format!("d3dx9_{sdk}.dll");
+            for name in ["D3DXCreatePMeshFromStream", "D3DXCreateSPMesh", "D3DXGeneratePMesh"] {
+                let import = ImportName::Name { hint: 0, name: name.into() };
+                let entry = db.resolve(&dll, &import).unwrap();
+                assert_eq!(entry.dll, "d3dx9_43.dll");
+                assert!(!entry.impl_kind.is_stub_or_failing());
+            }
         }
 
         // Wine marks these USER32 slots as -noname. The catalog key identifies

@@ -18,9 +18,12 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, OnceLock, RwLock};
 
+pub(super) mod compat;
 mod handlers;
 pub use handlers::{SHAssocEnumHandlers, SHAssocEnumHandlersForProtocolByApplication};
 
+pub(super) mod source;
+pub(super) mod verbs;
 mod registration;
 pub use registration::SHCreateAssociationRegistration;
 
@@ -1081,6 +1084,102 @@ pub unsafe extern "win64" fn AssocCreate(
     create_instance(&CLSID_QUERY, &request, null_mut(), out).unwrap_or(CLASS_E_CLASSNOTAVAILABLE)
 }
 
+// The pinned SHLWAPI.196 identifies an ANSI extension. Only the
+// default-verb form has enough information to resolve an association.
+pub(super) unsafe extern "win64" fn SHVerbExistsNA(
+    name: LPCSTR,
+    first: LPVOID,
+    second: LPVOID,
+    flags: u32,
+) -> i32 {
+    if !first.is_null() || !second.is_null() || flags != 0 {
+        log::warn!("SHVerbExistsNA: opaque verb query arguments are unsupported");
+        return 0;
+    }
+    let Ok(Some(name)) = input(name, false) else {
+        return 0;
+    };
+    if !valid_component(&name) {
+        return 0;
+    }
+    Association::by_name(0, &name)
+        .and_then(|association| association.verb(None))
+        .is_ok() as i32
+}
+
+fn known_unsafe_type(name: &str) -> bool {
+    // Include the documented executable ProgID even in a fresh guest with
+    // no file classes registered. PathIsExe shares the shell extension set.
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "exefile"
+            | "comfile"
+            | "batfile"
+            | "cmdfile"
+            | "scrfile"
+            | "piffile"
+            | "lnkfile"
+            | "msifile"
+            | "regfile"
+            | "vbsfile"
+            | "jsfile"
+            | "htafile"
+            | "wshfile"
+            | "wsffile"
+            | ".lnk"
+            | ".msi"
+            | ".msp"
+            | ".reg"
+            | ".vbs"
+            | ".vbe"
+            | ".js"
+            | ".jse"
+            | ".hta"
+            | ".wsh"
+            | ".wsf"
+            | ".cpl"
+            | ".msc"
+            | ".ps1"
+    ) || (name.starts_with('.')
+        && unsafe { crate::misc::shell32::PathIsExe(to_wide_z(name).as_ptr()) } != FALSE)
+}
+
+fn always_unsafe(key: &Key) -> bool {
+    const FTA_ALWAYS_UNSAFE: u32 = 0x0002_0000;
+    let mut flags = 0u32;
+    let mut len = 4;
+    let mut ty = 0;
+    let status = unsafe {
+        reg::RegQueryValueExW(
+            key.raw(),
+            to_wide_z("EditFlags").as_ptr(),
+            null_mut(),
+            &mut ty,
+            (&raw mut flags).cast(),
+            &mut len,
+        )
+    };
+    status == 0 && matches!(ty, 3 | 4) && len == 4 && flags & FTA_ALWAYS_UNSAFE != 0
+}
+
+pub unsafe extern "win64" fn AssocIsDangerous(name: LPCWSTR) -> BOOL {
+    let Ok(Some(name)) = input(name.cast(), true) else {
+        return FALSE;
+    };
+    if !valid_component(&name) {
+        return FALSE;
+    }
+    if known_unsafe_type(&name) {
+        return TRUE;
+    }
+    let Ok(association) = Association::by_name(0, &name) else {
+        return FALSE;
+    };
+    (association.progid.as_deref().is_some_and(known_unsafe_type)
+        || association.source.as_deref().is_some_and(always_unsafe)
+        || association.class.as_deref().is_some_and(always_unsafe)) as BOOL
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,6 +1258,39 @@ mod tests {
 
     unsafe fn call(object: *mut c_void, slot: usize, args: &[u64]) -> HRESULT {
         com_call_slot_raw(object, slot, args).unwrap() as HRESULT
+    }
+
+    #[test]
+    fn association_flags_and_default_verb_consult_guest_classes() {
+        unsafe {
+            let mut keys = Keys::default();
+            let class = keys.association(".testflags_6e8", "Shell.TestFlags_6e8");
+            let ext = to_wide_z(".testflags_6e8");
+            let name = c".testflags_6e8".as_ptr().cast();
+            assert_eq!(SHVerbExistsNA(name, null_mut(), null_mut(), 0), 1);
+            assert_eq!(SHVerbExistsNA(name, null_mut(), null_mut(), 1), 0);
+            assert_eq!(SHVerbExistsNA(null(), null_mut(), null_mut(), 0), 0);
+            assert_eq!(AssocIsDangerous(null()), FALSE);
+            assert_eq!(AssocIsDangerous(to_wide_z("EXEFILE").as_ptr()), TRUE);
+            assert_eq!(AssocIsDangerous(to_wide_z(".ExE").as_ptr()), TRUE);
+            assert_eq!(AssocIsDangerous(ext.as_ptr()), FALSE);
+            for ty in [3, 4] {
+                for (flags, want) in [(0x10000u32, FALSE), (0x30000, TRUE)] {
+                    assert_eq!(
+                        reg::RegSetValueExW(
+                            class.raw(),
+                            to_wide_z("EditFlags").as_ptr(),
+                            0,
+                            ty,
+                            flags.to_le_bytes().as_ptr(),
+                            4
+                        ),
+                        0
+                    );
+                    assert_eq!(AssocIsDangerous(ext.as_ptr()), want);
+                }
+            }
+        }
     }
 
     #[test]

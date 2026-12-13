@@ -10,7 +10,7 @@
 
 use super::*;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 // Operate on code units so that parsing or composing text does not change
 // high ANSI bytes, unpaired WCHARs or the spelling of an object UUID.
@@ -267,10 +267,16 @@ pub(super) unsafe fn parse_raw<T: Unit>(input: *const T, outputs: [*mut *mut T; 
 // and an old handle must not become valid again after allocator reuse.
 #[derive(Clone)]
 struct Descriptor {
+    association: Arc<context::server::Association>,
     parts: Components<u8>,
     // RpcMgmtSetComTimeout stores a per-handle hint. The local protocol
     // ignores it for communication. It is never a timer or a string option.
     com_timeout: u32,
+    server: bool,
+    dynamic: bool,
+    blocking_fn: usize,
+    auth: Option<identity::Auth>,
+    entry: Option<String>,
 }
 
 const BINDING_DEFAULT_TIMEOUT: u32 = 5;
@@ -335,8 +341,14 @@ fn descriptor(input: String) -> Result<Descriptor, i32> {
         parts.object.make_ascii_lowercase();
     }
     Ok(Descriptor {
+        association: Arc::default(),
         parts,
         com_timeout: BINDING_DEFAULT_TIMEOUT,
+        server: false,
+        dynamic: false,
+        blocking_fn: 0,
+        auth: None,
+        entry: None,
     })
 }
 
@@ -374,8 +386,35 @@ pub(super) fn validate(id: usize) -> Result<(), i32> {
     crate::thread::defer_lock(&DESCRIPTORS).entries.contains_key(&id).then_some(()).ok_or(INVALID_BINDING)
 }
 
+pub(super) fn trim() {
+    crate::thread::defer_lock(&DESCRIPTORS).entries.shrink_to_fit();
+}
+
+pub(super) fn association(id: usize) -> Result<Arc<context::server::Association>, i32> {
+    let registry = crate::thread::defer_lock(&DESCRIPTORS);
+    let desc = registry.entries.get(&id).ok_or(INVALID_BINDING)?;
+    Ok(Arc::clone(&desc.association))
+}
+
 pub(super) fn discard(id: usize) -> bool {
-    crate::thread::defer_lock(&DESCRIPTORS).entries.remove(&id).is_some()
+    // Dropping the last copy can dispatch guest rundown callbacks. Never
+    // retain the descriptor lock across the drop or a caller-slot update.
+    let retired = crate::thread::defer_lock(&DESCRIPTORS).entries.remove(&id);
+    retired.is_some()
+}
+
+pub(super) unsafe fn free_slot(slot: *mut usize) -> i32 {
+    let id = slot.read_unaligned();
+    if calls::borrowed(id) {
+        return INVALID_BINDING;
+    }
+    let retired = crate::thread::defer_lock(&DESCRIPTORS).entries.remove(&id);
+    if retired.is_none() {
+        return INVALID_BINDING;
+    }
+    slot.write_unaligned(0);
+    drop(retired);
+    OK
 }
 
 pub(super) fn reset(id: usize) -> i32 {
@@ -383,15 +422,33 @@ pub(super) fn reset(id: usize) -> i32 {
     let Some(descriptor) = registry.entries.get_mut(&id) else {
         return INVALID_BINDING;
     };
+    if descriptor.server { return WRONG_KIND; }
+    if calls::borrowed(id) { return 1791; }
     descriptor.parts.endpoint.clear();
+    descriptor.dynamic = false;
+    let retired = std::mem::take(&mut descriptor.association);
+    drop(registry);
+    drop(retired);
     OK
 }
 
 pub(super) fn render(id: usize) -> Result<String, i32> {
+    render_static(id, false)
+}
+
+// The static form excludes a dynamically resolved endpoint. It still
+// returns independently allocated storage for RpcStringFreeW.
+pub(super) fn render_static(id: usize, exclude_dynamic: bool) -> Result<String, i32> {
     let registry = crate::thread::defer_lock(&DESCRIPTORS);
-    let parts = &registry.entries.get(&id).ok_or(INVALID_BINDING)?.parts;
+    let descriptor = registry.entries.get(&id).ok_or(INVALID_BINDING)?;
+    let parts = &descriptor.parts;
+    let endpoint = if exclude_dynamic && descriptor.dynamic {
+        &[][..]
+    } else {
+        &parts.endpoint
+    };
     let text = compose_units([
-        &parts.object, &parts.protocol, &parts.address, &parts.endpoint, &parts.options,
+        &parts.object, &parts.protocol, &parts.address, endpoint, &parts.options,
     ])?;
     String::from_utf8(text).map_err(|_| INVALID_STRING_BINDING)
 }
@@ -452,16 +509,272 @@ pub(super) unsafe fn free_vector(slot: *mut *mut u8) -> i32 {
     // leaving NULL holes and preserving Count. Validate the entire remaining
     // set before consuming any handle, with the registry locked throughout.
     let live = handles.iter().filter(|&&id| id != 0);
-    if live.clone().any(|id| !registry.entries.contains_key(id)) {
+    if live.clone().any(|id| !registry.entries.contains_key(id) || super::calls::borrowed(*id)) {
         return INVALID_BINDING;
+    }
+    let mut retired = Vec::new();
+    if retired.try_reserve_exact(handles.len()).is_err() {
+        return OUT_OF_MEMORY;
     }
     if let Err(status) = vector::release(slot, block) {
         return status;
     }
     for id in live {
-        registry.entries.remove(id);
+        retired.push(registry.entries.remove(id));
     }
+    drop(registry);
+    drop(retired);
     OK
+}
+
+pub(super) fn object(id: usize) -> Result<Uuid, i32> {
+    let registry = crate::thread::defer_lock(&DESCRIPTORS);
+    Ok(registry.entries.get(&id).ok_or(INVALID_BINDING)?.parts.id)
+}
+
+pub(super) fn set_object(id: usize, object: Uuid) -> i32 {
+    let mut registry = crate::thread::defer_lock(&DESCRIPTORS);
+    let Some(binding) = registry.entries.get_mut(&id) else {
+        return INVALID_BINDING;
+    };
+    if binding.server {
+        return WRONG_KIND;
+    }
+    binding.parts.id = object;
+    binding.parts.object = object_text(object);
+    OK
+}
+
+pub(super) fn is_server(id: usize) -> Result<bool, i32> {
+    let registry = crate::thread::defer_lock(&DESCRIPTORS);
+    Ok(registry.entries.get(&id).ok_or(INVALID_BINDING)?.server)
+}
+
+fn update_client(id: usize, change: impl FnOnce(&mut Descriptor)) -> i32 {
+    let mut registry = crate::thread::defer_lock(&DESCRIPTORS);
+    let Some(binding) = registry.entries.get_mut(&id) else {
+        return INVALID_BINDING;
+    };
+    if binding.server {
+        return WRONG_KIND;
+    }
+    change(binding);
+    OK
+}
+
+pub(super) fn set_async(id: usize, blocking_fn: usize) -> i32 {
+    if blocking_fn != 0 && !guest_callback(blocking_fn) {
+        return INVALID_ARG;
+    }
+    update_client(id, |binding| binding.blocking_fn = blocking_fn)
+}
+
+pub(super) fn set_auth(id: usize, info: Option<identity::Auth>) -> i32 {
+    update_client(id, |binding| binding.auth = info)
+}
+
+pub(super) fn auth(id: usize) -> Result<Option<identity::Auth>, i32> {
+    let registry = crate::thread::defer_lock(&DESCRIPTORS);
+    let binding = registry.entries.get(&id).ok_or(INVALID_BINDING)?;
+    if binding.server {
+        return Err(WRONG_KIND);
+    }
+    Ok(binding.auth.clone())
+}
+
+pub(super) unsafe fn server_from_client(id: usize, out: *mut usize) -> i32 {
+    if !writable_slot(out) {
+        return INVALID_ARG;
+    }
+    let mut registry = crate::thread::defer_lock(&DESCRIPTORS);
+    let Some(mut binding) = registry.entries.get(&id).filter(|b| b.server).cloned() else {
+        return INVALID_BINDING;
+    };
+    // A callback binding retains the transport and peer address, never a
+    // caller UUID, endpoint, per-call server identity or security attributes.
+    binding.server = false;
+    binding.association = Arc::default();
+    binding.dynamic = false;
+    binding.parts.endpoint.clear();
+    binding.parts.object.clear();
+    binding.parts.id = [0; 16];
+    binding.auth = None;
+    binding.blocking_fn = 0;
+    binding.entry = None;
+    publish(out, registry.insert(binding))
+}
+
+// RpcNsBindingInqEntryName only returns the directory name associated with
+// this particular binding. No directory lookup or publication is involved.
+pub(super) fn namespace(syntax: u32) -> Result<(), i32> {
+    match syntax {
+        0 | 3 => Ok(()), // RPC_C_NS_SYNTAX_DEFAULT, RPC_C_NS_SYNTAX_DCE
+        _ => Err(1737),  // RPC_S_UNSUPPORTED_NAME_SYNTAX
+    }
+}
+
+pub(super) unsafe fn set_entry<T: Text>(id: usize, syntax: u32, name: *const T) -> i32 {
+    if let Err(e) = namespace(syntax) {
+        return e;
+    }
+    let entry = match T::read_text(name) {
+        Ok(name) if name.is_empty() => None,
+        Ok(name) => Some(name),
+        Err(e) => return e,
+    };
+    update_client(id, |binding| binding.entry = entry)
+}
+
+pub(super) unsafe fn entry<T: Text>(id: usize, syntax: u32, out: *mut *mut T) -> i32 {
+    if let Err(e) = namespace(syntax) {
+        return e;
+    }
+    if !writable_slot(out) {
+        return INVALID_ARG;
+    }
+    let name = {
+        let registry = crate::thread::defer_lock(&DESCRIPTORS);
+        let Some(binding) = registry.entries.get(&id) else {
+            return INVALID_BINDING;
+        };
+        binding.entry.clone()
+    };
+    match name {
+        Some(name) => put(out, &T::encode(&name)),
+        None => 1735, // RPC_S_NO_ENTRY_NAME
+    }
+}
+
+// Match the runtime's UTF-8 ANSI convention. The string-binding parser
+// continues to operate on raw code units without this conversion.
+pub(super) trait Text: Unit {
+    unsafe fn read_text(input: *const Self) -> Result<String, i32>;
+    fn encode(text: &str) -> Vec<Self>;
+}
+
+impl Text for u8 {
+    unsafe fn read_text(input: *const Self) -> Result<String, i32> {
+        String::from_utf8(component(input)?).map_err(|_| INVALID_ARG)
+    }
+
+    fn encode(text: &str) -> Vec<Self> {
+        text.as_bytes().to_vec()
+    }
+}
+
+impl Text for u16 {
+    unsafe fn read_text(input: *const Self) -> Result<String, i32> {
+        String::from_utf16(&component(input)?).map_err(|_| INVALID_ARG)
+    }
+
+    fn encode(text: &str) -> Vec<Self> {
+        text.encode_utf16().collect()
+    }
+}
+
+// Endpoint mapper entries own the endpoint metadata independently of the
+// originating client handle. The transport accepts local ncalrpc only.
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub(super) struct Peer {
+    pub address: String,
+    pub endpoint: String,
+    pub dynamic: bool,
+}
+
+impl Peer {
+    pub fn local(address: String, endpoint: String, dynamic: bool) -> Result<Self, i32> {
+        let text = compose_units([
+            &[],
+            b"ncalrpc",
+            address.as_bytes(),
+            endpoint.as_bytes(),
+            &[],
+        ])?;
+        descriptor(String::from_utf8(text).map_err(|_| INVALID_STRING_BINDING)?)?;
+        Ok(Self {
+            address,
+            endpoint,
+            dynamic,
+        })
+    }
+}
+
+pub(super) fn peer(id: usize) -> Result<Peer, i32> {
+    let registry = crate::thread::defer_lock(&DESCRIPTORS);
+    let binding = registry.entries.get(&id).ok_or(INVALID_BINDING)?;
+    if binding.server {
+        return Err(WRONG_KIND);
+    }
+    Ok(Peer {
+        address: String::from_utf8(binding.parts.address.clone())
+            .map_err(|_| INVALID_STRING_BINDING)?,
+        endpoint: String::from_utf8(binding.parts.endpoint.clone())
+            .map_err(|_| INVALID_STRING_BINDING)?,
+        dynamic: binding.dynamic,
+    })
+}
+
+pub(super) fn local(peer: &Peer, server: bool, object: Uuid) -> Result<usize, i32> {
+    local_descriptor(peer, server, object, None)
+}
+
+pub(super) fn named(peer: &Peer, name: String) -> Result<usize, i32> {
+    local_descriptor(peer, false, [0; 16], Some(name))
+}
+
+fn local_descriptor(
+    peer: &Peer, server: bool, object: Uuid, name: Option<String>,
+) -> Result<usize, i32> {
+    let mut desc = descriptor("ncalrpc:".to_owned())?;
+    desc.parts.address = peer.address.as_bytes().to_vec();
+    desc.parts.endpoint = peer.endpoint.as_bytes().to_vec();
+    desc.entry = name;
+    desc.dynamic = peer.dynamic;
+    desc.server = server;
+    desc.parts.id = object;
+    desc.parts.object = object_text(object);
+    crate::thread::defer_lock(&DESCRIPTORS).insert(desc)
+}
+
+fn object_text(object: Uuid) -> Vec<u8> {
+    if object == [0; 16] {
+        Vec::new()
+    } else {
+        let guid = unsafe { super::super::guid_string(object.as_ptr()) };
+        guid.trim_matches(['{', '}'])
+            .to_ascii_lowercase()
+            .into_bytes()
+    }
+}
+
+pub(super) fn resolve(id: usize, object: Uuid, endpoint: &str) -> Result<(), i32> {
+    let mut registry = crate::thread::defer_lock(&DESCRIPTORS);
+    let binding = registry.entries.get_mut(&id).ok_or(INVALID_BINDING)?;
+    if binding.server {
+        return Err(WRONG_KIND);
+    }
+    if binding.parts.id != object {
+        return Err(INVALID_BINDING);
+    }
+    if binding.parts.endpoint.is_empty() {
+        binding.parts.endpoint = endpoint.as_bytes().to_vec();
+        binding.dynamic = true;
+    }
+    Ok(())
+}
+
+pub(super) unsafe fn dynamic_endpoint<T: Text>(id: usize, out: *mut *mut T) -> i32 {
+    if !writable_slot(out) {
+        return INVALID_ARG;
+    }
+    match peer(id) {
+        Err(e) => e,
+        Ok(peer) if peer.dynamic => put(out, &T::encode(&peer.endpoint)),
+        Ok(_) => {
+            out.write_unaligned(ptr::null_mut());
+            OK
+        }
+    }
 }
 
 #[cfg(test)]

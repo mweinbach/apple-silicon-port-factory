@@ -1,7 +1,7 @@
 //! File queue notification order and caller cancellation. Adapted from Wine
 //! 12.0-rc2 dlls/setupapi/queue.c, copyright 2002 Alexandre Julliard for
 //! CodeWeavers. The callback can explicitly skip all pending operations.
-//! Any request to apply a file operation fails before touching the filesystem.
+//! Mapped operations use the same staged copy and guest file providers as direct installs.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 use super::*;
 use crate::teb::last_error;
@@ -28,6 +28,8 @@ const _: () = assert!(std::mem::size_of::<Media<u16>>() == 48);
 struct Callback {
     address: usize,
     context: LPVOID,
+    modified: std::cell::Cell<bool>,
+    flags: u32,
 }
 
 fn media_parts(source: &str) -> (&str, &str) {
@@ -47,6 +49,9 @@ fn media_parts(source: &str) -> (&str, &str) {
 
 impl Callback {
     unsafe fn send(&self, message: u32, first: usize, second: usize) -> u32 {
+        if self.address == 0 {
+            return FILEOP_DOIT;
+        }
         crate::call_guest8(
             self.address,
             self.context as u64,
@@ -108,40 +113,133 @@ impl Callback {
         }
     }
 
-    unsafe fn file<T: Unit>(&self, op: u32, source: &str, target: &str) -> Result<(), u32> {
-        let source = callback_string::<T>(source);
-        let target = callback_string::<T>(target);
-        let paths = FilePaths {
-            source: source.as_ptr(),
-            target: target.as_ptr(),
-            error: 0,
-            flags: 0,
-        };
-        let info = std::ptr::addr_of!(paths) as usize;
-        let (start, operation) = match op {
-            FILEOP_DELETE => (STARTDELETE, "FILEOP_DELETE"),
-            FILEOP_RENAME => (STARTRENAME, "FILEOP_RENAME"),
-            _ => (STARTCOPY, "FILEOP_COPY"),
-        };
-        match self.action(start, info, op as usize)? {
-            FILEOP_SKIP => {
-                // The Wine queue ends a skipped delete or rename. No ENDCOPY
-                // notification is sent for a skipped unresolved media entry.
-                if op == FILEOP_DELETE {
-                    self.send(ENDDELETE, info, 0);
-                } else if op == FILEOP_RENAME {
-                    self.send(ENDRENAME, info, 0);
-                }
-                Ok(())
+    unsafe fn apply<T: Unit>(
+        &self,
+        op: u32,
+        source: &str,
+        target: &str,
+        copy: Option<&CopyOp>,
+    ) -> Result<bool, u32> {
+        use super::super::{inf::store::mapped, staged::target_path};
+        use crate::kernel32::file::{DeleteFileW, MoveFileW};
+        use crate::strings::to_wide_z;
+        let target = crate::path::absolute(target);
+        if op == FILEOP_DELETE {
+            let file = mapped(&target)?;
+            if !file.is_file() {
+                return Err(err::ERROR_ACCESS_DENIED);
             }
-            FILEOP_DOIT => {
-                // Only an explicit skip can complete a pending operation.
-                // Report the requested action without logging guest paths.
-                log::warn!("SetupCommitFileQueue refused {operation} after FILEOP_DOIT");
-                Err(err::ERROR_NOT_SUPPORTED)
+            if DeleteFileW(to_wide_z(&target).as_ptr()) == FALSE {
+                return Err(last_error());
             }
-            _ => Err(ERROR_INVALID_PARAMETER),
+            return Ok(true);
         }
+        if op == FILEOP_RENAME {
+            let source = crate::path::absolute(source);
+            if !mapped(&source)?.is_file() {
+                return Err(err::ERROR_ACCESS_DENIED);
+            }
+            target_path(&target)?;
+            if MoveFileW(to_wide_z(&source).as_ptr(), to_wide_z(&target).as_ptr()) == FALSE {
+                return Err(last_error());
+            }
+            return Ok(true);
+        }
+        let entry = copy.ok_or(ERROR_INVALID_PARAMETER)?;
+        if self.flags & 2 != 0 {
+            return Err(err::ERROR_NOT_SUPPORTED);
+        }
+        let mut redirected = entry.clone();
+        redirected.source = source.to_owned();
+        install::perform::<T>(&redirected, self.address, self.context, &mut false)
+    }
+
+    unsafe fn file<T: Unit + PartialEq>(
+        &self,
+        op: u32,
+        original: &str,
+        dest: &str,
+        copy: Option<&CopyOp>,
+    ) -> Result<(), u32> {
+        let mut input = original.to_owned();
+        let target = callback_string::<T>(dest);
+        let (start, end, failed) = match op {
+            FILEOP_DELETE => (STARTDELETE, ENDDELETE, DELETEERROR),
+            FILEOP_RENAME => (STARTRENAME, ENDRENAME, RENAMEERROR),
+            _ => (STARTCOPY, ENDCOPY, COPYERROR),
+        };
+        let mut first = true;
+        for _ in 0..32 {
+            let source = callback_string::<T>(&input);
+            let mut paths = FilePaths {
+                source: source.as_ptr(),
+                target: target.as_ptr(),
+                error: 0,
+                flags: 0,
+            };
+            let info = std::ptr::addr_of_mut!(paths) as usize;
+            if first {
+                first = false;
+                match self.action(start, info, op as usize)? {
+                    FILEOP_SKIP => {
+                        if op != FILEOP_COPY {
+                            self.send(end, info, 0);
+                        }
+                        return Ok(());
+                    }
+                    FILEOP_DOIT => {}
+                    _ => return Err(ERROR_INVALID_PARAMETER),
+                }
+            }
+            // An unmounted destination cannot host a guest file queue.
+            if crate::path::to_host(dest).is_none() {
+                return Err(err::ERROR_NOT_SUPPORTED);
+            }
+            let error = match self.apply::<T>(op, &input, dest, copy) {
+                Ok(changed) => {
+                    if changed {
+                        self.modified.set(true)
+                    }
+                    self.send(end, info, 0);
+                    return Ok(());
+                }
+                Err(e) => e,
+            };
+            if self.address == 0 {
+                return Err(error);
+            }
+            paths.error = error;
+            let info = std::ptr::addr_of_mut!(paths) as usize;
+            let mut replacement = [T::default(); 260];
+            let second = if op == FILEOP_COPY {
+                replacement.as_mut_ptr() as usize
+            } else {
+                0
+            };
+            let response = self.action(failed, info, second)?;
+            // Callback receives the address of this initialized structure.
+            // Retain its storage through notification and any END event.
+            match response {
+                FILEOP_SKIP => {
+                    if copy.is_some_and(|c| c.style & 0x400 != 0) {
+                        return Err(error);
+                    }
+                    self.send(end, info, 0);
+                    return Ok(());
+                }
+                FILEOP_DOIT => continue,
+                FILEOP_NEWPATH if op == FILEOP_COPY => {
+                    if !replacement.contains(&T::default()) {
+                        return Err(err::ERROR_INSUFFICIENT_BUFFER);
+                    }
+                    let directory = required(replacement.as_ptr())?;
+                    input = combine(&directory, media_parts(original).1);
+                }
+                _ => return Err(ERROR_INVALID_PARAMETER),
+            }
+        }
+        // Bound retry loops from a noninteractive callback returning RETRY forever.
+        Err(1237) // ERROR_RETRY
     }
 
     unsafe fn process<T: Unit + PartialEq>(&self, queue: &Queue) -> Result<(), u32> {
@@ -157,18 +255,18 @@ impl Callback {
             match op {
                 FILEOP_DELETE => {
                     for target in &queue.deletes {
-                        self.file::<T>(op, "", target)?;
+                        self.file::<T>(op, "", target, None)?;
                     }
                 }
                 FILEOP_RENAME => {
                     for pair in &queue.renames {
-                        self.file::<T>(op, &pair.0, &pair.1)?;
+                        self.file::<T>(op, &pair.0, &pair.1, None)?;
                     }
                 }
                 _ => {
                     for copy in &queue.copies {
                         if let Some(source) = self.media::<T>(copy)? {
-                            self.file::<T>(op, &source, &copy.target)?;
+                            self.file::<T>(op, &source, &copy.target, Some(copy))?;
                         }
                     }
                 }
@@ -181,14 +279,6 @@ impl Callback {
     unsafe fn dispatch<T: Unit + PartialEq>(&self, owner: HWND, queue: &Queue) -> Result<(), u32> {
         if queue.deletes.is_empty() && queue.renames.is_empty() && queue.copies.is_empty() {
             return Ok(());
-        }
-        if self.address == 0 {
-            // No callback can opt out of applying this nonempty queue.
-            log::warn!(
-                "SetupCommitFileQueue cannot apply a nonempty queue without a callback ({} deletes, {} renames, {} copies)",
-                queue.deletes.len(), queue.renames.len(), queue.copies.len()
-            );
-            return Err(err::ERROR_NOT_SUPPORTED);
         }
         self.action(STARTQUEUE, owner as usize, 0)?;
         let status = self.process::<T>(queue);
@@ -210,8 +300,17 @@ unsafe fn commit<T: Unit + PartialEq>(
         queue.state = QueueState::Processing;
         queue.clone()
     })?;
-    let status = Callback { address, context }.dispatch::<T>(owner, &queue);
+    let callback = Callback {
+        address,
+        context,
+        modified: std::cell::Cell::new(false),
+        flags: queue.flags,
+    };
+    let status = callback.dispatch::<T>(owner, &queue);
     with_queue(handle, |queue| {
+        if callback.modified.get() {
+            queue.flags |= 4;
+        }
         queue.state = if status.is_ok() {
             QueueState::Finished
         } else {

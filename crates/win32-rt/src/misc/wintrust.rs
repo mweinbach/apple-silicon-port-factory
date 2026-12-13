@@ -16,7 +16,7 @@
 use super::bcrypt::{Digest, RsaPublicKey};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{LazyLock, Mutex};
+mod state;
 
 // WinTrust supplies the file-format provider for Crypt32's SIP query.
 pub use super::crypt32::CryptSIPGetSignedDataMsg;
@@ -24,7 +24,8 @@ pub use super::crypt32::CryptSIPGetSignedDataMsg;
 
 mod asn1;
 pub use asn1::{
-    CryptSIPCreateIndirectData,
+    CryptSIPCreateIndirectData, CryptSIPPutSignedDataMsg, CryptSIPRemoveSignedDataMsg,
+    CryptSIPVerifyIndirectData,
     WVTAsn1CatMemberInfoDecode, WVTAsn1CatMemberInfoEncode,
     WVTAsn1CatNameValueDecode, WVTAsn1CatNameValueEncode,
     WVTAsn1SpcFinancialCriteriaInfoDecode, WVTAsn1SpcFinancialCriteriaInfoEncode,
@@ -36,7 +37,8 @@ pub use asn1::{
     WVTAsn1SpcSpOpusInfoDecode, WVTAsn1SpcSpOpusInfoEncode,
     WVTAsn1SpcStatementTypeDecode, WVTAsn1SpcStatementTypeEncode,
 };
-// @exports CryptSIPCreateIndirectData
+// @exports CryptSIPCreateIndirectData CryptSIPPutSignedDataMsg CryptSIPRemoveSignedDataMsg
+// @exports CryptSIPVerifyIndirectData
 // @exports WVTAsn1CatMemberInfoDecode WVTAsn1CatMemberInfoEncode
 // @exports WVTAsn1CatNameValueDecode WVTAsn1CatNameValueEncode
 // @exports WVTAsn1SpcFinancialCriteriaInfoDecode WVTAsn1SpcFinancialCriteriaInfoEncode
@@ -50,11 +52,13 @@ pub use asn1::{
 
 mod admin;
 pub use admin::{
+    CryptCATAdminAddCatalog, CryptCATAdminRemoveCatalog,
     CryptCATAdminAcquireContext, CryptCATAdminAcquireContext2,
     CryptCATAdminCalcHashFromFileHandle, CryptCATAdminCalcHashFromFileHandle2,
     CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
     CryptCATAdminReleaseContext, CryptCATAdminResolveCatalogPath, CryptCATCatalogInfoFromContext,
 };
+// @exports CryptCATAdminAddCatalog CryptCATAdminRemoveCatalog
 // @exports CryptCATAdminAcquireContext CryptCATAdminAcquireContext2
 // @exports CryptCATAdminCalcHashFromFileHandle CryptCATAdminCalcHashFromFileHandle2
 // @exports CryptCATAdminEnumCatalogFromHash CryptCATAdminReleaseCatalogContext
@@ -62,9 +66,19 @@ pub use admin::{
 
 mod catalog;
 pub use catalog::{
+    CryptCATCDFOpen, CryptCATCDFClose, CryptCATCDFEnumCatAttributes,
+    CryptCATCDFEnumMembers, CryptCATCDFEnumMembersByCDFTag, CryptCATCDFEnumMembersByCDFTagEx,
+    CryptCATCDFEnumAttributes, CryptCATCDFEnumAttributesWithCDFTag,
+    CryptCATHandleFromStore, CryptCATPersistStore, CryptCATPutAttrInfo, CryptCATPutCatAttrInfo,
+    CryptCATPutMemberInfo, CryptCATStoreFromHandle,
     CryptCATClose, CryptCATEnumerateAttr, CryptCATEnumerateCatAttr, CryptCATEnumerateMember,
     CryptCATGetAttrInfo, CryptCATGetCatAttrInfo, CryptCATGetMemberInfo, CryptCATOpen, IsCatalogFile,
 };
+// @exports CryptCATCDFOpen CryptCATCDFClose CryptCATCDFEnumCatAttributes
+// @exports CryptCATCDFEnumMembers CryptCATCDFEnumMembersByCDFTag CryptCATCDFEnumMembersByCDFTagEx
+// @exports CryptCATCDFEnumAttributes CryptCATCDFEnumAttributesWithCDFTag
+// @exports CryptCATHandleFromStore CryptCATPersistStore CryptCATPutAttrInfo
+// @exports CryptCATPutCatAttrInfo CryptCATPutMemberInfo CryptCATStoreFromHandle
 // @exports CryptCATClose CryptCATEnumerateAttr CryptCATEnumerateCatAttr CryptCATEnumerateMember
 // @exports CryptCATGetAttrInfo CryptCATGetCatAttrInfo CryptCATGetMemberInfo CryptCATOpen IsCatalogFile
 
@@ -75,6 +89,46 @@ pub(super) use catalog::{catalog_file_attributes, catalog_format, guest_path as 
 mod initialization;
 pub use initialization::{SoftpubDefCertInit, SoftpubInitialize};
 // @exports SoftpubDefCertInit SoftpubInitialize
+
+pub(super) mod guest;
+pub(super) use catalog::verify as ctl;
+mod provider;
+pub use provider::{
+    DriverCleanupPolicy, DriverFinalPolicy, DriverInitializePolicy,
+    FindCertsByIssuer, GenericChainCertificateTrust, GenericChainFinalProv,
+    HTTPSCertificateTrust, HTTPSFinalProv, OfficeCleanupPolicy,
+    OfficeInitializePolicy, OpenPersonalTrustDBDialog, SoftpubAuthenticode,
+    SoftpubCheckCert, SoftpubCleanup, SoftpubDumpStructure,
+    SoftpubLoadMessage, SoftpubLoadSignature, WintrustCertificateTrust,
+    TrustIsCertificateSelfSigned, WTHelperCertCheckValidSignature, WTHelperCertFindIssuerCertificate,
+    WTHelperCertIsSelfSigned,
+};
+// @exports DriverCleanupPolicy DriverFinalPolicy DriverInitializePolicy
+// @exports FindCertsByIssuer GenericChainCertificateTrust GenericChainFinalProv
+// @exports HTTPSCertificateTrust HTTPSFinalProv OfficeCleanupPolicy
+// @exports OfficeInitializePolicy OpenPersonalTrustDBDialog SoftpubAuthenticode
+// @exports SoftpubCheckCert SoftpubCleanup SoftpubDumpStructure
+// @exports SoftpubLoadMessage SoftpubLoadSignature WintrustCertificateTrust
+// @exports TrustIsCertificateSelfSigned WTHelperCertCheckValidSignature
+// @exports WTHelperCertFindIssuerCertificate WTHelperCertIsSelfSigned
+
+mod registration;
+pub use registration::{
+    SoftpubDllRegisterServer, SoftpubDllUnregisterServer,
+    SoftpubFreeDefUsageCallData, SoftpubLoadDefUsageCallData,
+    WintrustAddActionID, WintrustAddDefaultForUsage, WintrustGetDefaultForUsage,
+    WintrustGetRegPolicyFlags, WintrustSetRegPolicyFlags,
+    WintrustLoadFunctionPointers, WintrustRemoveActionID,
+    mscat32DllRegisterServer, mscat32DllUnregisterServer,
+    mssip32DllRegisterServer, mssip32DllUnregisterServer,
+};
+// @exports SoftpubDllRegisterServer SoftpubDllUnregisterServer
+// @exports SoftpubFreeDefUsageCallData SoftpubLoadDefUsageCallData
+// @exports WintrustAddActionID WintrustAddDefaultForUsage WintrustGetDefaultForUsage
+// @exports WintrustGetRegPolicyFlags WintrustSetRegPolicyFlags
+// @exports WintrustLoadFunctionPointers WintrustRemoveActionID
+// @exports mscat32DllRegisterServer mscat32DllUnregisterServer
+// @exports mssip32DllRegisterServer mssip32DllUnregisterServer
 
 mod usages;
 pub use usages::WTHelperGetKnownUsages;
@@ -106,6 +160,9 @@ const WINTRUST_ACTION_GENERIC_CHAIN_VERIFY: [u8; 16] = [
 ];
 const DRIVER_ACTION_VERIFY: [u8; 16] = [
     0xC3, 0xE6, 0x50, 0xF7, 0xEE, 0x38, 0xD1, 0x11, 0x85, 0xE5, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE,
+];
+const OFFICESIGN_ACTION_VERIFY: [u8; 16] = [
+    0xCD, 0xC2, 0x55, 0x55, 0xFB, 0x17, 0xD1, 0x11, 0x85, 0xC4, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE,
 ];
 const HTTPSPROV_ACTION: [u8; 16] = [
     0xF8, 0x31, 0x3E, 0x57, 0xBA, 0xAA, 0xD0, 0x11, 0x8C, 0xCB, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE,
@@ -327,6 +384,10 @@ pub(crate) fn parse_asn1_time_filetime_raw(tag: u8, val: &[u8]) -> u64 {
 }
 
 fn parse_asn1_time_filetime(elem: DerElem<'_>) -> u64 {
+    // ASN.1 times use ASCII. Byte fields must also be UTF-8 boundaries.
+    if !elem.val.is_ascii() {
+        return 0;
+    }
     let s = std::str::from_utf8(elem.val).unwrap_or("");
     let (year, rest) = match elem.tag {
         0x17 if s.len() >= 12 => {
@@ -361,6 +422,9 @@ fn parse_asn1_time_filetime(elem: DerElem<'_>) -> u64 {
 /// Strictly parse an ASN.1 UTC `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) ending in `Z`
 /// into a Windows `FILETIME`, rejecting malformed/non-digit timestamps.
 fn parse_strict_asn1_utc_filetime(elem: DerElem<'_>) -> Option<u64> {
+    if !elem.val.is_ascii() {
+        return None;
+    }
     let s = std::str::from_utf8(elem.val).ok()?;
     let body = s.strip_suffix('Z')?;
     let (year_str, rest) = match elem.tag {
@@ -385,12 +449,18 @@ fn parse_strict_asn1_utc_filetime(elem: DerElem<'_>) -> Option<u64> {
     let hour: u32 = rest[4..6].parse().ok()?;
     let min: u32 = rest[6..8].parse().ok()?;
     let sec: u32 = rest[8..10].parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || min > 59
-        || sec > 60
-    {
+    let mut year: u32 = year_str.parse().ok()?;
+    if year_str.len() == 2 {
+        year += if year >= 50 { 1900 } else { 2000 };
+    }
+    let last_day = match month {
+        2 if year % 400 == 0 || year % 4 == 0 && year % 100 != 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=last_day).contains(&day) || hour > 23 || min > 59 || sec > 59 {
         return None;
     }
     let ft = parse_asn1_time_filetime(elem);
@@ -522,18 +592,9 @@ fn parse_x509_cert(elem: DerElem<'_>) -> Option<ParsedCert<'_>> {
 }
 
 struct VerifiedCert {
-    version: u32,
     raw_der: Vec<u8>,
     serial_val: Vec<u8>,
-    sig_alg_oid_str: String,
     issuer_raw: Vec<u8>,
-    not_before: u64,
-    not_after: u64,
-    subject_raw: Vec<u8>,
-    spki_alg_oid_str: String,
-    spki_key_bytes: Vec<u8>,
-    spki_unused_bits: u32,
-    self_signed: bool,
 }
 
 struct VerifiedSigner {
@@ -1064,18 +1125,9 @@ fn verify_pe_pkcs7(
 
     // Step 4: Verify certificate chain links present in the CMS bundle, ordering leaf first.
     let to_verified = |c: &ParsedCert<'_>| VerifiedCert {
-        version: c.version,
         raw_der: c.raw_der.to_vec(),
         serial_val: c.serial_val.to_vec(),
-        sig_alg_oid_str: decode_oid_str(c.sig_alg_oid),
         issuer_raw: c.issuer_raw.to_vec(),
-        not_before: c.not_before,
-        not_after: c.not_after,
-        subject_raw: c.subject_raw.to_vec(),
-        spki_alg_oid_str: decode_oid_str(c.spki_alg_oid),
-        spki_key_bytes: c.spki_key_bytes.to_vec(),
-        spki_unused_bits: c.spki_unused_bits,
-        self_signed: c.issuer_raw == c.subject_raw,
     };
     let signer_idx = cur_idx;
     let mut chain = vec![to_verified(&certs[cur_idx])];
@@ -1674,265 +1726,6 @@ struct CryptProviderData {
     dw_ui_state_flags: u32,
 }
 
-struct ProviderState {
-    _der_blobs: Vec<Box<[u8]>>,
-    _serial_blobs: Vec<Box<[u8]>>,
-    _issuer_blobs: Vec<Box<[u8]>>,
-    _subject_blobs: Vec<Box<[u8]>>,
-    _oid_cstrs: Vec<Box<[u8]>>,
-    _spki_key_blobs: Vec<Box<[u8]>>,
-    _enc_hash_blob: Box<[u8]>,
-    _cert_infos: Vec<Box<CertInfo>>,
-    _cert_contexts: Vec<Box<CertContext>>,
-    _chain_elements: Vec<Box<CertChainElement>>,
-    _chain_element_ptrs: Box<[*const CertChainElement]>,
-    _simple_chain: Box<CertSimpleChain>,
-    _simple_chain_ptrs: Box<[*const CertSimpleChain]>,
-    _chain_context: Box<CertChainContext>,
-    _provider_certs: Box<[CryptProviderCert]>,
-    _cmsg_signer: Box<CmsgSignerInfo>,
-    _signer: Box<CryptProviderSgnr>,
-    provider_data: Box<CryptProviderData>,
-}
-
-unsafe impl Send for ProviderState {}
-
-static STATE_MAP: LazyLock<Mutex<HashMap<usize, Box<ProviderState>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn alloc_provider_state(verified: VerifiedAuthenticode, wintrust_data: *mut c_void) -> *mut c_void {
-    let n = verified.certs.len();
-    let mut der_blobs = Vec::with_capacity(n);
-    let mut serial_blobs = Vec::with_capacity(n);
-    let mut issuer_blobs = Vec::with_capacity(n);
-    let mut subject_blobs = Vec::with_capacity(n);
-    let mut oid_cstrs = Vec::with_capacity(n * 2 + 2);
-    let mut spki_key_blobs = Vec::with_capacity(n);
-    let mut cert_infos = Vec::with_capacity(n);
-    let mut cert_contexts = Vec::with_capacity(n);
-    let mut chain_elements = Vec::with_capacity(n);
-    let mut chain_element_ptrs = Vec::with_capacity(n);
-    let mut provider_certs_vec = Vec::with_capacity(n);
-
-    let mut push_oid = |s: &str| -> *const u8 {
-        let mut v = s.as_bytes().to_vec();
-        v.push(0);
-        let b = v.into_boxed_slice();
-        let p = b.as_ptr();
-        oid_cstrs.push(b);
-        p
-    };
-
-    for (idx, c) in verified.certs.into_iter().enumerate() {
-        let boxed_der = c.raw_der.into_boxed_slice();
-        // Windows CERT_INFO.SerialNumber is little-endian bytes.
-        let mut ser_le = c.serial_val;
-        ser_le.reverse();
-        let boxed_ser = ser_le.into_boxed_slice();
-        let boxed_iss = c.issuer_raw.into_boxed_slice();
-        let boxed_sub = c.subject_raw.into_boxed_slice();
-        let boxed_spki = c.spki_key_bytes.into_boxed_slice();
-        let sig_oid_ptr = push_oid(&c.sig_alg_oid_str);
-        let spki_oid_ptr = push_oid(&c.spki_alg_oid_str);
-
-        let ci = Box::new(CertInfo {
-            dw_version: c.version,
-            serial_number: CryptDataBlob { cb_data: boxed_ser.len() as u32, pb_data: boxed_ser.as_ptr() },
-            signature_algorithm: CryptAlgId {
-                psz_obj_id: sig_oid_ptr,
-                parameters: CryptDataBlob { cb_data: 0, pb_data: std::ptr::null() },
-            },
-            issuer: CryptDataBlob { cb_data: boxed_iss.len() as u32, pb_data: boxed_iss.as_ptr() },
-            not_before: c.not_before,
-            not_after: c.not_after,
-            subject: CryptDataBlob { cb_data: boxed_sub.len() as u32, pb_data: boxed_sub.as_ptr() },
-            subject_public_key_info: CertPublicKeyInfo {
-                algorithm: CryptAlgId {
-                    psz_obj_id: spki_oid_ptr,
-                    parameters: CryptDataBlob { cb_data: 0, pb_data: std::ptr::null() },
-                },
-                public_key: CryptBitBlob {
-                    cb_data: boxed_spki.len() as u32,
-                    pb_data: boxed_spki.as_ptr(),
-                    c_unused_bits: c.spki_unused_bits,
-                },
-            },
-            issuer_unique_id: CryptBitBlob { cb_data: 0, pb_data: std::ptr::null(), c_unused_bits: 0 },
-            subject_unique_id: CryptBitBlob { cb_data: 0, pb_data: std::ptr::null(), c_unused_bits: 0 },
-            c_extension: 0,
-            rg_extension: std::ptr::null_mut(),
-        });
-        let cc = Box::new(CertContext {
-            dw_cert_encoding_type: X509_ASN_ENCODING,
-            pb_cert_encoded: boxed_der.as_ptr(),
-            cb_cert_encoded: boxed_der.len() as u32,
-            p_cert_info: &*ci as *const CertInfo as *mut CertInfo,
-            h_cert_store: std::ptr::null_mut(),
-        });
-        let info_status = if c.self_signed { 0x0000_0108 } else { 0x0000_0100 };
-        let ce = Box::new(CertChainElement {
-            cb_size: std::mem::size_of::<CertChainElement>() as u32,
-            p_cert_context: &*cc as *const CertContext,
-            trust_status: CertTrustStatus { dw_error_status: 0, dw_info_status: info_status },
-            p_revocation_info: std::ptr::null_mut(),
-            p_issuance_usage: std::ptr::null_mut(),
-            p_application_usage: std::ptr::null_mut(),
-            pwsz_extended_error_info: std::ptr::null(),
-        });
-        let ce_ptr = &*ce as *const CertChainElement;
-        let pc = CryptProviderCert {
-            cb_struct: std::mem::size_of::<CryptProviderCert>() as u32,
-            p_cert: &*cc as *const CertContext,
-            f_commercial: 1,
-            f_trusted_root: i32::from(c.self_signed || idx + 1 == n),
-            f_self_signed: i32::from(c.self_signed),
-            f_test_cert: 0,
-            dw_revoked_reason: 0,
-            dw_confidence: 0x1111_0000,
-            dw_error: 0,
-            p_trust_list_context: std::ptr::null_mut(),
-            f_trust_list_signer_cert: 0,
-            p_ctl_context: std::ptr::null_mut(),
-            dw_ctl_error: 0,
-            f_is_cyclic: 0,
-            p_chain_element: ce_ptr,
-        };
-        der_blobs.push(boxed_der);
-        serial_blobs.push(boxed_ser);
-        issuer_blobs.push(boxed_iss);
-        subject_blobs.push(boxed_sub);
-        spki_key_blobs.push(boxed_spki);
-        cert_infos.push(ci);
-        cert_contexts.push(cc);
-        chain_elements.push(ce);
-        chain_element_ptrs.push(ce_ptr);
-        provider_certs_vec.push(pc);
-    }
-
-    let hash_oid_ptr = push_oid(&verified.signer.hash_alg_oid_str);
-    let enc_oid_ptr = push_oid(&verified.signer.enc_alg_oid_str);
-    let enc_hash_blob = verified.signer.encrypted_hash.into_boxed_slice();
-    let cmsg_signer = Box::new(CmsgSignerInfo {
-        dw_version: 1,
-        issuer: CryptDataBlob {
-            cb_data: issuer_blobs[0].len() as u32,
-            pb_data: issuer_blobs[0].as_ptr(),
-        },
-        serial_number: CryptDataBlob {
-            cb_data: serial_blobs[0].len() as u32,
-            pb_data: serial_blobs[0].as_ptr(),
-        },
-        hash_algorithm: CryptAlgId {
-            psz_obj_id: hash_oid_ptr,
-            parameters: CryptDataBlob { cb_data: 0, pb_data: std::ptr::null() },
-        },
-        hash_encryption_algorithm: CryptAlgId {
-            psz_obj_id: enc_oid_ptr,
-            parameters: CryptDataBlob { cb_data: 0, pb_data: std::ptr::null() },
-        },
-        encrypted_hash: CryptDataBlob {
-            cb_data: enc_hash_blob.len() as u32,
-            pb_data: enc_hash_blob.as_ptr(),
-        },
-        auth_attrs_count: 0,
-        auth_attrs_ptr: std::ptr::null_mut(),
-        unauth_attrs_count: 0,
-        unauth_attrs_ptr: std::ptr::null_mut(),
-    });
-
-    let chain_element_ptrs = chain_element_ptrs.into_boxed_slice();
-    let simple_chain = Box::new(CertSimpleChain {
-        cb_size: std::mem::size_of::<CertSimpleChain>() as u32,
-        trust_status: CertTrustStatus { dw_error_status: 0, dw_info_status: 0 },
-        c_element: n as u32,
-        rgp_element: chain_element_ptrs.as_ptr(),
-        p_trust_list_info: std::ptr::null_mut(),
-        f_has_revocation_freshness_time: 0,
-        dw_revocation_freshness_time: 0,
-    });
-    let simple_chain_ptrs = vec![&*simple_chain as *const CertSimpleChain].into_boxed_slice();
-    let chain_context = Box::new(CertChainContext {
-        cb_size: std::mem::size_of::<CertChainContext>() as u32,
-        trust_status: CertTrustStatus { dw_error_status: 0, dw_info_status: 0 },
-        c_chain: 1,
-        rgp_chain: simple_chain_ptrs.as_ptr(),
-        c_lower_quality_chain_context: 0,
-        rgp_lower_quality_chain_context: std::ptr::null_mut(),
-        f_has_revocation_freshness_time: 0,
-        dw_revocation_freshness_time: 0,
-        dw_create_flags: 0,
-        chain_id: [0; 16],
-    });
-    let provider_certs = provider_certs_vec.into_boxed_slice();
-    let signer = Box::new(CryptProviderSgnr {
-        cb_struct: std::mem::size_of::<CryptProviderSgnr>() as u32,
-        sft_verify_as_of: [0, 0],
-        cs_cert_chain: n as u32,
-        pas_cert_chain: provider_certs.as_ptr(),
-        dw_signer_type: 0,
-        ps_signer: &*cmsg_signer as *const CmsgSignerInfo as *mut c_void,
-        dw_error: 0,
-        cs_counter_signers: 0,
-        pas_counter_signers: std::ptr::null_mut(),
-        p_chain_context: &*chain_context as *const CertChainContext,
-    });
-    let provider_data = Box::new(CryptProviderData {
-        cb_struct: std::mem::size_of::<CryptProviderData>() as u32,
-        p_wintrust_data: wintrust_data,
-        f_opened_file: 1,
-        h_wnd_parent: std::ptr::null_mut(),
-        pg_action_id: WINTRUST_ACTION_GENERIC_VERIFY_V2.as_ptr(),
-        h_prov: 0,
-        dw_error: 0,
-        dw_reg_security_settings: 0,
-        dw_reg_policy_settings: 0,
-        ps_pfns: std::ptr::null_mut(),
-        cdw_trust_step_errors: 0,
-        padw_trust_step_errors: std::ptr::null_mut(),
-        ch_stores: 0,
-        pah_stores: std::ptr::null_mut(),
-        dw_encoding: X509_ASN_ENCODING | 0x0001_0000,
-        h_msg: std::ptr::null_mut(),
-        cs_signers: 1,
-        pas_signers: &*signer as *const CryptProviderSgnr,
-        cs_prov_priv_data: 0,
-        pas_prov_priv_data: std::ptr::null_mut(),
-        dw_subject_choice: WTD_CHOICE_FILE,
-        p_pdsip: std::ptr::null_mut(),
-        psz_usage_oid: std::ptr::null(),
-        f_recall_with_state: 0,
-        sft_system_time: [0, 0],
-        psz_ctl_signer_usage_oid: std::ptr::null(),
-        dw_prov_flags: 0,
-        dw_final_error: 0,
-        p_request_usage: std::ptr::null_mut(),
-        dw_trust_pub_settings: 0,
-        dw_ui_state_flags: 0,
-    });
-    let state = Box::new(ProviderState {
-        _der_blobs: der_blobs,
-        _serial_blobs: serial_blobs,
-        _issuer_blobs: issuer_blobs,
-        _subject_blobs: subject_blobs,
-        _oid_cstrs: oid_cstrs,
-        _spki_key_blobs: spki_key_blobs,
-        _enc_hash_blob: enc_hash_blob,
-        _cert_infos: cert_infos,
-        _cert_contexts: cert_contexts,
-        _chain_elements: chain_elements,
-        _chain_element_ptrs: chain_element_ptrs,
-        _simple_chain: simple_chain,
-        _simple_chain_ptrs: simple_chain_ptrs,
-        _chain_context: chain_context,
-        _provider_certs: provider_certs,
-        _cmsg_signer: cmsg_signer,
-        _signer: signer,
-        provider_data,
-    });
-    let handle = &*state as *const ProviderState as usize;
-    STATE_MAP.lock().unwrap().insert(handle, state);
-    handle as *mut c_void
-}
-
 /// Result of cryptographically verifying a standalone DER PKCS#7 SignedData blob.
 struct StandalonePkcs7Result {
     verified: VerifiedAuthenticode,
@@ -2188,18 +1981,9 @@ fn verify_standalone_pkcs7_inner(
         .map(|idx| {
             let c = &certs[idx];
             VerifiedCert {
-                version: c.version,
                 raw_der: c.raw_der.to_vec(),
                 serial_val: c.serial_val.to_vec(),
-                sig_alg_oid_str: decode_oid_str(c.sig_alg_oid),
                 issuer_raw: c.issuer_raw.to_vec(),
-                not_before: c.not_before,
-                not_after: c.not_after,
-                subject_raw: c.subject_raw.to_vec(),
-                spki_alg_oid_str: decode_oid_str(c.spki_alg_oid),
-                spki_key_bytes: c.spki_key_bytes.to_vec(),
-                spki_unused_bits: c.spki_unused_bits,
-                self_signed: c.issuer_raw == c.subject_raw,
             }
         })
         .collect();
@@ -2344,6 +2128,7 @@ unsafe fn verify_tsa_timestamp_chain(
         chain_flags,
         tsa_generic,
         p_crypto_policy,
+        None,
     );
     if !tsa_store.is_null() {
         super::crypt32::CertCloseStore(tsa_store, 0);
@@ -2368,6 +2153,7 @@ unsafe fn verify_pkcs7_signer_chain_with_crypto_policy(
     dw_prov_flags: u32,
     generic_chain: Option<GenericChainPolicy>,
     p_crypto_policy: *const c_void,
+    retained: Option<&mut state::Capture>,
 ) -> i32 {
     if !p_crypto_policy.is_null() {
         if !is_strong_digest_oid(&verified.signer.hash_alg_oid_str) {
@@ -2439,6 +2225,7 @@ unsafe fn verify_pkcs7_signer_chain_with_crypto_policy(
         chain_flags,
         generic_chain,
         p_crypto_policy,
+        retained,
     );
     if !extra_store.is_null() {
         super::crypt32::CertCloseStore(extra_store, 0);
@@ -2569,6 +2356,9 @@ fn parse_ctl_entries(ctl_der: &[u8]) -> Option<Vec<CtlMemberEntry<'_>>> {
                         }
                         if let Some(alg_oid) = parse_alg_id_oid(di_kids[0]) {
                             if let Some(alg) = digest_from_oid(alg_oid) {
+                                if di_kids[1].val.len() != alg.len() {
+                                    return None;
+                                }
                                 digests.push((alg, di_kids[1].val));
                             }
                         }
@@ -2657,7 +2447,10 @@ fn verify_ctl_membership(
         for &(alg, expected_digest) in &entry.digests {
             let strong = matches!(alg, Digest::Sha256 | Digest::Sha384 | Digest::Sha512);
             if let Some(calc) = calculated_hash {
-                if calc == expected_digest {
+                if calc != expected_digest {
+                    continue;
+                }
+                if member_bytes.is_none() {
                     if !require_strong_digest || strong {
                         return Ok(());
                     }
@@ -2682,9 +2475,9 @@ fn verify_ctl_membership(
             }
         }
         // Fallback: some catalogs store raw member digest bytes directly in subjectIdentifier.
-        if entry.digests.is_empty() {
+        if entry.digests.is_empty() && member_bytes.is_none() {
             if let Some(calc) = calculated_hash {
-                if calc == entry.subject_id {
+                if matches!(calc.len(), 16 | 20 | 32 | 48 | 64) && calc == entry.subject_id {
                     if !require_strong_digest || calc.len() >= 32 {
                         return Ok(());
                     }
@@ -2710,6 +2503,7 @@ unsafe fn verify_cert_via_chain_policy(
     chain_flags: u32,
     generic_chain: Option<GenericChainPolicy>,
     p_crypto_policy: *const c_void,
+    retained: Option<&mut state::Capture>,
 ) -> i32 {
     if cert_ctx.is_null() {
         return TRUST_E_NOSIGNATURE;
@@ -2845,6 +2639,13 @@ unsafe fn verify_cert_via_chain_policy(
     }
     if ok == 0 || chain_ctx.is_null() {
         return CERT_E_CHAINING;
+    }
+
+    if let Some(retained) = retained {
+        retained.retain(
+            chain_ctx, p_time,
+            generic_chain.is_some_and(|g| g.pfn_policy_callback != 0),
+        );
     }
 
     // Per MSDN WINTRUST_ACTION_GENERIC_CHAIN_VERIFY / WTD_GENERIC_CHAIN_POLICY_DATA:
@@ -3040,9 +2841,14 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
     };
     let chain_flags = map_wintrust_revocation_flags(fdw_revocation_checks, dw_prov_flags);
 
+    let capture_state = || {
+        (state_action == WTD_STATEACTION_VERIFY)
+            .then(|| state::Capture::new(data, p_union, guid, union_choice, dw_prov_flags))
+    };
+
     if state_action == WTD_STATEACTION_CLOSE {
         if !cur_state.is_null() {
-            STATE_MAP.lock().unwrap().remove(&(cur_state as usize));
+            state::close(cur_state);
             std::ptr::write_unaligned(state_data_slot, std::ptr::null_mut());
         }
         return ERROR_SUCCESS;
@@ -3240,9 +3046,10 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 );
             }
 
-            let verify_one = |_idx: u32, blob: &[u8]| -> (Option<VerifiedAuthenticode>, i32) {
+            let verify_one = |_idx: u32, blob: &[u8]| {
                 match verify_pe_pkcs7(&bytes, &layout, blob) {
                     Ok(verified) => {
+                        let mut capture = capture_state();
                         let chain_rc = verify_pkcs7_signer_chain_with_crypto_policy(
                             &verified,
                             &verified.all_certs_der,
@@ -3252,8 +3059,9 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                             dw_prov_flags,
                             generic_chain.clone(),
                             p_crypto_policy,
+                            capture.as_mut(),
                         );
-                        (Some(verified), chain_rc)
+                        (Some((verified, capture)), chain_rc)
                     }
                     Err(code) => (None, code),
                 }
@@ -3298,10 +3106,10 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
             if !p_sig_settings.is_null() && chosen_rc == ERROR_SUCCESS {
                 std::ptr::write_unaligned(p_sig_settings.add(0x10) as *mut u32, chosen_idx);
             }
-            if let Some(verified) = chosen_verified {
+            if let Some((verified, capture)) = chosen_verified {
                 let ncerts = verified.certs.len();
-                if state_action == WTD_STATEACTION_VERIFY {
-                    let h = alloc_provider_state(verified, data);
+                if let Some(capture) = capture {
+                    let h = state::publish(capture, verified, chosen_rc);
                     std::ptr::write_unaligned(state_data_slot, h);
                 }
                 if chosen_rc == ERROR_SUCCESS {
@@ -3352,7 +3160,9 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 (std::ptr::null(), 0)
             };
 
-            let win = crate::strings::from_wide(cat_path_w);
+            let Ok(win) = guest_wide_string(cat_path_w) else {
+                return CRYPT_E_FILE_ERROR;
+            };
             let abs = crate::path::absolute(&win);
             let Some(host) = crate::path::to_host(&abs) else {
                 return CRYPT_E_FILE_ERROR;
@@ -3370,40 +3180,48 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 return TRUST_E_SUBJECT_FORM_UNKNOWN;
             }
 
-            // Step 2: Obtain the specified catalog member's hash or file bytes and verify
-            // membership against the signed CertificateTrustList entries.
-            let member_tag = (!member_tag_w.is_null()).then(|| crate::strings::from_wide(member_tag_w));
-            let calc_hash = (calc_hash_len > 0 && !calc_hash_ptr.is_null())
-                .then(|| std::slice::from_raw_parts(calc_hash_ptr, calc_hash_len));
-            let member_bytes = if calc_hash.is_none() {
-                if !member_path_w.is_null() {
-                    let mw = crate::strings::from_wide(member_path_w);
-                    let mabs = crate::path::absolute(&mw);
-                    let Some(mhost) = crate::path::to_host(&mabs) else {
-                        return CRYPT_E_FILE_ERROR;
-                    };
-                    let Ok(b) = std::fs::read(&mhost) else {
-                        return CRYPT_E_FILE_ERROR;
-                    };
-                    Some(b)
-                } else if !member_handle.is_null() && member_handle != crate::types::INVALID_HANDLE_VALUE {
-                    let Some(mhost) = crate::kernel32::file::get_file(member_handle).and_then(|f| f.host_path.clone()) else {
-                        return CRYPT_E_FILE_ERROR;
-                    };
-                    let Ok(b) = std::fs::read(&mhost) else {
-                        return CRYPT_E_FILE_ERROR;
-                    };
-                    Some(b)
-                } else {
-                    None
-                }
+            // A supplied digest never substitutes for a supplied member.
+            // Read an open handle in place instead of reopening a pathname
+            // that may already name a different file.
+            let member_tag = if member_tag_w.is_null() {
+                None
+            } else {
+                let Ok(value) = guest_wide_string(member_tag_w) else {
+                    return TRUST_E_SUBJECT_FORM_UNKNOWN;
+                };
+                Some(value)
+            };
+            let calc_hash = if calc_hash_len == 0 {
+                None
+            } else {
+                let Ok(bytes) = guest::Guest::new(calc_hash_ptr).bytes(calc_hash_len, 64) else {
+                    return TRUST_E_BAD_DIGEST;
+                };
+                Some(bytes)
+            };
+            let member_bytes = if !member_handle.is_null() && member_handle != crate::types::INVALID_HANDLE_VALUE {
+                let Ok(bytes) = provider::member_file(member_handle) else {
+                    return CRYPT_E_FILE_ERROR;
+                };
+                Some(bytes)
+            } else if !member_path_w.is_null() {
+                let Ok(mw) = guest_wide_string(member_path_w) else {
+                    return CRYPT_E_FILE_ERROR;
+                };
+                let Some(mhost) = crate::path::to_host(&crate::path::absolute(&mw)) else {
+                    return CRYPT_E_FILE_ERROR;
+                };
+                let Ok(bytes) = std::fs::read(&mhost) else {
+                    return CRYPT_E_FILE_ERROR;
+                };
+                Some(bytes)
             } else {
                 None
             };
             if let Err(code) = verify_ctl_membership(
                 &p7.encap_content_der,
                 member_tag.as_deref(),
-                calc_hash,
+                calc_hash.as_deref(),
                 member_bytes.as_deref(),
                 !p_crypto_policy.is_null(),
             ) {
@@ -3411,6 +3229,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
             }
 
             // Step 3: Validate the catalog signer's certificate chain & action policy.
+            let mut capture = capture_state();
             let chain_rc = verify_pkcs7_signer_chain_with_crypto_policy(
                 &p7.verified,
                 &p7.all_certs_der,
@@ -3420,9 +3239,10 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 dw_prov_flags,
                 generic_chain,
                 p_crypto_policy,
+                capture.as_mut(),
             );
-            if state_action == WTD_STATEACTION_VERIFY {
-                let h = alloc_provider_state(p7.verified, data);
+            if let Some(capture) = capture {
+                let h = state::publish(capture, p7.verified, chain_rc);
                 std::ptr::write_unaligned(state_data_slot, h);
             }
             chain_rc
@@ -3450,6 +3270,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                     .then(|| std::slice::from_raw_parts(pb_obj, cb_obj));
                 match verify_standalone_pkcs7(sig_slice, obj_opt) {
                     Ok(p7) => {
+                        let mut capture = capture_state();
                         let chain_rc = verify_pkcs7_signer_chain_with_crypto_policy(
                             &p7.verified,
                             &p7.all_certs_der,
@@ -3459,9 +3280,10 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                             dw_prov_flags,
                             generic_chain,
                             p_crypto_policy,
+                            capture.as_mut(),
                         );
-                        if state_action == WTD_STATEACTION_VERIFY {
-                            let h = alloc_provider_state(p7.verified, data);
+                        if let Some(capture) = capture {
+                            let h = state::publish(capture, p7.verified, chain_rc);
                             std::ptr::write_unaligned(state_data_slot, h);
                         }
                         chain_rc
@@ -3473,6 +3295,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 if obj_slice.len() >= 2 && &obj_slice[..2] == b"MZ" {
                     match verify_pe_authenticode(obj_slice) {
                         Ok(verified) => {
+                            let mut capture = capture_state();
                             let chain_rc = verify_pkcs7_signer_chain_with_crypto_policy(
                                 &verified,
                                 &verified.all_certs_der,
@@ -3482,9 +3305,10 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                                 dw_prov_flags,
                                 generic_chain,
                                 p_crypto_policy,
+                                capture.as_mut(),
                             );
-                            if state_action == WTD_STATEACTION_VERIFY {
-                                let h = alloc_provider_state(verified, data);
+                            if let Some(capture) = capture {
+                                let h = state::publish(capture, verified, chain_rc);
                                 std::ptr::write_unaligned(state_data_slot, h);
                             }
                             chain_rc
@@ -3494,6 +3318,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 } else {
                     match verify_standalone_pkcs7(obj_slice, None) {
                         Ok(p7) => {
+                            let mut capture = capture_state();
                             let chain_rc = verify_pkcs7_signer_chain_with_crypto_policy(
                                 &p7.verified,
                                 &p7.all_certs_der,
@@ -3503,9 +3328,10 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                                 dw_prov_flags,
                                 generic_chain,
                                 p_crypto_policy,
+                                capture.as_mut(),
                             );
-                            if state_action == WTD_STATEACTION_VERIFY {
-                                let h = alloc_provider_state(p7.verified, data);
+                            if let Some(capture) = capture {
+                                let h = state::publish(capture, p7.verified, chain_rc);
                                 std::ptr::write_unaligned(state_data_slot, h);
                             }
                             chain_rc
@@ -3575,6 +3401,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 chain_flags,
                 generic_chain,
                 p_crypto_policy,
+                None,
             );
             super::crypt32::CertFreeCertificateContext(found_cert);
             rc
@@ -3612,6 +3439,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 chain_flags,
                 generic_chain,
                 p_crypto_policy,
+                None,
             )
         }
         other => {
@@ -3627,14 +3455,7 @@ pub unsafe extern "win64" fn WinVerifyTrustEx(hwnd: *mut c_void, action: *const 
 }
 
 pub unsafe extern "win64" fn WTHelperProvDataFromStateData(state_data: *mut c_void) -> *mut c_void {
-    if state_data.is_null() {
-        return std::ptr::null_mut();
-    }
-    let map = STATE_MAP.lock().unwrap();
-    let Some(st) = map.get(&(state_data as usize)) else {
-        return std::ptr::null_mut();
-    };
-    &*st.provider_data as *const CryptProviderData as *mut c_void
+    state::provider_data(state_data)
 }
 
 // Provider accessors adapted from Wine 12.0-rc2 dlls/wintrust/wintrust_main.c,
@@ -3760,6 +3581,7 @@ mod tests {
             dw_prov_flags,
             generic_chain,
             std::ptr::null(),
+            None,
         )
     }
 
@@ -4649,6 +4471,14 @@ mod tests {
             assert_eq!(
                 WinVerifyTrust(std::ptr::null_mut(), WINTRUST_ACTION_GENERIC_VERIFY_V2.as_ptr(), wtd.as_mut_ptr() as *mut c_void),
                 crate::misc::crypt32::CERT_E_UNTRUSTEDROOT as i32
+            );
+
+            // Supplying the genuine hash together with the wrong file
+            // must not let the wrong bytes reach signer-chain policy.
+            std::ptr::write_unaligned(cat_info.as_mut_ptr().add(0x18) as *mut *const u16, bad_member_w.as_ptr());
+            assert_eq!(
+                WinVerifyTrust(std::ptr::null_mut(), WINTRUST_ACTION_GENERIC_VERIFY_V2.as_ptr(), wtd.as_mut_ptr() as *mut c_void),
+                TRUST_E_BAD_DIGEST
             );
 
             // 6) Real CTL with pcwszMemberFilePath: tampered member file -> TRUST_E_BAD_DIGEST,

@@ -76,6 +76,9 @@ pub(super) unsafe fn getcat<const V: u32>(
     output: bool,
     out: *mut *const Facet,
 ) -> usize {
+    if V <= 90 {
+        return super::legacy::facets::make::<V>(kind, output, out, std::ptr::null(), true);
+    }
     if V < 140 {
         return usize::MAX;
     }
@@ -101,10 +104,11 @@ pub(super) struct Punctuation {
     kind: Kind,
     facet: *const Facet,
     owned: bool,
+    old: Option<locale::legacy::Old>,
 }
 
 impl Punctuation {
-    pub(super) unsafe fn acquire(loc: *const [usize; 2], kind: Kind, intl: bool) -> Option<Self> {
+    unsafe fn key(kind: Kind, intl: bool) -> usize {
         let key = match (kind, intl) {
             (Kind::Char, false) => &locale::ID_MONEYPUNCT_D,
             (Kind::Wide, false) => &locale::ID_MONEYPUNCT_W,
@@ -113,7 +117,33 @@ impl Punctuation {
             (Kind::Wide, true) => &locale::ID_MONEYPUNCT_INTL_W,
             (Kind::Short, true) => &locale::ID_MONEYPUNCT_INTL_G,
         };
-        let id = locale::id_value(key.0.get().cast());
+        locale::id_value(key.0.get().cast())
+    }
+
+    pub(super) unsafe fn acquire_early<const V: u32>(
+        loc: numeric::EarlyLocale,
+        kind: Kind,
+        intl: bool,
+    ) -> Option<Self> {
+        let id = Self::key(kind, intl);
+        let mut facet = loc.old.locale_getfacet(loc.raw, id).cast_const();
+        let owned = facet.is_null();
+        if owned {
+            facet = super::legacy::punct::create::<V>(kind, intl, loc.raw);
+            if facet.is_null() {
+                return None;
+            }
+        }
+        Some(Self {
+            kind,
+            facet,
+            owned,
+            old: Some(loc.old),
+        })
+    }
+
+    pub(super) unsafe fn acquire(loc: *const [usize; 2], kind: Kind, intl: bool) -> Option<Self> {
+        let id = Self::key(kind, intl);
         let mut facet = locale::locale_getfacet(loc, id).cast_const();
         let owned = facet.is_null();
         if owned {
@@ -122,11 +152,18 @@ impl Punctuation {
                 return None;
             }
         }
-        Some(Self { kind, facet, owned })
+        Some(Self {
+            kind,
+            facet,
+            owned,
+            old: None,
+        })
     }
 
     unsafe fn call(&self, slot: usize, result: u64) -> Option<u64> {
-        let method = numeric::slot(self.facet, slot);
+        // VC6/8/9 do not have the two virtual reference-count methods.
+        let index = if self.old.is_some() { slot - 2 } else { slot };
+        let method = numeric::slot(self.facet, index);
         if method == 0 {
             return None;
         }
@@ -153,6 +190,14 @@ impl Punctuation {
     }
 
     unsafe fn string<T: Copy + Default + Eq>(&self, slot: usize) -> Option<Vec<T>> {
+        if let Some(old) = self.old {
+            let mut raw = [0u8; 40];
+            let out = raw.as_mut_ptr();
+            if self.call(slot, out as u64)? != out as u64 {
+                return None;
+            }
+            return old.take_units(out);
+        }
         let mut value = BasicString::default();
         let out = (&raw mut value) as u64;
         if self.call(slot, out)? != out {
@@ -209,7 +254,10 @@ impl Drop for Punctuation {
     fn drop(&mut self) {
         if self.owned {
             unsafe {
-                if self.kind == Kind::Char {
+                if self.old.is_some() {
+                    super::legacy::punct::destroy(self.facet.cast_mut());
+                    heap::free(self.facet.cast_mut().cast());
+                } else if self.kind == Kind::Char {
                     super::delete::<u8>(self.facet.cast_mut().cast(), 1);
                 } else {
                     super::delete::<u16>(self.facet.cast_mut().cast(), 1);

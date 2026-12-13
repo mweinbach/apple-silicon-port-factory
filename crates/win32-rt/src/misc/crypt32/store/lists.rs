@@ -746,29 +746,63 @@ pub(in super::super) unsafe fn find_certificate(
     let info = std::ptr::addr_of!((*crl.cast::<CrlContext>()).p_crl_info)
         .read_unaligned()
         .cast::<CrlInfo>();
-    if !guest_readable(info, 1) {
-        return crypt_error(err::ERROR_INVALID_PARAMETER);
+    let found = match certificate_entry(cert, info.cast()) {
+        Ok(entry) => entry,
+        Err(code) => return crypt_error(code),
+    };
+    // No match is a successful scan with a NULL result. The returned entry
+    // points into the caller's CRL_INFO and must not be freed separately.
+    output.write_unaligned(found);
+    TRUE
+}
+
+
+pub(in super::super) unsafe fn certificate_entry(
+    cert: *const CertInfo, info: *const c_void,
+) -> Result<*mut c_void, u32> {
+    let info = info.cast::<CrlInfo>();
+    if !guest_readable(cert, 1) || !guest_readable(info, 1) {
+        return Err(err::ERROR_INVALID_PARAMETER);
     }
     let count = std::ptr::addr_of!((*info).count).read_unaligned() as usize;
     let entries = std::ptr::addr_of!((*info).entries).read_unaligned();
     let serial = std::ptr::addr_of!((*cert).serial_number).cast();
-    if !guest_readable(entries, count) || asn1::read_blob_slice(serial).is_none() {
-        return crypt_error(err::ERROR_INVALID_PARAMETER);
+    if count > 1_000_000 || !guest_readable(entries, count) || asn1::read_blob_slice(serial).is_none() {
+        return Err(err::ERROR_INVALID_PARAMETER);
     }
     let mut found = std::ptr::null_mut();
     for i in 0..count {
         let entry = entries.add(i);
         let number = std::ptr::addr_of!((*entry).serial).cast();
         if asn1::read_blob_slice(number).is_none() {
-            return crypt_error(err::ERROR_INVALID_PARAMETER);
+            return Err(err::ERROR_INVALID_PARAMETER);
         }
         if asn1::cert_compare_integer_blob_impl(serial, number) != FALSE {
             found = entry.cast();
             break;
         }
     }
-    // No match is a successful scan with a NULL result. The returned entry
-    // points into the caller's CRL_INFO and must not be freed separately.
-    output.write_unaligned(found);
-    TRUE
+    Ok(found)
+}
+
+// Revocation checks must operate on the signed bytes captured at insertion,
+// never on the mutable decoded CRL_INFO or caller-owned store handles.
+pub(in super::super) fn crl_bytes(store: usize) -> Result<Vec<Vec<u8>>,u32> {
+    list_bytes(store, Kind::Crl)
+}
+
+pub(super) fn list_bytes(store: usize, kind: Kind) -> Result<Vec<Vec<u8>>,u32> {
+    let state = STORE_STATE.lock().unwrap();
+    let mut result = Vec::new();
+    let mut total = 0usize;
+    for key in store_handles(&state,store)? {
+        let data = &state.lists[&key].data;
+        if data.kind() != kind { continue; }
+        total = total.saturating_add(data.der.len());
+        if total > 32 * 1024 * 1024 || result.len() >= 1024 {
+            return Err(err::ERROR_NOT_ENOUGH_MEMORY);
+        }
+        result.push(data.der.to_vec());
+    }
+    Ok(result)
 }

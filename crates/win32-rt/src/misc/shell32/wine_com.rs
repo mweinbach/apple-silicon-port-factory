@@ -52,6 +52,23 @@ const REGDB_E_CLASSNOTREG: HRESULT = 0x8004_0154u32 as i32;
 const CLSCTX_INPROC_SERVER: u32 = 1;
 const MAX_PIDL_BODY: usize = 0x10_0000;
 
+// Shell32 #84 probes the object's vtable span and IUnknown::Release.
+// The size is a byte count, including any methods beyond IUnknown.
+// Public prototype and field order: ReactOS undocshell.h, SHIsBadInterfacePtr.
+pub unsafe extern "win64" fn SHIsBadInterfacePtr(object: *const c_void, bytes: usize) -> BOOL {
+    use super::wine_paths::readable;
+    let ptr = object.cast::<*const u8>();
+    if !readable(ptr, 1) {
+        return TRUE;
+    }
+    let table = ptr.read_unaligned();
+    if !readable(table, bytes.max(3 * std::mem::size_of::<usize>())) {
+        return TRUE;
+    }
+    let release = table.cast::<*const c_void>().add(2).read_unaligned();
+    crate::kernel32::memory::IsBadCodePtr(release)
+}
+
 pub unsafe extern "win64" fn SHCoCreateInstance(
     class_name: LPCWSTR,
     clsid: *const u8,
@@ -372,7 +389,7 @@ pub(crate) unsafe extern "win64" fn SHIsExpandableFolder(
     }
 }
 
-unsafe fn child_ui_object(
+pub(super) unsafe fn child_ui_object(
     folder: *mut c_void,
     child: *const u8,
     iid: &Guid,
@@ -395,6 +412,9 @@ unsafe fn child_ui_object(
     .map_or(E_NOINTERFACE, |v| v as HRESULT);
     if hr < 0 {
         return Err(hr);
+    }
+    if !super::wine_storage::interface(object, 3) {
+        return Err(E_NOINTERFACE);
     }
     ComPtr::from_raw(object).ok_or(E_NOINTERFACE)
 }
@@ -653,7 +673,7 @@ fn last_offset(list: &[u8]) -> Option<usize> {
     None
 }
 
-unsafe fn bind(
+pub(super) unsafe fn bind(
     folder: *mut c_void,
     pidl: *const u8,
     context: *mut c_void,
@@ -2877,6 +2897,28 @@ mod tests {
     use super::*;
     use crate::com::{com_call_qi, com_call_release, com_call_slot, CLSID_ShellItem, IID_IUnknown};
     use crate::misc::windows_storage;
+
+    #[test]
+    fn interface_probe_accepts_packed_tables_and_rejects_an_unreadable_release() {
+        unsafe {
+            assert_eq!(SHIsBadInterfacePtr(null(), 24), TRUE);
+            let mut object = [0u8; 9];
+            let mut table = [0u8; 25];
+            let ptr = object.as_mut_ptr().add(1);
+            let vt = table.as_mut_ptr().add(1);
+            ptr.cast::<*const u8>().write_unaligned(vt);
+            assert_eq!(SHIsBadInterfacePtr(ptr.cast(), 24), TRUE);
+            vt.add(16)
+                .cast::<usize>()
+                .write_unaligned(SHGetDesktopFolder as *const () as usize);
+            assert_eq!(SHIsBadInterfacePtr(ptr.cast(), 24), FALSE);
+            assert_eq!(SHIsBadInterfacePtr(ptr.cast(), usize::MAX), TRUE);
+            let mut folder = null_mut();
+            assert_eq!(SHGetDesktopFolder(&mut folder), S_OK);
+            assert_eq!(SHIsBadInterfacePtr(folder, 12 * 8), FALSE);
+            com_call_release(folder);
+        }
+    }
 
     unsafe fn check_persisted(object: *mut c_void, expected: &[u8]) {
         let mut pidl = null_mut();

@@ -2397,7 +2397,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Internal child-test selector for SEH/FH4 unwinder subprocess tests.",
         affects_aot_key: false,
-        crates: &["x86-runtime"],
+        crates: &["win32-rt", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_EI_DISPATCH_EXACT",

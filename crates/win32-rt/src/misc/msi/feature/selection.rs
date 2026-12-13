@@ -104,7 +104,7 @@ impl Plan {
         }
     }
 
-    fn projected_cost(&self, feature: &Feature, requested: INSTALLSTATE) -> Result<i64, u32> {
+    pub(super) fn projected_cost(&self, feature: &Feature, requested: INSTALLSTATE) -> Result<i64, u32> {
         let action = self.effective_action(feature, requested);
         let mut cost = 0i64;
         for &id in &feature.components {

@@ -171,7 +171,7 @@ fn registered_zone(root: HANDLE, host: &str, scheme: &str) -> Result<Option<u32>
     Ok(None)
 }
 
-fn map_zone(uri: &ParsedUri) -> Result<u32, HRESULT> {
+pub(super) fn map_zone(uri: &ParsedUri) -> Result<u32, HRESULT> {
     let scheme = uri.scheme_name.as_deref().ok_or(E_INVALIDARG)?;
     let host = uri.string_prop(URI_PROPERTY_HOST).unwrap_or_default();
     if uri.scheme == URL_SCHEME_FILE && (uri.user_info.is_some() || uri.port.is_some()) {
@@ -230,6 +230,21 @@ unsafe fn security_uri(url: LPCWSTR) -> Result<ParsedUri, HRESULT> {
         Err(_) if !name.contains(':') => Err(INVALID_RELATIVE_URL),
         other => other,
     }
+}
+
+// URLMON #111 asks whether this URL calls for Protected Mode. It is a
+// zone-policy query only. It cannot assert isolation of the current process.
+// URLACTION_LOWRIGHTS / URLPOLICY_ALLOW, Microsoft URL Action Flags:
+// https://learn.microsoft.com/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms537178(v=vs.85)
+pub(super) unsafe extern "win64" fn is_protected_mode_url(url: LPCWSTR) -> BOOL {
+    let saved = crate::teb::last_error();
+    let result = security_uri(url).and_then(|uri| map_zone(&uri));
+    let enabled = match result {
+        Err(_) | Ok(URLZONE_INVALID) => false,
+        Ok(zone) => zones::low_rights(zone),
+    };
+    crate::teb::set_last_error(saved);
+    enabled as BOOL
 }
 
 unsafe fn mapped_uri(input: *mut c_void) -> Result<OwnedComPtr, HRESULT> {

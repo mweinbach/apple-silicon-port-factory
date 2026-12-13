@@ -155,7 +155,7 @@ pub unsafe extern "win64" fn GetFileVersion(
 
 type Version = [u32; 3];
 
-fn parse_version(value: &str) -> Option<Version> {
+pub(super) fn parse_version(value: &str) -> Option<Version> {
     let mut version = [0; 3];
     let components = value.strip_prefix(['v', 'V'])?.split('.');
     for (i, component) in components.enumerate() {
@@ -199,7 +199,7 @@ fn shim_path(name: &str, requested: Option<&str>) -> Option<String> {
     Some(format!(r"{path}\{name}{extension}"))
 }
 
-fn load_framework_library(name: &str, requested: Option<&str>) -> Result<usize, u32> {
+pub(super) fn load_framework_library(name: &str, requested: Option<&str>) -> Result<usize, u32> {
     let path = shim_path(name, requested).ok_or(err::ERROR_MOD_NOT_FOUND)?;
     // An explicit path alone may still resolve to a builtin through the
     // loader's routing policy. Require a real mounted file and verify the
@@ -450,6 +450,9 @@ unsafe fn bind(
     };
     if !guid_eq(iid, interface) && !guid_eq(iid, &IID_IUNKNOWN) {
         return E_NOINTERFACE;
+    }
+    if let Err(hr) = super::legacy::bind() {
+        return hr;
     }
     // These runtime hosts are process-lifetime singletons.
     out.write_unaligned(host);

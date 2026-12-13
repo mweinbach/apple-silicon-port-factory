@@ -11193,3 +11193,23 @@ mod store_tests;
 
 #[path = "oid_tests.rs"]
 mod oid_tests;
+
+#[test]
+fn protected_memory_process_scope_round_trip_and_invalid_requests() {
+    unsafe {
+        let mut buffer = [0x87u8; 34];
+        let p = buffer.as_mut_ptr().add(1).cast();
+        for (len, flags, error) in [(15, 0, 87), (32, 3, 87), (32, 1, 50), (32, 2, 50)] {
+            assert_eq!(CryptProtectMemory(p, len, flags), 0);
+            assert_eq!(crate::teb::last_error(), error);
+            assert_eq!(CryptUnprotectMemory(p, len, flags), 0);
+            assert_eq!(crate::teb::last_error(), error);
+            assert_eq!(buffer, [0x87; 34]);
+        }
+        assert_eq!(CryptProtectMemory(p, 32, 0), 1);
+        assert_ne!(buffer[1..33], [0x87; 32]);
+        assert_eq!((buffer[0], buffer[33]), (0x87, 0x87));
+        assert_eq!(crate::misc::dpapi::CryptUnprotectMemory(p, 32, 0), 1);
+        assert_eq!(buffer, [0x87; 34]);
+    }
+}

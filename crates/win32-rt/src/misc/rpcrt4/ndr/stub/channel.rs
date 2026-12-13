@@ -152,6 +152,31 @@ pub(super) unsafe fn bounds(stub: usize, msg: usize, channel: usize) -> Result<(
     Ok((buffer.start, buffer.end.min(current)))
 }
 
+// Client channels carry a lease from NdrProxyInitialize. Server channels
+// are borrowed and must still have the guest GetDestCtx method that was
+// used when the stub was initialized. This query never invokes guest code.
+pub(in super::super) unsafe fn local_protocol(stub: usize) -> Result<()> {
+    if !matches!(read::<u32>(stub, DEST_CONTEXT)?, 0 | 3) {
+        return Err(UNSUPPORTED);
+    }
+    let msg = read::<usize>(stub, RPC_MSG)?;
+    access(msg, 80, false)?;
+    let channel = read::<usize>(stub, CHANNEL)?;
+    let table = read::<usize>(channel, 0)?;
+    if !guest_callback(read(table, GET_DEST_CTX * 8)?) {
+        return Err(BAD);
+    }
+    match read::<u8>(stub, IS_CLIENT)? {
+        0 => Ok(()),
+        1 if defer_lock(&CLIENTS)
+            .get(&stub)
+            .copied()
+            .flatten()
+            .is_some_and(|c| c.msg == msg && c.channel == channel) => Ok(()),
+        _ => Err(BAD),
+    }
+}
+
 unsafe fn destination(stub: usize, msg: usize, channel: usize) -> Result<()> {
     access(stub, PHASE + 4, true)?;
     if read::<usize>(stub, RPC_MSG)? != msg {

@@ -499,11 +499,11 @@ mod tests {
             assert_eq!(ptr.add(24).cast::<usize>().read_unaligned(), 0x2_0000_5678);
             assert_eq!(ptr.add(32).cast::<usize>().read_unaligned(), 0x1_0000_4321);
             assert_eq!(
-                from_wide(ptr.add(40).cast::<LPCWSTR>().read_unaligned()),
+                crate::strings::from_wide(ptr.add(40).cast::<LPCWSTR>().read_unaligned()),
                 r"\System\System Up Time"
             );
             assert_eq!(
-                from_wide(ptr.add(88).cast::<LPCWSTR>().read_unaligned()),
+                crate::strings::from_wide(ptr.add(88).cast::<LPCWSTR>().read_unaligned()),
                 "System Up Time"
             );
             assert!(!ptr.add(96).cast::<LPCWSTR>().read_unaligned().is_null());

@@ -403,6 +403,19 @@ pub unsafe extern "win64" fn BTCpuGetBopCode() -> *const c_void {
     BOP_THUNK_TEMPLATE.as_ptr() as *const c_void
 }
 
+// Wine 12.0-rc2 dlls/wow64cpu/cpu.c exposes a distinct executable
+// 32-to-64 Unix-call transition. There is no Unix-call engine or mapped
+// 32-bit transition in this native AMD64 process. Never hand out a BOP
+// template as executable code or point guests at a host function.
+pub unsafe extern "win64" fn __wine_get_unix_opcode() -> *const c_void {
+    if PROCESS_INITIALIZED.load(Ordering::Acquire) {
+        log::debug!("WoW64 context storage is active without a Unix-call transition");
+    } else {
+        log::debug!("WoW64 CPU is not initialized");
+    }
+    std::ptr::null()
+}
+
 pub unsafe extern "win64" fn BTCpuIsProcessorFeaturePresent(feature: UINT) -> BOOLEAN {
     crate::ntdll::RtlIsProcessorFeaturePresent(feature)
 }
@@ -565,6 +578,7 @@ mod tests {
             assert_eq!(BTCpuTurboThunkControl(0), STATUS_SUCCESS);
             assert_eq!(BTCpuTurboThunkControl(1), STATUS_NOT_SUPPORTED);
             assert!(!BTCpuGetBopCode().is_null());
+            assert!(__wine_get_unix_opcode().is_null());
 
             let mut set_ctx = WOW64_CONTEXT::default_wow64();
             set_ctx.ContextFlags = CONTEXT_I386_INTEGER | CONTEXT_I386_CONTROL;
@@ -662,6 +676,7 @@ mod tests {
             "BTCpuGetContext",
             "BTCpuSetContext",
             "BTCpuGetBopCode",
+            "__wine_get_unix_opcode",
             "BTCpuIsProcessorFeaturePresent",
             "BTCpuResetToConsistentState",
             "BTCpuTurboThunkControl",

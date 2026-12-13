@@ -27,7 +27,7 @@ const REG_DWORD: DWORD = 4;
 const RRF_RT_REG_BINARY: DWORD = 8;
 const RRF_RT_REG_DWORD: DWORD = 16;
 
-fn get_value(
+pub(super) fn get_value(
     root: HANDLE,
     key: &str,
     name: &str,
@@ -58,7 +58,7 @@ fn get_dword(root: HANDLE, key: &str, name: &str, types: DWORD) -> Option<DWORD>
     (get_value(root, key, name, types, &mut raw) == Ok(4)).then(|| DWORD::from_le_bytes(raw))
 }
 
-fn set_value(root: HANDLE, key: &str, name: &str, ty: DWORD, data: &[u8]) -> Result<(), DWORD> {
+pub(super) fn set_value(root: HANDLE, key: &str, name: &str, ty: DWORD, data: &[u8]) -> Result<(), DWORD> {
     let status = unsafe {
         reg::RegSetKeyValueW(
             root,
@@ -760,16 +760,11 @@ pub unsafe extern "win64" fn SHSetUnreadMailCountW(
     let account = to_wide_z(&format!(r"{UNREAD_MAIL}\{address}"));
     let _guard = defer_lock(&MAIL_LOCK);
     let mut key = null_mut();
-    let status = reg::RegCreateKeyExW(
+    let status = reg::registry_create_inheriting(
         HKCU,
         account.as_ptr(),
-        0,
-        null_mut(),
-        0,
         2, /* KEY_SET_VALUE */
-        null_mut(),
         &mut key,
-        null_mut(),
     );
     if status != err::ERROR_SUCCESS {
         return super::hresult_from_win32(status);

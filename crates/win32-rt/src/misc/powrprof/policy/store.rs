@@ -1,9 +1,10 @@
-//! NT 5.x storage for the three Write* policy APIs from Windows powrprof.h.
+//! NT 5.x storage for the Win32 PowerCfg APIs from Windows powrprof.h.
 //!
 //! The powrprof.c exports in Wine 12.0-rc2 are stubs. These operations use
-//! the runtime's process-local Win32 registry. They never select an active
-//! policy, request a transition or modify native power settings. The stored
-//! policy and the policy actually applied by an OS are separate concepts.
+//! the runtime's process-local Win32 registry. The selected guest policy
+//! is independent of native power settings. No transitions are requested.
+
+mod select;
 
 use super::*;
 

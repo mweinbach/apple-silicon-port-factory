@@ -56,6 +56,18 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "ShellExecuteA", ptr: crate::Ptr(shell32::ShellExecuteA as *const ()) },
     crate::Export { name: "ShellExecuteExW", ptr: crate::Ptr(shell32::ShellExecuteExW as *const ()) },
     crate::Export { name: "ShellExecuteW", ptr: crate::Ptr(shell32::ShellExecuteW as *const ()) },
+    crate::Export { name: "SHTestTokenMembership", ptr: crate::Ptr(shell32::wine_storage::SHTestTokenMembership as *const ()) },
+    crate::Export { name: "ILLoadFromStreamEx", ptr: crate::Ptr(shell32::wine_storage::ILLoadFromStreamEx as *const ()) },
+    crate::Export { name: "SHBindToFolderIDListParentEx", ptr: crate::Ptr(shell32::wine_storage::SHBindToFolderIDListParentEx as *const ()) },
+    crate::Export { name: "SHSetFolderPathA", ptr: crate::Ptr(shell32::wine_storage::SHSetFolderPathA as *const ()) },
+    crate::Export { name: "SHSetFolderPathW", ptr: crate::Ptr(shell32::wine_storage::SHSetFolderPathW as *const ()) },
+    crate::Export { name: "SHSetKnownFolderPath", ptr: crate::Ptr(shell32::wine_storage::SHSetKnownFolderPath as *const ()) },
+    crate::Export { name: "SHCreateDefaultExtractIcon", ptr: crate::Ptr(shell32::wine_storage::SHCreateDefaultExtractIcon as *const ()) },
+    crate::Export { name: "AssocCreateForClasses", ptr: crate::Ptr(shell32::wine_storage::AssocCreateForClasses as *const ()) },
+    crate::Export { name: "AssocGetDetailsOfPropKey", ptr: crate::Ptr(shell32::wine_storage::AssocGetDetailsOfPropKey as *const ()) },
+    crate::Export { name: "SHChangeNotifyRegisterThread", ptr: crate::Ptr(shell32::wine_storage::SHChangeNotifyRegisterThread as *const ()) },
+    crate::Export { name: "SHResolveLibrary", ptr: crate::Ptr(shell32::wine_storage::SHResolveLibrary as *const ()) },
+    crate::Export { name: "SHChangeNotifySuspendResume", ptr: crate::Ptr(shell32::SHChangeNotifySuspendResume as *const ()) },
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
@@ -70,9 +82,12 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (90, "SHFindFiles"),
     (100, "SHRestricted"),
     (147, "SHCLSIDFromString"),
+    (245, "SHTestTokenMembership"),
     (644, "SHChangeNotification_Lock"),
     (645, "SHChangeNotification_Unlock"),
     (680, "IsUserAnAdmin"),
+    (846, "ILLoadFromStreamEx"),
+    (946, "SHChangeNotifySuspendResume"),
 ];
 
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
@@ -152,6 +167,7 @@ struct BufferObj {
     capacity: u32,
     length: AtomicU32,
     data: Box<[u8]>,
+    copy_back: Option<crate::misc::combase::interface::buffer::CopyBack>,
 }
 
 static BUFFER_VTBL: OnceLock<[usize; 9]> = OnceLock::new();
@@ -177,7 +193,7 @@ unsafe extern "win64" fn buf_qi(
     };
     if iid == IID_IUnknown
         || iid == IID_IInspectable
-        || iid == IID_IAgileObject
+        || (iid == IID_IAgileObject && (*this).copy_back.as_ref().is_none_or(|target| target.agile()))
         || iid == IID_IBuffer
     {
         buf_add_ref(this);
@@ -260,6 +276,12 @@ unsafe extern "win64" fn buf_put_length(this: *mut BufferObj, value: u32) -> HRE
     if value > (*this).capacity {
         return E_INVALIDARG;
     }
+    if let Some(target) = (*this).copy_back.as_ref() {
+        let result = target.publish((&(*this).data).as_ptr(), value);
+        if result < 0 {
+            return result;
+        }
+    }
     (*this).length.store(value, Ordering::Release);
     S_OK
 }
@@ -310,6 +332,14 @@ fn buffer_access_vtbl() -> *const usize {
 
 /// Create a WinRT `IBuffer` (+ `IBufferByteAccess`) with `capacity` bytes, pre-populated with `initial`.
 pub(crate) unsafe fn create_buffer(capacity: u32, initial: &[u8]) -> Result<*mut c_void, HRESULT> {
+    create_buffer_copy(capacity, initial, None)
+}
+
+pub(super) unsafe fn create_buffer_copy(
+    capacity: u32,
+    initial: &[u8],
+    copy_back: Option<crate::misc::combase::interface::buffer::CopyBack>,
+) -> Result<*mut c_void, HRESULT> {
     if capacity > 0x7FFF_FFFF {
         return Err(E_INVALIDARG);
     }
@@ -325,6 +355,7 @@ pub(crate) unsafe fn create_buffer(capacity: u32, initial: &[u8]) -> Result<*mut
         capacity: cap as u32,
         length: AtomicU32::new(initial.len() as u32),
         data: vec.into_boxed_slice(),
+        copy_back,
     }));
     Ok(obj as *mut c_void)
 }
@@ -2684,8 +2715,8 @@ pub unsafe extern "win64" fn SHCreateStdEnumFmtEtc(
 ) -> HRESULT {
     shell32::SHCreateStdEnumFmtEtc(cfmt, afmt, ppenum)
 }
-pub unsafe extern "win64" fn SHFindFiles(_pidl_root: *const u8, _pidl_saved: *const u8) -> BOOL {
-    FALSE
+pub unsafe extern "win64" fn SHFindFiles(pidl_root: *const u8, pidl_saved: *const u8) -> BOOL {
+    shell32::SHFindFiles(pidl_root, pidl_saved)
 }
 pub use shell32::{SHAssocEnumHandlers, SHAssocEnumHandlersForProtocolByApplication};
 // @exports SHAssocEnumHandlers SHAssocEnumHandlersForProtocolByApplication

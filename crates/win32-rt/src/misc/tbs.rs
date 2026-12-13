@@ -88,9 +88,190 @@ pub unsafe extern "win64" fn Tbsi_GetDeviceInfo(size: u32, info: *mut c_void) ->
     TBS_E_TPM_NOT_FOUND
 }
 
+// tbs.h exposes these as HRESULTs, unlike the TBS_RESULT log queries.
+// There is no guest attestation identity, including a software fallback.
+// Keep Wine's GetDeviceIDString E_NOTIMPL and preserve every caller buffer.
+fn device_id<T>(buf: *mut T, count: u32, used: *mut u32, protected: *mut i32) -> i32 {
+    if invalid_output(used)
+        || (!protected.is_null() && invalid_output(protected))
+        || (count != 0
+            && (buf.is_null()
+                || inaccessible(buf as usize, count as usize * size_of::<T>(), true).is_some()))
+    {
+        return crate::types::E_INVALIDARG;
+    }
+    log::warn!("TBS device identity: no guest TPM or attestation provider (E_NOTIMPL)");
+    crate::types::E_NOTIMPL
+}
+
+pub unsafe extern "win64" fn GetDeviceIDString(
+    buf: *mut u16,
+    count: u32,
+    used: *mut u32,
+    protected: *mut i32,
+) -> i32 {
+    device_id(buf, count, used, protected)
+}
+
+pub unsafe extern "win64" fn GetDeviceID(
+    buf: *mut u8,
+    size: u32,
+    used: *mut u32,
+    protected: *mut i32,
+) -> i32 {
+    device_id(buf, size, used, protected)
+}
+
+// Context-taking APIs cannot accept an arbitrary handle in this profile.
+// No TBS context can be opened. In particular, never inspect a command or
+// write caller state when rejecting an invalid handle.
+pub unsafe extern "win64" fn Tbsip_Cancel_Commands(_context: *const c_void) -> u32 {
+    TBS_E_INVALID_CONTEXT
+}
+
+pub unsafe extern "win64" fn Tbsi_Get_OwnerAuth(
+    _context: *const c_void,
+    auth: u32,
+    _out: *mut u8,
+    size: *mut u32,
+) -> u32 {
+    if invalid_output(size) {
+        return TBS_E_INVALID_OUTPUT_POINTER;
+    }
+    if !matches!(auth, 1..=4 | 12 | 13) {
+        return TBS_E_BAD_PARAMETER;
+    }
+    TBS_E_INVALID_CONTEXT
+}
+
+pub unsafe extern "win64" fn Tbsi_Get_TCG_Log(
+    _context: *const c_void,
+    _out: *mut u8,
+    size: *mut u32,
+) -> u32 {
+    if invalid_output(size) {
+        return TBS_E_INVALID_OUTPUT_POINTER;
+    }
+    TBS_E_INVALID_CONTEXT
+}
+
+pub unsafe extern "win64" fn Tbsi_Physical_Presence_Command(
+    _context: *const c_void,
+    input: *const u8,
+    len: u32,
+    _out: *mut u8,
+    size: *mut u32,
+) -> u32 {
+    if invalid_output(size) {
+        return TBS_E_INVALID_OUTPUT_POINTER;
+    }
+    if input.is_null() || len == 0 {
+        return TBS_E_BAD_PARAMETER;
+    }
+    TBS_E_INVALID_CONTEXT
+}
+
+pub unsafe extern "win64" fn Tbsi_Get_TCG_Log_Ex(kind: u32, _out: *mut u8, size: *mut u32) -> u32 {
+    if invalid_output(size) {
+        return TBS_E_INVALID_OUTPUT_POINTER;
+    }
+    if kind > 5 {
+        return TBS_E_BAD_PARAMETER;
+    }
+    TBS_E_TPM_NOT_FOUND
+}
+
+// Windows 8.1 SDK Tbsi_Get_TCG_Logs has two UINT32 output slots and
+// accepts a null buffer with zero size for a size query.
+pub unsafe extern "win64" fn Tbsi_Get_TCG_Logs(
+    _first: u32,
+    next: *mut u32,
+    out: *mut u8,
+    size: u32,
+    result: *mut u32,
+    flags: u32,
+) -> u32 {
+    if invalid_output(result)
+        || (!next.is_null() && invalid_output(next))
+        || (out.is_null() && size != 0)
+        || flags & !1 != 0
+    {
+        return TBS_E_BAD_PARAMETER;
+    }
+    TBS_E_TPM_NOT_FOUND
+}
+
+pub unsafe extern "win64" fn Tbsi_Create_Windows_Key(_key_handle: u32) -> u32 {
+    log::debug!("Tbsi_Create_Windows_Key: no guest TPM");
+    TBS_E_TPM_NOT_FOUND
+}
+
+pub unsafe extern "win64" fn Tbsi_Revoke_Attestation() -> u32 {
+    log::debug!("Tbsi_Revoke_Attestation: no guest TPM");
+    TBS_E_TPM_NOT_FOUND
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_guest_aik_or_log_leaves_output_untouched() {
+        use std::ptr::null_mut;
+        unsafe {
+            let mut bytes = [0xabu8; 30];
+            let buf = bytes.as_mut_ptr().add(1);
+            let used = buf.add(16).cast::<u32>();
+            let protected = buf.add(20).cast::<i32>();
+            assert_eq!(
+                GetDeviceIDString(buf.cast(), 8, used, protected),
+                crate::types::E_NOTIMPL
+            );
+            assert_eq!(
+                GetDeviceID(buf, 16, used, protected),
+                crate::types::E_NOTIMPL
+            );
+            assert_eq!(
+                GetDeviceIDString(null_mut(), 1, used, protected),
+                crate::types::E_INVALIDARG
+            );
+            assert_eq!(
+                GetDeviceID(null_mut(), 0, null_mut(), null_mut()),
+                crate::types::E_INVALIDARG
+            );
+            assert_eq!(Tbsi_Get_TCG_Log_Ex(0, buf, used), TBS_E_TPM_NOT_FOUND);
+            assert_eq!(Tbsi_Get_TCG_Log_Ex(6, buf, used), TBS_E_BAD_PARAMETER);
+            assert_eq!(
+                Tbsi_Get_TCG_Log_Ex(2, buf, null_mut()),
+                TBS_E_INVALID_OUTPUT_POINTER
+            );
+            assert_eq!(
+                Tbsi_Get_TCG_Logs(0, null_mut(), null_mut(), 0, used, 0),
+                TBS_E_TPM_NOT_FOUND
+            );
+            assert_eq!(
+                Tbsi_Get_TCG_Logs(0, null_mut(), null_mut(), 1, used, 0),
+                TBS_E_BAD_PARAMETER
+            );
+            assert_eq!(
+                Tbsi_Get_TCG_Log(std::ptr::null(), buf, used),
+                TBS_E_INVALID_CONTEXT
+            );
+            assert_eq!(
+                Tbsi_Get_OwnerAuth(std::ptr::null(), 1, buf, used),
+                TBS_E_INVALID_CONTEXT
+            );
+            assert_eq!(
+                Tbsi_Get_OwnerAuth(std::ptr::null(), 99, buf, used),
+                TBS_E_BAD_PARAMETER
+            );
+            assert_eq!(
+                Tbsip_Cancel_Commands(std::ptr::null()),
+                TBS_E_INVALID_CONTEXT
+            );
+            assert_eq!(bytes, [0xab; 30]);
+        }
+    }
 
     #[test]
     fn tbs_reports_tpm_not_found() {
@@ -206,7 +387,12 @@ mod tests {
                 assert_eq!(crate::lookup("wintrust.dll", stringify!($name)), None);
             }};
         }
-        check!(Tbsi_Context_Create, TBS_E_INVALID_OUTPUT_POINTER, *const c_void, *mut *mut c_void);
+        check!(
+            Tbsi_Context_Create,
+            TBS_E_INVALID_OUTPUT_POINTER,
+            *const c_void,
+            *mut *mut c_void
+        );
         check!(Tbsip_Context_Close, TBS_E_INVALID_CONTEXT, *mut c_void);
         check!(Tbsi_GetDeviceInfo, TBS_E_TPM_NOT_FOUND, u32, *mut c_void);
         check!(

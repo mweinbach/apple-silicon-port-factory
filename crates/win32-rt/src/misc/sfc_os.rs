@@ -1,15 +1,44 @@
 //! Local Windows Resource Protection queries for the guest.
 //!
 //! Adapted from Wine 12.0-rc2 dlls/sfc_os/sfc_os.c, sfc_os.spec and
-//! include/sfc.h. Copyright 2006 Detlef Riekenberg (LGPL-2.1-or-later).
+//! include/{sfc,srrestoreptapi}.h. Copyright 2006 Detlef Riekenberg,
+//! 2008 Paul Vriens (LGPL-2.1-or-later).
 //! Microsoft Learn's sfc.h contracts define the reserved RPC handle,
 //! PROTECTED_FILE_DATA cursor and the four permitted registry roots.
 
-use crate::kernel32::memory::{inaccessible, read_terminated_bytes};
+use crate::kernel32::memory::{self, inaccessible, read_terminated_bytes};
 use crate::strings::{write_wide_buf, wupper};
-use crate::types::{err, BOOL, FALSE, HANDLE, LPCWSTR, TRUE};
+use crate::types::{err, BOOL, FALSE, HANDLE, LPCSTR, LPCWSTR, LPSTR, TRUE};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+// These compatibility exports have exactly three behaviors in the
+// Windows x64 SFC_OS 10.0.26100.1 export table (see WINE_BINDINGS.md).
+// None of the three entry points reads arguments, writes memory, contacts
+// a service, or changes LastError. In particular 120 is a returned DWORD.
+// The two void entries have no defined return value. The SFC forwarders
+// must not accidentally invoke an exception thunk or another DLL's API.
+unsafe extern "win64" fn retired_status() -> u32 {
+    err::ERROR_CALL_NOT_IMPLEMENTED
+}
+
+unsafe extern "win64" fn retired_cleanup() {}
+
+unsafe extern "win64" fn retired_unavailable() -> u32 {
+    0
+}
+
+use crate::{Export, Ptr};
+
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[Export] = &[
+    Export { name: "SfcClose", ptr: Ptr(retired_cleanup as *const ()) },
+    Export { name: "SfcFileException", ptr: Ptr(retired_unavailable as *const ()) },
+    Export { name: "SfcInitProt", ptr: Ptr(retired_status as *const ()) },
+    Export { name: "SfcInitiateScan", ptr: Ptr(retired_unavailable as *const ()) },
+    Export { name: "SfcInstallProtectedFiles", ptr: Ptr(retired_unavailable as *const ()) },
+    Export { name: "SfcTerminateWatcherThread", ptr: Ptr(retired_cleanup as *const ()) },
+    Export { name: "SfpDeleteCatalog", ptr: Ptr(retired_status as *const ()) },
+    Export { name: "SfpInstallCatalog", ptr: Ptr(retired_status as *const ()) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 const MAX_PATH: usize = 260;
@@ -177,11 +206,121 @@ pub unsafe extern "win64" fn SfcIsKeyProtected(key: HANDLE, subkey: LPCWSTR, sam
     }
 }
 
+// Wine has a DWORD argument and a zero return on the no-server path.
+// This is the anonymous SFC #3 forward. Never return a live RPC handle.
+pub unsafe extern "win64" fn SfcConnectToServer(_reserved: u32) -> u32 {
+    // Windows x64 shares the unavailable entry with the retired scans.
+    retired_unavailable()
+}
+
+pub unsafe extern "win64" fn SfpVerifyFile(file: LPCSTR, error: LPSTR, size: u32) -> BOOL {
+    if file.is_null() || (size != 0 && error.is_null()) {
+        return fail(err::ERROR_INVALID_PARAMETER);
+    }
+    match read_terminated_bytes::<1>(file as usize, MAX_NAME_UNITS) {
+        Err(e) => return fail(e),
+        Ok(name) if name.is_empty() => return fail(err::ERROR_INVALID_NAME),
+        Ok(_) => (),
+    }
+    // No guest WRP catalog can verify this file. Respect the Wine failure
+    // contract and leave the caller's error string untouched.
+    log::warn!("SfpVerifyFile: no WRP catalog (ERROR_CALL_NOT_IMPLEMENTED)");
+    fail(err::ERROR_CALL_NOT_IMPLEMENTED)
+}
+
+const ERROR_SERVICE_DISABLED: u32 = 1058;
+
+// srrestoreptapi.h packs RESTOREPOINTINFO and STATEMGRSTATUS at one byte.
+// Microsoft Learn, STATEMGRSTATUS: nStatus carries ERROR_SERVICE_DISABLED
+// when System Restore is disabled. A sequence number exists only on success.
+unsafe fn restore_point(spec: *const u8, size: usize, status: *mut u8) -> BOOL {
+    if spec.is_null() || status.is_null() {
+        return fail(err::ERROR_INVALID_PARAMETER);
+    }
+    if !memory::guest_io_accessible(spec as usize, size, false)
+        || !memory::guest_io_accessible(status as usize, 12, true)
+    {
+        return fail(err::ERROR_NOACCESS);
+    }
+    let mut event = [0; 4];
+    if memory::read_guest_io_bytes(spec, &mut event).is_err() {
+        return fail(err::ERROR_NOACCESS);
+    }
+    let code = match u32::from_le_bytes(event) {
+        100..=103 => ERROR_SERVICE_DISABLED, // BEGIN/END[_NESTED]_SYSTEM_CHANGE
+        _ => err::ERROR_INVALID_PARAMETER,
+    };
+    if memory::write_guest_io_bytes(status, &code.to_le_bytes()).is_err() {
+        return fail(err::ERROR_NOACCESS);
+    }
+    FALSE
+}
+
+pub unsafe extern "win64" fn SRSetRestorePointA(spec: *const u8, status: *mut u8) -> BOOL {
+    restore_point(spec, 16 + 64, status)
+}
+
+pub unsafe extern "win64" fn SRSetRestorePointW(spec: *const u8, status: *mut u8) -> BOOL {
+    restore_point(spec, 16 + 256 * 2, status)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::teb::last_error;
     use std::ptr::{null, null_mut};
+
+    #[test]
+    fn disabled_restore_reports_packed_status_without_fabricating_a_sequence() {
+        unsafe {
+            let mut spec = [0u8; 530];
+            let mut out = [0xa5u8; 14];
+            let raw = spec.as_mut_ptr().add(1);
+            let status = out.as_mut_ptr().add(1);
+            for call in [
+                SRSetRestorePointA as unsafe extern "win64" fn(_, _) -> _,
+                SRSetRestorePointW,
+            ] {
+                for event in [99u32, 100, 101, 102, 103, 104] {
+                    raw.cast::<u32>().write_unaligned(event);
+                    crate::teb::set_last_error(0xace);
+                    assert_eq!(call(raw, status), FALSE);
+                    assert_eq!(last_error(), 0xace);
+                    let expected = if (100..=103).contains(&event) {
+                        ERROR_SERVICE_DISABLED
+                    } else {
+                        err::ERROR_INVALID_PARAMETER
+                    };
+                    assert_eq!(status.cast::<u32>().read_unaligned(), expected);
+                    assert_eq!(out[0], 0xa5);
+                    assert_eq!(&out[5..], &[0xa5; 9]);
+                }
+                let before = out;
+                assert_eq!(call(null(), status), FALSE);
+                assert_eq!(last_error(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(call(raw, null_mut()), FALSE);
+                assert_eq!(last_error(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(call(raw, usize::MAX as *mut _), FALSE);
+                assert_eq!(last_error(), err::ERROR_NOACCESS);
+                assert_eq!(out, before);
+            }
+        }
+    }
+
+    #[test]
+    fn verification_rejects_empty_names_and_preserves_error_string() {
+        unsafe {
+            let mut error = [0xabu8; 12];
+            assert_eq!(SfpVerifyFile(b"\0".as_ptr(), error.as_mut_ptr(), 12), FALSE);
+            assert_eq!(last_error(), err::ERROR_INVALID_NAME);
+            assert_eq!(
+                SfpVerifyFile(b"local.txt\0".as_ptr(), error.as_mut_ptr(), 12),
+                FALSE
+            );
+            assert_eq!(last_error(), err::ERROR_CALL_NOT_IMPLEMENTED);
+            assert_eq!(error, [0xab; 12]);
+        }
+    }
 
     fn wide_bytes(text: &str) -> Vec<u8> {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()

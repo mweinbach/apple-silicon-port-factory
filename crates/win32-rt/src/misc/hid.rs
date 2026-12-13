@@ -115,6 +115,11 @@ pub trait Backend: Send + Sync {
     fn physical_descriptor(&self, desc: &DeviceDesc, capacity: usize) -> Result<Vec<u8>, u32> {
         physical::read(desc, capacity)
     }
+    /// Return an optional opaque MS OS 1.0 Genre descriptor. There is no
+    /// published format and the device's HID report bytes are unrelated.
+    fn ms_genre_descriptor(&self, _desc: &DeviceDesc, _capacity: usize) -> Result<Vec<u8>, u32> {
+        Err(err::ERROR_NOT_SUPPORTED)
+    }
     /// Read a report. `id` is the report ID (0 = unnumbered); the result may
     /// or may not start with the report ID ([`windows_layout`] decides).
     fn get_report(&self, dev: u64, ty: ReportType, id: u8, len: usize, done: GetDone);
@@ -1007,6 +1012,25 @@ pub unsafe extern "win64" fn HidD_GetPhysicalDescriptor(
     buf: *mut std::ffi::c_void,
     bytes: u32,
 ) -> BOOLEAN {
+    optional_descriptor(h, buf, bytes, true)
+}
+
+/// hidsdi.h and Microsoft Learn IOCTL_HID_GET_MS_GENRE_DESCRIPTOR. Transfer
+/// only provider-supplied bytes. The default Apple backend has no such data.
+pub unsafe extern "win64" fn HidD_GetMsGenreDescriptor(
+    h: HANDLE,
+    buf: *mut std::ffi::c_void,
+    bytes: u32,
+) -> BOOLEAN {
+    optional_descriptor(h, buf, bytes, false)
+}
+
+unsafe fn optional_descriptor(
+    h: HANDLE,
+    buf: *mut std::ffi::c_void,
+    bytes: u32,
+    physical: bool,
+) -> BOOLEAN {
     let Some(hh) = hid_handle(h) else {
         set_err(err::ERROR_INVALID_HANDLE);
         return 0;
@@ -1019,18 +1043,23 @@ pub unsafe extern "win64" fn HidD_GetPhysicalDescriptor(
         set_err(ERROR_INVALID_USER_BUFFER);
         return 0;
     }
-    if bytes < 3 {
+    let minimum = if physical { 3 } else { 1 };
+    if (bytes as usize) < minimum {
         set_err(err::ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    if crate::kernel32::memory::inaccessible(buf as usize, 3, true).is_some() {
+    if crate::kernel32::memory::inaccessible(buf as usize, minimum, true).is_some() {
         set_err(ERROR_INVALID_USER_BUFFER);
         return 0;
     }
     let capacity = bytes as usize;
-    let result = backend()
-        .ok_or(err::ERROR_NOT_SUPPORTED)
-        .and_then(|be| be.physical_descriptor(&hh.dev.desc, capacity));
+    let result = backend().ok_or(err::ERROR_NOT_SUPPORTED).and_then(|be| {
+        if physical {
+            be.physical_descriptor(&hh.dev.desc, capacity)
+        } else {
+            be.ms_genre_descriptor(&hh.dev.desc, capacity)
+        }
+    });
     if !hh.dev.connected() {
         set_err(ERROR_DEVICE_NOT_CONNECTED);
         return 0;
@@ -1042,7 +1071,7 @@ pub unsafe extern "win64" fn HidD_GetPhysicalDescriptor(
             return 0;
         }
     };
-    if data.len() < 3 || data.len() % 2 == 0 {
+    if data.len() < minimum || (physical && data.len() % 2 == 0) {
         set_err(err::ERROR_INVALID_DATA);
         return 0;
     }
@@ -2653,6 +2682,7 @@ pub(crate) mod tests {
     pub(crate) struct FakeBackend {
         pub sent: Mutex<Vec<(ReportType, Vec<u8>)>>,
         physical: Mutex<Option<Vec<u8>>>,
+        genre: Mutex<Option<Vec<u8>>>,
     }
 
     pub(crate) struct BackendGuard(Option<Arc<dyn Backend>>);
@@ -2677,6 +2707,9 @@ pub(crate) mod tests {
     impl Backend for FakeBackend {
         fn physical_descriptor(&self, _: &DeviceDesc, _: usize) -> Result<Vec<u8>, u32> {
             self.physical.lock().unwrap().clone().ok_or(err::ERROR_NOT_SUPPORTED)
+        }
+        fn ms_genre_descriptor(&self, _: &DeviceDesc, _: usize) -> Result<Vec<u8>, u32> {
+            self.genre.lock().unwrap().clone().ok_or(err::ERROR_NOT_SUPPORTED)
         }
         fn indexed_string(&self, desc: &DeviceDesc, index: u8) -> Option<String> {
             // Intentionally non-sequential indices and no serial descriptor.
@@ -2704,7 +2737,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn install_fake_dualsense(id: u64) -> Arc<FakeBackend> {
-        let be = Arc::new(FakeBackend { sent: Mutex::new(Vec::new()), physical: Mutex::new(None) });
+        let be = Arc::new(FakeBackend {
+            sent: Mutex::new(Vec::new()),
+            physical: Mutex::new(None),
+            genre: Mutex::new(None),
+        });
         set_backend(be.clone());
         assert!(device_added(DeviceDesc {
             id,
@@ -2773,6 +2810,17 @@ pub(crate) mod tests {
             assert_eq!(raw, [0xad; 9]);
             assert_eq!(get(h, buf, 7), 1);
             assert_eq!(raw, [0xad, 0x20, 1, 0, 2, 0, 0xad, 0xad, 0xad]);
+            raw.fill(0xcc);
+            let genre = HidD_GetMsGenreDescriptor;
+            assert_eq!(crate::lookup("hid.dll", "HidD_GetMsGenreDescriptor"), Some(genre as *const ()));
+            assert_eq!(genre(h, buf, 7), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            *be.genre.lock().unwrap() = Some(vec![0x81, 0x00, 0x1e, 0x4c]);
+            assert_eq!(genre(h, buf, 3), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(raw, [0xcc; 9]);
+            assert_eq!(genre(h, buf, 7), 1);
+            assert_eq!(raw, [0xcc, 0x81, 0x00, 0x1e, 0x4c, 0xcc, 0xcc, 0xcc, 0xcc]);
             raw.fill(0xcc);
             assert_eq!(put_string(h, buf.cast(), 7, |_| Some("A\0B".into())), 0);
             assert_eq!(crate::teb::last_error(), ERROR_GEN_FAILURE);

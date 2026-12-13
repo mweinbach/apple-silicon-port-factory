@@ -1,7 +1,10 @@
-//! Read-only local symbol supplements. Wine 12.0-rc2 dlls/dbghelp/dbghelp.spec
+//! Local symbol supplements. Wine 12.0-rc2 dlls/dbghelp/dbghelp.spec
 //! leaves these APIs stubbed. The signatures and layout follow Microsoft
 //! DbgHelp.h and the SymSrvDeltaName / SymSrvStoreSupplement documentation.
-//! This code never loads a provider, contacts a server or populates a cache.
+//! Explicit writes use the local VFS. No provider is loaded or contacted.
+
+mod store;
+pub use store::{SymSrvStoreFile, SymSrvStoreFileW, SymSrvStoreSupplement, SymSrvStoreSupplementW};
 
 use super::file_index::{index_key, read_index};
 use super::paths_local::{explicit_local, local_component, session_path, store_file, store_root, Unit};

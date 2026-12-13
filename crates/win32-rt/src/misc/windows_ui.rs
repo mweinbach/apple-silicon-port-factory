@@ -73,7 +73,7 @@ struct WinRtRect {
 }
 
 // Default Windows 10 Blue AccentPalette from Wine uisettings.c (RGB packed in low 24 bits)
-const ACCENT_PALETTE: [u32; 7] = [
+pub(crate) const ACCENT_PALETTE: [u32; 7] = [
     0x00ff_d8a6,
     0x00ed_b976,
     0x00e3_9c42,

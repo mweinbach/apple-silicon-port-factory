@@ -138,6 +138,9 @@ pub struct DeviceCore {
     pub queue: Arc<Queue>,
     pub feature_level: u32,
     pub creation_flags: u32,
+    /// The layer entry points receive an explicit DXGI adapter. Preserve its
+    /// COM identity and parent even when the primary device view changes.
+    pub(crate) core_adapter: OnceLock<super::context::ComRef>,
     pub exception_mode: AtomicU32,
     pub removed_reason: Mutex<HRESULT>,
     pub gfx_rs: Arc<RootSignature>,
@@ -182,6 +185,7 @@ impl DeviceCore {
             queue,
             feature_level,
             creation_flags,
+            core_adapter: OnceLock::new(),
             exception_mode: AtomicU32::new(0),
             removed_reason: Mutex::new(S_OK),
             gfx_rs: build_graphics_root_signature(),
@@ -548,7 +552,10 @@ impl ComClass for D3d11Device {
                 | IID_IDXGIDevice3
         ) {
             let core = Obj::get(this).core.clone();
-            return Some(Obj::new(DxgiDevice { core }) as *mut c_void);
+            // DXGID3D10CreateDevice returns the DXGI view as its only
+            // reference. Keep the owning immediate context alive with it.
+            let owner = core.core_adapter.get().map(|_| super::context::ComRef::from_borrowed(this.cast()));
+            return Some(Obj::new(DxgiDevice { core, _owner: owner }) as *mut c_void);
         }
         None
     }
@@ -2156,6 +2163,7 @@ unsafe extern "win64" fn get_exception_mode(this: PDev) -> u32 {
 
 pub struct DxgiDevice {
     pub core: Arc<DeviceCore>,
+    _owner: Option<super::context::ComRef>,
 }
 
 static DXGI_DEV_CLASS: OnceLock<Class> = OnceLock::new();
@@ -2208,18 +2216,25 @@ impl ComClass for DxgiDevice {
 
 type PGD = *mut Obj<DxgiDevice>;
 
-unsafe extern "win64" fn dxgi_dev_get_parent(_this: PGD, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn dxgi_dev_get_parent(this: PGD, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if let Some(adapter) = Obj::get(this).core.core_adapter.get() {
+        return query_out(adapter.as_ptr(), riid, out);
+    }
     let a = new_d3d11_adapter();
     let hr = query_out(a, riid, out);
     com_release(a);
     hr
 }
 
-unsafe extern "win64" fn dxgi_dev_get_adapter(_this: PGD, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn dxgi_dev_get_adapter(this: PGD, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    std::ptr::write_unaligned(out, new_d3d11_adapter());
+    if let Some(adapter) = Obj::get(this).core.core_adapter.get() {
+        adapter.copy_out(out);
+    } else {
+        std::ptr::write_unaligned(out, new_d3d11_adapter());
+    }
     S_OK
 }
 
@@ -2408,6 +2423,16 @@ unsafe extern "win64" fn dxgi_dev_trim(this: PGD) {
 // `device->QI(IDXGIDevice)->GetAdapter()->GetParent(IDXGIFactory)->CreateSwapChain(device)`
 // sequence without modifying `crate::dxgi`).
 // ---------------------------------------------------------------------------
+
+pub(crate) unsafe fn is_core_factory_adapter(factory: *mut c_void, adapter: *mut c_void) -> bool {
+    unsafe fn native<T: ComClass>(ptr: *mut c_void) -> bool {
+        ptr.cast::<Obj<T>>().is_aligned()
+            && crate::kernel32::memory::inaccessible(ptr as usize, std::mem::size_of::<Obj<T>>(), false).is_none()
+            && Obj::<T>::from_iface(ptr).is_some()
+    }
+    (native::<crate::dxgi::Factory>(factory) || native::<D3d11DxgiFactory>(factory))
+        && (native::<crate::dxgi::adapter::Adapter>(adapter) || native::<D3d11DxgiAdapter>(adapter))
+}
 
 struct D3d11DxgiAdapter {
     inner_adapter: usize,

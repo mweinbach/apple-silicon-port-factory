@@ -195,6 +195,13 @@ static HPALETTE: Routines<usize> = routines!(
     HPALETTE_UserUnmarshal,
     HPALETTE_UserFree
 );
+static HENHMETAFILE: Routines<usize> = routines!(
+    storage,
+    HENHMETAFILE_UserSize,
+    HENHMETAFILE_UserMarshal,
+    HENHMETAFILE_UserUnmarshal,
+    HENHMETAFILE_UserFree
+);
 static HMETAFILE: Routines<usize> = routines!(
     storage,
     HMETAFILE_UserSize,
@@ -253,17 +260,21 @@ static PALETTE: Resource = Resource {
 
 // A METAFILEPICT is a movable block with signed dimensions and a nested
 // HMETAFILE. Select the matching layout for all five operations together.
-const fn metafile<const PICTURE: bool>() -> Resource {
-    Resource {
-        size: storage::metafile_size::<PICTURE>,
-        wire_size: storage::metafile_wire_size::<PICTURE>,
-        marshal: storage::metafile_marshal::<PICTURE>,
-        unmarshal: storage::metafile_unmarshal::<PICTURE>,
-        free: storage::metafile_free::<PICTURE>,
-    }
+macro_rules! metafile {
+    ($kind:ident) => {{
+        use storage::MetafileKind::$kind;
+        Resource {
+            size: |f, h| unsafe { storage::metafile_size($kind, f, h) },
+            wire_size: |f, p, n| unsafe { storage::metafile_wire_size($kind, f, p, n) },
+            marshal: |f, p, n, h| unsafe { storage::metafile_marshal($kind, f, p, n, h) },
+            unmarshal: |f, p, n| unsafe { storage::metafile_unmarshal($kind, f, p, n) },
+            free: |f, h| unsafe { storage::metafile_free($kind, f, h) },
+        }
+    }};
 }
-static METAFILE: Resource = metafile::<false>();
-static METAFILE_PICT: Resource = metafile::<true>();
+static METAFILE: Resource = metafile!(Classic);
+static METAFILE_PICT: Resource = metafile!(Picture);
+static ENH_METAFILE: Resource = metafile!(Enhanced);
 
 #[rustfmt::skip]
 static HANDLES: &[Routines<usize>] = &[
@@ -302,6 +313,7 @@ impl Target {
             8 if matches(HGLOBAL.address(op), HGLOBAL.names[i]) => Some(Self::Resource(&GLOBAL)),
             8 if matches(HBITMAP.address(op), HBITMAP.names[i]) => Some(Self::Resource(&BITMAP)),
             8 if matches(HPALETTE.address(op), HPALETTE.names[i]) => Some(Self::Resource(&PALETTE)),
+            8 if matches(HENHMETAFILE.address(op), HENHMETAFILE.names[i]) => Some(Self::Resource(&ENH_METAFILE)),
             8 if matches(HMETAFILE.address(op), HMETAFILE.names[i]) => Some(Self::Resource(&METAFILE)),
             8 if matches(HMETAFILEPICT.address(op), HMETAFILEPICT.names[i]) => Some(Self::Resource(&METAFILE_PICT)),
             8 => HANDLES
@@ -937,7 +949,7 @@ mod tests {
                 ),
                 (
                     &["ole32.dll"][..],
-                    &[("SNB", 8), ("STGMEDIUM", 24), ("HMETAFILE", 8), ("HMETAFILEPICT", 8)][..],
+                    &[("SNB", 8), ("STGMEDIUM", 24), ("HMETAFILE", 8), ("HMETAFILEPICT", 8), ("HENHMETAFILE", 8)][..],
                 ),
                 (
                     &["oleaut32.dll"][..],
@@ -1245,7 +1257,11 @@ mod tests {
 
     #[test]
     fn metafile_callbacks_require_native_handle_width_and_correct_slot() {
-        for (routines, codec) in [(&HMETAFILE, &METAFILE), (&HMETAFILEPICT, &METAFILE_PICT)] {
+        for (routines, codec) in [
+            (&HMETAFILE, &METAFILE),
+            (&HMETAFILEPICT, &METAFILE_PICT),
+            (&HENHMETAFILE, &ENH_METAFILE),
+        ] {
             for op in [Op::Size, Op::Marshal, Op::Unmarshal, Op::Free] {
                 let entry = routines.address(op);
                 assert!(matches!(Target::resolve(entry, 8, op), Ok(Target::Resource(found)) if ptr::eq(found, codec)));

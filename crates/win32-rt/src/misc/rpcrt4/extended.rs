@@ -7,6 +7,8 @@
 //! and ownership semantics follow Microsoft's RpcErrorAddRecord,
 //! RpcErrorGetNextRecord and Understanding Extended Error Information.
 
+pub(super) mod blob;
+
 use super::ndr::stub::{access, set};
 use super::{binding, ndr, readable_slot, writable_slot, INVALID_ARG, OK, OUT_OF_MEMORY};
 use crate::thread::{self, ThreadObj};
@@ -246,6 +248,70 @@ pub(super) unsafe fn add(info: *const u8) -> i32 {
     OK
 }
 
+// The local transport executes the manager on the caller's physical
+// thread. Give it an independent extended-error chain just as a separate
+// server worker would have. A successful call restores the caller's chain.
+static PROPAGATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn turn_on() -> i32 {
+    PROPAGATE.store(true, Ordering::Release);
+    OK
+}
+
+pub(super) fn latest() -> i32 {
+    let (Some(chains), Some(owner)) = (CHAINS.get(), thread::current_thread_object()) else {
+        return OK;
+    };
+    thread::defer_lock(chains)
+        .get(&owner.obj_id)
+        .and_then(|chain| chain.records.last())
+        .map_or(OK, |record| record.status as i32)
+}
+
+pub(super) struct Dispatch {
+    thread: u64,
+    caller: Option<Chain>,
+    propagate: bool,
+}
+
+impl Dispatch {
+    pub(super) fn enter() -> Self {
+        let thread = thread::ensure_current_thread_object().obj_id;
+        let caller = CHAINS
+            .get()
+            .and_then(|chains| thread::defer_lock(chains).remove(&thread));
+        Self {
+            thread,
+            caller,
+            propagate: PROPAGATE.load(Ordering::Acquire),
+        }
+    }
+    pub(super) fn succeeded(&mut self) {
+        self.propagate = false;
+    }
+}
+
+impl Drop for Dispatch {
+    fn drop(&mut self) {
+        let Some(chains) = CHAINS.get() else { return };
+        let mut chains = thread::defer_lock(chains);
+        if self.propagate
+            && chains
+                .get(&self.thread)
+                .is_some_and(|chain| !chain.records.is_empty())
+        {
+            // Only application-supplied records can cross this boundary.
+            // Snapshots previously leased by a caller keep their own Arcs.
+            return;
+        }
+        if let Some(previous) = self.caller.take() {
+            chains.insert(self.thread, previous);
+        } else {
+            chains.remove(&self.thread);
+        }
+    }
+}
+
 pub(super) fn clear() {
     let Some(chains) = CHAINS.get() else { return };
     if let Some(owner) = thread::current_thread_object() {
@@ -324,6 +390,11 @@ pub(super) unsafe fn start(handle: *mut u8) -> i32 {
         }
         records.extend(chain.records.iter().rev().cloned());
     }
+    publish(handle, records)
+}
+
+unsafe fn publish(handle: *mut u8, records: Vec<Arc<Record>>) -> i32 {
+    let slot = handle.cast::<Token>();
     let mut enums = thread::defer_lock(&ENUMS);
     if !enums.output(handle as usize, size_of::<Token>(), true) {
         return INVALID_ARG;

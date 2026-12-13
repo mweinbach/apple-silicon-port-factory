@@ -16,9 +16,11 @@ struct Counts {
     anonymous: usize,
     vacant: usize,
     discrepancies: usize,
+    named_stubs: usize,
+    anonymous_stubs: usize,
 }
 
-fn gaps(input: impl BufRead, mut output: impl Write) -> io::Result<Counts> {
+fn gaps(input: impl BufRead, mut output: impl Write, include_stubs: bool) -> io::Result<Counts> {
     let mut lines = input.lines();
     if lines.next().transpose()?.as_deref() != Some(INPUT) {
         return Err(io::Error::new(
@@ -66,25 +68,43 @@ fn gaps(input: impl BufRead, mut output: impl Write) -> io::Result<Counts> {
         });
         let gap = if name == "-" {
             counts.anonymous += 1;
-            if ordinal.is_some() {
+            if ordinal.is_some_and(win32_rt::is_wine_stub) {
+                counts.anonymous_stubs += 1;
+                if !include_stubs { continue; }
+                "wine-stub"
+            } else if ordinal.is_none() {
+                counts.vacant += 1;
+                "missing-ordinal"
+            } else {
                 continue;
             }
-            counts.vacant += 1;
-            "missing-ordinal"
         } else {
             counts.named += 1;
             let named = lookup(dll, name);
             if named.is_none() {
                 counts.unresolved += 1;
                 if owner.is_some() {
-                    // Keep reference spelling differences visible, including ODBC32 #86.
                     "unresolved-name-with-occupied-slot"
                 } else {
                     "unresolved-name"
                 }
-            } else if slot.is_some() && (ordinal != named || owner != Some(name)) {
+            } else if slot.is_some()
+                && (ordinal != named
+                    || !(owner == Some(name)
+                        || (dll, name, slot, owner)
+                            == (
+                                "odbc32.dll",
+                                "ODBSetTryWaitValue",
+                                Some(86),
+                                Some("ODBCSetTryWaitValue"),
+                            )))
+            {
                 counts.discrepancies += 1;
                 "bound-ordinal-mismatch"
+            } else if named.is_some_and(win32_rt::is_wine_stub) {
+                counts.named_stubs += 1;
+                if !include_stubs { continue; }
+                "wine-stub"
             } else {
                 continue;
             }
@@ -106,7 +126,14 @@ fn gaps(input: impl BufRead, mut output: impl Write) -> io::Result<Counts> {
 }
 
 fn main() -> io::Result<()> {
-    let counts = gaps(io::stdin().lock(), io::BufWriter::new(io::stdout().lock()))?;
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let include = match args.as_slice() {
+        [] => false,
+        [arg] if arg == "--include-stubs" => true,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected [--include-stubs]")),
+    };
+    let counts = gaps(io::stdin().lock(), io::BufWriter::new(io::stdout().lock()), include)?;
+    eprintln!("Explicit Wine exception targets: {} named, {} unnamed.", counts.named_stubs, counts.anonymous_stubs);
     eprintln!(
         "Public names unresolved {}/{}. Unnamed slots vacant {}/{}. Bound ordinal mismatches {}.",
         counts.unresolved, counts.named, counts.vacant, counts.anonymous, counts.discrepancies
@@ -128,27 +155,27 @@ mod tests {
             shell32.dll\t-\t78\tfunction\tpublic\tmissing\t-\t-\t-\toccupied\n\
             test.dll\t-\t123\tstub\tpublic\tmissing\t-\t-\t-\tfree\n\
             uxtheme.dll\tOpenThemeDataEx\t62\tfunction\tpublic\treal\t-\t-\t-\twrong\n\
-            odbc32.dll\tODBSetTryWaitValue\t86\tstub\tpublic\tmissing\t-\t-\t-\tspelling\n"
+            odbc32.dll\tODBSetTryWaitValue\t86\tstub\tpublic\tmissing\t-\t-\t-\tspelling\n\
+            odbc32.dll\tNotTheSpelling\t86\tstub\tpublic\tmissing\t-\t-\t-\tunknown\n"
         );
         let mut out = Vec::new();
-        let counts = gaps(data.as_bytes(), &mut out).unwrap();
+        let counts = gaps(data.as_bytes(), &mut out, false).unwrap();
         assert_eq!(
             counts,
             Counts {
-                named: 3,
+                named: 4,
                 unresolved: 1,
                 anonymous: 2,
                 vacant: 1,
-                discrepancies: 1
+                discrepancies: 1,
+                ..Counts::default()
             }
         );
         let report = String::from_utf8(out).unwrap();
         assert_eq!(report.lines().count(), 4);
         assert!(report.contains("missing-ordinal\t-\tfree"));
         assert!(report.contains("bound-ordinal-mismatch"));
-        assert!(
-            report.contains("unresolved-name-with-occupied-slot\tODBCSetTryWaitValue\tspelling")
-        );
+        assert!(report.contains("unresolved-name-with-occupied-slot\tODBCSetTryWaitValue\tunknown"));
     }
 
     #[test]
@@ -161,7 +188,7 @@ mod tests {
             format!("{INPUT}\ntest.dll\tName\t65536\tstub\tpublic\tmissing\t-\t-\t-\tbad\n"),
         ] {
             assert_eq!(
-                gaps(input.as_bytes(), io::sink()).unwrap_err().kind(),
+                gaps(input.as_bytes(), io::sink(), false).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
         }

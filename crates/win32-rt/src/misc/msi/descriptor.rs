@@ -33,6 +33,23 @@ pub(super) fn decode_guid(text: &[u16]) -> Option<String> {
     Some(format!("{:?}", Guid::from_bytes(bytes).to_win_guid()))
 }
 
+/// Component identifiers in UserData Features are concatenated base-85
+/// words. Use exactly the same byte and digit order as decode_guid above.
+pub(super) fn encode_guid(code: &str) -> Option<String> {
+    if !is_valid_guid_braced(code) {
+        return None;
+    }
+    let mut result = String::with_capacity(GUID_CHARS);
+    for bytes in guid(&code[1..37]).to_bytes().chunks_exact(4) {
+        let mut n = u32::from_le_bytes(bytes.try_into().ok()?);
+        for _ in 0..5 {
+            result.push(ALPHABET[(n % 85) as usize] as char);
+            n /= 85;
+        }
+    }
+    Some(result)
+}
+
 #[derive(Debug)]
 struct Descriptor {
     product: String,

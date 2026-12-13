@@ -89,6 +89,10 @@ impl Injected {
 }
 
 pub(crate) fn keyboard(vk: u16, scan: u16, flags: u32, time: u32, extra: usize) -> bool {
+    if groups::injection_blocked() {
+        set_error(err::ERROR_ACCESS_DENIED);
+        return false;
+    }
     let unicode = flags & KEYEVENTF_UNICODE != 0;
     let ext = flags & KEYEVENTF_EXTENDEDKEY != 0;
     let down = flags & KEYEVENTF_KEYUP == 0;
@@ -241,6 +245,10 @@ fn normalize(v: i32, origin: i32, extent: i32) -> i32 {
 }
 
 pub(crate) fn mouse(dx: i32, dy: i32, data: u32, flags: u32, time: u32, extra: usize) -> bool {
+    if groups::injection_blocked() {
+        set_error(err::ERROR_ACCESS_DENIED);
+        return false;
+    }
     const MOVE: u32 = 1;
     const XDOWN: u32 = 0x80;
     const XUP: u32 = 0x100;
@@ -370,6 +378,10 @@ pub(crate) fn mouse(dx: i32, dy: i32, data: u32, flags: u32, time: u32, extra: u
 }
 
 pub(crate) unsafe fn send_input(count: u32, inputs: *const u8, size: i32) -> u32 {
+    if groups::injection_blocked() {
+        set_error(err::ERROR_ACCESS_DENIED);
+        return 0;
+    }
     if count == 0 || size != 40 {
         set_error(e::INVALID_PARAMETER);
         return 0;

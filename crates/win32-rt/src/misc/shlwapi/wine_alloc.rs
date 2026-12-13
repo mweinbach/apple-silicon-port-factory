@@ -405,7 +405,7 @@ impl Drop for WorkModule {
     }
 }
 
-pub(super) unsafe extern "win64" fn SHQueueUserWorkItem(
+pub(in crate::misc) unsafe extern "win64" fn SHQueueUserWorkItem(
     callback: Option<WorkRoutine>,
     context: LPVOID,
     priority: i32,

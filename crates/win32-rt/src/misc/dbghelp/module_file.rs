@@ -27,6 +27,8 @@ use std::fs::File;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::atomic::Ordering;
 
+#[path = "managed.rs"]
+mod managed;
 #[path = "pdb_globals.rs"]
 mod pdb_globals;
 #[path = "pdb_publics.rs"]
@@ -44,7 +46,7 @@ const SYMOPT_NO_PUBLICS: u32 = 0x8000;
 const SYMOPT_IGNORE_IMAGEDIR: u32 = 0x0020_0000;
 const SYM_PDB: u32 = 3;
 const SYM_EXPORT: u32 = 4;
-const SYM_VIRTUAL: u32 = 8;
+pub(super) const SYM_VIRTUAL: u32 = 8;
 const ERROR_FILE_TOO_LARGE: u32 = 223;
 const BAD_IMAGE: u32 = err::ERROR_BAD_EXE_FORMAT;
 const MAX_PATH_CAP: usize = 261;
@@ -212,7 +214,7 @@ fn tail<'a>(pe: &Pe<'a>, rva: u32) -> Result<&'a [u8]> {
     pe.bytes_at(rva, len as usize).map_err(|_| BAD_IMAGE)
 }
 
-fn span<'a>(pe: &Pe<'a>, rva: u32, len: usize) -> Result<&'a [u8]> {
+pub(super) fn span<'a>(pe: &Pe<'a>, rva: u32, len: usize) -> Result<&'a [u8]> {
     if len == 0 {
         return Ok(&[]);
     }
@@ -776,6 +778,7 @@ unsafe fn load<T: Unit>(
             if size == 0 {
                 entry.size = pe.headers.size_of_image;
             }
+            info.unwind = super::unwind_info::Catalog::capture(&pe, entry.size);
             let direct = codeview(&pe)?;
             let separate = direct.is_none() && pe.headers.characteristics & IMAGE_FILE_DEBUG_STRIPPED != 0;
             let extra = if separate && flags & SLMFLAG_NO_SYMBOLS == 0 {
@@ -794,6 +797,12 @@ unsafe fn load<T: Unit>(
                 id.record(&mut info);
             }
             if flags & SLMFLAG_NO_SYMBOLS == 0 {
+                // A malformed optional metadata stream must not invalidate
+                // otherwise independent native exports or PDB records.
+                match managed::methods(&pe, entry.size, opts & SYMOPT_PUBLICS_ONLY != 0) {
+                    Ok(methods) => info.methods = methods,
+                    Err(error) => log::warn!("DbgHelp omitted invalid or unsupported MethodDef records ({error})"),
+                }
                 if opts & (SYMOPT_NO_PUBLICS | SYMOPT_EXACT_SYMBOLS) == 0 {
                     symbols = exports(&pe, entry.size)?;
                     if !symbols.is_empty() {

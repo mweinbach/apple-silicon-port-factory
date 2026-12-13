@@ -226,7 +226,7 @@ impl Old {
     // Consume a virtual method's owning string return. A malformed callback
     // must not make us read beyond a valid CRT allocation or free a borrowed
     // pointer. VC6 stores the ownership counter one code unit before data.
-    pub(in crate::misc::msvcp140::locale) unsafe fn take_units<T: Copy + Default + Eq>(
+    pub(in crate::misc::msvcp140) unsafe fn take_units<T: Copy + Default + Eq>(
         self,
         value: *mut u8,
     ) -> Option<Vec<T>> {
@@ -292,6 +292,73 @@ pub(in crate::misc) static STATES: [State; 4] = [const {
     }
 }; 4];
 
+// The VC6 _Cltab data export is the address of a pointer. The table
+// itself is a separately allocated 256-element copy of the classic CRT
+// table. Keep ownership separate from the guest-visible pointer.
+pub(in crate::misc) static CLTAB60: AtomicPtr<u16> = AtomicPtr::new(null_mut());
+static OWNED_TABLE60: AtomicPtr<u16> = AtomicPtr::new(null_mut());
+static EXIT60: AtomicBool = AtomicBool::new(false);
+
+pub(in crate::misc) unsafe extern "win64" fn term60() {
+    let table = {
+        let _guard = LocaleLock::enter();
+        CLTAB60.store(null_mut(), Ordering::Release);
+        OWNED_TABLE60.swap(null_mut(), Ordering::AcqRel)
+    };
+    heap::free(table.cast());
+}
+
+pub(in crate::misc) unsafe extern "win64" fn tidy60() {
+    let imp = {
+        let _guard = LocaleLock::enter();
+        STATES[0].global.swap(null_mut(), Ordering::AcqRel)
+    };
+    if !imp.is_null() {
+        release100(imp.cast());
+    }
+}
+
+unsafe extern "win64" fn cleanup60() {
+    EXIT60.store(false, Ordering::Release);
+    tidy60();
+    term60();
+}
+
+// Called under the recursive locale lock. Calling _Term or _Tidy before
+// CRT exit may repopulate the global slots without adding exit handlers.
+unsafe fn ensure60() -> bool {
+    if !EXIT60.load(Ordering::Acquire) {
+        let addr = cleanup60 as *const () as usize;
+        crate::register_native_va(addr as u64, addr);
+        if crate::ucrt::runtime::_crt_atexit(addr) != 0 {
+            return false;
+        }
+        EXIT60.store(true, Ordering::Release);
+    }
+    if CLTAB60.load(Ordering::Acquire).is_null() {
+        let mut table = OWNED_TABLE60.load(Ordering::Acquire);
+        if table.is_null() {
+            table = heap::malloc(256 * size_of::<u16>()).cast();
+            if table.is_null() {
+                return false;
+            }
+            let source = super::super::super::ctype::classic_table();
+            ptr::copy_nonoverlapping(source, table, 256);
+            OWNED_TABLE60.store(table, Ordering::Release);
+        }
+        CLTAB60.store(table, Ordering::Release);
+    }
+    true
+}
+
+pub(in crate::misc) unsafe extern "win64" fn classic_table60() -> *const u16 {
+    let _guard = LocaleLock::enter();
+    if CLTAB60.load(Ordering::Acquire).is_null() && init::<60>().is_null() {
+        return null();
+    }
+    CLTAB60.load(Ordering::Acquire)
+}
+
 macro_rules! locimp_table {
     ($name:ident, $version:literal, $size:literal) => {
         pub(in crate::misc) static $name: Table<1, 2> = Table::new(
@@ -323,7 +390,7 @@ unsafe extern "win64" fn delete_imp<const V: u32, const N: usize>(
     .cast()
 }
 
-pub(in crate::misc::msvcp140::locale) const fn abi<const V: u32>() -> Old {
+pub(in crate::misc::msvcp140) const fn abi<const V: u32>() -> Old {
     match V {
         60 => Old::V60,
         80 => Old::V80,
@@ -516,7 +583,15 @@ impl Old {
     }
 
     unsafe fn init(self, retain: bool) -> *mut Locimp {
-        self.globals().init(self.classic_imp(), retain)
+        let classic = self.classic_imp();
+        if self == Self::V60 {
+            let _guard = LocaleLock::enter();
+            if !ensure60() {
+                return null_mut();
+            }
+            return self.globals().init(classic, retain);
+        }
+        self.globals().init(classic, retain)
     }
 
     pub(in crate::misc) unsafe fn locale_ctor(self, dst: *mut usize) -> *mut usize {

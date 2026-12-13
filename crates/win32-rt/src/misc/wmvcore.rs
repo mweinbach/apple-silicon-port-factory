@@ -14,6 +14,7 @@
 //! - `IWMIndexer` / `IWMIndexer2`
 
 mod reader;
+pub(in crate::misc) use reader::create_wine_sync_reader;
 mod writer;
 
 use std::ffi::c_void;

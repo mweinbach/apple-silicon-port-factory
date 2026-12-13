@@ -1,10 +1,12 @@
-//! Read-only image metadata views. Adapted from Wine 12.0-rc2
+//! Disk-layout image metadata views. Adapted from Wine 12.0-rc2
 //! dlls/imagehlp/access.c, copyright 1998 Patrik Stridvall, with native
 //! expectations from dlls/imagehlp/tests/image.c, copyright 2008 Juan Lang,
 //! 2010 Andrey Turkin. LGPL-2.1-or-later.
 //!
-//! This is a disk layout, not an executable image. There is no relocation,
-//! import resolution, execution, checksum update, or file modification.
+//! Writable views of detached, unsigned files are private snapshots. Only
+//! UnMapAndLoad commits edits and recalculates the file checksum.
+
+use super::disk::{self, Layout, Snapshot};
 
 use crate::kernel32::{file, memory, threads::CloseHandle};
 use crate::misc::dbghelp::paths_local::{absolute_local, local_file, local_metadata, Unit};
@@ -61,6 +63,7 @@ struct Header {
     characteristics: u32,
     unused: (u32, u32),
     config: Result<Vec<u8>>,
+    config_start: Option<usize>,
 }
 
 fn read_config(file: &File, at: usize, size: usize, pe64: bool) -> Result<Vec<u8>> {
@@ -183,10 +186,11 @@ fn parse_header(file: &File, len: usize) -> Result<Header> {
         characteristics: u32::from(le_u16(&coff, 22).ok_or(BAD_IMAGE)?),
         unused: (used as u32, (headers - used) as u32),
         config,
+        config_start: config_offset.map(|(offset, _)| offset),
     })
 }
 
-unsafe fn find_image(name: LPCSTR, paths: LPCSTR, dll: bool) -> Result<String> {
+pub(super) unsafe fn find_image(name: LPCSTR, paths: LPCSTR, dll: bool) -> Result<String> {
     let name = u8::read(name, 260)?;
     let paths = u8::read(paths, 32768)?;
     if name.is_empty() {
@@ -246,18 +250,40 @@ struct View {
     base: usize,
     size: u32,
     header: Header,
+    snapshot: Option<Snapshot>,
     // ImageLoad owns its LOADED_IMAGE. MapAndLoad uses the caller's storage.
     owned: Option<Box<Loaded>>,
 }
 
 impl View {
-    fn open(path: String) -> Result<Self> {
-        let handle = file::create_file(&path, 0x8000_0000, 3, file::FILE_ATTRIBUTE_NORMAL)?;
+    fn open(path: String, writable: bool) -> Result<Self> {
+        if writable {
+            let host = local_file(&path)?;
+            let info = std::fs::symlink_metadata(host)
+                .map_err(|error| errno_to_win32(error.raw_os_error().unwrap_or_default()))?;
+            disk::require_detached(&path, &info)?;
+        }
+        let access = if writable { 0xc000_0000 } else { 0x8000_0000 };
+        let handle = file::create_file(&path, access, 3, file::FILE_ATTRIBUTE_NORMAL)?;
         let handle = FileHandle(handle as usize);
         let opened = file::get_file(handle.0 as HANDLE).ok_or(err::ERROR_INVALID_HANDLE)?;
         let live = local_metadata(opened.file(), &path)?;
         let size = u32::try_from(live.len()).map_err(|_| err::ERROR_BAD_LENGTH)?;
         let header = parse_header(opened.file(), size as usize)?;
+        let snapshot = if writable {
+            let snapshot = Snapshot::read(handle.0 as HANDLE, true)?;
+            let layout = Layout::parse(&snapshot.bytes)?;
+            layout.require_unsigned(&snapshot.bytes)?;
+            if snapshot.bytes.len() != size as usize
+                || layout.nt != header.nt
+                || layout.table.start != header.sections
+            {
+                return Err(err::ERROR_SHARING_VIOLATION);
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
 
         // ImageHlp owns this view until its matching unload. Register it as
         // MEM_MAPPED, but don't give UnmapViewOfFile a second way to release
@@ -266,17 +292,39 @@ impl View {
             libc::mmap(
                 null_mut(),
                 size as usize,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                opened.fd(),
+                if writable {
+                    libc::PROT_READ | libc::PROT_WRITE
+                } else {
+                    libc::PROT_READ
+                },
+                if writable {
+                    libc::MAP_PRIVATE | libc::MAP_ANON
+                } else {
+                    libc::MAP_SHARED
+                },
+                if writable { -1 } else { opened.fd() },
                 0,
             )
         };
         if base == libc::MAP_FAILED {
             return Err(errno_to_win32(last_errno()));
         }
+        if let Some(snapshot) = &snapshot {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    snapshot.bytes.as_ptr(),
+                    base.cast::<u8>(),
+                    snapshot.bytes.len(),
+                );
+            }
+        }
         let base = base as usize;
-        memory::register_mapped_view(base, size as usize, memory::PAGE_READONLY);
+        let protection = if writable {
+            memory::PAGE_READWRITE
+        } else {
+            memory::PAGE_READONLY
+        };
+        memory::register_mapped_view(base, size as usize, protection);
         let mut name = path.as_bytes().to_vec();
         name.push(0);
         Ok(Self {
@@ -286,8 +334,26 @@ impl View {
             base,
             size,
             header,
+            snapshot,
             owned: None,
         })
+    }
+
+    fn flush(&self) -> Result<()> {
+        let Some(snapshot) = &self.snapshot else {
+            return Ok(());
+        };
+        let mut current = snapshot.stage()?;
+        if !crate::crash::safe_read(self.base as u64, &mut current) {
+            return Err(err::ERROR_NOACCESS);
+        }
+        let layout = Layout::parse(&current)?;
+        if layout.nt != self.header.nt {
+            return Err(BAD_IMAGE);
+        }
+        layout.require_unsigned(&current)?;
+        disk::checksum(&mut current, layout.nt)?;
+        snapshot.commit(&current)
     }
 
     fn describe(&mut self, address: usize) -> Loaded {
@@ -303,7 +369,7 @@ impl View {
             sections,
             characteristics: self.header.characteristics,
             system: u8::from(self.header.characteristics & 0x1000 != 0),
-            read_only: 1,
+            read_only: u8::from(self.snapshot.is_none()),
             version: 1,
             links: [links, links],
             file_size: self.size,
@@ -358,14 +424,20 @@ fn images() -> &'static Mutex<Images> {
     IMAGES.get_or_init(Mutex::default)
 }
 
-unsafe fn load(name: LPCSTR, paths: LPCSTR, dll: bool, caller: Option<LPVOID>) -> Result<LPVOID> {
+unsafe fn load(
+    name: LPCSTR,
+    paths: LPCSTR,
+    dll: bool,
+    caller: Option<LPVOID>,
+    writable: bool,
+) -> Result<LPVOID> {
     let path = find_image(name, paths, dll)?;
     if caller.is_none() {
         if let Some(address) = images().lock().unwrap().find(&path) {
             return Ok(address as LPVOID);
         }
     }
-    let mut view = View::open(path)?;
+    let mut view = View::open(path, writable)?;
     let mut registry = images().lock().unwrap();
     let address = if let Some(out) = caller {
         if registry.views.contains_key(&(out as usize)) {
@@ -419,7 +491,9 @@ fn unload(image: LPVOID, owned: bool) -> Result<BOOL> {
     }
     // Closing the file can cancel pending I/O. Do that outside our mutex.
     drop(registry);
-    drop(removed);
+    if let Some(view) = removed {
+        view.flush()?;
+    }
     Ok(TRUE)
 }
 
@@ -441,13 +515,15 @@ pub unsafe extern "win64" fn MapAndLoad(
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if read_only == FALSE {
-        log::warn!("MapAndLoad does not support writable file mappings");
-        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
-        return FALSE;
-    }
     finish(
-        load(name, paths, dot_dll != FALSE, Some(image)).map(|_| TRUE),
+        load(
+            name,
+            paths,
+            dot_dll != FALSE,
+            Some(image),
+            read_only == FALSE,
+        )
+        .map(|_| TRUE),
         FALSE,
     )
 }
@@ -457,7 +533,7 @@ pub unsafe extern "win64" fn UnMapAndLoad(image: LPVOID) -> BOOL {
 }
 
 pub unsafe extern "win64" fn ImageLoad(name: LPCSTR, paths: LPCSTR) -> LPVOID {
-    finish(load(name, paths, true, None), null_mut())
+    finish(load(name, paths, true, None, false), null_mut())
 }
 
 pub unsafe extern "win64" fn ImageUnload(image: LPVOID) -> BOOL {
@@ -499,7 +575,18 @@ pub unsafe extern "win64" fn GetImageConfigInformation(image: LPVOID, output: LP
                 crate::teb::set_last_error(err::ERROR_NOACCESS);
                 return FALSE;
             }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), output.cast(), bytes.len());
+            if let (Some(_), Some(at)) = (&view.snapshot, view.header.config_start) {
+                let mut current = [0u8; CONFIG64_SIZE];
+                if !crate::crash::safe_read((view.base + at) as u64, &mut current[..bytes.len()])
+                    || le_u32(&current, 0) != Some(bytes.len() as u32)
+                {
+                    crate::teb::set_last_error(BAD_IMAGE);
+                    return FALSE;
+                }
+                std::ptr::copy_nonoverlapping(current.as_ptr(), output.cast(), bytes.len());
+            } else {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), output.cast(), bytes.len());
+            }
             TRUE
         }
         Err(error) => {
@@ -512,6 +599,35 @@ pub unsafe extern "win64" fn GetImageConfigInformation(image: LPVOID, output: LP
             FALSE
         }
     }
+}
+
+unsafe fn set_config(image: LPVOID, input: LPCVOID) -> Result<()> {
+    let registry = images().lock().unwrap();
+    let view = registry
+        .views
+        .get(&(image as usize))
+        .ok_or(err::ERROR_INVALID_PARAMETER)?;
+    disk::buffer(input, 4, false)?;
+    if view.snapshot.is_none() {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    let at = view.header.config_start.ok_or(err::ERROR_NOT_FOUND)?;
+    let existing = view.header.config.as_ref().map_err(|&error| error)?;
+    // A replacement must fit the existing, versioned PE32+ directory. Do
+    // not change directory sizes or repurpose unrelated section bytes.
+    let size = input.cast::<u32>().read_unaligned() as usize;
+    if size != existing.len() {
+        return Err(err::ERROR_BAD_LENGTH);
+    }
+    disk::buffer(input, size, false)?;
+    let dst = (view.base + at) as *mut u8;
+    disk::buffer(dst, size, true)?;
+    std::ptr::copy(input.cast::<u8>(), dst, size);
+    Ok(())
+}
+
+pub unsafe extern "win64" fn SetImageConfigInformation(image: LPVOID, input: LPCVOID) -> BOOL {
+    disk::finish(set_config(image, input))
 }
 
 #[cfg(test)]
@@ -673,10 +789,12 @@ mod tests {
             let output = storage.as_mut_ptr().add(1).cast();
             let name = c"Sample".as_ptr().cast();
             let dirs = c"Q:\\NotHere;Q:\\ImageViews".as_ptr().cast();
-            assert_eq!(MapAndLoad(name, dirs, output, FALSE, FALSE), FALSE);
-            assert_eq!(teb::last_error(), err::ERROR_NOT_SUPPORTED);
-            assert_eq!(storage, [0xa5; 90]);
             assert_eq!(MapAndLoad(name, dirs, output, FALSE, TRUE), TRUE);
+            assert_eq!(
+                SetImageConfigInformation(output, config.as_ptr().cast()),
+                FALSE
+            );
+            assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
             let record = output.cast::<Loaded>().read_unaligned();
             assert_eq!(record.links, [output as usize + 64; 2]);
             assert_eq!(record.file_size, 0x600);
@@ -731,6 +849,67 @@ mod tests {
             assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
         }
         assert_eq!(std::fs::read(file_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn writable_view_updates_existing_config_on_unload_and_checks_snapshot() {
+        let temp = Fixture::new();
+        let disk = temp.dir.join("record.dll");
+        let name = c"Q:\\ImageViews\\record.dll".as_ptr().cast();
+        let mut data = image(true);
+        std::fs::write(&disk, &data).unwrap();
+        let mut raw = [0xccu8; 90];
+        let mut config = [0xadu8; 98];
+        unsafe {
+            let out = raw.as_mut_ptr().add(1).cast();
+            let cfg = config.as_mut_ptr().add(1).cast();
+            assert_eq!(MapAndLoad(name, null(), out, TRUE, FALSE), TRUE);
+            let record = out.cast::<Loaded>().read_unaligned();
+            assert_eq!(record.read_only, 0);
+            assert_eq!(
+                memory::query(record.base).unwrap().protect,
+                memory::PAGE_READWRITE
+            );
+            assert_eq!(GetImageConfigInformation(out, cfg), TRUE);
+            put(&mut config, 1, 0x80);
+            assert_eq!(SetImageConfigInformation(out, cfg), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_BAD_LENGTH);
+            assert_eq!(GetImageConfigInformation(out, cfg), TRUE);
+            assert_eq!(le_u32(&config, 1), Some(0x60));
+            put(&mut config, 5, 0x8765_4321);
+            assert_eq!(SetImageConfigInformation(out, cfg), TRUE);
+            config.fill(0xad);
+            assert_eq!(GetImageConfigInformation(out, cfg), TRUE);
+            assert_eq!(le_u32(&config, 5), Some(0x8765_4321));
+            assert_eq!((config[0], config[97]), (0xad, 0xad));
+            assert_eq!(std::fs::read(&disk).unwrap(), data);
+            assert_eq!(UnMapAndLoad(out), TRUE);
+            assert_eq!(SetImageConfigInformation(out, cfg), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            put(&mut data, 0x414, 0x8765_4321);
+            disk::checksum(&mut data, NT).unwrap();
+            assert_eq!(std::fs::read(&disk).unwrap(), data);
+
+            assert_eq!(MapAndLoad(name, null(), out, TRUE, FALSE), TRUE);
+            put(&mut config, 5, 0x1111_2222);
+            assert_eq!(SetImageConfigInformation(out, cfg), TRUE);
+            data[0x300] = 0x55;
+            std::fs::write(&disk, &data).unwrap();
+            assert_eq!(UnMapAndLoad(out), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_SHARING_VIOLATION);
+            assert_eq!(std::fs::read(&disk).unwrap(), data);
+
+            let security = OPTIONAL + 112 + 4 * 8;
+            put(&mut data, security, 0x600);
+            put(&mut data, security + 4, 8);
+            data.extend_from_slice(&[8, 0, 0, 0, 0, 2, 2, 0]);
+            std::fs::write(&disk, &data).unwrap();
+            raw.fill(0xcc);
+            assert_eq!(MapAndLoad(name, null(), out, TRUE, FALSE), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            assert_eq!(raw, [0xcc; 90]);
+            assert_eq!(std::fs::read(&disk).unwrap(), data);
+        }
     }
 
     #[test]
@@ -837,5 +1016,6 @@ mod tests {
         check!(ImageUnload, BOOL, LPVOID);
         check!(GetImageUnusedHeaderBytes, u32, LPVOID, *mut u32);
         check!(GetImageConfigInformation, BOOL, LPVOID, LPVOID);
+        check!(SetImageConfigInformation, BOOL, LPVOID, LPCVOID);
     }
 }

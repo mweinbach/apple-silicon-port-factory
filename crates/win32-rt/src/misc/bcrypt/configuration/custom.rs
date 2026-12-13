@@ -24,7 +24,7 @@ const STATUS_OBJECT_NAME_COLLISION: i32 = 0xc000_0035u32 as i32;
 // This runtime's in-memory catalog has a bounded metadata budget. Include the
 // fixed headers in the charge so that many empty values cannot bypass it.
 const CATALOG_LIMIT: usize = 16 * 1024 * 1024;
-const CLASS_COUNT: usize = (BCRYPT_RNG_INTERFACE - BCRYPT_CIPHER_INTERFACE + 1) as usize;
+const CLASS_COUNT: usize = (BCRYPT_KEY_DERIVATION_INTERFACE - BCRYPT_CIPHER_INTERFACE + 1) as usize;
 type ResultStatus<T> = Result<T, i32>;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -74,7 +74,7 @@ pub(super) struct Profile {
 
 fn class_index(interface: u32) -> ResultStatus<usize> {
     match interface {
-        BCRYPT_CIPHER_INTERFACE..=BCRYPT_RNG_INTERFACE => {
+        BCRYPT_CIPHER_INTERFACE..=BCRYPT_KEY_DERIVATION_INTERFACE => {
             Ok((interface - BCRYPT_CIPHER_INTERFACE) as usize)
         }
         NCRYPT_KEY_STORAGE_INTERFACE | NCRYPT_SCHANNEL_INTERFACE => Err(STATUS_NOT_SUPPORTED),
@@ -198,6 +198,10 @@ static CATALOG: Mutex<Catalog> = Mutex::new(Catalog {
     bytes: 0,
     notifications: Vec::new(),
 });
+
+pub(super) fn registration_changed() {
+    defer_lock(&CATALOG).changed();
+}
 
 pub(super) fn snapshots() -> Vec<Arc<Profile>> {
     defer_lock(&CATALOG).contexts.clone()

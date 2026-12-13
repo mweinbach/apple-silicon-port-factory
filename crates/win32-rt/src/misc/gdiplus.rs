@@ -411,8 +411,12 @@ pub use abort::{GdipGraphicsSetAbort, GdipImageSetAbort};
 // @exports GdipGraphicsSetAbort GdipImageSetAbort
 
 mod metafile;
-pub(crate) use metafile::validated_wmf_len;
+pub(crate) use metafile::{validated_wmf_len, win_metafile_to_emf};
+// @exports GdipEmfToWmfBits
+// @exports GdipCreateMetafileFromEmf GdipGetHemfFromMetafile GdipGetMetafileHeaderFromEmf
 pub use metafile::{
+    GdipEmfToWmfBits,
+    GdipCreateMetafileFromEmf, GdipGetHemfFromMetafile, GdipGetMetafileHeaderFromEmf,
     GdipCreateMetafileFromFile, GdipCreateMetafileFromStream, GdipCreateMetafileFromWmf,
     GdipCreateMetafileFromWmfFile, GdipGetMetafileDownLevelRasterizationLimit,
     GdipGetMetafileHeaderFromFile, GdipGetMetafileHeaderFromMetafile,
@@ -995,6 +999,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (99, "GdipCreateMatrix3"),
     (100, "GdipCreateMatrix3I"),
     (101, "GdipCreateMatrix"),
+    (102, "GdipCreateMetafileFromEmf"),
     (103, "GdipCreateMetafileFromFile"),
     (104, "GdipCreateMetafileFromStream"),
     (105, "GdipCreateMetafileFromWmf"),
@@ -1083,6 +1088,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (188, "GdipDrawRectangles"),
     (189, "GdipDrawRectanglesI"),
     (190, "GdipDrawString"),
+    (191, "GdipEmfToWmfBits"),
     (192, "GdipEndContainer"),
     (193, "GdipEnumerateMetafileDestPoint"),
     (194, "GdipEnumerateMetafileDestPointI"),
@@ -1157,6 +1163,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (263, "GdipGetHatchBackgroundColor"),
     (264, "GdipGetHatchForegroundColor"),
     (265, "GdipGetHatchStyle"),
+    (266, "GdipGetHemfFromMetafile"),
     (267, "GdipGetImageAttributesAdjustedPalette"),
     (268, "GdipGetImageBounds"),
     (269, "GdipGetImageDecoders"),
@@ -1192,6 +1199,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (299, "GdipGetLogFontW"),
     (300, "GdipGetMatrixElements"),
     (301, "GdipGetMetafileDownLevelRasterizationLimit"),
+    (302, "GdipGetMetafileHeaderFromEmf"),
     (303, "GdipGetMetafileHeaderFromFile"),
     (304, "GdipGetMetafileHeaderFromMetafile"),
     (305, "GdipGetMetafileHeaderFromStream"),
@@ -1208,6 +1216,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (316, "GdipGetPathGradientCenterPointI"),
     (317, "GdipGetPathGradientFocusScales"),
     (318, "GdipGetPathGradientGammaCorrection"),
+    (319, "GdipGetPathGradientPath"),
     (320, "GdipGetPathGradientPointCount"),
     (321, "GdipGetPathGradientPresetBlend"),
     (322, "GdipGetPathGradientPresetBlendCount"),
@@ -1391,6 +1400,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (500, "GdipSetCustomLineCapStrokeJoin"),
     (501, "GdipSetCustomLineCapWidthScale"),
     (502, "GdipSetEmpty"),
+    (503, "GdipSetImageAttributesCachedBackground"),
     (504, "GdipSetImageAttributesColorKeys"),
     (505, "GdipSetImageAttributesColorMatrix"),
     (506, "GdipSetImageAttributesGamma"),
@@ -1424,6 +1434,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (534, "GdipSetPathGradientFocusScales"),
     (535, "GdipSetPathGradientGammaCorrection"),
     (536, "GdipSetPathGradientLinearBlend"),
+    (537, "GdipSetPathGradientPath"),
     (538, "GdipSetPathGradientPresetBlend"),
     (539, "GdipSetPathGradientSigmaBlend"),
     (540, "GdipSetPathGradientSurroundColorsWithCount"),
@@ -1517,6 +1528,36 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (628, "GdipConvertToEmfPlusToFile"),
     (629, "GdipConvertToEmfPlusToStream"),
 ];
+
+// Both GraphicsPath methods are reserved in GDI+ 1.0. In particular,
+// dlls/gdiplus/tests/brush.c test_pathgradientpath in Wine 12 checks for
+// NotImplemented even with a null argument. No caller-owned object may be
+// read or mutated. See Microsoft Learn, PathGradientBrush Functions.
+pub unsafe extern "win64" fn GdipGetPathGradientPath(
+    _gradient: *mut c_void,
+    _path: *mut c_void,
+) -> GpStatus {
+    log::warn!("GdipGetPathGradientPath: reserved GDI+ path accessor");
+    STATUS_NOT_IMPLEMENTED
+}
+
+pub unsafe extern "win64" fn GdipSetPathGradientPath(
+    _gradient: *mut c_void,
+    _path: *const c_void,
+) -> GpStatus {
+    log::warn!("GdipSetPathGradientPath: reserved GDI+ path accessor");
+    STATUS_NOT_IMPLEMENTED
+}
+
+// Wine 12 dlls/gdiplus/imageattributes.c. The image renderer has no
+// destination background cache, even when an attributes object is valid.
+pub unsafe extern "win64" fn GdipSetImageAttributesCachedBackground(
+    _attributes: *mut c_void,
+    _enable: BOOL,
+) -> GpStatus {
+    log::warn!("GdipSetImageAttributesCachedBackground: no destination background cache");
+    STATUS_NOT_IMPLEMENTED
+}
 
 // ============================================================================
 // GDI+ Status Codes & Geometry/Imaging ABI Types (gdiplustypes.h / gdiplusimaging.h)
@@ -7509,6 +7550,35 @@ mod tests {
             assert_eq!(GdipDeleteBrush(brush), STATUS_OK);
             assert_eq!(GdipDeleteGraphics(g), STATUS_OK);
             assert_eq!(GdipDisposeImage(bitmap), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn reserved_path_and_cached_background_calls_leave_live_objects_untouched() {
+        unsafe {
+            let startup = [1usize, 0, 0];
+            let mut token = 0;
+            let null = std::ptr::null_mut();
+            assert_eq!(GdiplusStartup(&mut token, startup.as_ptr().cast(), null), STATUS_OK);
+            let (mut gradient, mut path, mut attributes) = (null, null, null);
+            let points = [GpPoint { x: 1, y: 2 }, GpPoint { x: 3, y: 4 }];
+            assert_eq!(GdipCreatePathGradientI(points.as_ptr(), 2, 4, &mut gradient), STATUS_OK);
+            assert_eq!(GdipCreatePath(1, &mut path), STATUS_OK);
+            assert_eq!(GdipCreateImageAttributes(&mut attributes), STATUS_OK);
+            assert_eq!(GdipGetPathGradientPath(null, path), STATUS_NOT_IMPLEMENTED);
+            assert_eq!(GdipGetPathGradientPath(gradient, null), STATUS_NOT_IMPLEMENTED);
+            assert_eq!(GdipGetPathGradientPath(gradient, path), STATUS_NOT_IMPLEMENTED);
+            assert_eq!(GdipSetPathGradientPath(gradient, path), STATUS_NOT_IMPLEMENTED);
+            assert_eq!(GdipSetImageAttributesCachedBackground(attributes, 1), STATUS_NOT_IMPLEMENTED);
+            let mut count = -1;
+            assert_eq!(GdipGetPointCount(path, &mut count), STATUS_OK);
+            assert_eq!(count, 0);
+            assert_eq!(GdipGetPathGradientPointCount(gradient, &mut count), STATUS_OK);
+            assert_eq!(count, 2);
+            assert_eq!(GdipDisposeImageAttributes(attributes), STATUS_OK);
+            assert_eq!(GdipDeletePath(path), STATUS_OK);
+            assert_eq!(GdipDeleteBrush(gradient), STATUS_OK);
             GdiplusShutdown(token);
         }
     }

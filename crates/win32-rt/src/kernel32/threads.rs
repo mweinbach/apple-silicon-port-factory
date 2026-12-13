@@ -14,6 +14,32 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+mod extended;
+// @exports CreateRemoteThreadEx QueueUserAPC2 GetThreadSelectorEntry Wow64GetThreadSelectorEntry
+pub use extended::{
+    CreateRemoteThreadEx, QueueUserAPC2, GetThreadSelectorEntry, Wow64GetThreadSelectorEntry,
+};
+
+mod ums;
+// @exports CreateUmsThreadContext DeleteUmsThreadContext QueryUmsThreadInformation
+// @exports SetUmsThreadInformation CreateUmsCompletionList DeleteUmsCompletionList
+// @exports GetUmsCompletionListEvent DequeueUmsCompletionListItems GetNextUmsListItem
+// @exports GetCurrentUmsThread EnterUmsSchedulingMode ExecuteUmsThread UmsThreadYield
+pub use ums::{
+    CreateUmsThreadContext, DeleteUmsThreadContext, QueryUmsThreadInformation,
+    SetUmsThreadInformation, CreateUmsCompletionList, DeleteUmsCompletionList,
+    GetUmsCompletionListEvent, DequeueUmsCompletionListItems, GetNextUmsListItem,
+    GetCurrentUmsThread, EnterUmsSchedulingMode, ExecuteUmsThread, UmsThreadYield,
+};
+
+mod native_machine;
+// @exports Wow64SetThreadContext Wow64DisableWow64FsRedirection Wow64EnableWow64FsRedirection
+// @exports Wow64RevertWow64FsRedirection
+pub use native_machine::{
+    Wow64SetThreadContext, Wow64DisableWow64FsRedirection, Wow64EnableWow64FsRedirection,
+    Wow64RevertWow64FsRedirection,
+};
+
 fn set_err(e: u32) {
     teb::set_last_error(e);
 }
@@ -1741,7 +1767,13 @@ pub(crate) unsafe fn duplicate_object_inner(
         } else {
             handle_flags
         };
+        let grant = crate::ntdll::user_process::duplicate_grant(
+            src, &*obj, access, options & DUPLICATE_SAME_ACCESS != 0,
+        )?;
         let duplicate = handles::insert_with_flags(obj, flags);
+        if let Some(mask) = grant {
+            crate::ntdll::user_process::record_handle_access(duplicate, mask);
+        }
         if memory::write_guest_io_bytes(out.cast(), &(duplicate as usize).to_le_bytes()).is_err() {
             // A protected source can propagate its flags to the new slot.
             // Only the unpublished slot loses protection on rollback.

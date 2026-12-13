@@ -624,6 +624,18 @@ pub unsafe extern "win64" fn LsaLookupSids(
         .unwrap_or_else(|status| status)
 }
 
+#[path = "policy_state.rs"]
+mod state;
+pub use self::state::{
+    LsaAddAccountRights, LsaCreateTrustedDomainEx, LsaDeleteTrustedDomain,
+    LsaEnumerateAccountRights, LsaEnumerateAccounts, LsaEnumerateAccountsWithUserRight,
+    LsaEnumerateTrustedDomains, LsaEnumerateTrustedDomainsEx, LsaGetUserName,
+    LsaOpenTrustedDomainByName, LsaQueryInformationPolicy, LsaQueryTrustedDomainInfo,
+    LsaQueryTrustedDomainInfoByName, LsaRegisterPolicyChangeNotification, LsaRemoveAccountRights,
+    LsaRetrievePrivateData, LsaSetInformationPolicy, LsaSetSecret, LsaSetTrustedDomainInfoByName,
+    LsaSetTrustedDomainInformation, LsaStorePrivateData, LsaUnregisterPolicyChangeNotification,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -151,22 +151,26 @@ enum DevEntry {
         dualsense_slot: u32,
     },
     Display(DisplayAdapterInfo),
+    // A root-enumerated record can publish multiple inactive interfaces.
+    Guest(Arc<cfgmgr::local::Node>, Option<Arc<cfgmgr::local::Interface>>),
 }
 
 impl DevEntry {
-    fn class_guid(&self) -> &'static [u8; 16] {
+    fn class_guid(&self) -> &[u8; 16] {
         match self {
             DevEntry::Root => &[0; 16],
+            DevEntry::Guest(node, _) => &node.class,
             DevEntry::Hid { .. } => &GUID_HIDCLASS,
             DevEntry::Display(_) => &GUID_DEVCLASS_DISPLAY,
         }
     }
 
-    fn interface_guid(&self) -> Option<&'static [u8; 16]> {
+    fn interface_guid(&self) -> Option<&[u8; 16]> {
         match self {
             DevEntry::Root => None,
             DevEntry::Hid { .. } => Some(&GUID_DEVINTERFACE_HID),
             DevEntry::Display(_) => Some(&GUID_DEVINTERFACE_DISPLAY_ADAPTER),
+            DevEntry::Guest(_, endpoint) => endpoint.as_ref().map(|e| &e.class),
         }
     }
 
@@ -175,12 +179,14 @@ impl DevEntry {
             DevEntry::Root => false,
             DevEntry::Hid { dev, .. } => dev.connected(),
             DevEntry::Display(_) => true,
+            DevEntry::Guest(node, link) => link.as_ref().is_some_and(|i| node.active(i)),
         }
     }
 
     fn dev_inst(&self) -> u32 {
         match self {
             DevEntry::Root => cfgmgr::ROOT_DEVINST,
+            DevEntry::Guest(node, _) => node.inst,
             DevEntry::Hid { dev, .. } => dev.inst,
             DevEntry::Display(_) => DISPLAY_DEVINST,
         }
@@ -191,12 +197,14 @@ impl DevEntry {
             DevEntry::Root => None,
             DevEntry::Hid { dev, .. } => Some(&dev.path),
             DevEntry::Display(d) => Some(&d.interface_path),
+            DevEntry::Guest(_, endpoint) => endpoint.as_ref().map(|e| e.path.as_str()),
         }
     }
 
     fn instance_id(&self) -> String {
         match self {
             DevEntry::Root => cfgmgr::ROOT_ID.to_owned(),
+            DevEntry::Guest(node, _) => node.id.clone(),
             DevEntry::Hid { dev, hid_index, .. } => hid_instance_id(dev, *hid_index),
             DevEntry::Display(d) => d.instance_id.clone(),
         }
@@ -251,6 +259,7 @@ fn hid_container_guid(d: &Device, dualsense_slot: u32) -> GUID {
 fn device_container_guid(entry: &DevEntry) -> Option<GUID> {
     match entry {
         DevEntry::Root => None,
+        DevEntry::Guest(node, _) => node.container(),
         DevEntry::Hid { dev, dualsense_slot, .. } => Some(hid_container_guid(dev, *dualsense_slot)),
         DevEntry::Display(_) => Some(INTERNAL_CONTAINER_GUID),
     }
@@ -268,6 +277,13 @@ unsafe fn read_guid(p: *const u8) -> Option<[u8; 16]> {
     std::ptr::copy_nonoverlapping(p, g.as_mut_ptr(), 16);
     Some(g)
 }
+
+pub use devices::{
+    SetupDiCreateDeviceInfoA, SetupDiCreateDeviceInfoW, SetupDiRegisterDeviceInfo,
+    SetupDiRemoveDevice, SetupDiRemoveDeviceInterface, SetupDiGetDeviceInterfaceAlias,
+};
+// @exports SetupDiCreateDeviceInfoA SetupDiCreateDeviceInfoW SetupDiRegisterDeviceInfo
+// @exports SetupDiRemoveDevice SetupDiRemoveDeviceInterface SetupDiGetDeviceInterfaceAlias
 
 mod devices;
 pub use devices::{
@@ -335,6 +351,7 @@ fn property(entry: &DevEntry, prop: u32) -> Option<(u32, Vec<String>)> {
     let sz = |s: String| Some((REG_SZ, vec![s]));
     match entry {
         DevEntry::Root => None,
+        DevEntry::Guest(node, _) => node.property(prop),
         DevEntry::Hid { dev: d, .. } => {
             let x = &d.desc;
             match prop {
@@ -421,6 +438,17 @@ pub unsafe extern "win64" fn SetupDiGetDeviceInterfacePropertyW(
     cfgmgr::setup_property(set, iface, prop_key, prop_type, buf, size, required, flags, true)
 }
 
+pub use inf::store::{
+    DriverStoreAddDriverPackageA, DriverStoreAddDriverPackageW,
+    DriverStoreDeleteDriverPackageA, DriverStoreDeleteDriverPackageW,
+    SetupCopyOEMInfA, SetupCopyOEMInfW,
+    SetupUninstallOEMInfA, SetupUninstallOEMInfW,
+};
+// @exports DriverStoreAddDriverPackageA DriverStoreAddDriverPackageW
+// @exports DriverStoreDeleteDriverPackageA DriverStoreDeleteDriverPackageW
+// @exports SetupCopyOEMInfA SetupCopyOEMInfW
+// @exports SetupUninstallOEMInfA SetupUninstallOEMInfW
+
 pub use inf::store::{DriverStoreFindDriverPackageA, DriverStoreFindDriverPackageW};
 // @exports DriverStoreFindDriverPackageA DriverStoreFindDriverPackageW
 
@@ -446,10 +474,131 @@ pub use drivers::*;
 // @exports SetupDiGetDriverInstallParamsA SetupDiGetDriverInstallParamsW
 // @exports SetupDiSetDriverInstallParamsA SetupDiSetDriverInstallParamsW
 
+pub use cfgmgr::{
+    CM_Set_Class_Registry_PropertyA, CM_Set_Class_Registry_PropertyW,
+    CM_Delete_Class_Key, CM_Delete_Class_Key_Ex,
+};
+// @exports CM_Set_Class_Registry_PropertyA CM_Set_Class_Registry_PropertyW
+// @exports CM_Delete_Class_Key CM_Delete_Class_Key_Ex
+
+pub use cfgmgr::{
+    CM_Get_Hardware_Profile_InfoA, CM_Get_Hardware_Profile_Info_ExA,
+    CM_Get_Hardware_Profile_InfoW, CM_Get_Hardware_Profile_Info_ExW,
+    CM_Set_HW_Prof_FlagsA, CM_Set_HW_Prof_Flags_ExA, CM_Set_HW_Prof_FlagsW, CM_Set_HW_Prof_Flags_ExW,
+    CM_Set_HW_Prof, CM_Set_HW_Prof_Ex, CM_Request_Eject_PC, CM_Request_Eject_PC_Ex,
+};
+// @exports CM_Get_Hardware_Profile_InfoA CM_Get_Hardware_Profile_Info_ExA
+// @exports CM_Get_Hardware_Profile_InfoW CM_Get_Hardware_Profile_Info_ExW
+// @exports CM_Set_HW_Prof_FlagsA CM_Set_HW_Prof_Flags_ExA CM_Set_HW_Prof_FlagsW CM_Set_HW_Prof_Flags_ExW
+// @exports CM_Set_HW_Prof CM_Set_HW_Prof_Ex CM_Request_Eject_PC CM_Request_Eject_PC_Ex
+
+pub use cfgmgr::{
+    CMP_WaitNoPendingInstallEvents, CM_Create_DevNodeA, CM_Create_DevNodeW,
+    CM_Create_DevNode_ExA, CM_Create_DevNode_ExW,
+    CM_Get_Device_Interface_AliasA, CM_Get_Device_Interface_AliasW,
+    CM_Get_Device_Interface_Alias_ExA, CM_Get_Device_Interface_Alias_ExW,
+    CM_Register_Device_InterfaceA, CM_Register_Device_InterfaceW,
+    CM_Register_Device_Interface_ExA, CM_Register_Device_Interface_ExW,
+    CM_Unregister_Device_InterfaceA, CM_Unregister_Device_InterfaceW,
+    CM_Unregister_Device_Interface_ExA, CM_Unregister_Device_Interface_ExW,
+    CM_Reenumerate_DevNode, CM_Reenumerate_DevNode_Ex,
+    CM_Request_Device_EjectA, CM_Request_Device_EjectW, CM_Request_Device_Eject_ExA, CM_Request_Device_Eject_ExW,
+    CM_Get_Global_State, CM_Get_Global_State_Ex,
+    CM_Query_And_Remove_SubTreeA, CM_Query_And_Remove_SubTreeW,
+    CM_Query_And_Remove_SubTree_ExA, CM_Query_And_Remove_SubTree_ExW,
+    CM_Query_Remove_SubTree, CM_Query_Remove_SubTree_Ex, CM_Remove_SubTree, CM_Remove_SubTree_Ex,
+    CM_Uninstall_DevNode, CM_Uninstall_DevNode_Ex, CM_Move_DevNode, CM_Move_DevNode_Ex,
+    CM_Disable_DevNode, CM_Disable_DevNode_Ex, CM_Enable_DevNode, CM_Enable_DevNode_Ex,
+    CM_Set_DevNode_Problem, CM_Set_DevNode_Problem_Ex, CM_Setup_DevNode, CM_Setup_DevNode_Ex,
+    CM_Register_Device_Driver, CM_Register_Device_Driver_Ex,
+    CM_Add_IDA, CM_Add_IDW, CM_Add_ID_ExA, CM_Add_ID_ExW,
+};
+// @exports CMP_WaitNoPendingInstallEvents CM_Create_DevNodeA CM_Create_DevNodeW
+// @exports CM_Create_DevNode_ExA CM_Create_DevNode_ExW
+// @exports CM_Get_Device_Interface_AliasA CM_Get_Device_Interface_AliasW
+// @exports CM_Get_Device_Interface_Alias_ExA CM_Get_Device_Interface_Alias_ExW
+// @exports CM_Register_Device_InterfaceA CM_Register_Device_InterfaceW
+// @exports CM_Register_Device_Interface_ExA CM_Register_Device_Interface_ExW
+// @exports CM_Unregister_Device_InterfaceA CM_Unregister_Device_InterfaceW
+// @exports CM_Unregister_Device_Interface_ExA CM_Unregister_Device_Interface_ExW
+// @exports CM_Reenumerate_DevNode CM_Reenumerate_DevNode_Ex
+// @exports CM_Request_Device_EjectA CM_Request_Device_EjectW CM_Request_Device_Eject_ExA CM_Request_Device_Eject_ExW
+// @exports CM_Get_Global_State CM_Get_Global_State_Ex
+// @exports CM_Query_And_Remove_SubTreeA CM_Query_And_Remove_SubTreeW
+// @exports CM_Query_And_Remove_SubTree_ExA CM_Query_And_Remove_SubTree_ExW
+// @exports CM_Query_Remove_SubTree CM_Query_Remove_SubTree_Ex CM_Remove_SubTree CM_Remove_SubTree_Ex
+// @exports CM_Uninstall_DevNode CM_Uninstall_DevNode_Ex CM_Move_DevNode CM_Move_DevNode_Ex
+// @exports CM_Disable_DevNode CM_Disable_DevNode_Ex CM_Enable_DevNode CM_Enable_DevNode_Ex
+// @exports CM_Set_DevNode_Problem CM_Set_DevNode_Problem_Ex CM_Setup_DevNode CM_Setup_DevNode_Ex
+// @exports CM_Register_Device_Driver CM_Register_Device_Driver_Ex
+// @exports CM_Add_IDA CM_Add_IDW CM_Add_ID_ExA CM_Add_ID_ExW
+
+pub use drivers::{
+    SetupDiInstallClassA, SetupDiInstallClassW, SetupDiInstallClassExA, SetupDiInstallClassExW,
+    SetupDiInstallDevice, SetupDiInstallDeviceInterfaces,
+    SetupDiInstallDriverFiles, SetupDiRegisterCoDeviceInstallers,
+};
+// @exports SetupDiInstallClassA SetupDiInstallClassW SetupDiInstallClassExA SetupDiInstallClassExW
+// @exports SetupDiInstallDevice SetupDiInstallDeviceInterfaces
+// @exports SetupDiInstallDriverFiles SetupDiRegisterCoDeviceInstallers
+
+pub use cfgmgr::{
+    CM_Create_Range_List, CM_Free_Range_List, CM_Dup_Range_List,
+    CM_Add_Range, CM_Delete_Range, CM_Test_Range_Available, CM_Find_Range, CM_First_Range, CM_Next_Range,
+    CM_Intersect_Range_List, CM_Merge_Range_List, CM_Invert_Range_List,
+};
+// @exports CM_Create_Range_List CM_Free_Range_List CM_Dup_Range_List
+// @exports CM_Add_Range CM_Delete_Range CM_Test_Range_Available CM_Find_Range CM_First_Range CM_Next_Range
+// @exports CM_Intersect_Range_List CM_Merge_Range_List CM_Invert_Range_List
+
+pub use cfgmgr::{
+    CM_Add_Empty_Log_Conf, CM_Add_Empty_Log_Conf_Ex,
+    CM_Free_Log_Conf, CM_Free_Log_Conf_Ex,
+    CM_Add_Res_Des, CM_Add_Res_Des_Ex,
+    CM_Modify_Res_Des, CM_Modify_Res_Des_Ex,
+    CM_Free_Res_Des, CM_Free_Res_Des_Ex,
+    CM_Get_First_Log_Conf, CM_Get_First_Log_Conf_Ex,
+    CM_Get_Next_Log_Conf, CM_Get_Next_Log_Conf_Ex,
+    CM_Get_Log_Conf_Priority, CM_Get_Log_Conf_Priority_Ex,
+    CM_Get_Next_Res_Des, CM_Get_Next_Res_Des_Ex,
+    CM_Get_Res_Des_Data, CM_Get_Res_Des_Data_Ex,
+    CM_Get_Res_Des_Data_Size, CM_Get_Res_Des_Data_Size_Ex,
+    CM_Detect_Resource_Conflict, CM_Detect_Resource_Conflict_Ex,
+    CM_Query_Arbitrator_Free_Data, CM_Query_Arbitrator_Free_Data_Ex,
+    CM_Query_Arbitrator_Free_Size, CM_Query_Arbitrator_Free_Size_Ex,
+    CM_Free_Log_Conf_Handle, CM_Free_Res_Des_Handle,
+    CM_Query_Resource_Conflict_List, CM_Free_Resource_Conflict_Handle, CM_Get_Resource_Conflict_Count,
+    CM_Get_Resource_Conflict_DetailsA, CM_Get_Resource_Conflict_DetailsW,
+};
+// @exports CM_Add_Empty_Log_Conf CM_Add_Empty_Log_Conf_Ex
+// @exports CM_Free_Log_Conf CM_Free_Log_Conf_Ex
+// @exports CM_Add_Res_Des CM_Add_Res_Des_Ex
+// @exports CM_Modify_Res_Des CM_Modify_Res_Des_Ex
+// @exports CM_Free_Res_Des CM_Free_Res_Des_Ex
+// @exports CM_Get_First_Log_Conf CM_Get_First_Log_Conf_Ex
+// @exports CM_Get_Next_Log_Conf CM_Get_Next_Log_Conf_Ex
+// @exports CM_Get_Log_Conf_Priority CM_Get_Log_Conf_Priority_Ex
+// @exports CM_Get_Next_Res_Des CM_Get_Next_Res_Des_Ex
+// @exports CM_Get_Res_Des_Data CM_Get_Res_Des_Data_Ex
+// @exports CM_Get_Res_Des_Data_Size CM_Get_Res_Des_Data_Size_Ex
+// @exports CM_Detect_Resource_Conflict CM_Detect_Resource_Conflict_Ex
+// @exports CM_Query_Arbitrator_Free_Data CM_Query_Arbitrator_Free_Data_Ex
+// @exports CM_Query_Arbitrator_Free_Size CM_Query_Arbitrator_Free_Size_Ex
+// @exports CM_Free_Log_Conf_Handle CM_Free_Res_Des_Handle
+// @exports CM_Query_Resource_Conflict_List CM_Free_Resource_Conflict_Handle CM_Get_Resource_Conflict_Count
+// @exports CM_Get_Resource_Conflict_DetailsA CM_Get_Resource_Conflict_DetailsW
+
+pub use cfgmgr::{
+    SwDeviceCreate, SwDeviceClose, SwDeviceGetLifetime, SwDeviceSetLifetime,
+    SwDeviceInterfaceRegister, SwDeviceInterfaceSetState, SwDevicePropertySet, SwDeviceInterfacePropertySet, SwMemFree,
+};
+// @exports SwDeviceCreate SwDeviceClose SwDeviceGetLifetime SwDeviceSetLifetime
+// @exports SwDeviceInterfaceRegister SwDeviceInterfaceSetState SwDevicePropertySet SwDeviceInterfacePropertySet SwMemFree
+
 mod cfgmgr;
 pub(crate) use cfgmgr::notify_hid_change;
 pub use cfgmgr::{
-    SetupDiGetClassBitmapIndex, SetupDiLoadClassIcon, SetupDiGetClassImageList,
+    SetupDiDrawMiniIcon, SetupDiGetClassBitmapIndex, SetupDiLoadClassIcon, SetupDiGetClassImageList,
     SetupDiGetClassImageListExA, SetupDiGetClassImageListExW,
     SetupDiGetClassImageIndex, SetupDiDestroyClassImageList,
     DevCreateObjectQuery, DevCreateObjectQueryEx, DevCloseObjectQuery,
@@ -575,7 +724,7 @@ pub use cfgmgr::{
 // @exports CM_Connect_MachineA CM_Connect_MachineW CM_Disconnect_Machine
 // @exports CM_Get_Class_PropertyW CM_Get_Class_Property_ExW
 // @exports CM_Get_Class_Property_Keys CM_Get_Class_Property_Keys_Ex
-// @exports SetupDiGetClassBitmapIndex SetupDiLoadClassIcon SetupDiGetClassImageList
+// @exports SetupDiDrawMiniIcon SetupDiGetClassBitmapIndex SetupDiLoadClassIcon SetupDiGetClassImageList
 // @exports SetupDiGetClassImageListExA SetupDiGetClassImageListExW
 // @exports SetupDiGetClassImageIndex SetupDiDestroyClassImageList
 // @exports SetupDiGetClassDescriptionA SetupDiGetClassDescriptionW
@@ -620,6 +769,17 @@ pub use cfgmgr::{
 // @exports SetupDiClassGuidsFromNameExA SetupDiClassGuidsFromNameExW
 // @exports SetupDiBuildClassInfoListExA SetupDiBuildClassInfoListExW
 
+mod security;
+pub use security::*;
+// @exports RetreiveFileSecurity StampFileSecurity TakeOwnershipOfFile
+// @exports InstallCatalog pSetupInstallCatalog
+
+mod support;
+pub use support::*;
+// @exports AssertFail DelayedMove DoesUserHavePrivilege EnablePrivilege IsUserAdmin pSetupIsUserAdmin
+// @exports pSetupGetGlobalFlags pSetupSetGlobalFlags RegistryDelnode
+// @exports SetupOpenLog SetupCloseLog SetupLogErrorA SetupLogErrorW
+
 mod strings;
 pub use strings::*;
 // @exports StringTableInitialize StringTableInitializeEx StringTableDuplicate StringTableDestroy
@@ -655,6 +815,9 @@ pub use read_only::*;
 mod queue;
 pub use queue::*;
 // @exports SetupOpenFileQueue SetupCloseFileQueue SetupGetFileQueueCount SetupGetFileQueueFlags SetupSetFileQueueFlags
+// @exports SetupInstallFileA SetupInstallFileW SetupInstallFileExA SetupInstallFileExW
+// @exports SetupCopyErrorA SetupCopyErrorW SetupDeleteErrorA SetupDeleteErrorW SetupRenameErrorA SetupRenameErrorW
+// @exports SetupSetFileQueueAlternatePlatformA SetupSetFileQueueAlternatePlatformW SetupPromptReboot
 // @exports pSetupGetQueueFlags pSetupSetQueueFlags
 // @exports SetupQueueCopyA SetupQueueCopyW SetupQueueCopyIndirectA SetupQueueCopyIndirectW
 // @exports SetupQueueDeleteA SetupQueueDeleteW SetupQueueRenameA SetupQueueRenameW
@@ -667,10 +830,13 @@ pub use queue::*;
 // @exports SetupDefaultQueueCallbackA SetupDefaultQueueCallbackW
 // @exports SetupSetPlatformPathOverrideA SetupSetPlatformPathOverrideW SetupSetDirectoryIdExA SetupSetDirectoryIdExW
 
+pub(super) mod staged;
+
 mod compression;
 pub use compression::*;
 // @exports SetupGetFileCompressionInfoA SetupGetFileCompressionInfoW SetupGetFileCompressionInfoExA SetupGetFileCompressionInfoExW
 // @exports SetupIterateCabinetA SetupIterateCabinetW
+// @exports SetupDecompressOrCopyFileA SetupDecompressOrCopyFileW
 
 mod source_list;
 pub use source_list::*;
@@ -680,12 +846,25 @@ pub use source_list::*;
 // @exports SetupPromptForDiskA SetupPromptForDiskW
 
 pub use inf::file_log::{
+    SetupLogFileA, SetupLogFileW, SetupRemoveFileLogEntryA, SetupRemoveFileLogEntryW,
     SetupInitializeFileLogA, SetupInitializeFileLogW, SetupQueryFileLogA, SetupQueryFileLogW,
     SetupTerminateFileLog,
 };
+// @exports SetupLogFileA SetupLogFileW SetupRemoveFileLogEntryA SetupRemoveFileLogEntryW
 // @exports SetupInitializeFileLogA SetupInitializeFileLogW SetupQueryFileLogA SetupQueryFileLogW SetupTerminateFileLog
 
 mod inf;
+pub use inf::actions::{
+    InstallHinfSection, InstallHinfSectionA, InstallHinfSectionW, SetupInstallFromInfSectionA,
+    SetupInstallFromInfSectionW, SetupInstallServicesFromInfSectionA,
+    SetupInstallServicesFromInfSectionExA, SetupInstallServicesFromInfSectionExW,
+    SetupInstallServicesFromInfSectionW,
+};
+// @exports InstallHinfSection InstallHinfSectionA InstallHinfSectionW
+// @exports SetupInstallFromInfSectionA SetupInstallFromInfSectionW
+// @exports SetupInstallServicesFromInfSectionA SetupInstallServicesFromInfSectionW
+// @exports SetupInstallServicesFromInfSectionExA SetupInstallServicesFromInfSectionExW
+
 pub use inf::{
     SetupCloseInfFile, SetupDiGetActualSectionToInstallA, SetupDiGetActualSectionToInstallExA,
     SetupDiGetActualSectionToInstallExW, SetupDiGetActualSectionToInstallW, SetupDiGetINFClassA,
@@ -1251,7 +1430,7 @@ mod tests {
                 assert!(*dualsense_slot >= 1, "second USB DualSense must have nonzero slot");
                 (second.instance_id(), dev.inst, *dualsense_slot, dev.path.clone())
             }
-            DevEntry::Display(_) | DevEntry::Root => unreachable!(),
+            DevEntry::Display(_) | DevEntry::Root | DevEntry::Guest(..) => unreachable!(),
         };
         let expected_cid = dualsense_usb_container_id(expected_slot);
         let expected_cid_bytes = guid_to_bytes(&expected_cid);

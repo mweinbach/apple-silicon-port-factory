@@ -250,6 +250,7 @@ pub unsafe extern "win64" fn WidenPath(hdc: usize) -> BOOL {
     let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
         return FALSE;
     };
+    if !dc.emf_attr(66, &[]) { return FALSE; }
     dc.path = Some(wide);
     TRUE
 }

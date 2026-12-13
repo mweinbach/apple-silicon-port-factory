@@ -79,14 +79,16 @@ impl Drop for Lifetime {
 #[derive(Clone)]
 pub(super) struct Registration {
     pub(super) address: usize,
+    pub(super) asynchronous: bool,
     kind: Kind,
     lifetime: Arc<Lifetime>,
 }
 
 impl Registration {
-    pub(super) fn session(wininet: bool) -> Self {
+    pub(super) fn session(wininet: bool, flags: u32) -> Self {
         Self {
             address: 0,
+            asynchronous: flags & 0x1000_0000 != 0,
             kind: if wininet {
                 Kind::WinInetA
             } else {
@@ -102,6 +104,7 @@ impl Registration {
     pub(super) fn inherit(&self) -> Self {
         Self {
             address: self.address,
+            asynchronous: self.asynchronous,
             kind: self.kind,
             lifetime: Arc::new(Lifetime {
                 closing: OnceLock::new(),
@@ -177,6 +180,8 @@ impl WinHttpHandle {
             Self::Connection(c) => &c.callback,
             Self::Request(r) => &r.callback,
             Self::Resolver(r) => &r.callback,
+            Self::Socket(s) => &s.callback,
+            Self::Service(s) => &s.callback,
         }
     }
 
@@ -186,6 +191,8 @@ impl WinHttpHandle {
             Self::Connection(c) => &mut c.callback,
             Self::Request(r) => &mut r.callback,
             Self::Resolver(r) => &mut r.callback,
+            Self::Socket(s) => &mut s.callback,
+            Self::Service(s) => &mut s.callback,
         }
     }
 
@@ -195,6 +202,8 @@ impl WinHttpHandle {
             Self::Connection(c) => c.context,
             Self::Request(r) => r.context,
             Self::Resolver(r) => r.context,
+            Self::Socket(s) => s.context,
+            Self::Service(s) => s.context,
         }
     }
 
@@ -204,6 +213,8 @@ impl WinHttpHandle {
             Self::Connection(c) => Some(c.parent_session),
             Self::Request(r) => Some(r.parent_connect),
             Self::Resolver(r) => Some(r.parent),
+            Self::Socket(s) => Some(s.parent),
+            Self::Service(s) => Some(s.parent),
         }
     }
 }
@@ -304,7 +315,21 @@ pub(super) fn close(id: usize) -> BOOL {
         invalidate(id, obj, &mut removed);
         http
     };
+    // FTP uploads complete at close. No hierarchy or handle table
+    // lock may be held while waiting for the final server reply.
+    let mut error = None;
+    for handle in &removed {
+        if let WinHttpHandle::Service(service) = handle {
+            if let Err(code) = service.finish() {
+                error.get_or_insert(code);
+            }
+        }
+    }
     drop(removed);
+    if let Some(code) = error {
+        crate::teb::set_last_error(code);
+        return FALSE;
+    }
     if http {
         crate::teb::set_last_error(0);
     }

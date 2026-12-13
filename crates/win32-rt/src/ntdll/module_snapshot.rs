@@ -1,4 +1,4 @@
-//! Rtl query buffers for the current guest's module list.
+//! Rtl query buffers for the current guest's module and heap lists.
 //!
 //! Wine 12.0-rc2 dlls/ntdll/debugbuffer.c (Copyright 2004 Raphael Junqueira),
 //! dlls/ntdll/tests/rtl.c and include/winternl.h describe PDI_MODULES,
@@ -25,6 +25,7 @@ use std::ptr::null_mut;
 use std::sync::{Mutex, MutexGuard};
 
 const PDI_MODULES: u32 = 1;
+const PDI_HEAPS: u32 = 4;
 const PAGE: usize = 0x1000;
 const DEFAULT_VIEW: usize = 0x400000;
 
@@ -46,11 +47,14 @@ struct DebugInfo {
     committed: usize,
     reserved: usize,
     modules: usize,
-    other: [usize; 13],
+    backtraces: usize,
+    heaps: usize,
+    other: [usize; 11],
 }
 
 const HEADER: usize = size_of::<DebugInfo>();
 const _: () = {
+    assert!(offset_of!(DebugInfo, heaps) == 0x70);
     assert!(HEADER == 0xd0 && offset_of!(DebugInfo, flags) == 0x40);
     assert!(offset_of!(DebugInfo, free) == 0x48 && offset_of!(DebugInfo, modules) == 0x60);
 };
@@ -84,7 +88,19 @@ impl View {
         let Some(bytes) = module_bytes(modules) else {
             return STATUS_NO_MEMORY;
         };
-        let used = HEADER + bytes as usize;
+        self.publish_view(pid, PDI_MODULES, bytes as usize, |out| {
+            copy_module_rows(modules, out.cast());
+        })
+    }
+
+    unsafe fn publish_view(
+        &mut self,
+        pid: usize,
+        flags: u32,
+        bytes: usize,
+        fill: impl FnOnce(*mut u8),
+    ) -> NTSTATUS {
+        let used = HEADER + bytes;
         if used > self.reservation.size() {
             return STATUS_NO_MEMORY;
         }
@@ -115,17 +131,18 @@ impl View {
         let header = DebugInfo {
             target: base,
             pid,
-            flags: PDI_MODULES,
+            flags,
             free: used,
-            modules: list,
+            modules: if flags == PDI_MODULES { list } else { 0 },
+            heaps: if flags == PDI_HEAPS { list } else { 0 },
             ..self.descriptor()
         };
-        // Hold the VM reservation while publishing both the module array and
+        // Hold the VM reservation while publishing both the result array and
         // its descriptor. A protected or released view must not be written.
         if self
             .reservation
             .with_writable(0, used, || {
-                copy_module_rows(modules, list as *mut c_void);
+                fill(list as *mut u8);
                 (base as *mut DebugInfo).write_unaligned(header);
             })
             .is_some()
@@ -193,6 +210,79 @@ pub unsafe extern "win64" fn RtlDestroyQueryDebugBuffer(buffer: *mut c_void) -> 
     status
 }
 
+// Windows 10 RTL_PROCESS_HEAPS_V1 / RTL_HEAP_INFORMATION_V1 fields,
+// from PHNT ntrtl.h. The three optional detail arrays are absent from
+// this summary-only query. No loader lock or VM view lock is held during
+// enumeration, which may have to wait for a private heap's owner.
+#[repr(C)]
+struct HeapInfo {
+    base: usize,
+    flags: u32,
+    overhead: u16,
+    creator: u16,
+    allocated: usize,
+    committed: usize,
+    details: [u8; 56],
+}
+
+const _: () = {
+    assert!(size_of::<HeapInfo>() == 88);
+    assert!(offset_of!(HeapInfo, allocated) == 16);
+};
+
+pub unsafe extern "win64" fn RtlQueryProcessHeapInformation(buffer: *mut c_void) -> NTSTATUS {
+    use crate::heap;
+
+    let base = buffer as usize;
+    let Some(owner) = views().get(&base).map(|view| view.reservation) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let mut rows = Vec::new();
+    let status = heap::enumerate_heaps(|h| {
+        let Some((flags, _)) = heap::compatibility(h) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let (allocated, committed) = if h == heap::process_heap() {
+            heap::process_heap_usage()
+        } else {
+            match heap::summary(h) {
+                Ok(usage) => usage,
+                Err(status) => return status,
+            }
+        };
+        if rows.try_reserve(1).is_err() {
+            return STATUS_NO_MEMORY;
+        }
+        rows.push(HeapInfo {
+            base: h as usize,
+            flags,
+            overhead: heap::ENTRY_OVERHEAD as u16,
+            creator: 0,
+            allocated,
+            committed,
+            details: [0; 56],
+        });
+        STATUS_SUCCESS
+    });
+    if status != STATUS_SUCCESS {
+        return status;
+    }
+    // The 16-bit heap ID bounds this list to 65535 entries.
+    let bytes = 8 + rows.len() * size_of::<HeapInfo>();
+    let pid = GetCurrentProcessId() as usize;
+    let mut live = views();
+    match live.get_mut(&base) {
+        Some(view) if view.reservation == owner => {
+            view.publish_view(pid, PDI_HEAPS, bytes, |out| {
+                out.cast::<u32>().write_unaligned(rows.len() as u32);
+                out.add(4).cast::<u32>().write_unaligned(0);
+                std::ptr::copy_nonoverlapping(rows.as_ptr().cast::<u8>(), out.add(8), bytes - 8);
+            })
+        }
+        _ => STATUS_INVALID_PARAMETER,
+    }
+}
+
 pub unsafe extern "win64" fn RtlQueryProcessDebugInformation(
     process_id: HANDLE,
     flags: u32,
@@ -202,6 +292,9 @@ pub unsafe extern "win64" fn RtlQueryProcessDebugInformation(
     // a process handle, and it must identify this guest exactly.
     if process_id as usize != GetCurrentProcessId() as usize {
         return STATUS_INVALID_CID;
+    }
+    if flags == PDI_HEAPS {
+        return RtlQueryProcessHeapInformation(buffer);
     }
     if flags != PDI_MODULES {
         return STATUS_NOT_SUPPORTED;
@@ -443,6 +536,62 @@ mod tests {
             );
             assert_eq!(p.cast::<[u8; 512]>().read_unaligned(), marker);
             memory::virtual_free(base, 0, memory::MEM_RELEASE).unwrap();
+        }
+    }
+
+    #[test]
+    fn heap_query_tracks_capacity_live_allocations_and_view_ownership() {
+        use crate::{heap, kernel32::memory::HeapCompact, ntdll::RtlCompactHeap};
+        unsafe {
+            let view = RtlCreateQueryDebugBuffer(0, 0);
+            assert!(!view.is_null());
+            assert_eq!(
+                RtlQueryProcessHeapInformation(view.byte_add(1)),
+                STATUS_INVALID_PARAMETER
+            );
+            let private = heap::create_with_options(0, 1024);
+            assert_eq!(HeapCompact(private, 0), 1008);
+            let block = heap::alloc_in(private, 100, false);
+            assert!(!block.is_null());
+            assert_eq!(RtlCompactHeap(private, 0), 892);
+            let before = heap::process_heap_usage();
+            let p = heap::alloc(233, false);
+            assert!(!p.is_null());
+            assert_eq!(heap::process_heap_usage(), (before.0 + 233, before.1 + 249));
+            let p = heap::realloc(p, 82, false, true);
+            assert!(!p.is_null());
+            assert_eq!(RtlQueryProcessHeapInformation(view), STATUS_SUCCESS);
+            let desc = header(view);
+            assert_eq!(
+                (desc.flags, desc.modules, desc.heaps),
+                (PDI_HEAPS, 0, view as usize + HEADER)
+            );
+            let count = (desc.heaps as *const u32).read_unaligned() as usize;
+            assert!(count >= 2);
+            let first = (desc.heaps + 8) as *const HeapInfo;
+            let process = first.read_unaligned();
+            assert_eq!(process.base, heap::process_heap() as usize);
+            assert_eq!(
+                (process.allocated, process.committed),
+                (before.0 + 82, before.1 + 98)
+            );
+            let row = (1..count)
+                .map(|i| first.add(i).read_unaligned())
+                .find(|row| row.base == private as usize)
+                .unwrap();
+            assert_eq!((row.overhead, row.allocated), (16, 100));
+            assert!(row.committed >= 116);
+            assert!(heap::free(p));
+            assert_eq!(heap::process_heap_usage(), before);
+            assert!(heap::free(block));
+            assert_eq!(RtlCompactHeap(private, 0), 1008);
+            assert!(heap::destroy_heap(private));
+            assert_eq!(RtlCompactHeap(private, 0), 0);
+            assert_eq!(RtlDestroyQueryDebugBuffer(view), 0);
+            assert_eq!(
+                RtlQueryProcessHeapInformation(view),
+                STATUS_INVALID_PARAMETER
+            );
         }
     }
 }

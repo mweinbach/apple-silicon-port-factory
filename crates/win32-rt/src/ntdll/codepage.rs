@@ -1,4 +1,4 @@
-//! RTL conversions for the runtime's UTF-8 ANSI and OEM code pages.
+//! RTL conversions for the guest ANSI and OEM code pages.
 //! Adapted from Wine 12.0-rc2 dlls/ntdll/{locale.c,locale_private.h,rtlstr.c}.
 //! Copyright (C) 1996-1998 Marcus Meissner
 //! Copyright (C) 2000, 2004, 2019, 2022 Alexandre Julliard
@@ -6,14 +6,13 @@
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
 use super::{
-    upcase_unit, ANSI_STRING, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
+    language::Codec, upcase_unit, ANSI_STRING, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
     STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_SUCCESS, UNICODE_STRING,
 };
 use crate::{heap, types::NTSTATUS};
 use std::ptr;
 
-// kernel32's GetACP and GetOEMCP both return ACP. A change to either code
-// page will need separate ANSI/OEM codecs in the corresponding entry points.
+// The default remains UTF-8 until RtlResetRtlTranslations selects a table.
 const _: () = assert!(crate::strings::ACP == 65001);
 const STATUS_SOME_NOT_MAPPED: NTSTATUS = 0x107;
 const STATUS_INVALID_PARAMETER_2: NTSTATUS = 0xc000_00f0u32 as i32;
@@ -60,6 +59,10 @@ pub unsafe extern "win64" fn RtlAnsiCharToUnicodeChar(cursor: *mut *const u8) ->
     let src = cursor.read_unaligned();
     if src.is_null() {
         return 0;
+    }
+    if let Some((unit, used)) = super::language::ansi_char(src) {
+        cursor.write_unaligned(src.add(used));
+        return unit;
     }
     let (scalar, used) = next_utf8(src, 4);
     cursor.write_unaligned(src.add(used));
@@ -181,9 +184,40 @@ pub unsafe extern "win64" fn RtlUnicodeToUTF8N(
     status
 }
 
-// The code-page entry points accept a null result pointer and report a
-// successful partial conversion. The UTF-8 entry points above expose status.
-pub unsafe extern "win64" fn RtlMultiByteToUnicodeN(
+// Code-page conversions report a successful prefix. The explicit UTF-8
+// APIs above always use UTF-8 and expose the full conversion status.
+unsafe fn page_to_wide(
+    codec: Option<&Codec>,
+    dst: *mut u16,
+    capacity: u32,
+    src: *const u8,
+    bytes: u32,
+) -> u32 {
+    match codec {
+        Some(codec) => codec.decode(dst, capacity, src, bytes),
+        None => to_utf16(dst, capacity, src, bytes).1,
+    }
+}
+
+unsafe fn wide_to_page(
+    codec: Option<&Codec>,
+    dst: *mut u8,
+    capacity: u32,
+    src: *const u16,
+    bytes: u32,
+    upper: bool,
+) -> (NTSTATUS, u32) {
+    match codec {
+        Some(codec) => (
+            STATUS_SUCCESS,
+            codec.encode(dst, capacity, src, bytes, upper),
+        ),
+        None => to_utf8(dst, capacity, src, bytes, upper),
+    }
+}
+
+unsafe fn decode_n(
+    oem: bool,
     dst: *mut u16,
     capacity: u32,
     written: *mut u32,
@@ -196,12 +230,54 @@ pub unsafe extern "win64" fn RtlMultiByteToUnicodeN(
     let size = if capacity == 0 {
         0
     } else {
-        to_utf16(dst, capacity, src, bytes).1
+        page_to_wide(Codec::new(oem).as_ref(), dst, capacity, src, bytes)
     };
     if !written.is_null() {
         written.write_unaligned(size);
     }
     STATUS_SUCCESS
+}
+
+unsafe fn encode_n(
+    oem: bool,
+    upper: bool,
+    dst: *mut u8,
+    capacity: u32,
+    written: *mut u32,
+    src: *const u16,
+    bytes: u32,
+) -> NTSTATUS {
+    if (src.is_null() && bytes != 0) || (dst.is_null() && capacity != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let codec = Codec::new(oem);
+    let (status, size) = if capacity == 0 {
+        if upper && codec.is_none() && bytes >= 2 {
+            (STATUS_BUFFER_TOO_SMALL, 0)
+        } else {
+            (STATUS_SUCCESS, 0)
+        }
+    } else {
+        wide_to_page(codec.as_ref(), dst, capacity, src, bytes, upper)
+    };
+    if !written.is_null() {
+        written.write_unaligned(size);
+    }
+    if upper {
+        status
+    } else {
+        STATUS_SUCCESS
+    }
+}
+
+pub unsafe extern "win64" fn RtlMultiByteToUnicodeN(
+    dst: *mut u16,
+    capacity: u32,
+    written: *mut u32,
+    src: *const u8,
+    bytes: u32,
+) -> NTSTATUS {
+    decode_n(false, dst, capacity, written, src, bytes)
 }
 
 pub unsafe extern "win64" fn RtlUnicodeToMultiByteN(
@@ -211,18 +287,7 @@ pub unsafe extern "win64" fn RtlUnicodeToMultiByteN(
     src: *const u16,
     bytes: u32,
 ) -> NTSTATUS {
-    if (src.is_null() && bytes != 0) || (dst.is_null() && capacity != 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let size = if capacity == 0 {
-        0
-    } else {
-        to_utf8(dst, capacity, src, bytes, false).1
-    };
-    if !written.is_null() {
-        written.write_unaligned(size);
-    }
-    STATUS_SUCCESS
+    encode_n(false, false, dst, capacity, written, src, bytes)
 }
 
 pub unsafe extern "win64" fn RtlUpcaseUnicodeToMultiByteN(
@@ -232,18 +297,37 @@ pub unsafe extern "win64" fn RtlUpcaseUnicodeToMultiByteN(
     src: *const u16,
     bytes: u32,
 ) -> NTSTATUS {
-    if (src.is_null() && bytes != 0) || (dst.is_null() && capacity != 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let (status, size) = if capacity == 0 && bytes >= 2 {
-        (STATUS_BUFFER_TOO_SMALL, 0)
-    } else {
-        to_utf8(dst, capacity, src, bytes, true)
-    };
-    if !written.is_null() {
-        written.write_unaligned(size);
-    }
-    status
+    encode_n(false, true, dst, capacity, written, src, bytes)
+}
+
+pub unsafe extern "win64" fn RtlOemToUnicodeN(
+    dst: *mut u16,
+    capacity: u32,
+    written: *mut u32,
+    src: *const u8,
+    bytes: u32,
+) -> NTSTATUS {
+    decode_n(true, dst, capacity, written, src, bytes)
+}
+
+pub unsafe extern "win64" fn RtlUnicodeToOemN(
+    dst: *mut u8,
+    capacity: u32,
+    written: *mut u32,
+    src: *const u16,
+    bytes: u32,
+) -> NTSTATUS {
+    encode_n(true, false, dst, capacity, written, src, bytes)
+}
+
+pub unsafe extern "win64" fn RtlUpcaseUnicodeToOemN(
+    dst: *mut u8,
+    capacity: u32,
+    written: *mut u32,
+    src: *const u16,
+    bytes: u32,
+) -> NTSTATUS {
+    encode_n(true, true, dst, capacity, written, src, bytes)
 }
 
 pub unsafe extern "win64" fn RtlMultiByteToUnicodeSize(
@@ -254,7 +338,13 @@ pub unsafe extern "win64" fn RtlMultiByteToUnicodeSize(
     if size.is_null() || (src.is_null() && bytes != 0) {
         return STATUS_INVALID_PARAMETER;
     }
-    size.write_unaligned(to_utf16(ptr::null_mut(), 0, src, bytes).1);
+    size.write_unaligned(page_to_wide(
+        Codec::new(false).as_ref(),
+        ptr::null_mut(),
+        0,
+        src,
+        bytes,
+    ));
     STATUS_SUCCESS
 }
 
@@ -266,35 +356,58 @@ pub unsafe extern "win64" fn RtlUnicodeToMultiByteSize(
     if size.is_null() || (src.is_null() && bytes != 0) {
         return STATUS_INVALID_PARAMETER;
     }
-    size.write_unaligned(to_utf8(ptr::null_mut(), 0, src, bytes, false).1);
+    size.write_unaligned(
+        wide_to_page(
+            Codec::new(false).as_ref(),
+            ptr::null_mut(),
+            0,
+            src,
+            bytes,
+            false,
+        )
+        .1,
+    );
     STATUS_SUCCESS
 }
 
-pub unsafe extern "win64" fn RtlAnsiStringToUnicodeSize(src: *const ANSI_STRING) -> u32 {
+unsafe fn counted_page_size(oem: bool, src: *const ANSI_STRING) -> u32 {
     if src.is_null() {
         return 0;
     }
     let s = src.read_unaligned();
-    let mut bytes = 0;
-    if RtlMultiByteToUnicodeSize(&mut bytes, s.buf, s.len.into()) != STATUS_SUCCESS {
+    if s.len != 0 && s.buf.is_null() {
         return 0;
     }
-    bytes + 2
+    page_to_wide(
+        Codec::new(oem).as_ref(),
+        ptr::null_mut(),
+        0,
+        s.buf,
+        s.len.into(),
+    ) + 2
 }
 
-pub unsafe extern "win64" fn RtlUnicodeStringToAnsiSize(src: *const UNICODE_STRING) -> u32 {
+unsafe fn counted_wide_size(oem: bool, src: *const UNICODE_STRING) -> u32 {
     if src.is_null() {
         return 0;
     }
     let s = src.read_unaligned();
-    let mut bytes = 0;
-    if RtlUnicodeToMultiByteSize(&mut bytes, s.buf, s.len.into()) != STATUS_SUCCESS {
+    if s.len != 0 && s.buf.is_null() {
         return 0;
     }
-    bytes + 1
+    wide_to_page(
+        Codec::new(oem).as_ref(),
+        ptr::null_mut(),
+        0,
+        s.buf,
+        s.len.into(),
+        false,
+    )
+    .1 + 1
 }
 
-pub unsafe extern "win64" fn RtlAnsiStringToUnicodeString(
+unsafe fn counted_to_wide(
+    oem: bool,
     dst: *mut UNICODE_STRING,
     src: *const ANSI_STRING,
     allocate: u8,
@@ -306,7 +419,8 @@ pub unsafe extern "win64" fn RtlAnsiStringToUnicodeString(
     if s.len != 0 && s.buf.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let need = to_utf16(ptr::null_mut(), 0, s.buf, s.len.into()).1 + 2;
+    let codec = Codec::new(oem);
+    let need = page_to_wide(codec.as_ref(), ptr::null_mut(), 0, s.buf, s.len.into()) + 2;
     if need > u16::MAX as u32 {
         return STATUS_INVALID_PARAMETER_2;
     }
@@ -330,12 +444,13 @@ pub unsafe extern "win64" fn RtlAnsiStringToUnicodeString(
         }
         d.buf
     };
-    to_utf16(buf, len.into(), s.buf, s.len.into());
+    page_to_wide(codec.as_ref(), buf, len.into(), s.buf, s.len.into());
     buf.add(len as usize / 2).write_unaligned(0);
     STATUS_SUCCESS
 }
 
 unsafe fn counted_to_bytes(
+    oem: bool,
     dst: *mut ANSI_STRING,
     src: *const UNICODE_STRING,
     allocate: u8,
@@ -349,7 +464,16 @@ unsafe fn counted_to_bytes(
     if s.len != 0 && s.buf.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let bytes = to_utf8(ptr::null_mut(), 0, s.buf, s.len.into(), upper).1;
+    let codec = Codec::new(oem);
+    let bytes = wide_to_page(
+        codec.as_ref(),
+        ptr::null_mut(),
+        0,
+        s.buf,
+        s.len.into(),
+        upper,
+    )
+    .1;
     let need = bytes + u32::from(terminated);
     if need > u16::MAX as u32 {
         return STATUS_INVALID_PARAMETER_2;
@@ -384,8 +508,8 @@ unsafe fn counted_to_bytes(
         d.buf
     };
     if len != 0 {
-        let (_, used) = to_utf8(buf, len.into(), s.buf, s.len.into(), upper);
-        // Never include uninitialized bytes if the last UTF-8 sequence
+        let (_, used) = wide_to_page(codec.as_ref(), buf, len.into(), s.buf, s.len.into(), upper);
+        // Never include uninitialized bytes if the last encoded character
         // cannot fit in a caller-provided buffer.
         len = used as u16;
         ptr::addr_of_mut!((*dst).len).write_unaligned(len);
@@ -396,12 +520,28 @@ unsafe fn counted_to_bytes(
     status
 }
 
+pub unsafe extern "win64" fn RtlAnsiStringToUnicodeSize(src: *const ANSI_STRING) -> u32 {
+    counted_page_size(false, src)
+}
+
+pub unsafe extern "win64" fn RtlUnicodeStringToAnsiSize(src: *const UNICODE_STRING) -> u32 {
+    counted_wide_size(false, src)
+}
+
+pub unsafe extern "win64" fn RtlAnsiStringToUnicodeString(
+    dst: *mut UNICODE_STRING,
+    src: *const ANSI_STRING,
+    allocate: u8,
+) -> NTSTATUS {
+    counted_to_wide(false, dst, src, allocate)
+}
+
 pub unsafe extern "win64" fn RtlUnicodeStringToAnsiString(
     dst: *mut ANSI_STRING,
     src: *const UNICODE_STRING,
     allocate: u8,
 ) -> NTSTATUS {
-    counted_to_bytes(dst, src, allocate, false, true)
+    counted_to_bytes(false, dst, src, allocate, false, true)
 }
 
 pub unsafe extern "win64" fn RtlUpcaseUnicodeStringToAnsiString(
@@ -409,7 +549,39 @@ pub unsafe extern "win64" fn RtlUpcaseUnicodeStringToAnsiString(
     src: *const UNICODE_STRING,
     allocate: u8,
 ) -> NTSTATUS {
-    counted_to_bytes(dst, src, allocate, true, true)
+    counted_to_bytes(false, dst, src, allocate, true, true)
+}
+
+pub unsafe extern "win64" fn RtlOemStringToUnicodeSize(src: *const ANSI_STRING) -> u32 {
+    counted_page_size(true, src)
+}
+
+pub unsafe extern "win64" fn RtlUnicodeStringToOemSize(src: *const UNICODE_STRING) -> u32 {
+    counted_wide_size(true, src)
+}
+
+pub unsafe extern "win64" fn RtlOemStringToUnicodeString(
+    dst: *mut UNICODE_STRING,
+    src: *const ANSI_STRING,
+    allocate: u8,
+) -> NTSTATUS {
+    counted_to_wide(true, dst, src, allocate)
+}
+
+pub unsafe extern "win64" fn RtlUnicodeStringToOemString(
+    dst: *mut ANSI_STRING,
+    src: *const UNICODE_STRING,
+    allocate: u8,
+) -> NTSTATUS {
+    counted_to_bytes(true, dst, src, allocate, false, true)
+}
+
+pub unsafe extern "win64" fn RtlUpcaseUnicodeStringToOemString(
+    dst: *mut ANSI_STRING,
+    src: *const UNICODE_STRING,
+    allocate: u8,
+) -> NTSTATUS {
+    counted_to_bytes(true, dst, src, allocate, true, true)
 }
 
 pub unsafe extern "win64" fn RtlUpcaseUnicodeStringToCountedOemString(
@@ -417,21 +589,13 @@ pub unsafe extern "win64" fn RtlUpcaseUnicodeStringToCountedOemString(
     src: *const UNICODE_STRING,
     allocate: u8,
 ) -> NTSTATUS {
-    counted_to_bytes(dst, src, allocate, true, false)
+    counted_to_bytes(true, dst, src, allocate, true, false)
 }
 
-pub use self::RtlAnsiStringToUnicodeSize as RtlOemStringToUnicodeSize;
 pub use self::RtlAnsiStringToUnicodeSize as RtlxAnsiStringToUnicodeSize;
-pub use self::RtlAnsiStringToUnicodeSize as RtlxOemStringToUnicodeSize;
-pub use self::RtlAnsiStringToUnicodeString as RtlOemStringToUnicodeString;
-pub use self::RtlMultiByteToUnicodeN as RtlOemToUnicodeN;
-pub use self::RtlUnicodeStringToAnsiSize as RtlUnicodeStringToOemSize;
+pub use self::RtlOemStringToUnicodeSize as RtlxOemStringToUnicodeSize;
 pub use self::RtlUnicodeStringToAnsiSize as RtlxUnicodeStringToAnsiSize;
-pub use self::RtlUnicodeStringToAnsiSize as RtlxUnicodeStringToOemSize;
-pub use self::RtlUnicodeStringToAnsiString as RtlUnicodeStringToOemString;
-pub use self::RtlUnicodeToMultiByteN as RtlUnicodeToOemN;
-pub use self::RtlUpcaseUnicodeStringToAnsiString as RtlUpcaseUnicodeStringToOemString;
-pub use self::RtlUpcaseUnicodeToMultiByteN as RtlUpcaseUnicodeToOemN;
+pub use self::RtlUnicodeStringToOemSize as RtlxUnicodeStringToOemSize;
 
 // These APIs return RtlEqualString's comparison result on successful
 // conversions, or the conversion's NTSTATUS on failure.

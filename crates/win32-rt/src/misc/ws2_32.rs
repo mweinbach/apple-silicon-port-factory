@@ -45,7 +45,17 @@ mod post;
 mod socket_options;
 mod socket_query;
 mod socket_state;
+mod spi;
+pub(super) mod tcp_stats;
 mod udp;
+
+// @exports WPUCompleteOverlappedRequest WSCInstallProvider WSCInstallProvider64_32 WSCUpdateProvider
+// @exports WSCDeinstallProvider WSCEnableNSProvider WSCInstallNameSpace WSCUnInstallNameSpace
+pub use spi::{
+    WPUCompleteOverlappedRequest, WSCDeinstallProvider, WSCEnableNSProvider,
+    WSCInstallNameSpace, WSCInstallProvider, WSCInstallProvider64_32, WSCUnInstallNameSpace,
+    WSCUpdateProvider,
+};
 
 // @exports WSAInstallServiceClassA WSAInstallServiceClassW WSARemoveServiceClass
 // @exports WSAGetServiceClassInfoA WSAGetServiceClassInfoW WSAGetServiceClassNameByClassIdA WSAGetServiceClassNameByClassIdW
@@ -107,6 +117,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (115, "WSAStartup"),
     (116, "WSACleanup"),
     (151, "__WSAFDIsSet"),
+    (500, "WEP"),
     (1142, "getsockopt"),
 ];
 
@@ -576,6 +587,11 @@ fn err<T>(e: u32, v: T) -> T {
 }
 
 // ---------------------------------------------------------------- startup
+
+/// Legacy DLL exit hook. The Winsock entry takes no arguments and returns
+/// nothing (Wine wsock32.spec #500, MinGW ws2_32.def.in WEP@0, ReactOS
+/// ws2_32/src/wsautil.c). Explicit WSACleanup owns the startup references.
+pub unsafe extern "win64" fn WEP() {}
 
 /// WSADATA (x64): wVersion@0 wHighVersion@2 iMaxSockets@4 iMaxUdpDg@6
 /// lpVendorInfo@8 szDescription[257]@16 szSystemStatus[129]@273, size 408.
@@ -1723,6 +1739,16 @@ unsafe fn open_socket(af: i32, ty: i32, proto: i32, overlapped: bool) -> usize {
     if fd < 0 {
         return err(last_errno_wsa(), INVALID_SOCKET);
     }
+    if paf == libc::AF_INET {
+        if let Some(ttl) = super::iphlpapi::admin::ipv4_default_ttl() {
+            let ttl = i32::from(ttl);
+            if libc::setsockopt(fd, libc::IPPROTO_IP, libc::IP_TTL, (&ttl as *const i32).cast(), 4) < 0 {
+                let error = last_errno_wsa();
+                libc::close(fd);
+                return err(error, INVALID_SOCKET);
+            }
+        }
+    }
     // Wine 12.0-rc2 server/sock.c enables DF by default on TCP. Darwin
     // supports that default on IPv4 but does not retain it for IPv6 TCP.
     // Only apply this at socket creation, leaving duplicates unchanged.
@@ -2650,6 +2676,7 @@ pub unsafe extern "win64" fn send(s: usize, buf: *const u8, len: i32, flags: i32
             send_from_guest(fd, buf, want, flags)
         };
         if n >= 0 {
+            tcp_stats::sample_after_io(s, &meta);
             return n as i32;
         }
         let raw_e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
@@ -2763,6 +2790,7 @@ pub unsafe extern "win64" fn recv(s: usize, buf: *mut u8, len: i32, flags: i32) 
         let rem = total_want - got_total;
         let n = recv_into_guest(fd, ptr, rem, call_flags);
         if n >= 0 {
+            tcp_stats::sample_after_io(s, &meta);
             let k = n as usize;
             got_total += k;
             if !wait_all || k == 0 || got_total >= total_want {
@@ -7175,6 +7203,10 @@ unsafe fn reuse_socket_fd(s: usize) -> Result<(), u32> {
     let Some(m) = socks.get_mut(&s) else {
         return Err(WSAENOTSOCK);
     };
+    reuse_endpoint(m)
+}
+
+unsafe fn reuse_endpoint(m: &mut SocketMeta) -> Result<(), u32> {
     let new_fd = libc::socket(m.family, m.sock_type, m.protocol);
     if new_fd < 0 {
         return Err(last_errno_wsa());

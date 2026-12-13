@@ -10,6 +10,10 @@ use super::window::{self, WINDOWPOS};
 use super::*;
 use crate::types::*;
 
+pub(super) mod switcher;
+// @exports GetAltTabInfoA GetAltTabInfoW
+pub use switcher::{GetAltTabInfoA, GetAltTabInfoW};
+
 pub const SC_SIZE: usize = 0xF000;
 pub const SC_MOVE: usize = 0xF010;
 pub const SC_MINIMIZE: usize = 0xF020;
@@ -342,6 +346,14 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
         wm::SYSKEYDOWN => {
             let alt_down = (lparam >> 29) & 1 != 0;
             let prev_down = (lparam >> 30) & 1 != 0;
+            if wparam == 9 && alt_down {
+                switcher::advance(hwnd, input::shift_down());
+                return 0;
+            }
+            if wparam == 0x1b {
+                switcher::finish(false);
+                return 0;
+            }
             // Alt+F4 closes the window.
             if wparam == 0x73 && alt_down {
                 send_message(hwnd, wm::SYSCOMMAND, SC_CLOSE, 0);
@@ -349,6 +361,14 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
                 // Alt+Enter toggles DXGI fullscreen unless suppressed by DXGI_MWA_NO_ALT_ENTER / NO_WINDOW_CHANGES.
                 crate::dxgi::handle_alt_enter(hwnd);
             }
+            0
+        }
+        wm::SYSKEYUP | wm::KEYUP if wparam == 0x12 => {
+            switcher::finish(true);
+            0
+        }
+        wm::KEYDOWN if wparam == 0x1b => {
+            switcher::finish(false);
             0
         }
         wm::KEYDOWN | wm::KEYUP | wm::SYSKEYUP | wm::CHAR | wm::SYSCHAR | wm::DEADCHAR => 0,

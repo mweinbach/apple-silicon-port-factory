@@ -48,7 +48,37 @@ pub unsafe extern "win64" fn _get_amblksiz(out: *mut usize) -> i32 {
     0
 }
 
+pub unsafe extern "win64" fn _set_amblksiz(size: usize) -> i32 {
+    crate::msvcrt::alloc::set_amblksiz(&AMBLKSIZ, size)
+}
+
+pub unsafe extern "win64" fn _set_SSE2_enable(flag: i32) -> i32 {
+    crate::msvcrt::math::set_sse2::<1>(flag)
+}
+
 pub static EXTRA_EXPORTS: &[Export] = &[
+    Export { name: "__CxxCallUnwindDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_dtor as *const ()) },
+    Export { name: "__CxxCallUnwindDelDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_dtor as *const ()) },
+    Export { name: "__CxxCallUnwindStdDelDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_dtor as *const ()) },
+    Export { name: "__CxxCallUnwindVecDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_vector as *const ()) },
+    Export { name: "__set_flsgetvalue", ptr: Ptr(crate::msvcrt::ptd::bind_fls::<80> as *const ()) },
+    Export { name: "_malloc_crt", ptr: Ptr(crate::msvcrt::alloc::malloc_crt::<0> as *const ()) },
+    Export { name: "_calloc_crt", ptr: Ptr(crate::msvcrt::alloc::calloc_crt::<0> as *const ()) },
+    Export { name: "_realloc_crt", ptr: Ptr(crate::msvcrt::alloc::realloc_crt::<0> as *const ()) },
+    Export { name: "_recalloc_crt", ptr: Ptr(crate::msvcrt::alloc::recalloc_crt::<0> as *const ()) },
+    Export { name: "_set_malloc_crt_max_wait", ptr: Ptr(crate::msvcrt::alloc::set_max_wait::<0> as *const ()) },
+    Export { name: "_getptd", ptr: Ptr(crate::msvcrt::ptd::get::<80> as *const ()) },
+    Export { name: "__get_flsindex", ptr: Ptr(crate::msvcrt::ptd::index::<80> as *const ()) },
+    Export { name: "__get_tlsindex", ptr: Ptr(crate::msvcrt::ptd::index::<80> as *const ()) },
+    Export { name: "_initptd", ptr: Ptr(crate::msvcrt::ptd::init::<80> as *const ()) },
+    Export { name: "_freefls", ptr: Ptr(crate::msvcrt::ptd::free::<80> as *const ()) },
+    Export { name: "__fls_getvalue", ptr: Ptr(crate::kernel32::threads::FlsGetValue as *const ()) },
+    Export { name: "__fls_setvalue", ptr: Ptr(crate::kernel32::threads::FlsSetValue as *const ()) },
+    // VC8 also exposes the fastcall-decorated allocation spellings.
+    // Their Win64 arguments use the same register slots as _*_crt.
+    Export { name: "@_malloc_crt@4", ptr: Ptr(crate::ucrt::heap::malloc as *const ()) },
+    Export { name: "@_calloc_crt@8", ptr: Ptr(crate::ucrt::heap::calloc as *const ()) },
+    Export { name: "@_realloc_crt@8", ptr: Ptr(crate::ucrt::heap::realloc as *const ()) },
     // Wine 12.0-rc2 dlls/msvcrt/cpp.c exports both the global and
     // std::exception tables here. type_info::before still returns int.
     Export { name: "??_7exception@@6B@", ptr: Ptr(crate::msvcrt::cxx::Class::Exception.vtable(true).cast()) },
@@ -200,6 +230,36 @@ mod tests {
 
     fn resolve(name: &str) -> *const () {
         crate::lookup("msvcr80.dll", name).unwrap_or_else(|| panic!("missing VC8 {name}"))
+    }
+
+    #[test]
+    fn decorated_crt_allocators_use_the_vc8_heap() {
+        for (alias, name) in [
+            ("@_malloc_crt@4", "malloc"),
+            ("@_calloc_crt@8", "calloc"),
+            ("@_realloc_crt@8", "realloc"),
+        ] {
+            assert_eq!(resolve(alias), resolve(name));
+            assert!(crate::lookup("msvcr90.dll", alias).is_none());
+        }
+        unsafe {
+            let calloc: unsafe extern "win64" fn(usize, usize) -> *mut u8 =
+                std::mem::transmute(resolve("@_calloc_crt@8"));
+            let realloc: unsafe extern "win64" fn(*mut u8, usize) -> *mut u8 =
+                std::mem::transmute(resolve("@_realloc_crt@8"));
+            let saved = crate::ucrt::errno::get();
+            assert!(calloc(usize::MAX, 2).is_null());
+            assert_eq!(crate::ucrt::errno::get(), crate::ucrt::errno::ENOMEM);
+            let p = calloc(3, 19);
+            assert!(!p.is_null());
+            assert_eq!(p.cast::<[u8; 57]>().read_unaligned(), [0; 57]);
+            p.add(56).write(91);
+            let q = realloc(p, 91);
+            assert!(!q.is_null());
+            assert_eq!(q.add(56).read(), 91);
+            crate::ucrt::heap::free(q.cast());
+            crate::ucrt::errno::set(saved);
+        }
     }
 
     #[test]

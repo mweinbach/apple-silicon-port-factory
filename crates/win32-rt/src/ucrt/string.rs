@@ -968,10 +968,8 @@ pub unsafe extern "win64" fn _mbstok_s_l(
 }
 
 pub unsafe extern "win64" fn _mbstok_l(s: *mut u8, delim: *const u8, l: *mut c_void) -> *mut u8 {
-    thread_local! {
-        static NEXT: std::cell::Cell<*mut u8> = const { std::cell::Cell::new(std::ptr::null_mut()) };
-    }
-    NEXT.with(|next| _mbstok_s_l(s, delim, next.as_ptr(), l))
+    let ctx = crate::msvcrt::ptd::PTD.with(|ptd| ptd.mbstok_next.as_ptr());
+    _mbstok_s_l(s, delim, ctx, l)
 }
 
 pub(super) fn mb_case(value: u32, cp: u32, upper: bool) -> u32 {
@@ -1602,11 +1600,6 @@ pub unsafe extern "win64" fn strpbrk(s: *const u8, set: *const u8) -> *const u8 
     }
 }
 
-thread_local! {
-    static STRTOK: std::cell::Cell<*mut u8> = const { std::cell::Cell::new(std::ptr::null_mut()) };
-    static WCSTOK: std::cell::Cell<*mut u16> = const { std::cell::Cell::new(std::ptr::null_mut()) };
-}
-
 pub(crate) unsafe fn checked_strtok_s(
     s: *mut u8,
     delim: *const u8,
@@ -1642,15 +1635,11 @@ pub(crate) unsafe fn checked_strtok(
     delim: *const u8,
     invalid: fn(&str),
 ) -> *mut u8 {
-    STRTOK.with(|c| {
-        let mut ctx = c.get();
-        if s.is_null() && ctx.is_null() {
-            return std::ptr::null_mut();
-        }
-        let r = checked_strtok_s(s, delim, &mut ctx, invalid);
-        c.set(ctx);
-        r
-    })
+    let ctx = crate::msvcrt::ptd::PTD.with(|ptd| ptd.strtok_next.as_ptr());
+    if s.is_null() && ctx.read_unaligned().is_null() {
+        return std::ptr::null_mut();
+    }
+    checked_strtok_s(s, delim, ctx, invalid)
 }
 
 pub unsafe extern "win64" fn strtok(s: *mut u8, delim: *const u8) -> *mut u8 {
@@ -2149,12 +2138,8 @@ pub unsafe extern "win64" fn wcstok_s(s: *mut u16, delim: *const u16, ctx: *mut 
 /// ISO `wcstok(s, delim, ctx)` (ucrt exports the 3-argument form).
 pub unsafe extern "win64" fn wcstok(s: *mut u16, delim: *const u16, ctx: *mut *mut u16) -> *mut u16 {
     if ctx.is_null() {
-        return WCSTOK.with(|c| {
-            let mut x = c.get();
-            let r = wcstok_s(s, delim, &mut x);
-            c.set(x);
-            r
-        });
+        let slot = crate::msvcrt::ptd::PTD.with(|ptd| ptd.wcstok_next.as_ptr());
+        return wcstok_s(s, delim, slot);
     }
     wcstok_s(s, delim, ctx)
 }

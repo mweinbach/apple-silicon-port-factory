@@ -368,6 +368,66 @@ pub(super) fn store_file(root: &str, suffix: &str) -> Result<String> {
     Ok(path)
 }
 
+/// Publish a new symbol file under an existing local root. Exclusive
+/// CREATE_NEW keeps an existing file intact. An unsuccessful final image
+/// edit retires only the descriptor we created, even after a path change.
+pub(crate) fn create_symbol_file(
+    root: &str,
+    name: &str,
+    data: &[u8],
+    finalize: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let root = absolute_local(root)?;
+    let name = absolute_local(name)?;
+    let directory = name.rsplit_once('\\').ok_or(err::ERROR_INVALID_NAME)?.0;
+    let parent = local_directory(&root)?;
+    let boundary = root.trim_end_matches('\\');
+    if !name.strip_prefix(boundary).is_some_and(|suffix| suffix.starts_with('\\'))
+        || mount_for(&name)?.0.len() > root.len()
+        || !check_local(&absolute_local(&format!("{directory}\\"))?, Target::CreateDirectories)?
+            .starts_with(&parent)
+    {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    let wide = strings::to_wide_z(&name);
+    let handle = unsafe {
+        // GENERIC_READ | GENERIC_WRITE | DELETE, no sharing, CREATE_NEW.
+        file::CreateFileW(wide.as_ptr(), 0xc001_0000, 0, null_mut(), 1,
+            file::FILE_ATTRIBUTE_NORMAL, null_mut())
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(teb::last_error());
+    }
+    let result = (|| {
+        let object = file::get_file(handle).ok_or(err::ERROR_INVALID_HANDLE)?;
+        let meta = local_metadata(object.file(), &name)?;
+        if object.kind != file::FileKind::Disk || meta.len() != 0 || meta.nlink() != 1
+            || object.host_path.as_ref().is_none_or(|p| !p.starts_with(&parent))
+        {
+            return Err(err::ERROR_ACCESS_DENIED);
+        }
+        let io_error = |error: std::io::Error| errno_to_win32(error.raw_os_error().unwrap_or_default());
+        object.file().write_all_at(data, 0).map_err(io_error)?;
+        if unsafe { file::FlushFileBuffers(handle) } == FALSE {
+            return Err(teb::last_error());
+        }
+        if local_metadata(object.file(), &name)?.len() != data.len() as u64 {
+            return Err(err::ERROR_SHARING_VIOLATION);
+        }
+        finalize()
+    })();
+    let last = teb::last_error();
+    unsafe {
+        if result.is_err() && file::SetFileInformationByHandle(handle, 4, &1, 1) == FALSE {
+            log::warn!("DbgHelp could not mark a failed symbol-file write for removal");
+        }
+        CloseHandle(handle);
+    }
+    teb::set_last_error(last);
+    result
+}
+
 pub unsafe extern "win64" fn MakeSureDirectoryPathExists(name: LPCSTR) -> BOOL {
     let ensure = || -> Result<BOOL> {
         let raw = u8::input(name)?;

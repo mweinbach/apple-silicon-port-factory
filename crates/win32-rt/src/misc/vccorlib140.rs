@@ -42,6 +42,25 @@ use crate::{Export, Ptr};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
+mod geometry;
+use geometry::{rect_bottom, rect_right, grid_length, repeat_count};
+
+mod values;
+use values::{init_float, init_double};
+
+mod tracking;
+
+mod projection;
+
+mod boxing;
+
+mod attributes;
+
+mod context;
+
+mod module;
+
+
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 #[inline]
@@ -214,8 +233,7 @@ const _: () = assert!(EXCEPTION_HDR_SIZE == 16);
 unsafe fn try_allocate(size: usize) -> *mut c_void {
     let p = crate::ucrt::heap::malloc(size.max(1));
     if !p.is_null() {
-        HEAP_OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
-        HEAP_ALLOC_ID.fetch_add(1, Ordering::Relaxed);
+        tracking::allocated(p, size.max(1));
     }
     p
 }
@@ -230,8 +248,7 @@ unsafe extern "win64" fn heap_allocate(size: usize) -> *mut c_void {
 
 unsafe extern "win64" fn heap_free(addr: *mut c_void) {
     if !addr.is_null() {
-        HEAP_OBJECT_COUNT.fetch_sub(1, Ordering::Relaxed);
-        crate::ucrt::heap::free(addr);
+        tracking::freed(addr, false);
     }
 }
 
@@ -269,7 +286,7 @@ unsafe extern "win64" fn heap_aligned_allocate2(size: usize, alignment: usize) -
     if p.is_null() {
         winrt_raise_out_of_memory_exception();
     }
-    HEAP_OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
+    tracking::allocated(p, size.max(1));
     p
 }
 
@@ -295,11 +312,10 @@ unsafe extern "win64" fn heap_aligned_allocate_exception2(
     if raw.is_null() {
         winrt_raise_out_of_memory_exception();
     }
-    std::ptr::write_bytes(raw, 0, pad);
+    tracking::allocated(raw.cast(), total);
     // Store raw base pointer in ExceptionAllocHeader::unknown right before returned data
     let ret = raw.add(pad);
     std::ptr::write_unaligned(ret.sub(EXCEPTION_HDR_SIZE) as *mut usize, raw as usize);
-    HEAP_OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
     ret as *mut c_void
 }
 
@@ -316,8 +332,7 @@ unsafe extern "win64" fn heap_aligned_allocate_exception3(
 
 unsafe extern "win64" fn heap_aligned_free(addr: *mut c_void) {
     if !addr.is_null() {
-        HEAP_OBJECT_COUNT.fetch_sub(1, Ordering::Relaxed);
-        crate::ucrt::heap::_aligned_free(addr);
+        tracking::freed(addr, true);
     }
 }
 
@@ -331,8 +346,7 @@ unsafe extern "win64" fn heap_aligned_free_exception(addr: *mut c_void) {
     } else {
         (addr as *mut u8).sub(EXCEPTION_HDR_SIZE) as *mut c_void
     };
-    HEAP_OBJECT_COUNT.fetch_sub(1, Ordering::Relaxed);
-    crate::ucrt::heap::_aligned_free(ptr);
+    tracking::freed(ptr, true);
 }
 
 unsafe extern "win64" fn heap_get_object_count() -> i32 {
@@ -490,6 +504,7 @@ unsafe fn allocate_control_block(
             _pad: [0; 5],
         },
     );
+    tracking::attach(cb, object);
     cb
 }
 
@@ -520,50 +535,7 @@ unsafe extern "win64" fn control_block_init(
 }
 
 unsafe extern "win64" fn heap_allocate_with_weak_ref(offset: isize, size: usize) -> *mut c_void {
-    register_vtbl_struct(&CONTROL_BLOCK_VTBL);
-    const INLINE_MAX: usize = 128;
-    let (cb, obj) = if size > INLINE_MAX {
-        let cb = heap_allocate(std::mem::size_of::<ControlBlock>()) as *mut ControlBlock;
-        let obj = try_allocate(size);
-        if obj.is_null() {
-            heap_free(cb as *mut c_void);
-            winrt_raise_out_of_memory_exception();
-        }
-        std::ptr::write_unaligned(
-            cb,
-            ControlBlock {
-                vtbl: &CONTROL_BLOCK_VTBL,
-                ref_weak: AtomicI32::new(1),
-                ref_strong: AtomicI32::new(1),
-                object: AtomicUsize::new(obj as usize),
-                is_inline: 0,
-                unknown: 0,
-                is_exception: 0,
-                _pad: [0; 5],
-            },
-        );
-        (cb, obj)
-    } else {
-        let cb = heap_allocate(std::mem::size_of::<ControlBlock>() + size) as *mut ControlBlock;
-        let obj = (cb as *mut u8).add(std::mem::size_of::<ControlBlock>()) as *mut c_void;
-        std::ptr::write_unaligned(
-            cb,
-            ControlBlock {
-                vtbl: &CONTROL_BLOCK_VTBL,
-                ref_weak: AtomicI32::new(1),
-                ref_strong: AtomicI32::new(1),
-                object: AtomicUsize::new(obj as usize),
-                is_inline: 1,
-                unknown: 0,
-                is_exception: 0,
-                _pad: [0; 5],
-            },
-        );
-        (cb, obj)
-    };
-    let slot = (obj as *mut u8).wrapping_offset(offset) as *mut *mut ControlBlock;
-    std::ptr::write_unaligned(slot, cb);
-    obj
+    try_allocate_with_weak_ref(offset, size).unwrap_or_else(|| winrt_raise_out_of_memory_exception())
 }
 
 unsafe extern "win64" fn heap_allocate_exception_with_weak_ref(
@@ -592,6 +564,7 @@ unsafe extern "win64" fn heap_allocate_exception_with_weak_ref(
     );
     let slot = (excp as *mut u8).wrapping_offset(offset) as *mut *mut ControlBlock;
     std::ptr::write_unaligned(slot, cb);
+    tracking::attach(cb, excp);
     excp
 }
 
@@ -599,7 +572,11 @@ unsafe extern "win64" fn control_block_release_target(this: *mut ControlBlock) {
     if this.is_null() {
         return;
     }
-    if (*this).is_inline != 0 || (*this).ref_strong.load(Ordering::Acquire) >= 0 {
+    if (*this).ref_strong.load(Ordering::Acquire) >= 0 {
+        return;
+    }
+    tracking::detach(this);
+    if (*this).is_inline != 0 {
         return;
     }
     let obj = (*this).object.swap(0, Ordering::AcqRel);
@@ -1244,11 +1221,14 @@ pub struct AbiTypeDescriptor {
 #[repr(C)]
 struct PlatformType {
     inspectable_vtbl: *const IInspectableVtbl,
-    printable_vtbl: *const IStringableVtbl,
     closable_vtbl: *const IClosableVtbl,
-    marshal: *mut c_void,
+    equatable_vtbl: *const usize,
+    printable_vtbl: *const IStringableVtbl,
     desc: *const AbiTypeDescriptor,
-    refs: AtomicI32,
+    owns_desc: u8,
+    block: *mut ControlBlock,
+    marshal: usize,
+    disposed: u8,
 }
 
 const PTYPE_PRINTABLE_OFF: usize = std::mem::offset_of!(PlatformType, printable_vtbl);
@@ -1282,30 +1262,23 @@ unsafe extern "win64" fn platform_type_qi(
         std::ptr::write_unaligned(out, (this as *mut u8).add(PTYPE_CLOSABLE_OFF) as *mut c_void);
         return S_OK;
     }
-    if iid == IID_IMarshal && !(*this).marshal.is_null() {
-        return com_call_qi((*this).marshal, riid, out);
+    if iid == projection::EQUATABLE {
+        platform_type_add_ref(iface);
+        out.write_unaligned(iface.byte_add(std::mem::offset_of!(PlatformType, equatable_vtbl)));
+        return S_OK;
+    }
+    if iid == IID_IMarshal {
+        return projection::query_marshal(iface, riid, out);
     }
     E_NOINTERFACE
 }
 
 unsafe extern "win64" fn platform_type_add_ref(iface: *mut c_void) -> u32 {
-    let this = iface as *mut PlatformType;
-    ((*this).refs.fetch_add(1, Ordering::AcqRel) + 1) as u32
+    projection::add_ref(iface)
 }
 
 unsafe extern "win64" fn platform_type_release(iface: *mut c_void) -> u32 {
-    let this = iface as *mut PlatformType;
-    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
-    let next = prev - 1;
-    if next <= 0 {
-        if !(*this).marshal.is_null() {
-            com_call_release((*this).marshal);
-        }
-        heap_free(this as *mut c_void);
-        0
-    } else {
-        next as u32
-    }
+    projection::release(iface, true)
 }
 
 unsafe extern "win64" fn platform_type_get_iids(
@@ -1385,21 +1358,7 @@ unsafe extern "win64" fn platform_type_printable_to_string(
     if out.is_null() {
         return E_POINTER;
     }
-    let this = (iface as *mut u8).sub(PTYPE_PRINTABLE_OFF) as *mut PlatformType;
-    if (*this).desc.is_null() {
-        std::ptr::write_unaligned(out, 0);
-        return S_OK;
-    }
-    let name_ptr = std::ptr::read_unaligned(std::ptr::addr_of!((*(*this).desc).name));
-    if name_ptr.is_null() {
-        std::ptr::write_unaligned(out, 0);
-        return S_OK;
-    }
-    let mut len = 0u32;
-    while std::ptr::read_unaligned(name_ptr.add(len as usize)) != 0 {
-        len += 1;
-    }
-    WindowsCreateString(name_ptr, len, out)
+    projection::name(iface.byte_sub(PTYPE_PRINTABLE_OFF).cast(), out)
 }
 
 unsafe extern "win64" fn platform_type_closable_qi(
@@ -1440,8 +1399,8 @@ unsafe extern "win64" fn platform_type_closable_get_trust(
     platform_type_get_trust((iface as *mut u8).sub(PTYPE_CLOSABLE_OFF) as *mut c_void, l)
 }
 
-unsafe extern "win64" fn platform_type_closable_close(_iface: *mut c_void) -> HRESULT {
-    S_OK
+unsafe extern "win64" fn platform_type_closable_close(iface: *mut c_void) -> HRESULT {
+    projection::close(iface.byte_sub(PTYPE_CLOSABLE_OFF).cast())
 }
 
 static PTYPE_INSPECTABLE_VTBL: IInspectableVtbl = IInspectableVtbl {
@@ -1532,49 +1491,18 @@ unsafe extern "win64" fn platform_object_get_hash_code(this: *mut c_void) -> i32
 }
 
 unsafe extern "win64" fn abi_make_type_id(desc: *const AbiTypeDescriptor) -> *mut c_void {
-    register_vtbl_struct(&PTYPE_INSPECTABLE_VTBL);
-    register_vtbl_struct(&PTYPE_PRINTABLE_VTBL);
-    register_vtbl_struct(&PTYPE_CLOSABLE_VTBL);
-    let obj = heap_allocate(std::mem::size_of::<PlatformType>()) as *mut PlatformType;
-    std::ptr::write_unaligned(
-        obj,
-        PlatformType {
-            inspectable_vtbl: &PTYPE_INSPECTABLE_VTBL,
-            printable_vtbl: &PTYPE_PRINTABLE_VTBL,
-            closable_vtbl: &PTYPE_CLOSABLE_VTBL,
-            marshal: std::ptr::null_mut(),
-            desc,
-            refs: AtomicI32::new(1),
-        },
-    );
-    let mut ftm: *mut c_void = std::ptr::null_mut();
-    let hr = CoCreateFreeThreadedMarshaler(obj as *mut c_void, &mut ftm);
-    if hr < 0 {
-        heap_free(obj as *mut c_void);
-        winrt_raise_com_exception(hr);
-    }
-    (*obj).marshal = ftm;
-    obj as *mut c_void
+    projection::borrowed_type(desc)
 }
 
 unsafe extern "win64" fn platform_type_equals_object(
     this: *const PlatformType,
     other: *const PlatformType,
 ) -> u8 {
-    if this == other {
-        return 1;
-    }
-    if this.is_null() || other.is_null() {
-        return 0;
-    }
-    u8::from((*this).desc == (*other).desc)
+    projection::equal(this, other)
 }
 
 unsafe extern "win64" fn platform_type_get_type_code(this: *const PlatformType) -> i32 {
-    if this.is_null() || (*this).desc.is_null() {
-        return 0;
-    }
-    std::ptr::read_unaligned(std::ptr::addr_of!((*(*this).desc).type_id))
+    projection::code(this)
 }
 
 unsafe extern "win64" fn platform_type_to_string(this: *mut PlatformType) -> usize {
@@ -2012,6 +1940,9 @@ static ETA_WRS_VTBL: IWeakReferenceSourceVtbl = IWeakReferenceSourceVtbl {
 };
 
 unsafe fn try_allocate_with_weak_ref(offset: isize, size: usize) -> Option<*mut c_void> {
+    if usize::try_from(offset).ok()?.checked_add(8)? > size {
+        return None;
+    }
     register_vtbl_struct(&CONTROL_BLOCK_VTBL);
     const INLINE_MAX: usize = 128;
     let (cb, obj) = if size > INLINE_MAX {
@@ -2061,6 +1992,7 @@ unsafe fn try_allocate_with_weak_ref(offset: isize, size: usize) -> Option<*mut 
     };
     let slot = (obj as *mut u8).wrapping_offset(offset) as *mut *mut ControlBlock;
     std::ptr::write_unaligned(slot, cb);
+    tracking::attach(cb, obj);
     Some(obj)
 }
 
@@ -2392,6 +2324,146 @@ unsafe extern "win64" fn console_write_line_object(obj: *mut c_void) {
 // ---------------------------------------------------------------------------
 
 pub static EXTRA_EXPORTS: &[Export] = &[
+    // Windows.Foundation and XAML values
+    Export { name: "?get@Empty@Size@Foundation@Windows@@SA?AV234@XZ", ptr: Ptr(geometry::empty_size as *const ()) },
+    Export { name: "?get@Empty@Rect@Foundation@Windows@@SA?AV234@XZ", ptr: Ptr(geometry::empty_rect as *const ()) },
+    Export { name: "??0Rect@Foundation@Windows@@QEAA@VPoint@12@0@Z", ptr: Ptr(geometry::rect_points as *const ()) },
+    Export { name: "??0Rect@Foundation@Windows@@QEAA@VPoint@12@VSize@12@@Z", ptr: Ptr(geometry::rect_size as *const ()) },
+    Export { name: "?get@Bottom@Rect@Foundation@Windows@@QEAAMXZ", ptr: Ptr(crate::bridge_entry!(rect_bottom)) },
+    Export { name: "?get@Right@Rect@Foundation@Windows@@QEAAMXZ", ptr: Ptr(crate::bridge_entry!(rect_right)) },
+    Export { name: "?Contains@Rect@Foundation@Windows@@QEAA_NVPoint@23@@Z", ptr: Ptr(geometry::contains as *const ()) },
+    Export { name: "?IntersectsWith@Rect@Foundation@Windows@@QEAA_NV123@@Z", ptr: Ptr(geometry::intersects as *const ()) },
+    Export { name: "?Intersect@Rect@Foundation@Windows@@QEAAXV123@@Z", ptr: Ptr(geometry::intersect as *const ()) },
+    Export { name: "?Union@Rect@Foundation@Windows@@QEAAXV123@@Z", ptr: Ptr(geometry::union_rect as *const ()) },
+    Export { name: "?Union@Rect@Foundation@Windows@@QEAAXVPoint@23@@Z", ptr: Ptr(geometry::union_point as *const ()) },
+    Export { name: "??0GridLength@Xaml@UI@Windows@@QEAA@NW4GridUnitType@123@@Z", ptr: Ptr(crate::bridge_entry!(grid_length)) },
+    Export { name: "??0RepeatBehavior@Animation@Media@Xaml@UI@Windows@@QEAA@N@Z", ptr: Ptr(crate::bridge_entry!(repeat_count)) },
+    Export { name: "??HDuration@Xaml@UI@Windows@@SA?AV0123@V0123@0@Z", ptr: Ptr(geometry::duration_add as *const ()) },
+    Export { name: "??GDuration@Xaml@UI@Windows@@SA?AV0123@V0123@0@Z", ptr: Ptr(geometry::duration_sub as *const ()) },
+    Export { name: "?Compare@Duration@Xaml@UI@Windows@@SAHV1234@0@Z", ptr: Ptr(geometry::duration_compare as *const ()) },
+    Export { name: "??MDuration@Xaml@UI@Windows@@SA_NV0123@0@Z", ptr: Ptr(geometry::duration_relation::<false, false> as *const ()) },
+    Export { name: "??NDuration@Xaml@UI@Windows@@SA_NV0123@0@Z", ptr: Ptr(geometry::duration_relation::<false, true> as *const ()) },
+    Export { name: "??ODuration@Xaml@UI@Windows@@SA_NV0123@0@Z", ptr: Ptr(geometry::duration_relation::<true, false> as *const ()) },
+    Export { name: "??PDuration@Xaml@UI@Windows@@SA_NV0123@0@Z", ptr: Ptr(geometry::duration_relation::<true, true> as *const ()) },
+    Export { name: "??DMatrix3D@Media3D@Media@Xaml@UI@Windows@@SA?AV012345@V012345@0@Z", ptr: Ptr(geometry::multiply as *const ()) },
+    Export { name: "?Invert@Matrix3D@Media3D@Media@Xaml@UI@Windows@@QEAAXXZ", ptr: Ptr(geometry::invert as *const ()) },
+    Export { name: "?get@HasInverse@Matrix3D@Media3D@Media@Xaml@UI@Windows@@QEAA_NXZ", ptr: Ptr(geometry::has_inverse as *const ()) },
+
+    // Scalar projection, type descriptors and argument strings
+    Export { name: "??0Boolean@Platform@@QEAA@_N@Z", ptr: Ptr(values::init::<u8> as *const ()) },
+    Export { name: "?GetType@Boolean@Platform@@QEAAPE$AAVType@2@XZ", ptr: Ptr(values::get_type::<0> as *const ()) },
+    Export { name: "?GetHashCode@Boolean@Platform@@QEAAHXZ", ptr: Ptr(values::hash_boolean as *const ()) },
+    Export { name: "?Equals@Boolean@Platform@@QEAA_NPE$AAVObject@2@@Z", ptr: Ptr(values::equals::<u8, 18> as *const ()) },
+    Export { name: "??0char16@default@@QEAA@_W@Z", ptr: Ptr(values::init::<u16> as *const ()) },
+    Export { name: "?GetType@char16@default@@QEAAPE$AAVType@Platform@@XZ", ptr: Ptr(values::get_type::<1> as *const ()) },
+    Export { name: "?GetHashCode@char16@default@@QEAAHXZ", ptr: Ptr(values::hash_repeated as *const ()) },
+    Export { name: "?Equals@char16@default@@QEAA_NPE$AAVObject@Platform@@@Z", ptr: Ptr(values::equals::<u16, 17> as *const ()) },
+    Export { name: "??0int8@default@@QEAA@C@Z", ptr: Ptr(values::init::<i8> as *const ()) },
+    Export { name: "?GetType@int8@default@@QEAAPE$AAVType@Platform@@XZ", ptr: Ptr(values::get_type::<2> as *const ()) },
+    Export { name: "?GetHashCode@int8@default@@QEAAHXZ", ptr: Ptr(values::hash_number::<i8> as *const ()) },
+    Export { name: "?Equals@int8@default@@QEAA_NPE$AAVObject@Platform@@@Z", ptr: Ptr(values::equals_i8 as *const ()) },
+    Export { name: "??0uint8@default@@QEAA@E@Z", ptr: Ptr(values::init::<u8> as *const ()) },
+    Export { name: "?GetType@uint8@default@@QEAAPE$AAVType@Platform@@XZ", ptr: Ptr(values::get_type::<3> as *const ()) },
+    Export { name: "?GetHashCode@uint8@default@@QEAAHXZ", ptr: Ptr(values::hash_number::<u8> as *const ()) },
+    Export { name: "?Equals@uint8@default@@QEAA_NPE$AAVObject@Platform@@@Z", ptr: Ptr(values::equals::<u8, 8> as *const ()) },
+    Export { name: "??0int16@default@@QEAA@F@Z", ptr: Ptr(values::init::<i16> as *const ()) },
+    Export { name: "?GetType@int16@default@@QEAAPE$AAVType@Platform@@XZ", ptr: Ptr(values::get_type::<4> as *const ()) },
+    Export { name: "?GetHashCode@int16@default@@QEAAHXZ", ptr: Ptr(values::hash_repeated as *const ()) },
+    Export { name: "?Equals@int16@default@@QEAA_NPE$AAVObject@Platform@@@Z", ptr: Ptr(values::equals::<i16, 9> as *const ()) },
+    Export { name: "??0uint16@default@@QEAA@G@Z", ptr: Ptr(values::init::<u16> as *const ()) },
+    Export { name: "?GetType@uint16@default@@QEAAPE$AAVType@Platform@@XZ", ptr: Ptr(values::get_type::<5> as *const ()) },
+    Export { name: "?GetHashCode@uint16@default@@QEAAHXZ", ptr: Ptr(values::hash_number::<u16> as *const ()) },
+    Export { name: "?Equals@uint16@default@@QEAA_NPE$AAVObject@Platform@@@Z", ptr: Ptr(values::equals::<u16, 10> as *const ()) },
+    Export { name: "??0int32@default@@QEAA@H@Z", ptr: Ptr(values::init::<i32> as *const ()) },
+    Export { name: "?GetType@int32@default@@QEAAPE$AAVType@Platform@@XZ", ptr: Ptr(values::get_type::<6> as *const ()) },
+    Export { name: "?GetHashCode@int32@default@@QEAAHXZ", ptr: Ptr(values::hash_number::<i32> as *const ()) },
+    Export { name: "?Equals@int32@default@@QEAA_NPE$AAVObject@Platform@@@Z", ptr: Ptr(values::equals::<i32, 11> as *const ()) },
+    Export { name: "??0uint32@default@@QEAA@I@Z", ptr: Ptr(values::init::<u32> as *const ()) },
+    Export { name: "?GetType@uint32@default@@QEAAPE$AAVType@Platform@@XZ", ptr: Ptr(values::get_type::<7> as *const ()) },
+    Export { name: "?GetHashCode@uint32@default@@QEAAHXZ", ptr: Ptr(values::hash_number::<i32> as *const ()) },
+    Export { name: "?Equals@uint32@default@@QEAA_NPE$AAVObject@Platform@@@Z", ptr: Ptr(values::equals::<u32, 12> as *const ()) },
+    Export { name: "??0int64@default@@QEAA@_J@Z", ptr: Ptr(values::init::<i64> as *const ()) },
+    Export { name: "?GetType@int64@default@@QEAAPE$AAVType@Platform@@XZ", ptr: Ptr(values::get_type::<8> as *const ()) },
+    Export { name: "?GetHashCode@int64@default@@QEAAHXZ", ptr: Ptr(values::hash_long as *const ()) },
+    Export { name: "?Equals@int64@default@@QEAA_NPE$AAVObject@Platform@@@Z", ptr: Ptr(values::equals::<i64, 13> as *const ()) },
+    Export { name: "??0uint64@default@@QEAA@_K@Z", ptr: Ptr(values::init::<u64> as *const ()) },
+    Export { name: "?GetType@uint64@default@@QEAAPE$AAVType@Platform@@XZ", ptr: Ptr(values::get_type::<9> as *const ()) },
+    Export { name: "?GetHashCode@uint64@default@@QEAAHXZ", ptr: Ptr(values::hash_long as *const ()) },
+    Export { name: "?Equals@uint64@default@@QEAA_NPE$AAVObject@Platform@@@Z", ptr: Ptr(values::equals::<u64, 14> as *const ()) },
+    Export { name: "??0float32@default@@QEAA@M@Z", ptr: Ptr(crate::bridge_entry!(init_float)) },
+    Export { name: "?GetType@float32@default@@QEAAPE$AAVType@Platform@@XZ", ptr: Ptr(values::get_type::<10> as *const ()) },
+    Export { name: "?GetHashCode@float32@default@@QEAAHXZ", ptr: Ptr(values::hash_float as *const ()) },
+    Export { name: "?Equals@float32@default@@QEAA_NPE$AAVObject@Platform@@@Z", ptr: Ptr(values::equals::<f32, 15> as *const ()) },
+    Export { name: "??0float64@default@@QEAA@N@Z", ptr: Ptr(crate::bridge_entry!(init_double)) },
+    Export { name: "?GetType@float64@default@@QEAAPE$AAVType@Platform@@XZ", ptr: Ptr(values::get_type::<11> as *const ()) },
+    Export { name: "?GetHashCode@float64@default@@QEAAHXZ", ptr: Ptr(values::hash_double as *const ()) },
+    Export { name: "?Equals@float64@default@@QEAA_NPE$AAVObject@Platform@@@Z", ptr: Ptr(values::equals::<f64, 16> as *const ()) },
+    Export { name: "?GetType@Guid@Platform@@QEAAPE$AAVType@2@XZ", ptr: Ptr(values::get_type::<13> as *const ()) },
+    Export { name: "?GetHashCode@Guid@Platform@@QEAAHXZ", ptr: Ptr(values::hash_number::<i32> as *const ()) },
+    Export { name: "?GetCmdArguments@Details@Platform@@YAPEAPEA_WPEAH@Z", ptr: Ptr(values::cmd_arguments as *const ()) },
+    Export { name: "?<Dispose>@String@Platform@@UE$AAAXXZ", ptr: Ptr(values::dispose_string as *const ()) },
+
+    // Tracked C++/CX heap objects
+    Export { name: "?EnumerateAllocatedObjects@Heap@Details@Platform@@SAXPE$AAVHeapEntryHandler@23@@Z", ptr: Ptr(tracking::enumerate as *const ()) },
+
+    // Platform.Type and XAML TypeName
+    Export { name: "?GetType@Object@Platform@@QE$AAAPE$AAVType@2@XZ", ptr: Ptr(projection::obj_type as *const ()) },
+    Export { name: "?<Dispose>@Type@Platform@@UE$AAAXXZ", ptr: Ptr(projection::dispose as *const ()) },
+    Export { name: "??0Type@Platform@@QE$AAA@VIntPtr@1@@Z", ptr: Ptr(projection::pointer_ctor as *const ()) },
+    Export { name: "??0Type@Platform@@QE$AAA@VTypeName@Interop@Xaml@UI@Windows@@@Z", ptr: Ptr(projection::name_ctor as *const ()) },
+    Export { name: "??0Type@Platform@@QE$AAA@PE$AAVObject@1@@Z", ptr: Ptr(projection::object_ctor as *const ()) },
+    Export { name: "??BType@Platform@@SA?AVTypeName@Interop@Xaml@UI@Windows@@PE$AAV01@@Z", ptr: Ptr(projection::type_to_name as *const ()) },
+    Export { name: "??BType@Platform@@SAPE$AAV01@VTypeName@Interop@Xaml@UI@Windows@@@Z", ptr: Ptr(projection::name_to_type as *const ()) },
+
+    // C++/CX IBox secondary interfaces and HSTRING casts
+    Export { name: "?__abi_cast_String_to_Object@__abi_details@@YAPE$AAVObject@Platform@@PE$AAVString@3@@Z", ptr: Ptr(boxing::to_object as *const ()) },
+    Export { name: "?__abi_cast_Object_to_String@__abi_details@@YAPE$AAVString@Platform@@_NPE$AAVObject@3@@Z", ptr: Ptr(boxing::to_string as *const ()) },
+    Export { name: "?GetIBoxVtable@Details@Platform@@YAPEAXPEAX@Z", ptr: Ptr(boxing::box_vtable as *const ()) },
+    Export { name: "?GetIBoxArrayVtable@Details@Platform@@YAPEAXPEAX@Z", ptr: Ptr(boxing::array_vtable as *const ()) },
+
+    // Metadata attributes and projected value semantics
+    Export { name: "??0Attribute@Metadata@Platform@@QE$AAA@XZ", ptr: Ptr(attributes::base as *const ()) },
+    Export { name: "?Equals@Attribute@Metadata@Platform@@QE$AAA_NPE$AAVObject@3@@Z", ptr: Ptr(attributes::marker_equal as *const ()) },
+    Export { name: "?GetHashCode@Attribute@Metadata@Platform@@QE$AAAHXZ", ptr: Ptr(attributes::marker_hash::<0> as *const ()) },
+    Export { name: "?ToString@Attribute@Metadata@Platform@@QE$AAAPE$AAVString@3@XZ", ptr: Ptr(attributes::display::<0> as *const ()) },
+    Export { name: "??0STAThreadAttribute@Platform@@QE$AAA@XZ", ptr: Ptr(attributes::marker::<1> as *const ()) },
+    Export { name: "?Equals@STAThreadAttribute@Platform@@QE$AAA_NPE$AAVObject@2@@Z", ptr: Ptr(attributes::marker_equal as *const ()) },
+    Export { name: "?GetHashCode@STAThreadAttribute@Platform@@QE$AAAHXZ", ptr: Ptr(attributes::marker_hash::<0> as *const ()) },
+    Export { name: "?ToString@STAThreadAttribute@Platform@@QE$AAAPE$AAVString@2@XZ", ptr: Ptr(attributes::display::<1> as *const ()) },
+    Export { name: "??0MTAThreadAttribute@Platform@@QE$AAA@XZ", ptr: Ptr(attributes::marker::<2> as *const ()) },
+    Export { name: "?Equals@MTAThreadAttribute@Platform@@QE$AAA_NPE$AAVObject@2@@Z", ptr: Ptr(attributes::marker_equal as *const ()) },
+    Export { name: "?GetHashCode@MTAThreadAttribute@Platform@@QE$AAAHXZ", ptr: Ptr(attributes::marker_hash::<1> as *const ()) },
+    Export { name: "?ToString@MTAThreadAttribute@Platform@@QE$AAAPE$AAVString@2@XZ", ptr: Ptr(attributes::display::<2> as *const ()) },
+    Export { name: "??0OnePhaseConstructedAttribute@CompilerServices@Runtime@Platform@@QE$AAA@XZ", ptr: Ptr(attributes::marker::<3> as *const ()) },
+    Export { name: "?Equals@OnePhaseConstructedAttribute@CompilerServices@Runtime@Platform@@QE$AAA_NPE$AAVObject@4@@Z", ptr: Ptr(attributes::marker_equal as *const ()) },
+    Export { name: "?GetHashCode@OnePhaseConstructedAttribute@CompilerServices@Runtime@Platform@@QE$AAAHXZ", ptr: Ptr(attributes::marker_hash::<1> as *const ()) },
+    Export { name: "?ToString@OnePhaseConstructedAttribute@CompilerServices@Runtime@Platform@@QE$AAAPE$AAVString@4@XZ", ptr: Ptr(attributes::display::<3> as *const ()) },
+    Export { name: "?Equals@Delegate@Platform@@QE$AAA_NPE$AAVObject@2@@Z", ptr: Ptr(attributes::delegate_equal as *const ()) },
+    Export { name: "?GetHashCode@Delegate@Platform@@QE$AAAHXZ", ptr: Ptr(attributes::delegate_hash as *const ()) },
+    Export { name: "?ToString@Delegate@Platform@@QE$AAAPE$AAVString@2@XZ", ptr: Ptr(attributes::display::<4> as *const ()) },
+    Export { name: "??0ValueType@Platform@@QE$AAA@XZ", ptr: Ptr(attributes::base as *const ()) },
+    Export { name: "?Equals@ValueType@Platform@@QE$AAA_NPE$AAVObject@2@@Z", ptr: Ptr(attributes::value_equal as *const ()) },
+    Export { name: "?GetHashCode@ValueType@Platform@@QE$AAAHXZ", ptr: Ptr(attributes::value_hash as *const ()) },
+    Export { name: "?ToString@ValueType@Platform@@QE$AAAPE$AAVString@2@XZ", ptr: Ptr(attributes::value_display as *const ()) },
+    Export { name: "??0Enum@Platform@@QE$AAA@XZ", ptr: Ptr(attributes::base as *const ()) },
+    Export { name: "?Equals@Enum@Platform@@QE$AAA_NPE$AAVObject@2@@Z", ptr: Ptr(attributes::value_equal as *const ()) },
+    Export { name: "?GetHashCode@Enum@Platform@@QE$AAAHXZ", ptr: Ptr(attributes::value_hash as *const ()) },
+    Export { name: "?ToString@Enum@Platform@@QE$AAAPE$AAVString@2@XZ", ptr: Ptr(attributes::value_display as *const ()) },
+
+    // WinRT apartment marshalling
+    Export { name: "?GetObjectContext@Details@Platform@@YAPEAUIUnknown@@XZ", ptr: Ptr(context::context as *const ()) },
+    Export { name: "?GetProxyImpl@Details@Platform@@YAJPEAUIUnknown@@AEBU_GUID@@0PEAPEAU3@@Z", ptr: Ptr(context::get_proxy as *const ()) },
+    Export { name: "?ReleaseInContextImpl@Details@Platform@@YAJPEAUIUnknown@@0@Z", ptr: Ptr(context::release as *const ()) },
+
+    // WRL module lookup and teardown
+    Export { name: "?GetActivationFactory@Details@Platform@@YAJPEAVModuleBase@1WRL@Microsoft@@PEAUHSTRING__@@PEAPEAUIActivationFactory@@@Z", ptr: Ptr(module::factory as *const ()) },
+    Export { name: "?TerminateModule@Details@Platform@@YA_NPEAVModuleBase@1WRL@Microsoft@@@Z", ptr: Ptr(module::terminate as *const ()) },
+    Export { name: "?RunApplicationServer@Details@Platform@@YAXPEAPEAVModuleBase@1WRL@Microsoft@@PEAPEAU__abi_Module@@PEB_W@Z", ptr: Ptr(module::application as *const ()) },
+
+    // Process-local WRL activation server
+    Export { name: "?RegisterFactories@Details@Platform@@YAPE$AAVObject@2@PEAPEAVModuleBase@1WRL@Microsoft@@PEAPEAU__abi_Module@@P6AXXZ@Z", ptr: Ptr(module::server::register as *const ()) },
+    Export { name: "?RunServer@Details@Platform@@YAXPEAPEAVModuleBase@1WRL@Microsoft@@PEAPEAU__abi_Module@@PEB_W@Z", ptr: Ptr(module::server::run as *const ()) },
+
     // Initialization, activation & IIDs
     Export { name: "?InitializeData@Details@Platform@@YAJH@Z", ptr: Ptr(initialize_data as *const ()) },
     Export { name: "?UninitializeData@Details@Platform@@YAXH@Z", ptr: Ptr(uninitialize_data as *const ()) },

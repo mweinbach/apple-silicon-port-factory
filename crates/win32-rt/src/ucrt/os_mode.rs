@@ -9,6 +9,13 @@
 //! The three existing explicit wrappers stay in runtime and string.
 //! In particular, `_o_mbsnbcmp_l` has no identically spelled base name.
 
+// @exports _o__dnorm _o___stdio_common_vsprintf_p _o__timespec64_get
+pub(crate) use super::math::_dnorm as _o__dnorm;
+pub(crate) use super::printf::__stdio_common_vsprintf_p as _o___stdio_common_vsprintf_p;
+// @exports _o__resetstkoflw
+pub(crate) use super::runtime::_resetstkoflw as _o__resetstkoflw;
+pub(crate) use super::time::_timespec64_get as _o__timespec64_get;
+
 pub(crate) use super::conio::{
     _cgets as _o__cgets, _cgets_s as _o__cgets_s, _cgetws as _o__cgetws, _cgetws_s as _o__cgetws_s,
     _cputws as _o__cputws, _getch_nolock as _o__getch_nolock, _getche as _o__getche,

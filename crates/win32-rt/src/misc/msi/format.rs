@@ -274,6 +274,7 @@ mod tests {
             modes: HashMap::new(),
             feature_attrs: HashMap::new(),
             feature_plan: Default::default(),
+            messages: Default::default(),
         };
         for (template, expected) in [
             ("[[A]] [Raw] [2]", "value [B] value"),

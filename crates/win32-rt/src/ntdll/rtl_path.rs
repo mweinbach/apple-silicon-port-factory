@@ -417,12 +417,19 @@ fn nt_name(name: &[u16]) -> Result<(Vec<u16>, Option<usize>), NTSTATUS> {
     Ok((result, part))
 }
 
-unsafe fn allocate_nt_path(
+pub unsafe extern "win64" fn RtlDosPathNameToNtPathName_U_WithStatus(
     dos: LPCWSTR,
     nt: *mut UNICODE_STRING,
     part: *mut LPWSTR,
     directory: *mut u8,
 ) -> NTSTATUS {
+    use crate::kernel32::{guest, memory};
+    if (!directory.is_null() && memory::inaccessible(directory as usize, 24, true).is_some())
+        || (!part.is_null() && memory::inaccessible(part as usize, 8, true).is_some())
+        || (!nt.is_null() && memory::inaccessible(nt as usize, 16, true).is_some())
+    {
+        return super::STATUS_ACCESS_VIOLATION;
+    }
     if !directory.is_null() {
         // The absolute path has no borrowed CURDIR (UNICODE_STRING + HANDLE).
         directory.write_bytes(0, 24);
@@ -430,7 +437,15 @@ unsafe fn allocate_nt_path(
     if nt.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let (units, offset) = match nt_name(&wide_vec_unaligned(dos)) {
+    if dos.is_null() {
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+    let source = match guest::wide(dos, 32768) {
+        Ok(v) => v,
+        Err(err::ERROR_NOACCESS) => return super::STATUS_ACCESS_VIOLATION,
+        Err(_) => return 0xc000_0106u32 as i32, // STATUS_NAME_TOO_LONG
+    };
+    let (units, offset) = match nt_name(&source) {
         Ok(path) => path,
         Err(status) => return status,
     };
@@ -459,7 +474,7 @@ pub unsafe extern "win64" fn RtlDosPathNameToNtPathName_U(
     part: *mut LPWSTR,
     relative: *mut u8,
 ) -> u8 {
-    (allocate_nt_path(dos, nt, part, relative) == STATUS_SUCCESS) as u8
+    (RtlDosPathNameToNtPathName_U_WithStatus(dos, nt, part, relative) == STATUS_SUCCESS) as u8
 }
 
 pub unsafe extern "win64" fn RtlDosPathNameToRelativeNtPathName_U_WithStatus(
@@ -471,9 +486,12 @@ pub unsafe extern "win64" fn RtlDosPathNameToRelativeNtPathName_U_WithStatus(
     // Like Wine, resolve to an owned absolute path. There is no borrowed
     // directory handle for the caller to keep alive.
     if !relative.is_null() {
+        if crate::kernel32::memory::inaccessible(relative as usize, 32, true).is_some() {
+            return super::STATUS_ACCESS_VIOLATION;
+        }
         relative.write_bytes(0, 32);
     }
-    allocate_nt_path(dos, nt, part, null_mut())
+    RtlDosPathNameToNtPathName_U_WithStatus(dos, nt, part, null_mut())
 }
 
 pub unsafe extern "win64" fn RtlDosPathNameToRelativeNtPathName_U(
@@ -484,6 +502,20 @@ pub unsafe extern "win64" fn RtlDosPathNameToRelativeNtPathName_U(
 ) -> u8 {
     (RtlDosPathNameToRelativeNtPathName_U_WithStatus(dos, nt, part, relative) == STATUS_SUCCESS)
         as u8
+}
+
+pub unsafe extern "win64" fn RtlReleaseRelativeName(relative: *mut u8) {
+    // An absolute converted name owns its string independently, and
+    // carries no directory reference. Neither its buffer nor a handle
+    // copied into a foreign RTL_RELATIVE_NAME belongs to this function.
+    if relative.is_null() {
+        return;
+    }
+    if let Ok(value) = super::registry::read(relative.wrapping_add(24)).map(usize::from_le_bytes) {
+        if value != 0 {
+            log::warn!("ntdll: ignoring a foreign RTL_RELATIVE_NAME current-directory reference");
+        }
+    }
 }
 
 pub unsafe extern "win64" fn RtlIsNameLegalDOS8Dot3(
@@ -672,6 +704,20 @@ mod tests {
 
             dir.fill(0xa5);
             assert_eq!(
+                RtlDosPathNameToNtPathName_U_WithStatus(
+                    input.as_ptr(),
+                    &mut nt,
+                    &mut part,
+                    dir.as_mut_ptr().add(1)
+                ),
+                STATUS_SUCCESS
+            );
+            assert_eq!(from_wide(part), "file");
+            assert_eq!(&dir[25..], &[0xa5; 9]);
+            super::super::RtlFreeUnicodeString(&mut nt);
+
+            dir.fill(0xa5);
+            assert_eq!(
                 RtlDosPathNameToRelativeNtPathName_U_WithStatus(
                     std::ptr::null(),
                     &mut nt,
@@ -681,6 +727,7 @@ mod tests {
                 STATUS_OBJECT_NAME_INVALID
             );
             assert_eq!(dir[0], 0xa5);
+            RtlReleaseRelativeName(dir.as_mut_ptr().add(1));
             assert_eq!(&dir[1..33], &[0; 32]);
             assert_eq!(dir[33], 0xa5);
         }

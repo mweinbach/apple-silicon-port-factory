@@ -1,11 +1,15 @@
-//! Process-local classic event logs. No host logging, remote RPC, file backups
-//! or security audit access. The record store and notifications are native Rust.
+//! Process-local classic event logs. No host logging, remote RPC or
+//! security audit access. The record store and notifications are native Rust.
 //!
 //! Win32 contracts adapted from Wine 12.0-rc2, dlls/advapi32/advapi32.spec,
 //! dlls/advapi32/eventlog.c, dlls/advapi32/tests/eventlog.c and
 //! include/{winbase,winnt,winerror}.h. Copyright 1995 Sven Verdoolaege,
 //! 1998 Juergen Schmied, 2003 Mike Hearn, 2009 Paul Vriens and Wine contributors.
 //! SPDX-License-Identifier: LGPL-2.1-or-later (see LICENSE-LGPL-2.1).
+
+#[path = "eventlog_backup.rs"]
+mod backup;
+pub use backup::{BackupEventLogA, BackupEventLogW, OpenBackupEventLogA, OpenBackupEventLogW};
 
 use super::{access, err, policy};
 use crate::handles::{self, Event, KObject};
@@ -15,7 +19,7 @@ use crate::ntdll::{
 };
 use crate::types::err::{
     ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    ERROR_INVALID_PARAMETER,
 };
 use crate::types::{BOOL, FALSE, HANDLE, LPCSTR, LPCWSTR, NTSTATUS, TRUE};
 use std::collections::{BTreeMap, HashMap};
@@ -171,6 +175,7 @@ impl Watch {
 
 #[derive(Default)]
 struct Channel {
+    immutable: bool,
     first: u64,
     records: Vec<Record>,
     bytes: usize,
@@ -343,6 +348,9 @@ pub unsafe extern "win64" fn NotifyChangeEventLog(handle: HANDLE, event: HANDLE)
         return err(ERROR_INVALID_HANDLE, FALSE);
     }
     let mut channel = reader.channel.lock().unwrap();
+    if channel.immutable {
+        return err(ERROR_ACCESS_DENIED, FALSE);
+    }
     channel.watchers.retain(|watch| watch.resolve().is_some());
     let watch = Watch {
         reader: handle as usize,
@@ -354,16 +362,20 @@ pub unsafe extern "win64" fn NotifyChangeEventLog(handle: HANDLE, event: HANDLE)
     TRUE
 }
 
-fn clear(handle: HANDLE, backup_requested: bool) -> BOOL {
+unsafe fn clear(handle: HANDLE, name: *const u8, wide: bool) -> BOOL {
     let Some(log) = handles::get_as::<LogHandle>(handle) else {
         return err(ERROR_INVALID_HANDLE, FALSE);
     };
-    if backup_requested {
-        // Clearing without having created a requested backup would lose data.
-        return err(ERROR_NOT_SUPPORTED, FALSE);
-    }
     let events = {
         let mut channel = log.channel.lock().unwrap();
+        if channel.immutable {
+            return err(ERROR_ACCESS_DENIED, FALSE);
+        }
+        if !name.is_null() {
+            if let Err(code) = backup::save(&channel, name, wide) {
+                return err(code, FALSE);
+            }
+        }
         channel.first += channel.records.len() as u64;
         channel.records.clear();
         channel.full = false;
@@ -377,11 +389,11 @@ fn clear(handle: HANDLE, backup_requested: bool) -> BOOL {
 }
 
 pub unsafe extern "win64" fn ClearEventLogA(handle: HANDLE, backup: LPCSTR) -> BOOL {
-    clear(handle, !backup.is_null())
+    clear(handle, backup, false)
 }
 
 pub unsafe extern "win64" fn ClearEventLogW(handle: HANDLE, backup: LPCWSTR) -> BOOL {
-    clear(handle, !backup.is_null())
+    clear(handle, backup.cast(), true)
 }
 
 pub unsafe extern "win64" fn GetEventLogInformation(
@@ -449,6 +461,9 @@ impl LogHandle {
         names.push(0);
 
         let mut channel = self.channel.lock().unwrap();
+        if channel.immutable {
+            return Err(ERROR_ACCESS_DENIED);
+        }
         if channel.full {
             return Err(ERROR_LOG_FILE_FULL);
         }
@@ -1379,7 +1394,7 @@ mod tests {
             assert_eq!(out.read_unaligned(), 0);
             assert_eq!(simple_report(log, 1), TRUE);
             assert_eq!(ClearEventLogA(log, c"file.evt".as_ptr().cast()), FALSE);
-            assert_eq!(last_error(), ERROR_NOT_SUPPORTED);
+            assert_eq!(last_error(), crate::types::err::ERROR_PRIVILEGE_NOT_HELD);
             assert_eq!(GetNumberOfEventLogRecords(log, out), TRUE);
             assert_eq!(out.read_unaligned(), 1);
             assert_eq!(CloseEventLog(log), TRUE);

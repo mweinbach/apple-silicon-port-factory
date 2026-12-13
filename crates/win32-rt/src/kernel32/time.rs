@@ -11,6 +11,13 @@ use crate::types::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+mod settings;
+pub(crate) use settings::set_zone_info;
+// @exports SetTimeZoneInformation SetSystemTimeAdjustment
+pub use settings::{
+    SetTimeZoneInformation, SetSystemTimeAdjustment,
+};
+
 mod zone_data;
 mod zones;
 pub(crate) use zones::for_each_zone_value;

@@ -5,7 +5,8 @@
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
 use super::*;
-use crate::misc::ole32::{CoCreateInstance, CoGetClassObject, GetClassFile};
+use crate::misc::combase::activation::{self, Source};
+use crate::misc::ole32::{create_resolved, get_resolved_class_object, GetClassFile};
 
 const IID_ITEM_CONTAINER: Guid = guid("0000011c-0000-0000-c000-000000000046");
 const IID_ACTIVATOR: Guid = guid("00000140-0000-0000-c000-000000000046");
@@ -125,24 +126,24 @@ unsafe fn bind_class(id: &Guid, ctx: Interface, left: Interface, iid: &Guid) -> 
     let opts = options(ctx)?;
     let mut out = null_mut();
     let hr = if left.is_null() {
+        let id = activation::resolve(Source::Moniker, *id)?;
         if opts.class_context & 3 == 0 {
             // Local server registrations can be backed by a live guest
             // factory. Never resolve an in-process DLL for this request.
             if opts.class_context & 4 != 0 {
-                if let Some(factory) = crate::misc::ole32::find_registered_class_object(
-                    &id.to_bytes(),
-                    opts.class_context,
-                ) {
+                if let Some(factory) =
+                    activation::registered_factory(&id.to_bytes(), opts.class_context, true)?
+                {
                     return query(factory.as_ptr(), iid);
                 }
             }
             return Err(crate::misc::ole32::REGDB_E_CLASSNOTREG);
         }
-        CoGetClassObject(
-            (id as *const Guid).cast(),
+        get_resolved_class_object(
+            id.to_bytes(),
             opts.class_context,
-            null_mut(),
-            (iid as *const Guid).cast(),
+            true,
+            iid.to_bytes(),
             &mut out,
         )
     } else {
@@ -217,7 +218,8 @@ unsafe fn bind_file(
             }
             let mut clsid = Guid::ZERO;
             succeeds(GetClassFile(file.as_ptr(), &mut clsid))?;
-            let hr = CoCreateInstance(
+            let clsid = activation::resolve(Source::Moniker, clsid)?;
+            let hr = create_resolved(
                 clsid.to_bytes().as_ptr(),
                 null_mut(),
                 opts.class_context & 3,

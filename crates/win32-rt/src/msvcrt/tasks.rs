@@ -1,4 +1,4 @@
-//! VC120 and ConcRT140 structured collections and ConcRT140 task groups.
+//! Structured collections and VC10 through ConcRT140 task groups.
 //!
 //! Scheduler, completion and beacon semantics adapted from Wine 12.0-rc2
 //! dlls/msvcrt/concurrency.c, Copyright 2017 Piotr Caban. Test cases follow
@@ -13,7 +13,7 @@
 //! threadpool, so cancellation and helping can retire a stack chore before
 //! a delayed pool callback runs.
 
-use crate::misc::concrt140::{schedule_chore, task_context, task_scheduler};
+use crate::misc::concrt140::{cancellation, schedule_chore, task_context, task_scheduler};
 use crate::ucrt::cxx::{throw_concurrency_failure, ConcurrencyFailure};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,7 +64,7 @@ const _: () = {
     assert!(offset_of!(Chore, wrapper) == 24);
 };
 
-// VC14's task_group embeds _TaskCollection (MSVC 14.16 concrt.h). Only
+// VC11 and later task_group embed _TaskCollection (MSVC 14.16 concrt.h). Only
 // the first 48 bytes are shared with _StructuredTaskCollection. In
 // particular, the word at +48 is not a waiter for an unstructured group.
 // The queue, tracking list, and event are private to the implementation.
@@ -110,12 +110,51 @@ const _: () = {
     assert!(size_of::<Chore>() == 32);
 };
 
+// In x64 VC10 the token slot does not exist. The common execution state
+// starts eight bytes earlier, and the embedded event ends at +0x90
+// instead of +0xa8. Keep the original guest address as the chore owner.
+// The unstructured constructor selects the layout for all later jobs
+// and waiters. A structured VC10 object is constructed inline. Its PE
+// exports read context at +16, count/finished at +24/+28, exception at
+// +32 and the waiter at +40. Never write the VC11 waiter at +48.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TaskLayout {
+    Vc10,
+    #[default]
+    WithToken,
+}
+
+#[repr(C)]
+struct Progress {
+    context: usize,
+    count: i32,
+    finished: i32,
+    exception: usize,
+}
+
+impl TaskLayout {
+    unsafe fn progress(self, group: *mut Collection) -> *mut Progress {
+        let offset = match self {
+            Self::Vc10 => 16,
+            Self::WithToken => std::mem::offset_of!(Collection, context),
+        };
+        group.cast::<u8>().add(offset).cast()
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Progress>() == 24);
+    assert!(std::mem::offset_of!(Progress, exception) == 16);
+};
+
 struct TaskGroup {
+    layout: TaskLayout,
     // A caller entering during an earlier wait must observe its result
     // even when the next invocation has already reset the guest fields.
     result: Arc<AtomicI32>,
     scheduled: bool,
-    unsupported_token: bool,
+    token: usize,
+    token_cancelled: bool,
     closing: bool,
     async_owner: usize,
     notifications: usize,
@@ -130,6 +169,7 @@ enum Lifetime {
 
 #[derive(Clone, Copy)]
 struct Job {
+    layout: TaskLayout,
     lifetime: Lifetime,
     collection: usize,
     chore: usize,
@@ -148,6 +188,7 @@ struct Beacon {
 // guest's parent field may be uninitialized before inlining.
 #[derive(Default)]
 struct Group {
+    layout: TaskLayout,
     // Different threads may be waiting on one unstructured group from
     // different parents. All active parent edges participate in cancel.
     parents: BTreeSet<usize>,
@@ -207,6 +248,12 @@ impl Drop for Scope {
     }
 }
 
+// VC11 PPL throws the public task_canceled type. The private
+// _Interruption_exception used by the CRT has a distinct RTTI name.
+pub(crate) unsafe extern "win64" fn cancel_current_task() -> ! {
+    throw_concurrency_failure(ConcurrencyFailure::TaskCanceled, None)
+}
+
 pub(crate) fn current_canceling() -> u8 {
     // A scheduled job retains its collection through the callback. Inline
     // work borrows the collection from its caller until _RunAndWait returns.
@@ -214,9 +261,25 @@ pub(crate) fn current_canceling() -> u8 {
 }
 
 // Callers hold STATE when inspecting or changing shared guest fields.
-unsafe fn cancelled(collection: *const Collection) -> bool {
-    !collection.is_null()
-        && ptr::addr_of!((*collection).exception).read_unaligned() & CANCELLED_BIT != 0
+fn layout(state: &Tasks, collection: *const Collection) -> TaskLayout {
+    state
+        .unstructured
+        .get(&(collection as usize))
+        .map(|group| group.layout)
+        .or_else(|| state.groups.get(&(collection as usize)).map(|g| g.layout))
+        .unwrap_or_default()
+}
+
+unsafe fn cancelled(state: &Tasks, collection: *const Collection) -> bool {
+    cancelled_at(layout(state, collection), collection)
+}
+
+unsafe fn cancelled_at(kind: TaskLayout, collection: *const Collection) -> bool {
+    if collection.is_null() {
+        return false;
+    }
+    let progress = kind.progress(collection.cast_mut());
+    ptr::addr_of!((*progress).exception).read_unaligned() & CANCELLED_BIT != 0
 }
 
 pub(crate) unsafe extern "win64" fn m120_stc_ctor(
@@ -231,13 +294,16 @@ pub(crate) unsafe extern "win64" fn m120_stc_ctor(
         ptr::addr_of_mut!((*this).inline_flags).write_unaligned(0x1fff_ffff);
         ptr::addr_of_mut!((*this).finished).write_unaligned(INITIAL);
         // MSVC pplcancellation_token.h uses 2 for explicit "none" and
-        // null for the default token policy. A live external token owns
-        // its callback list and refcounts. Without an ABI for that list,
-        // retaining a raw pointer could outlive the guest token. Construct
-        // a cancelled collection so the caller sees cancellation on wait
-        // and cannot start work that would miss a cancellation request.
+        // null for the default token policy. A live token owns a
+        // registration that cancels this collection. An unrecognized
+        // pointer cannot be retained safely, so block admission.
+        if !token.is_null() {
+            ptr::addr_of_mut!((*this).context).write_unaligned(task_context());
+        }
         if token.is_null() || token as usize == 2 {
             ptr::addr_of_mut!((*this).token).write_unaligned(token as usize);
+        } else if let Some(tag) = cancellation::attach(this, token as usize) {
+            ptr::addr_of_mut!((*this).token).write_unaligned(tag);
         } else {
             ptr::addr_of_mut!((*this).exception).write_unaligned(CANCELLED_BIT);
             log::warn!("ConcRT _StructuredTaskCollection: external cancellation token unsupported, group cancelled");
@@ -247,8 +313,8 @@ pub(crate) unsafe extern "win64" fn m120_stc_ctor(
 }
 
 pub(crate) unsafe extern "win64" fn m120_stc_is_canceling(this: *const Collection) -> u8 {
-    let _guard = tasks();
-    u8::from(cancelled(this))
+    let state = tasks();
+    u8::from(cancelled(&state, this))
 }
 
 pub(crate) unsafe extern "win64" fn m120_cancel_beacon_ctor(this: *mut usize) -> *mut usize {
@@ -258,6 +324,7 @@ pub(crate) unsafe extern "win64" fn m120_cancel_beacon_ctor(this: *mut usize) ->
     let mut state = tasks();
     let collection = current();
     let signals = Box::new(AtomicI32::new(i32::from(cancelled(
+        &state,
         collection as *const Collection,
     ))));
     this.write_unaligned(signals.as_ptr() as usize);
@@ -285,7 +352,7 @@ pub(crate) unsafe extern "win64" fn m120_cancel_beacon_confirm(this: *mut usize)
     let Some(beacon) = state.beacons.get(&(this as usize)) else {
         return 0;
     };
-    if cancelled(current() as *const Collection) {
+    if cancelled(&state, current() as *const Collection) {
         1
     } else {
         beacon.signals.fetch_sub(1, Ordering::SeqCst);
@@ -293,8 +360,9 @@ pub(crate) unsafe extern "win64" fn m120_cancel_beacon_confirm(this: *mut usize)
     }
 }
 
-unsafe fn set_context_once(this: *mut Collection, context: usize) {
-    let slot = ptr::addr_of_mut!((*this).context);
+unsafe fn set_context_once(kind: TaskLayout, this: *mut Collection, context: usize) {
+    let progress = kind.progress(this);
+    let slot = ptr::addr_of_mut!((*progress).context);
     if slot.read_unaligned() == 0 {
         slot.write_unaligned(context);
     }
@@ -302,21 +370,27 @@ unsafe fn set_context_once(this: *mut Collection, context: usize) {
 
 // MSVC structured_task_group::cancel applies transitively to the
 // active subtree. An explicitly supplied cancellation token isolates its
-// group. The only supported explicit input here is the "none" sentinel.
-unsafe fn enter_group(state: &mut Tasks, this: *mut Collection, context: usize) -> bool {
-    if cancelled(this) {
+// group. This also applies to the explicit "none" sentinel.
+unsafe fn enter_group(
+    state: &mut Tasks,
+    this: *mut Collection,
+    context: usize,
+    kind: TaskLayout,
+) -> bool {
+    if cancelled_at(kind, this) {
         return false;
     }
     let key = this as usize;
     let outer = current();
     let inherit = outer != key
         && state.groups.contains_key(&outer)
-        && ptr::addr_of!((*this).token).read_unaligned() == 0;
-    if inherit && cancelled(outer as *const Collection) {
-        cancel_locked(state, this, context);
+        && (kind == TaskLayout::Vc10 || ptr::addr_of!((*this).token).read_unaligned() == 0);
+    if inherit && cancelled(state, outer as *const Collection) {
+        cancel_at(state, this, context, kind);
         return false;
     }
     let group = state.groups.entry(key).or_default();
+    group.layout = kind;
     if inherit {
         group.parents.insert(outer);
     }
@@ -365,11 +439,13 @@ unsafe fn finish(
         if job.chore != 0 && matches!(job.lifetime, Lifetime::Borrowed) {
             retained.insert(job.chore, job.collection);
         }
-        let count = ptr::addr_of_mut!((*collection).count);
+        let progress = job.layout.progress(collection);
+        let count = ptr::addr_of_mut!((*progress).count);
         count.write_unaligned(count.read_unaligned().saturating_sub(1));
         return;
     }
-    let finished = ptr::addr_of_mut!((*collection).finished);
+    let progress = job.layout.progress(collection);
+    let finished = ptr::addr_of_mut!((*progress).finished);
     // Before the wait, this counts completed chores. During a wait it is
     // negative until all previously scheduled chores have completed.
     let done = finished.read_unaligned();
@@ -381,7 +457,12 @@ unsafe fn finish(
 }
 
 unsafe fn cancel_locked(state: &mut Tasks, this: *mut Collection, context: usize) {
-    set_context_once(this, context);
+    let kind = layout(state, this);
+    cancel_at(state, this, context, kind);
+}
+
+unsafe fn cancel_at(state: &mut Tasks, this: *mut Collection, context: usize, kind: TaskLayout) {
+    set_context_once(kind, this, context);
     // Snapshot descendants while their jobs and waiters retain the guest
     // objects. Completion cannot retire an object until STATE is released.
     let mut affected = BTreeSet::from([this as usize]);
@@ -398,7 +479,13 @@ unsafe fn cancel_locked(state: &mut Tasks, this: *mut Collection, context: usize
     }
     for &key in &affected {
         let collection = key as *mut Collection;
-        let slot = ptr::addr_of_mut!((*collection).exception);
+        let member = if collection == this {
+            kind
+        } else {
+            layout(state, collection)
+        };
+        let progress = member.progress(collection);
+        let slot = ptr::addr_of_mut!((*progress).exception);
         let bits = slot.read_unaligned();
         if bits & CANCELLED_BIT == 0 {
             slot.write_unaligned(bits | CANCELLED_BIT);
@@ -474,7 +561,8 @@ unsafe fn dispatch(ticket: usize) {
             return;
         }
         job.started = true;
-        (*job, !cancelled(job.collection as *const Collection))
+        let job = *job;
+        (job, !cancelled(&state, job.collection as *const Collection))
     };
     process(ticket, job, run);
 }
@@ -555,6 +643,7 @@ unsafe extern "win64" fn chore_wrapper(chore: *mut Chore) {
 }
 
 unsafe fn queue(
+    kind: TaskLayout,
     this: *mut Collection,
     chore: *mut Chore,
     wrapper: usize,
@@ -570,21 +659,22 @@ unsafe fn queue(
             Some(c"Chore scheduled multiple times"),
         );
     }
-    let count = ptr::addr_of_mut!((*this).count);
+    let progress = kind.progress(this);
+    let count = ptr::addr_of_mut!((*progress).count);
     let (Some(total), Some(ticket)) = (
         count.read_unaligned().checked_add(1),
         state.sequence.checked_add(1),
     ) else {
-        cancel_locked(&mut state, this, context);
+        cancel_at(&mut state, this, context, kind);
         drop(state);
         log::error!("ConcRT task queue counter exhausted");
         return None;
     };
-    if !enter_group(&mut state, this, context) {
+    if !enter_group(&mut state, this, context, kind) {
         return None;
     }
     state.sequence = ticket;
-    set_context_once(this, context);
+    set_context_once(kind, this, context);
     owner.write_unaligned(this as usize);
     ptr::addr_of_mut!((*chore).wrapper).write_unaligned(wrapper);
     count.write_unaligned(total);
@@ -592,6 +682,7 @@ unsafe fn queue(
     state.jobs.insert(
         ticket,
         Job {
+            layout: kind,
             collection: this as usize,
             chore: chore as usize,
             scheduler,
@@ -603,7 +694,8 @@ unsafe fn queue(
     Some(ticket)
 }
 
-pub(crate) unsafe extern "win64" fn m120_stc_schedule_loc(
+unsafe fn schedule_structured(
+    kind: TaskLayout,
     this: *mut Collection,
     chore: *mut Chore,
     placement: *mut c_void,
@@ -619,7 +711,7 @@ pub(crate) unsafe extern "win64" fn m120_stc_schedule_loc(
     crate::register_native_va(proc_va as u64, proc_va);
     crate::register_native_va(wrapper as u64, wrapper);
 
-    let Some(ticket) = queue(this, chore, wrapper, scheduler, context) else {
+    let Some(ticket) = queue(kind, this, chore, wrapper, scheduler, context) else {
         return;
     };
 
@@ -629,13 +721,25 @@ pub(crate) unsafe extern "win64" fn m120_stc_schedule_loc(
     }
 }
 
+pub(crate) unsafe extern "win64" fn m120_stc_schedule_loc(
+    this: *mut Collection,
+    chore: *mut Chore,
+    placement: *mut c_void,
+) {
+    schedule_structured(TaskLayout::WithToken, this, chore, placement)
+}
+
+pub(crate) unsafe extern "win64" fn m100_stc_schedule(this: *mut Collection, chore: *mut Chore) {
+    schedule_structured(TaskLayout::Vc10, this, chore, ptr::null_mut())
+}
+
 pub(crate) unsafe extern "win64" fn m120_stc_schedule(this: *mut Collection, chore: *mut Chore) {
     m120_stc_schedule_loc(this, chore, ptr::null_mut())
 }
 
 // Help by running queued chores from this collection, newest first. Waits
 // use a sidecar condition variable so no unaligned atomic wait is necessary.
-unsafe fn wait(this: *mut Collection, joined: bool) -> i32 {
+unsafe fn wait(this: *mut Collection, joined: bool, kind: TaskLayout) -> i32 {
     let scheduler = task_scheduler();
     let context = task_context();
     let mut state = tasks();
@@ -651,9 +755,12 @@ unsafe fn wait(this: *mut Collection, joined: bool) -> i32 {
             continue;
         }
 
-        ptr::addr_of_mut!((*this).event).write_unaligned(context);
-        let count = ptr::addr_of_mut!((*this).count);
-        let finished = ptr::addr_of_mut!((*this).finished);
+        let progress = kind.progress(this);
+        // Both structured layouts place the waiter immediately after
+        // the common progress fields. VC10 ends after this pointer.
+        progress.add(1).cast::<usize>().write_unaligned(context);
+        let count = ptr::addr_of_mut!((*progress).count);
+        let finished = ptr::addr_of_mut!((*progress).finished);
         let total = count.read_unaligned();
         let done = finished.read_unaligned();
         count.write_unaligned(0);
@@ -668,7 +775,7 @@ unsafe fn wait(this: *mut Collection, joined: bool) -> i32 {
         let balance = -i32::try_from(outstanding).unwrap_or(i32::MAX);
         finished.write_unaligned(balance);
         if delta.checked_sub(total) != Some(balance) {
-            cancel_locked(&mut state, this, context);
+            cancel_at(&mut state, this, context, kind);
             drop(state);
             log::warn!("ConcRT completion counters do not match live chores");
             state = tasks();
@@ -678,16 +785,17 @@ unsafe fn wait(this: *mut Collection, joined: bool) -> i32 {
             if joined {
                 leave_group(&mut state.groups, this as usize);
             }
-            return if cancelled(this) { CANCELED } else { COMPLETED };
+            return if cancelled_at(kind, this) {
+                CANCELED
+            } else {
+                COMPLETED
+            };
         }
         state = CHANGED.wait(state).unwrap_or_else(|e| e.into_inner());
     }
 }
 
-pub(crate) unsafe extern "win64" fn m120_stc_run_and_wait(
-    this: *mut Collection,
-    chore: *mut Chore,
-) -> i32 {
+unsafe fn run_structured(kind: TaskLayout, this: *mut Collection, chore: *mut Chore) -> i32 {
     if this.is_null() || on_stack(this as usize) {
         log::warn!("ConcRT cannot wait on a null or currently executing collection");
         return 0;
@@ -701,19 +809,59 @@ pub(crate) unsafe extern "win64" fn m120_stc_run_and_wait(
             Some(c"Chore scheduled multiple times"),
         );
     }
-    let joined = enter_group(&mut state, this, context);
+    let joined = enter_group(&mut state, this, context, kind);
     drop(state);
     if joined && !chore.is_null() {
         execute(this, chore);
     }
-    wait(this, joined)
+    wait(this, joined, kind)
+}
+
+pub(crate) unsafe extern "win64" fn m120_stc_run_and_wait(
+    this: *mut Collection,
+    chore: *mut Chore,
+) -> i32 {
+    run_structured(TaskLayout::WithToken, this, chore)
+}
+
+pub(crate) unsafe extern "win64" fn m100_stc_run_and_wait(
+    this: *mut Collection,
+    chore: *mut Chore,
+) -> i32 {
+    run_structured(TaskLayout::Vc10, this, chore)
+}
+
+pub(crate) unsafe extern "win64" fn m100_stc_cancel(this: *mut Collection) {
+    if !this.is_null() {
+        let context = task_context();
+        cancel_at(&mut tasks(), this, context, TaskLayout::Vc10);
+    }
+}
+
+pub(crate) unsafe extern "win64" fn m100_stc_is_canceling(this: *const Collection) -> u8 {
+    if this.is_null() {
+        return 0;
+    }
+    let context = task_context();
+    let _guard = tasks();
+    set_context_once(TaskLayout::Vc10, this.cast_mut(), context);
+    u8::from(cancelled_at(TaskLayout::Vc10, this))
+}
+
+pub(crate) unsafe extern "win64" fn m100_stc_abort(this: *mut Collection) {
+    if !this.is_null() {
+        m100_stc_cancel(this);
+        if !on_stack(this as usize) {
+            wait(this, false, TaskLayout::Vc10);
+        }
+    }
 }
 
 pub(crate) unsafe extern "win64" fn m120_stc_abort(this: *mut Collection) {
     if !this.is_null() {
         m120_stc_cancel(this);
         if !on_stack(this as usize) {
-            wait(this, false);
+            wait(this, false, TaskLayout::WithToken);
         }
     }
 }
@@ -730,12 +878,13 @@ pub(crate) unsafe extern "win64" fn m120_stc_dtor(this: *mut Collection) {
         // MSVC _TaskCleanup joins first: queued tasks can own references
         // into a caller's stack. No lock or Rust-owned data crosses a throw.
         m120_stc_abort(this);
-        if crate::misc::vcruntime140::__uncaught_exception() == 0 {
-            throw_concurrency_failure(
-                ConcurrencyFailure::MissingWait,
-                Some(c"Missing call to _RunAndWait"),
-            );
-        }
+    }
+    cancellation::cleanup(this);
+    if missing_wait && crate::misc::vcruntime140::__uncaught_exception() == 0 {
+        throw_concurrency_failure(
+            ConcurrencyFailure::MissingWait,
+            Some(c"Missing call to _RunAndWait"),
+        );
     }
 }
 
@@ -783,52 +932,109 @@ pub(crate) unsafe extern "win64" fn m120_chore_check(chore: *mut Chore) {
 // lambda-backed task handles, whereas a passed-in task_handle is borrowed.
 // Wait resets even a cancelled group for reuse, unlike a structured wait.
 // All contexts share one job index instead of creating scheduler aliases.
-pub(crate) unsafe extern "win64" fn tc_ctor_token(
+unsafe fn tc_create(
     this: *mut TaskCollection,
     token: *mut c_void,
+    layout: TaskLayout,
 ) -> *mut TaskCollection {
     if this.is_null() {
         return this;
     }
     let key = this as usize;
     let context = task_context();
-    let unsupported_token = !token.is_null() && token as usize != 2;
     let mut state = tasks();
     if state.unstructured.contains_key(&key) || state.groups.contains_key(&key) {
         drop(state);
         log::warn!("ConcRT _TaskCollection: rejecting construction over a live group");
         return ptr::null_mut();
     }
-    this.cast::<u8>()
-        .write_bytes(0, std::mem::size_of::<TaskCollection>());
-    ptr::addr_of_mut!((*this).parent).write_unaligned(current());
-    ptr::addr_of_mut!((*this).inline_flags).write_unaligned(0x0fff_ffff);
-    ptr::addr_of_mut!((*this).context).write_unaligned(context);
-    ptr::addr_of_mut!((*this).finished).write_unaligned(INITIAL);
-    ptr::addr_of_mut!((*this).original).write_unaligned(key);
-    if unsupported_token {
-        ptr::addr_of_mut!((*this).exception).write_unaligned(CANCELLED_BIT);
+    // Pair registration and phase sampling with insertion under STATE.
+    // _Cancel drops its own registry lock before taking this one.
+    let phase = if token.is_null() || token as usize == 2 {
+        Some(false)
     } else {
-        ptr::addr_of_mut!((*this).token).write_unaligned(token as usize);
+        cancellation::retain(token as usize)
+    };
+    let token_cancelled = phase.unwrap_or(true);
+    let token = if phase.is_some() { token as usize } else { 0 };
+    this.cast::<u8>().write_bytes(
+        0,
+        match layout {
+            TaskLayout::Vc10 => 192,
+            TaskLayout::WithToken => std::mem::size_of::<TaskCollection>(),
+        },
+    );
+    let raw = this.cast::<u8>();
+    raw.cast::<usize>().write_unaligned(current());
+    raw.add(8).cast::<u32>().write_unaligned(0x0fff_ffff);
+    let progress = layout.progress(this.cast());
+    ptr::addr_of_mut!((*progress).context).write_unaligned(context);
+    ptr::addr_of_mut!((*progress).finished).write_unaligned(INITIAL);
+    match layout {
+        TaskLayout::Vc10 => {
+            raw.add(0x78).cast::<u32>().write_unaligned(2);
+            raw.add(0x90).cast::<usize>().write_unaligned(key);
+        }
+        TaskLayout::WithToken => ptr::addr_of_mut!((*this).original).write_unaligned(key),
+    }
+    if token_cancelled {
+        ptr::addr_of_mut!((*progress).exception).write_unaligned(CANCELLED_BIT);
+    }
+    if layout == TaskLayout::WithToken {
+        ptr::addr_of_mut!((*this).token).write_unaligned(token);
     }
     state.unstructured.insert(
         key,
         TaskGroup {
+            layout,
             result: Arc::new(AtomicI32::new(0)),
             scheduled: false,
-            unsupported_token,
+            token,
+            token_cancelled,
             closing: false,
             async_owner: 0,
             notifications: 0,
         },
     );
     drop(state);
-    if unsupported_token {
+    if phase.is_none() {
         log::warn!(
             "ConcRT _TaskCollection: external cancellation token unsupported, group cancelled"
         );
     }
     this
+}
+
+// Only groups retaining this specific token observe its cancellation.
+// Reusable groups keep the cancellation across waits for the token's life.
+pub(crate) unsafe fn cancel_from_token(token: usize) {
+    let mut state = tasks();
+    let groups: Vec<usize> = state
+        .unstructured
+        .iter_mut()
+        .filter_map(|(&key, group)| {
+            if group.token != token {
+                return None;
+            }
+            group.token_cancelled = true;
+            Some(key)
+        })
+        .collect();
+    for key in groups {
+        // Unstructured groups already have a context from construction.
+        cancel_locked(&mut state, key as *mut Collection, 0);
+    }
+}
+
+pub(crate) unsafe extern "win64" fn tc_ctor_vc10(this: *mut TaskCollection) -> *mut TaskCollection {
+    tc_create(this, ptr::null_mut(), TaskLayout::Vc10)
+}
+
+pub(crate) unsafe extern "win64" fn tc_ctor_token(
+    this: *mut TaskCollection,
+    token: *mut c_void,
+) -> *mut TaskCollection {
+    tc_create(this, token, TaskLayout::WithToken)
 }
 
 pub(crate) unsafe extern "win64" fn tc_ctor(this: *mut TaskCollection) -> *mut TaskCollection {
@@ -837,7 +1043,7 @@ pub(crate) unsafe extern "win64" fn tc_ctor(this: *mut TaskCollection) -> *mut T
 
 pub(crate) unsafe extern "win64" fn tc_is_canceling(this: *const TaskCollection) -> u8 {
     let state = tasks();
-    u8::from(state.unstructured.contains_key(&(this as usize)) && cancelled(this.cast()))
+    u8::from(state.unstructured.contains_key(&(this as usize)) && cancelled(&state, this.cast()))
 }
 
 pub(crate) unsafe extern "win64" fn tc_cancel(this: *mut TaskCollection) {
@@ -890,6 +1096,7 @@ unsafe fn tc_submit(
     }
     let mut state = tasks();
     let group = state.unstructured.get(&key)?;
+    let layout = group.layout;
     if group.closing && !on_stack(key) {
         drop(state);
         log::warn!("ConcRT _TaskCollection: rejecting work on a closing group");
@@ -900,7 +1107,7 @@ unsafe fn tc_submit(
         // A plain wait also participates in the calling context's
         // cancellation subtree. All wait holds retire when this cycle
         // publishes its result, even if a later cycle reuses the object.
-        enter_group(&mut state, this.cast(), context);
+        enter_group(&mut state, this.cast(), context, layout);
         return Some(cycle);
     }
     if owned(&state, chore) {
@@ -918,7 +1125,7 @@ unsafe fn tc_submit(
         return Some(cycle);
     }
     if inline {
-        enter_group(&mut state, this.cast(), context);
+        enter_group(&mut state, this.cast(), context, layout);
     }
     let Some(lifetime) = tc_lifetime(chore) else {
         cancel_locked(&mut state, this.cast(), context);
@@ -930,7 +1137,8 @@ unsafe fn tc_submit(
         cancel_locked(&mut state, this.cast(), context);
         log::warn!("ConcRT _TaskCollection: null procedure, group cancelled");
     }
-    let count = ptr::addr_of_mut!((*this).count);
+    let progress = layout.progress(this.cast());
+    let count = ptr::addr_of_mut!((*progress).count);
     let (Some(total), Some(ticket)) = (
         count.read_unaligned().checked_add(1),
         state.sequence.checked_add(1),
@@ -947,7 +1155,7 @@ unsafe fn tc_submit(
     // Inherited cancellation during admission may remove older queued
     // siblings. Reserve this count first so those decrements survive.
     count.write_unaligned(total);
-    let run = enter_group(&mut state, this.cast(), context);
+    let run = enter_group(&mut state, this.cast(), context, layout);
     if !run {
         // Retain a cancelled task until cleanup too. Its user function
         // must not run but it may own a guest deleting destructor.
@@ -958,6 +1166,7 @@ unsafe fn tc_submit(
         state.unstructured.get_mut(&key)?.scheduled = true;
     }
     let job = Job {
+        layout,
         collection: key,
         chore: chore as usize,
         scheduler,
@@ -1033,7 +1242,7 @@ unsafe fn tc_wait(this: *mut TaskCollection, cycle: Arc<AtomicI32>) -> i32 {
         }
         // Only the first waiter to observe quiescence resets the group.
         // Publish its result to all waiters before allowing new work.
-        let status = if cancelled(this.cast()) {
+        let status = if cancelled(&state, this.cast()) {
             CANCELED
         } else {
             COMPLETED
@@ -1048,8 +1257,9 @@ unsafe fn tc_wait(this: *mut TaskCollection, cycle: Arc<AtomicI32>) -> i32 {
         } else {
             group.scheduled = false;
             group.result = Arc::new(AtomicI32::new(0));
-            if !group.unsupported_token {
-                ptr::addr_of_mut!((*this).exception).write_unaligned(0);
+            if !group.token_cancelled {
+                let progress = group.layout.progress(this.cast());
+                ptr::addr_of_mut!((*progress).exception).write_unaligned(0);
             }
         }
         cycle.store(status, Ordering::Relaxed);
@@ -1092,6 +1302,7 @@ pub(crate) unsafe extern "win64" fn tc_dtor(this: *mut TaskCollection) {
         return;
     }
     group.closing = true;
+    let token = group.token;
     let missing = group.scheduled;
     let cycle = Arc::clone(&group.result);
     if missing || state.jobs.values().any(|job| job.collection == key) {
@@ -1099,6 +1310,7 @@ pub(crate) unsafe extern "win64" fn tc_dtor(this: *mut TaskCollection) {
     }
     drop(state);
     tc_wait(this, cycle);
+    cancellation::release(token);
     if missing && crate::misc::vcruntime140::__uncaught_exception() == 0 {
         throw_concurrency_failure(
             ConcurrencyFailure::MissingWait,
@@ -1192,10 +1404,8 @@ unsafe fn async_has_reference(state: &Tasks, key: usize, group: &TaskGroup) -> b
     refs >= needed && (refs - needed) as usize >= jobs + group.notifications
 }
 
-unsafe fn retire_async(state: &mut Tasks, owner: usize) -> bool {
-    let Some(key) = async_key(state, owner) else {
-        return false;
-    };
+unsafe fn retire_async(state: &mut Tasks, owner: usize) -> Option<usize> {
+    let key = async_key(state, owner)?;
     let group = &state.unstructured[&key];
     if group.notifications != 0
         || state.jobs.values().any(|job| job.collection == key)
@@ -1204,19 +1414,20 @@ unsafe fn retire_async(state: &mut Tasks, owner: usize) -> bool {
             .load(Ordering::SeqCst)
             != 0
     {
-        return false;
+        return None;
     }
-    let status = if cancelled(key as *const Collection) {
+    let status = if cancelled(state, key as *const Collection) {
         CANCELED
     } else {
         COMPLETED
     };
+    let token = group.token;
     group.result.store(status, Ordering::Relaxed);
     retire_group(&mut state.groups, key);
     state.retained.retain(|_, group| *group != key);
     state.unstructured.remove(&key);
     CHANGED.notify_all();
-    true
+    Some(token)
 }
 
 unsafe extern "win64" fn async_dtor(
@@ -1224,10 +1435,13 @@ unsafe extern "win64" fn async_dtor(
     flags: u32,
 ) -> *mut AsyncTaskCollection {
     let disposed = retire_async(&mut tasks(), object as usize);
-    if !disposed {
+    if let Some(token) = disposed {
+        cancellation::release(token);
+        if flags & 1 != 0 {
+            crate::ucrt::heap::free(object.cast());
+        }
+    } else {
         log::warn!("ConcRT _AsyncTaskCollection::_Destroy: foreign or still-referenced object");
-    } else if flags & 1 != 0 {
-        crate::ucrt::heap::free(object.cast());
     }
     object
 }
@@ -1261,10 +1475,15 @@ unsafe extern "win64" fn async_notify(object: *mut AsyncTaskCollection) {
                 None
             }
         });
-    let dispose = old == Ok(1) && retire_async(&mut state, object as usize);
+    let dispose = if old == Ok(1) {
+        retire_async(&mut state, object as usize)
+    } else {
+        None
+    };
     CHANGED.notify_all();
     drop(state);
-    if dispose {
+    if let Some(token) = dispose {
+        cancellation::release(token);
         crate::ucrt::heap::free(object.cast());
     } else if old.is_err() {
         log::warn!("ConcRT _AsyncTaskCollection: unbalanced completion reference");
@@ -1378,7 +1597,15 @@ mod tests {
             let wrapper = chore_wrapper as *const () as usize;
             crate::register_native_va(wrapper as u64, wrapper);
             let s = collection(&mut storage);
-            let stale = queue(s, c, wrapper, task_scheduler(), task_context()).unwrap();
+            let stale = queue(
+                TaskLayout::WithToken,
+                s,
+                c,
+                wrapper,
+                task_scheduler(),
+                task_context(),
+            )
+            .unwrap();
             assert_eq!(ptr::addr_of!((*c).owner).read_unaligned(), s as usize);
             m120_chore_check(c);
             assert_eq!(ptr::addr_of!((*c).owner).read_unaligned(), 0);
@@ -1386,7 +1613,15 @@ mod tests {
             m120_stc_dtor(s);
 
             let s = collection(&mut storage);
-            let ticket = queue(s, c, wrapper, task_scheduler(), task_context()).unwrap();
+            let ticket = queue(
+                TaskLayout::WithToken,
+                s,
+                c,
+                wrapper,
+                task_scheduler(),
+                task_context(),
+            )
+            .unwrap();
             dispatch(stale);
             assert_eq!(called.load(SeqCst), 0);
             chore_wrapper(c);
@@ -1397,7 +1632,15 @@ mod tests {
             m120_stc_dtor(s);
 
             let s = collection(&mut storage);
-            let later = queue(s, c, wrapper, task_scheduler(), task_context()).unwrap();
+            let later = queue(
+                TaskLayout::WithToken,
+                s,
+                c,
+                wrapper,
+                task_scheduler(),
+                task_context(),
+            )
+            .unwrap();
             m120_stc_abort(s);
             dispatch(later);
             assert_eq!(m120_stc_is_canceling(s), 1);
@@ -1573,7 +1816,15 @@ mod tests {
             let s = collection(&mut storage);
             let wrapper = chore_wrapper as *const () as usize;
             crate::register_native_va(wrapper as u64, wrapper);
-            queue(s, c, wrapper, task_scheduler(), task_context()).unwrap();
+            queue(
+                TaskLayout::WithToken,
+                s,
+                c,
+                wrapper,
+                task_scheduler(),
+                task_context(),
+            )
+            .unwrap();
             let other = chore(&mut foreign, increment, &calls as *const _ as usize);
             for owner in [usize::MAX, s as usize, 0] {
                 ptr::addr_of_mut!((*other).owner).write_unaligned(owner);
@@ -1598,10 +1849,10 @@ mod tests {
         let probe = &*(payload(chore) as *const Closing);
         let owner = current() as *const Collection;
         let _ = probe.started.send(());
-        let (_guard, _) = CHANGED
-            .wait_timeout_while(tasks(), TIMEOUT, |_| !cancelled(owner))
+        let (state, _) = CHANGED
+            .wait_timeout_while(tasks(), TIMEOUT, |state| !cancelled(state, owner))
             .unwrap();
-        if cancelled(owner) {
+        if cancelled(&state, owner) {
             probe.cancelled.store(1, SeqCst);
         }
     }
@@ -1665,7 +1916,14 @@ mod tests {
             // Keep one sibling queued while the inline child blocks.
             let wrapper = chore_wrapper as *const () as usize;
             crate::register_native_va(wrapper as u64, wrapper);
-            let ticket = queue(child, pending, wrapper, task_scheduler(), task_context());
+            let ticket = queue(
+                TaskLayout::WithToken,
+                child,
+                pending,
+                wrapper,
+                task_scheduler(),
+                task_context(),
+            );
             let result = m120_stc_run_and_wait(child, inner);
             if let Some(id) = ticket {
                 dispatch(id);
@@ -1745,7 +2003,59 @@ mod tests {
     }
 
     #[test]
-    fn structured_task_registrations_match_the_shared_win64_abi() {
+    fn vc10_structured_jobs_retain_their_48_byte_layout_until_last_completion() {
+        unsafe {
+            // VC10 _StructuredTaskCollection has no exported constructor
+            // or destructor. Exercise the exact x64 inline layout.
+            let mut bytes = [0x62u8; 50];
+            let raw = bytes.as_mut_ptr().add(1);
+            let s = raw.cast::<Collection>();
+            let mut storage = [GUARD; 11];
+            let observations = AtomicUsize::new(0);
+            let c = chore(&mut storage, increment, &observations as *const _ as usize);
+            let initialize = || {
+                raw.write_bytes(0, 48);
+                raw.add(8).cast::<u32>().write_unaligned(0x1fff_ffff);
+                raw.add(28).cast::<i32>().write_unaligned(INITIAL);
+            };
+            initialize();
+            assert_eq!(m100_stc_is_canceling(s), 0);
+            assert_ne!(raw.add(16).cast::<usize>().read_unaligned(), 0);
+            let ticket = queue(
+                TaskLayout::Vc10,
+                s,
+                c,
+                chore_wrapper as *const () as usize,
+                task_scheduler(),
+                task_context(),
+            )
+            .unwrap();
+            assert_eq!(raw.add(24).cast::<i32>().read_unaligned(), 1);
+            assert_eq!(ptr::addr_of!((*c).owner).read_unaligned(), s as usize);
+            dispatch(ticket);
+            assert_eq!(raw.add(28).cast::<i32>().read_unaligned(), 1);
+            assert_eq!(observations.load(SeqCst), 1);
+            assert_eq!(m100_stc_run_and_wait(s, ptr::null_mut()), COMPLETED);
+            assert_eq!(raw.add(24).cast::<u64>().read_unaligned(), 0);
+            assert_eq!(raw.add(32).cast::<usize>().read_unaligned(), 0);
+            assert_ne!(raw.add(40).cast::<usize>().read_unaligned(), 0);
+            assert_eq!((bytes[0], bytes[49]), (0x62, 0x62));
+            initialize();
+            let cancel = chore(&mut storage, cancel_current, 0);
+            assert_eq!(m100_stc_run_and_wait(s, cancel), CANCELED);
+            assert_eq!(raw.add(32).cast::<usize>().read_unaligned(), CANCELLED_BIT);
+            assert_eq!(m100_stc_is_canceling(s), 1);
+            assert!(!tasks().groups.contains_key(&(s as usize)));
+            initialize();
+            m100_stc_abort(s);
+            assert_eq!(m100_stc_is_canceling(s), 1);
+            assert_eq!(raw.add(24).cast::<u64>().read_unaligned(), 0);
+            assert_eq!((bytes[0], bytes[49]), (0x62, 0x62));
+        }
+    }
+
+    #[test]
+    fn structured_task_registrations_match_each_win64_layout() {
         // VC100 constructs its collection inline and has no placement
         // overload or beacons. VC110 still destroys the collection inline.
         for (version, dll) in [
@@ -1759,13 +2069,13 @@ mod tests {
                 (110, "??0_StructuredTaskCollection@details@Concurrency@@QEAA@PEAV_CancellationTokenState@12@@Z", m120_stc_ctor as *const ()),
                 (110, "??1_Cancellation_beacon@details@Concurrency@@QEAA@XZ", m120_cancel_beacon_dtor as *const ()),
                 (120, "??1_StructuredTaskCollection@details@Concurrency@@QEAA@XZ", m120_stc_dtor as *const ()),
-                (100, "?_Abort@_StructuredTaskCollection@details@Concurrency@@AEAAXXZ", m120_stc_abort as *const ()),
-                (100, "?_Cancel@_StructuredTaskCollection@details@Concurrency@@QEAAXXZ", m120_stc_cancel as *const ()),
+                (100, "?_Abort@_StructuredTaskCollection@details@Concurrency@@AEAAXXZ", if version == 100 { m100_stc_abort as *const () } else { m120_stc_abort as *const () }),
+                (100, "?_Cancel@_StructuredTaskCollection@details@Concurrency@@QEAAXXZ", if version == 100 { m100_stc_cancel as *const () } else { m120_stc_cancel as *const () }),
                 (100, "?_CheckTaskCollection@_UnrealizedChore@details@Concurrency@@IEAAXXZ", m120_chore_check as *const ()),
                 (110, "?_Confirm_cancel@_Cancellation_beacon@details@Concurrency@@QEAA_NXZ", m120_cancel_beacon_confirm as *const ()),
-                (100, "?_IsCanceling@_StructuredTaskCollection@details@Concurrency@@QEAA_NXZ", m120_stc_is_canceling as *const ()),
-                (100, "?_RunAndWait@_StructuredTaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z", m120_stc_run_and_wait as *const ()),
-                (100, "?_Schedule@_StructuredTaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z", m120_stc_schedule as *const ()),
+                (100, "?_IsCanceling@_StructuredTaskCollection@details@Concurrency@@QEAA_NXZ", if version == 100 { m100_stc_is_canceling as *const () } else { m120_stc_is_canceling as *const () }),
+                (100, "?_RunAndWait@_StructuredTaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z", if version == 100 { m100_stc_run_and_wait as *const () } else { m120_stc_run_and_wait as *const () }),
+                (100, "?_Schedule@_StructuredTaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z", if version == 100 { m100_stc_schedule as *const () } else { m120_stc_schedule as *const () }),
                 (110, "?_Schedule@_StructuredTaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@PEAVlocation@3@@Z", m120_stc_schedule_loc as *const ()),
             ] {
                 assert_eq!(crate::lookup(dll, symbol), (version >= since).then_some(expected), "{dll}!{symbol}");
@@ -1969,7 +2279,7 @@ mod tests {
     }
 
     #[test]
-    fn unstructured_task_registrations_are_concrt140_only() {
+    fn unstructured_task_registrations_match_each_win64_layout() {
         for (symbol, expected) in [
             ("??0_TaskCollection@details@Concurrency@@QEAA@PEAV_CancellationTokenState@12@@Z", tc_ctor_token as *const ()),
             ("??0_TaskCollection@details@Concurrency@@QEAA@XZ", tc_ctor as *const ()),
@@ -1980,10 +2290,54 @@ mod tests {
             ("?_Schedule@_TaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z", tc_schedule as *const ()),
             ("?_Schedule@_TaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@PEAVlocation@3@@Z", tc_schedule_loc as *const ()),
         ] {
-            assert_eq!(crate::lookup("concrt140.dll",symbol),Some(expected),"{symbol}");
-            for dll in ["msvcr100.dll","msvcr110.dll","msvcr120.dll"] {
-                assert_eq!(crate::lookup(dll,symbol),None,"{dll}!{symbol}");
+            for dll in ["msvcr110.dll", "msvcr120.dll", "concrt140.dll"] {
+                assert_eq!(crate::lookup(dll, symbol), Some(expected), "{dll}!{symbol}");
             }
+            let older = if symbol.contains("_CancellationTokenState") || symbol.contains("PEAVlocation") {
+                None
+            } else if symbol.starts_with("??0") {
+                Some(tc_ctor_vc10 as *const ())
+            } else {
+                Some(expected)
+            };
+            assert_eq!(crate::lookup("msvcr100.dll", symbol), older, "{symbol}");
+            assert_eq!(crate::lookup("msvcr90.dll", symbol), None, "{symbol}");
+        }
+    }
+
+    #[test]
+    fn vc10_task_group_uses_short_layout_for_wait_and_cancellation() {
+        unsafe {
+            let mut storage = [0xccu8; 194];
+            let raw = storage.as_mut_ptr().add(1);
+            let group = tc_ctor_vc10(raw.cast());
+            assert_eq!(group.cast::<u8>(), raw);
+            assert_ne!(raw.add(16).cast::<usize>().read_unaligned(), 0);
+            assert_eq!(raw.add(28).cast::<i32>().read_unaligned(), INITIAL);
+            assert_eq!(
+                raw.add(0x90).cast::<usize>().read_unaligned(),
+                group as usize
+            );
+            assert!(tc_ctor(group).is_null());
+            let mut buffer = [GUARD; 11];
+            let calls = AtomicUsize::new(0);
+            let c = task_handle(&mut buffer, task_add, &calls as *const _ as usize);
+            tc_cancel(group);
+            assert_eq!(tc_is_canceling(group), 1);
+            assert_ne!(
+                raw.add(32).cast::<usize>().read_unaligned() & CANCELLED_BIT,
+                0
+            );
+            assert_eq!(tc_run_and_wait(group, c), CANCELED);
+            assert_eq!(calls.load(SeqCst), 0);
+            assert_eq!(tc_is_canceling(group), 0);
+            tc_schedule(group, c);
+            assert_eq!(tc_run_and_wait(group, ptr::null_mut()), COMPLETED);
+            assert_eq!(calls.load(SeqCst), 1);
+            assert_eq!(raw.add(24).cast::<i32>().read_unaligned(), 0);
+            assert_eq!(raw.add(28).cast::<i32>().read_unaligned(), INITIAL);
+            tc_dtor(group);
+            assert_eq!((storage[0], storage[193]), (0xcc, 0xcc));
         }
     }
 
@@ -1994,8 +2348,10 @@ mod tests {
                 ("?_NewCollection@_AsyncTaskCollection@details@Concurrency@@SAPEAV123@PEAV_CancellationTokenState@23@@Z",async_new as *const ()),
                 ("?_Destroy@_AsyncTaskCollection@details@Concurrency@@EEAAXXZ",async_destroy as *const ()),
             ] {
-                assert_eq!(crate::lookup("concrt140.dll",symbol),Some(handler));
-                assert_eq!(crate::lookup("msvcr120.dll",symbol),None);
+                for dll in ["msvcr110.dll", "msvcr120.dll", "concrt140.dll"] {
+                    assert_eq!(crate::lookup(dll, symbol), Some(handler), "{dll}!{symbol}");
+                }
+                assert_eq!(crate::lookup("msvcr100.dll", symbol), None);
             }
             let object = async_new(ptr::null_mut());
             assert!(!object.is_null() && object.is_aligned());

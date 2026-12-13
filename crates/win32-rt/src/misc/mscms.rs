@@ -19,11 +19,30 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod channels;
+// @exports WcsCheckColors
+pub use self::channels::{WcsCheckColors, WcsTranslateColors};
+crate::win64_bridge!(fn WcsTranslateColors(HANDLE, u32, u32, u32, u32, *const u8, u32, u32, u32, *mut u8) -> BOOL);
+mod catalog;
+pub(super) use self::catalog::{device_has_profile, update_legacy};
 mod matrix;
 mod postscript;
+mod wcs;
+// @exports WcsGetDefaultColorProfileSize WcsGetDefaultColorProfile WcsGetDefaultRenderingIntent WcsSetDefaultRenderingIntent
+// @exports WcsSetDefaultColorProfile WcsGetUsePerUserProfiles WcsSetUsePerUserProfiles WcsGetCalibrationManagementState WcsSetCalibrationManagementState
+// @exports WcsAssociateColorProfileWithDevice WcsDisassociateColorProfileFromDevice WcsEnumColorProfiles WcsEnumColorProfilesSize
+pub use self::wcs::*;
+mod spool;
+// @exports SpoolerCopyFileEvent
+pub use self::spool::{GenerateCopyFilePaths, SpoolerCopyFileEvent};
+crate::win64_bridge!(fn GenerateCopyFilePaths(LPCWSTR, LPCWSTR, *const u8, u32, LPWSTR, *mut u32, LPWSTR, *mut u32, u32) -> u32);
 pub(super) use self::matrix::GdiMapper;
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "WcsTranslateColors", ptr: crate::Ptr(crate::bridge_entry!(WcsTranslateColors)) },
+    crate::Export { name: "GenerateCopyFilePaths", ptr: crate::Ptr(crate::bridge_entry!(GenerateCopyFilePaths)) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 // ---------------------------------------------------------------------------
@@ -982,12 +1001,15 @@ struct ProfileObj {
 }
 
 struct TransformObj {
+    wcs: bool,
     src: ParsedColorModel,
     dst: ParsedColorModel,
     identity_rgb: bool,
 }
 
 struct MscmsState {
+    catalog: catalog::Catalog,
+    settings: wcs::Settings,
     profiles: HashMap<usize, Arc<Mutex<ProfileObj>>>,
     transforms: HashMap<usize, Arc<TransformObj>>,
     standard_profiles: HashMap<u32, String>,
@@ -1011,6 +1033,8 @@ fn state() -> &'static Mutex<MscmsState> {
             format!("{DEFAULT_COLOR_DIR_WIN}\\{DEFAULT_SRGB_FILENAME}"),
         );
         Mutex::new(MscmsState {
+            catalog: catalog::Catalog::default(),
+            settings: wcs::Settings::default(),
             profiles: HashMap::new(),
             transforms: HashMap::new(),
             standard_profiles,
@@ -1112,15 +1136,25 @@ fn f16_to_f32(bits: u16) -> f32 {
 fn f32_to_f16(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
-    let frac = (bits >> 13) & 0x03FF;
-    if exp <= 0 {
-        sign
-    } else if exp >= 31 {
-        sign | 0x7C00
-    } else {
-        sign | ((exp as u16) << 10) | (frac as u16)
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let fraction = bits & 0x007f_ffff;
+    if exponent == 255 {
+        let payload = if fraction == 0 { 0 } else { 0x0200 | (fraction >> 13) as u16 };
+        return sign | 0x7c00 | payload;
     }
+    let e = exponent - 112;
+    if e < -10 { return sign; }
+    if e > 30 { return sign | 0x7c00; }
+    // Round a normal or subnormal to nearest, ties to even. The carry
+    // can promote a subnormal to normal or the largest normal to infinity.
+    let (value, shift) = if e <= 0 {
+        (fraction | 0x0080_0000, 14 - e)
+    } else {
+        ((e as u32) << 23 | fraction, 13)
+    };
+    let midpoint = 1 << (shift - 1);
+    let rounded = (value + midpoint - 1 + ((value >> shift) & 1)) >> shift;
+    sign | rounded as u16
 }
 
 fn bmformat_bpp(fmt: u32) -> Option<usize> {
@@ -1535,6 +1569,7 @@ fn collect_candidate_profiles() -> Vec<(String, PROFILEHEADER)> {
             result.push((DEFAULT_SRGB_FILENAME.to_string(), hdr));
         }
     }
+    catalog::apply(&mut result, &mut seen);
     result
 }
 
@@ -2209,6 +2244,9 @@ pub unsafe extern "win64" fn AssociateColorProfileWithDeviceW(
     if !list.iter().any(|x| x.eq_ignore_ascii_case(&base)) {
         list.push(base);
     }
+    let names = list.clone();
+    drop(g);
+    spool::publish(&dev_s, &names);
     TRUE
 }
 
@@ -2249,6 +2287,9 @@ pub unsafe extern "win64" fn DisassociateColorProfileFromDeviceW(
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(list) = g.device_associations.get_mut(&dev_s.to_ascii_lowercase()) {
         list.retain(|x| x.to_ascii_lowercase() != base);
+        let names = list.clone();
+        drop(g);
+        spool::publish(&dev_s, &names);
     }
     TRUE
 }
@@ -2500,9 +2541,12 @@ pub unsafe extern "win64" fn CreateColorTransformW(
     space: *const c_void,
     dest: HANDLE,
     target: HANDLE,
-    _flags: u32,
+    flags: u32,
 ) -> HANDLE {
-    if space.is_null() || dest.is_null() {
+    let wcs = flags & channels::WCS_ALWAYS != 0;
+    if !crate::user32::guest::valid(space as usize, std::mem::size_of::<LogColorSpacePrefix>(), false)
+        || dest.is_null()
+    {
         set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
@@ -2515,13 +2559,32 @@ pub unsafe extern "win64" fn CreateColorTransformW(
         return std::ptr::null_mut();
     }
     let pfx = (space as *const LogColorSpacePrefix).read_unaligned();
-    let src_model = model_from_log_color_space(&pfx);
-    let dst_model = dst_obj.lock().unwrap_or_else(|e| e.into_inner()).model.clone();
+    let (src_model, dst_model) = {
+        let destination = dst_obj.lock().unwrap_or_else(|e| e.into_inner());
+        if wcs {
+            if !target.is_null() || !channels::supported(flags) {
+                set_last_error(ERROR_NOT_SUPPORTED);
+                return std::ptr::null_mut();
+            }
+            let source = match pfx.lcs_cs_type {
+                LCS_CALIBRATED_RGB => calibrated_rgb(&pfx),
+                LCS_sRGB | LCS_WINDOWS_COLOR_SPACE => Some(ParsedColorModel::srgb_default()),
+                _ => None,
+            };
+            let (Some(src), Some(dst)) = (source, channels::model(&destination)) else {
+                set_last_error(ERROR_INVALID_PROFILE);
+                return std::ptr::null_mut();
+            };
+            (src, dst)
+        } else {
+            (model_from_log_color_space(&pfx), destination.model.clone())
+        }
+    };
     let identity_rgb = src_model.is_same_rgb(&dst_model);
     let h = alloc_handle_id();
     state().lock().unwrap_or_else(|e| e.into_inner()).transforms.insert(
         h as usize,
-        Arc::new(TransformObj { src: src_model, dst: dst_model, identity_rgb }),
+        Arc::new(TransformObj { wcs, src: src_model, dst: dst_model, identity_rgb }),
     );
     h
 }
@@ -2541,7 +2604,7 @@ pub unsafe extern "win64" fn CreateMultiProfileTransform(
     n_profiles: u32,
     intents: *const u32,
     n_intents: u32,
-    _flags: u32,
+    flags: u32,
     _cmm: u32,
 ) -> HANDLE {
     if profiles.is_null()
@@ -2555,6 +2618,19 @@ pub unsafe extern "win64" fn CreateMultiProfileTransform(
         set_last_error(ERROR_INVALID_TRANSFORM);
         return std::ptr::null_mut();
     }
+    let wcs = flags & channels::WCS_ALWAYS != 0;
+    if wcs && (n_profiles != 2 || !channels::supported(flags)) {
+        set_last_error(ERROR_NOT_SUPPORTED);
+        return std::ptr::null_mut();
+    }
+    if n_profiles > 10
+        || !crate::user32::guest::valid(profiles as usize, n_profiles as usize * 8, false)
+        || !crate::user32::guest::valid(intents as usize, n_intents as usize * 4, false)
+        || (wcs && (0..n_intents as usize).any(|i| !matches!(intents.add(i).read_unaligned(), 0..=3 | u32::MAX)))
+    {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
     let mut models = Vec::with_capacity(n_profiles as usize);
     for i in 0..n_profiles as usize {
         let ph = profiles.add(i).read_unaligned();
@@ -2562,7 +2638,16 @@ pub unsafe extern "win64" fn CreateMultiProfileTransform(
             set_last_error(ERROR_INVALID_HANDLE);
             return std::ptr::null_mut();
         };
-        models.push(pobj.lock().unwrap_or_else(|e| e.into_inner()).model.clone());
+        let profile = pobj.lock().unwrap_or_else(|e| e.into_inner());
+        if wcs {
+            let Some(model) = channels::model(&profile) else {
+                set_last_error(ERROR_INVALID_PROFILE);
+                return std::ptr::null_mut();
+            };
+            models.push(model);
+        } else {
+            models.push(profile.model.clone());
+        }
     }
     let src = models.first().cloned().unwrap_or_else(ParsedColorModel::srgb_default);
     let dst = models.last().cloned().unwrap_or_else(ParsedColorModel::srgb_default);
@@ -2570,7 +2655,7 @@ pub unsafe extern "win64" fn CreateMultiProfileTransform(
     let h = alloc_handle_id();
     state().lock().unwrap_or_else(|e| e.into_inner()).transforms.insert(
         h as usize,
-        Arc::new(TransformObj { src, dst, identity_rgb }),
+        Arc::new(TransformObj { wcs, src, dst, identity_rgb }),
     );
     h
 }
@@ -2851,12 +2936,17 @@ pub unsafe extern "win64" fn InstallColorProfileW(machine: LPCWSTR, profile: LPC
         set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     };
+    if !is_valid_icc_profile(&bytes) {
+        set_last_error(ERROR_INVALID_PROFILE);
+        return FALSE;
+    }
     let dest_win = format!("{DEFAULT_COLOR_DIR_WIN}\\{}", basename_str(&src_s));
     if let Some(dest_host) = vfs::to_host(&dest_win) {
         if let Some(parent) = dest_host.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         if std::fs::write(&dest_host, &bytes).is_ok() {
+            state().lock().unwrap_or_else(|e| e.into_inner()).catalog.register(&src_s);
             return TRUE;
         }
     }
@@ -2889,16 +2979,19 @@ pub unsafe extern "win64" fn UninstallColorProfileW(
         set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    let name = strings::read_wide_z(profile, 4096);
+    let Some((base, _)) = catalog::installed(&name) else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    };
     if delete != FALSE {
-        let p_s = strings::read_wide_z(profile, 4096);
-        let win_p = resolve_profile_win_path(&p_s);
-        if let Some(hp) = vfs::to_host(&win_p) {
-            if std::fs::remove_file(hp).is_err() {
-                set_last_error(ERROR_FILE_NOT_FOUND);
-                return FALSE;
-            }
+        let installed = resolve_profile_win_path(&base);
+        if vfs::to_host(&installed).is_none_or(|hp| std::fs::remove_file(hp).is_err()) {
+            set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
         }
     }
+    catalog::forget(&base);
     TRUE
 }
 
@@ -3105,97 +3198,6 @@ pub unsafe extern "win64" fn WcsCreateIccProfile(profile: HANDLE, _options: u32)
         })),
     );
     h
-}
-
-pub unsafe extern "win64" fn WcsGetDefaultColorProfileSize(
-    _scope: u32,
-    _device_name: LPCWSTR,
-    _profile_type: u32,
-    _profile_subtype: u32,
-    _profile_id: u32,
-    size: *mut u32,
-) -> BOOL {
-    if size.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let wide = strings::to_wide_z(DEFAULT_SRGB_FILENAME);
-    size.write_unaligned((wide.len() * 2) as u32);
-    TRUE
-}
-
-pub unsafe extern "win64" fn WcsGetDefaultColorProfile(
-    _scope: u32,
-    _device_name: LPCWSTR,
-    _profile_type: u32,
-    _profile_subtype: u32,
-    _profile_id: u32,
-    size: u32,
-    name: LPWSTR,
-) -> BOOL {
-    if name.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let wide = strings::to_wide_z(DEFAULT_SRGB_FILENAME);
-    let needed = (wide.len() * 2) as u32;
-    if size < needed {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, name as *mut u8, wide.len() * 2);
-    TRUE
-}
-
-pub unsafe extern "win64" fn WcsGetDefaultRenderingIntent(_scope: u32, intent: *mut u32) -> BOOL {
-    if intent.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    intent.write_unaligned(0); // INTENT_PERCEPTUAL
-    TRUE
-}
-
-pub unsafe extern "win64" fn WcsGetUsePerUserProfiles(
-    _device_name: LPCWSTR,
-    _device_class: u32,
-    use_per_user: *mut BOOL,
-) -> BOOL {
-    if use_per_user.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    use_per_user.write_unaligned(FALSE);
-    TRUE
-}
-
-pub unsafe extern "win64" fn WcsGetCalibrationManagementState(enabled: *mut BOOL) -> BOOL {
-    if enabled.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    enabled.write_unaligned(FALSE);
-    TRUE
-}
-
-pub unsafe extern "win64" fn WcsEnumColorProfilesSize(
-    _scope: u32,
-    record: *const ENUMTYPEW,
-    size: *mut u32,
-) -> BOOL {
-    if record.is_null() || size.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    size.write_unaligned(0);
-    let _ = EnumColorProfilesW(
-        std::ptr::null(),
-        record,
-        std::ptr::null_mut(),
-        size,
-        std::ptr::null_mut(),
-    );
-    if size.read_unaligned() > 0 { TRUE } else { FALSE }
 }
 
 pub unsafe extern "win64" fn DllCanUnloadNow() -> HRESULT {

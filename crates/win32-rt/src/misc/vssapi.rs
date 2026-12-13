@@ -11,7 +11,8 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::com::{read_guid, write_guid, write_null_out, Guid};
 use crate::misc::ole32::CoTaskMemFree;
-use crate::strings::read_wide_z_opt;
+use crate::kernel32::memory::inaccessible;
+use crate::strings::read_wide_units_z;
 use crate::types::*;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
@@ -93,11 +94,123 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     },
     crate::Export {
         name: "?IsPathAffected@CVssWriter@@IEBA_NPEBG@Z",
-        ptr: crate::Ptr(cvss_writer_return_false as *const ()),
+        ptr: crate::Ptr(cvss_writer_path_affected as *const ()),
     },
     crate::Export {
         name: "?SetWriterFailure@CVssWriter@@IEAAJJ@Z",
         ptr: crate::Ptr(cvss_writer_set_failure as *const ()),
+    },
+    crate::Export {
+        name: "??0CVssJetWriter@@QEAA@XZ",
+        ptr: crate::Ptr(jet_ctor as *const ()),
+    },
+    crate::Export {
+        name: "??1CVssJetWriter@@UEAA@XZ",
+        ptr: crate::Ptr(cvss_writer_dtor as *const ()),
+    },
+    crate::Export {
+        name: "?AreComponentsSelected@CVssJetWriter@@IEBA_NXZ",
+        ptr: crate::Ptr(cvss_writer_return_false as *const ()),
+    },
+    crate::Export {
+        name: "?GetBackupType@CVssJetWriter@@IEBA?AW4_VSS_BACKUP_TYPE@@XZ",
+        ptr: crate::Ptr(cvss_writer_get_backup_type as *const ()),
+    },
+    crate::Export {
+        name: "?GetContext@CVssJetWriter@@IEBAJXZ",
+        ptr: crate::Ptr(cvss_writer_get_context as *const ()),
+    },
+    crate::Export {
+        name: "?GetCurrentLevel@CVssJetWriter@@IEBA?AW4_VSS_APPLICATION_LEVEL@@XZ",
+        ptr: crate::Ptr(cvss_writer_get_current_level as *const ()),
+    },
+    crate::Export {
+        name: "?GetCurrentSnapshotSetId@CVssJetWriter@@IEBA?AU_GUID@@XZ",
+        ptr: crate::Ptr(cvss_writer_get_snapshot_set_id as *const ()),
+    },
+    crate::Export {
+        name: "?GetCurrentVolumeArray@CVssJetWriter@@IEBAPEAPEBGXZ",
+        ptr: crate::Ptr(cvss_writer_get_volume_array as *const ()),
+    },
+    crate::Export {
+        name: "?GetCurrentVolumeCount@CVssJetWriter@@IEBAIXZ",
+        ptr: crate::Ptr(cvss_writer_get_volume_count as *const ()),
+    },
+    crate::Export {
+        name: "?GetRestoreType@CVssJetWriter@@IEBA?AW4_VSS_RESTORE_TYPE@@XZ",
+        ptr: crate::Ptr(cvss_writer_get_restore_type as *const ()),
+    },
+    crate::Export {
+        name: "?GetSnapshotDeviceName@CVssJetWriter@@IEBAJPEBGPEAPEBG@Z",
+        ptr: crate::Ptr(cvss_writer_get_snapshot_device_name as *const ()),
+    },
+    crate::Export {
+        name: "?Initialize@CVssJetWriter@@QEAAJU_GUID@@PEBG_N211K@Z",
+        ptr: crate::Ptr(jet_initialize as *const ()),
+    },
+    crate::Export {
+        name: "?IsBootableSystemStateBackedUp@CVssJetWriter@@IEBA_NXZ",
+        ptr: crate::Ptr(cvss_writer_return_false as *const ()),
+    },
+    crate::Export {
+        name: "?IsPartialFileSupportEnabled@CVssJetWriter@@IEBA_NXZ",
+        ptr: crate::Ptr(cvss_writer_return_false as *const ()),
+    },
+    crate::Export {
+        name: "?IsPathAffected@CVssJetWriter@@IEBA_NPEBG@Z",
+        ptr: crate::Ptr(cvss_writer_path_affected as *const ()),
+    },
+    crate::Export {
+        name: "?OnBackOffIOOnVolume@CVssWriter@@UEAA_NPEAGU_GUID@@1@Z",
+        ptr: crate::Ptr(default_volume as *const ()),
+    },
+    crate::Export {
+        name: "?OnBackupComplete@CVssWriter@@UEAA_NPEAVIVssWriterComponents@@@Z",
+        ptr: crate::Ptr(default_component as *const ()),
+    },
+    crate::Export {
+        name: "?OnBackupShutdown@CVssWriter@@UEAA_NU_GUID@@@Z",
+        ptr: crate::Ptr(default_backup_shutdown as *const ()),
+    },
+    crate::Export {
+        name: "?OnContinueIOOnVolume@CVssWriter@@UEAA_NPEAGU_GUID@@1@Z",
+        ptr: crate::Ptr(default_volume as *const ()),
+    },
+    crate::Export {
+        name: "?OnIdentify@CVssWriter@@UEAA_NPEAVIVssCreateWriterMetadata@@@Z",
+        ptr: crate::Ptr(default_component as *const ()),
+    },
+    crate::Export {
+        name: "?OnPostRestore@CVssWriter@@UEAA_NPEAVIVssWriterComponents@@@Z",
+        ptr: crate::Ptr(default_component as *const ()),
+    },
+    crate::Export {
+        name: "?OnPostSnapshot@CVssWriter@@UEAA_NPEAVIVssWriterComponents@@@Z",
+        ptr: crate::Ptr(default_component as *const ()),
+    },
+    crate::Export {
+        name: "?OnPreRestore@CVssWriter@@UEAA_NPEAVIVssWriterComponents@@@Z",
+        ptr: crate::Ptr(default_component as *const ()),
+    },
+    crate::Export {
+        name: "?OnPrepareBackup@CVssWriter@@UEAA_NPEAVIVssWriterComponents@@@Z",
+        ptr: crate::Ptr(default_component as *const ()),
+    },
+    crate::Export {
+        name: "?OnVSSApplicationStartup@CVssWriter@@UEAA_NXZ",
+        ptr: crate::Ptr(default_notification as *const ()),
+    },
+    crate::Export {
+        name: "?OnVSSShutdown@CVssWriter@@UEAA_NXZ",
+        ptr: crate::Ptr(default_notification as *const ()),
+    },
+    crate::Export {
+        name: "?SetWriterFailure@CVssJetWriter@@IEAAJJ@Z",
+        ptr: crate::Ptr(cvss_writer_set_failure as *const ()),
+    },
+    crate::Export {
+        name: "?Uninitialize@CVssJetWriter@@QEAAXXZ",
+        ptr: crate::Ptr(jet_uninitialize as *const ()),
     },
 ];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -110,6 +223,8 @@ const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
 
 #[derive(Default)]
 struct WriterState {
+    jet: bool,
+    initialized: bool,
     writer_id: Guid,
     name: String,
     usage_type: u32,
@@ -125,13 +240,19 @@ fn writer_states() -> &'static Mutex<HashMap<usize, WriterState>> {
 }
 
 unsafe extern "win64" fn cvss_writer_ctor(writer: *mut c_void) -> *mut c_void {
-    if !writer.is_null() {
-        std::ptr::write_unaligned(writer as *mut *mut c_void, std::ptr::null_mut());
-        writer_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(writer as usize, WriterState::default());
+    construct(writer, false)
+}
+
+// Wine 12.0-rc2 dlls/vssapi/main.c and include/vss.idl, copyright
+// 2014 Hans Leidekker for CodeWeavers, LGPL-2.1-or-later. Only the
+// leading vptr is public to this shim. Keep state outside guest storage.
+unsafe fn construct(writer: LPVOID, jet: bool) -> LPVOID {
+    if writer.is_null() || inaccessible(writer as usize, 8, true).is_some() {
+        return std::ptr::null_mut();
     }
+    writer.cast::<usize>().write_unaligned(0);
+    writer_states().lock().unwrap_or_else(|e| e.into_inner())
+        .insert(writer as usize, WriterState { jet, ..WriterState::default() });
     writer
 }
 
@@ -142,6 +263,20 @@ unsafe extern "win64" fn cvss_writer_dtor(writer: *mut c_void) {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(writer as usize));
     }
+}
+
+unsafe fn writer_identity(id: *const Guid, name: LPCWSTR) -> Option<(Guid, String)> {
+    if id.is_null() || name.is_null() || inaccessible(id as usize, 16, false).is_some() {
+        return None;
+    }
+    let max_chars = inaccessible(name as usize, 2048, false)
+        .map_or(1024, |end| end.saturating_sub(name as usize) / 2);
+    let units = read_wide_units_z(name, max_chars);
+    let id = read_guid(id)?;
+    if units.is_empty() || units.len() == max_chars || id == Guid::ZERO {
+        return None;
+    }
+    Some((id, String::from_utf16_lossy(&units)))
 }
 
 unsafe extern "win64" fn cvss_writer_initialize(
@@ -159,10 +294,17 @@ unsafe extern "win64" fn cvss_writer_initialize(
     if writer.is_null() {
         return E_INVALIDARG;
     }
-    let gid = read_guid(id).unwrap_or(Guid::ZERO);
-    let wname = read_wide_z_opt(name, 1024).unwrap_or_default();
+    let Some((gid, wname)) = writer_identity(id, name) else {
+        return E_INVALIDARG;
+    };
     let mut map = writer_states().lock().unwrap_or_else(|e| e.into_inner());
-    let st = map.entry(writer as usize).or_default();
+    let Some(st) = map.get_mut(&(writer as usize)) else {
+        return E_FAIL;
+    };
+    if st.jet || st.initialized {
+        return E_FAIL;
+    }
+    st.initialized = true;
     st.writer_id = gid;
     st.name = wname;
     st.usage_type = usage_type;
@@ -176,7 +318,10 @@ unsafe extern "win64" fn cvss_writer_subscribe(writer: *mut c_void, _flags: u32)
         return E_INVALIDARG;
     }
     let mut map = writer_states().lock().unwrap_or_else(|e| e.into_inner());
-    map.entry(writer as usize).or_default().subscribed = true;
+    let Some(st) = map.get_mut(&(writer as usize)).filter(|st| st.initialized) else {
+        return E_FAIL;
+    };
+    st.subscribed = true;
     S_OK
 }
 
@@ -185,9 +330,10 @@ unsafe extern "win64" fn cvss_writer_unsubscribe(writer: *mut c_void) -> HRESULT
         return E_INVALIDARG;
     }
     let mut map = writer_states().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(st) = map.get_mut(&(writer as usize)) {
-        st.subscribed = false;
-    }
+    let Some(st) = map.get_mut(&(writer as usize)).filter(|st| st.initialized) else {
+        return E_FAIL;
+    };
+    st.subscribed = false;
     S_OK
 }
 
@@ -208,7 +354,8 @@ unsafe extern "win64" fn cvss_writer_get_current_level(writer: *mut c_void) -> u
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(writer as usize))
-        .map_or(2, |s| s.app_level)
+        .filter(|s| s.initialized)
+        .map_or(u32::MAX, |s| s.app_level) // VSS_APP_AUTO until initialized
 }
 
 /// Hidden sret return on Win64: `GUID` (16 bytes) passed via `rdx` and returned in `rax`.
@@ -216,9 +363,10 @@ unsafe extern "win64" fn cvss_writer_get_snapshot_set_id(
     _writer: *mut c_void,
     sret: *mut Guid,
 ) -> *mut Guid {
-    if !sret.is_null() {
-        write_guid(sret, Guid::ZERO);
+    if sret.is_null() || inaccessible(sret as usize, 16, true).is_some() {
+        return std::ptr::null_mut();
     }
+    write_guid(sret, Guid::ZERO);
     sret
 }
 
@@ -235,13 +383,19 @@ unsafe extern "win64" fn cvss_writer_get_restore_type(_writer: *mut c_void) -> u
 }
 
 unsafe extern "win64" fn cvss_writer_get_snapshot_device_name(
-    _writer: *mut c_void,
+    writer: *mut c_void,
     _orig_volume: LPCWSTR,
     out_device: *mut LPCWSTR,
 ) -> HRESULT {
-    if !out_device.is_null() {
-        std::ptr::write_unaligned(out_device, std::ptr::null());
+    if !writer_states().lock().unwrap_or_else(|e| e.into_inner())
+        .get(&(writer as usize)).is_some_and(|st| st.initialized)
+    {
+        return E_FAIL;
     }
+    if out_device.is_null() || inaccessible(out_device as usize, 8, true).is_some() {
+        return E_INVALIDARG;
+    }
+    out_device.write_unaligned(std::ptr::null());
     E_NOTIMPL
 }
 
@@ -249,16 +403,74 @@ unsafe extern "win64" fn cvss_writer_set_failure(writer: *mut c_void, hr: HRESUL
     if writer.is_null() {
         return E_INVALIDARG;
     }
-    writer_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(writer as usize)
-        .or_default()
-        .last_failure = hr;
+    let mut map = writer_states().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = map.get_mut(&(writer as usize)).filter(|st| st.initialized) else {
+        return E_FAIL;
+    };
+    state.last_failure = hr;
     S_OK
 }
 
-unsafe extern "win64" fn cvss_writer_not_impl(_writer: *mut c_void) -> HRESULT {
+unsafe extern "win64" fn cvss_writer_not_impl(
+    _writer: *mut c_void, _writer_id: *const Guid, _class_id: *const Guid,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn cvss_writer_path_affected(_writer: LPVOID, _path: LPCWSTR) -> u8 {
+    // No volume is currently selected by a live snapshot operation.
+    0
+}
+
+// WinSDK vswriter.h, CVssWriter's optional notification implementations
+// (OnIdentify through OnVSSApplicationStartup) deliberately return true and
+// do not dereference the event arguments. Keep the bool and GUID call ABI.
+// This does not acknowledge creation of any snapshot. The four mandatory
+// PrepareSnapshot/Freeze/Thaw/Abort virtuals have no such base implementation.
+unsafe extern "win64" fn default_notification(writer: LPVOID) -> u8 {
+    u8::from(!writer.is_null() && inaccessible(writer as usize, 8, false).is_none())
+}
+
+unsafe extern "win64" fn default_component(writer: LPVOID, _components: LPVOID) -> u8 {
+    default_notification(writer)
+}
+
+unsafe extern "win64" fn default_backup_shutdown(writer: LPVOID, _set: *const Guid) -> u8 {
+    default_notification(writer)
+}
+
+unsafe extern "win64" fn default_volume(
+    writer: LPVOID, _name: LPWSTR, _snapshot: *const Guid, _provider: *const Guid,
+) -> u8 {
+    default_notification(writer)
+}
+
+unsafe extern "win64" fn jet_ctor(writer: LPVOID) -> LPVOID {
+    construct(writer, true)
+}
+
+unsafe extern "win64" fn jet_uninitialize(writer: LPVOID) {
+    let mut map = writer_states().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = map.get_mut(&(writer as usize)).filter(|state| state.jet) {
+        *state = WriterState { jet: true, ..WriterState::default() };
+    }
+}
+
+unsafe extern "win64" fn jet_initialize(
+    writer: LPVOID, id: *const Guid, name: LPCWSTR, _option_a: u8, _option_b: u8,
+    _first: LPCWSTR, _second: LPCWSTR, _timeout: u32,
+) -> HRESULT {
+    if writer.is_null() || writer_identity(id, name).is_none() {
+        return E_INVALIDARG;
+    }
+    if !writer_states().lock().unwrap_or_else(|e| e.into_inner())
+        .get(&(writer as usize)).is_some_and(|state| state.jet)
+    {
+        return E_FAIL;
+    }
+    // No ESE backup engine is registered in this process. The writer
+    // remains detached and all protected queries reflect that state.
+    log::warn!("vssapi!CVssJetWriter::Initialize requires an ESE backup engine");
     E_NOTIMPL
 }
 
@@ -417,6 +629,67 @@ mod tests {
     use super::*;
     use crate::com::guid;
     use crate::strings::to_wide_z;
+
+    #[test]
+    fn sdk_default_notifications_keep_arguments_untouched_and_do_not_start_a_snapshot() {
+        use std::ptr::{null, null_mut};
+        unsafe {
+            let mut bytes = [0x55u8; 18];
+            let writer = bytes.as_mut_ptr().add(1).cast();
+            assert_eq!(cvss_writer_ctor(writer), writer);
+            assert_eq!(cvss_writer_get_current_level(writer), u32::MAX);
+            assert_eq!(cvss_writer_subscribe(writer, 1), E_FAIL);
+            assert_eq!(cvss_writer_unsubscribe(writer), E_FAIL);
+            let unchanged = bytes;
+            let id = guid("11223344-5566-7788-99aa-bbccddeeff00");
+            let mut name = to_wide_z("D:\\");
+            assert_eq!(default_notification(writer), 1);
+            assert_eq!(default_component(writer, null_mut()), 1);
+            assert_eq!(default_backup_shutdown(writer, &id), 1);
+            assert_eq!(default_volume(writer, name.as_mut_ptr(), &id, &id), 1);
+            assert_eq!(default_notification(null_mut()), 0);
+            assert_eq!(cvss_writer_get_volume_count(writer), 0);
+            assert_eq!(cvss_writer_get_snapshot_device_name(writer, null(), null_mut()), E_FAIL);
+            assert_eq!(bytes, unchanged);
+            assert_eq!(name, to_wide_z("D:\\"));
+            cvss_writer_dtor(writer);
+        }
+    }
+
+    #[test]
+    fn detached_jet_writer_has_no_snapshot_and_never_registers_an_ese_backend() {
+        use std::ptr::{null, null_mut};
+        unsafe {
+            let mut bytes = [0xa5u8; 18];
+            let writer = bytes.as_mut_ptr().add(1).cast();
+            assert_eq!(jet_ctor(writer), writer);
+            assert_eq!(bytes[0], 0xa5);
+            assert_eq!(&bytes[1..9], &[0;8]);
+            assert_eq!(&bytes[9..], &[0xa5;9]);
+            let id = guid("11223344-5566-7788-99aa-bbccddeeff00");
+            let name = to_wide_z("LocalJet");
+            let init = |id| jet_initialize(writer, id, name.as_ptr(), 0, 0, null(), null(), 0);
+            assert_eq!(init(null()), E_INVALIDARG);
+            assert_eq!(init(&id), E_NOTIMPL);
+            assert_eq!(cvss_writer_set_failure(writer, E_FAIL), E_FAIL);
+            assert_eq!(cvss_writer_get_current_level(writer), u32::MAX);
+            assert_eq!(cvss_writer_get_backup_type(writer), 0);
+            assert_eq!(cvss_writer_get_volume_count(writer), 0);
+            assert!(cvss_writer_get_volume_array(writer).is_null());
+            assert_eq!(cvss_writer_path_affected(writer, name.as_ptr()), 0);
+            let mut dest = [0x88u8; 18];
+            let out = dest.as_mut_ptr().add(1).cast();
+            assert_eq!(cvss_writer_get_snapshot_set_id(writer, out), out);
+            assert_eq!(dest[0], 0x88);
+            assert_eq!(&dest[1..17], &[0;16]);
+            assert_eq!(dest[17], 0x88);
+            assert!(cvss_writer_get_snapshot_set_id(writer, null_mut()).is_null());
+            jet_uninitialize(writer);
+            cvss_writer_dtor(writer);
+            assert_eq!(init(&id), E_FAIL);
+            assert!(!writer_states().lock().unwrap().contains_key(&(writer as usize)));
+        }
+    }
 
     #[test]
     fn cvss_writer_lifecycle_and_volume_queries() {

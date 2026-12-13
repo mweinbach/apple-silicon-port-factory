@@ -10,17 +10,7 @@ use super::*;
 use crate::kernel32::string::decode_cp_to_utf16_strict;
 use crate::misc::msvcp140::rtti::register_slots;
 
-#[repr(C)]
-pub(super) struct TimeGet110 {
-    facet: Facet,
-    days: *mut c_void,
-    months: *mut c_void,
-    order: i32,
-    cvt: Cvtvec,
-}
-
-pub(super) const ORDER_OFFSET: usize = offset_of!(TimeGet110, order);
-pub(super) const CVT_OFFSET: usize = offset_of!(TimeGet110, cvt);
+pub(super) const ORDER_OFFSET: usize = offset_of!(TimeGet100, order);
 
 #[repr(C)]
 pub(super) struct TimeGet100 {
@@ -35,11 +25,8 @@ const _: () = {
     assert!(size_of::<TimeGet100>() == 0x30);
     assert!(offset_of!(TimeGet100, days) == offset_of!(TimeGet, days));
     assert!(offset_of!(TimeGet100, months) == offset_of!(TimeGet, months));
-    assert!(size_of::<TimeGet110>() == 0x50);
-    assert!(offset_of!(TimeGet110, days) == offset_of!(TimeGet, days));
-    assert!(offset_of!(TimeGet110, months) == offset_of!(TimeGet, months));
-    assert!(ORDER_OFFSET == 0x20 && offset_of!(TimeGet100, order) == ORDER_OFFSET);
-    assert!(CVT_OFFSET == 0x24 && offset_of!(TimeGet100, cvt) == CVT_OFFSET);
+    assert!(ORDER_OFFSET == 0x20);
+    assert!(offset_of!(TimeGet100, cvt) == 0x24);
 };
 
 // Before VS2012 _Locinfo has no wide day/month accessors. Construct the
@@ -80,21 +67,12 @@ pub(super) unsafe fn initialize(this: *mut TimeGet, kind: Kind) -> bool {
 
 pub(in crate::misc) unsafe extern "win64" fn tidy(this: *mut TimeGet) {
     if !this.is_null() {
-        for offset in [offset_of!(TimeGet110, days), offset_of!(TimeGet110, months)] {
+        for offset in [offset_of!(TimeGet100, days), offset_of!(TimeGet100, months)] {
             let p = read_field(this, offset);
             write_field(this, offset, null_mut::<c_void>());
             heap::free(p);
         }
     }
-}
-
-pub(in crate::misc) unsafe extern "win64" fn dtor(this: *mut TimeGet) {
-    tidy(this);
-    facet_dtor(this.cast());
-}
-
-unsafe extern "win64" fn delete110(this: *mut TimeGet110, flags: u32) -> *mut TimeGet110 {
-    deleting_dtor(this, flags, |p| dtor(p.cast()))
 }
 
 pub(in crate::misc) unsafe extern "win64" fn do_date_order(this: *const TimeGet) -> i32 {
@@ -103,10 +81,6 @@ pub(in crate::misc) unsafe extern "win64" fn do_date_order(this: *const TimeGet)
     } else {
         read_field(this, ORDER_OFFSET)
     }
-}
-
-pub(in crate::misc) unsafe extern "win64" fn date_order(this: *const TimeGet) -> i32 {
-    invoke_order(this, ORDER, do_date_order)
 }
 
 pub(in crate::misc) unsafe extern "win64" fn old_dtor(this: *mut TimeGet) {
@@ -162,6 +136,8 @@ old_specialization!(wide90, Wide, WIDE_NAME, V90, 7);
 old_specialization!(narrow100, Char, CHAR_NAME, V100, 8, u8, do_get);
 old_specialization!(short100, Short, SHORT_NAME, V100, 8, u16, do_get);
 old_specialization!(wide100, Wide, WIDE_NAME, V100, 8, u16, do_get);
+use super::do_date_order as do_date_order110;
+
 specialization!(
     narrow110,
     u8,
@@ -169,8 +145,8 @@ specialization!(
     CHAR_NAME,
     Abi::V110,
     char_cat110,
-    delete110,
-    do_date_order
+    vector_dtor,
+    do_date_order110
 );
 specialization!(
     wide110,
@@ -179,8 +155,8 @@ specialization!(
     WIDE_NAME,
     Abi::V110,
     wide_cat110,
-    delete110,
-    do_date_order
+    vector_dtor,
+    do_date_order110
 );
 
 specialization!(
@@ -190,8 +166,8 @@ specialization!(
     SHORT_NAME,
     Abi::V110,
     short_cat110,
-    delete110,
-    do_date_order
+    vector_dtor,
+    do_date_order110
 );
 
 pub(super) fn register_static_vtables() {

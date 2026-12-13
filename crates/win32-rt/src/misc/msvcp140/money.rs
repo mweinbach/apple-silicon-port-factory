@@ -382,6 +382,17 @@ pub(super) unsafe fn getcat<const V: u32>(
     out: *mut *const Facet,
     src: *const c_void,
 ) -> usize {
+    if V <= 90 {
+        if !out.is_null() && out.read_unaligned().is_null() {
+            let p = if src.is_null() {
+                legacy::punct::capture_current::<V>(kind,intl)
+            } else {
+                legacy::punct::create::<V>(kind,intl,src.cast())
+            };
+            out.write_unaligned(p);
+        }
+        return MONETARY;
+    }
     if V < 140 {
         return usize::MAX;
     }

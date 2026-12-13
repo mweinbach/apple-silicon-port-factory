@@ -106,7 +106,7 @@ pub unsafe extern "win64" fn QISearch(
     S_OK
 }
 
-unsafe fn query(obj: LPVOID, iid: &Guid) -> Result<ComPtr, HRESULT> {
+pub(super) unsafe fn query(obj: LPVOID, iid: &Guid) -> Result<ComPtr, HRESULT> {
     query_interface(obj, iid, false)
 }
 
@@ -300,6 +300,109 @@ pub(super) unsafe extern "win64" fn IUnknown_Exec(
     }
 }
 
+const OLECMDERR_E_NOTSUPPORTED: HRESULT = 0x8004_0100u32 as i32;
+const OLECMDERR_E_UNKNOWNGROUP: HRESULT = 0x8004_0104u32 as i32;
+const CGID_EXPLORER: Guid = guid("000214d0-0000-0000-c000-000000000046");
+
+// The Wine ordinal.c entry points decline every command. These IDs come
+// from docobj.idl. Group-specific results follow the Windows observations
+// in ReactOS modules/rostests/apitests/shlwapi/IsQSForward.cpp.
+pub(super) unsafe extern "win64" fn IsQSForward(
+    group: *const Guid,
+    count: u32,
+    commands: *const u32,
+) -> HRESULT {
+    if count as i32 <= 0 {
+        return OLECMDERR_E_NOTSUPPORTED;
+    }
+    if !group.is_null() {
+        if !readable(group) {
+            return E_POINTER;
+        }
+        if group.read_unaligned() != CGID_EXPLORER {
+            let version = crate::kernel32::sysinfo::GetVersion();
+            return if (version & 255, (version >> 8) & 255) >= (6, 2) {
+                OLECMDERR_E_UNKNOWNGROUP
+            } else {
+                OLECMDERR_E_NOTSUPPORTED
+            };
+        }
+    }
+    // OLECMD is a pair of DWORDs. Only cmdID is an input here.
+    if !valid_buffer(commands, count as usize * 8, false) {
+        return E_POINTER;
+    }
+    let mut ids = (0..count as usize).map(|i| commands.add(2 * i).read_unaligned());
+    if !group.is_null() {
+        return if ids.any(|id| matches!(id, 17 | 42..=44)) {
+            1
+        } else {
+            OLECMDERR_E_NOTSUPPORTED
+        };
+    }
+    let mut classes = 0;
+    for id in ids {
+        classes |= match id {
+            11..=13 | 17 => 1, // cut, copy, paste, select all
+            22 | 23 | 36 => 2, // refresh, stop, enable interaction
+            _ => return OLECMDERR_E_NOTSUPPORTED,
+        };
+    }
+    classes
+}
+
+pub(super) unsafe extern "win64" fn MayQSForward(
+    target: LPVOID,
+    enabled: i32,
+    group: *const Guid,
+    count: u32,
+    commands: *mut u32,
+    text: LPVOID,
+) -> HRESULT {
+    if enabled <= 0 || IsQSForward(group, count, commands) <= 0 {
+        return OLECMDERR_E_NOTSUPPORTED;
+    }
+    if !valid_buffer(commands, count as usize * 8, true) {
+        return E_POINTER;
+    }
+    IUnknown_QueryStatus(target, group, count, commands.cast(), text)
+}
+
+pub(super) unsafe extern "win64" fn MayExecForward(
+    target: LPVOID,
+    enabled: i32,
+    group: *const Guid,
+    id: u32,
+    options: u32,
+    input: LPVOID,
+    output: LPVOID,
+) -> HRESULT {
+    if enabled <= 0 || IsQSForward(group, 1, [id, 0].as_ptr()) <= 0 {
+        return OLECMDERR_E_NOTSUPPORTED;
+    }
+    IUnknown_Exec(target, group, id, options, input, output)
+}
+
+// Wine's #283 visits the full sink list. The contract for its final two
+// DWORDs is unknown, so do not infer cancellation from any VARIANT contents.
+pub(super) unsafe extern "win64" fn IConnectionPoint_InvokeWithCancel(
+    point: LPVOID,
+    dispid: i32,
+    params: LPVOID,
+    first: u32,
+    second: u32,
+) -> HRESULT {
+    if first != 0 || second != 0 {
+        log::warn!(
+            "SHLWAPI #283: cancellation parameters {first:#x}, {second:#x} are not interpreted"
+        );
+    }
+    if !params.is_null() && !readable(params.cast::<DispParams>()) {
+        return E_POINTER;
+    }
+    IConnectionPoint_SimpleInvoke(point, dispid, params)
+}
+
 pub(super) unsafe fn valid_table(object: LPVOID, slot: usize) -> bool {
     if !readable(object.cast::<*const usize>()) {
         return false;
@@ -345,7 +448,7 @@ pub unsafe extern "win64" fn IStream_WritePidl(stream: LPVOID, pidl: *const u8) 
     crate::misc::shell32::ILSaveToStream(stream, pidl)
 }
 
-pub(super) unsafe extern "win64" fn SHIsEmptyStream(stream: LPVOID) -> BOOL {
+pub(in crate::misc) unsafe extern "win64" fn SHIsEmptyStream(stream: LPVOID) -> BOOL {
     let mut stat = STATSTG::default();
     if checked_slot(stream, 12, &mut stat as *mut STATSTG as u64, 1, 0) >= 0 {
         return (stat.cb_size == 0) as BOOL;
@@ -521,7 +624,7 @@ pub(super) unsafe extern "win64" fn IUnknown_SetOwner(obj: LPVOID, owner: LPVOID
     }
 }
 
-pub(super) unsafe extern "win64" fn IUnknown_GetClassID(obj: LPVOID, out: *mut Guid) -> HRESULT {
+pub(in crate::misc) unsafe extern "win64" fn IUnknown_GetClassID(obj: LPVOID, out: *mut Guid) -> HRESULT {
     if !writable(out) {
         return E_POINTER;
     }
@@ -779,7 +882,7 @@ pub(super) unsafe extern "win64" fn IUnknown_QueryServiceExec(
     }
 }
 
-pub(super) unsafe extern "win64" fn IUnknown_ProfferService(
+pub(in crate::misc) unsafe extern "win64" fn IUnknown_ProfferService(
     obj: LPVOID,
     sid: *const Guid,
     provider: LPVOID,
@@ -870,7 +973,7 @@ const COMPAT_FLAGS: [(&str, u32); 13] = [
     ("NOIPROPERTYSTORE", 0x2000),
 ];
 
-pub(super) unsafe extern "win64" fn SHGetObjectCompatFlags(obj: LPVOID, clsid: *const Guid) -> u32 {
+pub(in crate::misc) unsafe extern "win64" fn SHGetObjectCompatFlags(obj: LPVOID, clsid: *const Guid) -> u32 {
     use crate::advapi32::{RegCloseKey, RegEnumValueW, RegOpenKeyW};
 
     let mut id = Guid::ZERO;
@@ -1235,12 +1338,13 @@ pub(super) use variadic::{IUnknown_CPContainerInvokeParam, SHPackDispParams};
 const DUPLICATE_CLOSE_SOURCE: u32 = 1;
 const DUPLICATE_SAME_ACCESS: u32 = 2;
 const FILE_MAP_ALL_ACCESS: u32 = 0x000f_001f;
-const FILE_MAP_READ_WRITE: u32 = 0x4 | 0x2;
+const FILE_MAP_READ: u32 = 0x4;
+const FILE_MAP_READ_WRITE: u32 = FILE_MAP_READ | 0x2;
 const HEADER: u32 = size_of::<u32>() as u32;
 
 // Wine #11 accepts arbitrary duplicable handles. Let OpenProcess and
 // DuplicateHandle decide which process pairs can really exchange handles.
-pub(super) unsafe extern "win64" fn SHMapHandle(
+pub(in crate::misc) unsafe extern "win64" fn SHMapHandle(
     handle: HANDLE,
     source_pid: u32,
     destination_pid: u32,
@@ -1335,6 +1439,16 @@ pub unsafe extern "win64" fn SHAllocShared(data: LPCVOID, size: u32, pid: u32) -
 }
 
 pub unsafe extern "win64" fn SHLockShared(handle: HANDLE, pid: u32) -> LPVOID {
+    SHLockSharedEx(handle, pid, TRUE)
+}
+
+// SHLWAPI #510, SHCORE #183. The third argument requests write access.
+// Read-only mappings must remain coherent with separately writable views.
+pub(in crate::misc) unsafe extern "win64" fn SHLockSharedEx(
+    handle: HANDLE,
+    pid: u32,
+    write: BOOL,
+) -> LPVOID {
     if handle.is_null() {
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         return null_mut();
@@ -1343,7 +1457,7 @@ pub unsafe extern "win64" fn SHLockShared(handle: HANDLE, pid: u32) -> LPVOID {
         handle,
         pid,
         process::GetCurrentProcessId(),
-        FILE_MAP_ALL_ACCESS,
+        if write != FALSE { FILE_MAP_ALL_ACCESS } else { FILE_MAP_READ },
         0,
     );
     if copy.is_null() {
@@ -1356,7 +1470,8 @@ pub unsafe extern "win64" fn SHLockShared(handle: HANDLE, pid: u32) -> LPVOID {
     }
     // The section keeps separate, coherent views alive after the duplicate
     // and even the original handle have closed.
-    let view = file::MapViewOfFile(copy, FILE_MAP_READ_WRITE, 0, 0, 0);
+    let access = if write != FALSE { FILE_MAP_READ_WRITE } else { FILE_MAP_READ };
+    let view = file::MapViewOfFile(copy, access, 0, 0, 0);
     threads::CloseHandle(copy);
     if view.is_null() {
         null_mut()
@@ -2016,6 +2131,27 @@ mod tests {
     }
 
     #[test]
+    fn readonly_shared_views_are_distinct_coherent_and_write_protected() {
+        unsafe {
+            let pid = process::GetCurrentProcessId();
+            let section = SHAllocShared(b"abc".as_ptr().cast(), 3, pid);
+            assert!(!section.is_null());
+            let read = SHLockSharedEx(section, pid, FALSE).cast::<u8>();
+            let write = SHLockSharedEx(section, pid, TRUE).cast::<u8>();
+            assert!(!read.is_null() && !write.is_null() && read != write);
+            assert!(valid_buffer(read, 3, false));
+            assert!(!valid_buffer(read, 3, true));
+            assert!(valid_buffer(write, 3, true));
+            write.add(2).write(b'z');
+            assert_eq!(SHFreeShared(section, pid), TRUE);
+            assert_eq!(read.cast::<[u8; 3]>().read_unaligned(), *b"abz");
+            assert_eq!(SHUnlockShared(read.cast()), TRUE);
+            assert_eq!(SHUnlockShared(write.cast()), TRUE);
+            assert!(SHLockSharedEx(section, pid, FALSE).is_null());
+        }
+    }
+
+    #[test]
     fn page_padding_cannot_supply_a_missing_shared_header() {
         unsafe {
             let pid = process::GetCurrentProcessId();
@@ -2261,6 +2397,9 @@ mod tests {
         ordinal!(
             11 => SHMapHandle,
             163 => IUnknown_QueryStatus,
+            200 => MayQSForward,
+            201 => MayExecForward,
+            202 => IsQSForward,
             164 => IUnknown_Exec,
             166 => SHIsEmptyStream,
             171 => SHIsSameObject,
@@ -2276,6 +2415,7 @@ mod tests {
             279 => SHInvokeDefaultCommand,
             281 => SHPackDispParamsV,
             282 => SHPackDispParams,
+            283 => IConnectionPoint_InvokeWithCancel,
             284 => IConnectionPoint_SimpleInvoke,
             285 => IConnectionPoint_OnChanged,
             286 => IUnknown_CPContainerInvokeParam,
@@ -2419,6 +2559,7 @@ mod tests {
             let v = p.values;
             let bit = match id {
                 -9 if p.count == 0 && v.is_null() => 1,
+                -8 if p.count == 0 && v.is_null() => 8,
                 17 | 18
                     if p.count == 2
                         && !v.is_null()
@@ -2459,6 +2600,14 @@ mod tests {
                 S_OK
             );
             assert_eq!(IConnectionPoint_SimpleInvoke(point, -9, null_mut()), S_OK);
+            assert_eq!(
+                IConnectionPoint_InvokeWithCancel(point, -8, null_mut(), 0, 0),
+                S_OK
+            );
+            assert_eq!(
+                IConnectionPoint_InvokeWithCancel(null_mut(), -8, null_mut(), 0, 0),
+                E_NOINTERFACE
+            );
             let mut params = [0xccu8; 26];
             let mut variants = [0xccu8; 50];
             let p = params.as_mut_ptr().add(1);
@@ -2491,7 +2640,7 @@ mod tests {
                     .unwrap() as HRESULT,
                 S_OK
             );
-            assert_eq!(ComObj::inner(sink).load(Ordering::Relaxed), 7);
+            assert_eq!(ComObj::inner(sink).load(Ordering::Relaxed), 15);
             assert_eq!(
                 [params[0], params[25], variants[0], variants[49]],
                 [0xcc; 4]
@@ -2573,6 +2722,64 @@ mod tests {
     }
     unsafe fn reject(_: usize, _: Args, _: usize) -> HRESULT {
         E_FAIL
+    }
+
+    #[test]
+    fn forward_filters_groups_before_calling_a_target_and_preserves_spare_slots() {
+        unsafe {
+            let mut raw = [0xacu8; 18];
+            let ids = raw.as_mut_ptr().add(1).cast::<u32>();
+            ids.write_unaligned(12);
+            ids.add(2).write_unaligned(22);
+            assert_eq!(IsQSForward(null(), 1, ids), 1);
+            assert_eq!(IsQSForward(null(), 1, ids.add(2)), 2);
+            assert_eq!(IsQSForward(null(), 2, ids), 3);
+            assert_eq!(IsQSForward(null(), 0, null()), OLECMDERR_E_NOTSUPPORTED);
+            assert_eq!(
+                IsQSForward(null(), u32::MAX, null()),
+                OLECMDERR_E_NOTSUPPORTED
+            );
+            assert_eq!(IsQSForward(null(), 1, null()), E_POINTER);
+            assert_eq!(IsQSForward(&Guid::ZERO, 2, ids), OLECMDERR_E_UNKNOWNGROUP);
+            assert_eq!(
+                IsQSForward(&CGID_EXPLORER, 2, ids),
+                OLECMDERR_E_NOTSUPPORTED
+            );
+            ids.add(2).write_unaligned(42);
+            assert_eq!(IsQSForward(null(), 2, ids), OLECMDERR_E_NOTSUPPORTED);
+            assert_eq!(IsQSForward(&CGID_EXPLORER, 2, ids), 1);
+            let target = probe(OLE_COMMAND_TARGET, reject, 0);
+            let input = 0x1234_5678_9abcusize as LPVOID;
+            let output = 0x2345_6789_abcdusize as LPVOID;
+            let group = &CGID_EXPLORER as *const Guid;
+            let unchanged = raw;
+            assert_eq!(
+                MayQSForward(target.cast(), 0, group, 2, ids, output),
+                OLECMDERR_E_NOTSUPPORTED
+            );
+            assert_eq!(
+                MayExecForward(target.cast(), 1, group, 10, 7, input, output),
+                OLECMDERR_E_NOTSUPPORTED
+            );
+            assert!(calls(target).is_empty());
+            assert_eq!(
+                MayQSForward(target.cast(), 1, group, 2, ids, output),
+                E_FAIL
+            );
+            assert_eq!(
+                MayExecForward(target.cast(), 1, group, 44, 7, input, output),
+                E_FAIL
+            );
+            assert_eq!(
+                calls(target),
+                [
+                    (3, [group as u64, 2, ids as u64, output as u64, 0]),
+                    (4, [group as u64, 44, 7, input as u64, output as u64])
+                ]
+            );
+            assert_eq!(raw, unchanged);
+            assert_eq!(ComObj::release(target), 0);
+        }
     }
 
     #[test]

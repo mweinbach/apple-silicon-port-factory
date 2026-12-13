@@ -350,6 +350,24 @@ fn local_inf(name: &str, out: &mut Scan) -> Api<InfFile> {
     Err(2)
 }
 
+// Re-open the exact source selected by enumeration. Build an HINF from
+// this snapshot rather than reopening a path after validation.
+pub(in super::super) fn open_selected(model: &Model) -> Api<actions::OpenInf> {
+    let source = &model.source;
+    let host = store::mapped(&source.path)?;
+    let metadata = std::fs::symlink_metadata(&host).map_err(|_| ERROR_DI_BAD_PATH)?;
+    if !metadata.is_file()
+        || unix_to_filetime(metadata.mtime(), metadata.mtime_nsec()) != source.modified
+    {
+        return Err(ERROR_DI_BAD_PATH);
+    }
+    let bytes = store::read_file(&host, MAX_INF_BYTES)?;
+    let file = InfFile::parse(source.path.clone(), &bytes, None, 2).map_err(|(error, _)| error)?;
+    let id = file.id;
+    table().lock().unwrap().insert(id, vec![Arc::new(file)]);
+    Ok(actions::OpenInf(id as HANDLE))
+}
+
 fn scan_file(name: &str, class: [u8; 16], stop: &impl Fn() -> bool, out: &mut Scan) -> Api<()> {
     let file = match &mut out.published {
         Some(catalog) => match catalog.published_inf(name, stop)? {

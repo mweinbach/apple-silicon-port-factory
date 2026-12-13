@@ -239,7 +239,7 @@ pub unsafe extern "win64" fn GetClassFileOrMime(
     }
 }
 
-const INET_E_CODE_INSTALL_SUPPRESSED: HRESULT = 0x800c_0400u32 as HRESULT;
+pub(super) const INET_E_CODE_INSTALL_SUPPRESSED: HRESULT = 0x800c_0400u32 as HRESULT;
 const CLSCTX_INPROC_SERVER: u32 = 1;
 const CLSID_NULL: Guid = Guid::from_bytes([0; 16]);
 
@@ -608,6 +608,20 @@ mod tests {
             );
             let registered = Registration(cookie);
             assert_ne!(cookie, 0);
+            let mut spec = [0u8; 42];
+            let spec = spec.as_mut_ptr().add(1);
+            spec.add(8).cast::<Guid>().write_unaligned(FIRST);
+            let mut query = [0u8; 34];
+            let query = query.as_mut_ptr().add(1).cast::<u32>();
+            query.write_unaligned(CLSCTX_INPROC_SERVER);
+            let installed = || CoInstall(null_mut(), 0, spec.cast(), query.cast(), null_mut());
+            assert_eq!(installed(), S_OK);
+            query.add(6).write_unaligned(1);
+            assert_eq!(installed(), 0x8004_0164u32 as HRESULT);
+            query.add(6).write_unaligned(0);
+            spec.cast::<u32>().write_unaligned(2);
+            assert_eq!(installed(), 0x8004_0164u32 as HRESULT);
+            spec.cast::<u32>().write_unaligned(0);
             for class in [clsid.cast_const(), &CLSID_NULL] {
                 assert_eq!(call(class, &IID_IClassFactory, 0, 1, null_mut()), S_OK);
                 assert_eq!(read_unaligned(out), factory.0);
@@ -644,6 +658,7 @@ mod tests {
                 assert!(read_unaligned(out).is_null());
             }
             drop(registered);
+            assert_eq!(installed(), 0x8004_0164u32 as HRESULT);
             assert_eq!(
                 call(&CLSID_NULL, &IID_IClassFactory, 0, 1, null_mut()),
                 INET_E_CODE_INSTALL_SUPPRESSED

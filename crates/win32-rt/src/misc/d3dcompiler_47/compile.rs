@@ -7,6 +7,7 @@ pub(super) struct CompileOutcome {
 
 #[cfg(target_os = "macos")]
 mod dxc_backend {
+    pub(super) mod link;
     use super::super::dxbc::ensure_dxbc_signed;
     use super::CompileOutcome;
     use crate::d3d12::com::{self, Guid};
@@ -566,4 +567,27 @@ pub(super) fn compile_hlsl_platform(
     flags1: u32,
 ) -> Result<CompileOutcome, String> {
     dxc_backend::compile_hlsl(source, source_name, entrypoint, target, flags1)
+}
+
+
+#[cfg(target_os = "macos")]
+pub(super) use dxc_backend::link::{assemble_library, library_ir, link_libraries};
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn library_ir(_bytes: &[u8]) -> Result<String, String> {
+    Err("Runtime DXC library reflection is unavailable on this platform".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn assemble_library(_ir: String) -> Result<Vec<u8>, String> {
+    Err("Runtime DXC assembly is unavailable on this platform".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn link_libraries(
+    _inputs: &[&[u8]],
+    _entry: &str,
+    _target: &str,
+) -> Result<CompileOutcome, String> {
+    Err("Runtime DXC linking is unavailable on this platform".into())
 }

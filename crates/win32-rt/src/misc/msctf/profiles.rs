@@ -80,6 +80,11 @@ impl ProfilesState {
 static PROFILES_STATE: LazyLock<Mutex<ProfilesState>> =
     LazyLock::new(|| Mutex::new(ProfilesState::new_default()));
 
+pub(super) fn layout_label(hkl: HKL) -> Option<String> {
+    let state = PROFILES_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    state.profiles.iter().find(|p| p.hkl == hkl).map(|p| p.desc.clone())
+}
+
 // Enumerator for TF_LANGUAGEPROFILE (`IEnumTfLanguageProfiles`: Clone, Next, Reset, Skip)
 #[repr(C)]
 pub(super) struct IEnumTfLanguageProfilesVtbl {
@@ -1972,8 +1977,24 @@ pub(super) struct ITfLangBarMgrVtbl {
 const _: () =
     assert!(std::mem::size_of::<ITfLangBarMgrVtbl>() == 12 * std::mem::size_of::<usize>());
 
+// The language bar is shared by all managers on this virtual desktop.
+// IMM32's toolbar operations must observe the same flags as ITfLangBarMgr.
+static FLOATING: AtomicU32 = AtomicU32::new(8); // TF_SFT_HIDDEN
+
+pub(crate) fn hide_language_bar() -> u32 {
+    let previous = FLOATING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
+        (flags & 0x800 == 0).then_some(8)
+    }).unwrap_or_else(|flags| flags);
+    previous & 0xf
+}
+
+pub(crate) fn restore_language_bar(flags: u32) {
+    if flags != 0 {
+        FLOATING.store(flags, Ordering::Release);
+    }
+}
+
 struct LangBarState {
-    floating_flags: u32,
     next_cookie: u32,
     sinks: HashMap<u32, usize>,
 }
@@ -2115,19 +2136,19 @@ unsafe extern "win64" fn lbm_set_modal_input(
     S_OK
 }
 
-unsafe extern "win64" fn lbm_show_floating(this: *mut LangBarMgrObj, dw_flags: u32) -> HRESULT {
-    ComObj::inner(this).state.lock().unwrap().floating_flags = dw_flags;
+unsafe extern "win64" fn lbm_show_floating(_this: *mut LangBarMgrObj, dw_flags: u32) -> HRESULT {
+    FLOATING.store(dw_flags, Ordering::Release);
     S_OK
 }
 
 unsafe extern "win64" fn lbm_get_show_floating_status(
-    this: *mut LangBarMgrObj,
+    _this: *mut LangBarMgrObj,
     pdw_flags: *mut u32,
 ) -> HRESULT {
     if pdw_flags.is_null() {
         return E_INVALIDARG;
     }
-    let flags = ComObj::inner(this).state.lock().unwrap().floating_flags;
+    let flags = FLOATING.load(Ordering::Acquire);
     std::ptr::write_unaligned(pdw_flags, flags);
     S_OK
 }
@@ -2166,7 +2187,6 @@ pub(super) fn new_lang_bar_mgr_obj() -> *mut LangBarMgrObj {
         &ITF_LANG_BAR_MGR_VTBL as *const ITfLangBarMgrVtbl as *const usize,
         LangBarMgrInner {
             state: Mutex::new(LangBarState {
-                floating_flags: 0x0008, // TF_SFT_HIDDEN
                 next_cookie: 1,
                 sinks: HashMap::new(),
             }),

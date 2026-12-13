@@ -1172,7 +1172,7 @@ impl<'a> ExprParser<'a> {
     }
 }
 
-pub(super) unsafe fn read_guest_defines(defines: *const c_void) -> Option<Vec<(String, String)>> {
+pub(in crate::misc) unsafe fn read_guest_defines(defines: *const c_void) -> Option<Vec<(String, String)>> {
     let mut out = Vec::new();
     if defines.is_null() {
         return Some(out);
@@ -1201,7 +1201,7 @@ pub(super) unsafe fn read_guest_defines(defines: *const c_void) -> Option<Vec<(S
     None
 }
 
-pub(super) unsafe fn preprocess_hlsl_source(
+pub(in crate::misc) unsafe fn preprocess_hlsl_source(
     src: &str,
     source_name: &str,
     defines: &[(String, String)],

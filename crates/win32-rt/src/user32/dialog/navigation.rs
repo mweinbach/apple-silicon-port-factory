@@ -57,6 +57,7 @@ pub(super) unsafe fn set_default_id(dialog: usize, id: u16) {
             return;
         };
         state.def_id = id;
+        super::wow::update(state);
     }
     let next = GetDlgItem(dialog as HWND, i32::from(id)) as usize;
     let code = push_code(next);

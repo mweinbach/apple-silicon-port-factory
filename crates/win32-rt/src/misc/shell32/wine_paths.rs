@@ -650,7 +650,7 @@ unsafe fn file_operation(path: LPCWSTR, op: FileOperation) -> BOOL {
     TRUE
 }
 
-pub(super) unsafe extern "win64" fn Win32CreateDirectory(path: LPCWSTR, security: LPVOID) -> BOOL {
+pub(in crate::misc) unsafe extern "win64" fn Win32CreateDirectory(path: LPCWSTR, security: LPVOID) -> BOOL {
     file_operation(path, FileOperation::CreateDirectory(security))
 }
 
@@ -1494,7 +1494,7 @@ unsafe fn command_parts(input: &str, flags: DWORD) -> Option<(String, &str)> {
 
 /// Legacy command-line formatting only. No executable is launched or opened
 /// for execution. A null output pointer requests the size including the NUL.
-pub(super) unsafe extern "win64" fn PathProcessCommand(
+pub(in crate::misc) unsafe extern "win64" fn PathProcessCommand(
     src: LPCWSTR,
     dst: LPWSTR,
     cap: i32,

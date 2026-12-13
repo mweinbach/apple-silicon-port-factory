@@ -1,11 +1,16 @@
-//! Read-only PE SIP indirect data. Based on Wine 12.0-rc2 include/mssip.h,
+//! PE SIP indirect data. Based on Wine 12.0-rc2 include/mssip.h,
 //! dlls/wintrust/tests/softpub.c (test_sip_create_indirect_data and the
 //! SelfSignedFile32, SelfSignedFile64 and self_signed_3certs PE fixtures).
 //! Copyright 2002 Patrik Stridvall, 2007,2010 Juan Lang, 2010 Andrey Turkin,
 //! 2016 Mark Jansen. LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
 //!
 //! Only default, unkeyed PE file metadata is supported. No page hashes,
-//! provider activation, signature operations or trust decisions.
+//! provider activation or trust decisions. Message storage is separate.
+
+mod provider;
+pub use provider::{
+    CryptSIPPutSignedDataMsg, CryptSIPRemoveSignedDataMsg, CryptSIPVerifyIndirectData,
+};
 
 use super::super::{admin, Digest, OID_SHA1, OID_SHA256};
 use super::{
@@ -29,10 +34,11 @@ const _: () = {
     assert!(offset_of!(SipIndirectData, digest) == 48);
 };
 
-const PE_IMAGE_OID: &[u8] = &[0x2b, 6, 1, 4, 1, 0x82, 0x37, 2, 1, 15];
+pub(in crate::misc::wintrust) const PE_IMAGE_OID: &[u8] = &[0x2b, 6, 1, 4, 1, 0x82, 0x37, 2, 1, 15];
 // All five SHA-1 and SHA-256 indirect records in the PE fixtures above
 // encode a present empty BIT STRING and an explicit empty file link.
-const PE_IMAGE_DATA: &[u8] = &[0x30, 9, 3, 1, 0, 0xa0, 4, 0xa2, 2, 0x80, 0];
+pub(in crate::misc::wintrust) const PE_IMAGE_DATA: &[u8] =
+    &[0x30, 9, 3, 1, 0, 0xa0, 4, 0xa2, 2, 0x80, 0];
 
 unsafe fn algorithm(info: Guest) -> Result<(Digest, &'static [u8])> {
     if info.dword(0)? as usize != size_of::<SipSubjectInfo>()

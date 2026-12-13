@@ -52,7 +52,7 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn custom(self, key: Key) -> bool {
+    pub(in super::super) fn custom(self, key: Key) -> bool {
         if key.0 == INTERFACE_CLASS_PROPERTIES {
             return matches!(self, Self::Class(_, true)) && matches!(key.1, 2 | 3);
         }
@@ -145,7 +145,7 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn set(self, key: Key, ty: u32, bytes: &[u8]) -> Result<(), u32> {
+    pub(in super::super) fn set(self, key: Key, ty: u32, bytes: &[u8]) -> Result<(), u32> {
         if !valid_value(ty, bytes) || key.1 < 2 || key.0 == [0; 16] {
             return Err(CR_INVALID_DATA);
         }
@@ -507,13 +507,35 @@ fn read_registered(expected: u32, (kind, bytes): Value, ansi: bool) -> Option<Va
 }
 
 pub(in super::super) fn legacy_value(entry: &DevEntry, prop: u32, ansi: bool) -> Option<Value> {
-    let (name, expected) = registered_property(prop)?;
+    let (name, expected) = match (entry, prop) {
+        (DevEntry::Guest(..), 1) => ("HardwareID", REG_MULTI_SZ),
+        _ => registered_property(prop)?,
+    };
     let path = Target::Device(entry).path().ok()?;
     let raw = open(HKLM, &path, KEY_QUERY_VALUE, OPEN_EXISTING).ok()?;
     read_registered(expected, OwnedKey(raw).query(name, false).ok()?, ansi)
 }
 
 fn set_legacy(entry: &DevEntry, prop: u32, bytes: &[u8], ansi: bool) -> Result<(), u32> {
+    if let DevEntry::Guest(node, _) = entry {
+        if node.removed() { return Err(CR_NO_SUCH_DEVNODE); }
+        if matches!(prop, 1 | 2) {
+            let name = if prop == 1 { "HardwareID" } else { "CompatibleIDs" };
+            let path = Target::Device(entry).path()?;
+            if bytes.is_empty() {
+                return set_value(&path, name, REG_MULTI_SZ, None);
+            }
+            let converted;
+            let data = if ansi {
+                converted = wide_bytes(std::str::from_utf8(bytes).map_err(|_| CR_INVALID_DATA)?);
+                converted.as_slice()
+            } else { bytes };
+            if !valid_value(DEVPROP_TYPE_STRING_LIST, data) {
+                return Err(CR_INVALID_DATA);
+            }
+            return set_value(&path, name, REG_MULTI_SZ, Some(data));
+        }
+    }
     let name = writable_name(prop).ok_or(CR_INVALID_PROPERTY)?;
     let path = Target::Device(entry).path()?;
     if bytes.is_empty() {

@@ -120,7 +120,7 @@ pub unsafe extern "win64" fn SHDeleteOrphanKeyA(key: HANDLE, name: LPCSTR) -> u3
 
 const SM_CLEANBOOT: i32 = 67;
 
-pub(super) unsafe extern "win64" fn SHGetValueGoodBootW(
+pub(in crate::misc) unsafe extern "win64" fn SHGetValueGoodBootW(
     key: HANDLE,
     sub: LPCWSTR,
     name: LPCWSTR,
@@ -134,7 +134,7 @@ pub(super) unsafe extern "win64" fn SHGetValueGoodBootW(
     shcore::SHGetValueW(key, sub, name, ty, data, bytes)
 }
 
-pub(super) unsafe extern "win64" fn SHGetValueGoodBootA(
+pub(in crate::misc) unsafe extern "win64" fn SHGetValueGoodBootA(
     key: HANDLE,
     sub: LPCSTR,
     name: LPCSTR,
@@ -202,6 +202,55 @@ fn sibling_path<T: Copy + Eq + From<u8>>(file: &[T], name: &[T]) -> Option<Vec<T
     Some(path)
 }
 
+// Windows SHLWAPI #429–431 manage one record per successful satellite load.
+// See Geoff Chappell's MLSetMLHInstance / MLClearMLHInstance documentation.
+// The 32-bit argument of Wine's #431 placeholder would truncate Win64 handles.
+static SATELLITES: std::sync::Mutex<Vec<(usize, u16)>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) unsafe extern "win64" fn MLIsMLHInstance(instance: HINSTANCE) -> BOOL {
+    SATELLITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(module, _)| module == instance as usize) as BOOL
+}
+
+pub(super) unsafe extern "win64" fn MLSetMLHInstance(instance: HINSTANCE, lang: u16) -> HRESULT {
+    let mut records = SATELLITES.lock().unwrap_or_else(|e| e.into_inner());
+    if instance.is_null() || records.try_reserve(1).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    records.push((instance as usize, lang));
+    S_OK
+}
+
+pub(super) unsafe extern "win64" fn MLClearMLHInstance(instance: HINSTANCE) -> HRESULT {
+    let mut records = SATELLITES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = records
+        .iter()
+        .position(|&(module, _)| module == instance as usize)
+    {
+        records.remove(index);
+    }
+    S_OK
+}
+
+pub(super) unsafe extern "win64" fn MLFreeLibrary(module: HMODULE) -> BOOL {
+    MLClearMLHInstance(module);
+    module::FreeLibrary(module)
+}
+
+unsafe fn record_sibling(module: HMODULE) -> HMODULE {
+    if !module.is_null() {
+        // The module-relative fallback uses the system's UI language.
+        let lang = crate::kernel32::string::GetSystemDefaultUILanguage();
+        if MLSetMLHInstance(module, lang) < 0 {
+            log::warn!("MLLoadLibrary: out of memory recording module language");
+        }
+    }
+    module
+}
+
 // As in Wine's ordinal.c, the requested library is relative to the
 // supplied module's directory. Locale-specific substitutions are not made.
 pub unsafe extern "win64" fn MLLoadLibraryW(
@@ -230,7 +279,7 @@ pub unsafe extern "win64" fn MLLoadLibraryW(
         crate::teb::set_last_error(err::ERROR_INVALID_NAME);
         return null_mut();
     };
-    module::LoadLibraryW(path.as_ptr())
+    record_sibling(module::LoadLibraryW(path.as_ptr()))
 }
 
 pub unsafe extern "win64" fn MLLoadLibraryA(
@@ -259,12 +308,144 @@ pub unsafe extern "win64" fn MLLoadLibraryA(
         crate::teb::set_last_error(err::ERROR_INVALID_NAME);
         return null_mut();
     };
-    module::LoadLibraryA(path.as_ptr())
+    record_sibling(module::LoadLibraryA(path.as_ptr()))
+}
+
+// The SDK only defines ILMM_IE4 (0), and specifies FALSE on Windows XP.
+// The legacy inclusive 16 MiB cutoff is also used by ReactOS shlwapi_main.c.
+fn low_memory(kind: u32, version: u32, total: u64) -> BOOL {
+    (kind == 0 && version & 0xffff != 0x0105 && (1..=16 * 1024 * 1024).contains(&total)) as BOOL
+}
+
+pub unsafe extern "win64" fn SHIsLowMemoryMachine(kind: u32) -> BOOL {
+    use crate::kernel32::sysinfo;
+    if kind != 0 {
+        return FALSE;
+    }
+    let mut status: sysinfo::MEMORYSTATUSEX = std::mem::zeroed();
+    status.dwLength = size_of::<sysinfo::MEMORYSTATUSEX>() as u32;
+    if sysinfo::GlobalMemoryStatusEx(&mut status) == FALSE {
+        return FALSE;
+    }
+    low_memory(kind, sysinfo::GetVersion(), status.ullTotalPhys)
+}
+
+// Wine's reg.c observes a file-dependent key under TemplateRegistry, and
+// ReactOS zonechk.c describes the local-machine zone check. Refuse invalid
+// and nonlocal files before consulting the VFS. Do not create a trust entry
+// without a compatible digest and a proven interpretation of the BOOL.
+pub unsafe extern "win64" fn SHRegisterValidateTemplate(filename: LPCWSTR, mode: BOOL) -> HRESULT {
+    const ACCESS_DENIED: HRESULT = 0x8007_0005u32 as i32;
+    let mut name = match checked_units(filename, 32768) {
+        Ok(units) if !units.is_empty() && units.len() < 32768 => units,
+        _ => return E_INVALIDARG,
+    };
+    let Ok(path) = String::from_utf16(&name) else {
+        return E_INVALIDARG;
+    };
+    name.push(0);
+    let manager = match super::zones::security_manager(null_mut()) {
+        Ok(manager) => manager,
+        Err(_) => return ACCESS_DENIED,
+    };
+    let mut zone = u32::MAX;
+    let hr = crate::com::com_call_slot(
+        manager.as_ptr(),
+        5,
+        name.as_ptr() as u64,
+        (&raw mut zone) as u64,
+        0,
+    );
+    if hr != S_OK || zone != 0 {
+        return ACCESS_DENIED;
+    }
+    let host = match crate::misc::shell32::checked_host(&path, false) {
+        Ok(host) => host,
+        Err(code) => return (0x8007_0000 | (code & 0xffff)) as HRESULT,
+    };
+    match host.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0x8007_0002u32 as HRESULT,
+        _ => return ACCESS_DENIED,
+    }
+    if let Err(err) = std::fs::File::open(&host) {
+        return if err.kind() == std::io::ErrorKind::NotFound {
+            0x8007_0002u32 as HRESULT
+        } else {
+            ACCESS_DENIED
+        };
+    }
+    log::warn!(
+        "shlwapi!SHRegisterValidateTemplate({path:?}, mode={mode:#x}): TemplateRegistry lacks a verified template digest contract"
+    );
+    E_NOTIMPL
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_low_memory_and_template_checks() {
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        assert_eq!(low_memory(0, 4, LIMIT), TRUE);
+        assert_eq!(low_memory(0, 4, LIMIT + 1), FALSE);
+        assert_eq!(low_memory(0, 0x0105, LIMIT), FALSE);
+        assert_eq!(low_memory(1, 4, LIMIT), FALSE);
+        unsafe {
+            assert_eq!(SHIsLowMemoryMachine(u32::MAX), FALSE);
+            assert_eq!(SHRegisterValidateTemplate(null(), TRUE), E_INVALIDARG);
+            assert_eq!(
+                SHRegisterValidateTemplate([0u16].as_ptr(), FALSE),
+                E_INVALIDARG
+            );
+            let remote = to_wide_z("https://example.invalid/template");
+            assert_eq!(
+                SHRegisterValidateTemplate(remote.as_ptr(), FALSE),
+                0x8007_0005u32 as HRESULT
+            );
+            let dir =
+                std::env::temp_dir().join(format!("port-shell-template-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file_path = dir.join("folder.htt");
+            std::fs::write(&file_path, b"<html></html>").unwrap();
+            let _mount = crate::path::tests::scoped_mount_for_test(r"Q:\ShellTpl", &dir);
+            let missing = to_wide_z(r"Q:\ShellTpl\missing.htt");
+            assert_eq!(
+                SHRegisterValidateTemplate(missing.as_ptr(), TRUE),
+                0x8007_0002u32 as HRESULT
+            );
+            let folder = to_wide_z(r"Q:\ShellTpl");
+            assert_eq!(
+                SHRegisterValidateTemplate(folder.as_ptr(), TRUE),
+                0x8007_0005u32 as HRESULT
+            );
+            let existing = to_wide_z(r"Q:\ShellTpl\folder.htt");
+            assert_eq!(SHRegisterValidateTemplate(existing.as_ptr(), TRUE), E_NOTIMPL);
+            let _ = std::fs::remove_file(&file_path);
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+
+    #[test]
+    fn satellite_records_keep_full_handles_and_balance_each_load() {
+        unsafe {
+            let a = 0x1111_2233_4455usize as HINSTANCE;
+            let b = 0x2222_2233_4455usize as HINSTANCE;
+            assert_eq!(MLSetMLHInstance(null_mut(), 0x409), E_OUTOFMEMORY);
+            assert_eq!(MLIsMLHInstance(null_mut()), FALSE);
+            assert_eq!(MLSetMLHInstance(a, 0x409), S_OK);
+            assert_eq!(MLSetMLHInstance(a, 0x411), S_OK);
+            assert_eq!(MLIsMLHInstance(a), TRUE);
+            assert_eq!(MLIsMLHInstance(b), FALSE);
+            assert_eq!(MLClearMLHInstance(b), S_OK);
+            assert_eq!(MLClearMLHInstance(a), S_OK);
+            assert_eq!(MLIsMLHInstance(a), TRUE);
+            assert_eq!(MLClearMLHInstance(a), S_OK);
+            assert_eq!(MLIsMLHInstance(a), FALSE);
+            assert_eq!(MLClearMLHInstance(a), S_OK);
+        }
+    }
 
     #[test]
     fn shell_dll_versions_are_unaligned_and_size_specific() {

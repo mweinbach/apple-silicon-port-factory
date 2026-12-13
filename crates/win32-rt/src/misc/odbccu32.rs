@@ -5,9 +5,9 @@
 //! dlls/odbccu32/odbccu32.spec. Copyright 1993-2026 the Wine project authors.
 //! LGPL-2.1-or-later. See THIRD_PARTY_NOTICES.md.
 //!
-//! Ordinal 6 is ReleaseCLStmtResources (untyped in that reference). Keep
-//! that slot empty. Forwarding the entire DLL would expose SQLColAttributes
-//! there with an unrelated seven-argument signature.
+//! Wine declares #6 ReleaseCLStmtResources as an untyped stub. Its own
+//! exception thunk belongs there. The ODBC32 #6 SQLColAttributes entry
+//! has an unrelated seven-argument signature.
 
 pub use super::odbc32::{
     SQLBindCol, SQLBindParameter, SQLBulkOperations, SQLCancel, SQLCloseCursor, SQLEndTran,
@@ -75,17 +75,19 @@ mod tests {
         let dll = "odbccu32.dll";
         let table = crate::find_builtin(dll).expect("registered ODBC cursor library");
         assert_eq!(table.name, dll);
-        assert_eq!(table.exports.len(), ORDINALS.len());
+        assert_eq!(table.exports.len(), ORDINALS.len() + 1);
         for &(slot, name) in ORDINALS {
             let target = crate::lookup("odbc32.dll", name).expect(name);
             assert_eq!(crate::lookup(dll, name), Some(target), "{name}");
             assert_eq!(crate::lookup_ordinal(dll, slot), Some(target), "#{slot}");
         }
-        assert!(crate::lookup_ordinal("odbc32.dll", 6).is_some());
-        assert!(crate::lookup_ordinal(dll, 6).is_none());
+        let release = crate::lookup(dll, "ReleaseCLStmtResources").unwrap();
+        assert_eq!(crate::lookup_ordinal(dll, 6), Some(release));
+        assert!(crate::is_wine_stub(release));
+        assert_ne!(crate::lookup_ordinal("odbc32.dll", 6).unwrap(), release);
         assert!(crate::lookup_ordinal(dll, 24).is_none());
         for name in [
-            "ReleaseCLStmtResources",
+            "ReleaseCLStmtResourcesW",
             "SQLColAttributes",
             "SQLAllocHandle",
             "SQLExecDirectW",

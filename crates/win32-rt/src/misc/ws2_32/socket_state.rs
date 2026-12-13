@@ -87,6 +87,7 @@ pub(super) struct Shared {
     pub(super) deferred: conditional::Deferred,
     pub(super) udp: udp::Policy,
     pub(super) incoming: Mutex<socket_options::Incoming>,
+    pub(super) remote_window: OnceLock<Mutex<Option<tcp_stats::Window>>>,
     listening: std::sync::atomic::AtomicBool,
     connected_at: Mutex<Option<Instant>>,
 }
@@ -98,6 +99,7 @@ impl Shared {
             deferred: Default::default(),
             udp: Default::default(),
             incoming: Default::default(),
+            remote_window: Default::default(),
             connected_at: Mutex::new(Some(Instant::now())),
             listening: Default::default(),
         }

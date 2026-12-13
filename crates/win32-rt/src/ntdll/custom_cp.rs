@@ -10,32 +10,38 @@ use crate::strings::wlower;
 use crate::types::NTSTATUS;
 use std::mem::{offset_of, size_of};
 use std::ptr::{addr_of, null};
+use std::sync::atomic::{AtomicU32, AtomicU8};
+
+pub(super) static NLS_ANSI: AtomicU32 = AtomicU32::new(crate::strings::ACP);
+pub(super) static NLS_ANSI_DBCS: AtomicU8 = AtomicU8::new(0);
+pub(super) static NLS_OEM_DBCS: AtomicU8 = AtomicU8::new(0);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct CpTableInfo {
-    code_page: u16,
-    max_char_size: u16,
+    pub(super) code_page: u16,
+    pub(super) max_char_size: u16,
     default_char: u16,
     uni_default_char: u16,
     trans_default_char: u16,
     trans_uni_default_char: u16,
-    dbcs: u16,
+    pub(super) dbcs: u16,
     lead_byte: [u8; 12],
     // Keep the six Win64 alignment bytes deterministic in caller memory.
     _padding: [u8; 6],
-    multi_byte: *const u16,
-    wide_char: *const u8,
+    pub(super) multi_byte: *const u16,
+    pub(super) wide_char: *const u8,
     dbcs_ranges: *const u16,
-    dbcs_offsets: *const u16,
+    pub(super) dbcs_offsets: *const u16,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct NlsTableInfo {
-    oem: CpTableInfo,
-    ansi: CpTableInfo,
-    upper: *const u16,
-    lower: *const u16,
+    pub(super) oem: CpTableInfo,
+    pub(super) ansi: CpTableInfo,
+    pub(super) upper: *const u16,
+    pub(super) lower: *const u16,
 }
 
 const _: () = {
@@ -321,6 +327,36 @@ mod tests {
             file[1 + wide * 2 + 0x41] = 0x41;
         }
         file
+    }
+
+    #[test]
+    fn native_amd64_loader_block_and_nls_data_are_direct_pe_exports() {
+        for (name, expected) in [
+            (
+                "NlsAnsiCodePage",
+                NLS_ANSI.as_ptr().cast::<()>() as *const (),
+            ),
+            (
+                "NlsMbCodePageTag",
+                NLS_ANSI_DBCS.as_ptr().cast::<()>() as *const (),
+            ),
+            (
+                "NlsMbOemCodePageTag",
+                NLS_OEM_DBCS.as_ptr().cast::<()>() as *const (),
+            ),
+            (
+                "LdrSystemDllInitBlock",
+                super::super::SYSTEM_DLL_BLOCK.as_ptr().cast(),
+            ),
+        ] {
+            assert_eq!(crate::lookup("ntdll.dll", name), Some(expected), "{name}");
+        }
+        assert_eq!(super::super::SYSTEM_DLL_BLOCK[0], 0xf0);
+        assert_eq!(
+            NLS_ANSI.load(std::sync::atomic::Ordering::Acquire),
+            crate::strings::ACP
+        );
+        assert_ne!(NLS_OEM_DBCS.as_ptr(), NLS_ANSI_DBCS.as_ptr());
     }
 
     #[test]

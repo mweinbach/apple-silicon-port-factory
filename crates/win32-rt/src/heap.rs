@@ -53,6 +53,38 @@ pub fn process_heap() -> *mut c_void {
     PROCESS_HEAP_ID as usize as *mut c_void
 }
 
+// The process heap has no allocation list. Keep a byte count and the
+// corresponding guest header/trailer cost without adding a lock or
+// touching the host allocator on the hot path. Shadow allocations belong
+// to a separate arena and are never published to debug-buffer clients.
+static PROCESS_PAYLOAD: AtomicUsize = AtomicUsize::new(0);
+static PROCESS_OVERHEAD: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) const ENTRY_OVERHEAD: usize = HDR;
+
+pub(crate) fn process_heap_usage() -> (usize, usize) {
+    let allocated = PROCESS_PAYLOAD.load(Ordering::Relaxed);
+    let overhead = PROCESS_OVERHEAD.load(Ordering::Relaxed);
+    (allocated, allocated + overhead)
+}
+
+pub(crate) fn compact_capacity(handle: *mut c_void, flags: u32) -> Result<usize, NTSTATUS> {
+    if crate::shadow::heap_on() {
+        return Err(STATUS_NOT_SUPPORTED);
+    }
+    with_heap(handle, flags, |heap| {
+        // Blocks are returned immediately, so there are no deferred
+        // frees to drain. A fixed heap has one shared size budget. A
+        // growable heap retains no guest free block of a guaranteed size.
+        Ok(match heap {
+            Some(heap) if heap.limit != usize::MAX => {
+                heap.limit.saturating_sub(heap.used).saturating_sub(HDR)
+            }
+            _ => 0,
+        })
+    })
+}
+
 static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0x0002_0000);
 
 struct PrivateHeap {
@@ -412,7 +444,8 @@ pub unsafe fn alloc(size: usize, zero: bool) -> *mut c_void {
 }
 
 unsafe fn alloc_block(id: u16, size: usize, flags: u32, total: usize) -> *mut c_void {
-    let base = if crate::shadow::heap_on() {
+    let shadow = crate::shadow::heap_on();
+    let base = if shadow {
         crate::shadow::bump(total)
     } else if flags & HEAP_ZERO_MEMORY != 0 {
         libc::calloc(1, total) as *mut u8
@@ -432,6 +465,10 @@ unsafe fn alloc_block(id: u16, size: usize, flags: u32, total: usize) -> *mut c_
     });
     if flags & HEAP_ADD_USER_INFO != 0 {
         base.add(HDR + size).write_bytes(0, INFO_BYTES);
+    }
+    if id == 0 && !shadow {
+        PROCESS_OVERHEAD.fetch_add(total - size, Ordering::Relaxed);
+        PROCESS_PAYLOAD.fetch_add(size, Ordering::Relaxed);
     }
     base.add(HDR) as *mut c_void
 }
@@ -520,6 +557,11 @@ unsafe fn with_block<T>(
 unsafe fn release(h: *mut Header) {
     addr_of_mut!((*h).magic).write_unaligned(0xDEAD_BEEF);
     if !crate::shadow::heap_on() {
+        if owner(h) == process_heap() {
+            let size = addr_of!((*h).size).read_unaligned();
+            PROCESS_PAYLOAD.fetch_sub(size, Ordering::Relaxed);
+            PROCESS_OVERHEAD.fetch_sub(block_bytes(h) - size, Ordering::Relaxed);
+        }
         libc::free(h.cast());
     }
 }
@@ -717,6 +759,13 @@ unsafe fn realloc_block(
     }
     if info {
         np.cast::<u8>().add(new_size).write_bytes(0, INFO_BYTES);
+    }
+    if heap.is_none() && !crate::shadow::heap_on() {
+        PROCESS_PAYLOAD.fetch_add(new_size.wrapping_sub(old), Ordering::Relaxed);
+        if old_info != info {
+            let delta = (total - new_size).wrapping_sub(old_total - old);
+            PROCESS_OVERHEAD.fetch_add(delta, Ordering::Relaxed);
+        }
     }
     if let (Some(heap), Some(used)) = (heap, used) {
         if np != p {

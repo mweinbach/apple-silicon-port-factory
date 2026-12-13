@@ -27,6 +27,9 @@ use std::time::Duration;
 #[path = "etw_classic.rs"]
 pub(super) mod classic;
 
+#[path = "etw_wmi.rs"]
+pub(super) mod wmi;
+
 type Guid = [u8; 16];
 const NO_RESOURCES: u32 = 1450;
 const ERROR_WMI_INSTANCE_NOT_FOUND: u32 = 4201;
@@ -211,6 +214,7 @@ struct Notification {
 #[derive(Default)]
 struct State {
     next: u64,
+    wmi: wmi::Events,
     providers: BTreeMap<u64, Provider>,
     classic: BTreeMap<u64, classic::Registration>,
     sessions: BTreeMap<u64, Session>,
@@ -614,6 +618,9 @@ impl State {
                 // A completed record forms a ready buffer in the local queue.
                 session.written = session.written.saturating_add(1);
             }
+        }
+        if result == 0 && !selected.is_empty() {
+            self.wmi.event(&record);
         }
         WAKE.notify_all();
         result
@@ -1708,6 +1715,9 @@ pub unsafe extern "win64" fn CloseTrace(handle: u64) -> u32 {
         return 7007; // ERROR_CTX_CLOSE_PENDING: drain what is already queued.
     }
     t.consumers.remove(&handle);
+    if t.consumers.is_empty() {
+        t.wmi.close_readers();
+    }
     0
 }
 
@@ -1829,8 +1839,13 @@ unsafe fn deliver(mut d: Delivery, r: &Record) -> bool {
         write(p, 96, payload);
         write(p, 104, d.context);
         crate::call_guest8(d.callback, p as u64, 0, 0, 0, 0, 0, 0, 0);
-    } else if d.callback != 0 {
-        crate::call_guest8(d.callback, legacy as u64, 0, 0, 0, 0, 0, 0, 0);
+    } else if d.mode & TRACE_EVENT_RECORD == 0 {
+        // A class-specific legacy callback takes precedence. Release the
+        // ETW lock before guest entry so it can remove itself.
+        let callback = state().wmi.class_callback(r.id).unwrap_or(d.callback);
+        if valid_callback(callback) {
+            crate::call_guest8(callback, legacy as u64, 0, 0, 0, 0, 0, 0, 0);
+        }
     }
     d.buffer_callback == 0
         || crate::call_guest8(d.buffer_callback, file as u64, 0, 0, 0, 0, 0, 0, 0) as u32 != 0
@@ -1895,6 +1910,9 @@ pub unsafe extern "win64" fn ProcessTrace(
     c.busy = false;
     if c.closing {
         t.consumers.remove(&handle);
+        if t.consumers.is_empty() {
+            t.wmi.close_readers();
+        }
     }
     result
 }

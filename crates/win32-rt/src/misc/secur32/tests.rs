@@ -242,6 +242,27 @@ fn schannel_full_tls13_handshake_alpn_data_cert_chain_spki_and_shutdown() {
         assert_eq!(st, SEC_I_CONTINUE_NEEDED);
         assert!(!out_buf.pv_buffer.is_null() && out_buf.cb_buffer > 0);
 
+        // Session metadata is binary, copied in and out, and owned by this
+        // context. A failed packed-context export must not delete it.
+        let hctx = (&mut ctx as *mut SecHandle).cast::<c_void>();
+        let mut descriptor = [0u8; 17];
+        let app = descriptor.as_mut_ptr().add(1);
+        let mut sample = [0xabu8, 0, 0xcd];
+        app.add(4).cast::<u32>().write_unaligned(3);
+        app.add(8).cast::<*const u8>().write_unaligned(sample.as_ptr());
+        assert_eq!(SetContextAttributesW(hctx, 94, app, 15), SEC_E_BUFFER_TOO_SMALL);
+        assert_eq!(SetContextAttributesW(hctx, 94, app, 16), SEC_E_OK);
+        sample.fill(0);
+        descriptor.fill(0x51);
+        assert_eq!(ExportSecurityContext(hctx, 2, app.cast(), std::ptr::null_mut()), SEC_E_UNSUPPORTED_FUNCTION);
+        assert_eq!(QueryContextAttributesExA(hctx, 94, app.cast(), 15), SEC_E_BUFFER_TOO_SMALL);
+        assert_eq!(descriptor, [0x51; 17]);
+        assert_eq!(QueryContextAttributesExA(hctx, 94, app.cast(), 16), SEC_E_OK);
+        assert_eq!(app.add(4).cast::<u32>().read_unaligned(), 3);
+        let copy = app.add(8).cast::<*mut u8>().read_unaligned();
+        assert_eq!(std::slice::from_raw_parts(copy, 3), &[0xab, 0, 0xcd]);
+        assert_eq!(FreeContextBuffer(copy.cast()), SEC_E_OK);
+
         let mut srv = make_test_server(&[&rustls::version::TLS13], vec![b"h2".to_vec()]);
         let ch = std::slice::from_raw_parts(
             out_buf.pv_buffer as *const u8,

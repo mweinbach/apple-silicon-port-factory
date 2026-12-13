@@ -126,7 +126,11 @@ impl Drop for RetainedCom {
 // PropertySet: IPropertySet + IMap<HSTRING, IInspectable*>
 // ============================================================================
 
+pub(super) mod sets;
+use sets::{Owner as PropertyOwner, RPC_E_WRONG_THREAD};
+
 struct PropertySetData {
+    owner: PropertyOwner,
     entries: Mutex<HashMap<String, Option<Arc<RetainedCom>>>>,
 }
 
@@ -145,7 +149,14 @@ struct PropertySetObj {
     vtbl_map: *const usize,
     vtbl_pset: *const usize,
     refcount: AtomicU32,
-    data: PropertySetData,
+    data: Arc<PropertySetData>,
+}
+
+impl Drop for PropertySetObj {
+    fn drop(&mut self) {
+        sets::unregister(std::ptr::addr_of_mut!(self.vtbl_pset).cast());
+        sets::unregister(std::ptr::addr_of_mut!(self.vtbl_map).cast());
+    }
 }
 
 static PSET_MAP_VTBL: OnceLock<[usize; 13]> = OnceLock::new();
@@ -178,9 +189,13 @@ impl PropertySetObj {
         let Some(iid) = read_guid(riid) else {
             return E_POINTER;
         };
+        let owner = (&(*this).data).owner;
+        if !owner.allows() {
+            return RPC_E_WRONG_THREAD;
+        }
         let iface_ptr = if iid == IID_IUnknown
             || iid == IID_IInspectable
-            || iid == IID_IAgileObject
+            || (iid == IID_IAgileObject && owner == PropertyOwner::Agile)
             || iid == IID_IMap_HSTRING_IInspectable
         {
             std::ptr::addr_of_mut!((*this).vtbl_map) as *mut c_void
@@ -227,12 +242,18 @@ unsafe extern "win64" fn pset_lookup(
     key: usize,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    let obj = &*PropertySetObj::from_map(this);
+    if !obj.data.owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
     if out.is_null() {
         return E_POINTER;
     }
     write_null_out(out);
-    let key_str = hstring_to_rust(key);
-    let obj = &*PropertySetObj::from_map(this);
+    let key_str = match super::combase::checked_hstring(key) {
+        Ok(key) => key,
+        Err(hr) => return hr,
+    };
     let found: Option<Option<Arc<RetainedCom>>> = {
         let guard = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(&key_str).cloned()
@@ -255,37 +276,49 @@ unsafe extern "win64" fn pset_lookup(
 }
 
 unsafe extern "win64" fn pset_get_size(this: *mut c_void, out: *mut u32) -> HRESULT {
+    let obj = &*PropertySetObj::from_map(this);
+    if !obj.data.owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
     if out.is_null() {
         return E_POINTER;
     }
-    let obj = &*PropertySetObj::from_map(this);
     let len = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
     std::ptr::write_unaligned(out, len);
     S_OK
 }
 
 unsafe extern "win64" fn pset_has_key(this: *mut c_void, key: usize, out: *mut u8) -> HRESULT {
+    let obj = &*PropertySetObj::from_map(this);
+    if !obj.data.owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
     if out.is_null() {
         return E_POINTER;
     }
-    let key_str = hstring_to_rust(key);
-    let obj = &*PropertySetObj::from_map(this);
+    let key_str = match super::combase::checked_hstring(key) {
+        Ok(key) => key,
+        Err(hr) => return hr,
+    };
     let has = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key_str);
     std::ptr::write_unaligned(out, u8::from(has));
     S_OK
 }
 
 unsafe extern "win64" fn pset_get_view(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    let obj = &*PropertySetObj::from_map(this);
+    if !obj.data.owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
     if out.is_null() {
         return E_POINTER;
     }
     write_null_out(out);
-    let obj = &*PropertySetObj::from_map(this);
     let snapshot: Vec<(String, Option<Arc<RetainedCom>>)> = {
         let guard = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     };
-    std::ptr::write_unaligned(out, create_map_view(snapshot));
+    std::ptr::write_unaligned(out, create_map_view(snapshot, obj.data.owner));
     S_OK
 }
 
@@ -295,16 +328,27 @@ unsafe extern "win64" fn pset_insert(
     value: *mut c_void,
     out_replaced: *mut u8,
 ) -> HRESULT {
+    let obj = &*PropertySetObj::from_map(this);
+    if !obj.data.owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
     if out_replaced.is_null() {
         return E_POINTER;
     }
-    let key_str = hstring_to_rust(key);
+    let key_str = match super::combase::checked_hstring(key) {
+        Ok(key) => key,
+        Err(hr) => return hr,
+    };
     let retained = if value.is_null() {
         None
     } else {
+        for slot in 0..=2 {
+            if let Err(hr) = super::combase::interface::method(value, slot) {
+                return hr;
+            }
+        }
         Some(RetainedCom::retain(value))
     };
-    let obj = &*PropertySetObj::from_map(this);
     let prev = {
         let mut guard = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(key_str, retained)
@@ -316,8 +360,14 @@ unsafe extern "win64" fn pset_insert(
 }
 
 unsafe extern "win64" fn pset_remove(this: *mut c_void, key: usize) -> HRESULT {
-    let key_str = hstring_to_rust(key);
     let obj = &*PropertySetObj::from_map(this);
+    if !obj.data.owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
+    let key_str = match super::combase::checked_hstring(key) {
+        Ok(key) => key,
+        Err(hr) => return hr,
+    };
     let removed = {
         let mut guard = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&key_str)
@@ -333,6 +383,9 @@ unsafe extern "win64" fn pset_remove(this: *mut c_void, key: usize) -> HRESULT {
 
 unsafe extern "win64" fn pset_clear(this: *mut c_void) -> HRESULT {
     let obj = &*PropertySetObj::from_map(this);
+    if !obj.data.owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
     let old_vals: Vec<Option<Arc<RetainedCom>>> = {
         let mut guard = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.drain().map(|(_, v)| v).collect()
@@ -389,13 +442,20 @@ fn pset_pset_vtbl() -> *const usize {
 }
 
 unsafe fn create_property_set() -> *mut c_void {
+    create_property_set_for(PropertyOwner::Agile)
+}
+
+unsafe fn create_property_set_for(owner: PropertyOwner) -> *mut c_void {
     let raw = Box::into_raw(Box::new(PropertySetObj {
         vtbl_map: pset_map_vtbl(),
         vtbl_pset: pset_pset_vtbl(),
         refcount: AtomicU32::new(1),
-        data: PropertySetData { entries: Mutex::new(HashMap::new()) },
+        data: Arc::new(PropertySetData { owner, entries: Mutex::new(HashMap::new()) }),
     }));
-    std::ptr::addr_of_mut!((*raw).vtbl_pset) as *mut c_void
+    let interface = std::ptr::addr_of_mut!((*raw).vtbl_pset).cast();
+    sets::register(interface, &(*raw).data);
+    sets::register(raw.cast(), &(*raw).data);
+    interface
 }
 
 // ============================================================================
@@ -403,6 +463,7 @@ unsafe fn create_property_set() -> *mut c_void {
 // ============================================================================
 
 struct MapViewData {
+    owner: PropertyOwner,
     entries: HashMap<String, Option<Arc<RetainedCom>>>,
 }
 
@@ -413,12 +474,15 @@ unsafe extern "win64" fn map_view_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    qi_helper(
-        this,
-        riid,
-        ppv,
-        &[IID_IInspectable, IID_IAgileObject, IID_IMapView_HSTRING_IInspectable],
-    )
+    let owner = ComObj::inner(this).owner;
+    if !owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
+    if owner == PropertyOwner::Agile {
+        qi_helper(this, riid, ppv, &[IID_IInspectable, IID_IAgileObject, IID_IMapView_HSTRING_IInspectable])
+    } else {
+        qi_helper(this, riid, ppv, &[IID_IInspectable, IID_IMapView_HSTRING_IInspectable])
+    }
 }
 unsafe extern "win64" fn map_view_get_iids(
     _this: *mut ComObj<MapViewData>,
@@ -444,11 +508,17 @@ unsafe extern "win64" fn map_view_lookup(
     key: usize,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if !ComObj::inner(this).owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
     if out.is_null() {
         return E_POINTER;
     }
     write_null_out(out);
-    let key_str = hstring_to_rust(key);
+    let key_str = match super::combase::checked_hstring(key) {
+        Ok(key) => key,
+        Err(hr) => return hr,
+    };
     match ComObj::inner(this).entries.get(&key_str) {
         Some(opt_guard) => {
             let p = if let Some(h) = opt_guard {
@@ -468,6 +538,9 @@ unsafe extern "win64" fn map_view_get_size(
     this: *mut ComObj<MapViewData>,
     out: *mut u32,
 ) -> HRESULT {
+    if !ComObj::inner(this).owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
     if out.is_null() {
         return E_POINTER;
     }
@@ -479,18 +552,27 @@ unsafe extern "win64" fn map_view_has_key(
     key: usize,
     out: *mut u8,
 ) -> HRESULT {
+    if !ComObj::inner(this).owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
     if out.is_null() {
         return E_POINTER;
     }
-    let key_str = hstring_to_rust(key);
+    let key_str = match super::combase::checked_hstring(key) {
+        Ok(key) => key,
+        Err(hr) => return hr,
+    };
     std::ptr::write_unaligned(out, u8::from(ComObj::inner(this).entries.contains_key(&key_str)));
     S_OK
 }
 unsafe extern "win64" fn map_view_split(
-    _this: *mut ComObj<MapViewData>,
+    this: *mut ComObj<MapViewData>,
     first: *mut *mut c_void,
     second: *mut *mut c_void,
 ) -> HRESULT {
+    if !ComObj::inner(this).owner.allows() {
+        return RPC_E_WRONG_THREAD;
+    }
     if !first.is_null() {
         write_null_out(first);
     }
@@ -500,7 +582,10 @@ unsafe extern "win64" fn map_view_split(
     S_OK
 }
 
-unsafe fn create_map_view(items: Vec<(String, Option<Arc<RetainedCom>>)>) -> *mut c_void {
+unsafe fn create_map_view(
+    items: Vec<(String, Option<Arc<RetainedCom>>)>,
+    owner: PropertyOwner,
+) -> *mut c_void {
     let vtbl = register_vtable_once(&MAP_VIEW_VTBL, || {
         [
             map_view_qi as *const () as usize,
@@ -515,7 +600,7 @@ unsafe fn create_map_view(items: Vec<(String, Option<Arc<RetainedCom>>)>) -> *mu
             map_view_split as *const () as usize,
         ]
     });
-    ComObj::new(vtbl, MapViewData { entries: items.into_iter().collect() }) as *mut c_void
+    ComObj::new(vtbl, MapViewData { owner, entries: items.into_iter().collect() }) as *mut c_void
 }
 
 // ============================================================================

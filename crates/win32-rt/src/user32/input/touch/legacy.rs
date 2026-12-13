@@ -228,6 +228,17 @@ pub unsafe extern "win64" fn GetGestureInfo(handle: usize, output: *mut u8) -> B
     TRUE
 }
 
+pub unsafe extern "win64" fn GetGestureExtraArgs(handle: usize, count: u32, _args: *mut u8) -> BOOL {
+    // The gesture recognizer only produces standard Windows gestures with
+    // cbExtraArgs == 0. Reading the empty payload never consumes the handle.
+    match read(handle) {
+        Ok(Data::Gesture(info)) if count == 0 && info.extra == 0 => TRUE,
+        Ok(Data::Gesture(_)) => fail(NO_DATA),
+        Ok(_) => fail(INVALID_HANDLE),
+        Err(code) => fail(code),
+    }
+}
+
 pub unsafe extern "win64" fn CloseGestureInfoHandle(handle: usize) -> BOOL {
     close(handle, WM_GESTURE, None).map_or_else(fail, |_| TRUE)
 }

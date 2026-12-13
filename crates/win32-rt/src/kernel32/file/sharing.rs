@@ -8,6 +8,8 @@
 //! before any destructive operation. Path spellings never identify a file.
 
 use super::*;
+pub(crate) mod staging;
+
 use std::os::fd::BorrowedFd;
 
 const READ: u8 = 1;
@@ -368,6 +370,7 @@ fn remove_checked(
     if guest.is_empty() {
         return Err(err::ERROR_PATH_NOT_FOUND);
     }
+    dos::protect_root(guest)?;
     let host = host_path(guest)?;
     if closing.is_some_and(|file| file.host_path.as_ref() != Some(&host)) {
         return Err(err::ERROR_ACCESS_DENIED);
@@ -451,6 +454,8 @@ pub(super) fn rename(
     to: &Path,
     replace: bool,
 ) -> Result<(), u32> {
+    dos::protect_root(src)?;
+    dos::protect_root(dst)?;
     let source = Entry::open(src, from)?;
     let destination = Entry::open(dst, to)?;
     let existing = match destination.stat() {

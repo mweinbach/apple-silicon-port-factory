@@ -11,12 +11,21 @@ use crate::{advapi32 as reg, heap, ntdll, process, strings, teb, Export, Ptr};
 use std::collections::BTreeMap;
 use std::ptr::{copy_nonoverlapping, null_mut};
 
+mod shortcut;
+mod profile;
+// @exports LoadUserProfileA LoadUserProfileW UnloadUserProfile CreateAppContainerProfile
+// @exports RegisterGPNotification UnregisterGPNotification GetAppliedGPOListW
+// @exports EnterCriticalPolicySection LeaveCriticalPolicySection
+pub use self::profile::*;
+
+
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[Export] = &[
+    Export { name: "#138", ptr: Ptr(shortcut::create as *const ()) },
     Export { name: "GetUserProfileDirectoryA", ptr: Ptr(reg::GetUserProfileDirectoryA as *const ()) },
     Export { name: "GetUserProfileDirectoryW", ptr: Ptr(reg::GetUserProfileDirectoryW as *const ()) },
 ];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[(138, "#138")];
 
 const HKCU: HANDLE = 0x8000_0001usize as HANDLE;
 const HKLM: HANDLE = 0x8000_0002usize as HANDLE;
@@ -747,6 +756,15 @@ mod tests {
             GetProfilesDirectoryA,
             GetProfilesDirectoryW,
             GetProfileType,
+            LoadUserProfileA,
+            LoadUserProfileW,
+            UnloadUserProfile,
+            RegisterGPNotification,
+            UnregisterGPNotification,
+            EnterCriticalPolicySection,
+            LeaveCriticalPolicySection,
+            GetAppliedGPOListW,
+            CreateAppContainerProfile,
         );
         assert_eq!(
             crate::lookup(
@@ -755,10 +773,12 @@ mod tests {
             ),
             Some(reg::GetUserProfileDirectoryW as *const ())
         );
-        for name in ["OpenProcessToken", "RegOpenKeyExW", "LoadUserProfileW"] {
+        for name in ["OpenProcessToken", "RegOpenKeyExW"] {
             assert!(crate::lookup("userenv.dll", name).is_none());
         }
-        assert!(crate::lookup_ordinal("userenv.dll", 138).is_none());
+        assert!(crate::lookup_ordinal("userenv.dll", 138).is_some());
+        assert!(crate::lookup("userenv.dll", "#138").is_none());
+        assert!(crate::lookup("userenv.dll", "USERENV_138").is_none());
     }
 
     #[test]

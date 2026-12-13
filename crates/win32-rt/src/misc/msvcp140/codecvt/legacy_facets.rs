@@ -76,6 +76,37 @@ pub(in crate::misc) static BASE100: rtti::Table<4, 2> = rtti::Table::new(
     ],
 );
 
+// VC6 predates do_unshift. Both public length overloads dispatch
+// through slot six. The ushort version measures the *output* byte
+// budget for an internal string, unlike the later external-byte ABI.
+pub(in crate::misc) static CHAR60: rtti::Table<7, 3> = rtti::Table::new(
+    &raw const CHAR60,
+    [b".?AV?$codecvt@DDH@std@@", BASE_NAME, FACET_NAME],
+    [
+        Ptr(delete_plain100 as *const ()),
+        Ptr(do_true as *const ()),
+        Ptr(do_one as *const ()),
+        Ptr(do_one as *const ()),
+        Ptr(char_copy as *const ()),
+        Ptr(char_copy as *const ()),
+        Ptr(char_length as *const ()),
+    ],
+);
+
+pub(in crate::misc) static SHORT60: rtti::Table<7, 3> = rtti::Table::new(
+    &raw const SHORT60,
+    [b".?AV?$codecvt@GDH@std@@", BASE_NAME, FACET_NAME],
+    [
+        Ptr(delete_wide100 as *const ()),
+        Ptr(do_false as *const ()),
+        Ptr(wide_maximum as *const ()),
+        Ptr(do_variable as *const ()),
+        Ptr(do_input::<true> as *const ()),
+        Ptr(do_output::<true> as *const ()),
+        Ptr(do_length60 as *const ()),
+    ],
+);
+
 pub(in crate::misc) static CHAR100: rtti::Table<8, 3> = rtti::Table::new(
     &raw const CHAR100,
     [b".?AV?$codecvt@DDH@std@@", BASE_NAME, FACET_NAME],
@@ -155,6 +186,8 @@ facet_table!(
 pub(super) fn register_static_vtables() {
     for table in [
         BASE100.slots.as_slice(),
+        CHAR60.slots.as_slice(),
+        SHORT60.slots.as_slice(),
         CHAR100.slots.as_slice(),
         SHORT80.slots.as_slice(),
         WIDE80.slots.as_slice(),
@@ -192,6 +225,21 @@ pub(in crate::misc) unsafe extern "win64" fn base100_refs(
 
 pub(in crate::misc) unsafe extern "win64" fn base100(this: *mut Facet) -> *mut Facet {
     base100_refs(this, 0)
+}
+
+pub(in crate::misc) unsafe extern "win64" fn char_ctor_refs60(
+    this: *mut Facet,
+    refs: usize,
+) -> *mut Facet {
+    initialize100(this, refs, &CHAR60.slots)
+}
+
+pub(in crate::misc) unsafe extern "win64" fn char_ctor_loc60(
+    this: *mut Facet,
+    _loc: *const c_void,
+    refs: usize,
+) -> *mut Facet {
+    char_ctor_refs60(this, refs)
 }
 
 pub(in crate::misc) unsafe extern "win64" fn char_ctor_refs<const OLD: bool>(
@@ -243,7 +291,8 @@ unsafe fn build_wide<const V: u32>(
         return null_mut();
     }
     if V <= 100 {
-        let table = match (V <= 80, short) {
+        let table: &[Ptr] = match (V <= 80, short) {
+            (true, _) if V == 60 => &SHORT60.slots,
             (true, true) => &SHORT80.slots,
             (true, false) => &WIDE80.slots,
             (false, true) => &SHORT100.slots,
@@ -376,6 +425,7 @@ pub(super) unsafe fn make<const V: u32>(
     src: *const c_void,
 ) -> usize {
     match kind {
+        Kind::Char if V == 60 => allocate(slot, |p| char_ctor_refs60(p, 0)),
         Kind::Char if V <= 100 => char_cat::<true>(slot, src),
         Kind::Char => char_cat::<false>(slot, src),
         _ => allocate_wide::<V>(slot, V == 60 || kind == Kind::Short, src, true),
@@ -417,6 +467,53 @@ pub(in crate::misc) unsafe extern "win64" fn shift100(
         ],
     )
     .unwrap_or(ERROR)
+}
+
+pub(in crate::misc) unsafe extern "win64" fn length60<T>(
+    this: *const c_void,
+    state: *mut u32,
+    from: *const T,
+    end: *const T,
+    max: usize,
+) -> i32 {
+    invoke(
+        this,
+        6,
+        [state as usize, from as usize, end as usize, max, 0, 0, 0],
+    )
+    .unwrap_or(0)
+}
+
+pub(in crate::misc) unsafe extern "win64" fn do_length60(
+    this: *const Facet,
+    state: *mut u32,
+    from: *const u16,
+    end: *const u16,
+    mut max: usize,
+) -> i32 {
+    if this.is_null() || state.is_null() {
+        return 0;
+    }
+    let Some(total) = count(from, end) else {
+        return 0;
+    };
+    let mut encoded = [0u8; wide::MB_LEN_MAX];
+    let cvt = ptr::addr_of!((*this.cast::<Wide100>()).cvt);
+    let mut used = 0;
+    while max != 0 && used < total {
+        let n = legacy::wcrtomb_100(
+            encoded.as_mut_ptr(),
+            from.add(used).read_unaligned(),
+            state,
+            cvt,
+        );
+        if n <= 0 || n as usize > max {
+            break;
+        }
+        max -= n as usize;
+        used += 1;
+    }
+    used as i32
 }
 
 pub(in crate::misc) unsafe extern "win64" fn length100(

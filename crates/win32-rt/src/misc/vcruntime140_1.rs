@@ -521,8 +521,9 @@ pub(super) unsafe fn invoke_catch(
     ret
 }
 
-pub unsafe extern "win64" fn __NLG_Dispatch2() {}
-pub unsafe extern "win64" fn __NLG_Return2() {}
+// Preserve the return register across both debugger notification labels.
+// @exports __NLG_Dispatch2 __NLG_Return2
+pub use super::vcruntime140::{__NLG_Dispatch2, __NLG_Return2};
 
 /// Both x64 frame handlers transfer control through a consolidate record.
 /// Use the same context-capturing ABI shim as RtlUnwindEx.

@@ -1,5 +1,5 @@
-//! In-process Win32 menu objects and resource templates. There is no native
-//! popup tracking loop. No menu lock may be held across a window callback.
+//! In-process Win32 menu objects, popup tracking and resource templates.
+//! No menu lock may be held across a window callback.
 //!
 //! Adapted from Wine 12.0-rc2 dlls/user32/menu.c and dlls/win32u/menu.c
 //! Copyright 1993 Martin Ayotte, 1994 Alexandre Julliard, 1997 Morten Welinder,
@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub(super) mod bar;
+pub(super) mod tracking;
 
 const INVALID_MENU_HANDLE: u32 = 1401;
 const MENU_ITEM_NOT_FOUND: u32 = 1456;

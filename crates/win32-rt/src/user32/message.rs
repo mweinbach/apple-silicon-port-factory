@@ -25,6 +25,8 @@ use super::input::touch;
 mod input_state;
 use input_state::{QueuedInput, SourceScope};
 pub use input_state::GetCurrentInputMessageSource;
+#[cfg(target_os = "macos")]
+pub(crate) use input_state::with_touchpad_wheel;
 // @exports GetCurrentInputMessageSource
 
 pub const QS_KEY: u32 = 0x0001;
@@ -88,6 +90,7 @@ pub enum Sent {
 }
 
 pub struct Reply {
+    callback: Option<callbacks::Completion>,
     result: Guarded<Option<(LRESULT, Option<Vec<u16>>)>>,
     obj_id: u64,
     last_signal: crate::wait_trace::LastSignalStamp,
@@ -156,6 +159,12 @@ pub struct Queue {
 
 static QUEUES: OnceLock<Mutex<HashMap<u32, Arc<Queue>>>> = OnceLock::new();
 
+pub(super) fn detach_current_queue() {
+    let tid = crate::teb::thread_id();
+    CURRENT.with(|c| c.borrow_mut().take());
+    detach_queue(tid);
+}
+
 fn queues() -> &'static Mutex<HashMap<u32, Arc<Queue>>> {
     QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -177,6 +186,7 @@ pub(crate) fn detach_queue(tid: u32) {
         map.remove(&tid)
     };
     drop(retired);
+    input::groups::retire(tid);
     touch::forget_thread(tid);
 }
 
@@ -239,6 +249,23 @@ pub fn queue_for(tid: u32) -> Arc<Queue> {
             })
         })
         .clone()
+}
+
+/// Coordinate attachment with detach_queue. The callback only edits the
+/// input group table and never acquires a window, queue or wait lock.
+pub(super) fn with_input_queues(
+    from: u32,
+    to: u32,
+    attach: impl FnOnce() -> Result<(), u32>,
+) -> Result<(), u32> {
+    let map = queues().lock().unwrap_or_else(|p| p.into_inner());
+    if [from, to].iter().all(|tid| {
+        map.get(tid).is_some_and(|queue| queue.owner_attached.load(Ordering::Acquire))
+    }) {
+        attach()
+    } else {
+        Err(e::INVALID_PARAMETER)
+    }
 }
 
 fn thread_alive(tid: u32) -> bool {
@@ -523,6 +550,10 @@ impl Filter {
 }
 
 fn complete_reply(rep: Arc<Reply>, r: LRESULT, text: Option<Vec<u16>>) {
+    if let Some(callback) = &rep.callback {
+        callback.enqueue(r);
+        return;
+    }
     let g = handles::wait_lock();
     *rep.result.get(&g) = Some((r, text));
     drop(g);
@@ -557,6 +588,7 @@ fn run_sent(s: Sent) {
                 }
             }
             let kind = match &reply {
+                Some(rep) if rep.callback.is_some() => ISMEX_CALLBACK,
                 Some(_) => ISMEX_SEND,
                 None => ISMEX_NOTIFY,
             };
@@ -661,6 +693,13 @@ pub fn retrieve(f: Filter, remove: bool, wait: bool) -> Option<MSG> {
                 if remove {
                     window::track_mouse_move(&m);
                     super::input::on_input_retrieved(&m);
+                    if m.hwnd != 0 && matches!(m.message, wm::KEYDOWN | wm::KEYUP | wm::SYSKEYDOWN | wm::SYSKEYUP)
+                        && unsafe { crate::misc::imm32::process_hot_key(
+                            m.hwnd as HWND, m.wparam as u32, matches!(m.message, wm::KEYUP | wm::SYSKEYUP),
+                        ) }
+                    {
+                        continue;
+                    }
                     if matches!(m.message, wm::KEYDOWN | wm::KEYUP) && m.hwnd != 0 {
                         // Physical key state and hooks see the original key.
                         // A guest IME runs only on removal by the owner,
@@ -696,6 +735,7 @@ pub fn retrieve(f: Filter, remove: bool, wait: bool) -> Option<MSG> {
         };
         let w: Arc<dyn KObject> = Arc::new(QueueWaiter { q: q.clone(), mask: QS_ALLINPUT, any_available: false });
         let _waiting = q.input_wait();
+        idle::before_wait(&q, timeout.min(tracking));
         let _ = handles::wait_for(&[w], false, timeout.min(tracking), false);
     }
 }
@@ -835,6 +875,7 @@ pub unsafe extern "win64" fn WaitMessage() -> BOOL {
         let w: Arc<dyn KObject> = Arc::new(QueueWaiter { q: q.clone(), mask: QS_ALLINPUT, any_available: false });
         let timeout = window::poll_window_timers();
         let _waiting = q.input_wait();
+        idle::before_wait(&q, timeout);
         if let WaitResult::Object(_) = handles::wait_for(&[w], false, timeout, false) {
             return TRUE;
         }
@@ -883,6 +924,7 @@ pub unsafe extern "win64" fn SetMessageExtraInfo(value: LPARAM) -> LPARAM {
 
 const ISMEX_SEND: u32 = 1;
 const ISMEX_NOTIFY: u32 = 2;
+const ISMEX_CALLBACK: u32 = 4;
 const ISMEX_REPLIED: u32 = 8;
 
 pub unsafe extern "win64" fn InSendMessageEx(_reserved: LPVOID) -> u32 {
@@ -1040,6 +1082,9 @@ pub fn post_message(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> BO
         Some(q) => {
             let Some(lp) = forward_lparam(hwnd, w.tid, msg, lparam) else { return FALSE };
             m.lparam = lp;
+            if msg == 0x03e1 { // WM_DDE_TERMINATE
+                super::dde::quality::before_send(hwnd, msg, wparam, lp);
+            }
             super::dialog::retain_directory_input(hwnd, msg, lp);
             q.post(m);
             TRUE
@@ -1125,6 +1170,7 @@ fn send_timeout_impl(
         set_error(e::INVALID_WINDOW_HANDLE);
         return None;
     };
+    let _dde_offer = super::dde::quality::before_send(hwnd, msg, wparam, lparam);
     if w.tid == crate::teb::thread_id() {
         let _source = SourceScope::enter([0, 0]);
         let lparam = forward_lparam(hwnd, w.tid, msg, lparam)?;
@@ -1141,6 +1187,7 @@ fn send_timeout_impl(
         return None;
     }
     let reply = Arc::new(Reply {
+        callback: None,
         result: Guarded::new(None),
         obj_id: crate::wait_trace::next_object_id(),
         last_signal: crate::wait_trace::LastSignalStamp::new(),
@@ -1216,8 +1263,17 @@ pub unsafe extern "win64" fn SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, 
     send_message(hwnd as usize, msg, wparam, lparam)
 }
 
+mod idle;
+// @exports WaitForInputIdle SetMessageQueue
+pub use idle::{WaitForInputIdle, SetMessageQueue};
+pub(crate) use idle::wait_for_input_idle;
+
 mod owner;
 pub(super) use owner::OwnerSignal;
+
+mod callbacks;
+// @exports SendMessageCallbackA SendMessageCallbackW
+pub use callbacks::{SendMessageCallbackA, SendMessageCallbackW};
 
 mod delivery;
 // @exports SendMessageTimeoutA SendMessageTimeoutW SendNotifyMessageA
@@ -1433,6 +1489,7 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(n: u32, hs: *const HAND
         };
         let left = deadline.map_or(INFINITE, |d| d.saturating_sub(now_ms()) as u32);
         let interval = left.min(tracking);
+        if mask & QS_INPUT != 0 { idle::before_wait(&q, interval); }
         return match handles::wait_for(objs.as_slice(), wait_all, interval, flags & MWMO_ALERTABLE != 0) {
             WaitResult::Object(i) => WAIT_OBJECT_0 + i as u32,
             WaitResult::Abandoned(i) => WAIT_ABANDONED_0 + i as u32,

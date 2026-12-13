@@ -10,6 +10,9 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+mod oem;
+pub use oem::*;
+
 const AMD64: u16 = 9; // GetSystemInfo().wProcessorArchitecture
 const MAX_PATH: u32 = 260;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -29,7 +32,7 @@ fn path_error(e: std::io::Error) -> u32 {
     }
 }
 
-fn component(name: &str) -> bool {
+pub(in super::super) fn component(name: &str) -> bool {
     !name.is_empty()
         && !name.ends_with(['.', ' '])
         && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '%'])
@@ -39,7 +42,7 @@ fn component(name: &str) -> bool {
 // Only examine paths translated by the normal guest mount table. Resolve
 // every candidate again through the VFS, reject any symlink below the mount,
 // and never follow a nested mount out of the directory being enumerated.
-pub(super) fn mapped(guest: &str) -> Api<PathBuf> {
+pub(in super::super) fn mapped(guest: &str) -> Api<PathBuf> {
     let bytes = guest.as_bytes();
     if bytes.len() < 3
         || !bytes[0].is_ascii_alphabetic()

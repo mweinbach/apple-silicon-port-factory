@@ -10,3 +10,23 @@ pub extern "win64" fn D3DXCheckVersion(d3d: u32, sdk: u32) -> crate::types::BOOL
 
 // @exports D3DXCpuOptimizations
 pub use super::d3dx10_43::D3DXCpuOptimizations;
+
+// @exports D3DXCreateFragmentLinker
+pub use super::d3dx9_43::fragments::D3DXCreateFragmentLinker;
+
+pub use super::d3dx9_43::effects::sdk26::{
+    D3DXCreateEffect,
+    D3DXCreateEffectEx,
+    D3DXCreateEffectFromFileA,
+    D3DXCreateEffectFromFileExA,
+    D3DXCreateEffectFromFileExW,
+    D3DXCreateEffectFromFileW,
+    D3DXCreateEffectFromResourceA,
+    D3DXCreateEffectFromResourceExA,
+    D3DXCreateEffectFromResourceExW,
+    D3DXCreateEffectFromResourceW,
+};
+// @exports D3DXCreateEffect D3DXCreateEffectEx D3DXCreateEffectFromFileA
+// @exports D3DXCreateEffectFromFileExA D3DXCreateEffectFromFileExW D3DXCreateEffectFromFileW
+// @exports D3DXCreateEffectFromResourceA D3DXCreateEffectFromResourceExA D3DXCreateEffectFromResourceExW
+// @exports D3DXCreateEffectFromResourceW

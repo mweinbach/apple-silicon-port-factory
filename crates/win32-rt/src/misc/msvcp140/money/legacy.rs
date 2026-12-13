@@ -22,6 +22,9 @@ use super::{
 };
 use std::ptr::{null, null_mut};
 
+pub(in crate::misc) mod punct;
+pub(in crate::misc) mod facets;
+
 static MONEY_BASE: Table<1, 2> = Table::new(
     &raw const MONEY_BASE,
     [BASE, FACET],
@@ -30,6 +33,8 @@ static MONEY_BASE: Table<1, 2> = Table::new(
 
 pub(super) fn register() {
     register_slots(&MONEY_BASE.slots);
+    punct::register();
+    facets::register();
 }
 
 pub(in crate::misc) unsafe extern "win64" fn base_refs(

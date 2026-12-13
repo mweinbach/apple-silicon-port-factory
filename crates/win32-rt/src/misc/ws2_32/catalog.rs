@@ -15,19 +15,7 @@ const WSAEINVALIDPROVIDER: u32 = 10105;
 
 /// WSCWriteProviderOrder and WSCSetApplicationCategory require membership
 /// in BUILTIN\Administrators. Consult the guest's token, never host credentials.
-pub(super) fn can_write() -> bool {
-    // S-1-5-32-544
-    let administrators = [1u8, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
-    let mut member = FALSE;
-    unsafe {
-        crate::advapi32::CheckTokenMembership(
-            std::ptr::null_mut(),
-            administrators.as_ptr().cast(),
-            &mut member,
-        ) != FALSE
-            && member != FALSE
-    }
-}
+pub(super) use crate::misc::iphlpapi::admin::can_write;
 
 static ORDER: LazyLock<Mutex<[usize; COUNT]>> =
     LazyLock::new(|| Mutex::new(std::array::from_fn(|i| i)));
@@ -96,12 +84,12 @@ pub(super) unsafe fn path(
         return failure(error, WSAEFAULT);
     }
     let capacity = len.read_unaligned();
-    if capacity <= 0 || !SOCKET_PROTOCOLS.iter().any(|p| p.provider_guid() == id) {
+    if capacity <= 0 {
         return failure(error, WSAEINVAL);
     }
-    // Both base providers expose their extensions through the guest's
-    // MSWSOCK module. Return the same Windows directory as GetSystemDirectoryW.
-    let name = format!(r"{}\mswsock.dll", crate::kernel32::sysinfo::SYSTEM_DIR);
+    let Some(name) = spi::configured_path(id) else {
+        return failure(error, WSAEINVAL);
+    };
     let needed = name.encode_utf16().count() + 1;
     if (capacity as usize) < needed || writable(output, needed).is_err() {
         len.write_unaligned(needed as i32);
@@ -131,7 +119,7 @@ pub(super) unsafe fn info(
     if id == Guid::default() {
         return failure(error, WSANO_RECOVERY);
     }
-    if !SOCKET_PROTOCOLS.iter().any(|p| p.provider_guid() == id) {
+    if spi::configured_path(id).is_none() {
         return failure(error, WSAEINVALIDPROVIDER);
     }
     // ProviderInfoLspCategories is a DWORD. ProviderInfoAudit is reserved.
@@ -149,8 +137,7 @@ pub(super) unsafe fn info(
     if capacity < 4 || writable(output, 4).is_err() {
         return failure(error, WSAEFAULT);
     }
-    // Every provider advertised by write_info is a BASE_PROTOCOL (chain
-    // length 1). None contributes a layered service provider category.
+    // Base protocols and new catalog entries have no LSP categories set.
     output.cast::<u32>().write_unaligned(0);
     0
 }

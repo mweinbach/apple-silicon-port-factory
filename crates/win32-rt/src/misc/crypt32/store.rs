@@ -5,6 +5,8 @@ pub(super) mod control;
 pub(super) mod ctl;
 pub(super) mod lists;
 pub(super) mod links;
+pub(super) mod named;
+pub(super) mod keys;
 mod query;
 pub(super) mod serialize;
 
@@ -172,6 +174,7 @@ struct RegisteredCert {
     properties: links::Properties,
     /// Deep-copied `CRYPT_KEY_PROV_INFO` when set via `CERT_KEY_PROV_INFO_PROP_ID`.
     key_prov_info: Option<StoredKeyProvInfo>,
+    provider: Option<std::sync::Arc<keys::Provider>>,
     /// Associated PKCS#8 DER private key (from `PFXImportCertStore` or `attach_cert_private_key`).
     private_key_pkcs8: Option<Vec<u8>>,
 }
@@ -182,6 +185,7 @@ const E_ACCESSDENIED: u32 = 0x8007_0005;
 struct RegisteredStore {
     file: Option<std::sync::Arc<control::FileSource>>,
     accepts_links: bool,
+    transient_memory: bool,
     properties: HashMap<u32, Vec<u8>>,
     read_only: bool,
     refcount: usize,
@@ -193,6 +197,14 @@ struct RegisteredStore {
     is_collection: bool,
     is_ntauth: bool,
     enum_archived: bool,
+}
+
+/// Restrict external snapshot destinations to writable, transient guest
+/// memory stores. Named physical stores remain ineligible after unregister.
+pub(in crate::misc) fn is_transient_memory_store(store: *mut c_void) -> bool {
+    STORE_STATE.lock().unwrap().stores.get(&(store as usize)).is_some_and(|s| {
+        s.transient_memory && !s.read_only && s.file.is_none() && !s.is_collection && !s.is_ntauth
+    })
 }
 
 fn collect_store_cert_handles_locked(
@@ -258,6 +270,8 @@ struct StoreState {
     /// Links share the original SPKI storage, independent of any one store handle.
     spki_to_cert: HashMap<usize, std::sync::Weak<OwnedCertContext>>,
     stores: HashMap<usize, RegisteredStore>,
+    named: HashMap<(u32, String), named::Logical>,
+    key_ids: HashMap<(bool, Vec<u8>), HashMap<u32, keys::KeyValue>>,
     /// Enterprise `NTAuth` issuing CA certificates (empty by default on non-domain macOS;
     /// populated when a caller opens the `"NTAUTH"` store and adds authorized issuing CAs).
     ntauth_certs_der: Vec<Vec<u8>>,
@@ -394,6 +408,7 @@ fn insert_cert_locked(
             owned_store,
             properties: links::Properties::default(),
             key_prov_info: None,
+            provider: None,
             private_key_pkcs8: None,
         },
     );
@@ -661,6 +676,7 @@ pub(crate) fn register_peer_cert_chain(
         RegisteredStore {
             file: None,
             accepts_links: false,
+            transient_memory: false,
             properties: HashMap::new(),
             read_only: false,
             refcount: 1,
@@ -719,6 +735,36 @@ pub(super) fn store_certs_with_eku_props(
 /// Collect DER bytes of all certificates in a registered `HCERTSTORE`.
 pub(crate) fn store_certs_der(h_cert_store: *mut c_void) -> Vec<Vec<u8>> {
     store_certs_with_eku_props(h_cert_store).0
+}
+
+// Snapshot only public bytes and labels. Provider handles and key
+// material stay attached to their source certificate, even on errors.
+pub(super) fn pfx_certificates(
+    store: *mut c_void, flags: u32,
+) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>, u32> {
+    let state = STORE_STATE.lock().unwrap();
+    let (handles, _) = store_all_cert_handles_locked(&state, store as usize)
+        .ok_or(err::ERROR_INVALID_HANDLE)?;
+    if handles.len() > super::pkcs::MAX_PFX_SAFE_BAGS {
+        return Err(err::ERROR_MORE_DATA);
+    }
+    let mut budget = 16usize << 20;
+    let mut out = Vec::new();
+    for h in handles {
+        let cert = state.certs.get(&h).ok_or(err::ERROR_INVALID_HANDLE)?;
+        let has_key = cert.key_prov_info.is_some() || cert.private_key_pkcs8.is_some()
+            || cert.provider.is_some() || cert.properties.contains_key(&CERT_KEY_CONTEXT_PROP_ID);
+        if !has_key && flags & 1 != 0 { return Err(CRYPT_E_NOT_FOUND); }
+        if has_key && flags & 6 != 0 { return Err(0x8009_000b); } // NTE_BAD_KEY_STATE
+        let friendly = if flags & 0x10 != 0 {
+            cert.properties.get(&CERT_FRIENDLY_NAME_PROP_ID)
+        } else { None };
+        let bytes = cert.owned.raw_der();
+        budget = budget.checked_sub(bytes.len() + friendly.as_ref().map_or(0, Vec::len))
+            .ok_or(err::ERROR_NOT_ENOUGH_MEMORY)?;
+        out.push((bytes.to_vec(), friendly));
+    }
+    Ok(out)
 }
 
 /// Copy every certificate context from `src_store` into `dst_store`, preserving metadata
@@ -861,6 +907,7 @@ fn open_named_system_store(store_name: &str, flags: u32) -> *mut c_void {
         RegisteredStore {
             file: None,
             accepts_links: false,
+            transient_memory: false,
             properties: HashMap::new(),
             read_only,
             refcount: 1,
@@ -992,6 +1039,8 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("Collection"));
     if is_memory || is_collection {
+        let plain_memory = prov == CERT_STORE_PROV_MEMORY
+            || prov_str.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("Memory"));
         let mut st = STORE_STATE.lock().unwrap();
         let id = st.next_store_id;
         st.next_store_id += 1;
@@ -999,8 +1048,8 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             id,
             RegisteredStore {
                 file: None,
-                accepts_links: prov == CERT_STORE_PROV_MEMORY
-                    || prov_str.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("Memory")),
+                accepts_links: plain_memory,
+                transient_memory: plain_memory && dw_flags & 0x8000 == 0,
                 properties: HashMap::new(),
                 read_only: false,
                 refcount: 1,
@@ -1117,6 +1166,25 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
         return control::open(pv_para, dw_flags, None);
     }
 
+    let open_registered = |name: Result<String, u32>, provider| {
+        match name.and_then(|name| {
+            let handle = named::open(&name, dw_flags, provider, false)?;
+            Ok(handle.unwrap_or_else(|| open_named_system_store(&name, dw_flags)))
+        }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                crate::teb::set_last_error(error);
+                std::ptr::null_mut()
+            }
+        }
+    };
+    let system_provider = if matches!(prov, CERT_STORE_PROV_SYSTEM_REGISTRY_A | CERT_STORE_PROV_SYSTEM_REGISTRY_W)
+        || prov_str.as_deref().is_some_and(|s| s.to_ascii_lowercase().starts_with("systemregistry"))
+    {
+        named::Provider::Registry
+    } else {
+        named::Provider::System
+    };
     let is_system_a = prov == CERT_STORE_PROV_SYSTEM_A
         || prov == CERT_STORE_PROV_SYSTEM_REGISTRY_A
         || prov_str.as_deref().is_some_and(|s| {
@@ -1127,8 +1195,10 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
             return std::ptr::null_mut();
         }
-        let name = crate::strings::from_ansi(pv_para as *const u8);
-        return open_named_system_store(&name, dw_flags);
+        if dw_flags & 0x8000_0000 != 0 {
+            return open_registered(Err(err::ERROR_NOT_SUPPORTED), system_provider);
+        }
+        return open_registered(control::ansi(pv_para.cast()), system_provider);
     }
 
     let is_physical = prov == CERT_STORE_PROV_PHYSICAL_W
@@ -1136,6 +1206,18 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             s.eq_ignore_ascii_case("Physical") || s.eq_ignore_ascii_case("PhysicalW")
         });
     if is_physical {
+        if dw_flags & 0x8000_0000 == 0 {
+            match super::headers::read_name(pv_para)
+                .and_then(|name| named::open(&name, dw_flags, named::Provider::Physical, false))
+            {
+                Ok(Some(handle)) => return handle,
+                Ok(None) => {}
+                Err(error) => {
+                    crate::teb::set_last_error(error);
+                    return std::ptr::null_mut();
+                }
+            }
+        }
         return match super::headers::physical_store_name(pv_para, dw_flags) {
             Ok(name) => open_named_system_store(&name, dw_flags),
             Err(error) => {
@@ -1157,8 +1239,10 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
             return std::ptr::null_mut();
         }
-        let name = crate::strings::from_wide(pv_para as *const u16);
-        return open_named_system_store(&name, dw_flags);
+        if dw_flags & 0x8000_0000 != 0 {
+            return open_registered(Err(err::ERROR_NOT_SUPPORTED), system_provider);
+        }
+        return open_registered(super::headers::read_name(pv_para), system_provider);
     }
 
     log::warn!("CertOpenStore: unrecognized store provider {prov:#x} -> NULL");
@@ -1688,6 +1772,7 @@ pub(super) unsafe fn cert_get_enhanced_key_usage_impl(
 struct CopiedCertMeta {
     properties: HashMap<u32, Vec<u8>>,
     key_prov_info: Option<StoredKeyProvInfo>,
+    provider: Option<std::sync::Arc<keys::Provider>>,
     private_key_pkcs8: Option<Vec<u8>>,
 }
 
@@ -1706,6 +1791,7 @@ fn extract_copyable_cert_meta(src: &RegisteredCert) -> CopiedCertMeta {
     CopiedCertMeta {
         properties,
         key_prov_info: src.key_prov_info.clone(),
+        provider: src.provider.clone(),
         private_key_pkcs8: src.private_key_pkcs8.clone(),
     }
 }
@@ -1763,6 +1849,7 @@ unsafe fn add_der_to_store_with_source(
                         c.properties.extend_missing(meta.properties);
                         if c.key_prov_info.is_none() && meta.key_prov_info.is_some() {
                             c.key_prov_info = meta.key_prov_info;
+                            c.provider = meta.provider;
                         }
                         if c.private_key_pkcs8.is_none() && meta.private_key_pkcs8.is_some() {
                             c.private_key_pkcs8 = meta.private_key_pkcs8;
@@ -1789,6 +1876,7 @@ unsafe fn add_der_to_store_with_source(
     if let (Some(meta), Some(entry)) = (copied_meta, st.certs.get_mut(&h)) {
         entry.properties.extend_missing(meta.properties);
         entry.key_prov_info = meta.key_prov_info;
+        entry.provider = meta.provider;
         entry.private_key_pkcs8 = meta.private_key_pkcs8;
     }
     let is_ntauth = {
@@ -3262,6 +3350,7 @@ pub(super) unsafe fn cert_set_certificate_context_property_impl(
     if pv_data.is_null() {
         if dw_prop_id == CERT_KEY_PROV_INFO_PROP_ID {
             entry.key_prov_info = None;
+            if !entry.properties.contains_key(&CERT_KEY_CONTEXT_PROP_ID) { entry.provider = None; }
         }
         if dw_prop_id == CERT_KEY_CONTEXT_PROP_ID {
             entry.properties.remove(&CERT_KEY_PROV_HANDLE_PROP_ID);
@@ -3407,6 +3496,7 @@ pub(super) unsafe fn cert_set_certificate_context_property_impl(
                 dw_flags: pm.dw_flags,
             });
         }
+        if !entry.properties.contains_key(&CERT_KEY_CONTEXT_PROP_ID) { entry.provider = None; }
         entry.key_prov_info = Some(StoredKeyProvInfo {
             container_name,
             prov_name,

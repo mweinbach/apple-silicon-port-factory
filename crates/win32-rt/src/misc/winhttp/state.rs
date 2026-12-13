@@ -386,6 +386,7 @@ impl Default for Timeouts {
 
 #[derive(Clone)]
 pub(super) struct SessionState {
+    pub direct: bool,
     pub user_agent: String,
     timeouts: Arc<Mutex<Timeouts>>,
     logon_policy: u32,
@@ -422,6 +423,7 @@ pub(super) struct HttpResponse {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub read_pos: usize,
+    pub peer_certificates: Option<Arc<[Vec<u8>]>>,
 }
 
 pub(super) struct RequestState {
@@ -438,6 +440,7 @@ pub(super) struct RequestState {
     pub request_body: Vec<u8>,
     pub sent: bool,
     pub upload: super::upload::Phase,
+    pub upgrade: super::socket::Upgrade,
     pub open_flags: u32,
     pub timeouts: Timeouts,
     logon_policy: u32,
@@ -459,23 +462,25 @@ pub(super) enum WinHttpHandle {
     Connection(ConnectionState),
     Request(RequestState),
     Resolver(super::resolver::Resolver),
+    Socket(super::socket::Socket),
+    Service(super::service::Handle),
 }
 
 impl WinHttpHandle {
     // Connections see live session timeouts. Each request receives a snapshot at open.
-    fn timeouts(&self) -> Option<Timeouts> {
+    pub(super) fn timeouts(&self) -> Option<Timeouts> {
         match self {
             Self::Session(s) => Some(*s.timeouts.lock().unwrap()),
             Self::Connection(c) => Some(*c.timeouts.lock().unwrap()),
             Self::Request(r) => Some(r.timeouts),
-            Self::Resolver(_) => None,
+            Self::Resolver(_) | Self::Socket(_) | Self::Service(_) => None,
         }
     }
 
     fn update_timeouts(&mut self, update: impl FnOnce(&mut Timeouts)) -> Result<(), u32> {
         match self {
             Self::Session(s) => update(&mut s.timeouts.lock().unwrap()),
-            Self::Connection(_) | Self::Resolver(_) => return Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
+            Self::Connection(_) | Self::Resolver(_) | Self::Socket(_) | Self::Service(_) => return Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
             Self::Request(r) => update(&mut r.timeouts),
         }
         Ok(())
@@ -796,11 +801,12 @@ fn parse_leading_u64(s: &str) -> Option<u64> {
 // Core internal operations shared by WinHTTP and WinINet
 // ---------------------------------------------------------------------------
 
-pub(super) fn open_session_impl(user_agent: Option<String>, wininet: bool) -> usize {
+pub(super) fn open_session_impl(user_agent: Option<String>, wininet: bool, flags: u32, access_type: u32) -> usize {
     let ua = user_agent
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "WinHTTP/1.1".to_string());
     HANDLES.insert(WinHttpHandle::Session(SessionState {
+        direct: access_type == WINHTTP_ACCESS_TYPE_NO_PROXY,
         user_agent: ua,
         timeouts: Arc::new(Mutex::new(if wininet {
             Timeouts { connect_ms: 60_000, response_ms: 30_000, ..Timeouts::default() }
@@ -814,7 +820,7 @@ pub(super) fn open_session_impl(user_agent: Option<String>, wininet: bool) -> us
         disable_flags: 0,
         security_flags: 0,
         context: 0,
-        callback: Registration::session(wininet),
+        callback: Registration::session(wininet, flags),
     }))
 }
 
@@ -935,6 +941,7 @@ pub(super) fn open_request_impl(
         send_headers: Vec::new(),
         request_body: Vec::new(),
         upload: super::upload::Phase::Idle,
+        upgrade: super::socket::Upgrade::Off,
         open_flags: flags,
         sent: false,
         timeouts,
@@ -955,7 +962,7 @@ pub(super) fn open_request_impl(
 
 pub(super) fn add_request_headers_impl(request: usize, raw: &str, modifiers: u32) -> BOOL {
     let res = HANDLES.with_mut(request, |h| match h {
-        WinHttpHandle::Request(r) if r.upload.busy() => Err(ERROR_WINHTTP_INCORRECT_HANDLE_STATE),
+        WinHttpHandle::Request(r) if r.upload.busy() || r.upgrade.busy() => Err(ERROR_WINHTTP_INCORRECT_HANDLE_STATE),
         WinHttpHandle::Request(r) => apply_header_block(&mut r.headers, raw, modifiers),
         _ => Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
     });
@@ -1140,6 +1147,7 @@ pub(super) unsafe fn stage_request(
         if let Some(hdrs) = extra_headers.filter(|s| !s.is_empty()) {
             apply_header_block(&mut headers, &hdrs, WINHTTP_ADDREQ_FLAG_ADD)?;
         }
+        let upgrade = super::socket::prepare(req, &mut headers, extended || optional_len != 0 || total_len != 0)?;
         if extended {
             if req.sent && req.response.is_none() && req.upload == super::upload::Phase::Idle {
                 return Err(ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
@@ -1156,6 +1164,7 @@ pub(super) unsafe fn stage_request(
             headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Accept-Encoding"));
             headers.push(("Accept-Encoding".into(), encoding.into()));
         }
+        req.upgrade = upgrade;
         req.send_headers = headers;
         req.request_body.clear();
         if optional_len > 0 {
@@ -1205,7 +1214,7 @@ pub(super) unsafe fn write_data_impl(
         let WinHttpHandle::Request(req) = h else {
             return Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
         };
-        if req.lease.is_some() {
+        if req.lease.is_some() || req.upgrade.enabled() {
             return Err(ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
         }
         if !req.sent {
@@ -1247,7 +1256,7 @@ pub(super) fn receive_with(
     end_upload: bool,
     dispatch: impl FnOnce(super::http::RequestSnapshot) -> Result<(HttpResponse, String), u32>,
 ) -> BOOL {
-    let snap = match HANDLES.with_mut(request, |h| {
+    let (snap, key) = match HANDLES.with_mut(request, |h| {
         let WinHttpHandle::Request(req) = h else {
             return Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
         };
@@ -1264,8 +1273,10 @@ pub(super) fn receive_with(
         }
         let mut combined_headers = req.headers.clone();
         combined_headers.extend(req.send_headers.iter().cloned());
-        Ok(super::http::RequestSnapshot {
+        let key = req.upgrade.begin_receive()?;
+        let snap = super::http::RequestSnapshot {
             host: req.host.clone(),
+            wininet: req.callback.wininet(),
             port: req.port,
             is_secure: req.is_secure,
             verb: req.verb.clone(),
@@ -1280,7 +1291,8 @@ pub(super) fn receive_with(
             max_redirects: req.max_redirects,
             disable_flags: req.disable_flags,
             security_flags: req.security_flags,
-        })
+        };
+        Ok((snap, key))
     }) {
         Some(Ok(s)) => s,
         Some(Err(e)) => {
@@ -1298,13 +1310,23 @@ pub(super) fn receive_with(
     };
 
     // Perform network I/O without holding the global handle table lock.
-    let (resp, final_url) = match dispatch(snap) {
+    let result = if let Some(key) = key.as_deref() {
+        super::socket::exchange(snap, key)
+    } else {
+        dispatch(snap).map(|(resp, url)| (resp, url, None))
+    };
+    let (resp, final_url, stream) = match result {
         Ok(response) => response,
         Err(status) => {
-            if end_upload {
+            if end_upload || key.is_some() {
                 HANDLES.with_mut(request, |h| {
                     if let WinHttpHandle::Request(req) = h {
-                        req.upload = super::upload::Phase::Finished;
+                        if end_upload {
+                            req.upload = super::upload::Phase::Finished;
+                        }
+                        if key.is_some() {
+                            req.upgrade = super::socket::Upgrade::Done;
+                        }
                     }
                 });
             }
@@ -1318,6 +1340,9 @@ pub(super) fn receive_with(
         };
         if end_upload {
             req.upload = super::upload::Phase::Finished;
+        }
+        if key.is_some() {
+            req.upgrade = stream.map_or(super::socket::Upgrade::Done, super::socket::Upgrade::Ready);
         }
         req.effective_url = final_url;
         req.response = Some(resp);
@@ -1758,6 +1783,18 @@ pub(super) unsafe fn set_option_impl(
     };
 
     let Some(res) = HANDLES.with_mut(h_internet, |handle| match option {
+        super::socket::OPTION_UPGRADE => {
+            let WinHttpHandle::Request(req) = handle else {
+                return incorrect_handle_type();
+            };
+            match super::socket::enable(req, buffer, buffer_len) {
+                Ok(()) => TRUE,
+                Err(code) => {
+                    crate::teb::set_last_error(code);
+                    FALSE
+                }
+            }
+        }
         WINHTTP_OPTION_RESOLVE_TIMEOUT
         | WINHTTP_OPTION_CONNECT_TIMEOUT
         | WINHTTP_OPTION_SEND_TIMEOUT
@@ -1765,7 +1802,7 @@ pub(super) unsafe fn set_option_impl(
         | WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT
         | WINHTTP_OPTION_AUTOLOGON_POLICY
         | WINHTTP_OPTION_DECOMPRESSION => {
-            if matches!(handle, WinHttpHandle::Connection(_) | WinHttpHandle::Resolver(_)) {
+            if matches!(handle, WinHttpHandle::Connection(_) | WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_)) {
                 crate::teb::set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
                 return FALSE;
             }
@@ -1809,7 +1846,7 @@ pub(super) unsafe fn set_option_impl(
                     WinHttpHandle::Session(s) => s.redirect_policy = v,
                     WinHttpHandle::Connection(c) => c.redirect_policy = v,
                     WinHttpHandle::Request(r) => r.redirect_policy = v,
-                    WinHttpHandle::Resolver(_) => return incorrect_handle_type(),
+                    WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_) => return incorrect_handle_type(),
                 }
                 TRUE
             }
@@ -1824,7 +1861,7 @@ pub(super) unsafe fn set_option_impl(
                     WinHttpHandle::Session(s) => s.max_redirects = v,
                     WinHttpHandle::Connection(c) => c.max_redirects = v,
                     WinHttpHandle::Request(r) => r.max_redirects = v,
-                    WinHttpHandle::Resolver(_) => return incorrect_handle_type(),
+                    WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_) => return incorrect_handle_type(),
                 }
                 TRUE
             }
@@ -1839,7 +1876,7 @@ pub(super) unsafe fn set_option_impl(
                     WinHttpHandle::Session(s) => s.disable_flags |= v,
                     WinHttpHandle::Connection(c) => c.disable_flags |= v,
                     WinHttpHandle::Request(r) => r.disable_flags |= v,
-                    WinHttpHandle::Resolver(_) => return incorrect_handle_type(),
+                    WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_) => return incorrect_handle_type(),
                 }
                 TRUE
             }
@@ -1854,7 +1891,7 @@ pub(super) unsafe fn set_option_impl(
                     WinHttpHandle::Session(s) => s.security_flags = v,
                     WinHttpHandle::Connection(c) => c.security_flags = v,
                     WinHttpHandle::Request(r) => r.security_flags = v,
-                    WinHttpHandle::Resolver(_) => return incorrect_handle_type(),
+                    WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_) => return incorrect_handle_type(),
                 }
                 TRUE
             }
@@ -1870,6 +1907,8 @@ pub(super) unsafe fn set_option_impl(
                     WinHttpHandle::Connection(c) => c.context = v,
                     WinHttpHandle::Request(r) => r.context = v,
                     WinHttpHandle::Resolver(r) => r.context = v,
+                    WinHttpHandle::Socket(r) => r.context = v,
+                    WinHttpHandle::Service(r) => r.context = v,
                 }
                 TRUE
             }
@@ -1911,7 +1950,7 @@ pub(super) unsafe fn set_option_impl(
                 WinHttpHandle::Session(s) => s.user_agent = ua,
                 WinHttpHandle::Connection(c) => c.user_agent = ua,
                 WinHttpHandle::Request(r) => r.user_agent = ua,
-                WinHttpHandle::Resolver(_) => return incorrect_handle_type(),
+                WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_) => return incorrect_handle_type(),
             }
             TRUE
         }
@@ -1986,9 +2025,9 @@ pub(super) unsafe fn query_option_impl(
                 WinHttpHandle::Session(s) => s.logon_policy,
                 WinHttpHandle::Connection(c) => c.logon_policy,
                 WinHttpHandle::Request(r) => r.logon_policy,
-                WinHttpHandle::Resolver(_) => return incorrect_handle_type(),
+                WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_) => return incorrect_handle_type(),
             }),
-            WINHTTP_OPTION_HTTP_VERSION | WINHTTP_OPTION_HTTP_PROTOCOL_USED if matches!(handle, WinHttpHandle::Resolver(_)) => {
+            WINHTTP_OPTION_HTTP_VERSION | WINHTTP_OPTION_HTTP_PROTOCOL_USED if matches!(handle, WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_)) => {
                 incorrect_handle_type()
             }
             WINHTTP_OPTION_HTTP_VERSION => {
@@ -2008,6 +2047,8 @@ pub(super) unsafe fn query_option_impl(
                     WinHttpHandle::Connection(_) => WINHTTP_HANDLE_TYPE_CONNECT,
                     WinHttpHandle::Request(_) => WINHTTP_HANDLE_TYPE_REQUEST,
                     WinHttpHandle::Resolver(_) => 4, // WINHTTP_HANDLE_TYPE_PROXY_RESOLVER
+                    WinHttpHandle::Socket(_) => 5, // WINHTTP_HANDLE_TYPE_WEBSOCKET
+                    WinHttpHandle::Service(service) => service.kind(),
                 };
                 write_dword_out(ty)
             }
@@ -2017,6 +2058,8 @@ pub(super) unsafe fn query_option_impl(
                     WinHttpHandle::Connection(c) => c.parent_session,
                     WinHttpHandle::Request(r) => r.parent_connect,
                     WinHttpHandle::Resolver(r) => r.parent,
+                    WinHttpHandle::Socket(r) => r.parent,
+                    WinHttpHandle::Service(r) => r.parent,
                 };
                 write_usize_out(parent)
             }
@@ -2025,7 +2068,7 @@ pub(super) unsafe fn query_option_impl(
                     WinHttpHandle::Session(s) => s.redirect_policy,
                     WinHttpHandle::Connection(c) => c.redirect_policy,
                     WinHttpHandle::Request(r) => r.redirect_policy,
-                    WinHttpHandle::Resolver(_) => return incorrect_handle_type(),
+                    WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_) => return incorrect_handle_type(),
                 };
                 write_dword_out(p)
             }
@@ -2034,7 +2077,7 @@ pub(super) unsafe fn query_option_impl(
                     WinHttpHandle::Session(s) => s.max_redirects,
                     WinHttpHandle::Connection(c) => c.max_redirects,
                     WinHttpHandle::Request(r) => r.max_redirects,
-                    WinHttpHandle::Resolver(_) => return incorrect_handle_type(),
+                    WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_) => return incorrect_handle_type(),
                 };
                 write_dword_out(m)
             }
@@ -2042,7 +2085,7 @@ pub(super) unsafe fn query_option_impl(
                 let flags = match handle {
                     WinHttpHandle::Session(s) => s.security_flags,
                     WinHttpHandle::Connection(c) => c.security_flags,
-                    WinHttpHandle::Resolver(_) => return incorrect_handle_type(),
+                    WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_) => return incorrect_handle_type(),
                     WinHttpHandle::Request(r) => {
                         let mut f = r.security_flags;
                         if r.is_secure && r.lease.is_none() {
@@ -2059,6 +2102,8 @@ pub(super) unsafe fn query_option_impl(
                     WinHttpHandle::Connection(c) => c.context,
                     WinHttpHandle::Request(r) => r.context,
                     WinHttpHandle::Resolver(r) => r.context,
+                    WinHttpHandle::Socket(r) => r.context,
+                    WinHttpHandle::Service(r) => r.context,
                 };
                 write_usize_out(ctx)
             }
@@ -2081,7 +2126,7 @@ pub(super) unsafe fn query_option_impl(
                     WinHttpHandle::Session(s) => &s.user_agent,
                     WinHttpHandle::Connection(c) => &c.user_agent,
                     WinHttpHandle::Request(r) => &r.user_agent,
-                    WinHttpHandle::Resolver(_) => return incorrect_handle_type(),
+                    WinHttpHandle::Resolver(_) | WinHttpHandle::Socket(_) | WinHttpHandle::Service(_) => return incorrect_handle_type(),
                 };
                 if ansi {
                     unsafe { write_ansi_bytes_out_winhttp(ua, buffer, buffer_len) }
@@ -2202,6 +2247,7 @@ pub(super) fn internet_open_url_impl(
         send_headers: Vec::new(),
         request_body: Vec::new(),
         upload: super::upload::Phase::Idle,
+        upgrade: super::socket::Upgrade::Off,
         open_flags: flags,
         sent: true,
         timeouts,

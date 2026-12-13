@@ -18,9 +18,32 @@ use std::ptr::{copy_nonoverlapping, null_mut};
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod counters;
+mod policies;
+mod features;
+pub use features::{GetFeatureEnabledState, RecordFeatureUsage, SubscribeFeatureStateChangeNotification};
+// @exports GetFeatureEnabledState RecordFeatureUsage SubscribeFeatureStateChangeNotification
+
+mod scales;
+pub(crate) use scales::display_scales_changed;
+pub use scales::{
+    GetDpiForShellUIComponent, RegisterScaleChangeEvent, RegisterScaleChangeNotifications,
+    RevokeScaleChangeNotifications, UnregisterScaleChangeEvent,
+};
+// @exports GetDpiForShellUIComponent RegisterScaleChangeEvent RegisterScaleChangeNotifications
+// @exports RevokeScaleChangeNotifications UnregisterScaleChangeEvent
+
+mod stream_text;
+pub use stream_text::{IStream_ReadStr, IStream_WriteStr};
+// @exports IStream_ReadStr IStream_WriteStr
+
 mod files;
 pub use files::{SHCreateStreamOnFileA, SHCreateStreamOnFileEx, SHCreateStreamOnFileW};
 // @exports SHCreateStreamOnFileA SHCreateStreamOnFileEx SHCreateStreamOnFileW
+
+mod registry_policy;
+pub use registry_policy::SHRegGetValueFromHKCUHKLM;
+// @exports SHRegGetValueFromHKCUHKLM
 
 mod registry;
 pub use registry::{
@@ -45,10 +68,94 @@ pub use winrt::{
 };
 // @exports CreateRandomAccessStreamOnFile CreateRandomAccessStreamOverStream CreateStreamOverRandomAccessStream
 
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (102, "#102"),
+    (103, "#103"),
+    (121, "#121"),
+    (122, "SHRegGetValueFromHKCUHKLM"),
+    (123, "#123"),
+    (124, "#124"),
+    (125, "#125"),
+    (126, "#126"),
+    (130, "#130"),
+    (131, "#131"),
+    (132, "#132"),
+    (140, "#140"),
+    (142, "#142"),
+    (143, "#143"),
+    (144, "#144"),
+    (145, "#145"),
+    (150, "#150"),
+    (151, "#151"),
+    (160, "#160"),
+    (162, "#162"),
+    (170, "#170"),
+    (171, "#171"),
+    (172, "#172"),
+    (173, "#173"),
+    (174, "#174"),
+    (175, "#175"),
+    (181, "#181"),
+    (182, "#182"),
+    (183, "#183"),
+    (184, "#184"),
+    (186, "#186"),
+    (187, "#187"),
+    (188, "#188"),
+    (190, "#190"),
+    (191, "#191"),
+    (193, "#193"),
+    (200, "#200"),
+    (234, "#234"),
+    (281, "#281"),
+    (290, "#290"),
+    (291, "#291"),
+    (292, "#292"),
+];
 
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    Export { name: "#102", ptr: Ptr(super::shlwapi::SHIsEmptyStream as *const ()) },
+    Export { name: "#103", ptr: Ptr(super::shlwapi::MapWin32ErrorToSTG as *const ()) },
+    Export { name: "#121", ptr: Ptr(registry_policy::SHRegSetValue as *const ()) },
+    Export { name: "#123", ptr: Ptr(registry_policy::SHRegGetBoolValueFromHKCUHKLM as *const ()) },
+    Export { name: "#124", ptr: Ptr(super::shlwapi::SHGetValueGoodBootA as *const ()) },
+    Export { name: "#125", ptr: Ptr(super::shlwapi::SHGetValueGoodBootW as *const ()) },
+    Export { name: "#126", ptr: Ptr(super::shlwapi::SHLoadRegUIStringW as *const ()) },
+    Export { name: "#130", ptr: Ptr(counters::SHGlobalCounterGetValue as *const ()) },
+    Export { name: "#131", ptr: Ptr(counters::SHGlobalCounterIncrement as *const ()) },
+    Export { name: "#132", ptr: Ptr(counters::SHGlobalCounterDecrement as *const ()) },
+    Export { name: "#140", ptr: Ptr(super::shlwapi::IUnknown_ProfferService as *const ()) },
+    Export { name: "#142", ptr: Ptr(super::shlwapi::IUnknown_GetClassID as *const ()) },
+    Export { name: "#143", ptr: Ptr(super::shlwapi::StrRetToStrW as *const ()) },
+    Export { name: "#144", ptr: Ptr(super::shlwapi::StrRetToBSTR as *const ()) },
+    Export { name: "#145", ptr: Ptr(super::shlwapi::StrRetToBufW as *const ()) },
+    Export { name: "#150", ptr: Ptr(super::shlwapi::SHAnsiToUnicodeCP as *const ()) },
+    Export { name: "#151", ptr: Ptr(super::shlwapi::SHUnicodeToAnsiCP as *const ()) },
+    Export { name: "#160", ptr: Ptr(super::shlwapi::SHWaitForSendMessageThread as *const ()) },
+    Export { name: "#162", ptr: Ptr(super::shlwapi::SHQueueUserWorkItem as *const ()) },
+    Export { name: "#170", ptr: Ptr(super::shlwapi::PathIsNetworkPathW as *const ()) },
+    Export { name: "#171", ptr: Ptr(super::shlwapi::PathIsNetworkPathA as *const ()) },
+    Export { name: "#172", ptr: Ptr(super::shlwapi::PathBuildRootW as *const ()) },
+    Export { name: "#173", ptr: Ptr(super::shlwapi::PathBuildRootA as *const ()) },
+    Export { name: "#174", ptr: Ptr(super::shell32::DriveType as *const ()) },
+    Export { name: "#175", ptr: Ptr(super::shell32::IsNetDrive as *const ()) },
+    Export { name: "#181", ptr: Ptr(super::shlwapi::SHMapHandle as *const ()) },
+    Export { name: "#182", ptr: Ptr(super::shlwapi::SHAllocShared as *const ()) },
+    Export { name: "#183", ptr: Ptr(super::shlwapi::SHLockSharedEx as *const ()) },
+    Export { name: "#184", ptr: Ptr(super::shlwapi::SHLockShared as *const ()) },
+    Export { name: "#186", ptr: Ptr(super::shlwapi::SHUnlockShared as *const ()) },
+    Export { name: "#187", ptr: Ptr(super::shlwapi::SHFreeShared as *const ()) },
+    Export { name: "#188", ptr: Ptr(super::shlwapi::SHCreateWorkerWindowW as *const ()) },
+    Export { name: "#190", ptr: Ptr(policies::SHWindowsPolicy as *const ()) },
+    Export { name: "#191", ptr: Ptr(policies::SHWindowsPolicyGetValue as *const ()) },
+    Export { name: "#193", ptr: Ptr(super::shlwapi::SHGetObjectCompatFlags as *const ()) },
+    Export { name: "#200", ptr: Ptr(super::shlwapi::GUIDFromStringW as *const ()) },
+    Export { name: "#234", ptr: Ptr(super::shlwapi::SHRegisterClassW as *const ()) },
+    Export { name: "#281", ptr: Ptr(super::shell32::Win32CreateDirectory as *const ()) },
+    Export { name: "#290", ptr: Ptr(super::shell32::SHCreateDirectoryExW as *const ()) },
+    Export { name: "#291", ptr: Ptr(super::shell32::SHCreateDirectoryExA as *const ()) },
+    Export { name: "#292", ptr: Ptr(super::shell32::SHCreateDirectory as *const ()) },
     Export { name: "CommandLineToArgvW", ptr: Ptr(super::shell32::CommandLineToArgvW as *const ()) },
     Export { name: "GetCurrentProcessExplicitAppUserModelID", ptr: Ptr(super::shell32::GetCurrentProcessExplicitAppUserModelID as *const ()) },
     Export { name: "GetDpiForMonitor", ptr: Ptr(crate::user32::misc::GetDpiForMonitor as *const ()) },

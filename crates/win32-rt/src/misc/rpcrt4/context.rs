@@ -4,8 +4,10 @@
 //! Copyright 2002 Greg Turner and 2003-2006 CodeWeavers.
 //! LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
 //!
-//! Contexts retain a copy of a local binding descriptor. No server-side
-//! association, remote call or run-down routine is involved.
+//! Client contexts retain a binding copy, including the local association.
+//! The server module handles guarded borrows and association rundown.
+
+pub(super) mod server;
 
 use super::ndr::{read, stub};
 use super::{
@@ -83,11 +85,10 @@ impl Contexts {
         Ok(handle)
     }
 
-    fn remove(&mut self, handle: usize) -> Result<(), i32> {
+    fn remove(&mut self, handle: usize) -> Result<usize, i32> {
         let entry = self.entries.remove(&handle).ok_or(MISMATCH)?;
         self.by_uuid.remove(&entry.wire.uuid);
-        bindings::discard(entry.binding);
-        Ok(())
+        Ok(entry.binding)
     }
 }
 
@@ -122,18 +123,23 @@ pub(super) unsafe fn unmarshal(
     // The representation argument does not request a local NdrConvert pass.
     let value = read::<Wire>(wire as usize, 0)?;
     let mut contexts = defer_lock(&CONTEXTS);
+    let mut release = None;
     let handle = if value.uuid == [0; 16] {
         // Only a nil UUID consumes an old handle. Out-only slots need not
         // hold an initialized value on the new-context path.
         let old = read::<usize>(slot as usize, 0)?;
         if old != 0 {
-            contexts.remove(old)?;
+            release = Some(contexts.remove(old)?);
         }
         0
     } else {
         contexts.obtain(binding, value)?
     };
     slot.write_unaligned(handle);
+    drop(contexts);
+    if let Some(id) = release {
+        bindings::discard(id);
+    }
     Ok(())
 }
 
@@ -145,7 +151,10 @@ pub(super) unsafe fn destroy(slot: *mut usize) -> Result<(), i32> {
     let handle = slot.read_unaligned();
     // Both destroy APIs clear a supplied slot even on a handle mismatch.
     slot.write_unaligned(0);
-    contexts.remove(handle)
+    let id = contexts.remove(handle)?;
+    drop(contexts);
+    bindings::discard(id);
+    Ok(())
 }
 
 pub(super) unsafe fn client_marshal(stub: *mut u8, handle: usize, _check: i32) -> Result<(), i32> {

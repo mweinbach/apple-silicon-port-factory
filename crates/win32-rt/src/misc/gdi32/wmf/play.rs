@@ -13,6 +13,7 @@ use crate::misc::gdi32 as gdi;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ptr::null;
+use std::sync::atomic::AtomicBool;
 
 type Parsed<T> = Result<T, u32>;
 const BAD: u32 = err::ERROR_INVALID_DATA;
@@ -245,7 +246,7 @@ impl Selection {
     }
 }
 
-fn valid_callback(callback: usize) -> bool {
+pub(in crate::misc::gdi32) fn valid_callback(callback: usize) -> bool {
     crate::user32::misc::can_invoke_guest_hooks_on_this_thread()
         && crate::has_guest_dispatcher()
         && crate::user32::is_validated_guest_wndproc_target(callback)
@@ -255,10 +256,14 @@ unsafe fn visit(
     hdc: usize,
     table: Slots,
     mut stream: &[u8],
+    active: Option<&AtomicBool>,
     callback: Option<(usize, isize)>,
 ) -> Parsed<()> {
     let mut scratch = Vec::<u8>::new();
     loop {
+        if active.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+            return Err(995); // ERROR_OPERATION_ABORTED
+        }
         let record = Params(stream);
         let bytes = (record.long(0)? as usize).checked_mul(2).ok_or(BAD)?;
         if bytes < 6 || bytes > stream.len() {
@@ -316,7 +321,7 @@ pub unsafe extern "win64" fn GdiIsMetaFileDC(hdc: usize) -> BOOL {
 // Each active callback or playback owns a strong reference. The DC holds
 // only a weak one, independent of SaveDC. Recursive visits and early exits
 // therefore require no counter fixups and no lock across a guest callback.
-fn playback(hdc: usize) -> Parsed<Option<Arc<()>>> {
+pub(in crate::misc::gdi32) fn playback(hdc: usize) -> Parsed<Option<Arc<AtomicBool>>> {
     if hdc == 0 {
         return Ok(None);
     }
@@ -324,7 +329,10 @@ fn playback(hdc: usize) -> Parsed<Option<Arc<()>>> {
     let Some(Obj::Dc(dc)) = objects.get_mut(&hdc) else {
         return Err(err::ERROR_INVALID_HANDLE);
     };
-    let active = dc.playing.upgrade().unwrap_or_else(|| Arc::new(()));
+    let active = dc
+        .playing
+        .upgrade()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     dc.playing = Arc::downgrade(&active);
     Ok(Some(active))
 }
@@ -353,7 +361,7 @@ unsafe fn play(hdc: usize, hmf: usize, callback: Option<(usize, isize)>) -> Pars
         base: handles.as_mut_ptr(),
         count,
     };
-    let _active = playback(hdc)?;
+    let active = playback(hdc)?;
     let saved = Selection::capture(hdc, callback.is_some())?;
     FRAMES.with(|frames| {
         frames.borrow_mut().push(Frame {
@@ -367,7 +375,7 @@ unsafe fn play(hdc: usize, hmf: usize, callback: Option<(usize, isize)>) -> Pars
             enumerating: callback.is_some(),
         })
     });
-    let result = visit(hdc, table, &bits[HEADER..], callback);
+    let result = visit(hdc, table, &bits[HEADER..], active.as_deref(), callback);
     let error = crate::teb::last_error();
     let frame = FRAMES.with(|frames| frames.borrow_mut().pop().unwrap());
     saved.release(frame);
@@ -739,6 +747,7 @@ unsafe fn apply(hdc: usize, table: Slots, op: u16, p: Params<'_>) -> Parsed<()> 
         0x012d => gdi::SelectObject(hdc, object(0)?) != 0,
         0x012e => gdi::SetTextAlign(hdc, u(0)?) != u32::MAX,
         0x0830 => gdi::Chord(hdc, s(7)?, s(6)?, s(5)?, s(4)?, s(3)?, s(2)?, s(1)?, s(0)?) != FALSE,
+        0x081a => gdi::Pie(hdc, s(7)?, s(6)?, s(5)?, s(4)?, s(3)?, s(2)?, s(1)?, s(0)?) != FALSE,
         0x0231 => gdi::SetMapperFlags(hdc, p.long(0)?) != u32::MAX,
         0x0d33 | 0x0940 | 0x0b41 | 0x0f43 | 0x0142 | 0x01f9 => return bitmap(hdc, table, op, p),
         0x0234 => gdi::SelectPalette(hdc, object(1)?, s(0)?) != 0,

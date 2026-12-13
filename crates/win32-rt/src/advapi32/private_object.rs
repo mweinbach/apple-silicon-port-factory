@@ -11,11 +11,10 @@
 
 use super::{
     descriptor, err, pack_relative_parts, parse_acl_bytes, serialize_acl, sid,
-    token_default_groups, token_default_privileges, token_primary_group_sid, token_user_sid,
-    trustee, ParsedAce, TokenObj, ACL_REVISION, ERROR_INVALID_PARAMETER,
-    ERROR_INVALID_SECURITY_DESCR, ERROR_PRIVILEGE_NOT_HELD, SE_DACL_DEFAULTED, SE_DACL_PRESENT,
-    SE_GROUP_DEFAULTED, SE_OWNER_DEFAULTED, SE_PRIVILEGE_ENABLED, SE_SACL_DEFAULTED,
-    SE_SACL_PRESENT, TOKEN_DEFAULT_DACL, TOKEN_IMPERSONATION,
+    token_default_groups, token_default_privileges, token_user_sid, trustee, ParsedAce, TokenObj,
+    ACL_REVISION, ERROR_INVALID_PARAMETER, ERROR_INVALID_SECURITY_DESCR, ERROR_PRIVILEGE_NOT_HELD,
+    SE_DACL_DEFAULTED, SE_DACL_PRESENT, SE_GROUP_DEFAULTED, SE_OWNER_DEFAULTED,
+    SE_PRIVILEGE_ENABLED, SE_SACL_DEFAULTED, SE_SACL_PRESENT, TOKEN_IMPERSONATION,
 };
 use crate::kernel32::memory::inaccessible;
 use crate::types::err::{ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED};
@@ -168,7 +167,7 @@ impl Descriptor {
         &mut self,
         parent: &Self,
         flags: u32,
-        have_token: bool,
+        defaults: Option<&super::token_state::State>,
     ) -> Result<(), u32> {
         for (field, from_parent, defaulted, error) in [
             (
@@ -187,11 +186,11 @@ impl Descriptor {
             if self.parts[field].is_empty() {
                 self.parts[field] = if flags & from_parent != 0 {
                     parent.parts[field].clone()
-                } else if have_token {
+                } else if let Some(state) = defaults {
                     if field == OWNER {
-                        token_user_sid()
+                        state.owner.clone()
                     } else {
-                        token_primary_group_sid()
+                        state.primary_group.clone()
                     }
                 } else {
                     Vec::new()
@@ -444,7 +443,7 @@ fn acl_for_new(
     creator: &Descriptor,
     inheritance: &Inheritance<'_>,
     flags: u32,
-    have_token: bool,
+    defaults: Option<&super::token_state::State>,
 ) -> Result<(u16, Vec<u8>), u32> {
     let auto = flags & kind.auto != 0;
     let explicit = creator.control & kind.present != 0;
@@ -482,11 +481,10 @@ fn acl_for_new(
             serialize_acl(revision.max(creator_rev), &result)?,
         ));
     }
-    if !explicit && have_token && kind.field == DACL.field {
-        return Ok((
-            control | kind.present | kind.defaulted,
-            TOKEN_DEFAULT_DACL.to_vec(),
-        ));
+    if !explicit && kind.field == DACL.field {
+        if let Some(state) = defaults {
+            return Ok((control | kind.present | kind.defaulted, state.dacl.clone()));
+        }
     }
     // Empty storage plus the PRESENT bit is a NULL ACL. The empty ACL
     // above instead has an eight-byte header and no entries.
@@ -506,11 +504,15 @@ struct Creation {
 impl Creation {
     fn build(self) -> Result<Descriptor, u32> {
         validate_token(self.token, self.flags)?;
+        let defaults = (!self.token.is_null())
+            .then(|| TokenObj::resolve(self.token, 8))
+            .transpose()?
+            .map(|t| t.snapshot());
         let map = GenericMap::read(self.mapping)?;
         let types = self.types.read()?;
         let parent = Descriptor::optional(self.parent)?;
         let mut creator = Descriptor::optional(self.creator)?;
-        creator.select_owner_group(&parent, self.flags, !self.token.is_null())?;
+        creator.select_owner_group(&parent, self.flags, defaults.as_ref())?;
         creator.validate_owner(self.flags)?;
         creator.check_sacl(self.flags)?;
         let mut result = Descriptor {
@@ -531,7 +533,7 @@ impl Creation {
                 &creator,
                 &inheritance,
                 self.flags,
-                !self.token.is_null(),
+                defaults.as_ref(),
             )?;
             result.control |= control;
             result.parts[kind.field] = bytes;
@@ -958,6 +960,7 @@ pub unsafe extern "win64" fn SetPrivateObjectSecurityEx(
 mod tests {
     use super::super::sddl::ConvertStringSecurityDescriptorToSecurityDescriptorA;
     use super::*;
+    use crate::advapi32::{token_primary_group_sid, TOKEN_DEFAULT_DACL};
     use crate::teb;
 
     const MAP: [u32; 4] = [1, 2, 4, 7];

@@ -294,17 +294,19 @@ def check_bound_ordinals(report, checked, skipped):
             continue
         if row["ordinal_status"] == "match":
             matches += 1
-        elif (row["dll"], row["spec"], row["catalog_kind"], row["slot"]) == (
-                "odbc32.dll", "86 stub ODBSetTryWaitValue", "missing", "ODBCSetTryWaitValue=real"):
-            # The SDK and Windows export table spell ODBC with a C. Keep
-            # the literal Wine mismatch in TSV output and do not count the
-            # untyped stub as a successful name match. See WINE_BINDINGS.md.
+        elif (row["dll"], row["spec"], row["slot"], row["named_ordinals"]) == (
+                "odbc32.dll", "86 stub ODBSetTryWaitValue", "ODBCSetTryWaitValue=real", "-"
+        ) and row["catalog_kind"] in ("missing", "real"):
+            # The Windows spelling owns #86. Preserve the literal catalog
+            # difference. The compiled audit also requires pointer identity
+            # for the unnumbered Wine spelling when present.
             differences.append(row)
         elif row["ordinal_status"] == "conflict" or row["catalog_kind"] != "missing":
             failures.append(row)
     for row in differences:
         print(f"{row['dll']}!#{row['ordinal']} Windows spelling {row['slot']}, "
-              f"Wine stub {row['symbol']} is unbound", file=sys.stderr)
+              f"Wine stub {row['symbol']} is "
+              f"{'unbound' if row['catalog_kind'] == 'missing' else 'an alias'}", file=sys.stderr)
     for row in failures:
         print(f"{row['dll']}!{row['symbol']} #{row['ordinal']}: {row['ordinal_status']}, "
               f"named ordinals {row['named_ordinals']}, slot {row['slot']}", file=sys.stderr)

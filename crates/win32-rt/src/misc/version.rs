@@ -18,6 +18,12 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 
 const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
 const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;
+mod install;
+// @exports VerInstallFileA VerInstallFileW
+pub use install::{
+    VerInstallFileA, VerInstallFileW,
+};
+
 mod info;
 mod pe;
 pub(crate) use pe::version_resource;

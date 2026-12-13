@@ -38,6 +38,27 @@ pub use crate::misc::gdi32::{
     StrokePath as NtGdiStrokePath, WidenPath as NtGdiWidenPath,
 };
 
+mod composition;
+// @exports NtCreateCompositionSurfaceHandle NtDCompositionDuplicateHandleToProcess
+// @exports NtDCompositionWaitForCompositorClock
+pub use composition::*;
+
+mod gdi_ext;
+// @exports NtGdiDeleteColorSpace NtGdiDrawEscape NtGdiGetCharacterPlacementW NtGdiGetETM
+// @exports NtGdiGetDCforBitmap NtGdiGetObjectBitmapHandle NtGdiGetCharSet
+// @exports NtGdiGetTextExtent NtGdiGetGlyphIndicesWInternal NtGdiPolyTextOutW
+// @exports NtGdiCreateColorSpace NtGdiSetColorSpace NtGdiGetFontResourceInfoInternalW
+// @exports NtGdiCreateServerMetaFile NtGdiGetServerMetaFileBits NtGdiEngCreateDeviceSurface
+// @exports NtGdiEngCreateDeviceBitmap NtGdiEngCreateBitmap NtGdiEngLockSurface NtGdiEngUnlockSurface
+// @exports NtGdiEngDeleteSurface NtGdiEngEraseSurface NtGdiXLATEOBJ_iXlate NtGdiEngCopyBits
+// @exports NtGdiEngBitBlt NtGdiEngStretchBlt NtGdiEngStretchBltROP NtGdiEngTransparentBlt
+// @exports NtGdiEngAlphaBlend NtGdiEngPaint
+// @exports NtGdiEngCreateClip NtGdiEngDeleteClip NtGdiCLIPOBJ_cEnumStart NtGdiCLIPOBJ_bEnum
+// @exports NtGdiCLIPOBJ_ppoGetPath NtGdiPATHOBJ_bEnum NtGdiPATHOBJ_vEnumStart NtGdiPATHOBJ_vGetBounds
+// @exports NtGdiEngDeletePath NtGdiEngLineTo NtGdiEngFillPath NtGdiEngStrokePath
+// @exports NtGdiPolyPatBlt NtGdiEngCreatePalette NtGdiEngDeletePalette NtGdiSetIcmMode
+pub use gdi_ext::*;
+
 mod drawing;
 // @exports NtGdiAngleArc NtGdiEllipse NtGdiRoundRect NtGdiFrameRgn NtGdiExtFloodFill
 pub use crate::misc::gdi32::{
@@ -48,11 +69,23 @@ pub use drawing::{NtGdiAngleArc, NtGdiArcInternal, NtGdiExtCreatePen, NtGdiMaskB
 
 mod classes;
 // @exports NtUserRegisterClassExWOW NtUserGetClassInfoEx NtUserCreateWindowEx
+// @exports NtUserInitializeClientPfnArrays NtUserSetWindowFNID
+pub use classes::{NtUserInitializeClientPfnArrays, NtUserSetWindowFNID};
 pub use classes::{NtUserCreateWindowEx, NtUserGetClassInfoEx, NtUserRegisterClassExWOW};
 
 mod messages;
 // @exports NtUserMessageCall
 pub use messages::NtUserMessageCall;
+
+mod clipboard;
+// @exports NtUserGetClipboardData NtUserSetClipboardData
+pub use clipboard::{NtUserGetClipboardData, NtUserSetClipboardData};
+
+mod icons;
+// @exports NtUserSetCursorIconData NtUserFindExistingCursorIcon NtUserSetSystemCursor
+pub use icons::{NtUserFindExistingCursorIcon, NtUserSetCursorIconData};
+pub use crate::user32::cursor::SetSystemCursor as NtUserSetSystemCursor;
+pub(crate) use icons::{animated_frame, icon_step, release_cursor};
 
 mod objects;
 // @exports NtUserBuildHwndList NtUserBuildNameList NtUserOpenDesktop
@@ -70,15 +103,19 @@ pub use crate::user32::misc::{
 mod ime;
 // @exports NtUserAssociateInputContext NtUserBuildHimcList NtUserCreateInputContext
 // @exports NtUserDestroyInputContext NtUserDisableThreadIme NtUserQueryInputContext
+// @exports NtUserNotifyIMEStatus NtUserUpdateInputContext
+// @exports NtUserGetImeHotKey NtUserSetImeHotKey
 pub use crate::misc::imm32::ImmDisableIME as NtUserDisableThreadIme;
+pub use crate::misc::imm32::ImmGetHotKey as NtUserGetImeHotKey;
 pub use ime::{
     NtUserAssociateInputContext, NtUserBuildHimcList, NtUserCreateInputContext,
-    NtUserDestroyInputContext, NtUserQueryInputContext,
+    NtUserDestroyInputContext, NtUserNotifyIMEStatus, NtUserQueryInputContext,
+    NtUserSetImeHotKey, NtUserUpdateInputContext,
 };
 
-// @exports NtUserDrawCaptionTemp NtUserMessageBeep
+// @exports NtUserDrawCaptionTemp NtUserMessageBeep NtUserEndMenu
 pub use crate::user32::misc::{
-    DrawCaptionTempW as NtUserDrawCaptionTemp, MessageBeep as NtUserMessageBeep,
+    DrawCaptionTempW as NtUserDrawCaptionTemp, EndMenu as NtUserEndMenu, MessageBeep as NtUserMessageBeep,
 };
 
 // @exports NtUserGetMouseMovePointsEx NtUserGetPointerDeviceRects NtUserGetPointerType
@@ -97,6 +134,23 @@ pub unsafe extern "win64" fn NtUserModifyUserStartupInfoFlags(mask: u32, flags: 
 pub unsafe extern "win64" fn NtUserDragDetect(hwnd: HWND, x: i32, y: i32) -> BOOL {
     input::DragDetect(hwnd, x as u32 as u64 | ((y as u32 as u64) << 32))
 }
+
+// @exports NtUserAttachThreadInput NtUserBlockInput NtUserIsChildWindowDpiMessageEnabled
+// @exports NtUserEnableChildWindowDpiMessage
+pub use crate::user32::input::{
+    enable_child_window_dpi_message as NtUserEnableChildWindowDpiMessage,
+    is_child_window_dpi_message_enabled as NtUserIsChildWindowDpiMessageEnabled,
+    AttachThreadInput as NtUserAttachThreadInput, BlockInput as NtUserBlockInput,
+};
+
+mod interactive;
+// @exports NtUserDragObject NtUserRegisterTouchPadCapable NtUserRegisterPrecisionTouchpadWindow
+// @exports NtUserSetAdditionalForegroundBoostProcesses
+pub use interactive::{
+    NtUserDragObject, NtUserRegisterPrecisionTouchpadWindow, NtUserRegisterTouchPadCapable,
+    NtUserSetAdditionalForegroundBoostProcesses,
+};
+pub(crate) use interactive::touchpad_thread;
 
 pub unsafe extern "win64" fn NtUserEnableMouseInPointerForThread() -> BOOL {
     input::enable_mouse_in_pointer_for_thread()
@@ -147,14 +201,110 @@ pub use crate::user32::window::{
     PhysicalToLogicalPointForPerMonitorDPI as NtUserPerMonitorDPIPhysicalToLogicalPoint,
 };
 
+mod verified;
+// @exports NtGdiDestroyPhysicalMonitor NtUserGetAltTabInfo NtUserIsTouchWindow NtUserRegisterTasklist
+// @exports NtUserGetComboBoxInfo NtUserGetListBoxInfo NtUserImpersonateDdeClientWindow
+// @exports NtUserGetGestureConfig NtUserGetGestureInfo NtUserGetKeyboardType
+// @exports NtUserGetPointerDeviceProperties NtUserGetPointerDevices NtUserGetRawPointerDeviceData
+// @exports NtUserGetTouchInputInfo NtUserInjectTouchInput NtUserLockSetForegroundWindow
+// @exports NtUserRegisterPointerDeviceNotifications NtUserRegisterTouchHitTestingWindow
+// @exports NtUserSetGestureConfig NtUserUnloadKeyboardLayout NtUserGetGuiResources
+// @exports NtUserCalcMenuBar NtUserChangeWindowMessageFilter NtUserChangeWindowMessageFilterEx
+// @exports NtUserDrawCaption NtUserEnableNonClientDpiScaling NtUserGetAutoRotationState
+// @exports NtUserGetDisplayAutoRotationPreferences NtUserLockWorkStation NtUserRegisterServicesProcess
+// @exports NtUserSetDisplayAutoRotationPreferences NtUserSetDoubleClickTime NtUserShutdownBlockReasonQuery
+// @exports NtUserSwapMouseButton NtUserUserHandleGrantAccess NtUserDeregisterShellHookWindow
+// @exports NtUserDrawAnimatedRects NtUserLogicalToPhysicalPoint NtUserPaintDesktop
+// @exports NtUserPhysicalToLogicalPoint NtUserRegisterShellHookWindow NtUserSetWindowCompositionAttribute
+// @exports NtUserSetWindowDisplayAffinity NtUserUpdateWindow NtUserWindowFromPhysicalPoint
+pub use verified::*;
+
 // The ninth and tenth Win64 parameters occupy two eight-byte stack slots.
 crate::win64_bridge!(fn NtUserDeferWindowPosAndBand(
     HANDLE, HWND, HWND, i32, i32, i32, i32, u32, u32, u32
 ) -> HANDLE);
 
+// MIX and fill flags occupy separate Win64 stack slots, even though
+// Darwin would pack both 32-bit values into a single eight-byte slot.
+crate::win64_bridge!(fn NtGdiEngStrokeAndFillPath(
+    *mut u8, *const u8, *const u8, *const u8, *const u8,
+    *const u8, *const u8, *const u8, u32, u32
+) -> BOOL);
+
 crate::win64_bridge!(fn NtGdiArcInternal(
     u32, usize, i32, i32, i32, i32, i32, i32, i32, i32
 ) -> BOOL);
+
+pub(crate) mod kmt;
+// @exports NtGdiDdDDIChangeVideoMemoryReservation NtGdiDdDDICheckSharedResourceAccess
+// @exports NtGdiDdDDIConfigureSharedResource NtGdiDdDDICreateAllocation
+// @exports NtGdiDdDDICreateAllocation2 NtGdiDdDDICreateContext NtGdiDdDDICreateContextVirtual
+// @exports NtGdiDdDDICreateDevice NtGdiDdDDICreatePagingQueue
+// @exports NtGdiDdDDICreateSynchronizationObject NtGdiDdDDICreateSynchronizationObject2
+// @exports NtGdiDdDDIDestroyAllocation NtGdiDdDDIDestroyAllocation2 NtGdiDdDDIDestroyContext
+// @exports NtGdiDdDDIDestroyDevice NtGdiDdDDIDestroyPagingQueue
+// @exports NtGdiDdDDIDestroySynchronizationObject NtGdiDdDDIEscape NtGdiDdDDIEvict
+// @exports NtGdiDdDDIGetAllocationPriority NtGdiDdDDIGetContextInProcessSchedulingPriority
+// @exports NtGdiDdDDIGetContextSchedulingPriority NtGdiDdDDIGetDeviceState
+// @exports NtGdiDdDDIGetDisplayModeList NtGdiDdDDIGetMultisampleMethodList
+// @exports NtGdiDdDDIGetProcessDeviceRemovalSupport NtGdiDdDDIGetProcessSchedulingPriorityClass
+// @exports NtGdiDdDDIGetRuntimeData NtGdiDdDDIGetSharedPrimaryHandle
+// @exports NtGdiDdDDIGetSharedResourceAdapterLuid NtGdiDdDDILock NtGdiDdDDILock2
+// @exports NtGdiDdDDIMakeResident NtGdiDdDDIMarkDeviceAsError NtGdiDdDDIOfferAllocations
+// @exports NtGdiDdDDIOpenKeyedMutexFromNtHandle NtGdiDdDDIOpenNtHandleFromName
+// @exports NtGdiDdDDIOpenResource NtGdiDdDDIOpenResource2 NtGdiDdDDIOpenResourceFromNtHandle
+// @exports NtGdiDdDDIOpenSyncObjectFromNtHandle NtGdiDdDDIOpenSyncObjectFromNtHandle2
+// @exports NtGdiDdDDIOpenSyncObjectNtHandleFromName NtGdiDdDDIOpenSynchronizationObject
+// @exports NtGdiDdDDIPresent NtGdiDdDDIQueryAllocationResidency NtGdiDdDDIQueryResourceInfo
+// @exports NtGdiDdDDIQueryResourceInfoFromNtHandle NtGdiDdDDIQueryStatistics
+// @exports NtGdiDdDDIQueryVidPnExclusiveOwnership NtGdiDdDDIQueryVideoMemoryInfo
+// @exports NtGdiDdDDIReclaimAllocations NtGdiDdDDIReclaimAllocations2
+// @exports NtGdiDdDDIReleaseProcessVidPnSourceOwners NtGdiDdDDIRender
+// @exports NtGdiDdDDISetAllocationPriority NtGdiDdDDISetContextInProcessSchedulingPriority
+// @exports NtGdiDdDDISetContextSchedulingPriority NtGdiDdDDISetDisplayMode
+// @exports NtGdiDdDDISetGammaRamp NtGdiDdDDISetProcessSchedulingPriorityClass
+// @exports NtGdiDdDDISetQueuedLimit NtGdiDdDDISetVidPnSourceOwner NtGdiDdDDIShareObjects
+// @exports NtGdiDdDDISignalSynchronizationObject NtGdiDdDDISignalSynchronizationObjectFromCpu
+// @exports NtGdiDdDDISignalSynchronizationObjectFromGpu
+// @exports NtGdiDdDDISignalSynchronizationObjectFromGpu2 NtGdiDdDDIUnlock NtGdiDdDDIUnlock2
+// @exports NtGdiDdDDIWaitForIdle NtGdiDdDDIWaitForSynchronizationObject
+// @exports NtGdiDdDDIWaitForSynchronizationObjectFromCpu
+// @exports NtGdiDdDDIWaitForSynchronizationObjectFromGpu NtGdiDdDDIWaitForVerticalBlankEvent
+// @exports NtGdiDdDDIWaitForVerticalBlankEvent2
+pub use kmt::{
+    NtGdiDdDDIChangeVideoMemoryReservation, NtGdiDdDDICheckSharedResourceAccess,
+    NtGdiDdDDIConfigureSharedResource, NtGdiDdDDICreateAllocation, NtGdiDdDDICreateAllocation2,
+    NtGdiDdDDICreateContext, NtGdiDdDDICreateContextVirtual, NtGdiDdDDICreateDevice,
+    NtGdiDdDDICreatePagingQueue, NtGdiDdDDICreateSynchronizationObject,
+    NtGdiDdDDICreateSynchronizationObject2, NtGdiDdDDIDestroyAllocation,
+    NtGdiDdDDIDestroyAllocation2, NtGdiDdDDIDestroyContext, NtGdiDdDDIDestroyDevice,
+    NtGdiDdDDIDestroyPagingQueue, NtGdiDdDDIDestroySynchronizationObject, NtGdiDdDDIEscape,
+    NtGdiDdDDIEvict, NtGdiDdDDIGetAllocationPriority,
+    NtGdiDdDDIGetContextInProcessSchedulingPriority, NtGdiDdDDIGetContextSchedulingPriority,
+    NtGdiDdDDIGetDeviceState, NtGdiDdDDIGetDisplayModeList, NtGdiDdDDIGetMultisampleMethodList,
+    NtGdiDdDDIGetProcessDeviceRemovalSupport, NtGdiDdDDIGetProcessSchedulingPriorityClass,
+    NtGdiDdDDIGetRuntimeData, NtGdiDdDDIGetSharedPrimaryHandle,
+    NtGdiDdDDIGetSharedResourceAdapterLuid, NtGdiDdDDILock, NtGdiDdDDILock2,
+    NtGdiDdDDIMakeResident, NtGdiDdDDIMarkDeviceAsError, NtGdiDdDDIOfferAllocations,
+    NtGdiDdDDIOpenKeyedMutexFromNtHandle, NtGdiDdDDIOpenNtHandleFromName, NtGdiDdDDIOpenResource,
+    NtGdiDdDDIOpenResource2, NtGdiDdDDIOpenResourceFromNtHandle,
+    NtGdiDdDDIOpenSyncObjectFromNtHandle, NtGdiDdDDIOpenSyncObjectFromNtHandle2,
+    NtGdiDdDDIOpenSyncObjectNtHandleFromName, NtGdiDdDDIOpenSynchronizationObject,
+    NtGdiDdDDIPresent, NtGdiDdDDIQueryAllocationResidency, NtGdiDdDDIQueryResourceInfo,
+    NtGdiDdDDIQueryResourceInfoFromNtHandle, NtGdiDdDDIQueryStatistics,
+    NtGdiDdDDIQueryVidPnExclusiveOwnership, NtGdiDdDDIQueryVideoMemoryInfo,
+    NtGdiDdDDIReclaimAllocations, NtGdiDdDDIReclaimAllocations2,
+    NtGdiDdDDIReleaseProcessVidPnSourceOwners, NtGdiDdDDIRender, NtGdiDdDDISetAllocationPriority,
+    NtGdiDdDDISetContextInProcessSchedulingPriority, NtGdiDdDDISetContextSchedulingPriority,
+    NtGdiDdDDISetDisplayMode, NtGdiDdDDISetGammaRamp, NtGdiDdDDISetProcessSchedulingPriorityClass,
+    NtGdiDdDDISetQueuedLimit, NtGdiDdDDISetVidPnSourceOwner, NtGdiDdDDIShareObjects,
+    NtGdiDdDDISignalSynchronizationObject, NtGdiDdDDISignalSynchronizationObjectFromCpu,
+    NtGdiDdDDISignalSynchronizationObjectFromGpu, NtGdiDdDDISignalSynchronizationObjectFromGpu2,
+    NtGdiDdDDIUnlock, NtGdiDdDDIUnlock2, NtGdiDdDDIWaitForIdle,
+    NtGdiDdDDIWaitForSynchronizationObject, NtGdiDdDDIWaitForSynchronizationObjectFromCpu,
+    NtGdiDdDDIWaitForSynchronizationObjectFromGpu, NtGdiDdDDIWaitForVerticalBlankEvent,
+    NtGdiDdDDIWaitForVerticalBlankEvent2,
+};
 
 mod keyed_mutex;
 // @exports NtGdiDdDDICreateKeyedMutex NtGdiDdDDICreateKeyedMutex2 NtGdiDdDDIDestroyKeyedMutex
@@ -223,6 +373,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "NtGdiCreateDIBitmapInternal", ptr: crate::Ptr(crate::bridge_entry!(NtGdiCreateDIBitmapInternal)) },
     crate::Export { name: "NtGdiSetDIBitsToDeviceInternal", ptr: crate::Ptr(crate::bridge_entry!(NtGdiSetDIBitsToDeviceInternal)) },
     crate::Export { name: "NtGdiStretchDIBitsInternal", ptr: crate::Ptr(crate::bridge_entry!(NtGdiStretchDIBitsInternal)) },
+    crate::Export { name: "NtGdiEngStrokeAndFillPath", ptr: crate::Ptr(crate::bridge_entry!(NtGdiEngStrokeAndFillPath)) },
     crate::Export { name: "NtGdiArcInternal", ptr: crate::Ptr(crate::bridge_entry!(NtGdiArcInternal)) },
     crate::Export { name: "NtUserDeferWindowPosAndBand", ptr: crate::Ptr(crate::bridge_entry!(NtUserDeferWindowPosAndBand)) },
     crate::Export { name: "NtGdiBitBlt", ptr: crate::Ptr(crate::bridge_entry!(NtGdiBitBlt)) },
@@ -779,11 +930,7 @@ pub unsafe extern "win64" fn NtUserSetLayeredWindowAttributes(
 }
 
 pub unsafe extern "win64" fn NtUserSetParent(hwnd: HWND, parent: HWND) -> HWND {
-    let prev = window::GetParent(hwnd);
-    if let Some(w) = window::get(hwnd as usize) {
-        w.data().parent = parent as usize;
-    }
-    prev
+    window::set_parent(hwnd, parent)
 }
 
 pub unsafe extern "win64" fn NtUserGetAncestor(hwnd: HWND, flags: u32) -> HWND {
@@ -1022,12 +1169,12 @@ pub unsafe extern "win64" fn NtUserDrawIconEx(
 pub unsafe extern "win64" fn NtUserGetIconInfo(
     icon: usize,
     info: *mut ICONINFO,
-    _module: *mut UnicodeString,
-    _res_name: *mut UnicodeString,
+    module: *mut UnicodeString,
+    res_name: *mut UnicodeString,
     _bpp: *mut u32,
     _unk: i32,
 ) -> BOOL {
-    cursor::GetIconInfo(icon, info)
+    icons::info(icon, info, module, res_name)
 }
 
 pub unsafe extern "win64" fn NtUserGetForegroundWindow() -> HWND {
@@ -1613,11 +1760,11 @@ pub unsafe extern "win64" fn NtUserGetObjectInformation(
 }
 
 pub unsafe extern "win64" fn NtUserWaitForInputIdle(
-    _process: HANDLE,
-    _timeout: u32,
-    _wow: BOOL,
+    process: HANDLE,
+    timeout: u32,
+    wow: BOOL,
 ) -> u32 {
-    0
+    message::wait_for_input_idle(process, timeout, wow)
 }
 
 // ===========================================================================
@@ -1665,7 +1812,7 @@ unsafe fn store_rect(address: usize, rect: RECT) -> usize {
 
 pub unsafe extern "win64" fn NtUserCallOneParam(arg: usize, code: u32) -> usize {
     match code {
-        NTUSER_CALL_ONE_PARAM_CREATE_CURSOR_ICON => 0,
+        NTUSER_CALL_ONE_PARAM_CREATE_CURSOR_ICON => icons::reserve(arg as BOOL != FALSE),
         NTUSER_CALL_ONE_PARAM_ENABLE_DC => {
             // Wine set_dce_flags(DCHF_ENABLEDC) returns the previous disabled
             // bit. Our DCs stay enabled across ReleaseDC, even when clipped.
@@ -1757,6 +1904,19 @@ pub unsafe extern "win64" fn NtUserCallHwnd(hwnd: HWND, code: u32) -> usize {
 }
 
 pub unsafe extern "win64" fn NtUserCallHwndParam(hwnd: HWND, param: usize, code: u32) -> usize {
+    if param as i32 == -24 { // GCLP_WNDPROC
+        let ansi = matches!(code, NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_A | NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_PTR_A);
+        let wide = matches!(code, NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_W | NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_PTR_W);
+        if ansi || wide {
+            if let Some(proc) = classes::class_proc_for_window(hwnd, ansi) {
+                return if matches!(code, NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_A | NTUSER_CALL_HWND_PARAM_GET_CLASS_LONG_W) {
+                    proc as u32 as usize
+                } else {
+                    proc
+                };
+            }
+        }
+    }
     match code {
         NTUSER_CALL_HWND_PARAM_CLIENT_TO_SCREEN | NTUSER_CALL_HWND_PARAM_SCREEN_TO_CLIENT => {
             if !valid_param::<POINT>(param, true) {
@@ -1992,10 +2152,10 @@ pub unsafe extern "win64" fn NtGdiGetFontFileData(
 
 pub unsafe extern "win64" fn NtGdiGetGlyphOutline(
     hdc: usize, code: u32, format: u32, metrics: *mut u8, size: u32, buffer: *mut u8,
-    matrix: *const i32, _ignore_rotation: BOOL,
+    matrix: *const i32, ignore_rotation: BOOL,
 ) -> u32 {
     // As in win32u/font.c, pass the low WORD of both Unicode and glyph IDs.
-    gdi32::GetGlyphOutlineW(hdc, code & 0xffff, format, metrics, size, buffer, matrix)
+    gdi32::glyph_outline_w(hdc, code & 0xffff, format, metrics, size, buffer, matrix, ignore_rotation != FALSE)
 }
 
 pub unsafe extern "win64" fn NtGdiEnumFonts(
@@ -2738,8 +2898,38 @@ pub unsafe extern "win64" fn NtGdiSetDeviceGammaRamp(hdc: usize, ptr: *const u16
 // @exports NtGdiFlush
 pub use crate::misc::gdi32::GdiFlush as NtGdiFlush;
 
-pub unsafe extern "win64" fn NtGdiCancelDC(_hdc: usize) -> BOOL {
-    TRUE
+// Wine 12.0-rc2 dlls/win32u/{printdrv,driver,emfdrv}.c and include/ntgdi.h.
+// The syscall layer and GDI32 must see the same EMF recorder, active job,
+// page and cancellation state. Only the guest's virtual spooler is used.
+// @exports NtGdiAbortDoc NtGdiEndDoc NtGdiEndPage NtGdiStartPage
+// @exports NtGdiDrawStream NtGdiGetSpoolMessage NtGdiInitSpool NtGdiSetMagicColors NtGdiUpdateColors
+pub use crate::misc::gdi32::{
+    AbortDoc as NtGdiAbortDoc, EndDoc as NtGdiEndDoc, EndPage as NtGdiEndPage,
+    GdiDrawStream as NtGdiDrawStream, GdiGetSpoolMessage as NtGdiGetSpoolMessage,
+    GdiInitSpool as NtGdiInitSpool, SetMagicColors as NtGdiSetMagicColors, UpdateColors as NtGdiUpdateColors,
+    StartPage as NtGdiStartPage,
+};
+
+pub unsafe extern "win64" fn NtGdiStartDoc(
+    hdc: usize, doc: *const u8, _banding: *mut BOOL, _job: i32,
+) -> i32 {
+    // Wine passes DOCINFOW to the DC driver and leaves banding untouched.
+    gdi32::StartDocW(hdc, doc)
+}
+
+pub unsafe extern "win64" fn NtGdiExtEscape(
+    hdc: usize, driver: LPCWSTR, _driver_id: i32, escape: i32,
+    input_size: i32, input: *const u8, output_size: i32, output: *mut u8,
+) -> i32 {
+    gdi32::NamedEscape(hdc, driver, escape, input_size, input, output_size, output)
+}
+
+pub unsafe extern "win64" fn NtGdiCreateMetafileDC(reference: usize) -> usize {
+    gdi32::CreateEnhMetaFileW(reference, std::ptr::null(), std::ptr::null(), std::ptr::null())
+}
+
+pub unsafe extern "win64" fn NtGdiCancelDC(hdc: usize) -> BOOL {
+    gdi32::CancelDC(hdc)
 }
 
 pub unsafe extern "win64" fn NtGdiSwapBuffers(hdc: usize) -> BOOL {
@@ -2843,6 +3033,7 @@ mod tests {
     use super::*;
 
     mod syscall;
+    mod verified;
 
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;

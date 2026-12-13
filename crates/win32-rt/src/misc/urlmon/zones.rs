@@ -143,30 +143,45 @@ pub(super) fn dword(root: HANDLE, key: &str, name: &str) -> Result<Option<u32>, 
 }
 
 fn text(key: &str, name: &str) -> Option<String> {
+    [HKCU, HKLM].into_iter().find_map(|root| registry_text(root, key, name).ok().flatten())
+}
+
+pub(super) fn registry_text(root: HANDLE, key: &str, name: &str) -> Result<Option<String>, HRESULT> {
     let key = strings::to_wide_z(key);
     let name = strings::to_wide_z(name);
-    for root in [HKCU, HKLM] {
-        let mut raw = [0u16; 260];
-        let mut bytes = std::mem::size_of_val(&raw) as u32;
-        let status = unsafe {
-            crate::advapi32::RegGetValueW(
-                root,
-                key.as_ptr(),
-                name.as_ptr(),
-                2,
-                null_mut(),
-                raw.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        };
-        if status == 0 && bytes.is_multiple_of(2) && bytes <= 520 {
+    let mut raw = [0u16; 260];
+    let mut bytes = std::mem::size_of_val(&raw) as u32;
+    let status = unsafe {
+        crate::advapi32::RegGetValueW(
+            root, key.as_ptr(), name.as_ptr(), 2, null_mut(), raw.as_mut_ptr().cast(), &mut bytes,
+        )
+    };
+    match status {
+        0 if bytes.is_multiple_of(2) && bytes <= 520 => {
             let data = &raw[..bytes as usize / 2];
-            return Some(String::from_utf16_lossy(
-                data.strip_suffix(&[0]).unwrap_or(data),
-            ));
+            let data = data.strip_suffix(&[0]).unwrap_or(data);
+            if data.contains(&0) {
+                return Err(E_FAIL);
+            }
+            String::from_utf16(data).map(Some).map_err(|_| E_FAIL)
+        }
+        err::ERROR_FILE_NOT_FOUND | err::ERROR_PATH_NOT_FOUND => Ok(None),
+        _ => Err(E_FAIL),
+    }
+}
+
+pub(super) fn low_rights(zone: u32) -> bool {
+    let key = format!(r"{ZONES}\{zone}");
+    for root in [HKCU, HKLM] {
+        match dword(root, &key, "2500") {
+            Ok(Some(value)) => return value & 0xf == 0,
+            Ok(None) => {}
+            Err(_) => return false,
         }
     }
-    None
+    // In an unconfigured guest, retain the protected URL classification
+    // for the Internet and Restricted Sites zones only.
+    matches!(zone, URLZONE_INTERNET | 4)
 }
 
 pub(super) fn action_policy(zone: u32, action: u32, hive: u32) -> Result<u32, HRESULT> {

@@ -726,6 +726,8 @@ pub(in crate::misc) use short::getcat as short_getcat;
 pub(in crate::misc) use wide::getcat as wide_getcat;
 
 pub(in crate::misc) mod early;
+pub(in crate::misc) mod vc6;
+pub(in crate::misc) mod legacy_float;
 numeric::numeric_factory!(ID_NUM_PUT_D, ID_NUM_PUT_W, ID_NUM_PUT_G);
 
 pub(super) fn register_static_vtables() {
@@ -796,9 +798,9 @@ pub(super) unsafe fn insert_version(
 // Only VC8's ostreambuf_iterator includes a leading iterator container
 // pointer. It remains opaque even if an override does not initialize it.
 #[repr(C)]
-struct EarlyIterator {
+pub(super) struct EarlyIterator {
     container: std::mem::MaybeUninit<usize>,
-    body: OutputIterator,
+    pub(super) body: OutputIterator,
 }
 
 impl EarlyIterator {
@@ -809,7 +811,7 @@ impl EarlyIterator {
         }
     }
 
-    fn address(&mut self, version: u32) -> *mut OutputIterator {
+    pub(super) fn address(&mut self, version: u32) -> *mut OutputIterator {
         if version == 80 {
             (self as *mut Self).cast()
         } else {
@@ -817,7 +819,7 @@ impl EarlyIterator {
         }
     }
 
-    unsafe fn load(src: *const OutputIterator, version: u32) -> Self {
+    pub(super) unsafe fn load(src: *const OutputIterator, version: u32) -> Self {
         if version == 80 {
             src.cast::<Self>().read_unaligned()
         } else {
@@ -828,7 +830,7 @@ impl EarlyIterator {
         }
     }
 
-    unsafe fn store(self, result: *mut OutputIterator, version: u32) {
+    pub(super) unsafe fn store(self, result: *mut OutputIterator, version: u32) {
         if version == 80 {
             result.cast::<Self>().write_unaligned(self);
         } else {

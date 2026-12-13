@@ -161,6 +161,7 @@ impl Properties {
 
 pub(super) fn public(entry: &RegisteredCert) -> bool {
     entry.key_prov_info.is_none()
+        && entry.provider.is_none()
         && entry.private_key_pkcs8.is_none()
         && entry.properties.local.is_empty()
         && entry.peer_verify.is_none()
@@ -239,6 +240,7 @@ fn add(
             owned_store: 0,
             properties,
             key_prov_info: None,
+            provider: None,
             private_key_pkcs8: None,
         },
     );

@@ -1278,7 +1278,7 @@ pub(in crate::misc) enum Input {
     Resource(Object, usize, bool),
 }
 
-enum Source {
+pub(super) enum Source {
     Memory(usize, usize),
     File(String, HRESULT, Option<Vec<u8>>),
     Resource(Vec<u8>, bool),
@@ -1337,6 +1337,22 @@ fn bitmap_resource(dib: Vec<u8>) -> Result<Vec<u8>> {
 }
 
 impl Source {
+    // Shader processors consume the original RCDATA bytes. A memory
+    // snapshot keeps temporary caller buffers alive through deferred work.
+    pub(super) unsafe fn shader(api: Api, input: Input) -> Result<Self> {
+        match input {
+            Input::Resource(module, name, wide) => {
+                if name == 0 { return Err(D3DXERR_INVALIDDATA); }
+                Self::resource(module, name, wide, false, false)
+            }
+            Input::Memory(ptr, len) => {
+                let bytes = input_bytes(ptr as usize, len)?;
+                Ok(Self::Resource(bytes.to_vec(), false))
+            }
+            other => Self::new(api, other),
+        }
+    }
+
     unsafe fn resource(
         module: Object,
         name: usize,
@@ -1396,7 +1412,7 @@ impl Source {
         }
     }
 
-    fn load(&mut self) -> Result<()> {
+    pub(super) fn load(&mut self) -> Result<()> {
         match self {
             // Every Load retries the file. A failed reload leaves the
             // previous successful Decompress data intact.
@@ -1407,7 +1423,7 @@ impl Source {
         Ok(())
     }
 
-    fn data(&self) -> Result<(usize, usize)> {
+    pub(super) fn data(&self) -> Result<(usize, usize)> {
         match self {
             Self::Memory(ptr, size) => Ok((*ptr, *size)),
             Self::File(_, _, Some(bytes)) | Self::Resource(bytes, true) => {
@@ -1440,6 +1456,7 @@ impl Drop for Processor {
 enum Native {
     Loader(Arc<Mutex<Source>>),
     Processor(Arc<Processor>),
+    Shader(Arc<super::shader::Processor>),
     Info(Api, usize),
 }
 
@@ -1453,11 +1470,15 @@ fn interfaces() -> &'static Mutex<HashMap<usize, Interface>> {
     TABLE.get_or_init(Mutex::default)
 }
 
+pub(super) fn register_shader(processor: super::shader::Processor) -> Object {
+    register(Native::Shader(Arc::new(processor)))
+}
+
 fn register(state: Native) -> Object {
     static PROCESSOR: OnceLock<[usize; 3]> = OnceLock::new();
     static LOADER: OnceLock<[usize; 3]> = OnceLock::new();
     let table = match state {
-        Native::Processor(_) | Native::Info(..) => register_vtable_once(&PROCESSOR, || {
+        Native::Processor(_) | Native::Shader(_) | Native::Info(..) => register_vtable_once(&PROCESSOR, || {
             [
                 processor_process as *const () as usize,
                 processor_create as *const () as usize,
@@ -1617,6 +1638,7 @@ pub(super) unsafe fn invoke_proc_process(
         Native::Info(api, addr) => {
             return Some(status(inspect(api, data as usize, size, addr as *mut _)))
         }
+        Native::Shader(p) => return Some(p.process(data, size)),
         Native::Processor(p) => p,
     };
     let mut staged = p.prepared.lock().unwrap();
@@ -1635,6 +1657,7 @@ pub(super) unsafe fn invoke_proc_create_device_object(
     let p = match native(processor)? {
         Native::Loader(_) => return None,
         Native::Info(..) => return Some(S_OK), // Metadata was produced by Process.
+        Native::Shader(p) => return Some(p.create(out)),
         Native::Processor(p) => p,
     };
     let image = p.prepared.lock().unwrap().clone();
@@ -1708,7 +1731,7 @@ unsafe fn make_processor(
 // inside AddWorkItem, even when it rejects the submission. Pin both token
 // addresses until it returns so rejection cleanup can never remove an
 // unrelated object that reused the address. No lock crosses the callback.
-unsafe fn submit(
+pub(super) unsafe fn submit(
     source: Source,
     processor: Object,
     pump: Object,

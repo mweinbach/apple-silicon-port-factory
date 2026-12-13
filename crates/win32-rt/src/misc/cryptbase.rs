@@ -906,10 +906,17 @@ pub unsafe extern "win64" fn SystemFunction034(_a: *mut c_void, _b: *mut c_void)
 }
 
 pub unsafe extern "win64" fn SystemFunction035(file: *const u8) -> BOOL {
-    if file.is_null() {
+    if !matches!(
+        crate::kernel32::memory::read_terminated_bytes::<1>(file as usize, 4096),
+        Ok(name) if !name.is_empty()
+    ) {
+        crate::teb::set_last_error(crate::types::err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    TRUE
+    // An ordinary Authenticode result does not establish CSP trust.
+    log::warn!("SystemFunction035: no CSP file-signature policy, refusing verification");
+    crate::teb::set_last_error(crate::types::err::ERROR_CALL_NOT_IMPLEMENTED);
+    FALSE
 }
 
 /// `RtlGenRandom` (`SystemFunction036`): cryptographically secure random bytes.
@@ -1114,6 +1121,33 @@ mod tests {
             let key_u = Ustring { length: 7, maximum_length: 7, buffer: dummy_key.as_mut_ptr() };
             let mut out_u = Ustring { length: 0, maximum_length: 16, buffer: dummy_out.as_mut_ptr() };
             assert_eq!(SystemFunction004(&inp_u, &key_u, &mut out_u), STATUS_BUFFER_TOO_SMALL);
+        }
+    }
+
+    #[test]
+    fn system_function_035_validates_path_and_fails_closed() {
+        unsafe {
+            assert_eq!(SystemFunction035(std::ptr::null()), FALSE);
+            assert_eq!(
+                crate::teb::last_error(),
+                crate::types::err::ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(SystemFunction035(b"\0".as_ptr()), FALSE);
+            assert_eq!(
+                crate::teb::last_error(),
+                crate::types::err::ERROR_INVALID_PARAMETER
+            );
+            let unterminated = [b'a'; 4096];
+            assert_eq!(SystemFunction035(unterminated.as_ptr()), FALSE);
+            assert_eq!(
+                crate::teb::last_error(),
+                crate::types::err::ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(SystemFunction035(b"unverified.dll\0".as_ptr()), FALSE);
+            assert_eq!(
+                crate::teb::last_error(),
+                crate::types::err::ERROR_CALL_NOT_IMPLEMENTED
+            );
         }
     }
 }

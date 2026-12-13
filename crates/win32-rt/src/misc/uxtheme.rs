@@ -5,6 +5,10 @@ use crate::types::*;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+mod immersive;
+pub use immersive::{GetImmersiveColorFromColorSetEx, GetImmersiveUserColorSetPreference};
+// @exports GetImmersiveColorFromColorSetEx GetImmersiveUserColorSetPreference
+mod services;
 mod visual;
 pub use visual::{
     CloseThemeData, DrawThemeBackground, DrawThemeBackgroundEx, DrawThemeEdge, DrawThemeIcon, DrawThemeText,
@@ -12,7 +16,7 @@ pub use visual::{
     GetThemeBackgroundExtent, GetThemeBackgroundRegion, GetThemeBitmap, GetThemeBool, GetThemeColor,
     GetThemeDocumentationProperty, GetThemeEnumValue, GetThemeFilename, GetThemeFont, GetThemeInt,
     GetThemeIntList, GetThemeMargins, GetThemeMetric, GetThemePartSize, GetThemePosition,
-    GetThemePropertyOrigin, GetThemeRect, GetThemeString, GetThemeSysInt, GetThemeSysString,
+    GetThemePropertyOrigin, GetThemeRect, GetThemeStream, GetThemeString, GetThemeSysInt, GetThemeSysString,
     GetThemeTextExtent, GetThemeTextMetrics, GetThemeTransitionDuration, HitTestThemeBackground, IsAppThemed,
     IsCompositionActive, IsThemeActive, IsThemeBackgroundPartiallyTransparent, IsThemePartDefined,
     OpenThemeData, OpenThemeDataEx, OpenThemeDataForDpi,
@@ -21,7 +25,7 @@ pub use visual::{
 // @exports OpenThemeData OpenThemeDataEx OpenThemeDataForDpi CloseThemeData IsThemePartDefined
 // @exports GetThemeDocumentationProperty GetThemeSysInt GetThemeSysString GetThemeColor GetThemeBool
 // @exports GetThemeEnumValue GetThemeInt GetThemeIntList GetThemeTransitionDuration GetThemePropertyOrigin
-// @exports GetThemeRect GetThemeMargins GetThemeMetric GetThemePosition GetThemeFont GetThemeFilename GetThemeString
+// @exports GetThemeRect GetThemeMargins GetThemeMetric GetThemePosition GetThemeFont GetThemeFilename GetThemeString GetThemeStream
 // @exports DrawThemeBackground DrawThemeBackgroundEx GetThemeBackgroundContentRect GetThemeBackgroundExtent
 // @exports DrawThemeEdge DrawThemeText DrawThemeTextEx DrawThemeIcon GetThemeTextExtent GetThemeTextMetrics
 // @exports GetThemeBitmap HitTestThemeBackground GetThemePartSize GetThemeBackgroundRegion IsThemeBackgroundPartiallyTransparent
@@ -42,6 +46,7 @@ pub use buffered::{
 // These Wine noname slots do not publish the debug-symbol spellings.
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#1", ptr: crate::Ptr(services::QueryThemeServices as *const ()) },
     crate::Export { name: "#2", ptr: crate::Ptr(visual::files::OpenThemeFile as *const ()) },
     crate::Export { name: "#3", ptr: crate::Ptr(visual::files::CloseThemeFile as *const ()) },
     crate::Export { name: "#4", ptr: crate::Ptr(visual::files::ApplyTheme as *const ()) },
@@ -49,12 +54,32 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#8", ptr: crate::Ptr(visual::files::EnumThemes as *const ()) },
     crate::Export { name: "#9", ptr: crate::Ptr(visual::files::EnumThemeColors as *const ()) },
     crate::Export { name: "#10", ptr: crate::Ptr(visual::files::EnumThemeSizes as *const ()) },
+    crate::Export { name: "#11", ptr: crate::Ptr(visual::ini::ParseThemeIniFile as *const ()) },
+    crate::Export { name: "#13", ptr: crate::Ptr(visual::preview::DrawNCPreview as *const ()) },
+    crate::Export { name: "#16", ptr: crate::Ptr(visual::files::OpenThemeDataFromFile as *const ()) },
+    crate::Export { name: "#29", ptr: crate::Ptr(visual::files::CheckThemeSignature as *const ()) },
+    crate::Export { name: "#34", ptr: crate::Ptr(services::ThemeHooksInstall as *const ()) },
+    crate::Export { name: "#35", ptr: crate::Ptr(services::ThemeHooksRemove as *const ()) },
+    crate::Export { name: "#43", ptr: crate::Ptr(crate::user32::misc::GetSystemMetrics as *const ()) },
+    crate::Export { name: "#44", ptr: crate::Ptr(crate::user32::misc::SystemParametersInfoA as *const ()) },
+    crate::Export { name: "#45", ptr: crate::Ptr(crate::user32::misc::SystemParametersInfoW as *const ()) },
+    crate::Export { name: "#46", ptr: crate::Ptr(crate::user32::window::AdjustWindowRectEx as *const ()) },
+    crate::Export { name: "#48", ptr: crate::Ptr(visual::ini::GetThemeParseErrorInfo as *const ()) },
+    crate::Export { name: "#49", ptr: crate::Ptr(visual::preview::OpenNcThemeData as *const ()) },
+    crate::Export { name: "#96", ptr: crate::Ptr(immersive::GetImmersiveColorTypeFromName as *const ()) },
+    crate::Export { name: "#100", ptr: crate::Ptr(immersive::GetImmersiveColorNamedTypeByIndex as *const ()) },
+    crate::Export { name: "#104", ptr: crate::Ptr(immersive::RefreshImmersiveColorPolicyState as *const ()) },
     crate::Export { name: "#132", ptr: crate::Ptr(visual::ShouldAppsUseDarkMode as *const ()) },
+    crate::Export { name: "#133", ptr: crate::Ptr(immersive::AllowDarkModeForWindow as *const ()) },
+    crate::Export { name: "#135", ptr: crate::Ptr(immersive::SetPreferredAppMode as *const ()) },
+    crate::Export { name: "#136", ptr: crate::Ptr(immersive::FlushMenuThemes as *const ()) },
+    crate::Export { name: "#137", ptr: crate::Ptr(immersive::IsDarkModeAllowedForWindow as *const ()) },
     crate::Export { name: "#138", ptr: crate::Ptr(visual::ShouldSystemUseDarkMode as *const ()) },
 ];
 // Wine 12 dlls/uxtheme/uxtheme.spec. COMCTL32 owns its own ordinals,
 // including #17, which names an unrelated private theme operation here.
 pub static ORDINALS: &[(u16, &str)] = &[
+    (1, "#1"),
     (2, "#2"),
     (3, "#3"),
     (4, "#4"),
@@ -62,9 +87,30 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (8, "#8"),
     (9, "#9"),
     (10, "#10"),
+    (11, "#11"),
+    (13, "#13"),
+    (16, "#16"),
+    (29, "#29"),
+    (34, "#34"),
+    (35, "#35"),
+    (43, "#43"),
+    (44, "#44"),
+    (45, "#45"),
+    (46, "#46"),
     (47, "DrawThemeBackgroundEx"),
+    (48, "#48"),
+    (49, "#49"),
     (61, "OpenThemeDataEx"),
+    (95, "GetImmersiveColorFromColorSetEx"),
+    (96, "#96"),
+    (98, "GetImmersiveUserColorSetPreference"),
+    (100, "#100"),
+    (104, "#104"),
     (132, "#132"),
+    (133, "#133"),
+    (135, "#135"),
+    (136, "#136"),
+    (137, "#137"),
     (138, "#138"),
 ];
 
@@ -194,12 +240,13 @@ fn nonclient_options() -> &'static Mutex<HashMap<usize, u32>> {
     OPTIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Query the same guest application preference as UXTHEME ordinal 132.
+/// Apply any process override to the guest preference at UXTHEME ordinal 132.
 pub(crate) fn apps_use_dark_mode() -> bool {
-    unsafe { visual::ShouldAppsUseDarkMode() != 0 }
+    immersive::apps_use_dark_mode()
 }
 
 pub(crate) fn nonclient_flags(hwnd: HWND) -> u32 {
+    if !crate::user32::misc::theme_hooks_active() { return 0; }
     nonclient_options().lock().unwrap_or_else(|e| e.into_inner())
         .get(&(hwnd as usize)).copied().unwrap_or(0)
 }
@@ -1787,6 +1834,8 @@ fn master_wndproc_va() -> usize {
 /// `user32::window::free_window` as well as after `WM_NCDESTROY`).
 pub(crate) fn forget_window_subclasses(hwnd: usize) {
     buffered::animation::forget_window(hwnd);
+    immersive::forget_window(hwnd);
+    crate::misc::dwmapi::forget_window(hwnd);
     nonclient_options().lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd);
     if let Some(names) = theme_names().lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd) {
         for value in names {

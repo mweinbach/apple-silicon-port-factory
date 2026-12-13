@@ -30,16 +30,11 @@ impl Location {
             Err(ERROR_UNKNOWN_PATCH) => {
                 let mut key = null_mut();
                 status(unsafe {
-                    RegCreateKeyExW(
+                    registry_create_inheriting(
                         self.root as HANDLE,
                         to_wide_z(&format!(r"{}\SourceList", self.name)).as_ptr(),
-                        0,
-                        null_mut(),
-                        0,
                         0x2001f,
-                        null_mut(),
                         &mut key,
-                        null_mut(),
                     )
                 })?;
                 Ok(Key(key))

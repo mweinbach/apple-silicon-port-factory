@@ -21,7 +21,10 @@ use crate::misc::combase::bitmap::{bitmap_free, bitmap_marshal, bitmap_size, bit
 use crate::misc::combase::interface::{validate_release, Incoming, Outgoing, WDTP_BYTES};
 use crate::misc::combase::malloc;
 use crate::misc::coml2::IID_IStorage;
-use crate::misc::gdi32::{metafile_bits, DeleteMetaFile, SetMetaFileBitsEx};
+use crate::misc::gdi32::{
+    enhanced_metafile_bits, metafile_bits, validated_emf_len, DeleteEnhMetaFile, DeleteMetaFile,
+    SetEnhMetaFileBits, SetMetaFileBitsEx,
+};
 use crate::misc::oleaut32::marshal::{
     buffer_limit, check, WireResult, BAD_STUB, CANNOT_SUPPORT, INVALID_BOUND, LIMIT, OUT_OF_MEMORY,
 };
@@ -613,24 +616,37 @@ pub(in crate::misc) unsafe fn free_metafile_pict(value: usize) -> WireResult<()>
     Ok(())
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum MetafileKind {
+    Classic,
+    Picture,
+    Enhanced,
+}
+
 // A picture prefixes its nested HMETAFILE with its own two-word header,
 // three signed dimensions and the user-marshaled pointer prefix. Capture
 // all fields and the immutable GDI snapshot before touching the buffer.
-unsafe fn encode_metafile<const PICT: bool>(
+unsafe fn encode_metafile(
+    kind: MetafileKind,
     flags: u32,
     dst: Option<(*mut u8, usize)>,
     value: usize,
 ) -> WireResult<usize> {
-    let (metrics, file) = if PICT && value != 0 {
+    let (metrics, file) = if kind == MetafileKind::Picture && value != 0 {
         let (metrics, file) = read_metafile_pict(value)?;
         (Some(metrics), file)
     } else {
         (None, value)
     };
-    let bits = if file == 0 {
+    let (classic, enhanced);
+    let bits: Option<&[u8]> = if file == 0 {
         None
+    } else if kind == MetafileKind::Enhanced {
+        enhanced = enhanced_metafile_bits(file).ok_or(BAD_STUB)?;
+        Some(&enhanced)
     } else {
-        Some(metafile_bits(file).ok_or(BAD_STUB)?)
+        classic = metafile_bits(file).ok_or(BAD_STUB)?;
+        Some(&classic)
     };
     let borrowed = flags as u16 == MSHCTX_INPROC;
     let bytes = if borrowed {
@@ -669,23 +685,26 @@ unsafe fn encode_metafile<const PICT: bool>(
     Ok(bytes)
 }
 
-pub(crate) unsafe fn metafile_size<const PICT: bool>(
+pub(crate) unsafe fn metafile_size(
+    kind: MetafileKind,
     flags: u32,
     value: usize,
 ) -> WireResult<usize> {
-    encode_metafile::<PICT>(flags, None, value)
+    encode_metafile(kind, flags, None, value)
 }
 
-pub(crate) unsafe fn metafile_marshal<const PICT: bool>(
+pub(crate) unsafe fn metafile_marshal(
+    kind: MetafileKind,
     flags: u32,
     buffer: *mut u8,
     limit: usize,
     value: usize,
 ) -> WireResult<usize> {
-    encode_metafile::<PICT>(flags, Some((buffer, limit)), value)
+    encode_metafile(kind, flags, Some((buffer, limit)), value)
 }
 
-pub(crate) unsafe fn metafile_wire_size<const PICT: bool>(
+pub(crate) unsafe fn metafile_wire_size(
+    kind: MetafileKind,
     flags: u32,
     buffer: *const u8,
     limit: usize,
@@ -698,7 +717,7 @@ pub(crate) unsafe fn metafile_wire_size<const PICT: bool>(
         }
         bounded(buffer, 12, limit, false)?;
         let handle = buffer.add(4).cast::<usize>().read_unaligned();
-        return metafile_size::<PICT>(flags, handle);
+        return metafile_size(kind, flags, handle);
     }
     if tag != WDT_REMOTE_CALL {
         return Err(INVALID_TAG);
@@ -706,7 +725,7 @@ pub(crate) unsafe fn metafile_wire_size<const PICT: bool>(
     if id == 0 {
         return Ok(8);
     }
-    let offset = if PICT {
+    let offset = if kind == MetafileKind::Picture {
         bounded(buffer, 32, limit, false)?;
         let [prefix, nested_tag, nested_id] = buffer.add(20).cast::<[u32; 3]>().read_unaligned();
         if prefix != USER_TAG || nested_tag != WDT_REMOTE_CALL {
@@ -728,7 +747,11 @@ pub(crate) unsafe fn metafile_wire_size<const PICT: bool>(
     let total = offset + 16 + len;
     bounded(buffer, total, limit, false)?;
     let bits = std::slice::from_raw_parts(buffer.add(offset + 16), len);
-    if !bits.starts_with(&[1, 0, 9, 0, 0, 3])
+    if kind == MetafileKind::Enhanced {
+        if validated_emf_len(bits).ok() != Some(len) {
+            return Err(BAD_STUB);
+        }
+    } else if !bits.starts_with(&[1, 0, 9, 0, 0, 3])
         || crate::misc::gdiplus::validated_wmf_len(bits) != Some(len)
     {
         return Err(BAD_STUB);
@@ -736,17 +759,18 @@ pub(crate) unsafe fn metafile_wire_size<const PICT: bool>(
     Ok(total)
 }
 
-pub(crate) unsafe fn metafile_unmarshal<const PICT: bool>(
+pub(crate) unsafe fn metafile_unmarshal(
+    kind: MetafileKind,
     flags: u32,
     buffer: *const u8,
     limit: usize,
 ) -> WireResult<(usize, usize)> {
-    let total = metafile_wire_size::<PICT>(flags, buffer, limit)?;
+    let total = metafile_wire_size(kind, flags, buffer, limit)?;
     let handle = if flags as u16 == MSHCTX_INPROC {
         buffer.add(4).cast::<usize>().read_unaligned()
     } else if total == 8 {
         0
-    } else if PICT {
+    } else if kind == MetafileKind::Picture {
         let metrics = buffer.add(8).cast::<[i32; 3]>().read_unaligned();
         let bits = if total == 32 {
             &[]
@@ -754,19 +778,35 @@ pub(crate) unsafe fn metafile_unmarshal<const PICT: bool>(
             std::slice::from_raw_parts(buffer.add(40), total - 40)
         };
         create_metafile_pict(metrics, bits)?
+    } else if kind == MetafileKind::Enhanced {
+        let file = SetEnhMetaFileBits((total - 16) as u32, buffer.add(16));
+        if file == 0 {
+            return Err(
+                if crate::teb::last_error() == crate::types::err::ERROR_NOT_ENOUGH_MEMORY {
+                    OUT_OF_MEMORY
+                } else {
+                    BAD_STUB
+                },
+            );
+        }
+        file
     } else {
         create_metafile(std::slice::from_raw_parts(buffer.add(16), total - 16))?
     };
     Ok((total, handle))
 }
 
-pub(crate) unsafe fn metafile_free<const PICT: bool>(flags: u32, value: usize) -> WireResult<()> {
+pub(crate) unsafe fn metafile_free(kind: MetafileKind, flags: u32, value: usize) -> WireResult<()> {
     if value == 0 || flags as u16 == MSHCTX_INPROC {
         return Ok(());
     }
-    if PICT {
+    if kind == MetafileKind::Picture {
         free_metafile_pict(value)
-    } else if DeleteMetaFile(value) != 0 {
+    } else if match kind {
+        MetafileKind::Enhanced => DeleteEnhMetaFile(value),
+        _ => DeleteMetaFile(value),
+    } != 0
+    {
         Ok(())
     } else {
         Err(BAD_STUB)
@@ -831,7 +871,10 @@ impl Medium {
     unsafe fn payload_bytes(&self, flags: u32) -> WireResult<usize> {
         if self.release != 0
             && self.value != 0
-            && matches!(self.tymed, TYMED_HGLOBAL | TYMED_GDI | TYMED_MFPICT)
+            && matches!(
+                self.tymed,
+                TYMED_HGLOBAL | TYMED_GDI | TYMED_MFPICT | TYMED_ENHMF
+            )
             && flags as u16 != MSHCTX_INPROC
         {
             return Err(unsupported_medium(
@@ -843,7 +886,8 @@ impl Medium {
             _ if self.value == 0 => Ok(0),
             TYMED_HGLOBAL => global_size(flags, self.value),
             TYMED_GDI => bitmap_size(flags, self.value),
-            TYMED_MFPICT => metafile_size::<true>(flags, self.value),
+            TYMED_MFPICT => metafile_size(MetafileKind::Picture, flags, self.value),
+            TYMED_ENHMF => metafile_size(MetafileKind::Enhanced, flags, self.value),
             TYMED_ISTREAM | TYMED_ISTORAGE => Ok(WDTP_BYTES),
             _ => Err(unsupported_medium(self.tymed, "unsupported handle payload")),
         }
@@ -890,10 +934,11 @@ impl Medium {
     unsafe fn release_handle(&self, flags: u32) -> WireResult<()> {
         match self.tymed {
             _ if self.value == 0 => Ok(()),
-            TYMED_HGLOBAL | TYMED_GDI | TYMED_MFPICT if self.release != 0 => Ok(()),
+            TYMED_HGLOBAL | TYMED_GDI | TYMED_MFPICT | TYMED_ENHMF if self.release != 0 => Ok(()),
             TYMED_HGLOBAL => global_free(flags, self.value),
             TYMED_GDI => bitmap_free(flags, self.value),
-            TYMED_MFPICT => metafile_free::<true>(flags, self.value),
+            TYMED_MFPICT => metafile_free(MetafileKind::Picture, flags, self.value),
+            TYMED_ENHMF => metafile_free(MetafileKind::Enhanced, flags, self.value),
             _ => Err(unsupported_medium(self.tymed, "unsupported handle payload")),
         }
     }
@@ -942,7 +987,12 @@ unsafe fn marshal_medium(
         let used = match src.tymed {
             TYMED_HGLOBAL => global_marshal(flags, content, payload, src.value)?,
             TYMED_GDI => bitmap_marshal(flags, content, payload, src.value)?,
-            TYMED_MFPICT => metafile_marshal::<true>(flags, content, payload, src.value)?,
+            TYMED_MFPICT => {
+                metafile_marshal(MetafileKind::Picture, flags, content, payload, src.value)?
+            }
+            TYMED_ENHMF => {
+                metafile_marshal(MetafileKind::Enhanced, flags, content, payload, src.value)?
+            }
             TYMED_ISTREAM | TYMED_ISTORAGE => WDTP_BYTES,
             _ => return Err(unsupported_medium(src.tymed, "unsupported handle payload")),
         };
@@ -1041,7 +1091,8 @@ unsafe fn unmarshal_medium(
         let (used, value) = match tymed {
             TYMED_HGLOBAL => global_unmarshal(flags, content, remaining)?,
             TYMED_GDI => bitmap_unmarshal(flags, content, remaining)?,
-            TYMED_MFPICT => metafile_unmarshal::<true>(flags, content, remaining)?,
+            TYMED_MFPICT => metafile_unmarshal(MetafileKind::Picture, flags, content, remaining)?,
+            TYMED_ENHMF => metafile_unmarshal(MetafileKind::Enhanced, flags, content, remaining)?,
             _ => return Err(unsupported_medium(tymed, "unsupported handle payload")),
         };
         if value == 0 {
@@ -1120,8 +1171,13 @@ unsafe fn free_medium(flags: *const u32, medium: *mut u8) -> WireResult<()> {
 pub(crate) enum NdrStorageType {
     Snb,
     StgMedium,
-    MetaFile,
-    MetaFilePict,
+    Metafile(MetafileKind),
+}
+
+impl NdrStorageType {
+    const METAFILE: Self = Self::Metafile(MetafileKind::Classic);
+    const METAFILE_PICT: Self = Self::Metafile(MetafileKind::Picture);
+    const ENH_METAFILE: Self = Self::Metafile(MetafileKind::Enhanced);
 }
 
 // NdrUserMarshal owns the active guest callout for nested operations. The
@@ -1134,7 +1190,7 @@ pub(crate) unsafe fn ndr_user_marshal(
     limit: usize,
     memory: usize,
 ) -> WireResult<usize> {
-    use NdrStorageType::{MetaFile, MetaFilePict, Snb, StgMedium};
+    use NdrStorageType::{Metafile, Snb, StgMedium};
     let value = memory as *mut u8;
     let available = limit.checked_sub(start).ok_or(INVALID_BOUND)?;
     if op == 0 {
@@ -1142,15 +1198,11 @@ pub(crate) unsafe fn ndr_user_marshal(
         let end = match kind {
             Snb => sized(size, names(value.cast(), false)?.0)?,
             StgMedium => size_medium(flags, size, value)?,
-            MetaFile | MetaFilePict => {
+            Metafile(kind) => {
                 check(value, 8, false)?;
                 let handle = value.cast::<usize>().read_unaligned();
                 let ctx = context(flags)?;
-                let bytes = if matches!(kind, MetaFilePict) {
-                    metafile_size::<true>(ctx, handle)?
-                } else {
-                    metafile_size::<false>(ctx, handle)?
-                };
+                let bytes = metafile_size(kind, ctx, handle)?;
                 sized(size, bytes)?
             }
         } as usize;
@@ -1166,24 +1218,16 @@ pub(crate) unsafe fn ndr_user_marshal(
         (Snb, 2) => unmarshal_names(flags, p, available, value.cast())?,
         (StgMedium, 1) => marshal_medium(flags, p, available, value)?,
         (StgMedium, 2) => unmarshal_medium(flags, p, available, value)?,
-        (MetaFile | MetaFilePict, 1 | 2) => {
+        (Metafile(kind), 1 | 2) => {
             check(value, 8, op == 2)?;
             let slot = value.cast::<usize>();
             let ctx = context(flags)?;
             let (at, remaining) = window(flags, p, available, op == 1)?;
             let bytes = if op == 1 {
                 let handle = slot.read_unaligned();
-                if matches!(kind, MetaFilePict) {
-                    metafile_marshal::<true>(ctx, at, remaining, handle)?
-                } else {
-                    metafile_marshal::<false>(ctx, at, remaining, handle)?
-                }
+                metafile_marshal(kind, ctx, at, remaining, handle)?
             } else {
-                let (used, handle) = if matches!(kind, MetaFilePict) {
-                    metafile_unmarshal::<true>(ctx, at, remaining)?
-                } else {
-                    metafile_unmarshal::<false>(ctx, at, remaining)?
-                };
+                let (used, handle) = metafile_unmarshal(kind, ctx, at, remaining)?;
                 slot.write_unaligned(handle);
                 used
             };
@@ -1194,15 +1238,11 @@ pub(crate) unsafe fn ndr_user_marshal(
                 match kind {
                     Snb => free_names(flags, value.cast())?,
                     StgMedium => free_medium(flags, value)?,
-                    MetaFile | MetaFilePict => {
+                    Metafile(kind) => {
                         check(value, 8, false)?;
                         let handle = value.cast::<usize>().read_unaligned();
                         let ctx = context(flags)?;
-                        if matches!(kind, MetaFilePict) {
-                            metafile_free::<true>(ctx, handle)?
-                        } else {
-                            metafile_free::<false>(ctx, handle)?
-                        }
+                        metafile_free(kind, ctx, handle)?
                     }
                 }
             }
@@ -1297,12 +1337,54 @@ pub unsafe extern "win64" fn STGMEDIUM_UserFree(flags: *const u32, value: *mut u
     checked!(STGMEDIUM_UserFree, StgMedium, 3, flags, 0, value);
 }
 
+pub unsafe extern "win64" fn HENHMETAFILE_UserSize(
+    flags: *const u32,
+    start: u32,
+    value: *const usize,
+) -> u32 {
+    checked!(HENHMETAFILE_UserSize, ENH_METAFILE, 0, flags, start, value) as u32
+}
+
+pub unsafe extern "win64" fn HENHMETAFILE_UserMarshal(
+    flags: *const u32,
+    buffer: *mut u8,
+    value: *const usize,
+) -> *mut u8 {
+    checked!(
+        HENHMETAFILE_UserMarshal,
+        ENH_METAFILE,
+        1,
+        flags,
+        buffer,
+        value
+    ) as *mut u8
+}
+
+pub unsafe extern "win64" fn HENHMETAFILE_UserUnmarshal(
+    flags: *const u32,
+    buffer: *mut u8,
+    value: *mut usize,
+) -> *mut u8 {
+    checked!(
+        HENHMETAFILE_UserUnmarshal,
+        ENH_METAFILE,
+        2,
+        flags,
+        buffer,
+        value
+    ) as *mut u8
+}
+
+pub unsafe extern "win64" fn HENHMETAFILE_UserFree(flags: *const u32, value: *mut usize) {
+    checked!(HENHMETAFILE_UserFree, ENH_METAFILE, 3, flags, 0, value);
+}
+
 pub unsafe extern "win64" fn HMETAFILE_UserSize(
     flags: *const u32,
     start: u32,
     value: *const usize,
 ) -> u32 {
-    checked!(HMETAFILE_UserSize, MetaFile, 0, flags, start, value) as u32
+    checked!(HMETAFILE_UserSize, METAFILE, 0, flags, start, value) as u32
 }
 
 pub unsafe extern "win64" fn HMETAFILE_UserMarshal(
@@ -1310,7 +1392,7 @@ pub unsafe extern "win64" fn HMETAFILE_UserMarshal(
     buffer: *mut u8,
     value: *const usize,
 ) -> *mut u8 {
-    checked!(HMETAFILE_UserMarshal, MetaFile, 1, flags, buffer, value) as *mut u8
+    checked!(HMETAFILE_UserMarshal, METAFILE, 1, flags, buffer, value) as *mut u8
 }
 
 pub unsafe extern "win64" fn HMETAFILE_UserUnmarshal(
@@ -1318,11 +1400,11 @@ pub unsafe extern "win64" fn HMETAFILE_UserUnmarshal(
     buffer: *mut u8,
     value: *mut usize,
 ) -> *mut u8 {
-    checked!(HMETAFILE_UserUnmarshal, MetaFile, 2, flags, buffer, value) as *mut u8
+    checked!(HMETAFILE_UserUnmarshal, METAFILE, 2, flags, buffer, value) as *mut u8
 }
 
 pub unsafe extern "win64" fn HMETAFILE_UserFree(flags: *const u32, value: *mut usize) {
-    checked!(HMETAFILE_UserFree, MetaFile, 3, flags, 0, value);
+    checked!(HMETAFILE_UserFree, METAFILE, 3, flags, 0, value);
 }
 
 pub unsafe extern "win64" fn HMETAFILEPICT_UserSize(
@@ -1330,7 +1412,14 @@ pub unsafe extern "win64" fn HMETAFILEPICT_UserSize(
     start: u32,
     value: *const usize,
 ) -> u32 {
-    checked!(HMETAFILEPICT_UserSize, MetaFilePict, 0, flags, start, value) as u32
+    checked!(
+        HMETAFILEPICT_UserSize,
+        METAFILE_PICT,
+        0,
+        flags,
+        start,
+        value
+    ) as u32
 }
 
 pub unsafe extern "win64" fn HMETAFILEPICT_UserMarshal(
@@ -1340,7 +1429,7 @@ pub unsafe extern "win64" fn HMETAFILEPICT_UserMarshal(
 ) -> *mut u8 {
     checked!(
         HMETAFILEPICT_UserMarshal,
-        MetaFilePict,
+        METAFILE_PICT,
         1,
         flags,
         buffer,
@@ -1355,7 +1444,7 @@ pub unsafe extern "win64" fn HMETAFILEPICT_UserUnmarshal(
 ) -> *mut u8 {
     checked!(
         HMETAFILEPICT_UserUnmarshal,
-        MetaFilePict,
+        METAFILE_PICT,
         2,
         flags,
         buffer,
@@ -1364,7 +1453,7 @@ pub unsafe extern "win64" fn HMETAFILEPICT_UserUnmarshal(
 }
 
 pub unsafe extern "win64" fn HMETAFILEPICT_UserFree(flags: *const u32, value: *mut usize) {
-    checked!(HMETAFILEPICT_UserFree, MetaFilePict, 3, flags, 0, value);
+    checked!(HMETAFILEPICT_UserFree, METAFILE_PICT, 3, flags, 0, value);
 }
 
 #[cfg(test)]
@@ -1576,6 +1665,142 @@ mod tests {
     ];
     const MAP: [i32; 3] = [7, -234, 563];
 
+    fn empty_emf() -> [u32; 32] {
+        let mut data = [0; 32];
+        data[..2].copy_from_slice(&[1, 108]);
+        data[10..15].copy_from_slice(&[0x464d_4520, 0x10000, 128, 2, 1]);
+        data[27..].copy_from_slice(&[14, 20, 0, 16, 20]);
+        data
+    }
+
+    #[test]
+    fn enhanced_metafile_checked_wire_and_independent_handle_lifetimes() {
+        unsafe {
+            let bits = empty_emf();
+            let source = SetEnhMetaFileBits(128, bits.as_ptr().cast());
+            assert_ne!(source, 0);
+            assert_eq!(
+                metafile_size(MetafileKind::Classic, 2, source),
+                Err(BAD_STUB)
+            );
+            let mut wire = [0xcccc_ccccu32; 38];
+            let base = wire.as_mut_ptr().cast::<u8>();
+            let p = base.add(1);
+            let mut slot = [0xabu8; 10];
+            let out = slot.as_mut_ptr().add(1).cast::<usize>();
+            for h in [0, source] {
+                for flags in [3u32, 2, 0x10_0000] {
+                    let borrowed = flags as u16 == 3;
+                    let used = if borrowed {
+                        12
+                    } else if h == 0 {
+                        8
+                    } else {
+                        144
+                    };
+                    let end = base.add(4 + used);
+                    wire.fill(0xcccc_cccc);
+                    assert_eq!(HENHMETAFILE_UserSize(&flags, 1, &h), (4 + used) as u32);
+                    assert_eq!(HENHMETAFILE_UserMarshal(&flags, p, &h), end);
+                    assert_eq!((wire[0], end.read()), (0xcccc_cccc, 0xcc));
+                    assert_eq!(
+                        wire[1],
+                        if borrowed {
+                            WDT_INPROC64_CALL
+                        } else {
+                            WDT_REMOTE_CALL
+                        }
+                    );
+                    if !borrowed && h != 0 {
+                        assert_eq!(&wire[2..5], &[h as u32, 128, 128]);
+                        assert_eq!(&wire[5..37], &bits);
+                    }
+                    assert_eq!(HENHMETAFILE_UserUnmarshal(&flags, p, out), end);
+                    let handle = out.read_unaligned();
+                    assert_eq!(handle == h, borrowed || h == 0);
+                    if h != 0 {
+                        assert_eq!(enhanced_metafile_bits(handle).unwrap().len(), 128);
+                    }
+                    HENHMETAFILE_UserFree(&flags, out);
+                    assert_eq!((slot[0], slot[9]), (0xab, 0xab));
+                    assert_eq!(out.read_unaligned(), handle);
+                    assert_eq!(enhanced_metafile_bits(handle).is_some(), borrowed && h != 0);
+                    assert!(enhanced_metafile_bits(source).is_some());
+                }
+            }
+            let kind = NdrStorageType::ENH_METAFILE;
+            let start = p as usize;
+            out.write_unaligned(0x1234);
+            for limit in 0..147 {
+                assert!(ndr_user_marshal(kind, 2, &2, start, start + limit, out as usize).is_err());
+                assert_eq!(out.read_unaligned(), 0x1234);
+            }
+            for (index, corrupt) in [
+                (1, WDT_INPROC64_CALL),
+                (4, 127),
+                (15, 0),
+                (17, 124),
+                (32, 1),
+            ] {
+                let saved = std::mem::replace(&mut wire[index], corrupt);
+                assert!(ndr_user_marshal(kind, 2, &2, start, start + 147, out as usize).is_err());
+                assert_eq!(out.read_unaligned(), 0x1234);
+                wire[index] = saved;
+            }
+            assert_eq!(DeleteEnhMetaFile(source), 1);
+            assert_eq!(
+                metafile_size(MetafileKind::Enhanced, 3, source),
+                Err(BAD_STUB)
+            );
+        }
+    }
+
+    #[test]
+    fn enhanced_stgmedium_owns_remote_copies_and_preserves_inproc_borrows() {
+        unsafe {
+            let original = SetEnhMetaFileBits(128, empty_emf().as_ptr().cast());
+            assert_ne!(original, 0);
+            for flags in [2u32, 3] {
+                let borrowed = flags == 3;
+                let mut source = [0u8; 26];
+                let mut target = [0u8; 26];
+                let src = medium(&mut source, TYMED_ENHMF, original);
+                let dst = medium(&mut target, TYMED_NULL, 0);
+                let mut wire = [0xcccc_ccccu32; 40];
+                let start = wire.as_mut_ptr().cast::<u8>();
+                let n = if borrowed { 24 } else { 156 };
+                assert_eq!(STGMEDIUM_UserSize(&flags, 0, src), n as u32);
+                assert_eq!(STGMEDIUM_UserMarshal(&flags, start, src), start.add(n));
+                assert_eq!(wire[n / 4], 0xcccc_cccc);
+                assert_eq!(
+                    unmarshal_medium(&flags, start, n - 1, dst),
+                    Err(INVALID_BOUND)
+                );
+                assert_eq!(Medium::read(dst).unwrap().tymed, TYMED_NULL);
+                assert_eq!(STGMEDIUM_UserUnmarshal(&flags, start, dst), start.add(n));
+                let received = Medium::read(dst).unwrap();
+                assert_eq!(received.tymed, TYMED_ENHMF);
+                assert_eq!(received.value == original, borrowed);
+                assert_eq!(
+                    enhanced_metafile_bits(received.value),
+                    enhanced_metafile_bits(original)
+                );
+                STGMEDIUM_UserFree(&flags, dst);
+                assert_eq!(enhanced_metafile_bits(received.value).is_some(), borrowed);
+                assert!(enhanced_metafile_bits(original).is_some());
+            }
+            let duplicate = super::super::OleDuplicateData(original as HANDLE, 14, 0) as usize;
+            assert_ne!(duplicate, 0);
+            assert_ne!(duplicate, original);
+            let mut holder = [0u8; 26];
+            let m = medium(&mut holder, TYMED_ENHMF, duplicate);
+            super::super::ReleaseStgMedium(m.cast());
+            assert_eq!(Medium::read(m).unwrap().tymed, TYMED_NULL);
+            assert!(enhanced_metafile_bits(duplicate).is_none());
+            assert_eq!(DeleteEnhMetaFile(original), 1);
+        }
+    }
+
     #[test]
     fn metafile_user_callbacks_preserve_exact_bytes_and_handle_ownership() {
         unsafe {
@@ -1640,7 +1865,7 @@ mod tests {
                 }
             }
             assert_eq!(DeleteMetaFile(src), 1);
-            assert_eq!(metafile_size::<false>(3, src), Err(BAD_STUB));
+            assert_eq!(metafile_size(MetafileKind::Classic, 3, src), Err(BAD_STUB));
         }
     }
 
@@ -1730,7 +1955,7 @@ mod tests {
             let mut wire = [0xcccc_ccccu32; 20];
             let p = wire.as_mut_ptr().cast::<u8>();
             let start = p as usize;
-            let kind = NdrStorageType::MetaFilePict;
+            let kind = NdrStorageType::METAFILE_PICT;
             let original = &src as *const usize as usize;
             assert_eq!(
                 ndr_user_marshal(kind, 0, &2, 1, 77, original),
@@ -1745,7 +1970,10 @@ mod tests {
                 ndr_user_marshal(kind, 1, &2, start, start + 74, original),
                 Ok(start + 74)
             );
-            assert_eq!(metafile_wire_size::<true>(3, p, 74), Err(INVALID_TAG));
+            assert_eq!(
+                metafile_wire_size(MetafileKind::Picture, 3, p, 74),
+                Err(INVALID_TAG)
+            );
             let mut target = usize::MAX;
             let out = &mut target as *mut usize as usize;
             for bytes in [0, 7, 8, 19, 23, 31, 32, 39, 40, 73] {
@@ -1775,9 +2003,15 @@ mod tests {
                 wire[word] = snapshot[word];
             }
             wire[8..10].copy_from_slice(&[36, 36]);
-            assert_eq!(metafile_unmarshal::<true>(2, p, 76), Err(BAD_STUB));
+            assert_eq!(
+                metafile_unmarshal(MetafileKind::Picture, 2, p, 76),
+                Err(BAD_STUB)
+            );
             wire[8..10].copy_from_slice(&[u32::MAX, u32::MAX]);
-            assert_eq!(metafile_unmarshal::<true>(2, p, 76), Err(INVALID_BOUND));
+            assert_eq!(
+                metafile_unmarshal(MetafileKind::Picture, 2, p, 76),
+                Err(INVALID_BOUND)
+            );
             let short = GlobalAlloc(GMEM_MOVEABLE, 23);
             assert!(!short.is_null());
             assert_eq!(read_metafile_pict(short as usize), Err(BAD_STUB));
@@ -1789,7 +2023,10 @@ mod tests {
                 .cast::<[usize; 3]>()
                 .write_unaligned([0, 0, usize::MAX]);
             GlobalUnlock(wrong);
-            assert_eq!(metafile_size::<true>(2, wrong as usize), Err(BAD_STUB));
+            assert_eq!(
+                metafile_size(MetafileKind::Picture, 2, wrong as usize),
+                Err(BAD_STUB)
+            );
             assert!(GlobalFree(wrong).is_null());
             assert_eq!(create_metafile_pict(MAP, &WMF[..32]), Err(BAD_STUB));
             free_metafile_pict(src).unwrap();
@@ -2003,13 +2240,10 @@ mod tests {
                 assert_eq!(Medium::read(dst).unwrap().value, 0);
                 STGMEDIUM_UserFree(&2, dst);
             }
-            let unsupported = medium(&mut source, TYMED_ENHMF, 1);
-            assert_eq!(size_medium(&2, 0, unsupported), Err(CANNOT_SUPPORT));
-            wire[..3].copy_from_slice(&[TYMED_ENHMF, 1, 0]);
-            assert_eq!(
-                unmarshal_medium(&2, p, usize::MAX, dst),
-                Err(CANNOT_SUPPORT)
-            );
+            let invalid = medium(&mut source, TYMED_ENHMF, 1);
+            assert_eq!(size_medium(&2, 0, invalid), Err(BAD_STUB));
+            wire[..5].copy_from_slice(&[TYMED_ENHMF, 1, 0, WDT_REMOTE_CALL, 0]);
+            assert_eq!(unmarshal_medium(&2, p, usize::MAX, dst), Err(BAD_STUB));
             assert_eq!(Medium::read(dst).unwrap().tymed, TYMED_NULL);
             wire[..3].copy_from_slice(&[TYMED_FILE, 0, 0]);
             assert_eq!(

@@ -279,6 +279,7 @@ pub(in crate::misc) fn try_enumerate_host_interfaces() -> Result<Vec<HostInterfa
     // An interface may have disappeared between getifaddrs and
     // if_nametoindex. Never substitute a potentially colliding local ordinal.
     ifaces.retain(|iface| iface.index != 0);
+    crate::misc::iphlpapi::admin::apply_interfaces(&mut ifaces);
     Ok(ifaces)
 }
 

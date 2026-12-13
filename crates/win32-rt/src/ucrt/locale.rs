@@ -679,7 +679,11 @@ fn apply_setlocale(cat: i32, name: Option<&str>) -> Option<String> {
     if !(LC_ALL..=LC_TIME).contains(&cat) {
         return None;
     }
-    with_locale_state(|st, private| set_locale_state(st, private, cat, name))
+    let result = with_locale_state(|st, private| set_locale_state(st, private, cat, name));
+    if name.is_some() && result.is_some() {
+        crate::msvcrt::ptd::refresh_locale();
+    }
+    result
 }
 
 fn set_locale_state(st: &mut LocaleState, private: bool, cat: i32, name: Option<&str>) -> Option<String> {
@@ -1052,6 +1056,10 @@ pub(crate) unsafe fn config_thread_locale(
             return -1;
         }
     }
+    crate::msvcrt::ptd::set_private_locale(per_thread_locale());
+    if flag == DISABLE && old == ENABLE {
+        crate::msvcrt::ptd::refresh_locale();
+    }
     old
 }
 
@@ -1230,6 +1238,23 @@ pub unsafe extern "win64" fn _get_current_locale() -> *mut c_void {
     current_locale_for(140)
 }
 
+// _initptd optionally inherits an existing locinfo. Only acquire references
+// from a live manager-owned allocation, never from a guest-supplied pointer.
+pub(crate) fn ptd_layout(version: u16, locinfo: *mut c_void) -> Option<legacy_layout::LegacyLayout> {
+    let cats = with_locale_state(|st, _| st.cats.clone());
+    let mut view = legacy_layout::new(&cats, unsafe { _getmbcp() } as u32, version, true)?;
+    if !locinfo.is_null() && view.pointers().0 != locinfo {
+        let registry = live_locales().lock().unwrap();
+        let (addr, _) = registry.iter().find(|(_, s)| s.pair[0] == locinfo as usize)?;
+        // _free_locale removes the entry under this same lock before
+        // destroying the handle. Its private storage follows the guest pair.
+        let storage = unsafe { &(*(*addr as *const LocaleHandle))._storage };
+        let LocaleStorage::Legacy { _views } = storage else { return None };
+        view.borrow_locinfo(_views);
+    }
+    Some(view)
+}
+
 unsafe fn current_locale_for(version: u16) -> *mut c_void {
     let cats = with_locale_state(|st, _| st.cats.clone());
     own_locale(cats, _getmbcp() as u32, version, true).unwrap_or(std::ptr::null_mut())
@@ -1257,6 +1282,7 @@ pub unsafe extern "win64" fn _setmbcp(cp: i32) -> i32 {
     } else {
         publish_mbctype(Some(resolved));
     }
+    crate::msvcrt::ptd::refresh_locale();
     0
 }
 

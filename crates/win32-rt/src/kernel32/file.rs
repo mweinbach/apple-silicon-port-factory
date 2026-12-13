@@ -177,7 +177,9 @@ struct DirEnumState {
 }
 
 mod ranges;
+pub(crate) use ranges::acquire_native;
 mod sharing;
+pub(crate) use sharing::staging;
 pub(crate) use self::sharing::{is_file_in_use, reserve_file_share, FileShareLease};
 
 pub struct FileObj {
@@ -1000,20 +1002,34 @@ pub unsafe extern "win64" fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_g
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    CtrlRoutine(ctrl_event as usize as *mut c_void);
+    TRUE
+}
+
+// Wine 12.0-rc2 dlls/kernelbase/console.c, CtrlRoutine (LGPL-2.1-or-later).
+// Martin von Loewis, Cameron Heide, Karl Garrison, John Richardson,
+// Marcus Meissner, Eric Pouech, Alexandre Julliard and Jacek Caban.
+// A guest control thread may deliver close, logoff and shutdown too.
+// Snapshot before entering guest code to permit handler self-removal.
+pub unsafe extern "win64" fn CtrlRoutine(arg: *mut c_void) -> u32 {
+    let ctrl_event = arg as usize as u32;
     let snapshot: Vec<usize> = {
         let st = console_ctrl_state().lock().unwrap();
-        if ctrl_event == CTRL_C_EVENT && st.ignore_ctrl_c {
-            return TRUE;
+        if ctrl_event == 0 && st.ignore_ctrl_c {
+            return 0;
         }
         st.handlers.iter().rev().copied().collect()
     };
     for func in snapshot {
+        if crate::try_loader().is_some() && !super::threadpool::valid_callback(func) {
+            continue;
+        }
         let handled = crate::call_guest8(func, ctrl_event as u64, 0, 0, 0, 0, 0, 0, 0) as BOOL;
         if handled != 0 {
             break;
         }
     }
-    TRUE
+    1
 }
 
 pub unsafe extern "win64" fn WriteConsoleW(h: HANDLE, buf: *const u16, n: u32, written: *mut u32, _r: *mut c_void) -> BOOL {
@@ -1555,13 +1571,19 @@ pub unsafe extern "win64" fn OpenFile(name: LPCSTR, ofs: *mut u8, mode: u32) -> 
 // Read / write
 // ---------------------------------------------------------------------------
 
+mod metadata;
+// @exports SetCachedSigningLevel SetFileValidData
+pub use metadata::{
+    SetCachedSigningLevel, SetFileValidData,
+};
+
 mod backup;
-// @exports BackupRead BackupSeek
-pub use self::backup::{BackupRead, BackupSeek};
+// @exports BackupRead BackupSeek BackupWrite
+pub use self::backup::{BackupRead, BackupSeek, BackupWrite};
 
 mod pending;
 use self::pending::PendingIo;
-pub(crate) use self::pending::thread_io_pending;
+pub(crate) use self::pending::{cancel_io_file, cancel_sync_io, notify_change_directory, thread_io_pending};
 
 mod scatter;
 // @exports ReadFileScatter WriteFileGather
@@ -2800,9 +2822,8 @@ pub unsafe extern "win64" fn CancelIoEx(h: HANDLE, ov: *mut OVERLAPPED) -> BOOL 
     set_err(err::ERROR_NOT_FOUND);
     FALSE
 }
-pub unsafe extern "win64" fn CancelSynchronousIo(_h: HANDLE) -> BOOL {
-    set_err(err::ERROR_NOT_FOUND);
-    FALSE
+pub unsafe extern "win64" fn CancelSynchronousIo(h: HANDLE) -> BOOL {
+    pending::cancel_sync_io_handle(h)
 }
 
 /// Flush the already opened backing file without reopening its guest path.
@@ -4388,21 +4409,23 @@ pub unsafe extern "win64" fn ReplaceFileA(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct IocpPacket {
-    pub bytes: u32,
+pub(crate) struct IocpPacket<Bytes = u32> {
+    pub bytes: Bytes,
     pub key: usize,
     pub overlapped: usize,
     pub internal_status: usize,
 }
 
 pub(crate) enum IocpDequeue {
-    Packets(Vec<IocpPacket>),
+    Packets(Vec<IocpPacket<usize>>),
     Timeout,
     IoCompletion,
 }
 
 pub(crate) struct IoCompletionPort {
-    queue: std::sync::Mutex<std::collections::VecDeque<IocpPacket>>,
+    queue: std::sync::Mutex<std::collections::VecDeque<IocpPacket<usize>>>,
+    pub(crate) name: Option<String>,
+    open_handles: AtomicUsize,
     /// Auto-reset event signaled whenever packets are available; enables
     /// alertable waits in `GetQueuedCompletionStatusEx` via `handles::wait_for_duration`
     /// so queued APCs wake blocked IOCP waiters immediately without polling.
@@ -4416,6 +4439,21 @@ impl handles::KObject for IoCompletionPort {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+    fn on_handle_open(&self) {
+        if self.name.is_some() {
+            self.open_handles.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    fn on_handle_close(&self) {
+        if let Some(name) = &self.name {
+            if self.open_handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+                handles::unregister_named_object(name, self as *const Self as *const (), &self.open_handles);
+            }
+        }
+    }
+    fn has_open_handles(&self) -> bool {
+        self.name.is_none() || self.open_handles.load(Ordering::Acquire) != 0
+    }
 }
 
 impl IoCompletionPort {
@@ -4424,15 +4462,32 @@ impl IoCompletionPort {
     }
 
     fn new() -> Self {
+        Self::named(None)
+    }
+
+    pub(crate) fn named(name: Option<String>) -> Self {
         let ready = Arc::new(Event::new(false, false, None));
         crate::wait_trace::register_obj_meta(ready.obj_id(), crate::wait_trace::ObjMeta::Iocp);
         Self {
             queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             ready,
+            name,
+            open_handles: AtomicUsize::new(0),
         }
     }
 
     pub(crate) fn post(&self, pkt: IocpPacket) {
+        self.post_native(IocpPacket {
+            bytes: pkt.bytes as usize,
+            key: pkt.key,
+            overlapped: pkt.overlapped,
+            internal_status: pkt.internal_status,
+        });
+    }
+
+    // NtSetIoCompletion carries a full ULONG_PTR. Only Win32 GQCS
+    // truncates the count to the caller's DWORD.
+    pub(crate) fn post_native(&self, pkt: IocpPacket<usize>) {
         {
             let mut q = self.queue.lock().unwrap();
             q.push_back(pkt);
@@ -4441,7 +4496,7 @@ impl IoCompletionPort {
             .set_with_context(crate::wait_trace::SignalContext::file_io(self.ready.obj_id()));
     }
 
-    fn try_pop_up_to(&self, max: usize) -> Vec<IocpPacket> {
+    fn try_pop_up_to(&self, max: usize) -> Vec<IocpPacket<usize>> {
         let mut q = self.queue.lock().unwrap();
         if q.is_empty() {
             return Vec::new();
@@ -4950,7 +5005,7 @@ pub unsafe extern "win64" fn GetQueuedCompletionStatus(
     };
     if let Some(pkt) = got.pop() {
         if !bytes.is_null() {
-            std::ptr::write_unaligned(bytes, pkt.bytes);
+            std::ptr::write_unaligned(bytes, pkt.bytes as u32);
         }
         if !key.is_null() {
             std::ptr::write_unaligned(key, pkt.key);
@@ -5013,7 +5068,7 @@ pub unsafe extern "win64" fn GetQueuedCompletionStatusEx(
                         lpCompletionKey: pkt.key,
                         lpOverlapped: pkt.overlapped as *mut OVERLAPPED,
                         Internal: pkt.internal_status,
-                        dwNumberOfBytesTransferred: pkt.bytes,
+                        dwNumberOfBytesTransferred: pkt.bytes as u32,
                     },
                 );
             }
@@ -5582,6 +5637,18 @@ pub unsafe extern "win64" fn GetTempFileNameA(dir: LPCSTR, prefix: LPCSTR, uniqu
     }
 }
 
+mod dos;
+pub(crate) use dos::guest_dos_target;
+// @exports DefineDosDeviceA DefineDosDeviceW FindFirstVolumeMountPointA
+// @exports FindFirstVolumeMountPointW FindNextVolumeMountPointA FindNextVolumeMountPointW
+// @exports FindVolumeMountPointClose SetVolumeMountPointA SetVolumeMountPointW
+// @exports DeleteVolumeMountPointA DeleteVolumeMountPointW
+pub use dos::{
+    DefineDosDeviceA, DefineDosDeviceW, FindFirstVolumeMountPointA, FindFirstVolumeMountPointW,
+    FindNextVolumeMountPointA, FindNextVolumeMountPointW, FindVolumeMountPointClose,
+    SetVolumeMountPointA, SetVolumeMountPointW, DeleteVolumeMountPointA, DeleteVolumeMountPointW,
+};
+
 mod volume;
 pub(crate) use self::volume::volume_geometry;
 // @exports GetDiskSpaceInformationA GetDiskSpaceInformationW GetVolumeNameForVolumeMountPointA
@@ -5667,6 +5734,10 @@ pub unsafe extern "win64" fn GetDriveTypeA(_root: LPCSTR) -> u32 {
 }
 
 pub unsafe extern "win64" fn GetLogicalDrives() -> u32 {
+    configured_drives() | dos::drive_mask()
+}
+
+fn configured_drives() -> u32 {
     let mut mask = 1u32 << 2; // C: always present
     for (win_prefix, _) in path::list_mounts() {
         let b = win_prefix.as_bytes();
@@ -5728,79 +5799,18 @@ pub unsafe extern "win64" fn GetLogicalDriveStringsA(buf_len: u32, buf: LPSTR) -
 }
 
 pub unsafe extern "win64" fn QueryDosDeviceW(device_name: LPCWSTR, target_path: LPWSTR, max_chars: u32) -> u32 {
-    if target_path.is_null() || max_chars == 0 {
-        set_err(err::ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    let mut wide: Vec<u16> = Vec::new();
-    if device_name.is_null() {
-        for d in mounted_drive_letters() {
-            wide.push(d as u16);
-            wide.push(b':' as u16);
-            wide.push(0);
-        }
-        wide.push(0);
-    } else {
-        let dev = from_wide(device_name);
-        let b = dev.as_bytes();
-        if b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
-            let target = path::dos_device_target(b[0] as char);
-            wide.extend(target.encode_utf16());
-            wide.push(0);
-            wide.push(0);
-        } else {
-            set_err(err::ERROR_FILE_NOT_FOUND);
-            return 0;
-        }
-    }
-    if (max_chars as usize) < wide.len() {
-        set_err(err::ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    for (i, &c) in wide.iter().enumerate() {
-        std::ptr::write_unaligned(target_path.add(i), c);
-    }
-    set_err(0);
-    wide.len() as u32
+    dos::query(device_name.cast(), target_path.cast(), max_chars, true)
 }
 
 pub unsafe extern "win64" fn QueryDosDeviceA(device_name: LPCSTR, target_path: LPSTR, max_chars: u32) -> u32 {
-    if target_path.is_null() || max_chars == 0 {
-        set_err(err::ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    let mut bytes: Vec<u8> = Vec::new();
-    if device_name.is_null() {
-        for d in mounted_drive_letters() {
-            bytes.push(d as u8);
-            bytes.push(b':');
-            bytes.push(0);
-        }
-        bytes.push(0);
-    } else {
-        let dev = from_ansi(device_name);
-        let b = dev.as_bytes();
-        if b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
-            let target = path::dos_device_target(b[0] as char);
-            bytes.extend_from_slice(target.as_bytes());
-            bytes.push(0);
-            bytes.push(0);
-        } else {
-            set_err(err::ERROR_FILE_NOT_FOUND);
-            return 0;
-        }
-    }
-    if (max_chars as usize) < bytes.len() {
-        set_err(err::ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), target_path, bytes.len());
-    set_err(0);
-    bytes.len() as u32
+    dos::query(device_name, target_path, max_chars, false)
 }
 
 fn volume_root_for(win_path: &str) -> String {
     let abs = path::absolute(win_path);
+    if let Some(root) = dos::folder_root(&abs) {
+        return root;
+    }
     let b = abs.as_bytes();
     if b.len() >= 2 && b[1] == b':' {
         format!("{}:\\", (b[0] as char).to_ascii_uppercase())
@@ -6478,6 +6488,7 @@ unsafe fn write_notify_buffer(buf: *mut u8, buf_len: usize, changes: &[DirChange
 }
 
 enum DirWatchDelivery {
+    Native(pending::NativeCompletion),
     Sync {
         done: Arc<(Mutex<Option<(usize, u32)>>, Condvar)>,
         tid: u32,
@@ -6508,6 +6519,7 @@ struct DirWatchRequest {
 impl DirWatchRequest {
     fn tid(&self) -> u32 {
         match &self.delivery {
+            DirWatchDelivery::Native(watch) => watch.tid,
             DirWatchDelivery::Sync { tid, .. }
             | DirWatchDelivery::Apc { tid, .. }
             | DirWatchDelivery::Overlapped { tid, .. } => *tid,
@@ -6516,6 +6528,7 @@ impl DirWatchRequest {
 
     fn ov_addr(&self) -> Option<usize> {
         match &self.delivery {
+            DirWatchDelivery::Native(watch) => Some(watch.iosb),
             DirWatchDelivery::Sync { .. } => None,
             DirWatchDelivery::Apc { ov, .. } | DirWatchDelivery::Overlapped { ov, .. } => Some(*ov),
         }
@@ -6528,6 +6541,7 @@ impl DirWatchRequest {
         }
         self.pending.finish();
         match &self.delivery {
+            DirWatchDelivery::Native(watch) => watch.deliver(nt_status, bytes, false),
             DirWatchDelivery::Sync { done, .. } => {
                 let (m, cv) = &**done;
                 let mut g = m.lock().unwrap();
@@ -11954,6 +11968,7 @@ mod tests {
             LOG.lock().unwrap().clear();
             assert_eq!(SetConsoleCtrlHandler(std::ptr::null(), TRUE), TRUE);
             assert_eq!(GenerateConsoleCtrlEvent(0, 0), TRUE);
+            assert_eq!(CtrlRoutine(std::ptr::null_mut()), 0);
             assert!(LOG.lock().unwrap().is_empty());
             assert_eq!(GenerateConsoleCtrlEvent(1, 0), TRUE);
             assert_eq!(*LOG.lock().unwrap(), vec![(2, 1), (1, 1)]);
@@ -11967,6 +11982,10 @@ mod tests {
             LOG.lock().unwrap().clear();
             assert_eq!(GenerateConsoleCtrlEvent(0, 0), TRUE);
             assert_eq!(*LOG.lock().unwrap(), vec![(1, 0)]);
+
+            LOG.lock().unwrap().clear();
+            assert_eq!(CtrlRoutine(2usize as *mut c_void), 1);
+            assert_eq!(*LOG.lock().unwrap(), vec![(1, 2)]);
 
             // Clean up.
             assert_eq!(SetConsoleCtrlHandler(h_first as *const c_void, FALSE), TRUE);

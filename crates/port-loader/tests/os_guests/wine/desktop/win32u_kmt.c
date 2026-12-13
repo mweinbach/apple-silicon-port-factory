@@ -89,6 +89,7 @@ int main(void) {
         CHECK(NtGdiDdDDIOpenAdapterFromLuid(&absent) == BAD_ARG && absent.handle == 0x123);
         CHECK(rec[1] == 0xa5 && rec[20] == 0xa5);
         puts("win32u_kmt ok, no DXGI adapter");
+        puts("PASS win32u_kmt");
         return 0;
     }
     CHECK(rec[0] == 0xa5 && rec[21] == 0xa5);

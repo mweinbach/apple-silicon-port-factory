@@ -64,6 +64,12 @@ fn catalog_names_and_ordinals_resolve_to_the_same_exports() {
             }
         }
     }
+    // The checked-in catalog describes a stock Windows runtime. Require
+    // exactly the reviewed additional names in feature-enabled builds.
+    #[cfg(feature = "wine-extensions")]
+    for &pair in port_manifest::wine::EXTENSIONS {
+        assert!(names.insert(pair), "optional extension in default catalog {pair:?}");
+    }
     for &(dll, name) in names.symmetric_difference(&runtime_names) {
         errors.insert(format!("name table mismatch {dll}!{name}"));
     }
@@ -107,6 +113,18 @@ fn documented_pe_forwards_are_distinct_from_compatibility_lookups() {
     let symbol = entries.next().unwrap();
     assert_eq!(lookup("ntdll.dll", symbol.name), Some(symbol.ptr.0));
     assert!(entries.next().is_none());
+
+    let kernel32 = win32_rt::find_builtin("kernel32.dll").unwrap();
+    for name in ["__C_specific_handler", "_local_unwind"] {
+        let target = lookup("ntdll.dll", name).unwrap();
+        let mut matches = kernel32.image_exports().filter(|entry| entry.name == name);
+        assert_eq!(matches.next().unwrap().ptr.0, target);
+        assert!(matches.next().is_none());
+        assert_eq!(lookup("kernel32.dll", name), Some(target));
+    }
+    // NTDLL-only compatibility fallback must not leak into Kernel32's PE.
+    assert!(lookup("kernel32.dll", "NtAllocateVirtualMemory").is_some());
+    assert!(!kernel32.image_exports().any(|e| e.name == "NtAllocateVirtualMemory"));
 
     let msvcrt = win32_rt::find_builtin("msvcrt.dll").unwrap();
     assert!(!msvcrt.image_exports().any(|e| e.name == "expm1"));
@@ -181,7 +199,11 @@ fn versioned_dll_slots_keep_their_own_call_shapes() {
     for slot in [10, 11, 12, 1142] {
         assert_ne!(lookup_ordinal("wsock32", slot), lookup_ordinal("ws2_32", slot));
     }
-    assert!(lookup_ordinal("odbccu32", 6).is_none());
+    // ODBCCU32 owns a Wine exception here, never ODBC32's SQLColAttributes.
+    let release = lookup("odbccu32", "ReleaseCLStmtResources").unwrap();
+    assert!(win32_rt::is_wine_stub(release));
+    assert_eq!(lookup_ordinal("odbccu32", 6), Some(release));
+    assert_ne!(lookup_ordinal("odbc32", 6), Some(release));
     assert!(lookup("odbccu32", "SQLColAttributes").is_none());
     assert!(lookup("wsock32", "WSASocketW").is_none());
     assert!(lookup("kernelbase", "NtAllocateVirtualMemory").is_none());
@@ -193,12 +215,12 @@ fn versioned_dll_slots_keep_their_own_call_shapes() {
 #[test]
 fn d3dx_sdk_images_include_exactly_their_local_entries_and_named_forwards() {
     use port_manifest::d3dx_forwards;
-    let mut count = 0;
-    for (series, first, check) in [
-        (9, 24, "D3DXCheckVersion"),
-        (10, 33, "D3DX10CheckVersion"),
-        (11, 42, "D3DX11CheckVersion"),
+    for (series, first, check, expected) in [
+        (9, 24, "D3DXCheckVersion", 5_981),
+        (10, 33, "D3DX10CheckVersion", 1_709),
+        (11, 42, "D3DX11CheckVersion", 43),
     ] {
+        let mut count = 0;
         let latest = format!("d3dx{series}_43.dll");
         for sdk in first..43 {
             let dll = format!("d3dx{series}_{sdk}.dll");
@@ -220,8 +242,8 @@ fn d3dx_sdk_images_include_exactly_their_local_entries_and_named_forwards() {
             }
             assert_eq!(image.len(), module.exports.len() + d3dx_forwards::names(&dll).count());
         }
+        assert_eq!(count, expected, "D3DX{series} SDK forwards");
     }
-    assert_eq!(count, 5_011 + 1_518 + 41);
     for dll in ["d3dx9_23.dll", "d3dx9_43.dll", "d3dx10_32.dll", "d3dx11_41.dll"] {
         assert_eq!(d3dx_forwards::names(dll).count(), 0);
     }

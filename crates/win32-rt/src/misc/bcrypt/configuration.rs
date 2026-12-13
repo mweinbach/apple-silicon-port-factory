@@ -8,9 +8,10 @@
 //! context. The remaining Win64 layouts follow bcrypt.h and ncrypt.h.
 
 pub(super) mod custom;
+pub(super) mod registration;
 
 use super::{
-    cng_algorithms, wide_bytes, BCRYPT_CIPHER_INTERFACE, BCRYPT_RNG_INTERFACE,
+    cng_algorithms, wide_bytes, BCRYPT_CIPHER_INTERFACE, BCRYPT_KEY_DERIVATION_INTERFACE, BCRYPT_RNG_INTERFACE,
     MS_PRIMITIVE_PROVIDER, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_BUFFER_SIZE,
     STATUS_INVALID_PARAMETER, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED, STATUS_NO_MEMORY,
     STATUS_SUCCESS,
@@ -168,6 +169,8 @@ pub(super) unsafe fn registered_providers(size: *mut u32, out: *mut *mut u8) -> 
         if schannel_suite_names().len() != 0 {
             providers.push(MS_SCHANNEL_PROVIDER);
         }
+        let custom = registration::snapshot();
+        providers.extend(custom.iter().map(|reg| reg.name.as_str()));
         Ok(Reply::names(&providers))
     })
 }
@@ -192,7 +195,25 @@ fn user_mode(mode: u32) -> Result<(), i32> {
 // Use the same bounded CNG name convention as the provider entry points.
 // Reject truncated and malformed input so two guest names cannot alias.
 pub(super) unsafe fn identifier(ptr: *const u16) -> Result<String, i32> {
-    let units = crate::strings::read_wide_units_z(ptr, 512);
+    if ptr.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let mut units = Vec::new();
+    let mut at = ptr;
+    while units.len() < 512 {
+        // Do not probe an unmapped next page after a final NUL.
+        let room = ((4096 - (at as usize & 4095)) / 2).max(1).min(512 - units.len());
+        if crate::kernel32::memory::inaccessible(at as usize, room * 2, false).is_some() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let part = crate::strings::read_wide_units_z(at, room);
+        let end = part.len() < room;
+        units.extend(part);
+        if end {
+            break;
+        }
+        at = at.add(room);
+    }
     if units.is_empty() || units.len() == 512 {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -227,7 +248,7 @@ impl Context {
 
     fn functions(&self, interface: u32) -> Result<Vec<&'static str>, i32> {
         let functions: Vec<_> = match (self, interface) {
-            (Self::Default, BCRYPT_CIPHER_INTERFACE..=BCRYPT_RNG_INTERFACE) => cng_algorithms()
+            (Self::Default, BCRYPT_CIPHER_INTERFACE..=BCRYPT_KEY_DERIVATION_INTERFACE) => cng_algorithms()
                 .filter(|a| a.class() == interface)
                 .map(|a| a.name.as_ref())
                 .collect(),
@@ -366,7 +387,7 @@ pub unsafe extern "win64" fn BCryptQueryProviderRegistration(
             return Err(STATUS_NOT_SUPPORTED);
         }
         if !provider.eq_ignore_ascii_case(MS_PRIMITIVE_PROVIDER) {
-            return Err(STATUS_NOT_FOUND);
+            return registration::find(&provider).ok_or(STATUS_NOT_FOUND)?.registration(interface);
         }
         if !(BCRYPT_CIPHER_INTERFACE..=BCRYPT_RNG_INTERFACE).contains(&interface) {
             return Err(STATUS_NOT_FOUND);
@@ -443,11 +464,20 @@ pub unsafe extern "win64" fn BCryptResolveProviders(
         ) {
             return Err(STATUS_NOT_SUPPORTED);
         }
-        if !provider.is_null() && !identifier(provider)?.eq_ignore_ascii_case(MS_PRIMITIVE_PROVIDER)
-        {
-            return Err(STATUS_NOT_FOUND);
+        let mut selected = None;
+        if !provider.is_null() {
+            let name = identifier(provider)?;
+            if !name.eq_ignore_ascii_case(MS_PRIMITIVE_PROVIDER) {
+                let registration = registration::find(&name).ok_or(STATUS_NOT_FOUND)?;
+                functions.retain(|f| registration.supports(f));
+                if functions.is_empty() {
+                    return Err(STATUS_NOT_FOUND);
+                }
+                selected = Some(registration);
+            }
         }
-        // There is exactly one user-mode provider per supported primitive.
+        // Explicit requests can name a guest registration. The built-in
+        // primitive remains the default for all contexts.
         if flags & CRYPT_ALL_FUNCTIONS == 0 {
             functions.truncate(1);
         }
@@ -457,7 +487,8 @@ pub unsafe extern "win64" fn BCryptResolveProviders(
             let entry = reply.object(entries + 8 * i, 56); // CRYPT_PROVIDER_REF
             reply.ulong(entry, interface);
             reply.string(entry + 8, name);
-            reply.string(entry + 16, MS_PRIMITIVE_PROVIDER);
+            let provider_name = selected.as_ref().map_or(MS_PRIMITIVE_PROVIDER, |r| r.name.as_str());
+            reply.string(entry + 16, provider_name);
             if let Some(function) = context.entry(interface, name) {
                 function.write_properties(&mut reply, entry);
             }

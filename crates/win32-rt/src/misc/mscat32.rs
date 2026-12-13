@@ -5,15 +5,25 @@
 //! with another provider's DllRegisterServer.
 
 pub use super::wintrust::{
-    CryptCATAdminAcquireContext, CryptCATAdminCalcHashFromFileHandle,
+    CryptCATAdminAcquireContext, CryptCATAdminAddCatalog, CryptCATAdminCalcHashFromFileHandle,
     CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
-    CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext, CryptCATClose,
-    CryptCATEnumerateAttr, CryptCATEnumerateCatAttr, CryptCATEnumerateMember, CryptCATGetAttrInfo,
-    CryptCATGetCatAttrInfo, CryptCATGetMemberInfo, CryptCATOpen, IsCatalogFile,
+    CryptCATAdminReleaseContext, CryptCATCDFClose, CryptCATCDFEnumAttributes,
+    CryptCATCDFEnumAttributesWithCDFTag, CryptCATCDFEnumCatAttributes, CryptCATCDFEnumMembers,
+    CryptCATCDFEnumMembersByCDFTag, CryptCATCDFEnumMembersByCDFTagEx, CryptCATCDFOpen,
+    CryptCATCatalogInfoFromContext, CryptCATClose, CryptCATEnumerateAttr, CryptCATEnumerateCatAttr,
+    CryptCATEnumerateMember, CryptCATGetAttrInfo, CryptCATGetCatAttrInfo, CryptCATGetMemberInfo,
+    CryptCATHandleFromStore, CryptCATOpen, CryptCATPersistStore, CryptCATPutAttrInfo,
+    CryptCATPutCatAttrInfo, CryptCATPutMemberInfo, CryptCATStoreFromHandle, IsCatalogFile,
 };
+// @exports CryptCATAdminAddCatalog
 // @exports CryptCATAdminAcquireContext CryptCATAdminCalcHashFromFileHandle
 // @exports CryptCATAdminEnumCatalogFromHash CryptCATAdminReleaseCatalogContext
 // @exports CryptCATAdminReleaseContext CryptCATCatalogInfoFromContext CryptCATClose
+// @exports CryptCATCDFOpen CryptCATCDFClose CryptCATCDFEnumCatAttributes
+// @exports CryptCATCDFEnumMembers CryptCATCDFEnumMembersByCDFTag CryptCATCDFEnumMembersByCDFTagEx
+// @exports CryptCATCDFEnumAttributes CryptCATCDFEnumAttributesWithCDFTag
+// @exports CryptCATHandleFromStore CryptCATPersistStore CryptCATPutAttrInfo
+// @exports CryptCATPutCatAttrInfo CryptCATPutMemberInfo CryptCATStoreFromHandle
 // @exports CryptCATEnumerateAttr CryptCATEnumerateCatAttr CryptCATEnumerateMember
 // @exports CryptCATGetAttrInfo CryptCATGetCatAttrInfo CryptCATGetMemberInfo CryptCATOpen IsCatalogFile
 
@@ -76,7 +86,10 @@ mod tests {
         }
         // WinTrust's catalog tests also type-check the nine read-only
         // member and attribute functions against both DLL tables.
-        assert_eq!(crate::lookup_ordinal("mscat32.dll", 1), None);
+        assert_eq!(
+            crate::lookup_ordinal("mscat32.dll", 1),
+            crate::lookup("mscat32.dll", "CryptCATVerifyMember")
+        );
         for name in [
             "SfcIsFileProtected",
             "WinVerifyTrust",

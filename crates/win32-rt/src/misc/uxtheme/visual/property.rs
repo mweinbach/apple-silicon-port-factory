@@ -40,7 +40,7 @@ impl Property {
         ]))
     }
 
-    fn number(&self, id: i32) -> Option<i32> {
+    pub(super) fn number(&self, id: i32) -> Option<i32> {
         match self.kind {
             Kind::Int | Kind::Size | Kind::Position | Kind::Margins | Kind::IntList => {
                 self.numbers().next()?.ok()
@@ -53,7 +53,7 @@ impl Property {
         }
     }
 
-    fn font(&self, dpi: u32) -> Option<[u8; 92]> {
+    pub(super) fn font(&self, dpi: u32) -> Option<[u8; 92]> {
         if self.kind != Kind::Font {
             return None;
         }

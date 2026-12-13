@@ -442,7 +442,7 @@ enum SamObject {
     Server,
     Domain { domain_idx: usize },
     User { domain_idx: usize, rid: u32 },
-    Group { domain_idx: usize, rid: u32 },
+    Group { domain_idx: usize, rid: u32, access: DWORD },
     Alias { domain_idx: usize, rid: u32 },
 }
 
@@ -835,7 +835,7 @@ pub unsafe extern "win64" fn SamOpenUser(
 
 pub unsafe extern "win64" fn SamOpenGroup(
     domain_handle: HANDLE,
-    _desired_access: DWORD,
+    desired_access: DWORD,
     group_id: ULONG,
     group_handle: *mut HANDLE,
 ) -> NTSTATUS {
@@ -856,6 +856,7 @@ pub unsafe extern "win64" fn SamOpenGroup(
         SamObject::Group {
             domain_idx,
             rid: group_id,
+            access: desired_access,
         },
     );
     std::ptr::write_unaligned(group_handle, h);
@@ -1766,7 +1767,7 @@ pub unsafe extern "win64" fn SamDeleteUser(user_handle: HANDLE) -> NTSTATUS {
 pub unsafe extern "win64" fn SamCreateGroupInDomain(
     domain_handle: HANDLE,
     group_name: *const SamUnicodeString,
-    _desired_access: DWORD,
+    desired_access: DWORD,
     group_handle: *mut HANDLE,
     relative_id: *mut ULONG,
 ) -> NTSTATUS {
@@ -1798,7 +1799,7 @@ pub unsafe extern "win64" fn SamCreateGroupInDomain(
         comment: String::new(),
         members: Vec::new(),
     });
-    let h = alloc_handle(&mut db, SamObject::Group { domain_idx, rid });
+    let h = alloc_handle(&mut db, SamObject::Group { domain_idx, rid, access: desired_access });
     std::ptr::write_unaligned(group_handle, h);
     std::ptr::write_unaligned(relative_id, rid);
     STATUS_SUCCESS
@@ -1807,7 +1808,7 @@ pub unsafe extern "win64" fn SamCreateGroupInDomain(
 pub unsafe extern "win64" fn SamDeleteGroup(group_handle: HANDLE) -> NTSTATUS {
     let mut db = sam_db().lock().unwrap_or_else(|e| e.into_inner());
     let (domain_idx, rid) = match db.handles.get(&(group_handle as usize)) {
-        Some(SamObject::Group { domain_idx, rid }) => (*domain_idx, *rid),
+        Some(SamObject::Group { domain_idx, rid, .. }) => (*domain_idx, *rid),
         _ => return STATUS_INVALID_HANDLE,
     };
     db.handles.remove(&(group_handle as usize));
@@ -1900,7 +1901,7 @@ pub unsafe extern "win64" fn SamQueryInformationGroup(
     let (name, comment) = {
         let db = sam_db().lock().unwrap_or_else(|e| e.into_inner());
         let (domain_idx, rid) = match db.handles.get(&(group_handle as usize)) {
-            Some(SamObject::Group { domain_idx, rid }) => (*domain_idx, *rid),
+            Some(SamObject::Group { domain_idx, rid, .. }) => (*domain_idx, *rid),
             _ => return STATUS_INVALID_HANDLE,
         };
         let Some(g) = db.domains[domain_idx].groups.iter().find(|g| g.rid == rid) else {
@@ -1975,7 +1976,7 @@ pub unsafe extern "win64" fn SamGetMembersInGroup(
     let members = {
         let db = sam_db().lock().unwrap_or_else(|e| e.into_inner());
         let (domain_idx, rid) = match db.handles.get(&(group_handle as usize)) {
-            Some(SamObject::Group { domain_idx, rid }) => (*domain_idx, *rid),
+            Some(SamObject::Group { domain_idx, rid, .. }) => (*domain_idx, *rid),
             _ => return STATUS_INVALID_HANDLE,
         };
         let Some(g) = db.domains[domain_idx].groups.iter().find(|g| g.rid == rid) else {
@@ -2056,7 +2057,7 @@ pub unsafe extern "win64" fn SamAddMemberToGroup(
 ) -> NTSTATUS {
     let mut db = sam_db().lock().unwrap_or_else(|e| e.into_inner());
     let (domain_idx, rid) = match db.handles.get(&(group_handle as usize)) {
-        Some(SamObject::Group { domain_idx, rid }) => (*domain_idx, *rid),
+        Some(SamObject::Group { domain_idx, rid, .. }) => (*domain_idx, *rid),
         _ => return STATUS_INVALID_HANDLE,
     };
     let Some(g) = db.domains[domain_idx].groups.iter_mut().find(|g| g.rid == rid) else {
@@ -2074,7 +2075,7 @@ pub unsafe extern "win64" fn SamRemoveMemberFromGroup(
 ) -> NTSTATUS {
     let mut db = sam_db().lock().unwrap_or_else(|e| e.into_inner());
     let (domain_idx, rid) = match db.handles.get(&(group_handle as usize)) {
-        Some(SamObject::Group { domain_idx, rid }) => (*domain_idx, *rid),
+        Some(SamObject::Group { domain_idx, rid, .. }) => (*domain_idx, *rid),
         _ => return STATUS_INVALID_HANDLE,
     };
     let Some(g) = db.domains[domain_idx].groups.iter_mut().find(|g| g.rid == rid) else {
@@ -2184,7 +2185,77 @@ pub unsafe extern "win64" fn SamQuerySecurityObject(_h: HANDLE, _si: ULONG, sd: 
 pub unsafe extern "win64" fn SamRemoveMemberFromForeignDomain(_d: HANDLE, _m: *const u8) -> NTSTATUS { STATUS_NOT_IMPLEMENTED }
 pub unsafe extern "win64" fn SamSetInformationAlias(_h: HANDLE, _c: ULONG, _b: LPVOID) -> NTSTATUS { STATUS_ACCESS_DENIED }
 pub unsafe extern "win64" fn SamSetInformationDomain(_h: HANDLE, _c: ULONG, _b: LPVOID) -> NTSTATUS { STATUS_ACCESS_DENIED }
-pub unsafe extern "win64" fn SamSetInformationGroup(_h: HANDLE, _c: ULONG, _b: LPVOID) -> NTSTATUS { STATUS_ACCESS_DENIED }
+// [MS-SAMR] 2.2.1.5 and SamrSetInformationGroup. Only guest-created
+// groups are mutable. Never apply these writes to built-in accounts.
+pub unsafe extern "win64" fn SamSetInformationGroup(
+    group_handle: HANDLE,
+    info_class: ULONG,
+    buffer: LPVOID,
+) -> NTSTATUS {
+    use crate::kernel32::memory::inaccessible;
+    const GROUP_WRITE_ACCOUNT: DWORD = 0x0000_0002;
+    const GENERIC_WRITE: DWORD = 0x4000_0000;
+    const GENERIC_ALL: DWORD = 0x1000_0000;
+    let mut db = sam_db().lock().unwrap_or_else(|e| e.into_inner());
+    let (domain_idx, rid, access) = match db.handles.get(&(group_handle as usize)) {
+        Some(SamObject::Group { domain_idx, rid, access }) => (*domain_idx, *rid, *access),
+        _ => return STATUS_INVALID_HANDLE,
+    };
+    if rid < 1000 || access & (GROUP_WRITE_ACCOUNT | GENERIC_WRITE | GENERIC_ALL) == 0 {
+        return STATUS_ACCESS_DENIED;
+    }
+    let dom = &mut db.domains[domain_idx];
+    let Some(pos) = dom.groups.iter().position(|g| g.rid == rid) else {
+        return STATUS_NO_SUCH_GROUP;
+    };
+    if !matches!(info_class, 2 | 4) {
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    if buffer.is_null()
+        || inaccessible(buffer as usize, std::mem::size_of::<SamUnicodeString>(), false).is_some()
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let data = buffer.cast::<SamUnicodeString>().read_unaligned();
+    if data.len % 2 != 0 || data.len > data.max
+        || (data.len != 0 && (data.buf.is_null()
+            || inaccessible(data.buf as usize, usize::from(data.len), false).is_some()))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let text = if data.len == 0 {
+        String::new()
+    } else {
+        let units = crate::strings::read_wide_slice(data.buf, usize::from(data.len) / 2);
+        let Ok(text) = String::from_utf16(&units) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        text
+    };
+    if text.contains('\0') {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if info_class == 4 {
+        dom.groups[pos].comment = text;
+        return STATUS_SUCCESS;
+    }
+    if text.is_empty() || data.len > 512 || text.ends_with('.')
+        || text.chars().any(|c| c.is_control() || r#""/\[]:;|=,+*?<>"#.contains(c))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if dom.groups.iter().any(|g| g.rid != rid && g.name.eq_ignore_ascii_case(&text)) {
+        return STATUS_GROUP_EXISTS;
+    }
+    if dom.users.iter().any(|u| u.name.eq_ignore_ascii_case(&text)) {
+        return STATUS_USER_EXISTS;
+    }
+    if dom.aliases.iter().any(|a| a.name.eq_ignore_ascii_case(&text)) {
+        return STATUS_ALIAS_EXISTS;
+    }
+    dom.groups[pos].name = text;
+    STATUS_SUCCESS
+}
 pub unsafe extern "win64" fn SamSetInformationUser(_h: HANDLE, _c: ULONG, _b: LPVOID) -> NTSTATUS { STATUS_ACCESS_DENIED }
 pub unsafe extern "win64" fn SamSetMemberAttributesOfGroup(_h: HANDLE, _m: ULONG, _a: ULONG) -> NTSTATUS { STATUS_ACCESS_DENIED }
 pub unsafe extern "win64" fn SamSetSecurityObject(_h: HANDLE, _si: ULONG, _sd: LPVOID) -> NTSTATUS { STATUS_ACCESS_DENIED }

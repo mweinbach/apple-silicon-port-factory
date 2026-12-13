@@ -4,6 +4,26 @@ use crate::strings::{from_ansi, from_wide, to_wide_z};
 use crate::teb::set_last_error;
 use crate::types::{err::ERROR_INVALID_PARAMETER, BOOL, FALSE, LPCSTR, LPCWSTR, LPVOID, TRUE};
 
+mod serial;
+// @exports ClearCommBreak ClearCommError EscapeCommFunction GetCommConfig GetCommMask
+// @exports GetCommModemStatus GetCommProperties GetCommState GetCommTimeouts PurgeComm
+// @exports SetCommBreak SetCommConfig SetCommMask SetCommState SetCommTimeouts SetupComm
+// @exports TransmitCommChar WaitCommEvent
+pub use serial::{
+    ClearCommBreak, ClearCommError, EscapeCommFunction, GetCommConfig, GetCommMask,
+    GetCommModemStatus, GetCommProperties, GetCommState, GetCommTimeouts, PurgeComm, SetCommBreak,
+    SetCommConfig, SetCommMask, SetCommState, SetCommTimeouts, SetupComm, TransmitCommChar,
+    WaitCommEvent,
+};
+
+mod defaults;
+// @exports CommConfigDialogA CommConfigDialogW GetDefaultCommConfigA GetDefaultCommConfigW
+// @exports SetDefaultCommConfigA SetDefaultCommConfigW
+pub use defaults::{
+    CommConfigDialogA, CommConfigDialogW, GetDefaultCommConfigA, GetDefaultCommConfigW,
+    SetDefaultCommConfigA, SetDefaultCommConfigW,
+};
+
 // Serial control strings. Adapted from Wine 12.0-rc2 dlls/kernel32/comm.c
 // (Erik Bos, Copyright 1996 Marcus Meissner), LGPL-2.1-or-later.
 // A command updates only the fields named by the caller. Collect those changes

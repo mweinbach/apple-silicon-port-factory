@@ -15,24 +15,39 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 <!-- opsdb:catalog -->
 
 - x86-64 operations — 58 families (57 JIT_ARM64, 1 TRAP_BOUNDARY), 1049 distinct mnemonics, 5995 cataloged vectors.
-- Win32 — 48702 exports across 602 DLLs (48702 real, 0 partial, 0 stub, 0 failing).
+- Win32 — 62794 exports across 625 DLLs (57972 real, 118 partial, 4554 stub, 150 failing).
 - Stub inventory — 0 sites across 0 DLLs.
 - A64 emitter — 1196 test words checked against 4743 encoding forms.
 
 <!-- /opsdb:catalog -->
 
 `cargo opsdb -- doctor` verifies these counts. The tiers and vector counts are catalog
-metadata. Win32 `real` means the source scanner found no stub marker
-in the implementation. Individual API behavior still needs a guest test.
+metadata. A Win32 `real` label means the scanner found no stub marker or declared
+provider limitation. Individual API behavior still needs a guest test.
 
 ### Windows API bindings
 
-The [Wine 12.0-rc2 audit](WINE_BINDINGS.md) covers 594 x64 DLL specs. Of 71,805
-public names, the runtime resolves 60,592, including redirects. The catalog and
-runtime agree on all 4,137 fixed slots. There are still 11,213 unresolved names
-and 827 vacant anonymous slots. The [guest tests](../crates/port-loader/tests/wine_guest_corpus.rs)
-check selected operations through the x64 ABI. The [implementation notes](stub-backlog.d/wine12.md)
-record limits on file formats, services, devices and cross-process behavior.
+The [Wine 12.0-rc2 audit](WINE_BINDINGS.md#local-wine-12-follow-up) covers 594 x64 DLL
+specifications. Of the original 12,040 gaps, 7,212 named and 259 anonymous keys now
+reach providers or forwards. This includes all 263 priority ordinals. Another 3,986
+names and 568 anonymous slots raise the noncontinuable Wine stub exception. These
+entries may affect feature detection and cannot be counted as working implementations.
+
+The default scan leaves only the 15 opt-in `wine-extensions` names unresolved.
+The feature build resolves all 71,805 public names. The new NTDLL routes cover guest
+I/O, process, thread, stack and environment operations. WineD3D executes bounded
+direct and indirect DXBC compute on the CPU. All 1,475 anonymous slots are occupied and no bound
+ordinal conflicts were found. See [provider limits](../crates/win32-rt/src/provider_limits.tsv)
+and [behavioral follow-ups](stub-backlog.d/wine12.md) before interpreting coverage.
+
+The ARM64 synthetic PE check covers 625 modules, 75,110 names and 5,459 fixed slots.
+Its 2,133 data exports refer to 990 objects, including 14 fixed data slots. The
+[placement code](../crates/port-loader/src/builtin_image/placement.rs) uses a bounded
+16 MiB writable, non-executable reserve. Legacy x86-64 retains a lookup-only fallback
+for unrepresentable RVAs. The [local verification results](WINE_BINDINGS.md#local-verification-on-13-december-2026)
+include all 987 default guests, 25 compiler-generated fixtures and the feature-only
+LDAP probe. Both Swift hosts linked. A synthetic x64 environment and feature
+isolation probe passed on the iOS simulator. Physical device execution was outside scope.
 
 ### Diagnostics delivered in #11 and #12
 

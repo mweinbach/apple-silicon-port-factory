@@ -1,4 +1,4 @@
-//! Read-only catalog administration. Adapted from Wine 12.0-rc2
+//! Guest catalog administration. Adapted from Wine 12.0-rc2
 //! dlls/wintrust/{crypt.c,wintrust.spec,tests/crypt.c} and include/mscat.h.
 //! Copyright 2000-2002 Stuart Caie, 2002 Patrik Stridvall, 2003 Greg Turner,
 //! 2004 Francois Gouget, 2006 James Hawkins, 2007 Paul Vriens, 2008 Hans Leidekker for CodeWeavers,
@@ -17,8 +17,10 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::Arc;
 
+mod install;
+pub use install::{CryptCATAdminAddCatalog, CryptCATAdminRemoveCatalog};
 mod hash;
-pub(super) use hash::read_pe_digest;
+pub(super) use hash::{digest as member_digest, read_pe_digest};
 
 type Result<T> = std::result::Result<T, u32>;
 pub(super) const NTE_BAD_ALGID: u32 = 0x8009_0008;

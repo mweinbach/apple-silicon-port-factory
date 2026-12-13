@@ -10,6 +10,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
+mod controls;
+pub(crate) use controls::guest_file_cache_limits;
+// @exports GetSystemFileCacheSize SetSystemFileCacheSize AllocateUserPhysicalPages
+// @exports AllocateUserPhysicalPagesNuma FreeUserPhysicalPages MapUserPhysicalPages
+pub use controls::{
+    GetSystemFileCacheSize, SetSystemFileCacheSize, AllocateUserPhysicalPages,
+    AllocateUserPhysicalPagesNuma, FreeUserPhysicalPages, MapUserPhysicalPages,
+};
+
+mod working_set;
+pub(super) use working_set::trim_guest_private_pages;
+
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
@@ -262,6 +274,9 @@ struct Alloc {
     // Only anonymous sections are eligible for MEM_RESET among views.
     // Missing path metadata alone does not establish pagefile backing.
     pagefile: bool,
+    // Synthetic DLLs contain guest thunks. ARM64 executes their registered
+    // implementations, never the bytes of the PE mapping itself.
+    builtin_image: bool,
     write_watch: bool,
     placeholder: Placeholder,
     /// Zero for ordinary views. Only explicit NT data owners request an ID.
@@ -310,6 +325,19 @@ impl VmState {
     fn alloc_containing(&self, addr: usize) -> Option<(usize, Alloc)> {
         let (&b, a) = self.allocs.range(..=addr).next_back()?;
         (addr < b + a.size).then_some((b, *a))
+    }
+    /// Keep guest execute rights in the VM registry. A synthetic PE has
+    /// non-executable backing on ARM64, including when restoring an RX thunk
+    /// after a guest patch or consuming a guard on a sibling subpage.
+    fn host_page_protection(&self, page: usize, prot: i32) -> i32 {
+        if cfg!(target_arch = "aarch64")
+            && prot & libc::PROT_EXEC != 0
+            && self.alloc_containing(page).is_some_and(|(_, view)| view.builtin_image)
+        {
+            prot & !libc::PROT_EXEC
+        } else {
+            prot
+        }
     }
     /// A partial guest tail still occupies the end of a host page. Do
     /// not rediscover that padding as a host stack or heap allocation.
@@ -543,7 +571,7 @@ impl VmState {
         } else {
             host_prot
         };
-        host_mprotect(hp, HOST_PAGE, final_prot)
+        host_mprotect(hp, HOST_PAGE, self.host_page_protection(hp, final_prot))
     }
     /// Returns `true` if any committed 4 KiB subpage in the enclosing `HOST_PAGE`
     /// outside `exclude_range` (if given) is non-writable (e.g. `PAGE_READONLY` or
@@ -693,7 +721,7 @@ unsafe fn apply_range_host_prot(vm: &VmState, start: usize, end: usize, prot: u3
                 host_prot
             }
         };
-        let rc = host_mprotect(hp, HOST_PAGE, p);
+        let rc = host_mprotect(hp, HOST_PAGE, vm.host_page_protection(hp, p));
         if rc != 0 {
             return rc;
         }
@@ -1226,9 +1254,18 @@ pub unsafe fn consume_guard_page(fault_addr: usize) -> Option<GuardConsumeResult
 /// Register a PE image (or other host-managed range) so VirtualQuery
 /// reports it as MEM_IMAGE with the given per-range protections.
 pub fn register_image(base: usize, size: usize, ranges: &[(usize, usize, u32)]) {
+    register_image_view(base, size, ranges, false);
+}
+
+/// Register synthetic DLL thunks separately from file-backed PE code.
+pub fn register_builtin_image(base: usize, size: usize, ranges: &[(usize, usize, u32)]) {
+    register_image_view(base, size, ranges, true);
+}
+
+fn register_image_view(base: usize, size: usize, ranges: &[(usize, usize, u32)], builtin_image: bool) {
     let mut vm = vm_lock();
     vm.allocs.insert(base, Alloc {
-        size, prot: PAGE_EXECUTE_WRITECOPY, kind: MEM_IMAGE, pagefile: false,
+        size, prot: PAGE_EXECUTE_WRITECOPY, kind: MEM_IMAGE, pagefile: false, builtin_image,
         write_watch: false, placeholder: Placeholder::Ordinary, generation: 0,
     });
     vm.set_range(base, base + size, MEM_COMMIT, PAGE_READONLY);
@@ -1321,7 +1358,7 @@ pub(super) fn register_section_view(base: usize, size: usize, prot: u32, pagefil
     {
         let mut vm = vm_lock();
         vm.allocs.insert(base, Alloc {
-            size, prot, kind: MEM_MAPPED, pagefile, write_watch: false,
+            size, prot, kind: MEM_MAPPED, pagefile, builtin_image: false, write_watch: false,
             placeholder: Placeholder::Ordinary, generation: 0,
         });
         vm.set_range(base, base + size, MEM_COMMIT, prot);
@@ -1790,7 +1827,7 @@ unsafe fn virtual_alloc_tagged(
         })?;
         let placeholder = if placeholder { Placeholder::Free } else { Placeholder::Ordinary };
         vm.allocs.insert(base, Alloc {
-            size: sz, prot, kind: MEM_PRIVATE, pagefile: false, write_watch, placeholder, generation,
+            size: sz, prot, kind: MEM_PRIVATE, pagefile: false, builtin_image: false, write_watch, placeholder, generation,
         });
         vm.set_range(base, base + sz, MEM_RESERVE, 0);
         if ty & MEM_COMMIT != 0 {
@@ -3893,8 +3930,14 @@ pub unsafe extern "win64" fn HeapValidate(h: HANDLE, flags: u32, p: *const c_voi
     crate::ntdll::RtlValidateHeap(h, flags, p) as BOOL
 }
 
-pub unsafe extern "win64" fn HeapCompact(_h: HANDLE, _f: u32) -> usize {
-    0x10_0000
+pub unsafe extern "win64" fn HeapCompact(h: HANDLE, flags: u32) -> usize {
+    match crate::heap::compact_capacity(h, flags) {
+        Ok(n) => n,
+        Err(status) => {
+            crate::teb::set_last_error(crate::ntdll::ntstatus_to_win32(status as u32));
+            0
+        }
+    }
 }
 
 pub unsafe extern "win64" fn HeapLock(h: HANDLE) -> BOOL {
@@ -4007,6 +4050,11 @@ const ERROR_NOT_LOCKED: u32 = 158;
 struct GlobalSlot {
     state: std::sync::atomic::AtomicUsize,
     data: std::sync::atomic::AtomicUsize,
+}
+
+pub(crate) fn global_handle_bounds() -> [usize; 2] {
+    let slots = GLOBAL_SLOTS.as_ptr_range();
+    [slots.start as usize, slots.end as usize]
 }
 
 static GLOBAL_SLOTS: [GlobalSlot; 0x10000] = [const {

@@ -22,6 +22,7 @@ const _: () = assert!(size_of::<GestureConfig>() == CONFIG_SIZE);
 #[derive(Clone, Default)]
 struct Choices {
     flags: Option<u32>,
+    hit_testing: u32,
     gestures: [GestureConfig; 8],
 }
 
@@ -49,6 +50,34 @@ fn validate(hwnd: HWND, owner: bool) -> Result<usize, u32> {
 
 pub(super) fn flags(hwnd: usize) -> Option<u32> {
     WINDOWS.get()?.lock().unwrap().get(&hwnd)?.flags
+}
+
+pub unsafe extern "win64" fn RegisterTouchHitTestingWindow(hwnd: HWND, mode: u32) -> BOOL {
+    let id = match validate(hwnd, true) {
+        Ok(id) => id,
+        Err(code) => return fail(code),
+    };
+    if mode > 2 {
+        return fail(INVALID);
+    }
+    choices().lock().unwrap().entry(id).or_default().hit_testing = mode;
+    TRUE
+}
+
+pub(super) fn hit_receiver(hwnd: usize) -> Option<usize> {
+    let values = WINDOWS.get()?;
+    let ancestors = chain(hwnd, true);
+    let map = values.lock().unwrap();
+    let mut receiver = None;
+    for handle in ancestors {
+        match map.get(&handle).map(|v| v.hit_testing) {
+            // TOUCH_HIT_TESTING_NONE also excludes descendants.
+            Some(2) => return None,
+            Some(1) if receiver.is_none() => receiver = Some(handle),
+            _ => (),
+        }
+    }
+    receiver
 }
 
 pub unsafe extern "win64" fn RegisterTouchWindow(hwnd: HWND, flags: u32) -> BOOL {

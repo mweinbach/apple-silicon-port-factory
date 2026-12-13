@@ -131,6 +131,7 @@ pub const STATUS_BREAKPOINT: u32 = 0x8000_0003;
 pub const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
 pub const MS_VC_EXCEPTION_SET_THREAD_NAME: u32 = 0x406D_1388;
 pub const CXX_EXCEPTION: u32 = 0xE06D_7363;
+pub(crate) const EXCEPTION_WINE_STUB: u32 = 0x8000_0100; // Wine include/winternl.h
 pub const DBG_PRINTEXCEPTION_C: u32 = 0x4001_0006;
 pub const DBG_PRINTEXCEPTION_WIDE_C: u32 = 0x4001_000A;
 
@@ -2269,6 +2270,8 @@ pub fn describe_exception(rec: &ExceptionRecord) -> String {
         CXX_EXCEPTION => "C++ exception (0xE06D7363)",
         STATUS_BREAKPOINT => "BREAKPOINT",
         STATUS_ILLEGAL_INSTRUCTION => "ILLEGAL_INSTRUCTION",
+        STATUS_NONCONTINUABLE_EXCEPTION => "NONCONTINUABLE_EXCEPTION",
+        EXCEPTION_WINE_STUB => "EXCEPTION_WINE_STUB",
         STATUS_STACK_BUFFER_OVERRUN => "STACK_BUFFER_OVERRUN/__fastfail",
         0xC06D_007E => "DELAYLOAD module not found (VcppException ERROR_MOD_NOT_FOUND)",
         0xC06D_007F => "DELAYLOAD proc not found (VcppException ERROR_PROC_NOT_FOUND)",
@@ -2710,7 +2713,7 @@ pub(crate) unsafe fn raise_export_exception(
     raise_export_exception_with_flags(host, dll, name, code, 0, info);
 }
 
-fn export_exception_record(code: u32, address: u64, flags: u32, info: &[u64]) -> ExceptionRecord {
+pub(crate) fn export_exception_record(code: u32, address: u64, flags: u32, info: &[u64]) -> ExceptionRecord {
     let mut record = guest_exception_record(code, address, info);
     record.flags = flags & EXCEPTION_NONCONTINUABLE;
     record
@@ -2852,6 +2855,45 @@ pub unsafe fn dispatch_exception(rec: &mut ExceptionRecord, ctx: &mut Context) {
     dispatch_exception_at(rec, ctx, Cur::Host)
 }
 
+// RaiseException's EXCEPTION_NONCONTINUABLE contract applies even when a
+// handler asks to resume before the SEH walk. Remember the original flags
+// before handing a mutable record to guest code. A second illegal resume
+// must not recurse forever. Wine 12.0-rc2 dlls/ntdll/signal_x86_64.c
+// (Alexandre Julliard) and dlls/ntdll/exception.c (Turchanov Sergey and
+// Alexandre Julliard), LGPL-2.1-or-later, supply the frame-handler status
+// and RtlRaiseStatus record. Also reject illegal vectored/filter resumes
+// per the Windows RaiseException contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InvalidContinuation {
+    RaiseStatus,
+    Terminate,
+}
+
+impl InvalidContinuation {
+    fn for_exception(rec: &ExceptionRecord) -> Option<Self> {
+        if rec.flags & EXCEPTION_NONCONTINUABLE == 0 {
+            None
+        } else if rec.code == STATUS_NONCONTINUABLE_EXCEPTION {
+            Some(Self::Terminate)
+        } else {
+            Some(Self::RaiseStatus)
+        }
+    }
+
+    unsafe fn reject(self, ctx: &mut Context, cur: Cur) -> ! {
+        log::error!("handler tried to continue a noncontinuable exception");
+        if self == Self::RaiseStatus {
+            let mut status = export_exception_record(
+                STATUS_NONCONTINUABLE_EXCEPTION, ctx.rip, EXCEPTION_NONCONTINUABLE, &[],
+            );
+            dispatch_exception_at(&mut status, ctx, cur);
+        }
+        // A handler has rejected the error itself. Do not reenter it via
+        // shutdown callbacks or buffered I/O.
+        crate::process::fail_fast_exit(STATUS_NONCONTINUABLE_EXCEPTION)
+    }
+}
+
 /// [`dispatch_exception`] from a raise position `(ctx, cur)`. A continued exception whose
 /// raise context is a guest or lifted frame (`cur` not `Host`) resumes there itself
 /// ([`resume_at`]); with `Host` it returns and the caller restores `ctx`.
@@ -2867,7 +2909,13 @@ pub unsafe fn dispatch_exception_at(rec: &mut ExceptionRecord, ctx: &mut Context
     let walk_cur = walk_start(ctx, cur);
     let mut xr = EhCrossing::new(ctx, walk_cur);
     push_crossing_rec(&mut xr, marker);
-    let continued = |xr: &mut EhCrossing, ctx: &Context| {
+    let invalid = InvalidContinuation::for_exception(rec);
+    let continued = |xr: &mut EhCrossing, rec: &mut ExceptionRecord, ctx: &mut Context| {
+        if let Some(action) = invalid {
+            pop_crossing_rec(xr, marker);
+            action.reject(&mut xr.resume, cur);
+        }
+        dispatch_vch_guest(rec, ctx);
         pop_crossing_rec(xr, marker);
         if cur != Cur::Host {
             resume_at(ctx, cur);
@@ -2875,14 +2923,13 @@ pub unsafe fn dispatch_exception_at(rec: &mut ExceptionRecord, ctx: &mut Context
     };
     // Vectored handlers.
     let vehs: Vec<VectoredHandler> = VEH.lock().unwrap().iter().map(|e| e.handler).collect();
-    for h in vehs {
+    let resume = vehs.into_iter().any(|h| {
         let mut ptrs: [*mut c_void; 2] = [rec as *mut _ as *mut c_void, ctx as *mut _ as *mut c_void];
-        if invoke_veh(h, &mut ptrs) == -1 {
-            // EXCEPTION_CONTINUE_EXECUTION
-            dispatch_vch_guest(rec, ctx);
-            continued(&mut xr, ctx);
-            restore_context(ctx);
-        }
+        invoke_veh(h, &mut ptrs) == -1
+    });
+    if resume {
+        continued(&mut xr, rec, ctx);
+        restore_context(ctx);
     }
     let teb = crate::teb::current();
     let (stack_lo, stack_hi) = if teb.is_null() {
@@ -2943,12 +2990,7 @@ pub unsafe fn dispatch_exception_at(rec: &mut ExceptionRecord, ctx: &mut Context
             }
             match res {
                 EXCEPTION_CONTINUE_EXECUTION_DISP => {
-                    if rec.flags & EXCEPTION_NONCONTINUABLE != 0 {
-                        log::error!("handler tried to continue a non-continuable exception");
-                        fatal_unhandled(rec, ctx);
-                    }
-                    dispatch_vch_guest(rec, ctx);
-                    continued(&mut xr, ctx);
+                    continued(&mut xr, rec, ctx);
                     return;
                 }
                 EXCEPTION_CONTINUE_SEARCH_DISP => {}
@@ -2963,7 +3005,8 @@ pub unsafe fn dispatch_exception_at(rec: &mut ExceptionRecord, ctx: &mut Context
                 }
                 other => {
                     log::error!("handler returned invalid disposition {other}");
-                    fatal_unhandled(rec, ctx);
+                    pop_crossing_rec(&mut xr, marker);
+                    fatal_unhandled(rec, ctx, cur, invalid);
                 }
             }
         }
@@ -2974,7 +3017,7 @@ pub unsafe fn dispatch_exception_at(rec: &mut ExceptionRecord, ctx: &mut Context
         cur_pos = f.next_cur;
     }
     pop_crossing_rec(&mut xr, marker);
-    if cur == Cur::Host && !in_pe_image(ctx.rip) && rec.code != CXX_EXCEPTION {
+    if invalid.is_none() && cur == Cur::Host && !in_pe_image(ctx.rip) && rec.code != CXX_EXCEPTION {
         let mut fence_ctx = Context::zeroed();
         if cross_host_frames(ctx, &mut fence_ctx) {
             log::warn!(
@@ -2987,10 +3030,15 @@ pub unsafe fn dispatch_exception_at(rec: &mut ExceptionRecord, ctx: &mut Context
             restore_context(&fence_ctx);
         }
     }
-    fatal_unhandled(rec, ctx);
+    fatal_unhandled(rec, ctx, cur, invalid);
 }
 
-unsafe fn fatal_unhandled(rec: &mut ExceptionRecord, ctx: &mut Context) -> ! {
+unsafe fn fatal_unhandled(
+    rec: &mut ExceptionRecord,
+    ctx: &mut Context,
+    cur: Cur,
+    invalid: Option<InvalidContinuation>,
+) -> ! {
     let hook = match rec.code {
         CXX_EXCEPTION => &CXX_THROW_HOOK,
         STATUS_ACCESS_VIOLATION => &UNHANDLED_AV_HOOK,
@@ -3008,8 +3056,12 @@ unsafe fn fatal_unhandled(rec: &mut ExceptionRecord, ctx: &mut Context) -> ! {
         log::error!("calling the application's unhandled exception filter at {}", crate::symbolize(filt));
         let f: VectoredHandler = std::mem::transmute(filt);
         let mut ptrs: [*mut c_void; 2] = [rec as *mut _ as *mut c_void, ctx as *mut _ as *mut c_void];
+        let mut original = *ctx;
         let r = invoke_veh(f, &mut ptrs);
         if r == -1 {
+            if let Some(action) = invalid {
+                action.reject(&mut original, cur);
+            }
             restore_context(ctx);
         }
     }
@@ -3626,6 +3678,20 @@ mod tests {
         assert_eq!(rec.number_parameters, 2);
         assert_eq!(&rec.information[..2], &info);
         assert_eq!(export_exception_record(0x8000_0100, 0, 0, &info).flags, 0);
+    }
+
+    #[test]
+    fn illegal_continuation_raises_once_and_cannot_be_cleared_by_a_handler() {
+        let mut rec = guest_exception_record(0x8000_0100, 0x1234, &[]);
+        assert_eq!(InvalidContinuation::for_exception(&rec), None);
+        rec.flags = EXCEPTION_NONCONTINUABLE | EXCEPTION_NESTED_CALL;
+        let action = InvalidContinuation::for_exception(&rec);
+        rec.flags = 0;
+        assert_eq!(action, Some(InvalidContinuation::RaiseStatus));
+        rec.code = STATUS_NONCONTINUABLE_EXCEPTION;
+        assert_eq!(InvalidContinuation::for_exception(&rec), None);
+        rec.flags = EXCEPTION_NONCONTINUABLE;
+        assert_eq!(InvalidContinuation::for_exception(&rec), Some(InvalidContinuation::Terminate));
     }
 
     #[test]

@@ -24,8 +24,12 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 mod draw;
 pub(super) mod files;
+pub(super) mod ini;
+pub(super) mod preview;
 mod property;
 mod schema;
+mod stream;
+pub use stream::GetThemeStream;
 pub use draw::*;
 pub use property::*;
 use schema::Kind;
@@ -639,13 +643,19 @@ unsafe fn window_name(hwnd: HWND, slot: usize) -> Option<String> {
     }
 }
 
-unsafe fn open(hwnd: HWND, list: LPCWSTR, dpi: u32, flags: u32) -> usize {
+unsafe fn open(
+    hwnd: HWND,
+    list: LPCWSTR,
+    dpi: u32,
+    flags: u32,
+    source: impl FnOnce() -> Option<Arc<Style>>,
+) -> usize {
     if list.is_null() {
         crate::teb::set_last_error(E_POINTER as u32);
         return 0;
     }
     let valid_window = window::exists(hwnd as usize);
-    let opened = active().and_then(|style| {
+    let opened = source().and_then(|style| {
         let app = valid_window.then(|| window_name(hwnd, 1)).flatten();
         let override_list = valid_window.then(|| window_name(hwnd, 2)).flatten();
         let list = override_list.or_else(|| read_string(list, 32768).ok())?;
@@ -670,7 +680,12 @@ unsafe fn open(hwnd: HWND, list: LPCWSTR, dpi: u32, flags: u32) -> usize {
     handle
 }
 
-pub unsafe extern "win64" fn OpenThemeDataEx(hwnd: HWND, list: LPCWSTR, flags: u32) -> usize {
+unsafe fn open_for_window(
+    hwnd: HWND,
+    list: LPCWSTR,
+    flags: u32,
+    source: impl FnOnce() -> Option<Arc<Style>>,
+) -> usize {
     if flags & !3 != 0 {
         crate::teb::set_last_error(E_INVALIDARG as u32);
         return 0;
@@ -685,7 +700,12 @@ pub unsafe extern "win64" fn OpenThemeDataEx(hwnd: HWND, list: LPCWSTR, flags: u
             dpi
         },
         flags,
+        source,
     )
+}
+
+pub unsafe extern "win64" fn OpenThemeDataEx(hwnd: HWND, list: LPCWSTR, flags: u32) -> usize {
+    open_for_window(hwnd, list, flags, active)
 }
 
 pub unsafe extern "win64" fn OpenThemeData(hwnd: HWND, list: LPCWSTR) -> usize {
@@ -702,6 +722,7 @@ pub unsafe extern "win64" fn OpenThemeDataForDpi(hwnd: HWND, list: LPCWSTR, dpi:
             dpi
         },
         0,
+        active,
     )
 }
 

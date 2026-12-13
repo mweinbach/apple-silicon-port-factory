@@ -5,6 +5,9 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 use super::*;
 
+pub(super) mod exports;
+pub use exports::initialize_palette_exports;
+
 // Packed PALETTEENTRY bytes on little-endian Windows are RR GG BB flags.
 // The low 24 bits therefore have the same layout as COLORREF.
 pub(super) const STOCK: [u32; 20] = [
@@ -107,11 +110,17 @@ pub unsafe extern "win64" fn CreateHalftonePalette(_hdc: usize) -> usize {
     insert((0..256).map(halftone).collect())
 }
 
-pub unsafe extern "win64" fn SelectPalette(hdc: usize, hpal: usize, _background: BOOL) -> usize {
+pub unsafe extern "win64" fn SelectPalette(hdc: usize, hpal: usize, background: BOOL) -> usize {
+    if let Some(result) = exports::hook(true, hdc, hpal, background as u16) {
+        return result;
+    }
     // A true-color display has no foreground system palette to replace.
     let mut m = objs().lock().unwrap();
-    if entries(&m, hpal).is_none() {
-        return 0;
+    let Some(colors) = entries(&m, hpal) else { return 0 };
+    if let Some(Obj::Dc(dc)) = m.get(&hdc) {
+        if dc.meta.as_ref().is_some_and(|r| !r.select_palette(hpal, colors)) {
+            return 0;
+        }
     }
     let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
         return 0;
@@ -120,11 +129,17 @@ pub unsafe extern "win64" fn SelectPalette(hdc: usize, hpal: usize, _background:
 }
 
 pub unsafe extern "win64" fn RealizePalette(hdc: usize) -> u32 {
+    if let Some(result) = exports::hook(false, hdc, 0, 0) {
+        return result as u32;
+    }
     let mut m = objs().lock().unwrap();
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
         return 0;
     };
     let hpal = dc.palette;
+    if hpal != stock_handle(DEFAULT_PALETTE) && !dc.emf_attr(52, &[]) {
+        return u32::MAX;
+    }
     if let Some(Obj::Palette(pal)) = m.get_mut(&hpal) {
         if pal.mapped.is_none() {
             pal.mapped = Some(pal.entries.iter().map(|c| c & RGB_MASK).collect());
@@ -207,6 +222,40 @@ unsafe fn change_entries(
     } else {
         n as u32
     }
+}
+
+/// Correct a range of logical PALETTEENTRY values with the source color
+/// space and target profile selected into this DC, preserving entry flags.
+/// A PC_EXPLICIT entry holds a palette index rather than three channels.
+pub unsafe extern "win64" fn ColorCorrectPalette(
+    hdc: usize,
+    hpal: usize,
+    first: u32,
+    count: u32,
+) -> BOOL {
+    let Some(end) = first.checked_add(count).filter(|&end| end > first) else {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    let Some(mapper) = icm::selected_mapper(hdc) else {
+        return FALSE;
+    };
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Palette(pal)) = m.get_mut(&hpal) else {
+        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    let Some(range) = pal.entries.get_mut(first as usize..end as usize) else {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    for color in range {
+        if *color & 0x0200_0000 == 0 {
+            *color = (*color & !RGB_MASK) | (mapper.translate(*color & RGB_MASK) & RGB_MASK);
+        }
+    }
+    pal.mapped = None;
+    TRUE
 }
 
 pub unsafe extern "win64" fn SetPaletteEntries(
@@ -524,6 +573,34 @@ impl BitmapData {
         p.write((p.read() & !mask) | ((index << shift) & mask));
         true
     }
+}
+
+/// UpdateColors operates on the system palette. Logical palettes and
+/// indexed DIB color tables do not give a true-color display a system
+/// palette. See Wine 12.0-rc2 dlls/win32u/palette.c, NtGdiUpdateColors.
+pub unsafe extern "win64" fn UpdateColors(hdc: usize) -> BOOL {
+    if !matches!(GetObjectType(hdc), OBJ_DC | OBJ_MEMDC) || GetDeviceCaps(hdc, 104) <= 0 {
+        return FALSE;
+    }
+    let hwnd = crate::user32::misc::WindowFromDC(hdc);
+    if hwnd.is_null() {
+        return FALSE;
+    }
+    crate::user32::window::InvalidateRect(hwnd, std::ptr::null(), FALSE)
+}
+
+/// The virtual display owns no hardware palette for USER to patch. Do
+/// not silently mutate the selected logical palette or an indexed DIB.
+pub unsafe extern "win64" fn SetMagicColors(hdc: usize, _entry: u32, index: u32) -> BOOL {
+    if !matches!(GetObjectType(hdc), OBJ_DC | OBJ_MEMDC) {
+        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+    } else if index > 255 {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+    } else {
+        log::debug!("SetMagicColors: no mutable system palette on a true-color display");
+        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+    }
+    FALSE
 }
 
 #[cfg(test)]

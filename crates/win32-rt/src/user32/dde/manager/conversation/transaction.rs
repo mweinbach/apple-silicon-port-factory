@@ -984,6 +984,7 @@ pub unsafe extern "win64" fn DdeReconnect(h: usize) -> usize {
             .or_else(|| Some(previous.service.clone())),
         topic: Some(previous.topic.clone()),
         context: previous.context,
+        identity: crate::user32::dde::quality::from_context(previous.context),
     };
     let Some(new_handle) = query.connect(0) else {
         return 0;

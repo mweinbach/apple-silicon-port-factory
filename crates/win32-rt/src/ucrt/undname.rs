@@ -1451,7 +1451,7 @@ unsafe fn undname_impl(
     output: *mut u8,
     name: *const u8,
     max_len: i32,
-    p_alloc: usize,
+    p_alloc: Option<usize>,
     flags: u32,
 ) -> *mut u8 {
     use crate::kernel32::memory::{
@@ -1484,7 +1484,9 @@ unsafe fn undname_impl(
     bytes.push(0);
     // Wine dlls/msvcrt/undname.c selects caller-owned allocation for either
     // a null buffer or zero capacity, even if a buffer address was supplied.
-    let dst = if allocate {
+    let dst = if !allocate {
+        output
+    } else if let Some(p_alloc) = p_alloc {
         if p_alloc == 0
             || inaccessible(p_alloc, 1, false).is_some()
             || crate::is_unregistered_host_text(p_alloc)
@@ -1493,16 +1495,28 @@ unsafe fn undname_impl(
         }
         crate::call_guest8(p_alloc, bytes.len() as u64, 0, 0, 0, 0, 0, 0, 0) as *mut u8
     } else {
-        output
+        super::heap::malloc(bytes.len()).cast()
     };
     // Stage the terminator together with the name. A writable 4 KiB
     // subpage can share its host page with a protected sibling.
     if !guest_io_accessible(dst as usize, bytes.len(), true)
         || write_guest_io_bytes(dst, &bytes).is_err()
     {
+        if allocate && p_alloc.is_none() {
+            super::heap::free(dst.cast());
+        }
         return std::ptr::null_mut();
     }
     dst
+}
+
+// __unDNameHelper in the VC8–12 x64 release CRT uses the CRT allocator
+// and substitutes the RTTI/type-only mask when the caller supplies zero.
+pub(crate) unsafe extern "win64" fn legacy_helper(
+    output: *mut u8, name: *const u8, max_len: i32, flags: u16,
+) -> *mut u8 {
+    let flags = if flags == 0 { 0x2800 } else { u32::from(flags) };
+    undname_impl(output, name, max_len, None, flags)
 }
 
 pub unsafe extern "win64" fn __unDName(
@@ -1513,7 +1527,7 @@ pub unsafe extern "win64" fn __unDName(
     _p_free: usize,
     flags: u16,
 ) -> *mut u8 {
-    undname_impl(output, name, max_len, p_alloc, flags as u32)
+    undname_impl(output, name, max_len, Some(p_alloc), flags as u32)
 }
 
 // MSVC 14.16 crt/src/vcruntime/undname.cxx declares unsigned long flags
@@ -1527,7 +1541,7 @@ pub unsafe extern "win64" fn __unDNameEx(
     _get_param: *const c_void,
     flags: u32,
 ) -> *mut u8 {
-    undname_impl(output, name, max_len, p_alloc, flags)
+    undname_impl(output, name, max_len, Some(p_alloc), flags)
 }
 
 #[cfg(test)]
@@ -2195,6 +2209,23 @@ mod tests {
         let truncated = demangle_msvc(&long_utf8, 0);
         assert_eq!(truncated.len(), MAX_OUT - 1);
         assert!(truncated.bytes().all(|b| b == b'a'));
+    }
+
+    #[test]
+    fn vc_helper_selects_default_type_decoration_and_owns_allocated_result() {
+        unsafe {
+            let p = legacy_helper(std::ptr::null_mut(), b"H\0".as_ptr(), 0, 0);
+            assert!(!p.is_null());
+            assert_eq!(crate::strings::from_ansi(p), "int");
+            assert!(crate::heap::is_ours(p.cast()));
+            crate::ucrt::heap::free(p.cast());
+            let mut data = [0xa5u8; 10];
+            let buf = data.as_mut_ptr().add(1);
+            assert_eq!(legacy_helper(buf, b"?read@Buf@@QEBAHXZ\0".as_ptr(), 8, 0x1000), buf);
+            assert_eq!(&data[1..9], b"Buf::re\0");
+            assert_eq!((data[0], data[9]), (0xa5, 0xa5));
+            assert!(legacy_helper(buf, std::ptr::null(), 8, 0).is_null());
+        }
     }
 
     #[test]

@@ -735,7 +735,7 @@ pub(super) unsafe extern "win64" fn FixSlashesAndColonW(text: LPWSTR) {
     }
 }
 
-pub(super) unsafe extern "win64" fn SHAnsiToUnicodeCP(
+pub(in crate::misc) unsafe extern "win64" fn SHAnsiToUnicodeCP(
     cp: u32,
     src: LPCSTR,
     dst: LPWSTR,
@@ -753,7 +753,7 @@ pub(super) unsafe extern "win64" fn SHAnsiToUnicodeCP(
     nls::MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, dst, cap) as u32
 }
 
-pub(super) unsafe extern "win64" fn SHUnicodeToAnsiCP(
+pub(in crate::misc) unsafe extern "win64" fn SHUnicodeToAnsiCP(
     cp: u32,
     src: LPCWSTR,
     dst: LPSTR,
@@ -1159,7 +1159,7 @@ pub(super) unsafe extern "win64" fn MIME_GetExtensionA(mime: LPCSTR, dst: LPSTR,
 // SHLWAPI #439 reads the raw value into the caller's buffer, then resolves
 // it in place. In particular this is not RegLoadMUIStringW, whose capacity
 // is in bytes and which requires an indirect resource instead of a literal.
-pub(super) unsafe extern "win64" fn SHLoadRegUIStringW(
+pub(in crate::misc) unsafe extern "win64" fn SHLoadRegUIStringW(
     key: HANDLE,
     name: LPCWSTR,
     dst: LPWSTR,

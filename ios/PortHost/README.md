@@ -70,7 +70,22 @@ Configure Xcode build settings:
 - Objective-C Bridging Header: `ios/PortHost/PortHost-Bridging-Header.h`
 - Code Signing Entitlements: `ios/PortHost/PortHost.entitlements`
 - Library Search Paths: `target/aarch64-apple-ios/release` (or simulator path)
-- Other Linker Flags: `-lport_loader`
+- Set `ENABLE_DEBUG_DYLIB = NO` to link the runtime into the main executable.
+- For a manual ARM64 link, add each line below to **Other Linker Flags**.
+  The iOS bundler and its generated XcodeGen project supply these automatically.
+
+```text
+-lport_loader
+-lz
+-Wl,-rename_section,__PFIMAGES,__pfimages,__TEXT_EXEC,__pfimages,-segprot,__TEXT_EXEC,rw,rw,-rename_section,__TEXT,__const,__PFRO,__const,-segprot,__PFRO,r,r
+```
+
+Use Apple ld for the final link. The [shared linker options](../../crates/port-loader/src/builtin_image/apple_link.rs)
+place a 16 MiB zero-fill reservation below the data exported by builtin DLLs.
+This lets each PE export table point directly at its provider's storage using
+an unsigned 32-bit offset. The reservation is writable and non-executable.
+Immutable objects move to the read-only `__PFRO` segment. A host that omits
+these options can fail to load a DLL whose objects fall outside that range.
 
 ## Static ARM64 AOT Objects (Milestone #2 — Zero `MAP_JIT`)
 
@@ -88,9 +103,10 @@ cargo opsdb -- aot-static-obj /path/to/Game.exe --out out/ios-aot --platform ios
 ```
 
 Each emitted `<module>.aot.o` contains:
-- Position-independent shared stubs + hot/cold translated ARM64 blocks in `(__TEXT,__text)` with
-  all intra-module direct branches patched offline and host calls linked via `bl _port_static_aot_host_xfer`
-- Sorted RVA-to-code entry table in `(__TEXT,__const)` and `StaticAotModuleDesc` in `(__DATA,__const)`
+- A small initialization thunk in `(__TEXT,__text)` and position-independent
+  ARM64 blocks and shared stubs in `(__TEXT,__saot_code)`
+- A sorted RVA-to-code entry table in `(__TEXT,__const)`, which the final link places
+  in `(__PFRO,__const)`, and a `StaticAotModuleDesc` in `(__DATA,__const)`
 - An automatic `__DATA,__mod_init_func` initializer calling `port_static_aot_register_desc` before `main()`
 
 Link the `.aot.o` files directly into the iOS executable (or archive them into `libgame_aot.a`

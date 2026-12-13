@@ -1544,7 +1544,7 @@ mod tests {
             assert_eq!(crate::lookup_ordinal("odbc32.dll", slot), Some(handler));
             assert_eq!(crate::lookup("odbc32.dll", name), Some(handler));
         }
-        assert!(crate::lookup("odbc32.dll", "ODBSetTryWaitValue").is_none());
+        assert_eq!(crate::lookup("odbc32.dll", "ODBSetTryWaitValue"), Some(setter as *const ()));
 
         // The runtime tests share one installer profile. Preserve any values
         // and their original spelling even when a check below panics.

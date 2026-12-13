@@ -567,12 +567,26 @@ pub unsafe extern "win64" fn MsiExtractPatchXMLDataW(
     extract(path, reserved, buffer, size, read_wide_z_opt, write_msi_string_w)
 }
 
+// Validate the complete descriptor and its companion transforms even for
+// a product filter which ultimately finds no applicable installation.
+pub(in crate::misc::msi) fn patch_identity(bytes: &[u8]) -> MsiResult<(String, Vec<String>)> {
+    let (patch, _) = msp::decode(bytes).ok_or(ERROR_PATCH_PACKAGE_INVALID)?;
+    if patch.engine == 0 {
+        return Err(ERROR_PATCH_PACKAGE_INVALID);
+    }
+    // The MSP Word Count encodes minimum engine levels 1 through 5.
+    if patch.engine > 5 || patch.targets.iter().any(|target| target.engine > 500) {
+        return Err(1637); // ERROR_PATCH_PACKAGE_UNSUPPORTED
+    }
+    Ok((patch.id, patch.products))
+}
+
 // Shared with the read-only file-list query. Return primary substorage names
 // in patch application order. Two equally matching substorages are ambiguous
 // for file inspection even when they describe the same identity transition.
 pub(in crate::misc::msi) fn patch_plan(
     db: &MsiDatabase,
-    inputs: &[Vec<u8>],
+    inputs: &[impl AsRef<[u8]>],
 ) -> MsiResult<Vec<(usize, String)>> {
     if inputs.len() > MAX_ENTRIES {
         return Err(ERROR_INVALID_PARAMETER);
@@ -581,7 +595,7 @@ pub(in crate::misc::msi) fn patch_plan(
     let mut patches = Vec::new();
     let mut names = Vec::new();
     for input in inputs {
-        let (patch, storage_names) = msp::decode(input).ok_or(ERROR_PATCH_PACKAGE_INVALID)?;
+        let (patch, storage_names) = msp::decode(input.as_ref()).ok_or(ERROR_PATCH_PACKAGE_INVALID)?;
         patches.push(patch);
         names.push(storage_names);
     }

@@ -61,6 +61,7 @@ fn model(db: Arc<Mutex<MsiDatabase>>, name: &str, board: bool) -> Option<Model> 
         modes: HashMap::new(),
         feature_attrs: HashMap::new(),
         feature_plan: Default::default(),
+        messages: Default::default(),
     };
     model.format(&session)?;
     Some(model)

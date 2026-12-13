@@ -38,6 +38,11 @@ pub unsafe extern "win64" fn CoFreeLibrary(library: HINSTANCE) {
     }
 }
 
+// The obsolete CoFreeAllLibraries entry point is a compatibility no-op
+// (Wine dlls/ole32/compobj.c). It does not consume explicit loads or
+// request a DllCanUnloadNow sweep.
+pub unsafe extern "win64" fn CoFreeAllLibraries() {}
+
 struct Image {
     module: usize,
     get_class: usize,
@@ -299,6 +304,9 @@ mod tests {
             let load = std::mem::transmute::<*const (), Load>(load);
             crate::teb::set_last_error(0);
             assert!(load(std::ptr::null(), TRUE).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            let compat = crate::lookup("ole32.dll", "CoFreeAllLibraries").unwrap();
+            std::mem::transmute::<*const (), Sweep>(compat)();
             assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
             for dll in ["ole32.dll", "combase.dll"] {
                 let sweep = crate::lookup(dll, "CoFreeUnusedLibraries").unwrap();

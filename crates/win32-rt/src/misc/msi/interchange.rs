@@ -8,7 +8,7 @@
 mod catalog;
 pub(super) use catalog::{storage_schema, storage_table, unique_objects};
 mod sequencing;
-pub(super) use sequencing::{patch_plan, read_input};
+pub(super) use sequencing::{patch_identity, patch_plan, read_input};
 pub use sequencing::{
     MsiDetermineApplicablePatchesA, MsiDetermineApplicablePatchesW, MsiDeterminePatchSequenceA,
     MsiDeterminePatchSequenceW, MsiExtractPatchXMLDataA, MsiExtractPatchXMLDataW,
@@ -19,7 +19,7 @@ pub use transform::{
     MsiCreateTransformSummaryInfoA, MsiCreateTransformSummaryInfoW, MsiDatabaseApplyTransformA,
     MsiDatabaseApplyTransformW, MsiDatabaseGenerateTransformA, MsiDatabaseGenerateTransformW,
 };
-mod validation;
+pub(super) mod validation;
 mod writer;
 pub(super) use writer::{column_flags, encode_summary, StringPool};
 

@@ -135,8 +135,16 @@ pub(super) fn decode(
     let index = if extract {
         // PrivateExtractIcons selects the default-size entry even when
         // the caller wants the native dimensions of the selected image.
-        let w = if tw == 0 { unsafe { super::super::misc::GetSystemMetrics(11) } } else { tw };
-        let h = if th == 0 { unsafe { super::super::misc::GetSystemMetrics(12) } } else { th };
+        let w = if tw == 0 {
+            unsafe { super::super::misc::GetSystemMetrics(11) }
+        } else {
+            tw
+        };
+        let h = if th == 0 {
+            unsafe { super::super::misc::GetSystemMetrics(12) }
+        } else {
+            th
+        };
         icon_api::select_entry(images.iter().map(|v| v.0), true, w, h, 32) as usize
     } else if !icon && tw == 0 && th == 0 {
         0
@@ -181,7 +189,9 @@ pub(super) unsafe fn load(
         if bytes.starts_with(b"RIFF") {
             return Err(err::ERROR_NOT_SUPPORTED);
         }
-        decode(&bytes, icon, cx, cy, flags, false).map(|v| v.0).ok_or(err::ERROR_INVALID_DATA)
+        decode(&bytes, icon, cx, cy, flags, false)
+            .map(|v| v.0)
+            .ok_or(err::ERROR_INVALID_DATA)
     })();
     match result {
         Ok(data) => icon_api::install_image(data),
@@ -189,5 +199,97 @@ pub(super) unsafe fn load(
             set_error(code);
             0
         }
+    }
+}
+
+// BITMAPFILEHEADER contains a file-relative pixel offset. Strip only the
+// optional gap before the image data before passing a packed DIB to the
+// same decoder used for RT_BITMAP resources.
+fn bmp(mut bytes: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() < 54 || &bytes[..2] != b"BM" || word(&bytes, 26) != 1 {
+        return None;
+    }
+    let size = dword(&bytes, 2);
+    if size != 0 {
+        if !(54..=bytes.len()).contains(&size) {
+            return None;
+        }
+        bytes.truncate(size);
+    }
+    let pixels = dword(&bytes, 10);
+    let header_size = dword(&bytes, 14);
+    let bpp = word(&bytes, 28);
+    let compression = dword(&bytes, 30);
+    let used = dword(&bytes, 46);
+    if header_size < 40
+        || !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32)
+        || dword(&bytes, 18) > i32::MAX as usize
+    {
+        return None;
+    }
+    let colors = if bpp <= 8 {
+        if used > 1 << bpp {
+            return None;
+        }
+        if used == 0 {
+            1 << bpp
+        } else {
+            used
+        }
+    } else {
+        0
+    };
+    let masks = match (header_size, compression) {
+        (40, 3) => 12,
+        (40, 6) => 16,
+        _ => 0,
+    };
+    let first = 14 + header_size + masks + colors * 4;
+    if pixels < first || pixels >= bytes.len() {
+        return None;
+    }
+    bytes.drain(first..pixels);
+    decode_dib_bitmap_to_bgra(&bytes[14..])
+}
+
+pub(super) unsafe fn load_bmp(name: *const u8, ansi: bool) -> usize {
+    let result = (|| {
+        let name = file_name(name, ansi).ok_or(e::INVALID_PARAMETER)?;
+        let bytes = contents(&name)?;
+        let (w, h, bgra) = bmp(bytes).ok_or(err::ERROR_INVALID_DATA)?;
+        let handle = create_icon_color_dib(w, h, &bgra);
+        if handle == 0 {
+            return Err(err::ERROR_NOT_ENOUGH_MEMORY);
+        }
+        Ok(handle)
+    })();
+    result.unwrap_or_else(|code| {
+        set_error(code);
+        0
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitmap_file_obeys_offset_and_size() {
+        let mut bytes = vec![0; 62];
+        bytes[0..2].copy_from_slice(b"BM");
+        bytes[2] = 62;
+        bytes[10] = 58;
+        bytes[14] = 40;
+        bytes[18] = 1;
+        bytes[22] = 1;
+        bytes[26] = 1;
+        bytes[28] = 24;
+        bytes[58..].copy_from_slice(&[12, 34, 56, 0]);
+        assert_eq!(bmp(bytes.clone()), Some((1, 1, vec![12, 34, 56, 255])));
+        bytes[2] = 61;
+        assert!(bmp(bytes.clone()).is_none());
+        bytes[2] = 62;
+        bytes[10] = 52;
+        assert!(bmp(bytes).is_none());
     }
 }

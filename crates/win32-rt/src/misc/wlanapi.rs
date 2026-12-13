@@ -6,7 +6,27 @@
 //! / `WlanFreeMemory`), interface enumeration, notification callback registration,
 //! reason code formatting, and honest error reporting for hardware WLAN queries.
 
+mod config;
+mod interfaces;
 mod psd;
+// @exports WlanDeleteProfile WlanRenameProfile WlanSaveTemporaryProfile WlanSetProfile
+// @exports WlanSetProfileList WlanSetProfilePosition WlanGetProfileCustomUserData WlanSetProfileCustomUserData
+// @exports WlanSetProfileEapUserData WlanSetProfileEapXmlUserData WlanSetInterface WlanIhvControl
+pub use interfaces::{
+    WlanDeleteProfile, WlanGetProfileCustomUserData, WlanIhvControl, WlanRenameProfile,
+    WlanSaveTemporaryProfile, WlanSetInterface, WlanSetProfile, WlanSetProfileCustomUserData,
+    WlanSetProfileEapUserData, WlanSetProfileEapXmlUserData, WlanSetProfileList,
+    WlanSetProfilePosition,
+};
+// @exports WlanSetPsdIEDataList
+pub use psd::WlanSetPsdIEDataList;
+
+// @exports WlanQueryAutoConfigParameter WlanSetAutoConfigParameter WlanSetFilterList WlanGetFilterList
+// @exports WlanGetSecuritySettings WlanSetSecuritySettings
+pub use config::{
+    WlanGetFilterList, WlanGetSecuritySettings, WlanQueryAutoConfigParameter,
+    WlanSetAutoConfigParameter, WlanSetFilterList, WlanSetSecuritySettings,
+};
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -110,6 +130,7 @@ pub struct WlanProfileInfoList {
 
 struct WlanClient {
     cli_version: DWORD,
+    psd: HashMap<String, Vec<u8>>,
     notif_source: DWORD,
     ignore_dup: BOOL,
     callback: usize,
@@ -176,6 +197,7 @@ pub unsafe extern "win64" fn WlanOpenHandle(
         handle,
         WlanClient {
             cli_version: client_version,
+            psd: HashMap::new(),
             notif_source: 0,
             ignore_dup: 0,
             callback: 0,

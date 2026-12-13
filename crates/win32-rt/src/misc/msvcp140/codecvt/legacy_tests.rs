@@ -374,6 +374,27 @@ fn integer_state_facets_resume_dbcs_without_skipping_the_next_byte() {
             assert_eq!(wide.add(1).read_unaligned(), 65);
             assert_eq!(wide.add(2).read_unaligned(), 0xffff);
             assert_eq!(state.read_unaligned(), 0);
+            if v == 60 {
+                type Count = unsafe extern "win64" fn(
+                    *const c_void,
+                    *mut u32,
+                    *const u16,
+                    *const u16,
+                    usize,
+                ) -> i32;
+                for symbol in [
+                    "?length@?$codecvt@GDH@std@@QEBAHAEAHPEBG1_K@Z",
+                    "?do_length@?$codecvt@GDH@std@@MEBAHAEAHPEBG1_K@Z",
+                ] {
+                    let length: Count = load(&dll, symbol);
+                    // A Shift-JIS double byte followed by ASCII.
+                    for (limit, chars) in [(0, 0), (1, 0), (2, 1), (3, 2), (100, 2)] {
+                        assert_eq!(length(obj.cast(), state, wide, wide.add(2), limit), chars);
+                    }
+                    assert_eq!(length(obj.cast(), state, wide.add(1), wide, 3), 0);
+                    assert_eq!(state.read_unaligned(), 0);
+                }
+            }
             assert_eq!(
                 input(
                     obj,

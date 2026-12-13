@@ -287,15 +287,19 @@ unsafe fn icon_info_ex(handle: usize, out: *mut u8, wide: bool) -> BOOL {
 
 pub(super) fn install_image(data: IconData) -> usize {
     let handle = NEXT_ICON.fetch_add(4, Ordering::Relaxed);
+    install_at(handle, data);
+    handle
+}
+
+pub(super) fn install_at(handle: usize, data: IconData) {
     if !data.f_icon {
         let shape = shape_from_icon_data(&data);
         cursors().lock().unwrap().insert(handle, Cursor { shape });
     }
     icons().lock().unwrap().insert(handle, data);
-    handle
 }
 
-unsafe fn bitmap_dims(bitmap: usize) -> Option<(usize, usize, u16)> {
+pub(super) unsafe fn bitmap_dims(bitmap: usize) -> Option<(usize, usize, u16)> {
     use crate::misc::gdi32::{GetObjectType, GetObjectW};
     let mut bm = [0u8; 32];
     if GetObjectType(bitmap) != 7 || GetObjectW(bitmap, 32, bm.as_mut_ptr()) != 32 {
@@ -317,6 +321,10 @@ unsafe fn copy_bitmap(bitmap: usize, size: usize) -> Option<Vec<u8>> {
 }
 
 pub(super) unsafe fn from_bitmaps(info: &ICONINFO) -> Option<usize> {
+    decode_bitmaps(info).map(install_image)
+}
+
+pub(super) unsafe fn decode_bitmaps(info: &ICONINFO) -> Option<IconData> {
     let (mw, mh, mask_depth) = bitmap_dims(info.hbm_mask)?;
     if mask_depth != 1 {
         return None;
@@ -367,7 +375,7 @@ pub(super) unsafe fn from_bitmaps(info: &ICONINFO) -> Option<usize> {
         }
     }
     let is_icon = info.f_icon != FALSE;
-    Some(install_image(IconData {
+    Some(IconData {
         origin: None,
         alpha,
         mono_xor: mono,
@@ -390,7 +398,7 @@ pub(super) unsafe fn from_bitmaps(info: &ICONINFO) -> Option<usize> {
         bgra_pixels: bgra,
         and_mask: mask,
         shared: false,
-    }))
+    })
 }
 
 pub(super) fn scale_plane(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
@@ -467,11 +475,15 @@ pub(super) unsafe fn load_bitmap(
     cy: i32,
     flags: u32,
 ) -> usize {
-    if cx < 0 || cy < 0 || flags & (0x10 | 1) != 0 {
+    if cx < 0 || cy < 0 || flags & 1 != 0 {
         set_error(crate::types::err::ERROR_NOT_SUPPORTED);
         return 0;
     }
-    let bitmap = load_bitmap_impl(inst, name, ansi);
+    let bitmap = if flags & 0x10 != 0 {
+        image_file::load_bmp(name.cast(), ansi)
+    } else {
+        load_bitmap_impl(inst, name, ansi)
+    };
     if bitmap == 0 || (cx == 0 && cy == 0) {
         return bitmap;
     }

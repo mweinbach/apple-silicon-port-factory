@@ -11,7 +11,10 @@ use crate::d3d11::types::{
     resource_dim, D3D11_BOX, D3D11_ERROR_FILE_NOT_FOUND, D3D11_TEXTURE2D_DESC,
 };
 use crate::misc::d3dcompiler_47::{D3DCompile, D3DPreprocess};
-pub use crate::misc::d3dx10_43::save::D3DX11SaveTextureToMemory;
+pub use crate::misc::d3dx10_43::save::{
+    D3DX11SaveTextureToFileA, D3DX11SaveTextureToFileW, D3DX11SaveTextureToMemory,
+};
+// @exports D3DX11SaveTextureToFileA D3DX11SaveTextureToFileW
 // @exports D3DX11SaveTextureToMemory
 pub use crate::misc::d3dx10_43::project::D3DX11SHProjectCubeMap;
 // @exports D3DX11SHProjectCubeMap
@@ -20,6 +23,11 @@ pub use crate::misc::d3dx10_43::texture::{
 };
 // @exports D3DX11CreateAsyncShaderResourceViewProcessor D3DX11CreateAsyncTextureProcessor
 use crate::misc::d3dx10_43::async_io;
+pub use super::d3dx10_43::shader::{
+    D3DX10CreateAsyncCompilerProcessor as D3DX11CreateAsyncCompilerProcessor,
+    D3DX10CreateAsyncShaderPreprocessProcessor as D3DX11CreateAsyncShaderPreprocessProcessor,
+};
+// @exports D3DX11CreateAsyncCompilerProcessor D3DX11CreateAsyncShaderPreprocessProcessor
 use crate::misc::d3dx10_43::texture::{self, Api, Input};
 use crate::misc::d3dx9_43::image::{
     read_resource_a, read_resource_w, read_win_file_a, read_win_file_w, D3DX11_IMAGE_INFO,
@@ -125,11 +133,18 @@ pub unsafe extern "win64" fn D3DX11CompileFromMemory(
     profile: *const u8,
     flags1: u32,
     flags2: u32,
-    _pump: *mut c_void,
+    pump: *mut c_void,
     out_shader: *mut *mut c_void,
     out_errors: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
+    if !pump.is_null() {
+        return crate::misc::d3dx10_43::shader::async_shader(
+            Api::D3D11, Input::Memory(src_data.cast(), src_data_len), filename, defines,
+            include, entrypoint, profile, flags1, flags2, pump,
+            out_shader, out_errors, out_hr, false,
+        );
+    }
     let hr = D3DCompile(
         src_data as *const c_void,
         src_data_len,
@@ -316,11 +331,18 @@ pub unsafe extern "win64" fn D3DX11PreprocessShaderFromMemory(
     filename: *const u8,
     defines: *const c_void,
     include: *mut c_void,
-    _pump: *mut c_void,
+    pump: *mut c_void,
     out_text: *mut *mut c_void,
     out_errors: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
+    if !pump.is_null() {
+        return crate::misc::d3dx10_43::shader::async_shader(
+            Api::D3D11, Input::Memory(src_data.cast(), src_data_len), filename, defines,
+            include, std::ptr::null(), std::ptr::null(), 0, 0, pump,
+            out_text, out_errors, out_hr, true,
+        );
+    }
     let hr = D3DPreprocess(
         src_data as *const c_void,
         src_data_len,
@@ -948,30 +970,6 @@ pub unsafe extern "win64" fn D3DX11LoadTextureFromTexture(
         com_call_release(owned_ctx);
     }
     S_OK
-}
-
-pub unsafe extern "win64" fn D3DX11SaveTextureToFileA(
-    context: *mut c_void,
-    texture: *mut c_void,
-    _format: u32,
-    filename: *const u8,
-) -> HRESULT {
-    if context.is_null() || texture.is_null() || filename.is_null() {
-        return E_INVALIDARG;
-    }
-    E_NOTIMPL
-}
-
-pub unsafe extern "win64" fn D3DX11SaveTextureToFileW(
-    context: *mut c_void,
-    texture: *mut c_void,
-    _format: u32,
-    filename: *const u16,
-) -> HRESULT {
-    if context.is_null() || texture.is_null() || filename.is_null() {
-        return E_INVALIDARG;
-    }
-    E_NOTIMPL
 }
 
 // ============================================================================

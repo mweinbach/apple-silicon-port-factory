@@ -8,6 +8,231 @@
 //! Griffiths, 2005 Dmitry Timoshkov and 2002, 2019 Alexandre Julliard.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
+// Additional exact imports from the same Win32 providers.
+// @exports PathIsFileSpecA PathIsFileSpecW UrlIsNoHistoryA UrlIsNoHistoryW DelayLoadFailureHook
+pub use super::shlwapi::{DelayLoadFailureHook, PathIsFileSpecA, PathIsFileSpecW, UrlIsNoHistoryA, UrlIsNoHistoryW};
+// @exports AdjustTokenPrivileges DuplicateToken DuplicateTokenEx ImpersonateLoggedOnUser
+// @exports ImpersonateNamedPipeClient RevertToSelf
+pub use crate::advapi32::{
+    AdjustTokenPrivileges, DuplicateToken, DuplicateTokenEx, ImpersonateLoggedOnUser,
+    ImpersonateNamedPipeClient, RevertToSelf,
+};
+
+// @exports CreateProcessAsUserA CreateProcessAsUserW CreateProcessInternalA CreateProcessInternalW
+pub use crate::kernel32::process::{
+    CreateProcessAsUserA, CreateProcessAsUserW, CreateProcessInternalA, CreateProcessInternalW,
+};
+
+// @exports __chkstk
+pub use crate::ntdll::__chkstk;
+
+// @exports ResolveDelayLoadedAPI
+pub use crate::ntdll::LdrResolveDelayLoadedAPI as ResolveDelayLoadedAPI;
+
+
+// @exports K32EnumDeviceDrivers K32EnumPageFilesA K32EnumPageFilesW K32GetDeviceDriverBaseNameA
+// @exports K32GetDeviceDriverBaseNameW K32GetDeviceDriverFileNameA K32GetDeviceDriverFileNameW
+// @exports K32GetPerformanceInfo
+pub use crate::kernel32::psapi::{
+    K32EnumDeviceDrivers, K32EnumPageFilesA, K32EnumPageFilesW, K32GetDeviceDriverBaseNameA,
+    K32GetDeviceDriverBaseNameW, K32GetDeviceDriverFileNameA, K32GetDeviceDriverFileNameW,
+    K32GetPerformanceInfo,
+};
+
+// @exports EnumDeviceDrivers EnumPageFilesA EnumPageFilesW GetDeviceDriverBaseNameA
+// @exports GetDeviceDriverBaseNameW GetDeviceDriverFileNameA GetDeviceDriverFileNameW
+// @exports GetPerformanceInfo
+pub use super::psapi::{
+    EnumDeviceDrivers, EnumPageFilesA, EnumPageFilesW, GetDeviceDriverBaseNameA,
+    GetDeviceDriverBaseNameW, GetDeviceDriverFileNameA, GetDeviceDriverFileNameW,
+    GetPerformanceInfo,
+};
+
+// @exports RaiseFailFastException
+pub use crate::kernel32::process::{
+    RaiseFailFastException,
+};
+
+// @exports GetFileSecurityW SetFileSecurityW GetKernelObjectSecurity SetKernelObjectSecurity
+// @exports RegGetKeySecurity RegSetKeySecurity
+pub use crate::advapi32::{
+    GetFileSecurityW, SetFileSecurityW, GetKernelObjectSecurity, SetKernelObjectSecurity,
+    RegGetKeySecurity, RegSetKeySecurity,
+};
+
+// @exports K32EmptyWorkingSet K32GetWsChanges K32GetWsChangesEx K32InitializeProcessForWsWatch
+pub use crate::kernel32::psapi::{
+    K32EmptyWorkingSet, K32GetWsChanges, K32GetWsChangesEx, K32InitializeProcessForWsWatch,
+};
+
+// @exports EmptyWorkingSet GetWsChanges GetWsChangesEx InitializeProcessForWsWatch
+pub use super::psapi::{
+    EmptyWorkingSet, GetWsChanges, GetWsChangesEx, InitializeProcessForWsWatch,
+};
+
+// @exports GetProcessWorkingSetSizeEx
+pub use crate::kernel32::process::{
+    GetProcessWorkingSetSizeEx,
+};
+
+mod affinity;
+// @exports SetProcessGroupAffinity
+pub use affinity::{
+    SetProcessGroupAffinity,
+};
+
+// @exports CreateRemoteThreadEx QueueUserAPC2
+pub use crate::kernel32::threads::{
+    CreateRemoteThreadEx, QueueUserAPC2,
+};
+
+// @exports ClearCommBreak ClearCommError EscapeCommFunction GetCommConfig GetCommMask
+// @exports GetCommModemStatus GetCommProperties GetCommState GetCommTimeouts PurgeComm
+// @exports SetCommBreak SetCommConfig SetCommMask SetCommState SetCommTimeouts SetupComm
+// @exports TransmitCommChar WaitCommEvent
+pub use crate::kernel32::comm::{
+    ClearCommBreak, ClearCommError, EscapeCommFunction, GetCommConfig, GetCommMask,
+    GetCommModemStatus, GetCommProperties, GetCommState, GetCommTimeouts, PurgeComm, SetCommBreak,
+    SetCommConfig, SetCommMask, SetCommState, SetCommTimeouts, SetupComm, TransmitCommChar,
+    WaitCommEvent,
+};
+
+// @exports Wow64SetThreadContext Wow64DisableWow64FsRedirection Wow64EnableWow64FsRedirection
+// @exports Wow64RevertWow64FsRedirection
+pub use crate::kernel32::threads::{
+    Wow64SetThreadContext, Wow64DisableWow64FsRedirection, Wow64EnableWow64FsRedirection,
+    Wow64RevertWow64FsRedirection,
+};
+
+mod counters;
+// @exports ConvertAuxiliaryCounterToPerformanceCounter
+// @exports ConvertPerformanceCounterToAuxiliaryCounter
+pub use counters::{
+    ConvertAuxiliaryCounterToPerformanceCounter, ConvertPerformanceCounterToAuxiliaryCounter,
+};
+
+// @exports SetThreadToken SetTokenInformation CreateRestrictedToken AdjustTokenGroups
+// @exports ImpersonateSelf ImpersonateAnonymousToken RegLoadAppKeyA RegLoadAppKeyW RegLoadKeyA
+// @exports RegLoadKeyW RegLoadMUIStringA RegRestoreKeyA RegRestoreKeyW RegSaveKeyExA
+// @exports RegSaveKeyExW RegUnLoadKeyA RegUnLoadKeyW
+pub use crate::advapi32::{
+    SetThreadToken, SetTokenInformation, CreateRestrictedToken, AdjustTokenGroups,
+    ImpersonateSelf, ImpersonateAnonymousToken, RegLoadAppKeyA, RegLoadAppKeyW, RegLoadKeyA,
+    RegLoadKeyW, RegLoadMUIStringA, RegRestoreKeyA, RegRestoreKeyW, RegSaveKeyExA, RegSaveKeyExW,
+    RegUnLoadKeyA, RegUnLoadKeyW,
+};
+
+mod predefined;
+// @exports DisablePredefinedHandleTableInternal RemapPredefinedHandleInternal
+pub use predefined::{
+    DisablePredefinedHandleTableInternal, RemapPredefinedHandleInternal,
+};
+
+// @exports AccessCheckAndAuditAlarmW ObjectCloseAuditAlarmW ObjectDeleteAuditAlarmW
+// @exports ObjectOpenAuditAlarmW ObjectPrivilegeAuditAlarmW PrivilegedServiceAuditAlarmW
+pub use crate::advapi32::{
+    AccessCheckAndAuditAlarmW, ObjectCloseAuditAlarmW, ObjectDeleteAuditAlarmW,
+    ObjectOpenAuditAlarmW, ObjectPrivilegeAuditAlarmW, PrivilegedServiceAuditAlarmW,
+};
+
+// @exports CreateBoundaryDescriptorW BaseFlushAppcompatCache IsEnclaveTypeSupported
+pub use crate::kernel32::legacy::{
+    CreateBoundaryDescriptorW, BaseFlushAppcompatCache, IsEnclaveTypeSupported,
+};
+
+// @exports CtrlRoutine
+pub use crate::kernel32::file::{
+    CtrlRoutine,
+};
+
+// @exports FindActCtxSectionGuid FindActCtxSectionStringW QueryActCtxW QueryActCtxSettingsW
+// @exports ZombifyActCtx
+pub use crate::kernel32::module::{
+    FindActCtxSectionGuid, FindActCtxSectionStringW, QueryActCtxW, QueryActCtxSettingsW,
+    ZombifyActCtx,
+};
+
+// @exports GetSystemFileCacheSize SetSystemFileCacheSize AllocateUserPhysicalPages
+// @exports AllocateUserPhysicalPagesNuma FreeUserPhysicalPages MapUserPhysicalPages
+pub use crate::kernel32::memory::{
+    GetSystemFileCacheSize, SetSystemFileCacheSize, AllocateUserPhysicalPages,
+    AllocateUserPhysicalPagesNuma, FreeUserPhysicalPages, MapUserPhysicalPages,
+};
+
+// @exports SetTimeZoneInformation SetSystemTimeAdjustment
+pub use crate::kernel32::time::{
+    SetTimeZoneInformation, SetSystemTimeAdjustment,
+};
+
+// @exports SetComputerNameA SetComputerNameW SetComputerNameExA SetComputerNameExW
+pub use crate::kernel32::sysinfo::{
+    SetComputerNameA, SetComputerNameW, SetComputerNameExA, SetComputerNameExW,
+};
+
+// @exports ContinueDebugEvent WaitForDebugEvent WaitForDebugEventEx
+pub use crate::kernel32::process::{
+    ContinueDebugEvent, WaitForDebugEvent, WaitForDebugEventEx,
+};
+
+// @exports SetCachedSigningLevel SetFileValidData
+pub use crate::kernel32::file::{
+    SetCachedSigningLevel, SetFileValidData,
+};
+
+// @exports BaseGetNamedObjectDirectory
+pub use crate::kernel32::legacy::{
+    BaseGetNamedObjectDirectory,
+};
+
+// @exports NlsValidateLocale Internal_EnumTimeFormats Internal_EnumDateFormats
+// @exports Internal_EnumCalendarInfo
+pub use crate::kernel32::string::internal::{
+    NlsValidateLocale, Internal_EnumTimeFormats, Internal_EnumDateFormats,
+    Internal_EnumCalendarInfo,
+};
+
+mod internal;
+// @exports KernelBaseGetGlobalData GetIntegratedDisplaySize
+pub use internal::{
+    KernelBaseGetGlobalData, GetIntegratedDisplaySize,
+};
+
+// @exports CreatePseudoConsole ResizePseudoConsole ClosePseudoConsole
+pub use crate::kernel32::console::{
+    CreatePseudoConsole, ResizePseudoConsole, ClosePseudoConsole,
+};
+
+// @exports LoadAppInitDlls QuirkIsEnabled3
+pub use internal::{
+    LoadAppInitDlls, QuirkIsEnabled3,
+};
+
+// @exports DefineDosDeviceW DeleteVolumeMountPointW
+pub use crate::kernel32::file::{
+    DefineDosDeviceW, DeleteVolumeMountPointW,
+};
+
+// @exports PrivCopyFileExW
+pub use crate::kernel32::extra_local::PrivCopyFileExW;
+
+mod security_extra;
+// @exports IsValidRelativeSecurityDescriptor MakeAbsoluteSD2 AccessCheckByTypeResultList
+// @exports AccessCheckByTypeAndAuditAlarmW AccessCheckByTypeResultListAndAuditAlarmW
+// @exports AccessCheckByTypeResultListAndAuditAlarmByHandleW
+pub use security_extra::{
+    AccessCheckByTypeAndAuditAlarmW, AccessCheckByTypeResultList,
+    AccessCheckByTypeResultListAndAuditAlarmByHandleW, AccessCheckByTypeResultListAndAuditAlarmW,
+    IsValidRelativeSecurityDescriptor, MakeAbsoluteSD2,
+};
+
+mod mui_strings;
+// @exports GetUILanguageInfo LoadStringBaseExW LoadStringByReference
+pub use mui_strings::{GetUILanguageInfo, LoadStringBaseExW, LoadStringByReference};
+
+mod pipe_attr;
+// @exports GetNamedPipeAttribute
+pub use pipe_attr::GetNamedPipeAttribute;
+
 mod shared;
 pub use shared::*;
 // @exports AcquireSRWLockExclusive AcquireSRWLockShared ActivateActCtx AddConsoleAliasA AddConsoleAliasW
@@ -812,5 +1037,43 @@ mod tests {
             assert!(handles::close(read_only));
             assert!(handles::close(mapping));
         }
+    }
+
+    #[test]
+    fn extra_local_kernelbase_exports_are_registered_and_share_priv_copy() {
+        for (name, ptr) in [
+            ("PrivCopyFileExW", PrivCopyFileExW as *const ()),
+            (
+                "IsValidRelativeSecurityDescriptor",
+                IsValidRelativeSecurityDescriptor as *const (),
+            ),
+            ("MakeAbsoluteSD2", MakeAbsoluteSD2 as *const ()),
+            (
+                "AccessCheckByTypeResultList",
+                AccessCheckByTypeResultList as *const (),
+            ),
+            (
+                "AccessCheckByTypeAndAuditAlarmW",
+                AccessCheckByTypeAndAuditAlarmW as *const (),
+            ),
+            (
+                "AccessCheckByTypeResultListAndAuditAlarmW",
+                AccessCheckByTypeResultListAndAuditAlarmW as *const (),
+            ),
+            (
+                "AccessCheckByTypeResultListAndAuditAlarmByHandleW",
+                AccessCheckByTypeResultListAndAuditAlarmByHandleW as *const (),
+            ),
+            ("GetUILanguageInfo", GetUILanguageInfo as *const ()),
+            ("LoadStringBaseExW", LoadStringBaseExW as *const ()),
+            ("LoadStringByReference", LoadStringByReference as *const ()),
+            ("GetNamedPipeAttribute", GetNamedPipeAttribute as *const ()),
+        ] {
+            assert_eq!(crate::lookup("kernelbase.dll", name), Some(ptr), "{name}");
+        }
+        assert_eq!(
+            crate::lookup("kernel32.dll", "PrivCopyFileExW"),
+            crate::lookup("kernelbase.dll", "PrivCopyFileExW")
+        );
     }
 }

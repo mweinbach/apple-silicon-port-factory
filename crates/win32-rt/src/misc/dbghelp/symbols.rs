@@ -59,6 +59,8 @@ pub(super) struct ModuleInfo {
     /// Validated CodeView public names, RVAs and PUBSYMFLAGS.
     pub(super) publics: Vec<(String, u32, u32)>,
     pub(super) typed: Vec<Typed>,
+    pub(super) methods: Vec<(u32, Typed)>,
+    pub(super) unwind: super::unwind_info::Catalog,
 }
 
 // A Store can also be attached to an existing manually registered module
@@ -69,6 +71,7 @@ pub(super) struct Store {
     info: Option<ModuleInfo>,
     deferred: bool,
     entries: Vec<Arc<Entry>>,
+    tokens: std::collections::HashMap<u32, Arc<Entry>>,
     // Indexed separately from globals so a lexical symbol has no address
     // coverage and does not contribute to the module's count of exports.
     locals: std::collections::HashMap<u32, Vec<Arc<Entry>>>,
@@ -118,8 +121,18 @@ impl Entry {
 }
 
 impl Store {
+    pub(super) fn is_virtual(&self) -> bool {
+        self.info
+            .as_ref()
+            .is_some_and(|info| info.sym_type == super::module_file::SYM_VIRTUAL)
+    }
+
     pub(super) fn offline(&self) -> bool {
         self.info.is_some()
+    }
+
+    pub(super) fn unwind(&self, rva: u32) -> Option<Result<Vec<u8>>> {
+        self.info.as_ref().map(|info| info.unwind.get(rva))
     }
 
     pub(super) fn resolve(&mut self) {
@@ -206,6 +219,7 @@ pub(super) fn install_module(
         .len()
         .checked_add(info.publics.len())
         .and_then(|n| n.checked_add(info.typed.len()))
+        .and_then(|n| n.checked_add(info.methods.len()))
         .ok_or(err::ERROR_NOT_ENOUGH_MEMORY)?;
     entries
         .try_reserve_exact(count)
@@ -230,9 +244,12 @@ pub(super) fn install_module(
             flags,
             locals: Vec::new(),
         })
-        .chain(typed);
+        .chain(typed)
+        .map(|record| (None, record))
+        .chain(std::mem::take(&mut info.methods).into_iter().map(|(token, record)| (Some(token), record)));
     let mut groups = std::collections::HashMap::new();
-    for Typed {
+    let mut tokens = std::collections::HashMap::new();
+    for (token, Typed {
         name,
         rva,
         size,
@@ -240,7 +257,7 @@ pub(super) fn install_module(
         tag,
         flags,
         locals,
-    } in records
+    }) in records
     {
         if rva >= module.size
             || size > module.size - rva
@@ -255,7 +272,7 @@ pub(super) fn install_module(
         }
         let index = next_index(&mut last_index)?;
         register_locals(&mut groups, base, index, &locals, &mut last_index)?;
-        entries.push(Arc::new(Entry {
+        let record = Arc::new(Entry {
             base,
             scope: 0,
             address: base + u64::from(rva),
@@ -265,7 +282,11 @@ pub(super) fn install_module(
             type_index,
             tag,
             flags,
-        }));
+        });
+        if let Some(token) = token {
+            tokens.insert(token, Arc::clone(&record));
+        }
+        entries.push(record);
     }
     entries.sort_unstable_by_key(|s| (s.address, s.index));
     // A file can be validated and its metadata parsed up front while the
@@ -292,6 +313,7 @@ pub(super) fn install_module(
             info: Some(info),
             deferred,
             entries,
+            tokens,
             locals: groups,
         },
     );
@@ -775,6 +797,24 @@ fn lookup_index(process: HANDLE, base: u64, index: u32) -> Result<Arc<Entry>> {
             _ => Err(error),
         }
     })
+}
+
+// A CLR token is scoped to the image and includes the metadata table
+// number. It is unrelated to a session's sequential DbgHelp symbol index.
+fn lookup_token(process: HANDLE, base: u64, token: u32) -> Result<Arc<Entry>> {
+    with_state(process, |state| {
+        let store = state.records.get_mut(&base).ok_or(ERROR_MOD_NOT_FOUND)?;
+        store.resolve();
+        store.tokens.get(&token).cloned().ok_or(err::ERROR_NOT_FOUND)
+    })
+}
+
+pub unsafe extern "win64" fn SymFromToken(process: HANDLE, base: u64, token: u32, out: *mut u8) -> BOOL {
+    emit(lookup_token(process, base, token), out, Layout::Ansi)
+}
+
+pub unsafe extern "win64" fn SymFromTokenW(process: HANDLE, base: u64, token: u32, out: *mut u8) -> BOOL {
+    emit(lookup_token(process, base, token), out, Layout::Wide)
 }
 
 pub unsafe extern "win64" fn SymFromIndex(

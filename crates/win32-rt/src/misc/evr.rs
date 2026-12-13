@@ -26,6 +26,8 @@ use crate::types::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, FALSE, HRESULT, S_OK}
 // EVR forwards these image helpers to mfplat in Wine 12.0-rc2 evr.spec.
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    // Windows 7 and later expose this helper through both DLLs (mfapi.h).
+    crate::Export { name: "MFInitVideoFormat", ptr: crate::Ptr(crate::misc::mfplat::MFInitVideoFormat as *const ()) },
     crate::Export { name: "MFCreateDXSurfaceBuffer", ptr: crate::Ptr(crate::misc::mfplat::video_formats::MFCreateDXSurfaceBuffer as *const ()) },
     crate::Export { name: "MFCreateVideoMediaType", ptr: crate::Ptr(crate::misc::mfplat::MFCreateVideoMediaType as *const ()) },
     crate::Export { name: "MFCreateVideoMediaTypeFromSubtype", ptr: crate::Ptr(crate::misc::mfplat::MFCreateVideoMediaTypeFromSubtype as *const ()) },
@@ -3743,6 +3745,7 @@ mod tests {
             "MFCreateVideoMediaTypeFromVideoInfoHeader2",
             "MFCreateVideoMediaTypeFromBitMapInfoHeader",
             "MFConvertColorInfoToDXVA",
+            "MFInitVideoFormat",
             "MFInitVideoFormat_RGB",
             "MFCreateDXSurfaceBuffer",
             "MFCreateVideoMediaType",

@@ -35,6 +35,14 @@ unsafe fn default_parameters(params: *const c_void) -> bool {
         && (1..=9).all(|index| params.cast::<usize>().add(index).read_unaligned() == 0)
 }
 
+pub unsafe extern "win64" fn RtlCompactHeap(handle: HANDLE, flags: u32) -> u32 {
+    // The Wine 12.0-rc2 public ABI returns ULONG. Keep the full size in
+    // the Win32 entry point, which returns SIZE_T.
+    heap::compact_capacity(handle, flags)
+        .unwrap_or(0)
+        .min(u32::MAX as usize) as u32
+}
+
 pub unsafe extern "win64" fn RtlCreateHeap(
     flags: u32,
     base: *mut c_void,

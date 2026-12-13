@@ -12,7 +12,6 @@ use std::ptr;
 
 const PROTSEQ_NOT_SUPPORTED: i32 = 1703;
 const INVALID_RPC_PROTSEQ: i32 = 1704;
-const NO_BINDINGS: i32 = 1718;
 const NO_PROTSEQS: i32 = 1719;
 const NO_CALL_ACTIVE: i32 = 1725;
 
@@ -67,17 +66,6 @@ pub(super) unsafe fn enumerate(out: *mut *mut u8) -> i32 {
     NO_PROTSEQS
 }
 
-pub(super) unsafe fn server_bindings(out: *mut *mut u8) -> i32 {
-    if !writable_slot(out) {
-        return INVALID_ARG;
-    }
-    // RpcServerInqBindings reports registered listener bindings only.
-    // Client metadata and a local manager EPV do not register a protocol
-    // sequence. The documented empty result is RPC_S_NO_BINDINGS and NULL.
-    out.write_unaligned(ptr::null_mut());
-    NO_BINDINGS
-}
-
 pub(super) unsafe fn client_pid(binding: usize, out: *mut u32) -> i32 {
     if binding == 0 && super::I_RpcGetCurrentCallHandle() == 0 {
         return NO_CALL_ACTIVE;
@@ -85,16 +73,18 @@ pub(super) unsafe fn client_pid(binding: usize, out: *mut u32) -> i32 {
     if !writable_slot(out) {
         return INVALID_ARG;
     }
-    // An explicit handle is either invalid or a local client-side
-    // descriptor. Neither has an incoming connection with a peer PID.
-    INVALID_BINDING
+    if binding::is_server(super::current_or_explicit(binding)) != Ok(true) {
+        return INVALID_BINDING;
+    }
+    out.write_unaligned(std::process::id());
+    super::OK
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::*;
     use super::{
-        INVALID_RPC_PROTSEQ, NO_BINDINGS, NO_CALL_ACTIVE, NO_PROTSEQS, PROTSEQ_NOT_SUPPORTED,
+        INVALID_RPC_PROTSEQ, NO_CALL_ACTIVE, NO_PROTSEQS, PROTSEQ_NOT_SUPPORTED,
     };
 
     #[test]
@@ -162,7 +152,7 @@ mod tests {
                 OK
             );
             slot.write_unaligned(1usize as *mut u8);
-            assert_eq!(RpcServerInqBindings(slot), NO_BINDINGS);
+            assert_eq!(RpcServerInqBindings(slot), 1718);
             assert!(slot.read_unaligned().is_null());
             assert_eq!(RpcBindingVectorFree(slot), INVALID_ARG);
             assert_eq!((buffer[0], buffer[9]), (0xce, 0xce));

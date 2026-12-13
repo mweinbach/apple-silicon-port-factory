@@ -57,7 +57,7 @@ fn classify(name: &str, root: &str, attrs: u32, volume: u32) -> u32 {
     }
 }
 
-unsafe fn status(win: &str) -> Result<u32, u32> {
+pub(super) unsafe fn status(win: &str) -> Result<u32, u32> {
     if win.is_empty() {
         return Err(ERROR_PATH_NOT_FOUND);
     }

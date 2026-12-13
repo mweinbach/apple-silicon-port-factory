@@ -402,8 +402,20 @@ pub unsafe fn set_process_parameters(image_path: &str, cmdline: &str, cur_dir: &
     std::ptr::write(pp.add(0x38) as *mut UnicodeString, UnicodeString::leak(cur_dir));
     std::ptr::write(pp.add(0x60) as *mut UnicodeString, UnicodeString::leak(image_path));
     std::ptr::write(pp.add(0x70) as *mut UnicodeString, UnicodeString::leak(&full_cmdline));
+    let size = crate::heap::size_in(crate::heap::process_heap(), 0, env_block.cast()).unwrap_or(0);
     set_field(pp, 0x80, env_block as usize);
+    set_field(pp, 0x3f0, size);
     set_field(peb(), peb_off::PROCESS_PARAMETERS, pp as usize);
+}
+
+/// Called under FastPebLock. Unit tests can use the environment before
+/// the loader has created a process parameter block.
+pub(crate) unsafe fn update_environment(block: usize, capacity: usize) {
+    let pp: *mut u8 = field(peb(), peb_off::PROCESS_PARAMETERS);
+    if !pp.is_null() {
+        set_field(pp, 0x80, block);
+        set_field(pp, 0x3f0, capacity);
+    }
 }
 
 pub unsafe fn set_image_base(base: usize, subsystem: u16) {

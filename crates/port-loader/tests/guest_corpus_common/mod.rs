@@ -118,6 +118,8 @@ pub fn compile_c_guest(
         cmd.arg(format!("-l{lib}"));
     }
     cmd.env("ZIG_LOCAL_CACHE_DIR", &zig_cache);
+    #[cfg(feature = "wine-extensions")]
+    cmd.arg("-DPORT_TEST_WINE_EXTENSIONS=1");
     let output = cmd.output().expect("spawn zig cc");
     assert!(
         output.status.success(),

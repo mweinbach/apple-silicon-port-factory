@@ -26,6 +26,8 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod default;
+pub use default::{FreeIconList, SHCreateDefaultExtractIcon};
 mod handlers;
 mod links;
 mod picker;

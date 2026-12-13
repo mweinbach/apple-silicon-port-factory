@@ -7,9 +7,9 @@
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 //!
 //! The same typed objects back Win32 waits and these NT entry points.
-//! Names never leave the current process. There is no directory-object
-//! service or security policy behind this table, so do not accept explicit
-//! descriptors, restricted grants or foreign namespaces.
+//! Names never leave the current process. Relative names use verified
+//! handles to the guest base directory. Explicit descriptors, restricted
+//! grants and foreign namespaces remain unavailable.
 
 use super::{
     upcase_unit, OBJ_INHERIT, OBJ_OPENIF, STATUS_ACCESS_VIOLATION, STATUS_INFO_LENGTH_MISMATCH,
@@ -194,6 +194,10 @@ pub(super) struct Attributes {
 
 impl Attributes {
     pub(super) fn parse(attr: *const c_void) -> Result<Self, NTSTATUS> {
+        Self::parse_for(attr, true)
+    }
+
+    pub(super) fn parse_for(attr: *const c_void, create: bool) -> Result<Self, NTSTATUS> {
         if attr.is_null() {
             return Ok(Self {
                 flags: 0,
@@ -214,11 +218,10 @@ impl Attributes {
             return Err(STATUS_NOT_SUPPORTED);
         }
         if root != 0 {
-            return Err(if name == 0 {
-                STATUS_OBJECT_NAME_INVALID
-            } else {
-                STATUS_NOT_SUPPORTED
-            });
+            if name == 0 {
+                return Err(STATUS_OBJECT_NAME_INVALID);
+            }
+            super::directory::base_root(root as HANDLE, create)?;
         }
         let mut result = Self { flags, name: None };
         if name == 0 {
@@ -243,6 +246,19 @@ impl Attributes {
         let full = char::decode_utf16(units)
             .collect::<Result<String, _>>()
             .map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
+        if root != 0 {
+            if full.starts_with('\\') {
+                return Err(STATUS_OBJECT_PATH_SYNTAX_BAD);
+            }
+            if full.contains('\0') {
+                return Err(STATUS_OBJECT_NAME_INVALID);
+            }
+            if full.contains('\\') {
+                return Err(STATUS_OBJECT_PATH_NOT_FOUND);
+            }
+            result.name = Some(full);
+            return Ok(result);
+        }
         let mut local = None;
         for prefix in ["\\BaseNamedObjects\\", "\\Sessions\\1\\BaseNamedObjects\\"] {
             if full.get(..prefix.len()).is_some_and(|s| {
@@ -414,7 +430,9 @@ unsafe fn connect(
     }
     // Snapshot all guest inputs before locking the object table. Write the
     // result only after releasing the table lock.
-    match Attributes::parse(attributes).and_then(|attrs| acquire(kind, op, attrs)) {
+    match Attributes::parse_for(attributes, !matches!(op, Operation::Open))
+        .and_then(|attrs| acquire(kind, op, attrs))
+    {
         Ok((h, status)) => {
             output.write_unaligned(h);
             status
@@ -610,11 +628,9 @@ pub unsafe extern "win64" fn NtQueryIoCompletion(
         Ok(obj) => obj,
         Err(status) => return status,
     };
-    let Some(port) = obj
-        .as_any()
-        .downcast_ref::<crate::kernel32::file::IoCompletionPort>()
-    else {
-        return STATUS_OBJECT_TYPE_MISMATCH;
+    let port = match super::completion::port(&*obj, 1) {
+        Ok(port) => port,
+        Err(status) => return status,
     };
     info.write_unaligned(port.depth() as u32);
     STATUS_SUCCESS

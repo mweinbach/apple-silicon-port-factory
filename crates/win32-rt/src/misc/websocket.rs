@@ -191,7 +191,7 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-fn compute_ws_accept(client_key: &str) -> String {
+pub(super) fn compute_ws_accept(client_key: &str) -> String {
     let mut combined = Vec::with_capacity(client_key.len() + WS_GUID.len());
     combined.extend_from_slice(client_key.trim().as_bytes());
     combined.extend_from_slice(WS_GUID.as_bytes());

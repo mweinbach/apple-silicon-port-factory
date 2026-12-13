@@ -20,6 +20,28 @@ use crate::teb::set_last_error;
 use crate::types::err::*;
 use crate::types::*;
 
+mod file;
+use file::guest_bytes;
+pub use file::{SdbGetFileAttributes, SdbFreeFileAttributes};
+// @exports SdbGetFileAttributes SdbFreeFileAttributes
+pub use file::{SdbOpenApphelpDetailsDatabase, SdbOpenApphelpResourceFile};
+// @exports SdbOpenApphelpDetailsDatabase SdbOpenApphelpResourceFile
+
+mod writer;
+pub use writer::*;
+// @exports SdbWriteNULLTag SdbWriteWORDTag SdbWriteDWORDTag SdbWriteQWORDTag
+// @exports SdbWriteStringTag SdbWriteStringRefTag SdbWriteBinaryTag SdbWriteBinaryTagFromFile
+// @exports SdbBeginWriteListTag SdbEndWriteListTag SdbDeclareIndex SdbCommitIndexes
+// @exports SdbStartIndexing SdbStopIndexing SdbMakeIndexKeyFromString SdbGetIndex SdbFindFirstDWORDIndexedTag
+
+mod query;
+pub use query::*;
+// @exports SdbQueryDataExTagID SdbQueryDataEx SdbQueryData SdbFindFirstNamedTag
+
+mod information;
+pub use information::*;
+// @exports SdbGetDatabaseInformation SdbFreeDatabaseInformation SdbGetStandardDatabaseGUID SdbIsStandardDatabase
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -91,6 +113,13 @@ pub const TAG_APPHELP_TITLE: u16 = 0x601B;
 pub const TAG_APPHELP_CONTACT: u16 = 0x601C;
 pub const TAG_SXS_MANIFEST: u16 = 0x601D;
 
+pub const TAG_DATA_STRING: u16 = 0x601E;
+pub const TAG_INDEX_TAG: u16 = 0x3802;
+pub const TAG_INDEX_KEY: u16 = 0x3803;
+pub const TAG_INDEX_BITS: u16 = 0x9801;
+pub const TAG_LINKER_VERSION: u16 = 0x401C;
+pub const TAG_LINK_DATE: u16 = 0x401D;
+
 pub const TAG_SIZE: u16 = 0x4001;
 pub const TAG_OFFSET: u16 = 0x4002;
 pub const TAG_CHECKSUM: u16 = 0x4003;
@@ -107,12 +136,14 @@ pub const TAG_PREVOSMINORVER: u16 = 0x400D;
 pub const TAG_PREVOSPLATFORMID: u16 = 0x400E;
 pub const TAG_PREVOSBUILDNO: u16 = 0x400F;
 pub const TAG_PROBLEMSEVERITY: u16 = 0x4010;
-pub const TAG_HTMLHELPID: u16 = 0x4011;
-pub const TAG_INDEX_FLAGS: u16 = 0x4012;
-pub const TAG_FLAGS: u16 = 0x4013;
-pub const TAG_VALUETYPE: u16 = 0x4014;
-pub const TAG_DATA_DWORD: u16 = 0x4015;
-pub const TAG_LAYER_TAGID: u16 = 0x4016;
+pub const TAG_LANGID: u16 = 0x4011;
+pub const TAG_VER_LANGUAGE: u16 = 0x4012;
+pub const TAG_HTMLHELPID: u16 = 0x4015;
+pub const TAG_INDEX_FLAGS: u16 = 0x4016;
+pub const TAG_FLAGS: u16 = 0x4017;
+pub const TAG_VALUETYPE: u16 = 0x4018;
+pub const TAG_DATA_DWORD: u16 = 0x4019;
+pub const TAG_LAYER_TAGID: u16 = 0x401A;
 pub const TAG_OS_PLATFORM: u16 = 0x4023;
 
 pub const TAG_TIME: u16 = 0x5001;
@@ -250,7 +281,7 @@ impl PdbData {
         let Some((start, end)) = self.container_range(parent) else {
             return TAGID_NULL;
         };
-        if start < end && self.record_bounds(start as u32).is_some() {
+        if start < end && self.record_bounds(start as u32).is_some_and(|(_, _, n)| start + n <= end) {
             start as u32
         } else {
             TAGID_NULL
@@ -269,11 +300,49 @@ impl PdbData {
             return TAGID_NULL;
         };
         let next = p + rec_sz;
-        if next < end && self.record_bounds(next as u32).is_some() {
+        if next < end && self.record_bounds(next as u32).is_some_and(|(_, _, n)| next + n <= end) {
             next as u32
         } else {
             TAGID_NULL
         }
+    }
+
+    /// Check the boundaries all the way down from the root. Bytes inside
+    /// a binary or string value must never be interpreted as a TAGREF.
+    fn contains_record(&self, id: u32) -> bool {
+        if id == TAGID_ROOT {
+            return true;
+        }
+        let mut parent = TAGID_ROOT;
+        loop {
+            let mut item = self.first_child(parent);
+            while item != TAGID_NULL && item < id {
+                let Some((_, _, len)) = self.record_bounds(item) else { return false };
+                if id as usize >= item as usize + len {
+                    item = self.next_child(parent, item);
+                } else {
+                    break;
+                }
+            }
+            if item == id {
+                return true;
+            }
+            if item == TAGID_NULL || item > id || self.tag_at(item) & TAG_TYPE_MASK != TAG_TYPE_LIST {
+                return false;
+            }
+            parent = item;
+        }
+    }
+
+    fn find_child(&self, parent: u32, tag: u16) -> Option<u32> {
+        let mut child = self.first_child(parent);
+        while child != TAGID_NULL {
+            if self.tag_at(child) == tag {
+                return Some(child);
+            }
+            child = self.next_child(parent, child);
+        }
+        None
     }
 
     fn read_dword(&self, tagid: u32, default: u32) -> u32 {
@@ -306,23 +375,38 @@ impl PdbData {
             .unwrap_or(default)
     }
 
-    fn read_string(&self, tagid: u32) -> Option<String> {
-        let tag = self.tag_at(tagid);
-        let actual_id = match tag & TAG_TYPE_MASK {
+    fn string_bytes(&self, tagid: u32) -> Option<&[u8]> {
+        let actual = match self.tag_at(tagid) & TAG_TYPE_MASK {
             TAG_TYPE_STRING => tagid,
             TAG_TYPE_STRINGREF => {
                 let (off, _, _) = self.record_bounds(tagid)?;
                 let rel = le_u32(&self.bytes, off)?;
-                if self.stringtable_id == TAGID_NULL {
+                let (base, size, _) = self.record_bounds(self.stringtable_id)?;
+                // Offsets count from TAG_STRINGTABLE itself. Accept the old
+                // zero-based first item emitted by the original fixture too.
+                let item = if rel == 0 {
+                    base as u32
+                } else {
+                    self.stringtable_id.checked_add(rel)?
+                };
+                let (_, _, total) = self.record_bounds(item)?;
+                if (item as usize) < base || item as usize + total > base + size
+                    || self.tag_at(item) != TAG_STRINGTABLE_ITEM
+                {
                     return None;
                 }
-                let (st_payload, _, _) = self.record_bounds(self.stringtable_id)?;
-                (st_payload as u32).checked_add(rel)?
+                item
             }
             _ => return None,
         };
-        let (off, sz, _) = self.record_bounds(actual_id)?;
-        let slice = self.bytes.get(off..off + sz)?;
+        let (off, size, _) = self.record_bounds(actual)?;
+        let bytes = self.bytes.get(off..off + size)?;
+        (size % 2 == 0 && bytes.ends_with(&[0, 0])).then_some(bytes)
+    }
+
+    fn read_string(&self, tagid: u32) -> Option<String> {
+        let slice = self.string_bytes(tagid)?;
+        let sz = slice.len();
         let mut units = Vec::with_capacity(sz / 2);
         let mut i = 0;
         while i + 1 < slice.len() {
@@ -438,10 +522,18 @@ fn tag_name_str(tag: u16) -> &'static str {
         TAG_PREVOSPLATFORMID => "PREVOSPLATFORMID",
         TAG_PREVOSBUILDNO => "PREVOSBUILDNO",
         TAG_PROBLEMSEVERITY => "PROBLEMSEVERITY",
+        TAG_DATA_STRING => "DATA_STRING",
+        TAG_VER_LANGUAGE => "VER_LANGUAGE",
+        TAG_LANGID => "LANGID",
+        TAG_INDEX_TAG => "INDEX_TAG",
+        TAG_INDEX_KEY => "INDEX_KEY",
+        TAG_INDEX_BITS => "INDEX_BITS",
+        TAG_LINKER_VERSION => "LINKER_VERSION",
+        TAG_LINK_DATE => "LINK_DATE",
         TAG_HTMLHELPID => "HTMLHELPID",
         TAG_INDEX_FLAGS => "INDEX_FLAGS",
         TAG_FLAGS => "FLAGS",
-        TAG_VALUETYPE => "VALUETYPE",
+        TAG_VALUETYPE => "DATA_VALUETYPE",
         TAG_DATA_DWORD => "DATA_DWORD",
         TAG_LAYER_TAGID => "LAYER_TAGID",
         TAG_OS_PLATFORM => "OS_PLATFORM",
@@ -482,14 +574,14 @@ fn tag_wide_ptr(tag: u16) -> *const u16 {
     ptr as *const u16
 }
 
-fn resolve_sdb_host_path(win_path: &str, path_type: u32) -> std::path::PathBuf {
-    let cleaned = if path_type == 1 {
-        // NT_PATH: strip `\??\` prefix if present.
-        win_path.strip_prefix("\\??\\").unwrap_or(win_path)
-    } else {
-        win_path
+fn read_sdb(win_path: &str, path_type: u32) -> Result<PdbData, u32> {
+    let path = match path_type {
+        0 => win_path,
+        1 => win_path.strip_prefix(r"\??\").unwrap_or(win_path),
+        _ => return Err(ERROR_INVALID_PARAMETER),
     };
-    crate::path::to_host(cleaned).unwrap_or_else(|| std::path::PathBuf::from(cleaned))
+    let bytes = guest_bytes(path, 64 * 1024 * 1024)?;
+    PdbData::from_bytes(bytes).ok_or(ERROR_INVALID_DATA)
 }
 
 // ---------------------------------------------------------------------------
@@ -571,22 +663,16 @@ pub unsafe extern "win64" fn ShimFlushCache(
 }
 
 pub unsafe extern "win64" fn SdbOpenDatabase(path: LPCWSTR, path_type: u32) -> HANDLE {
-    let Some(win_path) = read_wide_z_opt(path, 4096) else {
+    let Ok(win_path) = crate::kernel32::memory::read_terminated_text(path as usize, true, 32768) else {
         set_last_error(ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
+        return NULL;
     };
-    if win_path.is_empty() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
-    }
-    let host_path = resolve_sdb_host_path(&win_path, path_type);
-    let Ok(bytes) = std::fs::read(&host_path) else {
-        set_last_error(ERROR_FILE_NOT_FOUND);
-        return std::ptr::null_mut();
-    };
-    let Some(pdb) = PdbData::from_bytes(bytes) else {
-        set_last_error(ERROR_INVALID_DATA);
-        return std::ptr::null_mut();
+    let pdb = match read_sdb(&win_path, path_type) {
+        Ok(database) => database,
+        Err(code) => {
+            set_last_error(code);
+            return NULL;
+        }
     };
     let h = alloc_handle();
     let mut st = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -598,68 +684,50 @@ pub unsafe extern "win64" fn SdbCloseDatabase(pdb: HANDLE) {
     if pdb.is_null() {
         return;
     }
+    writer::discard(pdb);
     let mut st = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
     st.pdbs.remove(&(pdb as usize));
 }
 
-pub unsafe extern "win64" fn SdbCreateDatabase(path: LPCWSTR, _path_type: u32) -> HANDLE {
-    let Some(win_path) = read_wide_z_opt(path, 4096) else {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
-    };
-    if win_path.is_empty() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
-    }
-    let h = alloc_handle();
-    let mut st = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
-    st.pdbs.insert(h, PdbData::empty());
-    h as HANDLE
+pub unsafe extern "win64" fn SdbCreateDatabase(path: LPCWSTR, path_type: u32) -> HANDLE {
+    writer::create(path, path_type).unwrap_or_else(|error| {
+        set_last_error(error);
+        std::ptr::null_mut()
+    })
 }
 
 pub unsafe extern "win64" fn SdbCloseDatabaseWrite(pdb: HANDLE) {
-    SdbCloseDatabase(pdb);
+    if let Err(error) = writer::finish(pdb) {
+        set_last_error(error);
+    }
 }
 
 pub unsafe extern "win64" fn SdbInitDatabase(flags: u32, path: LPCWSTR) -> HANDLE {
-    let pdb_handle = if let Some(win_path) = read_wide_z_opt(path, 4096) {
-        if !win_path.is_empty() {
-            let ptype = if (flags & HID_DOS_PATHS) != 0 { 0 } else { 1 };
-            let host_path = resolve_sdb_host_path(&win_path, ptype);
-            if let Ok(bytes) = std::fs::read(&host_path) {
-                if let Some(pdb) = PdbData::from_bytes(bytes) {
-                    let h = alloc_handle();
-                    let mut st = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
-                    st.pdbs.insert(h, pdb);
-                    h
-                } else {
-                    set_last_error(ERROR_INVALID_DATA);
-                    return std::ptr::null_mut();
-                }
-            } else if (flags & HID_DATABASE_FULLPATH) != 0 {
-                set_last_error(ERROR_FILE_NOT_FOUND);
-                return std::ptr::null_mut();
-            } else {
-                let h = alloc_handle();
-                let mut st = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
-                st.pdbs.insert(h, PdbData::empty());
-                h
-            }
-        } else {
-            let h = alloc_handle();
-            let mut st = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
-            st.pdbs.insert(h, PdbData::empty());
-            h
+    let pdb = if path.is_null() {
+        if flags & HID_DATABASE_FULLPATH != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return NULL;
         }
+        // The virtual machine has no registered platform databases.
+        PdbData::empty()
     } else {
-        let h = alloc_handle();
-        let mut st = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.pdbs.insert(h, PdbData::empty());
-        h
+        let Ok(win_path) = crate::kernel32::memory::read_terminated_text(path as usize, true, 32768) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return NULL;
+        };
+        let ptype = if flags & HID_DOS_PATHS != 0 { 0 } else { 1 };
+        match read_sdb(&win_path, ptype) {
+            Ok(database) => database,
+            Err(code) => {
+                set_last_error(code);
+                return NULL;
+            }
+        }
     };
-
+    let pdb_handle = alloc_handle();
     let hsdb = alloc_handle();
     let mut st = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.pdbs.insert(pdb_handle, pdb);
     st.hsdbs.insert(
         hsdb,
         HsdbContext {
@@ -810,7 +878,9 @@ pub unsafe extern "win64" fn SdbReadStringTag(
         return FALSE;
     };
     let needed = s.encode_utf16().count() + 1;
-    if (buf_chars as usize) < needed {
+    if (buf_chars as usize) < needed
+        || crate::kernel32::memory::inaccessible(buf as usize, needed * 2, true).is_some()
+    {
         return FALSE;
     }
     write_wide_z(buf, buf_chars as usize, &s);
@@ -866,7 +936,10 @@ pub unsafe extern "win64" fn SdbReadBinaryTag(
     if (buf_size as usize) < sz {
         return FALSE;
     }
-    std::ptr::copy_nonoverlapping(p.bytes.as_ptr().add(off), buf, sz);
+    if crate::kernel32::memory::inaccessible(buf as usize, sz, true).is_some() {
+        return FALSE;
+    }
+    std::ptr::copy(p.bytes.as_ptr().add(off), buf, sz);
     TRUE
 }
 
@@ -1105,29 +1178,47 @@ pub unsafe extern "win64" fn SdbGetMatchingExe(
 
 pub unsafe extern "win64" fn SdbReleaseMatchingExe(_hsdb: HANDLE, _tagref: u32) {}
 
+fn owner_of_tag(hsdb: HANDLE, tagref: u32) -> Option<HANDLE> {
+    if tagref & 0xf000_0000 != 0 {
+        return None;
+    }
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let pdb = state.hsdbs.get(&(hsdb as usize))?.main_pdb;
+    state.pdbs.get(&pdb)?.contains_record(tagref).then_some(pdb as HANDLE)
+}
+
 pub unsafe extern "win64" fn SdbGetTagIDFromTagRef(
-    _hsdb: HANDLE,
+    hsdb: HANDLE,
     tagref: u32,
-    _pdb: *mut HANDLE,
+    pdb: *mut HANDLE,
     tagid: *mut u32,
 ) -> BOOL {
-    if tagid.is_null() {
+    use crate::kernel32::memory::inaccessible;
+    if inaccessible(tagid as usize, 4, true).is_some()
+        || (!pdb.is_null() && inaccessible(pdb as usize, 8, true).is_some())
+    {
         return FALSE;
     }
-    std::ptr::write_unaligned(tagid, tagref & 0x0FFF_FFFF);
+    let Some(owner) = owner_of_tag(hsdb, tagref) else { return FALSE };
+    if !pdb.is_null() {
+        pdb.write_unaligned(owner);
+    }
+    tagid.write_unaligned(tagref);
     TRUE
 }
 
 pub unsafe extern "win64" fn SdbTagIDToTagRef(
-    _hsdb: HANDLE,
-    _pdb: HANDLE,
+    hsdb: HANDLE,
+    pdb: HANDLE,
     tagid: u32,
     tagref: *mut u32,
 ) -> BOOL {
-    if tagref.is_null() {
+    if crate::kernel32::memory::inaccessible(tagref as usize, 4, true).is_some()
+        || owner_of_tag(hsdb, tagid) != Some(pdb)
+    {
         return FALSE;
     }
-    std::ptr::write_unaligned(tagref, tagid);
+    tagref.write_unaligned(tagid);
     TRUE
 }
 
@@ -1151,15 +1242,17 @@ pub unsafe extern "win64" fn SdbGetDatabaseID(pdb: HANDLE, guid_out: *mut Guid) 
     if pdb.is_null() || guid_out.is_null() {
         return FALSE;
     }
-    let db = SdbFindFirstTag(pdb, TAGID_ROOT, TAG_DATABASE);
-    if db == TAGID_NULL {
+    if crate::kernel32::memory::inaccessible(guid_out as usize, 16, true).is_some() {
         return FALSE;
     }
-    let id_tag = SdbFindFirstTag(pdb, db, TAG_DATABASE_ID);
-    if id_tag == TAGID_NULL {
-        return FALSE;
-    }
-    SdbReadBinaryTag(pdb, id_tag, guid_out as *mut u8, 16)
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(db) = state.pdbs.get(&(pdb as usize)) else { return FALSE };
+    let record = db.find_child(TAGID_ROOT, TAG_DATABASE)
+        .and_then(|root| db.find_child(root, TAG_DATABASE_ID))
+        .and_then(|id| db.record_bounds(id));
+    let Some((offset, 16, _)) = record else { return FALSE };
+    std::ptr::copy(db.bytes.as_ptr().add(offset), guid_out.cast::<u8>(), 16);
+    TRUE
 }
 
 #[cfg(test)]
@@ -1224,9 +1317,12 @@ mod tests {
 
     #[test]
     fn open_parse_and_traverse_binary_sdb() {
-        let tmp = std::env::temp_dir().join(format!("apphelp_test_{}.sdb", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("apphelp_test_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _mount = crate::path::tests::scoped_mount_for_test(r"Q:\apphelp-test", &dir);
+        let tmp = dir.join("fixture.sdb");
         std::fs::write(&tmp, build_sample_sdb()).unwrap();
-        let wpath = to_wide_z(tmp.to_str().unwrap());
+        let wpath = to_wide_z(r"Q:\apphelp-test\fixture.sdb");
 
         unsafe {
             let pdb = SdbOpenDatabase(wpath.as_ptr(), 0);
@@ -1256,7 +1352,8 @@ mod tests {
             SdbReleaseDatabase(hsdb);
         }
 
-        let _ = std::fs::remove_file(&tmp);
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

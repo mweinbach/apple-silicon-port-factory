@@ -119,6 +119,40 @@ fn fail(status: u32) -> BOOL {
     FALSE
 }
 
+// Winineti.h declares LPINTERNET_BUFFERSA/W as input. A synchronous body
+// write consumes a single buffer and leaves both it and its context intact.
+unsafe fn write_ex(request: usize, input: *const u8, flags: u32) -> BOOL {
+    if readable(input, size_of::<Buffers>()).is_err() {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let b = input.cast::<Buffers>().read_unaligned();
+    if b.size as usize != size_of::<Buffers>() || flags & !0x0d != 0 || flags & 5 == 5 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    if flags & 1 != 0 || !b.next.is_null() || !b.headers.is_null()
+        || b.header_len != 0 || b.header_total != 0 || b.offset_low != 0 || b.offset_high != 0
+    {
+        return fail(err::ERROR_NOT_SUPPORTED);
+    }
+    if b.length > MAX_UPLOAD_BYTES || readable(b.body, b.length as usize).is_err() {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let mut written = 0;
+    super::InternetWriteFile(request, b.body, b.length, &mut written)
+}
+
+pub unsafe extern "win64" fn InternetWriteFileExA(
+    request: usize, input: *const u8, flags: u32, _context: usize,
+) -> BOOL {
+    write_ex(request, input, flags)
+}
+
+pub unsafe extern "win64" fn InternetWriteFileExW(
+    request: usize, input: *const u8, flags: u32, _context: usize,
+) -> BOOL {
+    write_ex(request, input, flags)
+}
+
 unsafe fn begin(
     request: usize,
     input: *const u8,
@@ -385,6 +419,32 @@ mod tests {
     }
 
     #[test]
+    fn write_file_ex_checks_unaligned_input_and_upload_boundaries() {
+        let (session, request) = request(0);
+        let mut storage = [0u8; 57];
+        unsafe {
+            let p = storage.as_mut_ptr().add(1);
+            p.cast::<Buffers>().write_unaligned(Buffers { total: 4, ..empty() });
+            assert_eq!(HttpSendRequestExA(request, p, null_mut(), 0, 0), TRUE);
+            p.cast::<Buffers>().write_unaligned(Buffers {
+                body: b"ab".as_ptr(),
+                length: 2,
+                ..empty()
+            });
+            assert_error(InternetWriteFileExA(request, p, 1, 0), err::ERROR_NOT_SUPPORTED);
+            assert_eq!(InternetWriteFileExA(request, p, 0, 0), TRUE);
+            assert_eq!(InternetWriteFileExW(request, p, 4, 0), TRUE);
+            assert_error(InternetWriteFileExA(request, p, 0, 0), ERROR_INVALID_PARAMETER);
+            assert_eq!(p.cast::<Buffers>().read_unaligned().length, 2);
+            state::HANDLES.with(request, |h| {
+                let state::WinHttpHandle::Request(req) = h else { panic!("request expected") };
+                assert_eq!(req.request_body, b"abab");
+            }).unwrap();
+            assert_eq!(InternetCloseHandle(session), TRUE);
+        }
+    }
+
+    #[test]
     fn fixed_upload_owns_inputs_waits_for_all_bytes_and_publishes_one_response() {
         let (session, request) = request(0);
         let mut storage = [0u8; 57];
@@ -450,6 +510,7 @@ mod tests {
                 );
                 Ok((
                     state::HttpResponse {
+                        peer_certificates: None,
                         version: "HTTP/1.1".into(),
                         status_code: 201,
                         status_text: "Created".into(),

@@ -10,6 +10,7 @@ use crate::ucrt::{cxx::ThrowSlab, heap, runtime::terminate};
 use crt::ios::legacy::failure as base;
 use std::ffi::{c_char, c_void};
 
+pub(in crate::misc) mod derived;
 pub(in crate::misc) mod early;
 pub(in crate::misc) use early::{throw_bad_alloc, throw_length_error, throw_out_of_range};
 
@@ -164,6 +165,10 @@ unsafe extern "win64" fn future_what<const V: u32>(obj: *const c_void) -> *const
         return ptr::null();
     }
     let code = obj.cast::<u8>().add(HEADER).cast::<i32>().read_unaligned();
+    future_map::<V>(code)
+}
+
+pub(in crate::misc) extern "win64" fn future_map<const V: u32>(code: i32) -> *const c_char {
     match code.wrapping_sub(i32::from(V != 110)) {
         0 => c"broken promise".as_ptr(),
         1 => c"future already retrieved".as_ptr(),
@@ -539,8 +544,16 @@ fn system_metadata<const V: u32>() -> (*const u8, usize) {
 }
 
 unsafe fn make_system_error<const V: u32>(obj: *mut c_void, value: i32) {
-    let message = crate::ucrt::errno::strerror(value);
-    base::runtime_error_init::<V>(obj, message.cast());
+    // VC11 stores the supplied diagnostic verbatim. VC12 constructs
+    // _System_error, which appends the category's message after ": ".
+    let message = std::ffi::CStr::from_ptr(crt::syserror_map(value));
+    if V == 110 {
+        base::runtime_error_init::<V>(obj, message.as_ptr());
+    } else {
+        let text = message.to_string_lossy();
+        let combined = format!("{text}: {text}\0");
+        base::runtime_error_init::<V>(obj, combined.as_ptr().cast());
+    }
     obj.cast::<*const Ptr>()
         .write_unaligned(base::system_vtable(V));
     let category = if V == 110 { &GENERIC110 } else { &GENERIC120 };
@@ -555,12 +568,20 @@ unsafe fn make_system_error<const V: u32>(obj: *mut c_void, value: i32) {
 }
 
 pub(in crate::misc) unsafe extern "win64" fn throw_c_error<const V: u32>(code: i32) {
-    let value = match code {
-        1 | 2 => 11,
-        3 => 16,
-        4 => 22,
+    match code {
+        1 | 2 => throw_cpp_error::<V>(6),
+        3 => throw_cpp_error::<V>(0),
+        4 => throw_cpp_error::<V>(1),
         // Unlike VC14 the VC11/12 helper accepts an unmapped result.
-        _ => return,
+        _ => (),
+    }
+}
+
+pub(in crate::misc) unsafe extern "win64" fn throw_cpp_error<const V: u32>(code: i32) -> ! {
+    let Some(&value) = crt::THREAD_ERRORS.get(code as usize) else {
+        // Outside the private seven-entry enum the x64 implementation
+        // would index beyond both arrays. Reject the invalid selector.
+        crate::ucrt::runtime::abort_from(throw_cpp_error::<V> as *const ());
     };
     crt::ensure_vtables_registered();
     let info = system_metadata::<V>();
@@ -609,6 +630,34 @@ pub(in crate::misc::msvcp140) unsafe fn throw_empty<const V: u32>() -> ! {
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn thread_error_number_and_two_system_error_message_layouts() {
+        unsafe {
+            let mut raw = [0xc9u8; CODE_SIZE + 2];
+            let obj = raw.as_mut_ptr().add(1).cast::<c_void>();
+            make_system_error::<110>(obj, crt::THREAD_ERRORS[1]);
+            assert_eq!(
+                CStr::from_ptr(base::runtime_error_what::<110>(obj)),
+                c"invalid argument"
+            );
+            let code = obj.cast::<u8>().add(HEADER).cast::<StdErrorCode>();
+            assert_eq!(code.read_unaligned().val, 22);
+            assert_eq!(code.read_unaligned().cat, GENERIC110.as_ptr().cast());
+            base::runtime_error_dtor::<110>(obj);
+            make_system_error::<120>(obj, crt::THREAD_ERRORS[0]);
+            assert_eq!(
+                CStr::from_ptr(base::runtime_error_what::<120>(obj)),
+                c"device or resource busy: device or resource busy"
+            );
+            assert_eq!(code.read_unaligned().val, 16);
+            assert_eq!(code.read_unaligned().cat, GENERIC120.as_ptr().cast());
+            base::runtime_error_dtor::<120>(obj);
+            assert_eq!([raw[0], raw[CODE_SIZE + 1]], [0xc9; 2]);
+            throw_c_error::<110>(0);
+            throw_c_error::<120>(-1);
+        }
+    }
 
     unsafe fn check_future<const V: u32>() {
         let mut source = [0xe5u8; CODE_SIZE + 2];

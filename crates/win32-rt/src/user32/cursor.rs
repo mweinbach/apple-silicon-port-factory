@@ -679,7 +679,7 @@ pub fn icon_payload(hicon: usize) -> Option<IconPayload> {
 }
 
 #[derive(Clone, Debug)]
-enum IconResId {
+pub(crate) enum IconResId {
     Int(u16),
     Str(String),
 }
@@ -2181,6 +2181,7 @@ fn destroy_icon_or_cursor(h: usize) -> BOOL {
         && system_shape((h - SYSTEM_BASE) as u16).is_some() {
         return TRUE; // shared system cursors are never destroyed
     }
+    if crate::misc::win32u::release_cursor(h) { return TRUE; }
     let mut found = false;
     {
         let mut tbl = icons().lock().unwrap();
@@ -2231,6 +2232,52 @@ unsafe fn create_icon_color_dib(w: u32, h: u32, bgra: &[u8]) -> usize {
         std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, n);
     }
     hbm
+}
+
+/// Wine's two-stage cursor syscall reserves a handle before the caller
+/// supplies the mask and color bitmaps. Prepare all frames independently
+/// so a failed decode cannot publish a partially initialized cursor.
+#[derive(Clone)]
+pub(crate) struct PreparedImage(IconData);
+
+pub(crate) fn reserve_image() -> usize {
+    NEXT_ICON.fetch_add(4, Ordering::Relaxed)
+}
+
+pub(crate) unsafe fn prepare_image(
+    info: &ICONINFO, size: (u32, u32), alpha: usize,
+) -> Option<PreparedImage> {
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    let mask_rows = if info.hbm_color == 0 { 2 * h } else { h };
+    if icon_api::bitmap_dims(info.hbm_mask)? != (w, mask_rows, 1) { return None; }
+    if alpha != 0 && (info.hbm_color == 0 || icon_api::bitmap_dims(alpha)? != (w, h, 32)) {
+        return None;
+    }
+    let mut data = icon_api::decode_bitmaps(info)?;
+    if (data.width, data.height) != size { return None; }
+    data.x_hotspot = info.x_hotspot;
+    data.y_hotspot = info.y_hotspot;
+    Some(PreparedImage(data))
+}
+
+pub(crate) fn install_image_at(
+    handle: usize, mut image: PreparedImage, shared: bool, origin: Option<(String, IconResId)>,
+) {
+    image.0.shared = shared;
+    image.0.origin = origin.map(|(module, resource)| icon_api::Origin { module, resource });
+    icon_api::install_at(handle, image.0);
+}
+
+pub(crate) fn forget_image(handle: usize) {
+    icons().lock().unwrap().remove(&handle);
+    cursors().lock().unwrap().remove(&handle);
+}
+
+pub(crate) fn image_origin(handle: usize) -> Option<(String, IconResId)> {
+    stock_cursor::ensure(handle);
+    let table = icons().lock().unwrap();
+    let origin = table.get(&handle)?.origin.as_ref()?;
+    Some((origin.module.clone(), origin.resource.clone()))
 }
 
 pub unsafe extern "win64" fn CreateIconIndirect(info: *const ICONINFO) -> usize {
@@ -2518,7 +2565,11 @@ pub unsafe extern "win64" fn DestroyCursor(h: usize) -> BOOL {
 }
 
 pub unsafe extern "win64" fn SetSystemCursor(handle: usize, id: u32) -> BOOL {
-    stock_cursor::replace(handle, id)
+    let result = stock_cursor::replace(handle, id);
+    if result != FALSE {
+        crate::misc::win32u::release_cursor(handle);
+    }
+    result
 }
 
 pub(super) fn reset_system_cursors() {
@@ -2698,12 +2749,12 @@ pub unsafe extern "win64" fn SetCursor(h: usize) -> usize {
 
 /// Static-frame branch of Wine 12.0-rc2 dlls/win32u/cursoricon.c
 /// NtUserGetCursorFrameInfo (LGPL-2.1-or-later, see icon_api.rs for credits).
-/// Static cursors and icons ignore the step index. Animated (RIFF) resources
-/// are rejected by the decoder and cannot enter either handle table.
+/// Static cursors and icons ignore the step index. A multi-frame win32u
+/// client can supply decoded handles and per-step timing separately.
 pub unsafe extern "win64" fn GetCursorFrameInfo(
     handle: usize,
     _reserved: u32,
-    _step: u32,
+    step: u32,
     rate: *mut u32,
     steps: *mut u32,
 ) -> usize {
@@ -2714,6 +2765,12 @@ pub unsafe extern "win64" fn GetCursorFrameInfo(
     };
     if !valid(rate) || !valid(steps) {
         return 0;
+    }
+    if let Some((frame, delay, count)) = crate::misc::win32u::animated_frame(handle, step) {
+        if frame == 0 { return 0; }
+        rate.write_unaligned(delay);
+        steps.write_unaligned(count);
+        return frame;
     }
     stock_cursor::ensure(handle);
     let cursor = cursors().lock().unwrap().contains_key(&handle);

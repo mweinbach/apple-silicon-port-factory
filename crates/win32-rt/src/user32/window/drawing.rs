@@ -198,6 +198,7 @@ pub(super) fn ensure_target(w: &Window, hdc: usize) -> bool {
 }
 
 pub(super) fn get_dc(hwnd: HWND, outer: bool) -> usize {
+    if !desktop_handle_allowed(hwnd as usize) { return 0; }
     if hwnd.is_null() || hwnd as usize == DESKTOP_HWND {
         return gdi::window_dc(hwnd as usize);
     }
@@ -521,7 +522,7 @@ unsafe fn copy_tree(w: &Window, dest: usize, depth: usize) -> bool {
             return false;
         }
     }
-    true
+    crate::misc::dwmapi::compose_client(w, dest)
 }
 
 // Microsoft Learn, IsWindowRedirectedForPrint: only PrintWindow redirects

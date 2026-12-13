@@ -8,6 +8,18 @@
 use super::*;
 use crate::misc::imm32;
 
+// Win32k signature from ReactOS win32ss/user/ntuser/ime.c. Reuse the
+// same guest bindings as ImmGetHotKey and input dispatch.
+pub unsafe extern "win64" fn NtUserSetImeHotKey(
+    id: u32,
+    modifiers: u32,
+    key: u32,
+    layout: usize,
+    action: u32,
+) -> BOOL {
+    imm32::set_ime_hot_key(id, modifiers, key, layout, action)
+}
+
 pub unsafe extern "win64" fn NtUserCreateInputContext(client: usize) -> usize {
     if client == 0 {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
@@ -28,6 +40,44 @@ pub unsafe extern "win64" fn NtUserDestroyInputContext(handle: usize) -> BOOL {
     // ImmLockIMC exposes the actual backing buffer, so keep it live while
     // locked. IMM32 also protects the thread default and foreign owners.
     imm32::destroy_input_context(handle, true)
+}
+
+pub unsafe extern "win64" fn NtUserUpdateInputContext(
+    handle: usize,
+    attribute: u32,
+    value: usize,
+) -> BOOL {
+    // Wine's private update selector zero writes a client cookie. Query's
+    // native selector zero remains the owning PID, never a guest address.
+    if attribute != 0 {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    match imm32::replace_context_client(handle, value) {
+        Ok(_) => TRUE,
+        Err(error) => {
+            crate::teb::set_last_error(error);
+            FALSE
+        }
+    }
+}
+
+/// Like Wine's winemac.drv/ime.c, discard marked text on close. Do not
+/// change the context's open flag here, as this is a driver notification.
+pub unsafe extern "win64" fn NtUserNotifyIMEStatus(hwnd: HWND, status: u32) {
+    if status != 0 || window::get(hwnd as usize).is_none_or(|w| w.tid != crate::teb::thread_id()) {
+        return;
+    }
+    let saved = crate::teb::last_error();
+    let context = imm32::window_input_context(hwnd);
+    if context != 0 {
+        imm32::ImmNotifyIME(
+            context, 0x15, /* NI_COMPOSITIONSTR */
+            4,    /* CPS_CANCEL */
+            0,
+        );
+    }
+    crate::teb::set_last_error(saved);
 }
 
 pub unsafe extern "win64" fn NtUserQueryInputContext(handle: usize, attribute: u32) -> usize {
@@ -110,4 +160,68 @@ pub unsafe extern "win64" fn NtUserBuildHimcList(
     }
     size.write_unaligned(n as u32);
     STATUS_SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_hotkey_actions_share_imm_state_and_validate_outputs() {
+        let _guard = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let id = 0x108;
+            let mut modifiers = !0;
+            let mut key = !0;
+            let mut layout = !0;
+            assert_eq!(NtUserSetImeHotKey(id, 5, 0x70, 0x04090409, 2), TRUE);
+            assert_eq!(
+                NtUserGetImeHotKey(id, &mut modifiers, std::ptr::null_mut(), &mut layout),
+                FALSE
+            );
+            assert_eq!((modifiers, layout), (!0, !0));
+            assert_eq!(
+                NtUserGetImeHotKey(id, &mut modifiers, &mut key, &mut layout),
+                TRUE
+            );
+            assert_eq!((modifiers, key, layout), (5, 0x70, 0x04090409));
+            assert_eq!(NtUserSetImeHotKey(id, 0, 0, 0, 1), TRUE);
+            assert_eq!(
+                NtUserGetImeHotKey(id, &mut modifiers, &mut key, &mut layout),
+                FALSE
+            );
+        }
+    }
+
+    #[test]
+    fn input_client_cookie_tracks_owner_and_context_lifetime() {
+        unsafe {
+            let context = NtUserCreateInputContext(0xdead_beef);
+            assert_ne!(context, 0);
+            crate::teb::set_last_error(0x1bad_b002);
+            assert_eq!(NtUserUpdateInputContext(context, 0, usize::MAX), TRUE);
+            assert_eq!(crate::teb::last_error(), 0x1bad_b002);
+            assert_eq!(
+                NtUserQueryInputContext(context, 0),
+                std::process::id() as usize
+            );
+            assert_eq!(NtUserUpdateInputContext(context, 1, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            std::thread::spawn(move || {
+                assert_eq!(NtUserUpdateInputContext(context, 0, 42), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_ACCESS_DENIED);
+            })
+            .join()
+            .unwrap();
+            assert_eq!(imm32::replace_context_client(context, 0), Ok(usize::MAX));
+            assert_eq!(NtUserDestroyInputContext(context), TRUE);
+            assert_eq!(NtUserUpdateInputContext(context, 0, 1), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            crate::teb::set_last_error(0x1bad_b002);
+            NtUserNotifyIMEStatus(std::ptr::null_mut(), 0);
+            assert_eq!(crate::teb::last_error(), 0x1bad_b002);
+        }
+    }
 }

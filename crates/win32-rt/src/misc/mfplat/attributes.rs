@@ -5,6 +5,8 @@
 //! ([`crate::sync::ReentrantLock`]) GUID key-value store with full
 //! `PROPVARIANT` round-trip support.
 
+pub(super) mod stream;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1682,7 +1684,11 @@ impl AttributeBlob {
 
 // Validate all records and copy any pointed-to data before modifying the target.
 // This also permits the source blob to belong to the destination store.
-unsafe fn decode_blob(data: *const u8, size: u32) -> Result<Vec<(Guid, AttrValue)>, HRESULT> {
+unsafe fn decode_blob(
+    data: *const u8,
+    size: u32,
+    allow_empty_blobs: bool,
+) -> Result<Vec<(Guid, AttrValue)>, HRESULT> {
     use super::E_UNEXPECTED;
     if size < STORE_HEADER_SIZE {
         return Err(E_INVALIDARG);
@@ -1732,7 +1738,7 @@ unsafe fn decode_blob(data: *const u8, size: u32) -> Result<Vec<(Guid, AttrValue
                         let text = read_wide_units_z(ptr.cast(), (len / 2) as usize);
                         AttrValue::String(text)
                     }
-                    MF_ATTRIBUTE_BLOB if len != 0 => {
+                    MF_ATTRIBUTE_BLOB if len != 0 || allow_empty_blobs => {
                         let mut bytes = Vec::new();
                         bytes.try_reserve_exact(len as usize).map_err(|_| E_OUTOFMEMORY)?;
                         bytes.extend_from_slice(std::slice::from_raw_parts(ptr, len as usize));
@@ -1755,11 +1761,23 @@ unsafe fn decode_blob(data: *const u8, size: u32) -> Result<Vec<(Guid, AttrValue
     Ok(items)
 }
 
+// Only used for fresh native objects from the descriptor and media type
+// factories. The stream format permits empty blobs, unlike the public blob API.
+pub(super) unsafe fn load_descriptor_values(
+    object: &ComPtr,
+    data: &[u8],
+) -> Result<(), HRESULT> {
+    let items = decode_blob(data.as_ptr(), data.len() as u32, true)?;
+    let store = &(*object.as_ptr().cast::<AttrHeader>()).attrs;
+    store.replace_all(items);
+    Ok(())
+}
+
 pub(super) unsafe fn init_from_blob(dest: *mut c_void, data: *const u8, size: u32) -> HRESULT {
     if dest.is_null() || data.is_null() {
         return E_POINTER;
     }
-    let items = match decode_blob(data, size) {
+    let items = match decode_blob(data, size, false) {
         Ok(items) => items,
         Err(hr) => return hr,
     };

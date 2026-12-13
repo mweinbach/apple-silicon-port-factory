@@ -1,6 +1,6 @@
 //! rpcrt4.dll. String bindings, UUIDs, status translation and NDR32 marshalling.
-//! Binding handles store metadata for generated stubs. They do not open a
-//! connection, perform authentication or advertise a transport.
+//! Registered ncalrpc endpoints can exchange complete NDR32 messages
+//! within this process. No network service or authentication is provided.
 //!
 //! Local API semantics adapted from Wine 12.0-rc2, dlls/rpcrt4/:
 //! rpcrt4_main.c (Copyright 2000 Huw D M Davies for CodeWeavers),
@@ -12,6 +12,9 @@
 //! TransGaming Technologies). LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
 
 use crate::va::win64_varargs_thunk;
+use com::interpreter::local;
+pub(crate) use com::factory::registered_proxy_connected;
+pub(crate) use com::interpreter::stubless::registered_stubless_call;
 use ndr::stub::channel;
 use ndr::stub::complex;
 use ndr::stub::pointers;
@@ -20,23 +23,49 @@ use ndr::stub::values::{self, Kind};
 use std::ffi::c_void;
 use std::ptr;
 
+mod asynchronous;
 mod binding;
+mod calls;
 mod com;
 mod context;
+mod endpoint;
 mod extended;
+mod identity;
 mod managers;
 mod mes;
+mod mutex;
+mod names;
 mod ndr;
 mod object;
 mod protocol;
 mod registration;
+mod server;
 mod ss;
 mod status;
 mod tower;
+mod transport;
 mod uuid;
 mod vector;
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+/// Called after the loader has registered the mapped rpcrt4 text section.
+pub fn initialize_ndr_exports(lookup: impl Fn(&str) -> Option<usize>) {
+    ndr::tables::initialize(lookup)
+}
+
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "pfnMarshallRoutines", ptr: crate::Ptr(ndr::tables::MARSHAL.as_ptr().cast()) },
+    crate::Export { name: "pfnUnmarshallRoutines", ptr: crate::Ptr(ndr::tables::UNMARSHAL.as_ptr().cast()) },
+    crate::Export { name: "pfnSizeRoutines", ptr: crate::Ptr(ndr::tables::SIZE.as_ptr().cast()) },
+    crate::Export { name: "pfnFreeRoutines", ptr: crate::Ptr(ndr::tables::FREE.as_ptr().cast()) },
+    crate::Export { name: "SimpleTypeAlignment", ptr: crate::Ptr(ndr::tables::ALIGNMENT.as_ptr().cast()) },
+    crate::Export { name: "SimpleTypeBufferSize", ptr: crate::Ptr(ndr::tables::WIRE_BYTES.as_ptr().cast()) },
+    crate::Export { name: "SimpleTypeMemorySize", ptr: crate::Ptr(ndr::tables::MEMORY_BYTES.as_ptr().cast()) },
+    crate::Export { name: "I_RpcAbortAsyncCall", ptr: crate::Ptr(I_RpcAsyncAbortCall as *const ()) },
+    crate::Export { name: "RpcAbortAsyncCall", ptr: crate::Ptr(RpcAsyncAbortCall as *const ()) },
+    crate::Export { name: "RpcCancelAsyncCall", ptr: crate::Ptr(RpcAsyncCancelCall as *const ()) },
+    crate::Export { name: "RpcCompleteAsyncCall", ptr: crate::Ptr(RpcAsyncCompleteCall as *const ()) },
+    crate::Export { name: "RpcGetAsyncCallStatus", ptr: crate::Ptr(RpcAsyncGetCallStatus as *const ()) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 type Uuid = [u8; 16];
@@ -44,6 +73,7 @@ const OK: i32 = 0;
 const OUT_OF_MEMORY: i32 = 14;
 const INVALID_ARG: i32 = 87;
 const INVALID_STRING_BINDING: i32 = 1700;
+const WRONG_KIND: i32 = 1701;
 const INVALID_BINDING: i32 = 1702;
 const INVALID_STRING_UUID: i32 = 1705;
 const STRING_TOO_LONG: i32 = 1743;
@@ -92,6 +122,20 @@ fn readable_slot<T>(slot: *const T) -> bool {
 
 fn writable_slot<T>(slot: *mut T) -> bool {
     accessible(slot as usize, size_of::<T>(), true)
+}
+
+// Validate optional Win64 output slots as one unit. Overlapping slots
+// could otherwise invalidate a newly returned allocation or handle.
+fn outputs(slots: &[(usize, usize)]) -> bool {
+    slots.iter().enumerate().all(|(i, &(base, bytes))| {
+        base == 0
+            || (accessible(base, bytes, true)
+                && slots[..i].iter().all(|&(other, len)| {
+                    other == 0
+                        || other.saturating_add(len) <= base
+                        || base.saturating_add(bytes) <= other
+                }))
+    })
 }
 
 unsafe fn put<T: Copy>(out: *mut *mut T, units: &[T]) -> i32 {
@@ -302,6 +346,16 @@ macro_rules! ndr_checked {
     };
 }
 
+pub unsafe extern "win64" fn I_RpcRequestMutex(slot: *mut usize) {
+    ndr_checked!(I_RpcRequestMutex, mutex::request(slot))
+}
+pub unsafe extern "win64" fn I_RpcClearMutex(id: usize) {
+    ndr_checked!(I_RpcClearMutex, mutex::clear(id))
+}
+pub unsafe extern "win64" fn I_RpcDeleteMutex(id: usize) {
+    ndr_checked!(I_RpcDeleteMutex, mutex::delete(id))
+}
+
 pub unsafe extern "win64" fn NdrMesSimpleTypeAlignSize(handle: usize) -> usize {
     ndr_checked!(NdrMesSimpleTypeAlignSize, mes::simple_align_size(handle))
 }
@@ -411,6 +465,15 @@ win64_varargs_thunk!(NdrMesProcEncodeDecode => ndr_mes_procedure, ());
 
 unsafe extern "win64" fn ndr_mes_procedure(slots: *const u64) {
     ndr_checked!(NdrMesProcEncodeDecode, mes::procedure::invoke(slots as usize))
+}
+
+win64_varargs_thunk!(NdrMesProcEncodeDecode2 => ndr_mes_procedure2, isize);
+
+unsafe extern "win64" fn ndr_mes_procedure2(slots: *const u64) -> isize {
+    ndr_checked!(
+        NdrMesProcEncodeDecode2,
+        mes::procedure::invoke2(slots as usize)
+    )
 }
 
 pub unsafe extern "win64" fn CreateProxyFromTypeInfo(
@@ -545,6 +608,139 @@ pub unsafe extern "win64" fn IUnknown_Release_Proxy(iface: *mut u8) -> u32 {
     com::proxy_release(iface)
 }
 
+pub unsafe extern "win64" fn NDRSContextMarshall(handle: usize, wire: usize, rundown: usize) {
+    ndr_checked!(
+        NDRSContextMarshall,
+        context::server::marshal(I_RpcGetCurrentCallHandle(), handle, wire, rundown, 0, 0)
+    )
+}
+
+pub unsafe extern "win64" fn NDRSContextMarshallEx(
+    binding: usize,
+    handle: usize,
+    wire: usize,
+    rundown: usize,
+) {
+    ndr_checked!(
+        NDRSContextMarshallEx,
+        context::server::marshal(binding, handle, wire, rundown, 0, 0)
+    )
+}
+
+pub unsafe extern "win64" fn NDRSContextMarshall2(
+    binding: usize,
+    handle: usize,
+    wire: usize,
+    rundown: usize,
+    guard: usize,
+    flags: u32,
+) {
+    ndr_checked!(
+        NDRSContextMarshall2,
+        context::server::marshal(binding, handle, wire, rundown, guard, flags)
+    )
+}
+
+pub unsafe extern "win64" fn NDRSContextUnmarshall(wire: usize, representation: u32) -> usize {
+    ndr_checked!(
+        NDRSContextUnmarshall,
+        context::server::unmarshal(I_RpcGetCurrentCallHandle(), wire, representation, 0, 0)
+    )
+}
+
+pub unsafe extern "win64" fn NDRSContextUnmarshallEx(
+    binding: usize,
+    wire: usize,
+    representation: u32,
+) -> usize {
+    ndr_checked!(
+        NDRSContextUnmarshallEx,
+        context::server::unmarshal(binding, wire, representation, 0, 0)
+    )
+}
+
+pub unsafe extern "win64" fn NDRSContextUnmarshall2(
+    binding: usize,
+    wire: usize,
+    representation: u32,
+    guard: usize,
+    flags: u32,
+) -> usize {
+    ndr_checked!(
+        NDRSContextUnmarshall2,
+        context::server::unmarshal(binding, wire, representation, guard, flags)
+    )
+}
+
+pub unsafe extern "win64" fn NdrServerContextMarshall(stub: usize, handle: usize, rundown: usize) {
+    ndr_checked!(
+        NdrServerContextMarshall,
+        context::server::write_stub(stub, handle, rundown, None)
+    )
+}
+
+pub unsafe extern "win64" fn NdrServerContextNewMarshall(
+    stub: usize,
+    handle: usize,
+    rundown: usize,
+    format: usize,
+) {
+    ndr_checked!(
+        NdrServerContextNewMarshall,
+        context::server::write_stub(stub, handle, rundown, Some(format))
+    )
+}
+
+pub unsafe extern "win64" fn NdrContextHandleInitialize(stub: usize, format: usize) -> usize {
+    ndr_checked!(
+        NdrContextHandleInitialize,
+        context::server::read_stub(stub, Some(format), true)
+    )
+}
+
+pub unsafe extern "win64" fn NdrServerContextUnmarshall(stub: usize) -> usize {
+    ndr_checked!(
+        NdrServerContextUnmarshall,
+        context::server::read_stub(stub, None, false)
+    )
+}
+
+pub unsafe extern "win64" fn NdrServerContextNewUnmarshall(stub: usize, format: usize) -> usize {
+    ndr_checked!(
+        NdrServerContextNewUnmarshall,
+        context::server::read_stub(stub, Some(format), false)
+    )
+}
+
+pub unsafe extern "win64" fn RpcSsDontSerializeContext() {
+    context::server::dont_serialize()
+}
+
+pub unsafe extern "win64" fn I_RpcSsDontSerializeContext() {
+    RpcSsDontSerializeContext()
+}
+
+pub unsafe extern "win64" fn RpcSsContextLockExclusive(binding: usize, user: usize) -> i32 {
+    context::server::lock(current_or_explicit(binding), user, true)
+}
+
+pub unsafe extern "win64" fn RpcSsContextLockShared(binding: usize, user: usize) -> i32 {
+    context::server::lock(current_or_explicit(binding), user, false)
+}
+
+pub unsafe extern "win64" fn RpcSsGetContextBinding(handle: usize, out: *mut usize) -> i32 {
+    if !writable_slot(out) {
+        return INVALID_ARG;
+    }
+    match context::binding(handle) {
+        Ok(binding) => {
+            out.write_unaligned(binding);
+            OK
+        }
+        Err(e) => e,
+    }
+}
+
 pub unsafe extern "win64" fn NDRCContextBinding(handle: usize) -> usize {
     ndr_checked!(NDRCContextBinding, context::binding(handle))
 }
@@ -659,6 +855,24 @@ pub unsafe extern "win64" fn RpcSmSwapClientAllocFree(
     ss::swap_client(alloc, free, old_alloc, old_free).err().unwrap_or(OK)
 }
 
+pub unsafe extern "win64" fn NdrRpcSsEnableAllocate(stub: usize) {
+    ndr_checked!(NdrRpcSsEnableAllocate, ss::enable_stub(stub))
+}
+
+pub unsafe extern "win64" fn NdrRpcSsDisableAllocate(stub: usize) {
+    ndr_checked!(NdrRpcSsDisableAllocate, ss::disable_stub(stub))
+}
+
+pub unsafe extern "win64" fn NdrRpcSsDefaultAllocate(size: usize) -> *mut c_void {
+    crate::heap::alloc(size, false)
+}
+
+pub unsafe extern "win64" fn NdrRpcSsDefaultFree(block: *mut c_void) {
+    if !block.is_null() && !crate::heap::free(block) {
+        ndr_checked!(NdrRpcSsDefaultFree, Err::<(), i32>(INVALID_ARG));
+    }
+}
+
 pub unsafe extern "win64" fn NdrRpcSmClientAllocate(size: usize) -> *mut c_void {
     ndr_checked!(NdrRpcSmClientAllocate, ss::client_allocate(size))
 }
@@ -704,9 +918,80 @@ pub unsafe extern "win64" fn NdrProxyFreeBuffer(_iface: *mut u8, stub: *mut u8) 
     ndr_checked!(NdrProxyFreeBuffer, channel::proxy_free(stub as usize))
 }
 
-// Local Oi2 object calls use Win64 integer slots. The thunk homes the
-// variadic arguments, preserving a pointer-width CLIENT_CALL_RETURN.
-win64_varargs_thunk!(NdrClientCall2 => com::interpreter::client::variadic, isize);
+// Integer and pointer varargs are first homed in their Win64 stack slots.
+// Non-object failures cross the guest exception boundary, whereas an OLE
+// method uses NdrProxyErrorHandler to return its HRESULT.
+unsafe extern "win64" fn interpreted_client(slots: *const u64) -> isize {
+    if ndr::read::<usize>(slots as usize, 8).is_ok_and(|format| local::ordinary(format)) {
+        ndr_checked!(NdrClientCall2, local::variadic(slots, false, false))
+    } else {
+        com::interpreter::client::variadic(slots)
+    }
+}
+
+unsafe extern "win64" fn interpreted_proxy(slots: *const u64) -> isize {
+    ndr_checked!(NdrClientCall3, local::variadic(slots, true, false))
+}
+
+unsafe extern "win64" fn async_client(slots: *const u64) -> isize {
+    ndr_checked!(NdrAsyncClientCall, local::variadic(slots, false, true))
+}
+
+unsafe extern "win64" fn async_proxy(slots: *const u64) -> isize {
+    ndr_checked!(Ndr64AsyncClientCall, local::variadic(slots, true, true))
+}
+
+win64_varargs_thunk!(NdrClientCall2 => interpreted_client, isize);
+win64_varargs_thunk!(NdrClientCall3 => interpreted_proxy, isize);
+win64_varargs_thunk!(NdrAsyncClientCall => async_client, isize);
+win64_varargs_thunk!(Ndr64AsyncClientCall => async_proxy, isize);
+win64_varargs_thunk!(NdrDcomAsyncClientCall => com::interpreter::client::variadic, isize);
+
+pub unsafe extern "win64" fn NdrServerCall(message: usize) {
+    ndr_checked!(NdrServerCall, local::server(message, false, &mut 0));
+}
+
+pub unsafe extern "win64" fn NdrServerCall2(message: usize) {
+    ndr_checked!(NdrServerCall2, local::server(message, false, &mut 0));
+}
+
+pub unsafe extern "win64" fn NdrServerCallAll(message: usize) {
+    ndr_checked!(NdrServerCallAll, local::server(message, false, &mut 0));
+}
+
+pub unsafe extern "win64" fn NdrAsyncServerCall(message: usize) {
+    ndr_checked!(NdrAsyncServerCall, local::server(message, true, &mut 0));
+}
+
+pub unsafe extern "win64" fn NdrAsyncStubCall(
+    stub: *mut u8,
+    channel: *mut u8,
+    message: *mut u8,
+    phase: *mut u32,
+) -> i32 {
+    if stub.is_null() && channel.is_null() {
+        return ndr_checked!(
+            NdrAsyncStubCall,
+            local::server(message as usize, true, phase)
+        );
+    }
+    ndr_checked!(
+        NdrAsyncStubCall,
+        com::interpreter::call(stub, channel, message, phase)
+    )
+}
+
+pub unsafe extern "win64" fn NdrDcomAsyncStubCall(
+    stub: *mut u8,
+    channel: *mut u8,
+    message: *mut u8,
+    phase: *mut u32,
+) -> i32 {
+    ndr_checked!(
+        NdrDcomAsyncStubCall,
+        com::interpreter::call(stub, channel, message, phase)
+    )
+}
 
 pub unsafe extern "win64" fn NdrpClientCall2(
     desc: *const u8,
@@ -714,6 +999,11 @@ pub unsafe extern "win64" fn NdrpClientCall2(
     stack: *const u64,
     fpu_args: u8,
 ) -> isize {
+    if local::ordinary(format as usize) {
+        return ndr_checked!(NdrpClientCall2,local::direct(
+            desc as usize, format as usize, stack as usize, None, false
+        ));
+    }
     com::interpreter::client::direct(desc, format, stack, fpu_args)
 }
 
@@ -723,6 +1013,9 @@ pub unsafe extern "win64" fn NdrStubCall(
     message: *mut u8,
     phase: *mut u32,
 ) -> i32 {
+    if stub.is_null() && channel.is_null() {
+        return ndr_checked!(NdrStubCall, local::server(message as usize, false, phase));
+    }
     ndr_checked!(NdrStubCall, com::interpreter::call(stub, channel, message, phase))
 }
 
@@ -732,6 +1025,9 @@ pub unsafe extern "win64" fn NdrStubCall2(
     message: *mut u8,
     phase: *mut u32,
 ) -> i32 {
+    if stub.is_null() && channel.is_null() {
+        return ndr_checked!(NdrStubCall2, local::server(message as usize, false, phase));
+    }
     ndr_checked!(NdrStubCall2, com::interpreter::call(stub, channel, message, phase))
 }
 
@@ -773,6 +1069,67 @@ pub unsafe extern "win64" fn NdrCorrelationFree(stub: *mut u8) {
     ndr_checked!(NdrCorrelationFree, ndr::stub::correlation::free(stub as usize))
 }
 
+pub unsafe extern "win64" fn NdrClientInitialize(msg: usize, stub: usize, desc: usize, op: u32) {
+    ndr_checked!(
+        NdrClientInitialize,
+        ndr::stub::initialize(msg, stub, desc, Some(op))
+    )
+}
+pub unsafe extern "win64" fn NdrServerInitialize(msg: usize, stub: usize, desc: usize) -> *mut u8 {
+    ndr_checked!(
+        NdrServerInitialize,
+        ndr::stub::initialize(msg, stub, desc, None)
+    );
+    ptr::null_mut()
+}
+pub unsafe extern "win64" fn NdrServerInitializeUnmarshall(
+    stub: usize,
+    desc: usize,
+    msg: usize,
+) -> *mut u8 {
+    ndr_checked!(
+        NdrServerInitializeUnmarshall,
+        ndr::stub::initialize(msg, stub, desc, None)
+    );
+    ptr::null_mut()
+}
+pub unsafe extern "win64" fn NdrServerInitializeMarshall(msg: usize, stub: usize) {
+    ndr_checked!(
+        NdrServerInitializeMarshall,
+        ndr::legacy::marshall(msg, stub)
+    )
+}
+pub unsafe extern "win64" fn NdrServerInitializePartial(
+    msg: usize,
+    stub: usize,
+    desc: usize,
+    requested: u32,
+) {
+    ndr_checked!(
+        NdrServerInitializePartial,
+        ndr::legacy::partial(msg, stub, desc, requested)
+    )
+}
+pub unsafe extern "win64" fn NdrNsGetBuffer(stub: usize, size: u32, handle: usize) -> *mut u8 {
+    ndr_checked!(NdrNsGetBuffer, names::buffer(stub, size, handle))
+}
+pub unsafe extern "win64" fn NdrNsSendReceive(stub: usize, end: usize, auto: usize) -> *mut u8 {
+    ndr_checked!(NdrNsSendReceive, names::exchange(stub, end, auto))
+}
+pub unsafe extern "win64" fn NdrGetDcomProtocolVersion(stub: usize, out: *mut [u16; 2]) -> i32 {
+    ndr::legacy::dcom_version(stub, out)
+}
+pub unsafe extern "win64" fn NdrUserMarshalSimpleTypeConvert(
+    flags: usize,
+    buffer: usize,
+    format: u8,
+) -> *mut u8 {
+    ndr_checked!(
+        NdrUserMarshalSimpleTypeConvert,
+        ndr::legacy::convert(flags, buffer, format)
+    )
+}
+
 pub unsafe extern "win64" fn NdrClientInitializeNew(msg: *mut u8, stub: *mut u8, desc: *const u8, op: u32) {
     ndr_checked!(
         NdrClientInitializeNew,
@@ -802,6 +1159,56 @@ pub unsafe extern "win64" fn NdrAllocate(stub: *mut u8, len: usize) -> *mut c_vo
 
 pub unsafe extern "win64" fn NdrGetUserMarshalInfo(flags: *const u32, level: u32, info: *mut u8) -> i32 {
     ndr::stub::marshal_info(flags as usize, level, info as usize).err().unwrap_or(OK)
+}
+
+pub unsafe extern "win64" fn NdrTypeSize(stub: usize, memory: usize, format: usize) {
+    ndr_checked!(
+        NdrTypeSize,
+        ndr::types::dispatch(ndr::types::Action::Size, stub, memory, format)
+    );
+}
+
+pub unsafe extern "win64" fn NdrTypeMarshall(stub: usize, memory: usize, format: usize) -> *mut u8 {
+    ndr_checked!(
+        NdrTypeMarshall,
+        ndr::types::dispatch(ndr::types::Action::Marshal, stub, memory, format)
+    )
+}
+
+pub unsafe extern "win64" fn NdrTypeUnmarshall(
+    stub: usize,
+    slot: usize,
+    format: usize,
+    force: u8,
+) -> *mut u8 {
+    ndr_checked!(
+        NdrTypeUnmarshall,
+        ndr::types::dispatch(
+            ndr::types::Action::Unmarshal(force != 0),
+            stub,
+            slot,
+            format
+        )
+    )
+}
+
+pub unsafe extern "win64" fn NdrTypeFree(stub: usize, memory: usize, format: usize) {
+    ndr_checked!(
+        NdrTypeFree,
+        ndr::types::dispatch(ndr::types::Action::Free, stub, memory, format)
+    );
+}
+
+pub unsafe extern "win64" fn NdrGetSimpleTypeBufferSize(code: u8) -> u32 {
+    ndr::tables::WIRE_BYTES[code as usize] as u32
+}
+
+pub unsafe extern "win64" fn NdrGetSimpleTypeMemorySize(code: u8) -> u32 {
+    ndr::tables::MEMORY_BYTES[code as usize] as u32
+}
+
+pub unsafe extern "win64" fn NdrGetSimpleTypeBufferAlignment(code: u8) -> u32 {
+    ndr::tables::ALIGNMENT[code as usize] as u32
 }
 
 pub unsafe extern "win64" fn NdrSimpleTypeMarshall(stub: *mut u8, memory: *const u8, format: u8) {
@@ -1097,6 +1504,54 @@ pub unsafe extern "win64" fn NdrNonEncapsulatedUnionFree(stub: *mut u8, memory: 
     ndr_checked!(
         NdrNonEncapsulatedUnionFree,
         unions::free(unions::Form::NonEncapsulated, stub as usize, memory as usize, format as usize)
+    )
+}
+
+pub unsafe extern "win64" fn NdrHardStructBufferSize(
+    stub: *mut u8,
+    memory: *const u8,
+    format: *const u8,
+) {
+    ndr_checked!(
+        NdrHardStructBufferSize,
+        ndr::stub::hard::buffer_size(stub as usize, memory as usize, format as usize)
+    )
+}
+
+pub unsafe extern "win64" fn NdrHardStructMemorySize(stub: *mut u8, format: *const u8) -> u32 {
+    ndr_checked!(
+        NdrHardStructMemorySize,
+        ndr::stub::hard::memory_size(stub as usize, format as usize)
+    )
+}
+
+pub unsafe extern "win64" fn NdrHardStructMarshall(
+    stub: *mut u8,
+    memory: *const u8,
+    format: *const u8,
+) -> *mut u8 {
+    ndr_checked!(
+        NdrHardStructMarshall,
+        ndr::stub::hard::marshal(stub as usize, memory as usize, format as usize)
+    )
+}
+
+pub unsafe extern "win64" fn NdrHardStructUnmarshall(
+    stub: *mut u8,
+    slot: *mut *mut u8,
+    format: *const u8,
+    force: u8,
+) -> *mut u8 {
+    ndr_checked!(
+        NdrHardStructUnmarshall,
+        ndr::stub::hard::unmarshal(stub as usize, slot as usize, format as usize, force != 0)
+    )
+}
+
+pub unsafe extern "win64" fn NdrHardStructFree(stub: *mut u8, memory: *mut u8, format: *const u8) {
+    ndr_checked!(
+        NdrHardStructFree,
+        ndr::stub::hard::free(stub as usize, memory as usize, format as usize)
     )
 }
 
@@ -1666,26 +2121,40 @@ pub unsafe extern "win64" fn RpcServerInqIf(spec: *const u8, ty: *const u8, epv:
     managers::inquire(spec, ty, epv)
 }
 
-pub unsafe extern "win64" fn RpcServerUnregisterIfEx(spec: *const u8, ty: *const u8, _rundown: i32) -> i32 {
-    // No server contexts or in-flight calls exist for these local entries.
-    managers::unregister(spec, ty)
+pub unsafe extern "win64" fn RpcServerUnregisterIfEx(spec: *const u8, ty: *const u8, rundown: i32) -> i32 {
+    managers::unregister(spec, ty, rundown != 0)
 }
 
 pub unsafe extern "win64" fn RpcAsyncInitializeHandle(state: *mut u8, size: u32) -> i32 {
-    // Win64 RPC_ASYNC_STATE, include/rpcasync.h. UserInfo, Event,
-    // NotificationType and the notification union are caller-owned.
-    if size != 112 || !writable_slot(state.cast::<[u8; 112]>()) {
-        return INVALID_ARG;
-    }
-    state.cast::<[u32; 4]>().write_unaligned([size, 0x4359_5341, 0, 0]);
-    state.add(16).cast::<usize>().write_unaligned(0); // StubInfo
-    state.add(32).cast::<usize>().write_unaligned(0); // RuntimeInfo
-    state.add(80).cast::<[usize; 4]>().write_unaligned([0; 4]);
-    OK
+    asynchronous::initialize(state as usize, size)
 }
 
 pub unsafe extern "win64" fn RpcInitializeAsyncHandle(state: *mut u8, size: u32) -> i32 {
     RpcAsyncInitializeHandle(state, size)
+}
+
+// BlobSize is SIZE_T on Win64, including on the input side of Load.
+pub unsafe extern "win64" fn RpcErrorSaveErrorInfo(
+    handle: *mut u8,
+    out: *mut *mut u8,
+    size: *mut usize,
+) -> i32 {
+    extended::blob::save(handle, out, size)
+}
+
+pub unsafe extern "win64" fn RpcErrorLoadErrorInfo(
+    data: *const u8,
+    size: usize,
+    handle: *mut u8,
+) -> i32 {
+    extended::blob::load(data, size, handle)
+}
+
+pub unsafe extern "win64" fn I_RpcGetExtendedError() -> i32 {
+    extended::latest()
+}
+pub unsafe extern "win64" fn I_RpcTurnOnEEInfoPropagation() -> i32 {
+    extended::turn_on()
 }
 
 pub unsafe extern "win64" fn RpcErrorAddRecord(info: *const u8) -> i32 {
@@ -1920,11 +2389,7 @@ pub unsafe extern "win64" fn RpcBindingFree(slot: *mut usize) -> i32 {
     if !writable_slot(slot) || !readable_slot(slot) {
         return INVALID_ARG;
     }
-    if !binding::discard(slot.read_unaligned()) {
-        return INVALID_BINDING;
-    }
-    slot.write_unaligned(0);
-    OK
+    binding::free_slot(slot)
 }
 
 pub unsafe extern "win64" fn RpcBindingVectorFree(slot: *mut *mut u8) -> i32 {
@@ -1981,11 +2446,85 @@ pub unsafe extern "win64" fn TowerExplode(
     tower::explode(input, object, syntax, protseq, endpoint, address)
 }
 
+pub unsafe extern "win64" fn I_RpcConnectionInqSockBuffSize(
+    receive: *mut u32,
+    send: *mut u32,
+) -> i32 {
+    server::socket_sizes(receive, send)
+}
+pub unsafe extern "win64" fn I_RpcConnectionSetSockBuffSize(receive: u32, send: u32) -> i32 {
+    server::configure_sizes(receive, send)
+}
+pub unsafe extern "win64" fn I_RpcServerSetAddressChangeFn(callback: usize) -> i32 {
+    server::set_address_change(callback)
+}
+pub unsafe extern "win64" fn I_RpcServerInqAddressChangeFn() -> usize {
+    server::address_change()
+}
+
+pub unsafe extern "win64" fn RpcServerInqCallAttributesA(binding: usize, attrs: usize) -> i32 {
+    calls::attributes(binding, attrs)
+}
+
+pub unsafe extern "win64" fn RpcServerInqCallAttributesW(binding: usize, attrs: usize) -> i32 {
+    calls::attributes(binding, attrs)
+}
+
+pub unsafe extern "win64" fn I_RpcBindingInqConnId(
+    binding: usize,
+    id: *mut usize,
+    first: *mut i32,
+) -> i32 {
+    calls::connection(binding, id, first)
+}
+
+pub unsafe extern "win64" fn I_RpcServerInqLocalConnAddress(
+    binding: usize,
+    buffer: usize,
+    size: *mut u32,
+    format: *mut u32,
+) -> i32 {
+    calls::local_address(binding, buffer, size, format)
+}
+
+pub unsafe extern "win64" fn RpcFreeAuthorizationContext(slot: *mut usize) -> i32 {
+    identity::release_context(slot)
+}
+
+pub unsafe extern "win64" fn RpcCertGeneratePrincipalNameA(
+    context: usize,
+    flags: u32,
+    out: *mut *mut u8,
+) -> i32 {
+    identity::certificate_name(context, flags, out)
+}
+pub unsafe extern "win64" fn RpcCertGeneratePrincipalNameW(
+    context: usize,
+    flags: u32,
+    out: *mut *mut u16,
+) -> i32 {
+    identity::certificate_name(context, flags, out)
+}
+
+pub unsafe extern "win64" fn RpcMgmtInqDefaultProtectLevel(service: u32, level: *mut u32) -> i32 {
+    identity::default_level(service, level)
+}
+
+pub unsafe extern "win64" fn I_RpcBindingInqWireIdForSnego(binding: usize, wire: *mut u8) -> i32 {
+    identity::wire_id(binding, wire)
+}
+
+pub unsafe extern "win64" fn I_RpcIfInqTransferSyntaxes(
+    spec: usize,
+    buffer: *mut [u8; 20],
+    capacity: u32,
+    count: *mut u32,
+) -> i32 {
+    managers::transfer_syntaxes(spec, buffer, capacity, count)
+}
+
 pub unsafe extern "win64" fn I_RpcGetCurrentCallHandle() -> usize {
-    // Wine sets a thread's server binding only while dispatching an
-    // incoming RPC. This runtime does no inbound RPC dispatch. A client
-    // descriptor or an in-process COM channel is never a server binding.
-    0
+    calls::current().map_or(0, |frame| frame.server)
 }
 
 pub unsafe extern "win64" fn I_RpcBindingInqLocalClientPID(h: usize, pid: *mut u32) -> i32 {
@@ -2009,7 +2548,7 @@ pub unsafe extern "win64" fn RpcNetworkInqProtseqsW(out: *mut *mut u8) -> i32 {
 }
 
 pub unsafe extern "win64" fn RpcServerInqBindings(out: *mut *mut u8) -> i32 {
-    protocol::server_bindings(out)
+    server::bindings(out)
 }
 
 pub unsafe extern "win64" fn RpcProtseqVectorFreeA(slot: *mut *mut u8) -> i32 {
@@ -2028,5 +2567,948 @@ pub unsafe extern "win64" fn RpcMgmtStatsVectorFree(slot: *mut *mut u8) -> i32 {
     vector::free_stats(slot)
 }
 
+pub unsafe extern "win64" fn RpcBindingInqObject(binding: usize, object: *mut u8) -> i32 {
+    if !writable_slot(object.cast::<Uuid>()) {
+        return INVALID_ARG;
+    }
+    match binding::object(binding) {
+        Ok(value) => {
+            object.cast::<Uuid>().write_unaligned(value);
+            OK
+        }
+        Err(e) => e,
+    }
+}
+
+pub unsafe extern "win64" fn RpcBindingSetObject(binding: usize, object: *const u8) -> i32 {
+    let Some([value]) = uuid::inputs([object], ptr::null_mut()) else {
+        return INVALID_ARG;
+    };
+    binding::set_object(binding, value)
+}
+
+pub unsafe extern "win64" fn I_RpcBindingCopy(binding: usize, out: *mut usize) -> i32 {
+    binding::duplicate(binding, out)
+}
+
+pub unsafe extern "win64" fn I_RpcBindingSetAsync(binding: usize, blocking: usize) -> i32 {
+    binding::set_async(binding, blocking)
+}
+
+pub unsafe extern "win64" fn RpcBindingServerFromClient(binding: usize, out: *mut usize) -> i32 {
+    binding::server_from_client(current_or_explicit(binding), out)
+}
+
+pub unsafe extern "win64" fn RpcServerRegisterIf2(
+    spec: *const u8,
+    ty: *const u8,
+    epv: *const c_void,
+    flags: u32,
+    _max_calls: u32,
+    max_rpc_size: u32,
+    callback: usize,
+) -> i32 {
+    managers::register(spec, ty, epv, flags, max_rpc_size, callback, ptr::null())
+}
+
+pub unsafe extern "win64" fn RpcServerUnregisterIf(
+    spec: *const u8,
+    ty: *const u8,
+    _wait: u32,
+) -> i32 {
+    managers::unregister(spec, ty, false)
+}
+
+fn current_or_explicit(binding: usize) -> usize {
+    if binding == 0 {
+        unsafe { I_RpcGetCurrentCallHandle() }
+    } else {
+        binding
+    }
+}
+
+pub unsafe extern "win64" fn RpcImpersonateClient(binding: usize) -> i32 {
+    identity::impersonation(current_or_explicit(binding))
+}
+
+pub unsafe extern "win64" fn RpcRevertToSelfEx(binding: usize) -> i32 {
+    identity::impersonation(current_or_explicit(binding))
+}
+
+pub unsafe extern "win64" fn RpcRevertToSelf() -> i32 {
+    RpcRevertToSelfEx(0)
+}
+
+pub unsafe extern "win64" fn I_RpcBindingInqSecurityContext(
+    binding: usize,
+    out: *mut usize,
+) -> i32 {
+    if !writable_slot(out) {
+        return INVALID_ARG;
+    }
+    // A requested protection level never constitutes a negotiated context.
+    binding::validate(binding).err().unwrap_or(1765)
+}
+
+pub unsafe extern "win64" fn I_RpcNsBindingSetEntryNameA(
+    binding: usize,
+    syntax: u32,
+    name: *const u8,
+) -> i32 {
+    binding::set_entry(binding, syntax, name)
+}
+
+pub unsafe extern "win64" fn RpcNsBindingInqEntryNameA(
+    binding: usize,
+    syntax: u32,
+    out: *mut *mut u8,
+) -> i32 {
+    binding::entry(binding, syntax, out)
+}
+
+pub unsafe extern "win64" fn RpcServerInqDefaultPrincNameA(service: u32, out: *mut *mut u8) -> i32 {
+    identity::default_name(service, out)
+}
+
+pub unsafe extern "win64" fn RpcServerRegisterAuthInfoA(
+    name: *const u8,
+    service: u32,
+    get_key: usize,
+    arg: usize,
+) -> i32 {
+    identity::register(name, service, get_key, arg)
+}
+
+pub unsafe extern "win64" fn RpcMgmtInqServerPrincNameA(
+    binding: usize,
+    service: u32,
+    out: *mut *mut u8,
+) -> i32 {
+    identity::registered_name(binding, service, out)
+}
+
+pub unsafe extern "win64" fn RpcBindingSetAuthInfoA(
+    binding: usize,
+    principal: *const u8,
+    level: u32,
+    service: u32,
+    identity: usize,
+    authorization: u32,
+) -> i32 {
+    RpcBindingSetAuthInfoExA(
+        binding,
+        principal,
+        level,
+        service,
+        identity,
+        authorization,
+        ptr::null(),
+    )
+}
+
+pub unsafe extern "win64" fn RpcBindingSetAuthInfoExA(
+    binding: usize,
+    principal: *const u8,
+    level: u32,
+    service: u32,
+    identity: usize,
+    authorization: u32,
+    qos: *const u8,
+) -> i32 {
+    identity::set(
+        binding,
+        principal,
+        level,
+        service,
+        identity,
+        authorization,
+        qos,
+    )
+}
+
+pub unsafe extern "win64" fn RpcBindingInqAuthInfoA(
+    binding: usize,
+    principal: *mut *mut u8,
+    level: *mut u32,
+    service: *mut u32,
+    identity: *mut usize,
+    authorization: *mut u32,
+) -> i32 {
+    RpcBindingInqAuthInfoExA(
+        binding,
+        principal,
+        level,
+        service,
+        identity,
+        authorization,
+        1,
+        ptr::null_mut(),
+    )
+}
+
+pub unsafe extern "win64" fn RpcBindingInqAuthInfoExA(
+    binding: usize,
+    principal: *mut *mut u8,
+    level: *mut u32,
+    service: *mut u32,
+    identity: *mut usize,
+    authorization: *mut u32,
+    version: u32,
+    qos: *mut u8,
+) -> i32 {
+    identity::inquire(
+        binding,
+        principal,
+        level,
+        service,
+        identity,
+        authorization,
+        version,
+        qos,
+    )
+}
+
+pub unsafe extern "win64" fn RpcBindingInqAuthClientA(
+    binding: usize,
+    privileges: *mut usize,
+    principal: *mut *mut u8,
+    level: *mut u32,
+    service: *mut u32,
+    authorization: *mut u32,
+) -> i32 {
+    RpcBindingInqAuthClientExA(
+        binding,
+        privileges,
+        principal,
+        level,
+        service,
+        authorization,
+        0,
+    )
+}
+
+pub unsafe extern "win64" fn RpcBindingInqAuthClientExA(
+    binding: usize,
+    _privileges: *mut usize,
+    _principal: *mut *mut u8,
+    _level: *mut u32,
+    _service: *mut u32,
+    _authorization: *mut u32,
+    flags: u32,
+) -> i32 {
+    identity::inbound(current_or_explicit(binding), flags)
+}
+
+pub unsafe extern "win64" fn I_RpcNsInterfaceExported(
+    syntax: u32,
+    name: *const u16,
+    spec: *const u8,
+) -> i32 {
+    names::notify(syntax, name, spec, true)
+}
+pub unsafe extern "win64" fn I_RpcNsInterfaceUnexported(
+    syntax: u32,
+    name: *const u16,
+    spec: *const u8,
+) -> i32 {
+    names::notify(syntax, name, spec, false)
+}
+pub unsafe extern "win64" fn I_RpcBindingToStaticStringBindingW(
+    h: usize,
+    out: *mut *mut u16,
+) -> i32 {
+    if !writable_slot(out) {
+        return INVALID_ARG;
+    }
+    match binding::render_static(h, true) {
+        Ok(text) => put(out, &text.encode_utf16().collect::<Vec<_>>()),
+        Err(e) => e,
+    }
+}
+
+pub unsafe extern "win64" fn I_RpcNsBindingSetEntryNameW(
+    binding: usize,
+    syntax: u32,
+    name: *const u16,
+) -> i32 {
+    binding::set_entry(binding, syntax, name)
+}
+
+pub unsafe extern "win64" fn RpcNsBindingInqEntryNameW(
+    binding: usize,
+    syntax: u32,
+    out: *mut *mut u16,
+) -> i32 {
+    binding::entry(binding, syntax, out)
+}
+
+pub unsafe extern "win64" fn RpcServerInqDefaultPrincNameW(
+    service: u32,
+    out: *mut *mut u16,
+) -> i32 {
+    identity::default_name(service, out)
+}
+
+pub unsafe extern "win64" fn RpcServerRegisterAuthInfoW(
+    name: *const u16,
+    service: u32,
+    get_key: usize,
+    arg: usize,
+) -> i32 {
+    identity::register(name, service, get_key, arg)
+}
+
+pub unsafe extern "win64" fn RpcMgmtInqServerPrincNameW(
+    binding: usize,
+    service: u32,
+    out: *mut *mut u16,
+) -> i32 {
+    identity::registered_name(binding, service, out)
+}
+
+pub unsafe extern "win64" fn RpcBindingSetAuthInfoW(
+    binding: usize,
+    principal: *const u16,
+    level: u32,
+    service: u32,
+    identity: usize,
+    authorization: u32,
+) -> i32 {
+    RpcBindingSetAuthInfoExW(
+        binding,
+        principal,
+        level,
+        service,
+        identity,
+        authorization,
+        ptr::null(),
+    )
+}
+
+pub unsafe extern "win64" fn RpcBindingSetAuthInfoExW(
+    binding: usize,
+    principal: *const u16,
+    level: u32,
+    service: u32,
+    identity: usize,
+    authorization: u32,
+    qos: *const u8,
+) -> i32 {
+    identity::set(
+        binding,
+        principal,
+        level,
+        service,
+        identity,
+        authorization,
+        qos,
+    )
+}
+
+pub unsafe extern "win64" fn RpcBindingInqAuthInfoW(
+    binding: usize,
+    principal: *mut *mut u16,
+    level: *mut u32,
+    service: *mut u32,
+    identity: *mut usize,
+    authorization: *mut u32,
+) -> i32 {
+    RpcBindingInqAuthInfoExW(
+        binding,
+        principal,
+        level,
+        service,
+        identity,
+        authorization,
+        1,
+        ptr::null_mut(),
+    )
+}
+
+pub unsafe extern "win64" fn RpcBindingInqAuthInfoExW(
+    binding: usize,
+    principal: *mut *mut u16,
+    level: *mut u32,
+    service: *mut u32,
+    identity: *mut usize,
+    authorization: *mut u32,
+    version: u32,
+    qos: *mut u8,
+) -> i32 {
+    identity::inquire(
+        binding,
+        principal,
+        level,
+        service,
+        identity,
+        authorization,
+        version,
+        qos,
+    )
+}
+
+pub unsafe extern "win64" fn RpcBindingInqAuthClientW(
+    binding: usize,
+    privileges: *mut usize,
+    principal: *mut *mut u16,
+    level: *mut u32,
+    service: *mut u32,
+    authorization: *mut u32,
+) -> i32 {
+    RpcBindingInqAuthClientExW(
+        binding,
+        privileges,
+        principal,
+        level,
+        service,
+        authorization,
+        0,
+    )
+}
+
+pub unsafe extern "win64" fn RpcBindingInqAuthClientExW(
+    binding: usize,
+    _privileges: *mut usize,
+    _principal: *mut *mut u16,
+    _level: *mut u32,
+    _service: *mut u32,
+    _authorization: *mut u32,
+    flags: u32,
+) -> i32 {
+    identity::inbound(current_or_explicit(binding), flags)
+}
+
+pub unsafe extern "win64" fn RpcEpRegisterA(
+    spec: *const u8,
+    bindings: *const u8,
+    objects: *const u8,
+    annotation: *const u8,
+) -> i32 {
+    endpoint::change(
+        spec,
+        bindings,
+        objects,
+        annotation,
+        endpoint::Change::Replace,
+    )
+}
+
+pub unsafe extern "win64" fn RpcEpRegisterW(
+    spec: *const u8,
+    bindings: *const u8,
+    objects: *const u8,
+    annotation: *const u16,
+) -> i32 {
+    endpoint::change(
+        spec,
+        bindings,
+        objects,
+        annotation,
+        endpoint::Change::Replace,
+    )
+}
+
+pub unsafe extern "win64" fn RpcEpRegisterNoReplaceA(
+    spec: *const u8,
+    bindings: *const u8,
+    objects: *const u8,
+    annotation: *const u8,
+) -> i32 {
+    endpoint::change(
+        spec,
+        bindings,
+        objects,
+        annotation,
+        endpoint::Change::Append,
+    )
+}
+
+pub unsafe extern "win64" fn RpcEpRegisterNoReplaceW(
+    spec: *const u8,
+    bindings: *const u8,
+    objects: *const u8,
+    annotation: *const u16,
+) -> i32 {
+    endpoint::change(
+        spec,
+        bindings,
+        objects,
+        annotation,
+        endpoint::Change::Append,
+    )
+}
+
+pub unsafe extern "win64" fn RpcEpUnregister(
+    spec: *const u8,
+    bindings: *const u8,
+    objects: *const u8,
+) -> i32 {
+    endpoint::change(
+        spec,
+        bindings,
+        objects,
+        ptr::null::<u8>(),
+        endpoint::Change::Remove,
+    )
+}
+
+pub unsafe extern "win64" fn RpcEpResolveBinding(binding: usize, spec: *const u8) -> i32 {
+    endpoint::resolve(binding, spec).err().unwrap_or(OK)
+}
+
+pub unsafe extern "win64" fn RpcMgmtEpEltInqBegin(
+    mapper: usize,
+    kind: u32,
+    interface: *const u8,
+    option: u32,
+    object: *const u8,
+    out: *mut usize,
+) -> i32 {
+    endpoint::begin(mapper, kind, interface, option, object, out)
+}
+
+pub unsafe extern "win64" fn RpcMgmtEpEltInqNextA(
+    inquiry: usize,
+    interface: *mut u8,
+    binding: *mut usize,
+    object: *mut u8,
+    annotation: *mut *mut u8,
+) -> i32 {
+    endpoint::next(inquiry, interface, binding, object, annotation)
+}
+
+pub unsafe extern "win64" fn RpcMgmtEpEltInqNextW(
+    inquiry: usize,
+    interface: *mut u8,
+    binding: *mut usize,
+    object: *mut u8,
+    annotation: *mut *mut u16,
+) -> i32 {
+    endpoint::next(inquiry, interface, binding, object, annotation)
+}
+
+pub unsafe extern "win64" fn RpcMgmtEpEltInqDone(slot: *mut usize) -> i32 {
+    endpoint::done(slot)
+}
+
+pub unsafe extern "win64" fn RpcMgmtEpUnregister(
+    mapper: usize,
+    interface: *const u8,
+    binding: usize,
+    object: *const u8,
+) -> i32 {
+    endpoint::remove(mapper, interface, binding, object)
+}
+
+pub unsafe extern "win64" fn I_RpcBindingInqDynamicEndPointA(
+    binding: usize,
+    out: *mut *mut u8,
+) -> i32 {
+    binding::dynamic_endpoint(binding, out)
+}
+
+pub unsafe extern "win64" fn I_RpcBindingInqDynamicEndPointW(
+    binding: usize,
+    out: *mut *mut u16,
+) -> i32 {
+    binding::dynamic_endpoint(binding, out)
+}
+
+pub unsafe extern "win64" fn RpcServerUseAllProtseqs(
+    max_calls: u32,
+    security: *const c_void,
+) -> i32 {
+    RpcServerUseAllProtseqsEx(max_calls, security, ptr::null())
+}
+
+pub unsafe extern "win64" fn RpcServerUseAllProtseqsEx(
+    _max_calls: u32,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    server::use_all(security, policy)
+}
+
+pub unsafe extern "win64" fn RpcServerUseAllProtseqsIf(
+    max_calls: u32,
+    spec: *const u8,
+    security: *const c_void,
+) -> i32 {
+    RpcServerUseAllProtseqsIfEx(max_calls, spec, security, ptr::null())
+}
+
+pub unsafe extern "win64" fn RpcServerUseAllProtseqsIfEx(
+    _max_calls: u32,
+    spec: *const u8,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    server::use_interface::<u8>(None, spec, security, policy)
+}
+
+pub unsafe extern "win64" fn RpcServerListen(minimum: u32, max_calls: u32, dont_wait: u32) -> i32 {
+    server::listen(minimum, max_calls, dont_wait)
+}
+
+pub unsafe extern "win64" fn RpcMgmtIsServerListening(binding: usize) -> i32 {
+    server::listening(binding)
+}
+
+pub unsafe extern "win64" fn RpcMgmtStopServerListening(binding: usize) -> i32 {
+    server::stop(binding)
+}
+
+pub unsafe extern "win64" fn RpcMgmtWaitServerListen() -> i32 {
+    server::wait()
+}
+
+pub unsafe extern "win64" fn RpcMgmtSetServerStackSize(bytes: u32) -> i32 {
+    server::stack_size(bytes)
+}
+
+pub unsafe extern "win64" fn RpcMgmtSetAuthorizationFn(callback: usize) -> i32 {
+    server::set_authorization(callback)
+}
+
+pub unsafe extern "win64" fn RpcMgmtInqIfIds(binding: usize, out: *mut *mut u8) -> i32 {
+    server::interfaces(binding, out)
+}
+
+pub unsafe extern "win64" fn RpcMgmtInqStats(binding: usize, out: *mut *mut u8) -> i32 {
+    server::stats(binding, out)
+}
+
+pub unsafe extern "win64" fn RpcMgmtEnableIdleCleanup() -> i32 {
+    server::enable_cleanup()
+}
+
+pub unsafe extern "win64" fn RpcServerYield() {
+    crate::kernel32::time::SwitchToThread();
+}
+
+pub unsafe extern "win64" fn I_RpcPauseExecution(milliseconds: u32) {
+    crate::kernel32::time::Sleep(milliseconds)
+}
+
+pub unsafe extern "win64" fn I_RpcServerStartListening(window: usize) -> i32 {
+    if window != 0 {
+        // The legacy message-loop transport has no host provider.
+        return CANNOT_SUPPORT;
+    }
+    server::listen(1, 1234, 1)
+}
+
+pub unsafe extern "win64" fn I_RpcServerStopListening() -> i32 {
+    server::stop(0)
+}
+
+pub unsafe extern "win64" fn I_RpcWindowProc(
+    window: usize,
+    message: u32,
+    _wparam: u32,
+    _lparam: u32,
+) -> u32 {
+    // The NT process-local transport never owns a Win9x mswmsg RPC window
+    // (I_RpcServerStartListening rejects non-zero window handles with
+    // RPC_S_CANNOT_SUPPORT). Leave every message unhandled, matching Win64 NT.
+    if window != 0 {
+        log::warn!(
+            "rpcrt4!I_RpcWindowProc({window:#x}, {message:#x}): Win9x mswmsg window transport is unavailable on Win64 NT"
+        );
+    }
+    0
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqA(
+    protocol: *const u8,
+    max_calls: u32,
+    security: *const c_void,
+) -> i32 {
+    RpcServerUseProtseqExA(protocol, max_calls, security, ptr::null())
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqExA(
+    protocol: *const u8,
+    max_calls: u32,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    RpcServerUseProtseqEpExA(protocol, max_calls, ptr::null(), security, policy)
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqEpA(
+    protocol: *const u8,
+    max_calls: u32,
+    endpoint: *const u8,
+    security: *const c_void,
+) -> i32 {
+    RpcServerUseProtseqEpExA(protocol, max_calls, endpoint, security, ptr::null())
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqEpExA(
+    protocol: *const u8,
+    max_calls: u32,
+    endpoint: *const u8,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    I_RpcServerUseProtseqEp2A(ptr::null(), protocol, max_calls, endpoint, security, policy)
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqIfA(
+    protocol: *const u8,
+    max_calls: u32,
+    spec: *const u8,
+    security: *const c_void,
+) -> i32 {
+    RpcServerUseProtseqIfExA(protocol, max_calls, spec, security, ptr::null())
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqIfExA(
+    protocol: *const u8,
+    _max_calls: u32,
+    spec: *const u8,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    server::use_interface(Some(protocol), spec, security, policy)
+}
+
+pub unsafe extern "win64" fn I_RpcServerUseProtseq2A(
+    address: *const u8,
+    protocol: *const u8,
+    max_calls: u32,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    I_RpcServerUseProtseqEp2A(address, protocol, max_calls, ptr::null(), security, policy)
+}
+
+pub unsafe extern "win64" fn I_RpcServerUseProtseqEp2A(
+    address: *const u8,
+    protocol: *const u8,
+    _max_calls: u32,
+    endpoint: *const u8,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    server::use_endpoint(address, protocol, endpoint, security, policy)
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqW(
+    protocol: *const u16,
+    max_calls: u32,
+    security: *const c_void,
+) -> i32 {
+    RpcServerUseProtseqExW(protocol, max_calls, security, ptr::null())
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqExW(
+    protocol: *const u16,
+    max_calls: u32,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    RpcServerUseProtseqEpExW(protocol, max_calls, ptr::null(), security, policy)
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqEpW(
+    protocol: *const u16,
+    max_calls: u32,
+    endpoint: *const u16,
+    security: *const c_void,
+) -> i32 {
+    RpcServerUseProtseqEpExW(protocol, max_calls, endpoint, security, ptr::null())
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqEpExW(
+    protocol: *const u16,
+    max_calls: u32,
+    endpoint: *const u16,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    I_RpcServerUseProtseqEp2W(ptr::null(), protocol, max_calls, endpoint, security, policy)
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqIfW(
+    protocol: *const u16,
+    max_calls: u32,
+    spec: *const u8,
+    security: *const c_void,
+) -> i32 {
+    RpcServerUseProtseqIfExW(protocol, max_calls, spec, security, ptr::null())
+}
+
+pub unsafe extern "win64" fn RpcServerUseProtseqIfExW(
+    protocol: *const u16,
+    _max_calls: u32,
+    spec: *const u8,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    server::use_interface(Some(protocol), spec, security, policy)
+}
+
+pub unsafe extern "win64" fn I_RpcServerUseProtseq2W(
+    address: *const u16,
+    protocol: *const u16,
+    max_calls: u32,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    I_RpcServerUseProtseqEp2W(address, protocol, max_calls, ptr::null(), security, policy)
+}
+
+pub unsafe extern "win64" fn I_RpcServerUseProtseqEp2W(
+    address: *const u16,
+    protocol: *const u16,
+    _max_calls: u32,
+    endpoint: *const u16,
+    security: *const c_void,
+    policy: *const u8,
+) -> i32 {
+    server::use_endpoint(address, protocol, endpoint, security, policy)
+}
+
+pub unsafe extern "win64" fn I_RpcNegotiateTransferSyntax(msg: usize) -> i32 {
+    transport::negotiate(msg, false, ptr::null())
+        .err()
+        .unwrap_or(OK)
+}
+
+pub unsafe extern "win64" fn I_RpcGetBuffer(msg: usize) -> i32 {
+    I_RpcGetBufferWithObject(msg, ptr::null())
+}
+
+pub unsafe extern "win64" fn I_RpcGetBufferWithObject(msg: usize, object: *const u8) -> i32 {
+    transport::negotiate(msg, true, object).err().unwrap_or(OK)
+}
+
+pub unsafe extern "win64" fn I_RpcFreeBuffer(msg: usize) -> i32 {
+    transport::free(msg).err().unwrap_or(OK)
+}
+
+pub unsafe extern "win64" fn I_RpcFreePipeBuffer(msg: usize) -> i32 {
+    I_RpcFreeBuffer(msg)
+}
+
+pub unsafe extern "win64" fn I_RpcReallocPipeBuffer(msg: usize, bytes: u32) -> i32 {
+    transport::reallocate(msg, bytes).err().unwrap_or(OK)
+}
+
+pub unsafe extern "win64" fn I_RpcSend(msg: usize) -> i32 {
+    transport::send(msg).err().unwrap_or(OK)
+}
+
+// Wine's one-argument entry handles complete messages. The additional
+// Size slot in the Windows prototype is only needed for partial receives.
+pub unsafe extern "win64" fn I_RpcReceive(msg: usize) -> i32 {
+    transport::receive(msg).err().unwrap_or(OK)
+}
+
+pub unsafe extern "win64" fn I_RpcSendReceive(msg: usize) -> i32 {
+    transport::send(msg)
+        .and_then(|()| transport::receive(msg))
+        .err()
+        .unwrap_or(OK)
+}
+
+pub unsafe extern "win64" fn NdrSendReceive(stub: *mut u8, end: *mut u8) -> *mut u8 {
+    ndr_checked!(
+        NdrSendReceive,
+        transport::exchange_stub(stub as usize, end as usize)
+    )
+}
+
+pub unsafe extern "win64" fn RpcMgmtSetCancelTimeout(seconds: i32) -> i32 {
+    calls::timeout(seconds)
+}
+
+pub unsafe extern "win64" fn RpcCancelThread(thread: *mut c_void) -> i32 {
+    calls::cancel(thread, None)
+}
+
+pub unsafe extern "win64" fn RpcCancelThreadEx(thread: *mut c_void, seconds: i32) -> i32 {
+    calls::cancel(thread, Some(seconds))
+}
+
+pub unsafe extern "win64" fn RpcTestCancel() -> i32 {
+    calls::test(0)
+}
+
+pub unsafe extern "win64" fn RpcServerTestCancel(binding: usize) -> i32 {
+    calls::test(binding)
+}
+
+pub unsafe extern "win64" fn I_RpcServerInqTransportType(out: *mut u32) -> i32 {
+    let Some(frame) = calls::current() else {
+        return calls::NO_CALL;
+    };
+    I_RpcBindingInqTransportType(frame.server, out)
+}
+
+pub unsafe extern "win64" fn I_RpcBindingIsClientLocal(binding: usize, out: *mut u32) -> i32 {
+    if binding == 0 && calls::current().is_none() {
+        return calls::NO_CALL;
+    }
+    if !writable_slot(out) {
+        return INVALID_ARG;
+    }
+    match binding::is_server(current_or_explicit(binding)) {
+        Ok(true) => {
+            out.write_unaligned(1);
+            OK
+        }
+        Ok(false) => WRONG_KIND,
+        Err(e) => e,
+    }
+}
+
+pub unsafe extern "win64" fn I_RpcAsyncSetHandle(msg: usize, state: usize) -> i32 {
+    transport::attach(msg, state).err().unwrap_or(OK)
+}
+
+pub unsafe extern "win64" fn RpcAsyncRegisterInfo(state: usize) -> i32 {
+    asynchronous::update(state).err().unwrap_or(OK)
+}
+
+pub unsafe extern "win64" fn RpcAsyncGetCallStatus(state: usize) -> i32 {
+    asynchronous::status(state)
+}
+
+pub unsafe extern "win64" fn RpcAsyncCompleteCall(state: usize, reply: *mut c_void) -> i32 {
+    asynchronous::complete(state, reply).err().unwrap_or(OK)
+}
+
+pub unsafe extern "win64" fn I_RpcAsyncAbortCall(state: usize, code: u32) -> i32 {
+    asynchronous::cancel(state, code as i32)
+}
+
+pub unsafe extern "win64" fn RpcAsyncAbortCall(state: usize, code: u32) -> i32 {
+    I_RpcAsyncAbortCall(state, code)
+}
+
+pub unsafe extern "win64" fn RpcAsyncCancelCall(state: usize, _abort: i32) -> i32 {
+    // Both modes signal cooperative cancellation. A local server may
+    // already be executing guest code, which must be allowed to unwind.
+    asynchronous::cancel(state, calls::CANCELLED)
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod window_proc_tests {
+    use super::*;
+
+    #[test]
+    fn rpc_window_proc_leaves_messages_unhandled_without_touching_last_error() {
+        unsafe {
+            crate::teb::set_last_error(0x2468);
+            assert_eq!(I_RpcWindowProc(0, 0x0400, 0, 0), 0);
+            assert_eq!(I_RpcWindowProc(0x1234, 0x0401, 1, 2), 0);
+            assert_eq!(crate::teb::last_error(), 0x2468);
+        }
+    }
+}

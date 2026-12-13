@@ -134,15 +134,11 @@ pub(in crate::misc) unsafe fn raw_locale(version: u32, this: *const BasicIos) ->
     }
 }
 
-// The reserved VC11 slots force construction displacement thunks. Wine
-// warns on a call. They have no corresponding public bindings here.
-pub(in crate::misc) unsafe extern "win64" fn add_vtordisp1(this: *mut BasicIos) {
-    log::warn!("msvcp110: unexpected call to reserved _Add_vtordisp1({this:p})");
-}
+// These VC11 virtuals exist only to force construction displacement
+// thunks. All twelve exported specializations have an empty body.
+pub(in crate::misc) unsafe extern "win64" fn add_vtordisp1(_this: *mut BasicIos) {}
 
-pub(in crate::misc) unsafe extern "win64" fn add_vtordisp2(this: *mut BasicIos) {
-    log::warn!("msvcp110: unexpected call to reserved _Add_vtordisp2({this:p})");
-}
+pub(in crate::misc) unsafe extern "win64" fn add_vtordisp2(_this: *mut BasicIos) {}
 
 pub(in crate::misc) struct Tables<const N: usize> {
     pub(in crate::misc) base: Table<1, 2>,

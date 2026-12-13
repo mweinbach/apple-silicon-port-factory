@@ -185,13 +185,14 @@ impl Query {
         Ok(match self.kind {
             INTERFACE | INTERFACE_DISPLAY => snapshot(true, true)
                 .into_iter()
+                .chain(local::entries(true, true))
                 .map(Subject::Interface)
                 .collect(),
             CONTAINER | CONTAINER_DISPLAY => {
                 Container::collect(snapshot(true, true), self.kind == CONTAINER_DISPLAY)
             }
             DEVICE_NODE => std::iter::once(DevEntry::Root)
-                .chain(snapshot(true, true))
+                .chain(live_nodes())
                 .map(Subject::Device)
                 .collect(),
             SETUP_CLASS => registry::setup_classes(registry::ClassQuery::All)

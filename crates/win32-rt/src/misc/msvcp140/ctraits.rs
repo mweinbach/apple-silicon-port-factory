@@ -26,6 +26,45 @@ pub(in crate::misc) unsafe extern "win64" fn double_is_nan(value: f64) -> u8 {
     u8::from(value.is_nan())
 }
 
+// These constants are addressable static data in the x64 DLLs. The two
+// _X terms split 1 + sqrt(2). _Cm is the high term of log(2).
+pub(in crate::misc) static CM_F: f32 = f32::from_bits(0x3f31_7200);
+pub(in crate::misc) static CM_D: f64 = f64::from_bits(0x3fe6_2e40_0000_0000);
+pub(in crate::misc) static R2_F: f32 = std::f32::consts::SQRT_2;
+pub(in crate::misc) static R2_D: f64 = std::f64::consts::SQRT_2;
+pub(in crate::misc) static XH_F: f32 = f32::from_bits(0x401a_8241);
+pub(in crate::misc) static XH_D: f64 = f64::from_bits(0x4003_5048_16f0_068e);
+pub(in crate::misc) static XL_F: f32 = f32::from_bits(0x3763_89f3);
+pub(in crate::misc) static XL_D: f64 = f64::from_bits(0x3eec_713e_5d62_3e2b);
+
+// VC6 uses the negative indefinite encoding for its quiet NaN constants.
+pub(in crate::misc) static QNAN60_F: f32 = f32::from_bits(0xffc0_0000);
+pub(in crate::misc) static QNAN60_D: f64 = f64::from_bits(0xfff8_0000_0000_0000);
+
+pub(in crate::misc) extern "win64" fn float_inf(_: f32) -> f32 {
+    f32::INFINITY
+}
+
+pub(in crate::misc) extern "win64" fn double_inf(_: f64) -> f64 {
+    f64::INFINITY
+}
+
+pub(in crate::misc) extern "win64" fn float_nan<const V: u32>(_: f32) -> f32 {
+    if V == 60 {
+        QNAN60_F
+    } else {
+        f32::NAN
+    }
+}
+
+pub(in crate::misc) extern "win64" fn double_nan<const V: u32>(_: f64) -> f64 {
+    if V == 60 {
+        QNAN60_D
+    } else {
+        f64::NAN
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::mem::transmute;
@@ -38,6 +77,43 @@ mod tests {
         };
         let name = format!("?{method}@?${class}@{ty}@std@@SA{signature}@Z");
         crate::lookup(dll, &name).unwrap_or_else(|| panic!("{dll}!{name}"))
+    }
+
+    #[test]
+    fn static_complex_values_and_special_value_signs_follow_the_dll() {
+        unsafe {
+            for dll in ["msvcp60.dll", "msvcp80.dll", "msvcp90.dll"] {
+                let nan_f: extern "win64" fn(f32) -> f32 =
+                    transmute(entry(dll, "_Nanv", "M", "MM"));
+                let nan: extern "win64" fn(f64) -> f64 = transmute(entry(dll, "_Nanv", "N", "NN"));
+                let inf: extern "win64" fn(f64) -> f64 = transmute(entry(dll, "_Infv", "O", "OO"));
+                assert_eq!(
+                    nan(-1.0).to_bits(),
+                    crate::lookup(dll, "_Nan")
+                        .unwrap()
+                        .cast::<u64>()
+                        .read_unaligned()
+                );
+                assert_eq!(
+                    nan_f(-1.0).to_bits(),
+                    crate::lookup(dll, "_FNan")
+                        .unwrap()
+                        .cast::<u32>()
+                        .read_unaligned()
+                );
+                assert_eq!(nan(0.0).is_sign_negative(), dll == "msvcp60.dll");
+                assert_eq!(inf(f64::NEG_INFINITY), f64::INFINITY);
+                let cm = crate::lookup(
+                    dll,
+                    "?_Cm@?5???$log@N@std@@YA?AV?$complex@N@1@AEBV21@@Z@4NB",
+                )
+                .unwrap()
+                .cast::<f64>();
+                assert_eq!(cm.read_unaligned(), 0.693145751953125);
+            }
+            assert_eq!((super::XH_D + super::XL_D).to_bits(), 0x4003_504f_333f_9de7);
+            assert_eq!(super::XH_F + super::XL_F, 1.0 + super::R2_F);
+        }
     }
 
     #[test]

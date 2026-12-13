@@ -7,6 +7,12 @@ use std::ffi::c_void;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+// @exports D3DReturnFailure1 DebugSetMute
+pub use super::d3dcompiler_47::{D3DReturnFailure1, DebugSetMute};
+
+// @exports D3DDisassembleEffect
+pub use super::d3d10::D3D10DisassembleEffect as D3DDisassembleEffect;
+
 // @exports D3DCompileFromMemory D3DDisassembleCode D3DGetCodeDebugInfo
 // @exports D3DGetInputAndOutputSignatureBlob D3DGetInputSignatureBlob D3DGetOutputSignatureBlob
 // @exports D3DPreprocessFromMemory

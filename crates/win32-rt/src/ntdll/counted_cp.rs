@@ -21,8 +21,7 @@ const STATUS_SOME_NOT_MAPPED: NTSTATUS = 0x107;
 const STATUS_INVALID_PARAMETER_2: NTSTATUS = 0xc000_00f0u32 as i32;
 const STATUS_UNMAPPABLE_CHARACTER: NTSTATUS = 0xc000_0162u32 as i32;
 
-// GetOEMCP() and GetACP() both select UTF-8 in this runtime. The strict
-// sizing pass below depends on the OEM encoding remaining UTF-8.
+// Before an explicit RtlResetRtlTranslations, both guest code pages are UTF-8.
 const _: () = assert!(crate::strings::ACP == 65001);
 
 pub unsafe extern "win64" fn RtlConsoleMultiByteToUnicodeN(
@@ -86,8 +85,14 @@ pub unsafe extern "win64" fn RtlUnicodeStringToCountedOemString(
 
     // RtlUnicodeToOemN alone allows replacement characters. The counted
     // API must reject unmappable input before allocating or writing.
+    let codec = super::language::Codec::new(true);
     let mut need = 0;
-    if s.len != 0 {
+    if let Some(codec) = &codec {
+        let Some(size) = codec.strict_size(s.buf, s.len.into()) else {
+            return STATUS_UNMAPPABLE_CHARACTER;
+        };
+        need = size;
+    } else if s.len != 0 {
         match RtlUnicodeToUTF8N(null_mut(), 0, &mut need, s.buf, s.len.into()) {
             STATUS_SUCCESS => {}
             STATUS_SOME_NOT_MAPPED => return STATUS_UNMAPPABLE_CHARACTER,
@@ -117,7 +122,12 @@ pub unsafe extern "win64" fn RtlUnicodeStringToCountedOemString(
         p
     };
     let mut used = 0;
-    let status = RtlUnicodeToOemN(output, need, &mut used, s.buf, s.len.into());
+    let status = if let Some(codec) = &codec {
+        used = codec.encode(output, need, s.buf, s.len.into(), false);
+        STATUS_SUCCESS
+    } else {
+        RtlUnicodeToOemN(output, need, &mut used, s.buf, s.len.into())
+    };
     if status != STATUS_SUCCESS || used != need {
         if allocate != 0 {
             heap::free(output.cast());

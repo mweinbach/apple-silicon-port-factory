@@ -1,4 +1,4 @@
-//! Read-only catalog metadata. Adapted from Wine 12.0-rc2
+//! Catalog metadata and unsigned stores. Adapted from Wine 12.0-rc2
 //! dlls/wintrust/{crypt.c,wintrust_main.c,wintrust.spec,tests/crypt.c},
 //! dlls/crypt32/{decode.c,sip.c} and include/{mscat,wintrust}.h.
 //! Copyright 2006 James Hawkins, 2000-2002 Stuart Caie, 2002 Patrik Stridvall,
@@ -9,6 +9,21 @@
 //!
 //! Opening a catalog here only exposes its stored records. It never registers a
 //! catalog, opens member files or verifies any digest, certificate or signature.
+
+mod cdf;
+pub use cdf::{
+    CryptCATCDFClose, CryptCATCDFEnumAttributes, CryptCATCDFEnumAttributesWithCDFTag,
+    CryptCATCDFEnumCatAttributes, CryptCATCDFEnumMembers, CryptCATCDFEnumMembersByCDFTag,
+    CryptCATCDFEnumMembersByCDFTagEx, CryptCATCDFOpen,
+};
+mod encode;
+pub(super) mod publish;
+mod store;
+pub(in crate::misc) mod verify;
+pub use store::{
+    CryptCATHandleFromStore, CryptCATPersistStore, CryptCATPutAttrInfo, CryptCATPutCatAttrInfo,
+    CryptCATPutMemberInfo, CryptCATStoreFromHandle,
+};
 
 use super::asn1::{
     catalog_indirect, guest_wide_string, Fields, CRYPT_E_ASN1_CORRUPT, CRYPT_E_ASN1_LARGE,
@@ -118,11 +133,17 @@ impl<T> Record<T> {
 }
 
 struct Attribute {
+    encoded: Box<[u8]>,
     record: Record<AttributeInfo>,
     _value: Box<[u8]>,
 }
 
 struct Member {
+    // The public record and encoded blobs are guest-writable. Persist
+    // internal copies separately so no guest-modified pointer is followed.
+    identifier: Box<[u8]>,
+    wire_attributes: Vec<Vec<u8>>,
+    filename: Option<Box<[u16]>>,
     record: Record<MemberInfo>,
     _indirect: Vec<u8>,
     indirect_der: Box<[u8]>,
@@ -132,6 +153,11 @@ struct Member {
 }
 
 struct Catalog {
+    header: Vec<u8>,
+    version: u32,
+    unsigned: bool,
+    extra_extensions: Vec<u8>,
+    backing: Option<store::Backing>,
     // Missing mandatory attributes are reported on member enumeration.
     members: Vec<Option<Member>>,
     attributes: Vec<Attribute>,
@@ -153,7 +179,7 @@ fn children(bytes: &[u8], limit: usize) -> Result<Vec<DerElem<'_>>> {
 // PKCS#7 ContentInfo wraps a CTL directly. CMS eContent wraps the same
 // encoded CTL in an additional OCTET STRING. The remaining SignedData fields
 // are only checked for framing and bounds. Their contents remain opaque.
-fn catalog_list(bytes: &[u8]) -> Result<Fields<'_>> {
+fn catalog_list(bytes: &[u8]) -> Result<(Fields<'_>, bool)> {
     if bytes.len() > MAX_CATALOG_BYTES {
         return Err(CRYPT_E_ASN1_LARGE);
     }
@@ -166,15 +192,17 @@ fn catalog_list(bytes: &[u8]) -> Result<Fields<'_>> {
     if !matches!(signed.der_integer()?, 1..=5) {
         return Err(CRYPT_E_ASN1_CORRUPT);
     }
-    children(signed.tagged(0x31)?, MAX_CMS_SIGNERS)?;
+    let mut unsigned = children(signed.tagged(0x31)?, MAX_CMS_SIGNERS)?.is_empty();
     let mut content = Fields(signed.tagged(0x30)?);
     if let Some(certs) = signed.optional(0xa0)? {
+        unsigned = false;
         children(certs, MAX_CMS_CERTS)?;
     }
     if let Some(crls) = signed.optional(0xa1)? {
+        unsigned = false;
         children(crls, MAX_CMS_CERTS)?;
     }
-    children(signed.tagged(0x31)?, MAX_CMS_SIGNERS)?;
+    unsigned &= children(signed.tagged(0x31)?, MAX_CMS_SIGNERS)?.is_empty();
     signed.finish()?;
     if content.tagged(6)? != OID_CTL {
         return Err(CRYPT_E_ASN1_CORRUPT);
@@ -183,9 +211,9 @@ fn catalog_list(bytes: &[u8]) -> Result<Fields<'_>> {
     content.finish()?;
     if let Some(octets) = explicit.optional(4)? {
         explicit.finish()?;
-        sequence(octets)
+        Ok((sequence(octets)?, unsigned))
     } else {
-        sequence(explicit.0)
+        Ok((sequence(explicit.0)?, unsigned))
     }
 }
 
@@ -279,6 +307,7 @@ impl Attribute {
         Ok(Self {
             record,
             _value: value,
+            encoded: Box::from(bytes),
         })
     }
 }
@@ -293,6 +322,7 @@ impl Member {
         let raw_attrs = fields.tagged(0x31)?;
         fields.finish()?;
         let mut attributes = Vec::new();
+        let mut wire_attributes = Vec::new();
         let mut member = None;
         let mut indirect = None;
         for raw in children(raw_attrs, MAX_CMS_AUTH_ATTRS)? {
@@ -300,6 +330,9 @@ impl Member {
             let oid = attr.tagged(6)?;
             let values = attr.tagged(0x31)?;
             attr.finish()?;
+            if oid != OID_NAME_VALUE {
+                wire_attributes.push(raw.raw.to_vec());
+            }
             match oid {
                 OID_MEMBER_INFO if member.is_none() => member = Some(values),
                 OID_SPC_INDIRECT_DATA if indirect.is_none() => indirect = Some(values),
@@ -366,6 +399,9 @@ impl Member {
         });
         Ok(Some(Self {
             record,
+            identifier: Box::from(id),
+            wire_attributes,
+            filename: None,
             _indirect: data,
             indirect_der,
             digest,
@@ -377,7 +413,8 @@ impl Member {
 
 impl Catalog {
     fn parse(bytes: &[u8]) -> Result<Self> {
-        let mut ctl = catalog_list(bytes)?;
+        let (mut ctl, unsigned) = catalog_list(bytes)?;
+        let original = ctl.0;
         if ctl.0.first() == Some(&2) {
             ctl.der_integer()?; // version
         }
@@ -396,13 +433,17 @@ impl Catalog {
             read_time(&mut ctl)?;
         }
         let mut algorithm = Fields(ctl.tagged(0x30)?);
-        if !valid_oid(algorithm.tagged(6)?) {
+        let algorithm_id = algorithm.tagged(6)?;
+        if !valid_oid(algorithm_id) {
             return Err(CRYPT_E_ASN1_CORRUPT);
         }
         if !algorithm.0.is_empty() {
             algorithm.take()?; // optional algorithm parameters
         }
         algorithm.finish()?;
+        let version = encode::version(algorithm_id);
+        let header = original[..original.len() - ctl.0.len()].to_vec();
+        let mut extra_extensions = Vec::new();
         // Native enumeration walks the encoded trustedSubjects in reverse.
         let rows = children(ctl.optional(0x30)?.unwrap_or_default(), MAX_CTL_SUBJECTS)?;
         let members = rows
@@ -423,11 +464,18 @@ impl Catalog {
                 fields.finish()?;
                 if oid == OID_NAME_VALUE {
                     attributes.push(Attribute::parse(encoded)?);
+                } else {
+                    extra_extensions.extend_from_slice(ext.raw);
                 }
             }
         }
         ctl.finish()?;
         Ok(Self {
+            header,
+            version,
+            unsigned,
+            extra_extensions,
+            backing: None,
             members,
             attributes,
         })
@@ -545,7 +593,7 @@ fn read_contents(handle: HANDLE) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_catalog(name: &str) -> Result<Vec<u8>> {
+pub(super) fn read_catalog(name: &str) -> Result<Vec<u8>> {
     const OPEN_EXISTING: u32 = 3;
     let handle = file::create_file(&guest_path(name)?, GENERIC_READ, OPEN_EXISTING, 0)?;
     let result = read_contents(handle);
@@ -586,27 +634,6 @@ pub unsafe extern "win64" fn IsCatalogFile(handle: HANDLE, name: *const u16) -> 
     }
 }
 
-unsafe fn open(
-    name: *const u16,
-    flags: u32,
-    provider: usize,
-    version: u32,
-    encoding: u32,
-) -> Result<Catalog> {
-    if name.is_null() {
-        return Err(err::ERROR_INVALID_PARAMETER);
-    }
-    // Documented zero flags and OPEN_EXISTING both open existing files.
-    if !matches!(flags, 0 | CRYPTCAT_OPEN_EXISTING)
-        || provider != 0
-        || !matches!(version, 0 | 0x100 | 0x200)
-        || !matches!(encoding, 0 | ENCODING)
-    {
-        return Err(err::ERROR_NOT_SUPPORTED);
-    }
-    Catalog::parse(&read_catalog(&guest_wide_string(name)?)?)
-}
-
 pub unsafe extern "win64" fn CryptCATOpen(
     name: *const u16,
     flags: u32,
@@ -614,7 +641,7 @@ pub unsafe extern "win64" fn CryptCATOpen(
     version: u32,
     encoding: u32,
 ) -> HANDLE {
-    match open(name, flags, provider, version, encoding) {
+    match store::open(name, flags, provider, version, encoding) {
         Ok(catalog) => {
             let handle = CATALOGS.insert(catalog);
             set_last_error(err::ERROR_SUCCESS);

@@ -18,6 +18,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod composition;
+pub(super) mod shared;
+pub(crate) use composition::try_get_activation_factory;
+pub use composition::{DllGetActivationFactory, DllGetClassObject};
+// @exports DllGetActivationFactory DllGetClassObject
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -178,9 +184,9 @@ fn register_iid_names() {
 // Kernel Handle Object for `DCompositionCreateSurfaceHandle`
 // ---------------------------------------------------------------------------
 
-struct CompositionSurfaceHandle {
+pub(crate) struct CompositionSurfaceHandle {
     id: u64,
-    _access: u32,
+    access: u32,
 }
 
 impl KObject for CompositionSurfaceHandle {
@@ -194,6 +200,12 @@ impl KObject for CompositionSurfaceHandle {
 }
 
 static NEXT_SURFACE_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Resolve the same surface object for DirectComposition and Win32u.
+pub(crate) fn composition_surface_info(handle: HANDLE) -> Option<(u64, u32)> {
+    let surface = handles::get_as::<CompositionSurfaceHandle>(handle)?;
+    Some((surface.id, surface.access))
+}
 
 // ---------------------------------------------------------------------------
 // IDCompositionAnimation (9 slots)
@@ -1393,6 +1405,7 @@ fn surface_factory_vtbl() -> *const usize {
 // ---------------------------------------------------------------------------
 
 struct VisualState {
+    shared_handle: Option<usize>,
     offset_x: AnimatableProp,
     offset_y: AnimatableProp,
     transform_matrix: D2D_MATRIX_3X2_F,
@@ -1413,7 +1426,7 @@ struct VisualState {
 }
 
 struct VisualInner {
-    state: Mutex<VisualState>,
+    state: Arc<Mutex<VisualState>>,
 }
 
 type PVisual = *mut ComObj<VisualInner>;
@@ -1602,6 +1615,7 @@ unsafe extern "win64" fn vis_set_content(this: PVisual, content: *mut c_void) ->
     let retained = if content.is_null() { None } else { ComPtr::retain(content) };
     let old = {
         let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        st.shared_handle = None;
         std::mem::replace(&mut st.content, retained)
     };
     drop(old);
@@ -1744,7 +1758,8 @@ fn new_visual() -> PVisual {
     ComObj::new(
         visual_vtbl(),
         VisualInner {
-            state: Mutex::new(VisualState {
+            state: Arc::new(Mutex::new(VisualState {
+                shared_handle: None,
                 offset_x: AnimatableProp::default(),
                 offset_y: AnimatableProp::default(),
                 transform_matrix: D2D_MATRIX_3X2_F::IDENTITY,
@@ -1762,7 +1777,7 @@ fn new_visual() -> PVisual {
                 backface_visibility: 0xFFFF_FFFF,
                 mouse_wheel_hwnd: None,
                 mouse_drag_hwnd: None,
-            }),
+            })),
         },
     )
 }
@@ -1772,8 +1787,8 @@ fn new_visual() -> PVisual {
 // ---------------------------------------------------------------------------
 
 struct TargetInner {
-    _hwnd: usize,
-    _topmost: bool,
+    hwnd: usize,
+    topmost: bool,
     root: Mutex<Option<ComPtr>>,
 }
 
@@ -1815,7 +1830,7 @@ fn target_vtbl() -> *const usize {
 fn new_target(hwnd: HWND, topmost: bool) -> PTarget {
     ComObj::new(
         target_vtbl(),
-        TargetInner { _hwnd: hwnd as usize, _topmost: topmost, root: Mutex::new(None) },
+        TargetInner { hwnd: hwnd as usize, topmost, root: Mutex::new(None) },
     )
 }
 
@@ -1838,11 +1853,13 @@ struct DCompDeviceObj {
     refs: AtomicU32,
     valid: AtomicBool,
     state: Mutex<DeviceState>,
+    graph: Arc<shared::Graph>,
 }
 
 impl DCompDeviceObj {
     fn new(rendering_device: Option<ComPtr>) -> *mut Self {
-        Box::into_raw(Box::new(Self {
+        let device = Box::into_raw(Box::new(Self {
+            graph: Arc::default(),
             vtbl_dev1: device1_vtbl(),
             vtbl_dev2: device2_vtbl(),
             vtbl_dev3: device3_vtbl(),
@@ -1854,7 +1871,9 @@ impl DCompDeviceObj {
                 last_commit_qpc: qpc_now(),
                 targets: Vec::new(),
             }),
-        }))
+        }));
+        unsafe { shared::Graph::register(device) };
+        device
     }
 
     unsafe fn from_dev1(p: *mut c_void) -> *mut Self {
@@ -1953,6 +1972,9 @@ unsafe fn dev_commit_impl(dev: *mut DCompDeviceObj) -> HRESULT {
         return E_INVALIDARG;
     }
     let mut st = (*dev).state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(hr) = (*dev).graph.commit(&st.targets) {
+        return hr;
+    }
     st.commit_count += 1;
     st.last_commit_qpc = qpc_now();
     S_OK
@@ -2019,7 +2041,7 @@ unsafe fn dev_create_visual_impl(dev: *mut DCompDeviceObj, out: *mut *mut c_void
     if dev.is_null() {
         return E_INVALIDARG;
     }
-    out.write_unaligned(new_visual() as *mut c_void);
+    out.write_unaligned((*dev).graph.create(None));
     S_OK
 }
 
@@ -2073,10 +2095,10 @@ unsafe fn dev_create_surface_from_handle_impl(
     if dev.is_null() || handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return E_INVALIDARG;
     }
-    let Some(obj) = handles::get_as::<CompositionSurfaceHandle>(handle) else {
+    let Some((id, _)) = composition_surface_info(handle) else {
         return E_HANDLE;
     };
-    let surf = new_surface(0, 0, 0, 0, false, Some(obj.id), None);
+    let surf = new_surface(0, 0, 0, 0, false, Some(id), None);
     out.write_unaligned(surf as *mut c_void);
     S_OK
 }
@@ -2520,7 +2542,7 @@ pub unsafe extern "win64" fn DCompositionCreateSurfaceHandle(
         return E_INVALIDARG;
     }
     let id = NEXT_SURFACE_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
-    let h = handles::insert(Arc::new(CompositionSurfaceHandle { id, _access: desired_access }));
+    let h = handles::insert(Arc::new(CompositionSurfaceHandle { id, access: desired_access }));
     surface_handle.write_unaligned(h);
     S_OK
 }
@@ -2562,11 +2584,11 @@ pub unsafe extern "win64" fn DllCanUnloadNow() -> HRESULT {
 }
 
 pub unsafe extern "win64" fn DwmFlush() -> HRESULT {
-    S_OK
+    super::dwmapi::DwmFlush()
 }
 
-pub unsafe extern "win64" fn DwmEnableMMCSS(_enable: BOOL) -> HRESULT {
-    S_OK
+pub unsafe extern "win64" fn DwmEnableMMCSS(enable: BOOL) -> HRESULT {
+    super::dwmapi::DwmEnableMMCSS(enable)
 }
 
 #[cfg(test)]

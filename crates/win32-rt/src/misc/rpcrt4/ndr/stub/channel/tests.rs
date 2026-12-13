@@ -167,6 +167,14 @@ fn proxy_keeps_channel_and_uses_marshaled_length_and_reply_bounds() {
         assert_eq!(read::<u32>(msg, 28), Ok(0x8007));
         assert_eq!(read::<u32>(stub, DEST_CONTEXT), Ok(3));
         assert_eq!(read::<usize>(stub, DEST_DATA), Ok(f.iface[8]));
+        let mut version = [0u16; 2];
+        assert_eq!(rpc::NdrGetDcomProtocolVersion(stub, &mut version), 0);
+        assert_eq!(version, [5, 3]);
+        let copy = f.stub;
+        let detached = copy.as_ptr().add(1) as usize;
+        version = [11, 22];
+        assert_eq!(rpc::NdrGetDcomProtocolVersion(detached, &mut version), UNSUPPORTED);
+        assert_eq!(version, [11, 22]);
         assert_eq!(
             proxy_initialize(iface, msg, stub, desc, 8),
             Err(CALL_IN_PROGRESS)
@@ -305,6 +313,15 @@ fn server_window_switches_to_reply_without_losing_request_bounds() {
         rpc::NdrStubInitialize(msg as _, stub as _, desc as _, channel as _);
         assert_eq!(read::<u8>(stub, IS_CLIENT), Ok(0));
         assert_eq!(read::<usize>(stub, CHANNEL), Ok(channel));
+        let mut version = [0u16; 2];
+        assert_eq!(rpc::NdrGetDcomProtocolVersion(stub, &mut version), 0);
+        assert_eq!(version, [5, 3]);
+        let destination = f.table[GET_DEST_CTX];
+        f.table[GET_DEST_CTX] = 1;
+        version = [7, 8];
+        assert_eq!(rpc::NdrGetDcomProtocolVersion(stub, &mut version), UNSUPPORTED);
+        assert_eq!(version, [7, 8]);
+        f.table[GET_DEST_CTX] = destination;
         assert_eq!(f.channel[1], 1);
         let mut argument = 0u32;
         rpc::NdrSimpleTypeUnmarshall(stub as _, ptr::addr_of_mut!(argument).cast(), 9);

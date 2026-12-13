@@ -10,10 +10,24 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-// Wine 12 dlls/ole32/ole32.spec forwards both calls to the COMBASE
+// Wine 12 dlls/ole32/ole32.spec forwards these calls to the COMBASE
 // implementation that owns the apartment and agile-reference state.
-// @exports CoGetApartmentType RoGetAgileReference
-pub use super::combase::{CoGetApartmentType, RoGetAgileReference};
+// @exports CoGetApartmentType CoGetObjectContext RoGetAgileReference
+// @exports CoGetActivationState CoGetCallState CoGetCallerTID CoInitializeWOW
+// @exports CoIsHandlerConnected CoIsOle1Class OleInitializeWOW
+pub use super::combase::{
+    CoGetActivationState, CoGetApartmentType, CoGetCallState, CoGetCallerTID, CoGetObjectContext,
+    CoInitializeWOW, CoIsHandlerConnected, CoIsOle1Class, RoGetAgileReference,
+};
+pub use super::combase::runtime::{CoQueryAuthenticationServices, OleInitializeWOW};
+// @exports CoQueryAuthenticationServices
+use super::combase::activation::{self, Source as ActivationSource};
+pub use super::combase::activation::{
+    CoRegisterActivationFilter, CoRegisterChannelHook, CoRegisterSurrogate, CoRegisterSurrogateEx,
+    DllDebugObjectRPCHook,
+};
+// @exports CoRegisterActivationFilter CoRegisterChannelHook CoRegisterSurrogate
+// @exports CoRegisterSurrogateEx DllDebugObjectRPCHook
 
 pub use super::combase::instance::{
     OleCreateEx, OleCreateFromData, OleCreateFromDataEx, OleCreateFromFile, OleCreateFromFileEx,
@@ -56,9 +70,9 @@ pub use menu::{
 
 pub(super) mod libraries;
 pub use libraries::{
-    CoFreeLibrary, CoFreeUnusedLibraries, CoFreeUnusedLibrariesEx, CoLoadLibrary,
+    CoFreeAllLibraries, CoFreeLibrary, CoFreeUnusedLibraries, CoFreeUnusedLibrariesEx, CoLoadLibrary,
 };
-// @exports CoFreeLibrary CoFreeUnusedLibraries CoFreeUnusedLibrariesEx CoLoadLibrary
+// @exports CoFreeAllLibraries CoFreeLibrary CoFreeUnusedLibraries CoFreeUnusedLibrariesEx CoLoadLibrary
 
 pub(super) mod builtin;
 pub use builtin::Ole32DllGetClassObject;
@@ -131,11 +145,13 @@ pub use moniker::{
 
 pub(crate) mod marshal;
 pub use marshal::{
+    HENHMETAFILE_UserFree, HENHMETAFILE_UserMarshal, HENHMETAFILE_UserSize, HENHMETAFILE_UserUnmarshal,
     HMETAFILEPICT_UserFree, HMETAFILEPICT_UserMarshal, HMETAFILEPICT_UserSize,
     HMETAFILEPICT_UserUnmarshal, HMETAFILE_UserFree, HMETAFILE_UserMarshal, HMETAFILE_UserSize,
     HMETAFILE_UserUnmarshal, SNB_UserFree, SNB_UserMarshal, SNB_UserSize, SNB_UserUnmarshal,
     STGMEDIUM_UserFree, STGMEDIUM_UserMarshal, STGMEDIUM_UserSize, STGMEDIUM_UserUnmarshal,
 };
+// @exports HENHMETAFILE_UserFree HENHMETAFILE_UserMarshal HENHMETAFILE_UserSize HENHMETAFILE_UserUnmarshal
 // @exports HMETAFILEPICT_UserFree HMETAFILEPICT_UserMarshal HMETAFILEPICT_UserSize
 // @exports HMETAFILEPICT_UserUnmarshal HMETAFILE_UserFree HMETAFILE_UserMarshal HMETAFILE_UserSize
 // @exports HMETAFILE_UserUnmarshal SNB_UserFree SNB_UserMarshal SNB_UserSize SNB_UserUnmarshal
@@ -304,6 +320,7 @@ const TYMED_ISTREAM: u32 = 4;
 const TYMED_ISTORAGE: u32 = 8;
 const TYMED_GDI: u32 = 16;
 const TYMED_MFPICT: u32 = 32;
+const TYMED_ENHMF: u32 = 64;
 
 
 const IID_IUNKNOWN_BYTES: [u8; 16] = [
@@ -349,6 +366,17 @@ struct ComThreadState {
 
 thread_local! {
     static COM_INIT: Cell<ComThreadState> = const { Cell::new(ComThreadState { com_refs: 0, ole_refs: 0, apartment: None }) };
+}
+
+pub(super) fn thread_snapshot() -> (u32, u32, u32, usize) {
+    let state = COM_INIT.get();
+    let flags = match state.apartment {
+        Some(ComApartment::Sta) => 0x80,
+        Some(ComApartment::Mta) => 0x100,
+        None => 0,
+    };
+    let object = OLE_THREAD_OBJECT.get().unwrap_or(std::ptr::null_mut());
+    (state.com_refs, state.ole_refs, flags, object as usize)
 }
 
 fn register_vtable_ptrs(ptrs: &[usize]) {
@@ -489,6 +517,7 @@ fn com_uninit() {
         }
     });
     if reached_zero {
+        super::combase::cancel::clear_thread();
         super::combase::set_proxy_apartment(None);
         crate::misc::oleaut32::clear_thread_error_info();
     }
@@ -512,12 +541,14 @@ pub unsafe extern "win64" fn CoInitializeEx(r: *mut c_void, model: u32) -> HRESU
         ComApartment::Mta
     };
     let hr = com_init_apartment(want);
+    super::combase::ole_tls::refresh();
     super::combase::lifecycle::notify(4, model, COM_INIT.get().com_refs, hr)
 }
 
 pub unsafe extern "win64" fn CoUninitialize() {
     super::combase::lifecycle::notify(5, 0, COM_INIT.get().com_refs, S_OK);
     com_uninit();
+    super::combase::ole_tls::refresh();
     super::combase::lifecycle::notify(6, 0, COM_INIT.get().com_refs, S_OK);
 }
 
@@ -538,6 +569,7 @@ pub unsafe extern "win64" fn OleInitialize(r: *mut c_void) -> HRESULT {
         let prev_ole = st.ole_refs;
         st.ole_refs = prev_ole.saturating_add(1);
         c.set(st);
+        super::combase::ole_tls::refresh();
         if prev_ole == 0 {
             S_OK
         } else {
@@ -880,6 +912,29 @@ pub unsafe extern "win64" fn CoCreateInstance(
         return E_POINTER;
     }
     std::ptr::write_unaligned(out, std::ptr::null_mut());
+    let Some(original) = crate::com::read_guid_from_bytes(clsid) else {
+        return E_INVALIDARG;
+    };
+    let class = match activation::resolve(ActivationSource::Unspecified, original) {
+        Ok(class) => class,
+        Err(hr) => return hr,
+    };
+    create_resolved(class.to_bytes().as_ptr(), outer, ctx, iid, out)
+}
+
+// Class factories and source-aware OLE loaders have already consulted
+// IActivationFilter. Do not filter their replacement CLSID a second time.
+pub(super) unsafe fn create_resolved(
+    clsid: *const u8,
+    outer: *mut c_void,
+    ctx: u32,
+    iid: *const u8,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    out.write_unaligned(std::ptr::null_mut());
     // CoCreateInstanceEx routes through this function. Apply one level of
     // TreatAs before factory lookup, except for CLSCTX_APPCONTAINER.
     let mut redirected = crate::com::Guid::default();
@@ -892,7 +947,11 @@ pub unsafe extern "win64" fn CoCreateInstance(
     };
     // 1. Registered in-proc class objects (CoRegisterClassObject) take precedence.
     if let Some(clsid_bytes) = read_guid_bytes(clsid) {
-        if let Some(reg_punk) = find_registered_class_object(&clsid_bytes, ctx) {
+        let registered = match activation::registered_factory(&clsid_bytes, ctx, true) {
+            Ok(value) => value,
+            Err(hr) => return hr,
+        };
+        if let Some(reg_punk) = registered {
             let mut cf_ptr: *mut c_void = std::ptr::null_mut();
             let qhr = com_call_qi(reg_punk.as_ptr(), IID_ICLASSFACTORY_BYTES.as_ptr(), &mut cf_ptr);
             if qhr < 0 || cf_ptr.is_null() {
@@ -909,7 +968,7 @@ pub unsafe extern "win64" fn CoCreateInstance(
         }
     }
     // 2. Dynamic class factories registered by game targets / plugins.
-    if let Ok(factories) = EXTRA_COM_FACTORIES.read() {
+    if let Ok(factories) = EXTRA_COM_FACTORIES.read().map(|f| f.clone()) {
         for factory in factories.iter().rev() {
             if let Some(hr) = factory(clsid, iid, outer, out) {
                 return hr;
@@ -1475,7 +1534,7 @@ unsafe extern "win64" fn cf_create_instance(
     if builtin::known_class(clsid) {
         return builtin::factory_create(clsid, riid.cast(), outer, ppv);
     }
-    CoCreateInstance(obj.clsid.as_ptr(), outer, obj.ctx, riid, ppv)
+    create_resolved(obj.clsid.as_ptr(), outer, obj.ctx, riid, ppv)
 }
 
 unsafe extern "win64" fn cf_lock_server(_this: *mut ClassFactoryObj, f_lock: BOOL) -> HRESULT {
@@ -1546,7 +1605,7 @@ unsafe fn is_registered_com_class(clsid: &[u8; 16]) -> bool {
     {
         return true;
     }
-    if let Ok(factories) = EXTRA_COM_FACTORIES.read() {
+    if let Ok(factories) = EXTRA_COM_FACTORIES.read().map(|f| f.clone()) {
         let probe_iid = [0u8; 16];
         for factory in factories.iter().rev() {
             let mut tmp: *mut c_void = std::ptr::null_mut();
@@ -1595,8 +1654,27 @@ pub unsafe extern "win64" fn CoGetClassObject(
     let (Some(clsid), Some(iid)) = (read_guid_bytes(rclsid), read_guid_bytes(riid)) else {
         return E_INVALIDARG;
     };
-    // 1. Registered in-proc class objects (CoRegisterClassObject): QI via call_guest8 outside lock.
-    if let Some(reg_punk) = find_registered_class_object(&clsid, ctx) {
+    let class = match activation::resolve(ActivationSource::Unspecified, crate::com::Guid::from_bytes(clsid)) {
+        Ok(class) => class,
+        Err(hr) => return hr,
+    };
+    get_resolved_class_object(class.to_bytes(), ctx, _server_info.is_null(), iid, out)
+}
+
+unsafe fn get_resolved_class_object(
+    clsid: [u8; 16],
+    ctx: u32,
+    local: bool,
+    iid: [u8; 16],
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let rclsid = clsid.as_ptr();
+    let riid = iid.as_ptr();
+    let registered = match activation::registered_factory(&clsid, ctx, local) {
+        Ok(value) => value,
+        Err(hr) => return hr,
+    };
+    if let Some(reg_punk) = registered {
         return com_call_qi(reg_punk.as_ptr(), riid, out);
     }
     // 2. Built-in Rust in-process COM classes.
@@ -2956,6 +3034,9 @@ pub unsafe extern "win64" fn ReleaseStgMedium(pmedium: *mut c_void) {
             TYMED_GDI if punk.is_null() => {
                 super::gdi32::DeleteObject(data as usize);
             }
+            TYMED_ENHMF if punk.is_null() => {
+                super::gdi32::DeleteEnhMetaFile(data as usize);
+            }
             TYMED_MFPICT if punk.is_null() => {
                 if let Err(error) = marshal::free_metafile_pict(data as usize) {
                     log::warn!("ReleaseStgMedium rejected invalid TYMED_MFPICT ({error:#x})");
@@ -3001,33 +3082,9 @@ pub fn unregister_winrt_activation_factory(class_name: &str) {
     drop(old);
 }
 
-unsafe fn hstring_to_rust(h: usize) -> String {
-    if h == 0 {
-        return String::new();
-    }
-    let mut len: u32 = 0;
-    let buf = WindowsGetStringRawBuffer(h, &mut len);
-    if buf.is_null() || len == 0 {
-        return String::new();
-    }
-    let mut units = Vec::with_capacity(len as usize);
-    for i in 0..len as usize {
-        units.push(std::ptr::read_unaligned(buf.add(i)));
-    }
-    String::from_utf16_lossy(&units)
-}
+use super::combase::{hstring_to_rust, rust_to_hstring};
 
-unsafe fn rust_to_hstring(s: &str) -> Result<usize, HRESULT> {
-    if s.is_empty() {
-        return Ok(0);
-    }
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let mut out: usize = 0;
-    let hr = WindowsCreateString(units.as_ptr(), units.len() as u32, &mut out);
-    if hr < 0 { Err(hr) } else { Ok(out) }
-}
-
-unsafe fn write_iids(iid_count: *mut u32, iids: *mut *mut crate::com::Guid, list: &[crate::com::Guid]) -> HRESULT {
+pub(super) unsafe fn write_iids(iid_count: *mut u32, iids: *mut *mut crate::com::Guid, list: &[crate::com::Guid]) -> HRESULT {
     if iid_count.is_null() || iids.is_null() {
         return E_POINTER;
     }
@@ -3095,7 +3152,7 @@ enum WinRtPropertyType {
     RectArray = 1043,
 }
 
-enum PropValData {
+pub(super) enum PropValData {
     Empty,
     UInt8(u8),
     Int16(i16),
@@ -3730,7 +3787,7 @@ fn pv_vtbl() -> *const usize {
     ptr
 }
 
-fn new_prop_val(data: PropValData) -> *mut c_void {
+pub(super) fn new_prop_val(data: PropValData) -> *mut c_void {
     crate::com::ComObj::new(pv_vtbl(), data) as *mut c_void
 }
 
@@ -4242,7 +4299,7 @@ fn pvs_vtbl() -> *const usize {
     ptr
 }
 
-unsafe fn create_property_value_factory(riid: *const crate::com::Guid, out: *mut *mut c_void) -> HRESULT {
+pub(super) unsafe fn create_property_value_factory(riid: *const crate::com::Guid, out: *mut *mut c_void) -> HRESULT {
     let f = Box::into_raw(Box::new(PropValFactoryObj {
         act_vtbl: pvf_act_vtbl(),
         statics_vtbl: pvs_vtbl(),
@@ -4858,7 +4915,7 @@ fn urif_sec_vtbl() -> *const usize {
     ptr
 }
 
-unsafe fn create_uri_factory(riid: *const crate::com::Guid, out: *mut *mut c_void) -> HRESULT {
+pub(super) unsafe fn create_uri_factory(riid: *const crate::com::Guid, out: *mut *mut c_void) -> HRESULT {
     let f = Box::into_raw(Box::new(UriFactoryObj {
         act_vtbl: urif_act_vtbl(),
         uri_factory_vtbl: urif_sec_vtbl(),
@@ -4936,6 +4993,7 @@ pub unsafe extern "win64" fn RoGetActivationFactory(
         super::windows_system_profile_systemid::try_get_activation_factory,
         super::windows_system_profile_systemmanufacturers::try_get_activation_factory,
         super::windows_ui::try_get_activation_factory,
+        super::dcomp::try_get_activation_factory,
         super::windows_ui_core_textinput::try_get_activation_factory,
         super::windows_ui_xaml::try_get_activation_factory,
         super::windows_web::try_get_activation_factory,
@@ -4962,46 +5020,9 @@ pub unsafe extern "win64" fn RoGetActivationFactory(
             return qhr;
         }
     }
-    type WinRtFactoryServer = unsafe extern "win64" fn(usize, *mut *mut c_void) -> HRESULT;
-    let combase_server: Option<WinRtFactoryServer> = match class_name.as_str() {
-        "Windows.System.DispatcherQueueController" | "Windows.System.DispatcherQueue" => {
-            Some(super::coremessaging::DllGetActivationFactory)
-        }
-        "Windows.Security.Cryptography.CryptographicBuffer"
-        | "Windows.Security.Cryptography.Core.HashAlgorithmProvider"
-        | "Windows.Security.Cryptography.Core.HashAlgorithmNames"
-        | "Windows.Security.Credentials.KeyCredentialManager" => {
-            Some(super::cryptowinrt::DllGetActivationFactory)
-        }
-        "Windows.Management.Deployment.PackageManager" => {
-            Some(super::appxdeploymentclient::DllGetActivationFactory)
-        }
-        "Windows.Security.Authorization.AppCapabilityAccess.AppCapability" => {
-            Some(super::capabilityaccessmanagerclient::DllGetActivationFactory)
-        }
-        "Windows.ApplicationModel.DataTransfer.DragDrop.Core.CoreDragDropManager" => {
-            Some(super::dataexchange::DllGetActivationFactory)
-        }
-        "Windows.Devices.Geolocation.Geolocator" => {
-            Some(super::geolocation::DllGetActivationFactory)
-        }
-        "Windows.Security.Isolation.IsolatedWindowsEnvironmentHost" => {
-            Some(super::hvsimanagementapi::DllGetActivationFactory)
-        }
-        "Windows.UI.Notifications.ToastNotificationManager"
-        | "Windows.UI.Notifications.ToastNotification" => {
-            Some(super::wpnapps::DllGetActivationFactory)
-        }
-        _ => None,
-    };
-    if let Some(get_af) = combase_server {
-        let cb_hstr = match super::combase::rust_to_hstring(&class_name) {
-            Ok(h) => h,
-            Err(hr) => return hr,
-        };
+    if let Some((_, get_af)) = super::combase::registration::dll_server(&class_name) {
         let mut act_factory: *mut c_void = std::ptr::null_mut();
-        let hr = get_af(cb_hstr, &mut act_factory);
-        let _ = super::combase::WindowsDeleteString(cb_hstr);
+        let hr = get_af(activatable_class_id, &mut act_factory);
         if hr != CLASS_E_CLASSNOTAVAILABLE {
             if hr < 0 || act_factory.is_null() {
                 return if hr < 0 { hr } else { REGDB_E_CLASSNOTREG };
@@ -5049,92 +5070,15 @@ pub unsafe extern "win64" fn RoActivateInstance(
     ahr
 }
 
-pub unsafe extern "win64" fn WindowsDuplicateString(string: usize, new_string: *mut usize) -> HRESULT {
-    if new_string.is_null() {
-        return E_INVALIDARG;
-    }
-    if string == 0 {
-        std::ptr::write_unaligned(new_string, 0);
-        return S_OK;
-    }
-    let mut len: u32 = 0;
-    let buf = WindowsGetStringRawBuffer(string, &mut len);
-    WindowsCreateString(buf, len, new_string)
-}
-
-pub unsafe extern "win64" fn WindowsGetStringLen(string: usize) -> u32 {
-    if string == 0 {
-        return 0;
-    }
-    std::ptr::read_unaligned(string as *const u32)
-}
-
-pub unsafe extern "win64" fn WindowsIsStringEmpty(string: usize) -> BOOL {
-    (WindowsGetStringLen(string) == 0) as BOOL
-}
-
-pub unsafe extern "win64" fn WindowsCreateString(
-    source_string: LPCWSTR,
-    length: u32,
-    string: *mut usize,
-) -> HRESULT {
-    if string.is_null() {
-        return E_INVALIDARG;
-    }
-    if length == 0 {
-        std::ptr::write_unaligned(string, 0);
-        return S_OK;
-    }
-    if source_string.is_null() {
-        std::ptr::write_unaligned(string, 0);
-        return E_POINTER;
-    }
-    let bytes = 4 + (length as usize + 1) * 2;
-    let p = crate::heap::alloc(bytes, true) as *mut u8;
-    if p.is_null() {
-        std::ptr::write_unaligned(string, 0);
-        return E_OUTOFMEMORY;
-    }
-    std::ptr::write_unaligned(p as *mut u32, length);
-    std::ptr::copy_nonoverlapping(source_string as *const u8, p.add(4), length as usize * 2);
-    std::ptr::write_unaligned(p.add(4 + length as usize * 2) as *mut u16, 0);
-    std::ptr::write_unaligned(string, p as usize);
-    S_OK
-}
-
-pub unsafe extern "win64" fn WindowsCreateStringReference(
-    source_string: LPCWSTR,
-    length: u32,
-    hstring_header: *mut u8,
-    string: *mut usize,
-) -> HRESULT {
-    if string.is_null() || hstring_header.is_null() {
-        return E_INVALIDARG;
-    }
-    WindowsCreateString(source_string, length, string)
-}
-
-pub unsafe extern "win64" fn WindowsDeleteString(string: usize) -> HRESULT {
-    if string != 0 {
-        crate::heap::free(string as *mut c_void);
-    }
-    S_OK
-}
-
-pub unsafe extern "win64" fn WindowsGetStringRawBuffer(string: usize, length: *mut u32) -> LPCWSTR {
-    static EMPTY: u16 = 0;
-    if string == 0 {
-        if !length.is_null() {
-            std::ptr::write_unaligned(length, 0);
-        }
-        return &EMPTY;
-    }
-    let p = string as *const u8;
-    if !length.is_null() {
-        std::ptr::write_unaligned(length, std::ptr::read_unaligned(p as *const u32));
-    }
-    p.add(4) as LPCWSTR
-}
+// WinRT values cross module boundaries. In particular, IPropertyValue
+// getters and URI factories return HSTRINGs to callers using combase.
+// Keep heap, fast-pass references and duplicate ownership identical.
+pub use super::combase::{
+    WindowsCreateString, WindowsCreateStringReference, WindowsDeleteString,
+    WindowsDuplicateString, WindowsGetStringLen, WindowsGetStringRawBuffer, WindowsIsStringEmpty,
+};
+// @exports WindowsCreateString WindowsCreateStringReference WindowsDeleteString WindowsDuplicateString
+// @exports WindowsGetStringLen WindowsGetStringRawBuffer WindowsIsStringEmpty
 
 pub(super) fn parse_guid_str(s: &str) -> Option<[u8; 16]> {
     let s = s.trim();
@@ -5429,6 +5373,8 @@ pub(super) fn thread_state_closing() -> bool {
 /// can unload guest modules. Never run a guest Release from late TLS Drop.
 pub(crate) unsafe fn clear_thread_state() {
     if let Some(old) = OLE_THREAD_OBJECT.replace(None) {
+        super::combase::cancel::clear_thread();
+        super::combase::CleanupTlsOleState(std::ptr::null_mut());
         super::combase::lifecycle::clear_thread();
         super::combase::interface::uninitialize_thread();
         let state = COM_INIT.replace(ComThreadState::default());
@@ -5463,6 +5409,7 @@ pub unsafe extern "win64" fn CoSetState(object: *mut c_void) -> HRESULT {
     // object because its Release implementation can reenter this thread.
     com_call_add_ref(object);
     let old = OLE_THREAD_OBJECT.replace(Some(object)).unwrap_or(std::ptr::null_mut());
+    super::combase::ole_tls::refresh();
     com_call_release(old);
     S_OK
 }
@@ -5565,7 +5512,11 @@ pub unsafe extern "win64" fn OleLoadFromStream(
         return hr;
     }
     let mut object = std::ptr::null_mut();
-    let hr = CoCreateInstance(
+    let class = match activation::resolve(ActivationSource::Stream, class) {
+        Ok(class) => class,
+        Err(hr) => return hr,
+    };
+    let hr = create_resolved(
         class.to_bytes().as_ptr(),
         std::ptr::null_mut(),
         CLSCTX_INPROC_SERVER,

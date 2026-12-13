@@ -1135,18 +1135,16 @@ pub unsafe extern "win64" fn CreateScalableFontResourceW(
     FALSE
 }
 
-pub unsafe extern "win64" fn StartDocW(_hdc: usize, _lpdi: *const u8) -> i32 {
-    set_last_error(ERROR_NOT_SUPPORTED);
-    -1
+pub unsafe extern "win64" fn StartDocW(hdc: usize, lpdi: *const u8) -> i32 {
+    gdi32::StartDocW(hdc, lpdi)
 }
 
 pub unsafe extern "win64" fn ResetDCW(hdc: usize, _lpdm: *const u8) -> usize {
     hdc
 }
 
-pub unsafe extern "win64" fn CreateMetaFileW(_psz_file: LPCWSTR) -> HANDLE {
-    set_last_error(ERROR_NOT_SUPPORTED);
-    std::ptr::null_mut()
+pub unsafe extern "win64" fn CreateMetaFileW(psz_file: LPCWSTR) -> HANDLE {
+    gdi32::CreateMetaFileW(psz_file) as HANDLE
 }
 
 pub unsafe extern "win64" fn CopyMetaFileW(_hmf: HANDLE, _psz_file: LPCWSTR) -> HANDLE {
@@ -1160,13 +1158,12 @@ pub unsafe extern "win64" fn GetMetaFileW(_psz_file: LPCWSTR) -> HANDLE {
 }
 
 pub unsafe extern "win64" fn CreateEnhMetaFileW(
-    _hdc: usize,
-    _lp_filename: LPCWSTR,
-    _lprc: *const RECT,
-    _lp_desc: LPCWSTR,
+    hdc: usize,
+    lp_filename: LPCWSTR,
+    lprc: *const RECT,
+    lp_desc: LPCWSTR,
 ) -> HANDLE {
-    set_last_error(ERROR_NOT_SUPPORTED);
-    std::ptr::null_mut()
+    gdi32::CreateEnhMetaFileW(hdc, lp_filename, lprc.cast(), lp_desc) as HANDLE
 }
 
 pub unsafe extern "win64" fn CopyEnhMetaFileW(_h_enh: HANDLE, _lp_file_name: LPCWSTR) -> HANDLE {
@@ -1668,6 +1665,20 @@ mod tests {
     use crate::user32::misc::wvsprintfW;
     const IS_TEXT_UNICODE_SIGNATURE: i32 = 0x0008;
     const IS_TEXT_UNICODE_STATISTICS: i32 = 0x0002;
+
+    #[test]
+    fn unicows_gdi_recording_and_printing_share_handle_state() {
+        use std::ptr::null;
+        unsafe {
+            let classic = CreateMetaFileW(null()) as usize;
+            let enhanced = CreateEnhMetaFileW(0, null(), null(), null()) as usize;
+            assert_eq!(gdi32::GetObjectType(classic), 4);
+            assert_eq!(gdi32::GetObjectType(enhanced), 12);
+            assert_eq!(StartDocW(enhanced, null()), -1);
+            assert_eq!(gdi32::DeleteMetaFile(gdi32::CloseMetaFile(classic)), TRUE);
+            assert_eq!(gdi32::DeleteEnhMetaFile(gdi32::CloseEnhMetaFile(enhanced)), TRUE);
+        }
+    }
 
     #[test]
     fn unicows_direct_forwarding_matches_canonical_dll_exports() {

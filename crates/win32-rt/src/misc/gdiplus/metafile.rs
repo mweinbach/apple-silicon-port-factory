@@ -9,7 +9,7 @@ use crate::misc::gdi32::guest_buffer;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 
 mod wmf;
-pub(crate) use wmf::validated_wmf_len;
+pub(crate) use wmf::{validated_wmf_len, win_metafile_to_emf};
 
 type Parsed<T> = Result<T, GpStatus>;
 const INVALID_DATA: GpStatus = STATUS_GENERIC_ERROR;
@@ -510,6 +510,11 @@ pub(super) struct Metafile {
     // per image, so a callback can safely enumerate a different clone.
     bytes: Records,
     owned_wmf: Option<usize>,
+    // A wrapper preserves the input HENHMETAFILE exactly, including
+    // ownership. Loaded files, completed recordings and clones create
+    // their own GDI handle lazily on transfer.
+    native_emf: Option<(usize, bool)>,
+    detached: AtomicBool,
     limit_dpi: AtomicU32,
 }
 
@@ -531,6 +536,7 @@ pub(super) fn get(handle: *mut c_void) -> Option<Arc<Metafile>> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(handle as usize))
+        .filter(|m| !m.detached.load(Ordering::Acquire))
         .cloned()
 }
 
@@ -541,7 +547,7 @@ pub(super) fn acquire(handle: *mut c_void) -> Parsed<Arc<Metafile>> {
     let m = images
         .get(&(handle as usize))
         .ok_or(STATUS_INVALID_PARAMETER)?;
-    if m.recorder.is_some() {
+    if m.recorder.is_some() || m.detached.load(Ordering::Acquire) {
         return Err(STATUS_INVALID_PARAMETER);
     }
     if m.busy.swap(true, Ordering::AcqRel) {
@@ -574,6 +580,13 @@ impl Metafile {
         if let Some(recorder) = &self.recorder {
             recording::abandon(recorder);
         }
+        if let Some((hemf, true)) = self.native_emf {
+            if !self.detached.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    crate::misc::gdi32::DeleteEnhMetaFile(hemf);
+                }
+            }
+        }
         if let Some(hmf) = self.owned_wmf {
             unsafe {
                 crate::misc::gdi32::DeleteMetaFile(hmf);
@@ -594,6 +607,8 @@ impl Metafile {
             header,
             bytes,
             owned_wmf: None,
+            native_emf: None,
+            detached: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             palette: Arc::new(Mutex::new(palette::Palette::for_format(
                 PIXEL_FORMAT_24BPP_RGB,
@@ -867,6 +882,137 @@ unsafe fn native_wmf(hmf: usize, placeable: *const c_void, operation: &str) -> P
             None => Records::Wmf(Arc::new(Mutex::new(Classic::Native(data)))),
         },
     ))
+}
+
+fn native_emf(hemf: usize) -> Parsed<Metafile> {
+    if hemf == 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let bytes = crate::misc::gdi32::enhanced_metafile_bits(hemf).ok_or(STATUS_GENERIC_ERROR)?;
+    let (header, bounds) = emf(&bytes)?;
+    Ok(Metafile::ready(
+        header,
+        bounds,
+        FORMAT_EMF,
+        Records::Enhanced(bytes),
+    ))
+}
+
+// The SDK's Metafile::EmfToWmfBits has a UINT byte-count return, despite
+// gdiplusflat.h in Wine declaring the same 32-bit slot as GpStatus.
+// EMF+ Only has no ordinary GDI rendition to convert.
+pub unsafe extern "win64" fn GdipEmfToWmfBits(
+    hemf: usize,
+    size: u32,
+    dst: *mut u8,
+    mode: i32,
+    flags: i32,
+) -> u32 {
+    if !is_initialized() || hemf == 0 {
+        return 0;
+    }
+    let Some(bytes) = crate::misc::gdi32::enhanced_metafile_bits(hemf) else {
+        return 0;
+    };
+    let Ok((header, _)) = emf(&bytes) else {
+        return 0;
+    };
+    if header.kind == 4 {
+        return 0;
+    }
+    crate::misc::gdi32::emf_to_wmf_bits(&bytes, size, dst, mode, flags)
+}
+
+pub unsafe extern "win64" fn GdipGetMetafileHeaderFromEmf(
+    hemf: usize,
+    out: *mut c_void,
+) -> GpStatus {
+    if !is_initialized() {
+        return STATUS_GDIPLUS_NOT_INITIALIZED;
+    }
+    let dst = out.cast::<Header>();
+    if !guest_buffer(dst, 1, true) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    match native_emf(hemf) {
+        Ok(image) => {
+            dst.write_unaligned(image.header);
+            STATUS_OK
+        }
+        Err(e) => e,
+    }
+}
+
+pub unsafe extern "win64" fn GdipCreateMetafileFromEmf(
+    hemf: usize,
+    delete: BOOL,
+    out: *mut *mut c_void,
+) -> GpStatus {
+    if !is_initialized() {
+        return STATUS_GDIPLUS_NOT_INITIALIZED;
+    }
+    if !guest_buffer(out, 1, true) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut image = match native_emf(hemf) {
+        Ok(source) => source,
+        Err(e) => return e,
+    };
+    image.native_emf = Some((hemf, delete != 0));
+    match insert(image) {
+        Ok(key) => {
+            out.write_unaligned(key as *mut c_void);
+            STATUS_OK
+        }
+        Err(e) => e,
+    }
+}
+
+pub unsafe extern "win64" fn GdipGetHemfFromMetafile(
+    handle: *mut c_void,
+    out: *mut usize,
+) -> GpStatus {
+    use crate::misc::gdi32::{create_enhanced_metafile, enhanced_metafile_bits};
+    if !is_initialized() {
+        return STATUS_GDIPLUS_NOT_INITIALIZED;
+    }
+    if !guest_buffer(out, 1, true) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let image = match acquire(handle) {
+        Ok(source) => source,
+        Err(e) => return e,
+    };
+    let result = (|| {
+        let bits = image.enhanced_for("GdipGetHemfFromMetafile")?;
+        let h = if let Some((h, _)) = image.native_emf {
+            if !enhanced_metafile_bits(h).is_some_and(|original| Arc::ptr_eq(&original, &bits)) {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            h
+        } else {
+            let h = create_enhanced_metafile(bits);
+            if h == 0 {
+                return Err(STATUS_GENERIC_ERROR);
+            }
+            h
+        };
+        // GetHENHMETAFILE invalidates the image, leaving disposal legal.
+        // The swap also prevents a shutdown from releasing the same handle.
+        if image.detached.swap(true, Ordering::AcqRel) {
+            if image.native_emf.is_none() {
+                crate::misc::gdi32::DeleteEnhMetaFile(h);
+            }
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        out.write_unaligned(h);
+        Ok(())
+    })();
+    image.busy.store(false, Ordering::Release);
+    match result {
+        Ok(()) => STATUS_OK,
+        Err(e) => e,
+    }
 }
 
 pub unsafe extern "win64" fn GdipCreateMetafileFromWmf(
@@ -1439,6 +1585,91 @@ mod tests {
             assert_eq!(dispose(clone), Some(STATUS_OK));
             assert_eq!(load(b"plain text".to_vec(), dst), STATUS_GENERIC_ERROR);
             assert!(dst.read_unaligned().is_null());
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    fn enhanced_import_transfer_busy_cloning_and_detach() {
+        use crate::misc::gdi32::{DeleteEnhMetaFile, GetEnhMetaFileBits, SetEnhMetaFileBits};
+        unsafe {
+            let input = [1usize, 0, 0];
+            let mut token = 0;
+            assert_eq!(
+                GdiplusStartup(&mut token, input.as_ptr().cast(), null_mut()),
+                STATUS_OK
+            );
+            for plus in [None, Some(0), Some(1)] {
+                let source = enhanced(plus);
+                let gdi = SetEnhMetaFileBits(source.len() as u32, source.as_ptr());
+                assert_ne!(gdi, 0);
+                let mut bytes = [0xaau8; 142];
+                let header = bytes.as_mut_ptr().add(1).cast::<c_void>();
+                assert_eq!(
+                    GdipGetMetafileHeaderFromEmf(0, header),
+                    STATUS_INVALID_PARAMETER
+                );
+                assert_eq!(bytes, [0xaa; 142]);
+                assert_eq!(GdipGetMetafileHeaderFromEmf(gdi, header), STATUS_OK);
+                assert_eq!(
+                    header.cast::<Header>().read_unaligned(),
+                    parse(&source).unwrap()
+                );
+                assert_eq!((bytes[0], bytes[141]), (0xaa, 0xaa));
+                let mut result = [0xccu8; 10];
+                let out = result.as_mut_ptr().add(1).cast::<*mut c_void>();
+                assert_eq!(
+                    GdipCreateMetafileFromEmf(0, 1, out),
+                    STATUS_INVALID_PARAMETER
+                );
+                assert_eq!(result, [0xcc; 10]);
+                assert_eq!(GdipCreateMetafileFromEmf(gdi, 0, out), STATUS_OK);
+                assert_eq!(GdipDisposeImage(out.read_unaligned()), STATUS_OK);
+                assert_eq!(GetEnhMetaFileBits(gdi, 0, null_mut()), source.len() as u32);
+                assert_eq!(GdipCreateMetafileFromEmf(gdi, 1, out), STATUS_OK);
+                let image = out.read_unaligned();
+                let mut cloned = null_mut();
+                assert_eq!(GdipCloneImage(image, &mut cloned), STATUS_OK);
+                let lock = acquire(image).unwrap();
+                assert_eq!(
+                    GdipGetHemfFromMetafile(image, out.cast()),
+                    STATUS_OBJECT_BUSY
+                );
+                assert_eq!(out.read_unaligned(), image);
+                lock.busy.store(false, Ordering::Release);
+                assert_eq!(
+                    GdipGetHemfFromMetafile(image, null_mut()),
+                    STATUS_INVALID_PARAMETER
+                );
+                assert_eq!(GdipGetHemfFromMetafile(image, out.cast()), STATUS_OK);
+                assert_eq!(out.read_unaligned() as usize, gdi);
+                result[1..9].fill(0x55);
+                assert_eq!(
+                    GdipGetHemfFromMetafile(image, out.cast()),
+                    STATUS_INVALID_PARAMETER
+                );
+                assert_eq!(&result[1..9], &[0x55; 8]);
+                assert_eq!((result[0], result[9]), (0xcc, 0xcc));
+                assert_eq!(
+                    GdipGetMetafileHeaderFromMetafile(image, header),
+                    STATUS_INVALID_PARAMETER
+                );
+                assert_eq!(GdipDisposeImage(image), STATUS_OK);
+                assert_eq!(DeleteEnhMetaFile(gdi), 1);
+                let mut second = 0;
+                assert_eq!(GdipGetHemfFromMetafile(cloned, &mut second), STATUS_OK);
+                assert_ne!(second, gdi);
+                assert_eq!(GdipDisposeImage(cloned), STATUS_OK);
+                let mut copy = vec![0; source.len()];
+                assert_eq!(
+                    GetEnhMetaFileBits(second, copy.len() as u32, copy.as_mut_ptr()),
+                    source.len() as u32
+                );
+                assert_eq!(copy, source);
+                assert_eq!(GdipCreateMetafileFromEmf(second, 1, out), STATUS_OK);
+                assert_eq!(GdipDisposeImage(out.read_unaligned()), STATUS_OK);
+                assert_eq!(DeleteEnhMetaFile(second), 0);
+            }
             GdiplusShutdown(token);
         }
     }

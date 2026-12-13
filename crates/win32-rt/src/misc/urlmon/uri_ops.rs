@@ -25,6 +25,31 @@ fn canonical(uri: &ParsedUri) -> &str {
     uri.absolute_uri.as_deref().unwrap_or(&uri.raw_uri)
 }
 
+// The result borrows immutable storage on this IUri until its final Release.
+// In particular this is neither a temporary BSTR nor a new reference.
+pub unsafe extern "win64" fn wine_get_canonicalized_uri(ptr: *mut c_void) -> LPCWSTR {
+    if !ptr.cast::<ComObj<UriInner>>().is_aligned() {
+        return std::ptr::null();
+    }
+    let Some(obj) = ComObj::<UriInner>::from_iface(ptr, uri_vtbl()) else {
+        return std::ptr::null();
+    };
+    obj.inner
+        .canonical_wide
+        .get_or_init(|| {
+            let uri = &obj.inner.parsed;
+            // A relative URI has no AbsoluteUri. Its normalized path, query
+            // and fragment are available in DisplayUri, not in the raw input.
+            let text = uri
+                .absolute_uri
+                .as_ref()
+                .or(uri.display_uri.as_ref())
+                .unwrap_or(&uri.raw_uri);
+            strings::to_wide_z(text)
+        })
+        .as_ptr()
+}
+
 fn canonicalize(uri: &ParsedUri, flags: u32) -> String {
     let mut source = canonical(uri).to_owned();
     if uri.has_authority && flags & URL_DONT_SIMPLIFY == 0 {
@@ -359,6 +384,37 @@ mod tests {
             S_OK
         );
         OwnedComPtr(result)
+    }
+
+    #[test]
+    fn private_canonical_storage_borrows_native_uri_lifetime() {
+        unsafe {
+            assert_eq!(
+                crate::lookup("iertutil.dll", "wine_get_canonicalized_uri"),
+                Some(wine_get_canonicalized_uri as *const ())
+            );
+            assert!(wine_get_canonicalized_uri(null_mut()).is_null());
+            let mut foreign = [0usize; 2];
+            assert!(wine_get_canonicalized_uri(foreign.as_mut_ptr().cast()).is_null());
+            assert!(
+                wine_get_canonicalized_uri(foreign.as_mut_ptr().cast::<u8>().add(1).cast())
+                    .is_null()
+            );
+            let absolute = uri("HTTPS://Site.Invalid:443/one/../a b?x=42#f", 0);
+            let relative = uri("one/../a b#f", URI_CREATE_ALLOW_RELATIVE);
+            let borrowed = wine_get_canonicalized_uri(absolute.0);
+            assert!(!borrowed.is_null());
+            assert_eq!(
+                strings::from_wide(borrowed),
+                "https://site.invalid/a%20b?x=42#f"
+            );
+            assert_eq!(
+                strings::from_wide(wine_get_canonicalized_uri(relative.0)),
+                "a%20b#f"
+            );
+            assert_eq!(wine_get_canonicalized_uri(absolute.0), borrowed);
+            assert_eq!(ComObj::<UriInner>::ref_count(absolute.0.cast()), 1);
+        }
     }
 
     #[test]

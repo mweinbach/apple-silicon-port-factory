@@ -106,13 +106,18 @@ fn logical_names(mut registered: Vec<String>, machine: bool) -> Vec<String> {
     registered
 }
 
-fn names(location: u32) -> Result<Vec<String>, u32> {
+pub(super) fn names(location: u32) -> Result<Vec<String>, u32> {
     let machine = match location {
         CURRENT_USER => false,
         LOCAL_MACHINE => true,
         _ => return Err(err::ERROR_FILE_NOT_FOUND),
     };
-    let registered = crate::advapi32::system_certificate_store_names(machine)?;
+    let mut registered = crate::advapi32::system_certificate_store_names(machine)?;
+    for name in super::store::named::names(location) {
+        if !registered.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+            registered.push(name);
+        }
+    }
     Ok(logical_names(registered, machine))
 }
 
@@ -187,7 +192,7 @@ struct PhysicalInfo {
 
 const _: () = assert!(size_of::<PhysicalInfo>() == 48);
 
-unsafe fn read_name(input: *const c_void) -> Result<String, u32> {
+pub(super) unsafe fn read_name(input: *const c_void) -> Result<String, u32> {
     let units = input.cast::<u16>();
     let mut name = Vec::new();
     let mut checked_through = 0;
@@ -272,6 +277,10 @@ pub(super) unsafe fn physical(
     };
     if let Err(code) = has_default(&system, location) {
         return crypt_error(code);
+    }
+
+    if let Some(result) = super::store::named::enumerate(&system, input, location, argument, callback) {
+        return result;
     }
 
     // Microsoft wincrypt.h documents one implicit SystemRegistry provider

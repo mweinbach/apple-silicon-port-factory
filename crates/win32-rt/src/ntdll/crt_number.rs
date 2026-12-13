@@ -163,6 +163,10 @@ pub unsafe extern "win64" fn wcstol(s: *const u16, end: *mut *const u16, base: i
     parse(s, end, base, i32::MAX as u64, true) as i32
 }
 
+pub unsafe extern "win64" fn wcstoul(s: *const u16, end: *mut *const u16, base: i32) -> u32 {
+    parse(s, end, base, u32::MAX as u64, false) as u32
+}
+
 pub unsafe extern "win64" fn _wcstoi64(s: *const u16, end: *mut *const u16, base: i32) -> i64 {
     parse(s, end, base, i64::MAX as u64, true) as i64
 }
@@ -423,6 +427,9 @@ mod tests {
             {
                 s.add(i).write_unaligned(unit);
             }
+            assert_eq!(wcstoul(s, end, 0), 0u32.wrapping_sub(0x9f9));
+            assert_eq!(end.read_unaligned(), s.add(7).cast_const());
+            assert_eq!(wcstoul(wide("-4294967296!").as_ptr(), null_mut(), 10), 1);
             assert_eq!(wcstol(s, end, 0), -0x9f9);
             assert_eq!(end.read_unaligned(), s.add(7).cast_const());
             assert_eq!(_wcstoi64(s, end, 16), -0x9f9);

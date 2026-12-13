@@ -459,8 +459,7 @@ pub fn replace_env(mut vars: Vec<(String, String)>) {
     vars.sort_by_cached_key(|(k, _)| env_name_key(k));
     vars.dedup_by(|a, b| env_name_eq(&a.0, &b.0));
     *INITIAL_ENV.lock().unwrap() = vars.clone();
-    *ENV.lock().unwrap() = vars;
-    ENV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    assert!(publish_environment(vars), "could not initialize guest environment");
     ENV_INIT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::ucrt::runtime::init_environment_exports();
 }
@@ -825,7 +824,14 @@ pub fn split_cmdline(s: &str) -> Vec<String> {
 // Environment (Windows semantics: case-insensitive names, sorted block)
 // ---------------------------------------------------------------------------
 
-static ENV: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+// The loader and native RTL APIs share one process-heap allocation. The
+// startup snapshot used by the CRT has an independent lifetime.
+struct Environment {
+    vars: Vec<(String, String)>,
+    block: usize,
+}
+
+static ENV: Mutex<Environment> = Mutex::new(Environment { vars: Vec::new(), block: 0 });
 static INITIAL_ENV: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// Initialize the Windows environment. We do NOT pass the host environment
@@ -869,8 +875,7 @@ pub fn init_env(extra: &[(String, String)]) {
     vars.sort_by_cached_key(|(k, _)| env_name_key(k));
     vars.dedup_by(|a, b| env_name_eq(&a.0, &b.0));
     *INITIAL_ENV.lock().unwrap() = vars.clone();
-    *ENV.lock().unwrap() = vars;
-    ENV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    assert!(publish_environment(vars), "could not initialize guest environment");
     ENV_INIT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::ucrt::runtime::init_environment_exports();
 }
@@ -891,28 +896,151 @@ fn env_name_eq(left: &str, right: &str) -> bool {
 }
 
 pub fn get_env(name: &str) -> Option<String> {
-    ENV.lock().unwrap().iter().find(|(k, _)| env_name_eq(k, name)).map(|(_, v)| v.clone())
+    ENV.lock().unwrap().vars.iter().find(|(k, _)| env_name_eq(k, name)).map(|(_, v)| v.clone())
+}
+
+fn block_units(vars: &[(String, String)]) -> Vec<u16> {
+    let mut units = Vec::new();
+    for (name, value) in vars {
+        units.extend(name.encode_utf16());
+        units.push(b'=' as u16);
+        units.extend(value.encode_utf16());
+        units.push(0);
+    }
+    units.push(0);
+    if units.len() == 1 {
+        units.push(0);
+    }
+    units
+}
+
+fn allocate_environment(units: &[u16]) -> Option<usize> {
+    unsafe {
+        let ptr = crate::heap::alloc(std::mem::size_of_val(units), false).cast::<u16>();
+        if ptr.is_null() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+        Some(ptr as usize)
+    }
+}
+
+/// Return the live Windows heap block for the loader's process parameters.
+/// The process retains ownership until RtlSetCurrentEnvironment detaches it.
+pub fn peb_environment() -> Option<*mut u16> {
+    let mut current = ENV.lock().unwrap();
+    if current.block == 0 {
+        current.block = allocate_environment(&block_units(&current.vars))?;
+    }
+    Some(current.block as *mut u16)
+}
+
+// Always take the guest PEB lock before ENV. Guest code can hold the
+// recursive PEB lock while reading ProcessParameters or calling back in.
+struct PebLock;
+impl PebLock {
+    fn acquire() -> Self {
+        unsafe { crate::ntdll::RtlAcquirePebLock() };
+        Self
+    }
+}
+impl Drop for PebLock {
+    fn drop(&mut self) {
+        unsafe { crate::ntdll::RtlReleasePebLock() };
+    }
+}
+
+impl Environment {
+    fn publish(&mut self, vars: Vec<(String, String)>, block: usize, capacity: usize) {
+        if block != 0 {
+            unsafe { crate::teb::update_environment(block, capacity); }
+        }
+        self.block = block;
+        self.vars = vars;
+        ENV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    fn replace(&mut self, vars: Vec<(String, String)>) -> bool {
+        if self.block == 0 {
+            self.publish(vars, 0, 0);
+            return true;
+        }
+        let units = block_units(&vars);
+        let bytes = units.len() * 2;
+        let old = self.block as *mut u16;
+        unsafe {
+            let Some(capacity) = crate::heap::size_in(crate::heap::process_heap(), 0, old.cast()) else {
+                return false;
+            };
+            if bytes <= capacity {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), old, units.len());
+                self.publish(vars, old as usize, capacity);
+            } else {
+                let Some(new) = allocate_environment(&units) else { return false };
+                self.publish(vars, new, bytes);
+                crate::heap::free(old.cast());
+            }
+        }
+        true
+    }
+}
+
+fn publish_environment(vars: Vec<(String, String)>) -> bool {
+    let _lock = PebLock::acquire();
+    ENV.lock().unwrap().replace(vars)
 }
 
 pub fn set_env(name: &str, value: Option<&str>) {
-    let mut e = ENV.lock().unwrap();
-    e.retain(|(k, _)| !env_name_eq(k, name));
-    if let Some(v) = value {
-        e.push((name.to_string(), v.to_string()));
-        e.sort_by_cached_key(|(k, _)| env_name_key(k));
+    if !try_set_env(name, value) {
+        log::error!("Could not update the guest environment");
     }
-    ENV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn try_set_env(name: &str, value: Option<&str>) -> bool {
+    let _lock = PebLock::acquire();
+    let mut current = ENV.lock().unwrap();
+    let mut vars = current.vars.clone();
+    vars.retain(|(k, _)| !env_name_eq(k, name));
+    if let Some(v) = value {
+        vars.push((name.to_string(), v.to_string()));
+        vars.sort_by_cached_key(|(k, _)| env_name_key(k));
+    }
+    current.replace(vars)
 }
 
 /// Atomically replace the current guest block without changing the startup
 /// environment captured by the CRT. The last value of a repeated name wins.
-pub(crate) fn set_current_env(mut vars: Vec<(String, String)>) {
+pub(crate) fn set_current_env(mut vars: Vec<(String, String)>) -> bool {
     vars.reverse();
     vars.sort_by_cached_key(|(name, _)| env_name_key(name));
     vars.dedup_by(|a, b| env_name_eq(&a.0, &b.0));
+    publish_environment(vars)
+}
+
+pub(crate) unsafe fn swap_environment(
+    new: *mut u16, capacity: usize, vars: Vec<(String, String)>, out: *mut *mut u16,
+) -> bool {
+    let _lock = PebLock::acquire();
     let mut current = ENV.lock().unwrap();
-    *current = vars;
-    ENV_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    let mut previous = current.block;
+    if !out.is_null() && previous == 0 {
+        let Some(ptr) = allocate_environment(&block_units(&current.vars)) else { return false };
+        previous = ptr;
+    }
+    current.publish(vars, new as usize, capacity);
+    if !out.is_null() {
+        out.write_unaligned(previous as *mut u16);
+    } else if previous != 0 && previous != current.block {
+        crate::heap::free(previous as *mut _);
+    }
+    true
+}
+
+pub(crate) unsafe fn destroy_environment(block: *mut u16) -> bool {
+    let _lock = PebLock::acquire();
+    let current = ENV.lock().unwrap();
+    (block.is_null() || current.block != block as usize)
+        && crate::heap::free_in(crate::heap::process_heap(), 0, block.cast())
 }
 
 pub static ENV_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -921,7 +1049,7 @@ pub static ENV_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 pub static ENV_INIT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn env_vars() -> Vec<(String, String)> {
-    ENV.lock().unwrap().clone()
+    ENV.lock().unwrap().vars.clone()
 }
 
 pub fn initial_env_vars() -> Vec<(String, String)> {
@@ -933,16 +1061,7 @@ pub fn env_init_gen() -> u32 {
 }
 
 pub(crate) fn environment_units() -> Vec<u16> {
-    let mut v: Vec<u16> = Vec::new();
-    for (k, val) in env_vars() {
-        v.extend(format!("{k}={val}").encode_utf16());
-        v.push(0);
-    }
-    v.push(0);
-    if v.len() == 1 {
-        v.push(0);
-    }
-    v
+    block_units(&ENV.lock().unwrap().vars)
 }
 
 /// Build a fresh double-NUL-terminated UTF-16 environment block (caller frees with libc::free).
@@ -1221,6 +1340,17 @@ fn report_exit_code_to_parent(code: u32) {
     unsafe {
         let _ = libc::close(fd);
     }
+}
+
+/// End a guest fail-fast path without running guest callbacks, exit hooks
+/// or buffered I/O. Retain the full Windows status for the parent runner.
+pub(crate) fn fail_fast_exit(code: u32) -> ! {
+    if crate::shadow::in_child() {
+        unsafe { libc::_exit(code as i32) }
+    }
+    record_exit_code(code);
+    report_exit_code_to_parent(code);
+    unsafe { libc::_exit(posix_exit_code(code)) }
 }
 
 /// Terminate the process with a Windows exit code.

@@ -21,22 +21,100 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 pub(crate) mod interface;
 pub use interface::{
     CoDisconnectObject, CoGetInterfaceAndReleaseStream, CoGetMarshalSizeMax, CoGetStandardMarshal,
-    CoMarshalInterThreadInterfaceInStream, CoMarshalInterface, CoReleaseMarshalData,
+    CoGetStdMarshalEx, CoMarshalInterThreadInterfaceInStream, CoMarshalInterface, CoReleaseMarshalData,
     CoUnmarshalInterface, InternalCoStdMarshalObject, WdtpInterfacePointer_UserFree,
     WdtpInterfacePointer_UserMarshal, WdtpInterfacePointer_UserSize,
     WdtpInterfacePointer_UserUnmarshal,
 };
 // @exports CoDisconnectObject CoGetInterfaceAndReleaseStream CoGetMarshalSizeMax CoGetStandardMarshal
-// @exports CoMarshalInterThreadInterfaceInStream CoMarshalInterface CoReleaseMarshalData
+// @exports CoGetStdMarshalEx CoMarshalInterThreadInterfaceInStream CoMarshalInterface CoReleaseMarshalData
 // @exports CoUnmarshalInterface InternalCoStdMarshalObject WdtpInterfacePointer_UserFree
 // @exports WdtpInterfacePointer_UserMarshal WdtpInterfacePointer_UserSize
 // @exports WdtpInterfacePointer_UserUnmarshal
 
+// This Win64 release helper has no packet argument. The two Windows
+// exports share one entry point and take the transferred IUnknown.
+pub use interface::WdtpInterfacePointer_UserFree as WdtpInterfacePointer_UserFree64;
+// @exports WdtpInterfacePointer_UserFree64
+
+mod proxy;
+pub use proxy::*;
+// @exports ObjectStublessClient3 ObjectStublessClient4 ObjectStublessClient5
+// @exports ObjectStublessClient6 ObjectStublessClient7 ObjectStublessClient8
+// @exports ObjectStublessClient9 ObjectStublessClient10 ObjectStublessClient11
+// @exports ObjectStublessClient12 ObjectStublessClient13 ObjectStublessClient14
+// @exports ObjectStublessClient15 ObjectStublessClient16 ObjectStublessClient17
+// @exports ObjectStublessClient18 ObjectStublessClient19 ObjectStublessClient20
+// @exports ObjectStublessClient21 ObjectStublessClient22 ObjectStublessClient23
+// @exports ObjectStublessClient24 ObjectStublessClient25 ObjectStublessClient26
+// @exports ObjectStublessClient27 ObjectStublessClient28 ObjectStublessClient29
+// @exports ObjectStublessClient30 ObjectStublessClient31 ObjectStublessClient32
+// @exports NdrProxyForwardingFunction3 NdrProxyForwardingFunction4 NdrProxyForwardingFunction5
+// @exports NdrProxyForwardingFunction6 NdrProxyForwardingFunction7 NdrProxyForwardingFunction8
+// @exports NdrProxyForwardingFunction9 NdrProxyForwardingFunction10 NdrProxyForwardingFunction11
+// @exports NdrProxyForwardingFunction12 NdrProxyForwardingFunction13 NdrProxyForwardingFunction14
+// @exports NdrProxyForwardingFunction15 NdrProxyForwardingFunction16 NdrProxyForwardingFunction17
+// @exports NdrProxyForwardingFunction18 NdrProxyForwardingFunction19 NdrProxyForwardingFunction20
+// @exports NdrProxyForwardingFunction21 NdrProxyForwardingFunction22 NdrProxyForwardingFunction23
+// @exports NdrProxyForwardingFunction24 NdrProxyForwardingFunction25 NdrProxyForwardingFunction26
+// @exports NdrProxyForwardingFunction27 NdrProxyForwardingFunction28 NdrProxyForwardingFunction29
+// @exports NdrProxyForwardingFunction30 NdrProxyForwardingFunction31 NdrProxyForwardingFunction32
+
+pub(super) mod activation;
+pub use activation::{
+    CoRegisterActivationFilter, CoRegisterChannelHook, CoRegisterSurrogate, CoRegisterSurrogateEx,
+    DllDebugObjectRPCHook,
+};
+// @exports CoRegisterActivationFilter CoRegisterChannelHook CoRegisterSurrogate
+// @exports CoRegisterSurrogateEx DllDebugObjectRPCHook
+
+pub(super) mod ole_tls;
+pub use ole_tls::{CleanupTlsOleState, InternalTlsAllocData};
+// @exports CleanupTlsOleState InternalTlsAllocData
+
+pub(super) mod registration;
+pub use registration::RoGetActivatableClassRegistration;
+// @exports RoGetActivatableClassRegistration
+
+pub(super) mod runtime;
+pub use runtime::{
+    CoDecodeProxy, CoDisconnectContext, CoGetActivationState, CoGetCallState, CoGetCallerTID,
+    CoInitializeWOW, CoInvalidateRemoteMachineBindings, CoQueryAuthenticationServices,
+    CoIsHandlerConnected, CoIsOle1Class, DllGetActivationFactory, RoFailFastWithErrorContext,
+    RoFailFastWithErrorContextInternal2, RoGetServerActivatableClasses,
+};
+// @exports CoDecodeProxy CoGetActivationState CoGetCallState CoGetCallerTID CoInitializeWOW
+// @exports CoDisconnectContext CoInvalidateRemoteMachineBindings CoQueryAuthenticationServices
+// @exports CoIsHandlerConnected CoIsOle1Class DllGetActivationFactory RoFailFastWithErrorContext
+// @exports RoFailFastWithErrorContextInternal2 RoGetServerActivatableClasses
+
+mod irot;
+pub use irot::{
+    InternalIrotEnumRunning, InternalIrotGetObject, InternalIrotGetTimeOfLastChange,
+    InternalIrotIsRunning, InternalIrotNoteChangeTime, InternalIrotRegister, InternalIrotRevoke,
+};
+// @exports InternalIrotEnumRunning InternalIrotGetObject InternalIrotGetTimeOfLastChange
+// @exports InternalIrotIsRunning InternalIrotNoteChangeTime InternalIrotRegister InternalIrotRevoke
+
+mod error;
+pub use error::{
+    IsErrorPropagationEnabled, RoCaptureErrorContext, RoGetMatchingRestrictedErrorInfo,
+    RoInspectCapturedStackBackTrace, RoInspectThreadErrorInfo, RoReportFailedDelegate,
+    RoResolveRestrictedErrorInfoReference,
+};
+// @exports IsErrorPropagationEnabled RoCaptureErrorContext RoGetMatchingRestrictedErrorInfo
+// @exports RoInspectCapturedStackBackTrace RoInspectThreadErrorInfo RoReportFailedDelegate
+// @exports RoResolveRestrictedErrorInfoReference
+
+pub(super) mod cancel;
+pub use cancel::{CoCancelCall, CoGetCancelObject, CoSetCancelObject, CoTestCancel};
+// @exports CoCancelCall CoGetCancelObject CoSetCancelObject CoTestCancel
+
 mod wait;
 pub use wait::{
-    CoRegisterMessageFilter, CoWaitForMultipleHandles,
+    CoRegisterMessageFilter, CoWaitForMultipleHandles, CoWaitForMultipleObjects,
 };
-// @exports CoRegisterMessageFilter CoWaitForMultipleHandles
+// @exports CoRegisterMessageFilter CoWaitForMultipleHandles CoWaitForMultipleObjects
 
 pub(in crate::misc) mod instance;
 pub use instance::{
@@ -210,6 +288,38 @@ unsafe fn read_hstring_units(h: usize) -> Vec<u16> {
         out.push(std::ptr::read_unaligned(hdr.str_ptr.add(i)));
     }
     out
+}
+
+/// Validate an HSTRING supplied as a collection key or returned by an
+/// external property value before copying it or releasing the caller's ref.
+pub(super) unsafe fn checked_hstring(handle: usize) -> Result<String, HRESULT> {
+    checked_header(handle)?;
+    String::from_utf16(&read_hstring_units(handle)).map_err(|_| E_INVALIDARG)
+}
+
+unsafe fn checked_header(handle: usize) -> Result<Option<HstringHeader>, HRESULT> {
+    use super::oleaut32::marshal::check;
+    if handle == 0 {
+        return Ok(None);
+    }
+    let raw = handle as *const u8;
+    check(raw, size_of::<HstringHeader>(), false).map_err(|_| E_POINTER)?;
+    let h = read_hstring_header(handle);
+    if h.padding1 != HSTRING_MAGIC || h.flags & !HSTRING_REFERENCE_FLAG != 0 {
+        return Err(E_INVALIDARG);
+    }
+    let bytes = (h.length as usize + 1) * 2;
+    if h.flags == 0
+        && (h.str_ptr.cast::<u8>() != raw.wrapping_add(HSTRING_BUF_OFFSET)
+            || crate::heap::size(handle as *mut c_void).is_none_or(|n| n < HSTRING_BUF_OFFSET + bytes))
+    {
+        return Err(E_INVALIDARG);
+    }
+    check(h.str_ptr.cast(), bytes, false).map_err(|_| E_POINTER)?;
+    if h.str_ptr.add(h.length as usize).read_unaligned() != 0 {
+        return Err(E_INVALIDARG);
+    }
+    Ok(Some(h))
 }
 
 /// Convert a `combase` `HSTRING` into a Rust `String`.
@@ -1089,6 +1199,22 @@ pub unsafe extern "win64" fn CoGetContextToken(token: *mut usize) -> HRESULT {
     S_OK
 }
 
+// Query the active apartment's token without creating a new identity. The
+// QI path owns the reference returned to the caller, the token is borrowed.
+pub unsafe extern "win64" fn CoGetObjectContext(
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() || crate::kernel32::memory::inaccessible(out as usize, 8, true).is_some() {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    let Some(token) = current_context_token() else {
+        return CO_E_NOTINITIALIZED;
+    };
+    obj_context_qi(token as *mut ContextObj, iid, out)
+}
+
 // Microsoft Learn CoGetDefaultContext (combaseapi.h) excludes APTTYPE_STA.
 // An apartment's default context has no COM+ configuration services.
 pub unsafe extern "win64" fn CoGetDefaultContext(
@@ -1263,18 +1389,8 @@ pub unsafe extern "win64" fn RoGetActivationFactory(
         return hr;
     }
 
-    // 3. Delegate to `ole32::RoGetActivationFactory` (which owns `WINRT_FACTORIES`,
-    //    `Windows.Foundation.PropertyValue`, `Windows.Foundation.Uri`), converting the
-    //    `combase` HSTRING to a temporary `ole32` HSTRING.
-    let units: Vec<u16> = class_name.encode_utf16().collect();
-    let mut ole_hstr: usize = 0;
-    let chr = ole32::WindowsCreateString(units.as_ptr(), units.len() as u32, &mut ole_hstr);
-    if chr < 0 {
-        return chr;
-    }
-    let hr = ole32::RoGetActivationFactory(ole_hstr, iid, factory);
-    let _ = ole32::WindowsDeleteString(ole_hstr);
-    hr
+    // Both activation surfaces share the same counted HSTRING.
+    ole32::RoGetActivationFactory(activatable_class_id, iid, factory)
 }
 
 pub unsafe extern "win64" fn RoActivateInstance(
@@ -1337,6 +1453,7 @@ struct RestrictedErrorData {
     restricted_description: Vec<u16>,
     capability_sid: Vec<u16>,
     reference: Vec<u16>,
+    frames: OnceLock<Box<[u64]>>,
     lang_exception: *mut c_void,
 }
 
@@ -1356,6 +1473,7 @@ struct RestrictedErrorObj {
     vtbl_rei: *const usize,
     vtbl_lei: *const usize,
     refs: AtomicU32,
+    trace: error::Trace,
     data: RestrictedErrorData,
 }
 
@@ -1399,13 +1517,7 @@ unsafe extern "win64" fn rei_add_ref(this: *mut RestrictedErrorObj) -> u32 {
 }
 
 unsafe extern "win64" fn rei_release(this: *mut RestrictedErrorObj) -> u32 {
-    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        drop(Box::from_raw(this));
-        0
-    } else {
-        prev - 1
-    }
+    error::release(this)
 }
 
 unsafe extern "win64" fn rei_get_error_details(
@@ -1522,15 +1634,21 @@ unsafe fn create_restricted_error_info(
         vtbl_rei: rei_vtbl(),
         vtbl_lei: lei_vtbl(),
         refs: AtomicU32::new(1),
+        trace: error::Trace::new(),
         data: RestrictedErrorData {
             error,
             description: desc,
             restricted_description: message,
             capability_sid: Vec::new(),
-            reference: Vec::new(),
+            reference: error::reference(),
+            frames: OnceLock::new(),
             lang_exception: language_exception,
         },
     }));
+    if !error::register(obj) {
+        drop(Box::from_raw(obj));
+        return std::ptr::null_mut();
+    }
     obj as *mut c_void
 }
 
@@ -1545,8 +1663,14 @@ unsafe fn originate_error_inner(
     let flags = RO_ERROR_FLAGS.load(Ordering::Acquire);
     if (flags & RO_ERROR_REPORTING_SUPPRESSSETERRORINFO) == 0 {
         let info = create_restricted_error_info(error, message, language_exception);
-        let _ = SetRestrictedErrorInfo(info);
+        if info.is_null() {
+            return FALSE;
+        }
+        let result = SetRestrictedErrorInfo(info);
         com_call_release(info);
+        if result < 0 {
+            return FALSE;
+        }
     }
     TRUE
 }
@@ -1642,10 +1766,7 @@ pub unsafe extern "win64" fn RoSetErrorReportingFlags(flags: u32) -> HRESULT {
 }
 
 pub unsafe extern "win64" fn RoReportUnhandledError(info: *mut c_void) -> HRESULT {
-    if !info.is_null() {
-        log::warn!(target: "com", "RoReportUnhandledError({info:p})");
-    }
-    S_OK
+    error::report(info)
 }
 
 pub unsafe extern "win64" fn SetRestrictedErrorInfo(info: *mut c_void) -> HRESULT {
@@ -1660,6 +1781,13 @@ pub unsafe extern "win64" fn SetRestrictedErrorInfo(info: *mut c_void) -> HRESUL
     }) else {
         return S_OK;
     };
+    if error::current_system_object() != 0 {
+        let mut tls = std::ptr::null_mut();
+        // The independent OLE TLS view is optional for ordinary error info.
+        let _ = InternalTlsAllocData(&mut tls);
+    } else {
+        ole_tls::refresh();
+    }
     if !old.is_null() {
         com_call_release(old);
     }
@@ -1673,6 +1801,7 @@ pub unsafe extern "win64" fn GetRestrictedErrorInfo(info: *mut *mut c_void) -> H
     let cur = THREAD_RESTRICTED_ERROR_INFO
         .try_with(|slot| slot.0.replace(std::ptr::null_mut()))
         .unwrap_or(std::ptr::null_mut());
+    ole_tls::refresh();
     std::ptr::write_unaligned(info, cur);
     if cur.is_null() { S_FALSE } else { S_OK }
 }
@@ -2375,7 +2504,9 @@ thread_local! {
 }
 
 pub unsafe extern "win64" fn CoGetCurrentProcess() -> u32 {
-    COM_THREAD_ID.with(|id| *id)
+    let sequence = COM_THREAD_ID.with(|id| *id);
+    ole_tls::record_sequence(sequence);
+    sequence
 }
 
 pub unsafe extern "win64" fn CoAddRefServerProcess() -> u32 {
@@ -2390,22 +2521,36 @@ pub unsafe extern "win64" fn CoReleaseServerProcess() -> u32 {
     refs
 }
 
-pub unsafe extern "win64" fn CoEnableCallCancellation(_reserved: *mut c_void) -> HRESULT {
+pub unsafe extern "win64" fn CoEnableCallCancellation(reserved: *mut c_void) -> HRESULT {
+    if !reserved.is_null() {
+        return E_INVALIDARG;
+    }
+    if ole32::thread_state_closing() {
+        return CO_E_NOTINITIALIZED;
+    }
     CALL_CANCEL_DEPTH.with(|depth| {
         let Some(next) = depth.get().checked_add(1) else {
             return E_UNEXPECTED;
         };
         depth.set(next);
+        ole_tls::refresh();
         S_OK
     })
 }
 
-pub unsafe extern "win64" fn CoDisableCallCancellation(_reserved: *mut c_void) -> HRESULT {
+pub unsafe extern "win64" fn CoDisableCallCancellation(reserved: *mut c_void) -> HRESULT {
+    if !reserved.is_null() {
+        return E_INVALIDARG;
+    }
+    if ole32::thread_state_closing() {
+        return CO_E_NOTINITIALIZED;
+    }
     CALL_CANCEL_DEPTH.with(|depth| {
         let Some(next) = depth.get().checked_sub(1) else {
             return CO_E_CANCEL_DISABLED;
         };
         depth.set(next);
+        ole_tls::refresh();
         S_OK
     })
 }
@@ -2420,6 +2565,7 @@ pub unsafe extern "win64" fn CoSwitchCallContext(
         return E_POINTER;
     }
     let old = CALL_CONTEXT.with(|state| state.replace(context));
+    ole_tls::refresh();
     previous.write_unaligned(old);
     S_OK
 }
@@ -2845,23 +2991,17 @@ local_handle!(HMENU_UserSize, HMENU_UserMarshal, HMENU_UserUnmarshal, HMENU_User
 // @exports HWND_UserSize HWND_UserMarshal HWND_UserUnmarshal HWND_UserFree
 local_handle!(HWND_UserSize, HWND_UserMarshal, HWND_UserUnmarshal, HWND_UserFree);
 
+mod hstring_wire;
+
 pub unsafe extern "win64" fn HSTRING_UserSize(
     flags: *const u32,
     start: u32,
     value: *const usize,
 ) -> u32 {
-    if flags.is_null() || value.is_null() {
-        marshal_error!(HSTRING_UserSize, RPC_X_BAD_STUB_DATA, start);
+    match hstring_wire::size(flags, start, value) {
+        Ok(result) => result,
+        Err(code) => marshal_error!(HSTRING_UserSize, code, start),
     }
-    let bytes = if flags.read_unaligned() as u16 == MSHCTX_INPROC {
-        Some(16)
-    } else {
-        WindowsGetStringLen(value.read_unaligned()).checked_mul(2).and_then(|n| n.checked_add(8))
-    };
-    let Some(end) = bytes.and_then(|n| wire_size(start, 8, n)) else {
-        marshal_error!(HSTRING_UserSize, RPC_S_INVALID_BOUND, start);
-    };
-    end
 }
 
 pub unsafe extern "win64" fn HSTRING_UserMarshal(
@@ -2869,39 +3009,9 @@ pub unsafe extern "win64" fn HSTRING_UserMarshal(
     buffer: *mut u8,
     value: *const usize,
 ) -> *mut u8 {
-    if flags.is_null() || buffer.is_null() || value.is_null() {
-        marshal_error!(HSTRING_UserMarshal, RPC_X_BAD_STUB_DATA, buffer);
-    }
-    let context = flags.read_unaligned() as u16;
-    if context == MSHCTX_DIFFERENTMACHINE {
-        marshal_error!(HSTRING_UserMarshal, RPC_S_INVALID_TAG, buffer);
-    }
-    let wire = wire_align(buffer, 8);
-    let source = value.read_unaligned();
-    if context == MSHCTX_INPROC {
-        if !wire_range(wire, 16, true) {
-            marshal_error!(HSTRING_UserMarshal, RPC_X_BAD_STUB_DATA, buffer);
-        }
-        let mut duplicate = 0;
-        if WindowsDuplicateString(source, &mut duplicate) < 0 {
-            marshal_error!(HSTRING_UserMarshal, RPC_S_OUT_OF_MEMORY, buffer);
-        }
-        wire.cast::<u32>().write_unaligned(WDT_INPROC64_CALL);
-        wire.add(8).cast::<usize>().write_unaligned(duplicate);
-        wire.add(16)
-    } else {
-        let mut len = 0;
-        let text = WindowsGetStringRawBuffer(source, &mut len);
-        let Some(bytes) = len.checked_mul(2) else {
-            marshal_error!(HSTRING_UserMarshal, RPC_S_INVALID_BOUND, buffer);
-        };
-        if !wire_range(wire, 8 + bytes as usize, true) {
-            marshal_error!(HSTRING_UserMarshal, RPC_S_INVALID_BOUND, buffer);
-        }
-        wire.cast::<u32>().write_unaligned(WDT_INPROC64_CALL);
-        wire.add(4).cast::<u32>().write_unaligned(bytes);
-        std::ptr::copy(text.cast::<u8>(), wire.add(8), bytes as usize);
-        wire.add(8 + bytes as usize)
+    match hstring_wire::marshal(flags, buffer, value) {
+        Ok(result) => result,
+        Err(code) => marshal_error!(HSTRING_UserMarshal, code, buffer),
     }
 }
 
@@ -2910,37 +3020,62 @@ pub unsafe extern "win64" fn HSTRING_UserUnmarshal(
     buffer: *mut u8,
     value: *mut usize,
 ) -> *mut u8 {
-    let wire = wire_align(buffer, 8);
-    // Native HSTRING dispatch uses the caller's flags, regardless of the
-    // context value in the wire header (Wine dlls/combase/tests/string.c).
-    if flags.is_null() || value.is_null() || buffer.is_null() {
-        marshal_error!(HSTRING_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
-    }
-    if flags.read_unaligned() as u16 == MSHCTX_INPROC {
-        if !wire_range(wire, 16, false) {
-            marshal_error!(HSTRING_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
-        }
-        value.write_unaligned(wire.add(8).cast::<usize>().read_unaligned());
-        wire.add(16)
-    } else {
-        if !wire_range(wire, 8, false) {
-            marshal_error!(HSTRING_UserUnmarshal, RPC_X_BAD_STUB_DATA, buffer);
-        }
-        let bytes = wire.add(4).cast::<u32>().read_unaligned();
-        if bytes & 1 != 0 || !wire_range(wire, 8 + bytes as usize, false) {
-            marshal_error!(HSTRING_UserUnmarshal, RPC_S_INVALID_BOUND, buffer);
-        }
-        if WindowsCreateString(wire.add(8).cast(), bytes / 2, value) < 0 {
-            marshal_error!(HSTRING_UserUnmarshal, RPC_S_OUT_OF_MEMORY, buffer);
-        }
-        wire.add(8 + bytes as usize)
+    match hstring_wire::unmarshal(flags, buffer, value) {
+        Ok(result) => result,
+        Err(code) => marshal_error!(HSTRING_UserUnmarshal, code, buffer),
     }
 }
 
-pub unsafe extern "win64" fn HSTRING_UserFree(flags: *const u32, value: *mut usize) {
-    // Only the in-process form carries a duplicate held by the wire itself.
-    if !flags.is_null() && !value.is_null() && flags.read_unaligned() as u16 == MSHCTX_INPROC {
-        WindowsDeleteString(value.read_unaligned());
+pub unsafe extern "win64" fn HSTRING_UserFree(
+    flags: *const u32,
+    value: *mut usize,
+) {
+    match hstring_wire::free(flags, value) {
+        Ok(result) => result,
+        Err(code) => marshal_error!(HSTRING_UserFree, code, ()),
+    }
+}
+
+pub unsafe extern "win64" fn HSTRING_UserSize64(
+    flags: *const u32,
+    start: u32,
+    value: *const usize,
+) -> u32 {
+    match hstring_wire::size(flags, start, value) {
+        Ok(result) => result,
+        Err(code) => marshal_error!(HSTRING_UserSize64, code, start),
+    }
+}
+
+pub unsafe extern "win64" fn HSTRING_UserMarshal64(
+    flags: *const u32,
+    buffer: *mut u8,
+    value: *const usize,
+) -> *mut u8 {
+    match hstring_wire::marshal(flags, buffer, value) {
+        Ok(result) => result,
+        Err(code) => marshal_error!(HSTRING_UserMarshal64, code, buffer),
+    }
+}
+
+pub unsafe extern "win64" fn HSTRING_UserUnmarshal64(
+    flags: *const u32,
+    buffer: *mut u8,
+    value: *mut usize,
+) -> *mut u8 {
+    match hstring_wire::unmarshal(flags, buffer, value) {
+        Ok(result) => result,
+        Err(code) => marshal_error!(HSTRING_UserUnmarshal64, code, buffer),
+    }
+}
+
+pub unsafe extern "win64" fn HSTRING_UserFree64(
+    flags: *const u32,
+    value: *mut usize,
+) {
+    match hstring_wire::free(flags, value) {
+        Ok(result) => result,
+        Err(code) => marshal_error!(HSTRING_UserFree64, code, ()),
     }
 }
 
@@ -3196,6 +3331,28 @@ mod tests {
         let method = std::ptr::read_unaligned(vtbl.add(slot));
         let a = |i: usize| args.get(i).copied().unwrap_or(0);
         crate::call_guest8(method, obj as u64, a(0), a(1), a(2), a(3), a(4), a(5), a(6)) as HRESULT
+    }
+
+    #[test]
+    fn object_context_owns_a_reference_to_the_current_token() {
+        std::thread::spawn(|| unsafe {
+            let mut slot = [0xccu8; 10];
+            let out = slot.as_mut_ptr().add(1).cast::<*mut c_void>();
+            assert_eq!(CoGetObjectContext(&IID_IUnknown, std::ptr::null_mut()), E_POINTER);
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED), S_OK);
+            let mut token = 0;
+            assert_eq!(CoGetContextToken(&mut token), S_OK);
+            assert_eq!(CoGetObjectContext(&Guid::ZERO, out), E_NOINTERFACE);
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(CoGetObjectContext(&IID_IUnknown, out), S_OK);
+            assert_eq!(out.read_unaligned() as usize, token);
+            com_call_release(out.read_unaligned());
+            assert_eq!(CoGetObjectContext(&IID_IContextCallback, out), S_OK);
+            assert_ne!(out.read_unaligned() as usize, token);
+            com_call_release(out.read_unaligned());
+            assert_eq!((slot[0], slot[9]), (0xcc, 0xcc));
+            CoUninitialize();
+        }).join().unwrap();
     }
 
     #[test]

@@ -21,6 +21,14 @@ use std::sync::{LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod ctl;
+mod ldap;
+mod registration;
+pub use ldap::LdapProvOpenStore;
+// @exports LdapProvOpenStore
+pub use ctl::CertDllVerifyCTLUsage;
+// @exports CertDllVerifyCTLUsage
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -307,6 +315,7 @@ struct CancelHook {
 }
 
 struct CryptNetState {
+    cache_generation: u64,
     url_cache: HashMap<String, CachedUrlObject>,
     cancel_hooks: HashMap<ThreadId, CancelHook>,
     cancelled_async: HashSet<usize>,
@@ -314,11 +323,35 @@ struct CryptNetState {
 
 static NET_STATE: LazyLock<Mutex<CryptNetState>> = LazyLock::new(|| {
     Mutex::new(CryptNetState {
+        cache_generation: 0,
         url_cache: HashMap::new(),
         cancel_hooks: HashMap::new(),
         cancelled_async: HashSet::new(),
     })
 });
+
+// Legacy Winlogon notification ABI, winwlx.h WLX_NOTIFICATION_INFO.
+// This is a guest-callable callback only. No Winlogon registration is
+// performed. A process hosts one virtual user and has a memory-only
+// URL cache. Do not follow any identity pointers from the notification,
+// invoke a status callback, or disturb active cancellation hooks.
+pub unsafe extern "win64" fn CryptnetWlxLogoffEvent(info: *const c_void) {
+    let event = crate::misc::wintrust::guest::Guest::new(info);
+    if event.u32(0) != Ok(56) || event.span(56, false).is_err() {
+        return;
+    }
+    let mut state = NET_STATE.lock().unwrap();
+    state.cache_generation = state.cache_generation.wrapping_add(1);
+    state.url_cache.clear();
+}
+
+fn cache_response(generation: u64, url: String, value: CachedUrlObject) {
+    let mut state = NET_STATE.lock().unwrap();
+    // A fetch started before a guest cache reset must not repopulate it.
+    if state.cache_generation == generation {
+        state.url_cache.insert(url, value);
+    }
+}
 
 fn now_filetime() -> u64 {
     const WINDOWS_EPOCH_DIFF_SECS: u64 = 11_644_473_600;
@@ -1398,6 +1431,7 @@ pub unsafe extern "win64" fn CryptRetrieveObjectByUrlW(
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    let cache_generation = NET_STATE.lock().unwrap().cache_generation;
     if check_cancelled(h_async_retrieve) {
         crate::teb::set_last_error(ERROR_CANCELLED);
         return FALSE;
@@ -1488,8 +1522,8 @@ pub unsafe extern "win64" fn CryptRetrieveObjectByUrlW(
     }
 
     if !from_file && (dw_retrieval_flags & CRYPT_DONT_CACHE_RESULT) == 0 {
-        let mut st = NET_STATE.lock().unwrap();
-        st.url_cache.insert(
+        cache_response(
+            cache_generation,
             url,
             CachedUrlObject {
                 bytes: raw_bytes,
@@ -1695,6 +1729,7 @@ pub unsafe extern "win64" fn CryptFlushTimeValidObject(
 
     let mut st = NET_STATE.lock().unwrap();
     if urls_to_remove.is_empty() {
+        st.cache_generation = st.cache_generation.wrapping_add(1);
         st.url_cache.clear();
     } else {
         for u in urls_to_remove {
@@ -1916,16 +1951,40 @@ pub unsafe extern "win64" fn CryptVerifyRevocation(
 }
 
 pub unsafe extern "win64" fn DllRegisterServer() -> HRESULT {
-    S_OK
+    registration::change(true)
 }
 
 pub unsafe extern "win64" fn DllUnregisterServer() -> HRESULT {
-    S_OK
+    registration::change(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_logoff_forgets_cached_public_objects_including_in_flight_responses() {
+        let key = "https://fixture.invalid/test".to_string();
+        let response = CachedUrlObject {
+            bytes: vec![1, 2],
+            sync_time: 1,
+            expires_filetime: 0,
+        };
+        let generation = NET_STATE.lock().unwrap().cache_generation;
+        cache_response(generation, key.clone(), response.clone());
+        let mut record = [0xa5u8; 58];
+        let event = record[1..].as_mut_ptr().cast();
+        record[1..5].copy_from_slice(&55u32.to_le_bytes());
+        unsafe { CryptnetWlxLogoffEvent(event) };
+        assert!(NET_STATE.lock().unwrap().url_cache.contains_key(&key));
+        record[1..5].copy_from_slice(&56u32.to_le_bytes());
+        let saved = record;
+        unsafe { CryptnetWlxLogoffEvent(event) };
+        assert_eq!(saved, record);
+        assert!(!NET_STATE.lock().unwrap().url_cache.contains_key(&key));
+        cache_response(generation, key.clone(), response);
+        assert!(!NET_STATE.lock().unwrap().url_cache.contains_key(&key));
+    }
 
     // Wine test vectors: cert with CRL Dist Point (http://winehq.org) and cert with AIA CA Issuers (http://winehq.org)
     const CERT_WITH_CRL_DIST_POINT: &[u8] = &[

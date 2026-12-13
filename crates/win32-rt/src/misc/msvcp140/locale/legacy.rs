@@ -345,6 +345,38 @@ pub(super) unsafe fn release100(this: *mut Facet) {
     }
 }
 
+// VC8 private facet ownership. Both public decorations transfer one
+// existing reference. In particular, registering a facet must not bump
+// _Refs. The first item schedules one callback on VC8's wrapup stack.
+static REGISTERED80: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+unsafe extern "win64" fn release_registered80() {
+    let pending = std::mem::take(&mut *crate::thread::defer_lock(&REGISTERED80));
+    for facet in pending.into_iter().rev() {
+        release100(facet as *mut Facet);
+    }
+}
+
+pub(in crate::misc) unsafe extern "win64" fn register80(this: *mut Facet) {
+    if this.is_null() {
+        return;
+    }
+    let mut list = crate::thread::defer_lock(&REGISTERED80);
+    if list.try_reserve(1).is_err() {
+        drop(list);
+        super::super::legacy::exceptions::throw_bad_alloc(80);
+    }
+    if list.is_empty() {
+        let addr = release_registered80 as *const () as usize;
+        crate::register_native_va(addr as u64, addr);
+        if !super::super::legacy::startup::register::<80>(addr) {
+            drop(list);
+            crate::ucrt::runtime::abort_from(register80 as *const ());
+        }
+    }
+    list.push(this as usize);
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{tests::Storage, Facet, Locimp, COUNT, FACETS, LOCIMP_NAME};
@@ -410,12 +442,48 @@ mod tests {
     #[test]
     fn locinfo_uses_versioned_member_offsets_and_hidden_name_result() {
         unsafe {
-            check_info::<138>(60, Some(Old::V60));
+            check_info::<130>(60, Some(Old::V60));
             check_info::<170>(80, Some(Old::V80));
             check_info::<170>(90, Some(Old::V90));
             check_info::<74>(100, None);
             check_info::<106>(110, None);
             check_info::<106>(120, None);
+        }
+    }
+
+    #[test]
+    fn vc6_locinfo_copies_all_four_strings_and_classic_table_can_reinitialize() {
+        unsafe {
+            let mut first = Storage::<130>::new();
+            let mut second = Storage::<130>::new();
+            let a = first.guest::<u8>();
+            let b = second.guest::<u8>();
+            assert_eq!(info::default_ctor::<60>(a), a);
+            assert!(!info::days::<60>(a).is_null());
+            assert!(!info::months::<60>(a).is_null());
+            assert_eq!(info::copy60::<false>(b, a), b);
+            assert_eq!(info::copy60::<true>(b, a), b);
+            assert_eq!(info::copy60::<true>(b, b), b);
+            info::destroy::<60>(a);
+            for i in 0..4 {
+                assert_ne!(Old::V60.string_len(b.add(i * 32)), 0);
+            }
+            info::destroy::<60>(b);
+            first.check();
+            second.check();
+            let table = old::classic_table60();
+            assert!(!table.is_null());
+            assert_eq!(
+                table,
+                old::CLTAB60.load(std::sync::atomic::Ordering::Acquire)
+            );
+            assert_ne!(table.add(b'A' as usize).read_unaligned() & 1, 0);
+            old::term60();
+            old::term60();
+            assert!(old::CLTAB60
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null());
+            assert!(!old::classic_table60().is_null());
         }
     }
 

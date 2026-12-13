@@ -988,7 +988,11 @@ struct SyncReaderState {
     stream_allocators: HashMap<u32, Arc<ComPtr>>,
 }
 
+mod aggregate;
+pub(in crate::misc) use aggregate::create_wine_sync_reader;
+
 struct SyncReaderInner {
+    aggregate: Option<Box<aggregate::Identity>>,
     header_info: Arc<Mutex<HeaderInfoStore>>,
     state: Mutex<SyncReaderState>,
 }
@@ -1577,6 +1581,7 @@ pub(super) unsafe fn create_sync_reader(
     let obj = ComObj::new(
         sync_reader_vtable(),
         SyncReaderInner {
+            aggregate: None,
             header_info: Arc::new(Mutex::new(HeaderInfoStore::default())),
             state: Mutex::new(SyncReaderState {
                 opened: false,

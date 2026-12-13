@@ -964,9 +964,7 @@ pub unsafe extern "win64" fn SetDIBitsToDevice(
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
         return 0;
     };
-    let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
-        return 0;
-    };
+
     if layout.top_down && sy >= rows as i64 {
         return rows as i32;
     }
@@ -977,6 +975,25 @@ pub unsafe extern "win64" fn SetDIBitsToDevice(
     {
         return 0;
     }
+    if let Some(rec) = &dc.meta {
+        let Some(length) = layout.input_size(rows.min(layout.height)) else { return 0; };
+        if rec.kind == 4 && layout.encoded.is_some() {
+            crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+            return 0;
+        }
+        let ok = rec.dib(
+            dc,
+            [x, y, width as i32, height as i32],
+            [x_src, y_src, width as i32, height as i32],
+            Some((start, rows as u32)), usage, SRCCOPY,
+            std::slice::from_raw_parts(info, layout.info_len),
+            std::slice::from_raw_parts(bits, length),
+        );
+        return if ok { rows as i32 } else { 0 };
+    }
+    let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
+        return 0;
+    };
     let p = dc.device_point(POINT { x, y });
     let dst = (p.x, p.y, width as i32, height as i32);
     let src = (x_src, sy as i32, width as i32, height as i32);
@@ -1034,6 +1051,20 @@ pub unsafe extern "win64" fn StretchDIBits(
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
         return 0;
     };
+    if let Some(rec) = &dc.meta {
+        let Some(length) = layout.input_size(layout.height) else { return 0; };
+        if rec.kind == 4 && layout.encoded.is_some() {
+            crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+            return 0;
+        }
+        let ok = rec.dib(
+            dc, [x, y, width, height], [x_src, y_src, width_src, height_src],
+            None, usage, rop,
+            std::slice::from_raw_parts(info, layout.info_len),
+            std::slice::from_raw_parts(bits, length),
+        );
+        return if ok { layout.height as i32 } else { 0 };
+    }
     let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
         return 0;
     };

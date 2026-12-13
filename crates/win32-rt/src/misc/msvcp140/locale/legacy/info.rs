@@ -3,7 +3,8 @@
 // Piotr Caban for CodeWeavers.
 
 //! VC6, VC8 and VC9 use four basic_string<char> members in _Locinfo.
-//! Constructor and destructor delimit a recursive LC_ALL transaction.
+//! VC8 and VC9 keep the LC_ALL lock in the object. VC6 takes a local
+//! lock and its first string starts at the beginning of the object.
 
 use super::super::super::{lockit_ctor, lockit_dtor};
 use super::super::{cached_text, DEFAULT_DAYS, DEFAULT_MONTHS, LC_ALL, LOCK_LOCALE};
@@ -19,7 +20,7 @@ const NEW: usize = 3;
 
 impl Old {
     const fn info_member(self, index: usize) -> usize {
-        8 + index * self.string_size()
+        (if matches!(self, Self::V60) { 0 } else { 8 }) + index * self.string_size()
     }
 
     unsafe fn string_from_cstr(self, dst: *mut u8, src: *const u8) -> *mut u8 {
@@ -89,10 +90,13 @@ pub(in crate::misc) unsafe extern "win64" fn from_category<const V: u32>(
         super::bad_name(V);
     }
     let old = abi::<V>();
-    // The one-byte VC6 lock and four-byte later lock have the same
-    // alignment padding before the first pointer-sized string member.
     ptr::write_bytes(dst, 0, old.info_member(4));
-    lockit_ctor(dst.cast(), LOCK_LOCALE);
+    let _guard = if V == 60 {
+        Some(super::super::LocaleLock::enter())
+    } else {
+        lockit_ctor(dst.cast(), LOCK_LOCALE);
+        None
+    };
     for index in [DAYS, MONTHS, NEW] {
         old.string_write(dst.add(old.info_member(index)), null(), 0);
     }
@@ -101,7 +105,9 @@ pub(in crate::misc) unsafe extern "win64" fn from_category<const V: u32>(
         .string_from_cstr(dst.add(old.info_member(OLD)), previous)
         .is_null()
     {
-        lockit_dtor(dst.cast());
+        if V != 60 {
+            lockit_dtor(dst.cast());
+        }
         return null_mut();
     }
     if addcats::<V>(dst, cat, name).is_null() {
@@ -135,14 +141,53 @@ pub(in crate::misc) unsafe extern "win64" fn destroy<const V: u32>(dst: *mut u8)
     }
     let old = abi::<V>();
     let previous = dst.add(old.info_member(OLD));
-    if old.string_len(previous) == 0 {
+    let _guard = (V == 60).then(|| super::super::LocaleLock::enter());
+    if old.string_len(previous) != 0 {
+        setlocale(LC_ALL, old.string_cstr(previous));
+    } else if V != 60 {
         return;
     }
-    setlocale(LC_ALL, old.string_cstr(previous));
     for i in 0..4 {
         old.string_dtor(dst.add(old.info_member(i)));
     }
-    lockit_dtor(dst.cast());
+    if V != 60 {
+        lockit_dtor(dst.cast());
+    }
+}
+
+// VC6 exports compiler-generated copy operations on the four strings.
+// Assignment releases the displaced strings without resetting LC_ALL.
+pub(in crate::misc) unsafe extern "win64" fn copy60<const ASSIGN: bool>(
+    dst: *mut u8,
+    src: *const u8,
+) -> *mut u8 {
+    if dst.is_null() || src.is_null() {
+        return null_mut();
+    }
+    if ptr::eq(dst, src) {
+        return dst;
+    }
+    const ABI: Old = Old::V60;
+    let mut next = [0u8; ABI.info_member(4)];
+    for i in 0..4 {
+        let offset = ABI.info_member(i);
+        if ABI
+            .string_copy(next.as_mut_ptr().add(offset), src.add(offset))
+            .is_null()
+        {
+            for j in 0..i {
+                ABI.string_dtor(next.as_mut_ptr().add(ABI.info_member(j)));
+            }
+            super::super::super::legacy::exceptions::throw_bad_alloc(60);
+        }
+    }
+    if ASSIGN {
+        for i in 0..4 {
+            ABI.string_dtor(dst.add(ABI.info_member(i)));
+        }
+    }
+    ptr::copy_nonoverlapping(next.as_ptr(), dst, next.len());
+    dst
 }
 
 pub(in crate::misc) unsafe extern "win64" fn name<const V: u32>(

@@ -1,4 +1,4 @@
-//! D3DX10/11 texture saves to ID3D10Blob. The D3DX10 entry is a stub in
+//! D3DX10/11 texture saves to ID3D10Blob and guest-local files. The D3DX10 entry is a stub in
 //! Wine 12.0-rc2. Use the Microsoft D3DX10Tex.h / D3DX11tex.h signatures
 //! and the DDS_HEADER and DDS_HEADER_DXT10 file layouts. All readback is
 //! through the caller's COM interfaces. No native graphics backend access.
@@ -274,6 +274,72 @@ pub unsafe extern "win64" fn D3DX11SaveTextureToMemory(
     save(Api::Eleven(context), texture, format, out, flags)
         .err()
         .unwrap_or(S_OK)
+}
+
+// Capture the guest filename before invoking Map or other arbitrary caller
+// code. Resolve the local target again after encoding, before any truncation.
+unsafe fn save_file<T: crate::misc::dbghelp::paths_local::Unit>(
+    api: Api,
+    texture: Object,
+    format: u32,
+    name: *const T,
+) -> HRESULT {
+    use crate::misc::dbghelp::paths_local::{absolute_local, local_file};
+    use crate::types::err;
+    if name.is_null() || texture.is_null() || matches!(api, Api::Eleven(ctx) if ctx.is_null()) {
+        return E_INVALIDARG;
+    }
+    let Ok(full) = T::input(name).and_then(|s| absolute_local(&s)) else {
+        return E_INVALIDARG;
+    };
+    let mut encoded = null_mut();
+    if let Err(hr) = save(api, texture, format, &mut encoded, 0) {
+        return hr;
+    }
+    let dest = crate::strings::to_wide_z(&full);
+    let hr = match local_file(&full) {
+        Ok(_) => crate::misc::d3dcompiler_47::D3DWriteBlobToFile(encoded, dest.as_ptr(), 1),
+        Err(err::ERROR_FILE_NOT_FOUND) => {
+            crate::misc::d3dcompiler_47::D3DWriteBlobToFile(encoded, dest.as_ptr(), 0)
+        }
+        Err(err) => (0x8007_0000u32 | (err & 0xffff)) as HRESULT,
+    };
+    crate::com::com_call_release(encoded);
+    hr
+}
+
+pub unsafe extern "win64" fn D3DX10SaveTextureToFileA(
+    texture: Object,
+    format: u32,
+    name: *const u8,
+) -> HRESULT {
+    save_file(Api::Ten, texture, format, name)
+}
+
+pub unsafe extern "win64" fn D3DX10SaveTextureToFileW(
+    texture: Object,
+    format: u32,
+    name: *const u16,
+) -> HRESULT {
+    save_file(Api::Ten, texture, format, name)
+}
+
+pub unsafe extern "win64" fn D3DX11SaveTextureToFileA(
+    context: Object,
+    texture: Object,
+    format: u32,
+    name: *const u8,
+) -> HRESULT {
+    save_file(Api::Eleven(context), texture, format, name)
+}
+
+pub unsafe extern "win64" fn D3DX11SaveTextureToFileW(
+    context: Object,
+    texture: Object,
+    format: u32,
+    name: *const u16,
+) -> HRESULT {
+    save_file(Api::Eleven(context), texture, format, name)
 }
 
 #[cfg(test)]
@@ -625,6 +691,58 @@ pub(super) mod tests {
                 E_INVALIDARG
             );
         }
+    }
+
+    #[test]
+    fn file_save_matches_encoded_bytes_and_rejects_failed_readback_or_links() {
+        let root = std::env::temp_dir().join(format!(
+            "d3dx_files_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let _mount = crate::path::tests::scoped_mount_for_test(r"Q:\TextureDest", &root);
+        let mut tex = Texture::new(false, 2, 2, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1);
+        let expected = tex.capture(false, D3DX10_IFF_DDS).unwrap();
+        let obj = std::ptr::from_mut(&mut tex).cast();
+        let target = root.join("test.dds");
+        let name = c"Q:\\TextureDest\\test.dds".as_ptr().cast();
+        let wide = crate::strings::to_wide_z(r"Q:\TextureDest\test.dds");
+        let mut odd = vec![0xadu8; 1];
+        odd.extend(wide.iter().copied().flat_map(u16::to_le_bytes));
+        unsafe {
+            assert_eq!(D3DX10SaveTextureToFileA(obj, D3DX10_IFF_DDS, name), S_OK);
+            assert_eq!(std::fs::read(&target).unwrap(), expected);
+            tex.map_error = E_FAIL;
+            assert_eq!(
+                D3DX10SaveTextureToFileW(obj, D3DX10_IFF_BMP, wide.as_ptr()),
+                E_FAIL
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), expected);
+            tex.map_error = S_OK;
+            assert_eq!(
+                D3DX10SaveTextureToFileW(obj, D3DX10_IFF_BMP, odd.as_ptr().add(1).cast()),
+                S_OK
+            );
+            let bytes = std::fs::read(&target).unwrap();
+            assert_eq!(bytes, tex.capture(false, D3DX10_IFF_BMP).unwrap());
+            std::os::unix::fs::symlink(&target, root.join("link.dds")).unwrap();
+            let link = c"Q:\\TextureDest\\link.dds".as_ptr().cast();
+            assert!(D3DX10SaveTextureToFileA(obj, D3DX10_IFF_DDS, link) < 0);
+            assert_eq!(std::fs::read(&target).unwrap(), bytes);
+            assert_eq!(
+                D3DX11SaveTextureToFileW(null_mut(), obj, D3DX10_IFF_DDS, wide.as_ptr()),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                D3DX10SaveTextureToFileA(obj, D3DX10_IFF_DDS, usize::MAX as _),
+                E_INVALIDARG
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub(in super::super) mod channel;
 pub(in super::super) mod clear;
 pub(in super::super) mod complex;
 pub(in super::super) mod correlation;
+pub(in super::super) mod hard;
 pub(in super::super) mod pointers;
 pub(in super::super) mod unions;
 pub(in super::super) mod values;
@@ -376,7 +377,7 @@ pub(in super::super) unsafe fn window(stub: usize, align: usize, len: usize, wri
     Ok(Window { cursor, aligned, next, limit: end })
 }
 
-pub(in super::super) fn scalar_layout(format: u8) -> Result<(usize, usize)> {
+pub(in super::super) const fn scalar_layout(format: u8) -> Result<(usize, usize)> {
     Ok(match format {
         0x01..=0x04 => (1, 1),
         0x05..=0x07 => (2, 2),

@@ -9,6 +9,8 @@ use super::*;
 use std::mem::size_of;
 use std::ptr::null;
 
+mod software;
+pub use software::*;
 mod async_query;
 pub use async_query::*;
 mod filter;

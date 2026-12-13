@@ -852,6 +852,10 @@ pub fn TestOnly() {}
             #[cfg(not(unix))]
             panic!("synthetic workspace symlink overlay requires unix");
         }
+        // The source scanner also needs the pinned Wine route declarations.
+        let manifest = port_manifest::wine::FILE;
+        fs::create_dir_all(synth_ws.path().join("db")).unwrap();
+        fs::copy(root.join(manifest), synth_ws.path().join(manifest)).unwrap();
         let synth_src = synth_crates.join("synth-stub-probe/src/lib.rs");
         fs::create_dir_all(synth_src.parent().unwrap()).unwrap();
         fs::write(

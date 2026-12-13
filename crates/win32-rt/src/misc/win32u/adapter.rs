@@ -243,6 +243,15 @@ fn opened(handle: u32) -> Option<Identity> {
         .copied()
 }
 
+pub(super) fn current_luid(handle: u32) -> Result<u64, NTSTATUS> {
+    let identity = opened(handle).ok_or(INVALID_PARAMETER)?;
+    if Identity::current() == Some(identity) {
+        Ok(identity.luid)
+    } else {
+        Err(DEVICE_REMOVED)
+    }
+}
+
 pub unsafe extern "win64" fn NtGdiDdDDIQueryAdapterInfo(desc: *mut u8) -> NTSTATUS {
     if !guest::valid(desc as usize, 20, false) {
         return INVALID_PARAMETER;

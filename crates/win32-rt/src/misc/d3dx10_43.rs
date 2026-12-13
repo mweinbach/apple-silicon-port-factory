@@ -6,7 +6,31 @@
 #![allow(non_camel_case_types, non_snake_case)]
 
 pub(crate) mod async_io;
+pub(super) mod shader;
+pub use shader::{
+    D3DX10CreateAsyncCompilerProcessor, D3DX10CreateAsyncShaderPreprocessProcessor,
+    D3DX10CreateAsyncEffectCreateProcessor, D3DX10CreateAsyncEffectPoolCreateProcessor,
+    D3DX10CreateEffectFromFileA, D3DX10CreateEffectFromFileW, D3DX10CreateEffectFromMemory,
+    D3DX10CreateEffectFromResourceA, D3DX10CreateEffectFromResourceW,
+    D3DX10CreateEffectPoolFromFileA, D3DX10CreateEffectPoolFromFileW, D3DX10CreateEffectPoolFromMemory,
+    D3DX10CreateEffectPoolFromResourceA, D3DX10CreateEffectPoolFromResourceW,
+};
+// @exports D3DX10CreateAsyncCompilerProcessor D3DX10CreateAsyncShaderPreprocessProcessor
+// @exports D3DX10CreateAsyncEffectCreateProcessor D3DX10CreateAsyncEffectPoolCreateProcessor
+// @exports D3DX10CreateEffectFromFileA D3DX10CreateEffectFromFileW D3DX10CreateEffectFromMemory
+// @exports D3DX10CreateEffectFromResourceA D3DX10CreateEffectFromResourceW
+// @exports D3DX10CreateEffectPoolFromFileA D3DX10CreateEffectPoolFromFileW D3DX10CreateEffectPoolFromMemory
+// @exports D3DX10CreateEffectPoolFromResourceA D3DX10CreateEffectPoolFromResourceW
 
+mod font;
+pub use font::{D3DX10CreateFontA, D3DX10CreateFontW, D3DX10CreateFontIndirectA, D3DX10CreateFontIndirectW};
+// @exports D3DX10CreateFontA D3DX10CreateFontW D3DX10CreateFontIndirectA D3DX10CreateFontIndirectW
+mod sprite;
+pub use sprite::D3DX10CreateSprite;
+// @exports D3DX10CreateSprite
+mod device;
+pub use device::{D3DX10CreateDevice, D3DX10CreateDeviceAndSwapChain};
+// @exports D3DX10CreateDevice D3DX10CreateDeviceAndSwapChain
 mod mesh;
 pub use mesh::D3DX10CreateMesh;
 // @exports D3DX10CreateMesh
@@ -14,7 +38,8 @@ mod skin;
 pub use skin::D3DX10CreateSkinInfo;
 // @exports D3DX10CreateSkinInfo
 pub(super) mod save;
-pub use save::D3DX10SaveTextureToMemory;
+pub use save::{D3DX10SaveTextureToFileA, D3DX10SaveTextureToFileW, D3DX10SaveTextureToMemory};
+// @exports D3DX10SaveTextureToFileA D3DX10SaveTextureToFileW
 // @exports D3DX10SaveTextureToMemory
 pub(super) mod normal_map;
 mod copy;
@@ -736,11 +761,18 @@ pub unsafe extern "win64" fn D3DX10CompileFromMemory(
     profile: *const u8,
     hlsl_flags: u32,
     fx_flags: u32,
-    _pump: *mut c_void,
+    pump: *mut c_void,
     out_shader: *mut *mut c_void,
     out_errors: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
+    if !pump.is_null() {
+        return crate::misc::d3dx10_43::shader::async_shader(
+            Api::D3D10, Input::Memory(src_data.cast(), src_data_len), filename, defines,
+            include, entrypoint, profile, hlsl_flags, fx_flags, pump,
+            out_shader, out_errors, out_hr, false,
+        );
+    }
     let hr = D3DCompile(
         src_data as *const c_void,
         src_data_len,
@@ -927,11 +959,18 @@ pub unsafe extern "win64" fn D3DX10PreprocessShaderFromMemory(
     filename: *const u8,
     defines: *const c_void,
     include: *mut c_void,
-    _pump: *mut c_void,
+    pump: *mut c_void,
     out_text: *mut *mut c_void,
     out_errors: *mut *mut c_void,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
+    if !pump.is_null() {
+        return crate::misc::d3dx10_43::shader::async_shader(
+            Api::D3D10, Input::Memory(src_data.cast(), src_data_len), filename, defines,
+            include, std::ptr::null(), std::ptr::null(), 0, 0, pump,
+            out_text, out_errors, out_hr, true,
+        );
+    }
     let hr = D3DPreprocess(
         src_data as *const c_void,
         src_data_len,

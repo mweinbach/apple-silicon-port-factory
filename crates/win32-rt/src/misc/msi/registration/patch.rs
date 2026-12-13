@@ -17,14 +17,14 @@ const REGISTERED: u32 = 8;
 const ALL: u32 = APPLIED | SUPERSEDED | OBSOLETED | REGISTERED;
 
 impl Scope {
-    fn cached_patch(&self, patch: &str) -> Option<Key> {
+    pub(super) fn cached_patch(&self, patch: &str) -> Option<Key> {
         Key::open(
             HKLM,
             &format!(r"{INSTALLER}\UserData\{}\Patches\{patch}", self.sid),
         )
     }
 
-    fn association(&self, product: &str, patch: &str) -> Option<Key> {
+    pub(super) fn association(&self, product: &str, patch: &str) -> Option<Key> {
         state::user_product(&self.sid, product, &format!(r"Patches\{patch}"))
     }
 
@@ -211,7 +211,7 @@ struct Entry {
     transforms: Option<String>,
 }
 
-fn codes(key: Option<&Key>, name: &str) -> Result<Vec<String>, u32> {
+pub(super) fn codes(key: Option<&Key>, name: &str) -> Result<Vec<String>, u32> {
     let Some(key) = key else {
         return Ok(Vec::new());
     };

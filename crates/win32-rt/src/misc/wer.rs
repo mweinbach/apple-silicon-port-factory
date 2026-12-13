@@ -167,6 +167,7 @@ struct WerReportDump {
 struct WerReport {
     event_type: String,
     report_type: u32,
+    local_application: bool,
     friendly_name: String,
     app_name: String,
     params: [Option<(Option<String>, String)>; 10],
@@ -492,7 +493,7 @@ pub unsafe extern "win64" fn WerReportCreate(
         return E_INVALIDARG;
     }
 
-    let (friendly_name, app_name) = if !pReportInformation.is_null() {
+    let (friendly_name, app_name, local_application) = if !pReportInformation.is_null() {
         let sz = std::ptr::read_unaligned(std::ptr::addr_of!((*pReportInformation).dwSize));
         if (sz as usize) < std::mem::size_of::<WER_REPORT_INFORMATION>() {
             return E_INVALIDARG;
@@ -501,14 +502,16 @@ pub unsafe extern "win64" fn WerReportCreate(
         (
             wide_array_to_string(&info.wzFriendlyEventName),
             wide_array_to_string(&info.wzApplicationName),
+            info.hProcess.is_null() || crate::kernel32::process::is_self(info.hProcess),
         )
     } else {
-        (String::new(), String::new())
+        (String::new(), String::new(), true)
     };
 
     let report = WerReport {
         event_type,
         report_type: repType,
+        local_application,
         friendly_name,
         app_name,
         params: Default::default(),
@@ -590,7 +593,8 @@ pub unsafe extern "win64" fn WerReportAddDump(
             return E_INVALIDARG;
         }
     }
-    let exception_code = if !pExceptionParam.is_null() {
+    let local = _hProcess.is_null() || crate::kernel32::process::is_self(_hProcess);
+    let exception_code = if local && !pExceptionParam.is_null() {
         let ep = std::ptr::read_unaligned(std::ptr::addr_of!((*pExceptionParam).pExceptionPointers));
         if !ep.is_null() {
             let rec = std::ptr::read_unaligned(ep as *const *const u32);
@@ -610,6 +614,7 @@ pub unsafe extern "win64" fn WerReportAddDump(
     let Some(report) = st.reports.get_mut(&(hReportHandle as usize)) else {
         return E_INVALIDARG;
     };
+    report.local_application &= local;
     report.dumps.push(WerReportDump {
         dump_type: dumpType,
         _flags: dwFlags,
@@ -674,7 +679,20 @@ pub unsafe extern "win64" fn WerReportSubmit(
     } else {
         WER_DISABLED
     };
+    // Honor the explicit synchronous local WER_SUBMIT_HONOR_RECOVERY
+    // request only. Sending a report or launching an external WER client
+    // remains disabled. Drop the lock before a reentrant guest callback.
+    let recover = dwFlags & (1 | 0x20 | 0x400) == 1
+        && consent == WER_CONSENT_APPROVED
+        && report.local_application
+        && matches!(report.report_type, WER_REPORT_APPLICATION_CRASH | WER_REPORT_APPLICATION_HANG);
+    let exception = report.dumps.iter().find_map(|dump| dump.exception_code)
+        .filter(|code| code & 0xc000_0000 == 0xc000_0000);
+    drop(st);
     std::ptr::write_unaligned(pSubmitResult, result);
+    if recover {
+        crate::kernel32::process::recover_submitted_application(exception);
+    }
     S_OK
 }
 

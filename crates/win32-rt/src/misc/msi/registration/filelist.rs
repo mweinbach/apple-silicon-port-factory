@@ -102,7 +102,7 @@ pub(in crate::misc::msi) fn valid_cache_path(name: &str) -> bool {
         && (!name.contains('%') || crate::kernel32::process::expand_env(name) == name)
 }
 
-fn package_bytes(filename: &str, budget: &mut usize, error: u32) -> Result<Vec<u8>, u32> {
+pub(super) fn package_bytes(filename: &str, budget: &mut usize, error: u32) -> Result<Vec<u8>, u32> {
     // Reject escaped paths before VFS case lookup can follow a link.
     if !valid_cache_path(filename) || !feature::installed_path_exists(filename) {
         return Err(error);
@@ -132,7 +132,7 @@ fn installed(product: &str) -> Result<(u32, String), u32> {
     Err(ERROR_UNKNOWN_PRODUCT)
 }
 
-fn summary(bytes: &[u8]) -> Result<BTreeMap<u32, SummaryProp>, u32> {
+pub(super) fn summary(bytes: &[u8]) -> Result<BTreeMap<u32, SummaryProp>, u32> {
     compound::Storage::open(bytes)
         .and_then(|storage| storage.stream(SUMMARY, false))
         .and_then(|bytes| compound::summary(&bytes))
@@ -141,7 +141,7 @@ fn summary(bytes: &[u8]) -> Result<BTreeMap<u32, SummaryProp>, u32> {
 
 /// Reject a mismatched registered patch or an orphan companion transform.
 /// The PID_LASTAUTHOR list must actually name the selected pair.
-fn verify_pair(bytes: &[u8], name: &str, expected: Option<&str>) -> Result<(), u32> {
+pub(super) fn verify_pair(bytes: &[u8], name: &str, expected: Option<&str>) -> Result<(), u32> {
     let props = summary(bytes)?;
     let Some(SummaryProp::Str(list)) = props.get(&8) else {
         return Err(ERROR_PATCH_PACKAGE_INVALID);

@@ -1099,6 +1099,10 @@ exception_classes! {
     Concurrency::improper_scheduler_detach: StdException, 2, exception;
     // MSVC 14.16 include/concrt.h and include/agents.h, agent::wait.
     Concurrency::operation_timed_out: StdException, 2, exception;
+    Concurrency::task_canceled: StdException, 2, exception;
+    Concurrency::invalid_link_target: StdException, 2, exception;
+    Concurrency::message_not_found: StdException, 2, exception;
+    Concurrency::bad_target: StdException, 2, exception;
     // MSVC 14.16 include/pplinterface.h, set_task_execution_resources.
     Concurrency::invalid_operation: StdException, 2, exception;
     // MSVC 14.16 include/concrt.h and crt/src/concrt/{SchedulerBase,
@@ -1148,6 +1152,10 @@ exception_tables! {
     non_rtti_table: __non_rtti_object, 3;
 }
 
+pub(crate) const fn task_canceled_table() -> &'static rtti::Table<2, 2> {
+    &task_canceled::CLASS.table
+}
+
 pub(crate) const fn bad_alloc_table() -> &'static rtti::Table<2, 2> {
     &bad_alloc::CLASS.table
 }
@@ -1169,6 +1177,10 @@ pub(crate) enum ConcurrencyFailure {
     DefaultSchedulerExists,
     InvalidOversubscribeOperation,
     ContextSelfUnblock,
+    TaskCanceled,
+    InvalidLinkTarget,
+    MessageNotFound,
+    BadTarget,
 }
 
 impl ConcurrencyFailure {
@@ -1189,6 +1201,10 @@ impl ConcurrencyFailure {
             Self::DefaultSchedulerExists => &default_scheduler_exists::CLASS,
             Self::InvalidOversubscribeOperation => &invalid_oversubscribe_operation::CLASS,
             Self::ContextSelfUnblock => &context_self_unblock::CLASS,
+            Self::TaskCanceled => &task_canceled::CLASS,
+            Self::InvalidLinkTarget => &invalid_link_target::CLASS,
+            Self::MessageNotFound => &message_not_found::CLASS,
+            Self::BadTarget => &bad_target::CLASS,
         }
     }
 
@@ -2108,6 +2124,26 @@ mod tests {
                 (
                     ConcurrencyFailure::InvalidOversubscribeOperation,
                     c".?AVinvalid_oversubscribe_operation@Concurrency@@",
+                    None,
+                ),
+                (
+                    ConcurrencyFailure::BadTarget,
+                    c".?AVbad_target@Concurrency@@",
+                    None,
+                ),
+                (
+                    ConcurrencyFailure::MessageNotFound,
+                    c".?AVmessage_not_found@Concurrency@@",
+                    None,
+                ),
+                (
+                    ConcurrencyFailure::InvalidLinkTarget,
+                    c".?AVinvalid_link_target@Concurrency@@",
+                    None,
+                ),
+                (
+                    ConcurrencyFailure::TaskCanceled,
+                    c".?AVtask_canceled@Concurrency@@",
                     None,
                 ),
                 (

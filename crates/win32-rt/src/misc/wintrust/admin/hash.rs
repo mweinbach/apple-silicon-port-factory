@@ -220,7 +220,7 @@ pub(in crate::misc::wintrust) fn read_pe_digest(
     Ok(())
 }
 
-pub(super) fn digest(
+pub(in crate::misc::wintrust) fn digest(
     algorithm: Digest,
     length: u64,
     mut at: impl FnMut(u64, &mut [u8]) -> Result<()>,

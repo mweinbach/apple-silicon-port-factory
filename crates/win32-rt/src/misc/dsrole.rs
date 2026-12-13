@@ -27,7 +27,6 @@ pub const DSROLE_SERVER_UNKNOWN: u32 = 0;
 pub const DSROLE_OPERATION_IDLE: u32 = 0;
 
 const ERROR_BAD_NETPATH: DWORD = 53;
-const DEFAULT_WORKGROUP: &str = "WORKGROUP";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -128,7 +127,7 @@ pub unsafe extern "win64" fn DsRoleGetPrimaryDomainInformation(
     match info_level {
         DSROLE_PRIMARY_DOMAIN_INFO_BASIC => {
             let hdr = std::mem::size_of::<DsRolePrimaryDomainInfoBasic>();
-            let wg_units: Vec<u16> = DEFAULT_WORKGROUP
+            let wg_units: Vec<u16> = super::netapi32::workgroup()
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();

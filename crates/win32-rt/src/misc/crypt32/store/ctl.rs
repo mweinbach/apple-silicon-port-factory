@@ -377,3 +377,293 @@ impl Filter {
                 .is_none_or(|subject| subject.entry(info).is_ok())
     }
 }
+
+// PKCS_CTL uses the same field ordering as the CTL_INFO decoder, including
+// an optional version and little-endian sequence number in the guest ABI.
+pub(in super::super) unsafe fn encode(input: *const c_void) -> Result<Vec<u8>, u32> {
+    use super::super::signing::input as bytes;
+    use asn1::encode_der_tlv as tlv;
+    let info = input.cast::<Info>();
+    if !guest_readable(info, 1) {
+        return Err(INVALID_ARG);
+    }
+    let info = info.read_unaligned();
+    if info.usage.count > 1024
+        || !guest_readable(info.usage.identifiers, info.usage.count as usize)
+        || info.count > 65536
+        || !guest_readable(info.entries, info.count as usize)
+        || info.extension_count > 1024
+        || !guest_readable(
+            info.extensions.cast::<asn1::CertExtension>(),
+            info.extension_count as usize,
+        )
+    {
+        return Err(INVALID_ARG);
+    }
+    let mut fields = Vec::new();
+    if info.version != 0 {
+        fields.extend(asn1::encode_der_uint_be(&info.version.to_be_bytes()));
+    }
+    let mut usage = Vec::new();
+    for i in 0..info.usage.count as usize {
+        let name = oid::text_bounded(info.usage.identifiers.add(i).read_unaligned(), 256)?;
+        let oid = std::str::from_utf8(&name)
+            .ok()
+            .and_then(wintrust::encode_oid_str)
+            .ok_or(INVALID_ARG)?;
+        usage.extend(tlv(6, &oid));
+    }
+    fields.extend(tlv(0x30, &usage));
+    if info.list_id.cb_data != 0 {
+        fields.extend(tlv(4, bytes(info.list_id.pb_data, info.list_id.cb_data)?));
+    }
+    if info.sequence.cb_data != 0 {
+        let mut seq = bytes(info.sequence.pb_data, info.sequence.cb_data)?.to_vec();
+        seq.reverse();
+        fields.extend(asn1::encode_der_uint_be(&seq));
+    }
+    fields.extend(asn1::encode_der_filetime(info.this_update).ok_or(INVALID_ARG)?);
+    if info.next_update != 0 {
+        fields.extend(asn1::encode_der_filetime(info.next_update).ok_or(INVALID_ARG)?);
+    }
+    oid::text_bounded(info.algorithm.psz_obj_id, 256)?;
+    bytes(
+        info.algorithm.parameters.pb_data,
+        info.algorithm.parameters.cb_data,
+    )?;
+    fields.extend(asn1::encode_x509_object(
+        super::super::decode::X509_ALGORITHM_IDENTIFIER as LPCSTR,
+        addr_of!(info.algorithm).cast(),
+    )?);
+    if info.count > 0 {
+        let mut entries = Vec::new();
+        for i in 0..info.count as usize {
+            let entry = info.entries.add(i).read_unaligned();
+            let mut value = tlv(
+                4,
+                bytes(entry.identifier.pb_data, entry.identifier.cb_data)?,
+            );
+            if entry.attribute_count != 0 {
+                value.extend(pkcs::cms::encoded_attrs(
+                    entry.attribute_count,
+                    entry.attributes,
+                )?);
+            }
+            if value.len() + entries.len() > 16 << 20 {
+                return Err(INVALID_ARG);
+            }
+            entries.extend(tlv(0x30, &value));
+        }
+        fields.extend(tlv(0x30, &entries));
+    }
+    if info.extension_count > 0 {
+        let mut total = 0;
+        for i in 0..info.extension_count as usize {
+            let ext = info
+                .extensions
+                .cast::<asn1::CertExtension>()
+                .add(i)
+                .read_unaligned();
+            oid::text_bounded(ext.psz_obj_id, 256)?;
+            total += bytes(ext.value.pb_data, ext.value.cb_data)?.len();
+            if total > 16 << 20 {
+                return Err(INVALID_ARG);
+            }
+        }
+        let extensions = asn1::encode_x509_object(
+            asn1::X509_EXTENSIONS as LPCSTR,
+            addr_of!((*input.cast::<Info>()).extension_count).cast(),
+        )?;
+        fields.extend(tlv(0xa0, &extensions));
+    }
+    if fields.len() > 16 << 20 {
+        return Err(INVALID_ARG);
+    }
+    Ok(tlv(0x30, &fields))
+}
+
+#[repr(C)]
+struct VerifyParams {
+    size: u32,
+    list: CryptDataBlob,
+    count: u32,
+    stores: *const *mut c_void,
+    signer_count: u32,
+    signer_stores: *const *mut c_void,
+}
+#[repr(C)]
+struct VerifyStatus {
+    size: u32,
+    error: u32,
+    flags: u32,
+    ctl: *mut *mut c_void,
+    entry: u32,
+    signer: *mut *mut c_void,
+    index: u32,
+}
+const _: () = assert!(size_of::<VerifyParams>() == 56 && size_of::<VerifyStatus>() == 48);
+
+const NOT_IN_CTL: u32 = 0x8009_202a;
+const OFFLINE: u32 = 0x8009_2029;
+const NO_SIGNER: u32 = 0x8009_202b;
+
+// Recreate the message and CTL_INFO together from the signed bytes. Never
+// accept an entry merely because a caller edited a decoded list in memory.
+unsafe fn verify_usage(
+    subject: Subject,
+    usage: *const Usage,
+    flags: u32,
+    params: *const VerifyParams,
+    status: &mut VerifyStatus,
+) -> Result<(), u32> {
+    use super::super::guest_writable;
+    if !guest_readable(usage, 1)
+        || flags & !15 != 0
+        || (!status.ctl.is_null() && !guest_writable(status.ctl, 1))
+        || (!status.signer.is_null() && !guest_writable(status.signer, 1))
+        || (!status.ctl.is_null() && status.ctl == status.signer)
+    {
+        return Err(INVALID_ARG);
+    }
+    let p = if params.is_null() {
+        std::mem::zeroed::<VerifyParams>()
+    } else {
+        if !guest_readable(params, 1) {
+            return Err(INVALID_ARG);
+        }
+        let p = params.read_unaligned();
+        if p.size as usize != size_of::<VerifyParams>() {
+            return Err(INVALID_ARG);
+        }
+        p
+    };
+    if p.count > 256
+        || !guest_readable(p.stores, p.count as usize)
+        || p.signer_count > 256
+        || !guest_readable(p.signer_stores, p.signer_count as usize)
+    {
+        return Err(INVALID_ARG);
+    }
+    let wanted = UsageFilter {
+        same: flags & 8 == 0,
+        usages: usages(usage)?,
+        list_id: match p.list.cb_data {
+            0 => ListId::Any,
+            u32::MAX => ListId::Absent,
+            _ => ListId::Bytes(blob(addr_of!(p.list))?.to_vec()),
+        },
+        signer: Signer::Any,
+    };
+    if !status.ctl.is_null() {
+        status.ctl.write_unaligned(null_mut());
+    }
+    if !status.signer.is_null() {
+        status.signer.write_unaligned(null_mut());
+    }
+    let mut result = NOT_IN_CTL;
+    for i in 0..p.count.max(1) as usize {
+        let store = if p.count == 0 {
+            super::open_named_system_store("Trust", 0x18000)
+        } else {
+            p.stores.add(i).read_unaligned()
+        };
+        let lists = super::lists::list_bytes(store as usize, super::lists::Kind::Ctl);
+        if p.count == 0 {
+            super::cert_close_store_impl(store);
+        }
+        for bytes in lists? {
+            let ctx =
+                super::cert_create_ctl_context_impl(0x10001, bytes.as_ptr(), bytes.len() as u32);
+            if ctx.is_null() {
+                continue;
+            }
+            let ctl = ctx.cast::<CtlContext>().read_unaligned();
+            let info = ctl.p_ctl_info.cast::<Info>();
+            let verified = (|| -> Result<(u32, u32, *mut c_void), u32> {
+                if !guest_readable(info, 1) || !wanted.matches(info, &bytes) {
+                    return Err(NOT_IN_CTL);
+                }
+                let entry = subject.entry(info).map_err(|_| NOT_IN_CTL)?;
+                let first = addr_of!((*info).entries).read_unaligned();
+                let entry_index = (entry as usize - first as usize) / size_of::<Entry>();
+                let next = addr_of!((*info).next_update).read_unaligned();
+                let this = addr_of!((*info).this_update).read_unaligned();
+                if flags & 4 == 0
+                    && next != 0
+                    && (!(this..=next).contains(&now_filetime()) || this == 0)
+                {
+                    return Err(OFFLINE);
+                }
+                let mut signer = null_mut();
+                let mut index = 0;
+                if pkcs::cms::CryptMsgGetAndVerifySigner(
+                    ctl.h_crypt_msg,
+                    p.signer_count,
+                    p.signer_stores,
+                    u32::from(flags & 2 != 0),
+                    &mut signer,
+                    &mut index,
+                ) == FALSE
+                {
+                    return Err(NO_SIGNER);
+                }
+                Ok((entry_index as u32, index, signer))
+            })();
+            match verified {
+                Ok((entry, index, signer)) => {
+                    status.entry = entry;
+                    status.index = index;
+                    if !status.signer.is_null() {
+                        status.signer.write_unaligned(signer);
+                    } else {
+                        super::cert_free_certificate_context_impl(signer);
+                    }
+                    if !status.ctl.is_null() {
+                        status.ctl.write_unaligned(ctx);
+                    } else {
+                        super::cert_free_ctl_context_impl(ctx);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    if e != NOT_IN_CTL {
+                        result = e;
+                    }
+                    super::cert_free_ctl_context_impl(ctx);
+                }
+            }
+        }
+    }
+    Err(result)
+}
+
+pub unsafe extern "win64" fn CertVerifyCTLUsage(
+    encoding: u32,
+    subject_type: u32,
+    subject: *const c_void,
+    usage: *const c_void,
+    flags: u32,
+    params: *const c_void,
+    status: *mut c_void,
+) -> BOOL {
+    let ptr = status.cast::<VerifyStatus>();
+    if !guest_readable(ptr, 1)
+        || !super::super::guest_writable(ptr, 1)
+        || ptr.cast::<u32>().read_unaligned() != size_of::<VerifyStatus>() as u32
+    {
+        return super::super::crypt_error(INVALID_ARG);
+    }
+    let mut s = ptr.read_unaligned();
+    s.flags = 0;
+    s.entry = 0;
+    s.index = 0;
+    let result = if encoding & 0x10001 == 0 {
+        Err(INVALID_ARG)
+    } else {
+        Subject::read(subject_type, subject)
+            .and_then(|subject| verify_usage(subject, usage.cast(), flags, params.cast(), &mut s))
+    };
+    s.error = result.err().unwrap_or(0);
+    ptr.write_unaligned(s);
+    result.map_or_else(super::super::crypt_error, |()| TRUE)
+}

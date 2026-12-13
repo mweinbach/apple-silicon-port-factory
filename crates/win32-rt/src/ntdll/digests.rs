@@ -1,15 +1,15 @@
-//! Caller-owned A_SHA (SHA-1) and MD4 streaming contexts.
+//! Caller-owned A_SHA (SHA-1), MD4 and MD5 streaming contexts.
 //!
 //! Adapted from Wine 12.0-rc2, dlls/ntdll/crypt.c.
 //! Copyright 2001 Nikos Mavroyanopoulos, 2004 Hans Leidekker and Filip Navara.
-//! Based on public domain code by Steve Reid (SHA-1) and Colin Plumb (MD4).
+//! Based on public domain code by Steve Reid (SHA-1) and Colin Plumb (MD4 and MD5).
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
 use std::mem::{offset_of, size_of};
 use std::ptr::{addr_of_mut, copy, copy_nonoverlapping};
 
 // Guests can inspect or copy partially consumed contexts. CommonCrypto's
-// opaque streaming handles cannot represent these two NT layouts.
+// opaque streaming handles cannot represent these NT layouts.
 #[repr(C)]
 struct ShaCtx {
     reserved: [u32; 6],
@@ -253,6 +253,110 @@ pub unsafe extern "win64" fn MD4Final(ctx: *mut u8) {
         .write_unaligned(state.map(u32::to_le));
 }
 
+// NT's MD5_CTX puts the two count words first, unlike MD4_CTX.
+#[repr(C)]
+struct Md5Ctx {
+    bits: u64,
+    state: [u32; 4],
+    buffer: [u8; 64],
+    digest: [u8; 16],
+}
+const _: () = {
+    assert!(size_of::<Md5Ctx>() == 104);
+    assert!(offset_of!(Md5Ctx, state) == 8);
+    assert!(offset_of!(Md5Ctx, buffer) == 24);
+    assert!(offset_of!(Md5Ctx, digest) == 88);
+};
+
+fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
+    // RFC 1321 sections 3.4 and A.3. The indexing pattern is periodic
+    // within each round and every addition is modulo 2^32.
+    const ROTATIONS: [[u32; 4]; 4] = [
+        [7, 12, 17, 22],
+        [5, 9, 14, 20],
+        [4, 11, 16, 23],
+        [6, 10, 15, 21],
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let input = words(block, u32::from_le_bytes);
+    let [mut a, mut b, mut c, mut d] = *state;
+    for (i, k) in K.into_iter().enumerate() {
+        let (f, index) = match i / 16 {
+            0 => ((b & c) | (!b & d), i),
+            1 => ((d & b) | (!d & c), 5 * i + 1),
+            2 => (b ^ c ^ d, 3 * i + 5),
+            _ => (c ^ (b | !d), 7 * i),
+        };
+        let rotated = a
+            .wrapping_add(f)
+            .wrapping_add(k)
+            .wrapping_add(input[index & 15])
+            .rotate_left(ROTATIONS[i / 16][i % 4]);
+        [a, b, c, d] = [d, b.wrapping_add(rotated), b, c];
+    }
+    for (word, value) in state.iter_mut().zip([a, b, c, d]) {
+        *word = word.wrapping_add(value);
+    }
+}
+
+pub unsafe extern "win64" fn MD5Init(ctx: *mut u8) {
+    if ctx.is_null() {
+        return;
+    }
+    let ctx = ctx.cast::<Md5Ctx>();
+    addr_of_mut!((*ctx).bits).write_unaligned(0);
+    addr_of_mut!((*ctx).state).write_unaligned([0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]);
+}
+
+pub unsafe extern "win64" fn MD5Update(ctx: *mut u8, data: *const u8, len: u32) {
+    if ctx.is_null() || data.is_null() || len == 0 {
+        return;
+    }
+    let ctx = ctx.cast::<Md5Ctx>();
+    let bits = addr_of_mut!((*ctx).bits);
+    let count = bits.read_unaligned();
+    bits.write_unaligned(count.wrapping_add(u64::from(len) << 3));
+    let mut state = addr_of_mut!((*ctx).state).read_unaligned();
+    absorb(
+        addr_of_mut!((*ctx).buffer),
+        ((count >> 3) & 63) as usize,
+        data,
+        len as usize,
+        |block| md5_block(&mut state, block),
+    );
+    addr_of_mut!((*ctx).state).write_unaligned(state);
+}
+
+pub unsafe extern "win64" fn MD5Final(ctx: *mut u8) {
+    if ctx.is_null() {
+        return;
+    }
+    let ctx = ctx.cast::<Md5Ctx>();
+    let count = addr_of_mut!((*ctx).bits).read_unaligned();
+    let mut state = addr_of_mut!((*ctx).state).read_unaligned();
+    finish(
+        addr_of_mut!((*ctx).buffer),
+        ((count >> 3) & 63) as usize,
+        count.to_le_bytes(),
+        |block| md5_block(&mut state, block),
+    );
+    addr_of_mut!((*ctx).state).write_unaligned(state);
+    addr_of_mut!((*ctx).digest)
+        .cast::<[u32; 4]>()
+        .write_unaligned(state.map(u32::to_le));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +375,9 @@ mod tests {
             ("MD4Init", MD4Init as CtxFn as *const ()),
             ("MD4Update", MD4Update as UpdateFn as *const ()),
             ("MD4Final", MD4Final as CtxFn as *const ()),
+            ("MD5Init", MD5Init as CtxFn as *const ()),
+            ("MD5Update", MD5Update as UpdateFn as *const ()),
+            ("MD5Final", MD5Final as CtxFn as *const ()),
         ] {
             let direct = crate::ntdll::EXPORTS
                 .iter()
@@ -352,6 +459,35 @@ mod tests {
                 MD4Final(resumed_md4.as_mut_ptr());
                 assert_eq!(result.as_slice(), Digest::Sha1.hash(input), "SHA-1 {len}");
                 assert_eq!(&resumed_md4[88..], Digest::Md4.hash(input), "MD4 {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn md5_uses_count_first_and_supports_forked_unaligned_contexts() {
+        let data: [u8; 513] = std::array::from_fn(|i| (17 * i + 1) as u8);
+        for n in [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 512] {
+            let mut bytes = [0xacu8; 106];
+            let msg = &data[1..1 + n];
+            unsafe {
+                let p = bytes.as_mut_ptr().add(1);
+                MD5Init(p);
+                assert_eq!(p.cast::<u64>().read_unaligned(), 0);
+                assert_eq!(p.add(8).cast::<u32>().read_unaligned(), 0x67452301);
+                assert_eq!(&bytes[25..], &[0xac; 81]);
+                MD5Update(p, std::ptr::null(), 1);
+                MD5Update(p, msg.as_ptr(), (n / 3) as u32);
+                let mut other = bytes;
+                let q = other.as_mut_ptr().add(1);
+                MD5Update(q, msg.as_ptr().add(n / 3), (n - n / 3) as u32);
+                MD5Final(q);
+                assert_eq!((other[0], other[105]), (0xac, 0xac));
+                assert_eq!(&other[1..9], &(8 * n as u64).to_le_bytes());
+                assert_eq!(&other[81..89], &other[1..9]);
+                assert_eq!(&other[9..25], &other[89..105]);
+                assert_eq!(&other[89..105], Digest::Md5.hash(msg), "MD5 {n}");
+                MD5Final(p);
+                assert_eq!(&bytes[89..105], Digest::Md5.hash(&msg[..n / 3]));
             }
         }
     }

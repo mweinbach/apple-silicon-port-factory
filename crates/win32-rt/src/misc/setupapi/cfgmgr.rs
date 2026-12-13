@@ -221,10 +221,17 @@ pub(super) fn snapshot(need_hid: bool, need_pci: bool) -> Vec<DevEntry> {
     devices
 }
 
+fn live_nodes() -> Vec<DevEntry> {
+    let mut nodes = snapshot(true, true);
+    nodes.extend(local::entries(false, false));
+    nodes
+}
+
 fn device(node: u32) -> Option<DevEntry> {
     match node {
         0 | ROOT_DEVINST => None,
         DISPLAY_DEVINST => Some(DevEntry::Display(primary_display_adapter())),
+        0x524f_0001.. => local::by_number(node),
         _ => snapshot(true, false)
             .into_iter()
             .find(|d| d.dev_inst() == node),
@@ -291,13 +298,13 @@ unsafe fn relation(out: *mut u32, node: u32, flags: u32, relation: Relation) -> 
     let value = match (node, relation) {
         (0, _) => return CR_INVALID_DEVNODE,
         (ROOT_DEVINST, Relation::Depth) => 0,
-        (ROOT_DEVINST, Relation::Child) => match snapshot(true, true).first() {
+        (ROOT_DEVINST, Relation::Child) => match live_nodes().first() {
             Some(child) => child.dev_inst(),
             None => return CR_NO_SUCH_DEVNODE,
         },
         (ROOT_DEVINST, _) => return CR_NO_SUCH_DEVNODE,
         (_, Relation::Sibling) => {
-            let nodes = snapshot(true, true);
+            let nodes = live_nodes();
             let Some(i) = nodes.iter().position(|d| d.dev_inst() == node) else {
                 return CR_INVALID_DEVNODE;
             };
@@ -339,6 +346,7 @@ fn node_status(entry: Option<&DevEntry>) -> (u32, u32) {
     match entry {
         None | Some(DevEntry::Root) => (DN_ROOT_ENUMERATED | DN_STARTED, 0),
         Some(DevEntry::Display(_)) => (DN_STARTED, 0),
+        Some(DevEntry::Guest(node, _)) => node.status(),
         Some(DevEntry::Hid { dev, .. }) if dev.connected() => (DN_STARTED | DN_REMOVABLE, 0),
         Some(DevEntry::Hid { .. }) => (DN_HAS_PROBLEM | DN_REMOVABLE, CM_PROB_PHANTOM),
     }
@@ -371,6 +379,9 @@ pub(super) fn instance_entry(id: &str) -> Option<DevEntry> {
         return Some(DevEntry::Root);
     }
     let (bus, _) = id.split_once('\\')?;
+    if bus.eq_ignore_ascii_case("ROOT") {
+        return local::by_id(id);
+    }
     snapshot(bus.eq_ignore_ascii_case("HID"), bus.eq_ignore_ascii_case("PCI"))
         .into_iter()
         .find(|entry| entry.instance_id().eq_ignore_ascii_case(id))
@@ -399,6 +410,9 @@ unsafe fn locate<T: Unit>(out: *mut u32, id: *const T, flags: u32) -> u32 {
     let Some(entry) = instance_entry(&id) else {
         return CR_NO_SUCH_DEVNODE;
     };
+    if flags & 1 == 0 && matches!(&entry, DevEntry::Guest(node, _) if !node.present()) {
+        return CR_NO_SUCH_DEVNODE;
+    }
     out.write_unaligned(entry.dev_inst());
     CR_SUCCESS
 }
@@ -504,7 +518,17 @@ fn id_list(filter: Option<&str>, flags: u32) -> Result<String, u32> {
         result.push_str(ROOT_ID);
         result.push('\0');
     }
-    for device in snapshot(hid, pci) {
+    let guest = local::entries(false, flags & PRESENT == 0).into_iter().filter(|entry| {
+        match flags & !(PRESENT | DO_NOT_GENERATE) {
+            ENUMERATOR => filter.is_some_and(|name| {
+                entry.instance_id().split('\\').next().is_some_and(|s| s.eq_ignore_ascii_case(name))
+            }),
+            CLASS => filter.and_then(crate::misc::ole32::parse_guid_str)
+                .is_some_and(|guid| guid == *entry.class_guid()),
+            _ => true,
+        }
+    });
+    for device in snapshot(hid, pci).into_iter().chain(guest) {
         // Match the guest's published service on actual devnodes only.
         if let Some(name) = service {
             let Some((REG_SZ, data)) = registry_value(&device, 4, true) else {
@@ -534,7 +558,10 @@ fn interface_list(class: [u8; 16], id: Option<&str>, flags: u32) -> Result<Strin
         class == GUID_DEVINTERFACE_DISPLAY_ADAPTER,
     );
     let mut result = String::new();
-    for entry in devices {
+    for entry in devices.into_iter().chain(local::entries(true, flags & 1 != 0)) {
+        if entry.interface_guid() != Some(&class) {
+            continue;
+        }
         if id.is_none_or(|s| s.eq_ignore_ascii_case(&entry.instance_id())) {
             result.push_str(entry.interface_path().ok_or(CR_NO_SUCH_DEVICE_INTERFACE)?);
             result.push('\0');
@@ -650,9 +677,14 @@ unsafe fn enumerator<T: Unit>(index: u32, out: *mut T, len: *mut u32, flags: u32
         return CR_INVALID_FLAG;
     }
     // The buses supported by get_class_devs exist even with no controller attached.
-    let Some(name) = ["HID\0", "HTREE\0", "PCI\0"].get(index as usize) else {
-        return CR_NO_SUCH_VALUE;
-    };
+    let mut buses = vec!["HID\0", "HTREE\0", "PCI\0"];
+    let guest = local::entries(false, true);
+    for (prefix, name) in [(r"ROOT\", "ROOT\0"), (r"SWD\", "SWD\0")] {
+        if guest.iter().any(|entry| entry.instance_id().starts_with(prefix)) {
+            buses.push(name);
+        }
+    }
+    let Some(&name) = buses.get(index as usize) else { return CR_NO_SUCH_VALUE };
     let data = T::encode(name);
     len.write_unaligned(data.len() as u32);
     if (capacity as usize) < data.len() {
@@ -768,7 +800,7 @@ fn node_property(entry: Option<&DevEntry>, key: Key) -> Option<Value> {
         }
         CHILDREN if entry.is_none() => {
             let mut data = String::new();
-            for child in snapshot(true, true) {
+            for child in live_nodes() {
                 data.push_str(&child.instance_id());
                 data.push('\0');
             }
@@ -853,7 +885,10 @@ fn builtin_keys(entry: &DevEntry, interface: bool) -> Vec<Key> {
         return ROOT_KEYS.to_vec();
     }
     if interface {
-        let mut result = vec![ENABLED, INSTANCE_ID, INTERFACE_CLASS, CONTAINER_ID];
+        let mut result = vec![ENABLED, INSTANCE_ID, INTERFACE_CLASS];
+        if device_container_guid(entry).is_some() {
+            result.push(CONTAINER_ID);
+        }
         if builtin_value(entry, NAME, true).is_some() {
             result.push(NAME);
         }
@@ -1023,6 +1058,9 @@ local_cm!(CM_Get_DevNode_Property_Keys, CM_Get_DevNode_Property_Keys_Ex,
 
 pub(super) fn interface_entry(path: &str) -> Option<DevEntry> {
     let bus = path.split('#').next()?;
+    if bus.eq_ignore_ascii_case(r"\\?\root") {
+        return local::by_path(path);
+    }
     let entries = snapshot(
         bus.eq_ignore_ascii_case(r"\\?\hid"),
         bus.eq_ignore_ascii_case(r"\\?\pci"),
@@ -1280,6 +1318,10 @@ const CLASS_NAME: Key = (DEVICE_CLASS, 3);
 const CLASS_DESCRIPTION: Key = (DEVICE_CLASS, 2);
 const NAME: Key = (crate::com::guid("b725f130-47ef-101a-a5f1-02608c9eebac").to_bytes(), 10);
 
+pub(super) mod local;
+pub use local::*;
+mod ranges;
+pub use ranges::*;
 mod callback;
 use callback::Callback;
 mod relations;

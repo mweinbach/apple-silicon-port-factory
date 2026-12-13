@@ -6,6 +6,7 @@ mod cost;
 mod drive;
 mod files;
 mod font;
+pub(super) mod maintenance;
 mod script;
 mod search;
 mod selection;
@@ -130,9 +131,9 @@ pub(super) struct Plan {
     order: Vec<usize>,
 }
 
-struct Row<'a>(&'a MsiTable, &'a [FieldVal]);
+pub(super) struct Row<'a>(&'a MsiTable, &'a [FieldVal]);
 
-fn rows<'a>(db: &'a MsiDatabase, name: &str) -> impl Iterator<Item = Row<'a>> {
+pub(super) fn rows<'a>(db: &'a MsiDatabase, name: &str) -> impl Iterator<Item = Row<'a>> {
     db.find_table_key(name)
         .and_then(|key| db.tables.get(&key))
         .into_iter()
@@ -143,22 +144,62 @@ impl<'a> Row<'a> {
     fn field(&self, key: &str) -> Option<&'a FieldVal> {
         self.1.get(self.0.col_index(key)?)
     }
-    fn text(&self, key: &str) -> Option<&'a str> {
+    pub(super) fn text(&self, key: &str) -> Option<&'a str> {
         match self.field(key)? {
             FieldVal::Str(s) if !s.is_empty() => Some(s),
             _ => None,
         }
     }
-    fn number(&self, key: &str) -> Option<i32> {
+    pub(super) fn number(&self, key: &str) -> Option<i32> {
         match self.field(key)? {
             FieldVal::Int(n) => Some(*n),
             FieldVal::Str(s) => s.parse().ok(),
             _ => None,
         }
     }
-    fn required(&self, key: &str) -> Result<&'a str, u32> {
+    pub(super) fn required(&self, key: &str) -> Result<&'a str, u32> {
         self.text(key).ok_or(ERROR_INSTALL_PACKAGE_INVALID)
     }
+}
+
+/// Resolve the complete tree before publishing anything. Even though MSI
+/// identifiers are case sensitive, the registry value names are not.
+pub(super) fn advertised_features(
+    db: &MsiDatabase,
+    properties: &HashMap<String, String>,
+) -> Result<Vec<(String, String)>, u32> {
+    let mut plan = Plan::load(db)?;
+    for row in rows(db, "Condition") {
+        let key = row.required("Feature_")?;
+        let index = plan.feature_ids.get(key).ok_or(ERROR_INSTALL_PACKAGE_INVALID)?;
+        let level = row.number("Level").filter(|n| (0..=32767).contains(n))
+            .ok_or(ERROR_INSTALL_PACKAGE_INVALID)?;
+        let expression = row.text("Condition").unwrap_or_default();
+        match condition::evaluate_properties(properties, expression) {
+            MSICONDITION_TRUE => plan.features[*index].level = level,
+            MSICONDITION_FALSE | MSICONDITION_NONE => (),
+            _ => return Err(ERROR_INSTALL_PACKAGE_INVALID),
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut values = Vec::with_capacity(plan.features.len());
+    for id in &plan.order {
+        let f = &plan.features[*id];
+        if f.name.len() > 38
+            || !f.name.bytes().enumerate().all(|(i, c)| {
+                c.is_ascii_alphabetic() || c == b'_' || (i > 0 && (c.is_ascii_digit() || c == b'.'))
+            })
+            || !seen.insert(f.name.to_ascii_lowercase())
+        {
+            return Err(ERROR_INSTALL_PACKAGE_INVALID);
+        }
+        let mut parent = f.parent.map(|id| plan.features[id].name.clone()).unwrap_or_default();
+        if f.level <= 0 || !f.can_advertise() {
+            parent.insert(0, '\u{6}');
+        }
+        values.push((f.name.clone(), parent));
+    }
+    Ok(values)
 }
 
 impl Plan {
@@ -788,6 +829,13 @@ pub(super) fn installed_path_exists(path: &str) -> bool {
     Drives(crate::path::list_mounts()).existing(path).is_some()
 }
 
+pub(super) fn installed_file_exists(path: &str) -> bool {
+    let drives = Drives(crate::path::list_mounts());
+    drives.existing(path).is_some_and(|host| {
+        host.is_file() && drive::open(path, &host).is_some()
+    })
+}
+
 fn installed_directory(product: &str, guid: &str, context: u32, c: &Component) -> Option<String> {
     // Registry and ODBC key paths do not describe target directories.
     if c.attrs & (0x04 | 0x20) != 0 || c.directory.is_empty() {
@@ -1174,3 +1222,5 @@ pub unsafe extern "win64" fn MsiGetProductInfoFromScriptW(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use self::tests::{insert as insert_test_rows, Root as TestRoot};

@@ -186,6 +186,7 @@ pub(in crate::user32) fn remember_active_popup(hwnd: usize) {
 }
 
 pub(in crate::user32) fn last_active_popup(hwnd: HWND) -> HWND {
+    if !desktop_handle_allowed(hwnd as usize) { return std::ptr::null_mut(); }
     if hwnd as usize == DESKTOP_HWND {
         return hwnd;
     }
@@ -317,8 +318,7 @@ pub unsafe extern "win64" fn PaintDesktop(hdc: usize) -> BOOL {
         set_error(6); // ERROR_INVALID_HANDLE
         return FALSE;
     }
-    // SPI_GETDESKWALLPAPER reports an empty path for the virtual desktop.
-    // Its configurable solid COLOR_BACKGROUND brush is the entire desktop.
+    // The guest desktop uses a solid color behind its optional centered bitmap.
     let mut client = RECT::default();
     if GetClientRect(GetDesktopWindow(), &mut client) == FALSE {
         return FALSE;
@@ -327,5 +327,8 @@ pub unsafe extern "win64" fn PaintDesktop(hdc: usize) -> BOOL {
     if brush == 0 {
         return FALSE;
     }
-    misc::FillRect(hdc, &client, brush)
+    if misc::FillRect(hdc, &client, brush) == FALSE {
+        return FALSE;
+    }
+    misc::paint_wallpaper(hdc, client)
 }

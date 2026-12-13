@@ -10,6 +10,7 @@ pub(in crate::user32) struct OwnerSignal(Arc<Reply>);
 impl OwnerSignal {
     pub(in crate::user32) fn new() -> Self {
         Self(Arc::new(Reply {
+            callback: None,
             result: Guarded::new(None),
             obj_id: crate::wait_trace::next_object_id(),
             last_signal: crate::wait_trace::LastSignalStamp::new(),

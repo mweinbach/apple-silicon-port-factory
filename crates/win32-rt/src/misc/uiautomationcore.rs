@@ -37,6 +37,51 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod cache;
+use cache::from_point;
+mod pattern;
+use pattern::{move_to, resize, rotate, set_percent, set_range};
+pub use pattern::{
+    DockPattern_SetDockPosition, ExpandCollapsePattern_Collapse, ExpandCollapsePattern_Expand,
+    GridPattern_GetItem, InvokePattern_Invoke, ItemContainerPattern_FindItemByProperty,
+    LegacyIAccessiblePattern_DoDefaultAction, LegacyIAccessiblePattern_GetIAccessible, LegacyIAccessiblePattern_Select,
+    LegacyIAccessiblePattern_SetValue, MultipleViewPattern_GetViewName, MultipleViewPattern_SetCurrentView,
+    ScrollItemPattern_ScrollIntoView, ScrollPattern_Scroll, SelectionItemPattern_AddToSelection,
+    SelectionItemPattern_RemoveFromSelection, SelectionItemPattern_Select, SynchronizedInputPattern_Cancel,
+    SynchronizedInputPattern_StartListening, TextPattern_GetSelection, TextPattern_GetVisibleRanges,
+    TextPattern_RangeFromChild, TextPattern_RangeFromPoint, TextPattern_get_DocumentRange,
+    TextPattern_get_SupportedTextSelection, TextRange_AddToSelection, TextRange_Clone,
+    TextRange_Compare, TextRange_CompareEndpoints, TextRange_ExpandToEnclosingUnit,
+    TextRange_FindAttribute, TextRange_FindText, TextRange_GetAttributeValue,
+    TextRange_GetBoundingRectangles, TextRange_GetChildren, TextRange_GetEnclosingElement,
+    TextRange_GetText, TextRange_Move, TextRange_MoveEndpointByRange,
+    TextRange_MoveEndpointByUnit, TextRange_RemoveFromSelection, TextRange_ScrollIntoView,
+    TextRange_Select, TogglePattern_Toggle, UiaGetErrorDescription,
+    UiaGetPatternProvider, UiaHPatternObjectFromVariant, UiaHTextRangeFromVariant,
+    UiaPatternRelease, UiaSetFocus, UiaTextRangeRelease,
+    ValuePattern_SetValue, VirtualizedItemPattern_Realize, WindowPattern_Close,
+    WindowPattern_SetWindowVisualState, WindowPattern_WaitForInputIdle,
+};
+// @exports DockPattern_SetDockPosition ExpandCollapsePattern_Collapse ExpandCollapsePattern_Expand
+// @exports GridPattern_GetItem InvokePattern_Invoke ItemContainerPattern_FindItemByProperty
+// @exports LegacyIAccessiblePattern_DoDefaultAction LegacyIAccessiblePattern_GetIAccessible LegacyIAccessiblePattern_Select
+// @exports LegacyIAccessiblePattern_SetValue MultipleViewPattern_GetViewName MultipleViewPattern_SetCurrentView
+// @exports ScrollItemPattern_ScrollIntoView ScrollPattern_Scroll SelectionItemPattern_AddToSelection
+// @exports SelectionItemPattern_RemoveFromSelection SelectionItemPattern_Select SynchronizedInputPattern_Cancel
+// @exports SynchronizedInputPattern_StartListening TextPattern_GetSelection TextPattern_GetVisibleRanges
+// @exports TextPattern_RangeFromChild TextPattern_RangeFromPoint TextPattern_get_DocumentRange
+// @exports TextPattern_get_SupportedTextSelection TextRange_AddToSelection TextRange_Clone
+// @exports TextRange_Compare TextRange_CompareEndpoints TextRange_ExpandToEnclosingUnit
+// @exports TextRange_FindAttribute TextRange_FindText TextRange_GetAttributeValue
+// @exports TextRange_GetBoundingRectangles TextRange_GetChildren TextRange_GetEnclosingElement
+// @exports TextRange_GetText TextRange_Move TextRange_MoveEndpointByRange
+// @exports TextRange_MoveEndpointByUnit TextRange_RemoveFromSelection TextRange_ScrollIntoView
+// @exports TextRange_Select TogglePattern_Toggle UiaGetErrorDescription
+// @exports UiaGetPatternProvider UiaHPatternObjectFromVariant UiaHTextRangeFromVariant
+// @exports UiaPatternRelease UiaSetFocus UiaTextRangeRelease
+// @exports ValuePattern_SetValue VirtualizedItemPattern_Realize WindowPattern_Close
+// @exports WindowPattern_SetWindowVisualState WindowPattern_WaitForInputIdle
+
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 // ---------------------------------------------------------------------------
@@ -324,12 +369,61 @@ pub unsafe extern "win64" fn UiaHostProviderFromHwnd(
 /// Owned COM reference wrapper allowing `UiaGetPropertyValue` to keep a node's
 /// provider alive via `Arc::clone` without invoking guest `IUnknown::AddRef`
 /// while holding `nodes_table().lock()`.
-struct ProviderRef(*mut c_void);
+struct ProviderRef(*mut c_void, Arc<AtomicBool>);
+
+// All views of one live provider share a disconnect flag. A weak entry
+// also covers the interval after a callback released the last node while
+// an earlier lookup still owns a pattern, cache result or range.
+type ProviderStates = Mutex<HashMap<usize, std::sync::Weak<AtomicBool>>>;
+static STATES: std::sync::LazyLock<ProviderStates> = std::sync::LazyLock::new(Default::default);
+
+impl ProviderRef {
+    fn owned(interface: *mut c_void) -> Arc<Self> {
+        let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
+        let state = states.entry(interface as usize).or_default();
+        let flag = state.upgrade().unwrap_or_else(|| {
+            let flag = Arc::new(AtomicBool::new(false));
+            *state = Arc::downgrade(&flag);
+            flag
+        });
+        Arc::new(Self(interface, flag))
+    }
+
+    fn invalidate(target: Option<usize>) {
+        let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
+        states.retain(|id, entry| {
+            let Some(flag) = entry.upgrade() else { return false };
+            if target.is_none_or(|target| target == *id) {
+                flag.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn disconnected(&self) -> bool {
+        self.1.load(Ordering::Acquire)
+    }
+
+    fn disconnect(&self) {
+        self.1.store(true, Ordering::Release);
+    }
+}
 unsafe impl Send for ProviderRef {}
 unsafe impl Sync for ProviderRef {}
 
 impl Drop for ProviderRef {
     fn drop(&mut self) {
+        {
+            let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
+            let id = self.0 as usize;
+            if Arc::strong_count(&self.1) == 1 && states.get(&id).is_some_and(|entry| {
+                entry.as_ptr() == Arc::as_ptr(&self.1)
+            }) {
+                states.remove(&id);
+            }
+        }
         if !self.0.is_null() {
             unsafe { com_call_release(self.0) };
         }
@@ -342,6 +436,39 @@ struct UiaNode {
     disconnected: bool,
 }
 unsafe impl Send for UiaNode {}
+
+impl UiaNode {
+    fn disconnect(&mut self) {
+        self.disconnected = true;
+        if let Some(provider) = &self.provider {
+            provider.disconnect();
+        }
+    }
+
+    fn unavailable(&self) -> bool {
+        self.disconnected || self.provider.as_ref().is_some_and(|p| p.disconnected())
+    }
+}
+
+// Snapshots pin the provider during guest callbacks. No guest reference
+// count or provider method is invoked with a handle-table lock held.
+fn snapshot(handle: HANDLE) -> Result<UiaNode, HRESULT> {
+    let table = nodes_table().lock().unwrap_or_else(|e| e.into_inner());
+    let node = table.get(&(handle as usize)).ok_or(E_INVALIDARG)?;
+    if node.unavailable() {
+        return Err(UIA_E_ELEMENTNOTAVAILABLE);
+    }
+    Ok(UiaNode { hwnd: node.hwnd, provider: node.provider.clone(), disconnected: false })
+}
+
+fn publish_node(node: UiaNode) -> Result<HANDLE, HRESULT> {
+    let mut table = nodes_table().lock().unwrap_or_else(|e| e.into_inner());
+    table.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+    let handle = NEXT_NODE_HANDLE.fetch_add(1, Ordering::Relaxed);
+    table.insert(handle, node);
+    Ok(handle as HANDLE)
+}
+
 
 static NEXT_UIA_TOKEN: AtomicIsize = AtomicIsize::new(0x0002_0001);
 static NEXT_EVENT_HANDLE: AtomicUsize = AtomicUsize::new(0x0003_0001);
@@ -358,9 +485,9 @@ fn provider_tokens() -> &'static Mutex<HashMap<isize, (usize, usize)>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn hwnd_providers() -> &'static Mutex<HashMap<usize, usize>> {
+fn hwnd_providers() -> &'static Mutex<HashMap<usize, Arc<ProviderRef>>> {
     // hwnd -> last registered server-side provider
-    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    static MAP: OnceLock<Mutex<HashMap<usize, Arc<ProviderRef>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -387,12 +514,9 @@ pub unsafe extern "win64" fn UiaReturnRawElementProvider(
         // hwnd_providers and provider_tokens for this HWND and release outside locks.
         let target_hwnd = hwnd as usize;
         let mut to_release = Vec::new();
-        {
-            if let Some(p) =
-                hwnd_providers().lock().unwrap_or_else(|e| e.into_inner()).remove(&target_hwnd)
-            {
-                to_release.push(p);
-            }
+        let registered = hwnd_providers().lock().unwrap_or_else(|e| e.into_inner()).remove(&target_hwnd);
+        if let Some(provider) = &registered {
+            provider.disconnect();
         }
         {
             let mut pt = provider_tokens().lock().unwrap_or_else(|e| e.into_inner());
@@ -413,14 +537,15 @@ pub unsafe extern "win64" fn UiaReturnRawElementProvider(
     if lparam != UIA_ROOT_OBJECT_ID || elprov.is_null() {
         return 0;
     }
+    if pattern::validate_unknown(elprov).is_err() {
+        return 0;
+    }
     com_call_add_ref(elprov);
     let old = hwnd_providers()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(hwnd as usize, elprov as usize);
-    if let Some(prev) = old {
-        com_call_release(prev as *mut c_void);
-    }
+        .insert(hwnd as usize, ProviderRef::owned(elprov));
+    drop(old);
     com_call_add_ref(elprov);
     let tok = NEXT_UIA_TOKEN.fetch_add(1, Ordering::Relaxed);
     provider_tokens()
@@ -447,17 +572,20 @@ pub unsafe extern "win64" fn UiaDisconnectProvider(elprov: *mut c_void) -> HRESU
     }
     let target = elprov as usize;
     let mut to_release = Vec::new();
+    let mut registered = Vec::new();
     {
         let mut hp = hwnd_providers().lock().unwrap_or_else(|e| e.into_inner());
-        hp.retain(|_, v| {
-            if *v == target {
-                to_release.push(*v);
+        hp.retain(|_, provider| {
+            if provider.0 as usize == target {
+                provider.disconnect();
+                registered.push(Arc::clone(provider));
                 false
             } else {
                 true
             }
         });
     }
+    ProviderRef::invalidate(Some(target));
     {
         let mut pt = provider_tokens().lock().unwrap_or_else(|e| e.into_inner());
         pt.retain(|_, (_, v)| {
@@ -473,7 +601,7 @@ pub unsafe extern "win64" fn UiaDisconnectProvider(elprov: *mut c_void) -> HRESU
         let mut nodes = nodes_table().lock().unwrap_or_else(|e| e.into_inner());
         for node in nodes.values_mut() {
             if node.provider.as_ref().is_some_and(|p| p.0 as usize == target) {
-                node.disconnected = true;
+                node.disconnect();
             }
         }
     }
@@ -485,12 +613,14 @@ pub unsafe extern "win64" fn UiaDisconnectProvider(elprov: *mut c_void) -> HRESU
 
 pub unsafe extern "win64" fn UiaDisconnectAllProviders() -> HRESULT {
     let mut to_release = Vec::new();
-    {
+    let registered = {
         let mut hp = hwnd_providers().lock().unwrap_or_else(|e| e.into_inner());
-        for (_, v) in hp.drain() {
-            to_release.push(v);
-        }
+        std::mem::take(&mut *hp)
+    };
+    for provider in registered.values() {
+        provider.disconnect();
     }
+    ProviderRef::invalidate(None);
     {
         let mut pt = provider_tokens().lock().unwrap_or_else(|e| e.into_inner());
         for (_, (_, v)) in pt.drain() {
@@ -500,7 +630,7 @@ pub unsafe extern "win64" fn UiaDisconnectAllProviders() -> HRESULT {
     {
         let mut nodes = nodes_table().lock().unwrap_or_else(|e| e.into_inner());
         for node in nodes.values_mut() {
-            node.disconnected = true;
+            node.disconnect();
         }
     }
     for p in to_release {
@@ -514,45 +644,35 @@ pub unsafe extern "win64" fn UiaRegisterProviderCallback(cb: *const c_void) {
 }
 
 pub unsafe extern "win64" fn UiaNodeFromHandle(hwnd: HWND, out: *mut HANDLE) -> HRESULT {
-    if out.is_null() {
+    if pattern::output(out).is_err() || IsWindow(hwnd) == FALSE {
         return E_INVALIDARG;
     }
-    std::ptr::write_unaligned(out, std::ptr::null_mut());
-    if IsWindow(hwnd) == FALSE {
-        return E_INVALIDARG;
-    }
-    let mut prov: *mut c_void = std::ptr::null_mut();
-    let hr = UiaHostProviderFromHwnd(hwnd, &mut prov);
-    if hr < 0 {
-        return hr;
-    }
-    let h = NEXT_NODE_HANDLE.fetch_add(1, Ordering::Relaxed);
-    let prov_ref = if prov.is_null() { None } else { Some(Arc::new(ProviderRef(prov))) };
-    nodes_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(h, UiaNode { hwnd, provider: prov_ref, disconnected: false });
-    std::ptr::write_unaligned(out, h as HANDLE);
-    S_OK
+    let registered = hwnd_providers().lock().unwrap_or_else(|e| e.into_inner())
+        .get(&(hwnd as usize)).cloned();
+    let provider = match registered {
+        Some(provider) => provider,
+        None => {
+            let mut raw = std::ptr::null_mut();
+            let hr = UiaHostProviderFromHwnd(hwnd, &mut raw);
+            if hr < 0 {
+                return hr;
+            }
+            ProviderRef::owned(raw)
+        }
+    };
+    pattern::store(out, publish_node(UiaNode { hwnd, provider: Some(provider), disconnected: false }))
 }
 
 pub unsafe extern "win64" fn UiaNodeFromProvider(elprov: *mut c_void, out: *mut HANDLE) -> HRESULT {
-    if out.is_null() {
-        return E_INVALIDARG;
-    }
-    std::ptr::write_unaligned(out, std::ptr::null_mut());
-    if elprov.is_null() {
+    if pattern::output(out).is_err() || pattern::validate_unknown(elprov).is_err() {
         return E_INVALIDARG;
     }
     com_call_add_ref(elprov);
-    let prov_ref = Arc::new(ProviderRef(elprov));
-    let h = NEXT_NODE_HANDLE.fetch_add(1, Ordering::Relaxed);
-    nodes_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(h, UiaNode { hwnd: std::ptr::null_mut(), provider: Some(prov_ref), disconnected: false });
-    std::ptr::write_unaligned(out, h as HANDLE);
-    S_OK
+    pattern::store(out, publish_node(UiaNode {
+        hwnd: std::ptr::null_mut(),
+        provider: Some(ProviderRef::owned(elprov)),
+        disconnected: false,
+    }))
 }
 
 pub unsafe extern "win64" fn UiaNodeRelease(hnode: HANDLE) -> BOOL {
@@ -588,15 +708,11 @@ pub unsafe extern "win64" fn UiaGetRootNode(out: *mut HANDLE) -> HRESULT {
 }
 
 pub unsafe extern "win64" fn UiaNodeFromFocus(
-    _req: *mut c_void,
+    req: *mut c_void,
     out_data: *mut *mut c_void,
     out_tree: *mut *mut u16,
 ) -> HRESULT {
-    write_null_out(out_data);
-    if !out_tree.is_null() {
-        std::ptr::write_unaligned(out_tree, std::ptr::null_mut());
-    }
-    E_NOTIMPL
+    cache::focused(req, out_data, out_tree)
 }
 
 pub unsafe extern "win64" fn UiaGetPropertyValue(
@@ -618,7 +734,7 @@ pub unsafe extern "win64" fn UiaGetPropertyValue(
         let Some(node) = map.get(&(hnode as usize)) else {
             return E_INVALIDARG;
         };
-        if node.disconnected {
+        if node.unavailable() {
             return UIA_E_ELEMENTNOTAVAILABLE;
         }
         node.provider.as_ref().map(Arc::clone)
@@ -628,6 +744,9 @@ pub unsafe extern "win64" fn UiaGetPropertyValue(
     };
     let mut v = Variant { vt: VT_EMPTY, r1: 0, r2: 0, r3: 0, val1: 0, val2: 0 };
     // IRawElementProviderSimple::GetPropertyValue is slot 5.
+    if let Err(hr) = crate::misc::combase::interface::method(prov.0, 5) {
+        return hr;
+    }
     let hr = com_call_slot(
         prov.0,
         5,
@@ -655,7 +774,7 @@ pub unsafe extern "win64" fn UiaGetRuntimeId(hnode: HANDLE, out_sa: *mut *mut c_
         let Some(node) = map.get(&(hnode as usize)) else {
             return E_INVALIDARG;
         };
-        if node.disconnected {
+        if node.unavailable() {
             return UIA_E_ELEMENTNOTAVAILABLE;
         }
         node.hwnd
@@ -679,16 +798,24 @@ pub unsafe extern "win64" fn UiaHUiaNodeFromVariant(
     var: *const Variant,
     out: *mut HANDLE,
 ) -> HRESULT {
-    if out.is_null() {
+    if pattern::output(out).is_err() {
         return E_INVALIDARG;
     }
-    std::ptr::write_unaligned(out, std::ptr::null_mut());
-    if var.is_null() {
-        return E_INVALIDARG;
+    let Ok(value) = pattern::read(var) else { return E_INVALIDARG };
+    if value.vt == pattern::VT_I8 {
+        if value.val1 == 0 {
+            return S_OK;
+        }
+        return pattern::store(out, snapshot(value.val1 as HANDLE).and_then(publish_node));
     }
-    let v = std::ptr::read_unaligned(var);
-    if v.vt == VT_UNKNOWN && v.val1 != 0 {
-        return UiaNodeFromProvider(v.val1 as usize as *mut c_void, out);
+    if value.vt == VT_UNKNOWN {
+        if value.val1 == 0 {
+            return S_OK;
+        }
+        return match pattern::query(value.val1 as *mut c_void, &IID_IRAW_ELEMENT_PROVIDER_SIMPLE) {
+            Ok(simple) => UiaNodeFromProvider(simple.as_ptr(), out),
+            Err(hr) => hr,
+        };
     }
     E_INVALIDARG
 }
@@ -725,18 +852,14 @@ pub unsafe extern "win64" fn UiaFind(
 }
 
 pub unsafe extern "win64" fn UiaGetUpdatedCache(
-    _hnode: HANDLE,
-    _req: *mut c_void,
-    _norm: i32,
-    _cond: *mut c_void,
+    hnode: HANDLE,
+    req: *mut c_void,
+    norm: i32,
+    cond: *mut c_void,
     out_data: *mut *mut c_void,
     out_tree: *mut *mut u16,
 ) -> HRESULT {
-    write_null_out(out_data);
-    if !out_tree.is_null() {
-        std::ptr::write_unaligned(out_tree, std::ptr::null_mut());
-    }
-    E_NOTIMPL
+    cache::updated(hnode, req, norm, cond, out_data, out_tree)
 }
 
 pub unsafe extern "win64" fn UiaProviderFromIAccessible(
@@ -1333,10 +1456,18 @@ pub unsafe extern "win64" fn DllUnregisterServer() -> HRESULT {
     S_OK
 }
 
-pub static EXTRA_EXPORTS: &[Export] = &[Export {
-    name: "UiaRaiseAsyncContentLoadedEvent",
-    ptr: Ptr(crate::bridge_entry!(uia_raise_async_content_loaded_event_impl)),
-}];
+pub static EXTRA_EXPORTS: &[Export] = &[
+    Export { name: "UiaNodeFromPoint", ptr: Ptr(crate::bridge_entry!(from_point)) },
+    Export {
+        name: "UiaRaiseAsyncContentLoadedEvent",
+        ptr: Ptr(crate::bridge_entry!(uia_raise_async_content_loaded_event_impl)),
+    },
+    Export { name: "RangeValuePattern_SetValue", ptr: Ptr(crate::bridge_entry!(set_range)) },
+    Export { name: "ScrollPattern_SetScrollPercent", ptr: Ptr(crate::bridge_entry!(set_percent)) },
+    Export { name: "TransformPattern_Move", ptr: Ptr(crate::bridge_entry!(move_to)) },
+    Export { name: "TransformPattern_Resize", ptr: Ptr(crate::bridge_entry!(resize)) },
+    Export { name: "TransformPattern_Rotate", ptr: Ptr(crate::bridge_entry!(rotate)) },
+];
 
 #[cfg(test)]
 mod tests {

@@ -5,7 +5,11 @@
 
 pub(in crate::misc) mod exceptions;
 pub(in crate::misc) mod floating;
+pub(in crate::misc) mod precision;
+pub(in crate::misc) mod startup;
+pub(in crate::misc) mod tentox;
 pub(in crate::misc) mod threading;
+pub(in crate::misc) mod tss;
 
 pub(super) unsafe fn flush_standard(version: u32, wide: bool) {
     super::standard::flush(version, wide);
@@ -208,6 +212,49 @@ pub(in crate::misc) unsafe extern "win64" fn toupper(ch: i32, ctype: *const u32)
     msvcp_win::mpw_toupper(ch, page(ctype))
 }
 
+pub(in crate::misc) extern "win64" fn yes60(_object: *const c_void) -> *const c_char {
+    c"yes".as_ptr()
+}
+
+pub(in crate::misc) extern "win64" fn no60(_object: *const c_void) -> *const c_char {
+    c"no".as_ptr()
+}
+
+// _GetLocaleForCP borrows a VC10 _locale_t. It is shared by code page
+// until CRT cleanup. Keep the matching MSVCR100 locale layout and let
+// its parser resolve aliases and reject unknown pages.
+static CODE_PAGES: std::sync::Mutex<std::collections::BTreeMap<u32, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+unsafe extern "win64" fn release_code_pages() {
+    let pages = std::mem::take(&mut *crate::thread::defer_lock(&CODE_PAGES));
+    for ptr in pages.into_values() {
+        crate::ucrt::locale::_free_locale(ptr as *mut c_void);
+    }
+}
+
+pub(in crate::misc) unsafe extern "win64" fn locale_for_cp(page: u32) -> *mut c_void {
+    use crate::ucrt::locale::legacy_layout::msvcr100;
+    let mut pages = crate::thread::defer_lock(&CODE_PAGES);
+    if let Some(&locale) = pages.get(&page) {
+        return locale as *mut c_void;
+    }
+    let name = format!(".{page}\0");
+    let locale = msvcr100::_create_locale(0, name.as_ptr());
+    if !locale.is_null() {
+        if pages.is_empty() {
+            let callback = release_code_pages as *const () as usize;
+            crate::register_native_va(callback as u64, callback);
+            if crate::ucrt::runtime::_crt_atexit(callback) != 0 {
+                crate::ucrt::locale::_free_locale(locale);
+                return ptr::null_mut();
+            }
+        }
+        pages.insert(page, locale as usize);
+    }
+    locale
+}
+
 #[cfg(test)]
 pub(in crate::misc) fn check_legacy_numeric(exports: &[crate::Export], version: u32) {
     let entry = |name: &str| {
@@ -331,5 +378,20 @@ pub(in crate::misc) fn check_legacy_numeric(exports: &[crate::Export], version: 
             assert_eq!(addr(), entry("?_BADOFF@std@@3_JB").cast());
             assert_eq!(addr().read_unaligned(), -1);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn vc10_code_page_locales_are_stable_separate_and_validated() {
+    unsafe {
+        let western = locale_for_cp(1252);
+        let japanese = locale_for_cp(932);
+        assert!(!western.is_null() && !japanese.is_null());
+        assert_ne!(western, japanese);
+        assert_eq!(locale_for_cp(1252), western);
+        assert_eq!(crate::ucrt::locale::locale_obj_cp(western), 1252);
+        assert_eq!(crate::ucrt::locale::locale_obj_cp(japanese), 932);
+        assert!(locale_for_cp(0xffff_fffe).is_null());
     }
 }

@@ -151,3 +151,36 @@ fn miniature_cache_reuses_images_and_preserves_slots_when_the_source_changes() {
     drop(copy);
     assert!(old.upgrade().is_none());
 }
+
+#[test]
+fn mini_icon_uses_indirect_rect_and_draws_to_a_guest_bitmap() {
+    use crate::misc::gdi32 as gdi;
+    let _serial = crate::user32::TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cache = MiniCache::default();
+    let (index, _) = cache
+        .get(
+            GUID_DEVCLASS_DISPLAY,
+            Resource::new("shell32.dll", -7, true).unwrap(),
+        )
+        .unwrap();
+    unsafe {
+        let dc = gdi::CreateCompatibleDC(0);
+        let surface = gdi::CreateBitmap(16, 16, 1, 32, [0u8; 1024].as_ptr());
+        let old = gdi::SelectObject(dc, surface);
+        let mut bytes = [0xccu8; 18];
+        let rect = bytes.as_mut_ptr().add(1);
+        rect.cast::<[i32; 4]>().write_unaligned([1, 1, 13, 15]);
+        assert_eq!(draw_mini(&cache, dc, rect, index, 4), Ok(12));
+        assert_eq!(gdi::GetPixel(dc, 0, 0), 0);
+        assert!((1..15).any(|y| (1..13).any(|x| gdi::GetPixel(dc, x, y) != 0)));
+        assert_eq!(draw_mini(&cache, dc, rect, index, 5), Ok(12));
+        assert_eq!(SetupDiDrawMiniIcon(dc, rect, index, 0x8), 0);
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_FLAGS);
+        assert_eq!((bytes[0], bytes[17]), (0xcc, 0xcc));
+        gdi::SelectObject(dc, old);
+        assert_eq!(gdi::DeleteObject(surface), TRUE);
+        assert_eq!(gdi::DeleteDC(dc), TRUE);
+    }
+}

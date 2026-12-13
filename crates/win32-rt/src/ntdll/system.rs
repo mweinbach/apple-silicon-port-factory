@@ -18,6 +18,42 @@ use pe_image::consts::IMAGE_FILE_MACHINE_AMD64;
 use std::ffi::c_void;
 use std::ptr;
 
+// Wine's get_performance_info uses physical + swap capacity and subtracts
+// available bytes. Report guest pages. Keep the observed peak separately
+// from the current sample and leave an unavailable swap contribution out.
+pub(super) fn system_commit_pages(available: u64) -> (u32, u32, u32) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static PEAK: AtomicU32 = AtomicU32::new(0);
+    let ram = crate::process::physical_memory();
+    #[cfg(target_os = "macos")]
+    let (swap, free_swap) = unsafe {
+        let mut stats: libc::xsw_usage = std::mem::zeroed();
+        let mut size = size_of::<libc::xsw_usage>();
+        if libc::sysctlbyname(
+            c"vm.swapusage".as_ptr(),
+            (&mut stats as *mut libc::xsw_usage).cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        ) == 0
+            && size == size_of::<libc::xsw_usage>()
+        {
+            (stats.xsu_total, stats.xsu_avail)
+        } else {
+            (0, 0)
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (swap, free_swap) = (0u64, 0u64);
+    let pages = |value: u64| (value / 0x1000).min(u32::MAX as u64) as u32;
+    let used = ram
+        .saturating_sub(available)
+        .saturating_add(swap.saturating_sub(free_swap));
+    let committed = pages(used);
+    let peak = PEAK.fetch_max(committed, Ordering::Relaxed).max(committed);
+    (committed, pages(ram.saturating_add(swap)), peak)
+}
+
 fn writable<T>(p: *mut T) -> bool {
     !p.is_null() && memory::inaccessible(p as usize, size_of::<T>(), true).is_none()
 }
@@ -582,6 +618,60 @@ mod tests {
     use super::*;
     use crate::handles::CURRENT_PROCESS;
     use std::ptr::{null, null_mut};
+
+    #[test]
+    fn nt_system_queries_expose_commit_pages_and_local_handle_counts() {
+        use super::super::NtQuerySystemInformation;
+        let mut bytes = [0xccu8; 314];
+        let mut size = 0u32;
+        unsafe {
+            let out = bytes.as_mut_ptr().add(1);
+            assert_eq!(
+                NtQuerySystemInformation(2, out, 311, &mut size),
+                STATUS_INFO_LENGTH_MISMATCH
+            );
+            assert_eq!(size, 312);
+            assert_eq!(bytes, [0xcc; 314]);
+            assert_eq!(
+                NtQuerySystemInformation(2, out, 312, &mut size),
+                STATUS_SUCCESS
+            );
+            let [used, limit, peak] = out.add(48).cast::<[u32; 3]>().read_unaligned();
+            assert!(limit > 0 && used <= limit && used <= peak);
+            assert_eq!((bytes[0], bytes[313]), (0xcc, 0xcc));
+            assert_eq!(
+                NtQuerySystemInformation(5, out, 312, &mut size),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                out.add(96).cast::<u32>().read_unaligned(),
+                handles::live_count()
+            );
+            assert_eq!(
+                out.add(200).cast::<u64>().read_unaligned(),
+                memory::committed_private_bytes()
+            );
+            let before = bytes;
+            assert_eq!(
+                NtQuerySystemInformation(18, out, 312, &mut size),
+                STATUS_SUCCESS
+            );
+            assert_eq!(size, 0);
+            assert_eq!(bytes, before);
+            assert_eq!(
+                NtQuerySystemInformation(21, out, 63, &mut size),
+                STATUS_INFO_LENGTH_MISMATCH
+            );
+            assert_eq!(size, 64);
+            assert_eq!(bytes, before);
+            assert_eq!(NtQuerySystemInformation(21, out, 64, &mut size), STATUS_SUCCESS);
+            let (low, high, flags) = memory::guest_file_cache_limits();
+            assert_eq!(out.add(24).cast::<usize>().read_unaligned(), low / 4096);
+            assert_eq!(out.add(32).cast::<usize>().read_unaligned(), high / 4096);
+            assert_eq!(out.add(60).cast::<u32>().read_unaligned(), flags);
+            assert_eq!(&bytes[65..], &before[65..]);
+        }
+    }
 
     #[test]
     fn system_entries_resolve_with_native_widths() {

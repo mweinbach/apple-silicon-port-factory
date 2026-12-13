@@ -29,24 +29,71 @@ unsafe extern "win64" fn guid_from_string_w(src: LPCWSTR, out: *mut GUID) -> BOO
 // shell32.spec forwarders. The known-folder helpers already live in windows_storage.
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#5", ptr: crate::Ptr(notify::SHChangeNotifyUpdateEntryList as *const ()) },
     crate::Export { name: "#15", ptr: crate::Ptr(wine_com::ILGetDisplayName as *const ()) },
     crate::Export { name: "#58", ptr: crate::Ptr(wine_paths::ParseField as *const ()) },
+    crate::Export { name: "#60", ptr: crate::Ptr(wine_prompts::ExitWindowsDialog as *const ()) },
+    crate::Export { name: "#61", ptr: crate::Ptr(wine_prompts::RunFileDlgAW as *const ()) },
+    crate::Export { name: "#65", ptr: crate::Ptr(wine_legacy::InvalidateDriveType as *const ()) },
     crate::Export { name: "#70", ptr: crate::Ptr(wine_com::SHCreateDefClassObject as *const ()) },
     crate::Export { name: "#78", ptr: crate::Ptr(ole_text::copy_n as *const ()) },
     crate::Export { name: "#79", ptr: crate::Ptr(ole_text::copy_n as *const ()) },
     crate::Export { name: "#86", ptr: crate::Ptr(wine_com::SHRegisterDragDrop as *const ()) },
     crate::Export { name: "#87", ptr: crate::Ptr(wine_com::SHRevokeDragDrop as *const ()) },
-    crate::Export { name: "#93", ptr: crate::Ptr(wine_paths::Win32CreateDirectory as *const ()) },
+    crate::Export { name: "#93", ptr: crate::Ptr(Win32CreateDirectory as *const ()) },
     crate::Export { name: "#94", ptr: crate::Ptr(wine_paths::Win32RemoveDirectory as *const ()) },
+    crate::Export { name: "#95", ptr: crate::Ptr(wine_legacy::SHLogILFromFSIL as *const ()) },
     crate::Export { name: "#96", ptr: crate::Ptr(ole_text::strret as *const ()) },
+    crate::Export { name: "#97", ptr: crate::Ptr(wine_open::SHWaitForFileToOpen as *const ()) },
+    crate::Export { name: "#99", ptr: crate::Ptr(wine_windows::SetAppStartingCursor as *const ()) },
+    crate::Export { name: "#104", ptr: crate::Ptr(filemenu::FileMenu_DeleteAllItems as *const ()) },
+    crate::Export { name: "#105", ptr: crate::Ptr(filemenu::FileMenu_DrawItem as *const ()) },
+    crate::Export { name: "#106", ptr: crate::Ptr(filemenu::FileMenu_FindSubMenuByPidl as *const ()) },
+    crate::Export { name: "#107", ptr: crate::Ptr(filemenu::FileMenu_GetLastSelectedItemPidls as *const ()) },
+    crate::Export { name: "#108", ptr: crate::Ptr(filemenu::FileMenu_HandleMenuChar as *const ()) },
+    crate::Export { name: "#109", ptr: crate::Ptr(filemenu::FileMenu_InitMenuPopup as *const ()) },
+    crate::Export { name: "#110", ptr: crate::Ptr(filemenu::FileMenu_InsertUsingPidl as *const ()) },
+    crate::Export { name: "#111", ptr: crate::Ptr(filemenu::FileMenu_Invalidate as *const ()) },
+    crate::Export { name: "#112", ptr: crate::Ptr(filemenu::FileMenu_MeasureItem as *const ()) },
+    crate::Export { name: "#113", ptr: crate::Ptr(filemenu::FileMenu_ReplaceUsingPidl as *const ()) },
+    crate::Export { name: "#114", ptr: crate::Ptr(filemenu::FileMenu_Create as *const ()) },
+    crate::Export { name: "#115", ptr: crate::Ptr(filemenu::FileMenu_AppendItemAW as *const ()) },
+    crate::Export { name: "#116", ptr: crate::Ptr(filemenu::FileMenu_TrackPopupMenuEx as *const ()) },
+    crate::Export { name: "#117", ptr: crate::Ptr(filemenu::FileMenu_DeleteItemByCmd as *const ()) },
+    crate::Export { name: "#118", ptr: crate::Ptr(filemenu::FileMenu_Destroy as *const ()) },
+    crate::Export { name: "#120", ptr: crate::Ptr(filemenu::FileMenu_AbortInitMenu as *const ()) },
+    crate::Export { name: "#121", ptr: crate::Ptr(super::ole32::OleFlushClipboard as *const ()) },
+    crate::Export { name: "#122", ptr: crate::Ptr(wine_execution::RunDLL_CallEntry16 as *const ()) },
     crate::Export { name: "#123", ptr: crate::Ptr(super::ole32::CoFreeUnusedLibraries as *const ()) },
+    crate::Export { name: "#124", ptr: crate::Ptr(filemenu::FileMenu_AppendFilesForPidl as *const ()) },
+    crate::Export { name: "#125", ptr: crate::Ptr(filemenu::FileMenu_AddFilesForPidl as *const ()) },
+    crate::Export { name: "#126", ptr: crate::Ptr(wine_windows::SHOutOfMemoryMessageBox as *const ()) },
+    crate::Export { name: "#127", ptr: crate::Ptr(wine_execution::SHWinHelp as *const ()) },
     crate::Export { name: "#128", ptr: crate::Ptr(DllGetClassObject as *const ()) },
     crate::Export { name: "#130", ptr: crate::Ptr(wine_icons::DAD_DragEnter as *const ()) },
+    crate::Export { name: "#140", ptr: crate::Ptr(filemenu::FileMenu_DeleteItemByIndex as *const ()) },
+    crate::Export { name: "#141", ptr: crate::Ptr(filemenu::FileMenu_DeleteItemByFirstID as *const ()) },
+    crate::Export { name: "#142", ptr: crate::Ptr(filemenu::FileMenu_DeleteSeparator as *const ()) },
+    crate::Export { name: "#143", ptr: crate::Ptr(filemenu::FileMenu_EnableItemByCmd as *const ()) },
+    crate::Export { name: "#144", ptr: crate::Ptr(filemenu::FileMenu_GetItemExtent as *const ()) },
+    crate::Export { name: "#146", ptr: crate::Ptr(wine_execution::RLBuildListOfPaths as *const ()) },
     crate::Export { name: "#148", ptr: crate::Ptr(wine_icons::SHMapIDListToImageListIndexAsync as *const ()) },
+    crate::Export { name: "#151", ptr: crate::Ptr(wine_legacy::SHLoadOLE as *const ()) },
+    crate::Export { name: "#161", ptr: crate::Ptr(wine_execution::SHRunControlPanel as *const ()) },
     crate::Export { name: "#163", ptr: crate::Ptr(ole_text::copy as *const ()) },
+    crate::Export { name: "#166", ptr: crate::Ptr(wine_execution::CallCPLEntry16 as *const ()) },
+    crate::Export { name: "#172", ptr: crate::Ptr(wine_link::SHCreateLinks as *const ()) },
+    crate::Export { name: "#181", ptr: crate::Ptr(wine_legacy::RegisterShellHook as *const ()) },
+    crate::Export { name: "#184", ptr: crate::Ptr(wine_legacy::ArrangeWindows as *const ()) },
     crate::Export { name: "#186", ptr: crate::Ptr(wine_com::ILGetDisplayNameEx as *const ()) },
+    crate::Export { name: "#188", ptr: crate::Ptr(wine_dde::ShellDDEInit as *const ()) },
     crate::Export { name: "#194", ptr: crate::Ptr(wine_propsheet::SHCreatePropSheetExtArrayEx as *const ()) },
+    crate::Export { name: "#198", ptr: crate::Ptr(wine_legacy::SHAbortInvokeCommand as *const ()) },
+    crate::Export { name: "#215", ptr: crate::Ptr(wine_windows::SHStartNetConnectionDialog as *const ()) },
+    crate::Export { name: "#243", ptr: crate::Ptr(wine_legacy::shell32_243 as *const ()) },
     crate::Export { name: "#244", ptr: crate::Ptr(wine_settings::SHInitRestricted as *const ()) },
+    crate::Export { name: "#258", ptr: crate::Ptr(wine_windows::LinkWindow_RegisterClass as *const ()) },
+    crate::Export { name: "#259", ptr: crate::Ptr(wine_windows::LinkWindow_UnregisterClass as *const ()) },
     crate::Export { name: "#520", ptr: crate::Ptr(super::shlwapi::SHAllocShared as *const ()) },
     crate::Export { name: "#521", ptr: crate::Ptr(super::shlwapi::SHLockShared as *const ()) },
     crate::Export { name: "#522", ptr: crate::Ptr(super::shlwapi::SHUnlockShared as *const ()) },
@@ -55,9 +102,11 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#641", ptr: crate::Ptr(SHChangeNotifyDeregister as *const ()) },
     crate::Export { name: "#651", ptr: crate::Ptr(ReadCabinetState as *const ()) },
     crate::Export { name: "#652", ptr: crate::Ptr(wine_settings::WriteCabinetState as *const ()) },
-    crate::Export { name: "#653", ptr: crate::Ptr(wine_paths::PathProcessCommand as *const ()) },
+    crate::Export { name: "#653", ptr: crate::Ptr(PathProcessCommand as *const ()) },
     crate::Export { name: "#660", ptr: crate::Ptr(wine_icons::FileIconInit as *const ()) },
     crate::Export { name: "#704", ptr: crate::Ptr(guid_from_string_w as *const ()) },
+    crate::Export { name: "#714", ptr: crate::Ptr(wine_legacy::PathIsTemporaryW as *const ()) },
+    crate::Export { name: "#730", ptr: crate::Ptr(wine_prompts::RestartDialogEx as *const ()) },
     crate::Export { name: "ShellMessageBoxA", ptr: crate::Ptr(super::shlwapi::ShellMessageBoxA as *const ()) },
     crate::Export { name: "ShellMessageBoxW", ptr: crate::Ptr(super::shlwapi::ShellMessageBoxW as *const ()) },
     crate::Export { name: "Shell_GetCachedImageIndex", ptr: crate::Ptr(Shell_GetCachedImageIndexW as *const ()) },
@@ -141,12 +190,24 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "SHGetFolderPathEx", ptr: crate::Ptr(super::windows_storage::SHGetFolderPathEx as *const ()) },
     crate::Export { name: "SHGetSpecialFolderLocation", ptr: crate::Ptr(super::windows_storage::SHGetSpecialFolderLocation as *const ()) },
     crate::Export { name: "ShellExecuteEx", ptr: crate::Ptr(ShellExecuteExA as *const ()) },
+    crate::Export { name: "SHBrowseForFolder", ptr: crate::Ptr(SHBrowseForFolderA as *const ()) },
+    crate::Export { name: "Control_FillCache_RunDLL", ptr: crate::Ptr(wine_execution::Control_FillCache_RunDLLA as *const ()) },
+    crate::Export { name: "Control_RunDLL", ptr: crate::Ptr(wine_execution::Control_RunDLLA as *const ()) },
+    crate::Export { name: "SHHelpShortcuts_RunDLL", ptr: crate::Ptr(wine_execution::SHHelpShortcuts_RunDLLA as *const ()) },
+    crate::Export { name: "ShellExec_RunDLL", ptr: crate::Ptr(wine_execution::ShellExec_RunDLLA as *const ()) },
+    crate::Export { name: "OpenAs_RunDLL", ptr: crate::Ptr(wine_prompts::OpenAs_RunDLLA as *const ()) },
+    crate::Export { name: "Shell_NotifyIcon", ptr: crate::Ptr(Shell_NotifyIconA as *const ()) },
 ];
 pub static ORDINALS: &[(u16, &str)] = &[
     (2, "SHChangeNotifyRegister"),
     (3, "SHDefExtractIconA"),
     (4, "SHChangeNotifyDeregister"),
+    (5, "#5"),
     (6, "SHDefExtractIconW"),
+    (9, "PifMgr_OpenProperties"),
+    (10, "PifMgr_GetProperties"),
+    (11, "PifMgr_SetProperties"),
+    (13, "PifMgr_CloseProperties"),
     (15, "#15"),
     (16, "ILFindLastID"),
     (17, "ILRemoveLastID"),
@@ -184,13 +245,18 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (51, "PathResolve"),
     (52, "PathGetArgs"),
     (53, "DoEnvironmentSubst"),
+    (54, "LogoffWindowsDialog"),
     (55, "PathQuoteSpaces"),
     (56, "PathUnquoteSpaces"),
     (57, "PathGetDriveNumber"),
     (58, "#58"),
+    (59, "RestartDialog"),
+    (60, "#60"),
+    (61, "#61"),
     (62, "PickIconDlg"),
     (63, "GetFileNameFromBrowse"),
     (64, "DriveType"),
+    (65, "#65"),
     (66, "IsNetDrive"),
     (67, "Shell_MergeMenus"),
     (68, "SHGetSetSettings"),
@@ -204,20 +270,48 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (78, "#78"),
     (79, "#79"),
     (83, "CIDLData_CreateFromIDArray"),
+    (84, "SHIsBadInterfacePtr"),
     (85, "OpenRegStream"),
     (86, "#86"),
     (87, "#87"),
     (88, "SHDoDragDrop"),
     (89, "SHCloneSpecialIDList"),
+    (90, "SHFindFiles"),
     (92, "PathGetShortPath"),
     (93, "#93"),
     (94, "#94"),
+    (95, "#95"),
     (96, "#96"),
+    (97, "#97"),
     (98, "SHGetRealIDL"),
+    (99, "#99"),
     (100, "SHRestricted"),
     (102, "SHCoCreateInstance"),
+    (103, "SignalFileOpen"),
+    (104, "#104"),
+    (105, "#105"),
+    (106, "#106"),
+    (107, "#107"),
+    (108, "#108"),
+    (109, "#109"),
+    (110, "#110"),
+    (111, "#111"),
+    (112, "#112"),
+    (113, "#113"),
+    (114, "#114"),
+    (115, "#115"),
+    (116, "#116"),
+    (117, "#117"),
+    (118, "#118"),
     (119, "IsLFNDrive"),
+    (120, "#120"),
+    (121, "#121"),
+    (122, "#122"),
     (123, "#123"),
+    (124, "#124"),
+    (125, "#125"),
+    (126, "#126"),
+    (127, "#127"),
     (128, "#128"),
     (129, "DAD_AutoScroll"),
     (130, "#130"),
@@ -226,9 +320,17 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (134, "DAD_DragMove"),
     (136, "DAD_SetDragImage"),
     (137, "DAD_ShowDragImage"),
+    (140, "#140"),
+    (141, "#141"),
+    (142, "#142"),
+    (143, "#143"),
+    (144, "#144"),
     (145, "PathFindOnPath"),
+    (146, "#146"),
     (147, "SHCLSIDFromString"),
     (148, "#148"),
+    (149, "SHFind_InitMenuPopup"),
+    (151, "#151"),
     (152, "ILGetSize"),
     (153, "ILGetNext"),
     (154, "ILAppendID"),
@@ -237,24 +339,31 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (157, "ILCreateFromPath"),
     (158, "PathGetExtension"),
     (159, "PathIsDirectory"),
+    (161, "#161"),
     (162, "SHSimpleIDListFromPath"),
     (163, "#163"),
     (164, "Win32DeleteFile"),
     (165, "SHCreateDirectory"),
+    (166, "#166"),
     (167, "SHAddFromPropSheetExtArray"),
     (168, "SHCreatePropSheetExtArray"),
     (169, "SHDestroyPropSheetExtArray"),
     (170, "SHReplaceFromPropSheetExtArray"),
     (171, "PathCleanupSpec"),
+    (172, "#172"),
     (173, "SHValidateUNC"),
     (174, "SHCreateShellFolderViewEx"),
     (175, "SHGetSpecialFolderPath"),
     (176, "SHSetInstanceExplorer"),
+    (178, "SHObjectProperties"),
     (179, "SHGetNewLinkInfoA"),
     (180, "SHGetNewLinkInfoW"),
+    (181, "#181"),
     (182, "ShellMessageBoxW"),
     (183, "ShellMessageBoxA"),
+    (184, "#184"),
     (186, "#186"),
+    (188, "#188"),
     (189, "ILCreateFromPathA"),
     (190, "ILCreateFromPathW"),
     (191, "SHUpdateImageA"),
@@ -263,12 +372,23 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (194, "#194"),
     (195, "SHFree"),
     (196, "SHAlloc"),
+    (198, "#198"),
+    (203, "AddCommasW"),
+    (204, "ShortSizeFormatW"),
     (205, "Printer_LoadIconsW"),
+    (209, "Int64ToString"),
+    (210, "LargeIntegerToString"),
+    (213, "Printers_RegisterWindowW"),
+    (214, "Printers_UnregisterWindow"),
+    (215, "#215"),
+    (243, "#243"),
     (244, "#244"),
     (249, "PathParseIconLocation"),
     (250, "PathRemoveExtension"),
     (251, "PathRemoveArgs"),
     (256, "SHCreateShellFolderView"),
+    (258, "#258"),
+    (259, "#259"),
     (505, "SHRegCloseKey"),
     (506, "SHRegOpenKeyA"),
     (507, "SHRegOpenKeyW"),
@@ -276,11 +396,13 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (509, "SHRegQueryValueExA"),
     (510, "SHRegQueryValueW"),
     (511, "SHRegQueryValueExW"),
+    (512, "SHRegDeleteKeyW"),
     (520, "#520"),
     (521, "#521"),
     (522, "#522"),
     (523, "#523"),
     (524, "RealDriveType"),
+    (526, "SHFlushSFCache"),
     (640, "#640"),
     (641, "#641"),
     (644, "SHChangeNotification_Lock"),
@@ -298,8 +420,11 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (701, "CDefFolderMenu_Create2"),
     (704, "#704"),
     (709, "SHGetSetFolderCustomSettings"),
+    (714, "#714"),
+    (716, "SHMultiFileProperties"),
     (723, "SHCreateSessionKey"),
     (727, "SHGetImageList"),
+    (730, "#730"),
     (743, "SHCreateFileExtractIconW"),
     (747, "SHLimitInputEdit"),
 ];
@@ -871,6 +996,7 @@ pub(crate) use wine_settings::{SHGetRestriction, SHRestrictionLookup};
 // @exports SHRestricted SHSetUnreadMailCountW
 
 mod wine_redirect;
+pub(in crate::misc) mod wine_storage;
 mod wine_folders;
 pub use wine_folders::{
     SHGetLocalizedName, SHGetSetFolderCustomSettings, SHRemoveLocalizedName, SHSetLocalizedName,
@@ -887,6 +1013,113 @@ pub use wine_propsheet::{
 
 mod ole_text;
 
+mod wine_number;
+pub use wine_number::{AddCommasW, ShortSizeFormatW, Int64ToString, LargeIntegerToString, SheRemoveQuotesA, SheRemoveQuotesW};
+// @exports AddCommasW ShortSizeFormatW Int64ToString
+// @exports LargeIntegerToString SheRemoveQuotesA SheRemoveQuotesW
+
+
+mod wine_runas;
+pub use wine_runas::SHCreateProcessAsUserW;
+// @exports SHCreateProcessAsUserW
+
+
+mod wine_pif;
+pub use wine_pif::{PifMgr_OpenProperties, PifMgr_GetProperties, PifMgr_SetProperties, PifMgr_CloseProperties};
+// @exports PifMgr_OpenProperties PifMgr_GetProperties PifMgr_SetProperties
+// @exports PifMgr_CloseProperties
+
+
+mod wine_print;
+pub use wine_print::{SHInvokePrinterCommandA, SHInvokePrinterCommandW};
+// @exports SHInvokePrinterCommandA SHInvokePrinterCommandW
+
+
+mod wine_recent;
+pub use wine_recent::SHAddToRecentDocs;
+// @exports SHAddToRecentDocs
+
+
+mod wine_volumes;
+pub use wine_volumes::{SHFormatDrive, SHIsFileAvailableOffline, SHQueryRecycleBinA, SHQueryRecycleBinW, SHEmptyRecycleBinA, SHEmptyRecycleBinW, SHUpdateRecycleBinIcon};
+// @exports SHFormatDrive SHIsFileAvailableOffline SHQueryRecycleBinA
+// @exports SHQueryRecycleBinW SHEmptyRecycleBinA SHEmptyRecycleBinW
+// @exports SHUpdateRecycleBinIcon
+
+
+mod wine_address;
+pub use wine_address::InitNetworkAddressControl;
+// @exports InitNetworkAddressControl
+
+
+mod wine_tray;
+pub use wine_tray::Shell_NotifyIconGetRect;
+// @exports Shell_NotifyIconGetRect
+
+
+mod wine_appbar;
+pub use wine_appbar::SHAppBarMessage;
+// @exports SHAppBarMessage
+
+
+mod wine_search;
+pub use wine_search::{SHFindFiles, SHFind_InitMenuPopup};
+// @exports SHFindFiles SHFind_InitMenuPopup
+
+
+mod wine_link;
+
+
+mod wine_inspect;
+pub use wine_inspect::{SHObjectProperties, SHMultiFileProperties};
+// @exports SHObjectProperties SHMultiFileProperties
+
+
+mod wine_dde;
+
+
+mod wine_prompts;
+pub use wine_prompts::{LogoffWindowsDialog, RestartDialog, ShellAboutA, ShellAboutW, SHOpenWithDialog, OpenAs_RunDLLA, OpenAs_RunDLLW};
+// @exports LogoffWindowsDialog RestartDialog ShellAboutA
+// @exports ShellAboutW SHOpenWithDialog OpenAs_RunDLLA
+// @exports OpenAs_RunDLLW
+
+
+mod wine_execution;
+pub use wine_icons::FreeIconList;
+pub use wine_execution::{RegenerateUserEnvironment, ShellExec_RunDLLW, ShellExec_RunDLLA, WOWShellExecute, Control_FillCache_RunDLLW, Control_FillCache_RunDLLA, Control_RunDLLW, Control_RunDLLA, ExtractVersionResource16W, SHHelpShortcuts_RunDLLW, SHHelpShortcuts_RunDLLA};
+// @exports RegenerateUserEnvironment ShellExec_RunDLLW ShellExec_RunDLLA
+// @exports WOWShellExecute Control_FillCache_RunDLLW Control_FillCache_RunDLLA
+// @exports Control_RunDLLW Control_RunDLLA ExtractVersionResource16W
+// @exports FreeIconList SHHelpShortcuts_RunDLLW SHHelpShortcuts_RunDLLA
+
+
+mod wine_windows;
+pub use wine_windows::{Printers_RegisterWindowW, Printers_UnregisterWindow, ShellHookProc};
+// @exports Printers_RegisterWindowW Printers_UnregisterWindow ShellHookProc
+
+
+mod wine_dialog;
+
+
+mod wine_browse;
+pub use wine_browse::{SHBrowseForFolderA, SHBrowseForFolderW};
+// @exports SHBrowseForFolderA SHBrowseForFolderW
+
+
+mod filemenu;
+
+
+mod wine_legacy;
+pub use wine_legacy::{SHFlushSFCache, SHLoadInProc, SHRegDeleteKeyW};
+// @exports SHFlushSFCache SHLoadInProc SHRegDeleteKeyW
+
+
+mod wine_open;
+pub use wine_open::SignalFileOpen;
+// @exports SignalFileOpen
+
+
 mod wine_properties;
 pub(crate) use wine_properties::get_temporary_property_for_item;
 pub(in crate::misc) use wine_properties::version_string;
@@ -896,6 +1129,8 @@ pub(in crate::misc) use wine_properties::version_string;
 // re-enter the window manager.
 pub(crate) fn forget_window_properties(hwnd: usize) {
     notify::forget_window(hwnd);
+    wine_appbar::forget(hwnd);
+    wine_tray::forget(hwnd);
     wine_properties::forget_window_properties(hwnd);
 }
 pub use wine_properties::{
@@ -919,6 +1154,8 @@ pub use view_selection::SHOpenFolderAndSelectItems;
 
 mod wine_com;
 pub(crate) use wine_com::SHIsExpandableFolder;
+pub use wine_com::SHIsBadInterfacePtr;
+// @exports SHIsBadInterfacePtr
 pub use wine_com::{
     CDefFolderMenu_Create2, SHCreateDefaultContextMenu,
     CIDLData_CreateFromIDArray, DllGetClassObject, SHBindToFolderIDListParent, SHBindToObject, SHBindToParent,
@@ -962,6 +1199,7 @@ pub use wine_mappings::SHFreeNameMappings;
 // @exports SHFreeNameMappings
 
 mod wine_paths;
+pub(in crate::misc) use wine_paths::{PathProcessCommand, Win32CreateDirectory};
 pub(crate) use wine_paths::{accessible, checked_units, registry_default, registry_string};
 pub(in crate::misc) use wine_paths::checked_host;
 pub use wine_paths::{
@@ -1381,12 +1619,12 @@ pub unsafe extern "win64" fn SHGetFileInfoW(
     info.ret_val
 }
 
-pub unsafe extern "win64" fn Shell_NotifyIconW(_msg: u32, _data: *mut u8) -> BOOL {
-    FALSE
+pub unsafe extern "win64" fn Shell_NotifyIconW(msg: u32, data: *mut u8) -> BOOL {
+    wine_tray::notify(msg, data, true)
 }
 
-pub unsafe extern "win64" fn Shell_NotifyIconA(_msg: u32, _data: *mut u8) -> BOOL {
-    FALSE
+pub unsafe extern "win64" fn Shell_NotifyIconA(msg: u32, data: *mut u8) -> BOOL {
+    wine_tray::notify(msg, data, false)
 }
 
 pub unsafe extern "win64" fn SHQueryUserNotificationState(state: *mut u32) -> HRESULT {
@@ -1453,6 +1691,8 @@ pub unsafe extern "win64" fn SHCreateDirectoryExA(_hwnd: HWND, path: LPCSTR, _se
 }
 
 mod notify;
+pub use notify::SHChangeNotifySuspendResume;
+// @exports SHChangeNotifySuspendResume
 pub use notify::{
     SHChangeNotification_Lock, SHChangeNotification_Unlock, SHChangeNotify,
     SHChangeNotifyDeregister, SHChangeNotifyRegister,

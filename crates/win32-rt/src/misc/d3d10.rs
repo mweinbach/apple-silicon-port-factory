@@ -12,7 +12,6 @@ use crate::com::{
     com_add_ref, com_call_add_ref, com_call_release, com_release, guid, name_iid, qi_helper,
     register_vtable_once, write_null_out, ComObj, Guid,
 };
-use crate::d3d12::blob;
 use crate::dxgi::swapchain::SwapChainDesc;
 use crate::misc::d3d10core::{
     self, D3D10_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT,
@@ -26,7 +25,6 @@ use crate::misc::d3dcompiler_47;
 use crate::types::*;
 use crate::user32::RECT;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
@@ -1026,219 +1024,7 @@ pub struct D3D10_EFFECT_DESC {
 }
 const _: () = assert!(std::mem::size_of::<D3D10_EFFECT_DESC>() == 24);
 
-// Non-IUnknown sentinel for invalid ID3D10EffectVariable / ConstantBuffer / Technique / Type
-unsafe extern "win64" fn sentinel_is_valid(_this: *mut c_void) -> BOOL {
-    FALSE
-}
-unsafe extern "win64" fn sentinel_ret_self(this: *mut c_void) -> *mut c_void {
-    this
-}
-unsafe extern "win64" fn sentinel_fail(_this: *mut c_void) -> HRESULT {
-    E_FAIL
-}
-unsafe extern "win64" fn sentinel_null(_this: *mut c_void) -> *mut c_void {
-    std::ptr::null_mut()
-}
-
-#[repr(C)]
-struct InvalidSentinel {
-    vtbl: *const usize,
-}
-unsafe impl Send for InvalidSentinel {}
-unsafe impl Sync for InvalidSentinel {}
-
-fn invalid_effect_sentinel() -> *mut c_void {
-    static VTBL: OnceLock<[usize; 32]> = OnceLock::new();
-    static OBJ: OnceLock<InvalidSentinel> = OnceLock::new();
-    let vtbl = register_vtable_once(&VTBL, || {
-        let mut t = [sentinel_fail as *const () as usize; 32];
-        t[0] = sentinel_is_valid as *const () as usize; // IsValid() -> FALSE
-        t[1] = sentinel_ret_self as *const () as usize; // GetType() / GetDesc() fallback
-        t[2] = sentinel_fail as *const () as usize;     // GetDesc() -> E_FAIL
-        t[3] = sentinel_ret_self as *const () as usize; // GetAnnotationByIndex / GetPassByIndex
-        t[4] = sentinel_ret_self as *const () as usize; // GetAnnotationByName / GetPassByName
-        t[5] = sentinel_null as *const () as usize;     // GetMemberName
-        t
-    });
-    let s = OBJ.get_or_init(|| InvalidSentinel { vtbl });
-    s as *const InvalidSentinel as *mut c_void
-}
-
-struct D3d10Effect {
-    device: *mut c_void,
-    is_pool: bool,
-    is_child: bool,
-    optimized: AtomicBool,
-    bytecode: Vec<u8>,
-}
-unsafe impl Send for D3d10Effect {}
-unsafe impl Sync for D3d10Effect {}
-
-impl Drop for D3d10Effect {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.device.is_null() {
-                com_call_release(self.device);
-            }
-        }
-    }
-}
-
-type PEffect = *mut ComObj<D3d10Effect>;
-
-unsafe extern "win64" fn effect_qi(
-    this: PEffect,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    qi_helper(this, riid, ppv, &[IID_ID3D10Effect])
-}
-
-unsafe extern "win64" fn effect_is_valid(this: PEffect) -> BOOL {
-    if this.is_null() { FALSE } else { TRUE }
-}
-
-unsafe extern "win64" fn effect_is_pool(this: PEffect) -> BOOL {
-    if this.is_null() || !ComObj::inner(this).is_pool { FALSE } else { TRUE }
-}
-
-unsafe extern "win64" fn effect_get_device(this: PEffect, out_dev: *mut *mut c_void) -> HRESULT {
-    write_null_out(out_dev);
-    if this.is_null() || out_dev.is_null() {
-        return E_INVALIDARG;
-    }
-    let dev = ComObj::inner(this).device;
-    if !dev.is_null() {
-        com_call_add_ref(dev);
-    }
-    std::ptr::write_unaligned(out_dev, dev);
-    S_OK
-}
-
-unsafe extern "win64" fn effect_get_desc(this: PEffect, out: *mut D3D10_EFFECT_DESC) -> HRESULT {
-    if this.is_null() || out.is_null() {
-        return E_INVALIDARG;
-    }
-    let inner = ComObj::inner(this);
-    std::ptr::write_unaligned(
-        out,
-        D3D10_EFFECT_DESC {
-            is_child_effect: if inner.is_child { TRUE } else { FALSE },
-            constant_buffers: 0,
-            shared_constant_buffers: 0,
-            global_variables: 0,
-            shared_global_variables: 0,
-            techniques: 0,
-        },
-    );
-    S_OK
-}
-
-unsafe extern "win64" fn effect_lookup_invalid(_this: PEffect, _arg: usize) -> *mut c_void {
-    invalid_effect_sentinel()
-}
-
-unsafe extern "win64" fn effect_optimize(this: PEffect) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    ComObj::inner(this).optimized.store(true, Ordering::Release);
-    S_OK
-}
-
-unsafe extern "win64" fn effect_is_optimized(this: PEffect) -> BOOL {
-    if this.is_null() {
-        return FALSE;
-    }
-    if ComObj::inner(this).optimized.load(Ordering::Acquire) {
-        TRUE
-    } else {
-        FALSE
-    }
-}
-
-fn effect_vtbl() -> *const usize {
-    static VTBL: OnceLock<[usize; 16]> = OnceLock::new();
-    register_vtable_once(&VTBL, || {
-        [
-            effect_qi as *const () as usize,
-            com_add_ref::<D3d10Effect> as *const () as usize,
-            com_release::<D3d10Effect> as *const () as usize,
-            effect_is_valid as *const () as usize,
-            effect_is_pool as *const () as usize,
-            effect_get_device as *const () as usize,
-            effect_get_desc as *const () as usize,
-            effect_lookup_invalid as *const () as usize, // GetConstantBufferByIndex
-            effect_lookup_invalid as *const () as usize, // GetConstantBufferByName
-            effect_lookup_invalid as *const () as usize, // GetVariableByIndex
-            effect_lookup_invalid as *const () as usize, // GetVariableByName
-            effect_lookup_invalid as *const () as usize, // GetVariableBySemantic
-            effect_lookup_invalid as *const () as usize, // GetTechniqueByIndex
-            effect_lookup_invalid as *const () as usize, // GetTechniqueByName
-            effect_optimize as *const () as usize,
-            effect_is_optimized as *const () as usize,
-        ]
-    })
-}
-
-struct D3d10EffectPool {
-    effect: PEffect,
-}
-unsafe impl Send for D3d10EffectPool {}
-unsafe impl Sync for D3d10EffectPool {}
-
-impl Drop for D3d10EffectPool {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.effect.is_null() {
-                ComObj::release(self.effect);
-            }
-        }
-    }
-}
-
-type PEffectPool = *mut ComObj<D3d10EffectPool>;
-
-unsafe extern "win64" fn pool_qi(
-    this: PEffectPool,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    qi_helper(this, riid, ppv, &[IID_ID3D10EffectPool])
-}
-
-unsafe extern "win64" fn pool_as_effect(this: PEffectPool) -> *mut c_void {
-    if this.is_null() {
-        return std::ptr::null_mut();
-    }
-    ComObj::inner(this).effect as *mut c_void
-}
-
-fn effect_pool_vtbl() -> *const usize {
-    static VTBL: OnceLock<[usize; 4]> = OnceLock::new();
-    register_vtable_once(&VTBL, || {
-        [
-            pool_qi as *const () as usize,
-            com_add_ref::<D3d10EffectPool> as *const () as usize,
-            com_release::<D3d10EffectPool> as *const () as usize,
-            pool_as_effect as *const () as usize,
-        ]
-    })
-}
-
-fn is_valid_effect_bytecode(data: &[u8]) -> bool {
-    // Accepts DXBC container ("DXBC") or raw FX10 binary header (0xFEFF_1001 / 0xFEFF_1011).
-    if data.len() >= 32 && &data[0..4] == b"DXBC" {
-        return true;
-    }
-    if data.len() >= 4 {
-        let tag = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        if tag == 0xFEFF_1001 || tag == 0xFEFF_1011 {
-            return true;
-        }
-    }
-    false
-}
+mod effect;
 
 // ---------------------------------------------------------------------------
 // Exported Win64 Functions (`d3d10.dll`)
@@ -1669,65 +1455,24 @@ pub unsafe extern "win64" fn D3D10CompileEffectFromMemory(
 pub unsafe extern "win64" fn D3D10CreateEffectFromMemory(
     data: *const c_void,
     data_size: usize,
-    _fx_flags: u32,
+    fx_flags: u32,
     device: *mut c_void,
     effect_pool: *mut c_void,
     out_effect: *mut *mut c_void,
 ) -> HRESULT {
     register_names();
-    write_null_out(out_effect);
-    if data.is_null() || data_size == 0 || device.is_null() || out_effect.is_null() {
-        return E_INVALIDARG;
-    }
-    let bytes = std::slice::from_raw_parts(data as *const u8, data_size);
-    if !is_valid_effect_bytecode(bytes) {
-        return E_FAIL;
-    }
-    com_call_add_ref(device);
-    let obj = ComObj::new(
-        effect_vtbl(),
-        D3d10Effect {
-            device,
-            is_pool: false,
-            is_child: !effect_pool.is_null(),
-            optimized: AtomicBool::new(false),
-            bytecode: bytes.to_vec(),
-        },
-    );
-    std::ptr::write_unaligned(out_effect, obj as *mut c_void);
-    S_OK
+    effect::create(data, data_size, fx_flags, device, effect_pool, false, out_effect)
 }
 
 pub unsafe extern "win64" fn D3D10CreateEffectPoolFromMemory(
     data: *const c_void,
     data_size: usize,
-    _fx_flags: u32,
+    fx_flags: u32,
     device: *mut c_void,
     out_effect_pool: *mut *mut c_void,
 ) -> HRESULT {
     register_names();
-    write_null_out(out_effect_pool);
-    if data.is_null() || data_size == 0 || device.is_null() || out_effect_pool.is_null() {
-        return E_INVALIDARG;
-    }
-    let bytes = std::slice::from_raw_parts(data as *const u8, data_size);
-    if !is_valid_effect_bytecode(bytes) {
-        return E_FAIL;
-    }
-    com_call_add_ref(device);
-    let effect = ComObj::new(
-        effect_vtbl(),
-        D3d10Effect {
-            device,
-            is_pool: true,
-            is_child: false,
-            optimized: AtomicBool::new(false),
-            bytecode: bytes.to_vec(),
-        },
-    );
-    let pool = ComObj::new(effect_pool_vtbl(), D3d10EffectPool { effect });
-    std::ptr::write_unaligned(out_effect_pool, pool as *mut c_void);
-    S_OK
+    effect::create(data, data_size, fx_flags, device, std::ptr::null_mut(), true, out_effect_pool)
 }
 
 pub unsafe extern "win64" fn D3D10DisassembleEffect(
@@ -1735,22 +1480,7 @@ pub unsafe extern "win64" fn D3D10DisassembleEffect(
     enable_color_code: BOOL,
     out_disassembly: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(out_disassembly);
-    if effect.is_null() || out_disassembly.is_null() {
-        return E_INVALIDARG;
-    }
-    let Some(eff) = ComObj::<D3d10Effect>::from_iface(effect, effect_vtbl()) else {
-        return E_INVALIDARG;
-    };
-    let text = format!(
-        "// D3D10 Effect disassembly ({} bytes, color={})\n",
-        eff.inner.bytecode.len(),
-        enable_color_code != 0
-    );
-    let mut b = text.into_bytes();
-    b.push(0);
-    std::ptr::write_unaligned(out_disassembly, blob::new(b));
-    S_OK
+    effect::disassemble(effect, enable_color_code, out_disassembly)
 }
 
 #[cfg(test)]
@@ -1941,7 +1671,7 @@ mod tests {
             assert_eq!(com_call_release(b), 0);
 
             // Effect creation with FX10 header + invalid sentinel check
-            let fx10 = 0xFEFF_1001u32.to_le_bytes();
+            let fx10 = d3dcompiler_47::fx::compile("technique10 T { pass P {} }", "fx_4_0", 0, false).unwrap();
             let mut eff: *mut c_void = std::ptr::null_mut();
             assert_eq!(
                 D3D10CreateEffectFromMemory(

@@ -66,17 +66,7 @@ pub(super) unsafe extern "win64" fn SHGetShellKey(
     };
     let mut key = null_mut();
     let rc = if create != FALSE {
-        reg::RegCreateKeyExW(
-            hive,
-            path.as_ptr(),
-            0,
-            null_mut(),
-            0,
-            MAXIMUM_ALLOWED,
-            null_mut(),
-            &mut key,
-            null_mut(),
-        )
+        reg::registry_create_inheriting(hive, path.as_ptr(), MAXIMUM_ALLOWED, &mut key)
     } else {
         reg::RegOpenKeyExW(hive, path.as_ptr(), 0, MAXIMUM_ALLOWED, &mut key)
     };

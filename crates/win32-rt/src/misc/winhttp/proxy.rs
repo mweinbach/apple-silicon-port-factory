@@ -11,6 +11,11 @@ use crate::advapi32::{RegGetValueW, RegSetKeyValueW};
 use crate::kernel32::memory::{GlobalAlloc, GlobalFree};
 use std::ptr::{null_mut, read_unaligned, write_unaligned};
 
+pub(super) mod settings;
+mod discovery;
+pub(super) use discovery::discover_wide;
+pub(in crate::misc) use discovery::{discover_proxy, refresh_wininet_settings};
+
 const HKCU: HANDLE = 0x8000_0001usize as HANDLE;
 const HKLM: HANDLE = 0x8000_0002usize as HANDLE;
 const CONNECTIONS: &str =
@@ -26,6 +31,18 @@ const PROXY_AUTODETECT_SETTINGS: u32 = 8;
 const WINHTTP_ACCESS_TYPE_NAMED_PROXY: u32 = 3;
 const REG_BINARY: u32 = 3;
 const RRF_RT_REG_BINARY: u32 = 0x08;
+pub(super) const ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR: u32 = 12178;
+
+// WINHTTP_AUTOPROXY_RUN_INPROCESS and RUN_OUTPROCESS_ONLY. The active
+// provider offers in-process static settings. It cannot honor a required
+// service boundary, even when a static fallback was also requested.
+pub(super) fn check_execution_mode(flags: u32) -> Result<(),u32> {
+    match flags & 0x30000 {
+        0x30000 => Err(ERROR_INVALID_PARAMETER),
+        0x20000 => Err(ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR),
+        _ => Ok(()),
+    }
+}
 
 const _: () = assert!(std::mem::size_of::<WINHTTP_PROXY_INFO>() == 24);
 const _: () = assert!(std::mem::size_of::<WINHTTP_CURRENT_USER_IE_PROXY_CONFIG>() == 32);
@@ -140,10 +157,7 @@ fn decode<'a>(bytes: Option<&'a [u8]>, wininet: bool) -> Result<Settings<'a>, u3
 // Reuse the Internet Options record for WinINet's host-list query. No
 // GlobalAlloc strings or PAC script are needed to decide a static match.
 pub(crate) fn wininet_proxy_bypass() -> Result<Option<Vec<u8>>, u32> {
-    let record = load(HKCU, WININET_SETTINGS)?;
-    Ok(decode(record.as_deref(), true)?
-        .bypass
-        .map(ToOwned::to_owned))
+    Ok(discovery::current(false)?.bypass.clone())
 }
 
 pub(super) fn static_configuration() -> Result<(Option<String>, String), u32> {
@@ -170,6 +184,14 @@ pub(super) fn require_direct_default() -> Result<(), u32> {
     Ok(())
 }
 
+pub(super) fn require_direct_wininet() -> Result<(), u32> {
+    let current = discovery::current(false)?;
+    if current.proxy.is_some() || current.script.is_some() || current.auto_detect {
+        return Err(err::ERROR_NOT_SUPPORTED);
+    }
+    Ok(())
+}
+
 unsafe fn push_ascii(record: &mut Vec<u8>, text: LPCWSTR) -> Result<(), u32> {
     let len_at = record.len();
     record.extend_from_slice(&0u32.to_le_bytes());
@@ -191,6 +213,10 @@ unsafe fn push_ascii(record: &mut Vec<u8>, text: LPCWSTR) -> Result<(), u32> {
 }
 
 pub(super) unsafe fn set_default(info: *const WINHTTP_PROXY_INFO) -> Result<(), u32> {
+    settings::commit(encode_default(info)?, None)
+}
+
+unsafe fn encode_default(info: *const WINHTTP_PROXY_INFO) -> Result<Vec<u8>, u32> {
     if info.is_null() {
         return Err(ERROR_INVALID_PARAMETER);
     }
@@ -215,7 +241,7 @@ pub(super) unsafe fn set_default(info: *const WINHTTP_PROXY_INFO) -> Result<(), 
         }
         _ => return Err(ERROR_INVALID_PARAMETER),
     }
-    store(HKLM, WINHTTP_SETTINGS, &data)
+    Ok(data)
 }
 
 // Ownership transfers to the guest only after every allocation succeeds.
@@ -285,11 +311,10 @@ pub(super) unsafe fn get_current_user(
     if out.is_null() {
         return Err(ERROR_INVALID_PARAMETER);
     }
-    let record = load(HKCU, WININET_SETTINGS)?;
-    let settings = decode(record.as_deref(), true)?;
-    let proxy = ProxyString::new(settings.proxy)?;
-    let bypass = ProxyString::new(settings.bypass)?;
-    let script = ProxyString::new(settings.script)?;
+    let settings = discovery::current(false)?;
+    let proxy = ProxyString::new(settings.proxy.as_deref())?;
+    let bypass = ProxyString::new(settings.bypass.as_deref())?;
+    let script = ProxyString::new(settings.script.as_deref())?;
     write_unaligned(
         out,
         WINHTTP_CURRENT_USER_IE_PROXY_CONFIG {
@@ -466,7 +491,133 @@ mod tests {
     }
 
     #[test]
+    fn extended_settings_share_legacy_storage_and_detect_stale_writes() {
+        let _restore = Restore::new(HKLM, WINHTTP_SETTINGS);
+        unsafe {
+            let session = WinHttpOpen(null(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), 0);
+            assert_ne!(session, 0);
+            let mut fields = [0xa5u8; 10];
+            let version = fields.as_mut_ptr().add(1).cast::<u32>();
+            let defaults = fields.as_mut_ptr().add(5).cast::<BOOL>();
+            let mut bytes = [0xc3u8; 114];
+            let out = bytes.as_mut_ptr().add(1).cast::<WINHTTP_PROXY_SETTINGS>();
+            let mut name = odd_wide("host.invalid:8111");
+            let mut bypass = odd_wide("*.bypass.invalid");
+            let mut input = WINHTTP_PROXY_SETTINGS {
+                size: 112,
+                flags: PROXY_TYPE_PROXY,
+                proxy: name.as_mut_ptr().add(1).cast(),
+                bypass: bypass.as_mut_ptr().add(1).cast(),
+                ..Default::default()
+            };
+            assert_eq!(WinHttpWriteProxySettings(session, TRUE, &input), 0);
+            assert_eq!(WinHttpGetProxySettingsVersion(session, version), 0);
+            let generation = read_unaligned(version);
+            let absent = strings::to_wide_z("missing-connection");
+            assert_eq!(
+                WinHttpReadProxySettings(
+                    session,
+                    absent.as_ptr(),
+                    FALSE,
+                    FALSE,
+                    version,
+                    defaults,
+                    out
+                ),
+                err::ERROR_FILE_NOT_FOUND
+            );
+            assert_eq!(bytes, [0xc3; 114]);
+            assert_eq!(read_unaligned(defaults) as u32, 0xa5a5a5a5);
+            assert_eq!(
+                WinHttpReadProxySettings(session, null(), FALSE, FALSE, version, defaults, out),
+                0
+            );
+            let result = read_unaligned(out);
+            assert_eq!(
+                (result.flags, result.version),
+                (PROXY_TYPE_PROXY, generation)
+            );
+            assert_eq!(
+                (read_unaligned(version), read_unaligned(defaults)),
+                (generation, FALSE)
+            );
+            assert_eq!(strings::from_wide(result.proxy), "host.invalid:8111");
+            assert_eq!(strings::from_wide(result.bypass), "*.bypass.invalid");
+            assert_eq!(
+                static_configuration().unwrap().0.as_deref(),
+                Some("host.invalid:8111")
+            );
+            assert_eq!(WinHttpWriteProxySettings(session, FALSE, out), 0);
+            assert_eq!(WinHttpGetProxySettingsVersion(session, version), 0);
+            assert_eq!(read_unaligned(version), generation);
+            WinHttpFreeProxySettings(out);
+            WinHttpFreeProxySettings(out);
+            assert!(read_unaligned(out).proxy.is_null() && read_unaligned(out).bypass.is_null());
+            assert_eq!((bytes[0], bytes[113]), (0xc3, 0xc3));
+            assert_eq!((fields[0], fields[9]), (0xa5, 0xa5));
+            let mut direct = WINHTTP_PROXY_INFO {
+                access_type: WINHTTP_ACCESS_TYPE_NO_PROXY,
+                proxy: null_mut(),
+                bypass: null_mut(),
+            };
+            assert_eq!(WinHttpSetDefaultProxyConfiguration(&mut direct), TRUE);
+            input.version = generation;
+            assert_eq!(WinHttpWriteProxySettings(session, FALSE, &input), 1306);
+            assert_eq!(static_configuration().unwrap().0, None);
+            assert_eq!(
+                WinHttpReadProxySettings(
+                    session,
+                    absent.as_ptr(),
+                    TRUE,
+                    TRUE,
+                    version,
+                    defaults,
+                    out
+                ),
+                0
+            );
+            assert_eq!(read_unaligned(defaults), TRUE);
+            assert_ne!(read_unaligned(version), generation);
+            assert_eq!(
+                read_unaligned(out).flags,
+                PROXY_TYPE_DIRECT | PROXY_AUTODETECT_SETTINGS
+            );
+            assert_eq!(
+                WinHttpWriteProxySettings(session, TRUE, out),
+                err::ERROR_NOT_SUPPORTED
+            );
+            WinHttpFreeProxySettings(out);
+            assert_eq!(WinHttpResetAutoProxy(session, 1), ERROR_INVALID_PARAMETER);
+            assert_eq!(WinHttpResetAutoProxy(session, 0x20010), ERROR_INVALID_PARAMETER);
+            assert_eq!(WinHttpResetAutoProxy(session, 0x80020008), ERROR_INVALID_PARAMETER);
+            let previous = read_unaligned(version);
+            assert_eq!(WinHttpResetAutoProxy(session, 0x2ffff), 12178);
+            assert_eq!(WinHttpResetAutoProxy(session, 0x70008), 12178);
+            assert_eq!(WinHttpGetProxySettingsVersion(session, version), 0);
+            assert_eq!(read_unaligned(version), previous);
+            let mut resolver = 0;
+            assert_eq!(WinHttpCreateProxyResolver(session, &mut resolver), 0);
+            assert_eq!(
+                WinHttpResetAutoProxy(resolver, 0x2ffff),
+                ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
+            );
+            assert_eq!(WinHttpCloseHandle(resolver), TRUE);
+            assert_eq!(WinHttpCloseHandle(session), TRUE);
+            assert_eq!(
+                WinHttpGetProxySettingsVersion(session, version),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                WinHttpWriteProxySettings(session, TRUE, &input),
+                ERROR_INVALID_HANDLE
+            );
+            WinHttpFreeProxySettings(null_mut());
+        }
+    }
+
+    #[test]
     fn current_user_connection_fields_and_truncation_checks() {
+        use crate::misc::wininet::InternetInitializeAutoProxyDll;
         let _restore = Restore::new(HKCU, WININET_SETTINGS);
         let mut data = vec![0x46, 0, 0, 0, 7, 0, 0, 0, 14, 0, 0, 0];
         let fields = [
@@ -494,6 +645,11 @@ mod tests {
                 crate::misc::wininet::IsHostInProxyBypassList(3, b"bypass.invalid!".as_ptr(), 14,),
                 TRUE
             );
+            let first = discovery::current(false).unwrap();
+            assert_eq!(InternetInitializeAutoProxyDll(0), TRUE);
+            let second = discovery::current(false).unwrap();
+            assert!(!std::sync::Arc::ptr_eq(&first, &second));
+            assert_eq!(second.bypass, first.bypass);
             let mut raw = [0u8; 34];
             let info = raw.as_mut_ptr().add(1).cast();
             assert_eq!(WinHttpGetIEProxyConfigForCurrentUser(info), TRUE);
@@ -508,6 +664,8 @@ mod tests {
             }
             data[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
             store(HKCU, WININET_SETTINGS, &data).unwrap();
+            assert_eq!(InternetInitializeAutoProxyDll(0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_DATA);
             assert_eq!(wininet_proxy_bypass(), Err(err::ERROR_INVALID_DATA));
             assert_eq!(WinHttpGetIEProxyConfigForCurrentUser(info), FALSE);
             assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_DATA);
@@ -599,6 +757,13 @@ mod tests {
             let token = 0x3101_4400_0123_1234usize;
             assert_eq!(WinHttpGetProxyResult(resolver, raw), 12019);
             assert_eq!(bytes, [0x59; 18]);
+            let mut extended = [0x7au8; 34];
+            let ext = extended
+                .as_mut_ptr()
+                .add(1)
+                .cast::<WINHTTP_PROXY_RESULT_EX>();
+            assert_eq!(WinHttpGetProxyResultEx(resolver, ext), 12019);
+            assert_eq!(extended, [0x7a; 34]);
             assert_eq!(
                 WinHttpGetProxyForUrlEx(resolver, url.as_ptr(), &opts, token),
                 12178
@@ -618,6 +783,13 @@ mod tests {
                 (TRUE, FALSE, 1, 8123)
             );
             assert_eq!(strings::from_wide(entry.name), "proxy.invalid");
+            assert_eq!(WinHttpGetProxyResultEx(resolver, ext), 0);
+            let extra = read_unaligned(ext);
+            assert_eq!(extra.result.count, 1);
+            assert!(extra.detection_handle.is_null());
+            assert_eq!(extra.interface_affinity, 0);
+            assert_ne!(extra.result.entries, first.entries);
+            assert_eq!(read_unaligned(extra.result.entries).port, 8123);
             let mut second = std::mem::MaybeUninit::<WINHTTP_PROXY_RESULT>::uninit();
             assert_eq!(WinHttpGetProxyResult(resolver, second.as_mut_ptr()), 0);
             let mut second = second.assume_init();
@@ -702,6 +874,15 @@ mod tests {
             assert_eq!(WinHttpGetProxyResult(resolver, raw), 12019);
             assert_eq!(WinHttpCloseHandle(resolver), TRUE);
             assert_eq!(WinHttpGetProxyResult(resolver, raw), ERROR_INVALID_HANDLE);
+            assert_eq!(
+                strings::from_wide(read_unaligned(extra.result.entries).name),
+                "proxy.invalid"
+            );
+            WinHttpFreeProxyResultEx(ext);
+            WinHttpFreeProxyResultEx(ext);
+            assert_eq!(&extended[1..33], &[0; 32]);
+            assert_eq!((extended[0], extended[33]), (0x7a, 0x7a));
+            assert_eq!(WinHttpGetProxyResultEx(resolver, ext), ERROR_INVALID_HANDLE);
         }
         *COMPLETION.lock().unwrap() = None;
     }
@@ -741,6 +922,15 @@ mod tests {
                 );
                 assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
                 assert_eq!(info.access_type, 777);
+            }
+            for (mode,status) in [(0x20000,12178), (0x30000,ERROR_INVALID_PARAMETER)] {
+                let opts=WINHTTP_AUTOPROXY_OPTIONS {
+                    dw_flags: mode | 0x201, dw_auto_detect_flags: 2, lpsz_auto_config_url: null(),
+                    lpv_reserved: null_mut(), dw_reserved: 0, f_auto_logon_if_challenged: FALSE,
+                };
+                assert_eq!(WinHttpGetProxyForUrl(h,input.as_ptr(),&opts,&mut info), FALSE);
+                assert_eq!(crate::teb::last_error(), status);
+                assert_eq!(info.access_type,777);
             }
             assert_eq!(WinHttpCloseHandle(h), TRUE);
         }

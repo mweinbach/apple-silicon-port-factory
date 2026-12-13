@@ -21,7 +21,57 @@
 //! dlls/secur32/secur32.c and secur32.spec, Copyright (C) 2004 Juan Lang,
 //! and include/secext.h, Copyright (C) 2004 Mike McCormack (LGPL-2.1-or-later).
 
+mod extended;
 mod schannel;
+// @exports AddCredentialsA AddCredentialsW AddSecurityPackageA AddSecurityPackageW
+// @exports ChangeAccountPasswordA ChangeAccountPasswordW DeleteSecurityPackageA DeleteSecurityPackageW
+// @exports ExportSecurityContext GetComputerObjectNameA GetComputerObjectNameW ImpersonateSecurityContext
+// @exports ImportSecurityContextA ImportSecurityContextW MakeSignature QueryContextAttributesExA
+// @exports QueryContextAttributesExW QueryCredentialsAttributesExA QueryCredentialsAttributesExW QuerySecurityContextToken
+// @exports RevertSecurityContext SaslAcceptSecurityContext SaslEnumerateProfilesA SaslEnumerateProfilesW
+// @exports SaslGetContextOption SaslGetProfilePackageA SaslGetProfilePackageW SaslIdentifyPackageA
+// @exports SaslIdentifyPackageW SaslInitializeSecurityContextA SaslInitializeSecurityContextW SaslSetContextOption
+// @exports SetContextAttributesA SetContextAttributesW SetCredentialsAttributesA SetCredentialsAttributesW
+// @exports TranslateNameA TranslateNameW VerifySignature
+pub use extended::{
+    AddCredentialsA, AddCredentialsW, AddSecurityPackageA, AddSecurityPackageW,
+    ChangeAccountPasswordA, ChangeAccountPasswordW, DeleteSecurityPackageA, DeleteSecurityPackageW,
+    ExportSecurityContext, GetComputerObjectNameA, GetComputerObjectNameW,
+    ImpersonateSecurityContext, ImportSecurityContextA, ImportSecurityContextW, MakeSignature,
+    QueryContextAttributesExA, QueryContextAttributesExW, QueryCredentialsAttributesExA,
+    QueryCredentialsAttributesExW, QuerySecurityContextToken, RevertSecurityContext,
+    SaslAcceptSecurityContext, SaslEnumerateProfilesA, SaslEnumerateProfilesW,
+    SaslGetContextOption, SaslGetProfilePackageA, SaslGetProfilePackageW, SaslIdentifyPackageA,
+    SaslIdentifyPackageW, SaslInitializeSecurityContextA, SaslInitializeSecurityContextW,
+    SaslSetContextOption, SetContextAttributesA, SetContextAttributesW, SetCredentialsAttributesA,
+    SetCredentialsAttributesW, TranslateNameA, TranslateNameW, VerifySignature,
+};
+mod lsa;
+// @exports LsaConnectUntrusted LsaDeregisterLogonProcess LsaRegisterLogonProcess LsaLogonUser
+// @exports LsaLookupAuthenticationPackage LsaCallAuthenticationPackage LsaFreeReturnBuffer
+// @exports LsaEnumerateLogonSessions LsaGetLogonSessionData
+pub use lsa::{
+    LsaCallAuthenticationPackage, LsaConnectUntrusted, LsaDeregisterLogonProcess,
+    LsaEnumerateLogonSessions, LsaFreeReturnBuffer, LsaGetLogonSessionData, LsaLogonUser,
+    LsaLookupAuthenticationPackage, LsaRegisterLogonProcess,
+};
+// @exports LsaRegisterPolicyChangeNotification LsaUnregisterPolicyChangeNotification
+pub use crate::advapi32::{
+    LsaRegisterPolicyChangeNotification, LsaUnregisterPolicyChangeNotification,
+};
+mod identity;
+// @exports SspiEncodeStringsAsAuthIdentity SspiEncodeAuthIdentityAsStrings SspiFreeAuthIdentity
+// @exports SspiMarshalAuthIdentity SspiUnmarshalAuthIdentity SspiZeroAuthIdentity SspiPrepareForCredWrite
+// @exports SspiCompareAuthIdentities SspiCopyAuthIdentity SspiGetTargetHostName SspiValidateAuthIdentity
+// @exports SspiExcludePackage SspiIsAuthIdentityEncrypted SspiPrepareForCredRead
+pub use identity::{
+    SspiCompareAuthIdentities, SspiCopyAuthIdentity, SspiEncodeAuthIdentityAsStrings,
+    SspiEncodeStringsAsAuthIdentity, SspiExcludePackage, SspiFreeAuthIdentity,
+    SspiGetTargetHostName, SspiIsAuthIdentityEncrypted, SspiMarshalAuthIdentity,
+    SspiPrepareForCredRead, SspiPrepareForCredWrite, SspiUnmarshalAuthIdentity,
+    SspiValidateAuthIdentity, SspiZeroAuthIdentity,
+};
+const SEC_E_INVALID_PARAMETER: i32 = 0x8009_035du32 as i32;
 
 pub(crate) use schannel::cipher_suite_metadata;
 
@@ -310,21 +360,16 @@ pub unsafe extern "win64" fn QuerySecurityPackageInfoW(
     schannel::query_security_package_info_w_impl(psz_package_name, pp_package_info)
 }
 
-unsafe extern "win64" fn sspi_unsupported() -> i32 {
-    SEC_E_UNSUPPORTED_FUNCTION
-}
-
 #[repr(C)]
 #[allow(dead_code)]
 struct SecurityFunctionTable {
     dw_version: u32,
-    slots: [usize; 27],
+    slots: [usize; 31],
 }
 const _: () = assert!(std::mem::offset_of!(SecurityFunctionTable, slots) == 8);
-const _: () = assert!(std::mem::size_of::<SecurityFunctionTable>() == 224);
+const _: () = assert!(std::mem::size_of::<SecurityFunctionTable>() == 256);
 
 unsafe fn build_table(wide: bool) -> *mut c_void {
-    let unsup = sspi_unsupported as *const () as usize;
     let enumerate = if wide {
         EnumerateSecurityPackagesW as *const () as usize
     } else {
@@ -364,14 +409,7 @@ unsafe fn build_table(wide: bool) -> *mut c_void {
     let enc = EncryptMessage as *const () as usize;
     let dec = DecryptMessage as *const () as usize;
 
-    for f in [
-        unsup, enumerate, query_cred, acq, init_ctx, accept_ctx, query_ctx, query_pkg, free_cred,
-        complete, del_ctx, apply_ctl, free_buf, enc, dec,
-    ] {
-        crate::register_native_va(f as u64, f);
-    }
-
-    let mut slots = [unsup; 27];
+    let mut slots = [0; 31];
     slots[0] = enumerate; // EnumerateSecurityPackages
     slots[1] = query_cred; // QueryCredentialsAttributes
     slots[2] = acq; // AcquireCredentialsHandle
@@ -383,13 +421,58 @@ unsafe fn build_table(wide: bool) -> *mut c_void {
     slots[8] = del_ctx; // DeleteSecurityContext
     slots[9] = apply_ctl; // ApplyControlToken
     slots[10] = query_ctx; // QueryContextAttributes
+    slots[11] = ImpersonateSecurityContext as *const () as usize;
+    slots[12] = RevertSecurityContext as *const () as usize;
+    slots[13] = MakeSignature as *const () as usize;
+    slots[14] = VerifySignature as *const () as usize;
     slots[15] = free_buf; // FreeContextBuffer
     slots[16] = query_pkg; // QuerySecurityPackageInfo
     slots[17] = 0; // Reserved3
     slots[18] = 0; // Reserved4
+    slots[19] = ExportSecurityContext as *const () as usize;
+    slots[20] = if wide {
+        ImportSecurityContextW as *const ()
+    } else {
+        ImportSecurityContextA as *const ()
+    } as usize;
+    slots[21] = if wide {
+        AddCredentialsW as *const ()
+    } else {
+        AddCredentialsA as *const ()
+    } as usize;
     slots[22] = 0; // Reserved8
+    slots[23] = QuerySecurityContextToken as *const () as usize;
     slots[24] = enc; // EncryptMessage
     slots[25] = dec; // DecryptMessage
+    slots[26] = if wide {
+        SetContextAttributesW as *const ()
+    } else {
+        SetContextAttributesA as *const ()
+    } as usize;
+    slots[27] = if wide {
+        SetCredentialsAttributesW as *const ()
+    } else {
+        SetCredentialsAttributesA as *const ()
+    } as usize;
+    slots[28] = if wide {
+        ChangeAccountPasswordW as *const ()
+    } else {
+        ChangeAccountPasswordA as *const ()
+    } as usize;
+    slots[29] = if wide {
+        QueryContextAttributesExW as *const ()
+    } else {
+        QueryContextAttributesExA as *const ()
+    } as usize;
+    slots[30] = if wide {
+        QueryCredentialsAttributesExW as *const ()
+    } else {
+        QueryCredentialsAttributesExA as *const ()
+    } as usize;
+
+    for f in slots.into_iter().filter(|p| *p != 0) {
+        crate::register_native_va(f as u64, f);
+    }
 
     Box::into_raw(Box::new(SecurityFunctionTable {
         dw_version: SECURITY_SUPPORT_PROVIDER_INTERFACE_VERSION,

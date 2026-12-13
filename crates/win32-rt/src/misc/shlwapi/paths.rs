@@ -85,6 +85,34 @@ pub unsafe extern "win64" fn PathBuildRootW(out: LPWSTR, drive: i32) -> LPWSTR {
     build_root(out, drive)
 }
 
+// File specs may contain wildcards and forward slashes. Only a drive /
+// stream separator or backslash disqualifies a string in kernelbase/path.c.
+pub unsafe extern "win64" fn PathIsFileSpecA(path: LPCSTR) -> BOOL {
+    let Ok(mut bytes) = crate::misc::shell32::checked_units(path, strings::DEFAULT_MAX_STR_LEN)
+    else {
+        return FALSE;
+    };
+    if bytes.len() == strings::DEFAULT_MAX_STR_LEN {
+        return FALSE;
+    }
+    bytes.push(0);
+    let mut p = bytes.as_ptr();
+    while p.read() != 0 {
+        if matches!(p.read(), b':' | b'\\') {
+            return FALSE;
+        }
+        p = crate::user32::misc::CharNextA(p);
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn PathIsFileSpecW(path: LPCWSTR) -> BOOL {
+    crate::misc::shell32::checked_units(path, strings::DEFAULT_MAX_STR_LEN).is_ok_and(|units| {
+        units.len() < strings::DEFAULT_MAX_STR_LEN
+            && !units.iter().any(|&unit| matches!(unit, 58 | 92))
+    }) as BOOL
+}
+
 fn drive_number<T: Unit>(s: &[T]) -> i32 {
     if s.len() >= 2 && s[1] == T::from(b':') {
         let c = s[0].into();
@@ -826,6 +854,32 @@ pub unsafe extern "win64" fn PathMatchSpecExA(path: LPCSTR, mask: LPCSTR, flags:
 mod tests {
     use super::*;
     use crate::strings::to_wide_z;
+
+    #[test]
+    fn file_specs_accept_slash_and_wildcards_but_reject_colon_and_backslash() {
+        unsafe {
+            assert_eq!(PathIsFileSpecA(null()), FALSE);
+            assert_eq!(PathIsFileSpecW(null()), FALSE);
+            for (text, expected) in [
+                ("", TRUE),
+                ("*.txt", TRUE),
+                ("a/b", TRUE),
+                (r"foo\bar", FALSE),
+                ("n:ads", FALSE),
+                ("C:", FALSE),
+                ("上🐈", TRUE),
+            ] {
+                let mut a = text.as_bytes().to_vec();
+                a.push(0);
+                let mut w = vec![0x68u8];
+                for unit in to_wide_z(text) {
+                    w.extend_from_slice(&unit.to_le_bytes());
+                }
+                assert_eq!(PathIsFileSpecA(a.as_ptr()), expected);
+                assert_eq!(PathIsFileSpecW(w.as_ptr().add(1).cast()), expected);
+            }
+        }
+    }
 
     #[test]
     fn roots_and_argument_pointers_preserve_guest_offsets() {

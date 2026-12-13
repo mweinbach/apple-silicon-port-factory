@@ -16,10 +16,47 @@ use crate::types::{
 use std::sync::{Mutex, OnceLock};
 
 mod accounts;
+// @exports NetGroupAdd NetGroupDel NetGroupSetInfo NetGroupAddUser NetGroupDelUser NetGroupSetUsers NetUserSetGroups
+pub use accounts::groups::{
+    NetGroupAdd, NetGroupAddUser, NetGroupDel, NetGroupDelUser, NetGroupSetInfo,
+    NetGroupSetUsers, NetUserSetGroups,
+};
+// @exports NetLocalGroupAddMember NetLocalGroupAddMembers NetLocalGroupDelMember NetLocalGroupDelMembers NetLocalGroupSetMembers
+pub use accounts::membership::{
+    NetLocalGroupAddMember, NetLocalGroupAddMembers, NetLocalGroupDelMember,
+    NetLocalGroupDelMembers, NetLocalGroupSetMembers,
+};
+mod config;
+// @exports NetServerSetInfo NetWkstaSetInfo NetWkstaUserSetInfo
+pub use config::{NetServerSetInfo, NetWkstaSetInfo, NetWkstaUserSetInfo};
 mod dav;
+mod dav_callbacks;
+// @exports DavRegisterAuthCallback DavUnregisterAuthCallback
+pub use dav_callbacks::{DavRegisterAuthCallback, DavUnregisterAuthCallback};
+mod directory;
+// @exports DsGetDcOpenA DsGetDcOpenW DsGetDcNext DsGetDcNextA DsGetDcNextW DsGetDcClose DsGetDcCloseW
+// @exports DsGetSiteNameA DsGetSiteNameW I_BrowserQueryEmulatedDomains I_BrowserSetNetlogonState I_BrowserResetNetlogonState
+pub use directory::{
+    DsGetDcCloseW, DsGetDcCloseW as DsGetDcClose, DsGetDcNextA, DsGetDcNextW,
+    DsGetDcNextW as DsGetDcNext, DsGetDcOpenA, DsGetDcOpenW, DsGetSiteNameA, DsGetSiteNameW,
+    I_BrowserQueryEmulatedDomains, I_BrowserResetNetlogonState, I_BrowserSetNetlogonState,
+};
 mod paths;
+mod names;
+// @exports NetpwNameCanonicalize I_NetNameCanonicalize
+pub use names::{I_NetNameCanonicalize, NetpwNameCanonicalize};
+mod schedule;
+mod server;
+// @exports NetFileEnum NetFileGetInfo NetFileClose NetConnectionEnum NetSessionGetInfo NetSessionDel
+pub use server::{NetConnectionEnum, NetFileClose, NetFileEnum, NetFileGetInfo, NetSessionDel, NetSessionGetInfo};
+// @exports NetScheduleJobAdd NetScheduleJobDel NetScheduleJobEnum NetScheduleJobGetInfo
+pub use schedule::{NetScheduleJobAdd, NetScheduleJobDel, NetScheduleJobEnum, NetScheduleJobGetInfo};
 mod shares;
 mod users;
+pub(super) mod workstation;
+mod uses;
+// @exports NetUseAdd NetUseDel NetUseEnum NetUseGetInfo
+pub use uses::{NetUseAdd, NetUseDel, NetUseEnum, NetUseGetInfo};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -100,6 +137,14 @@ pub const NET_SETUP_DOMAIN_NAME: u32 = 3;
 const WIN_VER_MAJOR: DWORD = 10;
 const WIN_VER_MINOR: DWORD = 0;
 const DEFAULT_WORKGROUP: &str = "WORKGROUP";
+
+// One local workgroup name is shared by NetAPI, DS Role and the guest LSA.
+// This is workstation metadata only. It cannot add a trusted domain or SID.
+static WORKGROUP: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn workgroup() -> String {
+    WORKGROUP.lock().unwrap().clone().unwrap_or_else(|| DEFAULT_WORKGROUP.into())
+}
 
 // ---------------------------------------------------------------------------
 // Exact Windows x64 (LLP64) struct layouts
@@ -541,17 +586,21 @@ struct UserRecord {
     flags: DWORD,
     password_age: DWORD,
     rid: DWORD,
+    groups: Vec<DWORD>,
 }
 
 #[derive(Clone, Debug)]
 struct LocalGroupRecord {
     name: String,
     comment: String,
+    members: Vec<DWORD>,
 }
 
 #[derive(Clone, Debug)]
 struct ShareRecord {
     guest_created: bool,
+    // The server's sticky configuration is scoped to the guest process.
+    persistent: bool,
     netname: String,
     share_type: DWORD,
     remark: String,
@@ -561,6 +610,7 @@ struct ShareRecord {
 }
 
 struct SamState {
+    next_user_rid: DWORD,
     added_users: Vec<UserRecord>,
     added_groups: Vec<LocalGroupRecord>,
     shares: Vec<ShareRecord>,
@@ -570,11 +620,14 @@ fn sam_state() -> &'static Mutex<SamState> {
     static SAM: OnceLock<Mutex<SamState>> = OnceLock::new();
     SAM.get_or_init(|| {
         Mutex::new(SamState {
+            // Keep guest-only RIDs clear of samlib's ascending account IDs.
+            next_user_rid: 0x4000_0000,
             added_users: Vec::new(),
             added_groups: Vec::new(),
             shares: vec![
                 ShareRecord {
                     guest_created: false,
+                    persistent: false,
                     netname: "IPC$".to_string(),
                     share_type: STYPE_IPC | STYPE_SPECIAL,
                     remark: "Remote IPC".to_string(),
@@ -584,6 +637,7 @@ fn sam_state() -> &'static Mutex<SamState> {
                 },
                 ShareRecord {
                     guest_created: false,
+                    persistent: false,
                     netname: "C$".to_string(),
                     share_type: STYPE_DISKTREE | STYPE_SPECIAL,
                     remark: "Default share".to_string(),
@@ -646,6 +700,16 @@ fn local_server_name(input: &str, local: &str) -> Result<bool, DWORD> {
         || bare.eq_ignore_ascii_case("localhost")
         || bare == "."
         || bare == "127.0.0.1")
+}
+
+unsafe fn local_request(server: LPCWSTR) -> Result<(), DWORD> {
+    let name = crate::misc::mswsock::storage::string(server.cast(), true)
+        .map_err(|_| ERROR_INVALID_NAME)?;
+    if local_server_name(&name, &host_computer_name())? {
+        Ok(())
+    } else {
+        Err(NERR_INVALID_COMPUTER)
+    }
 }
 
 unsafe fn validate_servername(server: LPCWSTR) -> Result<bool, DWORD> {
@@ -1052,15 +1116,18 @@ pub unsafe extern "win64" fn NetUserAdd(
         read_wide_z(ui.usri1_script_path, DEFAULT_MAX_STR_LEN)
     };
 
-    let mut state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
-    if state
-        .added_users
-        .iter()
-        .any(|u| u.name.eq_ignore_ascii_case(&name))
-    {
-        return NERR_USER_EXISTS;
+    if let Err(e) = accounts::check_new_alias(&name) {
+        return e;
     }
-    let next_rid = 2000 + state.added_users.len() as DWORD;
+    let mut state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = check_local_alias(&state, &name, None) {
+        return e;
+    }
+    let next_rid = state.next_user_rid;
+    let Some(next) = next_rid.checked_add(1) else {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    };
+    state.next_user_rid = next;
     state.added_users.push(UserRecord {
         name,
         password,
@@ -1077,6 +1144,7 @@ pub unsafe extern "win64" fn NetUserAdd(
         },
         password_age: ui.usri1_password_age,
         rid: next_rid,
+        groups: vec![DOMAIN_GROUP_RID_USERS],
     });
     NERR_SUCCESS
 }
@@ -1099,7 +1167,10 @@ pub unsafe extern "win64" fn NetUserDel(servername: LPCWSTR, username: LPCWSTR) 
     else {
         return NERR_USER_NOT_FOUND;
     };
-    state.added_users.remove(pos);
+    let rid = state.added_users.remove(pos).rid;
+    for group in &mut state.added_groups {
+        group.members.retain(|id| *id != rid);
+    }
     NERR_SUCCESS
 }
 
@@ -1269,7 +1340,7 @@ pub unsafe extern "win64" fn NetGetJoinInformation(
         Ok(false) => return NERR_INVALID_COMPUTER,
         Err(e) => return e,
     }
-    let status = allocate_name(DEFAULT_WORKGROUP, name_buffer);
+    let status = allocate_name(&workgroup(), name_buffer);
     if status == NERR_SUCCESS {
         buffer_type.write_unaligned(NET_SETUP_WORKGROUP_NAME);
     }
@@ -1294,11 +1365,13 @@ pub unsafe extern "win64" fn NetWkstaGetInfo(
         100 => std::mem::size_of::<WkstaInfo100>(),
         101 => std::mem::size_of::<WkstaInfo101>(),
         102 => std::mem::size_of::<WkstaInfo102>(),
+        502 => return config::workstation(bufptr),
         _ => return ERROR_INVALID_LEVEL,
     };
     let comp = host_computer_name();
     let lanroot = "C:\\Windows";
-    let mut bytes = header + wstr_bytes(&comp) + wstr_bytes(DEFAULT_WORKGROUP);
+    let group = workgroup();
+    let mut bytes = header + wstr_bytes(&comp) + wstr_bytes(&group);
     if level != 100 {
         bytes += wstr_bytes(lanroot);
     }
@@ -1312,7 +1385,7 @@ pub unsafe extern "win64" fn NetWkstaGetInfo(
         .write_unaligned(WkstaInfo100 {
             wki100_platform_id: PLATFORM_ID_NT,
             wki100_computername: p.push_wstr(&comp),
-            wki100_langroup: p.push_wstr(DEFAULT_WORKGROUP),
+            wki100_langroup: p.push_wstr(&group),
             wki100_ver_major: WIN_VER_MAJOR,
             wki100_ver_minor: WIN_VER_MINOR,
         });
@@ -1340,11 +1413,12 @@ unsafe fn workstation_user(level: DWORD, max_bytes: DWORD, bufptr: *mut *mut u8)
         Err(e) => return e,
     };
     let computer = host_computer_name();
+    let domains = config::domains();
     let size = header
         + match level {
             0 => wstr_bytes(&name),
-            1 => wstr_bytes(&name) + 2 * wstr_bytes(&computer) + wstr_bytes(""),
-            _ => wstr_bytes(""),
+            1 => wstr_bytes(&name) + 2 * wstr_bytes(&computer) + wstr_bytes(&domains),
+            _ => wstr_bytes(&domains),
         };
     if size > max_bytes as usize {
         return ERROR_MORE_DATA;
@@ -1366,14 +1440,14 @@ unsafe fn workstation_user(level: DWORD, max_bytes: DWORD, bufptr: *mut *mut u8)
             .write_unaligned(WkstaUserInfo1 {
                 wkui1_username: buf.push_wstr(&name),
                 wkui1_logon_domain: buf.push_wstr(&computer),
-                wkui1_oth_domains: buf.push_wstr(""),
+                wkui1_oth_domains: buf.push_wstr(&domains),
                 wkui1_logon_server: buf.push_wstr(&computer),
             }),
         _ => buf
             .base()
             .cast::<WkstaUserInfo1101>()
             .write_unaligned(WkstaUserInfo1101 {
-                wkui1101_oth_domains: buf.push_wstr(""),
+                wkui1101_oth_domains: buf.push_wstr(&domains),
             }),
     }
     buf.publish(bufptr)
@@ -1463,7 +1537,8 @@ pub unsafe extern "win64" fn NetServerGetInfo(
         }
         101 => {
             let hdr = std::mem::size_of::<ServerInfo101>();
-            let total = hdr + wstr_bytes(&comp) + wstr_bytes("");
+            let config = config::server();
+            let total = hdr + wstr_bytes(&comp) + wstr_bytes(&config.comment);
             let mut p = match NetBufPacker::alloc(total, hdr) {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -1473,16 +1548,17 @@ pub unsafe extern "win64" fn NetServerGetInfo(
                 sv101_name: p.push_wstr(&comp),
                 sv101_version_major: WIN_VER_MAJOR,
                 sv101_version_minor: WIN_VER_MINOR,
-                sv101_type: SV_TYPE_WORKSTATION | SV_TYPE_NT,
-                sv101_comment: p.push_wstr(""),
+                sv101_type: SV_TYPE_WORKSTATION | SV_TYPE_NT | crate::advapi32::guest_service_bits(),
+                sv101_comment: p.push_wstr(&config.comment),
             };
             std::ptr::write_unaligned(p.base() as *mut ServerInfo101, info);
             p.publish(bufptr)
         }
         102 => {
             let hdr = std::mem::size_of::<ServerInfo102>();
-            let userpath = "C:\\Users";
-            let total = hdr + wstr_bytes(&comp) + wstr_bytes("") + wstr_bytes(userpath);
+            let config = config::server();
+            let total = hdr + wstr_bytes(&comp) + wstr_bytes(&config.comment)
+                + wstr_bytes(&config.userpath);
             let mut p = match NetBufPacker::alloc(total, hdr) {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -1492,15 +1568,15 @@ pub unsafe extern "win64" fn NetServerGetInfo(
                 sv102_name: p.push_wstr(&comp),
                 sv102_version_major: WIN_VER_MAJOR,
                 sv102_version_minor: WIN_VER_MINOR,
-                sv102_type: SV_TYPE_WORKSTATION | SV_TYPE_NT,
-                sv102_comment: p.push_wstr(""),
-                sv102_users: 20,
-                sv102_disc: 15,
-                sv102_hidden: 0,
-                sv102_announce: 240,
-                sv102_anndelta: 3000,
+                sv102_type: SV_TYPE_WORKSTATION | SV_TYPE_NT | crate::advapi32::guest_service_bits(),
+                sv102_comment: p.push_wstr(&config.comment),
+                sv102_users: config.users,
+                sv102_disc: config.disc,
+                sv102_hidden: config.hidden,
+                sv102_announce: config.announce,
+                sv102_anndelta: config.anndelta,
                 sv102_licenses: 0,
-                sv102_userpath: p.push_wstr(userpath),
+                sv102_userpath: p.push_wstr(&config.userpath),
             };
             std::ptr::write_unaligned(p.base() as *mut ServerInfo102, info);
             p.publish(bufptr)
@@ -1759,14 +1835,7 @@ pub unsafe extern "win64" fn NetpwNameCompare(
     let key = |name| -> Result<Vec<u16>, DWORD> {
         let mut units = checked_name(name, name_type)?;
         if !already_canonical {
-            let canonical_limit = match (legacy, name_type) {
-                (true, 1 | 3) => 20,
-                (true, NAMETYPE_COMPUTER | 7) => 15,
-                (true, 9) => 12,
-                (_, NAMETYPE_COMPUTER | 8 | NAMETYPE_MESSAGEDEST) => 259,
-                _ => units.len(),
-            };
-            units.truncate(canonical_limit);
+            units.truncate(names::limit(name_type, legacy)?);
         }
         // LM2 canonicalization itself uppercases message names, but the
         // comparison of pre-canonicalized LM2 message names is case sensitive.
@@ -2080,7 +2149,7 @@ pub unsafe extern "win64" fn NetLocalGroupAdd(
     if let Err(e) = check_local_alias(&state, &name, None) {
         return e;
     }
-    state.added_groups.push(LocalGroupRecord { name, comment });
+    state.added_groups.push(LocalGroupRecord { name, comment, members: Vec::new() });
     NERR_SUCCESS
 }
 
@@ -2258,6 +2327,32 @@ pub unsafe extern "win64" fn NetShareEnum(
     totalentries: *mut DWORD,
     resume_handle: *mut DWORD,
 ) -> DWORD {
+    enumerate_shares(servername, level, bufptr, prefmaxlen, entriesread, totalentries, resume_handle, false)
+}
+
+// MS-SRVS 3.1.4.9 enumerates only the persistent subset of the share list.
+pub unsafe extern "win64" fn NetShareEnumSticky(
+    servername: LPCWSTR,
+    level: DWORD,
+    bufptr: *mut *mut u8,
+    prefmaxlen: DWORD,
+    entriesread: *mut DWORD,
+    totalentries: *mut DWORD,
+    resume_handle: *mut DWORD,
+) -> DWORD {
+    enumerate_shares(servername, level, bufptr, prefmaxlen, entriesread, totalentries, resume_handle, true)
+}
+
+unsafe fn enumerate_shares(
+    servername: LPCWSTR,
+    level: DWORD,
+    bufptr: *mut *mut u8,
+    prefmaxlen: DWORD,
+    entriesread: *mut DWORD,
+    totalentries: *mut DWORD,
+    resume_handle: *mut DWORD,
+    sticky: bool,
+) -> DWORD {
     if bufptr.is_null() || entriesread.is_null() || totalentries.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
@@ -2285,9 +2380,11 @@ pub unsafe extern "win64" fn NetShareEnum(
         }
         state
             .shares
-            .get(start as usize..)
-            .unwrap_or_default()
-            .to_vec()
+            .iter()
+            .filter(|share| !sticky || share.persistent)
+            .skip(start as usize)
+            .cloned()
+            .collect::<Vec<_>>()
     };
     let (base, count) = match layout.pack(&rows, prefmaxlen) {
         Ok(page) => page,
@@ -2305,6 +2402,24 @@ pub unsafe extern "win64" fn NetShareEnum(
     } else {
         NERR_SUCCESS
     }
+}
+
+// MS-SRVS 3.1.4.13 removes the sticky entry, leaving the live share intact.
+pub unsafe extern "win64" fn NetShareDelSticky(server: LPCWSTR, name: LPCWSTR, reserved: DWORD) -> DWORD {
+    if reserved != 0 { return ERROR_INVALID_PARAMETER; }
+    if let Err(code) = local_request(server) { return code; }
+    let Ok(name) = crate::misc::mswsock::storage::string(name.cast(), true) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if name.is_empty() { return ERROR_INVALID_PARAMETER; }
+    let mut state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(share) = state.shares.iter_mut()
+        .find(|share| share.persistent && accounts::compare(&share.netname, &name).is_eq())
+    else {
+        return NERR_NET_NAME_NOT_FOUND;
+    };
+    share.persistent = false;
+    NERR_SUCCESS
 }
 
 pub unsafe extern "win64" fn NetShareGetInfo(
@@ -3109,39 +3224,6 @@ pub unsafe extern "win64" fn NetGroupGetUsers(
         totalentries,
         resume_handle,
     )
-}
-
-pub unsafe extern "win64" fn NetUseEnum(
-    _server: LPCWSTR,
-    _level: DWORD,
-    bufptr: *mut *mut u8,
-    _prefmaxlen: DWORD,
-    entriesread: *mut DWORD,
-    totalentries: *mut DWORD,
-    _resume_handle: *mut DWORD,
-) -> DWORD {
-    if !bufptr.is_null() {
-        std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    }
-    if !entriesread.is_null() {
-        std::ptr::write_unaligned(entriesread, 0);
-    }
-    if !totalentries.is_null() {
-        std::ptr::write_unaligned(totalentries, 0);
-    }
-    ERROR_NOT_SUPPORTED
-}
-
-pub unsafe extern "win64" fn NetUseGetInfo(
-    _server: LPCWSTR,
-    _name: LPCWSTR,
-    _level: DWORD,
-    bufptr: *mut *mut u8,
-) -> DWORD {
-    if !bufptr.is_null() {
-        std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    }
-    ERROR_NOT_SUPPORTED
 }
 
 pub unsafe extern "win64" fn NetWkstaTransportEnum(

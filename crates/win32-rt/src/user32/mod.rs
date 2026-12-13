@@ -53,9 +53,41 @@ pub mod monitor;
 pub(crate) mod resources;
 pub mod window;
 
-// Wine 12 user32.spec marks both entries -noname. The syscall names
-// belong to WIN32U, outside USER32's PE name pointer table.
+// Wine 12 user32.spec. Entries keyed by #N are -noname. The syscall
+// names belong to WIN32U, outside USER32's PE name pointer table.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "GetAltTabInfo",
+        ptr: crate::Ptr(defproc::GetAltTabInfoA as *const ()),
+    },
+    crate::Export {
+        name: "DragObject",
+        ptr: crate::Ptr(crate::misc::win32u::NtUserDragObject as *const ()),
+    },
+    crate::Export {
+        name: "SetAdditionalForegroundBoostProcesses",
+        ptr: crate::Ptr(crate::misc::win32u::NtUserSetAdditionalForegroundBoostProcesses as *const ()),
+    },
+    crate::Export {
+        name: "RegisterPrecisionTouchpadWindow",
+        ptr: crate::Ptr(crate::misc::win32u::NtUserRegisterPrecisionTouchpadWindow as *const ()),
+    },
+    crate::Export {
+        name: "#2546",
+        ptr: crate::Ptr(crate::misc::win32u::NtUserRegisterTouchPadCapable as *const ()),
+    },
+    crate::Export {
+        name: "SetParent",
+        ptr: crate::Ptr(crate::misc::win32u::NtUserSetParent as *const ()),
+    },
+    crate::Export {
+        name: "#2704",
+        ptr: crate::Ptr(input::enable_child_window_dpi_message as *const ()),
+    },
+    crate::Export {
+        name: "#2705",
+        ptr: crate::Ptr(input::is_child_window_dpi_message_enabled as *const ()),
+    },
     crate::Export {
         name: "#2561",
         ptr: crate::Ptr(crate::misc::win32u::NtUserEnableMouseInPointerForThread as *const ()),
@@ -135,7 +167,8 @@ fn user32_defproc_thunks() -> Option<[(usize, TypedWndProc); 4]> {
 }
 
 /// Resolve `p` strictly as an explicitly authorized typed internal `WNDPROC`:
-/// - opaque built-in `0xFFFF_0001..=0xFFFF_0007` handles,
+/// - opaque built-in `0xFFFF_0001..=0xFFFF_0008` handles,
+/// - the exact WNDPROC routes published by ntdll's RtlRetrieveNtUserPfn,
 /// - Rust-registered typed handles (`0xFFFF_0100..`), or
 /// - `user32.dll`'s 4 built-in `DefWindowProcW/A` / `DefDlgProcW/A` export thunk VAs.
 ///
@@ -159,6 +192,9 @@ pub(crate) fn resolve_typed_wndproc(p: usize) -> Option<TypedWndProc> {
             return Some(f);
         }
         return None;
+    }
+    if let Some(f) = crate::ntdll::native_user::typed_client_proc(p) {
+        return Some(f);
     }
     if let Some(thunks) = user32_defproc_thunks() {
         for (va, f) in thunks {
@@ -201,6 +237,9 @@ pub(crate) unsafe fn dispatch_wndproc(
 ) -> LRESULT {
     if p == 0 {
         return 0;
+    }
+    if let Some(value) = controls::wow::control(p, hwnd, msg, wparam, lparam) {
+        return value;
     }
     if let Some(f) = resolve_typed_wndproc(p) {
         return f(hwnd, msg, wparam, lparam);

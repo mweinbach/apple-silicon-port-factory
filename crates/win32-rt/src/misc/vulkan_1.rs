@@ -1,7 +1,10 @@
 //! `vulkan-1.dll` (`vulkan_1.rs`): Universal Vulkan Loader -> MoltenVK + `CAMetalLayer` bridge.
 //!
 //! Dynamically loads `libMoltenVK.dylib` (with `libvulkan.1.dylib` / `libvulkan.dylib` fallback)
-//! and bridges Windows Vulkan 1.0-1.3 / KHR applications directly onto Apple Metal:
+//! and bridges Windows Vulkan core and KHR commands onto Apple Metal:
+//! - The public Wine 12 command set (including 1.4 imports) shares native entry points
+//!   with winevulkan.dll. Command presence in a PE table does not imply driver support.
+//!   Static imports consult the owning instance or device for optional commands.
 //! - Translates `VK_KHR_win32_surface` <-> `VK_EXT_metal_surface` (with `VK_MVK_macos_surface`
 //!   fallback) and injects `VK_KHR_portability_enumeration` +
 //!   `VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR` when advertised by the host loader/ICD.
@@ -32,9 +35,8 @@
 //!   injecting `VK_KHR_portability_subset` in [`vkCreateDevice`] when advertised by MoltenVK.
 //!   Both static exports and `vkGetInstanceProcAddr`/`vkGetDeviceProcAddr` resolve core <-> KHR/EXT
 //!   promoted aliases seamlessly.
-//! - When no MoltenVK / Vulkan runtime is installed on the host, every entrypoint reports an
-//!   honest Vulkan error (`VK_ERROR_INCOMPATIBLE_DRIVER` / `VK_ERROR_INITIALIZATION_FAILED` /
-//!   `VK_FALSE`) and zeroes output handles rather than synthesizing fake handles.
+//! - With no Vulkan driver, creation / query calls fail without synthesizing objects.
+//!   Optional command lookup remains gated by native driver support.
 //! - Live Vulkan defaults to driver passthrough. `PORT_VULKAN_SHADER_MODE` opts into
 //!   pipeline-time processing in `shaders`. The same wrappers handle static imports,
 //!   instance lookups and device lookups. See `docs/VULKAN_SHADERS.md`.
@@ -45,7 +47,67 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod commands;
+mod dispatch;
+mod optional;
+mod queries;
 mod shaders;
+
+pub(crate) use commands::*;
+pub(crate) use dispatch::{vkEnumeratePhysicalDeviceGroups, vkGetDeviceQueue2, vkQueueBindSparse};
+pub(crate) use optional::*;
+pub(crate) use queries::*;
+
+// @exports vkCmdBeginQuery vkCmdBeginRenderPass vkCmdBeginRenderPass2 vkCmdBindDescriptorSets
+// @exports vkCmdBindDescriptorSets2 vkCmdBindIndexBuffer vkCmdBindIndexBuffer2 vkCmdBindPipeline
+// @exports vkCmdBindVertexBuffers vkCmdBindVertexBuffers2 vkCmdBlitImage vkCmdClearAttachments
+// @exports vkCmdClearColorImage vkCmdClearDepthStencilImage vkCmdCopyBuffer vkCmdCopyBufferToImage
+// @exports vkCmdCopyImage vkCmdCopyImageToBuffer vkCmdCopyQueryPoolResults vkCmdDispatch
+// @exports vkCmdDispatchBase vkCmdDispatchIndirect vkCmdDraw vkCmdDrawIndexed
+// @exports vkCmdDrawIndexedIndirect vkCmdDrawIndexedIndirectCount vkCmdDrawIndirect
+// @exports vkCmdDrawIndirectCount vkCmdEndQuery vkCmdEndRenderPass vkCmdEndRenderPass2
+// @exports vkCmdExecuteCommands vkCmdFillBuffer vkCmdNextSubpass vkCmdNextSubpass2
+// @exports vkCmdPipelineBarrier vkCmdPushConstants vkCmdPushConstants2 vkCmdPushDescriptorSet
+// @exports vkCmdPushDescriptorSet2 vkCmdPushDescriptorSetWithTemplate
+// @exports vkCmdPushDescriptorSetWithTemplate2 vkCmdResetEvent vkCmdResetQueryPool vkCmdResolveImage
+// @exports vkCmdSetBlendConstants vkCmdSetCullMode vkCmdSetDepthBiasEnable
+// @exports vkCmdSetDepthBoundsTestEnable vkCmdSetDepthCompareOp vkCmdSetDepthTestEnable
+// @exports vkCmdSetDepthWriteEnable vkCmdSetDeviceMask vkCmdSetEvent vkCmdSetFrontFace
+// @exports vkCmdSetLineStipple vkCmdSetPrimitiveRestartEnable vkCmdSetPrimitiveTopology
+// @exports vkCmdSetRasterizerDiscardEnable vkCmdSetRenderingAttachmentLocations
+// @exports vkCmdSetRenderingInputAttachmentIndices vkCmdSetScissor vkCmdSetScissorWithCount
+// @exports vkCmdSetStencilCompareMask vkCmdSetStencilOp vkCmdSetStencilReference
+// @exports vkCmdSetStencilTestEnable vkCmdSetStencilWriteMask vkCmdSetViewport
+// @exports vkCmdSetViewportWithCount vkCmdUpdateBuffer vkCmdWaitEvents vkCmdWriteTimestamp
+// @exports vkEnumeratePhysicalDeviceGroups vkGetDeviceQueue2 vkQueueBindSparse
+
+// @exports vkAcquireNextImage2KHR vkAllocateDescriptorSets vkBindBufferMemory vkBindBufferMemory2
+// @exports vkBindImageMemory vkBindImageMemory2 vkCopyImageToImage vkCopyImageToMemory
+// @exports vkCopyMemoryToImage vkEnumerateDeviceLayerProperties vkFlushMappedMemoryRanges
+// @exports vkFreeDescriptorSets vkGetBufferMemoryRequirements vkGetBufferMemoryRequirements2
+// @exports vkGetDescriptorSetLayoutSupport vkGetDeviceGroupPeerMemoryFeatures
+// @exports vkGetDeviceGroupPresentCapabilitiesKHR vkGetDeviceGroupSurfacePresentModesKHR
+// @exports vkGetDeviceImageSubresourceLayout vkGetDeviceMemoryCommitment vkGetEventStatus
+// @exports vkGetImageMemoryRequirements2 vkGetImageSparseMemoryRequirements
+// @exports vkGetImageSparseMemoryRequirements2 vkGetImageSubresourceLayout
+// @exports vkGetImageSubresourceLayout2 vkGetPhysicalDeviceExternalBufferProperties
+// @exports vkGetPhysicalDeviceExternalFenceProperties vkGetPhysicalDeviceExternalSemaphoreProperties
+// @exports vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties2
+// @exports vkGetPhysicalDeviceImageFormatProperties vkGetPhysicalDeviceImageFormatProperties2
+// @exports vkGetPhysicalDeviceMemoryProperties2 vkGetPhysicalDevicePresentRectanglesKHR
+// @exports vkGetPhysicalDeviceQueueFamilyProperties2 vkGetPhysicalDeviceSparseImageFormatProperties
+// @exports vkGetPhysicalDeviceSparseImageFormatProperties2 vkGetPhysicalDeviceSurfaceFormats2KHR
+// @exports vkGetPhysicalDeviceToolProperties vkGetPipelineCacheData vkGetPrivateData
+// @exports vkGetQueryPoolResults vkGetRenderAreaGranularity vkGetRenderingAreaGranularity
+// @exports vkInvalidateMappedMemoryRanges vkMapMemory vkMapMemory2 vkMergePipelineCaches
+// @exports vkResetDescriptorPool vkResetEvent vkResetQueryPool vkSetEvent vkSetPrivateData
+// @exports vkTransitionImageLayout vkTrimCommandPool vkUnmapMemory vkUnmapMemory2
+// @exports vkUpdateDescriptorSetWithTemplate vkUpdateDescriptorSets
+
+// @exports vkCreateDisplayModeKHR vkCreateDisplayPlaneSurfaceKHR vkCreateSharedSwapchainsKHR
+// @exports vkGetCommandPoolMemoryConsumption vkGetDisplayModePropertiesKHR
+// @exports vkGetDisplayPlaneCapabilitiesKHR vkGetDisplayPlaneSupportedDisplaysKHR vkGetFaultData
+// @exports vkGetPhysicalDeviceDisplayPlanePropertiesKHR vkGetPhysicalDeviceDisplayPropertiesKHR
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -333,6 +395,7 @@ unsafe impl Sync for VulkanBackend {}
 
 #[derive(Clone)]
 struct InstanceProcs {
+    extensions: dispatch::InstanceExtensions,
     shader_abi: Option<dxil_metal::vulkan_shader::DriverAbi>,
     create_metal_surface_ext: Option<PfnVkCreateMetalSurfaceEXT>,
     create_macos_surface_mvk: Option<PfnVkCreateMacOSSurfaceMVK>,
@@ -527,8 +590,8 @@ struct VkPhysicalDeviceMemoryProperties {
 }
 const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceMemoryProperties>() == 520);
 
-fn live_devices() -> &'static Mutex<HashMap<usize, usize>> {
-    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+fn live_devices() -> &'static Mutex<HashMap<usize, dispatch::DeviceRecord>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, dispatch::DeviceRecord>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -922,45 +985,6 @@ impl VulkanBackend {
         }
         None
     }
-
-    /// Resolves a command-buffer or queue entrypoint (`VkCommandBuffer` / `VkQueue` first arg)
-    /// across `dlsym`, live `VkDevice` dispatch (`vkGetDeviceProcAddr`), and live `VkInstance`
-    /// dispatch (`vkGetInstanceProcAddr`), trying Vulkan 1.2/1.3 <-> KHR/EXT promoted aliases.
-    #[inline]
-    unsafe fn any_device_or_instance_or_dlsym_ptr(&self, name: &CStr) -> Option<*const c_void> {
-        let lookup_one = |sym: &CStr| -> Option<*const c_void> {
-            if let Some(p) = self.dlsym_ptr(sym) {
-                return Some(p);
-            }
-            let dev = live_devices().lock().unwrap().keys().next().copied();
-            if let Some(d) = dev {
-                let p = self.device_proc_raw(d, sym.as_ptr());
-                if !p.is_null() {
-                    return Some(p);
-                }
-            }
-            let inst = live_instances().lock().unwrap().keys().next().copied();
-            if let Some(i) = inst {
-                let p = (self.get_instance_proc_addr)(i, sym.as_ptr());
-                if !p.is_null() {
-                    return Some(p);
-                }
-            }
-            None
-        };
-
-        if let Some(p) = lookup_one(name) {
-            return Some(p);
-        }
-        if let Ok(s) = name.to_str() {
-            for &alias in promoted_proc_aliases(s) {
-                if let Some(p) = lookup_one(alias) {
-                    return Some(p);
-                }
-            }
-        }
-        None
-    }
 }
 
 fn vulkan_backend() -> Option<&'static VulkanBackend> {
@@ -1034,6 +1058,20 @@ fn register_proc(p: *const c_void) -> *const c_void {
         crate::register_native_va(addr as u64, addr);
     }
     p
+}
+
+/// On the differential x86_64 host a raw C function uses System V registers.
+/// Known public imports must go through their typed Win64 entry point even for
+/// integer-only dynamic calls. AArch64 keeps the existing direct hot path.
+#[inline]
+fn register_driver_proc(_name: &str, ptr: *const c_void) -> *const c_void {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(entry) = crate::find_builtin("vulkan-1.dll")
+        .and_then(|dll| dll.exports.iter().find(|entry| entry.name == _name))
+    {
+        return register_fn(entry.ptr.0);
+    }
+    register_proc(ptr)
 }
 
 #[inline]
@@ -1469,11 +1507,10 @@ pub(crate) fn promoted_proc_aliases(name: &str) -> &'static [&'static CStr] {
     }
 }
 
-unsafe fn physical_device_supports_portability_subset(
-    vk: &VulkanBackend,
-    physical_device: usize,
-) -> bool {
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkEnumerateDeviceExtensionProperties") else {
+unsafe fn physical_device_supports_portability_subset(physical_device: usize) -> bool {
+    let Ok(ptr) =
+        dispatch::Scope::Physical.resolve(physical_device, c"vkEnumerateDeviceExtensionProperties")
+    else {
         return false;
     };
     let enumerate: unsafe extern "C" fn(
@@ -1524,7 +1561,7 @@ pub unsafe extern "win64" fn vkGetInstanceProcAddr(
     let c_name = CStr::from_ptr(p_name);
     let name = c_name.to_str().unwrap_or("");
 
-    if shaders::hidden_proc(name) {
+    if shaders::hidden_proc(name) || (instance != 0 && optional::unavailable_variant(name)) {
         return std::ptr::null();
     }
     if name == "vkGetInstanceProcAddr" {
@@ -1545,6 +1582,9 @@ pub unsafe extern "win64" fn vkGetInstanceProcAddr(
         };
     }
 
+    if dispatch::require_instance(instance, name).is_err() {
+        return std::ptr::null();
+    }
     match name {
         // Per Vulkan 1.2+, global commands return NULL when instance != VK_NULL_HANDLE.
         "vkCreateInstance"
@@ -1608,7 +1648,7 @@ pub unsafe extern "win64" fn vkGetInstanceProcAddr(
             if let Some(wrapper) = intercepted_instance_or_device_proc(name) {
                 return register_fn(wrapper);
             }
-            register_proc(ptr)
+            register_driver_proc(name, ptr)
         }
     }
 }
@@ -1621,7 +1661,11 @@ pub unsafe extern "win64" fn vkGetDeviceProcAddr(
         return std::ptr::null();
     }
     let name = CStr::from_ptr(p_name).to_str().unwrap_or("");
-    if shaders::hidden_proc(name) || (name == "vkGetInstanceProcAddr" && shaders::replay()) {
+    if name == "vkGetInstanceProcAddr"
+        || dispatch::require_device(device, name).is_err()
+        || shaders::hidden_proc(name)
+        || optional::unavailable_variant(name)
+    {
         return std::ptr::null();
     }
     if name == "vkGetDeviceProcAddr" {
@@ -1648,7 +1692,7 @@ pub unsafe extern "win64" fn vkGetDeviceProcAddr(
     if let Some(wrapper) = intercepted_device_proc(name) {
         return register_fn(wrapper);
     }
-    register_proc(ptr)
+    register_driver_proc(name, ptr)
 }
 
 pub unsafe extern "win64" fn vkEnumerateInstanceVersion(api_version: *mut u32) -> i32 {
@@ -1690,7 +1734,7 @@ pub unsafe extern "win64" fn vkEnumerateInstanceExtensionProperties(
 
     // Layer-specific extension queries pass through directly.
     if !layer_name.is_null() {
-        let mut count = std::ptr::read_unaligned(property_count);
+        let mut count = queries::capacity(property_count, properties);
         let res = enumerate(layer_name, &mut count, properties);
         std::ptr::write_unaligned(property_count, count);
         return res;
@@ -1750,7 +1794,7 @@ pub unsafe extern "win64" fn vkEnumerateInstanceLayerProperties(
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     };
     let enumerate: PfnVkEnumerateInstanceLayerProperties = std::mem::transmute(ptr);
-    let mut count = std::ptr::read_unaligned(property_count);
+    let mut count = queries::capacity(property_count, properties);
     let res = enumerate(&mut count, properties);
     std::ptr::write_unaligned(property_count, count);
     res
@@ -1841,6 +1885,7 @@ pub unsafe extern "win64" fn vkCreateInstance(
         live_instances().lock().unwrap().insert(
             out_inst,
             InstanceProcs {
+                extensions: dispatch::InstanceExtensions::new(&req_refs),
                 shader_abi,
                 create_metal_surface_ext,
                 create_macos_surface_mvk,
@@ -1867,7 +1912,10 @@ pub unsafe extern "win64" fn vkDestroyInstance(instance: usize, allocator: *cons
     if instance == 0 {
         return;
     }
-    live_instances().lock().unwrap().remove(&instance);
+    if live_instances().lock().unwrap().remove(&instance).is_none() {
+        return;
+    }
+    dispatch::forget_instance(instance);
     if let Some(vk) = vulkan_backend() {
         if let Some(ptr) = vk.instance_proc_ptr(instance, c"vkDestroyInstance") {
             let destroy: PfnVkDestroyInstance = std::mem::transmute(ptr);
@@ -1898,6 +1946,9 @@ pub unsafe extern "win64" fn vkCreateWin32SurfaceKHR(
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     };
 
+    if let Err(error) = dispatch::require_instance(instance, "vkCreateWin32SurfaceKHR") {
+        return error;
+    }
     let info = std::ptr::read_unaligned(create_info);
     if info.s_type != VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR {
         log::warn!(
@@ -2004,32 +2055,17 @@ pub unsafe extern "win64" fn vkGetPhysicalDeviceWin32PresentationSupportKHR(
     physical_device: usize,
     queue_family_index: u32,
 ) -> u32 {
-    if physical_device == 0 {
+    if dispatch::require_physical(
+        physical_device,
+        "vkGetPhysicalDeviceWin32PresentationSupportKHR",
+    )
+    .is_err()
+    {
         return VK_FALSE;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_FALSE;
-    };
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceQueueFamilyProperties")
-    else {
-        return VK_FALSE;
-    };
-    let get_qfp: PfnVkGetPhysicalDeviceQueueFamilyProperties = std::mem::transmute(ptr);
-    let mut count: u32 = 0;
-    get_qfp(physical_device, &mut count, std::ptr::null_mut());
-    if queue_family_index >= count {
-        return VK_FALSE;
-    }
-    let mut props = vec![VkQueueFamilyProperties::default(); count as usize];
-    let mut fetched = count;
-    get_qfp(physical_device, &mut fetched, props.as_mut_ptr());
-    let Some(qf) = props.get(queue_family_index as usize) else {
-        return VK_FALSE;
-    };
-    if qf.queue_flags & VK_QUEUE_GRAPHICS_BIT != 0 {
-        VK_TRUE
-    } else {
-        VK_FALSE
+    match dispatch::queue_family_flags(physical_device, queue_family_index) {
+        Ok(flags) if flags & VK_QUEUE_GRAPHICS_BIT != 0 => VK_TRUE,
+        _ => VK_FALSE,
     }
 }
 
@@ -2038,7 +2074,7 @@ pub unsafe extern "win64" fn vkDestroySurfaceKHR(
     surface: u64,
     allocator: *const c_void,
 ) {
-    if instance == 0 || surface == 0 {
+    if surface == 0 || dispatch::require_instance(instance, "vkDestroySurfaceKHR").is_err() {
         return;
     }
     let Some(vk) = vulkan_backend() else {
@@ -2073,22 +2109,21 @@ pub unsafe extern "win64" fn vkEnumeratePhysicalDevices(
     if device_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        std::ptr::write_unaligned(device_count, 0);
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    if instance == 0 {
-        std::ptr::write_unaligned(device_count, 0);
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    let Some(ptr) = vk.instance_proc_ptr(instance, c"vkEnumeratePhysicalDevices") else {
-        std::ptr::write_unaligned(device_count, 0);
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    let ptr = match dispatch::Scope::Instance.resolve(instance, c"vkEnumeratePhysicalDevices") {
+        Ok(ptr) => ptr,
+        Err(error) => {
+            device_count.write_unaligned(0);
+            return error;
+        }
     };
     let f: PfnVkEnumeratePhysicalDevices = std::mem::transmute(ptr);
-    let mut count = std::ptr::read_unaligned(device_count);
+    let capacity = queries::capacity(device_count, devices);
+    let mut count = capacity;
     let res = f(instance, &mut count, devices);
-    std::ptr::write_unaligned(device_count, count);
+    if matches!(res, VK_SUCCESS | VK_INCOMPLETE) && !devices.is_null() {
+        dispatch::remember_physical(instance, devices, count.min(capacity));
+    }
+    device_count.write_unaligned(count);
     res
 }
 
@@ -2104,16 +2139,17 @@ pub unsafe extern "win64" fn vkCreateDevice(
     if physical_device == 0 || create_info.is_null() || device.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkCreateDevice") else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    let ptr = match dispatch::Scope::Physical.resolve(physical_device, c"vkCreateDevice") {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     let f: unsafe extern "C" fn(usize, *const VkDeviceCreateInfo, *const c_void, *mut usize) -> i32 =
         std::mem::transmute(ptr);
 
     let orig = std::ptr::read_unaligned(create_info as *const VkDeviceCreateInfo);
+    if orig.s_type != VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     if orig.enabled_extension_count > 0 && orig.pp_enabled_extension_names.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -2130,11 +2166,22 @@ pub unsafe extern "win64" fn vkCreateDevice(
         req_owned.push(CStr::from_ptr(s_ptr).to_string_lossy().into_owned());
     }
     let req_refs: Vec<&str> = req_owned.iter().map(String::as_str).collect();
-    let has_portability_subset = physical_device_supports_portability_subset(vk, physical_device);
+    let mut record = dispatch::DeviceRecord::new(physical_device, &req_refs);
+    let queues =
+        match record.capture_queues(orig.queue_create_info_count, orig.p_queue_create_infos) {
+            Ok(queues) => queues,
+            Err(error) => return error,
+        };
+    let has_portability_subset = physical_device_supports_portability_subset(physical_device);
     let rewritten_exts = rewrite_device_extensions(&req_refs, has_portability_subset);
     let ext_ptrs: Vec<*const c_char> = rewritten_exts.iter().map(|s| s.as_ptr()).collect();
 
     let translated = VkDeviceCreateInfo {
+        p_queue_create_infos: if queues.is_empty() {
+            std::ptr::null()
+        } else {
+            queues.as_ptr()
+        },
         enabled_extension_count: ext_ptrs.len() as u32,
         pp_enabled_extension_names: if ext_ptrs.is_empty() {
             std::ptr::null()
@@ -2149,7 +2196,7 @@ pub unsafe extern "win64" fn vkCreateDevice(
     std::ptr::write_unaligned(device, out);
     if res == VK_SUCCESS && out != 0 {
         shaders::device_created(out, &orig);
-        live_devices().lock().unwrap().insert(out, physical_device);
+        live_devices().lock().unwrap().insert(out, record);
     }
     res
 }
@@ -2158,8 +2205,11 @@ pub unsafe extern "win64" fn vkDestroyDevice(device: usize, allocator: *const c_
     if device == 0 {
         return;
     }
+    if live_devices().lock().unwrap().remove(&device).is_none() {
+        return;
+    }
     shaders::forget_device(device);
-    live_devices().lock().unwrap().remove(&device);
+    commands::forget_device(device);
     live_queues().lock().unwrap().retain(|_, rec| rec.device != device);
     live_swapchains().lock().unwrap().retain(|_, rec| rec.device != device);
     let Some(vk) = vulkan_backend() else {
@@ -2194,17 +2244,18 @@ pub unsafe extern "win64" fn vkEnumerateDeviceExtensionProperties(
     if property_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        std::ptr::write_unaligned(property_count, 0);
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
     if physical_device == 0 {
         std::ptr::write_unaligned(property_count, 0);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkEnumerateDeviceExtensionProperties") else {
-        std::ptr::write_unaligned(property_count, 0);
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    let ptr = match dispatch::Scope::Physical
+        .resolve(physical_device, c"vkEnumerateDeviceExtensionProperties")
+    {
+        Ok(ptr) => ptr,
+        Err(error) => {
+            property_count.write_unaligned(0);
+            return error;
+        }
     };
     let f: unsafe extern "C" fn(
         usize,
@@ -2212,7 +2263,7 @@ pub unsafe extern "win64" fn vkEnumerateDeviceExtensionProperties(
         *mut u32,
         *mut VkExtensionProperties,
     ) -> i32 = std::mem::transmute(ptr);
-    let mut count = std::ptr::read_unaligned(property_count);
+    let mut count = queries::capacity(property_count, properties);
     let res = f(physical_device, layer_name, &mut count, properties);
     std::ptr::write_unaligned(property_count, count);
     res
@@ -2298,14 +2349,26 @@ pub unsafe extern "win64" fn vkAllocateCommandBuffers(
     if device == 0 || alloc_info.is_null() || cmd_buffers.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    let ptr = match dispatch::Scope::Device.resolve(device, c"vkAllocateCommandBuffers") {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
-    let Some(ptr) = vk.device_proc_ptr(device, c"vkAllocateCommandBuffers") else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let f: unsafe extern "C" fn(usize, *const c_void, *mut usize) -> i32 = std::mem::transmute(ptr);
-    f(device, alloc_info, cmd_buffers)
+    let info = alloc_info
+        .cast::<VkCommandBufferAllocateInfo>()
+        .read_unaligned();
+    if info.s_type != VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
+        || info.command_pool == 0
+        || info.command_buffer_count == 0
+    {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let f: unsafe extern "C" fn(usize, *const VkCommandBufferAllocateInfo, *mut usize) -> i32 =
+        std::mem::transmute(ptr);
+    let result = f(device, &info, cmd_buffers);
+    if result == VK_SUCCESS {
+        commands::allocated(device, &info, cmd_buffers);
+    }
+    result
 }
 
 pub unsafe extern "win64" fn vkFreeCommandBuffers(
@@ -2314,14 +2377,12 @@ pub unsafe extern "win64" fn vkFreeCommandBuffers(
     count: u32,
     cmd_buffers: *const usize,
 ) {
-    if device == 0 {
+    if device == 0 || cmd_pool == 0 || count == 0 || cmd_buffers.is_null() {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.device_proc_ptr(device, c"vkFreeCommandBuffers") {
+    if let Ok(ptr) = dispatch::Scope::Device.resolve(device, c"vkFreeCommandBuffers") {
         let f: unsafe extern "C" fn(usize, u64, u32, *const usize) = std::mem::transmute(ptr);
+        commands::freed(device, cmd_pool, count, cmd_buffers);
         f(device, cmd_pool, count, cmd_buffers);
     }
 }
@@ -2333,11 +2394,9 @@ pub unsafe extern "win64" fn vkBeginCommandBuffer(
     if cmd_buf == 0 || begin_info.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkBeginCommandBuffer") else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    let ptr = match dispatch::Scope::Command.resolve(cmd_buf, c"vkBeginCommandBuffer") {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     let f: unsafe extern "C" fn(usize, *const c_void) -> i32 = std::mem::transmute(ptr);
     f(cmd_buf, begin_info)
@@ -2347,11 +2406,9 @@ pub unsafe extern "win64" fn vkEndCommandBuffer(cmd_buf: usize) -> i32 {
     if cmd_buf == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkEndCommandBuffer") else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    let ptr = match dispatch::Scope::Command.resolve(cmd_buf, c"vkEndCommandBuffer") {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     let f: unsafe extern "C" fn(usize) -> i32 = std::mem::transmute(ptr);
     f(cmd_buf)
@@ -2361,11 +2418,9 @@ pub unsafe extern "win64" fn vkResetCommandBuffer(cmd_buf: usize, flags: u32) ->
     if cmd_buf == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkResetCommandBuffer") else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    let ptr = match dispatch::Scope::Command.resolve(cmd_buf, c"vkResetCommandBuffer") {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     let f: unsafe extern "C" fn(usize, u32) -> i32 = std::mem::transmute(ptr);
     f(cmd_buf, flags)
@@ -2405,11 +2460,9 @@ pub unsafe extern "win64" fn vkDestroyCommandPool(
     if device == 0 || cmd_pool == 0 {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.device_proc_ptr(device, c"vkDestroyCommandPool") {
+    if let Ok(ptr) = dispatch::Scope::Device.resolve(device, c"vkDestroyCommandPool") {
         let f: unsafe extern "C" fn(usize, u64, *const c_void) = std::mem::transmute(ptr);
+        commands::forget_pool(device, cmd_pool);
         f(device, cmd_pool, sanitize_allocator(alloc));
     }
 }
@@ -2665,13 +2718,10 @@ pub unsafe extern "win64" fn vkGetDeviceQueue(
         return;
     }
     std::ptr::write_unaligned(p_queue, 0);
-    if device == 0 {
+    if !dispatch::queue_requested(device, queue_family_idx, 0, queue_idx) {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.device_proc_ptr(device, c"vkGetDeviceQueue") {
+    if let Ok(ptr) = dispatch::Scope::Device.resolve(device, c"vkGetDeviceQueue") {
         let f: unsafe extern "C" fn(usize, u32, u32, *mut usize) = std::mem::transmute(ptr);
         let mut q = 0usize;
         f(device, queue_family_idx, queue_idx, &mut q);
@@ -2694,14 +2744,12 @@ pub unsafe extern "win64" fn vkQueueSubmit(
     submits: *const c_void,
     fence: u64,
 ) -> i32 {
-    if queue == 0 {
+    if queue == 0 || (submit_count != 0 && submits.is_null()) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkQueueSubmit") else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    let ptr = match dispatch::Scope::Queue.resolve(queue, c"vkQueueSubmit") {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     let f: unsafe extern "C" fn(usize, u32, *const c_void, u64) -> i32 = std::mem::transmute(ptr);
     f(queue, submit_count, submits, fence)
@@ -2711,11 +2759,9 @@ pub unsafe extern "win64" fn vkQueueWaitIdle(queue: usize) -> i32 {
     if queue == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkQueueWaitIdle") else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    let ptr = match dispatch::Scope::Queue.resolve(queue, c"vkQueueWaitIdle") {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     let f: unsafe extern "C" fn(usize) -> i32 = std::mem::transmute(ptr);
     f(queue)
@@ -2729,21 +2775,14 @@ pub unsafe extern "win64" fn vkGetPhysicalDeviceQueueFamilyProperties(
     if count.is_null() {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        std::ptr::write_unaligned(count, 0);
-        return;
-    };
-    if phys_dev == 0 {
-        std::ptr::write_unaligned(count, 0);
-        return;
-    }
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceQueueFamilyProperties")
+    let Ok(ptr) =
+        dispatch::Scope::Physical.resolve(phys_dev, c"vkGetPhysicalDeviceQueueFamilyProperties")
     else {
         std::ptr::write_unaligned(count, 0);
         return;
     };
     let f: PfnVkGetPhysicalDeviceQueueFamilyProperties = std::mem::transmute(ptr);
-    let mut c = std::ptr::read_unaligned(count);
+    let mut c = queries::capacity(count, props);
     f(phys_dev, &mut c, props);
     std::ptr::write_unaligned(count, c);
 }
@@ -2752,10 +2791,7 @@ pub unsafe extern "win64" fn vkGetPhysicalDeviceProperties(phys_dev: usize, prop
     if phys_dev == 0 || props.is_null() {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceProperties") {
+    if let Ok(ptr) = dispatch::Scope::Physical.resolve(phys_dev, c"vkGetPhysicalDeviceProperties") {
         let f: unsafe extern "C" fn(usize, *mut c_void) = std::mem::transmute(ptr);
         f(phys_dev, props);
     }
@@ -2765,10 +2801,7 @@ pub unsafe extern "win64" fn vkGetPhysicalDeviceFeatures(phys_dev: usize, featur
     if phys_dev == 0 || features.is_null() {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceFeatures") {
+    if let Ok(ptr) = dispatch::Scope::Physical.resolve(phys_dev, c"vkGetPhysicalDeviceFeatures") {
         let f: unsafe extern "C" fn(usize, *mut c_void) = std::mem::transmute(ptr);
         f(phys_dev, features);
     }
@@ -2781,10 +2814,9 @@ pub unsafe extern "win64" fn vkGetPhysicalDeviceMemoryProperties(
     if phys_dev == 0 || props.is_null() {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceMemoryProperties") {
+    if let Ok(ptr) =
+        dispatch::Scope::Physical.resolve(phys_dev, c"vkGetPhysicalDeviceMemoryProperties")
+    {
         let f: unsafe extern "C" fn(usize, *mut c_void) = std::mem::transmute(ptr);
         f(phys_dev, props);
     }
@@ -2794,13 +2826,7 @@ pub unsafe extern "win64" fn vkGetPhysicalDeviceFeatures2(phys_dev: usize, featu
     if phys_dev == 0 || features.is_null() {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk
-        .any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceFeatures2")
-        .or_else(|| unsafe { vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceFeatures2KHR") })
-    {
+    if let Ok(ptr) = dispatch::Scope::Physical.resolve(phys_dev, c"vkGetPhysicalDeviceFeatures2") {
         let f: unsafe extern "C" fn(usize, *mut c_void) = std::mem::transmute(ptr);
         f(phys_dev, features);
     }
@@ -2810,12 +2836,7 @@ pub unsafe extern "win64" fn vkGetPhysicalDeviceProperties2(phys_dev: usize, pro
     if phys_dev == 0 || props.is_null() {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk
-        .any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceProperties2")
-        .or_else(|| unsafe { vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceProperties2KHR") })
+    if let Ok(ptr) = dispatch::Scope::Physical.resolve(phys_dev, c"vkGetPhysicalDeviceProperties2")
     {
         let f: unsafe extern "C" fn(usize, *mut c_void) = std::mem::transmute(ptr);
         f(phys_dev, props);
@@ -2834,11 +2855,11 @@ pub unsafe extern "win64" fn vkGetPhysicalDeviceSurfaceSupportKHR(
     if phys_dev == 0 || surface == 0 || supported.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceSurfaceSupportKHR") else {
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    let ptr = match dispatch::Scope::Physical
+        .resolve(phys_dev, c"vkGetPhysicalDeviceSurfaceSupportKHR")
+    {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     let f: unsafe extern "C" fn(usize, u32, u64, *mut u32) -> i32 = std::mem::transmute(ptr);
     let mut out = VK_FALSE;
@@ -2855,12 +2876,11 @@ pub unsafe extern "win64" fn vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
     if phys_dev == 0 || surface == 0 || capabilities.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
-    else {
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    let ptr = match dispatch::Scope::Physical
+        .resolve(phys_dev, c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+    {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     sync_surface_layer(surface);
     let f: unsafe extern "C" fn(usize, u64, *mut [u32; 13]) -> i32 = std::mem::transmute(ptr);
@@ -2879,21 +2899,22 @@ pub unsafe extern "win64" fn vkGetPhysicalDeviceSurfaceFormatsKHR(
     if format_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        std::ptr::write_unaligned(format_count, 0);
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
     if phys_dev == 0 || surface == 0 {
         std::ptr::write_unaligned(format_count, 0);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceSurfaceFormatsKHR") else {
-        std::ptr::write_unaligned(format_count, 0);
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    let ptr = match dispatch::Scope::Physical
+        .resolve(phys_dev, c"vkGetPhysicalDeviceSurfaceFormatsKHR")
+    {
+        Ok(ptr) => ptr,
+        Err(error) => {
+            format_count.write_unaligned(0);
+            return error;
+        }
     };
     let f: unsafe extern "C" fn(usize, u64, *mut u32, *mut c_void) -> i32 =
         std::mem::transmute(ptr);
-    let mut count = std::ptr::read_unaligned(format_count);
+    let mut count = queries::capacity(format_count, formats);
     let res = f(phys_dev, surface, &mut count, formats);
     std::ptr::write_unaligned(format_count, count);
     res
@@ -2908,21 +2929,21 @@ pub unsafe extern "win64" fn vkGetPhysicalDeviceSurfacePresentModesKHR(
     if mode_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        std::ptr::write_unaligned(mode_count, 0);
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
     if phys_dev == 0 || surface == 0 {
         std::ptr::write_unaligned(mode_count, 0);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceSurfacePresentModesKHR")
-    else {
-        std::ptr::write_unaligned(mode_count, 0);
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    let ptr = match dispatch::Scope::Physical
+        .resolve(phys_dev, c"vkGetPhysicalDeviceSurfacePresentModesKHR")
+    {
+        Ok(ptr) => ptr,
+        Err(error) => {
+            mode_count.write_unaligned(0);
+            return error;
+        }
     };
     let f: unsafe extern "C" fn(usize, u64, *mut u32, *mut u32) -> i32 = std::mem::transmute(ptr);
-    let mut count = std::ptr::read_unaligned(mode_count);
+    let mut count = queries::capacity(mode_count, modes);
     let res = f(phys_dev, surface, &mut count, modes);
     std::ptr::write_unaligned(mode_count, count);
     res
@@ -2940,11 +2961,9 @@ pub unsafe extern "win64" fn vkCreateSwapchainKHR(
     if device == 0 || create_info.is_null() || swapchain.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.device_proc_ptr(device, c"vkCreateSwapchainKHR") else {
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    let ptr = match dispatch::Scope::Device.resolve(device, c"vkCreateSwapchainKHR") {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     let mut info = std::ptr::read_unaligned(create_info as *const VkSwapchainCreateInfoKHR);
     sync_surface_layer(info.surface);
@@ -2952,10 +2971,14 @@ pub unsafe extern "win64" fn vkCreateSwapchainKHR(
     // Ensure `VK_IMAGE_USAGE_TRANSFER_SRC_BIT` is enabled whenever the surface supports it
     // so on-demand `PORT_CONTROL_DIR` `shot` captures can read back swapchain images natively.
     if info.image_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT == 0 {
-        let phys = live_devices().lock().unwrap().get(&device).copied().unwrap_or(0);
+        let phys = live_devices()
+            .lock()
+            .unwrap()
+            .get(&device)
+            .map_or(0, |d| d.physical);
         if phys != 0 {
-            if let Some(caps_ptr) =
-                vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+            if let Ok(caps_ptr) = dispatch::Scope::Physical
+                .resolve(phys, c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
             {
                 let get_caps: unsafe extern "C" fn(usize, u64, *mut [u32; 13]) -> i32 =
                     std::mem::transmute(caps_ptr);
@@ -2979,27 +3002,35 @@ pub unsafe extern "win64" fn vkCreateSwapchainKHR(
     let res = f(device, &info, sanitize_allocator(allocator), &mut out);
     std::ptr::write_unaligned(swapchain, out);
     if res == VK_SUCCESS && out != 0 {
-        let hwnd = live_surfaces()
-            .lock()
-            .unwrap()
-            .get(&info.surface)
-            .map(|s| s.hwnd)
-            .unwrap_or(0);
-        crate::macos::set_window_swapchain_size(hwnd, info.image_extent_width, info.image_extent_height);
-        live_swapchains().lock().unwrap().insert(
-            out,
-            SwapchainRecord {
-                device,
-                hwnd,
-                width: info.image_extent_width,
-                height: info.image_extent_height,
-                format: info.image_format,
-                usage: info.image_usage,
-                images: Vec::new(),
-            },
-        );
+        remember_swapchain(device, out, &info);
     }
     res
+}
+
+fn remember_swapchain(device: usize, out: u64, info: &VkSwapchainCreateInfoKHR) {
+    let hwnd = live_surfaces()
+        .lock()
+        .unwrap()
+        .get(&info.surface)
+        .map(|s| s.hwnd)
+        .unwrap_or(0);
+    crate::macos::set_window_swapchain_size(
+        hwnd,
+        info.image_extent_width,
+        info.image_extent_height,
+    );
+    live_swapchains().lock().unwrap().insert(
+        out,
+        SwapchainRecord {
+            device,
+            hwnd,
+            width: info.image_extent_width,
+            height: info.image_extent_height,
+            format: info.image_format,
+            usage: info.image_usage,
+            images: Vec::new(),
+        },
+    );
 }
 
 pub unsafe extern "win64" fn vkDestroySwapchainKHR(
@@ -3011,10 +3042,7 @@ pub unsafe extern "win64" fn vkDestroySwapchainKHR(
         return;
     }
     live_swapchains().lock().unwrap().remove(&swapchain);
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.device_proc_ptr(device, c"vkDestroySwapchainKHR") {
+    if let Ok(ptr) = dispatch::Scope::Device.resolve(device, c"vkDestroySwapchainKHR") {
         let f: unsafe extern "C" fn(usize, u64, *const c_void) = std::mem::transmute(ptr);
         f(device, swapchain, sanitize_allocator(allocator));
     }
@@ -3029,23 +3057,24 @@ pub unsafe extern "win64" fn vkGetSwapchainImagesKHR(
     if image_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        std::ptr::write_unaligned(image_count, 0);
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
     if device == 0 || swapchain == 0 {
         std::ptr::write_unaligned(image_count, 0);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(ptr) = vk.device_proc_ptr(device, c"vkGetSwapchainImagesKHR") else {
-        std::ptr::write_unaligned(image_count, 0);
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    let ptr = match dispatch::Scope::Device.resolve(device, c"vkGetSwapchainImagesKHR") {
+        Ok(ptr) => ptr,
+        Err(error) => {
+            image_count.write_unaligned(0);
+            return error;
+        }
     };
     let f: unsafe extern "C" fn(usize, u64, *mut u32, *mut u64) -> i32 = std::mem::transmute(ptr);
-    let mut count = std::ptr::read_unaligned(image_count);
+    let capacity = queries::capacity(image_count, images);
+    let mut count = capacity;
     let res = f(device, swapchain, &mut count, images);
     std::ptr::write_unaligned(image_count, count);
     if (res == VK_SUCCESS || res == VK_INCOMPLETE) && !images.is_null() && count > 0 {
+        let count = count.min(capacity);
         let mut cached = Vec::with_capacity(count as usize);
         for i in 0..count as usize {
             cached.push(std::ptr::read_unaligned(images.add(i)));
@@ -3071,11 +3100,9 @@ pub unsafe extern "win64" fn vkAcquireNextImageKHR(
     if device == 0 || swapchain == 0 || image_index.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.device_proc_ptr(device, c"vkAcquireNextImageKHR") else {
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    let ptr = match dispatch::Scope::Device.resolve(device, c"vkAcquireNextImageKHR") {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     let f: unsafe extern "C" fn(usize, u64, u64, u64, u64, *mut u32) -> i32 =
         std::mem::transmute(ptr);
@@ -3205,7 +3232,7 @@ unsafe fn capture_vulkan_swapchain_image_inner(
         .lock()
         .unwrap()
         .get(&device)
-        .copied()
+        .map(|record| record.physical)
         .ok_or_else(|| "unknown VkPhysicalDevice for swapchain device".to_string())?;
     let queue_family = live_queues()
         .lock()
@@ -3596,8 +3623,9 @@ pub unsafe extern "win64" fn vkQueuePresentKHR(queue: usize, present_info: *cons
     let Some(vk) = vulkan_backend() else {
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     };
-    let Some(ptr) = vk.any_device_or_instance_or_dlsym_ptr(c"vkQueuePresentKHR") else {
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    let ptr = match dispatch::Scope::Queue.resolve(queue, c"vkQueuePresentKHR") {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
 
     let info = std::ptr::read_unaligned(present_info as *const VkPresentInfoKHR);
@@ -3693,10 +3721,7 @@ unsafe fn forward_cmd_1ptr(name: &CStr, cmd_buf: usize, info: *const c_void) {
     if cmd_buf == 0 || info.is_null() {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.any_device_or_instance_or_dlsym_ptr(name) {
+    if let Ok(ptr) = dispatch::Scope::Command.resolve(cmd_buf, name) {
         let f: unsafe extern "C" fn(usize, *const c_void) = std::mem::transmute(ptr);
         f(cmd_buf, info);
     }
@@ -3758,7 +3783,7 @@ unsafe fn forward_device_sparse_mem_reqs(
     };
     let f: unsafe extern "C" fn(usize, *const c_void, *mut u32, *mut c_void) =
         std::mem::transmute(ptr);
-    let mut c = std::ptr::read_unaligned(count);
+    let mut c = queries::capacity(count, mem_reqs);
     f(device, info, &mut c, mem_reqs);
     std::ptr::write_unaligned(count, c);
 }
@@ -3777,10 +3802,7 @@ pub unsafe extern "win64" fn vkCmdEndRendering(cmd_buf: usize) {
     if cmd_buf == 0 {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.any_device_or_instance_or_dlsym_ptr(c"vkCmdEndRendering") {
+    if let Ok(ptr) = dispatch::Scope::Command.resolve(cmd_buf, c"vkCmdEndRendering") {
         let f: unsafe extern "C" fn(usize) = std::mem::transmute(ptr);
         f(cmd_buf);
     }
@@ -3790,10 +3812,7 @@ pub unsafe extern "win64" fn vkCmdEndRenderingKHR(cmd_buf: usize) {
     if cmd_buf == 0 {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.any_device_or_instance_or_dlsym_ptr(c"vkCmdEndRenderingKHR") {
+    if let Ok(ptr) = dispatch::Scope::Command.resolve(cmd_buf, c"vkCmdEndRenderingKHR") {
         let f: unsafe extern "C" fn(usize) = std::mem::transmute(ptr);
         f(cmd_buf);
     }
@@ -3818,10 +3837,7 @@ unsafe fn forward_cmd_set_event2(
     if cmd_buf == 0 || dep_info.is_null() {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.any_device_or_instance_or_dlsym_ptr(name) {
+    if let Ok(ptr) = dispatch::Scope::Command.resolve(cmd_buf, name) {
         let f: unsafe extern "C" fn(usize, u64, *const c_void) = std::mem::transmute(ptr);
         f(cmd_buf, event, dep_info);
     }
@@ -3843,10 +3859,7 @@ unsafe fn forward_cmd_reset_event2(name: &CStr, cmd_buf: usize, event: u64, stag
     if cmd_buf == 0 {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.any_device_or_instance_or_dlsym_ptr(name) {
+    if let Ok(ptr) = dispatch::Scope::Command.resolve(cmd_buf, name) {
         let f: unsafe extern "C" fn(usize, u64, u64) = std::mem::transmute(ptr);
         f(cmd_buf, event, stage_mask);
     }
@@ -3870,10 +3883,7 @@ unsafe fn forward_cmd_wait_events2(
     if cmd_buf == 0 || (event_count > 0 && (events.is_null() || dep_infos.is_null())) {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.any_device_or_instance_or_dlsym_ptr(name) {
+    if let Ok(ptr) = dispatch::Scope::Command.resolve(cmd_buf, name) {
         let f: unsafe extern "C" fn(usize, u32, *const u64, *const c_void) =
             std::mem::transmute(ptr);
         f(cmd_buf, event_count, events, dep_infos);
@@ -3914,10 +3924,7 @@ unsafe fn forward_cmd_write_timestamp2(
     if cmd_buf == 0 {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.any_device_or_instance_or_dlsym_ptr(name) {
+    if let Ok(ptr) = dispatch::Scope::Command.resolve(cmd_buf, name) {
         let f: unsafe extern "C" fn(usize, u64, u64, u32) = std::mem::transmute(ptr);
         f(cmd_buf, stage, query_pool, query);
     }
@@ -3957,11 +3964,9 @@ unsafe fn forward_queue_submit2(
     if queue == 0 || (submit_count > 0 && submits.is_null()) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.any_device_or_instance_or_dlsym_ptr(name) else {
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    let ptr = match dispatch::Scope::Queue.resolve(queue, name) {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     let f: unsafe extern "C" fn(usize, u32, *const c_void, u64) -> i32 = std::mem::transmute(ptr);
     f(queue, submit_count, submits, fence)
@@ -4243,10 +4248,7 @@ macro_rules! vk_cmd_float_bridge {
             if cmd_buf == 0 {
                 return;
             }
-            let Some(vk) = vulkan_backend() else {
-                return;
-            };
-            if let Some(ptr) = vk.any_device_or_instance_or_dlsym_ptr($sym) {
+            if let Ok(ptr) = dispatch::Scope::Command.resolve(cmd_buf, $sym) {
                 let f: unsafe extern "C" fn(usize, $($ty),+) = std::mem::transmute(ptr);
                 f(cmd_buf, $($arg),+);
             }
@@ -4284,7 +4286,7 @@ use cmd_set_extra_primitive_overestimation_size_ext_impl as tramp_vkCmdSetExtraP
 // Dynamic proc-addr interceptors (surface sync + VkAllocationCallbacks safety)
 // ---------------------------------------------------------------------------
 
-unsafe extern "win64" fn tramp_vkGetPhysicalDeviceSurfaceCapabilities2KHR(
+pub unsafe extern "win64" fn vkGetPhysicalDeviceSurfaceCapabilities2KHR(
     phys_dev: usize,
     surface_info: *const c_void,
     capabilities: *mut c_void,
@@ -4292,12 +4294,11 @@ unsafe extern "win64" fn tramp_vkGetPhysicalDeviceSurfaceCapabilities2KHR(
     if phys_dev == 0 || surface_info.is_null() || capabilities.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.any_instance_or_dlsym_ptr(c"vkGetPhysicalDeviceSurfaceCapabilities2KHR")
-    else {
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    let ptr = match dispatch::Scope::Physical
+        .resolve(phys_dev, c"vkGetPhysicalDeviceSurfaceCapabilities2KHR")
+    {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     // VkPhysicalDeviceSurfaceInfo2KHR::surface sits at byte offset 16 (after sType[4]+pad[4], pNext[8]).
     let surface = std::ptr::read_unaligned((surface_info as *const u8).add(16) as *const u64);
@@ -4350,11 +4351,9 @@ unsafe fn forward_device_create_u64(
         log::error!(target: "vulkan", "PORT_VK_SHADER cache-only rejected pipeline cache initial data or chain");
         return shaders::VK_ERROR_UNKNOWN;
     }
-    let Some(vk) = vulkan_backend() else {
-        return VK_ERROR_INCOMPATIBLE_DRIVER;
-    };
-    let Some(ptr) = vk.device_proc_ptr_with_aliases(device, name) else {
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    let ptr = match dispatch::Scope::Device.resolve(device, name) {
+        Ok(ptr) => ptr,
+        Err(error) => return error,
     };
     let f: unsafe extern "C" fn(usize, *const c_void, *const c_void, *mut u64) -> i32 =
         std::mem::transmute(ptr);
@@ -4376,10 +4375,7 @@ unsafe fn forward_device_destroy_u64(
     if device == 0 || handle == 0 {
         return;
     }
-    let Some(vk) = vulkan_backend() else {
-        return;
-    };
-    if let Some(ptr) = vk.device_proc_ptr_with_aliases(device, name) {
+    if let Ok(ptr) = dispatch::Scope::Device.resolve(device, name) {
         let f: unsafe extern "C" fn(usize, u64, *const c_void) = std::mem::transmute(ptr);
         f(device, handle, sanitize_allocator(allocator));
     }
@@ -4578,7 +4574,7 @@ macro_rules! define_device_proc_interceptors {
     ) => {
         $(
             #[allow(non_snake_case)]
-            unsafe extern "win64" fn $c_tramp(
+            pub(crate) unsafe extern "win64" fn $c_tramp(
                 device: usize,
                 create_info: *const c_void,
                 allocator: *const c_void,
@@ -4594,7 +4590,7 @@ macro_rules! define_device_proc_interceptors {
 
         $(
             #[allow(non_snake_case)]
-            unsafe extern "win64" fn $d_tramp(
+            pub(crate) unsafe extern "win64" fn $d_tramp(
                 device: usize,
                 handle: u64,
                 allocator: *const c_void,
@@ -4621,6 +4617,15 @@ macro_rules! define_device_proc_interceptors {
     };
 }
 
+// Static imports must use the same guest allocator and shader hooks as proc lookups.
+// @exports vkAllocateMemory vkCreateBuffer vkCreateBufferView vkCreateDescriptorPool
+// @exports vkCreateDescriptorUpdateTemplate vkCreateEvent vkCreateFramebuffer vkCreateImage
+// @exports vkCreateImageView vkCreatePipelineCache vkCreatePrivateDataSlot vkCreateQueryPool
+// @exports vkCreateRenderPass2 vkCreateSampler vkCreateSamplerYcbcrConversion vkDestroyBuffer
+// @exports vkDestroyBufferView vkDestroyDescriptorPool vkDestroyDescriptorUpdateTemplate
+// @exports vkDestroyEvent vkDestroyFramebuffer vkDestroyImage vkDestroyPipelineCache
+// @exports vkDestroyPrivateDataSlot vkDestroyQueryPool vkDestroySampler
+// @exports vkDestroySamplerYcbcrConversion vkFreeMemory
 define_device_proc_interceptors! {
     direct {
         // Float-argument Win64 -> AAPCS64 ABI adapters
@@ -4628,9 +4633,21 @@ define_device_proc_interceptors! {
         "vkCmdSetDepthBias" => vkCmdSetDepthBias,
         "vkCmdSetDepthBounds" => vkCmdSetDepthBounds,
         "vkCmdSetExtraPrimitiveOverestimationSizeEXT" => tramp_vkCmdSetExtraPrimitiveOverestimationSizeEXT,
+        // Track the owner when a guest mixes dynamically resolved allocation
+        // with static command imports. Win64 initializes only 16 pattern bits.
+        "vkAllocateCommandBuffers" => vkAllocateCommandBuffers,
+        "vkFreeCommandBuffers" => vkFreeCommandBuffers,
+        "vkCmdSetLineStipple" => vkCmdSetLineStipple,
+        "vkCmdSetLineStippleKHR" => vkCmdSetLineStipple,
+        "vkCmdSetLineStippleEXT" => vkCmdSetLineStipple,
         // Surface-syncing + allocator-sanitizing + present-hook swapchain/queue procs
         "vkGetDeviceQueue" => vkGetDeviceQueue,
+        "vkGetDeviceQueue2" => vkGetDeviceQueue2,
+        "vkQueueBindSparse" => vkQueueBindSparse,
         "vkCreateSwapchainKHR" => vkCreateSwapchainKHR,
+        "vkCreateSharedSwapchainsKHR" => vkCreateSharedSwapchainsKHR,
+        "vkGetCommandPoolMemoryConsumption" => vkGetCommandPoolMemoryConsumption,
+        "vkGetFaultData" => vkGetFaultData,
         "vkDestroySwapchainKHR" => vkDestroySwapchainKHR,
         "vkGetSwapchainImagesKHR" => vkGetSwapchainImagesKHR,
         "vkQueuePresentKHR" => vkQueuePresentKHR,
@@ -4657,42 +4674,42 @@ define_device_proc_interceptors! {
         "vkCreateDeferredOperationKHR" => tramp_vkCreateDeferredOperationKHR,
     }
     create {
-        tramp_vkAllocateMemory => "vkAllocateMemory",
-        tramp_vkCreateEvent => "vkCreateEvent",
-        tramp_vkCreateQueryPool => "vkCreateQueryPool",
-        tramp_vkCreateBuffer => "vkCreateBuffer",
-        tramp_vkCreateBufferView => "vkCreateBufferView",
-        tramp_vkCreateImage => "vkCreateImage",
-        tramp_vkCreateImageView => "vkCreateImageView",
-        tramp_vkCreatePipelineCache => "vkCreatePipelineCache",
-        tramp_vkCreateSampler => "vkCreateSampler",
-        tramp_vkCreateDescriptorPool => "vkCreateDescriptorPool",
-        tramp_vkCreateFramebuffer => "vkCreateFramebuffer",
-        tramp_vkCreateRenderPass2 => "vkCreateRenderPass2",
+        vkAllocateMemory => "vkAllocateMemory",
+        vkCreateEvent => "vkCreateEvent",
+        vkCreateQueryPool => "vkCreateQueryPool",
+        vkCreateBuffer => "vkCreateBuffer",
+        vkCreateBufferView => "vkCreateBufferView",
+        vkCreateImage => "vkCreateImage",
+        vkCreateImageView => "vkCreateImageView",
+        vkCreatePipelineCache => "vkCreatePipelineCache",
+        vkCreateSampler => "vkCreateSampler",
+        vkCreateDescriptorPool => "vkCreateDescriptorPool",
+        vkCreateFramebuffer => "vkCreateFramebuffer",
+        vkCreateRenderPass2 => "vkCreateRenderPass2",
         tramp_vkCreateRenderPass2KHR => "vkCreateRenderPass2KHR",
-        tramp_vkCreateSamplerYcbcrConversion => "vkCreateSamplerYcbcrConversion",
+        vkCreateSamplerYcbcrConversion => "vkCreateSamplerYcbcrConversion",
         tramp_vkCreateSamplerYcbcrConversionKHR => "vkCreateSamplerYcbcrConversionKHR",
-        tramp_vkCreateDescriptorUpdateTemplate => "vkCreateDescriptorUpdateTemplate",
+        vkCreateDescriptorUpdateTemplate => "vkCreateDescriptorUpdateTemplate",
         tramp_vkCreateDescriptorUpdateTemplateKHR => "vkCreateDescriptorUpdateTemplateKHR",
-        tramp_vkCreatePrivateDataSlot => "vkCreatePrivateDataSlot",
+        vkCreatePrivateDataSlot => "vkCreatePrivateDataSlot",
         tramp_vkCreatePrivateDataSlotEXT => "vkCreatePrivateDataSlotEXT",
     }
     destroy {
-        tramp_vkFreeMemory => "vkFreeMemory",
-        tramp_vkDestroyEvent => "vkDestroyEvent",
-        tramp_vkDestroyQueryPool => "vkDestroyQueryPool",
-        tramp_vkDestroyBuffer => "vkDestroyBuffer",
-        tramp_vkDestroyBufferView => "vkDestroyBufferView",
-        tramp_vkDestroyImage => "vkDestroyImage",
-        tramp_vkDestroyPipelineCache => "vkDestroyPipelineCache",
-        tramp_vkDestroySampler => "vkDestroySampler",
-        tramp_vkDestroyDescriptorPool => "vkDestroyDescriptorPool",
-        tramp_vkDestroyFramebuffer => "vkDestroyFramebuffer",
-        tramp_vkDestroySamplerYcbcrConversion => "vkDestroySamplerYcbcrConversion",
+        vkFreeMemory => "vkFreeMemory",
+        vkDestroyEvent => "vkDestroyEvent",
+        vkDestroyQueryPool => "vkDestroyQueryPool",
+        vkDestroyBuffer => "vkDestroyBuffer",
+        vkDestroyBufferView => "vkDestroyBufferView",
+        vkDestroyImage => "vkDestroyImage",
+        vkDestroyPipelineCache => "vkDestroyPipelineCache",
+        vkDestroySampler => "vkDestroySampler",
+        vkDestroyDescriptorPool => "vkDestroyDescriptorPool",
+        vkDestroyFramebuffer => "vkDestroyFramebuffer",
+        vkDestroySamplerYcbcrConversion => "vkDestroySamplerYcbcrConversion",
         tramp_vkDestroySamplerYcbcrConversionKHR => "vkDestroySamplerYcbcrConversionKHR",
-        tramp_vkDestroyDescriptorUpdateTemplate => "vkDestroyDescriptorUpdateTemplate",
+        vkDestroyDescriptorUpdateTemplate => "vkDestroyDescriptorUpdateTemplate",
         tramp_vkDestroyDescriptorUpdateTemplateKHR => "vkDestroyDescriptorUpdateTemplateKHR",
-        tramp_vkDestroyPrivateDataSlot => "vkDestroyPrivateDataSlot",
+        vkDestroyPrivateDataSlot => "vkDestroyPrivateDataSlot",
         tramp_vkDestroyPrivateDataSlotEXT => "vkDestroyPrivateDataSlotEXT",
         tramp_vkDestroyDeferredOperationKHR => "vkDestroyDeferredOperationKHR",
     }
@@ -4702,11 +4719,17 @@ define_device_proc_interceptors! {
 /// `vkGetInstanceProcAddr` (after confirming MoltenVK resolves the symbol as non-null).
 fn intercepted_instance_or_device_proc(name: &str) -> Option<*const ()> {
     match name {
+        "vkCreateDisplayModeKHR" => Some(vkCreateDisplayModeKHR as *const ()),
+        "vkCreateDisplayPlaneSurfaceKHR" => Some(vkCreateDisplayPlaneSurfaceKHR as *const ()),
+        "vkEnumeratePhysicalDevices" => Some(vkEnumeratePhysicalDevices as *const ()),
+        "vkEnumeratePhysicalDeviceGroups" | "vkEnumeratePhysicalDeviceGroupsKHR" => {
+            Some(vkEnumeratePhysicalDeviceGroups as *const ())
+        }
         "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => {
             Some(vkGetPhysicalDeviceSurfaceCapabilitiesKHR as *const ())
         }
         "vkGetPhysicalDeviceSurfaceCapabilities2KHR" => {
-            Some(tramp_vkGetPhysicalDeviceSurfaceCapabilities2KHR as *const ())
+            Some(vkGetPhysicalDeviceSurfaceCapabilities2KHR as *const ())
         }
         "vkCreateHeadlessSurfaceEXT" => Some(tramp_vkCreateHeadlessSurfaceEXT as *const ()),
         _ => intercepted_device_proc(name),
@@ -5244,6 +5267,8 @@ mod tests {
             assert!(vkGetInstanceProcAddr(0, c"vkDestroyInstance".as_ptr()).is_null());
             assert!(vkGetDeviceProcAddr(0, c"vkCreateShaderModule".as_ptr()).is_null());
             assert!(vkGetDeviceProcAddr(1, std::ptr::null()).is_null());
+            assert!(vkGetDeviceProcAddr(1, c"vkGetDeviceProcAddr".as_ptr()).is_null());
+            assert!(vkGetInstanceProcAddr(1, c"vkEnumeratePhysicalDevices".as_ptr()).is_null());
 
             // Null create_info must return VK_ERROR_INITIALIZATION_FAILED and zero output handle.
             let mut null_ci_inst: usize = 0xCAFE;
@@ -5346,6 +5371,23 @@ mod tests {
                         VK_ERROR_INCOMPATIBLE_DRIVER
                     );
                     assert_eq!(phys_count, 0);
+
+                    let mut display_count = 43;
+                    assert_eq!(
+                        vkGetPhysicalDeviceDisplayPropertiesKHR(
+                            1,
+                            &mut display_count,
+                            std::ptr::null_mut(),
+                        ),
+                        VK_ERROR_INCOMPATIBLE_DRIVER
+                    );
+                    assert_eq!(display_count, 43);
+                    let mut mapped = std::ptr::dangling_mut();
+                    assert_eq!(
+                        vkMapMemory(1, 1, 0, u64::MAX, 0, &mut mapped),
+                        VK_ERROR_INCOMPATIBLE_DRIVER
+                    );
+                    assert_eq!(mapped, std::ptr::dangling_mut());
 
                     let surf_ci = VkWin32SurfaceCreateInfoKHR {
                         s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
@@ -5490,6 +5532,29 @@ mod tests {
                         VK_TRUE
                     );
 
+                    // VkFormatProperties comprises three VkFormatFeatureFlags. Verify
+                    // real sampled-image support for R8G8B8A8_UNORM, including guard bytes.
+                    let mut guard = [0xa5u8; 14];
+                    let formats = guard.as_mut_ptr().add(1).cast::<[u32; 3]>();
+                    formats.write_unaligned([0; 3]);
+                    vkGetPhysicalDeviceFormatProperties(phys_devs[0], 37, formats);
+                    assert_ne!(formats.read_unaligned()[1] & 1, 0);
+                    assert_eq!((guard[0], guard[13]), (0xa5, 0xa5));
+
+                    // This instance enabled the Win32 surface, but no display plane.
+                    let display = c"vkGetPhysicalDeviceDisplayPropertiesKHR";
+                    assert!(vkGetInstanceProcAddr(inst, display.as_ptr()).is_null());
+                    let mut display_count = 123;
+                    assert_eq!(
+                        vkGetPhysicalDeviceDisplayPropertiesKHR(
+                            phys_devs[0],
+                            &mut display_count,
+                            std::ptr::null_mut(),
+                        ),
+                        VK_ERROR_EXTENSION_NOT_PRESENT
+                    );
+                    assert_eq!(display_count, 123);
+
                     // Invalid HWND must honestly fail surface creation.
                     let bad_surf_ci = VkWin32SurfaceCreateInfoKHR {
                         s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
@@ -5511,6 +5576,16 @@ mod tests {
                     assert_eq!(bad_surf, 0);
 
                     vkDestroyInstance(inst, std::ptr::null());
+                    assert!(vkGetInstanceProcAddr(inst, display.as_ptr()).is_null());
+                    assert_eq!(
+                        vkGetPhysicalDeviceDisplayPropertiesKHR(
+                            phys_devs[0],
+                            &mut display_count,
+                            std::ptr::null_mut(),
+                        ),
+                        VK_ERROR_INITIALIZATION_FAILED
+                    );
+                    assert_eq!(display_count, 123);
                 }
             }
         }
@@ -5796,11 +5871,11 @@ mod tests {
             );
             assert_eq!(
                 vkGetDeviceProcAddr(device, c"vkCreateBuffer".as_ptr()),
-                tramp_vkCreateBuffer as *const () as *const c_void
+                vkCreateBuffer as *const () as *const c_void
             );
             assert_eq!(
                 vkGetDeviceProcAddr(device, c"vkDestroyBuffer".as_ptr()),
-                tramp_vkDestroyBuffer as *const () as *const c_void
+                vkDestroyBuffer as *const () as *const c_void
             );
             for (name, wrapper) in [
                 (c"vkCreateShaderModule", vkCreateShaderModule as *const ()),
@@ -6003,7 +6078,7 @@ mod tests {
         );
         assert_eq!(
             intercepted_instance_or_device_proc("vkGetPhysicalDeviceSurfaceCapabilities2KHR"),
-            Some(tramp_vkGetPhysicalDeviceSurfaceCapabilities2KHR as *const ())
+            Some(vkGetPhysicalDeviceSurfaceCapabilities2KHR as *const ())
         );
         assert_eq!(
             intercepted_device_proc("vkCreateSwapchainKHR"),

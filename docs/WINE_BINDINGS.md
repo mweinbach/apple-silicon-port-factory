@@ -6,7 +6,197 @@ as a source and ABI reference. The runtime implements the bindings in Rust and r
 a Wine installation. The [fetch and audit commands](THIRD_PARTY.md#wine-reference-and-export-audit)
 pin both revisions and keep the optional reference checkout outside version control.
 
-## What reached zero
+## Local Wine 12 follow-up
+
+The published refresh ended at `c3fa2124e`. This local follow-up uses the same pinned
+source revision. Counts below describe the default ARM64 runtime unless explicitly marked.
+
+### Classification of the 12,040 original gaps
+
+The audit compares 594 x64 DLL specifications at Wine commit
+`a2dbe4e6354dfa797077a08d9674ddd274530a98`. A key is a DLL and a name or an anonymous
+ordinal. The priority row is a subset of the first two rows.
+
+| Original gap set | Provider or forward (route) | Wine stub exception | Feature-gated (`wine-extensions`) | Still absent |
+|---|---:|---:|---:|---:|
+| 11,213 public names | 7,212 | 3,986 | 15 | 0 |
+| 827 anonymous slots | 259 | 568 | 0 | 0 |
+| 263 priority nonstub ordinals (subset of above) | 263 | 0 | 0 | 0 |
+
+Across all 71,805 public names, 15 do not resolve by default. No slot is vacant among
+1,475 anonymous declarations and all bound ordinals agree. The Wine spelling
+`ODBSetTryWaitValue` now aliases the Windows spelling `ODBCSetTryWaitValue` at
+[ODBC32 slot 86](../crates/win32-rt/src/misc/odbc32.rs).
+
+**A route establishes linkage only.** A provider may accept a subset of requests or
+report an absent service. Of 7,935 Wine stub declarations, 3,381 route to providers or
+forwards. The remaining 4,554 invoke [the exception handler](../crates/win32-rt/src/wine_unavailable.rs).
+Each thunk records a failing hit and raises noncontinuable `EXCEPTION_WINE_STUB`
+(`0x80000100`). An illegal continuation raises `STATUS_NONCONTINUABLE_EXCEPTION`
+(`0xc0000025`). Repeated attempts terminate the process. Exposing these names may
+change feature detection. None of the exception paths count as working implementations.
+
+The [opt-in feature](../crates/win32-rt/src/wine_extensions.rs) exposes two Kernel32 and
+13 NTDLL Wine markers. The feature build resolves all 71,805 public names, with the
+same set of 4,554 exception targets and no vacant or mismatched ordinals. No Wine server
+or host descriptor bridge is provided.
+
+### Newly routed operations
+
+The 23 NTDLL and two WineD3D names previously missing in both builds now have
+providers. The catalog marks 24 partial. Only `RtlFreeUserStack` has no declared
+limitation in this group. The [provider limits](../crates/win32-rt/src/provider_limits.tsv) record
+which calls are partial. The following bounds matter when interpreting the guest tests.
+
+| Area | Newly routed NTDLL exports | Tested scope and limits |
+|---|---|---|
+| Cancellation and notifications | `NtCancelIoFile`, `NtCancelIoFileEx`, `NtCancelSynchronousIoFile`, `NtNotifyChangeDirectoryFile` | Guest pending requests, selective cancellation, directory events and APC completion. Synchronous cancellation covers registered waits such as range locks, mailslots and message pipes. |
+| Pipes and files | `NtCreateMailslotFile`, `NtCreateNamedPipeFile`, `NtDeleteFile`, `NtFsControlFile`, `NtLockFile`, `NtUnlockFile` | Shared guest file and pipe backends. FSCTL support is selective. Nonzero lock keys and lock or FSCTL APCs are unsupported. |
+| File metadata | `NtQueryEaFile`, `NtSetEaFile`, `NtSetVolumeInformationFile` | File identity and handle cursors govern process-local extended attributes. Only the virtual volume label is mutable. |
+| Processes | `NtCreateUserProcess`, `NtGetNextProcess`, `NtResumeProcess`, `NtSuspendProcess`, `RtlCreateUserProcess` | Enumeration covers the guest and its live children. Creation and suspension require runtime-owned macOS children. No self-freeze or iOS child creation. |
+| Threads and stacks | `NtCreateThread`, `RtlCreateUserThread`, `RtlCreateUserStack`, `RtlFreeUserStack` | Local thread creation, suspension, stack reservation, commit and guard layout. The ARM64 supplied-stack entry accepts a guest PE control and integer context with room for callbacks. |
+| Environment | `RtlSetCurrentEnvironment` | Swaps UTF-16 guest heap blocks, including previous-block ownership and process parameter updates. Host environment variables remain separate. |
+
+[WineD3D compute](../crates/win32-rt/src/misc/wined3d/compute.rs) runs
+`wined3d_device_context_dispatch` and `wined3d_device_context_dispatch_indirect`
+on the CPU. The NO3D backend interprets a subset of SM4/5 DXBC. Tests read back buffer
+and texture writes, shared group memory, uniform barriers and pipeline statistics.
+Deferred replay reads indirect dimensions at execution time. The interpreter stages
+writes and discards them on failure. It limits a dispatch to 1,048,576 invocations
+and each lane to 1,000,000 steps. Unsupported cases include texture sampling, global
+barriers and SM5.1 register spaces.
+
+Another 76 keys moved off the Wine exception path. The catalog classifies 41
+as `real`, 32 as `partial` and three as `failing`. These include 45 Win32u adapters,
+nine NTDLL capture, string and heap helpers, twelve Kernel32 and KernelBase entries,
+eight Event Log operations and two Propsys storage ordinals. Propsys slots 409 and
+410 remain ordinal-only. Three KernelBase audit calls enforce privilege and service
+failures. Event Log query support includes simple EventID and Level predicates and
+per-query exclusions. Unsupported predicates fail, and the guest has no installed
+provider manifest or localized message DLL service.
+
+### Synthetic PE data addressability
+
+The private x64 Kernel32 forwards `__C_specific_handler` and `_local_unwind` now appear
+in the synthetic export directory at the same targets as NTDLL. The
+[pinned Kernel32 spec](https://github.com/wine-mirror/wine/blob/a2dbe4e6354dfa797077a08d9674ddd274530a98/dlls/kernel32/kernel32.spec)
+marks both private. They add two PE names without changing public Wine coverage.
+Compatibility-only lookups such as Kernel32's `NtAllocateVirtualMemory` stay out of the image.
+
+Builtin PE synthesis now reserves dedicated disjoint process-lifetime address space for
+data-bearing synthetic modules via
+[placement.rs](../crates/port-loader/src/builtin_image/placement.rs) and shared Apple linker
+flags in [apple_link.rs](../crates/port-loader/src/builtin_image/apple_link.rs) (a 16 MiB
+RW-only zero-fill arena at 64 KiB alignment, keeping host text and signed `__saot_code` RX and
+read-only constants in NX `__PFRO`). Impossible external placements fail with
+`ERROR_INVALID_ADDRESS` without publishing a module or file; legacy x86-64 builds retain a
+lookup-only fallback for unrepresentable RVAs.
+
+On the ARM64 build, the explicitly enabled
+[wine_pe_data](../crates/port-loader/tests/wine_pe_data.rs) guest and raw readback check agreed
+across live JIT, prewarmed AOT, and interpreter loops over 625 synthetic modules, 75,110 PE
+names, 5,459 fixed slots, 1,029 anonymous keys, and 2,133 data exports backed by 990 distinct
+host objects. All 14 fixed data slots matched the provider addresses. The check also
+covered the original 1,881 data exports.
+The device build was link-checked only. A separate simulator launch ran the same
+synthetic x64 executable against the previous and updated Swift hosts. The previous
+host returned 2 at the missing `RtlSetCurrentEnvironment` lookup. The updated host
+swapped and restored a guest environment, confirmed `wine_server_call` stayed
+hidden by default and returned 0 with no stub hits. This probe covers one guest
+under the default iOS execution policy.
+
+### Partial implementations and real limits
+
+Resolved providers remain bounded by host-OS isolation and unverified Windows parity:
+
+- **Synthetic PE and execution boundaries:** Builtin data objects remain outside synthetic
+  `SizeOfImage`. `ntdll.dll!__chkstk` uses the runtime's emulated stack-limit check and
+  `STATUS_STACK_OVERFLOW` path without page-at-a-time guard-page growth. Static-layout and
+  `wine_pe_data` checks validate linkage and data identity, not full function semantics or
+  commercial game compatibility.
+- **NT, Kernel, Services, Registry, and Security:** Guest-local object directories, LPC/ALPC
+  ports, tokens, registry hives, KTM transactions, jobs, debug objects, and service/LSA/ETW
+  state do not perform host IPC, cross-process handle/identity transfer, privileged hive
+  persistence, AppContainer isolation, or external auditing. Impersonation and kernel-privileged
+  operations fail explicitly.
+- **Win32u, USER32, GDI/GDI+, Theme, and Shell:** D3DKMT, composition surfaces/clock,
+  clipboard, drag/touch/IME/TSF, input delegation, window reparenting, visual styles, and
+  printing are process-local and do not drive vendor GPU command streams, host scanout/gamma,
+  or print drivers. Win32u delegates verified GDI and USER operations to their local providers.
+  Unverified private signatures remain on the Wine exception path. Legacy `shell32.dll`
+  FileMenu (23 ordinals), `shlwapi.dll`, and `shcore.dll` helpers still need Windows parity
+  comparisons for edge-case lifetimes, mnemonics, and association semantics.
+- **WineD3D, vkd3d, Vulkan, D3DX9/10, and Media:** `wined3d.dll` runs a CPU `NO3D` subset
+  (single-target fixed-function draws, selected resource/swapchain formats, progressive H.264
+  VLD and bounded DXBC compute). Programmable and textured draws, geometry stream-out,
+  multisampling and shared handles remain unavailable. `vkd3d` native D3D12 interop cannot expose Vulkan
+  device/queue handles or external `VkImage` imports. `vulkan-1.dll`/`winevulkan.dll` stay
+  bounded by the active host driver (e.g., MoltenVK capabilities, no direct display or
+  unsupported Vulkan 1.4/SC features). `opencl.dll` uses macOS `OpenCL.framework` when present
+  with no OpenGL sharing.
+- **CRT, C++ runtimes, CLR, COM, and RPC:** Legacy VC6–VC12 C++/CRT facets, Concurrency
+  Runtime, and COM/WinRT/UIA/RPC marshaling operate in-process. Thirteen CRT symbols (i386-only
+  `_NLG_*` labels and unidentified `__lc_collate`) and 42 VC6 copy/assignment stubs remain on
+  the exception path. CLR hosting and metadata helpers do not embed a full .NET JIT runtime.
+- **Networking, Crypto, Trust, Data, Installer, Setup, and Aux:** `wldap32.dll` supports BER
+  and explicit StartTLS/StopTLS over `rustls` without LDAPS, SSPI/Kerberos, or SASL wrapping.
+  `tbs.dll` reports no guest TPM. `wintrust.dll` lacks a WHQL policy provider.
+  `msi.dll`/`setupapi.dll`/`cfgmgr32.dll` do not install drivers or apply patches.
+  `esent.dll`/`mapi32.dll`/`winsqlite3.dll`/`dbghelp.dll`/`imagehlp.dll` operate on local
+  in-process or VFS-backed files only.
+- **Opt-in `wine-extensions`:** When enabled, `wine_server_call`, `wine_server_fd_to_handle`,
+  `wine_server_handle_to_fd`, and `__wine_unix_spawnvp` validate inputs and explicitly fail
+  (`STATUS_PORT_DISCONNECTED`, `STATUS_NOT_SUPPORTED`, `STATUS_ACCESS_DENIED`) with no Wine
+  server transport, host FD import/export, or Unix process launch.
+
+### Catalog and runtime limits
+
+The 75 diagnostic sites reviewed in this pass spanned shared helpers, public entry
+points and opt-in extensions. Their count is independent of the 4,554 exceptions and
+the number of DLL names. The [provider limits](../crates/win32-rt/src/provider_limits.tsv)
+record restrictions that the source scanner cannot infer from wrappers. `partial`
+identifies supported subsets. `failing` identifies unavailable operations with an
+explicit failure contract. The scanner rejects duplicate or unknown limit keys and
+refuses to promote an existing stub. Wine forwards inherit their target's Rust item
+and classification. The `real` label still needs independent behavioral evidence.
+
+SDKs 24 through 42 share the D3DX9 version 43 implementations of
+`D3DXCreatePMeshFromStream`, `D3DXCreateSPMesh` and `D3DXGeneratePMesh`.
+The 57 stale exception rows were removed from the generated declarations. The source
+catalog checks that all 57 lookups reach that provider. The zero-new-stub inventory
+remains independent of these tables.
+
+The Win64 bridge now reads the mix and fill flags for `NtGdiEngStrokeAndFillPath`
+from separate eight-byte slots. The guest checks rejection without pixel changes and
+then verifies distinct brush colors on the outline and interior. The native tests also
+cover invalid transient away mode, explicit semaphore access and locale table mappings.
+
+### Local verification on 13 December 2026
+
+| Check | Result | Scope |
+|---|---|---|
+| Default guest corpus | 987 passed | Live JIT, prewarmed AOT and interpreter loops for every fixture |
+| Compiler-generated C++ and exception guests | 25 passed | Same three execution modes |
+| Feature-only LDAP guest | Passed | Separate runner and harness with `wine-extensions` |
+| Serial Win32 unit tests | 9,485 passed, 1 ignored | Audible default-device tone excluded |
+| Factory library suites | 2,198 passed, 289 ignored | Nine packages, one test thread |
+| Additional CI integration tests | 33 passed | 24 OS guests, six worker lifecycle tests and three multi-module AOT checks |
+| Export catalog and Wine reference | 10 catalog and 2 reference tests passed | Public and private name routing, versioned SDK forwards and ordinal identity |
+| Raw PE and data | 625 modules and 75,110 names | All 2,133 data exports and all 14 fixed data slots matched |
+| ARM64 iOS and simulator | Both linked, simulator guest passed | Swift host, 16 MiB RW reserve and read-only constants. No physical device launch |
+
+MSI source lists, RPC registration, SetupAPI device keys and shell keys now inherit
+the lifetime of the parent on implicit creation. Explicit requests for nonvolatile
+children of a volatile key still fail. The installer and RPC rollback paths receive
+the creation disposition from the same locked operation.
+
+The OS services fixture verifies that UxTheme ordinal 17 resolves to an exception
+thunk and that neither `OpenThemeFileFromData` nor `#17` is exported by name.
+The RPC transport fixture checks request and reply counts both before and after the
+APC call. The C++ exception fixture checks the VC11 message and the VC12 and later
+category suffix separately. These checks cover the tested paths only.
+
+## What reached zero (earlier published refresh)
 
 The original workspace comparison counted **4,179 added DLL/name pairs** and
 **99 runtime slots missing from the catalog**. Both sets are covered now. The
@@ -33,7 +223,7 @@ also checks a destroyed window and confirms that pending messages and queue
 flags survive dispatch notification. The local dispatcher wakes existing
 waiters. Windows scheduling and notification coalescing still need comparison.
 
-## Follow-up since `a86fef9a2`
+## Published follow-up from `a86fef9a2` through `c3fa2124e`
 
 | Catalog measure | First pass | Follow-up |
 |---|---:|---:|
@@ -62,7 +252,7 @@ declared ordinal ranges before assigning automatic exports, keeps ordinal-only
 symbols out of PE name tables, and exposes the same selected forwards to import
 resolution and callers that inspect the synthesized PE image.
 
-## Remaining Wine declarations
+## Historical gap counts before the local follow-up
 
 The wider check uses the same 594 x64 DLL specs for both revisions. It omits
 31 modules excluded by the x64 build and counts the API-set namespace separately.
@@ -85,8 +275,8 @@ and 14 more match through aliases. There are **zero missing or conflicting
 ordinals for bound names**. Another 495 named declarations remain unbound.
 The last entry is a spelling difference. [Wine's ODBC32 spec](https://github.com/wine-mirror/wine/blob/a2dbe4e6354dfa797077a08d9674ddd274530a98/dlls/odbc32/odbc32.spec)
 lists `ODBSetTryWaitValue` at #86. The [Windows export list](https://www.jesusninoc.com/dll/odbc32/)
-uses `ODBCSetTryWaitValue`. Only the Windows spelling resolves. The audit
-reports this difference and includes the Wine spelling among unresolved names.
+uses `ODBCSetTryWaitValue`. The earlier build resolved only the Windows spelling. Its audit
+therefore included the Wine spelling among unresolved names.
 The 495 vacant named slots are also part of the 11,213 unresolved names.
 
 An occupied anonymous slot proves that an address exists. It cannot establish
@@ -155,7 +345,7 @@ return an error. Tests on a memory DC do not establish display driver or hardwar
 ## How to check a change
 
 1. Regenerate the TSV with `cargo opsdb -- win32-sync` and run `cargo opsdb -- doctor`.
-   Its implementation label records source markers only.
+   Review the provider limits when an operation gains or loses support.
 2. Run the [reference audit](THIRD_PARTY.md#wine-reference-and-export-audit).
    The Python scanner checks literal DLL tables. The
    [registry test](../crates/win32-rt/tests/export_catalog.rs) checks the catalog
@@ -163,15 +353,23 @@ return an error. Tests on a memory DC do not establish display driver or hardwar
    follows aliases, compares name and ordinal targets and checks the set of PE exports.
 3. To list the remaining public gaps, run the following pipeline from the root
    with the pinned reference checkout installed. The TSV includes each source
-   declaration and any existing owner of its ordinal.
+   declaration and any existing owner of its ordinal. Pass `--include-stubs` to
+   `wine_gaps` to include explicit Wine stub exception targets in the TSV
+   (stderr always prints the named and anonymous exception target counts).
 
    ```sh
    mkdir -p out
-   python3 -B tools/wine_exports.py --all-dlls | cargo run --quiet -p win32-rt --example wine_gaps > out/wine-gaps.tsv
+   python3 -B tools/wine_exports.py --all-dlls > out/wine-specs.tsv
+   cargo run --quiet -p win32-rt --example wine_gaps -- --include-stubs \
+     < out/wine-specs.tsv > out/wine-gaps.tsv
+   python3 -B tools/wine_bindings.py < out/wine-gaps.tsv > out/wine12_exports.tsv
+   cmp db/wine12_exports.tsv out/wine12_exports.tsv
    ```
 
 4. Exercise the [Windows guests](../crates/port-loader/tests/wine_guest_corpus.rs)
-   and [compiler-generated ABI fixtures](../crates/port-loader/tests/wine_abi_guests.rs).
-   They check selected results, ownership, callbacks, error paths and calling
-   conventions through the loader. Differential results on Windows, hardware
-   behavior and game boots require separate evidence.
+   (including `--features wine-extensions` for the opt-in Wine extension probe),
+   [compiler-generated ABI fixtures](../crates/port-loader/tests/wine_abi_guests.rs),
+   and the ignored [synthetic PE data check](../crates/port-loader/tests/wine_pe_data.rs).
+   They check selected results, ownership, callbacks, error paths, PE data
+   addressability, and calling conventions through the loader. Differential
+   results on Windows, hardware behavior and game boots require separate evidence.

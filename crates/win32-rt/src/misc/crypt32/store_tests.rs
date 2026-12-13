@@ -283,11 +283,15 @@ fn certificate_in_crl_returns_caller_owned_entry_or_null() {
             TRUE
         );
         let info_ptr = addr_of!((*crl.cast::<store::CrlContext>()).p_crl_info).read_unaligned();
+        let crls = [info_ptr.cast_const()];
+        assert_eq!(CertVerifyCRLRevocation(0, info.cast(), 1, crls.as_ptr()), FALSE);
+        assert_eq!(CertVerifyCRLRevocation(0, null(), 0, null()), TRUE);
         let entries = info_ptr.byte_add(72).cast::<*mut c_void>().read_unaligned();
         assert!(!entries.is_null());
         assert_eq!(output.read_unaligned(), entries);
         assert_eq!((raw_output[0], raw_output[9]), (0xcc, 0xcc));
         addr_of_mut!((*info).serial_number).write_unaligned(blob(&[0x43]));
+        assert_eq!(CertVerifyCRLRevocation(1, info.cast(), 1, crls.as_ptr()), TRUE);
         assert_eq!(
             CertFindCertificateInCRL(cert.cast(), crl, 0, null(), output),
             TRUE
@@ -1377,5 +1381,48 @@ fn distribution_selector_validates_unaligned_caller_provided_arrays() {
         crl_info.add(88).cast::<*mut u8>().write_unaligned(null_mut());
         assert_eq!(query(), FALSE);
         assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+    }
+}
+
+#[test]
+fn chain_find_issuer_filters_leaves_and_consumes_previous_even_on_error() {
+    unsafe {
+        let store = memory_store();
+        for label in ["First","Second"] {
+            let bytes = cert_der(label);
+            assert_eq!(CertAddEncodedCertificateToStore(store,1,bytes.as_ptr(),
+                bytes.len() as u32,4,null_mut()),TRUE);
+        }
+        let mut raw = [0u8;73];
+        let p = raw.as_mut_ptr().add(1);
+        p.cast::<u32>().write_unaligned(72);
+        let find = |flags,previous| CertFindChainInStore(store,1,flags,1,p.cast(),previous);
+        assert!(find(0,null_mut()).is_null());
+        assert_eq!(crate::teb::last_error(),NOT_FOUND);
+        let first = find(0x4000,null_mut());
+        assert!(!first.is_null());
+        let second = find(0x4000,first);
+        assert!(!second.is_null());
+        assert!(find(0x4000,second).is_null());
+        assert_eq!(crate::teb::last_error(),NOT_FOUND);
+        let name = name("Second");
+        let issuer = blob(&name);
+        p.add(24).cast::<u32>().write_unaligned(1);
+        p.add(32).cast::<*const CryptDataBlob>().write_unaligned(addr_of!(issuer));
+        let mut index = u32::MAX;
+        let mut element = u32::MAX;
+        p.add(56).cast::<*mut u32>().write_unaligned(addr_of_mut!(index));
+        p.add(64).cast::<*mut u32>().write_unaligned(addr_of_mut!(element));
+        let found = find(0x4000,null_mut());
+        assert!(!found.is_null());
+        assert_eq!((index,element),(0,1));
+        let alias = CertDuplicateCertificateChain(found);
+        assert!(find(u32::MAX,found).is_null());
+        assert_eq!(crate::teb::last_error(),err::ERROR_INVALID_PARAMETER);
+        assert!(find(0x4000,alias).is_null());
+        assert_eq!(crate::teb::last_error(),NOT_FOUND);
+        assert!(find(0x4000,alias).is_null());
+        assert_eq!(crate::teb::last_error(),err::ERROR_INVALID_PARAMETER);
+        assert_eq!(CertCloseStore(store,0),TRUE);
     }
 }

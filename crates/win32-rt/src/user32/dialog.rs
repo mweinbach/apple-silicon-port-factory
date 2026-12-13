@@ -25,6 +25,7 @@ mod directory;
 pub(super) use directory::{removed_directory_input, retain_directory_input, take_directory_input};
 mod encoding;
 mod navigation;
+pub(super) mod wow;
 
 pub(super) use encoding::{dispatch_ansi, dispatch_wide_to_ansi};
 
@@ -69,6 +70,7 @@ const MAX_TEMPLATE_STR_LEN: usize = 4096;
 
 #[derive(Debug)]
 struct DialogState {
+    wow: Option<wow::Mirror>,
     proc_ansi: bool,
     cleanup: Option<fn(usize)>,
     unicode: Option<bool>,
@@ -554,7 +556,7 @@ pub(crate) fn valid_dialog_proc(proc: usize) -> bool {
     crate::has_guest_dispatcher() && is_validated_guest_wndproc_target(proc)
 }
 
-unsafe fn def_dlg_proc_impl(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, ansi: bool) -> LRESULT {
+pub(super) unsafe fn def_dlg_proc_impl(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, ansi: bool) -> LRESULT {
     let h = hdlg as usize;
     if !window::exists(h) {
         return 0;
@@ -626,12 +628,18 @@ unsafe fn def_dlg_proc_impl(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
 }
 
 pub unsafe extern "win64" fn DefDlgProcW(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(result) = super::misc::user_api_proc(true, hdlg, msg, wparam, lparam, TRUE) {
+        return result;
+    }
     def_dlg_proc_impl(hdlg, msg, wparam, lparam, false)
 }
 
 pub unsafe extern "win64" fn DefDlgProcA(hdlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // A direct DefDlgProcA passes the caller's original pointer to the
     // DLGPROC. Conversion for a wide sender belongs at the dispatch boundary.
+    if let Some(result) = super::misc::user_api_proc(true, hdlg, msg, wparam, lparam, FALSE) {
+        return result;
+    }
     def_dlg_proc_impl(hdlg, msg, wparam, lparam, true)
 }
 
@@ -750,6 +758,7 @@ unsafe fn create_dialog_indirect_internal(
     dialogs().lock().unwrap_or_else(|e| e.into_inner()).insert(
         h,
         DialogState {
+            wow: None,
             proc_ansi: ansi,
             cleanup: None,
             unicode,
@@ -836,6 +845,7 @@ unsafe fn create_dialog_indirect_internal(
     if def_id != 0 {
         if let Some(st) = dialogs().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&h) {
             st.def_id = def_id;
+            wow::update(st);
         }
     }
 
@@ -951,6 +961,11 @@ pub(super) unsafe fn run_modal_dialog(
         return -1;
     }
 
+    modal_loop(hdlg, hwnd_parent, disabled_owner)
+}
+
+unsafe fn modal_loop(hdlg: HWND, hwnd_parent: HWND, disabled_owner: bool) -> isize {
+    let owner_h = hwnd_parent as usize;
     let h = hdlg as usize;
     let mut msg = MSG::default();
     loop {
@@ -1145,6 +1160,7 @@ pub unsafe extern "win64" fn EndDialog(hdlg: HWND, n_result: isize) -> BOOL {
         };
         st.ended = true;
         st.result = n_result;
+        wow::update(st);
     }
     if window::get(h).is_some_and(|w| w.data().visible) {
         ShowWindow(hdlg, SW_HIDE);

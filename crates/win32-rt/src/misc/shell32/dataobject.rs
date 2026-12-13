@@ -443,9 +443,59 @@ unsafe extern "win64" fn data_enum_advise(this: *mut DataObject, out: *mut *mut 
     ComObj::inner(this).delegate(11, &[out as u64], OLE_E_ADVISENOTSUPPORTED)
 }
 
+static DATA_VTABLE: OnceLock<[usize; 12]> = OnceLock::new();
+
+// Snapshot the entire selection while each transfer medium is locked.
+// Return owned names before opening a dialog or touching the filesystem.
+// A guest may supply its own IDataObject, but not an arbitrary host target.
+pub(super) unsafe fn selected_paths(
+    object: *mut c_void,
+    limit: usize,
+) -> Result<Vec<String>, HRESULT> {
+    use super::wine_paths::readable;
+    if !readable(object.cast::<usize>(), 1) {
+        return Err(E_INVALIDARG);
+    }
+    let table = object.cast::<*const usize>().read_unaligned();
+    if !readable(table, 4) {
+        return Err(E_POINTER);
+    }
+    if DATA_VTABLE.get().is_some_and(|v| v.as_ptr() == table) {
+        if !object.cast::<DataObject>().is_aligned() || !readable(object.cast::<DataObject>(), 1) {
+            return Err(E_INVALIDARG);
+        }
+    } else if !crate::has_guest_dispatcher()
+        || !crate::user32::is_validated_guest_wndproc_target(table.add(3).read_unaligned())
+    {
+        return Err(E_NOINTERFACE);
+    }
+    let mut paths = Vec::new();
+    let hr = with_cida(object, |parent, children| {
+        if children.len() > limit {
+            return E_NOTIMPL;
+        }
+        let Some(mut joined) = read_pidl_bytes(parent) else { return E_INVALIDARG };
+        let head = joined.len() - 2;
+        // Prevent a very long common parent from multiplying the CIDA limit.
+        if head.saturating_mul(children.len()) > MAX_SELECTION_BYTES {
+            return E_OUTOFMEMORY;
+        }
+        for &item in children {
+            let Some(tail) = read_pidl_bytes(item) else { return E_INVALIDARG };
+            joined.truncate(head);
+            joined.extend(tail);
+            let Some(name) = decode_pidl_bytes_to_path(&joined) else {
+                return E_INVALIDARG;
+            };
+            paths.push(name);
+        }
+        S_OK
+    });
+    if hr < 0 { Err(hr) } else { Ok(paths) }
+}
+
 fn new_object(selection: Selection) -> *mut c_void {
-    static VTABLE: OnceLock<[usize; 12]> = OnceLock::new();
-    let vtbl = register_vtable_once(&VTABLE, || {
+    let vtbl = register_vtable_once(&DATA_VTABLE, || {
         [
             data_qi as *const () as usize,
             com_add_ref::<Selection> as *const () as usize,

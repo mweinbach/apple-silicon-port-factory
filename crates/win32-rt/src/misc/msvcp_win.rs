@@ -2295,6 +2295,40 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     // C++ exception helpers with the VC14 throw descriptors
     Export { name: "?_Xoverflow_error@std@@YAXPEBD@Z", ptr: Ptr(msvcp140::xoverflow_error as *const ()) },
     Export { name: "?_Throw_Cpp_error@std@@YAXH@Z", ptr: Ptr(msvcp140::throw_cpp_error as *const ()) },
+
+    // STL initialization, private wrapup and critical sections
+    Export { name: "?_Atexit@@YAXP6AXXZ@Z", ptr: Ptr(msvcp140::legacy::startup::atexit::<0> as *const ()) },
+
+    // Numeric alphabets, stream initialization and time facets
+    Export { name: "??0_UShinit@std@@QEAA@XZ", ptr: Ptr(msvcp140::ios::ushort_ctor::<140> as *const ()) },
+    Export { name: "??0time_base@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::time_get::base::ctor::<140> as *const ()) },
+    Export { name: "??1_UShinit@std@@QEAA@XZ", ptr: Ptr(msvcp140::ios::ushort_dtor::<140> as *const ()) },
+    Export { name: "??1time_base@std@@UEAA@XZ", ptr: Ptr(msvcp140::time_get::base::dtor::<140> as *const ()) },
+    Export { name: "??4?$_Iosb@H@std@@QEAAAEAV01@$$QEAV01@@Z", ptr: Ptr(msvcp140::ios::init_assign as *const ()) },
+    Export { name: "??4?$_Iosb@H@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::ios::init_assign as *const ()) },
+    Export { name: "??4_Crt_new_delete@std@@QEAAAEAU01@$$QEAU01@@Z", ptr: Ptr(msvcp140::ios::init_assign as *const ()) },
+    Export { name: "??4_Crt_new_delete@std@@QEAAAEAU01@AEBU01@@Z", ptr: Ptr(msvcp140::ios::init_assign as *const ()) },
+    Export { name: "??4_Init_locks@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::ios::init_assign as *const ()) },
+    Export { name: "??4_UShinit@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::ios::init_assign as *const ()) },
+    Export { name: "??_7time_base@std@@6B@", ptr: Ptr(msvcp140::time_get::base::VC14.slots.as_ptr() as *const ()) },
+    Export { name: "??_Ftime_base@std@@QEAAXXZ", ptr: Ptr(msvcp140::time_get::base::init::<140> as *const ()) },
+    Export { name: "?_Init_cnt@_UShinit@std@@0HA", ptr: Ptr(msvcp140::ios::short_count(140).as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getffld@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(msvcp140::num_get::DEC_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getffld@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@GU?$char_traits@G@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(msvcp140::num_get::DEC_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getffld@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(msvcp140::num_get::DEC_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getffldx@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(msvcp140::num_get::HEX_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getffldx@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@GU?$char_traits@G@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(msvcp140::num_get::HEX_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getffldx@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(msvcp140::num_get::HEX_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getifld@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@3@1HAEBVlocale@3@@Z@4QBDB", ptr: Ptr(msvcp140::num_get::INT_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getifld@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@GU?$char_traits@G@std@@@3@1HAEBVlocale@3@@Z@4QBDB", ptr: Ptr(msvcp140::num_get::INT_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getifld@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@3@1HAEBVlocale@3@@Z@4QBDB", ptr: Ptr(msvcp140::num_get::INT_SOURCE.as_ptr() as *const ()) },
+
+    // CRT conversions, diagnostics and experimental filesystem
+    Export { name: "?_Rng_abort@std@@YAXPEBD@Z", ptr: Ptr(msvcp140::support::diagnostic_abort::<140> as *const ()) },
+    Export { name: "_Chmod", ptr: Ptr(msvcp140::filesystem::chmod as *const ()) },
+    Export { name: "_Hard_links", ptr: Ptr(msvcp140::filesystem::hard_links as *const ()) },
+    Export { name: "_Statvfs", ptr: Ptr(msvcp140::filesystem::space as *const ()) },
+    Export { name: "_Symlink_get", ptr: Ptr(msvcp140::filesystem::symlink_get as *const ()) },
 ];
 
 #[cfg(test)]

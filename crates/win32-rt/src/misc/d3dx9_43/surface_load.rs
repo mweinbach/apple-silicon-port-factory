@@ -1806,7 +1806,7 @@ impl Name {
         }
     }
 
-    unsafe fn check(self) -> Hr<()> {
+    pub(super) unsafe fn check(self) -> Hr<()> {
         match self {
             Self::Ansi(p) => check_string(p),
             Self::Wide(p) => check_string(p),

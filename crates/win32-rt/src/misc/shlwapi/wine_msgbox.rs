@@ -674,11 +674,16 @@ pub unsafe extern "win64" fn SHMessageBoxCheckW(
 // DLGPROC. DialogBoxParamW runs synchronously and sends the init parameter
 // back on the creating thread. Keep the metadata off guest-writable DWLP_USER
 // and never hold a RefCell borrow across guest callbacks or nested dialogs.
+enum ModalKind {
+    Check(Vec<u16>),
+    Shell,
+}
+
 struct Modal {
     token: isize,
     callback: usize,
     init: isize,
-    name: Vec<u16>,
+    kind: ModalKind,
     hwnd: std::cell::Cell<usize>,
 }
 
@@ -704,6 +709,15 @@ fn with_modal(
     init: isize,
     run: impl FnOnce(usize, isize) -> isize,
 ) -> isize {
+    run_modal(ModalKind::Check(name), callback, init, run)
+}
+
+fn run_modal(
+    kind: ModalKind,
+    callback: usize,
+    init: isize,
+    run: impl FnOnce(usize, isize) -> isize,
+) -> isize {
     // A message hook can inspect WM_INITDIALOG. Use a stack index as the
     // private token so it cannot disclose a pointer into runtime state.
     let token = MODALS.with(|stack| stack.borrow().len() as isize + 1);
@@ -711,7 +725,7 @@ fn with_modal(
         token,
         callback,
         init,
-        name,
+        kind,
         hwnd: std::cell::Cell::new(0),
     });
     MODALS.with(|stack| stack.borrow_mut().push(ctx));
@@ -746,6 +760,9 @@ unsafe extern "win64" fn modal_proc(
             .cloned()
     });
     let Some(ctx) = current else { return 0 };
+    let ModalKind::Check(name) = &ctx.kind else {
+        return shell_dialog_proc(&ctx, hwnd, msg, wparam, lparam);
+    };
     let call = |wp, lp| {
         if ctx.callback == 0 {
             0
@@ -770,7 +787,7 @@ unsafe extern "win64" fn modal_proc(
         };
         let normalized = (wparam & 0xffff_0000) | id;
         if dialog::IsDlgButtonChecked(hwnd, IDC_ERR_DONT_SHOW) != 0 {
-            suppress(&ctx.name);
+            suppress(name);
         }
         if call(normalized, lparam) == 0 {
             dialog::EndDialog(hwnd, normalized as isize);
@@ -781,6 +798,115 @@ unsafe extern "win64" fn modal_proc(
         ctx.hwnd.set(0);
     }
     call(wparam, lparam)
+}
+
+// ReactOS dll/win32/shlwapi/utils.cpp, Copyright 2023–24 Katayama
+// Hirofumi MZ (LGPL-2.0-or-later). SHDIALOGPROC has an extra context
+// argument. A typed WNDPROC thunk cannot be called through that ABI.
+unsafe fn shell_dialog_proc(
+    context: &Modal,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    mut lparam: LPARAM,
+) -> LRESULT {
+    use crate::user32::{dialog, message, wm};
+    if msg == wm::INITDIALOG {
+        context.hwnd.set(hwnd as usize);
+        lparam = context.init;
+    } else if msg == wm::NCDESTROY {
+        context.hwnd.set(0);
+    }
+    if context.callback != 0
+        && crate::has_guest_dispatcher()
+        && crate::user32::is_validated_guest_wndproc_target(context.callback)
+    {
+        let result = crate::call_guest8(
+            context.callback,
+            context.init as u64,
+            hwnd as u64,
+            msg as u64,
+            wparam as u64,
+            lparam as u64,
+            0,
+            0,
+            0,
+        ) as LRESULT;
+        if result != 0 {
+            return result;
+        }
+    }
+    match msg {
+        wm::INITDIALOG => 1,
+        wm::COMMAND if wparam as u16 != 9 => {
+            let id = wparam as u16;
+            let button = dialog::GetDlgItem(hwnd, i32::from(id));
+            if !button.is_null() && message::SendMessageA(button, 0x87, 0, 0) & 0x30 != 0 {
+                dialog::EndDialog(hwnd, id as isize);
+                return 1;
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+pub(super) unsafe extern "win64" fn SHDialogBox(
+    instance: HINSTANCE,
+    template: LPCSTR,
+    owner: HWND,
+    callback: usize,
+    context: LPVOID,
+) -> isize {
+    if !ui::can_invoke_guest_hooks_on_this_thread()
+        || (callback != 0
+            && (!crate::has_guest_dispatcher()
+                || !crate::user32::is_validated_guest_wndproc_target(callback)))
+    {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    if template as usize > 0xffff && text(template as usize, false, 260).is_err() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    run_modal(
+        ModalKind::Shell,
+        callback,
+        context as isize,
+        |thunk, token| {
+            crate::user32::dialog::DialogBoxParamA(instance, template, owner, thunk, token)
+        },
+    )
+}
+
+// SHLWAPI resources 283 and 284. A titled owner supplies its own caption.
+// Builtin images need not carry localized string-table resources.
+unsafe fn restricted_text(owner: HWND) -> (Vec<u16>, Vec<u16>) {
+    let prior = crate::teb::last_error();
+    let instance = crate::kernel32::module::GetModuleHandleW(to_wide_z("shlwapi.dll").as_ptr());
+    let localized = |id| {
+        if instance.is_null() {
+            None
+        } else {
+            resource(instance, id).ok()
+        }
+    };
+    let body = localized(283).unwrap_or_else(|| String::from(
+        "This operation has been cancelled due to restrictions in effect on this computer. Please contact your system administrator.",
+    ));
+    let title = if owner.is_null() {
+        localized(284).unwrap_or_else(|| String::from("Restrictions"))
+    } else {
+        caption(instance, owner, 0, true).unwrap_or_default()
+    };
+    crate::teb::set_last_error(prior);
+    (to_wide_z(&body), to_wide_z(&title))
+}
+
+pub(super) unsafe extern "win64" fn SHRestrictedMessageBox(owner: HWND) -> i32 {
+    let (text, caption) = restricted_text(owner);
+    ui::MessageBoxW(owner, text.as_ptr(), caption.as_ptr(), 0x10)
 }
 
 unsafe fn check_ex(
@@ -1215,6 +1341,39 @@ mod tests {
             }
             wm::INITDIALOG => lp,
             _ => wp as isize,
+        }
+    }
+
+    #[test]
+    fn shell_dialog_checks_the_extra_argument_abi_and_modal_tokens() {
+        use crate::user32::wm;
+        let wrong_abi = crate::user32::register_typed_host_wndproc(observe_dialog);
+        let result = unsafe {
+            SHDialogBox(
+                null_mut(),
+                1usize as LPCSTR,
+                null_mut(),
+                wrong_abi,
+                null_mut(),
+            )
+        };
+        assert_eq!(result, -1);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        let seen = run_modal(ModalKind::Shell, 0, 0x1234, |proc, token| unsafe {
+            let hwnd = 0x7a71usize as HWND;
+            let send = |msg, w, l| crate::user32::dispatch_wndproc(proc, hwnd, msg, w, l);
+            assert_eq!(send(wm::INITDIALOG, 0, token + 1), 0);
+            assert_eq!(send(wm::INITDIALOG, 0, token), 1);
+            assert_eq!(send(wm::COMMAND, 9, 0), 0);
+            assert_eq!(send(wm::NCDESTROY, 0, 0), 0);
+            send(wm::USER, 0, 0)
+        });
+        assert_eq!(seen, 0);
+        assert!(MODALS.with(|stack| stack.borrow().is_empty()));
+        unsafe {
+            let (text, title) = restricted_text(null_mut());
+            assert_eq!(crate::strings::from_wide(title.as_ptr()), "Restrictions");
+            assert!(crate::strings::from_wide(text.as_ptr()).contains("administrator"));
         }
     }
 

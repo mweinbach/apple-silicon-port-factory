@@ -40,6 +40,9 @@ pub use groups::{
     SetUrlCacheEntryGroupW, SetUrlCacheGroupAttributeA, SetUrlCacheGroupAttributeW,
 };
 
+#[path = "cache_containers.rs"]
+pub(super) mod containers;
+
 #[path = "cache_request.rs"]
 mod request;
 pub(in crate::misc) use request::{cached_response, CachedResponse, RequestFile};
@@ -164,6 +167,7 @@ impl RetiredFile {
 
 struct Cache {
     content_limit: u64,
+    containers: containers::Registry,
     retired: Vec<RetiredFile>,
     groups: BTreeMap<i64, groups::Group>,
     reservations: BTreeMap<Arc<str>, Reservation>,
@@ -173,6 +177,7 @@ struct Cache {
 
 static CACHE: Mutex<Cache> = Mutex::new(Cache {
     content_limit: config::DEFAULT_LIMIT,
+    containers: containers::Registry::new(),
     retired: Vec::new(),
     groups: BTreeMap::new(),
     reservations: BTreeMap::new(),
@@ -311,6 +316,7 @@ impl Cache {
             }
         }
         let old_size = previous.map_or(0, Entry::file_size);
+        self.check_container(&key, entry.file_size())?;
         groups::resize(&mut self.groups, &entry.groups, old_size, entry.file_size())?;
         if let Some(name) = &name {
             self.reservations.remove(name.as_str());
@@ -523,7 +529,7 @@ unsafe fn commit(
         extension: extension.into(),
         exempt_delta: 0,
     };
-    defer_lock(&CACHE).commit(key, entry, name)
+    containers::commit(key, entry, name)
 }
 
 // FILETIME consists of two DWORDs passed together in a single integer
@@ -793,7 +799,12 @@ unsafe fn update(url: *const u8, info: *const Info, fields: u32, wide: bool) -> 
     if fields & CACHE_ENTRY_EXEMPT_DELTA_FC != 0 {
         new.exempt_delta = field!(exempt_delta);
     }
+    let old_kind = old.kind;
+    let new_kind = new.kind;
+    let groups = new.groups.clone();
     *old = new;
+    drop(cache);
+    containers::updated(&groups, old_kind, new_kind);
     Ok(())
 }
 
@@ -851,11 +862,11 @@ pub unsafe extern "win64" fn IsUrlCacheEntryExpiredW(
 }
 
 pub unsafe extern "win64" fn DeleteUrlCacheEntryA(url: LPCSTR) -> BOOL {
-    result(key(url, false).and_then(|k| defer_lock(&CACHE).delete(&k)))
+    result(key(url, false).and_then(|k| containers::remove(&k)))
 }
 
 pub unsafe extern "win64" fn DeleteUrlCacheEntryW(url: LPCWSTR) -> BOOL {
-    result(key(url.cast(), true).and_then(|k| defer_lock(&CACHE).delete(&k)))
+    result(key(url.cast(), true).and_then(|k| containers::remove(&k)))
 }
 
 // The URLMON writer owns its path while it delivers progress callbacks.
@@ -1016,6 +1027,7 @@ unsafe fn retrieve(
     entry.accessed = FILETIME::from_u64(now_filetime());
     if let Some((file, snapshot)) = opened {
         entry.stream_uses += 1;
+        cache.containers.read();
         Ok(Some(Stream {
             key,
             file,
@@ -1023,6 +1035,7 @@ unsafe fn retrieve(
         }))
     } else {
         entry.file_uses += 1;
+        cache.containers.read();
         Ok(None)
     }
 }
@@ -1132,12 +1145,48 @@ pub unsafe extern "win64" fn UnlockUrlCacheEntryStream(handle: HANDLE, reserved:
 struct Cursor {
     extended: Option<Extended>,
     filter: Option<u32>,
+    prefix: Option<Arc<str>>,
     last: Option<Arc<str>>,
 }
 
 static ENUMS: HandleTable<Cursor> = HandleTable::new(0x5743_0001, 4);
 
 impl Cursor {
+    unsafe fn new(pattern: *const u8, wide: bool, extended: Option<Extended>) -> Result<Self, u32> {
+        // Wine cache_containers_enum scans all containers for NULL and
+        // selects the normal one for an empty legacy search prefix. Accept
+        // both Wine's capitalized prefixes and the documented lowercase
+        // spellings. A search pattern never changes the stored URL key.
+        let mut prefix = None;
+        let filter = if pattern.is_null() {
+            None
+        } else {
+            match guest_text(pattern, wide)?.to_ascii_lowercase().as_str() {
+                "cookie:" => Some(COOKIE_CACHE_ENTRY),
+                "visited:" => Some(URLHISTORY_CACHE_ENTRY),
+                "" if extended.is_none() => Some(NORMAL_CACHE_ENTRY),
+                other => {
+                    prefix = defer_lock(&CACHE).containers.prefix(other);
+                    if prefix.is_none() {
+                        return Err(if extended.is_some() {
+                            err::ERROR_INVALID_PARAMETER
+                        } else {
+                            err::ERROR_NO_MORE_ITEMS
+                        });
+                    }
+                    None
+                }
+            }
+        };
+        Ok(Self { filter, prefix, extended, last: None })
+    }
+
+    fn matches(&self, key: &str, entry: &Entry) -> bool {
+        self.filter.is_none_or(|f| container(key) == f)
+            && self.prefix.as_ref().is_none_or(|p| key.starts_with(p.as_ref()))
+            && self.extended.is_none_or(|e| e.matches(entry))
+    }
+
     unsafe fn next(&mut self, out: *mut u8, size: *mut u32, wide: bool) -> Result<(), u32> {
         let (key, entry) = {
             let cache = defer_lock(&CACHE);
@@ -1145,10 +1194,7 @@ impl Cursor {
             cache
                 .entries
                 .range::<str, _>((after, Unbounded))
-                .find(|(key, entry)| {
-                    self.filter.is_none_or(|f| container(key) == f)
-                        && self.extended.is_none_or(|e| e.matches(entry))
-                })
+                .find(|(key, entry)| self.matches(key, entry))
                 .map(|(k, e)| (k.clone(), e.clone()))
                 .ok_or(if self.extended.is_some() && self.last.is_none() {
                     err::ERROR_NO_MORE_FILES
@@ -1170,26 +1216,7 @@ unsafe fn find_first(
     extended: Option<Extended>,
 ) -> HANDLE {
     let start = || -> Result<Cursor, u32> {
-        // Wine cache_containers_enum scans all containers for NULL and
-        // selects the normal one for an empty legacy search prefix. Accept
-        // both Wine's capitalized prefixes and the documented lowercase
-        // spellings. A search pattern never changes the stored URL key.
-        let filter = if pattern.is_null() {
-            None
-        } else {
-            match guest_text(pattern, wide)?.to_ascii_lowercase().as_str() {
-                "cookie:" => Some(COOKIE_CACHE_ENTRY),
-                "visited:" => Some(URLHISTORY_CACHE_ENTRY),
-                "" if extended.is_none() => Some(NORMAL_CACHE_ENTRY),
-                _ if extended.is_some() => return Err(err::ERROR_INVALID_PARAMETER),
-                _ => return Err(err::ERROR_NO_MORE_ITEMS),
-            }
-        };
-        let mut cursor = Cursor {
-            filter,
-            extended,
-            last: None,
-        };
+        let mut cursor = Cursor::new(pattern, wide, extended)?;
         cursor.next(out, size, wide)?;
         Ok(cursor)
     };
@@ -1378,11 +1405,71 @@ pub unsafe extern "win64" fn FindNextUrlCacheEntryExW(
 }
 
 pub unsafe extern "win64" fn FindCloseUrlCache(handle: HANDLE) -> BOOL {
-    if ENUMS.remove(handle as usize).is_some() || groups::close(handle) {
+    if ENUMS.remove(handle as usize).is_some() || groups::close(handle) || containers::close(handle) {
         TRUE
     } else {
         fail(err::ERROR_INVALID_HANDLE)
     }
+}
+
+// Winineti.h CACHE_OPERATOR and PerformOperationOverUrlCacheA (#103).
+// GROUPID occupies one 64-bit slot. Select a finite snapshot before
+// entering guest code: callbacks may delete, add or enumerate entries.
+pub(super) unsafe extern "win64" fn perform_cache_operation(
+    pattern: LPCSTR,
+    flags: u32,
+    mask: u32,
+    group: i64,
+    reserved1: *mut c_void,
+    reserved2: *mut u32,
+    reserved3: *mut c_void,
+    operation: usize,
+    data: *mut c_void,
+) -> BOOL {
+    if flags != 0 || mask & !FILTER_MASK != 0 || !reserved1.is_null()
+        || !reserved2.is_null() || !reserved3.is_null() || operation == 0
+    {
+        return fail(err::ERROR_INVALID_PARAMETER);
+    }
+    let filter = match Cursor::new(pattern, false, Some(Extended { mask, group })) {
+        Ok(filter) => filter,
+        Err(error) => return fail(error),
+    };
+    let entries = {
+        let cache = defer_lock(&CACHE);
+        cache.entries.iter()
+            .filter(|(key, entry)| filter.matches(key, entry))
+            .map(|(key, entry)| (key.clone(),entry.clone()))
+            .collect::<Vec<_>>()
+    };
+    if entries.is_empty() {
+        return fail(err::ERROR_NO_MORE_FILES);
+    }
+    let mut bytes = Vec::<u8>::new();
+    for (key,entry) in entries {
+        let mut needed = 0u32;
+        if let Err(status) = copy_entry(&key, &entry, null_mut(), &mut needed, false) {
+            if status != err::ERROR_INSUFFICIENT_BUFFER {
+                return fail(status);
+            }
+        }
+        bytes.clear();
+        if bytes.try_reserve(needed as usize).is_err() {
+            return fail(err::ERROR_NOT_ENOUGH_MEMORY);
+        }
+        bytes.resize(needed as usize, 0);
+        if let Err(status) = copy_entry(&key,&entry,bytes.as_mut_ptr(),&mut needed,false) {
+            return fail(status);
+        }
+        // Never rely on the callback's potentially changed length to
+        // validate or size the next record.
+        if crate::call_guest8(operation,bytes.as_mut_ptr() as u64,
+            std::ptr::addr_of_mut!(needed) as u64,data as u64,0,0,0,0,0) as u32 == 0
+        {
+            return FALSE;
+        }
+    }
+    TRUE
 }
 
 #[cfg(test)]
@@ -1393,6 +1480,46 @@ mod tests {
     // Keep the set visible to FindFirst/FindNext stable even under a
     // parallel test runner. Each test deletes every entry it creates.
     pub(super) static INDEX: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn cache_operation_uses_group_filter_and_per_callback_owned_buffers() {
+        let _guard = INDEX.lock().unwrap();
+        unsafe extern "win64" fn visit(info:*const Info,len:*mut u32,data:*mut u32) -> BOOL {
+            let entry = info.read_unaligned();
+            if len.read_unaligned() <= entry.size || entry.url.is_null() {
+                return FALSE;
+            }
+            data.write_unaligned(data.read_unaligned()+1);
+            len.write_unaligned(u32::MAX);
+            DeleteUrlCacheEntryA(entry.url)
+        }
+        unsafe {
+            let first = b"https://cache.invalid/cache-operator-01\0".as_ptr();
+            let second = b"https://cache.invalid/cache-operator-02\0".as_ptr();
+            insert(first);
+            insert(second);
+            let group = CreateUrlCacheGroup(0, null_mut());
+            assert_ne!(group,0);
+            for key in [first,second] {
+                assert_eq!(SetUrlCacheEntryGroupA(key, 0, group, null_mut(), 0, null_mut()), TRUE);
+            }
+            let mut calls = 0u32;
+            let data = std::ptr::addr_of_mut!(calls).cast();
+            let run = |callback, flags| perform_cache_operation(
+                null(), flags, NORMAL_CACHE_ENTRY, group, null_mut(), null_mut(), null_mut(), callback, data,
+            );
+            let callback = visit as *const () as usize;
+            assert_eq!(run(0,0),FALSE);
+            assert_eq!(run(callback,1),FALSE);
+            assert_eq!(crate::teb::last_error(),err::ERROR_INVALID_PARAMETER);
+            assert_eq!(calls,0);
+            assert_eq!(run(callback,0),TRUE);
+            assert_eq!(calls,2);
+            assert_eq!(run(callback,0),FALSE);
+            assert_eq!(crate::teb::last_error(),err::ERROR_NO_MORE_FILES);
+            assert_eq!(DeleteUrlCacheGroup(group,0,null_mut()),TRUE);
+        }
+    }
 
     pub(super) unsafe fn insert(url: LPCSTR) {
         assert_eq!(

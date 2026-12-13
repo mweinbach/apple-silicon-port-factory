@@ -8,12 +8,28 @@ use super::appkit::{hwnd_for_window, key_hwnd, window_viewport_geometry};
 use super::display::{self, WindowPointHit};
 use crate::user32::input::{self, MouseButton, NativeKey, NativeMouse};
 use crate::user32::POINT;
-use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType};
 use objc2_foundation::MainThreadMarker;
 use std::cell::Cell;
 
 thread_local! {
     static WHEEL_ACC: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) };
+    static TRACKPAD_SCROLL: Cell<bool> = const { Cell::new(false) };
+}
+
+// AppKit documents MayBegin for a two-finger trackpad gesture and excludes
+// Magic Mouse. Precision or momentum alone is insufficient evidence.
+fn trackpad_scroll(phase: NSEventPhase) -> bool {
+    if phase == NSEventPhase::MayBegin {
+        TRACKPAD_SCROLL.set(true);
+    } else if phase == NSEventPhase::None || phase == NSEventPhase::Cancelled {
+        TRACKPAD_SCROLL.set(false);
+    }
+    let active = TRACKPAD_SCROLL.get();
+    if phase == NSEventPhase::Ended {
+        TRACKPAD_SCROLL.set(false);
+    }
+    active
 }
 
 pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
@@ -348,6 +364,7 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
             }
         }
         NSEventType::ScrollWheel => {
+            let trackpad = trackpad_scroll(ev.phase());
             if super::appkit::wheel_targets_native_control(ev, mtm) {
                 app.sendEvent(ev);
                 return;
@@ -367,12 +384,14 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                 (ny, nx)
             });
             if legacy_wheel {
-                if ay != 0.0 {
-                    input::native_mouse(NativeMouse::Wheel { screen, delta: (ay * 120.0) as i32, horizontal: false });
-                }
-                if ax != 0.0 {
-                    input::native_mouse(NativeMouse::Wheel { screen, delta: (ax * 120.0) as i32, horizontal: true });
-                }
+                crate::user32::message::with_touchpad_wheel(trackpad, || {
+                    if ay != 0.0 {
+                        input::native_mouse(NativeMouse::Wheel { screen, delta: (ay * 120.0) as i32, horizontal: false });
+                    }
+                    if ax != 0.0 {
+                        input::native_mouse(NativeMouse::Wheel { screen, delta: (ax * 120.0) as i32, horizontal: true });
+                    }
+                });
             } else {
                 if ay != 0.0 {
                     input::native_raw_mouse_wheel(screen, (ay * 120.0) as i32, false);
@@ -622,6 +641,22 @@ mod tests {
     use objc2::{msg_send, ClassType};
     use objc2_foundation::{NSPoint, NSString};
     use std::ffi::c_void;
+
+    #[test]
+    fn only_marked_trackpad_gestures_change_the_wheel_source() {
+        use objc2_app_kit::NSEventPhase as Phase;
+        assert!(!trackpad_scroll(Phase::None));
+        assert!(!trackpad_scroll(Phase::Began));
+        assert!(!trackpad_scroll(Phase::Changed));
+        assert!(trackpad_scroll(Phase::MayBegin));
+        assert!(trackpad_scroll(Phase::Began));
+        assert!(trackpad_scroll(Phase::Changed));
+        assert!(trackpad_scroll(Phase::Ended));
+        assert!(!trackpad_scroll(Phase::Began));
+        assert!(trackpad_scroll(Phase::MayBegin));
+        assert!(!trackpad_scroll(Phase::Cancelled));
+        assert!(!trackpad_scroll(Phase::None));
+    }
 
     #[repr(C)]
     struct CGEventT {

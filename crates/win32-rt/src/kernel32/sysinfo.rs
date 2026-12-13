@@ -5,6 +5,16 @@ use crate::teb::{OS_BUILD, OS_MAJOR, OS_MINOR};
 use crate::types::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod identity;
+// @exports SetComputerNameA SetComputerNameW SetComputerNameExA SetComputerNameExW
+// @exports GetFirmwareEnvironmentVariableA GetFirmwareEnvironmentVariableW
+// @exports SetFirmwareEnvironmentVariableA SetFirmwareEnvironmentVariableW
+pub use identity::{
+    SetComputerNameA, SetComputerNameW, SetComputerNameExA, SetComputerNameExW,
+    GetFirmwareEnvironmentVariableA, GetFirmwareEnvironmentVariableW,
+    SetFirmwareEnvironmentVariableA, SetFirmwareEnvironmentVariableW,
+};
+
 mod pressure;
 pub(crate) use pressure::memory_notification_name;
 
@@ -435,7 +445,7 @@ pub(crate) fn try_available_physical_memory() -> Option<u64> {
 /// Desktop PC games frequently hard-gate startup on `>= 16 GiB` physical RAM even when
 /// running with mobile-trimmed assets on unified-memory iOS devices (e.g. 8–12 GB iPhone).
 /// `PORT_MIN_PHYS_MEM_GB` overrides the minimum floor (defaults to `16` on iOS, `0` elsewhere).
-fn reported_physical_memory() -> (u64, bool) {
+pub(super) fn reported_physical_memory() -> (u64, bool) {
     let real = crate::process::physical_memory();
     let default_min_gb: u64 = if cfg!(target_os = "ios") { 16 } else { 0 };
     let min_gb = std::env::var("PORT_MIN_PHYS_MEM_GB")

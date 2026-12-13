@@ -183,6 +183,15 @@ fn dde_paired_conversations_own_names_and_keep_unaligned_query_bounds() {
         let server_conv = SERVER_HANDLE.load(SeqCst);
         assert_ne!(server_conv, 0);
         assert_ne!(h, server_conv);
+        assert_eq!(DdeImpersonateClient(h), FALSE);
+        assert_eq!(DdeGetLastError(client), DMLERR_INVALIDPARAMETER);
+        assert_eq!(DdeImpersonateClient(server_conv), TRUE);
+        let mut token = null_mut();
+        assert_eq!(crate::advapi32::OpenThreadToken(
+            crate::kernel32::threads::GetCurrentThread(), 8, TRUE, &mut token
+        ), TRUE);
+        assert_eq!(crate::advapi32::RevertToSelf(), TRUE);
+        crate::kernel32::threads::CloseHandle(token);
         let previous = list;
         list = DdeConnectList(client, name, topic, previous, null());
         assert_ne!(list, previous);
@@ -211,6 +220,7 @@ fn dde_paired_conversations_own_names_and_keep_unaligned_query_bounds() {
         assert_eq!(DdeQueryConvInfo(h, QID_SYNC, p), 17);
         assert_eq!(buf[18], 0x55);
         assert_eq!(DdeDisconnectList(list), TRUE);
+        assert_eq!(DdeImpersonateClient(server_conv), FALSE);
         assert_eq!(DdeDisconnectList(list), FALSE);
         assert_eq!(DdeUninitialize(server), TRUE);
         assert_eq!(DdeUninitialize(client), TRUE);

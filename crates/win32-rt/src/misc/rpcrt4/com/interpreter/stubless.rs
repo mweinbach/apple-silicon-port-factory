@@ -31,14 +31,14 @@ unsafe extern "win64" fn entry<const N: usize>(
     g: u64,
     h: u64,
 ) -> isize {
-    client::result(dispatch(N, [a, b, c, d, e, f, g, h]))
+    registered_stubless_call(N, [a, b, c, d, e, f, g, h])
 }
 
 macro_rules! methods {
     ($($index:literal),*) => { &[$(Ptr(entry::<$index> as *const ())),*] };
 }
 static METHODS: &[Ptr] = methods!(
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
 );
 
 pub(in super::super) const MAX_SLOTS: usize = METHODS.len() + 3;
@@ -207,6 +207,13 @@ impl Table {
         }
         Ok(expected)
     }
+}
+
+// COMBASE's numbered ObjectStublessClient entries have the same Win64
+// calling convention. Reuse the factory-owned table, signature checks and
+// HRESULT conversion, even when the caller resolved the entry by name.
+pub(crate) unsafe fn registered_stubless_call(index: usize, args: [u64; 8]) -> isize {
+    client::result(dispatch(index, args))
 }
 
 unsafe fn dispatch(index: usize, args: [u64; 8]) -> Result<u64> {

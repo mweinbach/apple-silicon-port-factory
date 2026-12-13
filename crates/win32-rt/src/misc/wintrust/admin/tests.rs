@@ -399,3 +399,36 @@ fn malformed_images_never_fall_back_to_flat_file_hashes() {
     );
     assert_eq!(cursor, 7);
 }
+
+#[test]
+fn installation_rejects_invalid_handles_and_escaping_targets_before_file_io() {
+    let mut admin = null_mut();
+    let source = odd_string(r"C:\example.cat");
+    unsafe {
+        let source = source.as_ptr().add(1).cast();
+        assert!(CryptCATAdminAddCatalog(null_mut(), source, null(), 0).is_null());
+        assert_eq!(last_error(), err::ERROR_INVALID_PARAMETER);
+        assert_eq!(CryptCATAdminAcquireContext(&mut admin, null(), 0), 1);
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "name.",
+            "name ",
+            r"..\outside.cat",
+            "cat:other",
+            r"Z:\escape.cat",
+        ] {
+            let name = odd_string(invalid);
+            assert!(
+                CryptCATAdminAddCatalog(admin, source, name.as_ptr().add(1).cast(), 0).is_null()
+            );
+            assert_eq!(last_error(), err::ERROR_INVALID_NAME, "{invalid}");
+        }
+        assert_eq!(CryptCATAdminRemoveCatalog(admin, source, 0), 1);
+        assert_eq!(CryptCATAdminRemoveCatalog(admin, null(), 1), 0);
+        assert_eq!(CryptCATAdminReleaseContext(admin, 0), 1);
+        assert_eq!(CryptCATAdminRemoveCatalog(admin, source, 0), 0);
+        assert_eq!(last_error(), err::ERROR_INVALID_PARAMETER);
+    }
+}

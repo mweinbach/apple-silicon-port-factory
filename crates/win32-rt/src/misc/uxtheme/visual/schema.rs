@@ -7,6 +7,7 @@
 pub(super) enum Kind {
     Bool,
     Color,
+    DiskStream,
     Enum,
     FileName,
     Font,
@@ -16,6 +17,7 @@ pub(super) enum Kind {
     Position,
     Rect,
     Size,
+    Stream,
     String,
 }
 
@@ -30,6 +32,9 @@ pub(super) fn property(name: &str) -> Option<(i32, Kind)> {
         "ALPHATHRESHOLD" => (2415, Int),
         "ALWAYSSHOWSIZINGBAR" => (2208, Bool),
         "APPWORKSPACE" => (1613, Color),
+        "ATLASIMAGE" => (8000, DiskStream),
+        "ATLASINPUTIMAGE" => (8001, String),
+        "ATLASRECT" => (8002, Rect),
         "AUTHOR" => (604, String),
         "AUTOSIZE" => (2202, Bool),
         "BACKGROUND" => (1602, Color),
@@ -64,6 +69,7 @@ pub(super) fn property(name: &str) -> Option<(i32, Kind)> {
         "CSSNAME" => (1401, String),
         "DEFAULTPANESIZE" => (5002, Rect),
         "DESCRIPTION" => (608, String),
+        "DISKSTREAM" => (213, DiskStream),
         "DISPLAYNAME" => (601, String),
         "DKSHADOW3D" => (1622, Color),
         "EDGEDKSHADOWCOLOR" => (3807, Color),
@@ -192,6 +198,7 @@ pub(super) fn property(name: &str) -> Option<(i32, Kind)> {
         "SOURCESHRINK" => (2213, Bool),
         "STATUSFONT" => (804, Font),
         "STOCKIMAGEFILE" => (3007, FileName),
+        "STREAM" => (214, Stream),
         "STRING" => (201, String),
         "TEXT" => (3201, String),
         "TEXTAPPLYOVERLAY" => (2216, Bool),

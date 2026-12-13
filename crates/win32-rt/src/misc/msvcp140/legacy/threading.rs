@@ -596,6 +596,30 @@ pub(in crate::misc) unsafe extern "win64" fn pad_release(this: *mut Pad) {
     }
 }
 
+// VC8-12 _Once predates _Call_once. A running initializer is visible
+// as 1, and completion as 2. Protect unaligned caller flags without
+// casting them to an AtomicI32 or keeping a lock over the callback.
+pub(in crate::misc) unsafe extern "win64" fn once(flag: *mut i32, proc: usize) {
+    if flag.is_null() || proc == 0 {
+        return;
+    }
+    static LOCK: Mutex<()> = Mutex::new(());
+    static FINISHED: Condvar = Condvar::new();
+    let mut guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while flag.read_unaligned() == 1 {
+        guard = FINISHED.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    if flag.read_unaligned() != 0 {
+        return;
+    }
+    flag.write_unaligned(1);
+    drop(guard);
+    crate::call_guest8(proc, 0, 0, 0, 0, 0, 0, 0, 0);
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    flag.write_unaligned(2);
+    FINISHED.notify_all();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,6 +1052,33 @@ mod tests {
                 dtor(this);
                 assert_eq!((storage[0], storage[41]), (0xa5, 0xa5));
             }
+        }
+    }
+    #[test]
+    fn once_uses_three_states_on_unaligned_flags() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FLAG_ADDR: AtomicUsize = AtomicUsize::new(0);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "win64" fn initialize() {
+            let flag = FLAG_ADDR.load(Ordering::SeqCst) as *const i32;
+            CALLS.fetch_add(flag.read_unaligned() as usize, Ordering::SeqCst);
+        }
+        let mut raw = [0xbdu8; 6];
+        let callback = initialize as *const () as usize;
+        unsafe {
+            let flag = raw.as_mut_ptr().add(1).cast::<i32>();
+            crate::register_native_va(callback as u64, callback);
+            FLAG_ADDR.store(flag as usize, Ordering::SeqCst);
+            CALLS.store(0, Ordering::SeqCst);
+            flag.write_unaligned(0);
+            once(flag, 0);
+            once(std::ptr::null_mut(), callback);
+            assert_eq!(flag.read_unaligned(), 0);
+            once(flag, callback);
+            assert_eq!(flag.read_unaligned(), 2);
+            once(flag, callback);
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!([raw[0], raw[5]], [0xbd; 2]);
         }
     }
 }

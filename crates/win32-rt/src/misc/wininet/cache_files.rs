@@ -6,6 +6,9 @@
 //! 2003-2008 Robert Shearman, 2000 Ulrich Czekalla.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
+mod transfer;
+pub(in crate::misc) use transfer::TempFile;
+
 use crate::kernel32::file::{
     self, CreateDirectoryW, CreateFileW, DeleteFileW, GetDiskFreeSpaceExA, ReadFile,
     SetFilePointerEx,

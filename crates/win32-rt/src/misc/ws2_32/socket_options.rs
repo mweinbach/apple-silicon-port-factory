@@ -54,7 +54,7 @@ fn check_control(meta: &SocketMeta, level: i32) -> Result<(), u32> {
     Ok(())
 }
 
-unsafe fn native_get<T: Copy>(fd: i32, level: i32, name: i32) -> Result<T, u32> {
+pub(super) unsafe fn native_get<T: Copy>(fd: i32, level: i32, name: i32) -> Result<T, u32> {
     let mut value = MaybeUninit::<T>::zeroed();
     let mut len = size_of::<T>() as libc::socklen_t;
     if libc::getsockopt(fd, level, name, value.as_mut_ptr().cast(), &mut len) != 0 {
@@ -66,7 +66,7 @@ unsafe fn native_get<T: Copy>(fd: i32, level: i32, name: i32) -> Result<T, u32> 
     Ok(value.assume_init())
 }
 
-unsafe fn native_set<T>(fd: i32, level: i32, name: i32, value: &T) -> Result<(), u32> {
+pub(super) unsafe fn native_set<T>(fd: i32, level: i32, name: i32, value: &T) -> Result<(), u32> {
     if libc::setsockopt(
         fd,
         level,

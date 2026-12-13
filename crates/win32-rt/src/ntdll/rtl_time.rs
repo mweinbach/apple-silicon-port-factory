@@ -235,6 +235,10 @@ pub unsafe extern "win64" fn RtlLocalTimeToSystemTime(src: *const i64, dst: *mut
     }
 }
 
+pub unsafe extern "win64" fn RtlSetTimeZoneInformation(info: *const u8) -> NTSTATUS {
+    time::set_zone_info(info)
+}
+
 pub unsafe extern "win64" fn RtlQueryTimeZoneInformation(info: *mut u8) -> NTSTATUS {
     if info.is_null() || time::GetTimeZoneInformation(info) == u32::MAX {
         STATUS_INVALID_PARAMETER
@@ -482,6 +486,8 @@ mod tests {
     fn nt_zone_structure_sizes_are_exact() {
         unsafe {
             let mut raw = [0xabu8; 434];
+            assert_eq!(RtlSetTimeZoneInformation(std::ptr::null()), STATUS_INVALID_PARAMETER);
+            assert_eq!(RtlSetTimeZoneInformation(raw.as_ptr().add(1)), STATUS_INVALID_PARAMETER);
             assert_eq!(
                 RtlQueryTimeZoneInformation(raw.as_mut_ptr().add(1)),
                 STATUS_SUCCESS

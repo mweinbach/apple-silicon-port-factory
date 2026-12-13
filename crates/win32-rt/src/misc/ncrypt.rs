@@ -37,6 +37,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "BCryptDecrypt", ptr: crate::Ptr(bcrypt::BCryptDecrypt as *const ()) },
     crate::Export { name: "BCryptDeleteContext", ptr: crate::Ptr(bcrypt::BCryptDeleteContext as *const ()) },
     crate::Export { name: "BCryptDeriveKey", ptr: crate::Ptr(bcrypt::BCryptDeriveKey as *const ()) },
+    crate::Export { name: "BCryptDeriveKeyCapi", ptr: crate::Ptr(bcrypt::BCryptDeriveKeyCapi as *const ()) },
     crate::Export { name: "BCryptDeriveKeyPBKDF2", ptr: crate::Ptr(bcrypt::BCryptDeriveKeyPBKDF2 as *const ()) },
     crate::Export { name: "BCryptDestroyHash", ptr: crate::Ptr(bcrypt::BCryptDestroyHash as *const ()) },
     crate::Export { name: "BCryptDestroyKey", ptr: crate::Ptr(bcrypt::BCryptDestroyKey as *const ()) },
@@ -63,12 +64,14 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "BCryptHashData", ptr: crate::Ptr(bcrypt::BCryptHashData as *const ()) },
     crate::Export { name: "BCryptImportKey", ptr: crate::Ptr(bcrypt::BCryptImportKey as *const ()) },
     crate::Export { name: "BCryptImportKeyPair", ptr: crate::Ptr(bcrypt::BCryptImportKeyPair as *const ()) },
+    crate::Export { name: "BCryptKeyDerivation", ptr: crate::Ptr(bcrypt::BCryptKeyDerivation as *const ()) },
     crate::Export { name: "BCryptOpenAlgorithmProvider", ptr: crate::Ptr(bcrypt::BCryptOpenAlgorithmProvider as *const ()) },
     crate::Export { name: "BCryptQueryContextConfiguration", ptr: crate::Ptr(bcrypt::BCryptQueryContextConfiguration as *const ()) },
     crate::Export { name: "BCryptQueryContextFunctionConfiguration", ptr: crate::Ptr(bcrypt::BCryptQueryContextFunctionConfiguration as *const ()) },
     crate::Export { name: "BCryptQueryContextFunctionProperty", ptr: crate::Ptr(bcrypt::BCryptQueryContextFunctionProperty as *const ()) },
     crate::Export { name: "BCryptQueryProviderRegistration", ptr: crate::Ptr(bcrypt::BCryptQueryProviderRegistration as *const ()) },
     crate::Export { name: "BCryptRegisterConfigChangeNotify", ptr: crate::Ptr(bcrypt::BCryptRegisterConfigChangeNotify as *const ()) },
+    crate::Export { name: "BCryptRegisterProvider", ptr: crate::Ptr(bcrypt::BCryptRegisterProvider as *const ()) },
     crate::Export { name: "BCryptRemoveContextFunction", ptr: crate::Ptr(bcrypt::BCryptRemoveContextFunction as *const ()) },
     crate::Export { name: "BCryptRemoveContextFunctionProvider", ptr: crate::Ptr(bcrypt::BCryptRemoveContextFunctionProvider as *const ()) },
     crate::Export { name: "BCryptResolveProviders", ptr: crate::Ptr(bcrypt::BCryptResolveProviders as *const ()) },
@@ -77,6 +80,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "BCryptSetProperty", ptr: crate::Ptr(bcrypt::BCryptSetProperty as *const ()) },
     crate::Export { name: "BCryptSignHash", ptr: crate::Ptr(bcrypt::BCryptSignHash as *const ()) },
     crate::Export { name: "BCryptUnregisterConfigChangeNotify", ptr: crate::Ptr(bcrypt::BCryptUnregisterConfigChangeNotify as *const ()) },
+    crate::Export { name: "BCryptUnregisterProvider", ptr: crate::Ptr(bcrypt::BCryptUnregisterProvider as *const ()) },
     crate::Export { name: "BCryptVerifySignature", ptr: crate::Ptr(bcrypt::BCryptVerifySignature as *const ()) },
 ];
 
@@ -621,6 +625,7 @@ struct ProviderObject {
 }
 
 struct KeyObject {
+    refs: usize,
     provider_handle: usize,
     alg: KeyAlg,
     key_name: Option<String>,
@@ -1048,7 +1053,7 @@ fn p_hash(d: Digest, secret: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
     out
 }
 
-fn pbkdf2_hmac(digest: Digest, pass: &[u8], salt: &[u8], iters: u64, dk_len: usize) -> Vec<u8> {
+pub(super) fn pbkdf2_hmac(digest: Digest, pass: &[u8], salt: &[u8], iters: u64, dk_len: usize) -> Vec<u8> {
     let hlen = digest.len();
     let blocks = dk_len.div_ceil(hlen);
     let mut out = Vec::with_capacity(blocks * hlen);
@@ -1172,7 +1177,13 @@ pub unsafe extern "win64" fn NCryptFreeObject(h_object: usize) -> SECURITY_STATU
             }
             0u8
         }
-        Some(NcryptObject::Key(_)) => 1u8,
+        Some(NcryptObject::Key(key)) => {
+            if key.refs > 1 {
+                key.refs -= 1;
+                return ERROR_SUCCESS;
+            }
+            1u8
+        }
         Some(NcryptObject::Secret(_)) => 2u8,
     };
 
@@ -1216,6 +1227,26 @@ pub unsafe extern "win64" fn NCryptFreeBuffer(pv_input: *mut c_void) -> SECURITY
         return ERROR_SUCCESS;
     }
     NTE_INVALID_PARAMETER
+}
+
+// A certificate may outlive its caller's handle. Retain a finalized key
+// without exporting it, changing its export policy or opening a key file.
+pub(super) fn retain_certificate_key(handle: usize) -> bool {
+    let mut state = STATE.lock().unwrap();
+    let Some(NcryptObject::Key(key)) = state.objects.get_mut(&handle) else {
+        return false;
+    };
+    if !key.finalized || key.refs == usize::MAX {
+        return false;
+    }
+    key.refs += 1;
+    true
+}
+
+pub(super) fn certificate_key_name(handle: usize) -> Option<(Option<String>, bool)> {
+    let state = STATE.lock().unwrap();
+    let NcryptObject::Key(key) = state.objects.get(&handle)? else { return None };
+    Some((key.key_name.clone(), key.machine_key))
 }
 
 pub unsafe extern "win64" fn NCryptIsKeyHandle(h_key: usize) -> BOOL {
@@ -1336,6 +1367,7 @@ pub unsafe extern "win64" fn NCryptCreatePersistedKey(
     st.objects.insert(
         h,
         NcryptObject::Key(KeyObject {
+            refs: 1,
             provider_handle: h_provider,
             alg,
             key_name,
@@ -1531,6 +1563,7 @@ pub unsafe extern "win64" fn NCryptFinalizeKey(h_key: usize, dw_flags: u32) -> S
             return NTE_INVALID_HANDLE;
         };
         let key_copy = KeyObject {
+            refs: 1,
             provider_handle: k.provider_handle,
             alg: k.alg,
             key_name: k.key_name.clone(),
@@ -1651,6 +1684,7 @@ pub unsafe extern "win64" fn NCryptOpenKey(
     st.objects.insert(
         h,
         NcryptObject::Key(KeyObject {
+            refs: 1,
             provider_handle: h_provider,
             alg: rec.alg,
             key_name: Some(rec.name),
@@ -1793,6 +1827,7 @@ pub unsafe extern "win64" fn NCryptImportKey(
         st.provider_addref(h_provider);
         let h = st.alloc_handle();
         let key_obj = KeyObject {
+            refs: 1,
             provider_handle: h_provider,
             alg: KeyAlg::Aes,
             key_name,
@@ -1940,6 +1975,7 @@ pub unsafe extern "win64" fn NCryptImportKey(
     st.provider_addref(h_provider);
     let h = st.alloc_handle();
     let key_obj = KeyObject {
+        refs: 1,
         provider_handle: h_provider,
         alg,
         key_name,

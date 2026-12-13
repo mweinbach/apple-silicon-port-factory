@@ -40,6 +40,7 @@ const SIMPLE: u32 = 0x0007_ffff & !(RENAME | UPDATE_IMAGE);
 struct Watch {
     root: Option<Vec<u8>>,
     recursive: bool,
+    suspended: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -58,24 +59,94 @@ struct Subscription {
 struct Clients {
     next: u32,
     entries: BTreeMap<u32, Subscription>,
+    pending: Vec<(u32, Option<Subscription>)>,
 }
 
 static CLIENTS: Mutex<Clients> = Mutex::new(Clients {
     next: 1,
     entries: BTreeMap::new(),
+    pending: Vec::new(),
 });
 
+thread_local! {
+    static ASYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Clients {
+    // The SDK's SCNRT_ENABLE is per calling thread. Our shell has no
+    // background file watcher, so the dispatcher consumes the pending
+    // changes in order before each observation and on SCNRT_DISABLE.
+    fn drain(&mut self) {
+        for (id, change) in self.pending.drain(..) {
+            if let Some(sub) = change {
+                self.entries.insert(id, sub);
+            } else {
+                self.entries.remove(&id);
+            }
+        }
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.pending
+            .iter()
+            .rev()
+            .find(|(key, _)| *key == id)
+            .map_or_else(|| self.entries.contains_key(&id), |(_, sub)| sub.is_some())
+    }
+
+    fn queue(&mut self, id: u32, change: Option<Subscription>) {
+        self.pending.push((id, change));
+        if self.pending.len() >= 32 || !ASYNC.with(std::cell::Cell::get) {
+            self.drain();
+        }
+    }
+}
+
+fn active() -> std::sync::MutexGuard<'static, Clients> {
+    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    clients.drain();
+    clients
+}
+
+pub unsafe extern "win64" fn SHChangeNotifyRegisterThread(status: i32) {
+    match status {
+        0 => ASYNC.with(|flag| flag.set(true)),
+        1 => {
+            ASYNC.with(|flag| flag.set(false));
+            drop(active());
+        }
+        _ => crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER),
+    }
+}
+
 pub(super) fn forget_window(hwnd: usize) {
-    CLIENTS
-        .lock()
-        .unwrap()
-        .entries
-        .retain(|_, sub| sub.recipient.hwnd != hwnd);
+    active().entries.retain(|_, sub| sub.recipient.hwnd != hwnd);
 }
 
 fn fail(code: u32) -> u32 {
     crate::teb::set_last_error(code);
     0
+}
+
+// This private registration protocol was retired in Vista. The ordinal
+// still resolves in the Wine table, but modern subscribers register immutable
+// SHChangeNotifyEntry snapshots. In particular none of the four DWORDs in
+// the Wine declaration authorizes dereferencing a native pointer.
+// https://www.geoffchappell.com/studies/windows/shell/shell32/history/ords400.htm
+pub(super) unsafe extern "win64" fn SHChangeNotifyUpdateEntryList(
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+) -> BOOL {
+    if a | b | c | d == 0 {
+        return fail(err::ERROR_INVALID_PARAMETER) as BOOL;
+    }
+    let has_watches = !active().entries.is_empty();
+    if !has_watches {
+        return fail(err::ERROR_INVALID_HANDLE) as BOOL;
+    }
+    fail(super::wine_execution::retired_shell_error()) as BOOL
 }
 
 pub unsafe extern "win64" fn SHChangeNotifyRegister(
@@ -132,7 +203,11 @@ pub unsafe extern "win64" fn SHChangeNotifyRegister(
             remaining = budget;
             Some(data)
         };
-        watches.push(Watch { root, recursive });
+        watches.push(Watch {
+            root,
+            recursive,
+            suspended: false,
+        });
     }
     let sub = Subscription {
         recipient: Recipient {
@@ -148,11 +223,11 @@ pub unsafe extern "win64" fn SHChangeNotifyRegister(
         let id = loop {
             let id = clients.next;
             clients.next = id.wrapping_add(1).max(1);
-            if !clients.entries.contains_key(&id) {
+            if !clients.contains(id) {
                 break id;
             }
         };
-        clients.entries.insert(id, sub);
+        clients.queue(id, Some(sub));
         id
     };
     // Destruction can have run between the first lookup and the insertion.
@@ -184,7 +259,12 @@ pub(super) unsafe extern "win64" fn nt_register(
 }
 
 pub unsafe extern "win64" fn SHChangeNotifyDeregister(id: u32) -> BOOL {
-    CLIENTS.lock().unwrap().entries.remove(&id).is_some() as BOOL
+    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !clients.contains(id) {
+        return FALSE;
+    }
+    clients.queue(id, None);
+    TRUE
 }
 
 // Both inputs have already passed the PIDL parser. Compare each component
@@ -204,6 +284,42 @@ fn matches_path(mut watched: &[u8], mut changed: &[u8], recursive: bool) -> bool
     recursive || size(changed) == 0 || size(&changed[size(changed)..]) == 0
 }
 
+// Microsoft US 6,766,399, Fig. 2, describes temporarily suspending
+// notification handles for a monitored volume and optionally its children.
+// Operate only on currently registered process-local PIDL watches. Never
+// keep the caller's pointer or acquire or release a host filesystem lock.
+pub unsafe extern "win64" fn SHChangeNotifySuspendResume(
+    suspend: BOOL,
+    pidl: *const u8,
+    recursive: BOOL,
+    reserved: DWORD,
+) -> BOOL {
+    if reserved != 0 {
+        return fail(err::ERROR_INVALID_PARAMETER) as BOOL;
+    }
+    let Some(target) = read_pidl_bytes(pidl) else {
+        return fail(err::ERROR_INVALID_PARAMETER) as BOOL;
+    };
+    let mut clients = active();
+    let mut matched = false;
+    for entry in clients.entries.values_mut() {
+        for watch in &mut entry.watches {
+            let root = watch.root.as_deref().unwrap_or(&[0, 0]);
+            if matches_path(&target, root, true)
+                && (recursive != FALSE || matches_path(root, &target, true))
+            {
+                watch.suspended = suspend != FALSE;
+                matched = true;
+            }
+        }
+    }
+    if matched {
+        TRUE
+    } else {
+        fail(err::ERROR_NOT_FOUND) as BOOL
+    }
+}
+
 type Items = [Vec<u8>; 2];
 
 impl Subscription {
@@ -220,12 +336,15 @@ impl Subscription {
         if matches!(kind, ASSOC_CHANGED | UPDATE_IMAGE) {
             return true;
         }
-        self.watches.iter().any(|watch| match &watch.root {
-            None => true,
-            Some(root) => items
-                .iter()
-                .any(|item| !item.is_empty() && matches_path(root, item, watch.recursive)),
-        })
+        self.watches
+            .iter()
+            .filter(|watch| !watch.suspended)
+            .any(|watch| match &watch.root {
+                None => true,
+                Some(root) => items
+                    .iter()
+                    .any(|item| !item.is_empty() && matches_path(root, item, watch.recursive)),
+            })
     }
 }
 
@@ -413,7 +532,7 @@ pub unsafe extern "win64" fn SHChangeNotification_Unlock(lock: HANDLE) -> BOOL {
 // SHFileOperation and SHCreateDirectory should publish the same changes
 // as an explicit client call. Keep unmapped host paths out of PIDLs.
 fn file_change(event: i32, from: &std::path::Path, to: Option<&std::path::Path>) {
-    if CLIENTS.lock().unwrap().entries.is_empty() {
+    if active().entries.is_empty() {
         return;
     }
     let Some(from) = crate::path::to_win(from) else {
@@ -471,9 +590,7 @@ pub unsafe extern "win64" fn SHChangeNotify(
     // dispatch. The recipient can itself unregister, destroy a window, or
     // send another notification. SendMessage retains the payload through
     // the callback even for callers omitting SHCNF_FLUSH.
-    let recipients = CLIENTS
-        .lock()
-        .unwrap()
+    let recipients = active()
         .entries
         .values()
         .filter(|s| s.wants(event as u32, &items))
@@ -722,6 +839,48 @@ mod tests {
     }
 
     #[test]
+    fn asynchronous_registration_preserves_order_and_synchronizes_on_disable() {
+        let _guard = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let create: Worker =
+                std::mem::transmute(crate::lookup_ordinal("shlwapi.dll", 278).unwrap());
+            let proc = crate::user32::register_typed_host_wndproc(wndproc);
+            let hwnd = create(proc, -3isize as HWND, 0, 0, 0, 0);
+            assert!(!hwnd.is_null());
+            SHChangeNotifyRegisterThread(-1);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            SHChangeNotifyRegisterThread(0);
+            let entry = [0u64; 2];
+            let register = || SHChangeNotifyRegister(hwnd, 2, 2, OLD, 1, entry.as_ptr().cast());
+            let first = register();
+            assert_ne!(first, 0);
+            assert_eq!(SHChangeNotifyDeregister(first), TRUE);
+            assert_eq!(SHChangeNotifyDeregister(first), FALSE);
+            let second = register();
+            assert_ne!(second, 0);
+            assert_ne!(first, second);
+            assert!(CLIENTS
+                .lock()
+                .unwrap()
+                .pending
+                .iter()
+                .any(|(key, _)| *key == second));
+            SEEN.with(|v| v.borrow_mut().clear());
+            SHChangeNotify(2, 0x1001, b"C:\\one\0".as_ptr().cast(), null());
+            SEEN.with(|v| assert_eq!(v.borrow().len(), 1));
+            assert_eq!(SHChangeNotifyDeregister(second), TRUE);
+            SHChangeNotifyRegisterThread(1);
+            let clients = CLIENTS.lock().unwrap();
+            assert!(clients.pending.is_empty());
+            assert!(!clients.entries.contains_key(&second));
+            drop(clients);
+            assert_ne!(window::DestroyWindow(hwnd), FALSE);
+        }
+    }
+
+    #[test]
     fn delivery_copies_watch_roots_filters_both_rename_paths_and_permits_reentry() {
         let _serial = crate::user32::TEST_SERIAL
             .lock()
@@ -745,10 +904,35 @@ mod tests {
             assert_eq!(SHChangeNotifyRegister(hwnd, 2, 3, OLD, 1, null()), 0);
             let old = SHChangeNotifyRegister(hwnd, 2, 3, OLD, 1, p);
             assert_ne!(old, 0);
+            let drive = super::super::build_pidl_bytes_for_path(r"C:\", true, 0, 0x10).unwrap();
+            assert_eq!(
+                SHChangeNotifySuspendResume(TRUE, root.as_ptr(), FALSE, 1),
+                FALSE
+            );
+            assert_eq!(
+                SHChangeNotifySuspendResume(TRUE, drive.as_ptr(), FALSE, 0),
+                FALSE
+            );
+            assert_eq!(
+                SHChangeNotifySuspendResume(TRUE, drive.as_ptr(), TRUE, 0),
+                TRUE
+            );
+            SHChangeNotify(2, 0x1001, b"C:\\watch\\child\0".as_ptr().cast(), null());
+            SEEN.with(|v| assert!(v.borrow().is_empty()));
+            assert_eq!(
+                SHChangeNotifySuspendResume(FALSE, drive.as_ptr(), TRUE, 0),
+                TRUE
+            );
             entry.add(8).cast::<BOOL>().write_unaligned(TRUE);
             let new = nt_register(hwnd, 2, 3, NEW, 1, p);
             assert_ne!(new, 0);
             assert_ne!(old, new);
+            assert_eq!(SHChangeNotifyUpdateEntryList(0, 0, 0, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(SHChangeNotifyUpdateEntryList(old, 1, 1, u32::MAX), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_PROC_NOT_FOUND);
+            // Both the old and new clients still receive their original
+            // event sets below, including a reentrant deregistration.
             root.fill(0xff);
             REMOVE.with(|id| id.set(new));
             let desc = crate::strings::to_wide_z(r"C:\watch\sub\child");

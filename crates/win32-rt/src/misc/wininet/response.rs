@@ -10,17 +10,25 @@
 
 use super::fail;
 use crate::types::{err, BOOL, LPSTR, LPWSTR, TRUE};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     // Wine distinguishes a thread with no slot from a slot with code zero.
-    // The implemented URL, cache and read paths supply an error code only.
-    // There is no FTP server response text producer in this runtime.
+    // URL, cache and read paths supply an error code only. FTP may also
+    // publish the actual server reply for InternetGetLastResponseInfo.
     static RESPONSE_ERROR: Cell<Option<u32>> = const { Cell::new(None) };
+    static SERVER_RESPONSE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 pub(in crate::misc) fn set_response_error(code: u32) {
+    SERVER_RESPONSE.with(|value| value.replace(None));
     RESPONSE_ERROR.set(Some(code));
+    crate::teb::set_last_error(code);
+}
+
+pub(in crate::misc) fn set_server_response(code: u32, text: String) {
+    RESPONSE_ERROR.set(Some(code));
+    SERVER_RESPONSE.with(|value| value.replace(Some(text)));
     crate::teb::set_last_error(code);
 }
 
@@ -33,6 +41,26 @@ unsafe fn response(error: *mut u32, buffer: *mut u8, size: *mut u32, wide: bool)
         size.write_unaligned(0);
         return TRUE;
     };
+    if let Some(text) = SERVER_RESPONSE.with(|slot| slot.borrow().clone()) {
+        let chars = if wide {
+            text.encode_utf16().count()
+        } else {
+            text.len()
+        };
+        let cap = size.read_unaligned() as usize;
+        if buffer.is_null() || cap <= chars {
+            size.write_unaligned(chars as u32 + 1);
+            return fail(err::ERROR_INSUFFICIENT_BUFFER);
+        }
+        if wide {
+            crate::strings::write_wide_z(buffer.cast(), cap, &text);
+        } else {
+            crate::strings::write_ansi_z(buffer, cap, &text);
+        }
+        error.write_unaligned(code);
+        size.write_unaligned(chars as u32);
+        return TRUE;
+    }
     if buffer.is_null() {
         size.write_unaligned(0);
         return fail(err::ERROR_INSUFFICIENT_BUFFER);

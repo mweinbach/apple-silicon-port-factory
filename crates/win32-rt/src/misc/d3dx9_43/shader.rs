@@ -127,6 +127,9 @@ pub unsafe fn get_shader_size(byte_code: *const u32) -> u32 {
         return 0;
     }
     let first = byte_code.read_unaligned();
+    if first == super::tx::TX_1 {
+        return super::tx::stream_len(byte_code).map_or(0, |n| (n * 4) as u32);
+    }
     if first == FOURCC_DXBC {
         return byte_code.add(6).read_unaligned();
     }
@@ -186,7 +189,11 @@ pub unsafe fn find_shader_comment(
     }
     let ver = byte_code.read_unaligned();
     let prefix = ver >> 16;
-    if prefix != 0xFFFE && prefix != 0xFFFF {
+    if ver == super::tx::TX_1 {
+        if super::tx::stream_len(byte_code).is_err() {
+            return D3DXERR_INVALIDDATA;
+        }
+    } else if prefix != 0xFFFE && prefix != 0xFFFF {
         return D3DERR_INVALIDCALL;
     }
     let is_ps = prefix == 0xFFFF;
@@ -407,7 +414,7 @@ fn parse_dcl_usage(suffix: &str) -> (u32, u32) {
     (0, 0)
 }
 
-fn assemble_d3d9_asm(source: &str) -> Result<Vec<u32>, String> {
+pub(super) fn assemble_d3d9_asm(source: &str) -> Result<Vec<u32>, String> {
     let mut words: Vec<u32> = Vec::new();
     let mut has_version = false;
     let mut is_ps = false;

@@ -65,7 +65,7 @@ fn tcp_state(fd: &OwnedFd) -> Result<u32, u32> {
 
 // Preserve the network-order port and address. Do not copy Darwin's
 // sin_len, family, padding or IPv6 flow label into the NSI key.
-fn address(fd: &OwnedFd, family: i32, peer: bool) -> Result<[u8; 28], u32> {
+fn address(fd: &impl AsRawFd, family: i32, peer: bool) -> Result<[u8; 28], u32> {
     let mut storage = [0u8; size_of::<libc::sockaddr_storage>()];
     let mut len = storage.len() as libc::socklen_t;
     let mut out = [0u8; 28];
@@ -101,6 +101,13 @@ fn address(fd: &OwnedFd, family: i32, peer: bool) -> Result<[u8; 28], u32> {
     Ok(out)
 }
 
+pub(in crate::misc) fn tcp_key(fd: &impl AsRawFd, family: i32) -> Result<NsiTcpConnKey, u32> {
+    Ok(NsiTcpConnKey {
+        local: address(fd, family, false)?,
+        remote: address(fd, family, true)?,
+    })
+}
+
 fn tcp_row(fd: &OwnedFd, family: i32, table: u32) -> Result<Option<TableRow>, u32> {
     let state = tcp_state(fd)?;
     if (table == NSI_TCP_ESTAB_TABLE && state != MIB_TCP_STATE_ESTAB)
@@ -108,10 +115,7 @@ fn tcp_row(fd: &OwnedFd, family: i32, table: u32) -> Result<Option<TableRow>, u3
     {
         return Ok(None);
     }
-    let key = NsiTcpConnKey {
-        local: address(fd, family, false)?,
-        remote: address(fd, family, true)?,
-    };
+    let key = tcp_key(fd, family)?;
     let dynamic = NsiTcpConnDynamic {
         state,
         ..Default::default()

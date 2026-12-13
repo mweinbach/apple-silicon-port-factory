@@ -15,8 +15,11 @@ use crate::kernel32::memory::{guest_io_accessible, read_guest_io_bytes, write_gu
 use crate::types::{err, E_INVALIDARG};
 use std::ffi::c_void;
 
-mod sip;
-pub use sip::CryptSIPCreateIndirectData;
+pub(super) mod sip;
+pub use sip::{
+    CryptSIPCreateIndirectData, CryptSIPPutSignedDataMsg, CryptSIPRemoveSignedDataMsg,
+    CryptSIPVerifyIndirectData,
+};
 
 type Result<T> = std::result::Result<T, u32>;
 const ACCESS_VIOLATION: u32 = crate::ntdll::STATUS_ACCESS_VIOLATION as u32;

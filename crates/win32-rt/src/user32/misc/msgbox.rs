@@ -9,6 +9,9 @@
 
 use super::*;
 
+mod timeout;
+pub use timeout::{MessageBoxTimeoutA, MessageBoxTimeoutW};
+
 const MB_USERICON: u32 = 0x80;
 const MB_TASKMODAL: u32 = 0x2000;
 const MB_HELP: u32 = 0x4000;

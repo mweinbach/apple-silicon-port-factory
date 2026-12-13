@@ -202,6 +202,11 @@ fn injected_contacts_keep_per_window_frames_and_unaligned_history() {
 fn registered_touch_packets_and_pan_have_real_lifetimes() {
     fixture("TouchPacketTest", |h| unsafe {
         assert_eq!(InitializeTouchInjection(1, 3), TRUE);
+        assert_eq!(RegisterTouchHitTestingWindow(h, 1), TRUE);
+        assert_eq!(RegisterTouchHitTestingWindow(h, 3), FALSE);
+        assert_eq!(config::hit_receiver(h as usize), Some(h as usize));
+        assert_eq!(RegisterTouchHitTestingWindow(h, 0), TRUE);
+        assert_eq!(config::hit_receiver(h as usize), None);
         assert_eq!(RegisterTouchWindow(h, 4), FALSE);
         assert_eq!(RegisterTouchWindow(h, 3), TRUE);
         let mut flags = 0;
@@ -283,7 +288,12 @@ fn registered_touch_packets_and_pan_have_real_lifetimes() {
             assert_eq!(GetGestureInfo(hgesture, ptr), TRUE);
             assert_eq!(ptr.add(8).cast::<u32>().read_unaligned(), expected);
             assert_eq!(ptr.add(16).cast::<usize>().read_unaligned(), h as usize);
+            let mut extra = 0x72;
+            assert_eq!(GetGestureExtraArgs(hgesture, 0, std::ptr::null_mut()), TRUE);
+            assert_eq!(GetGestureExtraArgs(hgesture, 1, &mut extra), FALSE);
+            assert_eq!(extra, 0x72);
             assert_eq!(CloseGestureInfoHandle(hgesture), TRUE);
+            assert_eq!(GetGestureExtraArgs(hgesture, 0, std::ptr::null_mut()), FALSE);
             assert_eq!(CloseGestureInfoHandle(hgesture), FALSE);
         }
         assert_eq!((output[0], output[57]), (0xab, 0xab));

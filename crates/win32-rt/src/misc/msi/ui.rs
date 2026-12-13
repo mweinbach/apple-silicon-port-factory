@@ -8,7 +8,9 @@
 use super::*;
 
 const INSTALLMESSAGE_ERROR: u32 = 0x0100_0000;
-const INSTALLLOGMODE_ERROR: u32 = 1 << (INSTALLMESSAGE_ERROR >> 24);
+mod message;
+pub(super) use message::Messages;
+pub use message::MsiProcessMessage;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Handler {
@@ -50,15 +52,15 @@ impl Handler {
         }
     }
 
-    fn wants_error(&self) -> bool {
-        self.address != 0 && self.filter & INSTALLLOGMODE_ERROR != 0
+    fn wants(&self, kind: u32) -> bool {
+        self.address != 0 && self.filter & 1u32.checked_shl(kind >> 24).unwrap_or(0) != 0
     }
 
-    unsafe fn call(self, value: u64) -> bool {
+    unsafe fn call(self, kind: u32, value: u64) -> i32 {
         crate::call_guest8(
             self.address,
             self.context as u64,
-            INSTALLMESSAGE_ERROR as u64,
+            kind as u64,
             value,
             0,
             0,
@@ -66,7 +68,6 @@ impl Handler {
             0,
             0,
         ) as i32
-            != 0
     }
 }
 
@@ -76,8 +77,12 @@ pub(super) fn error_text(inst: &MsiInstall, text: String) -> (Option<i32>, Strin
     let Some(id) = decimal_integer(&text) else {
         return (None, text);
     };
+    (Some(id), lookup(inst, id).unwrap_or(text))
+}
+
+fn lookup(inst: &MsiInstall, id: i32) -> Option<String> {
     let db = inst.db.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = db.tables.get("Error").and_then(|table| {
+    db.tables.get("Error").and_then(|table| {
         let key = table.col_index("Error")?;
         let msg = table.col_index("Message")?;
         table.rows.iter().find_map(|row| {
@@ -89,32 +94,23 @@ pub(super) fn error_text(inst: &MsiInstall, text: String) -> (Option<i32>, Strin
                 _ => None,
             }
         })
-    });
-    (Some(id), entry.unwrap_or(text))
+    })
 }
 
-pub(super) fn show_error(level: u32, code: Option<i32>, message: &str) {
+fn external(kind: u32, message: &str, record: MsiRecord) -> i32 {
     let record_call = {
         let mut state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
         let handler = state.ui_record;
-        if handler.wants_error() {
-            let record = MsiRecord {
-                fields: vec![
-                    FieldVal::Str(message.into()),
-                    code.map_or(FieldVal::Null, FieldVal::Int),
-                ],
-            };
-            Some((handler, state.alloc(MsiObject::Record(record))))
-        } else {
-            None
-        }
+        handler
+            .wants(kind)
+            .then(|| (handler, state.alloc(MsiObject::Record(record))))
     };
     if let Some((handler, handle)) = record_call {
-        let consumed = unsafe { handler.call(u64::from(handle)) };
+        let result = unsafe { handler.call(kind, u64::from(handle)) };
         // The borrowed record expires immediately after the callback.
         unsafe { MsiCloseHandle(handle) };
-        if consumed {
-            return;
+        if result != 0 {
+            return result;
         }
     }
     // A record handler can replace or clear a text handler reentrantly.
@@ -122,18 +118,28 @@ pub(super) fn show_error(level: u32, code: Option<i32>, message: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .ui_text;
-    if handler.wants_error() {
-        let consumed = if handler.wide {
-            let text = to_wide_z(message);
-            unsafe { handler.call(text.as_ptr() as u64) }
-        } else {
-            let mut text = message.as_bytes().to_vec();
-            text.push(0);
-            unsafe { handler.call(text.as_ptr() as u64) }
-        };
-        if consumed {
-            return;
-        }
+    if !handler.wants(kind) {
+        return 0;
+    }
+    if handler.wide {
+        let text = to_wide_z(message);
+        unsafe { handler.call(kind, text.as_ptr() as u64) }
+    } else {
+        let mut text = message.as_bytes().to_vec();
+        text.push(0);
+        unsafe { handler.call(kind, text.as_ptr() as u64) }
+    }
+}
+
+pub(super) fn show_error(level: u32, code: Option<i32>, message: &str) {
+    let record = MsiRecord {
+        fields: vec![
+            FieldVal::Str(message.into()),
+            code.map_or(FieldVal::Null, FieldVal::Int),
+        ],
+    };
+    if external(INSTALLMESSAGE_ERROR, message, record) != 0 {
+        return;
     }
     if level & 7 == INSTALLUILEVEL_NONE {
         return;

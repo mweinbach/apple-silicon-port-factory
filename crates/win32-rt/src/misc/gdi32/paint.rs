@@ -121,6 +121,19 @@ pub unsafe extern "win64" fn GdiGradientFill(
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     };
+    if let Some(rec) = &dc.meta {
+        if vertex_count as usize > MAX_POINTS {
+            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        return rec.gradient(
+            dc,
+            std::slice::from_raw_parts(vertices, vertex_count as usize * 16),
+            std::slice::from_raw_parts(mesh.cast(), count as usize * 4),
+            primitive_count,
+            mode,
+        ) as BOOL;
+    }
     let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
         crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
         return FALSE;
@@ -339,7 +352,10 @@ pub unsafe extern "win64" fn SetPolyFillMode(hdc: usize, mode: i32) -> i32 {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    change_dc_attr(hdc, 0, |dc| std::mem::replace(&mut dc.poly_fill, mode))
+    change_device_attr(hdc, 0, |dc| {
+        if !dc.emf_attr(19, &[mode as u32]) { return 0; }
+        std::mem::replace(&mut dc.poly_fill, mode)
+    })
 }
 
 // Binary ROP2 is a four-bit truth table indexed by the pen and destination bits.
@@ -597,6 +613,18 @@ unsafe fn draw_figures(
 ) -> BOOL {
     let mut m = objs().lock().unwrap();
     if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
+        if let Some(rec) = &dc.meta {
+            let Some(last) = figures.last().and_then(|p| p.last()).copied() else {
+                return FALSE;
+            };
+            let ok = rec.figures(dc, &figures, closed, from_current, false);
+            if ok == FALSE || !dc.recording() {
+                if ok != FALSE && update {
+                    dc.current_pos = last;
+                }
+                return ok;
+            }
+        }
         if dc.recording() {
             return dc.path_figures(&figures, closed, from_current, false);
         }
@@ -728,13 +756,23 @@ unsafe fn bezier(hdc: usize, points: *const POINT, count: u32, from_current: boo
     {
         let mut m = objs().lock().unwrap();
         if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
-            if dc.recording() {
+            let recorder = dc.meta.as_ref().filter(|rec| rec.kind != 4);
+            if dc.recording() || recorder.is_some() {
                 let mut control = Vec::new();
                 if control.try_reserve_exact(n).is_err() {
                     return FALSE;
                 }
                 for i in 0..n {
                     control.push(points.add(i).read_unaligned());
+                }
+                if let Some(rec) = recorder {
+                    let ok = rec.figures(dc, std::slice::from_ref(&control), false, from_current, true);
+                    if ok == FALSE || !dc.recording() {
+                        if ok != FALSE {
+                            dc.current_pos = control[n - 1];
+                        }
+                        return ok;
+                    }
                 }
                 return dc.path_figures(&[control], false, from_current, true);
             }

@@ -440,5 +440,90 @@ pub unsafe extern "win64" fn SetupDiDestroyClassImageList(data: *mut u8) -> BOOL
     setup_result(CR_SUCCESS)
 }
 
+// Win64 passes the by-value RECT indirectly, through the second argument.
+// The HICON is retained across GDI calls without holding the image cache lock.
+unsafe fn draw_mini(
+    cache: &MiniCache,
+    dc: usize,
+    rect: *const u8,
+    index: i32,
+    flags: u32,
+) -> Result<i32, u32> {
+    const DMI_MASK: u32 = 1;
+    const DMI_BKCOLOR: u32 = 2;
+    const DMI_USERECT: u32 = 4;
+    if !accessible(rect as usize, 16, false) || index < 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    if flags & 0xfff8 != 0 {
+        return Err(ERROR_INVALID_FLAGS);
+    }
+    let [left, top, right, bottom] = rect.cast::<[i32; 4]>().read_unaligned();
+    let width = right
+        .checked_sub(left)
+        .filter(|n| *n > 0)
+        .ok_or(ERROR_INVALID_PARAMETER)?;
+    let height = bottom
+        .checked_sub(top)
+        .filter(|n| *n > 0)
+        .ok_or(ERROR_INVALID_PARAMETER)?;
+    let (w, h, y) = if flags & DMI_USERECT != 0 {
+        (width, height, top)
+    } else {
+        let (w, h) = size(true);
+        (
+            w,
+            h,
+            top.checked_add((height - h) / 2)
+                .ok_or(ERROR_INVALID_PARAMETER)?,
+        )
+    };
+    if w <= 0 || h <= 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let known = cache
+        .0
+        .lock()
+        .unwrap()
+        .values()
+        .find(|entry| entry.index == index)
+        .map(|entry| Arc::clone(&entry.icon));
+    let icon = known
+        .or_else(|| {
+            CLASSES
+                .into_iter()
+                .chain([UNKNOWN])
+                .filter(|c| predefined(*c) == Some(index))
+                .find_map(|c| registered_mini(c).map(|(_, icon)| icon))
+        })
+        .ok_or(ERROR_NO_DEVICE_ICON)?;
+    let color = if flags & DMI_BKCOLOR != 0 {
+        (flags >> 16) as i32
+    } else {
+        5
+    };
+    let brush = crate::user32::misc::GetSysColorBrush(color);
+    if brush == 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let mode = if flags & DMI_MASK != 0 { 1 } else { 3 };
+    if cursor::DrawIconEx(dc, left, y, icon.0, w, h, 0, brush, mode) == FALSE {
+        return Err(crate::teb::last_error().max(1));
+    }
+    Ok(w)
+}
+
+pub unsafe extern "win64" fn SetupDiDrawMiniIcon(
+    dc: usize,
+    rect: *const u8,
+    index: i32,
+    flags: u32,
+) -> i32 {
+    draw_mini(mini_cache(), dc, rect, index, flags).unwrap_or_else(|e| {
+        set_err(e);
+        0
+    })
+}
+
 #[cfg(test)]
 mod tests;

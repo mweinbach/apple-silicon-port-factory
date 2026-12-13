@@ -71,7 +71,22 @@ int main(void) {
     w = GetDesktopWindow();
     CHECK(w && !D3DKMTCheckOcclusion(&w) && !NtGdiDdDDICheckOcclusion(&w));
     FromDisplay display = {L"\\\\.\\DISPLAY1", 0, {0}, 0};
-    CHECK(!D3DKMTOpenAdapterFromGdiDisplayName(&display));
+    LONG status = D3DKMTOpenAdapterFromGdiDisplayName(&display);
+    if (status == (LONG)0xc0000001) {
+        // A headless process can have display metrics without a Metal
+        // adapter. Cross-check enumeration and reject all output writes.
+        BIND(nt, LONG, NtGdiDdDDIEnumAdapters2, void *);
+        UINT record[5] = {0xfeed, 1, 2, 3, 4};
+        struct { UINT count; void *out; } list = {1, record};
+        CHECK(!NtGdiDdDDIEnumAdapters2(&list) && !list.count);
+        CHECK(record[0] == 0xfeed && record[4] == 4);
+        CHECK(!display.handle && !display.luid.LowPart && !display.luid.HighPart && !display.source);
+        CHECK(D3DKMTCloseAdapter(&display.handle) == (LONG)0xc000000d);
+        puts("win32u_clients ok, no DXGI adapter");
+        puts("PASS win32u_clients");
+        return 0;
+    }
+    CHECK(!status);
     UINT query[2] = {display.handle, display.source};
     CHECK(!D3DKMTCheckVidPnExclusiveOwnership(query));
     CHECK(!NtGdiDdDDICheckVidPnExclusiveOwnership(query));

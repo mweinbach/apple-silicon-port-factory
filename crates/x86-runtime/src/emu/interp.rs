@@ -335,7 +335,7 @@ pub unsafe fn emu_run_full(
     xmm_args: [u128; 4],
     stack_args: [u64; 8],
 ) -> (u64, u128) {
-    emu_run_region(entry_ip, args, xmm_args, stack_args, 0, true)
+    emu_run_region(entry_ip, args, xmm_args, stack_args, 0, true, None)
 }
 
 /// [`emu_run_full`] whose guest starts with `rax = rax_in`: a native (lifted) caller's rax at
@@ -357,7 +357,7 @@ pub unsafe fn emu_run_full_rax(
     stack_args: [u64; 8],
     rax_in: u64,
 ) -> (u64, u128) {
-    emu_run_region(entry_ip, args, xmm_args, stack_args, rax_in, false)
+    emu_run_region(entry_ip, args, xmm_args, stack_args, rax_in, false, None)
 }
 
 /// Maximum fast ops executed in one [`interp_burst`] invocation before returning to
@@ -845,6 +845,41 @@ unsafe fn interp_burst(
 }
 
 /// One emulator run (see [`emu_run_full_rax`]); `eh_opaque` = its EH record's opacity.
+struct ThreadEntry<'a> {
+    context: &'a win32_rt::unwind::Context,
+    allocation: u64,
+    limit: u64,
+    base: u64,
+}
+
+/// Start a fresh guest thread at its supplied x64 instruction pointer. Unlike
+/// a Win64 function call there is no new return address or argument window.
+///
+/// # Safety
+/// The loader must validate that RIP belongs to a live guest image and the
+/// caller must keep the committed stack range valid until the thread exits.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn emu_run_thread(
+    context: &win32_rt::unwind::Context, allocation: u64, limit: u64, base: u64,
+) -> u64 {
+    let entry = ThreadEntry { context, allocation, limit, base };
+    emu_run_region(context.rip, [0; 8], [0; 4], [0; 8], 0, true, Some(entry)).0
+}
+
+// DLL attach/detach and nested guest callbacks can also use TLS_EMU. Keep
+// the guest-provided stack active only for the initial emulation region.
+struct RestoreThreadStack(u64, u64);
+impl Drop for RestoreThreadStack {
+    fn drop(&mut self) {
+        TLS_EMU.with(|cell| unsafe {
+            let state = (*cell.get()).as_mut().expect("thread emulator");
+            state.stack_min = self.0;
+            state.stack_top = self.1;
+            crate::lstack::note_guest_stack(crate::callctx::ctx(), self.0 + GUEST_FLOOR_MARGIN, self.1);
+        });
+    }
+}
+
 #[inline(never)]
 unsafe fn emu_run_region(
     entry_ip: u64,
@@ -853,6 +888,7 @@ unsafe fn emu_run_region(
     stack_args: [u64; 8],
     rax_in: u64,
     eh_opaque: bool,
+    initial: Option<ThreadEntry<'_>>,
 ) -> (u64, u128) {
     if entry_ip == 0 {
         // A host/lifted call through a null pointer (`call_va*(0)`): the loop below does not
@@ -862,6 +898,7 @@ unsafe fn emu_run_region(
     // Lifted bytes live below the innermost guest -> host transition (`crate::lstack` "Stack
     // account"): the region starts that much lower, where a native callee would sit.
     let lifted = crate::lstack::lifted_depth(crate::callctx::ctx()) as u64;
+    let mut _restore_stack = None;
     let (sp_ptr, saved_sp, sp_top, stack_lo, stack_floor, stack_hi, blocks_ptr, jit_ptr, overflow) = TLS_EMU.with(|cell| {
         let opt = &mut *cell.get();
         let state = opt.get_or_insert_with(ThreadEmuState::new);
@@ -869,6 +906,20 @@ unsafe fn emu_run_region(
             state.sp = state.stack_top;
         }
         let saved = state.sp;
+        if let Some(entry) = &initial {
+            _restore_stack = Some(RestoreThreadStack(state.stack_min, state.stack_top));
+            state.stack_min = entry.limit;
+            state.stack_top = entry.base;
+            crate::lstack::note_guest_stack(
+                crate::callctx::ctx(), entry.limit + GUEST_FLOOR_MARGIN, entry.base,
+            );
+            let top = entry.context.gpr[4];
+            state.sp = (top - 256) & !15;
+            return (
+                &mut state.sp as *mut u64, saved, top, entry.allocation, entry.limit, entry.base,
+                &mut state.blocks as *mut BlockCache, &mut state.jit as *mut jit::JitCache, false,
+            );
+        }
         let start = saved.saturating_sub(lifted);
         let overflow = lifted != 0 && start < state.stack_min + GUEST_FLOOR_MARGIN;
         // Win64 ABI: at function entry (right after CALL pushes 8-byte return address),
@@ -905,7 +956,7 @@ unsafe fn emu_run_region(
             let old_base = rd::<u64>(teb + 0x08);
             let old_limit = rd::<u64>(teb + 0x10);
             let host_sp = &overflow as *const bool as u64;
-            if old_limit <= host_sp && host_sp <= old_base {
+            if initial.is_some() || (old_limit <= host_sp && host_sp <= old_base) {
                 let old_dealloc = rd::<u64>(teb + 0x1478);
                 wr::<u64>(teb + 0x08, stack_hi);
                 wr::<u64>(teb + 0x10, stack_floor);
@@ -919,27 +970,29 @@ unsafe fn emu_run_region(
         }
     };
     let _sp_guard = SpGuard { sp_ptr, saved_sp, saved_teb_stack };
-    let (caller_rsp, rsp_limit) = take_incoming_rsp();
+    if initial.is_none() {
+        let (caller_rsp, rsp_limit) = take_incoming_rsp();
 
-    wr::<u64>(sp_top as usize, RET_SENTINEL);
-    wr::<u64>((sp_top + 0x08) as usize, 0);
-    wr::<u64>((sp_top + 0x10) as usize, 0);
-    wr::<u64>((sp_top + 0x18) as usize, 0);
-    wr::<u64>((sp_top + 0x20) as usize, 0);
-    wr::<u64>((sp_top + 0x28) as usize, args[4]);
-    wr::<u64>((sp_top + 0x30) as usize, args[5]);
-    wr::<u64>((sp_top + 0x38) as usize, args[6]);
-    wr::<u64>((sp_top + 0x40) as usize, args[7]);
-    for i in 0..8 {
-        wr::<u64>((sp_top + 0x48 + (i as u64) * 8) as usize, stack_args[i]);
-    }
-    // Only populate high stack args [sp_top+0x88..sp_top+0x108) when forwarding from a guest/lifted
-    // caller frame (`caller_rsp != 0`); direct `emu_run*` callers pass at most 16 args.
-    if caller_rsp != 0 {
-        for i in 0..16 {
-            let addr = caller_rsp.wrapping_add(0x80 + (i as u64) * 8);
-            let v = if addr.wrapping_add(8) <= rsp_limit { rd::<u64>(addr as usize) } else { 0 };
-            wr::<u64>((sp_top + 0x88 + (i as u64) * 8) as usize, v);
+        wr::<u64>(sp_top as usize, RET_SENTINEL);
+        wr::<u64>((sp_top + 0x08) as usize, 0);
+        wr::<u64>((sp_top + 0x10) as usize, 0);
+        wr::<u64>((sp_top + 0x18) as usize, 0);
+        wr::<u64>((sp_top + 0x20) as usize, 0);
+        wr::<u64>((sp_top + 0x28) as usize, args[4]);
+        wr::<u64>((sp_top + 0x30) as usize, args[5]);
+        wr::<u64>((sp_top + 0x38) as usize, args[6]);
+        wr::<u64>((sp_top + 0x40) as usize, args[7]);
+        for i in 0..8 {
+            wr::<u64>((sp_top + 0x48 + (i as u64) * 8) as usize, stack_args[i]);
+        }
+        // Only populate high stack args [sp_top+0x88..sp_top+0x108) when forwarding from a guest/lifted
+        // caller frame (`caller_rsp != 0`); direct `emu_run*` callers pass at most 16 args.
+        if caller_rsp != 0 {
+            for i in 0..16 {
+                let addr = caller_rsp.wrapping_add(0x80 + (i as u64) * 8);
+                let v = if addr.wrapping_add(8) <= rsp_limit { rd::<u64>(addr as usize) } else { 0 };
+                wr::<u64>((sp_top + 0x88 + (i as u64) * 8) as usize, v);
+            }
         }
     }
 
@@ -975,6 +1028,9 @@ unsafe fn emu_run_region(
     cpu.xmm[1] = xmm_args[1];
     cpu.xmm[2] = xmm_args[2];
     cpu.xmm[3] = xmm_args[3];
+    if let Some(entry) = initial {
+        apply_resumed_context(&mut cpu, entry.context);
+    }
     let _cur_cpu = CurCpuGuard(CUR_CPU.with(|c| c.replace(&cpu as *const Cpu)));
     let mut eh_rec = eh::EmuEntry::new(&cpu as *const Cpu, entry_ip, eh_opaque);
     let _eh_rec = eh_rec.push();

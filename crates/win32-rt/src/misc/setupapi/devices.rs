@@ -1,4 +1,4 @@
-//! Local HDEVINFO sets backed only by the runtime HID and display inventory.
+//! HDEVINFO sets for HID, display and guest-created root-enumerated records.
 //! Adapted from Wine 12.0-rc2 dlls/setupapi/devinst.c and include/setupapi.h.
 //! Copyright (C) 2000 Andreas Mohr for CodeWeavers. LGPL-2.1-or-later.
 
@@ -6,6 +6,9 @@ use super::cfgmgr::{accessible, copy_units, Unit};
 use super::install::InstallParams;
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod managed;
+pub use managed::*;
 
 const ERROR_NO_ASSOCIATED_CLASS: u32 = 0xe000_0200;
 const ERROR_CLASS_MISMATCH: u32 = 0xe000_0201;
@@ -54,13 +57,22 @@ impl InterfaceDefaults {
     }
 
     fn flags(&self, entry: &DevEntry) -> u32 {
+        if let DevEntry::Guest(node, Some(link)) = entry {
+            return if node.removed() || link.removed() {
+                SPINT_REMOVED
+            } else if entry.interface_active() {
+                SPINT_ACTIVE
+            } else {
+                0
+            };
+        }
         if !entry.interface_active() {
             return SPINT_REMOVED;
         }
         let published = match entry {
             DevEntry::Hid { .. } => self.hid.as_deref(),
             DevEntry::Display(_) => self.display.as_deref(),
-            DevEntry::Root => None,
+            DevEntry::Root | DevEntry::Guest(..) => None,
         };
         if published
             .zip(entry.interface_path())
@@ -76,7 +88,7 @@ impl InterfaceDefaults {
 struct Record {
     entry: DevEntry,
     device: usize,
-    interface: Option<usize>,
+    interfaces: Vec<Attached>,
     install: InstallParams,
 }
 
@@ -94,13 +106,22 @@ impl Record {
         out.add(24).cast::<usize>().write_unaligned(self.device);
         Ok(())
     }
+}
 
+// An interface token identifies one symbolic link, not just the devnode.
+// Deleting this set element leaves other classes on the same node intact.
+struct Attached {
+    entry: DevEntry,
+    cookie: usize,
+}
+
+impl Attached {
     unsafe fn write_interface(
         &self,
         out: *mut u8,
         defaults: &InterfaceDefaults,
     ) -> Result<(), u32> {
-        let cookie = self.interface.ok_or(ERROR_NO_SUCH_DEVICE_INTERFACE)?;
+        let cookie = self.cookie;
         check_output(out)?;
         out.add(4).cast::<[u8; 16]>().write_unaligned(
             *self
@@ -143,25 +164,38 @@ impl DevSet {
     // the same physical device returns with its previous symbolic link. Keep
     // the historical devnode, but never let its old interface token resolve
     // to the new endpoint or mask the active one during enumeration.
-    fn attach(&mut self, index: usize) {
+    fn attach(&mut self, index: usize, entry: DevEntry) -> usize {
         let (before, tail) = self.devices.split_at_mut(index);
         let (record, after) = tail.split_first_mut().unwrap();
-        if record.entry.interface_active() {
-            if let Some(path) = record.entry.interface_path() {
+        if entry.interface_active() {
+            if let Some(path) = entry.interface_path() {
                 for old in before.iter_mut().chain(after) {
-                    if old.interface.is_some()
-                        && !old.entry.interface_active()
-                        && old
-                            .entry
-                            .interface_path()
-                            .is_some_and(|s| s.eq_ignore_ascii_case(path))
-                    {
-                        old.interface = None;
-                    }
+                    old.interfaces.retain(|link| {
+                        link.entry.interface_active()
+                            || !link
+                                .entry
+                                .interface_path()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(path))
+                    });
                 }
             }
         }
-        record.interface.get_or_insert_with(new_cookie);
+        if let Some(i) = record
+            .interfaces
+            .iter()
+            .position(|link| match (&link.entry, &entry) {
+                (DevEntry::Guest(_, Some(a)), DevEntry::Guest(_, Some(b))) => Arc::ptr_eq(a, b),
+                _ => link.entry.interface_path() == entry.interface_path(),
+            })
+        {
+            return i;
+        }
+        let i = record.interfaces.len();
+        record.interfaces.push(Attached {
+            entry,
+            cookie: new_cookie(),
+        });
+        i
     }
 
     fn insert(&mut self, entry: DevEntry, interface: bool, parent: HWND) -> usize {
@@ -174,9 +208,12 @@ impl DevSet {
             None => {
                 let index = self.devices.len();
                 self.devices.push(Record {
-                    entry,
+                    entry: match &entry {
+                        DevEntry::Guest(node, _) => DevEntry::Guest(node.clone(), None),
+                        _ => entry.clone(),
+                    },
                     device: new_cookie(),
-                    interface: None,
+                    interfaces: Vec::new(),
                     install: InstallParams::new(if parent.is_null() {
                         self.install.parent
                     } else {
@@ -186,13 +223,32 @@ impl DevSet {
                 index
             }
         };
-        if interface {
-            self.attach(index);
+        if interface && entry.interface_guid().is_some() {
+            self.attach(index, entry);
         }
         index
     }
 
     unsafe fn index(&self, data: *const u8, interface: bool) -> Result<usize, u32> {
+        let index = self.raw_index(data, interface)?;
+        if matches!(&self.devices[index].entry, DevEntry::Guest(node, _) if node.removed()) {
+            return Err(ERROR_NO_SUCH_DEVINST);
+        }
+        Ok(index)
+    }
+
+    unsafe fn attached(&self, data: *const u8) -> Result<(usize, usize), u32> {
+        let index = self.index(data, true)?;
+        let cookie = data.add(24).cast::<usize>().read_unaligned();
+        let link = self.devices[index]
+            .interfaces
+            .iter()
+            .position(|e| e.cookie == cookie)
+            .ok_or(ERROR_NO_SUCH_DEVICE_INTERFACE)?;
+        Ok((index, link))
+    }
+
+    unsafe fn raw_index(&self, data: *const u8, interface: bool) -> Result<usize, u32> {
         if !accessible(data as usize, DATA_SIZE as usize, false)
             || data.cast::<u32>().read_unaligned() != DATA_SIZE
         {
@@ -203,7 +259,7 @@ impl DevSet {
             .iter()
             .position(|record| {
                 if interface {
-                    record.interface == Some(cookie)
+                    record.interfaces.iter().any(|link| link.cookie == cookie)
                 } else {
                     record.device == cookie
                 }
@@ -225,7 +281,16 @@ fn access<R>(set: HANDLE, f: impl FnOnce(&mut DevSet) -> Result<R, u32>) -> Resu
 
 pub(super) unsafe fn entry(set: HANDLE, data: *const u8, interface: bool) -> Result<DevEntry, u32> {
     access(set, |list| {
-        Ok(list.devices[list.index(data, interface)?].entry.clone())
+        if interface {
+            let (index, link) = list.attached(data)?;
+            let entry = &list.devices[index].interfaces[link].entry;
+            if matches!(entry, DevEntry::Guest(_, Some(endpoint)) if endpoint.removed()) {
+                return Err(ERROR_NO_SUCH_DEVICE_INTERFACE);
+            }
+            Ok(entry.clone())
+        } else {
+            Ok(list.devices[list.index(data, false)?].entry.clone())
+        }
     })
 }
 
@@ -353,7 +418,11 @@ pub unsafe extern "win64" fn SetupDiCreateDeviceInfoListExW(
 
 pub unsafe extern "win64" fn SetupDiDestroyDeviceInfoList(set: HANDLE) -> BOOL {
     let removed = sets().lock().unwrap().remove(&(set as usize));
-    finish(removed.map(|_| ()).ok_or(ERROR_INVALID_HANDLE))
+    finish(removed.ok_or(ERROR_INVALID_HANDLE).map(|list| {
+        for record in list.devices {
+            managed::discard_provisional(set, &record.entry);
+        }
+    }))
 }
 
 pub unsafe extern "win64" fn SetupDiGetDeviceInfoListClass(set: HANDLE, out: *mut u8) -> BOOL {
@@ -419,7 +488,7 @@ unsafe fn get_class_devs<T: Unit>(
     {
         return Err(ERROR_INVALID_FLAGS);
     }
-    // The inventory contains only present devices in the active configuration.
+    // Only the root-enumerated provider can supply phantom records.
     let guid = if all { None } else { optional_class(class)? };
     let setup_class = if interfaces { None } else { guid };
     let filter = optional_input(enumerator)?.map(|s| s.to_ascii_uppercase());
@@ -451,7 +520,7 @@ unsafe fn get_class_devs<T: Unit>(
     };
     let defaults =
         (interfaces && flags & DIGCF_DEFAULT != 0).then(|| InterfaceDefaults::read(guid));
-    let snapshot = cfgmgr::snapshot(
+    let mut snapshot = cfgmgr::snapshot(
         defaults.as_ref().is_none_or(|d| d.hid.is_some())
             && matches("HID", GUID_HIDCLASS, GUID_DEVINTERFACE_HID),
         defaults.as_ref().is_none_or(|d| d.display.is_some())
@@ -461,6 +530,23 @@ unsafe fn get_class_devs<T: Unit>(
                 GUID_DEVINTERFACE_DISPLAY_ADAPTER,
             ),
     );
+    if bus.is_none_or(|b| matches!(b, "ROOT" | "SWD")) {
+        snapshot.extend(
+            cfgmgr::local::entries(interfaces, flags & DIGCF_PRESENT == 0)
+                .into_iter()
+                .filter(|dev| {
+                    bus.is_none_or(|b| dev.instance_id().split('\\').next()==Some(b))
+                        && restriction.is_none_or(|g| g == *dev.class_guid())
+                        && guid.is_none_or(|g| {
+                            if interfaces {
+                                dev.interface_guid() == Some(&g)
+                            } else {
+                                *dev.class_guid() == g
+                            }
+                        })
+                }),
+        );
+    }
     let set = if existing.is_null() {
         create(setup_class, parent)
     } else {
@@ -582,18 +668,16 @@ pub unsafe extern "win64" fn SetupDiEnumDeviceInterfaces(
         } else {
             Some(list.index(data, false)?)
         };
-        let (_, record) = list
+        let link = list
             .devices
             .iter()
             .enumerate()
-            .filter(|(i, record)| {
-                filter.is_none_or(|n| *i == n)
-                    && record.interface.is_some()
-                    && record.entry.interface_guid() == Some(&guid)
-            })
+            .filter(|(i, _)| filter.is_none_or(|n| *i == n))
+            .flat_map(|(_, record)| &record.interfaces)
+            .filter(|link| link.entry.interface_guid() == Some(&guid))
             .nth(index as usize)
             .ok_or(ERROR_NO_MORE_ITEMS)?;
-        record.write_interface(out, &defaults)
+        link.write_interface(out, &defaults)
     }))
 }
 
@@ -626,6 +710,9 @@ unsafe fn open_device<T: Unit>(
         return Err(ERROR_NOT_SUPPORTED);
     }
     let device = cfgmgr::instance_entry(&id).ok_or(ERROR_NO_SUCH_DEVINST)?;
+    if matches!(&device, DevEntry::Guest(node, _) if !node.present()) {
+        return Err(ERROR_NO_SUCH_DEVINST);
+    }
     access(set, |list| {
         if !list.accepts(&device) {
             return Err(ERROR_CLASS_MISMATCH);
@@ -668,7 +755,8 @@ pub unsafe extern "win64" fn SetupDiOpenDeviceInfoW(
 // The HID and display backends already expose one interface per device.
 // Registering it again attaches that interface to the caller's device-info
 // element and makes its guest registry storage available. We cannot create
-// a new driver, software device or reference-string endpoint here.
+// a new driver or reference-string endpoint on those physical backends.
+// Driverless guest records can register inactive links with a reference.
 unsafe fn create_interface<T: Unit + PartialEq>(
     set: HANDLE,
     data: *const u8,
@@ -684,6 +772,12 @@ unsafe fn create_interface<T: Unit + PartialEq>(
     let class = optional_class(class)?.ok_or(ERROR_INVALID_USER_BUFFER)?;
     if flags != 0 {
         return Err(ERROR_INVALID_FLAGS);
+    }
+    if let DevEntry::Guest(node, _) = &entry {
+        let reference = optional_input(reference)?.unwrap_or_default();
+        let endpoint =
+            cfgmgr::local::attach(node, class, &reference).map_err(managed::setup_status)?;
+        return managed::attach_endpoint(set, token, endpoint, out);
     }
     if !entry.interface_active() {
         return Err(ERROR_NO_SUCH_DEVINST);
@@ -712,8 +806,8 @@ unsafe fn create_interface<T: Unit + PartialEq>(
         if !list.devices[index].entry.interface_active() {
             return Err(ERROR_NO_SUCH_DEVINST);
         }
-        list.attach(index);
-        let record = &list.devices[index];
+        let position = list.attach(index, entry);
+        let record = &list.devices[index].interfaces[position];
         // Windows keeps the registration even when the output cbSize is bad.
         if !out.is_null() {
             record.write_interface(out, &defaults)?;
@@ -760,41 +854,44 @@ pub(super) unsafe fn open_interface<T: Unit>(
         InterfaceDefaults::read(None)
     };
     if access(set, |list| {
-        let current = list.devices.iter().position(|r| {
-            r.entry.interface_active()
-                && r.entry
+        for record in &list.devices {
+            if let Some(existing) = record.interfaces.iter().find(|link| {
+                link.entry
                     .interface_path()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(&target))
-        });
-        if let Some(index) = current {
-            // DIODI_NO_ADD still allows re-opening the interface on a
-            // current devnode already present in the requested set.
-            list.attach(index);
-            if !out.is_null() {
-                list.devices[index].write_interface(out, &defaults)?;
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&target))
+                    && defaults.flags(&link.entry) & SPINT_REMOVED == 0
+            }) {
+                if !out.is_null() {
+                    existing.write_interface(out, &defaults)?;
+                }
+                return Ok(true);
             }
-            return Ok(true);
         }
         Ok(false)
     })? {
         return Ok(());
     }
 
-    if flags & DIODI_NO_ADD != 0 {
-        return Err(ERROR_NO_SUCH_DEVICE_INTERFACE);
-    }
     let device = cfgmgr::interface_entry(&target).ok_or(ERROR_NO_SUCH_DEVICE_INTERFACE)?;
     access(set, |list| {
-        if !device.interface_active() {
+        if defaults.flags(&device) & SPINT_REMOVED != 0 {
             return Err(ERROR_NO_SUCH_DEVICE_INTERFACE);
         }
         if !list.accepts(&device) {
             return Err(ERROR_CLASS_MISMATCH);
         }
-        let index = list.insert(device, true, std::ptr::null_mut());
-        let record = &list.devices[index];
+        if flags & DIODI_NO_ADD != 0
+            && !list
+                .devices
+                .iter()
+                .any(|r| r.entry.dev_inst() == device.dev_inst())
+        {
+            return Err(ERROR_NO_SUCH_DEVICE_INTERFACE);
+        }
+        let index = list.insert(device.clone(), false, std::ptr::null_mut());
+        let link = list.attach(index, device);
         if !out.is_null() {
-            record.write_interface(out, &defaults)?;
+            list.devices[index].interfaces[link].write_interface(out, &defaults)?;
         }
         Ok(())
     })
@@ -810,14 +907,15 @@ pub unsafe extern "win64" fn SetupDiOpenDeviceInterfaceW(
 }
 
 pub unsafe extern "win64" fn SetupDiDeleteDeviceInfo(set: HANDLE, data: *const u8) -> BOOL {
-    finish(access(set, |list| {
-        let index = list.index(data, false)?;
+    let removed = access(set, |list| {
+        let index = list.raw_index(data, false)?;
         let removed = list.devices.remove(index);
         if list.selected == Some(removed.device) {
             list.selected = None;
         }
-        Ok(())
-    }))
+        Ok(removed)
+    });
+    finish(removed.map(|record| managed::discard_provisional(set, &record.entry)))
 }
 
 pub unsafe extern "win64" fn SetupDiDeleteDeviceInterfaceData(
@@ -825,8 +923,8 @@ pub unsafe extern "win64" fn SetupDiDeleteDeviceInterfaceData(
     data: *const u8,
 ) -> BOOL {
     finish(access(set, |list| {
-        let index = list.index(data, true)?;
-        list.devices[index].interface = None;
+        let (index, link) = list.attached(data)?;
+        list.devices[index].interfaces.remove(link);
         Ok(())
     }))
 }
@@ -860,7 +958,8 @@ unsafe fn interface_detail<T: Unit>(
     device: *mut u8,
 ) -> BOOL {
     finish(access(set, |list| {
-        let record = &list.devices[list.index(iface, true)?];
+        let (index, link) = list.attached(iface)?;
+        let record = &list.devices[index];
         if (detail.is_null() && size != 0)
             || (!detail.is_null()
                 && (!accessible(detail as usize, 4, false)
@@ -869,7 +968,7 @@ unsafe fn interface_detail<T: Unit>(
             return Err(ERROR_INVALID_USER_BUFFER);
         }
         let mut path = T::encode(
-            record
+            record.interfaces[link]
                 .entry
                 .interface_path()
                 .ok_or(ERROR_NO_SUCH_DEVICE_INTERFACE)?,
@@ -1069,9 +1168,11 @@ mod tests {
         unsafe {
             let out = data.as_mut_ptr().add(1);
             out.cast::<u32>().write_unaligned(32);
-            set.devices[0].write_interface(out, &defaults).unwrap();
+            set.devices[0].interfaces[0]
+                .write_interface(out, &defaults)
+                .unwrap();
             assert_eq!(out.add(20).cast::<u32>().read_unaligned(), 3);
-            set.devices[0]
+            set.devices[0].interfaces[0]
                 .write_interface(out, &InterfaceDefaults::default())
                 .unwrap();
             assert_eq!(out.add(20).cast::<u32>().read_unaligned(), 1);

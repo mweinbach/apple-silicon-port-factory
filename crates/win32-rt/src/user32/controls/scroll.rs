@@ -1007,12 +1007,86 @@ unsafe fn update_focus_caret(hwnd: HWND, entering: bool) {
     }
 }
 
+// Wine include/winuser.h SCROLL_TRACKING_INFO and user_main.c
+// User32DrawScrollBar. The callback receives a snapshot of the drag
+// and a private, mutable copy of the area. It can reenter or unregister.
+#[repr(C)]
+#[derive(Default)]
+struct TrackInfo {
+    window: usize,
+    bar: i32,
+    thumb_offset: i32,
+    position: i32,
+    vertical: BOOL,
+    hit: u32,
+    reserved: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<TrackInfo>() == 32);
+
+unsafe fn hook_draw(
+    hwnd: HWND,
+    dc: usize,
+    bar: i32,
+    mut area: RECT,
+    vertical: bool,
+    info: &ScrollBarInfo,
+) -> bool {
+    let Some(target) = misc::scroll_draw_target() else {
+        return false;
+    };
+    let Some(b) = with_bar(hwnd, bar, false, |b| *b) else {
+        return false;
+    };
+    let mut track = TrackInfo::default();
+    if let Some(t) = b.tracking {
+        track = TrackInfo {
+            window: hwnd as usize,
+            bar,
+            thumb_offset: info.thumb_top,
+            position: t.pos,
+            vertical: vertical as BOOL,
+            hit: t.part as u32,
+            reserved: 0,
+        };
+    }
+    crate::call_guest13(
+        target,
+        [
+            hwnd as u64,
+            dc as u64,
+            bar as u64,
+            track.hit as u64,
+            std::ptr::addr_of_mut!(track) as u64,
+            1, // both arrows
+            1, // interior
+            std::ptr::addr_of_mut!(area) as u64,
+            b.arrows as u64,
+            info.line as u64,
+            info.thumb_top as u64,
+            (info.thumb_bottom - info.thumb_top) as u64,
+            vertical as u64,
+        ],
+    )
+    .is_some()
+}
+
 unsafe fn draw(hwnd: HWND, canvas: paint::Canvas) {
     let h = hwnd as usize;
     let Some(w) = window::get(h) else { return };
     let style = w.data().style;
     let dc = canvas.dc;
     let mut client = canvas.client;
+    if misc::scroll_draw_target().is_some() {
+        if let Some(info) = geometry(hwnd, SB_CTL) {
+            if hook_draw(hwnd, dc, SB_CTL, client, style & SBS_VERT != 0, &info) {
+                if window::exists(h) {
+                    caret::draw(h, dc);
+                }
+                return;
+            }
+        }
+    }
     if style & SBS_SIZEGRIP != 0 {
         misc::DrawFrameControl(dc, &mut client, 3, 8);
         return;
@@ -1058,7 +1132,9 @@ pub(super) unsafe fn draw_nonclient(h: usize, dc: usize, outer: RECT) -> bool {
             r.right.saturating_sub(outer.left),
             r.bottom.saturating_sub(outer.top),
         );
-        if area.intersect(&clip).is_some() {
+        if area.intersect(&clip).is_some()
+            && !hook_draw(h as HWND, dc, bar, area, bar == SB_VERT, &info)
+        {
             ok &= draw_parts(dc, area, clip, bar == SB_VERT, &info, misc::GetSysColorBrush(0));
         }
     }
@@ -1127,7 +1203,133 @@ unsafe fn draw_parts(dc: usize, area: RECT, clip: RECT, vertical: bool, info: &S
     ok
 }
 
-pub(super) unsafe fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+// The guest-facing function takes five additional 32-bit arguments
+// on the stack. Each occupies a full Win64 slot, unlike Darwin ARM64.
+crate::win64_bridge!(fn original_draw(
+    HWND, usize, i32, u32, *const u8, BOOL, BOOL, *const RECT,
+    u32, i32, i32, i32, BOOL,
+) -> ());
+
+pub(in crate::user32) fn original_draw_entry() -> usize {
+    crate::bridge_entry!(original_draw) as usize
+}
+
+/// The original slot returned by Wine's RegisterUserApiHook. Coordinates
+/// are provided by the caller, unlike GetScrollBarInfo's screen coordinates.
+unsafe extern "win64" fn original_draw(
+    hwnd: HWND,
+    dc: usize,
+    bar: i32,
+    hit: u32,
+    tracking: *const u8,
+    arrows: BOOL,
+    interior: BOOL,
+    rect: *const RECT,
+    flags: u32,
+    line: i32,
+    thumb_top: i32,
+    thumb_size: i32,
+    vertical: BOOL,
+) {
+    let Some(w) = window::get(hwnd as usize) else {
+        return;
+    };
+    if !matches!(bar, SB_HORZ | SB_VERT | SB_CTL) || !guest::valid(rect as usize, 16, false) {
+        set_error(e::INVALID_PARAMETER);
+        return;
+    }
+    let area = rect.read_unaligned();
+    let Some(width) = area.right.checked_sub(area.left) else {
+        return;
+    };
+    let Some(height) = area.bottom.checked_sub(area.top) else {
+        return;
+    };
+    let length = if vertical != FALSE { height } else { width };
+    let Some(thumb_bottom) = thumb_top.checked_add(thumb_size) else {
+        return;
+    };
+    if width <= 0
+        || height <= 0
+        || !(0..=length / 2).contains(&line)
+        || thumb_top < 0
+        || thumb_size < 0
+        || thumb_bottom > length
+    {
+        return;
+    }
+    let style = w.data().style;
+    if bar == SB_CTL && style & (SBS_SIZEBOX | SBS_SIZEGRIP) != 0 {
+        misc::FillRect(dc, &area, misc::GetSysColorBrush(15));
+        if style & SBS_SIZEGRIP != 0 {
+            let mut grip = area;
+            grip.left = grip
+                .left
+                .max(grip.right.saturating_sub(GetSystemMetrics(2) + 1));
+            grip.top = grip
+                .top
+                .max(grip.bottom.saturating_sub(GetSystemMetrics(3) + 1));
+            misc::DrawFrameControl(dc, &mut grip, 3, 8);
+        }
+        return;
+    }
+    let mut state = [0; 6];
+    state[TOP_ARROW] = flags & 1;
+    state[BOTTOM_ARROW] = (flags >> 1) & 1;
+    if !tracking.is_null()
+        && guest::valid(tracking as usize, 28, false)
+        && (1..=5).contains(&hit)
+        && input::GetCapture() == hwnd
+        && tracking.add(20).cast::<BOOL>().read_unaligned() == vertical
+        && tracking.add(24).cast::<u32>().read_unaligned() == hit
+    {
+        state[hit as usize] |= 8;
+    }
+    let info = ScrollBarInfo {
+        size: SBI_SIZE,
+        rect: area,
+        line,
+        thumb_top,
+        thumb_bottom,
+        reserved: 0,
+        state,
+    };
+    let vertical = vertical != FALSE;
+    let brush = misc::GetSysColorBrush(0);
+    let segment = |start: i32, end: i32| {
+        if vertical {
+            RECT::new(area.left, area.top + start, area.right, area.top + end)
+        } else {
+            RECT::new(area.left + start, area.top, area.left + end, area.bottom)
+        }
+    };
+    if arrows != FALSE && line != 0 {
+        draw_parts(dc, area, segment(0, line), vertical, &info, brush);
+        draw_parts(
+            dc,
+            area,
+            segment(length - line, length),
+            vertical,
+            &info,
+            brush,
+        );
+    }
+    if interior != FALSE {
+        draw_parts(
+            dc,
+            area,
+            segment(line, length - line),
+            vertical,
+            &info,
+            brush,
+        );
+    }
+    if bar == SB_CTL && input::GetFocus() == hwnd {
+        update_focus_caret(hwnd, false);
+    }
+}
+
+pub(in crate::user32) unsafe fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         wm::CREATE => {
             let Some(w) = window::get(hwnd as usize) else {

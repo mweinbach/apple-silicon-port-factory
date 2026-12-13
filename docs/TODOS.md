@@ -225,12 +225,21 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 - [x] **Check the full Wine x64 DLL set against the compiled registry.** The
       [binding audit](WINE_BINDINGS.md) tracks direct and routed names, validates
       fixed ordinals and lists unresolved declarations with their source lines.
-- [ ] **Close the remaining Wine binding gaps by API family.** Use `wine_gaps` and
-      the [implementation notes](stub-backlog.d/wine12.md) to select callable
-      exports with a verified signature, supported backend and guest test.
-- [ ] **Extend guest coverage for the new DLL tables.** Exercise cross-process sharing,
-      hardware-backed input and service-dependent calls on appropriate host configurations.
-      Keep “export resolved” separate from observed behavior.
+- [x] **Verify the [local Wine 12 follow-up](WINE_BINDINGS.md#local-verification-on-13-december-2026).**
+      The default and opt-in surfaces, native and guest tests, catalog regeneration,
+      PE readback, compatibility checks, iOS links, simulator smoke test and repository audit passed.
+      Physical iOS execution and Windows behavioral parity remain separate work.
+- [x] **Route the 25 remaining public nonstub names.** The 23 NTDLL providers and two
+      CPU WineD3D compute entry points have [documented limits](WINE_BINDINGS.md#newly-routed-operations).
+      The 15 Wine-only names stay behind `wine-extensions`.
+- [ ] **Replace verified Wine exception paths by API family.** 3,986 named and 568 anonymous
+      entries still raise noncontinuable `EXCEPTION_WINE_STUB`. Use `wine_gaps --include-stubs`
+      and the [implementation notes](stub-backlog.d/wine12.md). Require corroborated ABI,
+      backing behavior and guest tests before redirecting an entry.
+- [ ] **Extend guest and behavioral coverage for the routed DLL tables.** Exercise cross-process
+      sharing, hardware-backed input/GPU, service-dependent calls, and Windows-parity edge cases
+      on appropriate host configurations. Keep “export routed” and “exception-backed” separate
+      from partial or observed behavior.
 
 - [x] **Generic native-module host primitive & honest platform guardrails (`crates/port-manifest`, `crates/win32-rt/src/native_module.rs`, `crates/port-loader`, `docs/ANTICHEAT.md`):**
       Documented local EOS/EAC inventory and external blockers in [ANTICHEAT.md](ANTICHEAT.md);

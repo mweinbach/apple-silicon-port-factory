@@ -3,8 +3,8 @@
 
 use super::{Result, E_OUTOFMEMORY};
 use crate::advapi32::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW,
-    RegQueryValueExW, RegSetValueExW,
+    registry_create_inheriting_with_disposition, RegCloseKey, RegDeleteKeyW, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
 use crate::strings::to_wide_z;
 use crate::types::HANDLE;
@@ -58,14 +58,10 @@ impl Key {
     pub(super) unsafe fn create(root: HANDLE, path: &str) -> Result<(Self, bool)> {
         let mut key = null_mut();
         let mut disposition = 0;
-        status(RegCreateKeyExW(
+        status(registry_create_inheriting_with_disposition(
             root,
             to_wide_z(path).as_ptr(),
-            0,
-            null_mut(),
-            0,
             KEY_ACCESS,
-            null_mut(),
             &mut key,
             &mut disposition,
         ))?;

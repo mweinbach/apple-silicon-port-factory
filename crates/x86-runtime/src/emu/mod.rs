@@ -113,6 +113,8 @@ pub use aot_strict::{
     AotFallbackReport, AotFallbackSite, AotStrictMode, FrameJitSnapshot, EXIT_AOT_FALLBACK,
 };
 
+#[cfg(target_arch = "aarch64")]
+pub use interp::emu_run_thread;
 pub use interp::{
     clear_fail_on_unimpl_op_override, emu_run, emu_run_full, emu_run_full_rax, emu_run_with_xmm,
     fail_on_unimpl_op_enabled, parse_env_bool, set_fail_on_unimpl_op, EXIT_UNIMPL_OP,

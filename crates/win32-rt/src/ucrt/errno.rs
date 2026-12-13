@@ -1,6 +1,7 @@
 //! CRT errno (Windows numbering) and strerror.
 
-use std::cell::{Cell, UnsafeCell};
+use crate::msvcrt::ptd::PTD;
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicI32, AtomicPtr};
 
 pub const EPERM: i32 = 1;
@@ -44,16 +45,11 @@ pub const EILSEQ: i32 = 42;
 pub const STRUNCATE: i32 = 80;
 pub const EOVERFLOW: i32 = 132;
 
-thread_local! {
-    static ERRNO: Cell<i32> = const { Cell::new(0) };
-    static DOSERRNO: Cell<u32> = const { Cell::new(0) };
-}
-
 pub fn set(e: i32) {
-    ERRNO.with(|c| c.set(e));
+    PTD.with(|ptd| ptd.errno.set(e));
 }
 pub fn get() -> i32 {
-    ERRNO.with(|c| c.get())
+    PTD.with(|ptd| ptd.errno.get())
 }
 
 /// Map a host (macOS) errno to the Windows CRT value.
@@ -109,10 +105,10 @@ pub fn set_from_host() -> i32 {
 }
 
 pub unsafe extern "win64" fn _errno() -> *mut i32 {
-    ERRNO.with(|c| c.as_ptr())
+    PTD.with(|ptd| ptd.errno.as_ptr())
 }
 pub unsafe extern "win64" fn __doserrno() -> *mut u32 {
-    DOSERRNO.with(|c| c.as_ptr())
+    PTD.with(|ptd| ptd.doserrno.as_ptr())
 }
 pub unsafe extern "win64" fn _get_errno(out: *mut i32) -> i32 {
     if out.is_null() {
@@ -129,11 +125,11 @@ pub unsafe extern "win64" fn _get_doserrno(out: *mut u32) -> i32 {
     if out.is_null() {
         return EINVAL;
     }
-    out.write_unaligned(DOSERRNO.with(|c| c.get()));
+    out.write_unaligned(PTD.with(|ptd| ptd.doserrno.get()));
     0
 }
 pub unsafe extern "win64" fn _set_doserrno(v: u32) -> i32 {
-    DOSERRNO.with(|c| c.set(v));
+    PTD.with(|ptd| ptd.doserrno.set(v));
     0
 }
 
@@ -238,6 +234,7 @@ pub unsafe extern "win64" fn strerror(e: i32) -> *const u8 {
         buf.clear();
         buf.extend_from_slice(message(e).as_bytes());
         buf.push(0);
+        PTD.with(|ptd| ptd.strerror.set(buf.as_mut_ptr()));
         buf.as_ptr()
     })
 }
@@ -271,6 +268,7 @@ pub unsafe extern "win64" fn _strerror(prefix: *const u8) -> *mut u8 {
     NARROW_MESSAGE.with(|cell| {
         let mut buf = cell.borrow_mut();
         *buf = text;
+        PTD.with(|ptd| ptd.strerror.set(buf.as_mut_ptr()));
         buf.as_mut_ptr()
     })
 }
@@ -308,6 +306,7 @@ pub unsafe extern "win64" fn _wcserror(e: i32) -> *const u16 {
         buf.clear();
         buf.extend(message(e).encode_utf16());
         buf.push(0);
+        PTD.with(|ptd| ptd.wcserror.set(buf.as_mut_ptr()));
         buf.as_ptr()
     })
 }
@@ -342,6 +341,7 @@ pub unsafe extern "win64" fn __wcserror(prefix: *const u16) -> *mut u16 {
     WIDE_MESSAGE.with(|cell| {
         let mut buf = cell.borrow_mut();
         *buf = text;
+        PTD.with(|ptd| ptd.wcserror.set(buf.as_mut_ptr()));
         buf.as_mut_ptr()
     })
 }

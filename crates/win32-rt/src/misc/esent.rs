@@ -16,7 +16,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::AtomicU64;
 
 use crate::strings::{
     read_ansi_z, read_wide_z, to_wide_z, write_ansi_bytes_out, write_ansi_z, write_wide_bytes_out,
@@ -24,7 +25,164 @@ use crate::strings::{
 };
 use crate::types::*;
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+use crate::kernel32::memory::inaccessible;
+
+macro_rules! jet_try {
+    ($expr:expr) => {
+        match $expr {
+            Ok(value) => value,
+            Err(code) => return code,
+        }
+    };
+}
+
+fn valid_bytes(ptr: *const c_void, bytes: usize, write: bool) -> bool {
+    bytes == 0 || (!ptr.is_null() && inaccessible(ptr as usize, bytes, write).is_none())
+}
+
+fn valid_array<T>(ptr: *const T, count: usize, write: bool) -> bool {
+    count.checked_mul(size_of::<T>()).is_some_and(|n| valid_bytes(ptr.cast(), n, write))
+}
+
+fn read_object_name(ptr: *const u8, wide: bool, allow_empty: bool) -> Result<String, i32> {
+    if ptr.is_null() {
+        return Err(JET_errInvalidParameter);
+    }
+    let value = crate::kernel32::memory::read_terminated_text(ptr as usize, wide, 65)
+        .map_err(|_| JET_errInvalidName)?;
+    if (value.is_empty() && !allow_empty) || !value.is_ascii() || value.starts_with(' ')
+        || value.chars().any(|ch| ch.is_control() || matches!(ch, '.' | '!' | '[' | ']'))
+    {
+        Err(JET_errInvalidName)
+    } else {
+        Ok(value.split_once(' ').map_or(value.clone(), |(head, _)| head.to_owned()))
+    }
+}
+
+fn object_name(ptr: *const u8, wide: bool) -> Result<String, i32> {
+    read_object_name(ptr, wide, false)
+}
+
+mod columns;
+// @exports JetSetColumns JetRetrieveColumns
+pub use columns::{JetRetrieveColumns, JetSetColumns};
+
+mod index;
+// @exports JetCreateIndex JetCreateIndexA JetCreateIndexW
+// @exports JetCreateIndex2 JetCreateIndex2A JetCreateIndex2W
+// @exports JetCreateIndex3A JetCreateIndex3W JetDeleteIndex
+// @exports JetDeleteIndexA JetDeleteIndexW JetGetCurrentIndex
+// @exports JetGetCurrentIndexA JetGetCurrentIndexW JetSetCurrentIndex
+// @exports JetSetCurrentIndexA JetSetCurrentIndexW JetSetCurrentIndex2
+// @exports JetSetCurrentIndex2A JetSetCurrentIndex2W JetSetCurrentIndex3
+// @exports JetSetCurrentIndex3A JetSetCurrentIndex3W JetSetCurrentIndex4
+// @exports JetSetCurrentIndex4A JetSetCurrentIndex4W JetGetIndexInfo
+// @exports JetGetIndexInfoA JetGetIndexInfoW JetGetTableIndexInfo
+// @exports JetGetTableIndexInfoA JetGetTableIndexInfoW
+pub use index::{
+    JetCreateIndex, JetCreateIndexA, JetCreateIndexW,
+    JetCreateIndex2, JetCreateIndex2A, JetCreateIndex2W,
+    JetCreateIndex3A, JetCreateIndex3W, JetDeleteIndex,
+    JetDeleteIndexA, JetDeleteIndexW, JetGetCurrentIndex,
+    JetGetCurrentIndexA, JetGetCurrentIndexW, JetSetCurrentIndex,
+    JetSetCurrentIndexA, JetSetCurrentIndexW, JetSetCurrentIndex2,
+    JetSetCurrentIndex2A, JetSetCurrentIndex2W, JetSetCurrentIndex3,
+    JetSetCurrentIndex3A, JetSetCurrentIndex3W, JetSetCurrentIndex4,
+    JetSetCurrentIndex4A, JetSetCurrentIndex4W, JetGetIndexInfo,
+    JetGetIndexInfoA, JetGetIndexInfoW, JetGetTableIndexInfo,
+    JetGetTableIndexInfoA, JetGetTableIndexInfoW,
+};
+
+mod navigation;
+// @exports JetSetIndexRange JetRetrieveKey JetGetBookmark
+// @exports JetGetSecondaryIndexBookmark JetGotoBookmark JetGotoSecondaryIndexBookmark
+// @exports JetGetRecordPosition JetGotoPosition JetSetTableSequential
+// @exports JetResetTableSequential JetPrereadKeys
+pub use navigation::{
+    JetSetIndexRange, JetRetrieveKey, JetGetBookmark,
+    JetGetSecondaryIndexBookmark, JetGotoBookmark, JetGotoSecondaryIndexBookmark,
+    JetGetRecordPosition, JetGotoPosition, JetSetTableSequential,
+    JetResetTableSequential, JetPrereadKeys,
+};
+
+mod schema;
+// @exports JetCreateTableColumnIndex JetCreateTableColumnIndexA JetCreateTableColumnIndexW
+// @exports JetCreateTableColumnIndex2 JetCreateTableColumnIndex2A JetCreateTableColumnIndex2W
+// @exports JetCreateTableColumnIndex3A JetCreateTableColumnIndex3W JetRenameTable
+// @exports JetRenameTableA JetRenameTableW JetRenameColumn
+// @exports JetRenameColumnA JetRenameColumnW JetDeleteColumn
+// @exports JetDeleteColumnA JetDeleteColumnW JetDeleteColumn2
+// @exports JetDeleteColumn2A JetDeleteColumn2W JetSetColumnDefaultValue
+// @exports JetSetColumnDefaultValueA JetSetColumnDefaultValueW JetGetObjectInfo
+// @exports JetGetObjectInfoA JetGetObjectInfoW
+pub use schema::{
+    JetCreateTableColumnIndex, JetCreateTableColumnIndexA, JetCreateTableColumnIndexW,
+    JetCreateTableColumnIndex2, JetCreateTableColumnIndex2A, JetCreateTableColumnIndex2W,
+    JetCreateTableColumnIndex3A, JetCreateTableColumnIndex3W, JetRenameTable,
+    JetRenameTableA, JetRenameTableW, JetRenameColumn,
+    JetRenameColumnA, JetRenameColumnW, JetDeleteColumn,
+    JetDeleteColumnA, JetDeleteColumnW, JetDeleteColumn2,
+    JetDeleteColumn2A, JetDeleteColumn2W, JetSetColumnDefaultValue,
+    JetSetColumnDefaultValueA, JetSetColumnDefaultValueW, JetGetObjectInfo,
+    JetGetObjectInfoA, JetGetObjectInfoW,
+};
+
+mod transaction;
+// @exports JetGetSessionInfo JetGetLock JetEscrowUpdate
+pub use transaction::{
+    JetGetSessionInfo, JetGetLock, JetEscrowUpdate,
+};
+
+mod database;
+// @exports JetDetachDatabase2 JetDetachDatabase2A JetDetachDatabase2W
+// @exports JetSetDatabaseSize JetSetDatabaseSizeA JetSetDatabaseSizeW
+// @exports JetGetDatabaseFileInfo JetGetDatabaseFileInfoA JetGetDatabaseFileInfoW
+// @exports JetGetInstanceInfo JetGetInstanceInfoA JetGetInstanceInfoW
+// @exports JetGetMaxDatabaseSize JetSetMaxDatabaseSize JetGrowDatabase
+pub use database::{
+    JetDetachDatabase2, JetDetachDatabase2A, JetDetachDatabase2W,
+    JetSetDatabaseSize, JetSetDatabaseSizeA, JetSetDatabaseSizeW,
+    JetGetDatabaseFileInfo, JetGetDatabaseFileInfoA, JetGetDatabaseFileInfoW,
+    JetGetInstanceInfo, JetGetInstanceInfoA, JetGetInstanceInfoW,
+    JetGetMaxDatabaseSize, JetSetMaxDatabaseSize, JetGrowDatabase,
+};
+
+mod temporary;
+// @exports JetOpenTempTable JetOpenTempTable2 JetOpenTempTable3
+// @exports JetOpenTemporaryTable JetIntersectIndexes
+pub use temporary::{
+    JetOpenTempTable, JetOpenTempTable2, JetOpenTempTable3,
+    JetOpenTemporaryTable, JetIntersectIndexes,
+};
+
+mod enumeration;
+// @exports JetRetrieveTaggedColumnList JetGetRecordSize
+// @exports JetGetRecordSize2
+pub use enumeration::{
+    JetEnumerateColumns, JetRetrieveTaggedColumnList, JetGetRecordSize,
+    JetGetRecordSize2,
+};
+
+mod callbacks;
+// @exports JetRegisterCallback JetUnregisterCallback JetGetLS
+// @exports JetSetLS
+pub use callbacks::{
+    JetRegisterCallback, JetUnregisterCallback, JetGetLS,
+    JetSetLS,
+};
+
+// Win64 assigns a slot each to cbDataMost and grbit. Darwin would
+// otherwise pack these two DWORDs into the same stack slot.
+crate::win64_bridge!(fn JetEnumerateColumns(
+    usize, usize, u32, *const c_void, *mut u32, *mut *mut c_void,
+    usize, usize, u32, u32
+) -> i32);
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "JetEnumerateColumns",
+        ptr: crate::Ptr(crate::bridge_entry!(JetEnumerateColumns)),
+    },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 // ---------------------------------------------------------------------------
@@ -43,6 +201,16 @@ pub const JET_instanceNil: JET_INSTANCE = usize::MAX;
 pub const JET_sesidNil: JET_SESID = usize::MAX;
 pub const JET_dbidNil: JET_DBID = u32::MAX;
 pub const JET_tableidNil: JET_TABLEID = usize::MAX;
+
+const COLUMN_FIXED: u32 = 1;
+const COLUMN_NOT_NULL: u32 = 4;
+const COLUMN_VERSION: u32 = 8;
+const COLUMN_AUTOINCREMENT: u32 = 0x10;
+const COLUMN_MULTI: u32 = 0x400;
+const COLUMN_ESCROW: u32 = 0x800;
+const JET_errOutOfMemory: i32 = -1011;
+const JET_errNullInvalid: i32 = -1504;
+const JET_errInvalidColumnType: i32 = -1511;
 
 pub const JET_errSuccess: JET_ERR = 0;
 pub const JET_wrnBufferTruncated: JET_ERR = 1006;
@@ -142,21 +310,43 @@ struct JetColumn {
     default_val: Option<Vec<u8>>,
 }
 
+type JetRow = BTreeMap<JET_COLUMNID, Vec<Vec<u8>>>;
+
 #[derive(Clone)]
 struct JetTable {
     name: String,
     next_col_id: JET_COLUMNID,
     columns: Vec<JetColumn>,
-    records: Vec<BTreeMap<JET_COLUMNID, Vec<u8>>>,
+    identity: usize,
+    records: BTreeMap<u32, JetRow>,
+    next_row_id: u32,
+    auto_increment: Arc<AtomicU64>,
+    next_index: u32,
+    indexes: Vec<index::Index>,
+    revision: u64,
 }
 
 impl JetTable {
-    fn new(name: String) -> Self {
+    fn column(&self, id: JET_COLUMNID) -> Result<&JetColumn, JET_ERR> {
+        self.columns.iter().find(|col| col.def.columnid == id).ok_or(JET_errColumnNotFound)
+    }
+
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn new(name: String, identity: usize) -> Self {
         Self {
             name,
             next_col_id: 1,
             columns: Vec::new(),
-            records: Vec::new(),
+            identity,
+            records: BTreeMap::new(),
+            next_row_id: 1,
+            auto_increment: Arc::new(AtomicU64::new(1)),
+            next_index: 1,
+            indexes: Vec::new(),
+            revision: 0,
         }
     }
 }
@@ -164,6 +354,9 @@ impl JetTable {
 #[derive(Clone)]
 struct JetDatabase {
     path: String,
+    attached: bool,
+    read_only: bool,
+    space: database::Space,
     tables: HashMap<String, JetTable>, // lowercased name -> table
 }
 
@@ -174,12 +367,15 @@ struct JetInstance {
     initialized: bool,
     params_num: HashMap<u32, usize>,
     params_str: HashMap<u32, String>,
-    databases: HashMap<String, JetDatabase>, // uppercased path -> db
+    revision: u64,
+    databases: Arc<transaction::Catalog>, // uppercased path -> db
 }
 
 struct JetSession {
     instance_id: JET_INSTANCE,
-    tx_depth: u32,
+    transactions: Vec<transaction::Transaction>,
+    temporary: HashMap<usize, JetTable>,
+    db_options: HashMap<JET_DBID, u32>,
     open_dbs: HashMap<JET_DBID, String>, // dbid -> uppercased path
     context: usize,
 }
@@ -187,18 +383,20 @@ struct JetSession {
 struct JetCursor {
     sesid: JET_SESID,
     dbid: JET_DBID,
-    table_key: String,
     read_only: bool,
     opened_at: u32,
-    pos: Option<usize>, // current record index
-    pending_update: Option<(u32, BTreeMap<JET_COLUMNID, Vec<u8>>)>,
-    search_key: Vec<u8>,
+    identity: usize,
+    pos: Option<u32>, // stable row ID, independent of the selected index
+    pending_update: Option<(u32, JetRow)>,
+    nav: navigation::Navigation,
 }
 
 struct EsentState {
+    callbacks: callbacks::Callbacks,
     next_instance: JET_INSTANCE,
     next_sesid: JET_SESID,
     next_dbid: JET_DBID,
+    next_tx: u32,
     next_tableid: JET_TABLEID,
     default_instance: Option<JET_INSTANCE>,
     global_params_num: HashMap<u32, usize>,
@@ -211,9 +409,11 @@ struct EsentState {
 impl EsentState {
     fn new() -> Self {
         Self {
+            callbacks: callbacks::Callbacks::default(),
             next_instance: 0xE5E0_0001,
             next_sesid: 0xE5E1_0001,
             next_dbid: 1,
+            next_tx: 1,
             next_tableid: 0xE5E2_0001,
             default_instance: None,
             global_params_num: HashMap::new(),
@@ -241,9 +441,8 @@ impl EsentState {
     fn database(&self, sesid: JET_SESID, dbid: JET_DBID) -> Result<&JetDatabase, JET_ERR> {
         let session = self.session(sesid)?;
         let key = session.open_dbs.get(&dbid).ok_or(JET_errInvalidDatabaseId)?;
-        self.instances
-            .get(&session.instance_id)
-            .and_then(|instance| instance.databases.get(key))
+        self.catalog(sesid)?
+            .get(key)
             .ok_or(JET_errInvalidDatabaseId)
     }
 
@@ -258,9 +457,13 @@ impl EsentState {
 
     fn table(&self, sesid: JET_SESID, tableid: JET_TABLEID) -> Result<&JetTable, JET_ERR> {
         let cursor = self.cursor(sesid, tableid)?;
+        if cursor.dbid == 0 {
+            return self.sessions[&sesid].temporary.get(&cursor.identity).ok_or(JET_errInvalidTableId);
+        }
         self.database(sesid, cursor.dbid)?
             .tables
-            .get(&cursor.table_key)
+            .values()
+            .find(|table| table.identity == cursor.identity)
             .ok_or(JET_errInvalidTableId)
     }
 
@@ -269,15 +472,14 @@ impl EsentState {
         if cursor.read_only {
             return Err(JET_errPermissionDenied);
         }
-        let cursor = &self.cursors[&tableid];
-        let session = &self.sessions[&sesid];
-        let key = session.open_dbs.get(&cursor.dbid).ok_or(JET_errInvalidDatabaseId)?;
-        self.instances
-            .get_mut(&session.instance_id)
-            .and_then(|instance| instance.databases.get_mut(key))
-            .ok_or(JET_errInvalidDatabaseId)?
+        let (dbid, identity) = (cursor.dbid, cursor.identity);
+        if dbid == 0 {
+            return self.sessions.get_mut(&sesid).unwrap().temporary.get_mut(&identity).ok_or(JET_errInvalidTableId);
+        }
+        self.database_mut(sesid, dbid)?
             .tables
-            .get_mut(&cursor.table_key)
+            .values_mut()
+            .find(|table| table.identity == identity)
             .ok_or(JET_errInvalidTableId)
     }
 }
@@ -314,7 +516,8 @@ fn create_instance_inner(
             initialized: false,
             params_num: HashMap::new(),
             params_str: HashMap::new(),
-            databases: HashMap::new(),
+            revision: 0,
+            databases: Arc::new(HashMap::new()),
         },
     );
     if st.default_instance.is_none() {
@@ -424,7 +627,8 @@ pub unsafe extern "win64" fn JetInit3W(
                 initialized: false,
                 params_num: HashMap::new(),
                 params_str: HashMap::new(),
-                databases: HashMap::new(),
+                revision: 0,
+                databases: Arc::new(HashMap::new()),
             },
         );
         st.default_instance = Some(id);
@@ -485,6 +689,7 @@ pub unsafe extern "win64" fn JetTerm2(instance: JET_INSTANCE, _grbit: JET_GRBIT)
     if st.default_instance == Some(id) {
         st.default_instance = st.instances.keys().next().copied();
     }
+    callbacks::flush(st);
     JET_errSuccess
 }
 
@@ -663,7 +868,9 @@ pub unsafe extern "win64" fn JetBeginSessionW(
         sid,
         JetSession {
             instance_id: id,
-            tx_depth: 0,
+            transactions: Vec::new(),
+            temporary: HashMap::new(),
+            db_options: HashMap::new(),
             open_dbs: HashMap::new(),
             context: 0,
         },
@@ -707,7 +914,9 @@ pub unsafe extern "win64" fn JetDupSession(
         sid,
         JetSession {
             instance_id: inst_id,
-            tx_depth: 0,
+            transactions: Vec::new(),
+            temporary: HashMap::new(),
+            db_options: HashMap::new(),
             open_dbs: HashMap::new(),
             context: 0,
         },
@@ -722,6 +931,7 @@ pub unsafe extern "win64" fn JetEndSession(sesid: JET_SESID, _grbit: JET_GRBIT) 
         return JET_errInvalidSesid;
     }
     st.cursors.retain(|_, c| c.sesid != sesid);
+    callbacks::flush(st);
     JET_errSuccess
 }
 
@@ -756,43 +966,16 @@ pub unsafe extern "win64" fn JetBeginTransaction(sesid: JET_SESID) -> JET_ERR {
     JetBeginTransaction2(sesid, 0)
 }
 
-pub unsafe extern "win64" fn JetBeginTransaction2(sesid: JET_SESID, _grbit: JET_GRBIT) -> JET_ERR {
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(s) = st.sessions.get_mut(&sesid) else {
-        return JET_errInvalidSesid;
-    };
-    s.tx_depth += 1;
-    JET_errSuccess
+pub unsafe extern "win64" fn JetBeginTransaction2(sesid: JET_SESID, grbit: JET_GRBIT) -> JET_ERR {
+    transaction::begin(sesid, grbit)
 }
 
-pub unsafe extern "win64" fn JetCommitTransaction(sesid: JET_SESID, _grbit: JET_GRBIT) -> JET_ERR {
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(s) = st.sessions.get_mut(&sesid) else {
-        return JET_errInvalidSesid;
-    };
-    if s.tx_depth == 0 {
-        return JET_errNotInTransaction;
-    }
-    s.tx_depth -= 1;
-    let depth = s.tx_depth;
-    for c in st.cursors.values_mut().filter(|c| c.sesid == sesid) {
-        c.opened_at = c.opened_at.min(depth);
-    }
-    JET_errSuccess
+pub unsafe extern "win64" fn JetCommitTransaction(sesid: JET_SESID, grbit: JET_GRBIT) -> JET_ERR {
+    transaction::commit(sesid, grbit)
 }
 
 pub unsafe extern "win64" fn JetRollback(sesid: JET_SESID, grbit: JET_GRBIT) -> JET_ERR {
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(s) = st.sessions.get_mut(&sesid) else {
-        return JET_errInvalidSesid;
-    };
-    if s.tx_depth == 0 {
-        return JET_errNotInTransaction;
-    }
-    s.tx_depth = if grbit & 1 != 0 { 0 } else { s.tx_depth - 1 }; // JET_bitRollbackAll
-    let depth = s.tx_depth;
-    st.cursors.retain(|_, c| c.sesid != sesid || c.opened_at <= depth);
-    JET_errSuccess
+    transaction::rollback(sesid, grbit)
 }
 
 // ---------------------------------------------------------------------------
@@ -802,32 +985,11 @@ pub unsafe extern "win64" fn JetRollback(sesid: JET_SESID, grbit: JET_GRBIT) -> 
 pub unsafe extern "win64" fn JetCreateDatabase2W(
     sesid: JET_SESID,
     sz_filename: LPCWSTR,
-    _cpg_db_size_max: u32,
+    cpg_db_size_max: u32,
     pdbid: *mut JET_DBID,
-    _grbit: JET_GRBIT,
+    grbit: JET_GRBIT,
 ) -> JET_ERR {
-    if sz_filename.is_null() || pdbid.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let path = read_wide_z(sz_filename, 4096);
-    let key = path.to_ascii_uppercase();
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(inst_id) = st.sessions.get(&sesid).map(|s| s.instance_id) else {
-        return JET_errInvalidSesid;
-    };
-    let inst = st.instances.get_mut(&inst_id).unwrap();
-    inst.databases.insert(
-        key.clone(),
-        JetDatabase {
-            path,
-            tables: HashMap::new(),
-        },
-    );
-    let dbid = st.next_dbid;
-    st.next_dbid = st.next_dbid.wrapping_add(1).max(1);
-    st.sessions.get_mut(&sesid).unwrap().open_dbs.insert(dbid, key);
-    std::ptr::write_unaligned(pdbid, dbid);
-    JET_errSuccess
+    database::create(sesid, sz_filename.cast(), cpg_db_size_max, pdbid, grbit, true)
 }
 
 pub unsafe extern "win64" fn JetCreateDatabase2A(
@@ -837,11 +999,7 @@ pub unsafe extern "win64" fn JetCreateDatabase2A(
     pdbid: *mut JET_DBID,
     grbit: JET_GRBIT,
 ) -> JET_ERR {
-    if sz_filename.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let w = to_wide_z(&read_ansi_z(sz_filename, 4096));
-    JetCreateDatabase2W(sesid, w.as_ptr(), cpg_db_size_max, pdbid, grbit)
+    database::create(sesid, sz_filename.cast(), cpg_db_size_max, pdbid, grbit, false)
 }
 
 pub unsafe extern "win64" fn JetCreateDatabase2(
@@ -887,23 +1045,10 @@ pub unsafe extern "win64" fn JetCreateDatabase(
 pub unsafe extern "win64" fn JetAttachDatabase2W(
     sesid: JET_SESID,
     sz_filename: LPCWSTR,
-    _cpg_db_size_max: u32,
-    _grbit: JET_GRBIT,
+    cpg_db_size_max: u32,
+    grbit: JET_GRBIT,
 ) -> JET_ERR {
-    if sz_filename.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let path = read_wide_z(sz_filename, 4096);
-    let key = path.to_ascii_uppercase();
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(inst_id) = st.sessions.get(&sesid).map(|s| s.instance_id) else {
-        return JET_errInvalidSesid;
-    };
-    let inst = st.instances.get_mut(&inst_id).unwrap();
-    if !inst.databases.contains_key(&key) {
-        return JET_errFileNotFound;
-    }
-    JET_errSuccess
+    database::attach(sesid, sz_filename.cast(), cpg_db_size_max, grbit, true)
 }
 
 pub unsafe extern "win64" fn JetAttachDatabase2A(
@@ -912,11 +1057,7 @@ pub unsafe extern "win64" fn JetAttachDatabase2A(
     cpg_db_size_max: u32,
     grbit: JET_GRBIT,
 ) -> JET_ERR {
-    if sz_filename.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let w = to_wide_z(&read_ansi_z(sz_filename, 4096));
-    JetAttachDatabase2W(sesid, w.as_ptr(), cpg_db_size_max, grbit)
+    database::attach(sesid, sz_filename.cast(), cpg_db_size_max, grbit, false)
 }
 
 pub unsafe extern "win64" fn JetAttachDatabase2(
@@ -956,29 +1097,14 @@ pub unsafe extern "win64" fn JetDetachDatabaseW(
     sesid: JET_SESID,
     sz_filename: LPCWSTR,
 ) -> JET_ERR {
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(inst_id) = st.sessions.get(&sesid).map(|s| s.instance_id) else {
-        return JET_errInvalidSesid;
-    };
-    let inst = st.instances.get_mut(&inst_id).unwrap();
-    if sz_filename.is_null() {
-        inst.databases.clear();
-    } else {
-        let key = read_wide_z(sz_filename, 4096).to_ascii_uppercase();
-        inst.databases.remove(&key);
-    }
-    JET_errSuccess
+    JetDetachDatabase2W(sesid, sz_filename, 0)
 }
 
 pub unsafe extern "win64" fn JetDetachDatabaseA(
     sesid: JET_SESID,
     sz_filename: LPCSTR,
 ) -> JET_ERR {
-    if sz_filename.is_null() {
-        return JetDetachDatabaseW(sesid, std::ptr::null());
-    }
-    let w = to_wide_z(&read_ansi_z(sz_filename, 4096));
-    JetDetachDatabaseW(sesid, w.as_ptr())
+    JetDetachDatabase2A(sesid, sz_filename, 0)
 }
 
 pub unsafe extern "win64" fn JetDetachDatabase(
@@ -993,24 +1119,9 @@ pub unsafe extern "win64" fn JetOpenDatabaseW(
     sz_filename: LPCWSTR,
     _sz_connect: LPCWSTR,
     pdbid: *mut JET_DBID,
-    _grbit: JET_GRBIT,
+    grbit: JET_GRBIT,
 ) -> JET_ERR {
-    if sz_filename.is_null() || pdbid.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let key = read_wide_z(sz_filename, 4096).to_ascii_uppercase();
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(inst_id) = st.sessions.get(&sesid).map(|s| s.instance_id) else {
-        return JET_errInvalidSesid;
-    };
-    if !st.instances[&inst_id].databases.contains_key(&key) {
-        return JET_errDatabaseNotFound;
-    }
-    let dbid = st.next_dbid;
-    st.next_dbid = st.next_dbid.wrapping_add(1).max(1);
-    st.sessions.get_mut(&sesid).unwrap().open_dbs.insert(dbid, key);
-    std::ptr::write_unaligned(pdbid, dbid);
-    JET_errSuccess
+    database::open(sesid, sz_filename.cast(), pdbid, grbit, true)
 }
 
 pub unsafe extern "win64" fn JetOpenDatabaseA(
@@ -1020,11 +1131,7 @@ pub unsafe extern "win64" fn JetOpenDatabaseA(
     pdbid: *mut JET_DBID,
     grbit: JET_GRBIT,
 ) -> JET_ERR {
-    if sz_filename.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let w = to_wide_z(&read_ansi_z(sz_filename, 4096));
-    JetOpenDatabaseW(sesid, w.as_ptr(), std::ptr::null(), pdbid, grbit)
+    database::open(sesid, sz_filename.cast(), pdbid, grbit, false)
 }
 
 pub unsafe extern "win64" fn JetOpenDatabase(
@@ -1049,7 +1156,9 @@ pub unsafe extern "win64" fn JetCloseDatabase(
     if s.open_dbs.remove(&dbid).is_none() {
         return JET_errInvalidDatabaseId;
     }
+    s.db_options.remove(&dbid);
     st.cursors.retain(|_, c| c.sesid != sesid || c.dbid != dbid);
+    callbacks::flush(st);
     JET_errSuccess
 }
 
@@ -1058,66 +1167,21 @@ pub unsafe extern "win64" fn JetCreateTableW(
     dbid: JET_DBID,
     sz_table_name: LPCWSTR,
     _l_pages: u32,
-    _l_density: u32,
+    l_density: u32,
     ptableid: *mut JET_TABLEID,
 ) -> JET_ERR {
-    if sz_table_name.is_null() || ptableid.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let tname = read_wide_z(sz_table_name, 1024);
-    let tkey = tname.to_ascii_lowercase();
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let (inst_id, db_key) = match st.sessions.get(&sesid) {
-        Some(s) => match s.open_dbs.get(&dbid) {
-            Some(k) => (s.instance_id, k.clone()),
-            None => return JET_errInvalidDatabaseId,
-        },
-        None => return JET_errInvalidSesid,
-    };
-    let db = st
-        .instances
-        .get_mut(&inst_id)
-        .and_then(|i| i.databases.get_mut(&db_key));
-    let Some(db) = db else {
-        return JET_errInvalidDatabaseId;
-    };
-    if db.tables.contains_key(&tkey) {
-        return JET_errTableDuplicate;
-    }
-    db.tables.insert(tkey.clone(), JetTable::new(tname));
-    let tid = st.next_tableid;
-    st.next_tableid = st.next_tableid.wrapping_add(1).max(1);
-    let opened_at = st.sessions[&sesid].tx_depth;
-    st.cursors.insert(
-        tid,
-        JetCursor {
-            sesid,
-            dbid,
-            table_key: tkey,
-            read_only: false,
-            opened_at,
-            pos: None,
-            pending_update: None,
-            search_key: Vec::new(),
-        },
-    );
-    std::ptr::write_unaligned(ptableid, tid);
-    JET_errSuccess
+    schema::create_named(sesid, dbid, sz_table_name.cast(), l_density, ptableid, true)
 }
 
 pub unsafe extern "win64" fn JetCreateTableA(
     sesid: JET_SESID,
     dbid: JET_DBID,
     sz_table_name: LPCSTR,
-    l_pages: u32,
+    _l_pages: u32,
     l_density: u32,
     ptableid: *mut JET_TABLEID,
 ) -> JET_ERR {
-    if sz_table_name.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let w = to_wide_z(&read_ansi_z(sz_table_name, 1024));
-    JetCreateTableW(sesid, dbid, w.as_ptr(), l_pages, l_density, ptableid)
+    schema::create_named(sesid, dbid, sz_table_name.cast(), l_density, ptableid, false)
 }
 
 pub unsafe extern "win64" fn JetCreateTable(
@@ -1145,36 +1209,24 @@ pub unsafe extern "win64" fn JetOpenTableW(
     }
     let tkey = read_wide_z(sz_table_name, 1024).to_ascii_lowercase();
     let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let (inst_id, db_key) = match st.sessions.get(&sesid) {
-        Some(s) => match s.open_dbs.get(&dbid) {
-            Some(k) => (s.instance_id, k.clone()),
-            None => return JET_errInvalidDatabaseId,
-        },
-        None => return JET_errInvalidSesid,
-    };
-    let has_rows = match st
-        .instances
-        .get(&inst_id)
-        .and_then(|i| i.databases.get(&db_key))
-        .and_then(|d| d.tables.get(&tkey))
-    {
-        Some(t) => !t.records.is_empty(),
-        None => return JET_errObjectNotFound,
-    };
+    let db = jet_try!(st.database(sesid, dbid));
+    let table = jet_try!(db.tables.get(&tkey).ok_or(JET_errObjectNotFound));
+    let (identity, pos) = (table.identity, table.first());
+    let read_only = grbit & 4 != 0 || st.sessions[&sesid].db_options[&dbid] & 1 != 0;
     let tid = st.next_tableid;
     st.next_tableid = st.next_tableid.wrapping_add(1).max(1);
-    let opened_at = st.sessions[&sesid].tx_depth;
+    let opened_at = st.sessions[&sesid].depth();
     st.cursors.insert(
         tid,
         JetCursor {
             sesid,
             dbid,
-            table_key: tkey,
-            read_only: grbit & 4 != 0, // JET_bitTableReadOnly
+            read_only,
             opened_at,
-            pos: if has_rows { Some(0) } else { None },
+            identity,
+            pos,
             pending_update: None,
-            search_key: Vec::new(),
+            nav: navigation::Navigation::default(),
         },
     );
     std::ptr::write_unaligned(ptableid, tid);
@@ -1215,6 +1267,8 @@ pub unsafe extern "win64" fn JetCloseTable(sesid: JET_SESID, tableid: JET_TABLEI
         return err;
     }
     st.cursors.remove(&tableid);
+    st.release_temporary(sesid);
+    callbacks::flush(st);
     JET_errSuccess
 }
 
@@ -1223,30 +1277,15 @@ pub unsafe extern "win64" fn JetDeleteTableW(
     dbid: JET_DBID,
     sz_table_name: LPCWSTR,
 ) -> JET_ERR {
-    if sz_table_name.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let tkey = read_wide_z(sz_table_name, 1024).to_ascii_lowercase();
+    let key = jet_try!(object_name(sz_table_name.cast(), true)).to_ascii_lowercase();
     let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let (inst_id, db_key) = match st.sessions.get(&sesid) {
-        Some(s) => match s.open_dbs.get(&dbid) {
-            Some(k) => (s.instance_id, k.clone()),
-            None => return JET_errInvalidDatabaseId,
-        },
-        None => return JET_errInvalidSesid,
-    };
-    let Some(db) = st
-        .instances
-        .get_mut(&inst_id)
-        .and_then(|i| i.databases.get_mut(&db_key))
-    else {
-        return JET_errInvalidDatabaseId;
-    };
-    if db.tables.remove(&tkey).is_some() {
-        JET_errSuccess
-    } else {
-        JET_errObjectNotFound
+    let db = jet_try!(st.database(sesid, dbid));
+    let table = jet_try!(db.tables.get(&key).ok_or(JET_errObjectNotFound));
+    if st.cursors.values().any(|c| c.identity == table.identity) {
+        return -1304; // JET_errTableInUse
     }
+    jet_try!(st.database_mut(sesid, dbid)).tables.remove(&key);
+    JET_errSuccess
 }
 
 pub unsafe extern "win64" fn JetDeleteTableA(
@@ -1278,48 +1317,8 @@ pub unsafe extern "win64" fn JetAddColumnW(
     cb_default: u32,
     pcolumnid: *mut JET_COLUMNID,
 ) -> JET_ERR {
-    if sz_column_name.is_null() || pcolumndef.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let cname = read_wide_z(sz_column_name, 1024);
-    if pcolumndef.cast::<u32>().read_unaligned() != size_of::<JET_COLUMNDEF>() as u32 {
-        return JET_errInvalidParameter;
-    }
-    let mut def = std::ptr::read_unaligned(pcolumndef);
-    if cb_default > 0 && pv_default.is_null() {
-        return JET_errInvalidParameter;
-    }
-    if cb_default > 65536 || (def.cbMax != 0 && cb_default > def.cbMax) {
-        return JET_errColumnTooBig;
-    }
-    let default_val = if !pv_default.is_null() && cb_default > 0 {
-        let mut v = vec![0u8; cb_default as usize];
-        std::ptr::copy_nonoverlapping(pv_default as *const u8, v.as_mut_ptr(), v.len());
-        Some(v)
-    } else {
-        None
-    };
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let tbl = match st.table_mut(sesid, tableid) {
-        Ok(tbl) => tbl,
-        Err(err) => return err,
-    };
-    if tbl
-        .columns
-        .iter()
-        .any(|c| c.name.eq_ignore_ascii_case(&cname))
-    {
-        return JET_errColumnDuplicate;
-    }
-    let cid = tbl.next_col_id;
-    tbl.next_col_id += 1;
-    def.columnid = cid;
-    def.wCollate = 0;
-    tbl.columns.push(JetColumn { name: cname, def, default_val });
-    if !pcolumnid.is_null() {
-        std::ptr::write_unaligned(pcolumnid, cid);
-    }
-    JET_errSuccess
+    schema::add(sesid, tableid, sz_column_name.cast(), pcolumndef,
+        pv_default, cb_default, pcolumnid, true)
 }
 
 pub unsafe extern "win64" fn JetAddColumnA(
@@ -1331,11 +1330,8 @@ pub unsafe extern "win64" fn JetAddColumnA(
     cb_default: u32,
     pcolumnid: *mut JET_COLUMNID,
 ) -> JET_ERR {
-    if sz_column_name.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let w = to_wide_z(&read_ansi_z(sz_column_name, 1024));
-    JetAddColumnW(sesid, tableid, w.as_ptr(), pcolumndef, pv_default, cb_default, pcolumnid)
+    schema::add(sesid, tableid, sz_column_name.cast(), pcolumndef,
+        pv_default, cb_default, pcolumnid, false)
 }
 
 pub unsafe extern "win64" fn JetAddColumn(
@@ -1351,8 +1347,7 @@ pub unsafe extern "win64" fn JetAddColumn(
 }
 
 // Metadata queries use byte counts, including for the W entry points.
-// This engine maintains a clustered in-memory record list only. There
-// are no backing database pages, template tables, or secondary indexes.
+// In-memory tables have no backing database pages or template tables.
 unsafe fn jet_name_out(dst: *mut c_void, cb: u32, name: &str, wide: bool) -> JET_ERR {
     if dst.is_null() {
         return JET_errInvalidParameter;
@@ -1372,6 +1367,9 @@ unsafe fn jet_info_out<T>(dst: *mut c_void, cb: u32, value: T) -> JET_ERR {
     if (cb as usize) < size_of::<T>() {
         return JET_errInvalidBufferSize;
     }
+    if !valid_array(dst.cast::<T>(), 1, true) {
+        return JET_errInvalidParameter;
+    }
     dst.cast::<T>().write_unaligned(value);
     JET_errSuccess
 }
@@ -1387,6 +1385,12 @@ unsafe fn database_info(
     };
     match level {
         0 => jet_name_out(out, cb, &db.path, wide), // JET_DbInfoFilename
+        6 => jet_info_out(out, cb, st.sessions[&sesid].db_options[&dbid]),
+        11 => jet_info_out(out, cb, db.space.reserved()),
+        12 => jet_info_out(out, cb, db.free_pages()),
+        15 => jet_info_out(out, cb, u32::from(db.attached)),
+        17 => jet_info_out(out, cb, db.space.page_size),
+        19 => jet_info_out(out, cb, 1u32), // JET_filetypeDatabase
         _ => JET_errFeatureNotAvailable,
     }
 }
@@ -1597,12 +1601,12 @@ pub unsafe extern "win64" fn JetDupCursor(
     let cursor = JetCursor {
         sesid,
         dbid: source.dbid,
-        table_key: source.table_key.clone(),
         read_only: source.read_only,
-        opened_at: st.sessions[&sesid].tx_depth,
-        pos: (!table.records.is_empty()).then_some(0),
+        opened_at: st.sessions[&sesid].depth(),
+        identity: table.identity,
+        pos: table.first(),
         pending_update: None,
-        search_key: Vec::new(),
+        nav: navigation::Navigation::default(),
     };
     let tid = st.next_tableid;
     st.next_tableid = tid.wrapping_add(1).max(1);
@@ -1614,22 +1618,7 @@ pub unsafe extern "win64" fn JetDupCursor(
 pub unsafe extern "win64" fn JetIndexRecordCount(
     sesid: JET_SESID, tableid: JET_TABLEID, out: *mut u32, max: u32,
 ) -> JET_ERR {
-    if out.is_null() {
-        return JET_errInvalidParameter;
-    }
-    let st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let table = match st.table(sesid, tableid) {
-        Ok(table) => table,
-        Err(err) => return err,
-    };
-    let count = match st.cursors[&tableid].pos {
-        _ if table.records.is_empty() => 0,
-        Some(pos) if pos < table.records.len() => table.records.len() - pos,
-        _ => return JET_errNoCurrentRecord,
-    };
-    let limit = if max == 0 { u32::MAX } else { max };
-    out.write_unaligned(count.min(limit as usize) as u32);
-    JET_errSuccess
+    navigation::count(sesid, tableid, out, max)
 }
 
 pub unsafe extern "win64" fn JetPrepareUpdate(
@@ -1637,44 +1626,7 @@ pub unsafe extern "win64" fn JetPrepareUpdate(
     tableid: JET_TABLEID,
     prep: u32,
 ) -> JET_ERR {
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let cursor = match st.cursor(sesid, tableid) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
-    if prep == JET_prepCancel {
-        if cursor.pending_update.is_none() {
-            return JET_errUpdateNotPrepared;
-        }
-        st.cursors.get_mut(&tableid).unwrap().pending_update = None;
-        return JET_errSuccess;
-    }
-    if cursor.read_only {
-        return JET_errPermissionDenied;
-    }
-    if cursor.pending_update.is_some() {
-        return JET_errAlreadyPrepared;
-    }
-    let tbl = match st.table(sesid, tableid) {
-        Ok(t) => t,
-        Err(err) => return err,
-    };
-    let initial = match prep {
-        JET_prepInsert => tbl.columns.iter().filter_map(|col| {
-            col.default_val.clone().map(|v| (col.def.columnid, v))
-        }).collect(),
-        JET_prepReplace | JET_prepReplaceNoLock => {
-            let Some(existing) = cursor.pos.and_then(|pos| tbl.records.get(pos)) else {
-                return JET_errNoCurrentRecord;
-            };
-            existing.clone()
-        }
-        _ => return JET_errInvalidParameter,
-    };
-    if let Some(c) = st.cursors.get_mut(&tableid) {
-        c.pending_update = Some((prep, initial));
-    }
-    JET_errSuccess
+    transaction::prepare(sesid, tableid, prep)
 }
 
 pub unsafe extern "win64" fn JetSetColumn(
@@ -1683,38 +1635,10 @@ pub unsafe extern "win64" fn JetSetColumn(
     columnid: JET_COLUMNID,
     pv_data: *const c_void,
     cb_data: u32,
-    _grbit: JET_GRBIT,
-    _psetinfo: *const c_void,
+    grbit: JET_GRBIT,
+    psetinfo: *const c_void,
 ) -> JET_ERR {
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let table = match st.table(sesid, tableid) {
-        Ok(t) => t,
-        Err(err) => return err,
-    };
-    let Some(col) = table.columns.iter().find(|c| c.def.columnid == columnid) else {
-        return JET_errColumnNotFound;
-    };
-    if cb_data != 0 && pv_data.is_null() {
-        return JET_errInvalidParameter;
-    }
-    if cb_data > 16 * 1024 * 1024 || (col.def.cbMax != 0 && cb_data > col.def.cbMax) {
-        return JET_errColumnTooBig;
-    }
-    let c = st.cursors.get_mut(&tableid).unwrap();
-    let Some((_, ref mut rec)) = c.pending_update else {
-        return JET_errUpdateNotPrepared;
-    };
-    if pv_data.is_null() && cb_data == 0 {
-        rec.remove(&columnid);
-    } else if !pv_data.is_null() {
-        let n = cb_data as usize;
-        let mut buf = vec![0u8; n];
-        if n > 0 {
-            std::ptr::copy_nonoverlapping(pv_data as *const u8, buf.as_mut_ptr(), n);
-        }
-        rec.insert(columnid, buf);
-    }
-    JET_errSuccess
+    columns::set_one(sesid, tableid, columnid, pv_data, cb_data, grbit, psetinfo)
 }
 
 pub unsafe extern "win64" fn JetUpdate(
@@ -1724,57 +1648,7 @@ pub unsafe extern "win64" fn JetUpdate(
     cb_bookmark: u32,
     pcb_actual: *mut u32,
 ) -> JET_ERR {
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(err) = st.cursor(sesid, tableid) {
-        return err;
-    }
-    let (dbid, tkey, cur_pos, pending) = match st.cursors.get_mut(&tableid) {
-        Some(c) => (c.dbid, c.table_key.clone(), c.pos, c.pending_update.take()),
-        None => return JET_errInvalidTableId,
-    };
-    let Some((prep, rec)) = pending else {
-        return JET_errUpdateNotPrepared;
-    };
-    let (inst_id, db_key) = match st.sessions.get(&sesid) {
-        Some(s) => match s.open_dbs.get(&dbid) {
-            Some(k) => (s.instance_id, k.clone()),
-            None => return JET_errInvalidDatabaseId,
-        },
-        None => return JET_errInvalidSesid,
-    };
-    let Some(tbl) = st
-        .instances
-        .get_mut(&inst_id)
-        .and_then(|i| i.databases.get_mut(&db_key))
-        .and_then(|d| d.tables.get_mut(&tkey))
-    else {
-        return JET_errInvalidTableId;
-    };
-    let row_idx = if prep == JET_prepInsert {
-        let idx = tbl.records.len();
-        tbl.records.push(rec);
-        idx
-    } else if let Some(pos) = cur_pos {
-        if pos < tbl.records.len() {
-            tbl.records[pos] = rec;
-            pos
-        } else {
-            return JET_errNoCurrentRecord;
-        }
-    } else {
-        return JET_errNoCurrentRecord;
-    };
-    if let Some(c) = st.cursors.get_mut(&tableid) {
-        c.pos = Some(row_idx);
-    }
-    let bm = (row_idx as u32).to_le_bytes();
-    if !pcb_actual.is_null() {
-        std::ptr::write_unaligned(pcb_actual, 4);
-    }
-    if !pv_bookmark.is_null() && cb_bookmark >= 4 {
-        std::ptr::copy_nonoverlapping(bm.as_ptr(), pv_bookmark as *mut u8, 4);
-    }
-    JET_errSuccess
+    navigation::update(sesid, tableid, pv_bookmark, cb_bookmark, pcb_actual)
 }
 
 pub unsafe extern "win64" fn JetUpdate2(
@@ -1795,146 +1669,23 @@ pub unsafe extern "win64" fn JetRetrieveColumn(
     pv_data: *mut c_void,
     cb_data: u32,
     pcb_actual: *mut u32,
-    _grbit: JET_GRBIT,
-    _pretinfo: *mut c_void,
+    grbit: JET_GRBIT,
+    pretinfo: *mut c_void,
 ) -> JET_ERR {
-    let st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    let table = match st.table(sesid, tableid) {
-        Ok(t) => t,
-        Err(err) => return err,
-    };
-    if !table.columns.iter().any(|c| c.def.columnid == columnid) {
-        return JET_errColumnNotFound;
-    }
-    let Some(record) = st.cursors[&tableid].pos.and_then(|pos| table.records.get(pos)) else {
-        return JET_errNoCurrentRecord;
-    };
-    if pv_data.is_null() && cb_data != 0 {
-        return JET_errInvalidParameter;
-    }
-    let val = record.get(&columnid).cloned();
-    drop(st);
-    let Some(bytes) = val else {
-        if !pcb_actual.is_null() {
-            std::ptr::write_unaligned(pcb_actual, 0);
-        }
-        return JET_wrnColumnNull;
-    };
-    if !pcb_actual.is_null() {
-        std::ptr::write_unaligned(pcb_actual, bytes.len() as u32);
-    }
-    let copy_n = bytes.len().min(cb_data as usize);
-    if !pv_data.is_null() && copy_n > 0 {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pv_data as *mut u8, copy_n);
-    }
-    if copy_n < bytes.len() {
-        JET_wrnBufferTruncated
-    } else {
-        JET_errSuccess
-    }
+    columns::get_one(sesid, tableid, columnid, pv_data, cb_data, pcb_actual, grbit, pretinfo)
 }
 
 pub unsafe extern "win64" fn JetMove(
     sesid: JET_SESID,
     tableid: JET_TABLEID,
     c_row: i32,
-    _grbit: JET_GRBIT,
+    grbit: JET_GRBIT,
 ) -> JET_ERR {
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(err) = st.cursor(sesid, tableid) {
-        return err;
-    }
-    let (dbid, tkey, cur_pos) = match st.cursors.get(&tableid) {
-        Some(c) => (c.dbid, c.table_key.clone(), c.pos),
-        None => return JET_errInvalidTableId,
-    };
-    let (inst_id, db_key) = match st.sessions.get(&sesid) {
-        Some(s) => match s.open_dbs.get(&dbid) {
-            Some(k) => (s.instance_id, k.clone()),
-            None => return JET_errInvalidDatabaseId,
-        },
-        None => return JET_errInvalidSesid,
-    };
-    let row_count = match st
-        .instances
-        .get(&inst_id)
-        .and_then(|i| i.databases.get(&db_key))
-        .and_then(|d| d.tables.get(&tkey))
-    {
-        Some(t) => t.records.len(),
-        None => return JET_errInvalidTableId,
-    };
-    if row_count == 0 {
-        if let Some(c) = st.cursors.get_mut(&tableid) {
-            c.pos = None;
-        }
-        return JET_errNoCurrentRecord;
-    }
-    let next: Option<usize> = match c_row {
-        JET_MoveFirst => Some(0),
-        JET_MoveLast => Some(row_count - 1),
-        delta => {
-            let base = cur_pos.unwrap_or(0) as i64;
-            let target = base + (delta as i64);
-            if target >= 0 && (target as usize) < row_count {
-                Some(target as usize)
-            } else {
-                None
-            }
-        }
-    };
-    if let Some(c) = st.cursors.get_mut(&tableid) {
-        c.pos = next;
-    }
-    if next.is_some() {
-        JET_errSuccess
-    } else {
-        JET_errNoCurrentRecord
-    }
+    navigation::move_cursor(sesid, tableid, c_row, grbit)
 }
 
 pub unsafe extern "win64" fn JetDelete(sesid: JET_SESID, tableid: JET_TABLEID) -> JET_ERR {
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    match st.cursor(sesid, tableid) {
-        Ok(c) if c.read_only => return JET_errPermissionDenied,
-        Err(err) => return err,
-        _ => {}
-    }
-    let (dbid, tkey, cur_pos) = match st.cursors.get(&tableid) {
-        Some(c) => (c.dbid, c.table_key.clone(), c.pos),
-        None => return JET_errInvalidTableId,
-    };
-    let Some(pos) = cur_pos else {
-        return JET_errNoCurrentRecord;
-    };
-    let (inst_id, db_key) = match st.sessions.get(&sesid) {
-        Some(s) => match s.open_dbs.get(&dbid) {
-            Some(k) => (s.instance_id, k.clone()),
-            None => return JET_errInvalidDatabaseId,
-        },
-        None => return JET_errInvalidSesid,
-    };
-    let Some(tbl) = st
-        .instances
-        .get_mut(&inst_id)
-        .and_then(|i| i.databases.get_mut(&db_key))
-        .and_then(|d| d.tables.get_mut(&tkey))
-    else {
-        return JET_errInvalidTableId;
-    };
-    if pos >= tbl.records.len() {
-        return JET_errNoCurrentRecord;
-    }
-    tbl.records.remove(pos);
-    let new_len = tbl.records.len();
-    if let Some(c) = st.cursors.get_mut(&tableid) {
-        c.pos = if new_len == 0 {
-            None
-        } else {
-            Some(pos.min(new_len - 1))
-        };
-    }
-    JET_errSuccess
+    navigation::delete(sesid, tableid)
 }
 
 pub unsafe extern "win64" fn JetMakeKey(
@@ -1944,70 +1695,19 @@ pub unsafe extern "win64" fn JetMakeKey(
     cb_data: u32,
     grbit: JET_GRBIT,
 ) -> JET_ERR {
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(err) = st.cursor(sesid, tableid) {
-        return err;
-    }
-    let Some(c) = st.cursors.get_mut(&tableid) else {
-        return JET_errInvalidTableId;
-    };
-    if (grbit & 1) != 0 {
-        c.search_key.clear();
-    }
-    if !pv_data.is_null() && cb_data > 0 {
-        let n = (cb_data as usize).min(4096);
-        let start = c.search_key.len();
-        c.search_key.resize(start + n, 0);
-        std::ptr::copy_nonoverlapping(pv_data as *const u8, c.search_key[start..].as_mut_ptr(), n);
-    }
-    JET_errSuccess
+    navigation::make_key(sesid, tableid, pv_data, cb_data, grbit)
 }
 
 pub unsafe extern "win64" fn JetSeek(
     sesid: JET_SESID,
     tableid: JET_TABLEID,
-    _grbit: JET_GRBIT,
+    grbit: JET_GRBIT,
 ) -> JET_ERR {
-    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(err) = st.cursor(sesid, tableid) {
-        return err;
-    }
-    let (dbid, tkey, key) = match st.cursors.get(&tableid) {
-        Some(c) => (c.dbid, c.table_key.clone(), c.search_key.clone()),
-        None => return JET_errInvalidTableId,
-    };
-    let (inst_id, db_key) = match st.sessions.get(&sesid) {
-        Some(s) => match s.open_dbs.get(&dbid) {
-            Some(k) => (s.instance_id, k.clone()),
-            None => return JET_errInvalidDatabaseId,
-        },
-        None => return JET_errInvalidSesid,
-    };
-    let found = st
-        .instances
-        .get(&inst_id)
-        .and_then(|i| i.databases.get(&db_key))
-        .and_then(|d| d.tables.get(&tkey))
-        .and_then(|t| {
-            t.records
-                .iter()
-                .position(|r| r.values().any(|v| v == &key))
-        });
-    if let Some(idx) = found {
-        if let Some(c) = st.cursors.get_mut(&tableid) {
-            c.pos = Some(idx);
-        }
-        JET_errSuccess
-    } else {
-        JET_errRecordNotFound
-    }
+    navigation::seek(sesid, tableid, grbit)
 }
 
 pub unsafe extern "win64" fn JetFreeBuffer(pb_buf: *mut c_void) -> JET_ERR {
-    if !pb_buf.is_null() {
-        libc::free(pb_buf);
-    }
-    JET_errSuccess
+    database::release(pb_buf)
 }
 
 pub unsafe extern "win64" fn JetIdle(
@@ -2333,4 +2033,6 @@ mod tests {
             );
         }
     }
+
+    include!("esent/store_tests.rs");
 }

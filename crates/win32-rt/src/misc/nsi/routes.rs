@@ -207,7 +207,9 @@ pub(in crate::misc) fn read_ipv4_routes(
     ifaces: &[HostInterface],
     allow_on_link: bool,
 ) -> Result<Vec<HostRoute<4>>, u32> {
-    host_v4_routes(ifaces, read_dump(libc::AF_INET, allow_on_link)?.as_deref())
+    let mut routes = host_v4_routes(ifaces, read_dump(libc::AF_INET, allow_on_link)?.as_deref())?;
+    crate::misc::iphlpapi::tables::apply_routes(&mut routes, ifaces);
+    Ok(routes)
 }
 
 pub(super) fn read_ipv6_routes(

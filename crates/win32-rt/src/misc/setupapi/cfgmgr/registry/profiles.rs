@@ -9,6 +9,9 @@
 use super::*;
 use crate::advapi32::{current_hw_profile_id, hardware_profile_name};
 
+mod details;
+pub use details::*;
+
 const PROFILES: &str = r"SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles";
 const CSCONFIGFLAG_BITS: u32 = 7;
 

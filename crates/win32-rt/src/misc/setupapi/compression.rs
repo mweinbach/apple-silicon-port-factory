@@ -1,4 +1,4 @@
-//! Read-only file compression metadata. Adapted from Wine 12.0-rc2
+//! File compression metadata and expansion. Adapted from Wine 12.0-rc2
 //! dlls/setupapi/misc.c and tests/misc.c (Copyright 2005 Eric Kohl,
 //! 2007 James Hawkins and Hans Leidekker). Compressed-name search follows Microsoft Learn's
 //! SetupGetFileCompressionInfoW, with the extension rules used by LZOpenFile.
@@ -14,6 +14,10 @@ use crate::teb::last_error;
 use crate::types::err::*;
 use crate::types::*;
 use std::ptr::null_mut;
+
+mod expand;
+pub(super) use expand::stage_copy;
+pub use expand::{SetupDecompressOrCopyFileA, SetupDecompressOrCopyFileW};
 
 mod iterate;
 pub use iterate::{SetupIterateCabinetA, SetupIterateCabinetW};
@@ -110,7 +114,7 @@ impl Source {
         status
     }
 
-    fn information(&self, need_target: bool) -> Result<(u32, Option<u32>, u32), u32> {
+    fn header(&self) -> Result<(u32, [u8; 14], u32), u32> {
         let size = self.size()?;
         let mut header = [0u8; 14];
         let bytes = size.min(header.len() as u32);
@@ -141,12 +145,17 @@ impl Source {
         } else {
             FILE_COMPRESSION_NONE
         };
+        Ok((size, header, algorithm))
+    }
+
+    fn information(&self, need_target: bool) -> Result<(u32, Option<u32>, u32), u32> {
+        let (size, header, algorithm) = self.header()?;
         if !need_target {
             return Ok((size, None, algorithm));
         }
         let expanded = match algorithm {
             FILE_COMPRESSION_WINLZA => {
-                if bytes < 14 {
+                if size < 14 {
                     return Err(ERROR_INVALID_DATA);
                 }
                 // The LZ reader accepts mode A only. Do not interpret length

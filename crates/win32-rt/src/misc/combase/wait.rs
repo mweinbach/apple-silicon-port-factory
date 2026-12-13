@@ -10,7 +10,7 @@ use crate::kernel32::threads::WaitForMultipleObjectsEx;
 use crate::types::*;
 use crate::user32::message::{
     DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, TranslateMessage,
-    PM_REMOVE, QS_ALLPOSTMESSAGE, QS_PAINT, QS_SENDMESSAGE,
+    PM_REMOVE, QS_ALLINPUT, QS_ALLPOSTMESSAGE, QS_PAINT, QS_SENDMESSAGE,
 };
 use crate::user32::{wm, MSG};
 use std::cell::Cell;
@@ -125,18 +125,22 @@ unsafe fn notify_filter(id: ApartmentId, elapsed_ms: u32, nested: bool) -> HRESU
     }
 }
 
-// PeekMessage dispatches sent messages before scanning. Only DDE and paint
+// PeekMessage dispatches sent messages before scanning. In a default STA wait, only DDE and paint
 // are removed here. Ordinary posted messages and hardware input remain in
 // the caller's queue. Bound each batch so a busy window cannot starve a
 // signaled wait object, and preserve WM_QUIT until the outer wait returns.
-unsafe fn pump(quit: &mut Option<i32>) -> bool {
+unsafe fn pump(quit: &mut Option<i32>, dispatch_windows: bool) -> bool {
     const PM_NOYIELD: u32 = 2;
     const REMOVE: u32 = PM_REMOVE | PM_NOYIELD;
     const PAINT: u32 = REMOVE | ((QS_PAINT | QS_SENDMESSAGE) << 16);
     let mut last_paint = None;
     for _ in 0..100 {
         let mut msg = MSG::default();
-        if PeekMessageW(&mut msg, null_mut(), WM_DDE_FIRST, WM_DDE_LAST, REMOVE) == FALSE
+        if dispatch_windows {
+            if PeekMessageW(&mut msg, null_mut(), 0, 0, REMOVE) == FALSE {
+                return false;
+            }
+        } else if PeekMessageW(&mut msg, null_mut(), WM_DDE_FIRST, WM_DDE_LAST, REMOVE) == FALSE
             && PeekMessageW(&mut msg, null_mut(), 0, 0, PAINT) == FALSE
         {
             return false;
@@ -177,6 +181,21 @@ unsafe fn finish_wait(result: u32, index: *mut u32) -> HRESULT {
     }
 }
 
+// CWMO_DISPATCH_CALLS and CWMO_DISPATCH_WINDOW_MESSAGES correspond to
+// bits 3 and 4 in COWAIT_FLAGS. The first has an effect only in an ASTA.
+pub unsafe extern "win64" fn CoWaitForMultipleObjects(
+    flags: u32,
+    timeout: u32,
+    count: u32,
+    handles: *const HANDLE,
+    index: *mut u32,
+) -> HRESULT {
+    if flags & !3 != 0 || count > 56 {
+        return E_INVALIDARG;
+    }
+    CoWaitForMultipleHandles(flags << 3, timeout, count, handles, index)
+}
+
 pub unsafe extern "win64" fn CoWaitForMultipleHandles(
     flags: u32,
     timeout: u32,
@@ -215,6 +234,12 @@ pub unsafe extern "win64" fn CoWaitForMultipleHandles(
     };
     let start = Instant::now();
     let mut quit = None;
+    let dispatch_windows = flags & 0x10 != 0;
+    let wake_mask = if dispatch_windows {
+        QS_ALLINPUT | QS_ALLPOSTMESSAGE
+    } else {
+        QS_SENDMESSAGE | QS_ALLPOSTMESSAGE | QS_PAINT
+    };
     // PeekMessage(PM_NOREMOVE) clears the USER queue's wake bits. Wine's
     // compobj tests still require a normal STA wait to dispatch previously
     // peeked DDE. Include the existing queue in the initial wait-any poll.
@@ -248,13 +273,7 @@ pub unsafe extern "win64" fn CoWaitForMultipleHandles(
         if check_input {
             mode |= COWAIT_INPUTAVAILABLE;
         }
-        let result = MsgWaitForMultipleObjectsEx(
-            count,
-            handles,
-            remaining,
-            QS_SENDMESSAGE | QS_ALLPOSTMESSAGE | QS_PAINT,
-            mode,
-        );
+        let result = MsgWaitForMultipleObjectsEx(count, handles, remaining, wake_mask, mode);
         if result != WAIT_OBJECT_0.wrapping_add(count) || result == WAIT_FAILED {
             break finish_wait(result, index);
         }
@@ -262,7 +281,7 @@ pub unsafe extern "win64" fn CoWaitForMultipleHandles(
         let elapsed = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let decision = notify_filter(id, elapsed, nested);
         if decision == S_OK {
-            check_input = pump(&mut quit);
+            check_input = pump(&mut quit, dispatch_windows);
         }
         IN_DISPATCH.with(|slot| slot.set(nested));
         if decision != S_OK {
@@ -402,6 +421,40 @@ mod tests {
 
     unsafe extern "win64" fn apc(data: usize) {
         (data as *mut u32).write_unaligned(123);
+    }
+
+    #[test]
+    fn object_wait_checks_count_and_opt_in_sta_pump() {
+        std::thread::spawn(|| unsafe {
+            assert_eq!(CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED), S_OK);
+            let event = CreateEventW(null_mut(), FALSE, FALSE, null());
+            let mut index = u32::MAX;
+            assert_eq!(
+                CoWaitForMultipleObjects(4, 0, 1, &event, &mut index),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                CoWaitForMultipleObjects(0, 0, 57, &event, &mut index),
+                E_INVALIDARG
+            );
+            assert_eq!(index, u32::MAX);
+            post(wm::USER);
+            assert_eq!(
+                CoWaitForMultipleObjects(1, 3, 1, &event, &mut index),
+                RPC_S_CALLPENDING
+            );
+            assert!(take(wm::USER).is_some());
+            post(wm::USER);
+            assert_eq!(
+                CoWaitForMultipleObjects(2, 3, 1, &event, &mut index),
+                RPC_S_CALLPENDING
+            );
+            assert!(take(wm::USER).is_none());
+            CloseHandle(event);
+            CoUninitialize();
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

@@ -117,7 +117,7 @@ pub(in crate::misc) fn validate_function(target: usize) -> ComResult<usize> {
     Err(E_POINTER)
 }
 
-unsafe fn query(object: *mut c_void, iid: &Guid) -> ComResult<ComPtr> {
+pub(in crate::misc) unsafe fn query(object: *mut c_void, iid: &Guid) -> ComResult<ComPtr> {
     let owner = Owner::current();
     method(object, 0)?;
     let mut result = null_mut();
@@ -161,6 +161,7 @@ fn options(context: u32, data: *mut c_void, flags: u32) -> ComResult<()> {
 enum MarshalClass {
     Apartment,
     Agile,
+    Buffer,
     FreeThreaded,
 }
 
@@ -206,8 +207,12 @@ unsafe fn check_marshaler(
             if hr != S_OK {
                 return Err(if hr < 0 { hr } else { E_FAIL });
             }
+            let copy_buffer = buffer::recognized(marshal.as_ptr());
             drop(marshal);
             owner.ensure_current()?;
+            if copy_buffer {
+                return Ok(MarshalClass::Buffer);
+            }
             if class == CLSID_INPROC_FREE_MARSHALER {
                 return Ok(MarshalClass::FreeThreaded);
             }
@@ -569,7 +574,7 @@ impl Pending {
             flags,
             matches!(marshaler, Marshaler::Standard(_)),
         )?;
-        let agile = class != MarshalClass::Apartment;
+        let mut agile = class != MarshalClass::Apartment;
         let marshaler = match (class, marshaler) {
             (MarshalClass::FreeThreaded, Marshaler::Automatic) => Marshaler::CustomFtm(None),
             (MarshalClass::FreeThreaded, Marshaler::Moniker(header)) => {
@@ -582,7 +587,14 @@ impl Pending {
         };
         let identity = query(object, &IID_IUnknown)?;
         let canonical = identity.as_usize();
-        let identity = if iid == IID_IUnknown {
+        let identity = if class == MarshalClass::Buffer {
+            // A custom WinRT IBuffer marshaler publishes a snapshot, while
+            // disconnect still targets the original controlling IUnknown.
+            let copy = buffer::replica(object, iid)?;
+            agile = optional(copy.as_ptr(), &IID_IAgileObject)?.is_some();
+            drop(identity);
+            copy
+        } else if iid == IID_IUnknown {
             identity
         } else if matches!(marshaler, Marshaler::DirectFtm | Marshaler::CustomFtm(_)) {
             let target = query(object, &iid)?;
@@ -1198,7 +1210,17 @@ pub unsafe extern "win64" fn CoDisconnectObject(object: *mut c_void, reserved: u
 // Standard IMarshal. Its token groups only transfers made through this
 // particular object for DisconnectObject. Releasing the marshaler does not
 // consume packets already delivered to a stream.
+mod aggregate;
+pub use aggregate::CoGetStdMarshalEx;
+pub(in crate::misc) mod buffer;
+
 struct Standard(u64);
+impl Standard {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 type Marshal = ComObj<Standard>;
 
 unsafe extern "win64" fn standard_qi(
@@ -1308,7 +1330,6 @@ unsafe fn standard_object(
     out: *mut *mut c_void,
 ) -> ComResult<()> {
     static VTABLE: OnceLock<[usize; 9]> = OnceLock::new();
-    static NEXT: AtomicU64 = AtomicU64::new(1);
     options(context, data, 0)?;
     if iid != IID_IUnknown && iid != IID_IMarshal {
         return Err(E_NOINTERFACE);
@@ -1326,8 +1347,7 @@ unsafe fn standard_object(
             standard_disconnect as *const () as usize,
         ]
     });
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    out.write_unaligned(Marshal::new(vtable, Standard(id)).cast());
+    out.write_unaligned(Marshal::new(vtable, Standard::new()).cast());
     Ok(())
 }
 
@@ -2034,6 +2054,72 @@ mod tests {
 
     unsafe fn rewind(stream: *mut c_void) {
         assert_eq!(com_call_slot(stream, 5, 0, 0, 0), S_OK);
+    }
+
+
+    #[test]
+    fn aggregated_standard_marshaler_delegates_outer_identity_and_groups_packets() {
+        apartment(2, || unsafe {
+            let source = test_object(false, false);
+            let other = test_object(false, false);
+            let mut inner = source;
+            assert_eq!(CoGetStdMarshalEx(source, 3, &mut inner), E_INVALIDARG);
+            assert!(inner.is_null());
+            assert_eq!(CoGetStdMarshalEx(source, 2, &mut inner), E_INVALIDARG);
+            assert_eq!(CoGetStdMarshalEx(source, 1, &mut inner), S_OK);
+            assert_eq!(refs(source), 1);
+            let mut marshal = null_mut();
+            assert_eq!(com_call_qi(inner, &IID_IMarshal, &mut marshal), S_OK);
+            assert_eq!(refs(source), 2);
+            let mut identity = null_mut();
+            assert_eq!(com_call_qi(marshal, &IID_IUnknown, &mut identity), S_OK);
+            assert_eq!(identity, source);
+            assert_eq!(com_call_release(identity), 2);
+            let stream = memory_stream(&[]);
+            let write: unsafe extern "win64" fn(
+                *mut c_void,
+                *mut c_void,
+                *const Guid,
+                *mut c_void,
+                u32,
+                *mut c_void,
+                u32,
+            ) -> HRESULT = std::mem::transmute(method(marshal, 5).unwrap());
+            assert_eq!(
+                write(marshal, stream, &OTHER, other, 3, null_mut(), 0),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                write(marshal, stream, &OTHER, source, 3, null_mut(), 0),
+                S_OK
+            );
+            rewind(stream);
+            assert_eq!(
+                com_call_slot(
+                    marshal,
+                    6,
+                    stream as u64,
+                    std::ptr::from_ref(&OTHER) as u64,
+                    std::ptr::addr_of_mut!(identity) as u64
+                ),
+                S_OK
+            );
+            assert_eq!(identity, source);
+            assert_eq!(com_call_release(identity), 2);
+            rewind(stream);
+            assert_eq!(
+                write(marshal, stream, &OTHER, source, 3, null_mut(), 0),
+                S_OK
+            );
+            assert_eq!(refs(source), 3);
+            assert_eq!(com_call_slot(marshal, 8, 0, 0, 0), S_OK);
+            assert_eq!(refs(source), 2);
+            com_call_release(stream);
+            assert_eq!(com_call_release(marshal), 1);
+            assert_eq!(com_call_release(inner), 0);
+            assert_eq!(com_call_release(source), 0);
+            assert_eq!(com_call_release(other), 0);
+        });
     }
 
     #[test]

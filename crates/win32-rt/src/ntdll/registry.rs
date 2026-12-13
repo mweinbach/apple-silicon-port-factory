@@ -25,7 +25,7 @@ use std::ffi::c_void;
 pub(super) const STATUS_INSUFFICIENT_RESOURCES: NTSTATUS = 0xc000_009au32 as i32;
 const STATUS_KEY_DELETED: NTSTATUS = 0xc000_017cu32 as i32;
 const STATUS_OBJECT_PATH_SYNTAX_BAD: NTSTATUS = 0xc000_003bu32 as i32;
-const STATUS_NAME_TOO_LONG: NTSTATUS = 0xc000_0106u32 as i32;
+pub(super) const STATUS_NAME_TOO_LONG: NTSTATUS = 0xc000_0106u32 as i32;
 
 const KEY_QUERY_VALUE: u32 = 1;
 const KEY_ENUMERATE_SUB_KEYS: u32 = 8;
@@ -47,6 +47,7 @@ pub(super) fn registry_error(key: HANDLE, code: u32) -> NTSTATUS {
         }
         259 => STATUS_NO_MORE_ENTRIES,
         1018 => STATUS_KEY_DELETED,
+        1021 => 0xc000_0181u32 as i32, // STATUS_CHILD_MUST_BE_VOLATILE
         _ => ntstatus(code),
     }
 }
@@ -187,7 +188,7 @@ fn native_path(path: &str) -> Result<String, NTSTATUS> {
     Ok(base + suffix)
 }
 
-fn split_path(path: &str) -> Result<(HANDLE, &str), NTSTATUS> {
+pub(super) fn split_path(path: &str) -> Result<(HANDLE, &str), NTSTATUS> {
     let Some(path) = path.strip_prefix('\\') else {
         return Err(STATUS_OBJECT_PATH_SYNTAX_BAD);
     };
@@ -337,6 +338,13 @@ pub(super) fn query_root(relative: u32, path: *const u16) -> Result<QueryKey, NT
             owned: false,
         });
     }
+    let target = relative_target(relative, path)?;
+    let (base, sub) = split_path(&target)?;
+    query_subkey(base, sub)
+}
+
+// Use the same guest SID and predefined roots for reads and writes.
+pub(super) fn relative_target(relative: u32, path: *const u16) -> Result<String, NTSTATUS> {
     let text = if path.is_null() {
         String::new()
     } else {
@@ -359,8 +367,7 @@ pub(super) fn query_root(relative: u32, path: *const u16) -> Result<QueryKey, NT
         5 => format!(r"{BASE_USER}\{}\{text}", current_user()?),
         _ => return Err(STATUS_INVALID_PARAMETER),
     };
-    let (base, sub) = split_path(&target)?;
-    query_subkey(base, sub)
+    Ok(target)
 }
 
 pub unsafe extern "win64" fn RtlCheckRegistryKey(relative: u32, path: *const u16) -> NTSTATUS {

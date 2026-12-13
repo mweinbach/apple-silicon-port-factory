@@ -1,13 +1,13 @@
 // Account display layouts adapted from Wine 12.0-rc2 include/lmaccess.h
 // and dlls/netapi32/tests/access.c, Copyright 2002 Andriy Palamarchuk,
 // LGPL-2.1-or-later. GROUP_INFO layouts follow the Win64 lmaccess.h ABI.
-//! Read-only snapshots of the in-process SAM. Global groups come from
+//! Account views of the in-process SAM. Global groups come from
 //! samlib's account domain. Only guest aliases participate in membership.
 
 use super::users::User;
 use super::{
     make_domain_sid, make_user_sid, sam_state, wstr_bytes, NetBufPacker, NetDisplayUser,
-    DOMAIN_GROUP_RID_USERS, ERROR_INVALID_LEVEL, ERROR_NOT_ENOUGH_MEMORY, MAX_PREFERRED_LENGTH,
+    ERROR_INVALID_LEVEL, ERROR_NOT_ENOUGH_MEMORY, MAX_PREFERRED_LENGTH,
     NERR_GROUP_NOT_FOUND, NERR_INTERNAL_ERROR, UF_NORMAL_ACCOUNT,
 };
 use crate::misc::samlib as sam;
@@ -15,6 +15,9 @@ use crate::strings::{read_wide_slice, wupper};
 use crate::types::{DWORD, HANDLE, LPCWSTR, LPWSTR, NTSTATUS};
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+
+pub(super) mod groups;
+pub(super) mod membership;
 
 const UF_WORKSTATION_TRUST_ACCOUNT: DWORD = 0x1000;
 const UF_SERVER_TRUST_ACCOUNT: DWORD = 0x2000;
@@ -99,6 +102,10 @@ fn check(status: NTSTATUS) -> Result<(), DWORD> {
     match status {
         sam::STATUS_SUCCESS => Ok(()),
         sam::STATUS_NO_MEMORY => Err(ERROR_NOT_ENOUGH_MEMORY),
+        sam::STATUS_INVALID_PARAMETER => Err(super::ERROR_INVALID_PARAMETER),
+        sam::STATUS_USER_EXISTS => Err(super::NERR_USER_EXISTS),
+        sam::STATUS_GROUP_EXISTS => Err(super::NERR_GROUP_EXISTS),
+        sam::STATUS_ALIAS_EXISTS => Err(super::ERROR_ALIAS_EXISTS),
         sam::STATUS_NO_SUCH_GROUP => Err(NERR_GROUP_NOT_FOUND),
         sam::STATUS_NO_SUCH_USER => Err(super::NERR_USER_NOT_FOUND),
         sam::STATUS_NO_SUCH_ALIAS => Err(super::ERROR_NO_SUCH_ALIAS),
@@ -274,11 +281,10 @@ pub(super) unsafe fn members(name: &str) -> Result<Vec<Row>, DWORD> {
             }
         }
     }
-    // NetUserAdd keeps its users in NetAPI's process-local store. Their
-    // primary group is DOMAIN_GROUP_RID_USERS, as in USER_INFO_3/4.
-    if id == DOMAIN_GROUP_RID_USERS {
+    // NetUserAdd keeps its users in NetAPI's process-local store.
+    {
         let state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
-        for user in &state.added_users {
+        for user in state.added_users.iter().filter(|u| u.groups.contains(&id)) {
             if !rows.iter().any(|r| compare(&r.name, &user.name).is_eq()) {
                 rows.push(Row {
                     name: user.name.clone(),
@@ -520,16 +526,15 @@ unsafe fn user_groups(name: &str, local: Option<DWORD>) -> Result<Vec<Row>, DWOR
         }
     } else {
         let state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
-        if !state
+        let Some(user) = state
             .added_users
             .iter()
-            .any(|u| compare(&u.name, name).is_eq())
-        {
+            .find(|u| compare(&u.name, name).is_eq())
+        else {
             return Err(super::NERR_USER_NOT_FOUND);
-        }
-        // The NetAPI-only user has no SAM alias SID. Its local primary
-        // group is the same one advertised by NetUserGetInfo.
-        groups.push((DOMAIN_GROUP_RID_USERS, GROUP_ATTRIBUTES));
+        };
+        sids.push(make_user_sid(user.rid));
+        groups.extend(user.groups.iter().map(|id| (*id, GROUP_ATTRIBUTES)));
     }
 
     let mut rows = Vec::new();
@@ -546,6 +551,12 @@ unsafe fn user_groups(name: &str, local: Option<DWORD>) -> Result<Vec<Row>, DWOR
                     name,
                     ..Row::default()
                 });
+            }
+        }
+        let state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
+        for alias in &state.added_groups {
+            if alias.members.iter().any(|id| sids.contains(&make_user_sid(*id))) {
+                rows.push(Row { name: alias.name.clone(), ..Row::default() });
             }
         }
     } else {
@@ -639,18 +650,7 @@ unsafe fn alias_members(name: &str, level: DWORD) -> Result<Vec<Row>, DWORD> {
     } else if let Some(id) = account_id(&domain, Objects::Aliases, name)? {
         (&domain, id)
     } else {
-        // NetLocalGroupAdd creates an empty alias without altering the
-        // underlying SAM's memberships.
-        let state = sam_state().lock().unwrap_or_else(|e| e.into_inner());
-        return if state
-            .added_groups
-            .iter()
-            .any(|g| compare(&g.name, name).is_eq())
-        {
-            Ok(Vec::new())
-        } else {
-            Err(super::ERROR_NO_SUCH_ALIAS)
-        };
+        return membership::members(name, level, &domain);
     };
     let mut alias = null_mut();
     check(sam::SamOpenAlias(source.0, 0, id, &mut alias))?;

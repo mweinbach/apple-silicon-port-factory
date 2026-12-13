@@ -300,6 +300,29 @@ struct VideoMemoryInfo {
     current_reservation: u64,
 }
 
+// One UMA adapter and one guest process. Both IDXGIAdapter3 and KMT
+// describe this same minimum-working-set hint in bytes. It does not
+// allocate physical memory or change the host's memory pressure policy.
+static LOCAL_RESERVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn video_memory_reservation() -> u64 {
+    LOCAL_RESERVATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn change_video_memory_reservation(node: u32, group: u32, bytes: u64) -> bool {
+    if node != 0 || group > 1 {
+        return false;
+    }
+    if group == 1 {
+        return bytes == 0;
+    }
+    if bytes != 0 && bytes > mtl::dynamic_vram_budget().0 / 2 {
+        return false;
+    }
+    LOCAL_RESERVATION.store(bytes, std::sync::atomic::Ordering::Release);
+    true
+}
+
 unsafe extern "win64" fn query_video_memory_info(_this: PA, node: u32, group: u32, out: *mut VideoMemoryInfo) -> HRESULT {
     if out.is_null() || node != 0 {
         return E_INVALIDARG;
@@ -311,7 +334,7 @@ unsafe extern "win64" fn query_video_memory_info(_this: PA, node: u32, group: u3
             budget,
             current_usage,
             available_for_reservation: budget / 2,
-            current_reservation: 0,
+            current_reservation: video_memory_reservation(),
         },
         // NON_LOCAL: Windows reports a sysmem segment for UMA parts; we do not
         // allocate anything there.
@@ -322,8 +345,8 @@ unsafe extern "win64" fn query_video_memory_info(_this: PA, node: u32, group: u3
     S_OK
 }
 
-unsafe extern "win64" fn set_video_memory_reservation(_this: PA, _node: u32, _group: u32, _bytes: u64) -> HRESULT {
-    S_OK
+unsafe extern "win64" fn set_video_memory_reservation(_this: PA, node: u32, group: u32, bytes: u64) -> HRESULT {
+    if change_video_memory_reservation(node, group, bytes) { S_OK } else { E_INVALIDARG }
 }
 
 /// Pure-integer leaf `IDXGIAdapter` / `IDXGIOutput` COM methods (`<= 8` integer args,
@@ -764,32 +787,91 @@ fn next_output_owner_id() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Per-output logical ownership table (`monitor_id -> Vec<(output_owner_id, device_ptr, exclusive)>`).
-///
-/// Tracks every outstanding `IDXGIOutput::TakeOwnership` acquisition (both exclusive and
-/// concurrent nonexclusive owners across distinct output objects) under a single mutex.
-fn output_owners() -> &'static std::sync::Mutex<std::collections::HashMap<u32, Vec<(u64, usize, bool)>>> {
-    static OWNERS: OnceLock<std::sync::Mutex<std::collections::HashMap<u32, Vec<(u64, usize, bool)>>>> =
-        OnceLock::new();
-    OWNERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+/// Serialize IDXGIOutput::TakeOwnership with KMT source ownership. A KMT
+/// device is an integer token in a separate namespace from COM pointers.
+#[derive(Default)]
+struct OutputOwners {
+    dxgi: std::collections::HashMap<u32, Vec<(u64, usize, bool)>>,
+    kmt: std::collections::HashMap<u32, (u32, u32)>, // monitor -> (device, owner type)
+}
+
+fn output_owners() -> &'static std::sync::Mutex<OutputOwners> {
+    static OWNERS: OnceLock<std::sync::Mutex<OutputOwners>> = OnceLock::new();
+    OWNERS.get_or_init(Default::default)
+}
+
+/// Apply a validated, duplicate-free list atomically. Owner transitions
+/// follow the single- and two-device cases in Wine 12.0-rc2
+/// dlls/win32u/tests/d3dkmt.c (Henri Verbeet, Zhiyi Zhang, Rémi Bernon,
+/// LGPL-2.1-or-later). An emulated owner excludes other devices without
+/// occluding the guest compositor. An empty list releases every source.
+pub(crate) fn update_kmt_owners(device: u32, updates: &[(u32, u32)]) -> Result<(), NTSTATUS> {
+    const INVALID: NTSTATUS = 0xc000_000du32 as i32;
+    const BUSY: NTSTATUS = 0xc01e_0342u32 as i32;
+    let mut map = output_owners().lock().unwrap_or_else(|e| e.into_inner());
+    if updates.is_empty() {
+        map.kmt.retain(|_, (owner, _)| *owner != device);
+        return Ok(());
+    }
+    for &(monitor, mode) in updates {
+        if !matches!(mode, 0 | 1 | 2 | 4) {
+            return Err(INVALID);
+        }
+        if let Some(&(owner, current)) = map.kmt.get(&monitor) {
+            if owner == device && matches!((current, mode), (2, 1 | 4) | (4, 2)) {
+                return Err(INVALID);
+            }
+            if owner != device && mode != 0 {
+                return Err(BUSY);
+            }
+        }
+        if mode == 1 || (mode != 0 && map.dxgi.contains_key(&monitor)) {
+            return Err(BUSY);
+        }
+    }
+    map.kmt.try_reserve(updates.len()).map_err(|_| 0xc000_0017u32 as i32)?;
+    for &(monitor, mode) in updates {
+        if mode != 0 {
+            map.kmt.insert(monitor, (device, mode));
+        } else if map.kmt.get(&monitor).is_some_and(|&(owner, _)| owner == device) {
+            map.kmt.remove(&monitor);
+        }
+    }
+    Ok(())
 }
 
 /// Read the same guest ownership state used by IDXGIOutput::TakeOwnership.
 /// KMT callers receive the ownership bit, never an owner's device pointer.
 pub(crate) fn monitor_exclusively_owned(monitor_id: u32) -> bool {
-    output_owners()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let map = output_owners().lock().unwrap_or_else(|e| e.into_inner());
+    map.kmt.get(&monitor_id).is_some_and(|&(_, mode)| mode == 2) || map.dxgi
         .get(&monitor_id)
         .is_some_and(|entries| entries.iter().any(|&(_, _, exclusive)| exclusive))
 }
 
+pub(crate) fn kmt_exclusive_owner(monitor_id: u32, device: u32) -> bool {
+    let map = output_owners().lock().unwrap_or_else(|e| e.into_inner());
+    map.kmt.get(&monitor_id) == Some(&(device, 2))
+}
+
+pub(crate) fn vidpn_owner_type(monitor_id: u32) -> u32 {
+    let map = output_owners().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, mode)) = map.kmt.get(&monitor_id) {
+        return mode;
+    }
+    match map.dxgi.get(&monitor_id) {
+        Some(entries) if entries.iter().any(|&(_, _, exclusive)| exclusive) => 2,
+        Some(entries) if !entries.is_empty() => 1,
+        _ => 0,
+    }
+}
+
 fn release_monitor_ownership(monitor_id: u32, owner_id: u64) {
     if let Ok(mut map) = output_owners().lock() {
-        if let Some(entries) = map.get_mut(&monitor_id) {
+        if let Some(entries) = map.dxgi.get_mut(&monitor_id) {
             entries.retain(|&(oid, _, _)| oid != owner_id);
             if entries.is_empty() {
-                map.remove(&monitor_id);
+                map.dxgi.remove(&monitor_id);
             }
         }
     }
@@ -797,7 +879,7 @@ fn release_monitor_ownership(monitor_id: u32, owner_id: u64) {
 
 /// Hardware VBlank synchronization via CoreVideo `CVDisplayLink` on macOS, with
 /// monotonic refresh-phase pacing when no physical display is attached (headless/CI/iOS).
-mod vblank {
+pub(crate) mod vblank {
     #[cfg(target_os = "macos")]
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     #[cfg(target_os = "macos")]
@@ -993,14 +1075,14 @@ unsafe extern "win64" fn take_ownership(this: PO, dev: *mut c_void, excl: BOOL) 
     let dev_key = dev as usize;
     let exclusive = excl != 0;
     let mut map = output_owners().lock().unwrap();
-    if map.get(&out.monitor_id).is_some_and(|entries| {
+    if map.kmt.contains_key(&out.monitor_id) || map.dxgi.get(&out.monitor_id).is_some_and(|entries| {
         entries.iter().any(|&(oid, owner_dev, owner_excl)| {
             oid != out.owner_id && owner_dev != dev_key && (owner_excl || exclusive)
         })
     }) {
         return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     }
-    let entries = map.entry(out.monitor_id).or_default();
+    let entries = map.dxgi.entry(out.monitor_id).or_default();
     if let Some(existing) = entries.iter_mut().find(|(oid, _, _)| *oid == out.owner_id) {
         *existing = (out.owner_id, dev_key, exclusive);
     } else {

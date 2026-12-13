@@ -2,6 +2,8 @@
 //! `ID3D12ShaderReflection`, constant buffer/variable/type interfaces) and
 //! structured disassembly (`D3DDisassemble`).
 
+mod library;
+
 use super::dxbc::{rd_cstr, ParsedDxbc};
 use crate::d3d12::com::{self, Class, ComClass, Guid, Obj};
 use crate::strings::{le_u16, le_u32, le_u64};
@@ -1308,6 +1310,7 @@ pub(super) enum ReflectionApi {
     D3D12,
     D3D11_47,
     D3D11_43,
+    D3D11_42,
 }
 
 pub(super) fn iid_to_reflection_api(iid: &Guid) -> Option<ReflectionApi> {
@@ -1315,7 +1318,9 @@ pub(super) fn iid_to_reflection_api(iid: &Guid) -> Option<ReflectionApi> {
         Some(ReflectionApi::D3D12)
     } else if *iid == IID_ID3D11_SHADER_REFLECTION_47 {
         Some(ReflectionApi::D3D11_47)
-    } else if *iid == IID_ID3D11_SHADER_REFLECTION_43 || *iid == IID_ID3D11_SHADER_REFLECTION_42 {
+    } else if *iid == IID_ID3D11_SHADER_REFLECTION_42 {
+        Some(ReflectionApi::D3D11_42)
+    } else if *iid == IID_ID3D11_SHADER_REFLECTION_43 {
         Some(ReflectionApi::D3D11_43)
     } else {
         None
@@ -2394,7 +2399,7 @@ unsafe fn write_resource_binding_desc(
         ReflectionApi::D3D12 => {
             (dst as *mut D3d12ShaderInputBindDesc).write_unaligned(*src);
         }
-        ReflectionApi::D3D11_47 | ReflectionApi::D3D11_43 => {
+        ReflectionApi::D3D11_47 | ReflectionApi::D3D11_43 | ReflectionApi::D3D11_42 => {
             let d11 = D3d11ShaderInputBindDesc {
                 name: src.name,
                 input_type: src.input_type,
@@ -2432,7 +2437,7 @@ unsafe fn write_sig_param_desc(
     dst: *mut c_void,
 ) {
     match api {
-        ReflectionApi::D3D11_43 => {
+        ReflectionApi::D3D11_43 | ReflectionApi::D3D11_42 => {
             let d43 = D3d11SignatureParameterDesc43 {
                 semantic_name: src.semantic_name,
                 semantic_index: src.semantic_index,
@@ -2725,7 +2730,11 @@ fn mask_to_str(mask: u8) -> String {
     s
 }
 
-pub(super) fn format_disassembly(bytes: &[u8], flags: u32, comments: Option<&str>) -> Option<String> {
+pub(super) fn disassembly_preamble<'a>(
+    bytes: &'a [u8],
+    flags: u32,
+    comments: Option<&str>,
+) -> Option<(ParsedDxbc<'a>, ParsedReflection, String)> {
     use std::fmt::Write as _;
 
     let dxbc = ParsedDxbc::parse(bytes)?;
@@ -2862,6 +2871,18 @@ pub(super) fn format_disassembly(bytes: &[u8], flags: u32, comments: Option<&str
     let maj = (refl.version >> 4) & 0xF;
     let min = refl.version & 0xF;
     let _ = writeln!(out, "{}_{}_{}", shader_kind_prefix(kind), maj, min);
+
+    Some((dxbc, refl, out))
+}
+
+pub(super) fn format_disassembly(bytes: &[u8], flags: u32, comments: Option<&str>) -> Option<String> {
+    use std::fmt::Write as _;
+    let (dxbc, refl, mut out) = disassembly_preamble(bytes, flags, comments)?;
+    if let Some(instructions) = super::trace::instructions(bytes, flags) {
+        out.push_str(&instructions);
+        let _ = writeln!(out, "// Approximately {} instruction slots used", refl.instruction_count);
+        return Some(out);
+    }
 
     if refl.thread_group_size != [0, 0, 0] {
         let [x, y, z] = refl.thread_group_size;

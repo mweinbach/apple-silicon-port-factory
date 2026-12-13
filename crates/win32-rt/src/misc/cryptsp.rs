@@ -19,14 +19,8 @@ use std::sync::{Mutex, OnceLock};
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
-const NTE_BAD_UID: u32 = 0x8009_0001;
-const NTE_BAD_TYPE: u32 = 0x8009_000A;
 const NTE_PROV_TYPE_NOT_DEF: u32 = 0x8009_0017;
 
-const PP_PROVTYPE: u32 = 16;
-const PP_CLIENT_HWND: u32 = 1;
-const PP_KEYEXCHANGE_PIN: u32 = 32;
-const PP_SIGNATURE_PIN: u32 = 33;
 const NTE_BAD_FLAGS: u32 = 0x8009_0009;
 const NTE_BAD_PROVIDER: u32 = 0x8009_0013;
 const NTE_BAD_PROV_TYPE: u32 = 0x8009_0014;
@@ -395,20 +389,10 @@ pub unsafe extern "win64" fn CryptGetProvParam(
 pub unsafe extern "win64" fn CryptSetProvParam(
     h_prov: usize,
     dw_param: u32,
-    _pb_data: *const u8,
-    _dw_flags: u32,
+    pb_data: *const u8,
+    dw_flags: u32,
 ) -> BOOL {
-    let mut pt = 0u32;
-    let mut len = 4u32;
-    if advapi32::CryptGetProvParam(h_prov, PP_PROVTYPE, &mut pt as *mut u32 as *mut u8, &mut len, 0)
-        == FALSE
-    {
-        return set_err(NTE_BAD_UID);
-    }
-    match dw_param {
-        PP_CLIENT_HWND | PP_KEYEXCHANGE_PIN | PP_SIGNATURE_PIN => TRUE,
-        _ => set_err(NTE_BAD_TYPE),
-    }
+    advapi32::CryptSetProvParam(h_prov, dw_param, pb_data, dw_flags)
 }
 
 pub unsafe extern "win64" fn CryptSignHashA(
@@ -801,6 +785,25 @@ mod tests {
     const CALG_AES_128: u32 = 0x0000_660E;
     const CRYPT_EXPORTABLE: u32 = 0x0000_0001;
     const HP_HASHVAL: u32 = 0x0002;
+
+    #[test]
+    fn signature_aliases_never_accept_unverified_input() {
+        type Check = unsafe extern "win64" fn(LPCSTR) -> BOOL;
+        for verify in [
+            cryptbase::SystemFunction035 as Check,
+            CheckSignatureInFile,
+            SystemFunction035,
+        ] {
+            unsafe {
+                assert_eq!(verify(std::ptr::null()), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(verify(b"\0".as_ptr()), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(verify(b"unverified.dll\0".as_ptr()), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_CALL_NOT_IMPLEMENTED);
+            }
+        }
+    }
 
     #[test]
     fn local_provider_preferences_are_scoped_and_used_by_acquire() {

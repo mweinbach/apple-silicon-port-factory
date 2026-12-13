@@ -1,5 +1,5 @@
 // ODBCCU32 shares statement state with ODBC32. Its slot 6 is unrelated
-// to SQLColAttributes and must stay absent until the proper API exists.
+// to SQLColAttributes. Check the Wine declaration without calling it.
 #undef _WIN32_WINNT
 #include "check.h"
 #include <sql.h>
@@ -22,7 +22,10 @@ int main(void) {
     LOAD(driver, SQLDisconnect);
     LOAD(driver, SQLColAttributes);
     CHECK((void *)p_SQLColAttributes == (void *)GetProcAddress(driver, MAKEINTRESOURCEA(6)));
-    CHECK(!GetProcAddress(cursor, MAKEINTRESOURCEA(6)));
+    FARPROC release = GetProcAddress(cursor, "ReleaseCLStmtResources");
+    CHECK(release && release == GetProcAddress(cursor, MAKEINTRESOURCEA(6)));
+    CHECK((void *)release != (void *)p_SQLColAttributes);
+    CHECK(!GetProcAddress(cursor, MAKEINTRESOURCEA(24)));
     CHECK(GetLastError() == ERROR_PROC_NOT_FOUND);
     CHECK(!GetProcAddress(cursor, "SQLColAttributes"));
     CHECK(!GetProcAddress(cursor, "SQLAllocHandle"));

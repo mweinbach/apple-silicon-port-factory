@@ -9,20 +9,38 @@ mod cache;
 mod callbacks;
 mod dates;
 mod http;
+pub(in crate::misc) use http::dav::{check_dav_a, check_dav_w};
 mod proxy;
+pub use proxy::settings::{
+    WinHttpFreeProxySettings, WinHttpGetProxySettingsVersion, WinHttpReadProxySettings,
+    WinHttpResetAutoProxy, WinHttpWriteProxySettings, WINHTTP_PROXY_SETTINGS,
+};
+// @exports WinHttpFreeProxySettings WinHttpGetProxySettingsVersion WinHttpReadProxySettings
+// @exports WinHttpResetAutoProxy WinHttpWriteProxySettings
+
 mod resolver;
 pub use resolver::{
-    WinHttpCreateProxyResolver, WinHttpFreeProxyResult, WinHttpGetProxyForUrlEx,
-    WinHttpGetProxyForUrlEx2,
-    WinHttpGetProxyResult, WINHTTP_PROXY_RESULT, WINHTTP_PROXY_RESULT_ENTRY,
+    WinHttpCreateProxyResolver, WinHttpFreeProxyResult, WinHttpFreeProxyResultEx,
+    WinHttpGetProxyForUrlEx, WinHttpGetProxyForUrlEx2, WinHttpGetProxyResult,
+    WinHttpGetProxyResultEx, WINHTTP_PROXY_RESULT, WINHTTP_PROXY_RESULT_ENTRY, WINHTTP_PROXY_RESULT_EX,
 };
 // @exports WinHttpCreateProxyResolver WinHttpGetProxyForUrlEx WinHttpGetProxyForUrlEx2 WinHttpGetProxyResult WinHttpFreeProxyResult
+// @exports WinHttpGetProxyResultEx WinHttpFreeProxyResultEx
+
+pub(super) mod service;
+mod socket;
+pub use socket::{
+    WinHttpWebSocketClose, WinHttpWebSocketCompleteUpgrade, WinHttpWebSocketQueryCloseStatus,
+    WinHttpWebSocketReceive, WinHttpWebSocketSend, WinHttpWebSocketShutdown,
+};
+// @exports WinHttpWebSocketClose WinHttpWebSocketCompleteUpgrade WinHttpWebSocketQueryCloseStatus
+// @exports WinHttpWebSocketReceive WinHttpWebSocketSend WinHttpWebSocketShutdown
 
 mod state;
 pub(super) mod upload;
 mod url;
 pub(super) use dates::parse_wininet_date;
-pub(super) use proxy::wininet_proxy_bypass;
+pub(super) use proxy::{discover_proxy, refresh_wininet_settings, wininet_proxy_bypass};
 pub(super) use url::percent_escape_bytes;
 
 pub use state::{
@@ -136,6 +154,9 @@ pub unsafe extern "win64" fn WinHttpGetProxyForUrl(
     {
         return proxy::finish(Err(ERROR_INVALID_PARAMETER));
     }
+    if let Err(error) = proxy::check_execution_mode(opts.dw_flags) {
+        return proxy::finish(Err(error));
+    }
     // Wine falls back to WinHttpGetDefaultProxyConfiguration. The
     // NO_DIRECTACCESS bit disables Microsoft's DirectAccess discovery,
     // which we never perform. It does not disable a static direct entry.
@@ -153,11 +174,7 @@ pub unsafe extern "win64" fn WinHttpDetectAutoProxyConfigUrl(
     auto_detect_flags: u32,
     auto_config_url: *mut LPWSTR,
 ) -> BOOL {
-    if auto_detect_flags == 0 || auto_config_url.is_null() {
-        return proxy::finish(Err(ERROR_INVALID_PARAMETER));
-    }
-    strings::wr(auto_config_url, std::ptr::null_mut());
-    proxy::finish(Err(ERROR_WINHTTP_AUTODETECTION_FAILED))
+    proxy::finish(proxy::discover_wide(auto_detect_flags, auto_config_url))
 }
 
 pub unsafe extern "win64" fn IsNetworkAlive(flags: *mut u32) -> BOOL {
@@ -180,12 +197,16 @@ pub unsafe extern "win64" fn IsNetworkAlive(flags: *mut u32) -> BOOL {
     }
 }
 
+mod sensapi;
+// @exports IsDestinationReachableA IsDestinationReachableW
+pub use sensapi::{IsDestinationReachableA, IsDestinationReachableW};
+
 pub unsafe extern "win64" fn WinHttpOpen(
     user_agent: LPCWSTR,
     access_type: u32,
     proxy_name: LPCWSTR,
     proxy_bypass: LPCWSTR,
-    _flags: u32,
+    flags: u32,
 ) -> usize {
     // The runtime only has a direct transport. Never downgrade a request
     // for a specific proxy or automatic proxy discovery to a direct socket.
@@ -207,7 +228,9 @@ pub unsafe extern "win64" fn WinHttpOpen(
             return 0;
         }
     }
-    let handle = state::open_session_impl(strings::read_wide_z_opt(user_agent, DEFAULT_MAX_STR_LEN), false);
+    let handle = state::open_session_impl(
+        strings::read_wide_z_opt(user_agent, DEFAULT_MAX_STR_LEN), false, flags, access_type,
+    );
     if handle != 0 {
         crate::teb::set_last_error(0);
     }
@@ -438,6 +461,41 @@ pub unsafe extern "win64" fn WinHttpCloseHandle(h_internet: usize) -> BOOL {
 // Their legacy WinHTTP names remain available for existing callers.
 // ---------------------------------------------------------------------------
 
+pub(super) fn wininet_offline() -> bool {
+    state::is_offline_mode()
+}
+
+pub(super) fn wininet_origin(url: &str) -> Result<(bool, &str, u16), u32> {
+    let parsed = url::parse_url_parts(url)?;
+    Ok((parsed.is_https, &url[parsed.host_start..parsed.host_end], parsed.port))
+}
+
+pub(super) fn wininet_peer_certificates(url: &str) -> Option<std::sync::Arc<[Vec<u8>]>> {
+    let (true, host, port) = wininet_origin(url).ok()? else { return None };
+    let mut keys = HANDLES.keys();
+    keys.sort_unstable();
+    keys.into_iter().rev().find_map(|id| HANDLES.with(id, |obj| {
+        let WinHttpHandle::Request(req) = obj else { return None };
+        if !req.callback.wininet() { return None; }
+        let peer = req.response.as_ref()?.peer_certificates.as_ref()?;
+        let (true, target, destination) = wininet_origin(&req.effective_url).ok()? else { return None };
+        (destination == port && target.eq_ignore_ascii_case(host)).then(|| peer.clone())
+    }).flatten())
+}
+
+// Some(0) means a valid HTTP request without a response status yet.
+pub(super) fn wininet_request_status(handle: usize) -> Result<Option<u16>, u32> {
+    HANDLES.with(handle, |obj| {
+        if !obj.callback().wininet() {
+            return Err(ERROR_INVALID_HANDLE);
+        }
+        Ok(match obj {
+            WinHttpHandle::Request(req) => Some(req.response.as_ref().map_or(0, |r| r.status_code)),
+            _ => None,
+        })
+    }).unwrap_or(Err(ERROR_INVALID_HANDLE))
+}
+
 pub unsafe extern "win64" fn InternetGetConnectedState(flags: *mut u32, reserved: u32) -> BOOL {
     if reserved != 0 {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
@@ -491,7 +549,7 @@ pub unsafe extern "win64" fn InternetOpenW(
     if !validate_internet_session(access_type, !proxy.is_null() || !bypass.is_null(), flags) {
         return 0;
     }
-    state::open_session_impl(strings::read_wide_z_opt(agent, DEFAULT_MAX_STR_LEN), true)
+    state::open_session_impl(strings::read_wide_z_opt(agent, DEFAULT_MAX_STR_LEN), true, flags, access_type)
 }
 
 pub unsafe extern "win64" fn InternetOpenA(
@@ -504,7 +562,7 @@ pub unsafe extern "win64" fn InternetOpenA(
     if !validate_internet_session(access_type, !proxy.is_null() || !bypass.is_null(), flags) {
         return 0;
     }
-    state::open_session_impl(strings::read_ansi_z_opt(agent, DEFAULT_MAX_STR_LEN), true)
+    state::open_session_impl(strings::read_ansi_z_opt(agent, DEFAULT_MAX_STR_LEN), true, flags, access_type)
 }
 
 pub unsafe extern "win64" fn InternetConnectW(
@@ -518,8 +576,10 @@ pub unsafe extern "win64" fn InternetConnectW(
     context: usize,
 ) -> usize {
     if service != 3 { // INTERNET_SERVICE_HTTP
-        crate::teb::set_last_error(if matches!(service, 1 | 2) { err::ERROR_NOT_SUPPORTED } else { ERROR_INVALID_PARAMETER });
-        return 0;
+        return service::connect(
+            session, server_name.cast(), server_port, !_user_name.is_null() || !_password.is_null(),
+            service, _flags, context, true,
+        );
     }
     let Some(host) = strings::read_wide_z_opt(server_name, DEFAULT_MAX_STR_LEN) else {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
@@ -539,8 +599,10 @@ pub unsafe extern "win64" fn InternetConnectA(
     context: usize,
 ) -> usize {
     if service != 3 { // INTERNET_SERVICE_HTTP
-        crate::teb::set_last_error(if matches!(service, 1 | 2) { err::ERROR_NOT_SUPPORTED } else { ERROR_INVALID_PARAMETER });
-        return 0;
+        return service::connect(
+            session, server_name.cast(), server_port, !_user_name.is_null() || !_password.is_null(),
+            service, _flags, context, false,
+        );
     }
     let Some(host) = strings::read_ansi_z_opt(server_name, DEFAULT_MAX_STR_LEN) else {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
@@ -781,6 +843,9 @@ pub unsafe extern "win64" fn InternetReadFile(
         }
         return FALSE;
     }
+    if let Some(result) = service::read(request, buffer, bytes_to_read, bytes_read) {
+        return result;
+    }
     let result = WinHttpReadData(request, buffer, bytes_to_read, bytes_read);
     if result != FALSE {
         crate::teb::set_last_error(0);
@@ -796,6 +861,9 @@ pub unsafe extern "win64" fn InternetWriteFile(
     bytes_to_write: u32,
     bytes_written: *mut u32,
 ) -> BOOL {
+    if let Some(result) = service::write(request, buffer, bytes_to_write, bytes_written) {
+        return result;
+    }
     WinHttpWriteData(request, buffer, bytes_to_write, bytes_written)
 }
 
@@ -805,6 +873,9 @@ pub unsafe extern "win64" fn InternetQueryDataAvailable(
     _flags: u32,
     _context: usize,
 ) -> BOOL {
+    if let Some(result) = service::available(request, bytes_available, _flags, _context) {
+        return result;
+    }
     WinHttpQueryDataAvailable(request, bytes_available)
 }
 

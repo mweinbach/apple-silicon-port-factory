@@ -128,7 +128,15 @@ pub(super) fn update(entry: &ServiceEntry, status: SERVICE_STATUS) {
     // Serialize status publication with registration. No callbacks run
     // under these locks. A checkpoint update is not a state transition.
     let mut all = entry.notifications.lock().unwrap();
-    let old = std::mem::replace(&mut *entry.status.lock().unwrap(), status);
+    let old = {
+        let mut current = entry.status.lock().unwrap();
+        if status.dwCurrentState == super::SERVICE_STOPPED {
+            entry
+                .service_bits
+                .store(0, std::sync::atomic::Ordering::Release);
+        }
+        std::mem::replace(&mut *current, status)
+    };
     if !all.removed && status.dwCurrentState != old.dwCurrentState {
         broadcast(&mut all, status, state_bit(status.dwCurrentState));
     }

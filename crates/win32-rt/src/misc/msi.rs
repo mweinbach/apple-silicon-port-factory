@@ -16,8 +16,10 @@ mod compound;
 mod condition;
 mod descriptor;
 mod dialog;
+mod execution;
 mod feature;
 mod format;
+mod input;
 mod interchange;
 mod logging;
 mod preview;
@@ -25,6 +27,9 @@ mod registration;
 mod session;
 mod storage;
 mod ui;
+mod resources;
+mod signature;
+mod legacy;
 mod view;
 
 pub use condition::{
@@ -138,6 +143,61 @@ pub use session::{
 // @exports MsiGetTargetPathA MsiGetTargetPathW MsiSetFeatureAttributesA MsiSetFeatureAttributesW
 // @exports MsiSetTargetPathA MsiSetTargetPathW
 
+pub use registration::transaction::{
+    MsiBeginTransactionA, MsiBeginTransactionW, MsiEndTransaction, MsiJoinTransaction,
+};
+// @exports MsiBeginTransactionA MsiBeginTransactionW MsiEndTransaction MsiJoinTransaction
+
+pub use resources::{
+    MsiLoadStringA, MsiLoadStringW,
+};
+// @exports MsiLoadStringA MsiLoadStringW
+
+pub use ui::{
+    MsiProcessMessage,
+};
+// @exports MsiProcessMessage
+
+pub use signature::{
+    MsiGetFileSignatureInformationA, MsiGetFileSignatureInformationW,
+};
+// @exports MsiGetFileSignatureInformationA MsiGetFileSignatureInformationW
+
+pub use registration::advertise::{
+    MsiAdvertiseProductA, MsiAdvertiseProductW, MsiProcessAdvertiseScriptA,
+    MsiProcessAdvertiseScriptW, MsiAdvertiseScriptA, MsiAdvertiseScriptW, MsiAdvertiseProductExA,
+    MsiAdvertiseProductExW,
+};
+// @exports MsiAdvertiseProductA MsiAdvertiseProductW MsiProcessAdvertiseScriptA
+// @exports MsiProcessAdvertiseScriptW MsiAdvertiseScriptA MsiAdvertiseScriptW
+// @exports MsiAdvertiseProductExA MsiAdvertiseProductExW
+
+pub use registration::maintenance::{
+    MsiCollectUserInfoA, MsiCollectUserInfoW, MsiConfigureFeatureA, MsiConfigureFeatureW,
+    MsiInstallMissingComponentA, MsiInstallMissingComponentW, MsiInstallMissingFileA,
+    MsiInstallMissingFileW, MsiReinstallFeatureA, MsiReinstallFeatureW,
+};
+// @exports MsiCollectUserInfoA MsiCollectUserInfoW MsiConfigureFeatureA MsiConfigureFeatureW
+// @exports MsiInstallMissingComponentA MsiInstallMissingComponentW MsiInstallMissingFileA
+// @exports MsiInstallMissingFileW MsiReinstallFeatureA MsiReinstallFeatureW
+
+pub use registration::servicing::{
+    MsiApplyPatchA, MsiApplyPatchW, MsiRemovePatchesA, MsiRemovePatchesW,
+    MsiApplyMultiplePatchesA, MsiApplyMultiplePatchesW,
+};
+// @exports MsiApplyPatchA MsiApplyPatchW MsiRemovePatchesA MsiRemovePatchesW
+// @exports MsiApplyMultiplePatchesA MsiApplyMultiplePatchesW
+
+pub use legacy::{
+    Migrate10CachedPackagesA, Migrate10CachedPackagesW, __wine_msi_call_dll_function,
+};
+// @exports Migrate10CachedPackagesA Migrate10CachedPackagesW __wine_msi_call_dll_function
+
+pub use registration::sid_change::{
+    MsiNotifySidChangeA, MsiNotifySidChangeW,
+};
+// @exports MsiNotifySidChangeA MsiNotifySidChangeW
+
 use std::collections::{BTreeMap, HashMap};
 use format::format_msi_record_text;
 use view::MsiView;
@@ -160,8 +220,14 @@ use crate::types::*;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 
 pub static ORDINALS: &[(u16, &str)] = &[
+    (5, "MsiAdvertiseProductA"),
+    (6, "MsiAdvertiseProductW"),
     (7, "MsiCloseAllHandles"),
     (8, "MsiCloseHandle"),
+    (9, "MsiCollectUserInfoA"),
+    (10, "MsiCollectUserInfoW"),
+    (11, "MsiConfigureFeatureA"),
+    (14, "MsiConfigureFeatureW"),
     (15, "MsiConfigureProductA"),
     (16, "MsiConfigureProductW"),
     (17, "MsiCreateRecord"),
@@ -230,6 +296,10 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (80, "MsiGetTargetPathW"),
     (81, "MsiGetUserInfoA"),
     (82, "MsiGetUserInfoW"),
+    (83, "MsiInstallMissingComponentA"),
+    (84, "MsiInstallMissingComponentW"),
+    (85, "MsiInstallMissingFileA"),
+    (86, "MsiInstallMissingFileW"),
     (87, "MsiInstallProductA"),
     (88, "MsiInstallProductW"),
     (89, "MsiLocateComponentA"),
@@ -246,6 +316,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (98, "MsiPreviewBillboardW"),
     (99, "MsiPreviewDialogA"),
     (100, "MsiPreviewDialogW"),
+    (101, "MsiProcessAdvertiseScriptA"),
+    (102, "MsiProcessAdvertiseScriptW"),
+    (103, "MsiProcessMessage"),
     (104, "MsiProvideComponentA"),
     (105, "MsiProvideComponentFromDescriptorA"),
     (106, "MsiProvideComponentFromDescriptorW"),
@@ -268,6 +341,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (123, "MsiRecordSetStreamW"),
     (124, "MsiRecordSetStringA"),
     (125, "MsiRecordSetStringW"),
+    (126, "MsiReinstallFeatureA"),
+    (129, "MsiReinstallFeatureW"),
     (130, "MsiReinstallProductA"),
     (131, "MsiReinstallProductW"),
     (132, "MsiSequenceA"),
@@ -312,6 +387,10 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (171, "MsiFormatRecordW"),
     (172, "MsiGetComponentPathA"),
     (173, "MsiGetComponentPathW"),
+    (174, "MsiApplyPatchA"),
+    (175, "MsiApplyPatchW"),
+    (176, "MsiAdvertiseScriptA"),
+    (177, "MsiAdvertiseScriptW"),
     (178, "MsiGetPatchInfoA"),
     (179, "MsiGetPatchInfoW"),
     (180, "MsiEnumPatchesA"),
@@ -325,6 +404,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (193, "MsiUseFeatureExW"),
     (194, "MsiGetFileVersionA"),
     (195, "MsiGetFileVersionW"),
+    (196, "MsiLoadStringA"),
+    (197, "MsiLoadStringW"),
     (198, "MsiMessageBoxA"),
     (199, "MsiMessageBoxW"),
     (200, "MsiDecomposeDescriptorA"),
@@ -350,10 +431,22 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (220, "MsiEnumComponentCostsA"),
     (221, "MsiEnumComponentCostsW"),
     (222, "MsiCreateAndVerifyInstallerDirectory"),
+    (223, "MsiGetFileSignatureInformationA"),
+    (224, "MsiGetFileSignatureInformationW"),
     (225, "MsiProvideAssemblyA"),
     (226, "MsiProvideAssemblyW"),
+    (227, "MsiAdvertiseProductExA"),
+    (228, "MsiAdvertiseProductExW"),
+    (229, "MsiNotifySidChangeA"),
+    (230, "MsiNotifySidChangeW"),
     (231, "MsiOpenPackageExA"),
     (232, "MsiOpenPackageExW"),
+    (235, "Migrate10CachedPackagesA"),
+    (236, "Migrate10CachedPackagesW"),
+    (237, "MsiRemovePatchesA"),
+    (238, "MsiRemovePatchesW"),
+    (239, "MsiApplyMultiplePatchesA"),
+    (240, "MsiApplyMultiplePatchesW"),
     (241, "MsiExtractPatchXMLDataA"),
     (242, "MsiExtractPatchXMLDataW"),
     (243, "MsiGetPatchInfoExA"),
@@ -397,6 +490,10 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (281, "MsiSetExternalUIRecord"),
     (282, "MsiGetPatchFileListA"),
     (283, "MsiGetPatchFileListW"),
+    (284, "MsiBeginTransactionA"),
+    (285, "MsiBeginTransactionW"),
+    (286, "MsiEndTransaction"),
+    (287, "MsiJoinTransaction"),
     (289, "MsiEnumComponentsExA"),
     (290, "MsiEnumComponentsExW"),
     (291, "MsiEnumClientsExA"),
@@ -951,6 +1048,7 @@ fn read_str_bin(data: &[u8], cur: &mut usize) -> Option<String> {
 }
 
 struct MsiInstall {
+    messages: ui::Messages,
     log: Option<Arc<logging::Log>>,
     ui_level: INSTALLUILEVEL,
     db: Arc<Mutex<MsiDatabase>>,
@@ -975,6 +1073,7 @@ enum MsiObject {
     Install(MsiInstall),
     SummaryInfo(MsiSummaryInfo),
     Preview(preview::Session),
+    Transaction(Option<Box<registration::transaction::Transaction>>),
 }
 
 struct MsiGlobalState {
@@ -985,6 +1084,8 @@ struct MsiGlobalState {
     // All handles returned together by MsiGetPatchFileList share their
     // caller-visible array until the last of them closes.
     file_record_arrays: HashMap<MSIHANDLE, Arc<[AtomicU32]>>,
+    registration: registration::transaction::Registration,
+    running_installation: bool,
     ui_level: INSTALLUILEVEL,
     ui_owner: usize,
     ui_text: ui::Handler,
@@ -1000,6 +1101,8 @@ impl MsiGlobalState {
             owners: HashMap::new(),
             origins: HashMap::new(),
             file_record_arrays: HashMap::new(),
+            registration: Default::default(),
+            running_installation: false,
             ui_level: INSTALLUILEVEL_DEFAULT,
             ui_owner: 0,
             ui_text: Default::default(),
@@ -1111,7 +1214,8 @@ pub unsafe extern "win64" fn MsiCloseHandle(h: MSIHANDLE) -> u32 {
     {
         return ERROR_INVALID_HANDLE;
     }
-    if let Some(object) = st.handles.remove(&h) {
+    if let Some(mut object) = st.handles.remove(&h) {
+        registration::transaction::abandon(&mut object, &mut st.registration);
         if matches!(object, MsiObject::View(_)) {
             st.origins.retain(|_, origin| origin.view != h);
         }
@@ -1130,10 +1234,11 @@ pub unsafe extern "win64" fn MsiCloseAllHandles() -> u32 {
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
     let caller = std::thread::current().id();
     let mut closing = Vec::new();
-    let MsiGlobalState { handles, owners, origins, file_record_arrays, .. } = &mut *st;
+    let MsiGlobalState { handles, owners, origins, file_record_arrays, registration, .. } = &mut *st;
     owners.retain(|handle, owner| {
         if *owner == caller {
-            if let Some(object) = handles.remove(handle) {
+            if let Some(mut object) = handles.remove(handle) {
+                registration::transaction::abandon(&mut object, registration);
                 closing.push(object);
             }
             file_record_arrays.remove(handle);
@@ -2207,6 +2312,7 @@ unsafe fn create_install_session(
         modes: HashMap::new(),
         feature_attrs: HashMap::new(),
         feature_plan: Default::default(),
+        messages: Default::default(),
     }));
     drop(st);
     if let Some(log) = log {
@@ -2266,11 +2372,14 @@ pub unsafe extern "win64" fn MsiOpenProductW(
     if !registration::filelist::valid_cache_path(cached) {
         return ERROR_INSTALL_PACKAGE_OPEN_FAILED;
     }
-    let db = match open_database_inner(cached, MSIDBOPEN_READONLY, None) {
+    let mut db = match open_database_inner(cached, MSIDBOPEN_READONLY, None) {
         Ok(db) => db,
         Err(ERROR_OPEN_FAILED) => return ERROR_UNKNOWN_PRODUCT,
         Err(error) => return error,
     };
+    if let Err(error) = registration::servicing::opened(&prod, cached, &mut db) {
+        return error;
+    }
     create_install_session(Arc::new(Mutex::new(db)), Some(&prod), true, ph_product)
 }
 

@@ -20,6 +20,10 @@ pub type IoCompletionRoutine = unsafe extern "win64" fn(u32, u32, usize);
 
 #[derive(Clone, Copy)]
 pub enum ApcItem {
+    /// The native APC ABI carries three full-width pointer arguments.
+    Native { func: usize, params: [usize; 3] },
+    /// A plain thread alert interrupts an alertable wait without a callback.
+    Alert,
     User {
         func: ApcProc,
         param: usize,
@@ -62,6 +66,9 @@ pub struct ThreadObj {
     pub teb: AtomicUsize,
     pub exit_code: Guarded<Option<u32>>,
     pub apcs: Mutex<Vec<ApcItem>>,
+    /// Address-independent, coalescing alert used by NtWaitForAlertByThreadId.
+    pub(crate) tid_alert: OnceLock<Arc<handles::Event>>,
+    pub(crate) dll_detach_started: AtomicBool,
     /// Lock-free mirror of `!apcs.is_empty()` for zero-overhead `has_pending_apc()`.
     pub has_apc: AtomicBool,
     pub name: Mutex<String>,
@@ -132,6 +139,8 @@ impl ThreadObj {
             teb: AtomicUsize::new(0),
             exit_code: Guarded::new(None),
             apcs: Mutex::new(Vec::new()),
+            tid_alert: OnceLock::new(),
+            dll_detach_started: AtomicBool::new(false),
             has_apc: AtomicBool::new(false),
             name: Mutex::new(String::new()),
             suspend: Mutex::new(SuspendState {
@@ -1024,6 +1033,35 @@ struct StartInfo {
 /// identically for the guest and lifted runs and no thread outlives the run that made it.
 pub static NO_SPAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// Keep the bottom of the mapping separate from the usable pthread stack.
+// This is one 16 KiB page on Apple Silicon, including for a 4 KiB guest.
+const STACK_GUARD_SIZE: usize = 0x4000;
+
+/// Re-arm the fixed guard owned by this thread. An adopted pthread, a
+/// fiber, or a redirected guest TEB has no matching owned guard. Never
+/// derive the address passed to mprotect from guest-controlled fields.
+pub(crate) fn restore_current_stack_guard() -> bool {
+    let Some(obj) = current_thread_object() else { return false };
+    let t = teb::current_raw();
+    if t.is_null() || obj.teb.load(Ordering::Acquire) != t as usize {
+        return false;
+    }
+    let allocation = defer_lock(&obj.stack_alloc);
+    let Some((base, total)) = *allocation else { return false };
+    let low = base + STACK_GUARD_SIZE;
+    let high = base + total;
+    unsafe {
+        if obj.pthread.load(Ordering::Acquire) != libc::pthread_self() as usize
+            || teb::field::<usize>(t, teb::off::STACK_BASE) != high
+            || teb::field::<usize>(t, teb::off::STACK_LIMIT) != low
+            || teb::field::<usize>(t, teb::off::DEALLOCATION_STACK) != low
+        {
+            return false;
+        }
+        libc::mprotect(base as *mut c_void, STACK_GUARD_SIZE, libc::PROT_NONE) == 0
+    }
+}
+
 /// Create a host thread that runs Windows code. `body` runs after the TEB and
 /// static TLS are set up (and after DLL_THREAD_ATTACH unless `is_initial`).
 pub fn spawn(
@@ -1050,7 +1088,7 @@ pub fn spawn_with_start_address(
     }
     let page = 0x4000usize;
     let size = ((stack_size.max(8 * 1024 * 1024)) + page - 1) & !(page - 1);
-    let guard = page;
+    let guard = STACK_GUARD_SIZE;
     let total = size + guard;
     unsafe {
         let mem = libc::mmap(
@@ -1197,11 +1235,14 @@ pub fn finish_current_thread(code: u32) {
         crate::misc::ole32::clear_thread_state();
     }
     let t = teb::current_raw();
-    if !t.is_null() {
+    if !t.is_null() && !obj.as_ref().is_some_and(|worker| {
+        worker.dll_detach_started.swap(true, Ordering::AcqRel)
+    }) {
         if let Some(l) = crate::try_loader() {
             l.thread_detach(t);
         }
     }
+    discard_current_fls();
     // DllMain can still use RPC allocators during DLL_THREAD_DETACH.
     crate::misc::rpcrt4::clear_thread_state();
     if let Some(ref obj) = obj {
@@ -1245,7 +1286,17 @@ pub fn has_pending_apc() -> bool {
     unsafe { (*p).has_apc.load(Ordering::Acquire) }
 }
 
+thread_local! {
+    static ALERT_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn take_alert_delivery() -> bool {
+    ALERT_ONLY.with(|slot| slot.replace(false))
+}
+
 pub fn run_pending_apcs() {
+    let mut alerted = false;
+    let mut called = false;
     sched::flush_pending_qos();
     if let Some(t) = current_thread_object() {
         loop {
@@ -1263,10 +1314,25 @@ pub fn run_pending_apcs() {
                 }
             };
             match next {
+                Some(ApcItem::Alert) => alerted = true,
+                Some(ApcItem::Native { func, params }) => {
+                    called = true;
+                    // A null native routine only wakes the alertable wait.
+                    if func != 0 && crate::has_guest_dispatcher()
+                        && !crate::is_unregistered_host_text(func)
+                        && crate::kernel32::memory::inaccessible(func, 1, false).is_none()
+                    {
+                        unsafe {
+                            crate::call_guest8(func, params[0] as u64, params[1] as u64, params[2] as u64, 0, 0, 0, 0, 0);
+                        }
+                    }
+                }
                 Some(ApcItem::User { func, param }) => unsafe {
+                    called = true;
                     crate::call_guest8(func as usize, param as u64, 0, 0, 0, 0, 0, 0, 0);
                 },
                 Some(ApcItem::IoCompletion { func, err_code, bytes, overlapped, flags }) => unsafe {
+                    called = true;
                     crate::call_guest8(
                         func,
                         err_code as u64,
@@ -1283,6 +1349,20 @@ pub fn run_pending_apcs() {
             }
         }
     }
+    ALERT_ONLY.with(|slot| slot.set(alerted && !called));
+}
+
+pub(crate) fn queue_native_apc(t: &ThreadObj, routine: Option<usize>, params: [usize; 3]) {
+    {
+        let mut q = defer_lock(&t.apcs);
+        if let Some(func) = routine {
+            q.push(ApcItem::Native { func, params });
+        } else if !q.iter().any(|item| matches!(item, ApcItem::Alert)) {
+            q.push(ApcItem::Alert);
+        }
+        t.has_apc.store(true, Ordering::Release);
+    }
+    handles::notify_thread_apc(t.tid.load(Ordering::Relaxed) as u32);
 }
 
 pub fn queue_apc(t: &ThreadObj, f: ApcProc, param: usize) {
@@ -1444,10 +1524,17 @@ pub fn fls_set(i: u32, v: usize) {
             f.resize(i as usize + 1, 0);
         }
         f[i as usize] = v;
-    })
+    });
+    crate::ntdll::teardown::mirror_fls(i as usize, v);
+}
+
+pub(crate) fn discard_current_fls() {
+    FLS.with(|f| *f.borrow_mut() = Vec::new());
+    crate::ntdll::teardown::clear_fls_view(true);
 }
 
 pub(crate) fn run_fls_callbacks() {
+    crate::ntdll::teardown::clear_fls_view(false);
     let vals: Vec<usize> = FLS.with(|f| std::mem::take(&mut *f.borrow_mut()));
     for (i, v) in vals.into_iter().enumerate() {
         if v == 0 || i >= MAX_FLS_SLOTS {
@@ -2100,6 +2187,33 @@ pub mod sched {
             })
             .join()
             .unwrap();
+        }
+
+        #[test]
+        fn stack_reset_uses_only_the_owned_mapping_and_rejects_a_switched_teb() {
+            use crate::kernel32::memory::{query, PAGE_NOACCESS, PAGE_READWRITE};
+            use crate::thread::{restore_current_stack_guard, spawn, STACK_GUARD_SIZE};
+            use crate::teb;
+            assert!(!std::thread::spawn(restore_current_stack_guard).join().unwrap());
+
+            let (send, recv) = std::sync::mpsc::channel();
+            let thread = spawn(Box::new(move || unsafe {
+                let t = teb::current_raw();
+                let low = teb::field::<usize>(t, teb::off::STACK_LIMIT);
+                let guard = low - STACK_GUARD_SIZE;
+                // Change only the emulated field, never unprotect a live stack.
+                teb::set_field(t, teb::off::STACK_LIMIT, low + STACK_GUARD_SIZE);
+                let switched = restore_current_stack_guard();
+                teb::set_field(t, teb::off::STACK_LIMIT, low);
+                let reset = crate::ucrt::runtime::_resetstkoflw();
+                let bottom = query(guard).map(|r| r.protect);
+                let first = query(low).map(|r| r.protect);
+                let _ = send.send((switched, reset, bottom, first));
+                0
+            }), 64 * 1024, false, false).unwrap();
+            let result = recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert_eq!(result, (false, 1, Some(PAGE_NOACCESS), Some(PAGE_READWRITE)));
+            drop(thread);
         }
 
         #[test]

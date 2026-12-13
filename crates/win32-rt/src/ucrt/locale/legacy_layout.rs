@@ -424,13 +424,17 @@ impl Drop for MbcRef {
     }
 }
 
-pub(super) struct LegacyLayout {
+pub(crate) struct LegacyLayout {
     locale: LocRef,
     mbc: MbcRef,
 }
 
 impl LegacyLayout {
-    pub(super) fn pointers(&self) -> (*mut c_void, *mut c_void) {
+    pub(super) fn borrow_locinfo(&mut self, source: &LegacyLayout) {
+        self.locale = source.locale.clone();
+    }
+
+    pub(crate) fn pointers(&self) -> (*mut c_void, *mut c_void) {
         (
             ptr::from_ref(&self.locale.0.view).cast_mut().cast(),
             Arc::as_ptr(&self.mbc.0).cast_mut().cast(),

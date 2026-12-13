@@ -18,6 +18,8 @@ use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex};
 
 mod configuration;
+// @exports BCryptRegisterProvider BCryptUnregisterProvider
+pub use configuration::registration::{BCryptRegisterProvider, BCryptUnregisterProvider};
 // @exports BCryptRegisterConfigChangeNotify BCryptUnregisterConfigChangeNotify
 // @exports BCryptCreateContext BCryptDeleteContext BCryptConfigureContext
 // @exports BCryptAddContextFunction BCryptRemoveContextFunction BCryptConfigureContextFunction
@@ -38,6 +40,10 @@ pub use configuration::{
     BCryptQueryContextConfiguration, BCryptQueryContextFunctionConfiguration,
     BCryptQueryProviderRegistration, BCryptResolveProviders,
 };
+
+mod derivation;
+// @exports BCryptDeriveKeyCapi BCryptKeyDerivation
+pub use derivation::{BCryptDeriveKeyCapi, BCryptKeyDerivation};
 
 mod interfaces;
 // @exports GetCipherInterface GetHashInterface GetAsymmetricEncryptionInterface
@@ -83,6 +89,7 @@ const BCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE: u32 = 3;
 const BCRYPT_SECRET_AGREEMENT_INTERFACE: u32 = 4;
 const BCRYPT_SIGNATURE_INTERFACE: u32 = 5;
 const BCRYPT_RNG_INTERFACE: u32 = 6;
+const BCRYPT_KEY_DERIVATION_INTERFACE: u32 = 7;
 
 const BCRYPT_RSAPUBLIC_MAGIC: u32 = 0x3141_5352; // "RSA1"
 const BCRYPT_RSAPRIVATE_MAGIC: u32 = 0x3241_5352; // "RSA2"
@@ -2995,6 +3002,7 @@ struct BcryptBufferDesc {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AlgKind {
+    Derivation(derivation::Algorithm),
     Hash(Digest),
     AesCmac,
     AesGmac,
@@ -3013,6 +3021,7 @@ impl AlgKind {
             Self::Ecc { usage: EccUsage::Ecdh, .. } => BCRYPT_SECRET_AGREEMENT_INTERFACE,
             Self::Ecc { usage: EccUsage::Ecdsa, .. } => BCRYPT_SIGNATURE_INTERFACE,
             Self::Rng => BCRYPT_RNG_INTERFACE,
+            Self::Derivation(_) => BCRYPT_KEY_DERIVATION_INTERFACE,
         }
     }
 }
@@ -3145,7 +3154,7 @@ fn pseudo_alg(h: *mut c_void) -> Option<&'static Alg> {
         0x02F1 => Some(&ECDSA_P384),
         0x0301 => Some(&ECDSA_P521),
         0x0311 => Some(&RSA_SIGN),
-        _ => None,
+        id => derivation::pseudo(id),
     }
 }
 
@@ -3196,6 +3205,7 @@ struct Hash {
 }
 
 enum KeyData {
+    Derivation(derivation::KdfKey),
     Rsa(RsaKey),
     PendingRsa {
         bits: u32,
@@ -3356,7 +3366,7 @@ impl Alg {
 // The pseudo-handle table is also our list of supported primitives. Each
 // algorithm is listed once, independently of chaining mode or HMAC flags.
 fn cng_algorithms() -> impl Iterator<Item = &'static Alg> {
-    (0x01usize..=0x311)
+    (0x01usize..=0x391)
         .step_by(0x10)
         .filter_map(|id| pseudo_alg(id as *mut c_void))
         .filter(|a| !a.hmac && a.mode == CipherMode::Cbc)
@@ -3449,15 +3459,24 @@ pub unsafe extern "win64" fn BCryptEnumProviders(
     {
         return STATUS_NOT_FOUND;
     }
-    let name = wide_bytes(MS_PRIMITIVE_PROVIDER);
-    let buf = provider_buffer(8 + name.len(), false);
+    let mut names = vec![wide_bytes(MS_PRIMITIVE_PROVIDER)];
+    for entry in configuration::registration::snapshot() {
+        if entry.supports(&id) {
+            names.push(wide_bytes(&entry.name));
+        }
+    }
+    let header = names.len() * 8;
+    let buf = provider_buffer(header + names.iter().map(Vec::len).sum::<usize>(), false);
     if buf.is_null() {
         return STATUS_NO_MEMORY;
     }
-    let dest = buf.add(8);
-    std::ptr::copy_nonoverlapping(name.as_ptr(), dest, name.len());
-    buf.cast::<*mut u16>().write_unaligned(dest.cast());
-    count.write_unaligned(1);
+    let mut dest = buf.add(header);
+    for (index, name) in names.iter().enumerate() {
+        std::ptr::copy_nonoverlapping(name.as_ptr(), dest, name.len());
+        buf.cast::<*mut u16>().add(index).write_unaligned(dest.cast());
+        dest = dest.add(name.len());
+    }
+    count.write_unaligned(names.len() as u32);
     out.write_unaligned(buf.cast());
     STATUS_SUCCESS
 }
@@ -3578,12 +3597,15 @@ pub unsafe extern "win64" fn BCryptOpenAlgorithmProvider(out: *mut *mut c_void, 
     if (flags & !(BCRYPT_ALG_HANDLE_HMAC_FLAG | BCRYPT_HASH_REUSABLE_FLAG)) != 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    if !implementation.is_null()
-        && !crate::strings::from_wide(implementation).eq_ignore_ascii_case(MS_PRIMITIVE_PROVIDER)
-    {
-        return STATUS_NOT_FOUND;
-    }
     let name = crate::strings::from_wide(alg_id);
+    if !implementation.is_null() {
+        let provider = crate::strings::from_wide(implementation);
+        if !provider.eq_ignore_ascii_case(MS_PRIMITIVE_PROVIDER)
+            && !configuration::registration::find(&provider).is_some_and(|reg| reg.supports(&name))
+        {
+            return STATUS_NOT_FOUND;
+        }
+    }
     let hmac = flags & BCRYPT_ALG_HANDLE_HMAC_FLAG != 0;
     let reusable = flags & BCRYPT_HASH_REUSABLE_FLAG != 0;
     let upper = name.to_ascii_uppercase();
@@ -3594,27 +3616,31 @@ pub unsafe extern "win64" fn BCryptOpenAlgorithmProvider(out: *mut *mut c_void, 
     } else if upper == "AES-GMAC" {
         AlgKind::AesGmac
     } else if !hmac && !reusable {
-        match upper.as_str() {
-            "AES" => AlgKind::Symmetric(SymAlg::Aes),
-            "3DES" => AlgKind::Symmetric(SymAlg::Des3),
-            "3DES_112" => AlgKind::Symmetric(SymAlg::Des3_112),
-            "DES" => AlgKind::Symmetric(SymAlg::Des),
-            "RC2" => AlgKind::Symmetric(SymAlg::Rc2),
-            "RC4" => AlgKind::Symmetric(SymAlg::Rc4),
-            "RSA" | "RSA_SIGN" => AlgKind::Rsa,
-            "ECDSA_P256" => AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: Some(EccCurve::P256) },
-            "ECDSA_P384" => AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: Some(EccCurve::P384) },
-            "ECDSA_P521" => AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: Some(EccCurve::P521) },
-            "ECDSA" => AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: None },
-            "ECDH_P256" => AlgKind::Ecc { usage: EccUsage::Ecdh, curve: Some(EccCurve::P256) },
-            "ECDH_P384" => AlgKind::Ecc { usage: EccUsage::Ecdh, curve: Some(EccCurve::P384) },
-            "ECDH_P521" => AlgKind::Ecc { usage: EccUsage::Ecdh, curve: Some(EccCurve::P521) },
-            "ECDH" => AlgKind::Ecc { usage: EccUsage::Ecdh, curve: None },
-            "RNG" | "FIPS186DSARNG" => AlgKind::Rng,
-            _ => {
-                // Unknown algorithm identifier: Windows CNG returns STATUS_NOT_FOUND.
-                log::debug!("BCryptOpenAlgorithmProvider({name:?}, flags 0x{flags:x}) -> STATUS_NOT_FOUND");
-                return STATUS_NOT_FOUND;
+        if let Some(kind) = derivation::by_name(&upper) {
+            kind
+        } else {
+            match upper.as_str() {
+                "AES" => AlgKind::Symmetric(SymAlg::Aes),
+                "3DES" => AlgKind::Symmetric(SymAlg::Des3),
+                "3DES_112" => AlgKind::Symmetric(SymAlg::Des3_112),
+                "DES" => AlgKind::Symmetric(SymAlg::Des),
+                "RC2" => AlgKind::Symmetric(SymAlg::Rc2),
+                "RC4" => AlgKind::Symmetric(SymAlg::Rc4),
+                "RSA" | "RSA_SIGN" => AlgKind::Rsa,
+                "ECDSA_P256" => AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: Some(EccCurve::P256) },
+                "ECDSA_P384" => AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: Some(EccCurve::P384) },
+                "ECDSA_P521" => AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: Some(EccCurve::P521) },
+                "ECDSA" => AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: None },
+                "ECDH_P256" => AlgKind::Ecc { usage: EccUsage::Ecdh, curve: Some(EccCurve::P256) },
+                "ECDH_P384" => AlgKind::Ecc { usage: EccUsage::Ecdh, curve: Some(EccCurve::P384) },
+                "ECDH_P521" => AlgKind::Ecc { usage: EccUsage::Ecdh, curve: Some(EccCurve::P521) },
+                "ECDH" => AlgKind::Ecc { usage: EccUsage::Ecdh, curve: None },
+                "RNG" | "FIPS186DSARNG" => AlgKind::Rng,
+                _ => {
+                    // Unknown algorithm identifier: Windows CNG returns STATUS_NOT_FOUND.
+                    log::debug!("BCryptOpenAlgorithmProvider({name:?}, flags 0x{flags:x}) -> STATUS_NOT_FOUND");
+                    return STATUS_NOT_FOUND;
+                }
             }
         }
     } else {
@@ -3740,6 +3766,7 @@ pub unsafe extern "win64" fn BCryptGetProperty(h: *mut c_void, prop: *const u16,
             ("ObjectLength", _) => u32v(OBJECT_LENGTH),
             ("AlgorithmName", _) => wide_bytes(&a.name),
             ("PrimitiveType", _) => u32v(a.class()),
+            ("KeyLengths", AlgKind::Derivation(_)) => key_lengths(0, 16384, 8),
             ("IsKeyedHash", AlgKind::Hash(_)) => u32v(a.hmac as u32),
             ("IsKeyedHash", AlgKind::AesCmac | AlgKind::AesGmac) => u32v(1),
             ("IsReusableHash", AlgKind::Hash(_) | AlgKind::AesCmac | AlgKind::AesGmac) => u32v(a.reusable as u32),
@@ -3803,6 +3830,10 @@ pub unsafe extern "win64" fn BCryptGetProperty(h: *mut c_void, prop: *const u16,
     if let Some(k) = key(h) {
         let value = match (&k.data, p.as_str()) {
             (_, "ObjectLength") => u32v(OBJECT_LENGTH),
+            (KeyData::Derivation(key), "AlgorithmName") => wide_bytes(key.algorithm.name()),
+            (KeyData::Derivation(key), "KeyStrength" | "KeyLength") => u32v(key.bits),
+            (KeyData::Derivation(_), "KeyLengths") => key_lengths(0, 16384, 8),
+            (KeyData::Derivation(_), "PrimitiveType") => u32v(BCRYPT_KEY_DERIVATION_INTERFACE),
             (KeyData::Symmetric { alg, .. }, "BlockLength" | "BlockSizeList") => u32v(alg.block_size() as u32),
             (KeyData::Symmetric { key, .. }, "KeyLength" | "KeyStrength") => u32v((key.len() * 8) as u32),
             (KeyData::Symmetric { alg, .. }, "KeyLengths") => {
@@ -4793,7 +4824,23 @@ pub unsafe extern "win64" fn BCryptGenerateSymmetricKey(
     let Some(a) = alg(h_alg) else {
         return STATUS_INVALID_HANDLE;
     };
-    if ph_key.is_null() || secret.is_null() {
+    if ph_key.is_null() || (secret.is_null() && secret_len != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if let AlgKind::Derivation(kind) = a.kind {
+        if _flags != 0 || secret_len > 2048
+            || crate::kernel32::memory::inaccessible(secret as usize, secret_len as usize, false).is_some()
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if !_key_obj.is_null() && _key_obj_len < OBJECT_LENGTH {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let data = KeyData::Derivation(derivation::KdfKey::new(kind, bytes(secret, secret_len)));
+        ph_key.write_unaligned(Box::into_raw(Box::new(Key { magic: KEY_MAGIC, data })).cast());
+        return STATUS_SUCCESS;
+    }
+    if secret.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     let AlgKind::Symmetric(sym_alg) = a.kind else {
@@ -4835,6 +4882,7 @@ pub unsafe extern "win64" fn BCryptDuplicateKey(
         return STATUS_INVALID_HANDLE;
     };
     let dup = match &k.data {
+        KeyData::Derivation(key) => KeyData::Derivation(key.clone()),
         KeyData::Rsa(r) => KeyData::Rsa(r.clone()),
         KeyData::PendingRsa { bits } => KeyData::PendingRsa { bits: *bits },
         KeyData::Ecc(e) => KeyData::Ecc(e.clone()),
@@ -4944,6 +4992,15 @@ pub unsafe extern "win64" fn BCryptSetProperty(
     }
     let p = crate::strings::from_wide(prop);
     let in_bytes = bytes(input, input_len);
+
+    if matches!(p.as_str(), "HkdfHashAlgorithm" | "HkdfSaltAndFinalize" | "HkdfPrkAndFinalize") {
+        if _flags != 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let Some(k) = key_mut(h_obj) else { return STATUS_INVALID_HANDLE };
+        let KeyData::Derivation(ref mut key) = k.data else { return STATUS_NOT_SUPPORTED };
+        return key.set(&p, in_bytes);
+    }
 
     if p == "ChainingMode" {
         if in_bytes.len() < 2 || in_bytes.len() % 2 != 0 {
@@ -5685,14 +5742,14 @@ mod tests {
                 BCryptGetProperty(ha, w("MultiObjectLength").as_ptr(), multi_buf.as_mut_ptr(), 8, &mut got, 0),
                 STATUS_NOT_SUPPORTED
             );
-            // KDF algorithm providers require BCryptKeyDerivation key flow; reject honestly until implemented.
             for kdf_name in ["PBKDF2", "HKDF", "SP800_108_CTR_HMAC", "TLS1_2_KDF"] {
                 let mut h_kdf = std::ptr::null_mut();
                 assert_eq!(
                     BCryptOpenAlgorithmProvider(&mut h_kdf, w(kdf_name).as_ptr(), std::ptr::null(), 0),
-                    STATUS_NOT_FOUND
+                    STATUS_SUCCESS
                 );
-                assert!(h_kdf.is_null());
+                assert!(!h_kdf.is_null());
+                assert_eq!(BCryptCloseAlgorithmProvider(h_kdf, 0), STATUS_SUCCESS);
             }
             let mut hh = std::ptr::null_mut();
             assert_eq!(BCryptCreateHash(ha, &mut hh, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0), 0);

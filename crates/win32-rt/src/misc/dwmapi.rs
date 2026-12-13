@@ -15,8 +15,84 @@ use std::collections::HashMap;
 use std::ptr::null_mut;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[(102, "DwmEnableComposition")];
+mod contact;
+mod frame;
+mod iconic;
+mod presentation;
+mod record;
+mod thumbnail;
+
+pub use contact::DwmShowContact;
+// @exports DwmShowContact
+pub use frame::{DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea};
+// @exports DwmEnableBlurBehindWindow DwmExtendFrameIntoClientArea
+pub use iconic::{DwmInvalidateIconicBitmaps, DwmSetIconicLivePreviewBitmap, DwmSetIconicThumbnail};
+pub use presentation::{
+    DwmAttachMilContent, DwmDetachMilContent, DwmEnableMMCSS, DwmGetGraphicsStreamClient,
+    DwmGetGraphicsStreamTransformHint, DwmModifyPreviousDxFrameDuration, DwmSetDxFrameDuration,
+    DwmSetPresentParameters,
+};
+// @exports DwmAttachMilContent DwmDetachMilContent DwmEnableMMCSS DwmGetGraphicsStreamClient
+// @exports DwmGetGraphicsStreamTransformHint DwmModifyPreviousDxFrameDuration DwmSetDxFrameDuration
+// @exports DwmSetPresentParameters
+pub use thumbnail::{
+    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+    DwmUpdateThumbnailProperties,
+};
+// @exports DwmInvalidateIconicBitmaps DwmSetIconicLivePreviewBitmap DwmSetIconicThumbnail
+// @exports DwmQueryThumbnailSourceSize DwmRegisterThumbnail DwmUnregisterThumbnail DwmUpdateThumbnailProperties
+
+pub(crate) fn forget_window(hwnd: usize) {
+    HWND_ATTRS.lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd);
+    contact::forget_window(hwnd);
+    frame::forget_window(hwnd);
+    thumbnail::forget_window(hwnd);
+    iconic::forget_window(hwnd);
+}
+
+/// Called by USER32 after drawing the guest window tree. Never write
+/// overlays into an application's backing DC. The dynamic guard also
+/// covers a nested PrintWindow issued while acquiring a source frame.
+pub(crate) unsafe fn compose_client(w: &window::Window, dest: usize) -> bool {
+    thread_local! {
+        static DRAWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !composition_enabled() || DRAWING.replace(true) {
+        return true;
+    }
+    let saved = crate::teb::last_error();
+    let _scheduling = presentation::Override::enter();
+    let ok = frame::compose(w, dest) && thumbnail::compose(w, dest)
+        && iconic::compose(w, dest) && contact::compose(w, dest);
+    DRAWING.set(false);
+    if ok {
+        crate::teb::set_last_error(saved);
+    }
+    ok
+}
+
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#113", ptr: crate::Ptr(iconic::DwmpActivateLivePreview as *const ()) },
+    crate::Export { name: "#114", ptr: crate::Ptr(thumbnail::DwmpQueryThumbnailType as *const ()) },
+    crate::Export { name: "#127", ptr: crate::Ptr(DwmpGetColorizationParameters as *const ()) },
+    crate::Export { name: "#131", ptr: crate::Ptr(DwmpSetColorizationParameters as *const ()) },
+    crate::Export { name: "#147", ptr: crate::Ptr(thumbnail::DwmpCreateSharedThumbnailVisual as *const ()) },
+    crate::Export { name: "#162", ptr: crate::Ptr(thumbnail::DwmpQueryWindowThumbnailSourceSize as *const ()) },
+    crate::Export { name: "#163", ptr: crate::Ptr(thumbnail::DwmpCreateSharedVirtualDesktopVisual as *const ()) },
+    crate::Export { name: "#164", ptr: crate::Ptr(thumbnail::DwmpUpdateSharedVirtualDesktopVisual as *const ()) },
+];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (102, "DwmEnableComposition"),
+    (113, "#113"),
+    (114, "#114"),
+    (127, "#127"),
+    (131, "#131"),
+    (147, "#147"),
+    (162, "#162"),
+    (163, "#163"),
+    (164, "#164"),
+];
 
 const E_HANDLE: HRESULT = 0x8007_0006u32 as HRESULT;
 const MILERR_MISMATCHED_SIZE: HRESULT = 0x8898_0090u32 as HRESULT;
@@ -248,6 +324,13 @@ fn set_attribute(win: &Arc<window::Window>, attr: u32, value: u32, explicit_dark
     }
     entry.values.insert(attr, value);
     drop(attrs);
+    if matches!(attr, DWMWA_FORCE_ICONIC_REPRESENTATION | DWMWA_HAS_ICONIC_BITMAP) {
+        if value == 0 {
+            iconic::forget_window(win.hwnd);
+        } else {
+            thumbnail::refresh_iconic(win);
+        }
+    }
     if matches!(
         attr,
         DWMWA_NCRENDERING_POLICY | DWMWA_NONCLIENT_RTL_LAYOUT
@@ -498,7 +581,14 @@ pub unsafe extern "win64" fn DwmIsCompositionEnabled(enabled: *mut BOOL) -> HRES
 
 // Wine leaves the color and transport queries unimplemented. Use the
 // runtime's own guest theme and WTS data instead of claiming host effects.
-unsafe fn read_colorization(key: HANDLE) -> (u32, BOOL) {
+// The seven DWORDs and FALSE setter mode follow the Windows probes in
+// Louis Lenders' Wine tests, wine-devel/2018-October/133877.html.
+// We expose the guest's raw color and balances. The virtual desktop has
+// no glass/reflection layers to blend into DwmGetColorizationColor.
+type Colorization = [u32; 7];
+static COLOR_OVERRIDE: Mutex<Option<Colorization>> = Mutex::new(None);
+
+unsafe fn read_colorization(key: HANDLE) -> Colorization {
     let read = |name: &str| {
         let (mut value, mut ty, mut bytes) = (0u32, 0u32, 4u32);
         if key.is_null()
@@ -524,28 +614,94 @@ unsafe fn read_colorization(key: HANDLE) -> (u32, BOOL) {
         0xff00_0000 | ((bgr & 0xff) << 16) | (bgr & 0xff00) | ((bgr >> 16) & 0xff)
     });
     let opaque = read("ColorizationOpaqueBlend").map_or(color >> 24 == 0xff, |v| v != 0);
-    (color, opaque as BOOL)
+    [
+        color,
+        read("ColorizationAfterglow").unwrap_or(color),
+        read("ColorizationColorBalance").unwrap_or(100).min(120),
+        read("ColorizationAfterglowBalance").unwrap_or(0).min(120),
+        read("ColorizationBlurBalance").unwrap_or(0).min(120),
+        read("ColorizationGlassReflectionIntensity").unwrap_or(0).min(120),
+        opaque as u32,
+    ]
+}
+
+unsafe fn colorization() -> Colorization {
+    let choice = *COLOR_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(params) = choice {
+        return params;
+    }
+    let previous = crate::teb::last_error();
+    let mut key = null_mut();
+    let sub = to_wide_z(r"Software\Microsoft\Windows\DWM");
+    reg::RegOpenKeyExW(0x8000_0001usize as HANDLE, sub.as_ptr(), 0, 1, &mut key);
+    let params = read_colorization(key);
+    if !key.is_null() {
+        reg::RegCloseKey(key);
+    }
+    crate::teb::set_last_error(previous);
+    params
+}
+
+unsafe extern "win64" fn DwmpGetColorizationParameters(out: *mut Colorization) -> HRESULT {
+    if !record::valid(out, true) {
+        return E_INVALIDARG;
+    }
+    record::output(out, colorization()).map_or_else(|hr| hr, |()| S_OK)
+}
+
+unsafe extern "win64" fn DwmpSetColorizationParameters(
+    params: *const Colorization,
+    mode: BOOL,
+) -> HRESULT {
+    let Ok(mut value) = record::input(params) else { return E_INVALIDARG };
+    if !composition_enabled() {
+        return DWM_E_COMPOSITIONDISABLED;
+    }
+    if mode != FALSE {
+        log::warn!("dwmapi: only the local colorization mode (0) is supported");
+        return E_NOTIMPL;
+    }
+    for intensity in &mut value[2..6] {
+        *intensity = (*intensity).min(120);
+    }
+    value[6] = u32::from(value[6] != 0);
+    let changed = {
+        let mut stored = COLOR_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+        stored.replace(value) != Some(value)
+    };
+    // Keep the color change local to guest HWNDs. Do not hold the palette
+    // lock across message dispatch or access the host appearance settings.
+    if changed {
+        let previous = crate::teb::last_error();
+        for hwnd in window::top_level_windows() {
+            crate::user32::message::PostMessageW(
+                hwnd as HWND,
+                0x0320, // WM_DWMCOLORIZATIONCOLORCHANGED
+                value[0] as WPARAM,
+                value[6] as LPARAM,
+            );
+        }
+        crate::teb::set_last_error(previous);
+    }
+    S_OK
 }
 
 pub unsafe extern "win64" fn DwmGetColorizationColor(
     color: *mut u32,
     opaque: *mut BOOL,
 ) -> HRESULT {
-    if color.is_null() || opaque.is_null() {
+    if !record::valid(color, true) || !record::valid(opaque, true) {
         return E_INVALIDARG;
     }
     if !composition_enabled() {
         return DWM_E_COMPOSITIONDISABLED;
     }
-    let mut key = null_mut();
-    let sub = to_wide_z(r"Software\Microsoft\Windows\DWM");
-    reg::RegOpenKeyExW(0x8000_0001usize as HANDLE, sub.as_ptr(), 0, 1, &mut key);
-    let (argb, blend) = read_colorization(key);
-    if !key.is_null() {
-        reg::RegCloseKey(key);
+    let values = colorization();
+    if record::output(color, values[0]).is_err()
+        || record::output(opaque, values[6] as BOOL).is_err()
+    {
+        return E_INVALIDARG;
     }
-    color.write_unaligned(argb);
-    opaque.write_unaligned(blend);
     S_OK
 }
 
@@ -663,6 +819,22 @@ impl UNSIGNED_RATIO {
     }
 }
 
+/// Refresh phase and period in 100 ns ticks, shared by the Win32u wait
+/// and DwmGetCompositionTimingInfo. Neither observes GPU presentation.
+fn clock_sample() -> (UNSIGNED_RATIO, u64, u64) {
+    let rate = primary_refresh();
+    let period = rate.period();
+    let now = interrupt_time_100ns();
+    (rate, now - now % period, period)
+}
+
+pub(crate) fn composition_clock() -> Option<(u64, u64)> {
+    composition_enabled().then(|| {
+        let (_, last, period) = clock_sample();
+        (last, period)
+    })
+}
+
 fn ticks_until_vblank(now: u64, period: u64) -> u64 {
     (period - now % period) % period
 }
@@ -670,6 +842,7 @@ fn ticks_until_vblank(now: u64, period: u64) -> u64 {
 /// A non-alertable wait to the next QPC refresh boundary, as in Wine.
 /// This is a pacing wait and does not assert GPU completion.
 pub unsafe extern "win64" fn DwmFlush() -> HRESULT {
+    let _scheduling = presentation::Override::enter();
     let period = primary_refresh().period();
     let ticks = ticks_until_vblank(interrupt_time_100ns(), period);
     std::thread::sleep(std::time::Duration::from_nanos(ticks.saturating_mul(100)));
@@ -741,9 +914,7 @@ pub unsafe extern "win64" fn DwmGetCompositionTimingInfo(
     if timing_info.cast::<u32>().read_unaligned() != size {
         return MILERR_MISMATCHED_SIZE;
     }
-    let rate = primary_refresh();
-    let period = rate.period();
-    let now = interrupt_time_100ns();
+    let (rate, last, period) = clock_sample();
     // The desktop clock provides rate and phase. Refresh ticks cannot
     // establish that any frames were submitted, displayed, or dropped.
     let info = DWM_TIMING_INFO {
@@ -751,7 +922,7 @@ pub unsafe extern "win64" fn DwmGetCompositionTimingInfo(
         rate_refresh: rate,
         rate_compose: rate,
         qpc_refresh_period: period,
-        qpc_vblank: now - now % period,
+        qpc_vblank: last,
         ..DWM_TIMING_INFO::default()
     };
     timing_info.cast::<DWM_TIMING_INFO>().write_unaligned(info);
@@ -973,7 +1144,7 @@ mod tests {
         unsafe {
             let [r, g, b, _] = misc::GetSysColor(2).to_le_bytes();
             let fallback = u32::from_be_bytes([0xff, r, g, b]);
-            assert_eq!(read_colorization(null_mut()), (fallback, TRUE));
+            assert_eq!(read_colorization(null_mut()), [fallback, fallback, 100, 0, 0, 0, 1]);
             let mut storage = [u64::MAX; 2];
             let color = storage.as_mut_ptr().cast::<u8>().add(1).cast::<u32>();
             let opaque = color.add(1).cast::<BOOL>();
@@ -1018,13 +1189,58 @@ mod tests {
                 );
             };
             set("ColorizationColor", 3, 0x7f123456);
-            assert_eq!(read_colorization(key), (fallback, TRUE));
+            assert_eq!(read_colorization(key), [fallback, fallback, 100, 0, 0, 0, 1]);
             set("ColorizationColor", 4, 0x7f123456);
-            assert_eq!(read_colorization(key), (0x7f123456, FALSE));
+            assert_eq!(read_colorization(key), [0x7f123456, 0x7f123456, 100, 0, 0, 0, 0]);
             set("ColorizationOpaqueBlend", 4, 1);
-            assert_eq!(read_colorization(key), (0x7f123456, TRUE));
+            set("ColorizationAfterglow", 4, 0xff445566);
+            set("ColorizationColorBalance", 4, 55);
+            set("ColorizationAfterglowBalance", 4, 65);
+            set("ColorizationBlurBalance", 4, 125);
+            set("ColorizationGlassReflectionIntensity", 4, 29);
+            assert_eq!(
+                read_colorization(key),
+                [0x7f123456, 0xff445566, 55, 65, 120, 29, 1]
+            );
             assert_eq!(reg::RegCloseKey(key), 0);
             assert_eq!(reg::RegDeleteKeyW(hkcu, path.as_ptr()), 0);
+        }
+    }
+
+    #[test]
+    fn private_colorization_uses_unaligned_records_and_the_public_query() {
+        let getter: unsafe extern "win64" fn(*mut Colorization) -> HRESULT =
+            DwmpGetColorizationParameters;
+        let setter: unsafe extern "win64" fn(*const Colorization, BOOL) -> HRESULT =
+            DwmpSetColorizationParameters;
+        for (number, name, ptr) in [
+            (127, "DwmpGetColorizationParameters", getter as *const ()),
+            (131, "DwmpSetColorizationParameters", setter as *const ()),
+        ] {
+            assert_eq!(crate::lookup_ordinal("dwmapi.dll", number), Some(ptr));
+            assert_eq!(crate::lookup("dwmapi.dll", name), None);
+            assert_eq!(crate::lookup("dwmapi.dll", &format!("#{number}")), None);
+        }
+        unsafe {
+            let previous = *COLOR_OVERRIDE.lock().unwrap();
+            assert_eq!(getter(null_mut()), E_INVALIDARG);
+            assert_eq!(setter(std::ptr::null(), FALSE), E_INVALIDARG);
+            let mut raw = [0x5au8; 30];
+            let p = raw.as_mut_ptr().add(1).cast::<Colorization>();
+            p.write_unaligned([0x7f010203, 0xfedcba98, 40, 25, 30, 121, 0]);
+            assert_eq!(setter(p, TRUE), E_NOTIMPL);
+            assert_eq!(*COLOR_OVERRIDE.lock().unwrap(), previous);
+            assert_eq!(setter(p, FALSE), S_OK);
+            raw.fill(0x5a);
+            crate::teb::set_last_error(0x12345678);
+            assert_eq!(getter(p), S_OK);
+            assert_eq!(crate::teb::last_error(), 0x12345678);
+            assert_eq!(p.read_unaligned(), [0x7f010203, 0xfedcba98, 40, 25, 30, 120, 0]);
+            assert_eq!((raw[0], raw[29]), (0x5a, 0x5a));
+            let (mut argb, mut opaque) = (0, TRUE);
+            assert_eq!(DwmGetColorizationColor(&mut argb, &mut opaque), S_OK);
+            assert_eq!((argb, opaque), (0x7f010203, FALSE));
+            *COLOR_OVERRIDE.lock().unwrap() = previous;
         }
     }
 
@@ -1154,7 +1370,7 @@ mod tests {
     fn dwm_exports_resolve_without_rendering_placeholders() {
         macro_rules! check {
             ($($name:ident),+ $(,)?) => {
-                $(assert_eq!(crate::lookup("dwmapi.dll", stringify!($name)), Some($name as *const ()));)+
+                $(assert_eq!(crate::lookup("dwmapi.dll", stringify!($name)), Some($name as *const ()), "{}", stringify!($name));)+
             }
         }
         check!(
@@ -1165,8 +1381,25 @@ mod tests {
             DwmGetWindowAttribute,
             DwmGetCompositionTimingInfo,
             DwmIsCompositionEnabled,
-            DwmFlush
+            DwmFlush,
+            DwmAttachMilContent,
+            DwmDetachMilContent,
+            DwmEnableBlurBehindWindow,
+            DwmExtendFrameIntoClientArea,
+            DwmEnableMMCSS,
+            DwmGetGraphicsStreamClient,
+            DwmGetGraphicsStreamTransformHint,
+            DwmModifyPreviousDxFrameDuration,
+            DwmSetDxFrameDuration,
+            DwmSetPresentParameters,
+            DwmShowContact,
+            DwmRegisterThumbnail,
+            DwmUnregisterThumbnail,
+            DwmQueryThumbnailSourceSize,
+            DwmUpdateThumbnailProperties,
+            DwmSetIconicThumbnail,
+            DwmSetIconicLivePreviewBitmap,
+            DwmInvalidateIconicBitmaps
         );
-        assert!(crate::lookup("dwmapi.dll", "DwmRegisterThumbnail").is_none());
     }
 }

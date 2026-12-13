@@ -412,6 +412,7 @@ enum Recipient {
 struct Request {
     handle: usize,
     tid: u32,
+    sync_id: u64,
     output: usize,
     capacity: u32,
     due: Option<Due>,
@@ -506,16 +507,41 @@ unsafe fn read_message(
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout));
         Some(clock().register(slot, deadline)?)
     };
-    let (recipient, wait) = if let Some(reply) = reply {
+    let (recipient, wait, sync_id) = if let Some(reply) = reply {
         reply.prepare();
-        (Recipient::Async(reply.clone()), None)
+        (Recipient::Async(reply.clone()), None, 0)
     } else {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        (Recipient::Blocking(sender), Some(receiver))
+        (Recipient::Blocking(sender), Some(receiver), pending::next_sync_id())
+    };
+    let _sync_guard = if sync_id != 0 {
+        let slot_clone = Arc::clone(slot);
+        Some(pending::register_sync_io(
+            None,
+            Arc::new(move || {
+                let cancelled = {
+                    let mut inbox = slot_clone.inbox.lock().unwrap();
+                    inbox
+                        .readers
+                        .iter()
+                        .position(|r| r.sync_id == sync_id)
+                        .map(|i| inbox.readers.remove(i).unwrap())
+                };
+                if let Some(request) = cancelled {
+                    request.finish(Err(ERROR_OPERATION_ABORTED));
+                    true
+                } else {
+                    false
+                }
+            }),
+        ))
+    } else {
+        None
     };
     inbox.readers.push_back(Request {
         handle: h as usize,
         tid: teb::thread_id(),
+        sync_id,
         output: buf as usize,
         capacity,
         due,

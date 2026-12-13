@@ -81,6 +81,24 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+// FILETIME and GetSystemTimePreciseAsFileTime share the guest clock.
+// Win64 long is 32 bits, so leave the four trailing padding bytes intact.
+pub unsafe extern "win64" fn _timespec64_get(out: *mut u8, base: i32) -> i32 {
+    if out.is_null() {
+        TimeCrt::Ucrt.invalid("_timespec64_get", EINVAL);
+        return 0;
+    }
+    if base != 1 {
+        return 0;
+    }
+    let ticks = crate::types::now_filetime();
+    let seconds = (ticks / 10_000_000) as i64 - (crate::types::EPOCH_DIFF_100NS / 10_000_000) as i64;
+    let nanos = ((ticks % 10_000_000) * 100) as i32;
+    out.cast::<i64>().write_unaligned(seconds);
+    out.add(8).cast::<i32>().write_unaligned(nanos);
+    base
+}
+
 pub unsafe extern "win64" fn _timespec32_get(out: *mut u8, base: i32) -> i32 {
     if out.is_null() || base != 1 {
         return 0;
@@ -189,6 +207,7 @@ pub(crate) unsafe fn calendar_tls<T: Copy + Into<i64>>(
     t: *const T, local: bool, crt: TimeCrt,
 ) -> *mut Tm {
     let out = TM_BUF.with(|buf| buf.get());
+    crate::msvcrt::ptd::PTD.with(|ptd| ptd.tm.set(out));
     if calendar_time(out, t, local, crt) == 0 { out } else { std::ptr::null_mut() }
 }
 
@@ -1255,11 +1274,13 @@ pub(crate) unsafe fn asctime_into<T: From<u8>>(
 
 pub(crate) unsafe fn asctime_narrow(tm: *const Tm, crt: TimeCrt) -> *mut u8 {
     let out = ASC.with(|cell| cell.get().cast::<u8>());
+    crate::msvcrt::ptd::PTD.with(|ptd| ptd.asctime.set(out));
     if asctime_into(out, 26, tm, crt, false) == 0 { out } else { std::ptr::null_mut() }
 }
 
 pub(crate) unsafe fn asctime_wide(tm: *const Tm, crt: TimeCrt) -> *mut u16 {
     let out = WASC.with(|cell| cell.get().cast::<u16>());
+    crate::msvcrt::ptd::PTD.with(|ptd| ptd.wasctime.set(out));
     if asctime_into(out, 26, tm, crt, false) == 0 { out } else { std::ptr::null_mut() }
 }
 
@@ -1743,6 +1764,37 @@ mod tests {
             }
             assert_eq!(time.add(8).read_unaligned(), 0);
             assert_eq!((raw[0], raw[19]), (0xcc, 0xcc));
+        }
+    }
+
+    #[test]
+    fn timespec64_respects_the_guest_clock_and_win64_padding() {
+        unsafe extern "win64" fn ignore(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {}
+        unsafe {
+            let old = errno::get();
+            let set = super::super::runtime::_set_thread_local_invalid_parameter_handler;
+            let saved = set(ignore as *const () as usize);
+            let mut buf = [0xa5; 18];
+            let out = buf.as_mut_ptr().add(1);
+            assert_eq!(crate::lookup("ucrtbase.dll", "_o__timespec64_get"), Some(_timespec64_get as *const ()));
+            errno::set(35);
+            assert_eq!(_timespec64_get(out, -1), 0);
+            assert_eq!(buf, [0xa5; 18]);
+            let before = crate::types::now_filetime();
+            assert_eq!(_timespec64_get(out, 1), 1);
+            let after = crate::types::now_filetime();
+            let sec = out.cast::<i64>().read_unaligned();
+            let ns = out.add(8).cast::<i32>().read_unaligned();
+            assert!((0..1_000_000_000).contains(&ns));
+            assert_eq!(ns % 100, 0);
+            let ticks = crate::types::unix_to_filetime(sec, i64::from(ns));
+            assert!((before.min(after)..=before.max(after)).contains(&ticks));
+            assert_eq!((buf[0], &buf[13..]), (0xa5, &[0xa5; 5][..]));
+            assert_eq!(errno::get(), 35);
+            assert_eq!(_timespec64_get(std::ptr::null_mut(), 1), 0);
+            assert_eq!(errno::get(), EINVAL);
+            set(saved);
+            errno::set(old);
         }
     }
 

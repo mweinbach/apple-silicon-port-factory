@@ -220,6 +220,9 @@ enum Decision {
 
 #[derive(Default)]
 pub(super) struct Charges {
+    // Zero-byte copies and equal-size replacements both have zero size
+    // delta. Maintenance must still know a file operation is outstanding.
+    pub(super) pending_copy: bool,
     pub(super) cost: i32,
     pub(super) rollback: i64,
     pub(super) drive: Option<u8>,
@@ -227,6 +230,7 @@ pub(super) struct Charges {
 
 impl Charges {
     fn add(&mut self, file: &PackageFile, target: Option<&Target>) -> Result<(), u32> {
+        self.pending_copy = true;
         let existing = target.map_or(0, |t| t.metadata.len());
         let existing = i64::try_from(existing).map_err(|_| ERROR_FUNCTION_FAILED)?;
         let delta = cost_units(i64::from(file.size) - existing)?;

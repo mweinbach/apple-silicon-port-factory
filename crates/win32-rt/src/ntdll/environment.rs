@@ -93,10 +93,65 @@ pub unsafe extern "win64" fn RtlCreateEnvironment(inherit: u8, out: *mut *mut u1
 }
 
 pub unsafe extern "win64" fn RtlDestroyEnvironment(env: *mut u16) -> NTSTATUS {
-    if heap::free(env.cast()) {
+    if process::destroy_environment(env) {
         STATUS_SUCCESS
     } else {
         STATUS_INVALID_PARAMETER
+    }
+}
+
+// Wine's RtlSetCurrentEnvironment takes ownership of a process-heap
+// allocation, not a copy of the pointer's current contents. Bound every
+// row by that allocation, including the extra terminator after the last row.
+unsafe fn decode_block(block: *mut u16, bytes: usize) -> Option<Vec<(String, String)>> {
+    if bytes < 2 || !crate::kernel32::memory::guest_io_accessible(block as usize, bytes, false) {
+        return None;
+    }
+    let mut vars = Vec::new();
+    let mut pos = 0;
+    while pos < bytes / 2 {
+        let start = pos;
+        while pos < bytes / 2 && block.add(pos).read_unaligned() != 0 {
+            pos += 1;
+        }
+        if pos == bytes / 2 {
+            return None;
+        }
+        if pos == start {
+            return Some(vars);
+        }
+        let row = read_wide_slice(block.add(start), pos - start);
+        // Skip the first unit so "=C:=..." retains its hidden drive key.
+        let sep = row[1..].iter().position(|&c| c == SEPARATOR)? + 1;
+        let name = String::from_utf16(&row[..sep]).ok()?;
+        let value = String::from_utf16(&row[sep + 1..]).ok()?;
+        vars.push((name, value));
+        pos += 1;
+    }
+    None
+}
+
+pub unsafe extern "win64" fn RtlSetCurrentEnvironment(new: *mut u16, old: *mut *mut u16) {
+    use crate::kernel32::memory::guest_io_accessible;
+    let Some(bytes) = heap::size_in(heap::process_heap(), 0, new.cast()) else {
+        log::warn!("RtlSetCurrentEnvironment requires a guest process heap block");
+        return;
+    };
+    let slot = old as usize;
+    if !old.is_null()
+        && (!guest_io_accessible(slot, size_of::<usize>(), true)
+            || (slot < (new as usize).saturating_add(bytes)
+                && slot.saturating_add(size_of::<usize>()) > new as usize))
+    {
+        log::warn!("RtlSetCurrentEnvironment rejected an invalid or overlapping output slot");
+        return;
+    }
+    let Some(vars) = decode_block(new, bytes) else {
+        log::warn!("RtlSetCurrentEnvironment rejected a malformed guest environment");
+        return;
+    };
+    if !process::swap_environment(new, bytes, vars, old) {
+        log::error!("RtlSetCurrentEnvironment could not preserve the previous block");
     }
 }
 
@@ -137,8 +192,11 @@ pub unsafe extern "win64" fn RtlSetEnvironmentVariable(
         let Ok(value) = value.as_deref().map(String::from_utf16).transpose() else {
             return STATUS_INVALID_PARAMETER;
         };
-        process::set_env(&name, value.as_deref());
-        return STATUS_SUCCESS;
+        return if process::try_set_env(&name, value.as_deref()) {
+            STATUS_SUCCESS
+        } else {
+            STATUS_NO_MEMORY
+        };
     }
 
     // Only mutable process-heap blocks may grow. Read and validate the old
@@ -383,6 +441,39 @@ mod tests {
             len,
             max: len,
             buf: data.as_ptr().cast_mut(),
+        }
+    }
+
+    #[test]
+    fn current_environment_transfers_ownership_and_rejects_malformed_blocks() {
+        unsafe {
+            let startup = process::initial_env_vars();
+            let before = process::env_vars();
+            let input = "=Q:=Q:\\tmp\0Only=antediluvian\0\0"
+                .encode_utf16()
+                .collect::<Vec<_>>();
+            let fresh = heap::alloc(input.len() * 2, false).cast::<u16>();
+            assert!(!fresh.is_null());
+            ptr::copy_nonoverlapping(input.as_ptr(), fresh, input.len());
+            let mut slot = [0x5au8; 10];
+            let out = slot.as_mut_ptr().add(1).cast::<*mut u16>();
+            RtlSetCurrentEnvironment(fresh, out);
+            let original = out.read_unaligned();
+            assert!(!original.is_null());
+            assert_eq!((slot[0], slot[9]), (0x5a, 0x5a));
+            assert_eq!(process::get_env("only").as_deref(), Some("antediluvian"));
+            assert_eq!(process::get_env("=q:").as_deref(), Some(r"Q:\tmp"));
+            assert_eq!(RtlDestroyEnvironment(fresh), STATUS_INVALID_PARAMETER);
+            let bad = heap::alloc(4, false).cast::<u16>();
+            bad.cast::<[u16; 2]>().write_unaligned([65, 0]);
+            RtlSetCurrentEnvironment(bad, out);
+            assert_eq!(out.read_unaligned(), original);
+            assert_eq!(RtlDestroyEnvironment(bad), STATUS_SUCCESS);
+            RtlSetCurrentEnvironment(original, out);
+            assert_eq!(out.read_unaligned(), fresh);
+            assert_eq!(RtlDestroyEnvironment(fresh), STATUS_SUCCESS);
+            assert_eq!(process::env_vars(), before);
+            assert_eq!(process::initial_env_vars(), startup);
         }
     }
 

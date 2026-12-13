@@ -26,16 +26,22 @@
 //!   `operation_timed_out`, `scheduler_resource_allocation_error`).
 
 mod agent;
+pub(crate) mod cancellation;
+pub(super) mod diagnostic;
+pub(super) use agent::{vc10_agent_ctor_scheduler, vc10_status_port};
 pub(super) mod cache;
 mod exceptions;
 use exceptions::*;
 mod location;
+pub(super) use location::legacy_from_numa_node;
 mod locks;
+pub(crate) mod manager;
 use locks::*;
 pub(super) mod queue;
 mod resources;
 mod scheduler;
 mod trace;
+pub(super) use trace::{vc10_disable, vc10_enable, vc10_ppl};
 pub(super) use scheduler::{current_scheduler_get_vc100, scheduler_create_vc100};
 pub(super) mod vector;
 
@@ -241,7 +247,7 @@ unsafe extern "win64" fn scheduler_policy_ctor(this: *mut SchedulerPolicy) -> *m
     if this.is_null() {
         return std::ptr::null_mut();
     }
-    let container = Box::into_raw(Box::new(PolicyContainer::default()));
+    let container = manager::allocate_policy(PolicyContainer::default());
     std::ptr::write_unaligned(this, SchedulerPolicy { policy_container: container });
     this
 }
@@ -252,7 +258,7 @@ unsafe extern "win64" fn scheduler_policy_dtor(this: *mut SchedulerPolicy) {
     }
     let pol = std::ptr::read_unaligned(this);
     if !pol.policy_container.is_null() {
-        drop(Box::from_raw(pol.policy_container));
+        let _ = manager::take_policy(pol.policy_container);
         std::ptr::write_unaligned(this, SchedulerPolicy { policy_container: std::ptr::null_mut() });
     }
 }
@@ -404,7 +410,7 @@ unsafe extern "win64" fn scheduler_policy_ctor_policies_impl(
         }
     }
     scheduler_policy_set_concurrency_limits(&mut temp, min_c, max_c);
-    this.write_unaligned(SchedulerPolicy { policy_container: Box::into_raw(Box::new(values)) });
+    this.write_unaligned(SchedulerPolicy { policy_container: manager::allocate_policy(values) });
     this
 }
 
@@ -587,7 +593,7 @@ unsafe extern "win64" fn scheduler_get_policy(
         return std::ptr::null_mut();
     }
     let pol = if this.is_null() { PolicyContainer::default() } else { (*this).policy };
-    let container = Box::into_raw(Box::new(pol));
+    let container = manager::allocate_policy(pol);
     std::ptr::write_unaligned(sret, SchedulerPolicy { policy_container: container });
     sret
 }
@@ -2204,6 +2210,11 @@ unsafe extern "win64" fn timer_dtor(this: *mut ConcrtTimer) {
 // ---------------------------------------------------------------------------
 
 pub static EXTRA_EXPORTS: &[Export] = &[
+    Export { name: "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ", ptr: Ptr(manager::vc14 as *const ()) },
+    Export { name: "?_CleanupToken@_StructuredTaskCollection@details@Concurrency@@AEAAXXZ", ptr: Ptr(cancellation::cleanup as *const ()) },
+    Export { name: "?_ConcRT_Trace@details@Concurrency@@YAXHPEB_WZZ", ptr: Ptr(diagnostic::concrt_trace as *const ()) },
+    Export { name: "?_ConcRT_CoreAssert@details@Concurrency@@YAXPEBD0H@Z", ptr: Ptr(diagnostic::core_assert::<140> as *const ()) },
+    Export { name: "?status_port@agent@Concurrency@@QEAAPEAV?$ISource@W4agent_status@Concurrency@@@2@XZ", ptr: Ptr(agent::status_port as *const ()) },
     // Allocator & global queries
     Export { name: "?Log2@details@Concurrency@@YAK_K@Z", ptr: Ptr(details_log2 as *const ()) },
     Export { name: "?GetSharedTimerQueue@details@Concurrency@@YAPEAXXZ", ptr: Ptr(shared_timer_queue as *const ()) },

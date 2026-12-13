@@ -549,6 +549,33 @@ unsafe fn call_host_profiled(
     r
 }
 
+// A native call can arrive directly from a caller-provided INITIAL_TEB.
+// The guest may have reserved only the Win64 home area, and the first byte
+// above StackBase can be unmapped. Do not advertise that space to nested
+// guest callbacks (including DLL detach during ExitThread).
+#[inline(always)]
+fn caller_window_end(rsp: u64, (floor, top): (u64, u64)) -> u64 {
+    let end = rsp.saturating_add(0x100);
+    if floor != 0 && rsp >= floor && rsp <= top {
+        top.min(end)
+    } else {
+        end
+    }
+}
+
+#[inline(always)]
+unsafe fn stack_slots(rsp: u64, end: u64) -> [u64; 12] {
+    if end.saturating_sub(rsp) >= 0x80 {
+        return core::ptr::read_unaligned((rsp + 0x20) as *const [u64; 12]);
+    }
+    let mut slots = [0; 12];
+    let count = (end.saturating_sub(rsp).saturating_sub(0x20) / 8) as usize;
+    for (i, slot) in slots.iter_mut().take(count).enumerate() {
+        *slot = rd::<u64>(rsp as usize + 0x20 + i * 8);
+    }
+    slots
+}
+
 /// Tail-call native `host_fn` from guest code whose stack is at function-entry state
 /// (return address on top): pops the return address, calls the host function with the
 /// Win64 arguments, stores the result in `rax`/`xmm0`, and returns the popped return address.
@@ -563,22 +590,10 @@ unsafe fn host_tail_call(
     let ret_addr = cpu.read_mem(cpu.gpr[4], 64);
     cpu.gpr[4] = cpu.gpr[4].wrapping_add(8);
     let rsp = cpu.gpr[4];
-    let s5 = rd::<u64>((rsp + 0x20) as usize);
-    let s6 = rd::<u64>((rsp + 0x28) as usize);
-    let s7 = rd::<u64>((rsp + 0x30) as usize);
-    let s8 = rd::<u64>((rsp + 0x38) as usize);
-    let s_extra = [
-        rd::<u64>((rsp + 0x40) as usize),
-        rd::<u64>((rsp + 0x48) as usize),
-        rd::<u64>((rsp + 0x50) as usize),
-        rd::<u64>((rsp + 0x58) as usize),
-        rd::<u64>((rsp + 0x60) as usize),
-        rd::<u64>((rsp + 0x68) as usize),
-        rd::<u64>((rsp + 0x70) as usize),
-        rd::<u64>((rsp + 0x78) as usize),
-    ];
+    let limit = caller_window_end(rsp, crate::callctx::ctx().ls_gstack.get());
+    let [s5, s6, s7, s8, s_extra @ ..] = stack_slots(rsp, limit);
     *sp_ptr = (rsp.wrapping_sub(256)) & !0xFu64;
-    set_incoming_rsp(rsp, rsp.wrapping_add(0x100));
+    set_incoming_rsp(rsp, limit);
     let prev_rax = crate::simd_ops::replace_rax_in(cpu.gpr[0]);
     // The calling guest frame's state for an EH walk during the call (`eh::callout`).
     cpu.rip = ret_addr;
@@ -638,22 +653,10 @@ unsafe fn host_call(
     if (0x1_0008..0x8000_0000_0000).contains(&rsp) {
         wr::<u64>((rsp - 8) as usize, cpu.rip);
     }
-    let s5 = rd::<u64>((rsp + 0x20) as usize);
-    let s6 = rd::<u64>((rsp + 0x28) as usize);
-    let s7 = rd::<u64>((rsp + 0x30) as usize);
-    let s8 = rd::<u64>((rsp + 0x38) as usize);
-    let s_extra = [
-        rd::<u64>((rsp + 0x40) as usize),
-        rd::<u64>((rsp + 0x48) as usize),
-        rd::<u64>((rsp + 0x50) as usize),
-        rd::<u64>((rsp + 0x58) as usize),
-        rd::<u64>((rsp + 0x60) as usize),
-        rd::<u64>((rsp + 0x68) as usize),
-        rd::<u64>((rsp + 0x70) as usize),
-        rd::<u64>((rsp + 0x78) as usize),
-    ];
+    let limit = caller_window_end(rsp, crate::callctx::ctx().ls_gstack.get());
+    let [s5, s6, s7, s8, s_extra @ ..] = stack_slots(rsp, limit);
     *sp_ptr = (rsp.wrapping_sub(256)) & !0xFu64;
-    set_incoming_rsp(rsp, rsp.wrapping_add(0x100));
+    set_incoming_rsp(rsp, limit);
     let prev_rax = crate::simd_ops::replace_rax_in(cpu.gpr[0]);
     let ret_ip = cpu.rip;
     let (_, flags) = resolve_dispatch(target_va);
@@ -1977,4 +1980,21 @@ fn jit_xfer_done(cpu: &mut Cpu) -> u64 {
     } else {
         0
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn entry_stack_window_stops_at_the_actual_guest_stack_base() {
+    let slots = [0xdead_beef_u64; 32];
+    let rsp = slots.as_ptr() as u64;
+    for available in [0x20, 0x27, 0x28, 0x30, 0x40, 0x78, 0x80, 0xb0, 0x100] {
+        let end = caller_window_end(rsp, (rsp - 4096, rsp + available));
+        assert_eq!(end, rsp + available);
+        let copied = unsafe { stack_slots(rsp, end) };
+        for (i, &v) in copied.iter().enumerate() {
+            assert_eq!(v, if 0x28 + 8 * i as u64 <= available { slots[0] } else { 0 });
+        }
+    }
+    assert_eq!(caller_window_end(rsp, (0, 0)), rsp + 0x100);
 }

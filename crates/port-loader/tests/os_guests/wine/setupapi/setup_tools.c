@@ -229,12 +229,16 @@ static int inspect_file_log(HMODULE dll, LPCSTR filename) {
     LOAD(SetupQueryFileLogA, BOOL, HANDLE, LPCSTR, LPCSTR, UINT, LPSTR, DWORD, DWORD *);
     LOAD(SetupQueryFileLogW, BOOL, HANDLE, LPCWSTR, LPCWSTR, UINT, LPWSTR, DWORD, DWORD *);
     LOAD(SetupTerminateFileLog, BOOL, HANDLE);
+    LOAD(SetupLogFileA, BOOL, HANDLE, LPCSTR, LPCSTR, LPCSTR, DWORD, LPCSTR, LPCSTR, LPCSTR, DWORD);
+    LOAD(SetupRemoveFileLogEntryW, BOOL, HANDLE, LPCWSTR, LPCWSTR);
 
     WCHAR name[MAX_PATH], wide[32] = {0x1357};
     CHECK(MultiByteToWideChar(CP_ACP, 0, filename, -1, name, MAX_PATH) > 0);
-    CHECK(SetupInitializeFileLogW(name, 0) == INVALID_HANDLE_VALUE);
-    CHECK(GetLastError() == ERROR_NOT_SUPPORTED);
-    HANDLE log = SetupInitializeFileLogA(filename, 4); /* SPFILELOG_QUERYONLY */
+    HANDLE log = SetupInitializeFileLogW(name, 0);
+    CHECK(log && log != INVALID_HANDLE_VALUE);
+    CHECK(SetupLogFileA(log, "Media", "entry", "item.sys", 0xc01a, "tag", "Disk, 1", "info", 0));
+    CHECK(SetupTerminateFileLog(log));
+    log = SetupInitializeFileLogA(filename, 4); /* SPFILELOG_QUERYONLY */
     CHECK(log && log != INVALID_HANDLE_VALUE);
 
     DWORD need = 0;
@@ -247,6 +251,10 @@ static int inspect_file_log(HMODULE dll, LPCSTR filename) {
     CHECK(!wcscmp(wide, L"Setup, Media"));
 
     char data[32];
+    CHECK(SetupQueryFileLogA(log, "media", "ITEM.sys", 1, data, sizeof(data), &need));
+    CHECK(!strcmp(data, "c01a"));
+    CHECK(!SetupRemoveFileLogEntryW(log, L"Media", L"item.sys"));
+    CHECK(GetLastError() == ERROR_ACCESS_DENIED);
     const char *values[] = {"original.sys", "af31", "media.tag"};
     for (UINT i = 0; i < 3; ++i) {
         CHECK(SetupQueryFileLogA(log, "Files.WinNt", "\\Windows\\dest.sys", i, data, sizeof(data), &need));
@@ -256,6 +264,31 @@ static int inspect_file_log(HMODULE dll, LPCSTR filename) {
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(SetupTerminateFileLog(log));
     CHECK(!SetupTerminateFileLog(log) && GetLastError() == ERROR_INVALID_HANDLE);
+    log = SetupInitializeFileLogW(name, 0);
+    CHECK(log && log != INVALID_HANDLE_VALUE);
+    CHECK(SetupRemoveFileLogEntryW(log, L"Media", L"item.sys"));
+    CHECK(!SetupQueryFileLogW(log, L"Media", L"item.sys", 1, NULL, 0, &need));
+    CHECK(SetupRemoveFileLogEntryW(log, L"Media", NULL));
+    CHECK(SetupTerminateFileLog(log));
+    return 0;
+}
+
+static int reject_unknown_log(HMODULE dll, LPCSTR name) {
+    LOAD(SetupInitializeFileLogA, HANDLE, LPCSTR, DWORD);
+    static const char content[] = "[Unknown]\r\nitem = \"src\",\"f8\",\"private\"\r\n";
+    HANDLE file = CreateFileA(name, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING, 0, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    DWORD n;
+    CHECK(WriteFile(file, content, sizeof(content) - 1, &n, NULL) && n == sizeof(content) - 1);
+    CHECK(CloseHandle(file));
+    CHECK(SetupInitializeFileLogA(name, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_NOT_SUPPORTED);
+    CHECK(SetupInitializeFileLogA(name, 2) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_NOT_SUPPORTED);
+    file = CreateFileA(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    char data[sizeof(content)];
+    CHECK(ReadFile(file, data, sizeof(data), &n, NULL) && n == sizeof(content) - 1);
+    CHECK(CloseHandle(file));
+    CHECK(!memcmp(data, content, n));
     return 0;
 }
 
@@ -271,6 +304,8 @@ static int log_fixture(HMODULE dll, LPCSTR dir) {
     BOOL wrote = WriteFile(file, content, sizeof(content) - 1, &n, NULL) && n == sizeof(content) - 1;
     BOOL closed = CloseHandle(file);
     int status = wrote && closed ? inspect_file_log(dll, name) : 1;
+    if (!status)
+        status = reject_unknown_log(dll, name);
     BOOL deleted = DeleteFileA(name);
     CHECK(wrote && closed && deleted);
     return status;

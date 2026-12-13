@@ -62,7 +62,19 @@ static INFO: TraceInfo = TraceInfo {
 static SESSION: Mutex<u64> = Mutex::new(0);
 static REGISTRATION: AtomicU64 = AtomicU64::new(0);
 
-unsafe extern "win64" fn control(
+// VC10 explicitly registers and unregisters the classic provider. Its
+// level filter and session are independent of the auto-registered provider
+// used by VC11 and later. Keep lifetime and synchronous callback locks
+// separate so a pre-enabled session can immediately update its settings.
+static LEGACY_SESSION: Mutex<u64> = Mutex::new(0);
+static LEGACY_INFO: TraceInfo = TraceInfo {
+    flags: AtomicU32::new(0),
+    level: AtomicU8::new(0),
+    padding: [0; 3],
+};
+static LEGACY_REGISTRATION: Mutex<(u32, u64)> = Mutex::new((0, 0));
+
+unsafe extern "win64" fn control<const VC10: bool>(
     request: u32,
     _ctx: *mut c_void,
     _length: *mut u32,
@@ -85,18 +97,20 @@ unsafe extern "win64" fn control(
         WMI_DISABLE_EVENTS => (0, 0, 0),
         _ => return crate::types::err::ERROR_INVALID_PARAMETER,
     };
-    let mut current = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let (target, info) = if VC10 {
+        (&LEGACY_SESSION, &LEGACY_INFO)
+    } else {
+        (&SESSION, &INFO)
+    };
+    let mut current = target.lock().unwrap_or_else(|e| e.into_inner());
     *current = session;
-    INFO.flags.store(flags, Ordering::Release);
-    INFO.level.store(level, Ordering::Release);
+    info.flags.store(flags, Ordering::Release);
+    info.level.store(level, Ordering::Release);
     0
 }
 
-unsafe fn ensure_provider() {
-    if REGISTRATION.load(Ordering::Acquire) != 0 {
-        return;
-    }
-    let callback = control as *const ();
+unsafe fn register<const VC10: bool>() -> Result<u64, u32> {
+    let callback = control::<VC10> as *const ();
     crate::register_native_va(callback as u64, callback as usize);
     let mut classes = CLASSES.each_ref().map(|entry| Registration {
         guid: entry.as_ptr(),
@@ -108,7 +122,7 @@ unsafe fn ensure_provider() {
     // This control thunk belongs to the runtime. The public API accepts only
     // guest callbacks while guest dispatch is active.
     let rc = classic_register_host(
-        control,
+        control::<VC10>,
         null_mut(),
         PROVIDER.as_ptr(),
         classes.len() as u32,
@@ -118,15 +132,79 @@ unsafe fn ensure_provider() {
         &mut registration,
     );
     if rc != 0 {
-        log::warn!("concrt140: ETW registration failed with {rc}");
+        if registration != 0 {
+            classic_unregister(registration);
+        }
+        return Err(rc);
     }
-    if registration != 0
-        && (rc != 0
-            || REGISTRATION
-                .compare_exchange(0, registration, Ordering::AcqRel, Ordering::Acquire)
-                .is_err())
-    {
-        classic_unregister(registration);
+    Ok(registration)
+}
+
+unsafe fn ensure_provider() {
+    if REGISTRATION.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    match register::<false>() {
+        Ok(handle) => {
+            if REGISTRATION
+                .compare_exchange(0, handle, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                classic_unregister(handle);
+            }
+        }
+        Err(rc) => log::warn!("concrt140: ETW registration failed with {rc}"),
+    }
+}
+
+fn hresult(rc: u32) -> i32 {
+    if rc as i32 <= 0 {
+        rc as i32
+    } else {
+        (0x8007_0000 | (rc & 0xffff)) as i32
+    }
+}
+
+pub(in crate::misc) unsafe extern "win64" fn vc10_enable() -> i32 {
+    let mut state = LEGACY_REGISTRATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if state.0 == 0 {
+        match register::<true>() {
+            Ok(handle) => state.1 = handle,
+            Err(rc) => return hresult(rc),
+        }
+    }
+    let Some(next) = state.0.checked_add(1) else {
+        return hresult(534); // ERROR_ARITHMETIC_OVERFLOW
+    };
+    state.0 = next;
+    S_OK
+}
+
+pub(in crate::misc) unsafe extern "win64" fn vc10_disable() -> i32 {
+    let mut state = LEGACY_REGISTRATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if state.0 == 0 {
+        return S_OK;
+    }
+    state.0 -= 1;
+    if state.0 != 0 {
+        return S_OK;
+    }
+    let rc = classic_unregister(std::mem::take(&mut state.1));
+    control::<true>(WMI_DISABLE_EVENTS, null_mut(), null_mut(), null());
+    hresult(rc)
+}
+
+// The VC10 PPL path tests only the active session and event level.
+// Later versions additionally require the PPL keyword in the ETW mask.
+pub(in crate::misc) unsafe extern "win64" fn vc10_ppl(id: *const u8, level: u8, opcode: i32) {
+    let handle = *LEGACY_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if handle != 0 && level <= LEGACY_INFO.level.load(Ordering::Acquire) && !id.is_null() {
+        let record = event::<64>(id.cast::<[u8; 16]>().read_unaligned(), level, opcode);
+        TraceEvent(handle, record.as_ptr());
     }
 }
 
@@ -136,7 +214,7 @@ pub(super) unsafe extern "win64" fn info() -> *const TraceInfo {
 }
 
 pub(super) unsafe extern "win64" fn deprecated_toggle() -> i32 {
-    // Since VC14 these are compatibility exports. Trace.cpp:376-393
+    // Since VC11 these are compatibility exports. Trace.cpp:376-393
     // explicitly specifies S_OK for both calls. Neither call changes the
     // controller's active session, level or mask. ETW controls those.
     S_OK
@@ -310,6 +388,20 @@ mod tests {
             let mut unique = [0x9e; 17];
             unique[1] = 0x77;
             let guid = unique.as_ptr().add(1);
+            let vc10_enable: unsafe extern "win64" fn() -> i32 = std::mem::transmute(
+                crate::lookup("msvcr100.dll", "?EnableTracing@Concurrency@@YAJXZ").unwrap(),
+            );
+            assert_eq!((vc10_enable(), vc10_enable()), (0, 0));
+            assert_eq!(LEGACY_REGISTRATION.lock().unwrap().0, 2);
+            assert_ne!(*LEGACY_SESSION.lock().unwrap(), 0);
+            assert_eq!(LEGACY_INFO.level.load(Ordering::Acquire), 3);
+            assert_eq!(vc10_disable(), 0);
+            vc10_ppl(guid, 4, 20);
+            vc10_ppl(guid, 3, 21);
+            assert_eq!((vc10_disable(), vc10_disable()), (0, 0));
+            assert_eq!(*LEGACY_REGISTRATION.lock().unwrap(), (0, 0));
+            assert_eq!(*LEGACY_SESSION.lock().unwrap(), 0);
+            vc10_ppl(guid, 1, 22);
             ppl(guid, 4, 1);
             agent(5, 11, 22);
             ppl(guid, 3, 2);
@@ -334,7 +426,13 @@ mod tests {
             assert_ne!(registration, 0);
             assert_eq!(classic_unregister(registration), 0);
 
-            assert_eq!(events.len(), 4);
+            assert_eq!(events.len(), 5);
+            let legacy = events.remove(0);
+            assert_eq!(
+                (legacy.kind.as_slice(), legacy.level, legacy.opcode),
+                (&unique[1..], 3, 21)
+            );
+            assert_eq!(legacy.data, vec![0; 16]);
             assert_eq!(events[0].kind, unique[1..]);
             assert_eq!((events[0].level, events[0].opcode), (3, 2));
             assert_eq!(events[0].data, vec![0; 16]);

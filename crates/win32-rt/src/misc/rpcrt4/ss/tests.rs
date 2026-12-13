@@ -342,3 +342,53 @@ fn osf_stub_allocator_uses_active_pair_and_ndr_pointer_free_marks_managed_nodes(
         clear_thread_state();
     }
 }
+
+#[test]
+fn allocator_scopes_own_their_message_and_restore_the_outer_chain() {
+    unsafe {
+        let mut raw = [0u8; 322];
+        let mut inner = [0u8; 321];
+        let message = raw.as_mut_ptr().add(1) as usize;
+        let second = inner.as_mut_ptr().add(1) as usize;
+        stub::set(message, ALLOC, rpc_default_pair());
+        stub::set(message, MEMORY_LIST, 0x4567usize);
+        let initial = thread_handle();
+        install_scope(message, managed_pair()).unwrap();
+        let owner = thread_handle();
+        assert_ne!(owner, initial);
+        let block = NdrAllocate(message as _, 37);
+        assert!(!block.is_null());
+        let chain = super::super::ndr::read::<usize>(message, MEMORY_LIST).unwrap();
+        assert_ne!(chain, 0);
+        install_scope(second, managed_pair()).unwrap();
+        assert_eq!(disable_stub(message), Err(INVALID_ARG));
+        assert_eq!(disable(), Err(INVALID_ARG));
+        assert_eq!(free(block), Err(INVALID_ARG));
+        disable_stub(second).unwrap();
+        assert_eq!(thread_handle(), owner);
+        assert_eq!(
+            super::super::ndr::read::<usize>(message, MEMORY_LIST),
+            Ok(chain)
+        );
+        assert_eq!(free(block), Ok(()));
+        assert_eq!(free(block), Err(INVALID_ARG));
+        disable_stub(message).unwrap();
+        assert_eq!(thread_handle(), initial);
+        assert_eq!(
+            super::super::ndr::read::<ClientPair>(message, ALLOC),
+            Ok(rpc_default_pair())
+        );
+        assert_eq!(
+            super::super::ndr::read::<usize>(message, MEMORY_LIST),
+            Ok(0x4567)
+        );
+        assert_eq!(disable_stub(message), Err(INVALID_ARG));
+        let [alloc, dealloc] = rpc_default_pair();
+        let ptr = alloc_callback(alloc, 13).unwrap();
+        assert_ne!(ptr, 0);
+        check_block(dealloc, ptr, 13).unwrap();
+        assert_eq!(check_block(dealloc, ptr, 14), Err(INVALID_BUFFER));
+        free_callback(dealloc, ptr).unwrap();
+        assert_eq!(check_block(dealloc, ptr, 1), Err(INVALID_BUFFER));
+    }
+}

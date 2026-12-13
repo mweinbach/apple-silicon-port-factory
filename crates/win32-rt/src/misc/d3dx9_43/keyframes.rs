@@ -594,6 +594,34 @@ impl NativeSet {
         &name[..name.len() - 1]
     }
 
+    /// Snapshot ordered keys while the native set is locked. The X writer
+    /// owns the snapshot, so no subsequent COM operation runs under the lock.
+    pub(super) fn export(&self) -> SetResult<(f64, bool, Vec<ImportedChannel>)> {
+        fn ordered<T: Copy>(keys: &Keys<T>) -> Vec<Key<T>> {
+            keys.order
+                .iter()
+                .map(|&i| keys.values[i as usize])
+                .collect()
+        }
+        let set = self.set();
+        let state = set.lock();
+        if set.timing.playback == PINGPONG || !state.callbacks.values.is_empty() {
+            return Err(D3DERR_INVALIDCALL);
+        }
+        let channels = state
+            .animations
+            .iter()
+            .map(|anim| ImportedChannel {
+                name: anim.name.clone(),
+                scale: ordered(&anim.scale),
+                rotation: ordered(&anim.rotation),
+                translation: ordered(&anim.translation),
+                spline: anim.spline,
+            })
+            .collect();
+        Ok((set.timing.rate, set.timing.playback == ONCE, channels))
+    }
+
     pub(super) fn pose(&self, position: f64, mut visit: impl FnMut(&[u8], Srt)) -> SetResult<()> {
         let set = self.set();
         let state = set.lock();

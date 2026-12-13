@@ -33,11 +33,19 @@ mod dxgi_manager;
 mod events;
 pub(crate) mod format_helpers;
 pub(crate) mod mft_enum;
+mod presentation;
 pub(crate) mod representations;
 pub(crate) mod sample;
 pub(super) mod sink_io;
+mod standard;
 pub(super) mod time_source;
 pub(crate) mod video_formats;
+
+pub use presentation::{MFDeserializePresentationDescriptor, MFSerializePresentationDescriptor};
+// @exports MFDeserializePresentationDescriptor MFSerializePresentationDescriptor
+
+pub use standard::MFInitVideoFormat;
+// @exports MFInitVideoFormat
 
 pub use time_source::MFCreateSystemTimeSource;
 // @exports MFCreateSystemTimeSource
@@ -360,6 +368,22 @@ pub unsafe extern "win64" fn MFInitAttributesFromBlob(
     size: u32,
 ) -> HRESULT {
     attributes::init_from_blob(dest, data, size)
+}
+
+pub unsafe extern "win64" fn MFSerializeAttributesToStream(
+    store: *mut c_void,
+    options: u32,
+    stream: *mut c_void,
+) -> HRESULT {
+    attributes::stream::serialize(store, options, stream).err().unwrap_or(S_OK)
+}
+
+pub unsafe extern "win64" fn MFDeserializeAttributesFromStream(
+    store: *mut c_void,
+    options: u32,
+    stream: *mut c_void,
+) -> HRESULT {
+    attributes::stream::deserialize(store, options, stream).err().unwrap_or(S_OK)
 }
 
 pub unsafe extern "win64" fn MFWrapMediaType(

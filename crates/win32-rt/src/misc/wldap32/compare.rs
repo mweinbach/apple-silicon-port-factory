@@ -6,8 +6,6 @@
 
 use super::*;
 
-const LDAP_UNDEFINED_TYPE: u32 = 0x11;
-
 // RFC 4511 section 4.10, CompareRequest ::= [APPLICATION 14] SEQUENCE {
 //     entry LDAPDN, ava AttributeValueAssertion }
 // The value is binary when supplied as a BERVAL, even for the W forms.
@@ -75,12 +73,7 @@ unsafe fn compare<T: Copy>(
             });
         }
         let body = compare_body(dn, attr, value, data)?;
-        if read_controls(client)?.iter().any(|c| c.critical) {
-            return Err(LDAP_NOT_SUPPORTED);
-        }
-        let server = (!server.is_null())
-            .then(|| read_controls(server))
-            .transpose()?;
+        let server = operation_controls(server, client)?;
         if let Some(out) = message {
             let id = send_request(ld, TAG_COMPARE_REQUEST, &body, server.as_deref())?;
             out.write_unaligned(id);

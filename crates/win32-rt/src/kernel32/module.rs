@@ -7,6 +7,14 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::RwLock;
 
+mod activation;
+// @exports FindActCtxSectionGuid FindActCtxSectionStringW QueryActCtxW QueryActCtxSettingsW
+// @exports ZombifyActCtx FindActCtxSectionStringA
+pub use activation::{
+    FindActCtxSectionGuid, FindActCtxSectionStringW, QueryActCtxW, QueryActCtxSettingsW,
+    ZombifyActCtx, FindActCtxSectionStringA,
+};
+
 mod buffers;
 
 // ---------------------------------------------------------------------------
@@ -902,6 +910,14 @@ pub unsafe fn data_dir(base: usize, idx: usize) -> Option<(u32, u32)> {
 // ---------------------------------------------------------------------------
 
 mod mui;
+mod update;
+// @exports BeginUpdateResourceA BeginUpdateResourceW UpdateResourceA UpdateResourceW
+// @exports EndUpdateResourceA EndUpdateResourceW
+pub use update::{
+    BeginUpdateResourceA, BeginUpdateResourceW, UpdateResourceA, UpdateResourceW,
+    EndUpdateResourceA, EndUpdateResourceW,
+};
+
 mod resources;
 
 pub unsafe extern "win64" fn GetFileMUIInfo(
@@ -1057,49 +1073,41 @@ pub unsafe extern "win64" fn SizeofResource(_h: HMODULE, res: *mut c_void) -> u3
 // Activation Contexts (CreateActCtx / ActivateActCtx / DeactivateActCtx)
 // ---------------------------------------------------------------------------
 
-struct ActCtx {
-    refs: std::sync::atomic::AtomicU32,
+// Share the NT activation registry and stack. Application handles are
+// opaque IDs, never host Box pointers dereferenced on the caller's word.
+fn actctx_status(status: NTSTATUS) -> BOOL {
+    if status >= 0 {
+        TRUE
+    } else {
+        set_err(crate::ntdll::ntstatus_to_win32(status as u32));
+        FALSE
+    }
 }
 
-static NEXT_ACTCTX_COOKIE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x100);
-
-thread_local! {
-    static ACTCTX_STACK: std::cell::RefCell<Vec<(usize, HANDLE)>> = const { std::cell::RefCell::new(Vec::new()) };
+unsafe fn create_actctx(desc: *const c_void, wide: bool) -> HANDLE {
+    match crate::ntdll::activation::create(desc, wide) {
+        Ok(id) => id as HANDLE,
+        Err(status) => {
+            actctx_status(status);
+            INVALID_HANDLE_VALUE
+        }
+    }
 }
 
 pub unsafe extern "win64" fn CreateActCtxW(actctx: *const c_void) -> HANDLE {
-    if actctx.is_null() {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return INVALID_HANDLE_VALUE;
-    }
-    let cb_size = std::ptr::read_unaligned(actctx as *const u32);
-    if cb_size < 8 {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return INVALID_HANDLE_VALUE;
-    }
-    let boxed = Box::new(ActCtx { refs: std::sync::atomic::AtomicU32::new(1) });
-    set_err(0);
-    Box::into_raw(boxed) as HANDLE
+    create_actctx(actctx, true)
 }
 
 pub unsafe extern "win64" fn CreateActCtxA(actctx: *const c_void) -> HANDLE {
-    CreateActCtxW(actctx)
+    create_actctx(actctx, false)
 }
 
 pub unsafe extern "win64" fn AddRefActCtx(h: HANDLE) {
-    if !h.is_null() && h != INVALID_HANDLE_VALUE {
-        let ctx = &*(h as *const ActCtx);
-        ctx.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    crate::ntdll::RtlAddRefActivationContext(h);
 }
 
 pub unsafe extern "win64" fn ReleaseActCtx(h: HANDLE) {
-    if !h.is_null() && h != INVALID_HANDLE_VALUE {
-        let ctx = &*(h as *const ActCtx);
-        if ctx.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-            drop(Box::from_raw(h as *mut ActCtx));
-        }
-    }
+    crate::ntdll::RtlReleaseActivationContext(h);
 }
 
 pub unsafe extern "win64" fn ActivateActCtx(h: HANDLE, cookie_out: *mut usize) -> BOOL {
@@ -1107,36 +1115,16 @@ pub unsafe extern "win64" fn ActivateActCtx(h: HANDLE, cookie_out: *mut usize) -
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if h == INVALID_HANDLE_VALUE {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    let cookie = NEXT_ACTCTX_COOKIE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    ACTCTX_STACK.with(|s| s.borrow_mut().push((cookie, h)));
-    std::ptr::write_unaligned(cookie_out, cookie);
-    set_err(0);
-    TRUE
+    actctx_status(crate::ntdll::RtlActivateActivationContext(0, h, cookie_out))
 }
 
 pub unsafe extern "win64" fn DeactivateActCtx(flags: u32, cookie: usize) -> BOOL {
-    const DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION: u32 = 1;
-    let ok = ACTCTX_STACK.with(|s| {
-        let mut st = s.borrow_mut();
-        if let Some(pos) = st.iter().rposition(|&(c, _)| c == cookie) {
-            if pos + 1 == st.len() || (flags & DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION) != 0 {
-                st.truncate(pos);
-                return true;
-            }
-        }
-        false
-    });
-    if ok {
-        set_err(0);
-        TRUE
-    } else {
+    // Retain the existing Win32 failure contract for an invalid cookie.
+    if crate::ntdll::activation::deactivate(flags, cookie) != 0 {
         set_err(err::ERROR_INVALID_PARAMETER);
-        FALSE
+        return FALSE;
     }
+    TRUE
 }
 
 pub unsafe extern "win64" fn GetCurrentActCtx(out: *mut HANDLE) -> BOOL {
@@ -1144,13 +1132,7 @@ pub unsafe extern "win64" fn GetCurrentActCtx(out: *mut HANDLE) -> BOOL {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    let h = ACTCTX_STACK.with(|s| s.borrow().last().map(|&(_, h)| h).unwrap_or(std::ptr::null_mut()));
-    if !h.is_null() {
-        AddRefActCtx(h);
-    }
-    std::ptr::write_unaligned(out, h);
-    set_err(0);
-    TRUE
+    actctx_status(crate::ntdll::RtlGetActiveActivationContext(out))
 }
 
 #[cfg(test)]
@@ -1252,7 +1234,13 @@ mod tests {
             let mut desc = [0u8; 56];
             let desc_len = desc.len() as u32;
             desc[0..4].copy_from_slice(&desc_len.to_le_bytes());
-            let h = CreateActCtxW(desc.as_ptr() as *const c_void);
+            // A null source without a manifest resource is invalid.
+            assert_eq!(CreateActCtxW(desc.as_ptr().cast()), INVALID_HANDLE_VALUE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            let manifest = br#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+                <assemblyIdentity type="win32" name="RoundTrip" version="1.0.0.0"/>
+            </assembly>"#;
+            let h = crate::ntdll::activation::context_from_xml(manifest).unwrap() as HANDLE;
             assert!(!h.is_null() && h != INVALID_HANDLE_VALUE);
 
             let mut cookie = 0usize;

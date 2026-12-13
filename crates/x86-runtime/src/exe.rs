@@ -519,6 +519,11 @@ fn va_table_insert(t: &[VaSlot], va: u64, ptr: usize, kind: AddressKind) -> bool
     }
     if ptr != 0 {
         va_bloom_set(va);
+        // Both the loader's bulk host registration and the individual PE
+        // thunks pass here. Publish the hint before the actual mapping.
+        if matches!(kind, AddressKind::Mapped) && is_chkstk_target(ptr) {
+            crate::dll_native::note_builtin_chkstk(va);
+        }
     }
     let mut idx = va_hash(va);
     for _ in 0..VA_TABLE_CAP {
@@ -558,7 +563,7 @@ fn va_table_insert(t: &[VaSlot], va: u64, ptr: usize, kind: AddressKind) -> bool
 }
 
 #[inline(always)]
-fn va_table_get(t: &[VaSlot], va: u64, rebased: bool) -> Option<usize> {
+fn va_table_slot(t: &[VaSlot], va: u64) -> Option<(usize, &AtomicUsize)> {
     if !va_bloom_may_contain(va) {
         return None;
     }
@@ -567,14 +572,7 @@ fn va_table_get(t: &[VaSlot], va: u64, rebased: bool) -> Option<usize> {
         let (k, v) = unsafe { t.get_unchecked(idx) };
         let cur = k.load(Ordering::Relaxed);
         if cur == va {
-            if !rebased {
-                let exact = v.load(Ordering::Acquire);
-                if exact != 0 {
-                    return Some(exact);
-                }
-            }
-            let p = VA_PREFERRED.get()?[idx].load(Ordering::Acquire);
-            return if p != 0 { Some(p) } else { None };
+            return Some((idx, v));
         }
         if cur == 0 {
             return None;
@@ -582,6 +580,33 @@ fn va_table_get(t: &[VaSlot], va: u64, rebased: bool) -> Option<usize> {
         idx = (idx + 1) & VA_TABLE_MASK;
     }
     None
+}
+
+#[inline(always)]
+fn va_table_get(t: &[VaSlot], va: u64, rebased: bool) -> Option<usize> {
+    let (idx, v) = va_table_slot(t, va)?;
+    if !rebased {
+        let exact = v.load(Ordering::Acquire);
+        if exact != 0 {
+            return Some(exact);
+        }
+    }
+    let p = VA_PREFERRED.get()?[idx].load(Ordering::Acquire);
+    (p != 0).then_some(p)
+}
+
+#[inline]
+pub(crate) fn is_chkstk_target(ptr: usize) -> bool {
+    ptr == win32_rt::ntdll::__chkstk as *const () as usize
+}
+
+/// A hint is never authority to run a builtin. Read the current exact
+/// target, excluding rebased EXE aliases and removed or replaced entries.
+pub(crate) fn is_mapped_chkstk(va: u64) -> bool {
+    VA_DISPATCH
+        .get()
+        .and_then(|t| va_table_slot(t, va))
+        .is_some_and(|(_, v)| is_chkstk_target(v.load(Ordering::Acquire)))
 }
 
 static HOST_TEXT_START: AtomicUsize = AtomicUsize::new(0);
@@ -1062,6 +1087,34 @@ pub unsafe fn call_va12(
     }
 }
 
+/// Invoke USER32's scrollbar hook without truncating the final Win64 slot.
+///
+/// # Safety
+/// The target must be callable with thirteen integer/pointer arguments.
+#[inline]
+pub unsafe fn call_va13(va_or_addr: u64, args: [u64; 13]) -> u64 {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m] = args;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let addr = lookup_native_va(va_or_addr).unwrap_or_else(|| to_mapped_addr(va_or_addr));
+        let target: unsafe extern "win64" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+        ) -> u64 = core::mem::transmute(addr);
+        target(a, b, c, d, e, f, g, h, i, j, k, l, m)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // Dispatch publishes slots 9..16 relative to this caller's stack
+        // window. All unused slots are zero even for nested callbacks.
+        let slots = [0u64, 0, 0, 0, 0, 0, 0, 0, i, j, k, l, m, 0, 0, 0];
+        let range = slots.as_ptr_range();
+        crate::emu::set_outgoing_rsp(range.start as u64, range.end as u64);
+        let result = crate::emu::call_va8(va_or_addr, a, b, c, d, e, f, g, h);
+        core::hint::black_box(&slots);
+        result
+    }
+}
+
 #[cfg(not(target_arch = "x86_64"))]
 static GS_READER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1475,4 +1528,18 @@ fn mapped_thunks_never_alias_relocated_guest_functions() {
     register_native_va(KEY, hook);
     assert_eq!(lookup_native_va(KEY), Some(hook));
     assert_eq!(lookup_native_va(MOVED), Some(hook));
+
+    // A primary EXE import thunk (jmp [rip+2] followed by two padding
+    // bytes and the IAT slot) must keep __chkstk out of the Win64 bridge.
+    let chkstk = win32_rt::ntdll::__chkstk as *const () as usize;
+    register_native_address(KEY, chkstk);
+    assert!(is_mapped_chkstk(KEY));
+    assert!(!is_mapped_chkstk(MOVED));
+    let image = [0x9090_0000_0002_25ffu64, KEY];
+    let ip = image.as_ptr() as usize;
+    BASE.store(ip, Ordering::Relaxed);
+    IMAGE_SIZE_DYN.store(std::mem::size_of_val(&image) as u64, Ordering::Relaxed);
+    assert_eq!(crate::emu::resolve_host_callable(ip as u64), None);
+    register_native_address(KEY, host);
+    assert_eq!(crate::emu::resolve_host_callable(ip as u64), Some(host));
 }

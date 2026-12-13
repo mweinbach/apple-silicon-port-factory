@@ -8,6 +8,10 @@
 //! dimensions control vertex positions only. Duplicate cap and side vertices
 //! keep hard normal seams while adjacency follows the shared positions.
 
+mod teapot;
+mod text;
+pub(super) use text::create_text;
+
 use super::adjacency;
 use super::math::vec3_normalize_val;
 use super::mesh_cpu::{reserve, Mesh, BASE_LOCK_INDEX, BASE_LOCK_VERTEX};
@@ -411,6 +415,14 @@ unsafe fn create(
     Ok(())
 }
 
+pub unsafe extern "win64" fn D3DXCreateTeapot(
+    device: *mut c_void,
+    out: Out,
+    adjacency: Out,
+) -> HRESULT {
+    create(device, out, adjacency, teapot::build).map_or_else(|e| e, |()| S_OK)
+}
+
 pub(super) unsafe fn create_box(
     device: *mut c_void,
     width: f32,
@@ -533,6 +545,17 @@ mod tests {
             assert_eq!(position(face, slot), position(other, back + 1));
             assert_eq!(position(face, slot + 1), position(other, back));
         }
+    }
+
+    #[test]
+    fn teapot_welds_patch_seams_and_retains_open_rims() {
+        let g = teapot::build().unwrap();
+        // Body and lid each have a 24-edge rim. The handle and spout
+        // each have two 12-edge openings.
+        check_mesh(&g, 1178, 2256, 96);
+        assert!(g.vertices.iter().any(|v| v.position.x < -0.7));
+        assert!(g.vertices.iter().any(|v| v.position.x > 0.8));
+        assert_eq!(g.adjacency_buffer().unwrap().len(), 2256 * 12);
     }
 
     #[test]

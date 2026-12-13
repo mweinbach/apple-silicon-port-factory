@@ -331,6 +331,20 @@ pub(super) unsafe fn begin_read(
     n: usize,
     wait: bool,
 ) -> Result<Option<(usize, usize)>, i32> {
+    let cancel_wake = if wait { pending::SyncWake::new() } else { None };
+    let _sync_guard = cancel_wake.as_ref().map(|wake| {
+        let wake_c = Arc::clone(wake);
+        pending::register_sync_io(
+            None,
+            Arc::new(move || {
+                let cancelled = wake_c.cancel();
+                if cancelled {
+                    pipe_reactor().gen_cv.notify_all();
+                }
+                cancelled
+            }),
+        )
+    });
     let _pending = wait.then(PendingIo::begin);
     if file.message_pipe() {
         let reactor = pipe_reactor();
@@ -339,10 +353,17 @@ pub(super) unsafe fn begin_read(
             if !wait {
                 return Ok(None);
             }
+            if cancel_wake.as_deref().is_some_and(pending::SyncWake::is_cancelled) {
+                return Ok(Some((STATUS_CANCELLED, 0)));
+            }
             state = reactor.gen_cv.wait(state).unwrap();
         }
     }
-    read(file, conn.as_deref(), fd, buf, n, wait)
+    let result = read_with_cancel(file, conn.as_deref(), fd, buf, n, wait, cancel_wake.as_deref());
+    if let Some(wake) = cancel_wake.as_deref() {
+        wake.finish();
+    }
+    result
 }
 
 pub(super) unsafe fn read(
@@ -352,6 +373,18 @@ pub(super) unsafe fn read(
     buf: *mut u8,
     n: usize,
     wait: bool,
+) -> Result<Option<(usize, usize)>, i32> {
+    read_with_cancel(file, conn, fd, buf, n, wait, None)
+}
+
+unsafe fn read_with_cancel(
+    file: &FileObj,
+    conn: Option<&PipeConn>,
+    fd: i32,
+    buf: *mut u8,
+    n: usize,
+    wait: bool,
+    cancel: Option<&pending::SyncWake>,
 ) -> Result<Option<(usize, usize)>, i32> {
     let Some(lane) = file.messages(conn, true) else {
         return try_nonblocking_pipe_read(fd, buf, n).map(|r| {
@@ -368,19 +401,43 @@ pub(super) unsafe fn read(
         });
     };
     loop {
+        if cancel.is_some_and(pending::SyncWake::is_cancelled) {
+            return Ok(Some((STATUS_CANCELLED, 0)));
+        }
         let result = read_once(lane, file.reads_messages(), fd, buf, n)?;
         if result.is_some() || !wait {
             return Ok(result);
         }
-        let mut poll = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if libc::poll(&mut poll, 1, -1) < 0 {
-            let error = last_errno();
-            if error != libc::EINTR {
-                return Err(error);
+        if let Some(wake) = cancel {
+            let mut pfds = [
+                libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake.read_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            if libc::poll(pfds.as_mut_ptr(), 2, -1) < 0 {
+                let error = last_errno();
+                if error != libc::EINTR {
+                    return Err(error);
+                }
+            }
+        } else {
+            let mut poll = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if libc::poll(&mut poll, 1, -1) < 0 {
+                let error = last_errno();
+                if error != libc::EINTR {
+                    return Err(error);
+                }
             }
         }
     }

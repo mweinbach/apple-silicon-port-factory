@@ -18,6 +18,22 @@ const SING: i32 = 2;
 const OVERFLOW: i32 = 3;
 const UNDERFLOW: i32 = 4;
 
+// _set_SSE2_enable is present in the Wine Win64 schedules through VC10.
+// Only the i386 math backend branches to x87 based on this switch. The
+// Win64 ABI still reports the requested state gated by the guest CPUID.
+pub(crate) unsafe extern "win64" fn set_sse2<const CRT: usize>(flag: i32) -> i32 {
+    use std::sync::atomic::AtomicBool;
+    static ENABLED: [AtomicBool; 4] = [
+        AtomicBool::new(false),
+        AtomicBool::new(true),
+        AtomicBool::new(true),
+        AtomicBool::new(true),
+    ];
+    let enable = flag != 0 && crate::kernel32::sysinfo::processor_feature(10);
+    ENABLED[CRT].store(enable, Ordering::Release);
+    i32::from(enable)
+}
+
 // The callbacks are process-wide within each CRT, and may replace themselves.
 // Keep these addresses off the callback-free pure_float_math_fns fast path.
 macro_rules! legacy_math {
@@ -295,6 +311,24 @@ mod tests {
             errno::set(self.errno);
             set_guest_mxcsr(self.mxcsr);
             unsafe { __fpecode().write_unaligned(self.fpecode) };
+        }
+    }
+
+    #[test]
+    fn sse2_switch_is_scoped_through_vc10_and_reports_the_guest_feature() {
+        let supported = i32::from(crate::kernel32::sysinfo::processor_feature(10));
+        for (dll, _) in CRTS {
+            let entry = crate::lookup(dll, "_set_SSE2_enable");
+            if matches!(dll, "msvcr110.dll" | "msvcr120.dll") {
+                assert!(entry.is_none());
+                continue;
+            }
+            unsafe {
+                let set: unsafe extern "win64" fn(i32) -> i32 = std::mem::transmute(entry.unwrap());
+                assert_eq!(set(0), 0);
+                assert_eq!(set(-1), supported);
+                assert_eq!(set(i32::from(dll != "msvcrt.dll")), if dll == "msvcrt.dll" { 0 } else { supported });
+            }
         }
     }
 

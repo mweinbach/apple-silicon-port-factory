@@ -17,6 +17,7 @@ use std::ptr::null_mut;
 use std::sync::{LazyLock, Mutex};
 
 pub(super) mod defaults;
+pub(super) mod registry;
 
 const ENCODE: &[u8] = b"cryptdllencodeobject";
 const DECODE: &[u8] = b"cryptdlldecodeobject";
@@ -374,7 +375,7 @@ pub(super) unsafe fn address(
     if flags & 1 != 0 {
         return crypt_error(err::ERROR_FILE_NOT_FOUND);
     }
-    let Some(provider) = key.provider(encoding) else {
+    let Some(provider) = registry::provider(&name, encoding, &key) else {
         return crypt_error(err::ERROR_FILE_NOT_FOUND);
     };
     let function = if name == ENCODE {
@@ -432,13 +433,13 @@ pub(super) unsafe fn value(
         Err(code) => return crypt_error(code),
     };
     let Some(provider) = key.provider(encoding) else {
-        return crypt_error(err::ERROR_FILE_NOT_FOUND);
+        return registry::value(encoding, name, &key, field, value_type, output, size);
     };
     let function = match text(name) {
         Ok(name) if name == ENCODE => provider.encode_name,
         Ok(name) if name == DECODE => provider.decode_name,
         Err(code) => return crypt_error(code),
-        _ => return crypt_error(err::ERROR_FILE_NOT_FOUND),
+        _ => return registry::value(encoding, name, &key, field, value_type, output, size),
     };
     let label = if wide_matches(field, b"Dll") {
         "WINTRUST.DLL"
@@ -473,9 +474,6 @@ pub(super) unsafe fn enumerate(
     if flags != 0 || !valid_callback(callback) || encoding == 0 {
         return crypt_error(err::ERROR_INVALID_PARAMETER);
     }
-    if encoding != u32::MAX && encoding & 0xffff != 1 {
-        return TRUE;
-    }
     let wanted_name = if name.is_null() {
         None
     } else {
@@ -492,6 +490,14 @@ pub(super) unsafe fn enumerate(
             Err(error) => return crypt_error(error),
         }
     };
+    match registry::enumerate(encoding, wanted_name.as_deref(), wanted_key.as_ref(), arg, callback) {
+        Err(code) => return crypt_error(code),
+        Ok(FALSE) => return FALSE,
+        _ => {}
+    }
+    if encoding != u32::MAX && encoding & 0xffff != 1 {
+        return TRUE;
+    }
     let field_func = crate::strings::to_wide_z("FuncName");
     let field_dll = crate::strings::to_wide_z("Dll");
     let dll = crate::strings::to_wide_z("WINTRUST.DLL");
@@ -683,7 +689,7 @@ pub(super) unsafe fn encode(
         ));
     }
     let legacy = installed(ENCODE, encoding, &key);
-    let provider = key.provider(encoding);
+    let provider = registry::provider(ENCODE, encoding, &key);
     // CryptEncodeObject prefers the legacy interface. CryptEncodeObjectEx
     // prefers the Ex interface, which handles its own allocation.
     if extended || (legacy.is_none() && provider.is_none()) {
@@ -776,7 +782,7 @@ pub(super) unsafe fn decode(
     }
     let extended = installed(DECODE_EX, encoding, &key);
     let legacy = installed(DECODE, encoding, &key);
-    let provider = key.provider(encoding);
+    let provider = registry::provider(DECODE, encoding, &key);
     if extended.is_none() && legacy.is_none() && provider.is_none() {
         return None;
     }

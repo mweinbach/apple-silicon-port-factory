@@ -4,18 +4,14 @@
 //! Header copyright 2000 James Hatheway and 2007 Juan Lang.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 use super::super::file_sections::{self, text, Action, File, Kind};
-use super::super::inf::{
-    SetupGetInfInformationW, SetupGetSourceFileLocationW, SetupGetSourceInfoW,
-    SetupQueryInfFileInformationW,
-};
+use super::super::inf::{SetupGetInfInformationW, SetupQueryInfFileInformationW};
 use super::*;
-use crate::strings::to_wide_z;
 use crate::teb::last_error;
 use std::ptr::{null, null_mut};
 
 const SP_COPY_SOURCEPATH_ABSOLUTE: u32 = 0x80;
 
-fn inf_directory(inf: HANDLE) -> Result<String, u32> {
+pub(super) fn inf_directory(inf: HANDLE) -> Result<String, u32> {
     let mut needed = 0;
     unsafe {
         if SetupGetInfInformationW(inf, 1, null_mut(), 0, &mut needed) == FALSE {
@@ -33,23 +29,9 @@ fn inf_directory(inf: HANDLE) -> Result<String, u32> {
     }
 }
 
-fn optional(field: Result<String, u32>) -> Result<Option<String>, u32> {
-    match field {
-        Ok(value) if value.is_empty() => Ok(None),
-        Ok(value) => Ok(Some(value)),
-        Err(0xe000_0101 | 0xe000_0102) => Ok(None), // section or line not found
-        Err(code) => Err(code),
-    }
-}
-
-fn source_info(inf: HANDLE, disk: u32, item: u32) -> Result<Option<String>, u32> {
-    optional(text(|out, cap, len| unsafe {
-        SetupGetSourceInfoW(inf, disk, item, out, cap, len)
-    }))
-}
-
-fn from_layout(
+pub(super) fn from_layout(
     inf: HANDLE,
+    arch: Option<&str>,
     root: &str,
     file: &str,
     directory: &str,
@@ -57,46 +39,29 @@ fn from_layout(
     style: u32,
 ) -> Result<CopyOp, u32> {
     let mut source_dir = root.to_owned();
-    let mut relative = None;
-    let mut description = None;
-    let mut tag = None;
-    if style & SP_COPY_SOURCE_ABSOLUTE == 0 {
-        let source_name = to_wide_z(file);
-        let mut disk = 0;
-        let location = text(|out, cap, len| unsafe {
-            SetupGetSourceFileLocationW(inf, null(), source_name.as_ptr(), &mut disk, out, cap, len)
-        });
-        // Missing source-disk records imply a loose file directly at the
-        // source root. A malformed record or a closed INF remains an error.
-        if location.is_ok() {
-            description = source_info(inf, disk, 3)?;
-            tag = source_info(inf, disk, 2)?;
-            if style & SP_COPY_SOURCEPATH_ABSOLUTE == 0 {
-                if let Some(path) = source_info(inf, disk, 1)? {
-                    source_dir = combine(root, &path);
-                }
-            }
+    let media = if style & SP_COPY_SOURCE_ABSOLUTE == 0 {
+        super::super::inf::media::media(inf, file, arch)?
+    } else {
+        Default::default()
+    };
+    if style & SP_COPY_SOURCEPATH_ABSOLUTE == 0 {
+        if let Some(ref path) = media.path {
+            source_dir = combine(root, path);
         }
-        relative = optional(location)?;
     }
     Ok(CopyOp {
-        source: source_path(
-            &source_dir,
-            relative.as_deref().unwrap_or_default(),
-            file,
-            style,
-        ),
+        source: source_path(&source_dir, &media.directory, file, style),
         target: copy_target(directory, file, Some(target), style)?,
         style,
-        description,
-        tagfile: tag,
+        description: media.description,
+        tagfile: media.tag,
         _security: None,
     })
 }
 
 // CopyFiles line flags (COPYFLG_*) do not share their bit positions with
 // SetupQueueCopy's SP_COPY_* flags. Translate the corresponding definitions.
-fn copy_style(mut style: u32, flags: u32) -> u32 {
+pub(super) fn copy_style(mut style: u32, flags: u32) -> u32 {
     if flags & 0x0004 != 0 {
         style &= !(0x0004 | 0x2000 | 0x1_0000); // NOVERSIONCHECK
     }
@@ -125,6 +90,7 @@ fn enqueue_files(
     files: Vec<File>,
     style: u32,
 ) -> Result<(), u32> {
+    let arch = with_queue(queue, |q| q.architecture)?;
     let mut pending = Queue::default();
     let mut bytes = 0;
     for File {
@@ -137,6 +103,7 @@ fn enqueue_files(
             Action::Copy { source, flags } => {
                 let copy = from_layout(
                     layout,
+                    arch,
                     root,
                     &source,
                     &directory,
@@ -196,7 +163,8 @@ unsafe fn default_copy<T: Unit>(
     let file = required(source)?;
     let target = required(target)?;
     let dir = file_sections::destination(inf, None)?;
-    let copy = from_layout(inf, &root, &file, &dir, &target, style)?;
+    let arch = with_queue(queue, |q| q.architecture)?;
+    let copy = from_layout(inf, arch, &root, &file, &dir, &target, style)?;
     update_queue(queue, |q| q.copies.push(Arc::new(copy)))
 }
 
@@ -301,6 +269,35 @@ pub unsafe extern "win64" fn SetupQueueRenameSectionW(
     result(section(queue, null(), inf, list, name, 0, Kind::Rename))
 }
 
+// A driver can contribute several DDInstall and interface sections.
+// Resolve every entry before changing any caller-owned subqueue.
+pub(in super::super) fn append_driver_files(
+    queue: HANDLE,
+    inf: HANDLE,
+    sections: &[String],
+    style: u32,
+) -> Result<(), u32> {
+    check_building(queue)?;
+    let root = inf_directory(inf)?;
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    for name in sections {
+        let additions = file_sections::install(inf, name, true)?;
+        for row in &additions {
+            let extra = match &row.action {
+                Action::Copy { source, .. } | Action::Rename { source } => source.len(),
+                Action::Delete => 0,
+            };
+            file_sections::account_bytes(
+                &mut total,
+                std::mem::size_of::<File>() + row.directory.len() + row.target.len() + extra,
+            )?;
+        }
+        files.extend(additions);
+    }
+    enqueue_files(queue, inf, &root, files, style)
+}
+
 unsafe fn install_files<T: Unit>(
     inf: HANDLE,
     layout: HANDLE,
@@ -344,6 +341,7 @@ pub unsafe extern "win64" fn SetupInstallFilesFromInfSectionW(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strings::to_wide_z;
     use file_sections::tests::Fixture;
 
     #[test]

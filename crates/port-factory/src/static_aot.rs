@@ -6,6 +6,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+// The options in the loader's build script do not propagate via a .a archive.
+#[path = "../../port-loader/src/builtin_image/apple_link.rs"]
+pub(crate) mod builtin_link;
+
 pub(crate) const PLIST_KEY: &str = "PortStaticAOTModules";
 
 /// Use a fresh staging directory for every emission. A dependency alone cannot

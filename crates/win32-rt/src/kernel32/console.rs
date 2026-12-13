@@ -19,6 +19,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
+mod pseudo;
+// @exports CreatePseudoConsole ResizePseudoConsole ClosePseudoConsole
+pub use pseudo::{
+    CreatePseudoConsole, ResizePseudoConsole, ClosePseudoConsole,
+};
+
 const ERROR_INVALID_ACCESS: u32 = 12;
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const MAX_PATH: usize = 260;
@@ -51,7 +57,62 @@ pub(super) struct Console {
     active: Weak<Mutex<Screen>>,
     original_title: Vec<u16>,
     title: Option<Vec<u16>>,
+    batch_running: bool,
+    icon: Option<crate::user32::cursor::IconPayload>,
     aliases: BTreeMap<Vec<u16>, AliasTable>,
+}
+
+// Legacy console notifications live on the attachment and are discarded
+// together with the old title, input queue and alias table on FreeConsole.
+// See Wine 12.0-rc2 dlls/kernel32/process.c, Alexandre Julliard.
+pub unsafe extern "win64" fn CmdBatNotification(running: BOOL) -> BOOL {
+    let Ok(mut session) = attached() else {
+        // Wine's unattached case preserves the last error.
+        return FALSE;
+    };
+    session.data.batch_running = running != FALSE;
+    TRUE
+}
+
+pub unsafe extern "win64" fn SetConsoleIcon(icon: usize) -> BOOL {
+    let payload = if icon == 0 {
+        None
+    } else {
+        let Some(payload) = crate::user32::cursor::icon_payload(icon) else {
+            return fail(1414); // ERROR_INVALID_ICON_HANDLE
+        };
+        Some(payload)
+    };
+    match attached() {
+        Ok(mut session) => {
+            session.data.icon = payload;
+            TRUE
+        }
+        Err(error) => fail(error),
+    }
+}
+
+pub unsafe extern "win64" fn SetConsoleKeyShortcuts(
+    set: BOOL,
+    reserved: u8,
+    application_keys: *const u8,
+    count: u32,
+) -> BOOL {
+    // The legacy VDM APPKEY is a pair of WORDs (modifier and scan code).
+    // Never modify host keyboard shortcuts on behalf of a virtual console.
+    if set != FALSE {
+        if reserved & !0x7f != 0 || (count != 0 && application_keys.is_null()) {
+            return fail(err::ERROR_INVALID_PARAMETER);
+        }
+        if count != 0 && !memory::guest_io_accessible(application_keys as usize, 4 * count as usize, false) {
+            return fail(err::ERROR_NOACCESS);
+        }
+    }
+    if let Err(error) = attached() {
+        return fail(error);
+    }
+    // There is no VDM or interactive conhost key reservation provider.
+    fail(err::ERROR_NOT_SUPPORTED)
 }
 
 fn image_path() -> String {
@@ -4543,6 +4604,33 @@ pub(crate) mod tests {
             },
             access,
         )
+    }
+
+    #[test]
+    fn legacy_batch_and_icon_state_belong_to_the_attachment() {
+        let _session = Session::new();
+        unsafe {
+            let icon = crate::user32::cursor::LoadIconW(ptr::null_mut(), 32512 as *const u16);
+            assert_ne!(icon, 0);
+            assert_eq!(SetConsoleIcon(icon), TRUE);
+            assert!(attached().unwrap().data.icon.is_some());
+            assert_eq!(SetConsoleIcon(usize::MAX), FALSE);
+            assert_eq!(teb::last_error(), 1414);
+            assert_eq!(CmdBatNotification(TRUE), TRUE);
+            assert!(attached().unwrap().data.batch_running);
+            assert_eq!(CmdBatNotification(FALSE), TRUE);
+            assert!(!attached().unwrap().data.batch_running);
+            assert_eq!(SetConsoleKeyShortcuts(TRUE, 1, ptr::null(), 1), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(SetConsoleKeyShortcuts(TRUE, 1, ptr::null(), 0), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            console_session().lock().unwrap().attached = false;
+            teb::set_last_error(0xabc);
+            assert_eq!(CmdBatNotification(TRUE), FALSE);
+            assert_eq!(teb::last_error(), 0xabc);
+            assert_eq!(SetConsoleIcon(0), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+        }
     }
 
     #[test]

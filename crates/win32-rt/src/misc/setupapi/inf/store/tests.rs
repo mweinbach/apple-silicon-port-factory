@@ -340,3 +340,117 @@ fn explicit_inf_and_directory_scans_stay_inside_their_guest_mount() {
         Err(driver_scan::ERROR_CANCELLED)
     ));
 }
+
+#[test]
+fn existing_driver_packages_and_oem_copies_require_exact_identity() {
+    let fixture = Fixture::create();
+    let store = fixture.directory("store");
+    let inf = fixture.directory("infs");
+    let src = fixture.directory("source");
+    let _driver = scoped_mount_for_test(&repository(), &store);
+    let _inf = scoped_mount_for_test(r"C:\Windows\inf", &inf);
+    let _src = scoped_mount_for_test(r"P:\Source", &src);
+    let body = b"[Version]\nSignature=\"$Windows NT$\"\nClass=Ports\n";
+    let file = src.join("ports.inf");
+    let published = inf.join("oem42.inf");
+    let dir = fixture.directory("store/ports.inf_amd64_3210");
+    let staged = dir.join("ports.inf");
+    fs::write(&file, body).unwrap();
+    let name = crate::strings::to_wide_z(r"P:\Source\ports.inf");
+    let narrow = b"P:\\Source\\ports.inf\0";
+    unsafe {
+        let mut result = [0xccu8; 530];
+        let p = result.as_mut_ptr().add(1);
+        let mut len = 259;
+        assert_eq!(
+            DriverStoreAddDriverPackageA(narrow.as_ptr(), null(), null(), AMD64, p, &mut len),
+            E_INVALIDARG
+        );
+        assert_eq!(len, 259);
+        len = 260;
+        assert_eq!(
+            DriverStoreAddDriverPackageW(name.as_ptr(), null(), null(), AMD64, p.cast(), &mut len),
+            hresult(ERROR_ACCESS_DENIED)
+        );
+        assert_eq!((len, result[1]), (260, 0xcc));
+        assert_eq!(
+            SetupCopyOEMInfA(narrow.as_ptr(), null(), 0, 2, p, 260, &mut len, null_mut()),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), ERROR_FILE_NOT_FOUND);
+        assert_eq!(
+            DriverStoreDeleteDriverPackageW(name.as_ptr(), null(), null()),
+            hresult(ERROR_FILE_NOT_FOUND)
+        );
+        assert!(!staged.exists());
+        fs::write(&staged, body).unwrap();
+        fs::write(&published, body).unwrap();
+        assert_eq!(
+            DriverStoreAddDriverPackageW(name.as_ptr(), null(), null(), AMD64, p.cast(), &mut len),
+            S_OK
+        );
+        let target = format!(r"{}\ports.inf_amd64_3210\ports.inf", repository());
+        assert_eq!(crate::strings::from_wide(p.cast()), target);
+        assert_eq!(len, target.len() as u32 + 1);
+        result.fill(0xcc);
+        let expected = r"C:\Windows\inf\oem42.inf";
+        let mut part = p;
+        assert_eq!(
+            SetupCopyOEMInfA(narrow.as_ptr(), null(), 0, 0, p, 1, &mut len, &mut part),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!((len, part), (expected.len() as u32 + 1, p));
+        assert_eq!(result, [0xcc; 530]);
+        assert_eq!(
+            SetupCopyOEMInfA(narrow.as_ptr(), null(), 0, 8, p, len, &mut len, &mut part),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), 80);
+        assert_eq!(crate::strings::from_ansi(p), expected);
+        assert_eq!(crate::strings::from_ansi(part), "oem42.inf");
+        assert_eq!(
+            SetupCopyOEMInfW(
+                name.as_ptr(),
+                null(),
+                0,
+                2,
+                null_mut(),
+                0,
+                &mut len,
+                null_mut()
+            ),
+            TRUE
+        );
+        assert_eq!(len, expected.len() as u32 + 1);
+        assert_eq!(SetupUninstallOEMInfA(part, 0, null()), FALSE);
+        assert_eq!(crate::teb::last_error(), ERROR_ACCESS_DENIED);
+        assert_eq!(
+            DriverStoreDeleteDriverPackageA(narrow.as_ptr(), null(), null()),
+            hresult(ERROR_ACCESS_DENIED)
+        );
+        for path in [&file, &published, &staged] {
+            assert_eq!(fs::read(path).unwrap(), body);
+        }
+        fs::write(
+            &file,
+            b"[Version]\nSignature=\"$Windows NT$\"\nCatalogFile=missing.cat\n",
+        )
+        .unwrap();
+        assert_eq!(
+            SetupCopyOEMInfW(
+                name.as_ptr(),
+                null(),
+                0,
+                0,
+                null_mut(),
+                0,
+                &mut len,
+                null_mut()
+            ),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), 0xe000_022f);
+        assert_eq!(fs::read(&published).unwrap(), body);
+    }
+}

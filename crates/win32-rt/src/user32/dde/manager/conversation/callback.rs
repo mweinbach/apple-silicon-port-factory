@@ -164,11 +164,13 @@ impl Event {
             names: [first, second],
             data: 0,
         };
-        if !crate::user32::misc::can_invoke_guest_hooks_on_this_thread()
-            || !crate::has_guest_dispatcher()
-            || !crate::user32::is_validated_guest_wndproc_target(callback)
-        {
-            return Err(DMLERR_DLL_USAGE);
+        if let Callback::Guest(target) = callback {
+            if !crate::user32::misc::can_invoke_guest_hooks_on_this_thread()
+                || !crate::has_guest_dispatcher()
+                || !crate::user32::is_validated_guest_wndproc_target(target)
+            {
+                return Err(DMLERR_DLL_USAGE);
+            }
         }
         let data = if let Some(bytes) = self.body.as_deref() {
             let h = DdeCreateDataHandle(
@@ -196,17 +198,20 @@ impl Event {
             .context
             .as_mut()
             .map_or(self.arg1, |ctx| ctx.as_mut_ptr() as usize);
-        let result = crate::call_guest8(
-            callback,
-            self.kind as u64,
-            self.format as u64,
-            self.conv as u64,
-            first as u64,
-            second as u64,
-            data as u64,
-            arg1 as u64,
-            self.arg2 as u64,
-        ) as usize;
+        let result = match callback {
+            Callback::Service(handler) => handler(id, self.kind, self.format, first, second),
+            Callback::Guest(target) => crate::call_guest8(
+                target,
+                self.kind as u64,
+                self.format as u64,
+                self.conv as u64,
+                first as u64,
+                second as u64,
+                data as u64,
+                arg1 as u64,
+                self.arg2 as u64,
+            ) as usize,
+        };
         if self.kind & 0xfc00 == 0x2000 && !matches!(result, 0 | usize::MAX) {
             let format = (self.kind != XTYP_WILDCONNECT).then_some(self.format);
             take_data(id, result, format, true).map(Answer::Data)

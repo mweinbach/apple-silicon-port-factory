@@ -83,6 +83,13 @@ fn builtin_system_classes(next_atom: &mut ATOM) -> Vec<Arc<Class>> {
         DLGWINDOWEXTRA,
     );
     push_sys(
+        Some(super::defproc::switcher::CLASS),
+        "#32771",
+        CS_SAVEBITS | CS_HREDRAW | CS_VREDRAW,
+        super::register_typed_host_wndproc(super::defproc::switcher::window_proc),
+        0,
+    );
+    push_sys(
         None,
         "Button",
         CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC,
@@ -133,6 +140,13 @@ fn builtin_system_classes(next_atom: &mut ATOM) -> Vec<Arc<Class>> {
         CS_DBLCLKS | CS_SAVEBITS,
         super::WNDPROC_HANDLE_DEFAULT_CTRL,
         std::mem::size_of::<usize>() as i32,
+    );
+    push_sys(
+        None,
+        "IME",
+        0,
+        super::register_typed_host_wndproc(super::misc::ime_wndproc),
+        (2 * std::mem::size_of::<usize>()) as i32,
     );
     push_sys(
         None,

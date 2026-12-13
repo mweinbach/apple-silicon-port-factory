@@ -29,6 +29,25 @@ use std::sync::{Mutex, OnceLock};
 // Wine 12.0-rc2 declares only decorated names for these fixed slots.
 // Keep the implementations out of the automatic undecorated export scan.
 mod advise;
+mod mailbox;
+mod cmc;
+pub(crate) use cmc::{cmc_free, cmc_logon, cmc_logoff, cmc_act_on, cmc_list, cmc_read, cmc_look_up, cmc_send, cmc_send_documents};
+mod tnef;
+pub(crate) use tnef::{GetTnefStreamCodepage, OpenTnefStream, OpenTnefStreamEx};
+mod message;
+// ulCallerData and ulFlags occupy distinct Win64 stack slots.
+crate::win64_bridge!(fn OpenIMsgOnIStg(
+    LPVOID, LPVOID, LPVOID, LPVOID, LPVOID, LPVOID, LPVOID, LPVOID,
+    u32, u32, *mut LPVOID
+) -> HRESULT);
+pub(super) const MESSAGE_ENTRY: crate::Ptr = crate::Ptr(crate::bridge_entry!(OpenIMsgOnIStg));
+pub(crate) use message::{OpenIMsgSession, CloseIMsgSession, MapStorageSCode, OpenIMsgOnIStg, GetAttribIMsgOnIStg, SetAttribIMsgOnIStg};
+mod utility;
+pub(crate) use utility::{ScUNCFromLocalPath, ScLocalPathFromUNC, HrComposeEID};
+mod table;
+pub(crate) use table::{CreateTable};
+mod rtf;
+pub(crate) use rtf::{RTFSync};
 mod columns;
 mod conversation;
 mod idle;
@@ -36,6 +55,7 @@ mod notifications;
 mod store_entry;
 mod threaded;
 mod validation;
+mod values;
 pub(super) use super::ole32::HrIStorageFromStream;
 pub(crate) use advise::HrAllocAdviseSink;
 pub(crate) use columns::{HrAddColumns, HrAddColumnsEx};
@@ -76,8 +96,6 @@ const MAPI_E_NOT_ENOUGH_MEMORY: SCODE = E_OUTOFMEMORY;
 const MAPI_E_CALL_FAILED: SCODE = E_FAIL;
 const MAPI_E_NO_ACCESS: SCODE = E_ACCESSDENIED;
 const MAPI_W_ERRORS_RETURNED: SCODE = 0x0004_0380;
-
-const CMC_E_NOT_SUPPORTED: ULONG = 22;
 
 const MAPI_UNICODE: ULONG = 0x8000_0000;
 const SOF_UNIQUEFILENAME: ULONG = 0x8000_0000;
@@ -388,6 +406,7 @@ static NEXT_SESSION_ID: AtomicUsize = AtomicUsize::new(1);
 #[derive(Default)]
 struct MapiAllocTable {
     /// Maps head pointer -> linked child pointers allocated via `MAPIAllocateMore`.
+    cmc_roots: std::collections::HashSet<usize>,
     chains: HashMap<usize, Vec<usize>>,
     /// Maps any linked child pointer back to its chain head pointer.
     child_to_head: HashMap<usize, usize>,
@@ -398,16 +417,7 @@ fn alloc_table() -> &'static Mutex<MapiAllocTable> {
     TABLE.get_or_init(|| Mutex::new(MapiAllocTable::default()))
 }
 
-#[derive(Clone)]
-struct StoredSimpleMail {
-    id: String,
-    subject: String,
-    note_text: String,
-    msg_type: String,
-    date_received: String,
-    conversation_id: String,
-    flags: ULONG,
-}
+use mailbox::StoredSimpleMail;
 
 #[derive(Default)]
 struct SimpleMapiState {
@@ -561,6 +571,33 @@ unsafe fn com_call_slot(obj: LPVOID, slot: usize, args: &[u64]) -> Option<u64> {
 // ---------------------------------------------------------------------------
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "RTFSync@12", ptr: crate::Ptr(RTFSync as *const ()) },
+    crate::Export { name: "RTFSync", ptr: crate::Ptr(RTFSync as *const ()) },
+    crate::Export { name: "CreateTable@36", ptr: crate::Ptr(CreateTable as *const ()) },
+    crate::Export { name: "HrComposeEID@28", ptr: crate::Ptr(HrComposeEID as *const ()) },
+    crate::Export { name: "ScUNCFromLocalPath@12", ptr: crate::Ptr(ScUNCFromLocalPath as *const ()) },
+    crate::Export { name: "ScLocalPathFromUNC@12", ptr: crate::Ptr(ScLocalPathFromUNC as *const ()) },
+    crate::Export { name: "OpenIMsgSession@12", ptr: crate::Ptr(OpenIMsgSession as *const ()) },
+    crate::Export { name: "CloseIMsgSession@4", ptr: crate::Ptr(CloseIMsgSession as *const ()) },
+    crate::Export { name: "OpenIMsgOnIStg@44", ptr: MESSAGE_ENTRY },
+    crate::Export { name: "SetAttribIMsgOnIStg@16", ptr: crate::Ptr(SetAttribIMsgOnIStg as *const ()) },
+    crate::Export { name: "GetAttribIMsgOnIStg@12", ptr: crate::Ptr(GetAttribIMsgOnIStg as *const ()) },
+    crate::Export { name: "MapStorageSCode@4", ptr: crate::Ptr(MapStorageSCode as *const ()) },
+    crate::Export { name: "OpenTnefStream@28", ptr: crate::Ptr(OpenTnefStream as *const ()) },
+    crate::Export { name: "OpenTnefStream", ptr: crate::Ptr(OpenTnefStream as *const ()) },
+    crate::Export { name: "OpenTnefStreamEx@32", ptr: crate::Ptr(OpenTnefStreamEx as *const ()) },
+    crate::Export { name: "OpenTnefStreamEx", ptr: crate::Ptr(OpenTnefStreamEx as *const ()) },
+    crate::Export { name: "GetTnefStreamCodepage@12", ptr: crate::Ptr(GetTnefStreamCodepage as *const ()) },
+    crate::Export { name: "GetTnefStreamCodepage", ptr: crate::Ptr(GetTnefStreamCodepage as *const ()) },
+    crate::Export { name: "cmc_act_on", ptr: crate::Ptr(cmc_act_on as *const ()) },
+    crate::Export { name: "cmc_free", ptr: crate::Ptr(cmc_free as *const ()) },
+    crate::Export { name: "cmc_list", ptr: crate::Ptr(cmc_list as *const ()) },
+    crate::Export { name: "cmc_logoff", ptr: crate::Ptr(cmc_logoff as *const ()) },
+    crate::Export { name: "cmc_logon", ptr: crate::Ptr(cmc_logon as *const ()) },
+    crate::Export { name: "cmc_look_up", ptr: crate::Ptr(cmc_look_up as *const ()) },
+    crate::Export { name: "cmc_read", ptr: crate::Ptr(cmc_read as *const ()) },
+    crate::Export { name: "cmc_send", ptr: crate::Ptr(cmc_send as *const ()) },
+    crate::Export { name: "cmc_send_documents", ptr: crate::Ptr(cmc_send_documents as *const ()) },
     crate::Export { name: "MAPILogonEx@20", ptr: crate::Ptr(MAPILogonEx as *const ()) },
     crate::Export { name: "MAPIAllocateBuffer@8", ptr: crate::Ptr(MAPIAllocateBuffer as *const ()) },
     crate::Export { name: "MAPIAllocateMore@12", ptr: crate::Ptr(MAPIAllocateMore as *const ()) },
@@ -727,6 +764,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (55, "ChangeIdleRoutine@28"),
     (59, "MAPIGetDefaultMalloc@0"),
     (60, "CreateIProp@24"),
+    (61, "CreateTable@36"),
     (62, "MNLS_lstrlenW@4"),
     (63, "MNLS_lstrcmpW@8"),
     (64, "MNLS_lstrcpyW@8"),
@@ -763,8 +801,15 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (138, "PpropFindProp@12"),
     (139, "FreePadrlist@4"),
     (140, "FreeProws@4"),
+    (143, "HrComposeEID@28"),
     (147, "OpenStreamOnFile@24"),
     (148, "OpenStreamOnFile"),
+    (149, "OpenTnefStream@28"),
+    (150, "OpenTnefStream"),
+    (151, "OpenTnefStreamEx@32"),
+    (152, "OpenTnefStreamEx"),
+    (153, "GetTnefStreamCodepage@12"),
+    (154, "GetTnefStreamCodepage"),
     (155, "UlFromSzHex@4"),
     (164, "ScCountNotifications@12"),
     (165, "ScCopyNotifications@16"),
@@ -782,12 +827,22 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (180, "FBadRow@4"),
     (181, "FBadProp@4"),
     (182, "FBadColumnSet@4"),
+    (183, "RTFSync@12"),
+    (184, "RTFSync"),
     (185, "WrapCompressedRTFStream@12"),
     (186, "WrapCompressedRTFStream"),
     (189, "FBadSortOrderSet@4"),
     (190, "FBadEntryList@4"),
     (191, "FBadRestriction@4"),
+    (192, "ScUNCFromLocalPath@12"),
+    (193, "ScLocalPathFromUNC@12"),
     (194, "HrIStorageFromStream@16"),
+    (196, "OpenIMsgSession@12"),
+    (197, "CloseIMsgSession@4"),
+    (198, "OpenIMsgOnIStg@44"),
+    (199, "SetAttribIMsgOnIStg@16"),
+    (200, "GetAttribIMsgOnIStg@12"),
+    (201, "MapStorageSCode@4"),
     (207, "CbOfEncoded@4"),
     (208, "MAPISendDocuments"),
     (209, "MAPILogon"),
@@ -800,7 +855,16 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (217, "MAPIAddress"),
     (218, "MAPIDetails"),
     (219, "MAPIResolveName"),
+    (229, "cmc_act_on"),
+    (230, "cmc_free"),
+    (231, "cmc_list"),
+    (232, "cmc_logoff"),
+    (233, "cmc_logon"),
+    (234, "cmc_look_up"),
     (235, "cmc_query_configuration"),
+    (236, "cmc_read"),
+    (237, "cmc_send"),
+    (238, "cmc_send_documents"),
     (239, "HrDispatchNotifications@4"),
     (244, "ScCreateConversationIndex@16"),
     (254, "FGetComponentPath"),
@@ -882,6 +946,7 @@ pub unsafe extern "win64" fn MAPIFreeBuffer(lp_buffer: LPVOID) -> ULONG {
     let to_free = {
         let mut tbl = alloc_table().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(children) = tbl.chains.remove(&key) {
+            tbl.cmc_roots.remove(&key);
             for &child in &children {
                 tbl.child_to_head.remove(&child);
             }
@@ -1160,83 +1225,7 @@ pub unsafe extern "win64" fn MAPISaveMail(
     _reserved: ULONG,
     msg_id: LPSTR,
 ) -> ULONG {
-    if message.is_null() || msg_id.is_null() {
-        return MAPI_E_INVALID_MESSAGE;
-    }
-    let m = ptr::read_unaligned(message);
-    let subject = if m.lpszSubject.is_null() {
-        String::new()
-    } else {
-        strings::from_ansi(m.lpszSubject)
-    };
-    let note_text = if m.lpszNoteText.is_null() {
-        String::new()
-    } else {
-        strings::from_ansi(m.lpszNoteText)
-    };
-    let msg_type = if m.lpszMessageType.is_null() {
-        "IPM.Note".to_string()
-    } else {
-        strings::from_ansi(m.lpszMessageType)
-    };
-    let date_received = if m.lpszDateReceived.is_null() {
-        String::new()
-    } else {
-        strings::from_ansi(m.lpszDateReceived)
-    };
-    let conversation_id = if m.lpszConversationID.is_null() {
-        String::new()
-    } else {
-        strings::from_ansi(m.lpszConversationID)
-    };
-    let existing_id = strings::from_ansi(msg_id);
-    let assigned_id = {
-        let mut st = simple_mapi_state().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(box_list) = st.sessions.get_mut(&session) else {
-            return MAPI_E_INVALID_SESSION;
-        };
-        if !existing_id.is_empty() {
-            if let Some(slot) = box_list.iter_mut().find(|x| x.id == existing_id) {
-                slot.subject = subject;
-                slot.note_text = note_text;
-                slot.msg_type = msg_type;
-                slot.date_received = date_received;
-                slot.conversation_id = conversation_id;
-                slot.flags = m.flFlags;
-                existing_id
-            } else {
-                box_list.push(StoredSimpleMail {
-                    id: existing_id.clone(),
-                    subject,
-                    note_text,
-                    msg_type,
-                    date_received,
-                    conversation_id,
-                    flags: m.flFlags,
-                });
-                existing_id
-            }
-        } else {
-            st.next_msg_seq += 1;
-            let id = format!("MAPI-{:08X}", st.next_msg_seq);
-            if let Some(box_list) = st.sessions.get_mut(&session) {
-                box_list.push(StoredSimpleMail {
-                    id: id.clone(),
-                    subject,
-                    note_text,
-                    msg_type,
-                    date_received,
-                    conversation_id,
-                    flags: m.flFlags,
-                });
-            }
-            id
-        }
-    };
-    let bytes = assigned_id.as_bytes();
-    copy_bytes(bytes.as_ptr(), msg_id, bytes.len());
-    ptr::write_unaligned(msg_id.add(bytes.len()), 0);
-    SUCCESS_SUCCESS
+    mailbox::save(session, message, msg_id)
 }
 
 pub unsafe extern "win64" fn MAPIFindNext(
@@ -1244,114 +1233,22 @@ pub unsafe extern "win64" fn MAPIFindNext(
     _ui_param: ULONG_PTR,
     msg_type: LPSTR,
     seed_msg_id: LPSTR,
-    _flags: ULONG,
+    flags: ULONG,
     _reserved: ULONG,
     msg_id: LPSTR,
 ) -> ULONG {
-    if msg_id.is_null() {
-        return MAPI_E_FAILURE;
-    }
-    let filter_type = if msg_type.is_null() {
-        String::new()
-    } else {
-        strings::from_ansi(msg_type)
-    };
-    let seed = if seed_msg_id.is_null() {
-        String::new()
-    } else {
-        strings::from_ansi(seed_msg_id)
-    };
-    let found = {
-        let st = simple_mapi_state().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(msgs) = st.sessions.get(&session) else {
-            return MAPI_E_INVALID_SESSION;
-        };
-        let start_idx = if seed.is_empty() {
-            0
-        } else {
-            match msgs.iter().position(|m| m.id == seed) {
-                Some(idx) => idx + 1,
-                None => return MAPI_E_NO_MESSAGES,
-            }
-        };
-        msgs[start_idx..]
-            .iter()
-            .find(|m| filter_type.is_empty() || m.msg_type.eq_ignore_ascii_case(&filter_type))
-            .map(|m| m.id.clone())
-    };
-    match found {
-        Some(id) => {
-            let bytes = id.as_bytes();
-            copy_bytes(bytes.as_ptr(), msg_id, bytes.len());
-            ptr::write_unaligned(msg_id.add(bytes.len()), 0);
-            SUCCESS_SUCCESS
-        }
-        None => MAPI_E_NO_MESSAGES,
-    }
+    mailbox::find(session, msg_type, seed_msg_id, flags, msg_id)
 }
 
 pub unsafe extern "win64" fn MAPIReadMail(
     session: LHANDLE,
     _ui_param: ULONG_PTR,
     msg_id: LPSTR,
-    _flags: ULONG,
+    flags: ULONG,
     _reserved: ULONG,
     lpp_message: *mut *mut MapiMessage,
 ) -> ULONG {
-    if lpp_message.is_null() {
-        return MAPI_E_FAILURE;
-    }
-    write_null_out(lpp_message);
-    if msg_id.is_null() {
-        return MAPI_E_INVALID_MESSAGE;
-    }
-    let id = strings::from_ansi(msg_id);
-    let stored = {
-        let st = simple_mapi_state().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(msgs) = st.sessions.get(&session) else {
-            return MAPI_E_INVALID_SESSION;
-        };
-        msgs.iter().find(|m| m.id == id).cloned()
-    };
-    let Some(msg) = stored else {
-        return MAPI_E_INVALID_MESSAGE;
-    };
-    let mut base: LPVOID = ptr::null_mut();
-    if MAPIAllocateBuffer(std::mem::size_of::<MapiMessage>() as ULONG, &mut base) != S_OK {
-        return MAPI_E_INSUFFICIENT_MEMORY;
-    }
-    ptr::write_bytes(base as *mut u8, 0, std::mem::size_of::<MapiMessage>());
-    let alloc_str = |s: &str| -> LPSTR {
-        let bytes = s.as_bytes();
-        let mut p: LPVOID = ptr::null_mut();
-        if MAPIAllocateMore((bytes.len() + 1) as ULONG, base, &mut p) != S_OK {
-            return ptr::null_mut();
-        }
-        copy_bytes(bytes.as_ptr(), p as *mut u8, bytes.len());
-        ptr::write_unaligned((p as *mut u8).add(bytes.len()), 0);
-        p as LPSTR
-    };
-    let out = MapiMessage {
-        ulReserved: 0,
-        _pad0: 0,
-        lpszSubject: alloc_str(&msg.subject),
-        lpszNoteText: alloc_str(&msg.note_text),
-        lpszMessageType: alloc_str(&msg.msg_type),
-        lpszDateReceived: alloc_str(&msg.date_received),
-        lpszConversationID: alloc_str(&msg.conversation_id),
-        flFlags: msg.flags,
-        _pad1: 0,
-        lpOriginator: ptr::null_mut(),
-        nRecipCount: 0,
-        _pad2: 0,
-        lpRecips: ptr::null_mut(),
-        nFileCount: 0,
-        _pad3: 0,
-        lpFiles: ptr::null_mut(),
-    };
-    ptr::write_unaligned(base as *mut MapiMessage, out);
-    ptr::write_unaligned(lpp_message, base as *mut MapiMessage);
-    SUCCESS_SUCCESS
+    mailbox::read(session, msg_id, flags, lpp_message)
 }
 
 pub unsafe extern "win64" fn MAPIDeleteMail(
@@ -1364,7 +1261,7 @@ pub unsafe extern "win64" fn MAPIDeleteMail(
     if msg_id.is_null() {
         return MAPI_E_INVALID_MESSAGE;
     }
-    let id = strings::from_ansi(msg_id);
+    let Some(id) = mailbox::ansi(msg_id) else { return MAPI_E_INVALID_MESSAGE; };
     let mut st = simple_mapi_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(msgs) = st.sessions.get_mut(&session) else {
         return MAPI_E_INVALID_SESSION;
@@ -1471,12 +1368,12 @@ pub unsafe extern "win64" fn MAPIDetails(
 }
 
 pub unsafe extern "win64" fn cmc_query_configuration(
-    _session: ULONG,
-    _item: ULONG,
-    _reference: LPVOID,
-    _extensions: LPVOID,
+    session: ULONG,
+    item: i32,
+    reference: LPVOID,
+    extensions: LPVOID,
 ) -> ULONG {
-    CMC_E_NOT_SUPPORTED
+    cmc::cmc_query_configuration(session, item, reference, extensions)
 }
 
 // ---------------------------------------------------------------------------

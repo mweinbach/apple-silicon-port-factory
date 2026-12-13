@@ -27,7 +27,12 @@ mod list;
 mod mdi;
 mod owner;
 mod paint;
+pub(super) mod wow;
+// @exports UserRegisterWowHandlers
+pub use wow::UserRegisterWowHandlers;
+
 mod scroll;
+pub(super) use scroll::{original_draw_entry as original_scroll_draw, wndproc as scroll_wndproc};
 
 // ---------------------------------------------------------------------------
 // Button styles, states, and notifications
@@ -1549,6 +1554,9 @@ pub(crate) unsafe extern "win64" fn default_control_wndproc(
             return list::wndproc(hwnd, msg, wparam, lparam);
         }
         if w.class.name.eq_ignore_ascii_case("ScrollBar") {
+            if let Some(result) = misc::user_api_proc(false, hwnd, msg, wparam, lparam, window::IsWindowUnicode(hwnd)) {
+                return result;
+            }
             return scroll::wndproc(hwnd, msg, wparam, lparam);
         }
     }

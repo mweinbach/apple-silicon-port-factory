@@ -249,6 +249,84 @@ pub(in crate::misc) unsafe extern "win64" fn statvfs<C: PathUnit>(
     out
 }
 
+// Microsoft STL stl/src/filesys.cpp and stl/inc/experimental/filesystem.
+// The v14 experimental API uses a different failure sentinel from tr2.
+pub(in crate::misc) unsafe extern "win64" fn space(
+    out: *mut [u64; 3],
+    path: *const u16,
+) -> *mut [u64; 3] {
+    if out.is_null() {
+        return ptr::null_mut();
+    }
+    let mut result = [u64::MAX; 3];
+    if path.is_null() {
+        SetLastError(err::ERROR_INVALID_PARAMETER);
+    } else {
+        let mut name = crate::strings::read_wide_units_z(path, 32767);
+        if name.len() == 32767 {
+            SetLastError(err::ERROR_INVALID_NAME);
+        } else {
+            if !matches!(name.last(), Some(47 | 92)) {
+                name.push(47);
+            }
+            name.push(0);
+            let (mut available, mut total, mut free) = (0, 0, 0);
+            if GetDiskFreeSpaceExW(name.as_ptr(), &mut available, &mut total, &mut free) != 0 {
+                result = [total, free, available];
+            }
+        }
+    }
+    out.write_unaligned(result);
+    out
+}
+
+pub(in crate::misc) unsafe extern "win64" fn hard_links(path: *const u16) -> u64 {
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    let Some(file) = File::open(path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS) else {
+        return u64::MAX;
+    };
+    let mut info = [0u32; 13];
+    if GetFileInformationByHandle(file.0, info.as_mut_ptr().cast()) == 0 {
+        return u64::MAX;
+    }
+    u64::from(info[10])
+}
+
+pub(in crate::misc) unsafe extern "win64" fn chmod(path: *const u16, mode: u32) -> i32 {
+    if let Err(code) = check(path) {
+        SetLastError(code);
+        return -1;
+    }
+    let mut data = [0u32; 9];
+    if GetFileAttributesExW(path, 0, data.as_mut_ptr().cast()) == 0 {
+        return -1;
+    }
+    // Only the three write bits affect FILE_ATTRIBUTE_READONLY.
+    let old = data[0];
+    let new = if mode & 0o222 == 0 {
+        old | FILE_ATTRIBUTE_READONLY
+    } else {
+        old & !FILE_ATTRIBUTE_READONLY
+    };
+    if new == old || crate::kernel32::file::SetFileAttributesW(path, new) != 0 {
+        0
+    } else {
+        -1
+    }
+}
+
+// The experimental filesystem ABI always returns an empty destination
+// from read_symlink, even on an existing link. It does not inspect path.
+pub(in crate::misc) unsafe extern "win64" fn symlink_get(
+    out: *mut u16,
+    _path: *const u16,
+) -> *mut u16 {
+    if !out.is_null() {
+        out.write_unaligned(0);
+    }
+    out
+}
+
 pub(in crate::misc) unsafe extern "win64" fn legacy_current_get<C: PathUnit>(
     dst: *mut C,
 ) -> *mut C {
@@ -1175,6 +1253,45 @@ mod tests {
                 errbuf.check();
                 typebuf.check();
             }
+        });
+    }
+    #[test]
+    fn experimental_filesystem_counts_links_changes_only_write_access_and_sets_sentinels() {
+        sandbox(|dir| unsafe {
+            fs::write(dir.join("sample"), b"one").unwrap();
+            fs::hard_link(dir.join("sample"), dir.join("copy")).unwrap();
+            let [name, unavailable, root] = ["sample", "bad?name", ROOT].map(to_wide_z);
+            for dll in MODERN {
+                let links: unsafe extern "win64" fn(*const u16) -> u64 = load(dll, "_Hard_links");
+                let chmod: unsafe extern "win64" fn(*const u16, u32) -> i32 = load(dll, "_Chmod");
+                let read: unsafe extern "win64" fn(*mut u16, *const u16) -> *mut u16 =
+                    load(dll, "_Symlink_get");
+                let space: unsafe extern "win64" fn(*mut [u64; 3], *const u16) -> *mut [u64; 3] =
+                    load(dll, "_Statvfs");
+                let path = name.as_ptr();
+                assert_eq!(links(path), 2);
+                assert_eq!(links(unavailable.as_ptr()), u64::MAX);
+                assert_eq!(chmod(unavailable.as_ptr(), 0o444), -1);
+                assert_eq!(chmod(path, 0o555), 0);
+                assert_eq!(GetFileAttributesW(path) & FILE_ATTRIBUTE_READONLY, 1);
+                assert_eq!(chmod(path, 0o002), 0);
+                assert_eq!(GetFileAttributesW(path) & FILE_ATTRIBUTE_READONLY, 0);
+                let mut data = Odd::<26>::new();
+                let out = data.ptr::<[u64; 3]>();
+                assert_eq!(space(out, root.as_ptr()), out);
+                let [total, free, available] = out.read_unaligned();
+                assert_ne!(total, u64::MAX);
+                assert!(total > 0 && total >= free && free >= available);
+                assert_eq!(space(out, ptr::null()), out);
+                assert_eq!(out.read_unaligned(), [u64::MAX; 3]);
+                assert!(space(ptr::null_mut(), path).is_null());
+                data.check();
+                let mut raw = Odd::<6>::new();
+                let dst = raw.ptr::<u16>();
+                assert_eq!(read(dst, path), dst);
+                assert_eq!(raw.0, [0xa5, 0, 0, 0xa5, 0xa5, 0xa5]);
+            }
+            assert_eq!(fs::read(dir.join("sample")).unwrap(), b"one");
         });
     }
 }

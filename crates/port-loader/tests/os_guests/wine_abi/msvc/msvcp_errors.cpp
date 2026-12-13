@@ -188,7 +188,9 @@ __declspec(noinline) static void probe(const char *dll_name, unsigned version) {
         const auto *table = *reinterpret_cast<void *const *const *>(e.code.category);
         using Name = const char *(*)(const void *);
         CHECK(equal(reinterpret_cast<Name>(table[1])(e.code.category), "generic"));
-        inspect(e, version < 140 ? "Invalid argument" : "invalid argument: invalid argument");
+        // VC11 and VC12 both map C result 4 through _Throw_Cpp_error(1).
+        // Starting with VC12, _System_error appends the category message.
+        inspect(e, version == 110 ? "invalid argument" : "invalid argument: invalid argument");
     }
     released();
     ExceptionPtr empty{};

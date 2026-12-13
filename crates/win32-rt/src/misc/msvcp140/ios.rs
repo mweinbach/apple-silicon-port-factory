@@ -408,7 +408,47 @@ pub(in crate::misc) unsafe extern "win64" fn wide_init_dtor(_this: *mut c_void) 
     });
 }
 
-// Both Init classes are empty. Assignment gives back the left-hand object and
+// _UShinit owns the compatibility unsigned-short standard streams.
+// It never changes the wchar_t initialization count. msvcp_win shares
+// its 14.x streams and the corresponding counter with msvcp140.
+static SHORT_INIT_COUNTS: [AtomicI32; 6] = [const { AtomicI32::new(-1) }; 6];
+
+pub(in crate::misc) const fn short_count(version: u32) -> &'static AtomicI32 {
+    &SHORT_INIT_COUNTS[match version {
+        80 => 0,
+        90 => 1,
+        100 => 2,
+        110 => 3,
+        120 => 4,
+        140 => 5,
+        _ => panic!("invalid _UShinit version"),
+    }]
+}
+
+pub(in crate::misc) unsafe extern "win64" fn ushort_ctor<const V: u32>(
+    this: *mut c_void,
+) -> *mut c_void {
+    acquire_streams(short_count(V));
+    this
+}
+
+pub(in crate::misc) unsafe extern "win64" fn ushort_dtor<const V: u32>(_this: *mut c_void) {
+    release_streams(short_count(V), true, |which| {
+        if V == 140 {
+            flush_standard(super::locale::Kind::Short, which);
+        } else {
+            ensure_vtables_registered();
+            super::standard::initialize();
+            let stream =
+                super::standard::pointer(V, super::locale::Kind::Short, which).read_unaligned();
+            if !stream.is_null() {
+                super::ostream::legacy::flush(V, stream);
+            }
+        }
+    });
+}
+
+// The stream initialization classes are empty. Assignment gives back the left-hand object and
 // does not acquire a new reference to the standard streams.
 pub(in crate::misc) unsafe extern "win64" fn init_assign(
     this: *mut c_void,

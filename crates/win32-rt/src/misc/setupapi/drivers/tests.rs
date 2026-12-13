@@ -620,3 +620,83 @@ FeatureScore=AB
         assert_eq!(SetupDiDestroyDeviceInfoList(set), TRUE);
     }
 }
+
+#[test]
+fn driver_files_can_be_queued_without_driver_installation_rights() {
+    use crate::misc::setupapi::file_sections::tests::TestMount;
+    use crate::teb::last_error;
+    let mut mount = TestMount::new();
+    let source = format!(
+        "{}\n{}",
+        text(),
+        r#"
+[ClassInstall32]
+[DestinationDirs]
+DefaultDestDir=12
+[Selected.NTamd64]
+CopyFiles=@main.sys
+Needs=Shared
+[Selected.NTamd64.Interfaces]
+AddInterface={c065a284-9146-4c84-81a0-af1aadad392a},port,Interface
+[Interface]
+CopyFiles=@interface.bin
+[Shared]
+CopyFiles=@aux.bin
+DelFiles=Cleanup
+[Cleanup]
+obsolete.bin
+"#
+    );
+    let path = mount.write("display.inf", source.as_bytes());
+    let name = crate::strings::to_wide_z(&path);
+    unsafe {
+        let (set, mut device) = display();
+        let data = device.as_mut_ptr().add(1);
+        for operation in [
+            SetupDiInstallDevice,
+            SetupDiInstallDeviceInterfaces,
+            SetupDiInstallDriverFiles,
+            SetupDiRegisterCoDeviceInstallers,
+        ] {
+            assert_eq!(operation(set, data), FALSE);
+            assert_eq!(last_error(), ERROR_NO_DRIVER_SELECTED);
+        }
+        let mut params = [0u8; 321];
+        let p = params.as_mut_ptr().add(1);
+        p.cast::<u32>().write_unaligned(320);
+        p.add(4).cast::<u32>().write_unaligned(DI_ENUMSINGLEINF);
+        std::ptr::copy_nonoverlapping(path.as_ptr(), p.add(60), path.len());
+        assert_eq!(SetupDiSetDeviceInstallParamsA(set, data, p), TRUE);
+        assert_eq!(SetupDiBuildDriverInfoList(set, data, COMPAT), TRUE);
+        assert_eq!(SetupDiSelectBestCompatDrv(set, data), TRUE);
+        for operation in [
+            SetupDiInstallDevice,
+            SetupDiInstallDeviceInterfaces,
+            SetupDiInstallDriverFiles,
+            SetupDiRegisterCoDeviceInstallers,
+        ] {
+            assert_eq!(operation(set, data), FALSE);
+            assert_eq!(last_error(), 5);
+        }
+        let q = SetupOpenFileQueue();
+        p.add(4).cast::<u32>().write_unaligned(DI_ENUMSINGLEINF | 8);
+        p.add(40).cast::<HANDLE>().write_unaligned(q);
+        assert_eq!(SetupDiSetDeviceInstallParamsA(set, data, p), TRUE);
+        assert_eq!(SetupDiInstallClassW(NULL, name.as_ptr(), 8, NULL), FALSE);
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(SetupDiInstallClassW(NULL, name.as_ptr(), 8, q), FALSE);
+        assert_eq!(last_error(), 5);
+        let mut count = 42;
+        assert_eq!(SetupGetFileQueueCount(q, 0, &mut count), TRUE);
+        assert_eq!(count, 0);
+        assert_eq!(SetupDiCallClassInstaller(0x15, set, data), TRUE);
+        for (op, n) in [(0, 3), (1, 0), (2, 1)] {
+            assert_eq!(SetupGetFileQueueCount(q, op, &mut count), TRUE);
+            assert_eq!(count, n);
+        }
+        assert_eq!(SetupCloseFileQueue(q), TRUE);
+        assert_eq!(SetupDiInstallDriverFiles(set, data), FALSE);
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(SetupDiDestroyDeviceInfoList(set), TRUE);
+    }
+}

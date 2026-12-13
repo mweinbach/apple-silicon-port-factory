@@ -93,7 +93,8 @@ fn ident_char(c: u8) -> bool {
 
 struct Parser<'a> {
     rest: &'a str,
-    session: &'a MsiInstall,
+    session: Option<&'a MsiInstall>,
+    properties: &'a HashMap<String, String>,
 }
 
 impl<'a> Parser<'a> {
@@ -176,7 +177,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 Some(
-                    feature::condition_state(self.session, char::from(first), name)
+                    feature::condition_state(self.session?, char::from(first), name)
                         .map(Value::Integer)
                         .unwrap_or_else(|| Value::Literal(String::new())),
                 )
@@ -184,9 +185,7 @@ impl<'a> Parser<'a> {
             _ => {
                 let name = self.identifier()?;
                 Some(Value::Symbol(
-                    self.session
-                        .properties
-                        .get(name)
+                    self.properties.get(name)
                         .cloned()
                         .unwrap_or_default(),
                 ))
@@ -256,10 +255,22 @@ impl<'a> Parser<'a> {
 }
 
 pub(super) fn evaluate(inst: &MsiInstall, condition: &str) -> i32 {
-    let mut parser = Parser {
-        rest: condition,
-        session: inst,
-    };
+    evaluate_with(Some(inst), &inst.properties, condition)
+}
+
+/// Advertisement and metadata-only servicing have property snapshots but
+/// no current feature/component actions. State operands without a session
+/// must report an invalid condition rather than evaluate as empty strings.
+pub(super) fn evaluate_properties(properties: &HashMap<String, String>, condition: &str) -> i32 {
+    evaluate_with(None, properties, condition)
+}
+
+fn evaluate_with(
+    session: Option<&MsiInstall>,
+    properties: &HashMap<String, String>,
+    condition: &str,
+) -> i32 {
+    let mut parser = Parser { rest: condition, session, properties };
     parser.skip_spaces();
     if parser.rest.is_empty() {
         return MSICONDITION_NONE;

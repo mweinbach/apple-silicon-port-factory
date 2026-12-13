@@ -2832,11 +2832,24 @@ pub unsafe extern "win64" fn GetGlyphOutlineW(
     buffer: *mut u8,
     matrix: *const i32,
 ) -> u32 {
+    glyph_outline_w(hdc, code, format, metrics, size, buffer, matrix, false)
+}
+
+pub(crate) unsafe fn glyph_outline_w(
+    hdc: usize,
+    code: u32,
+    format: u32,
+    metrics: *mut u8,
+    size: u32,
+    buffer: *mut u8,
+    matrix: *const i32,
+    ignore_rotation: bool,
+) -> u32 {
     // A null MAT2 returns GDI_ERROR without changing the caller's last error.
     if !guest_buffer(matrix, 4, false) || !guest_buffer(metrics.cast::<GlyphMetrics>(), 1, true) {
         return GDI_ERROR;
     }
-    let (font, world, graphics) = {
+    let (mut font, world, graphics) = {
         let m = objs().lock().unwrap();
         let Some(Obj::Dc(dc)) = m.get(&hdc) else {
             crate::teb::set_last_error(ERROR_INVALID_HANDLE);
@@ -2848,6 +2861,10 @@ pub unsafe extern "win64" fn GetGlyphOutlineW(
             dc.graphics_mode,
         )
     };
+    if ignore_rotation {
+        font.escapement = 0;
+        font.orientation = 0;
+    }
     let transform = glyph_transform(
         &font,
         world,
@@ -2877,6 +2894,33 @@ pub unsafe extern "win64" fn GetGlyphOutlineA(
     buffer: *mut u8,
     matrix: *const i32,
 ) -> u32 {
+    glyph_outline_a(hdc, code, format, metrics, size, buffer, matrix, false)
+}
+
+// The WOW compatibility entry uses the ANSI code page but requests a
+// glyph independent of the selected LOGFONT escapement and orientation.
+pub unsafe extern "win64" fn GetGlyphOutlineWow(
+    hdc: usize,
+    code: u32,
+    format: u32,
+    metrics: *mut u8,
+    size: u32,
+    buffer: *mut u8,
+    matrix: *const i32,
+) -> u32 {
+    glyph_outline_a(hdc, code, format, metrics, size, buffer, matrix, true)
+}
+
+unsafe fn glyph_outline_a(
+    hdc: usize,
+    code: u32,
+    format: u32,
+    metrics: *mut u8,
+    size: u32,
+    buffer: *mut u8,
+    matrix: *const i32,
+    ignore_rotation: bool,
+) -> u32 {
     if matrix.is_null() {
         return GDI_ERROR;
     }
@@ -2891,10 +2935,16 @@ pub unsafe extern "win64" fn GetGlyphOutlineA(
     } else {
         code
     };
-    GetGlyphOutlineW(hdc, code, format, metrics, size, buffer, matrix)
+    glyph_outline_w(hdc, code, format, metrics, size, buffer, matrix, ignore_rotation)
 }
 
 pub use self::GetGlyphOutlineA as GetGlyphOutline;
+
+mod tracking;
+pub use self::tracking::{AddFontResourceTracking, RemoveFontResourceTracking, UnloadNetworkFonts};
+
+mod etm;
+pub use self::etm::GetETM;
 
 // ANSI text calls use the selected font's code page. CP_SYMBOL's 0x20
 // through 0xff map to corresponding private-use code points.
@@ -4857,6 +4907,27 @@ mod tests {
                 enum_font_records(dc, count, null(), 1, p, null_mut()),
                 FALSE
             );
+            assert_eq!(DeleteDC(dc), TRUE);
+        }
+    }
+
+    #[test]
+    fn wow_outline_uses_ansi_without_logfont_rotation() {
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            let font = CreateFontW(-22, 0, 900, 900, 400, 0, 0, 0, 0, 0, 0, 0, 0, null());
+            let old = SelectObject(dc, font);
+            let matrix = [65536, 0, 0, 65536];
+            let mut normal = [0u8; 20];
+            let mut wow = [0u8; 20];
+            assert_ne!(GetGlyphOutlineA(dc, 0x42, 0, normal.as_mut_ptr(), 0, null_mut(), matrix.as_ptr()), GDI_ERROR);
+            assert_ne!(GetGlyphOutlineWow(dc, 0x42, 0, wow.as_mut_ptr(), 0, null_mut(), matrix.as_ptr()), GDI_ERROR);
+            let rotated = normal.as_ptr().cast::<GlyphMetrics>().read_unaligned();
+            let upright = wow.as_ptr().cast::<GlyphMetrics>().read_unaligned();
+            assert!(rotated.cell_x == 0 && rotated.cell_y != 0);
+            assert!(upright.cell_x != 0 && upright.cell_y == 0);
+            assert_eq!(SelectObject(dc, old), font);
+            assert_eq!(DeleteObject(font), TRUE);
             assert_eq!(DeleteDC(dc), TRUE);
         }
     }

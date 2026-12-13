@@ -60,7 +60,7 @@ unsafe fn check_blob(p: *mut c_void, offset: usize, expected: &[u8]) {
 }
 
 #[test]
-fn registered_abi_and_read_only_open_boundaries() {
+fn registered_abi_and_unsupported_open_boundaries() {
     type Open = unsafe extern "win64" fn(*const u16, u32, usize, u32, u32) -> HANDLE;
     type Close = unsafe extern "win64" fn(HANDLE) -> i32;
     type Next = unsafe extern "win64" fn(HANDLE, *mut c_void) -> *mut c_void;
@@ -111,7 +111,7 @@ fn registered_abi_and_read_only_open_boundaries() {
     unsafe {
         let local = unaligned(r"C:\catalog.cat");
         let path = local.as_ptr().add(1).cast();
-        for flags in [1, 2, 5, 0x10004, 0x10000004, 0x40000000] {
+        for flags in [3, 5, 6, 0x10004, 0x10000004, 0x40000000] {
             assert_eq!(CryptCATOpen(path, flags, 0, 0, 0), INVALID_HANDLE_VALUE);
             assert_eq!(last_error(), err::ERROR_NOT_SUPPORTED);
         }
@@ -427,4 +427,109 @@ fn catalog_detection_distinguishes_ctl_and_other_asn1() {
         assert_eq!(IsCatalogFile(null_mut(), name.as_ptr().add(1).cast()), 0);
         assert_eq!(last_error(), err::ERROR_INVALID_NAME);
     }
+}
+
+#[test]
+fn unsigned_edited_store_has_stable_ownership_and_round_trips() {
+    let flags = 0x1001_0001;
+    let template = registered(TEST_CATALOG);
+    let catalog = Catalog::empty(0x100).bind(r"C:\test.cat".into(), 1, 0);
+    let handle = CATALOGS.insert(catalog) as HANDLE;
+    let name = unaligned("hashme");
+    let label = unaligned("purpose");
+    let filename = unaligned("data.tmp");
+    unsafe {
+        let store = CryptCATStoreFromHandle(handle);
+        assert!(!store.is_null());
+        assert_eq!(field::<u32>(store, 0), 64);
+        assert_eq!(field::<u32>(store, 4), 0x100);
+        assert_eq!(field::<u32>(store, 24), 0x10001);
+        assert_eq!(guest_wide_string(field(store, 8)).unwrap(), r"C:\test.cat");
+        assert_eq!(CryptCATHandleFromStore(store), handle);
+        assert_eq!(
+            CryptCATHandleFromStore(store.cast::<u8>().add(1).cast()),
+            INVALID_HANDLE_VALUE
+        );
+        let source = CryptCATEnumerateMember(template, null_mut());
+        let subject = field::<[u8; 16]>(source, 24);
+        let tag = name.as_ptr().add(1).cast();
+        let filename = filename.as_ptr().add(1).cast();
+        let label = label.as_ptr().add(1).cast();
+        let input = field::<*const u8>(source, 48);
+        let member =
+            CryptCATPutMemberInfo(handle, filename, tag, subject.as_ptr(), 0x200, 64, input);
+        assert!(!member.is_null(), "error {:#x}", last_error());
+        assert_eq!(guest_wide_string(field(member, 16)).unwrap(), "data.tmp");
+        assert_eq!(field::<u32>(member, 56), 0x200);
+        assert_eq!(CryptCATGetMemberInfo(handle, tag), member);
+        assert!(
+            CryptCATPutMemberInfo(handle, filename, tag, subject.as_ptr(), 0x100, 64, input)
+                .is_null()
+        );
+        assert_eq!(last_error(), 0x8009_2005);
+        assert!(CryptCATPutAttrInfo(handle, source, label, flags, 3, b"one".as_ptr()).is_null());
+        assert_eq!(last_error(), err::ERROR_INVALID_PARAMETER);
+        let old = CryptCATPutAttrInfo(handle, member, label, flags, 3, b"one".as_ptr());
+        assert!(!old.is_null());
+        assert!(CryptCATPutAttrInfo(handle, member, label, flags, 3, b"two".as_ptr()).is_null());
+        assert_eq!(last_error(), 0x8009_2005);
+        let new = CryptCATPutAttrInfo(handle, member, label, flags | 0x40000, 3, b"two".as_ptr());
+        assert!(!new.is_null() && new != old);
+        assert_eq!(CryptCATEnumerateAttr(handle, member, null_mut()), new);
+        assert!(CryptCATEnumerateAttr(handle, member, old).is_null());
+        let root = CryptCATPutCatAttrInfo(handle, label, flags, 4, b"root".as_ptr());
+        assert!(!root.is_null());
+        assert_eq!(CryptCATGetCatAttrInfo(handle, label), root);
+        // Poison public fields. An opaque guest pointer cannot affect either
+        // serialization or the ownership used when closing the catalog.
+        member
+            .cast::<u8>()
+            .add(80)
+            .cast::<usize>()
+            .write_unaligned(1);
+        root.cast::<u8>().add(24).cast::<usize>().write_unaligned(2);
+        let wire = CATALOGS
+            .with(handle as usize, encode::unsigned)
+            .unwrap()
+            .unwrap();
+        assert!(catalog_format(&wire).unwrap());
+        let reopened = registered(&wire);
+        let member = CryptCATGetMemberInfo(reopened, tag);
+        assert!(!member.is_null());
+        assert_eq!(field::<usize>(member, 16), 0);
+        let attr = CryptCATGetAttrInfo(reopened, member, label);
+        let root = CryptCATGetCatAttrInfo(reopened, label);
+        assert!(!attr.is_null() && !root.is_null());
+        assert_eq!(field::<u32>(attr, 16), flags);
+        assert_eq!(
+            std::slice::from_raw_parts(field::<*const u8>(attr, 24), 3),
+            b"two"
+        );
+        assert_eq!(
+            std::slice::from_raw_parts(field::<*const u8>(root, 24), 4),
+            b"root"
+        );
+        assert_eq!(CryptCATClose(template), 1);
+        assert_eq!(CryptCATClose(reopened), 1);
+        assert_eq!(CryptCATClose(handle), 1);
+        assert_eq!(CryptCATHandleFromStore(store), INVALID_HANDLE_VALUE);
+        assert_eq!(CryptCATPersistStore(handle), 0);
+        assert_eq!(last_error(), err::ERROR_INVALID_PARAMETER);
+    }
+}
+
+#[test]
+fn signed_or_incomplete_catalog_is_not_rewritten_by_unsigned_encoder() {
+    let mut parsed = Catalog::parse(TEST_CATALOG).unwrap();
+    assert!(parsed.unsigned);
+    let wire = encode::unsigned(&parsed).unwrap();
+    let reloaded = Catalog::parse(&wire).unwrap();
+    assert!(reloaded.has_digest(&TEST_CATALOG[218..238]));
+    assert_eq!(reloaded.attributes.len(), 2);
+    parsed.unsigned = false;
+    assert_eq!(encode::unsigned(&parsed), Err(err::ERROR_NOT_SUPPORTED));
+    parsed.unsigned = true;
+    parsed.members[0] = None;
+    assert_eq!(encode::unsigned(&parsed), Err(CRYPT_E_ATTRIBUTES_MISSING));
+    assert!(encode::member("test", &[0; 16], 0x200, &[0x30, 0]).is_err());
 }

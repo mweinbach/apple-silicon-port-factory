@@ -24,7 +24,18 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+mod winlist;
+
+// These internal Wine 12.0-rc2 shdocvw.spec keys are ordinal-only.
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#111", ptr: crate::Ptr(winlist::terminate as *const ()) },
+    crate::Export { name: "#177", ptr: crate::Ptr(winlist::notify_location as *const ()) },
+    crate::Export { name: "#178", ptr: crate::Ptr(winlist::find_folder as *const ()) },
+    crate::Export { name: "#179", ptr: crate::Ptr(winlist::get_shell_windows as *const ()) },
+    crate::Export { name: "#180", ptr: crate::Ptr(winlist::register_pending as *const ()) },
+    crate::Export { name: "#181", ptr: crate::Ptr(winlist::revoke as *const ()) },
+    crate::Export { name: "#219", ptr: crate::Ptr(winlist::equal as *const ()) },
+];
 
 pub static ORDINALS: &[(u16, &str)] = &[
     (101, "IEWinMain"),
@@ -33,6 +44,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (107, "SetShellOfflineState"),
     (108, "AddUrlToFavorites"),
     (110, "WinList_Init"),
+    (111, "#111"),
     (118, "ShellDDEInit"),
     (121, "StopWatchModeFORWARD"),
     (122, "StopWatchFlushFORWARD"),
@@ -50,7 +62,13 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (169, "ParseURLFromOutsideSourceA"),
     (170, "ParseURLFromOutsideSourceW"),
     (174, "SHIsGlobalOffline"),
+    (177, "#177"),
+    (178, "#178"),
+    (179, "#179"),
+    (180, "#180"),
+    (181, "#181"),
     (218, "IEParseDisplayNameWithBCW"),
+    (219, "#219"),
     (225, "PrepareURLForDisplayUTF8W"),
 ];
 
@@ -788,7 +806,7 @@ pub unsafe extern "win64" fn WhichPlatform() -> u32 {
 }
 
 pub unsafe extern "win64" fn WinList_Init() -> u32 {
-    0x0DEA_DFEE
+    winlist::initialize()
 }
 
 pub unsafe extern "win64" fn ShellDDEInit(_start: BOOL) -> BOOL {

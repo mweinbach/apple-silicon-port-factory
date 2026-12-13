@@ -10,7 +10,8 @@
 //! - Full FCI (File Compression Interface): `FCICreate`, `FCIAddFile`, `FCIFlushFolder`,
 //!   `FCIFlushCabinet`, `FCIDestroy` producing spec-compliant Microsoft CAB 1.3 archives with
 //!   uncompressed or MSZIP compression and verified `CFDATA` checksums.
-//! - Legacy `GetDllVersion` (ordinal 1), `DllGetVersion` (ordinal 2) and `Extract` (ordinal 3).
+//! - Legacy `GetDllVersion` (ordinal 1), `DllGetVersion` (ordinal 2) `Extract` (ordinal 3),
+//!   and `DeleteExtractedFiles` (ordinal 4).
 //! - Windows Compression API (`CreateCompressor`, `Compress`, `CloseCompressor`,
 //!   `CreateDecompressor`, `Decompress`, `CloseDecompressor`) backed by real MSZIP DEFLATE.
 
@@ -37,6 +38,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (1, "GetDllVersion"),
     (2, "DllGetVersion"),
     (3, "Extract"),
+    (4, "DeleteExtractedFiles"),
     (10, "FCICreate"),
     (11, "FCIAddFile"),
     (12, "FCIFlushFolder"),
@@ -2572,27 +2574,13 @@ unsafe fn extract_fdi_notify(target: &extract::Destination, fdint: i32, fdin: &F
                 current[..full_win.len()].copy_from_slice(full_win.as_bytes());
                 let count = std::ptr::addr_of_mut!((*sess).FileCount);
                 let next_count = count.read_unaligned().checked_add(1).ok_or(ERROR_INVALID_DATA)?;
-                node = crate::heap::alloc(std::mem::size_of::<FILELIST>(), true) as *mut FILELIST;
-                if node.is_null() {
-                    return Err(ERROR_NOT_ENOUGH_MEMORY);
-                }
-                let name_buf = crate::heap::alloc(rel_name.len() + 1, true) as *mut u8;
-                if name_buf.is_null() {
-                    crate::heap::free(node.cast());
-                    return Err(ERROR_NOT_ENOUGH_MEMORY);
-                }
-                std::ptr::copy_nonoverlapping(rel_name.as_ptr(), name_buf, rel_name.len());
                 let head = std::ptr::addr_of_mut!((*sess).FileList);
-                node.write_unaligned(FILELIST {
-                    FileName: name_buf,
-                    next: head.read_unaligned(),
-                    DoExtract: TRUE,
-                });
+                node = extract::cleanup::allocate(&rel_name, head.read_unaligned())?;
                 head.write_unaligned(node);
                 count.write_unaligned(next_count);
                 std::ptr::addr_of_mut!((*sess).CurrentFile).write_unaligned(current);
             }
-            let Some(handle) = target.create(&rel_name)? else {
+            let Some(handle) = target.create(&rel_name, node)? else {
                 return Ok(0);
             };
             if !node.is_null() {
@@ -2621,6 +2609,13 @@ pub unsafe extern "win64" fn Extract(dest: *mut SESSION, szCabName: LPCSTR) -> H
         return E_INVALIDARG;
     }
     extract_session(dest, &from_ansi(szCabName), None)
+}
+
+/// Microsoft Cabinet DevNotes specify a void return and a cleared list.
+/// Only an unmodified output from this provider is eligible for removal.
+pub unsafe extern "win64" fn DeleteExtractedFiles(session: *mut SESSION) {
+    let saved = crate::teb::last_error();
+    set_last_error(extract::cleanup::delete(session).err().unwrap_or(saved));
 }
 
 // Advpack's requested names are matched against this same open cabinet before

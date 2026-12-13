@@ -122,7 +122,7 @@ unsafe fn get_option<T: Copy>(ld: usize, option: i32, value: *mut c_void) -> Res
         LDAP_OPT_REFERRAL_HOP_LIMIT => state.referral_hops,
         LDAP_OPT_SEND_TIMEOUT => state.send_timeout,
         LDAP_OPT_ERROR_NUMBER => state.error,
-        LDAP_OPT_SSL => u32::from(state.transport == Transport::Secure),
+        LDAP_OPT_SSL => u32::from(state.transport == Transport::Secure || state.tls_active()),
         LDAP_OPT_TCP_KEEPALIVE => u32::from(state.tcp_keepalive),
         LDAP_OPT_REFERRALS
         | LDAP_OPT_AUTO_RECONNECT
@@ -230,12 +230,14 @@ unsafe fn set_flag(state: &mut LdapSession, option: i32, value: *const c_void) -
         }
         0 | 1 if option == LDAP_OPT_TCP_KEEPALIVE => {
             if let Some(stream) = state.stream.as_ref() {
-                apply_keepalive(stream, flag != 0)?;
+                apply_keepalive(stream.tcp(), flag != 0)?;
             }
             state.tcp_keepalive = flag != 0;
             Ok(())
         }
-        0 if option == LDAP_OPT_SSL && state.transport == Transport::Secure => {
+        0 if option == LDAP_OPT_SSL
+            && (state.transport == Transport::Secure || state.tls_required) =>
+        {
             Err(LDAP_NOT_SUPPORTED)
         }
         0 => Ok(()),
@@ -613,7 +615,7 @@ mod tests {
             {
                 let mut state = owner.lock().unwrap();
                 apply_keepalive(&stream, state.tcp_keepalive).unwrap();
-                state.stream = Some(stream);
+                state.stream = Some(LdapStream::plain(stream));
             }
             let mut buf = Buffer([0; 64]);
             let p = buf.slot();

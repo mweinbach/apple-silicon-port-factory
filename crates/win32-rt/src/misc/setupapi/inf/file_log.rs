@@ -1,4 +1,4 @@
-//! Read-only file logs on the guest filesystem. ABI and flags from Wine
+//! Private file logs on the guest filesystem. ABI and flags from Wine
 //! 12.0-rc2 include/setupapi.h, copyright 2000 James Hatheway, 2007 Juan Lang.
 //! Query contracts follow Microsoft Learn, SetupInitializeFileLog,
 //! SetupQueryFileLog and SetupTerminateFileLog. Microsoft KB 164471,
@@ -30,8 +30,17 @@ const OTHER_INFO: u32 = 4;
 
 // HSPFILELOG is independent of HINF. Keep an immutable snapshot for the
 // duration of a query, even if the guest terminates its handle concurrently.
-fn logs() -> &'static Mutex<HashMap<usize, Arc<InfFile>>> {
-    static LOGS: OnceLock<Mutex<HashMap<usize, Arc<InfFile>>>> = OnceLock::new();
+mod write;
+pub use write::{SetupLogFileA, SetupLogFileW, SetupRemoveFileLogEntryA, SetupRemoveFileLogEntryW};
+
+struct Log {
+    file: Arc<InfFile>,
+    // None for immutable query-only snapshots.
+    original: Option<Vec<u8>>,
+}
+
+fn logs() -> &'static Mutex<HashMap<usize, Log>> {
+    static LOGS: OnceLock<Mutex<HashMap<usize, Log>>> = OnceLock::new();
     LOGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -45,21 +54,41 @@ unsafe fn open_log<T: Unit>(name: *const T, flags: u32) -> Api<HANDLE> {
     if system != name.is_null() || (system && flags & FORCE_NEW != 0) {
         return Err(ERROR_INVALID_PARAMETER);
     }
-    if system || flags & QUERY_ONLY == 0 || flags & FORCE_NEW != 0 {
-        log::warn!("SetupInitializeFileLog: system or writable log unavailable, flags={flags:#x}");
+    if system {
+        if flags & QUERY_ONLY == 0 {
+            return Err(crate::types::err::ERROR_ACCESS_DENIED);
+        }
+        log::warn!("SetupInitializeFileLog: system log unavailable, flags={flags:#x}");
         return Err(ERROR_NOT_SUPPORTED);
+    }
+    if flags & (QUERY_ONLY | FORCE_NEW) == (QUERY_ONLY | FORCE_NEW) {
+        return Err(ERROR_INVALID_PARAMETER);
     }
     let name = T::input(name)
         .filter(|s| !s.is_empty())
         .ok_or(ERROR_INVALID_PARAMETER)?;
     // Resolve bare filenames against the guest current directory, bypassing
     // the usual INF search through Windows\inf and System32.
-    let file = read_inf(&crate::path::absolute(&name), None, INF_STYLE_OLDNT, false)
-        .map_err(|(code, _)| code)?;
+    let name = crate::path::absolute(&name);
     let mut logs = logs().lock().unwrap();
     logs.try_reserve(1).map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+    let log = if flags & QUERY_ONLY != 0 {
+        let file = read_inf(&name, None, INF_STYLE_OLDNT, false).map_err(|(code, _)| code)?;
+        Log {
+            file: Arc::new(file),
+            original: None,
+        }
+    } else {
+        if logs
+            .values()
+            .any(|item| item.original.is_some() && item.file.filename.eq_ignore_ascii_case(&name))
+        {
+            return Err(crate::types::err::ERROR_SHARING_VIOLATION);
+        }
+        write::open(name, flags & FORCE_NEW != 0)?
+    };
     let handle = NEXT.fetch_add(1, Ordering::Relaxed);
-    logs.insert(handle, Arc::new(file));
+    logs.insert(handle, log);
     Ok(handle as HANDLE)
 }
 
@@ -121,6 +150,15 @@ fn value<'a>(line: &'a Line, section: &str, info: u32) -> Api<&'a str> {
     let index = match info {
         SOURCE_FILENAME | CHECKSUM => info as usize,
         DISK_TAGFILE if media_record => 4,
+        DISK_TAGFILE | DISK_DESCRIPTION | OTHER_INFO
+            if !write::media_section(section) && fields.len() == 5 =>
+        {
+            match info {
+                DISK_TAGFILE => 4,
+                DISK_DESCRIPTION => 3,
+                _ => 2,
+            }
+        }
         DISK_DESCRIPTION if media_record => 3,
         _ if fields.iter().skip(2).all(|f| f.text.is_empty()) => return Ok(""),
         _ => {
@@ -147,7 +185,7 @@ unsafe fn query<T: Unit>(
         .lock()
         .unwrap()
         .get(&(handle as usize))
-        .cloned()
+        .map(|log| log.file.clone())
         .ok_or(ERROR_INVALID_HANDLE)?;
     if info > OTHER_INFO {
         return Err(ERROR_INVALID_PARAMETER);
@@ -459,7 +497,8 @@ no-equals
     }
 
     #[test]
-    fn open_rejects_writable_system_and_invalid_requests_without_replacing_inputs() {
+    fn open_rejects_unrecognized_writable_logs_system_and_invalid_requests_without_replacing_inputs(
+    ) {
         let mut mount = TestMount::new();
         let filename = mount.write("before.log", LOG);
         let name = to_wide_z(&filename);
@@ -477,7 +516,11 @@ no-equals
                 (name.as_ptr(), QUERY_ONLY | 8, ERROR_INVALID_FLAGS),
                 (name.as_ptr(), 0, ERROR_NOT_SUPPORTED),
                 (name.as_ptr(), FORCE_NEW, ERROR_NOT_SUPPORTED),
-                (name.as_ptr(), FORCE_NEW | QUERY_ONLY, ERROR_NOT_SUPPORTED),
+                (
+                    name.as_ptr(),
+                    FORCE_NEW | QUERY_ONLY,
+                    ERROR_INVALID_PARAMETER,
+                ),
                 (missing.as_ptr(), QUERY_ONLY, ERROR_FILE_NOT_FOUND),
             ] {
                 assert_eq!(SetupInitializeFileLogW(path, flags), INVALID_HANDLE_VALUE);

@@ -1,4 +1,4 @@
-//! Pure parsing of caller-supplied Wi-Fi Proximity Service Discovery IEs.
+//! Guest configuration and parsing of Wi-Fi Proximity Service Discovery IEs.
 //! WlanSetPsdIEDataList documents the wire format and two hash test vectors.
 //! WLAN_RAW_DATA_LIST in wlanapi.h defines offsets relative to each entry.
 
@@ -109,11 +109,111 @@ pub(super) unsafe fn extract(
     ERROR_SUCCESS
 }
 
+unsafe fn encode(list: *const u8, hash: [u8; 4]) -> Result<Vec<u8>, DWORD> {
+    use crate::misc::mswsock::storage::{read, readable};
+    let [size, count] = read(list.cast::<[u32; 2]>()).map_err(|_| ERROR_INVALID_PARAMETER)?;
+    let count = count as usize;
+    let table = 8 + count * 8;
+    if count > MAX_ENTRIES || table > size as usize || readable(list, size).is_err() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let mut encoded = Vec::new();
+    for i in 0..count {
+        let pos = 8 + i * 8;
+        let [offset, len] = list.add(pos).cast::<[u32; 2]>().read_unaligned();
+        let start = pos + offset as usize;
+        let len = len as usize;
+        if start < table || start + len > size as usize || len > MAX_DATA_SIZE {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        encoded.extend_from_slice(&[221, (8 + len) as u8]);
+        encoded.extend_from_slice(&PSD_OUI_AND_TYPE);
+        encoded.extend_from_slice(&hash);
+        encoded.extend_from_slice(std::slice::from_raw_parts(list.add(start), len));
+    }
+    Ok(encoded)
+}
+
+// Registration is tied to the WLAN client lifetime. No hardware is
+// exposed in this guest, so configuration does not emit a beacon.
+pub unsafe extern "win64" fn WlanSetPsdIEDataList(
+    handle: HANDLE,
+    format: *const WCHAR,
+    list: *const u8,
+    reserved: *mut c_void,
+) -> DWORD {
+    if let Err(code) = config::validate(handle, reserved) {
+        return code;
+    }
+    let Ok(uri) = crate::misc::mswsock::storage::string(format.cast(), true) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if uri.is_empty() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(hash) = format_hash(format) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    let encoded = match encode(list, hash) {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    let mut clients = wlan_table().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(client) = clients.get_mut(&(handle as usize)) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    if encoded.is_empty() {
+        client.psd.remove(&uri);
+    } else {
+        client.psd.insert(uri, encoded);
+    }
+    ERROR_SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const DISCOVERY: &str = "http://schemas.xmlsoaps.org/ws/2004/10/discovery";
     const HASH: [u8; 4] = [0xf8, 0xcb, 0x35, 0x15];
+
+    #[test]
+    fn psd_registration_uses_entry_relative_offsets_and_dies_with_client() {
+        unsafe {
+            let mut handle = ptr::null_mut();
+            assert_eq!(WlanOpenHandle(2, ptr::null_mut(), &mut 0, &mut handle), 0);
+            let format = crate::strings::to_wide_z(DISCOVERY);
+            let mut list = [28u32, 2, 16, 2, 10, 2, 0x0403_0201];
+            assert_eq!(
+                WlanSetPsdIEDataList(
+                    handle,
+                    format.as_ptr(),
+                    list.as_ptr().cast(),
+                    ptr::null_mut()
+                ),
+                0
+            );
+            list[4] = 1000;
+            assert_eq!(
+                WlanSetPsdIEDataList(
+                    handle,
+                    format.as_ptr(),
+                    list.as_ptr().cast(),
+                    ptr::null_mut()
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+            let ies = wlan_table().lock().unwrap()[&(handle as usize)].psd[DISCOVERY].clone();
+            assert_eq!(
+                matching_blobs(&ies, HASH).unwrap(),
+                [&[1u8, 2][..], &[3u8, 4][..]]
+            );
+            assert_eq!(WlanCloseHandle(handle, ptr::null_mut()), 0);
+            assert!(!wlan_table()
+                .lock()
+                .unwrap()
+                .contains_key(&(handle as usize)));
+        }
+    }
 
     #[test]
     fn psd_extract_matches_microsoft_vectors_and_uses_per_entry_offsets() {

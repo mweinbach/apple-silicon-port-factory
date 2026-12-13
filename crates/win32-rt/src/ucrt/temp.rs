@@ -308,7 +308,11 @@ pub unsafe extern "win64" fn _wtmpnam_s(buf: *mut u16, size: usize) -> i32 {
 }
 
 pub(crate) unsafe extern "win64" fn legacy_tmpnam(buf: *mut u8) -> *mut u8 {
-    LEGACY.get(buf, &LEGACY_NARROW)
+    let out = LEGACY.get(buf, &LEGACY_NARROW);
+    if buf.is_null() && !out.is_null() {
+        crate::msvcrt::ptd::PTD.with(|ptd| ptd.tmpnam.set(out));
+    }
+    out
 }
 
 pub(crate) unsafe extern "win64" fn legacy_tmpnam_s(buf: *mut u8, size: usize) -> i32 {
@@ -316,7 +320,11 @@ pub(crate) unsafe extern "win64" fn legacy_tmpnam_s(buf: *mut u8, size: usize) -
 }
 
 pub(crate) unsafe extern "win64" fn legacy_wtmpnam(buf: *mut u16) -> *mut u16 {
-    LEGACY.get(buf, &LEGACY_WIDE)
+    let out = LEGACY.get(buf, &LEGACY_WIDE);
+    if buf.is_null() && !out.is_null() {
+        crate::msvcrt::ptd::PTD.with(|ptd| ptd.wtmpnam.set(out));
+    }
+    out
 }
 
 pub(crate) unsafe extern "win64" fn legacy_wtmpnam_s(buf: *mut u16, size: usize) -> i32 {

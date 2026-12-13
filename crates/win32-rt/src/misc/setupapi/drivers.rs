@@ -10,6 +10,9 @@ use super::install::InstallParams;
 use super::*;
 use std::sync::Condvar;
 
+mod apply;
+pub use apply::*;
+
 mod records;
 pub use records::*;
 
@@ -528,9 +531,12 @@ unsafe fn class_request(function: u32, set: HANDLE, data: *mut u8) -> Result<(),
         let snapshot = device.map(|_| data.cast::<[u8; 32]>().read_unaligned());
         Ok((device.cloned(), snapshot, state.flags))
     })?;
-    // The only supported default handler selects candidates in this set.
-    // Installation, removal, property changes and UI need distinct handlers.
-    if function != DIF_SELECTBESTCOMPATDRV {
+    // Only guest-created nodes can be registered or removed. File queue
+    // construction and candidate selection are also safe for host devices.
+    let local = matches!(&device, Some(DevEntry::Guest(..)));
+    if !matches!(function, DIF_SELECTBESTCOMPATDRV | 0x15)
+        && !(local && matches!(function, 2 | 5 | 0x19 | 0x20 | 0x22))
+    {
         log::warn!(
             "SetupDiCallClassInstaller has no default handler for DIF request {function:#x}"
         );
@@ -549,7 +555,25 @@ unsafe fn class_request(function: u32, set: HANDLE, data: *mut u8) -> Result<(),
     if flags & DI_NODI_DEFAULTACTION != 0 {
         return Err(ERROR_DI_DO_DEFAULT);
     }
-    select_best(set, snapshot.as_ptr())
+    if function == DIF_SELECTBESTCOMPATDRV {
+        return select_best(set, snapshot.as_ptr());
+    }
+    // The registered-installer and DI_NODI_DEFAULTACTION checks above
+    // apply before dispatching any of the supported default handlers.
+    let ok = match function {
+        2 => SetupDiInstallDevice(set, data),
+        5 if flags & 0x0010_0000 == 0 => SetupDiRemoveDevice(set, data),
+        0x15 => SetupDiInstallDriverFiles(set, data),
+        0x19 => SetupDiRegisterDeviceInfo(set, data, 0, 0, NULL, std::ptr::null_mut()),
+        0x20 => SetupDiInstallDeviceInterfaces(set, data),
+        0x22 => SetupDiRegisterCoDeviceInstallers(set, data),
+        _ => return Err(ERROR_NOT_SUPPORTED),
+    };
+    if ok == FALSE {
+        Err(crate::teb::last_error())
+    } else {
+        Ok(())
+    }
 }
 
 pub unsafe extern "win64" fn SetupDiCallClassInstaller(

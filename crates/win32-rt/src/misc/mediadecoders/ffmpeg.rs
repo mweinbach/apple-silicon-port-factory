@@ -273,6 +273,56 @@ impl FfmpegApi {
     }
 }
 
+/// Optional demultiplexer operations resolved from the same version-checked
+/// libraries as FfmpegApi. A missing operation must not disable existing
+/// decoders. No library search or version check is repeated here.
+pub(in crate::misc) struct DemuxExtensions {
+    pub avformat_seek_file: unsafe extern "C" fn(*mut c_void, i32, i64, i64, i64, i32) -> i32,
+    pub av_dict_get:
+        unsafe extern "C" fn(*const c_void, *const c_char, *const c_void, i32) -> *const c_void,
+    pub av_codec_get_tag: unsafe extern "C" fn(*const *const c_void, i32) -> u32,
+    pub avformat_get_riff_audio_tags: unsafe extern "C" fn() -> *const c_void,
+    pub avformat_get_mov_audio_tags: unsafe extern "C" fn() -> *const c_void,
+    pub avformat_get_riff_video_tags: unsafe extern "C" fn() -> *const c_void,
+    pub avformat_get_mov_video_tags: unsafe extern "C" fn() -> *const c_void,
+    pub av_get_bits_per_sample: unsafe extern "C" fn(i32) -> i32,
+    pub avcodec_parameters_copy: unsafe extern "C" fn(*mut c_void, *const c_void) -> i32,
+    pub av_bsf_get_by_name: unsafe extern "C" fn(*const c_char) -> *const c_void,
+    pub av_bsf_alloc: unsafe extern "C" fn(*const c_void, *mut *mut c_void) -> i32,
+    pub av_bsf_init: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub av_bsf_send_packet: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+    pub av_bsf_receive_packet: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+    pub av_bsf_flush: unsafe extern "C" fn(*mut c_void),
+    pub av_bsf_free: unsafe extern "C" fn(*mut *mut c_void),
+}
+impl FfmpegApi {
+    pub(in crate::misc) fn demux_extensions(&self) -> Option<DemuxExtensions> {
+        let format = self._avformat_handle as *mut c_void;
+        let codec = self._avcodec_handle as *mut c_void;
+        let util = self._avutil_handle as *mut c_void;
+        unsafe {
+            Some(DemuxExtensions {
+                avformat_seek_file: load_sym(format, "avformat_seek_file")?,
+                av_dict_get: load_sym(util, "av_dict_get")?,
+                av_codec_get_tag: load_sym(format, "av_codec_get_tag")?,
+                avformat_get_riff_audio_tags: load_sym(format, "avformat_get_riff_audio_tags")?,
+                avformat_get_mov_audio_tags: load_sym(format, "avformat_get_mov_audio_tags")?,
+                avformat_get_riff_video_tags: load_sym(format, "avformat_get_riff_video_tags")?,
+                avformat_get_mov_video_tags: load_sym(format, "avformat_get_mov_video_tags")?,
+                av_get_bits_per_sample: load_sym(codec, "av_get_bits_per_sample")?,
+                avcodec_parameters_copy: load_sym(codec, "avcodec_parameters_copy")?,
+                av_bsf_get_by_name: load_sym(codec, "av_bsf_get_by_name")?,
+                av_bsf_alloc: load_sym(codec, "av_bsf_alloc")?,
+                av_bsf_init: load_sym(codec, "av_bsf_init")?,
+                av_bsf_send_packet: load_sym(codec, "av_bsf_send_packet")?,
+                av_bsf_receive_packet: load_sym(codec, "av_bsf_receive_packet")?,
+                av_bsf_flush: load_sym(codec, "av_bsf_flush")?,
+                av_bsf_free: load_sym(codec, "av_bsf_free")?,
+            })
+        }
+    }
+}
+
 fn search_dirs() -> Vec<String> {
     let mut dirs = Vec::with_capacity(6);
     if let Ok(env_dir) = std::env::var("PORT_FFMPEG_LIB_DIR") {

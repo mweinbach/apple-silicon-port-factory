@@ -399,6 +399,7 @@ pub fn render_xcodegen_spec(
             |dir| dir.join("Info.plist"),
         );
     let mut ld_flags = vec!["\"-lport_loader\"".to_string(), "\"-lz\"".to_string()];
+    ld_flags.push(format!("\"-Wl,{}\"", crate::static_aot::builtin_link::FLAGS.join(",")));
     for obj in aot_objects {
         ld_flags.push(format!("\"{}\"", obj.display()));
     }
@@ -869,6 +870,9 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         .arg("-lport_loader")
         .arg("-lz")
         .args(["-Xlinker", "-dead_strip"]);
+    for arg in crate::static_aot::builtin_link::FLAGS {
+        swift.args(["-Xlinker", *arg]);
+    }
     let mut frameworks = vec![
         "Metal",
         "QuartzCore",
@@ -1523,6 +1527,7 @@ mod tests {
         assert!(yaml.contains("PRODUCT_BUNDLE_IDENTIFIER: \"com.portfactory.test-game\""));
         assert!(yaml.contains("DEAD_CODE_STRIPPING: YES"));
         assert!(yaml.contains("ENABLE_DEBUG_DYLIB: NO"));
+        assert!(yaml.contains(&format!("\"-Wl,{}\"", crate::static_aot::builtin_link::FLAGS.join(","))));
         assert!(yaml.contains("foo.dll.aot.o"));
         assert!(yaml.contains("aarch64-apple-ios/release"));
     }

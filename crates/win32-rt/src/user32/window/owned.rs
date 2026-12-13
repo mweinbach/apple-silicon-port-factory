@@ -84,6 +84,7 @@ pub unsafe extern "win64" fn SwitchToThisWindow(hwnd: HWND, _alt_tab: BOOL) {
 }
 
 pub unsafe extern "win64" fn InternalGetWindowText(hwnd: HWND, text: LPWSTR, count: i32) -> i32 {
+    if !desktop_handle_allowed(hwnd as usize) { return 0; }
     if count <= 0 {
         return 0;
     }
@@ -209,6 +210,7 @@ pub(in crate::user32) unsafe fn default_set_icon(
 }
 
 pub unsafe extern "win64" fn InternalGetWindowIcon(hwnd: HWND, kind: u32) -> usize {
+    if !desktop_handle_allowed(hwnd as usize) { return 0; }
     if hwnd as usize == DESKTOP_HWND {
         return 0;
     }

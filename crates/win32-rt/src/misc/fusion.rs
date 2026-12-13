@@ -358,6 +358,19 @@ fn gac_registry() -> &'static Mutex<Vec<InstalledAssembly>> {
     R.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+// IMetaDataAssemblyImport accepts partial display names, including a
+// missing public-key token. The normal Fusion equality filter treats an
+// absent token as unsigned. Return candidate paths by simple name here so
+// the metadata importer can check the file's own manifest against the exact
+// fields supplied by its caller.
+pub(super) fn metadata_candidate_paths(simple: &str) -> Vec<String> {
+    scan_gac_directories(None)
+        .into_iter()
+        .filter(|row| row.name.eq_ignore_ascii_case(simple))
+        .filter_map(|row| row.path)
+        .collect()
+}
+
 fn scan_gac_directories(filter: Option<&FusionAssemblyNameData>) -> Vec<FusionAssemblyNameData> {
     let mut results: Vec<FusionAssemblyNameData> = Vec::new();
 

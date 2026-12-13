@@ -19,7 +19,7 @@ const ERROR_RESOURCE_LANG_NOT_FOUND: u32 = 1815;
 
 /// Win32 accepts integer pointers or strings, including decimal "#123".
 /// NT lookup expects uppercase search keys, with no UTF-16 normalization.
-fn parse_key(value: usize, wide: bool) -> Result<ResourceKey, u32> {
+pub(super) fn parse_key(value: usize, wide: bool) -> Result<ResourceKey, u32> {
     if value <= u16::MAX as usize {
         return Ok(ResourceKey::Id(value as u16));
     }

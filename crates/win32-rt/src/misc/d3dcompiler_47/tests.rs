@@ -40,7 +40,7 @@ fn parse_chunk_fourccs(bytes: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
     out
 }
 
-unsafe fn take_blob_bytes(blob_ptr: *mut c_void) -> Vec<u8> {
+pub(super) unsafe fn take_blob_bytes(blob_ptr: *mut c_void) -> Vec<u8> {
     assert!(!blob_ptr.is_null());
     let obj = blob_ptr as *mut Obj<blob::Blob>;
     let data = Obj::get(obj).0.clone();
@@ -1815,5 +1815,123 @@ fn legacy_compiler_tables_preserve_the_sdk_names_and_d3d10_descriptor_sizes() {
             assert_eq!((result[0], result[9]), (0xab, 0xab));
             assert_eq!(crate::com::com_call_release(obj), 0);
         }
+    }
+}
+
+#[test]
+fn sdk_40_to_46_names_and_iids_are_versioned() {
+    let program: Vec<_> = [0x40u32, 3, 0x0100003e]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let sig = build_synthetic_sig1(&[("SV_Target", 0, 0, 64, 3, 15, 0, 0, 0)]);
+    let bytes = build_test_dxbc(&[(*b"SHDR", &program), (*b"OSG1", &sig)]);
+    let older = com::guid("17f27486-a342-4d10-8842-ab0874e7f670");
+    let middle = com::guid("0a233719-3960-4578-9d7c-203b8b1d9cc1");
+    for sdk in [40, 41, 42, 43, 46] {
+        let dll = format!("d3dcompiler_{sdk}.dll");
+        assert!(crate::lookup(&dll, "D3DCompile").is_some());
+        for (name, first) in [
+            ("D3DCreateBlob", 43),
+            ("D3DGetBlobPart", 43),
+            ("D3DCompile2", 46),
+            ("D3DCompileFromFile", 46),
+            ("D3DReadFileToBlob", 46),
+            ("D3DWriteBlobToFile", 46),
+            ("D3DSetBlobPart", 46),
+            ("D3DLoadModule", 47),
+            ("D3DCreateLinker", 47),
+            ("D3DCreateFunctionLinkingGraph", 47),
+            ("D3DReflectLibrary", 47),
+        ] {
+            assert_eq!(
+                crate::lookup(&dll, name).is_some(),
+                sdk >= first,
+                "{dll}!{name}"
+            );
+        }
+        let expected = match sdk {
+            40..=42 => older,
+            43 => middle,
+            _ => IID_ID3D11_SHADER_REFLECTION_47,
+        };
+        unsafe {
+            type Reflect = unsafe extern "win64" fn(
+                *const c_void,
+                usize,
+                *const u8,
+                *mut *mut c_void,
+            ) -> HRESULT;
+            let reflect: Reflect = std::mem::transmute(crate::lookup(&dll, "D3DReflect").unwrap());
+            let mut buf = [0xadu8; 10];
+            let out = buf.as_mut_ptr().add(1).cast::<*mut c_void>();
+            for iid in [
+                older,
+                middle,
+                IID_ID3D11_SHADER_REFLECTION_47,
+                IID_ID3D12_SHADER_REFLECTION,
+            ] {
+                let hr = reflect(
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    std::ptr::addr_of!(iid).cast(),
+                    out,
+                );
+                let obj = out.read_unaligned();
+                assert_eq!((buf[0], buf[9]), (0xad, 0xad));
+                if iid != expected {
+                    assert_eq!(hr, E_NOINTERFACE);
+                    assert!(obj.is_null());
+                    continue;
+                }
+                assert_eq!(hr, S_OK);
+                assert!(!obj.is_null());
+                let mut other = obj;
+                let forbidden = if sdk < 43 { middle } else { older };
+                assert_eq!(com::com_query(obj, &forbidden, &mut other), E_NOINTERFACE);
+                assert!(other.is_null());
+                let mut desc = [0xcdu8; 42];
+                let dst = desc.as_mut_ptr().add(1);
+                assert_eq!(crate::com::com_call_slot(obj, 8, 0, dst as u64, 0), S_OK);
+                assert_eq!(dst.add(16).cast::<u32>().read_unaligned(), 64);
+                assert_eq!(desc[0], 0xcd);
+                let end = if sdk < 46 { 33 } else { 41 };
+                assert!(desc[end..].iter().all(|&x| x == 0xcd));
+                assert_eq!(crate::com::com_call_release(obj), 0);
+            }
+            let id = std::ptr::addr_of!(expected).cast();
+            let truncated = reflect(bytes.as_ptr().cast(), bytes.len() - 1, id, out);
+            assert_eq!(
+                truncated,
+                match sdk {
+                    40..=42 => E_INVALIDARG,
+                    43 => E_FAIL,
+                    _ => D3DERR_INVALIDCALL,
+                }
+            );
+            assert!(out.read_unaligned().is_null());
+        }
+    }
+}
+
+#[test]
+fn retail_debug_entry_points_are_inert_and_failure_injection_starts_at_sdk_38() {
+    for sdk in (33..=43).chain([46, 47]) {
+        let dll = format!("d3dcompiler_{sdk}.dll");
+        let mute = crate::lookup(&dll, "DebugSetMute");
+        let inject = crate::lookup(&dll, "D3DReturnFailure1");
+        assert_eq!(inject.is_some(), sdk >= 38, "{dll}");
+        let previous = crate::teb::last_error();
+        crate::teb::set_last_error(0x1234_5678);
+        let mute: unsafe extern "win64" fn() = unsafe { std::mem::transmute(mute.unwrap()) };
+        unsafe { mute() };
+        if let Some(address) = inject {
+            let inject: extern "win64" fn(usize, usize, usize) -> u8 =
+                unsafe { std::mem::transmute(address) };
+            assert_eq!(inject(0, 0, 0), 0);
+            assert_eq!(inject(usize::MAX, 1, 0xdead_beef), 0);
+        }
+        assert_eq!(crate::teb::last_error(), 0x1234_5678);
+        crate::teb::set_last_error(previous);
     }
 }

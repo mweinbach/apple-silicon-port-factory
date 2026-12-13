@@ -75,7 +75,12 @@ impl Output {
     }
 }
 
-const ALPHABET: &[u8] = b"0123456789ABCDEFabcdef-+XxPp";
+// The decorated _Src symbols expose the arrays themselves. The
+// parsing alphabet excludes the NUL terminator in the exported storage.
+pub(in crate::misc) static HEX_SOURCE: [u8; 29] = *b"0123456789ABCDEFabcdef-+XxPp\0";
+pub(in crate::misc) static INT_SOURCE: [u8; 27] = *b"0123456789ABCDEFabcdef-+Xx\0";
+pub(in crate::misc) static DEC_SOURCE: [u8; 15] = *b"0123456789-+Ee\0";
+const ALPHABET: &[u8] = HEX_SOURCE.split_at(HEX_SOURCE.len() - 1).0;
 
 struct Cursor {
     old: Option<locale::legacy::Old>,
@@ -217,7 +222,11 @@ impl Cursor {
     // suffices to detect overflow in every supported base. More digits are
     // still consumed so the returned iterator points at the first delimiter.
     fn integer(&mut self, flags: i32) -> Integer {
-        let mut text = Vec::with_capacity(25);
+        self.integer_field(flags, 24)
+    }
+
+    fn integer_field(&mut self, flags: i32, limit: usize) -> Integer {
+        let mut text = Vec::with_capacity(limit + 1);
         if let Some(sign) = self.take_sign() {
             text.push(sign);
         }
@@ -238,7 +247,7 @@ impl Cursor {
             if base == 0 { 10 } else { base as u32 },
             prefix == Prefix::Zero,
             |digit| {
-                if (digit != b'0' || text.len() != start) && text.len() < 24 {
+                if (digit != b'0' || text.len() != start) && text.len() < limit {
                     text.push(digit);
                 }
             },

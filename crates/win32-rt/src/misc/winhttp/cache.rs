@@ -96,6 +96,7 @@ fn parse(header: &[u8], body: Vec<u8>, flags: u32) -> Result<HttpResponse, u32> 
         return Err(err::ERROR_NOT_SUPPORTED);
     }
     Ok(HttpResponse {
+        peer_certificates: None,
         version,
         status_code,
         status_text,

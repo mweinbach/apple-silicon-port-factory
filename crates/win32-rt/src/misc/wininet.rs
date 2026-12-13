@@ -11,22 +11,83 @@ use crate::strings;
 use crate::types::{err, BOOL, FALSE, LPSTR, LPWSTR, TRUE};
 use std::mem::size_of;
 
-// Wine 12.0-rc2 dlls/wininet/wininet.spec marks both slots -noname.
+// Wine 12.0-rc2 dlls/wininet/wininet.spec marks these slots -noname.
 // These keys remain internal to the ordinal table and PE address array.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export {
+        name: "#101",
+        ptr: crate::Ptr(connect::do_connectoids_exist as *const ()),
+    },
+    crate::Export {
         name: "#102",
         ptr: crate::Ptr(cache_files::get_disk_info_a as *const ()),
+    },
+    crate::Export {
+        name: "#103",
+        ptr: crate::Ptr(cache::perform_cache_operation as *const ()),
+    },
+    crate::Export {
+        name: "#104",
+        ptr: crate::Ptr(super::winhttp::check_dav_a as *const ()),
+    },
+    crate::Export {
+        name: "#105",
+        ptr: crate::Ptr(super::winhttp::check_dav_w as *const ()),
+    },
+    crate::Export {
+        name: "#112",
+        ptr: crate::Ptr(connect::profiles_enabled as *const ()),
+    },
+    crate::Export {
+        name: "#116",
+        ptr: crate::Ptr(cookies::is_domain_legal_cookie_domain_a as *const ()),
     },
     crate::Export {
         name: "#117",
         ptr: crate::Ptr(cookies::is_domain_legal_cookie_domain_w as *const ()),
     },
 ];
-pub static ORDINALS: &[(u16, &str)] = &[(102, "#102"), (117, "#117")];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (101, "#101"), (102, "#102"), (103, "#103"), (104, "#104"),
+    (105, "#105"), (112, "#112"), (116, "#116"), (117, "#117"),
+];
 
 mod cache;
 mod cache_files;
+pub(super) use cache_files::TempFile;
+pub(super) use connect::loopback as loopback_address;
+pub(super) use gopher::parse as gopher_kind;
+
+pub use super::winhttp::service::{
+    FtpCommandA, FtpCommandW, FtpCreateDirectoryA, FtpCreateDirectoryW,
+    FtpDeleteFileA, FtpDeleteFileW, FtpFindFirstFileA, FtpFindFirstFileW,
+    FtpGetCurrentDirectoryA, FtpGetCurrentDirectoryW, FtpGetFileA, FtpGetFileEx, FtpGetFileSize, FtpGetFileW,
+    FtpOpenFileA, FtpOpenFileW, FtpPutFileA, FtpPutFileEx, FtpPutFileW, FtpRemoveDirectoryA, FtpRemoveDirectoryW,
+    FtpRenameFileA, FtpRenameFileW, FtpSetCurrentDirectoryA, FtpSetCurrentDirectoryW,
+    GopherFindFirstFileA, GopherFindFirstFileW, GopherGetAttributeA, GopherGetAttributeW,
+    GopherOpenFileA, GopherOpenFileW, InternetFindNextFileA, InternetFindNextFileW,
+};
+// @exports FtpCommandA FtpCommandW FtpCreateDirectoryA FtpCreateDirectoryW
+// @exports FtpDeleteFileA FtpDeleteFileW FtpFindFirstFileA FtpFindFirstFileW
+// @exports FtpGetCurrentDirectoryA FtpGetCurrentDirectoryW FtpGetFileA FtpGetFileEx FtpGetFileSize FtpGetFileW
+// @exports FtpOpenFileA FtpOpenFileW FtpPutFileA FtpPutFileEx FtpPutFileW FtpRemoveDirectoryA FtpRemoveDirectoryW
+// @exports FtpRenameFileA FtpRenameFileW FtpSetCurrentDirectoryA FtpSetCurrentDirectoryW
+// @exports GopherFindFirstFileA GopherFindFirstFileW GopherGetAttributeA GopherGetAttributeW
+// @exports GopherOpenFileA GopherOpenFileW InternetFindNextFileA InternetFindNextFileW
+
+pub use cache::containers::{
+    CreateUrlCacheContainerA, CreateUrlCacheContainerW, DeleteIE3Cache, DeleteUrlCacheContainerA,
+    DeleteUrlCacheContainerW, DeleteWpadCacheForNetworks, FindFirstUrlCacheContainerA,
+    FindFirstUrlCacheContainerW, FindNextUrlCacheContainerA, FindNextUrlCacheContainerW,
+    GetUrlCacheHeaderData, IncrementUrlCacheHeaderData, LoadUrlCacheContent,
+    RegisterUrlCacheNotification, RunOnceUrlCache, SetUrlCacheHeaderData, UpdateUrlCacheContentPath,
+};
+// @exports CreateUrlCacheContainerA CreateUrlCacheContainerW DeleteIE3Cache DeleteUrlCacheContainerA
+// @exports DeleteUrlCacheContainerW DeleteWpadCacheForNetworks FindFirstUrlCacheContainerA
+// @exports FindFirstUrlCacheContainerW FindNextUrlCacheContainerA FindNextUrlCacheContainerW
+// @exports GetUrlCacheHeaderData IncrementUrlCacheHeaderData LoadUrlCacheContent
+// @exports RegisterUrlCacheNotification RunOnceUrlCache SetUrlCacheHeaderData UpdateUrlCacheContentPath
+
 pub(super) use cache::{
     begin_cache_write, cached_response, cancel_cache_reservation, CachedResponse, RequestFile,
 };
@@ -73,6 +134,21 @@ pub use callbacks::{
 };
 // @exports InternetSetStatusCallback InternetSetStatusCallbackA InternetSetStatusCallbackW
 
+mod connect;
+pub use connect::{
+    DetectAutoProxyUrl, InternetAttemptConnect, InternetAutodial, InternetAutodialHangup,
+    InternetCheckConnectionA, InternetCheckConnectionW, InternetDebugGetLocalTime,
+    InternetDialA, InternetDialA as InternetDial, InternetDialW, InternetGoOnlineA,
+    InternetGoOnlineA as InternetGoOnline, InternetGoOnlineW, InternetHangUp,
+    InternetInitializeAutoProxyDll, InternetSetDialStateA, InternetSetDialStateA as InternetSetDialState,
+    InternetSetDialStateW, ResumeSuspendedDownload,
+};
+// @exports DetectAutoProxyUrl InternetAttemptConnect InternetAutodial InternetAutodialHangup
+// @exports InternetCheckConnectionA InternetCheckConnectionW InternetDebugGetLocalTime
+// @exports InternetDial InternetDialA InternetDialW InternetGoOnline InternetGoOnlineA InternetGoOnlineW
+// @exports InternetHangUp InternetInitializeAutoProxyDll InternetSetDialState InternetSetDialStateA
+// @exports InternetSetDialStateW ResumeSuspendedDownload
+
 mod cookies;
 pub(super) use cookies::end_browser_session;
 pub use cookies::{
@@ -104,9 +180,26 @@ pub use proxy::IsHostInProxyBypassList;
 // @exports IsHostInProxyBypassList
 
 mod response;
-pub(super) use response::set_response_error;
+pub(super) use response::{set_response_error, set_server_response};
 pub use response::{InternetGetLastResponseInfoA, InternetGetLastResponseInfoW};
 // @exports InternetGetLastResponseInfoA InternetGetLastResponseInfoW
+
+mod security;
+pub use security::{
+    CreateMD5SSOHash, InternetAlgIdToStringA, InternetAlgIdToStringW, InternetErrorDlg,
+    InternetFortezzaCommand, InternetGetSecurityInfoByURLA,
+    InternetGetSecurityInfoByURLA as InternetGetSecurityInfoByURL, InternetGetSecurityInfoByURLW,
+    InternetQueryFortezzaStatus, InternetSecurityProtocolToStringA, InternetSecurityProtocolToStringW,
+    InternetShowSecurityInfoByURLA, InternetShowSecurityInfoByURLA as InternetShowSecurityInfoByURL,
+    InternetShowSecurityInfoByURLW, ParseX509EncodedCertificateForListBoxEntry, ShowClientAuthCerts,
+    ShowSecurityInfo, ShowX509EncodedCertificate,
+};
+// @exports CreateMD5SSOHash InternetAlgIdToStringA InternetAlgIdToStringW InternetErrorDlg
+// @exports InternetFortezzaCommand InternetGetSecurityInfoByURL InternetGetSecurityInfoByURLA
+// @exports InternetGetSecurityInfoByURLW InternetQueryFortezzaStatus InternetSecurityProtocolToStringA
+// @exports InternetSecurityProtocolToStringW InternetShowSecurityInfoByURL InternetShowSecurityInfoByURLA
+// @exports InternetShowSecurityInfoByURLW ParseX509EncodedCertificateForListBoxEntry ShowClientAuthCerts
+// @exports ShowSecurityInfo ShowX509EncodedCertificate
 
 mod zones;
 pub use zones::{
@@ -117,8 +210,10 @@ pub use zones::{
 
 pub use super::winhttp::upload::{
     HttpEndRequestA, HttpEndRequestW, HttpSendRequestExA, HttpSendRequestExW,
+    InternetWriteFileExA, InternetWriteFileExW,
 };
 // @exports HttpEndRequestA HttpEndRequestW HttpSendRequestExA HttpSendRequestExW
+// @exports InternetWriteFileExA InternetWriteFileExW
 
 pub use super::winhttp::{
     HttpAddRequestHeadersA, HttpAddRequestHeadersW, HttpOpenRequestA, HttpOpenRequestW,
@@ -243,7 +338,7 @@ fn response_failure(code: u32) -> BOOL {
     FALSE
 }
 
-unsafe fn guest_text(ptr: *const u8, wide: bool) -> Result<String, u32> {
+pub(super) unsafe fn guest_text(ptr: *const u8, wide: bool) -> Result<String, u32> {
     if ptr.is_null() {
         return Err(err::ERROR_INVALID_PARAMETER);
     }
@@ -926,21 +1021,69 @@ mod tests {
 
     #[test]
     fn private_wininet_slots_are_callable_only_by_ordinal() {
+        let ras: unsafe extern "win64" fn() -> BOOL = connect::do_connectoids_exist;
         let disk: unsafe extern "win64" fn(LPCSTR, *mut u32, *mut u64, *mut u64) -> BOOL =
             cache_files::get_disk_info_a;
+        let visit: unsafe extern "win64" fn(
+            LPCSTR, u32, u32, i64, *mut std::ffi::c_void, *mut u32, *mut std::ffi::c_void,
+            usize, *mut std::ffi::c_void,
+        ) -> BOOL = cache::perform_cache_operation;
+        let profiles: unsafe extern "win64" fn() -> BOOL = connect::profiles_enabled;
+        let dav_a: unsafe extern "win64" fn(
+            LPCSTR, LPCSTR, *mut BOOL, crate::types::HWND, *mut std::ffi::c_void,
+        ) -> BOOL = crate::misc::winhttp::check_dav_a;
+        let dav_w: unsafe extern "win64" fn(
+            LPCWSTR, LPCWSTR, *mut BOOL, crate::types::HWND, *mut std::ffi::c_void,
+        ) -> BOOL = crate::misc::winhttp::check_dav_w;
         let domain: unsafe extern "win64" fn(LPCWSTR, LPCWSTR) -> BOOL =
             cookies::is_domain_legal_cookie_domain_w;
+        let ansi_domain: unsafe extern "win64" fn(LPCSTR, LPCSTR) -> BOOL =
+            cookies::is_domain_legal_cookie_domain_a;
         for (slot, key, name, target) in [
+            (101, "#101", "DoConnectoidsExist", ras as *const ()),
             (102, "#102", "GetDiskInfoA", disk as *const ()),
+            (103, "#103", "PerformOperationOverUrlCacheA", visit as *const ()),
+            (104, "#104", "HttpCheckDavComplianceA", dav_a as *const ()),
+            (105, "#105", "HttpCheckDavComplianceW", dav_w as *const ()),
+            (112, "#112", "IsProfilesEnabled", profiles as *const ()),
+            (116, "#116", "IsDomainLegalCookieDomainA", ansi_domain as *const ()),
             (117, "#117", "IsDomainLegalCookieDomainW", domain as *const ()),
         ] {
-            assert_eq!(crate::lookup_ordinal("wininet.dll", slot), Some(target));
+            assert_eq!(crate::lookup_ordinal("wininet.dll", slot), Some(target), "{key}");
             assert_eq!(crate::lookup("wininet.dll", name), None);
             assert_eq!(crate::lookup("wininet.dll", key), None);
             assert_ne!(crate::lookup_ordinal("winhttp.dll", slot), Some(target));
         }
-        assert_eq!(crate::lookup_ordinal("wininet.dll", 116), None);
-        assert_eq!(crate::lookup("wininet.dll", "IsDomainLegalCookieDomainA"), None);
+        assert_eq!(crate::lookup("wininet.dll", "IsDomainlegalCookieDomainA"), None);
+        unsafe {
+            let profiles: unsafe extern "win64" fn() -> BOOL =
+                std::mem::transmute(crate::lookup_ordinal("wininet.dll", 112).unwrap());
+            let (mut kind, previous) = (0, crate::teb::last_error());
+            let expected = crate::misc::userenv::GetProfileType(&mut kind);
+            crate::teb::set_last_error(0x1511);
+            let actual = (profiles(), crate::teb::last_error());
+            crate::teb::set_last_error(previous);
+            assert_eq!(actual, (expected, 0x1511));
+            let configured: unsafe extern "win64" fn() -> BOOL =
+                std::mem::transmute(crate::lookup_ordinal("wininet.dll", 101).unwrap());
+            assert_eq!(configured(), FALSE);
+            use crate::misc::rasapi32::{RasDeleteEntryW, RasSetEntryPropertiesW};
+            let entry = strings::to_wide_z("WinInetConnectoidProbe");
+            let empty = std::ptr::null();
+            assert_eq!(RasSetEntryPropertiesW(empty, entry.as_ptr(), empty.cast(), 0, empty.cast(), 0), 0);
+            let previous = crate::teb::last_error();
+            crate::teb::set_last_error(0x1fe4);
+            let answer = configured();
+            let error = crate::teb::last_error();
+            crate::teb::set_last_error(previous);
+            assert_eq!(RasDeleteEntryW(empty, entry.as_ptr()), 0);
+            assert_eq!((answer, error), (TRUE, 0x1fe4));
+            assert_eq!(configured(), FALSE);
+            let ansi_domain: unsafe extern "win64" fn(LPCSTR, LPCSTR) -> BOOL =
+                std::mem::transmute(crate::lookup_ordinal("wininet.dll", 116).unwrap());
+            assert_eq!(ansi_domain(b"example.org\0".as_ptr(), b"site.example.org\0".as_ptr()), TRUE);
+            assert_eq!(ansi_domain(b"example.org\0".as_ptr(), b"notexample.org\0".as_ptr()), FALSE);
+        }
     }
 
     #[test]

@@ -178,6 +178,36 @@ impl Key {
     }
 }
 
+// ISurrogate::LoadDllServer is only appropriate for an explicitly registered
+// DllSurrogate. Accept an empty REG_SZ (the default surrogate), but never
+// pass an arbitrary registry string to the activation or library loader.
+pub(in crate::misc) unsafe fn has_dll_surrogate(class: &Guid) -> bool {
+    let saved = crate::teb::last_error();
+    let result = (|| -> Hr<bool> {
+        let key = Key::class(class, KEY_READ)?;
+        let mut appid = key.text_value(to_wide_z("AppID").as_ptr())?;
+        if appid.len() != 38 || appid[0] != b'{' as u16 || appid[37] != b'}' as u16 {
+            return Ok(false);
+        }
+        appid.push(0);
+        let mut id = Guid::ZERO;
+        if CLSIDFromString(appid.as_ptr(), (&mut id as *mut Guid).cast()) != S_OK {
+            return Ok(false);
+        }
+        let app = Key::open(
+            HKCR,
+            &format!("AppID\\{}", class_name(&id)?),
+            KEY_READ,
+            REGDB_E_KEYMISSING,
+        )?;
+        let mut bytes = 0;
+        let kind = app.query(to_wide_z("DllSurrogate").as_ptr(), null_mut(), &mut bytes)?;
+        Ok(matches!(kind, REG_SZ | REG_EXPAND_SZ) && bytes % 2 == 0)
+    })();
+    crate::teb::set_last_error(saved);
+    result.unwrap_or(false)
+}
+
 // wcstol/wcstoul in base 10 accept an initial sign and stop at the first
 // nondigit. A DWORD is 32 bits on Win64, as is the signed verb identifier.
 fn decimal(mut text: &[u16], signed: bool) -> u32 {

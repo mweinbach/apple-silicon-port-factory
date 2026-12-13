@@ -62,7 +62,7 @@ pub(super) fn broadcast_windows(msg: u32) -> Vec<usize> {
 
 // The runtime's ANSI strings are UTF-8. Preserve high-word item/menu
 // metadata, and account for the reversed byte pair in WM_IME_CHAR.
-fn ansi_wparam(msg: u32, wp: WPARAM) -> WPARAM {
+pub(super) fn ansi_wparam(msg: u32, wp: WPARAM) -> WPARAM {
     if !matches!(
         msg,
         wm::CHAR

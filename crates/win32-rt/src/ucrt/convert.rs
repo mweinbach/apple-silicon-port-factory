@@ -1597,20 +1597,16 @@ pub unsafe extern "win64" fn bsearch_s(
     binary_search(key, base, n, width, compare, Some(ctx), invalid_parameter)
 }
 
-thread_local! {
-    static RAND_NEXT: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
-}
-
 /// MSVC's LCG: per-thread state, 15-bit output.
 pub unsafe extern "win64" fn rand() -> i32 {
-    RAND_NEXT.with(|s| {
-        let n = s.get().wrapping_mul(214013).wrapping_add(2531011);
-        s.set(n);
+    crate::msvcrt::ptd::PTD.with(|ptd| {
+        let n = ptd.seed.get().wrapping_mul(214013).wrapping_add(2531011);
+        ptd.seed.set(n);
         ((n >> 16) & 0x7FFF) as i32
     })
 }
 pub unsafe extern "win64" fn srand(seed: u32) {
-    RAND_NEXT.with(|s| s.set(seed));
+    crate::msvcrt::ptd::PTD.with(|ptd| ptd.seed.set(seed));
 }
 pub(crate) unsafe fn rand_s_with(out: *mut u32, invalid: fn(&str)) -> i32 {
     if out.is_null() {
@@ -1851,7 +1847,7 @@ mod tests {
                 std::mem::transmute(crate::lookup("ucrtbase.dll", "rand_s").unwrap());
             let mut storage = [0xabu8; 6];
             let out = storage.as_mut_ptr().add(1).cast::<u32>();
-            let seed = RAND_NEXT.get();
+            let seed = crate::msvcrt::ptd::PTD.with(|ptd| ptd.seed.get());
             let saved = errno::get();
             assert_eq!(random(out), 0);
             assert_eq!((storage[0], storage[5]), (0xab, 0xab));
@@ -1861,7 +1857,7 @@ mod tests {
             assert_eq!(rc, 0);
             assert_eq!(out.read_unaligned(), 0x5932_0dd7);
             assert_eq!((storage[0], storage[5]), (0xab, 0xab));
-            assert_eq!((RAND_NEXT.get(), errno::get()), (seed, saved));
+            assert_eq!((crate::msvcrt::ptd::PTD.with(|ptd| ptd.seed.get()), errno::get()), (seed, saved));
         }
     }
 

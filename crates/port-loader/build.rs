@@ -4,8 +4,16 @@
 //!
 //! Also embed `Info.plist` (`__TEXT,__info_plist`) so the unbundled binary
 //! has a bundle identity for AppKit (Retina, Game Mode category, app name).
+#[path = "src/builtin_image/apple_link.rs"]
+mod apple_link;
+
 fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
+    if matches!(target.as_str(), "aarch64-apple-darwin" | "aarch64-apple-ios" | "aarch64-apple-ios-sim") {
+        // Include the library test executable as well as the runners. A
+        // separately linked static host uses the same list in port-factory.
+        println!("cargo:rustc-link-arg=-Wl,{}", apple_link::FLAGS.join(","));
+    }
     if target == "x86_64-apple-darwin" {
         println!("cargo:rustc-link-arg-bins=-Wl,-pagezero_size,0x10000");
         // The Intel CoreMedia overlay is linked as @rpath/libswiftCoreMedia.
@@ -18,4 +26,5 @@ fn main() {
         println!("cargo:rerun-if-changed={}", plist.display());
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/builtin_image/apple_link.rs");
 }

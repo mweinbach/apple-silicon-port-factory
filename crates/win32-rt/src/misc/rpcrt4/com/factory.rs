@@ -711,6 +711,22 @@ impl Drop for Proxy {
     }
 }
 
+/// Snapshot the lifetime and connected state of an in-process proxy.
+/// Accept either its IRpcProxyBuffer or its published interface. Never
+/// inspect unrelated objects and never call guest code under either lock.
+pub(crate) unsafe fn registered_proxy_connected(iface: usize) -> Option<bool> {
+    let live = defer_lock(&PROXIES);
+    let owner = live
+        .get(&iface)
+        .or_else(|| live.get(&iface.checked_sub(8)?))?;
+    let Ok(published) = owner.validate() else {
+        return Some(false);
+    };
+    let _pending = defer_lock(&super::PENDING);
+    let channel = owner.channel.load(std::sync::atomic::Ordering::Acquire);
+    Some(channel != 0 && read::<usize>(published, PROXY_CHANNEL) == Ok(channel))
+}
+
 pub(super) unsafe fn proxy_owner(address: usize) -> Result<Arc<Proxy>> {
     let owner = defer_lock(&PROXIES).get(&address).cloned().ok_or(BAD)?;
     owner.validate()?;
@@ -973,7 +989,11 @@ mod tests {
                     assert_eq!(result, iface);
                     assert_eq!(rpc::IUnknown_Release_Proxy(result), 2);
                 }
+                assert_eq!(rpc::registered_proxy_connected(iface as usize), Some(false));
                 assert_eq!(control_connect(buffer, channel.as_mut_ptr().cast()), S_OK);
+                assert_eq!(rpc::registered_proxy_connected(iface as usize), Some(true));
+                assert_eq!(rpc::registered_proxy_connected(buffer as usize), Some(true));
+                assert_eq!(rpc::registered_proxy_connected(channel.as_ptr() as usize), None);
                 assert_eq!(channel[1], 2);
                 assert_eq!(
                     super::super::proxy_channel(iface as usize),
@@ -983,6 +1003,7 @@ mod tests {
                 drop_reference(channel.as_mut_ptr() as usize);
                 assert_eq!(rpc::IUnknown_Release_Proxy(iface), if aggregated { 4 } else { 1 });
                 assert_eq!(control_release(buffer), 0);
+                assert_eq!(rpc::registered_proxy_connected(iface as usize), None);
                 assert_eq!((outer[1], channel[1]), (4, 1));
             }
             assert_eq!(factory_release(factory), 0);
@@ -1246,7 +1267,11 @@ mod tests {
             assert_eq!((channel[1], channel[5]), (2, 2));
 
             let bad = rpc::NdrProxyErrorHandler(BAD as u32) as isize;
+            let args = [iface as u64, 101, 0, 0, 0, 0, 0, 0];
+            assert_eq!(rpc::registered_stubless_call(32, args), bad);
+            assert_eq!(rpc::registered_stubless_call(3, [0; 8]), bad);
             offsets.swap(3, 4);
+            assert_eq!(rpc::registered_stubless_call(3, args), bad);
             assert_eq!(call(third, 101), bad);
             offsets.swap(3, 4);
             formats[0][16] = 8; // valid descriptor, changed type
@@ -1323,6 +1348,7 @@ mod tests {
             assert_eq!(proxy_iid(iface as usize), Ok(iid as usize));
             let mut replacement = [table.as_ptr() as usize, 1, 0, 0, 0];
             set(proxy as usize, 72, replacement.as_mut_ptr() as usize);
+            assert_eq!(rpc::registered_proxy_connected(iface as usize), Some(false));
             assert_eq!(super::super::proxy_channel(iface as usize), Err(BAD));
             set(proxy as usize, 32, channel.as_mut_ptr() as usize);
             set(proxy as usize, 64, 0usize);

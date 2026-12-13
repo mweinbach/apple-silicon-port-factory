@@ -6,7 +6,15 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "TransparentBlt", ptr: crate::Ptr(crate::bridge_entry!(TransparentBlt)) },
     crate::Export { name: "AlphaBlend", ptr: crate::Ptr(crate::bridge_entry!(AlphaBlend)) },
 ];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[(1, "vSetDdrawflag")];
+
+// Wine 12 dlls/msimg32/msimg32_main.c (Uwe Bonnes, LGPL-2.1-or-later).
+// This obsolete DirectDraw driver notification is void, with an observable
+// last error. MSIMG32 has no DirectDraw display driver to notify.
+pub unsafe extern "win64" fn vSetDdrawflag() {
+    log::warn!("msimg32!vSetDdrawflag: no DirectDraw display driver");
+    crate::teb::set_last_error(crate::types::err::ERROR_CALL_NOT_IMPLEMENTED);
+}
 
 pub unsafe extern "win64" fn GradientFill(
     hdc: usize, vertices: *const u8, vertex_count: u32,
@@ -61,6 +69,16 @@ mod tests {
         SetPixel,
     };
     use crate::types::{FALSE, TRUE};
+
+    #[test]
+    fn direct_draw_notification_preserves_its_void_abi_and_sets_last_error() {
+        let address = crate::lookup("msimg32.dll", "vSetDdrawflag");
+        assert!(address.is_some());
+        assert_eq!(crate::lookup_ordinal("msimg32.dll", 1), address);
+        crate::teb::set_last_error(42);
+        unsafe { vSetDdrawflag() };
+        assert_eq!(crate::teb::last_error(), crate::types::err::ERROR_CALL_NOT_IMPLEMENTED);
+    }
 
     fn make_bmi32(w: i32, h: i32) -> [u8; 40] {
         let mut bmi = [0u8; 40];

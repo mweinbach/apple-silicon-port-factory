@@ -24,6 +24,7 @@ const STGM_READ: u32 = 0;
 const STGM_WRITE: u32 = 1;
 const STGM_READWRITE: u32 = 2;
 const STGM_SHARE_DENY_NONE: u32 = 0x40;
+const STGM_CREATE: u32 = 0x1000;
 const STG_E_INVALIDFLAG: HRESULT = 0x8003_00ffu32 as _;
 const STG_E_ACCESSDENIED: HRESULT = 0x8003_0005u32 as _;
 const DISP_E_BADVARTYPE: HRESULT = 0x8002_0008u32 as _;
@@ -84,28 +85,24 @@ pub(super) unsafe extern "win64" fn SHCreatePropertyBagOnRegKey(
     }
     // A direct bag operates on the live virtual registry. It cannot
     // provide COM storage transactions or exclusive access to a key.
-    let mode = mode & !STGM_SHARE_DENY_NONE;
-    let mut key = null_mut();
-    let rc = match mode {
-        STGM_READ => reg::RegOpenKeyExW(root, sub, 0, 1, &mut key),
-        STGM_WRITE | STGM_READWRITE => {
-            let rights = if mode == STGM_WRITE { 2 } else { 3 }; // KEY_SET_VALUE, KEY_QUERY_VALUE
-            reg::RegCreateKeyExW(
-                root,
-                sub,
-                0,
-                null_mut(),
-                0,
-                rights,
-                null_mut(),
-                &mut key,
-                null_mut(),
-            )
-        }
+    let create = mode & STGM_CREATE != 0;
+    let mode = mode & !(STGM_SHARE_DENY_NONE | STGM_CREATE);
+    let rights = match mode {
+        STGM_READ => 1,  // KEY_QUERY_VALUE
+        STGM_WRITE => 2, // KEY_SET_VALUE
+        STGM_READWRITE => 3,
         _ => {
             log::warn!("SHCreatePropertyBagOnRegKey: unsupported storage mode {mode:#x}");
             return STG_E_INVALIDFLAG;
         }
+    };
+    let mut key = null_mut();
+    let rc = if !create && (mode == STGM_READ || sub.is_null()) {
+        reg::RegOpenKeyExW(root, sub, 0, rights, &mut key)
+    } else {
+        // A bag has no lifetime option. A newly created subkey must
+        // inherit its parent's volatility, including for nested paths.
+        reg::registry_create_inheriting(root, sub, rights, &mut key)
     };
     if rc != err::ERROR_SUCCESS {
         return registry_status(rc);

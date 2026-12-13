@@ -39,6 +39,22 @@ pub(super) unsafe extern "win64" fn from_numa_node(out: *mut Location, node: u16
     write(out, NUMA_NODE, node.into())
 }
 
+// VC11/12 check the guest NUMA topology during construction, before the
+// hidden output object is touched. Later runtimes can defer availability.
+pub(in crate::misc) unsafe extern "win64" fn legacy_from_numa_node(
+    out: *mut c_void,
+    node: u16,
+) -> *mut c_void {
+    use crate::ucrt::cxx::{throw_concurrency_failure, ConcurrencyFailure};
+    let mut highest = 0;
+    if crate::kernel32::sysinfo::GetNumaHighestNodeNumber(&mut highest) == 0
+        || u32::from(node) > highest
+    {
+        throw_concurrency_failure(ConcurrencyFailure::InvalidOperation, None);
+    }
+    from_numa_node(out.cast(), node).cast()
+}
+
 pub(super) unsafe extern "win64" fn current_node(out: *mut Location) -> *mut Location {
     // The guest exposes one processor group and one scheduling domain.
     write(out, SCHEDULING_NODE, 0)
@@ -126,6 +142,26 @@ mod tests {
             assert!(available(out.cast()));
             assert_eq!((bytes[0], bytes[25]), (0xa5, 0xa5));
             assert!(current(std::ptr::null_mut()).is_null());
+        }
+    }
+
+    #[test]
+    fn legacy_locations_are_limited_to_vc11_and_newer() {
+        let name = "?from_numa_node@location@Concurrency@@SA?AV12@G@Z";
+        assert!(crate::lookup("msvcr100.dll", name).is_none());
+        for dll in ["msvcr110.dll", "msvcr120.dll"] {
+            let address = crate::lookup(dll, name).unwrap();
+            assert_ne!(address, crate::lookup("concrt140.dll", name).unwrap());
+            unsafe {
+                let ctor: unsafe extern "win64" fn(*mut Location, u16) -> *mut Location =
+                    std::mem::transmute(address);
+                let mut bytes = [0x5du8; 26];
+                let out = bytes.as_mut_ptr().add(1).cast::<Location>();
+                assert_eq!(ctor(out, 0), out);
+                let value = out.read_unaligned();
+                assert_eq!((value.kind, value.id), (NUMA_NODE, 0));
+                assert_eq!((bytes[0], bytes[25]), (0x5d, 0x5d));
+            }
         }
     }
 

@@ -65,6 +65,7 @@ struct Endpoint {
     requested: Option<Name>,
     topic: Name,
     context: Context,
+    identity: Result<crate::advapi32::DdeIdentity, u32>,
     status: u32,
     user: usize,
     list: usize,
@@ -293,6 +294,7 @@ struct Query {
     service: Option<Name>,
     topic: Option<Name>,
     context: Context,
+    identity: Result<crate::advapi32::DdeIdentity, u32>,
 }
 
 impl Query {
@@ -334,6 +336,7 @@ impl Query {
             service: retain(service)?,
             topic: retain(topic)?,
             context,
+            identity: crate::user32::dde::quality::from_context(context),
         })
     }
 
@@ -463,6 +466,7 @@ impl Query {
                 requested: self.service.clone(),
                 topic: topic.clone(),
                 context: self.context,
+                identity: self.identity.clone(),
                 status,
                 user: 0,
                 list: 0,
@@ -613,6 +617,21 @@ fn disconnect(h: usize) -> BOOL {
         s.hub.remove(e.partner);
     }
     TRUE
+}
+
+pub unsafe extern "win64" fn DdeImpersonateClient(h: usize) -> BOOL {
+    let identity = {
+        let mut s = store();
+        let Some(e) = s.endpoint(h) else { return FALSE };
+        if e.client() || !e.connected() || !s.hub.endpoints.get(&e.partner)
+            .is_some_and(|client| client.connected() && client.client() && client.partner == h)
+        {
+            s.fail(e.owner, DMLERR_INVALIDPARAMETER);
+            return FALSE;
+        }
+        e.identity
+    };
+    crate::user32::dde::quality::apply(identity)
 }
 
 pub unsafe extern "win64" fn DdeDisconnect(h: usize) -> BOOL {

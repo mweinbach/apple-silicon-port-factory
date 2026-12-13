@@ -10,6 +10,11 @@ use super::errno::{self, EDOM, ERANGE};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::LazyLock;
 
+// The UCRT spellings take the same in-place array of 16-bit words
+// as the legacy STL _Dnorm and _FDnorm (MSVC xmath.h).
+// @exports _dnorm _fdnorm
+pub(crate) use crate::misc::msvcp140::{ucrt_dnorm as _dnorm, ucrt_fdnorm as _fdnorm};
+
 /// Host libm (names re-bound so they don't clash with our exports).
 mod m {
     extern "C" {
@@ -1429,6 +1434,25 @@ pub use self::{
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normalize_subnormal_word_arrays_and_keep_the_sign() {
+        unsafe {
+            let mut raw = [0xa5u8; 10];
+            let p = raw.as_mut_ptr().add(1);
+            p.cast::<u64>().write_unaligned((1u64 << 63) | 3);
+            assert_eq!(super::_dnorm(p.cast()), -50);
+            assert_eq!(p.cast::<u64>().read_unaligned(), (1u64 << 63) | (1 << 51));
+            assert_eq!((raw[0], raw[9]), (0xa5, 0xa5));
+            raw.fill(0xa5);
+            p.cast::<u32>().write_unaligned(1);
+            assert_eq!(super::_fdnorm(p.cast()), -22);
+            assert_eq!(p.cast::<u32>().read_unaligned(), 0);
+            assert_eq!((raw[0], &raw[5..]), (0xa5, &[0xa5; 5][..]));
+            assert_eq!(crate::lookup("ucrtbase.dll", "_o__dnorm"), Some(super::_dnorm as *const ()));
+            assert!(crate::lookup("ucrtbase.dll", "_o__fdnorm").is_none());
+        }
+    }
+
     use super::*;
     use crate::ucrt::runtime as rt;
 

@@ -126,6 +126,7 @@ pub(super) unsafe fn read(
     }
     Ok(ShareRecord {
         guest_created: true,
+        persistent: share_type & STYPE_TEMPORARY == 0,
         netname,
         share_type,
         remark,

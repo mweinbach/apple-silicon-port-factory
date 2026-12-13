@@ -115,6 +115,7 @@ pub(super) const SECPKG_ATTR_ISSUER_LIST_EX: u32 = 0x59;
 pub(super) const SECPKG_ATTR_CONNECTION_INFO: u32 = 0x5A;
 pub(super) const SECPKG_ATTR_EAP_KEY_BLOCK: u32 = 0x5B;
 pub(super) const SECPKG_ATTR_SESSION_INFO: u32 = 0x5D;
+pub(super) const SECPKG_ATTR_APP_DATA: u32 = 0x5E;
 pub(super) const SECPKG_ATTR_REMOTE_CERTIFICATES: u32 = 0x5F;
 pub(super) const SECPKG_ATTR_CIPHER_INFO: u32 = 0x64;
 pub(super) const SECPKG_ATTR_REMOTE_CERT_CHAIN: u32 = 0x67;
@@ -419,12 +420,13 @@ struct SchannelContext {
     server_hello_parsed: bool,
     tls_server_random: Option<[u8; 32]>,
     tls12_session_id: Vec<u8>,
+    session_app_data: Vec<u8>,
 }
 
 static CRED_TABLE: HandleTable<SchannelCred> = HandleTable::new(1, 2);
 static CTXT_TABLE: HandleTable<SchannelContext> = HandleTable::new(2, 2);
 
-fn is_schannel_package(name: &str) -> bool {
+pub(super) fn is_schannel_package(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -445,6 +447,31 @@ unsafe fn read_handle(p: *const SecHandle, expected_magic: usize) -> Option<usiz
     } else {
         None
     }
+}
+
+pub(super) unsafe fn valid_handle(handle: *const c_void, credential: bool) -> bool {
+    if handle.is_null()
+        || crate::kernel32::memory::inaccessible(handle as usize, std::mem::size_of::<SecHandle>(), false).is_some()
+    {
+        return false;
+    }
+    if credential {
+        read_handle(handle.cast(), MAGIC_CRED).is_some_and(|id| CRED_TABLE.contains(id))
+    } else {
+        read_handle(handle.cast(), MAGIC_CTXT).is_some_and(|id| CTXT_TABLE.contains(id))
+    }
+}
+
+pub(super) unsafe fn set_principal(handle: *const c_void, principal: String) -> i32 {
+    read_handle(handle.cast(), MAGIC_CRED)
+        .and_then(|id| CRED_TABLE.with_mut(id, |cred| cred.principal = principal))
+        .map_or(SEC_E_INVALID_HANDLE, |()| SEC_E_OK)
+}
+
+pub(super) unsafe fn set_app_data(handle: *const c_void, data: Vec<u8>) -> i32 {
+    read_handle(handle.cast(), MAGIC_CTXT)
+        .and_then(|id| CTXT_TABLE.with_mut(id, |ctx| ctx.session_app_data = data))
+        .map_or(SEC_E_INVALID_HANDLE, |()| SEC_E_OK)
 }
 
 unsafe fn write_handle(p: *mut SecHandle, magic: usize, id: usize) {
@@ -1716,6 +1743,7 @@ pub(super) unsafe fn initialize_security_context_impl(
             server_hello_parsed: false,
             tls_server_random: None,
             tls12_session_id: Vec::new(),
+            session_app_data: Vec::new(),
         };
         capture_client_hello_random(&mut new_ctx, &client_hello);
         let ctx_id = CTXT_TABLE.insert(new_ctx);
@@ -2032,6 +2060,7 @@ pub(super) unsafe fn accept_security_context_impl(
             server_hello_parsed: false,
             tls_server_random: None,
             tls12_session_id: Vec::new(),
+            session_app_data: Vec::new(),
         });
         (id, true)
     } else {
@@ -3359,6 +3388,26 @@ pub(super) unsafe fn query_context_attributes_impl(
                 unsafe {
                     std::ptr::write_unaligned(p_buffer as *mut SecPkgContextEapKeyBlock, kb);
                 }
+                SEC_E_OK
+            }
+            SECPKG_ATTR_APP_DATA => {
+                // SecPkgContext_SessionAppData returns a new FreeContextBuffer
+                // allocation so callers never borrow a mutable context field.
+                let len = ctx.session_app_data.len();
+                let data = if len == 0 {
+                    std::ptr::null_mut()
+                } else {
+                    let ptr = crate::heap::alloc(len, false).cast::<u8>();
+                    if ptr.is_null() {
+                        return SEC_E_INSUFFICIENT_MEMORY;
+                    }
+                    std::ptr::copy_nonoverlapping(ctx.session_app_data.as_ptr(), ptr, len);
+                    ptr
+                };
+                let out = p_buffer.cast::<u8>();
+                out.cast::<u32>().write_unaligned(0);
+                out.add(4).cast::<u32>().write_unaligned(len as u32);
+                out.add(8).cast::<*mut u8>().write_unaligned(data);
                 SEC_E_OK
             }
             SECPKG_ATTR_SESSION_INFO => {

@@ -147,6 +147,123 @@ pub unsafe extern "win64" fn RtlAppendStringToString(
     append_ansi(dst, s.buf, s.len)
 }
 
+pub unsafe extern "win64" fn RtlCopyUnicodeString(
+    dst: *mut UNICODE_STRING,
+    src: *const UNICODE_STRING,
+) {
+    if dst.is_null() {
+        return;
+    }
+    if src.is_null() {
+        dst.cast::<u16>().write_unaligned(0);
+        return;
+    }
+    let max = ptr::addr_of!((*dst).max).read_unaligned();
+    let s = src.read_unaligned();
+    let n = s.len.min(max);
+    if n > 0 || max >= 2 {
+        let buf = ptr::addr_of!((*dst).buf).read_unaligned();
+        if buf.is_null() || (n > 0 && s.buf.is_null()) {
+            return;
+        }
+        if n > 0 {
+            ptr::copy(s.buf.cast::<u8>(), buf.cast::<u8>(), n as usize);
+        }
+        if max - n >= 2 {
+            buf.cast::<u8>()
+                .add(n as usize)
+                .cast::<u16>()
+                .write_unaligned(0);
+        }
+    }
+    dst.cast::<u16>().write_unaligned(n);
+}
+
+pub unsafe extern "win64" fn RtlAppendUnicodeToString(
+    dst: *mut UNICODE_STRING,
+    src: *const u16,
+) -> NTSTATUS {
+    if src.is_null() {
+        return STATUS_SUCCESS;
+    }
+    if dst.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let d = dst.read_unaligned();
+    let Some(remaining) = d.max.checked_sub(d.len) else {
+        return STATUS_BUFFER_TOO_SMALL;
+    };
+    let Some(units) = z_len(src, remaining as usize / 2) else {
+        return STATUS_BUFFER_TOO_SMALL;
+    };
+    // Even an empty, non-null append supplies a terminator if it fits.
+    if units == 0 {
+        if remaining >= 2 {
+            if d.buf.is_null() || d.len & 1 != 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            d.buf.add(d.len as usize / 2).write_unaligned(0);
+        }
+        return STATUS_SUCCESS;
+    }
+    let value = UNICODE_STRING {
+        len: units * 2,
+        max: units * 2,
+        buf: src.cast_mut(),
+    };
+    RtlAppendUnicodeStringToString(dst, &value)
+}
+
+pub unsafe extern "win64" fn RtlFindCharInUnicodeString(
+    flags: u32,
+    text: *const UNICODE_STRING,
+    set: *const UNICODE_STRING,
+    pos: *mut u16,
+) -> NTSTATUS {
+    const STATUS_NOT_FOUND: NTSTATUS = 0xc000_0225u32 as i32;
+    if flags > 3 {
+        return STATUS_NOT_FOUND;
+    }
+    if text.is_null() || set.is_null() || pos.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let text = text.read_unaligned();
+    let set = set.read_unaligned();
+    let n = usize::from(text.len / 2);
+    let m = usize::from(set.len / 2);
+    if (n > 0 && text.buf.is_null()) || (m > 0 && set.buf.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let reverse = flags & 1 != 0;
+    let invert = flags & 2 != 0;
+    // A set of UTF-16 code units can contain embedded zeroes. Avoid a
+    // quadratic scan for long character classes.
+    let large = (m > 16).then(|| {
+        let mut bits = vec![0u64; 1024];
+        for i in 0..m {
+            let c = set.buf.add(i).read_unaligned() as usize;
+            bits[c / 64] |= 1u64 << (c % 64);
+        }
+        bits
+    });
+    for i in 0..n {
+        let index = if reverse { n - 1 - i } else { i };
+        let c = text.buf.add(index).read_unaligned();
+        let present = match &large {
+            Some(bits) => bits[c as usize / 64] & (1u64 << (c % 64)) != 0,
+            None => (0..m).any(|j| set.buf.add(j).read_unaligned() == c),
+        };
+        if present != invert {
+            // Forward matches return the byte position just after the
+            // match, reverse matches the position of the match itself.
+            pos.write_unaligned(((index + usize::from(!reverse)) * 2) as u16);
+            return STATUS_SUCCESS;
+        }
+    }
+    pos.write_unaligned(0);
+    STATUS_NOT_FOUND
+}
+
 pub unsafe extern "win64" fn RtlAppendUnicodeStringToString(
     dst: *mut UNICODE_STRING,
     src: *const UNICODE_STRING,
@@ -442,6 +559,9 @@ pub unsafe extern "win64" fn RtlUpcaseUnicodeChar(c: u16) -> u16 {
 }
 
 pub unsafe extern "win64" fn RtlDowncaseUnicodeChar(c: u16) -> u16 {
+    if let Some(mapped) = super::language::case_unit(c, false) {
+        return mapped;
+    }
     char::from_u32(c as u32)
         .and_then(|c| {
             let mut mapped = c.to_lowercase();
@@ -620,6 +740,67 @@ mod tests {
     }
 
     #[test]
+    fn counted_find_copy_append_preserve_offsets_and_odd_trailing_bytes() {
+        unsafe {
+            let mut raw = [0xccu8; 11];
+            let buf = raw.as_mut_ptr().add(1).cast::<u16>();
+            let mut dst = UNICODE_STRING {
+                len: 0,
+                max: 9,
+                buf,
+            };
+            let value = [65u16, 0, 66, 65];
+            let src = UNICODE_STRING {
+                len: 8,
+                max: 8,
+                buf: value.as_ptr().cast_mut(),
+            };
+            let set = UNICODE_STRING {
+                len: 2,
+                max: 2,
+                buf: value.as_ptr().cast_mut(),
+            };
+            RtlCopyUnicodeString(&mut dst, &src);
+            assert_eq!(dst.len, 8);
+            assert_eq!(&raw[9..], &[0xcc, 0xcc]);
+            let mut pos = 0xaaaau16;
+            for (flag, offset) in [(0, 2), (1, 6), (2, 4), (3, 4)] {
+                assert_eq!(
+                    RtlFindCharInUnicodeString(flag, &dst, &set, &mut pos),
+                    STATUS_SUCCESS
+                );
+                assert_eq!(pos, offset);
+            }
+            assert_eq!(
+                RtlFindCharInUnicodeString(8, &dst, &set, &mut pos) as u32,
+                0xc0000225
+            );
+            assert_eq!(pos, 4);
+            let before = raw;
+            assert_eq!(
+                RtlAppendUnicodeToString(&mut dst, value.as_ptr()),
+                STATUS_BUFFER_TOO_SMALL
+            );
+            assert_eq!(raw, before);
+            RtlCopyUnicodeString(&mut dst, ptr::null());
+            assert_eq!(dst.len, 0);
+            assert_eq!(raw, before);
+            assert_eq!(
+                RtlAppendUnicodeToString(&mut dst, value.as_ptr()),
+                STATUS_SUCCESS
+            );
+            assert_eq!(dst.len, 2);
+            assert_eq!(buf.add(1).read_unaligned(), 0);
+            assert_eq!(
+                RtlFindCharInUnicodeString(2, &dst, &set, &mut pos) as u32,
+                0xc0000225
+            );
+            assert_eq!(pos, 0);
+            assert_eq!(raw[0], 0xcc);
+        }
+    }
+
+    #[test]
     fn hash_counts_nuls_and_folds_one_wchar_at_a_time() {
         unsafe {
             let mut odd = [0x91u8; 6];
@@ -659,7 +840,10 @@ mod tests {
                 1
             );
             let in_place = std::ptr::addr_of_mut!(upper);
-            assert_eq!(RtlDowncaseUnicodeString(in_place, in_place, 0), STATUS_SUCCESS);
+            assert_eq!(
+                RtlDowncaseUnicodeString(in_place, in_place, 0),
+                STATUS_SUCCESS
+            );
             assert_eq!(RtlEqualUnicodeString(&upper, &descriptor(&data), 0), 1);
             RtlFreeUnicodeString(&mut upper);
         }

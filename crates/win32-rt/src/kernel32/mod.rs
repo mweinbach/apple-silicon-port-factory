@@ -7,7 +7,15 @@
 pub mod comm;
 pub mod console;
 pub mod file;
+pub(crate) mod extra_local;
+pub(crate) mod guest;
 pub mod ioring;
+// @exports LoadAppInitDlls
+pub use crate::misc::kernelbase::{
+    LoadAppInitDlls,
+};
+
+pub mod legacy;
 pub mod lz;
 pub mod memory;
 pub mod module;
@@ -16,6 +24,7 @@ pub mod profile;
 pub mod psapi;
 pub mod string;
 pub mod sysinfo;
+pub mod tape;
 pub mod threadpool;
 pub mod threads;
 pub mod time;
@@ -36,6 +45,23 @@ pub use crate::ntdll::{
 // Kernel32 and Advapi32 import the same guest thread-token lookup.
 // @exports OpenThreadToken
 pub use crate::advapi32::OpenThreadToken;
+
+// Wine 12 routes these imports through KernelBase. SHLWAPI already
+// carries the delay-load exception with both original arguments.
+// @exports DelayLoadFailureHook
+pub use crate::misc::shlwapi::DelayLoadFailureHook;
+
+// @exports RtlRaiseException RtlIsEcCode __chkstk
+pub use crate::ntdll::{RtlIsEcCode, RtlRaiseException, __chkstk};
+
+// @exports ResolveDelayLoadedAPI
+pub use crate::ntdll::LdrResolveDelayLoadedAPI as ResolveDelayLoadedAPI;
+
+
+// @exports SetThreadToken
+pub use crate::advapi32::{
+    SetThreadToken,
+};
 
 pub static EXPORTS: &[crate::Export] = include!(concat!(env!("OUT_DIR"), "/kernel32_exports.rs"));
 

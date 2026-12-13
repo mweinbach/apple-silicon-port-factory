@@ -39,9 +39,20 @@ const HEADER: usize = 4;
 // allocation in the host. This is a per-object runtime resource limit.
 const MAX_OBJECT: u32 = 256 * 1024 * 1024;
 
+// DDEML guest initializers only accept a guest address. Internal services
+// are private Rust callbacks and only receive the instance, message, format
+// and two HSZ atoms, never guest payload pointers or raw command buffers.
+type Service = fn(u32, u32, u32, usize, usize) -> usize;
+
+#[derive(Clone, Copy)]
+enum Callback {
+    Guest(usize),
+    Service(Service),
+}
+
 struct Instance {
     tid: u32,
-    callback: usize,
+    callback: Callback,
     hwnd: usize,
     callbacks: u32,
     closing: bool,
@@ -148,14 +159,27 @@ impl Store {
     }
 }
 
+pub(crate) fn initialize_service(handler: Service, flags: u32) -> Result<u32, u32> {
+    let mut id = 0;
+    let error = unsafe { initialize(&mut id, Callback::Service(handler), flags, 0, true) };
+    if error == 0 {
+        Ok(id)
+    } else {
+        Err(error)
+    }
+}
+
 unsafe fn initialize(
     out: *mut u32,
-    callback: usize,
+    callback: Callback,
     flags: u32,
     reserved: u32,
     unicode: bool,
 ) -> u32 {
-    if !guest::valid(out as usize, 4, true) || callback == 0 || reserved != 0 {
+    if !guest::valid(out as usize, 4, true)
+        || matches!(callback, Callback::Guest(0))
+        || reserved != 0
+    {
         return DMLERR_INVALIDPARAMETER;
     }
     // No monitor or foreign-process event stream is advertised.
@@ -179,7 +203,7 @@ unsafe fn initialize(
             return DMLERR_INVALIDPARAMETER;
         };
         if inst.closing
-            || callback != inst.callback
+            || !matches!((callback, inst.callback), (Callback::Guest(a), Callback::Guest(b)) if a == b)
             || unicode != inst.unicode
             || client_only(flags) != client_only(inst.flags)
         {
@@ -226,7 +250,7 @@ pub unsafe extern "win64" fn DdeInitializeA(
     flags: u32,
     reserved: u32,
 ) -> u32 {
-    initialize(id, callback, flags, reserved, false)
+    initialize(id, Callback::Guest(callback), flags, reserved, false)
 }
 
 pub unsafe extern "win64" fn DdeInitializeW(
@@ -235,7 +259,7 @@ pub unsafe extern "win64" fn DdeInitializeW(
     flags: u32,
     reserved: u32,
 ) -> u32 {
-    initialize(id, callback, flags, reserved, true)
+    initialize(id, Callback::Guest(callback), flags, reserved, true)
 }
 
 pub unsafe extern "win64" fn DdeGetLastError(id: u32) -> u32 {

@@ -493,6 +493,7 @@ macro_rules! digit_converters {
     ($plain:ident, $checked:ident, $fixed:expr) => {
         pub(crate) unsafe extern "win64" fn $plain(value: f64, count: i32, point: *mut i32, sign: *mut i32) -> *mut u8 {
             let buffer = CVT_BUFFER.with(|cell| cell.get().cast::<u8>());
+            crate::msvcrt::ptd::PTD.with(|ptd| ptd.cvt.set(buffer));
             if write_digits(buffer, CVTBUFSIZE, value, count, point, sign, $fixed, false) == 0 {
                 buffer
             } else {

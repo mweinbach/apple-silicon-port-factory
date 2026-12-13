@@ -7,6 +7,53 @@ use crate::types::*;
 use crate::va::win64_varargs_thunk;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod api_hook;
+// @exports RegisterUserApiHook UnregisterUserApiHook
+pub use api_hook::{RegisterUserApiHook, UnregisterUserApiHook};
+pub(super) use api_hook::{call_proc as user_api_proc, scroll_draw_target};
+pub(crate) use api_hook::{install_theme_hooks, theme_hooks_active};
+
+mod session;
+// @exports ExitWindowsEx LockWorkStation RegisterLogonProcess RegisterServicesProcess RegisterSystemThread
+// @exports RegisterTasklist SetLogonNotifyWindow SetWindowStationUser UserSignalProc
+pub use session::{
+    ExitWindowsEx, LockWorkStation, RegisterLogonProcess, RegisterServicesProcess, RegisterSystemThread,
+    RegisterTasklist, SetLogonNotifyWindow, SetWindowStationUser, UserSignalProc,
+};
+
+mod jobs;
+// @exports UserHandleGrantAccess
+pub use jobs::UserHandleGrantAccess;
+
+mod legacy;
+// @exports AlignRects CharNextExW CharPrevExW DisableProcessWindowsGhosting GetAppCompatFlags GetAppCompatFlags2
+// @exports IsImmersiveProcess LoadLocalFonts SetDebugErrorLevel SetSysColorsTemp
+pub use legacy::{
+    AlignRects, CharNextExW, CharPrevExW, DisableProcessWindowsGhosting, GetAppCompatFlags,
+    GetAppCompatFlags2, IsImmersiveProcess, LoadLocalFonts, SetDebugErrorLevel, SetSysColorsTemp,
+};
+
+mod wallpaper;
+// @exports SetDeskWallpaper
+pub use wallpaper::SetDeskWallpaper;
+pub(super) use wallpaper::paint as paint_wallpaper;
+
+mod filter;
+// @exports ChangeWindowMessageFilter ChangeWindowMessageFilterEx
+pub use filter::{ChangeWindowMessageFilter, ChangeWindowMessageFilterEx};
+
+mod power;
+// @exports RegisterPowerSettingNotification UnregisterPowerSettingNotification
+// @exports RegisterSuspendResumeNotification UnregisterSuspendResumeNotification
+pub use power::{
+    RegisterPowerSettingNotification, RegisterSuspendResumeNotification,
+    UnregisterPowerSettingNotification, UnregisterSuspendResumeNotification,
+};
+
+mod winhelp;
+// @exports WinHelpA WinHelpW
+pub use winhelp::{WinHelpA, WinHelpW};
+
 mod state;
 // @exports DrawStateA DrawStateW GrayStringA GrayStringW
 pub use state::{DrawStateA, DrawStateW, GrayStringA, GrayStringW};
@@ -38,6 +85,60 @@ pub unsafe extern "win64" fn WINNLSGetEnableStatus(hwnd: HWND) -> BOOL {
     crate::misc::imm32::legacy_enabled(hwnd, None)
 }
 
+// Wine 12 user32/misc.c (User32InitializeImmEntryTable). Resolve only
+// the matching built-in procedure. A guest override is never converted
+// into a native function pointer.
+const IMM_INIT_MAGIC: u32 = 0x1965_0412;
+static IME_ENTRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub unsafe extern "win64" fn User32InitializeImmEntryTable(magic: u32) -> BOOL {
+    if magic != IMM_INIT_MAGIC {
+        return FALSE;
+    }
+    let expected = crate::misc::imm32::__wine_ime_wnd_proc as *const ();
+    if crate::lookup("imm32.dll", "__wine_ime_wnd_proc") != Some(expected) {
+        return FALSE;
+    }
+    IME_ENTRY.store(true, Ordering::Release);
+    TRUE
+}
+
+pub(super) unsafe extern "win64" fn ime_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if IME_ENTRY.load(Ordering::Acquire) || User32InitializeImmEntryTable(IMM_INIT_MAGIC) != FALSE {
+        crate::misc::imm32::__wine_ime_wnd_proc(hwnd, msg, wp, lp, FALSE)
+    } else {
+        defproc::DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+pub unsafe extern "win64" fn UserClientDllInitialize(
+    _instance: HINSTANCE,
+    reason: u32,
+    _reserved: LPVOID,
+) -> BOOL {
+    match reason {
+        0 => IME_ENTRY.store(false, Ordering::Release),
+        1 => {
+            if class::find(&class::ClassName::Name("IME".to_owned())).is_none() {
+                return FALSE;
+            }
+            return User32InitializeImmEntryTable(IMM_INIT_MAGIC);
+        }
+        3 => {
+            forget_thread_hotkeys(crate::teb::thread_id());
+            message::detach_current_queue();
+        }
+        _ => (),
+    }
+    TRUE
+}
+
+// Win32 keeps this legacy single-hotkey query at zero. Per-ID keyboard
+// bindings are available through ImmGetHotKey.
+pub unsafe extern "win64" fn WINNLSGetIMEHotkey(_hwnd: HWND) -> u32 {
+    0
+}
+
 mod settings;
 // @exports GetAutoRotationState GetDisplayAutoRotationPreferences SetDisplayAutoRotationPreferences
 // @exports ShutdownBlockReasonCreate ShutdownBlockReasonDestroy ShutdownBlockReasonQuery
@@ -47,6 +148,8 @@ pub use settings::{
 };
 
 pub(super) fn forget_window_settings(hwnd: usize) {
+    super::dde::quality::forget(hwnd);
+    filter::forget(hwnd);
     settings::forget(hwnd);
     super::input::touch::forget(hwnd);
 }
@@ -280,7 +383,7 @@ pub unsafe extern "win64" fn SwapMouseButton(swap: BOOL) -> BOOL {
 
 /// Bounding rect of all monitors.
 pub fn virtual_screen() -> RECT {
-    let ms = crate::macos::display::monitors();
+    let ms = crate::user32::monitor::guest_monitors(false);
     let mut r = ms[0].rect;
     for m in &ms[1..] {
         r = RECT::new(r.left.min(m.rect.left), r.top.min(m.rect.top), r.right.max(m.rect.right), r.bottom.max(m.rect.bottom));
@@ -472,6 +575,7 @@ const SPI_SETWHEELSCROLLCHARS: u32 = 0x006D;
 const SPI_GETMOUSESPEED: u32 = 0x0070;
 const SPI_SETMOUSESPEED: u32 = 0x0071;
 const SPI_GETSCREENSAVERRUNNING: u32 = 0x0072;
+const SPI_SETDESKWALLPAPER: u32 = 0x0014;
 const SPI_GETDESKWALLPAPER: u32 = 0x0073;
 const SPI_GETWINARRANGING: u32 = 0x0082;
 const SPI_GETDOCKMOVING: u32 = 0x0090;
@@ -974,18 +1078,8 @@ unsafe fn spi(action: u32, uparam: u32, pv: *mut u8, wide: bool, dpi_override: O
             TRUE
         }
         SPI_GETMESSAGEDURATION => put_u32(5),
-        SPI_GETDESKWALLPAPER => {
-            if pv.is_null() || uparam == 0 {
-                set_error(e::INVALID_PARAMETER);
-                return FALSE;
-            }
-            if wide {
-                std::ptr::write_unaligned(pv as *mut u16, 0);
-            } else {
-                std::ptr::write_unaligned(pv, 0);
-            }
-            TRUE
-        }
+        SPI_GETDESKWALLPAPER => wallpaper::get(uparam, pv, wide),
+        SPI_SETDESKWALLPAPER => wallpaper::set(pv, wide),
         SPI_GETHIGHCONTRAST => {
             if pv.is_null() {
                 set_error(e::INVALID_PARAMETER);
@@ -1166,7 +1260,9 @@ pub(crate) use station::same_desktop;
 // @exports CreateDesktopA CreateDesktopW OpenDesktopA OpenDesktopW
 // @exports EnumWindowStationsA EnumWindowStationsW EnumDesktopsA EnumDesktopsW
 // @exports GetUserObjectInformationA GetUserObjectInformationW SetUserObjectInformationA SetUserObjectInformationW
+// @exports GetUserObjectSecurity SetUserObjectSecurity
 pub use station::{
+    GetUserObjectSecurity, SetUserObjectSecurity,
     CloseDesktop, CloseWindowStation, CreateDesktopA, CreateDesktopW, CreateWindowStationA,
     CreateWindowStationW, EnumDesktopsA, EnumDesktopsW, EnumWindowStationsA, EnumWindowStationsW,
     GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationA, GetUserObjectInformationW,
@@ -1225,6 +1321,7 @@ pub(crate) fn forget_device_notifications(hwnd: usize) {
 /// disconnects. Safe to call from any thread (including the macOS/iOS main
 /// thread — never touches the Win32 TEB).
 pub fn notify_device_change(arrived: bool) {
+    crate::misc::sechost::notify_device_change(arrived);
     let registered_hwnds: Vec<usize> = {
         let regs = DEV_NOTIFIES.lock().unwrap();
         let mut out = Vec::with_capacity(regs.len());
@@ -1996,9 +2093,9 @@ unsafe fn ui_resource(instance: HINSTANCE, name: *const u8, wide: bool, kind: us
 
 mod menu;
 pub(crate) use self::menu::existing_system_menu;
-// @exports DrawMenuBarTemp GetMenuBarInfo GetMenuItemRect HiliteMenuItem MenuItemFromPoint SetSystemMenu
+// @exports CalcMenuBar DrawMenuBarTemp GetMenuBarInfo GetMenuItemRect HiliteMenuItem MenuItemFromPoint SetSystemMenu
 pub use self::menu::bar::{
-    DrawMenuBarTemp, GetMenuBarInfo, GetMenuItemRect, HiliteMenuItem, MenuItemFromPoint, SetSystemMenu,
+    CalcMenuBar, DrawMenuBarTemp, GetMenuBarInfo, GetMenuItemRect, HiliteMenuItem, MenuItemFromPoint, SetSystemMenu,
 };
 pub(crate) use self::menu::bar::menu_bar_height;
 // @exports CreateMenu CreatePopupMenu IsMenu DestroyMenu GetMenu
@@ -2035,28 +2132,9 @@ pub use self::accelerator::{
     TranslateAcceleratorW,
 };
 
-pub unsafe extern "win64" fn TrackPopupMenu(
-    _hmenu: usize,
-    _flags: u32,
-    _x: i32,
-    _y: i32,
-    _reserved: i32,
-    _hwnd: HWND,
-    _rect: *const RECT,
-) -> BOOL {
-    0
-}
-
-pub unsafe extern "win64" fn TrackPopupMenuEx(
-    _hmenu: usize,
-    _flags: u32,
-    _x: i32,
-    _y: i32,
-    _hwnd: HWND,
-    _params: *const u8,
-) -> BOOL {
-    0
-}
+// @exports EndMenu TrackPopupMenu TrackPopupMenuEx
+pub use self::menu::tracking::{EndMenu, TrackPopupMenu, TrackPopupMenuEx};
+pub(crate) use self::menu::tracking::track_popup_observed;
 
 // ---------------------------------------------------------------------------
 // Clipboard (in-process GlobalAlloc handles + CF_UNICODETEXT <-> CF_TEXT +
@@ -2077,8 +2155,18 @@ const CF_TEXT: u32 = 1;
 const CF_OEMTEXT: u32 = 7;
 const CF_UNICODETEXT: u32 = 13;
 
+/// Wine's win32u interface can publish a marshaled snapshot distinct from
+/// the USER32 handle, and unmarshal it into a client cache later.
+#[derive(Clone)]
+pub(crate) struct ClipboardWire {
+    pub(crate) bytes: std::sync::Arc<Vec<u8>>,
+    pub(crate) sequence: u32,
+    pub(crate) cached: bool,
+}
+
 struct ClipboardState {
     formats: std::collections::BTreeMap<u32, usize>,
+    wire: std::collections::BTreeMap<u32, ClipboardWire>,
     /// Transferred HGLOBALs and synthesized text, deduplicated across formats.
     /// The value is the nested HMETAFILE of a transferred METAFILEPICT, or zero.
     /// Record it at transfer so teardown never trusts a mutated guest pointer.
@@ -2101,6 +2189,7 @@ fn clipboard_state() -> &'static std::sync::Mutex<ClipboardState> {
     S.get_or_init(|| {
         std::sync::Mutex::new(ClipboardState {
             formats: std::collections::BTreeMap::new(),
+            wire: std::collections::BTreeMap::new(),
             owned_handles: std::collections::HashMap::new(),
             retired: Vec::new(),
             format_order: Vec::new(),
@@ -2172,7 +2261,7 @@ unsafe fn read_clipboard_text(h: usize, wide: bool) -> Option<String> {
     text
 }
 
-unsafe fn alloc_clipboard_bytes(bytes: &[u8]) -> usize {
+pub(crate) unsafe fn alloc_clipboard_bytes(bytes: &[u8]) -> usize {
     use crate::kernel32::memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock};
     let h = GlobalAlloc(0x0042, bytes.len().max(1)); // GMEM_MOVEABLE | GMEM_ZEROINIT
     if h.is_null() { return 0; }
@@ -2265,6 +2354,7 @@ unsafe fn release_unused_format(st: &mut ClipboardState, fmt: u32, handle: usize
 
 unsafe fn insert_owned_format(st: &mut ClipboardState, fmt: u32, h: usize) {
     if h == 0 { return; }
+    st.wire.remove(&fmt);
     if let Some(old) = st.formats.insert(fmt, h) {
         if old != 0 && old != h { release_unused_format(st, fmt, old); }
     } else {
@@ -2275,6 +2365,7 @@ unsafe fn insert_owned_format(st: &mut ClipboardState, fmt: u32, h: usize) {
 
 unsafe fn clear_all_formats(st: &mut ClipboardState) {
     st.format_order.clear();
+    st.wire.clear();
     let mut graphics = std::collections::HashSet::new();
     for (fmt, h) in std::mem::take(&mut st.formats) {
         let storage = clipboard_storage(fmt);
@@ -2291,6 +2382,7 @@ unsafe fn clear_all_formats(st: &mut ClipboardState) {
 unsafe fn remove_text_formats(st: &mut ClipboardState) {
     st.format_order.retain(|&fmt| !matches!(fmt, CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT));
     for fmt in [CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT] {
+        st.wire.remove(&fmt);
         if let Some(old) = st.formats.remove(&fmt) {
             release_unused_format(st, fmt, old);
         }
@@ -2451,7 +2543,8 @@ pub(crate) fn forget_clipboard_window(hwnd: usize) {
 }
 
 fn valid_clipboard_window(hwnd: usize) -> bool {
-    if hwnd == window::DESKTOP_HWND || window::exists(hwnd) { return true; }
+    if hwnd == window::DESKTOP_HWND { return window::desktop_handle_allowed(hwnd); }
+    if window::exists(hwnd) { return true; }
     set_error(e::INVALID_WINDOW_HANDLE);
     false
 }
@@ -2655,6 +2748,41 @@ pub unsafe extern "win64" fn GetClipboardData(fmt: u32) -> usize {
 }
 
 pub unsafe extern "win64" fn SetClipboardData(fmt: u32, h: usize) -> usize {
+    set_clipboard_data(fmt, h, None)
+}
+
+pub(crate) fn clipboard_global_bytes(fmt: u32) -> bool {
+    !matches!(fmt, 3 | 0x83) && clipboard_storage(fmt) == ClipboardStorage::Global
+}
+
+/// Keep the published HGLOBAL alive while a data-only read copies bytes.
+/// The reader must not dispatch or reenter USER32 under this lock.
+pub(crate) fn with_clipboard_wire<T>(
+    fmt: u32, h: usize, read: impl FnOnce(Option<&ClipboardWire>) -> Result<T, u32>,
+) -> Result<T, u32> {
+    let st = lock_clipboard();
+    if st.formats.get(&fmt) != Some(&h) { return Err(err::ERROR_NOT_FOUND); }
+    read(st.wire.get(&fmt))
+}
+
+/// A cache fill is conditional on the sequence of this format. It must
+/// neither rebroadcast the clipboard nor invalidate other formats.
+pub(crate) unsafe fn cache_clipboard_data(fmt: u32, h: usize, sequence: u32) -> bool {
+    let mut st = lock_clipboard();
+    let Some(mut wire) = st.wire.get(&fmt).cloned() else { return false };
+    if wire.sequence != sequence || h == 0 { return false; }
+    if st.formats.get(&fmt) != Some(&h) {
+        if !clipboard_global_bytes(fmt) || crate::kernel32::memory::GlobalSize(h as HANDLE) == 0 {
+            return false;
+        }
+        insert_owned_format(&mut st, fmt, h);
+    }
+    wire.cached = true;
+    st.wire.insert(fmt, wire);
+    true
+}
+
+pub(crate) unsafe fn set_clipboard_data(fmt: u32, h: usize, wire: Option<ClipboardWire>) -> usize {
     // Capture handles before locking. Publishing still requires a valid open
     // clipboard, including reentrant calls made during WM_RENDERFORMAT.
     let file = if h != 0 && matches!(fmt, 3 | 0x83) {
@@ -2672,6 +2800,7 @@ pub unsafe extern "win64" fn SetClipboardData(fmt: u32, h: usize) -> usize {
         return 0;
     }
     if h == 0 {
+        st.wire.remove(&fmt);
         if let Some(old) = st.formats.insert(fmt, 0) {
             if old != 0 { release_unused_format(&mut st, fmt, old); }
         } else {
@@ -2735,6 +2864,10 @@ pub unsafe extern "win64" fn SetClipboardData(fmt: u32, h: usize) -> usize {
         if let Some(cc) = crate::macos::clipboard_set_text(win_to_macos_newlines(s)) {
             st.last_macos_change = Some(cc);
         }
+    }
+    if let Some(mut wire) = wire {
+        wire.sequence = CLIPBOARD_SEQ.load(Ordering::Relaxed);
+        st.wire.insert(fmt, wire);
     }
     if !st.rendering.contains(&fmt) { CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed); }
     h
@@ -2870,6 +3003,7 @@ pub unsafe extern "win64" fn GetThreadDpiAwarenessContext() -> isize {
 }
 
 pub unsafe extern "win64" fn GetWindowDpiAwarenessContext(hwnd: HWND) -> isize {
+    if !window::desktop_handle_allowed(hwnd as usize) { return 0; }
     if hwnd as usize == window::DESKTOP_HWND {
         return DPI_PER_MONITOR_V2 as isize;
     }
@@ -2949,6 +3083,7 @@ pub unsafe extern "win64" fn GetThreadDpiHostingBehavior() -> i32 {
 }
 
 pub unsafe extern "win64" fn GetWindowDpiHostingBehavior(hwnd: HWND) -> i32 {
+    if !window::desktop_handle_allowed(hwnd as usize) { return -1; }
     if hwnd as usize == window::DESKTOP_HWND {
         return 0;
     }
@@ -3057,7 +3192,8 @@ pub unsafe extern "win64" fn EnumDesktopWindows(desktop: usize, callback: usize,
     window::EnumWindows(callback, param)
 }
 
-pub unsafe extern "win64" fn SetLastErrorEx(code: u32, _kind: u32) {
+pub unsafe extern "win64" fn SetLastErrorEx(code: u32, kind: u32) {
+    legacy::report_error(code, kind);
     set_error(code);
 }
 
@@ -3410,6 +3546,8 @@ pub unsafe extern "win64" fn GetLastActivePopup(hwnd: HWND) -> HWND {
 // ---------------------------------------------------------------------------
 
 mod msgbox;
+// @exports MessageBoxTimeoutA MessageBoxTimeoutW
+pub use msgbox::{MessageBoxTimeoutA, MessageBoxTimeoutW};
 // @exports MessageBoxExA MessageBoxExW MessageBoxIndirectA MessageBoxIndirectW
 pub use msgbox::{MessageBoxExA, MessageBoxExW, MessageBoxIndirectA, MessageBoxIndirectW};
 
@@ -3426,11 +3564,8 @@ const IDNO: i32 = 7;
 const IDTRYAGAIN: i32 = 10;
 const IDCONTINUE: i32 = 11;
 
-fn message_box(text: Option<String>, caption: Option<String>, ty: u32) -> i32 {
-    let caption = caption.unwrap_or_else(|| "Error".into());
-    let text = text.unwrap_or_default();
-    log::error!(target: "messagebox", "MessageBox [{caption}] {text}");
-    let buttons: &[(&str, i32)] = match ty & MB_TYPEMASK {
+fn box_buttons(ty: u32) -> &'static [(&'static str, i32)] {
+    match ty & MB_TYPEMASK {
         0 => &[("OK", IDOK)],
         1 => &[("OK", IDOK), ("Cancel", IDCANCEL)],
         2 => &[("Abort", IDABORT), ("Retry", IDRETRY), ("Ignore", IDIGNORE)],
@@ -3439,7 +3574,14 @@ fn message_box(text: Option<String>, caption: Option<String>, ty: u32) -> i32 {
         5 => &[("Retry", IDRETRY), ("Cancel", IDCANCEL)],
         6 => &[("Cancel", IDCANCEL), ("Try Again", IDTRYAGAIN), ("Continue", IDCONTINUE)],
         _ => &[("OK", IDOK)],
-    };
+    }
+}
+
+fn message_box(text: Option<String>, caption: Option<String>, ty: u32) -> i32 {
+    let caption = caption.unwrap_or_else(|| "Error".into());
+    let text = text.unwrap_or_default();
+    log::error!(target: "messagebox", "MessageBox [{caption}] {text}");
+    let buttons = box_buttons(ty);
     // NSAlert assigns the default action to its first button. Keep the
     // original Windows ID paired with each rearranged label.
     let mut buttons = buttons.to_vec();

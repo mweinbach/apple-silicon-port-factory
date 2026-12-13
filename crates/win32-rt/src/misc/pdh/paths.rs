@@ -362,14 +362,20 @@ pub unsafe extern "win64" fn PdhMakeCounterPathW(
 }
 
 unsafe fn validate<T: Unit>(source: usize, value: *const T) -> i32 {
-    if source != 0 {
-        return PDH_NOT_IMPLEMENTED;
-    }
+    let source = match sources::Source::lookup(source) {
+        Ok(source) => source,
+        Err(error) => return error,
+    };
     let Some(path) = T::string(value).filter(|s| !s.is_empty()) else {
         return PDH_INVALID_ARGUMENT;
     };
     if Path::parse(&path).is_none() {
         return PDH_CSTATUS_BAD_COUNTERNAME;
+    }
+    if !source.live() {
+        return source
+            .column(&path)
+            .map_or_else(|error| error, |_| ERROR_SUCCESS);
     }
     match parse_counter_path(&path) {
         Ok(_) => ERROR_SUCCESS,
@@ -575,7 +581,7 @@ mod tests {
             );
             assert_eq!(out.add(32).cast::<u32>().read_unaligned(), 23);
             let child = out.add(16).cast::<LPCWSTR>().read_unaligned();
-            assert_eq!(from_wide(child), "steam");
+            assert_eq!(crate::strings::from_wide(child), "steam");
             assert_eq!((buffer[0], buffer[n as usize + 1]), (0xcc, 0xcc));
             let mut chars = 0;
             assert_eq!(
@@ -586,7 +592,7 @@ mod tests {
             let mut rebuilt = vec![0xccu8; 2 * chars as usize + 2];
             let dst = rebuilt.as_mut_ptr().add(1).cast::<u16>();
             assert_eq!(PdhMakeCounterPathW(out, dst, &mut chars, 0), ERROR_SUCCESS);
-            assert_eq!(from_wide(dst), text);
+            assert_eq!(crate::strings::from_wide(dst), text);
             assert_eq!((rebuilt[0], *rebuilt.last().unwrap()), (0xcc, 0xcc));
             assert_eq!(
                 PdhParseCounterPathA(c"bad".as_ptr().cast(), out, &mut n, 0),
@@ -661,7 +667,7 @@ mod tests {
         unsafe {
             let uptime = to_wide_z(r"\System\System Up Time");
             assert_eq!(PdhValidatePathW(uptime.as_ptr()), ERROR_SUCCESS);
-            assert_eq!(PdhValidatePathExW(1, uptime.as_ptr()), PDH_NOT_IMPLEMENTED);
+            assert_eq!(PdhValidatePathExW(1, uptime.as_ptr()), PDH_INVALID_HANDLE);
             assert_eq!(
                 PdhValidatePathA(c"System Up Time".as_ptr().cast()),
                 PDH_CSTATUS_BAD_COUNTERNAME

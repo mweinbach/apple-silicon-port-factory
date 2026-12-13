@@ -16,7 +16,7 @@ use std::ptr::null_mut;
 
 // Do not create keys when a set has no defaults. The registry helper
 // checks KEY_QUERY_VALUE on remapped roots and snapshots the whole value.
-fn registered(name: &[u8], encoding: u32) -> Result<Vec<u16>, u32> {
+pub(super) fn registered(name: &[u8], encoding: u32) -> Result<Vec<u16>, u32> {
     let name = std::str::from_utf8(name).map_err(|_| err::ERROR_INVALID_PARAMETER)?;
     if name.is_empty() || name.contains(['/', '\\']) {
         return Err(err::ERROR_INVALID_PARAMETER);

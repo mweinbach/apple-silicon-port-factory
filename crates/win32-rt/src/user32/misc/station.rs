@@ -15,6 +15,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
+mod security;
+pub use security::{GetUserObjectSecurity, SetUserObjectSecurity};
+
 const ERROR_BUSY: u32 = 170;
 const ERROR_BAD_PATHNAME: u32 = 161;
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
@@ -50,6 +53,7 @@ struct Object {
     name: String,
     station: Option<Arc<Object>>,
     interactive: bool,
+    security: security::Descriptor,
 }
 
 impl Object {
@@ -142,6 +146,14 @@ struct OpenObject {
     pins: Pins,
 }
 
+pub(super) fn is_station(handle: usize) -> bool {
+    lookup(handle, false).is_ok()
+}
+
+pub(super) fn is_station_or_desktop(handle: usize) -> bool {
+    handles::get_as::<OpenObject>(handle as HANDLE).is_some()
+}
+
 impl KObject for OpenObject {
     fn type_name(&self) -> &'static str {
         self.object.kind()
@@ -199,11 +211,13 @@ impl Namespace {
             name: "WinSta0".to_owned(),
             station: None,
             interactive: true,
+            security: Default::default(),
         });
         let desktop = Arc::new(Object {
             name: "Default".to_owned(),
             station: Some(station.clone()),
             interactive: true,
+            security: Default::default(),
         });
         let objects = vec![Arc::downgrade(&station), Arc::downgrade(&desktop)];
         let (process_station, station) = initial(station, STATION_ALL);
@@ -302,26 +316,29 @@ fn as_bool(r: Result<(), u32>) -> BOOL {
     }
 }
 
-fn granted_access(access: u32, desktop: bool) -> Result<u32, u32> {
-    // server/winstation.c generic mappings. There is no SACL or
-    // cross-session security context here.
-    let (all, read, write, execute) = if desktop {
-        (DESKTOP_ALL, 0x0002_0041, 0x0002_00be, 0x0002_0100)
+fn generic_mapping(desktop: bool) -> [u32; 4] {
+    // Wine server/winstation.c generic mappings.
+    if desktop {
+        [0x0002_0041, 0x0002_00be, 0x0002_0100, DESKTOP_ALL]
     } else {
-        (STATION_ALL, 0x0002_0303, 0x0002_001c, 0x0002_0060)
-    };
+        [0x0002_0303, 0x0002_001c, 0x0002_0060, STATION_ALL]
+    }
+}
+
+fn requested_access(access: u32, desktop: bool) -> Result<u32, u32> {
+    let [read, write, execute, all] = generic_mapping(desktop);
     if access
         & !(all | GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL | MAXIMUM_ALLOWED)
         != 0
     {
         return Err(err::ERROR_ACCESS_DENIED);
     }
-    let mut result = access & all;
+    let mut result = access & (all | MAXIMUM_ALLOWED);
     for (mask, mapped) in [
         (GENERIC_READ, read),
         (GENERIC_WRITE, write),
         (GENERIC_EXECUTE, execute),
-        (GENERIC_ALL | MAXIMUM_ALLOWED, all),
+        (GENERIC_ALL, all),
     ] {
         if access & mask != 0 {
             result |= mapped;
@@ -347,7 +364,7 @@ fn resolve(
         return Err(ERROR_FILENAME_EXCED_RANGE);
     }
     let desktop = matches!(target, Target::Desktop(_));
-    let mut granted = granted_access(access, desktop)?;
+    let mut granted = requested_access(access, desktop)?;
     let mut ns = namespace();
     let parent = match target {
         Target::Station => None,
@@ -369,14 +386,22 @@ fn resolve(
     });
     match (found, request) {
         (Some(_), Request::Create) => Err(err::ERROR_ALREADY_EXISTS),
-        (Some(obj), _) => Ok((obj, granted)),
+        (Some(obj), _) => {
+            drop(ns);
+            let rights = obj.security.allowed(granted, desktop)?;
+            Ok((obj, rights))
+        }
         (None, Request::Open) => Err(err::ERROR_FILE_NOT_FOUND),
         (None, _) => {
             let obj = Arc::new(Object {
                 name: name.to_owned(),
                 station: parent,
                 interactive: false,
+                security: Default::default(),
             });
+            if granted & MAXIMUM_ALLOWED != 0 {
+                granted = generic_mapping(desktop)[3];
+            }
             ns.objects.push(Arc::downgrade(&obj));
             Ok((obj, granted))
         }
@@ -655,10 +680,13 @@ pub unsafe extern "win64" fn OpenInputDesktop(flags: u32, inherit: BOOL, access:
         return fail(err::ERROR_INVALID_HANDLE);
     };
     drop(ns);
-    match granted_access(access, true) {
+    let rights = requested_access(access, true).and_then(|mask| {
+        desktop.object.security.allowed(mask | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, true)
+    });
+    match rights {
         Ok(granted) => insert(
             desktop.object.clone(),
-            granted | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,
+            granted,
             if inherit != FALSE {
                 HANDLE_FLAG_INHERIT
             } else {

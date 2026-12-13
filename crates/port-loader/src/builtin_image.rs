@@ -22,8 +22,10 @@
 //! memory: code that `VirtualProtect`s and patches an export's first bytes
 //! (detours, Streamline's `restoreOriginalCode`) touches the thunk page,
 //! never host `__TEXT`. Data exports cannot go through a thunk; they get a
-//! direct RVA when the data lies within 4 GB above the image base (the
-//! loader places images just below the host binary to make that true).
+//! direct unsigned RVA to the original storage. The ARM64 loader places
+//! data-bearing images in a dedicated non-executable reservation below that
+//! storage. The provider remains the sole owner of the data, which is
+//! outside the synthetic image and its section protections.
 //!
 //! Explicit ordinals stay fixed. Synthetic ordinals for named functions
 //! start above every declared fixed slot, including unimplemented ones.
@@ -32,6 +34,10 @@ use std::collections::BTreeMap;
 
 #[path = "builtin_image/ordinal_limits.rs"]
 mod ordinal_limits;
+#[path = "builtin_image/placement.rs"]
+mod placement;
+
+pub(crate) use placement::map_image;
 
 /// A raw export walker must never find an unrelated named function at a
 /// known, unsupported ordinal. Reserve slots from all literal DLLs that
@@ -234,7 +240,9 @@ pub fn build(dll_name: &str, base: usize, exports: &[ImageExport]) -> BuiltImage
             // address. NTDLL thunks carry name-specific instructions.
             let (addr, rva) = if !e.is_code {
                 let rva = match e.target.checked_sub(base) {
-                    Some(r) if r < u32::MAX as usize && r != 0 => r as u32,
+                    // Outside our own allocation, in particular outside the
+                    // export directory (which PE parsers treat as forwarders).
+                    Some(r) if r >= size && r <= u32::MAX as usize => r as u32,
                     _ => {
                         unreachable_data.push(e.name.clone().unwrap_or_else(|| format!("#{}", ords[i])));
                         0
@@ -486,7 +494,7 @@ pub fn build_fixed_thunk_page(entries: &[(&'static str, usize)]) -> FixedThunkPa
         entries.len() * THUNK_SIZE <= PAGE,
         "fixed thunk table exceeds one page"
     );
-    let base = unsafe { map_near_host(PAGE) };
+    let base = map_image(PAGE, &[]).expect("fixed thunk page mmap failed");
     let mut thunks = Vec::with_capacity(entries.len());
     unsafe {
         std::ptr::write_bytes(base as *mut u8, 0xCC, PAGE);
@@ -519,57 +527,12 @@ pub fn build_fixed_thunk_page(entries: &[(&'static str, usize)]) -> FixedThunkPa
         let prot = libc::PROT_READ;
         let _ = libc::mprotect(base as *mut libc::c_void, PAGE, prot);
     }
-    win32_rt::kernel32::memory::register_image(
+    win32_rt::kernel32::memory::register_builtin_image(
         base,
         PAGE,
         &[(base, base + PAGE, win32_rt::kernel32::memory::PAGE_EXECUTE_READ)],
     );
     FixedThunkPage { base, thunks }
-}
-
-/// Map `size` bytes (RW) for a builtin image, preferring a spot just below
-/// the host binary so its statics are within 4 GB above the image base
-/// (data exports need 32-bit RVAs).
-pub unsafe fn map_near_host(size: usize) -> usize {
-    let rw = libc::PROT_READ | libc::PROT_WRITE;
-    let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-    // On a native Apple Silicon executable most of the traditional search
-    // window is in __PAGEZERO. Probing down through it in 64 KiB steps can
-    // cost tens of thousands of mmap/munmap pairs for every builtin DLL.
-    // Try the near end and the bottom of the possible gap. Keep the full
-    // search for a separately loaded library or a small-pagezero x86 host.
-    let host = host_binary_base();
-    if host > size + 0x2_0000 {
-        let mut hint = (host - size - 0x1_0000) & !0xFFFF;
-        let lowest = host.saturating_sub(0xC000_0000).max(0x1_0000);
-        #[cfg(target_arch = "aarch64")]
-        let native_main = {
-            const MH_EXECUTE: u32 = 2;
-            // dladdr returned the live Mach-O header. Its filetype is the
-            // fourth 32-bit field on both supported 64-bit targets.
-            host >= 1usize << 32 && std::ptr::read_unaligned((host + 12) as *const u32) == MH_EXECUTE
-        };
-        #[cfg(not(target_arch = "aarch64"))]
-        let native_main = false;
-        let lowest = if native_main { lowest.max(1usize << 32) } else { lowest };
-        while hint >= lowest {
-            let p = libc::mmap(hint as *mut libc::c_void, size, rw, flags, -1, 0);
-            if p != libc::MAP_FAILED {
-                let p = p as usize;
-                if p < host && host - p < 0xD000_0000 {
-                    return p;
-                }
-                libc::munmap(p as *mut libc::c_void, size);
-            }
-            if hint <= lowest {
-                break;
-            }
-            hint = if native_main { lowest } else { hint - 0x1_0000 };
-        }
-    }
-    let p = libc::mmap(std::ptr::null_mut(), size, rw, flags, -1, 0);
-    assert!(p != libc::MAP_FAILED, "builtin image mmap failed");
-    p as usize
 }
 
 #[cfg(test)]
@@ -650,6 +613,138 @@ mod tests {
     }
 
     #[test]
+    fn data_rvas_never_wrap_or_become_forwarders() {
+        let base = 0x1_0000_0000usize;
+        let export = |name: &str, slot, target| ImageExport {
+            name: Some(name.into()),
+            ordinals: vec![slot],
+            target,
+            is_code: false,
+        };
+        let last = base + u32::MAX as usize;
+        let image = build("limits.dll", base, &[
+            export("Before", 3, base - 1),
+            export("AtBase", 4, base),
+            export("InDirectory", 5, base + PAGE),
+            export("Last", 6, last),
+            export("Overflow", 7, last + 1),
+        ]);
+        let table = pe_image::Pe::parse(&image.bytes).unwrap().exports().unwrap();
+        assert_eq!(image.unreachable_data, ["AtBase", "Before", "InDirectory", "Overflow"]);
+        for (name, ordinal) in [("Before", 3), ("AtBase", 4), ("InDirectory", 5), ("Overflow", 7)] {
+            assert!(table.by_name(name).is_none());
+            assert!(table.by_ordinal(ordinal).is_none());
+        }
+        assert_eq!(table.by_name("Last").unwrap().target, pe_image::ExportTarget::Rva(u32::MAX));
+        assert_eq!(image.by_ordinal[&6], last);
+    }
+
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+    #[test]
+    fn unaligned_data_aliases_reach_one_live_object_across_images() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static STORAGE: AtomicU64 = AtomicU64::new(0x1122_3344_5566_7788);
+        let original = STORAGE.as_ptr() as usize + 1;
+        let export = |name: Option<&str>, ordinals| ImageExport {
+            name: name.map(str::to_owned),
+            ordinals,
+            target: original,
+            is_code: false,
+        };
+        let exports = [
+            export(Some("Original"), vec![4, 10]),
+            export(Some("Alias"), vec![6]),
+            export(None, vec![9]),
+        ];
+        let mut bases = Vec::new();
+        for dll in ["first.dll", "second.dll"] {
+            let size = build(dll, 0, &exports).size;
+            let base = map_image(size, &exports).unwrap();
+            let image = build(dll, base, &exports);
+            assert!(image.unreachable_data.is_empty());
+            assert!(image.thunk_names.is_empty());
+            assert!(base + size <= original);
+            let table = pe_image::Pe::parse(&image.bytes).unwrap().exports().unwrap();
+            for name in ["Original", "Alias"] {
+                let pe_image::ExportTarget::Rva(rva) = table.by_name(name).unwrap().target else { panic!() };
+                assert_eq!(base + rva as usize, original);
+                assert_eq!(image.by_name[name], original);
+            }
+            for slot in [4u16, 6, 9, 10] {
+                let entry = table.by_ordinal(u32::from(slot)).unwrap();
+                let pe_image::ExportTarget::Rva(rva) = entry.target else { panic!() };
+                assert_eq!(base + rva as usize, original);
+                assert_eq!(image.by_ordinal[&slot], original);
+            }
+            assert!(table.by_ordinal(9).unwrap().name.is_none());
+            assert!(table.by_name("#9").is_none());
+            assert!(table.by_ordinal(8).is_none());
+            let pe_image::ExportTarget::Rva(rva) = table.by_ordinal(9).unwrap().target else { panic!() };
+            bases.push((base, base + rva as usize));
+        }
+        assert_ne!(bases[0].0, bases[1].0);
+        // STORAGE belongs solely to this test. The guest pointer is deliberately
+        // unaligned and must not change either adjacent sentinel.
+        unsafe { std::ptr::write_unaligned(bases[0].1 as *mut u32, 0xaabb_ccdd) };
+        assert_eq!(STORAGE.load(Relaxed), 0x1122_33aa_bbcc_dd88);
+        STORAGE.store(0x1122_3344_5566_7788, Relaxed);
+        assert_eq!(unsafe { std::ptr::read_unaligned(bases[1].1 as *const u32) }, 0x4455_6677);
+    }
+
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+    #[test]
+    fn guest_rx_can_be_restored_without_ever_executing_host_image_bytes() {
+        use placement::host_protection;
+        use win32_rt::kernel32::memory as vm;
+        let data = [ImageExport {
+            name: Some("Data".into()),
+            ordinals: vec![42],
+            target: std::ptr::addr_of!(DATA) as usize,
+            is_code: false,
+        }];
+        // Exercise both an arena image and an anonymous code-only image.
+        // Guest .rdata and .text share a single 16 KiB host page here.
+        let size = 4 * PAGE;
+        for exports in [data.as_slice(), &[]] {
+            let base = map_image(size, exports).unwrap();
+            let thunk = base + 2 * PAGE;
+            vm::register_builtin_image(base, size, &[(thunk, base + size, vm::PAGE_EXECUTE_READ)]);
+            let change = |addr: usize, len, prot| {
+                let mut old = 0;
+                assert_eq!(unsafe { vm::VirtualProtect(addr as *mut _, len, prot, &mut old) }, 1);
+                assert_eq!(vm::query(addr).unwrap().protect, prot);
+                old
+            };
+            assert_eq!(host_protection(base), (3, 3));
+            assert_eq!(change(thunk, PAGE, vm::PAGE_READWRITE), vm::PAGE_EXECUTE_READ);
+            assert_eq!(vm::query(base).unwrap().protect, vm::PAGE_READONLY);
+            assert_eq!(host_protection(thunk), (1, 3));
+            assert_eq!(change(thunk, PAGE, vm::PAGE_EXECUTE_READ), vm::PAGE_READWRITE);
+            assert_eq!(host_protection(thunk), (1, 3));
+
+            let guarded = vm::PAGE_EXECUTE_READ | vm::PAGE_GUARD;
+            assert_eq!(change(thunk, PAGE, guarded), vm::PAGE_EXECUTE_READ);
+            assert_eq!(host_protection(thunk), (0, 3));
+            let consumed = unsafe { vm::consume_guard_page(thunk) }.unwrap();
+            assert_eq!(consumed.old_prot, guarded);
+            assert!(!consumed.host_kept_none);
+            assert_eq!(vm::query(thunk).unwrap().protect, vm::PAGE_EXECUTE_READ);
+            assert_eq!(host_protection(thunk), (1, 3));
+
+            let mut old = 0xdead_beef;
+            assert_eq!(unsafe {
+                vm::VirtualProtect(thunk as *mut _, size, vm::PAGE_READWRITE, &mut old)
+            }, 0);
+            assert_eq!(old, 0xdead_beef);
+            assert_eq!(host_protection(thunk), (1, 3));
+            assert_eq!(change(base, size, vm::PAGE_READWRITE), vm::PAGE_READONLY);
+            assert_eq!(host_protection(base), (3, 3));
+            assert_eq!(host_protection(data[0].target), (1, 1));
+            vm::unregister_mapped_view(base, size);
+        }
+    }
+
+    #[test]
     fn export_directory_parses_and_thunks_jump() {
         let ex = vec![
             ImageExport { name: Some("Zeta".into()), ordinals: vec![], target: f2 as *const () as usize, is_code: true },
@@ -658,7 +753,7 @@ mod tests {
             ImageExport { name: Some("Alpha".into()), ordinals: vec![], target: f2 as *const () as usize, is_code: true }, // dup ignored
         ];
         let size_guess = 0x4000;
-        let base = unsafe { map_near_host(size_guess) };
+        let base = map_image(size_guess, &ex).unwrap();
         let img = build("test.dll", base, &ex);
         assert!(img.size <= size_guess);
         // Parse with pe-image as a file (file layout == memory layout).
@@ -669,10 +764,8 @@ mod tests {
         let a = e.by_name("Alpha").unwrap();
         assert_eq!(a.ordinal, 101);
         let z = e.by_name("Zeta").unwrap();
-        // Test binaries keep the default __PAGEZERO, so memory below the host
-        // binary may be unavailable here; the loader binary (64 KB pagezero) is
-        // where data RVAs matter.
-        let data_ok = img.unreachable_data.is_empty();
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+        assert!(img.unreachable_data.is_empty(), "{:?}", img.unreachable_data);
         let alias = e.by_ordinal(199).expect("second slot for Alpha");
         assert_eq!(alias.name, None);
         let pe_image::ExportTarget::Rva(primary) = a.target else { panic!() };
@@ -715,11 +808,12 @@ mod tests {
                 let pe_image::ExportTarget::Rva(r) = z.target else { panic!() };
                 assert_eq!(x86_runtime::exe::call_va8((base + r as usize) as u64, 0, 0, 0, 0, 0, 0, 0, 0) as u32, 2);
             }
-            if data_ok {
+            if img.unreachable_data.is_empty() {
                 let d = e.by_name("Data").unwrap();
                 assert!(d.ordinal > 199 && d.ordinal != z.ordinal);
                 let pe_image::ExportTarget::Rva(r) = d.target else { panic!() };
-                assert_eq!(*((base + r as usize) as *const u32), 0xC0FFEE);
+                assert_eq!(base + r as usize, std::ptr::addr_of!(DATA) as usize);
+                assert_eq!(std::ptr::read_unaligned((base + r as usize) as *const u32), 0xC0FFEE);
             }
         }
         assert!(is_host_code(f1 as *const () as usize));

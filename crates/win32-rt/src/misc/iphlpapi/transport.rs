@@ -180,8 +180,21 @@ pub(super) unsafe fn tcp(
         1 => NSI_TCP_ESTAB_TABLE,
         _ => NSI_TCP_ALL_TABLE,
     };
+    let rows = match tcp_rows(id) {
+        Ok(rows) => rows,
+        Err(error) => return error,
+    };
+    Layout {
+        tcp: true,
+        family: family as u16,
+        view,
+    }
+    .publish(table, size, order, rows)
+}
+
+unsafe fn tcp_rows(id: u32) -> Result<Vec<Endpoint>, u32> {
     let mut rows = Vec::new();
-    let result = netio::snapshot(
+    netio::snapshot(
         &NPI_MS_TCP_MODULEID,
         id,
         &mut rows,
@@ -194,16 +207,38 @@ pub(super) unsafe fn tcp(
             module: fixed.mod_info,
             flags: 0,
         },
-    );
-    if let Err(error) = result {
-        return error;
-    }
-    Layout {
+    )?;
+    Ok(rows)
+}
+
+/// Match an IP Helper row against the same guest-only snapshot as
+/// GetTcp(6)Table. A TCP state transition does not change its identity.
+pub(super) unsafe fn find_connection(row: *const u8, family: u16) -> Result<NsiTcpConnKey, u32> {
+    let layout = Layout {
         tcp: true,
-        family: family as u16,
-        view,
+        family,
+        view: View::Basic,
+    };
+    let size = layout.basic_size();
+    crate::misc::mswsock::storage::readable(row, size as u32)
+        .map_err(|_| ERROR_INVALID_PARAMETER)?;
+    let mut wanted = [0u8; 52];
+    std::ptr::copy_nonoverlapping(row, wanted.as_mut_ptr(), size);
+    // The high words of the port fields are unspecified on Windows.
+    wanted[size - 2..size].fill(0);
+    let first = 4 + (size - 4) / 2;
+    wanted[first - 2..first].fill(0);
+    for endpoint in tcp_rows(NSI_TCP_ALL_TABLE)? {
+        if endpoint.local[..2] != family.to_ne_bytes() || matches!(endpoint.state, 1 | 2) {
+            continue;
+        }
+        let mut encoded = [0u8; 52];
+        layout.write_row(&mut encoded[..size], &endpoint);
+        if encoded[4..size] == wanted[4..size] {
+            return Ok(NsiTcpConnKey { local: endpoint.local, remote: endpoint.remote });
+        }
     }
-    .publish(table, size, order, rows)
+    Err(err::ERROR_NOT_FOUND)
 }
 
 pub(super) unsafe fn udp(

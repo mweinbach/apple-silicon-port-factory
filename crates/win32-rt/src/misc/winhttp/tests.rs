@@ -1,3 +1,7 @@
+mod dav;
+mod service;
+mod socket;
+
 use super::state::{
     find_header, ERROR_INSUFFICIENT_BUFFER, ERROR_WINHTTP_AUTODETECTION_FAILED,
     ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_HEADER_NOT_FOUND,
@@ -1209,6 +1213,7 @@ fn response_decoding_is_bounded_and_preserves_wire_data_on_failure() {
     ];
     for (encoding, flag, bytes) in [("GZip", 1, GZIP), ("deflate", 2, DEFLATE)] {
         let mut response = HttpResponse {
+            peer_certificates: None,
             version: "HTTP/1.1".into(),
             status_code: 200,
             status_text: "OK".into(),
@@ -1248,6 +1253,7 @@ fn wininet_extended_reads_and_seeks_share_the_buffered_http_cursor() {
             HANDLES.with_mut(req, |handle| {
                 let WinHttpHandle::Request(request) = handle else { unreachable!() };
                 request.response = Some(state::HttpResponse {
+                    peer_certificates: None,
                     version: "HTTP/1.1".into(), status_code: 200, status_text: "OK".into(),
                     headers: vec![("Content-Length".into(), "6".into())], body: b"abcdef".to_vec(), read_pos: 0,
                 });
@@ -1384,5 +1390,90 @@ fn end_browser_session_checks_wininet_session_identity() {
         assert_eq!(InternetSetOptionA(session, 42, null(), 0), FALSE);
         assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
         assert_eq!(WinHttpCloseHandle(http), TRUE);
+    }
+}
+
+#[test]
+fn wininet_security_lookup_requires_matching_live_https_response() {
+    use crate::misc::crypt32::CertFreeCertificateChain;
+    use crate::misc::secur32::tests::{TEST_CA_DER, TEST_LEAF_DER};
+    use crate::misc::wininet::InternetGetSecurityInfoByURLA;
+    use std::ptr::{null, null_mut};
+
+    unsafe {
+        let session = InternetOpenA(null(), 1, null(), null(), 0);
+        let conn = InternetConnectA(
+            session,
+            b"local.invalid\0".as_ptr(),
+            443,
+            null(),
+            null(),
+            3,
+            0,
+            0,
+        );
+        let req = HttpOpenRequestA(
+            conn,
+            null(),
+            b"/\0".as_ptr(),
+            null(),
+            null(),
+            null(),
+            0x0080_0000,
+            0,
+        );
+        assert_ne!(req, 0);
+        let host = b"https://LOCAL.invalid/test\0".as_ptr();
+        let mut flags = 0xfe;
+        let mut chain = null_mut();
+        assert_eq!(
+            InternetGetSecurityInfoByURLA(host, &mut chain, &mut flags),
+            FALSE
+        );
+        assert_eq!(flags, 0xfe);
+        assert_eq!(state::send_request_impl(req, None, null(), 0, 0, 0), TRUE);
+        let ok = state::receive_with(req, false, |snap| {
+            assert!(snap.wininet && snap.is_secure);
+            Ok((
+                state::HttpResponse {
+                    version: "HTTP/1.1".into(),
+                    status_code: 200,
+                    status_text: "OK".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    read_pos: 0,
+                    peer_certificates: Some(
+                        vec![TEST_LEAF_DER.to_vec(), TEST_CA_DER.to_vec()].into(),
+                    ),
+                },
+                "https://local.invalid/".into(),
+            ))
+        });
+        assert_eq!(ok, TRUE);
+        for url in [
+            "http://local.invalid/",
+            "https://local.invalid:8443/",
+            "https://other.invalid/",
+        ] {
+            let url = std::ffi::CString::new(url).unwrap();
+            assert_eq!(
+                InternetGetSecurityInfoByURLA(url.as_ptr().cast(), &mut chain, &mut flags),
+                FALSE
+            );
+            assert!(chain.is_null());
+            assert_eq!(flags, 0xfe);
+        }
+        assert_eq!(
+            InternetGetSecurityInfoByURLA(host, &mut chain, &mut flags),
+            TRUE
+        );
+        assert!(!chain.is_null());
+        assert_eq!(flags, 0);
+        assert_eq!(InternetCloseHandle(session), TRUE);
+        assert_eq!(
+            InternetGetSecurityInfoByURLA(host, null_mut(), &mut flags),
+            FALSE
+        );
+        CertFreeCertificateChain(chain);
     }
 }

@@ -178,7 +178,18 @@ pub(super) fn snapshot(family: u8) -> Result<Vec<TableRow>, u32> {
     if interfaces.is_empty() {
         return Err(ERROR_NOT_FOUND);
     }
-    parse(&dump, family, &interfaces)
+    let mut rows = parse(&dump, family, &interfaces)?;
+    if family == DARWIN_AF_INET {
+        for item in crate::misc::iphlpapi::tables::neighbours() {
+            if interfaces.iter().any(|&(_, luid)| luid == item.luid) {
+                let state = if item.permanent { NLNS_PERMANENT } else { NLNS_REACHABLE };
+                let entry = row(item.luid, &item.ip, &item.physical, state, false);
+                rows.retain(|r| r.key != entry.key);
+                rows.push(entry);
+            }
+        }
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

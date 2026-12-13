@@ -24,12 +24,10 @@ use std::collections::HashSet;
 use std::ptr::{addr_of_mut, null_mut, read_unaligned, write_unaligned};
 use std::sync::{Arc, LazyLock, Mutex};
 
-const ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR: u32 = 12178;
 const AUTO_DETECT: u32 = 1;
 const CONFIG_URL: u32 = 2;
 const ALLOW_STATIC: u32 = 0x200;
 const USE_INTERFACE_CONFIG: u32 = 0x800;
-const RUN_OUTPROCESS_ONLY: u32 = 0x20000;
 const REQUEST_ERROR: u32 = 0x0020_0000;
 const GETPROXYFORURL_COMPLETE: u32 = 0x0100_0000;
 const API_GET_PROXY_FOR_URL: usize = 6;
@@ -52,8 +50,17 @@ pub struct WINHTTP_PROXY_RESULT {
     pub entries: *mut WINHTTP_PROXY_RESULT_ENTRY,
 }
 
+#[repr(C)]
+pub struct WINHTTP_PROXY_RESULT_EX {
+    pub result: WINHTTP_PROXY_RESULT,
+    pub detection_handle: HANDLE,
+    pub interface_affinity: u32,
+    _tail: u32,
+}
+
 const _: () = assert!(std::mem::size_of::<WINHTTP_PROXY_RESULT>() == 16);
 const _: () = assert!(std::mem::size_of::<WINHTTP_PROXY_RESULT_ENTRY>() == 32);
+const _: () = assert!(std::mem::size_of::<WINHTTP_PROXY_RESULT_EX>() == 32);
 
 #[derive(Debug, PartialEq)]
 enum Route {
@@ -292,9 +299,12 @@ pub unsafe extern "win64" fn WinHttpGetProxyForUrlEx2(
         log::warn!("WinHttpGetProxyForUrlEx2 cannot select an interface for static proxy settings");
         return err::ERROR_NOT_SUPPORTED;
     }
-    if flags & ALLOW_STATIC == 0 || flags & RUN_OUTPROCESS_ONLY != 0 {
+    if let Err(error) = proxy::check_execution_mode(flags) {
+        return error;
+    }
+    if flags & ALLOW_STATIC == 0 {
         log::warn!("WinHttpGetProxyForUrlEx requires an unavailable discovery service for flags {flags:#x}");
-        return ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR;
+        return proxy::ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR;
     }
     let url = strings::read_wide_z(target, strings::DEFAULT_MAX_STR_LEN);
     let parsed = match url::parse_url_parts(&url) {
@@ -420,6 +430,37 @@ pub unsafe extern "win64" fn WinHttpFreeProxyResult(out: *mut WINHTTP_PROXY_RESU
             .remove(&(entries as usize))
     {
         GlobalFree(entries.cast());
+    }
+}
+
+// Static routes are independent of a detection service and its interfaces.
+// Allocate the same owned prefix as the base API, and publish the remaining
+// fields only once the resolver has successfully produced an entry.
+pub unsafe extern "win64" fn WinHttpGetProxyResultEx(
+    handle: usize,
+    out: *mut WINHTTP_PROXY_RESULT_EX,
+) -> u32 {
+    if out.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let status = WinHttpGetProxyResult(handle, out.cast());
+    if status == 0 {
+        clear_detection(out);
+    }
+    status
+}
+
+unsafe fn clear_detection(out: *mut WINHTTP_PROXY_RESULT_EX) {
+    write_unaligned(addr_of_mut!((*out).detection_handle), null_mut());
+    write_unaligned(addr_of_mut!((*out).interface_affinity), 0);
+    write_unaligned(addr_of_mut!((*out)._tail), 0);
+}
+
+pub unsafe extern "win64" fn WinHttpFreeProxyResultEx(out: *mut WINHTTP_PROXY_RESULT_EX) {
+    if !out.is_null() {
+        WinHttpFreeProxyResult(out.cast());
+        // Never close an arbitrary guest-supplied detection handle.
+        clear_detection(out);
     }
 }
 

@@ -35,7 +35,13 @@ struct Procedure {
     bytes: usize,
 }
 
+struct Oi2Frame {
+    bound: Option<usize>,
+    result: usize,
+}
+
 struct Call {
+    oi2: Option<Oi2Frame>,
     handle: usize,
     desc: usize,
     format: usize,
@@ -70,6 +76,69 @@ unsafe fn parameter(
     Ok((fc, alignment, bytes, bytes))
 }
 
+unsafe fn plan_oi2(
+    call: &Call,
+    frame: &Oi2Frame,
+    client: &Format,
+    desc: &Format,
+    encode: bool,
+) -> MesResult<Procedure> {
+    let (number, values) = super::super::local::serialized_fields(
+        call.desc,
+        call.format,
+        call.stack,
+        frame.bound,
+        call.handle,
+        encode,
+        frame.result,
+    )?;
+    let mut fields = Vec::new();
+    fields
+        .try_reserve_exact(values.len())
+        .map_err(|_| OUT_OF_MEMORY)?;
+    let mut bytes = 0usize;
+    for (address, fc) in values {
+        let (width, native) = stub::scalar_layout(fc)?;
+        check_capacity(address, native)?;
+        access(address, native, !encode)?;
+        let overlaps = |base: usize, size: usize| {
+            address < base.saturating_add(size) && base < address.saturating_add(native)
+        };
+        if !encode
+            && (overlaps(call.handle, size_of::<Message>())
+                || fields
+                    .iter()
+                    .any(|arg: &Argument| overlaps(arg.address, arg.field.native)))
+        {
+            return Err(INVALID_BUFFER);
+        }
+        let wire = bytes.checked_next_multiple_of(width).ok_or(INVALID_BOUND)?;
+        bytes = wire.checked_add(width).ok_or(INVALID_BOUND)?;
+        fields.push(Argument {
+            address,
+            field: Field {
+                memory: 0,
+                wire,
+                native,
+                bytes: width,
+                fc,
+            },
+        });
+    }
+    if bytes == 0 {
+        return Err(UNSUPPORTED);
+    }
+    // MES procedure bodies are rounded to the next 8-byte boundary.
+    let bytes = bytes.checked_next_multiple_of(8).ok_or(INVALID_BOUND)?;
+    Ok(Procedure {
+        interface: client.get(4)?,
+        number,
+        callbacks: desc.get(8)?,
+        fields,
+        bytes,
+    })
+}
+
 impl Call {
     unsafe fn plan(&self, encode: bool) -> MesResult<Procedure> {
         let desc = Format::new(self.desc)?;
@@ -83,6 +152,9 @@ impl Call {
         client.get::<[u8; 96]>(0)?;
         if client.get::<[u8; 20]>(24)? != NDR32 {
             return Err(UNSUPPORTED_SYNTAX);
+        }
+        if let Some(frame) = &self.oi2 {
+            return plan_oi2(self, frame, &client, &desc, encode);
         }
         let format = Format::new(self.format)?;
         let [handle_type, flags] = format.get::<[u8; 2]>(0)?;
@@ -275,10 +347,29 @@ impl Call {
 pub(in super::super) unsafe fn invoke(slots: usize) -> MesResult<()> {
     let [handle, desc, format, stack] = read::<[usize; 4]>(slots, 0)?;
     let call = Call {
+        oi2: None,
         handle,
         desc,
         format,
         stack,
     };
     with_operation(handle, None, |stream| call.run(stream))
+}
+
+pub(in super::super) unsafe fn invoke2(slots: usize) -> MesResult<isize> {
+    let [handle, desc, format] = read::<[usize; 3]>(slots, 0)?;
+    let bound = super::super::com::interpreter::local::variadic_limit(slots)?;
+    let mut result = 0u64;
+    let call = Call {
+        handle,
+        desc,
+        format,
+        stack: slots.checked_add(24).ok_or(BAD)?,
+        oi2: Some(Oi2Frame {
+            bound,
+            result: std::ptr::addr_of_mut!(result) as usize,
+        }),
+    };
+    with_operation(handle, None, |stream| call.run(stream))?;
+    Ok(result as isize)
 }

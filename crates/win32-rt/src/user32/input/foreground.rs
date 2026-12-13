@@ -1,0 +1,75 @@
+//! LockSetForegroundWindow operates inside the virtual desktop. Native
+//! activation and ALT are user gestures and must release the lock.
+use super::*;
+
+static LOCKED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn user_action() {
+    LOCKED.store(false, Ordering::Release);
+}
+
+pub(super) fn permits(target: usize) -> bool {
+    !LOCKED.load(Ordering::Acquire) || ACTIVE.load(Ordering::Acquire) == target
+}
+
+pub unsafe extern "win64" fn LockSetForegroundWindow(code: u32) -> BOOL {
+    match code {
+        1 => {
+            if GetForegroundWindow().is_null() {
+                set_error(err::ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+            LOCKED.store(true, Ordering::Release);
+        }
+        2 => {
+            if !LOCKED.swap(false, Ordering::AcqRel) {
+                set_error(err::ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+        }
+        _ => {
+            set_error(e::INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn SetProcessLaunchForegroundPolicy(pid: u32, flags: u32) -> BOOL {
+    // Wine 12 dlls/user32/win.c and tests/win.c test_SetProcessLaunchForegroundPolicy:
+    // desktop applications lack the shell foreground-policy privilege and always
+    // fail with ERROR_ACCESS_DENIED on Windows.
+    log::warn!(
+        "user32!SetProcessLaunchForegroundPolicy({pid}, {flags:#x}): denied for non-shell guest process"
+    );
+    set_error(err::ERROR_ACCESS_DENIED);
+    FALSE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn user_activation_unlocks_foreground() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            assert_eq!(LockSetForegroundWindow(3), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            let was_active = APP_ACTIVE.swap(true, Ordering::AcqRel);
+            let old = ACTIVE.swap(0x7101, Ordering::AcqRel);
+            assert_eq!(LockSetForegroundWindow(1), TRUE);
+            assert!(permits(0x7101));
+            assert!(!permits(0x7102));
+            user_action();
+            assert!(permits(0x7102));
+            assert_eq!(LockSetForegroundWindow(1), TRUE);
+            assert_eq!(LockSetForegroundWindow(2), TRUE);
+            ACTIVE.store(old, Ordering::Release);
+            APP_ACTIVE.store(was_active, Ordering::Release);
+            crate::teb::set_last_error(0xcafe_cafe);
+            let pid = crate::kernel32::process::GetCurrentProcessId();
+            assert_eq!(SetProcessLaunchForegroundPolicy(pid, 4), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_ACCESS_DENIED);
+        }
+    }
+}

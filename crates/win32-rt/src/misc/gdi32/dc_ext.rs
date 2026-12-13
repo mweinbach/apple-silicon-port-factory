@@ -516,7 +516,8 @@ pub unsafe extern "win64" fn SetRelAbs(hdc: usize, mode: i32) -> i32 {
 }
 
 pub unsafe extern "win64" fn SetMetaRgn(hdc: usize) -> i32 {
-    change_dc_attr(hdc, RGN_ERROR, |dc| {
+    change_device_attr(hdc, RGN_ERROR, |dc| {
+        if dc.clip_rgn.is_some() && !dc.emf_attr(28, &[]) { return RGN_ERROR; }
         if let Some(app) = dc.clip_rgn.take() {
             dc.meta_rgn = Some(dc.combined_clip.take().unwrap_or(app));
         }

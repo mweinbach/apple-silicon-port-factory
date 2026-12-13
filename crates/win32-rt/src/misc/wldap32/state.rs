@@ -7,7 +7,7 @@
 //! A read holds the owner's Arc across the entire copy or cursor operation.
 
 use super::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 
 pub(super) fn fresh_handle() -> usize {
@@ -236,8 +236,11 @@ pub(super) struct LdapSession {
     pub(super) server_controls: Vec<Control>,
     pub(super) error: u32,
     pub(super) next_msg_id: u32,
-    pub(super) stream: Option<TcpStream>,
+    pub(super) stream: Option<LdapStream>,
+    pub(super) tls_required: bool,
     pub(super) pending: HashMap<u32, u8>,
+    pub(super) bind: BindPhase,
+    pub(super) extended: HashSet<u32>,
     pub(super) pages: HashMap<usize, pages::Page>,
     pub(super) input: Vec<u8>,
     pub(super) received: VecDeque<wire::Frame>,
@@ -319,18 +322,34 @@ impl LdapSession {
         }
     }
 
-    pub(super) fn alloc_msg_id(&mut self) -> u32 {
-        loop {
-            let id = self.next_msg_id;
-            self.next_msg_id = if id == i32::MAX as u32 { 1 } else { id + 1 };
-            if !self.pending.contains_key(&id) {
-                let p = self.header.0 as *mut SessionHeader;
-                unsafe {
-                    ptr::addr_of_mut!((*p).id).write_unaligned(id);
-                }
-                return id;
-            }
+    fn following_id(id: u32) -> u32 {
+        if id == i32::MAX as u32 {
+            1
+        } else {
+            id + 1
         }
+    }
+
+    pub(super) fn available_id(&self) -> u32 {
+        let mut id = self.next_msg_id;
+        while self.pending.contains_key(&id) || self.extended.contains(&id) {
+            id = Self::following_id(id);
+        }
+        id
+    }
+
+    pub(super) fn record_id(&mut self, id: u32) {
+        self.next_msg_id = Self::following_id(id);
+        let p = self.header.0 as *mut SessionHeader;
+        unsafe {
+            ptr::addr_of_mut!((*p).id).write_unaligned(id);
+        }
+    }
+
+    pub(super) fn alloc_msg_id(&mut self) -> u32 {
+        let id = self.available_id();
+        self.record_id(id);
+        id
     }
 }
 
@@ -389,7 +408,10 @@ unsafe fn init<T: Copy>(host: *const T, port: u32, kind: Transport) -> Result<us
         error: 0,
         next_msg_id: 1,
         stream: None,
+        tls_required: false,
         pending: HashMap::new(),
+        bind: BindPhase::Idle,
+        extended: HashSet::new(),
         pages: HashMap::new(),
         input: Vec::new(),
         received: VecDeque::new(),
@@ -431,8 +453,8 @@ pub unsafe extern "win64" fn ldap_openW(host: LPCWSTR, port: u32) -> usize {
     new_session(host, port, Transport::Tcp)
 }
 
-// SSL contexts are useful offline. The transport rejects all secure
-// requests until there is a secure LDAP implementation. Never fall back.
+// Implicit LDAPS remains distinct from a StartTLS upgrade on an existing
+// TCP session. Unsupported implicit sessions must never fall back to TCP.
 pub unsafe extern "win64" fn ldap_sslinitA(host: LPCSTR, port: u32, secure: i32) -> usize {
     new_session(
         host,
@@ -483,12 +505,22 @@ pub unsafe extern "win64" fn ldap_unbind_s(ld: usize) -> u32 {
     let mut state = owner.lock().unwrap_or_else(|e| e.into_inner());
     state.closed = true;
     state.publish();
+    // RFC 4511 §4.2.1 forbids sending even an UnbindRequest while a
+    // BindResponse is outstanding. Close the underlying connection instead.
+    if state.bind.pending() {
+        state.stream.take();
+        return LDAP_SUCCESS;
+    }
     if let Some(mut stream) = state.stream.take().filter(|_| !is_offline()) {
         let mut body = ber_integer(state.alloc_msg_id().into());
         body.extend_from_slice(&ber_tlv(TAG_UNBIND_REQUEST, &[]));
-        if let Err(e) = stream.write_all(&ber_tlv(TAG_SEQUENCE, &body)) {
+        if let Err(e) = stream
+            .write_all(&ber_tlv(TAG_SEQUENCE, &body))
+            .and_then(|_| stream.flush())
+        {
             return map_io_err(&e);
         }
+        stream.send_close_notify();
     }
     LDAP_SUCCESS
 }

@@ -99,14 +99,14 @@ impl Binary {
     }
 }
 
-pub(in crate::misc) unsafe extern "win64" fn dnorm(words: *mut u16) -> i16 {
+pub(crate) unsafe extern "win64" fn dnorm(words: *mut u16) -> i16 {
     let value = words.cast::<u64>();
     let (result, exponent) = DOUBLE.normalize(value.read_unaligned());
     value.write_unaligned(result);
     exponent
 }
 
-pub(in crate::misc) unsafe extern "win64" fn fdnorm(words: *mut u16) -> i16 {
+pub(crate) unsafe extern "win64" fn fdnorm(words: *mut u16) -> i16 {
     let value = words.cast::<u32>();
     let (result, exponent) = SINGLE.normalize(value.read_unaligned() as u64);
     value.write_unaligned(result as u32);
@@ -182,9 +182,83 @@ pub(in crate::misc) unsafe extern "win64" fn poly(
 }
 crate::win64_bridge!(fn poly(f64, *const f64, i32) -> f64);
 
+// The VC8 double-underscore entry points are the internal decimal
+// conversions. The single-underscore variants go through strtod and
+// report a CRT errno. These instead accumulate base-10^9 words and
+// merge a range flag into an initially clear status word.
+macro_rules! decimal80 {
+    ($name:ident, $ty:ty, $count:literal, $scale:ident) => {
+        pub(in crate::misc) unsafe extern "win64" fn $name(
+            source: *const u8,
+            end: *mut *mut u8,
+            power: i32,
+            error: *mut i32,
+        ) -> $ty {
+            let mut cursor = source;
+            let kind = super::tentox::stopfx::<false>(&mut cursor, end);
+            if !error.is_null() {
+                error.write_unaligned(0);
+            }
+            if !end.is_null() {
+                end.write_unaligned(std::ptr::null_mut());
+            }
+            let result = match kind & !8 {
+                1 => {
+                    let mut words = [0i32; $count + 1];
+                    let count =
+                        super::tentox::stoflt(source, cursor, end, words.as_mut_ptr(), $count);
+                    let mut value: $ty = 0.0;
+                    for &word in &words[1..][..count as usize] {
+                        value = value * 1e9 + word as $ty;
+                    }
+                    super::tentox::$scale(value, words[0].wrapping_add(power), error)
+                }
+                3 => <$ty>::INFINITY,
+                4 => <$ty>::NAN,
+                _ => 0.0,
+            };
+            if kind & 8 != 0 {
+                -result
+            } else {
+                result
+            }
+        }
+    };
+}
+
+decimal80!(stod80, f64, 2, dtentox);
+decimal80!(stof80, f32, 1, fdtentox);
+crate::win64_bridge!(fn stod80(*const u8, *mut *mut u8, i32, *mut i32) -> f64);
+crate::win64_bridge!(fn stof80(*const u8, *mut *mut u8, i32, *mut i32) -> f32);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_vc8_decimal_uses_legacy_prefixes_and_a_range_bit() {
+        unsafe {
+            let source = b" -123456789.875e+2x\0";
+            let mut end = std::ptr::null_mut();
+            let mut guarded = [0x73u8; 6];
+            let error = guarded.as_mut_ptr().add(1).cast::<i32>();
+            assert_eq!(stod80(source.as_ptr(), &mut end, -2, error), -123456789.875);
+            assert_eq!(end.cast_const(), source.as_ptr().add(18));
+            assert_eq!(error.read_unaligned(), 0);
+            let hex = b"0x12\0";
+            assert_eq!(stof80(hex.as_ptr(), &mut end, 0, error), 0.0);
+            assert_eq!(end.cast_const(), hex.as_ptr().add(1));
+            let old = crate::ucrt::errno::get();
+            assert_eq!(
+                stof80(b"1e99\0".as_ptr(), &mut end, 0, error),
+                f32::INFINITY
+            );
+            assert_eq!(error.read_unaligned(), 1);
+            assert_eq!(crate::ucrt::errno::get(), crate::ucrt::errno::ERANGE);
+            crate::ucrt::errno::set(old);
+            assert_eq!((guarded[0], guarded[5]), (0x73, 0x73));
+        }
+    }
 
     #[test]
     fn normalize_and_unscale_each_subnormal_power_of_two() {

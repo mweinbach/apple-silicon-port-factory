@@ -45,9 +45,11 @@ int main(void) {
     CHECK(!f_RegCreateKeyExW(HKEY_CURRENT_USER, subtree, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL,
                              &root, &disposition));
     CHECK(disposition == REG_CREATED_NEW_KEY);
+    CHECK(f_RegCreateKeyExW(root, L"Software", 0, NULL, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS,
+                            NULL, &child, NULL) == ERROR_CHILD_MUST_BE_VOLATILE);
     CHECK(!f_RegCreateKeyExW(
         root, L"Software\\Microsoft\\Cryptography\\OID\\EncodingType 1\\TestDefaultEntry\\DEFAULT", 0, NULL,
-        0, KEY_ALL_ACCESS, NULL, &child, NULL));
+        REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &child, NULL));
     static const WCHAR list[] = L"alpha.dll\0m\u00fcnchen.dll\0";
     const DWORD units = sizeof(list) / 2;
     CHECK(!f_RegSetValueExW(child, L"Dll", 0, REG_MULTI_SZ, (const BYTE *)list, sizeof(list)));

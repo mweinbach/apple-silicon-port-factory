@@ -92,13 +92,13 @@ pub unsafe extern "win64" fn NtUserGetCursorFrameInfo(
 
 pub unsafe extern "win64" fn NtUserGetIconSize(
     handle: usize,
-    _step: u32,
+    step: u32,
     width: *mut i32,
     height: *mut i32,
 ) -> BOOL {
-    // Only static frames exist in this runtime. As in get_icon_frame_ptr,
-    // any step selects the single frame and height includes both mask planes.
-    let Some((w, h)) = cursor::icon_dimensions(handle) else {
+    // Any step selects a static frame. Animated cursors index the sequence.
+    // Height includes both mask planes.
+    let Some((w, h)) = super::icon_step(handle, step).and_then(cursor::icon_dimensions) else {
         crate::teb::set_last_error(crate::user32::e::INVALID_CURSOR_HANDLE);
         return FALSE;
     };

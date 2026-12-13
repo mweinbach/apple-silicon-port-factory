@@ -104,7 +104,7 @@ fn record(host: &str, port: u16, display: &str, selector: &str, kind: u32) -> Re
     ))
 }
 
-fn parse(record: &str) -> Result<u32, u32> {
+pub(in crate::misc) fn parse(record: &str) -> Result<u32, u32> {
     let mut fields = record
         .strip_suffix("\r\n")
         .ok_or(INVALID_LOCATOR)?

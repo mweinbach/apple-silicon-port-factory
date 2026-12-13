@@ -10,7 +10,9 @@
 //! Microsoft STL vs-2019-16.5 stl/inc/xloctime defines the v14x layout
 //! and _Getvals, _Getint, and unsigned-short overloads missing from Wine.
 //! The additional _Ampm pointer moves dateorder and _Cvt by eight bytes.
-//! Pre-v14x layouts are kept in legacy, including their delete strides.
+//! VC11 and VC12 already have the third table and an 88-byte
+//! time_get, but still use a one-pointer locale and the older parser.
+//! VC10 and earlier use a 48-byte facet with no AM/PM table.
 //! v14x formatted extraction follows Microsoft STL vs-2022-17.14 xloctime
 //! (_Getint_v2 and get), including adjacent fixed-width numeric fields.
 //! Wine's extra %F, %u, and %% conversions remain supported.
@@ -241,8 +243,7 @@ impl Variant {
         }
         let order = match self.abi {
             Abi::Old(_) => return legacy::initialize(this, self.kind),
-            Abi::V110 => legacy::ORDER_OFFSET,
-            Abi::Modern => offset_of!(TimeGet, order),
+            Abi::V110 | Abi::Modern => offset_of!(TimeGet, order),
         };
         if !self.values(this, info, self.kind) {
             return false;
@@ -257,13 +258,7 @@ impl Variant {
         if this.is_null() {
             return false;
         }
-        let modern = matches!(self.abi, Abi::Modern);
-        let offset = if modern {
-            offset_of!(TimeGet, cvt)
-        } else {
-            legacy::CVT_OFFSET
-        };
-        let cvt = field_ptr::<_, Cvtvec>(this, offset);
+        let cvt = field_ptr::<_, Cvtvec>(this, offset_of!(TimeGet, cvt));
         mpw_getcvt(cvt);
         let page = read_field(cvt, offset_of!(Cvtvec, page));
 
@@ -286,23 +281,16 @@ impl Variant {
         };
         write_field(this, offset_of!(TimeGet, days), days);
         write_field(this, offset_of!(TimeGet, months), months);
-        let mut ok = !days.is_null() && !months.is_null();
-        if modern {
-            // MSVC supplies this table independently of the selected LC_TIME.
-            let ampm: *mut c_void = if kind == Kind::Char {
-                _strdup(c":AM:am:PM:pm".as_ptr().cast()).cast()
-            } else {
-                _wcsdup(crate::strings::to_wide_z(":AM:am:PM:pm").as_ptr()).cast()
-            };
-            write_field(this, offset_of!(TimeGet, ampm), ampm);
-            ok &= !ampm.is_null();
-        }
+        // MSVC supplies this table independently of the selected LC_TIME.
+        let ampm: *mut c_void = if kind == Kind::Char {
+            _strdup(c":AM:am:PM:pm".as_ptr().cast()).cast()
+        } else {
+            _wcsdup(crate::strings::to_wide_z(":AM:am:PM:pm").as_ptr()).cast()
+        };
+        write_field(this, offset_of!(TimeGet, ampm), ampm);
+        let ok = !days.is_null() && !months.is_null() && !ampm.is_null();
         if !ok {
-            if modern {
-                tidy(this);
-            } else {
-                legacy::tidy(this);
-            }
+            tidy(this);
         }
         ok
     }
@@ -347,8 +335,7 @@ impl Variant {
         if !out.is_null() && out.read_unaligned().is_null() {
             let bytes = match self.abi {
                 Abi::Old(_) => size_of::<legacy::TimeGet100>(),
-                Abi::V110 => size_of::<legacy::TimeGet110>(),
-                Abi::Modern => size_of::<TimeGet>(),
+                Abi::V110 | Abi::Modern => size_of::<TimeGet>(),
             };
             let obj = heap::calloc(1, bytes).cast::<TimeGet>();
             if !obj.is_null() {
@@ -373,7 +360,7 @@ impl Variant {
     }
 }
 
-// The explicit instantiation in all three v14x classes has a wchar_t tag.
+// The explicit instantiation in all three VC11+ classes has a wchar_t tag.
 pub(in crate::misc) unsafe extern "win64" fn getvals_wide(
     this: *mut TimeGet,
     _tag: u16,
@@ -687,8 +674,7 @@ impl Parser {
 
     unsafe fn date(&mut self) {
         let order = match self.variant.abi {
-            Abi::Modern => date_order(self.this),
-            Abi::V110 => legacy::date_order(self.this),
+            Abi::V110 | Abi::Modern => date_order(self.this),
             Abi::Old(_) => legacy::old_date_order(self.this),
         };
         let modern = matches!(self.variant.abi, Abi::Modern);
@@ -799,7 +785,7 @@ impl Parser {
     }
 
     unsafe fn meridiem(&mut self) {
-        if matches!(self.variant.abi, Abi::Modern) {
+        if !matches!(self.variant.abi, Abi::Old(_)) {
             match self.match_name(offset_of!(TimeGet, ampm), 4) {
                 Some(0) => (),
                 Some(1) => {
@@ -1300,9 +1286,11 @@ specialization!(
     do_date_order
 );
 
+pub(in crate::misc) mod base;
 pub(in crate::misc) mod legacy;
 
 pub(super) fn register_static_vtables() {
+    base::register();
     legacy::register_static_vtables();
     for table in [&narrow::VTABLE, &wide::VTABLE, &short::VTABLE] {
         super::rtti::register_slots(&table.slots);
@@ -1874,7 +1862,7 @@ mod tests {
                         table,
                         &format!("?get_time@{class}QEBA?AV{it}V32@0AEAVios_base@2@AEAHPEAUtm@@@Z"),
                     ));
-                    let mut bytes = [0xa5u8; 82];
+                    let mut bytes = [0xa5u8; 90];
                     let obj = bytes.as_mut_ptr().add(1).cast::<TimeGet>();
                     let refs = 0x1_0000_0003usize;
                     assert_eq!(ctor(obj, refs), obj);
@@ -1895,7 +1883,12 @@ mod tests {
                     for i in 0..n {
                         assert!(!vptr.cast::<Ptr>().add(i).read_unaligned().0.is_null());
                     }
-                    write_field(obj, legacy::ORDER_OFFSET, 1i32);
+                    let order = if old.is_some() {
+                        legacy::ORDER_OFFSET
+                    } else {
+                        offset_of!(TimeGet, order)
+                    };
+                    write_field(obj, order, 1i32);
                     let (tm, state, left, look) =
                         sample_version(kind, old, "29/February/2024!", |a| a.part(date, obj));
                     assert_eq!((state, left, look), (0, 1, Some(33)), "{old:?} {kind:?}");
@@ -1918,9 +1911,9 @@ mod tests {
                     if old.is_some() {
                         legacy::old_dtor(obj);
                     } else {
-                        legacy::dtor(obj);
+                        dtor(obj);
                     }
-                    let size = if old.is_some() { 48 } else { 80 };
+                    let size = if old.is_some() { 48 } else { 88 };
                     assert_eq!((bytes[0], bytes[size + 1]), (0xa5, 0xa5));
                 }
             }
@@ -1994,7 +1987,10 @@ mod tests {
 
     #[test]
     fn explicit_wchar_getvals_owns_three_wide_tables_and_preserves_dateorder() {
-        for exports in MODERN_EXPORTS {
+        for exports in MODERN_EXPORTS.into_iter().chain([
+            crate::misc::msvcp110::EXTRA_EXPORTS,
+            crate::misc::msvcp120::EXTRA_EXPORTS,
+        ]) {
             unsafe {
                 for tag in ["D", "G", "_W"] {
                     let (class, _) = fixture_names(tag);

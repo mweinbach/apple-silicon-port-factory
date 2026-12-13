@@ -78,6 +78,15 @@ fn calculate(length: u32, mut read: impl FnMut(usize, &mut [u8]) -> bool) -> Opt
     })
 }
 
+pub(super) fn bytes_checksum(bytes: &[u8]) -> Option<u32> {
+    let calculated = calculate(u32::try_from(bytes.len()).ok()?, |offset, dst| {
+        dst.copy_from_slice(&bytes[offset..offset + dst.len()]);
+        true
+    })?;
+    calculated.nt_offset?;
+    Some(calculated.calculated)
+}
+
 /// Compute the stored and calculated PE checksums without reopening a path
 /// or disturbing the file position. MSI uses this for REINSTALLMODE=c.
 pub(crate) fn file_checksums(file: &std::fs::File) -> Option<(u32, u32)> {

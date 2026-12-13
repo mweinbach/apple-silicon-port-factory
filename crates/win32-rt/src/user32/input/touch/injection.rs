@@ -461,7 +461,7 @@ fn allocate_pointer(used: &mut HashSet<u32>) -> Result<u32, u32> {
 }
 
 unsafe fn inject(device_id: usize, raw: *const u8, count: usize) -> Result<(), u32> {
-    if !misc::station::on_interactive_station() {
+    if super::super::groups::injection_blocked() || !misc::station::on_interactive_station() {
         return Err(err::ERROR_ACCESS_DENIED);
     }
     let (device, mut used) = {
@@ -481,7 +481,7 @@ unsafe fn inject(device_id: usize, raw: *const u8, count: usize) -> Result<(), u
         let p = sample.pointer();
         let old = device.active.get(&p.id).map(Contact::pointer);
         validate(old, p)?;
-        if device.kind == PT_TOUCH && p.flags & UP != 0 && old.is_some_and(|v| v.pixel != p.pixel) {
+        if device.kind == PT_TOUCH && p.flags & UP != 0 && old.is_some_and(|v| v.raw_pixel != p.pixel) {
             cancel = true;
         }
     }
@@ -508,10 +508,20 @@ unsafe fn inject(device_id: usize, raw: *const u8, count: usize) -> Result<(), u
     let dpi = window::dpi();
     let mut next = BTreeMap::new();
     for sample in &mut samples {
+        let touch_down = match *sample {
+            Contact::Touch(t) if t.pointer.flags & DOWN != 0 => Some(t),
+            _ => None,
+        };
         let p = sample.pointer_mut();
+        if !cancel {
+            p.raw_pixel = p.pixel;
+        }
         let requested_id = p.id;
         let old = device.active.get(&requested_id).map(Contact::pointer);
         if let Some(old) = old {
+            if old.raw_pixel == p.raw_pixel {
+                p.pixel = old.pixel;
+            }
             p.target = old.target;
             p.id = old.id;
             p.flags |= old.flags & PRIMARY;
@@ -523,6 +533,11 @@ unsafe fn inject(device_id: usize, raw: *const u8, count: usize) -> Result<(), u
                 return Err(e::INVALID_WINDOW_HANDLE);
             }
             p.id = allocate_pointer(&mut used)?;
+            if let Some(touch) = touch_down {
+                if let Some(hit) = proximity::adjust(touch, p.id, p.target) {
+                    p.pixel = hit;
+                }
+            }
             p.flags |= NEW;
             if primary {
                 p.flags |= PRIMARY;
@@ -542,8 +557,10 @@ unsafe fn inject(device_id: usize, raw: *const u8, count: usize) -> Result<(), u
             x: himetric(i64::from(p.pixel.x) - i64::from(screen.left), dpi),
             y: himetric(i64::from(p.pixel.y) - i64::from(screen.top), dpi),
         };
-        p.raw_pixel = p.pixel;
-        p.raw_metric = p.metric;
+        p.raw_metric = POINT {
+            x: himetric(i64::from(p.raw_pixel.x) - i64::from(screen.left), dpi),
+            y: himetric(i64::from(p.raw_pixel.y) - i64::from(screen.top), dpi),
+        };
         p.input = 0;
         p.keys = (u32::from(super::super::shift_down()) << 2)
             | (u32::from(super::super::async_down(0x11)) << 3);

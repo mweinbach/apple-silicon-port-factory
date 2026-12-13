@@ -10,6 +10,7 @@ pub mod api_sets;
 pub mod crt_forwards;
 pub mod d3dx_forwards;
 pub mod dll_map;
+pub mod wine;
 pub mod knobs;
 pub mod manifest;
 pub mod middleware;

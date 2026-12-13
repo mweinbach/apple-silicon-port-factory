@@ -66,9 +66,20 @@ fn load_feature(name: &str, default: bool) -> bool {
     default
 }
 
+// Zone mappings and action policies are read through the guest registry on
+// every query. IEHarden is the only ZoneMap entry we retain between calls.
+static ESC: Mutex<Option<bool>> = Mutex::new(None);
+
 pub(in crate::misc) unsafe extern "win64" fn IsInternetESCEnabledLocal() -> BOOL {
-    static ESC: OnceLock<bool> = OnceLock::new();
-    *ESC.get_or_init(|| registry_dword(HKCU, zones::ZONE_MAP, "IEHarden").unwrap_or(0) != 0) as BOOL
+    let mut cached = ESC.lock().unwrap_or_else(|e| e.into_inner());
+    *cached
+        .get_or_insert_with(|| registry_dword(HKCU, zones::ZONE_MAP, "IEHarden").unwrap_or(0) != 0)
+        as BOOL
+}
+
+pub(super) unsafe extern "win64" fn flush_zones_cache() {
+    // Do not invalidate feature overrides made by CoInternetSetFeatureEnabled.
+    *ESC.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub unsafe extern "win64" fn CoInternetIsFeatureEnabled(feature: u32, flags: u32) -> HRESULT {
@@ -194,6 +205,17 @@ pub unsafe extern "win64" fn CoInternetIsFeatureZoneElevationEnabled(
 mod tests {
     use super::*;
     use std::ptr::{null, null_mut};
+
+    #[test]
+    fn flushing_discards_the_cached_zone_map_value() {
+        unsafe {
+            let actual = IsInternetESCEnabledLocal();
+            *ESC.lock().unwrap() = Some(actual == 0);
+            assert_ne!(IsInternetESCEnabledLocal(), actual);
+            flush_zones_cache();
+            assert_eq!(IsInternetESCEnabledLocal(), actual);
+        }
+    }
 
     #[repr(C)]
     struct GuestManager {

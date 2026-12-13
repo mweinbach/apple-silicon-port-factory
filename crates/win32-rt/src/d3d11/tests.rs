@@ -6,11 +6,48 @@ fn kmt_adapter_forwards_share_the_gdi_handle_namespace() {
     for name in [
         "D3DKMTCheckVidPnExclusiveOwnership",
         "D3DKMTCloseAdapter",
+        "D3DKMTCreateAllocation",
+        "D3DKMTCreateDevice",
+        "D3DKMTCreateSynchronizationObject",
+        "D3DKMTDestroyAllocation",
+        "D3DKMTDestroyDevice",
+        "D3DKMTDestroySynchronizationObject",
+        "D3DKMTEscape",
         "D3DKMTOpenAdapterFromGdiDisplayName",
+        "D3DKMTOpenAdapterFromHdc",
+        "D3DKMTOpenResource",
         "D3DKMTQueryAdapterInfo",
+        "D3DKMTQueryResourceInfo",
+        "D3DKMTSetVidPnSourceOwner",
     ] {
         let d3d = crate::lookup("d3d11.dll", name).unwrap();
         assert_eq!(Some(d3d), crate::lookup("gdi32.dll", name), "{name}");
+    }
+    for operation in [
+        "CreateContext",
+        "DestroyContext",
+        "GetContextSchedulingPriority",
+        "GetDeviceState",
+        "GetRuntimeData",
+        "Lock",
+        "QueryAllocationResidency",
+        "Render",
+        "SetAllocationPriority",
+        "SetContextSchedulingPriority",
+        "SignalSynchronizationObject",
+        "GetDisplayModeList",
+        "GetMultisampleMethodList",
+        "GetSharedPrimaryHandle",
+        "Present",
+        "SetDisplayMode",
+        "SetGammaRamp",
+        "Unlock",
+        "WaitForSynchronizationObject",
+        "WaitForVerticalBlankEvent",
+    ] {
+        let d3d = crate::lookup("d3d11.dll", &format!("D3DKMT{operation}")).unwrap();
+        let win = crate::lookup("win32u.dll", &format!("NtGdiDdDDI{operation}"));
+        assert_eq!(Some(d3d), win, "{operation}");
     }
     assert!(crate::lookup("d3d11.dll", "D3DKMTEnumAdapters2").is_none());
     unsafe {

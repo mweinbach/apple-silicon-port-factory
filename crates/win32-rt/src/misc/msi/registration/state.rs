@@ -64,9 +64,28 @@ fn windows_installer_value(key: &Key) -> Option<u32> {
     product::dword(key, "WindowsInstaller").ok().flatten()
 }
 
-fn is_source(path: &str) -> bool {
+pub(super) fn is_source(path: &str) -> bool {
     let b = path.as_bytes();
-    b.len() > 2 && b[0].is_ascii_digit() && b[1].is_ascii_digit()
+    b.len() > 2 && b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[2] != b':'
+}
+
+/// A run-from-source registration is relative to this product's source,
+/// never to the installation cache or the host process's working directory.
+pub(super) fn install_source(sid: &str, code: &str) -> Result<Option<String>, u32> {
+    let Some(key) = user_product(sid, code, "InstallProperties") else {
+        return Ok(None);
+    };
+    let Some(dir) = key.text("InstallSource")?.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut root = dir.replace('/', "\\");
+    if !root.ends_with('\\') {
+        root.push('\\');
+    }
+    if root.contains('%') || !filelist::valid_cache_path(&format!("{root}media")) {
+        return Err(ERROR_BAD_CONFIGURATION);
+    }
+    Ok(Some(root))
 }
 
 pub(in crate::misc::msi) fn feature_state(
@@ -121,6 +140,16 @@ pub(in crate::misc::msi) fn component_registration(
     sid: Option<&str>,
     context: u32,
 ) -> Result<(bool, String), INSTALLSTATE> {
+    let (installed, value, _) = registration_path(product, component, sid, context)?;
+    Ok((installed, value))
+}
+
+fn registration_path(
+    product: &str,
+    component: &str,
+    sid: Option<&str>,
+    context: u32,
+) -> Result<(bool, String, String), INSTALLSTATE> {
     let code = packed(product).ok_or(INSTALLSTATE_INVALIDARG)?;
     let comp = packed(component).ok_or(INSTALLSTATE_INVALIDARG)?;
     let sid = enumeration_user(sid, context).map_err(|_| INSTALLSTATE_INVALIDARG)?;
@@ -160,7 +189,7 @@ pub(in crate::misc::msi) fn component_registration(
                 .as_ref()
                 .and_then(windows_installer_value)
                 .is_some();
-        return Ok((installed, path));
+        return Ok((installed, path, candidate.to_owned()));
     }
     Err(INSTALLSTATE_UNKNOWN)
 }
@@ -171,7 +200,25 @@ pub(in crate::misc::msi) fn component_path(
     sid: Option<&str>,
     context: u32,
 ) -> Result<(INSTALLSTATE, String), INSTALLSTATE> {
-    let (installed, path) = component_registration(product, component, sid, context)?;
+    let (installed, path, owner) = registration_path(product, component, sid, context)?;
+    if installed && is_source(&path) {
+        let code = packed(product).ok_or(INSTALLSTATE_INVALIDARG)?;
+        let root = install_source(&owner, &code)
+            .map_err(|_| INSTALLSTATE_BADCONFIG)?
+            .ok_or(INSTALLSTATE_SOURCEABSENT)?;
+        // Wine stores DD\relative. Older registrations can omit the slash.
+        let suffix = path[2..].strip_prefix('\\').unwrap_or(&path[2..]);
+        let full = format!("{root}{suffix}");
+        if full.contains('%') || !filelist::valid_cache_path(&full) {
+            return Err(INSTALLSTATE_BADCONFIG);
+        }
+        let state = if feature::installed_file_exists(&full) {
+            INSTALLSTATE_SOURCE
+        } else {
+            INSTALLSTATE_SOURCEABSENT
+        };
+        return Ok((state, full));
+    }
     let present = installed && feature::installed_path_exists(&path);
     let state = if present {
         INSTALLSTATE_LOCAL
@@ -219,7 +266,7 @@ unsafe fn query_component(
     let (path, size) = key.sized_text(&code)?.ok_or(ERROR_UNKNOWN_COMPONENT)?;
     let state = if size == 0 {
         INSTALLSTATE_NOTUSED
-    } else if is_source(&path) && path.as_bytes()[2] != b':' {
+    } else if is_source(&path) {
         INSTALLSTATE_SOURCE
     } else {
         INSTALLSTATE_LOCAL

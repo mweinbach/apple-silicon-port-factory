@@ -72,6 +72,10 @@ pub(super) fn fixture(ini: &str, version: u16) -> Resources {
         ),
         (Text("SIZENAMES"), vec![(Id(1), utf16("Normal\0Large\0\0"))]),
         (
+            Text("STREAM"),
+            vec![(Id(17), vec![0x81, 0, 0xff, 0x23, 0x71])],
+        ),
+        (
             Text("TEXTFILE"),
             vec![
                 (Text("LARGE_INI"), utf16("[Edit.EditText]\r\nBorderSize=8")),
@@ -102,7 +106,7 @@ pub(super) fn fixture(ini: &str, version: u16) -> Resources {
         ),
     ];
     let mut bytes = vec![0; 16 + groups.len() * 8];
-    put(&mut bytes, 12, 5 | 2 << 16);
+    put(&mut bytes, 12, 6 | 2 << 16);
     for (i, (kind, entries)) in groups.into_iter().enumerate() {
         let key = name(&mut bytes, kind);
         let subdir = bytes.len();
@@ -1113,5 +1117,72 @@ fn compressed_and_bitfield_strips_draw_pixels_and_reuse_their_direct_handle() {
         assert_eq!(gdi::GetObjectType(original), 0);
         assert_ne!(gdi::DeleteDC(dc), FALSE);
         assert_ne!(gdi::DeleteObject(target), FALSE);
+    }
+}
+
+#[test]
+fn streams_borrow_the_selected_pe_resource_and_keep_failed_outputs_intact() {
+    let ini = "[Button]\nStream=#17\n[Button.Pushbutton]\nAtlasImage=17\nAtlasRect=1,2,3,4\n\
+        [Button.Pushbutton(Hot)]\nStream=65536\n[Button.Checkbox]\nStream=18\n";
+    let style = Arc::new(Style::parse(fixture(ini, 3), &selection()).unwrap());
+    let direct = style.resources.get(Text("STREAM"), Id(17)).unwrap();
+    let theme = register(Class::find(style.clone(), "Button", None, 96).unwrap());
+    let mut odd = [0xceu8; 15];
+    let stream = odd.as_mut_ptr().wrapping_add(1).cast();
+    let len = odd.as_mut_ptr().wrapping_add(9).cast();
+    assert_eq!(
+        crate::lookup("uxtheme.dll", "GetThemeStream"),
+        Some(GetThemeStream as *const ())
+    );
+    unsafe {
+        assert_eq!(
+            GetThemeStream(theme, 1, 1, 214, stream, len, null_mut()),
+            S_OK
+        );
+        assert_eq!(stream.read_unaligned(), direct.as_ptr().cast());
+        assert_eq!(len.read_unaligned(), 5);
+        assert_eq!((odd[0], odd[13], odd[14]), (0xce, 0xce, 0xce));
+        let before = odd;
+        assert_eq!(
+            GetThemeStream(theme, 1, 1, 214, stream, null_mut(), null_mut()),
+            E_POINTER
+        );
+        assert_eq!(
+            GetThemeStream(theme, 1, 1, 214, stream, stream.cast(), null_mut()),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            GetThemeStream(theme, 1, 1, 214, stream, len, 1usize as HMODULE),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            GetThemeStream(theme, 1, 2, 214, stream, len, null_mut()),
+            BAD_FORMAT
+        );
+        assert_eq!(
+            GetThemeStream(theme, 3, 1, 214, stream, len, null_mut()),
+            E_PROP_ID_UNSUPPORTED
+        );
+        assert_eq!(
+            GetThemeStream(theme, 1, 0, 8000, stream, len, null_mut()),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            GetThemeStream(theme, 1, 0, 8000, stream, len, 1usize as HMODULE),
+            E_HANDLE
+        );
+        assert_eq!(
+            GetThemeStream(theme, 1, 0, 8002, stream, len, null_mut()),
+            E_PROP_ID_UNSUPPORTED
+        );
+        let mut rect = RECT::new(0, 0, 0, 0);
+        assert_eq!(GetThemeRect(theme, 1, 0, 8002, &mut rect), S_OK);
+        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (1, 2, 3, 4));
+        assert_eq!(CloseThemeData(theme), S_OK);
+        assert_eq!(
+            GetThemeStream(theme, 1, 1, 214, stream, len, null_mut()),
+            E_HANDLE
+        );
+        assert_eq!(before, odd);
     }
 }

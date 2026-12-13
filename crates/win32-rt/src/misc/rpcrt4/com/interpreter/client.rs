@@ -51,9 +51,9 @@ pub(in super::super::super) unsafe extern "win64" fn variadic(slots: *const u64)
 }
 
 #[derive(Default)]
-struct Arguments {
-    values: [Value; MAX_PARAMS],
-    destinations: [(usize, usize); MAX_PARAMS],
+pub(super) struct Arguments {
+    pub(super) values: [Value; MAX_PARAMS],
+    pub(super) destinations: [(usize, usize); MAX_PARAMS],
 }
 
 unsafe fn reference(address: usize, size: usize, writing: bool) -> Result<()> {
@@ -72,8 +72,12 @@ impl Arguments {
         // One slot for This, then all arguments except the return value.
         let slots = Format::new(stack)?;
         let object = slots.get::<usize>(0)?;
+        Ok((object, Self::capture(proc, &slots, proc.count - 1)?))
+    }
+
+    pub(super) unsafe fn capture(proc: &Procedure, slots: &Format, count: usize) -> Result<Self> {
         let mut args = Self::default();
-        for (i, param) in proc.params()[..proc.count - 1].iter().enumerate() {
+        for (i, param) in proc.params()[..count].iter().enumerate() {
             let slot = slots.get::<u64>(param.stack as usize)?;
             if param.attr & SIMPLE_REF == 0 {
                 args.values[i].0[0] = slot;
@@ -90,10 +94,10 @@ impl Arguments {
                 args.destinations[i] = (address, size);
             }
         }
-        Ok((object, args))
+        Ok(args)
     }
 
-    unsafe fn publish(&self, proc: &Procedure, init: bool) -> Result<()> {
+    pub(super) unsafe fn publish(&self, proc: &Procedure, init: bool) -> Result<()> {
         // Validate all outputs after the final guest callback. A short reply
         // cannot partially commit an in/out parameter.
         for &(address, size) in &self.destinations {

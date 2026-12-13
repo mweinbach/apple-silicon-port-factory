@@ -19,6 +19,25 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod legacy;
+// @exports CtfImmHideToolbarWnd CtfImmRestoreToolbarWnd CtfImmIsCiceroEnabled CtfImmIsCiceroStartedInThread
+// @exports CtfImmIsTextFrameServiceDisabled ImmDisableLegacyIME ImmDisableTextFrameService
+// @exports __wine_ime_wnd_proc GetKeyboardLayoutCP
+pub use legacy::{
+    CtfImmHideToolbarWnd, CtfImmRestoreToolbarWnd, CtfImmIsCiceroEnabled, CtfImmIsCiceroStartedInThread,
+    CtfImmIsTextFrameServiceDisabled, ImmDisableLegacyIME, ImmDisableTextFrameService,
+    __wine_ime_wnd_proc, GetKeyboardLayoutCP,
+};
+
+mod soft_keyboard;
+// @exports ImmCreateSoftKeyboard ImmDestroySoftKeyboard ImmShowSoftKeyboard
+pub use soft_keyboard::{ImmCreateSoftKeyboard, ImmDestroySoftKeyboard, ImmShowSoftKeyboard};
+
+mod hotkeys;
+// @exports ImmGetHotKey
+pub use hotkeys::ImmGetHotKey;
+pub(crate) use hotkeys::{process_hot_key, set_ime_hot_key};
+
 mod blocks;
 mod composition;
 mod layout;
@@ -45,6 +64,26 @@ pub use driver::{
 
 // Both aliases are named exports in Wine. imm32.spec has no fixed ordinals.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "ImmWINNLSEnableIME",
+        ptr: crate::Ptr(crate::user32::misc::WINNLSEnableIME as *const ()),
+    },
+    crate::Export {
+        name: "ImmWINNLSGetEnableStatus",
+        ptr: crate::Ptr(crate::user32::misc::WINNLSGetEnableStatus as *const ()),
+    },
+    crate::Export {
+        name: "ImmWINNLSGetIMEHotkey",
+        ptr: crate::Ptr(crate::user32::misc::WINNLSGetIMEHotkey as *const ()),
+    },
+    crate::Export {
+        name: "ImmSendIMEMessageExA",
+        ptr: crate::Ptr(crate::user32::misc::SendIMEMessageExA as *const ()),
+    },
+    crate::Export {
+        name: "ImmSendIMEMessageExW",
+        ptr: crate::Ptr(crate::user32::misc::SendIMEMessageExW as *const ()),
+    },
     crate::Export {
         name: "ImmDisableIme",
         ptr: crate::Ptr(ImmDisableIME as *const ()),
@@ -157,7 +196,7 @@ struct ImeContext {
     input: Box<UnsafeCell<InputContext>>,
     // Opaque UINT_PTR supplied by a win32u client. It is never a Rust
     // InputContext, nor can it be dereferenced as one by IMM32.
-    _client_ptr: usize,
+    client_ptr: usize,
     owner: u32,
     locks: Cell<u8>,
     ref_count: u32,
@@ -174,7 +213,7 @@ impl ImeContext {
             selection: driver::Selection::default(),
             active_window: Cell::new(0),
             input: Box::new(UnsafeCell::new(input)),
-            _client_ptr: client_ptr,
+            client_ptr,
             owner,
             locks: Cell::new(0),
             ref_count: 0,
@@ -356,6 +395,18 @@ pub(super) fn context_handles(tid: u32) -> Vec<usize> {
 pub(super) fn context_owner(himc: usize) -> Option<u32> {
     let st = crate::thread::defer_lock(state());
     st.contexts.get(&himc).map(|ctx| ctx.owner)
+}
+
+/// The win32u client cookie is opaque even when the caller passes a pointer.
+/// It shares the HIMC lifetime and the owner-only write rule with INPUTCONTEXT.
+pub(super) fn replace_context_client(himc: usize, client: usize) -> Result<usize, u32> {
+    let owner = crate::teb::thread_id();
+    let mut st = crate::thread::defer_lock(state());
+    let ctx = st.contexts.get_mut(&himc).ok_or(err::ERROR_INVALID_HANDLE)?;
+    if ctx.owner != owner {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    Ok(std::mem::replace(&mut ctx.client_ptr, client))
 }
 
 pub(super) fn default_input_context() -> usize {
@@ -820,9 +871,8 @@ pub unsafe extern "win64" fn ImmSetConversionStatus(himc: usize, conv: u32, sent
     TRUE
 }
 
-pub unsafe extern "win64" fn ImmGetDefaultIMEWnd(_hwnd: HWND) -> HWND {
-    // Native input has no separate Win32 default IME window.
-    ptr::null_mut()
+pub unsafe extern "win64" fn ImmGetDefaultIMEWnd(hwnd: HWND) -> HWND {
+    legacy::default_window(hwnd)
 }
 
 pub unsafe extern "win64" fn ImmGetDescriptionW(hkl: usize, buf: *mut u16, len: u32) -> u32 {
@@ -973,6 +1023,7 @@ pub unsafe extern "win64" fn ImmNotifyIME(
 /// Prepare the current thread's default IMC before WM_CREATE, so a
 /// subsequent enumeration sees the context even before ImmGetContext.
 pub(crate) fn initialize_window_context() {
+    legacy::top_level_created();
     let tid = crate::teb::thread_id();
     // Initializing the movable blocks uses GlobalUnlock, which clears
     // last error. Do not leak that internal state into CreateWindowEx.

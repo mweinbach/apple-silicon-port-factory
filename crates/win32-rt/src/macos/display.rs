@@ -515,6 +515,7 @@ pub fn update_from_host_surface(width_px: u32, height_px: u32, scale: f64, refre
     };
     let d = build_displays(&[desc], 0.0, retina_enabled());
     *CACHE.write().unwrap() = Some(d);
+    crate::misc::shcore::display_scales_changed();
 }
 
 /// Re-read `UIScreen.mainScreen` on iOS. Main thread only.
@@ -801,6 +802,7 @@ pub(super) fn refresh(mtm: objc2_foundation::MainThreadMarker) -> bool {
         log::debug!("displays: work area updated (menu bar / Dock visibility changed)");
     }
     *CACHE.write().unwrap() = Some(d);
+    crate::misc::shcore::display_scales_changed();
     topology_changed
 }
 

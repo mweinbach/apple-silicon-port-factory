@@ -238,6 +238,7 @@ fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");
+    wine_exports(&root, &out);
     println!("cargo:rerun-if-changed={}", root.join("kernel32").display());
     println!("cargo:rerun-if-changed={}", root.join("ucrt").display());
     println!("cargo:rerun-if-changed={}", root.join("misc").display());
@@ -279,4 +280,31 @@ fn main() {
     }
     list.push(']');
     write_if_changed(out.join("misc_dlls.rs"), list);
+}
+
+// The same parser feeds the offline source catalog.
+#[path = "../port-manifest/src/wine.rs"]
+#[allow(dead_code)]
+mod wine;
+
+fn wine_exports(root: &Path, out: &Path) {
+    let path = root.join("../../..").join(wine::FILE);
+    println!("cargo:rerun-if-changed={}", path.display());
+    println!("cargo:rerun-if-changed=../port-manifest/src/wine.rs");
+    let data = fs::read_to_string(path).expect("read Wine declaration inventory");
+    let rows = wine::parse(&data).unwrap_or_else(|e| panic!("{e}"));
+    let mut code = String::from("&[\n");
+    let mut index = 0;
+    for row in rows {
+        let wine::Route::Stub { syscall, name } = row.route else { continue };
+        let module = if syscall { row.module.trim_end_matches(".dll") } else { row.module };
+        let target = match name {
+            Some(value) => format!(r#"Some(b"{value}\0")"#),
+            None => "None".to_owned(),
+        };
+        writeln!(code, r#"Stub {{ thunk: invoke::<{index}>, dll: {:?}, key: {:?}, module: b"{module}\0", target: {target}, ordinal: {} }},"#, row.module, row.key, row.ordinal.unwrap_or(0)).unwrap();
+        index += 1;
+    }
+    code.push(']');
+    write_if_changed(out.join("wine_stubs.rs"), code);
 }

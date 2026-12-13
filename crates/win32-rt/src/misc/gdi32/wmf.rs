@@ -18,7 +18,10 @@ use std::ptr::null_mut;
 use std::sync::{atomic::Ordering, Arc};
 
 mod play;
-pub use play::{EnumMetaFile, GdiIsMetaFileDC, GdiIsPlayMetafileDC, PlayMetaFile, PlayMetaFileRecord};
+pub(super) use play::{playback, valid_callback};
+pub use play::{
+    EnumMetaFile, GdiIsMetaFileDC, GdiIsPlayMetafileDC, PlayMetaFile, PlayMetaFileRecord,
+};
 
 const HEADER: usize = 18;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -55,7 +58,7 @@ pub(crate) fn metafile_bits(hmf: usize) -> Option<Arc<[u8]>> {
     }
 }
 
-fn create_validated(mut bytes: Vec<u8>) -> usize {
+pub(super) fn create_validated(mut bytes: Vec<u8>) -> usize {
     let Some(len) = declared_size(&bytes) else {
         return fail(err::ERROR_INVALID_DATA);
     };
@@ -113,24 +116,70 @@ pub unsafe extern "win64" fn DeleteMetaFile(hmf: usize) -> BOOL {
     TRUE
 }
 
-struct File(HANDLE);
+/// Decode one (filename) or two (EMF description) NUL-terminated strings.
+/// The terminating NULs are part of the saved sequence.
+pub(super) unsafe fn terminated_wide(
+    name: *const u8,
+    ansi: bool,
+    mut strings: usize,
+) -> Option<Vec<u16>> {
+    let width = if ansi { 1 } else { 2 };
+    let limit = crate::heap::size(name.cast_mut().cast())
+        .unwrap_or(usize::MAX)
+        .min(32768 * width);
+    let mut checked = 0;
+    let mut out = Vec::new();
+    for offset in (0..limit).step_by(width) {
+        let address = (name as usize).checked_add(offset)?;
+        if offset + width > limit {
+            return None;
+        }
+        if offset + width > checked {
+            let size = (4096 - (address & 4095)).max(width).min(limit - offset);
+            if !guest::valid(address, size, false) {
+                return None;
+            }
+            checked = offset + size;
+        }
+        let unit = if ansi {
+            *name.add(offset) as u16
+        } else {
+            name.add(offset).cast::<u16>().read_unaligned()
+        };
+        out.push(unit);
+        if unit == 0 {
+            strings -= 1;
+            if strings == 0 {
+                if !ansi {
+                    return Some(out);
+                }
+                let bytes = out.into_iter().map(|c| c as u8).collect::<Vec<_>>();
+                use crate::kernel32::string::{decode_cp_to_utf16, resolve_cp};
+                return decode_cp_to_utf16(resolve_cp(0), &bytes).ok();
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug)]
+pub(super) struct File(usize);
 impl Drop for File {
     fn drop(&mut self) {
         let error = crate::teb::last_error();
         unsafe {
-            CloseHandle(self.0);
+            CloseHandle(self.0 as HANDLE);
         }
         crate::teb::set_last_error(error);
     }
 }
 
 impl File {
-    unsafe fn open(name: *const u8, ansi: bool, write: bool) -> Option<Self> {
-        let Some(path) = guest::text(name, ansi, 32768).filter(|v| !v.is_empty()) else {
+    pub(super) unsafe fn open(name: *const u8, ansi: bool, write: bool) -> Option<Self> {
+        let Some(path) = terminated_wide(name, ansi, 1).filter(|v| v.len() > 1) else {
             fail(err::ERROR_INVALID_PARAMETER);
             return None;
         };
-        let path = crate::strings::to_wide_z(&path);
         let (access, share, creation) = if write {
             (0x4000_0000, 0, 2) // GENERIC_WRITE, CREATE_ALWAYS
         } else {
@@ -145,13 +194,32 @@ impl File {
             0,
             null_mut(),
         );
-        (h != INVALID_HANDLE_VALUE && !h.is_null()).then(|| Self(h))
+        (h != INVALID_HANDLE_VALUE && !h.is_null()).then(|| Self(h as usize))
     }
 
-    unsafe fn read(&self, out: &mut [u8]) -> bool {
+    pub(super) unsafe fn write(&self, bytes: &[u8]) -> bool {
+        let mut n = 0;
+        if WriteFile(
+            self.0 as HANDLE,
+            bytes.as_ptr().cast(),
+            bytes.len() as u32,
+            &mut n,
+            null_mut(),
+        ) == FALSE
+        {
+            return false;
+        }
+        if n as usize != bytes.len() {
+            fail(29); // ERROR_WRITE_FAULT
+            return false;
+        }
+        true
+    }
+
+    pub(super) unsafe fn read(&self, out: &mut [u8]) -> bool {
         let mut got = 0;
         if ReadFile(
-            self.0,
+            self.0 as HANDLE,
             out.as_mut_ptr().cast(),
             out.len() as u32,
             &mut got,
@@ -197,20 +265,9 @@ unsafe fn copy(hmf: usize, name: *const u8, ansi: bool) -> usize {
         let Some(file) = File::open(name, ansi, true) else {
             return 0;
         };
-        let mut n = 0;
-        if WriteFile(
-            file.0,
-            bits.as_ptr().cast(),
-            bits.len() as u32,
-            &mut n,
-            null_mut(),
-        ) == FALSE
-        {
+        if !file.write(&bits) {
             return 0;
         }
-        if n as usize != bits.len() {
-            return fail(29);
-        } // ERROR_WRITE_FAULT
     }
     create(bits)
 }

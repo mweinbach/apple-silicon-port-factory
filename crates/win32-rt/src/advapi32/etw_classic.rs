@@ -31,7 +31,7 @@ pub(super) struct Registration {
     pub(super) id: Guid,
     pub(super) callback: usize,
     pub(super) context: usize,
-    classes: BTreeMap<u64, Guid>,
+    pub(super) classes: BTreeMap<u64, Guid>,
 }
 
 thread_local! {

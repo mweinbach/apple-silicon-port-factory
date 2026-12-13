@@ -167,16 +167,19 @@ pub struct Cor20Header {
 #[derive(Debug, Clone)]
 pub struct ModuleRow {
     pub name: u32,
+    pub mvid: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct TypeRefRow {
+    pub resolution_scope: u32,
     pub name: u32,
     pub namespace: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct TypeDefRow {
+    pub flags: u32,
     pub name: u32,
     pub namespace: u32,
     pub extends: u32,
@@ -269,9 +272,40 @@ pub struct FieldRvaRow {
 
 #[derive(Debug, Clone, Copy)]
 pub struct AssemblyRow {
-    /// Assembly.PublicKey index into #Blob. Zero denotes an unsigned assembly.
+    /// Assembly.HashAlgId, absent on AssemblyRef.
+    pub hash_alg: u32,
+    pub version: [u16; 4],
+    pub flags: u32,
+    /// Index into #Blob. AssemblyRef can carry a token instead of a full key.
     pub public_key: u32,
     pub name: u32,
+    pub culture: u32,
+    /// AssemblyRef.HashValue, absent on Assembly.
+    pub hash_value: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FileRow {
+    pub flags: u32,
+    pub name: u32,
+    pub hash_value: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExportedTypeRow {
+    pub flags: u32,
+    pub type_def_id: u32,
+    pub name: u32,
+    pub namespace: u32,
+    pub implementation: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ManifestResourceRow {
+    pub offset: u32,
+    pub flags: u32,
+    pub name: u32,
+    pub implementation: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -392,6 +426,9 @@ pub struct MethodBody {
 #[derive(Debug, Clone)]
 pub struct AssemblyImage {
     pub raw: Vec<u8>,
+    pub version_string: String,
+    pub table_counts: [u32; 64],
+    pub guid_heap: Vec<u8>,
     pub size_of_headers: u32,
     pub sections: Vec<PeSection>,
     pub cor20: Cor20Header,
@@ -417,6 +454,10 @@ pub struct AssemblyImage {
     pub impl_maps: Vec<ImplMapRow>,
     pub field_rvas: Vec<FieldRvaRow>,
     pub assemblies: Vec<AssemblyRow>,
+    pub assembly_refs: Vec<AssemblyRow>,
+    pub files: Vec<FileRow>,
+    pub exported_types: Vec<ExportedTypeRow>,
+    pub manifest_resources: Vec<ManifestResourceRow>,
     pub method_specs: Vec<MethodSpecRow>,
 }
 
@@ -616,7 +657,7 @@ const CODED_TYPE_OR_METHOD_DEF: &[u8] = &[table::TYPE_DEF, table::METHOD_DEF];
 /// Quickly inspect a PE32/PE32+ file on disk and return its BSJB CLR version string.
 pub fn read_assembly_version_from_bytes(data: &[u8]) -> Result<String, MetadataError> {
     let (_, _, _, cor20, _) = parse_pe_headers(data)?;
-    let (version, _, _, _, _, _) = parse_bsjb_streams(data, &cor20, &parse_pe_sections(data)?)?;
+    let version = parse_bsjb_streams(data, &cor20, &parse_pe_sections(data)?)?.version_string;
     Ok(version)
 }
 
@@ -729,12 +770,20 @@ fn parse_pe_headers(
     Ok((is_pe32_plus, size_of_headers, sections, cor20, cor_off))
 }
 
-#[allow(clippy::type_complexity)]
+struct MetadataStreams {
+    version_string: String,
+    tables_stream: Vec<u8>,
+    strings_heap: Vec<u8>,
+    us_heap: Vec<u8>,
+    guid_heap: Vec<u8>,
+    blob_heap: Vec<u8>,
+}
+
 fn parse_bsjb_streams(
     data: &[u8],
     cor20: &Cor20Header,
     sections: &[PeSection],
-) -> Result<(String, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), MetadataError> {
+) -> Result<MetadataStreams, MetadataError> {
     // Re-read size_of_headers for RVA translation
     let pe_off = rd_u32(data, 0x3C)? as usize;
     let opt_off = pe_off + 24;
@@ -742,12 +791,20 @@ fn parse_bsjb_streams(
 
     let md_off = rva_to_off_with(sections, size_of_headers, data.len(), cor20.metadata_rva)
         .ok_or_else(|| err(format!("CLR metadata RVA 0x{:x} unmapped", cor20.metadata_rva)))?;
-    let md_end = md_off
-        .saturating_add(cor20.metadata_size as usize)
-        .min(data.len());
+    let md_end = md_off + cor20.metadata_size as usize;
+    let last_rva = cor20.metadata_rva
+        .checked_add(cor20.metadata_size - 1)
+        .ok_or_else(|| err("CLR metadata directory RVA range overflow"))?;
+    if rva_to_off_with(sections, size_of_headers, data.len(), last_rva) != Some(md_end - 1) {
+        return Err(err("CLR metadata directory extends beyond its mapped image bytes"));
+    }
     let md = data
         .get(md_off..md_end)
         .ok_or_else(|| err("CLR metadata out of bounds"))?;
+    parse_metadata_streams(md)
+}
+
+fn parse_metadata_streams(md: &[u8]) -> Result<MetadataStreams, MetadataError> {
     if md.len() < 16 || rd_u32(md, 0)? != 0x424A_5342 {
         return Err(err("invalid CLR metadata root signature (expected BSJB)"));
     }
@@ -768,6 +825,7 @@ fn parse_bsjb_streams(
     let mut us_heap = Vec::new();
     let mut guid_heap = Vec::new();
     let mut blob_heap = Vec::new();
+    let mut ranges = Vec::new();
 
     for _ in 0..num_streams {
         if cur + 8 > md.len() {
@@ -787,35 +845,74 @@ fn parse_bsjb_streams(
         let slice = md
             .get(s_off..s_off.saturating_add(s_size))
             .ok_or_else(|| err(format!("metadata stream {name:?} out of bounds")))?;
+        if s_size != 0 {
+            ranges.push((s_off, s_off + s_size));
+        }
         match name.as_str() {
             "#~" | "#-" => tables_stream = slice.to_vec(),
             "#Strings" => strings_heap = slice.to_vec(),
             "#US" => us_heap = slice.to_vec(),
             "#GUID" => guid_heap = slice.to_vec(),
-            "#Blob" => blob_heap = slice.to_vec(),
+            "#Blob" => {
+                blob_heap = slice.to_vec();
+            }
             _ => {}
         }
     }
 
-    Ok((
-        version,
+    ranges.sort_unstable();
+    if ranges.first().is_some_and(|&(start, _)| start < cur)
+        || ranges.windows(2).any(|pair| pair[0].1 > pair[1].0)
+    {
+        return Err(err("overlapping metadata streams or stream directory"));
+    }
+    Ok(MetadataStreams {
+        version_string: version,
         tables_stream,
         strings_heap,
         us_heap,
         guid_heap,
         blob_heap,
-    ))
+    })
 }
 
 impl AssemblyImage {
     /// Parse a PE32 or PE32+ `.NET` assembly from raw file bytes.
     pub fn parse(data: &[u8]) -> Result<Self, MetadataError> {
         let (_is_pe32_plus, size_of_headers, sections, cor20, _) = parse_pe_headers(data)?;
-        let (_runtime_version, tables_stream, strings_heap, us_heap, _guid_heap, blob_heap) =
-            parse_bsjb_streams(data, &cor20, &sections)?;
+        Self::parse_image(data, size_of_headers, sections, cor20, false)
+    }
+
+    /// Open a CLI metadata root without assuming PE section or CIL body availability.
+    pub(crate) fn parse_metadata_root(data: &[u8]) -> Result<Self, MetadataError> {
+        Self::parse_image(data, 0, Vec::new(), Cor20Header::default(), true)
+    }
+
+    fn parse_image(
+        data: &[u8],
+        size_of_headers: u32,
+        sections: Vec<PeSection>,
+        cor20: Cor20Header,
+        raw_metadata: bool,
+    ) -> Result<Self, MetadataError> {
+        let MetadataStreams {
+            version_string,
+            tables_stream,
+            strings_heap,
+            us_heap,
+            guid_heap,
+            blob_heap,
+        } = if raw_metadata {
+            parse_metadata_streams(data)?
+        } else {
+            parse_bsjb_streams(data, &cor20, &sections)?
+        };
 
         let mut img = AssemblyImage {
             raw: data.to_vec(),
+            version_string,
+            table_counts: [0; 64],
+            guid_heap,
             size_of_headers,
             sections,
             cor20,
@@ -839,6 +936,10 @@ impl AssemblyImage {
             impl_maps: Vec::new(),
             field_rvas: Vec::new(),
             assemblies: Vec::new(),
+            assembly_refs: Vec::new(),
+            files: Vec::new(),
+            exported_types: Vec::new(),
+            manifest_resources: Vec::new(),
             method_specs: Vec::new(),
         };
 
@@ -867,6 +968,10 @@ impl AssemblyImage {
             cur += 4;
         }
 
+        if cur > t.len() || counts.iter().any(|&n| n > 0x00ff_ffff) {
+            return Err(err("Invalid CLR table row counts or truncated header"));
+        }
+        self.table_counts = counts;
         let sz = TableSizes {
             counts,
             str_wide: (heap_sizes & 0x01) != 0,
@@ -884,17 +989,20 @@ impl AssemblyImage {
                     for _ in 0..n {
                         cur += 2; // Generation
                         let name = rd_idx(t, &mut cur, sz.str_wide)?;
-                        cur += sz.guid_sz() * 3; // Mvid, EncId, EncBaseId
-                        self.modules.push(ModuleRow { name });
+                        let mvid = rd_idx(t, &mut cur, sz.guid_wide)?;
+                        cur += sz.guid_sz() * 2; // EncId, EncBaseId
+                        self.modules.push(ModuleRow { name, mvid });
                     }
                 }
                 table::TYPE_REF => {
                     let rs_wide = sz.coded_wide(2, CODED_RESOLUTION_SCOPE);
                     for _ in 0..n {
-                        let _rs = rd_idx(t, &mut cur, rs_wide)?;
+                        let resolution_scope = decode_coded(
+                            rd_idx(t, &mut cur, rs_wide)?, 2, CODED_RESOLUTION_SCOPE,
+                        );
                         let name = rd_idx(t, &mut cur, sz.str_wide)?;
                         let namespace = rd_idx(t, &mut cur, sz.str_wide)?;
-                        self.type_refs.push(TypeRefRow { name, namespace });
+                        self.type_refs.push(TypeRefRow { resolution_scope, name, namespace });
                     }
                 }
                 table::TYPE_DEF => {
@@ -902,7 +1010,8 @@ impl AssemblyImage {
                     let f_wide = sz.tbl_wide(table::FIELD);
                     let m_wide = sz.tbl_wide(table::METHOD_DEF);
                     for _ in 0..n {
-                        cur += 4; // Flags
+                        let flags = rd_u32(t, cur)?;
+                        cur += 4;
                         let name = rd_idx(t, &mut cur, sz.str_wide)?;
                         let namespace = rd_idx(t, &mut cur, sz.str_wide)?;
                         let extends =
@@ -910,6 +1019,7 @@ impl AssemblyImage {
                         let field_list = rd_idx(t, &mut cur, f_wide)?;
                         let method_list = rd_idx(t, &mut cur, m_wide)?;
                         self.type_defs.push(TypeDefRow {
+                            flags,
                             name,
                             namespace,
                             extends,
@@ -1126,13 +1236,33 @@ impl AssemblyImage {
                 table::ENC_MAP => {
                     cur += n * 4;
                 }
-                table::ASSEMBLY => {
+                table::ASSEMBLY | table::ASSEMBLY_REF => {
+                    // ECMA-335 II.22.2 and II.22.5 share Version through Culture.
+                    let reference = tid == table::ASSEMBLY_REF;
                     for _ in 0..n {
-                        cur += 16; // HashAlgId(4) + version(8) + flags(4)
+                        let hash_alg = if reference { 0 } else { rd_idx(t, &mut cur, true)? };
+                        let mut version = [0; 4];
+                        for part in &mut version {
+                            *part = rd_u16(t, cur)?;
+                            cur += 2;
+                        }
+                        let flags = rd_idx(t, &mut cur, true)?;
                         let public_key = rd_idx(t, &mut cur, sz.blob_wide)?;
                         let name = rd_idx(t, &mut cur, sz.str_wide)?;
-                        let _culture = rd_idx(t, &mut cur, sz.str_wide)?;
-                        self.assemblies.push(AssemblyRow { public_key, name });
+                        let culture = rd_idx(t, &mut cur, sz.str_wide)?;
+                        let hash_value = if reference {
+                            rd_idx(t, &mut cur, sz.blob_wide)?
+                        } else {
+                            0
+                        };
+                        let row = AssemblyRow {
+                            hash_alg, version, flags, public_key, name, culture, hash_value,
+                        };
+                        if reference {
+                            self.assembly_refs.push(row);
+                        } else {
+                            self.assemblies.push(row);
+                        }
                     }
                 }
                 table::ASSEMBLY_PROCESSOR => {
@@ -1141,9 +1271,6 @@ impl AssemblyImage {
                 table::ASSEMBLY_OS => {
                     cur += n * 12;
                 }
-                table::ASSEMBLY_REF => {
-                    cur += n * (12 + sz.blob_sz() * 2 + sz.str_sz() * 2);
-                }
                 table::ASSEMBLY_REF_PROCESSOR => {
                     cur += n * (4 + sz.tbl_sz(table::ASSEMBLY_REF));
                 }
@@ -1151,13 +1278,40 @@ impl AssemblyImage {
                     cur += n * (12 + sz.tbl_sz(table::ASSEMBLY_REF));
                 }
                 table::FILE => {
-                    cur += n * (4 + sz.str_sz() + sz.blob_sz());
+                    for _ in 0..n {
+                        self.files.push(FileRow {
+                            flags: rd_idx(t, &mut cur, true)?,
+                            name: rd_idx(t, &mut cur, sz.str_wide)?,
+                            hash_value: rd_idx(t, &mut cur, sz.blob_wide)?,
+                        });
+                    }
                 }
-                table::EXPORTED_TYPE => {
-                    cur += n * (8 + sz.str_sz() * 2 + sz.coded_sz(2, CODED_IMPLEMENTATION));
-                }
-                table::MANIFEST_RESOURCE => {
-                    cur += n * (8 + sz.str_sz() + sz.coded_sz(2, CODED_IMPLEMENTATION));
+                table::EXPORTED_TYPE | table::MANIFEST_RESOURCE => {
+                    let wide = sz.coded_wide(2, CODED_IMPLEMENTATION);
+                    for _ in 0..n {
+                        let first = rd_idx(t, &mut cur, true)?;
+                        let second = rd_idx(t, &mut cur, true)?;
+                        let name = rd_idx(t, &mut cur, sz.str_wide)?;
+                        if tid == table::EXPORTED_TYPE {
+                            let namespace = rd_idx(t, &mut cur, sz.str_wide)?;
+                            let coded = rd_idx(t, &mut cur, wide)?;
+                            self.exported_types.push(ExportedTypeRow {
+                                flags: first,
+                                type_def_id: second,
+                                name,
+                                namespace,
+                                implementation: decode_coded(coded, 2, CODED_IMPLEMENTATION),
+                            });
+                        } else {
+                            let coded = rd_idx(t, &mut cur, wide)?;
+                            self.manifest_resources.push(ManifestResourceRow {
+                                offset: first,
+                                flags: second,
+                                name,
+                                implementation: decode_coded(coded, 2, CODED_IMPLEMENTATION),
+                            });
+                        }
+                    }
                 }
                 table::NESTED_CLASS => {
                     cur += n * (sz.tbl_sz(table::TYPE_DEF) * 2);
@@ -2358,6 +2512,15 @@ pub(crate) mod test_asm {
             let parsed = AssemblyImage::parse(&bytes).expect("parse assembly");
             assert_eq!(read_assembly_version_from_bytes(&bytes).unwrap(), "v4.0.30319");
             assert_eq!(parsed.assembly_name(), "MetaTest");
+            assert_eq!(parsed.assemblies[0].version, [1, 0, 0, 0]);
+            assert_eq!(parsed.assemblies[0].hash_alg, 0x8004);
+            assert_eq!(parsed.assembly_refs[0].version, [4, 0, 0, 0]);
+            assert_eq!(parsed.get_string(parsed.assembly_refs[0].name), "mscorlib");
+            let root = parsed.bytes_at_rva(parsed.cor20.metadata_rva, parsed.cor20.metadata_size as usize).unwrap();
+            let bare = AssemblyImage::parse_metadata_root(root).unwrap();
+            assert_eq!(bare.assembly_name(), parsed.assembly_name());
+            assert_eq!(bare.assembly_refs[0].version, parsed.assembly_refs[0].version);
+            assert!(AssemblyImage::parse_metadata_root(&root[..root.len() - 1]).is_err());
             assert_eq!(parsed.cor20.entry_point_token, m_tok);
             let us = parsed.get_user_string(us_tok);
             assert_eq!(String::from_utf16_lossy(&us), "HelloCLR");

@@ -4,27 +4,6 @@
 
 use super::*;
 
-// Lengths can grow past the input size when encoding a long filter or an
-// array containing many pointers to the same guest string.
-fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), u32> {
-    if out
-        .len()
-        .checked_add(bytes.len())
-        .is_none_or(|n| n > MAX_BER_LEN)
-    {
-        return Err(LDAP_ENCODING_ERROR);
-    }
-    out.try_reserve(bytes.len()).map_err(|_| LDAP_NO_MEMORY)?;
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
-fn push_tlv(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) -> Result<(), u32> {
-    out.push(tag);
-    ber_push_len(out, bytes.len());
-    append(out, bytes)
-}
-
 // Only unescaped ASCII punctuation delimits the filter. A backslash either
 // starts a pair of hex digits or quotes one legacy LDAPv2 metacharacter.
 fn delimiter(text: &str, symbols: &[u8]) -> Option<usize> {
@@ -237,12 +216,7 @@ impl Search {
 
         // This client implements no client controls. Optional ones can be
         // ignored, but a critical control must fail before sending a request.
-        if read_controls(client)?.iter().any(|c| c.critical) {
-            return Err(LDAP_NOT_SUPPORTED);
-        }
-        let server = (!server.is_null())
-            .then(|| read_controls(server))
-            .transpose()?;
+        let server = operation_controls(server, client)?;
         let base = if base.is_null() {
             String::new()
         } else {

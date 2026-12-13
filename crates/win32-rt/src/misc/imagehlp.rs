@@ -1,20 +1,38 @@
-//! imagehlp.dll: PE checksums, shared DbgHelp services and Authenticode `IMAGE_DIRECTORY_ENTRY_SECURITY` certificate
-//! enumeration and reading (`ImageEnumerateCertificates`,
-//! `ImageGetCertificateHeader`, `ImageGetCertificateData`).
+//! imagehlp.dll: PE file metadata, shared DbgHelp services, digest callbacks
+//! and WIN_CERTIFICATE table management. Storing an opaque certificate
+//! record does not authenticate a file or change any trust decision.
 
 use crate::types::*;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+mod bind;
+pub use bind::{BindImage, BindImageEx};
+// @exports BindImage BindImageEx
+mod codeview;
+pub use codeview::{RemovePrivateCvSymbolic, RemovePrivateCvSymbolicEx};
+// @exports RemovePrivateCvSymbolic RemovePrivateCvSymbolicEx
+mod separate;
+pub use separate::{SplitSymbols, UpdateDebugInfoFile, UpdateDebugInfoFileEx};
+// @exports SplitSymbols UpdateDebugInfoFile UpdateDebugInfoFileEx
+mod disk;
+pub(crate) use disk::Snapshot as LocalSnapshot;
+mod rebase;
+pub use rebase::{ReBaseImage, ReBaseImage64, RemoveRelocations};
+// @exports ReBaseImage ReBaseImage64 RemoveRelocations
+mod integrity;
+pub use integrity::{ImageAddCertificate, ImageGetDigestStream, ImageRemoveCertificate, TouchFileTimes};
+// @exports ImageAddCertificate ImageGetDigestStream ImageRemoveCertificate TouchFileTimes
 mod checksum;
 pub(crate) use checksum::file_checksums;
 mod mapped;
 pub use mapped::{
     GetImageConfigInformation, GetImageUnusedHeaderBytes, ImageLoad, ImageUnload, MapAndLoad,
-    UnMapAndLoad,
+    SetImageConfigInformation, UnMapAndLoad,
 };
-// @exports GetImageConfigInformation GetImageUnusedHeaderBytes ImageLoad ImageUnload MapAndLoad UnMapAndLoad
+// @exports GetImageConfigInformation GetImageUnusedHeaderBytes ImageLoad ImageUnload MapAndLoad
+// @exports SetImageConfigInformation UnMapAndLoad
 pub use checksum::{CheckSumMappedFile, MapFileAndCheckSumA, MapFileAndCheckSumW};
 // @exports CheckSumMappedFile MapFileAndCheckSumA MapFileAndCheckSumW
 
@@ -58,11 +76,11 @@ pub use super::dbghelp::{
 // @exports SymEnumSourceFiles SymGetLineFromName SymGetLineFromName64
 // @exports SymGetLineNext SymGetLineNext64 SymGetLinePrev SymGetLinePrev64
 pub use super::dbghelp::{
-    SymEnumSymbols, SymEnumerateSymbols, SymEnumerateSymbols64, SymEnumerateSymbolsW,
+    SymEnumSym, SymEnumSymbols, SymEnumerateSymbols, SymEnumerateSymbols64, SymEnumerateSymbolsW,
     SymEnumerateSymbolsW64, SymFromName, SymGetSymFromName, SymGetSymFromName64, SymGetSymNext,
     SymGetSymNext64, SymGetSymPrev, SymGetSymPrev64,
 };
-// @exports SymEnumSymbols SymEnumerateSymbols SymEnumerateSymbols64 SymEnumerateSymbolsW SymEnumerateSymbolsW64
+// @exports SymEnumSym SymEnumSymbols SymEnumerateSymbols SymEnumerateSymbols64 SymEnumerateSymbolsW SymEnumerateSymbolsW64
 // @exports SymFromName SymGetSymFromName SymGetSymFromName64 SymGetSymNext SymGetSymNext64 SymGetSymPrev SymGetSymPrev64
 pub use super::dbghelp::{SymEnumTypes, SymGetTypeFromName, SymGetTypeInfo};
 // @exports SymEnumTypes SymGetTypeFromName SymGetTypeInfo
@@ -146,7 +164,7 @@ unsafe fn parse_pe_certificates(h: HANDLE) -> Result<(i32, Vec<PeCertEntry>), u3
     let sec_end = sec_off + sec_sz;
     let mut cur = sec_off;
     let mut out = Vec::new();
-    while cur + 8 <= sec_end && out.len() < 128 {
+    while cur + 8 <= sec_end && out.len() < integrity::MAX_CERTS {
         let mut chdr = [0u8; 8];
         if !pread_exact_at(fd, cur as u64, &mut chdr) {
             break;
@@ -309,6 +327,7 @@ mod tests {
             ("SymGetLineNext64", "SymGetLineNext64"),
             ("SymGetLinePrev", "SymGetLinePrev64"),
             ("SymGetLinePrev64", "SymGetLinePrev64"),
+            ("SymEnumSym", "SymEnumSym"),
             ("SymEnumSymbols", "SymEnumSymbols"),
             ("SymEnumerateSymbols", "SymEnumerateSymbols64"),
             ("SymEnumerateSymbols64", "SymEnumerateSymbols64"),

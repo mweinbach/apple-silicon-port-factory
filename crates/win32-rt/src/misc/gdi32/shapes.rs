@@ -373,6 +373,14 @@ fn corner_point(
 unsafe fn round_rect(hdc: usize, rect: GdiRect, corner: Option<(i32, i32)>) -> BOOL {
     let mut m = objs().lock().unwrap();
     if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
+        if let Some(rec) = &dc.meta {
+            let GdiRect { left, top, right, bottom } = rect;
+            let result = match corner {
+                Some((w,h)) => rec.shape(dc, 44, &[left, top, right, bottom, w, h]),
+                None => rec.shape(dc, 42, &[left, top, right, bottom]),
+            };
+            if result == FALSE || !dc.recording() { return result; }
+        }
         if dc.recording() {
             return dc.path_box(rect, corner);
         }
@@ -482,10 +490,11 @@ pub unsafe extern "win64" fn RoundRect(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ArcKind {
+pub(super) enum ArcKind {
     Arc,
     ArcTo,
     Chord,
+    Pie,
 }
 
 fn projected_end(r: GdiRect, pt: POINT) -> POINT {
@@ -539,10 +548,27 @@ unsafe fn arc(
 ) -> BOOL {
     let mut m = objs().lock().unwrap();
     if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
+        if let Some(rec) = dc.meta.as_ref().filter(|_| angle_direction.is_none()) {
+            let tag = match kind {
+                ArcKind::Arc => 45,
+                ArcKind::Chord => 46,
+                ArcKind::Pie => 47,
+                ArcKind::ArcTo => 55,
+            };
+            let result = rec.shape(dc, tag, &[
+                rect.left, rect.top, rect.right, rect.bottom, start.x, start.y, end.x, end.y,
+            ]);
+            if result == FALSE || !dc.recording() {
+                if result == TRUE && kind == ArcKind::ArcTo {
+                    dc.current_pos = projected_end(rect, end);
+                }
+                return result;
+            }
+        }
         if dc.recording() {
             let clockwise = angle_direction.unwrap_or(dc.arc_direction == 2);
             let connect = kind == ArcKind::ArcTo;
-            let result = dc.path_arc(rect, start, end, clockwise, connect, kind == ArcKind::Chord);
+            let result = dc.path_arc(rect, start, end, clockwise, kind);
             if result == TRUE && connect {
                 dc.current_pos = if angle_direction.is_some() {
                     end
@@ -602,8 +628,12 @@ unsafe fn arc(
             points.push(pt);
         }
     }
+    if kind == ArcKind::Pie {
+        points.push(POINT { x: r.left + w / 2, y: r.top + h / 2 });
+    }
+    let closed = matches!(kind, ArcKind::Chord | ArcKind::Pie);
     let brush = dc.brush(&m, dc.brush);
-    let fill = if kind == ArcKind::Chord && brush.style != BS_NULL {
+    let fill = if closed && brush.style != BS_NULL {
         let Some(region) =
             RegionData::contours(std::slice::from_ref(&points), true, Some(paint::bounds(bm)))
         else {
@@ -618,7 +648,7 @@ unsafe fn arc(
         bm,
         Some(&dc.pen(&m)),
         &[points],
-        |_| kind == ArcKind::Chord,
+        |_| closed,
         fill,
     ) == FALSE
     {
@@ -715,6 +745,32 @@ pub unsafe extern "win64" fn Chord(
     )
 }
 
+pub unsafe extern "win64" fn Pie(
+    hdc: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    sx: i32,
+    sy: i32,
+    ex: i32,
+    ey: i32,
+) -> BOOL {
+    arc(
+        hdc,
+        GdiRect {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        POINT { x: sx, y: sy },
+        POINT { x: ex, y: ey },
+        ArcKind::Pie,
+        None,
+    )
+}
+
 pub unsafe extern "win64" fn AngleArc(
     hdc: usize,
     x: i32,
@@ -742,6 +798,25 @@ pub unsafe extern "win64" fn AngleArc(
             y: gdi_round(y as f64 - sin * r as f64),
         }
     };
+    {
+        let mut objects = objs().lock().unwrap();
+        if let Some(Obj::Dc(dc)) = objects.get_mut(&hdc) {
+            if let Some(rec) = &dc.meta {
+                let a = dc.device_edge(POINT { x: left, y: top });
+                let b = dc.device_edge(POINT { x: right, y: bottom });
+                let bounds = if dc.recording() { [0, 0, -1, -1] } else {
+                    [a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)]
+                };
+                if !rec.write(41, &[x as u32, y as u32, radius, start.to_bits(), sweep.to_bits()], &[], bounds) {
+                    return FALSE;
+                }
+                if !dc.recording() {
+                    dc.current_pos = point(start as f64 + sweep as f64);
+                    return TRUE;
+                }
+            }
+        }
+    }
     arc(
         hdc,
         GdiRect {
@@ -821,6 +896,37 @@ mod tests {
             for obj in [outer, border, fill, bitmap] {
                 assert_eq!(DeleteObject(obj), TRUE);
             }
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn pie_closes_through_center_and_preserves_current_position() {
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            let bitmap = CreateCompatibleBitmap(dc, 24, 24);
+            let old = SelectObject(dc, bitmap);
+            let pen = SelectObject(dc, GetStockObject(NULL_PEN as i32));
+            let mut pos = POINT::default();
+            MoveToEx(dc, 1, 1, null_mut());
+            assert_eq!(Pie(dc, 2, 2, 22, 22, 22, 12, 12, 2), TRUE);
+            assert_eq!(GetPixel(dc, 14, 9), 0xffffff);
+            assert_eq!(GetPixel(dc, 9, 9), 0);
+            assert_eq!(GetPixel(dc, 14, 14), 0);
+            assert_eq!(GetCurrentPositionEx(dc, &mut pos), TRUE);
+            assert_eq!(pos, POINT { x: 1, y: 1 });
+            assert_eq!(BeginPath(dc), TRUE);
+            assert_eq!(Pie(dc, 2, 2, 22, 22, 22, 12, 12, 2), TRUE);
+            assert_eq!(EndPath(dc), TRUE);
+            let mut flags = [0u8; 24];
+            let mut points = [POINT::default(); 24];
+            let n = GetPath(dc, points.as_mut_ptr(), flags.as_mut_ptr(), 24);
+            assert!(n >= 5);
+            assert_eq!(flags[n as usize - 1], 3); // PT_LINETO | PT_CLOSEFIGURE
+            assert_eq!(points[n as usize - 1], POINT { x: 11, y: 11 });
+            SelectObject(dc, pen);
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
             DeleteDC(dc);
         }
     }

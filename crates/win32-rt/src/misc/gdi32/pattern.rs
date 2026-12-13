@@ -17,7 +17,7 @@ pub(super) struct Pattern {
     mono: bool,
     // Preserve metadata for NtGdiIcmBrushInfo without retaining pointers
     // into the caller's packed DIB. Indexed PAL entries are held in indices.
-    usage: u32,
+    pub(super) usage: u32,
     resolution: [u32; 2],
     important: u32,
 }
@@ -335,7 +335,12 @@ mod tests {
             let source = CreateBitmap(2, 2, 1, 1, pixels.as_ptr());
             let brush = CreatePatternBrush(source);
             assert_ne!(brush, 0);
+            assert_eq!(dc_for_bitmap(dest), Some(dc));
+            assert_eq!(dc_for_bitmap(source), None);
+            assert_eq!(brush_bitmap(brush), Some((source, 0)));
+            assert_eq!(font_charset_and_codepage(dc), Some((GetTextCharset(dc) as u8, GdiGetCodePage(dc))));
             assert_eq!(DeleteObject(source), TRUE);
+            assert_eq!(brush_bitmap(brush), Some((0, 0)));
             let mut out = [0xccu8; 18];
             let desc = out.as_mut_ptr().add(1);
             assert_eq!(GetObjectW(brush, 16, desc), 16);

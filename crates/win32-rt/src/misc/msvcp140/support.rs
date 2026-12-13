@@ -117,6 +117,34 @@ pub(in crate::misc) unsafe extern "win64" fn mutex_ctor<const V: u32>(
     this
 }
 
+// The _Uninitialized overload defers allocation to _Mutex::_Mutex_init.
+// It leaves the destination intact, including in an existing global object.
+pub(in crate::misc) unsafe extern "win64" fn mutex_uninitialized(
+    this: *mut *mut CriticalSection,
+    _tag: i32,
+) -> *mut *mut CriticalSection {
+    this
+}
+
+// _Rng_abort and the VC11/12 _Thrd_abort report to stderr before
+// terminating through the CRT matching the calling library.
+pub(in crate::misc) unsafe extern "win64" fn diagnostic_abort<const V: u32>(msg: *const u8) -> ! {
+    use crate::msvcrt::startup;
+    use crate::ucrt::stdio::{__acrt_iob_func, fputc, fputs};
+    if !msg.is_null() {
+        fputs(msg, __acrt_iob_func(2));
+        fputc(10, __acrt_iob_func(2));
+    }
+    match V {
+        80 => startup::vc80::abort(),
+        90 => startup::vc90::abort(),
+        100 => startup::vc100::abort(),
+        110 => startup::vc110::abort(),
+        120 => startup::vc120::abort(),
+        _ => runtime::abort_from(diagnostic_abort::<V> as *const ()),
+    }
+}
+
 pub(in crate::misc) unsafe extern "win64" fn mutex_init<const V: u32>(
     this: *mut *mut CriticalSection,
 ) {
@@ -263,6 +291,55 @@ pub(in crate::misc) unsafe extern "win64" fn next_async_id<const V: u32>() -> u3
 
 pub(in crate::misc) unsafe extern "win64" fn canceling() -> u8 {
     crate::msvcrt::tasks::current_canceling()
+}
+
+// In VC8/9 the stdext exception path reports what() and aborts. The
+// virtual call is to the second slot, even for a guest-derived class.
+pub(in crate::misc) unsafe extern "win64" fn debug_message<const V: u32>(
+    prefix: *const u8,
+    detail: *const u8,
+) -> ! {
+    use crate::ucrt::stdio::{__acrt_iob_func, fflush, fputs};
+    fflush(ptr::null_mut());
+    if !prefix.is_null() {
+        fputs(prefix, __acrt_iob_func(2));
+    }
+    diagnostic_abort::<V>(if detail.is_null() {
+        b"unknown\0".as_ptr()
+    } else {
+        detail
+    })
+}
+
+pub(in crate::misc) unsafe extern "win64" fn throw_stdext<const V: u32>(
+    object: *const *const usize,
+) -> ! {
+    let mut detail = ptr::null();
+    if !object.is_null() {
+        let table = object.read_unaligned();
+        if !table.is_null() {
+            let what = table.add(1).read_unaligned();
+            if what != 0 {
+                detail = crate::call_guest8(what, object as u64, 0, 0, 0, 0, 0, 0, 0) as *const u8;
+            }
+        }
+    }
+    debug_message::<V>(b"exception: \0".as_ptr(), detail)
+}
+
+// On NT the legacy _Xfsopen helper passes the two wide strings and
+// sharing mode directly to the matching legacy CRT open operation.
+pub(in crate::misc) unsafe extern "win64" fn xfsopen(
+    name: *const u16,
+    mode: *const u16,
+    share: i32,
+) -> *mut crate::ucrt::stdio::FILE {
+    crate::ucrt::stdio::wfsopen_impl(
+        name,
+        mode,
+        share,
+        crate::msvcrt::compat::msvcr120_invalid_parameter,
+    )
 }
 
 #[cfg(test)]

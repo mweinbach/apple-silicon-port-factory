@@ -182,18 +182,41 @@ impl<'a> Entries<'a> {
 }
 
 fn find_directory(tree: &GuestImage, info: usize, level: u32) -> Result<usize, NTSTATUS> {
+    find_entry(tree, info, level, Target::Directory)
+}
+
+fn find_entry(
+    tree: &GuestImage,
+    info: usize,
+    level: u32,
+    target: Target,
+) -> Result<usize, NTSTATUS> {
     // LDR_RESOURCE_INFO on Win64 has two ULONG_PTRs followed by a ULONG.
     // Only read the components requested by the caller.
     let field = |offset| info.checked_add(offset).ok_or(STATUS_ACCESS_VIOLATION);
     let mut offset = 0;
     if level > 0 {
         offset = Entries::at(tree, offset)?
-            .find(&ResourceKey::from_info(info)?, Target::Directory)?
+            .find(
+                &ResourceKey::from_info(info)?,
+                if level == 1 {
+                    target
+                } else {
+                    Target::Directory
+                },
+            )?
             .ok_or(STATUS_RESOURCE_TYPE_NOT_FOUND)?;
     }
     if level > 1 {
         offset = Entries::at(tree, offset)?
-            .find(&ResourceKey::from_info(field(8)?)?, Target::Directory)?
+            .find(
+                &ResourceKey::from_info(field(8)?)?,
+                if level == 2 {
+                    target
+                } else {
+                    Target::Directory
+                },
+            )?
             .ok_or(STATUS_RESOURCE_NAME_NOT_FOUND)?;
     }
     if level > 3 {
@@ -201,7 +224,7 @@ fn find_directory(tree: &GuestImage, info: usize, level: u32) -> Result<usize, N
     }
     if level == 3 {
         let lcid = u32::from_le_bytes(filter_field(field(16)?)?);
-        offset = Entries::at(tree, offset)?.language(lcid, Target::Directory)?;
+        offset = Entries::at(tree, offset)?.language(lcid, target)?;
     }
     let result = address(tree, offset, 16)?;
     read::<16>(result)?;
@@ -344,6 +367,117 @@ pub unsafe extern "win64" fn LdrFindResourceDirectory_U(
             out.write_unaligned(directory as *const c_void);
             STATUS_SUCCESS
         }
+    }
+}
+
+pub unsafe extern "win64" fn LdrFindResource_U(
+    module: HMODULE,
+    info: *const c_void,
+    level: u32,
+    out: *mut *const c_void,
+) -> NTSTATUS {
+    if module.is_null() {
+        return STATUS_RESOURCE_DATA_NOT_FOUND;
+    }
+    let image = match ResourceImage::open(module) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    let leaf = match find_entry(&image.tree, info as usize, level, Target::Data) {
+        Ok(entry) => entry,
+        Err(status) => return status,
+    };
+    super::registry::write(out.cast(), &leaf.to_le_bytes())
+        .err()
+        .unwrap_or(STATUS_SUCCESS)
+}
+
+pub unsafe extern "win64" fn LdrAccessResource(
+    module: HMODULE,
+    entry: *const c_void,
+    data: *mut *mut c_void,
+    size: *mut u32,
+) -> NTSTATUS {
+    if module.is_null() {
+        return STATUS_RESOURCE_DATA_NOT_FOUND;
+    }
+    let image = match ResourceImage::open(module) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    let (ptr, length) = match image.payload(entry as usize) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    if !size.is_null() && super::registry::writable(size.cast(), 4).is_err() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if !data.is_null() && super::registry::write(data.cast(), &ptr.to_le_bytes()).is_err() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if !size.is_null()
+        && super::registry::write(size.cast(), &(length as u32).to_le_bytes()).is_err()
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    STATUS_SUCCESS
+}
+
+const STATUS_MESSAGE_NOT_FOUND: NTSTATUS = 0xc000_0109u32 as i32;
+
+fn message_entry(data: GuestImage, id: u32) -> Result<usize, NTSTATUS> {
+    let count = u32::from_le_bytes(read(address(&data, 0, 4)?)?) as usize;
+    let header_len = 4 + count * 12;
+    address(&data, 0, header_len)?;
+    for i in 0..count {
+        let block = read::<12>(address(&data, 4 + i * 12, 12)?)?;
+        let low = u32::from_le_bytes(block[..4].try_into().unwrap());
+        let high = u32::from_le_bytes(block[4..8].try_into().unwrap());
+        if !(low..=high).contains(&id) {
+            continue;
+        }
+        let mut offset = u32::from_le_bytes(block[8..12].try_into().unwrap()) as usize;
+        if offset < header_len || (id - low) as usize >= data.size.saturating_sub(offset) / 4 {
+            return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
+        }
+        for current in low..=id {
+            let start = address(&data, offset, 4)?;
+            let len = u16::from_le_bytes(read(start)?) as usize;
+            if len < 4 {
+                return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
+            }
+            address(&data, offset, len)?;
+            if current == id {
+                return Ok(start);
+            }
+            offset += len;
+        }
+    }
+    Err(STATUS_MESSAGE_NOT_FOUND)
+}
+pub unsafe extern "win64" fn RtlFindMessage(
+    module: HMODULE,
+    resource_type: u32,
+    language: u32,
+    id: u32,
+    output: *mut *const c_void,
+) -> NTSTATUS {
+    if module.is_null() {
+        return STATUS_RESOURCE_DATA_NOT_FOUND;
+    }
+    let image = match ResourceImage::open(module) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    let info = [resource_type as usize, 1, language as usize];
+    let result = find_entry(&image.tree, info.as_ptr() as usize, 3, Target::Data)
+        .and_then(|entry| image.payload(entry))
+        .and_then(|(base, size)| message_entry(GuestImage { base, size }, id));
+    match result {
+        Err(status) => status,
+        Ok(entry) => super::registry::write(output.cast(), &entry.to_le_bytes())
+            .err()
+            .unwrap_or(STATUS_SUCCESS),
     }
 }
 
@@ -1003,5 +1137,26 @@ mod tests {
             find_directory(&short, 0, 0),
             Err(STATUS_RESOURCE_DATA_NOT_FOUND)
         );
+    }
+    #[test]
+    fn message_table_checks_the_whole_selected_entry_and_its_predecessors() {
+        let mut table = [0u8; 36];
+        put(&mut table, 0, 1);
+        put(&mut table, 4, 100);
+        put(&mut table, 8, 101);
+        put(&mut table, 12, 17);
+        put(&mut table, 17, 0x10008);
+        put(&mut table, 25, 11);
+        let base = table.as_ptr() as usize;
+        let probe = |id| message_entry(GuestImage { base, size: 36 }, id);
+        assert_eq!(probe(100), Ok(base + 17));
+        assert_eq!(probe(101), Ok(base + 25));
+        assert_eq!(probe(102), Err(STATUS_MESSAGE_NOT_FOUND));
+        table[25] = 12;
+        assert_eq!(probe(101), Err(STATUS_RESOURCE_DATA_NOT_FOUND));
+        table[17] = 0;
+        assert_eq!(probe(100), Err(STATUS_RESOURCE_DATA_NOT_FOUND));
+        put(&mut table, 0, u32::MAX);
+        assert_eq!(probe(100), Err(STATUS_RESOURCE_DATA_NOT_FOUND));
     }
 }

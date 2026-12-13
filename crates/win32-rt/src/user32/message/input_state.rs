@@ -8,12 +8,28 @@ use std::cell::Cell;
 
 const IMDT_KEYBOARD: u32 = 1;
 const IMDT_MOUSE: u32 = 2;
+const IMDT_TOUCHPAD: u32 = 16;
 const IMO_HARDWARE: u32 = 1;
 const IMO_INJECTED: u32 = 2;
 const IMO_SYSTEM: u32 = 4;
 
 thread_local! {
     static SOURCE: Cell<[u32; 2]> = const { Cell::new([0, 0]) };
+    static TOUCHPAD_WHEEL: Cell<bool> = const { Cell::new(false) };
+}
+
+// AppKit posts to the owning Windows queue. Stamp the physical origin here
+// and apply the consumer's thread registration only when it reads the source.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn with_touchpad_wheel(trackpad: bool, send: impl FnOnce()) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TOUCHPAD_WHEEL.set(self.0);
+        }
+    }
+    let _restore = Restore(TOUCHPAD_WHEEL.replace(trackpad));
+    send();
 }
 
 pub unsafe extern "win64" fn GetCurrentInputMessageSource(out: *mut u32) -> BOOL {
@@ -24,7 +40,11 @@ pub unsafe extern "win64" fn GetCurrentInputMessageSource(out: *mut u32) -> BOOL
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    out.cast::<[u32; 2]>().write_unaligned(SOURCE.get());
+    let mut source = SOURCE.get();
+    if source[0] == IMDT_TOUCHPAD && !crate::misc::win32u::touchpad_thread() {
+        source[0] = IMDT_MOUSE;
+    }
+    out.cast::<[u32; 2]>().write_unaligned(source);
     TRUE
 }
 
@@ -64,6 +84,9 @@ impl QueuedInput {
         let code = packet.msg.message;
         let device = match code {
             wm::KEYFIRST..=wm::KEYLAST => IMDT_KEYBOARD,
+            wm::MOUSEWHEEL | wm::MOUSEHWHEEL if packet.injected.is_none() && TOUCHPAD_WHEEL.get() => {
+                IMDT_TOUCHPAD
+            }
             wm::MOUSEFIRST..=wm::MOUSELAST => IMDT_MOUSE,
             _ => 0,
         };
@@ -90,7 +113,7 @@ impl QueuedInput {
             packet,
             source,
             frame: None,
-            swap: device == IMDT_MOUSE && misc::swapped_buttons(),
+            swap: matches!(device, IMDT_MOUSE | IMDT_TOUCHPAD) && misc::swapped_buttons(),
             double_click,
         }
     }
@@ -146,6 +169,36 @@ pub(super) fn update_click(last: &mut Option<MSG>, m: MSG) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trackpad_source_is_decided_by_the_reader_and_nested_opt_in() {
+        use crate::misc::win32u::NtUserRegisterTouchPadCapable as register;
+        let wheel = || QueuedInput::new(InputMsg {
+            msg: MSG { message: wm::MOUSEWHEEL, ..Default::default() },
+            ..Default::default()
+        }, false).source;
+        let mut captured = [0, 0];
+        with_touchpad_wheel(true, || captured = wheel());
+        assert_eq!(captured, [IMDT_TOUCHPAD, IMO_HARDWARE]);
+        assert_eq!(wheel(), [IMDT_MOUSE, IMO_HARDWARE]);
+        let _source = SourceScope::enter(captured);
+        let read = || unsafe {
+            let mut out = [0, 0];
+            assert_eq!(GetCurrentInputMessageSource(out.as_mut_ptr()), TRUE);
+            out
+        };
+        unsafe {
+            assert_eq!(read(), [IMDT_MOUSE, IMO_HARDWARE]);
+            assert_eq!(register(TRUE), TRUE);
+            assert_eq!(register(TRUE), TRUE);
+            assert_eq!(read(), captured);
+            assert_eq!(register(FALSE), TRUE);
+            assert_eq!(read(), captured);
+            assert_eq!(register(FALSE), TRUE);
+            assert_eq!(read(), [IMDT_MOUSE, IMO_HARDWARE]);
+            assert_eq!(register(FALSE), FALSE);
+        }
+    }
 
     #[test]
     fn swapped_clicks_filter_on_logical_code_and_commit_only_on_remove() {

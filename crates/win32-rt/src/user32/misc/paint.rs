@@ -5,7 +5,7 @@
 
 use crate::misc::gdi32;
 use crate::types::*;
-use crate::user32::{message, window, RECT};
+use crate::user32::{e, guest, message, set_error, window, RECT};
 use std::sync::{Mutex, OnceLock};
 
 const PATCOPY: u32 = 0x00f0_0021;
@@ -50,16 +50,34 @@ struct SystemColor {
     value: u32,
     brush: usize,
     pen: usize,
+    borrowed_brush: bool,
 }
 
-fn system_colors() -> &'static Mutex<[SystemColor; 31]> {
-    static COLORS: OnceLock<Mutex<[SystemColor; 31]>> = OnceLock::new();
+struct SavedTempColors {
+    token: usize,
+    count: usize,
+    entries: [SystemColor; 31],
+}
+
+struct SystemColorState {
+    entries: [SystemColor; 31],
+    saved: Option<SavedTempColors>,
+    next_token: u32,
+}
+
+fn system_colors() -> &'static Mutex<SystemColorState> {
+    static COLORS: OnceLock<Mutex<SystemColorState>> = OnceLock::new();
     COLORS.get_or_init(|| {
-        Mutex::new(COLOR_DEFAULTS.map(|value| SystemColor {
-            value,
-            brush: 0,
-            pen: 0,
-        }))
+        Mutex::new(SystemColorState {
+            entries: COLOR_DEFAULTS.map(|value| SystemColor {
+                value,
+                brush: 0,
+                pen: 0,
+                borrowed_brush: false,
+            }),
+            saved: None,
+            next_token: 1,
+        })
     })
 }
 
@@ -67,27 +85,35 @@ pub unsafe extern "win64" fn GetSysColor(index: i32) -> u32 {
     system_colors()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .entries
         .get(index as usize)
         .map_or(0, |c| c.value)
 }
 
 unsafe fn system_object(index: i32, pen: bool) -> usize {
     let mut colors = system_colors().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(slot) = colors.get_mut(index as usize) else {
+    let Some(slot) = colors.entries.get_mut(index as usize) else {
         return 0;
     };
-    let handle = if pen { &mut slot.pen } else { &mut slot.brush };
-    if *handle == 0 {
-        *handle = if pen {
-            gdi32::CreatePen(0, 1, slot.value)
+    let current = if pen { slot.pen } else { slot.brush };
+    if current != 0 {
+        return current;
+    }
+    let created = if pen {
+        gdi32::CreatePen(0, 1, slot.value)
+    } else {
+        gdi32::CreateSolidBrush(slot.value)
+    };
+    if created != 0 {
+        gdi32::set_system_object(created, true);
+        if pen {
+            slot.pen = created;
         } else {
-            gdi32::CreateSolidBrush(slot.value)
-        };
-        if *handle != 0 {
-            gdi32::set_system_object(*handle, true);
+            slot.brush = created;
+            slot.borrowed_brush = false;
         }
     }
-    *handle
+    created
 }
 
 pub unsafe extern "win64" fn GetSysColorBrush(index: i32) -> usize {
@@ -116,16 +142,22 @@ pub unsafe extern "win64" fn SetSysColors(
     }
     {
         let mut colors = system_colors().lock().unwrap_or_else(|e| e.into_inner());
-        for (entry, update) in colors.iter_mut().zip(changes) {
+        for (entry, update) in colors.entries.iter_mut().zip(changes) {
             let Some(value) = update else { continue };
             if entry.value == value {
                 continue;
             }
-            for handle in [&mut entry.brush, &mut entry.pen] {
-                if *handle != 0 {
-                    gdi32::set_system_object(*handle, false);
-                    gdi32::DeleteObject(std::mem::take(handle));
+            if entry.brush != 0 {
+                let h = std::mem::take(&mut entry.brush);
+                if !std::mem::take(&mut entry.borrowed_brush) {
+                    gdi32::set_system_object(h, false);
+                    gdi32::DeleteObject(h);
                 }
+            }
+            if entry.pen != 0 {
+                let h = std::mem::take(&mut entry.pen);
+                gdi32::set_system_object(h, false);
+                gdi32::DeleteObject(h);
             }
             entry.value = value;
         }
@@ -139,6 +171,89 @@ pub unsafe extern "win64" fn SetSysColors(
         }
     }
     TRUE
+}
+
+// Process-local temporary color/brush save and restore (desk.cpl preview).
+// Caller-supplied brushes are borrowed for the duration of the override and
+// never deleted on restore or subsequent SetSysColors calls.
+pub(super) unsafe fn set_sys_colors_temp(
+    colors: *const u32,
+    brushes: *const usize,
+    n: usize,
+) -> usize {
+    if colors.is_null() {
+        if !brushes.is_null() || n == 0 {
+            return 0;
+        }
+        let to_delete = {
+            let mut state = system_colors().lock().unwrap_or_else(|e| e.into_inner());
+            match &state.saved {
+                Some(saved) if saved.token == n => {}
+                _ => return 0,
+            }
+            let saved = state.saved.take().unwrap();
+            let mut cleanup = Vec::new();
+            for i in 0..saved.count {
+                let cur = state.entries[i];
+                let orig = saved.entries[i];
+                if cur.brush != 0 && !cur.borrowed_brush && cur.brush != orig.brush {
+                    cleanup.push(cur.brush);
+                }
+                if cur.pen != 0 && cur.pen != orig.pen {
+                    cleanup.push(cur.pen);
+                }
+                state.entries[i] = orig;
+            }
+            cleanup
+        };
+        for h in to_delete {
+            gdi32::set_system_object(h, false);
+            gdi32::DeleteObject(h);
+        }
+        return 1;
+    }
+    if brushes.is_null() || n == 0 || n > COLOR_DEFAULTS.len() {
+        return 0;
+    }
+    let color_bytes = n * std::mem::size_of::<u32>();
+    let brush_bytes = n * std::mem::size_of::<usize>();
+    if !guest::valid(colors as usize, color_bytes, false)
+        || !guest::valid(brushes as usize, brush_bytes, false)
+    {
+        set_error(e::NOACCESS);
+        return 0;
+    }
+    let mut new_colors = [0u32; 31];
+    let mut new_brushes = [0usize; 31];
+    for i in 0..n {
+        new_colors[i] = colors.add(i).read_unaligned() & 0x00ff_ffff;
+        let h = brushes.add(i).read_unaligned();
+        if h != 0 && gdi32::GetObjectType(h) != 2 {
+            return 0;
+        }
+        new_brushes[i] = h;
+    }
+    let mut state = system_colors().lock().unwrap_or_else(|e| e.into_inner());
+    if state.saved.is_some() {
+        return 0;
+    }
+    let token = state.next_token as usize;
+    state.next_token = state.next_token.wrapping_add(1).max(1);
+    let saved_entries = state.entries;
+    for i in 0..n {
+        state.entries[i] = SystemColor {
+            value: new_colors[i],
+            brush: new_brushes[i],
+            pen: 0,
+            borrowed_brush: new_brushes[i] != 0,
+        };
+    }
+    state.saved = Some(SavedTempColors {
+        token,
+        count: n,
+        entries: saved_entries,
+    });
+    token
 }
 
 unsafe fn paint_rect(dc: usize, rect: *const RECT, brush: usize, frame: bool) -> BOOL {

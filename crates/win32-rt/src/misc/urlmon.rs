@@ -41,6 +41,21 @@ mod zones;
 pub use zones::CoInternetCreateZoneManager;
 // @exports CoInternetCreateZoneManager
 
+mod browser;
+pub use browser::{
+    GetIUriPriv, IsLoggingEnabledA, IsLoggingEnabledW, ShouldShowIntranetWarningSecband,
+    WriteHitLogging,
+};
+// @exports GetIUriPriv IsLoggingEnabledA IsLoggingEnabledW ShouldShowIntranetWarningSecband WriteHitLogging
+
+mod software;
+pub use software::{
+    AsyncInstallDistributionUnit, CoInstall, FaultInIEFeature, GetSoftwareUpdateInfo,
+    IEInstallScope, SetSoftwareUpdateAdvertisementState,
+};
+// @exports AsyncInstallDistributionUnit CoInstall FaultInIEFeature GetSoftwareUpdateInfo
+// @exports IEInstallScope SetSoftwareUpdateAdvertisementState
+
 mod features;
 pub(in crate::misc) use features::IsInternetESCEnabledLocal;
 pub use features::{
@@ -95,9 +110,9 @@ pub use builder::CreateIUriBuilder;
 // @exports CreateIUriBuilder
 
 mod uri_ops;
-pub use uri_ops::{PrivateCoInternetCombineIUri, PrivateCoInternetParseIUri};
+pub use uri_ops::{wine_get_canonicalized_uri, PrivateCoInternetCombineIUri, PrivateCoInternetParseIUri};
 // The iertutil.dll alias resolves these Wine 12.0-rc2 implementations through URLMON.
-// @exports PrivateCoInternetCombineIUri PrivateCoInternetParseIUri
+// @exports PrivateCoInternetCombineIUri PrivateCoInternetParseIUri wine_get_canonicalized_uri
 
 mod protocol;
 pub use protocol::{
@@ -184,6 +199,10 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         ptr: crate::Ptr(IsInternetESCEnabledLocal as *const ()),
     },
     crate::Export {
+        name: "#111",
+        ptr: crate::Ptr(security::is_protected_mode_url as *const ()),
+    },
+    crate::Export {
         name: "#363",
         ptr: crate::Ptr(propsys::InitVariantFromResource as *const ()),
     },
@@ -192,13 +211,38 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         ptr: crate::Ptr(propsys::VariantToUInt32WithDefault as *const ()),
     },
     crate::Export {
+        name: "#410",
+        ptr: crate::Ptr(browser::log_sqm_bits as *const ()),
+    },
+    crate::Export {
+        name: "#414",
+        ptr: crate::Ptr(browser::log_sqm_increment as *const ()),
+    },
+    crate::Export {
+        name: "#423",
+        ptr: crate::Ptr(browser::log_sqm_command as *const ()),
+    },
+    crate::Export {
+        name: "#444",
+        ptr: crate::Ptr(browser::map_emulation_state as *const ()),
+    },
+    crate::Export {
         name: "#445",
         ptr: crate::Ptr(session::map_browser_emulation_mode_to_user_agent as *const ()),
+    },
+    crate::Export {
+        name: "#446",
+        ptr: crate::Ptr(browser::get_browser_profile as *const ()),
+    },
+    crate::Export {
+        name: "#455",
+        ptr: crate::Ptr(features::flush_zones_cache as *const ()),
     },
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
     (108, "#108"),
+    (111, "#111"),
     (328, "VariantCompare"),
     (329, "VariantToGUID"),
     (331, "InitPropVariantFromBuffer"),
@@ -207,7 +251,13 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (362, "InitVariantFromGUIDAsString"),
     (363, "#363"),
     (387, "#387"),
+    (410, "#410"),
+    (414, "#414"),
+    (423, "#423"),
+    (444, "#444"),
     (445, "#445"),
+    (446, "#446"),
+    (455, "#455"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1095,6 +1145,7 @@ fn local_file_path(parsed: &ParsedUri) -> Result<String, HRESULT> {
 struct UriInner {
     factory_vtbl: *const usize,
     parsed: ParsedUri,
+    canonical_wide: OnceLock<Vec<u16>>,
 }
 
 static URI_VTBL: OnceLock<[usize; 28]> = OnceLock::new();
@@ -1443,6 +1494,7 @@ unsafe fn new_uri(parsed: ParsedUri, pp_uri: *mut *mut c_void) -> HRESULT {
     let obj = ComObj::new(uri_vtbl(), UriInner {
         factory_vtbl: builder::factory_vtable(),
         parsed,
+        canonical_wide: OnceLock::new(),
     });
     std::ptr::write_unaligned(pp_uri, obj as *mut c_void);
     S_OK

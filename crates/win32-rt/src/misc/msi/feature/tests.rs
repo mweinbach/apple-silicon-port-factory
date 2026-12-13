@@ -6,9 +6,9 @@ use super::*;
 use std::fs;
 use FieldVal::{Int, Null};
 
-pub(super) struct Root(pub(super) PathBuf);
+pub(in crate::misc::msi) struct Root(pub(in crate::misc::msi) PathBuf);
 impl Root {
-    pub(super) fn new() -> Self {
+    pub(in crate::misc::msi) fn new() -> Self {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -41,7 +41,7 @@ pub(super) fn s(value: &str) -> FieldVal {
     FieldVal::Str(value.into())
 }
 
-pub(super) fn insert(
+pub(in crate::misc::msi) fn insert(
     db: &mut MsiDatabase,
     table: &str,
     columns: &[&str],

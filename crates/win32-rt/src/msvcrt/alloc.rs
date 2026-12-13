@@ -88,6 +88,110 @@ pub(crate) unsafe extern "win64" fn _freea(memory: *mut c_void) {
     }
 }
 
+// VC8 through VC12 store the maximum individual wait (milliseconds) per
+// loaded CRT. Only internal *_crt allocations honor it. In the default
+// configuration those functions preserve Wine's direct allocator behavior.
+static MAX_WAIT: [std::sync::atomic::AtomicU32; 5] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 5];
+
+pub(crate) unsafe extern "win64" fn set_max_wait<const SLOT: usize>(wait: u32) -> u32 {
+    MAX_WAIT[SLOT].swap(wait, std::sync::atomic::Ordering::AcqRel)
+}
+
+fn retry_crt(
+    max_wait: &std::sync::atomic::AtomicU32,
+    mut allocate: impl FnMut() -> *mut c_void,
+    mut sleep: impl FnMut(u32),
+) -> *mut c_void {
+    use std::sync::atomic::Ordering;
+    let mut delay = 0u32;
+    loop {
+        let result = allocate();
+        if !result.is_null() || max_wait.load(Ordering::Acquire) == 0 {
+            return result;
+        }
+        sleep(delay);
+        let Some(next) = delay.checked_add(1000) else {
+            return result;
+        };
+        if next > max_wait.load(Ordering::Acquire) {
+            return result;
+        }
+        delay = next;
+    }
+}
+
+fn crt_sleep(delay: u32) {
+    unsafe { crate::kernel32::time::Sleep(delay) };
+}
+
+pub(crate) unsafe extern "win64" fn malloc_crt<const SLOT: usize>(size: usize) -> *mut c_void {
+    retry_crt(
+        &MAX_WAIT[SLOT],
+        || crate::ucrt::heap::malloc(size),
+        crt_sleep,
+    )
+}
+
+pub(crate) unsafe extern "win64" fn calloc_crt<const SLOT: usize>(
+    count: usize,
+    size: usize,
+) -> *mut c_void {
+    retry_crt(
+        &MAX_WAIT[SLOT],
+        || crate::ucrt::heap::calloc(count, size),
+        crt_sleep,
+    )
+}
+
+pub(crate) unsafe extern "win64" fn realloc_crt<const SLOT: usize>(
+    p: *mut c_void,
+    size: usize,
+) -> *mut c_void {
+    if size == 0 {
+        // Freeing the block is a completed operation. Never retry on it.
+        return crate::ucrt::heap::realloc(p, size);
+    }
+    retry_crt(
+        &MAX_WAIT[SLOT],
+        || crate::ucrt::heap::realloc(p, size),
+        crt_sleep,
+    )
+}
+
+pub(crate) unsafe extern "win64" fn recalloc_crt<const SLOT: usize>(
+    p: *mut c_void,
+    count: usize,
+    size: usize,
+) -> *mut c_void {
+    if count == 0 || size == 0 {
+        return crate::ucrt::heap::_recalloc(p, count, size);
+    }
+    retry_crt(
+        &MAX_WAIT[SLOT],
+        || crate::ucrt::heap::_recalloc(p, count, size),
+        crt_sleep,
+    )
+}
+
+// malloc.h declares size_t _heapused(size_t *, size_t *). The Win64 CRT
+// uses the process heap and the retired heap walker returns ENOSYS with
+// both outputs untouched (verified on the VC8–12 x64 release runtimes).
+pub(crate) unsafe extern "win64" fn heapused(_used: *mut usize, _committed: *mut usize) -> usize {
+    crate::ucrt::errno::set(crate::ucrt::errno::ENOSYS);
+    0
+}
+
+pub(crate) fn set_amblksiz(slot: &std::sync::atomic::AtomicU32, size: usize) -> i32 {
+    if size == 0 || size > u32::MAX as usize {
+        crate::ucrt::errno::set(crate::ucrt::errno::EINVAL);
+        super::compat::msvcr120_invalid_parameter("_set_amblksiz");
+        return crate::ucrt::errno::EINVAL;
+    }
+    slot.store(size as u32, std::sync::atomic::Ordering::Release);
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +200,60 @@ mod tests {
     unsafe fn lookup<T: Copy>(name: &str) -> T {
         let entry = crate::lookup("msvcrt.dll", name).unwrap();
         std::mem::transmute_copy(&entry)
+    }
+
+    #[test]
+    fn internal_allocators_observe_dll_local_waits_and_do_not_retry_zero_resize() {
+        use std::sync::atomic::AtomicU32;
+        let delay = AtomicU32::new(2000);
+        let mut sleeps = Vec::new();
+        let mut attempts = 0;
+        let result = retry_crt(
+            &delay,
+            || {
+                attempts += 1;
+                if attempts == 3 {
+                    1usize as *mut c_void
+                } else {
+                    std::ptr::null_mut()
+                }
+            },
+            |ms| sleeps.push(ms),
+        );
+        assert_eq!(result as usize, 1);
+        assert_eq!(sleeps, [0, 1000]);
+        sleeps.clear();
+        assert!(retry_crt(&delay, std::ptr::null_mut, |ms| sleeps.push(ms)).is_null());
+        assert_eq!(sleeps, [0, 1000, 2000]);
+        sleeps.clear();
+        delay.store(999, Ordering::Release);
+        assert!(retry_crt(&delay, std::ptr::null_mut, |ms| sleeps.push(ms)).is_null());
+        assert_eq!(sleeps, [0]);
+        unsafe {
+            let old = set_max_wait::<0>(1000);
+            let other = set_max_wait::<1>(1);
+            assert_eq!(set_max_wait::<1>(other), 1);
+            let block = calloc_crt::<0>(4, 8);
+            assert!(!block.is_null());
+            assert_eq!(block.cast::<[u8; 32]>().read_unaligned(), [0; 32]);
+            assert!(recalloc_crt::<0>(block, 0, 8).is_null());
+            assert_eq!(set_max_wait::<0>(old), 1000);
+        }
+    }
+
+    #[test]
+    fn heapused_is_unavailable_on_win64_and_preserves_both_outputs() {
+        unsafe {
+            let old = crate::ucrt::errno::get();
+            let mut used = 123;
+            let mut commit = 456;
+            assert_eq!(heapused(&mut used, &mut commit), 0);
+            assert_eq!(
+                (used, commit, crate::ucrt::errno::get()),
+                (123, 456, crate::ucrt::errno::ENOSYS)
+            );
+            crate::ucrt::errno::set(old);
+        }
     }
 
     #[test]

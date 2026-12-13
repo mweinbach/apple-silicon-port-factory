@@ -24,6 +24,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub static EXTRA_EXPORTS: &[Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+// The VC14 hooks have void return and take the module instance by value.
+// Report the real entry and return events only to the local trace sink.
+pub unsafe extern "win64" fn __telemetry_main_invoke_trigger(instance: *mut c_void) {
+    log::trace!(target: "vcruntime", "main entered in {instance:p}");
+}
+
+pub unsafe extern "win64" fn __telemetry_main_return_trigger(instance: *mut c_void) {
+    log::trace!(target: "vcruntime", "main returned in {instance:p}");
+}
+
 // VC 14.16 crt/src/vcruntime/undname.cxx declares unsigned short flags
 // for the six-argument form and unsigned long for the extended form.
 // @exports __unDName __unDNameEx
@@ -439,26 +449,14 @@ pub struct VcrtPtd {
     pub raw: [u64; 16],
 }
 
-thread_local! {
-    /// Contiguous per-thread `vcruntime140` PTD (`0x180003524`):
-    /// * `+0x00` (`raw[0]`): reserved for `_NLG_dwCode`
-    /// * `+0x08` (`raw[1]`): unexpected handler
-    /// * `+0x10` (`raw[2]`): structured exception translator
-    /// * `+0x20` (`raw[4]`): `_curexception` (`__current_exception()`)
-    /// * `+0x28` (`raw[5]`): `_curcontext` (`__current_exception_context()`)
-    /// * `+0x30` (`raw[6]`): `_ProcessingThrow` (`__processing_throw()` / `__uncaught_exceptions()`)
-    /// * `+0x58` (`raw[11]`): `_pFrameInfoChain`
-    /// * `+0x60` (`raw[12]`): `_ImageBase`
-    /// * `+0x68` (`raw[13]`): `_ThrowImageBase`
-    /// * `+0x70` (`raw[14]`): `_pForeignException`
-    static VCRT_PTD: std::cell::UnsafeCell<VcrtPtd> = const {
-        std::cell::UnsafeCell::new(VcrtPtd { raw: [0; 16] })
-    };
-}
-
+/// The legacy PTD embeds the VCRT exception fields starting at +0xd0.
+/// The leading word holds the legacy terminate handler. VCRT consumes
+/// +08/+10 (unexpected and translator), +20/+28 (exception and context),
+/// +30 (processing), +58 (frame chain), +60/+68 (image bases) and +70
+/// (foreign exception). The returned region remains aligned to 16 bytes.
 #[inline]
 pub(crate) fn ptd_ptr() -> *mut u8 {
-    VCRT_PTD.with(|c| c.get() as *mut u8)
+    crate::msvcrt::ptd::PTD.with(|ptd| ptd.eh.get().cast())
 }
 
 pub(crate) fn inc_uncaught_exceptions() {
@@ -542,6 +540,28 @@ pub unsafe extern "win64" fn _purecall() -> ! {
         let _ = crate::call_guest8(h, 0, 0, 0, 0, 0, 0, 0, 0);
     }
     crate::ucrt::runtime::abort()
+}
+
+// Win64 release CRT debugger labels. __NLG_Dispatch2 follows the
+// non-local-goto notification and __NLG_Return2 follows a funclet call.
+// Both are single RET instructions. A normal void bridge would lose
+// the incoming RAX, in particular the return value of a catch funclet.
+context_capturing_export!(__NLG_Dispatch2 => nlg_dispatch);
+context_capturing_export!(__NLG_Return2 => nlg_return);
+
+unsafe extern "win64" fn nlg_dispatch(input: *mut Context, _cursor: usize) -> u64 {
+    let regs = ptr::addr_of!((*input).gpr).read_unaligned();
+    log::trace!(
+        "__NLG_Dispatch2 destination={:#x} frame={:#x} code={:#x}",
+        regs[crate::unwind::RCX], regs[crate::unwind::RDX], regs[crate::unwind::R8] as u32,
+    );
+    regs[crate::unwind::RAX]
+}
+
+unsafe extern "win64" fn nlg_return(input: *mut Context, _cursor: usize) -> u64 {
+    let result = ptr::addr_of!((*input).gpr).read_unaligned()[crate::unwind::RAX];
+    log::trace!("__NLG_Return2 result={result:#x}");
+    result
 }
 
 context_capturing_export!(__intrinsic_setjmp => crate::unwind::setjmp_impl);
@@ -725,6 +745,23 @@ const UNWIND_MASK: u32 = EXCEPTION_UNWINDING
     | EXCEPTION_TARGET_UNWIND
     | crate::unwind::EXCEPTION_COLLIDED_UNWIND;
 
+thread_local! {
+    // The frontend handles a normal __finally inline. Only the unwind
+    // branch below enters a language-handler termination funclet.
+    static ABNORMAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) unsafe extern "win64" fn abnormal_termination() -> i32 {
+    i32::from(ABNORMAL.get())
+}
+
+struct TerminationScope(bool);
+impl Drop for TerminationScope {
+    fn drop(&mut self) {
+        ABNORMAL.set(self.0);
+    }
+}
+
 /// `__C_specific_handler` (`0x18000f6a0`).
 pub unsafe extern "win64" fn __C_specific_handler(
     exc_record: *mut ExceptionRecord,
@@ -840,6 +877,7 @@ pub unsafe extern "win64" fn __C_specific_handler(
                     ptr::addr_of_mut!((*dispatcher_context).scope_index)
                         .write_unaligned((idx + 1) as u32);
                     let term_va = (image_base + sr.handler_addr as u64) as usize;
+                    let _scope = TerminationScope(ABNORMAL.replace(true));
                     let _ = crate::call_guest8(term_va, 1, establisher_frame, 0, 0, 0, 0, 0, 0);
                 }
             }
@@ -847,6 +885,32 @@ pub unsafe extern "win64" fn __C_specific_handler(
         }
     }
     1
+}
+
+// MSVC x64 __C_specific_handler_noexcept first performs the ordinary C
+// scope-table dispatch. Terminate only if an escaping C++ exception is
+// still searching for a handler, never during one of the unwind passes.
+fn noexcept_escapes(code: u32, flags: u32, disposition: u32) -> bool {
+    code == CXX_EXCEPTION && flags & UNWIND_MASK == 0 && disposition == 1
+}
+
+pub unsafe extern "win64" fn __C_specific_handler_noexcept(
+    exc_record: *mut ExceptionRecord,
+    establisher_frame: u64,
+    context_record: *mut Context,
+    dispatcher_context: *mut DispatcherContext,
+) -> u32 {
+    let result = __C_specific_handler(exc_record, establisher_frame, context_record, dispatcher_context);
+    if !exc_record.is_null() {
+        let code = ptr::addr_of!((*exc_record).code).read_unaligned();
+        let flags = ptr::addr_of!((*exc_record).flags).read_unaligned();
+        if noexcept_escapes(code, flags, result) {
+            __current_exception().write_unaligned(exc_record.cast());
+            __current_exception_context().write_unaligned(context_record.cast());
+            __std_terminate();
+        }
+    }
+    result
 }
 
 mod fh3;
@@ -882,6 +946,29 @@ mod tests {
     struct Aligned<const N: usize>([u8; N]);
 
     #[test]
+    fn noexcept_only_terminates_an_escaping_cpp_exception() {
+        assert!(noexcept_escapes(CXX_EXCEPTION, EXCEPTION_NONCONTINUABLE, 1));
+        assert!(!noexcept_escapes(CXX_EXCEPTION, 0, 0));
+        assert!(!noexcept_escapes(crate::unwind::STATUS_ACCESS_VIOLATION, 0, 1));
+        for flags in [EXCEPTION_UNWINDING, EXCEPTION_EXIT_UNWIND, EXCEPTION_TARGET_UNWIND,
+                      crate::unwind::EXCEPTION_COLLIDED_UNWIND] {
+            assert!(!noexcept_escapes(CXX_EXCEPTION, flags, 1));
+        }
+        unsafe {
+            let mut record_bytes = Aligned([0; size_of::<ExceptionRecord>() + 1]);
+            let record = record_bytes.0.as_mut_ptr().add(1).cast::<ExceptionRecord>();
+            let mut dc: DispatcherContext = std::mem::zeroed();
+            ptr::addr_of_mut!((*record).flags).write_unaligned(EXCEPTION_UNWINDING);
+            ptr::addr_of_mut!((*record).code).write_unaligned(CXX_EXCEPTION);
+            assert_eq!(__C_specific_handler_noexcept(record, 0, ptr::null_mut(), &mut dc), 1);
+            let mut ctx = Context::zeroed();
+            ctx.gpr[crate::unwind::RAX] = 0x7654_3210_89ab_cdef;
+            assert_eq!(nlg_dispatch(&mut ctx, 0), 0x7654_3210_89ab_cdef);
+            assert_eq!(nlg_return(&mut ctx, 0), 0x7654_3210_89ab_cdef);
+        }
+    }
+
+    #[test]
     fn c_specific_uses_original_odd_record_and_publishes_scope_before_finally() {
         unsafe {
             let mut record_bytes = Aligned([0; size_of::<ExceptionRecord>() + 1]);
@@ -901,6 +988,7 @@ mod tests {
                     let index = ptr::addr_of!((*dc).scope_index).read_unaligned();
                     match target {
                         0x10060 => {
+                            assert_eq!(abnormal_termination(), 0);
                             assert_eq!(index, 0);
                             let [rec, ctx] = (arg as *const [u64; 2]).read_unaligned();
                             assert_eq!(rec, ptr::addr_of!((*dc).establisher_frame).read_unaligned());
@@ -908,6 +996,7 @@ mod tests {
                             u32::MAX as u64 // EXCEPTION_CONTINUE_EXECUTION
                         }
                         0x10040 => {
+                            assert_eq!(abnormal_termination(), 1);
                             assert_eq!(arg, 1);
                             assert_eq!(index, 1);
                             0
@@ -922,6 +1011,7 @@ mod tests {
             assert_eq!(call(), 1);
             assert_eq!(ptr::addr_of!((*dc).scope_index).read_unaligned(), 1);
             // A second pass must skip the already-run termination handler.
+            assert_eq!(abnormal_termination(), 0);
             let _guard = crate::tests::install_test_guest_dispatcher(Some(
                 |_, _, _, _, _, _, _, _, _| panic!("repeated termination handler"),
             ));

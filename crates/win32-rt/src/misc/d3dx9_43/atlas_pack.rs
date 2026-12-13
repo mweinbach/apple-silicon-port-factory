@@ -7,6 +7,10 @@
 //! <https://learn.microsoft.com/windows/win32/direct3d9/d3dxuvatlaspack>
 //! <https://github.com/microsoft/UVAtlas/wiki/UVAtlasPack>
 
+mod parameterize;
+mod partition;
+pub(super) use partition::{create_atlas, partition_atlas};
+
 use super::imt::Callback;
 use super::mesh::{Layout, TYPE_SIZE};
 use super::mesh_cpu::{

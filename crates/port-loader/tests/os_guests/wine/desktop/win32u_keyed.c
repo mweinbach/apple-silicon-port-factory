@@ -54,7 +54,6 @@ _Static_assert(sizeof(Create2) == 32 && sizeof(Open2) == 24 && sizeof(Acquire2) 
     Api n##method##2 = (Api)(void *)GetProcAddress(n, "NtGdiDdDDI" #method "KeyedMutex2"); \
     CHECK(g##method##2 && n##method##2)
 #define INVALID ((LONG)0xc000000d)
-#define UNSUPPORTED ((LONG)0xc00000bb)
 static Api acquire, release;
 static DWORD WINAPI waiter(void *arg) {
     Acquire *p = arg;
@@ -120,8 +119,15 @@ int main(void) {
     CHECK(nDestroy(&second.local) == 0 && gOpen(&second) == INVALID);
 
     BYTE initial[3] = {1, 2, 3}, update[3] = {7, 8, 9}, out[5] = {0x99, 0, 0, 0, 0x99};
-    Create2 c = {{7, 123, 456}, initial, 3, 1};
-    CHECK(gCreate2(&c) == UNSUPPORTED && c.basic.shared == 123 && c.basic.local == 456);
+    Create2 c = {{7, 123, 456}, initial, 3, 2};
+    CHECK(gCreate2(&c) == INVALID && c.basic.shared == 123 && c.basic.local == 456);
+    c.flags = 1; /* NtSecuritySharing never publishes a legacy global handle. */
+    CHECK(nCreate2(&c) == 0 && !c.basic.shared && c.basic.local && c.basic.local != 456);
+    Open hidden = {c.basic.local | 2, 0xfeed};
+    CHECK(gOpen(&hidden) == INVALID && hidden.local == 0xfeed);
+    Acquire2 private_take = {{c.basic.local, 7, &poll, 12}, out + 1, 3};
+    CHECK(gAcquire2(&private_take) == 0 && !memcmp(out + 1, initial, 3));
+    CHECK(gDestroy(&c.basic.local) == 0);
     c.flags = 0;
     CHECK(nCreate2(&c) == 0);
     Open2 o = {{c.basic.shared, 0}, update, 2};

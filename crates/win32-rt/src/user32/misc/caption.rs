@@ -223,6 +223,9 @@ impl Caption {
                 } else {
                     0
                 };
+            if super::api_hook::call_button(self.hwnd, dc, glyph, r, state) {
+                return true;
+            }
             if glyph == 4 && self.mirror_help {
                 return gdi::draw_mirrored_caption_help_state(
                     dc, r.left, r.top, r.right, r.bottom, state,

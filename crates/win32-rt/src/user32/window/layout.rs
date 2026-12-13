@@ -134,6 +134,7 @@ pub unsafe extern "win64" fn CascadeWindows(
     count: u32,
     list: *const HWND,
 ) -> u16 {
+    if !desktop_handle_allowed(parent as usize) { return 0; }
     let parent = if parent.is_null() {
         DESKTOP_HWND
     } else {
@@ -180,6 +181,7 @@ pub unsafe extern "win64" fn TileWindows(
     count: u32,
     list: *const HWND,
 ) -> u16 {
+    if !desktop_handle_allowed(parent as usize) { return 0; }
     let parent = if parent.is_null() {
         DESKTOP_HWND
     } else {
@@ -255,6 +257,7 @@ fn minimized_position(area: RECT, size: POINT, gap: POINT, arrange: i32, index: 
 }
 
 pub unsafe extern "win64" fn ArrangeIconicWindows(parent: HWND) -> u32 {
+    if !desktop_handle_allowed(parent as usize) { return 0; }
     let parent = parent as usize;
     let area = if parent == DESKTOP_HWND {
         monitor::primary_work_area()

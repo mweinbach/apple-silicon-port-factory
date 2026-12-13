@@ -623,6 +623,17 @@ unsafe extern "win64" fn snprintf_s_impl(slots: *const u64) -> i32 {
     )
 }
 
+unsafe extern "win64" fn snwprintf_s_impl(slots: *const u64) -> i32 {
+    let mut args = VaList::new(slots.cast());
+    _vsnwprintf_s(
+        args.next_ptr(),
+        args.next_u64() as usize,
+        args.next_u64() as usize,
+        args.next_ptr(),
+        args.as_ptr(),
+    )
+}
+
 unsafe extern "win64" fn sprintf_s_impl(slots: *const u64) -> i32 {
     let mut args = VaList::new(slots.cast());
     vsprintf_s(
@@ -648,6 +659,7 @@ win64_varargs_thunk!(swprintf => swprintf_impl);
 win64_varargs_thunk!(_snprintf => snprintf_impl);
 win64_varargs_thunk!(_snwprintf => snwprintf_impl);
 win64_varargs_thunk!(_snprintf_s => snprintf_s_impl);
+win64_varargs_thunk!(_snwprintf_s => snwprintf_s_impl);
 win64_varargs_thunk!(sprintf_s => sprintf_s_impl);
 win64_varargs_thunk!(swprintf_s => swprintf_s_impl);
 pub use self::swprintf as _swprintf;
@@ -946,7 +958,7 @@ mod tests {
                 assert_eq!(crate::lookup("ntdll.dll", name), Some(entry.ptr.0), "{name}");
             })+};
         }
-        check!(Thunk; sprintf, swprintf, _swprintf, _snprintf, _snwprintf, _snprintf_s, sprintf_s, swprintf_s, sscanf);
+        check!(Thunk; sprintf, swprintf, _swprintf, _snprintf, _snwprintf, _snprintf_s, _snwprintf_s, sprintf_s, swprintf_s, sscanf);
         check!(unsafe extern "win64" fn(*const u8, *const u8) -> i32; _vscprintf);
         check!(unsafe extern "win64" fn(*const u16, *const u8) -> i32; _vscwprintf);
         check!(unsafe extern "win64" fn(*mut u8, *const u8, *const u8) -> i32; vsprintf);
@@ -1155,6 +1167,11 @@ mod tests {
             assert_eq!(raw[3], b'1' as u16);
             assert_eq!(swprintf_s_impl([p as u64, 12, fmt, arg, 3].as_ptr()), 4);
             check_wide(p, "ok-3");
+            assert_eq!(
+                snwprintf_s_impl([p as u64, 12, 3, fmt, arg, 4].as_ptr()),
+                -1
+            );
+            check_wide(p, "ok-");
 
             #[cfg(not(target_arch = "x86_64"))]
             {

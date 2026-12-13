@@ -13,6 +13,9 @@ struct Connection {
     identity: Arc<()>,
     usable: bool,
     closing: bool,
+    failure: Option<Box<extensions::OpenFailure>>,
+    vfs: Option<Arc<vfs::Bridge>>,
+    extended: bool,
 }
 
 #[derive(Default)]
@@ -35,8 +38,55 @@ impl Connections {
                 identity: Arc::new(()),
                 usable: rc == SQLITE_OK,
                 closing: false,
+                failure: None,
+                vfs: None,
+                extended: false,
             },
         );
+    }
+
+    pub(super) fn attach_vfs(&self, db: *mut c_void, vfs: Arc<vfs::Bridge>) {
+        if let Some(entry) = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&(db as usize))
+        {
+            entry.vfs = Some(vfs);
+        }
+    }
+
+    pub(super) fn vfs(&self, db: *mut c_void) -> Option<Arc<vfs::Bridge>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(db as usize))?
+            .vfs
+            .clone()
+    }
+
+    pub(super) fn failed_extension(
+        &self,
+        db: *mut c_void,
+        failure: extensions::OpenFailure,
+        extended: bool,
+    ) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&(db as usize)) {
+            entry.usable = false;
+            entry.failure = Some(Box::new(failure));
+            entry.extended = extended;
+        }
+    }
+
+    pub(super) fn error<T>(
+        &self,
+        db: *mut c_void,
+        read: impl FnOnce(&extensions::OpenFailure, bool) -> T,
+    ) -> Option<T> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(&(db as usize))?;
+        Some(read(entry.failure.as_ref()?, entry.extended))
     }
 
     pub(super) fn registration(&self, db: *mut c_void) -> Result<Arc<()>, c_int> {

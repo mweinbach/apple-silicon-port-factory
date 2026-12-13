@@ -33,6 +33,8 @@ pub(crate) enum Class {
     BadTypeId,
     NonRtti,
     InvalidOperation,
+    PrivateTaskCanceled,
+    Interruption,
     TaskCanceled,
 }
 
@@ -44,6 +46,8 @@ impl Class {
             Self::BadTypeId => cxx::bad_typeid_table(legacy).slots.as_ptr().cast(),
             Self::NonRtti => cxx::non_rtti_table(legacy).slots.as_ptr().cast(),
             Self::InvalidOperation => INVALID_OPERATION.slots.as_ptr().cast(),
+            Self::PrivateTaskCanceled => VC10_TASK_CANCELED.slots.as_ptr().cast(),
+            Self::Interruption => INTERRUPTION.slots.as_ptr().cast(),
             Self::TaskCanceled => TASK_CANCELED.slots.as_ptr().cast(),
         }
     }
@@ -55,6 +59,8 @@ pub(crate) fn register_static_vtables() {
         cxx::register_host_thunks();
         register_slots(&INVALID_OPERATION.slots);
         register_slots(&TASK_CANCELED.slots);
+        register_slots(&VC10_TASK_CANCELED.slots);
+        register_slots(&INTERRUPTION.slots);
         // Register the actual slot values, including any duplicates of a
         // generic destructor emitted into another LLVM codegen unit.
         for old in [true, false] {
@@ -231,13 +237,55 @@ concurrency_class!(
     invalid_operation_ctor,
     invalid_operation_default
 );
+// Use the same metadata when cancel_current_task throws by value.
+static TASK_CANCELED: &Table<2, 2> = cxx::task_canceled_table();
+
+pub(crate) unsafe extern "win64" fn task_canceled_ctor(
+    this: *mut MsvcException,
+    msg: *const u8,
+) -> *mut MsvcException {
+    construct::<false>(this, Class::TaskCanceled, msg, true)
+}
+
+pub(crate) unsafe extern "win64" fn task_canceled_default(
+    this: *mut MsvcException,
+) -> *mut MsvcException {
+    task_canceled_ctor(this, ptr::null())
+}
+
 concurrency_class!(
-    TASK_CANCELED,
-    TaskCanceled,
-    b".?AVtask_canceled@Concurrency@@",
-    task_canceled_ctor,
-    task_canceled_default
+    INTERRUPTION,
+    Interruption,
+    b".?AV_Interruption_exception@details@Concurrency@@",
+    interruption_ctor,
+    interruption_default
 );
+
+static VC10_TASK_CANCELED: Table<2, 2> = Table::new(
+    &raw const VC10_TASK_CANCELED,
+    [
+        b".?AVtask_canceled@details@Concurrency@@",
+        b".?AVexception@std@@",
+    ],
+    [
+        Ptr(concurrency_deleting_dtor as *const ()),
+        Ptr(exception_what as *const ()),
+    ],
+);
+
+pub(crate) unsafe extern "win64" fn vc10_task_canceled_ctor(
+    this: *mut MsvcException,
+    msg: *const u8,
+) -> *mut MsvcException {
+    construct::<false>(this, Class::PrivateTaskCanceled, msg, true)
+}
+
+pub(crate) unsafe extern "win64" fn vc10_task_canceled_default(
+    this: *mut MsvcException,
+) -> *mut MsvcException {
+    // VC10 supplies an owned empty string instead of a null diagnostic.
+    vc10_task_canceled_ctor(this, c"".as_ptr().cast())
+}
 
 macro_rules! copy_ctor {
     ($name:ident, $kind:ident) => {
@@ -384,12 +432,17 @@ mod tests {
                 let type_id: TypeId = lookup(dll, "__RTtypeid");
                 for (name, metadata) in [
                     ("invalid_operation", &INVALID_OPERATION),
-                    ("task_canceled", &TASK_CANCELED),
+                    ("task_canceled", TASK_CANCELED),
+                    ("task_canceled@details", &VC10_TASK_CANCELED),
+                    ("_Interruption_exception@details", &INTERRUPTION),
                 ] {
                     let stem = format!("??0{name}@Concurrency@@QEAA@");
                     let default_name = format!("{stem}XZ");
                     let named = format!("{stem}PEBD@Z");
-                    if dll == "msvcr100.dll" && name == "task_canceled" {
+                    if (dll == "msvcr100.dll"
+                        && matches!(name, "task_canceled" | "_Interruption_exception@details"))
+                        || (dll != "msvcr100.dll" && name == "task_canceled@details")
+                    {
                         assert!(crate::lookup(dll, &default_name).is_none());
                         assert!(crate::lookup(dll, &named).is_none());
                         continue;
@@ -399,7 +452,13 @@ mod tests {
                     let mut bytes = [0xacu8; 26];
                     let this = bytes.as_mut_ptr().add(1).cast::<MsvcException>();
                     assert_eq!(default(this), this);
-                    assert_eq!(read_message(this), (ptr::null(), false));
+                    if name == "task_canceled@details" {
+                        let (text, owned) = read_message(this);
+                        assert!(owned && !text.is_null());
+                        assert_eq!(CStr::from_ptr(text.cast()), c"");
+                    } else {
+                        assert_eq!(read_message(this), (ptr::null(), false));
+                    }
                     assert_eq!(type_id(this.cast()), metadata.descriptor(0));
                     assert_eq!(
                         crate::com::com_call_slot_raw(this.cast(), 0, &[0]),

@@ -19,6 +19,17 @@ use std::sync::{Mutex, OnceLock};
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+mod unwind_info;
+pub use unwind_info::SymGetUnwindInfo;
+// @exports SymGetUnwindInfo
+
+mod extensions;
+pub use extensions::{
+    wine_get_module_information, StackWalkEx, SymEnumSym, SymGetExtendedOption, SymSetExtendedOption,
+    SymSetParentWindow, WinDbgExtensionDllInit,
+};
+// @exports StackWalkEx SymEnumSym SymGetExtendedOption SymSetExtendedOption SymSetParentWindow
+// @exports WinDbgExtensionDllInit wine_get_module_information
 mod callbacks;
 mod function_entry;
 pub use function_entry::{
@@ -100,7 +111,9 @@ pub use module_file::{SymLoadModuleEx, SymLoadModuleExW};
 mod supplement;
 pub use supplement::{
     SymSrvDeltaName, SymSrvDeltaNameW, SymSrvGetSupplement, SymSrvGetSupplementW,
+    SymSrvStoreFile, SymSrvStoreFileW, SymSrvStoreSupplement, SymSrvStoreSupplementW,
 };
+// @exports SymSrvStoreFile SymSrvStoreFileW SymSrvStoreSupplement SymSrvStoreSupplementW
 // @exports SymSrvDeltaName SymSrvDeltaNameW SymSrvGetSupplement SymSrvGetSupplementW
 mod symbols;
 pub use symbols::{
@@ -109,6 +122,7 @@ pub use symbols::{
     SymEnumerateSymbols64, SymEnumerateSymbols64 as SymEnumerateSymbols,
     SymEnumerateSymbolsW64, SymEnumerateSymbolsW64 as SymEnumerateSymbolsW,
     SymFromIndex, SymFromIndexW, SymFromInlineContext, SymFromInlineContextW,
+    SymFromToken, SymFromTokenW,
     SymFromName, SymFromNameW, SymGetSymFromName64, SymGetSymFromName64 as SymGetSymFromName,
     SymGetSymNext64, SymGetSymNext64 as SymGetSymNext, SymGetSymPrev64, SymGetSymPrev64 as SymGetSymPrev,
     SymGetScope, SymGetScopeW, SymSetContext, SymSetScopeFromAddr, SymSetScopeFromIndex,
@@ -119,6 +133,7 @@ pub use symbols::{
 // @exports SymEnumSymbols SymEnumSymbolsForAddr SymEnumSymbolsForAddrW SymEnumSymbolsW
 // @exports SymEnumerateSymbols SymEnumerateSymbols64 SymEnumerateSymbolsW SymEnumerateSymbolsW64
 // @exports SymFromIndex SymFromIndexW SymFromInlineContext SymFromInlineContextW
+// @exports SymFromToken SymFromTokenW
 // @exports SymFromName SymFromNameW SymGetSymFromName SymGetSymFromName64
 // @exports SymGetSymNext SymGetSymNext64 SymGetSymPrev SymGetSymPrev64
 // @exports SymGetScope SymGetScopeW SymSetContext SymSetScopeFromAddr SymSetScopeFromIndex

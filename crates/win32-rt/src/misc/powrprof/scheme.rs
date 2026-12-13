@@ -208,6 +208,19 @@ fn load() -> Timeouts {
     Timeouts::default()
 }
 
+pub(super) unsafe fn activate_guid(root: HANDLE, scheme: *const c_void) -> u32 {
+    if !root.is_null() || scheme.is_null() {
+        return err::ERROR_INVALID_PARAMETER;
+    }
+    if !readable_id(scheme) {
+        return err::ERROR_NOACCESS;
+    }
+    if let Err(error) = check_scheme(Some(scheme.cast::<Id>().read_unaligned())) {
+        return error;
+    }
+    super::policy::GUEST.select_balanced(SCHEMES, BALANCED_SCHEME)
+}
+
 fn check_scheme(scheme: Option<Id>) -> Result<(), u32> {
     match scheme {
         Some(GUID_TYPICAL_POWER_SAVINGS) => Ok(()),

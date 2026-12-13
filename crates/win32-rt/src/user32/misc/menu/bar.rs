@@ -4,6 +4,8 @@
 //! Welinder, 2005 Maxime Bellengé, 2006 Phil Krylov, 1993 Robert J. Amstadt,
 //! 1995, 2009 Alexandre Julliard. SPDX-License-Identifier: LGPL-2.1-or-later
 
+pub(super) mod popup;
+
 use super::{
     registry, GetMenu, GetSystemMenu, Item, BY_POSITION, CHECKED, DEFAULT, DISABLED,
     INVALID_MENU_HANDLE, MENU_ITEM_NOT_FOUND, OWNERDRAW, RIGHTJUSTIFY, SEPARATOR,
@@ -293,9 +295,12 @@ fn measure_owner(owner: usize, item: &Item, initial_height: u32) -> Option<(i32,
         return None;
     }
     if item.kind & OWNERDRAW != 0 {
-        // A menu bar ignores owner-drawn item height. Its width is
-        // clipped to the available bar width by the layout pass.
-        return Some((i32::try_from(size.width).ok()?, initial_height as i32));
+        // Bars use only the width and keep their fixed row height. A
+        // vertical popup also uses WM_MEASUREITEM's requested height.
+        return Some((
+            i32::try_from(size.width).ok()?,
+            i32::try_from(size.height).unwrap_or(initial_height as i32),
+        ));
     }
     // An HBMMENU_CALLBACK bitmap is passed to the renderer at the
     // measured size. Keep it within the GDI bitmap dimension limit.
@@ -567,6 +572,14 @@ pub unsafe extern "win64" fn GetMenuItemRect(
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
+    if let Some(rows) = super::tracking::active_rows(menu) {
+        let Some(row) = rows.get(index as usize) else {
+            set_error(MENU_ITEM_NOT_FOUND);
+            return FALSE;
+        };
+        rect.write_unaligned(*row);
+        return TRUE;
+    }
     let Some(bar) = Bar::attached(hwnd as usize, menu) else {
         return FALSE;
     };
@@ -582,6 +595,14 @@ pub unsafe extern "win64" fn GetMenuItemRect(
 }
 
 pub unsafe extern "win64" fn MenuItemFromPoint(hwnd: HWND, menu: usize, point: u64) -> i32 {
+    if let Some(rows) = super::tracking::active_rows(menu) {
+        let (x, y) = (point as i32, (point >> 32) as i32);
+        return rows
+            .iter()
+            .position(|row| row.contains(x, y))
+            .and_then(|pos| i32::try_from(pos).ok())
+            .unwrap_or(-1);
+    }
     let Some(bar) = Bar::attached(hwnd as usize, menu) else {
         return -1;
     };
@@ -815,6 +836,42 @@ pub unsafe extern "win64" fn DrawMenuBarTemp(
     }
 }
 
+/// Measure the attached menu with the same owner-draw callbacks, row
+/// wrapping and right-to-left layout as DrawMenuBarTemp. The bounds in
+/// Wine's private declaration are DWORDs containing signed coordinates.
+pub unsafe extern "win64" fn CalcMenuBar(
+    hwnd: HWND,
+    left: u32,
+    right: u32,
+    top: u32,
+    out: *mut RECT,
+) -> u32 {
+    let Some(w) = window::get(hwnd as usize) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return 0;
+    };
+    let origin = RECT::new(left as i32, top as i32, right as i32, top as i32);
+    if origin.right.checked_sub(origin.left).is_none_or(|width| width <= 0)
+        || !guest::valid(out as usize, 16, true)
+    {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
+    let menu = GetMenu(hwnd);
+    if menu == 0 {
+        return 0;
+    }
+    let rtl = w.data().exstyle & 0x0040_0000 != 0;
+    let Some(bar) = Bar::measure(w.hwnd, menu, origin, rtl) else {
+        return 0;
+    };
+    if GetMenu(hwnd) != menu || !guest::valid(out as usize, 16, true) {
+        return 0;
+    }
+    out.write_unaligned(bar.rect);
+    bar.rect.height() as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,6 +887,7 @@ mod tests {
             ("SetSystemMenu", SetSystemMenu as *const ()),
             ("HiliteMenuItem", HiliteMenuItem as *const ()),
             ("DrawMenuBarTemp", DrawMenuBarTemp as *const ()),
+            ("CalcMenuBar", CalcMenuBar as *const ()),
         ] {
             assert_eq!(crate::lookup("user32.dll", name), Some(address), "{name}");
         }
@@ -860,6 +918,14 @@ mod tests {
             assert!(bar.width() > 100 && bar.height() > 0);
             assert_eq!(menu_bar_height(h, bar.width()), bar.height());
             assert!(menu_bar_height(h, 10) > bar.height());
+            let mut measured = [0x54u8; 18];
+            let dst = measured.as_mut_ptr().add(1).cast::<RECT>();
+            assert_eq!(CalcMenuBar(hwnd, 20, 18, 10, dst), 0);
+            assert_eq!(measured, [0x54; 18]);
+            let height = CalcMenuBar(hwnd, 20, 30, 10, dst);
+            assert_eq!(height, menu_bar_height(h, 10) as u32);
+            assert_eq!(dst.read_unaligned(), RECT::new(20, 10, 30, 10 + height as i32));
+            assert_eq!((measured[0], measured[17]), (0x54, 0x54));
             assert_eq!(HiliteMenuItem(hwnd, menu, 101, HILITE), TRUE);
             assert_eq!(HiliteMenuItem(hwnd, menu, 1, BY_POSITION | HILITE), TRUE);
             assert_eq!(misc::GetMenuState(menu, 101, 0) & HILITE, 0);

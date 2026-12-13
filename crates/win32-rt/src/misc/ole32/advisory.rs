@@ -1103,8 +1103,7 @@ pub unsafe extern "win64" fn OleDuplicateData(source: HANDLE, format: u16, flags
             return gdi32::CopyMetaFileW(source as usize, std::ptr::null()) as HANDLE
         }
         CF_ENHMETAFILE => {
-            log::warn!("ole32!OleDuplicateData: enhanced metafile duplication is unavailable");
-            return null_mut();
+            return gdi32::CopyEnhMetaFileW(source as usize, std::ptr::null()) as HANDLE
         }
         _ => {}
     }

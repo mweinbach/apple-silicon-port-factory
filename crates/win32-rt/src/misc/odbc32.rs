@@ -47,7 +47,12 @@ pub use catalog::*;
 // @exports SQLProcedures SQLProceduresA SQLProceduresW
 // @exports SQLTablePrivileges SQLTablePrivilegesA SQLTablePrivilegesW
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+// Wine 12 spells #86 without the C in ODBC. Keep the Windows name as
+// the ordinal owner and share its exact address with the spec spelling.
+pub static EXTRA_EXPORTS: &[crate::Export] = &[crate::Export {
+    name: "ODBSetTryWaitValue",
+    ptr: crate::Ptr(ODBCSetTryWaitValue as *const ()),
+}];
 
 pub static ORDINALS: &[(u16, &str)] = &[
     (1, "SQLAllocConnect"),

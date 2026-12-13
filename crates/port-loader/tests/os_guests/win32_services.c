@@ -315,7 +315,12 @@ static int desktop_ordinals(void) {
     CHECK(context && context == GetProcAddress(user, "GetProcessUIContextInformation"));
     CHECK(open && open == GetProcAddress(theme, "OpenThemeDataEx"));
     CHECK(!GetProcAddress(theme, MAKEINTRESOURCEA(2521)));
-    CHECK(!GetProcAddress(theme, MAKEINTRESOURCEA(17)));
+    // Wine 12 uxtheme.spec declares 17 as a noname stub. Only ordinal
+    // lookup reaches the exception thunk. Neither spelling is a PE name.
+    FARPROC from_data = GetProcAddress(theme, MAKEINTRESOURCEA(17));
+    CHECK(from_data && from_data != open);
+    CHECK(!GetProcAddress(theme, "OpenThemeFileFromData"));
+    CHECK(!GetProcAddress(theme, "#17"));
     CHECK(!GetProcAddress(user, MAKEINTRESOURCEA(61)));
     BOOL (WINAPI *query)(HANDLE, void *) = (void *)context;
     BYTE info[10];

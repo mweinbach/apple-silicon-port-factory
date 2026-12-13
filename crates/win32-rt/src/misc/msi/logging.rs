@@ -201,6 +201,15 @@ impl Log {
             sink.pending = 0;
         }
     }
+    pub(super) fn message(&self, kind: u32) {
+        if let Some(mask) = 1u32.checked_shl(kind >> 24) {
+            // Preserve this provider's privacy boundary: never emit guest
+            // property values, command lines, record fields or formatted UI.
+            if kind >> 24 != 10 {
+                self.line(mask, || format!("MSI (c): Installer message {kind:#010x}."));
+            }
+        }
+    }
     pub(super) fn opened(&self, h: MSIHANDLE, ui: u32) {
         self.line(INFO, || "MSI (c): Session opened.".to_owned());
         self.line(COMMON, || format!("MSI (c): UI level {}.", ui & 7));

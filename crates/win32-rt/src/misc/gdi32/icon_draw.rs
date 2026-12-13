@@ -121,11 +121,11 @@ pub unsafe extern "win64" fn DrawIconEx(
     icon: usize,
     width: i32,
     height: i32,
-    _step: u32,
+    step: u32,
     brush: usize,
     flags: u32,
 ) -> BOOL {
-    let Some(frame) = Frame::get(icon) else {
+    let Some(frame) = crate::misc::win32u::icon_step(icon, step).and_then(Frame::get) else {
         crate::teb::set_last_error(ERROR_INVALID_ICON_HANDLE);
         return FALSE;
     };

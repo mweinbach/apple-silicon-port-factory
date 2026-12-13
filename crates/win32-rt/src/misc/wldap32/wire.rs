@@ -1,4 +1,4 @@
-//! Read-only WinLDAP request and response dispatch. Public behavior checked
+//! WinLDAP request and response dispatch. Public behavior checked
 //! against Wine 12.0-rc2 dlls/wldap32/{init,misc,search}.c, Copyright 2005
 //! Hans Leidekker. LGPL-2.1-or-later. See LICENSE-LGPL-2.1.
 //!
@@ -9,8 +9,14 @@
 use super::*;
 use std::time::Instant;
 
+// Application tags from RFC 4511 §§4.6–4.10. DelRequest is primitive.
+pub(super) const TAG_MODIFY_REQUEST: u8 = 0x66;
+pub(super) const TAG_ADD_REQUEST: u8 = 0x68;
+pub(super) const TAG_DELETE_REQUEST: u8 = 0x4a;
+pub(super) const TAG_MODDN_REQUEST: u8 = 0x6c;
 pub(super) const TAG_COMPARE_REQUEST: u8 = 0x6e;
 const TAG_COMPARE_RESPONSE: u8 = 0x6f;
+pub(super) const TAG_EXTENDED_REQUEST: u8 = 0x77;
 const TAG_ABANDON_REQUEST: u8 = 0x50;
 const LDAP_MSG_ONE: u32 = 0;
 const LDAP_MSG_ALL: u32 = 1;
@@ -105,7 +111,12 @@ fn decode_frame(raw: &[u8], state: &LdapSession) -> Result<Option<Frame>, u32> {
     } else if let Some(&expected) = state.pending.get(&id) {
         expected
     } else {
-        // Replies can still be in flight for an abandoned request.
+        // Replies can still be in flight for an abandoned request. Bind
+        // cannot be abandoned, so a stray BindResponse is never a late
+        // reply to a cancelled request on this connection.
+        if op.tag == TAG_BIND_RESPONSE {
+            return Err(LDAP_PROTOCOL_ERROR);
+        }
         return Ok(None);
     };
     let controls = decode_controls(tail)?;
@@ -157,17 +168,30 @@ impl LdapSession {
         }
     }
 
-    fn connect(&mut self, timeout: Option<Duration>) -> Result<(), u32> {
+    pub(super) fn check_transport(&self) -> Result<(), u32> {
         if self.closed {
             return Err(LDAP_PARAM_ERROR);
         }
         // Even resolution of a name must respect the offline switch.
-        if is_offline() {
+        if is_offline() || (self.tls_required && !self.tls_active()) {
             return Err(LDAP_SERVER_DOWN);
         }
         if self.transport != Transport::Tcp {
             return Err(LDAP_NOT_SUPPORTED);
         }
+        Ok(())
+    }
+
+    pub(super) fn ready_to_bind(&self) -> Result<(), u32> {
+        self.check_transport()?;
+        if !self.pending.is_empty() || !self.input.is_empty() {
+            return Err(LDAP_OPERATIONS_ERROR);
+        }
+        Ok(())
+    }
+
+    fn connect(&mut self, timeout: Option<Duration>) -> Result<(), u32> {
+        self.check_transport()?;
         let timeout = timeout.unwrap_or(self.io_timeout);
         if self.stream.is_none() {
             if timeout.is_zero() {
@@ -191,7 +215,7 @@ impl LdapSession {
                 match TcpStream::connect_timeout(&addr, left) {
                     Ok(stream) => {
                         options::apply_keepalive(&stream, self.tcp_keepalive)?;
-                        self.stream = Some(stream);
+                        self.stream = Some(LdapStream::plain(stream));
                         break;
                     }
                     Err(e) => failure = map_io_err(&e),
@@ -210,18 +234,15 @@ impl LdapSession {
             .map_err(|e| map_io_err(&e))
     }
 
-    pub(super) fn ensure_connected(&mut self) -> Result<&mut TcpStream, u32> {
-        self.connect(None)?;
-        self.stream.as_mut().ok_or(LDAP_SERVER_DOWN)
-    }
-
-    fn reset_connection(&mut self) {
+    pub(super) fn reset_connection(&mut self) {
         self.stream = None;
         self.input.clear();
         self.received.clear();
         self.queued_bytes = 0;
         pages::cancel_pending(self);
         self.pending.clear();
+        self.extended.clear();
+        self.bind = BindPhase::Idle;
     }
 
     // Wine's bundled ldap_int_put_controls distinguishes a NULL argument
@@ -241,32 +262,72 @@ impl LdapSession {
         }
     }
 
-    fn submit(
+    pub(super) fn submit(
         &mut self,
         op: u8,
         body: &[u8],
         controls: Option<&[Control]>,
         timeout: Option<Duration>,
     ) -> Result<u32, u32> {
+        // Nothing may interleave with a bind exchange, including between
+        // consecutive SASL challenges. A new bind may abort a SASL exchange.
+        if op == TAG_BIND_REQUEST {
+            self.ready_to_bind()?;
+        } else if self.bind != BindPhase::Idle {
+            return Err(LDAP_OPERATIONS_ERROR);
+        }
+        self.check_transport()?;
         let expected = match op {
+            TAG_BIND_REQUEST => TAG_BIND_RESPONSE,
             TAG_SEARCH_REQUEST => TAG_SEARCH_RESULT_DONE,
+            TAG_MODIFY_REQUEST => 0x67,
+            TAG_ADD_REQUEST => 0x69,
+            TAG_DELETE_REQUEST => 0x6b,
+            TAG_MODDN_REQUEST => 0x6d,
             TAG_COMPARE_REQUEST => TAG_COMPARE_RESPONSE,
+            TAG_EXTENDED_REQUEST => EXTENDED_RESPONSE,
             _ => return Err(LDAP_NOT_SUPPORTED),
         };
         if self.pending.len() >= MAX_BER_LEN / std::mem::size_of::<Frame>() {
             return Err(LDAP_NO_MEMORY);
         }
-        let id = self.alloc_msg_id();
+        let id = self.available_id();
         let controls = self.selected_controls(controls)?;
         let request = request_packet(id, op, body, controls)?;
+        self.pending.try_reserve(1).map_err(|_| LDAP_NO_MEMORY)?;
         self.connect(timeout)?;
-        let stream = self.stream.as_mut().ok_or(LDAP_SERVER_DOWN)?;
-        if let Err(e) = stream.write_all(&request) {
-            self.reset_connection();
-            return Err(map_io_err(&e));
-        }
+        self.write_packet(&request)?;
+        // The session stays locked throughout. A rejected operation must
+        // never publish an unsent message number in the guest LDAP header.
+        self.record_id(id);
         self.pending.insert(id, expected);
+        if op == TAG_BIND_REQUEST {
+            self.bind = BindPhase::Awaiting(Instant::now() + self.bind_timeout());
+        }
         Ok(id)
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        ld: usize,
+        op: u8,
+        body: &[u8],
+        controls: Option<&[Control]>,
+        timeout: Option<Duration>,
+    ) -> Result<LdapMessage, u32> {
+        let start = Instant::now();
+        let id = self.submit(op, body, controls, timeout)?;
+        let remaining = timeout.map(|t| t.saturating_sub(start.elapsed()));
+        let reply = self.wait_for(ld, id, LDAP_MSG_ALL, remaining);
+        if reply.is_err() {
+            if op == TAG_BIND_REQUEST {
+                // A lost bind response leaves authentication indeterminate.
+                self.reset_connection();
+            } else {
+                self.discard(id);
+            }
+        }
+        reply
     }
 
     fn queue_complete(&mut self) -> Result<(), u32> {
@@ -296,9 +357,15 @@ impl LdapSession {
         let mut buf = [0u8; READ_CHUNK];
         let read = if left.is_zero() {
             // A zero timeval is a poll. Darwin rejects zero SO_RCVTIMEO.
-            stream.set_nonblocking(true).map_err(|e| map_io_err(&e))?;
+            stream
+                .tcp()
+                .set_nonblocking(true)
+                .map_err(|e| map_io_err(&e))?;
             let read = stream.read(&mut buf);
-            stream.set_nonblocking(false).map_err(|e| map_io_err(&e))?;
+            stream
+                .tcp()
+                .set_nonblocking(false)
+                .map_err(|e| map_io_err(&e))?;
             read
         } else {
             stream
@@ -380,6 +447,13 @@ impl LdapSession {
                 }
                 Payload::Final(result) => {
                     self.pending.remove(&id);
+                    if frame.tag == TAG_BIND_RESPONSE {
+                        self.bind = if result.code == LDAP_SASL_BIND_IN_PROGRESS {
+                            BindPhase::SaslChallenge
+                        } else {
+                            BindPhase::Idle
+                        };
+                    }
                     self.remember_result(&result);
                     msg.result = Some(result);
                 }
@@ -404,7 +478,9 @@ impl LdapSession {
             return Err(LDAP_PARAM_ERROR);
         }
         let start = Instant::now();
-        let timeout = timeout.unwrap_or(self.io_timeout);
+        let timeout = timeout
+            .or_else(|| self.bind.remaining())
+            .unwrap_or(self.io_timeout);
         let mut scanned = 0;
         let mut polls = 0;
         loop {
@@ -415,16 +491,21 @@ impl LdapSession {
             // appends frames, so an earlier unmatched prefix stays unmatched.
             scanned = self.received.len();
             let left = timeout.saturating_sub(start.elapsed());
-            if timeout.is_zero() {
-                if polls >= MAX_POLL_READS {
-                    return Err(LDAP_TIMEOUT);
-                }
-                polls += 1;
-            } else if left.is_zero() {
+            if left.is_zero() && !timeout.is_zero() {
                 return Err(LDAP_TIMEOUT);
             }
-            if let Err(e) = self.read_more(left) {
-                if e != LDAP_TIMEOUT {
+            // A short caller poll may expire while the operation remains
+            // pending. At the bind deadline, drain data already available
+            // without waiting again. Never reuse an indeterminate session.
+            let left = self.bind.remaining().map_or(left, |bind| bind.min(left));
+            let read = if left.is_zero() && polls >= MAX_POLL_READS {
+                Err(LDAP_TIMEOUT)
+            } else {
+                polls += usize::from(left.is_zero());
+                self.read_more(left)
+            };
+            if let Err(e) = read {
+                if e != LDAP_TIMEOUT || self.bind.remaining() == Some(Duration::ZERO) {
                     self.reset_connection();
                 }
                 return Err(e);
@@ -434,6 +515,7 @@ impl LdapSession {
 
     fn discard(&mut self, id: u32) -> bool {
         self.pending.remove(&id);
+        self.extended.remove(&id);
         pages::cancel(self, id);
         let mut done = false;
         self.received.retain(|frame| {
@@ -447,9 +529,13 @@ impl LdapSession {
         done
     }
 
-    fn abandon(&mut self, id: u32) -> Result<(), u32> {
+    pub(super) fn abandon(&mut self, id: u32) -> Result<(), u32> {
         if !self.pending.contains_key(&id) {
             return Err(LDAP_PARAM_ERROR);
+        }
+        if self.pending.get(&id) == Some(&TAG_BIND_RESPONSE) {
+            // BindRequest has no protocol-level Abandon operation.
+            return Err(LDAP_UNWILLING_TO_PERFORM);
         }
         if self.discard(id) {
             return Ok(());
@@ -464,13 +550,71 @@ impl LdapSession {
             &ber_int_bytes(id.into()),
             &[],
         )?;
+        self.write_packet(&bytes)
+    }
+
+    fn write_packet(&mut self, bytes: &[u8]) -> Result<(), u32> {
+        self.check_transport()?;
         let stream = self.stream.as_mut().ok_or(LDAP_SERVER_DOWN)?;
-        if let Err(e) = stream.write_all(&bytes) {
+        // rustls can accept plaintext before reporting a socket error. Do
+        // not publish an ID until all TLS records have reached the socket.
+        if let Err(e) = stream.write_all(bytes).and_then(|_| stream.flush()) {
             self.reset_connection();
             return Err(map_io_err(&e));
         }
         Ok(())
     }
+}
+
+// Hold the session through validation, submission, any synchronous response
+// and publication of the LDAP result. Never re-resolve the handle between
+// stages of an operation, even if another thread calls ldap_unbind.
+pub(super) fn request_status(
+    ld: usize,
+    run: impl FnOnce(&mut LdapSession) -> Result<u32, u32>,
+) -> u32 {
+    with_request(ld, false, run)
+}
+
+// A competing StartTLS or StopTLS must not wait for an in-progress bind
+// or negotiation and then change the transport after it has completed.
+pub(super) fn exclusive_status(
+    ld: usize,
+    run: impl FnOnce(&mut LdapSession) -> Result<u32, u32>,
+) -> u32 {
+    with_request(ld, true, run)
+}
+
+fn with_request(
+    ld: usize,
+    exclusive: bool,
+    run: impl FnOnce(&mut LdapSession) -> Result<u32, u32>,
+) -> u32 {
+    let Some(owner) = session(ld) else {
+        crate::teb::set_last_error(LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    };
+    let mut state = if exclusive {
+        match owner.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                crate::teb::set_last_error(LDAP_UNWILLING_TO_PERFORM);
+                return LDAP_UNWILLING_TO_PERFORM;
+            }
+        }
+    } else {
+        owner.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let status = if state.closed {
+        LDAP_PARAM_ERROR
+    } else {
+        run(&mut state).unwrap_or_else(|code| code)
+    };
+    state.error = status;
+    state.publish();
+    crate::teb::set_last_error(status);
+    status
 }
 
 pub(super) fn send_request(
@@ -493,14 +637,7 @@ pub(super) fn sync_request(
 ) -> Result<LdapMessage, u32> {
     let owner = session(ld).ok_or(LDAP_PARAM_ERROR)?;
     let mut state = owner.lock().unwrap_or_else(|e| e.into_inner());
-    let start = Instant::now();
-    let id = state.submit(op, body, controls, timeout)?;
-    let remaining = timeout.map(|t| t.saturating_sub(start.elapsed()));
-    let reply = state.wait_for(ld, id, LDAP_MSG_ALL, remaining);
-    if reply.is_err() {
-        state.discard(id);
-    }
-    reply
+    state.sync(ld, op, body, controls, timeout)
 }
 
 pub unsafe extern "win64" fn ldap_connect(ld: usize, timeout: *const LdapTimeval) -> u32 {
@@ -564,7 +701,7 @@ pub unsafe extern "win64" fn ldap_result(
             let mut state = owner.lock().unwrap_or_else(|e| e.into_inner());
             let (slice, retry) = result_wait_slice(timeout, start.elapsed());
             match state.wait_for(ld, id, all, Some(slice)) {
-                Err(LDAP_TIMEOUT) if retry => {
+                Err(LDAP_TIMEOUT) if retry && state.stream.is_some() => {
                     drop(state);
                     std::thread::yield_now();
                 }

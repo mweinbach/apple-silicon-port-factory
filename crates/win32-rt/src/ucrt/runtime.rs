@@ -650,8 +650,6 @@ pub unsafe extern "win64" fn _getpid() -> i32 {
 // Copyright 2000 Jon Griffiths. LGPL-2.1-or-later.
 thread_local! {
     static THREAD_INVALID_PARAM_HANDLER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    // Wine 12.0-rc2 dlls/msvcrt/cpp.c keeps terminate_handler in thread data.
-    static TERMINATE_HANDLER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 static INVALID_PARAM_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
@@ -769,10 +767,12 @@ pub unsafe extern "win64" fn terminate() -> ! {
     abort()
 }
 pub unsafe extern "win64" fn set_terminate(h: usize) -> usize {
-    TERMINATE_HANDLER.with(|slot| slot.replace(h))
+    let previous = _get_terminate();
+    crate::misc::vcruntime140::ptd_ptr().cast::<usize>().write_unaligned(h);
+    previous
 }
 pub unsafe extern "win64" fn _get_terminate() -> usize {
-    TERMINATE_HANDLER.with(|slot| slot.get())
+    crate::misc::vcruntime140::ptd_ptr().cast::<usize>().read_unaligned()
 }
 
 // ---------------------------------------------------------------------------
@@ -795,12 +795,6 @@ const SIG_ERR: usize = usize::MAX;
 // addresses. No host signal disposition is installed or modified.
 static SIGNALS: Mutex<[usize; 23]> = Mutex::new([0; 23]);
 
-thread_local! {
-    // Exceptions are synchronous with the faulting thread. Ctrl+C, break,
-    // termination and abort retain process-wide dispositions.
-    static FAULT_SIGNALS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
-}
-
 fn signal_number(sig: i32) -> Option<i32> {
     match sig {
         SIGINT | SIGILL | SIGFPE | SIGSEGV | SIGTERM | SIGBREAK | SIGABRT => Some(sig),
@@ -810,25 +804,15 @@ fn signal_number(sig: i32) -> Option<i32> {
 }
 
 fn update_signal(sig: i32, update: impl FnOnce(usize) -> usize) -> usize {
-    let local = match sig {
-        SIGILL => 0,
-        SIGFPE => 1,
-        SIGSEGV => 2,
-        _ => {
-            let mut slots = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = &mut slots[sig as usize];
-            let prev = *slot;
-            *slot = update(prev);
-            return prev;
-        }
-    };
-    FAULT_SIGNALS.with(|storage| {
-        let mut slots = storage.get();
-        let prev = slots[local];
-        slots[local] = update(prev);
-        storage.set(slots);
-        prev
-    })
+    // Fault dispositions are synchronous with the calling thread.
+    if matches!(sig, SIGILL | SIGFPE | SIGSEGV) {
+        return crate::msvcrt::ptd::update_fault(sig, update);
+    }
+    let mut slots = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut slots[sig as usize];
+    let prev = *slot;
+    *slot = update(prev);
+    prev
 }
 
 fn take_signal(sig: i32) -> usize {
@@ -918,13 +902,11 @@ pub unsafe extern "win64" fn raise(sig: i32) -> i32 {
 }
 
 pub unsafe extern "win64" fn __pxcptinfoptrs() -> *mut *mut c_void {
-    thread_local!(static P: std::cell::Cell<*mut c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) });
-    P.with(|c| c.as_ptr())
+    crate::msvcrt::ptd::PTD.with(|ptd| ptd.xcptinfo.as_ptr())
 }
 
 pub unsafe extern "win64" fn __fpecode() -> *mut i32 {
-    thread_local!(static P: std::cell::Cell<i32> = const { std::cell::Cell::new(0) });
-    P.with(|c| c.as_ptr())
+    crate::msvcrt::ptd::PTD.with(|ptd| ptd.fpecode.as_ptr())
 }
 
 // The seven STATUS_FLOAT_* exception codes are consecutive. The MSVC
@@ -1638,6 +1620,9 @@ pub unsafe extern "win64" fn _CxxThrowException(
     crate::misc::vcruntime140::_CxxThrowException(exception_object, throw_info)
 }
 
+// @exports __NLG_Dispatch2 __NLG_Return2
+pub(crate) use crate::misc::vcruntime140::{__NLG_Dispatch2, __NLG_Return2};
+
 pub unsafe extern "win64" fn __C_specific_handler(
     exc_record: *mut crate::unwind::ExceptionRecord,
     establisher_frame: u64,
@@ -1665,6 +1650,16 @@ pub unsafe extern "win64" fn __CxxFrameHandler3(
         dispatcher_context,
     )
 }
+
+// The runtime uses fixed guest stacks (thread::spawn_with_start_address).
+// On Microsoft Learn's _resetstkoflw contract, failure to restore a guard
+// must be observable. Never protect the host callback's own stack frame.
+pub unsafe extern "win64" fn _resetstkoflw() -> i32 {
+    i32::from(crate::thread::restore_current_stack_guard())
+}
+
+// @exports __intrinsic_abnormal_termination
+pub(crate) use crate::misc::vcruntime140::abnormal_termination as __intrinsic_abnormal_termination;
 
 // On Win64 the compiler passes the cookie as uintptr_t. Share the
 // context-capturing failure path, including its noncontinuable report.

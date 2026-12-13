@@ -40,6 +40,9 @@ win64_abi::win64_mods! {
     pub mod wait_trace;
     pub mod unwind;
     pub mod va;
+    mod wine_unavailable;
+    #[cfg(feature = "wine-extensions")]
+    mod wine_extensions;
 
     pub mod kernel32;
     pub mod ntdll;
@@ -65,6 +68,8 @@ pub mod det_entropy;
 pub mod present;
 pub mod shadow;
 pub mod stub_registry;
+mod wine_bindings;
+pub use wine_bindings::is_wine_stub;
 /// Cross-Apple platform backend alias (`AppKit` on macOS, `UIKit`/host-surface on iOS).
 pub use macos as platform;
 /// Re-exported for `aw2-game` (`shadow`), which has no direct `libc` dependency.
@@ -245,8 +250,17 @@ pub fn register_export_override(dll: impl AsRef<str>, name: impl Into<String>, p
     EXPORT_OVERRIDES.write().unwrap().push((d, name.into(), Ptr(ptr)));
 }
 
+/// Enter the x64 emulator on a new managed guest thread, using the supplied
+/// guest register file and stack bounds. The host pthread keeps its own stack.
+pub type GuestContextRunner = unsafe fn(&unwind::Context, u64, u64, u64) -> u64;
+static GUEST_CONTEXT_RUNNER: std::sync::OnceLock<GuestContextRunner> = std::sync::OnceLock::new();
+
+pub fn set_guest_context_runner(run: GuestContextRunner) {
+    let _ = GUEST_CONTEXT_RUNNER.set(run);
+}
+
 type GuestDispatcherFn = unsafe fn(u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
-type GuestWideDispatcherFn = unsafe fn(u64, [u64; 12]) -> u64;
+type GuestWideDispatcherFn<const WIDTH: usize> = unsafe fn(u64, [u64; WIDTH]) -> u64;
 type GuestXmmDispatcherFn =
     unsafe fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, [u128; 4]) -> (u64, u128);
 type NativeVaRegistrarFn = fn(u64, usize);
@@ -256,6 +270,7 @@ type BoundaryNanHookFn = fn(&str, usize, usize, &str);
 
 static GUEST_DISPATCHER: AtomicUsize = AtomicUsize::new(0);
 static GUEST_WIDE_DISPATCHER: AtomicUsize = AtomicUsize::new(0);
+static GUEST13_DISPATCHER: AtomicUsize = AtomicUsize::new(0);
 static GUEST_XMM_DISPATCHER: AtomicUsize = AtomicUsize::new(0);
 static NATIVE_VA_REGISTRAR: AtomicUsize = AtomicUsize::new(0);
 static INCOMING_RSP_READER: AtomicUsize = AtomicUsize::new(0);
@@ -290,8 +305,19 @@ pub fn set_guest_dispatcher(f: GuestDispatcherFn) {
 /// Install the wide callback path for integer-only methods such as
 /// IDispatch::Invoke. Its ninth argument lives beyond the eight registers
 /// passed directly to the ARM64 dispatcher.
-pub fn set_guest_wide_dispatcher(f: GuestWideDispatcherFn) {
+pub fn set_guest_wide_dispatcher(f: GuestWideDispatcherFn<12>) {
     GUEST_WIDE_DISPATCHER.store(f as usize, Ordering::Release);
+}
+
+/// Install a separate callback path for USER32's thirteen-slot scrollbar
+/// hook. Existing embedders can keep their twelve-slot dispatcher.
+pub fn set_guest13_dispatcher(f: GuestWideDispatcherFn<13>) {
+    GUEST13_DISPATCHER.store(f as usize, Ordering::Release);
+}
+
+/// Whether the translator can pass all thirteen callback arguments.
+pub fn has_guest13_dispatcher() -> bool {
+    GUEST13_DISPATCHER.load(Ordering::Acquire) != 0
 }
 
 /// Returns `true` when a guest x86-64 translator dispatcher has been installed via
@@ -491,19 +517,42 @@ pub unsafe fn call_guest12(addr: usize, args: [u64; 12]) -> Option<u64> {
 
 #[inline]
 unsafe fn call_guest_wide<const N: usize>(addr: usize, args: [u64; N]) -> Option<u64> {
+    call_guest_slots::<N, 12>(addr, args, &GUEST_WIDE_DISPATCHER)
+}
+
+/// Call an integer/pointer callback with thirteen Win64 argument slots.
+///
+/// # Safety
+/// The target must accept the entire signature. With no guest dispatcher
+/// installed it must be a native function using the platform callback ABI.
+#[inline]
+pub unsafe fn call_guest13(addr: usize, args: [u64; 13]) -> Option<u64> {
+    call_guest_slots::<13, 13>(addr, args, &GUEST13_DISPATCHER)
+}
+
+#[inline]
+unsafe fn call_guest_slots<const N: usize, const WIDTH: usize>(
+    addr: usize,
+    args: [u64; N],
+    route: &AtomicUsize,
+) -> Option<u64> {
     if addr == 0 {
         return None;
     }
     let mut barrier = crate::unwind::EhBarrier::new(addr);
     let _guard = barrier.push();
-    let dispatcher = GUEST_WIDE_DISPATCHER.load(Ordering::Acquire);
+    let dispatcher = route.load(Ordering::Acquire);
     if dispatcher != 0 {
-        let f: GuestWideDispatcherFn = std::mem::transmute(dispatcher);
-        let mut slots = [0; 12];
+        let f: GuestWideDispatcherFn<WIDTH> = std::mem::transmute(dispatcher);
+        let mut slots = [0; WIDTH];
         slots[..N].copy_from_slice(&args);
         return Some(f(addr as u64, slots));
     }
-    if has_guest_dispatcher() || has_guest_xmm_dispatcher() {
+    if has_guest_dispatcher()
+        || has_guest_xmm_dispatcher()
+        || GUEST_WIDE_DISPATCHER.load(Ordering::Acquire) != 0
+        || has_guest13_dispatcher()
+    {
         return None;
     }
     // Native test/embedding callbacks use the actual arity, even though
@@ -530,6 +579,13 @@ unsafe fn call_guest_wide<const N: usize>(addr: usize, args: [u64; N]) -> Option
                 &[a, b, c, d, e, f, g, h, i, j, k, l] => {
                     let call: Twelve = std::mem::transmute(addr);
                     Some(call(a, b, c, d, e, f, g, h, i, j, k, l))
+                }
+                &[a, b, c, d, e, f, g, h, i, j, k, l, m] => {
+                    type Thirteen = unsafe extern $abi fn(
+                        u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+                    ) -> u64;
+                    let call: Thirteen = std::mem::transmute(addr);
+                    Some(call(a, b, c, d, e, f, g, h, i, j, k, l, m))
                 }
                 _ => None,
             }
@@ -699,18 +755,25 @@ impl BuiltinDll {
             let ptr = *tables().get(target)?.get(name)?;
             Some(Export { name, ptr })
         });
-        // RtlPcToFileHeader is an NTDLL API shared with Kernel32. Some
-        // configurations register the implementation only under Kernel32.
-        // Mirror that specific lookup without publishing arbitrary Kernel32
-        // imports or duplicating the name in an explicit NTDLL table.
-        let shared = (self.name == "ntdll.dll").then(|| {
-            let name = "RtlPcToFileHeader";
-            if self.exports.iter().any(|entry| entry.name == name) {
+        // Mirror only explicit image forwards, never the general compatibility
+        // fallback. Wine 12 kernel32.spec marks the x64 unwind forwards private:
+        // they are present in the PE but absent from the public import library.
+        let direct = self.exports;
+        let shared: &'static [(&str, &str)] = match self.name {
+            "ntdll.dll" => &[("kernel32.dll", "RtlPcToFileHeader")],
+            "kernel32.dll" => &[
+                ("ntdll.dll", "__C_specific_handler"),
+                ("ntdll.dll", "_local_unwind"),
+            ],
+            _ => &[],
+        };
+        let shared = shared.iter().filter_map(move |&(provider, name)| {
+            if direct.iter().any(|entry| entry.name == name) {
                 return None;
             }
-            let ptr = *tables().get("kernel32.dll")?.get(name)?;
+            let ptr = *tables().get(provider)?.get(name)?;
             Some(Export { name, ptr })
-        }).flatten();
+        });
         self.exports.iter().copied().chain(forwards).chain(d3dx).chain(shared)
     }
 
@@ -742,9 +805,16 @@ pub fn builtin_dlls() -> &'static [BuiltinDll] {
                 name: "user32.dll",
                 exports: user32::EXPORTS,
                 ordinals: &[
+                    (2503, "DelegateInput"),
+                    (2504, "UndelegateInput"),
                     (2521, "GetProcessUIContextInformation"),
+                    (2546, "#2546"),
                     (2561, "#2561"),
                     (2582, "#2582"),
+                    (2665, "SetAdditionalForegroundBoostProcesses"),
+                    (2689, "RegisterPrecisionTouchpadWindow"),
+                    (2704, "#2704"),
+                    (2705, "#2705"),
                 ],
             },
             BuiltinDll { name: "advapi32.dll", exports: advapi32::EXPORTS, ordinals: &[] },
@@ -755,6 +825,17 @@ pub fn builtin_dlls() -> &'static [BuiltinDll] {
             BuiltinDll { name: "eossdk-win64-shipping.dll", exports: eossdk::EXPORTS, ordinals: &[] },
         ];
         v.extend(misc::dlls());
+        wine_bindings::install(&mut v);
+        #[cfg(feature = "wine-extensions")]
+        for (dll, extra) in [
+            ("ntdll.dll", wine_extensions::NTDLL),
+            ("kernel32.dll", wine_extensions::KERNEL32),
+        ] {
+            let module = v.iter_mut().find(|d| d.name == dll).expect("core DLL");
+            let mut exports = module.exports.to_vec();
+            exports.extend_from_slice(extra);
+            module.exports = exports.leak();
+        }
         v
     })
 }
@@ -802,7 +883,7 @@ fn tables() -> &'static HashMap<&'static str, HashMap<&'static str, Ptr>> {
 }
 
 fn initialize_crt_descriptors(dll: &str) {
-    if matches!(dll, "msvcrt.dll" | "msvcr80.dll" | "msvcr90.dll" | "msvcr100.dll" | "msvcr110.dll" | "msvcr120.dll") {
+    if matches!(dll, "msvcrt.dll" | "msvcr80.dll" | "msvcr90.dll" | "msvcr100.dll" | "msvcr110.dll" | "msvcr120.dll" | "msvcr120_app.dll") {
         ucrt::stdio::init_descriptor_exports();
     }
 }
@@ -839,18 +920,21 @@ pub fn lookup(dll: &str, name: &str) -> Option<*const ()> {
     if let Some(p) = t.get(c.as_str()).and_then(|m| m.get(name)) {
         return Some(p.0);
     }
-    if c == "ucrtbase.dll" {
-        let base = port_manifest::crt_forwards::optional_os_mode_base(name)?;
-        return t.get("ucrtbase.dll")?.get(base).map(|p| p.0);
-    }
     // Keep CRT compatibility forwards finite and consistent with the scanner.
     let fallback = match c.as_str() {
+        "kernel32.dll" | "ntdll.dll" if port_manifest::wine::is_marker(name) => None,
         "kernel32.dll" => Some("ntdll.dll"),
         "ntdll.dll" => Some("kernel32.dll"),
         _ => port_manifest::crt_forwards::provider(&c, name)
             .or_else(|| port_manifest::d3dx_forwards::provider(&c, name)),
     };
-    fallback.and_then(|f| t.get(f)).and_then(|m| m.get(name)).map(|p| p.0)
+    // An exception names its own DLL. Never import one through the
+    // broad kernel32/ntdll compatibility fallback.
+    fallback
+        .and_then(|f| t.get(f))
+        .and_then(|m| m.get(name))
+        .filter(|p| !matches!(c.as_str(), "kernel32.dll" | "ntdll.dll") || !is_wine_stub(p.0))
+        .map(|p| p.0)
 }
 
 /// Resolve by ordinal (only for DLLs with an ordinal table).
@@ -1020,6 +1104,11 @@ pub trait LoaderOps: Send + Sync {
     fn thread_attach(&self, teb: *mut u8, is_initial: bool);
     /// Run DLL_THREAD_DETACH notifications and free static TLS.
     fn thread_detach(&self, teb: *mut u8);
+    /// Explicit guest LdrShutdownProcess. Keep the ordinary host exit
+    /// path independent. A loader without PE detach support reports false.
+    fn guest_process_detach(&self) -> bool {
+        false
+    }
     /// `RtlLookupFunctionEntry`: (image base, RUNTIME_FUNCTION*).
     fn lookup_function_entry(&self, pc: u64) -> Option<(u64, *const pe_image::RuntimeFunction)>;
     fn disable_thread_library_calls(&self, hmod: usize) -> bool;
@@ -1498,6 +1587,13 @@ mod tests {
                 ) -> u64 {
                     (a + b + c + d + e + f + g + h) ^ i
                 }
+
+                unsafe extern $abi fn thirteenth(
+                    a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64,
+                    i: u64, j: u64, k: u64, l: u64, m: u64,
+                ) -> u64 {
+                    (a + b + c + d + e + f + g + h + i + j + k + l) ^ m
+                }
             };
         }
         #[cfg(target_arch = "x86_64")]
@@ -1509,23 +1605,43 @@ mod tests {
             assert_eq!(&args[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
             args[8] ^ args[9] ^ args[10].rotate_left(9) ^ args[11].rotate_left(17)
         }
-        struct Restore(usize);
+        struct Restore(usize, usize);
         impl Drop for Restore {
             fn drop(&mut self) {
                 GUEST_WIDE_DISPATCHER.store(self.0, Ordering::Release);
+                GUEST13_DISPATCHER.store(self.1, Ordering::Release);
             }
         }
-        let _reset = Restore(GUEST_WIDE_DISPATCHER.swap(0, Ordering::AcqRel));
+        let _reset = Restore(
+            GUEST_WIDE_DISPATCHER.swap(0, Ordering::AcqRel),
+            GUEST13_DISPATCHER.swap(0, Ordering::AcqRel),
+        );
         let _native = install_test_guest_dispatcher(None);
         let _xmm = install_test_guest_xmm_dispatcher(None);
         let mut args = [1, 2, 3, 4, 5, 6, 7, 8, 0xdead_beef_cafe_f00d];
         unsafe {
+            let last = 0xdead_beef_cafe_f00d;
+            let mut full = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, last];
+            assert!(!has_guest13_dispatcher());
+            assert_eq!(call_guest13(0, full), None);
+            let native13 = thirteenth as *const () as usize;
+            assert_eq!(call_guest13(native13, full), Some(78 ^ last));
             assert_eq!(call_guest9(0, args), None);
             let native = ninth as *const () as usize;
             assert_eq!(call_guest9(native, args), Some(36 ^ args[8]));
             let _narrow = install_test_guest_dispatcher(Some(|_, _, _, _, _, _, _, _, _| 0));
             assert_eq!(call_guest9(native, args), None);
             set_guest_wide_dispatcher(wide);
+            assert_eq!(call_guest13(0x1234, full), None);
+            set_guest13_dispatcher(|addr, args| {
+                assert_eq!(addr, 0x1234);
+                assert_eq!(&args[..12], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+                args[12]
+            });
+            assert!(has_guest13_dispatcher());
+            assert_eq!(call_guest13(0x1234, full), Some(last));
+            full[12] = 0;
+            assert_eq!(call_guest13(0x1234, full), Some(0));
             assert_eq!(call_guest9(0x1234, args), Some(args[8]));
             args[8] = 0;
             assert_eq!(call_guest9(0x1234, args), Some(0));
@@ -2035,6 +2151,20 @@ mod tests {
         NATIVE_VA_REGISTRAR.store(prev_reg, Ordering::Release);
     }
 
+    #[test]
+    fn wine_extensions_are_scoped_to_their_declaring_module_and_feature() {
+        for &(dll, marker) in port_manifest::wine::EXTENSIONS {
+            let other = if dll == "ntdll.dll" { "kernel32.dll" } else { "ntdll.dll" };
+            assert_eq!(
+                lookup(dll, marker).is_some(),
+                cfg!(feature = "wine-extensions"),
+                "{dll}!{marker}"
+            );
+            assert_eq!(lookup(other, marker), None, "{other}!{marker}");
+        }
+    }
+
+    #[cfg(not(feature = "wine-extensions"))]
     #[test]
     fn ntdll_and_kernel32_never_export_wine_markers() {
         const WINE_MARKERS: &[&str] = &[

@@ -76,6 +76,7 @@ struct Waiter {
     handle: usize,
     tid: u32,
     ov: usize,
+    sync_id: u64,
     reply: Reply,
     pending: PendingIo,
 }
@@ -83,12 +84,14 @@ struct Waiter {
 enum Reply {
     Blocking(mpsc::SyncSender<usize>),
     Async(Arc<IoCompletionBinding>),
+    Native(pending::NativeCompletion),
 }
 
 impl Waiter {
     fn finish(self, status: usize) {
         self.pending.finish();
         match self.reply {
+            Reply::Native(completion) => completion.deliver(status, 0, false),
             Reply::Blocking(tx) => {
                 let _ = tx.send(status);
             }
@@ -188,7 +191,7 @@ pub(super) fn cancel(file: &FileObj, handle: HANDLE, ov: Option<usize>, tid: Opt
         w.claim.owner == id(file)
             && w.handle == handle as usize
             && ov.is_none_or(|p| p == w.ov)
-            && tid.is_none_or(|t| t == w.tid && matches!(w.reply, Reply::Async(_)))
+            && tid.is_none_or(|t| t == w.tid && !matches!(w.reply, Reply::Blocking(_)))
     });
     let count = canceled.len();
     for waiter in canceled {
@@ -219,6 +222,7 @@ unsafe fn lock(
     length: u64,
     flags: u32,
     ov: *mut OVERLAPPED,
+    mut native: Option<pending::NativeCompletion>,
 ) -> Result<(), u32> {
     let file = get_file(handle).ok_or(err::ERROR_INVALID_HANDLE)?;
     let state = lockable(&file)?;
@@ -227,7 +231,10 @@ unsafe fn lock(
         region: Region::new(start, length)?,
         exclusive: flags & EXCLUSIVE != 0,
     };
-    let asynchronous = file.flags & OVERLAPPED_FILE != 0 && !ov.is_null();
+    // Never reinterpret a 16-byte IO_STATUS_BLOCK as a Win32 OVERLAPPED.
+    // Use its address strictly as a cancellation key.
+    let tag = native.as_ref().map_or(ov as usize, |n| n.iosb);
+    let asynchronous = file.flags & OVERLAPPED_FILE != 0 && tag != 0;
     let mut ledger = state.0.write().unwrap();
     if file.range_owner.handles.load(Ordering::Acquire) == 0 {
         return Err(err::ERROR_INVALID_HANDLE);
@@ -247,19 +254,43 @@ unsafe fn lock(
             .queue
             .try_reserve(1)
             .map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
-        let (reply, wait) = if asynchronous {
+        let (reply, wait, sync_id) = if asynchronous {
             file.completion.io_event.reset();
-            prepare_overlapped_pending(ov);
-            (Reply::Async(file.completion_binding()), None)
+            let reply = if let Some(completion) = native.take() {
+                Reply::Native(completion)
+            } else {
+                prepare_overlapped_pending(ov);
+                Reply::Async(file.completion_binding())
+            };
+            (reply, None, 0)
         } else {
             let (tx, rx) = mpsc::sync_channel(1);
-            (Reply::Blocking(tx), Some(rx))
+            (Reply::Blocking(tx), Some(rx), pending::next_sync_id())
+        };
+        let _sync_guard = if sync_id != 0 {
+            let ranges_arc = file.share.as_ref().and_then(|s| s.ranges.clone());
+            ranges_arc.map(|state_arc| {
+                pending::register_sync_io(
+                    (tag != 0).then_some(tag),
+                    Arc::new(move || {
+                        let canceled = state_arc.0.write().unwrap().cancel(|w| w.sync_id == sync_id);
+                        let did_cancel = !canceled.is_empty();
+                        for waiter in canceled {
+                            waiter.finish(STATUS_CANCELLED);
+                        }
+                        did_cancel
+                    }),
+                )
+            })
+        } else {
+            None
         };
         ledger.queue.push_back(Waiter {
             claim,
             handle: handle as usize,
             tid: teb::thread_id(),
-            ov: ov as usize,
+            ov: tag,
+            sync_id,
             reply,
             pending: PendingIo::begin(),
         });
@@ -271,7 +302,9 @@ unsafe fn lock(
             return Err(ERROR_OPERATION_ABORTED);
         }
     }
-    if asynchronous {
+    if let Some(completion) = native {
+        completion.deliver(STATUS_SUCCESS, 0, true);
+    } else if asynchronous {
         complete_overlapped_binding(Some(&file.completion), ov, STATUS_SUCCESS, 0, true);
     } else if !ov.is_null() {
         complete_overlapped(ov, STATUS_SUCCESS, 0);
@@ -388,6 +421,14 @@ unsafe fn offset(ov: *mut OVERLAPPED, reserved: u32, write: bool) -> Result<u64,
     Ok(read_ov_offset(ov))
 }
 
+pub(crate) unsafe fn acquire_native(
+    handle: HANDLE, file: &FileObj, start: u64, length: u64, flags: u32,
+    event: Option<Arc<Event>>, iosb: *mut u8, context: *mut c_void,
+) -> Result<(), u32> {
+    let completion = pending::NativeCompletion::new(file, iosb, event, std::ptr::null(), context);
+    lock(handle, start, length, flags, std::ptr::null_mut(), Some(completion))
+}
+
 pub(super) unsafe fn acquire(
     handle: HANDLE,
     low: u32,
@@ -401,6 +442,7 @@ pub(super) unsafe fn acquire(
         value(len_low, len_high),
         FAIL_IMMEDIATELY | EXCLUSIVE,
         std::ptr::null_mut(),
+        None,
     ))
 }
 
@@ -418,7 +460,7 @@ pub(super) unsafe fn acquire_ex(
     }
     file_io_result(
         offset(ov, reserved, true)
-            .and_then(|start| lock(handle, start, value(len_low, len_high), flags, ov)),
+            .and_then(|start| lock(handle, start, value(len_low, len_high), flags, ov, None)),
     )
 }
 

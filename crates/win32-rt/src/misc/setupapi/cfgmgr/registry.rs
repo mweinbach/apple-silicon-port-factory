@@ -6,10 +6,16 @@
 
 use super::*;
 use crate::advapi32::{
-    RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExA, RegQueryValueExW,
+    registry_create_inheriting, RegCloseKey, RegOpenKeyExW, RegQueryValueExA, RegQueryValueExW,
 };
 use std::ptr::null_mut;
 
+mod resources;
+pub use resources::*;
+mod root;
+pub use root::*;
+mod config;
+pub use config::*;
 mod profiles;
 pub use profiles::*;
 pub(super) mod properties;
@@ -32,7 +38,7 @@ const CM_REGISTRY_SOFTWARE: u32 = 1;
 const CM_REGISTRY_USER: u32 = 0x100;
 const CM_REGISTRY_CONFIG: u32 = 0x200;
 
-fn map_status(status: u32) -> u32 {
+pub(super) fn map_status(status: u32) -> u32 {
     match status {
         2 => CR_NO_SUCH_REGISTRY_KEY,
         5 => CR_ACCESS_DENIED,
@@ -50,17 +56,7 @@ fn open(root: HANDLE, path: &str, access: u32, disposition: u32) -> Result<HANDL
     let status = unsafe {
         match disposition {
             OPEN_EXISTING => RegOpenKeyExW(root, path.as_ptr(), 0, access, &mut result),
-            OPEN_ALWAYS => RegCreateKeyExW(
-                root,
-                path.as_ptr(),
-                0,
-                null_mut(),
-                0,
-                access,
-                null_mut(),
-                &mut result,
-                null_mut(),
-            ),
+            OPEN_ALWAYS => registry_create_inheriting(root, path.as_ptr(), access, &mut result),
             _ => return Err(CR_INVALID_DATA),
         }
     };
@@ -349,6 +345,9 @@ unsafe fn setup_node(
         DIREG_DRV => CM_REGISTRY_SOFTWARE,
         _ => return Err(ERROR_INVALID_FLAGS),
     };
+    if matches!(&entry, DevEntry::Guest(node, _) if !node.present()) {
+        return Err(0xe000_0208); // ERROR_DEVINFO_NOT_REGISTERED
+    }
     open_node(&entry, access, profile, disposition, flags).map_err(|cr| match cr {
         CR_NO_SUCH_REGISTRY_KEY | CR_NO_SUCH_VALUE => ERROR_KEY_DOES_NOT_EXIST,
         _ => setup_status(cr),
@@ -416,15 +415,16 @@ pub unsafe extern "win64" fn SetupDiCreateDevRegKeyW(
 }
 
 fn interface_path(entry: &DevEntry) -> Result<String, u32> {
-    // Use only a canonical interface from the inventory. Neither of the
-    // supported classes uses a reference string, so the subkey is "#".
+    // The optional reference string is one validated component below the
+    // device link. An empty reference uses the single-character "#" key.
     let name = entry
         .interface_path()
         .and_then(|p| p.strip_prefix(r"\\?\"))
         .ok_or(CR_NO_SUCH_DEVICE_INTERFACE)?;
     let class = entry.interface_guid().ok_or(CR_NO_SUCH_DEVICE_INTERFACE)?;
     let base = class_path(Some(*class), true);
-    Ok(format!(r"{base}\##?#{name}\#"))
+    let (name, reference) = name.split_once('\\').unwrap_or((name, ""));
+    Ok(format!(r"{base}\##?#{name}\#{reference}"))
 }
 
 fn open_interface(entry: &DevEntry, access: u32, disposition: u32) -> Result<HANDLE, u32> {

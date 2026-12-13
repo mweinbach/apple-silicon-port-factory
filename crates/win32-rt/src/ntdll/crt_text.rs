@@ -163,6 +163,33 @@ pub unsafe extern "win64" fn towlower(c: u16) -> u16 {
     }
 }
 
+pub unsafe extern "win64" fn mbstowcs(dst: *mut u16, src: *const u8, n: usize) -> usize {
+    if !dst.is_null() && n == 0 {
+        return 0;
+    }
+    if src.is_null() {
+        return usize::MAX;
+    }
+    let Ok(bytes) = u32::try_from(strlen(src)) else {
+        return usize::MAX;
+    };
+    let mut length = 0;
+    let status = if dst.is_null() {
+        super::RtlMultiByteToUnicodeSize(&mut length, src, bytes)
+    } else {
+        let capacity = n.min(u32::MAX as usize / 2) as u32 * 2;
+        super::RtlMultiByteToUnicodeN(dst, capacity, &mut length, src, bytes)
+    };
+    if status != STATUS_SUCCESS {
+        return usize::MAX;
+    }
+    let count = (length / 2) as usize;
+    if !dst.is_null() && count < n {
+        dst.add(count).write_unaligned(0);
+    }
+    count
+}
+
 pub unsafe extern "win64" fn wcstombs(dst: *mut u8, src: *const u16, n: usize) -> usize {
     if !dst.is_null() && n == 0 {
         return 0;
@@ -533,6 +560,7 @@ mod tests {
         registered!((u16, u16) -> i32; iswctype);
         registered!((u16) -> u16; towlower, towupper);
         registered!((*mut u8, *const u16, usize) -> usize; wcstombs);
+        registered!((*mut u16, *const u8, usize) -> usize; mbstowcs);
         registered!((*const c_void, i32, usize) -> *mut c_void; memchr);
         registered!((*mut c_void, *const c_void, usize) -> *mut c_void; memcpy, memmove);
         registered!((*mut c_void, usize, *const c_void, usize) -> i32; memcpy_s, memmove_s);
@@ -791,6 +819,26 @@ mod tests {
             assert_eq!(wcstok_s(ptr::null_mut(), sep.as_ptr(), ctx), p.add(6));
             assert!(wcstok_s(ptr::null_mut(), sep.as_ptr(), ctx).is_null());
             assert_eq!(ctx.read_unaligned(), p.add(7));
+        }
+    }
+
+    #[test]
+    fn mbstowcs_uses_nt_codepage_and_a_wchar_capacity() {
+        unsafe {
+            let src = "Aé🍎\0".as_ptr();
+            let mut bytes = [0xccu8; 12];
+            let dst = bytes.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(mbstowcs(ptr::null_mut(), src, 0), 4);
+            assert_eq!(mbstowcs(dst, ptr::null(), 1), usize::MAX);
+            assert_eq!(mbstowcs(dst, src, 2), 2);
+            assert_eq!(dst.cast::<[u16; 2]>().read_unaligned(), [65, 0xe9]);
+            assert_eq!(bytes[5], 0xcc);
+            assert_eq!(mbstowcs(dst, src, 5), 4);
+            assert_eq!(
+                dst.cast::<[u16; 5]>().read_unaligned(),
+                [65, 0xe9, 0xd83c, 0xdf4e, 0]
+            );
+            assert_eq!((bytes[0], bytes[11]), (0xcc, 0xcc));
         }
     }
 

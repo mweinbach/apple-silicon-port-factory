@@ -1672,6 +1672,62 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "_FDnorm", ptr: Ptr(msvcp140::legacy::floating::fdnorm as *const ()) },
     Export { name: "_Poly", ptr: Ptr(crate::bridge_entry!(poly)) },
     Export { name: "_LPoly", ptr: Ptr(crate::bridge_entry!(poly)) },
+
+    // Localized hexadecimal input
+    Export { name: "?_Hexdig@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHDDDD@Z", ptr: Ptr(msvcp140::num_get::early::hex_digit::<false> as *const ()) },
+    Export { name: "?_Hexdig@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAHGGGG@Z", ptr: Ptr(msvcp140::num_get::early::hex_digit::<true> as *const ()) },
+    Export { name: "?_Hexdig@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAH_W000@Z", ptr: Ptr(msvcp140::num_get::early::hex_digit::<true> as *const ()) },
+
+    // Legacy floating output
+    Export { name: "?_Fput@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBD_K333@Z", ptr: Ptr(msvcp140::num_put::legacy_float::fput::<100, b'D'> as *const ()) },
+    Export { name: "?_Fput@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GPEBD_K333@Z", ptr: Ptr(msvcp140::num_put::legacy_float::fput::<100, b'G'> as *const ()) },
+    Export { name: "?_Fput@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WPEBD_K444@Z", ptr: Ptr(msvcp140::num_put::legacy_float::fput::<100, b'W'> as *const ()) },
+
+    // STL initialization, private wrapup and critical sections
+    Export { name: "?_Atexit@@YAXP6AXXZ@Z", ptr: Ptr(msvcp140::legacy::startup::atexit::<100> as *const ()) },
+    Export { name: "?_GetCurrentThreadId@details@Concurrency@@YAKXZ", ptr: Ptr(crate::kernel32::threads::GetCurrentThreadId as *const ()) },
+    Export { name: "_Mtxdst", ptr: Ptr(crate::sync::DeleteCriticalSection as *const ()) },
+    Export { name: "_Mtxinit", ptr: Ptr(crate::sync::InitializeCriticalSection as *const ()) },
+    Export { name: "_Mtxlock", ptr: Ptr(crate::sync::EnterCriticalSection as *const ()) },
+    Export { name: "_Mtxunlock", ptr: Ptr(crate::sync::LeaveCriticalSection as *const ()) },
+    Export { name: "_Once", ptr: Ptr(msvcp140::legacy::threading::once as *const ()) },
+
+    // Concurrency agent operations shared by the Win64 CRTs.
+    Export { name: "??0agent@Concurrency@@QEAA@AEAVScheduleGroup@1@@Z", ptr: super::msvcr120::shared_concrt("??0agent@Concurrency@@QEAA@AEAVScheduleGroup@1@@Z") },
+    Export { name: "??0agent@Concurrency@@QEAA@AEAVScheduler@1@@Z", ptr: Ptr(super::concrt140::vc10_agent_ctor_scheduler as *const ()) },
+    Export { name: "??0agent@Concurrency@@QEAA@XZ", ptr: super::msvcr120::shared_concrt("??0agent@Concurrency@@QEAA@XZ") },
+    Export { name: "??1agent@Concurrency@@UEAA@XZ", ptr: super::msvcr120::shared_concrt("??1agent@Concurrency@@UEAA@XZ") },
+    Export { name: "?status_port@agent@Concurrency@@QEAAPEAV?$ISource@W4agent_status@Concurrency@@@2@XZ", ptr: Ptr(super::concrt140::vc10_status_port as *const ()) },
+    Export { name: "?cancel@agent@Concurrency@@QEAA_NXZ", ptr: super::msvcr120::shared_concrt("?cancel@agent@Concurrency@@QEAA_NXZ") },
+    Export { name: "?done@agent@Concurrency@@IEAA_NXZ", ptr: super::msvcr120::shared_concrt("?done@agent@Concurrency@@IEAA_NXZ") },
+    Export { name: "?start@agent@Concurrency@@QEAA_NXZ", ptr: super::msvcr120::shared_concrt("?start@agent@Concurrency@@QEAA_NXZ") },
+    Export { name: "?status@agent@Concurrency@@QEAA?AW4agent_status@2@XZ", ptr: super::msvcr120::shared_concrt("?status@agent@Concurrency@@QEAA?AW4agent_status@2@XZ") },
+    Export { name: "?wait@agent@Concurrency@@SA?AW4agent_status@2@PEAV12@I@Z", ptr: super::msvcr120::shared_concrt("?wait@agent@Concurrency@@SA?AW4agent_status@2@PEAV12@I@Z") },
+    Export { name: "?wait_for_all@agent@Concurrency@@SAX_KPEAPEAV12@PEAW4agent_status@2@I@Z", ptr: super::msvcr120::shared_concrt("?wait_for_all@agent@Concurrency@@SAX_KPEAPEAV12@PEAW4agent_status@2@I@Z") },
+    Export { name: "?wait_for_one@agent@Concurrency@@SAX_KPEAPEAV12@AEAW4agent_status@2@AEA_KI@Z", ptr: super::msvcr120::shared_concrt("?wait_for_one@agent@Concurrency@@SAX_KPEAPEAV12@AEAW4agent_status@2@AEA_KI@Z") },
+
+    // Numeric alphabets, stream initialization and time facets
+    Export { name: "??0_UShinit@std@@QEAA@XZ", ptr: Ptr(msvcp140::ios::ushort_ctor::<100> as *const ()) },
+    Export { name: "??0time_base@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::time_get::base::ctor::<100> as *const ()) },
+    Export { name: "??1_UShinit@std@@QEAA@XZ", ptr: Ptr(msvcp140::ios::ushort_dtor::<100> as *const ()) },
+    Export { name: "??1time_base@std@@UEAA@XZ", ptr: Ptr(msvcp140::time_get::base::dtor::<100> as *const ()) },
+    Export { name: "??4?$_Iosb@H@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::ios::init_assign as *const ()) },
+    Export { name: "??4_Init_locks@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::ios::init_assign as *const ()) },
+    Export { name: "??4_UShinit@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::ios::init_assign as *const ()) },
+    Export { name: "??_Ftime_base@std@@QEAAXXZ", ptr: Ptr(msvcp140::time_get::base::init::<100> as *const ()) },
+
+    // CRT conversions, diagnostics and experimental filesystem
+    Export { name: "??0_Mutex@std@@QEAA@W4_Uninitialized@1@@Z", ptr: Ptr(msvcp140::support::mutex_uninitialized as *const ()) },
+    Export { name: "?_Rng_abort@tr1@std@@YAXPEBD@Z", ptr: Ptr(msvcp140::support::diagnostic_abort::<100> as *const ()) },
+    Export { name: "__Wcrtomb_lk", ptr: Ptr(msvcp140::codecvt::legacy::wcrtomb_100 as *const ()) },
+
+    // Legacy numeric traits, locale and diagnostic helpers.
+    Export { name: "_GetLocaleForCP", ptr: Ptr(msvcp140::legacy::locale_for_cp as *const ()) },
+
+    // TR1, standard and stdext exception objects.
+    Export { name: "?_Xbad@tr1@std@@YAXW4error_type@regex_constants@12@@Z", ptr: Ptr(msvcp140::legacy::exceptions::derived::regex::<100> as *const ()) },
+    Export { name: "?_Xfunc@tr1@std@@YAXXZ", ptr: Ptr(msvcp140::legacy::exceptions::derived::throw_tr1::<100, false> as *const ()) },
+    Export { name: "?_Xoverflow_error@std@@YAXPEBD@Z", ptr: Ptr(msvcp140::legacy::exceptions::derived::overflow::<100> as *const ()) },
 ];
 
 #[cfg(test)]

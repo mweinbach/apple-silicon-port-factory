@@ -11,8 +11,21 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::strings::{from_wide, to_wide_z};
 use crate::types::*;
+
+mod events;
+pub use events::{SLFireEvent, SLRegisterEvent, SLUnregisterEvent};
+// @exports SLFireEvent SLRegisterEvent SLUnregisterEvent
+
+mod inventory;
+pub use inventory::{
+    SLGetInstalledSAMLicenseApplications, SLGetSAMLicense, SLInstallSAMLicense, SLUninstallSAMLicense,
+};
+// @exports SLGetInstalledSAMLicenseApplications SLGetSAMLicense SLInstallSAMLicense SLUninstallSAMLicense
+
+pub(super) mod queries;
+pub use queries::{SLGetProductSkuInformation, SLGetSLIDList, SLGetServiceInformation};
+// @exports SLGetProductSkuInformation SLGetSLIDList SLGetServiceInformation
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -86,6 +99,7 @@ enum PolicyValue {
     Dword(u32),
     Sz(&'static str),
     Binary(&'static [u8]),
+    EmptyMultiSz,
 }
 
 fn lookup_windows_policy(name: &str) -> Option<PolicyValue> {
@@ -117,7 +131,7 @@ fn lookup_windows_policy(name: &str) -> Option<PolicyValue> {
 // ---------------------------------------------------------------------------
 
 pub unsafe extern "win64" fn SLOpen(phSLC: *mut HANDLE) -> HRESULT {
-    if phSLC.is_null() {
+    if !queries::outputs(&[(phSLC as usize, std::mem::size_of::<HANDLE>())]) {
         return E_INVALIDARG;
     }
     let id = NEXT_HSLC.fetch_add(4, Ordering::Relaxed);
@@ -147,10 +161,15 @@ pub unsafe extern "win64" fn SLGetWindowsInformation(
     pcbValue: *mut u32,
     ppbValue: *mut *mut u8,
 ) -> HRESULT {
-    if pwszValueName.is_null() || pcbValue.is_null() || ppbValue.is_null() {
+    let output = queries::Output {
+        kind: peDataType,
+        bytes: pcbValue,
+        value: ppbValue,
+    };
+    if !output.valid() {
         return E_INVALIDARG;
     }
-    let name = from_wide(pwszValueName);
+    let Some(name) = queries::name(pwszValueName) else { return E_INVALIDARG };
     if name.is_empty() {
         return SL_E_RIGHT_NOT_GRANTED;
     }
@@ -158,42 +177,17 @@ pub unsafe extern "win64" fn SLGetWindowsInformation(
         return SL_E_VALUE_NOT_FOUND;
     };
 
-    let (ty, bytes): (u32, Vec<u8>) = match val {
-        PolicyValue::Dword(v) => (SL_DATA_DWORD, v.to_le_bytes().to_vec()),
-        PolicyValue::Sz(s) => {
-            let w = to_wide_z(s);
-            let mut b = Vec::with_capacity(w.len() * 2);
-            for u in w {
-                b.extend_from_slice(&u.to_le_bytes());
-            }
-            (SL_DATA_SZ, b)
-        }
-        PolicyValue::Binary(b) => (SL_DATA_BINARY, b.to_vec()),
-    };
-
-    let mem = crate::kernel32::memory::LocalAlloc(LMEM_ZEROINIT, bytes.len()) as *mut u8;
-    if mem.is_null() {
-        return E_OUTOFMEMORY;
-    }
-    if !bytes.is_empty() {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem, bytes.len());
-    }
-    if !peDataType.is_null() {
-        std::ptr::write_unaligned(peDataType, ty);
-    }
-    std::ptr::write_unaligned(pcbValue, bytes.len() as u32);
-    std::ptr::write_unaligned(ppbValue, mem);
-    S_OK
+    output.write(val)
 }
 
 pub unsafe extern "win64" fn SLGetWindowsInformationDWORD(
     pwszValueName: LPCWSTR,
     pdwValue: *mut u32,
 ) -> HRESULT {
-    if pwszValueName.is_null() || pdwValue.is_null() {
+    if !queries::outputs(&[(pdwValue as usize, 4)]) {
         return E_INVALIDARG;
     }
-    let name = from_wide(pwszValueName);
+    let Some(name) = queries::name(pwszValueName) else { return E_INVALIDARG };
     if name.is_empty() {
         return SL_E_RIGHT_NOT_GRANTED;
     }
@@ -280,6 +274,7 @@ pub unsafe extern "win64" fn SLPersistApplicationPolicies(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strings::{from_wide, to_wide_z};
 
     #[test]
     fn exports_present_in_slc_table() {

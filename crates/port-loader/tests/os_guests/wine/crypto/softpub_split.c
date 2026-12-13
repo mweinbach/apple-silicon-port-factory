@@ -50,8 +50,13 @@ int main(void) {
         CHECK(!GetProcAddress(r, names[i]) && !GetProcAddress(o, names[i]));
         CHECK(!GetProcAddress(m, names[i]) && !GetProcAddress(t, names[i]));
     }
-    CHECK(!GetProcAddress(r, MAKEINTRESOURCEA(4)));
-    CHECK(!GetProcAddress(m, MAKEINTRESOURCEA(1)));
+    FARPROC close = GetProcAddress(r, MAKEINTRESOURCEA(4));
+    CHECK(close && close != GetProcAddress(p, MAKEINTRESOURCEA(4)));
+    CHECK(!GetProcAddress(r, "SfcClose") && GetProcAddress(o, "SfcClose"));
+    CHECK(!GetProcAddress(r, "#4"));
+    FARPROC member = GetProcAddress(m, MAKEINTRESOURCEA(1));
+    CHECK(member && member == GetProcAddress(m, "CryptCATVerifyMember"));
+    CHECK(member != GetProcAddress(p, MAKEINTRESOURCEA(1)));
     CHECK(GetProcAddress(w, "WinVerifyTrust") && !GetProcAddress(m, "WinVerifyTrust"));
     CHECK(GetProcAddress(m, "CryptCATCatalogInfoFromContext") && GetProcAddress(m, "CryptCATOpen"));
     CHECK(GetProcAddress(r, "SfcIsFileProtected") && GetProcAddress(o, "SfcIsFileProtected"));

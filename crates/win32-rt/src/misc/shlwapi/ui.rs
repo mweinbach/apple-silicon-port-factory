@@ -17,6 +17,150 @@ pub unsafe extern "win64" fn SHIsChildOrSelf(parent: HWND, child: HWND) -> BOOL 
         || (parent != child && window::IsChild(parent, child) == 0)) as BOOL
 }
 
+// Follow the style transitions in dlls/shlwapi/tests/ordinal.c. An
+// already-parented child returns the existing parent if no repair was needed.
+pub(super) unsafe extern "win64" fn SHSetParentHwnd(hwnd: HWND, parent: HWND) -> HWND {
+    use crate::user32::ws;
+    if window::IsWindow(hwnd) == FALSE
+        || (!parent.is_null()
+            && parent != -3isize as HWND
+            && (window::IsWindow(parent) == FALSE
+                || hwnd == parent
+                || window::IsChild(hwnd, parent) != FALSE))
+    {
+        return null_mut();
+    }
+    let old = window::GetParent(hwnd);
+    if parent.is_null() && old.is_null() {
+        return null_mut();
+    }
+    let desired = if parent.is_null() {
+        ws::POPUP
+    } else {
+        ws::CHILD
+    };
+    let mask = ws::CHILD | ws::POPUP;
+    let style = SHSetWindowBits(hwnd, window::GWL_STYLE, mask, desired) as u32;
+    crate::misc::win32u::NtUserSetParent(hwnd, parent);
+    if parent.is_null() || style & mask != ws::CHILD {
+        null_mut()
+    } else {
+        old
+    }
+}
+
+pub(super) unsafe extern "win64" fn SHLoadMenuPopup(instance: HINSTANCE, name: LPCWSTR) -> BOOL {
+    if name.is_null() {
+        return FALSE;
+    }
+    let menu = misc::LoadMenuW(instance, name);
+    if menu == 0 {
+        return FALSE;
+    }
+    // This entry returns a BOOL, with no ownership transfer. DestroyMenu
+    // recursively releases any first submenu as well as the parent.
+    misc::DestroyMenu(menu)
+}
+
+// The ReactOS implementation in dll/win32/shlwapi/ordinal.c documents the
+// charset test and PropDlgFont ownership. Use Wine's HRESULT return type.
+pub(super) unsafe extern "win64" fn SHSetDefaultDialogFont(hwnd: HWND, id: i32) -> HRESULT {
+    use crate::user32::{dialog, wm};
+    const LOGFONTW_SIZE: usize = 92;
+    const LF_CHARSET: usize = 23;
+    let child = dialog::GetDlgItem(hwnd, id);
+    if child.is_null() {
+        return E_INVALIDARG;
+    }
+    let old = message::SendMessageW(hwnd, wm::GETFONT, 0, 0) as usize;
+    let mut icon = [0u8; LOGFONTW_SIZE];
+    if misc::SystemParametersInfoW(0x1f, LOGFONTW_SIZE as u32, icon.as_mut_ptr(), 0) == FALSE {
+        return E_FAIL;
+    }
+    if old != 0 {
+        let mut lf = [0u8; LOGFONTW_SIZE];
+        if gdi32::GetObjectW(old, LOGFONTW_SIZE as i32, lf.as_mut_ptr()) != LOGFONTW_SIZE as i32 {
+            return E_FAIL;
+        }
+        if icon[LF_CHARSET] == lf[LF_CHARSET] {
+            return S_OK;
+        }
+        icon[..4].copy_from_slice(&lf[..4]); // lfHeight
+    }
+    let key = c"PropDlgFont".as_ptr().cast();
+    let mut font = window::GetPropA(hwnd, key);
+    if font == 0 {
+        font = gdi32::CreateFontIndirectW(icon.as_ptr());
+        if font == 0 {
+            return E_FAIL;
+        }
+        if window::SetPropA(hwnd, key, font) == FALSE {
+            gdi32::DeleteObject(font);
+            return E_FAIL;
+        }
+    }
+    message::SendMessageW(child, wm::SETFONT, font, 0);
+    S_OK
+}
+
+// Wine supplies a 149-pixel reference pane. Scale this baseline with the
+// target's effective DPI. A missing window uses the unscaled fallback.
+pub(super) unsafe extern "win64" fn ZoneComputePaneSize(hwnd: HWND) -> u32 {
+    let dpi = if hwnd.is_null() {
+        0
+    } else {
+        window::GetDpiForWindow(hwnd)
+    };
+    if dpi == 0 {
+        149
+    } else {
+        ((149 * u64::from(dpi) + 48) / 96) as u32
+    }
+}
+
+fn supports_help_flags(flags: u32) -> bool {
+    if flags != 0 {
+        log::warn!("SHWinHelpOnDemand: unsupported flags {flags:#x}");
+        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+        false
+    } else {
+        true
+    }
+}
+
+pub(super) unsafe extern "win64" fn SHWinHelpOnDemandW(
+    hwnd: HWND,
+    file: LPCWSTR,
+    command: u32,
+    data: LPVOID,
+    flags: u32,
+) -> u32 {
+    if !supports_help_flags(flags) {
+        return 0;
+    }
+    misc::WinHelpW(hwnd, file, command, data as usize) as u32
+}
+
+pub(super) unsafe extern "win64" fn SHWinHelpOnDemandA(
+    hwnd: HWND,
+    file: LPCSTR,
+    command: u32,
+    data: LPVOID,
+    flags: u32,
+) -> u32 {
+    if !supports_help_flags(flags) {
+        return 0;
+    }
+    misc::WinHelpA(hwnd, file, command, data as usize) as u32
+}
+
+pub(super) unsafe extern "win64" fn SHFlushSFCacheWrap() -> BOOL {
+    // SHELL32 queries directories afresh. The wrapper has a BOOL return
+    // contract even though the underlying cache flush is a void function.
+    crate::misc::shell32::SHFlushSFCache();
+    TRUE
+}
+
 // The property owns a font. Claim it atomically before deleting the
 // handle, so a concurrent property replacement keeps its own object.
 pub(super) unsafe extern "win64" fn SHRemoveDefaultDialogFont(hwnd: HWND) -> HANDLE {
@@ -172,7 +316,7 @@ pub(super) unsafe extern "win64" fn SHSearchMapInt(
     -1
 }
 
-pub(super) unsafe extern "win64" fn SHWaitForSendMessageThread(
+pub(in crate::misc) unsafe extern "win64" fn SHWaitForSendMessageThread(
     handle: HANDLE,
     timeout: u32,
 ) -> u32 {
@@ -197,7 +341,7 @@ pub(super) unsafe extern "win64" fn SHWaitForSendMessageThread(
     }
 }
 
-pub(super) unsafe extern "win64" fn SHRegisterClassW(ptr: *const class::WNDCLASS) -> u32 {
+pub(in crate::misc) unsafe extern "win64" fn SHRegisterClassW(ptr: *const class::WNDCLASS) -> u32 {
     if ptr.is_null() {
         return 0;
     }
@@ -360,7 +504,7 @@ pub(super) unsafe extern "win64" fn SHCreateWorkerWindowA(
     create_worker(false, proc, parent, ex, style, menu, extra)
 }
 
-pub(super) unsafe extern "win64" fn SHCreateWorkerWindowW(
+pub(in crate::misc) unsafe extern "win64" fn SHCreateWorkerWindowW(
     proc: usize,
     parent: HWND,
     ex: u32,
@@ -374,6 +518,72 @@ pub(super) unsafe extern "win64" fn SHCreateWorkerWindowW(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reparent_and_dialog_font_follow_child_lifetime() {
+        use crate::user32::{wm, ws};
+        let _serial = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let hwnd = SHCreateWorkerWindowW(0, -3isize as HWND, 0, 0, 0, 0);
+            let class = crate::strings::to_wide_z("Button");
+            let child = window::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                ws::CHILD,
+                0,
+                0,
+                5,
+                5,
+                hwnd,
+                42,
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null() && !child.is_null());
+            assert!(SHSetParentHwnd(null_mut(), hwnd).is_null());
+            assert_eq!(SHSetParentHwnd(child, hwnd), hwnd);
+            assert!(SHSetParentHwnd(child, null_mut()).is_null());
+            assert_eq!(
+                window::GetWindowLongW(child, window::GWL_STYLE) as u32 & (ws::CHILD | ws::POPUP),
+                ws::POPUP
+            );
+            assert!(window::GetParent(child).is_null());
+            assert!(SHSetParentHwnd(child, hwnd).is_null());
+            assert_eq!(window::GetParent(child), hwnd);
+            assert_eq!(SHSetDefaultDialogFont(hwnd, 41), E_INVALIDARG);
+            assert_eq!(SHSetDefaultDialogFont(hwnd, 42), S_OK);
+            let font = message::SendMessageW(child, wm::GETFONT, 0, 0) as usize;
+            assert_ne!(font, 0);
+            assert_eq!(SHSetDefaultDialogFont(hwnd, 42), S_OK);
+            assert_eq!(window::GetPropA(hwnd, c"PropDlgFont".as_ptr().cast()), font);
+            message::SendMessageW(child, wm::SETFONT, 0, 0);
+            assert_eq!(SHRemoveDefaultDialogFont(hwnd), font as HANDLE);
+            assert_eq!(gdi32::GetObjectType(font), 0);
+            assert_ne!(window::DestroyWindow(hwnd), FALSE);
+        }
+    }
+
+    #[test]
+    fn menu_help_and_zone_boundaries() {
+        unsafe {
+            assert_eq!(SHLoadMenuPopup(null_mut(), null()), FALSE);
+            assert_eq!(SHWinHelpOnDemandA(null_mut(), null(), 2, null_mut(), 1), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            assert_eq!(ZoneComputePaneSize(null_mut()), 149);
+            assert_eq!(SHFlushSFCacheWrap(), TRUE);
+            assert_eq!(
+                crate::lookup_ordinal("shlwapi.dll", 149),
+                Some(misc::WinHelpW as *const ())
+            );
+            assert_eq!(
+                crate::lookup_ordinal("shlwapi.dll", 333),
+                Some(crate::misc::shell32::SHBrowseForFolderW as *const ())
+            );
+        }
+    }
 
     #[test]
     fn broadcast_ordinals_preserve_the_sdk_result_width() {

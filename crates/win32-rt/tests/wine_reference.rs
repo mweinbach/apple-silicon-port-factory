@@ -129,8 +129,8 @@ fn wine_declared_names_and_numbers_agree_through_runtime_routes() {
             }
         } else if dll == "odbc32.dll" && fields[9] == "86 stub ODBSetTryWaitValue" {
             // Windows exports the four-letter ODBC prefix (see WINE_BINDINGS.md).
-            // Count the literal Wine spelling as unavailable, never as a match.
-            assert!(named.is_none());
+            // The shorter spec spelling must use exactly the same function.
+            assert_eq!(named, ordinal);
             assert_eq!(owner, Some("ODBCSetTryWaitValue"));
             assert!(ordinal.is_some());
             assert_eq!(ordinal, lookup(dll, "ODBCSetTryWaitValue"));

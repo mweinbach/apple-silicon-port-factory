@@ -50,6 +50,9 @@ use crate::types::{
     BOOL, DWORD, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HRESULT, S_FALSE, S_OK,
 };
 
+mod wine;
+pub(in crate::misc) use wine::create_wine_decoder;
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -131,6 +134,9 @@ struct WmaDecObj {
     vtbl_bag: *const usize,
     ref_count: AtomicU32,
     state: Mutex<WmaDecState>,
+    // Only set by the private winegstreamer factory. Standalone instances
+    // retain the original DMO, MFT and property vtables unchanged.
+    wine: Option<Box<wine::Extension>>,
 }
 
 static DMO_VTBL: OnceLock<[usize; 24]> = OnceLock::new();
@@ -1347,6 +1353,7 @@ unsafe fn create_wma_instance(riid: *const Guid, ppv: *mut *mut c_void) -> HRESU
         vtbl_bag: bag_vtable(),
         ref_count: AtomicU32::new(1),
         state: Mutex::new(WmaDecState::new()),
+        wine: None,
     }));
     let hr = wma_qi_inner(obj, riid, ppv);
     wma_release(obj);

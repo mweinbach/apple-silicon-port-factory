@@ -32,6 +32,16 @@ impl std::fmt::Display for BadExeFormatError {
 
 impl std::error::Error for BadExeFormatError {}
 
+/// A known provider exists but the loader cannot reserve its PE image.
+#[derive(Debug)]
+struct BuiltinPlacementError(String);
+
+impl std::fmt::Display for BuiltinPlacementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "placing builtin {}", self.0)
+    }
+}
+
 /// Read and identify the PE using the same descriptor. A pathname may be
 /// replaced or removed after mapping, even before the next loader call.
 fn read_image_file(path: &Path) -> Result<(Vec<u8>, (u64, u64))> {
@@ -68,6 +78,11 @@ fn load_error_to_win32(err: &anyhow::Error) -> u32 {
             .any(|cause| cause.downcast_ref::<BadExeFormatError>().is_some())
     {
         ERROR_BAD_EXE_FORMAT
+    } else if err.is::<BuiltinPlacementError>() {
+        match err.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) {
+            Some(libc::ENOMEM) => w::types::err::ERROR_NOT_ENOUGH_MEMORY,
+            _ => w::types::err::ERROR_INVALID_ADDRESS,
+        }
     } else {
         w::types::err::ERROR_MOD_NOT_FOUND
     }
@@ -167,6 +182,13 @@ impl Module {
     fn has_static_tls(&self) -> bool {
         matches!(&self.kind, Kind::Pe { tls: Some(_), .. })
     }
+    // Guest callbacks may recursively load another DLL. The recursive
+    // loader gate is held here, but never the modules or pending-list locks.
+    fn notify(&self, loaded: bool) {
+        if self.is_dll() {
+            unsafe { w::ntdll::notify_module(loaded, self.base, self.size as u32, &self.win_path) };
+        }
+    }
     fn inc_ref(&self) {
         let mut cur = self.refs.load(Ordering::Acquire);
         while cur != PINNED_REF {
@@ -175,7 +197,12 @@ impl Module {
                 .refs
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => break,
+                Ok(previous) => {
+                    if previous == 0 {
+                        self.notify(true);
+                    }
+                    break;
+                }
                 Err(v) => cur = v,
             }
         }
@@ -193,7 +220,12 @@ impl Module {
                 .refs
                 .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return true,
+                Ok(previous) => {
+                    if previous == 1 {
+                        self.notify(false);
+                    }
+                    return true;
+                }
                 Err(v) => cur = v,
             }
         }
@@ -357,6 +389,9 @@ pub struct Loader {
     /// tagged with a sequence number so a nested LoadLibrary only initializes
     /// what it loaded itself.
     pending_init: Mutex<Vec<(u64, Arc<Module>)>>,
+    /// Successful PE initializations in dependency order. Only explicit
+    /// guest process shutdown drains this list.
+    detach_order: Mutex<Vec<Arc<Module>>>,
     pending_seq: std::sync::atomic::AtomicU64,
     tls_modules: RwLock<Vec<Arc<Module>>>,
     next_tls: AtomicU32,
@@ -403,6 +438,7 @@ impl Loader {
             modules: RwLock::new(Vec::new()),
             datafile_modules: RwLock::new(Vec::new()),
             pending_init: Mutex::new(Vec::new()),
+            detach_order: Mutex::new(Vec::new()),
             pending_seq: std::sync::atomic::AtomicU64::new(0),
             tls_modules: RwLock::new(Vec::new()),
             next_tls: AtomicU32::new(0),
@@ -1219,11 +1255,11 @@ impl Loader {
                     m.inc_ref();
                     return Ok(m);
                 }
-                Ok(self.add_builtin(&c, w::find_builtin(&c), opts.static_import))
+                self.add_builtin(&c, w::find_builtin(&c), opts.static_import)
             }
             None if opts.static_import => {
                 log::warn!("{norm}: no PE in the search path and no builtin; every import from it will trap");
-                Ok(self.add_builtin(&norm, None, true))
+                self.add_builtin(&norm, None, true)
             }
             None => bail!("module {name:?} not found"),
         }
@@ -1275,7 +1311,7 @@ impl Loader {
                 let m = if let Some(m) = self.find_loaded(&c) {
                     m
                 } else {
-                    self.add_builtin(&c, w::find_builtin(&c), false)
+                    self.add_builtin(&c, w::find_builtin(&c), false)?
                 };
                 let handle = m.base | tag;
                 let mut dfs = self.datafile_modules.write().unwrap();
@@ -1305,7 +1341,7 @@ impl Loader {
         name: &str,
         dll: Option<&'static w::BuiltinDll>,
         pinned: bool,
-    ) -> Arc<Module> {
+    ) -> Result<Arc<Module>> {
         use crate::builtin_image as bi;
         w::hitch::heartbeat_stage(w::hitch::HeartbeatKind::LoaderMap, &format!("builtin {name}"));
         let mut exports: Vec<bi::ImageExport> = Vec::new();
@@ -1326,9 +1362,19 @@ impl Loader {
             }
         }
         let size = bi::build(name, 0, &exports).size;
-        let base = unsafe { bi::map_near_host(size) };
+        let base = bi::map_image(size, &exports).with_context(|| BuiltinPlacementError(name.to_owned()))?;
         let img = bi::build(name, base, &exports);
         assert_eq!(img.size, size);
+        if !img.unreachable_data.is_empty() {
+            #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+            return Err(anyhow!("unrepresentable data exports: {:?}", img.unreachable_data))
+                .context(BuiltinPlacementError(name.to_owned()));
+            #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
+            log::warn!(
+                "{name}: data exports outside unsigned RVA range have no EAT entry (GetProcAddress still works): {:?}",
+                img.unreachable_data
+            );
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(img.bytes.as_ptr(), base as *mut u8, img.bytes.len());
             #[cfg(target_arch = "x86_64")]
@@ -1341,12 +1387,6 @@ impl Loader {
                 );
             }
         }
-        if !img.unreachable_data.is_empty() {
-            log::warn!(
-                "{name}: data exports beyond 4 GB of the image base have no EAT entry (GetProcAddress still works): {:?}",
-                img.unreachable_data
-            );
-        }
         {
             use win32_rt::kernel32::memory::{PAGE_EXECUTE_READ, PAGE_READONLY};
             let mut ranges = vec![
@@ -1356,7 +1396,19 @@ impl Loader {
             if img.text.1 < size {
                 ranges.push((base + img.text.1, base + size, PAGE_READONLY));
             }
-            w::kernel32::memory::register_image(base, size, &ranges);
+            w::kernel32::memory::register_builtin_image(base, size, &ranges);
+        }
+        if name == "rpcrt4.dll" {
+            w::misc::rpcrt4::initialize_ndr_exports(|symbol| img.by_name.get(symbol).copied());
+        }
+        if name == "gdi32.dll" {
+            // These data cells hold callable pointers. Publish PE thunks
+            // only after registering the guest image.
+            if let (Some(&select), Some(&realize)) =
+                (img.by_name.get("SelectPalette"), img.by_name.get("RealizePalette"))
+            {
+                w::misc::gdi32::initialize_palette_exports(select, realize);
+            }
         }
         if let Some(slot) = img.wow64_prepare_slot {
             w::unwind::set_wow64_prepare_for_exception_slot(slot);
@@ -1400,8 +1452,9 @@ impl Loader {
         unsafe { teb::ldr_mark_initialized(e) };
         m.ldr.store(e as usize, Ordering::Relaxed);
         self.modules.write().unwrap().push(m.clone());
+        m.notify(true);
         log::debug!("builtin {name} at 0x{base:x}{}", if dll.is_none() { " (no implementation)" } else { "" });
-        m
+        Ok(m)
     }
 
     /// Map a PE image, relocate it, resolve its imports (recursively loading
@@ -1942,6 +1995,8 @@ impl Loader {
         if !dont_resolve {
             let seq = self.pending_seq.fetch_add(1, Ordering::Relaxed);
             self.pending_init.lock().unwrap().push((seq, m.clone()));
+        } else {
+            m.notify(true);
         }
         Ok(m)
     }
@@ -2133,8 +2188,9 @@ impl Loader {
     /// Remove a module that failed `DllMain(PROCESS_ATTACH)` (and any uninitialized
     /// dependents mapped with it) from `modules`, `tls_modules`, and `PEB->Ldr`.
     fn rollback_failed_module(&self, m: &Arc<Module>) {
-        m.initialized.store(false, Ordering::Release);
-        m.refs.store(0, Ordering::Release);
+        let attached = m.initialized.swap(false, Ordering::AcqRel);
+        self.detach_order.lock().unwrap().retain(|x| !Arc::ptr_eq(x, m));
+        let live = m.refs.swap(0, Ordering::AcqRel) != 0;
         self.modules.write().unwrap().retain(|x| !Arc::ptr_eq(x, m));
         self.tls_modules.write().unwrap().retain(|x| !Arc::ptr_eq(x, m));
         let e = m.ldr.swap(0, Ordering::AcqRel);
@@ -2145,6 +2201,9 @@ impl Loader {
                 unlink_list_entry(&raw mut (*entry).in_memory_order);
                 unlink_list_entry(&raw mut (*entry).in_init_order);
             }
+        }
+        if attached && live {
+            m.notify(false);
         }
     }
 
@@ -2169,6 +2228,7 @@ impl Loader {
                 w::hitch::HeartbeatKind::LoaderDllInit,
                 &format!("DllMain({})", m.name),
             );
+            m.notify(true);
             let reserved = if static_load { 1usize } else { 0 };
             m.call_tls_callbacks(DLL_PROCESS_ATTACH);
             let entry = m.entry();
@@ -2219,6 +2279,7 @@ impl Loader {
             if e != 0 {
                 unsafe { teb::ldr_mark_initialized(e as *mut teb::LdrEntry) };
             }
+            self.detach_order.lock().unwrap().push(m.clone());
             initialized_here.push(m);
         }
     }
@@ -2272,6 +2333,7 @@ impl Loader {
             w::thread::run_pending_apcs();
         }
         exe.call_tls_callbacks(DLL_PROCESS_ATTACH);
+        self.detach_order.lock().unwrap().push(exe.clone());
         if w::thread::has_pending_apc() {
             log::info!("draining pending post-TLS APCs (NtTestAlert)");
             w::thread::run_pending_apcs();
@@ -2583,6 +2645,7 @@ impl w::LoaderOps for Loader {
             w::teb::set_last_error(w::types::err::ERROR_MOD_NOT_FOUND);
             return false;
         }
+        let _g = self.lock.lock();
         match self.module_by_base(hmod) {
             Some(m) => {
                 // Images are never unmapped (keeps code pointers held elsewhere valid),
@@ -2781,6 +2844,29 @@ impl w::LoaderOps for Loader {
                 unsafe { call_dll_entry(m.entry(), m.base, DLL_THREAD_ATTACH, 0) };
             }
         }
+    }
+
+    fn guest_process_detach(&self) -> bool {
+        // Wine 12.0-rc2 dlls/ntdll/loader.c process_detach consumes the
+        // initialization list backwards, rechecking after every callback.
+        // Take each entry before dispatch, so recursive loader activity
+        // never runs under the list mutex or observes a second detach.
+        let _g = self.lock.lock();
+        loop {
+            let next = self.detach_order.lock().unwrap().pop();
+            let Some(module) = next else { break };
+            if module.is_builtin() || !module.initialized.swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            if module.is_dll() && module.entry() != 0 {
+                unsafe { call_dll_entry(module.entry(), module.base, DLL_PROCESS_DETACH, 1) };
+            }
+            module.call_tls_callbacks(DLL_PROCESS_DETACH);
+            if module.refs.load(Ordering::Acquire) != 0 {
+                module.notify(false);
+            }
+        }
+        true
     }
 
     fn thread_detach(&self, t: *mut u8) {
@@ -3027,6 +3113,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+    #[test]
+    fn unrepresentable_builtin_is_never_published() {
+        static INVALID: w::BuiltinDll = w::BuiltinDll {
+            name: "invalid-data.dll",
+            exports: &[w::Export { name: "Invalid", ptr: w::Ptr(std::ptr::null()) }],
+            ordinals: &[(42, "Invalid")],
+        };
+        let loader = Loader::new_instance(
+            std::env::temp_dir(), "C:\\Game".into(), false, port_manifest::DllRoutingTable::new(), false,
+        );
+        let error = loader.add_builtin(INVALID.name, Some(&INVALID), false)
+            .err().expect("a null data target cannot be expressed as an unsigned RVA");
+        assert_eq!(load_error_to_win32(&error), w::types::err::ERROR_INVALID_ADDRESS);
+        assert!(loader.find_loaded(INVALID.name).is_none());
+        assert!(loader.modules.read().unwrap().is_empty());
+        let oom = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENOMEM))
+            .context(BuiltinPlacementError(INVALID.name.to_owned()));
+        assert_eq!(load_error_to_win32(&oom), w::types::err::ERROR_NOT_ENOUGH_MEMORY);
+        assert_eq!(load_error_to_win32(&anyhow!("missing")), w::types::err::ERROR_MOD_NOT_FOUND);
+    }
+
     /// Every builtin export reachable through the synthesized export
     /// directory resolves to exactly what GetProcAddress returns (by name and
     /// by declared ordinal), so code walking the EAT itself (Streamline, NRI)
@@ -3056,14 +3164,22 @@ mod tests {
                     continue;
                 }
                 let gpa = l.proc_address(&m, ProcName::Name(e.name), 0).unwrap();
+                let original = e.ptr.0 as usize;
+                let is_data = !crate::builtin_image::is_host_code(original);
+                if is_data {
+                    assert_eq!(gpa, original, "{}!{} lost its provider address", d.name, e.name);
+                    assert!(!m.contains(gpa), "{}!{} unexpectedly inside image", d.name, e.name);
+                }
                 match ex.by_name(e.name) {
                     Some(x) => {
                         let ExportTarget::Rva(r) = x.target else { panic!("{}!{} forwarder", d.name, e.name) };
                         assert_eq!(m.base + r as usize, gpa, "{}!{}", d.name, e.name);
                         checked += 1;
                     }
-                    // Only data exports out of 32-bit RVA range may be absent.
-                    None => assert!(!crate::builtin_image::is_host_code(e.ptr.0 as usize), "{}!{} missing", d.name, e.name),
+                    None => assert!(
+                        !cfg!(all(target_vendor = "apple", target_arch = "aarch64")) && is_data,
+                        "{}!{} missing from the EAT", d.name, e.name
+                    ),
                 }
             }
             for &(o, n) in d.ordinals {
@@ -3078,9 +3194,11 @@ mod tests {
                     let ExportTarget::Rva(r) = x.target else { panic!() };
                     assert_eq!(m.base + r as usize, gpa, "{}!#{o}", d.name);
                 } else {
-                    // Only a data RVA out of range may be absent.
+                    // The legacy x86-64 host executes its thunks directly and
+                    // cannot put them in the non-executable ARM64 reservation.
                     let target = w::lookup_ordinal(d.name, o).unwrap() as usize;
-                    assert!(!crate::builtin_image::is_host_code(target) && ex.by_name(n).is_none(),
+                    assert!(!cfg!(all(target_vendor = "apple", target_arch = "aarch64"))
+                            && !crate::builtin_image::is_host_code(target) && ex.by_name(n).is_none(),
                             "{}!#{o} missing for {n}", d.name);
                 }
             }

@@ -8,9 +8,13 @@
 //! CodeWeavers, 2016,2018 Józef Kucia for CodeWeavers.
 
 mod compile;
+mod compress;
 mod dxbc;
 mod files;
-mod preproc;
+mod linker;
+mod trace;
+pub(super) mod fx;
+pub(super) mod preproc;
 mod reflect;
 
 pub(crate) use reflect::reflect_for_d3d10;
@@ -46,6 +50,33 @@ use std::ffi::c_void;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
+
+// @exports D3DCompressShaders D3DDecompressShaders
+pub use compress::{D3DCompressShaders, D3DDecompressShaders};
+
+// The retail SDK compilers export the same void, parameterless DebugSetMute
+// as D3D9. They have no debug runtime to mute. Verified on x64 compilers
+// 33–43 in the June 2010 DirectX redist and the Windows 8/8.1 SDK copies of
+// 46/47 (RVA 0x2aebd0 / 0x148de0).
+// @exports DebugSetMute
+pub use super::d3d9::DebugSetMute;
+
+// The corresponding retail failure-injection hook returns a single false
+// byte, independent of all arguments. This is *not* an HRESULT. The Win32
+// entry pops 12 bytes (@12), and all eight x64 exports clear AL and return
+// without touching memory (e.g. 43 RVA 0xe5bd0, 47 RVA 0x1425f0).
+pub extern "win64" fn D3DReturnFailure1(_arg1: usize, _arg2: usize, _arg3: usize) -> u8 {
+    0
+}
+
+// @exports D3DCreateFunctionLinkingGraph D3DCreateLinker D3DLoadModule D3DReflectLibrary
+pub use linker::{D3DCreateFunctionLinkingGraph, D3DCreateLinker, D3DLoadModule, D3DReflectLibrary};
+
+// @exports D3DDisassemble11Trace D3DDisassembleRegion D3DGetTraceInstructionOffsets
+pub use trace::{D3DDisassemble11Trace, D3DDisassembleRegion, D3DGetTraceInstructionOffsets};
+
+// @exports D3DDisassemble10Effect
+pub use super::d3d10::D3D10DisassembleEffect as D3DDisassemble10Effect;
 
 unsafe fn writable_blob(out: *mut *mut c_void) -> bool {
     !out.is_null()
@@ -83,7 +114,7 @@ unsafe fn ansi_string(value: LPCSTR, budget: &mut usize) -> Option<String> {
     Some(String::from_utf8_lossy(std::slice::from_raw_parts(value, length)).into_owned())
 }
 
-unsafe fn shader_arg(value: LPCSTR, default: &str) -> Option<String> {
+pub(super) unsafe fn shader_arg(value: LPCSTR, default: &str) -> Option<String> {
     if value.is_null() {
         Some(default.to_owned())
     } else {
@@ -383,6 +414,25 @@ pub unsafe extern "win64" fn D3DPreprocess(
     }
 }
 
+pub(super) fn compile_preprocessed(
+    source: &str,
+    name: &str,
+    entry: &str,
+    target: &str,
+    flags1: u32,
+    flags2: u32,
+    legacy: bool,
+) -> Result<(Vec<u8>, String), String> {
+    if matches!(target, "fx_4_0" | "fx_4_1") {
+        fx::compile(source, target, flags2, legacy)
+            .map(|bytes| (bytes, String::new()))
+            .map_err(str::to_owned)
+    } else {
+        compile::compile_hlsl_platform(source, name, entry, target, flags1)
+            .map(|outcome| (outcome.bytecode, outcome.warnings))
+    }
+}
+
 pub unsafe extern "win64" fn D3DCompile(
     src_data: *const c_void,
     src_size: usize,
@@ -392,7 +442,7 @@ pub unsafe extern "win64" fn D3DCompile(
     entrypoint: LPCSTR,
     target: LPCSTR,
     flags1: u32,
-    _flags2: u32,
+    flags2: u32,
     code: *mut *mut c_void,
     error_msgs: *mut *mut c_void,
 ) -> HRESULT {
@@ -421,24 +471,29 @@ pub unsafe extern "win64" fn D3DCompile(
     let preprocessed = match preproc::preprocess_hlsl_source(&src_str, &src_name, &defs, include) {
         Ok(s) => s,
         Err(err) => {
-            if !error_msgs.is_null() {
+            if writable_blob(error_msgs) {
                 error_msgs.write_unaligned(blob::error(&err));
             }
             return E_FAIL;
         }
     };
 
-    match compile::compile_hlsl_platform(&preprocessed, &src_name, &entry_str, &target_str, flags1)
-    {
-        Ok(outcome) => {
-            code.write_unaligned(blob::new(outcome.bytecode));
-            if !error_msgs.is_null() && !outcome.warnings.is_empty() {
-                error_msgs.write_unaligned(blob::error(&outcome.warnings));
+    if !writable_blob(code) || (!error_msgs.is_null() && !writable_blob(error_msgs)) {
+        return E_INVALIDARG;
+    }
+    let outcome = compile_preprocessed(
+        &preprocessed, &src_name, &entry_str, &target_str, flags1, flags2, false,
+    );
+    match outcome {
+        Ok((bytes, warnings)) => {
+            code.write_unaligned(blob::new(bytes));
+            if !error_msgs.is_null() && !warnings.is_empty() {
+                error_msgs.write_unaligned(blob::error(&warnings));
             }
             S_OK
         }
         Err(err) => {
-            if !error_msgs.is_null() {
+            if writable_blob(error_msgs) {
                 error_msgs.write_unaligned(blob::error(&err));
             }
             E_FAIL
@@ -489,8 +544,9 @@ pub unsafe extern "win64" fn D3DCompile2(
     entrypoint: LPCSTR,
     target: LPCSTR,
     flags1: u32,
-    flags2: u32,
-    _secondary_flags: u32,
+    // Prevent the host ABI from packing two Win64 stack arguments together.
+    flags2: usize,
+    _secondary_flags: usize,
     _secondary_data: *const c_void,
     _secondary_size: usize,
     code: *mut *mut c_void,
@@ -505,10 +561,65 @@ pub unsafe extern "win64" fn D3DCompile2(
         entrypoint,
         target,
         flags1,
-        flags2,
+        flags2 as u32,
         code,
         error_msgs,
     )
+}
+
+// SDK 40--46 each accept only their own reflection IID and shader models.
+// Wine 12.0-rc2 libs/vkd3d/libs/vkd3d-utils/reflection.c,
+// reflection_iid_supported and d3d12_reflection_init (LGPL-2.1-or-later).
+// Copyright 2009 Henri Verbeet for CodeWeavers, 2010 Rico Schüller.
+pub(super) unsafe fn legacy_reflect(
+    sdk: u32,
+    data: *const c_void,
+    size: usize,
+    iid: *const u8,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    use reflect::ReflectionApi;
+    if !writable_blob(out) {
+        return E_INVALIDARG;
+    }
+    write_null_out(out);
+    if guest_bytes(iid.cast(), 16).is_none() {
+        return E_INVALIDARG;
+    }
+    let bytes = (32..=u32::MAX as usize).contains(&size)
+        .then(|| guest_bytes(data, size)).flatten();
+    let Some((bytes, parsed)) = bytes.and_then(|bytes| {
+        dxbc::ParsedDxbc::parse_signed(bytes).map(|parsed| (bytes, parsed))
+    }) else {
+        return match sdk {
+            40..=42 => E_INVALIDARG,
+            43 if !data.is_null() && size >= 32 => E_FAIL,
+            _ => D3DERR_INVALIDCALL,
+        };
+    };
+    let Some(code) = parsed.part(b"SHDR").or_else(|| parsed.part(b"SHEX")) else {
+        return E_FAIL;
+    };
+    let Some(token) = crate::strings::le_u32(code, 0) else { return E_FAIL };
+    if token >> 16 > 5 || !matches!(token & 0xffff, 0x40 | 0x41 | 0x50)
+        || code.len() < 12 || crate::strings::le_u32(code, 4).map(|n| n as usize * 4) != Some(code.len())
+        || parsed.part(b"DXIL").is_some()
+    {
+        return E_FAIL;
+    }
+    let expected = match sdk {
+        40..=42 => ReflectionApi::D3D11_42,
+        43 => ReflectionApi::D3D11_43,
+        46 => ReflectionApi::D3D11_47,
+        _ => return E_INVALIDARG,
+    };
+    if reflect::iid_to_reflection_api(&iid.cast::<Guid>().read_unaligned()) != Some(expected) {
+        return E_NOINTERFACE;
+    }
+    let Some(reflection) = reflect::parse_shader_reflection(bytes) else { return E_FAIL };
+    let obj = Obj::new(reflect::ShaderReflection::from_parsed(reflection, expected));
+    out.write_unaligned(obj.cast());
+    S_OK
 }
 
 pub unsafe extern "win64" fn D3DReflect(

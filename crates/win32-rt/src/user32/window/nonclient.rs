@@ -486,7 +486,7 @@ fn snap_target(w: &Window, drag: Drag, p: POINT) -> Option<RECT> {
             return None;
         }
     }
-    let monitors = crate::macos::display::monitors();
+    let monitors = crate::user32::monitor::guest_monitors(false);
     let monitor = monitors.iter().find(|m| m.rect.contains(p.x, p.y))?;
     let mut target = monitor.work;
     let middle = (i64::from(target.left) + i64::from(target.right)).div_euclid(2) as i32;

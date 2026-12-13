@@ -1,12 +1,11 @@
-//! Read-only guest job information. ABI and result conventions adapted
+//! Guest job lifetimes, members and limits. ABI and result conventions adapted
 //! from Wine 12.0-rc2 dlls/ntdll/unix/sync.c and include/winnt.h.
 //! Copyright 1996-1998 Marcus Meissner, 1997, 1999 Alexandre Julliard,
 //! 1999, 2000 Juergen Schmied, 2003 Eric Pouech.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 //!
-//! The kernel32 implementation owns the job's members and limits. Query
-//! only those records, including its explicit failures for unaccounted
-//! children. No operations change process membership or scheduling.
+//! The kernel32 implementation owns the job's members and limits.
+//! Share that model and its explicit failures for unaccounted children.
 
 use super::{
     user_security::ntstatus, STATUS_ACCESS_VIOLATION, STATUS_INFO_LENGTH_MISMATCH,
@@ -16,6 +15,7 @@ use super::{
 use crate::kernel32::{memory, process};
 use crate::types::{HANDLE, NTSTATUS};
 use crate::{handles, teb};
+use std::ffi::c_void;
 
 const STATUS_MORE_ENTRIES: NTSTATUS = 0x105;
 const STATUS_PROCESS_NOT_IN_JOB: NTSTATUS = 0x123;
@@ -65,6 +65,7 @@ pub unsafe extern "win64" fn NtQueryInformationJobObject(
         1 => 48,  // JobObjectBasicAccountingInformation
         2 => 64,  // JobObjectBasicLimitInformation
         3 => 16,  // JobObjectBasicProcessIdList includes one ULONG_PTR
+        4 => 4,   // JobObjectBasicUIRestrictions
         9 => 144, // JobObjectExtendedLimitInformation
         11 => 2,  // JobObjectGroupInformation
         14 => 16, // JobObjectGroupInformationEx
@@ -136,6 +137,178 @@ pub unsafe extern "win64" fn NtQueryInformationJobObject(
     }
 }
 
+unsafe fn connect(
+    output: *mut HANDLE,
+    access: u32,
+    attributes: *const c_void,
+    create: bool,
+) -> NTSTATUS {
+    use super::{
+        registry::write, sync_objects::Attributes, OBJ_INHERIT, OBJ_OPENIF,
+        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_EXISTS, STATUS_OBJECT_NAME_NOT_FOUND,
+    };
+    if let Err(e) = write(output.cast(), &[0; 8]) {
+        return e;
+    }
+    if !create && attributes.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // The existing job backend grants full access to every handle.
+    // Never turn a restricted open into an all-access handle.
+    if !matches!(access, 0x001f_003f | 0x1000_0000 | 0x0200_0000) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    let attr = match Attributes::parse_for(attributes, create) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if !create && attr.name.is_none() {
+        return 0xc000_003bu32 as i32;
+    }
+    let name = attr
+        .name
+        .map(|value| value.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
+    let ptr = name.as_ref().map_or(std::ptr::null(), |text| text.as_ptr());
+    let inherit = attr.flags & OBJ_INHERIT != 0;
+    let saved = teb::last_error();
+    let handle = if create {
+        process::CreateJobObjectW(std::ptr::null_mut(), ptr)
+    } else {
+        process::OpenJobObjectW(access, inherit as i32, ptr)
+    };
+    let error = teb::last_error();
+    teb::set_last_error(saved);
+    if handle.is_null() {
+        return match error {
+            2 => STATUS_OBJECT_NAME_NOT_FOUND,
+            6 => STATUS_OBJECT_TYPE_MISMATCH,
+            0 => STATUS_UNSUCCESSFUL,
+            _ => ntstatus(error),
+        };
+    }
+    let status = if create && error == 183 {
+        if attr.flags & OBJ_OPENIF == 0 {
+            handles::close(handle);
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+        STATUS_OBJECT_NAME_EXISTS
+    } else {
+        STATUS_SUCCESS
+    };
+    if create && inherit {
+        handles::set_flags(
+            handle,
+            handles::HANDLE_FLAG_INHERIT,
+            handles::HANDLE_FLAG_INHERIT,
+        );
+    }
+    if let Err(e) = write(output.cast(), &(handle as usize).to_le_bytes()) {
+        handles::close(handle);
+        return e;
+    }
+    status
+}
+
+pub unsafe extern "win64" fn NtCreateJobObject(
+    output: *mut HANDLE,
+    access: u32,
+    attributes: *const c_void,
+) -> NTSTATUS {
+    connect(output, access, attributes, true)
+}
+pub unsafe extern "win64" fn NtOpenJobObject(
+    output: *mut HANDLE,
+    access: u32,
+    attributes: *const c_void,
+) -> NTSTATUS {
+    connect(output, access, attributes, false)
+}
+
+fn job_operation(job: HANDLE, operation: impl FnOnce() -> i32) -> NTSTATUS {
+    if handles::get_as::<process::JobObj>(job).is_none() {
+        return invalid_handle(job);
+    }
+    let saved = teb::last_error();
+    let ok = operation();
+    let error = teb::last_error();
+    teb::set_last_error(saved);
+    if ok != 0 {
+        return STATUS_SUCCESS;
+    }
+    match error {
+        0 => STATUS_UNSUCCESSFUL,
+        24 => STATUS_INFO_LENGTH_MISMATCH,
+        1816 => 0xc000_0044u32 as i32,
+        _ => ntstatus(error),
+    }
+}
+
+pub unsafe extern "win64" fn NtAssignProcessToJobObject(job: HANDLE, proc: HANDLE) -> NTSTATUS {
+    if !process::is_self(proc) {
+        if handles::get_as::<process::ChildProcessObj>(proc).is_some() {
+            return super::STATUS_ACCESS_DENIED;
+        }
+        return invalid_handle(proc);
+    }
+    job_operation(job, || process::AssignProcessToJobObject(job, proc))
+}
+
+pub unsafe extern "win64" fn NtTerminateJobObject(job: HANDLE, status: NTSTATUS) -> NTSTATUS {
+    let Some(job) = handles::get_as::<process::JobObj>(job) else {
+        return invalid_handle(job);
+    };
+    match job.local_termination_target() {
+        None => super::STATUS_ACCESS_DENIED,
+        Some(true) => super::NtTerminateProcess(handles::CURRENT_PROCESS, status),
+        Some(false) => STATUS_SUCCESS, // No live member remains to terminate.
+    }
+}
+
+pub unsafe extern "win64" fn NtSetInformationJobObject(
+    job: HANDLE,
+    class: u32,
+    info: *const c_void,
+    len: u32,
+) -> NTSTATUS {
+    let valid = match class {
+        2 => len == 64,
+        4 | 6 => len == 4,
+        7 => len == 16,
+        9 => len == 144,
+        11 => len != 0 && len % 2 == 0,
+        12 => len == 72,
+        14 => len != 0 && len % 16 == 0,
+        15 => len == 8,
+        53.. => return STATUS_INVALID_PARAMETER,
+        _ => return STATUS_NOT_SUPPORTED,
+    };
+    if !valid {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    // A Windows group number is USHORT. Larger lists cannot represent
+    // distinct groups and should never force a caller-sized allocation.
+    if (class == 11 && len / 2 > 65536) || (class == 14 && len / 16 > 65536) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if !memory::guest_io_accessible(info as usize, len as usize, false) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let mut bytes = vec![0u8; len as usize];
+    if memory::read_guest_io_bytes(info.cast(), &mut bytes).is_err() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    // KILL_ON_JOB_CLOSE applies to future members too. The Win32 backend
+    // also manages externally hosted child processes, so the NT provider
+    // cannot promise current-guest-only termination for that option.
+    if matches!(class, 2 | 9) && u32::from_le_bytes(bytes[16..20].try_into().unwrap()) & 0x2000 != 0
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+    job_operation(job, || {
+        process::SetInformationJobObject(job, class, bytes.as_ptr().cast(), len)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,15 +319,20 @@ mod tests {
     #[test]
     fn real_job_limits_are_shared_and_empty_pid_lists_report_eight_bytes() {
         unsafe {
-            let h = process::CreateJobObjectW(null_mut(), null());
+            let mut h = null_mut();
+            assert_eq!(NtCreateJobObject(&mut h, 0x1f003f, null()), 0);
             assert!(!h.is_null());
             let mut limits = [0u8; 64];
             // Restrict only this empty job. No process is assigned.
             limits[16..20].copy_from_slice(&8u32.to_le_bytes());
             limits[40..44].copy_from_slice(&7u32.to_le_bytes());
             assert_eq!(
-                process::SetInformationJobObject(h, 2, limits.as_ptr().cast(), 64),
-                1
+                NtSetInformationJobObject(h, 2, limits.as_ptr().cast(), 63),
+                STATUS_INFO_LENGTH_MISMATCH
+            );
+            assert_eq!(
+                NtSetInformationJobObject(h, 2, limits.as_ptr().cast(), 64),
+                STATUS_SUCCESS
             );
             let mut storage = [0x55u8; 150];
             let out = storage.as_mut_ptr().add(1);
@@ -173,7 +351,7 @@ mod tests {
             assert_eq!(length.read_unaligned(), 8);
             assert_eq!(&storage[1..9], &[0; 8]);
             assert_eq!(storage[9], 0x55);
-            for (class, size) in [(1, 48), (2, 64), (9, 144), (11, 2), (14, 16)] {
+            for (class, size) in [(1, 48), (2, 64), (4, 4), (9, 144), (11, 2), (14, 16)] {
                 storage.fill(0x55);
                 assert_eq!(
                     NtQueryInformationJobObject(h, class, out, size - 1, length),
@@ -241,6 +419,39 @@ mod tests {
             );
             assert_eq!(len, 50);
             assert_eq!(storage, [0x55; 64]);
+        }
+    }
+
+    #[test]
+    fn named_job_honors_the_ui_mask_and_rejects_kill_on_close() {
+        unsafe {
+            let name = r"\BaseNamedObjects\ntJobLimits";
+            super::super::sync_objects::tests::named(name, 0, |attrs| {
+                let (mut h, mut second) = (null_mut(), null_mut());
+                assert_eq!(NtCreateJobObject(&mut h, 0x1f003f, attrs), 0);
+                assert_eq!(NtOpenJobObject(&mut second, 0x1f003f, attrs), 0);
+                assert_eq!(
+                    super::super::object_nt_name(&handles::get(second).unwrap()).as_deref(),
+                    Some(name)
+                );
+                let mut bytes = [0u8; 144];
+                bytes[16..20].copy_from_slice(&0x2000u32.to_le_bytes());
+                assert_eq!(
+                    NtSetInformationJobObject(h, 9, bytes.as_ptr().cast(), 144),
+                    STATUS_NOT_SUPPORTED
+                );
+                bytes[0] = 1;
+                assert_eq!(NtSetInformationJobObject(h, 4, bytes.as_ptr().cast(), 4), 0);
+                bytes.fill(0);
+                assert_eq!(
+                    NtQueryInformationJobObject(second, 4, bytes.as_mut_ptr(), 4, null_mut()),
+                    0
+                );
+                assert_eq!(&bytes[..4], &1u32.to_le_bytes());
+                assert_eq!(NtTerminateJobObject(h, 1234), 0);
+                assert_eq!(NtClose(h), 0);
+                assert_eq!(NtClose(second), 0);
+            });
         }
     }
 }

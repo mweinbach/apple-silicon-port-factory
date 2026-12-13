@@ -510,6 +510,26 @@ mod lean_tests {
         }
     }
 
+    #[test]
+    fn call_va13_preserves_all_five_stack_slots_and_clears_padding() {
+        let code = guest_store_args_code(16);
+        let c = crate::callctx::ctx();
+        let stale = outgoing_args();
+        for last in [0x1234_5678_9abc_def0u64, 0] {
+            let mut out = [u64::MAX; 12];
+            let mut args: [u64; 13] = core::array::from_fn(|i| 0xb000 + i as u64);
+            args[0] = out.as_mut_ptr() as u64;
+            args[12] = last;
+            let range = stale.as_ptr_range();
+            c.incoming_rsp.set((range.start as u64, range.end as u64));
+            unsafe { crate::exe::call_va13(code, args) };
+            assert_eq!(&out[..9], &args[4..]);
+            assert_eq!(&out[9..], &[0; 3]);
+            assert_eq!(c.outgoing_rsp.get(), (0, 0));
+            assert_eq!(c.incoming_rsp.get(), (0, 0));
+        }
+    }
+
     /// Lifted-style callee: copies its frame slots 5..=23 (incoming args 5..23) to `out`.
     /// Slot 24 (arg 24) is above the 24-qword argument area of today's frame.
     #[allow(clippy::too_many_arguments)]

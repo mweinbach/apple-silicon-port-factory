@@ -581,7 +581,8 @@ pub fn is_host_private_keystore_ancestor(host: &Path) -> bool {
 /// mount (e.g. a drive letter we do not provide), for device paths, and for
 /// host-private keystore paths.
 pub fn to_host(win: &str) -> Option<PathBuf> {
-    let full = absolute(win);
+    // Resolve guest links into guest DOS paths before all existing VFS checks.
+    let full = crate::kernel32::file::guest_dos_target(absolute(win));
     let unc = unc_body(&full);
     if volume_guid_body(&full).is_some() || unc.is_some_and(|body| unc_parts(body).is_none()) {
         return None;

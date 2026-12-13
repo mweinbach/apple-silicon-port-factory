@@ -8,6 +8,7 @@
 //! Selecting existing endpoints preserves whole declared records, including
 //! packed attributes and skin indices that cannot be freely interpolated.
 
+mod progressive;
 use super::checked_range;
 use super::image::D3DXERR_INVALIDDATA;
 use super::mesh::{Layout, TYPE_SIZE};
@@ -16,6 +17,7 @@ use super::mesh_object::{unpack, MAX_BUFFER};
 use super::mesh_parts::{device, Geometry};
 use super::{D3DERR_INVALIDCALL, D3DVERTEXELEMENT9 as Element};
 use crate::types::{E_OUTOFMEMORY, HRESULT, S_OK};
+pub use progressive::{D3DXCreatePMeshFromStream, D3DXCreateSPMesh, D3DXGeneratePMesh};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
@@ -429,6 +431,15 @@ impl Incidence {
     }
 }
 
+// A successful contraction can be played in reverse for a progressive mesh.
+#[derive(Clone, Copy)]
+struct Collapse {
+    from: u32,
+    to: u32,
+    error: f32,
+    faces: u32,
+}
+
 // Select independent edge collapses in error order. After touching an
 // endpoint, no other candidate may rely on a fan changed by this collapse
 // until the next round has rebuilt the incidence lists.
@@ -439,6 +450,7 @@ fn reduce(
     weights: Weights,
     target: usize,
     mode: u32,
+    mut history: Option<&mut Vec<Collapse>>,
 ) -> Hr<()> {
     let mut budget = 128usize * 1024 * 1024;
     let mut alive = filled(vertices.len(), false)?;
@@ -481,6 +493,14 @@ fn reduce(
             vertices[to].priority += src.priority;
             nv -= 1;
             deleted += c.removed();
+            if let Some(history) = history.as_mut() {
+                history.push(Collapse {
+                    from: c.from,
+                    to: c.to,
+                    error: c.error.sqrt().min(f32::MAX as f64) as f32,
+                    faces: (mesh.faces.len() - deleted) as u32,
+                });
+            }
             remaining -= cost;
             if remaining == 0 {
                 break;
@@ -565,6 +585,18 @@ fn simplify(
     minimum: u32,
     mode: u32,
 ) -> Hr<()> {
+    simplify_record(mesh, adjacency, weights, priorities, minimum, mode, None)
+}
+
+fn simplify_record(
+    mesh: &mut Geometry,
+    adjacency: &[Triangle],
+    weights: Weights,
+    priorities: &[f32],
+    minimum: u32,
+    mode: u32,
+    history: Option<&mut Vec<Collapse>>,
+) -> Hr<()> {
     let nv = mesh.vertices.len() / mesh.layout.stride;
     let nf = mesh.faces.len();
     if !matches!(mode, VERTEX | FACE) || adjacency.len() != nf || priorities.len() != nv {
@@ -587,7 +619,15 @@ fn simplify(
         return Ok(());
     }
     let target = (minimum as usize).max(if mode == FACE { 1 } else { 3 });
-    reduce(mesh, &mut vertices, &channels, weights, target, mode)
+    reduce(
+        mesh,
+        &mut vertices,
+        &channels,
+        weights,
+        target,
+        mode,
+        history,
+    )
 }
 
 unsafe fn read_array<T: Copy>(src: *const T, n: usize) -> Hr<Vec<T>> {
@@ -664,7 +704,7 @@ mod tests {
 
     const ADJ: [Triangle; 2] = [[BOUNDARY, 1, BOUNDARY], [0, BOUNDARY, BOUNDARY]];
 
-    fn grid(side: u32) -> Geometry {
+    pub(super) fn grid(side: u32) -> Geometry {
         let layout = unsafe { Layout::from_fvf(0x152).unwrap() };
         let mut vertices = vec![];
         let mut faces = vec![];
@@ -700,7 +740,7 @@ mod tests {
             .collect()
     }
 
-    fn neighbors(g: &Geometry) -> Vec<Triangle> {
+    pub(super) fn neighbors(g: &Geometry) -> Vec<Triangle> {
         by_index(g.vertices.len() / g.layout.stride, &g.faces)
             .unwrap()
             .chunks_exact(3)

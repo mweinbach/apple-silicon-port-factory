@@ -20,7 +20,7 @@ pub(super) const RELATIONS: i32 = LESS | LESS_EQUAL | EQUAL | GREATER_EQUAL | GR
 pub(super) const VERSION: i32 = MAJOR | MINOR | UPDATE;
 pub(super) const VALIDATION: i32 = LANGUAGE | PRODUCT | PLATFORM | VERSION | RELATIONS | UPGRADE;
 
-pub(super) fn version(value: &str) -> Option<[u16; 3]> {
+pub(in crate::misc::msi) fn version(value: &str) -> Option<[u16; 3]> {
     let mut parts = [0; 3];
     for (i, s) in value.split('.').enumerate() {
         if i > 3 || s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {

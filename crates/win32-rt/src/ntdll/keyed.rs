@@ -313,7 +313,7 @@ unsafe fn connect(
     let Some(access) = normalize(access) else {
         return STATUS_NOT_SUPPORTED;
     };
-    match Attributes::parse(attrs).and_then(|attrs| acquire(attrs, access, create)) {
+    match Attributes::parse_for(attrs, create).and_then(|attrs| acquire(attrs, access, create)) {
         Ok((h, status)) => {
             if memory::write_guest_io_bytes(output.cast(), &(h as usize).to_le_bytes()).is_err() {
                 handles::close(h);

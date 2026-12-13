@@ -25,6 +25,57 @@ const INVALID_BUFFER: i32 = 1784;
 const ALLOC: usize = 120; // MIDL_STUB_MESSAGE.pfnAllocate/pfnFree, Win64
 type ClientPair = [usize; 2];
 
+const MEMORY_LIST: usize = 312;
+
+#[derive(Clone, Copy)]
+struct StubScope {
+    message: usize,
+    callbacks: ClientPair,
+    list: usize,
+}
+
+fn rpc_default_pair() -> ClientPair {
+    [
+        super::NdrRpcSsDefaultAllocate as *const () as usize,
+        super::NdrRpcSsDefaultFree as *const () as usize,
+    ]
+}
+
+pub(super) unsafe fn enable_stub(message: usize) -> Result<(), i32> {
+    stub::access(message, MEMORY_LIST + 8, true)?;
+    let callbacks = [
+        super::builtin_thunk("rpcrt4.dll", "RpcSsAllocate").ok_or(super::CANNOT_SUPPORT)?,
+        super::builtin_thunk("rpcrt4.dll", "RpcSsFree").ok_or(super::CANNOT_SUPPORT)?,
+    ];
+    install_scope(message, callbacks)
+}
+
+// The exported entry point supplies the actual PE thunks. Keeping the
+// ownership operation independent of the loader also allows native tests
+// to use the same callbacks directly on a native-only descriptor.
+unsafe fn install_scope(message: usize, callbacks: ClientPair) -> Result<(), i32> {
+    stub::access(message, MEMORY_LIST + 8, true)?;
+    let scope = StubScope {
+        message,
+        callbacks: super::ndr::read(message, ALLOC)?,
+        list: super::ndr::read(message, MEMORY_LIST)?,
+    };
+    environments::push_stub(scope)?;
+    stub::set(message, ALLOC, callbacks);
+    stub::set(message, MEMORY_LIST, 0usize);
+    Ok(())
+}
+
+pub(super) unsafe fn disable_stub(message: usize) -> Result<(), i32> {
+    stub::access(message, MEMORY_LIST + 8, true)?;
+    let scope = environments::pop_stub(message)?;
+    // All arena blocks, including the stub's temporary MEML chain, ended
+    // together. Restore the outer chain before subsequent allocations.
+    stub::set(message, ALLOC, scope.callbacks);
+    stub::set(message, MEMORY_LIST, scope.list);
+    Ok(())
+}
+
 fn default_pair() -> ClientPair {
     [malloc as *const () as usize, crt_free as *const () as usize]
 }
@@ -67,8 +118,13 @@ impl Client {
     }
 }
 
-fn builtins() -> [(&'static str, [&'static str; 2], ClientPair); 4] {
+fn builtins() -> [(&'static str, [&'static str; 2], ClientPair); 5] {
     [
+        (
+            "rpcrt4.dll",
+            ["NdrRpcSsDefaultAllocate", "NdrRpcSsDefaultFree"],
+            rpc_default_pair(),
+        ),
         ("rpcrt4.dll", ["NdrOleAllocate", "NdrOleFree"], ole_pair()),
         ("rpcrt4.dll", ["RpcSsAllocate", "RpcSsFree"], managed_pair()),
         (
@@ -274,6 +330,8 @@ pub(super) unsafe fn alloc_callback(target: usize, size: usize) -> Result<usize,
         Ok(allocate(size)? as usize)
     } else if target == ole_pair()[0] {
         Ok(NdrOleAllocate(size) as usize)
+    } else if target == rpc_default_pair()[0] {
+        Ok(super::NdrRpcSsDefaultAllocate(size) as usize)
     } else if target == default_pair()[0] {
         Ok(malloc(size) as usize)
     } else if guest_callback(target) {
@@ -290,7 +348,10 @@ pub(super) unsafe fn check_block(target: usize, block: usize, minimum: usize) ->
     let target = active_callback(target, 1)?;
     if target == managed_pair()[1] {
         environments::check_or_mark(block, minimum, false).map_err(|_| INVALID_BUFFER)
-    } else if target == ole_pair()[1] || target == default_pair()[1] {
+    } else if target == ole_pair()[1]
+        || target == default_pair()[1]
+        || target == rpc_default_pair()[1]
+    {
         let size = crate::heap::size_in(
             crate::heap::process_heap(),
             crate::heap::HEAP_NO_SERIALIZE,
@@ -312,12 +373,14 @@ pub(super) unsafe fn free_callback(target: usize, memory: usize) -> Result<(), i
     if target == managed_pair()[1] {
         return free(node);
     }
-    if target == ole_pair()[1] || target == default_pair()[1] {
+    if target == ole_pair()[1] || target == default_pair()[1] || target == rpc_default_pair()[1] {
         if !node.is_null() {
             check_block(target, memory, 0).map_err(|_| BAD_STUB_DATA)?;
         }
         if target == ole_pair()[1] {
             NdrOleFree(node);
+        } else if target == rpc_default_pair()[1] {
+            super::NdrRpcSsDefaultFree(node);
         } else {
             crt_free(node);
         }

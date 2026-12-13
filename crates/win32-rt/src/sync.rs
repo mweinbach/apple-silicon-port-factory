@@ -751,7 +751,9 @@ pub unsafe extern "win64" fn UninitializeCriticalSection(cs: *mut CriticalSectio
 pub unsafe extern "win64" fn DeleteCriticalSection(cs: *mut CriticalSection) {
     if !cs.is_null() {
         crate::wait_trace::bump_addr_gen(crate::wait_trace::WaitObjKind::CriticalSection, cs as usize);
-        // No debug block or semaphore is allocated by this implementation.
+        // Only MakeCriticalSectionGlobal owns a semaphore. Never close
+        // an arbitrary guest value copied into the LockSemaphore field.
+        crate::kernel32::legacy::release_global_semaphore(cs as usize);
         // Preserve SpinCount on teardown, as RtlDeleteCriticalSection does.
         let base = cs.cast::<u8>();
         base.cast::<usize>().write_unaligned(0);

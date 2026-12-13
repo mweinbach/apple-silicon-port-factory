@@ -30,8 +30,7 @@ macro_rules! crtdll_bridge_ptr {
     }};
 }
 
-// Wine 12.0-rc2 dlls/msvcr120/msvcr120.spec, including its local locale
-// and allocation aliases. These are the same Win64 ABI as the named targets.
+// Wine 12.0-rc2 dlls/msvcr120/msvcr120.spec local locale aliases.
 // @exports __free_locale
 pub(crate) use crate::ucrt::locale::_free_locale as __free_locale;
 // @exports __create_locale __get_current_locale
@@ -39,16 +38,35 @@ pub(crate) use crate::ucrt::locale::legacy_layout::msvcr120::{
     _create_locale as __create_locale, _get_current_locale as __get_current_locale,
 };
 
-// @exports _malloc_crt _calloc_crt _realloc_crt
-pub(crate) use crate::ucrt::heap::{
-    malloc as _malloc_crt, calloc as _calloc_crt, realloc as _realloc_crt,
-};
-
-
 // @exports _get_output_format _set_output_format _heapadd _swprintf _vswprintf
 pub(crate) use crate::msvcrt::compat::msvcr120_set_output_format as _set_output_format;
 pub(crate) use crate::msvcrt::{_get_output_format, _heapadd};
 pub(crate) use crate::msvcrt::print::{swprintf as _swprintf, vswprintf as _vswprintf};
+
+// @exports _resetstkoflw
+pub(crate) use crate::ucrt::runtime::_resetstkoflw;
+// @exports _abnormal_termination
+pub(crate) use crate::misc::vcruntime140::abnormal_termination as _abnormal_termination;
+
+// VC8 through VC12 return NULL when no CRT debug reporting callback is
+// available (Wine 12.0-rc2 dlls/msvcrt/misc.c, Copyright 2000 Jon Griffiths).
+// The release CRT never dereferences either caller-owned argument.
+pub unsafe extern "win64" fn _CRT_RTC_INIT(
+    first: *mut std::ffi::c_void,
+    second: *mut std::ffi::c_void,
+    a: i32,
+    b: i32,
+    c: i32,
+) -> *mut std::ffi::c_void {
+    log::trace!("CRT RTC initialization ({first:p}, {second:p}, {a}, {b}, {c}) without debug reporting");
+    ptr::null_mut()
+}
+
+// @exports _CRT_RTC_INITW
+pub(crate) use self::_CRT_RTC_INIT as _CRT_RTC_INITW;
+
+// @exports __NLG_Dispatch2 __NLG_Return2
+pub(crate) use crate::misc::vcruntime140::{__NLG_Dispatch2, __NLG_Return2};
 
 // @exports _get_purecall_handler _get_unexpected _setjmpex
 pub(crate) use crate::misc::vcruntime140::{
@@ -417,8 +435,6 @@ pub(crate) use crate::kernel32::file::{
 
 // @exports _freea
 pub(crate) use crate::msvcrt::alloc::_freea;
-// @exports _recalloc_crt
-pub(crate) use crate::ucrt::heap::_recalloc as _recalloc_crt;
 // @exports _GetImageBase _GetThrowImageBase _SetImageBase _SetThrowImageBase __GetPlatformExceptionInfo
 // @exports __FrameUnwindFilter
 pub(crate) use crate::misc::vcruntime140::{
@@ -469,6 +485,57 @@ pub(crate) use crate::ucrt::env::vc_stats::{
 };
 
 pub static EXTRA_EXPORTS: &[Export] = &[
+    Export { name: "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ", ptr: Ptr(super::concrt140::manager::vc12 as *const ()) },
+    Export { name: "?_Destroy@_CancellationTokenState@details@Concurrency@@EEAAXXZ", ptr: Ptr(super::concrt140::cancellation::destroy as *const ()) },
+    Export { name: "?_CleanupToken@_StructuredTaskCollection@details@Concurrency@@AEAAXXZ", ptr: shared_concrt("?_CleanupToken@_StructuredTaskCollection@details@Concurrency@@AEAAXXZ") },
+    Export { name: "?_ConcRT_CoreAssert@details@Concurrency@@YAXPEBD0H@Z", ptr: Ptr(super::concrt140::diagnostic::core_assert::<120> as *const ()) },
+    Export { name: "?_ConcRT_Assert@details@Concurrency@@YAXPEBD0H@Z", ptr: Ptr(super::concrt140::diagnostic::assertion::<120> as *const ()) },
+    Export { name: "?_ConcRT_DumpMessage@details@Concurrency@@YAXPEB_WZZ", ptr: Ptr(super::concrt140::diagnostic::dump_message as *const ()) },
+    Export { name: "?_ConcRT_Trace@details@Concurrency@@YAXHPEB_WZZ", ptr: shared_concrt("?_ConcRT_Trace@details@Concurrency@@YAXHPEB_WZZ") },
+    Export { name: "??0_Interruption_exception@details@Concurrency@@QEAA@PEBD@Z", ptr: Ptr(crate::msvcrt::cxx::interruption_ctor as *const ()) },
+    Export { name: "??0_Interruption_exception@details@Concurrency@@QEAA@XZ", ptr: Ptr(crate::msvcrt::cxx::interruption_default as *const ()) },
+    Export { name: "?_SetUnobservedExceptionHandler@details@Concurrency@@YAXP6AXXZ@Z", ptr: Ptr(crate::msvcrt::handlers::set_unobserved::<1> as *const ()) },
+    Export { name: "?_ReportUnobservedException@details@Concurrency@@YAXXZ", ptr: Ptr(crate::msvcrt::handlers::report_unobserved::<1> as *const ()) },
+    Export { name: "?DisableTracing@Concurrency@@YAJXZ", ptr: shared_concrt("?DisableTracing@Concurrency@@YAJXZ") },
+    Export { name: "?EnableTracing@Concurrency@@YAJXZ", ptr: shared_concrt("?EnableTracing@Concurrency@@YAJXZ") },
+    Export { name: "?_Current_node@location@Concurrency@@SA?AV12@XZ", ptr: shared_concrt("?_Current_node@location@Concurrency@@SA?AV12@XZ") },
+    Export { name: "?_GetConcRTTraceInfo@Concurrency@@YAPEBU_CONCRT_TRACE_INFO@details@1@XZ", ptr: shared_concrt("?_GetConcRTTraceInfo@Concurrency@@YAPEBU_CONCRT_TRACE_INFO@details@1@XZ") },
+    Export { name: "?_Oversubscribe@_Context@details@Concurrency@@SAX_N@Z", ptr: shared_concrt("?_Oversubscribe@_Context@details@Concurrency@@SAX_N@Z") },
+    Export { name: "?current@location@Concurrency@@SA?AV12@XZ", ptr: shared_concrt("?current@location@Concurrency@@SA?AV12@XZ") },
+    Export { name: "?set_task_execution_resources@Concurrency@@YAXGPEAU_GROUP_AFFINITY@@@Z", ptr: shared_concrt("?set_task_execution_resources@Concurrency@@YAXGPEAU_GROUP_AFFINITY@@@Z") },
+    Export { name: "?set_task_execution_resources@Concurrency@@YAX_K@Z", ptr: shared_concrt("?set_task_execution_resources@Concurrency@@YAX_K@Z") },
+    Export { name: "?from_numa_node@location@Concurrency@@SA?AV12@G@Z", ptr: Ptr(super::concrt140::legacy_from_numa_node as *const ()) },
+    Export { name: "??0_TaskCollection@details@Concurrency@@QEAA@PEAV_CancellationTokenState@12@@Z", ptr: shared_concrt("??0_TaskCollection@details@Concurrency@@QEAA@PEAV_CancellationTokenState@12@@Z") },
+    Export { name: "??0_TaskCollection@details@Concurrency@@QEAA@XZ", ptr: shared_concrt("??0_TaskCollection@details@Concurrency@@QEAA@XZ") },
+    Export { name: "??1_TaskCollection@details@Concurrency@@QEAA@XZ", ptr: shared_concrt("??1_TaskCollection@details@Concurrency@@QEAA@XZ") },
+    Export { name: "?_Cancel@_TaskCollection@details@Concurrency@@QEAAXXZ", ptr: shared_concrt("?_Cancel@_TaskCollection@details@Concurrency@@QEAAXXZ") },
+    Export { name: "?_Destroy@_AsyncTaskCollection@details@Concurrency@@EEAAXXZ", ptr: shared_concrt("?_Destroy@_AsyncTaskCollection@details@Concurrency@@EEAAXXZ") },
+    Export { name: "?_IsCanceling@_TaskCollection@details@Concurrency@@QEAA_NXZ", ptr: shared_concrt("?_IsCanceling@_TaskCollection@details@Concurrency@@QEAA_NXZ") },
+    Export { name: "?_NewCollection@_AsyncTaskCollection@details@Concurrency@@SAPEAV123@PEAV_CancellationTokenState@23@@Z", ptr: shared_concrt("?_NewCollection@_AsyncTaskCollection@details@Concurrency@@SAPEAV123@PEAV_CancellationTokenState@23@@Z") },
+    Export { name: "?_RunAndWait@_TaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z", ptr: shared_concrt("?_RunAndWait@_TaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z") },
+    Export { name: "?_Schedule@_TaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z", ptr: shared_concrt("?_Schedule@_TaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z") },
+    Export { name: "?_Schedule@_TaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@PEAVlocation@3@@Z", ptr: shared_concrt("?_Schedule@_TaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@PEAVlocation@3@@Z") },
+    Export { name: "?_ValidateRead@@YAHPEBXI@Z", ptr: Ptr(crate::msvcrt::handlers::validate_read as *const ()) },
+    Export { name: "?_ValidateWrite@@YAHPEAXI@Z", ptr: Ptr(crate::msvcrt::handlers::validate_write as *const ()) },
+    Export { name: "?_ValidateExecute@@YAHP6A_JXZ@Z", ptr: Ptr(crate::msvcrt::handlers::validate_execute as *const ()) },
+    Export { name: "?_inconsistency@@YAXXZ", ptr: Ptr(crate::ucrt::runtime::terminate as *const ()) },
+    Export { name: "?_set_new_handler@@YAP6AH_K@ZH@Z", ptr: Ptr(crate::msvcrt::handlers::reset_new as *const ()) },
+    Export { name: "?_set_se_translator@@YAP6AXIPEAU_EXCEPTION_POINTERS@@@ZH@Z", ptr: Ptr(crate::msvcrt::handlers::reset_translator as *const ()) },
+    Export { name: "?set_terminate@@YAP6AXXZH@Z", ptr: Ptr(crate::msvcrt::handlers::reset_terminate as *const ()) },
+    Export { name: "?set_unexpected@@YAP6AXXZH@Z", ptr: Ptr(crate::msvcrt::handlers::reset_unexpected as *const ()) },
+    Export { name: "__unDNameHelper", ptr: Ptr(crate::ucrt::undname::legacy_helper as *const ()) },
+    Export { name: "_heapused", ptr: Ptr(crate::msvcrt::alloc::heapused as *const ()) },
+    Export { name: "_freea_s", ptr: Ptr(crate::msvcrt::alloc::_freea as *const ()) },
+    Export { name: "_malloc_crt", ptr: Ptr(crate::msvcrt::alloc::malloc_crt::<4> as *const ()) },
+    Export { name: "_calloc_crt", ptr: Ptr(crate::msvcrt::alloc::calloc_crt::<4> as *const ()) },
+    Export { name: "_realloc_crt", ptr: Ptr(crate::msvcrt::alloc::realloc_crt::<4> as *const ()) },
+    Export { name: "_recalloc_crt", ptr: Ptr(crate::msvcrt::alloc::recalloc_crt::<4> as *const ()) },
+    Export { name: "_set_malloc_crt_max_wait", ptr: Ptr(crate::msvcrt::alloc::set_max_wait::<4> as *const ()) },
+    Export { name: "_getptd", ptr: Ptr(crate::msvcrt::ptd::get::<120> as *const ()) },
+    Export { name: "__get_flsindex", ptr: Ptr(crate::msvcrt::ptd::index::<120> as *const ()) },
+    Export { name: "__get_tlsindex", ptr: Ptr(crate::msvcrt::ptd::index::<120> as *const ()) },
+    Export { name: "_initptd", ptr: Ptr(crate::msvcrt::ptd::init::<120> as *const ()) },
+    Export { name: "_freefls", ptr: Ptr(crate::msvcrt::ptd::free::<120> as *const ()) },
     Export { name: "$I10_OUTPUT", ptr: Ptr(crate::msvcrt::decimal::i10_output as *const ()) },
     Export { name: "?swprintf@@YAHPAGIPBGZZ", ptr: Ptr(crate::msvcrt::print::m120_swprintf_u32 as *const ()) },
     Export { name: "?swprintf@@YAHPA_WIPB_WZZ", ptr: Ptr(crate::msvcrt::print::m120_swprintf_u32 as *const ()) },

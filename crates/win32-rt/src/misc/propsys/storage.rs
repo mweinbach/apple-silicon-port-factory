@@ -561,4 +561,151 @@ mod tests {
             assert_eq!(com_call_release(persist), 0);
         }
     }
+
+    #[test]
+    fn ordinals_409_and_410_keep_ordinal_only_visibility_and_decode_storage() {
+        let dll = crate::find_builtin("propsys.dll").expect("propsys.dll registered");
+        assert!(dll.is_ordinal_only("#409"));
+        assert!(dll.is_ordinal_only("#410"));
+        assert!(!dll.is_ordinal_only("PSGetNamedPropertyFromPropertyStorage"));
+        assert!(!dll.is_ordinal_only("PSGetPropertyFromPropertyStorage"));
+        assert_eq!(crate::lookup("propsys.dll", "#409"), None);
+        assert_eq!(crate::lookup("propsys.dll", "#410"), None);
+
+        let named_ptr = PSGetNamedPropertyFromPropertyStorage as *const ();
+        let key_ptr = PSGetPropertyFromPropertyStorage as *const ();
+        assert_eq!(
+            crate::lookup("propsys.dll", "PSGetNamedPropertyFromPropertyStorage"),
+            Some(named_ptr)
+        );
+        assert_eq!(
+            crate::lookup("propsys.dll", "PSGetPropertyFromPropertyStorage"),
+            Some(key_ptr)
+        );
+        let ord409 = crate::lookup_ordinal("propsys.dll", 409).expect("propsys #409");
+        let ord410 = crate::lookup_ordinal("propsys.dll", 410).expect("propsys #410");
+        assert_eq!(ord409, named_ptr);
+        assert_eq!(ord410, key_ptr);
+        assert!(!crate::is_wine_stub(ord409));
+        assert!(!crate::is_wine_stub(ord410));
+
+        // Uncorroborated anonymous slots stay unclaimed in propsys::ORDINALS.
+        for slot in [
+            400u16, 402, 403, 404, 405, 406, 407, 408, 411, 412, 413, 414, 415, 416, 417, 418,
+            420, 421, 422,
+        ] {
+            assert!(!ORDINALS.iter().any(|&(ord, _)| ord == slot));
+            let stub = crate::lookup_ordinal("propsys.dll", slot).expect("wine stub slot");
+            assert!(crate::is_wine_stub(stub), "slot #{slot} should stay a Wine stub");
+        }
+
+        unsafe {
+            let get_named: unsafe extern "win64" fn(*const u8, u32, LPCWSTR, *mut u8) -> HRESULT =
+                std::mem::transmute(ord409);
+            let get_prop: unsafe extern "win64" fn(*const u8, u32, *const u8, *mut u8) -> HRESULT =
+                std::mem::transmute(ord410);
+
+            let mut persist = null_mut::<c_void>();
+            let mut store = null_mut::<c_void>();
+            let mut named = null_mut::<c_void>();
+            assert_eq!(
+                PSCreateMemoryPropertyStore(IID_PERSIST.to_bytes().as_ptr(), &mut persist),
+                S_OK
+            );
+            assert_eq!(com_call_qi(persist, &IID_IPropertyStore, &mut store), S_OK);
+            assert_eq!(
+                com_call_qi(persist, &IID_INamedPropertyStore, &mut named),
+                S_OK
+            );
+
+            let key = PropertyKey {
+                fmtid: FMTID_STORAGE,
+                pid: 5,
+            };
+            let mut pv = [0u8; 24];
+            assert_eq!(
+                InitPropVariantFromString(strings::to_wide_z("Keeper").as_ptr(), pv.as_mut_ptr()),
+                S_OK
+            );
+            let prop_name = strings::to_wide_z("Cafés");
+            assert_eq!(
+                com_call_slot(named, 4, prop_name.as_ptr() as u64, pv.as_ptr() as u64, 0),
+                S_OK
+            );
+            assert_eq!(PropVariantClear(pv.as_mut_ptr()), S_OK);
+
+            pv_set_vt(pv.as_mut_ptr(), VT_UI4);
+            pv.as_mut_ptr().add(8).cast::<u32>().write_unaligned(0x1234_5678);
+            assert_eq!(
+                com_call_slot(
+                    store,
+                    6,
+                    (&raw const key) as u64,
+                    pv.as_ptr() as u64,
+                    0
+                ),
+                S_OK
+            );
+
+            let mut raw_ptr = null_mut::<u8>();
+            let mut raw_len = 0u32;
+            assert_eq!(
+                com_call_slot(
+                    persist,
+                    5,
+                    (&raw mut raw_ptr) as u64,
+                    (&raw mut raw_len) as u64,
+                    0
+                ),
+                S_OK
+            );
+            assert!(!raw_ptr.is_null() && raw_len > 40);
+
+            let mut unaligned = Vec::with_capacity(raw_len as usize + 1);
+            unaligned.push(0xa5);
+            unaligned.extend_from_slice(std::slice::from_raw_parts(raw_ptr, raw_len as usize));
+            CoTaskMemFree(raw_ptr.cast());
+            let pkt = unaligned.as_ptr().add(1);
+
+            let mut odd_key = [0u8; 21];
+            let key_buf = odd_key.as_mut_ptr().add(1);
+            write_pkey(key_buf, key);
+            let mut odd_out = [0u8; 25];
+            let out = odd_out.as_mut_ptr().add(1);
+
+            let upper = strings::to_wide_z("CAFÉS");
+            assert_eq!(get_named(pkt, raw_len, upper.as_ptr(), out), S_OK);
+            assert_eq!(pv_vt(out), VT_LPWSTR);
+            assert_eq!(
+                strings::from_wide(out.add(8).cast::<LPCWSTR>().read_unaligned()),
+                "Keeper"
+            );
+            assert_eq!(PropVariantClear(out), S_OK);
+            assert_eq!(
+                get_named(pkt, raw_len, strings::to_wide_z("Missing").as_ptr(), out),
+                TYPE_E_ELEMENTNOTFOUND
+            );
+            assert_eq!(pv_vt(out), VT_EMPTY);
+            assert_eq!(get_named(std::ptr::null(), raw_len, upper.as_ptr(), out), E_POINTER);
+            assert_eq!(get_named(pkt, raw_len, std::ptr::null(), out), E_POINTER);
+            assert_eq!(get_named(pkt, raw_len, upper.as_ptr(), null_mut()), E_POINTER);
+            assert_eq!(get_named(pkt, raw_len - 1, upper.as_ptr(), out), INVALID_DATA);
+
+            assert_eq!(get_prop(pkt, raw_len, key_buf, out), S_OK);
+            assert_eq!(pv_vt(out), VT_UI4);
+            assert_eq!(out.add(8).cast::<u32>().read_unaligned(), 0x1234_5678);
+            assert_eq!(PropVariantClear(out), S_OK);
+            write_pkey(key_buf, PropertyKey { fmtid: FMTID_STORAGE, pid: 6 });
+            assert_eq!(get_prop(pkt, raw_len, key_buf, out), TYPE_E_ELEMENTNOTFOUND);
+            assert_eq!(pv_vt(out), VT_EMPTY);
+            assert_eq!(get_prop(std::ptr::null(), raw_len, key_buf, out), E_POINTER);
+            assert_eq!(get_prop(pkt, raw_len, std::ptr::null(), out), E_POINTER);
+            assert_eq!(get_prop(pkt, raw_len, key_buf, null_mut()), E_POINTER);
+            assert_eq!(get_prop(pkt, raw_len - 1, key_buf, out), INVALID_DATA);
+
+            com_call_release(named);
+            com_call_release(store);
+            assert_eq!(com_call_release(persist), 0);
+        }
+    }
 }

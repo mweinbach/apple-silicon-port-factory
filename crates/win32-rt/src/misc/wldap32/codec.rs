@@ -5,6 +5,27 @@
 
 use super::*;
 
+// Lengths can grow past the input size when encoding a long filter or an
+// array containing many pointers to the same guest string.
+pub(super) fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), u32> {
+    if out
+        .len()
+        .checked_add(bytes.len())
+        .is_none_or(|n| n > MAX_BER_LEN)
+    {
+        return Err(LDAP_ENCODING_ERROR);
+    }
+    out.try_reserve(bytes.len()).map_err(|_| LDAP_NO_MEMORY)?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+pub(super) fn push_tlv(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) -> Result<(), u32> {
+    out.push(tag);
+    ber_push_len(out, bytes.len());
+    append(out, bytes)
+}
+
 // The runtime's ACP is UTF-8. Validate one terminated input completely before
 // converting it. A wide string may start at an odd address.
 pub(super) unsafe fn read_text<T: Copy>(s: *const T) -> Result<String, u32> {
@@ -110,6 +131,20 @@ pub(super) unsafe fn read_controls<T: Copy>(
         });
     }
     Ok(result)
+}
+
+// A NULL server list inherits session controls. A pointer to an empty list
+// suppresses them. Unknown critical client controls cannot be ignored.
+pub(super) unsafe fn operation_controls<T: Copy>(
+    server: *const *mut LdapControl<T>,
+    client: *const *mut LdapControl<T>,
+) -> Result<Option<Vec<Control>>, u32> {
+    if read_controls(client)?.iter().any(|c| c.critical) {
+        return Err(LDAP_NOT_SUPPORTED);
+    }
+    (!server.is_null())
+        .then(|| read_controls(server))
+        .transpose()
 }
 
 pub(super) unsafe fn alloc_control<T>(item: &Control) -> *mut LdapControl<T> {

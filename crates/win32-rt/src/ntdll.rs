@@ -101,11 +101,11 @@ pub use self::counted_cp::{
 
 #[path = "ntdll/crt_format.rs"]
 mod crt_format;
-// @exports _snprintf _snprintf_s _snwprintf _swprintf _vscprintf _vscwprintf _vsnprintf
+// @exports _snprintf _snprintf_s _snwprintf _snwprintf_s _swprintf _vscprintf _vscwprintf _vsnprintf
 // @exports _vsnprintf_s _vsnwprintf _vsnwprintf_s _vswprintf sprintf sprintf_s sscanf swprintf
 // @exports swprintf_s vsprintf vsprintf_s vswprintf_s
 pub use self::crt_format::{
-    _snprintf, _snprintf_s, _snwprintf, _swprintf, _vscprintf, _vscwprintf, _vsnprintf,
+    _snprintf, _snprintf_s, _snwprintf, _snwprintf_s, _swprintf, _vscprintf, _vscwprintf, _vsnprintf,
     _vsnprintf_s, _vsnwprintf, _vsnwprintf_s, _vswprintf, sprintf, sprintf_s, sscanf, swprintf,
     swprintf_s, vsprintf, vsprintf_s, vswprintf_s,
 };
@@ -115,12 +115,12 @@ mod crt_number;
 // @exports _atoi64 _errno _i64toa _i64toa_s _i64tow _i64tow_s _itoa _itoa_s _itow _itow_s _ltoa
 // @exports _ltoa_s _ltow _ltow_s _ui64toa _ui64toa_s _ui64tow _ui64tow_s _ultoa _ultoa_s _ultow
 // @exports _ultow_s _wcstoi64 _wcstoui64 _wtoi _wtoi64 _wtol abs atan atan2 atoi atol ceil cos fabs
-// @exports floor labs log pow sin sqrt strtol strtoul tan wcstol
+// @exports floor labs log pow sin sqrt strtol strtoul tan wcstol wcstoul
 pub use self::crt_number::{
     _atoi64, _errno, _i64toa, _i64toa_s, _i64tow, _i64tow_s, _itoa, _itoa_s, _itow, _itow_s, _ltoa,
     _ltoa_s, _ltow, _ltow_s, _ui64toa, _ui64toa_s, _ui64tow, _ui64tow_s, _ultoa, _ultoa_s, _ultow,
     _ultow_s, _wcstoi64, _wcstoui64, _wtoi, _wtoi64, _wtol, abs, atan, atan2, atoi, atol, ceil, cos,
-    fabs, floor, labs, log, pow, sin, sqrt, strtol, strtoul, tan, wcstol,
+    fabs, floor, labs, log, pow, sin, sqrt, strtol, strtoul, tan, wcstol, wcstoul,
 };
 
 #[path = "ntdll/crt_text.rs"]
@@ -133,7 +133,7 @@ mod crt_text;
 // @exports strcat_s strchr strcmp strcpy strcpy_s strcspn strlen strncat strncat_s strncmp strncpy
 // @exports strncpy_s strnlen strpbrk strrchr strspn strstr strtok_s tolower toupper towlower
 // @exports towupper wcscat wcscat_s wcschr wcscmp wcscpy wcscpy_s wcscspn wcslen wcsncat_s wcsncmp
-// @exports wcsncpy wcsncpy_s wcsnlen wcspbrk wcsrchr wcsspn wcsstr wcstok wcstok_s wcstombs
+// @exports wcsncpy wcsncpy_s wcsnlen wcspbrk wcsrchr wcsspn wcsstr wcstok wcstok_s wcstombs mbstowcs
 pub use self::crt_text::{
     __isascii, __iscsym, __iscsymf, __toascii, _memccpy, _memicmp, _strcmpi, _stricmp, _strlwr,
     _strlwr_s, _strnicmp, _strupr, _strupr_s, _tolower, _toupper, _wcsicmp, _wcslwr, _wcslwr_s,
@@ -144,7 +144,7 @@ pub use self::crt_text::{
     strncpy, strncpy_s, strnlen, strpbrk, strrchr, strspn, strstr, strtok_s, tolower, toupper,
     towlower, towupper, wcscat, wcscat_s, wcschr, wcscmp, wcscpy, wcscpy_s, wcscspn, wcslen,
     wcsncat_s, wcsncmp, wcsncpy, wcsncpy_s, wcsnlen, wcspbrk, wcsrchr, wcsspn, wcsstr, wcstok,
-    wcstok_s, wcstombs,
+    wcstok_s, wcstombs, mbstowcs,
 };
 
 #[path = "ntdll/crt_util.rs"]
@@ -167,8 +167,9 @@ pub use self::custom_cp::{
 
 #[path = "ntdll/debug_print.rs"]
 mod debug_print;
-// @exports DbgPrint DbgPrintEx vDbgPrintEx vDbgPrintExWithPrefix
+// @exports NtSetDebugFilterState DbgPrint DbgPrintEx vDbgPrintEx vDbgPrintExWithPrefix
 pub use self::debug_print::{
+    NtSetDebugFilterState,
     DbgPrint, DbgPrintEx, vDbgPrintEx, vDbgPrintExWithPrefix,
 };
 
@@ -198,18 +199,18 @@ pub use self::descriptor::{
 
 #[path = "ntdll/digests.rs"]
 mod digests;
-// @exports A_SHAFinal A_SHAInit A_SHAUpdate MD4Final MD4Init MD4Update
+// @exports A_SHAFinal A_SHAInit A_SHAUpdate MD4Final MD4Init MD4Update MD5Final MD5Init MD5Update
 pub use self::digests::{
-    A_SHAFinal, A_SHAInit, A_SHAUpdate, MD4Final, MD4Init, MD4Update,
+    A_SHAFinal, A_SHAInit, A_SHAUpdate, MD4Final, MD4Init, MD4Update, MD5Final, MD5Init, MD5Update,
 };
 
 #[path = "ntdll/environment.rs"]
 mod environment;
 // @exports RtlCreateEnvironment RtlDestroyEnvironment RtlQueryEnvironmentVariable RtlQueryEnvironmentVariable_U
-// @exports RtlSetEnvironmentVariable RtlExpandEnvironmentStrings RtlExpandEnvironmentStrings_U
+// @exports RtlSetCurrentEnvironment RtlSetEnvironmentVariable RtlExpandEnvironmentStrings RtlExpandEnvironmentStrings_U
 pub use self::environment::{
     RtlCreateEnvironment, RtlDestroyEnvironment, RtlExpandEnvironmentStrings, RtlExpandEnvironmentStrings_U,
-    RtlQueryEnvironmentVariable, RtlQueryEnvironmentVariable_U, RtlSetEnvironmentVariable,
+    RtlQueryEnvironmentVariable, RtlQueryEnvironmentVariable_U, RtlSetCurrentEnvironment, RtlSetEnvironmentVariable,
 };
 
 #[path = "ntdll/format_message.rs"]
@@ -252,6 +253,55 @@ pub use self::images::{
     RtlImageRvaToVa,
 };
 
+#[path = "ntdll/io_files.rs"]
+mod io_files;
+// @exports NtDeleteFile NtLockFile NtQueryEaFile NtSetEaFile NtSetVolumeInformationFile
+// @exports NtUnlockFile
+pub use self::io_files::{
+    NtDeleteFile, NtLockFile, NtQueryEaFile, NtSetEaFile, NtSetVolumeInformationFile, NtUnlockFile,
+};
+
+#[path = "ntdll/io_cancel.rs"]
+mod io_cancel;
+// @exports NtCancelIoFile NtCancelIoFileEx NtCancelSynchronousIoFile
+// @exports NtNotifyChangeDirectoryFile
+pub use self::io_cancel::{
+    NtCancelIoFile, NtCancelIoFileEx, NtCancelSynchronousIoFile, NtNotifyChangeDirectoryFile,
+};
+
+#[path = "ntdll/io_pipe.rs"]
+mod io_pipe;
+// @exports NtCreateMailslotFile NtCreateNamedPipeFile NtFsControlFile
+pub use self::io_pipe::{
+    NtCreateMailslotFile, NtCreateNamedPipeFile, NtFsControlFile,
+};
+
+#[path = "ntdll/user_process.rs"]
+pub(crate) mod user_process;
+// @exports NtCreateUserProcess NtGetNextProcess NtResumeProcess NtSuspendProcess
+// @exports RtlCreateUserProcess
+pub use self::user_process::{
+    NtCreateUserProcess, NtGetNextProcess, NtResumeProcess, NtSuspendProcess, RtlCreateUserProcess,
+};
+
+#[path = "ntdll/extra_local.rs"]
+mod extra_local;
+// @exports CsrAllocateCaptureBuffer CsrAllocateMessagePointer CsrCaptureMessageBuffer
+// @exports CsrCaptureMessageString CsrCaptureTimeout CsrFreeCaptureBuffer
+// @exports RtlRunDecodeUnicodeString RtlRunEncodeUnicodeString RtlValidateProcessHeaps
+pub use self::extra_local::{
+    CsrAllocateCaptureBuffer, CsrAllocateMessagePointer, CsrCaptureMessageBuffer,
+    CsrCaptureMessageString, CsrCaptureTimeout, CsrFreeCaptureBuffer, RtlRunDecodeUnicodeString,
+    RtlRunEncodeUnicodeString, RtlValidateProcessHeaps,
+};
+
+#[path = "ntdll/user_thread.rs"]
+mod user_thread;
+// @exports NtCreateThread RtlCreateUserStack RtlCreateUserThread RtlFreeUserStack
+pub use self::user_thread::{
+    NtCreateThread, RtlCreateUserStack, RtlCreateUserThread, RtlFreeUserStack,
+};
+
 #[path = "ntdll/integer.rs"]
 mod integer;
 // @exports RtlCharToInteger RtlUnicodeStringToInteger RtlIntegerToChar RtlLargeIntegerToChar
@@ -263,9 +313,11 @@ pub use self::integer::{
 
 #[path = "ntdll/jobs.rs"]
 mod jobs;
-// @exports NtIsProcessInJob NtQueryInformationJobObject
+// @exports NtCreateJobObject NtOpenJobObject NtTerminateJobObject NtAssignProcessToJobObject
+// @exports NtSetInformationJobObject NtIsProcessInJob NtQueryInformationJobObject
 pub use self::jobs::{
-    NtIsProcessInJob, NtQueryInformationJobObject,
+    NtCreateJobObject, NtOpenJobObject, NtTerminateJobObject, NtAssignProcessToJobObject,
+    NtSetInformationJobObject, NtIsProcessInJob, NtQueryInformationJobObject,
 };
 
 #[path = "ntdll/keyed.rs"]
@@ -299,8 +351,10 @@ pub use self::loader_path::{
 
 #[path = "ntdll/module_snapshot.rs"]
 mod module_snapshot;
+// @exports RtlQueryProcessHeapInformation
 // @exports RtlCreateQueryDebugBuffer RtlDestroyQueryDebugBuffer RtlQueryProcessDebugInformation
 pub use self::module_snapshot::{
+    RtlQueryProcessHeapInformation,
     RtlCreateQueryDebugBuffer, RtlDestroyQueryDebugBuffer, RtlQueryProcessDebugInformation,
 };
 
@@ -366,7 +420,8 @@ pub use self::resource::{
 #[path = "ntdll/resource_directory.rs"]
 mod resource_directory;
 pub(crate) use self::resource_directory::{ResourceImage, ResourceKey};
-// @exports LdrEnumResources LdrFindResourceDirectory_U
+// @exports LdrAccessResource LdrEnumResources LdrFindResourceDirectory_U LdrFindResource_U RtlFindMessage
+pub use self::resource_directory::{LdrAccessResource, LdrFindResource_U, RtlFindMessage};
 pub use self::resource_directory::{LdrEnumResources, LdrFindResourceDirectory_U};
 
 #[path = "ntdll/rtl_acl.rs"]
@@ -386,10 +441,12 @@ pub use self::rtl_acl::{
 
 #[path = "ntdll/rtl_heap.rs"]
 mod rtl_heap;
+// @exports RtlCompactHeap
 // @exports RtlCreateHeap RtlDestroyHeap RtlEnumProcessHeaps RtlGetUserInfoHeap RtlLockHeap
 // @exports RtlQueryHeapInformation RtlSetHeapInformation RtlSetUserFlagsHeap RtlSetUserValueHeap
 // @exports RtlUnlockHeap RtlValidateHeap RtlWalkHeap
 pub use self::rtl_heap::{
+    RtlCompactHeap,
     RtlCreateHeap, RtlDestroyHeap, RtlEnumProcessHeaps, RtlGetUserInfoHeap, RtlLockHeap,
     RtlQueryHeapInformation, RtlSetHeapInformation, RtlSetUserFlagsHeap, RtlSetUserValueHeap,
     RtlUnlockHeap, RtlValidateHeap, RtlWalkHeap,
@@ -431,12 +488,14 @@ pub use self::rtl_locale::{
 
 #[path = "ntdll/rtl_path.rs"]
 mod rtl_path;
+// @exports RtlDosPathNameToNtPathName_U_WithStatus RtlReleaseRelativeName
 // @exports RtlDetermineDosPathNameType_U RtlDoesFileExists_U RtlDosPathNameToNtPathName_U
 // @exports RtlDosPathNameToRelativeNtPathName_U RtlDosPathNameToRelativeNtPathName_U_WithStatus
 // @exports RtlDosSearchPath_U RtlGetCurrentDirectory_U RtlGetFullPathName_U RtlGetFullPathName_UEx
 // @exports RtlGetLongestNtPathLength RtlIsDosDeviceName_U RtlIsNameLegalDOS8Dot3
 // @exports RtlSetCurrentDirectory_U
 pub use self::rtl_path::{
+    RtlDosPathNameToNtPathName_U_WithStatus, RtlReleaseRelativeName,
     RtlDetermineDosPathNameType_U, RtlDoesFileExists_U, RtlDosPathNameToNtPathName_U,
     RtlDosPathNameToRelativeNtPathName_U, RtlDosPathNameToRelativeNtPathName_U_WithStatus,
     RtlDosSearchPath_U, RtlGetCurrentDirectory_U, RtlGetFullPathName_U, RtlGetFullPathName_UEx,
@@ -477,7 +536,9 @@ mod rtl_strings;
 // @exports RtlCompareUnicodeStrings RtlCompareUnicodeString RtlEqualUnicodeString RtlPrefixUnicodeString
 // @exports RtlUpcaseUnicodeChar RtlDowncaseUnicodeChar RtlUpcaseUnicodeString RtlDowncaseUnicodeString
 // @exports RtlHashUnicodeString RtlGUIDFromString RtlStringFromGUID
+// @exports RtlAppendUnicodeToString RtlCopyUnicodeString RtlFindCharInUnicodeString
 pub use self::rtl_strings::{
+    RtlAppendUnicodeToString, RtlCopyUnicodeString, RtlFindCharInUnicodeString,
     RtlAppendAsciizToString, RtlAppendStringToString, RtlAppendUnicodeStringToString, RtlCompareString,
     RtlCompareUnicodeString, RtlCompareUnicodeStrings, RtlCopyString, RtlCreateUnicodeString,
     RtlCreateUnicodeStringFromAsciiz, RtlDowncaseUnicodeChar, RtlDowncaseUnicodeString,
@@ -530,12 +591,13 @@ mod rtl_time;
 // @exports NtGetTickCount RtlQueryUnbiasedInterruptTime RtlTimeFieldsToTime RtlTimeToTimeFields
 // @exports RtlTimeToElapsedTimeFields RtlTimeToSecondsSince1970 RtlTimeToSecondsSince1980
 // @exports RtlSecondsSince1970ToTime RtlSecondsSince1980ToTime RtlGetSystemTimePrecise
+// @exports RtlSetTimeZoneInformation
 // @exports RtlSystemTimeToLocalTime RtlLocalTimeToSystemTime RtlQueryTimeZoneInformation
 // @exports RtlQueryDynamicTimeZoneInformation RtlCutoverTimeToSystemTime
 pub use self::rtl_time::{
     RtlCutoverTimeToSystemTime,
     NtGetTickCount, RtlGetSystemTimePrecise, RtlLocalTimeToSystemTime, RtlQueryDynamicTimeZoneInformation,
-    RtlQueryTimeZoneInformation, RtlQueryUnbiasedInterruptTime, RtlSecondsSince1970ToTime,
+    RtlSetTimeZoneInformation, RtlQueryTimeZoneInformation, RtlQueryUnbiasedInterruptTime, RtlSecondsSince1970ToTime,
     RtlSecondsSince1980ToTime, RtlSystemTimeToLocalTime, RtlTimeFieldsToTime, RtlTimeToElapsedTimeFields,
     RtlTimeToSecondsSince1970, RtlTimeToSecondsSince1980, RtlTimeToTimeFields, TimeFields,
 };
@@ -592,6 +654,13 @@ mod sid_copy;
 pub use self::sid_copy::{
     RtlCopySidAndAttributesArray, RtlCreateServiceSid, RtlDeriveCapabilitySidsFromName,
 };
+
+/// D3DKMT shares the native object namespace and its validation rules.
+pub(crate) fn kmt_attributes(
+    input: *const std::ffi::c_void,
+) -> Result<(u32, Option<String>), NTSTATUS> {
+    sync_objects::Attributes::parse(input).map(|a| (a.flags, a.name))
+}
 
 #[path = "ntdll/sync_objects.rs"]
 mod sync_objects;
@@ -681,12 +750,277 @@ pub use self::volume::{
     NtQueryVolumeInformationFile,
 };
 
+#[path = "ntdll/raise.rs"]
+mod raise;
+// @exports DbgBreakPoint DbgUserBreakPoint KiRaiseUserExceptionDispatcher NtContinueEx NtTestAlert
+// @exports RtlAssert RtlIsEcCode RtlRaiseException RtlRaiseStatus __chkstk
+pub use self::raise::{
+    DbgBreakPoint, DbgUserBreakPoint, KiRaiseUserExceptionDispatcher, NtContinueEx, NtTestAlert,
+    RtlAssert, RtlIsEcCode, RtlRaiseException, RtlRaiseStatus, __chkstk,
+};
+
+// The x64 jump helpers must preserve the caller's frame. Use the existing
+// capture shims directly, including the frame argument in RDX for _setjmp.
+// @exports __C_specific_handler _local_unwind _setjmp _setjmpex longjmp memcmp memset wcsncat
+pub use crate::misc::vcruntime140::{
+    __C_specific_handler, __intrinsic_setjmp as _setjmp, __intrinsic_setjmpex as _setjmpex,
+    _local_unwind, longjmp, memcmp, memset,
+};
+pub use crate::ucrt::string::wcsncat;
+
+#[path = "ntdll/delay.rs"]
+mod delay;
+// @exports LdrResolveDelayLoadedAPI
+pub use self::delay::{
+    LdrResolveDelayLoadedAPI,
+};
+
+#[path = "ntdll/alpc_attributes.rs"]
+mod alpc_attributes;
+// @exports AlpcGetHeaderSize AlpcGetMessageAttribute AlpcInitializeMessageAttribute
+pub use self::alpc_attributes::{
+    AlpcGetHeaderSize, AlpcGetMessageAttribute, AlpcInitializeMessageAttribute,
+};
+
+#[path = "ntdll/loader_events.rs"]
+mod loader_events;
+pub use self::loader_events::notify_module;
+// @exports LdrFindEntryForAddress LdrRegisterDllNotification LdrUnregisterDllNotification
+// @exports RtlGetUnloadEventTrace RtlGetUnloadEventTraceEx
+pub use self::loader_events::{
+    LdrFindEntryForAddress, LdrRegisterDllNotification, LdrUnregisterDllNotification,
+    RtlGetUnloadEventTrace, RtlGetUnloadEventTraceEx,
+};
+
+#[path = "ntdll/work_list.rs"]
+mod work_list;
+// @exports RtlWow64PopAllCrossProcessWorkFromWorkList RtlWow64PopCrossProcessWorkFromFreeList
+// @exports RtlWow64PushCrossProcessWorkOntoFreeList RtlWow64PushCrossProcessWorkOntoWorkList
+// @exports RtlWow64RequestCrossProcessHeavyFlush
+pub use self::work_list::{
+    RtlWow64PopAllCrossProcessWorkFromWorkList, RtlWow64PopCrossProcessWorkFromFreeList,
+    RtlWow64PushCrossProcessWorkOntoFreeList, RtlWow64PushCrossProcessWorkOntoWorkList,
+    RtlWow64RequestCrossProcessHeavyFlush,
+};
+
+#[path = "ntdll/native_machine.rs"]
+mod native_machine;
+// @exports NtConvertBetweenAuxiliaryCounterAndPerformanceCounter NtResumeThread NtSuspendThread
+// @exports RtlOpenCrossProcessEmulatorWorkConnection RtlWow64EnableFsRedirection
+// @exports RtlWow64EnableFsRedirectionEx RtlWow64GetCurrentCpuArea RtlWow64GetThreadSelectorEntry
+// @exports RtlWow64SetThreadContext RtlWow64SuspendThread
+pub use self::native_machine::{
+    NtConvertBetweenAuxiliaryCounterAndPerformanceCounter, NtResumeThread, NtSuspendThread,
+    RtlOpenCrossProcessEmulatorWorkConnection, RtlWow64EnableFsRedirection,
+    RtlWow64EnableFsRedirectionEx, RtlWow64GetCurrentCpuArea, RtlWow64GetThreadSelectorEntry,
+    RtlWow64SetThreadContext, RtlWow64SuspendThread,
+};
+
+#[path = "ntdll/activation.rs"]
+pub(crate) mod activation;
+// @exports RtlActivateActivationContext RtlActivateActivationContextEx
+// @exports RtlActivateActivationContextUnsafeFast RtlAddRefActivationContext
+// @exports RtlCreateActivationContext RtlDeactivateActivationContext
+// @exports RtlDeactivateActivationContextUnsafeFast RtlFindActivationContextSectionGuid
+// @exports RtlFindActivationContextSectionString RtlFreeActivationContextStack
+// @exports RtlFreeThreadActivationContextStack RtlGetActiveActivationContext
+// @exports RtlIsActivationContextActive RtlQueryActivationContextApplicationSettings
+// @exports RtlQueryInformationActivationContext RtlQueryInformationActiveActivationContext
+// @exports RtlReleaseActivationContext RtlZombifyActivationContext
+pub use self::activation::{
+    RtlActivateActivationContext, RtlActivateActivationContextEx,
+    RtlActivateActivationContextUnsafeFast, RtlAddRefActivationContext, RtlCreateActivationContext,
+    RtlDeactivateActivationContext, RtlDeactivateActivationContextUnsafeFast,
+    RtlFindActivationContextSectionGuid, RtlFindActivationContextSectionString,
+    RtlFreeActivationContextStack, RtlFreeThreadActivationContextStack,
+    RtlGetActiveActivationContext, RtlIsActivationContextActive,
+    RtlQueryActivationContextApplicationSettings, RtlQueryInformationActivationContext,
+    RtlQueryInformationActiveActivationContext, RtlReleaseActivationContext,
+    RtlZombifyActivationContext,
+};
+
+#[path = "ntdll/counters.rs"]
+mod counters;
+// @exports NtAllocateLocallyUniqueId NtAllocateUuids NtQuerySystemTime
+pub use self::counters::{
+    NtAllocateLocallyUniqueId, NtAllocateUuids, NtQuerySystemTime,
+};
+
+#[path = "ntdll/debug_objects.rs"]
+mod debug_objects;
+// @exports DbgUiConnectToDbg DbgUiContinue DbgUiConvertStateChangeStructure DbgUiDebugActiveProcess
+// @exports DbgUiGetThreadDebugObject DbgUiIssueRemoteBreakin DbgUiRemoteBreakin
+// @exports DbgUiSetThreadDebugObject DbgUiStopDebugging DbgUiWaitStateChange NtCreateDebugObject
+// @exports NtDebugActiveProcess NtDebugContinue NtRemoveProcessDebug NtSetInformationDebugObject
+// @exports NtSystemDebugControl NtWaitForDebugEvent
+pub use self::debug_objects::{
+    DbgUiConnectToDbg, DbgUiContinue, DbgUiConvertStateChangeStructure, DbgUiDebugActiveProcess,
+    DbgUiGetThreadDebugObject, DbgUiIssueRemoteBreakin, DbgUiRemoteBreakin,
+    DbgUiSetThreadDebugObject, DbgUiStopDebugging, DbgUiWaitStateChange, NtCreateDebugObject,
+    NtDebugActiveProcess, NtDebugContinue, NtRemoveProcessDebug, NtSetInformationDebugObject,
+    NtSystemDebugControl, NtWaitForDebugEvent,
+};
+
+#[path = "ntdll/directory.rs"]
+mod directory;
+// @exports NtCreateDirectoryObject NtCreateSymbolicLinkObject NtMakePermanentObject
+// @exports NtMakeTemporaryObject NtOpenDirectoryObject NtOpenPrivateNamespace
+// @exports NtOpenSymbolicLinkObject NtQueryDirectoryObject NtQuerySymbolicLinkObject
+pub use self::directory::{
+    NtCreateDirectoryObject, NtCreateSymbolicLinkObject, NtMakePermanentObject,
+    NtMakeTemporaryObject, NtOpenDirectoryObject, NtOpenPrivateNamespace, NtOpenSymbolicLinkObject,
+    NtQueryDirectoryObject, NtQuerySymbolicLinkObject,
+};
+
+#[path = "ntdll/completion.rs"]
+mod completion;
+// @exports NtAllocateReserveObject NtCreateIoCompletion NtOpenIoCompletion NtRemoveIoCompletionEx
+// @exports NtSetIoCompletion NtSetIoCompletionEx
+pub use self::completion::{
+    NtAllocateReserveObject, NtCreateIoCompletion, NtOpenIoCompletion, NtRemoveIoCompletionEx,
+    NtSetIoCompletion, NtSetIoCompletionEx,
+};
+
+#[path = "ntdll/alerts.rs"]
+mod alerts;
+// @exports NtAlertMultipleThreadByThreadId NtAlertResumeThread NtAlertThread
+// @exports NtAlertThreadByThreadId NtQueueApcThread NtQueueApcThreadEx NtQueueApcThreadEx2
+// @exports NtSignalAndWaitForSingleObject NtWaitForAlertByThreadId
+pub use self::alerts::{
+    NtAlertMultipleThreadByThreadId, NtAlertResumeThread, NtAlertThread, NtAlertThreadByThreadId,
+    NtQueueApcThread, NtQueueApcThreadEx, NtQueueApcThreadEx2, NtSignalAndWaitForSingleObject,
+    NtWaitForAlertByThreadId,
+};
+
+#[path = "ntdll/teardown.rs"]
+pub(crate) mod teardown;
+// @exports LdrShutdownProcess LdrShutdownThread NtTerminateProcess NtTerminateThread
+// @exports RtlExitUserProcess RtlExitUserThread RtlProcessFlsData
+pub use self::teardown::{
+    LdrShutdownProcess, LdrShutdownThread, NtTerminateProcess, NtTerminateThread,
+    RtlExitUserProcess, RtlExitUserThread, RtlProcessFlsData,
+};
+
+#[path = "ntdll/native_user.rs"]
+pub(crate) mod native_user;
+// @exports NtCallbackReturn NtdllDefWindowProc_A NtdllDefWindowProc_W NtdllDialogWndProc_A
+// @exports NtdllDialogWndProc_W RtlInitializeNtUserPfn RtlResetNtUserPfn RtlRetrieveNtUserPfn
+// @exports WinSqmEndSession WinSqmIncrementDWORD WinSqmIsOptedIn WinSqmSetDWORD WinSqmSetIfMaxDWORD
+// @exports WinSqmStartSession
+pub use self::native_user::{
+    NtCallbackReturn, NtdllDefWindowProc_A, NtdllDefWindowProc_W, NtdllDialogWndProc_A,
+    NtdllDialogWndProc_W, RtlInitializeNtUserPfn, RtlResetNtUserPfn, RtlRetrieveNtUserPfn,
+    WinSqmEndSession, WinSqmIncrementDWORD, WinSqmIsOptedIn, WinSqmSetDWORD, WinSqmSetIfMaxDWORD,
+    WinSqmStartSession,
+};
+
+#[path = "ntdll/token_access.rs"]
+mod token_access;
+// @exports NtAccessCheckAndAuditAlarm NtAccessCheckByTypeAndAuditAlarm NtAdjustGroupsToken
+// @exports NtAdjustPrivilegesToken NtCloseObjectAuditAlarm NtCompareTokens NtCreateLowBoxToken
+// @exports NtCreateToken NtDuplicateToken NtFilterToken NtImpersonateAnonymousToken
+// @exports NtOpenProcessToken NtOpenProcessTokenEx NtOpenThreadToken NtOpenThreadTokenEx
+// @exports NtQueryInformationToken NtQuerySecurityObject NtSetInformationToken NtSetSecurityObject
+// @exports RtlAdjustPrivilege RtlDefaultNpAcl RtlImpersonateSelf
+pub use self::token_access::{
+    NtAccessCheckAndAuditAlarm, NtAccessCheckByTypeAndAuditAlarm, NtAdjustGroupsToken,
+    NtAdjustPrivilegesToken, NtCloseObjectAuditAlarm, NtCompareTokens, NtCreateLowBoxToken,
+    NtCreateToken, NtDuplicateToken, NtFilterToken, NtImpersonateAnonymousToken, NtOpenProcessToken,
+    NtOpenProcessTokenEx, NtOpenThreadToken, NtOpenThreadTokenEx, NtQueryInformationToken,
+    NtQuerySecurityObject, NtSetInformationToken, NtSetSecurityObject, RtlAdjustPrivilege,
+    RtlDefaultNpAcl, RtlImpersonateSelf,
+};
+
+#[path = "ntdll/lpc.rs"]
+mod lpc;
+// @exports NtAcceptConnectPort NtAlpcAcceptConnectPort NtAlpcConnectPort NtAlpcCreatePort
+// @exports NtAlpcDisconnectPort NtAlpcImpersonateClientOfPort NtAlpcSendWaitReceivePort
+// @exports NtCompleteConnectPort NtConnectPort NtCreatePort NtImpersonateClientOfPort NtListenPort
+// @exports NtReadRequestData NtRegisterThreadTerminatePort NtReplyPort NtReplyWaitReceivePort
+// @exports NtReplyWaitReceivePortEx NtRequestWaitReplyPort NtSecureConnectPort NtWriteRequestData
+pub use self::lpc::{
+    NtAcceptConnectPort, NtAlpcAcceptConnectPort, NtAlpcConnectPort, NtAlpcCreatePort,
+    NtAlpcDisconnectPort, NtAlpcImpersonateClientOfPort, NtAlpcSendWaitReceivePort,
+    NtCompleteConnectPort, NtConnectPort, NtCreatePort, NtImpersonateClientOfPort, NtListenPort,
+    NtReadRequestData, NtRegisterThreadTerminatePort, NtReplyPort, NtReplyWaitReceivePort,
+    NtReplyWaitReceivePortEx, NtRequestWaitReplyPort, NtSecureConnectPort, NtWriteRequestData,
+};
+
+#[path = "ntdll/registry_write.rs"]
+mod registry_write;
+// @exports LdrQueryImageFileExecutionOptions NtCreateKey NtCreateKeyTransacted NtDeleteKey
+// @exports NtDeleteValueKey NtFlushKey NtLoadKey NtLoadKey2 NtLoadKeyEx NtNotifyChangeKey
+// @exports NtNotifyChangeMultipleKeys NtOpenKeyTransacted NtOpenKeyTransactedEx NtQueryLicenseValue
+// @exports NtRenameKey NtReplaceKey NtRestoreKey NtRollbackTransaction NtSaveKey
+// @exports NtSetInformationKey NtSetValueKey NtUnloadKey RtlCreateRegistryKey
+// @exports RtlDeleteRegistryValue RtlWriteRegistryValue RtlpNtCreateKey RtlpNtMakeTemporaryKey
+// @exports RtlpNtSetValueKey
+pub use self::registry_write::{
+    LdrQueryImageFileExecutionOptions, NtCreateKey, NtCreateKeyTransacted, NtDeleteKey,
+    NtDeleteValueKey, NtFlushKey, NtLoadKey, NtLoadKey2, NtLoadKeyEx, NtNotifyChangeKey,
+    NtNotifyChangeMultipleKeys, NtOpenKeyTransacted, NtOpenKeyTransactedEx, NtQueryLicenseValue,
+    NtRenameKey, NtReplaceKey, NtRestoreKey, NtRollbackTransaction, NtSaveKey, NtSetInformationKey,
+    NtSetValueKey, NtUnloadKey, RtlCreateRegistryKey, RtlDeleteRegistryValue, RtlWriteRegistryValue,
+    RtlpNtCreateKey, RtlpNtMakeTemporaryKey, RtlpNtSetValueKey,
+};
+
+#[path = "ntdll/language.rs"]
+pub(crate) mod language;
+// @exports NtGetNlsSectionPtr NtInitializeNlsFiles NtSetDefaultLocale NtSetDefaultUILanguage
+// @exports RtlGetLocaleFileMappingAddress RtlResetRtlTranslations
+pub use self::language::{
+    NtGetNlsSectionPtr, NtInitializeNlsFiles, NtSetDefaultLocale, NtSetDefaultUILanguage,
+    RtlGetLocaleFileMappingAddress, RtlResetRtlTranslations,
+};
+
+#[path = "ntdll/controls.rs"]
+mod controls;
+// @exports NtCreatePagingFile NtDisplayString NtInitiatePowerAction NtLoadDriver NtPowerInformation
+// @exports NtQuerySystemEnvironmentValue NtQuerySystemEnvironmentValueEx NtRaiseHardError
+// @exports NtSetIntervalProfile NtSetLdtEntries NtSetSystemInformation NtSetSystemTime
+// @exports NtSetThreadExecutionState NtShutdownSystem NtTraceControl NtUnloadDriver
+// @exports NtWorkerFactoryWorkerReady
+pub use self::controls::{
+    NtCreatePagingFile, NtDisplayString, NtInitiatePowerAction, NtLoadDriver, NtPowerInformation,
+    NtQuerySystemEnvironmentValue, NtQuerySystemEnvironmentValueEx, NtRaiseHardError,
+    NtSetIntervalProfile, NtSetLdtEntries, NtSetSystemInformation, NtSetSystemTime,
+    NtSetThreadExecutionState, NtShutdownSystem, NtTraceControl, NtUnloadDriver,
+    NtWorkerFactoryWorkerReady,
+};
+
+#[path = "ntdll/runtime_state.rs"]
+mod runtime_state;
+// @exports RtlGetDeviceFamilyInfoEnum RtlQueryPackageIdentity
+// @exports RtlQueryProcessPlaceholderCompatibilityMode RtlpUnWaitCriticalSection
+// @exports RtlpWaitForCriticalSection
+pub use self::runtime_state::{
+    RtlGetDeviceFamilyInfoEnum, RtlQueryPackageIdentity,
+    RtlQueryProcessPlaceholderCompatibilityMode, RtlpUnWaitCriticalSection,
+    RtlpWaitForCriticalSection,
+};
+
 // Wine 12.0-rc2 dlls/ntdll/loader.c exposes these API-set queries directly.
 // Share the runtime's schema and the exact guest-callable function addresses.
 // @exports ApiSetQueryApiSetPresence ApiSetQueryApiSetPresenceEx
 pub use crate::misc::apisetschema::{ApiSetQueryApiSetPresence, ApiSetQueryApiSetPresenceEx};
 
-pub static EXPORTS: &[crate::Export] = include!(concat!(env!("OUT_DIR"), "/ntdll_exports.rs"));
+// Wine 12.0-rc2 dlls/ntdll/{loader,locale}.c and include/winternl.h.
+// In a native AMD64 process the WoW64-only initialization fields are empty.
+// Reserve the full versioned extent and expose stable data addresses.
+static SYSTEM_DLL_BLOCK: [u64; 0xf0 / 8] = {
+    let mut block = [0; 0xf0 / 8];
+    block[0] = 0xf0;
+    block
+};
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "LdrSystemDllInitBlock", ptr: crate::Ptr(SYSTEM_DLL_BLOCK.as_ptr().cast()) },
+    crate::Export { name: "NlsAnsiCodePage", ptr: crate::Ptr(custom_cp::NLS_ANSI.as_ptr().cast()) },
+    crate::Export { name: "NlsMbCodePageTag", ptr: crate::Ptr(custom_cp::NLS_ANSI_DBCS.as_ptr().cast()) },
+    crate::Export { name: "NlsMbOemCodePageTag", ptr: crate::Ptr(custom_cp::NLS_OEM_DBCS.as_ptr().cast()) },
+];
+const AUTO_EXPORTS: &[crate::Export] = include!(concat!(env!("OUT_DIR"), "/ntdll_exports.rs"));
+pub static EXPORTS: &[crate::Export] =
+    &crate::combine_exports::<{ AUTO_EXPORTS.len() + EXTRA_EXPORTS.len() }>(AUTO_EXPORTS, EXTRA_EXPORTS);
 
 pub const STATUS_SUCCESS: NTSTATUS = 0;
 pub const STATUS_WAIT_0: NTSTATUS = 0;
@@ -798,6 +1132,7 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0x8000_0002 => err::ERROR_NOACCESS, // STATUS_DATATYPE_MISALIGNMENT
         0x8000_0006 => err::ERROR_NO_MORE_FILES,
         0x8000_001A => err::ERROR_NO_MORE_ITEMS,
+        0xC015_0001..=0xC015_000C => 14000 + (s - 0xC015_0001), // ERROR_SXS_* manifest failures
         0xC000_0001 => 31,  // STATUS_UNSUCCESSFUL -> ERROR_GEN_FAILURE
         0xC000_0002 => err::ERROR_CALL_NOT_IMPLEMENTED,
         0xC000_0003 => err::ERROR_INVALID_PARAMETER, // STATUS_INVALID_INFO_CLASS
@@ -808,6 +1143,8 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0xC000_000B => err::ERROR_INVALID_PARAMETER, // STATUS_INVALID_CID
         0xC000_000D | 0xC000_00EF..=0xC000_00FA => err::ERROR_INVALID_PARAMETER,
         0xC000_000F => err::ERROR_FILE_NOT_FOUND, // STATUS_NO_SUCH_FILE
+        0xC000_0225 => 1168, // STATUS_NOT_FOUND
+        0xC000_0295 => 4200, // STATUS_WMI_GUID_NOT_FOUND
         0xC000_0010 => err::ERROR_INVALID_FUNCTION, // STATUS_INVALID_DEVICE_REQUEST
         0xC000_0011 => err::ERROR_HANDLE_EOF,
         0xC000_0017 => err::ERROR_NOT_ENOUGH_MEMORY,
@@ -832,7 +1169,18 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0xC000_0047 => err::ERROR_TOO_MANY_POSTS,
         0xC000_0049 => err::ERROR_INVALID_PARAMETER, // STATUS_SECTION_NOT_IMAGE
         0xC000_0054 | 0xC000_0055 => 33, // FILE_LOCK_CONFLICT | LOCK_NOT_GRANTED
+        0x0000_0101 => 739, // STATUS_ALERTED
+        0x0000_0106 => 1300, // STATUS_NOT_ALL_ASSIGNED
         0x0000_0107 => 1301, // STATUS_SOME_NOT_MAPPED
+        0xC000_0044 => 1816, // STATUS_QUOTA_EXCEEDED
+        0xC000_004B => err::ERROR_ACCESS_DENIED, // STATUS_THREAD_IS_TERMINATING
+        0xC000_005D => 1310, // STATUS_CANT_DISABLE_MANDATORY
+        0xC000_005F => 1312, // STATUS_NO_SUCH_LOGON_SESSION
+        0xC000_00A6 => 1347, // STATUS_CANT_OPEN_ANONYMOUS
+        0xC000_00A8 => 1349, // STATUS_BAD_TOKEN_TYPE
+        0xC000_02B3 => 629, // STATUS_CANT_ENABLE_DENY_ONLY
+        0xC000_0353 => 642, // STATUS_PORT_NOT_SET
+        0xC000_0354 => 1284, // STATUS_DEBUGGER_INACTIVE
         0xC000_0060 => 1313, // STATUS_NO_SUCH_PRIVILEGE
         0xC000_0073 => 1332, // STATUS_NONE_MAPPED
         0xC000_00B5 => 121, // STATUS_IO_TIMEOUT -> ERROR_SEM_TIMEOUT
@@ -1288,6 +1636,9 @@ pub unsafe extern "win64" fn NtSetInformationProcess(
 }
 
 pub unsafe extern "win64" fn NtSetInformationThread(h: HANDLE, class: u32, info: *const c_void, len: u32) -> NTSTATUS {
+    if class == 29 {
+        return native_machine::set_wow_context(h, info, len);
+    }
     // Anti-cheats probe ThreadHideFromDebugger (0x11) with non-zero length or non-null
     // buffer to detect naive stubs that unconditionally return STATUS_SUCCESS!
     if class == 0x11 {
@@ -1602,6 +1953,8 @@ pub unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, 
             std::ptr::write_bytes(out, 0, 312);
             out.cast::<u64>().write_unaligned(idle);
             out.add(44).cast::<u32>().write_unaligned(avail_pages);
+            let (committed, limit, peak) = system::system_commit_pages(available);
+            out.add(48).cast::<[u32; 3]>().write_unaligned([committed, limit, peak]);
             STATUS_SUCCESS
         }
         3 => {
@@ -1628,6 +1981,8 @@ pub unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, 
             let n_threads = crate::thread::all_threads().len().max(1) as u32;
             (out.add(4) as *mut u32).write_unaligned(n_threads); // NumberOfThreads
             (out.add(80) as *mut usize).write_unaligned(std::process::id() as usize); // UniqueProcessId
+            out.add(96).cast::<u32>().write_unaligned(crate::handles::live_count());
+            out.add(200).cast::<u64>().write_unaligned(crate::kernel32::memory::committed_private_bytes());
             STATUS_SUCCESS
         }
         8 => {
@@ -1663,6 +2018,30 @@ pub unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, 
             let path = b"\\SystemRoot\\system32\\ntoskrnl.exe\0";
             std::ptr::copy_nonoverlapping(path.as_ptr(), out.add(48), path.len());
             STATUS_SUCCESS
+        }
+        18 => {
+            // SystemPageFileInformation enumerates named NT paging files.
+            // The runtime does not create any. Darwin swap contributes to
+            // the commit limit, but has no corresponding guest file name.
+            put_ret(0);
+            STATUS_SUCCESS
+        }
+        21 => {
+            // SYSTEM_CACHE_INFORMATION reports the guest cache only. There
+            // are no guest-managed cache pages. Do not count the host's
+            // entire system file cache as memory used by this process.
+            if !ret.is_null() && registry::write(ret.cast(), &64u32.to_le_bytes()).is_err() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if len < 64 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let (low, high, flags) = crate::kernel32::memory::guest_file_cache_limits();
+            let mut record = [0u8; 64];
+            record[24..32].copy_from_slice(&(low / 4096).to_le_bytes());
+            record[32..40].copy_from_slice(&(high / 4096).to_le_bytes());
+            record[60..64].copy_from_slice(&flags.to_le_bytes());
+            registry::write(out, &record).map_or_else(|e| e, |_| STATUS_SUCCESS)
         }
         28 => {
             // SYSTEM_TIME_ADJUSTMENT_QUERY is two DWORDs, a BOOLEAN and
@@ -1767,7 +2146,7 @@ pub unsafe extern "win64" fn RtlAreLongPathsEnabled() -> u8 {
 }
 
 pub unsafe extern "win64" fn RtlDllShutdownInProgress() -> u8 {
-    0
+    teardown::shutting_down() as u8
 }
 
 static TIMER_RES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(156_250);
@@ -1826,7 +2205,7 @@ pub unsafe extern "win64" fn NtDelayExecution(alertable: u8, interval: *const i6
     let dur = nt_timeout_to_duration(interval);
     if alertable != 0 {
         if crate::handles::alertable_sleep_duration(dur) {
-            return 0x0000_00C0; // STATUS_USER_APC
+            return alerts::interruption();
         }
         return STATUS_SUCCESS;
     }
@@ -1897,11 +2276,16 @@ pub unsafe extern "win64" fn NtClose(h: HANDLE) -> NTSTATUS {
     if crate::handles::is_protected_from_close(h) {
         return STATUS_HANDLE_NOT_CLOSABLE;
     }
-    if crate::kernel32::threads::CloseHandle(h) != 0 {
-        STATUS_SUCCESS
+    let saved = teb::last_error();
+    let closed = if crate::handles::get(h).is_some_and(|obj| obj.type_name() == "RegKey") {
+        // Registry watches are keyed by the handle that registered them.
+        // Closing an unrelated duplicate must not retire the original watch.
+        crate::advapi32::RegCloseKey(h) == 0
     } else {
-        STATUS_INVALID_HANDLE
-    }
+        crate::kernel32::threads::CloseHandle(h) != 0
+    };
+    teb::set_last_error(saved);
+    if closed { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE }
 }
 
 // Heap
@@ -1992,7 +2376,9 @@ unsafe fn output_unicode(dst: *mut UNICODE_STRING) -> UNICODE_STRING {
     }
 }
 
-pub(crate) use crate::strings::wupper as upcase_unit;
+pub(crate) fn upcase_unit(unit: u16) -> u16 {
+    language::case_unit(unit, true).unwrap_or_else(|| crate::strings::wupper(unit))
+}
 
 pub unsafe extern "win64" fn RtlFreeUnicodeString(us: *mut UNICODE_STRING) {
     if us.is_null() {
@@ -2638,7 +3024,7 @@ pub unsafe extern "win64" fn ZwQueryPerformanceCounter(
 
 pub unsafe extern "win64" fn NtOpenProcess(
     out_handle: *mut HANDLE,
-    _access: u32,
+    access: u32,
     obj_attr: *const c_void,
     client_id: *const c_void,
 ) -> NTSTATUS {
@@ -2657,6 +3043,12 @@ pub unsafe extern "win64" fn NtOpenProcess(
     } else {
         0
     };
+    let grant = if access == 0 { 0 } else {
+        match user_process::map_process_access(access) {
+            Ok(grant) => grant,
+            Err(status) => return status,
+        }
+    };
     let self_pid = std::process::id();
     let tid_valid = |t: u32| t == teb::thread_id() || crate::thread::find_by_tid(t).is_some();
     if pid == 0 && tid == 0 {
@@ -2672,12 +3064,14 @@ pub unsafe extern "win64" fn NtOpenProcess(
             crate::kernel32::process::current_process_object(),
             inherit_flags,
         );
+        user_process::record_handle_access(h, grant);
         std::ptr::write_unaligned(out_handle, h);
         return STATUS_SUCCESS;
     }
     if tid == 0 {
         if let Some(child) = crate::kernel32::process::find_child_process(pid) {
             let h = crate::handles::insert_with_flags(child, inherit_flags);
+            user_process::record_handle_access(h, grant);
             std::ptr::write_unaligned(out_handle, h);
             return STATUS_SUCCESS;
         }
@@ -3777,7 +4171,7 @@ pub unsafe extern "win64" fn NtWaitForSingleObject(
     if handle == crate::handles::CURRENT_PROCESS {
         if alertable != 0 {
             if crate::handles::alertable_sleep_duration(dur) {
-                return 0x0000_00C0; // STATUS_USER_APC
+                return alerts::interruption();
             }
             return 0x0000_0102; // STATUS_TIMEOUT
         }
@@ -3795,7 +4189,7 @@ pub unsafe extern "win64" fn NtWaitForSingleObject(
         crate::handles::WaitResult::Object(_) => STATUS_SUCCESS,
         crate::handles::WaitResult::Abandoned(_) => 0x0000_0080, // STATUS_ABANDONED_WAIT_0
         crate::handles::WaitResult::Timeout => 0x0000_0102,      // STATUS_TIMEOUT
-        crate::handles::WaitResult::IoCompletion => 0x0000_00C0, // STATUS_USER_APC
+        crate::handles::WaitResult::IoCompletion => alerts::interruption(),
         crate::handles::WaitResult::Failed(err::ERROR_ACCESS_DENIED) => STATUS_ACCESS_DENIED,
         crate::handles::WaitResult::Failed(_) => STATUS_INVALID_HANDLE,
     }
@@ -3837,7 +4231,7 @@ pub unsafe extern "win64" fn NtWaitForMultipleObjects(
         crate::handles::WaitResult::Object(i) => STATUS_WAIT_0 + i as NTSTATUS,
         crate::handles::WaitResult::Abandoned(i) => STATUS_ABANDONED_WAIT_0 + i as NTSTATUS,
         crate::handles::WaitResult::Timeout => STATUS_TIMEOUT,
-        crate::handles::WaitResult::IoCompletion => STATUS_USER_APC,
+        crate::handles::WaitResult::IoCompletion => alerts::interruption(),
         crate::handles::WaitResult::Failed(err::ERROR_ACCESS_DENIED) => STATUS_ACCESS_DENIED,
         crate::handles::WaitResult::Failed(_) => STATUS_INVALID_HANDLE,
     }
@@ -3899,10 +4293,20 @@ pub unsafe extern "win64" fn NtRemoveIoCompletion(
     let Some(obj) = crate::handles::get(io_completion_handle) else {
         return STATUS_INVALID_HANDLE;
     };
-    let Some(iocp) = obj.as_any().downcast_ref::<crate::kernel32::file::IoCompletionPort>() else {
-        return STATUS_OBJECT_TYPE_MISMATCH;
+    let iocp = match completion::port(&*obj, 2) {
+        Ok(value) => value,
+        Err(error) => return error,
     };
-    let dur = nt_timeout_to_duration(timeout);
+    if registry::writable(io_status_block, 16).is_err()
+        || (!key_context.is_null() && registry::writable(key_context.cast(), 8).is_err())
+        || (!apc_context.is_null() && registry::writable(apc_context.cast(), 8).is_err())
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let dur = match checked_wait_timeout(timeout) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
     match iocp.dequeue_up_to_duration(1, dur, false) {
         crate::kernel32::file::IocpDequeue::Packets(mut v) => {
             if let Some(pkt) = v.pop() {
@@ -3996,7 +4400,13 @@ pub unsafe extern "win64" fn NtCreateEvent(
     if event_handle.is_null() || event_type > 1 {
         return STATUS_INVALID_PARAMETER;
     }
-    let attrs = object_attributes_flags(object_attributes);
+    if registry::writable(event_handle.cast(), 8).is_err() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let (attrs, name) = match sync_objects::Attributes::parse_for(object_attributes, true) {
+        Ok(attributes) => (attributes.flags, attributes.name),
+        Err(status) => return status,
+    };
     let handle_flags = if (attrs & OBJ_INHERIT) != 0 {
         crate::handles::HANDLE_FLAG_INHERIT
     } else {
@@ -4004,7 +4414,6 @@ pub unsafe extern "win64" fn NtCreateEvent(
     };
     let manual_reset = event_type == 0;
     let initial = initial_state != 0;
-    let name = object_attributes_name(object_attributes).filter(|s| !s.is_empty());
 
     let Some(n) = name else {
         let ev = std::sync::Arc::new(crate::handles::Event::new(manual_reset, initial, None));
@@ -4013,7 +4422,9 @@ pub unsafe extern "win64" fn NtCreateEvent(
     };
 
     let mut names = crate::thread::defer_lock(crate::handles::named_objects());
-    if let Some(existing) = names.get(&n) {
+    if let Some(existing) = sync_objects::find_named(
+        &names, &n, attrs & sync_objects::OBJ_CASE_INSENSITIVE != 0,
+    ) {
         if existing.has_open_handles() {
             if !existing.as_any().is::<crate::handles::Event>() {
                 drop(names);
@@ -4316,7 +4727,9 @@ unsafe fn validate_optional_event(event: HANDLE) -> Result<Option<std::sync::Arc
     }
 }
 
-pub(crate) unsafe fn nt_device_io_control_file(
+pub(crate) use self::NtDeviceIoControlFile as nt_device_io_control_file;
+
+pub unsafe extern "win64" fn NtDeviceIoControlFile(
     file_handle: HANDLE,
     event: HANDLE,
     _apc_routine: *const c_void,
@@ -4405,10 +4818,18 @@ fn object_nt_name(obj: &std::sync::Arc<dyn crate::handles::KObject>) -> Option<S
     if let Some(t) = obj.as_any().downcast_ref::<crate::handles::WaitableTimer>() {
         return t.name.as_ref().map(|n| format!("\\BaseNamedObjects\\{n}"));
     }
-    None
+    if let Some(job) = obj.as_any().downcast_ref::<crate::kernel32::process::JobObj>() {
+        return job.nt_name();
+    }
+    directory::name(&**obj)
+        .or_else(|| completion::name(&**obj))
+        .or_else(|| lpc::name(&**obj))
+        .or_else(|| crate::misc::win32u::kmt::nt_name(&**obj))
 }
 
-pub(crate) unsafe fn nt_query_object(
+pub(crate) use self::NtQueryObject as nt_query_object;
+
+pub unsafe extern "win64" fn NtQueryObject(
     handle: HANDLE,
     object_information_class: u32,
     object_information: *mut u8,
@@ -4445,7 +4866,15 @@ pub(crate) unsafe fn nt_query_object(
                 .downcast_ref::<crate::kernel32::file::FileObj>()
                 .map(|f| f.access)
                 .or_else(|| crate::kernel32::file::mapping_info(handle).map(|(_, access, _)| access))
-                .unwrap_or(0x001F_0003);
+                .or_else(|| directory::granted_access(&*obj))
+                .or_else(|| completion::granted_access(&*obj))
+                .or_else(|| debug_objects::granted_access(&*obj))
+                .or_else(|| user_process::granted_access_for_handle(handle))
+                .unwrap_or(match obj.type_name() {
+                    "Job" => 0x001F_003F,
+                    "ALPC Port" => 0x001F_0001,
+                    _ => 0x001F_0003,
+                });
             let strong = std::sync::Arc::strong_count(&obj) as u32;
             (access, strong.saturating_sub(1).max(1), strong.max(1))
         });
@@ -4563,7 +4992,9 @@ pub(crate) unsafe fn nt_query_object(
     }
 }
 
-pub(crate) unsafe fn nt_query_information_file(
+pub(crate) use self::NtQueryInformationFile as nt_query_information_file;
+
+pub unsafe extern "win64" fn NtQueryInformationFile(
     file_handle: HANDLE,
     io_status_block: *mut u8,
     file_information: *mut u8,
@@ -4659,12 +5090,12 @@ pub(crate) unsafe fn nt_query_information_file(
             }
         }
         7 => {
-            // FileEaInformation (4 bytes: EaSize = 0)
+            // FileEaInformation (4 bytes)
             if cap < 4 {
                 write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            std::ptr::write_unaligned(file_information as *mut u32, 0);
+            std::ptr::write_unaligned(file_information as *mut u32, io_files::ea_size(&f));
             write_iosb(io_status_block, STATUS_SUCCESS, 4);
             STATUS_SUCCESS
         }
@@ -4766,7 +5197,7 @@ pub(crate) unsafe fn nt_query_information_file(
             std::ptr::copy_nonoverlapping(basic.as_ptr(), file_information.add(0), 40);
             std::ptr::copy_nonoverlapping(std_info.as_ptr(), file_information.add(40), 24);
             std::ptr::write_unaligned(file_information.add(64) as *mut i64, ino);
-            std::ptr::write_unaligned(file_information.add(72) as *mut u32, 0); // EaSize
+            std::ptr::write_unaligned(file_information.add(72) as *mut u32, io_files::ea_size(&f));
             std::ptr::write_unaligned(file_information.add(76) as *mut u32, f.access);
             std::ptr::write_unaligned(file_information.add(80) as *mut i64, pos);
             std::ptr::write_unaligned(file_information.add(88) as *mut u32, file_mode_flags());
@@ -4856,7 +5287,9 @@ pub(crate) unsafe fn nt_query_information_file(
     }
 }
 
-pub(crate) unsafe fn nt_set_information_file(
+pub(crate) use self::NtSetInformationFile as nt_set_information_file;
+
+pub unsafe extern "win64" fn NtSetInformationFile(
     file_handle: HANDLE,
     io_status_block: *mut u8,
     file_information: *const u8,
@@ -4977,6 +5410,7 @@ struct NtDirEntry {
     alloc_size: u64,
     ino: u64,
     reparse_tag: u32,
+    ea_size: u32,
 }
 
 struct NtDirEnumState {
@@ -5128,6 +5562,7 @@ unsafe fn collect_nt_dir_entries(dir_fd: i32, mask: Option<&str>) -> Result<Vec<
             size: 0,
             alloc_size: 0,
             ino: dir_st.st_ino as u64,
+            ea_size: io_files::directory_ea_size(&dir_st),
             reparse_tag: 0,
         });
     }
@@ -5149,6 +5584,7 @@ unsafe fn collect_nt_dir_entries(dir_fd: i32, mask: Option<&str>) -> Result<Vec<
             size: 0,
             alloc_size: 0,
             ino: parent_st.st_ino as u64,
+            ea_size: io_files::directory_ea_size(&parent_st),
             reparse_tag: 0,
         });
     }
@@ -5228,6 +5664,7 @@ unsafe fn collect_nt_dir_entries(dir_fd: i32, mask: Option<&str>) -> Result<Vec<
             size,
             alloc_size,
             ino: sm.st_ino as u64,
+            ea_size: io_files::directory_ea_size(&sm),
             reparse_tag,
         });
     }
@@ -5236,7 +5673,9 @@ unsafe fn collect_nt_dir_entries(dir_fd: i32, mask: Option<&str>) -> Result<Vec<
     Ok(out)
 }
 
-pub(crate) unsafe fn nt_query_directory_file(
+pub(crate) use self::NtQueryDirectoryFile as nt_query_directory_file;
+
+pub unsafe extern "win64" fn NtQueryDirectoryFile(
     file_handle: HANDLE,
     event: HANDLE,
     _apc_routine: *const c_void,
@@ -5428,25 +5867,27 @@ unsafe fn write_nt_dir_entry_header(
     std::ptr::write_unaligned(dst.add(48) as *mut u64, entry.alloc_size);
     std::ptr::write_unaligned(dst.add(56) as *mut u32, entry.attrs);
     std::ptr::write_unaligned(dst.add(60) as *mut u32, name_bytes);
+    // Non-extended directory classes put a reparse tag in the EA field.
+    let ea_or_tag = if entry.reparse_tag != 0 { entry.reparse_tag } else { entry.ea_size };
     match info_class {
         1 => {} // FileDirectoryInformation (header 64)
         2 | 3 => {
             // FileFullDirectoryInformation (header 68) / FileBothDirectoryInformation (header 94)
-            std::ptr::write_unaligned(dst.add(64) as *mut u32, entry.reparse_tag);
+            std::ptr::write_unaligned(dst.add(64) as *mut u32, ea_or_tag);
         }
         37 => {
             // FileIdBothDirectoryInformation (header 104)
-            std::ptr::write_unaligned(dst.add(64) as *mut u32, entry.reparse_tag);
+            std::ptr::write_unaligned(dst.add(64) as *mut u32, ea_or_tag);
             std::ptr::write_unaligned(dst.add(96) as *mut u64, entry.ino);
         }
         38 => {
             // FileIdFullDirectoryInformation (header 80)
-            std::ptr::write_unaligned(dst.add(64) as *mut u32, entry.reparse_tag);
+            std::ptr::write_unaligned(dst.add(64) as *mut u32, ea_or_tag);
             std::ptr::write_unaligned(dst.add(72) as *mut u64, entry.ino);
         }
         60 => {
             // FileIdExtdDirectoryInformation (header 88)
-            std::ptr::write_unaligned(dst.add(64) as *mut u32, 0); // EaSize
+            std::ptr::write_unaligned(dst.add(64) as *mut u32, entry.ea_size);
             std::ptr::write_unaligned(dst.add(68) as *mut u32, entry.reparse_tag);
             std::ptr::write_unaligned(dst.add(72) as *mut u64, entry.ino); // FileId (128-bit low 64)
         }
@@ -5454,7 +5895,9 @@ unsafe fn write_nt_dir_entry_header(
     }
 }
 
-pub(crate) unsafe fn nt_open_key(
+pub(crate) use self::NtOpenKey as nt_open_key;
+
+pub unsafe extern "win64" fn NtOpenKey(
     key_handle: *mut HANDLE,
     desired_access: u32,
     object_attributes: *const c_void,
@@ -5560,7 +6003,9 @@ pub(crate) unsafe fn nt_open_key(
     }
 }
 
-pub(crate) unsafe fn nt_open_section(
+pub(crate) use self::NtOpenSection as nt_open_section;
+
+pub unsafe extern "win64" fn NtOpenSection(
     section_handle: *mut HANDLE,
     desired_access: u32,
     object_attributes: *const c_void,
@@ -5598,7 +6043,9 @@ pub(crate) unsafe fn nt_open_section(
     STATUS_OBJECT_NAME_NOT_FOUND
 }
 
-pub(crate) unsafe fn nt_query_section(
+pub(crate) use self::NtQuerySection as nt_query_section;
+
+pub unsafe extern "win64" fn NtQuerySection(
     section_handle: HANDLE,
     section_information_class: u32,
     section_information: *mut u8,
@@ -5670,7 +6117,9 @@ pub(crate) unsafe fn nt_query_section(
     }
 }
 
-pub(crate) unsafe fn nt_create_timer(
+pub(crate) use self::NtCreateTimer as nt_create_timer;
+
+pub unsafe extern "win64" fn NtCreateTimer(
     timer_handle: *mut HANDLE,
     _desired_access: u32,
     object_attributes: *const c_void,
@@ -5724,7 +6173,9 @@ pub(crate) unsafe fn nt_create_timer(
     STATUS_SUCCESS
 }
 
-pub(crate) unsafe fn nt_wait_for_multiple_objects32(
+pub(crate) use self::NtWaitForMultipleObjects32 as nt_wait_for_multiple_objects32;
+
+pub unsafe extern "win64" fn NtWaitForMultipleObjects32(
     count: u32,
     handles32: *const i32,
     wait_type: u32,
@@ -5734,6 +6185,11 @@ pub(crate) unsafe fn nt_wait_for_multiple_objects32(
     const MAXIMUM_WAIT_OBJECTS: usize = 64;
     if count == 0 || (count as usize) > MAXIMUM_WAIT_OBJECTS || handles32.is_null() || wait_type > 1 {
         return STATUS_INVALID_PARAMETER;
+    }
+    if crate::kernel32::memory::inaccessible(handles32 as usize, count as usize * 4, false).is_some()
+        || (!timeout.is_null() && crate::kernel32::memory::inaccessible(timeout as usize, 8, false).is_some())
+    {
+        return STATUS_ACCESS_VIOLATION;
     }
     let mut converted = [std::ptr::null_mut(); MAXIMUM_WAIT_OBJECTS];
     for (i, slot) in converted.iter_mut().take(count as usize).enumerate() {

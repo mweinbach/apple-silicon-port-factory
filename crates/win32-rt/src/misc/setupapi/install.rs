@@ -22,7 +22,7 @@ pub(super) struct InstallParams {
     // Guest addresses remain opaque, including the optional message callback.
     handler: usize,
     context: usize,
-    file_queue: usize,
+    pub(super) file_queue: usize,
     class_reserved: usize,
     reserved: u32,
     pub(super) driver_path: Vec<u16>,

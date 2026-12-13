@@ -3531,10 +3531,10 @@ std::thread_local! {
 }
 
 pub unsafe extern "win64" fn GetUserDefaultLCID() -> u32 {
-    LCID_EN_US
+    crate::ntdll::language::default_locale(true)
 }
 pub unsafe extern "win64" fn GetSystemDefaultLCID() -> u32 {
-    LCID_EN_US
+    crate::ntdll::language::default_locale(false)
 }
 pub unsafe extern "win64" fn GetThreadLocale() -> u32 {
     THREAD_LOCALE.with(|c| c.get())
@@ -3552,16 +3552,16 @@ pub unsafe extern "win64" fn SetThreadLocale(l: u32) -> BOOL {
     TRUE
 }
 pub unsafe extern "win64" fn GetUserDefaultLangID() -> u16 {
-    LCID_EN_US as u16
+    crate::ntdll::language::default_locale(true) as u16
 }
 pub unsafe extern "win64" fn GetSystemDefaultLangID() -> u16 {
-    LCID_EN_US as u16
+    crate::ntdll::language::default_locale(false) as u16
 }
 pub unsafe extern "win64" fn GetUserDefaultUILanguage() -> u16 {
-    LCID_EN_US as u16
+    crate::ntdll::language::default_ui_language()
 }
 pub unsafe extern "win64" fn GetSystemDefaultUILanguage() -> u16 {
-    LCID_EN_US as u16
+    crate::ntdll::language::default_locale(false) as u16
 }
 // Wine 12 kernelbase/locale.c projects the leading ID of the merged
 // preference list. Keep this in sync with native resource selection.
@@ -3701,6 +3701,7 @@ pub unsafe extern "win64" fn IsValidLocaleName(name: LPCWSTR) -> BOOL {
 
 // The kernel32 and kernelbase NLS entry points share the callback bridges in
 // enumerate. Keep the public declarations here for the kernel32 export scan.
+pub mod internal;
 mod enumerate;
 mod locale_data;
 mod locale_names;

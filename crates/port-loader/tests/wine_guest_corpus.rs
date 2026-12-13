@@ -8,6 +8,8 @@
 mod guest_corpus_common;
 #[path = "os_guests/wine/mod.rs"]
 mod bindings;
+#[path = "os_guests/wine/ordinal_pass/mod.rs"]
+mod ordinal_pass;
 #[path = "os_guests/wine_abi/paired.rs"]
 mod paired;
 

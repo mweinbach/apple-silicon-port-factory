@@ -135,8 +135,22 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         name: "PropVariantToDoubleWithDefault",
         ptr: crate::Ptr(crate::bridge_entry!(prop_variant_to_double_with_default_impl)),
     },
+    // Windows propsys.dll exports these documented propsys.h functions both by
+    // name and on anonymous ordinals 409 and 410 (Wine 12.0-rc2 propsys.spec).
+    crate::Export {
+        name: "#409",
+        ptr: crate::Ptr(PSGetNamedPropertyFromPropertyStorage as *const ()),
+    },
+    crate::Export {
+        name: "#410",
+        ptr: crate::Ptr(PSGetPropertyFromPropertyStorage as *const ()),
+    },
 ];
-pub static ORDINALS: &[(u16, &str)] = &[(3, "GetProxyDllInfo")];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (3, "GetProxyDllInfo"),
+    (409, "#409"),
+    (410, "#410"),
+];
 
 // ---------------------------------------------------------------------------
 // Constants, IIDs, CLSIDs, and VARTYPE definitions

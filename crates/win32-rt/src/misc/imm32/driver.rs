@@ -240,6 +240,9 @@ fn key(hkl: usize) -> Option<usize> {
 }
 
 unsafe fn acquire(hkl: usize) -> Option<Arc<Provider>> {
+    if super::legacy::legacy_disabled() {
+        return None;
+    }
     let hkl = key(hkl)?;
     if !callable() {
         return None;

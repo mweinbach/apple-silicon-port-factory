@@ -96,8 +96,8 @@ pub(super) fn parse_result(tag: u8, mut body: &[u8]) -> Result<LdapResult, u32> 
         result.referrals = parse_reference(take(&mut body, 0xa3)?)?;
     }
     if tag == TAG_BIND_RESPONSE && body.first() == Some(&0x87) {
-        // serverSaslCreds is opaque and is not a field of ldap_parse_result.
-        take(&mut body, 0x87)?;
+        // Opaque serverSaslCreds are exposed only by ldap_sasl_bind_s.
+        result.data = Some(take(&mut body, 0x87)?.to_vec());
     }
     if tag == EXTENDED_RESPONSE {
         if body.first() == Some(&0x8a) {
@@ -405,6 +405,20 @@ pub unsafe extern "win64" fn ldap_parse_resultW(
     )
 }
 
+// The caller validates both optional slots, including non-overlap, before
+// initiating the operation or parsing its reply.
+pub(super) unsafe fn publish_extended<T>(
+    r: &LdapResult,
+    oid: *mut *mut T,
+    data: *mut *mut BerVal,
+) -> Result<(), u32> {
+    let name = Pending::new(oid, r.oid.as_deref(), alloc_text, release_block)?;
+    let value = Pending::new(data, r.data.as_deref(), alloc_berval, release_block)?;
+    name.publish();
+    value.publish();
+    Ok(())
+}
+
 unsafe fn copy_extended<T>(
     ld: usize,
     res: usize,
@@ -418,13 +432,7 @@ unsafe fn copy_extended<T>(
         true,
         free != 0,
         &[slot(oid), slot(data)],
-        |_, r| {
-            let name = Pending::new(oid, r.oid.as_deref(), alloc_text, release_block)?;
-            let value = Pending::new(data, r.data.as_deref(), alloc_berval, release_block)?;
-            name.publish();
-            value.publish();
-            Ok(())
-        },
+        |_, r| publish_extended(r, oid, data),
     )
     .map_or_else(|err| err, |_| LDAP_SUCCESS)
 }

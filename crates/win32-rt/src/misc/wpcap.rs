@@ -248,8 +248,10 @@ pub struct EprotoEntry {
 
 unsafe impl Sync for EprotoEntry {}
 
-// Static data exports expected by some WinPcap consumers (`pcap_version`, `eproto_db`).
-pub static PCAP_VERSION_STR: &[u8] = b"1.10.4 (port-factory wpcap)\0";
+// Give pcap_version one address across codegen units. Anonymous byte strings
+// can be emitted separately for the PE export and pcap_lib_version().
+static PCAP_VERSION_DATA: [u8; 28] = *b"1.10.4 (port-factory wpcap)\0";
+pub static PCAP_VERSION_STR: &[u8] = &PCAP_VERSION_DATA;
 static EPROTO_IP: &[u8] = b"ip\0";
 static EPROTO_ARP: &[u8] = b"arp\0";
 static EPROTO_RARP: &[u8] = b"rarp\0";
@@ -3295,6 +3297,7 @@ mod tests {
     #[test]
     fn test_version_and_datalink_tables() {
         unsafe {
+            assert_eq!(crate::lookup("wpcap.dll", "pcap_version"), Some(pcap_lib_version().cast()));
             let ver = CStr::from_ptr(pcap_lib_version() as *const libc::c_char)
                 .to_str()
                 .unwrap();

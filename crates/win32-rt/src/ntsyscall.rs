@@ -23,8 +23,6 @@ use std::sync::Mutex;
 /// Entries `0x0000..=0x0062` are the fixed low-index x64 NT services; entries
 /// `>= 0x0063` follow the Windows 10 22H2 (19045) alphabetical SSDT order.
 pub mod ssn {
-    // Reserved/unimplemented kernel subsystems (not in `SYSCALL_TABLE`; dispatch
-    // honestly returns `STATUS_NOT_IMPLEMENTED` via the unhandled-SSN path).
     pub const NT_ACCESS_CHECK: u32 = 0x0000;
     pub const NT_WORKER_FACTORY_WORKER_READY: u32 = 0x0001;
     pub const NT_WAIT_FOR_SINGLE_OBJECT: u32 = 0x0004;
@@ -101,12 +99,15 @@ pub struct SyscallDesc {
 
 /// All syscalls wired into [`dispatch_nt_syscall`] (sorted by Windows 10 22H2 SSN).
 pub static SYSCALL_TABLE: &[SyscallDesc] = &[
+    SyscallDesc { ssn: ssn::NT_ACCESS_CHECK, name: "NtAccessCheck", arg_count: 8 },
     SyscallDesc { ssn: ssn::NT_WAIT_FOR_SINGLE_OBJECT, name: "NtWaitForSingleObject", arg_count: 3 },
+    SyscallDesc { ssn: ssn::NT_CALLBACK_RETURN, name: "NtCallbackReturn", arg_count: 3 },
     SyscallDesc { ssn: ssn::NT_READ_FILE, name: "NtReadFile", arg_count: 9 },
     SyscallDesc { ssn: ssn::NT_DEVICE_IO_CONTROL_FILE, name: "NtDeviceIoControlFile", arg_count: 10 },
     SyscallDesc { ssn: ssn::NT_WRITE_FILE, name: "NtWriteFile", arg_count: 9 },
     SyscallDesc { ssn: ssn::NT_REMOVE_IO_COMPLETION, name: "NtRemoveIoCompletion", arg_count: 5 },
     SyscallDesc { ssn: ssn::NT_RELEASE_SEMAPHORE, name: "NtReleaseSemaphore", arg_count: 3 },
+    SyscallDesc { ssn: ssn::NT_REPLY_WAIT_RECEIVE_PORT, name: "NtReplyWaitReceivePort", arg_count: 4 },
     SyscallDesc { ssn: ssn::NT_SET_INFORMATION_THREAD, name: "NtSetInformationThread", arg_count: 4 },
     SyscallDesc { ssn: ssn::NT_SET_EVENT, name: "NtSetEvent", arg_count: 2 },
     SyscallDesc { ssn: ssn::NT_CLOSE, name: "NtClose", arg_count: 1 },
@@ -214,10 +215,7 @@ unsafe fn stack_arg(rsp: u64, index_from_5th: usize) -> u64 {
 
 fn known_unimplemented_name(ssn: u32) -> Option<&'static str> {
     match ssn {
-        ssn::NT_ACCESS_CHECK => Some("NtAccessCheck"),
         ssn::NT_WORKER_FACTORY_WORKER_READY => Some("NtWorkerFactoryWorkerReady"),
-        ssn::NT_CALLBACK_RETURN => Some("NtCallbackReturn"),
-        ssn::NT_REPLY_WAIT_RECEIVE_PORT => Some("NtReplyWaitReceivePort"),
         ssn::NT_IMPERSONATE_ANONYMOUS_TOKEN => Some("NtImpersonateAnonymousToken"),
         _ => None,
     }
@@ -248,6 +246,19 @@ pub unsafe extern "win64" fn dispatch_nt_syscall(
     );
 
     match ssn {
+        ssn::NT_ACCESS_CHECK => ntdll::NtAccessCheck(
+            r10 as *const u8,
+            rdx as HANDLE,
+            r8 as u32,
+            r9 as *const u8,
+            stack_arg(rsp, 0) as *mut u8,
+            stack_arg(rsp, 1) as *mut u32,
+            stack_arg(rsp, 2) as *mut u32,
+            stack_arg(rsp, 3) as *mut NTSTATUS,
+        ),
+        ssn::NT_CALLBACK_RETURN => {
+            ntdll::NtCallbackReturn(r10 as *mut c_void, rdx as u32, r8 as NTSTATUS)
+        }
         ssn::NT_WAIT_FOR_SINGLE_OBJECT => {
             ntdll::NtWaitForSingleObject(r10 as HANDLE, rdx as u8, r8 as *const i64)
         }
@@ -291,6 +302,9 @@ pub unsafe extern "win64" fn dispatch_nt_syscall(
             r8 as *mut *mut c_void,
             r9 as *mut u8,
             stack_arg(rsp, 0) as *const i64,
+        ),
+        ssn::NT_REPLY_WAIT_RECEIVE_PORT => ntdll::NtReplyWaitReceivePort(
+            r10 as HANDLE, rdx as *mut usize, r8 as *const u8, r9 as *mut u8,
         ),
         ssn::NT_RELEASE_SEMAPHORE => {
             ntdll::NtReleaseSemaphore(r10 as HANDLE, rdx as i32, r8 as *mut i32)
@@ -399,12 +413,7 @@ pub unsafe extern "win64" fn dispatch_nt_syscall(
         ssn::NT_UNMAP_VIEW_OF_SECTION => {
             ntdll::NtUnmapViewOfSection(r10 as HANDLE, rdx as *mut c_void)
         }
-        ssn::NT_TERMINATE_PROCESS => {
-            if r10 == 0 || r10 == usize::MAX as u64 {
-                crate::process::exit_process(rdx as u32);
-            }
-            ntdll::STATUS_SUCCESS
-        }
+        ssn::NT_TERMINATE_PROCESS => ntdll::NtTerminateProcess(r10 as HANDLE, rdx as NTSTATUS),
         ssn::NT_QUERY_PERFORMANCE_COUNTER => {
             ntdll::NtQueryPerformanceCounter(r10 as *mut i64, rdx as *mut i64)
         }
@@ -749,7 +758,12 @@ mod tests {
         // Wine 12.0-rc2 dlls/ntdll/ntdll.spec declares NtGetTickCount without
         // -syscall. time.c reads user_shared_data directly and tests/virtual.c
         // excludes both of these user-mode helpers from syscall enumeration.
-        const USER_MODE_NT_EXPORTS: &[&str] = &["NtCurrentTeb", "NtGetTickCount"];
+        // Ntdll* window procedures also match the spelling prefix. They
+        // are ordinary user-mode callbacks and have no service numbers.
+        const USER_MODE_NT_EXPORTS: &[&str] = &[
+            "NtCurrentTeb", "NtGetTickCount", "NtdllDefWindowProc_A", "NtdllDefWindowProc_W",
+            "NtdllDialogWndProc_A", "NtdllDialogWndProc_W",
+        ];
         for non_syscall in ["", "Nt", "Zw", "ZwGetTickCount", "RtlGetVersion", "CreateFileW"]
             .into_iter()
             .chain(USER_MODE_NT_EXPORTS.iter().copied())
@@ -778,7 +792,6 @@ mod tests {
                 assert_eq!(lookup_ssn_by_name(&format!("Zw{}", &name[2..])), None, "{name}");
             }};
         }
-        named!(NtAccessCheck, (*const u8, HANDLE, u32, *const u8, *mut u8, *mut u32, *mut u32, *mut NTSTATUS) -> NTSTATUS);
         named!(NtAddAtom, (*const u16, u32, *mut u16) -> NTSTATUS);
         named!(NtDeleteAtom, (u32) -> NTSTATUS);
         named!(NtFindAtom, (*const u16, u32, *mut u16) -> NTSTATUS);
@@ -798,6 +811,24 @@ mod tests {
         named!(NtUnlockVirtualMemory, (HANDLE, *mut P, *mut usize, u32) -> NTSTATUS);
         named!(NtMapViewOfSectionEx, (HANDLE, HANDLE, *mut P, *const i64, *mut usize, u32, u32, R, u32) -> NTSTATUS);
         named!(NtUnmapViewOfSectionEx, (HANDLE, R, u32) -> NTSTATUS);
+        named!(NtCancelIoFile, (HANDLE, *mut u8) -> NTSTATUS);
+        named!(NtCancelIoFileEx, (HANDLE, R, *mut u8) -> NTSTATUS);
+        named!(NtCancelSynchronousIoFile, (HANDLE, R, *mut u8) -> NTSTATUS);
+        named!(NtCreateMailslotFile, (*mut HANDLE, u32, R, *mut u8, u32, u32, u32, *const i64) -> NTSTATUS);
+        named!(NtCreateNamedPipeFile, (*mut HANDLE, u32, R, *mut u8, u32, u32, u32, u32, usize, usize, usize, usize, usize, *const i64) -> NTSTATUS);
+        named!(NtCreateThread, (*mut HANDLE, u32, R, HANDLE, P, R, R, u8) -> NTSTATUS);
+        named!(NtCreateUserProcess, (*mut HANDLE, *mut HANDLE, u32, u32, R, R, u32, u32, *mut u8, *mut u8, *const u8) -> NTSTATUS);
+        named!(NtDeleteFile, (R) -> NTSTATUS);
+        named!(NtFsControlFile, (HANDLE, HANDLE, R, P, *mut u8, u32, R, u32, P, usize) -> NTSTATUS);
+        named!(NtGetNextProcess, (HANDLE, u32, u32, u32, *mut HANDLE) -> NTSTATUS);
+        named!(NtLockFile, (HANDLE, HANDLE, R, P, *mut u8, *const i64, *const i64, *const u32, usize, usize) -> NTSTATUS);
+        named!(NtNotifyChangeDirectoryFile, (HANDLE, HANDLE, R, P, *mut u8, P, u32, u32, u8) -> NTSTATUS);
+        named!(NtQueryEaFile, (HANDLE, *mut u8, *mut u8, u32, u8, *const u8, u32, *const u32, usize) -> NTSTATUS);
+        named!(NtResumeProcess, (HANDLE) -> NTSTATUS);
+        named!(NtSetEaFile, (HANDLE, *mut u8, *const u8, u32) -> NTSTATUS);
+        named!(NtSetVolumeInformationFile, (HANDLE, *mut u8, *const u8, u32, u32) -> NTSTATUS);
+        named!(NtSuspendProcess, (HANDLE) -> NTSTATUS);
+        named!(NtUnlockFile, (HANDLE, *mut u8, *const i64, *const i64, *const u32) -> NTSTATUS);
         named!(NtCancelTimer, (HANDLE, *mut u8) -> NTSTATUS);
         named!(NtOpenTimer, (*mut HANDLE, u32, R) -> NTSTATUS);
         named!(NtSetTimer, (HANDLE, *const i64, R, P, u8, i32, *mut u8) -> NTSTATUS);
@@ -837,6 +868,135 @@ mod tests {
         named!(NtSetInformationVirtualMemory, (HANDLE, u32, usize, R, R, u32) -> NTSTATUS);
         named!(NtWriteFileGather, (HANDLE, HANDLE, R, P, *mut u8, *const u64, u32, *const i64, *const u32) -> NTSTATUS);
 
+        // Additional Wine imports use the Win64 named ABI only. Keep
+        // exact prototypes here and reject unassigned Nt and Zw numbers.
+        named!(NtContinueEx, (*const crate::unwind::Context, *const u8) -> NTSTATUS);
+        named!(NtConvertBetweenAuxiliaryCounterAndPerformanceCounter, (u32, *const u64, *mut u64, *mut u64) -> NTSTATUS);
+        named!(NtResumeThread, (HANDLE, *mut u32) -> NTSTATUS);
+        named!(NtSuspendThread, (HANDLE, *mut u32) -> NTSTATUS);
+        named!(NtTestAlert, () -> NTSTATUS);
+        named!(NtAllocateLocallyUniqueId, (*mut u64) -> NTSTATUS);
+        named!(NtAllocateUuids, (*mut u64, *mut u32, *mut u32, *mut u8) -> NTSTATUS);
+        named!(NtQuerySystemTime, (*mut i64) -> NTSTATUS);
+        named!(NtCreateDebugObject, (*mut HANDLE, u32, R, u32) -> NTSTATUS);
+        named!(NtDebugActiveProcess, (HANDLE, HANDLE) -> NTSTATUS);
+        named!(NtDebugContinue, (HANDLE, R, NTSTATUS) -> NTSTATUS);
+        named!(NtRemoveProcessDebug, (HANDLE, HANDLE) -> NTSTATUS);
+        named!(NtSetDebugFilterState, (u32, u32, u8) -> NTSTATUS);
+        named!(NtSetInformationDebugObject, (HANDLE, u32, R, u32, *mut u32) -> NTSTATUS);
+        named!(NtSystemDebugControl, (u32, R, u32, P, u32, *mut u32) -> NTSTATUS);
+        named!(NtWaitForDebugEvent, (HANDLE, u8, *const i64, P) -> NTSTATUS);
+        named!(NtCreateDirectoryObject, (*mut HANDLE, u32, R) -> NTSTATUS);
+        named!(NtCreateSymbolicLinkObject, (*mut HANDLE, u32, R, *const ntdll::UNICODE_STRING) -> NTSTATUS);
+        named!(NtMakePermanentObject, (HANDLE) -> NTSTATUS);
+        named!(NtMakeTemporaryObject, (HANDLE) -> NTSTATUS);
+        named!(NtOpenDirectoryObject, (*mut HANDLE, u32, R) -> NTSTATUS);
+        named!(NtOpenPrivateNamespace, (*mut HANDLE, u32, R, R) -> NTSTATUS);
+        named!(NtOpenSymbolicLinkObject, (*mut HANDLE, u32, R) -> NTSTATUS);
+        named!(NtQueryDirectoryObject, (HANDLE, P, u32, u8, u8, *mut u32, *mut u32) -> NTSTATUS);
+        named!(NtQuerySymbolicLinkObject, (HANDLE, *mut ntdll::UNICODE_STRING, *mut u32) -> NTSTATUS);
+        named!(NtAllocateReserveObject, (*mut HANDLE, R, u32) -> NTSTATUS);
+        named!(NtCreateIoCompletion, (*mut HANDLE, u32, R, u32) -> NTSTATUS);
+        named!(NtOpenIoCompletion, (*mut HANDLE, u32, R) -> NTSTATUS);
+        named!(NtRemoveIoCompletionEx, (HANDLE, P, u32, *mut u32, *const i64, u8) -> NTSTATUS);
+        named!(NtSetIoCompletion, (HANDLE, usize, usize, NTSTATUS, usize) -> NTSTATUS);
+        named!(NtSetIoCompletionEx, (HANDLE, HANDLE, usize, usize, NTSTATUS, usize) -> NTSTATUS);
+        named!(NtAssignProcessToJobObject, (HANDLE, HANDLE) -> NTSTATUS);
+        named!(NtCreateJobObject, (*mut HANDLE, u32, R) -> NTSTATUS);
+        named!(NtOpenJobObject, (*mut HANDLE, u32, R) -> NTSTATUS);
+        named!(NtSetInformationJobObject, (HANDLE, u32, R, u32) -> NTSTATUS);
+        named!(NtTerminateJobObject, (HANDLE, NTSTATUS) -> NTSTATUS);
+        named!(NtAlertMultipleThreadByThreadId, (*const HANDLE, u32, R, R) -> NTSTATUS);
+        named!(NtAlertResumeThread, (HANDLE, *mut u32) -> NTSTATUS);
+        named!(NtAlertThread, (HANDLE) -> NTSTATUS);
+        named!(NtAlertThreadByThreadId, (HANDLE) -> NTSTATUS);
+        named!(NtQueueApcThread, (HANDLE, R, usize, usize, usize) -> NTSTATUS);
+        named!(NtQueueApcThreadEx, (HANDLE, HANDLE, R, usize, usize, usize) -> NTSTATUS);
+        named!(NtQueueApcThreadEx2, (HANDLE, HANDLE, u32, R, usize, usize, usize) -> NTSTATUS);
+        named!(NtSignalAndWaitForSingleObject, (HANDLE, HANDLE, u8, *const i64) -> NTSTATUS);
+        named!(NtWaitForAlertByThreadId, (R, *const i64) -> NTSTATUS);
+        named!(NtAdjustGroupsToken, (HANDLE, u8, *const u8, u32, *mut u8, *mut u32) -> NTSTATUS);
+        named!(NtAdjustPrivilegesToken, (HANDLE, u8, *const u8, u32, *mut u8, *mut u32) -> NTSTATUS);
+        named!(NtFilterToken, (HANDLE, u32, *const u8, *const u8, *const u8, *mut HANDLE) -> NTSTATUS);
+        named!(NtImpersonateAnonymousToken, (HANDLE) -> NTSTATUS);
+        named!(NtOpenProcessToken, (HANDLE, u32, *mut HANDLE) -> NTSTATUS);
+        named!(NtOpenProcessTokenEx, (HANDLE, u32, u32, *mut HANDLE) -> NTSTATUS);
+        named!(NtOpenThreadToken, (HANDLE, u32, u8, *mut HANDLE) -> NTSTATUS);
+        named!(NtOpenThreadTokenEx, (HANDLE, u32, u8, u32, *mut HANDLE) -> NTSTATUS);
+        named!(NtQueryInformationToken, (HANDLE, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtSetInformationToken, (HANDLE, u32, *const u8, u32) -> NTSTATUS);
+        named!(NtTerminateThread, (HANDLE, NTSTATUS) -> NTSTATUS);
+        named!(NtDeleteKey, (HANDLE) -> NTSTATUS);
+        named!(NtDeleteValueKey, (HANDLE, *const ntdll::UNICODE_STRING) -> NTSTATUS);
+        named!(NtFlushKey, (HANDLE) -> NTSTATUS);
+        named!(NtQueryLicenseValue, (*const ntdll::UNICODE_STRING, *mut u32, P, u32, *mut u32) -> NTSTATUS);
+        named!(NtRenameKey, (HANDLE, *mut ntdll::UNICODE_STRING) -> NTSTATUS);
+        named!(NtSetValueKey, (HANDLE, *const ntdll::UNICODE_STRING, u32, u32, R, u32) -> NTSTATUS);
+        named!(NtCompareTokens, (HANDLE, HANDLE, *mut u8) -> NTSTATUS);
+        named!(NtDuplicateToken, (HANDLE, u32, *const u8, u8, u32, *mut HANDLE) -> NTSTATUS);
+        named!(NtQuerySecurityObject, (HANDLE, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
+        named!(NtSetSecurityObject, (HANDLE, u32, *const u8) -> NTSTATUS);
+        named!(NtAccessCheckAndAuditAlarm, (*const ntdll::UNICODE_STRING, HANDLE, *const ntdll::UNICODE_STRING, *const ntdll::UNICODE_STRING, *const u8, u32, *const u8, u8, *mut u32, *mut NTSTATUS, *mut u8) -> NTSTATUS);
+        named!(NtAccessCheckByTypeAndAuditAlarm, (*const ntdll::UNICODE_STRING, HANDLE, *const ntdll::UNICODE_STRING, *const ntdll::UNICODE_STRING, *const u8, *const u8, u32, u32, u32, *const u8, u32, *const u8, u8, *mut u32, *mut NTSTATUS, *mut u8) -> NTSTATUS);
+        named!(NtCloseObjectAuditAlarm, (*const ntdll::UNICODE_STRING, HANDLE, u8) -> NTSTATUS);
+        named!(NtCreateLowBoxToken, (*mut HANDLE, HANDLE, u32, *const u8, *const u8, u32, *const u8, u32, *const HANDLE) -> NTSTATUS);
+        named!(NtCreateToken, (*mut HANDLE, u32, *const u8, u32, *const u64, *const i64, *const u8, *const u8, *const u8, *const u8, *const u8, *const u8, *const u8) -> NTSTATUS);
+        named!(NtAcceptConnectPort, (*mut HANDLE, usize, *const u8, u8, P, P) -> NTSTATUS);
+        named!(NtAlpcAcceptConnectPort, (*mut HANDLE, HANDLE, u32, R, *const u8, usize, *const u8, *const u8, u8) -> NTSTATUS);
+        named!(NtAlpcConnectPort, (*mut HANDLE, *const u8, R, *const u8, u32, R, *mut u8, *mut usize, *const u8, *mut u8, *const i64) -> NTSTATUS);
+        named!(NtAlpcCreatePort, (*mut HANDLE, R, *const u8) -> NTSTATUS);
+        named!(NtAlpcDisconnectPort, (HANDLE, u32) -> NTSTATUS);
+        named!(NtAlpcImpersonateClientOfPort, (HANDLE, *const u8, usize) -> NTSTATUS);
+        named!(NtAlpcSendWaitReceivePort, (HANDLE, u32, *const u8, *const u8, *mut u8, *mut usize, *mut u8, *const i64) -> NTSTATUS);
+        named!(NtCompleteConnectPort, (HANDLE) -> NTSTATUS);
+        named!(NtConnectPort, (*mut HANDLE, *const u8, *const u8, P, P, *mut u32, *mut u8, *mut u32) -> NTSTATUS);
+        named!(NtCreatePort, (*mut HANDLE, R, u32, u32, u32) -> NTSTATUS);
+        named!(NtImpersonateClientOfPort, (HANDLE, *const u8) -> NTSTATUS);
+        named!(NtListenPort, (HANDLE, *mut u8) -> NTSTATUS);
+        named!(NtReadRequestData, (HANDLE, *const u8, u32, *mut u8, usize, *mut usize) -> NTSTATUS);
+        named!(NtRegisterThreadTerminatePort, (HANDLE) -> NTSTATUS);
+        named!(NtReplyPort, (HANDLE, *const u8) -> NTSTATUS);
+        named!(NtReplyWaitReceivePortEx, (HANDLE, *mut usize, *const u8, *mut u8, *const i64) -> NTSTATUS);
+        named!(NtRequestWaitReplyPort, (HANDLE, *const u8, *mut u8) -> NTSTATUS);
+        named!(NtSecureConnectPort, (*mut HANDLE, *const u8, *const u8, P, R, P, *mut u32, *mut u8, *mut u32) -> NTSTATUS);
+        named!(NtWriteRequestData, (HANDLE, *const u8, u32, *const u8, usize, *mut usize) -> NTSTATUS);
+        named!(NtCreateKey, (*mut HANDLE, u32, R, u32, *const ntdll::UNICODE_STRING, u32, *mut u32) -> NTSTATUS);
+        named!(NtSetInformationKey, (HANDLE, i32, P, u32) -> NTSTATUS);
+        named!(NtCreateKeyTransacted, (*mut HANDLE, u32, R, u32, *const ntdll::UNICODE_STRING, u32, HANDLE, *mut u32) -> NTSTATUS);
+        named!(NtNotifyChangeKey, (HANDLE, HANDLE, R, P, P, u32, u8, P, usize, u8) -> NTSTATUS);
+        named!(NtNotifyChangeMultipleKeys, (HANDLE, u32, P, HANDLE, R, P, P, u32, u8, P, usize, u8) -> NTSTATUS);
+        named!(NtOpenKeyTransacted, (*mut HANDLE, u32, R, HANDLE) -> NTSTATUS);
+        named!(NtOpenKeyTransactedEx, (*mut HANDLE, u32, R, u32, HANDLE) -> NTSTATUS);
+        named!(NtRollbackTransaction, (HANDLE, u8) -> NTSTATUS);
+        named!(NtLoadKey, (R, P) -> NTSTATUS);
+        named!(NtLoadKey2, (R, P, u32) -> NTSTATUS);
+        named!(NtLoadKeyEx, (R, P, u32, HANDLE, HANDLE, u32, *mut HANDLE, P) -> NTSTATUS);
+        named!(NtReplaceKey, (P, HANDLE, P) -> NTSTATUS);
+        named!(NtRestoreKey, (HANDLE, HANDLE, u32) -> NTSTATUS);
+        named!(NtSaveKey, (HANDLE, HANDLE) -> NTSTATUS);
+        named!(NtUnloadKey, (P) -> NTSTATUS);
+        named!(NtGetNlsSectionPtr, (u32, u32, P, *mut P, *mut usize) -> NTSTATUS);
+        named!(NtInitializeNlsFiles, (*mut P, *mut u32, *mut i64) -> NTSTATUS);
+        named!(NtSetDefaultLocale, (u8, u32) -> NTSTATUS);
+        named!(NtSetDefaultUILanguage, (u16) -> NTSTATUS);
+        named!(NtCreatePagingFile, (*const ntdll::UNICODE_STRING, *const i64, *const i64, *mut i64) -> NTSTATUS);
+        named!(NtDisplayString, (*const ntdll::UNICODE_STRING) -> NTSTATUS);
+        named!(NtInitiatePowerAction, (u32, u32, u32, u8) -> NTSTATUS);
+        named!(NtLoadDriver, (*const ntdll::UNICODE_STRING) -> NTSTATUS);
+        named!(NtPowerInformation, (u32, R, u32, P, u32) -> NTSTATUS);
+        named!(NtQuerySystemEnvironmentValue, (*const ntdll::UNICODE_STRING, *mut u16, u32, *mut u32) -> NTSTATUS);
+        named!(NtQuerySystemEnvironmentValueEx, (*const ntdll::UNICODE_STRING, *const u8, P, *mut u32, *mut u32) -> NTSTATUS);
+        named!(NtRaiseHardError, (NTSTATUS, u32, u32, *const usize, u32, *mut u32) -> NTSTATUS);
+        named!(NtSetIntervalProfile, (u32, u32) -> NTSTATUS);
+        named!(NtSetLdtEntries, (u32, u32, u32, u32, u32, u32) -> NTSTATUS);
+        named!(NtSetSystemInformation, (u32, R, u32) -> NTSTATUS);
+        named!(NtSetSystemTime, (*const i64, *mut i64) -> NTSTATUS);
+        named!(NtSetThreadExecutionState, (u32, *mut u32) -> NTSTATUS);
+        named!(NtShutdownSystem, (u32) -> NTSTATUS);
+        named!(NtTraceControl, (u32, R, u32, P, u32, *mut u32) -> NTSTATUS);
+        named!(NtUnloadDriver, (*const ntdll::UNICODE_STRING) -> NTSTATUS);
+        named!(NtWorkerFactoryWorkerReady, (HANDLE) -> NTSTATUS);
+
         // No unclassified Nt*/Zw* export can slip through this inventory.
         for exp in crate::ntdll::EXPORTS {
             if (exp.name.starts_with("Nt") || exp.name.starts_with("Zw"))
@@ -851,13 +1011,10 @@ mod tests {
             }
         }
 
-        // All 62 distinct Win10 22H2 constants in `mod ssn` (57 wired + 5 reserved unimplemented)
+        // All 62 distinct Win10 22H2 constants in `mod ssn` (60 wired + 2 reserved unimplemented)
         // must have strictly distinct SSN values.
         let unimplemented_ssns = [
-            ssn::NT_ACCESS_CHECK,
             ssn::NT_WORKER_FACTORY_WORKER_READY,
-            ssn::NT_CALLBACK_RETURN,
-            ssn::NT_REPLY_WAIT_RECEIVE_PORT,
             ssn::NT_IMPERSONATE_ANONYMOUS_TOKEN,
         ];
         for s in unimplemented_ssns {
@@ -866,6 +1023,27 @@ mod tests {
                 "unimplemented ssn 0x{s:04x} collides with SYSCALL_TABLE or another constant"
             );
             assert!(lookup_by_ssn(s).is_none());
+        }
+    }
+
+    // Explicitly numbered in Wine 12.0-rc2 dlls/ntdll/ntdll.spec.
+    #[test]
+    fn callback_requires_a_frame_and_access_check_requires_privilege_output() {
+        unsafe {
+            assert_eq!(
+                dispatch_nt_syscall(ssn::NT_CALLBACK_RETURN, 0, 1, 1, 0, 0),
+                0xc000_0258u32 as NTSTATUS
+            );
+            assert_eq!(
+                dispatch_nt_syscall(ssn::NT_REPLY_WAIT_RECEIVE_PORT, 0, 0, 0, 0, 0),
+                0xc000_0008u32 as NTSTATUS
+            );
+            with_guest_stack(&[0, 0, 0, 0], true, |rsp| {
+                assert_eq!(
+                    dispatch_nt_syscall(ssn::NT_ACCESS_CHECK, 0, 0, 0, 0, rsp),
+                    0xc000_0005u32 as NTSTATUS
+                );
+            });
         }
     }
 
@@ -895,10 +1073,7 @@ mod tests {
             // Reserved unimplemented SSNs must honestly return STATUS_NOT_IMPLEMENTED and
             // record in UNHANDLED_SSNS_SEEN.
             for unimpl_ssn in [
-                ssn::NT_ACCESS_CHECK,
                 ssn::NT_WORKER_FACTORY_WORKER_READY,
-                ssn::NT_CALLBACK_RETURN,
-                ssn::NT_REPLY_WAIT_RECEIVE_PORT,
                 ssn::NT_IMPERSONATE_ANONYMOUS_TOKEN,
             ] {
                 assert_eq!(
@@ -911,7 +1086,7 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
                 .unwrap_or_default();
-            assert!(seen_after.contains(&ssn::NT_ACCESS_CHECK));
+            assert!(seen_after.contains(&ssn::NT_WORKER_FACTORY_WORKER_READY));
             assert!(seen_after.contains(&ssn::NT_IMPERSONATE_ANONYMOUS_TOKEN));
         }
     }

@@ -16,14 +16,66 @@ use super::nsi::{
 };
 
 mod adapters;
+pub(super) mod admin;
 mod changes;
+mod echo;
+mod estats;
 mod icmp;
 mod netio;
 mod params;
+mod pf;
 mod stats;
+pub(super) mod tables;
 mod transport;
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+// @exports GetPerTcpConnectionEStats GetPerTcp6ConnectionEStats SetPerTcpConnectionEStats SetPerTcp6ConnectionEStats SetTcpEntry
+pub use estats::{
+    GetPerTcp6ConnectionEStats, GetPerTcpConnectionEStats, SetPerTcp6ConnectionEStats,
+    SetPerTcpConnectionEStats, SetTcpEntry,
+};
+
+// @exports CreateIpForwardEntry SetIpForwardEntry DeleteIpForwardEntry
+// @exports CreateIpNetEntry SetIpNetEntry DeleteIpNetEntry FlushIpNetTable SendARP
+pub use tables::{
+    CreateIpForwardEntry, CreateIpNetEntry, DeleteIpForwardEntry, DeleteIpNetEntry,
+    FlushIpNetTable, SendARP, SetIpForwardEntry, SetIpNetEntry,
+};
+
+// @exports IcmpSendEcho IcmpSendEcho2 IcmpSendEcho2Ex Icmp6SendEcho2 GetRTTAndHopCount
+pub use echo::{GetRTTAndHopCount, Icmp6SendEcho2, IcmpSendEcho, IcmpSendEcho2, IcmpSendEcho2Ex};
+// @exports do_echo_rep do_echo_req register_icmp
+pub use icmp::{do_echo_rep, do_echo_req, register_icmp};
+// @exports AddIPAddress DeleteIPAddress SetIfEntry SetCurrentThreadCompartmentId SetIpTTL SetIpStatistics
+// @exports GetUniDirectionalAdapterInfo IpRenewAddress IpReleaseAddress EnableRouter UnenableRouter
+// @exports CreateProxyArpEntry DeleteProxyArpEntry
+pub use admin::{
+    AddIPAddress, CreateProxyArpEntry, DeleteIPAddress, DeleteProxyArpEntry, EnableRouter,
+    GetUniDirectionalAdapterInfo, IpReleaseAddress, IpRenewAddress, SetCurrentThreadCompartmentId,
+    SetIfEntry, SetIpStatistics, SetIpTTL, UnenableRouter,
+};
+
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "_PfBindInterfaceToIPAddress@12",
+        ptr: crate::Ptr(pf::PfBindInterfaceToIPAddress as *const ()),
+    },
+    crate::Export {
+        name: "_PfBindInterfaceToIndex@16",
+        ptr: crate::Ptr(pf::PfBindInterfaceToIndex as *const ()),
+    },
+    crate::Export {
+        name: "_PfCreateInterface@24",
+        ptr: crate::Ptr(pf::PfCreateInterface as *const ()),
+    },
+    crate::Export {
+        name: "_PfDeleteInterface@4",
+        ptr: crate::Ptr(pf::PfDeleteInterface as *const ()),
+    },
+    crate::Export {
+        name: "_PfUnBindInterface@4",
+        ptr: crate::Ptr(pf::PfUnBindInterface as *const ()),
+    },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 const ERROR_SUCCESS: u32 = 0;
@@ -1348,7 +1400,7 @@ pub unsafe extern "win64" fn GetIpAddrTable(ip_addr_table: *mut u8, size: *mut u
         (row.add(0x0C) as *mut u32).write_unaligned(1); // dwBCastAddr
         (row.add(0x10) as *mut u32).write_unaligned(65535); // dwReasmSize
         (row.add(0x14) as *mut u16).write_unaligned(0); // unused1
-        (row.add(0x16) as *mut u16).write_unaligned(0x0001); // wType = MIB_IPADDR_PRIMARY
+        (row.add(0x16) as *mut u16).write_unaligned(admin::address_type(if_index, addr));
     }
 
     ERROR_SUCCESS
@@ -1386,14 +1438,15 @@ fn legacy_ipv4_routes(
                 .map_or([0; 4], |ip| ip.addr);
             (local, MIB_IPROUTE_TYPE_DIRECT, MIB_IPROUTE_PROTO_LOCAL)
         };
+        let manual_metric = tables::manual_metric(&route, ifaces);
         ForwardRow {
             dest: route.prefix,
             mask,
             next_hop,
             if_index: route.if_index,
             route_type,
-            proto,
-            metric1: route.metric,
+            proto: if manual_metric.is_some() { MIB_IPROUTE_PROTO_NETMGMT } else { proto },
+            metric1: manual_metric.unwrap_or(route.metric),
         }
     }).collect()
 }

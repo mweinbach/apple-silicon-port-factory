@@ -8,8 +8,9 @@
 //! Greg Turner and 2003-2006 CodeWeavers. LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
 
 pub(in super::super) mod client;
+pub(in super::super) mod local;
 mod record;
-pub(super) mod stubless;
+pub(in super::super) mod stubless;
 
 use record::{Record, Value};
 
@@ -50,9 +51,12 @@ const RETURN: u16 = 32;
 const BASETYPE: u16 = 64;
 const SIMPLE_REF: u16 = 0x100;
 const SERVER_ALLOC_8: u16 = 0x2000;
-// call_guest8 supplies This and seven arguments. The last description
-// occupies the result slot in the format string, not an argument register.
-const MAX_PARAMS: usize = 8;
+// The object path accepts This and seven arguments. Ordinary ncalrpc
+// managers may also use the integer/pointer dispatcher's wider signatures.
+// A final return description has no corresponding argument register.
+const MAX_OBJECT_PARAMS: usize = 8;
+const MAX_LOCAL_ARGS: usize = 13;
+const MAX_PARAMS: usize = MAX_LOCAL_ARGS + 1;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -69,8 +73,8 @@ impl Param {
         u16::from_le_bytes([self.code, self.reserved]) as usize
     }
 
-    unsafe fn validate(self, desc: usize, index: usize, last: bool) -> Result<Option<Record>> {
-        if self.stack as usize != (index + 1) * 8 {
+    unsafe fn validate(self, desc: usize, offset: usize, last: bool) -> Result<Option<Record>> {
+        if self.stack as usize != offset {
             return Err(BAD);
         }
         if self.attr & BASETYPE == 0 {
@@ -186,7 +190,7 @@ impl Procedure {
         // Wine ndr_typelib.c emits MustSize on both directions and
         // every base type. Accept only that complete x64 descriptor.
         let typelib = oif == 0x47 && oi == OI_OBJECT_V2 && client_bytes == 0 && server_bytes == 0;
-        if (!typelib && oif & !OIF_EXTENSIONS != OIF_RETURN) || count > MAX_PARAMS {
+        if (!typelib && oif & !(OIF_EXTENSIONS | 0x20) != OIF_RETURN) || count > MAX_OBJECT_PARAMS {
             return Err(UNSUPPORTED);
         }
         if op < 3 || count == 0 || stack as usize != (count + 1) * 8 {
@@ -220,7 +224,7 @@ impl Procedure {
                 // wire_size always calculates the actual widths here.
                 param.attr &= !MUST_SIZE;
             }
-            records[i] = param.validate(desc, i, i == count - 1)?;
+            records[i] = param.validate(desc, (i + 1) * 8, i == count - 1)?;
         }
         Ok(Self {
             desc,

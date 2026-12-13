@@ -98,6 +98,7 @@ pub(in super::super::super) unsafe fn out(stub: usize, format: usize, arg: usize
         0x21 => complex::output_size(complex::Form::Array, stub, format)?,
         0x2a => unions::output_size(unions::Form::Encapsulated, stub, format)?,
         0x2b => unions::output_size(unions::Form::NonEncapsulated, stub, format)?,
+        0xb1 => hard::output_size(stub, format)?,
         0x2d | 0x2e | 0xb4 => {
             // The presented size, not the transmitted size, describes ArgAddr.
             let bytes = read::<u16>(format, 4)? as usize;

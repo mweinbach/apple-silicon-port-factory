@@ -177,7 +177,7 @@ pub(super) fn remember(m: &std::fs::Metadata, flags: u32, name: &str) {
 }
 
 pub(super) fn mount(name: &str) -> Result<(String, PathBuf), u32> {
-    let absolute = path::absolute(name).to_ascii_uppercase();
+    let absolute = super::guest_dos_target(path::absolute(name)).to_ascii_uppercase();
     let (prefix, root) = path::list_mounts()
         .into_iter()
         .find_map(|(prefix, mount)| {

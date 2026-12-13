@@ -1,0 +1,153 @@
+// Synthetic metadata-only PE32+ image. The public key and PKCS#1 signature
+// are generated with OpenSSL. No private key, executable code or entry point.
+#undef _WIN32_WINNT
+#include "check.h"
+#include <cor.h>
+#include <fusion.h>
+
+typedef HRESULT (WINAPI *open_fn)(LPCWSTR, const GUID *, void **);
+typedef HRESULT (WINAPI *init_fn)(DWORD);
+static const GUID asmi = {0xee62470b,0xe94b,0x424e,{0x9b,0x7c,0x2f,0,0xc9,0x24,0x9f,0x93}};
+static const GUID aname = {0xcd193bc0,0xb4bc,0x11d2,{0x98,0x33,0,0xc0,0x4f,0xc3,0x1d,0x2e}};
+
+typedef BOOLEAN (WINAPI *verify_mem_fn)(const BYTE *, DWORD, DWORD, DWORD *);
+typedef BOOLEAN (WINAPI *verify_fn)(LPCWSTR, DWORD, DWORD *);
+typedef BOOLEAN (WINAPI *verify_ex_fn)(LPCWSTR, BOOLEAN, BOOLEAN *);
+typedef BOOLEAN (WINAPI *compare_fn)(LPCWSTR, LPCWSTR, DWORD *);
+typedef BOOLEAN (WINAPI *blob_fn)(const BYTE *, DWORD, BYTE *, DWORD *);
+typedef BOOLEAN (WINAPI *size_fn)(const BYTE *, DWORD, DWORD *);
+typedef HRESULT (WINAPI *hash_fn)(LPCWSTR, DWORD *, BYTE *, DWORD, DWORD *);
+typedef HRESULT (WINAPI *error_fn)(void);
+
+static const BYTE signature[128] = {
+    0xe9,0x72,0x9f,0xfd,0x31,0x06,0x88,0xcc,0x49,0x31,0xde,0xd5,0xbd,0x07,0xfb,0x47,
+    0xab,0xb6,0xb7,0x12,0xef,0xd0,0xc4,0x70,0xaa,0x78,0x4c,0x38,0xba,0x57,0x8d,0x80,
+    0xaf,0xfb,0xdd,0xca,0x4b,0x9f,0x19,0xe9,0x58,0x4c,0xbc,0xc8,0x17,0x82,0x95,0x17,
+    0xa9,0x66,0x29,0x00,0xbe,0x88,0x54,0x2a,0xf4,0x79,0x46,0x2e,0x60,0x8f,0xa9,0xb5,
+    0xb2,0xad,0x6a,0x3e,0x12,0x2d,0xe4,0xf8,0xd5,0x00,0x0b,0xf1,0x10,0xc3,0x9b,0x3f,
+    0xa1,0x66,0x13,0x3e,0xc3,0x67,0xfa,0x23,0x7b,0x81,0xa4,0x3a,0xaf,0xb1,0x61,0x86,
+    0x32,0x7a,0x63,0x65,0xc2,0xc4,0x6e,0x8c,0x1c,0x78,0xa1,0x03,0xd1,0x08,0xee,0x1c,
+    0x4c,0x1b,0x32,0x4c,0xed,0x42,0xec,0x62,0xd6,0x82,0x55,0x0c,0x42,0x99,0xb1,0x88
+};
+static const BYTE public_key[160] = {
+    0x00,0x24,0x00,0x00,0x04,0x80,0x00,0x00,0x94,0x00,0x00,0x00,0x06,0x02,0x00,0x00,
+    0x00,0x24,0x00,0x00,0x52,0x53,0x41,0x31,0x00,0x04,0x00,0x00,0x01,0x00,0x01,0x00,
+    0xdb,0xe6,0x34,0x0f,0x35,0xad,0x4a,0x27,0x91,0xa1,0x74,0xef,0x4a,0x2b,0x63,0x9e,
+    0x64,0xac,0xb5,0x22,0x89,0x4a,0x3d,0x0a,0xff,0x3f,0x9d,0x23,0x5b,0x79,0x86,0x1e,
+    0xf3,0xcc,0xc9,0xa8,0x5c,0xec,0x40,0xff,0x0b,0x04,0x2b,0x58,0xf7,0xaa,0x08,0x97,
+    0x1a,0x33,0x09,0xbe,0xc8,0x1d,0xdf,0xb5,0x36,0x70,0xb1,0xe9,0x72,0x80,0x22,0x32,
+    0x91,0x96,0xf4,0x6f,0xda,0xe7,0xc0,0xdd,0x9d,0x41,0xe6,0x3e,0x21,0x83,0xc1,0x77,
+    0xb2,0x0b,0x46,0xda,0xbc,0x04,0xe5,0x91,0x34,0x41,0x09,0xc1,0xa0,0x17,0xb2,0x28,
+    0x5a,0x81,0xfb,0xff,0xa0,0xdd,0xeb,0x9c,0x9c,0xb0,0x91,0x96,0x59,0x31,0x55,0x8a,
+    0xa9,0xc3,0xa3,0x31,0x65,0x9c,0xf0,0x90,0xb8,0x2b,0xf9,0x81,0x95,0xa5,0xc2,0xb4
+};
+static const BYTE metadata_sha1[20] = {
+    0x35,0x0d,0xdf,0x75,0x5f,0x47,0x78,0xcd,0x68,0xa9,0xc5,0x83,0x92,0xfa,0xf8,0xe7,
+    0x9d,0x70,0xf2,0xb1
+};
+static BYTE image[1536] = {
+    [0]=0x4d, [1]=0x5a, [60]=0x80, [128]=0x50, [129]=0x45, [132]=0x64, [133]=0x86,
+    [134]=0x01, [148]=0xf0, [150]=0x22, [151]=0x20, [152]=0x0b, [153]=0x02, [179]=0x40,
+    [180]=0x01, [185]=0x10, [189]=0x02, [209]=0x20, [213]=0x02, [220]=0x03, [260]=0x10,
+    [377]=0x10, [380]=0x48, [392]=0x2e, [393]=0x6d, [394]=0x65, [395]=0x74, [396]=0x61,
+    [401]=0x04, [405]=0x10, [409]=0x04, [413]=0x02, [428]=0x40, [431]=0x40, [512]=0x48,
+    [516]=0x02, [518]=0x05, [520]=0x80, [521]=0x10, [524]=0x30, [525]=0x01, [528]=0x09,
+    [545]=0x13, [548]=0x80, [640]=0x42, [641]=0x53, [642]=0x4a, [643]=0x42, [644]=0x01,
+    [646]=0x01, [652]=0x0c, [656]=0x76, [657]=0x34, [658]=0x2e, [659]=0x30, [660]=0x2e,
+    [661]=0x33, [662]=0x30, [663]=0x33, [664]=0x31, [665]=0x39, [670]=0x03, [672]=0x50,
+    [676]=0x34, [680]=0x23, [681]=0x7e, [684]=0x84, [688]=0x08, [692]=0x23, [693]=0x53,
+    [694]=0x74, [695]=0x72, [696]=0x69, [697]=0x6e, [698]=0x67, [699]=0x73, [704]=0x8c,
+    [708]=0xa4, [712]=0x23, [713]=0x42, [714]=0x6c, [715]=0x6f, [716]=0x62, [724]=0x02,
+    [727]=0x01, [732]=0x01, [744]=0x01, [748]=0x04, [749]=0x80, [752]=0x01, [760]=0x01,
+    [764]=0x01, [766]=0x01, [773]=0x50, [774]=0x72, [775]=0x6f, [776]=0x62, [777]=0x65,
+    [781]=0x80, [782]=0xa0,
+};
+
+
+static BOOL write_image(LPCWSTR path) {
+    HANDLE file = CreateFileW(path,GENERIC_WRITE,0,NULL,TRUNCATE_EXISTING,FILE_ATTRIBUTE_TEMPORARY,NULL);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD n = 0;
+    BOOL ok = WriteFile(file,image,sizeof(image),&n,NULL);
+    CloseHandle(file);
+    return ok && n == sizeof(image);
+}
+
+int main(void) {
+    CHECK(is_port_builtin(GetModuleHandleA("kernel32.dll")));
+    HMODULE shim = LoadLibraryW(L"mscoree.dll");
+    HMODULE core = LoadLibraryW(L"mscorwks.dll");
+    CHECK(shim && core);
+    verify_mem_fn memory = (verify_mem_fn)(void *)GetProcAddress(core,"StrongNameSignatureVerificationFromImage");
+    verify_fn verify = (verify_fn)(void *)GetProcAddress(shim,"StrongNameSignatureVerification");
+    verify_ex_fn verify_ex = (verify_ex_fn)(void *)GetProcAddress(core,"StrongNameSignatureVerificationEx");
+    size_fn size = (size_fn)(void *)GetProcAddress(shim,"StrongNameSignatureSize");
+    compare_fn compare = (compare_fn)(void *)GetProcAddress(core,"StrongNameCompareAssemblies");
+    blob_fn blob = (blob_fn)(void *)GetProcAddress(shim,"StrongNameGetBlobFromImage");
+    hash_fn hash = (hash_fn)(void *)GetProcAddress(shim,"GetHashFromAssemblyFileW");
+    error_fn error = (error_fn)(void *)GetProcAddress(shim,"StrongNameErrorInfo");
+    CHECK(memory && verify && verify_ex && size && compare && blob && hash && error);
+    memcpy(image+783,public_key,sizeof(public_key));
+    memcpy(image+1280,signature,sizeof(signature));
+    DWORD n = 1234;
+    CHECK(!size(public_key,15,&n) && n == 1234 && error() == (HRESULT)0x8013141e);
+    CHECK(size(public_key,sizeof(public_key),&n) && n == 128);
+    CHECK(!memory(image,511,1,&n) && n == 128 && error() == (HRESULT)0x8013141d);
+    CHECK(memory(image,sizeof(image),1,&n) && n == 1);
+    image[216] = 0x55; // PE checksum
+    image[296] = 0x33; // certificate table directory
+    image[500] = 0x44; // header alignment padding
+    CHECK(memory(image,sizeof(image),1,&n) && n == 1);
+    BYTE output[1457];
+    memset(output,0xa5,sizeof(output));
+    n = 12;
+    CHECK(!blob(image,sizeof(image),output,&n) && n == 1456 && output[0] == 0xa5);
+    CHECK(blob(image,sizeof(image),output,&n) && n == 1456 && output[n] == 0xa5);
+    CHECK(!output[216] && !output[296] && !memcmp(output+432,image+512,1024));
+    image[1500] ^= 1;
+    CHECK(!memory(image,sizeof(image),0,&n) && !n && error() == (HRESULT)0x8013141a);
+    image[1500] ^= 1;
+    WCHAR dir[MAX_PATH], first[MAX_PATH], second[MAX_PATH];
+    CHECK(GetTempPathW(MAX_PATH,dir));
+    CHECK(GetTempFileNameW(dir,L"sn1",0,first) && GetTempFileNameW(dir,L"sn2",0,second));
+    CHECK(write_image(first));
+    image[1280] ^= 1;
+    CHECK(write_image(second));
+    BYTE ok[3] = {0xaa,0,0xab};
+    CHECK(verify(first,1,&n) && n == 1);
+    CHECK(verify_ex(first,TRUE,ok+1) && ok[1] == 1 && ok[0] == 0xaa && ok[2] == 0xab);
+    CHECK(!verify(second,1,&n) && !n && error() == (HRESULT)0x8013141a);
+    CHECK(compare(first,second,&n) && n == 2);
+    DWORD id = 0;
+    CHECK(hash(first,&id,output,20,&n) == S_OK && id == 0x8004 && n == 20);
+    CHECK(!memcmp(output,metadata_sha1,20));
+    open_fn open = (open_fn)(void *)GetProcAddress(core,"GetAssemblyMDImport");
+    open_fn identity = (open_fn)(void *)GetProcAddress(core,"GetAssemblyIdentityFromFile");
+    init_fn init = (init_fn)(void *)GetProcAddress(core,"CoInitializeEE");
+    CHECK(open && identity && init);
+    IAssemblyName *name;
+    IMetaDataAssemblyImport *a;
+    CHECK(identity(first,&aname,(void **)&name) == S_OK && name);
+    WCHAR display[256];
+    n = 256;
+    CHECK(name->lpVtbl->GetDisplayName(name,display,&n,7) == S_OK);
+    CHECK(!wcsncmp(display,L"Probe, Version=1.0.0.0, Culture=neutral, PublicKeyToken=",55));
+    CHECK(!name->lpVtbl->Release(name));
+    CHECK(open(first,&asmi,(void **)&a) == S_OK && a);
+    CHECK(DeleteFileW(second) && CreateDirectoryW(second,NULL));
+    WCHAR dll[MAX_PATH+12];
+    wcscpy(dll,second);
+    wcscat(dll,L"\\Probe.dll");
+    CHECK(MoveFileW(first,dll));
+    IUnknown *result = NULL;
+    ULONG found = 91;
+    CHECK(a->lpVtbl->FindAssembliesByName(a,second,NULL,display,&result,1,&found) == CO_E_NOTINITIALIZED && !found);
+    CHECK(SUCCEEDED(init(0)));
+    CHECK(a->lpVtbl->FindAssembliesByName(a,second,L"..",display,&result,1,&found) == E_INVALIDARG && !found);
+    CHECK(a->lpVtbl->FindAssembliesByName(a,second,NULL,L"Probe, Version=3.0",&result,1,&found) == S_FALSE && !found);
+    CHECK(a->lpVtbl->FindAssembliesByName(a,second,NULL,display,&result,1,&found) == S_OK && found == 1 && result);
+    CHECK(!result->lpVtbl->Release(result) && !a->lpVtbl->Release(a));
+    CHECK(DeleteFileW(dll) && RemoveDirectoryW(second));
+    puts("PASS clr_strongname");
+    return 0;
+}

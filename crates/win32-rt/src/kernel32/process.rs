@@ -16,7 +16,45 @@ use std::sync::{Arc, OnceLock};
 mod appmodel;
 mod affinity_update;
 mod binary_type;
+pub(crate) mod child;
+mod recovery;
+pub(crate) use recovery::recover_submitted_application;
+// @exports ApplicationRecoveryFinished ApplicationRecoveryInProgress
+// @exports RegisterApplicationRecoveryCallback
+pub use recovery::{
+    ApplicationRecoveryFinished, ApplicationRecoveryInProgress,
+    RegisterApplicationRecoveryCallback,
+};
+
+mod power;
+// @exports PowerSetRequest PowerCreateRequest PowerClearRequest GetDevicePowerState
+// @exports RequestDeviceWakeup CancelDeviceWakeupRequest RequestWakeupLatency
+// @exports IsSystemResumeAutomatic SetSystemPowerState
+pub use power::{
+    PowerSetRequest, PowerCreateRequest, PowerClearRequest, GetDevicePowerState,
+    RequestDeviceWakeup, CancelDeviceWakeupRequest, RequestWakeupLatency, IsSystemResumeAutomatic,
+    SetSystemPowerState,
+};
+
+mod debug;
+// @exports ContinueDebugEvent WaitForDebugEvent WaitForDebugEventEx DebugSetProcessKillOnExit
+// @exports DebugBreakProcess
+pub use debug::{
+    ContinueDebugEvent, WaitForDebugEvent, WaitForDebugEventEx, DebugSetProcessKillOnExit,
+    DebugBreakProcess,
+};
+
+mod fail_fast;
+// @exports RaiseFailFastException
+pub use fail_fast::RaiseFailFastException;
 mod snapshot;
+mod start;
+// @exports CreateProcessInternalA CreateProcessInternalW CreateProcessAsUserA CreateProcessAsUserW
+// @exports FatalExit RegisterWaitForInputIdle WinExec LoadModule Toolhelp32ReadProcessMemory
+pub use start::{
+    CreateProcessAsUserA, CreateProcessAsUserW, CreateProcessInternalA, CreateProcessInternalW,
+    FatalExit, LoadModule, RegisterWaitForInputIdle, Toolhelp32ReadProcessMemory, WinExec,
+};
 mod toolhelp;
 pub use appmodel::PackageId;
 
@@ -147,7 +185,10 @@ unsafe fn set_environment_strings(env: *const c_void, unicode: bool) -> BOOL {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     };
-    pr::set_current_env(vars);
+    if !pr::set_current_env(vars) {
+        set_err(err::ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     TRUE
 }
 
@@ -506,17 +547,31 @@ pub(crate) fn find_child_process(pid: u32) -> Option<Arc<ChildProcessObj>> {
     obj
 }
 
-pub unsafe extern "win64" fn OpenProcess(_access: u32, inherit: BOOL, pid: u32) -> HANDLE {
+pub unsafe extern "win64" fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE {
     let flags = if inherit != 0 { handles::HANDLE_FLAG_INHERIT } else { 0 };
+    let grant = if access == 0 { 0 } else {
+        match crate::ntdll::user_process::map_process_access(access) {
+            Ok(grant) => grant,
+            Err(status) => {
+                set_err(crate::ntdll::RtlNtStatusToDosError(status));
+                return std::ptr::null_mut();
+            }
+        }
+    };
+    let open = |obj: Arc<dyn KObject>| {
+        let handle = handles::insert_with_flags(obj, flags);
+        crate::ntdll::user_process::record_handle_access(handle, grant);
+        handle
+    };
     if pid == std::process::id() {
-        return handles::insert_with_flags(current_process_object(), flags);
+        return open(current_process_object());
     }
     if pid == 0 {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
     if let Some(child) = find_child_process(pid) {
-        return handles::insert_with_flags(child, flags);
+        return open(child);
     }
     log::debug!("OpenProcess({pid}): not our process or known child");
     set_err(err::ERROR_ACCESS_DENIED);
@@ -711,29 +766,36 @@ pub unsafe extern "win64" fn GetProcessAffinityMask(h: HANDLE, proc_mask: *mut u
 }
 
 pub unsafe extern "win64" fn SetProcessAffinityMask(h: HANDLE, mask: usize) -> BOOL {
+    match apply_process_affinity(h, mask) {
+        Ok(_) => TRUE,
+        Err(status) => super::guest::fail(status),
+    }
+}
+
+// Return the previous mask while holding the same job lock used to
+// validate and apply the change. KernelBase exposes it as GROUP_AFFINITY.
+pub(crate) fn apply_process_affinity(h: HANDLE, mask: usize) -> Result<usize, u32> {
     if !is_self(h) {
-        set_err(if handles::get_as::<ChildProcessObj>(h).is_some() {
+        return Err(if handles::get_as::<ChildProcessObj>(h).is_some() {
             err::ERROR_ACCESS_DENIED
         } else {
             err::ERROR_INVALID_HANDLE
         });
-        return FALSE;
     }
     let sm = system_affinity_mask();
     if mask == 0 || (mask & !sm) != 0 {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return Err(err::ERROR_INVALID_PARAMETER);
     }
     let _aff_guard = crate::thread::defer_lock(job_affinity_lock());
     if let Some((job_mask, allow_subset)) = job_affinity_constraint() {
         if (mask & !job_mask) != 0 || (!allow_subset && mask != job_mask) {
-            set_err(err::ERROR_ACCESS_DENIED);
-            return FALSE;
+            return Err(err::ERROR_ACCESS_DENIED);
         }
     }
+    let previous = current_process_affinity_mask();
     PROCESS_AFFINITY_MASK.store(mask, Ordering::Release);
     clamp_live_thread_affinities(mask);
-    TRUE
+    Ok(previous)
 }
 
 static PRIORITY_CLASS: AtomicU32 = AtomicU32::new(0x20); // NORMAL_PRIORITY_CLASS
@@ -853,16 +915,23 @@ pub unsafe extern "win64" fn GetProcessPriorityBoost(h: HANDLE, disabled: *mut B
     TRUE
 }
 
-pub unsafe extern "win64" fn SetProcessWorkingSetSize(_h: HANDLE, _min: usize, _max: usize) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn SetProcessWorkingSetSize(h: HANDLE, min: usize, max: usize) -> BOOL {
+    SetProcessWorkingSetSizeEx(h, min, max, 0)
 }
-pub unsafe extern "win64" fn SetProcessWorkingSetSizeEx(_h: HANDLE, _min: usize, _max: usize, _f: u32) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn SetProcessWorkingSetSizeEx(h: HANDLE, min: usize, max: usize, flags: u32) -> BOOL {
+    super::psapi::set_limits(h, min, max, flags)
 }
-pub unsafe extern "win64" fn GetProcessWorkingSetSize(_h: HANDLE, min: *mut usize, max: *mut usize) -> BOOL {
-    *min = 200 << 10;
-    *max = 1380 << 10;
-    TRUE
+pub unsafe extern "win64" fn GetProcessWorkingSetSize(h: HANDLE, min: *mut usize, max: *mut usize) -> BOOL {
+    super::psapi::get_limits(h, min, max, std::ptr::null_mut())
+}
+pub unsafe extern "win64" fn GetProcessWorkingSetSizeEx(
+    h: HANDLE, min: *mut usize, max: *mut usize, flags: *mut u32,
+) -> BOOL {
+    if flags.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    super::psapi::get_limits(h, min, max, flags)
 }
 pub unsafe extern "win64" fn SetProcessDEPPolicy(_f: u32) -> BOOL {
     TRUE
@@ -1216,6 +1285,23 @@ struct ProcThreadAttrEntry {
 fn attr_list_bytes(count: u32) -> Option<usize> {
     std::mem::size_of::<ProcThreadAttrHeader>()
         .checked_add((count as usize).checked_mul(std::mem::size_of::<ProcThreadAttrEntry>())?)
+}
+
+// Only empty process-attribute lists are interchangeable with the thread form.
+// Never reinterpret process-only handle inheritance or mitigation attributes.
+pub(super) unsafe fn validate_thread_attributes(list: *const c_void) -> Result<(), u32> {
+    if list.is_null() {
+        return Ok(());
+    }
+    let bytes = super::guest::read::<16>(list.cast())?;
+    let header = std::ptr::read_unaligned(bytes.as_ptr().cast::<ProcThreadAttrHeader>());
+    if header.magic != PROC_THREAD_ATTR_MAGIC || header.count > header.capacity {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    if header.count != 0 {
+        return Err(err::ERROR_NOT_SUPPORTED);
+    }
+    Ok(())
 }
 
 pub unsafe extern "win64" fn InitializeProcThreadAttributeList(
@@ -2491,6 +2577,8 @@ fn self_rusage_snapshot() -> (u64, u64, u64) {
 }
 
 struct JobState {
+    restrict_user_handles: bool,
+    user_grants: std::collections::HashSet<usize>,
     basic_limits: [u8; 64],
     completion_port: Option<(usize, Arc<crate::kernel32::file::IoCompletionPort>)>,
     group_ids: Vec<u16>,
@@ -2508,6 +2596,8 @@ struct JobState {
 impl JobState {
     fn new(name: Option<String>) -> Self {
         Self {
+            restrict_user_handles: false,
+            user_grants: std::collections::HashSet::new(),
             basic_limits: [0u8; 64],
             completion_port: None,
             group_ids: vec![0],
@@ -2638,6 +2728,23 @@ impl JobObj {
         obj
     }
 
+    pub(crate) fn nt_name(&self) -> Option<String> {
+        let state = crate::thread::defer_lock(&self.state);
+        state.name.as_ref().map(|name| format!(r"\BaseNamedObjects\{name}"))
+    }
+
+    /// Native job termination is scoped to the issuing guest. Snapshot
+    /// membership without operating on any externally hosted children.
+    pub(crate) fn local_termination_target(&self) -> Option<bool> {
+        let state = crate::thread::defer_lock(&self.state);
+        if state.members.iter().any(|member| {
+            matches!(member, JobMember::Child(child) if child.current_exit_code().is_none())
+        }) {
+            return None;
+        }
+        Some(state.contains_pid(std::process::id()))
+    }
+
     fn terminate_children(&self, exit_code: u32) -> bool {
         let children: Vec<Arc<ChildProcessObj>> = {
             let mut st = crate::thread::defer_lock(&self.state);
@@ -2751,6 +2858,36 @@ fn all_jobs() -> &'static std::sync::Mutex<Vec<std::sync::Weak<JobObj>>> {
 fn active_jobs() -> &'static std::sync::Mutex<Vec<Arc<JobObj>>> {
     static ACTIVE: OnceLock<std::sync::Mutex<Vec<Arc<JobObj>>>> = OnceLock::new();
     ACTIVE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+// USER handles are scoped to the guest. All application windows, hooks and
+// broadcasts currently belong to this process. The desktop HWND belongs to
+// the session, outside every application job. Do not use host PIDs or host UI
+// for access decisions about that window.
+pub(crate) fn job_allows_session_handle(handle: usize) -> bool {
+    let pid = std::process::id();
+    let active = crate::thread::defer_lock(active_jobs());
+    active.iter().all(|job| {
+        let state = crate::thread::defer_lock(&job.state);
+        !state.restrict_user_handles || !state.contains_pid(pid) || state.user_grants.contains(&handle)
+    })
+}
+
+pub(crate) fn grant_user_handle(job: HANDLE, handle: usize, grant: bool) -> Result<(), u32> {
+    let job = handles::get_as::<JobObj>(job).ok_or(err::ERROR_INVALID_HANDLE)?;
+    let mut state = crate::thread::defer_lock(&job.state);
+    if !state.restrict_user_handles {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    if grant {
+        if !state.user_grants.contains(&handle) {
+            state.user_grants.try_reserve(1).map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
+            state.user_grants.insert(handle);
+        }
+    } else {
+        state.user_grants.remove(&handle);
+    }
+    Ok(())
 }
 
 fn retain_active_job(j: &Arc<JobObj>) {
@@ -2986,17 +3123,24 @@ pub unsafe extern "win64" fn SetInformationJobObject(job: HANDLE, class: u32, in
             SetJobInput::BasicLimits(buf)
         }
         4 => {
-            // JobObjectBasicUIRestrictions (4 bytes): accepting 0 (no restrictions) is truthful;
-            // non-zero UI restrictions are not enforced by user32.
+            // JOB_OBJECT_UILIMIT_HANDLES. Reject unrelated masks atomically.
             if len != 4 {
                 set_err(err::ERROR_BAD_LENGTH);
                 return FALSE;
             }
+            if !crate::user32::guest::valid(bytes as usize, 4, false) {
+                set_err(err::ERROR_NOACCESS);
+                return FALSE;
+            }
             let mask = std::ptr::read_unaligned(bytes as *const u32);
-            if mask != 0 {
-                log::warn!("SetInformationJobObject(JobObjectBasicUIRestrictions, mask=0x{mask:x}): UI restrictions are not enforced");
+            if mask & !1 != 0 {
                 set_err(err::ERROR_NOT_SUPPORTED);
                 return FALSE;
+            }
+            let mut state = crate::thread::defer_lock(&j.state);
+            state.restrict_user_handles = mask != 0;
+            if mask == 0 {
+                state.user_grants.clear();
             }
             return TRUE;
         }
@@ -3473,13 +3617,13 @@ pub unsafe extern "win64" fn QueryInformationJobObject(
             TRUE
         }
         4 => {
-            // JobObjectBasicUIRestrictions (4 bytes): 0 = no UI restrictions active.
             if len < 4 {
                 put_ret(4);
                 set_err(err::ERROR_BAD_LENGTH);
                 return FALSE;
             }
-            std::ptr::write_unaligned(out as *mut u32, 0);
+            let mask = crate::thread::defer_lock(&j.state).restrict_user_handles as u32;
+            std::ptr::write_unaligned(out as *mut u32, mask);
             put_ret(4);
             TRUE
         }
@@ -4945,11 +5089,9 @@ pub unsafe extern "win64" fn UnregisterApplicationRestart() -> HRESULT {
 
 const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
 const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
-const ES_USER_PRESENT: u32 = 0x0000_0004;
 const ES_AWAYMODE_REQUIRED: u32 = 0x0000_0040;
 const ES_CONTINUOUS: u32 = 0x8000_0000;
-const ES_ACTIVE_MASK: u32 =
-    ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_USER_PRESENT | ES_AWAYMODE_REQUIRED;
+const ES_ACTIVE_MASK: u32 = ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_AWAYMODE_REQUIRED;
 const ES_VALID_MASK: u32 = ES_ACTIVE_MASK | ES_CONTINUOUS;
 
 fn thread_execution_states() -> &'static std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, u32>> {
@@ -4990,11 +5132,13 @@ pub(crate) fn current_system_execution_state() -> u32 {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .values()
-        .fold(0u32, |acc, &v| acc | (v & ES_ACTIVE_MASK))
+        .fold(power::execution_state(), |acc, &v| acc | (v & ES_ACTIVE_MASK))
 }
 
 pub unsafe extern "win64" fn SetThreadExecutionState(f: u32) -> u32 {
-    if (f & !ES_VALID_MASK) != 0 {
+    // SetThreadExecutionState rejects ES_USER_PRESENT and transient away
+    // mode requests before touching any continuous thread requirements.
+    if f & !ES_VALID_MASK != 0 || (f & ES_AWAYMODE_REQUIRED != 0 && f & ES_CONTINUOUS == 0) {
         return 0;
     }
     let tid = std::thread::current().id();
@@ -6146,6 +6290,7 @@ pub(crate) mod tests {
         crate::mark_native_authoritative_dll("eossdk-win64-shipping.dll", true);
         crate::mark_native_authoritative_dll("xinput1_3.dll", true);
         crate::mark_native_authoritative_dll("d3dcompiler_46.dll", true);
+        crate::mark_native_authoritative_dll("libzstd.dll", true);
 
         let cmd = build_child_runner_command(
             std::path::Path::new("/usr/bin/true"),
@@ -6187,8 +6332,11 @@ pub(crate) mod tests {
         assert!(crate::DllRegistry::lookup("xinput1_3.dll", "XInputGetState").is_none());
         assert!(crate::DllRegistry::lookup("xinput1_4.dll", "XInputGetState").is_some());
         assert!(crate::is_native_authoritative_dll("d3dcompiler_46.dll"));
-        assert!(crate::is_native_authoritative_dll("d3dcompiler_47.dll"));
-        assert!(crate::DllRegistry::lookup("d3dcompiler_47.dll", "D3DCompile").is_none());
+        assert!(!crate::is_native_authoritative_dll("d3dcompiler_47.dll"));
+        assert!(crate::DllRegistry::lookup("d3dcompiler_46.dll", "D3DCompile").is_none());
+        assert!(crate::DllRegistry::lookup("d3dcompiler_47.dll", "D3DCompile").is_some());
+        assert!(crate::is_native_authoritative_dll("zstd.dll"));
+        assert!(crate::DllRegistry::lookup("zstd.dll", "ZSTD_compress").is_none());
         assert!(crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_none());
         assert!(crate::DllRegistry::lookup("eossdk-win64-shipping.dll", "EOS_Initialize").is_none());
 
@@ -6617,8 +6765,8 @@ pub(crate) mod tests {
             assert_eq!(ret_len, 8);
             assert_eq!(out_cpu, zero_cpu);
 
-            // Unenforced UI restrictions (non-zero), end-of-job-time action, and notification limits fail honestly.
-            let ui_mask = 1u32;
+            // JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS and notification limits are unsupported.
+            let ui_mask = 8u32;
             assert_eq!(SetInformationJobObject(job, 4, &ui_mask as *const u32 as *const c_void, 4), FALSE);
             assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
             let ui_zero = 0u32;

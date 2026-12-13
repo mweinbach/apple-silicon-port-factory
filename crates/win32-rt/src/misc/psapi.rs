@@ -26,6 +26,25 @@ pub use crate::kernel32::psapi::{
     K32QueryWorkingSet as QueryWorkingSet, K32QueryWorkingSetEx as QueryWorkingSetEx,
 };
 
+// @exports EnumDeviceDrivers EnumPageFilesA EnumPageFilesW GetDeviceDriverBaseNameA
+// @exports GetDeviceDriverBaseNameW GetDeviceDriverFileNameA GetDeviceDriverFileNameW
+// @exports GetPerformanceInfo
+pub use crate::kernel32::psapi::{
+    K32EnumDeviceDrivers as EnumDeviceDrivers, K32EnumPageFilesA as EnumPageFilesA,
+    K32EnumPageFilesW as EnumPageFilesW, K32GetDeviceDriverBaseNameA as GetDeviceDriverBaseNameA,
+    K32GetDeviceDriverBaseNameW as GetDeviceDriverBaseNameW,
+    K32GetDeviceDriverFileNameA as GetDeviceDriverFileNameA,
+    K32GetDeviceDriverFileNameW as GetDeviceDriverFileNameW,
+    K32GetPerformanceInfo as GetPerformanceInfo,
+};
+
+// @exports EmptyWorkingSet GetWsChanges GetWsChangesEx InitializeProcessForWsWatch
+pub use crate::kernel32::psapi::{
+    K32EmptyWorkingSet as EmptyWorkingSet, K32GetWsChanges as GetWsChanges,
+    K32GetWsChangesEx as GetWsChangesEx,
+    K32InitializeProcessForWsWatch as InitializeProcessForWsWatch,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

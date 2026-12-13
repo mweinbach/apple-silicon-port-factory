@@ -1322,6 +1322,15 @@ fn register_thread_mgr_vtables() {
     ]);
 }
 
+pub(crate) fn text_services_started() -> bool {
+    unsafe {
+        let Some(manager) = get_existing_thread_mgr() else { return false; };
+        let started = (*manager).state.lock().unwrap_or_else(|p| p.into_inner()).activation_count != 0;
+        tm_release_common(manager);
+        started
+    }
+}
+
 /// Returns an `AddRef`'d `ThreadMgrObj` for the calling Win32 thread, creating
 /// one if none is currently alive on that thread.
 pub(super) unsafe fn get_or_create_thread_mgr() -> *mut ThreadMgrObj {

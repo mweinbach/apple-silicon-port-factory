@@ -11,6 +11,23 @@ use crate::types::{err, BOOL, FALSE, HANDLE, LPSTR, LPWSTR, NTSTATUS, TRUE};
 use crate::{handles, ntdll, strings, teb};
 use std::ffi::c_void;
 
+mod system;
+// @exports K32EnumDeviceDrivers K32EnumPageFilesA K32EnumPageFilesW K32GetDeviceDriverBaseNameA
+// @exports K32GetDeviceDriverBaseNameW K32GetDeviceDriverFileNameA K32GetDeviceDriverFileNameW
+// @exports K32GetPerformanceInfo
+pub use system::{
+    K32EnumDeviceDrivers, K32EnumPageFilesA, K32EnumPageFilesW, K32GetDeviceDriverBaseNameA,
+    K32GetDeviceDriverBaseNameW, K32GetDeviceDriverFileNameA, K32GetDeviceDriverFileNameW,
+    K32GetPerformanceInfo,
+};
+
+mod watch;
+pub(super) use watch::{get_limits, set_limits};
+// @exports K32EmptyWorkingSet K32GetWsChanges K32GetWsChangesEx K32InitializeProcessForWsWatch
+pub use watch::{
+    K32EmptyWorkingSet, K32GetWsChanges, K32GetWsChangesEx, K32InitializeProcessForWsWatch,
+};
+
 const PROCESS_NAME_NATIVE: u32 = 1;
 
 fn fail(error: u32) -> BOOL {

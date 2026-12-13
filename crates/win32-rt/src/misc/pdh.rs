@@ -9,7 +9,6 @@
 //! dlls/pdh/pdh_main.c. Copyright 2007 Andrey Turkin and Hans Leidekker.
 //! LGPL-2.1-or-later.
 
-use crate::strings::from_wide;
 use crate::types::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,6 +17,15 @@ use std::time::Instant;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
+
+mod sources;
+pub use sources::*;
+// @exports PdhConnectMachineA PdhConnectMachineW PdhSetDefaultRealTimeDataSource
+// @exports PdhVbGetDoubleCounterValue PdhCollectQueryDataEx PdhBindInputDataSourceA
+// @exports PdhBindInputDataSourceW PdhCloseLog PdhGetLogFileSize PdhGetLogFileTypeA
+// @exports PdhGetLogFileTypeW PdhOpenQueryH PdhIsRealTimeQuery PdhOpenLogA PdhOpenLogW
+// @exports PdhGetDataSourceTimeRangeH PdhGetDataSourceTimeRangeA PdhGetDataSourceTimeRangeW
+// @exports PdhSetQueryTimeRange
 
 mod counters;
 mod paths;
@@ -117,6 +125,7 @@ enum PrevCpuTicks {
 }
 
 struct CounterState {
+    column: Option<usize>,
     query: usize,
     kind: CounterKind,
     path: String,
@@ -130,11 +139,16 @@ struct CounterState {
 }
 
 struct QueryState {
+    source: sources::Source,
+    timer: Option<sources::Timer>,
+    cursor: usize,
+    until: usize,
     user_data: usize,
     counters: Vec<usize>,
 }
 
 struct PdhState {
+    sources: HashMap<usize, sources::Source>,
     queries: HashMap<usize, QueryState>,
     counters: HashMap<usize, CounterState>,
 }
@@ -143,6 +157,7 @@ fn state() -> &'static Mutex<PdhState> {
     static S: OnceLock<Mutex<PdhState>> = OnceLock::new();
     S.get_or_init(|| {
         Mutex::new(PdhState {
+            sources: HashMap::new(),
             queries: HashMap::new(),
             counters: HashMap::new(),
         })
@@ -685,22 +700,16 @@ pub unsafe extern "win64" fn PdhOpenQueryW(
     user_data: usize,
     ph_query: *mut usize,
 ) -> i32 {
-    if ph_query.is_null() {
+    if !sources::out(ph_query as usize, 8) {
         return PDH_INVALID_ARGUMENT;
     }
-    if !data_source.is_null() {
-        let src = from_wide(data_source);
-        std::ptr::write_unaligned(ph_query, 0);
-        if src.is_empty() {
-            return PDH_INVALID_ARGUMENT;
+    match sources::Source::named(data_source.cast(), true) {
+        Ok(source) => source.open(user_data, ph_query),
+        Err(code) => {
+            ph_query.write_unaligned(0);
+            code
         }
-        log::warn!("pdh: PdhOpenQueryW log-file data source unsupported: {src:?}");
-        return PDH_NOT_IMPLEMENTED;
     }
-    let q = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    state().lock().unwrap().queries.insert(q, QueryState { user_data, counters: Vec::new() });
-    std::ptr::write_unaligned(ph_query, q);
-    ERROR_SUCCESS
 }
 
 pub unsafe extern "win64" fn PdhAddCounterW(
@@ -712,12 +721,33 @@ pub unsafe extern "win64" fn PdhAddCounterW(
     if ph_counter.is_null() || full_counter_path.is_null() {
         return PDH_INVALID_ARGUMENT;
     }
-    let path = from_wide(full_counter_path);
+    if !sources::out(ph_counter as usize, 8) {
+        return PDH_INVALID_ARGUMENT;
+    }
+    let Ok(path) = sources::text(full_counter_path.cast(), true) else {
+        return PDH_INVALID_ARGUMENT;
+    };
     let path = path.trim();
-    let kind = match parse_counter_path(path) {
+    let mut st = state().lock().unwrap();
+    let Some(query) = st.queries.get(&h_query) else {
+        ph_counter.write_unaligned(0);
+        return PDH_INVALID_HANDLE;
+    };
+    let column = match query.source.column(path) {
+        Ok(c) => c,
+        Err(code) => {
+            ph_counter.write_unaligned(0);
+            return code;
+        }
+    };
+    // A recorded machine name identifies a log column, not a live host.
+    let recorded = if column.is_some() {
+        path.strip_prefix(r"\\").and_then(|s| s.split_once('\\')).map(|(_, name)| format!("\\{name}"))
+    } else { None };
+    let kind = match parse_counter_path(recorded.as_deref().unwrap_or(path)) {
         Ok(k) => k,
         Err(code) => {
-            std::ptr::write_unaligned(ph_counter, 0);
+            ph_counter.write_unaligned(0);
             return code;
         }
     };
@@ -725,16 +755,12 @@ pub unsafe extern "win64" fn PdhAddCounterW(
         ph_counter.write_unaligned(0);
         return PDH_INVALID_ARGUMENT;
     }
-    let mut st = state().lock().unwrap();
-    if !st.queries.contains_key(&h_query) {
-        std::ptr::write_unaligned(ph_counter, 0);
-        return PDH_INVALID_HANDLE;
-    }
     let ch = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     st.queries.get_mut(&h_query).unwrap().counters.push(ch);
     st.counters.insert(
         ch,
         CounterState {
+            column,
             query: h_query,
             kind,
             path: path.to_owned(),
@@ -752,8 +778,15 @@ pub unsafe extern "win64" fn PdhAddCounterW(
 }
 
 fn collect_query(h_query: usize) -> Result<u64, i32> {
-    let mut st = state().lock().unwrap();
-    let counter_ids = st.queries.get(&h_query).ok_or(PDH_INVALID_HANDLE)?.counters.clone();
+    collect_locked(&mut state().lock().unwrap(), h_query)
+}
+
+fn collect_locked(st: &mut PdhState, h_query: usize) -> Result<u64, i32> {
+    let query = st.queries.get(&h_query).ok_or(PDH_INVALID_HANDLE)?;
+    if !query.source.live() && !query.counters.is_empty() {
+        return sources::collect(st, h_query);
+    }
+    let counter_ids = query.counters.clone();
     if counter_ids.is_empty() {
         return Err(PDH_NO_DATA);
     }
@@ -835,6 +868,8 @@ pub unsafe extern "win64" fn PdhCloseQuery(h_query: usize) -> i32 {
     for cid in q.counters {
         st.counters.remove(&cid);
     }
+    drop(st);
+    drop(q.timer);
     ERROR_SUCCESS
 }
 
@@ -883,11 +918,10 @@ mod tests {
     #[test]
     fn pdh_query_lifecycle_real_metrics_and_honest_unknown_counter() {
         unsafe {
-            // Non-null log-file data sources must be rejected honestly rather than silently
-            // returning live telemetry.
+            // A missing input file never falls back to live telemetry.
             let log_src = to_wide_z("C:\\perf_capture.blg");
             let mut q_log = 0xDEADusize;
-            assert_eq!(PdhOpenQueryW(log_src.as_ptr(), 0, &mut q_log), PDH_NOT_IMPLEMENTED);
+            assert_eq!(PdhOpenQueryW(log_src.as_ptr(), 0, &mut q_log), sources::FILE_NOT_FOUND);
             assert_eq!(q_log, 0);
 
             let empty_src = to_wide_z("");

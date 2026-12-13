@@ -531,7 +531,7 @@ pub unsafe extern "win64" fn SetICMMode(hdc: usize, mode: i32) -> i32 {
     }
 }
 
-fn selected_mapper(hdc: usize) -> Option<Arc<Mapper>> {
+pub(super) fn selected_mapper(hdc: usize) -> Option<Arc<Mapper>> {
     let profile = profile_for(hdc)?;
     let m = objs().lock().unwrap();
     let Obj::Dc(dc) = m.get(&hdc)? else {
@@ -788,6 +788,30 @@ mod tests {
             assert_eq!(DeleteColorSpace(stock), FALSE);
             ptr.write(0);
             assert_eq!(CreateColorSpaceA(ptr), 0);
+            assert_eq!(DeleteDC(dc), TRUE);
+        }
+    }
+
+    #[test]
+    fn palette_correction_preserves_flags_explicit_indices_and_unselected_entries() {
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            let cs = CreateColorSpaceW(swapped_space().as_ptr().cast());
+            let old = SetColorSpace(dc, cs);
+            assert_ne!(old, 0);
+            let values = [0x0003_0300u32, 0x0000_00ff, 0x0100_00ff, 0x0200_0007];
+            let pal = CreatePalette(values.as_ptr().cast());
+            let mut result = [0u32; 3];
+            assert_eq!(ColorCorrectPalette(dc, pal, 1, 3), FALSE);
+            assert_eq!(ColorCorrectPalette(dc, pal, u32::MAX, 2), FALSE);
+            assert_eq!(GetPaletteEntries(pal, 0, 3, result.as_mut_ptr().cast()), 3);
+            assert_eq!(&result, &values[1..]);
+            assert_eq!(ColorCorrectPalette(dc, pal, 1, 2), TRUE);
+            assert_eq!(GetPaletteEntries(pal, 0, 3, result.as_mut_ptr().cast()), 3);
+            assert_eq!(result, [0x0000_00ff, 0x01ff_0000, 0x0200_0007]);
+            assert_eq!(SetColorSpace(dc, old), cs);
+            assert_eq!(DeleteColorSpace(cs), TRUE);
+            assert_eq!(DeleteObject(pal), TRUE);
             assert_eq!(DeleteDC(dc), TRUE);
         }
     }

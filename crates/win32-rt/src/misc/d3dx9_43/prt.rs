@@ -8,6 +8,11 @@
 //! Coefficients are contiguous in `[sample][channel][coefficient]` order.
 //! Texture and mesh extraction use only caller-provided, lockable interfaces.
 
+mod cluster;
+mod compressed;
+pub use cluster::{D3DXSHPRTCompSplitMeshSC, D3DXSHPRTCompSuperCluster};
+mod files;
+mod pca;
 use super::mesh_object::Interface as GutterHelper;
 use super::requirements::{Channel, Format, MAX_LOCKED_BYTES};
 use super::{
@@ -16,6 +21,8 @@ use super::{
 use crate::com::{guid, name_iid, register_vtable_once, write_null_out, Guid, IID_IUnknown};
 use crate::misc::d3d9::{D3DLOCKED_RECT, D3DSURFACE_DESC, D3DVERTEXELEMENT9 as Element};
 use crate::types::{BOOL, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, HRESULT, S_OK};
+pub use compressed::D3DXCreatePRTCompBuffer;
+pub use files::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -48,7 +55,12 @@ impl Shape {
         self.coeffs as usize * self.channels as usize
     }
 
-    fn resize(self, data: &mut Vec<f32>) -> PrtResult {
+    fn checked_count(self) -> PrtResult<usize> {
+        if (self.width != 0 || self.height != 0)
+            && self.width.checked_mul(self.height) != Some(self.samples)
+        {
+            return Err(D3DERR_INVALIDCALL);
+        }
         // Coefficients need not form a square for non-SH data such as LDPRT.
         if self.samples == 0 || self.coeffs == 0 || !matches!(self.channels, 1 | 3) {
             return Err(D3DERR_INVALIDCALL);
@@ -63,7 +75,11 @@ impl Shape {
             .and_then(|v| v.checked_mul(size_of::<f32>() as u32))
             .filter(|&n| n as usize <= MAX_BUFFER)
             .ok_or(E_OUTOFMEMORY)?;
-        let count = bytes as usize / size_of::<f32>();
+        Ok(bytes as usize / size_of::<f32>())
+    }
+
+    fn resize(self, data: &mut Vec<f32>) -> PrtResult {
+        let count = self.checked_count()?;
         data.try_reserve_exact(count.saturating_sub(data.len()))
             .map_err(|_| E_OUTOFMEMORY)?;
         data.resize(count, 0.);
@@ -181,23 +197,31 @@ unsafe fn create(shape: Shape, out: *mut *mut c_void) -> HRESULT {
         write_null_out(out);
         let mut data = Vec::new();
         shape.resize(&mut data)?;
-        let buffer = Buffer {
-            shape,
-            data,
-            access: Access::Idle,
-            gutter: None,
-        };
-        let record = Arc::new(Record {
-            header: Box::new(vtable() as usize),
-            data: Mutex::new(buffer),
-        });
-        let key = record.address();
-        let mut live = objects();
-        live.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
-        live.insert(key, Entry { record, refs: 1 });
-        out.write_unaligned(key as This);
-        Ok(())
+        allocate(shape, data, out)
     })
+}
+
+unsafe fn allocate(shape: Shape, data: Vec<f32>, out: *mut This) -> PrtResult {
+    checked_range(out, 1, true)?;
+    if shape.checked_count()? != data.len() {
+        return Err(D3DERR_INVALIDCALL);
+    }
+    let buffer = Buffer {
+        shape,
+        data,
+        access: Access::Idle,
+        gutter: None,
+    };
+    let record = Arc::new(Record {
+        header: Box::new(vtable() as usize),
+        data: Mutex::new(buffer),
+    });
+    let key = record.address();
+    let mut live = objects();
+    live.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+    live.insert(key, Entry { record, refs: 1 });
+    out.write_unaligned(key as This);
+    Ok(())
 }
 
 pub(super) unsafe fn create_buffer(

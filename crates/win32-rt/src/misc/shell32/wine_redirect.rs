@@ -462,8 +462,74 @@ pub(super) fn named(name: &str) -> Result<Option<String>, HRESULT> {
     resolve(folder, 0, "")
 }
 
+// Windows.Storage's redirect setters share the lookup table and path checks
+// with SHGetFolderPath and SHGetKnownFolderPath. Only the active guest's
+// registry is writable. No contents are moved and no directory is created.
+pub(super) fn set_user_location(
+    csidl: Option<u8>,
+    id: Option<&str>,
+    token: HANDLE,
+    path: &str,
+    literal: bool,
+) -> Result<(), HRESULT> {
+    if !token.is_null() {
+        return Err(DENIED);
+    }
+    let folder = FOLDERS
+        .iter()
+        .find(|f| {
+            csidl.is_some_and(|n| f.id == Some(n))
+                || id.is_some_and(|key| key.eq_ignore_ascii_case(f.guid))
+        })
+        .ok_or(E_INVALIDARG)?;
+    if folder.common {
+        return Err(DENIED);
+    }
+    if path.is_empty() || path.contains('%') {
+        return Err(E_INVALIDARG);
+    }
+    let full = resolve_location(path, "", 0)?;
+    let host = super::wine_paths::checked_host(&full, false).map_err(hresult_from_win32)?;
+    if crate::path::is_protected_host_open_for_write(&host) {
+        return Err(DENIED);
+    }
+    let mut encoded = to_wide_z(path);
+    let mut kind = 1; // REG_SZ
+    if !literal {
+        let mut output = [0; MAX_PATH_CHARS];
+        let converted = unsafe {
+            crate::misc::shlwapi::PathUnExpandEnvStringsW(
+                encoded.as_ptr(),
+                output.as_mut_ptr(),
+                output.len() as u32,
+            )
+        };
+        if converted != FALSE {
+            let value = unsafe { crate::strings::from_wide(output.as_ptr()) };
+            if crate::kernel32::process::expand_env(&value).eq_ignore_ascii_case(path) {
+                encoded = to_wide_z(&value);
+                kind = 2; // REG_EXPAND_SZ
+            }
+        }
+    }
+    let result = unsafe {
+        reg::RegSetKeyValueW(
+            HKCU,
+            to_wide_z(USER_SHELL_FOLDERS).as_ptr(),
+            to_wide_z(folder.key).as_ptr(),
+            kind,
+            encoded.as_ptr().cast(),
+            (encoded.len() * 2) as u32,
+        )
+    };
+    if result != 0 {
+        return Err(hresult_from_win32(result));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::fs;
 
@@ -480,10 +546,14 @@ mod tests {
     }
 
     // The isolated guest roots exist only for one serial test.
-    struct Hive(HANDLE, Vec<u16>);
+    pub(in crate::misc::shell32) struct Hive(HANDLE, Vec<u16>);
 
     impl Hive {
-        fn isolated(root: HANDLE) -> Self {
+        pub(in crate::misc::shell32) fn isolated(root: HANDLE) -> Self {
+            Self::with_options(root, 0)
+        }
+
+        pub(in crate::misc::shell32) fn with_options(root: HANDLE, options: DWORD) -> Self {
             let name = to_wide_z(&format!("FolderRedirect_{:x}_{}", root as usize, nonce()));
             let mut key = null_mut();
             let mut disp = 0;
@@ -494,7 +564,7 @@ mod tests {
                         name.as_ptr(),
                         0,
                         null_mut(),
-                        0,
+                        options,
                         0xf003f,
                         null_mut(),
                         &mut key,
@@ -510,7 +580,7 @@ mod tests {
             }
         }
 
-        fn set(&self, key: &str, value: &str) {
+        pub(in crate::misc::shell32) fn set(&self, key: &str, value: &str) {
             let bytes: Vec<u8> = to_wide_z(value)
                 .into_iter()
                 .flat_map(u16::to_le_bytes)

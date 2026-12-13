@@ -21,6 +21,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, LazyLock};
 
+pub(super) mod find;
+
 pub(super) const CERT_CHAIN_POLICY_BASE: usize = 1;
 pub(super) const CERT_CHAIN_POLICY_AUTHENTICODE: usize = 2;
 const CERT_CHAIN_POLICY_AUTHENTICODE_TS: usize = 3;
@@ -929,6 +931,8 @@ struct RegisteredEngine {
 
 struct RegisteredChain {
     refcount: usize,
+    // Store handle and leaf identity for CertFindChainInStore continuation.
+    find_position: Option<(usize, usize)>,
     _certs: Vec<OwnedCertContext>,
     _elements: Vec<Box<CertChainElement>>,
     _element_ptrs: Box<[*const CertChainElement]>,
@@ -2921,6 +2925,7 @@ pub(super) unsafe fn cert_get_certificate_chain_impl(
         ctx_ptr,
         RegisteredChain {
             refcount: 1,
+            find_position: None,
             _certs: owned_certs,
             _elements: elements,
             _element_ptrs: element_ptrs,

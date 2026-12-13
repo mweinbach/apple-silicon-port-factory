@@ -2,11 +2,11 @@
 //! and transitions follow MSVC 14.16 include/agents.h (agent_status, agent).
 //! The MSVC x64 primary vftable contains the deleting destructor and run.
 //!
-//! These methods use only that vptr. The guest owns the complete derived
-//! object. An address-keyed record stores the synchronously observable
-//! state, independent of the size of the C++ message block implementation.
-//! The protected overwrite_buffer and status_port's ISource protocol are
-//! not implemented here.
+//! The guest owns the complete derived object. A record holds the live
+//! status and optional message source independently of version-dependent
+//! private fields. Accessing status_port materializes the ISource at +8.
+
+mod port;
 
 use super::{enqueue_task, get_current_scheduler, COOPERATIVE_TIMEOUT_INFINITE};
 use crate::misc::msvcp140::rtti::Table;
@@ -46,7 +46,7 @@ impl Phase {
 #[derive(Clone, Copy)]
 enum Target {
     Default,
-    Scheduler(usize),
+    Scheduler(usize, usize),
     Group(usize),
 }
 
@@ -60,6 +60,20 @@ struct Identity {
 struct Record {
     id: Arc<Identity>,
     phase: Phase,
+    revision: u64,
+    port: Option<Arc<port::Port>>,
+}
+
+impl Record {
+    fn transition(&mut self, phase: Phase) -> Option<port::Update> {
+        self.phase = phase;
+        self.revision += 1;
+        self.port.as_ref().map(|port| port::Update {
+            port: port.clone(),
+            revision: self.revision,
+            phase,
+        })
+    }
 }
 
 type Registry = HashMap<usize, Record>;
@@ -97,6 +111,8 @@ unsafe fn create(this: *mut c_void, target: Target) -> *mut c_void {
         Record {
             id: Arc::new(Identity { address, target }),
             phase: Phase::Created,
+            revision: 0,
+            port: None,
         },
     );
     this
@@ -110,7 +126,14 @@ pub(super) unsafe extern "win64" fn ctor_scheduler(
     this: *mut c_void,
     scheduler: *mut c_void,
 ) -> *mut c_void {
-    create(this, Target::Scheduler(scheduler as usize))
+    create(this, Target::Scheduler(scheduler as usize, 11))
+}
+
+pub(in crate::misc) unsafe extern "win64" fn vc10_agent_ctor_scheduler(
+    this: *mut c_void,
+    scheduler: *mut c_void,
+) -> *mut c_void {
+    create(this, Target::Scheduler(scheduler as usize, 9))
 }
 
 pub(super) unsafe extern "win64" fn ctor_group(
@@ -124,7 +147,24 @@ pub(super) unsafe extern "win64" fn dtor(this: *mut c_void) {
     if this.is_null() {
         return;
     }
-    let prior = records().remove(&(this as usize));
+    // Keep the source discoverable while targets run unlink_source and
+    // release_ref. A reentrant destructor must never retire a newer agent.
+    let key = this as usize;
+    let mut registry = records();
+    if let Some(port) = registry.get(&key).and_then(|record| record.port.clone()) {
+        drop(registry);
+        port.shutdown();
+        registry = records();
+        if !registry
+            .get(&key)
+            .and_then(|record| record.port.as_ref())
+            .is_some_and(|current| Arc::ptr_eq(&port, current))
+        {
+            return;
+        }
+    }
+    let prior = registry.remove(&key);
+    drop(registry);
     if prior.is_some_and(|record| !record.phase.terminal()) {
         log::warn!("concrt140: destroying a nonterminal agent");
     }
@@ -147,10 +187,18 @@ pub(super) unsafe extern "win64" fn status(this: *mut c_void) -> i32 {
         .map_or(-1, |record| record.phase as i32)
 }
 
+pub(super) unsafe extern "win64" fn status_port(this: *mut c_void) -> *mut c_void {
+    port::get(this, false)
+}
+
+pub(in crate::misc) unsafe extern "win64" fn vc10_status_port(this: *mut c_void) -> *mut c_void {
+    port::get(this, true)
+}
+
 unsafe extern "win64" fn dispatch(data: *mut c_void) {
     let id = Arc::from_raw(data.cast::<Identity>());
     let address = id.address;
-    let method = {
+    let update = {
         let mut registry = records();
         let Some(record) = registry.get_mut(&address) else {
             return;
@@ -158,7 +206,17 @@ unsafe extern "win64" fn dispatch(data: *mut c_void) {
         if !Arc::ptr_eq(&record.id, &id) || record.phase != Phase::Runnable {
             return;
         }
-        record.phase = Phase::Started;
+        record.transition(Phase::Started)
+    };
+    port::publish(update);
+    let method = {
+        let registry = records();
+        if !registry
+            .get(&address)
+            .is_some_and(|record| Arc::ptr_eq(&record.id, &id) && record.phase == Phase::Started)
+        {
+            return;
+        }
         virtual_method(address, 1)
     };
     drop(id);
@@ -177,7 +235,7 @@ unsafe fn submit(target: Target, data: *mut c_void) -> bool {
     // guest-defined schedulers and groups receive the same task as ours.
     let (object, slot) = match target {
         Target::Default => return enqueue_task(get_current_scheduler(), proc, data, null_mut()),
-        Target::Scheduler(s) => (s, 11),
+        Target::Scheduler(s, slot) => (s, slot),
         Target::Group(g) => (g, 0),
     };
     let schedule = virtual_method(object, slot);
@@ -199,7 +257,7 @@ unsafe fn submit(target: Target, data: *mut c_void) -> bool {
 }
 
 pub(super) unsafe extern "win64" fn start(this: *mut c_void) -> u8 {
-    let id = {
+    let (id, update) = {
         let mut registry = records();
         let Some(record) = registry.get_mut(&(this as usize)) else {
             return 0;
@@ -207,9 +265,9 @@ pub(super) unsafe extern "win64" fn start(this: *mut c_void) -> u8 {
         if record.phase != Phase::Created {
             return 0;
         }
-        record.phase = Phase::Runnable;
-        record.id.clone()
+        (record.id.clone(), record.transition(Phase::Runnable))
     };
+    port::publish(update);
     let target = id.target;
     let raw = Arc::into_raw(id);
     if submit(target, raw.cast_mut().cast()) {
@@ -218,15 +276,15 @@ pub(super) unsafe extern "win64" fn start(this: *mut c_void) -> u8 {
     // Submission failed before ownership transfer. Allow a retry unless
     // cancel() or done() won the transition in the meantime.
     let id = Arc::from_raw(raw);
-    if let Some(record) = records().get_mut(&id.address) {
-        if Arc::ptr_eq(&record.id, &id) && record.phase == Phase::Runnable {
-            record.phase = Phase::Created;
-        }
-    }
+    let update = records()
+        .get_mut(&id.address)
+        .filter(|record| Arc::ptr_eq(&record.id, &id) && record.phase == Phase::Runnable)
+        .and_then(|record| record.transition(Phase::Created));
+    port::publish(update);
     0
 }
 
-fn finish(this: *mut c_void, destination: Phase) -> u8 {
+unsafe fn finish(this: *mut c_void, destination: Phase) -> u8 {
     let mut registry = records();
     let Some(record) = registry.get_mut(&(this as usize)) else {
         return 0;
@@ -235,8 +293,9 @@ fn finish(this: *mut c_void, destination: Phase) -> u8 {
     {
         return 0;
     }
-    record.phase = destination;
+    let update = record.transition(destination);
     drop(registry);
+    port::publish(update);
     CHANGED.notify_all();
     1
 }

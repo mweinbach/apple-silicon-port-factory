@@ -11,10 +11,15 @@ use std::ffi::c_void;
 
 use crate::{Export, Ptr};
 
+pub unsafe extern "win64" fn _set_SSE2_enable(flag: i32) -> i32 {
+    crate::msvcrt::math::set_sse2::<0>(flag)
+}
+
 // The generated table derives names from Rust identifiers. Preserve the
 // exact PE decoration for C++ and x87 symbols in the same static table.
 // These are named exports, with no fixed ordinals in Wine 12.0-rc2.
 pub static EXTRA_EXPORTS: &[Export] = &[
+    Export { name: "_heapused", ptr: Ptr(alloc::heapused as *const ()) },
     Export { name: "?set_new_handler@@YAP6AXXZP6AXXZ@Z", ptr: Ptr(alloc::reset_new_handler as *const ()) },
     Export { name: "??0__non_rtti_object@@QEAA@AEBV0@@Z", ptr: Ptr(cxx::__non_rtti_object_copy_ctor::<true> as *const ()) },
     Export { name: "??0__non_rtti_object@@QEAA@PEBD@Z", ptr: Ptr(cxx::__non_rtti_object_ctor::<true> as *const ()) },
@@ -71,6 +76,10 @@ const AUTO_EXPORTS: &[Export] = include!(concat!(env!("OUT_DIR"), "/msvcrt_expor
 pub static EXPORTS: &[Export] =
     &crate::combine_exports::<{ AUTO_EXPORTS.len() + EXTRA_EXPORTS.len() }>(AUTO_EXPORTS, EXTRA_EXPORTS);
 
+#[path = "msvcrt/handlers.rs"]
+pub(crate) mod handlers;
+#[path = "msvcrt/ptd.rs"]
+pub(crate) mod ptd;
 #[path = "msvcrt/capture.rs"]
 pub(crate) mod capture;
 #[path = "msvcrt/multibyte.rs"]
@@ -168,6 +177,11 @@ pub(crate) const _mbctype: *const () = crate::ucrt::locale::LEGACY_MBCTYPE.as_pt
 
 // @exports __RTCastToVoid __RTDynamicCast __RTtypeid
 pub(crate) use crate::misc::vcruntime140::legacy_rtti::{__RTCastToVoid, __RTDynamicCast, __RTtypeid};
+// @exports _resetstkoflw
+pub(crate) use crate::ucrt::runtime::_resetstkoflw;
+// @exports _abnormal_termination
+pub(crate) use crate::misc::vcruntime140::abnormal_termination as _abnormal_termination;
+
 // @exports _get_unexpected _setjmpex
 pub(crate) use crate::misc::vcruntime140::{
     _get_unexpected, __intrinsic_setjmpex as _setjmpex,

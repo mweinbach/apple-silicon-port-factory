@@ -10,10 +10,10 @@
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
 use super::{
-    descriptor, err, parse_acl_bytes, private_object::GenericMap, token_default_groups,
-    token_user_sid, trustee, TokenObj, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_INVALID_PARAMETER, ERROR_INVALID_SECURITY_DESCR, ERROR_INVALID_SID,
-    ERROR_PRIVILEGE_NOT_HELD, SE_GROUP_ENABLED, TOKEN_IMPERSONATION,
+    descriptor, err, parse_acl_bytes, private_object::GenericMap, token_user_sid, trustee,
+    TokenObj, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+    ERROR_INVALID_SECURITY_DESCR, ERROR_INVALID_SID, ERROR_PRIVILEGE_NOT_HELD, SE_GROUP_ENABLED,
+    TOKEN_IMPERSONATION,
 };
 use crate::kernel32::memory::inaccessible;
 use crate::types::err::ERROR_NOT_SUPPORTED;
@@ -65,7 +65,7 @@ pub(super) fn read_sid(p: *const u8) -> Result<Vec<u8>, u32> {
     Ok(bytes)
 }
 
-fn query_token(handle: HANDLE, effective: bool) -> Result<(), u32> {
+fn query_token(handle: HANDLE, effective: bool) -> Result<super::token_state::State, u32> {
     // A null CheckTokenMembership handle selects the effective identity. A
     // primary fallback has the same SIDs as its identification-level duplicate.
     let token = TokenObj::resolve(if effective { -6isize as HANDLE } else { handle }, 8)?;
@@ -76,7 +76,7 @@ fn query_token(handle: HANDLE, effective: bool) -> Result<(), u32> {
     } else if token.imp_level == 0 {
         return Err(ERROR_BAD_IMPERSONATION_LEVEL);
     }
-    Ok(())
+    Ok(token.snapshot())
 }
 
 struct Subject {
@@ -85,11 +85,13 @@ struct Subject {
 }
 
 impl Subject {
-    fn current() -> Self {
-        Self {
-            user: token_user_sid(),
-            groups: token_default_groups(),
+    fn from_state(token: &super::token_state::State) -> Self {
+        let mut groups = token.groups.clone();
+        let mut user = token_user_sid();
+        if token.user_attrs & SE_GROUP_USE_FOR_DENY_ONLY != 0 {
+            groups.push((std::mem::take(&mut user), SE_GROUP_USE_FOR_DENY_ONLY));
         }
+        Self { user, groups }
     }
 
     fn matches(&self, sid: &[u8], deny: bool) -> bool {
@@ -120,11 +122,13 @@ pub(super) unsafe fn check_membership(handle: HANDLE, sid: *const u8, member: *m
     if !trustee::valid_outputs(&[(member as usize, 4)]) {
         return err(ERROR_NOACCESS, FALSE);
     }
-    let result = query_token(handle, handle.is_null()).and_then(|_| {
+    let result = query_token(handle, handle.is_null()).and_then(|state| {
         if sid.is_null() {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        Ok(Subject::current().matches(&read_sid(sid)?, false))
+        let sid = read_sid(sid)?;
+        Ok(Subject::from_state(&state).matches(&sid, false)
+            && (state.restricted.is_empty() || state.restricted.iter().any(|(s, _)| *s == sid)))
     });
     member.write_unaligned((result == Ok(true)) as BOOL);
     match result {
@@ -163,7 +167,7 @@ pub(crate) unsafe fn privilege_check(
     {
         return Err(ERROR_NOACCESS);
     }
-    let enabled = super::token_default_privileges();
+    let enabled = token.snapshot().privileges;
     let mut present = 0;
     for i in 0..count as usize {
         let entry = required.add(8 + 12 * i);
@@ -290,7 +294,11 @@ struct Request {
 }
 
 impl Request {
-    fn evaluate(&self, descriptor: *const u8) -> Result<Decision, u32> {
+    fn evaluate(
+        &self,
+        descriptor: *const u8,
+        token: &super::token_state::State,
+    ) -> Result<Decision, u32> {
         let (_, [owner, group, sacl, dacl]) =
             descriptor::read_parts(descriptor).ok_or(ERROR_INVALID_SECURITY_DESCR)?;
         if owner.is_empty() || group.is_empty() {
@@ -324,8 +332,49 @@ impl Request {
             }));
         }
 
-        let subject = Subject::current();
-        let is_owner = subject.owns(&owner);
+        let decision =
+            self.evaluate_dacl(&owner, &dacl, &Subject::from_state(token), self.desired)?;
+        if token.restricted.is_empty() {
+            return Ok(decision);
+        }
+        // Restricting SIDs are a second, independent ACL pass. The result
+        // must be granted by both lists, including for MAXIMUM_ALLOWED.
+        let Decision::Grant(first) = decision else {
+            return Ok(decision);
+        };
+        let restricted = Subject {
+            user: Vec::new(),
+            groups: token.restricted.clone(),
+        };
+        // WRITE_RESTRICTED constrains only writes. Preserve read/execute
+        // bits shared with GENERIC_WRITE (notably READ_CONTROL and SYNCHRONIZE).
+        let checked = if token.write_restricted {
+            (self.map.map(0x4000_0000) & !self.map.map(0xa000_0000)) | 0x000d_0000
+        // DELETE, WRITE_DAC, WRITE_OWNER
+        } else {
+            u32::MAX
+        };
+        let second = match self.evaluate_dacl(&owner, &dacl, &restricted, MAXIMUM_ALLOWED)? {
+            Decision::Grant(mask) => mask,
+            Decision::Deny(_) => 0,
+        };
+        let accepted = first & (!checked | second);
+        if specific & !accepted != 0 || (maximum && accepted == 0) {
+            return Ok(Decision::Deny(ERROR_ACCESS_DENIED));
+        }
+        Ok(Decision::Grant(accepted))
+    }
+
+    fn evaluate_dacl(
+        &self,
+        owner: &[u8],
+        dacl: &[u8],
+        subject: &Subject,
+        desired: u32,
+    ) -> Result<Decision, u32> {
+        let maximum = desired & MAXIMUM_ALLOWED != 0;
+        let specific = desired & !MAXIMUM_ALLOWED;
+        let is_owner = subject.owns(owner);
         let mut rights = vec![Rights::default(); self.tree.leaves];
         let (_, aces) = unsafe { parse_acl_bytes(dacl.as_ptr()) }?;
         for ace in &aces {
@@ -352,12 +401,29 @@ impl Request {
                     };
                     (object.mask, object.sid, range)
                 }
+                9 | 10 => {
+                    let body = ace
+                        .raw_body
+                        .as_deref()
+                        .ok_or(ERROR_INVALID_SECURITY_DESCR)?;
+                    let (mask, principal, applies) = super::conditional::callback(body, |sid| {
+                        // Deny-only groups have asymmetric matching semantics.
+                        // A NOT operator could incorrectly grant access.
+                        let allowed = subject.matches(sid, false);
+                        (allowed == subject.matches(sid, true)).then_some(allowed)
+                    })
+                    .ok_or(ERROR_NOT_SUPPORTED)?;
+                    if !applies {
+                        continue;
+                    }
+                    (mask, principal, 0..self.tree.leaves)
+                }
                 other => {
                     log::warn!("AccessCheck: unsupported DACL ACE type {other}");
                     return Err(ERROR_NOT_SUPPORTED);
                 }
             };
-            let deny = matches!(ace.ace_type, 1 | 6);
+            let deny = matches!(ace.ace_type, 1 | 6 | 10);
             let sid = if sid == PRINCIPAL_SELF {
                 self.principal.as_deref().unwrap_or(sid)
             } else {
@@ -414,7 +480,7 @@ unsafe fn check(
         return Err(ERROR_NOACCESS);
     }
     let map = GenericMap::read(mapping).map_err(|_| ERROR_NOACCESS)?;
-    query_token(token, false)?;
+    let state = query_token(token, false)?;
     if desired & GENERIC_MASK != 0 {
         return Err(ERROR_GENERIC_NOT_MAPPED);
     }
@@ -426,7 +492,7 @@ unsafe fn check(
             .then(|| read_sid(principal))
             .transpose()?,
     };
-    let decision = request.evaluate(sd)?;
+    let decision = request.evaluate(sd, &state)?;
     if size < PRIVILEGE_SET_SIZE {
         length.write_unaligned(PRIVILEGE_SET_SIZE);
         return Err(ERROR_INSUFFICIENT_BUFFER);
@@ -443,6 +509,26 @@ unsafe fn check(
             granted.write_unaligned(0);
             Ok(code)
         }
+    }
+}
+
+/// A window station or desktop is opened by the effective guest token.
+/// Use the same ordered and restricted SID checks as AccessCheck.
+pub(crate) fn user_object_check(
+    descriptor: &[u8],
+    desired: u32,
+    mapping: [u32; 4],
+) -> Result<u32, u32> {
+    let request = Request {
+        desired,
+        map: GenericMap::read(mapping.as_ptr().cast())?,
+        tree: ObjectTree::read(null(), 0)?,
+        principal: None,
+    };
+    let state = query_token(std::ptr::null_mut(), true)?;
+    match request.evaluate(descriptor.as_ptr(), &state)? {
+        Decision::Grant(granted) => Ok(granted),
+        Decision::Deny(code) => Err(code),
     }
 }
 
@@ -564,7 +650,7 @@ mod tests {
             tree: ObjectTree::read(null(), 0).unwrap(),
             principal: None,
         }
-        .evaluate(sd.as_ptr())
+        .evaluate(sd.as_ptr(), &crate::advapi32::token_state::State::process())
         .unwrap()
     }
 

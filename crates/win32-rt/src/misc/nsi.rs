@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 
 mod changes;
-mod endpoints;
+pub(super) mod endpoints;
 pub(super) mod interfaces;
 mod monitor;
 mod neighbours;
@@ -1184,7 +1184,11 @@ fn build_table(module: NsiModuleKind, table: DWORD, query: Query) -> Result<Tabl
             let rw = NsiIpCmptRw {
                 not_forwarding: 1,
                 unk: 0,
-                default_ttl: 64,
+                default_ttl: if is_v4 {
+                    super::iphlpapi::admin::ipv4_default_ttl().unwrap_or(64).into()
+                } else {
+                    64
+                },
                 unk2: 0,
             };
             let dyn_s = NsiIpCmptDynamic {

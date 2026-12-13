@@ -1460,3 +1460,51 @@ fn mes_win64_abi_and_builtin_registrations() {
         assert_eq!(rpc::MesHandleFree(handle), OK);
     }
 }
+
+#[test]
+fn oi2_serialization_marshals_reference_inputs_and_returns_a_64_bit_result() {
+    unsafe {
+        // [in] hyper and hyper return. The return value is a local slot,
+        // never an extra Win64 argument or a destination supplied on the wire.
+        let mut client = [0u8; 96];
+        let desc = procedure_metadata(&mut client);
+        let mut format = [
+            0x32u8, 0x40, 13, 0, 16, 0, 8, 0, 8, 0, 4, 2, 0x48, 0, 0, 0, 11, 0, 0x70, 0, 8, 0, 11,
+            0,
+        ];
+        let mut wire = [u64::MAX; 10];
+        let mut size = 0u32;
+        let mut handle = 0;
+        let base = wire.as_mut_ptr() as usize;
+        let expected = 0xf012_3456_7654_3210usize;
+        assert_eq!(
+            create(
+                fixed(ENCODE, base, 80, &mut size as *mut _ as usize),
+                &mut handle
+            ),
+            OK
+        );
+        let mut args = [
+            handle,
+            desc.as_ptr() as usize,
+            format.as_mut_ptr() as usize,
+            expected,
+        ];
+        let slots = args.as_mut_ptr() as usize;
+        format[16] = 0x0a;
+        assert_eq!(procedure::invoke2(slots), Err(UNSUPPORTED));
+        assert_eq!((size, wire), (0, [u64::MAX; 10]));
+        assert_eq!(format[16], 0x0a);
+        format[16] = 11;
+        assert_eq!(procedure::invoke2(slots), Ok(0));
+        assert_eq!(size, 64);
+        assert_eq!(wire[7], expected as u64);
+        assert_eq!((wire[8], wire[9]), (u64::MAX, u64::MAX));
+        assert_eq!(reset(handle, fixed(DECODE, base, size, 0)), OK);
+        args[3] = 0;
+        assert_eq!(procedure::invoke2(slots), Ok(expected as isize));
+        assert_eq!(args[3], 0);
+        assert_eq!(format[16], 11);
+        assert_eq!(free(handle), OK);
+    }
+}

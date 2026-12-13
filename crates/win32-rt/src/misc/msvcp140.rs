@@ -55,6 +55,7 @@ pub(super) mod ios;
 pub(super) mod ostream;
 pub(super) mod istream;
 pub(super) mod legacy;
+pub(crate) use legacy::floating::{dnorm as ucrt_dnorm, fdnorm as ucrt_fdnorm};
 pub(super) mod limits;
 pub(super) mod locale;
 pub(super) mod messages;
@@ -644,9 +645,10 @@ unsafe fn init_thread_error(dst: *mut StdSystemError, value: i32) {
     init_category_error(dst, value, &GENERIC_CATEGORY, &format!("{msg}: {msg}"));
 }
 
+const THREAD_ERRORS: [i32; 7] = [16, 22, 3, 12, 1, 36, 11];
+
 pub(super) unsafe extern "win64" fn throw_cpp_error(code: i32) {
-    const ERRORS: [i32; 7] = [16, 22, 3, 12, 1, 36, 11];
-    let Some(&value) = ERRORS.get(code as usize) else {
+    let Some(&value) = THREAD_ERRORS.get(code as usize) else {
         crate::ucrt::runtime::abort();
     };
     ensure_vtables_registered();
@@ -4930,6 +4932,38 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "__crtCompareStringEx", ptr: Ptr(crate::msvcrt::systime::__crtCompareStringEx as *const ()) },
     Export { name: "__crtLCMapStringEx", ptr: Ptr(crate::msvcrt::systime::__crtLCMapStringEx as *const ()) },
     Export { name: "__crtGetLocaleInfoEx", ptr: Ptr(crate::kernel32::string::GetLocaleInfoEx as *const ()) },
+
+    // STL initialization, private wrapup and critical sections
+    Export { name: "?_Atexit@@YAXP6AXXZ@Z", ptr: Ptr(legacy::startup::atexit::<140> as *const ()) },
+
+    // Numeric alphabets, stream initialization and time facets
+    Export { name: "??0_UShinit@std@@QEAA@XZ", ptr: Ptr(ios::ushort_ctor::<140> as *const ()) },
+    Export { name: "??0time_base@std@@QEAA@_K@Z", ptr: Ptr(time_get::base::ctor::<140> as *const ()) },
+    Export { name: "??1_UShinit@std@@QEAA@XZ", ptr: Ptr(ios::ushort_dtor::<140> as *const ()) },
+    Export { name: "??1time_base@std@@UEAA@XZ", ptr: Ptr(time_get::base::dtor::<140> as *const ()) },
+    Export { name: "??4?$_Iosb@H@std@@QAEAAV01@$$QAV01@@Z", ptr: Ptr(ios::init_assign as *const ()) },
+    Export { name: "??4?$_Iosb@H@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(ios::init_assign as *const ()) },
+    Export { name: "??4_Crt_new_delete@std@@QEAAAEAU01@$$QEAU01@@Z", ptr: Ptr(ios::init_assign as *const ()) },
+    Export { name: "??4_Crt_new_delete@std@@QEAAAEAU01@AEBU01@@Z", ptr: Ptr(ios::init_assign as *const ()) },
+    Export { name: "??4_Init_locks@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(ios::init_assign as *const ()) },
+    Export { name: "??4_UShinit@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(ios::init_assign as *const ()) },
+    Export { name: "??_Ftime_base@std@@QEAAXXZ", ptr: Ptr(time_get::base::init::<140> as *const ()) },
+    Export { name: "?_Src@?1??_Getffld@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(num_get::DEC_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getffld@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@GU?$char_traits@G@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(num_get::DEC_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getffld@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(num_get::DEC_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getffldx@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(num_get::HEX_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getffldx@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@GU?$char_traits@G@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(num_get::HEX_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getffldx@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@3@1AEAVios_base@3@PEAH@Z@4QBDB", ptr: Ptr(num_get::HEX_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getifld@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@3@1HAEBVlocale@3@@Z@4QBDB", ptr: Ptr(num_get::INT_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getifld@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@GU?$char_traits@G@std@@@3@1HAEBVlocale@3@@Z@4QBDB", ptr: Ptr(num_get::INT_SOURCE.as_ptr() as *const ()) },
+    Export { name: "?_Src@?1??_Getifld@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@3@1HAEBVlocale@3@@Z@4QBDB", ptr: Ptr(num_get::INT_SOURCE.as_ptr() as *const ()) },
+
+    // CRT conversions, diagnostics and experimental filesystem
+    Export { name: "?_Rng_abort@std@@YAXPEBD@Z", ptr: Ptr(support::diagnostic_abort::<140> as *const ()) },
+    Export { name: "_Chmod", ptr: Ptr(filesystem::chmod as *const ()) },
+    Export { name: "_Hard_links", ptr: Ptr(filesystem::hard_links as *const ()) },
+    Export { name: "_Statvfs", ptr: Ptr(filesystem::space as *const ()) },
+    Export { name: "_Symlink_get", ptr: Ptr(filesystem::symlink_get as *const ()) },
 ];
 
 #[cfg(test)]

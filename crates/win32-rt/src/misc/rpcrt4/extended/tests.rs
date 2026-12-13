@@ -379,3 +379,82 @@ fn overlapping_output_cannot_destroy_an_independent_enumeration() {
         }
     }
 }
+
+#[test]
+fn saved_information_detaches_from_enumeration_and_owns_strings() {
+    unsafe {
+        RpcErrorClearInformation();
+        let mut entry = info(1, 0x12345678);
+        let mut original = *b"detached\0";
+        parameter(entry.as_mut_ptr() as usize, 0, 1, original.as_ptr() as usize);
+        assert_eq!(RpcErrorAddRecord(entry.as_ptr()), OK);
+        original.fill(0);
+        let mut handle = [0u8; 24];
+        let slot = handle.as_mut_ptr();
+        assert_eq!(RpcErrorStartEnumeration(slot), OK);
+        let mut storage = [0x55u8; 10];
+        let size = storage.as_mut_ptr().add(1).cast::<usize>();
+        let mut data = std::ptr::dangling_mut();
+        assert_eq!(RpcErrorSaveErrorInfo(slot, &mut data, slot.cast()), INVALID_ARG);
+        assert_eq!(data, std::ptr::dangling_mut());
+        assert_eq!(RpcErrorSaveErrorInfo(slot, &mut data, size), OK);
+        let length = size.read_unaligned();
+        assert_eq!((storage[0], storage[9]), (0x55, 0x55));
+        assert!(length > 0 && !data.is_null());
+        assert_eq!(RpcErrorEndEnumeration(slot), OK);
+        RpcErrorClearInformation();
+        for bad in [0, length - 1, length + 1, (1usize << 32) + length] {
+            assert_eq!(RpcErrorLoadErrorInfo(data, bad, slot), INVALID_ARG);
+            assert_eq!(handle, [0u8; 24]);
+        }
+        assert_eq!(RpcErrorLoadErrorInfo(data, length, slot), OK);
+        assert!(crate::heap::free(data.cast()));
+        let mut out = info(4, 0);
+        assert_eq!(RpcErrorGetNextRecord(slot, 0, out.as_mut_ptr()), OK);
+        assert_eq!(field::<u32>(out.as_ptr() as usize, STATUS), Ok(0x12345678));
+        let text = field::<*const u8>(out.as_ptr() as usize, PARAMS + VALUE).unwrap();
+        assert_eq!(binding::component(text).unwrap(), b"detached");
+        assert_eq!(RpcErrorEndEnumeration(slot), OK);
+    }
+}
+
+#[test]
+fn local_manager_uses_a_distinct_chain_and_propagates_only_on_error() {
+    unsafe {
+        clear();
+        let caller = info(0, 0x8123_4567);
+        let manager = info(0, 0x8abc_0021);
+        let child = info(0, 0x8080_5544);
+        assert_eq!(add(caller.as_ptr()), OK);
+        let mut token = [0usize; 3];
+        assert_eq!(start(token.as_mut_ptr().cast()), OK);
+        {
+            let mut call = Dispatch::enter();
+            call.propagate = true;
+            assert_eq!(latest(), OK);
+            assert_eq!(add(manager.as_ptr()), OK);
+            {
+                let mut nested = Dispatch::enter();
+                nested.propagate = false;
+                assert_eq!(latest(), OK);
+                assert_eq!(add(child.as_ptr()), OK);
+                assert_eq!(latest() as u32, 0x8080_5544);
+            }
+            assert_eq!(latest() as u32, 0x8abc_0021);
+            call.succeeded();
+        }
+        assert_eq!(latest() as u32, 0x8123_4567);
+        {
+            let mut call = Dispatch::enter();
+            call.propagate = true;
+            assert_eq!(add(manager.as_ptr()), OK);
+        }
+        assert_eq!(latest() as u32, 0x8abc_0021);
+        let mut output = info(0, 0);
+        assert_eq!(next(token.as_mut_ptr().cast(), 0, output.as_mut_ptr()), OK);
+        assert_eq!(&output[STATUS..STATUS + 4], &caller[STATUS..STATUS + 4]);
+        assert_eq!(end(token.as_mut_ptr().cast()), OK);
+        clear();
+        assert_eq!(latest(), OK);
+    }
+}

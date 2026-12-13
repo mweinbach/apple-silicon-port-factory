@@ -9,6 +9,53 @@
 pub(super) mod adjacency;
 mod animation_controller;
 pub(crate) mod dxt;
+mod children;
+mod draw_state;
+mod render;
+pub use render::{D3DXCreateRenderToEnvMap, D3DXCreateRenderToSurface};
+// @exports D3DXCreateRenderToEnvMap D3DXCreateRenderToSurface
+mod font;
+pub use font::{D3DXCreateFontA, D3DXCreateFontW, D3DXCreateFontIndirectA, D3DXCreateFontIndirectW};
+// @exports D3DXCreateFontA D3DXCreateFontW D3DXCreateFontIndirectA D3DXCreateFontIndirectW
+mod sprite;
+pub use sprite::D3DXCreateSprite;
+// @exports D3DXCreateSprite
+mod line;
+pub use line::D3DXCreateLine;
+// @exports D3DXCreateLine
+pub(super) mod fragments;
+pub(super) mod effects;
+pub use effects::{
+    D3DXCreateEffectCompiler,
+    D3DXCreateEffectCompilerFromFileA,
+    D3DXCreateEffectCompilerFromFileW,
+    D3DXCreateEffectCompilerFromResourceA,
+    D3DXCreateEffectCompilerFromResourceW,
+    D3DXCreateEffectPool,
+    D3DXDisassembleEffect,
+};
+// @exports D3DXCreateEffectCompiler D3DXCreateEffectCompilerFromFileA D3DXCreateEffectCompilerFromFileW
+// @exports D3DXCreateEffectCompilerFromResourceA D3DXCreateEffectCompilerFromResourceW D3DXCreateEffectPool
+// @exports D3DXDisassembleEffect
+pub use effects::sdk43::{
+    D3DXCreateEffect,
+    D3DXCreateEffectEx,
+    D3DXCreateEffectFromFileA,
+    D3DXCreateEffectFromFileExA,
+    D3DXCreateEffectFromFileExW,
+    D3DXCreateEffectFromFileW,
+    D3DXCreateEffectFromResourceA,
+    D3DXCreateEffectFromResourceExA,
+    D3DXCreateEffectFromResourceExW,
+    D3DXCreateEffectFromResourceW,
+};
+// @exports D3DXCreateEffect D3DXCreateEffectEx D3DXCreateEffectFromFileA
+// @exports D3DXCreateEffectFromFileExA D3DXCreateEffectFromFileExW D3DXCreateEffectFromFileW
+// @exports D3DXCreateEffectFromResourceA D3DXCreateEffectFromResourceExA D3DXCreateEffectFromResourceExW
+// @exports D3DXCreateEffectFromResourceW
+mod tx;
+pub use tx::{D3DXCreateTextureShader, D3DXFillTextureTX, D3DXFillCubeTextureTX, D3DXFillVolumeTextureTX};
+// @exports D3DXCreateTextureShader D3DXFillTextureTX D3DXFillCubeTextureTX D3DXFillVolumeTextureTX
 mod fill;
 pub use animation_controller::D3DXCreateAnimationController;
 // @exports D3DXCreateAnimationController
@@ -26,6 +73,14 @@ pub(crate) mod image;
 mod keyframes;
 use keyframes::create_keyframes;
 mod prt;
+pub use prt::{D3DXSHPRTCompSplitMeshSC, D3DXSHPRTCompSuperCluster};
+// @exports D3DXSHPRTCompSplitMeshSC D3DXSHPRTCompSuperCluster
+pub use prt::{
+    D3DXCreatePRTCompBuffer, D3DXSavePRTBufferToFileA, D3DXSavePRTBufferToFileW,
+    D3DXLoadPRTBufferFromFileA, D3DXLoadPRTBufferFromFileW, D3DXSavePRTCompBufferToFileA,
+    D3DXSavePRTCompBufferToFileW, D3DXLoadPRTCompBufferFromFileA, D3DXLoadPRTCompBufferFromFileW,
+};
+// @exports D3DXCreatePRTCompBuffer D3DXSavePRTBufferToFileA D3DXSavePRTBufferToFileW D3DXLoadPRTBufferFromFileA D3DXLoadPRTBufferFromFileW D3DXSavePRTCompBufferToFileA D3DXSavePRTCompBufferToFileW D3DXLoadPRTCompBufferFromFileA D3DXLoadPRTCompBufferFromFileW
 mod requirements;
 pub(crate) mod math;
 mod mesh;
@@ -34,6 +89,9 @@ mod xfile;
 pub use xfile::D3DXFileCreate;
 // @exports D3DXFileCreate
 mod xmesh;
+mod xsave;
+pub use xsave::{D3DXSaveMeshToXA, D3DXSaveMeshToXW, D3DXSaveMeshHierarchyToFileA, D3DXSaveMeshHierarchyToFileW};
+// @exports D3DXSaveMeshToXA D3DXSaveMeshToXW D3DXSaveMeshHierarchyToFileA D3DXSaveMeshHierarchyToFileW
 pub use xmesh::{
     D3DXLoadMeshFromXA, D3DXLoadMeshFromXInMemory, D3DXLoadMeshFromXResource, D3DXLoadMeshFromXW,
     D3DXLoadMeshFromXof, D3DXLoadPatchMeshFromXof, D3DXLoadSkinMeshFromXof,
@@ -59,12 +117,14 @@ pub(super) mod mesh_object;
 pub use mesh_object::{D3DXCreateMesh, D3DXCreateMeshFVF};
 // @exports D3DXCreateMesh D3DXCreateMeshFVF
 mod primitives;
+pub use primitives::D3DXCreateTeapot;
+// @exports D3DXCreateTeapot
 pub(crate) mod sh_high;
 pub(super) mod sh_project;
 pub use sh_project::D3DXSHProjectCubeMap;
 // @exports D3DXSHProjectCubeMap
 mod atlas_pack;
-use atlas_pack::pack;
+use atlas_pack::{create_atlas, pack, partition_atlas};
 mod imt;
 pub use imt::{
     D3DXComputeIMTFromPerTexelSignal, D3DXComputeIMTFromPerVertexSignal, D3DXComputeIMTFromTexture,
@@ -72,8 +132,8 @@ pub use imt::{
 // @exports D3DXComputeIMTFromPerTexelSignal D3DXComputeIMTFromPerVertexSignal D3DXComputeIMTFromTexture
 use imt::compute_imt_from_signal;
 mod simplify;
-pub use simplify::D3DXSimplifyMesh;
-// @exports D3DXSimplifyMesh
+pub use simplify::{D3DXCreatePMeshFromStream, D3DXCreateSPMesh, D3DXGeneratePMesh, D3DXSimplifyMesh};
+// @exports D3DXCreatePMeshFromStream D3DXCreateSPMesh D3DXGeneratePMesh D3DXSimplifyMesh
 mod patch_object;
 pub use patch_object::{
     D3DXCreateNPatchMesh, D3DXCreatePatchMesh,
@@ -112,6 +172,13 @@ pub use surface_load::{
 // @exports D3DXLoadSurfaceFromFileA D3DXLoadSurfaceFromFileInMemory D3DXLoadSurfaceFromFileW
 // @exports D3DXLoadSurfaceFromMemory D3DXLoadSurfaceFromResourceA D3DXLoadSurfaceFromResourceW
 // @exports D3DXLoadSurfaceFromSurface
+mod file_save;
+pub use file_save::{
+    D3DXSaveSurfaceToFileA, D3DXSaveSurfaceToFileW, D3DXSaveTextureToFileA, D3DXSaveTextureToFileW,
+    D3DXSaveVolumeToFileA, D3DXSaveVolumeToFileW,
+};
+// @exports D3DXSaveSurfaceToFileA D3DXSaveSurfaceToFileW D3DXSaveTextureToFileA D3DXSaveTextureToFileW
+// @exports D3DXSaveVolumeToFileA D3DXSaveVolumeToFileW
 mod surface_save;
 pub use surface_save::{D3DXSaveSurfaceToFileInMemory, D3DXSaveTextureToFileInMemory};
 // @exports D3DXSaveSurfaceToFileInMemory D3DXSaveTextureToFileInMemory
@@ -280,6 +347,34 @@ unsafe extern "win64" fn d3dx_create_sphere_impl(
     primitives::create_sphere(device, radius, slices, stacks, out, adjacency)
 }
 crate::win64_bridge!(fn d3dx_create_sphere_impl(*mut c_void, f32, u32, u32, *mut *mut c_void, *mut *mut c_void) -> HRESULT);
+
+unsafe extern "win64" fn d3dx_create_text_a_impl(
+    device: *mut c_void,
+    dc: usize,
+    text: *const u8,
+    deviation: f32,
+    extrusion: f32,
+    out: *mut *mut c_void,
+    adjacency: *mut *mut c_void,
+    metrics: *mut [f32; 6],
+) -> HRESULT {
+    primitives::create_text::<false>(device, dc, text.cast(), deviation, extrusion, out, adjacency, metrics)
+}
+crate::win64_bridge!(fn d3dx_create_text_a_impl(*mut c_void, usize, *const u8, f32, f32, *mut *mut c_void, *mut *mut c_void, *mut [f32; 6]) -> HRESULT);
+
+unsafe extern "win64" fn d3dx_create_text_w_impl(
+    device: *mut c_void,
+    dc: usize,
+    text: *const u16,
+    deviation: f32,
+    extrusion: f32,
+    out: *mut *mut c_void,
+    adjacency: *mut *mut c_void,
+    metrics: *mut [f32; 6],
+) -> HRESULT {
+    primitives::create_text::<true>(device, dc, text.cast(), deviation, extrusion, out, adjacency, metrics)
+}
+crate::win64_bridge!(fn d3dx_create_text_w_impl(*mut c_void, usize, *const u16, f32, f32, *mut *mut c_void, *mut *mut c_void, *mut [f32; 6]) -> HRESULT);
 
 unsafe extern "win64" fn d3dx_create_torus_impl(
     device: *mut c_void,
@@ -821,11 +916,15 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "D3DXComputeNormalMap", ptr: crate::Ptr(crate::bridge_entry!(d3dx_compute_normal_map_impl)) },
     crate::Export { name: "D3DXTessellateNPatches", ptr: crate::Ptr(crate::bridge_entry!(tessellate_npatches)) },
     crate::Export { name: "D3DXCreateTextureGutterHelper", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_texture_gutter_helper_impl)) },
+    crate::Export { name: "D3DXUVAtlasCreate", ptr: crate::Ptr(crate::bridge_entry!(create_atlas)) },
+    crate::Export { name: "D3DXUVAtlasPartition", ptr: crate::Ptr(crate::bridge_entry!(partition_atlas)) },
     crate::Export { name: "D3DXUVAtlasPack", ptr: crate::Ptr(crate::bridge_entry!(pack)) },
     crate::Export { name: "D3DXCreateBox", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_box_impl)) },
     crate::Export { name: "D3DXCreateCylinder", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_cylinder_impl)) },
     crate::Export { name: "D3DXCreatePolygon", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_polygon_impl)) },
     crate::Export { name: "D3DXCreateSphere", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_sphere_impl)) },
+    crate::Export { name: "D3DXCreateTextA", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_text_a_impl)) },
+    crate::Export { name: "D3DXCreateTextW", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_text_w_impl)) },
     crate::Export { name: "D3DXCreateTorus", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_torus_impl)) },
     crate::Export { name: "D3DXCreateKeyframedAnimationSet", ptr: crate::Ptr(crate::bridge_entry!(create_keyframes)) },
     crate::Export { name: "D3DXColorAdjustContrast", ptr: crate::Ptr(crate::bridge_entry!(d3dx_color_adjust_contrast_impl)) },
@@ -2680,6 +2779,8 @@ mod tests {
             "D3DXCreateCylinder",
             "D3DXCreatePolygon",
             "D3DXCreateSphere",
+            "D3DXCreateTextA",
+            "D3DXCreateTextW",
             "D3DXCreateTorus",
             "D3DXGetDriverLevel",
             "D3DXCheckTextureRequirements",

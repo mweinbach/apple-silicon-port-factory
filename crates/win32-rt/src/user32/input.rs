@@ -4,7 +4,21 @@
 //! The `native_*` entry points run on the AppKit main thread: they only
 //! touch atomics/mutexes and queue messages — no TEB, no guest code.
 
+pub(super) mod groups;
+// @exports AttachThreadInput BlockInput
+pub use groups::{AttachThreadInput, BlockInput};
+mod foreground;
+// @exports LockSetForegroundWindow SetProcessLaunchForegroundPolicy
+pub use foreground::{LockSetForegroundWindow, SetProcessLaunchForegroundPolicy};
+mod delegation;
+// @exports DelegateInput UndelegateInput
+pub use delegation::{DelegateInput, UndelegateInput, is_child_window_dpi_message_enabled};
+pub use delegation::enable_child_window_dpi_message;
 pub(crate) mod inject;
+
+pub(crate) fn soft_key_blocked() -> bool {
+    groups::injection_blocked()
+}
 mod layout;
 pub(crate) use layout::active as layout_in_use;
 pub(super) mod touch;
@@ -15,7 +29,9 @@ pub(super) mod touch;
 // @exports GetPointerPenInfo GetPointerPenInfoHistory GetPointerFramePenInfo GetPointerFramePenInfoHistory
 // @exports GetTouchInputInfo CloseTouchInputHandle GetGestureInfo CloseGestureInfoHandle
 // @exports GetPointerDevices GetPointerDeviceProperties GetRawPointerDeviceData RegisterPointerDeviceNotifications
+// @exports EvaluateProximityToRect PackTouchHitTestingProximityEvaluation RegisterTouchHitTestingWindow GetGestureExtraArgs
 pub use touch::{
+    EvaluateProximityToRect, PackTouchHitTestingProximityEvaluation, RegisterTouchHitTestingWindow, GetGestureExtraArgs,
     GetPointerDeviceProperties, GetPointerDevices, GetRawPointerDeviceData, RegisterPointerDeviceNotifications,
     CloseGestureInfoHandle, CloseTouchInputHandle, CreateSyntheticPointerDevice,
     DestroySyntheticPointerDevice, GetGestureConfig, GetGestureInfo, GetPointerFramePenInfo,
@@ -92,7 +108,7 @@ fn set_capture_state(hwnd: usize, top: usize) -> usize {
     old
 }
 
-fn clear_capture_if(pred: impl FnOnce(usize, usize) -> bool) -> usize {
+pub(crate) fn clear_capture_if(pred: impl FnOnce(usize, usize) -> bool) -> usize {
     let mut g = CAPTURE_STATE.lock().unwrap();
     if g.0 != 0 && pred(g.0, g.1) {
         let old = g.0;
@@ -173,6 +189,9 @@ pub fn app_active() -> bool {
 /// becomes active, WM_NCACTIVATE/WM_ACTIVATE (-> DefWindowProc focus) to
 /// the new one. `from_native`: AppKit already made the window key.
 pub fn set_active_window(hwnd: usize, from_native: bool) {
+    if from_native {
+        foreground::user_action();
+    }
     let old = ACTIVE.load(Ordering::Acquire);
     if old == hwnd {
         if from_native && !APP_ACTIVE.swap(true, Ordering::AcqRel) {
@@ -183,6 +202,7 @@ pub fn set_active_window(hwnd: usize, from_native: bool) {
         return;
     }
     ACTIVE.store(hwnd, Ordering::Release);
+    groups::select(hwnd, old, false);
     window::remember_active_popup(hwnd);
     log::debug!("activate {hwnd:#x} (old {old:#x}, native={from_native})");
     if old != 0 && window::exists(old) {
@@ -218,7 +238,9 @@ pub fn native_deactivated(hwnd: usize) {
     if ACTIVE.load(Ordering::Acquire) != hwnd {
         return;
     }
+    foreground::user_action();
     ACTIVE.store(0, Ordering::Release);
+    groups::select(0, hwnd, false);
     log::debug!("deactivate {hwnd:#x}");
     let old_cap = set_capture_state(0, 0);
     if old_cap != 0 && window::exists(old_cap) {
@@ -259,6 +281,7 @@ fn sync_native_focus(old: usize, old_is_native: bool, old_root: usize, new: usiz
 /// Change the keyboard focus; returns the previous focus window.
 pub fn set_focus(hwnd: usize) -> usize {
     let old = FOCUS.swap(hwnd, Ordering::AcqRel);
+    groups::select(hwnd, old, true);
     if old == hwnd {
         return old;
     }
@@ -286,6 +309,8 @@ pub fn force_focus_for_autoplay(hwnd: usize) {
     let was_app = APP_ACTIVE.swap(true, Ordering::AcqRel);
     let old_act = ACTIVE.swap(hwnd, Ordering::AcqRel);
     let old_foc = FOCUS.swap(hwnd, Ordering::AcqRel);
+    groups::select(hwnd, old_act, false);
+    groups::select(hwnd, old_foc, true);
     if !was_app {
         post_input_to(hwnd, wm::ACTIVATEAPP, 1, 0, Vec::new());
     }
@@ -300,6 +325,7 @@ pub fn force_focus_for_autoplay(hwnd: usize) {
 
 /// A window is being destroyed.
 pub fn window_going_away(hwnd: usize) {
+    groups::forget(hwnd);
     clear_pressed_targets_for(hwnd);
     let (cap, cap_top) = capture_window_and_top();
     if cap != 0 && (cap == hwnd || cap_top == hwnd || window::is_child_of(cap, hwnd)) {
@@ -308,6 +334,7 @@ pub fn window_going_away(hwnd: usize) {
     let cur_focus = FOCUS.load(Ordering::Acquire);
     if cur_focus != 0 && (cur_focus == hwnd || window::is_child_of(cur_focus, hwnd)) {
         FOCUS.store(0, Ordering::Release);
+        groups::forget(cur_focus);
         if window::get(cur_focus).is_some_and(|w| w.data().native_control) {
             crate::macos::control_unfocus(cur_focus);
         }
@@ -334,6 +361,7 @@ pub fn clear_focus_if_in_subtree(hwnd: usize) {
 
 /// A window was hidden or minimized: it loses activation.
 pub fn window_hidden(hwnd: usize) {
+    groups::forget(hwnd);
     clear_pressed_targets_for(hwnd);
     let (cap, cap_top) = capture_window_and_top();
     if cap != 0 && (cap == hwnd || cap_top == hwnd || window::is_child_of(cap, hwnd)) {
@@ -353,6 +381,7 @@ pub fn window_hidden(hwnd: usize) {
 
 /// Forget a freed window everywhere.
 pub fn forget_window(hwnd: usize) {
+    groups::forget(hwnd);
     clear_pressed_targets_for(hwnd);
     for a in [&ACTIVE, &FOCUS] {
         let _ = a.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -362,7 +391,7 @@ pub fn forget_window(hwnd: usize) {
 }
 
 pub unsafe extern "win64" fn GetActiveWindow() -> HWND {
-    ACTIVE.load(Ordering::Acquire) as HWND
+    groups::selection(crate::teb::thread_id(), false) as HWND
 }
 
 pub unsafe extern "win64" fn GetForegroundWindow() -> HWND {
@@ -375,7 +404,7 @@ pub unsafe extern "win64" fn GetForegroundWindow() -> HWND {
 }
 
 pub unsafe extern "win64" fn GetFocus() -> HWND {
-    FOCUS.load(Ordering::Acquire) as HWND
+    groups::selection(crate::teb::thread_id(), true) as HWND
 }
 
 fn top_level_of(hwnd: usize) -> usize {
@@ -428,6 +457,10 @@ pub unsafe extern "win64" fn SetForegroundWindow(hwnd: HWND) -> BOOL {
     if h == 0 {
         return FALSE;
     }
+    if !foreground::permits(h) {
+        set_error(err::ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     on_owner(h, move || set_active_window(h, false)) as BOOL
 }
 
@@ -453,7 +486,13 @@ pub unsafe extern "win64" fn SetFocus(hwnd: HWND) -> HWND {
 }
 
 pub unsafe extern "win64" fn GetCapture() -> HWND {
-    capture_window() as HWND
+    let h = capture_window();
+    let tid = crate::teb::thread_id();
+    if window::get(h).is_some_and(|w| groups::same(tid, w.tid)) {
+        h as HWND
+    } else {
+        std::ptr::null_mut()
+    }
 }
 
 pub unsafe extern "win64" fn SetCapture(hwnd: HWND) -> HWND {
@@ -594,11 +633,11 @@ pub unsafe extern "win64" fn GetGUIThreadInfo(tid: u32, gti: *mut GUITHREADINFO)
             return 0;
         }
         match window::get(h) {
-            Some(w) if tid == 0 || w.tid == tid => h,
+            Some(w) if tid == 0 || groups::same(tid, w.tid) => h,
             _ => 0,
         }
     };
-    let active = owned(ACTIVE.load(Ordering::Acquire));
+    let active = if tid == 0 { owned(active_window()) } else { groups::selection(tid, false) };
     let owner_tid = if tid == 0 {
         window::get(active).map_or_else(crate::teb::thread_id, |w| w.tid)
     } else {
@@ -610,7 +649,7 @@ pub unsafe extern "win64" fn GetGUIThreadInfo(tid: u32, gti: *mut GUITHREADINFO)
         cb_size: std::mem::size_of::<GUITHREADINFO>() as u32,
         flags: showing as u32 | (((move_size != 0) as u32) << 1), // GUI_CARETBLINKING | GUI_INMOVESIZE
         active,
-        focus: owned(FOCUS.load(Ordering::Acquire)),
+        focus: if tid == 0 { owned(focus_window()) } else { groups::selection(tid, true) },
         capture: owned(capture_window()),
         menu_owner: 0,
         move_size,
@@ -626,8 +665,6 @@ pub unsafe extern "win64" fn GetGUIThreadInfo(tid: u32, gti: *mut GUITHREADINFO)
 
 /// Live ("async") key state: 0x80 = down, 0x01 = toggled.
 static ASYNC: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
-/// State as of the last input message retrieved (GetKeyState).
-static SYNC: Mutex<[u8; 256]> = Mutex::new([0; 256]);
 /// Set when the async state changed since GetAsyncKeyState last looked (bit 0).
 static PRESSED_SINCE: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
 
@@ -650,6 +687,9 @@ fn set_async(vk: u8, down: bool) {
 }
 
 fn set_async_key(k: &keymap::Key, down: bool) {
+    if down && k.vk == VK_MENU {
+        foreground::user_action();
+    }
     set_async(k.vk_lr, down);
     if k.vk != k.vk_lr {
         // Generic modifier = either side down.
@@ -686,14 +726,7 @@ pub(crate) fn release_all_keys() {
             }
         }
     }
-    {
-        let mut s = SYNC.lock().unwrap();
-        for (i, v) in s.iter_mut().enumerate() {
-            if i != VK_CAPITAL as usize && i != VK_NUMLOCK as usize {
-                *v &= !0x80;
-            }
-        }
-    }
+    groups::release_keys();
     if cleared_key {
         crate::misc::gameinput::on_keyboard_changed();
     }
@@ -711,25 +744,25 @@ pub fn on_input_retrieved(m: &MSG) {
             let ext = (m.lparam >> 24) & 1 != 0;
             let vk = m.wparam as u8;
             let lr = keymap::map_virtual_key(if ext { 0xE000 | scan } else { scan }, MAPVK_VSC_TO_VK_EX) as u8;
-            let mut s = SYNC.lock().unwrap();
-            for v in [vk, lr] {
-                if v == 0 {
-                    continue;
-                }
-                let e = &mut s[v as usize];
-                if down {
-                    if *e & 0x80 == 0 {
-                        *e ^= 1;
+            groups::keys(crate::teb::thread_id(), |s| {
+                for v in [vk, lr] {
+                    if v == 0 {
+                        continue;
                     }
-                    *e |= 0x80;
-                } else {
-                    *e &= !0x80;
+                    let e = &mut s[v as usize];
+                    if down {
+                        if *e & 0x80 == 0 {
+                            *e ^= 1;
+                        }
+                        *e |= 0x80;
+                    } else {
+                        *e &= !0x80;
+                    }
                 }
-            }
+            });
         }
         m2 if (wm::MOUSEFIRST..=wm::MOUSELAST).contains(&m2) => {
-            {
-                let mut s = SYNC.lock().unwrap();
+            groups::keys(crate::teb::thread_id(), |s| {
                 for (vk, bit) in [(VK_LBUTTON, 1usize), (VK_RBUTTON, 2), (VK_MBUTTON, 0x10), (VK_XBUTTON1, 0x20), (VK_XBUTTON2, 0x40)] {
                     if m.wparam & bit != 0 {
                         s[vk as usize] |= 0x80;
@@ -737,7 +770,7 @@ pub fn on_input_retrieved(m: &MSG) {
                         s[vk as usize] &= !0x80;
                     }
                 }
-            }
+            });
             pointer::promote(m);
             if capture_window() == 0 && m.hwnd != 0 && m2 != wm::MOUSEWHEEL && m2 != wm::MOUSEHWHEEL {
                 message::send_message(m.hwnd, wm::SETCURSOR, m.hwnd, make_long(super::defproc::HTCLIENT as i32, m2 as i32));
@@ -748,8 +781,7 @@ pub fn on_input_retrieved(m: &MSG) {
 }
 
 pub unsafe extern "win64" fn GetKeyState(vk: i32) -> i16 {
-    let s = SYNC.lock().unwrap();
-    let v = s[(vk & 0xFF) as usize];
+    let v = groups::keys(message::current_queue().tid, |s| s[(vk & 0xFF) as usize]);
     (if v & 0x80 != 0 { 0x8000u16 as i16 } else { 0 }) | (v & 1) as i16
 }
 
@@ -769,7 +801,7 @@ pub unsafe extern "win64" fn GetKeyboardState(out: *mut u8) -> BOOL {
     if !valid_keyboard_state(out as usize, true) {
         return FALSE;
     }
-    let state = *SYNC.lock().unwrap();
+    let state = groups::keys(message::current_queue().tid, |s| *s);
     out.cast::<[u8; 256]>().write_unaligned(state);
     TRUE
 }
@@ -792,7 +824,7 @@ pub unsafe extern "win64" fn SetKeyboardState(state: *const u8) -> BOOL {
         return FALSE;
     }
     let next = state.cast::<[u8; 256]>().read_unaligned();
-    *SYNC.lock().unwrap() = next;
+    groups::keys(message::current_queue().tid, |s| *s = next);
     TRUE
 }
 
@@ -1466,13 +1498,18 @@ pub fn native_key_for_hwnd(target_hwnd: usize, k: NativeKey) {
 /// / `WM_CHAR` message. Used when a native AppKit text field handles the text
 /// edit directly and reports the updated string via its delegate.
 pub fn native_key_state_only(k: NativeKey) {
+    if groups::blocked() {
+        return;
+    }
     let Some(key) = keymap::from_mac(k.mac) else {
         return;
     };
     record_last_input(tick_ms());
     set_async_key(key, k.down);
-    {
-        let mut s = SYNC.lock().unwrap();
+    // This path can run on AppKit's main thread. Identify the owning
+    // queue by HWND without creating or adopting a thread-local TEB.
+    let tid = window::get(focus_window()).map_or_else(crate::teb::current_tid, |w| w.tid);
+    groups::keys(tid, |s| {
         for v in [key.vk, key.vk_lr] {
             if v == 0 {
                 continue;
@@ -1487,11 +1524,14 @@ pub fn native_key_state_only(k: NativeKey) {
                 *e &= !0x80;
             }
         }
-    }
+    });
     crate::misc::gameinput::on_keyboard_changed();
 }
 
 fn native_key_with_target(k: NativeKey, target_override: Option<usize>) {
+    if groups::blocked() {
+        return;
+    }
     let Some(key) = keymap::from_mac(k.mac) else {
         log::trace!("unmapped mac key code {:#x}", k.mac);
         return;
@@ -1671,6 +1711,9 @@ fn ascii_char_to_mac(ch: char) -> Option<u16> {
 /// or `WM_CHAR` all receive the keystroke; non-ASCII UTF-16 code units post `WM_CHAR`
 /// directly.
 pub fn native_text(text: &str) {
+    if groups::blocked() {
+        return;
+    }
     for ch in text.chars() {
         let normalized = if ch == '\n' { '\r' } else { ch };
         if let Some(mac) = ascii_char_to_mac(normalized) {
@@ -1780,6 +1823,9 @@ fn accumulate(acc: &Mutex<(f64, f64)>, dx: f64, dy: f64) -> Option<(i32, i32)> {
 
 /// Raw mouse motion from GCMouse (main thread), +Y down.
 pub fn native_raw_mouse(dx: f64, dy: f64) {
+    if groups::blocked() {
+        return;
+    }
     if raw_source() == RawSource::NsEvent {
         return;
     }
@@ -1796,6 +1842,9 @@ pub fn native_raw_mouse(dx: f64, dy: f64) {
 /// position (used over pillarbox/letterbox black bars when no capture or
 /// button drag is active).
 pub fn native_raw_mouse_move(screen: POINT, dx: f64, dy: f64) {
+    if groups::blocked() {
+        return;
+    }
     let time = tick_ms();
     record_last_input(time);
     let ll_checked = if super::misc::can_invoke_guest_hooks_on_this_thread() {
@@ -1836,6 +1885,9 @@ fn mouse_button_codes(button: MouseButton, down: bool) -> (u8, u16, u16, u32, us
 /// the cached viewport cursor position (used over pillarbox/letterbox black bars
 /// when no capture or legacy viewport press is active).
 pub fn native_raw_mouse_button(screen: POINT, button: MouseButton, down: bool) {
+    if groups::blocked() {
+        return;
+    }
     let (vk, raw_down, raw_up, ll_msg, ll_xbtn) = mouse_button_codes(button, down);
     let time = tick_ms();
     record_last_input(time);
@@ -1861,6 +1913,9 @@ pub fn native_raw_mouse_button(screen: POINT, button: MouseButton, down: bool) {
 /// low-level mouse hooks without posting legacy `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`
 /// (used when scrolling over pillarbox/letterbox black bars or outside the viewport).
 pub fn native_raw_mouse_wheel(screen: POINT, delta: i32, horizontal: bool) {
+    if groups::blocked() {
+        return;
+    }
     if delta == 0 {
         return;
     }
@@ -1887,6 +1942,9 @@ pub fn native_raw_mouse_wheel(screen: POINT, delta: i32, horizontal: bool) {
 }
 
 pub fn native_mouse(ev: NativeMouse) {
+    if groups::blocked() {
+        return;
+    }
     match ev {
         NativeMouse::Move { hwnd, client, screen, dx, dy } => {
             let time = tick_ms();

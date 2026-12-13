@@ -17,8 +17,10 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct Metadata {
+    pub(super) security: Option<super::object_security::Security>,
     pub(super) class: String,
-    modified: u64,
+    pub(super) modified: u64,
+    pub(super) volatile: bool,
 }
 
 impl Registry {

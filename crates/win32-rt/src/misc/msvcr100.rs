@@ -15,9 +15,52 @@ pub(crate) use crate::ucrt::locale::legacy_layout::msvcr100::{
     _get_current_locale,
 };
 
+pub unsafe extern "win64" fn _set_SSE2_enable(flag: i32) -> i32 {
+    crate::msvcrt::math::set_sse2::<3>(flag)
+}
+
+// The VC10 release enum stops at the Windows 7 x64 scheduling model.
+// Its check maps an AMD64 OS with major version 7 or later to value 5.
+unsafe extern "win64" fn get_os_version() -> i32 {
+    5
+}
+
 // VC10 predates the location overloads. Its scheduler has ten slots,
 // with CreateScheduleGroup and ScheduleTask at indices 8 and 9.
 pub static EXTRA_EXPORTS: &[Export] = &[
+    Export { name: "?_Abort@_StructuredTaskCollection@details@Concurrency@@AEAAXXZ", ptr: Ptr(crate::msvcrt::tasks::m100_stc_abort as *const ()) },
+    Export { name: "?_Cancel@_StructuredTaskCollection@details@Concurrency@@QEAAXXZ", ptr: Ptr(crate::msvcrt::tasks::m100_stc_cancel as *const ()) },
+    Export { name: "?_IsCanceling@_StructuredTaskCollection@details@Concurrency@@QEAA_NXZ", ptr: Ptr(crate::msvcrt::tasks::m100_stc_is_canceling as *const ()) },
+    Export { name: "?_RunAndWait@_StructuredTaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z", ptr: Ptr(crate::msvcrt::tasks::m100_stc_run_and_wait as *const ()) },
+    Export { name: "?_Schedule@_StructuredTaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z", ptr: Ptr(crate::msvcrt::tasks::m100_stc_schedule as *const ()) },
+    Export { name: "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ", ptr: Ptr(super::concrt140::manager::vc10 as *const ()) },
+    Export { name: "?_ConcRT_CoreAssert@details@Concurrency@@YAXPEBD0H@Z", ptr: Ptr(super::concrt140::diagnostic::core_assert::<100> as *const ()) },
+    Export { name: "?_ConcRT_Assert@details@Concurrency@@YAXPEBD0H@Z", ptr: Ptr(super::concrt140::diagnostic::assertion::<100> as *const ()) },
+    Export { name: "??0task_canceled@details@Concurrency@@QEAA@PEBD@Z", ptr: Ptr(crate::msvcrt::cxx::vc10_task_canceled_ctor as *const ()) },
+    Export { name: "??0task_canceled@details@Concurrency@@QEAA@XZ", ptr: Ptr(crate::msvcrt::cxx::vc10_task_canceled_default as *const ()) },
+    Export { name: "?_Trace_ppl_function@Concurrency@@YAXAEBU_GUID@@EW4ConcRT_EventType@1@@Z", ptr: Ptr(super::concrt140::vc10_ppl as *const ()) },
+    Export { name: "?EnableTracing@Concurrency@@YAJXZ", ptr: Ptr(super::concrt140::vc10_enable as *const ()) },
+    Export { name: "?DisableTracing@Concurrency@@YAJXZ", ptr: Ptr(super::concrt140::vc10_disable as *const ()) },
+    Export { name: "?GetOSVersion@Concurrency@@YA?AW4OSVersion@IResourceManager@1@XZ", ptr: Ptr(get_os_version as *const ()) },
+    Export { name: "??0_TaskCollection@details@Concurrency@@QEAA@XZ", ptr: Ptr(crate::msvcrt::tasks::tc_ctor_vc10 as *const ()) },
+    Export { name: "__CxxCallUnwindDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_dtor as *const ()) },
+    Export { name: "__CxxCallUnwindDelDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_dtor as *const ()) },
+    Export { name: "__CxxCallUnwindStdDelDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_dtor as *const ()) },
+    Export { name: "__CxxCallUnwindVecDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_vector as *const ()) },
+    Export { name: "__set_flsgetvalue", ptr: Ptr(crate::msvcrt::ptd::bind_fls::<100> as *const ()) },
+    Export { name: "?_ValidateExecute@@YAHP6GHXZ@Z", ptr: Ptr(crate::msvcrt::handlers::validate_execute as *const ()) },
+    Export { name: "_malloc_crt", ptr: Ptr(crate::msvcrt::alloc::malloc_crt::<2> as *const ()) },
+    Export { name: "_calloc_crt", ptr: Ptr(crate::msvcrt::alloc::calloc_crt::<2> as *const ()) },
+    Export { name: "_realloc_crt", ptr: Ptr(crate::msvcrt::alloc::realloc_crt::<2> as *const ()) },
+    Export { name: "_recalloc_crt", ptr: Ptr(crate::msvcrt::alloc::recalloc_crt::<2> as *const ()) },
+    Export { name: "_set_malloc_crt_max_wait", ptr: Ptr(crate::msvcrt::alloc::set_max_wait::<2> as *const ()) },
+    Export { name: "_getptd", ptr: Ptr(crate::msvcrt::ptd::get::<100> as *const ()) },
+    Export { name: "__get_flsindex", ptr: Ptr(crate::msvcrt::ptd::index::<100> as *const ()) },
+    Export { name: "__get_tlsindex", ptr: Ptr(crate::msvcrt::ptd::index::<100> as *const ()) },
+    Export { name: "_initptd", ptr: Ptr(crate::msvcrt::ptd::init::<100> as *const ()) },
+    Export { name: "_freefls", ptr: Ptr(crate::msvcrt::ptd::free::<100> as *const ()) },
+    Export { name: "___fls_getvalue@4", ptr: Ptr(crate::kernel32::threads::FlsGetValue as *const ()) },
+    Export { name: "___fls_setvalue@8", ptr: Ptr(crate::kernel32::threads::FlsSetValue as *const ()) },
     // VC10's protected destructor is nonvirtual. VC11+ names the virtual
     // destructor differently. Both specs call _Timer_dtor(this), which
     // cancels and drains the same handle at +8. No deleting flag is passed.

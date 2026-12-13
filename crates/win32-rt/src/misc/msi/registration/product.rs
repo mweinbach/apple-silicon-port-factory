@@ -34,7 +34,7 @@ impl Scope {
         }
     }
 
-    fn locate(code: &str) -> Result<Self, u32> {
+    pub(super) fn locate(code: &str) -> Result<Self, u32> {
         let current = user_sid().unwrap_or_default();
         let mode = state::product_context(&current, code).ok_or(ERROR_UNKNOWN_PRODUCT)?;
         let (context, sid) = match mode {

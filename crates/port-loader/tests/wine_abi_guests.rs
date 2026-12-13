@@ -185,6 +185,14 @@ macro_rules! fixture {
     };
 }
 
+fixture!(
+    exception_resume_seh,
+    ".c",
+    "PASS exception_resume_seh",
+    CSeh,
+    &[],
+    &[SEH]
+);
 fixture!(msvcp_ios_seh, ".c", "PASS msvcp_ios_seh", CSeh, &[], &[SEH]);
 fixture!(
     msvcp_legacy_ios_seh,

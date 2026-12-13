@@ -268,7 +268,15 @@ impl Source {
             Err(hr) => return hr,
         };
         let mut raw = null_mut();
-        let hr = super::CoCreateInstance(
+        let source = match &self {
+            Source::File(..) => super::activation::Source::File,
+            Source::Storage(..) => super::activation::Source::Storage,
+        };
+        let class = match super::activation::resolve(source, class) {
+            Ok(value) => value,
+            Err(hr) => return queries.fail(hr),
+        };
+        let hr = ole32::create_resolved(
             class.to_bytes().as_ptr(),
             outer,
             context,
@@ -974,6 +982,7 @@ impl Embed {
                 }
                 super::interface::method(self.storage, 15)?;
                 let (object, _) = ole32::ole_storage::activate(
+                    super::activation::Source::Unspecified,
                     self.storage,
                     class.read_unaligned(),
                     iid.to_bytes().as_ptr(),
@@ -1000,7 +1009,13 @@ impl Embed {
                     result => result?,
                 };
                 let mut raw = null_mut();
-                let hr = ole32::OleLoad(
+                let source = if allow_empty {
+                    super::activation::Source::Data
+                } else {
+                    super::activation::Source::File
+                };
+                let hr = ole32::ole_storage::load_from(
+                    source,
                     self.storage,
                     load_iid.to_bytes().as_ptr(),
                     self.site,

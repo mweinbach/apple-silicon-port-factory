@@ -8,22 +8,22 @@ use super::hash::record_failure;
 use super::runtime::{file_error, ReadHandle};
 use crate::kernel32::{
     file::{GetFileSizeEx, GetFileType, ReadFile},
-    memory::{inaccessible, read_terminated_bytes},
+    memory::inaccessible,
 };
 use crate::misc::{bcrypt::Digest, clr::metadata::AssemblyImage};
-use crate::types::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, FALSE, HRESULT};
+use crate::types::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, FALSE, HRESULT};
 use std::collections::HashMap;
 use std::ptr::{copy_nonoverlapping, null_mut};
 use std::sync::{LazyLock, Mutex};
 
 const BAD_IMAGE: HRESULT = 0x8007_000bu32 as i32;
-const MISSING_NAME: HRESULT = 0x8013_141bu32 as i32;
-const INVALID_KEY: HRESULT = 0x8013_141eu32 as i32;
-const ECMA_KEY: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
-const MAX_IMAGE: usize = 64 * 1024 * 1024;
-const MAX_KEY: usize = 32 + 16384 / 8;
-type Hr<T> = Result<T, HRESULT>;
-type Outputs = (*mut *mut u8, *mut u32);
+pub(super) const MISSING_NAME: HRESULT = 0x8013_141bu32 as i32;
+pub(super) const INVALID_KEY: HRESULT = 0x8013_141eu32 as i32;
+pub(super) const ECMA_KEY: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
+pub(super) const MAX_IMAGE: usize = 64 * 1024 * 1024;
+pub(super) const MAX_KEY: usize = 32 + 16384 / 8;
+pub(super) type Hr<T> = Result<T, HRESULT>;
+pub(super) type Outputs = (*mut *mut u8, *mut u32);
 
 // Only buffers published by the strong-name APIs may be released here.
 // A token and the optional public-key copy have independent lifetimes.
@@ -40,7 +40,7 @@ pub unsafe extern "win64" fn StrongNameFreeBuffer(buffer: *mut u8) {
     }
 }
 
-fn public_key(bytes: &[u8]) -> Hr<()> {
+pub(super) fn public_key(bytes: &[u8]) -> Hr<()> {
     if bytes == ECMA_KEY {
         return Ok(());
     }
@@ -76,7 +76,7 @@ fn public_key(bytes: &[u8]) -> Hr<()> {
     Ok(())
 }
 
-fn token(bytes: &[u8]) -> Hr<[u8; 8]> {
+pub(super) fn token(bytes: &[u8]) -> Hr<[u8; 8]> {
     public_key(bytes)?;
     let digest = Digest::Sha1.hash(bytes);
     let mut token = [0; 8];
@@ -111,22 +111,11 @@ fn assembly_key(image: &[u8]) -> Hr<Vec<u8>> {
 }
 
 unsafe fn file_key(name: *const u16) -> Hr<Vec<u8>> {
-    if name.is_null() {
-        return Err(E_POINTER);
-    }
-    let raw = read_terminated_bytes::<2>(name as usize, 32768).map_err(file_error)?;
-    let mut path: Vec<u16> = raw
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    if path.is_empty() {
-        return Err(E_INVALIDARG);
-    }
-    if path.len() >= 2 && path[..2].iter().all(|&u| matches!(u, 47 | 92)) {
-        log::warn!("StrongNameTokenFromAssembly requires a local assembly file");
-        return Err(E_NOTIMPL);
-    }
-    path.push(0);
+    assembly_key(&read_image(name)?.0)
+}
+
+pub(in crate::misc) unsafe fn read_image(name: *const u16) -> Hr<(Vec<u8>, String)> {
+    let mut path = super::hash::local_path(name as usize, true)?;
     let file = ReadHandle::open(path.as_ptr()).map_err(file_error)?;
     if GetFileType(file.0) != 1 {
         return Err(BAD_IMAGE);
@@ -137,7 +126,7 @@ unsafe fn file_key(name: *const u16) -> Hr<Vec<u8>> {
     }
     let size = usize::try_from(len).map_err(|_| BAD_IMAGE)?;
     if size > MAX_IMAGE {
-        log::warn!("StrongNameTokenFromAssembly cannot inspect files larger than 64 MiB");
+        log::warn!("CLR metadata cannot inspect files larger than 64 MiB");
         return Err(E_OUTOFMEMORY);
     }
     let mut bytes = vec![0; size];
@@ -155,10 +144,11 @@ unsafe fn file_key(name: *const u16) -> Hr<Vec<u8>> {
     if got as usize != size {
         return Err(BAD_IMAGE);
     }
-    assembly_key(&bytes)
+    path.pop();
+    Ok((bytes, String::from_utf16_lossy(&path)))
 }
 
-fn outputs(token: Outputs, key: Option<Outputs>) -> Hr<()> {
+pub(super) fn outputs(token: Outputs, key: Option<Outputs>) -> Hr<()> {
     let mut regions = Vec::with_capacity(4);
     for (pointer, count) in std::iter::once(token).chain(key) {
         for (addr, len) in [(pointer as usize, 8usize), (count as usize, 4)] {
@@ -178,7 +168,7 @@ fn outputs(token: Outputs, key: Option<Outputs>) -> Hr<()> {
     Ok(())
 }
 
-unsafe fn publish(pair: Outputs, bytes: &[u8]) {
+pub(super) unsafe fn publish(pair: Outputs, bytes: &[u8]) {
     let mut buffer = bytes.to_vec().into_boxed_slice();
     let p = buffer.as_mut_ptr();
     RESULTS
@@ -209,7 +199,7 @@ unsafe fn generate(
     Ok(())
 }
 
-fn success(result: Hr<()>) -> u8 {
+pub(super) fn success(result: Hr<()>) -> u8 {
     match result {
         Ok(()) => 1,
         Err(hr) => {

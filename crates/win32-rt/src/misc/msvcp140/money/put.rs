@@ -8,7 +8,10 @@
 //! to the stream buffer, without allocating a guest-controlled field width.
 
 use super::{
-    super::{ctype, locale::OutputIterator as Iter, numeric, BasicIos},
+    super::{
+        ctype, ios::legacy as ios_legacy, locale::OutputIterator as Iter, num_put::EarlyIterator,
+        numeric, streambuf::legacy as buffers, BasicIos,
+    },
     io::{self, Punctuation, ATOMS, SHOW_BASE},
     read_field, write_field, BasicString, Facet, Kind, Pattern,
 };
@@ -38,6 +41,14 @@ impl Amount {
         atoms: &[u16],
     ) -> Option<Self> {
         let (data, len) = BasicString::borrow::<T>(src)?;
+        Self::from_units(data, len, atoms)
+    }
+
+    unsafe fn from_units<T: Copy + Into<u16>>(
+        data: *const T,
+        len: usize,
+        atoms: &[u16],
+    ) -> Option<Self> {
         let negative = len != 0 && data.read_unaligned().into() == atoms[10];
         let mut digits = Vec::new();
         for pos in usize::from(negative)..len {
@@ -58,7 +69,7 @@ impl Amount {
         })
     }
 
-    unsafe fn number(loc: *const [usize; 2], kind: Kind, mut value: f64) -> Option<Self> {
+    unsafe fn number_bytes(mut value: f64, buf: &mut [u8; 40]) -> Option<(&[u8], usize, bool)> {
         let negative = value < 0.0;
         if negative {
             value = -value;
@@ -70,7 +81,6 @@ impl Amount {
             value /= 1e10;
             extra += 10;
         }
-        let mut buf = [0u8; 40];
         let count = printf::__stdio_common_vsprintf_s(
             printf::STANDARD_ROUNDING,
             buf.as_mut_ptr(),
@@ -80,6 +90,12 @@ impl Amount {
             (&raw const value).cast(),
         );
         let bytes = buf.get(..usize::try_from(count).ok()?)?;
+        Some((bytes, extra, negative))
+    }
+
+    unsafe fn number(loc: *const [usize; 2], kind: Kind, value: f64) -> Option<Self> {
+        let mut buf = [0u8; 40];
+        let (bytes, extra, negative) = Self::number_bytes(value, &mut buf)?;
         let zero = if kind == Kind::Char {
             let facet = ctype::use_char_facet(loc);
             if facet.is_null() {
@@ -183,7 +199,11 @@ impl Field {
     }
 
     unsafe fn render(&self, dest: &mut Sink, ios: *mut BasicIos, flags: i32, fill: u16) {
-        let width = read_field(ios, offset_of!(BasicIos, wide));
+        let width = if let Some(v) = dest.version {
+            ios_legacy::width(v, ios)
+        } else {
+            read_field(ios, offset_of!(BasicIos, wide))
+        };
         let mut padding = self.padding(width);
         let adjust = flags & ADJUST;
         let internal =
@@ -224,23 +244,39 @@ impl Field {
         if self.sign.len() > 1 {
             dest.write(&self.sign[1..]);
         }
-        write_field(ios, offset_of!(BasicIos, wide), 0i64);
+        if let Some(v) = dest.version {
+            ios_legacy::set_width(v, ios, 0);
+        } else {
+            write_field(ios, offset_of!(BasicIos, wide), 0i64);
+        }
         dest.repeat(fill, padding);
     }
 }
 
 struct Sink {
+    version: Option<u32>,
     kind: Kind,
     current: Iter,
 }
 
 impl Sink {
+    unsafe fn put(&mut self, unit: u16) {
+        if let Some(v) = self.version {
+            let buffer = self.current.buffer;
+            if buffer.is_null() || !buffers::write_unit(v, buffer, self.kind != Kind::Char, unit) {
+                self.current.failed = 1;
+            }
+        } else {
+            self.current.put(self.kind, unit);
+        }
+    }
+
     unsafe fn repeat(&mut self, unit: u16, count: usize) {
         for _ in 0..count {
             if self.current.failed != 0 {
                 break;
             }
-            self.current.put(self.kind, unit);
+            self.put(unit);
         }
     }
 
@@ -249,7 +285,7 @@ impl Sink {
             if self.current.failed != 0 {
                 break;
             }
-            self.current.put(self.kind, unit);
+            self.put(unit);
         }
     }
 }
@@ -267,6 +303,7 @@ unsafe fn write(
         return null_mut();
     }
     let mut dest = Sink {
+        version: None,
         kind,
         current: first.read_unaligned(),
     };
@@ -328,4 +365,103 @@ pub(super) unsafe extern "win64" fn number<const K: u8>(
     write(kind, out, first, intl != 0, ios, fill, |loc| {
         Amount::number(loc, kind, f64::from_bits(word))
     })
+}
+
+pub(super) enum Source {
+    Number(f64),
+    Text(*const u8),
+    Digits(*const u8, bool),
+}
+
+impl Source {
+    unsafe fn amount(self, loc: numeric::EarlyLocale, kind: Kind) -> Option<Amount> {
+        let atoms = loc.widen(kind, ATOMS)?;
+        let width = if kind == Kind::Char { 1 } else { 2 };
+        match self {
+            Self::Number(value) => {
+                let mut buf = [0u8; 40];
+                let (bytes, extra, negative) = Amount::number_bytes(value, &mut buf)?;
+                let mut digits = loc.widen(kind, bytes)?;
+                digits.resize(digits.len() + extra, atoms[0]);
+                Some(Amount {
+                    negative,
+                    zero: atoms[0],
+                    digits,
+                })
+            }
+            Self::Text(text) | Self::Digits(text, _) => {
+                if text.is_null() {
+                    return None;
+                }
+                let data = loc.old.unit_ptr(text, width);
+                let len = loc.old.string_len(text);
+                if data.is_null() || len > isize::MAX as usize / width {
+                    return None;
+                }
+                if let Self::Digits(_, negative) = self {
+                    // _Putmfld receives a preprocessed digit string. It
+                    // neither removes a sign nor scans for a nondigit.
+                    let mut digits = Vec::new();
+                    digits.try_reserve_exact(len).ok()?;
+                    for i in 0..len {
+                        digits.push(if width == 1 {
+                            u16::from(data.add(i).read())
+                        } else {
+                            data.cast::<u16>().add(i).read_unaligned()
+                        });
+                    }
+                    Some(Amount {
+                        negative,
+                        zero: atoms[0],
+                        digits,
+                    })
+                } else if width == 1 {
+                    Amount::from_units(data, len, &atoms)
+                } else {
+                    Amount::from_units(data.cast::<u16>(), len, &atoms)
+                }
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn write_early<const V: u32>(
+    kind: Kind,
+    out: *mut Iter,
+    first: *const Iter,
+    intl: bool,
+    ios: *mut BasicIos,
+    fill: u16,
+    input: Source,
+) -> *mut Iter {
+    if out.is_null() || first.is_null() || ios.is_null() {
+        return null_mut();
+    }
+    let mut result = EarlyIterator::load(first, V);
+    let mut dest = Sink {
+        version: Some(V),
+        kind,
+        current: result.body,
+    };
+    let held = numeric::HeldEarlyLocale::from_ios(V, ios);
+    let loc = held.view();
+    let flags = ios_legacy::flags(V, ios);
+    let field = input.amount(loc, kind).and_then(|amount| {
+        let punct = Punctuation::acquire_early::<V>(loc, kind, intl)?;
+        Field::build(&punct, amount, flags)
+    });
+    if let Some(field) = field {
+        let fill = if kind == Kind::Char {
+            u16::from(fill as u8)
+        } else {
+            fill
+        };
+        field.render(&mut dest, ios, flags, fill);
+    } else {
+        dest.current.failed = 1;
+        ios_legacy::set_width(V, ios, 0);
+    }
+    result.body = dest.current;
+    result.store(out, V);
+    out
 }

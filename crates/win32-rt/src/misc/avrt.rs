@@ -16,6 +16,12 @@ use crate::types::*;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+mod ordering;
+pub use ordering::*;
+// @exports AvRtCreateThreadOrderingGroup AvRtCreateThreadOrderingGroupExA AvRtCreateThreadOrderingGroupExW
+// @exports AvRtJoinThreadOrderingGroup AvRtWaitOnThreadOrderingGroup
+// @exports AvRtLeaveThreadOrderingGroup AvRtDeleteThreadOrderingGroup
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 

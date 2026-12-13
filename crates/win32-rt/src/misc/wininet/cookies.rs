@@ -311,7 +311,8 @@ fn legal_domain(domain: &str, host: &str) -> bool {
         && site_key(domain) == site_key(host)
 }
 
-// Wine wininet.spec #117, cookie.c:is_domain_legal_for_cookie. Unlike the
+// Wine wininet.spec #116/#117, cookie.c:is_domain_legal_for_cookie and
+// Microsoft's Winineti.h IsDomainLegalCookieDomainA/W. Unlike the
 // Domain= attribute parser the ordinal rejects an initial dot. The shared
 // site boundary also rejects the co.uk parent case marked todo_wine in
 // tests/internet.c:test_IsDomainLegalCookieDomainW.
@@ -319,10 +320,21 @@ pub(super) unsafe extern "win64" fn is_domain_legal_cookie_domain_w(
     domain: LPCWSTR,
     full: LPCWSTR,
 ) -> BOOL {
+    check_cookie_domain(domain.cast(), full.cast(), true)
+}
+
+pub(super) unsafe extern "win64" fn is_domain_legal_cookie_domain_a(
+    domain: LPCSTR,
+    full: LPCSTR,
+) -> BOOL {
+    check_cookie_domain(domain, full, false)
+}
+
+unsafe fn check_cookie_domain(domain: *const u8, full: *const u8, wide: bool) -> BOOL {
     if domain.is_null() || full.is_null() {
         return fail(err::ERROR_INVALID_PARAMETER);
     }
-    let read = |p: LPCWSTR| canonical_host(&guest_text(p.cast(), true)?);
+    let read = |p| canonical_host(&guest_text(p, wide)?);
     let (domain, full) = match (read(domain), read(full)) {
         (Ok(domain), Ok(full)) => (domain, full),
         (Err(code), _) | (_, Err(code)) => return fail(code),
@@ -444,6 +456,10 @@ impl Cookie {
         }
         if !delete {
             cookies.push(self);
+        }
+        drop(profile);
+        if old.is_some() || !delete {
+            super::cache::containers::cookie_changed();
         }
         Ok(state)
     }

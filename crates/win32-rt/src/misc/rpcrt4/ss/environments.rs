@@ -19,6 +19,7 @@ struct Block {
 }
 
 struct Environment {
+    stub: Option<super::StubScope>,
     previous: usize,
     client: Client,
     // A client override alone does not enable RpcSmAllocate.
@@ -84,7 +85,12 @@ impl Registry {
         self.threads.get_mut(&owner)?.owned.get_mut(&handle)
     }
 
-    fn push(&mut self, thread: &Arc<ThreadObj>, client: Client) -> Result<(), i32> {
+    fn push(
+        &mut self,
+        thread: &Arc<ThreadObj>,
+        client: Client,
+        stub: Option<super::StubScope>,
+    ) -> Result<(), i32> {
         let previous = self.current(thread.obj_id);
         let next = self.last.checked_add(1).ok_or(OUT_OF_MEMORY)?;
         let handle = 0x5250_4353_0000_0000usize | next as usize;
@@ -94,6 +100,7 @@ impl Registry {
         state.owned.insert(
             handle,
             Environment {
+                stub,
                 previous,
                 client,
                 blocks: matches!(client, Client::Managed).then(HashMap::new),
@@ -173,10 +180,22 @@ fn with_registry<T>(action: impl FnOnce(&mut Registry, &Arc<ThreadObj>) -> T) ->
 }
 
 pub(in super::super) fn enable() -> Result<(), i32> {
-    with_registry(|registry, thread| registry.push(thread, Client::Managed))
+    with_registry(|registry, thread| registry.push(thread, Client::Managed, None))
+}
+
+pub(super) fn push_stub(scope: super::StubScope) -> Result<(), i32> {
+    with_registry(|registry, thread| registry.push(thread, Client::Managed, Some(scope)))
+}
+
+pub(super) fn pop_stub(message: usize) -> Result<super::StubScope, i32> {
+    pop(Some(message))?.ok_or(INVALID_ARG)
 }
 
 pub(in super::super) fn disable() -> Result<(), i32> {
+    pop(None).map(|_| ())
+}
+
+fn pop(message: Option<usize>) -> Result<Option<super::StubScope>, i32> {
     let retired = with_registry(|registry, thread| {
         let handle = registry.current(thread.obj_id);
         let state = registry
@@ -186,15 +205,14 @@ pub(in super::super) fn disable() -> Result<(), i32> {
         // Borrowers can allocate and mark nodes. Only the matching enable
         // scope owns the storage and can end the environment.
         let env = state.owned.get(&handle).ok_or(INVALID_ARG)?;
-        if env.blocks.is_none() {
+        if env.blocks.is_none() || env.stub.map(|scope| scope.message) != message {
             return Err(INVALID_ARG);
         }
         state.selected = env.previous;
         registry.owners.remove(&handle);
         state.owned.remove(&handle).ok_or(INVALID_ARG)
     })?;
-    drop(retired);
-    Ok(())
+    Ok(retired.stub)
 }
 
 pub(in super::super) fn thread_handle() -> usize {
@@ -226,7 +244,7 @@ pub(super) fn replace_client(pair: ClientPair) -> Result<Client, i32> {
         if let Some(env) = registry.active(thread.obj_id) {
             return Ok(std::mem::replace(&mut env.client, supplied));
         }
-        registry.push(thread, supplied)?;
+        registry.push(thread, supplied, None)?;
         Ok(Client::Crt)
     })
 }

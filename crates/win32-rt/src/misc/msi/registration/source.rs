@@ -5,7 +5,7 @@
 mod patches;
 
 use super::*;
-use crate::advapi32::{RegCreateKeyExW, RegDeleteValueW, RegSetValueExW};
+use crate::advapi32::{registry_create_inheriting, RegDeleteValueW, RegSetValueExW};
 use std::cell::RefCell;
 
 type ResultCode<T> = Result<T, u32>;
@@ -63,17 +63,7 @@ impl Key {
         }
         let mut key = null_mut();
         let rc = unsafe {
-            RegCreateKeyExW(
-                self.0,
-                to_wide_z(name).as_ptr(),
-                0,
-                null_mut(),
-                0,
-                0x2001f,
-                null_mut(),
-                &mut key,
-                null_mut(),
-            )
+            registry_create_inheriting(self.0, to_wide_z(name).as_ptr(), 0x2001f, &mut key)
         };
         status(rc)?;
         Ok(Key(key))

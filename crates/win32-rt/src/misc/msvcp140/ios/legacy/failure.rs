@@ -11,7 +11,7 @@ use super::{crt, old, Old, Table};
 use crate::misc::vcruntime140;
 use crate::ucrt::{cxx::ThrowSlab, heap};
 use crate::Ptr;
-use crt::legacy::exceptions::{equivalent_code, equivalent_condition};
+use crt::legacy::exceptions::{early, equivalent_code, equivalent_condition};
 use crt::{StdErrorCategory, StdErrorCode};
 use std::ffi::{c_char, c_void, CStr};
 use std::mem::{offset_of, size_of};
@@ -61,7 +61,7 @@ impl<const N: usize> StandardTables<N> {
         let mut exception_slots = [Ptr(raise_fallback60 as *const ()); N];
         exception_slots[0] = Ptr(exception_deleting_dtor::<V> as *const ());
         exception_slots[1] = Ptr(exception_what::<V> as *const ());
-        let mut runtime_slots = [Ptr(raise_fallback60 as *const ()); N];
+        let mut runtime_slots = [Ptr(early::doraise60::<{ early::RUNTIME }> as *const ()); N];
         runtime_slots[0] = Ptr(runtime_error_deleting_dtor::<V> as *const ());
         runtime_slots[1] = Ptr(runtime_error_what::<V> as *const ());
         let exception = if V == 60 { EXCEPTION60 } else { EXCEPTION };
@@ -116,30 +116,30 @@ pub(in crate::misc) const fn vtable(version: u32, runtime_error: bool) -> *const
     }
 }
 
-// VC6 reserves slot 2 for the class-specific hook called by _Raise.
-// The base hook returns control to the enclosing raise operation. See
-// Dinkumware's C++ Library Overview, "Exceptions", and microsoft/STL
-// stl/inc/exception. Wine's VC6 vtables use the base hook for all types.
-// Keep this fallback until there is VC6-specific evidence for a derived
-// override. The normal masked-stream path below throws directly with
-// class-specific ThrowInfo and never uses this compatibility hook.
-pub(in crate::misc::msvcp140) unsafe extern "win64" fn raise_fallback60(this: *const c_void) {
+// Only the base implementation returns to _Raise. The VC6 Win64
+// runtime's third vtable entries for derived classes throw typed copies.
+pub(in crate::misc::msvcp140) unsafe extern "win64" fn raise_fallback60(_this: *const c_void) {}
+
+unsafe extern "win64" fn raise_failure60(this: *const c_void) {
     if this.is_null() {
-        log::warn!("msvcp60: invalid null object in exception::_Doraise");
+        log::warn!("msvcp60: invalid null object in ios_base::failure::_Doraise");
         return;
     }
-    let table = this.cast::<*const Ptr>().read_unaligned();
-    if table == VC6.exception.slots.as_ptr() {
-        return;
-    }
-    let class = if table == VC6.runtime.slots.as_ptr() {
-        "runtime_error"
-    } else if table == FAILURE60.slots.as_ptr() {
-        "ios_base::failure"
-    } else {
-        "derived exception"
+    crt::ensure_vtables_registered();
+    let Some((info, image)) = metadata::<60>() else {
+        log::error!("msvcp60: invalid ios_base::failure metadata");
+        crate::ucrt::runtime::terminate();
     };
-    log::warn!("msvcp60: {class}::_Doraise has no verified class override, returning to _Raise");
+    let obj = heap::malloc(runtime_error_size(60));
+    if obj.is_null() {
+        super::allocation_failure(60);
+    }
+    if failure_copy_ctor::<60>(obj, this).is_null() {
+        heap::free(obj);
+        super::allocation_failure(60);
+    }
+    vcruntime140::throw_cxx_exception_with_base(obj, info, image);
+    crate::ucrt::runtime::terminate();
 }
 
 // The init helpers take the already-decoded const char pointer. Exported
@@ -495,7 +495,7 @@ static FAILURE60: Table<3, 3> = Table::new(
     [
         Ptr(runtime_error_deleting_dtor::<60> as *const ()),
         Ptr(runtime_error_what::<60> as *const ()),
-        Ptr(raise_fallback60 as *const ()),
+        Ptr(raise_failure60 as *const ()),
     ],
 );
 static FAILURE80: Table<2, 3> = Table::new(
@@ -961,37 +961,24 @@ mod tests {
     }
 
     #[test]
-    fn vc6_private_raise_hook_returns_to_the_caller_without_consuming_the_object() {
+    fn vc6_base_raise_hook_returns_and_derived_tables_install_distinct_overrides() {
         unsafe {
             type Hook = unsafe extern "win64" fn(*const c_void);
-            let mut storage = [0xadu8; 58];
+            let mut storage = [0xadu8; 26];
             let this = storage.as_mut_ptr().add(1).cast::<c_void>();
-            for (table, message) in [
-                (VC6.exception.slots.as_ptr(), c"base"),
-                (VC6.runtime.slots.as_ptr(), c"runtime error"),
-                (FAILURE60.slots.as_ptr(), c"failbit is set"),
-            ] {
-                if table == VC6.exception.slots.as_ptr() {
-                    exception_init::<60>(this, message.as_ptr());
-                } else if table == VC6.runtime.slots.as_ptr() {
-                    runtime_error_init::<60>(this, message.as_ptr());
-                } else {
-                    make_failure::<60>(this, 2);
-                }
-                let actual = this.cast::<*const Ptr>().read_unaligned();
-                assert_eq!(actual, table);
-                let hook: Hook = std::mem::transmute(actual.add(2).read().0);
-                hook(this);
-                assert_eq!(this.cast::<*const Ptr>().read_unaligned(), table);
-                if table == VC6.exception.slots.as_ptr() {
-                    assert_eq!(CStr::from_ptr(exception_what::<60>(this)), message);
-                    exception_dtor::<60>(this);
-                } else {
-                    assert_eq!(CStr::from_ptr(runtime_error_what::<60>(this)), message);
-                    runtime_error_dtor::<60>(this);
-                }
-                assert_eq!((storage[0], storage[57]), (0xad, 0xad));
-            }
+            exception_init::<60>(this, c"base".as_ptr());
+            let slots = this.cast::<*const Ptr>().read_unaligned();
+            assert_eq!(slots, VC6.exception.slots.as_ptr());
+            let hook: Hook = std::mem::transmute(slots.add(2).read().0);
+            hook(this);
+            assert_eq!(CStr::from_ptr(exception_what::<60>(this)), c"base");
+            exception_dtor::<60>(this);
+            assert_eq!((storage[0], storage[25]), (0xad, 0xad));
+            let runtime = VC6.runtime.slots[2].0;
+            let failure = FAILURE60.slots[2].0;
+            assert_ne!(runtime, failure);
+            assert_ne!(runtime, slots.add(2).read().0);
+            assert_ne!(failure, slots.add(2).read().0);
         }
     }
 }

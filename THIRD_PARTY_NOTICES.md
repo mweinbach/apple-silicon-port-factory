@@ -39,8 +39,80 @@ The DXBC blob implementation in `crates/win32-rt/src/misc/d3dcompiler_47/dxbc.rs
 adapts section parsing, validation and alignment from Wine's
 [D3DCompiler](https://github.com/wine-mirror/wine/blob/a2dbe4e6354dfa797077a08d9674ddd274530a98/dlls/d3dcompiler_43/blob.c)
 and its bundled [vkd3d-shader](https://github.com/wine-mirror/wine/tree/a2dbe4e6354dfa797077a08d9674ddd274530a98/libs/vkd3d/libs/vkd3d-shader).
-These portions retain the LGPL-2.1-or-later terms and the notices for Henri
-Verbeet, Rico Schüller and Józef Kucia recorded in the source.
+The `vkd3d` 2.2 compatibility modules under `crates/win32-rt/src/misc/wined3d/vk_*.rs`
+likewise adapt format tables, instance/device interop, DXBC framing, root-signature, and
+shader-scan behavior from Wine 12.0-rc2's bundled
+[libs/vkd3d](https://github.com/wine-mirror/wine/tree/a2dbe4e6354dfa797077a08d9674ddd274530a98/libs/vkd3d).
+These portions retain the `LGPL-2.1-or-later` terms and the upstream notices for Józef
+Kucia, Henri Verbeet, Rico Schüller, Conor McCarthy, and Zebediah/Elizabeth Figura for
+CodeWeavers recorded in the source.
+
+Additional Wine 12.0-rc2 adaptations across `crates/win32-rt/src/` (including
+`wine_unavailable.rs` from `libs/winecrt0/stub.c`, `misc/shlwapi/system.rs` from
+`libs/winecrt0/dll_version.c`, `wine_extensions.rs`, `ntdll/`, `kernel32/`, `advapi32/`,
+`user32/`, `msvcrt/`, `ucrt/`, and `misc/` subsystem modules such as `wined3d/`, `win32u/`,
+`shell32/filemenu.rs`, `wldap32/`, `rpcrt4/`, `msvcp140/`, `concrt140/`, `dbghelp/`,
+`imagehlp/`, `crypt32/`, `secur32/`, `bcrypt/`, `wintrust/`, `wininet/`, `winhttp/`, `msi/`,
+`d3dx9_43/`, `d3dx10_43/`, `gdi32/`, `gdiplus/`, `uxtheme/`, and `winemapi.rs`) retain their
+per-file upstream copyright notices and remain governed by `LGPL-2.1-or-later`.
+`crates/win32-rt/src/ntdll/digests.rs` follows Wine's `dlls/ntdll/crypt.c` (which itself
+notes public-domain MD4/MD5/SHA-1 origins by Colin Plumb and Steve Reid), and
+`crates/win32-rt/src/misc/winsqlite3/{connections,extensions,vfs}.rs` follow the
+public-domain SQLite 3.54.1 ABI structures in Wine's `include/winsqlite/winsqlite3.h` and
+`libs/sqlite3/sqlite3.c` while dynamically delegating to host `libsqlite3.dylib`.
+
+The NT file, process, thread and environment providers also use Wine's
+`dlls/ntdll/` and `server/` as behavior references. WineD3D dispatch follows
+`include/wine/wined3d.h` and `dlls/wined3d/{cs,device}.c`. Event Log declarations
+were checked against `include/winevt.h`.
+
+### ReactOS (adapted shell helper behaviors)
+
+- **Upstream:** https://github.com/reactos/reactos
+- **Copyright:** Copyright (c) 2023–2026 Katayama Hirofumi MZ (`LGPL-2.0-or-later`) and
+  retained Wine-origin contributors (`dll/win32/shlwapi/{ordinal.c,assoc.c}`, Copyright
+  1997–2003 Marcus Meissner, Jürgen Schmied, and Jon Griffiths, `LGPL-2.1-or-later`)
+- **License:** `LGPL-2.0-or-later` / `LGPL-2.1-or-later`, redistributed under
+  `LGPL-2.1-or-later` (`LICENSE-LGPL-2.1`)
+- **Scope & Modifications:** Selected `shlwapi` and `shcore` shell helper behaviors under
+  `crates/win32-rt/src/misc/shlwapi/{assoc/compat.rs,assoc/source.rs,client.rs,context.rs,description.rs,folder.rs,legacy.rs,property.rs,property/profile.rs,wine_msgbox.rs,zones.rs}`
+  and `crates/win32-rt/src/misc/shcore/policies.rs` are adapted from ReactOS's
+  `dll/win32/shlwapi/{appcompat.c,querysrc.cpp,propbag.cpp,policy.cpp,utils.cpp,zonechk.c,ordinal.c,assoc.c}`
+  and `sdk/include/reactos/*` into Rust. In other modules (such as `gdi32/`, `imm32/`,
+  `msctf/`, `shell32/`, `uxtheme/`, `win32u/`, `imagehlp/`, and `ntdll/`), ReactOS and
+  System Informer (`phnt`) headers/tests were consulted for Windows ABI declarations only,
+  with no upstream code copied.
+- For `crates/win32-rt/src/ntdll/extra_local.rs`, the CSR capture layout, Unicode
+  transform and heap validation also use ReactOS
+  `subsystems/csr/csrlib/capture.c` and `sdk/lib/rtl/{encode,heap}.c` as behavior
+  references, alongside System Informer `phnt/include/{ntcsr,ntrtl}.h` and
+  Geoff Chappell’s notes on the CSR capture header.
+
+### Khronos Vulkan Registry declarations (via Wine 12)
+
+- **Copyright:** Copyright (c) 2015–2026 The Khronos Group Inc.
+- **License:** Dual-licensed under `Apache-2.0 OR MIT` (`LICENSE-APACHE`, `LICENSE-MIT`)
+- **Scope:** Vulkan dispatch and signature declarations in
+  `crates/win32-rt/src/misc/winevulkan.rs` and
+  `crates/win32-rt/src/misc/vulkan_1/{commands.rs,queries.rs}` are derived from Wine 12's
+  `include/wine/vulkan.h` and `dlls/{winevulkan,vulkan-1}/*.spec` (generated from the Khronos
+  Vulkan registry).
+
+### Consulted-only specifications and ABI references (not redistributed)
+
+No source code or binaries from the following projects are vendored or redistributed in this
+repository; their published headers/implementations were consulted solely for ABI layouts,
+edge-case semantics, or wire conventions:
+
+- **Microsoft STL** (`Apache-2.0 WITH LLVM-exception`) and **Microsoft Extensible Storage
+  Engine** (`MIT`) — consulted for Win64 ABI layouts, numeric formatting/extended precision,
+  and ESE structure semantics in `crates/win32-rt/src/misc/msvcp140/` and
+  `crates/win32-rt/src/misc/esent/`.
+- **musl** (`MIT`, Copyright 2005–2020 Rich Felker et al., bundled in Wine `libs/musl`) —
+  consulted for floating-point range behavior in `crates/win32-rt/src/{msvcrt,ucrt}/math.rs`
+  (runtime math uses Darwin `libm`).
+- **OpenLDAP** (`OpenLDAP Public License`, bundled in Wine `libs/ldap`) — consulted for LDAP
+  wire conventions in `crates/win32-rt/src/misc/wldap32/`.
 
 ### libxml2 HTML 4 entity names
 

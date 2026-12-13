@@ -81,7 +81,10 @@ pub(in crate::user32) fn unwrap_proc_alias(hwnd: usize, token: usize) -> Option<
     }
     let target = {
         let table = TABLE.get()?.lock().unwrap_or_else(|e| e.into_inner());
-        *table.get(&hwnd)?.by_token.get(&token)?
+        // Wine's AllocProc also allocates process-wide procedure handles.
+        // Never fall back to another HWND's private aliases.
+        *table.get(&hwnd).and_then(|a| a.by_token.get(&token))
+            .or_else(|| table.get(&0)?.by_token.get(&token))?
     };
     // An executable VM region may have been released since registration.
     valid(target).then_some((target.proc, target.ansi, target.dialog))

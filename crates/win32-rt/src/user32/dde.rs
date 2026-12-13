@@ -11,6 +11,11 @@ use crate::kernel32::memory::{
 use crate::types::{BOOL, FALSE, HANDLE, TRUE};
 
 mod manager;
+pub(super) mod quality;
+// @exports DdeImpersonateClient DdeSetQualityOfService ImpersonateDdeClientWindow
+pub use manager::conversation::DdeImpersonateClient;
+pub use quality::{DdeSetQualityOfService, ImpersonateDdeClientWindow};
+pub(crate) use manager::initialize_service;
 // @exports DdeClientTransaction DdeAbandonTransaction DdeEnableCallback DdePostAdvise DdeReconnect
 pub use manager::conversation::transaction::{
     DdeAbandonTransaction, DdeClientTransaction, DdeEnableCallback, DdePostAdvise, DdeReconnect,

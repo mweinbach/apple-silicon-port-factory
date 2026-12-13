@@ -36,7 +36,7 @@ pub(super) fn validate(entry: &DevEntry, ty: u32, data: &[u8]) -> bool {
     let Some(list) = decode_list(data) else {
         return false;
     };
-    let nodes = snapshot(true, true);
+    let nodes = live_nodes();
     let mut ids = nodes
         .iter()
         .map(|node| node.instance_id().to_ascii_lowercase())
@@ -70,7 +70,7 @@ pub(super) fn list(filter: Option<&str>, flag: u32) -> Result<String, u32> {
 }
 
 pub(super) fn siblings(entry: &DevEntry) -> Option<Value> {
-    let nodes = snapshot(true, true);
+    let nodes = live_nodes();
     if !nodes.iter().any(|n| n.dev_inst() == entry.dev_inst()) {
         return None;
     }

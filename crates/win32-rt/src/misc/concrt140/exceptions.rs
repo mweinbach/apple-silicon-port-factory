@@ -94,7 +94,7 @@ class!(InvalidSchedulerPolicyKey);
 class!(InvalidSchedulerPolicyThreadSpecification);
 class!(InvalidSchedulerPolicyValue);
 class!(MissingWait);
-class!(BadTarget, b".?AVbad_target@Concurrency@@");
+class!(BadTarget);
 class!(ContextSelfUnblock);
 class!(
     ContextUnblockUnbalanced,
@@ -107,9 +107,9 @@ class!(
     ImproperSchedulerReference,
     b".?AVimproper_scheduler_reference@Concurrency@@"
 );
-class!(InvalidLinkTarget, b".?AVinvalid_link_target@Concurrency@@");
+class!(InvalidLinkTarget);
 class!(InvalidOversubscribeOperation);
-class!(MessageNotFound, b".?AVmessage_not_found@Concurrency@@");
+class!(MessageNotFound);
 class!(
     NestedSchedulerMissingDetach,
     b".?AVnested_scheduler_missing_detach@Concurrency@@"

@@ -23,6 +23,10 @@ fn validate_root(root: &str) -> Result<(), u32> {
         return Err(err::ERROR_INVALID_NAME);
     }
     let root = root.strip_prefix(r"\\?\").unwrap_or(root);
+    if let Some(volume) = dos::mount_status(root) {
+        // A DefineDosDevice substitution does not become a volume.
+        return if volume { Ok(()) } else { Err(err::ERROR_INVALID_PARAMETER) };
+    }
     let b = root.as_bytes();
     if b.len() > 3 {
         return Err(ERROR_NOT_A_REPARSE_POINT);
@@ -85,9 +89,21 @@ unsafe fn volume_paths(name: &str, out: LPVOID, cap: u32, returned: *mut u32, wi
         });
         return FALSE;
     }
-    let drives = mounted_drive_letters();
-    // MULTI_SZ: each drive contributes "X:\" and a NUL, then one final NUL.
-    let need = drives.len() as u32 * 4 + 1;
+    // Include true drive and folder mounts, excluding DOS substitutions.
+    // Each path ends in a NUL and the list has one additional terminator.
+    let mut paths = String::new();
+    for drive in mounted_drive_letters() {
+        if dos::mount_status(&format!("{drive}:")) != Some(false) {
+            paths.push(drive);
+            paths.push_str(":\\\0");
+        }
+    }
+    for folder in dos::folders() {
+        paths.push_str(&folder);
+        paths.push('\0');
+    }
+    let units = if wide { paths.encode_utf16().count() } else { paths.len() };
+    let need = units as u32 + 1;
     if !returned.is_null() {
         returned.write_unaligned(need);
     }
@@ -98,11 +114,6 @@ unsafe fn volume_paths(name: &str, out: LPVOID, cap: u32, returned: *mut u32, wi
     if out.is_null() {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
-    }
-    let mut paths = String::with_capacity(need as usize);
-    for drive in drives {
-        paths.push(drive);
-        paths.push_str(":\\\0");
     }
     if wide {
         write_wide_buf(&paths, out.cast(), cap as usize);

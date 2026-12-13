@@ -16,9 +16,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 // per function, including ScriptPlaceOpenType's 18-argument entry point.
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "pfnSelectPalette", ptr: crate::Ptr(std::ptr::addr_of!(palette::exports::SELECT).cast()) },
+    crate::Export { name: "pfnRealizePalette", ptr: crate::Ptr(std::ptr::addr_of!(palette::exports::REALIZE).cast()) },
     crate::Export { name: "Arc", ptr: crate::Ptr(crate::bridge_entry!(DrawArc)) },
     crate::Export { name: "ArcTo", ptr: crate::Ptr(crate::bridge_entry!(ArcTo)) },
     crate::Export { name: "Chord", ptr: crate::Ptr(crate::bridge_entry!(Chord)) },
+    crate::Export { name: "Pie", ptr: crate::Ptr(crate::bridge_entry!(Pie)) },
     crate::Export { name: "AngleArc", ptr: crate::Ptr(crate::bridge_entry!(AngleArc)) },
     crate::Export { name: "SetMiterLimit", ptr: crate::Ptr(crate::bridge_entry!(SetMiterLimit)) },
     crate::Export { name: "MaskBlt", ptr: crate::Ptr(crate::bridge_entry!(MaskBlt)) },
@@ -98,6 +101,7 @@ use shapes::Arc as DrawArc;
 crate::win64_bridge!(fn DrawArc(usize, i32, i32, i32, i32, i32, i32, i32, i32) -> BOOL);
 crate::win64_bridge!(fn ArcTo(usize, i32, i32, i32, i32, i32, i32, i32, i32) -> BOOL);
 crate::win64_bridge!(fn Chord(usize, i32, i32, i32, i32, i32, i32, i32, i32) -> BOOL);
+crate::win64_bridge!(fn Pie(usize, i32, i32, i32, i32, i32, i32, i32, i32) -> BOOL);
 crate::win64_bridge!(fn AngleArc(usize, i32, i32, u32, f32, f32) -> BOOL);
 
 mod memory_dc;
@@ -142,6 +146,63 @@ mod icm;
 // @exports GetICMProfileA GetICMProfileW SetICMProfileA SetICMProfileW EnumICMProfilesA EnumICMProfilesW SetICMMode CheckColorsInGamut ColorMatchToTarget
 pub use icm::*;
 
+mod icm_registry;
+// @exports UpdateICMRegKey UpdateICMRegKeyA UpdateICMRegKeyW
+pub use icm_registry::*;
+
+// The NtGdi queries copy only the selected values while holding the GDI
+// lock. Neither object-map references nor guest DIB pointers can escape.
+pub(crate) fn dc_for_bitmap(bitmap: usize) -> Option<usize> {
+    let objects = objs().lock().unwrap();
+    if !matches!(objects.get(&bitmap), Some(Obj::Bitmap(_))) {
+        return None;
+    }
+    objects.iter().find_map(|(&handle, obj)| {
+        matches!(obj, Obj::Dc(dc) if dc.bitmap == bitmap).then_some(handle)
+    })
+}
+
+pub(crate) fn brush_bitmap(brush: usize) -> Option<(usize, u32)> {
+    let objects = objs().lock().unwrap();
+    let Obj::Brush(data) = objects.get(&brush)? else { return None };
+    let pattern = data.pattern.as_ref()?;
+    let bitmap = if data.style == pattern::BS_PATTERN
+        && matches!(objects.get(&data.hatch), Some(Obj::Bitmap(_)))
+    {
+        data.hatch
+    } else {
+        // Packed DIB brushes and deleted source bitmaps retain only a
+        // pixel snapshot. Their original pointer or handle is not live.
+        0
+    };
+    Some((bitmap, pattern.usage))
+}
+
+pub(crate) fn font_charset_and_codepage(hdc: usize) -> Option<(u8, u32)> {
+    let (font, _) = text::selected_font(hdc)?;
+    Some((font.charset, font_extensions::code_page(font.charset)))
+}
+
+mod local;
+// @exports GdiConvertBitmap GdiConvertBrush GdiConvertDC GdiConvertFont GdiConvertPalette GdiConvertRegion
+// @exports GdiGetLocalBrush GdiGetLocalDC GdiGetLocalFont SelectBrushLocal SelectFontLocal
+// @exports GdiCleanCacheDC GdiConvertAndCheckDC GdiReleaseLocalDC GdiDeleteLocalDC GdiSetAttrs GdiSetServerAttr
+pub use local::*;
+
+mod legacy;
+// @exports FixBrushOrgEx SetObjectOwner GdiDllInitialize GdiEntry13 EnableEUDC GdiInitializeLanguagePack
+pub use legacy::*;
+
+mod draw_stream;
+// @exports GdiDrawStream
+pub use draw_stream::GdiDrawStream;
+
+mod print;
+// @exports GdiInitSpool GdiGetSpoolMessage
+// @exports GdiGetSpoolFileHandle GdiDeleteSpoolFileHandle GdiGetDevmodeForPage
+// @exports StartDocW StartDocA EndDoc AbortDoc StartPage EndPage GdiIsMetaPrintDC SetAbortProc CancelDC
+// @exports Escape ExtEscape DrawEscape NamedEscape
+pub use print::*;
 mod printer;
 // @exports ResetDCA ResetDCW GdiConvertToDevmodeW
 pub use printer::{ResetDCA, ResetDCW, GdiConvertToDevmodeW};
@@ -159,8 +220,9 @@ mod font_extensions;
 // @exports GetCharWidthInfo GetKerningPairsW GetKerningPairsA GetKerningPairs GetFontLanguageInfo
 // @exports GetOutlineTextMetricsA GetOutlineTextMetricsW
 // @exports EnumFontFamiliesExW EnumFontFamiliesExA EnumFontFamiliesW EnumFontFamiliesA EnumFontsW EnumFontsA
-// @exports GetGlyphOutlineW GetGlyphOutlineA GetGlyphOutline
+// @exports GetGlyphOutlineW GetGlyphOutlineA GetGlyphOutline GetETM GetGlyphOutlineWow
 // @exports GetCharacterPlacementA GetCharacterPlacementW
+// @exports AddFontResourceTracking RemoveFontResourceTracking UnloadNetworkFonts
 // @exports AddFontResourceA AddFontResourceW AddFontResourceExA AddFontResourceExW
 // @exports RemoveFontResourceA RemoveFontResourceW RemoveFontResourceExA RemoveFontResourceExW
 // @exports GdiRealizationInfo GetFontRealizationInfo GetFontFileInfo GetFontFileData
@@ -169,6 +231,18 @@ mod font_extensions;
 // @exports GetFontResourceInfoW
 // @exports GetAspectRatioFilterEx
 pub use font_extensions::*;
+
+mod emf;
+// @exports GdiConvertEnhMetaFile GdiConvertMetaFilePict GdiCreateLocalEnhMetaFile GdiCreateLocalMetaFilePict
+// @exports EnumEnhMetaFile PlayEnhMetaFile PlayEnhMetaFileRecord
+// @exports CreateEnhMetaFileA CreateEnhMetaFileW CloseEnhMetaFile GdiComment
+// @exports CreateMetaFileA CreateMetaFileW CloseMetaFile
+// @exports GetWinMetaFileBits SetWinMetaFileBits
+// @exports SetEnhMetaFileBits GetEnhMetaFileBits GetEnhMetaFileHeader DeleteEnhMetaFile
+// @exports GetEnhMetaFileDescriptionA GetEnhMetaFileDescriptionW
+// @exports GetEnhMetaFilePaletteEntries GetEnhMetaFilePixelFormat
+// @exports GetEnhMetaFileA GetEnhMetaFileW CopyEnhMetaFileA CopyEnhMetaFileW
+pub use emf::*;
 
 mod wmf;
 mod client;
@@ -183,7 +257,46 @@ pub(crate) use client::{create_client_object, delete_client_object};
 // @exports D3DKMTOpenKeyedMutex D3DKMTOpenKeyedMutex2
 // @exports D3DKMTAcquireKeyedMutex D3DKMTAcquireKeyedMutex2
 // @exports D3DKMTReleaseKeyedMutex D3DKMTReleaseKeyedMutex2
+// @exports D3DKMTCreateAllocation D3DKMTCreateAllocation2 D3DKMTCreateDevice
+// @exports D3DKMTCreateSynchronizationObject D3DKMTCreateSynchronizationObject2
+// @exports D3DKMTDestroyAllocation D3DKMTDestroyAllocation2 D3DKMTDestroyDevice
+// @exports D3DKMTDestroySynchronizationObject D3DKMTEscape D3DKMTOpenKeyedMutexFromNtHandle
+// @exports D3DKMTOpenNtHandleFromName D3DKMTOpenResource D3DKMTOpenResource2
+// @exports D3DKMTOpenResourceFromNtHandle D3DKMTOpenSyncObjectFromNtHandle
+// @exports D3DKMTOpenSyncObjectFromNtHandle2 D3DKMTOpenSyncObjectNtHandleFromName
+// @exports D3DKMTOpenSynchronizationObject D3DKMTQueryResourceInfo
+// @exports D3DKMTQueryResourceInfoFromNtHandle D3DKMTQueryStatistics D3DKMTQueryVideoMemoryInfo
+// @exports D3DKMTSetQueuedLimit D3DKMTSetVidPnSourceOwner D3DKMTShareObjects
+// @exports D3DKMTSignalSynchronizationObjectFromCpu D3DKMTWaitForSynchronizationObjectFromCpu
 pub use super::win32u::{
+    NtGdiDdDDICreateAllocation as D3DKMTCreateAllocation,
+    NtGdiDdDDICreateAllocation2 as D3DKMTCreateAllocation2,
+    NtGdiDdDDICreateDevice as D3DKMTCreateDevice,
+    NtGdiDdDDICreateSynchronizationObject as D3DKMTCreateSynchronizationObject,
+    NtGdiDdDDICreateSynchronizationObject2 as D3DKMTCreateSynchronizationObject2,
+    NtGdiDdDDIDestroyAllocation as D3DKMTDestroyAllocation,
+    NtGdiDdDDIDestroyAllocation2 as D3DKMTDestroyAllocation2,
+    NtGdiDdDDIDestroyDevice as D3DKMTDestroyDevice,
+    NtGdiDdDDIDestroySynchronizationObject as D3DKMTDestroySynchronizationObject,
+    NtGdiDdDDIEscape as D3DKMTEscape,
+    NtGdiDdDDIOpenKeyedMutexFromNtHandle as D3DKMTOpenKeyedMutexFromNtHandle,
+    NtGdiDdDDIOpenNtHandleFromName as D3DKMTOpenNtHandleFromName,
+    NtGdiDdDDIOpenResource as D3DKMTOpenResource,
+    NtGdiDdDDIOpenResource2 as D3DKMTOpenResource2,
+    NtGdiDdDDIOpenResourceFromNtHandle as D3DKMTOpenResourceFromNtHandle,
+    NtGdiDdDDIOpenSyncObjectFromNtHandle as D3DKMTOpenSyncObjectFromNtHandle,
+    NtGdiDdDDIOpenSyncObjectFromNtHandle2 as D3DKMTOpenSyncObjectFromNtHandle2,
+    NtGdiDdDDIOpenSyncObjectNtHandleFromName as D3DKMTOpenSyncObjectNtHandleFromName,
+    NtGdiDdDDIOpenSynchronizationObject as D3DKMTOpenSynchronizationObject,
+    NtGdiDdDDIQueryResourceInfo as D3DKMTQueryResourceInfo,
+    NtGdiDdDDIQueryResourceInfoFromNtHandle as D3DKMTQueryResourceInfoFromNtHandle,
+    NtGdiDdDDIQueryStatistics as D3DKMTQueryStatistics,
+    NtGdiDdDDIQueryVideoMemoryInfo as D3DKMTQueryVideoMemoryInfo,
+    NtGdiDdDDISetQueuedLimit as D3DKMTSetQueuedLimit,
+    NtGdiDdDDISetVidPnSourceOwner as D3DKMTSetVidPnSourceOwner,
+    NtGdiDdDDIShareObjects as D3DKMTShareObjects,
+    NtGdiDdDDISignalSynchronizationObjectFromCpu as D3DKMTSignalSynchronizationObjectFromCpu,
+    NtGdiDdDDIWaitForSynchronizationObjectFromCpu as D3DKMTWaitForSynchronizationObjectFromCpu,
     NtGdiDdDDICheckOcclusion as D3DKMTCheckOcclusion,
     NtGdiDdDDICheckVidPnExclusiveOwnership as D3DKMTCheckVidPnExclusiveOwnership,
     NtGdiDdDDICloseAdapter as D3DKMTCloseAdapter, NtGdiDdDDIEnumAdapters as D3DKMTEnumAdapters,
@@ -225,8 +338,9 @@ pub use pen::{ExtCreatePen, EnumObjects};
 pub(crate) use pen::ext_create_pen;
 
 mod palette;
+// @exports SetMagicColors UpdateColors
 // @exports CreatePalette CreateHalftonePalette SelectPalette RealizePalette UnrealizeObject
-// @exports GetPaletteEntries SetPaletteEntries ResizePalette AnimatePalette GetNearestPaletteIndex
+// @exports ColorCorrectPalette GetPaletteEntries SetPaletteEntries ResizePalette AnimatePalette GetNearestPaletteIndex
 // @exports GetNearestColor GetSystemPaletteEntries GetSystemPaletteUse SetSystemPaletteUse
 // @exports GetDIBColorTable SetDIBColorTable
 pub use palette::*;
@@ -1319,8 +1433,12 @@ struct DcData {
     window_peer: Option<dc_ext::WindowPeer>,
     display_source: Option<u32>,
     printer: Option<Arc<printer::Info>>,
+    meta: Option<Arc<emf::Recorder>>,
     gamma_ramp: Option<Box<[u16; 768]>>,
-    playing: std::sync::Weak<()>,
+    print_queue: Option<Arc<Vec<u16>>>,
+    abort_proc: usize,
+    starting: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    playing: std::sync::Weak<std::sync::atomic::AtomicBool>,
     // Preview transforms point to a physical DC. Compatible copies can share
     // its ICC profile, but must not keep the original target alive.
     lifetime: Arc<()>,
@@ -1406,7 +1524,11 @@ impl DcData {
             window_peer: None,
             display_source: None,
             printer: None,
+            meta: None,
             gamma_ramp: None,
+            print_queue: None,
+            abort_proc: 0,
+            starting: std::sync::Weak::new(),
             playing: std::sync::Weak::new(),
             lifetime: Arc::new(()),
             state: DcState::default(),
@@ -1716,6 +1838,8 @@ enum Obj {
     Region(RegionData),
     Palette(palette::LogicalPalette),
     MetaFile(Arc<[u8]>),
+    EnhMetaFile(Arc<Vec<u8>>),
+    ServerMetaFile(emf::ServerMetaFile),
     Client(u32),
     ColorSpace(Arc<icm::ColorSpace>),
 }
@@ -1723,6 +1847,12 @@ enum Obj {
 const STOCK_BASE: usize = 0x0090_0000;
 const WINDOW_DC_BASE: usize = 0x0300_0000;
 static NEXT: AtomicUsize = AtomicUsize::new(0x0400_0000);
+
+/// Keep DDI surfaces and private GDI server objects in the same non-recycling
+/// handle namespace as the regular object table.
+pub(crate) fn reserve_object_handle() -> usize {
+    NEXT.fetch_add(4, Ordering::Relaxed)
+}
 
 fn stock_handle(i: u32) -> usize {
     STOCK_BASE + 4 * i as usize
@@ -2121,8 +2251,9 @@ pub unsafe extern "win64" fn DeleteDC(hdc: usize) -> BOOL {
         Some(Obj::Dc(dc))
             if dc.window == 0 && hdc != WINDOW_DC_BASE && !memory_dc::owns_bitmap(&m, hdc, dc) =>
         {
-            m.remove(&hdc);
+            let removed = m.remove(&hdc);
             drop(m);
+            drop(removed);
             super::opengl32::forget_dc_pixel_format(hdc);
             TRUE
         }
@@ -2406,7 +2537,7 @@ pub unsafe extern "win64" fn DeleteObject(h: usize) -> BOOL {
             drop(font);
             TRUE
         }
-        Some(Obj::Brush(_) | Obj::Pen(_) | Obj::Region(_) | Obj::Palette(_)) => TRUE,
+        Some(Obj::Brush(_) | Obj::Pen(_) | Obj::Region(_) | Obj::Palette(_) | Obj::ServerMetaFile(_)) => TRUE,
         Some(Obj::Bitmap(bm)) => {
             // Drop `bm` outside the global object-table lock; `BitmapBuffer::drop` frees
             // owned storage once the last shared reference (including any in-flight draw) ends.
@@ -2414,7 +2545,7 @@ pub unsafe extern "win64" fn DeleteObject(h: usize) -> BOOL {
             drop(bm);
             TRUE
         }
-        Some(original @ (Obj::Dc(_) | Obj::MetaFile(_) | Obj::ColorSpace(_) | Obj::Client(_))) => {
+        Some(original @ (Obj::Dc(_) | Obj::MetaFile(_) | Obj::EnhMetaFile(_) | Obj::ColorSpace(_) | Obj::Client(_))) => {
             m.insert(h, original);
             FALSE
         }
@@ -2425,7 +2556,7 @@ pub unsafe extern "win64" fn DeleteObject(h: usize) -> BOOL {
 pub unsafe extern "win64" fn SelectObject(hdc: usize, obj: usize) -> usize {
     let mut m = objs().lock().unwrap();
     let bitmap_locked = match m.get(&hdc) {
-        Some(Obj::Dc(dc)) => dc.window != 0 || dc.display_source.is_some() || dc.printer.is_some()
+        Some(Obj::Dc(dc)) => dc.window != 0 || dc.display_source.is_some() || dc.printer.is_some() || dc.meta.is_some()
             || hdc == WINDOW_DC_BASE || memory_dc::owns_bitmap(&m, hdc, dc),
         _ => {
             drop(m);
@@ -2485,6 +2616,17 @@ pub unsafe extern "win64" fn SelectObject(hdc: usize, obj: usize) -> usize {
     } else {
         None
     };
+    if let Some(Obj::Dc(dc)) = m.get(&hdc) {
+        if let Some(rec) = &dc.meta {
+            let recorded = match stock_index(obj) {
+                _ if kind == OBJ_REGION => matches!(m.get(&obj), Some(Obj::Region(r)) if rec.clip(r, RGN_COPY)),
+                Some(DC_BRUSH) => rec.select_color(DC_BRUSH, dc.brush_color),
+                Some(DC_PEN) => rec.select_color(DC_PEN, dc.pen_color),
+                _ => rec.select(&m, obj),
+            };
+            if !recorded { return 0; }
+        }
+    }
     match m.get_mut(&hdc) {
         Some(Obj::Dc(dc)) => match kind {
             OBJ_FONT => std::mem::replace(&mut dc.font, obj),
@@ -2525,6 +2667,7 @@ pub unsafe extern "win64" fn GetObjectType(h: usize) -> u32 {
         return ty;
     }
     let ty = match objs().lock().unwrap().get(&h) {
+        Some(Obj::Dc(dc)) if dc.meta.is_some() => dc.meta.as_ref().unwrap().kind,
         Some(Obj::Dc(dc)) if dc.window == 0 && dc.display_source.is_none() && dc.printer.is_none() && h != WINDOW_DC_BASE => OBJ_MEMDC,
         Some(Obj::Dc(_)) => OBJ_DC,
         Some(Obj::Font(_)) => OBJ_FONT,
@@ -2535,6 +2678,8 @@ pub unsafe extern "win64" fn GetObjectType(h: usize) -> u32 {
         Some(Obj::Region(_)) => OBJ_REGION,
         Some(Obj::Palette(_)) => OBJ_PAL,
         Some(Obj::MetaFile(_)) => OBJ_METAFILE,
+        Some(Obj::EnhMetaFile(_)) => 13, // OBJ_ENHMETAFILE
+        Some(Obj::ServerMetaFile(_)) => 0, // private transport handle
         Some(Obj::Client(kind)) => *kind,
         Some(Obj::ColorSpace(_)) => icm::OBJ_COLORSPACE,
         None => 0,
@@ -2652,6 +2797,9 @@ pub unsafe extern "win64" fn GetDeviceCaps(hdc: usize, index: i32) -> i32 {
         let m = objs().lock().unwrap();
         match m.get(&hdc) {
             Some(Obj::Dc(dc)) => {
+                if dc.meta.as_ref().is_some_and(|rec| rec.kind == 4) {
+                    return if index == 2 { 5 } else { 0 }; // DT_METAFILE
+                }
                 if let Some(printer) = &dc.printer { return printer.caps(index); }
                 dc.display_source
             }
@@ -2744,7 +2892,7 @@ pub unsafe extern "win64" fn CreateICA(
     output: LPCSTR,
     init_data: *const u8,
 ) -> usize {
-    printer::create_information_dc(driver.cast(), device.cast(), output.cast(), init_data, false)
+    printer::create_device_context(driver.cast(), device.cast(), output.cast(), init_data, false, true)
 }
 
 pub unsafe extern "win64" fn CreateICW(
@@ -2753,7 +2901,7 @@ pub unsafe extern "win64" fn CreateICW(
     _output: LPCWSTR,
     _init_data: *const u8,
 ) -> usize {
-    printer::create_information_dc(driver.cast(), device.cast(), _output.cast(), _init_data, true)
+    printer::create_device_context(driver.cast(), device.cast(), _output.cast(), _init_data, true, true)
 }
 
 pub unsafe extern "win64" fn AddFontMemResourceEx(
@@ -2781,6 +2929,7 @@ pub unsafe extern "win64" fn SaveDC(hdc: usize) -> i32 {
         crate::teb::set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
+    if !dc.emf_attr(33, &[]) { return 0; }
     let mut saved = dc.state.clone();
     saved.paint_clip = None;
     saved.acquisition_clip = None;
@@ -2808,6 +2957,7 @@ pub unsafe extern "win64" fn RestoreDC(hdc: usize, level: i32) -> BOOL {
     dc.saved[keep - 1].bounds = dc.bounds.clone();
     dc.saved[keep - 1].drawing_locked = dc.drawing_locked;
     dc.saved[keep - 1].drawing_lock_bypass = dc.drawing_lock_bypass;
+    if !dc.emf_attr(34, &[(keep as i32 - 1 - depth as i32) as u32]) { return FALSE; }
     dc.saved.truncate(keep);
     dc.state = dc.saved.pop().unwrap();
     TRUE
@@ -2840,8 +2990,12 @@ fn dc_attr<T>(hdc: usize, fail: T, read: impl FnOnce(&DcState) -> T) -> T {
 }
 
 fn change_dc_attr<T>(hdc: usize, fail: T, change: impl FnOnce(&mut DcState) -> T) -> T {
+    change_device_attr(hdc, fail, |dc| change(&mut dc.state))
+}
+
+fn change_device_attr<T>(hdc: usize, fail: T, change: impl FnOnce(&mut DcData) -> T) -> T {
     match objs().lock().unwrap().get_mut(&hdc) {
-        Some(Obj::Dc(dc)) => change(&mut dc.state),
+        Some(Obj::Dc(dc)) => change(dc),
         _ => {
             crate::teb::set_last_error(ERROR_INVALID_HANDLE);
             fail
@@ -2874,13 +3028,23 @@ pub unsafe extern "win64" fn GetDCPenColor(hdc: usize) -> u32 {
 }
 
 pub unsafe extern "win64" fn SetDCBrushColor(hdc: usize, color: u32) -> u32 {
-    change_dc_attr(hdc, CLR_INVALID, |dc| {
+    change_device_attr(hdc, CLR_INVALID, |dc| {
+        if dc.brush == stock_handle(DC_BRUSH)
+            && dc.meta.as_ref().is_some_and(|rec| !rec.select_color(DC_BRUSH, color))
+        {
+            return CLR_INVALID;
+        }
         std::mem::replace(&mut dc.brush_color, color)
     })
 }
 
 pub unsafe extern "win64" fn SetDCPenColor(hdc: usize, color: u32) -> u32 {
-    change_dc_attr(hdc, CLR_INVALID, |dc| {
+    change_device_attr(hdc, CLR_INVALID, |dc| {
+        if dc.pen == stock_handle(DC_PEN)
+            && dc.meta.as_ref().is_some_and(|rec| !rec.select_color(DC_PEN, color))
+        {
+            return CLR_INVALID;
+        }
         std::mem::replace(&mut dc.pen_color, color)
     })
 }
@@ -2894,7 +3058,8 @@ pub unsafe extern "win64" fn SetArcDirection(hdc: usize, direction: i32) -> i32 
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    change_dc_attr(hdc, 0, |dc| {
+    change_device_attr(hdc, 0, |dc| {
+        if !dc.emf_attr(57, &[direction as u32]) { return 0; }
         std::mem::replace(&mut dc.arc_direction, direction)
     })
 }
@@ -2908,7 +3073,10 @@ pub unsafe extern "win64" fn SetROP2(hdc: usize, mode: i32) -> i32 {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    change_dc_attr(hdc, 0, |dc| std::mem::replace(&mut dc.rop2, mode))
+    change_device_attr(hdc, 0, |dc| {
+        if !dc.emf_attr(20, &[mode as u32]) { return 0; }
+        std::mem::replace(&mut dc.rop2, mode)
+    })
 }
 
 pub unsafe extern "win64" fn GetTextAlign(hdc: usize) -> u32 {
@@ -2916,7 +3084,8 @@ pub unsafe extern "win64" fn GetTextAlign(hdc: usize) -> u32 {
 }
 
 pub unsafe extern "win64" fn SetTextAlign(hdc: usize, align: u32) -> u32 {
-    change_dc_attr(hdc, u32::MAX, |dc| {
+    change_device_attr(hdc, u32::MAX, |dc| {
+        if !dc.emf_attr(22, &[align]) { return u32::MAX; }
         std::mem::replace(&mut dc.text_align, align)
     })
 }
@@ -2935,12 +3104,13 @@ pub unsafe extern "win64" fn MoveToEx(hdc: usize, x: i32, y: i32, old: *mut POIN
     if !old.is_null() && !guest_buffer(old, 1, true) {
         return FALSE;
     }
-    change_dc_attr(hdc, FALSE, |dc| {
+    change_device_attr(hdc, FALSE, |dc| {
+        if !dc.emf_attr(27, &[x as u32, y as u32]) { return FALSE; }
         if !old.is_null() {
             old.write_unaligned(dc.current_pos);
         }
         dc.current_pos = POINT { x, y };
-        dc.path_move_to(dc.current_pos);
+        dc.path_move_to(POINT { x, y });
         TRUE
     })
 }
@@ -2959,7 +3129,8 @@ pub unsafe extern "win64" fn SetBrushOrgEx(hdc: usize, x: i32, y: i32, old: *mut
     if !old.is_null() && !guest_buffer(old, 1, true) {
         return FALSE;
     }
-    change_dc_attr(hdc, FALSE, |dc| {
+    change_device_attr(hdc, FALSE, |dc| {
+        if !dc.emf_attr(13, &[x as u32, y as u32]) { return FALSE; }
         if !old.is_null() {
             old.write_unaligned(dc.brush_org);
         }
@@ -3067,7 +3238,7 @@ pub unsafe extern "win64" fn RectVisible(hdc: usize, rect: *const GdiRect) -> BO
 }
 
 pub unsafe extern "win64" fn OffsetClipRgn(hdc: usize, dx: i32, dy: i32) -> i32 {
-    change_dc_attr(hdc, RGN_ERROR, |dc| {
+    change_device_attr(hdc, RGN_ERROR, |dc| {
         let Some(clip) = dc.clip_rgn.as_ref() else {
             return NULLREGION;
         };
@@ -3082,6 +3253,7 @@ pub unsafe extern "win64" fn OffsetClipRgn(hdc: usize, dx: i32, dy: i32) -> i32 
         };
         let y = gdi_muldiv(dy, dc.vport_ext.1, dc.wnd_ext.1);
         if !dc_ext::offset_checked(&mut clip, x, y) { return RGN_ERROR; }
+        if !dc.emf_attr(26, &[dx as u32, dy as u32]) { return RGN_ERROR; }
         dc.replace_clip(Some(clip))
     })
 }
@@ -3228,7 +3400,7 @@ pub unsafe extern "win64" fn GetBitmapBits(hbm: usize, count: i32, out: *mut u8)
 pub unsafe extern "win64" fn SetTextColor(hdc: usize, color: u32) -> u32 {
     let mut m = objs().lock().unwrap();
     match m.get_mut(&hdc) {
-        Some(Obj::Dc(dc)) => std::mem::replace(&mut dc.text_color, color),
+        Some(Obj::Dc(dc)) if dc.emf_attr(24, &[color as u32]) => std::mem::replace(&mut dc.text_color, color),
         _ => CLR_INVALID,
     }
 }
@@ -3236,7 +3408,7 @@ pub unsafe extern "win64" fn SetTextColor(hdc: usize, color: u32) -> u32 {
 pub unsafe extern "win64" fn SetBkColor(hdc: usize, color: u32) -> u32 {
     let mut m = objs().lock().unwrap();
     match m.get_mut(&hdc) {
-        Some(Obj::Dc(dc)) => std::mem::replace(&mut dc.bk_color, color),
+        Some(Obj::Dc(dc)) if dc.emf_attr(25, &[color as u32]) => std::mem::replace(&mut dc.bk_color, color),
         _ => CLR_INVALID,
     }
 }
@@ -3248,7 +3420,7 @@ pub unsafe extern "win64" fn SetBkMode(hdc: usize, mode: i32) -> i32 {
     }
     let mut m = objs().lock().unwrap();
     match m.get_mut(&hdc) {
-        Some(Obj::Dc(dc)) => std::mem::replace(&mut dc.bk_mode, mode),
+        Some(Obj::Dc(dc)) if dc.emf_attr(18, &[mode as u32]) => std::mem::replace(&mut dc.bk_mode, mode),
         _ => 0,
     }
 }
@@ -3261,7 +3433,7 @@ pub unsafe extern "win64" fn SetStretchBltMode(hdc: usize, mode: i32) -> i32 {
     }
     let mut m = objs().lock().unwrap();
     match m.get_mut(&hdc) {
-        Some(Obj::Dc(dc)) => std::mem::replace(&mut dc.stretch_blt_mode, mode),
+        Some(Obj::Dc(dc)) if dc.emf_attr(21, &[mode as u32]) => std::mem::replace(&mut dc.stretch_blt_mode, mode),
         _ => {
             crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
             0
@@ -4066,6 +4238,12 @@ pub unsafe extern "win64" fn SetPixel(hdc: usize, x: i32, y: i32, color: u32) ->
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
         return CLR_INVALID;
     };
+    if let Some(rec) = &dc.meta {
+        let p = dc.device_point(POINT { x, y });
+        return if rec.write(15, &[x as u32, y as u32, color], &[], [p.x,p.y,p.x,p.y]) {
+            color
+        } else { CLR_INVALID };
+    }
     let POINT { x, y } = dc.device_point(POINT { x, y });
     let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
         return CLR_INVALID;
@@ -4122,7 +4300,7 @@ pub unsafe extern "win64" fn CreateDCW(
     _output: LPCWSTR,
     _init_data: *const u8,
 ) -> usize {
-    dc_ext::create_display_dc(driver.cast(), device.cast(), true)
+    printer::create_device_context(driver.cast(), device.cast(), _output.cast(), _init_data, true, false)
 }
 
 pub unsafe extern "win64" fn CreateDCA(
@@ -4131,7 +4309,7 @@ pub unsafe extern "win64" fn CreateDCA(
     _output: LPCSTR,
     _init_data: *const u8,
 ) -> usize {
-    dc_ext::create_display_dc(driver.cast(), device.cast(), false)
+    printer::create_device_context(driver.cast(), device.cast(), _output.cast(), _init_data, false, false)
 }
 
 fn is_pattern_only_rop(rop: u32) -> bool {
@@ -4484,6 +4662,11 @@ mod blit {
         let Some(Obj::Dc(dst_dc)) = m.get(&dst) else {
             return FALSE;
         };
+        if let Some(rec) = &dst_dc.meta {
+            if is_pattern_only_rop(rop) { return rec.pat_blt(dst_dc, [x,y,cx,cy], rop) as BOOL; }
+            let kind = if key.is_some() { 116 } else if matches!(mode, CopyMode::Device) { 76 } else { 77 };
+            return rec.bitmap(dst_dc, &m, src, kind, [x,y,cx,cy], [x1,y1,w1,h1], key.unwrap_or(rop));
+        }
         let Some(Obj::Bitmap(dst_bm)) = m.get(&dst_dc.bitmap) else {
             crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
             return FALSE;
@@ -4631,6 +4814,10 @@ mod blit {
             crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
             return FALSE;
         };
+        if let Some(rec) = &dst_dc.meta {
+            return rec.bitmap(dst_dc, &m, hdc_src, 114, [x_dest, y_dest, w_dest, h_dest],
+                [x_src, y_src, w_src, h_src], ftn);
+        }
         let Some(Obj::Bitmap(dst_bm)) = m.get(&dst_dc.bitmap) else {
             log::warn!(
                 "GdiAlphaBlend: destination DC {hdc_dest:#x} lacks bitmap backing (window={:#x}); failing with ERROR_NOT_SUPPORTED",
@@ -4804,15 +4991,33 @@ fn x_add(base: i32, delta: i64) -> i32 {
 }
 
 pub unsafe extern "win64" fn PatBlt(hdc: usize, x: i32, y: i32, w: i32, h: i32, rop: u32) -> BOOL {
+    pat_blt_with_brush(hdc, 0, x, y, w, h, rop)
+}
+
+// NtGdiPolyPatBlt supplies a brush per rectangle without changing the
+// selected object or exposing a transient selection to another thread.
+pub(crate) unsafe fn pat_blt_with_brush(
+    hdc: usize, brush: usize, x: i32, y: i32, w: i32, h: i32, rop: u32,
+) -> BOOL {
     if !is_pattern_only_rop(rop) { return FALSE; }
     let m = objs().lock().unwrap();
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
         return FALSE;
     };
+    if brush != 0 && !matches!(m.get(&brush), Some(Obj::Brush(_)))
+        && stock_index(brush).and_then(stock_brush).is_none()
+    {
+        return FALSE;
+    }
+    if let Some(rec) = &dc.meta {
+        if brush != 0 && brush != dc.brush { return FALSE; }
+        return rec.pat_blt(dc, [x, y, w, h], rop) as BOOL;
+    }
     let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
+        if brush != 0 { return FALSE; }
         return (dc.printer.is_none() && dc.display_source.is_none()) as BOOL;
     };
-    let brush = dc.brush(&m, dc.brush);
+    let brush = dc.brush(&m, if brush == 0 { dc.brush } else { brush });
     let Some((x, y, w, h)) = dc.device_transfer_rop(x, y, w, h, rop) else { return FALSE };
     apply_pat_rop(bm, &brush, dc, x, y, w, h, rop)
 }
@@ -4820,6 +5025,10 @@ pub unsafe extern "win64" fn PatBlt(hdc: usize, x: i32, y: i32, w: i32, h: i32, 
 pub unsafe extern "win64" fn Rectangle(hdc: usize, l: i32, t: i32, r: i32, b: i32) -> BOOL {
     let mut m = objs().lock().unwrap();
     if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
+        if let Some(rec) = &dc.meta {
+            let result = rec.shape(dc, 43, &[l, t, r, b]);
+            if result == FALSE || !dc.recording() { return result; }
+        }
         if dc.recording() {
             return dc.path_box(GdiRect { left: l, top: t, right: r, bottom: b }, Some((0, 0)));
         }
@@ -5312,10 +5521,14 @@ pub unsafe extern "win64" fn GetRegionData(hrgn: usize, count: u32, lp_data: *mu
 }
 
 pub unsafe extern "win64" fn ExtSelectClipRgn(hdc: usize, hrgn: usize, mode: i32) -> i32 {
+    ext_select_clip_rgn(hdc, hrgn, mode, false)
+}
+
+fn ext_select_clip_rgn(hdc: usize, hrgn: usize, mode: i32, path: bool) -> i32 {
     let mut m = objs().lock().unwrap();
     let Some(Obj::Dc(dc)) = m.get(&hdc) else { return RGN_ERROR; };
     if hrgn == 0 {
-        if mode != RGN_COPY { return RGN_ERROR; }
+        if mode != RGN_COPY || !dc.emf_attr(75, &[0, mode as u32]) { return RGN_ERROR; }
         let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else { return RGN_ERROR; };
         return dc.replace_clip(None);
     }
@@ -5337,6 +5550,11 @@ pub unsafe extern "win64" fn ExtSelectClipRgn(hdc: usize, hrgn: usize, mode: i32
         _ => return RGN_ERROR,
     };
     let Some(next) = next else { return RGN_ERROR };
+    if let Some(rec) = &dc.meta {
+        if !(if path { rec.attr(67, &[mode as u32]) } else { rec.clip(region, mode) }) {
+            return RGN_ERROR;
+        }
+    }
     let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else { return RGN_ERROR };
     dc.replace_clip(Some(next))
 }
@@ -5383,7 +5601,7 @@ pub unsafe extern "win64" fn GetClipBox(hdc: usize, lprc: *mut GdiRect) -> i32 {
 
 fn combine_clip_rect(
     hdc: usize, l: i32, t: i32, r: i32, b: i32,
-    op: fn(&RegionData, &RegionData) -> Option<RegionData>,
+    kind: u32, op: fn(&RegionData, &RegionData) -> Option<RegionData>,
 ) -> i32 {
     let mut m = objs().lock().unwrap();
     let Some(Obj::Dc(dc)) = m.get(&hdc) else { return RGN_ERROR };
@@ -5397,16 +5615,17 @@ fn combine_clip_rect(
         &full
     };
     let Some(next) = op(cur, &sub) else { return RGN_ERROR };
+    if !dc.emf_attr(kind, &[l as u32, t as u32, r as u32, b as u32]) { return RGN_ERROR; }
     let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else { return RGN_ERROR };
     dc.replace_clip(Some(next))
 }
 
 pub unsafe extern "win64" fn IntersectClipRect(hdc: usize, l: i32, t: i32, r: i32, b: i32) -> i32 {
-    combine_clip_rect(hdc, l, t, r, b, RegionData::intersect)
+    combine_clip_rect(hdc, l, t, r, b, 30, RegionData::intersect)
 }
 
 pub unsafe extern "win64" fn ExcludeClipRect(hdc: usize, l: i32, t: i32, r: i32, b: i32) -> i32 {
-    combine_clip_rect(hdc, l, t, r, b, RegionData::subtract)
+    combine_clip_rect(hdc, l, t, r, b, 29, RegionData::subtract)
 }
 
 // ============================================================================
@@ -5499,6 +5718,8 @@ pub unsafe extern "win64" fn ModifyWorldTransform(hdc: usize, xform: *const XFOR
     if XFORM::combine(&next, &dc.page_to_device()).is_none() {
         return FALSE;
     }
+    let fields = [next.eM11, next.eM12, next.eM21, next.eM22, next.eDx, next.eDy].map(f32::to_bits);
+    if !dc.emf_attr(35, &fields) { return FALSE; }
     dc.world_xform = next;
     dc.update_xforms();
     TRUE
@@ -5529,7 +5750,16 @@ pub unsafe extern "win64" fn SetMapMode(hdc: usize, mode: i32) -> i32 {
     if mode == prev && (mode == MM_ISOTROPIC || mode == MM_ANISOTROPIC) {
         return prev;
     }
-    let (res_x, res_y, mm_x, mm_y) = dc.device_metrics();
+    if !(MM_TEXT..=MM_ANISOTROPIC).contains(&mode) || !dc.emf_attr(17,&[mode as u32]) {
+        return 0;
+    }
+    let metrics = dc.device_metrics();
+    if !apply_map_mode(&mut dc.state, mode, metrics) { return 0; }
+    prev
+}
+
+fn apply_map_mode(dc: &mut DcState, mode:i32, metrics:(i32,i32,i32,i32)) -> bool {
+    let (res_x, res_y, mm_x, mm_y) = metrics;
     match mode {
         MM_TEXT => {
             dc.wnd_ext = (1, 1);
@@ -5556,11 +5786,11 @@ pub unsafe extern "win64" fn SetMapMode(hdc: usize, mode: i32) -> i32 {
             dc.vport_ext = (res_x, res_y.wrapping_neg());
         }
         MM_ANISOTROPIC => {}
-        _ => return 0,
+        _ => return false,
     }
     if !dc.rtl() { dc.map_mode = mode; }
     dc.update_xforms();
-    prev
+    true
 }
 
 pub unsafe extern "win64" fn GetMapMode(hdc: usize) -> i32 {
@@ -5579,6 +5809,7 @@ pub unsafe extern "win64" fn SetWindowOrgEx(hdc: usize, x: i32, y: i32, prev: *m
     let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
         return FALSE;
     };
+    if !dc.emf_attr(10, &[x as u32, y as u32]) { return FALSE; }
     if !prev.is_null() {
         prev.write_unaligned(POINT { x: dc.wnd_org.0, y: dc.wnd_org.1 });
     }
@@ -5607,6 +5838,7 @@ pub unsafe extern "win64" fn OffsetWindowOrgEx(hdc: usize, dx: i32, dy: i32, pre
     let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
         return FALSE;
     };
+    if !dc.emf_attr(10, &[dc.wnd_org.0.wrapping_add(dx) as u32, dc.wnd_org.1.wrapping_add(dy) as u32]) { return FALSE; }
     if !prev.is_null() {
         prev.write_unaligned(POINT { x: dc.wnd_org.0, y: dc.wnd_org.1 });
     }
@@ -5623,6 +5855,7 @@ pub unsafe extern "win64" fn SetViewportOrgEx(hdc: usize, x: i32, y: i32, prev: 
     let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
         return FALSE;
     };
+    if !dc.emf_attr(12, &[x as u32, y as u32]) { return FALSE; }
     if !prev.is_null() {
         prev.write_unaligned(POINT { x: dc.vport_org.0, y: dc.vport_org.1 });
     }
@@ -5651,6 +5884,7 @@ pub unsafe extern "win64" fn OffsetViewportOrgEx(hdc: usize, dx: i32, dy: i32, p
     let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
         return FALSE;
     };
+    if !dc.emf_attr(12, &[dc.vport_org.0.wrapping_add(dx) as u32, dc.vport_org.1.wrapping_add(dy) as u32]) { return FALSE; }
     if !prev.is_null() {
         prev.write_unaligned(POINT { x: dc.vport_org.0, y: dc.vport_org.1 });
     }
@@ -5674,6 +5908,7 @@ pub unsafe extern "win64" fn SetWindowExtEx(hdc: usize, cx: i32, cy: i32, prev: 
         if cx == 0 || cy == 0 {
             return FALSE;
         }
+        if !dc.emf_attr(9, &[cx as u32, cy as u32]) { return FALSE; }
         dc.wnd_ext = (cx, cy);
         if dc.map_mode == MM_ISOTROPIC {
             let (rx, ry, mx, my) = dc.device_metrics();
@@ -5720,6 +5955,7 @@ pub unsafe extern "win64" fn ScaleWindowExtEx(
         }
         let nx = ((dc.wnd_ext.0 as i64) * (xn as i64) / (xd as i64)) as i32;
         let ny = ((dc.wnd_ext.1 as i64) * (yn as i64) / (yd as i64)) as i32;
+        if !dc.emf_attr(32, &[xn as u32, xd as u32, yn as u32, yd as u32]) { return FALSE; }
         dc.wnd_ext = (if nx == 0 { 1 } else { nx }, if ny == 0 { 1 } else { ny });
         if dc.map_mode == MM_ISOTROPIC {
             let (rx, ry, mx, my) = dc.device_metrics();
@@ -5745,6 +5981,7 @@ pub unsafe extern "win64" fn SetViewportExtEx(hdc: usize, cx: i32, cy: i32, prev
         if cx == 0 || cy == 0 {
             return FALSE;
         }
+        if !dc.emf_attr(11, &[cx as u32, cy as u32]) { return FALSE; }
         dc.vport_ext = (cx, cy);
         if dc.map_mode == MM_ISOTROPIC {
             let (rx, ry, mx, my) = dc.device_metrics();
@@ -5791,6 +6028,7 @@ pub unsafe extern "win64" fn ScaleViewportExtEx(
         }
         let nx = ((dc.vport_ext.0 as i64) * (xn as i64) / (xd as i64)) as i32;
         let ny = ((dc.vport_ext.1 as i64) * (yn as i64) / (yd as i64)) as i32;
+        if !dc.emf_attr(31, &[xn as u32, xd as u32, yn as u32, yd as u32]) { return FALSE; }
         dc.vport_ext = (if nx == 0 { 1 } else { nx }, if ny == 0 { 1 } else { ny });
         if dc.map_mode == MM_ISOTROPIC {
             let (rx, ry, mx, my) = dc.device_metrics();
@@ -5870,6 +6108,14 @@ pub unsafe extern "win64" fn GetDeviceGammaRamp(hdc: usize, ramp: *mut u16) -> B
             ramp.add(i).write_unaligned(val);
         }
     } else {
+        // Named display DCs inherit the guest VidPN owner's ramp unless
+        // this DC has a local override. Keep the GDI and KMT locks separate.
+        let source = dc.display_source;
+        drop(m);
+        if let Some(rgb) = source.and_then(crate::misc::win32u::kmt::gamma_for_dc) {
+            ramp.cast::<[u16; 768]>().write_unaligned(rgb);
+            return TRUE;
+        }
         for c in 0..3usize {
             for i in 0..256usize {
                 ramp.add(c * 256 + i).write_unaligned((i as u16) << 8);

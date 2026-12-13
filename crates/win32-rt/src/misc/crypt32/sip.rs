@@ -5,7 +5,7 @@
 //! tests/crypt.c}, Copyright 2006-2007 Paul Vriens, 2008 Hans Leidekker
 //! for CodeWeavers. SPDX-License-Identifier: LGPL-2.1-or-later
 //!
-//! No registry provider lookup or loading. In particular, the catalog
+//! Subject recognition uses only fixed built-in formats. The catalog
 //! GUID requires an actual catalog and never implies a trust decision.
 
 use super::{crypt_error, guest_writable};
@@ -16,7 +16,7 @@ use std::os::unix::fs::FileExt;
 
 pub(super) mod message;
 
-const UNKNOWN: u32 = 0x800b_0003; // TRUST_E_SUBJECT_FORM_UNKNOWN
+pub(super) const UNKNOWN: u32 = 0x800b_0003; // TRUST_E_SUBJECT_FORM_UNKNOWN
 const LARGE: u32 = 0x8009_3104; // CRYPT_E_ASN1_LARGE
 const MAX_CATALOG: u64 = 16 * 1024 * 1024;
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -30,7 +30,7 @@ pub(super) enum Subject {
 }
 
 impl Subject {
-    fn guid(self) -> GUID {
+    pub(super) fn guid(self) -> GUID {
         let (data1, data2) = match self {
             Self::Image => (0xc689_aab8, 0x8e78),
             Self::Cabinet => (0xc689_aaba, 0x8e78),

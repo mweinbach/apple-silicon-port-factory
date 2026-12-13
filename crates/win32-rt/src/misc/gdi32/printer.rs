@@ -7,7 +7,7 @@ use crate::misc::winspool_drv::{devmode::*, state::spooler};
 
 pub(super) struct Info {
     defaults: DEVMODEW,
-    current: DEVMODEW,
+    pub(super) current: DEVMODEW,
     paper_tenths: (i32, i32),
     dpi: (i32, i32),
     bits: i32,
@@ -151,12 +151,13 @@ fn configured_mode(driver: &str, device: &str, port: &str) -> Option<DEVMODEW> {
     Some(printer.devmode)
 }
 
-pub(super) unsafe fn create_information_dc(
+pub(super) unsafe fn create_device_context(
     driver: *const u8,
     device: *const u8,
     output: *const u8,
     mode: *const u8,
     wide: bool,
+    information_only: bool,
 ) -> usize {
     let (Some(drv), Some(name)) = (
         dc_ext::context_name(driver, wide),
@@ -201,6 +202,9 @@ pub(super) unsafe fn create_information_dc(
     let mut dc = DcData::new(0);
     dc.bitmap = 0;
     dc.printer = Some(Arc::new(info));
+    if !information_only {
+        dc.print_queue = Some(Arc::new(crate::strings::to_wide_z(&name)));
+    }
     let hdc = NEXT.fetch_add(4, Ordering::Relaxed);
     objs().lock().unwrap().insert(hdc, Obj::Dc(dc));
     hdc
@@ -212,6 +216,10 @@ unsafe fn reset(hdc: usize, mode: *const u8, wide: bool) -> usize {
         crate::teb::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
+    if dc.meta.is_some() && print::current(dc).is_none_or(|job| job.in_page()) {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let Some(info) = dc.printer.as_ref() else {
         log::debug!("ResetDC: requires a configured guest printer information context");
         crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
@@ -244,6 +252,7 @@ unsafe fn reset(hdc: usize, mode: *const u8, wide: bool) -> usize {
         ..DcState::default()
     };
     dc.saved.clear();
+    print::reset_mode(dc);
     hdc
 }
 
@@ -481,10 +490,11 @@ mod tests {
                 ),
                 0
             );
-            assert_eq!(
-                CreateDCW(driver.as_ptr(), device.as_ptr(), null(), null()),
-                0
-            );
+            // A full DC for the same virtual queue accepts GDI print jobs.
+            let dc = CreateDCW(driver.as_ptr(), device.as_ptr(), null(), null());
+            assert_ne!(dc, 0);
+            assert_eq!(GetDeviceCaps(dc, 2), 2);
+            assert_eq!(DeleteDC(dc), TRUE);
         }
     }
 }

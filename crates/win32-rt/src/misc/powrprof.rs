@@ -738,6 +738,21 @@ pub unsafe extern "win64" fn GetPwrCapabilities(out: *mut c_void) -> BOOLEAN {
     (status == STATUS_SUCCESS) as BOOLEAN
 }
 
+// Microsoft Learn SetSuspendState, Wine 12.0-rc2 dlls/powrprof/powrprof.c.
+// Copyright 2005 Benjamin Cutler, LGPL-2.1-or-later. The virtual
+// platform exposes no sleep states and never changes host power.
+pub unsafe extern "win64" fn SetSuspendState(
+    _hibernate: BOOLEAN,
+    _force_critical: BOOLEAN,
+    _disable_wake: BOOLEAN,
+) -> BOOLEAN {
+    let error = crate::kernel32::guest::require_privilege(19)
+        .err()
+        .unwrap_or(err::ERROR_NOT_SUPPORTED);
+    crate::teb::set_last_error(error);
+    0
+}
+
 pub unsafe extern "win64" fn CanUserWritePwrScheme() -> BOOLEAN {
     policy::can_write()
 }
@@ -1035,6 +1050,31 @@ pub unsafe extern "win64" fn CallNtPowerInformation(
         lvl if lvl < POWER_INFORMATION_LEVEL_MAX => STATUS_INVALID_PARAMETER,
         _ => STATUS_INVALID_PARAMETER,
     }
+}
+
+pub unsafe extern "win64" fn PowerSetActiveScheme(
+    user_root_power_key: HANDLE,
+    scheme: *const c_void,
+) -> u32 {
+    scheme::activate_guid(user_root_power_key, scheme)
+}
+
+pub unsafe extern "win64" fn SetActivePwrScheme(
+    id: u32,
+    global: *const u8,
+    policy: *const u8,
+) -> BOOLEAN {
+    policy::GUEST.select(id, global, policy)
+}
+
+pub unsafe extern "win64" fn DeletePwrScheme(id: u32) -> BOOLEAN {
+    policy::GUEST.delete(id)
+}
+
+// Microsoft Learn explicitly lists IsAdminOverrideActive as unimplemented.
+// As in Wine, neither the caller's policy nor the last error is touched.
+pub unsafe extern "win64" fn IsAdminOverrideActive(_policy: *mut u8) -> BOOLEAN {
+    0
 }
 
 pub unsafe extern "win64" fn PowerGetActiveScheme(

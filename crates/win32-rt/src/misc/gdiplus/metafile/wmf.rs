@@ -11,8 +11,8 @@
 
 use super::{
     device_dpi, dword, pixel_bounds, word, Arc, Decoded, GpRect, GpRectF, Header, Parsed, EMR_EOF,
-    EMR_GDICOMMENT, EMR_HEADER, INVALID_DATA, MAX_OWNED_BYTES, STATUS_NOT_IMPLEMENTED,
-    STATUS_OUT_OF_MEMORY,
+    EMR_GDICOMMENT, EMR_HEADER, INVALID_DATA, MAX_OWNED_BYTES, STATUS_INVALID_PARAMETER,
+    STATUS_NOT_IMPLEMENTED, STATUS_OUT_OF_MEMORY,
 };
 
 use crate::{kernel32::string, misc::gdi32};
@@ -1632,7 +1632,41 @@ impl WmfBounds {
 // Only ordinary records reach this path. A verified embedded EMF is
 // retained directly by the image at load time.
 pub(super) fn convert(data: &[u8], operation: &str) -> Parsed<Arc<Vec<u8>>> {
-    let mut state = display_bounds();
+    convert_with_device(data, operation, display_bounds(), 8, None)
+}
+
+// SetWinMetaFileBits first restores a checksummed WMFC sequence verbatim.
+// Otherwise METAFILEPICT supplies the initial map mode and HIMETRIC frame.
+pub(crate) fn win_metafile_to_emf(
+    data: &[u8],
+    device: [i32; 2],
+    mm: [i32; 2],
+    picture: [i32; 3],
+) -> Parsed<Arc<Vec<u8>>> {
+    if let Some(emf) = embedded(data)? {
+        return Ok(Arc::new(emf.data));
+    }
+    let [mode, x, y] = picture;
+    if !(1..=8).contains(&mode) || device.iter().chain(&mm).any(|&v| v <= 0) {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let frame = (mode >= 7 && x > 0 && y > 0).then_some([0, 0, x, y]);
+    convert_with_device(
+        data,
+        "SetWinMetaFileBits",
+        WmfBounds::new(device, mm),
+        mode as u16,
+        frame,
+    )
+}
+
+fn convert_with_device(
+    data: &[u8],
+    operation: &str,
+    mut state: WmfBounds,
+    mode: u16,
+    frame: Option<[i32; 4]>,
+) -> Parsed<Arc<Vec<u8>>> {
     let mut w = WmfConversion {
         output: vec![0; 108],
         count: 1,
@@ -1642,13 +1676,28 @@ pub(super) fn convert(data: &[u8], operation: &str) -> Parsed<Arc<Vec<u8>>> {
     state.max_objects = word(data, 10)? as usize;
     // Preserve the original WMF inside GDICOMMENT_WINDOWS_METAFILE.
     let len = data.len() as u32;
-    w.emit(
-        EMR_GDICOMMENT,
-        &[len + 24, 0x43494447, 0x80000001, 0x300, 0, 0, len],
-        data,
-    )?;
-    let size = state.device.map(|v| v as u32);
-    w.emit(17, &[8], &[])?;
+    if mode != 1 {
+        w.emit(
+            EMR_GDICOMMENT,
+            &[len + 24, 0x43494447, 0x80000001, 0x300, 0, 0, len],
+            data,
+        )?;
+    }
+    state.set_mode(mode)?;
+    let mut size = state.device.map(|v| v as u32);
+    if let Some(rect) = frame {
+        for i in 0..2 {
+            let denominator = i64::from(state.mm[i]) * 100;
+            let n = (i64::from(rect[2 + i]) * i64::from(state.device[i]) + denominator / 2)
+                / denominator;
+            let extent = i32::try_from(n.max(1)).map_err(|_| INVALID_DATA)?;
+            size[i] = extent as u32;
+            state.map.window_size[i] = extent;
+            state.map.viewport_size[i] = extent;
+        }
+        state.fix_isotropic()?;
+    }
+    w.emit(17, &[mode as u32], &[])?;
     w.emit(11, &size, &[])?;
     w.emit(9, &size, &[])?;
     state.writer = Some(w);
@@ -1677,7 +1726,11 @@ pub(super) fn convert(data: &[u8], operation: &str) -> Parsed<Arc<Vec<u8>>> {
     {
         put(8 + 4 * i, value as u32);
     }
-    for (i, value) in state.device_frame()?.into_iter().enumerate() {
+    for (i, value) in frame
+        .unwrap_or(state.device_frame()?)
+        .into_iter()
+        .enumerate()
+    {
         put(24 + 4 * i, value as u32);
     }
     for i in 0..2 {

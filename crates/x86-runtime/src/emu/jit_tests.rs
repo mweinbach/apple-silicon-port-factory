@@ -4381,6 +4381,120 @@ fn dll_iat_stub_executes_zero_guest_instructions() {
     }
 }
 
+/// A builtin PE export has a different guest VA from its registered host
+/// pointer. Both need the RAX ABI even with byte-pattern routing disabled.
+#[test]
+fn registered_chkstk_preserves_rax_through_calls_jumps_and_aot() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| unsafe {
+            let img = fake_iat_image();
+            let host = win32_rt::ntdll::__chkstk as *const () as usize;
+            assert_eq!(win32_rt::lookup("ntdll.dll", "__chkstk"), Some(host as *const ()));
+            let thunk = img + 0x200; // mov eax, 7; ret after unregister
+            let stub = img + 0x100; // jmp [slot]
+            let direct = img + 0x300;
+            let indirect = img + 0x320;
+            let tail = img + 0x340;
+            let via_stub = img + 0x360;
+            struct Restore {
+                host: u64,
+                had_host: bool,
+                thunk: u64,
+            }
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    super::aot::test_uninstall();
+                    jit::force(0);
+                    DLL_CHKSTK_OFF.with(|c| c.set(false));
+                    crate::exe::register_native_address(self.thunk, 0);
+                    if !self.had_host {
+                        crate::exe::register_native_address(self.host, 0);
+                    }
+                }
+            }
+            let restore = Restore {
+                host: host as u64,
+                had_host: crate::exe::is_mapped_chkstk(host as u64),
+                thunk,
+            };
+            let emit = |ip: u64, op: &[u8], target: u64| {
+                let disp = ip + op.len() as u64;
+                core::ptr::copy_nonoverlapping(op.as_ptr(), ip as *mut u8, op.len());
+                wr::<i32>(disp as usize, (target as i64 - (disp + 4) as i64) as i32);
+                wr::<u8>((disp + 4) as usize, 0xc3);
+            };
+            emit(direct, &[0xe8], thunk);
+            emit(indirect, &[0xff, 0x15], img + 0x800);
+            emit(tail, &[0xe9], thunk);
+            emit(via_stub, &[0xe8], stub);
+            let callers = [direct, indirect, tail, via_stub];
+            let run = |ip, size| emu_run_full_rax(ip, [5; 8], [u128::MAX - 7; 4], [0; 8], size);
+            assert!(!is_routed_dll_chkstk(thunk));
+            if !restore.had_host {
+                assert!(!is_routed_dll_chkstk(host as u64));
+            }
+            crate::exe::register_native_addresses([(host as u64, host)]);
+            crate::exe::register_native_address(thunk, host);
+            DLL_CHKSTK_OFF.with(|c| c.set(true));
+            for va in [host as u64, thunk] {
+                assert!(is_routed_dll_chkstk(va));
+                assert_eq!(resolve_host_callable(va), None);
+                assert_eq!(resolve_dispatch(va).0, 0);
+                // An unrelated address with the same candidate hash.
+                assert!(!is_routed_dll_chkstk(va ^ 1));
+            }
+            for (mode, use_aot) in [(2, false), (1, false), (1, true)] {
+                let before = jit::test_aot_installs();
+                let translated = jit::test_executed();
+                if use_aot {
+                    let (live, _, _) = super::aot::test_install(&callers, || {});
+                    assert_eq!(live, callers.len());
+                    crate::exe::invalidate_dispatch();
+                }
+                jit::force(mode);
+                for target in [thunk, host as u64, thunk] {
+                    set_slot(img, 0x800, target);
+                    assert_eq!(resolve_dispatch(stub).0, 0);
+                    for ip in callers.into_iter().chain([target]) {
+                        let count = dll_chkstk_routed();
+                        assert_eq!(run(ip, 0x2468), (0x2468, u128::MAX - 7));
+                        assert_eq!(dll_chkstk_routed() - count, 1, "ip={ip:#x}");
+                    }
+                }
+                if use_aot {
+                    assert!(jit::test_aot_installs() > before);
+                }
+                assert_eq!(jit::test_executed() > translated, mode == 1);
+                for ip in [direct, tail] {
+                    let e = crate::eh_rt::host_try::catch_code_if(
+                        crate::lstack::STATUS_STACK_OVERFLOW,
+                        &mut |_| Some([0; 2]),
+                        &mut || run(ip, u64::MAX).0,
+                    )
+                    .expect_err("oversized builtin stack probe");
+                    assert_ne!(e.rec.flags & win32_rt::unwind::EXCEPTION_NONCONTINUABLE, 0);
+                }
+            }
+            assert_eq!(test_translate(thunk), None);
+            jit::force(1);
+            let replacement = iat_host_a as *const () as usize;
+            let count = dll_chkstk_routed();
+            crate::exe::register_native_address(thunk, replacement);
+            assert!(!is_routed_dll_chkstk(thunk));
+            assert_eq!(resolve_dispatch(thunk).0, replacement);
+            assert_eq!(run(direct, 0x2468).0, 105);
+            crate::exe::register_native_address(thunk, 0);
+            assert!(!is_routed_dll_chkstk(thunk));
+            assert_eq!(resolve_dispatch(thunk).0, 0);
+            assert_eq!(run(direct, 0x2468).0, 7);
+            assert_eq!(dll_chkstk_routed(), count);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Byte-pattern-detected DLL `__chkstk` (`dll_native::CHKSTK_SIG` + direct `E9` jump thunks):
 /// - detected in executable PE sections only (non-executable `.rdata` copy and mutated copy ignored),
 ///   never exposed as an `extern "win64"` host callable;
@@ -4596,6 +4710,9 @@ fn dll_chkstk_byte_pattern_detection_normal_and_overflow() {
             let (h_direct, n_direct) = build_harness(0x1800, chkstk_va);
             let (h_thunk, n_thunk) = build_harness(0x1c00, thunk_va);
             let (h_tail, n_tail) = build_harness(0x2000, tail_helper);
+            let builtin = base + 0x1500;
+            crate::exe::register_native_address(builtin, win32_rt::ntdll::__chkstk as *const () as usize);
+            let (h_builtin, n_builtin) = build_harness(0x2800, builtin);
 
             let (floor, gtop) = crate::callctx::ctx().ls_gstack.get();
             assert!(floor > 0 && gtop > floor + 0x10000);
@@ -4622,6 +4739,8 @@ fn dll_chkstk_byte_pattern_detection_normal_and_overflow() {
                 win32_rt::teb::set_field(teb, win32_rt::teb::off::STACK_LIMIT, oracle_hi - 0x1000);
                 jit::force(2);
                 DLL_CHKSTK_OFF.with(|c| c.set(true));
+                assert!(!is_routed_dll_chkstk(chkstk_va));
+                assert!(is_routed_dll_chkstk(builtin));
                 let (oracle, oracle_steps) = run_snap(h_direct, req_rax);
                 DLL_CHKSTK_OFF.with(|c| c.set(false));
                 jit::force(0);
@@ -4637,6 +4756,7 @@ fn dll_chkstk_byte_pattern_detection_normal_and_overflow() {
                     for (label, hva, expect_steps) in [
                         ("direct", h_direct, n_direct),
                         ("ilt_thunk", h_thunk, n_thunk),
+                        ("builtin", h_builtin, n_builtin),
                         ("tail_jmp", h_tail, n_tail + 1), // +1 for `jmp chkstk_va` in tail_helper
                     ] {
                         for pass in 0..2 {
@@ -4775,6 +4895,7 @@ fn dll_chkstk_byte_pattern_detection_normal_and_overflow() {
                 jit::force(0);
             }
 
+            crate::exe::register_native_address(builtin, 0);
             crate::dll_native::register_chkstk_vas(base as usize, 0x6000, &[]);
         })
         .unwrap()

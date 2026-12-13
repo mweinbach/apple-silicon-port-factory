@@ -839,7 +839,7 @@ unsafe extern "win64" fn to_reps(this: Object, neighbors: *const u32, out: *mut 
     })
 }
 
-unsafe extern "win64" fn generate_adjacency(this: Object, epsilon: f32, out: *mut u32) -> HRESULT {
+pub(super) unsafe extern "win64" fn generate_adjacency(this: Object, epsilon: f32, out: *mut u32) -> HRESULT {
     run(|| {
         let mesh = object(this)?;
         let buffers = mesh.snapshot()?;

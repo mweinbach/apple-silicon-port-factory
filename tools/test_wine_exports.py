@@ -175,7 +175,17 @@ class CliTests(unittest.TestCase):
         self.assertIn("0 matching fixed ordinals", out.getvalue())
         self.assertIn("1 documented spelling differences", out.getvalue())
         self.assertIn("Wine stub ODBSetTryWaitValue is unbound", err.getvalue())
+        owner = ("odbc32.dll", "ODBCSetTryWaitValue", 86, "real")
+        self.bindings(owner, ("odbc32.dll", "ODBSetTryWaitValue", "-", "real"))
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            audit.main(self.args + ["--check-bound-ordinals"])
+        self.assertIn("Wine stub ODBSetTryWaitValue is an alias", err.getvalue())
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            for slot, kind in [(87, "real"), ("-", "stub"), ("-", "partial")]:
+                self.bindings(owner, ("odbc32.dll", "ODBSetTryWaitValue", slot, kind))
+                with self.assertRaises(SystemExit):
+                    audit.main(self.args + ["--check-bound-ordinals"])
             self.bindings(("odbc32.dll", "Unexpected", 86, "real"))
             with self.assertRaises(SystemExit):
                 audit.main(self.args + ["--check-bound-ordinals"])

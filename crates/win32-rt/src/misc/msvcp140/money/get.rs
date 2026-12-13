@@ -7,7 +7,10 @@
 //! comes from neg_format, even when the amount is ultimately positive.
 
 use super::{
-    super::{ctype, input_iterator::InputIterator as Iter, numeric, BasicIos},
+    super::{
+        basic_string, ctype, input_iterator::InputIterator as Iter, ios::legacy as ios_legacy,
+        numeric, BasicIos,
+    },
     io::{self, Punctuation, ATOMS, SHOW_BASE},
     BasicString, Facet, Kind,
 };
@@ -26,6 +29,7 @@ pub(in crate::misc::msvcp140) unsafe fn getcat<const V: u32>(
 }
 
 struct Cursor {
+    old: Option<numeric::EarlyLocale>,
     current: Iter,
     kind: Kind,
     stop: bool,
@@ -90,13 +94,19 @@ impl Cursor {
     unsafe fn peek(&mut self) -> Option<u16> {
         if self.stop {
             None
+        } else if let Some(loc) = self.old {
+            self.current.peek_old(loc.old, self.kind)
         } else {
             self.current.peek(self.kind)
         }
     }
 
     unsafe fn advance(&mut self) {
-        self.current.advance(self.kind);
+        if let Some(loc) = self.old {
+            self.current.advance_old(loc.old, self.kind);
+        } else {
+            self.current.advance(self.kind);
+        }
     }
 
     unsafe fn expect(&mut self, units: &[u16]) -> Option<()> {
@@ -112,7 +122,22 @@ impl Cursor {
     unsafe fn spaces(&mut self, loc: *const [usize; 2]) -> Option<bool> {
         let mut any = false;
         while let Some(unit) = self.peek() {
-            let space = if self.kind == Kind::Char {
+            let space = if let Some(old) = self.old {
+                if self.kind == Kind::Char {
+                    let facet = ctype::legacy::use_char_facet(old.old, old.raw);
+                    if facet.is_null() {
+                        return None;
+                    }
+                    ctype::char_is_ch(facet.cast(), _SPACE, unit as u8)
+                } else {
+                    let facet =
+                        ctype::legacy::use_wide_facet(old.old, old.raw, self.kind == Kind::Short);
+                    if facet.is_null() {
+                        return None;
+                    }
+                    ctype::legacy::wide_is_ch(facet, _SPACE, unit)
+                }
+            } else if self.kind == Kind::Char {
                 let facet = ctype::use_char_facet(loc);
                 if facet.is_null() {
                     return None;
@@ -268,6 +293,7 @@ unsafe fn read(
     let locale = numeric::HeldLocale::from_ios(ios, false);
     let loc = &locale.words;
     let mut cursor = Cursor {
+        old: None,
         current: Iter::load(first, kind),
         kind,
         // istreambuf_iterators compare by end-of-stream status.
@@ -356,4 +382,97 @@ pub(super) unsafe extern "win64" fn number<const K: u8>(
             true
         },
     )
+}
+
+// A private _Getmfld returns a newly constructed narrow string even for
+// wide monetary input. The public overloads instead assign to an existing
+// string of the facet's width or to a binary64 value. Both preserve
+// preexisting state bits and leave the result untouched on parse failure.
+pub(super) unsafe fn read_early<const V: u32>(
+    kind: Kind,
+    first: &mut Iter,
+    last: &mut Iter,
+    intl: bool,
+    ios: *const BasicIos,
+    state: *mut i32,
+    dst: *mut u8,
+    text: Option<bool>,
+) -> bool {
+    let held = numeric::HeldEarlyLocale::from_ios(V, ios);
+    let loc = held.view();
+    let mut cursor = Cursor {
+        old: Some(loc),
+        current: *first,
+        kind,
+        stop: last.peek_old(loc.old, kind).is_some(),
+    };
+    let punct = Punctuation::acquire_early::<V>(loc, kind, intl);
+    let atoms = loc.widen(kind, ATOMS);
+    let flags = ios_legacy::flags(V, ios);
+    let mut bits = 0;
+    let amount = match (&punct, &atoms) {
+        (Some(p), Some(a)) => cursor.parse(p, std::ptr::null(), a, flags),
+        _ => {
+            bits = BAD;
+            None
+        }
+    };
+    if text.is_some() && cursor.peek().is_none() {
+        bits |= EOF;
+    }
+    *first = cursor.current;
+    let Some(text) = text else {
+        let Some(amount) = amount else {
+            return !loc.old.string_write(dst, std::ptr::null(), 0).is_null();
+        };
+        let len = amount.digits.len() + usize::from(amount.negative);
+        return !loc
+            .old
+            .build_units(dst, len, 1, |out| {
+                if amount.negative {
+                    out.write(b'-');
+                }
+                std::ptr::copy_nonoverlapping(
+                    amount.digits.as_ptr(),
+                    out.add(usize::from(amount.negative)),
+                    amount.digits.len(),
+                );
+            })
+            .is_null();
+    };
+    let assigned = if let (Some(amount), Some(atoms)) = (amount, atoms) {
+        if text {
+            let mut result = Vec::new();
+            let count = amount.digits.len() + usize::from(amount.negative);
+            if result.try_reserve_exact(count).is_err() {
+                false
+            } else {
+                if amount.negative {
+                    result.push(atoms[10]);
+                }
+                for digit in amount.digits {
+                    result.push(atoms[usize::from(digit - b'0')]);
+                }
+                if kind == Kind::Char {
+                    let bytes: Vec<u8> = result.into_iter().map(|c| c as u8).collect();
+                    !basic_string::overwrite(loc.old, dst, 1, bytes.as_ptr(), count).is_null()
+                } else {
+                    !basic_string::overwrite(loc.old, dst, 2, result.as_ptr().cast(), count)
+                        .is_null()
+                }
+            }
+        } else if let Some(number) = amount.number() {
+            dst.cast::<f64>().write_unaligned(number);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !assigned && bits & BAD == 0 {
+        bits |= FAIL;
+    }
+    state.write_unaligned(state.read_unaligned() | bits);
+    assigned
 }

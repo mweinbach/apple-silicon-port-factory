@@ -17,12 +17,48 @@ use crate::{
     types::NTSTATUS,
     va::{win64_varargs_thunk, VaList},
 };
-use std::{fmt, ptr};
+use std::{
+    fmt, ptr,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 // The Windows DbgPrintEx payload limit includes any caller-supplied prefix.
 // Components with no configured override inherit the WIN2000 filter mask.
 const PAYLOAD_LIMIT: usize = 512;
-const DEFAULT_FILTER: u32 = 1;
+// Guest-only filter masks, indexed by DPFLTR_TYPE (include/dpfilter.h).
+// This does not affect host log levels or the logging backend.
+const COMPONENT_COUNT: usize = 155;
+static FILTERS: [AtomicU32; COMPONENT_COUNT] = [const { AtomicU32::new(0) }; COMPONENT_COUNT];
+static WIN2000: AtomicU32 = AtomicU32::new(1);
+
+fn filter(component: u32) -> u32 {
+    WIN2000.load(Ordering::Relaxed)
+        | FILTERS
+            .get(component as usize)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed))
+}
+
+pub unsafe extern "win64" fn NtSetDebugFilterState(
+    component: u32,
+    level: u32,
+    state: u8,
+) -> NTSTATUS {
+    let slot = match component {
+        u32::MAX => &WIN2000,
+        value => {
+            let Some(slot) = FILTERS.get(value as usize) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            slot
+        }
+    };
+    if state != 0 {
+        slot.fetch_or(importance(level), Ordering::Relaxed);
+    } else {
+        slot.fetch_and(!importance(level), Ordering::Relaxed);
+    }
+    STATUS_SUCCESS
+}
 
 fn importance(level: u32) -> u32 {
     if level < 32 {
@@ -63,7 +99,7 @@ unsafe fn print(
     sink: impl FnOnce(Record<'_>),
 ) -> NTSTATUS {
     let mask = importance(level);
-    if mask & DEFAULT_FILTER == 0 {
+    if mask & filter(component) == 0 {
         return STATUS_SUCCESS;
     }
     if prefix.is_null() || format.is_null() {
@@ -201,6 +237,18 @@ mod tests {
             assert_eq!(call(1, 0, format, va.cast()), STATUS_SUCCESS);
             assert_eq!(count.read_unaligned(), 18);
             assert_eq!((bytes[0], bytes[5]), (0xcc, 0xcc));
+        }
+    }
+
+    #[test]
+    fn filter_changes_stay_local_to_the_target_component() {
+        unsafe {
+            assert_eq!(NtSetDebugFilterState(151, 5, 1), STATUS_SUCCESS);
+            assert_eq!(filter(151), 33);
+            assert_eq!(filter(152), 1);
+            assert_eq!(NtSetDebugFilterState(151, 32, 0), STATUS_SUCCESS);
+            assert_eq!(filter(151), 1);
+            assert_eq!(NtSetDebugFilterState(155, 1, 1), STATUS_INVALID_PARAMETER);
         }
     }
 

@@ -967,6 +967,7 @@ fn link_static_runner(
     let mut link = Command::new("xcrun");
     link.args(["--sdk", "macosx", "clang", "-arch", "arm64"])
         .arg(format!("-mmacosx-version-min={RUNNER_MIN_MACOS}"))
+        .arg(format!("-Wl,{}", crate::static_aot::builtin_link::FLAGS.join(",")))
         .args(["-Wl,-e,_port_static_runner_main", "-Wl,-dead_strip"])
         .args(&objects)
         .arg(archive)

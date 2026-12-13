@@ -38,8 +38,126 @@ unsafe fn name_parts(us: *const UnicodeString) -> Option<(String, usize)> {
     Some((String::from_utf16(&units).ok()?, buffer as usize))
 }
 
+// Wine 12 include/ntuser.h uses a private index with bit 15 set. Native
+// FNIDs from win32ss/include/ntuser.h start at 0x029a and swap the message
+// and icon title slots. Empty strings have no builtin class in Wine.
+const BUILTINS: [&str; 17] = [
+    "ScrollBar",
+    "Message",
+    "#32768",
+    "#32769",
+    "",
+    "#32772",
+    "",
+    "Button",
+    "ComboBox",
+    "ComboLBox",
+    "#32770",
+    "Edit",
+    "ListBox",
+    "MDIClient",
+    "Static",
+    "IME",
+    "",
+];
+
+struct ClientProcs {
+    ansi: [usize; BUILTINS.len()],
+    wide: [usize; BUILTINS.len()],
+    user_module: usize,
+}
+
+static CLIENT_PROCS: std::sync::Mutex<Option<ClientProcs>> = std::sync::Mutex::new(None);
+
 fn user_module() -> Option<usize> {
-    crate::try_loader().and_then(|l| l.get_module_handle(Some("user32.dll")))
+    let module = crate::thread::defer_lock(&CLIENT_PROCS)
+        .as_ref()
+        .map(|c| c.user_module);
+    module
+        .filter(|&h| h != 0)
+        .or_else(|| crate::try_loader().and_then(|l| l.get_module_handle(Some("user32.dll"))))
+}
+
+/// Wine 12 dlls/win32u/class.c consumes only the ANSI and Unicode tables.
+/// Copy both before publishing either. Never invoke a supplied address as
+/// a host function, or store guest pointers into these arrays.
+pub unsafe extern "win64" fn NtUserInitializeClientPfnArrays(
+    ansi: *const usize,
+    wide: *const usize,
+    _workers: *const usize,
+    module: HINSTANCE,
+) -> NTSTATUS {
+    if !checked(ansi, BUILTINS.len(), false) || !checked(wide, BUILTINS.len(), false) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let table = ClientProcs {
+        ansi: ansi.cast::<[usize; BUILTINS.len()]>().read_unaligned(),
+        wide: wide.cast::<[usize; BUILTINS.len()]>().read_unaligned(),
+        user_module: module as usize,
+    };
+    *crate::thread::defer_lock(&CLIENT_PROCS) = Some(table);
+    STATUS_SUCCESS
+}
+
+fn client_proc(class: &class::Class, ansi: bool) -> Option<usize> {
+    // Keep explicit SetClassLongPtr overrides intact.
+    if !class.system
+        || !(0xffff_0001..=0xffff_0008).contains(&class.wndproc.load(Ordering::Relaxed))
+    {
+        return None;
+    }
+    let index = BUILTINS
+        .iter()
+        .position(|&name| name.eq_ignore_ascii_case(&class.name))?;
+    let state = crate::thread::defer_lock(&CLIENT_PROCS);
+    let table = state.as_ref()?;
+    let addr = if ansi {
+        table.ansi[index]
+    } else {
+        table.wide[index]
+    };
+    (addr != 0).then_some(addr)
+}
+
+pub(super) fn class_proc_for_window(hwnd: HWND, ansi: bool) -> Option<usize> {
+    client_proc(&window::get(hwnd as usize)?.class, ansi)
+}
+
+/// Wine 12 dlls/win32u/window.c and server/window.c, Copyright 1993,
+/// 1994, 2001 Alexandre Julliard. Binding is idempotent, and the class
+/// name returned by GetClassName differs from RealGetWindowClass.
+pub unsafe extern "win64" fn NtUserSetWindowFNID(hwnd: HWND, fnid: u16) -> BOOL {
+    let index = match fnid {
+        0x029b => 5,
+        0x029f => 1,
+        0x029a..=0x02aa => (fnid - 0x029a) as usize,
+        0x8000..=0x8010 => (fnid & 0x7fff) as usize,
+        _ => BUILTINS.len(),
+    };
+    let Some(&name) = BUILTINS.get(index).filter(|n| !n.is_empty()) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    if hwnd as usize == window::DESKTOP_HWND {
+        if name == "#32769" {
+            return TRUE;
+        }
+        crate::teb::set_last_error(err::ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    let Some(w) = window::get(hwnd as usize) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    let mut data = w.data();
+    if (w.class.system && !w.class.name.eq_ignore_ascii_case(name))
+        || data.builtin_class.is_some_and(|current| current != name)
+    {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    data.builtin_class = Some(name);
+    TRUE
 }
 
 fn lookup(name: String, instance: usize) -> Option<std::sync::Arc<class::Class>> {
@@ -150,6 +268,9 @@ pub unsafe extern "win64" fn NtUserGetClassInfoEx(
         instance as usize
     };
     class::fill_info(&c, wc, true);
+    if let Some(proc) = client_proc(&c, ansi != FALSE) {
+        std::ptr::addr_of_mut!((*wc).wndproc).write_unaligned(proc);
+    }
     std::ptr::addr_of_mut!((*wc).instance).write_unaligned(instance);
     std::ptr::addr_of_mut!((*wc).class_name).write_unaligned(pointer);
     std::ptr::addr_of_mut!((*wc).menu_name).write_unaligned(menu_name);
@@ -315,4 +436,97 @@ pub(super) unsafe fn create_with_slots(args: [u64; 17]) -> HWND {
         class_ptr,
         name_ptr,
     }) as HWND
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+
+    #[test]
+    fn client_class_tables_are_copied_atomically_and_encoding_specific() {
+        let _guard = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct Restore(Option<ClientProcs>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *crate::thread::defer_lock(&CLIENT_PROCS) = self.0.take();
+            }
+        }
+        let _restore = Restore(crate::thread::defer_lock(&CLIENT_PROCS).take());
+        unsafe {
+            let mut ansi = [0usize; 17];
+            let mut wide = [0u8; 137];
+            ansi[7] = 0x10000123;
+            let w = wide.as_mut_ptr().add(1).cast::<usize>();
+            w.add(7).write_unaligned(0x20000456);
+            let user = 0x12340000usize as HINSTANCE;
+            assert_eq!(
+                NtUserInitializeClientPfnArrays(ansi.as_ptr(), w, null(), user),
+                STATUS_SUCCESS
+            );
+            ansi.fill(0);
+            wide.fill(0);
+            assert_eq!(
+                NtUserInitializeClientPfnArrays(ansi.as_ptr(), null(), null(), null_mut()),
+                STATUS_ACCESS_VIOLATION
+            );
+            assert_eq!(user_module(), Some(user as usize));
+            let mut units: Vec<u16> = "Button".encode_utf16().collect();
+            let name = UnicodeString {
+                length: 12,
+                maximum_length: 12,
+                _pad: 0,
+                buffer: units.as_mut_ptr(),
+            };
+            let mut info: WNDCLASSEX = std::mem::zeroed();
+            info.cb_size = 80;
+            for (ansi, proc) in [(TRUE, 0x10000123), (FALSE, 0x20000456)] {
+                assert_ne!(
+                    NtUserGetClassInfoEx(user, &name, &mut info, null_mut(), ansi),
+                    0
+                );
+                assert_eq!((info.instance, info.wndproc), (0, proc));
+            }
+        }
+    }
+
+    #[test]
+    fn derived_windows_keep_real_and_registered_class_names_distinct() {
+        let _guard = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let hwnd = window::create_virtual_dialog_hwnd(
+                "Win32uDerived",
+                "",
+                0,
+                crate::user32::WNDPROC_HANDLE_DEF_WINDOW_W,
+            ) as HWND;
+            assert_eq!(NtUserSetWindowFNID(hwnd, 0x8011), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(NtUserSetWindowFNID(hwnd, 0x8007), TRUE);
+            assert_eq!(NtUserSetWindowFNID(hwnd, 0x02a1), TRUE);
+            assert_eq!(NtUserSetWindowFNID(hwnd, 0x800b), FALSE);
+            let mut out = [0u16; 32];
+            let mut name = UnicodeString {
+                length: 0,
+                maximum_length: 64,
+                _pad: 0,
+                buffer: out.as_mut_ptr(),
+            };
+            let n = NtUserGetClassName(hwnd, TRUE, &mut name) as usize;
+            assert_eq!(String::from_utf16_lossy(&out[..n]), "Button");
+            let n = NtUserGetClassName(hwnd, FALSE, &mut name) as usize;
+            assert_eq!(String::from_utf16_lossy(&out[..n]), "Win32uDerived");
+            assert_eq!(window::DestroyWindow(hwnd), TRUE);
+            assert_eq!(NtUserSetWindowFNID(hwnd, 0x8007), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_WINDOW_HANDLE);
+            assert_eq!(
+                class::UnregisterClassA(c"Win32uDerived".as_ptr().cast(), null_mut()),
+                TRUE
+            );
+        }
+    }
 }

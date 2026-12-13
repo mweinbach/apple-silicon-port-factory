@@ -134,6 +134,7 @@ pub unsafe extern "win64" fn UrlGetLocationW(url: LPCWSTR) -> LPCWSTR {
 
 const URLIS_URL: u32 = 0;
 const URLIS_OPAQUE: u32 = 1;
+const URLIS_NOHISTORY: u32 = 2;
 const URLIS_FILEURL: u32 = 3;
 const URLIS_DIRECTORY: u32 = 5;
 const URLIS_HASQUERY: u32 = 6;
@@ -150,6 +151,16 @@ fn url_is<T: Copy + Into<u16>>(text: &[T], selector: u32) -> BOOL {
                     | URL_SCHEME_JAVASCRIPT
                     | URL_SCHEME_VBSCRIPT
                     | URL_SCHEME_ABOUT
+            ))
+        ),
+        // The SDK defines this in terms of navigation history. No browser
+        // is involved here. Restrict it to built-in actions that execute in
+        // the current document or pass control to an external application.
+        URLIS_NOHISTORY => matches!(
+            parse_shell_scheme(text),
+            Some((
+                _,
+                URL_SCHEME_JAVASCRIPT | URL_SCHEME_VBSCRIPT | URL_SCHEME_MAILTO
             ))
         ),
         URLIS_FILEURL => matches!(parse_shell_scheme(text), Some((_, URL_SCHEME_FILE))),
@@ -177,6 +188,14 @@ pub unsafe extern "win64" fn UrlIsW(url: LPCWSTR, selector: u32) -> BOOL {
         return FALSE;
     }
     url_is(&wide_vec_unaligned(url), selector)
+}
+
+pub unsafe extern "win64" fn UrlIsNoHistoryA(url: LPCSTR) -> BOOL {
+    UrlIsA(url, URLIS_NOHISTORY)
+}
+
+pub unsafe extern "win64" fn UrlIsNoHistoryW(url: LPCWSTR) -> BOOL {
+    UrlIsW(url, URLIS_NOHISTORY)
 }
 
 pub unsafe extern "win64" fn UrlIsOpaqueA(url: LPCSTR) -> BOOL {
@@ -621,6 +640,35 @@ mod tests {
     use super::*;
     use crate::strings::{from_wide, to_wide};
     use std::ptr::null_mut;
+
+    #[test]
+    fn no_history_uses_the_urlis_selector_for_both_encodings() {
+        unsafe {
+            assert_eq!(UrlIsNoHistoryW(null()), FALSE);
+            assert_eq!(UrlIsNoHistoryA(null()), FALSE);
+            for (url, expected) in [
+                ("javascript:void(0)", TRUE),
+                ("VBscript:", TRUE),
+                ("MailTo:test@example.invalid", TRUE),
+                ("https://example.invalid/mailto:", FALSE),
+                ("file:///example", FALSE),
+                ("javascript", FALSE),
+                ("", FALSE),
+            ] {
+                let mut a = url.as_bytes().to_vec();
+                a.push(0);
+                let mut w = vec![0x71u8];
+                for unit in to_wide_z(url) {
+                    w.extend_from_slice(&unit.to_le_bytes());
+                }
+                let wide = w.as_ptr().add(1).cast();
+                assert_eq!(UrlIsNoHistoryA(a.as_ptr()), expected, "{url:?}");
+                assert_eq!(UrlIsNoHistoryW(wide), expected, "{url:?}");
+                assert_eq!(UrlIsA(a.as_ptr(), 2), expected);
+                assert_eq!(UrlIsW(wide, 2), expected);
+            }
+        }
+    }
 
     #[test]
     fn scheme_selection_respects_force_file_guess_and_no_change() {

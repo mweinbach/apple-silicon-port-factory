@@ -4,8 +4,8 @@
 
 //! _Locimp construction by category. The three _Make*loc helpers only
 //! install facets. _Makeloc also commits the combination's name and mask.
-//! LC_MONETARY affects the CRT on all versions. Only 14.x uses the
-//! monetary facet layouts here.
+//! LC_MONETARY affects the CRT on all versions. Monetary facets have separate
+//! registration paths for VC6/8/9 and VC14.x.
 
 use super::super::{
     codecvt, ctype, locinfo_getname, messages, money, num_get, num_put, time_get, ID_COLLATE_D,
@@ -65,7 +65,7 @@ impl Family {
             Self::Collate => 1,
             Self::Ctype | Self::Codecvt => 2,
             Self::MoneyGet | Self::MoneyPut | Self::MoneyPunct | Self::IntlMoneyPunct => {
-                if V >= 140 {
+                if V <= 90 || V >= 140 {
                     4
                 } else {
                     0
@@ -531,7 +531,7 @@ mod tests {
                 assert_eq!(read_field::<_, u32>(p, 8), 1);
             }
             assert!(lookup_facet(imp, Family::Ctype.id::<V>(kind)).is_null());
-            if V >= 140 {
+            if V <= 90 || V >= 140 {
                 for family in MONETARY {
                     assert!(lookup_facet(imp, family.id::<V>(kind)).is_null());
                 }
@@ -562,7 +562,7 @@ mod tests {
         assert_ne!(CStr::from_ptr(name), c"C");
         let mut monetary = Vec::new();
         for kind in [Kind::Char, Kind::Wide, Kind::Short] {
-            if V >= 140 {
+            if V <= 90 || V >= 140 {
                 for family in MONETARY {
                     let p = lookup_facet(imp, family.id::<V>(kind));
                     assert!(!p.is_null() && !monetary.contains(&p));

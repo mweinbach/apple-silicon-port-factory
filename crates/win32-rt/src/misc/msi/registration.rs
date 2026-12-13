@@ -3,6 +3,14 @@
 //! Copyright 2002-2005 Mike McCormack and 2005 Aric Stewart for CodeWeavers.
 //! LGPL-2.1-or-later.
 
+pub(super) mod advertise;
+pub(super) mod maintenance;
+pub(super) mod servicing;
+pub(super) mod sid_change;
+pub(super) mod transaction;
+mod transforms;
+// Installation context, canonical SID and packed product code.
+type Instance = (u32, String, String);
 mod directory;
 pub use directory::MsiCreateAndVerifyInstallerDirectory;
 mod usage;
@@ -462,8 +470,16 @@ impl Features {
             user.as_str()
         };
         let path = format!(r"{INSTALLER}\UserData\{sid}\Products\{code}\Features");
-        let names = Key::open(HKLM, &path);
         let (root, parents) = ctx.key(&user, "Features", &code);
+        // A direct advertisement has no installed component list. In that
+        // case the advertisement branch itself enumerates the features.
+        let names = Key::open(HKLM, &path).or_else(|| {
+            if state::user_product(sid, &code, "InstallProperties").is_none() {
+                Key::open(root, &parents)
+            } else {
+                None
+            }
+        });
         Ok(Self {
             names,
             root,

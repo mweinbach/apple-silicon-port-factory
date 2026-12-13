@@ -750,7 +750,9 @@ pub(super) fn verify_cms_signer_signature(
 // CryptMsgOpenToDecode / CryptMsgUpdate / CryptMsgClose / CryptMsgGetParam
 // ---------------------------------------------------------------------------
 
+pub(super) mod cms;
 pub(super) mod data;
+pub(super) mod pfx;
 
 enum Message {
     Decode(DecodingMsg),
@@ -1074,6 +1076,27 @@ pub(super) unsafe fn crypt_verify_message_signature_impl(
     pcb_decoded: *mut u32,
     pp_signer_cert: *mut *mut c_void,
 ) -> BOOL {
+    verify_message(p_verify_para, dw_signer_index, pb_signed_blob, cb_signed_blob,
+        pb_decoded, pcb_decoded, pp_signer_cert, None)
+}
+
+unsafe fn verify_message(
+    p_verify_para: *const c_void,
+    dw_signer_index: u32,
+    pb_signed_blob: *const u8,
+    cb_signed_blob: u32,
+    pb_decoded: *mut u8,
+    pcb_decoded: *mut u32,
+    pp_signer_cert: *mut *mut c_void,
+    detached: Option<Vec<u8>>,
+) -> BOOL {
+    if !super::guest_readable(p_verify_para.cast::<CryptVerifyMessagePara>(), 1)
+        || !super::guest_readable(pb_signed_blob, cb_signed_blob as usize)
+        || (!pp_signer_cert.is_null() && !super::guest_writable(pp_signer_cert, 1))
+        || (!pcb_decoded.is_null() && !super::guest_writable(pcb_decoded, 1))
+    {
+        return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+    }
     if !pp_signer_cert.is_null() {
         std::ptr::write_unaligned(pp_signer_cert, std::ptr::null_mut());
     }
@@ -1090,13 +1113,35 @@ pub(super) unsafe fn crypt_verify_message_signature_impl(
     }
 
     let blob = std::slice::from_raw_parts(pb_signed_blob, cb_signed_blob as usize);
-    let Some(msg) = parse_cms_content_info(blob) else {
+    if detached.is_some() {
+        if !matches!(para.cb_size, 32 | 40)
+            || para.dw_msg_and_cert_encoding_type & 0xffff_0000 != PKCS_7_ASN_ENCODING
+            || (para.pfn_get_signer_certificate != 0
+                && !super::headers::valid_callback(para.pfn_get_signer_certificate))
+        {
+            return super::crypt_error(E_INVALIDARG as u32);
+        }
+        if para.cb_size == 40 && (!super::guest_readable(p_verify_para.cast::<u8>(), 40)
+            || p_verify_para.cast::<usize>().add(4).read_unaligned() != 0)
+        {
+            return super::crypt_error(err::ERROR_NOT_SUPPORTED);
+        }
+    }
+    let Some(mut msg) = parse_cms_content_info(blob) else {
         crate::teb::set_last_error(CRYPT_E_ASN1_BADTAG);
         return FALSE;
     };
     if msg.msg_type != CMSG_SIGNED {
         crate::teb::set_last_error(CRYPT_E_INVALID_MSG_TYPE);
         return FALSE;
+    }
+    if let Some(bytes) = detached {
+        let detached_header = parse_ber_item(&msg.bare_content)
+            .and_then(|(sd, _)| ber_item_children(sd.val))
+            .and_then(|fields| fields.get(2).and_then(|part| ber_item_children(part.val)))
+            .is_some_and(|contents| contents.len() == 1);
+        if !detached_header { return super::crypt_error(CRYPT_E_INVALID_MSG_TYPE); }
+        msg.digest_content = bytes;
     }
     let Some(signer) = msg.signers.get(dw_signer_index as usize) else {
         crate::teb::set_last_error(CRYPT_E_SIGNER_NOT_FOUND);
@@ -1153,8 +1198,11 @@ pub(super) unsafe fn crypt_verify_message_signature_impl(
                 crate::teb::set_last_error(CRYPT_E_SIGNER_NOT_FOUND);
                 return FALSE;
             }
+            if !super::guest_readable(ctx.cast::<crate::misc::wintrust::CertContext>(), 1) {
+                return super::crypt_error(CRYPT_E_SIGNER_NOT_FOUND);
+            }
             let cc = std::ptr::read_unaligned(ctx as *const crate::misc::wintrust::CertContext);
-            if cc.pb_cert_encoded.is_null() || cc.cb_cert_encoded == 0 {
+            if !super::guest_readable(cc.pb_cert_encoded, cc.cb_cert_encoded as usize) || cc.cb_cert_encoded == 0 {
                 let _ = super::store::cert_free_certificate_context_impl(ctx);
                 crate::teb::set_last_error(CRYPT_E_SIGNER_NOT_FOUND);
                 return FALSE;
@@ -1212,6 +1260,10 @@ pub(super) unsafe fn crypt_verify_message_signature_impl(
                 }
                 crate::teb::set_last_error(err::ERROR_MORE_DATA);
                 return FALSE;
+            }
+            if !super::guest_writable(pb_decoded, msg.content.len()) {
+                if !cb_cert_ctx.is_null() { super::store::cert_free_certificate_context_impl(cb_cert_ctx); }
+                return super::crypt_error(err::ERROR_INVALID_PARAMETER);
             }
             if !msg.content.is_empty() {
                 std::ptr::copy_nonoverlapping(msg.content.as_ptr(), pb_decoded, msg.content.len());
@@ -1828,90 +1880,10 @@ pub(super) unsafe fn pfx_import_cert_store_impl(
     // Shared cumulative KDF work budget across MacData, encrypted SafeContents, and shrouded key bags.
     let mut kdf_budget: u64 = MAX_PFX_TOTAL_KDF_ITERATIONS;
 
-    // Verify MacData if present
     if let Some(mac_elem) = pfx_kids.get(2) {
-        if mac_elem.tag != 0x30 {
-            crate::teb::set_last_error(err::ERROR_INVALID_DATA);
+        if let Err(code) = pfx::check_mac(mac_elem, &auth_safe_bytes, &mut pass_bmp, &mut kdf_budget) {
+            crate::teb::set_last_error(code);
             return std::ptr::null_mut();
-        }
-        let Some(mk) = der_item_children_bounded(mac_elem.val, 8) else {
-            crate::teb::set_last_error(err::ERROR_INVALID_DATA);
-            return std::ptr::null_mut();
-        };
-        if mk.len() < 2 || mk[0].tag != 0x30 || mk[1].tag != 0x04 {
-            crate::teb::set_last_error(err::ERROR_INVALID_DATA);
-            return std::ptr::null_mut();
-        }
-        let Some(di_kids) = der_item_children_bounded(mk[0].val, 8) else {
-            crate::teb::set_last_error(err::ERROR_INVALID_DATA);
-            return std::ptr::null_mut();
-        };
-        if di_kids.len() < 2 || di_kids[1].tag != 0x04 {
-            crate::teb::set_last_error(err::ERROR_INVALID_DATA);
-            return std::ptr::null_mut();
-        }
-        let Some((mac_oid, _)) = parse_alg_id(di_kids[0]) else {
-            crate::teb::set_last_error(err::ERROR_INVALID_DATA);
-            return std::ptr::null_mut();
-        };
-        let Some(mac_digest) = digest_from_oid(mac_oid) else {
-            crate::teb::set_last_error(err::ERROR_INVALID_DATA);
-            return std::ptr::null_mut();
-        };
-        let expected_mac = di_kids[1].val;
-        let salt = mk[1].val;
-        let iters = match mk.get(2) {
-            None => 1u32,
-            Some(e) if e.tag == 0x02 => match parse_der_u32_val(e.val) {
-                Some(n) if (1..=MAX_PFX_KDF_ITERATIONS).contains(&n) => n,
-                _ => {
-                    crate::teb::set_last_error(err::ERROR_INVALID_DATA);
-                    return std::ptr::null_mut();
-                }
-            },
-            Some(_) => {
-                crate::teb::set_last_error(err::ERROR_INVALID_DATA);
-                return std::ptr::null_mut();
-            }
-        };
-
-        let check_mac = |bmp: &[u8], budget: &mut u64| -> Result<bool, u32> {
-            let mac_key = pkcs12_kdf(mac_digest, bmp, salt, iters, 3, mac_digest.len(), budget)?;
-            let computed = mac_digest.hmac(&mac_key, &auth_safe_bytes);
-            Ok(computed.as_slice() == expected_mac)
-        };
-        let mac_ok = match check_mac(&pass_bmp, &mut kdf_budget) {
-            Ok(ok) => ok,
-            Err(code) => {
-                crate::teb::set_last_error(code);
-                return std::ptr::null_mut();
-            }
-        };
-        if !mac_ok {
-            // Windows / OpenSSL compatibility: empty password may be encoded as 0-byte or 2-byte NUL BMPString.
-            let alt = if pass_bmp.is_empty() && pass_opt.is_none() {
-                Some(vec![0u8, 0u8])
-            } else if password_utf8.is_empty() && pass_bmp == [0u8, 0u8] {
-                Some(Vec::new())
-            } else {
-                None
-            };
-            if let Some(alt_bmp) = alt {
-                match check_mac(&alt_bmp, &mut kdf_budget) {
-                    Ok(true) => pass_bmp = alt_bmp,
-                    Ok(false) => {
-                        crate::teb::set_last_error(ERROR_INVALID_PASSWORD);
-                        return std::ptr::null_mut();
-                    }
-                    Err(code) => {
-                        crate::teb::set_last_error(code);
-                        return std::ptr::null_mut();
-                    }
-                }
-            } else {
-                crate::teb::set_last_error(ERROR_INVALID_PASSWORD);
-                return std::ptr::null_mut();
-            }
         }
     }
 

@@ -191,9 +191,9 @@ unsafe fn attr_get_blob(obj: *mut c_void, key: &Guid) -> Option<Vec<u8>> {
 // H.264 NALU Parsing, YUV420 Output Packing & Apple VideoToolbox Decoder
 // ============================================================================
 
-struct DecodedYuv420Frame {
-    width: u32,
-    height: u32,
+pub(in crate::misc) struct DecodedYuv420Frame {
+    pub(in crate::misc) width: u32,
+    pub(in crate::misc) height: u32,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
@@ -202,7 +202,7 @@ struct DecodedYuv420Frame {
 }
 
 impl DecodedYuv420Frame {
-    fn pack_to_subtype(&self, subtype: &Guid) -> Option<Vec<u8>> {
+    pub(in crate::misc) fn pack_to_subtype(&self, subtype: &Guid) -> Option<Vec<u8>> {
         let w = self.width as usize;
         let h = self.height as usize;
         let cw = (w + 1) / 2;
@@ -372,7 +372,7 @@ fn extract_sps_pps_from_extradata(data: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-mod vt_h264 {
+pub(in crate::misc) mod vt_h264 {
     use super::DecodedYuv420Frame;
     use std::collections::VecDeque;
     use std::ffi::c_void;
@@ -938,7 +938,7 @@ mod vt_h264 {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-mod vt_h264 {
+pub(in crate::misc) mod vt_h264 {
     use super::DecodedYuv420Frame;
     pub struct VtH264Decoder;
     impl VtH264Decoder {

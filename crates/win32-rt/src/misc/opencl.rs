@@ -4,13 +4,42 @@
 //!   `/System/Library/Frameworks/OpenCL.framework/OpenCL` via `dlopen`/`dlsym` and
 //!   forwards OpenCL 1.2 API calls with Win64 -> native C ABI translation, unaligned
 //!   guest pointer staging, and guest callback safety.
-//! - On iOS (or if `OpenCL.framework` fails to load or exposes no platforms), provides
+//! - On iOS (or if `OpenCL.framework` fails to load or exposes no platforms or usable devices), provides
 //!   a clean native CPU OpenCL 1.2 platform (`PortFactory CPU OpenCL 1.2`) supporting
 //!   platform/device queries, contexts, command queues, real host-memory buffers
-//!   (create/read/write/copy/release), events, and honest `CL_BUILD_PROGRAM_FAILURE`
-//!   when kernel compilation is requested.
+//!   (including sub-buffers, mappings and pitched transfers), in-order
+//!   commands, user events, profiling, and native guest kernels. This
+//!   backend has no OpenCL C compiler, device linker or image support.
 
 use std::ffi::{c_char, c_void};
+
+mod extended;
+pub use extended::*;
+
+// @exports clCompileProgram clCreateFromGLBuffer clCreateFromGLRenderbuffer
+// @exports clCreateFromGLTexture clCreateFromGLTexture2D clCreateFromGLTexture3D
+// @exports clCreateImage clCreateImage2D clCreateImage3D
+// @exports clCreateKernelsInProgram clCreateProgramWithBinary clCreateProgramWithBuiltInKernels
+// @exports clCreateSampler clCreateSubBuffer clCreateSubDevices
+// @exports clCreateUserEvent clEnqueueAcquireGLObjects clEnqueueBarrier
+// @exports clEnqueueBarrierWithWaitList clEnqueueCopyBufferRect clEnqueueCopyBufferToImage
+// @exports clEnqueueCopyImage clEnqueueCopyImageToBuffer clEnqueueFillBuffer
+// @exports clEnqueueFillImage clEnqueueMapBuffer clEnqueueMapImage
+// @exports clEnqueueMarker clEnqueueMarkerWithWaitList clEnqueueMigrateMemObjects
+// @exports clEnqueueNativeKernel clEnqueueReadBufferRect clEnqueueReadImage
+// @exports clEnqueueReleaseGLObjects clEnqueueTask clEnqueueUnmapMemObject
+// @exports clEnqueueWaitForEvents clEnqueueWriteBufferRect clEnqueueWriteImage
+// @exports clGetCommandQueueInfo clGetContextInfo clGetEventInfo
+// @exports clGetEventProfilingInfo clGetExtensionFunctionAddress clGetExtensionFunctionAddressForPlatform
+// @exports clGetGLObjectInfo clGetGLTextureInfo clGetImageInfo
+// @exports clGetKernelArgInfo clGetKernelInfo clGetKernelWorkGroupInfo
+// @exports clGetMemObjectInfo clGetProgramInfo clGetSamplerInfo
+// @exports clGetSupportedImageFormats clLinkProgram clReleaseDevice
+// @exports clReleaseSampler clRetainCommandQueue clRetainDevice
+// @exports clRetainEvent clRetainKernel clRetainMemObject
+// @exports clRetainProgram clRetainSampler clSetCommandQueueProperty
+// @exports clSetEventCallback clSetMemObjectDestructorCallback clSetUserEventStatus
+// @exports clUnloadCompiler clUnloadPlatformCompiler
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -20,6 +49,21 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 // ---------------------------------------------------------------------------
 
 pub const CL_SUCCESS: i32 = 0;
+const CL_COMPILER_NOT_AVAILABLE: i32 = -3;
+const CL_OUT_OF_HOST_MEMORY: i32 = -6;
+const CL_PROFILING_INFO_NOT_AVAILABLE: i32 = -7;
+const CL_MISALIGNED_SUB_BUFFER_OFFSET: i32 = -13;
+const CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST: i32 = -14;
+#[cfg(target_os = "macos")]
+const CL_COMPILE_PROGRAM_FAILURE: i32 = -15;
+const CL_LINKER_NOT_AVAILABLE: i32 = -16;
+const CL_INVALID_IMAGE_FORMAT_DESCRIPTOR: i32 = -39;
+const CL_INVALID_SAMPLER: i32 = -41;
+const CL_INVALID_BINARY: i32 = -42;
+const CL_INVALID_OPERATION: i32 = -59;
+const CL_INVALID_GL_OBJECT: i32 = -60;
+const CL_INVALID_IMAGE_DESCRIPTOR: i32 = -65;
+const CL_BUFFER_CREATE_TYPE_REGION: u32 = 0x1220;
 pub const CL_DEVICE_NOT_FOUND: i32 = -1;
 pub const CL_MEM_COPY_OVERLAP: i32 = -8;
 pub const CL_BUILD_PROGRAM_FAILURE: i32 = -11;
@@ -141,7 +185,7 @@ const CL_FP_FMA: u64 = 1 << 5;
 
 const CL_READ_WRITE_CACHE: u32 = 0x2;
 const CL_GLOBAL: u32 = 0x2;
-const CL_EXEC_KERNEL: u64 = 1 << 0;
+const CL_EXEC_NATIVE_KERNEL: u64 = 1 << 1;
 const CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE: u64 = 1 << 0;
 const CL_QUEUE_PROFILING_ENABLE: u64 = 1 << 1;
 
@@ -347,7 +391,7 @@ mod native {
     struct AlignedArgBuf([u8; 256]);
 
     pub struct NativeOpenCl {
-        _handle: usize,
+        pub(super) _handle: usize,
         pub get_platform_ids: PfnClGetPlatformIDs,
         pub get_platform_info: PfnClGetPlatformInfo,
         pub get_device_ids: PfnClGetDeviceIDs,
@@ -380,7 +424,7 @@ mod native {
     unsafe impl Send for NativeOpenCl {}
     unsafe impl Sync for NativeOpenCl {}
 
-    unsafe fn sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+    pub(super) unsafe fn sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
         let p = libc::dlsym(handle, name.as_ptr());
         if p.is_null() {
             return None;
@@ -455,6 +499,19 @@ mod native {
                 return None;
             }
 
+            // A sandbox can load the framework and enumerate the Apple
+            // platform while access to every compute device is denied.
+            let mut platform = std::ptr::null_mut();
+            let mut device = std::ptr::null_mut();
+            if (backend.get_platform_ids)(1, &mut platform, std::ptr::null_mut()) != CL_SUCCESS
+                || (backend.get_device_ids)(platform, CL_DEVICE_TYPE_ALL, 1, &mut device, std::ptr::null_mut()) != CL_SUCCESS
+                || device.is_null()
+            {
+                log::info!(target: "opencl", "No accessible OpenCL device, using CPU backend");
+                libc::dlclose(handle);
+                return None;
+            }
+
             log::info!(
                 target: "opencl",
                 "Loaded macOS OpenCL.framework ({num_platforms} platform(s))"
@@ -483,7 +540,7 @@ mod native {
     /// Calls an OpenCL info query (`clGetPlatformInfo` / `clGetDeviceInfo` /
     /// `clGetProgramBuildInfo`) with safe staging for unaligned guest `param_value`
     /// and `param_value_size_ret`.
-    unsafe fn forward_info_query<F>(
+    pub(super) unsafe fn forward_info_query<F>(
         param_value_size: usize,
         param_value: *mut c_void,
         param_value_size_ret: *mut usize,
@@ -498,18 +555,18 @@ mod native {
 
         if need_staging {
             let words = param_value_size.div_ceil(std::mem::size_of::<u128>());
-            let mut staged = vec![0u128; words];
+            let mut staged = Vec::<u128>::new();
+            if words > 1 << 24 || staged.try_reserve_exact(words).is_err() {
+                return CL_OUT_OF_HOST_MEMORY;
+            }
+            staged.resize(words, 0);
             let rc = call(
                 param_value_size,
                 staged.as_mut_ptr() as *mut c_void,
                 &mut size_ret,
             );
             if rc == CL_SUCCESS {
-                let copy_len = if size_ret > 0 {
-                    size_ret.min(param_value_size)
-                } else {
-                    param_value_size
-                };
+                let copy_len = size_ret.min(param_value_size);
                 std::ptr::copy_nonoverlapping(
                     staged.as_ptr() as *const u8,
                     param_value as *mut u8,
@@ -586,6 +643,49 @@ mod native {
         rc
     }
 
+    // On Apple Silicon the framework exports clCompileProgram, but the
+    // AppleMetalOpenGLRenderer backend calls abort in gldCreateComputeModule.
+    // Whole-program compilation (clBuildProgram) has a separate working path.
+    pub(super) fn separate_compilation() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        return false;
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            let mut translated = 0u32;
+            let mut size = std::mem::size_of::<u32>();
+            libc::sysctlbyname(c"sysctl.proc_translated".as_ptr(),
+                (&mut translated as *mut u32).cast(), &mut size, std::ptr::null_mut(), 0);
+            translated == 0
+        }
+    }
+
+    unsafe fn guest_extensions(
+        size: usize, data: *mut c_void, actual: *mut usize,
+        query: impl FnOnce(usize, *mut c_void) -> i32,
+    ) -> i32 {
+        let mut raw = [0u8; 16384];
+        let rc = query(raw.len(), raw.as_mut_ptr().cast());
+        if rc != CL_SUCCESS {
+            return rc;
+        }
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        // The Windows GL provider has no CGL share group, and no guest
+        // thunks exist for Apple's context-logging functions.
+        let mut list = Vec::new();
+        for name in raw[..end].split(|&b| b == b' ') {
+            if name.is_empty() || matches!(name, b"cl_APPLE_gl_sharing" | b"cl_khr_gl_event"
+                | b"cl_khr_gl_sharing" | b"cl_APPLE_ContextLoggingFunctions" | b"cl_APPLE_clut") {
+                continue;
+            }
+            if !list.is_empty() {
+                list.push(b' ');
+            }
+            list.extend_from_slice(name);
+        }
+        list.push(0);
+        cpu_fallback::write_info_bytes(&list, size, data, actual)
+    }
+
     pub unsafe fn get_platform_info(
         cl: &NativeOpenCl,
         platform: *mut c_void,
@@ -594,6 +694,10 @@ mod native {
         param_value: *mut c_void,
         param_value_size_ret: *mut usize,
     ) -> i32 {
+        if param_name == CL_PLATFORM_EXTENSIONS {
+            return guest_extensions(param_value_size, param_value, param_value_size_ret,
+                |size, data| (cl.get_platform_info)(platform, param_name, size, data, std::ptr::null_mut()));
+        }
         forward_info_query(
             param_value_size,
             param_value,
@@ -655,6 +759,18 @@ mod native {
         param_value: *mut c_void,
         param_value_size_ret: *mut usize,
     ) -> i32 {
+        if param_name == CL_DEVICE_EXTENSIONS {
+            return guest_extensions(param_value_size, param_value, param_value_size_ret,
+                |size, data| (cl.get_device_info)(device, param_name, size, data, std::ptr::null_mut()));
+        }
+        if param_name == CL_DEVICE_LINKER_AVAILABLE && !separate_compilation() {
+            let mut available = 0u32;
+            let rc = (cl.get_device_info)(device, param_name, 4, (&mut available as *mut u32).cast(), std::ptr::null_mut());
+            if rc != CL_SUCCESS {
+                return rc;
+            }
+            return cpu_fallback::write_info_bytes(&0u32.to_ne_bytes(), param_value_size, param_value, param_value_size_ret);
+        }
         forward_info_query(
             param_value_size,
             param_value,
@@ -673,6 +789,11 @@ mod native {
         errcode_ret: *mut i32,
     ) -> *mut c_void {
         let props_buf = read_context_properties(properties);
+        if props_buf.as_ref().is_some_and(|props|
+            props.chunks_exact(2).any(|pair| !matches!(pair[0], CL_CONTEXT_PLATFORM | CL_CONTEXT_INTEROP_USER_SYNC)))
+        {
+            return extended::fail(errcode_ret, CL_INVALID_PROPERTY);
+        }
         let props_ptr = props_buf
             .as_ref()
             .map_or(std::ptr::null(), |v| v.as_ptr());
@@ -705,6 +826,11 @@ mod native {
         errcode_ret: *mut i32,
     ) -> *mut c_void {
         let props_buf = read_context_properties(properties);
+        if props_buf.as_ref().is_some_and(|props|
+            props.chunks_exact(2).any(|pair| !matches!(pair[0], CL_CONTEXT_PLATFORM | CL_CONTEXT_INTEROP_USER_SYNC)))
+        {
+            return extended::fail(errcode_ret, CL_INVALID_PROPERTY);
+        }
         let props_ptr = props_buf
             .as_ref()
             .map_or(std::ptr::null(), |v| v.as_ptr());
@@ -1079,6 +1205,9 @@ mod cpu_fallback {
     use std::ffi::CStr;
     use std::sync::{Mutex, OnceLock};
 
+    pub(super) mod commands;
+    use commands::{Callback, CpuEvent, Pending, release_context_ref};
+
     static CPU_PLATFORM_TAG: u8 = 0x50;
     static CPU_DEVICE_TAG: u8 = 0x44;
 
@@ -1103,10 +1232,14 @@ mod cpu_fallback {
     }
 
     struct CpuContext {
+        properties: Vec<isize>,
         ref_count: u32,
     }
 
     struct CpuQueue {
+        properties: u64,
+        running: bool,
+        pending: std::collections::VecDeque<Pending>,
         ref_count: u32,
         context: usize,
     }
@@ -1117,6 +1250,11 @@ mod cpu_fallback {
     }
 
     struct CpuBuffer {
+        flags: u64,
+        parent: usize,
+        offset: usize,
+        maps: Vec<usize>,
+        destructors: Vec<Callback>,
         ref_count: u32,
         context: usize,
         size: usize,
@@ -1141,17 +1279,11 @@ mod cpu_fallback {
 
     struct CpuProgram {
         ref_count: u32,
-        _context: usize,
-        _source: String,
+        context: usize,
+        source: Vec<u8>,
         build_status: i32,
         build_options: String,
         build_log: String,
-    }
-
-    struct CpuEvent {
-        ref_count: u32,
-        _command_type: u32,
-        _status: i32,
     }
 
     struct CpuState {
@@ -1184,37 +1316,6 @@ mod cpu_fallback {
             h
         }
 
-        fn create_event(&mut self, command_type: u32) -> *mut c_void {
-            let h = self.alloc_handle();
-            self.events.insert(
-                h,
-                CpuEvent {
-                    ref_count: 1,
-                    _command_type: command_type,
-                    _status: CL_COMPLETE,
-                },
-            );
-            h as *mut c_void
-        }
-
-        unsafe fn validate_wait_list(
-            &self,
-            num_events: u32,
-            event_wait_list: *const *mut c_void,
-        ) -> i32 {
-            if (num_events > 0 && event_wait_list.is_null())
-                || (num_events == 0 && !event_wait_list.is_null())
-            {
-                return CL_INVALID_EVENT_WAIT_LIST;
-            }
-            for i in 0..(num_events as usize) {
-                let ev = std::ptr::read_unaligned(event_wait_list.add(i)) as usize;
-                if ev == 0 || !self.events.contains_key(&ev) {
-                    return CL_INVALID_EVENT_WAIT_LIST;
-                }
-            }
-            CL_SUCCESS
-        }
     }
 
     fn state() -> &'static Mutex<CpuState> {
@@ -1241,19 +1342,19 @@ mod cpu_fallback {
         }
     }
 
-    unsafe fn write_info_bytes(
+    pub(super) unsafe fn write_info_bytes(
         bytes: &[u8],
         param_value_size: usize,
         param_value: *mut c_void,
         param_value_size_ret: *mut usize,
     ) -> i32 {
-        write_opt(param_value_size_ret, bytes.len());
         if !param_value.is_null() {
             if param_value_size < bytes.len() {
                 return CL_INVALID_VALUE;
             }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), param_value as *mut u8, bytes.len());
         }
+        write_opt(param_value_size_ret, bytes.len());
         CL_SUCCESS
     }
 
@@ -1480,10 +1581,12 @@ mod cpu_fallback {
             CL_DEVICE_AVAILABLE => ret_val!(CL_TRUE),
             CL_DEVICE_COMPILER_AVAILABLE => ret_val!(CL_FALSE),
             CL_DEVICE_LINKER_AVAILABLE => ret_val!(CL_FALSE),
-            CL_DEVICE_EXECUTION_CAPABILITIES => ret_val!(CL_EXEC_KERNEL),
+            CL_DEVICE_EXECUTION_CAPABILITIES => ret_val!(CL_EXEC_NATIVE_KERNEL),
             CL_DEVICE_QUEUE_PROPERTIES => ret_val!(CL_QUEUE_PROFILING_ENABLE),
             CL_DEVICE_PLATFORM => ret_val!(platform_id() as usize),
             CL_DEVICE_PARENT_DEVICE => ret_val!(0usize),
+            0x1044 | 0x1046 => ret_val!(0isize), // no partition properties
+            0x1045 => ret_val!(0u64), // no affinity domains
             CL_DEVICE_REFERENCE_COUNT => ret_val!(1u32),
             CL_DEVICE_PREFERRED_INTEROP_USER_SYNC => ret_val!(CL_TRUE),
             CL_DEVICE_PRINTF_BUFFER_SIZE => ret_val!(1024usize * 1024),
@@ -1557,7 +1660,7 @@ mod cpu_fallback {
         }
         let mut st = state().lock().unwrap();
         let h = st.alloc_handle();
-        st.contexts.insert(h, CpuContext { ref_count: 1 });
+        st.contexts.insert(h, CpuContext { ref_count: 1, properties: props.unwrap_or_default() });
         write_opt(errcode_ret, CL_SUCCESS);
         h as *mut c_void
     }
@@ -1592,7 +1695,7 @@ mod cpu_fallback {
         }
         let mut st = state().lock().unwrap();
         let h = st.alloc_handle();
-        st.contexts.insert(h, CpuContext { ref_count: 1 });
+        st.contexts.insert(h, CpuContext { ref_count: 1, properties: props.unwrap_or_default() });
         write_opt(errcode_ret, CL_SUCCESS);
         h as *mut c_void
     }
@@ -1646,9 +1749,13 @@ mod cpu_fallback {
             return std::ptr::null_mut();
         }
         let h = st.alloc_handle();
+        st.contexts.get_mut(&ctx_key).unwrap().ref_count += 1;
         st.queues.insert(
             h,
             CpuQueue {
+                properties,
+                pending: Default::default(),
+                running: false,
                 ref_count: 1,
                 context: ctx_key,
             },
@@ -1664,7 +1771,9 @@ mod cpu_fallback {
             return CL_INVALID_COMMAND_QUEUE;
         };
         if q.ref_count <= 1 {
+            let context = q.context;
             st.queues.remove(&key);
+            release_context_ref(&mut st, context);
         } else {
             q.ref_count -= 1;
         }
@@ -1678,7 +1787,13 @@ mod cpu_fallback {
         host_ptr: *mut c_void,
         errcode_ret: *mut i32,
     ) -> *mut c_void {
-        if size == 0 {
+        if flags & !(CL_MEM_READ_WRITE | CL_MEM_WRITE_ONLY | CL_MEM_READ_ONLY
+            | CL_MEM_ALLOC_HOST_PTR | CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR
+            | CL_MEM_HOST_WRITE_ONLY | CL_MEM_HOST_READ_ONLY | CL_MEM_HOST_NO_ACCESS) != 0 {
+            write_opt(errcode_ret, CL_INVALID_VALUE);
+            return std::ptr::null_mut();
+        }
+        if size == 0 || size > isize::MAX as usize {
             write_opt(errcode_ret, CL_INVALID_BUFFER_SIZE);
             return std::ptr::null_mut();
         }
@@ -1719,7 +1834,12 @@ mod cpu_fallback {
         let backing = if use_host {
             BufferBacking::HostPtr(host_ptr as usize)
         } else {
-            let mut data = vec![0u8; size];
+            let mut data = Vec::new();
+            if size as u64 > host_mem_size() / 4 || data.try_reserve_exact(size).is_err() {
+                write_opt(errcode_ret, CL_OUT_OF_HOST_MEMORY);
+                return std::ptr::null_mut();
+            }
+            data.resize(size, 0u8);
             if copy_host {
                 std::ptr::copy_nonoverlapping(host_ptr as *const u8, data.as_mut_ptr(), size);
             }
@@ -1727,9 +1847,15 @@ mod cpu_fallback {
         };
 
         let h = st.alloc_handle();
+        st.contexts.get_mut(&ctx_key).unwrap().ref_count += 1;
         st.buffers.insert(
             h,
             CpuBuffer {
+                flags: if rw_bits == 0 { flags | CL_MEM_READ_WRITE } else { flags },
+                parent: 0,
+                offset: 0,
+                maps: Vec::new(),
+                destructors: Vec::new(),
                 ref_count: 1,
                 context: ctx_key,
                 size,
@@ -1740,165 +1866,10 @@ mod cpu_fallback {
         h as *mut c_void
     }
 
-    pub fn release_mem_object(memobj: *mut c_void) -> i32 {
-        let mut st = state().lock().unwrap();
-        let key = memobj as usize;
-        let Some(buf) = st.buffers.get_mut(&key) else {
-            return CL_INVALID_MEM_OBJECT;
-        };
-        if buf.ref_count <= 1 {
-            st.buffers.remove(&key);
-        } else {
-            buf.ref_count -= 1;
-        }
-        CL_SUCCESS
-    }
-
-    pub unsafe fn enqueue_read_buffer(
-        command_queue: *mut c_void,
-        buffer: *mut c_void,
-        _blocking_read: u32,
-        offset: usize,
-        size: usize,
-        ptr: *mut c_void,
-        num_events_in_wait_list: u32,
-        event_wait_list: *const *mut c_void,
-        event: *mut *mut c_void,
-    ) -> i32 {
-        if ptr.is_null() {
-            return CL_INVALID_VALUE;
-        }
-        let mut st = state().lock().unwrap();
-        let Some(q) = st.queues.get(&(command_queue as usize)) else {
-            return CL_INVALID_COMMAND_QUEUE;
-        };
-        let q_ctx = q.context;
-        let wl_rc = st.validate_wait_list(num_events_in_wait_list, event_wait_list);
-        if wl_rc != CL_SUCCESS {
-            return wl_rc;
-        }
-        let Some(buf) = st.buffers.get(&(buffer as usize)) else {
-            return CL_INVALID_MEM_OBJECT;
-        };
-        if buf.context != q_ctx {
-            return CL_INVALID_CONTEXT;
-        }
-        if offset.checked_add(size).is_none_or(|end| end > buf.size) {
-            return CL_INVALID_VALUE;
-        }
-        if size > 0 {
-            let src = buf.data_ptr().add(offset);
-            std::ptr::copy(src, ptr as *mut u8, size);
-        }
-        if !event.is_null() {
-            let ev = st.create_event(CL_COMMAND_READ_BUFFER);
-            std::ptr::write_unaligned(event, ev);
-        }
-        CL_SUCCESS
-    }
-
-    pub unsafe fn enqueue_write_buffer(
-        command_queue: *mut c_void,
-        buffer: *mut c_void,
-        _blocking_write: u32,
-        offset: usize,
-        size: usize,
-        ptr: *const c_void,
-        num_events_in_wait_list: u32,
-        event_wait_list: *const *mut c_void,
-        event: *mut *mut c_void,
-    ) -> i32 {
-        if ptr.is_null() {
-            return CL_INVALID_VALUE;
-        }
-        let mut st = state().lock().unwrap();
-        let Some(q) = st.queues.get(&(command_queue as usize)) else {
-            return CL_INVALID_COMMAND_QUEUE;
-        };
-        let q_ctx = q.context;
-        let wl_rc = st.validate_wait_list(num_events_in_wait_list, event_wait_list);
-        if wl_rc != CL_SUCCESS {
-            return wl_rc;
-        }
-        let Some(buf) = st.buffers.get_mut(&(buffer as usize)) else {
-            return CL_INVALID_MEM_OBJECT;
-        };
-        if buf.context != q_ctx {
-            return CL_INVALID_CONTEXT;
-        }
-        if offset.checked_add(size).is_none_or(|end| end > buf.size) {
-            return CL_INVALID_VALUE;
-        }
-        if size > 0 {
-            let dst = buf.data_ptr_mut().add(offset);
-            std::ptr::copy(ptr as *const u8, dst, size);
-        }
-        if !event.is_null() {
-            let ev = st.create_event(CL_COMMAND_WRITE_BUFFER);
-            std::ptr::write_unaligned(event, ev);
-        }
-        CL_SUCCESS
-    }
-
-    pub unsafe fn enqueue_copy_buffer(
-        command_queue: *mut c_void,
-        src_buffer: *mut c_void,
-        dst_buffer: *mut c_void,
-        src_offset: usize,
-        dst_offset: usize,
-        size: usize,
-        num_events_in_wait_list: u32,
-        event_wait_list: *const *mut c_void,
-        event: *mut *mut c_void,
-    ) -> i32 {
-        let mut st = state().lock().unwrap();
-        let Some(q) = st.queues.get(&(command_queue as usize)) else {
-            return CL_INVALID_COMMAND_QUEUE;
-        };
-        let q_ctx = q.context;
-        let wl_rc = st.validate_wait_list(num_events_in_wait_list, event_wait_list);
-        if wl_rc != CL_SUCCESS {
-            return wl_rc;
-        }
-        let src_key = src_buffer as usize;
-        let dst_key = dst_buffer as usize;
-
-        let (src_ctx, src_size, src_ptr) = {
-            let Some(b) = st.buffers.get(&src_key) else {
-                return CL_INVALID_MEM_OBJECT;
-            };
-            (b.context, b.size, b.data_ptr())
-        };
-        let (dst_ctx, dst_size, dst_ptr) = {
-            let Some(b) = st.buffers.get_mut(&dst_key) else {
-                return CL_INVALID_MEM_OBJECT;
-            };
-            (b.context, b.size, b.data_ptr_mut())
-        };
-        if src_ctx != q_ctx || dst_ctx != q_ctx {
-            return CL_INVALID_CONTEXT;
-        }
-        let Some(src_end) = src_offset.checked_add(size) else {
-            return CL_INVALID_VALUE;
-        };
-        let Some(dst_end) = dst_offset.checked_add(size) else {
-            return CL_INVALID_VALUE;
-        };
-        if src_end > src_size || dst_end > dst_size {
-            return CL_INVALID_VALUE;
-        }
-        if src_key == dst_key && size > 0 && src_offset < dst_end && dst_offset < src_end {
-            return CL_MEM_COPY_OVERLAP;
-        }
-        if size > 0 {
-            std::ptr::copy(src_ptr.add(src_offset), dst_ptr.add(dst_offset), size);
-        }
-        if !event.is_null() {
-            let ev = st.create_event(CL_COMMAND_COPY_BUFFER);
-            std::ptr::write_unaligned(event, ev);
-        }
-        CL_SUCCESS
-    }
+    pub(super) use commands::{
+        enqueue_copy_buffer, enqueue_read_buffer, enqueue_write_buffer, release_mem_object,
+        release_event, wait_for_events,
+    };
 
     pub unsafe fn create_program_with_source(
         context: *mut c_void,
@@ -1911,7 +1882,7 @@ mod cpu_fallback {
             write_opt(errcode_ret, CL_INVALID_VALUE);
             return std::ptr::null_mut();
         }
-        let mut source = String::new();
+        let mut source = Vec::new();
         for i in 0..(count as usize) {
             let s_ptr = std::ptr::read_unaligned(strings.add(i));
             if s_ptr.is_null() {
@@ -1928,7 +1899,11 @@ mod cpu_fallback {
             } else {
                 std::slice::from_raw_parts(s_ptr as *const u8, explicit_len)
             };
-            source.push_str(&String::from_utf8_lossy(bytes));
+            if source.try_reserve(bytes.len()).is_err() {
+                write_opt(errcode_ret, CL_OUT_OF_HOST_MEMORY);
+                return std::ptr::null_mut();
+            }
+            source.extend_from_slice(bytes);
         }
 
         let ctx_key = context as usize;
@@ -1938,12 +1913,14 @@ mod cpu_fallback {
             return std::ptr::null_mut();
         }
         let h = st.alloc_handle();
+        source.push(0);
+        st.contexts.get_mut(&ctx_key).unwrap().ref_count += 1;
         st.programs.insert(
             h,
             CpuProgram {
                 ref_count: 1,
-                _context: ctx_key,
-                _source: source,
+                context: ctx_key,
+                source,
                 build_status: CL_BUILD_NONE,
                 build_options: String::new(),
                 build_log: String::new(),
@@ -2056,7 +2033,9 @@ mod cpu_fallback {
             return CL_INVALID_PROGRAM;
         };
         if prog.ref_count <= 1 {
+            let context = prog.context;
             st.programs.remove(&key);
+            release_context_ref(&mut st, context);
         } else {
             prog.ref_count -= 1;
         }
@@ -2111,37 +2090,11 @@ mod cpu_fallback {
         }
     }
 
-    pub unsafe fn wait_for_events(num_events: u32, event_list: *const *mut c_void) -> i32 {
-        if num_events == 0 || event_list.is_null() {
-            return CL_INVALID_VALUE;
-        }
-        let st = state().lock().unwrap();
-        for i in 0..(num_events as usize) {
-            let ev = std::ptr::read_unaligned(event_list.add(i)) as usize;
-            if ev == 0 || !st.events.contains_key(&ev) {
-                return CL_INVALID_EVENT;
-            }
-        }
-        CL_SUCCESS
-    }
 
-    pub fn release_event(event: *mut c_void) -> i32 {
-        let mut st = state().lock().unwrap();
-        let key = event as usize;
-        let Some(ev) = st.events.get_mut(&key) else {
-            return CL_INVALID_EVENT;
-        };
-        if ev.ref_count <= 1 {
-            st.events.remove(&key);
-        } else {
-            ev.ref_count -= 1;
-        }
-        CL_SUCCESS
-    }
 }
 
 // ---------------------------------------------------------------------------
-// Exported OpenCL 1.2 Win64 Entry Points (27 functions)
+// Exported OpenCL 1.2 Win64 Entry Points (additional OpenCL 1.2 calls live in extended)
 // ---------------------------------------------------------------------------
 
 pub unsafe extern "win64" fn clGetPlatformIDs(
@@ -2625,7 +2578,7 @@ pub unsafe extern "win64" fn clFinish(command_queue: *mut c_void) -> i32 {
     if let Some(cl) = native::backend() {
         return (cl.finish)(command_queue);
     }
-    cpu_fallback::flush_or_finish(command_queue)
+    cpu_fallback::commands::finish(command_queue)
 }
 
 pub unsafe extern "win64" fn clWaitForEvents(
@@ -2699,6 +2652,77 @@ mod tests {
             "clFinish",
             "clWaitForEvents",
             "clReleaseEvent",
+            "clCompileProgram",
+            "clCreateFromGLBuffer",
+            "clCreateFromGLRenderbuffer",
+            "clCreateFromGLTexture",
+            "clCreateFromGLTexture2D",
+            "clCreateFromGLTexture3D",
+            "clCreateImage",
+            "clCreateImage2D",
+            "clCreateImage3D",
+            "clCreateKernelsInProgram",
+            "clCreateProgramWithBinary",
+            "clCreateProgramWithBuiltInKernels",
+            "clCreateSampler",
+            "clCreateSubBuffer",
+            "clCreateSubDevices",
+            "clCreateUserEvent",
+            "clEnqueueAcquireGLObjects",
+            "clEnqueueBarrier",
+            "clEnqueueBarrierWithWaitList",
+            "clEnqueueCopyBufferRect",
+            "clEnqueueCopyBufferToImage",
+            "clEnqueueCopyImage",
+            "clEnqueueCopyImageToBuffer",
+            "clEnqueueFillBuffer",
+            "clEnqueueFillImage",
+            "clEnqueueMapBuffer",
+            "clEnqueueMapImage",
+            "clEnqueueMarker",
+            "clEnqueueMarkerWithWaitList",
+            "clEnqueueMigrateMemObjects",
+            "clEnqueueNativeKernel",
+            "clEnqueueReadBufferRect",
+            "clEnqueueReadImage",
+            "clEnqueueReleaseGLObjects",
+            "clEnqueueTask",
+            "clEnqueueUnmapMemObject",
+            "clEnqueueWaitForEvents",
+            "clEnqueueWriteBufferRect",
+            "clEnqueueWriteImage",
+            "clGetCommandQueueInfo",
+            "clGetContextInfo",
+            "clGetEventInfo",
+            "clGetEventProfilingInfo",
+            "clGetExtensionFunctionAddress",
+            "clGetExtensionFunctionAddressForPlatform",
+            "clGetGLObjectInfo",
+            "clGetGLTextureInfo",
+            "clGetImageInfo",
+            "clGetKernelArgInfo",
+            "clGetKernelInfo",
+            "clGetKernelWorkGroupInfo",
+            "clGetMemObjectInfo",
+            "clGetProgramInfo",
+            "clGetSamplerInfo",
+            "clGetSupportedImageFormats",
+            "clLinkProgram",
+            "clReleaseDevice",
+            "clReleaseSampler",
+            "clRetainCommandQueue",
+            "clRetainDevice",
+            "clRetainEvent",
+            "clRetainKernel",
+            "clRetainMemObject",
+            "clRetainProgram",
+            "clRetainSampler",
+            "clSetCommandQueueProperty",
+            "clSetEventCallback",
+            "clSetMemObjectDestructorCallback",
+            "clSetUserEventStatus",
+            "clUnloadCompiler",
+            "clUnloadPlatformCompiler",
         ];
         for name in expected {
             assert!(

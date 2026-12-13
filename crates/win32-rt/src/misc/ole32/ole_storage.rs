@@ -6,7 +6,8 @@
 //! and Robert Shearman, 2011 Adam Martinson for CodeWeavers, 2017 Dmitry
 //! Timoshkov.
 
-use super::{com_stream_read, com_stream_write, CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree};
+use super::{com_stream_read, com_stream_write, CoTaskMemAlloc, CoTaskMemFree};
+use crate::misc::combase::activation::{self, Source};
 use crate::com::{com_call_slot, com_call_slot_raw, guid, ComPtr, Guid};
 use crate::kernel32::memory::inaccessible;
 use crate::kernel32::string::{mb_to_wide, wide_to_mb};
@@ -454,6 +455,7 @@ const ADVF_PRIMEFIRST: u32 = 2;
 const CLSCTX_INPROC_HANDLER: u32 = 2;
 
 pub(in crate::misc) unsafe fn activate(
+    source: Source,
     storage: *mut c_void,
     class: Guid,
     iid: *const u8,
@@ -461,7 +463,9 @@ pub(in crate::misc) unsafe fn activate(
     create: bool,
 ) -> Result<(ComPtr, HRESULT), HRESULT> {
     let mut instance = null_mut();
-    let mut hr = CoCreateInstance(
+    // Filter rejections must not fall through to the default handler.
+    let class = activation::resolve(source, class)?;
+    let mut hr = super::create_resolved(
         class.to_bytes().as_ptr(),
         null_mut(),
         super::CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER,
@@ -519,6 +523,16 @@ pub unsafe extern "win64" fn OleLoad(
     site: *mut c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    load_from(Source::Storage, storage, iid, site, out)
+}
+
+pub(in crate::misc) unsafe fn load_from(
+    source: Source,
+    storage: *mut c_void,
+    iid: *const u8,
+    site: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
     if !super::advisory::writable(out) {
         return E_POINTER;
     }
@@ -535,7 +549,7 @@ pub unsafe extern "win64" fn OleLoad(
     if hr < 0 {
         return hr;
     }
-    match activate(storage, class, iid.as_ptr(), site, false) {
+    match activate(source, storage, class, iid.as_ptr(), site, false) {
         Ok((instance, hr)) => {
             out.write_unaligned(instance.into_raw());
             hr
@@ -583,7 +597,7 @@ pub unsafe extern "win64" fn OleCreate(
     };
     let class = class.cast::<Guid>().read_unaligned();
     let iid = iid.cast::<[u8; 16]>().read_unaligned();
-    let (instance, mut hr) = match activate(storage, class, iid.as_ptr(), site, true) {
+    let (instance, mut hr) = match activate(Source::Unspecified, storage, class, iid.as_ptr(), site, true) {
         Ok(value) => value,
         Err(hr) => return hr,
     };

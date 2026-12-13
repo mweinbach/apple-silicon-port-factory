@@ -2233,7 +2233,7 @@ fn oid_table() -> &'static [OwnedOidEntry] {
         let aes192_extra = 192u32.to_le_bytes();
         let aes256_extra = 256u32.to_le_bytes();
 
-        vec![
+        let builtins = vec![
             // Hash algorithms (group 1)
             OwnedOidEntry::new("1.2.840.113549.2.2", "md2", CRYPT_HASH_ALG_OID_GROUP_ID, 0x8001, &[], "MD2", ""),
             OwnedOidEntry::new("1.2.840.113549.2.4", "md4", CRYPT_HASH_ALG_OID_GROUP_ID, 0x8002, &[], "MD4", ""),
@@ -2338,7 +2338,19 @@ fn oid_table() -> &'static [OwnedOidEntry] {
             OwnedOidEntry::new("2.5.29.32.0", "All issuance policies", CRYPT_POLICY_OID_GROUP_ID, 0, &[], "", ""),
             // KDF (group 10)
             OwnedOidEntry::new("1.2.840.113549.1.5.12", "PBKDF2", CRYPT_KDF_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, &[], "PBKDF2", ""),
-        ]
+        ];
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for record in super::oid::registry::info_snapshot() {
+            let entry = OwnedOidEntry::new(
+                &record.oid, &record.name, record.group, record.algid,
+                &record.extra, &record.cng, &record.extra_alg,
+            );
+            if record.before { before.push(entry); } else { after.push(entry); }
+        }
+        before.extend(builtins);
+        before.extend(after);
+        before
     })
 }
 

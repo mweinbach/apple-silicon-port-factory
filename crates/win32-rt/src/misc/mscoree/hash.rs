@@ -1,7 +1,8 @@
 //! StrongName.h hash helpers for ordinary blobs and local files. The exports
 //! are listed in Wine 12.0-rc2 mscoree.spec. Their signatures come from
 //! Microsoft Learn's unmanaged Strong Naming reference. Algorithm identifiers
-//! follow Wine include/wincrypt.h. Assembly metadata hashing is separate.
+//! follow Wine include/wincrypt.h. GetHashFromAssemblyFile hashes just the
+//! CLR metadata directory, as in coreclr src/strongname/api/strongname.cpp.
 
 use super::runtime::{file_error, ReadHandle};
 use crate::kernel32::{
@@ -27,7 +28,7 @@ pub(super) fn record_failure(hr: HRESULT) {
     LAST_FAILURE.with(|slot| slot.set(hr));
 }
 
-fn algorithm(id: u32) -> Hr<Digest> {
+pub(super) fn algorithm(id: u32) -> Hr<Digest> {
     match id {
         0 | CALG_SHA1 => Ok(Digest::Sha1),
         0x8001 => Ok(Digest::Md2),
@@ -191,7 +192,10 @@ pub unsafe extern "win64" fn GetHashFromHandle(
     }))
 }
 
-unsafe fn path_hash(name: usize, wide: bool, digest: Digest) -> Hr<Vec<u8>> {
+pub(super) unsafe fn local_path(name: usize, wide: bool) -> Hr<Vec<u16>> {
+    if name == 0 {
+        return Err(E_POINTER);
+    }
     let mut path: Vec<u16> = if wide {
         read_terminated_bytes::<2>(name, 32768)
             .map_err(file_error)?
@@ -222,10 +226,15 @@ unsafe fn path_hash(name: usize, wide: bool, digest: Digest) -> Hr<Vec<u8>> {
         return Err(E_INVALIDARG);
     }
     if path.len() >= 2 && path[..2].iter().all(|&c| matches!(c, 47 | 92)) {
-        log::warn!("GetHashFromFile does not support remote or device paths");
+        log::warn!("CLR local file APIs do not support remote or device paths");
         return Err(E_NOTIMPL);
     }
     path.push(0);
+    Ok(path)
+}
+
+unsafe fn path_hash(name: usize, wide: bool, digest: Digest) -> Hr<Vec<u8>> {
+    let path = local_path(name, wide)?;
     let file = ReadHandle::open(path.as_ptr()).map_err(file_error)?;
     hash_file(file.0, digest)
 }
@@ -251,6 +260,43 @@ pub unsafe extern "win64" fn GetHashFromFileW(
 ) -> HRESULT {
     result(hash(id, out, capacity, written, |digest| {
         path_hash(name as usize, true, digest)
+    }))
+}
+
+unsafe fn metadata_hash(name: *const u16, digest: Digest) -> Hr<Vec<u8>> {
+    let (bytes, _) = super::read_image(name)?;
+    let assembly =
+        crate::misc::clr::metadata::AssemblyImage::parse(&bytes).map_err(|_| E_INVALIDARG)?;
+    let root = assembly
+        .bytes_at_rva(
+            assembly.cor20.metadata_rva,
+            assembly.cor20.metadata_size as usize,
+        )
+        .ok_or(E_INVALIDARG)?;
+    Ok(digest.hash(root))
+}
+
+pub unsafe extern "win64" fn GetHashFromAssemblyFile(
+    name: *const u8,
+    id: *mut u32,
+    out: *mut u8,
+    capacity: u32,
+    written: *mut u32,
+) -> HRESULT {
+    result(hash(id, out, capacity, written, |digest| {
+        metadata_hash(local_path(name as usize, false)?.as_ptr(), digest)
+    }))
+}
+
+pub unsafe extern "win64" fn GetHashFromAssemblyFileW(
+    name: *const u16,
+    id: *mut u32,
+    out: *mut u8,
+    capacity: u32,
+    written: *mut u32,
+) -> HRESULT {
+    result(hash(id, out, capacity, written, |digest| {
+        metadata_hash(name, digest)
     }))
 }
 

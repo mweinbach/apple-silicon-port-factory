@@ -242,7 +242,7 @@ impl DcState {
             if closed {
                 path.close();
             }
-            if from_current {
+            if from_current || bezier {
                 path.cursor = path.records.last().unwrap().point;
                 self.current_pos = *figure.last().unwrap();
             }
@@ -353,10 +353,11 @@ impl DcState {
         start: POINT,
         end: POINT,
         clockwise: bool,
-        connect: bool,
-        close: bool,
+        kind: super::shapes::ArcKind,
     ) -> BOOL {
+        use super::shapes::ArcKind;
         use std::f64::consts::{FRAC_PI_2, TAU};
+        let connect = kind == ArcKind::ArcTo;
         let p = self.device_edge(POINT {
             x: rect.left,
             y: rect.top,
@@ -429,7 +430,10 @@ impl DcState {
         if connect {
             path.cursor = path.records.last().unwrap().point;
         }
-        if close {
+        if kind == ArcKind::Pie {
+            path.push(POINT { x: (l + rx) as i32, y: (t + ry) as i32 }, PT_LINETO);
+        }
+        if matches!(kind, ArcKind::Pie | ArcKind::Chord) {
             path.close();
         }
         TRUE
@@ -442,7 +446,8 @@ fn no_path<T>(fail: T) -> T {
 }
 
 pub unsafe extern "win64" fn BeginPath(hdc: usize) -> BOOL {
-    change_dc_attr(hdc, FALSE, |dc| {
+    change_device_attr(hdc, FALSE, |dc| {
+        if !dc.emf_attr(59, &[]) { return FALSE; }
         if !dc.recording() {
             dc.path = Some(PathData::new(dc.device_point(dc.current_pos)));
         }
@@ -450,25 +455,26 @@ pub unsafe extern "win64" fn BeginPath(hdc: usize) -> BOOL {
     })
 }
 pub unsafe extern "win64" fn EndPath(hdc: usize) -> BOOL {
-    change_dc_attr(hdc, FALSE, |dc| {
-        let Some(path) = dc.path.as_mut().filter(|p| p.open) else {
-            return no_path(FALSE);
-        };
+    change_device_attr(hdc, FALSE, |dc| {
+        if !dc.recording() { return no_path(FALSE); }
+        if !dc.emf_attr(60, &[]) { return FALSE; }
+        let Some(path) = dc.path.as_mut() else { return no_path(FALSE); };
         path.open = false;
         TRUE
     })
 }
 pub unsafe extern "win64" fn AbortPath(hdc: usize) -> BOOL {
-    change_dc_attr(hdc, FALSE, |dc| {
+    change_device_attr(hdc, FALSE, |dc| {
+        if !dc.emf_attr(68, &[]) { return FALSE; }
         dc.path = None;
         TRUE
     })
 }
 pub unsafe extern "win64" fn CloseFigure(hdc: usize) -> BOOL {
-    change_dc_attr(hdc, FALSE, |dc| {
-        let Some(path) = dc.path.as_mut().filter(|p| p.open) else {
-            return no_path(FALSE);
-        };
+    change_device_attr(hdc, FALSE, |dc| {
+        if !dc.recording() { return no_path(FALSE); }
+        if !dc.emf_attr(61, &[]) { return FALSE; }
+        let Some(path) = dc.path.as_mut() else { return no_path(FALSE); };
         path.close();
         TRUE
     })
@@ -504,13 +510,14 @@ pub unsafe extern "win64" fn GetPath(
     })
 }
 pub unsafe extern "win64" fn FlattenPath(hdc: usize) -> BOOL {
-    change_dc_attr(hdc, FALSE, |dc| {
+    change_device_attr(hdc, FALSE, |dc| {
         let Some(path) = dc.path.as_ref().filter(|p| !p.open) else {
             return no_path(FALSE);
         };
         let Some(flat) = path.flattened() else {
             return FALSE;
         };
+        if !dc.emf_attr(65, &[]) { return FALSE; }
         dc.path = Some(flat);
         TRUE
     })
@@ -534,7 +541,7 @@ pub unsafe extern "win64" fn SelectClipPath(hdc: usize, mode: i32) -> BOOL {
     if hrgn == 0 {
         return FALSE;
     }
-    let result = ExtSelectClipRgn(hdc, hrgn, mode);
+    let result = ext_select_clip_rgn(hdc, hrgn, mode, true);
     DeleteObject(hrgn);
     (result != RGN_ERROR) as BOOL
 }
@@ -570,6 +577,14 @@ unsafe fn render_path(
     paint::paint_figures(dc, bm, pen.as_ref(), &figures, |i| closed[i], fill)
 }
 
+fn bounds(points: impl IntoIterator<Item=POINT>) -> [i32; 4] {
+    let mut iter = points.into_iter();
+    let Some(p) = iter.next() else { return [0, 0, -1, -1]; };
+    iter.fold([p.x, p.y, p.x, p.y], |[l, t, r, b], p| {
+        [l.min(p.x), t.min(p.y), r.max(p.x), b.max(p.y)]
+    })
+}
+
 unsafe fn draw_path(hdc: usize, fill: bool, stroke: bool) -> BOOL {
     let mut m = objs().lock().unwrap();
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
@@ -579,7 +594,14 @@ unsafe fn draw_path(hdc: usize, fill: bool, stroke: bool) -> BOOL {
     let Some(path) = dc.path.as_ref().filter(|p| !p.open) else {
         return no_path(FALSE);
     };
-    if render_path(&m, dc, path, fill, stroke) == FALSE {
+    if let Some(rec) = &dc.meta {
+        let Some((contours, _)) = path.contours() else { return FALSE; };
+        let bounds = bounds(contours.into_iter().flatten());
+        let kind = if !stroke { 62 } else if fill { 63 } else { 64 };
+        if !rec.write(kind, &bounds.map(|n| n as u32), &[], bounds) {
+            return FALSE;
+        }
+    } else if render_path(&m, dc, path, fill, stroke) == FALSE {
         return FALSE;
     }
     if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
@@ -639,6 +661,30 @@ pub unsafe extern "win64" fn PolyDraw(
     let Some(last) = records.last().map(|r| r.point) else {
         return TRUE;
     };
+    if let Some(rec) = &dc.meta {
+        let bounds = if dc.recording() {
+            [0, 0, -1, -1]
+        } else {
+            let start = (records[0].kind != PT_MOVETO).then_some(dc.current_pos);
+            bounds(start.into_iter().chain(records.iter().map(|r| r.point)).map(|p| dc.device_point(p)))
+        };
+        let mut fields = Vec::new();
+        let mut kinds = Vec::new();
+        if fields.try_reserve_exact(5 + 2 * n).is_err() || kinds.try_reserve_exact(n).is_err() {
+            return FALSE;
+        }
+        fields.extend(bounds.map(|n| n as u32));
+        fields.push(count);
+        for r in &records {
+            fields.extend([r.point.x as u32, r.point.y as u32]);
+            kinds.push(r.kind);
+        }
+        if !rec.write(56, &fields, &kinds, bounds) { return FALSE; }
+        if !dc.recording() {
+            dc.current_pos = last;
+            return TRUE;
+        }
+    }
     for r in &mut records {
         r.point = dc.device_point(r.point);
     }

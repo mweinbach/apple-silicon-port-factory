@@ -275,13 +275,13 @@ fn extent_buffers<T>(
 // The width and displacement arrays supplied to an ANSI API count bytes.
 // The corresponding Unicode API counts UTF-16 code units. A supplementary
 // character contributes all its bytes at the end of its surrogate pair.
-struct AnsiBlock {
-    units: Vec<u16>,
-    spans: Vec<u8>,
+pub(super) struct AnsiBlock {
+    pub(super) units: Vec<u16>,
+    pub(super) spans: Vec<u8>,
 }
 
 impl AnsiBlock {
-    unsafe fn decode(cp: u32, bytes: &[u8], map_bytes: bool) -> Result<Self, u32> {
+    pub(super) unsafe fn decode(cp: u32, bytes: &[u8], map_bytes: bool) -> Result<Self, u32> {
         let units = font_extensions::decode_text(cp, bytes)?;
         let mut spans = Vec::new();
         if map_bytes && bytes.len() != units.len() {
@@ -735,7 +735,7 @@ pub unsafe extern "win64" fn ExtTextOutW(
     {
         return bad_parameter();
     }
-    let (dc, bm, font) = {
+    let (dc, bm, font, recorder) = {
         let m = objs().lock().unwrap();
         let Some(Obj::Dc(dc)) = m.get(&hdc) else {
             crate::teb::set_last_error(ERROR_INVALID_HANDLE);
@@ -755,8 +755,13 @@ pub unsafe extern "win64" fn ExtTextOutW(
             }
             _ => None,
         };
-        (dc.state.clone(), bm, resolve_font(&m, dc.font))
+        (dc.state.clone(), bm, resolve_font(&m, dc.font), dc.meta.clone())
     };
+    if recorder.is_some() && options & ETO_PDY != 0 && dx.is_null() {
+        return bad_parameter();
+    }
+    let requested = (options & (ETO_OPAQUE | ETO_CLIPPED) != 0 && !rect.is_null())
+        .then(|| rect.read_unaligned());
     let mut clip = GdiRect {
         left: 0,
         top: 0,
@@ -766,8 +771,8 @@ pub unsafe extern "win64" fn ExtTextOutW(
     if let Some(r) = dc.effective_clip() {
         clip = intersect(clip, r.extents);
     }
-    if options & (ETO_OPAQUE | ETO_CLIPPED) != 0 && !rect.is_null() {
-        let r = intersect(clip, device_rect(&dc, rect.read_unaligned()));
+    if let Some(requested) = requested {
+        let r = intersect(clip, device_rect(&dc, requested));
         if options & ETO_OPAQUE != 0 {
             if let Some(bm) = bm.as_ref() {
                 background(&dc, bm, r);
@@ -778,7 +783,9 @@ pub unsafe extern "win64" fn ExtTextOutW(
         }
     }
     if count == 0 {
-        return TRUE;
+        return recorder.as_ref().is_none_or(|rec| {
+            rec.text(&dc, POINT { x, y }, options, requested, &[], &[POINT::default()], 0, 0)
+        }) as BOOL;
     }
     let mut units: Vec<_> = (0..count as usize)
         .map(|i| text.add(i).read_unaligned())
@@ -845,6 +852,23 @@ pub unsafe extern "win64" fn ExtTextOutW(
         };
         measured.append(text.chars(), |_, x| positions.push(POINT { x, y: 0 }));
     }
+    // EMR_EXTTEXTOUTW stores logical advances. Path rotation and mirrored
+    // transforms below belong to the destination DC at replay time.
+    let logical = recorder.as_ref().map(|_| positions.clone());
+    let record = || {
+        let (Some(rec), Some(logical)) = (recorder.as_ref(), logical.as_ref()) else {
+            return true;
+        };
+        let height = font_height(&font);
+        let ascent = if dc.text_align & 24 == 24 {
+            let Some(ascent) = font_extensions::selected_ascent(&font) else { return false; };
+            ascent
+        } else {
+            0
+        };
+        let flags = if indexed { options | ETO_GLYPH_INDEX } else { options };
+        rec.text(&dc, POINT { x, y }, flags, requested, &units, logical, height, ascent)
+    };
     let mut normal = [0.0, 1.0];
     if dc.recording() && font.escapement % 3600 != 0 {
         let angle = (font.escapement % 3600) as f64 / 10.0;
@@ -910,7 +934,7 @@ pub unsafe extern "win64" fn ExtTextOutW(
             }
         };
         return change_dc_attr(hdc, FALSE, |d| {
-            if d.append_device_path(&points, &types) == FALSE {
+            if !record() || d.append_device_path(&points, &types) == FALSE {
                 return FALSE;
             }
             if let Some(p) = next {
@@ -919,6 +943,9 @@ pub unsafe extern "win64" fn ExtTextOutW(
             }
             TRUE
         });
+    }
+    if !record() {
+        return FALSE;
     }
     if let Some(p) = next {
         change_dc_attr(hdc, (), |d| d.current_pos = p);

@@ -1025,10 +1025,13 @@ fn app_view_factory() -> *mut c_void {
 // 5. CoreApplication (ICoreApplication)
 // ============================================================================
 
+pub(super) mod unhandled;
+
 #[repr(C)]
 struct CoreAppFactoryObj {
     vtbl_fac: *const usize,
     vtbl_app: *const usize,
+    vtbl_errors: *const usize,
     refcount: AtomicU32,
     events: EventRegistry,
 }
@@ -1055,6 +1058,8 @@ impl CoreAppFactoryObj {
             || iid == IID_IActivationFactory
         {
             std::ptr::addr_of_mut!((*this).vtbl_fac) as *mut c_void
+        } else if iid == unhandled::IID_EVENTS {
+            std::ptr::addr_of_mut!((*this).vtbl_errors) as *mut c_void
         } else if iid == IID_ICoreApplication {
             std::ptr::addr_of_mut!((*this).vtbl_app) as *mut c_void
         } else {
@@ -1105,7 +1110,7 @@ unsafe extern "win64" fn ca_iids(
     count: *mut u32,
     iids: *mut *mut Guid,
 ) -> HRESULT {
-    write_iids(count, iids, &[IID_IActivationFactory, IID_ICoreApplication])
+    write_iids(count, iids, &[IID_IActivationFactory, IID_ICoreApplication, unhandled::IID_EVENTS])
 }
 unsafe extern "win64" fn ca_name(_this: *mut c_void, out: *mut usize) -> HRESULT {
     write_hstring(out, RC_CORE_APPLICATION)
@@ -1168,6 +1173,7 @@ fn core_application_factory() -> *mut c_void {
         Box::into_raw(Box::new(CoreAppFactoryObj {
             vtbl_fac: vf,
             vtbl_app: va,
+            vtbl_errors: unhandled::vtable(),
             refcount: AtomicU32::new(1),
             events: EventRegistry::new(),
         })) as usize

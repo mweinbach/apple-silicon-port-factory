@@ -470,8 +470,25 @@ static CHKSTK_DIRS: std::sync::RwLock<Vec<(usize, usize, u64)>> = std::sync::RwL
 static CHKSTK_VAS: [std::sync::atomic::AtomicU64; MAX_CHKSTK_VAS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; MAX_CHKSTK_VAS];
 static CHKSTK_NVAS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static CHKSTK_LO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-static CHKSTK_SPAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// A single span over host code, mapped PE thunks and scanned DLLs would
+// include most guest code. Use one byte load to reject unrelated targets
+// before either exact check. Old bits and hash collisions are harmless.
+const CHKSTK_IMAGE: u8 = 1;
+const CHKSTK_BUILTIN: u8 = 2;
+static CHKSTK_HINTS: [std::sync::atomic::AtomicU8; 4096] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; 4096];
+
+#[inline(always)]
+fn chkstk_hint(va: u64) -> &'static std::sync::atomic::AtomicU8 {
+    // Use 16-byte buckets like the dispatch memo. Individual entries
+    // need no alignment and always compare the complete address.
+    &CHKSTK_HINTS[((va >> 4) as usize) & (CHKSTK_HINTS.len() - 1)]
+}
+
+pub(crate) fn note_builtin_chkstk(va: u64) {
+    chkstk_hint(va).fetch_or(CHKSTK_BUILTIN, std::sync::atomic::Ordering::Release);
+}
 
 /// Executable sections `[start, end)` of the PE image mapped at `[base, base + size)`.
 unsafe fn pe_exec_sections(base: usize, size: usize) -> Vec<(usize, usize)> {
@@ -597,38 +614,50 @@ pub(crate) fn register_chkstk_vas(base: usize, size: usize, vas: &[u64]) {
             v.push((base, size, va));
         }
         let n = v.len().min(MAX_CHKSTK_VAS);
-        let (mut lo, mut hi) = (u64::MAX, 0u64);
         for (i, &(_, _, va)) in v.iter().take(n).enumerate() {
+            chkstk_hint(va).fetch_or(CHKSTK_IMAGE, Ordering::Release);
             CHKSTK_VAS[i].store(va, Ordering::Relaxed);
-            lo = lo.min(va);
-            hi = hi.max(va);
         }
         CHKSTK_NVAS.store(n, Ordering::Release);
-        if n == 0 {
-            CHKSTK_SPAN.store(0, Ordering::Release);
-            CHKSTK_LO.store(u64::MAX, Ordering::Release);
-        } else {
-            CHKSTK_LO.store(lo, Ordering::Release);
-            CHKSTK_SPAN.store(hi - lo + 1, Ordering::Release);
-        }
     }
     crate::exe::invalidate_dispatch();
 }
 
-/// `va` is a byte-pattern-detected MSVC x64 `__chkstk` helper inside a mapped PE DLL.
+pub(crate) enum Chkstk {
+    Image,
+    Builtin,
+}
+
+#[inline(always)]
+pub(crate) fn chkstk_kind(va: u64) -> Option<Chkstk> {
+    // Registrations set these monotonic hints before publishing a new
+    // dispatch generation. The exact checks acquire the current targets.
+    let hint = chkstk_hint(va).load(std::sync::atomic::Ordering::Relaxed);
+    if hint == 0 {
+        return None;
+    }
+    chkstk_kind_slow(va, hint)
+}
+
+#[inline(never)]
+fn chkstk_kind_slow(va: u64, hint: u8) -> Option<Chkstk> {
+    use std::sync::atomic::Ordering;
+    if hint & CHKSTK_BUILTIN != 0 && crate::exe::is_mapped_chkstk(va) {
+        return Some(Chkstk::Builtin);
+    }
+    if hint & CHKSTK_IMAGE != 0 {
+        let n = CHKSTK_NVAS.load(Ordering::Acquire).min(MAX_CHKSTK_VAS);
+        if (0..n).any(|i| CHKSTK_VAS[i].load(Ordering::Relaxed) == va) {
+            return Some(Chkstk::Image);
+        }
+    }
+    None
+}
+
+/// A byte-detected DLL helper or a registered builtin `__chkstk` entry.
 #[inline]
 pub fn is_dll_chkstk(va: u64) -> bool {
-    use std::sync::atomic::Ordering;
-    let span = CHKSTK_SPAN.load(Ordering::Acquire);
-    if span == 0 {
-        return false;
-    }
-    let lo = CHKSTK_LO.load(Ordering::Acquire);
-    if va.wrapping_sub(lo) >= span {
-        return false;
-    }
-    let n = CHKSTK_NVAS.load(Ordering::Acquire).min(MAX_CHKSTK_VAS);
-    (0..n).any(|i| CHKSTK_VAS[i].load(Ordering::Relaxed) == va)
+    chkstk_kind(va).is_some()
 }
 
 /// Standalone `lea rax, [rsp]; ret` helper (`48 8D 04 24 C3`, e.g. V8 `GetCurrentStackPosition`)

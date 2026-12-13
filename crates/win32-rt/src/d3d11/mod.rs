@@ -29,18 +29,88 @@ use types::*;
 // Wine 12.0-rc2 dlls/d3d11/d3d11.spec forwards these adapter calls to
 // GDI32. Sharing the targets keeps handles valid across both DLLs.
 pub use crate::misc::gdi32::{
-    D3DKMTCheckVidPnExclusiveOwnership, D3DKMTCloseAdapter,
-    D3DKMTOpenAdapterFromGdiDisplayName, D3DKMTQueryAdapterInfo,
+    D3DKMTCheckVidPnExclusiveOwnership,
+    D3DKMTCloseAdapter,
+    D3DKMTCreateAllocation,
+    D3DKMTCreateDevice,
+    D3DKMTCreateSynchronizationObject,
+    D3DKMTDestroyAllocation,
+    D3DKMTDestroyDevice,
+    D3DKMTDestroySynchronizationObject,
+    D3DKMTEscape,
+    D3DKMTOpenAdapterFromGdiDisplayName,
+    D3DKMTOpenAdapterFromHdc,
+    D3DKMTOpenResource,
+    D3DKMTQueryAdapterInfo,
+    D3DKMTQueryResourceInfo,
+    D3DKMTSetVidPnSourceOwner,
+};
+pub use crate::misc::win32u::{
+    NtGdiDdDDICreateContext as D3DKMTCreateContext,
+    NtGdiDdDDIDestroyContext as D3DKMTDestroyContext,
+    NtGdiDdDDIGetContextSchedulingPriority as D3DKMTGetContextSchedulingPriority,
+    NtGdiDdDDIGetDeviceState as D3DKMTGetDeviceState,
+    NtGdiDdDDIGetRuntimeData as D3DKMTGetRuntimeData,
+    NtGdiDdDDILock as D3DKMTLock,
+    NtGdiDdDDIQueryAllocationResidency as D3DKMTQueryAllocationResidency,
+    NtGdiDdDDIRender as D3DKMTRender,
+    NtGdiDdDDISetAllocationPriority as D3DKMTSetAllocationPriority,
+    NtGdiDdDDISetContextSchedulingPriority as D3DKMTSetContextSchedulingPriority,
+    NtGdiDdDDISignalSynchronizationObject as D3DKMTSignalSynchronizationObject,
+    NtGdiDdDDIGetDisplayModeList as D3DKMTGetDisplayModeList,
+    NtGdiDdDDIGetMultisampleMethodList as D3DKMTGetMultisampleMethodList,
+    NtGdiDdDDIGetSharedPrimaryHandle as D3DKMTGetSharedPrimaryHandle,
+    NtGdiDdDDIPresent as D3DKMTPresent,
+    NtGdiDdDDISetDisplayMode as D3DKMTSetDisplayMode,
+    NtGdiDdDDISetGammaRamp as D3DKMTSetGammaRamp,
+    NtGdiDdDDIUnlock as D3DKMTUnlock,
+    NtGdiDdDDIWaitForSynchronizationObject as D3DKMTWaitForSynchronizationObject,
+    NtGdiDdDDIWaitForVerticalBlankEvent as D3DKMTWaitForVerticalBlankEvent,
 };
 
+pub use crate::dxgi::layers::{D3D11CoreCreateDevice, D3D11CoreRegisterLayers};
+
 pub static EXPORTS: &[crate::Export] = exports![
+    D3D11CoreCreateDevice,
+    D3D11CoreRegisterLayers,
     D3D11CreateDevice,
     D3D11CreateDeviceAndSwapChain,
     D3D11On12CreateDevice,
     D3DKMTCheckVidPnExclusiveOwnership,
     D3DKMTCloseAdapter,
+    D3DKMTCreateAllocation,
+    D3DKMTCreateContext,
+    D3DKMTCreateDevice,
+    D3DKMTCreateSynchronizationObject,
+    D3DKMTDestroyAllocation,
+    D3DKMTDestroyContext,
+    D3DKMTDestroyDevice,
+    D3DKMTDestroySynchronizationObject,
+    D3DKMTEscape,
+    D3DKMTGetContextSchedulingPriority,
+    D3DKMTGetDeviceState,
+    D3DKMTGetRuntimeData,
+    D3DKMTLock,
     D3DKMTOpenAdapterFromGdiDisplayName,
+    D3DKMTOpenAdapterFromHdc,
+    D3DKMTOpenResource,
     D3DKMTQueryAdapterInfo,
+    D3DKMTQueryAllocationResidency,
+    D3DKMTQueryResourceInfo,
+    D3DKMTRender,
+    D3DKMTSetAllocationPriority,
+    D3DKMTSetContextSchedulingPriority,
+    D3DKMTSetVidPnSourceOwner,
+    D3DKMTSignalSynchronizationObject,
+    D3DKMTGetDisplayModeList,
+    D3DKMTGetMultisampleMethodList,
+    D3DKMTGetSharedPrimaryHandle,
+    D3DKMTPresent,
+    D3DKMTSetDisplayMode,
+    D3DKMTSetGammaRamp,
+    D3DKMTUnlock,
+    D3DKMTWaitForSynchronizationObject,
+    D3DKMTWaitForVerticalBlankEvent,
     CreateDirect3D11DeviceFromDXGIDevice
 ];
 
@@ -54,7 +124,7 @@ unsafe fn null_out(p: *mut *mut c_void) {
     }
 }
 
-fn is_supported_feature_level(fl: u32) -> bool {
+pub(crate) fn is_supported_feature_level(fl: u32) -> bool {
     matches!(
         fl,
         D3D_FEATURE_LEVEL_11_1

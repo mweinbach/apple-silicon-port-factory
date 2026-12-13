@@ -27,6 +27,8 @@
 //!   revisit with `displaySyncEnabled = NO` once presentation is solid.
 
 pub mod adapter;
+pub(crate) mod layers;
+pub use layers::{DXGID3D10CreateDevice, DXGID3D10RegisterLayers};
 pub mod swapchain;
 
 use crate::d3d12::com::*;
@@ -43,7 +45,7 @@ pub const DXGI_MWA_VALID: u32 =
     DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_PRINT_SCREEN;
 
 pub static EXPORTS: &[crate::Export] =
-    exports![CreateDXGIFactory, CreateDXGIFactory1, CreateDXGIFactory2, DXGIGetDebugInterface1, DXGIDeclareAdapterRemovalSupport];
+    exports![CreateDXGIFactory, CreateDXGIFactory1, CreateDXGIFactory2, DXGIGetDebugInterface1, DXGIDeclareAdapterRemovalSupport, DXGID3D10CreateDevice, DXGID3D10RegisterLayers];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 pub const IID_IDXGIObject: Guid = guid("aec22fb8-76f3-4639-9be0-28eb43a67a2e");
@@ -143,7 +145,7 @@ pub unsafe extern "win64" fn DXGIGetDebugInterface1(
 }
 
 pub unsafe extern "win64" fn DXGIDeclareAdapterRemovalSupport() -> HRESULT {
-    S_OK
+    crate::misc::win32u::kmt::declare_removal_support()
 }
 
 // ---------------------------------------------------------------------------

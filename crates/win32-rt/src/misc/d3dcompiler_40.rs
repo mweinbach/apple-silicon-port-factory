@@ -1,0 +1,28 @@
+//! Wine 12.0-rc2 dlls/d3dcompiler_40/d3dcompiler_40.spec (LGPL-2.1-or-later).
+//! Enumerate this SDK explicitly so later compilers cannot add names to it.
+
+pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[];
+
+// @exports D3DReturnFailure1 DebugSetMute
+pub use super::d3dcompiler_47::{D3DReturnFailure1, DebugSetMute};
+
+// @exports D3DDisassemble10Effect
+pub use super::d3d10::D3D10DisassembleEffect as D3DDisassemble10Effect;
+
+// @exports D3DCompile D3DDisassemble D3DGetDebugInfo D3DGetInputAndOutputSignatureBlob
+// @exports D3DGetInputSignatureBlob D3DGetOutputSignatureBlob D3DPreprocess
+// @exports D3DStripShader
+pub use super::d3dcompiler_47::{
+    D3DCompile, D3DDisassemble, D3DGetDebugInfo, D3DGetInputAndOutputSignatureBlob,
+    D3DGetInputSignatureBlob, D3DGetOutputSignatureBlob, D3DPreprocess, D3DStripShader,
+};
+
+pub unsafe extern "win64" fn D3DReflect(
+    data: *const std::ffi::c_void,
+    size: usize,
+    iid: *const u8,
+    out: *mut *mut std::ffi::c_void,
+) -> crate::types::HRESULT {
+    super::d3dcompiler_47::legacy_reflect(40, data, size, iid, out)
+}

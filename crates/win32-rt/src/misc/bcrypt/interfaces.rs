@@ -70,7 +70,20 @@ impl<const CLASS: u32, const N: usize> Interface<CLASS, N> {
         }
         match configuration::identifier(provider) {
             Ok(name) if name.eq_ignore_ascii_case(MS_PRIMITIVE_PROVIDER) => (),
-            Ok(_) => return STATUS_NOT_FOUND,
+            Ok(name) => {
+                let Some(reg) = configuration::registration::find(&name) else { return STATUS_NOT_FOUND };
+                let function = if CLASS == BCRYPT_RNG_INTERFACE {
+                    String::from("RNG")
+                } else {
+                    match configuration::identifier(algorithm) {
+                        Ok(function) => function,
+                        Err(status) => return status,
+                    }
+                };
+                if !reg.supports(&function) {
+                    return STATUS_NOT_FOUND;
+                }
+            }
             Err(status) => return status,
         }
         if CLASS != BCRYPT_RNG_INTERFACE {

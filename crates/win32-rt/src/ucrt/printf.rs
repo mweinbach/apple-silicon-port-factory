@@ -1278,6 +1278,21 @@ pub unsafe extern "win64" fn __stdio_common_vsprintf(
     }, |c| c as u8)
 }
 
+// The positional family validates the entire argument map before fetching
+// the first Win64 slot. Keep the UCRT option bits for sizing and clipping.
+pub unsafe extern "win64" fn __stdio_common_vsprintf_p(
+    opts: u64,
+    buf: *mut u8,
+    count: usize,
+    fmt: *const u8,
+    loc: *mut c_void,
+    va: *const u8,
+) -> i32 {
+    buffer_output(opts, buf, count, |limit| {
+        format_ucrt(Fmt::Narrow(fmt), opts, loc, va, true, limit)
+    }, |c| c as u8)
+}
+
 pub unsafe extern "win64" fn __stdio_common_vswprintf_p(
     opts: u64,
     buf: *mut u16,
@@ -2048,6 +2063,44 @@ mod tests {
         let z = std::ffi::CString::new(fmt).unwrap();
         let mut a = VaList::new(args.as_ptr() as *const u8);
         String::from_utf8(units_to_bytes(&format(Fmt::Narrow(z.as_ptr() as *const u8), false, 0, &mut a).unwrap())).unwrap()
+    }
+
+    #[test]
+    fn positional_narrow_counts_and_checks_slots_before_writing() {
+        unsafe {
+            let _restore = RestorePrintState::enter();
+            let old = errno::get();
+            let fmt = b"%2$*3$s %2$.*1$s\0".as_ptr();
+            let mut data = [0u8; 25];
+            let p = data.as_mut_ptr().add(1).cast::<u64>();
+            p.write_unaligned(2);
+            p.add(1).write_unaligned(b"test\0".as_ptr() as u64);
+            p.add(2).write_unaligned(6);
+            let mut buf = [0xcc; 12];
+            let dst = buf.as_mut_ptr().add(1);
+            let loc = std::ptr::null_mut();
+            let va = p.cast();
+            let call = __stdio_common_vsprintf_p;
+            assert_eq!(crate::lookup("ucrtbase.dll", "_o___stdio_common_vsprintf_p"), Some(call as *const ()));
+            assert_eq!(call(0, std::ptr::null_mut(), 0, fmt, loc, va), 9);
+            assert_eq!(call(0, dst, 10, fmt, loc, va), 9);
+            assert_eq!(&buf[1..11], b"  test te\0");
+            assert_eq!((buf[0], buf[11]), (0xcc, 0xcc));
+            assert_eq!(call(STANDARD_SNPRINTF_BEHAVIOR, dst, 4, fmt, loc, va), 9);
+            assert_eq!(&buf[1..5], b"  t\0");
+            assert_eq!(call(LEGACY_VSPRINTF_NULL_TERMINATION, dst, 4, fmt, loc, va), -1);
+            assert_eq!(&buf[1..5], b"  te");
+            buf.fill(0xcc);
+            // A missing index, mixed addressing or mismatched reuse must
+            // fail before dereferencing the intentionally invalid pointer.
+            for bad in [b"%2$s\0".as_slice(), b"%d %2$s\0", b"%1$s %1$d\0"] {
+                errno::set(0);
+                assert_eq!(call(0, dst, 10, bad.as_ptr(), loc, 1 as *const u8), -1);
+                assert_eq!(errno::get(), errno::EINVAL);
+                assert_eq!(buf, [0xcc; 12]);
+            }
+            errno::set(old);
+        }
     }
 
     #[test]

@@ -96,13 +96,17 @@ static int check_text(ID3DBlob *blob, const char *first, const char *second, con
     return 0;
 }
 
-static int exercise(HMODULE dll) {
+static int exercise(HMODULE dll, unsigned version) {
     static const char *const absent[] = {
         "D3DCompile", "D3DCompile2", "D3DCompileFromFile", "D3DDisassemble", "D3DGetDebugInfo",
         "D3DPreprocess", "D3DReflect", "D3DReflectLibrary", "D3DCreateBlob", "D3DGetBlobPart",
         "D3DSetBlobPart", "D3DStripShader", "D3DReadFileToBlob", "D3DWriteBlobToFile", "D3DAssemble",
-        "D3DDisassembleEffect", "D3DDisassemble10Effect", "D3DReturnFailure1", "DebugSetMute"
+        "D3DDisassemble10Effect", "D3DReturnFailure2"
     };
+    FARPROC effect = GetProcAddress(dll, "D3DDisassembleEffect");
+    FARPROC mute = GetProcAddress(dll, "DebugSetMute");
+    CHECK(effect && mute && effect != mute);
+    CHECK(!!GetProcAddress(dll, "D3DReturnFailure1") == (version >= 38));
     for (size_t i = 0; i < N(absent); ++i) {
         SetLastError(0);
         CHECK(!GetProcAddress(dll, absent[i]) && GetLastError() == ERROR_PROC_NOT_FOUND);
@@ -160,7 +164,7 @@ int main(void) {
         modules[i] = LoadLibraryA(name);
         CHECK(modules[i]);
         for (unsigned j = 0; j < i; ++j) CHECK(modules[i] != modules[j]);
-        if (exercise(modules[i])) { fprintf(stderr, "Failed in %s\n", name); return 1; }
+        if (exercise(modules[i], 33 + i)) { fprintf(stderr, "Failed in %s\n", name); return 1; }
     }
     for (unsigned i = 0; i < N(modules); ++i) CHECK(FreeLibrary(modules[i]));
     puts("PASS d3dcompiler_legacy");

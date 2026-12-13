@@ -24,6 +24,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 // Wine 12.0-rc2 window operations are implemented in the individual modules
 // below. The user32 export scanner reads the immediate directory only.
+mod dpi_changes;
+mod reparent;
+// @exports CloseWindow
+pub use reparent::CloseWindow;
+pub(crate) use reparent::set_parent;
 mod animation;
 // @exports AnimateWindow DrawAnimatedRects
 pub use animation::{AnimateWindow, DrawAnimatedRects};
@@ -237,6 +242,14 @@ pub struct WinData {
     /// Set by `SetWindowLong(GWL_STYLE / GWL_EXSTYLE)` so the next `SetWindowPos` /
     /// `MoveWindow` flushes style mask changes to AppKit even without `SWP_FRAMECHANGED`.
     pub style_dirty: bool,
+    pub(super) child_dpi_message: bool,
+    /// NtUserSetWindowFNID records the builtin behind a derived class.
+    /// Ordinary GetClassName still reports the class used at creation.
+    pub(crate) builtin_class: Option<&'static str>,
+    /// Window-local registration is independent of the thread's capability count.
+    pub(crate) touchpad_capable: bool,
+    /// Only the already foreground-eligible owning process is supported.
+    pub(crate) foreground_self: bool,
 }
 
 pub struct Window {
@@ -276,6 +289,21 @@ fn table() -> &'static RwLock<Table> {
 }
 
 static NEXT_HWND: AtomicUsize = AtomicUsize::new(0x0001_0040);
+
+pub(super) fn full_window_handle(hwnd: usize) -> usize {
+    let low = hwnd & 0xffff;
+    if hwnd > u16::MAX as usize && hwnd != (low as i16 as isize) as usize {
+        return hwnd;
+    }
+    if matches!(low, 0 | 0xffff | 0xfffe | 0xfffd) { return hwnd; }
+    if low == DESKTOP_HWND & 0xffff { return DESKTOP_HWND; }
+    let t = table().read().unwrap();
+    let mut candidates = t.map.keys().copied().filter(|&h| h & 0xffff == low);
+    match (candidates.next(), candidates.next()) {
+        (Some(h), None) => h,
+        _ => hwnd,
+    }
+}
 
 pub fn get(hwnd: usize) -> Option<Arc<Window>> {
     table().read().unwrap().map.get(&hwnd).cloned()
@@ -374,7 +402,7 @@ pub fn is_child_of(h: usize, parent: usize) -> bool {
     for _ in 0..64 {
         let Some(w) = get(cur) else { return false };
         let d = w.data();
-        if d.style & ws::CHILD == 0 {
+        if d.style & ws::CHILD == 0 || d.parent == 0 {
             return false;
         }
         if d.parent == parent {
@@ -385,8 +413,12 @@ pub fn is_child_of(h: usize, parent: usize) -> bool {
     false
 }
 
+fn layout_child(d: &WinData) -> bool {
+    d.parent != 0 && d.parent != DESKTOP_HWND
+}
+
 fn is_top_level(d: &WinData) -> bool {
-    d.style & ws::CHILD == 0 && !d.message_only
+    !layout_child(d) && !d.message_only
 }
 
 pub(crate) fn message_only_windows() -> Vec<usize> {
@@ -667,7 +699,10 @@ unsafe fn handle_native_event(hwnd: usize, ev: NativeEvent) {
             let initial_suggested = window_from_client_for_scale(&client, style, exstyle, s);
             let mut suggested = initial_suggested;
             let wp = ((new_dpi & 0xFFFF) | ((new_dpi & 0xFFFF) << 16)) as WPARAM;
-            send_message(hwnd, wm::DPICHANGED, wp, &mut suggested as *mut RECT as LPARAM);
+            dpi_changes::notify(&w, wp, &mut suggested);
+            if !exists(hwnd) {
+                return;
+            }
             let cur = w.data().rect;
             if cur != suggested {
                 let sync_native = suggested != initial_suggested;
@@ -814,7 +849,7 @@ fn snap_borderless_fullscreen_rect(rect: RECT, style: u32) -> RECT {
     }
     let w = rect.width();
     let h = rect.height();
-    let ms = crate::macos::display::monitors();
+    let ms = crate::user32::monitor::guest_monitors(false);
     let mon = ms
         .iter()
         .filter(|m| m.rect.intersect(&rect).is_some())
@@ -990,6 +1025,10 @@ pub unsafe fn create_window(mut a: CreateArgs) -> usize {
             paint: paint::PaintState::default(),
             nc_activated: false,
             style_dirty: false,
+            child_dpi_message: false,
+            builtin_class: None,
+            touchpad_capable: false,
+            foreground_self: false,
         }),
     });
     {
@@ -1068,28 +1107,8 @@ pub unsafe fn create_window(mut a: CreateArgs) -> usize {
                 crate::macos::set_window_logical_client(hwnd, d.client);
             }
         }
-    } else if let Some(kind) = super::controls::control_kind_for_class(&cls.name) {
-        if let Some((root_hwnd, root_rect)) = root_top_level_and_rect(hwnd) {
-            if get(root_hwnd).is_some_and(|rw| rw.data().native) {
-                let desc = {
-                    let d = win.data();
-                    crate::macos::NativeControlDesc {
-                        kind,
-                        rect: root_rect,
-                        style: d.style,
-                        exstyle: d.exstyle,
-                        text: String::from_utf16_lossy(&d.text),
-                        enabled: d.enabled,
-                        visible: false,
-                    }
-                };
-                let mut desc = desc;
-                desc.enabled = effective_child_enabled(hwnd);
-                desc.visible = effective_child_visible(hwnd);
-                crate::macos::control_create(hwnd, root_hwnd, desc);
-                win.data().native_control = true;
-            }
-        }
+    } else {
+        create_native_control(&win);
     }
 
     if !message_only && style & ws::CHILD == 0 {
@@ -1249,6 +1268,33 @@ pub(crate) fn root_top_level_and_rect(hwnd: usize) -> Option<(usize, RECT)> {
     None
 }
 
+fn create_native_control(win: &Arc<Window>) {
+    let hwnd = win.hwnd;
+    if let Some(kind) = super::controls::control_kind_for_class(&win.class.name) {
+        if let Some((root_hwnd, root_rect)) = root_top_level_and_rect(hwnd) {
+            if get(root_hwnd).is_some_and(|rw| rw.data().native) {
+                let desc = {
+                    let d = win.data();
+                    crate::macos::NativeControlDesc {
+                        kind,
+                        rect: root_rect,
+                        style: d.style,
+                        exstyle: d.exstyle,
+                        text: String::from_utf16_lossy(&d.text),
+                        enabled: d.enabled,
+                        visible: false,
+                    }
+                };
+                let mut desc = desc;
+                desc.enabled = effective_child_enabled(hwnd);
+                desc.visible = effective_child_visible(hwnd);
+                crate::macos::control_create(hwnd, root_hwnd, desc);
+                win.data().native_control = true;
+            }
+        }
+    }
+}
+
 fn free_window(hwnd: usize) {
     let w = {
         let mut t = table().write().unwrap();
@@ -1290,6 +1336,7 @@ fn free_window(hwnd: usize) {
     crate::misc::winmm::forget_joy_capture_window(hwnd);
     super::dialog::forget_dialog(hwnd);
     super::controls::forget_control(hwnd);
+    super::defproc::switcher::destroyed(hwnd);
     forget_window_props(hwnd);
 }
 
@@ -1382,6 +1429,12 @@ pub unsafe extern "win64" fn CreateWindowExW(
     inst: HINSTANCE,
     param: LPVOID,
 ) -> HWND {
+    if let Some(result) = super::controls::wow::create_hook(&mut CREATESTRUCT {
+        create_params: param as usize, instance: inst as usize, menu, parent: parent as usize,
+        cy: h, cx: w, y, x, style: style as i32, name: name as usize, class: class as usize, exstyle,
+    }, class, TRUE) {
+        return result;
+    }
     create_window_w(exstyle, class, name, style, x, y, w, h, parent, menu, inst, param)
 }
 
@@ -1409,6 +1462,12 @@ pub unsafe extern "win64" fn CreateWindowExA(
         cls_w = crate::strings::to_wide_z(&s);
         cls_w.as_ptr()
     };
+    if let Some(result) = super::controls::wow::create_hook(&mut CREATESTRUCT {
+        create_params: param as usize, instance: inst as usize, menu, parent: parent as usize,
+        cy: h, cx: w, y, x, style: style as i32, name: name as usize, class: class as usize, exstyle,
+    }, cls_ptr, FALSE) {
+        return result;
+    }
     let mut name_w;
     let name_ptr = if is_int_resource(name.cast()) {
         name.cast()
@@ -1450,7 +1509,7 @@ pub unsafe extern "win64" fn DestroyWindow(hwnd: HWND) -> BOOL {
             .values()
             .filter(|c| {
                 let d = c.data();
-                (d.style & ws::CHILD != 0 && d.parent == hwnd) || (d.style & ws::CHILD == 0 && d.owner == hwnd)
+                d.parent == hwnd || (is_top_level(&d) && d.owner == hwnd)
             })
             .map(|c| c.hwnd)
             .collect()
@@ -1646,7 +1705,8 @@ unsafe fn set_window_pos_core(
         if wp.insert_after == HWND_TOPMOST && normalize_top_level_style(style, ws::EX_TOPMOST).1 == 0 {
             wp.insert_after = HWND_TOP;
         }
-        reorder(&mut table().write().unwrap(), hwnd, wp.insert_after, style & ws::CHILD != 0);
+        let child = layout_child(&w.data());
+        reorder(&mut table().write().unwrap(), hwnd, wp.insert_after, child);
     }
     if native {
         crate::macos::set_window_logical_client(hwnd, new_client);
@@ -2285,7 +2345,7 @@ fn screen_rects(hwnd: usize) -> Option<ScreenRects> {
     let (mut rects, mut parent) = {
         let d = w.data();
         (ScreenRects { outer: d.rect, client: d.client, style: d.style, exstyle: d.exstyle },
-         if d.style & ws::CHILD != 0 { d.parent } else { 0 })
+         d.parent)
     };
     let mut child = rects.outer;
     for _ in 0..64 {
@@ -2298,7 +2358,7 @@ fn screen_rects(hwnd: usize) -> Option<ScreenRects> {
         rects.outer = translate_rect(rects.outer, x, d.client.top)?;
         rects.client = translate_rect(rects.client, x, d.client.top)?;
         child = d.rect;
-        parent = if d.style & ws::CHILD != 0 { d.parent } else { 0 };
+        parent = d.parent;
     }
     None
 }
@@ -2333,7 +2393,16 @@ pub fn window_rect_screen(hwnd: usize) -> Option<RECT> {
     Some(screen_rects(hwnd)?.outer)
 }
 
+pub(super) fn desktop_handle_allowed(hwnd: usize) -> bool {
+    if hwnd != DESKTOP_HWND || crate::kernel32::process::job_allows_session_handle(hwnd) {
+        return true;
+    }
+    set_error(err::ERROR_ACCESS_DENIED);
+    false
+}
+
 pub unsafe extern "win64" fn GetWindowRect(hwnd: HWND, out: *mut RECT) -> BOOL {
+    if !desktop_handle_allowed(hwnd as usize) { return FALSE; }
     if out.is_null() {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
@@ -2354,6 +2423,7 @@ pub unsafe extern "win64" fn GetWindowRect(hwnd: HWND, out: *mut RECT) -> BOOL {
 }
 
 pub unsafe extern "win64" fn GetClientRect(hwnd: HWND, out: *mut RECT) -> BOOL {
+    if !desktop_handle_allowed(hwnd as usize) { return FALSE; }
     if out.is_null() {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
@@ -2395,6 +2465,7 @@ pub(crate) unsafe fn map_window_rect_dpi(hwnd: HWND, r: RECT, dpi: Option<u32>) 
 }
 
 unsafe fn mapping_origin(hwnd: HWND, dpi: Option<u32>) -> Option<(POINT, bool)> {
+    if !desktop_handle_allowed(hwnd as usize) { return None; }
     if hwnd.is_null() || hwnd as usize == DESKTOP_HWND {
         return Some((POINT::default(), false));
     }
@@ -2632,7 +2703,7 @@ pub unsafe extern "win64" fn GetAncestor(hwnd: HWND, flags: u32) -> HWND {
             let d = w.data();
             let parent = if d.message_only {
                 HWND_MESSAGE
-            } else if d.style & ws::CHILD != 0 {
+            } else if d.parent != 0 {
                 d.parent
             } else {
                 DESKTOP_HWND
@@ -2645,7 +2716,8 @@ pub unsafe extern "win64" fn GetAncestor(hwnd: HWND, flags: u32) -> HWND {
             for _ in 0..64 {
                 let Some(w) = get(cur) else { break };
                 let d = w.data();
-                if d.style & ws::CHILD != 0 {
+                if (flags == 2 && layout_child(&d)) ||
+                    (flags == 3 && d.style & ws::CHILD != 0 && d.parent != 0) {
                     cur = d.parent;
                 } else if flags == 3 && d.style & ws::POPUP != 0 && d.owner != 0 {
                     cur = d.owner;
@@ -2669,7 +2741,7 @@ const GW_ENABLEDPOPUP: u32 = 6;
 fn siblings_of(hwnd: usize) -> Vec<usize> {
     let Some(w) = get(hwnd) else { return Vec::new() };
     let d = w.data();
-    if d.style & ws::CHILD == 0 {
+    if !layout_child(&d) {
         drop(d);
         return top_level_windows();
     }
@@ -2682,12 +2754,13 @@ pub(crate) fn children_of(parent: usize) -> Vec<usize> {
     let mut order = table().read().unwrap().children.clone();
     order.retain(|&hwnd| get(hwnd).is_some_and(|w| {
         let d = w.data();
-        d.style & ws::CHILD != 0 && d.parent == parent
+        d.parent == parent
     }));
     order
 }
 
 pub unsafe extern "win64" fn GetWindow(hwnd: HWND, cmd: u32) -> HWND {
+    if !desktop_handle_allowed(hwnd as usize) { return std::ptr::null_mut(); }
     let h = hwnd as usize;
     if h != DESKTOP_HWND && !exists(h) {
         set_error(e::INVALID_WINDOW_HANDLE);
@@ -2739,6 +2812,7 @@ pub unsafe extern "win64" fn GetWindow(hwnd: HWND, cmd: u32) -> HWND {
 }
 
 pub unsafe extern "win64" fn GetTopWindow(hwnd: HWND) -> HWND {
+    if !desktop_handle_allowed(hwnd as usize) { return std::ptr::null_mut(); }
     if hwnd.is_null() || hwnd as usize == DESKTOP_HWND {
         return top_level_windows().first().copied().unwrap_or(0) as HWND;
     }
@@ -2845,10 +2919,12 @@ pub unsafe extern "win64" fn FindWindowA(class: LPCSTR, title: LPCSTR) -> HWND {
 }
 
 pub unsafe extern "win64" fn FindWindowExW(parent: HWND, child_after: HWND, class: LPCWSTR, title: LPCWSTR) -> HWND {
+    if !desktop_handle_allowed(parent as usize) { return std::ptr::null_mut(); }
     find_window_ex(parent as usize, child_after as usize, class.cast(), title.cast(), false)
 }
 
 pub unsafe extern "win64" fn FindWindowExA(parent: HWND, child_after: HWND, class: LPCSTR, title: LPCSTR) -> HWND {
+    if !desktop_handle_allowed(parent as usize) { return std::ptr::null_mut(); }
     find_window_ex(parent as usize, child_after as usize, class.cast(), title.cast(), true)
 }
 
@@ -2917,7 +2993,7 @@ pub(crate) fn get_long(hwnd: usize, idx: i32, size: usize) -> isize {
     match idx {
         GWLP_WNDPROC => d.wndproc as isize,
         GWLP_HINSTANCE => d.instance as isize,
-        GWLP_HWNDPARENT => (if d.style & ws::CHILD != 0 && d.parent != 0 { d.parent } else { d.owner }) as isize,
+        GWLP_HWNDPARENT => (if layout_child(&d) { d.parent } else { d.owner }) as isize,
         GWLP_ID => d.id as isize,
         GWL_STYLE => d.style as i32 as isize,
         GWL_EXSTYLE => d.exstyle as i32 as isize,
@@ -2957,7 +3033,7 @@ fn replace_parent_slot(hwnd: usize, new: usize) -> isize {
     for _ in 0..=t.map.len() {
         if candidate == 0 || candidate == DESKTOP_HWND {
             let mut d = w.data();
-            let old = if d.style & ws::CHILD != 0 {
+            let old = if layout_child(&d) || d.style & ws::CHILD != 0 {
                 std::mem::replace(&mut d.parent, if new == DESKTOP_HWND { 0 } else { new })
             } else {
                 std::mem::replace(&mut d.owner, new)
@@ -2973,7 +3049,7 @@ fn replace_parent_slot(hwnd: usize, new: usize) -> isize {
             return 0;
         };
         let d = target.data();
-        candidate = if d.style & ws::CHILD != 0 { d.parent } else { d.owner };
+        candidate = if layout_child(&d) { d.parent } else { d.owner };
     }
     set_error(e::INVALID_PARAMETER);
     0
@@ -3275,11 +3351,18 @@ pub unsafe extern "win64" fn GetClassNameW(hwnd: HWND, out: LPWSTR, count: i32) 
 pub unsafe extern "win64" fn GetClassNameA(hwnd: HWND, out: LPSTR, count: i32) -> i32 {
     class_name(hwnd, out, count, false)
 }
+unsafe fn real_class_name(hwnd: HWND, out: *mut u8, count: u32, wide: bool) -> u32 {
+    if out.is_null() || count == 0 { return 0; }
+    let Some(w) = require(hwnd as usize) else { return 0 };
+    let builtin = w.data().builtin_class;
+    let name = builtin.unwrap_or(&w.class.name);
+    write_window_name(name, out, count as usize, wide).0 as u32
+}
 pub unsafe extern "win64" fn RealGetWindowClassW(hwnd: HWND, out: LPWSTR, count: u32) -> u32 {
-    GetClassNameW(hwnd, out, count.min(i32::MAX as u32) as i32) as u32
+    real_class_name(hwnd, out.cast(), count, true)
 }
 pub unsafe extern "win64" fn RealGetWindowClassA(hwnd: HWND, out: LPSTR, count: u32) -> u32 {
-    GetClassNameA(hwnd, out, count.min(i32::MAX as u32) as i32) as u32
+    real_class_name(hwnd, out, count, false)
 }
 pub unsafe extern "win64" fn RealGetWindowClass(hwnd: HWND, out: LPSTR, count: u32) -> u32 {
     RealGetWindowClassA(hwnd, out, count)
@@ -3457,6 +3540,7 @@ pub fn dpi() -> u32 {
 }
 
 pub unsafe extern "win64" fn GetDpiForWindow(hwnd: HWND) -> u32 {
+    if !desktop_handle_allowed(hwnd as usize) { return 0; }
     let h = hwnd as usize;
     if h == DESKTOP_HWND {
         return dpi();
@@ -3562,6 +3646,10 @@ pub(crate) fn create_virtual_dialog_hwnd(
             paint: paint::PaintState::default(),
             nc_activated: false,
             style_dirty: false,
+            child_dpi_message: false,
+            builtin_class: None,
+            touchpad_capable: false,
+            foreground_self: false,
         }),
     });
     table().write().unwrap().map.insert(hwnd, win);
@@ -3787,6 +3875,7 @@ pub unsafe extern "win64" fn IsWindowUnicode(hwnd: HWND) -> BOOL {
 /// For DPI-aware processes on Windows 8.1/10/11, logical and physical screen
 /// coordinates are identical (1:1).
 pub unsafe extern "win64" fn LogicalToPhysicalPoint(hwnd: HWND, lp_point: *mut POINT) -> BOOL {
+    if !desktop_handle_allowed(hwnd as usize) { return FALSE; }
     let h = hwnd as usize;
     if h != DESKTOP_HWND && require(h).is_none() {
         return FALSE;
@@ -3801,6 +3890,7 @@ pub unsafe extern "win64" fn LogicalToPhysicalPoint(hwnd: HWND, lp_point: *mut P
 /// For DPI-aware processes on Windows 8.1/10/11, physical and logical screen
 /// coordinates are identical (1:1).
 pub unsafe extern "win64" fn PhysicalToLogicalPoint(hwnd: HWND, lp_point: *mut POINT) -> BOOL {
+    if !desktop_handle_allowed(hwnd as usize) { return FALSE; }
     let h = hwnd as usize;
     if h != DESKTOP_HWND && require(h).is_none() {
         return FALSE;

@@ -23,7 +23,7 @@ pub fn resolve_host_callable(va_or_addr: u64) -> Option<usize> {
         return None;
     }
     if let Some(f) = lookup_native_va(va_or_addr) {
-        return Some(f);
+        return (!crate::exe::is_chkstk_target(f)).then_some(f);
     }
     let pref = crate::exe::preferred_base();
     let sz = crate::exe::image_size();
@@ -49,7 +49,9 @@ pub fn resolve_host_callable(va_or_addr: u64) -> Option<usize> {
                         && win32_rt::kernel32::memory::is_speculative_read_safe(slot, 8)
                     {
                         let target = rd::<u64>(slot);
-                        return lookup_native_va(target);
+                        // Keep the guest jump for __chkstk so it reaches the
+                        // register-preserving tail route with RAX intact.
+                        return lookup_native_va(target).filter(|&f| !crate::exe::is_chkstk_target(f));
                     }
                 }
             }
@@ -337,9 +339,9 @@ pub(super) unsafe fn resolve_dll_stub_target(mut target: u64) -> Option<u64> {
 }
 
 std::thread_local! {
-    /// Byte-detected DLL `__chkstk` calls routed natively on this thread (tests).
+    /// DLL `__chkstk` calls routed natively on this thread (tests).
     static DLL_CHKSTK_ROUTED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-    /// Test/oracle override: disable native DLL `__chkstk` routing on this thread.
+    /// Test/oracle override: run byte-detected `__chkstk` bodies as guest code.
     #[cfg(test)]
     pub(super) static DLL_CHKSTK_OFF: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
@@ -356,14 +358,22 @@ pub(super) fn dll_chkstk_enabled() -> bool {
     *ON.get_or_init(|| !std::env::var("AW2_DLL_CHKSTK").is_ok_and(|v| v.trim() == "0"))
 }
 
-/// `va` is a byte-detected DLL `__chkstk` helper routed natively by the emulator.
+/// Builtin thunks have no guest probe to fall back to. The opt-out only
+/// controls the optimization for DLLs with a real guest instruction body.
 #[inline(always)]
 pub(super) fn is_routed_dll_chkstk(va: u64) -> bool {
-    #[cfg(test)]
-    if DLL_CHKSTK_OFF.with(|c| c.get()) {
-        return false;
+    use crate::dll_native::Chkstk;
+    match crate::dll_native::chkstk_kind(va) {
+        None => false,
+        Some(Chkstk::Builtin) => true,
+        Some(Chkstk::Image) => {
+            #[cfg(test)]
+            if DLL_CHKSTK_OFF.with(|c| c.get()) {
+                return false;
+            }
+            dll_chkstk_enabled()
+        }
     }
-    crate::dll_native::is_dll_chkstk(va) && dll_chkstk_enabled()
 }
 
 /// Active stack limit for a guest `__chkstk` probe with caller stack pointer `caller_rsp`:

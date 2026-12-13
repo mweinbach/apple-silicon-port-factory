@@ -553,7 +553,7 @@ fn encode_der_signed_int_be(be: &[u8]) -> Vec<u8> {
     encode_der_tlv(0x02, &be[start..])
 }
 
-fn encode_der_uint_be(be: &[u8]) -> Vec<u8> {
+pub(super) fn encode_der_uint_be(be: &[u8]) -> Vec<u8> {
     let mut start = 0usize;
     while start + 1 < be.len() && be[start] == 0 {
         start += 1;
@@ -580,7 +580,7 @@ fn encode_der_i32(v: i32) -> Vec<u8> {
     encode_der_signed_int_be(&v.to_be_bytes())
 }
 
-fn encode_der_filetime(ft: u64) -> Option<Vec<u8>> {
+pub(super) fn encode_der_filetime(ft: u64) -> Option<Vec<u8>> {
     const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
     let total_secs = (ft / 10_000_000) as i64 - EPOCH_DIFF_SECS;
     let days = total_secs.div_euclid(86400);
@@ -871,7 +871,7 @@ unsafe fn encode_extensions_list(c_ext: u32, rg_ext: *const CertExtension) -> Op
     Some(encode_der_tlv(0x30, &inner))
 }
 
-unsafe fn encode_x509_object(
+pub(super) unsafe fn encode_x509_object(
     lpsz_struct_type: *const u8,
     pv_struct_info: *const c_void,
 ) -> Result<Vec<u8>, u32> {

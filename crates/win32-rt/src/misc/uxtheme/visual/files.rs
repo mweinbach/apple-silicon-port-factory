@@ -42,7 +42,7 @@ unsafe fn optional_variant(p: LPCWSTR) -> Result<String, HRESULT> {
     }
 }
 
-unsafe fn open_file(file: LPCWSTR, color: LPCWSTR, size: LPCWSTR) -> Result<Arc<Style>, HRESULT> {
+pub(super) unsafe fn open_file(file: LPCWSTR, color: LPCWSTR, size: LPCWSTR) -> Result<Arc<Style>, HRESULT> {
     let path = read_string(file, 32768)?;
     let mut full = [0u16; 260];
     let n = file::GetFullPathNameW(
@@ -69,6 +69,34 @@ unsafe fn open_file(file: LPCWSTR, color: LPCWSTR, size: LPCWSTR) -> Result<Arc<
         return Err(BAD_FORMAT);
     }
     Ok(Arc::new(style))
+}
+
+// Wine's CheckThemeSignature opens the default variants and immediately
+// releases them. This is format validation only, never a trust decision.
+pub(in crate::misc::uxtheme) unsafe extern "win64" fn CheckThemeSignature(
+    file: LPCWSTR,
+) -> HRESULT {
+    match open_file(file, std::ptr::null(), std::ptr::null()) {
+        Ok(_) => S_OK,
+        Err(hr) => hr,
+    }
+}
+
+// HTHEME WINAPI OpenThemeDataFromFile(HTHEMEFILE, HWND, LPCWSTR, DWORD).
+// See ReactOS sdk/include/reactos/uxundoc.h for the private #16 ABI.
+// An opened class owns a reference to the style, independent of the
+// HTHEMEFILE and of any change to the active desktop style.
+pub(in crate::misc::uxtheme) unsafe extern "win64" fn OpenThemeDataFromFile(
+    handle: usize,
+    hwnd: HWND,
+    list: LPCWSTR,
+    flags: u32,
+) -> usize {
+    let Ok(style) = opened_file(handle) else {
+        crate::teb::set_last_error(E_HANDLE as u32);
+        return 0;
+    };
+    open_for_window(hwnd, list, flags, || Some(style))
 }
 
 pub(in crate::misc::uxtheme) unsafe extern "win64" fn OpenThemeFile(
@@ -408,6 +436,8 @@ mod tests {
         type Defaults = unsafe extern "win64" fn(LPCWSTR, LPWSTR, u32, LPWSTR, u32) -> HRESULT;
         type Directory = unsafe extern "win64" fn(LPCWSTR, usize, usize) -> HRESULT;
         type Enum = unsafe extern "win64" fn(LPCWSTR, LPCWSTR, u32, LPWSTR) -> HRESULT;
+        type FromFile = unsafe extern "win64" fn(usize, HWND, LPCWSTR, u32) -> usize;
+        type Signature = unsafe extern "win64" fn(LPCWSTR) -> HRESULT;
         let exports = [
             (2, "OpenThemeFile", OpenThemeFile as Open as *const ()),
             (3, "CloseThemeFile", CloseThemeFile as Close as *const ()),
@@ -420,6 +450,16 @@ mod tests {
             (8, "EnumThemes", EnumThemes as Directory as *const ()),
             (9, "EnumThemeColors", EnumThemeColors as Enum as *const ()),
             (10, "EnumThemeSizes", EnumThemeSizes as Enum as *const ()),
+            (
+                16,
+                "OpenThemeDataFromFile",
+                OpenThemeDataFromFile as FromFile as *const (),
+            ),
+            (
+                29,
+                "CheckThemeSignature",
+                CheckThemeSignature as Signature as *const (),
+            ),
         ];
         for (slot, name, ptr) in exports {
             assert_eq!(crate::lookup_ordinal("uxtheme.dll", slot), Some(ptr));
@@ -445,6 +485,30 @@ mod tests {
             assert_eq!(CloseThemeFile(token), E_HANDLE);
             assert_eq!(ApplyTheme(token, null(), null_mut()), E_HANDLE);
             assert_eq!(EnumThemes(null(), 0, 0), E_POINTER);
+        }
+    }
+
+    #[test]
+    fn explicit_theme_file_classes_retain_their_style_but_not_the_file_token() {
+        unsafe {
+            assert_eq!(CheckThemeSignature(null()), E_POINTER);
+            let style = style();
+            let file = register_file(style.clone());
+            let list = to_wide_z("Missing;Button");
+            assert_eq!(OpenThemeDataFromFile(file, null_mut(), null(), 0), 0);
+            assert_eq!(crate::teb::last_error(), E_POINTER as u32);
+            assert_eq!(OpenThemeDataFromFile(file, null_mut(), list.as_ptr(), 4), 0);
+            assert_eq!(crate::teb::last_error(), E_INVALIDARG as u32);
+            let theme = OpenThemeDataFromFile(file, null_mut(), list.as_ptr(), 1);
+            assert_ne!(theme, 0);
+            assert_eq!(CloseThemeFile(file), S_OK);
+            assert_eq!(OpenThemeDataFromFile(file, null_mut(), list.as_ptr(), 0), 0);
+            assert_eq!(crate::teb::last_error(), E_HANDLE as u32);
+            let selected = class(theme).unwrap();
+            assert!(Arc::ptr_eq(&selected.style, &style));
+            assert!(selected.force_rect);
+            assert_eq!(IsThemePartDefined(theme, 1, 0), TRUE);
+            assert_eq!(CloseThemeData(theme), S_OK);
         }
     }
 

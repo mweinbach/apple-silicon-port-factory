@@ -5,7 +5,7 @@
 //! Only reviewed ABI-compatible names inherit their MSVCR120 implementations.
 //! The pinned msvcr110.spec assigns no fixed ordinals.
 
-use crate::Export;
+use crate::{Export, Ptr};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -16,7 +16,31 @@ pub(crate) use crate::ucrt::locale::legacy_layout::msvcr110::{
     _get_current_locale, _wcreate_locale,
 };
 
-pub static EXTRA_EXPORTS: &[Export] = &[];
+pub static EXTRA_EXPORTS: &[Export] = &[
+    Export { name: "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ", ptr: Ptr(super::concrt140::manager::vc11 as *const ()) },
+    Export { name: "??0_CancellationTokenState@details@Concurrency@@AEAA@XZ", ptr: Ptr(super::concrt140::cancellation::ctor as *const ()) },
+    Export { name: "??1_CancellationTokenState@details@Concurrency@@UEAA@XZ", ptr: Ptr(super::concrt140::cancellation::dtor as *const ()) },
+    Export { name: "?_NewTokenState@_CancellationTokenState@details@Concurrency@@SAPEAV123@XZ", ptr: Ptr(super::concrt140::cancellation::new_token as *const ()) },
+    Export { name: "?_Cancel@_CancellationTokenState@details@Concurrency@@QEAAXXZ", ptr: Ptr(super::concrt140::cancellation::cancel as *const ()) },
+    Export { name: "?_DeregisterCallback@_CancellationTokenState@details@Concurrency@@QEAAXPEAV_CancellationTokenRegistration@23@@Z", ptr: Ptr(super::concrt140::cancellation::deregister as *const ()) },
+    Export { name: "?_Invoke@_CancellationTokenRegistration@details@Concurrency@@AEAAXXZ", ptr: Ptr(super::concrt140::cancellation::invoke as *const ()) },
+    Export { name: "?_RegisterCallback@_CancellationTokenState@details@Concurrency@@QEAAPEAV_CancellationTokenRegistration@23@P6AXPEAX@Z0H@Z", ptr: Ptr(super::concrt140::cancellation::register_callback as *const ()) },
+    Export { name: "?_RegisterCallback@_CancellationTokenState@details@Concurrency@@QEAAXPEAV_CancellationTokenRegistration@23@@Z", ptr: Ptr(super::concrt140::cancellation::register_object as *const ()) },
+    Export { name: "?_ConcRT_CoreAssert@details@Concurrency@@YAXPEBD0H@Z", ptr: Ptr(super::concrt140::diagnostic::core_assert::<110> as *const ()) },
+    Export { name: "?_ConcRT_Assert@details@Concurrency@@YAXPEBD0H@Z", ptr: Ptr(super::concrt140::diagnostic::assertion::<110> as *const ()) },
+    Export { name: "?_SetUnobservedExceptionHandler@details@Concurrency@@YAXP6AXXZ@Z", ptr: Ptr(crate::msvcrt::handlers::set_unobserved::<0> as *const ()) },
+    Export { name: "?_ReportUnobservedException@details@Concurrency@@YAXXZ", ptr: Ptr(crate::msvcrt::handlers::report_unobserved::<0> as *const ()) },
+    Export { name: "_malloc_crt", ptr: Ptr(crate::msvcrt::alloc::malloc_crt::<3> as *const ()) },
+    Export { name: "_calloc_crt", ptr: Ptr(crate::msvcrt::alloc::calloc_crt::<3> as *const ()) },
+    Export { name: "_realloc_crt", ptr: Ptr(crate::msvcrt::alloc::realloc_crt::<3> as *const ()) },
+    Export { name: "_recalloc_crt", ptr: Ptr(crate::msvcrt::alloc::recalloc_crt::<3> as *const ()) },
+    Export { name: "_set_malloc_crt_max_wait", ptr: Ptr(crate::msvcrt::alloc::set_max_wait::<3> as *const ()) },
+    Export { name: "_getptd", ptr: Ptr(crate::msvcrt::ptd::get::<110> as *const ()) },
+    Export { name: "__get_flsindex", ptr: Ptr(crate::msvcrt::ptd::index::<110> as *const ()) },
+    Export { name: "__get_tlsindex", ptr: Ptr(crate::msvcrt::ptd::index::<110> as *const ()) },
+    Export { name: "_initptd", ptr: Ptr(crate::msvcrt::ptd::init::<110> as *const ()) },
+    Export { name: "_freefls", ptr: Ptr(crate::msvcrt::ptd::free::<110> as *const ()) },
+];
 
 // The VC11 runtime has a private nonrecursive shared_ptr lock. In particular,
 // callers can hold it while crossing into another C++ runtime.

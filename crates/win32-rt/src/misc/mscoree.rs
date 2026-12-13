@@ -10,6 +10,57 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 
+pub(super) mod identity;
+mod imports;
+pub use imports::{GetAssemblyMDImport, ReOpenMetaDataWithMemory, ReOpenMetaDataWithMemoryEx};
+pub use super::rometadata::MetaDataGetDispenser;
+// @exports GetAssemblyMDImport MetaDataGetDispenser ReOpenMetaDataWithMemory ReOpenMetaDataWithMemoryEx
+
+pub use hash::{
+    GetHashFromAssemblyFile, GetHashFromAssemblyFileW,
+};
+// @exports GetHashFromAssemblyFile GetHashFromAssemblyFileW
+
+mod strong;
+pub use strong::{
+    StrongNameCompareAssemblies, StrongNameGetBlob, StrongNameGetBlobFromImage,
+    StrongNameSignatureSize, StrongNameSignatureVerification,
+    StrongNameSignatureVerificationEx, StrongNameSignatureVerificationFromImage,
+};
+// @exports StrongNameCompareAssemblies StrongNameGetBlob StrongNameGetBlobFromImage
+// @exports StrongNameSignatureSize StrongNameSignatureVerification
+// @exports StrongNameSignatureVerificationEx StrongNameSignatureVerificationFromImage
+
+mod managed;
+pub use managed::{
+    ClrCreateManagedInstance,
+};
+// @exports ClrCreateManagedInstance
+
+mod debug;
+pub use debug::{
+    CreateDebuggingInterfaceFromVersion,
+};
+// @exports CreateDebuggingInterfaceFromVersion
+
+mod fixups;
+pub use fixups::GetTokenForVTableEntry;
+// @exports GetTokenForVTableEntry
+
+mod legacy;
+pub use legacy::{
+    CallFunctionShim, CoInitializeCor, CoInitializeEE, CoUninitializeCor, CoUninitializeEE, CorGetSvc,
+    CorIsLatestSvc, CorTickleSvc, CorMarkThreadInThreadPool, GetCORRequiredVersion, GetRealProcAddress,
+    GetRequestedRuntimeVersionForCLSID, GetVersionFromProcess, LockClrVersion,
+};
+// @exports CallFunctionShim CoInitializeCor CoInitializeEE CoUninitializeCor CoUninitializeEE CorGetSvc
+// @exports CorIsLatestSvc CorTickleSvc CorMarkThreadInThreadPool GetCORRequiredVersion GetRealProcAddress
+// @exports GetRequestedRuntimeVersionForCLSID GetVersionFromProcess LockClrVersion
+
+mod messages;
+pub use messages::{LoadStringRC, LoadStringRCEx};
+// @exports LoadStringRC LoadStringRCEx
+
 mod config;
 pub use config::CreateConfigStream;
 // @exports CreateConfigStream
@@ -29,6 +80,7 @@ pub use hash::{
 // @exports StrongNameErrorInfo StrongNameHashSize
 
 mod tokens;
+pub(super) use tokens::read_image;
 pub use tokens::{
     StrongNameFreeBuffer, StrongNameTokenFromAssembly, StrongNameTokenFromAssemblyEx,
     StrongNameTokenFromPublicKey,
@@ -44,7 +96,7 @@ pub use runtime::{
 // @exports CorBindToCurrentRuntime CorBindToRuntime CorBindToRuntimeByCfg CorBindToRuntimeHost CreateInterface GetFileVersion GetRequestedRuntimeInfo GetRequestedRuntimeVersion LoadLibraryShim
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[(22, "LoadStringRC"), (23, "ReOpenMetaDataWithMemory")];
 
 // Standard Windows CLR COM GUIDs (little-endian byte layouts).
 const IID_IUNKNOWN: [u8; 16] = [
@@ -67,6 +119,10 @@ static LEGACY_V2_BOUND: AtomicBool = AtomicBool::new(false);
 static HOST_CONTROL_PTR: AtomicUsize = AtomicUsize::new(0);
 static LOADED_CALLBACK_PTR: AtomicUsize = AtomicUsize::new(0);
 static LOGICAL_THREAD_LOCK_COUNT: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn runtime_started() -> bool {
+    RUNTIME_STARTED.load(Ordering::Acquire)
+}
 
 fn default_startup_config() -> &'static Mutex<String> {
     static CFG: OnceLock<Mutex<String>> = OnceLock::new();
@@ -404,9 +460,7 @@ struct ClrRuntimeHost {
 }
 
 unsafe extern "win64" fn clr_host_start(_this: *mut c_void) -> HRESULT {
-    let _ = super::clr::mono_jit_init("DefaultDomain");
-    RUNTIME_STARTED.store(true, Ordering::Release);
-    S_OK
+    legacy::start().map_or_else(|hr| hr, |_| S_OK)
 }
 
 unsafe extern "win64" fn clr_host_stop(_this: *mut c_void) -> HRESULT {
@@ -823,9 +877,9 @@ unsafe extern "win64" fn clr_info_load_error_string(
     res_id: u32,
     buf: LPWSTR,
     cch: *mut u32,
-    _locale: i32,
+    locale: i32,
 ) -> HRESULT {
-    write_wide_out(&format!("CLR error 0x{res_id:08x}"), buf, cch)
+    messages::load_error_string(locale, res_id, buf, cch)
 }
 
 unsafe extern "win64" fn clr_info_load_library(
@@ -880,7 +934,24 @@ unsafe extern "win64" fn clr_info_get_interface(
     if ppv.is_null() {
         return E_POINTER;
     }
-    let inst = if wants_cor_runtime_host(rclsid, riid) {
+    let class = crate::com::read_guid_from_bytes(rclsid);
+    if class == Some(debug::CLSID_LEGACY) {
+        return debug::create(riid.cast(), ppv);
+    }
+    if class == Some(super::rometadata::CLSID_CorMetaDataDispenser)
+        || class == Some(super::rometadata::CLSID_CorMetaDataDispenserRuntime)
+    {
+        return MetaDataGetDispenser(rclsid.cast(), riid.cast(), ppv);
+    }
+    if crate::com::read_guid_from_bytes(riid) == Some(debug::IID_DEBUG) {
+        ppv.write_unaligned(std::ptr::null_mut());
+        return E_NOINTERFACE;
+    }
+    let wants_cor = wants_cor_runtime_host(rclsid, riid);
+    if let Err(hr) = legacy::bind() {
+        return hr;
+    }
+    let inst = if wants_cor {
         get_cor_runtime_host_instance()
     } else {
         get_clr_runtime_host_instance()
@@ -1196,6 +1267,9 @@ unsafe fn get_clr_runtime_info_instance() -> *mut c_void {
 
 /// Entrypoint jumped to by pure-IL `.NET` executables (`jmp [_CorExeMain]`).
 pub unsafe extern "win64" fn _CorExeMain() -> i32 {
+    if let Some(base) = crate::try_loader().and_then(|l| l.get_module_handle(None)) {
+        fixups::attach(base);
+    }
     let exe_path = crate::try_loader()
         .and_then(|l| l.module_path(None))
         .unwrap_or_default();
@@ -1217,12 +1291,15 @@ pub unsafe extern "win64" fn _CorExeMain2(
 
 /// Entrypoint jumped to by `.NET` / C++/CLI class library DLLs (`jmp [_CorDllMain]`).
 pub unsafe extern "win64" fn _CorDllMain(
-    _hinst: usize,
+    hinst: usize,
     reason: u32,
     _reserved: *mut c_void,
 ) -> BOOL {
     if reason == 1 {
+        fixups::attach(hinst);
         let _ = super::clr::mono_jit_init("DefaultDomain");
+    } else if reason == 0 {
+        fixups::detach(hinst);
     }
     TRUE
 }
@@ -1249,7 +1326,9 @@ pub unsafe extern "win64" fn _CorValidateImage(
     S_OK
 }
 
-pub unsafe extern "win64" fn _CorImageUnloading(_image_base: *mut c_void) {}
+pub unsafe extern "win64" fn _CorImageUnloading(image_base: *mut c_void) {
+    fixups::detach(image_base as usize);
+}
 
 pub unsafe extern "win64" fn CoEEShutDownCOM() {}
 
@@ -1284,8 +1363,12 @@ pub unsafe extern "win64" fn CorBindToRuntimeEx(
     if ppv.is_null() {
         return E_POINTER;
     }
+    let wants_cor = wants_cor_runtime_host(rclsid, riid);
+    if let Err(hr) = legacy::bind() {
+        return hr;
+    }
     DEFAULT_STARTUP_FLAGS.store(startup_flags, Ordering::Release);
-    let inst = if wants_cor_runtime_host(rclsid, riid) {
+    let inst = if wants_cor {
         get_cor_runtime_host_instance()
     } else {
         get_clr_runtime_host_instance()

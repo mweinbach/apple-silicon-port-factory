@@ -18,12 +18,12 @@ use std::time::{Duration, Instant};
 
 const INVALID: NTSTATUS = 0xc000_000du32 as i32;
 const NO_MEMORY: NTSTATUS = 0xc000_0017u32 as i32;
-const NOT_SUPPORTED: NTSTATUS = 0xc000_00bbu32 as i32;
 const ABANDONED: NTSTATUS = 0x80;
 const TIMEOUT: NTSTATUS = 0x102;
 
 struct KeyedMutex {
     opens: u32,
+    nt_only: bool,
     key: u64,
     fence: u64,
     private: Vec<u8>,
@@ -148,16 +148,15 @@ impl Buffer {
 
 unsafe fn create(ptr: *mut u8, extended: bool) -> Result<(), NTSTATUS> {
     packet(ptr, if extended { 32 } else { 16 }, true)?;
-    if extended {
+    let nt_only = if extended {
         let flags = ptr.add(28).cast::<u32>().read_unaligned();
         if flags & !1 != 0 {
             return Err(INVALID);
         }
-        if flags != 0 {
-            log::warn!("D3DKMTCreateKeyedMutex2: NT security sharing is unavailable");
-            return Err(NOT_SUPPORTED);
-        }
-    }
+        flags != 0
+    } else {
+        false
+    };
     let key = ptr.cast::<u64>().read_unaligned();
     let private = Buffer::read(ptr, 16, extended, false)?.capture()?;
     let mut table = registry();
@@ -168,6 +167,7 @@ unsafe fn create(ptr: *mut u8, extended: bool) -> Result<(), NTSTATUS> {
         shared,
         KeyedMutex {
             opens: 1,
+            nt_only,
             key,
             fence: 0,
             private,
@@ -179,7 +179,7 @@ unsafe fn create(ptr: *mut u8, extended: bool) -> Result<(), NTSTATUS> {
     table.local.insert(local, shared);
     ptr.add(8)
         .cast::<[u32; 2]>()
-        .write_unaligned([shared, local]);
+        .write_unaligned([if nt_only { 0 } else { shared }, local]);
     Ok(())
 }
 
@@ -189,6 +189,9 @@ unsafe fn open(ptr: *mut u8, extended: bool) -> Result<(), NTSTATUS> {
     let data = Buffer::read(ptr, 8, extended, false)?;
     let mut table = registry();
     let mutex = table.global.get(&shared).ok_or(INVALID)?;
+    if mutex.nt_only {
+        return Err(INVALID);
+    }
     let init = if mutex.private.is_empty() && data.len != 0 {
         Some(data.capture()?)
     } else if !data.matches(mutex) {
@@ -207,6 +210,54 @@ unsafe fn open(ptr: *mut u8, extended: bool) -> Result<(), NTSTATUS> {
     table.local.insert(local, shared);
     ptr.add(4).cast::<u32>().write_unaligned(local);
     Ok(())
+}
+
+/// A process-local NT share keeps the mutex alive after the last local
+/// handle closes. Its internal key is never accepted by the legacy opener.
+pub(super) struct NtShare(u32);
+
+impl NtShare {
+    pub(super) fn retain(local: u32) -> Result<Self, NTSTATUS> {
+        let mut table = registry();
+        let key = *table.local.get(&local).ok_or(INVALID)?;
+        let mutex = table
+            .global
+            .get_mut(&key)
+            .filter(|m| m.nt_only)
+            .ok_or(INVALID)?;
+        mutex.opens = mutex.opens.checked_add(1).ok_or(NO_MEMORY)?;
+        Ok(Self(key))
+    }
+
+    pub(super) unsafe fn open(&self, output: *mut u8, size: usize) -> Result<u32, NTSTATUS> {
+        if size != 0 && !guest::valid(output as usize, size, true) {
+            return Err(INVALID);
+        }
+        let mut table = registry();
+        let local = table.next_local()?;
+        let mutex = table.global.get_mut(&self.0).ok_or(INVALID)?;
+        if size != 0 && size != mutex.private.len() {
+            return Err(INVALID);
+        }
+        mutex.opens = mutex.opens.checked_add(1).ok_or(NO_MEMORY)?;
+        if size != 0 {
+            std::ptr::copy_nonoverlapping(mutex.private.as_ptr(), output, size);
+        }
+        table.local.insert(local, self.0);
+        Ok(local)
+    }
+}
+
+impl Drop for NtShare {
+    fn drop(&mut self) {
+        let mut table = registry();
+        if let Some(mutex) = table.global.get_mut(&self.0) {
+            mutex.opens -= 1;
+            if mutex.opens == 0 {
+                table.global.remove(&self.0);
+            }
+        }
+    }
 }
 
 unsafe fn destroy(ptr: *const u8) -> Result<(), NTSTATUS> {
@@ -524,12 +575,32 @@ mod tests {
                 .cast::<*const u8>()
                 .write_unaligned(initial.as_ptr());
             p.add(24).cast::<u32>().write_unaligned(4);
-            p.add(28).cast::<u32>().write_unaligned(1);
-            assert_eq!(NtGdiDdDDICreateKeyedMutex2(p), NOT_SUPPORTED);
+            p.add(28).cast::<u32>().write_unaligned(2);
+            assert_eq!(NtGdiDdDDICreateKeyedMutex2(p), INVALID);
             assert_eq!(
                 p.add(8).cast::<u64>().read_unaligned(),
                 0xabab_abab_abab_abab
             );
+            p.add(28).cast::<u32>().write_unaligned(1);
+            assert_eq!(NtGdiDdDDICreateKeyedMutex2(p), STATUS_SUCCESS);
+            let [shared, local] = p.add(8).cast::<[u32; 2]>().read_unaligned();
+            assert_eq!(shared, 0);
+            let mut guessed = [local | 2, 0xaaaa_aaaa];
+            assert_eq!(
+                NtGdiDdDDIOpenKeyedMutex(guessed.as_mut_ptr().cast()),
+                INVALID
+            );
+            assert_eq!(guessed[1], 0xaaaa_aaaa);
+            let keep = NtShare::retain(local).unwrap();
+            assert_eq!(close(local), STATUS_SUCCESS);
+            let peer = keep
+                .open(output.as_mut_ptr().add(1), initial.len())
+                .unwrap();
+            drop(keep);
+            assert_eq!(&output[1..5], &initial);
+            assert_eq!(take(peer, 99, 0), (STATUS_SUCCESS, 0));
+            assert_eq!(close(peer), STATUS_SUCCESS);
+            output.fill(0xad);
             p.add(28).cast::<u32>().write_unaligned(0);
             assert_eq!(NtGdiDdDDICreateKeyedMutex2(p), STATUS_SUCCESS);
             let [shared, local] = p.add(8).cast::<[u32; 2]>().read_unaligned();

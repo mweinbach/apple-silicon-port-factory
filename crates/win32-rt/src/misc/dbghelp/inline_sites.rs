@@ -33,8 +33,8 @@ const S_INLINESITE_END: u16 = 0x114e;
 const S_PROC_ID_END: u16 = 0x114f;
 const S_INLINESITE2: u16 = 0x115d;
 pub(super) const INLINE: DWORD = 0x4000_0000;
-const REGULAR: DWORD = 0x8000_0000;
-const DEPTH_MASK: DWORD = 0x3fff_ffff;
+pub(super) const REGULAR: DWORD = 0x8000_0000;
+pub(super) const DEPTH_MASK: DWORD = 0x3fff_ffff;
 const COMP_ERROR: DWORD = 0;
 const COMP_IDENTICAL: DWORD = 1;
 const COMP_STEPIN: DWORD = 2;
@@ -819,12 +819,16 @@ pub(super) fn symbol_index(process: HANDLE, base: u64, index: DWORD) -> Result<S
     })
 }
 
+pub(super) fn inline_depth(process: HANDLE, address: u64) -> Result<DWORD> {
+    at_pc(process, address, |_, cache, rva, _| {
+        Ok(cache.inline.procedure(rva)?.trace(rva)?.len() as DWORD)
+    })
+}
+
 pub unsafe extern "win64" fn SymAddrIncludeInlineTrace(process: HANDLE, address: u64) -> DWORD {
     // The native return value is the number of inline sites, with zero
     // indicating a non-inline address.
-    match at_pc(process, address, |_, cache, rva, _| {
-        Ok(cache.inline.procedure(rva)?.trace(rva)?.len() as DWORD)
-    }) {
+    match inline_depth(process, address) {
         Ok(depth) => depth,
         Err(error) => {
             crate::teb::set_last_error(error);
@@ -1212,6 +1216,45 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             sym_table().lock().unwrap().remove(&proc_key(self.0));
+        }
+    }
+
+    #[test]
+    fn stack_walk_ex_visits_innermost_site_first_and_only_pops_physical_frames() {
+        use super::super::{flat_addr, StackFrame64, StackWalkEx, IMAGE_FILE_MACHINE_AMD64};
+        use std::ptr::{null, null_mut};
+
+        let state = Fixture::new();
+        let stack = [PROC + 32, 0, 0, 0, 0, 0];
+        let mut raw = [0u8; 272];
+        let p = raw.as_mut_ptr();
+        let mut frame = StackFrame64::default();
+        frame.addr_pc = flat_addr(PROC + 4);
+        frame.addr_stack = flat_addr(stack.as_ptr() as u64);
+        unsafe {
+            p.cast::<StackFrame64>().write_unaligned(frame);
+            p.add(264).cast::<DWORD>().write_unaligned(272);
+            for (expected, slot) in [(INLINE, 0), (INLINE + 1, 0), (REGULAR, 0), (REGULAR, 1)] {
+                assert_eq!(
+                    StackWalkEx(
+                        IMAGE_FILE_MACHINE_AMD64,
+                        state.0,
+                        null_mut(),
+                        p,
+                        null_mut(),
+                        null(),
+                        null(),
+                        null(),
+                        null(),
+                        0,
+                    ),
+                    TRUE
+                );
+                frame = p.cast::<StackFrame64>().read_unaligned();
+                assert_eq!(p.add(268).cast::<DWORD>().read_unaligned(), expected);
+                assert_eq!(frame.addr_pc.offset, if slot == 0 { PROC + 4 } else { PROC + 32 });
+                assert_eq!(frame.addr_stack.offset, stack.as_ptr().add(slot) as u64);
+            }
         }
     }
 

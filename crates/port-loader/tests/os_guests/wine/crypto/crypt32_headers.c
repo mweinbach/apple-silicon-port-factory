@@ -87,9 +87,9 @@ int main(void) {
                              &root, &disp));
     CHECK(disp == REG_CREATED_NEW_KEY);
     CHECK(!f_RegCreateKeyExW(root, L"Software\\Microsoft\\SystemCertificates\\ExampleStore\\Nested", 0, NULL,
-                             0, KEY_ALL_ACCESS, NULL, &child, NULL));
+                             REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &child, NULL));
     CHECK(!f_RegCloseKey(child));
-    CHECK(!f_RegCreateKeyExW(root, L"Software\\Microsoft\\SystemCertificates\\ROOT", 0, NULL, 0,
+    CHECK(!f_RegCreateKeyExW(root, L"Software\\Microsoft\\SystemCertificates\\ROOT", 0, NULL, REG_OPTION_VOLATILE,
                              KEY_ALL_ACCESS, NULL, &child, NULL));
     CHECK(!f_RegCloseKey(child));
     CHECK(!f_RegOverridePredefKey(HKEY_CURRENT_USER, root));

@@ -6,7 +6,10 @@
 pub(super) mod bytecount;
 pub(super) mod convert;
 pub(super) mod full_pointer;
+pub(super) mod legacy;
 pub(super) mod stub;
+pub(super) mod tables;
+pub(super) mod types;
 pub(super) mod usermarshal;
 pub(super) mod xmit;
 
@@ -60,7 +63,7 @@ pub(super) mod message {
 
     static OWNED: LazyLock<Mutex<HashMap<usize, Storage>>> = LazyLock::new(Default::default);
 
-    pub(super) unsafe fn get_for_stub(
+    pub(in super::super) unsafe fn get_for_stub(
         owner: usize,
         msg: usize,
         handle: usize,
@@ -89,7 +92,7 @@ pub(super) mod message {
         Ok((address, old.map(|storage| storage.extent())))
     }
 
-    pub(super) unsafe fn owned_bounds(owner: usize, msg: usize) -> Result<Bounds> {
+    pub(in super::super) unsafe fn owned_bounds(owner: usize, msg: usize) -> Result<Bounds> {
         let start = read::<usize>(msg, 16)?;
         let length = read::<u32>(msg, 24)?;
         let registry = crate::thread::defer_lock(&OWNED);
@@ -98,6 +101,44 @@ pub(super) mod message {
             return Err(BAD);
         }
         Ok((start, start.checked_add(length as usize).ok_or(BAD)?))
+    }
+
+    pub(in super::super) unsafe fn snapshot(owner: usize, msg: usize, bytes: usize) -> Result<Vec<u8>> {
+        let address = read::<usize>(msg, 16)?;
+        let registry = crate::thread::defer_lock(&OWNED);
+        let data = registry.get(&msg).ok_or(BAD)?;
+        if data.owner != owner || address != data.data.as_ptr() as usize || bytes > data.length as usize
+        {
+            return Err(BAD);
+        }
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(bytes).map_err(|_| OUT_OF_MEMORY)?;
+        std::ptr::copy_nonoverlapping(address as *const u8, copy.as_mut_ptr(), bytes);
+        copy.set_len(bytes);
+        Ok(copy)
+    }
+
+    // The server RPC_MESSAGE is a private stack frame. Always retire a reply
+    // allocation on return from guest dispatch, even if the guest subsequently
+    // changed its public descriptor.
+    pub(in super::super) unsafe fn retire_reply(msg: usize) -> Result<Vec<u8>> {
+        let length = read::<u32>(msg, 24)? as usize;
+        let address = read::<usize>(msg, 16)?;
+        let Some(data) = crate::thread::defer_lock(&OWNED).remove(&msg) else {
+            return if length == 0 {
+                Ok(Vec::new())
+            } else {
+                Err(1726)
+            };
+        };
+        if address != data.data.as_ptr() as usize || length > data.length as usize {
+            return Err(BAD);
+        }
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(length).map_err(|_| OUT_OF_MEMORY)?;
+        std::ptr::copy_nonoverlapping(address as *const u8, copy.as_mut_ptr(), length);
+        copy.set_len(length);
+        Ok(copy)
     }
 
     pub(in super::super) unsafe fn release(owner: usize, msg: usize) -> Result<Bounds> {

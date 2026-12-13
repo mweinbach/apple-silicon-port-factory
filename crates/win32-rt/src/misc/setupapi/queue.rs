@@ -15,6 +15,12 @@ use super::file_sections::join as combine;
 mod paths;
 pub use paths::*;
 
+mod install;
+pub use install::{SetupInstallFileA,SetupInstallFileW,SetupInstallFileExA,SetupInstallFileExW};
+
+mod prompts;
+pub use prompts::*;
+
 mod sections;
 pub use sections::*;
 
@@ -79,7 +85,7 @@ enum QueueState {
     Finished,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct CopyOp {
     source: String,
     target: String,
@@ -94,6 +100,7 @@ struct CopyOp {
 #[derive(Clone, Default)]
 struct Queue {
     state: QueueState,
+    architecture: Option<&'static str>,
     copies: Vec<Arc<CopyOp>>,
     renames: Vec<Arc<(String, String)>>,
     deletes: Vec<Arc<String>>,
@@ -123,7 +130,7 @@ fn update_queue<T>(handle: HANDLE, f: impl FnOnce(&mut Queue) -> T) -> Result<T,
 
 // Reject a stale or busy queue before borrowing caller-owned strings.
 // Recheck the state in update_queue when publishing the captured entries.
-fn check_building(handle: HANDLE) -> Result<(), u32> {
+pub(super) fn check_building(handle: HANDLE) -> Result<(), u32> {
     update_queue(handle, |_| ())
 }
 

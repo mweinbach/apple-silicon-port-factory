@@ -7,18 +7,85 @@
 //! structures and verified against `crate::net_tls` (`webpki-roots` or caller-supplied
 //! exclusive root stores from `CertCreateCertificateChainEngine`).
 
+mod signing;
+// @exports CryptExportPublicKeyInfo CryptExportPublicKeyInfoEx CryptSignAndEncodeCertificate
+// @exports CryptSignCertificate
+pub use signing::{
+    CryptExportPublicKeyInfo, CryptExportPublicKeyInfoEx, CryptSignAndEncodeCertificate,
+    CryptSignCertificate,
+};
+mod revocation;
+// @exports CertVerifyCRLRevocation CertVerifyRevocation
+pub use revocation::{
+    CertVerifyCRLRevocation, CertVerifyRevocation,
+};
+mod signature;
+// @exports CryptVerifyCertificateSignature CryptVerifyCertificateSignatureEx
+pub use signature::{
+    CryptVerifyCertificateSignature, CryptVerifyCertificateSignatureEx,
+};
+mod runtime;
+// @exports CryptCloseAsyncHandle CryptCreateAsyncHandle CryptGetAsyncParam
+// @exports CryptSetAsyncParam I_CryptCreateLruCache I_CryptCreateLruEntry
+// @exports I_CryptFindLruEntry I_CryptFindLruEntryData I_CryptFlushLruCache
+// @exports I_CryptFreeLruCache I_CryptGetAsn1Decoder I_CryptGetAsn1Encoder
+// @exports I_CryptGetOssGlobal I_CryptInstallAsn1Module I_CryptInstallOssGlobal
+// @exports I_CryptUninstallAsn1Module
+pub use runtime::{
+    CryptCloseAsyncHandle, CryptCreateAsyncHandle, CryptGetAsyncParam, CryptSetAsyncParam,
+    I_CryptCreateLruCache, I_CryptCreateLruEntry, I_CryptFindLruEntry, I_CryptFindLruEntryData,
+    I_CryptFlushLruCache, I_CryptFreeLruCache, I_CryptGetAsn1Decoder, I_CryptGetAsn1Encoder,
+    I_CryptGetOssGlobal, I_CryptInstallAsn1Module, I_CryptInstallOssGlobal,
+    I_CryptUninstallAsn1Module,
+};
 mod asn1;
 mod chain;
+// @exports CertFindChainInStore
+pub use chain::find::CertFindChainInStore;
 mod decode;
 mod distribution;
 mod format;
 mod headers;
 mod oid;
+// @exports CryptRegisterOIDInfo CryptUnregisterOIDInfo CryptSetOIDFunctionValue
+// @exports CryptRegisterOIDFunction CryptUnregisterOIDFunction
+// @exports CryptRegisterDefaultOIDFunction CryptUnregisterDefaultOIDFunction
+pub use oid::registry::{
+    CryptRegisterDefaultOIDFunction, CryptRegisterOIDFunction, CryptRegisterOIDInfo,
+    CryptSetOIDFunctionValue, CryptUnregisterDefaultOIDFunction, CryptUnregisterOIDFunction,
+    CryptUnregisterOIDInfo,
+};
 mod pkcs;
+// @exports CryptEncryptMessage CryptMsgEncodeAndSignCTL CryptMsgSignCTL
+// @exports CryptSignMessage CryptVerifyDetachedMessageSignature CryptMsgGetAndVerifySigner
+// @exports CryptMsgVerifyCountersignatureEncoded CryptMsgVerifyCountersignatureEncodedEx
+pub use pkcs::cms::{
+    CryptEncryptMessage, CryptMsgEncodeAndSignCTL, CryptMsgSignCTL,
+    CryptMsgGetAndVerifySigner, CryptMsgVerifyCountersignatureEncoded,
+    CryptMsgVerifyCountersignatureEncodedEx, CryptSignMessage, CryptVerifyDetachedMessageSignature,
+};
+// @exports PFXExportCertStore PFXExportCertStoreEx PFXVerifyPassword
+pub use pkcs::pfx::{PFXExportCertStore, PFXExportCertStoreEx, PFXVerifyPassword};
 mod provider;
 mod rdn;
 mod sip;
 mod store;
+// @exports CertVerifyCTLUsage
+pub use store::ctl::CertVerifyCTLUsage;
+pub(super) use store::is_transient_memory_store;
+// @exports CertCreateSelfSignCertificate CryptAcquireCertificatePrivateKey
+// @exports CryptFindCertificateKeyProvInfo CryptSetKeyIdentifierProperty
+pub use store::keys::{
+    CertCreateSelfSignCertificate, CryptAcquireCertificatePrivateKey,
+    CryptFindCertificateKeyProvInfo, CryptSetKeyIdentifierProperty,
+};
+// @exports CertAddEncodedCertificateToSystemStoreA CertAddEncodedCertificateToSystemStoreW
+// @exports CertRegisterSystemStore CertRegisterPhysicalStore CertUnregisterSystemStore CertUnregisterPhysicalStore
+pub use store::named::{
+    CertAddEncodedCertificateToSystemStoreA, CertAddEncodedCertificateToSystemStoreW,
+    CertRegisterPhysicalStore, CertRegisterSystemStore, CertUnregisterPhysicalStore,
+    CertUnregisterSystemStore,
+};
 
 use crate::types::*;
 use store::lists::{self, Kind as ListKind};
@@ -27,9 +94,14 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 pub(super) use sip::message::sip_with_image;
-// The built-in read-only PE SIP provider is shared with WinTrust.
-// @exports CryptSIPCreateIndirectData
-pub use super::wintrust::CryptSIPCreateIndirectData;
+// The built-in PE SIP provider is shared with WinTrust.
+// @exports CryptSIPCreateIndirectData CryptSIPPutSignedDataMsg CryptSIPRemoveSignedDataMsg
+// @exports CryptSIPVerifyIndirectData CryptSIPLoad CryptSIPAddProvider CryptSIPRemoveProvider
+pub use super::wintrust::{
+    CryptSIPCreateIndirectData, CryptSIPPutSignedDataMsg, CryptSIPRemoveSignedDataMsg,
+    CryptSIPVerifyIndirectData,
+};
+pub use oid::registry::sip::{CryptSIPAddProvider, CryptSIPLoad, CryptSIPRemoveProvider};
 pub(crate) use asn1::{cert_eku_oids, dpapi_protect_bytes, dpapi_unprotect_bytes};
 pub(crate) use chain::{
     check_chain_revocation_error, verify_cert_signed_by_der, verify_peer_chain_error,
@@ -1921,6 +1993,41 @@ pub unsafe extern "win64" fn CertFindExtension(
     rg_extensions: *mut c_void,
 ) -> *mut c_void {
     asn1::cert_find_extension_impl(psz_obj_id, c_extensions, rg_extensions)
+}
+
+// Only a same-process key is available here. Do not map requests for a
+// machine or logon key to process scope, or derive one from public IDs.
+fn valid_protected_memory(data: *mut c_void, len: u32, flags: u32) -> bool {
+    if data.is_null()
+        || len == 0
+        || len % 16 != 0
+        || flags > 2
+        || crate::kernel32::memory::inaccessible(data as usize, len as usize, false).is_some()
+        || crate::kernel32::memory::inaccessible(data as usize, len as usize, true).is_some()
+    {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if flags != 0 {
+        log::warn!("Crypt32: scope {flags} requires an unavailable shared guest key");
+        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+        return false;
+    }
+    true
+}
+
+pub unsafe extern "win64" fn CryptProtectMemory(data: *mut c_void, len: u32, flags: u32) -> BOOL {
+    if !valid_protected_memory(data, len, flags) {
+        return FALSE;
+    }
+    super::dpapi::CryptProtectMemory(data, len, flags)
+}
+
+pub unsafe extern "win64" fn CryptUnprotectMemory(data: *mut c_void, len: u32, flags: u32) -> BOOL {
+    if !valid_protected_memory(data, len, flags) {
+        return FALSE;
+    }
+    super::dpapi::CryptUnprotectMemory(data, len, flags)
 }
 
 pub unsafe extern "win64" fn CryptProtectData(

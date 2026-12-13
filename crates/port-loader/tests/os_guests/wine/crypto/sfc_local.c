@@ -15,14 +15,37 @@ int main(void) {
     const char *providers[] = {"sfc.dll", "sfc_os.dll", "ext-ms-win-wrp-sfc-l1-1-0.dll"};
     for (size_t i = 0; i < sizeof(providers) / sizeof(*providers); ++i) {
         HMODULE dll = LoadLibraryA(providers[i]);
-        CHECK(dll);
+        CHECK(is_port_builtin(dll));
         NextFile next = (void *)GetProcAddress(dll, "SfcGetNextProtectedFile");
         FileProtected file = (void *)GetProcAddress(dll, "SfcIsFileProtected");
         KeyProtected key = (void *)GetProcAddress(dll, "SfcIsKeyProtected");
         CHECK(next && file && key);
         CHECK(!GetProcAddress(dll, "WinVerifyTrust"));
-        CHECK(!GetProcAddress(dll, "SfcConnectToServer"));
-        CHECK(!GetProcAddress(dll, MAKEINTRESOURCEA(3)));
+        FARPROC named = GetProcAddress(dll, "SfcConnectToServer");
+        FARPROC slot = GetProcAddress(dll, MAKEINTRESOURCEA(3));
+        CHECK(i == 1 ? named && !slot : !named && slot);
+        CHECK(!GetProcAddress(dll, "#3"));
+        DWORD(WINAPI *connect_server)(DWORD) = (void *)(named ? named : slot);
+        SetLastError(0x1234);
+        CHECK(!connect_server(0) && GetLastError() == 0x1234);
+
+        if (i != 1) {
+            /* These retired x64 entries preserve LastError. */
+            for (WORD n = 1; n <= 9; ++n) {
+                if (n == 3) continue;
+                FARPROC p = GetProcAddress(dll, MAKEINTRESOURCEA(n));
+                CHECK(p != NULL);
+                SetLastError(0x7123);
+                if (n == 2 || n == 4) {
+                    void(WINAPI *cleanup)(void) = (void *)p;
+                    cleanup();
+                } else {
+                    DWORD(WINAPI *status)(void) = (void *)p;
+                    CHECK(status() == (n == 1 || n >= 8 ? ERROR_CALL_NOT_IMPLEMENTED : 0));
+                }
+                CHECK(GetLastError() == 0x7123);
+            }
+        }
 
         PROTECTED_FILE_DATA data, before;
         memset(&data, 0x5a, sizeof(data));

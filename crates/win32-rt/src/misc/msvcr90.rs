@@ -48,7 +48,32 @@ pub unsafe extern "win64" fn _get_amblksiz(out: *mut usize) -> i32 {
     0
 }
 
+pub unsafe extern "win64" fn _set_amblksiz(size: usize) -> i32 {
+    crate::msvcrt::alloc::set_amblksiz(&AMBLKSIZ, size)
+}
+
+pub unsafe extern "win64" fn _set_SSE2_enable(flag: i32) -> i32 {
+    crate::msvcrt::math::set_sse2::<2>(flag)
+}
+
 pub static EXTRA_EXPORTS: &[Export] = &[
+    Export { name: "__CxxCallUnwindDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_dtor as *const ()) },
+    Export { name: "__CxxCallUnwindDelDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_dtor as *const ()) },
+    Export { name: "__CxxCallUnwindStdDelDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_dtor as *const ()) },
+    Export { name: "__CxxCallUnwindVecDtor", ptr: Ptr(crate::msvcrt::handlers::unwind_vector as *const ()) },
+    Export { name: "__set_flsgetvalue", ptr: Ptr(crate::msvcrt::ptd::bind_fls::<90> as *const ()) },
+    Export { name: "_malloc_crt", ptr: Ptr(crate::msvcrt::alloc::malloc_crt::<1> as *const ()) },
+    Export { name: "_calloc_crt", ptr: Ptr(crate::msvcrt::alloc::calloc_crt::<1> as *const ()) },
+    Export { name: "_realloc_crt", ptr: Ptr(crate::msvcrt::alloc::realloc_crt::<1> as *const ()) },
+    Export { name: "_recalloc_crt", ptr: Ptr(crate::msvcrt::alloc::recalloc_crt::<1> as *const ()) },
+    Export { name: "_set_malloc_crt_max_wait", ptr: Ptr(crate::msvcrt::alloc::set_max_wait::<1> as *const ()) },
+    Export { name: "_getptd", ptr: Ptr(crate::msvcrt::ptd::get::<90> as *const ()) },
+    Export { name: "__get_flsindex", ptr: Ptr(crate::msvcrt::ptd::index::<90> as *const ()) },
+    Export { name: "__get_tlsindex", ptr: Ptr(crate::msvcrt::ptd::index::<90> as *const ()) },
+    Export { name: "_initptd", ptr: Ptr(crate::msvcrt::ptd::init::<90> as *const ()) },
+    Export { name: "_freefls", ptr: Ptr(crate::msvcrt::ptd::free::<90> as *const ()) },
+    Export { name: "___fls_getvalue@4", ptr: Ptr(crate::kernel32::threads::FlsGetValue as *const ()) },
+    Export { name: "___fls_setvalue@8", ptr: Ptr(crate::kernel32::threads::FlsSetValue as *const ()) },
     // Wine 12.0-rc2 dlls/msvcrt/cpp.c exports both the global and
     // std::exception tables here. type_info::before still returns int.
     Export { name: "??_7exception@@6B@", ptr: Ptr(crate::msvcrt::cxx::Class::Exception.vtable(true).cast()) },

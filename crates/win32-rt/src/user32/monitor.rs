@@ -11,6 +11,11 @@ use crate::macos::display::{self, Monitor};
 use crate::types::*;
 use std::sync::Mutex;
 
+mod config;
+// @exports SetDisplayConfig
+pub use config::SetDisplayConfig;
+pub(super) use config::monitors as guest_monitors;
+
 const HMONITOR_BASE: usize = 0x1000_0000;
 const MONITOR_DEFAULTTONULL: u32 = 0;
 const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
@@ -44,13 +49,13 @@ fn monitor_of(h: usize) -> Option<(usize, Monitor)> {
     }
     let i = (h - HMONITOR_BASE) / 0x10;
     let id = *IDS.lock().unwrap().get(i.checked_sub(1)?)?;
-    let ms = display::monitors();
+    let ms = guest_monitors(false);
     let pos = ms.iter().position(|m| m.id == id)?;
     Some((pos, ms[pos].clone()))
 }
 
 fn primary() -> Monitor {
-    let ms = display::monitors();
+    let ms = guest_monitors(false);
     ms.iter().find(|m| m.primary).cloned().unwrap_or_else(|| ms[0].clone())
 }
 
@@ -107,7 +112,7 @@ fn rect_dist2(a: &RECT, b: &RECT) -> u128 {
 /// Monitor for a rect: largest overlap, else primary or nearest per bitflags.
 /// Based on Wine 11.23 dlls/win32u/sysparams.c `get_monitor_from_rect` (LGPL-2.1-or-later).
 fn from_rect(r: &RECT, flags: u32) -> Option<Monitor> {
-    let ms = display::monitors();
+    let ms = guest_monitors(false);
     // Normalize empty/inverted rects to 1x1 at (left, top), matching Wine & Windows.
     let rect = if r.right <= r.left || r.bottom <= r.top {
         RECT::new(r.left, r.top, r.left.saturating_add(1), r.top.saturating_add(1))
@@ -306,7 +311,7 @@ pub unsafe extern "win64" fn EnumDisplayMonitors(hdc: usize, clip: *const RECT, 
         let Some(r) = limit.intersect(&clip.read_unaligned()) else { return TRUE };
         limit = r;
     }
-    let monitors = display::monitors();
+    let monitors = guest_monitors(false);
     let ordered = monitors.iter().filter(|m| m.primary)
         .chain(monitors.iter().filter(|m| !m.primary));
     for m in ordered {
@@ -379,7 +384,7 @@ pub(crate) fn window_display_source(hwnd: usize) -> Option<u32> {
 }
 
 fn resolve_display_device(device: Option<&str>) -> Option<(usize, Monitor)> {
-    let ms = display::monitors();
+    let ms = guest_monitors(false);
     let index = source_index(&ms, device)?;
     Some((index, ms.get(index)?.clone()))
 }
@@ -397,9 +402,13 @@ unsafe fn enum_display_settings_impl(device: Option<&str>, mode: u32, dm: *mut u
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    let Some((idx, m)) = resolve_display_device(device) else {
-        return FALSE;
+    let monitors = match mode {
+        ENUM_CURRENT_SETTINGS => guest_monitors(false),
+        ENUM_REGISTRY_SETTINGS => guest_monitors(true),
+        _ => display::monitors(), // Keep the full set of available modes.
     };
+    let Some(idx) = source_index(&monitors, device) else { return FALSE };
+    let Some(m) = monitors.get(idx) else { return FALSE };
     // Windows applications can pass the older DEVMODE layout ending
     // immediately after dmDisplayFrequency. Never clear later fields beyond
     // the declared dmSize. A zero size retains the full-layout convention.
@@ -507,7 +516,7 @@ fn display_device_info(device: Option<&str>, dev_num: u32, interface: bool) -> O
     const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x1;
     const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x4;
     const DISPLAY_DEVICE_ACTIVE: u32 = 0x1;
-    let ms = display::monitors();
+    let ms = guest_monitors(false);
     if let Some(dev) = device {
         let idx = source_index(&ms, Some(dev))?;
         if dev_num != 0 {
@@ -853,7 +862,7 @@ pub unsafe extern "win64" fn QueryDisplayConfig(
     if cap_p == 0 || cap_m == 0 {
         return e::INVALID_PARAMETER as i32;
     }
-    let monitors = display::monitors();
+    let monitors = guest_monitors(database);
     let Some((n, mode_count)) = ccd_counts(flags, monitors.len()) else {
         return e::INVALID_PARAMETER as i32;
     };

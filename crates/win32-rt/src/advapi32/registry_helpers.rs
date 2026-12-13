@@ -17,31 +17,12 @@ const ERROR_BAD_NETPATH: u32 = 53;
 const ERROR_NOACCESS: u32 = 998;
 
 pub unsafe extern "win64" fn RegCreateKeyW(key: HANDLE, sub: LPCWSTR, out: *mut HANDLE) -> u32 {
-    RegCreateKeyExW(
-        key,
-        sub,
-        0,
-        null_mut(),
-        0,
-        MAXIMUM_ALLOWED,
-        null_mut(),
-        out,
-        null_mut(),
-    )
+    registry_create_inheriting(key, sub, MAXIMUM_ALLOWED, out)
 }
 
 pub unsafe extern "win64" fn RegCreateKeyA(key: HANDLE, sub: LPCSTR, out: *mut HANDLE) -> u32 {
-    RegCreateKeyExA(
-        key,
-        sub,
-        0,
-        null_mut(),
-        0,
-        MAXIMUM_ALLOWED,
-        null_mut(),
-        out,
-        null_mut(),
-    )
+    let wide = from_ansi_opt(sub).map(|v| to_wide_z(&v));
+    RegCreateKeyW(key, wide.as_ref().map_or(null(), |v| v.as_ptr()), out)
 }
 
 pub unsafe extern "win64" fn RegEnumKeyW(
@@ -150,17 +131,7 @@ unsafe fn with_subkey(
     }
     let mut child = null_mut();
     let status = match op {
-        SubkeyOp::Write => RegCreateKeyExW(
-            key,
-            sub,
-            0,
-            null_mut(),
-            0,
-            KEY_SET_VALUE,
-            null_mut(),
-            &mut child,
-            null_mut(),
-        ),
+        SubkeyOp::Write => registry_create_inheriting(key, sub, KEY_SET_VALUE, &mut child),
         SubkeyOp::Read => RegOpenKeyExW(key, sub, 0, KEY_QUERY_VALUE, &mut child),
         SubkeyOp::Delete => RegOpenKeyExW(key, sub, 0, KEY_SET_VALUE, &mut child),
     };
@@ -362,6 +333,8 @@ pub unsafe extern "win64" fn RegCopyTreeW(src: HANDLE, sub: LPCWSTR, dst: HANDLE
     for (target, display, values) in entries {
         if !reg.keys.contains_key(&target) {
             if let Some(parent) = parent_reg_path(&target) {
+                let volatile = reg.metadata.get(parent).is_some_and(|m| m.volatile);
+                reg.metadata.entry(target.clone()).or_default().volatile = volatile;
                 reg.record_write(parent);
                 created_in.push(parent.to_owned());
             }
@@ -457,6 +430,11 @@ pub unsafe extern "win64" fn RegRenameKey(key: HANDLE, sub: LPCWSTR, new_name: L
         if path_matches_watch(&old, true, &watch.path) {
             watch.path.replace_range(..old.len(), &new);
         }
+        if let Some(other) = watch.secondary.as_mut() {
+            if path_matches_watch(&old, true, other) {
+                other.replace_range(..old.len(), &new);
+            }
+        }
     }
     drop(reg);
     signal_reg_events(fired);
@@ -466,6 +444,142 @@ pub unsafe extern "win64" fn RegRenameKey(key: HANDLE, sub: LPCWSTR, new_name: L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volatile_key_implicit_children_inherit_and_explicit_creations_remain_checked() {
+        unsafe {
+            let mut user = null_mut();
+            assert_eq!(RegOpenCurrentUser(0xf003f, &mut user), ERROR_SUCCESS);
+            let base = to_wide_z("PortTestVolatileSubkeyLifetime");
+            let mut root = null_mut();
+            let mut disposition = 0;
+            assert_eq!(
+                RegCreateKeyExW(
+                    user,
+                    base.as_ptr(),
+                    0,
+                    null_mut(),
+                    1,
+                    0xf003f,
+                    null_mut(),
+                    &mut root,
+                    &mut disposition
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(disposition, REG_CREATED_NEW_KEY);
+            let sub = to_wide_z("Implicit\\DefaultIcon");
+            let data = to_wide_z("example");
+            let mut other = root;
+            assert_eq!(
+                RegCreateKeyExW(
+                    root,
+                    sub.as_ptr(),
+                    0,
+                    null_mut(),
+                    0,
+                    1,
+                    null_mut(),
+                    &mut other,
+                    &mut disposition
+                ),
+                ERROR_CHILD_MUST_BE_VOLATILE
+            );
+            assert!(other.is_null());
+            assert_eq!(
+                RegOpenKeyW(root, to_wide_z("Implicit").as_ptr(), &mut other),
+                ERROR_FILE_NOT_FOUND
+            );
+            assert_eq!(
+                RegSetValueW(root, sub.as_ptr(), REG_SZ, data.as_ptr(), 0),
+                ERROR_SUCCESS
+            );
+            let mut actual = [0u16; 16];
+            let mut size = 32;
+            assert_eq!(
+                RegQueryValueW(root, sub.as_ptr(), actual.as_mut_ptr(), &mut size),
+                ERROR_SUCCESS
+            );
+            assert_eq!(&actual[..size as usize / 2], data.as_slice());
+            assert_eq!(
+                RegCreateKeyExW(
+                    root,
+                    sub.as_ptr(),
+                    0,
+                    null_mut(),
+                    0,
+                    0xf003f,
+                    null_mut(),
+                    &mut other,
+                    &mut disposition
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(disposition, REG_OPENED_EXISTING_KEY);
+            let mut nested = null_mut();
+            let source = to_wide_z(r"SourceList\Net");
+            for expected in [REG_CREATED_NEW_KEY, REG_OPENED_EXISTING_KEY] {
+                assert_eq!(
+                    registry_create_inheriting_with_disposition(
+                        other, source.as_ptr(), 0x2001f, &mut nested, &mut disposition,
+                    ),
+                    ERROR_SUCCESS
+                );
+                assert_eq!(disposition, expected);
+                assert_eq!(RegCloseKey(nested), ERROR_SUCCESS);
+            }
+            let leaf = b"Leaf\0".as_ptr();
+            assert_eq!(
+                RegCreateKeyExA(
+                    other,
+                    leaf,
+                    0,
+                    null_mut(),
+                    0,
+                    1,
+                    null_mut(),
+                    &mut nested,
+                    null_mut()
+                ),
+                ERROR_CHILD_MUST_BE_VOLATILE
+            );
+            assert_eq!(
+                RegCreateKeyExA(
+                    other,
+                    leaf,
+                    0,
+                    null_mut(),
+                    1,
+                    1,
+                    null_mut(),
+                    &mut nested,
+                    null_mut()
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(RegCloseKey(nested), ERROR_SUCCESS);
+            assert_eq!(
+                RegCreateKeyA(other, b"Legacy\0".as_ptr(), &mut nested),
+                ERROR_SUCCESS
+            );
+            assert_eq!(RegCloseKey(nested), ERROR_SUCCESS);
+            assert_eq!(
+                RegSetKeyValueA(
+                    other,
+                    b"Other\0".as_ptr(),
+                    null(),
+                    REG_BINARY,
+                    [42u8].as_ptr().cast(),
+                    1
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(RegCloseKey(other), ERROR_SUCCESS);
+            assert_eq!(RegCloseKey(root), ERROR_SUCCESS);
+            assert_eq!(RegDeleteTreeW(user, base.as_ptr()), ERROR_SUCCESS);
+            assert_eq!(RegCloseKey(user), ERROR_SUCCESS);
+        }
+    }
 
     #[test]
     fn legacy_registry_default_values_and_local_handles() {
@@ -688,7 +802,9 @@ mod tests {
             assert_ne!(last_write, 0);
             assert_eq!(
                 last_write,
-                super::super::registry_key_info(h, None, 1).unwrap().modified
+                super::super::registry_key_info(h, None, 1)
+                    .unwrap()
+                    .modified
             );
             field(0).write_unaligned(2);
             assert_eq!(
