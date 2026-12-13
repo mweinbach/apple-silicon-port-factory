@@ -519,6 +519,34 @@ affected sources reproduced all 93 library hashes on a second build
 for macOS, iOS and Simulator. Keep the pass opt-in pending broader
 device and frame tests.
 
+#### How much of the depth gap remains?
+
+On one original `darknessFadeAwayDepthCS` dispatch, the guarded
+[level-zero path](../crates/dxil-metal/src/native_dxil/texture/lod.rs)
+saved about a third of native GPU time. The [compiler](../crates/dxil-metal/src/native_dxil/optimize.rs)
+found one explicit level-zero sample outside a loop. The shader checks
+the live texture and sampler before using the hardware path and keeps
+the full filter for other bindings.
+
+Two separate M3 Ultra runs at `e0f0c6b056` varied only
+`direct_zero_lod` between the native columns. Both kept `group_guards`
+off. Times are median µs per dispatch. Each percentage compares the
+guarded path with the indicated baseline within each block. Brackets
+give the 95% interval for the median paired change.
+
+| Seed | Recorded | Native | Guarded | Change vs native | Change vs recorded |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 147511 | 13.38 | 22.00 | 14.75 | −32.89% [−33.21, −32.37] | +10.28% [+9.63, +10.97] |
+| 897617 | 13.65 | 21.98 | 15.04 | −31.78% [−32.21, −31.23] | +10.13% [+9.45, +10.77] |
+
+Each series included 22 entries, counting three repeat controls and
+16 other experiments. After preflight and five warmups, each series
+measured 102 blocks, reversing the order in adjacent pairs. All entries
+matched four resources covering 4,802,068 bytes. The guarded library's
+repeat intervals included zero in both series. Keep
+`experimental-sample-lod` opt-in. The remaining gap to the recording
+survived both runs, and this test measures no whole-frame effect.
+
 ## Dependencies by phase
 
 | Path | Conversion or preparation | Prepared playback |
